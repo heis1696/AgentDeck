@@ -284,6 +284,7 @@ try {
             obs.reviewOk = !revRes.isError
             const wrRes = await mcpCall(mcpEndpoint, 'agentdeck_worker_reviews', { worker: 'Codex·架构', scope: 'workspace' }, 22)
             obs.wrSummary = wrRes.payload?.workers?.[0]?.summary
+            obs.wrRecentRecords = wrRes.payload?.workers?.[0]?.recentRecords
             queueMicrotask(() => {
               events.onEvent({ ts: Date.now(), kind: 'final', text: '验收完成' }, activeTurn)
               events.onTurnEnd({ ok: true, response: '验收完成' }, activeTurn)
@@ -348,6 +349,12 @@ try {
     check(obs.tools2Same, '派生新队员后 tools/list 跨回合保持逐字节一致（不破坏 Prompt Cache）')
     check(obs.round2Prompt.includes('Codex·架构'), '第二回合状态锚点实时反映新派生的专职队员')
     check(obs.reviewOk && obs.wrSummary?.total === 1 && obs.wrSummary?.passed === 1, '审核完成后战绩自动入账且可通过 agentdeck_worker_reviews 查到')
+    check(
+      Array.isArray(obs.wrRecentRecords)
+      && obs.wrRecentRecords.length === 1
+      && !('reviewActions' in obs.wrRecentRecords[0]),
+      'MCP agentdeck_worker_reviews 返回的 recentRecords 不泄露 reviewActions'
+    )
 
     // 切到另一个工作区 wsB，派生在该工作区 wsA 的专属分身不可被派单
     const otherTask = store.create({ title: '跨仓隔离验证', prompt: '跨仓派单', workdir: wsB, backend: 'claude', agentId: 'ag_lead' })
@@ -418,6 +425,688 @@ try {
     await alertRunner.shutdown()
 
     await runner.shutdown()
+  }
+
+  console.log('5. 断言 35｜fail → 追问 → pass 动作历史留痕与汇总战绩旧口径一致：')
+  {
+    const dirMeta = path.join(tmpDir, 'a35-meta')
+    const dirCtrl = path.join(tmpDir, 'a35-ctrl')
+    const storeMeta = new evoMod.WorkerReviewStore(dirMeta)
+    const storeCtrl = new evoMod.WorkerReviewStore(dirCtrl)
+
+    const baseFlip = {
+      leaderId: 'ag_lead',
+      workerId: 'ag_w35',
+      workerName: 'Worker35',
+      childTaskId: 'c_flip_1',
+      childTitle: '实现审核动作历史',
+      workspaceKey: keyA,
+      thinking: 'high',
+      isolatedWorktree: true
+    }
+
+    storeMeta.record({
+      ...baseFlip,
+      ts: 1000,
+      verdict: 'fail',
+      note: '缺少边界测试',
+      meta: {
+        dispatchId: 'dsp_flip_01',
+        requestSpanId: 'rsp_01',
+        batchId: 'bat_01',
+        childRunId: 'run_c1',
+        deliveryVersion: 'run:run_c1',
+        reviewedHead: '1111aaaa',
+        taskType: 'feature',
+        followUpCount: 0
+      }
+    })
+    storeCtrl.record({ ...baseFlip, ts: 1000, verdict: 'fail', note: '缺少边界测试' })
+
+    storeMeta.record({
+      ...baseFlip,
+      ts: 2000,
+      verdict: 'pass',
+      note: '追问补齐边界测试后通过',
+      meta: {
+        dispatchId: 'dsp_flip_01',
+        requestSpanId: 'rsp_01',
+        batchId: 'bat_01',
+        childRunId: 'run_c2',
+        deliveryVersion: 'run:run_c2',
+        reviewedHead: '2222bbbb',
+        taskType: 'feature',
+        followUpCount: 1
+      }
+    })
+    storeCtrl.record({ ...baseFlip, ts: 2000, verdict: 'pass', note: '追问补齐边界测试后通过' })
+
+    const afterFlip = storeMeta.listRecent('ag_w35', keyA)
+    const actions = afterFlip[0]?.reviewActions ?? []
+    check(afterFlip.length === 1 && afterFlip[0].verdict === 'pass', '35.1 fail → 追问 → pass 最终战绩保持 1 条且为 pass')
+    check(
+      actions.length === 2
+      && actions[0].verdict === 'fail' && actions[0].ts === 1000 && actions[0].note === '缺少边界测试'
+      && actions[1].verdict === 'pass' && actions[1].ts === 2000 && actions[1].note === '追问补齐边界测试后通过',
+      '35.2 reviewActions 保留两条且次序为 fail → pass'
+    )
+    check(
+      actions[0].dispatchId === 'dsp_flip_01'
+      && actions[1].dispatchId === 'dsp_flip_01'
+      && actions[0].childRunId === 'run_c1'
+      && actions[1].childRunId === 'run_c2'
+      && actions[0].childRunId !== actions[1].childRunId
+      && actions[0].deliveryVersion === 'run:run_c1'
+      && actions[1].deliveryVersion === 'run:run_c2'
+      && actions[0].followUpCount === 0
+      && actions[1].followUpCount === 1
+      && actions[0].taskType === 'feature'
+      && actions[1].reviewedHead === '2222bbbb',
+      '35.3 两条动作共享 dispatchId、childRunId 不同、deliveryVersion 为各自的 run:<childRunId>'
+    )
+
+    // 持久化落盘与重载一致性（schemaVersion 保持 1）
+    const persistedJson = JSON.parse(fs.readFileSync(path.join(dirMeta, 'worker-reviews.json'), 'utf8'))
+    const reloaded = new evoMod.WorkerReviewStore(dirMeta)
+    const reloadedActions = reloaded.listRecent('ag_w35', keyA)[0]?.reviewActions ?? []
+    check(
+      persistedJson.schemaVersion === 1
+      && JSON.stringify(reloadedActions) === JSON.stringify(actions),
+      '35.4 落盘保持 schemaVersion=1 且重新加载后 reviewActions 完整无损'
+    )
+
+    // 追加同组多条 pass/fail 对照输入（触发 recentFailures 与 highFailureAlert），校验所有汇总字段逐字节一致
+    const extraInputs = [
+      { childTaskId: 'c_p2', childTitle: '单2', ts: 3000, verdict: 'pass', note: 'ok', meta: { dispatchId: 'dsp_2', childRunId: 'run_2', deliveryVersion: 'run:run_2', taskType: 'bugfix', followUpCount: 0 } },
+      { childTaskId: 'c_f3', childTitle: '单3', ts: 4000, verdict: 'fail', note: '退回3', meta: { dispatchId: 'dsp_3', childRunId: 'run_3', deliveryVersion: 'run:run_3', taskType: 'refactor', followUpCount: 0 } },
+      { childTaskId: 'c_f4', childTitle: '单4', ts: 5000, verdict: 'fail', note: '退回4', meta: { dispatchId: 'dsp_4', childRunId: 'run_4', deliveryVersion: 'run:run_4', taskType: 'test', followUpCount: 0 } },
+      { childTaskId: 'c_f5', childTitle: '单5', ts: 6000, verdict: 'fail', note: '退回5', meta: { dispatchId: 'dsp_5', childRunId: 'run_5', deliveryVersion: 'run:run_5', taskType: 'docs', followUpCount: 0 } }
+    ]
+    for (const item of extraInputs) {
+      const { meta, ...withoutMeta } = item
+      storeMeta.record({ leaderId: 'ag_lead', workerId: 'ag_w35', workerName: 'Worker35', workspaceKey: keyA, ...item })
+      storeCtrl.record({ leaderId: 'ag_lead', workerId: 'ag_w35', workerName: 'Worker35', workspaceKey: keyA, ...withoutMeta })
+    }
+    const sumMeta = storeMeta.summarizeWorker('ag_w35', keyA)
+    const sumCtrl = storeCtrl.summarizeWorker('ag_w35', keyA)
+    check(
+      sumMeta.total === 5
+      && sumMeta.passed === 2
+      && sumMeta.failed === 3
+      && sumMeta.passRate === 2 / 5
+      && sumMeta.highFailureAlert === true
+      && sumMeta.recentFailures.length === 3
+      && JSON.stringify(sumMeta) === JSON.stringify(sumCtrl),
+      '35.5 带 meta 与不带 meta 对照组的 total/passed/failed/passRate/recentFailures/highFailureAlert 汇总完全一致'
+    )
+  }
+
+  console.log('6. 断言 36｜无 meta 审核与升级前旧记录补录第一条动作：')
+  {
+    const dir36 = path.join(tmpDir, 'a36-legacy')
+    fs.mkdirSync(dir36, { recursive: true })
+    // 写入升级前的旧文件（无 reviewActions 字段）
+    fs.writeFileSync(path.join(dir36, 'worker-reviews.json'), JSON.stringify({
+      schemaVersion: 1,
+      byWorker: {
+        ag_w36: [
+          {
+            id: 'rev_legacy_1',
+            ts: 1100,
+            leaderId: 'ag_lead',
+            workerId: 'ag_w36',
+            workerName: 'Worker36',
+            childTaskId: 'c_legacy_note',
+            childTitle: '旧单含备注',
+            workspaceKey: keyA,
+            verdict: 'fail',
+            note: '升级前的退回原因'
+          },
+          {
+            id: 'rev_legacy_2',
+            ts: 1200,
+            leaderId: 'ag_lead',
+            workerId: 'ag_w36',
+            workerName: 'Worker36',
+            childTaskId: 'c_legacy_nonote',
+            childTitle: '旧单无备注',
+            workspaceKey: keyA,
+            verdict: 'fail'
+          }
+        ]
+      }
+    }, null, 2))
+
+    const store36 = new evoMod.WorkerReviewStore(dir36)
+    const loadedLegacy = store36.listRecent('ag_w36', keyA)
+    check(
+      loadedLegacy.length === 2
+      && loadedLegacy.every((r) => r.reviewActions === undefined),
+      '36.1 升级前旧文件（无 reviewActions）照常加载'
+    )
+
+    // 不带 meta 的全新审核：写 1 条 reviewActions 且无任何身份字段
+    const freshNoMeta = store36.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w36',
+      workerName: 'Worker36',
+      childTaskId: 'c_fresh_nometa',
+      childTitle: '无身份新单',
+      workspaceKey: keyA,
+      ts: 1500,
+      verdict: 'pass',
+      note: '直接通过'
+    })
+    const metaKeys = ['dispatchId', 'requestSpanId', 'batchId', 'childRunId', 'deliveryVersion', 'reviewedHead', 'taskType', 'followUpCount']
+    check(
+      freshNoMeta.reviewActions?.length === 1
+      && freshNoMeta.reviewActions[0].ts === 1500
+      && freshNoMeta.reviewActions[0].verdict === 'pass'
+      && freshNoMeta.reviewActions[0].note === '直接通过'
+      && metaKeys.every((k) => !(k in freshNoMeta.reviewActions[0])),
+      '36.2 不带 meta 的首次审核照常写入，reviewActions 为 1 条且无身份字段'
+    )
+
+    // 旧记录（含备注与无备注）被再次审核：旧裁决补成第一条动作
+    const upgraded1 = store36.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w36',
+      workerName: 'Worker36',
+      childTaskId: 'c_legacy_note',
+      childTitle: '旧单含备注',
+      workspaceKey: keyA,
+      ts: 2100,
+      verdict: 'pass',
+      note: '升级后复审通过',
+      meta: { dispatchId: 'dsp_upg_1', childRunId: 'run_u2', deliveryVersion: 'run:run_u2' }
+    })
+    const upgraded2 = store36.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w36',
+      workerName: 'Worker36',
+      childTaskId: 'c_legacy_nonote',
+      childTitle: '旧单无备注',
+      workspaceKey: keyA,
+      ts: 2200,
+      verdict: 'pass'
+    })
+    check(
+      upgraded1.reviewActions?.length === 2
+      && upgraded1.reviewActions[0].ts === 1100
+      && upgraded1.reviewActions[0].verdict === 'fail'
+      && upgraded1.reviewActions[0].note === '升级前的退回原因'
+      && metaKeys.every((k) => !(k in upgraded1.reviewActions[0]))
+      && upgraded1.reviewActions[1].ts === 2100
+      && upgraded1.reviewActions[1].verdict === 'pass'
+      && upgraded1.reviewActions[1].dispatchId === 'dsp_upg_1',
+      '36.3 旧记录（含 note）再次审核时把旧裁决 { ts, verdict, note } 补成第一条动作'
+    )
+    check(
+      upgraded2.reviewActions?.length === 2
+      && upgraded2.reviewActions[0].ts === 1200
+      && upgraded2.reviewActions[0].verdict === 'fail'
+      && !('note' in upgraded2.reviewActions[0])
+      && upgraded2.reviewActions[1].ts === 2200
+      && upgraded2.reviewActions[1].verdict === 'pass',
+      '36.4 旧记录（无 note）再次审核时把旧裁决 { ts, verdict } 补成第一条动作且不带空 note'
+    )
+  }
+
+  console.log('7. 断言 37｜8 条封顶、非法 meta 清洗与加载非法 reviewActions 不丢记录：')
+  {
+    const dir37 = path.join(tmpDir, 'a37-sanitize')
+    const store37 = new evoMod.WorkerReviewStore(dir37)
+
+    // 同一 childTaskId 连续审核 11 次 -> 仅保留最近 8 条（ts: 104..111）
+    let latestRec = null
+    for (let i = 1; i <= 11; i++) {
+      latestRec = store37.record({
+        leaderId: 'ag_lead',
+        workerId: 'ag_w37',
+        workerName: 'Worker37',
+        childTaskId: 'c_cap_1',
+        childTitle: '多次复审单',
+        workspaceKey: keyA,
+        ts: 100 + i,
+        verdict: i === 11 ? 'pass' : 'fail',
+        note: `第 ${i} 轮`,
+        meta: { dispatchId: 'dsp_cap', childRunId: `run_${i}`, deliveryVersion: `run:run_${i}`, followUpCount: i - 1 }
+      })
+    }
+    check(
+      store37.summarizeWorker('ag_w37').total === 1
+      && latestRec.reviewActions?.length === 8
+      && latestRec.reviewActions[0].ts === 104
+      && latestRec.reviewActions[7].ts === 111
+      && latestRec.reviewActions[7].verdict === 'pass',
+      '37.1 同一子单审核超过 8 次仅保留最近 8 条，战绩仍计 1 条'
+    )
+
+    // 非法 meta 字段清洗：超长钳制 160、空白丢弃、错误类型/非法 taskType/非法 followUpCount/未知字段丢弃，不影响写入
+    const longId = `  ${'a'.repeat(210)}  `
+    const sanitizedRec = store37.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w37',
+      workerName: 'Worker37',
+      childTaskId: 'c_bad_meta',
+      childTitle: '非法 meta 清洗单',
+      workspaceKey: keyA,
+      ts: 300,
+      verdict: 'pass',
+      note: '清洗测试',
+      meta: {
+        dispatchId: longId,
+        requestSpanId: '   ',
+        batchId: 12345,
+        childRunId: '  run_trim_ok  ',
+        deliveryVersion: '',
+        reviewedHead: null,
+        taskType: 'not_a_valid_type',
+        followUpCount: -3,
+        unexpectedExtra: 'drop-me'
+      }
+    })
+    const act1 = sanitizedRec.reviewActions?.[0] ?? {}
+    check(
+      act1.dispatchId === 'a'.repeat(160)
+      && act1.childRunId === 'run_trim_ok'
+      && !('requestSpanId' in act1)
+      && !('batchId' in act1)
+      && !('deliveryVersion' in act1)
+      && !('reviewedHead' in act1)
+      && !('taskType' in act1)
+      && !('followUpCount' in act1)
+      && !('unexpectedExtra' in act1)
+      && !('meta' in sanitizedRec),
+      '37.2 非法 meta 字段被丢弃、超长标识钳制为 160 字符且不影响写入，meta 本身不泄漏到主记录'
+    )
+
+    const floatFollowUpRec = store37.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w37',
+      workerName: 'Worker37',
+      childTaskId: 'c_bad_meta_2',
+      childTitle: '小数 followUpCount 单',
+      workspaceKey: keyA,
+      ts: 301,
+      verdict: 'fail',
+      meta: { taskType: 'bugfix', followUpCount: 1.5 }
+    })
+    const zeroFollowUpRec = store37.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w37',
+      workerName: 'Worker37',
+      childTaskId: 'c_good_zero',
+      childTitle: '零追问单',
+      workspaceKey: keyA,
+      ts: 302,
+      verdict: 'pass',
+      meta: { taskType: 'other', followUpCount: 0 }
+    })
+    check(
+      floatFollowUpRec.reviewActions?.[0]?.taskType === 'bugfix'
+      && !('followUpCount' in (floatFollowUpRec.reviewActions?.[0] ?? {}))
+      && zeroFollowUpRec.reviewActions?.[0]?.taskType === 'other'
+      && zeroFollowUpRec.reviewActions?.[0]?.followUpCount === 0,
+      '37.3 followUpCount 非整数被丢弃，0 作为合法非负整数被保留，合法 taskType 通过校验'
+    )
+
+    // 加载带非法 reviewActions 的旧文件：剔除非法元素/非数组字段，绝不丢整条记录
+    const dirCorrupt = path.join(tmpDir, 'a37-corrupt-disk')
+    fs.mkdirSync(dirCorrupt, { recursive: true })
+    const overCapActions = Array.from({ length: 10 }, (_, idx) => ({
+      ts: 500 + idx,
+      verdict: idx === 9 ? 'pass' : 'fail',
+      dispatchId: `dsp_${idx}`
+    }))
+    fs.writeFileSync(path.join(dirCorrupt, 'worker-reviews.json'), JSON.stringify({
+      schemaVersion: 1,
+      byWorker: {
+        ag_corrupt: [
+          {
+            id: 'rev_c1',
+            ts: 1000,
+            leaderId: 'ag_lead',
+            workerId: 'ag_corrupt',
+            workerName: 'Corrupt',
+            childTaskId: 'c_non_array',
+            childTitle: '非数组',
+            verdict: 'pass',
+            reviewActions: 'not-an-array'
+          },
+          {
+            id: 'rev_c2',
+            ts: 2000,
+            leaderId: 'ag_lead',
+            workerId: 'ag_corrupt',
+            workerName: 'Corrupt',
+            childTaskId: 'c_mixed_array',
+            childTitle: '混杂非法元素',
+            verdict: 'pass',
+            reviewActions: [
+              null,
+              42,
+              { ts: 'bad', verdict: 'pass' },
+              { ts: 10, verdict: 'invalid_verdict' },
+              { ts: 20, verdict: 'fail', note: '合法1', dispatchId: '  dsp_ok  ', taskType: 'bogus', followUpCount: -1, extra: 'x' },
+              { ts: 30, verdict: 'pass', note: 999, deliveryVersion: 'v'.repeat(180), taskType: 'test', followUpCount: 2 }
+            ]
+          },
+          {
+            id: 'rev_c3',
+            ts: 3000,
+            leaderId: 'ag_lead',
+            workerId: 'ag_corrupt',
+            workerName: 'Corrupt',
+            childTaskId: 'c_over_cap',
+            childTitle: '超长数组',
+            verdict: 'pass',
+            reviewActions: overCapActions
+          },
+          {
+            id: 'rev_c4',
+            ts: 4000,
+            leaderId: 'ag_lead',
+            workerId: 'ag_corrupt',
+            workerName: 'Corrupt',
+            childTaskId: 'c_all_invalid',
+            childTitle: '全非法数组',
+            verdict: 'fail',
+            reviewActions: [null, { ts: -1, verdict: 'pass' }, { ts: 1, verdict: 'nope' }]
+          }
+        ]
+      }
+    }, null, 2))
+
+    const corruptStore = new evoMod.WorkerReviewStore(dirCorrupt)
+    const loadedCorrupt = corruptStore.listRecent('ag_corrupt', undefined, 10)
+    const byChild = new Map(loadedCorrupt.map((r) => [r.childTaskId, r]))
+    const mixed = byChild.get('c_mixed_array')?.reviewActions ?? []
+    check(
+      loadedCorrupt.length === 4
+      && byChild.get('c_non_array')?.reviewActions === undefined
+      && byChild.get('c_all_invalid')?.reviewActions === undefined
+      && byChild.get('c_over_cap')?.reviewActions?.length === 8
+      && byChild.get('c_over_cap')?.reviewActions?.[0]?.ts === 502
+      && mixed.length === 2
+      && mixed[0].ts === 20 && mixed[0].dispatchId === 'dsp_ok' && !('taskType' in mixed[0]) && !('followUpCount' in mixed[0]) && !('extra' in mixed[0])
+      && mixed[1].ts === 30 && !('note' in mixed[1]) && mixed[1].deliveryVersion === 'v'.repeat(160) && mixed[1].taskType === 'test' && mixed[1].followUpCount === 2,
+      '37.4 加载带非数组/非法元素/超长 reviewActions 的旧文件不丢记录并完成形状清洗'
+    )
+  }
+
+  console.log('8. 断言 38｜getReviews 对外投影字段完整快照比对（十二字段白名单、不含 reviewActions）：')
+  {
+    const dir38 = path.join(tmpDir, 'a38-projection')
+    const store38 = new evoMod.WorkerReviewStore(dir38)
+    const revStore38 = new evoMod.AgentRevisionStore(path.join(tmpDir, 'a38-revs'))
+    const team38 = [
+      { id: 'ag_lead', name: 'Lead', backend: 'claude', color: '#4f8cff', role: '领队', subordinates: ['ag_w38'] },
+      { id: 'ag_w38', name: 'Worker38', backend: 'codex', color: '#8b95a5', role: '工程师' }
+    ]
+    const svc38 = new evoMod.TeamEvolutionService({
+      getAgents: () => team38,
+      commitAgents: () => team38,
+      reviewStore: store38,
+      revisionStore: revStore38
+    })
+
+    // 记录 1：全量 12 字段 + fail → pass 两条 reviewActions
+    store38.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w38',
+      workerName: 'Worker38',
+      childTaskId: 'c_full_12',
+      childTitle: '全量十二字段单',
+      workspaceKey: keyA,
+      ts: 1000,
+      verdict: 'fail',
+      note: '首审退回',
+      thinking: 'high',
+      isolatedWorktree: true,
+      meta: { dispatchId: 'dsp_38a', childRunId: 'run_1', deliveryVersion: 'run:run_1', followUpCount: 0 }
+    })
+    const storedFull = store38.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w38',
+      workerName: 'Worker38',
+      childTaskId: 'c_full_12',
+      childTitle: '全量十二字段单',
+      workspaceKey: keyA,
+      ts: 2000,
+      verdict: 'pass',
+      note: '复审通过',
+      thinking: 'high',
+      isolatedWorktree: true,
+      meta: { dispatchId: 'dsp_38a', childRunId: 'run_2', deliveryVersion: 'run:run_2', followUpCount: 1 }
+    })
+
+    // 记录 2：仅必填 8 字段（不含 workspaceKey/note/thinking/isolatedWorktree）+ 1 条 reviewActions
+    const storedMinimal = store38.record({
+      leaderId: 'ag_lead',
+      workerId: 'ag_w38',
+      workerName: 'Worker38',
+      childTaskId: 'c_min_8',
+      childTitle: '精简八字段单',
+      ts: 3000,
+      verdict: 'pass',
+      meta: { dispatchId: 'dsp_38b', childRunId: 'run_3', deliveryVersion: 'run:run_3' }
+    })
+
+    // 确认内部 store 确实持有 reviewActions
+    const internalList = store38.listRecent('ag_w38')
+    check(
+      internalList.find((r) => r.childTaskId === 'c_full_12')?.reviewActions?.length === 2
+      && internalList.find((r) => r.childTaskId === 'c_min_8')?.reviewActions?.length === 1,
+      '38.1 WorkerReviewStore 内部记录持有完整 reviewActions'
+    )
+
+    // 校验 getReviews 对外投影
+    const res38 = svc38.getReviews('ag_lead', 'Worker38')
+    const projected = res38.workers?.[0]?.recentRecords ?? []
+    const projMin = projected[0]
+    const projFull = projected[1]
+
+    const expectedFullSnapshot = {
+      id: storedFull.id,
+      ts: 2000,
+      leaderId: 'ag_lead',
+      workerId: 'ag_w38',
+      workerName: 'Worker38',
+      childTaskId: 'c_full_12',
+      childTitle: '全量十二字段单',
+      workspaceKey: keyA,
+      verdict: 'pass',
+      note: '复审通过',
+      thinking: 'high',
+      isolatedWorktree: true
+    }
+    const expectedMinSnapshot = {
+      id: storedMinimal.id,
+      ts: 3000,
+      leaderId: 'ag_lead',
+      workerId: 'ag_w38',
+      workerName: 'Worker38',
+      childTaskId: 'c_min_8',
+      childTitle: '精简八字段单',
+      verdict: 'pass'
+    }
+
+    const ALL_12_KEYS = [
+      'childTaskId', 'childTitle', 'id', 'isolatedWorktree', 'leaderId',
+      'note', 'thinking', 'ts', 'verdict', 'workerId', 'workerName', 'workspaceKey'
+    ]
+    const MIN_8_KEYS = [
+      'childTaskId', 'childTitle', 'id', 'leaderId', 'ts', 'verdict', 'workerId', 'workerName'
+    ]
+
+    check(
+      res38.ok === true
+      && projected.length === 2
+      && !('reviewActions' in projFull)
+      && JSON.stringify(Object.keys(projFull).sort()) === JSON.stringify(ALL_12_KEYS)
+      && JSON.stringify(projFull) === JSON.stringify(expectedFullSnapshot),
+      '38.2 全量记录经 getReviews 投影后键集合恰为改动前十二字段、值快照完全一致且不含 reviewActions'
+    )
+    check(
+      !('reviewActions' in projMin)
+      && JSON.stringify(Object.keys(projMin).sort()) === JSON.stringify(MIN_8_KEYS)
+      && JSON.stringify(projMin) === JSON.stringify(expectedMinSnapshot),
+      '38.3 精简记录经 getReviews 投影后键集合恰为实际有值的八个旧字段、不补空键且不含 reviewActions'
+    )
+  }
+
+  console.log('9. 断言 39｜record 持久化抛错时不阻断 reviewStatus 审核裁决与后续逻辑：')
+  {
+    const dir39 = path.join(tmpDir, 'a39-fail')
+    fs.mkdirSync(dir39, { recursive: true })
+
+    // 9a. 注入 writeJson 抛错：store.record 本身抛出且不污染内存；recordWorkerReviewSafely 兜底不抛出并告警
+    const failingStore = new evoMod.WorkerReviewStore(dir39, {
+      writeJson: () => { throw new Error('ENOSPC: injected persist failure') }
+    })
+    let rawThrew = false
+    try {
+      failingStore.record({
+        leaderId: 'ag_lead',
+        workerId: 'ag_w39',
+        workerName: 'Worker39',
+        childTaskId: 'c_fail_persist',
+        childTitle: '落盘失败单',
+        verdict: 'pass'
+      })
+    } catch (err) {
+      rawThrew = String(err).includes('ENOSPC')
+    }
+    check(rawThrew && failingStore.listRecent('ag_w39').length === 0, '39.1 持久化失败时 record 抛出原错且不在内存中留下未落盘脏记录')
+
+    const warns = []
+    const safeResult = evoMod.recordWorkerReviewSafely(failingStore, {
+      leaderId: 'ag_lead',
+      workerId: 'ag_w39',
+      workerName: 'Worker39',
+      childTaskId: 'c_fail_persist',
+      childTitle: '落盘失败单',
+      verdict: 'pass',
+      meta: { dispatchId: 'dsp_39' }
+    }, (msg, err) => warns.push({ msg, err: String(err) }))
+    check(
+      safeResult === null && warns.length === 1 && warns[0].err.includes('ENOSPC'),
+      '39.2 recordWorkerReviewSafely 吞掉持久化异常、输出告警并返回 null'
+    )
+
+    // 9b. 真实文件系统写失败（userDataDir 路径为普通文件）
+    const fileAsDir = path.join(tmpDir, 'a39-file-not-dir')
+    fs.writeFileSync(fileAsDir, 'occupied')
+    const fsFailStore = new evoMod.WorkerReviewStore(fileAsDir)
+    const fsWarns = []
+    const fsSafeRes = evoMod.recordWorkerReviewSafely(fsFailStore, {
+      leaderId: 'ag_lead',
+      workerId: 'ag_w39',
+      workerName: 'Worker39',
+      childTaskId: 'c_fs_fail',
+      childTitle: '真实 FS 失败单',
+      verdict: 'fail',
+      note: '测试容错'
+    }, (msg, err) => fsWarns.push({ msg, err: String(err) }))
+    check(fsSafeRes === null && fsWarns.length === 1, '39.3 真实文件系统落盘失败时 recordWorkerReviewSafely 同样不抛出并告警')
+
+    // 9c. 端到端 TaskRunner + submit_review：reviewStatus 内使用与 index.ts 相同的 recordWorkerReviewSafely，
+    // 持久化抛错后 Issue 收口与评论中继等后续逻辑照常执行、submit_review 返回 ok=true
+    const runner39Store = new TaskStore(path.join(tmpDir, 'a39-runner-store'))
+    const team39 = [
+      { id: 'ag_lead', name: 'Lead', backend: 'claude', color: '#4f8cff', role: '领队', systemPrompt: '你是领队。', subordinates: ['ag_w39'] },
+      { id: 'ag_w39', name: 'Worker39', backend: 'codex', color: '#8b95a5', role: '工程师' }
+    ]
+    const obs39 = { settled: [], commented: [], warns: [], submitRes: null }
+    const lead39Backend = {
+      id: 'lead39',
+      label: 'Lead39',
+      supportsResume: true,
+      systemPromptMode: 'native',
+      delegationTransport: 'mcp',
+      async probe() { return { ok: true, detail: 'lead39' } },
+      async start({ mcpEndpoint, events, turn }) {
+        await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Worker39', prompt: '容错测试任务' }, 1)
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
+          events.onTurnEnd({ ok: true, response: '已派单' }, turn)
+        })
+        return {
+          sessionId: 'sess_39_lead',
+          turnScoped: true,
+          async send(_content, nextTurn) {
+            obs39.submitRes = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', {
+              seq: 1,
+              verdict: 'pass',
+              note: '持久化异常时仍应审核通过'
+            }, 2)
+            queueMicrotask(() => {
+              events.onEvent({ ts: Date.now(), kind: 'final', text: '验收完成' }, nextTurn)
+              events.onTurnEnd({ ok: true, response: '验收完成' }, nextTurn)
+            })
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+    const worker39Backend = {
+      id: 'worker39',
+      label: 'Worker39',
+      supportsResume: true,
+      async probe() { return { ok: true, detail: 'worker39' } },
+      async start({ events, turn }) {
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '任务完成' }, turn)
+          events.onTurnEnd({ ok: true, response: '任务完成' }, turn)
+        })
+        return { sessionId: 'sess_39_w', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+    }
+    const runner39 = new TaskRunner(
+      runner39Store,
+      new Map([['claude', lead39Backend], ['codex', worker39Backend]]),
+      () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false })
+    )
+    runner39.attachTeam(() => team39)
+    // 与 src/main/index.ts reviewStatus 同构的接线：先走 recordWorkerReviewSafely，再走后续 Issue 收口与评论
+    runner39.attachIssueOps({
+      reviewStatus: (childId, verdict, note, meta) => {
+        const child = runner39Store.get(childId)
+        if (!child) return
+        if (child.agentId) {
+          const parent = child.parentTaskId ? runner39Store.get(child.parentTaskId) : undefined
+          const workerAgent = team39.find((a) => a.id === child.agentId)
+          evoMod.recordWorkerReviewSafely(failingStore, {
+            leaderId: parent?.agentId ?? '',
+            workerId: child.agentId,
+            workerName: workerAgent?.name ?? child.backend,
+            childTaskId: child.id,
+            childTitle: child.title,
+            workspaceKey: keyA,
+            verdict,
+            ...(note ? { note } : {}),
+            ...(meta ? { meta } : {})
+          }, (msg, err) => obs39.warns.push({ msg, err: String(err) }))
+        }
+        // 后续逻辑：Issue 收口 + 评论中继
+        obs39.settled.push({ childId, verdict })
+        if (note) obs39.commented.push({ childId, note })
+      }
+    })
+    const task39 = runner39Store.create({ title: '持久化失败容错端到端', prompt: '测试 reviewStatus 容错', workdir: wsA, backend: 'claude', agentId: 'ag_lead' })
+    runner39.enqueue(task39)
+    const done39 = await waitForStatus(runner39Store, task39.id, ['done', 'failed'])
+    check(
+      done39.status === 'done'
+      && obs39.submitRes && !obs39.submitRes.isError && obs39.submitRes.payload?.ok === true
+      && obs39.warns.length === 1 && obs39.warns[0].err.includes('ENOSPC')
+      && obs39.settled.length === 1 && obs39.settled[0].verdict === 'pass'
+      && obs39.commented.length === 1 && obs39.commented[0].note === '持久化异常时仍应审核通过',
+      '39.4 端到端 submit_review 在 record 持久化抛错时不阻断裁决，Issue 收口与评论后续逻辑照常执行'
+    )
+    await runner39.shutdown()
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

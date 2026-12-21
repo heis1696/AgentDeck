@@ -36,7 +36,7 @@ import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
 import { loadAgentGroups } from './agent-groups'
 import { loadPresets, type ApiPreset } from './presets'
 import { deriveWorkspaceKeySync } from '../shared/team-evolution'
-import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
+import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore, recordWorkerReviewSafely } from './team-evolution'
 import { InnerCouncilService, InnerCouncilStore } from './inner-council'
 import { ConsultService, ConsultStore } from './consult-service'
 import { BorrowService, BorrowStore } from './borrow-service'
@@ -1033,14 +1033,14 @@ const initMain = async (): Promise<void> => {
       timeoutMs: settings.triageTimeoutMs
     }, input))
     runner.attachIssueOps({
-      reviewStatus: (childId, verdict, note) => {
+      reviewStatus: (childId, verdict, note, meta) => {
         const child = store.get(childId)
         if (!child) return
         if (child.agentId) {
           const parent = child.parentTaskId ? store.get(child.parentTaskId) : undefined
           const workerAgent = agents.find((a) => a.id === child.agentId)
           const wsKey = deriveWorkspaceKeySync(parent?.workdir || child.workdir, child.worktree?.repoDir)
-          workerReviewStore.record({
+          recordWorkerReviewSafely(workerReviewStore, {
             leaderId: parent?.agentId ?? '',
             workerId: child.agentId,
             workerName: workerAgent?.name ?? child.backend,
@@ -1050,7 +1050,8 @@ const initMain = async (): Promise<void> => {
             verdict,
             ...(note ? { note } : {}),
             ...(child.thinking ? { thinking: child.thinking } : {}),
-            ...(child.worktree ? { isolatedWorktree: true } : {})
+            ...(child.worktree ? { isolatedWorktree: true } : {}),
+            ...(meta ? { meta } : {})
           })
         }
         if (!child.issueId) return

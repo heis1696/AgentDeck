@@ -7,6 +7,7 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { AGENT_THINKING_VALUES, type AgentThinking } from '../shared/types'
 import { isSystemAgent } from '../shared/triage'
+import { isDispatchTaskType, type ReviewActionMeta } from '../shared/dispatch-identity'
 import {
   AGENT_REVISION_RING_CAP,
   DEFAULT_MAX_GLOBAL_CLONES,
@@ -26,6 +27,7 @@ import {
   type CloneWorkerInput,
   type TeamEvolutionLimits,
   type TuneWorkerInput,
+  type WorkerReviewAction,
   type WorkerReviewRecord,
   type WorkerReviewSummary
 } from '../shared/team-evolution'
@@ -33,6 +35,126 @@ import { atomicWriteJson } from './persistence'
 import type { Agent } from './agents'
 
 const THINKING_SET = new Set<string>(AGENT_THINKING_VALUES)
+const WORKER_REVIEW_ACTIONS_CAP = 8
+const REVIEW_META_ID_MAX_CHARS = 160
+
+export type WorkerReviewRecordInput = Omit<WorkerReviewRecord, 'id' | 'ts' | 'reviewActions'> & {
+  ts?: number
+  meta?: ReviewActionMeta
+}
+
+function sanitizeReviewMetaString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const chars = Array.from(trimmed)
+  if (chars.length <= REVIEW_META_ID_MAX_CHARS) return trimmed
+  const clamped = chars.slice(0, REVIEW_META_ID_MAX_CHARS).join('').trim()
+  return clamped || undefined
+}
+
+function sanitizeReviewActionMeta(raw: unknown): ReviewActionMeta {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const obj = raw as Record<string, unknown>
+  const out: ReviewActionMeta = {}
+  const dispatchId = sanitizeReviewMetaString(obj.dispatchId)
+  if (dispatchId) out.dispatchId = dispatchId
+  const requestSpanId = sanitizeReviewMetaString(obj.requestSpanId)
+  if (requestSpanId) out.requestSpanId = requestSpanId
+  const batchId = sanitizeReviewMetaString(obj.batchId)
+  if (batchId) out.batchId = batchId
+  const childRunId = sanitizeReviewMetaString(obj.childRunId)
+  if (childRunId) out.childRunId = childRunId
+  const deliveryVersion = sanitizeReviewMetaString(obj.deliveryVersion)
+  if (deliveryVersion) out.deliveryVersion = deliveryVersion
+  const reviewedHead = sanitizeReviewMetaString(obj.reviewedHead)
+  if (reviewedHead) out.reviewedHead = reviewedHead
+  if (isDispatchTaskType(obj.taskType)) out.taskType = obj.taskType
+  if (typeof obj.followUpCount === 'number' && Number.isInteger(obj.followUpCount) && obj.followUpCount >= 0) {
+    out.followUpCount = obj.followUpCount === 0 ? 0 : obj.followUpCount
+  }
+  return out
+}
+
+function sanitizeReviewAction(raw: unknown): WorkerReviewAction | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.ts !== 'number' || !Number.isFinite(obj.ts) || obj.ts < 0) return null
+  if (obj.verdict !== 'pass' && obj.verdict !== 'fail') return null
+  const note = typeof obj.note === 'string' ? sanitizeEvolutionText(obj.note, 400) : ''
+  const meta = sanitizeReviewActionMeta(obj)
+  return {
+    ts: obj.ts,
+    verdict: obj.verdict,
+    ...(note ? { note } : {}),
+    ...meta
+  }
+}
+
+function sanitizeLoadedReviewRecord(raw: unknown): WorkerReviewRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Partial<WorkerReviewRecord> & Record<string, unknown>
+  if (typeof r.id !== 'string' || (r.verdict !== 'pass' && r.verdict !== 'fail')) return null
+  const cleaned: WorkerReviewRecord = { ...(r as WorkerReviewRecord) }
+  if (Object.prototype.hasOwnProperty.call(r, 'reviewActions')) {
+    if (Array.isArray(r.reviewActions)) {
+      const validActions = r.reviewActions
+        .map((item) => sanitizeReviewAction(item))
+        .filter((item): item is WorkerReviewAction => item !== null)
+        .slice(-WORKER_REVIEW_ACTIONS_CAP)
+      if (validActions.length > 0) cleaned.reviewActions = validActions
+      else delete cleaned.reviewActions
+    } else {
+      delete cleaned.reviewActions
+    }
+  }
+  return cleaned
+}
+
+function backfillLegacyReviewAction(prev: WorkerReviewRecord): WorkerReviewAction {
+  const ts = typeof prev.ts === 'number' && Number.isFinite(prev.ts) && prev.ts >= 0 ? prev.ts : 0
+  const note = typeof prev.note === 'string' ? sanitizeEvolutionText(prev.note, 400) : ''
+  return {
+    ts,
+    verdict: prev.verdict,
+    ...(note ? { note } : {})
+  }
+}
+
+/** 对外投影（getReviews / MCP agentdeck_worker_reviews）：显式只保留 P-1 前的十二字段集合，不暴露 reviewActions */
+function projectPublicReviewRecord(record: WorkerReviewRecord): WorkerReviewRecord {
+  return {
+    id: record.id,
+    ts: record.ts,
+    leaderId: record.leaderId,
+    workerId: record.workerId,
+    workerName: record.workerName,
+    childTaskId: record.childTaskId,
+    childTitle: record.childTitle,
+    ...(record.workspaceKey !== undefined ? { workspaceKey: record.workspaceKey } : {}),
+    verdict: record.verdict,
+    ...(record.note !== undefined ? { note: record.note } : {}),
+    ...(record.thinking !== undefined ? { thinking: record.thinking } : {}),
+    ...(record.isolatedWorktree !== undefined ? { isolatedWorktree: record.isolatedWorktree } : {})
+  }
+}
+
+/**
+ * 审核战绩写入保护包装：record 或落盘抛错时仅记录警告并返回 null，
+ * 不得阻断 Issue 状态收口、审核评论中继与后续自动合入。
+ */
+export function recordWorkerReviewSafely(
+  store: Pick<WorkerReviewStore, 'record'>,
+  input: WorkerReviewRecordInput,
+  warn: (message: string, error: unknown) => void = (message, error) => console.warn(message, error)
+): WorkerReviewRecord | null {
+  try {
+    return store.record(input)
+  } catch (error) {
+    warn('[team-evolution] 写入审核战绩失败（不阻断审核裁决与合入）:', error)
+    return null
+  }
+}
 
 interface PersistedReviewMap {
   schemaVersion: number
@@ -78,10 +200,12 @@ function summarizeWorkerRecords(workerId: string, records: ReadonlyArray<WorkerR
 
 export class WorkerReviewStore {
   private readonly file: string
+  private readonly writeJson: (file: string, value: unknown) => void
   private byWorker: Record<string, WorkerReviewRecord[]>
 
-  constructor(userDataDir: string) {
+  constructor(userDataDir: string, opts?: { writeJson?: (file: string, value: unknown) => void }) {
     this.file = path.join(userDataDir, 'worker-reviews.json')
+    this.writeJson = opts?.writeJson ?? atomicWriteJson
     this.byWorker = this.load()
   }
 
@@ -93,7 +217,8 @@ export class WorkerReviewStore {
       for (const [workerId, list] of Object.entries(raw.byWorker)) {
         if (!Array.isArray(list)) continue
         clean[workerId] = list
-          .filter((r): r is WorkerReviewRecord => !!r && typeof r === 'object' && typeof r.id === 'string' && (r.verdict === 'pass' || r.verdict === 'fail'))
+          .map((r) => sanitizeLoadedReviewRecord(r))
+          .filter((r): r is WorkerReviewRecord => r !== null)
           .slice(-WORKER_REVIEW_RING_CAP)
       }
       return clean
@@ -102,24 +227,58 @@ export class WorkerReviewStore {
     }
   }
 
-  private persist(): void {
-    atomicWriteJson(this.file, { schemaVersion: 1, byWorker: this.byWorker })
+  private persist(byWorker: Record<string, WorkerReviewRecord[]>): void {
+    this.writeJson(this.file, { schemaVersion: 1, byWorker })
   }
 
-  record(input: Omit<WorkerReviewRecord, 'id' | 'ts'> & { ts?: number }): WorkerReviewRecord {
-    const entry: WorkerReviewRecord = {
-      ...input,
-      id: `rev_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`,
-      ts: input.ts ?? Date.now(),
-      ...(input.note ? { note: sanitizeEvolutionText(input.note, 400) } : {})
+  record(input: WorkerReviewRecordInput): WorkerReviewRecord {
+    const now = Date.now()
+    const ts = typeof input.ts === 'number' && Number.isFinite(input.ts) && input.ts >= 0 ? input.ts : now
+    const sanitizedNote = input.note ? sanitizeEvolutionText(input.note, 400) : ''
+    const sanitizedMeta = sanitizeReviewActionMeta(input.meta)
+    const currentAction: WorkerReviewAction = {
+      ts,
+      verdict: input.verdict,
+      ...(sanitizedNote ? { note: sanitizedNote } : {}),
+      ...sanitizedMeta
     }
+
     const current = this.byWorker[input.workerId] ?? []
+    const replaced = input.childTaskId
+      ? current.filter((r) => r.childTaskId === input.childTaskId)
+      : []
+    const prevActions = replaced.flatMap((prev) => (
+      prev.reviewActions && prev.reviewActions.length > 0
+        ? prev.reviewActions
+        : [backfillLegacyReviewAction(prev)]
+    ))
+    const reviewActions = [...prevActions, currentAction].slice(-WORKER_REVIEW_ACTIONS_CAP)
+
+    const entry: WorkerReviewRecord = {
+      id: `rev_${now.toString(36)}_${randomBytes(3).toString('hex')}`,
+      ts,
+      leaderId: input.leaderId,
+      workerId: input.workerId,
+      workerName: input.workerName,
+      childTaskId: input.childTaskId,
+      childTitle: input.childTitle,
+      ...(input.workspaceKey ? { workspaceKey: input.workspaceKey } : {}),
+      verdict: input.verdict,
+      ...(sanitizedNote ? { note: sanitizedNote } : {}),
+      ...(input.thinking ? { thinking: input.thinking } : {}),
+      ...(input.isolatedWorktree !== undefined ? { isolatedWorktree: input.isolatedWorktree } : {}),
+      reviewActions
+    }
     // 同一 childTaskId 经追问二次审核时按最终裁决就地替换并移至尾部，避免 1 单计成多单或残留已翻盘的旧 fail
     const deduped = input.childTaskId
       ? current.filter((r) => r.childTaskId !== input.childTaskId)
       : current
-    this.byWorker[input.workerId] = [...deduped, entry].slice(-WORKER_REVIEW_RING_CAP)
-    this.persist()
+    const nextByWorker: Record<string, WorkerReviewRecord[]> = {
+      ...this.byWorker,
+      [input.workerId]: [...deduped, entry].slice(-WORKER_REVIEW_RING_CAP)
+    }
+    this.persist(nextByWorker)
+    this.byWorker = nextByWorker
     return entry
   }
 
@@ -271,7 +430,7 @@ export class TeamEvolutionService {
         scope: !w.derivedFrom ? 'prototype' : (w.workspaceKeys?.length ? 'workspace' : 'global'),
         locked: w.locked === true,
         summary: this.opts.reviewStore.summarizeWorker(w.id, workspaceKey),
-        recentRecords: this.opts.reviewStore.listRecent(w.id, workspaceKey, 10)
+        recentRecords: this.opts.reviewStore.listRecent(w.id, workspaceKey, 10).map(projectPublicReviewRecord)
       }))
     }
   }
