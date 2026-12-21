@@ -804,7 +804,7 @@ P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegat
 
 ### 5.4 P-1 施工记录（2026-12-21）
 
-施工：N基米（临时队员，edit）六张单；审核与收口：领队。集成在独立工作树的 `p1-integration` 分支上完成（基于 `15d809e`，仅本地），主工作区未保留 P-1 改动。
+施工：N基米（临时队员，edit）六张单；审核与收口：领队。集成在独立工作树的 `p1-integration` 分支上完成（仅本地）：先基于 `15d809e` 集成并验证，另一项工作提交为 `02b0f05` 后变基到其上并重新验证。主工作区未保留 P-1 改动。
 
 **集成方式的变化**
 
@@ -853,13 +853,13 @@ P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegat
 9. `WorkerReviewStore.record` 改为落盘成功后再更新内存；改动前是先更新内存再落盘，落盘抛错会一路抛到审核路径。
 10. 桌面与 sidecar 的 `issues.create` 也拒收四个内部身份字段。
 
-**集成验证**（`p1-integration` 工作树，2026-12-21）
+**集成验证**（`p1-integration` 工作树，2026-12-21；下列各项在 `15d809e` 基线上跑过一遍，变基到 `02b0f05` 后除 `smoke:consult`、`smoke:inner-council`、`smoke:round`、`smoke:continue`、`smoke:ipc-validation`、`smoke:session-mcp`、`smoke:persistence-lock`、`smoke:borrow` 外又重跑一遍，另加对方的 `smoke:git-workbench`，结果一致。变基时只有 `package.json` 的冒烟脚本行有冲突，两边的脚本都保留）
 
 通过：`typecheck`、`build`、`check:architecture`、`check:design -- --check-baseline`、`smoke:stage6`、`smoke`、`smoke:lifecycle`、`smoke:delegate`、`smoke:delegate-reject`、`smoke:delegate-followup`、`smoke:delegate-mutation`、`smoke:dispatch-ack`、`smoke:dispatch-identity`、`smoke:dispatch-runtime`、`smoke:mcp-delegation`、`smoke:mcp-ask-user`、`smoke:session-mcp`、`smoke:sidecar`、`smoke:retry`、`smoke:team-evolution`、`smoke:runtime-analytics`、`smoke:family-relay`、`smoke:goal`、`smoke:run-ownership`、`smoke:persistence-lock`、`smoke:migration`、`smoke:task-service`、`smoke:prompts`、`smoke:pending-followup`、`smoke:issue-transfer`、`smoke:queue-recovery`、`smoke:turn-model`、`smoke:ui`（含新增的 `smoke-ui-dispatch-fact`）、`smoke:consult`、`smoke:inner-council`、`smoke:round`、`smoke:continue`、`smoke:ipc-validation`。
 
 两项需要说明：
 
-- `smoke:delegate` 第一次在主流程失败（「领队 done（running）」，脚本里写死 20 秒等待），重跑全部通过，含队员在隔离工作树里失败过的场景 Q 以及其后的 R–U。一败一过，按时序抖动处理，没有证据把它归到 P-1，也没有做耗时对照。
+- `smoke:delegate` 第一次在主流程失败（「领队 done（running）」，脚本里写死 20 秒等待），重跑全部通过，含队员在隔离工作树里失败过的场景 Q 以及其后的 R–U；变基后第三次跑也一次通过。失败那次机器上同时有另一项工作在跑，按时序抖动处理，没有证据把它归到 P-1，也没有做耗时对照。
 - `smoke:borrow` 场景 7 超时。在 `15d809e` 上另建对照工作树跑同一脚本，失败位置与通过的断言行完全相同，属链接工作树下的既有环境问题。
 
 没有跑：`smoke:all`、`smoke:worktrees`、主工作区里的任何验证。
@@ -872,7 +872,7 @@ P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegat
 - **sidecar 运行形态不写审核战绩。** `SidecarRuntime` 没有接 `attachIssueOps`，P-1 之前就是如此。
 - **每次受理多两到三次整份任务索引写入**（受理、结算、子单启动时的执行尝试）。队员在一次取证里量到 9 次合计 97 毫秒，没有做系统的耗时对照。
 - **稳定请求键仍只是候选键**，`taskType` 与 `dispatchDecision` 仍只有 MCP 通道可填（见 §5.3 偏差 3、8）。
-- 前两项本应原单返工，但换 Run 后原单不可追问；新派单又会把主工作区里另一项工作的未提交改动回放进基线，所以留到主工作区空出来之后再派。
+- 前两项本应原单返工，但换 Run 后原单不可追问，当时新派单又会把主工作区里另一项工作的未提交改动回放进基线。现在主工作区已空出，待 P-1 并回 main 后另派一张小单处理。
 
 ---
 
