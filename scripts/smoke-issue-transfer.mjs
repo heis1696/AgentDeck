@@ -559,6 +559,99 @@ try {
     }
   }
 
+  // 6. P-1 断言 29：跨队长转接（resolveTransferTask）创建期继承来源 requestSpanId 与派生自身 segmentId；办公室/会议来源不盖戳
+  {
+    const { deriveSegmentId } = await load('src/shared/dispatch-identity.ts', 'dispatch-identity')
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'transfer-p1-29-'))
+    try {
+      const tStore = new TaskStore(tDir)
+      const stampedSource = tStore.create({
+        title: '带跨度源任务',
+        prompt: '源任务',
+        workdir: '',
+        backend: 'zcode',
+        agentId: 'old',
+        issueId: 'iss_p1_29_a',
+        requestSpanId: 'rsp_p1_29_origin',
+        segmentId: 'seg_source_orig'
+      })
+      tStore.update(stampedSource.id, { status: 'done', runId: 'run_p1_29', endedAt: Date.now() })
+      const transferred = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: stampedSource.id,
+        issueId: 'iss_p1_29_a',
+        expectedRunId: 'run_p1_29',
+        title: '转接后继',
+        prompt: '承接任务',
+        workdir: '',
+        agentId: 'new',
+        backend: 'agy',
+        handoff: '交接摘要',
+        transfer: { fromTaskId: stampedSource.id, fromAgentId: 'old', toAgentId: 'new', fromBackend: 'zcode', toBackend: 'agy', transferredAt: Date.now() }
+      })
+      assert.equal(transferred.ok, true, 'P1-29 resolveTransferTask succeeded')
+      assert.equal(transferred.task.requestSpanId, 'rsp_p1_29_origin', 'P1-29 转接后继继承来源任务当时的 requestSpanId')
+      assert.equal(transferred.task.segmentId, deriveSegmentId(transferred.task.id), 'P1-29 转接后继 segmentId 为自身派生 seg_<id>')
+      assert.notEqual(transferred.task.segmentId, stampedSource.segmentId, 'P1-29 转接后继 segmentId 与源任务不同')
+
+      // 办公室/会议来源转接不盖戳
+      const officeSource = tStore.create({
+        title: '办公室源',
+        prompt: 'office',
+        workdir: '',
+        backend: 'zcode',
+        agentId: 'old',
+        issueId: 'iss_p1_29_office',
+        officeAgentId: 'old',
+        requestSpanId: 'rsp_should_not_inherit'
+      })
+      tStore.update(officeSource.id, { status: 'done', runId: 'run_p1_29_off', endedAt: Date.now() })
+      const officeTransfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: officeSource.id,
+        issueId: 'iss_p1_29_office',
+        expectedRunId: 'run_p1_29_off',
+        title: '办公室转接',
+        prompt: 'office next',
+        workdir: '',
+        agentId: 'new',
+        backend: 'agy',
+        handoff: '摘要',
+        transfer: { fromTaskId: officeSource.id, fromAgentId: 'old', toAgentId: 'new', fromBackend: 'zcode', toBackend: 'agy', transferredAt: Date.now() }
+      })
+      assert.equal(officeTransfer.ok, true)
+      assert.equal(officeTransfer.task.requestSpanId, undefined, 'P1-29 办公室来源转接不继承 requestSpanId')
+      assert.equal(officeTransfer.task.segmentId, undefined, 'P1-29 办公室来源转接不生成 segmentId')
+
+      const meetingSource = tStore.create({
+        title: '会议源',
+        prompt: 'meeting',
+        workdir: '',
+        backend: 'zcode',
+        agentId: 'old',
+        issueId: 'iss_p1_29_meeting',
+        meetingId: 'mtg_1',
+        requestSpanId: 'rsp_meeting_not_inherit'
+      })
+      tStore.update(meetingSource.id, { status: 'done', runId: 'run_p1_29_mtg', endedAt: Date.now() })
+      const meetingTransfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: meetingSource.id,
+        issueId: 'iss_p1_29_meeting',
+        expectedRunId: 'run_p1_29_mtg',
+        title: '会议转接',
+        prompt: 'meeting next',
+        workdir: '',
+        agentId: 'new',
+        backend: 'agy',
+        handoff: '摘要',
+        transfer: { fromTaskId: meetingSource.id, fromAgentId: 'old', toAgentId: 'new', fromBackend: 'zcode', toBackend: 'agy', transferredAt: Date.now() }
+      })
+      assert.equal(meetingTransfer.ok, true)
+      assert.equal(meetingTransfer.task.requestSpanId, undefined, 'P1-29 会议来源转接不继承 requestSpanId')
+      assert.equal(meetingTransfer.task.segmentId, undefined, 'P1-29 会议来源转接不生成 segmentId')
+    } finally {
+      fs.rmSync(tDir, { recursive: true, force: true })
+    }
+  }
+
   console.log('issue transfer smoke passed')
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })

@@ -638,8 +638,8 @@ export interface DelegationContext {
   }
   pushTask: (taskId: string) => void
   pushEvent: (taskId: string, e: TaskEvent) => void
-  /** 审核子任务（pass → done，fail → blocked） */
-  applyReview?: (childId: string, verdict: 'pass' | 'fail', note?: string) => void
+  /** 审核子任务（pass → done，fail → blocked；第四参为审核所针对的子单版本期望） */
+  applyReview?: (childId: string, verdict: 'pass' | 'fail', note?: string, expectedChild?: TaskExpectation) => void
   /** Issue 评论（队员全文报告与回灌失败兜底的落点）。返回 null = Issue 不存在，未送达——
    *  调用方必须降级到任务证据/事件通道，绝不静默丢弃。 */
   addIssueComment?: (issueId: string, text: string) => IssueCommentLike | null
@@ -1540,7 +1540,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
           note(`单 #${seq} 未出审核结论，保留人工审核`)
           continue
         }
-        ctx.applyReview?.(childId, review.verdict, review.note)
+        ctx.applyReview?.(childId, review.verdict, review.note, sentExpected)
         reviewVerdicts.set(childId, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seq} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
         if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
@@ -2895,7 +2895,7 @@ export async function createDelegationSession(
           note(`单 #${seqNo} 未出审核结论，保留人工审核`)
           continue
         }
-        ctx.applyReview?.(id, review.verdict, review.note)
+        ctx.applyReview?.(id, review.verdict, review.note, sentExpected)
         state.reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
         if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {

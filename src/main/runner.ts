@@ -1,7 +1,35 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { ReviewActionMeta } from '../shared/dispatch-identity'
+import {
+  clampDispatchText,
+  closeRequestSpan,
+  createDispatchBatchId,
+  createDispatchId,
+  createRequestSpanId,
+  deriveSegmentId,
+  DISPATCH_DECISION_REASON_MAX_CHARS,
+  isDispatchDecision,
+  makePromptExcerpt,
+  markSpanDegraded,
+  openRequestSpan,
+  recordDispatchAbandoned,
+  recordDispatchAccepted,
+  recordDispatchAttempt,
+  recordDispatchBuildFailed,
+  recordDispatchDecision,
+  recordDispatchDedupHit,
+  recordDispatchInvestigation,
+  recordDispatchLinked,
+  recordDispatchRejection,
+  type DispatchAttemptKind,
+  type DispatchLedger,
+  type DispatchRecord,
+  type RequestSpanCloseState,
+  type RequestSpanStamp,
+  type ReviewActionMeta
+} from '../shared/dispatch-identity'
+import { computeDispatchRequestKey, computePromptDigest } from './dispatch-ledger'
 import path from 'node:path'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
@@ -14,7 +42,7 @@ import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspac
 import { buildTaskLookup, normalizeRelayConclusion, resolveFamilyId, type FamilyMeetingLike, type FamilyNoteActor, type FamilyNoteMutationResult, type FamilyNoteRunnerPort } from '../shared/family'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
+import { sameExecutionOwner, type DispatchLedgerMutationResult, type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { resolveAttachedMcpServers } from './backends/mcp-injection'
@@ -75,7 +103,7 @@ import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMet
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
-import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
+import { ChildSpawner, type DispatchTelemetryPort, type TaskCreator } from './execution/child-spawner'
 import { raceDispatchAck } from './execution/dispatch-ack'
 import { waitForChildTasks, type ChildWaitTuning } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
@@ -235,6 +263,14 @@ export class TaskRunner {
   private readonly backgroundObserver: BackgroundTaskObserver
   /** B3 明确继承关系的自动重试谱系（taskId → 触发自动重试的失败 runId），仅允许自动重试换绑原调查监测 */
   private readonly pendingAutoRetryFromRun = new Map<string, string>()
+  /** P-1 本次运行对应的被重试源 Run（taskId → { runId, retryOfRunId }），供受理记录写 retryOfRunId */
+  private readonly runRetryOrigin = new Map<string, { runId: string; retryOfRunId: string }>()
+  /** P-1 领队当前逻辑回合（由 openTurn 签发更新，与 seenKeys / takeEarlySpawns 严格解耦） */
+  private readonly activeLogicalTurns = new Map<string, { runId: string; turnId: string }>()
+  /** P-1 领队当前逻辑回合的惰性派单批次（同一逻辑回合复用，下一逻辑回合开启后轮换） */
+  private readonly activeDispatchBatches = new Map<string, { runId: string; turnId?: string; batchId: string }>()
+  /** P-1 派单账写入失败后的内存降级待补标集合（taskId → Set<requestSpanId>） */
+  private readonly pendingDegradedSpans = new Map<string, Set<string>>()
   /** B3 调查子单首次排队待启动登记：仅建单时尚未运行、未经取消/移动/重跑的原调查单可在首次 runTask 绑定到原监测，防人工重跑冒领 */
   private readonly pendingInitialInvestigationRun = new Set<string>()
   /** H1 自动重试重新排队但尚未启动新运行即被取消的明确谱系（monitorId → 原绑定 runId + 取消快照版本期望），
@@ -600,7 +636,8 @@ export class TaskRunner {
       ledger: this.delegateLedger,
       monitorManager: this.monitorManager,
       emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected),
-      onInvestigationRound: (taskId, claim) => this.recordInvestigationRound(taskId, claim)
+      onInvestigationRound: (taskId, claim) => this.recordInvestigationRound(taskId, claim),
+      dispatchTelemetry: this.createDispatchTelemetryPort()
     })
     this.permissionBroker = new PermissionBroker((taskId, request) => {
       send('task:permission', { taskId, request })
@@ -708,9 +745,360 @@ export class TaskRunner {
     this.onTaskChanged?.(task)
     this.ports.send('task:updated', task)
   }
+  /** 纯派单账变更的窄推送（只发 task:updated，不刷新权限版本、不唤醒接力调度、不结算借调、不触发 onTaskChanged） */
+  private emitTaskUpdated(task: Task) {
+    this.ports.send('task:updated', task)
+  }
+  /** 办公室会话、会议会话及其下属子单一律不盖调度跨度戳、不建派单账 */
+  private isDispatchIdentityExempt(task: Task): boolean {
+    if (isOfficeTask(task) || task.meetingId) return true
+    if (task.parentTaskId) {
+      const parent = this.store.get(task.parentTaskId)
+      if (parent && (isOfficeTask(parent) || parent.meetingId)) return true
+    }
+    return false
+  }
+  /** 与 P-0 A1 锚点同一口径：此刻本任务是领队且名下有可派队员 */
+  private isLeaderCapable(task: Task, backend: AgentBackend | undefined): boolean {
+    if (!backend || this.isDispatchIdentityExempt(task)) return false
+    const host = this.resolveHostContext(task, backend)
+    if (host.office || host.isCouncil || host.isConsult || host.isInvestigation) return false
+    return host.roleKind === 'leader' && host.subs.length > 0
+  }
+  private buildRequestSpanStamp(spanId: string, opened: boolean, leaderCapable: boolean): RequestSpanStamp {
+    return {
+      id: spanId,
+      ...(opened ? { opened: true as const } : {}),
+      ...(leaderCapable ? { leaderCapable: true as const } : {})
+    }
+  }
+  /** 纯事务内补投影辅助（零额外 store 读）：仅当跨度等于当前指针且账中缺失时补一条 inherited 投影 */
+  private ensureSpanProjectionIfCurrent(
+    ledger: DispatchLedger | undefined,
+    task: Task,
+    spanId: string,
+    opts: { runId?: string; leaderCapable?: boolean; exempt?: boolean }
+  ): DispatchLedger | undefined {
+    if (!spanId || opts.exempt || isOfficeTask(task) || task.meetingId) return ledger
+    if (ledger?.spans.some((s) => s.id === spanId)) return ledger
+    if (task.requestSpanId?.trim() !== spanId) return ledger
+    const segmentId = task.segmentId?.trim() || deriveSegmentId(task.id)
+    return openRequestSpan(ledger, {
+      id: spanId,
+      segmentId,
+      origin: 'inherited',
+      ...(task.trigger ? { trigger: task.trigger } : {}),
+      openedAt: Date.now(),
+      ...(opts.runId ? { openedRunId: opts.runId } : {}),
+      ...(opts.leaderCapable ? { leaderCapable: true } : {})
+    })
+  }
+  /** 旁路派单账写入单点：统一经 store.tryMutateDispatchLedger 原子提交；失败不抛错、尽力标记 degraded；
+   *  纯账变更只发窄 task:updated 推送（不走 pushTask）。 */
+  private mutateDispatchLedgerBestEffort(
+    taskId: string,
+    spanId: string | undefined,
+    reducer: (ledger: DispatchLedger | undefined, task: Task) => DispatchLedger | undefined,
+    opts: { notify?: boolean; expected?: TaskExpectation; leaderCapable?: boolean; exempt?: boolean; runId?: string } = {}
+  ): DispatchLedgerMutationResult {
+    const applyPendingDegraded = (next: DispatchLedger | undefined): DispatchLedger | undefined => {
+      const pending = this.pendingDegradedSpans.get(taskId)
+      if (!pending || !pending.size || !next) return next
+      let cur: DispatchLedger = next
+      for (const sid of pending) cur = markSpanDegraded(cur, sid)
+      return cur
+    }
+    const clearAppliedDegraded = (ledger: DispatchLedger | undefined) => {
+      const pending = this.pendingDegradedSpans.get(taskId)
+      if (!pending || !pending.size || !ledger) return
+      for (const sid of [...pending]) {
+        if (ledger.spans.some((s) => s.id === sid && s.degraded === true)) pending.delete(sid)
+      }
+      if (pending.size === 0) this.pendingDegradedSpans.delete(taskId)
+    }
+
+    const res = this.store.tryMutateDispatchLedger(
+      taskId,
+      (current, task) => applyPendingDegraded(reducer(current, task)),
+      opts.expected
+    )
+    if (res.ok) {
+      clearAppliedDegraded(res.ledger)
+      if (res.changed && res.task && opts.notify !== false) {
+        this.emitTaskUpdated(res.task)
+      }
+      return res
+    }
+
+    let degradedSpanId = spanId?.trim()
+    if (!degradedSpanId) {
+      try { degradedSpanId = this.store.get(taskId)?.requestSpanId?.trim() } catch {}
+    }
+    if (degradedSpanId) {
+      let set = this.pendingDegradedSpans.get(taskId)
+      if (!set) {
+        set = new Set()
+        this.pendingDegradedSpans.set(taskId, set)
+      }
+      set.add(degradedSpanId)
+      const fallback = this.store.tryMutateDispatchLedger(taskId, (current, task) => {
+        const base = this.ensureSpanProjectionIfCurrent(current, task, degradedSpanId!, {
+          runId: opts.runId ?? task.runId,
+          leaderCapable: opts.leaderCapable,
+          exempt: opts.exempt
+        })
+        return applyPendingDegraded(base)
+      })
+      if (fallback.ok) {
+        clearAppliedDegraded(fallback.ledger)
+        if (fallback.changed && fallback.task && opts.notify !== false) {
+          this.emitTaskUpdated(fallback.task)
+        }
+      }
+    }
+    return res
+  }
+  /** 按当前逻辑回合（openTurn 签发）惰性解析或创建 batchId；同一逻辑回合内所有受理复用同一 batchId */
+  private resolveBatchForAccept(taskId: string, originRunId: string): { batchId: string; originTurnId?: string } {
+    const logical = this.activeLogicalTurns.get(taskId)
+    const turnId = logical && logical.runId === originRunId ? logical.turnId : undefined
+    const existing = this.activeDispatchBatches.get(taskId)
+    if (existing && existing.runId === originRunId && existing.turnId === turnId) {
+      return { batchId: existing.batchId, ...(turnId ? { originTurnId: turnId } : {}) }
+    }
+    const batchId = createDispatchBatchId()
+    this.activeDispatchBatches.set(taskId, { runId: originRunId, ...(turnId ? { turnId } : {}), batchId })
+    return { batchId, ...(turnId ? { originTurnId: turnId } : {}) }
+  }
+  private clearRunDispatchTransientState(taskId: string, runId: string) {
+    if (this.activeLogicalTurns.get(taskId)?.runId === runId) this.activeLogicalTurns.delete(taskId)
+    if (this.activeDispatchBatches.get(taskId)?.runId === runId) this.activeDispatchBatches.delete(taskId)
+    if (this.runRetryOrigin.get(taskId)?.runId === runId) this.runRetryOrigin.delete(taskId)
+  }
+  /** 构造注入给 ChildSpawner 的旁路派单账窄端口 */
+  private createDispatchTelemetryPort(): DispatchTelemetryPort {
+    return {
+      recordAccepted: (input) => {
+        const leader = this.store.get(input.taskId)
+        if (!leader || this.isDispatchIdentityExempt(leader)) return null
+        const spanId = leader.requestSpanId?.trim()
+        if (!spanId) return null
+        const segmentId = leader.segmentId?.trim() || deriveSegmentId(leader.id)
+        const leaderCapable = this.isLeaderCapable(leader, this.backends.get(leader.backend))
+        const { batchId, originTurnId } = this.resolveBatchForAccept(input.taskId, input.originRunId)
+        const retryEntry = this.runRetryOrigin.get(input.taskId)
+        const retryOfRunId = retryEntry && retryEntry.runId === input.originRunId ? retryEntry.retryOfRunId : undefined
+        const dispatchId = createDispatchId()
+        const promptDigest = computePromptDigest(input.prompt)
+        const promptExcerpt = makePromptExcerpt(input.prompt)
+        const now = Date.now()
+        let committedIdentity: { dispatchId: string; requestSpanId: string; segmentId: string; batchId: string } | null = null
+        const res = this.mutateDispatchLedgerBestEffort(
+          input.taskId,
+          spanId,
+          (ledger, latestTask) => {
+            if (isOfficeTask(latestTask) || latestTask.meetingId) return ledger
+            const liveSpanId = latestTask.requestSpanId?.trim()
+            if (!liveSpanId) return ledger
+            const liveSegmentId = latestTask.segmentId?.trim() || deriveSegmentId(latestTask.id)
+            const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, liveSpanId, {
+              runId: input.originRunId,
+              leaderCapable,
+              exempt: false
+            })
+            const requestKey = computeDispatchRequestKey({
+              leaderTaskId: input.taskId,
+              requestSpanId: liveSpanId,
+              segmentId: liveSegmentId,
+              agentId: input.requestKeyAgentId,
+              prompt: input.prompt
+            })
+            const next = recordDispatchAccepted(base, {
+              dispatchId,
+              requestSpanId: liveSpanId,
+              batchId,
+              originRunId: input.originRunId,
+              ...(originTurnId ? { originTurnId } : {}),
+              ...(retryOfRunId ? { retryOfRunId } : {}),
+              requestKey,
+              channel: input.channel,
+              ...(input.borrowId ? { borrowId: input.borrowId } : {}),
+              to: input.to,
+              ...(input.agentId ? { agentId: input.agentId } : {}),
+              promptDigest,
+              promptExcerpt,
+              ...(input.taskType ? { taskType: input.taskType } : {}),
+              acceptedAt: now
+            })
+            if (next !== ledger) {
+              committedIdentity = { dispatchId, requestSpanId: liveSpanId, segmentId: liveSegmentId, batchId }
+            }
+            return next
+          },
+          { leaderCapable, exempt: false, runId: input.originRunId }
+        )
+        return res.ok ? committedIdentity : null
+      },
+      recordLinked: (taskId, requestSpanId, dispatchId, childTaskId, linkedAt) => {
+        this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
+          recordDispatchLinked(ledger, { dispatchId, childTaskId, linkedAt })
+        )
+      },
+      recordBuildFailed: (taskId, requestSpanId, dispatchId, failReason) => {
+        this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
+          recordDispatchBuildFailed(ledger, { dispatchId, ...(failReason ? { failReason } : {}) })
+        )
+      },
+      recordAbandoned: (taskId, requestSpanId, dispatchId, reason) => {
+        this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
+          recordDispatchAbandoned(ledger, { dispatchId, ...(reason ? { reason } : {}) })
+        )
+      },
+      recordGuardRejection: (taskId, requestSpanId, reason, at) => {
+        const leader = this.store.get(taskId)
+        if (!leader || this.isDispatchIdentityExempt(leader)) return
+        const leaderCapable = this.isLeaderCapable(leader, this.backends.get(leader.backend))
+        this.mutateDispatchLedgerBestEffort(
+          taskId,
+          requestSpanId,
+          (ledger, latestTask) => {
+            const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, requestSpanId, {
+              runId: latestTask.runId,
+              leaderCapable,
+              exempt: false
+            })
+            return recordDispatchRejection(base, { requestSpanId, code: 'guard', reason, at })
+          },
+          { leaderCapable, exempt: false }
+        )
+      },
+      recordDedupHit: (taskId, requestSpanId, childTaskId, dispatchId) => {
+        this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
+          recordDispatchDedupHit(ledger, { childTaskId, ...(dispatchId ? { dispatchId } : {}) })
+        )
+      }
+    }
+  }
+  /** 判定指定跨度是否存在未完成、未送达、失败未恢复（含自动重试退避中）的交付；只读账与子 Task 现有字段 */
+  private hasOutstandingDeliveries(
+    prevSpanId: string,
+    ledger: DispatchLedger | undefined,
+    childTasks: readonly Task[]
+  ): boolean {
+    const childrenById = new Map(childTasks.map((c) => [c.id, c]))
+    const spanRecords = (ledger?.records ?? []).filter((r) => r.requestSpanId === prevSpanId)
+    const isChildResolved = (child: Task, rec?: DispatchRecord): boolean => {
+      if (child.status === 'queued' || child.status === 'running') return false
+      if (child.status === 'failed') return false
+      if (child.status === 'done') {
+        if (child.delegateSourceRunId && !child.delegateDeliveredAt) {
+          if (rec?.channel === 'borrow' && rec.borrowId && this.borrowService?.get(rec.borrowId)?.status === 'done') {
+            return true
+          }
+          return false
+        }
+        return true
+      }
+      if (child.status === 'cancelled') {
+        if (child.delegateSourceRunId && !child.delegateDeliveredAt) return false
+        return true
+      }
+      return false
+    }
+    const recoveredRequestKeys = new Set<string>()
+    for (const rec of spanRecords) {
+      if (rec.state !== 'linked' || !rec.childTaskId) continue
+      const child = childrenById.get(rec.childTaskId)
+      if (child && child.status === 'done' && isChildResolved(child, rec)) {
+        recoveredRequestKeys.add(rec.requestKey)
+      }
+    }
+    const checkedChildIds = new Set<string>()
+    for (const rec of spanRecords) {
+      if (rec.state === 'accepted') return true
+      if (rec.state === 'abandoned') continue
+      if (rec.state === 'build_failed') {
+        if (!recoveredRequestKeys.has(rec.requestKey)) return true
+        continue
+      }
+      if (rec.state === 'linked') {
+        if (!rec.childTaskId) return true
+        checkedChildIds.add(rec.childTaskId)
+        const child = childrenById.get(rec.childTaskId)
+        if (!child) continue
+        if (child.status === 'failed' && !this.isChildTerminalSettled(child)) return true
+        if (child.status === 'failed' && !recoveredRequestKeys.has(rec.requestKey)) return true
+        if (!isChildResolved(child, rec)) return true
+      }
+    }
+    for (const child of childTasks) {
+      if (checkedChildIds.has(child.id)) continue
+      if (child.requestSpanId !== prevSpanId) continue
+      if (child.investigation || child.council || child.consult) continue
+      if (!isChildResolved(child)) return true
+    }
+    return false
+  }
+  /** 子单两处认领成功后向父单派单账幂等回写执行尝试（静默落空，不触发接力调度、借调结算或 Issue 评论） */
+  private recordChildDispatchAttempt(
+    child: Task,
+    childRunId: string,
+    entry: 'run' | 'followup',
+    opts: { isAutoRetry?: boolean; followUpOrigin?: 'user' } = {}
+  ): void {
+    const parentTaskId = child.parentTaskId?.trim()
+    const dispatchId = child.dispatchId?.trim()
+    if (!parentTaskId || !dispatchId || !childRunId) return
+    const parent = this.store.get(parentTaskId)
+    if (!parent || this.isDispatchIdentityExempt(parent)) return
+    const targetRecord = parent.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+    const fallbackSpanId = targetRecord?.requestSpanId ?? child.requestSpanId?.trim() ?? parent.requestSpanId?.trim()
+    const startedAt = child.startedAt ?? Date.now()
+    this.mutateDispatchLedgerBestEffort(parentTaskId, fallbackSpanId, (ledger) => {
+      if (!ledger) return ledger
+      const rec = ledger.records.find((r) => r.dispatchId === dispatchId)
+      if (!rec) return ledger
+      const hasAttempts = Boolean(rec.attempts?.first || (rec.attempts?.recent.length ?? 0) > 0)
+      const kind: DispatchAttemptKind = !hasAttempts
+        ? 'initial'
+        : entry === 'followup'
+          ? (opts.followUpOrigin === 'user' ? 'user_followup' : 'followup')
+          : (opts.isAutoRetry ? 'auto_retry' : 'rerun')
+      return recordDispatchAttempt(ledger, {
+        dispatchId,
+        childTaskId: child.id,
+        childRunId,
+        kind,
+        startedAt
+      })
+    })
+  }
+  /** 构造审核动作身份元数据（子单无 dispatchId 时返回 undefined，不传第四参；不新增 Git 探测或等待） */
+  private buildReviewActionMeta(childId: string, childExpected?: TaskExpectation): ReviewActionMeta | undefined {
+    const child = this.store.get(childId)
+    const dispatchId = child?.dispatchId?.trim()
+    if (!child || !dispatchId) return undefined
+    const parent = child.parentTaskId ? this.store.get(child.parentTaskId) : undefined
+    const rec = parent?.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+    const expectedRunId = typeof childExpected?.runId === 'string' && childExpected.runId.trim()
+      ? childExpected.runId.trim()
+      : undefined
+    const childRunId = expectedRunId ?? (child.runId?.trim() || undefined)
+    return {
+      dispatchId,
+      ...(rec?.requestSpanId ? { requestSpanId: rec.requestSpanId } : {}),
+      ...(rec?.batchId ? { batchId: rec.batchId } : {}),
+      ...(childRunId ? { childRunId, deliveryVersion: `run:${childRunId}` } : {}),
+      ...(rec?.taskType ? { taskType: rec.taskType } : {}),
+      ...(rec ? { followUpCount: rec.attempts?.counts.followup ?? 0 } : {})
+    }
+  }
   /** 记录用户输入（首条 prompt / 追问），对话视图按 user 事件分气泡 */
-  private recordUser(taskId: string, text: string, expected: TaskExpectation = {}) {
-    const full = this.store.appendEvent(taskId, { ts: Date.now(), kind: 'user', text }, expected)
+  private recordUser(taskId: string, text: string, expected: TaskExpectation = {}, requestSpan?: RequestSpanStamp) {
+    const event: Omit<TaskEvent, 'seq'> = requestSpan
+      ? { ts: Date.now(), kind: 'user', text, data: { requestSpan } }
+      : { ts: Date.now(), kind: 'user', text }
+    const full = this.store.appendEvent(taskId, event, expected)
     if (full) this.pushEvent(taskId, full)
   }
   pushEvent(taskId: string, e: TaskEvent) {
@@ -760,7 +1148,9 @@ export class TaskRunner {
     onTurnEnd?: (r: BackendTurnResult) => void,
     onObservedEvent?: (event: RunnerEvent) => void
   ): TurnRecord {
-    return this.kernel.openTurn(taskId, router, claim, generation, sessionOwner, onTurnEnd, onObservedEvent)
+    const record = this.kernel.openTurn(taskId, router, claim, generation, sessionOwner, onTurnEnd, onObservedEvent)
+    this.activeLogicalTurns.set(taskId, { runId: claim.runId, turnId: record.stamp.id })
+    return record
   }
 
   /** facade：会话复用门禁已迁内核 */
@@ -882,6 +1272,10 @@ export class TaskRunner {
     // 待发送队列/立即发送守卫随任务移除清理（在途账由 pipeline.drop 统一清）
     this.pendingFollowUpDrains.delete(taskId)
     this.immediateFollowUps.delete(taskId)
+    this.activeLogicalTurns.delete(taskId)
+    this.activeDispatchBatches.delete(taskId)
+    this.runRetryOrigin.delete(taskId)
+    this.pendingDegradedSpans.delete(taskId)
     if (session) {
       await awaitCleanup(() => this.kernel.trackSessionRelease(session, workdir, async () => {
         await awaitCleanup(() => session.stop())
@@ -918,6 +1312,9 @@ export class TaskRunner {
       this.taskWorkspaceKeys.delete(taskId)
       this.taskWorkspaceRules.delete(taskId)
       this.taskLargeRepoHints.delete(taskId)
+      this.activeLogicalTurns.delete(taskId)
+      this.activeDispatchBatches.delete(taskId)
+      this.runRetryOrigin.delete(taskId)
     }
     this.delegateLedger.purge(taskId, scope)
   }
@@ -1285,9 +1682,11 @@ export class TaskRunner {
     this.issueOps = ops
   }
 
-  /** 审核子任务（委派循环调用，runner 负责调度 issueOps 写状态） */
-  applyChildReview(childId: string, verdict: 'pass' | 'fail', note?: string) {
-    this.issueOps?.reviewStatus(childId, verdict, note)
+  /** 审核子任务（委派循环与 MCP 审核共用，runner 负责调度 issueOps 写状态并透传身份元数据） */
+  applyChildReview(childId: string, verdict: 'pass' | 'fail', note?: string, childExpected?: TaskExpectation) {
+    const meta = this.buildReviewActionMeta(childId, childExpected)
+    if (meta) this.issueOps?.reviewStatus(childId, verdict, note, meta)
+    else this.issueOps?.reviewStatus(childId, verdict, note)
   }
 
   /** Issue 评论（队员全文报告与回灌失败兜底的落点）；返回 null = 未送达（Issue 不存在） */
@@ -1438,7 +1837,30 @@ export class TaskRunner {
 
   /** facade：只读调查建单已迁 execution/child-spawner.ts（批次 4b；smoke 直连，签名冻结） */
   async spawnInvestigateChild(taskId: string, call: InvestigateCall): Promise<Task | null> {
-    return this.childSpawner.spawnInvestigateChild(taskId, call)
+    const child = await this.childSpawner.spawnInvestigateChild(taskId, call)
+    if (child) {
+      const parent = this.store.get(taskId)
+      if (parent && !this.isDispatchIdentityExempt(parent)) {
+        const spanId = child.requestSpanId?.trim() || parent.requestSpanId?.trim()
+        if (spanId) {
+          const leaderCapable = this.isLeaderCapable(parent, this.backends.get(parent.backend))
+          this.mutateDispatchLedgerBestEffort(
+            taskId,
+            spanId,
+            (ledger, latestTask) => {
+              const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, spanId, {
+                runId: latestTask.runId,
+                leaderCapable,
+                exempt: false
+              })
+              return recordDispatchInvestigation(base, { requestSpanId: spanId })
+            },
+            { leaderCapable, exempt: false }
+          )
+        }
+      }
+    }
+    return child
   }
   /** 统一封口调查子单的监测绑定权（供 runner.cancel / enforceMeetingGuard / IPC tasks:move & tasks:retry / sidecar 共用）：
    *  1) 未启动即取消/移动/重跑：撤销首次绑定资格并封口未绑定在途/触顶监测，防止后续人工运行冒领旧监测；
@@ -2724,7 +3146,7 @@ export class TaskRunner {
             error: `子单 #${seq} 改动已合入 ${alreadyMergedBranch}，无法再改判为 fail 排除合入；如需修正请改派新单或直接修复提交`
           }
         }
-        this.applyChildReview(childId, verdict, note)
+        this.applyChildReview(childId, verdict, note, childExpected)
         this.emitProtocolAction(
           taskId,
           {
@@ -2778,15 +3200,77 @@ export class TaskRunner {
           roundNote.outcome === 'action' || roundNote.outcome === 'no_action' || roundNote.outcome === 'failed'
             ? roundNote.outcome
             : 'action'
+        const validDecision = isDispatchDecision(roundNote.dispatchDecision) ? roundNote.dispatchDecision : undefined
+        const cleanDispatchReason = validDecision && typeof roundNote.dispatchReason === 'string'
+          ? clampDispatchText(roundNote.dispatchReason, DISPATCH_DECISION_REASON_MAX_CHARS)
+          : ''
+        if (validDecision) {
+          const current = this.store.get(taskId)
+          if (current && !this.isDispatchIdentityExempt(current)) {
+            const spanId = current.requestSpanId?.trim()
+            if (spanId) {
+              const leaderCapable = this.isLeaderCapable(current, backend)
+              this.mutateDispatchLedgerBestEffort(
+                taskId,
+                spanId,
+                (ledger, latestTask) => {
+                  const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, spanId, {
+                    runId: claim.runId,
+                    leaderCapable,
+                    exempt: false
+                  })
+                  return recordDispatchDecision(base, {
+                    requestSpanId: spanId,
+                    value: validDecision,
+                    ...(cleanDispatchReason ? { reason: cleanDispatchReason } : {}),
+                    at: Date.now(),
+                    runId: claim.runId
+                  })
+                },
+                { leaderCapable, exempt: false, runId: claim.runId }
+              )
+            }
+          }
+        }
         this.emitProtocolAction(
           taskId,
           {
             kind: 'round',
             outcome,
-            ...(roundNote.reason ? { reason: roundNote.reason } : {})
+            ...(roundNote.reason ? { reason: roundNote.reason } : {}),
+            ...(validDecision ? { dispatchDecision: validDecision } : {}),
+            ...(cleanDispatchReason ? { dispatchReason: cleanDispatchReason } : {})
           },
           `领队评估：${roundNote.outcome}${roundNote.reason ? ' — ' + roundNote.reason : ''}`,
           expected
+        )
+      },
+      recordDispatchFact: (fact) => {
+        if (!this.isCurrentRun(claim)) return
+        if (fact.kind !== 'dispatch_rejected') return
+        const current = this.store.get(taskId)
+        if (!current || this.isDispatchIdentityExempt(current)) return
+        const spanId = current.requestSpanId?.trim()
+        if (!spanId) return
+        const leaderCapable = this.isLeaderCapable(current, backend)
+        const at = typeof fact.at === 'number' && Number.isFinite(fact.at) && fact.at >= 0 ? fact.at : Date.now()
+        this.mutateDispatchLedgerBestEffort(
+          taskId,
+          spanId,
+          (ledger, latestTask) => {
+            const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, spanId, {
+              runId: claim.runId,
+              leaderCapable,
+              exempt: false
+            })
+            return recordDispatchRejection(base, {
+              requestSpanId: spanId,
+              code: fact.code,
+              ...(fact.reason ? { reason: fact.reason } : {}),
+              at
+            })
+          },
+          { leaderCapable, exempt: false, runId: claim.runId }
         )
       },
       validateHandoff: (call) => {
@@ -3220,7 +3704,7 @@ export class TaskRunner {
         onWaitEnd: () => this.resumeFromWait(taskId, claim),
         monitorManager: this.monitorManager,
         emitHostMonitorEvent: (id, event, exp) => this.emitHostMonitorEvent(id, event, exp),
-        applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
+        applyReview: (childId, verdict, note, expectedChild) => this.applyChildReview(childId, verdict, note, expectedChild),
         addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
         sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
         canFollowUpChild: (child) => this.childFollowUpGate(child),
@@ -4996,24 +5480,78 @@ export class TaskRunner {
     if (retryParentRunId) {
       this.pendingAutoRetryFromRun.delete(taskId)
       this.pendingInitialInvestigationRun.delete(taskId)
+      this.runRetryOrigin.set(taskId, { runId, retryOfRunId: retryParentRunId })
       for (const snap of this.monitorManager.list('child-task')) {
         if (this.monitorManager.isAuthoritativeOwner(snap.monitorId) && (snap.lifecycle !== 'ended' || snap.end?.exit === 'capped') && snap.target.id === taskId && snap.target.runId === retryParentRunId && !snap.delivered) {
           this.monitorManager.rebindTargetRunId(snap.monitorId, retryParentRunId, runId)
         }
       }
-    } else if (this.pendingInitialInvestigationRun.delete(taskId) && task.investigation === true && !task.delegateDeliveredAt) {
-      for (const snap of this.monitorManager.list('child-task')) {
-        if (this.monitorManager.isAuthoritativeOwner(snap.monitorId) && (snap.lifecycle !== 'ended' || snap.end?.exit === 'capped') && snap.target.id === taskId && snap.target.runId === undefined && !snap.delivered) {
-          this.monitorManager.bindTargetRunId(snap.monitorId, runId)
+    } else {
+      this.runRetryOrigin.delete(taskId)
+      if (this.pendingInitialInvestigationRun.delete(taskId) && task.investigation === true && !task.delegateDeliveredAt) {
+        for (const snap of this.monitorManager.list('child-task')) {
+          if (this.monitorManager.isAuthoritativeOwner(snap.monitorId) && (snap.lifecycle !== 'ended' || snap.end?.exit === 'capped') && snap.target.id === taskId && snap.target.runId === undefined && !snap.delivered) {
+            this.monitorManager.bindTargetRunId(snap.monitorId, runId)
+          }
         }
       }
     }
     const runFeedbackState = this.openRunFeedbackState(claim)
     // 重新进入执行：终态收尾登记重置（重跑后再终态，收尾钩子照常执行）
     this.pipeline.reopen(taskId)
+    // P-1 首跑/重跑身份盖戳与跨度投影（办公室与会议豁免；指针写入带本次认领条件；失败不阻断启动）
+    let userSpanStamp: RequestSpanStamp | undefined
+    if (!this.isDispatchIdentityExempt(claimed)) {
+      const existingSpanId = claimed.requestSpanId?.trim() || undefined
+      const isOrdinaryTopLevel = !claimed.parentTaskId && !claimed.continuesFrom
+      const leaderCapable = this.isLeaderCapable(claimed, backend)
+      let resolvedSpanId = existingSpanId
+      let resolvedSegmentId = claimed.segmentId?.trim() || undefined
+      let openedNewSpan = false
+      let pointerOk = true
+      if (!resolvedSpanId && isOrdinaryTopLevel) {
+        resolvedSpanId = createRequestSpanId()
+        resolvedSegmentId = resolvedSegmentId || deriveSegmentId(claimed.id)
+        openedNewSpan = true
+        try {
+          pointerOk = Boolean(this.store.updateIf(taskId, runCondition(claim), {
+            requestSpanId: resolvedSpanId,
+            segmentId: resolvedSegmentId
+          }))
+        } catch {
+          pointerOk = false
+        }
+      } else if (resolvedSpanId && !resolvedSegmentId) {
+        resolvedSegmentId = deriveSegmentId(claimed.id)
+        try {
+          this.store.updateIf(taskId, runCondition(claim), { segmentId: resolvedSegmentId })
+        } catch {}
+      }
+      if (resolvedSpanId && pointerOk) {
+        const segmentIdForLedger = resolvedSegmentId || deriveSegmentId(claimed.id)
+        this.mutateDispatchLedgerBestEffort(
+          taskId,
+          resolvedSpanId,
+          (ledger) => openRequestSpan(ledger, {
+            id: resolvedSpanId!,
+            segmentId: segmentIdForLedger,
+            origin: openedNewSpan ? 'create' : 'inherited',
+            ...(claimed.trigger ? { trigger: claimed.trigger } : {}),
+            openedAt: Date.now(),
+            openedRunId: runId,
+            leaderCapable
+          }),
+          { notify: false, leaderCapable, exempt: false, runId }
+        )
+        userSpanStamp = this.buildRequestSpanStamp(resolvedSpanId, openedNewSpan, leaderCapable)
+      }
+    }
+    if (claimed.parentTaskId && claimed.dispatchId) {
+      this.recordChildDispatchAttempt(claimed, runId, 'run', { isAutoRetry: Boolean(retryParentRunId) })
+    }
     this.pushTask(taskId)
     try {
-      this.recordUser(taskId, task.prompt, runCondition(claim))
+      this.recordUser(taskId, task.prompt, runCondition(claim), userSpanStamp)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.closeRunFeedbackState(taskId, runFeedbackState, true)
@@ -5461,6 +5999,7 @@ export class TaskRunner {
         sentinel.cancel()
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
+        this.clearRunDispatchTransientState(taskId, claim.runId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
         this.closeRunFeedbackState(taskId, runFeedbackState)
         this.store.flushEvents(taskId)
@@ -5740,6 +6279,15 @@ export class TaskRunner {
    *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。
    *  opts.origin 为宿主内部显式来源字段（仅服务端可信调用点写死 'user'，不接受外部参数覆盖；未标默认不注入 A1 锚点）。 */
   async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {
+    return this.followUpInternal(taskId, content, opts)
+  }
+
+  private async followUpInternal(
+    taskId: string,
+    content: string,
+    opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },
+    internalOpts?: { supersededPreviousRun?: boolean }
+  ): Promise<{ ok: boolean; error?: string; finalText?: string }> {
     if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
@@ -5767,7 +6315,11 @@ export class TaskRunner {
         } catch (error) {
           return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
-        this.recordUser(taskId, message)
+        const reuseSpanId = !this.isDispatchIdentityExempt(task) ? (task.requestSpanId?.trim() || undefined) : undefined
+        const reuseStamp = reuseSpanId
+          ? this.buildRequestSpanStamp(reuseSpanId, false, this.isLeaderCapable(task, this.backends.get(task.backend)))
+          : undefined
+        this.recordUser(taskId, message, {}, reuseStamp)
         if (task.relayConclusion) {
           this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { relayConclusion: undefined })
           this.pushTask(taskId)
@@ -5831,10 +6383,79 @@ export class TaskRunner {
       this.sealInvestigationTask(taskId)
       const claim: RunClaim = { taskId, runId, owner }
       this.kernel.setClaim(taskId, claim)
+      this.runRetryOrigin.delete(taskId)
       const runFeedbackState = this.openRunFeedbackState(claim)
       this.pipeline.reopen(taskId)
+      // P-1 续聊跨度开闭与 user 事件戳：用户普通续聊（非显式接力、非办公室/会议）关闭上一跨度并新开跨度；
+      // 其余续聊沿用原跨度（无身份旧任务保持无戳、不建账）。
+      let userSpanStamp: RequestSpanStamp | undefined
+      const exempt = this.isDispatchIdentityExempt(claimed)
+      if (!exempt) {
+        const leaderCapable = this.isLeaderCapable(claimed, backend)
+        if (opts?.origin === 'user' && !wantsHandoff) {
+          const prevSpanId = claimed.requestSpanId?.trim() || undefined
+          const newSpanId = createRequestSpanId()
+          const segmentId = claimed.segmentId?.trim() || deriveSegmentId(claimed.id)
+          const childTasksSnapshot = prevSpanId ? this.store.list().filter((c) => c.parentTaskId === taskId) : []
+          let pointerWritten = false
+          try {
+            pointerWritten = Boolean(this.store.updateIf(taskId, runCondition(claim), {
+              requestSpanId: newSpanId,
+              segmentId
+            }))
+          } catch {
+            pointerWritten = false
+          }
+          if (pointerWritten) {
+            const now = Date.now()
+            this.mutateDispatchLedgerBestEffort(
+              taskId,
+              newSpanId,
+              (ledger) => {
+                let next = ledger
+                if (prevSpanId) {
+                  const outstanding = this.hasOutstandingDeliveries(prevSpanId, next, childTasksSnapshot)
+                  let closeState: RequestSpanCloseState
+                  if (internalOpts?.supersededPreviousRun) {
+                    closeState = 'superseded'
+                  } else if (task.status === 'cancelled') {
+                    closeState = 'cancelled'
+                  } else if (task.status === 'failed' || outstanding) {
+                    closeState = 'incomplete'
+                  } else {
+                    closeState = 'settled'
+                  }
+                  const hasOutstanding = (closeState === 'superseded' || closeState === 'cancelled') && outstanding
+                  next = closeRequestSpan(next, {
+                    requestSpanId: prevSpanId,
+                    closedAt: now,
+                    closeState,
+                    ...(hasOutstanding ? { hasOutstanding: true } : {})
+                  })
+                }
+                return openRequestSpan(next, {
+                  id: newSpanId,
+                  segmentId,
+                  origin: 'followup',
+                  ...(claimed.trigger ? { trigger: claimed.trigger } : {}),
+                  openedAt: now,
+                  openedRunId: runId,
+                  leaderCapable
+                })
+              },
+              { notify: false, leaderCapable, exempt: false, runId }
+            )
+            userSpanStamp = this.buildRequestSpanStamp(newSpanId, true, leaderCapable)
+          }
+        } else if (claimed.requestSpanId?.trim()) {
+          userSpanStamp = this.buildRequestSpanStamp(claimed.requestSpanId.trim(), false, leaderCapable)
+        }
+      }
+      if (claimed.parentTaskId && claimed.dispatchId) {
+        this.recordChildDispatchAttempt(claimed, runId, 'followup', { followUpOrigin: opts?.origin })
+      }
       try {
-        this.recordUser(taskId, message, runCondition(claim))
+        this.recordUser(taskId, message, runCondition(claim), userSpanStamp)
       } catch (error) {
         const failure = error instanceof Error ? error.message : String(error)
         this.closeRunFeedbackState(taskId, runFeedbackState, true)
@@ -6471,6 +7092,7 @@ export class TaskRunner {
         this.kernel.dropTurnStartObserver(claim.runId)
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
+        this.clearRunDispatchTransientState(taskId, claim.runId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
         this.closeRunFeedbackState(taskId, runFeedbackState)
         // liveSession 续聊与全部早退分支的启动句柄统一在此清账（followUp 从不清账的泄漏根因）
@@ -6713,7 +7335,7 @@ export class TaskRunner {
       }
       let res: { ok: boolean; error?: string }
       try {
-        res = await this.followUp(taskId, targetContent, {
+        res = await this.followUpInternal(taskId, targetContent, {
           wait: false,
           relay: targetRelay,
           origin: 'user',
@@ -6721,7 +7343,7 @@ export class TaskRunner {
           ...(input.thinkingSource !== undefined ? { thinkingSource: input.thinkingSource } : {}),
           ...(input.thinkingReason !== undefined ? { thinkingReason: input.thinkingReason } : {}),
           ...(input.skipTriage !== undefined ? { skipTriage: input.skipTriage } : {})
-        })
+        }, { supersededPreviousRun: interrupted })
       } catch (error) {
         res = { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -7192,6 +7814,10 @@ export class TaskRunner {
     this.backgroundObserver.clearAll()
     try { this.backgroundTaskStore?.flush() } catch (error) { console.error('[TaskRunner] Failed to flush background task ledger on shutdown', error) }
     this.pendingAutoRetryFromRun.clear()
+    this.runRetryOrigin.clear()
+    this.activeLogicalTurns.clear()
+    this.activeDispatchBatches.clear()
+    this.pendingDegradedSpans.clear()
     this.pendingInitialInvestigationRun.clear()
     this.cancelledRetryLineage.clear()
     await this.kernel.shutdownExecutionState()

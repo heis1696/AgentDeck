@@ -10,6 +10,7 @@
 //   I4.4 dispatchHold 三步 = 登记 holding → setWorktreeOwner 磁盘绑定 → updateIf(出生身份+holding) 翻面 → 入队前复核；
 //   closeSpawnedChild 条件撤销/让位 = updateIf 落空给具名让位拒单并返回 claimed ?? null。
 import type { Task, TaskBorrowMeta, TaskEvent, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
+import type { DispatchRecordChannel, DispatchTaskType } from '../../shared/dispatch-identity'
 import { isSystemAgent } from '../../shared/triage'
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
@@ -58,6 +59,58 @@ export interface ChildTaskCreator {
 export type TaskCreationRequest = Parameters<ChildTaskCreator['createChildTask']>[0]
 export type TaskCreator = ChildTaskCreator | ((input: TaskCreationRequest) => Task)
 
+/** 派单受理采集窄端口（P-1 旁路记录，runner 注入；所有写入走 store.tryMutateDispatchLedger，绝不抛错） */
+export interface DispatchAcceptInput {
+  taskId: string
+  originRunId: string
+  channel: DispatchRecordChannel
+  borrowId?: string
+  to: string
+  agentId?: string
+  /** 解析后的目标键（target.id || `@${target.backend}`），用于 computeDispatchRequestKey */
+  requestKeyAgentId: string
+  prompt: string
+  taskType?: DispatchTaskType
+}
+
+export interface DispatchAcceptedIdentity {
+  dispatchId: string
+  requestSpanId: string
+  segmentId: string
+  batchId: string
+}
+
+export interface DispatchTelemetryPort {
+  recordAccepted(input: DispatchAcceptInput): DispatchAcceptedIdentity | null
+  recordLinked(taskId: string, requestSpanId: string, dispatchId: string, childTaskId: string, linkedAt: number): void
+  recordBuildFailed(taskId: string, requestSpanId: string, dispatchId: string, failReason?: string): void
+  recordAbandoned(taskId: string, requestSpanId: string, dispatchId: string, reason?: string): void
+  recordGuardRejection(taskId: string, requestSpanId: string, reason: string, at: number): void
+  recordDedupHit(taskId: string, requestSpanId: string | undefined, childTaskId: string, dispatchId?: string): void
+}
+
+type SpawnCollectPhase =
+  | 'inactive'
+  | 'guard_rejected'
+  | 'existing'
+  | 'recovering'
+  | 'recovery_failed'
+  | 'accepted'
+  | 'linked'
+  | 'build_failed'
+  | 'abandoned'
+
+interface SpawnCollectContext {
+  phase: SpawnCollectPhase
+  requestSpanId?: string
+  accepted?: DispatchAcceptedIdentity
+  guardReason?: string
+  failReason?: string
+  existingChildId?: string
+  existingDispatchId?: string
+  closeChildId?: string
+}
+
 /**
  * 委派建单器端口：除 ledger（批次 4a 台账的窄方法面）外，每个端口都是单个动作，
  * 不暴露任何 Map（窄端口注入，非「Context 袋」，§4.2）。execution/* → runner.ts 反向
@@ -104,6 +157,8 @@ export interface ChildSpawnerPorts {
   readonly emitHostMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expected?: TaskExpectation) => void
   /** 单写记账钩子：只读调查扣减父任务预算（注入时由 runner 经 RunFeedbackState 单点更新 roundsUsed） */
   readonly onInvestigationRound?: (taskId: string, claim: RunClaim) => void
+  /** P-1 旁路派单账采集端口（可选，缺省无副作用；不参与去重/所有权/拒单/快答裁决） */
+  readonly dispatchTelemetry?: DispatchTelemetryPort
 
 }
 
@@ -121,6 +176,8 @@ export class ChildSpawner {
     terminalExpected: TaskExpectation
     emitMonitorEvent?: (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => void
   }>()
+  /** closeSpawnedChild 局部拒因回调（按 childId 暂存，保持 closeSpawnedChild 签名与既有变异锚文不变） */
+  private readonly closeOutcomeCallbacks = new Map<string, (outcome: { kind: 'cancelled'; reason: string }) => void>()
 
   constructor(ports: ChildSpawnerPorts) {
     this.ports = ports
@@ -272,6 +329,101 @@ export class ChildSpawner {
     expectedRunId: string | undefined,
     opts?: { allowBorrowedTarget?: boolean; borrow?: TaskBorrowMeta }
   ): Promise<Task | null> {
+    const collect: SpawnCollectContext = { phase: 'inactive' }
+    let returnedChild: Task | null = null
+    let thrownError: unknown
+    let hasThrown = false
+    try {
+      returnedChild = await this.spawnDelegateChildCore(taskId, call, expectedRunId, opts, collect)
+      return returnedChild
+    } catch (error) {
+      hasThrown = true
+      thrownError = error
+      throw error
+    } finally {
+      if (collect.closeChildId) this.closeOutcomeCallbacks.delete(collect.closeChildId)
+      this.settleSpawnCollection(taskId, collect, returnedChild, hasThrown ? thrownError : undefined, hasThrown)
+    }
+  }
+
+  /** P-1 旁路派单账单次统一结算（仅记录观测事实，绝不抛错、绝不改变返回值或异常） */
+  private settleSpawnCollection(
+    taskId: string,
+    collect: SpawnCollectContext,
+    returnedChild: Task | null,
+    thrownError: unknown,
+    hasThrown: boolean
+  ): void {
+    const telemetry = this.ports.dispatchTelemetry
+    if (!telemetry) return
+    try {
+      if (collect.phase === 'inactive') return
+      if (collect.phase === 'guard_rejected') {
+        if (collect.requestSpanId && collect.guardReason) {
+          telemetry.recordGuardRejection(taskId, collect.requestSpanId, collect.guardReason, Date.now())
+        }
+        return
+      }
+      if (collect.phase === 'existing') {
+        if (collect.existingChildId) {
+          telemetry.recordDedupHit(taskId, collect.requestSpanId, collect.existingChildId, collect.existingDispatchId)
+        }
+        return
+      }
+      if (collect.phase === 'recovering' || collect.phase === 'recovery_failed') {
+        const existingDispatchId = collect.existingDispatchId?.trim()
+        if (!existingDispatchId) return
+        const spanId = collect.requestSpanId ?? ''
+        if (hasThrown) {
+          const msg = thrownError instanceof Error ? thrownError.message : String(thrownError)
+          telemetry.recordBuildFailed(taskId, spanId, existingDispatchId, `恢复调度异常（${msg}）`)
+          return
+        }
+        if (collect.phase === 'recovery_failed') {
+          telemetry.recordBuildFailed(taskId, spanId, existingDispatchId, collect.failReason || '恢复调度失败')
+          return
+        }
+        if (returnedChild) {
+          telemetry.recordLinked(taskId, spanId, existingDispatchId, returnedChild.id, Date.now())
+        } else {
+          telemetry.recordBuildFailed(taskId, spanId, existingDispatchId, collect.failReason || '恢复调度失败')
+        }
+        return
+      }
+      if (!collect.accepted) return
+      const { dispatchId, requestSpanId } = collect.accepted
+      if (hasThrown) {
+        const msg = thrownError instanceof Error ? thrownError.message : String(thrownError)
+        telemetry.recordBuildFailed(taskId, requestSpanId, dispatchId, `建单异常（${msg}）`)
+        return
+      }
+      if (returnedChild) {
+        const childDispatchId = returnedChild.dispatchId?.trim()
+        if (childDispatchId && childDispatchId !== dispatchId) {
+          telemetry.recordAbandoned(taskId, requestSpanId, dispatchId, `同键子单已由其他记录创建（${childDispatchId}）`)
+          telemetry.recordLinked(taskId, requestSpanId, childDispatchId, returnedChild.id, Date.now())
+        } else {
+          telemetry.recordLinked(taskId, requestSpanId, dispatchId, returnedChild.id, Date.now())
+        }
+        return
+      }
+      if (collect.phase === 'build_failed' || collect.failReason) {
+        telemetry.recordBuildFailed(taskId, requestSpanId, dispatchId, collect.failReason)
+      } else {
+        telemetry.recordAbandoned(taskId, requestSpanId, dispatchId)
+      }
+    } catch {
+      // 旁路结算异常隔离，绝不影响建单结果
+    }
+  }
+
+  private async spawnDelegateChildCore(
+    taskId: string,
+    call: DelegateCall,
+    expectedRunId: string | undefined,
+    opts: { allowBorrowedTarget?: boolean; borrow?: TaskBorrowMeta } | undefined,
+    collect: SpawnCollectContext
+  ): Promise<Task | null> {
     const task = this.store.get(taskId)
     if (!task) return null
     if (!this.enforceMeetingGuard(task)) return null
@@ -285,6 +437,7 @@ export class ChildSpawner {
       ? this.store.matches(taskId, expected)
       : this.store.get(taskId)?.status !== 'running' && this.store.get(taskId)?.runId === expectedRunId
     if (!active()) return null
+    collect.requestSpanId = task.requestSpanId?.trim() || undefined
     const guardedNote = (text: string) => this.note(taskId, text, expected)
     const team = this.getTeam?.() ?? []
     const me = team.find((a) => a.id === task.agentId)
@@ -317,6 +470,8 @@ export class ChildSpawner {
         : '不在你的队员名单里'
       guardedNote(`⚠ 未找到可驱使的队员 "${call.to}"（${why}；你的队员：${rosterText}），跳过`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
+      collect.phase = 'guard_rejected'
+      collect.guardReason = `to="${call.to}"：${why}`
       return null
     }
     // 防环：目标已在祖先链上（或就是自己）→ 拒绝派发；顺带执行层级闸与全链轮数预算闸
@@ -326,6 +481,8 @@ export class ChildSpawner {
     if (ancestors.has(targetKey)) {
       guardedNote(`⚠ 拒绝派给 ${call.to}：它在当前委派链上（防环），请改派他人或自己做`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：防环拒单，当前委派链已有该队员；不要原样重派`, { to: call.to, prompt: call.prompt })
+      collect.phase = 'guard_rejected'
+      collect.guardReason = `to="${call.to}"：防环拒单，当前委派链已有该队员`
       return null
     }
     const delegateMaxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
@@ -333,11 +490,15 @@ export class ChildSpawner {
     if (depth >= delegateMaxDepth) {
       guardedNote(`⚠ 委派层级已达上限（${delegateMaxDepth} 层），拒绝派给 ${call.to}`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：委派层级已达上限（${delegateMaxDepth} 层）；不要原样重派`, { to: call.to, prompt: call.prompt })
+      collect.phase = 'guard_rejected'
+      collect.guardReason = `to="${call.to}"：委派层级已达上限（${delegateMaxDepth} 层）`
       return null
     }
     if (delegateTotalRounds - inherited <= 0) {
       guardedNote(`⚠ 全链委派轮数预算已耗尽，拒绝派给 ${call.to}`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：全链委派轮数预算已耗尽；不要原样重派`, { to: call.to, prompt: call.prompt })
+      collect.phase = 'guard_rejected'
+      collect.guardReason = `to="${call.to}"：全链委派轮数预算已耗尽`
       return null
     }
     const dedupeKey = opts?.borrow
@@ -354,6 +515,9 @@ export class ChildSpawner {
       // ③ 在跑/已终态 → 原样返回。
       let record = this.store.get(alreadyCreated.id) ?? alreadyCreated
       if (record.dispatchHold === true && record.status === 'queued' && !record.parked && record.gitOperation === undefined) {
+        collect.phase = 'recovering'
+        collect.existingChildId = record.id
+        collect.existingDispatchId = record.dispatchId?.trim() || undefined
         let bindFailure = ''
         if (record.worktree && record.worktree.ownerTaskId !== record.id) {
           // 归属交接三步（恢复路径）①磁盘绑定：setWorktreeOwner 以 false 报失败（git.ts 不抛
@@ -372,6 +536,10 @@ export class ChildSpawner {
             // ③落空 = 登记已被并发领取/变更：重读最新登记让位，绝不凭旧登记入队
             const latest = this.store.get(record.id)
             guardedNote(`⚠ 恢复调度让位：${record.title}（登记已被并发变更：${latest?.status ?? '已删除'}），不重复入队`)
+            if (!latest || latest.status === 'cancelled') {
+              collect.phase = 'recovery_failed'
+              collect.failReason = `恢复调度失败（登记已被并发变更：${latest?.status ?? '已删除'}）`
+            }
             return latest ?? record
           }
           record = persisted
@@ -379,6 +547,10 @@ export class ChildSpawner {
           const queued = this.store.get(record.id)
           if (!queued || queued.dispatchHold === true || queued.status !== 'queued') {
             guardedNote(`⚠ 恢复调度让位：${record.title}（${queued ? `状态已到 ${queued.status}` : '登记已删除'}），不重复入队`)
+            if (!queued || queued.status === 'cancelled') {
+              collect.phase = 'recovery_failed'
+              collect.failReason = `恢复调度失败（${queued ? `状态已到 ${queued.status}` : '登记已删除'}）`
+            }
             return queued ?? record
           }
           guardedNote(`↻ 重试命中已落盘未入队的子单，恢复调度：${record.title}`)
@@ -386,10 +558,46 @@ export class ChildSpawner {
           return record
         }
         // 登记核实失败 = 独立具名结果：重读最新归属再收口（已被领取→让位；仍 holding→拒单回收）
+        collect.closeChildId = record.id
+        let recoveryCloseCancelled = false
+        this.closeOutcomeCallbacks.set(record.id, (outcome) => {
+          recoveryCloseCancelled = true
+          collect.phase = 'recovery_failed'
+          collect.failReason = outcome.reason
+        })
         const closed = await this.closeSpawnedChild(taskId, record, call, expected, `恢复调度失败（${bindFailure}）`, taskId)
+        if (!closed && !recoveryCloseCancelled) {
+          collect.phase = 'recovery_failed'
+          collect.failReason = `恢复调度失败（${bindFailure}）`
+        }
         return closed
       }
+      collect.phase = 'existing'
+      collect.existingChildId = record.id
+      collect.existingDispatchId = record.dispatchId?.trim() || undefined
       return record
+    }
+    const originRunId = claim?.runId ?? expectedRunId ?? task.runId
+    const dispatchChannel: DispatchRecordChannel = opts?.borrow
+      ? 'borrow'
+      : (task.delegationTransport === 'mcp' ? 'mcp' : 'prompt')
+    const acceptedIdentity = originRunId
+      ? (this.ports.dispatchTelemetry?.recordAccepted({
+          taskId,
+          originRunId,
+          channel: dispatchChannel,
+          ...(opts?.borrow?.borrowId ? { borrowId: opts.borrow.borrowId } : {}),
+          to: target.name || call.to,
+          ...(target.id ? { agentId: target.id } : {}),
+          requestKeyAgentId: targetKey,
+          prompt: call.prompt,
+          ...(call.taskType ? { taskType: call.taskType } : {})
+        }) ?? null)
+      : null
+    if (acceptedIdentity) {
+      collect.phase = 'accepted'
+      collect.accepted = acceptedIdentity
+      collect.requestSpanId = acceptedIdentity.requestSpanId
     }
     const workerIndex = this.reserveWorkerIndex(taskId)
     let workdir = task.workdir
@@ -410,6 +618,8 @@ export class ChildSpawner {
       const why = `无法确认工作区是否可安全隔离，拒绝共享工作区派单——${gitProbe.reason}`
       guardedNote(`⚠ 拒绝派给 ${call.to}：${why}`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
+      collect.phase = 'build_failed'
+      collect.failReason = why
       return null
     }
     if (target.sharedWorkspace) {
@@ -426,6 +636,8 @@ export class ChildSpawner {
         const why = `无法确认隔离 worktree 基线，拒绝派单——${branchProbe.reason}`
         guardedNote(`⚠ 拒绝派给 ${call.to}：${why}`)
         this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
+        collect.phase = 'build_failed'
+        collect.failReason = why
         return null
       }
       const base = branchProbe.branch || undefined
@@ -583,6 +795,8 @@ export class ChildSpawner {
           const refusal = `领队基线回放失败，拒建单——${replay.reason}${cleanupFailure ? `；${cleanupFailure}，现场保留并已记录` : ''}`
           guardedNote(`⚠ 拒绝派给 ${call.to}：${refusal}`)
           this.recordDelegateRejection(taskId, `to="${call.to}"：${refusal}`, { to: call.to, prompt: call.prompt })
+          collect.phase = 'build_failed'
+          collect.failReason = refusal
           return null
         }
         if (replay.status === 'applied') {
@@ -603,6 +817,8 @@ export class ChildSpawner {
         const why = `worktree 建立失败，请稍后重派${lastWtError ? `——${lastWtError}` : ''}${largeTimeoutHint}`
         guardedNote(`⚠ 拒绝派给 ${call.to}：${why}（不降级共享工作区）`)
         this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
+        collect.phase = 'build_failed'
+        collect.failReason = why
         return null
       }
     } else if (task.workdir) {
@@ -675,6 +891,11 @@ export class ChildSpawner {
       ...(unavailableReason ? { unavailableReason } : {}),
       ...(worktree ? { worktree } : {}),
       ...(effectiveBorrow ? { borrow: effectiveBorrow } : {}),
+      ...(acceptedIdentity ? {
+        dispatchId: acceptedIdentity.dispatchId,
+        requestSpanId: acceptedIdentity.requestSpanId,
+        segmentId: acceptedIdentity.segmentId
+      } : {}),
       // 建单门禁：子单自创建起对调度器不可见（holding），归属绑定+登记核实三步全过才翻面入队
       dispatchHold: true
     }
@@ -686,6 +907,11 @@ export class ChildSpawner {
         ...childInput,
         ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {})
       })
+    collect.closeChildId = child.id
+    this.closeOutcomeCallbacks.set(child.id, (outcome) => {
+      collect.phase = 'build_failed'
+      collect.failReason = outcome.reason
+    })
     if (worktree) {
       const terminalExpectedForAudit: TaskExpectation = claim ? runIdentity(claim) : expected
       const wtRunIdForAudit = claim?.runId ?? expectedRunId
@@ -765,6 +991,8 @@ export class ChildSpawner {
     // M1：入口即取出并删除审计上下文，确保并发领取/记录消失/条件撤销落空等提前返回路径均零 Map 泄漏
     const audit = this.handoverAudits.get(child.id)
     this.handoverAudits.delete(child.id)
+    const onCloseOutcome = this.closeOutcomeCallbacks.get(child.id)
+    this.closeOutcomeCallbacks.delete(child.id)
     const latest = this.store.get(child.id)
     if (!latest) return null
     if (latest.dispatchHold !== true || latest.status !== 'queued') {
@@ -812,6 +1040,7 @@ export class ChildSpawner {
     }
     this.note(taskId, `⚠ 拒绝派给（${call.to}）：${why}${cleanup}，本单未执行`, expected)
     this.recordDelegateRejection(taskId, `to="${call.to}"：${why}${cleanup}，本单未执行`, { to: call.to, prompt: call.prompt })
+    onCloseOutcome?.({ kind: 'cancelled', reason: `${why}${cleanup}` })
     return null
   }
 
@@ -872,6 +1101,9 @@ const childInput = {
       ? (typeof this.taskCreator === 'function' ? this.taskCreator(childInput) : this.taskCreator.createChildTask(childInput))
       : this.store.create({
         ...childInput,
+        ...(!task.officeAgentId && !task.meetingId && task.requestSpanId
+          ? { requestSpanId: task.requestSpanId, ...(task.segmentId ? { segmentId: task.segmentId } : {}) }
+          : {}),
         ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const } : {})
       })
     this.note(taskId, `⚡ 已接单（调查）：${target.name} ← ${call.prompt.slice(0, 60).replace(/\n/g, ' ')}`, expected)

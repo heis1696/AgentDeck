@@ -1,6 +1,7 @@
 // 跨队长转接（Leader Transfer）：纯 Node 上下文打包模块（零 electron 依赖、0 Token 本地提取）。
 import type { ExecutionOwner, Goal, GoalCheckpoint, Issue, Task, TaskEvent, TaskTransferMeta, ThinkingLevel, ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
+import { deriveSegmentId } from '../shared/dispatch-identity'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
 import { findHandoffSuccessor } from './handoff'
@@ -314,6 +315,10 @@ export function resolveTransferTask(
     // 转接后继与源任务同一 familyId（家族身份跨队长延续）
     const familyId = resolveFamilyId(source, new Map(all.map((task) => [task.id, task])))
     const inherited = resolveInheritedIntegrationState(source, input.workdir, '沿用上一任队长集成分支')
+    const exemptFromDispatchIdentity = Boolean(source.officeAgentId || source.meetingId)
+    const inheritedRequestSpanId = exemptFromDispatchIdentity
+      ? undefined
+      : (typeof source.requestSpanId === 'string' && source.requestSpanId.trim() ? source.requestSpanId.trim() : undefined)
     const created = tx.create({
       title: input.title,
       prompt: input.prompt,
@@ -334,8 +339,12 @@ export function resolveTransferTask(
       ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
       ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),
       ...(input.skipTriage ? { skipTriage: true } : {}),
-      ...(input.parked ? { parked: true } : {})
+      ...(input.parked ? { parked: true } : {}),
+      ...(inheritedRequestSpanId ? { requestSpanId: inheritedRequestSpanId } : {})
     })
-    return { ok: true, task: created, created: true }
+    if (!exemptFromDispatchIdentity) {
+      tx.update(created.id, { segmentId: deriveSegmentId(created.id) })
+    }
+    return { ok: true, task: tx.get(created.id) ?? created, created: true }
   })
 }

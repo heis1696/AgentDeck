@@ -12,6 +12,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 
@@ -235,6 +236,115 @@ console.log('4. 端到端：慢建单超窗后异常 → 具名拒单在回合�
   check(children.length === 0, '异常建单没有留下子单')
   check(captured.feedbacks.length === 1 && captured.feedbacks[0].includes('disk full') && captured.feedbacks[0].includes('建单异常'),
     '建单异常在回合末具名回灌给领队（含原因），不静默丢单')
+}
+
+// ================= 5. P-1 断言 15：受理记录先于子 Task 与 pending 快答，放行后转 linked 且子单带三身份 =================
+console.log('5. P-1 断言 15：受理记录先于子 Task 与 pending 快答，建单完成后转 linked：')
+{
+  setDispatchAckWindowForTest(15)
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ack-p1-15-repo-'))
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ack-p1-15-store-'))
+  try {
+    const git = (...args) => execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.email', 'smoke@example.invalid')
+    git('config', 'user.name', 'Smoke')
+    fs.writeFileSync(path.join(repoDir, 'base.txt'), 'v1\n')
+    git('add', 'base.txt')
+    git('commit', '-qm', 'init')
+
+    const store = new TaskStore(tmpDir)
+    const { TaskService } = await bundle('src/main/task-service.ts', 'task-service.cjs')
+    const taskService = new TaskService({ store })
+
+    let sawAcceptedBeforeChild = false
+    let sawPendingBeforeChild = false
+    let pendingAcceptedId = ''
+    let childInputSeen = null
+    let pendingAckPayload = null
+    const leaderBackend = {
+      id: 'mcpfake',
+      label: 'McpFake',
+      supportsResume: true,
+      systemPromptMode: 'native',
+      delegationTransport: 'mcp',
+      async probe() { return { ok: true, detail: 'mcpfake' } },
+      async start({ mcpEndpoint, events, turn, taskId }) {
+        const res = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Worker1', prompt: '大仓建树受理时序检查' }, 31)
+        pendingAckPayload = res.payload
+        const ledgerAtAck = store.get(taskId)?.dispatchLedger
+        const childrenAtAck = store.list().filter((t) => t.parentTaskId === taskId)
+        const recAtAck = ledgerAtAck?.records?.[0]
+        if (pendingAckPayload?.pending === true && childrenAtAck.length === 0) sawPendingBeforeChild = true
+        if (recAtAck && recAtAck.state === 'accepted' && !recAtAck.childTaskId && childrenAtAck.length === 0) {
+          sawAcceptedBeforeChild = true
+          pendingAcceptedId = recAtAck.dispatchId
+        }
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
+          events.onTurnEnd({ ok: true, response: '已派单' }, turn)
+        })
+        return {
+          sessionId: 'sess_lead_15',
+          turnScoped: true,
+          async send(_content, nextTurn) {
+            queueMicrotask(() => {
+              events.onEvent({ ts: Date.now(), kind: 'final', text: '汇总完成' }, nextTurn)
+              events.onTurnEnd({ ok: true, response: '汇总完成' }, nextTurn)
+            })
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+    const runner = new TaskRunner(
+      store,
+      new Map([['mcpfake', leaderBackend], ['workerfake', workerBackend]]),
+      () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, delegateMaxRounds: 2 })
+    )
+    runner.attachTeam(buildTeam)
+    runner.attachTaskCreator({
+      createChildTask(input) {
+        childInputSeen = { dispatchId: input.dispatchId, requestSpanId: input.requestSpanId, segmentId: input.segmentId }
+        return taskService.createChildTask(input)
+      }
+    })
+    const leaderTask = taskService.create({ title: 'P1-15 受理先于子单', prompt: '执行建树派单', workdir: repoDir, backend: 'mcpfake', agentId: 'ag_lead' })
+    runner.enqueue(leaderTask)
+    const finished = await waitForStatus(store, leaderTask.id, ['done', 'failed'], 30_000)
+    const finalLeader = store.get(leaderTask.id)
+    const children = store.list().filter((t) => t.parentTaskId === leaderTask.id)
+    const finalRec = finalLeader?.dispatchLedger?.records?.[0]
+
+    check(finished.status === 'done', `P1-15 领队任务正常完成（status=${finished.status}）`)
+    check(sawPendingBeforeChild, 'P1-15 pending 快答返回时子 Task 尚未创建')
+    check(sawAcceptedBeforeChild && pendingAcceptedId.startsWith('dsp_'), `P1-15 pending 快答返回前账里已有 accepted 记录且无 childTaskId（dispatchId=${pendingAcceptedId || '无'}）`)
+    check(
+      children.length === 1
+      && !!childInputSeen?.dispatchId && childInputSeen.dispatchId === pendingAcceptedId
+      && childInputSeen.requestSpanId === finalLeader?.requestSpanId
+      && childInputSeen.segmentId === finalLeader?.segmentId,
+      'P1-15 交给 ChildTaskCreator 的建单入参即带 dispatchId / requestSpanId / segmentId 三个身份字段'
+    )
+    check(
+      children[0]?.dispatchId === pendingAcceptedId
+      && children[0]?.requestSpanId === finalLeader?.requestSpanId
+      && children[0]?.segmentId === finalLeader?.segmentId,
+      'P1-15 落盘子 Task 带有三个身份字段且与受理记录一致'
+    )
+    check(
+      finalRec?.dispatchId === pendingAcceptedId
+      && finalRec?.state === 'linked'
+      && finalRec?.childTaskId === children[0]?.id
+      && typeof finalRec?.linkedAt === 'number',
+      `P1-15 建单完成后受理记录转 linked 并关联子单（state=${finalRec?.state ?? '无'}, childTaskId=${finalRec?.childTaskId ?? '无'}）`
+    )
+    await runner.shutdown()
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
 }
 setDispatchAckWindowForTest(8_000)
 

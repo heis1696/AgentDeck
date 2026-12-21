@@ -657,6 +657,17 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
     assert(leader.sent.some((content) => content.includes('队员 Alpha 的结果')), 'J3 恢复的单照常回灌结果（有回执）')
     assert(!leader.sent.some((content) => content.includes('没有被执行')), 'J3 恢复成功不产生误导性拒单回执')
     assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('恢复调度')), 'J3 恢复动作在任务时间线留痕')
+    // P-1 断言 18（无树 holding 恢复）：保留原 dispatchId，不产生第二条有效受理，关联补回并记 initial 尝试
+    const j3Ledger = store.get(task.id)?.dispatchLedger
+    assert(!!children[0].dispatchId && j3Ledger?.records.length === 1, `J3 P-1：恢复后仅有一条受理记录（实际 ${j3Ledger?.records.length ?? 0}）`)
+    assert(
+      j3Ledger?.records[0]?.dispatchId === children[0].dispatchId
+      && j3Ledger?.records[0]?.state === 'linked'
+      && j3Ledger?.records[0]?.childTaskId === children[0].id
+      && !j3Ledger?.records[0]?.failReason
+      && j3Ledger?.records[0]?.attempts?.counts.initial === 1,
+      'J3 P-1：保留原 dispatchId 转 linked、清除 failReason 且记录 1 次 initial 尝试'
+    )
   }
 }
 
@@ -997,6 +1008,17 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('恢复调度')), 'J3W 恢复动作在时间线留痕')
   assert(leader.sent.some((content) => content.includes('队员 Alpha 的结果')), 'J3W 恢复的单照常回灌结果')
   assert(!leader.sent.some((content) => content.includes('没有被执行')), 'J3W 恢复成功不产生误导性拒单回执')
+  // P-1 断言 18（带 worktree holding 恢复）：保留原 dispatchId，无第二条受理
+  const j3wLedger = store.get(task.id)?.dispatchLedger
+  assert(
+    !!children[0].dispatchId
+    && j3wLedger?.records.length === 1
+    && j3wLedger.records[0].dispatchId === children[0].dispatchId
+    && j3wLedger.records[0].state === 'linked'
+    && j3wLedger.records[0].childTaskId === children[0].id
+    && !j3wLedger.records[0].failReason,
+    `J3W P-1：带树恢复保留原 dispatchId 并转 linked（records=${j3wLedger?.records.length ?? 0}, state=${j3wLedger?.records[0]?.state ?? '无'}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
@@ -1067,6 +1089,16 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(!events.some((text) => text.includes('重试命中已落盘未入队')), 'J3B 绑定失败不记「恢复调度」成功')
   assert(leader.sent.some((content) => content.includes('没有被执行') && content.includes('归属绑定失败')), 'J3B 绑定失败以具名拒单回灌领队')
   assert(workerStarts === 0, 'J3B 绑定失败的子单从未被派发执行')
+  // P-1 断言 18（恢复绑定失败）：原记录保留为 build_failed，不产生第二条有效受理
+  const j3bLedger = store.get(task.id)?.dispatchLedger
+  assert(
+    !!children[0].dispatchId
+    && j3bLedger?.records.length === 1
+    && j3bLedger.records[0].dispatchId === children[0].dispatchId
+    && j3bLedger.records[0].state === 'build_failed'
+    && (j3bLedger.records[0].failReason ?? '').includes('恢复调度失败'),
+    `J3B P-1：恢复绑定失败仅记一条 build_failed 记录（records=${j3bLedger?.records.length ?? 0}, state=${j3bLedger?.records[0]?.state ?? '无'}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
@@ -1132,6 +1164,8 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(store.get(a.id)?.status === 'done', '并发恢复的子单跑到终态（不漏跑）')
   assert(workerStarts === 1, `worker 恰好启动一次（不双跑：${workerStarts}）`)
   assert(store.get(a.id)?.worktree?.ownerTaskId === a.id, '并发恢复后归属绑定正确')
+  // P-1 断言 26 旁证：无 requestSpanId 的旧任务在并发恢复场景下不生成 dispatchId、不建账
+  assert(a.dispatchId === undefined && store.get(parent.id)?.dispatchLedger === undefined, 'J3C P-1：无 requestSpanId 旧父单不建账、子单无 dispatchId')
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
@@ -1196,6 +1230,13 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(leader.sent.some((content) => content.includes('没有被执行') && content.includes('归属绑定失败')), 'J3B2 绑定失败以具名拒单回灌领队')
   assert(workerStarts === 0, 'J3B2 绑定失败的子单从未被派发执行')
   assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('拒绝派给')), 'J3B2 拒绝动作在时间线留痕')
+  const j3b2Ledger = store.get(task.id)?.dispatchLedger
+  assert(
+    j3b2Ledger?.records.length === 1
+    && j3b2Ledger.records[0].state === 'build_failed'
+    && (j3b2Ledger.records[0].failReason ?? '').includes('归属绑定失败'),
+    `J3B2 P-1：原路径绑定失败记录为 build_failed 且保留局部拒因（state=${j3b2Ledger?.records[0]?.state ?? '无'}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
@@ -1289,6 +1330,15 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(!!children[0].workdir && fs.existsSync(children[0].workdir), 'J3B3 让位后零回收：在用 worktree 目录原样保留')
   assert(!leader.sent.some((content) => content.includes('没有被执行')), 'J3B3 撤销落空不产生「本单未执行」误导拒单')
   assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('让位')), 'J3B3 撤销落空让位在时间线留痕')
+  // P-1 断言 18（并发领取让位）：不生成第二条受理，保留原 dispatchId 并转 linked
+  const j3b3Ledger = store.get(task.id)?.dispatchLedger
+  assert(
+    j3b3Ledger?.records.length === 1
+    && j3b3Ledger.records[0].dispatchId === children[0].dispatchId
+    && j3b3Ledger.records[0].state === 'linked'
+    && j3b3Ledger.records[0].childTaskId === children[0].id,
+    `J3B3 P-1：收口让位后仅一条 linked 记录（records=${j3b3Ledger?.records.length ?? 0}, state=${j3b3Ledger?.records[0]?.state ?? '无'}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
   fs.rmSync(tmpStore, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
@@ -1371,6 +1421,14 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(workerStarts === 1, `J3R 子单恰好被执行一次（${workerStarts}）`)
   assert(!leader.sent.some((content) => content.includes('没有被执行')), 'J3R 让位不产生「本单未执行」误导拒单')
   assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('让位')), 'J3R 让位动作在时间线留痕')
+  const j3rLedger = store.get(task.id)?.dispatchLedger
+  assert(
+    j3rLedger?.records.length === 1
+    && j3rLedger.records[0].dispatchId === children[0].dispatchId
+    && j3rLedger.records[0].state === 'linked'
+    && j3rLedger.records[0].childTaskId === children[0].id,
+    `J3R P-1：绑定期间并发领取让位仅一条 linked 记录（records=${j3rLedger?.records.length ?? 0}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
   fs.rmSync(tmpStore, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
@@ -1448,6 +1506,15 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(children.length === 1 && children[0].status === 'done', `J3M 翻面落空后子单由在跑方驱动跑到终态（${children.map((c) => c.status).join(',') || '无'}）`)
   assert(workerStarts === 1, `J3M 恰好一次派发（不双跑，实际 ${workerStarts}）`)
   assert(store.readEvents(task.id).some((event) => (event.text ?? '').includes('翻面落空')), 'J3M 落空让位在时间线留痕')
+  // P-1 断言 18（并发翻面让位）：仅一条 linked 记录
+  const j3mLedger = store.get(task.id)?.dispatchLedger
+  assert(
+    j3mLedger?.records.length === 1
+    && j3mLedger.records[0].dispatchId === children[0].dispatchId
+    && j3mLedger.records[0].state === 'linked'
+    && j3mLedger.records[0].childTaskId === children[0].id,
+    `J3M P-1：翻面落空让位仅一条 linked 记录（records=${j3mLedger?.records.length ?? 0}）`
+  )
   fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
   fs.rmSync(tmpStore, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
@@ -1501,6 +1568,204 @@ console.log('\n✅ 派单被拒回灌冒烟全绿')
   assert(buffered < 8 * 1024, `SN：暂停态长收尾流不持续占内存（缓冲 ${buffered} 字符 << 已吐 320KB）`)
   await runner.cancel(task.id)
   fs.rmSync(tmpStore, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+}
+
+// ================= 场景 P1-17：同键两个并发调用共享执行（成功 / 返回空 / 抛错）各仅结算一次 =================
+{
+  const team = [
+    { id: 'L1', name: 'Boss', backend: 'zcode', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+    { id: 'W1', name: 'Alpha', backend: 'alpha', role: '工程师', systemPrompt: '' }
+  ]
+  // 17a：成功（同键并发 → 只建 1 子单、仅 1 条 linked 记录，两路拿到同一子单）
+  {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-17a-'))
+    const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.email', 'smoke@example.invalid')
+    git('config', 'user.name', 'Smoke')
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'v1\n')
+    git('add', 'base.txt')
+    git('commit', '-qm', 'init')
+    const { store, runner } = harness(team, makeLeaderBackend({ step() {} }))
+    const parent = store.create({ title: '同键成功', prompt: 'p', workdir: repo, backend: 'zcode', agentId: 'L1', requestSpanId: 'rsp_p1_17a', segmentId: 'seg_p1_17a' })
+    store.update(parent.id, { status: 'done', runId: 'run_17a', endedAt: Date.now() })
+    const call = { to: 'Alpha', prompt: '共享执行成功' }
+    const [a, b] = await Promise.all([
+      runner.spawnDelegateChild(parent.id, call, 'run_17a'),
+      runner.spawnDelegateChild(parent.id, call, 'run_17a')
+    ])
+    const ledger = store.get(parent.id)?.dispatchLedger
+    assert(!!a && !!b && a.id === b.id, 'P1-17a：同键成功双调用拿到同一子单')
+    assert(ledger?.records.length === 1 && ledger.records[0].state === 'linked' && ledger.records[0].childTaskId === a.id && ledger.records[0].dispatchId === a.dispatchId,
+      `P1-17a：同键并发成功只结算一次（records=${ledger?.records.length ?? 0}）`)
+    await settle(store, a.id)
+    await runner.shutdown()
+    fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+  }
+  // 17b：返回空（已受理后 worktree 建树失败返回 null → 两路均得 null，仅 1 条 build_failed 记录）
+  {
+    const brokenRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-17b-'))
+    const git = (...args) => execFileSync('git', ['-C', brokenRepo, ...args], { encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.email', 'smoke@example.invalid')
+    git('config', 'user.name', 'Smoke')
+    // 无任何 commit：probeCurrentBranch / createWorktree 将返回失败 null（具名拒单）
+    const { store, runner } = harness(team, makeLeaderBackend({ step() {} }))
+    const parent = store.create({ title: '同键返空', prompt: 'p', workdir: brokenRepo, backend: 'zcode', agentId: 'L1', requestSpanId: 'rsp_p1_17b', segmentId: 'seg_p1_17b' })
+    store.update(parent.id, { status: 'done', runId: 'run_17b', endedAt: Date.now() })
+    const call = { to: 'Alpha', prompt: '共享执行返空' }
+    const [a, b] = await Promise.all([
+      runner.spawnDelegateChild(parent.id, call, 'run_17b'),
+      runner.spawnDelegateChild(parent.id, call, 'run_17b')
+    ])
+    const ledger = store.get(parent.id)?.dispatchLedger
+    assert(a === null && b === null, 'P1-17b：同键返空双调用均拿到 null')
+    assert(ledger?.records.length === 1 && ledger.records[0].state === 'build_failed' && !!ledger.records[0].failReason,
+      `P1-17b：同键并发返空只结算一次 build_failed（records=${ledger?.records.length ?? 0}, state=${ledger?.records[0]?.state ?? '无'}）`)
+    await runner.shutdown()
+    fs.rmSync(brokenRepo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+  }
+  // 17c：抛错（创建器抛错 → 两路均收到同一异常，仅 1 条 build_failed 记录）
+  {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-17c-'))
+    const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.email', 'smoke@example.invalid')
+    git('config', 'user.name', 'Smoke')
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'v1\n')
+    git('add', 'base.txt')
+    git('commit', '-qm', 'init')
+    const { store, runner } = harness(team, makeLeaderBackend({ step() {} }))
+    runner.attachTaskCreator(() => { throw new Error('并发共享抛错注入') })
+    const parent = store.create({ title: '同键抛错', prompt: 'p', workdir: repo, backend: 'zcode', agentId: 'L1', requestSpanId: 'rsp_p1_17c', segmentId: 'seg_p1_17c' })
+    store.update(parent.id, { status: 'done', runId: 'run_17c', endedAt: Date.now() })
+    const call = { to: 'Alpha', prompt: '共享执行抛错' }
+    const results = await Promise.allSettled([
+      runner.spawnDelegateChild(parent.id, call, 'run_17c'),
+      runner.spawnDelegateChild(parent.id, call, 'run_17c')
+    ])
+    const ledger = store.get(parent.id)?.dispatchLedger
+    assert(
+      results[0].status === 'rejected' && results[1].status === 'rejected'
+      && results[0].reason?.message === '并发共享抛错注入'
+      && results[1].reason?.message === '并发共享抛错注入',
+      'P1-17c：同键并发抛错两路拿到同一异常'
+    )
+    assert(
+      ledger?.records.length === 1 && ledger.records[0].state === 'build_failed' && (ledger.records[0].failReason ?? '').includes('并发共享抛错注入'),
+      `P1-17c：同键并发抛错只结算一次 build_failed（records=${ledger?.records.length ?? 0}）`
+    )
+    await runner.shutdown()
+    fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+  }
+}
+
+// ================= 场景 P1-18D：holding 恢复期间登记被删除 → 原行为不变，不生成第二条受理 =================
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-18d-'))
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.email', 'smoke@example.invalid')
+  git('config', 'user.name', 'Smoke')
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'v1\n')
+  git('add', 'a.txt')
+  git('commit', '-qm', 'init')
+  const team = [
+    { id: 'L1', name: 'Boss', backend: 'zcode', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+    { id: 'W1', name: 'Alpha', backend: 'alpha', role: '工程师', systemPrompt: '' }
+  ]
+  const tmpStore = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-18d-store-'))
+  const store = new TaskStore(tmpStore)
+  let workerStarts = 0
+  const alphaBackend = {
+    id: 'alpha', label: 'alpha',
+    async probe() { return { ok: true, detail: '' } },
+    async start() { workerStarts++; return { sessionId: 'sw', async send() {}, async stop() {}, async close() {} } }
+  }
+  const runner = new TaskRunner(store, new Map([['alpha', alphaBackend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
+  runner.attachTeam(() => team)
+  const parent = store.create({ title: '恢复期删登记', prompt: 'p', workdir: repo, backend: 'zcode', agentId: 'L1', requestSpanId: 'rsp_p1_18d', segmentId: 'seg_p1_18d' })
+  store.update(parent.id, { status: 'done', runId: 'run_18d', endedAt: Date.now() })
+  const realCreate = store.create.bind(store)
+  let first = true
+  runner.attachTaskCreator((input) => {
+    if (first) {
+      first = false
+      realCreate(input)
+      throw new Error('落盘后抛错制造 holding')
+    }
+    return realCreate(input)
+  })
+  const call = { to: 'Alpha', prompt: '恢复期被删除检查' }
+  try { await runner.spawnDelegateChild(parent.id, call, 'run_18d') } catch {}
+  const holdingChild = store.list().find((t) => t.parentTaskId === parent.id)
+  assert(!!holdingChild && holdingChild.dispatchHold === true && !!holdingChild.dispatchId, 'P1-18d 前置：holding 子单已落盘且带 dispatchId')
+  const origDispatchId = holdingChild.dispatchId
+  // 拦截恢复路径条件翻面：在翻面落库前一刻把子单登记删掉
+  const realUpdateIf = store.updateIf.bind(store)
+  let armed = true
+  store.updateIf = (id, expected, patch) => {
+    if (armed && id === holdingChild.id && expected?.dispatchHold === true && patch?.dispatchHold === undefined) {
+      armed = false
+      store.delete(holdingChild.id)
+    }
+    return realUpdateIf(id, expected, patch)
+  }
+  await runner.spawnDelegateChild(parent.id, call, 'run_18d')
+  const ledger = store.get(parent.id)?.dispatchLedger
+  assert(workerStarts === 0, 'P1-18d：登记被删除时不入队、不启动 worker')
+  assert(store.readEvents(parent.id).some((e) => (e.text ?? '').includes('已删除')), 'P1-18d：时间线原样记恢复调度让位（已删除）')
+  assert(
+    ledger?.records.length === 1
+    && ledger.records[0].dispatchId === origDispatchId
+    && ledger.records[0].state === 'build_failed',
+    `P1-18d：恢复期登记被删除不产生第二条受理且保持 build_failed（records=${ledger?.records.length ?? 0}, state=${ledger?.records[0]?.state ?? '无'}）`
+  )
+  await runner.shutdown()
+  fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+  fs.rmSync(tmpStore, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+}
+
+// ================= 场景 P1-19：两个 TaskStore 实例在同键创建事务竞争 → 绝不出现两条 linked 指向同一子单 =================
+{
+  // 使用非 git 临时目录：双方在 recordAccepted 后均会 await gitRepositoryProbe（确保双实例都已完成受理并拿到各自 dispatchId），
+  // 随后同时进入 store.create 竞争同一 dedupeKey 事务（无 git 分支名冲突掩盖事务竞争）。
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-19-nongit-'))
+  const sharedDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdr-p1-19-store-'))
+  const storeA = new TaskStore(sharedDataDir)
+  const storeB = new TaskStore(sharedDataDir)
+  const team = [
+    { id: 'L1', name: 'Boss', backend: 'zcode', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+    { id: 'W1', name: 'Alpha', backend: 'alpha', role: '工程师', systemPrompt: '' }
+  ]
+  const parent = storeA.create({ title: '双实例同键竞争', prompt: 'p', workdir: nonGitDir, backend: 'zcode', agentId: 'L1', requestSpanId: 'rsp_p1_19', segmentId: 'seg_p1_19' })
+  storeA.update(parent.id, { status: 'done', runId: 'run_19', endedAt: Date.now() })
+  const runnerA = new TaskRunner(storeA, new Map([['alpha', makeWorkerBackend('alpha')]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
+  const runnerB = new TaskRunner(storeB, new Map([['alpha', makeWorkerBackend('alpha')]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
+  runnerA.attachTeam(() => team)
+  runnerB.attachTeam(() => team)
+  const call = { to: 'Alpha', prompt: '跨实例同键竞争派单' }
+  // 两个独立 TaskRunner + 独立 TaskStore 实例绕开进程内 spawnCreatesInFlight，同时竞争同一 dedupeKey 创建事务
+  const [childA, childB] = await Promise.all([
+    runnerA.spawnDelegateChild(parent.id, call, 'run_19'),
+    runnerB.spawnDelegateChild(parent.id, call, 'run_19')
+  ])
+  const reloaded = new TaskStore(sharedDataDir)
+  const children = reloaded.list().filter((t) => t.parentTaskId === parent.id)
+  const ledger = reloaded.get(parent.id)?.dispatchLedger
+  const linkedForChild = (ledger?.records ?? []).filter((r) => r.state === 'linked' && r.childTaskId === children[0]?.id)
+  assert(children.length === 1, `P1-19：双实例同键竞争只落盘一个子单（实际 ${children.length}）`)
+  assert(!!childA && !!childB && childA.id === childB.id && childA.id === children[0].id, 'P1-19：双实例均返回同一子单')
+  assert(linkedForChild.length === 1 && linkedForChild[0].dispatchId === children[0].dispatchId,
+    `P1-19：账里恰好 1 条 linked 指向该子单且与子单 dispatchId 一致（linked=${linkedForChild.length}）`)
+  assert((ledger?.records?.length ?? 0) === 2, `P1-19：双实例各自受理后共 2 条记录（实际 ${ledger?.records?.length ?? 0}）`)
+  const nonLinked = ledger.records.filter((r) => r.dispatchId !== linkedForChild[0].dispatchId)
+  assert(nonLinked.length === 1 && nonLinked[0].state === 'abandoned', `P1-19：未胜出的并发受理记录转为 abandoned（states=${nonLinked.map((r) => r.state).join(',')}）`)
+  await settle(reloaded, children[0].id)
+  await runnerA.shutdown()
+  await runnerB.shutdown()
+  fs.rmSync(nonGitDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+  fs.rmSync(sharedDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
 process.exit(0)
