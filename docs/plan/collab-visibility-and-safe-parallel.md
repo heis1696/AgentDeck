@@ -1,6 +1,6 @@
 # 协作调度可见性与安全并行演进方案
 
-> 文档日期：2026-12-21　｜　状态：**P-0 已施工、通过集成验证并提交；用户已确认进入 P-1**
+> 文档日期：2026-12-21　｜　状态：**P-0 已提交（`15d809e`）；P-1 已施工并在 `p1-integration` 分支通过集成验证，尚未并回 main，记录见 §5.4**
 > 核查基线：`main @ 189800a`（v0.48.0）；定稿时 HEAD 为 `f36992a`，两者之间只改了 renderer 的 Agent 分组界面，本方案涉及的 runner、git、prompts、MCP 文件无差异。
 > 执笔：Claude大小姐（领队）　｜　联合讨论：Astra大人（咨询 `cns_mxwvqo9w_29ea75`，R1–R3；R3 终审结论「有条件通过，可进入 P-0 施工」，所列条件已在本稿修订）
 > 输入材料：《改动推荐（原文）》《AgentDeck 多智能体协作优化建议》（均为领队 Agent 使用视角，自述未审计平台内部实现）
@@ -41,7 +41,7 @@
 | F7 | 可按需动态加载工具组 | `tools/list` 会话内逐字节稳定是**设计契约并有 smoke 覆盖**（每次仍按快照重新构造定义，并非缓存成不可变对象），用于保护 Prompt Cache；26 是工具名全集，实际可见数已按角色与能力开关静态裁剪 | `src/main/mcp-delegation-server.ts:8`、`:217`、`:474`、`:111-136`；`scripts/smoke-mcp-delegation.mjs:155`、`:292` | 已复核（裁剪条件 `:731/:811/:833` 与 smoke 行号为 Astra 核查） |
 | F8 | 回合内可以挂起等待队员 | 回合内无回调唤醒、受空转与工具宽限预算约束；MCP 工具准则是「短平快同步返回，严禁阻塞等子任务」 | `docs/plan/mcp-delegation.md` §3.3；工作区记忆 `agentdeck-workspace-pitfalls` 第 4 条。注：`docs/plan/unified-monitor.md` §19.1 那起事故的归因是旧版 ZCode 硬上限，不能用来证明空转看门狗判停 | 已复核 |
 | F9 | 家族备注可直接当批次契约 | 家族备注可变、按 Issue 家族传播、注入有 8000 字预算并会省略最早条目，文案自述「只读背景」；版本号属于整个家族快照，**单条备注没有独立 revision** | `src/shared/family.ts:165-190`；`src/main/prompts/host.ts:455-456` | 已复核 |
-| F10 | 战绩可直接升级为能力画像 | 审核记录只有 pass/fail、评语、thinking、是否隔离工作树；一张单 fail→追问→pass 会记成两条。`analytics.ts` 的耗时是各任务累加，衡量资源消耗而非并行提速 | `src/shared/team-evolution.ts:21`；`src/main/team-evolution.ts:47`；写入点 `src/main/index.ts:1043`；`src/main/analytics.ts:21` | 已复核 |
+| F10 | 战绩可直接升级为能力画像 | 审核记录只有 pass/fail、评语、thinking、是否隔离工作树；同一子单再次审核时按最终裁决就地替换，不保留动作历史（初稿误述为「记成两条」，P-1 复核更正）。`analytics.ts` 的耗时是各任务累加，衡量资源消耗而非并行提速 | `src/shared/team-evolution.ts:21`；`src/main/team-evolution.ts:47`；写入点 `src/main/index.ts:1043`；`src/main/analytics.ts:21` | 已复核 |
 | F11 | 工具回执与协议一致 | 派单回执 `nextStep` 写死「本批全部派完后请直接结束当前回复」；同一约束分布在提示词、工具说明与回执、回灌指导**三类文案**，实际字符串不止三处 | `src/main/mcp-delegation-server.ts:422`、`:1130`、`:1145`；`src/main/prompts/host.ts:276`、`:384`、`:521`；`src/main/prompts/delegation.ts:149` | 已复核 |
 | F12 | `record_round` 可记录未派单原因 | `no_action` 的语义是「结果已齐」，只落 round/outcome/reason，与是否派单无结构化关联；角色、预算、参数类拒绝在 MCP 层直接返回，不进建单台账 | `src/main/mcp-delegation-server.ts:523`、`:1066-1072`（角色与预算）、`:1076`（参数缺失） | 已复核 |
 | F13 | 审核通过即应用到领队工作区 | 直接应用按**整棵工作树与交付快照的一致性**判脏，不是按路径重叠：真实暂存区须无额外改动，工作区须与当前 HEAD 或同一交付身份的上次托管交付快照一致，存在非豁免的未跟踪文件也判脏。平台连续应用的未暂存交付可正常累积；领队或用户额外改动无关文件也会阻止直合 | `src/main/git.ts:7357`、`:7415`、`:7434`、`:7446-7454`、`:7507`；`scripts/smoke-auto-merge.mjs:495-508` | 已复核 |
@@ -469,6 +469,411 @@ C v1 与 D 草稿可提前开发，但完整约定系统不是 B1 的发布阻�
 - `smoke:borrow` 场景 7 在隔离 worktree 内两次触 25 秒超时，在主工作区通过（46 秒跑完全部场景）；属测试时限对慢环境偏紧，与本次改动无关。
 - 其他可压缩的顶层描述候选：`memory_upsert`（340 字节）、`consult_captain`（302）、`followup_worker`（291）、`investigate`（273）、`read_report`（231）。`dispatch_worker` 的名册描述在 20 人时单独推高约 1.5 KB。
 
+### 5.3 P-1 施工切口
+
+> 核对基线：`main @ 15d809e`。行号由领队在该提交上读过源码；标「Astra 核查」的由 Astra 只读复核给出（咨询 `cns_mxx06zfx_e5f3af`，R4，结论「改后可派单」，所列八项必改已并入本节）。标「待施工确认」的由队员施工时核对。
+
+**定位：P-1 是一套准确记录既有系统行为的旁路事实账。** 只建立身份与映射、采集事实，不改运行语义。不能为了让新账看起来完整，反过来调整旧系统的去重、所有权、回灌和最终裁决行为。
+
+**五条红线**（原样写进每张单的约束与审核清单）
+
+| # | 红线 | 最容易误改之处 |
+| --- | --- | --- |
+| 1 | 旧去重与互斥不动：`requestKey`、`shadowOf`、`batchId` 不参与是否建单、是否复用、是否收编的任何判定 | `src/main/execution/child-spawner.ts:247`、`:337`；`delegate-ledger.ts:92` |
+| 2 | 所有权与 holding 不动：claim、expected、`delegateSourceRunId`、翻面、让位、入队、撤销、回收现场的条件和次序不变 | `child-spawner.ts:361`、`:721`、`:771`；`src/main/runner.ts:2425` |
+| 3 | 拒单与快答不动：采集不消费、不确认现有拒单；Promise 共享、`pending` 快答、回合末等待、失败回灌不变；不新增 `await` | `runner.ts:2380`、`:2388`、`:2408`；`delegate-ledger.ts:283` |
+| 4 | 旁路落账：写失败不得导致认领、建单、审核、合入失败；纯账更新不得调用带生命周期副作用的推送链路（`runner.ts:683` 的 `pushTask` 会更新权限版本、唤醒接力调度、结算借调、触发 `onTaskChanged`） | `src/main/store.ts:819`；`runner.ts:683` |
+| 5 | 工具与战绩输出不动：除本节批准的新可选 schema 与顾问冻结修复外，工具集合、运行时权限、原回执、最终裁决统计口径不变 | `src/main/mcp-delegation-server.ts:536`；`src/main/team-evolution.ts:117`、`:274` |
+
+「不新增 `await`」不等于可以随意增加同步 I/O：TaskStore 每次事务都重写整份索引，新增写入只发生在受理、结算、跨度开闭、执行尝试、调度说明这几类离散事件上，不得挂在流式事件、`tools/list` 或状态读取上。
+
+**其余冻结项**：「派完结束回复」类文案（清单同 §5.1）、`ask_user` 互斥、等待原语、失败撤单、基线回放、合入策略；Prompt 文本协议的 `<delegate>` / `<round>` 语法不加新属性。
+
+#### 5.3.1 身份字段与持久化结构
+
+新增共享契约模块 `src/shared/dispatch-identity.ts`：类型、派单账的纯归约函数、聚合纯函数。renderer 与 main 共用，smoke 直连。
+
+| 身份 | 生成与继承 | 落点 |
+| --- | --- | --- |
+| `requestSpanId` | 用户普通输入时新建（`rsp_` 前缀）；其余继承 | `Task.requestSpanId`（当前跨度指针）；`user` 事件 `data.requestSpan = { id, opened?, leaderCapable? }`；派单账的跨度记录 |
+| `segmentId` | 确定性派生：`seg_<本阶段顶层 Task id>`；子单继承父单；接力后继是新 Task，自然得到新值 | `Task.segmentId` |
+| `batchId` | 领队一个逻辑回合内首次受理时惰性生成（`bat_` 前缀），**下一个逻辑回合真正开启时**才轮换 | 写入每条受理记录 |
+| `dispatchId` | 建单护栏与落盘查重都通过、预留队员序号之前生成（`dsp_` 前缀） | 领队 `Task.dispatchLedger.records[]`；子单 `Task.dispatchId` 回指 |
+| `childRunId` | 子单每次认领运行时的 `runId` | 受理记录的 `attempts` |
+
+`batchId` 不以 `takeEarlySpawns` 为界：`src/main/delegate.ts:2968-3012` 先收编本回合提前建出的单、再补建其余的单，两者属同一轮输出；`:2454`、`:2586` 还有预算与收尾的额外收编（Astra 核查）。逻辑回合身份取现成的回合签发（`runner.ts:753`、`src/main/execution/execution-kernel.ts:419`），受理时一并冻结 `originTurnId`。
+
+`Task` 新增四个可选字段：`requestSpanId`、`segmentId`、`dispatchId`（仅子单）、`dispatchLedger`。需要同步的位置不止白名单一处：`store.ts:55-61` 的 `TASK_INDEX_FIELDS`、`:443` 的 `TaskCreateRecord`、`:807` 创建时的显式字段复制清单、`:208` 的 `migrateTaskRecord` 形状清洗；`TASK_INDEX_SCHEMA_VERSION` 保持 1。
+
+**内部身份不接受外部输入。** IPC、sidecar、普通建单请求里出现 `dispatchId`、`requestSpanId`、`segmentId`、`dispatchLedger` 一律无效（`src/main/sidecar-server.ts:201` 目前把原输入直接交给 TaskService，须加防线）；身份只在 TaskService 创建事务内由可信来源解析：
+
+| 新建的 Task | 创建时冻结的身份 |
+| --- | --- |
+| 开发子单 | 受理点给出的 `dispatchId`、`requestSpanId`、`segmentId`，随建单入参落盘（`ChildTaskCreator`，`child-spawner.ts:29`、`:52`；`src/main/task-service.ts:218`、`:287-293`） |
+| 调查、咨询、脑内会议成员等带 `parentTaskId` 的子任务 | 父单当时的 `requestSpanId`、`segmentId` |
+| 接力后继、跨队长转接 | 来源任务当时的 `requestSpanId`；`segmentId` 取自身（`task-service.ts:350`、`src/main/transfer.ts:322`） |
+| Goal 兜底新建的阶段 Task（`src/main/goal-controller.ts:1107`、`:1169`，Astra 核查） | 同一 `goalId` 下最近一个带跨度的 Task 的 `requestSpanId` |
+| 办公室会话、会议容器与会议专属会话 | 不盖戳，不展示 A3 |
+| 其余顶层任务（含 Goal 首阶段） | 创建时不写，首次启动时新建跨度 |
+
+在创建时冻结而不是首次启动时读取，是因为后继可能停放，真正启动时来源任务已进入新跨度。
+
+```ts
+interface DispatchLedger {
+  v: 1
+  spans: RequestSpanRecord[]
+  records: DispatchRecord[]
+  pruned?: { spans: number; records: number }
+}
+
+interface RequestSpanRecord {
+  id: string                        // requestSpanId
+  segmentId: string
+  origin: 'create' | 'followup' | 'inherited'
+  trigger?: RunTrigger
+  openedAt: number
+  openedRunId?: string
+  leaderCapable?: true              // 开跨度时本任务具备开发派单能力
+  closedAt?: number
+  closeState?: 'settled' | 'superseded' | 'cancelled' | 'incomplete'
+  hasOutstanding?: true             // 关闭时仍有未完成、未送达或失败未恢复的交付
+  rejections?: { count: number; byCode: Partial<Record<DispatchRejectCode, number>>; last?: { code: DispatchRejectCode; reason?: string; at: number } }
+  investigations?: number
+  decision?: { value: DispatchDecision; reason?: string; at: number; runId?: string }   // 后写覆盖
+  recordsPruned?: number            // 本跨度被裁掉的受理记录数
+  degraded?: true                   // 本跨度有事实写入失败
+}
+
+interface DispatchRecord {
+  dispatchId: string
+  requestSpanId: string
+  batchId: string
+  originRunId: string
+  originTurnId?: string
+  retryOfRunId?: string             // 领队本 Run 是某次自动重试时，被重试的 Run（取得到才记）
+  requestKey: string                // 候选匹配键，P-1 只记录
+  requestKeyVersion: 1
+  shadowOf?: string                 // 最近一条同键既有记录的 dispatchId，纯观测证据
+  shadowStateAtAccept?: string      // 命中当时旧记录的状态
+  channel: 'mcp' | 'prompt' | 'borrow'
+  borrowId?: string
+  to: string
+  agentId?: string                  // 解析后的实际目标
+  promptDigest: string              // sha256 前 16 位 hex
+  promptExcerpt: string             // 单行，40 字内
+  taskType?: DispatchTaskType
+  acceptedAt: number
+  state: 'accepted' | 'linked' | 'build_failed' | 'abandoned'
+  failReason?: string               // 120 字内
+  childTaskId?: string
+  linkedAt?: number
+  dedupHits?: number                // 仅统计落盘查重命中
+  attempts?: { first?: DispatchAttempt; recent: DispatchAttempt[]; counts: Partial<Record<DispatchAttemptKind, number>> }   // recent 封顶 4
+}
+
+interface DispatchAttempt { childTaskId: string; childRunId: string; kind: DispatchAttemptKind; startedAt: number }
+
+type DispatchAttemptKind = 'initial' | 'auto_retry' | 'rerun' | 'followup' | 'user_followup'
+type DispatchRejectCode = 'awaiting_user' | 'no_roster' | 'budget' | 'invalid_args' | 'guard'
+type DispatchDecision = 'delegate' | 'self' | 'defer'
+type DispatchTaskType = 'feature' | 'bugfix' | 'refactor' | 'test' | 'docs' | 'research' | 'other'
+```
+
+约束：
+
+- **四轴不落副本。** 执行、送达、审核、集成状态一律经 `childTaskId` 读子 Task 现有字段。账里只有子 Task 出现之前才存在的状态。
+- **写入全部在单个 `store.transaction` 回调内完成读取、归约、提交**（`store.ts:763`）。先 `get` 再 `updateIf` 即使中间零 `await` 也有跨进程丢更新窗口（Astra 核查）。`noteIndexWrittenExternally`（`:954`）是 Issue 投影回执用的，与此无关，不得调用。
+- **历史事实与当前指针分开。** 受理、结算、执行尝试、拒因按 `dispatchId` / `requestSpanId` 定位，不带运行归属条件，迟到结果归回原记录。`Task.requestSpanId`、`segmentId` 这两个当前指针必须沿用认领条件写入，旧 Run 不得改写新 Run 的当前跨度。
+- **体积上限可执行。** 目标 40 个跨度、80 条记录，整账序列化不超过 64 KiB（有专门断言）。裁剪次序：已关闭跨度里已结算的记录 → 最早的已关闭跨度；仍在途的身份不裁，超限时允许软超并记 `pruned`。跨度未裁而其记录被裁时写 `recordsPruned`，聚合不得由剩余明细推出「未派单」。
+- **候选匹配键** `requestKey = sha256([领队 taskId, requestSpanId, segmentId, 解析后的 agentId, prompt])`，不含 `runId`。受理时若账里已有同键记录，新记录带 `shadowOf` 与 `shadowStateAtAccept`，**照常新建子单**。它只是候选证据：同一跨度内有意重派、超时后原样重试、自动恢复后重发，仅凭 prompt 相等分不开，P-2 启用去重时仍需要稳定的逻辑请求标记或明确的新派单语义。
+
+**跨度开闭规则**
+
+| 入口 | 位置 | 处置 |
+| --- | --- | --- |
+| 任务首次启动 | 首跑认领后、`recordUser(task.prompt)` 之前（`runner.ts:4965-5015`） | 两步：①解析身份——已有 `requestSpanId` 则沿用，否则新建（`origin: 'create'`）；②确保本 Task 的账里有该跨度的投影——继承来的跨度补一条 `origin: 'inherited'` |
+| 自动重试、手动重跑 | 同一入口 | 沿用，不新建 |
+| 用户续聊 | 续聊认领后、`recordUser` 之前（`:5796-5836`），条件 `opts.origin === 'user' && !wantsHandoff` | 关闭上一跨度并新建（`origin: 'followup'`） |
+| 显式接力复用已有后继 | `:5769`，在认领之前直接 `recordUser` 并返回 | 不新建，`user` 事件带原跨度戳 |
+| 选项回答、Goal 同会话续轮、咨询与会议续聊、领队追问子单、系统回灌 | 其余 `followUp` 与 `sendTurn` | 沿用 |
+| 没有任何身份的旧任务收到非用户续聊 | 同上 | 保持无戳，不凭空记成一次用户输入 |
+
+界面的预置续聊（如「检查剩余工作」，`src/renderer/src/components/TaskDetail.tsx:753`）走普通用户入口，新开跨度，与 P-0 口径一致，不按文案排除。
+
+关闭上一跨度时用**认领前的状态快照**判定（认领会把状态改成 `running`，`store.ts:1106`），按序取第一个命中：被新输入主动打断（立即发送路径以 `superseded` 为由取消旧运行，`runner.ts:6695`）→ `superseded`；用户取消 → `cancelled`；有未完成、未送达、失败未恢复（含自动重试退避中，`:5884`）的交付 → `incomplete`；正常终结 → `settled`。前两种情形下若同时存在未了交付，另记 `hasOutstanding`。
+
+#### 5.3.2 受理入口采集点
+
+`spawnDelegateChild(): Promise<Task | null>` 的签名与返回语义不变。每次独占执行维护一个私有的采集上下文，在关键分叉打标，由共享执行统一结算一次；拒因与异常取本次执行的局部值，不读、不消费现有拒单队列。命中 `spawnCreatesInFlight`（`child-spawner.ts:250`）时直接复用已有 Promise，不再结算。
+
+| 观测 | 何处打标 | 账的变化 |
+| --- | --- | --- |
+| `inactive` | 父单不存在、会议守卫失效、运行归属失效（`child-spawner.ts:270`、`:271`、`:281`） | 无。不算护栏拒绝 |
+| `guard_rejected` | 目标不在名单、防环、层级、全链预算等护栏分支 | 当前跨度 `rejections`，code `guard`，`reason` 取本次拒因的 80 字摘录 |
+| `existing` | 落盘查重命中且子单已在跑或已终态 | 该子单对应记录 `dedupHits + 1` |
+| `recovering` / `recovery_failed` | 落盘查重命中 holding 子单并走恢复三步（`:340-395`） | 不生成新 `dispatchId`；只在既有记录上补关联或记失败 |
+| `accepted` | 查重未命中之后、`reserveWorkerIndex`（`:388`）之前 | 新增记录，身份交给建单入参 |
+| `linked` | 已受理且建出子单 | 记录转 `linked`。创建事务若返回其他进程刚建的同键子单（`task-service.ts:227`、`store.ts:794`），以子单已登记的身份为准，本次新生成的记录转 `abandoned`，不允许两条 `linked` 指向同一子单 |
+| `build_failed` | 已受理后抛错或带具名拒因返回空 | 记录转 `build_failed` + `failReason` |
+| `abandoned` | 已受理后静默返回空（多为归属失效） | 记录转 `abandoned` |
+
+其余采集点：
+
+| 事实 | 位置 | 写入 |
+| --- | --- | --- |
+| MCP 层受理前拒绝 | `mcp-delegation-server.ts:1067-1085` 四个早退分支，经可选绑定端口 `recordDispatchFact` | 当前跨度 `rejections`，code 为 `awaiting_user` / `no_roster` / `budget` / `invalid_args` |
+| 只读调查建单 | `TaskRunner.spawnInvestigateChild` 门面（`runner.ts:1439`）返回子单后 | 当前跨度 `investigations + 1` |
+| 执行尝试 | 子单两处认领成功之后（`runner.ts:4965`、`:5796`） | 在事务内重新核对 `child.parentTaskId`、`child.dispatchId` 与父账的对应关系，按 `(childTaskId, childRunId)` 幂等追加；父记录尚未 `linked` 时顺带补上关联（子单可能先于结算启动，也覆盖进程在建单与结算之间重启的情形） |
+| 调度说明 | `agentdeck_record_round` 带合法 `dispatchDecision` 时，经 `recordRound` 绑定端口（`runner.ts:2774`） | 当前跨度 `decision`；同时写进 `round` 协议动作事件 |
+
+`kind` 判定：无既有尝试 → `initial`；首跑入口带自动重试标记（`pendingAutoRetryFromRun`）→ `auto_retry`，否则 `rerun`；续聊入口 `origin === 'user'` → `user_followup`，否则 `followup`。
+
+账变化后的界面刷新走窄的纯数据通知（只发 `task:updated`），或搭下一次正常推送，不调用 `pushTask`。终态任务的纯账更新不得重复产生 Issue 投影或评论（`store.ts:851`，有专门断言）。
+
+不采集：`followup_worker`、`investigate`、`borrow_worker` 各自的受理前拒绝。
+
+#### 5.3.3 工具 schema 变更
+
+`agentdeck_record_round`（`mcp-delegation-server.ts:520-533`、`:1411-1425`）新增两个可选属性，`required` 不变：
+
+```jsonc
+"dispatchDecision": { "type": "string", "enum": ["delegate", "self", "defer"], "description": "可选：本次需求的分工决定" },
+"dispatchReason":   { "type": "string", "maxLength": 120, "description": "可选：一句业务原因，显示在时间线" }
+```
+
+- 不带新字段时，回执与落盘事件逐字节不变——构造对象时连值为 `undefined` 的属性都不引入。
+- 合法决定可以不带原因。没有合法决定却带了原因：不落孤立说明，回执加 `dispatchDecisionIgnored`。原因超过 120 字截断；类型不对忽略。
+- 原 `outcome` 与非空 `reason` 的强校验保持原样；新字段与 `outcome` 正交，不推出任何隐含约束。
+- `RoundNote`（`src/main/delegate.ts:565`）、`ProtocolActionData` 的 `round` 分支（`src/shared/types.ts:1058`）、`extractProtocolAction` 同步加可选字段；`runner.ts:2774` 目前显式重组协议事件，须同步透传。
+
+`agentdeck_dispatch_worker` 新增可选属性 `taskType`（七值枚举，描述「可选：任务类型，仅用于统计」）。非法值不拒单，也不写入分类。
+
+字节影响（Astra 按紧凑 JSON 估算，未实跑）：`record_round` 两个属性约 241 B，`taskType` 约 157 B，合计约 398 B，相对 `leader-basic` 现行 5450 B 预算约 7.3%，放不进原有余量。`scripts/smoke-mcp-delegation.mjs:891-902` 只上调实际受影响画像的 `maxToolsJsonBytes` 与 `maxInputSchemasJsonBytes`，新值为实测值的 105% 以内；工具数与顶层描述预算不动。第 9 节锁的 `borrow_worker` / `convene_council` schema 哈希不应变化。
+
+#### 5.3.4 A3 聚合与展示
+
+聚合是共享模块里的纯函数 `summarizeDispatchSpan`，输入派单账、跨度标识与少量上下文（事件戳上的展示资格、子单状态、该跨度是否仍活跃），输出变体、标题句与展开明细。renderer 只做渲染。
+
+「活跃」的判定是 `task.requestSpanId === spanId` 且任务在运行，不能只看任务整体在不在跑——否则旧跨度的结论会被新跨度的运行状态错误隐藏。
+
+主标题自上而下取第一个命中；**其余事实不删除，追加在标题后或进展开明细**：
+
+| 序 | 条件 | 变体 | 默认一句 |
+| --- | --- | --- | --- |
+| 1 | 事件带跨度戳而账里没有该跨度；跨度 `degraded`；该跨度记录全被裁掉；记录与子单身份冲突 | `unavailable` | 调度记录暂不可查 |
+| 2 | 已建单 ≥ 1 且建单失败 ≥ 1 | `mixed` | 已建单 3 · 建单失败 1 |
+| 3 | 已建单 ≥ 1 | `created` | 已建单 3 |
+| 4 | 建单失败 ≥ 1 | `build_failed` | 已受理，建单失败 · 查看原因 |
+| 5 | 仅有尚未结算的受理 | `preparing` | 已受理 2 · 建单中 |
+| 6 | 仅有已中止的受理 | `aborted` | 已受理 1 · 已中止 |
+| 7 | 受理前被拒 ≥ 1 | `rejected` | 派单未受理 · 额度不足 |
+| 8 | 只读调查 ≥ 1 | `investigate_only` | 活跃时「已发起只读调查 1 单」；不再活跃后「只读调查 1 单 · 未派开发单」 |
+| 9 | 有调度说明 | `explained` | 自行处理 · 只改一个冷却参数 |
+| 10 | 本任务更早的跨度有**已建出**的交付 | `history` | 本次未派 · 查看历史交付 |
+| 11 | 其余 | `none` | 本次未发起开发派单 · 未记录原因 |
+
+- 第 2–4 行若同时有受理前拒绝，标题追加「未受理 N」。
+- 第 2–5 行若同时有已中止的受理，标题追加「已中止 N」。
+- 第 3、5、6 行是 §4.A 文案表之外补的三种形态。只有已中止受理的跨度不得落入未派单类——派单确实发起过。
+- 第 9 行前缀：`self` → 自行处理，`defer` → 暂缓派单，`delegate` 而无任何受理 → 「计划派单 · 尚无受理记录」。
+- 「建单失败」只计 `build_failed`；`abandoned` 在明细里写「已中止」，不描述成故障，也不计入标题的失败数。
+- 部分记录被裁（`recordsPruned > 0` 且仍有剩余事实）：照常显示剩余事实，标题追加「部分记录已归档」。
+- 「身份冲突」只指两种情形：两条已关联记录指向同一子单；子单回指的 `dispatchId` 与记录不符。**不比对子单的 `requestSpanId`**——那是子单自己的当前指针，用户直接追问子单后就会变。
+- 迁移清洗不设整账标记：能确定所属跨度的只把该跨度标 `degraded`；确定不了的（记录不可解析、跨度本身被剔除、裁剪计数损坏）把清洗时在账的全部跨度标 `degraded`。清洗之后新开的跨度不受影响。
+- 拒因文案：`budget` 额度不足、`no_roster` 无可派队员、`invalid_args` 参数缺失、`awaiting_user` 等待用户答复、`guard` 护栏拒绝。
+
+展示规则：
+
+- 一个跨度一条，挂在该跨度最后一个回合之后。回灌轮、补救轮、总结轮都属于原跨度，不另出条；后续反馈回合没有 `user` 事件，沿用前一回合的跨度。
+- 第 9–11 行（未派单类）只在开跨度时具备开发派单能力（`leaderCapable`）且跨度不再活跃后显示。第 2–8 行有事实即显示，不受 `leaderCapable` 限制（单兵经借调建出的 edit 单同样如实显示）。
+- `user` 事件的戳自带 `leaderCapable`，所以跨度被裁后仍能判断该不该显示「不可查」。无戳的旧回合不显示任何内容。
+- 持续写失败时未必写得进 `degraded`：允许内存降级标记，并以「有事件戳却缺账」兜底推出 `unavailable`。**无法证明有派单，不等于确认未派单。**
+- 可隐藏：渲染层本地偏好（`localStorage`，默认显示），不新增 IPC。
+- 视觉以领队出的单文件 HTML 原型为准：`docs/plan/prototypes/a3-dispatch-fact-strip.html`。
+
+#### 5.3.5 F 最小采集
+
+- 逻辑交付与执行尝试：即 `DispatchRecord` 与 `attempts`。「追问次数」= `attempts.counts.followup`。
+- 审核动作：**现行 `WorkerReviewStore` 对同一 `childTaskId` 是就地替换**（`team-evolution.ts:117-121`），战绩按最终裁决计一条。这个口径保留。动作历史另存在最终裁决记录的 `reviewActions[]` 里（封顶 8），每次替换时保留旧动作再追加当前动作。
+- 每个审核动作记：`ts`、`verdict`、`note`、`dispatchId`、`requestSpanId`、`batchId`、`childRunId`、`deliveryVersion`、`taskType`、`followUpCount`，后七项可缺省。
+- `deliveryVersion` 写 `run:<childRunId>`，表示「这次执行的交付」。不用 `workVersion`：`runner.ts:787` 的私有 `workVersion()` 是权限用的内容指纹，`Task.workVersion`（`store.ts:824`）只在标题、prompt 等字段变化时递增，原单追问后代码变了它们都不变（Astra 核查）。也不用 `worktree.replay.commitSha`，那是领队基线回放提交。有同一 Run 的可信 `headSha` 时可另记 `reviewedHead`；P-1 不为此新增 Git 探测或等待。
+- 审核身份取审核所针对的报告快照（`delegate.ts:1111`、`:1353`；`runner.ts:2713`），沿审核端口传下去，不在 `src/main/index.ts` 里临时查最新子单。
+- **对外输出不变。** `team-evolution.ts:274` 把 `listRecent()` 的结果直接放进 `recentRecords`，`mcp-delegation-server.ts:1787` 再原样返回——新字段不会自然隐藏，须在对外查询投影处显式只保留旧字段集合。
+- sidecar 运行形态未见与 `index.ts:1035` 等价的 `attachIssueOps` 接线（Astra 核查，待施工确认）。P-1 不补这条接线，只在报告里核实并说明。
+
+#### 5.3.6 遗留修复：`consult_captain` 定义冻结
+
+`mcp-delegation-server.ts:536-547` 的描述与 `to` 参数、`:498` 的 `hasFeedbackCapability`、`:536` 的暴露条件都读实时值，且不只依赖名单：还依赖实时的 `snap.canConsult` 与 `snap.canBorrow`（`:539` 的动态名单模式）。只冻结数组不够——名单由有变无时工具仍会消失。
+
+1. 先写复现断言：同一会话首次 `tools/list` 之后，分别让顾问名单由非空变空、新增、改名、改角色、重排，再次 `tools/list`，断言序列化结果一致。当前代码上应失败；失败输出贴进报告。
+2. 复现成立再修：`ActiveRunEntry` 仿 `initialSubordinates`（`:340`、`:2222`）冻结四样——初始顾问名单、初始咨询工具暴露资格、影响 schema 形状的初始动态名单模式、`hasFeedbackCapability` 里对应的咨询资格。`rebindOrRegisterRun`（`:2235`）沿用同一会话标记重绑时不得刷新这些快照。
+3. 工具执行继续走 `:1429` 的实时能力与目标校验，`agentdeck_context` 继续返回实时名单。
+4. 复现不成立：不改实现，保留断言，报告说明。
+
+已知限制：生产环境里 `canConsult` 本身要求顾问名单非空（`runner.ts:1938`），所以初始顾问为空的会话，修复后本会话内不会出现 `consult_captain`，新顾问要到下一次会话注册才可咨询。P-1 接受这个限制，不扩大工具面。这是红线 5 之外**唯一经批准的工具可见性变化**：原本会话中途出现或消失的工具，修复后不再变化。对十类画像的首次 `tools/list` 应为 0 字节增量。
+
+#### 5.3.7 拆单
+
+先出契约，再并行实现。
+
+| 施工单 | 轮次 | 职责 | 独占修改范围 |
+| --- | --- | --- | --- |
+| 单 1A：契约（**已审核通过并应用**） | 第一轮 | 共享类型、派单账纯归约与聚合纯函数、迁移与清洗、事务写入助手、创建期身份解析与防伪；**各跨单接口的类型声明**（含可选端口签名），不接任何运行时调用点 | `src/shared/dispatch-identity.ts`（新增）、`src/shared/types.ts`、`src/shared/team-evolution.ts`（仅类型）、`src/main/store.ts`、`src/main/task-service.ts`、`src/main/sidecar-server.ts`（仅建单入参防线）；类型声明：`src/main/delegate.ts`（`DelegateCall`、`RoundNote`）、`src/main/mcp-delegation-server.ts`（`McpRunBinding` 可选端口）、`src/main/execution/child-spawner.ts`（`ChildTaskCreator` 入参）、`src/main/runner.ts`（审核端口签名）；`scripts/smoke-dispatch-identity.mjs`（新增）、`scripts/smoke-migration.mjs`、`scripts/smoke-task-service.mjs`、`scripts/smoke-sidecar.mjs`、`scripts/smoke-persistence-lock.mjs`；`package.json` 仅加 `smoke:dispatch-identity` 并接入 `smoke:all` |
+| 单 1A 补丁 | 第二轮 | 聚合的身份冲突判定、清洗标记作用域、`aborted` 变体、建单时按需列表 | `src/shared/dispatch-identity.ts`、`src/main/task-service.ts`、`scripts/smoke-dispatch-identity.mjs`、`scripts/smoke-migration.mjs`、`scripts/smoke-task-service.mjs` |
+| 单 1B：运行时采集 | 第二轮 | 首跑与续聊盖戳、跨度开闭、受理采集上下文、批次、执行尝试、调查计数、绑定端口实现、审核身份透传、跨队长转接的创建期继承 | `src/main/runner.ts`、`src/main/transfer.ts`（仅创建期继承跨度）、`src/main/execution/child-spawner.ts`、`src/main/execution/delegate-ledger.ts`、`src/main/delegate.ts`（仅在批次或审核身份透传确有需要处）；`scripts/smoke-runner.mjs`、`scripts/smoke-retry.mjs`、`scripts/smoke-family-relay.mjs`、`scripts/smoke-delegate-reject.mjs`、`scripts/smoke-dispatch-ack.mjs`、`scripts/smoke-run-ownership.mjs`、`scripts/smoke-goal.mjs`、`scripts/smoke-delegate.mjs` |
+| 单 1C：MCP 工具面 | 第二轮 | `record_round` 字段、`taskType`、MCP 层拒绝采集、顾问定义冻结、`worker_reviews` 对外投影保持旧字段、画像预算 | `src/main/mcp-delegation-server.ts`、`scripts/smoke-mcp-delegation.mjs` |
+| 单 2：A3 事实条 | 第二轮 | 时间线跨度归属与事实条组件 | `src/renderer/src/hooks/turnModel.ts`、`src/renderer/src/components/task/TurnTimeline.tsx`、新增组件与样式文件、`scripts/smoke-turn-model.mjs`、`scripts/baselines/design-tokens.baseline.json`（只减不增） |
+| 单 3：F 审核动作 | 第二轮 | 审核动作历史、写入点 | `src/main/team-evolution.ts`、`src/main/index.ts`（仅 `reviewStatus` 写入点）、`scripts/smoke-team-evolution.mjs` |
+| 领队收口 | 各轮之后 | 本方案、`docs/PROMPTS.md`、`docs/API.md`（若 IPC 面有变）、`docs/graph/INVENTORY.md` 附录 A、`CHANGELOG.md`、跨单集成验证 | — |
+
+第二轮五张单写入范围互不重叠，都只依赖单 1A 的契约。除补丁单外，任何一张发现契约需要改动，写进报告由领队转交，不自行改 `src/shared/dispatch-identity.ts`。跨队长转接（`src/main/transfer.ts:282-341`）不经过 TaskService，其创建期继承由单 1B 补。
+
+P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegate-reject`、`smoke:run-ownership`、`smoke:persistence-lock`、`smoke:task-service`、`smoke:goal`、`smoke:mcp-ask-user`、`smoke:prompts`、`smoke:dispatch-identity`，以及 `npm run check:architecture`。
+
+#### 5.3.8 断言
+
+**必须保留**（不删除、不弱化）：P-0 新增的全部断言（`scripts/smoke-mcp-delegation.mjs` 第 7–10 节、`scripts/smoke-prompts.mjs` 与各脚本的来源与锚点断言）；`smoke-delegate-reject` 的同键并发六断言与拒单身份断言（`:1125`、`:1270`、`:1433` 附近，新断言优先复用这些现成并发场景）；`smoke-migration` 的既有迁移断言；`smoke-team-evolution` 的汇总口径断言；`smoke-turn-model` 的回合切分断言。
+
+**必须新增**
+
+单 1A · 契约与持久化
+
+1. 旧版任务记录（无任何新字段）迁移后原样可用；带非法形状账目的记录被清洗而不是整条丢弃；白名单外的键仍被剔除。
+2. 归约函数逐个事件一例：开跨度、关跨度（四种 `closeState` 与 `hasOutstanding`）、受理、关联、建单失败、中止、拒绝、调查、调度说明、执行尝试、查重命中。
+3. 同一 `(childTaskId, childRunId)` 重复上报只记一次；尝试超过 `recent` 上限后各 `kind` 的累计数不变，`first` 保留。
+4. 裁剪：单一跨度超过 80 单、40 个以上跨度、含未结算记录三种情形分别验证；在途身份不被裁；`pruned` 与 `recordsPruned` 正确；整账序列化不超过 64 KiB。
+5. 两个 TaskStore 实例交错追加不同的受理、尝试、拒因，更新无丢失。
+6. 终态任务的纯账更新不重复产生 Issue 投影。
+7. 父单已删除、记录已被裁时写入静默落空，不抛错。
+8. IPC、sidecar、普通建单请求伪造四个身份字段，创建出的任务不带这些值。
+9. 创建期身份解析：带 `parentTaskId` 的子任务、接力后继、转接、Goal 兜底阶段各继承正确来源；办公室与会议会话不盖戳；停放的后继在来源任务另开跨度后启动，仍带创建时的原跨度。
+10. 聚合纯函数：十一个变体各一例；仅 `accepted`、`accepted` 加拒绝、已建加拒绝、历史只有失败单、部分裁剪、账缺失各一例，均不得出现误导性的「未派」；未派单类在跨度活跃或不具备派单能力时不输出；旧跨度已关闭而新跨度在运行时，旧跨度的结论不被抑制。
+
+单 1B · 运行时采集与运行语义
+
+11. 首条任务启动：`Task.requestSpanId`、`segmentId` 有值，首条 `user` 事件带 `opened` 戳，账里有 `origin: 'create'` 的跨度。
+12. 用户续聊五条路径各新建一个跨度，上一跨度被关闭。选项回答、显式接力、Goal 同会话续轮、咨询与会议续聊、领队追问子单、自动重试、手动重跑都不新建。
+13. 显式接力复用已有后继时 `user` 事件带原跨度戳，不多开。
+14. `closeState`：立即发送打断、普通取消、正常完成、失败、子单处于自动重试退避中，各一例。
+15. 受理记录先于子 Task：在建树阶段挂起建单，账里已有 `accepted` 记录且无 `childTaskId`；`pending` 快答返回前记录已存在；放行后转 `linked`。
+16. 护栏拒绝计入 `guard` 且不产生受理记录；父单或 Run 已失效返回空时不误记 `guard`，不污染新跨度。
+17. 同键两个调用共享同一次执行，分别覆盖成功、返回空、抛错：采集只结算一次，两个调用拿到的结果与改动前一致。
+18. 创建器落盘后抛错、重试走 holding 恢复：保留原 `dispatchId`，不产生第二条有效受理，不重复入队。恢复绑定失败、并发翻面、并发领取、登记被删除四种情形下，原撤销与回收行为不变。
+19. 两个 TaskStore 实例在同键创建事务上竞争：不出现两条 `linked` 记录指向同一子单。
+20. **运行语义不变的直接证明**：跨 Run 重发同一派单仍新建第二个子单，第二条记录带 `shadowOf`；同 Run 重发仍去重；`dedupeKey` 字符串与改动前逐字节一致；跨 Run 旧单追问仍被拒；历史未送达恢复仍只给摘要，不因新账获得完整报告或跨 Run 审核权。
+21. 账写入失败：一次性失败时派单照常成功、跨度尽力标 `degraded`；持续失败时派单照常成功、允许缺账。两种都不让 `pending` 变成拒单，不新增等待，不重复回灌。
+22. 迟到结果按原始身份归档：跨度 A 受理的建单在跨度 B 开启后才完成，记录仍属 A。
+23. 批次：Prompt 协议同一回合里流式提前建出的 A 与回合末补建的 B 同一 `batchId`；下一逻辑回合的 C 不同。
+24. 执行尝试：首跑、自动重试、领队追问、用户直接追问子单各一条对应 `kind`，`childRunId` 与子单当时 `runId` 一致；子单在父记录 `linked` 之前启动时不影响执行，关联被补上；回写不触发接力调度、借调结算或重复 Issue 评论。
+25. 只读调查建单计入 `investigations`，不产生受理记录。
+
+单 1C · 工具面
+
+26. `record_round` 不带新字段时回执与落盘事件逐字节不变；带合法决定时跨度与协议动作事件都有值，三种 `outcome` 与三种决定任意组合合法。
+27. 非法决定、只填原因、原因超长、类型错误：评估照常记录，不改变 round 的有效业务行为。非法 `taskType` 不拒单、不写入分类。
+28. 四类 MCP 层拒绝各自上报对应 code；绑定未提供端口时行为与改动前一致。
+29. 预算常量上调后十类画像全部在预算内且余量不超过 5%；`borrow_worker` / `convene_council` 的 schema 哈希未变；第 10 节各稳定性维度全部通过。
+30. 顾问定义：名单非空变空、空变非空、改名、改角色、重排、同标记重绑，`tools/list` 逐字节一致（修复前红、修复后绿）；运行时仍拒绝已移除对象、接受实际可用的新对象。
+31. `worker_reviews` 的返回对象与改动前做完整字段快照比对。
+
+单 2 · 展示
+
+32. 一个跨度含多个后端回合时只渲染一条事实条，位置在跨度末回合之后；全量与增量构建结果一致。
+33. 无跨度戳的旧事件流渲染结果与改动前一致。
+34. 折叠与展开两态、十一个变体、隐藏偏好；`check:design -- --check-baseline` 通过且基线不新增条目。
+
+单 3 · 审核动作
+
+35. fail → 追问 → pass：**动作历史两条，最终战绩一条且为 pass**；汇总总数、失败率、最近记录输出符合旧口径。两个动作共享 `dispatchId`、`childRunId` 不同。
+36. 无身份的旧子单审核照常写入，新字段缺省。
+37. 审核记录写入或持久化失败，不影响审核裁决与后续合入。
+
+**领队审核四问**：身份是不是只增不改；五条红线是不是逐处没碰；事实是不是在受理入口采集且覆盖了受理前拒绝；聚合是不是按 `requestSpanId` 而不是后端回合。
+
+**相对 §3.3、§4.A、§4.F 原文的偏差**
+
+1. `preparing`、`running`、`terminal` 以及送达、审核、集成三轴不在账里落副本，经 `childTaskId` 读子 Task。
+2. A3 文案表补三种形态：纯成功「已建单 N」、在途「已受理 N · 建单中」、中止「已受理 N · 已中止」；多种事实并存时标题追加次要事实。
+3. `taskType` 与 `dispatchDecision` 只有 MCP 通道可填，Prompt 文本协议下恒为空。
+4. `segmentId` 是确定性派生值，不是随机标识。
+5. 手动重跑视同自动重试，沿用跨度；界面预置续聊新开跨度。
+6. 审核动作历史挂在最终裁决记录上，战绩仍按最终裁决计数（§2 的 F10 原述有误，已更正）。
+7. `deliveryVersion` 是执行级标识 `run:<childRunId>`，不是 Git 版本；强版本绑定留到 P-3。
+8. 稳定请求键在 P-1 只是候选匹配键，不足以单独支撑 P-2 的去重判定。
+9. sidecar 运行形态下的审核动作采集不在 P-1 范围。
+
+### 5.4 P-1 施工记录（2026-12-21）
+
+施工：N基米（临时队员，edit）六张单；审核与收口：领队。集成在独立工作树的 `p1-integration` 分支上完成（基于 `15d809e`，仅本地），主工作区未保留 P-1 改动。
+
+**集成方式的变化**
+
+第二轮审核时主工作区里有另一项工作在进行（Git 工作台大仓韧性），平台的审核直合要求工作区与上次交付快照完全一致，五张单全部无法直合。用户决定另建独立集成工作树：以子单基线提交的内容作首个提交（单 1A），再把五张单的交付逐个摘取成独立提交。主工作区里已应用的单 1A 改动由领队撤回。
+
+审核结论只有单号 #1（单 1A）与 #4（补丁单）经平台提交。其余四张的审核窗口在领队向用户提问、换 Run 之后关闭，结论没能提交到平台，也不能再对原单追问——这正是 §2 F5 描述的跨 Run 缺口。四张单的审核意见见本节。
+
+**落地位置**
+
+| 项 | 实现 |
+| --- | --- |
+| 共享契约 | `src/shared/dispatch-identity.ts`：类型、标识生成、十二个纯归约函数、裁剪（40 跨度 / 80 记录 / 64 KiB）、迁移清洗、`summarizeDispatchSpan`（十一个变体） |
+| 摘要与候选键 | `src/main/dispatch-ledger.ts`：`computeDispatchRequestKey`、`computePromptDigest` |
+| 持久化 | `Task` 四个可选字段；`TaskStore.mutateDispatchLedger` / `tryMutateDispatchLedger`（单事务读改写）；终态任务的纯账更新不登记 Issue 投影 |
+| 创建期身份 | `TaskService.createTaskInternal`：开发子单经内部通道带入身份；其他子任务、接力后继、Goal 兜底阶段按来源继承；办公室与会议不盖戳。跨队长转接在 `src/main/transfer.ts` 补同样的继承 |
+| 防伪 | 桌面 IPC 白名单、sidecar `INTERNAL_TASK_FIELDS`、TaskService 公开入口不读外部身份字段，三层 |
+| 盖戳与跨度 | `TaskRunner` 首跑与续聊认领之后、`recordUser` 之前；`user` 事件带 `data.requestSpan`；立即发送路径经内部 `followUpInternal` 传「被新输入打断」标记 |
+| 受理采集 | `ChildSpawner.spawnDelegateChildExclusive` 包一层，独占执行内维护采集上下文，`finally` 统一结算一次；经可选端口 `dispatchTelemetry` 写账 |
+| 批次 | `TaskRunner.activeDispatchBatches`，以 `openTurn` 签发的逻辑回合为界；`delegate-ledger.ts` 零改动 |
+| 账写入单点 | `TaskRunner.mutateDispatchLedgerBestEffort`：失败不抛错，内存记下待补标的跨度，下次写入时补 `degraded`；界面刷新只发 `task:updated` |
+| 工具面 | `agentdeck_record_round` 的 `dispatchDecision` / `dispatchReason`；`agentdeck_dispatch_worker` 的 `taskType`；四类受理前拒绝上报；`consult_captain` 定义在会话注册时冻结 |
+| 事实条 | `src/renderer/src/components/task/DispatchFactStrip.tsx`、`src/renderer/src/polish/dispatch-fact.css`；`turnModel` 给回合标跨度与跨度末回合 |
+| 审核动作 | `WorkerReviewStore.record` 在最终裁决记录上维护 `reviewActions`（封顶 8）；`getReviews` 对外投影只保留原有十二个字段 |
+
+**审核意见（六张单）**
+
+| 施工单 | 结论 | 要点 |
+| --- | --- | --- |
+| 单 1A 契约 | 通过 | 只做类型声明的四个文件无行为改动；审出四处契约问题，转补丁单 |
+| 单 1A 补丁 | 通过 | 身份冲突不再比对子单的当前跨度；清洗按跨度降级；新增 `aborted` 变体；普通建单不再多取一次任务列表 |
+| 单 1B 运行时采集 | 达标，有一处遗留 | 去重键构造、同键互斥、holding 三步、拒单队列、快答路径逐处未动；遗留见下 |
+| 单 1C MCP 工具面 | 达标 | 顾问定义冻结先复现后修复，修复前 16 项断言失败；领队五类画像各增 398 字节 |
+| 单 2 事实条 | 达标，有一处遗留 | 类名、几何、语气与原型一致；回合被折叠时事实条挂在折叠块外 |
+| 单 3 审核动作 | 达标 | 战绩口径不变；升级前的旧裁决在再次审核时被补成第一条动作 |
+
+**与 §5.3 的偏差**
+
+1. 第二轮是五张并行单，多出一张补丁单承接单 1A 审出的四处问题。
+2. `batchId` 的内存态放在 `TaskRunner`，不在 `DelegateLedger`。
+3. `src/main/delegate.ts` 的改动不是为批次，而是把审核所针对的子单版本期望透传给 `applyReview`（两处调用各多传一个已有的局部变量）。
+4. 单 1B 的断言主要落在新增的 `scripts/smoke-dispatch-runtime.mjs`，没有改 `smoke-runner`、`smoke-retry`、`smoke-family-relay`、`smoke-goal`。
+5. 继承来的跨度在子任务首次启动时也会在它自己的账里开一条投影，所以每个带身份的子任务都多一条很小的账。
+6. 领队运行失败且没有未了交付时，上一跨度的 `closeState` 记 `incomplete`。
+7. `scripts/smoke-mcp-delegation.mjs` 里 P-0 那条「领队全能力画像小于压缩前基线」的断言，改为扣除本次批准的 398 字节增量后再比较；第 9 节领队全能力画像的 schema 总字节锁为 15116。
+8. `scripts/smoke-sidecar.mjs` 既有的 `officeAgentId` 伪造断言被并进一个循环，请求里多带了 `description` 字段；覆盖没有减少。
+9. `WorkerReviewStore.record` 改为落盘成功后再更新内存；改动前是先更新内存再落盘，落盘抛错会一路抛到审核路径。
+10. 桌面与 sidecar 的 `issues.create` 也拒收四个内部身份字段。
+
+**集成验证**（`p1-integration` 工作树，2026-12-21）
+
+通过：`typecheck`、`build`、`check:architecture`、`check:design -- --check-baseline`、`smoke:stage6`、`smoke`、`smoke:lifecycle`、`smoke:delegate`、`smoke:delegate-reject`、`smoke:delegate-followup`、`smoke:delegate-mutation`、`smoke:dispatch-ack`、`smoke:dispatch-identity`、`smoke:dispatch-runtime`、`smoke:mcp-delegation`、`smoke:mcp-ask-user`、`smoke:session-mcp`、`smoke:sidecar`、`smoke:retry`、`smoke:team-evolution`、`smoke:runtime-analytics`、`smoke:family-relay`、`smoke:goal`、`smoke:run-ownership`、`smoke:persistence-lock`、`smoke:migration`、`smoke:task-service`、`smoke:prompts`、`smoke:pending-followup`、`smoke:issue-transfer`、`smoke:queue-recovery`、`smoke:turn-model`、`smoke:ui`（含新增的 `smoke-ui-dispatch-fact`）、`smoke:consult`、`smoke:inner-council`、`smoke:round`、`smoke:continue`、`smoke:ipc-validation`。
+
+两项需要说明：
+
+- `smoke:delegate` 第一次在主流程失败（「领队 done（running）」，脚本里写死 20 秒等待），重跑全部通过，含队员在隔离工作树里失败过的场景 Q 以及其后的 R–U。一败一过，按时序抖动处理，没有证据把它归到 P-1，也没有做耗时对照。
+- `smoke:borrow` 场景 7 超时。在 `15d809e` 上另建对照工作树跑同一脚本，失败位置与通过的断言行完全相同，属链接工作树下的既有环境问题。
+
+没有跑：`smoke:all`、`smoke:worktrees`、主工作区里的任何验证。
+
+**遗留**
+
+- **来源没有跨度的接力后继不会开新跨度。** 首跑时只有既无 `parentTaskId` 也无 `continuesFrom` 的任务才新建跨度。升级前创建的任务没有身份，它们的接力后继、转接后继要等到用户续聊才有跨度，在那之前派出的单不进账、没有事实条。只影响升级前的旧接力链。
+- **本跨度已派单时仍显示「最近一批交付」。** 聚合只要更早的跨度有已建出的交付就附带历史信息，事实条按有无直接渲染。应改成本跨度没有已建单时才显示。
+- **`canBorrow` 会话中途翻转仍会改变工具列表。** `borrow_worker` 的暴露、无编制管理时 `dispatch_worker` 与 `investigate` 的名册形态都读实时值，P-1 只冻结了咨询相关的四样。
+- **sidecar 运行形态不写审核战绩。** `SidecarRuntime` 没有接 `attachIssueOps`，P-1 之前就是如此。
+- **每次受理多两到三次整份任务索引写入**（受理、结算、子单启动时的执行尝试）。队员在一次取证里量到 9 次合计 97 毫秒，没有做系统的耗时对照。
+- **稳定请求键仍只是候选键**，`taskType` 与 `dispatchDecision` 仍只有 MCP 通道可填（见 §5.3 偏差 3、8）。
+- 前两项本应原单返工，但换 Run 后原单不可追问；新派单又会把主工作区里另一项工作的未提交改动回放进基线，所以留到主工作区空出来之后再派。
+
 ---
 
 ## 6. 度量口径
@@ -520,6 +925,8 @@ C v1 与 D 草稿可提前开发，但完整约定系统不是 B1 的发布阻�
 | 3 | B2（并行写入）是否纳入承诺范围 | **用户已确认**（2026-12-21）：暂列灰度目标，以 P-2 的 B1 指标决定是否继续做 P-3、P-4 |
 | 4 | A3 时间线事实条默认展开还是折叠 | **用户已确认**（2026-12-21）：默认一句，可展开。派单前仍须先出 HTML 原型 |
 | 5 | P-0 收口后是否进入 P-1 | **用户已确认**（2026-12-21）：进入 P-1；P-0 改动授权提交到 main，不推送 |
+| 6 | 主工作区被另一项工作占用时 P-1 如何集成 | **用户已确认**（2026-12-21）：另建独立集成工作树与 `p1-integration` 分支，在该分支本地提交、不推送；主工作区里已应用的单 1A 改动由领队撤回 |
+| 7 | P-1 何时并回 main、是否进入 P-2 | 待用户决定 |
 
 ---
 
@@ -545,3 +952,8 @@ C v1 与 D 草稿可提前开发，但完整约定系统不是 B1 的发布阻�
 | 领队范围声明（R3） | 未给入口 | 需要入口，否则无法检测 | `dispatch_worker` 可选 `leaderWriteScope` |
 | A1 来源判别（R3） | 按消息来源区分 | 现有入参不足以判别，需显式 `origin`，未标默认不注入 | 采纳，调用点清单入 §5.1 |
 | 后端协议分类（R3） | 认为 agy 走 Prompt 协议 | agy、zcode 实际走 MCP；Prompt 仅 OpenCode 与环境变量强制 | A1 按实际角色与能力判定，文案中立单套 |
+| P-1 采集层（R4） | 按「是否到过受理点 × 返回值」四象限结算 | 恢复建单、并发让位、归属失效会被误判；拒因不能读共享队列 | 独占执行内的显式采集上下文，统一结算一次 |
+| P-1 账写入（R4） | 条件写、读改写之间零 await | 跨进程仍有丢更新窗口；纯账更新不能走带副作用的推送 | 单事务内读改写；历史事实与当前指针分开；窄通知 |
+| 批次边界（R4） | 以收编窗口为界 | 同一回合的提前建单与回合末补建会被切成两批 | 以逻辑回合为界 |
+| 审核动作（R4） | 扩展审核记录即可得到两条 | 现行实现按子单就地替换；workVersion 不是交付版本 | 最终裁决口径保留，另存动作历史；交付版本用执行级标识 |
+| 顾问冻结（R4） | 冻结名单；倾向可借调即静态暴露 | 暴露资格与动态模式也读实时值；生产中 canConsult 要求名单非空 | 四样一并冻结，接受初始为空的会话限制 |

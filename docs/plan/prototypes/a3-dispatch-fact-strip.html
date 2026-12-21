@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>A3 调度事实条 · 视觉基准原型（P-1 单 2）</title>
+<style>
+/* 令牌取自 src/renderer/src/tokens.css（暗色 :38-106、亮色 :507-569、别名 :304-327）。
+   实现时一律用 var(--token)，不得写死色值；本页写死色值只是为了脱离应用独立预览。 */
+:root, [data-theme="dark"] {
+  --bg:#0b0b0e; --bg-raised:#111115; --bg-hover:#1b1b22; --bg-inset:#09090c;
+  --border:rgba(255,255,255,.08); --border-strong:rgba(255,255,255,.155); --border-subtle:rgba(255,255,255,.048);
+  --text:#f3f4f7; --text-dim:#9ca3b3; --text-faint:#6b7282;
+  --accent:#748ffc; --accent-soft:rgba(116,143,252,.15);
+  --status-running:#2dd4bf; --status-running-bg:rgba(45,212,191,.14); --status-running-fg:#5eead4;
+  --status-queued:#f59e0b; --status-queued-bg:rgba(245,158,11,.14); --status-queued-fg:#fcd34d;
+  --status-done:#34d399; --status-done-bg:rgba(52,211,153,.13); --status-done-fg:#6ee7b7;
+  --status-failed:#f87171; --status-failed-bg:rgba(248,113,113,.15); --status-failed-fg:#fca5a5;
+  --status-cancelled:#8b93a5; --status-cancelled-bg:rgba(139,147,165,.13); --status-cancelled-fg:#b4bccb;
+}
+[data-theme="light"] {
+  --bg:#fafaf7; --bg-raised:#fff; --bg-hover:#f0f0ea; --bg-inset:#f2f2ed;
+  --border:rgba(22,22,26,.085); --border-strong:rgba(22,22,26,.17); --border-subtle:rgba(22,22,26,.05);
+  --text:#16161a; --text-dim:#52535e; --text-faint:#7d7f8b;
+  --accent:#4c62e8; --accent-soft:rgba(67,83,229,.1);
+  --status-running:#0d9488; --status-running-bg:rgba(13,148,136,.11); --status-running-fg:#0f766e;
+  --status-queued:#b45309; --status-queued-bg:rgba(180,83,9,.1); --status-queued-fg:#92400e;
+  --status-done:#15803d; --status-done-bg:rgba(21,128,61,.1); --status-done-fg:#166534;
+  --status-failed:#dc2626; --status-failed-bg:rgba(220,38,38,.1); --status-failed-fg:#b91c1c;
+  --status-cancelled:#64748b; --status-cancelled-bg:rgba(100,116,139,.1); --status-cancelled-fg:#475569;
+}
+:root {
+  --ui-font-size:13px;
+  --text-micro:calc(var(--ui-font-size) - 3px); --text-caption:calc(var(--ui-font-size) - 2px);
+  --text-label:calc(var(--ui-font-size) - 1px); --text-body:var(--ui-font-size);
+  --radius-xs:5px; --radius-sm:7px; --radius-md:10px; --radius-pill:999px;
+  --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px;
+  --font-ui:'Segoe UI','Microsoft YaHei UI','Microsoft YaHei',system-ui,sans-serif;
+  --font-mono:'Cascadia Code',Consolas,'Courier New',monospace;
+  /* 别名（tokens.css:312-319） */
+  --line:var(--border); --ink:var(--text); --ink-dim:var(--text-dim); --ink-faint:var(--text-faint);
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:var(--text-body)/1.6 var(--font-ui); }
+.page { max-width:860px; margin:0 auto; padding:24px 20px 80px; }
+h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:14px; margin:32px 0 10px; color:var(--ink-dim); font-weight:600; }
+.lead { color:var(--ink-dim); font-size:var(--text-label); margin:0 0 16px; }
+.toolbar { position:sticky; top:0; z-index:2; display:flex; gap:8px; padding:10px 0; background:var(--bg); }
+.toolbar button { font:inherit; font-size:var(--text-caption); color:var(--ink); background:var(--bg-raised); border:1px solid var(--line); border-radius:var(--radius-sm); padding:4px 10px; cursor:pointer; }
+.grid { display:grid; grid-template-columns:150px 1fr; gap:10px 16px; align-items:start; }
+.grid > .k { color:var(--ink-faint); font-size:var(--text-caption); padding-top:5px; }
+.spec { width:100%; border-collapse:collapse; font-size:var(--text-caption); }
+.spec td, .spec th { border-bottom:1px solid var(--border-subtle); padding:6px 8px; text-align:left; vertical-align:top; }
+.spec th { color:var(--ink-faint); font-weight:500; } code { font-family:var(--font-mono); font-size:.92em; color:var(--ink-dim); }
+
+/* ---- 时间线上下文（仅示意既有元素，不是本单交付） ---- */
+.chat { background:var(--bg); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:16px; }
+.bubble-user { margin-left:auto; width:fit-content; max-width:70%; background:var(--accent-soft); border-radius:18px 18px 6px 18px; padding:8px 14px; }
+.reply { margin:12px 0 0; color:var(--ink); }
+.fold { margin:10px 0 0; border:1px solid var(--border-subtle); border-radius:var(--radius-sm); padding:6px 10px; color:var(--ink-faint); font-size:var(--text-caption); }
+
+/* ======== 本单交付：调度事实条 ======== */
+/* 几何沿用 .round-chip（src/renderer/src/styles.css:2836）：胶囊、1px 线框、4% 墨色底、micro 字号 */
+.dispatch-fact { margin:var(--space-2) 0 var(--space-1); }
+.dispatch-fact-bar {
+  display:flex; align-items:center; gap:6px; width:fit-content; max-width:100%;
+  padding:4px 8px 4px 11px; border:1px solid var(--line); border-radius:var(--radius-pill);
+  background:color-mix(in srgb, var(--ink) 4%, transparent);
+  font:inherit; font-size:var(--text-micro); line-height:1.5; color:var(--ink-dim);
+  cursor:pointer; text-align:left;
+}
+.dispatch-fact-bar:hover { border-color:var(--border-strong); }
+.dispatch-fact-bar:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.dispatch-fact-dot { flex-shrink:0; width:6px; height:6px; border-radius:50%; background:var(--ink-faint); }
+.dispatch-fact-tag { flex-shrink:0; color:var(--ink-faint); }
+.dispatch-fact-head { flex-shrink:0; color:var(--ink); font-weight:600; }
+.dispatch-fact-sub { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink-dim); }
+.dispatch-fact-caret { flex-shrink:0; margin-left:2px; width:14px; text-align:center; color:var(--ink-faint); transition:transform .12s; }
+.dispatch-fact.is-open .dispatch-fact-caret { transform:rotate(90deg); }
+
+/* 语气：只染圆点与标题字色，底色保持中性；不新增色值 */
+.dispatch-fact.df-ok .dispatch-fact-dot { background:var(--status-done); }
+.dispatch-fact.df-ok .dispatch-fact-head { color:var(--status-done-fg); }
+.dispatch-fact.df-progress .dispatch-fact-dot { background:var(--status-queued); animation:df-pulse 1.4s ease-in-out infinite; }
+.dispatch-fact.df-progress .dispatch-fact-head { color:var(--status-queued-fg); }
+.dispatch-fact.df-warn .dispatch-fact-dot { background:var(--status-queued); }
+.dispatch-fact.df-warn .dispatch-fact-head { color:var(--status-queued-fg); }
+.dispatch-fact.df-fail .dispatch-fact-dot { background:var(--status-failed); }
+.dispatch-fact.df-fail .dispatch-fact-head { color:var(--status-failed-fg); }
+.dispatch-fact.df-unknown .dispatch-fact-bar { border-style:dashed; }
+.dispatch-fact.df-unknown .dispatch-fact-dot { background:transparent; border:1px solid var(--status-cancelled); }
+.dispatch-fact.df-unknown .dispatch-fact-head { color:var(--status-cancelled-fg); font-weight:500; }
+@keyframes df-pulse { 50% { opacity:.35; } }
+@media (prefers-reduced-motion:reduce) { .dispatch-fact.df-progress .dispatch-fact-dot { animation:none; } .dispatch-fact-caret { transition:none; } }
+
+/* 展开明细：卡片贴在条下方，左缘与条对齐 */
+.dispatch-fact-body {
+  margin-top:6px; max-width:560px; padding:var(--space-2) var(--space-3);
+  border:1px solid var(--border-subtle); border-radius:var(--radius-md); background:var(--bg-inset);
+  font-size:var(--text-caption); color:var(--ink-dim);
+}
+.dispatch-fact:not(.is-open) .dispatch-fact-body { display:none; }
+.df-section + .df-section { margin-top:var(--space-2); padding-top:var(--space-2); border-top:1px solid var(--border-subtle); }
+.df-section-title { color:var(--ink-faint); font-size:var(--text-micro); margin-bottom:2px; }
+.df-row { display:grid; grid-template-columns:72px 1fr auto; gap:var(--space-2); align-items:baseline; padding:3px 0; }
+.df-row-who { color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.df-row-what { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.df-state { font-size:var(--text-micro); padding:0 7px; border-radius:var(--radius-pill); white-space:nowrap; }
+.df-state.s-done { background:var(--status-done-bg); color:var(--status-done-fg); }
+.df-state.s-running { background:var(--status-running-bg); color:var(--status-running-fg); }
+.df-state.s-queued { background:var(--status-queued-bg); color:var(--status-queued-fg); }
+.df-state.s-failed { background:var(--status-failed-bg); color:var(--status-failed-fg); }
+.df-state.s-cancelled { background:var(--status-cancelled-bg); color:var(--status-cancelled-fg); }
+.df-link { font:inherit; color:var(--accent); background:none; border:0; padding:0; cursor:pointer; }
+.df-link:hover { text-decoration:underline; }
+.df-note { color:var(--ink-faint); }
+.df-reason { color:var(--ink); }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="toolbar">
+    <button onclick="document.documentElement.dataset.theme='dark'">暗色</button>
+    <button onclick="document.documentElement.dataset.theme='light'">亮色</button>
+    <button onclick="document.querySelectorAll('.dispatch-fact').forEach(e=>e.classList.add('is-open'))">全部展开</button>
+    <button onclick="document.querySelectorAll('.dispatch-fact').forEach(e=>e.classList.remove('is-open'))">全部折叠</button>
+  </div>
+  <h1>A3 调度事实条 · 视觉基准原型</h1>
+  <p class="lead">一个用户输入跨度一条，挂在该跨度最后一个回合之后。默认只有一句，点击展开明细。点任意一条可切换折叠与展开。业务规则见 <code>docs/plan/collab-visibility-and-safe-parallel.md</code> §5.3.4。</p>
+
+  <h2>1. 在时间线里的位置</h2>
+  <div class="chat">
+    <div class="bubble-user">给战士、法师、牧师、游侠各做一个新技能</div>
+    <div class="fold">过程 · 3 回合 · 4 项协作 · 6m12s　　展开</div>
+    <p class="reply">四个技能已全部合入，验证通过。……（领队最终回复）</p>
+    <!-- 事实条：跨度最后一个回合的回复之后、下一条用户气泡之前 -->
+    <div class="dispatch-fact df-ok">
+      <button class="dispatch-fact-bar" aria-expanded="false"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已建单 4</b><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-section-title">开发派单</div>
+          <div class="df-row"><span class="df-row-who">N基米</span><span class="df-row-what">战士技能「裂地斩」：实现与单测</span><span class="df-state s-done">已完成</span></div>
+          <div class="df-row"><span class="df-row-who">H基米</span><span class="df-row-what">法师技能「奥术洪流」：实现与单测</span><span class="df-state s-done">已完成</span></div>
+          <div class="df-row"><span class="df-row-who">N基米</span><span class="df-row-what">牧师技能「圣愈之环」：实现与单测</span><span class="df-state s-done">已完成</span></div>
+          <div class="df-row"><span class="df-row-who">大D老师</span><span class="df-row-what">游侠技能「穿云箭」：实现与单测</span><span class="df-state s-done">已完成</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="bubble-user" style="margin-top:16px">把裂地斩的冷却从 8 秒改成 6 秒</div>
+    <p class="reply">已改为 6 秒。</p>
+    <div class="dispatch-fact">
+      <button class="dispatch-fact-bar" aria-expanded="false"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">自行处理</b><span class="dispatch-fact-sub">· 只改一个冷却参数</span><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-section-title">领队说明</div><div class="df-reason">只改一个冷却参数</div></div>
+        <div class="df-section"><span class="df-note">本任务更早有 4 张已建出的交付。</span> <button class="df-link">查看历史交付</button></div>
+      </div>
+    </div>
+  </div>
+
+  <h2>2. 十一个变体（折叠态）</h2>
+  <div class="grid">
+    <div class="k">created<br>已建单</div>
+    <div class="dispatch-fact df-ok"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已建单 3</b><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">mixed<br>有成功有失败</div>
+    <div class="dispatch-fact df-warn is-open"><button class="dispatch-fact-bar" aria-expanded="true"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已建单 3 · 建单失败 1</b><span class="dispatch-fact-sub">· 未受理 1</span><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-section-title">开发派单</div>
+          <div class="df-row"><span class="df-row-who">N基米</span><span class="df-row-what">战士技能「裂地斩」：实现与单测</span><span class="df-state s-running">执行中</span></div>
+          <div class="df-row"><span class="df-row-who">H基米</span><span class="df-row-what">法师技能「奥术洪流」：实现与单测</span><span class="df-state s-done">已完成</span></div>
+          <div class="df-row"><span class="df-row-who">N基米</span><span class="df-row-what">牧师技能「圣愈之环」：实现与单测</span><span class="df-state s-queued">排队中</span></div>
+          <div class="df-row"><span class="df-row-who">大D老师</span><span class="df-row-what">游侠技能「穿云箭」：实现与单测</span><span class="df-state s-failed">建单失败</span></div>
+          <div class="df-note" style="padding-left:80px">无法确认工作区是否可安全隔离，拒绝共享工作区派单</div>
+        </div>
+        <div class="df-section"><div class="df-section-title">未受理 1</div>
+          <div class="df-row"><span class="df-row-who">护栏拒绝</span><span class="df-row-what">to="Astra大人"：在团队里但不是你的队员</span><span></span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="k">build_failed<br>受理后建单失败</div>
+    <div class="dispatch-fact df-fail"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已受理，建单失败</b><span class="dispatch-fact-sub">· 查看原因</span><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">preparing<br>仅在途受理</div>
+    <div class="dispatch-fact df-progress"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已受理 2</b><span class="dispatch-fact-sub">· 建单中</span><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">aborted<br>仅有已中止的受理</div>
+    <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已受理 1</b><span class="dispatch-fact-sub">· 已中止</span><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">rejected<br>受理前被拒</div>
+    <div class="dispatch-fact df-warn is-open"><button class="dispatch-fact-bar" aria-expanded="true"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">派单未受理</b><span class="dispatch-fact-sub">· 额度不足</span><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-section-title">未受理 2</div>
+          <div class="df-row"><span class="df-row-who">额度不足</span><span class="df-row-what">2 次</span><span></span></div>
+          <div class="df-note">队员没有收到任何指令。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="k">investigate_only<br>活跃时</div>
+    <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已发起只读调查 1 单</b><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">investigate_only<br>不再活跃后</div>
+    <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">只读调查 1 单</b><span class="dispatch-fact-sub">· 未派开发单</span><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">explained<br>self / defer / delegate</div>
+    <div>
+      <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">自行处理</b><span class="dispatch-fact-sub">· 只改一个冷却参数</span><span class="dispatch-fact-caret">›</span></button></div>
+      <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">暂缓派单</b><span class="dispatch-fact-sub">· 等你确认技能数值表后再拆</span><span class="dispatch-fact-caret">›</span></button></div>
+      <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">计划派单</b><span class="dispatch-fact-sub">· 尚无受理记录</span><span class="dispatch-fact-caret">›</span></button></div>
+    </div>
+
+    <div class="k">history<br>本次无单，历史有交付</div>
+    <div class="dispatch-fact is-open"><button class="dispatch-fact-bar" aria-expanded="true"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">本次未派</b><span class="dispatch-fact-sub">· 查看历史交付</span><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-section-title">最近一批交付 · 14:02</div>
+          <div class="df-row"><span class="df-row-who">N基米</span><span class="df-row-what">战士技能「裂地斩」：实现与单测</span><button class="df-link">打开</button></div>
+          <div class="df-row"><span class="df-row-who">H基米</span><span class="df-row-what">法师技能「奥术洪流」：实现与单测</span><button class="df-link">打开</button></div>
+          <div class="df-note">另有 2 张，点「打开」进入子单后可在任务树里查看全部。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="k">none<br>无派单无说明</div>
+    <div class="dispatch-fact"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head" style="font-weight:500;color:var(--ink-dim)">本次未发起开发派单</b><span class="dispatch-fact-sub">· 未记录原因</span><span class="dispatch-fact-caret">›</span></button></div>
+
+    <div class="k">unavailable<br>数据不可用</div>
+    <div class="dispatch-fact df-unknown is-open"><button class="dispatch-fact-bar" aria-expanded="true"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">调度记录暂不可查</b><span class="dispatch-fact-caret">›</span></button>
+      <div class="dispatch-fact-body">
+        <div class="df-section"><div class="df-note">这一段的调度记录缺失或已归档，无法判断当时是否派过单。这不代表没有派单。</div></div>
+      </div>
+    </div>
+
+    <div class="k">部分记录已归档</div>
+    <div class="dispatch-fact df-ok"><button class="dispatch-fact-bar"><span class="dispatch-fact-dot"></span><span class="dispatch-fact-tag">调度</span><b class="dispatch-fact-head">已建单 12</b><span class="dispatch-fact-sub">· 部分记录已归档</span><span class="dispatch-fact-caret">›</span></button></div>
+  </div>
+
+  <h2>3. 三态对照</h2>
+  <table class="spec">
+    <tr><th>态</th><th>含义</th><th>视觉区分</th></tr>
+    <tr><td>当前批次</td><td>本跨度自己有受理、拒绝、调查或说明</td><td>实线框；圆点按语气着色</td></tr>
+    <tr><td>历史批次</td><td>本跨度没有，更早跨度有已建出的交付</td><td>实线框、中性圆点；展开后列最近一批并给「打开」入口</td></tr>
+    <tr><td>查询失败</td><td>记录缺失、已归档、写入失败或身份冲突</td><td><b>虚线框</b>、空心圆点、灰字；文案明确「不代表没有派单」</td></tr>
+  </table>
+
+  <h2>4. 规格</h2>
+  <table class="spec">
+    <tr><th>项</th><th>值</th></tr>
+    <tr><td>条的几何</td><td>与 <code>.round-chip</code> 一致：<code>padding: 4px 8px 4px 11px</code>、<code>border: 1px solid var(--line)</code>、<code>border-radius: var(--radius-pill)</code>、底色 <code>color-mix(in srgb, var(--ink) 4%, transparent)</code>、字号 <code>var(--text-micro)</code>、行高 1.5、内部间距 6px</td></tr>
+    <tr><td>外边距</td><td>上 <code>var(--space-2)</code>、下 <code>var(--space-1)</code>；宽度 <code>fit-content</code>，不超过容器</td></tr>
+    <tr><td>结构</td><td>圆点 6px → 标签「调度」（<code>--ink-faint</code>）→ 标题（<code>--ink</code>，600）→ 副句（<code>--ink-dim</code>，单行省略）→ 箭头「›」（展开时旋转 90°）</td></tr>
+    <tr><td>语气</td><td>只染圆点与标题字色：成功用 <code>--status-done</code> / <code>-fg</code>；在途、警示用 <code>--status-queued</code> / <code>-fg</code>（在途圆点呼吸）；失败用 <code>--status-failed</code> / <code>-fg</code>；中性用 <code>--ink-faint</code>；不可查用虚线框加空心点 <code>--status-cancelled</code>。底色始终中性，不整条染色</td></tr>
+    <tr><td>明细卡</td><td>条下方 6px；<code>max-width: 560px</code>；<code>padding: var(--space-2) var(--space-3)</code>；<code>border: 1px solid var(--border-subtle)</code>；<code>border-radius: var(--radius-md)</code>；底色 <code>var(--bg-inset)</code>；字号 <code>var(--text-caption)</code>；分节之间一条 <code>--border-subtle</code> 分隔线</td></tr>
+    <tr><td>明细行</td><td>三列：队员或类别 72px、单行省略的摘录、右侧状态胶囊或「打开」链接。状态胶囊沿用任务状态的 <code>--status-*-bg</code> / <code>-fg</code> 成对令牌</td></tr>
+    <tr><td>交互</td><td>整条是一个 <code>button</code>，带 <code>aria-expanded</code>；键盘可聚焦，焦点环 <code>2px var(--accent)</code>；默认折叠；展开状态只存在组件内存里，不持久化</td></tr>
+    <tr><td>动效</td><td>箭头旋转 120ms；在途圆点呼吸 1.4s；<code>prefers-reduced-motion</code> 下全部关闭</td></tr>
+    <tr><td>隐藏</td><td>本地偏好关闭后整条不渲染，不留空隙</td></tr>
+    <tr><td>禁止</td><td>写死色值或像素字号（走令牌）；新增 design-tokens 基线条目；整条彩色底；在条内放图标库以外的表情符号</td></tr>
+  </table>
+</div>
+<script>
+document.addEventListener('click', (e) => {
+  const bar = e.target.closest('.dispatch-fact-bar'); if (!bar) return
+  const box = bar.parentElement; const open = box.classList.toggle('is-open'); bar.setAttribute('aria-expanded', String(open))
+})
+</script>
+</body>
+</html>

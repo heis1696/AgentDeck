@@ -111,7 +111,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
-| 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；当任务具备编外借调能力时 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用。同一咨询的追问合并提交。 |
+| 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；工具定义（描述、`to` 形态、是否暴露）取会话注册时的快照，会话内不变；注册时具备编外借调能力的会话 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用，注册时没有任何顾问的会话则要到下一次会话才出现该工具。同一咨询的追问合并提交。 |
 | 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
 `childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
@@ -202,6 +202,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）
 - 领队调度：`【领队调度】`（smoke 以此计数锚点次数）、正常情形整句与五种不可用情形整句（逐字断言）、`【领队分工原则】`、`交付物发生变化时重新判断并行价值`、`多个可独立验收的交付默认考虑分工`、`有共享文件时先指定负责人`、`明显可拆却自行处理时简述业务原因`、`单点小改不要求说明`、`先完成最小公共接口与验收设计，再派发独立实现`、`在派单指令中写明最小公共接口与验收约定`、`派发后按现行协议结束回复，汇合后执行验收`、`分工红线`、`按领队分工原则判断`
 - 工具描述：`agentdeck_borrow_worker` 的 `首次须用户人工审批、不自动通过`、`受理后结束回复等待审批与结果回灌` 等 7 项，`agentdeck_convene_council` 的 `同回合不派单`、`受理后结束回复等纪要` 等 10 项（`scripts/smoke-mcp-delegation.mjs` 第 8 节按正则逐项断言）
+- 调度说明与任务类型（P-1）：`agentdeck_record_round` 的可选参数 `dispatchDecision`（描述「可选：本次需求的分工决定」）、`dispatchReason`（描述「可选：一句业务原因，显示在时间线」），`agentdeck_dispatch_worker` 的可选参数 `taskType`（描述「可选：任务类型，仅用于统计」）。枚举值取自 `src/shared/dispatch-identity.ts` 的常量，三处参数描述与领队五类画像的字节预算由 `smoke:mcp-delegation` 第 7、9、12–14 节锁定；顶层工具描述未改。
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 
 ## 7. 系统 Agent 提示词与技能升级

@@ -236,9 +236,15 @@ interface Task {
   sessionId?: string            // 续聊用
   gitDiff?: string; gitStat?: string
   usage?: TaskUsage             // { inputTokens, outputTokens, totalTokens, costUsd, durationMs, turns }
+  requestSpanId?: string        // 当前用户输入跨度（rsp_ 前缀）；用户普通输入新建，其余继承；只由服务端写入
+  segmentId?: string            // 当前阶段（seg_<本阶段顶层任务 id>）；子单继承父单
+  dispatchId?: string           // 仅子单：回指领队派单账里的受理记录（dsp_ 前缀）
+  dispatchLedger?: DispatchLedger // 领队的旁路派单账（跨度与受理记录，见 src/shared/dispatch-identity.ts）；不参与任何运行判定
   eventCount: number
 }
 ```
+
+上面四个调度身份字段不接受外部输入：`tasks:create`、`issues:create` 以及 sidecar 的对应方法带这些字段会被拒绝。`kind: 'user'` 的事件在任务有身份时带 `data.requestSpan = { id, opened?, leaderCapable? }`。IPC 通道与方法没有增减。
 
 ### 2.2 TaskEvent（执行日志，追加写 events.jsonl）
 

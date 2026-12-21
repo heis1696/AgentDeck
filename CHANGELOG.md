@@ -12,10 +12,24 @@
   - 时间线用户原文与待发送队列正文不含该文本；环境变量 `AGENTDECK_FOLLOWUP_DISPATCH_ANCHOR=0` 可关闭。
 - **领队分工原则**（`src/main/prompts/host.ts`、`src/main/prompts/delegation.ts`）：Host Framing 对有队员的领队新增 `【领队分工原则】`（交付物变化时重判并行价值、独立交付默认考虑分工、共享文件先指定负责人、可拆却自行处理时简述原因）与「接口先行」工作流；兜底 MCP 简报的「分工红线」与文本协议的「何时派单」同步收敛。派完结束回复的现行约束不变。
 - **工具列表体积预算**（`scripts/smoke-mcp-delegation.mjs`）：对 10 类角色画像计量工具数与三类 UTF-8 字节指标并设写死上限；补齐审核窗口、委派预算、临时借调成员加入、回灌轮切换下 `tools/list` 逐字节稳定的断言。
+- **调度身份与派单账**（`src/shared/dispatch-identity.ts`、`src/main/dispatch-ledger.ts`、`src/main/store.ts`、`src/main/task-service.ts`、`src/main/runner.ts`、`src/main/execution/child-spawner.ts`、`src/main/transfer.ts`）：任务新增 `requestSpanId`、`segmentId`、`dispatchId`、`dispatchLedger` 四个可选字段。用户每次普通输入开一个跨度；领队每受理一张开发派单，在建树之前先在自己的派单账里落一条受理记录，建单完成后关联子单，子单每次启动追加一条执行尝试。受理前被拒、只读调查、领队的调度说明按跨度计数。
+  - 只做旁路记录：建单去重键、同键互斥、跨 Run 所有权、拒单回灌、`pending` 快答的行为不变。账写入失败不影响派单，对应跨度标为不可信。
+  - 身份字段只由服务端生成或继承，桌面 IPC、sidecar 与普通建单入口拒收外部传入的值。办公室与会议会话不盖戳。
+  - 派单账封顶 40 个跨度、80 条记录、64 KiB，优先裁已关闭跨度里已结算的记录。旧任务没有这些字段照常可用。
+- **时间线调度事实条**（`src/renderer/src/components/task/DispatchFactStrip.tsx`、`src/renderer/src/polish/dispatch-fact.css`、`src/renderer/src/hooks/turnModel.ts`、`src/renderer/src/components/task/TurnTimeline.tsx`）：每个用户输入跨度的最后一个回合之后显示一句调度事实，点击展开明细。回灌轮、补救轮、总结轮不另出条。
+  - 十一种形态：已建单、有成功有失败、受理后建单失败、建单中、已中止、受理前被拒、只读调查、领队说明、本次未派但有历史交付、未派单未说明、记录不可查。
+  - 「未派单」类只对开跨度时有可派队员的领队、且该跨度不再运行后显示；记录缺失时显示「调度记录暂不可查」，不显示成未派单。
+  - 本地偏好 `agentdeck:dispatch-fact-strip` 设为 `off` 可隐藏。升级前的旧回合没有跨度戳，不显示。
+- **调度说明与任务类型**（`src/main/mcp-delegation-server.ts`）：`agentdeck_record_round` 新增可选参数 `dispatchDecision`（`delegate` / `self` / `defer`）与 `dispatchReason`（120 字内），与 `outcome` 相互独立，不填时回执与落盘事件不变；`agentdeck_dispatch_worker` 新增可选参数 `taskType`（七值枚举，仅用于统计），非法值不拒单。两项只在 MCP 通道可填。
+- **审核动作历史**（`src/main/team-evolution.ts`、`src/main/index.ts`）：同一子单多次审核时，最终裁决记录上保留最近 8 次审核动作，各带派单身份、所审的那次执行与追问次数。战绩仍按最终裁决计一条，`agentdeck_worker_reviews` 的返回字段不变。
+- 新增冒烟 `smoke:dispatch-identity`、`smoke:dispatch-runtime`（已接入 `smoke:all`）与 `scripts/smoke-ui-dispatch-fact.mjs`（已接入 `smoke:ui`）。
 
 ### 变更
 
 - **压缩借调与脑内会议的工具描述**（`src/main/mcp-delegation-server.ts`）：`agentdeck_borrow_worker` 顶层描述 694 → 489 字节，`agentdeck_convene_council` 454 → 371 字节，领队全能力画像的工具列表 22100 → 21808 字节；审批、只读与 edit 边界、Issue 内复用、分身继承、自包含、同回合不派单、受理后结束回复等语义逐条保留并加断言，`inputSchema` 未改。
+- **咨询工具定义在会话内冻结**（`src/main/mcp-delegation-server.ts`）：`agentdeck_consult_captain` 的描述、`to` 参数形态、是否暴露，以及它带出的 `agentdeck_read_report` 暴露资格，改为取会话注册时的快照。此前顾问名单增减、改名、改角色、重排或咨询能力开关变化都会改写 `tools/list`。工具执行与 `agentdeck_context` 仍用实时名单。初始没有顾问的会话，会话内新增顾问后要到下一次会话才出现该工具。
+- **领队画像的工具列表体积上调**（`scripts/smoke-mcp-delegation.mjs`）：上面三个新参数让五类领队画像的工具列表各增加 398 字节，对应预算按实测值上调，余量仍不超过 5%；借调与脑内会议的 schema 哈希未变。
+- **建单入口拒收内部身份字段**（`src/main/sidecar-server.ts`、`src/main/task-service.ts`）：sidecar 的 `tasks.create` / `issues.create` 带 `dispatchId`、`requestSpanId`、`segmentId`、`dispatchLedger` 会被拒绝。
 - **sidecar 续聊入口改为严格校验**（`src/main/sidecar-server.ts`）：`tasks.followup` 的 `options` 改用与桌面 IPC 相同的 `parseFollowUpOptions` 白名单，未知字段（含 `origin`）会被拒绝；此前为原样透传。
 - 脑内会议、1v1 咨询、Goal 自动续轮到 `TaskRunner.followUp` 的透传点改为只挑选各自声明的字段（`src/main/index.ts`、`src/main/sidecar-runtime.ts`），行为不变。
 
