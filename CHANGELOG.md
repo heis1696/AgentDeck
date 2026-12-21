@@ -4,6 +4,45 @@
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-21
+
+### 新增
+
+- **Agent 管理界面自定义分组**（`src/main/agent-groups.ts`、`src/main/agents.ts`、`src/main/ipc/catalog.ts`、`src/preload/index.ts`、`src/shared/contracts.ts`、`src/renderer/src/components/AgentsView.tsx`、`agents/AgentListPanel.tsx`、`agents/AgentGroupFilterBar.tsx`、`agents/AgentGroupManagerModal.tsx`、`agents/AgentGroupMoveMenu.tsx`、`agents/AgentCard.tsx`、`agents/AgentStudio.tsx`、`src/renderer/src/polish/agent-groups.css`、`foundation.css`）：
+  - 新增 `AgentGroup` 与 `AgentInfo.groupId` 数据模型：执行 Agent 单选归属 1 个自定义分组（系统内置引擎不参与，未指定或指向已删分组自动归入「未分组」）；分组落盘 `userData/agent-groups.json`（原子写），删组时级联清空成员 `groupId` 但保留成员。
+  - 新增 `agents:groups-list` / `groups-save` / `groups-new-id` IPC 通道与 `onGroupsUpdated` 广播，分组 DTO 纳入 IPC 校验白名单，并兼容热更期旧 preload。
+  - 团队编制支持分组折叠/平铺视图切换、全部折叠/展开、按分组筛选、HTML5 拖拽改组、卡片快捷移组菜单、分组管理弹窗（新建/编辑/配色/排序/删组确认）以及 AgentStudio 分组选择与名片实时预览；样式全量使用设计令牌。
+- **局部与全局规则支持「仅队长注入」与会话身份匹配**（`src/shared/workspace-rules.ts`、`src/main/workspace-rules.ts`、`src/main/runner.ts`、`src/renderer/src/components/WorkspaceContextPanel.tsx`、`src/renderer/src/polish/foundation.css`）：
+  - 新增 `RuleMatchContext.isCaptain` 与 `isLeaderOnlyTarget`：`target: 'leader'` 规则可命中由队长身份执行的顶层会话（含暂无下属的队长/队长头衔单兵会话），而队长作为子任务队员、脑内会议、咨询或办公室执行时不注入；规则面板补充对应开关与说明。
+
+### 变更
+
+- **锻造师 / 分诊师 / Git 助手提示词稳定性与判定质量重构**（`src/main/prompts/forge.ts`、`triage.ts`、`git.ts`、`src/shared/forge.ts`、`triage.ts`、`docs/PROMPTS.md`）：
+  - 锻造师技能升至 v7：补可写岗位出稿示例、禁写平台协议、评测预期取自岗位与职责边界，解析器容错字符串内裸控制字符，评测缺少正反对照样例时拒绝计分。
+  - 分诊师技能升至 v3：篇幅不定档、审查至少 `low`、省略追问沿用当前档；Git 助手提交信息只借前缀格式不借 type，解冲突限定重建写入范围，审查先给出合入结论。
+- **仓库脱敏与密钥防误推规则**（`.gitignore`、`docs/`、`scripts/`、`src/main/delegate.ts`）：清理文档、预览页与 smoke 用例中的内网地址、本机路径与真实仓库名；`.gitignore` 增加 `*.pem` / `*.key` / `*.p12` / `*.pfx` 与 `tmp/` 防误推。
+- **测试覆盖**：新增 `smoke:agent-groups`（42 项断言），扩展 `smoke-workspace-rules`（队长身份注入/不注入全角色矩阵）、`smoke-prompts`（锻造师 v7、分诊师 v3）与 `smoke-ui-agent-studio`（场景 7 分组选择与名片预览）用例。
+
+## [0.48.0] - 2026-12-18
+
+### 新增
+
+- **Git 工作台新增「手动合并」拉取方式**（`src/main/git.ts`、`src/shared/git-ui.ts`、`src/renderer/src/components/git/GitWorkbenchView.tsx`、`docs/ARCHITECTURE.md`）：
+  - 拉取方式新增 `manual-merge`：能快进时直接更新，分叉时 `--no-commit` 保留合并现场并暂停自动解冲突与后续推送；状态新增 `pendingMerge`（读取 `MERGE_HEAD` 预填可编辑合并说明）。
+  - 合并提交复核 `expectedMergeHeadSha`，未解冲突、合并期 amend 与已有暂存改动一律拒绝，只提交暂存区内容；冲突未完成时同步守卫禁止 fetch 以外操作，手动合并期间禁用自动派 Agent。
+
+## [0.47.1] - 2026-12-18
+
+### 修复
+
+- **普通推送按目标记住首次确认、Worker 提交风险按扫描范围去重提醒**（`src/main/git-ui/sync.ts`、`src/shared/git-ui.ts`、`src/renderer/src/components/git/GitWorkbenchView.tsx`）。
+
+## [0.47.0] - 2026-12-18
+
+### 新增
+
+- **支持无工作区建任务与更稳健的 Git 工作区交付/合并/推送确认**（`src/main/runner.ts`、`src/main/git.ts`、`src/main/store.ts`、`src/main/task-service.ts`、`src/main/transfer.ts`、`src/main/prompts/host.ts`、`src/renderer/src/components/WorkspaceSwitcher.tsx`、`docs/` 等）：队员成果默认保留为未暂存改动，无工作区任务可正常创建与运行，并加强 Git 合并与推送确认交互。
+
 ## [0.46.2] - 2026-12-18
 
 ### 变更
