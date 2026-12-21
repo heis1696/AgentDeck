@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs'
-import { link, lstat, mkdir, realpath, rename, rmdir, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, readFile, realpath, rename, rmdir, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
@@ -20,25 +20,120 @@ export interface WriteContext {
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
 type GitFailure = Extract<GitUiResult<never>, { ok: false }>
 const MAX_PATH_BYTES = 128 * 1024 * 1024
+const TRASH_BATCH_SIZE = 100
+const GIT_ARG_CHUNK_MAX_COUNT = 300
+const GIT_ARG_CHUNK_MAX_CHARS = 20_000
 
 class OperationError extends Error {
-  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string) {
+  constructor(
+    message: string,
+    readonly code: GitUiErrorCode = 'git-failed',
+    readonly outputId?: string,
+    readonly interruptedWrite?: boolean,
+    readonly staleLockDetected?: boolean
+  ) {
     super(message)
   }
 }
 
 function failure(error: unknown): GitFailure {
   if (error instanceof OperationError) {
-    return { ok: false, code: error.code, error: sanitizeGitOutput(error.message), ...(error.outputId ? { outputId: error.outputId } : {}), ...(error.code === 'cancelled' ? { cancelled: true } : {}) }
+    return {
+      ok: false,
+      code: error.code,
+      error: sanitizeGitOutput(error.message),
+      ...(error.outputId ? { outputId: error.outputId } : {}),
+      ...(error.code === 'cancelled' ? { cancelled: true } : {}),
+      ...(error.interruptedWrite ? { interruptedWrite: true } : {}),
+      ...(error.staleLockDetected ? { staleLockDetected: true } : {})
+    }
   }
   return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
 }
 
 function requireGit(result: GitResult, action: string): void {
-  if (result.cancelled) throw new OperationError(`${action}已取消`, 'cancelled', result.outputId)
+  if (result.cancelled) throw new OperationError(`${action}已取消`, 'cancelled', result.outputId, result.interruptedWrite, result.staleLockDetected)
   if (!result.ok || result.truncated) {
-    throw new OperationError(`${action}失败：${result.truncated ? 'Git 输出超出安全限制' : (result.stderr.trim() || result.stdout.trim() || 'Git 命令失败')}`, 'git-failed', result.outputId)
+    const timedOut = result.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
+    throw new OperationError(
+      `${action}失败：${result.truncated ? 'Git 输出超出安全限制' : (result.stderr.trim() || result.stdout.trim() || 'Git 命令失败')}`,
+      timedOut ? 'timeout' : 'git-failed',
+      result.outputId,
+      result.interruptedWrite,
+      result.staleLockDetected
+    )
   }
+}
+
+function chunkPathsByBudget(files: string[], maxCount = GIT_ARG_CHUNK_MAX_COUNT, maxChars = GIT_ARG_CHUNK_MAX_CHARS): string[][] {
+  if (files.length <= 1) return files.length ? [files] : []
+  const chunks: string[][] = []
+  let current: string[] = []
+  let chars = 0
+  for (const file of files) {
+    const cost = file.length + 18
+    if (current.length > 0 && (current.length >= maxCount || chars + cost > maxChars)) {
+      chunks.push(current)
+      current = []
+      chars = 0
+    }
+    current.push(file)
+    chars += cost
+  }
+  if (current.length) chunks.push(current)
+  return chunks
+}
+
+interface IndexFingerprint {
+  exists: boolean
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  ino: number
+}
+
+async function resolveGitDirForIndex(ctx: WriteContext, root: string): Promise<string | undefined> {
+  if (ctx.gitDir) return ctx.gitDir
+  const dotGit = path.join(root, '.git')
+  try {
+    const stat = await lstat(dotGit)
+    if (stat.isDirectory()) return dotGit
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= 4096) {
+      const content = await readFile(dotGit, 'utf8')
+      const match = /^gitdir:\s*(.+)$/im.exec(content)
+      if (match) return path.resolve(root, match[1].trim())
+    }
+  } catch {}
+  return undefined
+}
+
+async function readIndexFingerprint(gitDir: string | undefined): Promise<IndexFingerprint | undefined> {
+  if (!gitDir) return undefined
+  try {
+    const stat = await lstat(path.join(gitDir, 'index'))
+    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+    return {
+      exists: true,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      ino: stat.ino
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { exists: false, mtimeMs: 0, ctimeMs: 0, size: 0, ino: 0 }
+    }
+    return undefined
+  }
+}
+
+function sameIndexFingerprint(a: IndexFingerprint | undefined, b: IndexFingerprint | undefined): boolean {
+  if (!a || !b) return false
+  return a.exists === b.exists
+    && a.mtimeMs === b.mtimeMs
+    && a.ctimeMs === b.ctimeMs
+    && a.size === b.size
+    && a.ino === b.ino
 }
 
 function literalPath(file: string): string {
@@ -106,18 +201,20 @@ interface IndexEntry {
 }
 
 async function indexEntries(ctx: WriteContext, files: string[]): Promise<Map<string, IndexEntry[]>> {
-  const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
-  requireGit(result, '检查索引文件')
   const selected = new Set(files)
   const entries = new Map<string, IndexEntry[]>()
-  for (const record of result.stdout.split('\0').filter(Boolean)) {
-    const match = /^(\d+) ([0-9a-f]+) ([0-3])\t([\s\S]+)$/.exec(record)
-    if (!match || !selected.has(match[4])) throw new OperationError('所选路径包含目录或无法识别的索引条目', 'bad-request')
-    const entry = { mode: match[1], oid: match[2], stage: Number(match[3]) }
-    if (entry.mode !== '100644' && entry.mode !== '100755') throw new OperationError(`不支持操作符号链接或子模块：${match[4]}`, 'bad-request')
-    const list = entries.get(match[4]) || []
-    list.push(entry)
-    entries.set(match[4], list)
+  for (const chunk of chunkPathsByBudget(files)) {
+    const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...chunk.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
+    requireGit(result, '检查索引文件')
+    for (const record of result.stdout.split('\0').filter(Boolean)) {
+      const match = /^(\d+) ([0-9a-f]+) ([0-3])\t([\s\S]+)$/.exec(record)
+      if (!match || !selected.has(match[4])) throw new OperationError('所选路径包含目录或无法识别的索引条目', 'bad-request')
+      const entry = { mode: match[1], oid: match[2], stage: Number(match[3]) }
+      if (entry.mode !== '100644' && entry.mode !== '100755') throw new OperationError(`不支持操作符号链接或子模块：${match[4]}`, 'bad-request')
+      const list = entries.get(match[4]) || []
+      list.push(entry)
+      entries.set(match[4], list)
+    }
   }
   return entries
 }
@@ -210,7 +307,11 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
   try {
     const requested = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
     const files = input.includeStaged ? await expandRenames(ctx, requested) : requested
-    const { root, entries } = await inspectSelection(ctx, files)
+    const root = await repositoryRoot(ctx)
+    const resolvedGitDir = await resolveGitDirForIndex(ctx, root)
+    for (const file of files) await inspectFilesystem(root, file)
+    let baselineIndex = await readIndexFingerprint(resolvedGitDir)
+    const entries = await indexEntries(ctx, files)
     for (const [file, items] of entries) {
       if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能丢弃：${file}`, 'conflict')
     }
@@ -219,15 +320,21 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
     const added = input.includeStaged ? tracked.filter((file) => !headFiles.has(file)) : []
     const restore = tracked.filter((file) => !added.includes(file))
     const candidates = files.filter((file) => !entries.has(file) && !headFiles.has(file))
-    let untracked: string[] = []
+    const candidateSet = new Set(candidates)
+    const untracked: string[] = []
     if (input.includeUntracked && candidates.length) {
-      const others = await ctx.git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...candidates.map(literalPath)])
-      requireGit(others, '检查未跟踪文件')
-      untracked = others.stdout.split('\0').filter(Boolean)
-      if (untracked.some((file) => !candidates.includes(file))) throw new OperationError('所选路径包含目录', 'bad-request')
+      for (const chunk of chunkPathsByBudget(candidates)) {
+        const others = await ctx.git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...chunk.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
+        requireGit(others, '检查未跟踪文件')
+        for (const item of others.stdout.split('\0').filter(Boolean)) {
+          if (!candidateSet.has(item)) throw new OperationError('所选路径包含目录', 'bad-request')
+          untracked.push(item)
+        }
+      }
     }
+    const toTrash = [...added, ...untracked]
     // 变更前预检全部待移入回收站文件，避免已暂存重命名在半途失败留下半边状态
-    for (const file of [...added, ...untracked]) {
+    for (const file of toTrash) {
       const preStat = await inspectFilesystem(root, file)
       if (!preStat) continue
       if (!preStat.isFile() || preStat.nlink !== 1 || !preStat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
@@ -244,69 +351,122 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
       outputId = result.outputId
     }
     let trashedCount = 0
-    for (const file of [...added, ...untracked]) {
-      if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
-      const stat = await inspectFilesystem(root, file)
-      if (!stat) continue
-      if (!stat.isFile() || stat.nlink !== 1 || !stat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
-      const absolute = path.join(root, ...file.split('/'))
-      const trashRoot = path.join(ctx.gitDir || path.join(root, '.git'), 'agentdeck-trash')
+    if (toTrash.length) {
+      if (restore.length || added.length) {
+        baselineIndex = await readIndexFingerprint(resolvedGitDir)
+        const stagedAfter = await indexEntries(ctx, toTrash)
+        if (stagedAfter.size > 0) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+      }
+      const trashRoot = path.join(resolvedGitDir || path.join(root, '.git'), 'agentdeck-trash')
       await mkdir(trashRoot, { recursive: true, mode: 0o700 })
       if (path.relative(trashRoot, await realpath(trashRoot)) || (await lstat(trashRoot)).isSymbolicLink()) {
         throw new OperationError('回收隔离目录不安全', 'bad-request')
       }
-      const quarantineDir = path.join(trashRoot, randomUUID())
-      await mkdir(quarantineDir, { mode: 0o700 })
-      const quarantined = path.join(quarantineDir, path.basename(file))
-      const verify = async () => {
-        const current = await lstat(quarantined)
-        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== stat.ino || current.dev !== stat.dev) {
+
+      interface QuarantinedItem {
+        file: string
+        absolute: string
+        stat: Stats
+        quarantineDir: string
+        quarantined: string
+        moved: boolean
+      }
+      const verifyQuarantined = async (item: QuarantinedItem) => {
+        const current = await lstat(item.quarantined)
+        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== item.stat.ino || current.dev !== item.stat.dev) {
           throw new OperationError('待删除文件已变化', 'stale-ref')
         }
       }
-      let moved = false
-      try {
-        await rename(absolute, quarantined)
-        moved = true
-        await verify()
-        if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
-        await verify()
-        if (ctx.trashFile) {
-          try { await ctx.trashFile(quarantined) } catch {
-            await verify()
-            await unlink(quarantined)
-          }
-        } else await unlink(quarantined)
-        moved = false
-      } catch (error) {
-        let preserved = false
-        if (moved) {
-          let exists = false
-          try {
-            const current = await lstat(quarantined)
-            exists = current.isFile() && !current.isSymbolicLink()
-            if (exists && !await inspectFilesystem(root, file)) {
-              await link(quarantined, absolute)
-              const restored = await lstat(absolute)
-              const remaining = await lstat(quarantined)
-              if (restored.ino === remaining.ino && restored.dev === remaining.dev) {
-                await unlink(quarantined)
-                exists = false
-              }
+
+      for (let offset = 0; offset < toTrash.length; offset += TRASH_BATCH_SIZE) {
+        const batch = toTrash.slice(offset, offset + TRASH_BATCH_SIZE)
+        const preBatchIndex = await readIndexFingerprint(resolvedGitDir)
+        if (!sameIndexFingerprint(baselineIndex, preBatchIndex)) {
+          const stagedNow = await indexEntries(ctx, batch)
+          if (stagedNow.size > 0) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+          baselineIndex = preBatchIndex
+        }
+
+        const quarantinedItems: QuarantinedItem[] = []
+        try {
+          for (const file of batch) {
+            const stat = await inspectFilesystem(root, file)
+            if (!stat) continue
+            if (!stat.isFile() || stat.nlink !== 1 || !stat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
+            const quarantineDir = path.join(trashRoot, randomUUID())
+            await mkdir(quarantineDir, { mode: 0o700 })
+            const quarantined = path.join(quarantineDir, path.basename(file))
+            const item: QuarantinedItem = {
+              file,
+              absolute: path.join(root, ...file.split('/')),
+              stat,
+              quarantineDir,
+              quarantined,
+              moved: false
             }
-          } catch {}
-          preserved = exists
+            quarantinedItems.push(item)
+            await rename(item.absolute, item.quarantined)
+            item.moved = true
+            await verifyQuarantined(item)
+          }
+
+          if (quarantinedItems.length) {
+            const postMoveIndex = await readIndexFingerprint(resolvedGitDir)
+            if (!sameIndexFingerprint(baselineIndex, postMoveIndex)) {
+              const stagedNow = await indexEntries(ctx, quarantinedItems.map((item) => item.file))
+              if (stagedNow.size > 0) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+              baselineIndex = postMoveIndex
+            }
+          }
+
+          for (const item of quarantinedItems) {
+            await verifyQuarantined(item)
+            if (ctx.trashFile) {
+              try { await ctx.trashFile(item.quarantined) } catch {
+                await verifyQuarantined(item)
+                await unlink(item.quarantined)
+              }
+            } else {
+              await unlink(item.quarantined)
+            }
+            item.moved = false
+            trashedCount++
+          }
+        } catch (error) {
+          const preservedPaths: string[] = []
+          for (const item of quarantinedItems) {
+            if (!item.moved) continue
+            let exists = false
+            try {
+              const current = await lstat(item.quarantined)
+              exists = current.isFile() && !current.isSymbolicLink()
+              if (exists && !await inspectFilesystem(root, item.file)) {
+                await link(item.quarantined, item.absolute)
+                const restored = await lstat(item.absolute)
+                const remaining = await lstat(item.quarantined)
+                if (restored.ino === remaining.ino && restored.dev === remaining.dev) {
+                  await unlink(item.quarantined)
+                  exists = false
+                }
+              }
+            } catch {}
+            if (exists) preservedPaths.push(item.quarantined)
+          }
+          if (preservedPaths.length) {
+            const baseMsg = error instanceof Error ? error.message : String(error)
+            const code = error instanceof OperationError ? error.code : 'git-failed'
+            const suffix = preservedPaths.length === 1
+              ? `（原文件已安全保留在隔离目录：${preservedPaths[0]}）`
+              : `（${preservedPaths.length} 个原文件已安全保留在隔离目录：${preservedPaths[0]} 等）`
+            throw new OperationError(`${baseMsg}${suffix}`, code, error instanceof OperationError ? error.outputId : outputId)
+          }
+          throw error
+        } finally {
+          for (const item of quarantinedItems) {
+            try { await rmdir(item.quarantineDir) } catch {}
+          }
         }
-        if (preserved) {
-          const baseMsg = error instanceof Error ? error.message : String(error)
-          const code = error instanceof OperationError ? error.code : 'git-failed'
-          throw new OperationError(`${baseMsg}（原文件已安全保留在隔离目录：${quarantined}）`, code, error instanceof OperationError ? error.outputId : outputId)
-        }
-        throw error
-      } finally {
-        try { await rmdir(quarantineDir) } catch {}
       }
-      trashedCount++
     }
     return { ok: true, data: { restoredCount: restore.length + added.length, trashedCount }, ...(outputId ? { outputId } : {}) }
   } catch (error) {

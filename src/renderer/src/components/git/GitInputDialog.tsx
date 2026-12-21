@@ -15,6 +15,7 @@ export interface GitInputDialogProps {
   destination?: string
   initial?: string
   defaultIncludeUntracked?: boolean
+  untrackedCount?: number
   onClose: () => void
   onSubmit: (value: GitInputValue) => void
 }
@@ -22,7 +23,7 @@ export interface GitInputDialogProps {
 const titles = { merge: '合并分支', branch: '新建分支', rename: '重命名分支', tag: '创建标签', stash: '保存贮藏', reset: '重置当前分支' } as const
 const submitLabels = { merge: '确认合并', branch: '创建分支', rename: '重命名', tag: '创建标签', stash: '保存贮藏', reset: '重置' } as const
 
-export function GitInputDialog({ kind, sources, destination, initial = '', defaultIncludeUntracked = false, onClose, onSubmit }: GitInputDialogProps) {
+export function GitInputDialog({ kind, sources, destination, initial = '', defaultIncludeUntracked = false, untrackedCount = 0, onClose, onSubmit }: GitInputDialogProps) {
   const [name, setName] = useState(kind === 'stash' ? '' : initial)
   const [message, setMessage] = useState(kind === 'stash' ? initial : '')
   const [includeUntracked, setIncludeUntracked] = useState(kind === 'stash' && defaultIncludeUntracked)
@@ -78,9 +79,16 @@ export function GitInputDialog({ kind, sources, destination, initial = '', defau
         {kind === 'branch' && <label className="row-field gw-input-dialog-option">
           <input type="checkbox" checked={checkout} onChange={(event) => setCheckout(event.target.checked)} /> 创建后切换到新分支
         </label>}
-        {kind === 'stash' && <label className="row-field gw-input-dialog-option">
-          <input type="checkbox" checked={includeUntracked} onChange={(event) => setIncludeUntracked(event.target.checked)} /> 包含未跟踪文件（-u）
-        </label>}
+        {kind === 'stash' && <div className="gw-stash-untracked-wrap">
+          <label className="row-field gw-input-dialog-option">
+            <input type="checkbox" checked={includeUntracked} onChange={(event) => setIncludeUntracked(event.target.checked)} />
+            <span>包含未跟踪文件（-u）</span>
+            {untrackedCount > 0 && <span className="gw-stash-untracked-badge">当前有 {untrackedCount} 个未跟踪文件</span>}
+          </label>
+          {untrackedCount > 0 && !includeUntracked && <p className="hint gw-stash-untracked-hint">
+            未勾选时，这 {untrackedCount} 个未跟踪新文件将留在工作区；若拉取报未跟踪文件将被覆盖，请勾选此项。
+          </p>}
+        </div>}
         {kind === 'reset' && <>
           {initial && <p className="hint">目标提交：{initial}</p>}
           <label className="field">

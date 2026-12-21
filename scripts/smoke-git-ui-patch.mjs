@@ -214,13 +214,21 @@ try {
   assert.equal((await applyHunk(ctx, { dir: repo, file, scope: 'unstaged', action: 'discard', hunkIndex: 0, expectedHunkHash: blankDiff.data.hunkHashes[0] })).ok, true)
   git('config', '--unset', 'diff.suppressBlankEmpty')
   const occupied = 'occupied.txt'
+  const bystander = 'bystander-index-bump.txt'
   await writeFile(path.join(repo, occupied), 'original payload')
+  await writeFile(path.join(repo, bystander), 'b1')
   // Simulate rollback collision: quarantine succeeds, then concurrent writer recreates original path AND stages it
+  // (G6 skips redundant ls-files when .git/index is untouched, so bystander updates model real concurrent index activity)
   let stageHits = 0
   const collisionCtx = { ...ctx, gitDir: path.join(repo, '.git'), git: async (args, opts) => {
     if (args.includes('--stage') && args.some(arg => arg.includes(occupied))) {
       stageHits++
-      if (stageHits === 3) {
+      if (stageHits === 1) {
+        git('add', '--', bystander)
+      } else if (stageHits === 2) {
+        await writeFile(path.join(repo, bystander), 'b2')
+        git('add', '--', bystander)
+      } else if (stageHits === 3) {
         await writeFile(path.join(repo, occupied), 'concurrent replacement')
         git('add', '--', occupied)
       }
@@ -235,8 +243,9 @@ try {
   assert.ok(preservedPath)
   assert.equal(await readFile(preservedPath, 'utf8'), 'original payload')
   assert.equal(await readFile(path.join(repo, occupied), 'utf8'), 'concurrent replacement')
-  git('reset', '-q', 'HEAD', '--', occupied)
+  git('reset', '-q', 'HEAD', '--', occupied, bystander)
   await rm(path.join(repo, occupied), { force: true })
+  await rm(path.join(repo, bystander), { force: true })
   await rm(path.dirname(preservedPath), { recursive: true, force: true })
   const modePatch = Buffer.from('diff --git a/a b/a\nold mode 100644\nnew mode 100755\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n')
   assert.doesNotMatch(buildSingleHunkPatch(modePatch, 0).toString(), /(?:old|new) mode/)

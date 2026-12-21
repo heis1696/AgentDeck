@@ -1488,11 +1488,12 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (quitInProgress) return
   quitInProgress = true
-  gitWorkbench?.dispose()
+  const workbenchDispose = gitWorkbench?.dispose()
   if (automationTimer) clearInterval(automationTimer)
   if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
   hotUpdater?.stop()
   void (async () => {
+    try { await workbenchDispose } catch { /* 清理失败不阻断退出 */ }
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
     if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()
     consultService?.shutdown()

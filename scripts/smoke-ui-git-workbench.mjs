@@ -438,6 +438,7 @@ const api = window.agentdeck.gitUi = {
   })),
   conflictResolveSide: command('adopt', { file: 'src/a.txt', side: 'ours', staged: true }),
   conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
+  clearStaleLock: command('clearStaleLock', { cleared: true, path: '/repo/.git/index.lock', ageMs: 45_000, size: 0, summary: '已安全清除陈旧锁文件 .git/index.lock（残留 45 秒）' }),
   outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
   credentialList: async () => {
     remember('credentialList', undefined)
@@ -2544,6 +2545,251 @@ assert.deepEqual(added, ['/picked-repo'])
 
     api.integrations = originalReviews
     status = dirty
+  }
+
+  // ===== 阶段 A（G3）：本地写盘期进度条取消保护 + interruptedWrite 专项错误横幅 =====
+  {
+    const originalSync = api.sync
+    let releasePull
+    api.sync = (input) => {
+      calls.push(['sync', input])
+      return new Promise((resolve) => { releasePull = resolve })
+    }
+    try {
+      await open({ dir, mode: 'working-tree' })
+      await click(button(/^拉取/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-progress-bar'), '拉取期间应渲染进度条')
+      const pullOpId = last('sync')?.opId
+      assert.ok(pullOpId, 'pull 请求应携带 opId')
+      assert.equal(button(/取消操作/, query('.gw-progress-bar')).disabled, false, '网络阶段允许常规取消')
+
+      // 模拟主进程推送阶段 2 本地写盘进度（cancellable: false）
+      await act(async () => {
+        for (const cb of listeners.output) {
+          cb({
+            id: 'out-write-guard',
+            repoDir: dir,
+            ts: Date.now(),
+            cmd: 'git merge --progress',
+            durationMs: 1200,
+            ok: false,
+            code: null,
+            stdout: '',
+            stderr: '',
+            opId: pullOpId,
+            progress: {
+              phase: 'merge',
+              stage: 'writing',
+              label: '更新工作区文件 60% (30/50)',
+              percent: 60,
+              cancellable: false
+            }
+          })
+        }
+      })
+      await waitFor(() => !!query('.gw-progress-bar.is-writing'), '进入阶段 2 本地写盘时进度条应切换写盘保护态')
+      assert.match(query('.gw-progress-bar').textContent, /更新工作区文件 60%/)
+      const guardBtn = button(/正在写入工作区，请稍候/, query('.gw-progress-bar'))
+      assert.equal(guardBtn.disabled, true, '写盘保护期内应禁用常规取消按钮')
+      assert.match(guardBtn.getAttribute('title') || '', /index\.lock/)
+
+      // 模拟写盘阶段被强杀中断（即使 code=cancelled，interruptedWrite=true 仍须弹出专项 ErrorBanner）
+      await act(async () => {
+        releasePull({
+          ok: false,
+          code: 'cancelled',
+          cancelled: true,
+          interruptedWrite: true,
+          error: '同步在写入工作区期间被中断，请刷新检查锁文件与工作区状态'
+        })
+      })
+      await waitFor(() => !query('.gw-progress-bar') && !!query('.gw-error-banner[role=alert]'), '写盘强杀必须显示专项错误横幅')
+      const banner = query('.gw-error-banner[role=alert]')
+      assert.match(banner.textContent, /拉取写入中断/)
+      assert.ok(query('.gw-error-write-hint', banner), '应显示写入中断风险提示')
+      assert.match(query('.gw-error-write-hint', banner).textContent, /\.git\/index\.lock/)
+      assert.ok(button(/刷新检查状态/, banner), '应提供刷新检查状态快捷按钮')
+      await click(button(/关闭|×|✕|✖/, banner))
+      await waitFor(() => !query('.gw-error-banner[role=alert]'), '可关闭写入中断错误横幅')
+    } finally {
+      api.sync = originalSync
+    }
+  }
+
+  // ===== 阶段 B（G4 + G5）：陈旧锁告警横幅与二次确认清除 + 未跟踪覆盖诊断与强制 -u 贮藏联动 =====
+  {
+    const originalSync = api.sync
+    try {
+      // 1) G4：疑似陈锁横幅展示「清除死锁」并走二次确认
+      status = {
+        ...dirty,
+        indexLock: { path: `${dir}/.git/index.lock`, size: 0, ageMs: 45_000, likelyStale: true }
+      }
+      await open({ dir, mode: 'working-tree' })
+      await waitFor(() => !!query('.gw-lock-banner.is-stale'), '检测到疑似陈锁时应渲染陈锁告警横幅')
+      assert.match(query('.gw-lock-banner').textContent, /疑似陈旧锁文件|45 秒/)
+      const clearBefore = count('clearStaleLock')
+      await click(button(/^清除死锁$/, query('.gw-lock-banner')))
+      const lockConfirm = ui.getState().confirm
+      assert.ok(lockConfirm, '点击清除死锁必须弹出二次确认')
+      assert.match(`${lockConfirm.title} ${lockConfirm.body}`, /index\.lock/)
+      await confirm(false)
+      await waitFor(() => count('clearStaleLock') === clearBefore + 1, '确认后应调用 api.clearStaleLock')
+      assert.deepEqual(last('clearStaleLock'), { dir, expectedHeadSha: head, expectedBranch: 'main' })
+
+      // 2) G4：非陈旧活锁横幅仅提示可能有活跃进程，不提供清除按钮
+      status = {
+        ...dirty,
+        indexLock: { path: `${dir}/.git/index.lock`, size: 128, ageMs: 3_000, likelyStale: false }
+      }
+      await open({ dir, mode: 'working-tree' })
+      await waitFor(() => !!query('.gw-lock-banner[data-stale="false"]'), '活锁应渲染普通锁提示横幅')
+      assert.equal(all('button', query('.gw-lock-banner')).some(el => /清除死锁/.test(el.textContent || '')), false, 'likelyStale=false 时绝不可渲染清除死锁按钮')
+      assert.match(query('.gw-lock-banner').textContent, /其他 Git 进程/)
+
+      // 3) G5：混合工作区日常打开贮藏弹窗保留 -u 默认未勾选，但展示醒目的未跟踪数量提示
+      status = dirty
+      await open({ dir, mode: 'working-tree' })
+      await click(button(/贮藏 ▾/, query('.gw-topbar')))
+      await click(menuItem(/保存贮藏/))
+      await waitFor(() => !!query('.gw-input-dialog input[type=checkbox]'), '打开保存贮藏弹窗')
+      assert.equal(query('.gw-input-dialog input[type=checkbox]').checked, false, '混合状态日常贮藏应维持默认不勾选 -u')
+      assert.match(query('.gw-input-dialog').textContent, /当前有 1 个未跟踪文件/)
+      await click(button(/取消/, query('.gw-input-dialog')))
+
+      // 4) G5：拉取撞未跟踪文件覆盖 -> ErrorBanner 展示中断残留诊断 + 「贮藏全部（含未跟踪）」快捷按钮强制勾选 -u
+      api.sync = async (input) => {
+        calls.push(['sync', input])
+        return {
+          ok: false,
+          code: 'git-failed',
+          overwriteKind: 'untracked',
+          error: '拉取失败：工作区存在与远端同名的未跟踪新文件。请点击「贮藏」并勾选「包含未跟踪文件 (-u)」后再拉取。\nerror: The following untracked working tree files would be overwritten by merge:\n\tleftover.txt\n\tscene.unity',
+          interruptedPullDiagnosis: {
+            totalConflictFiles: 2,
+            matchingRemoteCount: 1,
+            differentCount: 1,
+            emptyFileCount: 1,
+            unmatchedCount: 0,
+            fastForwardEligible: true,
+            safeToResetHint: true,
+            summary: '只读中断残留诊断：检测到 2 个未跟踪冲突文件中 1 个与远端一致（疑似上次拉取中断残留），1 个存在本地差异（含 1 个 0 字节空文件）',
+            differentFiles: ['scene.unity']
+          }
+        }
+      }
+      await click(button(/^拉取/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-error-banner[role=alert]') && !!query('.gw-error-diagnosis'), '未跟踪覆盖报错应渲染诊断与快捷按钮')
+      const errBanner = query('.gw-error-banner[role=alert]')
+      assert.match(query('.gw-error-diagnosis', errBanner).textContent, /1 个与远端一致/)
+      assert.match(query('.gw-error-diagnosis', errBanner).textContent, /scene\.unity/)
+      await click(button(/贮藏全部（含未跟踪）/, errBanner))
+      await waitFor(() => !!query('.gw-input-dialog input[type=checkbox]'), '快捷按钮应打开保存贮藏弹窗')
+      assert.equal(query('.gw-input-dialog input[type=checkbox]').checked, true, '未跟踪覆盖快捷入口必须强制勾选 -u')
+      const stashBeforeShortcut = count('stashOp')
+      await submitDialog()
+      await waitFor(() => count('stashOp') === stashBeforeShortcut + 1, '提交快捷贮藏应调用 stashOp')
+      assert.equal(last('stashOp').includeUntracked, true, '快捷贮藏提交必须携带 includeUntracked: true')
+      await click(button(/关闭|×|✕|✖/, errBanner))
+    } finally {
+      api.sync = originalSync
+      status = dirty
+    }
+  }
+
+  // ===== 阶段 C（G8）：顶部确定型百分比进度条 + ErrorBanner 内网代理诊断一键复制 + 纯超时排查提示 =====
+  {
+    const originalSync = api.sync
+    let releasePull
+    try {
+      // 1) 顶部进度条：无百分比时为不确定流动态，收到 percent 后切换确定型填充条，写盘阶段更新百分比
+      api.sync = (input) => {
+        calls.push(['sync', input])
+        return new Promise((resolve) => { releasePull = resolve })
+      }
+      await open({ dir, mode: 'working-tree' })
+      await click(button(/^拉取/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-progress-bar'), '拉取期间应渲染进度条')
+      const pullOpId = last('sync')?.opId
+      assert.ok(!query('.gw-progress-bar.is-determinate'), '无确定百分比时应保持不确定流动态')
+      assert.ok(!query('.gw-progress-track'), '无确定百分比时不应渲染确定型轨道')
+
+      await act(async () => {
+        for (const cb of listeners.output) {
+          cb({
+            id: 'out-det-fetch',
+            repoDir: dir,
+            ts: Date.now(),
+            cmd: 'git fetch --progress',
+            durationMs: 600,
+            ok: false,
+            code: null,
+            stdout: '',
+            stderr: '',
+            opId: pullOpId,
+            progress: {
+              phase: 'fetch',
+              stage: 'network',
+              label: '接收对象 68% (128/188) · 210 MiB | 8.5 MiB/s',
+              percent: 68,
+              cancellable: true
+            }
+          })
+        }
+      })
+      await waitFor(() => !!query('.gw-progress-bar.is-determinate .gw-progress-fill'), '有百分比时应渲染确定型进度条')
+      const track = query('.gw-progress-track[role=progressbar]')
+      assert.equal(track.getAttribute('aria-valuenow'), '68')
+      assert.equal(query('.gw-progress-fill', track).style.width, '68%')
+      assert.match(query('.gw-progress-bar').textContent, /接收对象 68%/)
+
+      // 2) 结束并返回内网代理诊断错误 -> ErrorBanner 渲染 .gw-error-proxy 与「复制跳过代理命令」按钮
+      const bypassCmd = 'git config --global http.http://192.168.10.20:9080.proxy ""'
+      await act(async () => {
+        releasePull({
+          ok: false,
+          code: 'timeout',
+          error: 'Git 命令无进度响应，等待 120 秒后超时（Git command timed out after 120000 ms）',
+          proxyDiagnosis: {
+            remoteOrigin: 'http://192.168.10.20:9080',
+            proxyUrl: 'http://127.0.0.1:7892',
+            proxySource: 'git-config',
+            bypassCommand: bypassCmd,
+            summary: '检测到远端 http://192.168.10.20:9080 为内网/本机地址，但当前命中 Git 全局代理 http://127.0.0.1:7892，可能导致连接超时或中断。建议为该地址配置跳过代理直连：'
+          }
+        })
+      })
+      await waitFor(() => !query('.gw-progress-bar') && !!query('.gw-error-proxy'), '内网代理冲突应渲染专项诊断提示框')
+      const proxyBanner = query('.gw-error-banner[role=alert]')
+      assert.match(query('.gw-error-pill', proxyBanner).textContent, /拉取超时/)
+      assert.match(query('.gw-error-proxy', proxyBanner).textContent, /127\.0\.0\.1:7892/)
+      assert.equal(query('.gw-error-proxy-cmd', proxyBanner).textContent.trim(), bypassCmd)
+      assert.ok(!query('.gw-error-timeout-hint', proxyBanner), '已有代理诊断时不应重复渲染通用超时提示')
+      await navigator.clipboard.writeText('clipboard-before-proxy')
+      await click(button(/复制跳过代理命令/, proxyBanner))
+      assert.equal(await navigator.clipboard.readText(), bypassCmd, '点击复制跳过代理命令应复制精确命令')
+      await click(button(/关闭|×|✕|✖/, proxyBanner))
+      await waitFor(() => !query('.gw-error-banner[role=alert]'), '可关闭内网代理诊断横幅')
+
+      // 3) 纯超时（无 interruptedWrite 与 proxyDiagnosis）-> 渲染简洁可读的超时排查建议
+      api.sync = async (input) => {
+        calls.push(['sync', input])
+        return {
+          ok: false,
+          code: 'timeout',
+          error: 'Git command timed out after 120000 ms'
+        }
+      }
+      await click(button(/^拉取/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-error-timeout-hint'), '纯超时应渲染通用超时排查建议')
+      const timeoutBanner = query('.gw-error-banner[role=alert]')
+      assert.match(query('.gw-error-timeout-hint', timeoutBanner).textContent, /已下载的 Git 对象会保存在本地/)
+      await click(button(/关闭|×|✕|✖/, timeoutBanner))
+      await waitFor(() => !query('.gw-error-banner[role=alert]'), '可关闭超时错误横幅')
+    } finally {
+      api.sync = originalSync
+      status = dirty
+    }
   }
 }
 await act(async () => { app.unmount() })

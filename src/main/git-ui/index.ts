@@ -3,7 +3,7 @@ import path from 'node:path'
 import { normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitAiCommitMsgInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput,
-  GitChangedEvent, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
+  GitChangedEvent, GitClearStaleLockData, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
   GitConflictActionInput, GitConflictResolveSideInput, GitCredentialDeleteInput, GitCredentialEntry,
   GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput,
@@ -17,7 +17,7 @@ import { commitChanges, conflictAbort, conflictContinue, conflictResolveSide, di
 import { GitCredentialVault, type GitCredentialCrypto } from './credentials'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
-import { detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
+import { clearStaleIndexLock, detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
 import { dismissIntegration, getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
 import { getLog, getCommitDetail, commitOp, compareRefs, getBlame } from './log'
@@ -37,17 +37,42 @@ export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   ai: Omit<GitAiDeps, 'git'>
 }
 
+const DEFAULT_DISPOSE_WRITE_GRACE_MS = 4_000
+const DISPOSE_ABORT_SETTLE_MS = 500
+
+interface TrackedOperation {
+  controller: AbortController
+  writing: boolean
+  settled: Promise<void>
+  resolveSettled: () => void
+}
+
 export class GitWorkbenchService implements GitUiBridge {
   private readonly ports: IntegrationDeps
   private readonly credentials: GitCredentialVault
-  private readonly operations = new Map<string, AbortController>()
+  private readonly operations = new Map<string, TrackedOperation>()
+  private readonly activeWrites = new Set<Promise<void>>()
   private readonly changed = new Set<(event: GitChangedEvent) => void>()
   private readonly fetchAllProgress = new Set<(event: GitFetchAllProgressEvent) => void>()
   private disposed = false
+  private disposePromise?: Promise<void>
 
   constructor(private readonly deps: GitWorkbenchDeps) {
     this.ports = { store: deps.store, issueStore: deps.issueStore, runner: deps.runner, output: new GitOutput(deps.userData) }
     this.credentials = new GitCredentialVault(deps.userData, deps.credentialCrypto)
+  }
+
+  hasActiveWriteOperations(): boolean {
+    if (this.activeWrites.size > 0) return true
+    for (const op of this.operations.values()) {
+      if (op.writing) return true
+    }
+    return false
+  }
+
+  private setOperationWriting(opId: string, writing: boolean) {
+    const op = this.operations.get(opId)
+    if (op) op.writing = writing
   }
 
   onOutput(callback: (entry: GitOutputEntry) => void) { return this.ports.output.subscribe(callback) }
@@ -75,19 +100,74 @@ export class GitWorkbenchService implements GitUiBridge {
     }
   }
 
-  dispose() {
+  dispose(graceMs = DEFAULT_DISPOSE_WRITE_GRACE_MS): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     this.disposed = true
-    for (const controller of this.operations.values()) controller.abort()
-    this.operations.clear()
-    this.changed.clear()
-    this.fetchAllProgress.clear()
-    this.ports.output.dispose()
+    const writingOps: Array<{ id: string; op: TrackedOperation }> = []
+    for (const [id, op] of this.operations.entries()) {
+      if (op.writing) {
+        writingOps.push({ id, op })
+      } else {
+        op.controller.abort()
+      }
+    }
+    const pendingWrites: Promise<void>[] = [
+      ...writingOps.map((item) => item.op.settled),
+      ...this.activeWrites
+    ]
+    const finalize = () => {
+      this.operations.clear()
+      this.changed.clear()
+      this.fetchAllProgress.clear()
+      this.ports.output.dispose()
+    }
+    if (!pendingWrites.length) {
+      finalize()
+      this.disposePromise = Promise.resolve()
+      return this.disposePromise
+    }
+    const waitMs = Math.max(0, Number.isFinite(graceMs) ? graceMs : DEFAULT_DISPOSE_WRITE_GRACE_MS)
+    this.disposePromise = (async () => {
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled(pendingWrites),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs)
+            timer.unref()
+          })
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      const remaining = writingOps.filter((item) => this.operations.has(item.id))
+      if (remaining.length > 0 || this.activeWrites.size > 0) {
+        console.warn(`[git-workbench] dispose grace (${waitMs}ms) expired with active local write operation(s); aborting remaining git processes`)
+        for (const item of remaining) item.op.controller.abort()
+        if (remaining.length > 0) {
+          let settleTimer: NodeJS.Timeout | undefined
+          try {
+            await Promise.race([
+              Promise.allSettled(remaining.map((item) => item.op.settled)),
+              new Promise<void>((resolve) => {
+                settleTimer = setTimeout(resolve, DISPOSE_ABORT_SETTLE_MS)
+                settleTimer.unref()
+              })
+            ])
+          } finally {
+            if (settleTimer) clearTimeout(settleTimer)
+          }
+        }
+      }
+      finalize()
+    })()
+    return this.disposePromise
   }
 
   async cancelOp(opId: string) {
-    const controller = this.operations.get(opId)
-    controller?.abort()
-    return { ok: !!controller }
+    const op = this.operations.get(opId)
+    op?.controller.abort()
+    return { ok: !!op }
   }
 
   private async run<T>(fn: () => Promise<GitUiResult<T>>): Promise<GitUiResult<T>> {
@@ -99,13 +179,18 @@ export class GitWorkbenchService implements GitUiBridge {
     }
   }
 
-  private operation<T>(opId: string | undefined, fn: (signal: AbortSignal) => Promise<GitUiResult<T>>) {
+  private operation<T>(opId: string | undefined, fn: (signal: AbortSignal, id: string) => Promise<GitUiResult<T>>) {
     return this.run<T>(async () => {
       const id = opId ?? randomUUID()
       if (this.operations.has(id)) throw new GuardError('bad-request', '操作编号已被使用')
       const controller = new AbortController()
-      this.operations.set(id, controller)
-      try { return await fn(controller.signal) } finally { this.operations.delete(id) }
+      let resolveSettled!: () => void
+      const settled = new Promise<void>((resolve) => { resolveSettled = resolve })
+      this.operations.set(id, { controller, writing: false, settled, resolveSettled })
+      try { return await fn(controller.signal, id) } finally {
+        this.operations.delete(id)
+        resolveSettled()
+      }
     })
   }
 
@@ -185,10 +270,12 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   private write<T>(input: { dir: string; expectedHeadSha?: string; expectedBranch?: string }, reason: string,
-    action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>) {
+    action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>,
+    options?: { trackWrite?: boolean }) {
     return this.run(async () => {
       const initial = await this.context(input.dir)
       if (reason !== 'fetch') requireWritable(initial)
+      const trackWrite = options?.trackWrite ?? (reason !== 'fetch')
       return withRepoWriteLock(initial.dir, async () => {
         const ctx = await this.context(input.dir)
         await this.authorize(ctx, reason === 'fetch')
@@ -207,11 +294,23 @@ export class GitWorkbenchService implements GitUiBridge {
         }
         const write: WriteContext = {
           gitDir: ctx.gitDir,
-          git: (args, opts) => runGitStream(ctx.dir, args, { ...opts, output: this.ports.output, repoDir: ctx.repoDir }),
+          git: (args, opts) => runGitStream(ctx.dir, args, { output: this.ports.output, ...opts, repoDir: ctx.repoDir }),
           trashFile: this.deps.trashItem,
           conflictKind: () => detectConflict(ctx.gitDir)
         }
-        try { return await action(write, ctx) } finally { this.notifyRepoChanged(ctx.repoDir, reason) }
+        if (!trackWrite) {
+          try { return await action(write, ctx) } finally { this.notifyRepoChanged(ctx.repoDir, reason) }
+        }
+        let resolveWrite!: () => void
+        const writeDone = new Promise<void>((resolve) => { resolveWrite = resolve })
+        this.activeWrites.add(writeDone)
+        try {
+          return await action(write, ctx)
+        } finally {
+          this.activeWrites.delete(writeDone)
+          resolveWrite()
+          this.notifyRepoChanged(ctx.repoDir, reason)
+        }
       })
     })
   }
@@ -220,14 +319,20 @@ export class GitWorkbenchService implements GitUiBridge {
   unstage(input: GitStageInput) { return this.write(input, 'unstage', ctx => unstageFiles(ctx, input)) }
   discard(input: GitDiscardInput) { return this.write(input, 'discard', ctx => discardFiles(ctx, input)) }
   commit(input: GitCommitInput) { return this.write(input, 'commit', ctx => commitChanges(ctx, input)) }
+  clearStaleLock(input: GitClearStaleLockInput): Promise<GitUiResult<GitClearStaleLockData>> {
+    return this.write(input, 'clear-stale-lock', (_write, ctx) => clearStaleIndexLock(ctx))
+  }
   conflictResolveSide(input: GitConflictResolveSideInput) { return this.write(input, 'resolve', ctx => conflictResolveSide(ctx, input)) }
   conflictContinue(input: GitConflictActionInput) { return this.write(input, 'continue', ctx => conflictContinue(ctx, input)) }
   conflictAbort(input: GitConflictActionInput) { return this.write(input, 'abort', ctx => conflictAbort(ctx, input)) }
   sync(input: GitSyncInput) {
-    return this.operation(input.opId, signal => this.write(input, input.op, (write, ctx) => {
+    return this.operation(input.opId, (signal, id) => this.write(input, input.op, (write, ctx) => {
       if (ctx.conflictKind && input.op !== 'fetch') throw new GuardError('conflict', '请先完成或中止当前 Git 操作')
-      return sync(write, input, signal, ctx.ownership, this.credentials)
-    }))
+      return sync(write, input, signal, ctx.ownership, this.credentials, {
+        opId: id,
+        onPhaseChange: phase => this.setOperationWriting(id, phase === 'writing')
+      })
+    }, { trackWrite: false }))
   }
 
   private ai(ctx: RepoContext): GitAiDeps {
@@ -341,7 +446,7 @@ export class GitWorkbenchService implements GitUiBridge {
             await requireKnownRepo(ctx, knownDirs)
             const write: WriteContext = {
               gitDir: ctx.gitDir,
-              git: (args, opts) => runGitStream(ctx.dir, args, { ...opts, output: this.ports.output, repoDir: ctx.repoDir }),
+              git: (args, opts) => runGitStream(ctx.dir, args, { output: this.ports.output, ...opts, repoDir: ctx.repoDir }),
               trashFile: this.deps.trashItem,
               conflictKind: () => detectConflict(ctx.gitDir)
             }

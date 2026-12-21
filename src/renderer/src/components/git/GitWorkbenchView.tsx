@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, GitMerge, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
-import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
+import { AlertTriangle, ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, GitMerge, KeyRound, LayoutGrid, LoaderCircle, Lock, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
+import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIndexLockInfo, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpProgress, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
@@ -39,7 +39,11 @@ interface ActiveOperation {
   label: string
   opId?: string
   startedAt: number
+  progress?: GitOpProgress
+  lastProgressAt: number
 }
+
+const WRITE_FORCE_CANCEL_STALL_SECONDS = 60
 
 interface AuthPromptState {
   retry: GitSyncInput
@@ -185,46 +189,138 @@ function OperationProgressBar({ activeOp, onCancel, onOutput }: {
   onCancel?: () => void
   onOutput: () => void
 }) {
-  const [elapsed, setElapsed] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    setElapsed(Math.max(0, Math.floor((Date.now() - activeOp.startedAt) / 1000)))
+    setNow(Date.now())
     const timer = window.setInterval(() => {
-      setElapsed(Math.max(0, Math.floor((Date.now() - activeOp.startedAt) / 1000)))
+      setNow(Date.now())
     }, 1000)
     return () => window.clearInterval(timer)
   }, [activeOp.startedAt])
+  const elapsed = Math.max(0, Math.floor((now - activeOp.startedAt) / 1000))
+  const progress = activeOp.progress
+  const rawPercent = progress?.percent
+  const percent = typeof rawPercent === 'number' && Number.isFinite(rawPercent)
+    ? Math.min(100, Math.max(0, Math.round(rawPercent)))
+    : undefined
+  const determinate = percent !== undefined
+  const writeProtected = progress?.cancellable === false
+  const stalledSec = Math.max(0, Math.floor((now - activeOp.lastProgressAt) / 1000))
+  const canForceCancel = writeProtected && stalledSec >= WRITE_FORCE_CANCEL_STALL_SECONDS
+
+  async function handleForceCancel() {
+    if (!onCancel) return
+    const confirmed = await ui.confirm({
+      title: '强制中止本地写盘？',
+      body: '当前 Git 正在写入工作区与 .git/index，已超过 60 秒无新进展。强制中止可能导致 .git/index.lock 死锁或部分文件写入不完整，之后需刷新并核对工作区状态。确认强制中止？',
+      confirmText: '强制中止',
+      danger: true
+    })
+    if (confirmed) onCancel()
+  }
+
   return (
-    <div className="gw-progress-bar" role="status" aria-live="polite">
+    <div
+      className={`gw-progress-bar${writeProtected ? ' is-writing' : ''}${determinate ? ' is-determinate' : ''}`}
+      role="status"
+      aria-live="polite"
+      data-stage={progress?.stage ?? 'default'}
+      data-percent={determinate ? String(percent) : undefined}
+    >
       <LoaderCircle size={14} className="gw-spin" aria-hidden="true" />
       <span className="gw-progress-title">{activeOp.label}</span>
+      {progress?.label && <span className="gw-progress-stage">{progress.label}</span>}
+      {determinate && !progress?.label?.includes(`${percent}%`) && <span className="gw-progress-pct">{percent}%</span>}
       <span className="gw-progress-meta">已耗时 {elapsed} 秒</span>
-      <span className="gw-progress-lock">执行中已锁定其他写入操作</span>
+      <span className="gw-progress-lock">{writeProtected ? '本地写盘保护中 · 请勿强退' : '执行中已锁定其他写入操作'}</span>
       <div className="gw-spacer" />
       <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={onOutput}>查看命令日志</button>
-      {onCancel && <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" onClick={onCancel}>取消操作</button>}
+      {onCancel && (
+        writeProtected
+          ? (canForceCancel
+            ? <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" title="写盘停滞超过 60 秒，可强制中止（可能遗留 .git/index.lock）" onClick={() => void handleForceCancel()}>强制中止</button>
+            : <button type="button" className="gw-btn gw-btn-sm gw-btn-writing-guard" disabled title="强制中断本地写盘可能导致 .git/index.lock 死锁与文件残缺">正在写入工作区，请稍候…</button>)
+          : <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" onClick={onCancel}>取消操作</button>
+      )}
+      {determinate && (
+        <div
+          className="gw-progress-track"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent}
+          aria-label={progress?.label || activeOp.label}
+        >
+          <div className="gw-progress-fill" style={{ width: `${percent}%` }} />
+        </div>
+      )}
     </div>
   )
 }
 
-function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin }: {
+function formatLockAgeLabel(ageMs: number): string {
+  const sec = Math.max(0, Math.round(ageMs / 1000))
+  if (sec < 60) return `${sec} 秒`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  if (min < 60) return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分钟`
+  const hrs = Math.floor(min / 60)
+  return `超过 ${hrs} 小时`
+}
+
+function IndexLockBanner({ lock, canClear, busy, onClear, onRefresh }: {
+  lock: GitIndexLockInfo
+  canClear: boolean
+  busy: boolean
+  onClear: () => void
+  onRefresh: () => void
+}) {
+  const ageText = formatLockAgeLabel(lock.ageMs)
+  return <div className={`gw-lock-banner${lock.likelyStale ? ' is-stale' : ''}`} role="alert" data-stale={lock.likelyStale ? 'true' : 'false'}>
+    <span className="gw-lock-banner-icon" aria-hidden="true">
+      {lock.likelyStale ? <AlertTriangle size={14} /> : <Lock size={14} />}
+    </span>
+    <span className="gw-lock-banner-text">
+      <strong>{lock.likelyStale ? '检测到疑似陈旧锁文件 .git/index.lock' : '检测到锁文件 .git/index.lock'}</strong>
+      <span className="gw-lock-banner-detail">
+        {lock.likelyStale
+          ? `已残留约 ${ageText}（${lock.size} 字节），未检测到活跃占用进程，可能阻塞提交、拉取与分支操作。`
+          : `已存在约 ${ageText}（${lock.size} 字节），可能有其他 Git 进程正在写入该仓库，请稍候刷新检查。`}
+      </span>
+    </span>
+    <div className="gw-lock-banner-acts">
+      {lock.likelyStale && canClear && <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" disabled={busy} onClick={onClear}>清除死锁</button>}
+      <button type="button" className="gw-btn gw-btn-sm" disabled={busy} onClick={onRefresh}>刷新状态</button>
+    </div>
+  </div>
+}
+
+function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh, onStashUntracked }: {
   failure: GitErrorNotice
   dismiss: () => void
   onOutput?: () => void
   onAuthLogin?: (input: GitSyncInput) => void
+  onRefresh?: () => void
+  onStashUntracked?: () => void
 }) {
-  const { operation, code, error, sync } = failure
+  const { operation, code, error, sync, interruptedWrite, staleLockDetected, overwriteKind, interruptedPullDiagnosis, proxyDiagnosis } = failure
   const auth = code === 'auth-required'
+  const isUntrackedOverwrite = overwriteKind === 'untracked'
+    || /untracked working tree files?.*would be overwritten by (?:merge|checkout)/i.test(error)
   const [expanded, setExpanded] = useState(false)
   useEffect(() => { setExpanded(false) }, [failure])
   const lines = useMemo(() => error.split(/\r?\n/).filter(line => line.trim()), [error])
-  const canExpand = lines.length > 1 || error.length > 100 || (auth && !!failure.authHint)
+  const canExpand = lines.length > 1 || error.length > 100 || (auth && !!failure.authHint) || !!interruptedWrite || !!staleLockDetected || !!interruptedPullDiagnosis || !!proxyDiagnosis || code === 'timeout'
   const summary = useMemo(() => summarizeGitMessage(error, 120), [error])
+  const diffPreview = interruptedPullDiagnosis?.differentFiles?.slice(0, 5) ?? []
 
   return <div className="gw-error-banner" role="alert">
     <div className="gw-error-banner-head">
-      <span className="gw-error-pill">✕ {operation}失败</span>
+      <span className="gw-error-pill">{interruptedWrite ? `⚠ ${operation}写入中断` : staleLockDetected ? `🔒 ${operation}遇死锁` : code === 'timeout' ? `⏱ ${operation}超时` : `✕ ${operation}失败`}</span>
       <span className="gw-error-banner-summary" title={summary}>{summary}</span>
       <div className="gw-error-banner-acts">
+        {isUntrackedOverwrite && onStashUntracked && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={onStashUntracked}>贮藏全部（含未跟踪）</button>}
+        {(interruptedWrite || staleLockDetected) && onRefresh && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={onRefresh}>刷新检查状态</button>}
         {canExpand && <button type="button" className="gw-btn gw-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
           {expanded ? <><ChevronDown size={13} /> 收起详情</> : <><ChevronRight size={13} /> 展开详情 ({lines.length} 行)</>}
         </button>}
@@ -234,6 +330,38 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin }: {
         <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭错误" onClick={dismiss}>×</button>
       </div>
     </div>
+    {interruptedWrite && <div className="gw-error-write-hint" role="note">
+      本次中断发生在写入工作区或 .git/index 阶段，可能遗留 <code>.git/index.lock</code> 锁文件或半写入文件，建议先刷新并核对工作区状态后再重试。
+    </div>}
+    {staleLockDetected && !interruptedWrite && <div className="gw-error-write-hint" role="note">
+      检测到陈旧锁文件 <code>.git/index.lock</code> 导致重试提前终止；请确认无外部 Git 进程后，点击刷新并在上方锁告警横幅中核实「清除死锁」。
+    </div>}
+    {proxyDiagnosis && <div className="gw-error-proxy" role="note">
+      <div className="gw-error-proxy-head">
+        <strong>内网代理诊断</strong>
+        <span className="gw-error-proxy-badge">{proxyDiagnosis.proxyUrl}</span>
+      </div>
+      <span className="gw-error-proxy-summary">{proxyDiagnosis.summary}</span>
+      <div className="gw-error-proxy-cmd-row">
+        <code className="gw-error-proxy-cmd">{proxyDiagnosis.bypassCommand}</code>
+        <button
+          type="button"
+          className="gw-btn gw-btn-sm gw-btn-primary"
+          onClick={() => void copyGitText(proxyDiagnosis.bypassCommand, '跳过代理命令')}
+        >
+          复制跳过代理命令
+        </button>
+      </div>
+    </div>}
+    {code === 'timeout' && !interruptedWrite && !proxyDiagnosis && <div className="gw-error-timeout-hint" role="note">
+      操作超时：请检查网络连接、VPN/代理配置或远端服务状态后重试；大仓拉取已下载的 Git 对象会保存在本地，重新拉取无需从头下载。
+    </div>}
+    {interruptedPullDiagnosis && <div className="gw-error-diagnosis" role="note">
+      <span>{interruptedPullDiagnosis.summary}</span>
+      {diffPreview.length > 0 && <span className="gw-error-diagnosis-files">
+        差异文件：{diffPreview.join('、')}{interruptedPullDiagnosis.differentCount > diffPreview.length ? ` 等 ${interruptedPullDiagnosis.differentCount} 个` : ''}
+      </span>}
+    </div>}
     {expanded && <div className="gw-error-detail-box">
       <div className="gw-error-detail-meta">
         <span className="gw-error-code">{code}</span>
@@ -547,6 +675,26 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
   const entries = useOutput(api, repoDir)
+  useEffect(() => {
+    const opId = activeOp?.opId
+    if (!opId) return
+    return api.onOutput(entry => {
+      if (entry.opId !== opId || !entry.progress) return
+      const incoming = entry.progress
+      setActiveOp(previous => {
+        if (!previous || previous.opId !== opId) return previous
+        const prev = previous.progress
+        const changed = !prev
+          || prev.phase !== incoming.phase
+          || prev.label !== incoming.label
+          || prev.percent !== incoming.percent
+          || prev.cancellable !== incoming.cancellable
+          || prev.stage !== incoming.stage
+        if (!changed) return previous
+        return { ...previous, progress: incoming, lastProgressAt: Date.now() }
+      })
+    })
+  }, [api, activeOp?.opId])
 
   function toggleSidebar() {
     setMultiRepoOpen(false)
@@ -648,13 +796,14 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     if (!readOnly && (!baseline || !sameRevision(current, baseline))) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
     if (!readOnly) invalidateStash()
     running.current = true
-    setActiveOp({ label, opId, startedAt: Date.now() })
+    const startedAt = Date.now()
+    setActiveOp({ label, opId, startedAt, lastProgressAt: startedAt })
     try {
       const result = await call()
       if (!mounted.current) return
       if (result.ok) return result.data
       onFailure?.(result)
-      if (result.code === 'cancelled') ui.toast.info('操作已取消')
+      if (result.code === 'cancelled') ui.toast.info(result.interruptedWrite ? '写盘阶段已中止，请核对工作区状态' : '操作已取消')
       else if (result.code === 'stale-ref') ui.toast.info('仓库状态刚发生更新，已自动刷新，请确认后再重试')
     } catch (reason) { if (mounted.current) showError(reason) }
     finally {
@@ -1030,6 +1179,27 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     refreshRepos()
   }
 
+  async function handleClearStaleLock() {
+    const snapshot = latestStatus.current
+    if (!snapshot?.indexLock?.likelyStale || snapshot.ownership !== 'writable-main' || typeof api.clearStaleLock !== 'function') return
+    const ageText = formatLockAgeLabel(snapshot.indexLock.ageMs)
+    const confirmed = await ui.confirm({
+      title: '清除疑似陈旧的 .git/index.lock？',
+      body: `检测到 ${snapshot.indexLock.path} 已残留约 ${ageText}（${snapshot.indexLock.size} 字节），且未发现活跃占用进程。\n清除前请再次确认没有其他终端、IDE 或 Git 客户端正在操作此仓库；确认安全删除该锁文件？`,
+      confirmText: '确认清除死锁',
+      danger: true
+    })
+    if (!confirmed) return
+    const cleared = await run(
+      () => api.clearStaleLock!({ dir: snapshot.dir, ...expectedRevision(snapshot) }),
+      { label: '正在安全清除陈旧锁文件…', expectedStatus: snapshot }
+    )
+    if (cleared) {
+      dismiss()
+      ui.toast.success(cleared.summary)
+    }
+  }
+
   async function checkoutLocalBranch(name: string) {
     if (disabled || !status) return
     if (!await commands.confirm('切换分支？', `切换到本地分支 ${name}。`, '切换')) return
@@ -1166,7 +1336,16 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     </header>
     {activeOp && <OperationProgressBar activeOp={activeOp} onOutput={() => setOutput(true)}
       onCancel={activeOp.opId ? () => void cancel(api, activeOp.opId!) : undefined} />}
+    {status?.indexLock && <IndexLockBanner
+      lock={status.indexLock}
+      canClear={status.ownership === 'writable-main' && typeof api.clearStaleLock === 'function'}
+      busy={busy}
+      onClear={() => void handleClearStaleLock()}
+      onRefresh={() => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}
+    />}
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} onOutput={() => setOutput(true)}
+      onRefresh={busy ? undefined : () => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}
+      onStashUntracked={disabled || !status || !!status.conflictKind ? undefined : () => commands.open('stash', undefined, { includeUntracked: true })}
       onAuthLogin={busy || !status || !(failure.authHost || status.remoteOrigin) || (failure.sync?.op !== 'fetch' && disabled) ? undefined : input => {
         setAuthPrompt({
           retry: input,

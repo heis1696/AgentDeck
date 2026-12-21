@@ -1,9 +1,23 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { lstat, readFile } from 'node:fs/promises'
+import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { GitOutputEntry } from '../../shared/git-ui'
-import type { GitOutput } from './output'
+import type { GitOpProgress, GitOpProgressPhase, GitOutputEntry } from '../../shared/git-ui'
+import { FoldingTextWindow, type GitOutput } from './output'
+import { createGitProgressTracker, toGitOpProgress, type ParsedGitProgress } from './progress'
+
+export interface GitProgressPolicy {
+  /** 基础超时（无进度输出或小仓默认上限） */
+  baseTimeoutMs: number
+  /** 超过基础超时后，连续多久无单调进度推进即判卡死并终止 */
+  stallTimeoutMs: number
+  /** 有持续进度时的绝对兜底上限，防止无限挂起 */
+  maxTimeoutMs: number
+  /** 可选进度回调（仅在进度单调推进时触发） */
+  onProgress?: (progress: GitOpProgress, parsed: ParsedGitProgress) => void
+}
 
 export interface GitStreamOptions {
   input?: string | Buffer
@@ -20,7 +34,21 @@ export interface GitStreamOptions {
   redactSecrets?: readonly string[]
   backupPath?: string
   timeoutMs?: number
+  /** 大仓进度延期与停滞超时策略（未传时保持固定 timeoutMs 行为） */
+  progressPolicy?: GitProgressPolicy
+  /** 关联的前端操作编号（随 GitOutputEntry 透传） */
+  opId?: string
+  /** 初始进度阶段（用于进度标签与阶段映射） */
+  progressPhase?: GitOpProgressPhase
+  /** 粗粒度阶段：network（网络传输可安全取消）或 writing（本地写工作区/索引） */
+  progressStage?: 'network' | 'writing'
+  /** 初始进度展示文案 */
+  progressLabel?: string
+  /** 是否可安全取消（默认 true；本地写盘阶段设为 false） */
+  cancellable?: boolean
   lockRetryDelaysMs?: readonly number[]
+  /** 显式允许在已有非空白 stdout 时撞锁重试（默认 false，严守已输出业务 stdout 不得盲目重放铁律） */
+  retryOnLockWithStdout?: boolean
   temporaryIndex?: string
 }
 
@@ -32,14 +60,25 @@ export interface GitStreamResult {
   stderr: string
   truncated: boolean
   cancelled: boolean
+  timedOut?: boolean
+  /** 写操作（非纯网络阶段）在子进程启动后被超时或取消强杀中断 */
+  interruptedWrite?: boolean
+  /** 锁冲突重试期间检测到陈旧 .git/index.lock 并提前结束退避 */
+  staleLockDetected?: boolean
+  /** 进度监测模式下的最后一次单调推进帧 */
+  lastProgress?: ParsedGitProgress
   outputId?: string
 }
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 120_000
 const LOCK_RETRY_DELAYS_MS = [300, 600, 1000, 1400, 1800]
+const STALE_LOCK_EARLY_STOP_AGE_MS = 30_000
+const STALE_LOCK_EARLY_STOP_MIN_RETRIES = 2
 const LOCK_CONFLICT = /^(?:(?:fatal|error):\s*)?(?:Unable to create '[^\r\n']*\.lock': File exists|Another git process seems to be running|(?:[^\r\n]*[\\/])?index\.lock(?:\r?$|: File exists))/im
 const MAX_LOG_BYTES = 32 * 1024
+const LOG_WINDOW_BYTES = MAX_LOG_BYTES - 128
+const PUBLISH_THROTTLE_MS = 200
 const KILL_DEADLINE_MS = 3_000
 const CLOSE_GRACE_MS = 500
 const REPO_ENV_KEYS = new Set([
@@ -92,6 +131,7 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   }
   env.LC_ALL = 'C'
   if (options.readOnly !== false) env.GIT_OPTIONAL_LOCKS = '0'
+  if (options.progressPolicy && env.GIT_PROGRESS_DELAY === undefined) env.GIT_PROGRESS_DELAY = '1'
   return env
 }
 
@@ -129,20 +169,41 @@ function killTree(child: ChildProcess): Promise<boolean> {
   })
 }
 
-function appendLog(current: string, text: string): { value: string; capped: boolean } {
-  const available = MAX_LOG_BYTES - Buffer.byteLength(current)
-  if (available <= 0) return { value: current, capped: true }
-  const bytes = Buffer.from(text)
-  if (bytes.length <= available) return { value: current + text, capped: bytes.length === available }
-  return { value: current + new StringDecoder('utf8').write(bytes.subarray(0, available)), capped: true }
-}
-
 function formatCommand(cwd: string, args: string[]): string {
   return ['git', '-C', cwd, ...args].map((arg) => /[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg).join(' ')
 }
 
+async function resolveGitDirFast(dir: string): Promise<string | undefined> {
+  if (!dir) return undefined
+  const dotGit = path.join(dir, '.git')
+  try {
+    const stat = await lstat(dotGit)
+    if (stat.isDirectory()) return dotGit
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= 4096) {
+      const content = await readFile(dotGit, 'utf8')
+      const match = /^gitdir:\s*(.+)$/im.exec(content)
+      if (match) return path.resolve(dir, match[1].trim())
+    }
+  } catch {}
+  return undefined
+}
+
+async function detectStaleIndexLockAgeMs(cwd: string, repoDir?: string): Promise<number | undefined> {
+  const gitDir = (await resolveGitDirFast(cwd)) ?? (repoDir ? await resolveGitDirFast(repoDir) : undefined)
+  if (!gitDir) return undefined
+  try {
+    const stat = await lstat(path.join(gitDir, 'index.lock'))
+    if (stat.isSymbolicLink() || !stat.isFile()) return undefined
+    const ageMs = Math.max(0, Date.now() - stat.mtimeMs)
+    return ageMs >= STALE_LOCK_EARLY_STOP_AGE_MS ? ageMs : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export async function runGitStream(cwd: string, args: string[], options: GitStreamOptions = {}): Promise<GitStreamResult> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const policy = options.progressPolicy
+  const timeoutMs = policy ? policy.maxTimeoutMs : (options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const outputId = options.output ? randomUUID() : undefined
   const started = Date.now()
   const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? started + timeoutMs : Infinity
@@ -156,13 +217,15 @@ export async function runGitStream(cwd: string, args: string[], options: GitStre
     code: null,
     stdout: '',
     stderr: '',
-    ...(options.backupPath ? { backupPath: options.backupPath } : {})
+    ...(options.backupPath ? { backupPath: options.backupPath } : {}),
+    ...(options.opId ? { opId: options.opId } : {})
   } : undefined
 
   const delays = options.lockRetryDelaysMs ?? LOCK_RETRY_DELAYS_MS
+  const maxRetries = Math.min(delays.length, LOCK_RETRY_DELAYS_MS.length)
   for (let attempt = 0; ; attempt++) {
-    const canRetry = options.readOnly === false && attempt < Math.min(delays.length, LOCK_RETRY_DELAYS_MS.length)
-    const result = await runAttempt(cwd, args, options, entry, deadline, canRetry)
+    const canRetry = options.readOnly === false && attempt < maxRetries
+    const result = await runAttempt(cwd, args, options, entry, deadline, canRetry, attempt)
     if (result) return result
     const wait = Math.min(delays[attempt], deadline - Date.now())
     if (wait > 0) {
@@ -173,8 +236,27 @@ export async function runGitStream(cwd: string, args: string[], options: GitStre
   }
 }
 
-function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entry: GitOutputEntry | undefined, deadline: number, canRetry: boolean): Promise<GitStreamResult | undefined> {
+function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entry: GitOutputEntry | undefined, hardDeadline: number, canRetry: boolean, attempt: number): Promise<GitStreamResult | undefined> {
   const readOnly = options.readOnly !== false
+  const policy = options.progressPolicy
+  const baseTimeoutMs = policy ? Math.max(1, policy.baseTimeoutMs) : undefined
+  const stallTimeoutMs = policy ? Math.max(1, policy.stallTimeoutMs) : undefined
+  const maxTimeoutMs = policy && baseTimeoutMs !== undefined ? Math.max(baseTimeoutMs, policy.maxTimeoutMs) : undefined
+  const attemptStarted = Date.now()
+  let currentDeadline = policy && baseTimeoutMs !== undefined
+    ? Math.min(attemptStarted + baseTimeoutMs, hardDeadline)
+    : hardDeadline
+  const cancellable = options.cancellable !== false
+  const fallbackPhase: GitOpProgressPhase = options.progressPhase ?? 'other'
+  let currentProgress: GitOpProgress | undefined = (options.progressPhase || options.progressLabel || options.progressStage || options.cancellable === false)
+    ? {
+      phase: fallbackPhase,
+      label: options.progressLabel ?? '',
+      cancellable,
+      ...(options.progressStage ? { stage: options.progressStage } : {})
+    }
+    : undefined
+  const progressTracker = policy || currentProgress ? createGitProgressTracker() : undefined
   const maxBytes = options.maxBytes === undefined || !Number.isFinite(options.maxBytes)
     ? DEFAULT_MAX_BYTES : Math.max(0, Math.floor(options.maxBytes))
   const outputId = entry?.id
@@ -182,38 +264,89 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
     let child: ChildProcess | undefined
     let timer: NodeJS.Timeout | undefined
     let closeGrace: NodeJS.Timeout | undefined
+    let publishTimer: NodeJS.Timeout | undefined
     let termination: Promise<boolean> | undefined
     let exited = false
     let exitCode: number | null = null
     let exitSignal: NodeJS.Signals | null = null
     let settled = false
-    let captured = 0
+    let stdoutCaptured = 0
+    let stdoutTruncated = false
+    let stderrTruncated = false
     let truncated = false
     let cancelled = false
     let timedOut = false
+    let hitMaxTimeout = false
     let stoppedForLimit = false
     let spawnError = ''
-    let stdoutLog = ''
-    let stderrLog = ''
-    let stdoutLogCapped = false
-    let stderrLogCapped = false
+    let publishDirty = false
+    let lastPublishedAt = 0
     const stdout: string[] = []
     const stdoutBuffers: Buffer[] = []
-    const stderr: string[] = []
+    const stderrWindow = new FoldingTextWindow(maxBytes)
+    const stdoutLogWindow = entry && options.output ? new FoldingTextWindow(LOG_WINDOW_BYTES) : undefined
+    const stderrLogWindow = entry && options.output ? new FoldingTextWindow(LOG_WINDOW_BYTES) : undefined
     const stdoutDecoder = new StringDecoder('utf8')
     const stderrDecoder = new StringDecoder('utf8')
 
-    const publish = (code: number | null = null, ok = false) => {
+    const clearPublishTimer = () => {
+      if (publishTimer) clearTimeout(publishTimer)
+      publishTimer = undefined
+    }
+    const publishNow = (code: number | null = null, ok = false) => {
+      clearPublishTimer()
+      publishDirty = false
+      lastPublishedAt = Date.now()
       if (!entry || !options.output) return
       options.output.record({
         ...entry,
         durationMs: Date.now() - entry.ts,
         ok,
         code,
-        stdout: scrubSecrets(stdoutLog, options.redactSecrets),
-        stderr: scrubSecrets(stderrLog, options.redactSecrets),
-        ...(cancelled ? { cancelled: true } : {})
+        stdout: scrubSecrets(stdoutLogWindow?.snapshot() ?? '', options.redactSecrets),
+        stderr: scrubSecrets(stderrLogWindow?.snapshot() ?? '', options.redactSecrets),
+        ...(cancelled ? { cancelled: true } : {}),
+        ...(currentProgress ? { progress: currentProgress } : {})
       })
+    }
+    const schedulePublish = () => {
+      if (!entry || !options.output || settled) return
+      const elapsed = Date.now() - lastPublishedAt
+      if (elapsed >= PUBLISH_THROTTLE_MS) {
+        publishNow()
+        return
+      }
+      publishDirty = true
+      if (!publishTimer) {
+        publishTimer = setTimeout(() => {
+          publishTimer = undefined
+          if (!settled && publishDirty) publishNow()
+        }, Math.max(1, PUBLISH_THROTTLE_MS - elapsed))
+        publishTimer.unref()
+      }
+    }
+    const scheduleTimer = () => {
+      if (timer) clearTimeout(timer)
+      timer = undefined
+      if (!Number.isFinite(currentDeadline) || settled) return
+      timer = setTimeout(() => {
+        timedOut = true
+        hitMaxTimeout = !!policy && currentDeadline >= hardDeadline && Date.now() >= hardDeadline - 50
+        stop()
+      }, Math.max(0, currentDeadline - Date.now()))
+      timer.unref()
+    }
+    const handleProgress = (advanced: ParsedGitProgress | undefined) => {
+      if (!advanced) return
+      currentProgress = toGitOpProgress(advanced, fallbackPhase, cancellable, options.progressStage)
+      if (policy && stallTimeoutMs !== undefined) {
+        const nextDeadline = Math.min(Math.max(currentDeadline, Date.now() + stallTimeoutMs), hardDeadline)
+        if (nextDeadline > currentDeadline) {
+          currentDeadline = nextDeadline
+          scheduleTimer()
+        }
+        try { policy.onProgress?.(currentProgress, advanced) } catch {}
+      }
     }
     const stop = () => {
       if (!child || termination) return
@@ -230,83 +363,160 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
       })
     }
     const abort = () => { cancelled = true; stop() }
-    const addText = (text: string, isStdout: boolean) => {
-      if (!text) return
-      if (isStdout) {
-        stdout.push(text)
-        if (!stdoutLogCapped) {
-          const next = appendLog(stdoutLog, text)
-          stdoutLog = next.value
-          stdoutLogCapped = next.capped
-        }
-      } else {
-        stderr.push(text)
-        if (!stderrLogCapped) {
-          const next = appendLog(stderrLog, text)
-          stderrLog = next.value
-          stderrLogCapped = next.capped
-        }
-      }
-    }
     const accept = (chunk: Buffer, isStdout: boolean) => {
-      const wasTruncated = truncated
-      const available = Math.max(0, maxBytes - captured)
-      const retained = chunk.subarray(0, available)
-      captured += retained.length
-      if (isStdout && options.captureBuffer) stdoutBuffers.push(Buffer.from(retained))
-      addText((isStdout ? stdoutDecoder : stderrDecoder).write(retained), isStdout)
-      if (retained.length < chunk.length && !truncated) {
-        truncated = true
-        if (readOnly) { stoppedForLimit = true; stop() }
+      if (isStdout) {
+        // 业务 stdout 绝不做 \r 折叠或首尾截断，仅按 maxBytes 精确前缀截断；展示日志 stdoutLogWindow 单独折叠与首尾保留
+        const wasTruncated = truncated
+        const available = Math.max(0, maxBytes - stdoutCaptured)
+        const retained = chunk.subarray(0, available)
+        stdoutCaptured += retained.length
+        if (options.captureBuffer && retained.length) stdoutBuffers.push(Buffer.from(retained))
+        const text = retained.length ? stdoutDecoder.write(retained) : ''
+        if (text) {
+          stdout.push(text)
+          stdoutLogWindow?.push(text)
+        }
+        if (retained.length < chunk.length && !stdoutTruncated) {
+          stdoutTruncated = true
+          truncated = true
+          if (readOnly) { stoppedForLimit = true; stop() }
+        }
+        if (retained.length || !wasTruncated) schedulePublish()
+        return
       }
-      if (retained.length || !wasTruncated) publish()
+      // stderr：先喂原始流给 progressTracker 保证单调延期，再写入 \r 折叠 + 首尾保留缓冲
+      const decoded = stderrDecoder.write(chunk)
+      let progressUpdated = false
+      if (decoded && progressTracker) {
+        const advanced = progressTracker.feed(decoded)
+        if (advanced) {
+          handleProgress(advanced)
+          progressUpdated = true
+        }
+      }
+      const wasTruncated = truncated
+      if (decoded) {
+        stderrWindow.push(decoded)
+        stderrLogWindow?.push(decoded)
+        if (stderrWindow.truncated && !stderrTruncated) {
+          stderrTruncated = true
+          truncated = true
+          if (readOnly) { stoppedForLimit = true; stop() }
+        }
+      }
+      if (decoded || !wasTruncated || progressUpdated) schedulePublish()
     }
     const finish = async (code: number | null, signal: NodeJS.Signals | null = null) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
       if (closeGrace) clearTimeout(closeGrace)
+      clearPublishTimer()
       options.signal?.removeEventListener('abort', abort)
       const killed = termination ? await termination : false
-      if (!truncated) {
-        addText(stdoutDecoder.end(), true)
-        addText(stderrDecoder.end(), false)
+      if (!stdoutTruncated) {
+        const stdoutTail = stdoutDecoder.end()
+        if (stdoutTail) {
+          stdout.push(stdoutTail)
+          stdoutLogWindow?.push(stdoutTail)
+          publishDirty = true
+        }
       }
+      const stderrTail = stderrDecoder.end()
+      if (stderrTail) {
+        if (progressTracker) handleProgress(progressTracker.feed(stderrTail))
+        stderrWindow.push(stderrTail)
+        stderrLogWindow?.push(stderrTail)
+        publishDirty = true
+      }
+      if (progressTracker) handleProgress(progressTracker.flush())
+      stdoutLogWindow?.flush()
+      stderrWindow.flush()
+      stderrLogWindow?.flush()
+      if (stderrWindow.truncated && !stderrTruncated) {
+        stderrTruncated = true
+        truncated = true
+      }
+      const lastProgress = progressTracker?.last()
       const diagnostics: string[] = []
       if (spawnError) diagnostics.push(spawnError)
-      else if (timedOut) diagnostics.push(`Git command timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS} ms`)
+      else if (timedOut) {
+        if (policy && baseTimeoutMs !== undefined && stallTimeoutMs !== undefined && maxTimeoutMs !== undefined) {
+          const elapsedSec = Math.max(1, Math.round((Date.now() - attemptStarted) / 1000))
+          if (hitMaxTimeout && lastProgress) {
+            diagnostics.push(`Git 命令总耗时超过上限 ${Math.max(1, Math.round(maxTimeoutMs / 1000))} 秒后超时（最后进度：${lastProgress.raw}，Git command timed out）`)
+          } else if (lastProgress) {
+            const stageTag = lastProgress.percent !== undefined ? `${lastProgress.stageName}: ${lastProgress.percent}%` : lastProgress.stageName
+            diagnostics.push(`Git 命令在「${stageTag}」停滞超过 ${Math.max(1, Math.round(stallTimeoutMs / 1000))} 秒后超时（已耗时 ${elapsedSec} 秒，Git command timed out）`)
+          } else {
+            diagnostics.push(`Git 命令无进度响应，等待 ${elapsedSec} 秒后超时（Git command timed out after ${baseTimeoutMs} ms）`)
+          }
+        } else {
+          diagnostics.push(`Git command timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS} ms`)
+        }
+      }
       if (termination && !killed && (code === null || cancelled || timedOut)) {
         diagnostics.push('Unable to terminate the Git process tree; child processes may still be running')
       }
       if (diagnostics.length) {
-        const bytes = Buffer.from(`${stderr.length ? '\n' : ''}${diagnostics.join('\n')}`)
-        const retained = bytes.subarray(0, Math.max(0, maxBytes - captured))
-        addText(new StringDecoder('utf8').write(retained), false)
+        stderrLogWindow?.appendLine(diagnostics.join('\n'))
       }
-      const stderrText = scrubSecrets(stderr.join(''), options.redactSecrets)
+      const baseStderr = stderrWindow.snapshot()
+      const composeStderr = () => {
+        if (!diagnostics.length) return baseStderr
+        const sep = baseStderr && !baseStderr.endsWith('\n') ? '\n' : ''
+        return `${baseStderr}${sep}${diagnostics.join('\n')}`
+      }
+      const initialStderrText = scrubSecrets(composeStderr(), options.redactSecrets)
       const stdoutText = scrubSecrets(stdout.join(''), options.redactSecrets)
-      if (canRetry && !cancelled && !timedOut && !spawnError && !truncated && !stdout.length
-        && code !== null && code !== 0 && LOCK_CONFLICT.test(stderrText.trim())) {
+      const isLockConflict = !cancelled && !timedOut && !spawnError && !truncated
+        && code !== null && code !== 0 && LOCK_CONFLICT.test(initialStderrText.trim())
+      const allowLockRetry = !stdoutText.trim() || options.retryOnLockWithStdout === true
+      let staleLockDetected = false
+      if (isLockConflict && options.readOnly === false && !options.temporaryIndex) {
+        if (attempt >= STALE_LOCK_EARLY_STOP_MIN_RETRIES || !canRetry) {
+          const staleAgeMs = await detectStaleIndexLockAgeMs(cwd, options.repoDir)
+          if (staleAgeMs !== undefined) {
+            staleLockDetected = true
+            const staleHint = `检测到陈旧锁文件 .git/index.lock（已残留约 ${Math.max(1, Math.round(staleAgeMs / 1000))} 秒），已提前停止退避重试；请确认无其他 Git 进程后在顶部横幅点击「清除死锁」。`
+            diagnostics.push(staleHint)
+            stderrLogWindow?.appendLine(staleHint)
+          }
+        }
+        if (!staleLockDetected && canRetry && allowLockRetry) {
+          // 撞锁重试前必须立即 flush 节流态日志（保持 code: null），防止丢掉中间 index.lock 信号
+          if (publishDirty) publishNow(null, false)
+          resolve(undefined)
+          return
+        }
+      } else if (isLockConflict && canRetry && allowLockRetry) {
+        if (publishDirty) publishNow(null, false)
         resolve(undefined)
         return
       }
+      const stderrText = staleLockDetected ? scrubSecrets(composeStderr(), options.redactSecrets) : initialStderrText
       const limitedAndKilled = stoppedForLimit && killed && (process.platform === 'win32' || signal === 'SIGKILL')
       const ok = !cancelled && !timedOut && !spawnError && (code === 0 || limitedAndKilled)
-      publish(code, ok)
+      const interruptedWrite = !readOnly && options.progressStage !== 'network' && !!termination && (timedOut || cancelled)
+      publishNow(code, ok)
       resolve({
         ok, code, stdout: stdoutText, stderr: stderrText, truncated, cancelled,
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(interruptedWrite ? { interruptedWrite: true } : {}),
+        ...(staleLockDetected ? { staleLockDetected: true } : {}),
+        ...(lastProgress ? { lastProgress } : {}),
         ...(options.captureBuffer ? { stdoutBuffer: Buffer.concat(stdoutBuffers) } : {}),
         ...(outputId ? { outputId } : {})
       })
     }
 
-    publish()
+    publishNow()
     if (options.signal?.aborted) {
       cancelled = true
       void finish(null)
       return
     }
-    if (Date.now() >= deadline) {
+    if (Date.now() >= currentDeadline) {
       timedOut = true
       void finish(null)
       return
@@ -333,10 +543,7 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
       child.once('close', (code, signal) => { void finish(code, signal) })
       options.signal?.addEventListener('abort', abort, { once: true })
       if (options.signal?.aborted) abort()
-      if (Number.isFinite(deadline)) {
-        timer = setTimeout(() => { timedOut = true; stop() }, Math.max(0, deadline - Date.now()))
-        timer.unref()
-      }
+      scheduleTimer()
     } catch (error) {
       spawnError = error instanceof Error ? error.message : String(error)
       void finish(null)

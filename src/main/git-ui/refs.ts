@@ -7,22 +7,46 @@ import { sharedPathKey } from '../../shared/path-key'
 import type { GitBranchOpData, GitBranchOpInput, GitConflictKind, GitIgnoreData, GitIgnoreInput, GitRefsData, GitRevealFileData, GitRevealFileInput, GitStashOpData, GitStashOpInput, GitTagOpData, GitTagOpInput, GitUiErrorCode, GitUiResult } from '../../shared/git-ui'
 import { validateFiles, type WriteContext } from './commit'
 import type { RepoContext } from './guard'
+import { GIT_PROGRESS_POLICIES } from './progress'
 
 type Git = RepoContext['git']
 type Result = Awaited<ReturnType<Git>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
 const BLOCKED_OPEN_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.scr', '.hta', '.lnk', '.reg', '.pif', '.msc', '.cpl', '.jar', '.app', '.sh', '.command'])
 class RefError extends Error {
-  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string) { super(message) }
+  constructor(
+    message: string,
+    readonly code: GitUiErrorCode = 'git-failed',
+    readonly outputId?: string,
+    readonly interruptedWrite?: boolean,
+    readonly staleLockDetected?: boolean
+  ) { super(message) }
 }
 function fail(error: unknown): Failure {
   const issue = error instanceof RefError ? error : new RefError(error instanceof Error ? error.message : String(error))
-  return { ok: false, code: issue.code, error: sanitizeGitOutput(issue.message).slice(0, 2000), ...(issue.outputId ? { outputId: issue.outputId } : {}), ...(issue.code === 'cancelled' ? { cancelled: true } : {}) }
+  return {
+    ok: false,
+    code: issue.code,
+    error: sanitizeGitOutput(issue.message).slice(0, 2000),
+    ...(issue.outputId ? { outputId: issue.outputId } : {}),
+    ...(issue.code === 'cancelled' ? { cancelled: true } : {}),
+    ...(issue.interruptedWrite ? { interruptedWrite: true } : {}),
+    ...(issue.staleLockDetected ? { staleLockDetected: true } : {})
+  }
 }
 function check(result: Result, action: string): void {
-  const extra = result as Result & { cancelled?: boolean; outputId?: string }
-  if (extra.cancelled) throw new RefError(`${action}已取消`, 'cancelled', extra.outputId)
-  if (!result.ok || result.truncated) throw new RefError(`${action}失败：${result.truncated ? '输出超出限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`, 'git-failed', extra.outputId)
+  const extra = result as Result & { cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean; outputId?: string }
+  if (extra.cancelled) throw new RefError(`${action}已取消`, 'cancelled', extra.outputId, extra.interruptedWrite, extra.staleLockDetected)
+  if (!result.ok || result.truncated) {
+    const timedOut = extra.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
+    throw new RefError(
+      `${action}失败：${result.truncated ? '输出超出限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`,
+      timedOut ? 'timeout' : 'git-failed',
+      extra.outputId,
+      extra.interruptedWrite,
+      extra.staleLockDetected
+    )
+  }
 }
 function safeName(name: string): void {
   if (typeof name !== 'string' || !name || name.startsWith('-') || /[\x00-\x20\x7f~^:?*[\\]/.test(name) || name.includes('..') || name.includes('@{')) throw new RefError('无效的引用名称', 'bad-request')
@@ -52,10 +76,11 @@ async function commitRef(git: Git, ref: string): Promise<string> {
 async function conflict(git: Git, result: Result, kind?: GitConflictKind): Promise<Failure> {
   const files = await git(['diff', '--name-only', '--diff-filter=U', '-z'])
   const conflictFiles = files.ok && !files.truncated ? files.stdout.split('\0').filter(Boolean) : []
-  const extra = result as Result & { outputId?: string; cancelled?: boolean }
-  if (extra.cancelled) return fail(new RefError('操作已取消', 'cancelled', extra.outputId))
+  const extra = result as Result & { outputId?: string; cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean }
+  if (extra.cancelled) return fail(new RefError('操作已取消', 'cancelled', extra.outputId, extra.interruptedWrite, extra.staleLockDetected))
   if (conflictFiles.length) return { ok: false, code: 'conflict', error: sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || '操作产生冲突').slice(0, 2000), conflictFiles, ...(kind ? { conflictKind: kind } : {}), ...(extra.outputId ? { outputId: extra.outputId } : {}) }
-  return fail(new RefError(result.stderr.trim() || result.stdout.trim() || 'Git 命令失败', 'git-failed', extra.outputId))
+  const timedOut = extra.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
+  return fail(new RefError(result.stderr.trim() || result.stdout.trim() || 'Git 命令失败', timedOut ? 'timeout' : 'git-failed', extra.outputId, extra.interruptedWrite, extra.staleLockDetected))
 }
 
 function parseWorktreeBranches(raw: string, currentDir: string): Map<string, string> {
@@ -126,12 +151,12 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
     let args: string[]
     if (input.op === 'create') {
       const start = input.startPoint ? await commitRef(git, input.startPoint) : undefined
-      args = input.checkout ? ['switch', '-c', input.name, ...(start ? [start] : [])] : ['branch', '--', input.name, ...(start ? [start] : [])]
+      args = input.checkout ? ['switch', '--progress', '-c', input.name, ...(start ? [start] : [])] : ['branch', '--', input.name, ...(start ? [start] : [])]
     } else if (input.op === 'checkout') {
       if (input.createLocal) {
         await branchName(git, input.createLocal); await exactRef(git, `refs/remotes/${input.name}`)
-        args = ['switch', '--track', '-c', input.createLocal, `refs/remotes/${input.name}`]
-      } else { await exactRef(git, `refs/heads/${input.name}`); args = ['switch', '--', input.name] }
+        args = ['switch', '--progress', '--track', '-c', input.createLocal, `refs/remotes/${input.name}`]
+      } else { await exactRef(git, `refs/heads/${input.name}`); args = ['switch', '--progress', '--', input.name] }
     } else if (input.op === 'rename' || input.op === 'delete') {
       await exactRef(git, `refs/heads/${input.name}`)
       if (input.op === 'rename') { await branchName(git, input.newName); args = ['branch', '-m', '--', input.name, input.newName] }
@@ -151,10 +176,20 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
         if (input.noFf && input.ffOnly) throw new RefError('合并方式互斥', 'bad-request')
         const source = await commitRef(git, targetRef)
         if (source !== input.expectedSourceSha) throw new RefError('合并来源已变化，请刷新后重新选择', 'stale-ref')
-        args = ['-c', `branch.${current.stdout.trim()}.mergeOptions=`, 'merge', '--no-edit', '--commit', input.ffOnly ? '--ff-only' : input.noFf ? '--no-ff' : '--ff', '--', source]
+        args = ['-c', `branch.${current.stdout.trim()}.mergeOptions=`, 'merge', '--progress', '--no-edit', '--commit', input.ffOnly ? '--ff-only' : input.noFf ? '--no-ff' : '--ff', '--', source]
       } else args = ['rebase', '--', targetRef]
     }
-    const result = await git(args, { readOnly: false, ...(input.op === 'merge' || input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}) })
+    const isWorktreeWrite = input.op === 'checkout' || (input.op === 'create' && !!input.checkout) || input.op === 'merge' || input.op === 'rebase'
+    const result = await git(args, {
+      readOnly: false,
+      ...(input.op === 'merge' || input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}),
+      ...(isWorktreeWrite ? {
+        progressPolicy: GIT_PROGRESS_POLICIES.worktreeWrite,
+        progressPhase: input.op === 'merge' ? 'merge' : input.op === 'rebase' ? 'rebase' : 'checkout',
+        progressStage: 'writing',
+        cancellable: false
+      } : {})
+    })
     if (!result.ok && (input.op === 'merge' || input.op === 'rebase')) return conflict(git, result, input.op)
     if (!result.ok && !result.cancelled && !result.truncated) {
       const raw = `${result.stderr}\n${result.stdout}`
@@ -216,12 +251,19 @@ async function stashSelected(git: WriteContext['git'], args: string[], requested
   const other = await git(['diff', '--cached', '--quiet', '--', ...files.map(file => `:(top,literal,exclude)${file}`)])
   if (other.code !== 1) check(other, '检查其他暂存文件')
   const push = [...args, '--', ...paths]
-  if (other.ok && !changes.some(line => line.startsWith('D '))) return git(push, { readOnly: false })
+  const stashWriteOpts = {
+    readOnly: false as const,
+    progressPolicy: GIT_PROGRESS_POLICIES.worktreeWrite,
+    progressPhase: 'other' as const,
+    progressStage: 'writing' as const,
+    cancellable: false
+  }
+  if (other.ok && !changes.some(line => line.startsWith('D '))) return git(push, stashWriteOpts)
 
   const gitDir = await git(['rev-parse', '--absolute-git-dir'])
   check(gitDir, '获取 Git 目录')
   const temporaryIndex = path.join(gitDir.stdout.trimEnd(), `agentdeck-stash-${randomUUID()}`)
-  const isolated = { readOnly: false, temporaryIndex }
+  const isolated = { ...stashWriteOpts, temporaryIndex }
   try {
     check(await git(['read-tree', 'HEAD'], isolated), '准备贮藏索引')
     const entries = await git(['ls-files', '--stage', '-z', '--', ...paths])
@@ -269,9 +311,18 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
       if (actualSha.toLowerCase() !== input.expectedSha.toLowerCase()) throw new RefError('stash 已变化，请刷新后重试', 'stale-ref')
     }
     const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : input.op === 'drop' ? ['stash', 'drop', input.ref] : ['stash', 'apply', actualSha]
+    const isWorktreeWrite = input.op === 'save' || input.op === 'apply' || input.op === 'pop'
     const result = input.op === 'save' && input.files?.length
       ? await stashSelected(git, args, input.files, !!input.includeUntracked)
-      : await git(args, { readOnly: false })
+      : await git(args, {
+        readOnly: false,
+        ...(isWorktreeWrite ? {
+          progressPolicy: GIT_PROGRESS_POLICIES.worktreeWrite,
+          progressPhase: 'other',
+          progressStage: 'writing',
+          cancellable: false
+        } : {})
+      })
     if (!result.ok && (input.op === 'apply' || input.op === 'pop')) return await conflict(git, result)
     check(result, 'stash 操作')
     if (input.op === 'pop') {

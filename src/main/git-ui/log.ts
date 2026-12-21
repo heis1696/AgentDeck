@@ -7,9 +7,10 @@ import type {
 } from '../../shared/git-ui'
 import type { RepoContext } from './guard'
 import { validateFiles, type WriteContext } from './commit'
+import { GIT_PROGRESS_POLICIES } from './progress'
 import { safePath } from './refs'
 
-type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; outputId?: string; stdoutBuffer?: Buffer }
+type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean; outputId?: string; stdoutBuffer?: Buffer }
 type GitRunner = Pick<RepoContext, 'git'>
 const MAX_OUTPUT = 64 * 1024 * 1024
 const BLAME_MAX_BYTES = 4 * 1024 * 1024
@@ -20,17 +21,40 @@ const BLAME_HARD_MAX_LINES = 5000
 const FORMAT = '%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s'
 
 class LogError extends Error {
-  constructor(readonly code: GitUiErrorCode, message: string, readonly outputId?: string) { super(message) }
+  constructor(
+    readonly code: GitUiErrorCode,
+    message: string,
+    readonly outputId?: string,
+    readonly interruptedWrite?: boolean,
+    readonly staleLockDetected?: boolean
+  ) { super(message) }
 }
 
 function fail(error: unknown): GitUiResult<never> {
   const code = error instanceof LogError ? error.code : 'git-failed'
-  return { ok: false, code, error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000), ...(error instanceof LogError && error.outputId ? { outputId: error.outputId } : {}), ...(code === 'cancelled' ? { cancelled: true } : {}) }
+  return {
+    ok: false,
+    code,
+    error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000),
+    ...(error instanceof LogError && error.outputId ? { outputId: error.outputId } : {}),
+    ...(code === 'cancelled' ? { cancelled: true } : {}),
+    ...(error instanceof LogError && error.interruptedWrite ? { interruptedWrite: true } : {}),
+    ...(error instanceof LogError && error.staleLockDetected ? { staleLockDetected: true } : {})
+  }
 }
 
 function checked(result: GitResult, action: string): string {
-  if (result.cancelled) throw new LogError('cancelled', `${action}已取消`, result.outputId)
-  if (!result.ok || result.truncated) throw new LogError('git-failed', `${action}失败：${result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`, result.outputId)
+  if (result.cancelled) throw new LogError('cancelled', `${action}已取消`, result.outputId, result.interruptedWrite, result.staleLockDetected)
+  if (!result.ok || result.truncated) {
+    const timedOut = result.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
+    throw new LogError(
+      timedOut ? 'timeout' : 'git-failed',
+      `${action}失败：${result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`,
+      result.outputId,
+      result.interruptedWrite,
+      result.staleLockDetected
+    )
+  }
   return result.stdout
 }
 
@@ -436,7 +460,7 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
     const sha = await resolveCommit(write, input.commitSha)
     if (input.expectedHeadSha !== undefined && (await headSha(write)) !== input.expectedHeadSha.toLowerCase()) throw new LogError('stale-ref', 'HEAD 已变化，请刷新后重试')
     let args: string[]
-    if (input.op === 'checkout') args = ['checkout', '--detach', sha]
+    if (input.op === 'checkout') args = ['checkout', '--progress', '--detach', sha]
     else if (input.op === 'checkout-file') {
       let file: string
       try { [file] = validateFiles([input.file]) } catch (error) { throw new LogError('bad-request', error instanceof Error ? error.message : String(error)) }
@@ -460,7 +484,17 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
       if (parentCount <= 1 && input.mainline !== undefined) throw new LogError('bad-request', '非合并提交不能指定主线父提交编号')
       args = [input.op, ...(input.op === 'revert' ? ['--no-edit'] : []), ...(input.mainline !== undefined ? ['-m', String(input.mainline)] : []), sha]
     }
-    const result = await write.git(args, { readOnly: false, env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } })
+    const isLargeWrite = input.op === 'checkout' || input.op === 'reset' || input.op === 'cherry-pick' || input.op === 'revert'
+    const result = await write.git(args, {
+      readOnly: false,
+      env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' },
+      ...(isLargeWrite ? {
+        progressPolicy: GIT_PROGRESS_POLICIES.worktreeWrite,
+        progressPhase: input.op === 'checkout' ? 'checkout' : 'other',
+        progressStage: 'writing',
+        cancellable: false
+      } : {})
+    })
     if (!result.ok && !result.cancelled && (input.op === 'cherry-pick' || input.op === 'revert')) {
       const kind = await write.conflictKind()
       const filesResult = await write.git(['diff', '--name-only', '--diff-filter=U', '-z'], { maxBytes: MAX_OUTPUT })

@@ -148,7 +148,7 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 37)
+  assert.equal(invokes.length, 38)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'invalid' }), 'bad-request')
@@ -183,7 +183,8 @@ try {
     ['fetch-all', { dirs: ['relative/path'] }],
     ['fetch-all', { dirs: [dir], concurrency: 0 }],
     ['fetch-all', { dirs: [dir], concurrency: 99 }],
-    ['ignore-file', { dir, patterns: ['foo\n!bar'] }], ['reveal-file', { dir, file: '.git/config' }]
+    ['ignore-file', { dir, patterns: ['foo\n!bar'] }], ['reveal-file', { dir, file: '.git/config' }],
+    ['clear-stale-lock', { dir: 'relative/path' }], ['clear-stale-lock', { dir, extra: true }]
   ]) code(await handlers.get('git-ui:' + channel)({}, input), 'bad-request')
   const review = { taskId: 'task', expectedSourceSha: 'a'.repeat(40), expectedTargetSha: 'b'.repeat(40),
     expectedSourceBranch: 'topic', expectedTargetBranch: 'main', conflictAgentId: 'dev', strategy: 'keep-conflict-for-agent' }

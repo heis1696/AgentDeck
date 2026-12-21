@@ -39,6 +39,7 @@ import type {
   GitBlameRequest,
   GitBranchOpInput,
   GitChangedEvent,
+  GitClearStaleLockInput,
   GitCommitDetailRequest,
   GitCommitInput,
   GitCommitOpInput,
@@ -607,6 +608,7 @@ const api: AgentDeckApi = {
     credentialSave: (input: GitCredentialSaveInput) => invoke('git-ui:credential-save', input),
     credentialDelete: (input: GitCredentialDeleteInput) => invoke('git-ui:credential-delete', input),
     credentialSystemLogin: (input: GitCredentialSystemLoginInput) => invoke('git-ui:credential-system-login', input),
+    clearStaleLock: (input: GitClearStaleLockInput) => invoke('git-ui:clear-stale-lock', input),
     onOutput: (cb: (entry: GitOutputEntry) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
       ipcRenderer.on('git-ui:output', handler)

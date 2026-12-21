@@ -1,21 +1,442 @@
 import { classifyGitAuthFailure, defaultGitPatUsername, detectGitCredentialProvider, looksLikeGitPat, normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
-import type { GitConflictKind, GitCredentialProvider, GitDirOwnership, GitSyncData, GitSyncInput, GitSyncEphemeralCredential, GitUiResult } from '../../shared/git-ui'
+import type { GitConflictKind, GitCredentialProvider, GitDirOwnership, GitInterruptedPullDiagnosis, GitProxyDiagnosis, GitSyncData, GitSyncInput, GitSyncEphemeralCredential, GitUiResult } from '../../shared/git-ui'
 import type { WriteContext } from './commit'
 import { createHash } from 'node:crypto'
+import { lstat, realpath } from 'node:fs/promises'
+import path from 'node:path'
 import { gitAuthHintMessage, isGcmBuiltinProvider } from './credentials'
 import type { CredentialSession, GitCredentialVault } from './credentials'
+import { GIT_PROGRESS_POLICIES } from './progress'
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
 
-function cancelled(outputId?: string): Failure {
-  return { ok: false, code: 'cancelled', error: '同步已取消', cancelled: true, ...(outputId ? { outputId } : {}) }
+export interface GitSyncHooks {
+  /** 前端操作编号（随进度事件透传到 GitOutputEntry.opId） */
+  opId?: string
+  /** 通知服务层当前同步阶段（network 可安全取消，writing 受写盘取消与退出宽限保护） */
+  onPhaseChange?: (phase: 'network' | 'writing') => void
+}
+
+function cancelled(outputId?: string, interruptedWrite?: boolean): Failure {
+  return {
+    ok: false,
+    code: 'cancelled',
+    error: interruptedWrite ? '同步在写入工作区期间被中断，请刷新检查锁文件与工作区状态' : '同步已取消',
+    cancelled: true,
+    ...(interruptedWrite ? { interruptedWrite: true } : {}),
+    ...(outputId ? { outputId } : {})
+  }
 }
 
 const OP_LABEL: Record<GitSyncInput['op'], string> = { fetch: '获取', pull: '拉取', push: '推送' }
+const SHA_RE = /^[a-f0-9]{40,64}$/i
+const UNTRACKED_OVERWRITE_RE = /untracked working tree files?(?:\s+'[^'\r\n]+')?\s+would be overwritten by (?:merge|checkout)/i
+const TRACKED_OVERWRITE_RE = /(?:your )?local changes to the following files would be overwritten by (?:merge|checkout)/i
+const GENERIC_OVERWRITE_RE = /would be overwritten by (?:merge|checkout)/i
+const NETWORK_PROXY_FAILURE_RE = /(?:failed to connect|could(?:n't| not) connect to server|connection (?:reset|refused|timed out|aborted|closed)|recv failure|empty reply from server|proxy connect aborted|couldn't resolve proxy|unable to access[^\r\n]*(?:502|503|504|timed? out|connect|proxy|reset|refused)|returned error:\s*(?:502|503|504)\b|\bhttp\s*(?:502|503|504)\b|schannel:\s*(?:failed to receive|next initializesecuritycontext|server closed abruptly)|openssl ssl_connect:\s*connection was reset)/i
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+/** 严格限制合法域名 / IPv4 / 方括号 IPv6 + 可选端口，杜绝任何 Shell 元字符进入诊断命令 */
+const SAFE_ORIGIN_RE = /^https?:\/\/(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:]+\])(?::\d{1,5})?$/i
+const EMPTY_BLOB_SHA1 = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+const EMPTY_BLOB_SHA256 = '473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813'
+const DIAGNOSIS_MAX_FILES = 2000
+let cachedSupportsMergeAutostash: boolean | undefined
+
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+  const m = IPV4_RE.exec(host)
+  if (!m) return undefined
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [number, number, number, number]
+  if (octets.some(o => !Number.isInteger(o) || o < 0 || o > 255)) return undefined
+  return octets
+}
+
+function isPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets
+  return a === 10
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || a === 127
+}
+
+/** 判定规范化 HTTP(S) Origin 是否指向内网私有段或本机回环（10/8, 172.16/12, 192.168/16, 127/8, localhost, ::1） */
+export function isPrivateOrLoopbackOrigin(origin: string): boolean {
+  const normalized = normalizeGitCredentialHost(origin)
+  if (!normalized || !SAFE_ORIGIN_RE.test(normalized)) return false
+  try {
+    const parsed = new URL(normalized)
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (!host) return false
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '0:0:0:0:0:0:0:1') return true
+    const ipv4 = parseIpv4Octets(host)
+    if (ipv4) return isPrivateIpv4(ipv4)
+    if (host.startsWith('::ffff:')) {
+      const mapped = host.slice('::ffff:'.length)
+      const mappedIpv4 = parseIpv4Octets(mapped)
+      if (mappedIpv4) return isPrivateIpv4(mappedIpv4)
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(mapped)
+      if (hexPair) {
+        const hi = Number.parseInt(hexPair[1], 16)
+        const lo = Number.parseInt(hexPair[2], 16)
+        return isPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff])
+      }
+    }
+    if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+/** 脱敏代理地址：严格剥离内嵌用户名与密码，仅保留协议与主机端口 */
+export function sanitizeProxyUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
+    const parsed = new URL(withScheme)
+    if (parsed.host) return `${parsed.protocol}//${parsed.host}`
+  } catch {}
+  return sanitizeGitOutput(trimmed).replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"'<>]+@/gi, '$1***@')
+}
+
+function ipv4ToUint32(octets: [number, number, number, number]): number {
+  return (((octets[0] << 24) >>> 0) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0
+}
+
+function matchesNoProxy(hostname: string, port: string, noProxyRaw?: string): boolean {
+  if (!noProxyRaw?.trim()) return false
+  const targetHost = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const targetIpv4 = parseIpv4Octets(targetHost)
+  for (const rawEntry of noProxyRaw.split(',')) {
+    const entry = rawEntry.trim().toLowerCase()
+    if (!entry) continue
+    if (entry === '*') return true
+    if (entry.includes('/') && targetIpv4) {
+      const [net, prefixStr] = entry.split('/')
+      const netOctets = parseIpv4Octets(net)
+      const prefix = Number.parseInt(prefixStr, 10)
+      if (netOctets && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+        if ((ipv4ToUint32(targetIpv4) & mask) === (ipv4ToUint32(netOctets) & mask)) return true
+      }
+      continue
+    }
+    let entryHost = entry
+    let entryPort = ''
+    if (entry.startsWith('[')) {
+      const closeIdx = entry.indexOf(']')
+      if (closeIdx > 0) {
+        entryHost = entry.slice(1, closeIdx)
+        if (entry[closeIdx + 1] === ':') entryPort = entry.slice(closeIdx + 2)
+      }
+    } else {
+      const colonIdx = entry.lastIndexOf(':')
+      if (colonIdx > 0 && entry.indexOf(':') === colonIdx) {
+        entryHost = entry.slice(0, colonIdx)
+        entryPort = entry.slice(colonIdx + 1)
+      }
+    }
+    if (entryPort && entryPort !== port) continue
+    const cleanHost = entryHost.replace(/^\.+/, '')
+    if (!cleanHost) continue
+    if (targetHost === cleanHost || targetHost.endsWith(`.${cleanHost}`)) return true
+  }
+  return false
+}
+
+function buildSafeUrlMatchTarget(remoteOrigin: string, remoteUrl?: string): string {
+  if (remoteUrl) {
+    try {
+      const parsed = new URL(remoteUrl)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        parsed.username = ''
+        parsed.password = ''
+        return parsed.toString()
+      }
+    } catch {}
+  }
+  return `${remoteOrigin}/`
+}
+
+/** 轻量只读诊断内网远端是否被全局 Git 代理或环境变量代理劫持（零网络请求、不写日志、不泄露凭据） */
+async function diagnoseIntranetProxy(
+  ctx: WriteContext,
+  remoteOrigin: string,
+  remoteUrl: string | undefined,
+  signal?: AbortSignal
+): Promise<GitProxyDiagnosis | undefined> {
+  if (signal?.aborted || !isPrivateOrLoopbackOrigin(remoteOrigin)) return undefined
+  const parsedOrigin = new URL(remoteOrigin)
+  const protocol = parsedOrigin.protocol
+  const effectivePort = parsedOrigin.port || (protocol === 'https:' ? '443' : '80')
+  const matchUrl = buildSafeUrlMatchTarget(remoteOrigin, remoteUrl)
+
+  const probeOpts = { signal, maxBytes: 4096, timeoutMs: 3000, output: undefined }
+  const httpProxy = await ctx.git(['config', '--get-urlmatch', 'http.proxy', matchUrl], probeOpts)
+  if (httpProxy.cancelled || signal?.aborted) return undefined
+  let hitProxy = ''
+  let proxySource: 'git-config' | 'env' | undefined
+  if (httpProxy.ok && !httpProxy.truncated) {
+    const val = httpProxy.stdout.trim()
+    // 显式置空 http.<remoteOrigin>.proxy ""（或 http.proxy ""）表示用户已配置直连跳过，绝不误报
+    if (!val) return undefined
+    hitProxy = val
+    proxySource = 'git-config'
+  } else if (httpProxy.code === 1 && protocol === 'https:') {
+    const httpsProxy = await ctx.git(['config', '--get-urlmatch', 'https.proxy', matchUrl], probeOpts)
+    if (httpsProxy.cancelled || signal?.aborted) return undefined
+    if (httpsProxy.ok && !httpsProxy.truncated) {
+      const val = httpsProxy.stdout.trim()
+      if (!val) return undefined
+      hitProxy = val
+      proxySource = 'git-config'
+    }
+  }
+
+  if (!hitProxy) {
+    const envProxy = protocol === 'https:'
+      ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy || '')
+      : (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || '')
+    if (envProxy.trim()) {
+      const noProxy = process.env.NO_PROXY || process.env.no_proxy
+      if (!matchesNoProxy(parsedOrigin.hostname, effectivePort, noProxy)) {
+        hitProxy = envProxy.trim()
+        proxySource = 'env'
+      }
+    }
+  }
+
+  if (!hitProxy || !proxySource || !SAFE_ORIGIN_RE.test(remoteOrigin)) return undefined
+  const proxyUrl = sanitizeProxyUrl(hitProxy)
+  if (!proxyUrl) return undefined
+  const bypassCommand = `git config --global http.${remoteOrigin}.proxy ""`
+  const summary = proxySource === 'git-config'
+    ? `检测到远端 ${remoteOrigin} 为内网/本机地址，但当前命中 Git 全局代理 ${proxyUrl}，可能导致连接超时或中断。建议为该地址配置跳过代理直连：`
+    : `检测到远端 ${remoteOrigin} 为内网/本机地址，但当前命中系统环境变量代理 ${proxyUrl}，可能导致连接超时或中断。建议在 Git 中为该地址配置跳过代理直连（或加入 NO_PROXY）：`
+  return {
+    remoteOrigin,
+    proxyUrl,
+    proxySource,
+    bypassCommand,
+    summary
+  }
+}
+
+async function maybeAttachProxyDiagnosis(
+  ctx: WriteContext,
+  failed: Failure,
+  remoteOrigin: string | undefined,
+  remoteUrl: string | undefined,
+  signal?: AbortSignal
+): Promise<Failure> {
+  if (!remoteOrigin || signal?.aborted || failed.code === 'cancelled' || failed.code === 'auth-required') return failed
+  if (failed.code !== 'timeout' && !NETWORK_PROXY_FAILURE_RE.test(failed.error)) return failed
+  const proxyDiagnosis = await diagnoseIntranetProxy(ctx, remoteOrigin, remoteUrl, signal).catch(() => undefined)
+  return proxyDiagnosis ? { ...failed, proxyDiagnosis } : failed
+}
+
+function unescapeGitQuotedPath(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw
+  const inner = raw.slice(1, -1)
+  const bytes: number[] = []
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1]
+      if (/[0-7]/.test(next) && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8))
+        i += 3
+        continue
+      }
+      const mapped = next === 'n' ? 0x0a : next === 'r' ? 0x0d : next === 't' ? 0x09 : next === 'b' ? 0x08 : next === 'f' ? 0x0c : next.charCodeAt(0)
+      bytes.push(mapped)
+      i++
+      continue
+    }
+    const chBytes = Buffer.from(inner[i], 'utf8')
+    for (const b of chBytes) bytes.push(b)
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+function sanitizeDiagnosisPath(raw: string): string | undefined {
+  const unquoted = unescapeGitQuotedPath(raw.trim()).replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!unquoted || unquoted.length > 4096 || /[\x00-\x1f\x7f]/.test(unquoted)) return undefined
+  if (path.posix.isAbsolute(unquoted) || path.win32.isAbsolute(unquoted)) return undefined
+  const parts = unquoted.split('/')
+  if (parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) return undefined
+  return unquoted
+}
+
+/** 从 Git `untracked working tree files would be overwritten by merge/checkout` 报错文本提取冲突未跟踪文件列表 */
+export function extractOverwrittenUntrackedFiles(text: string): string[] {
+  if (!text) return []
+  const files = new Set<string>()
+  const lines = text.split(/\r?\n/)
+  let collecting = false
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, '')
+    const single = /untracked working tree file '([^'\r\n]+)' would be overwritten by (?:merge|checkout)/i.exec(line)
+    if (single) {
+      const safe = sanitizeDiagnosisPath(single[1])
+      if (safe) files.add(safe)
+      continue
+    }
+    if (/untracked working tree files would be overwritten by (?:merge|checkout)/i.test(line)) {
+      collecting = true
+      continue
+    }
+    if (collecting) {
+      if (/^(?:\t| {2,})\S/.test(line)) {
+        const safe = sanitizeDiagnosisPath(line)
+        if (safe && files.size < DIAGNOSIS_MAX_FILES) files.add(safe)
+      } else {
+        collecting = false
+      }
+    }
+  }
+  return [...files]
+}
+
+async function diagnoseInterruptedPullOverwrite(
+  ctx: WriteContext,
+  upstreamSha: string,
+  rawErrorText: string,
+  signal?: AbortSignal
+): Promise<GitInterruptedPullDiagnosis | undefined> {
+  const conflictFiles = extractOverwrittenUntrackedFiles(rawErrorText)
+  if (!conflictFiles.length) return undefined
+
+  // 前置校验：仅当 HEAD 是 upstreamSha 的严格祖先（纯 fast-forward 未分叉）时输出中断残留诊断
+  const headRes = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { signal, maxBytes: 256 })
+  if (!headRes.ok || headRes.truncated || headRes.cancelled || signal?.aborted) return undefined
+  const headSha = headRes.stdout.trim()
+  if (!SHA_RE.test(headSha) || headSha.toLowerCase() === upstreamSha.toLowerCase()) return undefined
+  const ancestorRes = await ctx.git(['merge-base', '--is-ancestor', headSha, upstreamSha], { signal, maxBytes: 256 })
+  if (!ancestorRes.ok || ancestorRes.cancelled || signal?.aborted) return undefined
+
+  const rootRes = await ctx.git(['rev-parse', '--show-toplevel'], { signal, maxBytes: 4096 })
+  if (!rootRes.ok || rootRes.truncated || rootRes.cancelled || !rootRes.stdout.trim()) return undefined
+  const repoRoot = await realpath(rootRes.stdout.replace(/\r?\n$/, '')).catch(() => '')
+  if (!repoRoot) return undefined
+
+  // 1. 只读查询远端 tree 对应文件的 blob OID（分批避免 Windows 命令行长度限制）
+  const remoteOids = new Map<string, string>()
+  const LS_TREE_CHUNK = 150
+  for (let i = 0; i < conflictFiles.length; i += LS_TREE_CHUNK) {
+    if (signal?.aborted) return undefined
+    const batch = conflictFiles.slice(i, i + LS_TREE_CHUNK)
+    const treeRes = await ctx.git(
+      ['ls-tree', '-r', '-z', upstreamSha, '--', ...batch.map(f => `:(top,literal)${f}`)],
+      { signal, maxBytes: 8 * 1024 * 1024 }
+    )
+    if (!treeRes.ok || treeRes.truncated || treeRes.cancelled) continue
+    for (const record of treeRes.stdout.split('\0')) {
+      if (!record) continue
+      const match = /^(\d+) blob ([0-9a-f]+)\t([\s\S]+)$/i.exec(record)
+      if (match) remoteOids.set(match[3], match[2].toLowerCase())
+    }
+  }
+
+  // 2. 只读筛选工作区现存普通非符号链接文件，并批量调用 git hash-object --stdin-paths 计算本地 blob OID
+  const existingLocalFiles: string[] = []
+  for (const file of conflictFiles) {
+    const abs = path.join(repoRoot, ...file.split('/'))
+    try {
+      const stat = await lstat(abs)
+      if (!stat.isFile() || stat.isSymbolicLink()) continue
+      const canonical = await realpath(abs)
+      const rel = path.relative(repoRoot, canonical)
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue
+      existingLocalFiles.push(file)
+    } catch {}
+  }
+
+  const localOids = new Map<string, string>()
+  const HASH_CHUNK = 400
+  for (let i = 0; i < existingLocalFiles.length; i += HASH_CHUNK) {
+    if (signal?.aborted) return undefined
+    const batch = existingLocalFiles.slice(i, i + HASH_CHUNK)
+    const hashRes = await ctx.git(
+      ['hash-object', '--stdin-paths'],
+      { signal, input: `${batch.join('\n')}\n`, maxBytes: 4 * 1024 * 1024 }
+    )
+    if (!hashRes.ok || hashRes.truncated || hashRes.cancelled) continue
+    const hashes = hashRes.stdout.replace(/\r?\n$/, '').split(/\r?\n/)
+    if (hashes.length !== batch.length) continue
+    for (let j = 0; j < batch.length; j++) {
+      const oid = hashes[j].trim().toLowerCase()
+      if (SHA_RE.test(oid)) localOids.set(batch[j], oid)
+    }
+  }
+
+  let matchingRemoteCount = 0
+  let differentCount = 0
+  let emptyFileCount = 0
+  let unmatchedCount = 0
+  const differentFiles: string[] = []
+
+  for (const file of conflictFiles) {
+    const remoteOid = remoteOids.get(file)
+    const localOid = localOids.get(file)
+    if (!remoteOid || !localOid) {
+      unmatchedCount++
+      continue
+    }
+    if (localOid === remoteOid) {
+      matchingRemoteCount++
+    } else {
+      differentCount++
+      if (localOid === EMPTY_BLOB_SHA1 || localOid === EMPTY_BLOB_SHA256) emptyFileCount++
+      if (differentFiles.length < 20) differentFiles.push(file)
+    }
+  }
+
+  const total = conflictFiles.length
+  const nonEmptyDiffCount = differentCount - emptyFileCount
+  const safeToResetHint = matchingRemoteCount > 0 && nonEmptyDiffCount === 0 && unmatchedCount === 0
+  const emptyTag = emptyFileCount > 0 ? `（含 ${emptyFileCount} 个 0 字节空文件）` : ''
+  const unmatchedTag = unmatchedCount > 0 ? `，${unmatchedCount} 个未能比对` : ''
+  let summary: string
+  if (matchingRemoteCount > 0 && differentCount === 0 && unmatchedCount === 0) {
+    summary = `只读中断残留诊断：检测到 ${total} 个未跟踪冲突文件中 ${matchingRemoteCount} 个与远端完全一致（0 个本地差异），疑似上次拉取中断残留；确认无本地未保存改动后，可点击「贮藏全部（含未跟踪）」暂存或手动核对后对齐远端。`
+  } else if (matchingRemoteCount > 0) {
+    summary = `只读中断残留诊断：检测到 ${total} 个未跟踪冲突文件中 ${matchingRemoteCount} 个与远端一致（疑似上次拉取中断残留），${differentCount} 个存在本地差异${emptyTag}${unmatchedTag}；系统不会自动覆盖，请先备份差异文件或点击「贮藏全部（含未跟踪）」后再拉取。`
+  } else {
+    summary = `只读中断残留诊断：检测到 ${total} 个未跟踪冲突文件均与远端不一致${emptyTag}${unmatchedTag}，疑似本地新建文件；请点击「贮藏全部（含未跟踪）」暂存后再拉取。`
+  }
+
+  return {
+    totalConflictFiles: total,
+    matchingRemoteCount,
+    differentCount,
+    emptyFileCount,
+    unmatchedCount,
+    fastForwardEligible: true,
+    safeToResetHint,
+    summary,
+    ...(differentFiles.length ? { differentFiles } : {})
+  }
+}
+
+async function supportsMergeAutostash(ctx: WriteContext, signal?: AbortSignal): Promise<boolean> {
+  if (cachedSupportsMergeAutostash !== undefined) return cachedSupportsMergeAutostash
+  try {
+    const version = await ctx.git(['--version'], { signal, maxBytes: 1024 })
+    if (!version.ok || version.truncated) return false
+    const match = /git version (\d+)\.(\d+)/i.exec(version.stdout)
+    if (!match) return false
+    const major = Number.parseInt(match[1], 10)
+    const minor = Number.parseInt(match[2], 10)
+    cachedSupportsMergeAutostash = major > 2 || (major === 2 && minor >= 27)
+    return cachedSupportsMergeAutostash
+  } catch {
+    return false
+  }
+}
 
 function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: string): Failure {
-  if (result.cancelled || signal?.aborted) return cancelled(result.outputId)
+  if (result.cancelled || signal?.aborted) return cancelled(result.outputId, result.interruptedWrite)
   const text = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || 'Git 同步失败')
   const classified = classifyGitAuthFailure(text)
   if (classified.authRequired) {
@@ -32,13 +453,46 @@ function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: stri
       ...(result.outputId ? { outputId: result.outputId } : {})
     }
   }
-  if (/would be overwritten by merge/i.test(text)) {
-    return { ok: false, code: 'git-failed', error: `拉取失败：本地有未提交改动与远端改动冲突，请先提交或点击「贮藏」暂存后再拉取。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  if (UNTRACKED_OVERWRITE_RE.test(text)) {
+    return {
+      ok: false,
+      code: 'git-failed',
+      overwriteKind: 'untracked',
+      error: `拉取失败：工作区存在与远端同名的未跟踪新文件。若为你新建的文件，请点击「贮藏」并勾选「包含未跟踪文件 (-u)」后再拉取；若上次拉取曾中途中断，这些文件可能是上次写到一半的残留。\n${text}`,
+      ...(result.interruptedWrite ? { interruptedWrite: true } : {}),
+      ...(result.staleLockDetected ? { staleLockDetected: true } : {}),
+      ...(result.outputId ? { outputId: result.outputId } : {})
+    }
+  }
+  if (TRACKED_OVERWRITE_RE.test(text) || GENERIC_OVERWRITE_RE.test(text)) {
+    return {
+      ok: false,
+      code: 'git-failed',
+      overwriteKind: 'tracked',
+      error: `拉取失败：本地有未提交改动与远端改动冲突，请先提交或点击「贮藏」暂存后再拉取。\n${text}`,
+      ...(result.interruptedWrite ? { interruptedWrite: true } : {}),
+      ...(result.staleLockDetected ? { staleLockDetected: true } : {}),
+      ...(result.outputId ? { outputId: result.outputId } : {})
+    }
   }
   if (/not possible to fast-forward/i.test(text)) {
-    return { ok: false, code: 'git-failed', error: `本地和远端各有新提交，无法仅快进。可在同步选项中选择「手动合并」后重新拉取。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    return {
+      ok: false,
+      code: 'git-failed',
+      error: `本地和远端各有新提交，无法仅快进。可在同步选项中选择「手动合并」后重新拉取。\n${text}`,
+      ...(result.staleLockDetected ? { staleLockDetected: true } : {}),
+      ...(result.outputId ? { outputId: result.outputId } : {})
+    }
   }
-  return { ok: false, code: /\btimed?\s*out\b|\btimeout\b/i.test(text) ? 'timeout' : 'git-failed', error: text, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  const timedOut = result.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(text)
+  return {
+    ok: false,
+    code: timedOut ? 'timeout' : 'git-failed',
+    error: text,
+    ...(result.interruptedWrite ? { interruptedWrite: true } : {}),
+    ...(result.staleLockDetected ? { staleLockDetected: true } : {}),
+    ...(result.outputId ? { outputId: result.outputId } : {})
+  }
 }
 
 /** 格式化为简洁单行中文摘要（完整多行输出始终保留在 GitOutput 命令日志） */
@@ -212,21 +666,162 @@ async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitC
   return { conflictKind, ...(files.ok && !files.truncated ? { conflictFiles: files.stdout.split('\0').filter(Boolean) } : {}) }
 }
 
+interface PullPlan {
+  branchName: string
+  remote: string
+  mergeRef?: string
+  fetchArgs?: string[]
+  /** 是否以 FETCH_HEAD 优先解析目标提交（如 pushToken 或无 remote.<r>.fetch 映射时） */
+  preferFetchHead: boolean
+  /** 仅本地仓库上游（branch.<name>.remote === '.'）时直接合并的目标引用 */
+  localTargetRef?: string
+}
+
+async function resolvePullPlan(ctx: WriteContext, signal?: AbortSignal): Promise<PullPlan | Failure> {
+  const branch = await ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal, maxBytes: 4096 })
+  if (branch.cancelled || signal?.aborted) return cancelled(branch.outputId)
+  if (!branch.ok || branch.truncated || !branch.stdout.trim()) {
+    return { ok: false, code: 'git-failed', error: '当前处于游离 HEAD 状态，无法执行拉取，请先切换到本地分支。' }
+  }
+  const branchName = branch.stdout.trim()
+  const [cfgRemote, cfgMerge, upstream] = await Promise.all([
+    ctx.git(['config', '--get', `branch.${branchName}.remote`], { signal, maxBytes: 4096 }),
+    ctx.git(['config', '--get', `branch.${branchName}.merge`], { signal, maxBytes: 4096 }),
+    ctx.git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], { signal, maxBytes: 4096 })
+  ])
+  for (const probe of [cfgRemote, cfgMerge]) {
+    if (probe.cancelled || signal?.aborted) return cancelled(probe.outputId)
+    if (probe.truncated || (!probe.ok && probe.code !== 1)) return commandFailure(probe, signal)
+  }
+  if (upstream.cancelled || signal?.aborted) return cancelled(upstream.outputId)
+
+  const remote = cfgRemote.stdout.trim()
+  const mergeRef = cfgMerge.stdout.trim()
+  const upstreamRef = upstream.ok && !upstream.truncated ? upstream.stdout.trim() : ''
+  if (!remote || (!mergeRef && !upstreamRef)) {
+    return { ok: false, code: 'git-failed', error: `当前分支「${branchName}」尚未配置远端上游分支，无法执行拉取。` }
+  }
+  if (remote === '.') {
+    return {
+      branchName,
+      remote,
+      ...(mergeRef ? { mergeRef } : {}),
+      preferFetchHead: false,
+      localTargetRef: mergeRef || upstreamRef
+    }
+  }
+  const refspecs = await ctx.git(['config', '--get-all', `remote.${remote}.fetch`], { signal, maxBytes: 16 * 1024 })
+  if (refspecs.cancelled || signal?.aborted) return cancelled(refspecs.outputId)
+  const hasRefspecs = refspecs.ok && !refspecs.truncated && Boolean(refspecs.stdout.trim())
+  const fetchArgs = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--progress', '--no-recurse-submodules', '--', remote]
+  if (!hasRefspecs && mergeRef) fetchArgs.push(mergeRef)
+  return {
+    branchName,
+    remote,
+    ...(mergeRef ? { mergeRef } : {}),
+    fetchArgs,
+    preferFetchHead: !hasRefspecs
+  }
+}
+
+async function verifyExpectedRevision(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal, outputId?: string): Promise<Failure | undefined> {
+  if (input.expectedHeadSha !== undefined) {
+    const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { signal, maxBytes: 256 })
+    if (head.cancelled || signal?.aborted) return cancelled(head.outputId ?? outputId)
+    if ((!head.ok && head.code !== 1) || head.stdout.trim().toLowerCase() !== input.expectedHeadSha.toLowerCase()) {
+      return { ok: false, code: 'stale-ref', error: '拉取获取期间 HEAD 已变化，已停止本地合并，请刷新后重试', ...(outputId ? { outputId } : {}) }
+    }
+  }
+  if (input.expectedBranch !== undefined) {
+    const branch = await ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal, maxBytes: 4096 })
+    if (branch.cancelled || signal?.aborted) return cancelled(branch.outputId ?? outputId)
+    if (branch.truncated || (!branch.ok && branch.code !== 1) || (branch.ok ? branch.stdout.trim() : '') !== input.expectedBranch) {
+      return { ok: false, code: 'stale-ref', error: '拉取获取期间当前分支已切换，已停止本地合并，请刷新后重试', ...(outputId ? { outputId } : {}) }
+    }
+  }
+  return undefined
+}
+
+async function resolveFetchedTargetSha(ctx: WriteContext, plan: PullPlan, signal?: AbortSignal, outputId?: string): Promise<{ sha: string } | Failure> {
+  const candidates = plan.localTargetRef
+    ? [`${plan.localTargetRef}^{commit}`]
+    : plan.preferFetchHead
+      ? ['FETCH_HEAD^{commit}', '@{upstream}^{commit}']
+      : ['@{upstream}^{commit}', 'FETCH_HEAD^{commit}']
+  let lastResult: GitResult | undefined
+  for (const ref of candidates) {
+    const resolved = await ctx.git(['rev-parse', '--verify', ref], { signal, maxBytes: 256 })
+    if (resolved.cancelled || signal?.aborted) return cancelled(resolved.outputId ?? outputId)
+    if (resolved.ok && !resolved.truncated) {
+      const sha = resolved.stdout.trim()
+      if (SHA_RE.test(sha)) return { sha }
+    }
+    lastResult = resolved
+  }
+  return {
+    ok: false,
+    code: 'git-failed',
+    error: sanitizeGitOutput(lastResult?.stderr.trim() || '无法解析远端上游提交（上游分支可能已被删除或尚未推送）'),
+    ...(outputId ? { outputId } : {})
+  }
+}
+
+async function finalizeCredentialAdoption(
+  input: GitSyncInput,
+  vault: GitCredentialVault | undefined,
+  remoteOrigin: string | undefined,
+  effectiveEphemeral: GitSyncEphemeralCredential | undefined,
+  interactive: boolean,
+  effectiveProvider: GitCredentialProvider | undefined,
+  signal?: AbortSignal
+): Promise<{ credentialSaved: boolean; systemCredentialAdopted: boolean }> {
+  let credentialSaved = false
+  let systemCredentialAdopted = false
+  // 仅本次认证真正成功后才把临时凭据加密写入密码库（失败绝不污染）
+  if (input.saveCredentialOnSuccess && effectiveEphemeral && vault && remoteOrigin) {
+    const saved = await vault.save({
+      host: remoteOrigin,
+      username: effectiveEphemeral.username,
+      secret: effectiveEphemeral.secret,
+      mode: effectiveEphemeral.mode,
+      ...(effectiveEphemeral.provider ? { provider: effectiveEphemeral.provider } : {})
+    })
+    if (saved.ok) credentialSaved = true
+  }
+  // 交互式系统登录成功后：静默探测用户名并将该 host 标记为系统托管（确保下次不再被旧密码库记录屏蔽）
+  if (interactive && vault && remoteOrigin) {
+    const username = await vault.probeSystemUsername(remoteOrigin, {
+      ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+      ...(signal ? { signal } : {})
+    }).catch(() => undefined)
+    const adopted = await vault.markSystemManaged(remoteOrigin, {
+      ...(username ? { username } : {}),
+      ...(effectiveProvider ? { provider: effectiveProvider } : {})
+    })
+    if (adopted.ok) systemCredentialAdopted = true
+  }
+  return { credentialSaved, systemCredentialAdopted }
+}
+
 export async function sync(
   ctx: WriteContext,
   input: GitSyncInput,
   signal?: AbortSignal,
   ownership: GitDirOwnership = 'writable-main',
-  vault?: GitCredentialVault
+  vault?: GitCredentialVault,
+  hooks?: GitSyncHooks
 ): Promise<GitUiResult<GitSyncData>> {
   let credSession: CredentialSession | undefined
   try {
     if (signal?.aborted) return cancelled()
     if (!input || !['fetch', 'pull', 'push'].includes(input.op)) return { ok: false, code: 'bad-request', error: '无效的同步操作' }
     if (input.pullMode && !['ff-only', 'merge', 'manual-merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
-    let args: string[]
+    const opId = hooks?.opId ?? input.opId
+    let args: string[] | undefined
     let push: Exclude<Awaited<ReturnType<typeof pushArgs>>, Failure> | undefined
+    let pullPlan: PullPlan | undefined
     let preferredRemote: string | undefined
+
     if (input.op === 'fetch') {
       args = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--no-write-fetch-head', '--no-recurse-submodules', '--progress']
       if (ownership !== 'writable-main') {
@@ -258,18 +853,35 @@ export async function sync(
         preferredRemote = remote
         args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
       }
-    } else if (input.op === 'pull' && input.pullMode === 'manual-merge') {
-      const staged = await ctx.git(['diff', '--cached', '--quiet', '--'], { signal })
-      if (staged.cancelled || signal?.aborted) return cancelled(staged.outputId)
-      if (staged.code === 1) return { ok: false, code: 'dirty-worktree', error: '请先提交或贮藏已暂存的改动，避免混入合并提交。' }
-      if (!staged.ok || staged.truncated) return commandFailure(staged, signal)
-      args = ['pull', '--progress', '--no-rebase', '--ff', '--no-squash', '--no-commit', '--no-autostash']
-    } else if (input.op === 'pull') args = input.pullMode === 'rebase'
-      ? ['pull', '--progress', '--rebase', '--autostash']
-      : input.pullMode === 'merge'
-        ? ['pull', '--progress', '--no-rebase', '--autostash']
-        : ['pull', '--progress', '--ff-only']
-    else {
+    } else if (input.op === 'pull') {
+      if (input.pullMode === 'manual-merge') {
+        const staged = await ctx.git(['diff', '--cached', '--quiet', '--'], { signal })
+        if (staged.cancelled || signal?.aborted) return cancelled(staged.outputId)
+        if (staged.code === 1) return { ok: false, code: 'dirty-worktree', error: '请先提交或贮藏已暂存的改动，避免混入合并提交。' }
+        if (!staged.ok || staged.truncated) return commandFailure(staged, signal)
+      }
+      if (input.pushToken) {
+        const confirmed = await pushArgs(ctx, signal)
+        if ('ok' in confirmed) return confirmed
+        if (!confirmed.canAutoPull || confirmed.pushToken !== input.pushToken) {
+          return { ok: false, code: 'stale-ref', error: '推送目标或上游已变化，已停止自动拉取，请重新确认' }
+        }
+        push = confirmed
+        preferredRemote = confirmed.remote
+        pullPlan = {
+          branchName: confirmed.branchName,
+          remote: confirmed.remote,
+          mergeRef: confirmed.target,
+          fetchArgs: ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--progress', '--no-recurse-submodules', '--', confirmed.remote, confirmed.target],
+          preferFetchHead: true
+        }
+      } else {
+        const resolved = await resolvePullPlan(ctx, signal)
+        if ('ok' in resolved) return resolved
+        pullPlan = resolved
+        if (resolved.remote !== '.') preferredRemote = resolved.remote
+      }
+    } else {
       const result = await pushArgs(ctx, signal)
       if ('ok' in result) return result
       if (input.previewPush) {
@@ -281,17 +893,14 @@ export async function sync(
       push = result
       preferredRemote = result.remote
     }
-    if (input.op === 'pull' && input.pushToken) {
-      const confirmed = await pushArgs(ctx, signal)
-      if ('ok' in confirmed) return confirmed
-      if (!confirmed.canAutoPull || confirmed.pushToken !== input.pushToken) {
-        return { ok: false, code: 'stale-ref', error: '推送目标或上游已变化，已停止自动拉取，请重新确认' }
-      }
-      args.push('--', confirmed.remote, confirmed.target)
-      push = confirmed
-    }
-    const target = push ? { origin: normalizeGitCredentialHost(push.url) } : await resolveRemoteTarget(ctx.git, { op: input.op, signal, preferredRemote })
+
+    const target = push
+      ? { origin: normalizeGitCredentialHost(push.url), url: push.url }
+      : pullPlan?.localTargetRef
+        ? undefined
+        : await resolveRemoteTarget(ctx.git, { op: input.op, signal, preferredRemote })
     const remoteOrigin = target?.origin ?? undefined
+    const remoteUrl = target?.url
     if (signal?.aborted) return cancelled()
     let effectiveEphemeral: GitSyncEphemeralCredential | undefined
     let effectiveProvider: GitCredentialProvider | undefined
@@ -343,62 +952,200 @@ export async function sync(
         return { ok: false, code: 'stale-ref', error: '推送地址或镜像设置已变化，请重新确认' }
       }
     }
-    const result = await ctx.git(args, {
-      readOnly: false,
-      signal,
+
+    const networkPolicy = interactive ? GIT_PROGRESS_POLICIES.networkInteractive : GIT_PROGRESS_POLICIES.network
+    const networkEnv: NodeJS.ProcessEnv = {
+      ...(credSession?.env ?? {}),
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: interactive ? 'always' : 'never',
+      ...(interactive ? { GCM_GUI_PROMPT: 'true' } : {}),
+      GIT_EDITOR: 'true',
+      GIT_SEQUENCE_EDITOR: 'true'
+    }
+    const authExecOpts = {
       ...(credSession?.internalArgs?.length
         ? { internalArgs: credSession.internalArgs }
         : internalArgs?.length ? { internalArgs } : {}),
-      redactSecrets: credSession?.redactSecrets,
-      env: {
-        ...(credSession?.env ?? {}),
+      redactSecrets: credSession?.redactSecrets
+    }
+
+    // ===== G1：拉取严格拆分为「阶段 1 网络 fetch（零工作区写入）」+「阶段 2 本地 merge/rebase（独立预算与写盘保护）」 =====
+    if (input.op === 'pull' && pullPlan) {
+      let fetchOutputId: string | undefined
+      if (pullPlan.fetchArgs) {
+        hooks?.onPhaseChange?.('network')
+        const fetched = await ctx.git(pullPlan.fetchArgs, {
+          readOnly: false,
+          signal,
+          ...authExecOpts,
+          env: networkEnv,
+          progressPolicy: networkPolicy,
+          ...(opId ? { opId } : {}),
+          progressPhase: 'fetch',
+          progressStage: 'network',
+          progressLabel: '正在获取远端提交…',
+          cancellable: true
+        })
+        fetchOutputId = fetched.outputId
+        if (!fetched.ok || fetched.cancelled) {
+          const failed = commandFailure(fetched, signal, remoteOrigin)
+          return await maybeAttachProxyDiagnosis(ctx, failed, remoteOrigin, remoteUrl, signal)
+        }
+      }
+      // 阶段 1 网络认证成功后立即落盘凭据/系统托管标记，不因阶段 2 合并冲突而丢失已验证的凭据
+      const { credentialSaved, systemCredentialAdopted } = await finalizeCredentialAdoption(
+        input, vault, remoteOrigin, effectiveEphemeral, interactive, effectiveProvider, signal
+      )
+      if (signal?.aborted) return cancelled(fetchOutputId)
+      // 阶段 1 → 阶段 2 过渡复核：防 fetch 耗时期间外部切分支/提交
+      const stale = await verifyExpectedRevision(ctx, input, signal, fetchOutputId)
+      if (stale) return stale
+
+      const targetResolved = await resolveFetchedTargetSha(ctx, pullPlan, signal, fetchOutputId)
+      if ('ok' in targetResolved) return targetResolved
+      const upstreamSha = targetResolved.sha
+
+      const currentHead = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { signal, maxBytes: 256 })
+      if (currentHead.cancelled || signal?.aborted) return cancelled(currentHead.outputId ?? fetchOutputId)
+      if (currentHead.ok && !currentHead.truncated && SHA_RE.test(currentHead.stdout.trim())) {
+        const upToDate = await ctx.git(['merge-base', '--is-ancestor', upstreamSha, 'HEAD'], { signal, maxBytes: 256 })
+        if (upToDate.cancelled || signal?.aborted) return cancelled(upToDate.outputId ?? fetchOutputId)
+        if (upToDate.ok) {
+          return {
+            ok: true,
+            data: {
+              op: 'pull',
+              summary: '拉取完成 · 已是最新，无需更新',
+              ...(credentialSaved ? { credentialSaved } : {}),
+              ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
+            },
+            ...(fetchOutputId ? { outputId: fetchOutputId } : {})
+          }
+        }
+      }
+
+      const mode = input.pullMode ?? 'ff-only'
+      const localEnv: NodeJS.ProcessEnv = {
         GIT_TERMINAL_PROMPT: '0',
-        GCM_INTERACTIVE: interactive ? 'always' : 'never',
-        ...(interactive ? { GCM_GUI_PROMPT: 'true' } : {}),
+        GCM_INTERACTIVE: 'never',
         GIT_EDITOR: 'true',
         GIT_SEQUENCE_EDITOR: 'true'
-      },
-      ...(interactive ? { timeoutMs: 300_000 } : {})
+      }
+      const writeExecOpts = {
+        readOnly: false,
+        signal,
+        env: localEnv,
+        progressPolicy: GIT_PROGRESS_POLICIES.worktreeWrite,
+        ...(opId ? { opId } : {}),
+        progressPhase: (mode === 'rebase' ? 'rebase' : 'merge') as 'rebase' | 'merge',
+        progressStage: 'writing' as const,
+        progressLabel: mode === 'rebase' ? '正在变基更新本地工作区…' : '正在更新本地工作区…',
+        cancellable: false
+      }
+
+      let applyResult: GitResult
+      let manualStashed = false
+      hooks?.onPhaseChange?.('writing')
+      try {
+        if (mode === 'ff-only') {
+          applyResult = await ctx.git(['merge', '--ff-only', '--progress', '--', upstreamSha], writeExecOpts)
+        } else if (mode === 'manual-merge') {
+          applyResult = await ctx.git(
+            ['-c', `branch.${pullPlan.branchName}.mergeOptions=`, 'merge', '--ff', '--no-squash', '--no-commit', '--no-autostash', '--progress', '--', upstreamSha],
+            writeExecOpts
+          )
+        } else if (mode === 'rebase') {
+          // 实测 Git 2.50: git rebase 不支持 --progress 选项，仅传 --autostash 并由 worktreeWrite 预算保护
+          applyResult = await ctx.git(['rebase', '--autostash', '--', upstreamSha], writeExecOpts)
+        } else {
+          // merge 模式：Git >= 2.27 原生支持 merge --autostash；旧版降级为手动 stash push → merge → stash pop
+          if (await supportsMergeAutostash(ctx, signal)) {
+            applyResult = await ctx.git(['merge', '--no-edit', '--autostash', '--progress', '--', upstreamSha], writeExecOpts)
+          } else {
+            const dirty = await ctx.git(['status', '--porcelain', '--untracked-files=no'], { signal, maxBytes: 1024 * 1024 })
+            if (dirty.cancelled || signal?.aborted) return cancelled(dirty.outputId ?? fetchOutputId)
+            if (dirty.ok && dirty.stdout.trim()) {
+              const stashed = await ctx.git(['stash', 'push', '-m', 'agentdeck-auto-pull-stash'], { ...writeExecOpts, progressLabel: '正在暂存本地改动…' })
+              if (!stashed.ok || stashed.cancelled) return commandFailure(stashed, signal, remoteOrigin)
+              manualStashed = !/no local changes to save/i.test(stashed.stdout)
+            }
+            applyResult = await ctx.git(['merge', '--no-edit', '--progress', '--', upstreamSha], writeExecOpts)
+            if (manualStashed && applyResult.ok && !applyResult.cancelled) {
+              const popped = await ctx.git(['stash', 'pop'], { ...writeExecOpts, progressLabel: '正在恢复暂存的本地改动…' })
+              if (!popped.ok || popped.cancelled) applyResult = popped
+            }
+          }
+        }
+      } finally {
+        hooks?.onPhaseChange?.('network')
+      }
+
+      if (applyResult.ok && !applyResult.cancelled) {
+        const mergePending = await ctx.conflictKind() === 'merge'
+        return {
+          ok: true,
+          data: {
+            op: 'pull',
+            summary: mergePending ? '合并结果已暂存，请检查提交说明和改动后点击「提交合并」。' : formatSyncSummary('pull', applyResult.stdout, applyResult.stderr),
+            ...(mergePending ? { mergePending: true } : {}),
+            ...(credentialSaved ? { credentialSaved } : {}),
+            ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
+          },
+          ...(applyResult.outputId ? { outputId: applyResult.outputId } : fetchOutputId ? { outputId: fetchOutputId } : {})
+        }
+      }
+      const failed = commandFailure(applyResult, signal, remoteOrigin)
+      if (failed.code === 'cancelled') {
+        try {
+          return { ...failed, ...await conflictDetails(ctx) }
+        } catch {
+          return failed
+        }
+      }
+      if (failed.overwriteKind === 'untracked' && !signal?.aborted) {
+        const rawErr = sanitizeGitOutput(applyResult.stderr || applyResult.stdout || '')
+        const diagnosis = await diagnoseInterruptedPullOverwrite(ctx, upstreamSha, rawErr, signal).catch(() => undefined)
+        if (diagnosis) {
+          const lines = failed.error.split('\n')
+          const enrichedError = lines.length > 1
+            ? `${lines[0]}\n${diagnosis.summary}\n${lines.slice(1).join('\n')}`
+            : `${failed.error}\n${diagnosis.summary}`
+          return { ...failed, error: enrichedError, interruptedPullDiagnosis: diagnosis }
+        }
+      }
+      const details = await conflictDetails(ctx)
+      return details.conflictKind ? { ...failed, code: 'conflict', ...details } : failed
+    }
+
+    // ===== fetch / push 路径（接入 G2 网络分档进度超时） =====
+    hooks?.onPhaseChange?.('network')
+    const result = await ctx.git(args!, {
+      readOnly: false,
+      signal,
+      ...authExecOpts,
+      env: networkEnv,
+      progressPolicy: networkPolicy,
+      ...(opId ? { opId } : {}),
+      progressPhase: input.op === 'push' ? 'push' : 'fetch',
+      progressStage: 'network',
+      progressLabel: input.op === 'push' ? '正在推送提交到远端…' : '正在获取远端更新…',
+      cancellable: true
     })
     if (result.ok && !result.cancelled) {
-      const mergePending = input.op === 'pull' && await ctx.conflictKind() === 'merge'
       let upstreamWarning = ''
       if (input.op === 'push' && push?.setUpstream) {
         const existing = await ctx.git(['config', '--get', `branch.${push.branchName}.merge`])
         const linked = existing.code === 1 && await ctx.git(['branch', `--set-upstream-to=refs/remotes/${push.destination}`, '--', push.branchName], { readOnly: false })
         if (!linked || !linked.ok) upstreamWarning = ' 推送成功，请手动核对上游跟踪设置。'
       }
-      let credentialSaved = false
-      let systemCredentialAdopted = false
-      // 仅本次认证真正成功后才把临时凭据加密写入密码库（失败绝不污染）
-      if (input.saveCredentialOnSuccess && effectiveEphemeral && vault && remoteOrigin) {
-        const saved = await vault.save({
-          host: remoteOrigin,
-          username: effectiveEphemeral.username,
-          secret: effectiveEphemeral.secret,
-          mode: effectiveEphemeral.mode,
-          ...(effectiveEphemeral.provider ? { provider: effectiveEphemeral.provider } : {})
-        })
-        if (saved.ok) credentialSaved = true
-      }
-      // 交互式系统登录成功后：静默探测用户名并将该 host 标记为系统托管（确保下次不再被旧密码库记录屏蔽）
-      if (interactive && vault && remoteOrigin) {
-        const username = await vault.probeSystemUsername(remoteOrigin, {
-          ...(effectiveProvider ? { provider: effectiveProvider } : {}),
-          ...(signal ? { signal } : {})
-        }).catch(() => undefined)
-        const adopted = await vault.markSystemManaged(remoteOrigin, {
-          ...(username ? { username } : {}),
-          ...(effectiveProvider ? { provider: effectiveProvider } : {})
-        })
-        if (adopted.ok) systemCredentialAdopted = true
-      }
+      const { credentialSaved, systemCredentialAdopted } = await finalizeCredentialAdoption(
+        input, vault, remoteOrigin, effectiveEphemeral, interactive, effectiveProvider, signal
+      )
       return {
         ok: true,
         data: {
           op: input.op,
-          summary: mergePending ? '合并结果已暂存，请检查提交说明和改动后点击「提交合并」。' : formatSyncSummary(input.op, result.stdout, result.stderr) + upstreamWarning,
-          ...(mergePending ? { mergePending: true } : {}),
+          summary: formatSyncSummary(input.op, result.stdout, result.stderr) + upstreamWarning,
           ...(credentialSaved ? { credentialSaved } : {}),
           ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
         },
@@ -414,8 +1161,9 @@ export async function sync(
       }
     }
     if (failed.code === 'auth-required') return failed
+    const diagnosed = await maybeAttachProxyDiagnosis(ctx, failed, remoteOrigin, remoteUrl, signal)
     const details = await conflictDetails(ctx)
-    return details.conflictKind ? { ...failed, code: 'conflict', ...details } : failed
+    return details.conflictKind ? { ...diagnosed, code: 'conflict', ...details } : diagnosed
   } catch (error) {
     if (signal?.aborted) return cancelled()
     return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }

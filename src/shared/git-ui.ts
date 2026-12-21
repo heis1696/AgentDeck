@@ -42,7 +42,73 @@ export type GitUiResult<T> =
     authProviderHint?: GitCredentialProvider
     cancelled?: boolean
     backupPath?: string
+    /** 写操作在执行期间被超时或取消强杀中断（可能遗留 .git/index.lock 或半写入文件） */
+    interruptedWrite?: boolean
+    /** 锁重试期间检测到陈旧 .git/index.lock 并提前结束退避 */
+    staleLockDetected?: boolean
+    /** 拉取/检出被未跟踪或已跟踪文件覆盖的细粒度分类 */
+    overwriteKind?: 'untracked' | 'tracked'
+    /** 拉取被未跟踪文件覆盖时的只读中断残留诊断摘要 */
+    interruptedPullDiagnosis?: GitInterruptedPullDiagnosis
+    /** 网络同步超时或连接失败时的内网代理冲突只读诊断 */
+    proxyDiagnosis?: GitProxyDiagnosis
   }
+
+export interface GitProxyDiagnosis {
+  /** 规范化后的内网/本机远端 Origin（如 http://192.168.10.20:9080） */
+  remoteOrigin: string
+  /** 脱敏后的命中代理地址（如 http://127.0.0.1:7892，绝不含账号密码） */
+  proxyUrl: string
+  /** 命中代理来源：git-config（http.proxy / https.proxy）或 env（HTTP_PROXY / HTTPS_PROXY） */
+  proxySource: 'git-config' | 'env'
+  /** 推荐的一键跳过代理命令 */
+  bypassCommand: string
+  /** 面向用户的中文诊断说明 */
+  summary: string
+}
+
+export interface GitIndexLockInfo {
+  path: string
+  size: number
+  ageMs: number
+  /** true = 锁文件已陈旧（>= 10s）且未检测到活跃占用句柄与本仓活跃 git 写进程；无法确认一律 false */
+  likelyStale: boolean
+}
+
+export interface GitClearStaleLockInput {
+  dir: string
+  expectedHeadSha?: string
+  expectedBranch?: string
+}
+
+export interface GitClearStaleLockData {
+  cleared: boolean
+  path: string
+  ageMs: number
+  size: number
+  summary: string
+}
+
+export interface GitInterruptedPullDiagnosis {
+  /** 报错列出的冲突未跟踪文件总数 */
+  totalConflictFiles: number
+  /** 与远端 @{upstream} tree 内容 SHA 完全一致的文件数（疑似上次拉取中断残留） */
+  matchingRemoteCount: number
+  /** 与远端内容不一致（含本地改动或 0 字节残缺文件）的文件数 */
+  differentCount: number
+  /** 其中 0 字节空文件数（常见于写盘强杀半成品） */
+  emptyFileCount: number
+  /** 无法在远端 tree 或本地定位比对的文件数 */
+  unmatchedCount: number
+  /** 是否满足纯 fast-forward 未分叉前置（HEAD 是 @{upstream} 严格祖先） */
+  fastForwardEligible: boolean
+  /** 是否确认 0 个非空本地差异且存在远端一致残留（仅作只读建议参考，绝不自动覆盖） */
+  safeToResetHint: boolean
+  /** 面向用户的一句话中文只读诊断摘要 */
+  summary: string
+  /** 存在本地差异的文件样本（最多 20 条） */
+  differentFiles?: string[]
+}
 
 /** 目录所有权三态（由主进程按 TaskStore 与 worktree 元数据实时判定） */
 export type GitDirOwnership = 'writable-main' | 'readonly-managed' | 'locked-by-task' | 'not-a-repo'
@@ -135,6 +201,8 @@ export interface GitWorkbenchStatus {
   behind: number
   conflictKind?: GitConflictKind
   conflictFiles: string[]
+  /** 检测到仓库存在 .git/index.lock 时的只读诊断信息 */
+  indexLock?: GitIndexLockInfo
   pendingMerge?: { headSha: string; message: string }
   staged: GitStatusEntry[]
   unstaged: GitStatusEntry[]
@@ -453,6 +521,20 @@ export interface GitDispatchAgentData {
   title: string
 }
 
+export type GitOpProgressPhase = 'fetch' | 'checkout' | 'merge' | 'rebase' | 'push' | 'other'
+
+export interface GitOpProgress {
+  phase: GitOpProgressPhase
+  /** 人类可读的阶段/百分比/速率摘要 */
+  label: string
+  /** 0..100，若该阶段无百分比则省略 */
+  percent?: number
+  /** 是否允许常规取消（false 表示处于本地写工作区/写 index 阶段） */
+  cancellable: boolean
+  /** 粗粒度阶段：network = 网络传输期，writing = 本地写盘期 */
+  stage?: 'network' | 'writing'
+}
+
 export interface GitOutputEntry {
   id: string
   repoDir: string
@@ -465,6 +547,10 @@ export interface GitOutputEntry {
   stderr: string
   cancelled?: boolean
   backupPath?: string
+  /** 关联的前端活跃操作编号（用于向后兼容旧 preload 透传实时阶段与进度） */
+  opId?: string
+  /** 当前运行阶段与进度（仅带进度监测或分阶段同步的命令产出） */
+  progress?: GitOpProgress
 }
 
 export interface GitChangedEvent {
@@ -1028,6 +1114,7 @@ export interface GitUiBridge {
   credentialSave?: (input: GitCredentialSaveInput) => Promise<GitUiResult<GitCredentialEntry>>
   credentialDelete?: (input: GitCredentialDeleteInput) => Promise<GitUiResult<{ deleted: boolean }>>
   credentialSystemLogin?: (input: GitCredentialSystemLoginInput) => Promise<GitUiResult<GitCredentialSystemLoginData>>
+  clearStaleLock?: (input: GitClearStaleLockInput) => Promise<GitUiResult<GitClearStaleLockData>>
   onOutput: (cb: (entry: GitOutputEntry) => void) => () => void
   onChanged: (cb: (event: GitChangedEvent) => void) => () => void
   onFetchAllProgress?: (cb: (event: GitFetchAllProgressEvent) => void) => () => void
@@ -1206,11 +1293,11 @@ function splitFields(line: string, count: number): string[] {
   return out
 }
 
-/** 对命令文本与输出中的 URL 内嵌凭据及 Authorization 头做脱敏 */
+/** 对命令文本与输出中的 URL 内嵌凭据（含 HTTP(S)/SOCKS 代理与含 @ 密码）及 Authorization 头做脱敏 */
 export function sanitizeGitOutput(text: string): string {
   if (!text) return ''
   return text
-    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1***@')
+    .replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)[^\s/?#"'<>]+@/gi, '$1***@')
     .replace(/(authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+)?)[^\r\n]*/gi, '$1***')
 }
 

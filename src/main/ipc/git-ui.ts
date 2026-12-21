@@ -3,7 +3,7 @@ import path from 'node:path'
 import { validDirectoryPath } from '../git-ui/guard'
 import { normalizeGitCredentialHost } from '../../shared/git-ui'
 import type {
-  GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput,
+  GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitOpInput,
   GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitCredentialSystemLoginInput,
   GitFetchAllInput, GitIgnoreInput,
   GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
@@ -466,4 +466,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.credentialSystemLogin
     ? service.credentialSystemLogin(input)
     : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 系统凭据交互登录服务不可用' }))
+  handle('git-ui:clear-stale-lock', value => object<GitClearStaleLockInput>(value, writeFields),
+    (service, input) => service.clearStaleLock
+      ? service.clearStaleLock(input)
+      : Promise.resolve({ ok: false, code: 'unsupported', error: '清理死锁服务不可用' }))
 }

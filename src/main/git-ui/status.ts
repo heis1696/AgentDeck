@@ -11,11 +11,13 @@ import type {
   ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
+import { detectStaleLock } from './guard'
 import { resolveRemoteOrigin } from './sync'
 
 export interface ReadContext {
   dir: string
   repoDir: string
+  gitDir?: string
   ownership: GitDirOwnership
   activeTasks: GitActiveTaskBadge[]
   managedTask?: GitWorkbenchStatus['managedTask']
@@ -165,10 +167,11 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const { parsed } = status.data
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
     const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
-    const [commitResult, remoteOrigin, pendingMerge] = await Promise.all([
+    const [commitResult, remoteOrigin, pendingMerge, indexLock] = await Promise.all([
       parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
       resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })), { currentBranch: parsed.branch }),
       readPendingMerge(ctx, parsed),
+      ctx.gitDir ? detectStaleLock(ctx.gitDir, ctx.repoDir).catch(() => undefined) : Promise.resolve(undefined),
       numstat && fillNumstat(ctx, parsed.unstaged, false),
       numstat && fillNumstat(ctx, parsed.staged, true)
     ])
@@ -192,6 +195,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
         ...(remoteOrigin ? { remoteOrigin } : {}),
         truncated: parsed.truncated || branchResult.truncated,
         ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
+        ...(indexLock ? { indexLock } : {}),
         ...(pendingMerge ? { pendingMerge } : {}),
         branches: parseBranches(branchResult.stdout, parsed, branchResult.truncated),
         ...(commitFields ? { lastCommit: { hash: commitFields[0], shortHash: commitFields[1], subject: commitFields[2], author: commitFields[3], when: commitFields[4] } } : {}),

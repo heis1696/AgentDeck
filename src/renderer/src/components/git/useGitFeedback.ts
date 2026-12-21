@@ -22,7 +22,7 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       if (started !== generation || (background && reads.get(operation) !== request)) return result
       if (result.ok) {
         setFailure(previous => !background || previous?.operation === operation ? undefined : previous)
-      } else if (result.code !== 'cancelled' && !result.cancelled) {
+      } else if ((result.code !== 'cancelled' && !result.cancelled) || result.interruptedWrite) {
         setFailure({ ...result, operation, sync })
       }
       return result
@@ -61,7 +61,8 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       blame: input => observe('逐行追溯', () => bridge.blame!(input), true),
       fetchAll: input => observe('批量检查更新', () => bridge.fetchAll!(input)),
       ignoreFile: input => observe('添加忽略规则', () => bridge.ignoreFile(input)),
-      revealFile: input => observe(input.open ? '打开文件' : '定位文件', () => bridge.revealFile(input))
+      revealFile: input => observe(input.open ? '打开文件' : '定位文件', () => bridge.revealFile(input)),
+      clearStaleLock: input => observe('清除死锁', () => bridge.clearStaleLock!(input))
     }
     for (const key of Object.keys(api) as (keyof GitUiBridge)[]) {
       if (typeof bridge[key] !== 'function') Reflect.deleteProperty(api, key)

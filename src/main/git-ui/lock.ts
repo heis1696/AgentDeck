@@ -30,6 +30,11 @@ async function repoLockKey(dir: string): Promise<string> {
   return sharedPathKey(await realpath(path.resolve(workdir, commonDir)))
 }
 
+export function hasActiveRepoWriteLock(commonDir: string): boolean {
+  if (!commonDir) return false
+  return repoWriteLocks.has(sharedPathKey(path.resolve(commonDir)))
+}
+
 export async function withRepoWriteLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
   const key = await repoLockKey(dir)
   const previous = repoWriteLocks.get(key)

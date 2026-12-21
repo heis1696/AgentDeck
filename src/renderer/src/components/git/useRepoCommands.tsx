@@ -4,15 +4,20 @@ import { ui } from '../../ui/interaction-center'
 import { expectedRevision, sameRevision, type GitActions } from './controls'
 import { GitInputDialog, type GitInputDialogProps, type GitInputValue } from './GitInputDialog'
 
-type Dialog = { kind: GitInputDialogProps['kind']; target?: string; revision: GitWorkbenchStatus }
+type Dialog = {
+  kind: GitInputDialogProps['kind']
+  target?: string
+  revision: GitWorkbenchStatus
+  forceIncludeUntracked?: boolean
+}
 
 export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: GitActions['api'], run: GitActions['run'],
   latestStatus: RefObject<GitWorkbenchStatus | undefined>, invalidateStash: () => number,
   showStash: (sequence: number, data?: GitStashOpData, error?: unknown) => void) {
   const [dialog, setDialog] = useState<Dialog>()
   const head = { dir: status?.dir || '', ...expectedRevision(status) }
-  function open(kind: Dialog['kind'], target?: string) {
-    if (status) setDialog({ kind, target, revision: status })
+  function open(kind: Dialog['kind'], target?: string, options?: { includeUntracked?: boolean }) {
+    if (status) setDialog({ kind, target, revision: status, forceIncludeUntracked: options?.includeUntracked })
   }
   const confirm: GitActions['confirm'] = (title, body, confirmText) => {
     const count = latestStatus.current?.activeTasks.length || 0
@@ -67,7 +72,8 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     createTag: (ref: string) => open('tag', ref),
     reset: (ref: string) => open('reset', ref),
     dialog: dialog && <GitInputDialog kind={dialog.kind} initial={dialog.kind === 'rename' || dialog.kind === 'reset' ? dialog.target : undefined}
-      defaultIncludeUntracked={dialog.kind === 'stash' && !dialog.revision.staged.length && !dialog.revision.unstaged.length && dialog.revision.untracked.length > 0}
+      defaultIncludeUntracked={dialog.kind === 'stash' && (dialog.forceIncludeUntracked === true || (!dialog.revision.staged.length && !dialog.revision.unstaged.length && dialog.revision.untracked.length > 0))}
+      untrackedCount={dialog.kind === 'stash' ? dialog.revision.untracked.length : 0}
       onClose={() => setDialog(undefined)} onSubmit={submit} />
   }
 }
