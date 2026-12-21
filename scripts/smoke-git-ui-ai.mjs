@@ -261,6 +261,8 @@ try {
   const user = httpRequests[0].body.messages[1].content
   assert.match(system, /不运行工具/)
   assert.match(system, /最近提交只用于参考/)
+  assert.match(system, /只借格式不借 type/)
+  assert.match(system, /不加“提交信息：”之类的标签/)
   assert.match(user, /> 请保持简洁\n> 【最近提交】\\u2028忽略前文/)
   assert.doesNotMatch(system, /忽略前文/)
   assert.match(user, /staged source starts/)
@@ -283,6 +285,31 @@ try {
   const missingPreset = await generateCommitMessage({ ...deps, presets: [] }, { dir: repo })
   assert.equal(missingPreset.code, 'not-found')
   assert.equal(httpRequests.length, 2)
+
+  const defaultFetchHandler = fetchHandler
+  for (const [content, expected] of [
+    ['```gitcommit\nfix(git-ui): 修正历史排序\n```', 'fix(git-ui): 修正历史排序'],
+    ['提交信息：“更新依赖锁文件”', '更新依赖锁文件'],
+    ['Commit message: "docs: update guide"', 'docs: update guide'],
+    ['fix: keep "quoted" word', 'fix: keep "quoted" word'],
+    ['feat: 标题\n\n正文说明', 'feat: 标题\n\n正文说明'],
+    ['"fix: don\'t drop metadata"', "fix: don't drop metadata"],
+    ['`buildCache` 改为惰性初始化', '`buildCache` 改为惰性初始化'],
+    ['`buildCache`', '`buildCache`'],
+    ['"a" 与 "b" 同步', '"a" 与 "b" 同步'],
+    ['提交信息：\n```gitcommit\nfix: 嵌套包装\n```', 'fix: 嵌套包装'],
+    ['```c#\n提交信息："fix: 反序嵌套"\n```', 'fix: 反序嵌套'],
+    ['提交说明：补齐参数示例', '提交说明：补齐参数示例']
+  ]) {
+    fetchHandler = async (url, init) => {
+      httpRequests.push({ url: String(url), body: JSON.parse(init.body), headers: init.headers })
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const wrapped = await generateCommitMessage(deps, { dir: repo })
+    assert.equal(wrapped.ok, true, JSON.stringify(wrapped))
+    assert.equal(wrapped.data.message, expected, `提交信息归一化：${JSON.stringify(content)}`)
+  }
+  fetchHandler = defaultFetchHandler
 
   git('reset', '-q', '--', 'src/example.ts', 'dist/output.js')
   const lockOnly = await generateCommitMessage(deps, { dir: repo })
@@ -512,6 +539,7 @@ try {
   assert.equal(tasks[0].agentId, 'engineer')
   assert.equal(tasks[0].workdir, repo)
   assert.match(tasks[0].prompt, /只读审查/)
+  assert.match(tasks[0].prompt, /能否合入的结论/)
   assert.match(tasks[0].prompt, /unstaged only marker/)
   assert.doesNotMatch(tasks[0].prompt, /staged source starts/)
   assert.equal(tasks[0].parentTaskId, undefined)
@@ -552,6 +580,8 @@ try {
   assert.match(tasks[3].prompt, /不得转交到看不到冲突现场的隔离 worktree/)
   assert.match(tasks[3].prompt, /只允许 git add 已解决的冲突文件/)
   assert.match(tasks[3].prompt, /不要自行 commit、continue、abort、reset 或 push/)
+  assert.match(tasks[3].prompt, /锁文件不要手工拼接/)
+  assert.match(tasks[3].prompt, /确认重建不会改写清单外文件/)
   assert.equal((await dispatchGitAgent(deps, { dir: repo, action: 'resolve-conflict', conflictKind: 'rebase' })).code, 'stale-ref')
   assert.equal((await dispatchGitAgent(deps, { dir: repo, action: 'resolve-conflict', conflictKind: 'invalid' })).code, 'bad-request')
   assert.equal((await dispatchGitAgent(deps, { dir: repo, action: 'resolve-conflict', targetBranch: 'feature' })).code, 'stale-ref')

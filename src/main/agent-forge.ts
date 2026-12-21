@@ -53,13 +53,47 @@ function cleanField(value: unknown, maxLen: number): string {
   return typeof value === 'string' ? value.replace(DISPATCH_TAG_RE, '').trim().slice(0, maxLen) : ''
 }
 
-/** 从首个 { 到末个 } 提取回复，保留 JSON 字符串内的代码围栏 */
+/** 容错修复：模型常把长 systemPrompt 里的换行/制表符原样写进 JSON 字符串，逐字符转义字符串内的裸控制字符 */
+function escapeRawControlCharsInJsonStrings(text: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  for (const ch of text) {
+    if (!inString) {
+      if (ch === '"') inString = true
+      out += ch
+    } else if (escaped) {
+      escaped = false
+      out += ch
+    } else if (ch === '\\') {
+      escaped = true
+      out += ch
+    } else if (ch === '"') {
+      inString = false
+      out += ch
+    } else if (ch === '\n') out += '\\n'
+    else if (ch === '\r') out += '\\r'
+    else if (ch === '\t') out += '\\t'
+    else out += ch
+  }
+  return out
+}
+
+/** 从首个 { 到末个 } 提取回复，保留 JSON 字符串内的代码围栏；严格解析失败时再试一次裸控制字符转义 */
 function extractJsonObject(response: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
   try {
     const start = response.indexOf('{')
     const end = response.lastIndexOf('}')
     if (start === -1 || end <= start) throw new Error('未找到 JSON 对象')
-    const parsed = JSON.parse(response.slice(start, end + 1))
+    const slice = response.slice(start, end + 1)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(slice)
+    } catch (strictError) {
+      const repaired = escapeRawControlCharsInJsonStrings(slice)
+      if (repaired === slice) throw strictError
+      parsed = JSON.parse(repaired)
+    }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('内容不是 JSON 对象')
     return { ok: true, value: parsed as Record<string, unknown> }
   } catch (err) {
@@ -141,6 +175,8 @@ export function parseEvaluateResponse(response: string): EvaluateResult {
     if (input) verdicts.push({ input, shouldMatch: item.shouldMatch, matched: item.matched })
   }
   if (verdicts.length < 3) return { ok: false, error: `评测判定过少（${verdicts.length}/5 条），无法给出可信结论` }
+  // 只有一侧样例时命中率不可信（如仅 3 条应接全对会得 100%）：应接与不应接都至少一条才计分
+  if (!verdicts.some((v) => v.shouldMatch) || !verdicts.some((v) => !v.shouldMatch)) return { ok: false, error: '评测判定缺少应接或不应接的对照样例，无法给出可信结论' }
   const hit = verdicts.filter((v) => v.matched === v.shouldMatch).length
   const suggestion = cleanField(raw.suggestion, 300)
   return { ok: true, outcome: { verdicts, passRate: hit / verdicts.length, ...(suggestion ? { suggestion } : {}) } }

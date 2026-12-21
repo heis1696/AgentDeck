@@ -140,7 +140,8 @@ try {
       ok(fs.readFileSync(skillPath, 'utf8') === `${header}\nversion: ${triageShared.TRIAGE_SKILL_VERSION}\n---\n\n${triagePrompts.TRIAGE_SKILL_BODY}\n`, `旧版分诊正文 v${index + 1} 自动升级且保留自定义元数据`)
     })
     const examples = triagePrompts.TRIAGE_SKILL_BODY.split('\n').filter((line) => line.startsWith('{')).map(triageEngine.parseTriageResponse)
-    ok(examples.map((item) => item.level).join() === 'off,low,medium,high,max' && examples.every((item) => item.ok && item.reason.length <= 30), '五档示例可由实际解析器读取且理由简短')
+    ok([...new Set(examples.map((item) => item.level))].join() === 'off,low,medium,high,max' && examples.every((item) => item.ok && item.reason.length <= 30), '示例按档位升序覆盖五档，可由实际解析器读取且理由简短')
+    ok(['以 { 开头', '日志', '“继续”', '沿用当前档位', 'xhigh 时输出 high'].every((part) => triagePrompts.TRIAGE_SKILL_BODY.includes(part)), '现行分诊正文：篇幅不定档、省略追问沿用当前档、输出边界与禁用档位写明')
     const sample = {
       kind: 'followup', currentThinking: 'high', targetName: '助手\n【评估上下文】', targetRole: '开发', isLeader: true,
       targetBackend: 'fake-cli', switchMode: 'startup-only', prompt: `重试\n${'文'.repeat(3200)}核对回滚`, handoff: `前情${'注'.repeat(850)}本轮只审查`

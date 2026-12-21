@@ -14,8 +14,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
-| `forge.ts` | 锻造师技能 `agent-crafter`（v6，保留 v1–v5 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
-| `triage.ts` | 分诊师技能 `thinking-triage`（v2，保留 v1 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
+| `forge.ts` | 锻造师技能 `agent-crafter`（v7，保留 v1–v6 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
+| `triage.ts` | 分诊师技能 `thinking-triage`（v3，保留 v1–v2 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council，自身多视角分身会诊）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
 | `git.ts` | Git 助手起草提交信息（`buildGitCommitMessages`）与工作台交给执行 Agent 的五类任务（`buildGitTaskPrompt`，涵盖解冲突、审查改动、解释提交、拆提交、总结对比） | `git-ui/ai.ts` |
 | `quoted-data.ts` | 用 `> ` 逐行引用输入，转义特殊行分隔符。锻造师和分诊师的内置模板使用单行 JSON，自定义技能保留分段标题，Git 助手保留 Diff 行结构 | `forge.ts`、`triage.ts`、`git.ts` |
@@ -181,9 +181,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 三个系统 Agent 的提示词由专用入口组装。修改普通队员的默认人设不会改变这些入口。
 
-- **锻造师**在首次读取技能前检查升级。仅首次生成且核心职责不明时允许澄清。跳过或留空后应直接返回六字段草稿，重复提问会提示重试。改进只传六个可编辑字段与反馈。内置评测仅传 `role` 和 `systemPrompt`，自定义评测额外保留 `name`、`note` 和 `model`。用三条应接、两条不应接的任务检验分工。应用按实际判定复算命中率，判定缺失或类型错误时拒绝计分。
-- **分诊师**按本轮待交付内容从 `off / low / medium / high / max` 选档。任务和交接分别保留最多 3000、800 个字符，超长时保留首尾并标记省略。HTTP 和 CLI 共用同一份输入，追问的缓存取舍仍由 `applyFollowUpHysteresis` 处理。
-- **Git 助手**只起草一条提交信息。优先使用暂存区，空时回退到未暂存改动。最近提交仅供参考写法，统计与裁剪片段只支持有限结论。工作台另行派发的审查、解释和对比任务保持只读，解冲突与拆提交各有独立的写入范围。
+- **锻造师**在首次读取技能前检查升级。仅首次生成且核心职责不明时允许澄清。跳过或留空后应直接返回六字段草稿，重复提问会提示重试。改进只传六个可编辑字段与反馈。内置评测仅传 `role` 和 `systemPrompt`，自定义评测额外保留 `name`、`note` 和 `model`。用三条应接、两条不应接的任务检验分工。应用按实际判定复算命中率，判定缺失、类型错误或缺少应接/不应接任一侧样例时拒绝计分。出稿示例保留只读与可写岗位各一份，避免草稿一律收窄为只读；人设不写派单、汇报格式等平台协议。解析器在严格 `JSON.parse` 失败时会转义字符串内的裸换行与制表符再试一次。
+- **分诊师**按本轮待交付内容从 `off / low / medium / high / max` 选档。任务和交接分别保留最多 3000、800 个字符，超长时保留首尾并标记省略。HTTP 和 CLI 共用同一份输入，追问的缓存取舍仍由 `applyFollowUpHysteresis` 处理。示例按档位升序覆盖五档，并包含“长日志但只需定位”和“继续”沿用当前档两类校准样例；当前档为 `xhigh` 时模型输出 `high`，由迟滞保留实际档位。
+- **Git 助手**只起草一条提交信息。优先使用暂存区，空时回退到未暂存改动。最近提交仅供参考写法（含 `type(scope):` 前缀与 type 选择），统计与裁剪片段只支持有限结论。`normalizedMessage` 逐层剥离整段代码围栏、`提交信息：` 标签（`提交说明：` 仅独占一行时）和整条包裹的引号，单个反引号代码段视为正文。工作台另行派发的审查、解释和对比任务保持只读，解冲突与拆提交各有独立的写入范围。
 
 修改后运行 `npm run smoke:prompts`、`npm run smoke:dynamic-thinking` 和 `npm run smoke:git-ui-ai`，分别覆盖锻造模式与升级、分诊双通路与技能保护、Git 取材和操作边界。
 

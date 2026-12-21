@@ -2,7 +2,7 @@
 export const FORGE_AGENT_ID = 'ag_forge'
 export const FORGE_SKILL_NAME = 'agent-crafter'
 /** 技能内容版本：内置正文升级时 +1（同时把旧正文追加进 prompts/forge.ts 的 FORGE_SKILL_BODIES_PREVIOUS）；共享目录里用户编辑过的旧版不强制覆盖 */
-export const FORGE_SKILL_VERSION = 6
+export const FORGE_SKILL_VERSION = 7
 
 /** Agent 头像持久化默认色与工作台主题色盘（供 Agent 配置落盘与 <input type="color"> 消费） */
 export const DEFAULT_AGENT_COLOR = '#4f8cff'

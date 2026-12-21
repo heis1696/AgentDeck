@@ -383,8 +383,34 @@ async function recentHistory(deps: GitAiDeps, dir: string, signal?: AbortSignal)
   throw new GitAiError('git-failed', `读取最近提交失败：${log.stderr || 'git log 失败'}`)
 }
 
+/** 模型常见的包装：行内标签只认几乎不会作为真标题的「提交信息/commit message」，「提交说明」仅在独占一行时视为标签 */
+const COMMIT_LABEL_INLINE = /^(?:提交信息|commit message)\s*[:：][ \t]*/i
+const COMMIT_LABEL_LINE = /^(?:提交信息|提交说明|commit message)\s*[:：][ \t]*\r?\n/i
+const COMMIT_FENCE = /^```[^\s`]*[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```$/
+/** 整条包裹的引号对；反引号不在内——单个 `code` 段常是合法正文 */
+const COMMIT_QUOTE_PAIRS: Readonly<Record<string, string>> = { '"': '"', "'": "'", '“': '”', '「': '」' }
+
+function unwrapQuotedMessage(text: string): string {
+  const close = COMMIT_QUOTE_PAIRS[text[0]]
+  if (!close || text.length < 3 || !text.endsWith(close)) return text
+  const inner = text.slice(1, -1)
+  // 内部再出现同类引号说明首尾引号属于正文（如 "a" 与 "b"），不剥；不同种类的内引号（如撇号）不影响
+  if (inner.includes(text[0]) || inner.includes(close)) return text
+  return inner.trim()
+}
+
+/** 逐层剥离外层包装（标签 / 任意语言标签的整段围栏 / 整条引号），顺序不限，最多三层 */
 function normalizedMessage(text: string): string {
-  return text.trim().replace(/^```(?:text|plaintext)?\s*\n([\s\S]*?)\n```\s*$/i, '$1').trim()
+  let message = text.trim()
+  for (let layer = 0; layer < 3; layer++) {
+    const before = message
+    message = message.replace(COMMIT_LABEL_LINE, '').replace(COMMIT_LABEL_INLINE, '').trim()
+    const fence = message.match(COMMIT_FENCE)
+    if (fence) message = fence[1].trim()
+    message = unwrapQuotedMessage(message)
+    if (message === before) break
+  }
+  return message
 }
 
 function abandon(action: () => void | Promise<unknown>): void {

@@ -6,7 +6,7 @@ import { isGitAgent } from './git-ui'
 export const TRIAGE_AGENT_ID = 'ag_triage'
 export const TRIAGE_SKILL_NAME = 'thinking-triage'
 /** 技能内容版本：内置正文升级时 +1（同时把旧正文逐字追加进 prompts/triage.ts 的 TRIAGE_SKILL_BODIES_PREVIOUS） */
-export const TRIAGE_SKILL_VERSION = 2
+export const TRIAGE_SKILL_VERSION = 3
 
 export function isTriageAgent(agent: { id: string }): boolean {
   return agent.id === TRIAGE_AGENT_ID
