@@ -274,7 +274,7 @@
   <header class="topbar">
     <div class="group">
       <select class="select lockable" data-tip-t="切换仓库" data-tip-d="选择要查看和管理的本地 Git 项目目录">
-        <option>nxii (0.1.0.0)</option><option>AgentDeck (main)</option>
+        <option>sample-repo (0.1.0.0)</option><option>AgentDeck (main)</option>
       </select>
       <button class="btn lockable" data-tip-t="添加本地仓库" data-tip-d="选择本机已有 Git 目录并常驻保存到列表">+ 添加仓库</button>
     </div>
@@ -435,8 +435,8 @@ error: unable to stat just-written file 'client/Assets/YMX/Material/ParticlTrail
     <div class="modal-head"><h2>🔑 远端仓库认证登录</h2><span class="lock-badge">系统 DPAPI 加密</span></div>
     <div class="modal-body">
       <div style="color:var(--text-dim);font-size:12px">执行「拉取」需要远端服务器身份凭据。输入后将立即自动继续本次拉取。</div>
-      <label class="field"><span>远端服务器</span><input value="http://192.168.70.253:9080" readonly /></label>
-      <label class="field"><span>用户名</span><input placeholder="例如：xbm 或邮箱" value="xbm" /></label>
+      <label class="field"><span>远端服务器</span><input value="http://git.example.invalid:9080" readonly /></label>
+      <label class="field"><span>用户名</span><input placeholder="例如：alice 或邮箱" value="alice" /></label>
       <label class="field"><span>密码 / 访问令牌 (Personal Access Token)</span><input type="password" value="••••••••••" /></label>
       <label class="group" style="font-size:12px;color:var(--text-dim)"><input type="checkbox" checked /> 记住到 AgentDeck 密码库（使用操作系统加密存储，下次免密）</label>
     </div>
@@ -455,7 +455,7 @@ error: unable to stat just-written file 'client/Assets/YMX/Material/ParticlTrail
     <div class="modal-body">
       <div style="color:var(--text-dim);font-size:12px">密码通过 Windows DPAPI / 系统钥匙串加密保存，绝不写入明文或命令日志。</div>
       <div class="vault-item">
-        <div style="flex:1;min-width:0"><div class="vault-host">http://192.168.70.253:9080</div><div class="vault-user">账号：xbm · 密码已加密保存</div></div>
+        <div style="flex:1;min-width:0"><div class="vault-host">http://git.example.invalid:9080</div><div class="vault-user">账号：alice · 密码已加密保存</div></div>
         <button class="btn btn-sm">更新</button><button class="btn btn-sm btn-danger">删除</button>
       </div>
       <div class="vault-item">
@@ -464,7 +464,7 @@ error: unable to stat just-written file 'client/Assets/YMX/Material/ParticlTrail
       </div>
       <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px">
         <strong style="font-size:12.5px">新增或更新凭据</strong>
-        <label class="field"><span>服务器地址（支持粘贴完整仓库 URL）</span><input placeholder="http://192.168.70.253:9080" /></label>
+        <label class="field"><span>服务器地址（支持粘贴完整仓库 URL）</span><input placeholder="http://git.example.invalid:9080" /></label>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           <label class="field"><span>用户名</span><input placeholder="用户名" /></label>
           <label class="field"><span>密码 / 令牌</span><input type="password" placeholder="密码或 PAT" /></label>

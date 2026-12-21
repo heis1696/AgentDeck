@@ -33,7 +33,7 @@
 
 ### 2.1 用户所见版本不等于当前工作区
 
-- 已安装程序为 `D:\Program files\AgentDeck\AgentDeck.exe`，生产数据目录为 `C:\Users\16961\AppData\Roaming\agentdeck`。
+- 已安装程序为 `D:\Program files\AgentDeck\AgentDeck.exe`，生产数据目录为 `%APPDATA%\agentdeck`。
 - 检查时 `hot-app/current.json` 指向 `0.23.0-hot.10`，该版本仍使用旧的会议通信循环。
 - 工作区已有会议上下文、质疑复核和最终确认的尝试性改动，但尚不能视为已发布或经用户确认的整体方案。
 - 仓库还存在其他未提交改动；后续实施必须先辨认归属，不整批回滚或覆盖。
@@ -376,7 +376,7 @@
 - 完整 `smoke:all` 已尝试但未完整通过：先发现 execution-services 的“预检已拒绝却仍期待启动并关闭”的旧夹具，与阶段 1 更严格预检不一致，已校正；worktree-sessions 的自然退出竞态现核验 taskkill 非零结果如实失败及句柄关闭，不把根进程关闭伪装成杀树成功。相关独立专项已通过，主进程屏障未放宽。
 - 最后一次完整链路停在 `scripts/smoke-event-log.mjs:437`：append/truncate 并发子进程退出码为 `[0,1]`，未满足 `[0,0]`。随后最新 `smoke:stage6`（含 event-log）独立重跑通过；未确认根因、未修改无关事件日志实现，留到阶段 4 单独复现和归因，不能标记全量已通过。阶段 1 的 sidecar 临时 rename `EPERM` 风险继续保留。
 - 千条长发言的公共上下文装配性能尚未专项验收；当前会全量读正文、反复序列化，需阶段 4 测主进程阻塞。旧历史版本 0 需先全量初始化，再用版本增量；旧缺失正文、旧共享办公室归属、迁移和回退兼容性仍需夹具及备份验证。
-- 早先未确认退出的失败真实夹具保留在临时目录 `C:\Users\16961\AppData\Local\Temp\agentdeck-meeting-real-SzsLhm`；不为清理证据而补写退出证明或松动屏障。本轮没有停止生产会议、提交、创建仓库分支、更新安装程序或新增主进程运行时依赖；并发既有改动全部保留。
+- 早先未确认退出的失败真实夹具保留在临时目录 `%TEMP%\agentdeck-meeting-real-SzsLhm`；不为清理证据而补写退出证明或松动屏障。本轮没有停止生产会议、提交、创建仓库分支、更新安装程序或新增主进程运行时依赖；并发既有改动全部保留。
 
 ### 下一阶段
 
@@ -435,7 +435,7 @@
 
 进入阶段 4，按 §3、§9「阶段 4」与 §13 处理旧数据迁移、缺容器/缺正文兼容、长历史性能、集成与发布核验。先复现并归因完整 `smoke:all` 在 `scripts/smoke-event-log.mjs:437` 的并发子进程 `[0,1]`；本阶段未重跑完整 `smoke:all`，stage6 和专项通过不能抹去旧全量失败。既有 sidecar rename EPERM、千条长发言装配性能、历史版本零全量初始化风险继续保留。
 
-仍不提交、不建分支、不修改生产数据、不更新安装程序；打包/热更与安装版核验应使用隔离产物和数据，真实部署需用户另行授权。阶段 1/2 的停止/删除屏障、咨询隔离、普通委派预算/worktree 及 smoke 公共导出均保留。未确认退出的 `C:\Users\16961\AppData\Local\Temp\agentdeck-meeting-real-SzsLhm` 继续留证，不以页面或单个进程退出替代整场退出证明。
+仍不提交、不建分支、不修改生产数据、不更新安装程序；打包/热更与安装版核验应使用隔离产物和数据，真实部署需用户另行授权。阶段 1/2 的停止/删除屏障、咨询隔离、普通委派预算/worktree 及 smoke 公共导出均保留。未确认退出的 `%TEMP%\agentdeck-meeting-real-SzsLhm` 继续留证，不以页面或单个进程退出替代整场退出证明。
 
 
 ## 16. 阶段 4 交付记录
@@ -460,7 +460,7 @@
 ### 隔离发布与安装副本
 
 - npm run smoke:meeting-release 通过：三入口旁路打包，NSIS 仅生成及解包、不执行安装；真实安装器应用载荷的 asar 与当前构建哈希一致。临时密钥、本地 feed 对 payload/renderer/shell 验签并复核 zip 大小/哈希；三次真实 Electron 副本启动分别验证内置 0.23.0、payload 0.23.0-hot.400、renderer 0.23.0-hot.401 的 IPC、水位 0 初始化、缺容器导航和缺正文页面，升级前原字节备份始终不变。
-- 前一修订原生容器证据：out/stage4-isolated-release-job-complete.log；C:\Users\16961\AppData\Local\Temp\agentdeck-meeting-stage4-release-fDZqQ3\evidence.json（含 builtin/payload/renderer.png、启动路径清单及 Job 原生活动数/成员表/根身份/命令状态/清理确认）。三次启动各累计 9 个 Job 成员，结束均为 Active=0、Members=[]；安装副本未调用模型，其强制退出只用于测试容器，不作为真实会议的整场退出证明。asar SHA256=b251740593fd686d651d1ae974ac125c91757ef27633a693b85f757f3d4d8e10；NSIS SHA256=4fc8c1796d942371e2c002f241ccca55c654c0ad8257069681ccbbb2d4ff6f0d。该现场保留，但不作为原子创建缺口修正后的最终验收。
+- 前一修订原生容器证据：out/stage4-isolated-release-job-complete.log；%TEMP%\agentdeck-meeting-stage4-release-fDZqQ3\evidence.json（含 builtin/payload/renderer.png、启动路径清单及 Job 原生活动数/成员表/根身份/命令状态/清理确认）。三次启动各累计 9 个 Job 成员，结束均为 Active=0、Members=[]；安装副本未调用模型，其强制退出只用于测试容器，不作为真实会议的整场退出证明。asar SHA256=b251740593fd686d651d1ae974ac125c91757ef27633a693b85f757f3d4d8e10；NSIS SHA256=4fc8c1796d942371e2c002f241ccca55c654c0ad8257069681ccbbb2d4ff6f0d。该现场保留，但不作为原子创建缺口修正后的最终验收。
 - 壳交换与指针演练只复制隔离产物，helper 清理限于本次临时路径且不清扫其他旧场景或其他 fallback 实例；临时签名和 feed 未发布。现用程序 D:\Program files\AgentDeck\AgentDeck.exe 未被替换，实际部署仍未授权。
 
 ### 独立审查与修正
@@ -479,7 +479,7 @@
 - 最新独立静态复查指出先 CreateProcess(suspended)、再 AssignProcessToJobObject 的两步窗口：守护器若在其间异常退出，会留下尚未归属 Job 的挂起根进程。采纳为 P2 阻塞；上一修订的完整门禁及真实隔离发布成功不能关闭该未覆盖分支。
 - 领队改为 STARTUPINFOEX + PROC_THREAD_ATTRIBUTE_JOB_LIST（Win32 属性 0x0002000D）随 CreateProcess 原子加入所持 Job；仍 suspended 创建，IsProcessInJob 核验后才 resume。接口不支持或创建/核验失败时拒绝启动，不回退到两步绑定。launch、attachRoot 和 cleanup 均要求 AssignedAtCreation 证明，缺失/为假闭锁；不按 PID 推导或终止后代。
 - 官方依据：Microsoft UpdateProcThreadAttribute 文档的 JOB_LIST 定义及 microsoft/win32metadata 的 WinBase.h；适用于 Windows 10 / Server 2016 及以后版本的测试夹具。此改动只在测试 PowerShell/C# 守护器，不增加主进程依赖。
-- 新增两类真实故障：创建成功、成员核验/正常状态发布前关闭守护器，及同窗口断开所有者管道。两者都观察到根进程的确切 PID/创建身份，启动失败并闭锁，挂起根未执行且该身份消失；只通过所持 ChildProcess 句柄终止测试守护器，不调用 PID 杀树。五类原生场景及全部隔离负例通过；out/stage4-release-atomic-job-final.log 退出 0，现场 C:\Users\16961\AppData\Local\Temp\agentdeck-release-isolation-5NSVUK。
+- 新增两类真实故障：创建成功、成员核验/正常状态发布前关闭守护器，及同窗口断开所有者管道。两者都观察到根进程的确切 PID/创建身份，启动失败并闭锁，挂起根未执行且该身份消失；只通过所持 ChildProcess 句柄终止测试守护器，不调用 PID 杀树。五类原生场景及全部隔离负例通过；out/stage4-release-atomic-job-final.log 退出 0，现场 %TEMP%\agentdeck-release-isolation-5NSVUK。
 - 修正后完整门禁与隔离发布复跑全部完成，结果见最新门禁表；2026-10-02 19:49（Asia/Shanghai）独立只读复核确认该 P2 可以关闭，源码哈希与本轮运行证据一致，无新增 P0/P1/P2。此结论是静态检查及证据核对，不是审查员重跑测试。
 
 ### 前一修订门禁记录（原子创建复查前）
@@ -511,9 +511,9 @@
 | 壳交换 / 指针四态 | 均退出 0；out/stage4-hot-shell-atomic-final.log、out/stage4-hot-pointer-atomic-final.log；指针专项保留旧 asar 头静态解析降级警告，真实四态启动和独立 NSIS 五入口哈希验证未跳过 |
 | graph:index / diff / 保留检查 | 均退出 0；204 个 src 文件、7280 节点、14741 边；BASELINE_MISSING=[]（69 项）、未确认退出夹具仍存在；out/stage4-graph-atomic-final.log、out/stage4-diff-atomic-final.log、out/stage4-preservation-atomic-final.log |
 
-- 最新隔离安装副本现场：C:\Users\16961\AppData\Local\Temp\agentdeck-meeting-stage4-release-INw9HU\evidence.json，completed=true；builtin/payload/renderer 三次清理均 confirmed=true、AssignedAtCreation=true、Active=0、Members=[]，各累计 9 个成员。asar SHA256=b251740593fd686d651d1ae974ac125c91757ef27633a693b85f757f3d4d8e10；NSIS SHA256=39d298632e5007ab37760979b795a9796ad015333db146ceec3406877cf207ae；截图同现场的 builtin.png、payload.png、renderer.png。
-- 最新中断故障现场：C:\Users\16961\AppData\Local\Temp\agentdeck-release-isolation-K3AEbZ；核验/发布前守护器崩溃与管道断开的 proof.json 均记录 blocked=true、remaining=[]、rootExecuted=false，守护器退出分别为 SIGTERM 和 1；不把这些故意失败启动转为可继续的成功 fence。
-- 壳现场 C:\Users\16961\AppData\Local\Temp\agentdeck-hot-shell-Mwk9os：22 个成员最终归零，两个根均原子加入同一 Job，本次 staging 为空（仍保留已知数据文件占用降级政策）。指针现场 agentdeck-hot-pointer-ePAJJK 的四份 cleanup.json 均 confirmed=true、AssignedAtCreation=true、Active=0、Members=[]。
+- 最新隔离安装副本现场：%TEMP%\agentdeck-meeting-stage4-release-INw9HU\evidence.json，completed=true；builtin/payload/renderer 三次清理均 confirmed=true、AssignedAtCreation=true、Active=0、Members=[]，各累计 9 个成员。asar SHA256=b251740593fd686d651d1ae974ac125c91757ef27633a693b85f757f3d4d8e10；NSIS SHA256=39d298632e5007ab37760979b795a9796ad015333db146ceec3406877cf207ae；截图同现场的 builtin.png、payload.png、renderer.png。
+- 最新中断故障现场：%TEMP%\agentdeck-release-isolation-K3AEbZ；核验/发布前守护器崩溃与管道断开的 proof.json 均记录 blocked=true、remaining=[]、rootExecuted=false，守护器退出分别为 SIGTERM 和 1；不把这些故意失败启动转为可继续的成功 fence。
+- 壳现场 %TEMP%\agentdeck-hot-shell-Mwk9os：22 个成员最终归零，两个根均原子加入同一 Job，本次 staging 为空（仍保留已知数据文件占用降级政策）。指针现场 agentdeck-hot-pointer-ePAJJK 的四份 cleanup.json 均 confirmed=true、AssignedAtCreation=true、Active=0、Members=[]。
 - 本轮完整全量中历史装配中位数 28.05ms（非保证）；默认 32000 预算仍明确拒绝超大的保护元数据。源码归一化哈希见 out/stage4-atomic-source-snapshot.json，退出码汇总继续追加 out/stage4-reviewed-results.log。
 
 ### 最后独立复核与非阻塞建议

@@ -775,8 +775,8 @@ try {
     console.log('  SKIP 大小写别名并发专项（非 win32 平台，路径等价判定退化为字面量比较）')
   }
 
-  // ---- 归池时机前移（nxii 场景端到端）：子单终态即归池，同会话第二轮派单复用第一轮树 ----
-  // 旧时序归池只在全部轮次结束的集成段：多轮派单逐单付全量建树全款（nxii 8 万文件仓
+  // ---- 归池时机前移（大仓场景端到端）：子单终态即归池，同会话第二轮派单复用第一轮树 ----
+  // 旧时序归池只在全部轮次结束的集成段：多轮派单逐单付全量建树全款（8 万文件大仓
   // 每单 13 分钟）。管线级断言：第一轮子单终态（commitAll+全文双落）后树即入池（时间线
   // 注记可见），第二轮派单取池命中拿到同一目录（分支不同）；归池 detach 不删分支——
   // 集成仍按分支合并，两轮成果都进集成分支；首轮建树前的「池未命中」也留痕。
@@ -871,7 +871,7 @@ try {
       check(kids.length === 2, `两轮各建一单（实际 ${kids.length}）`)
       const [first, second] = kids
       check(!!first?.worktree?.path && !!second?.worktree?.path, '两单都有隔离工作树')
-      check(second.worktree.path === first.worktree.path, `第二轮子单复用第一轮树（nxii 场景：${path.basename(String(first.worktree.path))}）`)
+      check(second.worktree.path === first.worktree.path, `第二轮子单复用第一轮树（大仓场景：${path.basename(String(first.worktree.path))}）`)
       check(first.worktree.branch !== second.worktree.branch, '复用换分支不换目录（两单分支不同）')
       const tFin = Date.now()
       while (Date.now() - tFin < 90000) {

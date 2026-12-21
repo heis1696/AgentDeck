@@ -38,7 +38,7 @@ nginx -t && systemctl reload nginx
 
 ```bash
 # 1) 产出三层 feed（renderer/payload/shell）+ 便携分发包 dist/agentdeck-<版本>-portable-win-x64.zip
-HOT_SIGNING_KEY_PATH="C:\Users\16961\.agentdeck\hot-keys\ad-2026-09-r2.pem" npm run release:hot -- --key-id ad-2026-09-r2 --seq <递增序号>
+HOT_SIGNING_KEY_PATH="%USERPROFILE%\.agentdeck\hot-keys\ad-2026-09-r2.pem" npm run release:hot -- --key-id ad-2026-09-r2 --seq <递增序号>
 # 2) 上传到服务器（依赖本机已配好 ssh 免密登录 root@118.31.43.156）
 npm run deploy:hot          # 等价 FEED_HOST/FEED_USER/FEED_REMOTE_DIR 可用 env 覆盖；--dry-run 只打印命令
 ```

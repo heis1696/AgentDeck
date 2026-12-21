@@ -1604,7 +1604,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document) && credTab(/浏览器.*系统登录/, query('.gw-cred-dialog[role=dialog]', document)).getAttribute('aria-selected') === 'true', '已有 system 凭据时默认激活系统登录 Tab')
   await click(button(/^取消$/, query('.gw-cred-dialog[role=dialog]', document)))
 
-  savedCredentials = [{ id: 'c_match_pwd', host: 'http://intranet.git.local:8080', username: 'xbm', mode: 'password', provider: 'generic', updatedAt: 1 }]
+  savedCredentials = [{ id: 'c_match_pwd', host: 'http://intranet.git.local:8080', username: 'alice', mode: 'password', provider: 'generic', updatedAt: 1 }]
   await triggerFetch()
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document) && credTab(/账号密码/, query('.gw-cred-dialog[role=dialog]', document)).getAttribute('aria-selected') === 'true', '已有 password 凭据时默认激活账号密码 Tab')
   await click(button(/^取消$/, query('.gw-cred-dialog[role=dialog]', document)))
@@ -1707,7 +1707,7 @@ assert.deepEqual(added, ['/picked-repo'])
   savedCredentials = [
     { id: 'c_pat', host: 'https://gitlab.company.com', username: 'oauth2', mode: 'pat', provider: 'gitlab', updatedAt: 300 },
     { id: 'c_sys', host: 'https://gitlab.com', username: 'alice', mode: 'system', provider: 'gitlab', updatedAt: 200 },
-    { id: 'c_pwd', host: 'http://192.168.70.253:9080', username: 'xbm', mode: 'password', provider: 'generic', updatedAt: 100 }
+    { id: 'c_pwd', host: 'http://192.0.2.10:9080', username: 'alice', mode: 'password', provider: 'generic', updatedAt: 100 }
   ]
   await click(button(/^凭据$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-vault-dialog[role=dialog]', document) && all('.gw-vault-item', document).length === 3, '打开密码库管理弹窗并展示三态条目')

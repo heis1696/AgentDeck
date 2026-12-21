@@ -11,6 +11,10 @@ release/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Logs
 *.log
@@ -37,7 +41,8 @@ gui-test-screenshots/
 # Detached agent worktree scratch space (worktrees are registered per-machine)
 .agentdeck-worktrees/
 
-# 本地报错截图等杂项
+# 本地报错截图与临时产物等杂项
 bugs/
+tmp/
 
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache

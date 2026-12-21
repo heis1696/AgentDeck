@@ -1,10 +1,10 @@
 # 大仓 worktree 建树性能：问题档案与稀疏检出方案
 
-> 2026-09-28 排查档案。背景：nxii（Unity 项目，HEAD 检出 82,584 文件 / 68.53 GiB）上派单建 worktree 极慢且频繁失败。本文记录完整根因链、已落地修复（commit `a205009`）与下一阶段「队长界定稀疏检出」的详细设计，供开发机侧提示词优化一并参考。
+> 2026-09-28 排查档案。背景：某大型 Unity 项目（HEAD 检出 82,584 文件 / 68.53 GiB）上派单建 worktree 极慢且频繁失败。本文记录完整根因链、已落地修复（commit `a205009`）与下一阶段「队长界定稀疏检出」的详细设计，供开发机侧提示词优化一并参考。
 
 ## 1. 问题现象
 
-- nxii 派单建 worktree 动辄数分钟，且经常失败；`.agentdeck-worktrees/` 累计 175 GiB。
+- 该大仓派单建 worktree 动辄数分钟，且经常失败；`.agentdeck-worktrees/` 累计 175 GiB。
 - 现场残留三具「残尸」worktree（`.agentdeck-merge-mukwp7of`、`t_..._c2`、`t_..._c3`），git 侧特征完全一致：`locked` 文件内容为 `initializing`、`.git/worktrees/<n>/` 下只有 `index.lock` 没有 `index`、无 `agentdeck-generation` 代际标记。
 - 主仓 `.git` 约 80 GiB：61.25 GiB 正式 pack（37 个碎片 pack，单个最大 25 GiB）+ 18.22 GiB `tmp_pack_*` 垃圾（9 月 10 日中断的 fetch/repack 残留）。
 
@@ -43,7 +43,7 @@
 
 ## 5. 运维侧动作（仓库侧）
 
-- nxii 的 18.3 GiB `tmp_pack_*` 垃圾已清理（`count-objects` 确认 garbage=0）。
+- 该大仓的 18.3 GiB `tmp_pack_*` 垃圾已清理（`count-objects` 确认 garbage=0）。
 - 残尸 worktree 归 AgentDeck 启动清扫管：**重启 AgentDeck 即自动回收**（约 100+ GiB）。
 - 中期治理（仓库侧）：大资源迁 LFS、低峰期 `git gc` 合并碎片 pack（注意 61 GiB pack 的 gc 本身要跑很久）。
 
@@ -76,7 +76,7 @@
 
 - 一期（最小闭环）：协议解析 + 建树稀疏路径 + 回放并集 + 回落全量 + 专项 smoke（稀疏生命周期/回放交互/回落）。
 - 二期：池化稀疏范围匹配。
-- 验收：nxii 上声明 `client/Assets/GameMain,excel-tool` 的派单建树 < 1 分钟（对照全量 4-6 分钟）；不声明 sparse 的单子全量行为零变化（既有 smoke 不动全绿）。
+- 验收：该大仓上声明 `client/Assets/GameMain,excel-tool` 的派单建树 < 1 分钟（对照全量 4-6 分钟）；不声明 sparse 的单子全量行为零变化（既有 smoke 不动全绿）。
 
 ## 7. 已落地的全链路大仓优化（续）
 

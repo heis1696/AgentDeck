@@ -64,7 +64,7 @@ try {
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
   assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
-  assert.equal(normalizeGitCredentialHost('http://user:pass@192.168.70.253:9080/GaryQK/nxii.git?x=1'), 'http://192.168.70.253:9080')
+  assert.equal(normalizeGitCredentialHost('http://user:pass@192.0.2.10:9080/org/sample-repo.git?x=1'), 'http://192.0.2.10:9080')
   assert.equal(normalizeGitCredentialHost('https://GitHub.com:443/org/repo.git'), 'https://github.com')
   assert.equal(normalizeGitCredentialHost('ssh://git@github.com/org/repo.git'), null)
   assert.equal(normalizeGitCredentialHost('http://bad\nhost'), null)
@@ -74,7 +74,7 @@ try {
   // ===== 2FA 底座纯函数回归（平台识别 / 默认用户名 / PAT 直达链接 / 令牌形态 / 认证失败分类 / 系统 helper 解析） =====
   assert.equal(detectGitCredentialProvider('https://gitlab.com/org/repo.git'), 'gitlab')
   assert.equal(detectGitCredentialProvider('https://gitlab.mycompany.com:8443/org/repo'), 'gitlab')
-  assert.equal(detectGitCredentialProvider('http://192.168.70.253:9080', 'remote: HTTP Basic: Access Denied. The provided password or token is incorrect for read_repository'), 'gitlab')
+  assert.equal(detectGitCredentialProvider('http://192.0.2.10:9080', 'remote: HTTP Basic: Access Denied. The provided password or token is incorrect for read_repository'), 'gitlab')
   assert.equal(detectGitCredentialProvider('https://github.com/org/repo.git'), 'github')
   assert.equal(detectGitCredentialProvider('https://git.mycompany.com/org/repo.git', 'x-access-token required'), 'github')
   assert.equal(detectGitCredentialProvider('https://gitea.internal:3000/a/b'), 'gitea')
@@ -648,7 +648,7 @@ try {
       const expected = expectedByMode[authMode]
       if (!expected || auth !== expected) {
         res.statusCode = 401
-        res.setHeader('WWW-Authenticate', 'Basic realm="nxii"')
+        res.setHeader('WWW-Authenticate', 'Basic realm="sample-repo"')
         res.end('unauthorized')
         return
       }

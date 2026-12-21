@@ -18,7 +18,7 @@
 
 | 项 | 值 |
 |---|---|
-| 安装包 | `C:\Users\admin\AppData\Local\Programs\ZCode\resources\glm\zcode.cjs` |
+| 安装包 | `%LOCALAPPDATA%\Programs\ZCode\resources\glm\zcode.cjs` |
 | bundle 大小 / mtime | 15,841,953 bytes / 2026-11-20 14:34 (本地时间) |
 | ZCode 桌面端版本 | 3.19.1.10833（ZCode.exe VersionInfo；bundle 内未找到内嵌版本号字符串） |
 | Node | v24.12.0（`C:\Program Files\nodejs\node.exe`，PATH 解析） |
@@ -116,7 +116,7 @@
 ## 7. 证据文件与复现
 
 - 探测脚本：`scripts/probe-zcode-background.mjs`（已提交；`node scripts/probe-zcode-background.mjs [--silent-seconds 720] [--out <dir>] [--skip-query] [--skip-resume]`，输出 summary.json + 逐行 wire-log.jsonl）。
-- 原始线级消息（未提交，临时目录）：全量 `C:\Users\admin\AppData\Local\Temp\zcode-probe-BjVrkW\wire-log.jsonl`（276 行，含每条 in/out 的完整载荷与 ISO 时间戳）+ `summary.json`；90 秒预演 `C:\Users\admin\AppData\Local\Temp\zcode-probe-fkRHtU\`。临时目录可能被系统清理，报告内已摘录全部关键载荷。
+- 原始线级消息（未提交，临时目录）：全量 `%TEMP%\zcode-probe-BjVrkW\wire-log.jsonl`（276 行，含每条 in/out 的完整载荷与 ISO 时间戳）+ `summary.json`；90 秒预演 `%TEMP%\zcode-probe-fkRHtU\`。临时目录可能被系统清理，报告内已摘录全部关键载荷。
 - 静态扫描脚本与结果：`%TEMP%\zcode-probe\static-enum.mjs` / `static-enum.txt`（未提交；结论已全文录入本报告并附字节偏移）。
 
 ## 8. 未能验证的点

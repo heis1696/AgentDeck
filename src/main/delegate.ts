@@ -1357,7 +1357,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
       roundRenderSpecs.push({ seq, childId: id, workerLabel, title: snapChild.title, status: snapChild.status, bodyInput, followMeta })
       roundEntryIndex.set(id, { entryIdx, mcpIdx, workerLabel, seq })
     }
-    // ---- 归池时机前移（nxii 根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
+    // ---- 归池时机前移（大仓根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
     // 全款）：子单终态（commitAll 成功 + 全文双落 + 总结与报告采集之后）即尝试归池，同会话下一轮派单
     // 换基线秒级复用。沿用 reclaimWorktree(repool) 既有条件语义零放宽：世代有效、非 force、
     // 托管分支、容量、clean（commitAll 已落盘即 clean；落盘失败的树不干净自然 retained
