@@ -852,4 +852,142 @@ const legacyEarlyFailTurns = buildTurns([
 ], 'x')
 ok(legacyEarlyFailTurns.length === 3 && legacyEarlyFailTurns[0].done === true && legacyEarlyFailTurns[1].done === true, 'legacy early-failure and incomplete-investigation banners split turns cleanly')
 
+// ==================== A3 调度事实条：请求跨度归属与末回合标注（断言 32 / 33 / 34a） ====================
+const spanUserEvent = (seq, text, span) => event(seq, 'user', text, span ? { requestSpan: span } : undefined)
+
+// 32) 一个跨度含多个后端回合（user 回合 + 两个回灌回合）：只有最后一个回合被标为该跨度末回合；
+//     两个跨度各有各的末回合；全量与增量构建结果一致。
+const spanMultiEvents = [
+  spanUserEvent(101, '给四个职业做技能', { id: 'rsp_s1', opened: true, leaderCapable: true }),
+  event(102, 'final', '已派单'),
+  feedbackBoundaryEvent(103, '第 1 轮结果已回灌', 'delegate'),
+  event(104, 'final', '继续收尾'),
+  feedbackBoundaryEvent(105, '第 2 轮结果已回灌', 'delegate'),
+  event(106, 'final', '四个技能已合入'),
+  spanUserEvent(107, '调整冷却到 6 秒', { id: 'rsp_s2', opened: true, leaderCapable: true }),
+  event(108, 'final', '已修改'),
+  feedbackBoundaryEvent(109, '验证结果已回灌', 'delegate'),
+  event(110, 'final', '验证通过')
+]
+const spanMultiFull = buildTurnTimeline(spanMultiEvents, 'fallback')
+ok(spanMultiFull.turns.length === 5, '[32] two spans with feedback turns produce 5 backend turns')
+ok(
+  spanMultiFull.turns[0].requestSpanId === 'rsp_s1'
+  && spanMultiFull.turns[1].requestSpanId === 'rsp_s1'
+  && spanMultiFull.turns[2].requestSpanId === 'rsp_s1'
+  && spanMultiFull.turns[3].requestSpanId === 'rsp_s2'
+  && spanMultiFull.turns[4].requestSpanId === 'rsp_s2',
+  '[32] feedback turns inherit the preceding turn requestSpanId and new user stamp switches span'
+)
+ok(
+  spanMultiFull.turns[0].isRequestSpanLastTurn === undefined
+  && spanMultiFull.turns[1].isRequestSpanLastTurn === undefined
+  && spanMultiFull.turns[2].isRequestSpanLastTurn === true
+  && spanMultiFull.turns[3].isRequestSpanLastTurn === undefined
+  && spanMultiFull.turns[4].isRequestSpanLastTurn === true,
+  '[32] only the final backend turn of each span is marked isRequestSpanLastTurn'
+)
+ok(
+  spanMultiFull.turns[2].requestSpanLeaderCapable === true
+  && spanMultiFull.turns[4].requestSpanLeaderCapable === true,
+  '[32] span leaderCapable propagates to the span last turn'
+)
+globalThis.__resetTurnModelReactStub?.()
+for (const cut of [2, 4, 6, 8, 10]) {
+  const slice = spanMultiEvents.slice(0, cut)
+  const inc = useTurnTimeline(slice, 'fallback')
+  const full = buildTurnTimeline(slice, 'fallback')
+  assert.deepEqual(inc, full)
+}
+ok(true, '[32] incremental useTurnTimeline matches full buildTurnTimeline across multi-round span growth and prefix freeze')
+
+// 33) 无跨度戳的旧事件流：回合不带跨度信息（连可选键也不写入），既有行为完全一致；
+//     无戳 user 事件不会误继承前一个跨度。
+const unstampedModel = buildTurnTimeline([
+  event(201, 'user', '旧消息 1'),
+  event(202, 'final', '旧回复 1'),
+  feedbackBoundaryEvent(203, '旧回灌', 'delegate'),
+  event(204, 'final', '旧回复 2')
+], 'fallback')
+ok(
+  unstampedModel.turns.length === 2
+  && unstampedModel.turns.every((t) => !('requestSpanId' in t) && !('isRequestSpanLastTurn' in t) && !('requestSpanLeaderCapable' in t)),
+  '[33] legacy event stream without requestSpan stamps leaves turns completely free of span fields'
+)
+const mixedStampModel = buildTurnTimeline([
+  spanUserEvent(211, '带戳问题', { id: 'rsp_only1', opened: true, leaderCapable: true }),
+  event(212, 'final', '带戳回复'),
+  event(213, 'user', '无戳问题'),
+  event(214, 'final', '无戳回复'),
+  feedbackBoundaryEvent(215, '无戳回灌', 'delegate'),
+  event(216, 'final', '无戳总结')
+], 'fallback')
+ok(
+  mixedStampModel.turns[0].requestSpanId === 'rsp_only1'
+  && mixedStampModel.turns[0].isRequestSpanLastTurn === true
+  && mixedStampModel.turns[1].requestSpanId === undefined
+  && mixedStampModel.turns[2].requestSpanId === undefined,
+  '[33] unstamped user turn and its feedback do not inherit an earlier span'
+)
+
+// 34a) 同一跨度多个 user 事件（如选项回答、重跑重复记录首条 prompt）不拆成两个跨度；leaderCapable 取并。
+const sameSpanMultiUserEvents = [
+  spanUserEvent(301, '先给方案', { id: 'rsp_union', opened: true }),
+  event(302, 'final', '请选择 A 或 B'),
+  spanUserEvent(303, '选方案 B', { id: 'rsp_union', leaderCapable: true }),
+  event(304, 'final', '按 B 执行'),
+  feedbackBoundaryEvent(305, '第 1 轮结果已回灌', 'delegate'),
+  event(306, 'final', '全部完成')
+]
+const sameSpanFull = buildTurnTimeline(sameSpanMultiUserEvents, 'x')
+ok(
+  sameSpanFull.turns.length === 3
+  && sameSpanFull.turns.every((t) => t.requestSpanId === 'rsp_union'),
+  '[34a] multiple user events sharing one span id stay in the same span'
+)
+ok(
+  sameSpanFull.turns[0].isRequestSpanLastTurn === undefined
+  && sameSpanFull.turns[1].isRequestSpanLastTurn === undefined
+  && sameSpanFull.turns[2].isRequestSpanLastTurn === true,
+  '[34a] same-span multiple user events are not split into two spans (only last turn marked)'
+)
+ok(
+  sameSpanFull.turns[0].requestSpanLeaderCapable === true
+  && sameSpanFull.turns[1].requestSpanLeaderCapable === true
+  && sameSpanFull.turns[2].requestSpanLeaderCapable === true,
+  '[34a] leaderCapable takes logical OR across multiple user events in the same span (late true)'
+)
+const reverseUnionEvents = [
+  spanUserEvent(311, '首条带能力', { id: 'rsp_rev', opened: true, leaderCapable: true }),
+  event(312, 'final', '请确认'),
+  spanUserEvent(313, '补充回答无标志', { id: 'rsp_rev' }),
+  event(314, 'final', '收到')
+]
+const reverseUnion = buildTurnTimeline(reverseUnionEvents, 'x')
+ok(
+  reverseUnion.turns[0].isRequestSpanLastTurn === undefined
+  && reverseUnion.turns[1].isRequestSpanLastTurn === true
+  && reverseUnion.turns[1].requestSpanLeaderCapable === true,
+  '[34a] leaderCapable stays true when earlier user event has it and later same-span user event omits it'
+)
+// 增量路径：跨 prefix 边界后同跨度迟到 user 事件把 leaderCapable 从缺省翻成 true，全量与增量仍 100% 一致
+const lateCapEvents = [
+  spanUserEvent(321, 'Q1', { id: 'rsp_late_cap', opened: true }),
+  event(322, 'final', 'A1'),
+  feedbackBoundaryEvent(323, '回灌 1', 'delegate'),
+  event(324, 'final', 'A2'),
+  feedbackBoundaryEvent(325, '回灌 2', 'delegate'),
+  event(326, 'final', 'A3'),
+  feedbackBoundaryEvent(327, '回灌 3', 'delegate'),
+  event(328, 'final', 'A4'),
+  spanUserEvent(329, '选项回答补能力', { id: 'rsp_late_cap', leaderCapable: true }),
+  event(330, 'final', 'A5')
+]
+globalThis.__resetTurnModelReactStub?.()
+for (const cut of [4, 8, 10]) {
+  const slice = lateCapEvents.slice(0, cut)
+  assert.deepEqual(useTurnTimeline(slice, 'x'), buildTurnTimeline(slice, 'x'))
+}
+ok(true, '[34a] incremental useTurnTimeline matches full buildTurnTimeline when a post-prefix same-span user event adds leaderCapable')
+
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

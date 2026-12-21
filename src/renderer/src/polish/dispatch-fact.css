@@ -1,0 +1,228 @@
+/* ============================================================
+   A3 调度事实条（视觉基准：docs/plan/prototypes/a3-dispatch-fact-strip.html）
+   - 几何沿用 .round-chip：胶囊、1px 线框、4% 墨色底、micro 字号
+   - 全部色值与字号走 tokens.css 令牌，零硬编码色值/裸像素字号
+   ============================================================ */
+
+.dispatch-fact {
+  min-width: 0;
+  margin: var(--space-2) 0 var(--space-1);
+}
+
+.dispatch-fact-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px 8px 4px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font: inherit;
+  font-size: var(--text-micro);
+  line-height: 1.5;
+  color: var(--ink-dim);
+  cursor: pointer;
+  text-align: left;
+}
+.dispatch-fact-bar:hover {
+  border-color: var(--border-strong);
+}
+.dispatch-fact .dispatch-fact-bar:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dispatch-fact-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+}
+.dispatch-fact-tag {
+  flex-shrink: 0;
+  color: var(--ink-faint);
+}
+.dispatch-fact-head {
+  flex-shrink: 0;
+  color: var(--ink);
+  font-weight: 600;
+}
+.dispatch-fact-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-dim);
+}
+.dispatch-fact-caret {
+  flex-shrink: 0;
+  margin-left: 2px;
+  width: 14px;
+  text-align: center;
+  color: var(--ink-faint);
+  transition: transform 0.12s;
+}
+.dispatch-fact.is-open .dispatch-fact-caret {
+  transform: rotate(90deg);
+}
+
+/* 语气：只染圆点与标题字色，底色保持中性 */
+.dispatch-fact.df-ok .dispatch-fact-dot { background: var(--status-done); }
+.dispatch-fact.df-ok .dispatch-fact-head { color: var(--status-done-fg); }
+
+.dispatch-fact.df-progress .dispatch-fact-dot {
+  background: var(--status-queued);
+  animation: df-pulse 1.4s ease-in-out infinite;
+}
+.dispatch-fact.df-progress .dispatch-fact-head { color: var(--status-queued-fg); }
+
+.dispatch-fact.df-warn .dispatch-fact-dot { background: var(--status-queued); }
+.dispatch-fact.df-warn .dispatch-fact-head { color: var(--status-queued-fg); }
+
+.dispatch-fact.df-fail .dispatch-fact-dot { background: var(--status-failed); }
+.dispatch-fact.df-fail .dispatch-fact-head { color: var(--status-failed-fg); }
+
+.dispatch-fact.df-unknown .dispatch-fact-bar { border-style: dashed; }
+.dispatch-fact.df-unknown .dispatch-fact-dot {
+  background: transparent;
+  border: 1px solid var(--status-cancelled);
+}
+.dispatch-fact.df-unknown .dispatch-fact-head {
+  color: var(--status-cancelled-fg);
+  font-weight: 500;
+}
+
+.dispatch-fact.df-none .dispatch-fact-head {
+  color: var(--ink-dim);
+  font-weight: 500;
+}
+
+@keyframes df-pulse {
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dispatch-fact.df-progress .dispatch-fact-dot { animation: none; }
+  .dispatch-fact-caret { transition: none; }
+}
+
+/* 展开明细：卡片贴在条下方，左缘与条对齐 */
+.dispatch-fact-body {
+  margin-top: 6px;
+  max-width: 560px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  font-size: var(--text-caption);
+  color: var(--ink-dim);
+}
+.dispatch-fact:not(.is-open) .dispatch-fact-body {
+  display: none;
+}
+
+.df-section + .df-section {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+.df-section-title {
+  color: var(--ink-faint);
+  font-size: var(--text-micro);
+  margin-bottom: 2px;
+}
+
+.df-row {
+  display: grid;
+  grid-template-columns: 72px 1fr auto;
+  gap: var(--space-2);
+  align-items: baseline;
+  padding: 3px 0;
+}
+.df-row-action {
+  width: calc(100% + var(--space-2));
+  margin: 0 calc(var(--space-1) * -1);
+  padding: 3px var(--space-1);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.df-row-action:hover {
+  background: var(--bg-hover);
+}
+.dispatch-fact .df-row-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.df-row-who {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.df-row-what {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.df-state {
+  font-size: var(--text-micro);
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+.df-state.s-done { background: var(--status-done-bg); color: var(--status-done-fg); }
+.df-state.s-running { background: var(--status-running-bg); color: var(--status-running-fg); }
+.df-state.s-queued { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+.df-state.s-failed { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+.df-state.s-cancelled { background: var(--status-cancelled-bg); color: var(--status-cancelled-fg); }
+
+.df-link {
+  font: inherit;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.df-link:hover {
+  text-decoration: underline;
+}
+.dispatch-fact .df-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+.df-note {
+  color: var(--ink-faint);
+}
+.df-note.df-row-note {
+  padding-left: 80px;
+}
+.df-reason {
+  color: var(--ink);
+}
+
+/* 对齐聊天流回复列（与 chat-stream.css 的 .bubble.agent / .turn-process-fold 共用 34px 缩进） */
+.chat-stream .log.chat .turn > .dispatch-fact {
+  width: calc(100% - 34px);
+  max-width: calc(100% - 34px);
+  margin-left: 34px;
+}
+@container (max-width: 540px) {
+  .chat-stream .log.chat .turn > .dispatch-fact {
+    width: 100%;
+    max-width: 100%;
+    margin-left: 0;
+  }
+}

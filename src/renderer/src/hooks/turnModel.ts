@@ -1,4 +1,5 @@
 import { useMemo, useRef } from 'react'
+import { extractRequestSpanStamp, type RequestSpanStamp } from '../../../shared/dispatch-identity'
 import {
   extractMonitorEventData,
   extractProtocolAction,
@@ -107,6 +108,12 @@ export interface Turn {
   streamed: string
   /** 该回合内的折叠监测记录（仅在存在回合内 monitor 事件时设置） */
   monitors?: MonitorTimelineGroup[]
+  /** 所属用户输入跨度 ID（由 user 事件 data.requestSpan 盖戳，后续无 user 事件回合沿用前一回合跨度） */
+  requestSpanId?: string
+  /** 所属跨度内任一 user 事件戳声明 leaderCapable=true 时置为 true */
+  requestSpanLeaderCapable?: true
+  /** 该回合是否为所属跨度的最后一个回合（供时间线在其后挂载一条调度事实条） */
+  isRequestSpanLastTurn?: true
 }
 
 const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池|脑内会议|调查尚未完成|调查未产出结果)/
@@ -241,13 +248,44 @@ function appendMonitorEntry(group: MonitorTimelineGroup, entry: MonitorTimelineE
   }
 }
 
+function annotateTurnSpans(turns: Turn[]): Turn[] {
+  const lastIndexBySpan = new Map<string, number>()
+  const leaderCapableBySpan = new Map<string, true>()
+  for (let i = 0; i < turns.length; i++) {
+    const spanId = turns[i].requestSpanId
+    if (!spanId) continue
+    lastIndexBySpan.set(spanId, i)
+    if (turns[i].requestSpanLeaderCapable) leaderCapableBySpan.set(spanId, true)
+  }
+  if (lastIndexBySpan.size === 0) return turns
+  let changed = false
+  const next = turns.map((turn, i) => {
+    const spanId = turn.requestSpanId
+    if (!spanId) return turn
+    const wantLast = lastIndexBySpan.get(spanId) === i
+    const wantCap = leaderCapableBySpan.get(spanId) === true
+    if (Boolean(turn.isRequestSpanLastTurn) === wantLast && Boolean(turn.requestSpanLeaderCapable) === wantCap) {
+      return turn
+    }
+    changed = true
+    const copy: Turn = { ...turn }
+    if (wantLast) copy.isRequestSpanLastTurn = true
+    else delete copy.isRequestSpanLastTurn
+    if (wantCap) copy.requestSpanLeaderCapable = true
+    else delete copy.requestSpanLeaderCapable
+    return copy
+  })
+  return changed ? next : turns
+}
+
 function buildTurnsIndexed(
   events: readonly TaskEvent[],
   prompt = '',
   seenDelegates?: Set<string>,
   dedupeXmlDelegates?: boolean,
   turnIndexOffset = 0,
-  priorMonitorIds?: ReadonlySet<string>
+  priorMonitorIds?: ReadonlySet<string>,
+  priorSpanId?: string
 ): { turns: Turn[]; starts: number[]; detachedMonitors: DetachedMonitorGroup[] } {
   const list: Turn[] = []
   const starts: number[] = []
@@ -257,8 +295,29 @@ function buildTurnsIndexed(
   const detachedByKey = new Map<string, DetachedMonitorGroup>()
   const inTurnGroupsByTurn = new WeakMap<Turn, Map<string, MonitorTimelineGroup>>()
   let current: Turn | null = null
-  const open = (userText: string | null, firstSeq: number, eventIndex: number, startedAt?: number) => {
-    current = { userText, firstSeq, ...(startedAt ? { startedAt } : {}), items: [], sysNotes: [], usage: null, done: false, streamed: '' }
+  const open = (
+    userText: string | null,
+    firstSeq: number,
+    eventIndex: number,
+    startedAt?: number,
+    userStamp?: RequestSpanStamp | null
+  ) => {
+    const spanId = userStamp !== undefined
+      ? userStamp?.id
+      : (list.length > 0 ? list[list.length - 1].requestSpanId : priorSpanId)
+    const leaderCapable = userStamp?.leaderCapable === true
+    current = {
+      userText,
+      firstSeq,
+      ...(startedAt ? { startedAt } : {}),
+      items: [],
+      sysNotes: [],
+      usage: null,
+      done: false,
+      streamed: '',
+      ...(spanId ? { requestSpanId: spanId } : {}),
+      ...(leaderCapable ? { requestSpanLeaderCapable: true as const } : {})
+    }
     list.push(current)
     starts.push(eventIndex)
     return current
@@ -376,7 +435,7 @@ function buildTurnsIndexed(
       continue
     }
     if (event.kind === 'user') {
-      open(event.text ?? '', event.seq, eventIndex, validTs(event.ts))
+      open(event.text ?? '', event.seq, eventIndex, validTs(event.ts), extractRequestSpanStamp(event))
       continue
     }
     const protocolAction = extractProtocolAction(event)
@@ -463,7 +522,7 @@ function buildTurnsIndexed(
 
 export function buildTurnTimeline(events: TaskEvent[], prompt = '', opts?: TurnModelOptions): TurnTimelineModel {
   const { turns, detachedMonitors } = buildTurnsIndexed(events, prompt, undefined, opts?.dedupeXmlDelegates)
-  return { turns, detachedMonitors }
+  return { turns: annotateTurnSpans(turns), detachedMonitors }
 }
 
 export function buildTurns(events: TaskEvent[], prompt = '', opts?: TurnModelOptions): Turn[] {
@@ -556,15 +615,17 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
             const effectiveDedupe = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : (prefixHasAction ? false : undefined)
             const seenDelegates = prefix.length > 0 && effectiveDedupe !== false ? collectSeenDelegates(prefix) : undefined
             const priorMonitorIds = prefixEnd > 0 ? collectMonitorIds(prefix, prefixDetached) : undefined
+            const priorSpanId = prefix.length > 0 ? prefix[prefix.length - 1].requestSpanId : undefined
             const { turns: tailTurns, starts: tailStarts, detachedMonitors: tailDetached } = buildTurnsIndexed(
               events.slice(tailEventStart),
               prefixEnd === 0 ? prompt : '',
               seenDelegates,
               effectiveDedupe,
               prefixEnd,
-              priorMonitorIds
+              priorMonitorIds,
+              priorSpanId
             )
-            const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
+            const mergedTurns = annotateTurnSpans(prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns)
             const mergedStarts = prefixEnd > 0
               ? [...prev.starts.slice(0, prefixEnd), ...tailStarts.map((idx) => idx + tailEventStart)]
               : tailStarts
@@ -590,7 +651,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
     }
 
     const built = buildTurnsIndexed(events, prompt, undefined, dedupeXmlDelegates)
-    const model: TurnTimelineModel = { turns: built.turns, detachedMonitors: built.detachedMonitors }
+    const model: TurnTimelineModel = { turns: annotateTurnSpans(built.turns), detachedMonitors: built.detachedMonitors }
     const hasStructuredAction = built.turns.some((turn) => turn.items.some((item) => item.type === 'action'))
     cacheRef.current = {
       events,

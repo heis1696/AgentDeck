@@ -3,9 +3,11 @@ import { Fragment, createContext, memo, useCallback, useContext, useEffect, useL
 import { BorrowCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
+import { DispatchFactStrip, dispatchSummarySearchText, isDispatchFactStripHidden } from './DispatchFactStrip'
 import { ChatResources, ChatText, OpenResource } from '../ChatResources'
 import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
 import type { ConsultRecord } from '../../../../shared/consult'
+import { summarizeDispatchSpan, type DispatchSpanSummary } from '../../../../shared/dispatch-identity'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { MonitorEventData, MonitorEventKind, ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
@@ -789,7 +791,10 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   searchMatchSet,
   currentSearchMatch,
   expandSignal,
-  onRewind
+  onRewind,
+  dispatchFactSummary,
+  onOpenDispatchChild,
+  canOpenDispatchChild
 }: {
   agentLabel: string
   turnsSlice: readonly Turn[]
@@ -806,6 +811,9 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   currentSearchMatch: number | undefined
   expandSignal: number
   onRewind: (index: number) => void
+  dispatchFactSummary?: DispatchSpanSummary
+  onOpenDispatchChild?: (childTaskId: string) => void
+  canOpenDispatchChild?: (childTaskId: string) => boolean
 }) {
   const [open, setOpen] = useState(false)
   const [handledSignal, setHandledSignal] = useState(expandSignal)
@@ -985,6 +993,14 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
         <Markdown text={reportItem.text} parseProtocolTags={parseProtocolTags} />
         {mergedUsage && <UsageBadge usage={mergedUsage} />}
       </div>
+      {dispatchFactSummary && (
+        <DispatchFactStrip
+          key={dispatchFactSummary.spanId}
+          summary={dispatchFactSummary}
+          onOpenChild={onOpenDispatchChild}
+          canOpenChild={canOpenDispatchChild}
+        />
+      )}
     </section>
   )
 })
@@ -1001,7 +1017,10 @@ const TurnRow = memo(function TurnRow({
   parseProtocolTags,
   isSearchHit,
   isSearchCurrent,
-  onRewind
+  onRewind,
+  dispatchFactSummary,
+  onOpenDispatchChild,
+  canOpenDispatchChild
 }: {
   agentLabel: string
   turn: Turn
@@ -1015,6 +1034,9 @@ const TurnRow = memo(function TurnRow({
   isSearchHit: boolean
   isSearchCurrent: boolean
   onRewind: (index: number) => void
+  dispatchFactSummary?: DispatchSpanSummary
+  onOpenDispatchChild?: (childTaskId: string) => void
+  canOpenDispatchChild?: (childTaskId: string) => boolean
 }) {
   const items = useMemo(() => resolveTurnRenderItems(turn), [turn])
   const lastItem = items[items.length - 1]
@@ -1050,6 +1072,14 @@ const TurnRow = memo(function TurnRow({
       {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
       {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
       {pending && <div className="bubble agent"><div className="log-running">{parked ? PARKED_QUEUED_LABEL : <><span className="dots"><i /><i /><i /></span>排队等待执行…</>}</div></div>}
+      {dispatchFactSummary && (
+        <DispatchFactStrip
+          key={dispatchFactSummary.spanId}
+          summary={dispatchFactSummary}
+          onOpenChild={onOpenDispatchChild}
+          canOpenChild={canOpenDispatchChild}
+        />
+      )}
     </section>
   )
 })
@@ -1127,6 +1157,7 @@ function buildResponseGroups(
       index === firstVisible
       || turn.userText != null
       || (postTurnDetached.get(index - 1)?.length ?? 0) > 0
+      || turn.requestSpanId !== turns[index - 1].requestSpanId
     if (startsNew || groups.length === 0) {
       groups.push({ startIndex: index, endIndex: index })
     } else {
@@ -1232,11 +1263,57 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     setSearchQuery('')
     setSearchPos(-1)
   }, [task.id])
+  const factStripHidden = isDispatchFactStripHidden()
+  const childTaskById = useMemo(() => {
+    const map = new Map<string, Task>()
+    if (childTasks) {
+      for (const child of childTasks) map.set(child.id, child)
+    }
+    return map
+  }, [childTasks])
+  const effectiveStatus = snapshotOnly ? snapshotStatus : task.status
+  const taskInFlight = effectiveStatus === 'running' || effectiveStatus === 'queued'
+  const spanSummaryByTurnIndex = useMemo(() => {
+    const map = new Map<number, DispatchSpanSummary>()
+    if (factStripHidden) return map
+    const getChildTask = (childTaskId: string) => {
+      const child = childTaskById.get(childTaskId)
+      if (!child) return undefined
+      return {
+        status: child.status,
+        dispatchId: child.dispatchId,
+        title: child.title
+      }
+    }
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i]
+      if (!turn.requestSpanId || !turn.isRequestSpanLastTurn) continue
+      const summary = summarizeDispatchSpan(task.dispatchLedger, turn.requestSpanId, {
+        leaderCapable: turn.requestSpanLeaderCapable,
+        isActive: Boolean(task.requestSpanId && task.requestSpanId === turn.requestSpanId && taskInFlight),
+        getChildTask
+      })
+      if (summary) map.set(i, summary)
+    }
+    return map
+  }, [factStripHidden, turns, task.dispatchLedger, task.requestSpanId, taskInFlight, childTaskById])
+  const canNavigateDispatchChild = !snapshotOnly && Boolean(onFocusNode)
+  const onOpenDispatchChild = canNavigateDispatchChild ? onFocusNode : undefined
+  const canOpenDispatchChild = useMemo(() => {
+    if (!canNavigateDispatchChild || childTasks === undefined) return undefined
+    return (childTaskId: string) => childTaskById.has(childTaskId)
+  }, [canNavigateDispatchChild, childTasks, childTaskById])
+
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (!q) return [] as number[]
-    return turns.reduce<number[]>((acc, turn, index) => (turnSearchText(turn).toLowerCase().includes(q) ? (acc.push(index), acc) : acc), [])
-  }, [turns, searchQuery])
+    return turns.reduce<number[]>((acc, turn, index) => {
+      const summary = spanSummaryByTurnIndex.get(index)
+      const haystack = summary ? `${turnSearchText(turn)}\n${dispatchSummarySearchText(summary)}` : turnSearchText(turn)
+      if (haystack.toLowerCase().includes(q)) acc.push(index)
+      return acc
+    }, [])
+  }, [turns, searchQuery, spanSummaryByTurnIndex])
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches])
   const hasStructuredActions = useMemo(
     () => turns.some((turn) => turn.items.some((item) => item.type === 'action')),
@@ -1275,7 +1352,6 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
 
   const hasLiveBackgroundWait = !snapshotOnly && Boolean(task.backgroundWait?.tasks?.length && task.backgroundWait.phase !== 'orphaned')
   const hasPendingQuestion = !snapshotOnly && task.pendingQuestion?.status === 'pending'
-  const effectiveStatus = snapshotOnly ? snapshotStatus : task.status
   const isTerminalFailure = effectiveStatus === 'failed' || effectiveStatus === 'cancelled'
   const snapshotInFlight = snapshotOnly && (snapshotStatus === 'running' || snapshotStatus === 'queued')
   const lastGroupCanSettle = !active && !snapshotInFlight && (snapshotOnly || task.status !== 'queued') && !hasLiveBackgroundWait && !hasPendingQuestion && !isTerminalFailure
@@ -1441,6 +1517,9 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                   currentSearchMatch={currentSearchMatch}
                   expandSignal={expandSignals.get(group.startIndex) ?? 0}
                   onRewind={onRewind}
+                  dispatchFactSummary={spanSummaryByTurnIndex.get(group.endIndex)}
+                  onOpenDispatchChild={onOpenDispatchChild}
+                  canOpenDispatchChild={canOpenDispatchChild}
                 />
                 {afterGroups && afterGroups.length > 0 && <DetachedMonitorStrip groups={afterGroups} />}
               </Fragment>
@@ -1469,6 +1548,9 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                     isSearchHit={isSearchHit}
                     isSearchCurrent={isSearchCurrent}
                     onRewind={onRewind}
+                    dispatchFactSummary={spanSummaryByTurnIndex.get(index)}
+                    onOpenDispatchChild={onOpenDispatchChild}
+                    canOpenDispatchChild={canOpenDispatchChild}
                   />
                 )
               })}
