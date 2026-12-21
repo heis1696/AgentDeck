@@ -21,7 +21,16 @@ import {
   type RelayConclusionInput
 } from '../shared/family'
 import { AGENT_THINKING_VALUES, THINKING_LEVELS, isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
-import type { DispatchFactInput } from '../shared/dispatch-identity'
+import {
+  DISPATCH_DECISION_REASON_MAX_CHARS,
+  DISPATCH_DECISIONS,
+  DISPATCH_TASK_TYPES,
+  isDispatchDecision,
+  isDispatchTaskType,
+  type DispatchDecision,
+  type DispatchFactInput,
+  type DispatchTaskType
+} from '../shared/dispatch-identity'
 import {
   EVOLUTION_NAME_MAX_CHARS,
   EVOLUTION_NOTE_MAX_CHARS,
@@ -341,6 +350,14 @@ interface ActiveRunEntry {
   binding: McpRunBinding
   /** 固定初始名册以保持动态编制变化时工具定义稳定。 */
   initialSubordinates: AgentLike[]
+  /** 固定初始顾问名单与咨询工具形态，避免会话内顾问/能力变化改写 tools/list（保护 Prompt Cache）。 */
+  initialConsultPeers: AgentLike[]
+  /** 会话注册时的咨询工具暴露资格（canConsult && consultPeers.length > 0） */
+  initialCanConsultTool: boolean
+  /** 会话注册时影响 consult_captain schema 形状的动态名单模式（即当时的 canBorrow） */
+  initialDynamicConsult: boolean
+  /** 会话注册时 hasFeedbackCapability 里对应的咨询资格（leader/solo 且满足咨询暴露资格） */
+  initialHasConsultFeedback: boolean
   /** 当前是否有活跃执行（idle 期设为 false，拒绝闲置调用但保留常驻会话 Token 供 followUp 重绑） */
   active: boolean
   /** 当 binding 未注入 RunFeedbackState（独立单测/兼容调用方）时的隔离回退状态 */
@@ -449,6 +466,11 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
             type: 'string',
             enum: [...THINKING_LEVELS],
             description: '仅覆盖本次子任务的思考强度'
+          },
+          taskType: {
+            type: 'string',
+            enum: [...DISPATCH_TASK_TYPES],
+            description: '可选：任务类型，仅用于统计'
           }
         },
         required: ['to', 'prompt'],
@@ -497,9 +519,9 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   // agentdeck_read_report 向所有具备回灌能力的 leader / solo / 会议发言宿主静态暴露（会话内逐字节稳定，绝不按当前报告动态改 schema）
   const hasFeedbackCapability =
     (snap.roleKind === 'leader' && roster.length > 0)
+    || entry.initialHasConsultFeedback
     || ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && (
-      (snap.canConsult && snap.consultPeers.length > 0)
-      || (snap.canConveneCouncil === true && !!entry.binding.innerCouncil)
+      (snap.canConveneCouncil === true && !!entry.binding.innerCouncil)
       || snap.canBorrow === true
     ))
     || hasInvestigation
@@ -528,7 +550,9 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         type: 'object',
         properties: {
           outcome: { type: 'string', enum: ['action', 'no_action', 'failed'], description: '本轮评估结果' },
-          reason: { type: 'string', description: '一句话说明本轮结果与下一步打算' }
+          reason: { type: 'string', description: '一句话说明本轮结果与下一步打算' },
+          dispatchDecision: { type: 'string', enum: [...DISPATCH_DECISIONS], description: '可选：本次需求的分工决定' },
+          dispatchReason: { type: 'string', maxLength: DISPATCH_DECISION_REASON_MAX_CHARS, description: '可选：一句业务原因，显示在时间线' }
         },
         required: ['outcome', 'reason'],
         additionalProperties: false
@@ -536,10 +560,10 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
-  if (snap.canConsult && snap.consultPeers.length > 0) {
-    const peerNames = snap.consultPeers.map((p) => p.name)
-    const peerDesc = snap.consultPeers.map((p) => `${p.name}（${p.backend}${p.role ? '，' + p.role : ''}）`).join('；')
-    const dynamicConsult = snap.canBorrow === true
+  if (entry.initialCanConsultTool) {
+    const peerNames = entry.initialConsultPeers.map((p) => p.name)
+    const peerDesc = entry.initialConsultPeers.map((p) => `${p.name}（${p.backend}${p.role ? '，' + p.role : ''}）`).join('；')
+    const dynamicConsult = entry.initialDynamicConsult
     tools.push({
       name: AGENTDECK_MCP_TOOLS.consultCaptain,
       description: `向指定专员发起 1v1 只读咨询或专业复核，只取意见。${dynamicConsult ? '初始对象' : '对象'}有${peerDesc}${dynamicConsult ? '（审批新增顾问后查 agentdeck_context.consult.peers）' : ''}。受理后结束回复等回灌，默认等确认，auto 模式直接执行。`,
@@ -1067,16 +1091,29 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     }
 
     case AGENTDECK_MCP_TOOLS.dispatchWorker: {
-      if (runState.awaitingUserQuestion) return awaitingUserQuestionError('派单')
+      const reportDispatchRejected = (code: DispatchFactInput['code']) => {
+        try {
+          entry.binding.recordDispatchFact?.({ kind: 'dispatch_rejected', code })
+        } catch {
+          // 旁路事实写入失败不得阻断或改变工具返回
+        }
+      }
+      if (runState.awaitingUserQuestion) {
+        reportDispatchRejected('awaiting_user')
+        return awaitingUserQuestionError('派单')
+      }
       if (snap.roleKind !== 'leader' || snap.subordinates.length === 0) {
+        reportDispatchRejected('no_roster')
         return { isError: true, payload: { accepted: false, error: '当前任务角色没有可驱使的队员，不能派发子任务。' } }
       }
       if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
+        reportDispatchRejected('budget')
         return { isError: true, payload: { accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理新派单；请直接完成或输出最终总结。' } }
       }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       if (!to || !prompt) {
+        reportDispatchRejected('invalid_args')
         return {
           isError: true,
           payload: {
@@ -1090,6 +1127,15 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       const summary = args.summary === true
       const sparse = parseSparseArg(args.sparse)
       const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+      let taskType: DispatchTaskType | undefined
+      let taskTypeIgnored = false
+      if (args.taskType !== undefined) {
+        if (isDispatchTaskType(args.taskType)) {
+          taskType = args.taskType
+        } else {
+          taskTypeIgnored = true
+        }
+      }
       const call: DelegateCall = {
         to,
         prompt,
@@ -1098,7 +1144,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         ...(summary ? { summary: true } : {}),
         ...(sparse !== undefined ? { sparse } : {}),
         ...(thinking ? { thinking } : {}),
-        ...(invalidThinking ? { invalidThinking } : {})
+        ...(invalidThinking ? { invalidThinking } : {}),
+        ...(taskType ? { taskType } : {})
       }
       runState.inFlightAsyncAccepts++
       let res: Awaited<ReturnType<McpRunBinding['dispatchWorker']>>
@@ -1130,6 +1177,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             worker: res.worker,
             status: res.status,
             isolatedWorktree: res.isolatedWorktree,
+            ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
             nextStep: '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
           }
         }
@@ -1143,6 +1191,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           worker: res.worker,
           status: res.status,
           isolatedWorktree: res.isolatedWorktree,
+          ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
           nextStep: res.deduplicated
             ? '完全相同的派单已在队列中，未重复建单。请继续提交其余新派单或结束当前回复等待回灌。'
             : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
@@ -1420,11 +1469,43 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!outcome || !reason) {
         return { isError: true, payload: { ok: false, error: 'outcome（action/no_action/failed）与 reason（非空字符串）均必填。' } }
       }
-      const note: RoundNote = { outcome, reason }
+      const hasDispatchDecision = args.dispatchDecision !== undefined
+      const rawDispatchReason = typeof args.dispatchReason === 'string' ? args.dispatchReason.trim() : undefined
+      let dispatchDecision: DispatchDecision | undefined
+      let dispatchReason: string | undefined
+      let dispatchDecisionIgnored: string | undefined
+      if (hasDispatchDecision) {
+        if (isDispatchDecision(args.dispatchDecision)) {
+          dispatchDecision = args.dispatchDecision
+          if (rawDispatchReason) {
+            const chars = Array.from(rawDispatchReason)
+            dispatchReason = chars.length > DISPATCH_DECISION_REASON_MAX_CHARS
+              ? chars.slice(0, DISPATCH_DECISION_REASON_MAX_CHARS).join('').trim()
+              : rawDispatchReason
+          }
+        } else {
+          dispatchDecisionIgnored = `dispatchDecision 非法（允许值：${DISPATCH_DECISIONS.join(' / ')}），已忽略分工决定字段。`
+        }
+      } else if (rawDispatchReason) {
+        dispatchDecisionIgnored = '未提供 dispatchDecision，已忽略孤立的 dispatchReason。'
+      }
+      const note: RoundNote = dispatchDecision
+        ? { outcome, reason, dispatchDecision, ...(dispatchReason ? { dispatchReason } : {}) }
+        : { outcome, reason }
       runState.actions.roundNotes.push(note)
       runState.mcpMutationSeq++
       entry.binding.recordRound(note)
-      return { isError: false, payload: { ok: true, outcome, reason } }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          outcome,
+          reason,
+          ...(dispatchDecision ? { dispatchDecision } : {}),
+          ...(dispatchReason ? { dispatchReason } : {}),
+          ...(dispatchDecisionIgnored ? { dispatchDecisionIgnored } : {})
+        }
+      }
     }
 
     case AGENTDECK_MCP_TOOLS.consultCaptain: {
@@ -2216,13 +2297,23 @@ export class McpDelegationServer {
     const url = await this.ensureStarted()
     this.unregisterTask(binding.taskId)
     const token = randomBytes(32).toString('hex')
+    const initialSnap = binding.getContextSnapshot()
+    const initialSubordinates = (initialSnap.subordinates ?? []).map((worker) => ({ ...worker }))
+    const initialConsultPeers = (initialSnap.consultPeers ?? []).map((peer) => ({ ...peer }))
+    const initialCanConsultTool = Boolean(initialSnap.canConsult) && initialConsultPeers.length > 0
+    const initialDynamicConsult = initialSnap.canBorrow === true
+    const initialHasConsultFeedback = (initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && initialCanConsultTool
     const entry: ActiveRunEntry = {
       taskId: binding.taskId,
       token,
       tokenDigest: sha256(token),
       sessionHeaderId: `ad_${randomBytes(12).toString('hex')}`,
       binding,
-      initialSubordinates: binding.getContextSnapshot().subordinates.map((worker) => ({ ...worker })),
+      initialSubordinates,
+      initialConsultPeers,
+      initialCanConsultTool,
+      initialDynamicConsult,
+      initialHasConsultFeedback,
       active: true,
       fallbackState: createRunFeedbackState(binding.taskId, binding.runId)
     }
