@@ -93,6 +93,16 @@ try {
     check(sharedRulesMod.WORKSPACE_RULE_PRESETS.length === 6, '内置 6 条防发散预设规则模板')
     check(sharedRulesMod.sanitizeRuleText('第一行\n第二行\x00', 40, true) === '第一行 第二行', 'sanitizeRuleText 剥离控制字符并支持单行折叠')
     check(sharedRulesMod.ruleMatchesRole('all', 'council') && !sharedRulesMod.ruleMatchesRole('worker', 'leader') && !sharedRulesMod.ruleMatchesRole('leader', 'office'), 'ruleMatchesRole 精确区分 all/leader/worker/solo/council/office')
+    check(sharedRulesMod.isLeaderOnlyTarget('leader') && !sharedRulesMod.isLeaderOnlyTarget('all') && !sharedRulesMod.isLeaderOnlyTarget('worker'), 'isLeaderOnlyTarget 准确识别仅队长注入规则')
+    check(
+      !sharedRulesMod.ruleMatchesRole('leader', 'solo')
+      && sharedRulesMod.ruleMatchesRole('leader', 'solo', { isCaptain: true })
+      && !sharedRulesMod.ruleMatchesRole('leader', 'worker', { isCaptain: true })
+      && !sharedRulesMod.ruleMatchesRole('leader', 'council', { isCaptain: true })
+      && !sharedRulesMod.ruleMatchesRole('leader', 'consult', { isCaptain: true })
+      && !sharedRulesMod.ruleMatchesRole('leader', 'office', { isCaptain: true }),
+      'ruleMatchesRole 支持无下属队长顶层会话命中 leader 规则，且绝不下发给 worker/council/consult/office'
+    )
   }
 
   // ================= 2. 双层存储隔离、worktree 归一与屏蔽 =================
@@ -165,6 +175,53 @@ try {
     check(toggled.ok && toggled.entry?.enabled === false, 'setWorkspaceRuleEnabled 停用单条规则')
     check(!(await rulesMod.getActiveWorkspaceRules(sharedDir, repoA)).some((r) => r.id === 'ts-strict-repo-a'), '停用后不再出现在生效规则列表')
 
+    // 全局规则与局部规则均支持原地切换「仅队长注入」开关（target: all <-> leader）
+    const gToggleOn = await rulesMod.upsertWorkspaceRule(sharedDir, '', {
+      scope: 'global',
+      id: 'no-new-deps',
+      title: '禁止擅自新增外部依赖',
+      content: '禁止未审批改动 package.json。',
+      target: 'leader',
+      enabled: true
+    })
+    check(gToggleOn.ok && gToggleOn.entry?.target === 'leader', '全局规则原地切换为仅队长注入成功')
+    const effBWorker = await rulesMod.getActiveWorkspaceRules(sharedDir, repoB, 'worker')
+    const effBLeader = await rulesMod.getActiveWorkspaceRules(sharedDir, repoB, 'leader')
+    const effBCaptainSolo = await rulesMod.getActiveWorkspaceRules(sharedDir, repoB, 'solo', { isCaptain: true })
+    const effBPlainSolo = await rulesMod.getActiveWorkspaceRules(sharedDir, repoB, 'solo')
+    check(
+      !effBWorker.some((r) => r.id === 'no-new-deps')
+      && effBLeader.some((r) => r.id === 'no-new-deps')
+      && effBCaptainSolo.some((r) => r.id === 'no-new-deps')
+      && !effBPlainSolo.some((r) => r.id === 'no-new-deps'),
+      '全局规则开启仅队长注入后，仅对 leader 与队长顶层会话生效，不对 worker 与普通单兵生效'
+    )
+    const gToggleOff = await rulesMod.upsertWorkspaceRule(sharedDir, '', {
+      scope: 'global',
+      id: 'no-new-deps',
+      title: '禁止擅自新增外部依赖',
+      content: '禁止未审批改动 package.json。',
+      target: 'all',
+      enabled: true
+    })
+    check(gToggleOff.ok && gToggleOff.entry?.target === 'all', '全局规则取消仅队长注入恢复为全员生效成功')
+
+    const wToggleOn = await rulesMod.upsertWorkspaceRule(sharedDir, repoA, {
+      scope: 'workspace',
+      id: 'ts-strict-repo-a',
+      title: '零运行时 npm 依赖',
+      content: '热更主链路严禁引入第三方运行时包。',
+      target: 'leader',
+      enabled: true
+    })
+    check(wToggleOn.ok && wToggleOn.entry?.target === 'leader', '局部规则原地切换为仅队长注入成功')
+    const effAWorker = await rulesMod.getActiveWorkspaceRules(sharedDir, repoA, 'worker')
+    const effALeader = await rulesMod.getActiveWorkspaceRules(sharedDir, repoA, 'leader')
+    check(
+      !effAWorker.some((r) => r.id === 'ts-strict-repo-a') && effALeader.some((r) => r.id === 'ts-strict-repo-a'),
+      '局部规则开启仅队长注入后仅对队长生效'
+    )
+
     // 上限 20 条（在 repoB 测试）
     for (let i = 1; i <= sharedRulesMod.WORKSPACE_RULES_MAX_WORKSPACE; i++) {
       await rulesMod.upsertWorkspaceRule(sharedDir, repoB, {
@@ -228,6 +285,13 @@ try {
     })
     await rulesMod.upsertWorkspaceRule(sharedDir, '', {
       scope: 'global',
+      id: 'global-leader-only',
+      title: '全局仅队长拆解把关',
+      content: '跨工作区仅注入给队长的拆解约束。',
+      target: 'leader'
+    })
+    await rulesMod.upsertWorkspaceRule(sharedDir, '', {
+      scope: 'global',
       id: 'global-muted',
       title: '本项目被屏蔽规则',
       content: '这条不应在 repo-e2e 出现。',
@@ -257,10 +321,11 @@ try {
     })
 
     const store = new TaskStore(storeDir)
-    const leadAgent = { id: 'ag_l', name: 'Lead', backend: 'nativeMcp', role: '领队', subordinates: ['ag_w'] }
+    const leadAgent = { id: 'ag_l', name: 'Lead', backend: 'nativeMcp', role: '领队', subordinates: ['ag_w', 'ag_cap'] }
     const workerAgent = { id: 'ag_w', name: 'Worker', backend: 'nativeMcp', role: '开发' }
+    const soloCaptainAgent = { id: 'ag_cap', name: 'SoloCaptain', backend: 'nativeMcp', role: '技术队长' }
     const fallbackAgent = { id: 'ag_fb', name: 'FallbackSolo', backend: 'fallbackMcp', role: '单兵' }
-    const team = [leadAgent, workerAgent, fallbackAgent]
+    const team = [leadAgent, workerAgent, soloCaptainAgent, fallbackAgent]
     const captured = {}
 
     const nativeMcp = {
@@ -274,7 +339,11 @@ try {
         const task = store.get(taskId)
         const list1 = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
         const ctx1 = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 2)
-        const roleTag = task?.council ? 'council' : task?.parentTaskId ? 'worker' : 'leader'
+        const roleTag = task?.council
+          ? 'council'
+          : task?.parentTaskId
+            ? (task.agentId === 'ag_cap' ? 'captainAsWorker' : 'worker')
+            : (task?.agentId === 'ag_cap' ? 'soloCaptain' : 'leader')
         captured[roleTag] = {
           systemPrompt: systemPrompt ?? '',
           tools1Json: JSON.stringify(list1.json.result.tools),
@@ -325,6 +394,16 @@ try {
     runner.enqueue(workerTask)
     await waitForStatus(store, workerTask.id, ['done', 'failed'])
 
+    // 无下属但角色为队长的顶层任务（应命中全局与局部的仅队长注入规则）
+    const soloCaptainTask = store.create({ title: '无下属队长规则测试', prompt: '执行', workdir: repoDir, backend: 'nativeMcp', agentId: 'ag_cap' })
+    runner.enqueue(soloCaptainTask)
+    await waitForStatus(store, soloCaptainTask.id, ['done', 'failed'])
+
+    // 同一无下属队长被派为队员子任务（不应命中仅队长注入规则）
+    const captainAsWorkerTask = store.create({ title: '队长做子任务规则测试', prompt: '子任务', workdir: repoDir, backend: 'nativeMcp', agentId: 'ag_cap', parentTaskId: leadTask.id })
+    runner.enqueue(captainAsWorkerTask)
+    await waitForStatus(store, captainAsWorkerTask.id, ['done', 'failed'])
+
     // 脑内会议参会成员任务
     const councilTask = store.create({
       title: '会诊规则测试',
@@ -346,13 +425,16 @@ try {
     const l = captured.leader
     check(
       l.systemPrompt.includes('全局禁止新增依赖')
+      && l.systemPrompt.includes('全局仅队长拆解把关')
       && l.systemPrompt.includes('领队架构把关规则')
       && !l.systemPrompt.includes('本项目被屏蔽规则')
       && !l.systemPrompt.includes('队员最小改动规则'),
-      'leader 的原生 systemPrompt 精确包含全局 all + 领队专属规则，剔除屏蔽与 worker 专属规则'
+      'leader 的原生 systemPrompt 精确包含全局 all + 全局/局部仅队长规则，剔除屏蔽与 worker 专属规则'
     )
     check(
-      l.ctxUserRules.some((r) => r.id === 'global-all') && l.ctxUserRules.some((r) => r.id === 'ws-leader')
+      l.ctxUserRules.some((r) => r.id === 'global-all')
+      && l.ctxUserRules.some((r) => r.id === 'global-leader-only')
+      && l.ctxUserRules.some((r) => r.id === 'ws-leader')
       && !l.ctxUserRules.some((r) => r.id === 'global-muted'),
       'agentdeck_context 返回过滤后的当前角色生效规则列表'
     )
@@ -362,21 +444,43 @@ try {
     check(
       w.systemPrompt.includes('全局禁止新增依赖')
       && w.systemPrompt.includes('队员最小改动规则')
+      && !w.systemPrompt.includes('全局仅队长拆解把关')
       && !w.systemPrompt.includes('领队架构把关规则'),
-      'worker 的原生 systemPrompt 精确包含 global all + worker 专属规则'
+      'worker 的原生 systemPrompt 精确包含 global all + worker 专属规则，剔除全局与局部仅队长规则'
+    )
+
+    const sc = captured.soloCaptain
+    check(
+      sc.systemPrompt.includes('全局禁止新增依赖')
+      && sc.systemPrompt.includes('全局仅队长拆解把关')
+      && sc.systemPrompt.includes('领队架构把关规则')
+      && !sc.systemPrompt.includes('队员最小改动规则'),
+      '无下属的队长顶层会话同样命中全局与局部仅队长注入规则'
+    )
+
+    const cw = captured.captainAsWorker
+    check(
+      cw.systemPrompt.includes('全局禁止新增依赖')
+      && !cw.systemPrompt.includes('全局仅队长拆解把关')
+      && !cw.systemPrompt.includes('领队架构把关规则'),
+      '队长身份作为子任务队员执行时不注入全局与局部仅队长规则'
     )
 
     const c = captured.council
     check(
       c.systemPrompt.includes('全局禁止新增依赖')
       && c.systemPrompt.includes('会诊红队视角规则')
+      && !c.systemPrompt.includes('全局仅队长拆解把关')
       && !c.systemPrompt.includes('领队架构把关规则'),
-      'council 参会成员的原生 systemPrompt 精确包含 global all + council 专属规则'
+      'council 参会成员的原生 systemPrompt 精确包含 global all + council 专属规则，剔除全局与局部仅队长规则'
     )
 
     check(
-      captured.fallbackInstructions.includes('全局禁止新增依赖') && !captured.fallbackInstructions.includes('本项目被屏蔽规则'),
-      'fallback+mcp 后端通过 MCP initialize.instructions 收到同样过滤后的开发规则'
+      captured.fallbackInstructions.includes('全局禁止新增依赖')
+      && !captured.fallbackInstructions.includes('本项目被屏蔽规则')
+      && !captured.fallbackInstructions.includes('全局仅队长拆解把关')
+      && !captured.fallbackInstructions.includes('领队架构把关规则'),
+      'fallback+mcp 普通单兵通过 MCP initialize.instructions 收到 all 规则且不含仅队长规则'
     )
 
     await runner.shutdown()

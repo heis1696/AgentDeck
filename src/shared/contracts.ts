@@ -50,6 +50,7 @@ export type {
 export type { MeetingCreateInput } from './meeting'
 export type {
   EffectiveWorkspaceRule,
+  RuleMatchContext,
   RuleScope,
   RuleTarget,
   WorkspaceRuleEntry,

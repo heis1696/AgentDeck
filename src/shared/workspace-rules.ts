@@ -137,13 +137,24 @@ export function sanitizeRuleText(text: unknown, maxChars: number, singleLine = f
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
 }
 
+export interface RuleMatchContext {
+  /** 当前任务是否由队长身份执行顶层会话（涵盖角色为队长/领队但尚未配置下属的队长） */
+  isCaptain?: boolean
+}
+
+export function isLeaderOnlyTarget(target: RuleTarget): boolean {
+  return target === 'leader'
+}
+
 /** 判定条目的 target 是否命中当前 HostRoleKind */
 export function ruleMatchesRole(
   target: RuleTarget,
-  roleKind: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult'
+  roleKind: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult',
+  ctx?: RuleMatchContext
 ): boolean {
   if (target === 'all') return true
   if (roleKind === 'office' || roleKind === 'consult') return false
+  if (target === 'leader' && roleKind === 'solo' && ctx?.isCaptain) return true
   return target === roleKind
 }
 
@@ -152,18 +163,19 @@ export function resolveEffectiveRules(
   globalRules: ReadonlyArray<WorkspaceRuleEntry>,
   workspaceRules: ReadonlyArray<WorkspaceRuleEntry>,
   mutedGlobalIds: ReadonlyArray<string>,
-  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult'
+  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult',
+  ctx?: RuleMatchContext
 ): EffectiveWorkspaceRule[] {
   const muted = new Set(mutedGlobalIds)
   const effective: EffectiveWorkspaceRule[] = []
   for (const r of globalRules) {
     if (!r.enabled || muted.has(r.id)) continue
-    if (roleKind && !ruleMatchesRole(r.target, roleKind)) continue
+    if (roleKind && !ruleMatchesRole(r.target, roleKind, ctx)) continue
     effective.push({ ...r, scope: 'global' })
   }
   for (const r of workspaceRules) {
     if (!r.enabled) continue
-    if (roleKind && !ruleMatchesRole(r.target, roleKind)) continue
+    if (roleKind && !ruleMatchesRole(r.target, roleKind, ctx)) continue
     effective.push({ ...r, scope: 'workspace' })
   }
   return effective

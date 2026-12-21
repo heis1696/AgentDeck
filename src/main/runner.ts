@@ -1862,7 +1862,11 @@ export class TaskRunner {
       ? resolveBorrowableAgents(me, team, { workspaceKey, availableBackends: new Set(this.backends.keys()), issueMembers })
       : []
     const canBorrow = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && this.opts().borrowEnabled !== false && (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
-    const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
+    const isCaptainSession = !isWorker && !isCouncil && !isConsult && !office && !isInvestigation && !isBorrowReadonly && task.backend !== 'dsh'
+      && (subs.length > 0 || (!!me?.role && /队长|领队|captain|leader/i.test(me.role)))
+    const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) =>
+      ruleMatchesRole(r.target, roleKind, { isCaptain: isCaptainSession })
+    )
     return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, readOnlyWorkspace, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, issueMembers, canBorrow, activeRules, transport, sysMode, subs, extraSubs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 

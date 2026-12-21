@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BookMarked, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
+import { BookMarked, Crown, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
 import {
   workspaceMemoryDelete,
   workspaceMemoryList,
@@ -36,6 +36,7 @@ import {
   WORKSPACE_RULES_MAX_GLOBAL,
   WORKSPACE_RULES_MAX_WORKSPACE,
   estimateRulesChars,
+  isLeaderOnlyTarget,
   resolveEffectiveRules
 } from '../../../shared/workspace-rules'
 import { ui } from '../ui/interaction-center'
@@ -57,7 +58,7 @@ const FRESHNESS_LABEL: Record<'fresh' | 'drifted' | 'broken', string> = {
 
 const TARGET_LABEL: Record<RuleTarget, string> = {
   all: '全员生效',
-  leader: '仅领队',
+  leader: '仅队长注入',
   worker: '仅执行队员',
   solo: '仅单兵',
   council: '仅脑内会议'
@@ -73,6 +74,8 @@ interface MemoryDraft {
   pinned: boolean
 }
 
+type NonLeaderRuleTarget = Exclude<RuleTarget, 'leader'>
+
 interface RuleDraft {
   mode: 'create' | 'edit'
   scope: RuleScope
@@ -80,6 +83,7 @@ interface RuleDraft {
   title: string
   content: string
   target: RuleTarget
+  previousTarget: NonLeaderRuleTarget
   enabled: boolean
 }
 
@@ -95,14 +99,16 @@ function emptyMemoryDraft(): MemoryDraft {
   }
 }
 
-function emptyRuleDraft(hasDir: boolean, preset?: WorkspaceRulePreset): RuleDraft {
+function emptyRuleDraft(hasDir: boolean, preset?: WorkspaceRulePreset, defaultScope?: RuleScope): RuleDraft {
+  const target: RuleTarget = preset?.target ?? 'all'
   return {
     mode: 'create',
-    scope: hasDir ? 'workspace' : 'global',
+    scope: defaultScope ?? (hasDir ? 'workspace' : 'global'),
     id: preset?.id ?? '',
     title: preset?.title ?? '',
     content: preset?.content ?? '',
-    target: preset?.target ?? 'all',
+    target,
+    previousTarget: target !== 'leader' ? target : 'all',
     enabled: true
   }
 }
@@ -263,6 +269,13 @@ export function WorkspaceContextPanel({
     [effectiveRules]
   )
 
+  const leaderOnlyCount = useMemo(
+    () => effectiveRules.filter((rule) => isLeaderOnlyTarget(rule.target)).length,
+    [effectiveRules]
+  )
+
+  const defaultRuleScope: RuleScope = scopeMode === 'global' ? 'global' : (hasDir ? 'workspace' : 'global')
+
   const saveMemDraft = async () => {
     if (!memDraft || busy || !hasDir) return
     const title = memDraft.title.trim()
@@ -416,6 +429,40 @@ export function WorkspaceContextPanel({
     }
   }
 
+  const toggleRuleLeaderOnly = async (scope: RuleScope, rule: WorkspaceRuleEntry) => {
+    if (busy) return
+    const nextTarget: RuleTarget = isLeaderOnlyTarget(rule.target) ? 'all' : 'leader'
+    setBusy(true)
+    try {
+      const res = await workspaceRulesUpsert(hasDir ? dir : '', {
+        scope,
+        id: rule.id,
+        title: rule.title,
+        content: rule.content,
+        target: nextTarget,
+        enabled: rule.enabled
+      })
+      if (!res.ok) {
+        ui.toast.error(res.error ?? '切换限定队长注入状态失败')
+        return
+      }
+      ui.toast.success(nextTarget === 'leader' ? '已设为「仅队长注入」' : '已取消「仅队长注入」，改为全员生效')
+      setRuleDraft((curr) =>
+        curr && curr.mode === 'edit' && curr.scope === scope && curr.id === rule.id
+          ? {
+              ...curr,
+              target: nextTarget,
+              previousTarget: nextTarget === 'leader' ? curr.previousTarget : nextTarget
+            }
+          : curr
+      )
+      await loadAll()
+      onChanged?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const toggleGlobalMuted = async (rule: WorkspaceRuleEntry) => {
     if (busy || !hasDir) return
     const nextMuted = !mutedSet.has(rule.id)
@@ -476,6 +523,7 @@ export function WorkspaceContextPanel({
 
   const renderRuleCard = (scope: RuleScope, rule: WorkspaceRuleEntry) => {
     const isMutedHere = scope === 'global' && hasDir && mutedSet.has(rule.id)
+    const isLeaderOnly = isLeaderOnlyTarget(rule.target)
     const cardCls = isMutedHere
       ? 'wm-card is-muted'
       : !rule.enabled
@@ -487,7 +535,10 @@ export function WorkspaceContextPanel({
           <span className={scope === 'global' ? 'wm-badge is-global' : 'wm-badge is-workspace'}>
             {scope === 'global' ? '全局' : '项目'}
           </span>
-          <span className="wm-badge is-target">{TARGET_LABEL[rule.target]}</span>
+          <span className={isLeaderOnly ? 'wm-badge is-leader' : 'wm-badge is-target'}>
+            {isLeaderOnly && <Crown size={11} aria-hidden="true" />}
+            {TARGET_LABEL[rule.target]}
+          </span>
           {!rule.enabled && <span className="wm-badge is-muted">已停用</span>}
           {isMutedHere && <span className="wm-badge is-muted">本项目已屏蔽</span>}
           <strong className="wm-card-title">{rule.title}</strong>
@@ -505,6 +556,18 @@ export function WorkspaceContextPanel({
               </button>
             )}
             {(scopeMode !== 'workspace' || scope !== 'global') && <>
+            <button
+              type="button"
+              className={isLeaderOnly ? 'wm-leader-toggle is-active' : 'wm-leader-toggle'}
+              aria-pressed={isLeaderOnly}
+              disabled={busy}
+              onClick={() => void toggleRuleLeaderOnly(scope, rule)}
+              title={isLeaderOnly ? '当前仅队长注入（点击改为全员生效）' : '点击设为仅队长注入（仅队长会话生效，不注入给队员与分身）'}
+              aria-label={isLeaderOnly ? '取消仅队长注入' : '设为仅队长注入'}
+            >
+              <Crown size={12} aria-hidden="true" />
+              <span>仅队长</span>
+            </button>
             <button
               type="button"
               className={rule.enabled ? 'icon-btn is-pinned' : 'icon-btn'}
@@ -526,6 +589,7 @@ export function WorkspaceContextPanel({
                   title: rule.title,
                   content: rule.content,
                   target: rule.target,
+                  previousTarget: rule.target !== 'leader' ? rule.target : 'all',
                   enabled: rule.enabled
                 })
               }}
@@ -548,7 +612,7 @@ export function WorkspaceContextPanel({
         </div>
         <p className="wm-card-content">{rule.content}</p>
         <div className="wm-card-meta">
-          <span>仅用户可编辑 · 直注系统提示</span>
+          <span>{isLeaderOnly ? '仅队长会话注入 · 不下发给队员与分身' : '仅用户可编辑 · 直注系统提示'}</span>
           <span>更新：{formatTime(rule.updatedAt)}</span>
         </div>
       </li>
@@ -571,7 +635,7 @@ export function WorkspaceContextPanel({
           </div>
           <div className="wm-head-actions">
             {activeTab === 'rules' ? (
-              <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir))} disabled={busy}>
+              <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir, undefined, defaultRuleScope))} disabled={busy}>
                 <Plus size={13} aria-hidden="true" /> 新建规则
               </button>
             ) : (
@@ -630,7 +694,7 @@ export function WorkspaceContextPanel({
         {mode === 'page' && (
           <div className="wm-tabs-actions">
             {activeTab === 'rules' ? (
-              <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir))} disabled={busy}>
+              <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir, undefined, defaultRuleScope))} disabled={busy}>
                 <Plus size={13} aria-hidden="true" /> 新建规则
               </button>
             ) : (
@@ -659,7 +723,9 @@ export function WorkspaceContextPanel({
         <>
           <div className="wm-rules-bar">
             <span className={estimatedRuleChars > WORKSPACE_RULES_INJECT_MAX_CHARS ? 'wm-budget is-warn' : 'wm-budget'}>
-              注入预算 {estimatedRuleChars}/{WORKSPACE_RULES_INJECT_MAX_CHARS} 字 · 全角色系统层强约束（Agent 不可改）
+              注入预算 {estimatedRuleChars}/{WORKSPACE_RULES_INJECT_MAX_CHARS} 字
+              {leaderOnlyCount > 0 ? ` · 含 ${leaderOnlyCount} 条仅队长注入` : ''}
+              {' · '}系统层强约束（Agent 不可改）
             </span>
             <button
               type="button"
@@ -684,7 +750,7 @@ export function WorkspaceContextPanel({
                       void addGlobalPreset(preset)
                       return
                     }
-                    setRuleDraft(emptyRuleDraft(hasDir, preset))
+                    setRuleDraft(emptyRuleDraft(hasDir, preset, defaultRuleScope))
                     setPresetsOpen(false)
                   }}
                 >
@@ -712,7 +778,14 @@ export function WorkspaceContextPanel({
                   <span>适用角色</span>
                   <select
                     value={ruleDraft.target}
-                    onChange={(e) => setRuleDraft({ ...ruleDraft, target: e.target.value as RuleTarget })}
+                    onChange={(e) => {
+                      const nextTarget = e.target.value as RuleTarget
+                      setRuleDraft({
+                        ...ruleDraft,
+                        target: nextTarget,
+                        previousTarget: nextTarget === 'leader' ? ruleDraft.previousTarget : nextTarget
+                      })
+                    }}
                   >
                     {RULE_TARGETS.map((t) => (
                       <option key={t} value={t}>{TARGET_LABEL[t]}</option>
@@ -751,14 +824,31 @@ export function WorkspaceContextPanel({
                 />
               </label>
               <div className="wm-editor-foot">
-                <label className="wm-pin-check">
-                  <input
-                    type="checkbox"
-                    checked={ruleDraft.enabled}
-                    onChange={(e) => setRuleDraft({ ...ruleDraft, enabled: e.target.checked })}
-                  />
-                  <span>立即启用规则</span>
-                </label>
+                <div className="wm-editor-toggles">
+                  <label className="wm-pin-check">
+                    <input
+                      type="checkbox"
+                      checked={ruleDraft.enabled}
+                      onChange={(e) => setRuleDraft({ ...ruleDraft, enabled: e.target.checked })}
+                    />
+                    <span>立即启用规则</span>
+                  </label>
+                  <label
+                    className={isLeaderOnlyTarget(ruleDraft.target) ? 'wm-pin-check is-leader-check is-active' : 'wm-pin-check is-leader-check'}
+                    title="开启后仅注入给队长会话，不注入给执行队员、单兵与脑内会议"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isLeaderOnlyTarget(ruleDraft.target)}
+                      onChange={(e) => setRuleDraft({
+                        ...ruleDraft,
+                        target: e.target.checked ? 'leader' : ruleDraft.previousTarget
+                      })}
+                    />
+                    <Crown size={12} aria-hidden="true" />
+                    <span>限定仅队长注入</span>
+                  </label>
+                </div>
                 <div className="wm-editor-actions">
                   <button type="button" className="btn" onClick={() => setRuleDraft(null)} disabled={busy}>取消</button>
                   <button type="button" className="btn primary" onClick={() => void saveRuleDraft()} disabled={busy}>

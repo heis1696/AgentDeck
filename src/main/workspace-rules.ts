@@ -15,6 +15,7 @@ import {
   resolveEffectiveRules,
   sanitizeRuleText,
   type EffectiveWorkspaceRule,
+  type RuleMatchContext,
   type RuleScope,
   type WorkspaceRuleEntry,
   type WorkspaceRuleUpsertInput,
@@ -487,11 +488,12 @@ export async function ensureWorkspaceRulesDir(sharedDir: string, workdir?: strin
 export async function getActiveWorkspaceRules(
   sharedDir: string,
   workdir?: string,
-  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council'
+  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult',
+  ctx?: RuleMatchContext
 ): Promise<EffectiveWorkspaceRule[]> {
   const listed = await listWorkspaceRules(sharedDir, workdir)
   if (!listed.ok && listed.globalRules.length === 0) return []
-  const effective = resolveEffectiveRules(listed.globalRules, listed.workspaceRules, listed.mutedGlobalIds, roleKind)
+  const effective = resolveEffectiveRules(listed.globalRules, listed.workspaceRules, listed.mutedGlobalIds, roleKind, ctx)
   return effective.map((r) => ({
     ...r,
     title: escapeProtocolLiterals(r.title),
