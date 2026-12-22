@@ -106,7 +106,7 @@ export function DispatchFactStrip({
   const hasRejections = !hasUnavailable && Boolean(detail.rejections && detail.rejections.count > 0)
   const hasInvestigations = !hasUnavailable && detail.investigations > 0
   const hasDecision = !hasUnavailable && Boolean(detail.decision)
-  const hasHistory = !hasUnavailable && Boolean(
+  const hasHistory = !hasUnavailable && summary.counts.created === 0 && Boolean(
     detail.history && (detail.history.latestRecords.length > 0 || detail.history.totalCreated > 0)
   )
   const hasPruned = !hasUnavailable && detail.recordsPruned > 0

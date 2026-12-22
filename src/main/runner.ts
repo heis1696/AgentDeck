@@ -5503,13 +5503,14 @@ export class TaskRunner {
     let userSpanStamp: RequestSpanStamp | undefined
     if (!this.isDispatchIdentityExempt(claimed)) {
       const existingSpanId = claimed.requestSpanId?.trim() || undefined
-      const isOrdinaryTopLevel = !claimed.parentTaskId && !claimed.continuesFrom
+      // 任何无 parentTaskId 的顶层任务（含来源无跨度的接力/转接后继）首跑无跨度时都新建跨度；子任务保持无戳
+      const isTopLevel = !claimed.parentTaskId
       const leaderCapable = this.isLeaderCapable(claimed, backend)
       let resolvedSpanId = existingSpanId
       let resolvedSegmentId = claimed.segmentId?.trim() || undefined
       let openedNewSpan = false
       let pointerOk = true
-      if (!resolvedSpanId && isOrdinaryTopLevel) {
+      if (!resolvedSpanId && isTopLevel) {
         resolvedSpanId = createRequestSpanId()
         resolvedSegmentId = resolvedSegmentId || deriveSegmentId(claimed.id)
         openedNewSpan = true

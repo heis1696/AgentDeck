@@ -130,6 +130,7 @@ const [
   { IssueStore },
   { TaskService },
   runnerMod,
+  transferMod,
   { registerTaskIpc },
   { startSidecarServer },
   identityMod,
@@ -139,6 +140,7 @@ const [
   bundleMod('src/main/issue-store.ts', 'issue-store.cjs'),
   bundleMod('src/main/task-service.ts', 'task-service.cjs'),
   bundleMod('src/main/runner.ts', 'runner.cjs'),
+  bundleMod('src/main/transfer.ts', 'transfer.cjs'),
   bundleMod('src/main/ipc/tasks.ts', 'ipc-tasks.cjs', [electronStub]),
   bundleMod('src/main/sidecar-server.ts', 'sidecar-server.cjs', [fakeZcodePlugin]),
   bundleMod('src/shared/dispatch-identity.ts', 'dispatch-identity.cjs'),
@@ -1431,6 +1433,204 @@ try {
       '28d childRunId 优先取审核版本期望中的 runId')
 
     void capturedEndpoint
+    await runner.shutdown()
+  }
+
+  // =========================================================================
+  // P-1 遗留修复：接力/转接后继首跑跨度规则（断言 a、b、c、d）
+  // =========================================================================
+  console.log('P-1 遗留修复：来源无跨度的接力/转接后继首跑开新跨度、有跨度接力沿用、无跨度父单子任务无戳：')
+  {
+    const dir = mkTempDir('p1-legacy-relay-')
+    const store = new TaskStore(dir)
+    const issueStore = new IssueStore(dir)
+    const service = new TaskService({ store, issueStore })
+    const runner = new TaskRunner(
+      store,
+      new Map([['fake', makeSimpleBackend('fake')], ['worker', makeSimpleBackend('worker')]]),
+      () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false })
+    )
+    runner.attachTeam(() => LEADER_TEAM)
+    runner.attachTaskCreator(service)
+
+    // a. 来源任务没有 requestSpanId 的接力后继（createHandoffTask 建出）首次启动
+    const legacyRelaySource = store.create({
+      title: '升级前无跨度源任务',
+      prompt: '旧需求',
+      workdir: '',
+      backend: 'fake',
+      agentId: 'L1',
+      issueId: 'iss_p1_fix_a'
+    })
+    store.update(legacyRelaySource.id, { status: 'done', runId: 'run_legacy_a', endedAt: Date.now() })
+    ok(legacyRelaySource.requestSpanId === undefined, 'a 前置：来源任务无 requestSpanId')
+    const handoffFromLegacy = service.createHandoffTask({
+      sourceTaskId: legacyRelaySource.id,
+      issueId: 'iss_p1_fix_a',
+      brief: '阶段二：接力无跨度旧任务',
+      start: 'auto'
+    })
+    ok(
+      !!handoffFromLegacy
+      && handoffFromLegacy.continuesFrom === legacyRelaySource.id
+      && handoffFromLegacy.parentTaskId === undefined
+      && handoffFromLegacy.requestSpanId === undefined,
+      'a 前置：createHandoffTask 建出的后继带 continuesFrom 且创建期无 requestSpanId'
+    )
+    runner.enqueue(handoffFromLegacy)
+    const finA = await waitTerminal(store, handoffFromLegacy.id)
+    const userEvA = store.readEvents(handoffFromLegacy.id).find((e) => e.kind === 'user')
+    const stampA = extractRequestSpanStamp(userEvA)
+    const spanA = finA?.dispatchLedger?.spans?.[0]
+    ok(finA?.status === 'done', 'a 来源无跨度接力后继首跑完成')
+    ok(typeof finA?.requestSpanId === 'string' && finA.requestSpanId.startsWith('rsp_'), 'a 首跑生成新的 requestSpanId')
+    ok(finA?.segmentId === deriveSegmentId(handoffFromLegacy.id), 'a 首跑使用自身的 segmentId')
+    ok(stampA?.id === finA?.requestSpanId && stampA?.opened === true && stampA?.leaderCapable === true, 'a 首条 user 事件带 opened+leaderCapable 戳')
+    ok(
+      finA?.dispatchLedger?.spans?.length === 1
+      && spanA?.id === finA?.requestSpanId
+      && spanA?.segmentId === finA?.segmentId
+      && spanA?.origin === 'create'
+      && spanA?.leaderCapable === true,
+      'a 账里有 origin=create 的跨度'
+    )
+
+    // b. 来源任务有 requestSpanId 的接力后继首次启动：沿用来源跨度，user 事件不带 opened，账里 origin='inherited'
+    const stampedSource = service.create({
+      title: '带跨度源任务',
+      prompt: '有跨度的首棒',
+      workdir: '',
+      backend: 'fake',
+      agentId: 'L1'
+    })
+    runner.enqueue(stampedSource)
+    const stampedSourceFin = await waitTerminal(store, stampedSource.id)
+    const sourceSpanId = stampedSourceFin?.requestSpanId
+    ok(typeof sourceSpanId === 'string' && sourceSpanId.startsWith('rsp_'), 'b 前置：来源任务已有 requestSpanId')
+    const handoffFromStamped = service.createHandoffTask({
+      sourceTaskId: stampedSource.id,
+      issueId: stampedSource.issueId,
+      brief: '阶段二：继承来源跨度',
+      start: 'auto'
+    })
+    ok(
+      !!handoffFromStamped
+      && handoffFromStamped.requestSpanId === sourceSpanId
+      && handoffFromStamped.segmentId === deriveSegmentId(handoffFromStamped.id),
+      'b 前置：接力后继创建期已继承来源 requestSpanId 与自身 segmentId'
+    )
+    runner.enqueue(handoffFromStamped)
+    const finB = await waitTerminal(store, handoffFromStamped.id)
+    const userEvB = store.readEvents(handoffFromStamped.id).find((e) => e.kind === 'user')
+    const stampB = extractRequestSpanStamp(userEvB)
+    const spanB = finB?.dispatchLedger?.spans?.[0]
+    ok(
+      finB?.status === 'done'
+      && finB?.requestSpanId === sourceSpanId
+      && finB?.segmentId === deriveSegmentId(handoffFromStamped.id)
+      && finB?.segmentId !== stampedSourceFin?.segmentId,
+      'b 首跑沿用来源 requestSpanId 且保持自身 segmentId'
+    )
+    ok(stampB?.id === sourceSpanId && stampB?.opened === undefined && stampB?.leaderCapable === true, 'b 首条 user 事件沿用来源跨度且不带 opened')
+    ok(
+      finB?.dispatchLedger?.spans?.length === 1
+      && spanB?.id === sourceSpanId
+      && spanB?.segmentId === finB?.segmentId
+      && spanB?.origin === 'inherited'
+      && spanB?.leaderCapable === true,
+      'b 账里为 origin=inherited 的跨度'
+    )
+
+    // c. 来源没有跨度的跨队长转接后继首次启动：同 a
+    const legacyTransferSource = store.create({
+      title: '升级前无跨度转接源',
+      prompt: '旧转接源任务',
+      workdir: '',
+      backend: 'fake',
+      agentId: 'SOLO',
+      issueId: 'iss_p1_fix_c'
+    })
+    store.update(legacyTransferSource.id, { status: 'done', runId: 'run_legacy_c', endedAt: Date.now() })
+    const transferRes = transferMod.resolveTransferTask(store, {
+      sourceTaskId: legacyTransferSource.id,
+      issueId: 'iss_p1_fix_c',
+      expectedRunId: 'run_legacy_c',
+      title: '跨队长转接后继',
+      prompt: '承接无跨度旧任务',
+      workdir: '',
+      agentId: 'L1',
+      backend: 'fake',
+      handoff: '交接摘要',
+      transfer: {
+        fromTaskId: legacyTransferSource.id,
+        fromAgentId: 'SOLO',
+        toAgentId: 'L1',
+        fromBackend: 'fake',
+        toBackend: 'fake',
+        transferredAt: Date.now()
+      }
+    })
+    ok(
+      transferRes.ok === true
+      && transferRes.task.continuesFrom === legacyTransferSource.id
+      && transferRes.task.parentTaskId === undefined
+      && transferRes.task.requestSpanId === undefined,
+      'c 前置：resolveTransferTask 建出的转接后继带 continuesFrom 且创建期无 requestSpanId'
+    )
+    runner.enqueue(transferRes.task)
+    const finC = await waitTerminal(store, transferRes.task.id)
+    const userEvC = store.readEvents(transferRes.task.id).find((e) => e.kind === 'user')
+    const stampC = extractRequestSpanStamp(userEvC)
+    const spanC = finC?.dispatchLedger?.spans?.[0]
+    ok(finC?.status === 'done', 'c 来源无跨度转接后继首跑完成')
+    ok(typeof finC?.requestSpanId === 'string' && finC.requestSpanId.startsWith('rsp_'), 'c 首跑生成新的 requestSpanId')
+    ok(finC?.segmentId === deriveSegmentId(transferRes.task.id), 'c 首跑使用自身的 segmentId')
+    ok(stampC?.id === finC?.requestSpanId && stampC?.opened === true && stampC?.leaderCapable === true, 'c 首条 user 事件带 opened+leaderCapable 戳')
+    ok(
+      finC?.dispatchLedger?.spans?.length === 1
+      && spanC?.id === finC?.requestSpanId
+      && spanC?.segmentId === finC?.segmentId
+      && spanC?.origin === 'create'
+      && spanC?.leaderCapable === true,
+      'c 账里有 origin=create 的跨度'
+    )
+
+    // d. 父单没有跨度的子任务首次启动：仍然无戳、无账
+    const legacyParent = store.create({
+      title: '升级前无跨度父单',
+      prompt: '旧父单',
+      workdir: '',
+      backend: 'fake',
+      agentId: 'L1'
+    })
+    store.update(legacyParent.id, { status: 'done', runId: 'run_legacy_d', endedAt: Date.now() })
+    const legacyChild = service.createChildTask({
+      title: '无跨度父单子任务',
+      prompt: '执行子任务',
+      workdir: '',
+      backend: 'worker',
+      agentId: 'W1',
+      parentTaskId: legacyParent.id,
+      workerIndex: 1
+    })
+    ok(
+      legacyChild.parentTaskId === legacyParent.id
+      && legacyChild.requestSpanId === undefined
+      && legacyChild.segmentId === undefined,
+      'd 前置：无跨度父单的子任务创建期无 requestSpanId 与 segmentId'
+    )
+    runner.enqueue(legacyChild)
+    const finD = await waitTerminal(store, legacyChild.id)
+    const userEvD = store.readEvents(legacyChild.id).find((e) => e.kind === 'user')
+    ok(finD?.status === 'done', 'd 无跨度父单的子任务首跑完成')
+    ok(
+      finD?.requestSpanId === undefined
+      && finD?.segmentId === undefined
+      && finD?.dispatchLedger === undefined,
+      'd 子任务首跑后仍无 requestSpanId / segmentId / dispatchLedger'
+    )
+    ok(!!userEvD && userEvD.data === undefined && extractRequestSpanStamp(userEvD) === null, 'd 子任务首条 user 事件仍无跨度戳')
+
     await runner.shutdown()
   }
 } finally {

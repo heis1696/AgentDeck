@@ -133,6 +133,16 @@ const mixedSummary = makeSummary({
   headline: '已建单 3 · 建单失败 1',
   sub: '未受理 1',
   tone: 'warn',
+  counts: {
+    created: 3,
+    buildFailed: 1,
+    preparing: 0,
+    abandoned: 1,
+    rejected: 2,
+    investigations: 2,
+    recordsPruned: 3,
+    historyCreated: 5
+  },
   detail: {
     records: [
       { dispatchId: 'dsp_1', batchId: 'bat_1', channel: 'mcp', to: 'N基米', promptExcerpt: '战士技能「裂地斩」', state: 'linked', childTaskId: 'c1', childStatus: 'running', statusLabel: '执行中', statusTone: 'running', acceptedAt: NOW, attemptCount: 1, followUpCount: 0 },
@@ -199,19 +209,15 @@ assert.equal(actionRows.length, 3, '仅带 childTaskId 的 3 条开发派单整�
 await click(actionRows[0])
 assert.deepEqual(openedIds, ['c1'], '点击整行调用 onOpenChild(childTaskId)')
 
-// 验证未受理、只读调查、领队说明、历史交付（封顶 3 条 + 另有 N 张 + 打开入口）、归档提示
+// 验证未受理、只读调查、领队说明、归档提示；且因 counts.created >= 1，即使带 detail.history 也不渲染「最近一批交付」分节（断言 e）
 assert.ok(body.textContent.includes('未受理 2'))
 assert.ok(body.textContent.includes('护栏拒绝') && body.textContent.includes('额度不足'))
 assert.ok(body.textContent.includes('to="Astra大人" 不在名下队员名单'))
 assert.ok(body.textContent.includes('只读调查 2 单'))
 assert.ok(body.textContent.includes('领队说明') && body.textContent.includes('计划派单') && body.textContent.includes('按职业拆分并行开发'))
-assert.ok(body.textContent.includes('最近一批交付 ·'))
-const openLinks = [...body.querySelectorAll('button.df-link')]
-assert.equal(openLinks.length, 3, '历史交付最多列 3 条并各带「打开」按钮')
-assert.equal(body.textContent.includes('历史单 4'), false, '第 4 条历史记录不直接展开')
-assert.ok(body.textContent.includes('另有 2 张'), '历史交付总数 5 展示 3 条后提示另有 2 张')
-await click(openLinks[1])
-assert.deepEqual(openedIds, ['c1', 'hc2'], '点击历史交付「打开」调用 onOpenChild')
+assert.equal(body.textContent.includes('最近一批交付'), false, 'e: counts.created >= 1 时不渲染「最近一批交付」分节')
+assert.equal(body.querySelectorAll('button.df-link').length, 0, 'e: counts.created >= 1 时不渲染历史交付「打开」入口')
+assert.equal(body.textContent.includes('历史单 1'), false, 'e: counts.created >= 1 时不列出历史交付记录')
 assert.ok(body.textContent.includes('另有 3 条记录已归档'), 'recordsPruned > 0 提示已归档条数')
 
 // 再次点击折叠
@@ -219,6 +225,119 @@ await click(barBtn())
 assert.equal(rootEl().classList.contains('is-open'), false)
 assert.equal(barBtn().getAttribute('aria-expanded'), 'false')
 assert.equal(host.querySelector('.dispatch-fact-body'), null)
+
+console.log('1b) 历史交付分节按 counts.created === 0 条件显示（断言 e 端到端 & 断言 f）：')
+// 断言 e 端到端：经 summarizeDispatchSpan 真实聚合出的已建单跨度（带 detail.history）展开后同样不显示「最近一批交付」
+const twoCreatedLedger = {
+  v: 1,
+  spans: [
+    { id: 'rsp_early', segmentId: 'seg_e', origin: 'create', openedAt: NOW - 300_000, leaderCapable: true, closedAt: NOW - 200_000, closeState: 'settled' },
+    { id: 'rsp_later', segmentId: 'seg_e', origin: 'followup', openedAt: NOW - 100_000, leaderCapable: true }
+  ],
+  records: [
+    {
+      dispatchId: 'dsp_early_1', requestSpanId: 'rsp_early', batchId: 'bat_e1', originRunId: 'run_e1',
+      requestKey: 'ke1', requestKeyVersion: 1, channel: 'mcp', to: 'N基米', promptDigest: '0123456789abcdef',
+      promptExcerpt: '更早跨度的历史单', acceptedAt: NOW - 290_000, state: 'linked', childTaskId: 'ec1', linkedAt: NOW - 289_000
+    },
+    {
+      dispatchId: 'dsp_later_1', requestSpanId: 'rsp_later', batchId: 'bat_e2', originRunId: 'run_e2',
+      requestKey: 'ke2', requestKeyVersion: 1, channel: 'mcp', to: 'H基米', promptDigest: 'fedcba9876543210',
+      promptExcerpt: '本跨度的已建单', acceptedAt: NOW - 90_000, state: 'linked', childTaskId: 'ec2', linkedAt: NOW - 89_000
+    }
+  ]
+}
+const summarizedCreatedWithHistory = summarizeDispatchSpan(twoCreatedLedger, 'rsp_later', { leaderCapable: true, isActive: false })
+assert.ok(summarizedCreatedWithHistory && summarizedCreatedWithHistory.counts.created === 1 && summarizedCreatedWithHistory.detail.history,
+  'e 端到端前置：聚合函数在 counts.created === 1 时仍附带 detail.history')
+await render(createElement(DispatchFactStrip, {
+  summary: summarizedCreatedWithHistory,
+  onOpenChild: (id) => openedIds.push(id)
+}))
+await click(barBtn())
+const createdBody = host.querySelector('.dispatch-fact-body')
+assert.ok(createdBody && createdBody.textContent.includes('开发派单') && createdBody.textContent.includes('本跨度的已建单'),
+  'e 端到端：展开后正常显示本跨度「开发派单」')
+assert.equal(createdBody.textContent.includes('最近一批交付'), false, 'e 端到端：不显示「最近一批交付」分节')
+assert.equal(createdBody.querySelectorAll('button.df-link').length, 0, 'e 端到端：无历史交付「打开」按钮')
+
+// 断言 f1：counts.created === 0 且带 detail.history（「本次未派」variant=history），含封顶 3 条 + 另有 2 张 + 打开入口
+const historyOnlySummary = makeSummary({
+  spanId: 'rsp_history_only',
+  variant: 'history',
+  headline: '本次未派',
+  sub: '查看历史交付',
+  tone: 'neutral',
+  counts: {
+    created: 0,
+    buildFailed: 0,
+    preparing: 0,
+    abandoned: 0,
+    rejected: 0,
+    investigations: 0,
+    recordsPruned: 0,
+    historyCreated: 5
+  },
+  detail: {
+    records: [],
+    investigations: 0,
+    recordsPruned: 0,
+    history: mixedSummary.detail.history
+  }
+})
+await render(createElement(DispatchFactStrip, {
+  summary: historyOnlySummary,
+  onOpenChild: (id) => openedIds.push(id)
+}))
+await click(barBtn())
+const historyBody = host.querySelector('.dispatch-fact-body')
+assert.ok(historyBody && historyBody.textContent.includes('最近一批交付 ·'), 'f1 本次未派展开后显示「最近一批交付」分节')
+const openLinks = [...historyBody.querySelectorAll('button.df-link')]
+assert.equal(openLinks.length, 3, 'f1 历史交付最多列 3 条并各带「打开」按钮')
+assert.equal(openLinks.every((btn) => btn.textContent === '打开'), true, 'f1 按钮文案为「打开」')
+assert.equal(historyBody.textContent.includes('历史单 4'), false, 'f1 第 4 条历史记录不直接展开')
+assert.ok(historyBody.textContent.includes('另有 2 张'), 'f1 历史交付总数 5 展示 3 条后提示另有 2 张')
+await click(openLinks[1])
+assert.deepEqual(openedIds, ['c1', 'hc2'], 'f1 点击历史交付「打开」调用 onOpenChild')
+
+// 断言 f2：counts.created === 0 且带 detail.history（「自行处理」variant=explained），同时显示领队说明与最近一批交付及打开入口
+const explainedWithHistorySummary = makeSummary({
+  spanId: 'rsp_explained_history',
+  variant: 'explained',
+  headline: '自行处理',
+  sub: '只改冷却参数',
+  tone: 'neutral',
+  counts: {
+    created: 0,
+    buildFailed: 0,
+    preparing: 0,
+    abandoned: 0,
+    rejected: 0,
+    investigations: 0,
+    recordsPruned: 0,
+    historyCreated: 5
+  },
+  detail: {
+    records: [],
+    investigations: 0,
+    recordsPruned: 0,
+    decision: { value: 'self', label: '自行处理', reason: '只改冷却参数', at: NOW },
+    history: mixedSummary.detail.history
+  }
+})
+await render(createElement(DispatchFactStrip, {
+  summary: explainedWithHistorySummary,
+  onOpenChild: (id) => openedIds.push(id)
+}))
+await click(barBtn())
+const explainedBody = host.querySelector('.dispatch-fact-body')
+assert.ok(explainedBody && explainedBody.textContent.includes('领队说明') && explainedBody.textContent.includes('只改冷却参数'),
+  'f2 自行处理展开后保留「领队说明」分节')
+assert.ok(explainedBody.textContent.includes('最近一批交付 ·'), 'f2 自行处理展开后显示「最近一批交付」分节')
+const explainedOpenLinks = [...explainedBody.querySelectorAll('button.df-link')]
+assert.equal(explainedOpenLinks.length, 3, 'f2 自行处理的历史交付显示「打开」入口')
+await click(explainedOpenLinks[0])
+assert.deepEqual(openedIds, ['c1', 'hc2', 'hc1'], 'f2 点击自行处理下的历史交付「打开」调用 onOpenChild')
 
 console.log('2) 六种 tone 类名 + none 样式 + 不可查只显示说明 + 未来新变体（aborted）兼容：')
 const toneCases = [
@@ -402,11 +521,18 @@ assert.equal(strips[0].querySelector('.dispatch-fact-head').textContent, '已建
 assert.equal(strips[1].querySelector('.dispatch-fact-head').textContent, '自行处理')
 assert.equal(strips[1].querySelector('.dispatch-fact-sub').textContent, '· 只改冷却参数')
 
-// 点击第 1 条事实条展开并点行跳转子单
+// 点击第 1 条事实条展开并点行跳转子单；再展开第 2 条（自行处理，counts.created === 0）验证「最近一批交付」与「打开」入口
 await click(strips[0].querySelector('.dispatch-fact-bar'))
 assert.ok(strips[0].querySelector('.df-state.s-done')?.textContent === '已完成', '从 childTasks 读取实时子单状态')
+assert.equal(strips[0].textContent.includes('最近一批交付'), false, '时间线中已建单跨度展开后不含「最近一批交付」')
 await click(strips[0].querySelector('button.df-row.df-row-action'))
 assert.deepEqual(focusedNodes, ['child_1'], '点击明细行沿用时间线 onFocusNode 进入子单')
+await click(strips[1].querySelector('.dispatch-fact-bar'))
+assert.ok(strips[1].textContent.includes('最近一批交付 ·'), '时间线中自行处理跨度（counts.created === 0）展开后显示「最近一批交付」')
+const timelineHistoryOpenBtn = strips[1].querySelector('button.df-link')
+assert.equal(timelineHistoryOpenBtn?.textContent, '打开', '时间线中自行处理跨度的历史交付含「打开」入口')
+await click(timelineHistoryOpenBtn)
+assert.deepEqual(focusedNodes, ['child_1', 'child_1'], '点击时间线历史交付「打开」调用 onFocusNode 进入子单')
 
 // isActive 跨度隔离：任务在 rsp_2 上 running 时，rsp_2 未派单（explained）隐藏，但旧跨度 rsp_1 照常显示；
 // 即使旧跨度 rsp_1 本身也是未派单类（explained），也不能被新跨度 rsp_2 的 running 隐藏！
