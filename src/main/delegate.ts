@@ -5,7 +5,8 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, type AgentThinking, type FeedbackBoundaryChannel, type IntegrationInfo, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
-import type { DispatchDecision, DispatchTaskType } from '../shared/dispatch-identity'
+import { effectiveDelegateOwner, type CollabProtocol, type DispatchDecision, type DispatchRecoveryMode, type DispatchTaskType } from '../shared/dispatch-identity'
+import { findOutOfScopePaths, normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../shared/write-scope'
 import {
   RunBaseMergeTracker,
   buildAutoMergeIntegrationInfo,
@@ -51,6 +52,7 @@ import {
   createWorktreeAtBranch,
   currentBranch,
   deleteBranch,
+  diffNameOnlyBetween,
   gitRangeStat,
   isBranchAncestor,
   isGitRepo,
@@ -118,12 +120,20 @@ export interface DelegateCall {
   invalidThinking?: string
   /** 可选任务类型标注（仅 MCP 通道透传用于统计，不改变派单与运行语义） */
   taskType?: DispatchTaskType
+  /** P-2 C v1 可选写入范围声明（精确文件或尾 `/` 目录前缀，最多 32 项；仅预警不拒单） */
+  writeScope?: string[]
+  /** P-2 C v1 可选领队自有写入范围声明（首次非空声明绑定本批；仅预警不拒单） */
+  leaderWriteScope?: string[]
   /** 追问轮标记（MCP agentdeck_followup_worker 专用）：本条 call 是对既有子单的追问而非新派单 */
   followUpChildId?: string
   /** 追问前子单工作分支的 HEAD（隔离 worktree 单）：回灌据此算本轮增量 stat（gitRangeStat） */
   preFollowUpSha?: string
   /** 追问轮次（首轮子单=1，追问从 2 起）：报告副本轮次后缀（__t2）与回灌标识行用 */
   followUpTurn?: number
+  /** P-2 跨 Run 收编登记模式（full=同跨度可审可合；observe=新跨度仅等待/可读/可追问） */
+  recoveryMode?: DispatchRecoveryMode
+  /** P-2 跨 Run 收编对应的原始 dispatchId */
+  recoveredDispatchId?: string
 }
 
 /** thinking 属性解析：大小写不敏感匹配档位表（含超高 xhigh）；空/缺省视为未声明；非法值返回 invalid 原文（容错降级不拒单） */
@@ -694,6 +704,10 @@ export interface DelegationContext {
   onFeedbackTurnSent?: (count: number) => void
   /** 同步仍在途待汇报的子单 ID 集合（供 RunFeedbackState.pendingDelegateChildIds 做 ask_user 受理期互斥） */
   onPendingChildrenChange?: (pendingIds: readonly string[]) => void
+  /** P-2 B1 只读协作协议会话级冻结快照（缺省按 'legacy' 处置，回灌与委派循环共用此单源快照） */
+  collabProtocol?: CollabProtocol
+  /** P-2 正向恢复屏障端口：不可逆集成动作前写入 integration_started；旁路非受保护通道、写失败绝不拒合入 */
+  recordIntegrationBarrier?: (child: Task, childRunId?: string, leaderTaskId?: string) => void
 }
 
 export interface DelegationOutcome {
@@ -726,6 +740,8 @@ export interface DelegationLoopState {
   readonly deliveredChildExpectations: Map<string, TaskExpectation>
   readonly reviewVerdicts: Map<string, { verdict: 'pass' | 'fail'; note?: string }>
   readonly pendingChildren: Map<string, DelegateCall>
+  /** P-2 以 observe 模式收编的跨跨度子单 ID 集合（不进审核窗口，不进任何收尾直合或集成分支聚合候选；追问翻新后移除） */
+  readonly observeOnlyChildIds: Set<string>
 }
 
 export interface DelegationAdoptResult {
@@ -915,6 +931,37 @@ export interface ChildReportBodyInput {
   /** 追问本轮增量 stat（追问轮：preFollowUpSha..HEAD 的 gitRangeStat 产物）；在 gitSection
    *  之后展示，与 error/pointers 同规过 escapeProtocolLiterals 转义（文件名是队员可控文本） */
   followUpDeltaStat?: string
+  /** P-2 C v1 写入范围越界核验小节（formatWriteScopeReportSection 产物；回灌入口统一过转义） */
+  writeScopeSection?: string
+}
+
+/** C v1 回灌越界清单展示上限（超限截断并附总计与省略计数） */
+export const WRITE_SCOPE_OUT_OF_SCOPE_MAX_ITEMS = 20
+
+/** 格式化 C v1 回灌写入范围越界核验小节（供常规/提前失败/预算收尾回灌共用；不动报告标题行） */
+export function formatWriteScopeReportSection(input: {
+  status: 'verified' | 'unverifiable'
+  changedCount?: number
+  outOfScopePaths?: readonly string[]
+  unverifiableReason?: string
+}): string {
+  if (input.status === 'unverifiable') {
+    const detail = input.unverifiableReason?.trim() ? `（${input.unverifiableReason.trim()}）` : ''
+    return `【范围预警·越界核验】无法完整核验${detail}；声明范围未完成自动核对，请人工检查实际改动。`
+  }
+  const outOfScope = input.outOfScopePaths ?? []
+  if (outOfScope.length === 0) {
+    const total = input.changedCount ?? 0
+    return total > 0
+      ? `【范围核验】未发现越界文件（共改动 ${total} 个文件，均在声明写入范围内）。`
+      : '【范围核验】未发现越界文件（相对基线无文件改动）。'
+  }
+  const shown = outOfScope.slice(0, WRITE_SCOPE_OUT_OF_SCOPE_MAX_ITEMS)
+  const overflow = outOfScope.length - shown.length
+  const head = overflow > 0
+    ? `【范围预警·越界文件】共 ${outOfScope.length} 个文件超出声明写入范围（展示前 ${shown.length} 个，另 ${overflow} 个）：`
+    : `【范围预警·越界文件】共 ${outOfScope.length} 个文件超出声明写入范围：`
+  return `${head}\n${shown.map((p) => `- ${p}`).join('\n')}`
 }
 
 /** 终态落盘失败（commitAllDetailed failed）的报告标记文案：时间线注记之外的第二个可见面
@@ -954,6 +1001,8 @@ export function buildChildReportBody(input: ChildReportBodyInput): string {
   if (input.gitSection) parts.push(input.gitSection)
   // 追问增量小节：紧跟累计 git 小节之后，领队一眼区分「本单全部改动」与「本轮追问新增」
   if (input.followUpDeltaStat) parts.push(escapeProtocolLiterals(input.followUpDeltaStat))
+  // C v1 写入范围越界核验小节：路径与 Git 错误属队员可控文本，统一过协议字面量转义
+  if (input.writeScopeSection) parts.push(escapeProtocolLiterals(input.writeScopeSection))
   // 落盘失败标记：先于全文入口，领队读完状态就能看到。模板是系统文案，但内嵌的失败
   // 原因含 Git stderr（队员可控——文件名/路径/报错摘录都进得来），统一回灌入口对整条
   // 注记过序列内破坏转义（与 error/summary 同规）：失败原因里嵌的活协议标记不可解析
@@ -973,13 +1022,17 @@ interface DelegateRenderSpec {
   followMeta?: { childId?: string; canFollowUp?: boolean; followUpUnavailableReason?: string; followUpTurn?: number }
 }
 
-const childVersionExpectation = (c: Task): TaskExpectation => ({
-  status: c.status,
-  runId: c.runId,
-  executionOwner: c.executionOwner,
-  attempt: c.attempt,
-  endedAt: c.endedAt
-})
+const childVersionExpectation = (c: Task): TaskExpectation => {
+  const owner = effectiveDelegateOwner(c)
+  return {
+    status: c.status,
+    runId: c.runId,
+    executionOwner: c.executionOwner,
+    attempt: c.attempt,
+    endedAt: c.endedAt,
+    ...(owner ? { delegateOwnerRunId: owner } : {})
+  }
+}
 
 const sameChildVersion = (a: TaskExpectation, b: TaskExpectation): boolean =>
   a.status === b.status
@@ -987,6 +1040,7 @@ const sameChildVersion = (a: TaskExpectation, b: TaskExpectation): boolean =>
   && a.executionOwner === b.executionOwner
   && a.attempt === b.attempt
   && a.endedAt === b.endedAt
+  && a.delegateOwnerRunId === b.delegateOwnerRunId
 
 interface DelegationSessionRuntime {
   readonly taskId: string
@@ -1033,6 +1087,82 @@ interface DelegationSessionRuntime {
     revalidateBeforeSend?: () => boolean
     assemble: (bodyText: string, batchIndex: number, batchCount: number, anchorText: string, familyNotesDelta: string) => string
   }) => Promise<BackendTurnResult>
+}
+
+function findDeclaredWriteScopeForChild(
+  leader: Task | undefined,
+  child: Task,
+  call?: DelegateCall
+): string[] | undefined {
+  const records = leader?.dispatchLedger?.records
+  if (records?.length) {
+    const childDispatchId = child.dispatchId?.trim()
+    const rec = (childDispatchId ? records.find((r) => r.dispatchId === childDispatchId) : undefined)
+      ?? records.find((r) => r.childTaskId === child.id)
+    if (rec?.writeScope?.length) return rec.writeScope
+  }
+  if (call?.writeScope?.length) {
+    const norm = normalizeWriteScope(call.writeScope, { platform: process.platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
+    if (norm.length > 0) return norm
+  }
+  return undefined
+}
+
+/** P-2 C v1 回灌越界清单实算：
+ *  按 worktree.baseSha（有回放时即回放提交）到 commitAllDetailed 后的 branchHead 实算 diff，
+ *  经 findOutOfScopePaths 过滤。提交落盘失败或盘点失败输出「无法完整核验」；
+ *  共享工作区、无工作树、无基线、未声明范围时返回 undefined（不出这一节）。 */
+async function computeChildWriteScopeSection(
+  rt: DelegationSessionRuntime,
+  child: Task,
+  call: DelegateCall | undefined,
+  commitLossReason: string | undefined
+): Promise<string | undefined> {
+  if (child.status !== 'done' && child.status !== 'failed') return undefined
+  const liveLeader = rt.ctx.store.get(rt.taskId) ?? rt.task
+  const declaredScope = findDeclaredWriteScopeForChild(liveLeader, child, call)
+  if (!declaredScope?.length) return undefined
+  const workerAgent = rt.team.find((a) => a.id === child.agentId)
+  if (rt.sharesLeaderWorkspace(child) || workerAgent?.sharedWorkspace === true) return undefined
+  if (!child.worktree || !child.workdir) return undefined
+  const baseSha = child.worktree.baseSha?.trim()
+  if (!baseSha) return undefined
+  if (commitLossReason) {
+    return formatWriteScopeReportSection({
+      status: 'unverifiable',
+      unverifiableReason: `改动落盘失败：${commitLossReason}`
+    })
+  }
+  const repoDir = child.worktree.repoDir?.trim() || child.workdir
+  const branch = child.worktree.branch?.trim()
+  if (!branch) {
+    return formatWriteScopeReportSection({
+      status: 'unverifiable',
+      unverifiableReason: '缺少工作分支元数据'
+    })
+  }
+  const headSha = await branchHead(repoDir, `refs/heads/${branch}`)
+  if (!rt.active()) return undefined
+  if (!headSha) {
+    return formatWriteScopeReportSection({
+      status: 'unverifiable',
+      unverifiableReason: `无法读取工作分支 ${branch} 的 HEAD`
+    })
+  }
+  const diff = await diffNameOnlyBetween(repoDir, baseSha, headSha)
+  if (!rt.active()) return undefined
+  if (!diff.ok) {
+    return formatWriteScopeReportSection({
+      status: 'unverifiable',
+      unverifiableReason: `差异盘点失败：${diff.reason || 'git diff 失败'}`
+    })
+  }
+  const outOfScopePaths = findOutOfScopePaths(diff.paths, declaredScope, process.platform)
+  return formatWriteScopeReportSection({
+    status: 'verified',
+    changedCount: diff.paths.length,
+    outOfScopePaths
+  })
 }
 
 async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<DelegationWaitResult> {
@@ -1289,6 +1419,8 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
             : '【追问增量】本轮追问未产生新增文件改动'
         }
       }
+      const writeScopeSection = await computeChildWriteScopeSection(rt, snapChild, call, commitLosses.get(id))
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (!isChildSettled(id) || !store.matches(id, snap.expected)) {
         const liveAfterGit = store.get(id)
         const driftNote = '状态已变化：组装报告期间该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
@@ -1328,6 +1460,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
         error: snapChild.error,
         gitSection,
         followUpDeltaStat,
+        ...(writeScopeSection ? { writeScopeSection } : {}),
         pointers: full ? fullTextPointerLines(full.copyPath, full.issueOk, full.seq) : [],
         summary: matchedSummary,
         summaryFallbackNote: matchedFallback,
@@ -1347,6 +1480,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
             }
           })()
         : undefined
+      const isObserveOnly = call?.recoveryMode === 'observe' || (state.observeOnlyChildIds.has(id) && !call?.followUpChildId)
       const mcpIdx = roundMcpReports.length
       roundMcpReports.push({
         seq,
@@ -1356,7 +1490,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
         status: snapChild.status,
         fullText: full?.fullBody ?? (snapChild.status === 'done' ? (snapChild.result ?? '').trim() || '（无最终输出）' : `状态 ${snapChild.status}${snapChild.error ? ': ' + snapChild.error : ''}`),
         ...(full?.copyPath ? { copyPath: full.copyPath } : {}),
-        reviewable: snapChild.status === 'done',
+        reviewable: !isObserveOnly && snapChild.status === 'done',
         expected: snap.expected,
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
@@ -1487,14 +1621,21 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
           let base: string
           if (isEarlyFailureReturn) {
             base = isMcp
-              ? buildMcpEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted, ...(anchorText ? { anchor: anchorText } : {}) })
+              ? buildMcpEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, {
+                  budgetExhausted,
+                  ...(anchorText ? { anchor: anchorText } : {}),
+                  ...(ctx.collabProtocol ? { collabProtocol: ctx.collabProtocol } : {})
+                })
               : (anchorText
                 ? `${buildEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted })}\n\n${anchorText}`
                 : buildEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted }))
           } else {
             base = isMcp
               ? buildMcpReportFeedback(bodyText, rejectForBatch, {
-                  mode: rejectForBatch ? 'rejects' : 'normal', anchor: anchorText || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+                  mode: rejectForBatch ? 'rejects' : 'normal',
+                  anchor: anchorText || undefined,
+                  canManageFamilyNotes: ctx.canManageFamilyNotes,
+                  ...(ctx.collabProtocol ? { collabProtocol: ctx.collabProtocol } : {})
                 })
               : (anchorText ? `${buildReportFeedback(bodyText, rejectForBatch)}\n\n${anchorText}` : buildReportFeedback(bodyText, rejectForBatch))
           }
@@ -1525,6 +1666,8 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
       const reviews = isMcp ? [] : parseReviews(turn.response)
       for (const childId of deliverIds) {
+        const call = deliverCalls.get(childId)
+        if (call?.recoveryMode === 'observe' || (state.observeOnlyChildIds.has(childId) && !call?.followUpChildId)) continue
         const sentExpected = deliverExpectations.get(childId)
         // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论
         if (!sentExpected || !store.matches(childId, sentExpected)) continue
@@ -1532,7 +1675,6 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
         if (!child || child.status !== 'done') continue
         if (mcpReviewedIds.has(childId)) continue
         const seq = childSeqMap.get(childId)
-        const call = deliverCalls.get(childId)
         // 匹配：#序号 精确匹配，兜底按队员名/标题子串
         const review = reviews.find((r) => r.of === `#${seq}`)
           ?? reviews.find((r) => r.of === call?.to || (child.title && child.title.includes(r.of)))
@@ -1638,15 +1780,24 @@ async function finalizeDelegationSession(
       store,
       pushTask,
       note: (_id: string, text: string) => note(text),
-      releaseWorktreeSessions: runner.releaseWorktreeSessions ? (workdir: string) => runner.releaseWorktreeSessions(workdir) : undefined
+      releaseWorktreeSessions: runner.releaseWorktreeSessions ? (workdir: string) => runner.releaseWorktreeSessions(workdir) : undefined,
+      ...(ctx.recordIntegrationBarrier ? {
+        recordIntegrationBarrier: ({ leaderTaskId, child, childRunId }: { leaderTaskId: string; child: Task; childRunId?: string }) => {
+          ctx.recordIntegrationBarrier?.(child, childRunId, leaderTaskId)
+        }
+      } : {})
     }
     let idx = 0
     let skippedFailCount = 0
     let skippedFailedCount = 0
     for (const cid of new Set(allChildren)) {
       idx++
+      // P-2 R6-5：observe 模式收编的跨跨度交付绝不进入收尾自动直合候选
+      if (state.observeOnlyChildIds.has(cid)) continue
       const c = reportedChildren.get(cid) ?? store.get(cid)
       if (!c || !c.workdir) continue
+      const childOwner = effectiveDelegateOwner(c)
+      if (runId && childOwner && childOwner !== runId) continue
       if (mergeTracker.mergedChildIds.has(cid) || mergeTracker.aggregatedChildIds.has(cid)) continue
       if (c.status === 'cancelled') continue
       const priorVerdict = reviewVerdicts.get(cid)
@@ -1734,20 +1885,32 @@ async function finalizeDelegationSession(
       }
     }
   } else if (hasRepo && task.workdir && baseBranch && allChildren.length) {
-    const childIdentity = (child: Task): TaskExpectation => ({
-      status: child.status, runId: child.runId, executionOwner: child.executionOwner,
-      attempt: child.attempt, startedAt: child.startedAt, phaseIndex: child.phaseIndex,
-      workdir: child.workdir, workVersion: child.workVersion
+    const childIdentity = (child: Task): TaskExpectation => {
+      const owner = effectiveDelegateOwner(child)
+      return {
+        status: child.status, runId: child.runId, executionOwner: child.executionOwner,
+        attempt: child.attempt, startedAt: child.startedAt, phaseIndex: child.phaseIndex,
+        workdir: child.workdir, workVersion: child.workVersion,
+        ...(runId && owner ? { delegateOwnerRunId: runId } : {})
+      }
+    }
+    const candidates = [...reportedChildren.values()].filter((child) => {
+      if (!child.workdir) return false
+      if (state.observeOnlyChildIds.has(child.id)) return false
+      const owner = effectiveDelegateOwner(child)
+      if (runId && owner && owner !== runId) return false
+      return true
     })
-    const candidates = [...reportedChildren.values()].filter((child) => !!child.workdir)
-    const terminal = candidates.every((child) => ['done', 'failed', 'cancelled'].includes(child.status))
+    const terminal = candidates.length > 0 && candidates.every((child) => ['done', 'failed', 'cancelled'].includes(child.status))
     const latestLeader = store.get(taskId)
     const leaderWorkVersion = latestLeader && sameWorktreePath(latestLeader.workdir, task.workdir) ? latestLeader.workVersion : task.workVersion
     const operation = terminal ? store.claimGitOperation([
       { id: taskId, expected: { ...expected, workdir: task.workdir, workVersion: leaderWorkVersion } },
       ...candidates.map((child) => ({ id: child.id, expected: childIdentity(child) }))
     ]) : undefined
-    if (!operation) {
+    if (!candidates.length) {
+      // 全为 observe 模式收编或归属已转移的子单：跳过集成分支聚合
+    } else if (!operation) {
       note('Git integration deferred: an execution changed or another Git operation owns the workspace')
     } else {
       try {
@@ -1784,8 +1947,12 @@ async function finalizeDelegationSession(
         let skippedFailCount = 0
         for (const cid of allChildren) {
           idx++
+          // P-2 R6-5：observe 模式收编的跨跨度交付绝不进入集成分支聚合候选
+          if (state.observeOnlyChildIds.has(cid)) continue
           const c = reportedChildren.get(cid)
           if (!c || !c.workdir) continue
+          const childOwner = effectiveDelegateOwner(c)
+          if (runId && childOwner && childOwner !== runId) continue
           // cancelled 收编单只留终局回执：用户取消的半成品不进集成分支、现场不清理
           //（恢复「cancelled 现场保持原样交人工」契约——不 merge、不 commitAll、不回收，
           // 半成品改动以未提交状态留在其 worktree，交由保留判定与人工处理）。
@@ -1882,6 +2049,9 @@ async function finalizeDelegationSession(
             // 只有集成分支 HEAD 真实前进才计入 mergedCount，否则空 diff 会清掉既有证据
             const headBefore = await branchHead(task.workdir, integrationBranch)
             if (!active()) return abandoned()
+            // P-2 正向恢复屏障：集成分支聚合与 detached 重试前写入 integration_started 屏障
+            // （旁路非受保护通道，写失败打内存污点且绝不拒合入）
+            try { ctx.recordIntegrationBarrier?.(c, c.runId) } catch {}
             let r = leaderOnIntegration
               ? await mergeIntoManagedWorktree(task.workdir, b!, taskId)
               : await mergeBranchInto(task.workdir, integrationBranch, b!)
@@ -2263,7 +2433,8 @@ export async function createDelegationSession(
     reportedChildren: new Map<string, Task>(),
     deliveredChildExpectations: new Map<string, TaskExpectation>(),
     reviewVerdicts: new Map<string, { verdict: 'pass' | 'fail'; note?: string }>(),
-    pendingChildren: new Map<string, DelegateCall>()
+    pendingChildren: new Map<string, DelegateCall>(),
+    observeOnlyChildIds: new Set<string>()
   }
 
   const persistChildCopy = async (
@@ -2560,7 +2731,13 @@ export async function createDelegationSession(
     try {
       const anchor = ctx.buildTurnAnchor?.({ remainingRounds: Math.max(0, budget - state.rounds) }) ?? ''
       const promptText = isMcp
-        ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined, pendingSummaries)
+        ? buildMcpRejectionFeedbackPrompt(
+            rejects,
+            rosterText,
+            anchor || undefined,
+            pendingSummaries,
+            ctx.collabProtocol ? { collabProtocol: ctx.collabProtocol } : undefined
+          )
         : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries))
       const turn = await runner.sendTurn(taskId, session, promptText, runId)
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason) : undefined
@@ -2590,6 +2767,7 @@ export async function createDelegationSession(
   // ---- 预算收尾（复核④）：最后预算回合的报告回灌若已流式提前建单，循环退出前必须
   // 收编该单——等待终态、计入集成候选、最后一轮报告回灌；未受理的新标记一律具名拒单。
   const collectBudgetTail = async (): Promise<boolean> => {
+    runner.sweepRecoveryAdoptions?.(taskId, runId)
     const tail = await runner.takeEarlySpawns(taskId, runId)
     if (!active()) return false
     const tailChildren = new Map<string, DelegateCall>()
@@ -2601,7 +2779,12 @@ export async function createDelegationSession(
     for (const entry of tail.entries) {
       if (entry.childId && store.get(entry.childId)) {
         tailChildren.set(entry.childId, entry.call)
-        if (entry.call.followUpChildId) state.reviewVerdicts.delete(entry.childId)
+        if (entry.call.followUpChildId) {
+          state.reviewVerdicts.delete(entry.childId)
+          state.observeOnlyChildIds.delete(entry.childId)
+        } else if (entry.call.recoveryMode === 'observe') {
+          state.observeOnlyChildIds.add(entry.childId)
+        }
       }
     }
     const budgetReject = (call: DelegateCall) => {
@@ -2707,6 +2890,8 @@ export async function createDelegationSession(
             : '【追问增量】本轮追问未产生新增文件改动'
         }
       }
+      const writeScopeSection = await computeChildWriteScopeSection(rt, c, call, tailCommitLosses.get(id))
+      if (!active()) return false
       const stillSame = isChildSettled(id) && store.matches(id, capturedExpected)
       const workerLabel = call?.to ?? c.agentId ?? c.backend
       if (!stillSame) {
@@ -2731,6 +2916,7 @@ export async function createDelegationSession(
         error: c.error,
         gitSection,
         followUpDeltaStat,
+        ...(writeScopeSection ? { writeScopeSection } : {}),
         pointers: fullTextPointerLines(copyRel, issueOk, seq),
         sparseDirs: c.worktree?.sparseDirs,
         commitLossNote: tailCommitLosses.has(id) ? commitLossReportNote(tailCommitLosses.get(id)!) : undefined,
@@ -2747,11 +2933,12 @@ export async function createDelegationSession(
             }
           })()
         : undefined
+      const isObserveOnly = call?.recoveryMode === 'observe' || (state.observeOnlyChildIds.has(id) && !call?.followUpChildId)
       const mcpIdx = tailMcpReports.length
       tailMcpReports.push({
         seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody,
         ...(copyRel ? { copyPath: copyRel } : {}),
-        reviewable: c.status === 'done',
+        reviewable: !isObserveOnly && c.status === 'done',
         expected: capturedExpected,
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
@@ -2855,7 +3042,10 @@ export async function createDelegationSession(
           const rejectForBatch = isLast ? tailRejectNotice : ''
           const base = isMcp
             ? buildMcpReportFeedback(bodyText, rejectForBatch, {
-                mode: 'final', anchor: anchorText || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+                mode: 'final',
+                anchor: anchorText || undefined,
+                canManageFamilyNotes: ctx.canManageFamilyNotes,
+                ...(ctx.collabProtocol ? { collabProtocol: ctx.collabProtocol } : {})
               })
             : (anchorText ? `${budgetTailFeedback(bodyText, rejectForBatch)}\n\n${anchorText}` : budgetTailFeedback(bodyText, rejectForBatch))
           const withBatchHint = batchCount > 1 && !isLast
@@ -2883,12 +3073,13 @@ export async function createDelegationSession(
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
       const reviews = isMcp ? [] : parseReviews(turn.response)
       for (const [id, seqNo] of tailSeq) {
+        const call = tailChildren.get(id)
+        if (call?.recoveryMode === 'observe' || (state.observeOnlyChildIds.has(id) && !call?.followUpChildId)) continue
         const sentExpected = tailExpectations.get(id)
         if (!sentExpected || !store.matches(id, sentExpected)) continue
         const child = store.get(id)
         if (!child || child.status !== 'done') continue
         if (mcpReviewedIds.has(id)) continue
-        const call = tailChildren.get(id)
         const review = reviews.find((r) => r.of === `#${seqNo}`)
           ?? reviews.find((r) => r.of === call?.to || (child.title && child.title.includes(r.of)))
         if (!review) {
@@ -2972,6 +3163,7 @@ export async function createDelegationSession(
       }
 
       const calls = isMcp ? [] : parseDelegatesMerged(...rt.scanTexts)
+      runner.sweepRecoveryAdoptions?.(taskId, runId)
       const early = await runner.takeEarlySpawns(taskId, runId)
       if (!active()) {
         state.abandoned = true
@@ -3057,7 +3249,12 @@ export async function createDelegationSession(
       }
       syncRound(nextRound)
       for (const [id, rc] of roundChildren) {
-        if (rc.followUpChildId) state.reviewVerdicts.delete(id)
+        if (rc.followUpChildId) {
+          state.reviewVerdicts.delete(id)
+          state.observeOnlyChildIds.delete(id)
+        } else if (rc.recoveryMode === 'observe') {
+          state.observeOnlyChildIds.add(id)
+        }
       }
       const childIds = [...roundChildren.keys()]
       for (const id of childIds) if (!state.allChildren.includes(id)) state.allChildren.push(id)

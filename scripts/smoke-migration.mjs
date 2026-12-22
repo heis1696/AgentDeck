@@ -126,6 +126,74 @@ ok(p1Clean?.requestSpanId === 'rsp_1' && p1Clean.segmentId === 'seg_t_p1_clean' 
 ok(p1Partial && !('requestSpanId' in p1Partial) && !('segmentId' in p1Partial) && p1Partial.dispatchLedger?.spans.length === 1 && p1Partial.dispatchLedger?.records.length === 0 && p1Partial.dispatchLedger?.spans[0]?.degraded === true && !('sanitized' in p1Partial.dispatchLedger), '非法身份字符串被删、部分损坏派单账对应跨度标 degraded 且账上无 sanitized 键')
 ok(p1BadVer && !('dispatchLedger' in p1BadVer), '未知版本派单账仅删账字段不丢弃任务')
 
+console.log('P-2 归属字段与派单账新字段迁移清洗：')
+const p2Migrated = migrateTaskIndex({
+  schemaVersion: TASK_INDEX_SCHEMA_VERSION,
+  tasks: [
+    {
+      id: 't_p2_valid', title: 'p2 valid', prompt: 'p', workdir: '', backend: 'zcode', status: 'running', createdAt: 20, eventCount: 0,
+      delegateSourceRunId: 'run_1', delegateOwnerRunId: '  run_2  ',
+      dispatchLedger: {
+        v: 1,
+        spans: [{ id: 'rsp_p2_1', segmentId: 'seg_p2', origin: 'create', openedAt: 20, collabProtocol: 'b1' }],
+        records: [{
+          dispatchId: 'dsp_p2_1', requestSpanId: 'rsp_p2_1', batchId: 'bat_1', originRunId: 'run_1', ownerRunId: 'run_2',
+          protectable: true,
+          adoptions: [{ fromRunId: 'run_1', toRunId: 'run_2', at: 25, trigger: 'failure', mode: 'full' }],
+          barrier: { childRunId: 'crun_1', kind: 'review_started', at: 28 },
+          isolated: { reason: '人工核对', at: 30 },
+          writeScope: ['src/a.ts', 'src/b/'],
+          requestKey: 'rk_1', requestKeyVersion: 1, channel: 'mcp', to: 'W1', promptDigest: '0123456789abcdef', promptExcerpt: 'ok',
+          acceptedAt: 21, state: 'linked', childTaskId: 't_c1', linkedAt: 22
+        }]
+      }
+    },
+    {
+      id: 't_p2_bad_fields', title: 'p2 bad', prompt: 'p', workdir: '', backend: 'zcode', status: 'done', createdAt: 21, eventCount: 0,
+      delegateSourceRunId: 'run_1', delegateOwnerRunId: '   ',
+      dispatchLedger: {
+        v: 1,
+        spans: [{ id: 'rsp_p2_bad', segmentId: 'seg_p2', origin: 'create', openedAt: 21, collabProtocol: 'invalid' }],
+        records: [{
+          dispatchId: 'dsp_p2_bad', requestSpanId: 'rsp_p2_bad', batchId: 'bat_1', originRunId: 'run_1', ownerRunId: 123,
+          protectable: 'true', adoptions: 'bad', barrier: { childRunId: '', kind: 'bad', at: -1 },
+          isolated: { reason: '', at: 1 }, writeScope: ['../bad.ts', 'src/keep.ts'],
+          requestKey: 'rk_2', requestKeyVersion: 1, channel: 'mcp', to: 'W1', promptDigest: '0123456789abcdef', promptExcerpt: 'keep',
+          acceptedAt: 22, state: 'accepted'
+        }]
+      }
+    }
+  ]
+}, 600)
+const p2Valid = p2Migrated.tasks.find((t) => t.id === 't_p2_valid')
+const p2Bad = p2Migrated.tasks.find((t) => t.id === 't_p2_bad_fields')
+ok(
+  p2Valid?.delegateOwnerRunId === 'run_2'
+  && p2Valid.dispatchLedger?.spans[0]?.collabProtocol === 'b1'
+  && p2Valid.dispatchLedger?.records[0]?.ownerRunId === 'run_2'
+  && p2Valid.dispatchLedger?.records[0]?.protectable === true
+  && p2Valid.dispatchLedger?.records[0]?.adoptions?.length === 1
+  && p2Valid.dispatchLedger?.records[0]?.adoptions?.[0]?.mode === 'full'
+  && p2Valid.dispatchLedger?.records[0]?.barrier?.kind === 'review_started'
+  && p2Valid.dispatchLedger?.records[0]?.isolated?.reason === '人工核对'
+  && JSON.stringify(p2Valid.dispatchLedger?.records[0]?.writeScope) === JSON.stringify(['src/a.ts', 'src/b/']),
+  '合法 P-2 delegateOwnerRunId 与派单账新字段完整保留'
+)
+ok(
+  p2Bad !== undefined
+  && !('delegateOwnerRunId' in p2Bad)
+  && p2Bad.dispatchLedger?.spans[0]?.collabProtocol === undefined
+  && p2Bad.dispatchLedger?.spans[0]?.degraded === true
+  && p2Bad.dispatchLedger?.records.length === 1
+  && p2Bad.dispatchLedger?.records[0]?.ownerRunId === undefined
+  && p2Bad.dispatchLedger?.records[0]?.protectable === undefined
+  && p2Bad.dispatchLedger?.records[0]?.adoptions === undefined
+  && p2Bad.dispatchLedger?.records[0]?.barrier === undefined
+  && p2Bad.dispatchLedger?.records[0]?.isolated?.reason === '恢复字段损坏'
+  && JSON.stringify(p2Bad.dispatchLedger?.records[0]?.writeScope) === JSON.stringify(['src/keep.ts']),
+  '非法 P-2 恢复字段清洗时标为 isolated（恢复字段损坏）并清除 protectable，不丢整条记录与任务'
+)
+
 if (failed) {
   console.error(`\n❌ MIGRATION SMOKE FAILED (${failed})`)
   process.exit(1)

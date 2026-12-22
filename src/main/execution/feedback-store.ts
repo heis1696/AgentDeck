@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { FeedbackBoundaryChannel, ThinkingLevel } from '../../shared/types'
+import type { DispatchRecoveryMode } from '../../shared/dispatch-identity'
 import type { BorrowCall } from '../../shared/borrow'
 import type { RelayConclusionInput } from '../../shared/family'
 import type { TaskExpectation } from '../store'
@@ -46,6 +47,10 @@ export interface FeedbackReport {
   readonly followUpUnavailableReason?: string
   readonly followUpTurn?: number
   readonly expected?: TaskExpectation
+  /** P-2 报告归属的有效领队 owner Run（供审核窗口二次校验，防旧 Run 失权后误审） */
+  readonly ownerRunId?: string
+  /** P-2 跨 Run 恢复模式：observe 绝不进审核窗口 */
+  readonly recoveryMode?: DispatchRecoveryMode
   readonly createdAt: number
 }
 
@@ -129,6 +134,10 @@ export interface DelegateBatchEntryInput extends McpActiveReportEntry {
   copyLocation?: ReportCopyLocation
   issueCommentOk?: boolean
   followUpTurn?: number
+  /** P-2 报告归属的有效领队 owner Run */
+  ownerRunId?: string
+  /** P-2 跨 Run 恢复模式（observe 时强制 reviewable=false，不进审核窗口） */
+  recoveryMode?: DispatchRecoveryMode
 }
 
 export interface RegisterConsultReportInput {
@@ -228,6 +237,7 @@ export class FeedbackRegistry {
         }
       }
       const reportId = `dlg_${entry.seq}`
+      const effectiveReviewable = entry.recoveryMode === 'observe' ? false : entry.reviewable
       const report: FeedbackReport = {
         reportId,
         kind: 'delegate',
@@ -250,10 +260,12 @@ export class FeedbackRegistry {
         ...(entry.copyAbsPath ? { copyAbsPath: entry.copyAbsPath } : {}),
         ...(entry.copyLocation ? { copyLocation: entry.copyLocation } : {}),
         ...(entry.issueCommentOk !== undefined ? { issueCommentOk: entry.issueCommentOk } : {}),
-        reviewable: entry.reviewable,
+        reviewable: effectiveReviewable,
         ...(entry.canFollowUp !== undefined ? { canFollowUp: entry.canFollowUp } : {}),
         ...(entry.followUpUnavailableReason ? { followUpUnavailableReason: entry.followUpUnavailableReason } : {}),
         ...(entry.expected ? { expected: entry.expected } : {}),
+        ...(entry.ownerRunId ? { ownerRunId: entry.ownerRunId } : {}),
+        ...(entry.recoveryMode ? { recoveryMode: entry.recoveryMode } : {}),
         createdAt: now
       }
       this.reportsById.set(reportId, report)
@@ -261,7 +273,7 @@ export class FeedbackRegistry {
       if (!this.currentDelegateBatchSeqs.includes(entry.seq)) {
         this.currentDelegateBatchSeqs.push(entry.seq)
       }
-      if (entry.reviewable) {
+      if (effectiveReviewable) {
         this.reviewWindowSeqs.add(entry.seq)
       } else {
         this.reviewWindowSeqs.delete(entry.seq)
@@ -408,11 +420,12 @@ export class FeedbackRegistry {
     return this.currentDelegateBatchSeqs.includes(seq)
   }
 
-  /** 审核专用查询：严格校验 kind === 'delegate' 且处于当前审核窗口且 reviewable === true */
-  getReviewableDelegate(seq: number): FeedbackReport | undefined {
+  /** 审核专用查询：严格校验 kind === 'delegate'、非 observe 模式、处于当前审核窗口、reviewable === true 及可选 ownerRunId */
+  getReviewableDelegate(seq: number, expectedOwnerRunId?: string): FeedbackReport | undefined {
     if (!this.reviewWindowSeqs.has(seq)) return undefined
     const report = this.getBySeq(seq)
-    if (!report || report.kind !== 'delegate' || !report.reviewable) return undefined
+    if (!report || report.kind !== 'delegate' || !report.reviewable || report.recoveryMode === 'observe') return undefined
+    if (expectedOwnerRunId !== undefined && report.ownerRunId && report.ownerRunId !== expectedOwnerRunId) return undefined
     return report
   }
 

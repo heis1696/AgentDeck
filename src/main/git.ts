@@ -4784,6 +4784,62 @@ export async function gitRangeStat(
   return { ok: true, stat: kept.join('\n'), truncated }
 }
 
+export interface DiffNameOnlyResult {
+  ok: boolean
+  paths: string[]
+  reason?: string
+}
+
+/** 只读计算两个提交之间的全部改动文件路径（仓库相对正斜杠路径；禁用重命名检测使重命名天然拆成新旧两条路径）。
+ *  用于 C v1 回灌越界清单实算（baseSha → branchHead），沿用只读命令的 fscache 约定与 NUL 严格校验。 */
+export async function diffNameOnlyBetween(
+  repoDir: string,
+  baseSha: string,
+  headSha: string
+): Promise<DiffNameOnlyResult> {
+  const dir = repoDir?.trim()
+  const base = baseSha?.trim()
+  const head = headSha?.trim()
+  if (!dir || !base || !head) {
+    return { ok: false, paths: [], reason: '缺少仓库路径或对比提交 SHA' }
+  }
+  if (base.startsWith('-') || head.startsWith('-')) {
+    return { ok: false, paths: [], reason: '提交引用格式非法' }
+  }
+  const timeout = await planGitOpTimeout(dir, 'status')
+  const res = await runGitWithLockRetry(
+    dir,
+    [
+      ...gitPerfArgs(true),
+      'diff',
+      '--no-relative',
+      '--no-renames',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--ignore-submodules=none',
+      '--name-only',
+      '-z',
+      base,
+      head,
+      '--'
+    ],
+    timeout,
+    readOnlyGitEnv(),
+    true
+  )
+  if (!res.ok) {
+    return { ok: false, paths: [], reason: gitError(res) }
+  }
+  if (res.stdout !== '' && !res.stdout.endsWith('\0')) {
+    return { ok: false, paths: [], reason: 'git diff 输出未以 NUL 正常结束，疑似截断' }
+  }
+  if (res.stdout.includes('\ufffd')) {
+    return { ok: false, paths: [], reason: 'git diff 路径包含无法解码的字符' }
+  }
+  const paths = res.stdout === '' ? [] : res.stdout.slice(0, -1).split('\0').filter(Boolean)
+  return { ok: true, paths }
+}
+
 // ---- 队员终态回灌的改动摘录（只读；集成期 commitAll 在循环后才跑，反馈时全是未提交改动） ----
 
 export interface WorktreeChangeDigest {

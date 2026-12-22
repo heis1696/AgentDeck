@@ -22,12 +22,17 @@ export type IssueOutcome = 'done' | 'failed' | 'cancelled'
 /** 迁移触发方：决定套用 taskflow 矩阵的哪个视角 */
 export type PipelineActor = 'runner' | 'ui'
 
+/** P-2 取消处置分类：user-stop = 用户显式停止（级联取消全部子单）；superseded = 新输入立即发送打断（跳过受保护 MCP 单） */
+export type CancelDisposition = 'user-stop' | 'superseded'
+
 export interface SettleContext {
   actor: PipelineActor
   /** 收尾来源（'cancel' | 'finalize' | 'terminate' 等）：横切钩子按来源区分行为 */
   source?: string
   runId?: string
   reason?: string
+  /** 显式取消处置分类（由 cancel / sendFollowUpNow 透传，钩子不解析中文 reason 文案） */
+  cancelDisposition?: CancelDisposition
 }
 
 /** 管线视角的任务最小面：Task 结构性满足；测试可自带轻量夹具 */

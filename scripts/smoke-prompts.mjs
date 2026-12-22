@@ -671,21 +671,169 @@ console.log('A2 宿主原则与 A1 锚点：')
     [noWsFraming, noWsBrief, roLeaderFraming, roLeaderBrief].every((t) => t.includes('在派单指令中写明最小公共接口与验收约定') && !t.includes('先完成最小公共接口与验收设计')),
     'A2-15 无工作区与只读工作区：改为派单指令写明接口与验收约定，不要求领队改文件'
   )
-  // 16. 明确保留现行派完结束回复约束；接口先行文案不宣称 P-0 已允许派后继续工作
+  // 16. 既有旧文案断言（§5.5.3 获批形式调整）：原断言内容不改，显式在回退态（collabProtocol: 'legacy'）下执行
+  const legacyMcpHostFraming = r(p.buildHostFraming({ ...hostInput, transport: 'mcp', collabProtocol: 'legacy' }))
+  const legacyPromptHostFraming = r(p.buildHostFraming({ ...hostInput, transport: 'prompt', collabProtocol: 'legacy' }))
+  const legacyFallbackBrief = r(p.buildFallbackMcpBrief({ ...hostInput, collabProtocol: 'legacy' }))
+  const legacyNoWsFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false, collabProtocol: 'legacy' }))
+  const legacyRoLeaderFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'shared-readonly', readOnlyWorkspace: true, collabProtocol: 'legacy' }))
+  const legacyMcpDelegation = r(p.buildMcpDelegationBlock(leader, team, { collabProtocol: 'legacy' }))
   const forbiddenB1Phrases = ['派发后可继续', '派后继续', '派后转入只读', '只读准备', '派完后继续']
   check(
-    mcpHostFraming.includes('本批派完结束回复，不轮询')
-    && mcpDelegation.includes('本批派完结束回复')
-    && p.buildMcpReportFeedback('报告', '').includes('派完后直接结束回复')
-    && p.buildMcpReportFeedback('报告', '拒单').includes('派完本批直接结束回复')
+    legacyMcpHostFraming.includes('本批派完结束回复，不轮询')
+    && legacyMcpDelegation.includes('本批派完结束回复')
+    && p.buildMcpReportFeedback('报告', '', { collabProtocol: 'legacy' }).includes('派完后直接结束回复')
+    && p.buildMcpReportFeedback('报告', '拒单', { collabProtocol: 'legacy' }).includes('派完本批直接结束回复')
     && block.includes('输出完派单标记就结束这条回复'),
-    'A2-16 现行派完结束回复约束在 Host Framing / MCP 派发块 / 回灌 / Prompt 派发协议均原样保留'
+    'A2-16[legacy] 现行派完结束回复约束在 Host Framing / MCP 派发块 / 回灌 / Prompt 派发协议均原样保留'
   )
   check(
-    [mcpHostFraming, promptHostFraming, fallbackBrief, noWsFraming, roLeaderFraming].every((t) =>
+    [legacyMcpHostFraming, legacyPromptHostFraming, legacyFallbackBrief, legacyNoWsFraming, legacyRoLeaderFraming].every((t) =>
       t.includes('派发后按现行协议结束回复，汇合后执行验收') && forbiddenB1Phrases.every((bad) => !t.includes(bad))
     ),
-    'A2-16 接口先行明示派发后按现行协议结束回复，不宣称 P-0 允许派后继续工作'
+    'A2-16[legacy] 接口先行明示派发后按现行协议结束回复，不宣称回退态允许派后继续工作'
+  )
+  // 缺省 collabProtocol 与显式 'legacy' 逐字节一致（覆盖 §5.5.3 表全部 host.ts 入口）
+  check(
+    mcpHostFraming === legacyMcpHostFraming
+    && promptHostFraming === legacyPromptHostFraming
+    && fallbackBrief === legacyFallbackBrief
+    && noWsFraming === legacyNoWsFraming
+    && roLeaderFraming === legacyRoLeaderFraming
+    && mcpDelegation === legacyMcpDelegation
+    && p.buildMcpReportFeedback('报告', '') === p.buildMcpReportFeedback('报告', '', { collabProtocol: 'legacy' })
+    && p.buildMcpReportFeedback('报告', '拒单') === p.buildMcpReportFeedback('报告', '拒单', { collabProtocol: 'legacy' })
+    && p.buildMcpRejectionFeedbackPrompt(['to="Ghost"：拒因'], 'Claude', undefined, pendingSummaries) === p.buildMcpRejectionFeedbackPrompt(['to="Ghost"：拒因'], 'Claude', undefined, pendingSummaries, { collabProtocol: 'legacy' })
+    && p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '') === p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '', { collabProtocol: 'legacy' })
+    && p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '', { budgetExhausted: true }) === p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '', { budgetExhausted: true, collabProtocol: 'legacy' }),
+    'P2-30[default=legacy] 缺省 collabProtocol 与显式 legacy 在全部 host.ts builder 中逐字节一致'
+  )
+
+  // P-2 B1 只读协作协议同等强度断言（§5.5.3 #1 / #2 / #3 / #6 + Prompt/非 dispatch_worker 两态不变）
+  const strictMixedClause = '本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复'
+  const b1ForbiddenWriteOrAskRe = /派完后可继续修改|允许写入|可改代码|可写文件|在途.*向用户提问|在途.*agentdeck_ask_user/
+  const b1HostInput = {
+    ...hostInput,
+    transport: 'mcp',
+    canHandoff: true,
+    canConcludeRelay: true,
+    hasAskUser: true,
+    hasInvestigation: true,
+    hasInnerCouncil: true,
+    hasBorrow: true,
+    collabProtocol: 'b1'
+  }
+  const legFullHostFraming = p.buildHostFraming({ ...b1HostInput, collabProtocol: 'legacy' })
+  const b1McpHostFraming = r(p.buildHostFraming(b1HostInput))
+  const b1PromptHostFraming = r(p.buildHostFraming({ ...hostInput, transport: 'prompt', collabProtocol: 'b1' }))
+  const b1FallbackBrief = r(p.buildFallbackMcpBrief({ ...hostInput, collabProtocol: 'b1' }))
+  const b1NoWsFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false, collabProtocol: 'b1' }))
+  const b1NoWsBrief = r(p.buildFallbackMcpBrief({ ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false, collabProtocol: 'b1' }))
+  const b1RoFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'shared-readonly', readOnlyWorkspace: true, collabProtocol: 'b1' }))
+  const b1RoBrief = r(p.buildFallbackMcpBrief({ ...hostInput, workspaceKind: 'shared-readonly', readOnlyWorkspace: true, collabProtocol: 'b1' }))
+  const b1McpDelegation = r(p.buildMcpDelegationBlock(leader, team, { collabProtocol: 'b1' }))
+  const b1FbNormal = r(p.buildMcpReportFeedback('报告', '', { mode: 'normal', collabProtocol: 'b1' }))
+  const b1FbRejects = r(p.buildMcpReportFeedback('报告', '拒单', { mode: 'rejects', collabProtocol: 'b1' }))
+  const b1FbFinal = r(p.buildMcpReportFeedback('报告', '', { mode: 'final', collabProtocol: 'b1' }))
+  const b1RejPending = r(p.buildMcpRejectionFeedbackPrompt(['to="Ghost"：拒因'], 'Claude', undefined, pendingSummaries, { collabProtocol: 'b1' }))
+  const b1RejEmpty = r(p.buildMcpRejectionFeedbackPrompt(['to="Ghost"：拒因'], 'Claude', undefined, [], { collabProtocol: 'b1' }))
+  const b1Early = r(p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '', { collabProtocol: 'b1' }))
+  const b1EarlyBudget = r(p.buildMcpEarlyFailureFeedback('失败', pendingSummaries, '', { budgetExhausted: true, collabProtocol: 'b1' }))
+
+  // #1 Host Framing MCP 段
+  check(
+    b1McpHostFraming.includes('pending 已受理')
+    && b1McpHostFraming.includes('不轮询')
+    && b1McpHostFraming.includes('失败单会先行回灌')
+    && b1McpHostFraming.includes('不产生写入')
+    && b1McpHostFraming.includes('只读')
+    && b1McpHostFraming.includes(strictMixedClause)
+    && !b1McpHostFraming.includes('本批派完结束回复，不轮询')
+    && !b1ForbiddenWriteOrAskRe.test(b1McpHostFraming),
+    'P2-30[b1] #1 Host Framing MCP 段启用 B1 只读协作与混合回合从严条款，保留锁定短语'
+  )
+  // #2 buildMcpDelegationBlock
+  check(
+    b1McpDelegation.includes('pending 已受理')
+    && b1McpDelegation.includes('勿重复派发')
+    && b1McpDelegation.includes('不轮询')
+    && b1McpDelegation.includes('失败单会先行回灌')
+    && b1McpDelegation.includes('全部完成后统一回灌')
+    && b1McpDelegation.includes('不产生写入')
+    && b1McpDelegation.includes('只读')
+    && b1McpDelegation.includes(strictMixedClause)
+    && !b1McpDelegation.includes('本批派完结束回复。')
+    && !b1ForbiddenWriteOrAskRe.test(b1McpDelegation),
+    'P2-30[b1] #2 buildMcpDelegationBlock 启用 B1 只读协作与混合回合从严条款，保留锁定短语'
+  )
+  // #3 buildFallbackMcpBrief 与 buildHostFraming 接口先行（仅 MCP；Prompt 协议保留原句）
+  check(
+    [b1McpHostFraming, b1FallbackBrief, b1NoWsFraming, b1NoWsBrief, b1RoFraming, b1RoBrief].every((t) =>
+      t.includes('派发后可继续做只读准备（不产生写入），做完结束回复，汇合后执行验收')
+      && !t.includes('派发后按现行协议结束回复，汇合后执行验收')
+      && !b1ForbiddenWriteOrAskRe.test(t)
+    ),
+    'P2-30[b1] #3 MCP 接口先行（Host Framing 与 fallback 简报，含无工作区/只读工作区）启用只读准备文案'
+  )
+  check(
+    b1PromptHostFraming === legacyPromptHostFraming
+    && b1PromptHostFraming.includes('派发后按现行协议结束回复，汇合后执行验收')
+    && block.includes('输出完派单标记就结束这条回复'),
+    'P2-32 Prompt 协议在 collabProtocol=b1 时逐字节保持旧文案不变'
+  )
+  // #6 三个回灌 builder
+  check(
+    [b1FbNormal, b1FbRejects].every((t) =>
+      t.includes('不产生写入') && t.includes('只读') && t.includes(strictMixedClause)
+      && !t.includes('派完后直接结束回复') && !t.includes('派完本批直接结束回复')
+      && !b1ForbiddenWriteOrAskRe.test(t)
+    )
+    && b1FbFinal === p.buildMcpReportFeedback('报告', '', { mode: 'final', collabProtocol: 'legacy' }),
+    'P2-30[b1] #6 buildMcpReportFeedback 两档启用 B1 与从严条款，预算收尾档两态逐字节不变'
+  )
+  check(
+    b1RejPending.includes('请勿现在输出最终总结')
+    && b1RejPending.includes('不产生写入') && b1RejPending.includes('只读') && b1RejPending.includes(strictMixedClause)
+    && !b1RejPending.includes('处理完毕后直接结束本回合')
+    && b1RejEmpty === p.buildMcpRejectionFeedbackPrompt(['to="Ghost"：拒因'], 'Claude', undefined, [], { collabProtocol: 'legacy' }),
+    'P2-30[b1] #6 buildMcpRejectionFeedbackPrompt 有在途单时启用 B1 与从严条款，无在途单时两态不变'
+  )
+  check(
+    [b1Early, b1EarlyBudget].every((t) =>
+      t.includes('请勿现在输出最终任务总结')
+      && t.includes('不产生写入') && t.includes('只读') && t.includes(strictMixedClause)
+      && !t.includes('直接结束本回合')
+      && !b1ForbiddenWriteOrAskRe.test(t)
+    )
+    && b1EarlyBudget.includes('预算收尾'),
+    'P2-30[b1] #6 buildMcpEarlyFailureFeedback 常规与预算已尽两档均启用 B1 与从严条款'
+  )
+  // 非 dispatch_worker 工具引导行（ask_user / investigate / followup / consult / handoff / conclude / council / borrow）两态逐字节不变
+  const nonDispatchToolsLines = [
+    'agentdeck_ask_user',
+    'agentdeck_investigate',
+    'agentdeck_followup_worker',
+    'agentdeck_consult_captain',
+    'agentdeck_handoff_phase',
+    'agentdeck_conclude_relay',
+    'agentdeck_convene_council',
+    'agentdeck_borrow_worker'
+  ]
+  const lineOf = (text, needle) => text.split('\n').find((line) => line.includes(needle)) ?? ''
+  check(
+    nonDispatchToolsLines.every((tool) => {
+      const a = lineOf(b1McpHostFraming, tool)
+      const b = lineOf(legFullHostFraming, tool)
+      return a.length > 0 && a === b
+    }),
+    'P2-32 Host Framing 中 8 个非 dispatch_worker 工具行在 B1 开/关两态逐字节一致'
+  )
+  check(
+    ineligibleCases.every(([, cfg]) =>
+      p.buildHostFraming({ ...cfg, transport: 'mcp', collabProtocol: 'b1' }) === p.buildHostFraming({ ...cfg, transport: 'mcp', collabProtocol: 'legacy' })
+      && p.buildFallbackMcpBrief({ ...cfg, collabProtocol: 'b1' }) === p.buildFallbackMcpBrief({ ...cfg, collabProtocol: 'legacy' })
+    ),
+    'P2-32 非领队/无队员角色在 B1 开/关两态逐字节一致'
   )
   // 17. 用户人设、工作区规则、既有派单语法、审核及拒单指导不被覆盖
   check(

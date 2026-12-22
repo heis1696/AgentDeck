@@ -26,7 +26,8 @@ const sources = [
   ['src/main/issue-store.ts', 'issue-store.cjs'],
   ['src/main/task-service.ts', 'task-service.cjs'],
   ['src/main/ipc-validation.ts', 'ipc-validation.cjs'],
-  ['src/main/sidecar-server.ts', 'sidecar-server.cjs']
+  ['src/main/sidecar-server.ts', 'sidecar-server.cjs'],
+  ['src/main/prompts/host.ts', 'host-prompts.cjs']
 ]
 
 try {
@@ -51,7 +52,8 @@ try {
     issueStoreMod,
     taskServiceMod,
     ipcValMod,
-    sidecarMod
+    sidecarMod,
+    hostPromptsMod
   ] = await Promise.all(sources.map(([, out]) => load(out)))
 
   const {
@@ -60,11 +62,19 @@ try {
     DISPATCH_LEDGER_MAX_RECORDS,
     DISPATCH_LEDGER_MAX_BYTES,
     DISPATCH_ATTEMPT_RECENT_CAP,
+    DISPATCH_ADOPTION_CAP,
+    DISPATCH_WRITE_SCOPE_MAX_ITEMS,
     DISPATCH_DECISIONS,
     DISPATCH_TASK_TYPES,
     DISPATCH_REJECT_CODES,
     DISPATCH_REJECT_CODE_LABELS,
     DISPATCH_SUMMARY_VARIANTS,
+    COLLAB_PROTOCOLS,
+    DISPATCH_ADOPTION_TRIGGERS,
+    DISPATCH_RECOVERY_MODES,
+    RECOVERY_HANDOFF_TICKET_STATES,
+    DISPATCH_CORRUPTED_RECOVERY_REASON,
+    DISPATCH_BARRIER_KINDS,
     REQUEST_SPAN_ID_PREFIX,
     DISPATCH_BATCH_ID_PREFIX,
     DISPATCH_ID_PREFIX,
@@ -73,6 +83,11 @@ try {
     isDispatchTaskType,
     isDispatchRejectCode,
     isDispatchAttemptKind,
+    isCollabProtocol,
+    isDispatchAdoptionTrigger,
+    isDispatchRecoveryMode,
+    isRecoveryHandoffTicketState,
+    isDispatchBarrierKind,
     extractRequestSpanStamp,
     generateDispatchIdentityId,
     createRequestSpanId,
@@ -94,6 +109,13 @@ try {
     recordDispatchAttempt,
     recordDispatchDedupHit,
     markSpanDegraded,
+    effectiveDelegateOwner,
+    effectiveDispatchRecordOwner,
+    isDispatchExecutionProtected,
+    adoptDispatchRecord,
+    isolateDispatchRecord,
+    recordDispatchBarrier,
+    summarizeCollabMetrics,
     summarizeDispatchSpan,
     utf8ByteLength
   } = identity
@@ -573,7 +595,8 @@ try {
     dispatchId: 'dsp_forged',
     requestSpanId: 'rsp_forged',
     segmentId: 'seg_forged',
-    dispatchLedger: { v: 1, spans: [], records: [] }
+    dispatchLedger: { v: 1, spans: [], records: [] },
+    delegateOwnerRunId: 'run_forged_owner'
   }
   for (const field of Object.keys(forgedPayload)) {
     let taskRejected = false
@@ -592,8 +615,9 @@ try {
     plainCreated.dispatchId === undefined
     && plainCreated.requestSpanId === undefined
     && plainCreated.segmentId === undefined
-    && plainCreated.dispatchLedger === undefined,
-    '普通 TaskService.create 忽略全部四个伪造身份字段'
+    && plainCreated.dispatchLedger === undefined
+    && plainCreated.delegateOwnerRunId === undefined,
+    '普通 TaskService.create 忽略全部五个伪造内部身份字段'
   )
 
   // Sidecar 入口验证（启动临时进程内 sidecar server）
@@ -883,6 +907,560 @@ try {
   const sNone = trackSummary(summarizeDispatchSpan(lHistFailOnly, 'rsp_hf2', { leaderCapable: true, isActive: false }))
   ok(sNone?.variant === 'none' && sNone.headline === '本次未发起开发派单' && sNone.sub === '未记录原因' && sNone.counts.historyCreated === 0, '变体11 none 且历史只有失败单时不得出 history')
   ok(DISPATCH_SUMMARY_VARIANTS.every((v) => seenVariants.has(v)) && seenVariants.size === 11, '十一个变体各至少覆盖一例')
+
+  // =========================================================================
+  // 11. P-2 契约：新字段清洗、owner 期望 CAS、收编/隔离/屏障归约（§5.5.9 第 1–2 条）
+  // =========================================================================
+  console.log('11. P-2 契约（新字段清洗、owner CAS、收编/隔离/屏障归约）：')
+  ok(
+    DISPATCH_ADOPTION_CAP === 4
+    && DISPATCH_WRITE_SCOPE_MAX_ITEMS === 32
+    && COLLAB_PROTOCOLS.every((v) => isCollabProtocol(v)) && !isCollabProtocol('b2')
+    && DISPATCH_ADOPTION_TRIGGERS.every((v) => isDispatchAdoptionTrigger(v)) && !isDispatchAdoptionTrigger('manual')
+    && DISPATCH_RECOVERY_MODES.every((v) => isDispatchRecoveryMode(v)) && !isDispatchRecoveryMode('readonly')
+    && RECOVERY_HANDOFF_TICKET_STATES.every((v) => isRecoveryHandoffTicketState(v)) && !isRecoveryHandoffTicketState('expired')
+    && DISPATCH_BARRIER_KINDS.every((v) => isDispatchBarrierKind(v)) && !isDispatchBarrierKind('done'),
+    'P-2 常量与枚举类型守卫正确（含 R6 mode 与 ticket state）'
+  )
+
+  // 11a. 新字段非法形状清洗：恢复字段损坏降级为不可恢复（isolated + 去 protectable），合法新字段原样保留且幂等
+  let p2Base = openRequestSpan(undefined, { id: 'rsp_p2_clean', segmentId: 'seg_p2', origin: 'create', openedAt: 1000, leaderCapable: true, collabProtocol: 'b1' })
+  p2Base = recordDispatchAccepted(p2Base, {
+    dispatchId: 'dsp_p2_1', requestSpanId: 'rsp_p2_clean', batchId: 'bat_p2', originRunId: 'run_1',
+    requestKey: 'rk_p2_1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'P2 合法',
+    acceptedAt: 1010, protectable: true, writeScope: ['src/a.ts', 'src/b/']
+  })
+  p2Base = adoptDispatchRecord(p2Base, { dispatchId: 'dsp_p2_1', fromRunId: 'run_1', toRunId: 'run_2', at: 1020, trigger: 'failure', mode: 'observe' })
+  p2Base = recordDispatchBarrier(p2Base, { dispatchId: 'dsp_p2_1', childRunId: 'crun_1', kind: 'review_started', at: 1030 })
+  p2Base = isolateDispatchRecord(p2Base, { dispatchId: 'dsp_p2_1', reason: '已有审核屏障，保留现场', at: 1040 })
+  const p2NormalizedValid = normalizeDispatchLedger(p2Base)
+  assert.deepStrictEqual(p2NormalizedValid, p2Base)
+  ok(
+    p2NormalizedValid?.spans[0]?.collabProtocol === 'b1'
+    && p2NormalizedValid.spans[0]?.degraded === undefined
+    && p2NormalizedValid.records[0]?.ownerRunId === 'run_2'
+    && p2NormalizedValid.records[0]?.protectable === true
+    && p2NormalizedValid.records[0]?.adoptions?.length === 1
+    && p2NormalizedValid.records[0]?.adoptions[0]?.mode === 'observe'
+    && p2NormalizedValid.records[0]?.barrier?.kind === 'review_started'
+    && p2NormalizedValid.records[0]?.isolated?.reason === '已有审核屏障，保留现场'
+    && JSON.stringify(p2NormalizedValid.records[0]?.writeScope) === JSON.stringify(['src/a.ts', 'src/b/']),
+    'P-2 全部新字段合法时 normalizeDispatchLedger 原样保留、不标 degraded 且幂等'
+  )
+
+  // 非法形状逐字段清洗（保留记录，同时按 R6 规则将损坏恢复字段的记录标 isolated 且撤销 protectable）
+  const p2DirtyRaw = {
+    v: 1,
+    spans: [
+      { ...p2Base.spans[0], collabProtocol: 'invalid_proto' },
+      { id: 'rsp_p2_clean_sibling', segmentId: 'seg_p2', origin: 'followup', openedAt: 2000, collabProtocol: 'b1' }
+    ],
+    records: [
+      {
+        ...p2Base.records[0],
+        ownerRunId: '   ',
+        protectable: 'yes',
+        adoptions: [
+          { fromRunId: 'r1', toRunId: 'r2', at: 10, trigger: 'failure', mode: 'full' },
+          { fromRunId: '', toRunId: 'r3', at: 20, trigger: 'failure', mode: 'full' },
+          { fromRunId: 'r2', toRunId: 'r3', at: 30, trigger: 'bogus', mode: 'full' },
+          { fromRunId: 'r2', toRunId: 'r3', at: 40, trigger: 'superseded', mode: 'observe' }
+        ],
+        barrier: { childRunId: 'c1', kind: 'unknown_barrier', at: 50 },
+        isolated: { reason: '   ', at: 60 },
+        writeScope: ['../escape.ts', 'src/ok.ts', 123, 'src/*.ts']
+      },
+      {
+        ...p2Base.records[0],
+        dispatchId: 'dsp_p2_bad_containers',
+        adoptions: 'not-array',
+        barrier: 'not-obj',
+        isolated: 99,
+        writeScope: { bad: true }
+      }
+    ]
+  }
+  const p2Cleaned = normalizeDispatchLedger(p2DirtyRaw)
+  const cleanRec1 = p2Cleaned?.records.find((r) => r.dispatchId === 'dsp_p2_1')
+  const cleanRec2 = p2Cleaned?.records.find((r) => r.dispatchId === 'dsp_p2_bad_containers')
+  ok(
+    p2Cleaned?.spans.length === 2
+    && p2Cleaned.spans[0].collabProtocol === undefined
+    && p2Cleaned.spans[0].degraded === true
+    && p2Cleaned.spans[1].collabProtocol === 'b1'
+    && p2Cleaned.spans[1].degraded === undefined,
+    '非法 span.collabProtocol 只丢该字段并仅降级该跨度，兄弟跨度不受影响'
+  )
+  ok(
+    cleanRec1 !== undefined
+    && cleanRec1.ownerRunId === undefined
+    && cleanRec1.protectable === undefined
+    && cleanRec1.adoptions?.length === 2
+    && cleanRec1.barrier === undefined
+    && cleanRec1.isolated?.reason === DISPATCH_CORRUPTED_RECOVERY_REASON
+    && JSON.stringify(cleanRec1.writeScope) === JSON.stringify(['src/ok.ts']),
+    '非法 P-2 记录字段保留记录并按 R6 标 isolated（恢复字段损坏）且不保留 protectable'
+  )
+  ok(
+    cleanRec2 !== undefined
+    && cleanRec2.protectable === undefined
+    && cleanRec2.adoptions === undefined
+    && cleanRec2.barrier === undefined
+    && cleanRec2.isolated?.reason === DISPATCH_CORRUPTED_RECOVERY_REASON
+    && cleanRec2.writeScope === undefined,
+    '容器类型损坏的 adoptions/barrier/isolated 保留记录且标 isolated（恢复字段损坏）'
+  )
+  assert.deepStrictEqual(normalizeDispatchLedger(p2Cleaned), p2Cleaned)
+  ok(true, 'P-2 清洗结果再次 normalizeDispatchLedger 完全幂等')
+
+  // R6 #49 契约部分：ownerRunId / adoptions / barrier / isolated 任意单个字段损坏均不可恢复
+  const baseRecoverable = {
+    dispatchId: 'dsp_r6_corrupt', requestSpanId: 'rsp_r6', batchId: 'bat_r6', originRunId: 'run_1',
+    protectable: true, requestKey: 'rk_r6', requestKeyVersion: 1, channel: 'mcp', to: 'W1',
+    promptDigest: digest, promptExcerpt: 'R6', acceptedAt: 5000, state: 'linked', childTaskId: 't_r6', linkedAt: 5001
+  }
+  const corruptCases = [
+    ['ownerRunId 损坏', { ...baseRecoverable, ownerRunId: '' }],
+    ['adoptions 非数组', { ...baseRecoverable, adoptions: 'bad' }],
+    ['adoptions 缺 mode', { ...baseRecoverable, adoptions: [{ fromRunId: 'run_1', toRunId: 'run_2', at: 5010, trigger: 'failure' }] }],
+    ['barrier 损坏', { ...baseRecoverable, barrier: { childRunId: 'c1', kind: 'bogus', at: 5010 } }],
+    ['isolated 损坏', { ...baseRecoverable, isolated: { reason: '', at: 5010 } }]
+  ]
+  for (const [label, badRec] of corruptCases) {
+    const rawCorrupt = {
+      v: 1,
+      spans: [{ id: 'rsp_r6', segmentId: 'seg_r6', origin: 'create', openedAt: 5000 }],
+      records: [badRec]
+    }
+    const cleaned = normalizeDispatchLedger(rawCorrupt)
+    const rec = cleaned?.records[0]
+    ok(
+      rec !== undefined
+      && cleaned?.spans[0]?.degraded === true
+      && rec.protectable === undefined
+      && rec.isolated?.reason === DISPATCH_CORRUPTED_RECOVERY_REASON
+      && adoptDispatchRecord(cleaned, { dispatchId: 'dsp_r6_corrupt', fromRunId: 'run_1', toRunId: 'run_2', at: 5100, trigger: 'failure', mode: 'full' }) === cleaned
+      && isDispatchExecutionProtected(rec, { id: 't_r6', status: 'queued', runId: undefined }) === false,
+      `R6 #49（${label}）：清洗后标 isolated（恢复字段损坏）、去 protectable、拒绝收编且不受保护`
+    )
+    assert.deepStrictEqual(normalizeDispatchLedger(cleaned), cleaned)
+  }
+
+  // 11b. migrateTaskRecord 清洗 delegateOwnerRunId + TaskExpectation.delegateOwnerRunId CAS 语义
+  const migOwnerValid = migrateTaskRecord({
+    id: 't_owner_ok', title: 'c', prompt: 'p', workdir: '', backend: 'zcode', status: 'running', createdAt: 10, eventCount: 0,
+    delegateSourceRunId: 'run_1', delegateOwnerRunId: '  run_2  '
+  }, TASK_INDEX_SCHEMA_VERSION)
+  const migOwnerBad = migrateTaskRecord({
+    id: 't_owner_bad', title: 'c', prompt: 'p', workdir: '', backend: 'zcode', status: 'running', createdAt: 10, eventCount: 0,
+    delegateSourceRunId: 'run_1', delegateOwnerRunId: '   '
+  }, TASK_INDEX_SCHEMA_VERSION)
+  const migOwnerNonStr = migrateTaskRecord({
+    id: 't_owner_num', title: 'c', prompt: 'p', workdir: '', backend: 'zcode', status: 'running', createdAt: 10, eventCount: 0,
+    delegateSourceRunId: 'run_1', delegateOwnerRunId: 42
+  }, TASK_INDEX_SCHEMA_VERSION)
+  ok(
+    migOwnerValid?.delegateOwnerRunId === 'run_2'
+    && migOwnerBad !== null && !('delegateOwnerRunId' in migOwnerBad) && migOwnerBad.delegateSourceRunId === 'run_1'
+    && migOwnerNonStr !== null && !('delegateOwnerRunId' in migOwnerNonStr),
+    'migrateTaskRecord 合法 trim 保留 delegateOwnerRunId，非法形状只删该字段不丢任务'
+  )
+
+  const casChild = storeA.create({ title: 'CAS 子单', prompt: 'p', workdir: '', backend: 'zcode', parentTaskId: leader.id, delegateSourceRunId: 'run_cas_1' })
+  // 未收编（delegateOwnerRunId 缺省）：期望 undefined 不检查；期望 run_cas_1 匹配 delegateSourceRunId；期望 run_cas_2 落空
+  ok(
+    storeA.matches(casChild.id, { delegateOwnerRunId: undefined }) === true
+    && storeA.matches(casChild.id, { delegateOwnerRunId: 'run_cas_1' }) === true
+    && storeA.matches(casChild.id, { delegateOwnerRunId: 'run_cas_2' }) === false,
+    'TaskExpectation.delegateOwnerRunId：undefined 不检查，未收编时缺省等价于 delegateSourceRunId'
+  )
+  // 两个 store 实例竞争从 run_cas_1 转移到不同新 owner：只有一个成功，随后旧 owner 写入落空
+  const winAdopt = storeA.updateIf(casChild.id, { delegateOwnerRunId: 'run_cas_1' }, { delegateOwnerRunId: 'run_cas_2' })
+  const loseAdopt = storeB.updateIf(casChild.id, { delegateOwnerRunId: 'run_cas_1' }, { delegateOwnerRunId: 'run_cas_3' })
+  const staleWrite = storeA.updateIf(casChild.id, { delegateOwnerRunId: 'run_cas_1' }, { result: 'stale' })
+  const validWrite = storeB.updateIf(casChild.id, { delegateOwnerRunId: 'run_cas_2' }, { status: 'done', runId: 'crun_cas_1', endedAt: 5000, result: 'fresh' })
+  ok(
+    winAdopt?.delegateOwnerRunId === 'run_cas_2'
+    && loseAdopt === undefined
+    && staleWrite === undefined
+    && validWrite?.result === 'fresh',
+    'delegateOwnerRunId CAS：双实例并发收编仅一方成功，旧 owner 写入落空，新 owner 写入成功'
+  )
+  // 终态纯 delegateOwnerRunId 转移不新增 pendingIssueProjections
+  issueStore.sync(storeA.list())
+  const ownerOnlyAdopt = storeA.updateIf(casChild.id, { delegateOwnerRunId: 'run_cas_2' }, { delegateOwnerRunId: 'run_cas_4' })
+  const rawAfterOwnerOnly = JSON.parse(fs.readFileSync(idxPath, 'utf8'))
+  ok(
+    ownerOnlyAdopt?.delegateOwnerRunId === 'run_cas_4' && !rawAfterOwnerOnly.pendingIssueProjections?.length,
+    '终态子单纯 delegateOwnerRunId 更新不重复登记 pendingIssueProjections'
+  )
+
+  // 11c. 收编、隔离、屏障纯归约全分支覆盖
+  let lOwn = openRequestSpan(undefined, { id: 'rsp_own', segmentId: 'seg_own', origin: 'create', openedAt: 100, leaderCapable: true })
+  lOwn = recordDispatchAccepted(lOwn, {
+    dispatchId: 'dsp_legacy_unprot', requestSpanId: 'rsp_own', batchId: 'bat_o', originRunId: 'run_1',
+    requestKey: 'rk_o1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'P-1旧记录', acceptedAt: 101
+  })
+  lOwn = recordDispatchAccepted(lOwn, {
+    dispatchId: 'dsp_prot_chain', requestSpanId: 'rsp_own', batchId: 'bat_o', originRunId: 'run_1',
+    requestKey: 'rk_o2', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '可收编链', acceptedAt: 102, protectable: true
+  })
+  lOwn = recordDispatchAccepted(lOwn, {
+    dispatchId: 'dsp_prot_barrier', requestSpanId: 'rsp_own', batchId: 'bat_o', originRunId: 'run_1',
+    requestKey: 'rk_o3', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: '有屏障', acceptedAt: 103, protectable: true
+  })
+  lOwn = recordDispatchAccepted(lOwn, {
+    dispatchId: 'dsp_prot_iso', requestSpanId: 'rsp_own', batchId: 'bat_o', originRunId: 'run_1',
+    requestKey: 'rk_o4', channel: 'mcp', to: 'W3', promptDigest: digest, promptExcerpt: '已隔离', acceptedAt: 104, protectable: true
+  })
+  lOwn = recordDispatchAccepted(lOwn, {
+    dispatchId: 'dsp_prot_abandoned', requestSpanId: 'rsp_own', batchId: 'bat_o', originRunId: 'run_1',
+    requestKey: 'rk_o5', channel: 'mcp', to: 'W4', promptDigest: digest, promptExcerpt: '已中止', acceptedAt: 105, protectable: true
+  })
+  lOwn = recordDispatchAbandoned(lOwn, { dispatchId: 'dsp_prot_abandoned' })
+
+  // 无 protectable 不能收编
+  ok(
+    adoptDispatchRecord(lOwn, { dispatchId: 'dsp_legacy_unprot', fromRunId: 'run_1', toRunId: 'run_2', at: 200, trigger: 'failure' }) === lOwn,
+    '无 protectable 的旧记录拒绝收编并返回原账引用'
+  )
+  // 已中止记录不能收编
+  ok(
+    adoptDispatchRecord(lOwn, { dispatchId: 'dsp_prot_abandoned', fromRunId: 'run_1', toRunId: 'run_2', at: 200, trigger: 'failure' }) === lOwn,
+    'abandoned 记录拒绝收编并返回原账引用'
+  )
+  // owner 不等于 fromRunId 不能收编；自我收编（from === to）拒绝
+  ok(
+    adoptDispatchRecord(lOwn, { dispatchId: 'dsp_prot_chain', fromRunId: 'run_wrong', toRunId: 'run_2', at: 200, trigger: 'failure' }) === lOwn
+    && adoptDispatchRecord(lOwn, { dispatchId: 'dsp_prot_chain', fromRunId: 'run_1', toRunId: 'run_1', at: 200, trigger: 'failure' }) === lOwn,
+    'owner 不等于 fromRunId 或自我收编均拒绝并返回原账引用'
+  )
+
+  // 连续 6 次收编，adoptions 只保留最近 4 次
+  let lChain = lOwn
+  for (let step = 1; step <= 6; step++) {
+    lChain = adoptDispatchRecord(lChain, {
+      dispatchId: 'dsp_prot_chain',
+      fromRunId: `run_${step}`,
+      toRunId: `run_${step + 1}`,
+      at: 200 + step * 10,
+      trigger: step % 2 === 1 ? 'failure' : 'superseded'
+    })
+  }
+  const chainRec = lChain.records.find((r) => r.dispatchId === 'dsp_prot_chain')
+  ok(
+    chainRec?.ownerRunId === 'run_7'
+    && effectiveDispatchRecordOwner(chainRec) === 'run_7'
+    && chainRec.adoptions?.length === DISPATCH_ADOPTION_CAP
+    && chainRec.adoptions.map((a) => `${a.fromRunId}->${a.toRunId}`).join(',') === 'run_3->run_4,run_4->run_5,run_5->run_6,run_6->run_7',
+    '连续收编 6 次后 ownerRunId 为最新 Run，adoptions 封顶 4 条且保留最近 4 次'
+  )
+
+  // 屏障归约：写 review_started → 幂等 → 单调升级 integration_started → 不降级 → 阻止收编
+  let lBar = recordDispatchBarrier(lChain, { dispatchId: 'dsp_prot_barrier', childRunId: 'crun_b1', kind: 'review_started', at: 300 })
+  ok(
+    lBar.records.find((r) => r.dispatchId === 'dsp_prot_barrier')?.barrier?.kind === 'review_started'
+    && recordDispatchBarrier(lBar, { dispatchId: 'dsp_prot_barrier', childRunId: 'crun_b1', kind: 'review_started', at: 305 }) === lBar,
+    'recordDispatchBarrier 写入 review_started 且重复写入同 kind 幂等'
+  )
+  let lBarUp = recordDispatchBarrier(lBar, { dispatchId: 'dsp_prot_barrier', childRunId: 'crun_b1', kind: 'integration_started', at: 310 })
+  ok(
+    lBarUp.records.find((r) => r.dispatchId === 'dsp_prot_barrier')?.barrier?.kind === 'integration_started'
+    && recordDispatchBarrier(lBarUp, { dispatchId: 'dsp_prot_barrier', childRunId: 'crun_b1', kind: 'review_started', at: 315 }) === lBarUp,
+    '同 childRunId 屏障单调升级 review_started → integration_started 且不允许降级'
+  )
+  ok(
+    adoptDispatchRecord(lBarUp, { dispatchId: 'dsp_prot_barrier', fromRunId: 'run_1', toRunId: 'run_2', at: 320, trigger: 'failure' }) === lBarUp,
+    '有 barrier 的记录拒绝收编并返回原账引用'
+  )
+
+  // 隔离归约：空原因拒绝 → 首次写入并钳制 120 字 → 重复调用幂等不覆写 → 阻止收编
+  ok(isolateDispatchRecord(lBarUp, { dispatchId: 'dsp_prot_iso', reason: '   ', at: 400 }) === lBarUp, '空隔离原因拒绝并返回原账引用')
+  let lIso = isolateDispatchRecord(lBarUp, { dispatchId: 'dsp_prot_iso', reason: '隔离原因\n' + '因'.repeat(150), at: 400 })
+  const isoRec = lIso.records.find((r) => r.dispatchId === 'dsp_prot_iso')
+  ok(
+    isoRec?.isolated?.at === 400
+    && !isoRec.isolated.reason.includes('\n')
+    && Array.from(isoRec.isolated.reason).length <= 120
+    && isolateDispatchRecord(lIso, { dispatchId: 'dsp_prot_iso', reason: '二次覆写', at: 450 }) === lIso,
+    'isolateDispatchRecord 单行钳制 120 字且首次隔离锁定不覆写'
+  )
+  ok(
+    adoptDispatchRecord(lIso, { dispatchId: 'dsp_prot_iso', fromRunId: 'run_1', toRunId: 'run_2', at: 460, trigger: 'superseded' }) === lIso,
+    '已隔离记录拒绝收编并返回原账引用'
+  )
+
+  // =========================================================================
+  // 12. P-2 保护资格判定与 effectiveDelegateOwner（§5.5.9 第 3 条）
+  // =========================================================================
+  console.log('12. P-2 保护资格判定与 effectiveDelegateOwner：')
+  ok(
+    effectiveDelegateOwner({ delegateSourceRunId: 'run_src' }) === 'run_src'
+    && effectiveDelegateOwner({ delegateSourceRunId: 'run_src', delegateOwnerRunId: 'run_own' }) === 'run_own'
+    && effectiveDelegateOwner({ delegateSourceRunId: 'run_src', delegateOwnerRunId: '   ' }) === 'run_src'
+    && effectiveDelegateOwner({}) === undefined
+    && effectiveDelegateOwner(null) === undefined,
+    'effectiveDelegateOwner 优先 delegateOwnerRunId、缺省/空串回落 delegateSourceRunId'
+  )
+
+  let lProt = openRequestSpan(undefined, { id: 'rsp_prot_chk', segmentId: 'seg_pc', origin: 'create', openedAt: 100 })
+  lProt = recordDispatchAccepted(lProt, {
+    dispatchId: 'dsp_pc_mcp', requestSpanId: 'rsp_prot_chk', batchId: 'bat_pc', originRunId: 'run_1',
+    requestKey: 'rk_pc1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'MCP', acceptedAt: 101, protectable: true
+  })
+  lProt = recordDispatchLinked(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', linkedAt: 102 })
+  const recPcQueued = lProt.records[0]
+
+  // R6 #43 (a) 首跑待领取 queued：正反用例
+  ok(
+    isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined, dispatchHold: undefined, startedAt: undefined, attempt: undefined }) === true,
+    'R6 #43 保护资格(a) 首跑待领取 queued（非 holding、无 runId、无 attempts、未领取、唯一关联）受保护'
+  )
+  ok(
+    isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined, dispatchHold: true }) === false
+    && isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined, startedAt: 105 }) === false
+    && isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }) === false
+    && isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined }, { uniquelyLinked: false }) === false
+    && isDispatchExecutionProtected({ ...recPcQueued, state: 'accepted', childTaskId: undefined }, { id: 't_pc1', status: 'queued', runId: undefined }) === false
+    && isDispatchExecutionProtected(recPcQueued, { id: 't_pc1', status: 'queued', runId: undefined }, { tainted: true }) === false,
+    'R6 #43 保护资格(a) holding / 曾被领取 / attempt 非初始 / 非唯一关联 / 未关联 / 有污点均不受保护'
+  )
+
+  // R6 #43 (c) 纯 initial / auto_retry 谱系
+  lProt = recordDispatchAttempt(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_init', kind: 'initial', startedAt: 110 })
+  const recPcInit = lProt.records[0]
+  ok(isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'running', runId: 'cr_init' }) === true, '保护资格(c)：initial 受保护')
+  // R6 #43 (b) 自动重试排队的 queued 或 failed 退避：显式前驱证明正反用例
+  ok(
+    isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }, { autoRetryOfRunId: 'cr_init' }) === true
+    && isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'failed', runId: 'cr_init' }, { autoRetryOfRunId: 'cr_init' }) === true,
+    'R6 #43 保护资格(b)：自动重试 queued 与 failed 退避凭受保护前驱证明受保护'
+  )
+  ok(
+    isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }) === false
+    && isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }, { autoRetryOfRunId: 'cr_missing' }) === false
+    && isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'queued', runId: undefined, dispatchHold: true }, { autoRetryOfRunId: 'cr_init' }) === false,
+    'R6 #43 保护资格(b)：缺前驱证明（含手动重跑 queued）/ 前驱不匹配 / holding 均不受保护'
+  )
+  // 手动重跑 queued（已有 attempts，无 autoRetryOfRunId）
+  ok(
+    isDispatchExecutionProtected(recPcInit, { id: 't_pc1', status: 'queued', runId: undefined, startedAt: undefined, attempt: undefined }) === false,
+    'R6 #43 保护资格：手动重跑 queued（record.attempts 非空且无前驱证明）不受保护'
+  )
+
+  lProt = recordDispatchAttempt(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_retry', kind: 'auto_retry', startedAt: 120 })
+  const recPcRetry = lProt.records[0]
+  ok(
+    isDispatchExecutionProtected(recPcRetry, { id: 't_pc1', status: 'running', runId: 'cr_init' }) === true
+    && isDispatchExecutionProtected(recPcRetry, { id: 't_pc1', status: 'running', runId: 'cr_retry' }) === true,
+    '保护资格(c)：纯 initial → auto_retry 谱系受保护'
+  )
+
+  // 追问后的自动重试（initial → followup → auto_retry）：整条谱系已被 followup 污染，不再受保护！
+  let lFollowUpRetry = recordDispatchAttempt(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_fu', kind: 'followup', startedAt: 130 })
+  lFollowUpRetry = recordDispatchAttempt(lFollowUpRetry, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_fu_retry', kind: 'auto_retry', startedAt: 135 })
+  const recFuRetry = lFollowUpRetry.records[0]
+  ok(
+    isDispatchExecutionProtected(recFuRetry, { id: 't_pc1', status: 'running', runId: 'cr_fu' }) === false
+    && isDispatchExecutionProtected(recFuRetry, { id: 't_pc1', status: 'running', runId: 'cr_fu_retry' }) === false
+    && isDispatchExecutionProtected(recFuRetry, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }, { autoRetryOfRunId: 'cr_fu' }) === false
+    && isDispatchExecutionProtected(recFuRetry, { id: 't_pc1', status: 'queued', runId: undefined, attempt: 1 }, { autoRetryOfRunId: 'cr_fu_retry' }) === false,
+    'R6 #43 保护资格：followup 及其后的 auto_retry 均不受保护'
+  )
+
+  let lUserFu = recordDispatchAttempt(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_ufu', kind: 'user_followup', startedAt: 140 })
+  let lRerun = recordDispatchAttempt(lProt, { dispatchId: 'dsp_pc_mcp', childTaskId: 't_pc1', childRunId: 'cr_rerun', kind: 'rerun', startedAt: 150 })
+  ok(isDispatchExecutionProtected(lUserFu.records[0], { id: 't_pc1', status: 'running', runId: 'cr_ufu' }) === false, '保护资格：user_followup 不受保护')
+  ok(isDispatchExecutionProtected(lRerun.records[0], { id: 't_pc1', status: 'running', runId: 'cr_rerun' }) === false, '保护资格：rerun 不受保护')
+  ok(isDispatchExecutionProtected(recPcRetry, { id: 't_pc1', runId: undefined }) === false, '保护资格：子单 runId 缺失（非首跑 queued）不受保护')
+  ok(isDispatchExecutionProtected(recPcRetry, { id: 't_pc1', runId: 'cr_unknown' }) === false, '保护资格：attempts 中版本不匹配不受保护')
+  ok(isDispatchExecutionProtected(recPcRetry, { id: 't_other', runId: 'cr_init' }) === false, '保护资格：子单 id 冲突不受保护')
+  ok(isDispatchExecutionProtected({ ...recPcRetry, protectable: undefined }, { id: 't_pc1', runId: 'cr_init' }) === false, '保护资格：无 protectable 不受保护')
+  ok(isDispatchExecutionProtected({ ...recPcRetry, channel: 'prompt' }, { id: 't_pc1', runId: 'cr_init' }) === false, '保护资格：prompt 通道不受保护')
+  ok(isDispatchExecutionProtected({ ...recPcRetry, channel: 'borrow' }, { id: 't_pc1', runId: 'cr_init' }) === false, '保护资格：borrow 通道不受保护')
+  ok(isDispatchExecutionProtected({ ...recPcRetry, attempts: undefined }, { id: 't_pc1', status: 'running', runId: 'cr_init' }) === false, '保护资格：已有 runId 但 attempts 缺失不受保护')
+  // 谱系断裂：attempts.first 不是 initial（如首跑尝试丢写导致后续被记成 rerun/auto_retry）
+  const brokenLineageRec = {
+    ...recPcInit,
+    attempts: {
+      first: { childTaskId: 't_pc1', childRunId: 'cr_broken', kind: 'auto_retry', startedAt: 110 },
+      recent: [{ childTaskId: 't_pc1', childRunId: 'cr_broken', kind: 'auto_retry', startedAt: 110 }],
+      counts: { auto_retry: 1 }
+    }
+  }
+  ok(isDispatchExecutionProtected(brokenLineageRec, { id: 't_pc1', status: 'running', runId: 'cr_broken' }) === false, 'R6 #43 保护资格：attempts.first 非 initial（谱系断裂）不受保护')
+
+  // =========================================================================
+  // 13. P-2 summarizeCollabMetrics（§5.5.9 第 5 条）
+  // =========================================================================
+  console.log('13. P-2 summarizeCollabMetrics：')
+  let lMet = createEmptyDispatchLedger()
+  // B1 组：跨度 1 已关闭（1000→3000，2000ms），跨度 2 未关闭（incomplete）；
+  // 跨度 1 内含：
+  //   - dsp_m_b1_1（R1 派、被 R2 收编、linked t_mb1，failed，endedAt=1500→delivered=1800，延迟 300ms，有 token+cost）
+  //   - dsp_m_b1_2（R2 同键重复建单！与 dsp_m_b1_1 属于同一 owner 域 R2 → 候选重复 1 + 确认重复 1；t_mb2，无 usage → 未知不按零）
+  //   - dsp_m_b1_3（R1 派、isolated、linked t_mb3，done，usage.tokensReported=false/costReported=false → 未知不按零，dedupHits=2）
+  lMet = openRequestSpan(lMet, { id: 'rsp_mb1_1', segmentId: 'seg_m', origin: 'create', openedAt: 1000, leaderCapable: true, collabProtocol: 'b1' })
+  lMet = recordDispatchAccepted(lMet, {
+    dispatchId: 'dsp_m_b1_1', requestSpanId: 'rsp_mb1_1', batchId: 'bat_mb1', originRunId: 'run_b1',
+    requestKey: 'rk_shared_b1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'b1-1', acceptedAt: 1010, protectable: true
+  })
+  lMet = recordDispatchLinked(lMet, { dispatchId: 'dsp_m_b1_1', childTaskId: 't_mb1', linkedAt: 1020 })
+  lMet = adoptDispatchRecord(lMet, { dispatchId: 'dsp_m_b1_1', fromRunId: 'run_b1', toRunId: 'run_b2', at: 1050, trigger: 'failure' })
+  lMet = recordDispatchAccepted(lMet, {
+    dispatchId: 'dsp_m_b1_2', requestSpanId: 'rsp_mb1_1', batchId: 'bat_mb2', originRunId: 'run_b2',
+    requestKey: 'rk_shared_b1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'b1-2', acceptedAt: 1060, protectable: true
+  })
+  lMet = recordDispatchLinked(lMet, { dispatchId: 'dsp_m_b1_2', childTaskId: 't_mb2', linkedAt: 1070 })
+  lMet = recordDispatchAccepted(lMet, {
+    dispatchId: 'dsp_m_b1_3', requestSpanId: 'rsp_mb1_1', batchId: 'bat_mb2', originRunId: 'run_b1',
+    requestKey: 'rk_other_b1', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: 'b1-3', acceptedAt: 1080, protectable: true
+  })
+  lMet = recordDispatchLinked(lMet, { dispatchId: 'dsp_m_b1_3', childTaskId: 't_mb3', linkedAt: 1090 })
+  lMet = isolateDispatchRecord(lMet, { dispatchId: 'dsp_m_b1_3', reason: '需人工核对', at: 1100 })
+  lMet = recordDispatchDedupHit(lMet, { dispatchId: 'dsp_m_b1_3', delta: 2 })
+  lMet = closeRequestSpan(lMet, { requestSpanId: 'rsp_mb1_1', closedAt: 3000, closeState: 'settled' })
+  lMet = openRequestSpan(lMet, { id: 'rsp_mb1_2', segmentId: 'seg_m', origin: 'followup', openedAt: 4000, leaderCapable: true, collabProtocol: 'b1' })
+
+  // Legacy 组：跨度已关闭（5000→6000，1000ms），两单同跨度同 requestKey 但分别来自独立 Run（run_l1 与 run_l2，无收编，类似 20c）：
+  //   → 候选重复 1，确认重复 0！且子单均无 usage → knownTotalTokens / knownCostUsd 必须为 null（绝不按 0）
+  lMet = openRequestSpan(lMet, { id: 'rsp_mleg_1', segmentId: 'seg_m', origin: 'followup', openedAt: 5000, leaderCapable: true })
+  lMet = recordDispatchAccepted(lMet, {
+    dispatchId: 'dsp_m_leg_1', requestSpanId: 'rsp_mleg_1', batchId: 'bat_ml1', originRunId: 'run_l1',
+    requestKey: 'rk_shared_leg', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'leg-1', acceptedAt: 5010
+  })
+  lMet = recordDispatchLinked(lMet, { dispatchId: 'dsp_m_leg_1', childTaskId: 't_ml1', linkedAt: 5020 })
+  lMet = recordDispatchAccepted(lMet, {
+    dispatchId: 'dsp_m_leg_2', requestSpanId: 'rsp_mleg_1', batchId: 'bat_ml2', originRunId: 'run_l2',
+    requestKey: 'rk_shared_leg', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'leg-2', acceptedAt: 5030
+  })
+  lMet = recordDispatchLinked(lMet, { dispatchId: 'dsp_m_leg_2', childTaskId: 't_ml2', linkedAt: 5040 })
+  lMet = closeRequestSpan(lMet, { requestSpanId: 'rsp_mleg_1', closedAt: 6000, closeState: 'settled' })
+
+  const metricChildren = [
+    {
+      id: 't_mb1', status: 'failed', endedAt: 1500, delegateDeliveredAt: 1800,
+      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, costUsd: 0.05, durationMs: 400, turns: 1, tokensReported: true, costReported: true }
+    },
+    { id: 't_mb2', status: 'failed', endedAt: 1600 }, // 未送达，无 usage
+    {
+      id: 't_mb3', status: 'done', endedAt: 1700, delegateDeliveredAt: 1750,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, durationMs: 200, turns: 1, tokensReported: false, costReported: false }
+    },
+    { id: 't_ml1', status: 'done', endedAt: 5500 },
+    { id: 't_ml2', status: 'failed', endedAt: 5600, delegateDeliveredAt: 5650 }
+  ]
+  const metrics = summarizeCollabMetrics(lMet, metricChildren)
+  const b1m = metrics.byProtocol.b1
+  const legm = metrics.byProtocol.legacy
+
+  ok(
+    b1m.spans.total === 2 && b1m.spans.closed === 1 && b1m.spans.incomplete === 1
+    && b1m.spans.avgDurationMs === 2000 && b1m.spans.medianDurationMs === 2000,
+    'summarizeCollabMetrics(b1)：已关闭跨度算时长，未关闭跨度记 incomplete'
+  )
+  ok(
+    b1m.failureDiscovery.failedChildren === 2 && b1m.failureDiscovery.measuredCount === 1
+    && b1m.failureDiscovery.unmeasuredCount === 1 && b1m.failureDiscovery.avgLatencyMs === 300
+    && b1m.failureDiscovery.maxLatencyMs === 300,
+    'summarizeCollabMetrics(b1)：失败单 endedAt→delegateDeliveredAt 延迟与未送达计数正确'
+  )
+  ok(
+    b1m.duplicates.candidateDuplicateDispatches === 1 && b1m.duplicates.candidateDuplicateKeys === 1
+    && b1m.duplicates.confirmedDuplicateDispatches === 1 && b1m.duplicates.confirmedDuplicateKeys === 1,
+    'summarizeCollabMetrics(b1)：同一 owner 域（经收编连通）同键多条 linked 同时计入候选重复与确认重复'
+  )
+  ok(
+    legm.duplicates.candidateDuplicateDispatches === 1 && legm.duplicates.candidateDuplicateKeys === 1
+    && legm.duplicates.confirmedDuplicateDispatches === 0 && legm.duplicates.confirmedDuplicateKeys === 0,
+    'summarizeCollabMetrics(legacy)：独立 Run 同跨度同键（类似 20c）只计候选重复，确认重复为 0'
+  )
+  ok(
+    b1m.ownership.adoptionEvents === 1 && b1m.ownership.adoptedRecords === 1
+    && b1m.ownership.isolatedRecords === 1 && b1m.ownership.dedupHits === 2,
+    'summarizeCollabMetrics(b1)：收编数、隔离数与 dedupHits 汇总正确'
+  )
+  ok(
+    b1m.usage.totalLinkedChildren === 3
+    && b1m.usage.knownTokensChildren === 1 && b1m.usage.unknownTokensChildren === 2 && b1m.usage.tokensState === 'partial'
+    && b1m.usage.knownTotalTokens === 150 && b1m.usage.knownCostUsd === 0.05
+    && legm.usage.totalLinkedChildren === 2
+    && legm.usage.knownTokensChildren === 0 && legm.usage.unknownTokensChildren === 2 && legm.usage.tokensState === 'unknown'
+    && legm.usage.knownTotalTokens === null && legm.usage.knownCostUsd === null,
+    'summarizeCollabMetrics：用量缺失/未上报记为未知（unknown/partial），无已知样本时合计为 null 不按零计'
+  )
+
+  // 13b. 验证六个 MCP 提示词 builder 的 collabProtocol 默认/'legacy'/'b1' 与 Prompt 协议契约（P-2 2C 文案落地后更新）
+  const sampleLeader = { id: 'ag_l', name: 'Lead', backend: 'zcode', subordinates: ['ag_w'] }
+  const sampleWorker = { id: 'ag_w', name: 'Worker', backend: 'zcode' }
+  const sampleTeam = [sampleLeader, sampleWorker]
+  const samplePending = [{ worker: 'Worker', title: 't', status: 'running' }]
+
+  const framingInput = { agent: sampleLeader, team: sampleTeam, roleKind: 'leader', workspaceKind: 'main-workspace', transport: 'mcp' }
+  const framingDefault = hostPromptsMod.buildHostFraming(framingInput)
+  const framingLegacy = hostPromptsMod.buildHostFraming({ ...framingInput, collabProtocol: 'legacy' })
+  const framingB1 = hostPromptsMod.buildHostFraming({ ...framingInput, collabProtocol: 'b1' })
+
+  const briefDefault = hostPromptsMod.buildFallbackMcpBrief(framingInput)
+  const briefLegacy = hostPromptsMod.buildFallbackMcpBrief({ ...framingInput, collabProtocol: 'legacy' })
+  const briefB1 = hostPromptsMod.buildFallbackMcpBrief({ ...framingInput, collabProtocol: 'b1' })
+
+  const blockDefault = hostPromptsMod.buildMcpDelegationBlock(sampleLeader, sampleTeam)
+  const blockLegacy = hostPromptsMod.buildMcpDelegationBlock(sampleLeader, sampleTeam, { collabProtocol: 'legacy' })
+  const blockB1 = hostPromptsMod.buildMcpDelegationBlock(sampleLeader, sampleTeam, { collabProtocol: 'b1' })
+
+  const repDefault = hostPromptsMod.buildMcpReportFeedback('report', '')
+  const repLegacy = hostPromptsMod.buildMcpReportFeedback('report', '', { collabProtocol: 'legacy' })
+  const repB1 = hostPromptsMod.buildMcpReportFeedback('report', '', { collabProtocol: 'b1' })
+
+  const rejEmptyDefault = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker')
+  const rejEmptyLegacy = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, undefined, { collabProtocol: 'legacy' })
+  const rejEmptyB1 = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, undefined, { collabProtocol: 'b1' })
+  const rejEmptyArrDefault = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, [])
+  const rejEmptyArrLegacy = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, [], { collabProtocol: 'legacy' })
+  const rejEmptyArrB1 = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, [], { collabProtocol: 'b1' })
+
+  const rejPendingDefault = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, samplePending)
+  const rejPendingLegacy = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, samplePending, { collabProtocol: 'legacy' })
+  const rejPendingB1 = hostPromptsMod.buildMcpRejectionFeedbackPrompt(['r1'], 'Worker', undefined, samplePending, { collabProtocol: 'b1' })
+
+  const earlyDefault = hostPromptsMod.buildMcpEarlyFailureFeedback('report', samplePending, '')
+  const earlyLegacy = hostPromptsMod.buildMcpEarlyFailureFeedback('report', samplePending, '', { collabProtocol: 'legacy' })
+  const earlyB1 = hostPromptsMod.buildMcpEarlyFailureFeedback('report', samplePending, '', { collabProtocol: 'b1' })
+
+  // 1) 六个 builder：省略 collabProtocol 与显式 'legacy' 逐字节一致（逐个独立断言便于定位）
+  ok(framingDefault === framingLegacy, 'buildHostFraming：省略 collabProtocol 与显式 legacy 逐字节一致')
+  ok(briefDefault === briefLegacy, 'buildFallbackMcpBrief：省略 collabProtocol 与显式 legacy 逐字节一致')
+  ok(blockDefault === blockLegacy, 'buildMcpDelegationBlock：省略 collabProtocol 与显式 legacy 逐字节一致')
+  ok(repDefault === repLegacy, 'buildMcpReportFeedback：省略 collabProtocol 与显式 legacy 逐字节一致')
+  ok(
+    rejEmptyDefault === rejEmptyLegacy
+    && rejEmptyArrDefault === rejEmptyArrLegacy
+    && rejPendingDefault === rejPendingLegacy,
+    'buildMcpRejectionFeedbackPrompt：省略 collabProtocol 与显式 legacy 逐字节一致（空/非空 pending）'
+  )
+  ok(earlyDefault === earlyLegacy, 'buildMcpEarlyFailureFeedback：省略 collabProtocol 与显式 legacy 逐字节一致')
+
+  // 2) 'b1' 态：framing/brief/block/report/early 及 pending 非空 rejection 异于 legacy 且含「不产生写入」；pending 为空 rejection 逐字节一致
+  ok(framingB1 !== framingLegacy && framingB1.includes('不产生写入'), 'buildHostFraming(b1)：与 legacy 不同且正文含「不产生写入」')
+  ok(briefB1 !== briefLegacy && briefB1.includes('不产生写入'), 'buildFallbackMcpBrief(b1)：与 legacy 不同且正文含「不产生写入」')
+  ok(blockB1 !== blockLegacy && blockB1.includes('不产生写入'), 'buildMcpDelegationBlock(b1)：与 legacy 不同且正文含「不产生写入」')
+  ok(repB1 !== repLegacy && repB1.includes('不产生写入'), 'buildMcpReportFeedback(b1)：与 legacy 不同且正文含「不产生写入」')
+  ok(rejPendingB1 !== rejPendingLegacy && rejPendingB1.includes('不产生写入'), 'buildMcpRejectionFeedbackPrompt(b1, pending 非空)：与 legacy 不同且正文含「不产生写入」')
+  ok(earlyB1 !== earlyLegacy && earlyB1.includes('不产生写入'), 'buildMcpEarlyFailureFeedback(b1)：与 legacy 不同且正文含「不产生写入」')
+  ok(
+    rejEmptyB1 === rejEmptyLegacy && rejEmptyArrB1 === rejEmptyArrLegacy,
+    'buildMcpRejectionFeedbackPrompt(b1, pending 为空)：与 legacy 逐字节一致'
+  )
+
+  // 3) Prompt 协议（transport: 'prompt'）的 buildHostFraming 在 'b1' 与 'legacy' 两态逐字节一致
+  const promptFramingDefault = hostPromptsMod.buildHostFraming({ ...framingInput, transport: 'prompt' })
+  const promptFramingLegacy = hostPromptsMod.buildHostFraming({ ...framingInput, transport: 'prompt', collabProtocol: 'legacy' })
+  const promptFramingB1 = hostPromptsMod.buildHostFraming({ ...framingInput, transport: 'prompt', collabProtocol: 'b1' })
+  ok(
+    promptFramingB1 === promptFramingLegacy && promptFramingDefault === promptFramingLegacy,
+    'buildHostFraming(transport=prompt)：b1 与 legacy（及省略）两态逐字节一致'
+  )
 
   storeA.flush()
   issueStore.close()

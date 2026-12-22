@@ -5,7 +5,8 @@
 // 绝不反向依赖 runner（§5.2）。持久层（Task.delegateRejections / delegateDeliveredAt /
 // dedupeKey）仍是 store 的——双层账结构（I5.1）不得合并成单层。
 import type { Task } from '../../shared/types'
-import type { TaskExpectation } from '../store'
+import { effectiveDelegateOwner, type DispatchRecoveryMode } from '../../shared/dispatch-identity'
+import { sameExecutionOwner, type TaskExpectation } from '../store'
 import { parseDelegates, DELEGATE_REJECT_EXCERPT_MARK, type DelegateCall } from '../delegate'
 import type { RunClaim } from './identity'
 
@@ -32,6 +33,8 @@ export interface DelegateLedgerPorts {
   listChildTasks(parentTaskId: string): Task[]
   /** 可选：检查子单是否仍挂有待触发自动重试（failed + 重试退避中不算终局，严禁盖送达戳） */
   hasPendingRetry?(taskId: string): boolean
+  /** P-2 可选：领队回合失败时判断某子单是否受切片 1 保护（受保护的 MCP 子单跳过撤销，待恢复交接收编） */
+  shouldPreserveOnLeaderFailure?(leaderTaskId: string, child: Task): boolean
 }
 
 export class DelegateLedger {
@@ -46,7 +49,7 @@ export class DelegateLedger {
    *  sniffText=false 用于 MCP 通道：不扫正文 XML，但复用同一份 spawned/seenKeys/suspended 台账。
    *  followUpChildIds：本回合已对哪个子单发起过追问（同单并发互斥锁）；每回合清零
    *  （armDelegateSniffer 复位与 takeEarlySpawns 收编时清空），跨回合允许对同一子单再追问。 */
-  private earlySpawns = new Map<string, { buffer: string; scanOffset: number; closeScanOffset: number; spawned: Map<string, { call: DelegateCall; childId: string }>; seenKeys: Set<string>; externalChildIds: Set<string>; followUpChildIds: Set<string>; pending: Promise<unknown>[]; suspended: boolean; sniffText: boolean }>()
+  private earlySpawns = new Map<string, { buffer: string; scanOffset: number; closeScanOffset: number; spawned: Map<string, { call: DelegateCall; childId: string }>; seenKeys: Set<string>; externalChildIds: Set<string>; recoveredChildIds: Set<string>; followUpChildIds: Set<string>; pending: Promise<unknown>[]; suspended: boolean; sniffText: boolean }>()
   /** 被拒派单的原因（按任务累积）：委派循环每轮取走并回灌给领队，让它当场改派而不是干等不存在的回灌 */
   private delegateRejections = new Map<string, Array<{ runId?: string; reason: string; key?: string }>>()
   private workerIndexReservations = new Map<string, number>()
@@ -83,7 +86,7 @@ export class DelegateLedger {
       existing.sniffText = sniffText
       return
     }
-    this.earlySpawns.set(taskId, { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText })
+    this.earlySpawns.set(taskId, { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText })
   }
 
   /** 登记外部结构化通道（如 MCP agentdeck_dispatch_worker）建出的子单，直接汇入同一份
@@ -92,19 +95,49 @@ export class DelegateLedger {
   recordExternalSpawn(taskId: string, call: DelegateCall, childId: string): boolean {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     const key = `${call.to}\n${call.prompt}`
     // 注意：ChildSpawner.spawnDelegateChildExclusive 在返回 child 前已调用 rememberSeenKey，
     // 因此不能用 seenKeys.has(key) 判首次重复，必须以 externalChildIds / spawned.childId 判定。
-    const already = state.externalChildIds.has(childId) || state.spawned.get(key)?.childId === childId
+    const already = state.externalChildIds.has(childId) || state.recoveredChildIds.has(childId) || state.spawned.get(key)?.childId === childId
     state.seenKeys.add(key)
     state.externalChildIds.add(childId)
     if (!already && !state.spawned.has(key)) {
       state.spawned.set(key, { call, childId })
     }
     return already
+  }
+
+  /**
+   * P-2 跨 Run 收编专用恢复登记入口（§5.5.2 M7）：
+   * - 按 `recovered:<dispatchId>:<childId>` 独立建键，不复用 `to+prompt` 键，防止同文历史派单互相覆盖；
+   * - 按 `recoveredChildIds` / `externalChildIds` 幂等去重，防止重复扫编或重复回灌；
+   * - 返回 true 表示本次新登记，false 表示该子单已登记过。
+   */
+  recordRecoveredSpawn(
+    taskId: string,
+    input: { childId: string; dispatchId: string; call: DelegateCall; mode: DispatchRecoveryMode }
+  ): boolean {
+    let state = this.earlySpawns.get(taskId)
+    if (!state) {
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      this.earlySpawns.set(taskId, state)
+    }
+    if (state.recoveredChildIds.has(input.childId) || state.externalChildIds.has(input.childId)) {
+      return false
+    }
+    const recoveryKey = `recovered:${input.dispatchId}:${input.childId}`
+    const enrichedCall: DelegateCall = {
+      ...input.call,
+      recoveryMode: input.mode,
+      recoveredDispatchId: input.dispatchId
+    }
+    state.recoveredChildIds.add(input.childId)
+    state.externalChildIds.add(input.childId)
+    state.spawned.set(recoveryKey, { call: enrichedCall, childId: input.childId })
+    return true
   }
 
   // ---- 领队追问既有子单（MCP agentdeck_followup_worker）的台账窄面 ----
@@ -120,7 +153,7 @@ export class DelegateLedger {
   tryReserveFollowUp(taskId: string, childId: string, prompt: string): { status: 'reserved'; key: string } | { status: 'deduplicated'; childId: string } | { status: 'conflict' } {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     const key = `followup:${childId}\n${prompt}`
@@ -149,7 +182,7 @@ export class DelegateLedger {
   recordExternalFollowUp(taskId: string, call: DelegateCall, childId: string, key: string) {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     state.spawned.set(key, { call, childId })
@@ -162,7 +195,7 @@ export class DelegateLedger {
   trackPendingExternalSpawn(taskId: string, execution: Promise<unknown>): void {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), recoveredChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     // 吞掉 rejection：allSettled 本就不传播，这里只是不让登记副本自己成为 unhandledRejection 来源
@@ -216,7 +249,8 @@ export class DelegateLedger {
     if (state) state.suspended = true
   }
   /** 撤销流式期间提前建的单：领队回合失败时，基于半截输出建的单不可信，
-   *  取消仍在排队/运行的子任务并清空嗅探状态（对齐旧语义——失败回合不产生子任务） */
+   *  取消仍在排队/运行的子任务并清空嗅探状态（对齐旧语义——失败回合不产生子任务）；
+   *  P-2：仅在原有 earlySpawns.spawned 扫描范围内跳过受切片 1 保护的 MCP 开发单。 */
   abandonEarlySpawns(taskId: string) {
     const state = this.earlySpawns.get(taskId)
     if (!state) return
@@ -228,6 +262,10 @@ export class DelegateLedger {
         if (!childId) continue
         const child = this.ports.taskOf(childId)
         if (child && (child.status === 'queued' || child.status === 'running')) {
+          if (this.ports.shouldPreserveOnLeaderFailure?.(taskId, child)) {
+            this.ports.note(taskId, `回合失败：保留受保护的 MCP 子单「${child.title}」待恢复收编`)
+            continue
+          }
           this.ports.cancelTask(childId)
           this.ports.note(taskId, `回合失败：撤销提前接单的「${child.title}」`)
         }
@@ -280,12 +318,60 @@ export class DelegateLedger {
     if (stored) return true
     return (this.delegateRejections.get(taskId) ?? []).some((entry) => entry.key === key && runMatches(entry.runId))
   }
-  recordDelegateRejection(taskId: string, reason: string, dispatch?: { to: string; prompt: string }) {
+  recordDelegateRejection(
+    taskId: string,
+    reason: string,
+    dispatch?: { to: string; prompt: string },
+    origin?: { runId?: string; expected?: TaskExpectation }
+  ) {
     const key = dispatch ? `${dispatch.to}\n${dispatch.prompt}` : undefined
     const storedReason = dispatch
       ? `${reason}${DELEGATE_REJECT_EXCERPT_MARK}${dispatch.prompt.replace(/\s+/g, ' ').trim().slice(0, 60)}）`
       : reason
     const task = this.ports.taskOf(taskId)
+    if (origin?.runId) {
+      const isOriginValid = (): boolean => {
+        const activeClaim = this.ports.claimOf(taskId)
+        if (!activeClaim || activeClaim.runId !== origin.runId) return false
+        const expectedOwner = origin.expected?.executionOwner ?? activeClaim.owner
+        if (origin.expected?.executionOwner && !sameExecutionOwner(activeClaim.owner, origin.expected.executionOwner)) return false
+        const latest = this.ports.taskOf(taskId)
+        if (!latest || latest.runId !== origin.runId) return false
+        if (origin.expected?.status !== undefined && latest.status !== origin.expected.status) return false
+        if (expectedOwner && !sameExecutionOwner(latest.executionOwner, expectedOwner)) return false
+        return true
+      }
+      if (!isOriginValid()) return
+      const sameRejection = (entry: { runId?: string; reason: string; key?: string }) =>
+        entry.runId === origin.runId && (key !== undefined
+          ? entry.key === key
+          : entry.key === undefined && (entry.reason === storedReason || entry.reason === reason))
+      const pending = task?.delegateRejections ?? []
+      if (pending.some((entry) => !entry.deliveredAt && sameRejection(entry))) return
+      const existingMem = this.delegateRejections.get(taskId) ?? []
+      if (existingMem.some(sameRejection)) return
+      const activeClaim = this.ports.claimOf(taskId)!
+      const cond: TaskExpectation = origin.expected
+        ? { ...origin.expected, runId: origin.runId }
+        : { runId: origin.runId, executionOwner: activeClaim.owner }
+      let persisted: Task | undefined
+      try {
+        persisted = this.ports.updateIf(taskId, cond, {
+          delegateRejections: [...pending, { runId: origin.runId, reason: storedReason, ...(key !== undefined ? { key } : {}) }]
+        })
+      } catch (err) {
+        console.warn('[DelegateLedger] Failed to persist origin delegate rejection; checking authority for memory fallback', taskId, origin.runId, err)
+        persisted = undefined
+      }
+      if (persisted) return
+      // updateIf 落空或抛错：重核原 claim 与持久执行身份——真失权即丢弃；仍有效说明是写入故障，按原 runId 去重落内存兜底
+      if (!isOriginValid()) return
+      const fallbackList = this.delegateRejections.get(taskId) ?? []
+      if (fallbackList.some(sameRejection)) return
+      fallbackList.push({ runId: origin.runId, reason: storedReason, ...(key !== undefined ? { key } : {}) })
+      this.delegateRejections.set(taskId, fallbackList)
+      return
+    }
     const runId = this.ports.claimOf(taskId)?.runId ?? task?.runId
     if (task && runId) {
       const pending = task.delegateRejections ?? []
@@ -316,12 +402,15 @@ export class DelegateLedger {
     const entries = task?.delegateRejections
     if (task && entries && expectedRunId) {
       let acknowledged = 0
-      this.ports.updateIf(taskId, { runId: expectedRunId }, { delegateRejections: entries.map((entry) => {
+      const updated = entries.map((entry) => {
         if (entry.runId !== expectedRunId || entry.deliveredAt || acknowledged >= count) return entry
         acknowledged++
         return { ...entry, deliveredAt: Date.now() }
-      }) })
-      count -= acknowledged
+      })
+      if (acknowledged > 0) {
+        this.ports.updateIf(taskId, { runId: expectedRunId }, { delegateRejections: updated })
+        count -= acknowledged
+      }
     }
     const memory = this.delegateRejections.get(taskId) ?? []
     const remaining = memory.filter((entry) => {
@@ -349,7 +438,7 @@ export class DelegateLedger {
     if (!runId || this.ports.claimOf(taskId)?.runId !== runId) return
     for (const childId of childIds) {
       const child = this.ports.taskOf(childId)
-      if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== runId || child.delegateDeliveredAt) continue
+      if (!child || child.parentTaskId !== taskId || effectiveDelegateOwner(child) !== runId || child.delegateDeliveredAt) continue
       // §11.2 / §17.2：永远只给确实终局且不再挂自动重试的子单运行盖送达戳，严禁给在途（queued/running/重试退避）盖戳
       const settled = child.status === 'done' || child.status === 'cancelled'
         || (child.status === 'failed' && !this.ports.hasPendingRetry?.(childId))
@@ -359,7 +448,7 @@ export class DelegateLedger {
         if (!provided) continue
         const expectedStatus = provided.status
         if (expectedStatus !== 'done' && expectedStatus !== 'failed' && expectedStatus !== 'cancelled') continue
-        this.ports.updateIf(childId, provided, { delegateDeliveredAt: Date.now() })
+        this.ports.updateIf(childId, { ...provided, delegateOwnerRunId: runId }, { delegateDeliveredAt: Date.now() })
         continue
       }
       const strictExpected: TaskExpectation = {
@@ -367,7 +456,8 @@ export class DelegateLedger {
         runId: child.runId,
         executionOwner: child.executionOwner,
         attempt: child.attempt,
-        endedAt: child.endedAt
+        endedAt: child.endedAt,
+        delegateOwnerRunId: runId
       }
       this.ports.updateIf(childId, strictExpected, { delegateDeliveredAt: Date.now() })
     }

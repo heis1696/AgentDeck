@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import type { IntegrationInfo, Task } from '../shared/types'
+import { effectiveDelegateOwner } from '../shared/dispatch-identity'
 import type { TaskMergeToBaseResult } from '../shared/contracts'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { TaskExpectation, TaskStore } from './store'
@@ -80,6 +81,9 @@ export interface AutoMergeHostPorts {
   pushTask: (taskId: string) => void
   note: (taskId: string, text: string, expected?: TaskExpectation) => void
   releaseWorktreeSessions?: (workdir: string) => Promise<boolean>
+  /** P-2 正向恢复屏障：不可逆合入动作前按 (leaderTaskId, child, childRunId) 写 integration_started；
+   *  非受保护通道直接旁路，写失败记录内存污点且绝不拒绝合入。 */
+  recordIntegrationBarrier?: (input: { leaderTaskId: string; child: Task; childRunId?: string }) => void
 }
 
 export interface TaskMergeToBaseOptions {
@@ -100,6 +104,7 @@ export type TaskMergeToBaseExtendedResult = TaskMergeToBaseResult & {
 }
 
 function childIdentityOf(child: Task): TaskExpectation {
+  const owner = effectiveDelegateOwner(child)
   return {
     status: child.status,
     runId: child.runId,
@@ -108,7 +113,8 @@ function childIdentityOf(child: Task): TaskExpectation {
     startedAt: child.startedAt,
     phaseIndex: child.phaseIndex,
     workdir: child.workdir,
-    workVersion: child.workVersion
+    workVersion: child.workVersion,
+    ...(owner ? { delegateOwnerRunId: owner } : {})
   }
 }
 
@@ -276,6 +282,12 @@ async function mergeChildToBaseExclusive(
   if (!leader || !leader.workdir) return { status: 'no_changes', message: '领队无工作目录，跳过合并' }
   if (leader.workdir !== lockedDir) return { status: 'failed', message: '领队工作目录已变化，取消合并' }
   if (!child) return { status: 'failed', message: `子单 #${seq} 不存在` }
+  // P-2 所有权失权校验（仅约束发生过恢复交接的记录：已转移 delegateOwnerRunId 时旧 Run tracker 立即落空）
+  if (child.delegateOwnerRunId && tracker.runId && effectiveDelegateOwner(child) !== tracker.runId) {
+    const msg = `子单 #${seq} 归属已转移至其他运行，跳过旧运行的自动合入`
+    note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
+    return { status: 'failed', message: msg }
+  }
   if (expectedChild && !store.matches(childId, expectedChild)) {
     const msg = `子单 #${seq} 已进入新运行，跳过基于旧版报告的自动合入`
     note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
@@ -386,6 +398,12 @@ async function mergeChildToBaseExclusive(
     let conflictOutcome: ReviewMergeOutcome | null = null
     let failedOutcome: ReviewMergeOutcome | null = null
 
+    // P-2 正向恢复屏障：进入分支应用或降级聚合之前写入 integration_started 屏障；
+    // 屏障只影响恢复资格，非受保护通道旁路，写失败打内存污点且绝不拒合入。
+    try {
+      ports.recordIntegrationBarrier?.({ leaderTaskId, child, childRunId: child.runId })
+    } catch {}
+
     for (const branch of candidateBranches) {
       const nestedOwner = inherited.includes(branch) ? deliveryOwner(store.list(), childId, branch) : undefined
       if (inherited.includes(branch) && (!nestedOwner || nestedOwner.status !== 'done' || child.integration?.mode !== 'fallback_dirty')) {
@@ -424,6 +442,17 @@ async function mergeChildToBaseExclusive(
         tracker.errors.push(`无法确认 ${branch} 的源提交`)
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `无法确认 ${branch} 的源提交` }
         break
+      }
+      // P-2：实际应用 inherited 来源时为 nestedOwner 补写正向恢复屏障（leaderTaskId 用它自己的 parentTaskId）；
+      // 外层 child 屏障已保留在循环前，屏障只影响恢复资格、绝不阻断合入。
+      if (nestedOwner && nestedOwner.parentTaskId) {
+        try {
+          ports.recordIntegrationBarrier?.({
+            leaderTaskId: nestedOwner.parentTaskId,
+            child: nestedOwner,
+            childRunId: nestedOwner.runId
+          })
+        } catch {}
       }
       const replayBaseSha = branch === ownBranch ? child.worktree?.replay?.commitSha : nestedOwner?.worktree?.replay?.commitSha
       const res = await mergeBranchIntoWorkdir(leader.workdir, branch, {
@@ -680,6 +709,13 @@ export async function retryPendingIntegrationBranchToBase(
       const operation = store.claimGitOperation([{ id: leaderTaskId, expected: leaderClaimExpected }])
       if (!operation) return false
       try {
+        // P-2 集成分支收尾重试前幂等强化所有已聚合子单的 integration_started 屏障（写失败不拒合入）
+        for (const cid of tracker.aggregatedChildIds) {
+          const aggChild = store.get(cid)
+          if (aggChild) {
+            try { ports.recordIntegrationBarrier?.({ leaderTaskId, child: aggChild, childRunId: aggChild.runId }) } catch {}
+          }
+        }
         const reviewedSha = await branchHead(leader.workdir, `refs/heads/${integrationBranch}`)
         const res = await mergeBranchIntoWorkdir(leader.workdir, integrationBranch, {
           expectedBranch: tracker.baseBranch,
@@ -865,6 +901,43 @@ async function mergeTaskIntegrationToBaseLocked(
         }
       }
       const reviewedSha = options.expectedSourceSha ?? await branchHead(repoDir, `refs/heads/${src}`)
+      // P-2 手动应用已有集成记录前写正向恢复屏障：覆盖直接来源分支的 ownerChild 与集成分支下可识别子单；
+      // 非受保护通道直接旁路，屏障写失败打污点且绝不阻断合入。
+      if (ownerChild) {
+        try {
+          ports.recordIntegrationBarrier?.({
+            leaderTaskId: ownerChild.parentTaskId || taskId,
+            child: ownerChild,
+            childRunId: ownerChild.runId
+          })
+        } catch {}
+      } else if (isIntegrationBranch(src)) {
+        const srcRef = reviewedSha || `refs/heads/${src}`
+        for (const directChild of store.list()) {
+          if (directChild.parentTaskId !== taskId || !directChild.dispatchId) continue
+          // 只给能确认在该集成分支里的成员写屏障（worktree.mergedIntoBranch === src，或子分支确有提交且是 src 的祖先）；
+          // 不能确认的不写（已聚合的成员在聚合阶段已写过屏障），绝不误伤集成分支外的兄弟子单。
+          let confirmedInSrc = directChild.worktree?.mergedIntoBranch === src
+          if (!confirmedInSrc && directChild.worktree?.branch) {
+            try {
+              const childHead = await branchHead(repoDir, `refs/heads/${directChild.worktree.branch}`)
+              if (childHead && (!directChild.worktree.baseSha || childHead !== directChild.worktree.baseSha)) {
+                confirmedInSrc = await isBranchAncestor(repoDir, childHead, srcRef)
+              }
+            } catch {
+              confirmedInSrc = false
+            }
+          }
+          if (!confirmedInSrc) continue
+          try {
+            ports.recordIntegrationBarrier?.({
+              leaderTaskId: taskId,
+              child: directChild,
+              childRunId: directChild.runId
+            })
+          } catch {}
+        }
+      }
       const deleteSourceBranch = async () => {
         const outcome = await deleteBranchIfAt(repoDir, src, reviewedSha)
         if (outcome === 'moved' && !deferredSources.includes(src)) deferredSources.push(src)

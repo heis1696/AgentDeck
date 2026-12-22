@@ -180,7 +180,7 @@ try {
         check(ctx.payload?.borrow?.enabled === true && ctx.payload.borrow.availableAgents?.some((a) => a.name === '审码判官'), 'agentdeck_context.borrow 暴露编外成员审码判官')
         // 拒绝 edit 借调只读成员
         const badEdit = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '审码判官', mode: 'edit', prompt: '改文件' }, 2)
-        check(badEdit.isError && String(badEdit.payload?.error ?? '').includes('readonly'), 'MCP 层拦截对只读成员的 edit 借调申请')
+        check(badEdit.isError && badEdit.payload?.ok === false && badEdit.payload?.accepted === false && String(badEdit.payload?.error ?? '').includes('readonly'), 'MCP 层拦截对只读成员的 edit 借调申请（统一回执 ok:false + accepted:false）')
         // 申请 readonly 借调审码判官
         const req = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', {
           to: '审码判官',
@@ -188,7 +188,7 @@ try {
           reason: '需要异构模型做独立红队审码',
           prompt: '只读核查 src/main/runner.ts 并给出结论'
         }, 3)
-        check(!req.isError && req.payload?.accepted === true && req.payload?.requiresApproval === true, '成功登记 readonly 编外借调申请')
+        check(!req.isError && req.payload?.ok === true && req.payload?.accepted === true && typeof req.payload?.nextStep === 'string' && req.payload?.requiresApproval === true, '成功登记 readonly 编外借调申请（统一回执 ok+accepted+nextStep）')
         queueMicrotask(() => {
           events.onEvent({ ts: Date.now(), kind: 'final', text: '已申请借调审码判官，等待用户审批。' }, turn)
           events.onTurnEnd({ ok: true, response: '已申请借调审码判官，等待用户审批。' }, turn)
@@ -206,7 +206,7 @@ try {
                 reason: '补充核对边界',
                 prompt: '刚加入顾问，请补充确认一条边界'
               }, 10)
-              check(!cns.isError && cns.payload?.accepted === true, '批准并加为顾问后，同会话立即可直接调用 agentdeck_consult_captain 咨询审码判官')
+              check(!cns.isError && cns.payload?.ok === true && cns.payload?.accepted === true && typeof cns.payload?.nextStep === 'string', '批准并加为顾问后，同会话立即可直接调用 agentdeck_consult_captain 咨询审码判官（统一回执 ok+accepted+nextStep）')
               queueMicrotask(() => {
                 events.onEvent({ ts: Date.now(), kind: 'final', text: '已收到借调结果并继续咨询审码判官。' }, activeTurn)
                 events.onTurnEnd({ ok: true, response: '已收到借调结果并继续咨询审码判官。' }, activeTurn)

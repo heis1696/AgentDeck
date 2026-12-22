@@ -6,7 +6,8 @@
  * - 归约与聚合均为纯函数：不调用 Date.now / 随机数，不原地修改入参，无变化返回原引用；
  * - P-1 仅记录事实，不替代既有去重、运行所有权、回灌与审核最终裁决语义。
  */
-import type { RunTrigger, TaskEvent, TaskStatus } from './types'
+import type { RunTrigger, Task, TaskEvent, TaskStatus } from './types'
+import { normalizeWriteScopeEntry, WRITE_SCOPE_MAX_ITEMS } from './write-scope'
 
 // ---- 版本与裁剪上限常量 ----
 
@@ -21,6 +22,12 @@ export const DISPATCH_LEDGER_MAX_BYTES = 64 * 1024
 
 /** 每条受理记录在 attempts.recent 中保留的最近执行尝试上限 */
 export const DISPATCH_ATTEMPT_RECENT_CAP = 4
+/** 每条受理记录在 adoptions 中保留的最近跨 Run 收编历史上限（P-2） */
+export const DISPATCH_ADOPTION_CAP = 4
+/** 每条受理记录在 writeScope 中保留的归一路径上限（P-2 C v1） */
+export const DISPATCH_WRITE_SCOPE_MAX_ITEMS = WRITE_SCOPE_MAX_ITEMS
+/** 隔离原因最大字符数（P-2） */
+export const DISPATCH_ISOLATED_REASON_MAX_CHARS = 120
 /** 单行派单摘要最大字符数 */
 export const DISPATCH_PROMPT_EXCERPT_MAX_CHARS = 40
 /** 建单失败原因最大字符数 */
@@ -67,6 +74,29 @@ export type DispatchRecordChannel = (typeof DISPATCH_RECORD_CHANNELS)[number]
 
 export const DISPATCH_RECORD_STATES = ['accepted', 'linked', 'build_failed', 'abandoned'] as const
 export type DispatchRecordState = (typeof DISPATCH_RECORD_STATES)[number]
+
+/** P-2 B1 只读协作协议取值（'b1' = 派完可做只读工作，'legacy' = 现行派完结束回复） */
+export const COLLAB_PROTOCOLS = ['b1', 'legacy'] as const
+export type CollabProtocol = (typeof COLLAB_PROTOCOLS)[number]
+
+/** P-2 恢复交接与跨 Run 收编触发原因 */
+export const DISPATCH_ADOPTION_TRIGGERS = ['failure', 'superseded'] as const
+export type DispatchAdoptionTrigger = (typeof DISPATCH_ADOPTION_TRIGGERS)[number]
+
+/** P-2 跨 Run 恢复登记模式（R6-5）：full=同跨度可审可合；observe=新跨度仅等待/可读/可追问 */
+export const DISPATCH_RECOVERY_MODES = ['full', 'observe'] as const
+export type DispatchRecoveryMode = (typeof DISPATCH_RECOVERY_MODES)[number]
+
+/** P-2 恢复交接票据三态生命周期（R6-3） */
+export const RECOVERY_HANDOFF_TICKET_STATES = ['available', 'reserved', 'consumed'] as const
+export type RecoveryHandoffTicketState = (typeof RECOVERY_HANDOFF_TICKET_STATES)[number]
+
+/** P-2 迁移清洗遇到损坏恢复字段时的标准隔离原因（R6） */
+export const DISPATCH_CORRUPTED_RECOVERY_REASON = '恢复字段损坏' as const
+
+/** P-2 不可逆动作正向恢复屏障类型 */
+export const DISPATCH_BARRIER_KINDS = ['review_started', 'integration_started'] as const
+export type DispatchBarrierKind = (typeof DISPATCH_BARRIER_KINDS)[number]
 
 export const DISPATCH_SUMMARY_VARIANTS = [
   'unavailable',
@@ -117,6 +147,26 @@ export function isDispatchRecordChannel(value: unknown): value is DispatchRecord
 
 export function isDispatchRecordState(value: unknown): value is DispatchRecordState {
   return typeof value === 'string' && (DISPATCH_RECORD_STATES as readonly string[]).includes(value)
+}
+
+export function isCollabProtocol(value: unknown): value is CollabProtocol {
+  return typeof value === 'string' && (COLLAB_PROTOCOLS as readonly string[]).includes(value)
+}
+
+export function isDispatchAdoptionTrigger(value: unknown): value is DispatchAdoptionTrigger {
+  return typeof value === 'string' && (DISPATCH_ADOPTION_TRIGGERS as readonly string[]).includes(value)
+}
+
+export function isDispatchRecoveryMode(value: unknown): value is DispatchRecoveryMode {
+  return typeof value === 'string' && (DISPATCH_RECOVERY_MODES as readonly string[]).includes(value)
+}
+
+export function isRecoveryHandoffTicketState(value: unknown): value is RecoveryHandoffTicketState {
+  return typeof value === 'string' && (RECOVERY_HANDOFF_TICKET_STATES as readonly string[]).includes(value)
+}
+
+export function isDispatchBarrierKind(value: unknown): value is DispatchBarrierKind {
+  return typeof value === 'string' && (DISPATCH_BARRIER_KINDS as readonly string[]).includes(value)
 }
 
 // ---- 集中文案表 ----
@@ -186,6 +236,8 @@ export interface RequestSpanRecord {
   recordsPruned?: number
   /** 本跨度有事实写入失败 */
   degraded?: true
+  /** 开跨度时会话为 B1 开且是 MCP 领队时记录（用于 B1 指标分组；缺省按 legacy 统计） */
+  collabProtocol?: 'b1'
 }
 
 export interface DispatchAttempt {
@@ -201,12 +253,64 @@ export interface DispatchRecordAttempts {
   counts: Partial<Record<DispatchAttemptKind, number>>
 }
 
+/** P-2 单次跨 Run 收编审计记录（每条受理记录最多保留最近 4 条） */
+export interface DispatchAdoptionRecord {
+  fromRunId: string
+  toRunId: string
+  at: number
+  trigger: DispatchAdoptionTrigger
+  /** 恢复登记模式：同跨度 full（可审可合），新跨度 observe（仅等待/可读/可追问） */
+  mode: DispatchRecoveryMode
+}
+
+/** P-2 正向恢复屏障（审核或集成不可逆动作开始前写入；存在后禁止自动收编） */
+export interface DispatchBarrierRecord {
+  childRunId: string
+  kind: DispatchBarrierKind
+  at: number
+}
+
+/** P-2 显式隔离标记（一经标记，任何 Run 不再自动收编，保留现场待人工核对） */
+export interface DispatchIsolatedRecord {
+  reason: string
+  at: number
+}
+
+/**
+ * P-2 宿主内存一次性恢复交接票据（方案 §5.5.2 M2 / R6-3）：
+ * - 置于 shared 契约中：零 Node/Electron 依赖，trigger 与 DispatchAdoptionRecord 同源，
+ *   供 runner、child-spawner、测试及未来只读观测共享，不跨越主/渲染架构边界。
+ * - 三态生命周期：available → reserved(reservedByRunId) → consumed。
+ */
+export interface RecoveryHandoffTicket {
+  taskId: string
+  fromRunId: string
+  /** 连续失败时若更早跳仍有未结算 accepted 建单在途，保留其来源 runId 避免被新一跳覆盖 */
+  additionalFromRunIds?: string[]
+  trigger: DispatchAdoptionTrigger
+  createdAt: number
+  state: RecoveryHandoffTicketState
+  reservedByRunId?: string
+}
+
 export interface DispatchRecord {
   dispatchId: string
   requestSpanId: string
   batchId: string
   originRunId: string
   originTurnId?: string
+  /** 当前有效 owner Run（P-2 经恢复交接收编后更新；缺省等于 originRunId） */
+  ownerRunId?: string
+  /** P-2 受理时写入，表示具备恢复屏障能力；P-1 旧记录缺省，一律不自动收编 */
+  protectable?: true
+  /** 跨 Run 收编历史（最多 4 条，保留最近） */
+  adoptions?: DispatchAdoptionRecord[]
+  /** 不可逆动作正向恢复屏障（存在后禁止自动收编） */
+  barrier?: DispatchBarrierRecord
+  /** 显式隔离标记（一经标记，任何 Run 不再自动收编） */
+  isolated?: DispatchIsolatedRecord
+  /** 归一后的写入范围声明（精确文件或目录前缀，最多 32 项） */
+  writeScope?: string[]
   /** 领队本 Run 是某次自动重试时，被重试的 Run（取得到才记） */
   retryOfRunId?: string
   /** 候选匹配键，P-1 只记录不参与去重 */
@@ -790,6 +894,10 @@ function normalizeSpanRecord(raw: unknown): { span?: RequestSpanRecord; sanitize
     if (raw.degraded === true) span.degraded = true
     else if (raw.degraded !== false) sanitized = true
   }
+  if (raw.collabProtocol !== undefined) {
+    if (raw.collabProtocol === 'b1') span.collabProtocol = 'b1'
+    else sanitized = true
+  }
 
   return { span, sanitized }
 }
@@ -821,6 +929,7 @@ function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanit
   }
 
   let sanitized = false
+  let recoveryFieldCorrupted = false
   const record: DispatchRecord = {
     dispatchId,
     requestSpanId,
@@ -840,6 +949,127 @@ function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanit
     const v = nonEmptyString(raw.originTurnId)
     if (v) record.originTurnId = v
     else sanitized = true
+  }
+  if (raw.ownerRunId !== undefined) {
+    const v = nonEmptyString(raw.ownerRunId)
+    if (v) record.ownerRunId = v
+    else {
+      sanitized = true
+      recoveryFieldCorrupted = true
+    }
+  }
+  if (raw.protectable !== undefined) {
+    if (raw.protectable === true) record.protectable = true
+    else if (raw.protectable !== false) sanitized = true
+  }
+  if (raw.adoptions !== undefined) {
+    if (Array.isArray(raw.adoptions)) {
+      const cleanedAdoptions: DispatchAdoptionRecord[] = []
+      for (const item of raw.adoptions) {
+        if (!isPlainObject(item)) {
+          sanitized = true
+          recoveryFieldCorrupted = true
+          continue
+        }
+        const fromRunId = nonEmptyString(item.fromRunId)
+        const toRunId = nonEmptyString(item.toRunId)
+        if (
+          !fromRunId
+          || !toRunId
+          || !isNonNegativeFinite(item.at)
+          || !isDispatchAdoptionTrigger(item.trigger)
+          || !isDispatchRecoveryMode(item.mode)
+        ) {
+          sanitized = true
+          recoveryFieldCorrupted = true
+          continue
+        }
+        cleanedAdoptions.push({ fromRunId, toRunId, at: item.at, trigger: item.trigger, mode: item.mode })
+      }
+      if (cleanedAdoptions.length > DISPATCH_ADOPTION_CAP) {
+        sanitized = true
+      }
+      const capped = cleanedAdoptions.slice(-DISPATCH_ADOPTION_CAP)
+      if (capped.length > 0) record.adoptions = capped
+    } else {
+      sanitized = true
+      recoveryFieldCorrupted = true
+    }
+  }
+  if (raw.barrier !== undefined) {
+    if (
+      isPlainObject(raw.barrier)
+      && nonEmptyString(raw.barrier.childRunId)
+      && isDispatchBarrierKind(raw.barrier.kind)
+      && isNonNegativeFinite(raw.barrier.at)
+    ) {
+      record.barrier = {
+        childRunId: nonEmptyString(raw.barrier.childRunId)!,
+        kind: raw.barrier.kind,
+        at: raw.barrier.at
+      }
+    } else {
+      sanitized = true
+      recoveryFieldCorrupted = true
+    }
+  }
+  if (raw.isolated !== undefined) {
+    if (
+      isPlainObject(raw.isolated)
+      && typeof raw.isolated.reason === 'string'
+      && isNonNegativeFinite(raw.isolated.at)
+    ) {
+      const reason = clampDispatchText(raw.isolated.reason, DISPATCH_ISOLATED_REASON_MAX_CHARS)
+      if (reason) {
+        record.isolated = { reason, at: raw.isolated.at }
+      } else {
+        sanitized = true
+        recoveryFieldCorrupted = true
+      }
+    } else {
+      sanitized = true
+      recoveryFieldCorrupted = true
+    }
+  }
+  // R6 失败关闭：任一恢复字段（ownerRunId / adoptions / barrier / isolated）损坏时，
+  // 绝不能删字段后保留可恢复性——撤销 protectable 并标记 isolated（原因「恢复字段损坏」）。
+  if (recoveryFieldCorrupted) {
+    delete record.protectable
+    if (!record.isolated) {
+      record.isolated = { reason: DISPATCH_CORRUPTED_RECOVERY_REASON, at: record.acceptedAt }
+    }
+  }
+  if (raw.writeScope !== undefined) {
+    if (Array.isArray(raw.writeScope)) {
+      const normalizedEntries: string[] = []
+      const seen = new Set<string>()
+      for (const item of raw.writeScope) {
+        if (typeof item !== 'string') {
+          sanitized = true
+          continue
+        }
+        // 落盘清洗采用大小写敏感精确归一，保证跨平台迁移确定性与幂等性
+        const parsed = normalizeWriteScopeEntry(item, 'linux')
+        if (!parsed.ok) {
+          sanitized = true
+          continue
+        }
+        if (parsed.entry.path !== item) sanitized = true
+        if (seen.has(parsed.entry.path)) {
+          sanitized = true
+          continue
+        }
+        seen.add(parsed.entry.path)
+        if (normalizedEntries.length >= DISPATCH_WRITE_SCOPE_MAX_ITEMS) {
+          sanitized = true
+          continue
+        }
+        normalizedEntries.push(parsed.entry.path)
+      }
+      if (normalizedEntries.length > 0) record.writeScope = normalizedEntries
+    } else {
+      sanitized = true
+    }
   }
   if (raw.retryOfRunId !== undefined) {
     const v = nonEmptyString(raw.retryOfRunId)
@@ -1034,6 +1264,8 @@ export interface OpenRequestSpanInput {
   trigger?: RunTrigger
   openedRunId?: string
   leaderCapable?: boolean
+  /** 仅当显式传入 'b1' 时落账，'legacy' 或缺省时省略键保持兼容 */
+  collabProtocol?: CollabProtocol
 }
 
 /** 开跨度（按 id 幂等；若 ledger 为 undefined 则新建 v1 账） */
@@ -1057,7 +1289,8 @@ export function openRequestSpan(
     ...(input.trigger && VALID_RUN_TRIGGERS.has(input.trigger) ? { trigger: input.trigger } : {}),
     openedAt: input.openedAt,
     ...(openedRunId ? { openedRunId } : {}),
-    ...(input.leaderCapable ? { leaderCapable: true as const } : {})
+    ...(input.leaderCapable ? { leaderCapable: true as const } : {}),
+    ...(input.collabProtocol === 'b1' ? { collabProtocol: 'b1' as const } : {})
   }
   const next: DispatchLedger = {
     ...base,
@@ -1115,6 +1348,10 @@ export interface RecordDispatchAcceptedInput {
   promptExcerpt: string
   taskType?: DispatchTaskType
   acceptedAt: number
+  /** P-2：显式标明该记录具备恢复屏障能力（P-1 缺省为 undefined，一律不自动收编） */
+  protectable?: boolean
+  /** P-2 C v1：可选写入范围声明（自动归一去重并限 32 项，非法项丢弃） */
+  writeScope?: readonly string[]
   /** 可选显式覆盖；缺省时自动检索账内最近一条同 requestKey 既有记录 */
   shadowOf?: string
   shadowStateAtAccept?: string
@@ -1167,6 +1404,19 @@ export function recordDispatchAccepted(
   const retryOfRunId = nonEmptyString(input.retryOfRunId)
   const borrowId = nonEmptyString(input.borrowId)
   const agentId = nonEmptyString(input.agentId)
+  let cleanedWriteScope: string[] | undefined
+  if (Array.isArray(input.writeScope) && input.writeScope.length > 0) {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const rawEntry of input.writeScope) {
+      const parsed = normalizeWriteScopeEntry(rawEntry, 'linux')
+      if (!parsed.ok || seen.has(parsed.entry.path)) continue
+      seen.add(parsed.entry.path)
+      out.push(parsed.entry.path)
+      if (out.length >= DISPATCH_WRITE_SCOPE_MAX_ITEMS) break
+    }
+    if (out.length > 0) cleanedWriteScope = out
+  }
 
   const record: DispatchRecord = {
     dispatchId,
@@ -1174,6 +1424,8 @@ export function recordDispatchAccepted(
     batchId,
     originRunId,
     ...(originTurnId ? { originTurnId } : {}),
+    ...(input.protectable === true ? { protectable: true as const } : {}),
+    ...(cleanedWriteScope ? { writeScope: cleanedWriteScope } : {}),
     ...(retryOfRunId ? { retryOfRunId } : {}),
     requestKey,
     requestKeyVersion: 1,
@@ -1546,6 +1798,626 @@ export function markSpanDegraded(
   const spans = ledger.spans.slice()
   spans[idx] = { ...current, degraded: true }
   return pruneDispatchLedger({ ...ledger, spans })
+}
+
+// ---- P-2 受理所有权纯函数（owner 解析、保护资格、收编/隔离/屏障归约、协作指标汇总） ----
+
+/**
+ * 子单当前有效 owner Run：优先读 `delegateOwnerRunId`，缺省回落 `delegateSourceRunId`。
+ * 所有归属判定与 CAS 匹配统一经此读取，避免未收编子单与已收编子单口径分裂。
+ */
+export function effectiveDelegateOwner(
+  child: Pick<Task, 'delegateOwnerRunId' | 'delegateSourceRunId'> | null | undefined
+): string | undefined {
+  if (!child) return undefined
+  return nonEmptyString(child.delegateOwnerRunId) ?? nonEmptyString(child.delegateSourceRunId)
+}
+
+/** 派单受理记录当前有效 owner Run：优先读 `ownerRunId`，缺省回落 `originRunId`。 */
+export function effectiveDispatchRecordOwner(
+  record: Pick<DispatchRecord, 'ownerRunId' | 'originRunId'> | null | undefined
+): string | undefined {
+  if (!record) return undefined
+  return nonEmptyString(record.ownerRunId) ?? nonEmptyString(record.originRunId)
+}
+
+export interface DispatchExecutionProtectedOptions {
+  /** 自动重试排队的 queued 或 failed 退避时，调用方显式传入的前驱执行 runId 证明 */
+  autoRetryOfRunId?: string
+  /** 记录与子单是否唯一关联（缺省 true；调用方反查发现未唯一关联时传 false） */
+  uniquelyLinked?: boolean
+  /** 宿主内存污点标记（如屏障或首跑尝试写账失败）；为 true 一律不受保护 */
+  tainted?: boolean
+}
+
+function isPureInitialLineage(
+  attempts: DispatchRecordAttempts | undefined,
+  expectedChildId: string | undefined
+): boolean {
+  if (!attempts || !attempts.first) return false
+  if (attempts.first.kind !== 'initial') return false
+  if (expectedChildId && attempts.first.childTaskId !== expectedChildId) return false
+  if ((attempts.counts.initial ?? 0) <= 0) return false
+  if (
+    (attempts.counts.followup ?? 0) > 0
+    || (attempts.counts.user_followup ?? 0) > 0
+    || (attempts.counts.rerun ?? 0) > 0
+  ) {
+    return false
+  }
+  for (const item of attempts.recent) {
+    if (item.kind !== 'initial' && item.kind !== 'auto_retry') return false
+    if (expectedChildId && item.childTaskId !== expectedChildId) return false
+  }
+  return true
+}
+
+function matchesProtectedAttempt(
+  attempts: DispatchRecordAttempts | undefined,
+  expectedChildId: string | undefined,
+  targetRunId: string
+): boolean {
+  if (!isPureInitialLineage(attempts, expectedChildId)) return false
+  let matched: DispatchAttempt | undefined
+  for (let i = attempts!.recent.length - 1; i >= 0; i--) {
+    const candidate = attempts!.recent[i]
+    if (candidate.childRunId === targetRunId && (!expectedChildId || candidate.childTaskId === expectedChildId)) {
+      matched = candidate
+      break
+    }
+  }
+  if (!matched && attempts!.first) {
+    if (attempts!.first.childRunId === targetRunId && (!expectedChildId || attempts!.first.childTaskId === expectedChildId)) {
+      matched = attempts!.first
+    }
+  }
+  if (!matched) return false
+  return matched.kind === 'initial' || matched.kind === 'auto_retry'
+}
+
+/**
+ * P-2 保护资格判定纯函数（方案 §5.5.2 R6-1 三类判定）：
+ * - 前置：`record.channel === 'mcp'`、`record.protectable === true`、未受污点污染、记录与子单唯一关联、非 abandoned/build_failed；
+ * - (a) 首跑待领取 queued：非 dispatchHold、无 runId、`record.attempts` 为空、子单从未被领取（无 startedAt、attempt 为初始值）、记录与子单唯一关联；
+ * - (b) 自动重试排队的 queued 或 failed 退避：调用方显式传入前驱证明（`opts.autoRetryOfRunId`），且前驱执行本身处于纯 initial/auto_retry 谱系；
+ * - (c) 已有执行身份（running 或终态）：当前 `child.runId` 匹配 `attempts` 中某条尝试，且整个执行谱系仅含 `initial` / `auto_retry`（`attempts.first.kind === 'initial'` 且 `counts` 中 `followup` / `user_followup` / `rerun` 均为 0）；
+ * - 版本缺失、不匹配、谱系断裂或证据不足一律返回 `false`。
+ */
+export function isDispatchExecutionProtected(
+  record: (Pick<DispatchRecord, 'channel' | 'protectable' | 'childTaskId' | 'attempts'> & Partial<Pick<DispatchRecord, 'state' | 'dispatchId'>>) | null | undefined,
+  child: (Pick<Task, 'runId'> & Partial<Pick<Task, 'id' | 'status' | 'dispatchHold' | 'startedAt' | 'attempt' | 'dispatchId'>>) | null | undefined,
+  opts: DispatchExecutionProtectedOptions = {}
+): boolean {
+  if (!record || !child) return false
+  if (record.channel !== 'mcp' || record.protectable !== true) return false
+  if (opts.tainted === true || opts.uniquelyLinked === false) return false
+  if (record.state === 'abandoned' || record.state === 'build_failed') return false
+
+  const childId = nonEmptyString(child.id)
+  const recordChildId = nonEmptyString(record.childTaskId)
+  if (childId && recordChildId && childId !== recordChildId) return false
+  const recordDispatchId = nonEmptyString(record.dispatchId)
+  const childDispatchId = nonEmptyString(child.dispatchId)
+  if (recordDispatchId && childDispatchId && recordDispatchId !== childDispatchId) return false
+
+  const childRunId = nonEmptyString(child.runId)
+  // (c) 已有执行身份（含 running、终态及尚带 runId 的 failed 退避）
+  if (childRunId) {
+    if (opts.autoRetryOfRunId !== undefined && nonEmptyString(opts.autoRetryOfRunId) !== childRunId) {
+      return false
+    }
+    return matchesProtectedAttempt(record.attempts, childId, childRunId)
+  }
+
+  // (b) 自动重试排队的 queued 或 failed 退避（调用方显式传入前驱证明）
+  if (opts.autoRetryOfRunId !== undefined) {
+    if (child.dispatchHold === true) return false
+    if (child.status !== 'queued' && child.status !== 'failed') return false
+    const prevRunId = nonEmptyString(opts.autoRetryOfRunId)
+    if (!prevRunId) return false
+    return matchesProtectedAttempt(record.attempts, childId, prevRunId)
+  }
+
+  // (a) 首跑待领取 queued：非 dispatchHold、无 runId、attempts 为空、从未被领取、记录与子单唯一关联
+  if (child.status !== 'queued') return false
+  if (child.dispatchHold === true) return false
+  if (child.startedAt !== undefined) return false
+  if (child.attempt !== undefined && child.attempt !== 0) return false
+  if (!recordChildId) return false
+  if (record.state !== undefined && record.state !== 'linked') return false
+  const attempts = record.attempts
+  const hasAnyAttempt = Boolean(
+    attempts && (
+      attempts.first
+      || attempts.recent.length > 0
+      || DISPATCH_ATTEMPT_KINDS.some((kind) => (attempts.counts[kind] ?? 0) > 0)
+    )
+  )
+  if (hasAnyAttempt) return false
+  return true
+}
+
+export interface AdoptDispatchRecordInput {
+  dispatchId: string
+  fromRunId: string
+  toRunId: string
+  at: number
+  trigger: DispatchAdoptionTrigger
+  /** 恢复登记模式（缺省 'full'；显式传入非法值时拒绝） */
+  mode?: DispatchRecoveryMode
+}
+
+/**
+ * P-2 跨 Run 收编纯归约：
+ * - 将 `ownerRunId` 转移为 `toRunId`，并在 `adoptions` 追加本次记录（最多保留最近 4 条）；
+ * - 拒绝条件（返回原账引用）：入参非法、记录不存在、无 `protectable`、已 `isolated`、已有 `barrier`、
+ *   当前有效 owner 不等于 `fromRunId`、`fromRunId === toRunId`、或记录已为 `abandoned` / `build_failed`。
+ */
+export function adoptDispatchRecord(ledger: DispatchLedger, input: AdoptDispatchRecordInput): DispatchLedger
+export function adoptDispatchRecord(ledger: DispatchLedger | undefined, input: AdoptDispatchRecordInput): DispatchLedger | undefined
+export function adoptDispatchRecord(
+  ledger: DispatchLedger | undefined,
+  input: AdoptDispatchRecordInput
+): DispatchLedger | undefined {
+  if (!ledger) return ledger
+  const dispatchId = nonEmptyString(input.dispatchId)
+  const fromRunId = nonEmptyString(input.fromRunId)
+  const toRunId = nonEmptyString(input.toRunId)
+  if (!dispatchId || !fromRunId || !toRunId || fromRunId === toRunId) return ledger
+  if (!isNonNegativeFinite(input.at) || !isDispatchAdoptionTrigger(input.trigger)) return ledger
+  const mode: DispatchRecoveryMode = input.mode === undefined ? 'full' : input.mode
+  if (!isDispatchRecoveryMode(mode)) return ledger
+
+  const idx = ledger.records.findIndex((record) => record.dispatchId === dispatchId)
+  if (idx < 0) return ledger
+  const current = ledger.records[idx]
+  if (current.protectable !== true) return ledger
+  if (current.isolated !== undefined) return ledger
+  if (current.barrier !== undefined) return ledger
+  if (current.state === 'abandoned' || current.state === 'build_failed') return ledger
+  if (effectiveDispatchRecordOwner(current) !== fromRunId) return ledger
+
+  const nextAdoptions = [
+    ...(current.adoptions ?? []),
+    { fromRunId, toRunId, at: input.at, trigger: input.trigger, mode }
+  ].slice(-DISPATCH_ADOPTION_CAP)
+
+  const nextRecord: DispatchRecord = {
+    ...current,
+    ownerRunId: toRunId,
+    adoptions: nextAdoptions
+  }
+  const records = ledger.records.slice()
+  records[idx] = nextRecord
+  return pruneDispatchLedger({ ...ledger, records })
+}
+
+export interface IsolateDispatchRecordInput {
+  dispatchId: string
+  reason: string
+  at: number
+}
+
+/**
+ * P-2 显式隔离纯归约：
+ * - 一经标记，任何 Run 不再自动收编；保持首次隔离现场不覆写（已隔离时幂等返回原账引用）；
+ * - `reason` 钳制为单行 120 字，清洗后为空串则拒绝并返回原账引用。
+ */
+export function isolateDispatchRecord(ledger: DispatchLedger, input: IsolateDispatchRecordInput): DispatchLedger
+export function isolateDispatchRecord(ledger: DispatchLedger | undefined, input: IsolateDispatchRecordInput): DispatchLedger | undefined
+export function isolateDispatchRecord(
+  ledger: DispatchLedger | undefined,
+  input: IsolateDispatchRecordInput
+): DispatchLedger | undefined {
+  if (!ledger) return ledger
+  const dispatchId = nonEmptyString(input.dispatchId)
+  const cleanedReason = clampDispatchText(input.reason, DISPATCH_ISOLATED_REASON_MAX_CHARS)
+  if (!dispatchId || !cleanedReason || !isNonNegativeFinite(input.at)) return ledger
+
+  const idx = ledger.records.findIndex((record) => record.dispatchId === dispatchId)
+  if (idx < 0) return ledger
+  const current = ledger.records[idx]
+  if (current.isolated !== undefined) return ledger
+
+  const nextRecord: DispatchRecord = {
+    ...current,
+    isolated: { reason: cleanedReason, at: input.at }
+  }
+  const records = ledger.records.slice()
+  records[idx] = nextRecord
+  return pruneDispatchLedger({ ...ledger, records })
+}
+
+export interface RecordDispatchBarrierInput {
+  dispatchId: string
+  childRunId: string
+  kind: DispatchBarrierKind
+  at: number
+}
+
+/**
+ * P-2 正向恢复屏障纯归约：
+ * - 审核或集成不可逆动作开始前按 `(dispatchId, childRunId)` 写入 `barrier`；
+ * - 同 `childRunId` 下同 `kind` 幂等返回原账，从 `review_started` → `integration_started` 单调升级，
+ *   已是 `integration_started` 时不再降级回 `review_started`；不同 `childRunId` 记为最新屏障。
+ */
+export function recordDispatchBarrier(ledger: DispatchLedger, input: RecordDispatchBarrierInput): DispatchLedger
+export function recordDispatchBarrier(ledger: DispatchLedger | undefined, input: RecordDispatchBarrierInput): DispatchLedger | undefined
+export function recordDispatchBarrier(
+  ledger: DispatchLedger | undefined,
+  input: RecordDispatchBarrierInput
+): DispatchLedger | undefined {
+  if (!ledger) return ledger
+  const dispatchId = nonEmptyString(input.dispatchId)
+  const childRunId = nonEmptyString(input.childRunId)
+  if (!dispatchId || !childRunId || !isDispatchBarrierKind(input.kind) || !isNonNegativeFinite(input.at)) {
+    return ledger
+  }
+
+  const idx = ledger.records.findIndex((record) => record.dispatchId === dispatchId)
+  if (idx < 0) return ledger
+  const current = ledger.records[idx]
+  const prev = current.barrier
+  if (prev && prev.childRunId === childRunId) {
+    if (prev.kind === input.kind) return ledger
+    if (prev.kind === 'integration_started' && input.kind === 'review_started') return ledger
+  }
+
+  const nextRecord: DispatchRecord = {
+    ...current,
+    barrier: { childRunId, kind: input.kind, at: input.at }
+  }
+  const records = ledger.records.slice()
+  records[idx] = nextRecord
+  return pruneDispatchLedger({ ...ledger, records })
+}
+
+// ---- P-2 B1 指标汇总纯函数（方案 §5.5.7） ----
+
+export type CollabMetricsChildInput = Pick<
+  Task,
+  'id' | 'status' | 'endedAt' | 'delegateDeliveredAt' | 'delegateSourceRunId' | 'delegateOwnerRunId' | 'usage'
+>
+
+export type CollabUsageCompleteness = 'empty' | 'complete' | 'partial' | 'unknown'
+
+export interface CollabMetricsGroup {
+  protocol: CollabProtocol
+  spans: {
+    total: number
+    closed: number
+    /** 未关闭（或缺少有效 closedAt）的跨度数，不计入时长样本 */
+    incomplete: number
+    /** 已关闭跨度的归属时长样本（ms，openedAt → closedAt） */
+    durationMsSamples: number[]
+    avgDurationMs: number | null
+    medianDurationMs: number | null
+  }
+  failureDiscovery: {
+    /** 本组 linked 且 status === 'failed' 的子单数 */
+    failedChildren: number
+    /** 同时具备有效 endedAt 与 delegateDeliveredAt 且延迟 >= 0 的失败单样本数 */
+    measuredCount: number
+    /** 未送达或缺少时间戳的失败单数 */
+    unmeasuredCount: number
+    /** 失败发现延迟样本（ms，delegateDeliveredAt - endedAt） */
+    latencyMsSamples: number[]
+    avgLatencyMs: number | null
+    maxLatencyMs: number | null
+  }
+  duplicates: {
+    /** 候选重复：同跨度同 requestKey 多出的 linked 记录数（sum(count - 1) for count > 1） */
+    candidateDuplicateDispatches: number
+    /** 发生候选重复的 (requestSpanId, requestKey) 组数 */
+    candidateDuplicateKeys: number
+    /** 确认重复：同一所有权域内同跨度同 requestKey 多出的 linked 记录数（目标为 0） */
+    confirmedDuplicateDispatches: number
+    /** 发生确认重复的所有权域键组数 */
+    confirmedDuplicateKeys: number
+  }
+  ownership: {
+    /** 记录的收编事件数（账内 adoptions.length 之和） */
+    adoptionEvents: number
+    /** 至少经历过收编的记录数 */
+    adoptedRecords: number
+    /** 已标 isolated 的记录数 */
+    isolatedRecords: number
+    /** 落盘/收编去重命中累计（dedupHits 之和） */
+    dedupHits: number
+  }
+  usage: {
+    /** 关联到的子单数（按 childTaskId 去重） */
+    totalLinkedChildren: number
+    knownTokensChildren: number
+    unknownTokensChildren: number
+    tokensState: CollabUsageCompleteness
+    /** 已知样本的 token 汇总；无任何已知样本时为 null，绝不把未知按 0 计 */
+    knownInputTokens: number | null
+    knownOutputTokens: number | null
+    knownTotalTokens: number | null
+    knownCostChildren: number
+    unknownCostChildren: number
+    costState: CollabUsageCompleteness
+    /** 已知样本的费用汇总（USD）；无任何已知样本时为 null，绝不把未知按 0 计 */
+    knownCostUsd: number | null
+  }
+}
+
+export interface CollabMetricsSummary {
+  byProtocol: Record<CollabProtocol, CollabMetricsGroup>
+}
+
+function medianOf(values: readonly number[]): number | null {
+  if (!values.length) return null
+  const sorted = values.slice().sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+function averageOf(values: readonly number[]): number | null {
+  if (!values.length) return null
+  let sum = 0
+  for (const v of values) sum += v
+  return sum / values.length
+}
+
+function usageCompleteness(total: number, known: number, unknown: number): CollabUsageCompleteness {
+  if (total === 0) return 'empty'
+  if (known === 0) return 'unknown'
+  if (unknown === 0) return 'complete'
+  return 'partial'
+}
+
+/** 收集一条受理记录历史上属于过的所有 owner Run（用于识别同所有权域谱系内的重复建单） */
+function recordOwnershipDomainRuns(record: DispatchRecord): Set<string> {
+  const runs = new Set<string>()
+  const origin = nonEmptyString(record.originRunId)
+  if (origin) runs.add(origin)
+  const owner = nonEmptyString(record.ownerRunId)
+  if (owner) runs.add(owner)
+  if (record.adoptions) {
+    for (const step of record.adoptions) {
+      const from = nonEmptyString(step.fromRunId)
+      const to = nonEmptyString(step.toRunId)
+      if (from) runs.add(from)
+      if (to) runs.add(to)
+    }
+  }
+  return runs
+}
+
+/**
+ * 统计同一 (requestSpanId, requestKey) 下，按所有权域连通分量划分后的确认重复数：
+ * - 同一 Run 内重复建单、或经收编进入同一 owner 谱系后又新建第二条 linked 记录，
+ *   两条记录的 owner 集合相交 → 归为同一所有权域，计入确认重复；
+ * - 上一 Run 正常结束后新 Run 无收编另派（如 20c），两条记录的 owner 集合不相交 →
+ *   仅计候选重复，不计确认重复。
+ */
+function countConfirmedDuplicatesInKeyGroup(records: readonly DispatchRecord[]): {
+  duplicateDispatches: number
+  duplicateDomains: number
+} {
+  if (records.length <= 1) return { duplicateDispatches: 0, duplicateDomains: 0 }
+  const n = records.length
+  const parent = Array.from({ length: n }, (_, i) => i)
+  const find = (x: number): number => {
+    let root = x
+    while (parent[root] !== root) root = parent[root]
+    while (parent[x] !== root) {
+      const next = parent[x]
+      parent[x] = root
+      x = next
+    }
+    return root
+  }
+  const union = (a: number, b: number) => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) parent[ra] = rb
+  }
+
+  const runToFirstIdx = new Map<string, number>()
+  for (let i = 0; i < n; i++) {
+    const runs = recordOwnershipDomainRuns(records[i])
+    for (const runId of runs) {
+      const first = runToFirstIdx.get(runId)
+      if (first === undefined) runToFirstIdx.set(runId, i)
+      else union(first, i)
+    }
+  }
+
+  const componentSizes = new Map<number, number>()
+  for (let i = 0; i < n; i++) {
+    const root = find(i)
+    componentSizes.set(root, (componentSizes.get(root) ?? 0) + 1)
+  }
+
+  let duplicateDispatches = 0
+  let duplicateDomains = 0
+  for (const size of componentSizes.values()) {
+    if (size > 1) {
+      duplicateDomains += 1
+      duplicateDispatches += size - 1
+    }
+  }
+  return { duplicateDispatches, duplicateDomains }
+}
+
+function createEmptyCollabMetricsGroup(protocol: CollabProtocol): CollabMetricsGroup {
+  return {
+    protocol,
+    spans: { total: 0, closed: 0, incomplete: 0, durationMsSamples: [], avgDurationMs: null, medianDurationMs: null },
+    failureDiscovery: { failedChildren: 0, measuredCount: 0, unmeasuredCount: 0, latencyMsSamples: [], avgLatencyMs: null, maxLatencyMs: null },
+    duplicates: { candidateDuplicateDispatches: 0, candidateDuplicateKeys: 0, confirmedDuplicateDispatches: 0, confirmedDuplicateKeys: 0 },
+    ownership: { adoptionEvents: 0, adoptedRecords: 0, isolatedRecords: 0, dedupHits: 0 },
+    usage: {
+      totalLinkedChildren: 0,
+      knownTokensChildren: 0,
+      unknownTokensChildren: 0,
+      tokensState: 'empty',
+      knownInputTokens: null,
+      knownOutputTokens: null,
+      knownTotalTokens: null,
+      knownCostChildren: 0,
+      unknownCostChildren: 0,
+      costState: 'empty',
+      knownCostUsd: null
+    }
+  }
+}
+
+/**
+ * P-2 协作指标汇总纯函数（方案 §5.5.7）：
+ * - 按 `span.collabProtocol`（`'b1'` vs `'legacy'`）分组；
+ * - 跨度时长为归属跨度时长 `openedAt → closedAt`，未关闭记为 `incomplete`；
+ * - 失败发现延迟为失败子单 `endedAt → delegateDeliveredAt`；
+ * - 候选重复（同跨度同 `requestKey` 多条 `linked`）与确认重复（同一所有权域同键多条 `linked`）分开统计；
+ * - 汇总收编数、隔离数、`dedupHits`；
+ * - 子单用量缺失记为未知，绝不按零计入。
+ */
+export function summarizeCollabMetrics(
+  ledger: DispatchLedger | undefined,
+  children: ReadonlyArray<CollabMetricsChildInput> | ReadonlyMap<string, CollabMetricsChildInput> = []
+): CollabMetricsSummary {
+  const byProtocol: Record<CollabProtocol, CollabMetricsGroup> = {
+    b1: createEmptyCollabMetricsGroup('b1'),
+    legacy: createEmptyCollabMetricsGroup('legacy')
+  }
+  if (!ledger) return { byProtocol }
+
+  const childMap = children instanceof Map
+    ? children
+    : new Map<string, CollabMetricsChildInput>((children as ReadonlyArray<CollabMetricsChildInput>).map((c) => [c.id, c]))
+
+  const spanProtocol = new Map<string, CollabProtocol>()
+  for (const span of ledger.spans) {
+    const protocol: CollabProtocol = span.collabProtocol === 'b1' ? 'b1' : 'legacy'
+    spanProtocol.set(span.id, protocol)
+    const group = byProtocol[protocol]
+    group.spans.total += 1
+    if (isNonNegativeFinite(span.closedAt) && span.closedAt >= span.openedAt) {
+      group.spans.closed += 1
+      group.spans.durationMsSamples.push(span.closedAt - span.openedAt)
+    } else {
+      group.spans.incomplete += 1
+    }
+  }
+
+  const linkedByProtocolAndSpanKey: Record<CollabProtocol, Map<string, DispatchRecord[]>> = {
+    b1: new Map(),
+    legacy: new Map()
+  }
+  const seenChildIdsByProtocol: Record<CollabProtocol, Set<string>> = {
+    b1: new Set(),
+    legacy: new Set()
+  }
+
+  for (const record of ledger.records) {
+    const protocol: CollabProtocol = spanProtocol.get(record.requestSpanId) ?? 'legacy'
+    const group = byProtocol[protocol]
+
+    const adoptionCount = record.adoptions?.length ?? 0
+    group.ownership.adoptionEvents += adoptionCount
+    if (adoptionCount > 0 || (record.ownerRunId !== undefined && record.ownerRunId !== record.originRunId)) {
+      group.ownership.adoptedRecords += 1
+    }
+    if (record.isolated !== undefined) {
+      group.ownership.isolatedRecords += 1
+    }
+    if (isPositiveInt(record.dedupHits)) {
+      group.ownership.dedupHits += record.dedupHits
+    }
+
+    if (record.state !== 'linked') continue
+
+    const spanRequestKey = `${record.requestSpanId}\0${record.requestKey}`
+    const bucket = linkedByProtocolAndSpanKey[protocol].get(spanRequestKey)
+    if (bucket) bucket.push(record)
+    else linkedByProtocolAndSpanKey[protocol].set(spanRequestKey, [record])
+
+    const childId = nonEmptyString(record.childTaskId)
+    if (!childId || seenChildIdsByProtocol[protocol].has(childId)) continue
+    seenChildIdsByProtocol[protocol].add(childId)
+
+    const child = childMap.get(childId)
+    group.usage.totalLinkedChildren += 1
+
+    if (child?.status === 'failed') {
+      group.failureDiscovery.failedChildren += 1
+      if (
+        isNonNegativeFinite(child.endedAt)
+        && isNonNegativeFinite(child.delegateDeliveredAt)
+        && child.delegateDeliveredAt >= child.endedAt
+      ) {
+        group.failureDiscovery.measuredCount += 1
+        group.failureDiscovery.latencyMsSamples.push(child.delegateDeliveredAt - child.endedAt)
+      } else {
+        group.failureDiscovery.unmeasuredCount += 1
+      }
+    }
+
+    const usage = child?.usage
+    if (!usage) {
+      group.usage.unknownTokensChildren += 1
+      group.usage.unknownCostChildren += 1
+    } else {
+      const inp = isNonNegativeFinite(usage.inputTokens) ? usage.inputTokens : 0
+      const out = isNonNegativeFinite(usage.outputTokens) ? usage.outputTokens : 0
+      const tot = isNonNegativeFinite(usage.totalTokens) ? usage.totalTokens : 0
+      const hasTokens = usage.tokensReported ?? Boolean(tot || inp || out)
+      if (hasTokens) {
+        group.usage.knownTokensChildren += 1
+        group.usage.knownInputTokens = (group.usage.knownInputTokens ?? 0) + inp
+        group.usage.knownOutputTokens = (group.usage.knownOutputTokens ?? 0) + out
+        group.usage.knownTotalTokens = (group.usage.knownTotalTokens ?? 0) + (tot || inp + out)
+      } else {
+        group.usage.unknownTokensChildren += 1
+      }
+
+      const cost = isNonNegativeFinite(usage.costUsd) ? usage.costUsd : 0
+      const hasCost = usage.costReported ?? (cost > 0)
+      if (hasCost) {
+        group.usage.knownCostChildren += 1
+        group.usage.knownCostUsd = (group.usage.knownCostUsd ?? 0) + cost
+      } else {
+        group.usage.unknownCostChildren += 1
+      }
+    }
+  }
+
+  for (const protocol of COLLAB_PROTOCOLS) {
+    const group = byProtocol[protocol]
+    group.spans.avgDurationMs = averageOf(group.spans.durationMsSamples)
+    group.spans.medianDurationMs = medianOf(group.spans.durationMsSamples)
+
+    group.failureDiscovery.avgLatencyMs = averageOf(group.failureDiscovery.latencyMsSamples)
+    group.failureDiscovery.maxLatencyMs = group.failureDiscovery.latencyMsSamples.length
+      ? Math.max(...group.failureDiscovery.latencyMsSamples)
+      : null
+
+    for (const recordsInKey of linkedByProtocolAndSpanKey[protocol].values()) {
+      if (recordsInKey.length > 1) {
+        group.duplicates.candidateDuplicateKeys += 1
+        group.duplicates.candidateDuplicateDispatches += recordsInKey.length - 1
+        const confirmed = countConfirmedDuplicatesInKeyGroup(recordsInKey)
+        group.duplicates.confirmedDuplicateKeys += confirmed.duplicateDomains
+        group.duplicates.confirmedDuplicateDispatches += confirmed.duplicateDispatches
+      }
+    }
+
+    group.usage.tokensState = usageCompleteness(
+      group.usage.totalLinkedChildren,
+      group.usage.knownTokensChildren,
+      group.usage.unknownTokensChildren
+    )
+    group.usage.costState = usageCompleteness(
+      group.usage.totalLinkedChildren,
+      group.usage.knownCostChildren,
+      group.usage.unknownCostChildren
+    )
+  }
+
+  return { byProtocol }
 }
 
 // ---- A3 聚合纯函数（对齐方案 §5.3.4 与原型 docs/plan/prototypes/a3-dispatch-fact-strip.html） ----

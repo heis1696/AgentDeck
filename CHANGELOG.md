@@ -22,14 +22,26 @@
   - 本地偏好 `agentdeck:dispatch-fact-strip` 设为 `off` 可隐藏。升级前的旧回合没有跨度戳，不显示。
 - **调度说明与任务类型**（`src/main/mcp-delegation-server.ts`）：`agentdeck_record_round` 新增可选参数 `dispatchDecision`（`delegate` / `self` / `defer`）与 `dispatchReason`（120 字内），与 `outcome` 相互独立，不填时回执与落盘事件不变；`agentdeck_dispatch_worker` 新增可选参数 `taskType`（七值枚举，仅用于统计），非法值不拒单。两项只在 MCP 通道可填。
 - **审核动作历史**（`src/main/team-evolution.ts`、`src/main/index.ts`）：同一子单多次审核时，最终裁决记录上保留最近 8 次审核动作，各带派单身份、所审的那次执行与追问次数。战绩仍按最终裁决计一条，`agentdeck_worker_reviews` 的返回字段不变。
+- **领队中断后保留已受理的派单**（`src/main/runner.ts`、`src/main/execution/child-spawner.ts`、`src/main/execution/delegate-ledger.ts`、`src/main/execution/feedback-store.ts`、`src/main/delegate.ts`、`src/main/auto-merge.ts`、`src/shared/dispatch-identity.ts`）：经 MCP 派出、已记入派单账的开发子单，在领队运行失败或被「立即发送」打断时不再撤销，由同一任务的下一次运行接手。
+  - 同一需求内接手（自动重试、手动重跑、Goal 续轮）：在跑的照常等待，已完成未回灌的整篇回灌，可审核、可合入；原样重发同一派单返回既有子单，不重复建单。
+  - 用户发了新消息后接手：旧需求的交付只能等待、阅读、原单追问，不进审核窗口，也不会被自动合入。
+  - 已进入审核或合入、状态无法确认的交付不自动接手，恢复提示列为「需人工核对」。应用重启后不自动接手。
+  - 文本协议、编外借调、只读调查、原单追问，以及用户主动停止任务的行为不变。
+- **派单后可继续只读工作**（`src/main/collab-protocol.ts`、`src/main/prompts/host.ts`、`src/main/mcp-delegation-server.ts`）：MCP 协议的领队用 `agentdeck_dispatch_worker` 派完单后，可继续做不产生写入的工作，做完结束回复即汇合。本批还有追问、调查、借调、咨询或会议时，仍按那些工具的要求直接结束回复。这是行为约定，不是强制只读隔离。环境变量 `AGENTDECK_B1_READONLY_COLLAB` 设为 `0` / `false` / `off` 恢复「派完结束回复」，只影响新会话。
+- **写入范围预警**（`src/shared/write-scope.ts`、`src/main/runner.ts`、`src/main/delegate.ts`、`src/main/git.ts`）：`agentdeck_dispatch_worker` 新增可选参数 `writeScope` 与 `leaderWriteScope`，只支持精确文件与以 `/` 结尾的目录前缀。与在途子单或领队范围重叠时在回执与时间线提示，不拒单；回灌时按子单实际改动列出越界文件，核对失败时写明「无法完整核验」。
 - 新增冒烟 `smoke:dispatch-identity`、`smoke:dispatch-runtime`（已接入 `smoke:all`）与 `scripts/smoke-ui-dispatch-fact.mjs`（已接入 `smoke:ui`）。
+- 新增冒烟 `smoke:write-scope`、`smoke:write-scope-runtime`、`smoke:dispatch-ownership`、`smoke:p2-integration`（已接入 `smoke:all`）。
 
 ### 变更
 
 - **压缩借调与脑内会议的工具描述**（`src/main/mcp-delegation-server.ts`）：`agentdeck_borrow_worker` 顶层描述 694 → 489 字节，`agentdeck_convene_council` 454 → 371 字节，领队全能力画像的工具列表 22100 → 21808 字节；审批、只读与 edit 边界、Issue 内复用、分身继承、自包含、同回合不派单、受理后结束回复等语义逐条保留并加断言，`inputSchema` 未改。
 - **咨询工具定义在会话内冻结**（`src/main/mcp-delegation-server.ts`）：`agentdeck_consult_captain` 的描述、`to` 参数形态、是否暴露，以及它带出的 `agentdeck_read_report` 暴露资格，改为取会话注册时的快照。此前顾问名单增减、改名、改角色、重排或咨询能力开关变化都会改写 `tools/list`。工具执行与 `agentdeck_context` 仍用实时名单。初始没有顾问的会话，会话内新增顾问后要到下一次会话才出现该工具。
 - **领队画像的工具列表体积上调**（`scripts/smoke-mcp-delegation.mjs`）：上面三个新参数让五类领队画像的工具列表各增加 398 字节，对应预算按实测值上调，余量仍不超过 5%；借调与脑内会议的 schema 哈希未变。
-- **建单入口拒收内部身份字段**（`src/main/sidecar-server.ts`、`src/main/task-service.ts`）：sidecar 的 `tasks.create` / `issues.create` 带 `dispatchId`、`requestSpanId`、`segmentId`、`dispatchLedger` 会被拒绝。
+- **「立即发送」不再取消已受理的 MCP 子单**（`src/main/runner.ts`、`src/main/pipeline/issue-pipeline.ts`）：此前会级联取消全部子单。现在已记账的 MCP 子单继续运行，由新的运行接手；文本协议与借调子单照旧取消。用户点「停止」仍取消全部子单。
+- **协作工具回执统一**（`src/main/mcp-delegation-server.ts`）：九个异步协作工具受理时同时返回 `ok` 与 `accepted`，下一步提示统一为 `nextStep`（接力与收官保留 `note`），非致命提醒统一放 `warnings`；派单回执补 `dispatchId`，命中接手的旧单时带 `adopted`。`agentdeck_record_round` 与 `agentdeck_worker_reviews` 的返回不变。
+- **借调开关与队员名册形态在会话内冻结**（`src/main/mcp-delegation-server.ts`）：会话中途切换借调开关不再改变 `tools/list`；执行时仍按实时权限受理或拒绝。
+- **领队画像的工具列表体积再次上调**（`scripts/smoke-mcp-delegation.mjs`）：两个写入范围参数加 344 字节，派单工具描述加 42 字节，预算按实测值登记。
+- **建单入口拒收内部身份字段**（`src/main/sidecar-server.ts`、`src/main/task-service.ts`）：sidecar 的 `tasks.create` / `issues.create` 带 `dispatchId`、`requestSpanId`、`segmentId`、`dispatchLedger`、`delegateOwnerRunId` 会被拒绝。
 - **sidecar 续聊入口改为严格校验**（`src/main/sidecar-server.ts`）：`tasks.followup` 的 `options` 改用与桌面 IPC 相同的 `parseFollowUpOptions` 白名单，未知字段（含 `origin`）会被拒绝；此前为原样透传。
 - 脑内会议、1v1 咨询、Goal 自动续轮到 `TaskRunner.followUp` 的透传点改为只挑选各自声明的字段（`src/main/index.ts`、`src/main/sidecar-runtime.ts`），行为不变。
 

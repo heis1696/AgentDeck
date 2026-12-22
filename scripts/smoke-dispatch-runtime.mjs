@@ -826,7 +826,8 @@ try {
   }
 
   // =========================================================================
-  // 断言 21：账写入失败（一次性失败 → 派单成功 + 尽力标 degraded；持续失败 → 派单照常成功）
+  // 断言 21：账写入失败（一次性失败 → D1 重试成功 + 标 degraded；持续失败 → 派单照常成功）
+  // §5.5.0 21b：按事件判定注入（领队首个跨度建立后的第一次受理写），失败时打印完整诊断
   // =========================================================================
   console.log('断言 21：派单账写入失败降级不阻断主流程：')
   {
@@ -836,71 +837,111 @@ try {
       const store = new TaskStore(dir)
       const service = new TaskService({ store })
       const feedbacks = []
+      const stderrLines = []
       let ackPayload = null
-      const leaderBackend = {
-        id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
-        async probe() { return { ok: true, detail: 'ok' } },
-        async start({ mcpEndpoint, events, turn }) {
-          const res = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: `写失败测试-${mode}` }, 210)
-          ackPayload = res.payload
-          queueMicrotask(() => {
-            events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
-            events.onTurnEnd({ ok: true, response: '已派单' }, turn)
-          })
-          return {
-            sessionId: `sess_21_${mode}`,
-            turnScoped: true,
-            async send(content, nextTurn) {
-              feedbacks.push(content)
-              queueMicrotask(() => {
-                events.onEvent({ ts: Date.now(), kind: 'final', text: '汇总完成' }, nextTurn)
-                events.onTurnEnd({ ok: true, response: '汇总完成' }, nextTurn)
-              })
-            },
-            async stop() {},
-            async close() {}
+      const origErr = console.error
+      const origWarn = console.warn
+      console.error = (...args) => { stderrLines.push(`[error] ${args.map(String).join(' ')}`) }
+      console.warn = (...args) => { stderrLines.push(`[warn] ${args.map(String).join(' ')}`) }
+      try {
+        const leaderBackend = {
+          id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+          async probe() { return { ok: true, detail: 'ok' } },
+          async start({ mcpEndpoint, events, turn }) {
+            const res = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: `写失败测试-${mode}` }, 210)
+            ackPayload = res.payload
+            queueMicrotask(() => {
+              events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
+              events.onTurnEnd({ ok: true, response: '已派单' }, turn)
+            })
+            return {
+              sessionId: `sess_21_${mode}`,
+              turnScoped: true,
+              async send(content, nextTurn) {
+                feedbacks.push(content)
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: '汇总完成' }, nextTurn)
+                  events.onTurnEnd({ ok: true, response: '汇总完成' }, nextTurn)
+                })
+              },
+              async stop() {},
+              async close() {}
+            }
           }
         }
-      }
-      const team21 = [
-        { id: 'L1', name: 'Boss', backend: 'mcpfake', role: '领队', systemPrompt: '', subordinates: ['W1'] },
-        { id: 'W1', name: 'Alpha', backend: 'worker', role: '工程师', systemPrompt: '' }
-      ]
-      const runner = new TaskRunner(store, new Map([['mcpfake', leaderBackend], ['worker', makeSimpleBackend('worker')]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
-      runner.attachTeam(() => team21)
-      runner.attachTaskCreator(service)
+        const team21 = [
+          { id: 'L1', name: 'Boss', backend: 'mcpfake', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+          { id: 'W1', name: 'Alpha', backend: 'worker', role: '工程师', systemPrompt: '' }
+        ]
+        const runner = new TaskRunner(store, new Map([['mcpfake', leaderBackend], ['worker', makeSimpleBackend('worker')]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
+        runner.attachTeam(() => team21)
+        runner.attachTaskCreator(service)
 
-      const task = service.create({ title: `写失败-${mode}`, prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1' })
-      // 仅在首跑跨度建立后、派单账受理写入时注入失败
-      const realMutate = store.mutateDispatchLedger.bind(store)
-      let mutateCalls = 0
-      store.mutateDispatchLedger = (tid, reducer, expected) => {
-        mutateCalls++
-        if (mode === 'once' && tid === task.id && mutateCalls === 2) {
-          throw new Error('injected one-time ledger failure')
+        const task = service.create({ title: `写失败-${mode}`, prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1' })
+        // §5.5.0 21b：按事件判定注入（领队首个跨度已落账后的第一次受理写），不依赖全局调用序号
+        const realMutate = store.mutateDispatchLedger.bind(store)
+        let injectedOnce = false
+        let injectedCount = 0
+        store.mutateDispatchLedger = (tid, reducer, expected) => {
+          const hasLeaderFirstSpan = tid === task.id && (store.get(task.id)?.dispatchLedger?.spans?.length ?? 0) > 0
+          if (hasLeaderFirstSpan) {
+            if (mode === 'once' && !injectedOnce) {
+              injectedOnce = true
+              injectedCount++
+              throw new Error('injected one-time ledger failure')
+            }
+            if (mode === 'always') {
+              injectedCount++
+              throw new Error('injected continuous ledger failure')
+            }
+          }
+          return realMutate(tid, reducer, expected)
         }
-        if (mode === 'always' && tid === task.id && mutateCalls >= 2) {
-          throw new Error('injected continuous ledger failure')
-        }
-        return realMutate(tid, reducer, expected)
-      }
 
-      runner.enqueue(task)
-      const fin = await waitTerminal(store, task.id)
-      const children = store.list().filter((c) => c.parentTaskId === task.id)
-      const span = store.get(task.id)?.dispatchLedger?.spans?.[0]
-      await runner.shutdown()
-      return { fin, children, feedbacks, ackPayload, span }
+        runner.enqueue(task)
+        const fin = await waitTerminal(store, task.id)
+        const children = store.list().filter((c) => c.parentTaskId === task.id)
+        const span = store.get(task.id)?.dispatchLedger?.spans?.[0]
+        await runner.shutdown()
+        return { fin, children, feedbacks, ackPayload, span, stderrLines, injectedCount }
+      } finally {
+        console.error = origErr
+        console.warn = origWarn
+      }
+    }
+
+    const dump21Diag = (label, res) => {
+      console.error(`[DIAG ${label}]`, JSON.stringify({
+        fin: res.fin ? { id: res.fin.id, status: res.fin.status, error: res.fin.error, requestSpanId: res.fin.requestSpanId, recordCount: res.fin.dispatchLedger?.records?.length ?? 0 } : null,
+        children: res.children.map((c) => ({ id: c.id, status: c.status, error: c.error, dispatchId: c.dispatchId, dispatchHold: c.dispatchHold })),
+        ackPayload: res.ackPayload,
+        feedbackCount: res.feedbacks.length,
+        span: res.span ?? null,
+        injectedCount: res.injectedCount,
+        stderrTail: res.stderrLines.slice(-10)
+      }, null, 2))
     }
 
     const onceRes = await runFailureCase('once')
-    ok(onceRes.fin?.status === 'done' && onceRes.children.length === 1 && onceRes.children[0].status === 'done', '21a 一次性账写失败：派单照常成功且子单跑完')
-    ok(onceRes.ackPayload?.accepted === true && onceRes.feedbacks.length === 1, '21a 一次性账写失败：不把受理变成拒单、不重复回灌')
-    ok(onceRes.span?.degraded === true, '21a 一次性账写失败：跨度尽力标 degraded=true')
+    const ok21a1 = onceRes.fin?.status === 'done' && onceRes.children.length === 1 && onceRes.children[0].status === 'done'
+    const ok21a2 = onceRes.ackPayload?.accepted === true && onceRes.feedbacks.length === 1
+    const ok21a3 = onceRes.span?.degraded === true && onceRes.injectedCount === 1
+    const ok21a4 = typeof onceRes.children[0]?.dispatchId === 'string'
+      && onceRes.fin?.dispatchLedger?.records?.some((r) => r.dispatchId === onceRes.children[0].dispatchId && r.state === 'linked')
+    if (!ok21a1 || !ok21a2 || !ok21a3 || !ok21a4) dump21Diag('21a-once', onceRes)
+    ok(ok21a1, '21a 一次性账写失败：派单照常成功且子单跑完')
+    ok(ok21a2, '21a 一次性账写失败：不把受理变成拒单、不重复回灌')
+    ok(ok21a3, '21a 一次性账写失败：按事件命中注入且跨度标 degraded=true')
+    ok(ok21a4, '21a D1 首写失败幂等重试成功：子单落账并关联同一 dispatchId')
 
     const alwaysRes = await runFailureCase('always')
-    ok(alwaysRes.fin?.status === 'done' && alwaysRes.children.length === 1 && alwaysRes.children[0].status === 'done', '21b 持续账写失败：派单照常成功且子单跑完')
-    ok(alwaysRes.ackPayload?.accepted === true && alwaysRes.feedbacks.length === 1, '21b 持续账写失败：不把受理变成拒单、不新增等待、不重复回灌')
+    const ok21b1 = alwaysRes.fin?.status === 'done' && alwaysRes.children.length === 1 && alwaysRes.children[0].status === 'done'
+    const ok21b2 = alwaysRes.ackPayload?.accepted === true && alwaysRes.feedbacks.length === 1 && alwaysRes.injectedCount >= 2
+    const ok21b3 = alwaysRes.children[0]?.dispatchId === undefined
+    if (!ok21b1 || !ok21b2 || !ok21b3) dump21Diag('21b-always', alwaysRes)
+    ok(ok21b1, '21b 持续账写失败：派单照常成功且子单跑完')
+    ok(ok21b2, '21b 持续账写失败：不把受理变成拒单、不新增等待、不重复回灌')
+    ok(ok21b3, '21b 持续账写失败：子单无 dispatchId（按旧语义处置）')
     setDispatchAckWindowForTest(8_000)
   }
 
@@ -1632,6 +1673,106 @@ try {
     ok(!!userEvD && userEvD.data === undefined && extractRequestSpanStamp(userEvD) === null, 'd 子任务首条 user 事件仍无跨度戳')
 
     await runner.shutdown()
+  }
+
+  // =========================================================================
+  // 断言 29（P-2 §5.5.0 21b 加固）：dispatchWorker .catch 异常隔离 + guardedNote 写失败不阻断子单入队
+  // =========================================================================
+  console.log('断言 29（§5.5.0 21b 加固）：dispatchWorker .catch 异常隔离与 guardedNote 失败不阻断入队：')
+  {
+    const dir = mkTempDir('p2-29-')
+    const store = new TaskStore(dir)
+    const service = new TaskService({ store })
+    const unhandled = []
+    const onUnhandled = (reason) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      // 29a: spawnDelegateChild 抛错且 recordDelegateRejection 同时抛错 → 隔离异常、无未捕获拒绝、领队正常收尾
+      let toolRes29a = null
+      const lead29a = {
+        id: 'mcp29a', label: 'Mcp29a', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+        async probe() { return { ok: true, detail: 'ok' } },
+        async start({ mcpEndpoint, events, turn }) {
+          toolRes29a = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: '触发双异常隔离' }, 2901)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '29a-done' }, turn)
+            events.onTurnEnd({ ok: true, response: '29a-done' }, turn)
+          })
+          return { sessionId: 'sess_29a', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+      }
+      const team29 = [
+        { id: 'L1', name: 'Boss', backend: 'mcp29a', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+        { id: 'L2', name: 'Boss2', backend: 'mcp29b', role: '领队', systemPrompt: '', subordinates: ['W1'] },
+        { id: 'W1', name: 'Alpha', backend: 'worker', role: '工程师', systemPrompt: '' }
+      ]
+      const runner29a = new TaskRunner(store, new Map([['mcp29a', lead29a], ['worker', makeSimpleBackend('worker')]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
+      runner29a.attachTeam(() => team29)
+      runner29a.attachTaskCreator(service)
+      runner29a.spawnDelegateChild = async () => { throw new Error('injected spawn failure 29a') }
+      runner29a.recordDelegateRejection = () => { throw new Error('injected recordDelegateRejection failure 29a') }
+      const t29a = service.create({ title: '29a 双异常隔离', prompt: 'p', workdir: '', backend: 'mcp29a', agentId: 'L1' })
+      runner29a.enqueue(t29a)
+      const fin29a = await waitTerminal(store, t29a.id)
+      await sleep(30)
+      ok(fin29a?.status === 'done', '29a dispatchWorker .catch 双异常隔离后领队正常完成')
+      ok(toolRes29a?.isError === true || toolRes29a?.payload?.ok === false, `29a 派单回执降级为可行动失败而非挂死（payload=${JSON.stringify(toolRes29a?.payload)}）`)
+      ok(unhandled.length === 0, `29a 无 unhandledRejection 泄漏（实际 ${unhandled.length}）`)
+      await runner29a.shutdown()
+
+      // 29b: 子单已落盘翻面后 guardedNote 抛错 → 不阻断 enqueue，子单照常执行至 done，领队正常回灌完成
+      const dir29b = mkTempDir('p2-29b-')
+      const store29b = new TaskStore(dir29b)
+      const service29b = new TaskService({ store: store29b })
+      const feedbacks29b = []
+      const lead29b = {
+        id: 'mcp29b', label: 'Mcp29b', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+        async probe() { return { ok: true, detail: 'ok' } },
+        async start({ mcpEndpoint, events, turn }) {
+          await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: '测试 guardedNote 抛错不卡 queued' }, 2902)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
+            events.onTurnEnd({ ok: true, response: '已派单' }, turn)
+          })
+          return {
+            sessionId: 'sess_29b',
+            turnScoped: true,
+            async send(content, nextTurn) {
+              feedbacks29b.push(content)
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: '29b-done' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: '29b-done' }, nextTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+      }
+      const runner29b = new TaskRunner(store29b, new Map([['mcp29b', lead29b], ['worker', makeSimpleBackend('worker')]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
+      runner29b.attachTeam(() => team29)
+      runner29b.attachTaskCreator(service29b)
+
+      const t29b = service29b.create({ title: '29b guardedNote 隔离', prompt: 'p', workdir: '', backend: 'mcp29b', agentId: 'L2' })
+      const realAppend = store29b.appendEvent.bind(store29b)
+      let noteInjected = false
+      store29b.appendEvent = (tid, ev, expected) => {
+        if (tid === t29b.id && ev?.kind === 'status' && typeof ev.text === 'string' && ev.text.startsWith('⚡ 已接单：')) {
+          noteInjected = true
+          throw new Error('injected post-persist guardedNote failure')
+        }
+        return realAppend(tid, ev, expected)
+      }
+      runner29b.enqueue(t29b)
+      const fin29b = await waitTerminal(store29b, t29b.id)
+      const children29b = store29b.list().filter((c) => c.parentTaskId === t29b.id)
+      ok(noteInjected === true, '29b 已触发子单翻面后 guardedNote 写失败注入')
+      ok(children29b.length === 1 && children29b[0].status === 'done', `29b 子单未被卡在 queued，顺利执行完成（status=${children29b[0]?.status}）`)
+      ok(fin29b?.status === 'done' && feedbacks29b.length === 1, `29b 领队收到唯一回灌并完成（status=${fin29b?.status}, feedbacks=${feedbacks29b.length}）`)
+      await runner29b.shutdown()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
   }
 } finally {
   for (const dir of tempDirs) {

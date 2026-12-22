@@ -188,14 +188,15 @@ const sidecarTask = await manager.rpc('tasks.create', { input: { title: 'sidecar
 if (!sidecarTask || sidecarTask.status !== 'queued') throw new Error('sidecar task creation RPC failed')
 if (!(await manager.rpc('tasks.list')).some((task) => task.id === sidecarTask.id)) throw new Error('sidecar task projection was not authoritative')
 
-// 内部身份字段不接受：外部建单拿到 officeAgentId 或 P-1 调度身份字段就能污染协议或伪造派单账
+// 内部身份字段不接受：外部建单拿到 officeAgentId 或 P-1/P-2 调度身份字段就能污染协议或伪造派单账/归属
 for (const method of ['tasks.create', 'issues.create']) {
   for (const [field, value] of [
     ['officeAgentId', 'leader'],
     ['dispatchId', 'dsp_forged'],
     ['requestSpanId', 'rsp_forged'],
     ['segmentId', 'seg_forged'],
-    ['dispatchLedger', { v: 1, spans: [], records: [] }]
+    ['dispatchLedger', { v: 1, spans: [], records: [] }],
+    ['delegateOwnerRunId', 'run_forged_owner']
   ]) {
     let rejected = false
     try {

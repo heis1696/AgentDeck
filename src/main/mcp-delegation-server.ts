@@ -27,10 +27,12 @@ import {
   DISPATCH_TASK_TYPES,
   isDispatchDecision,
   isDispatchTaskType,
+  type CollabProtocol,
   type DispatchDecision,
   type DispatchFactInput,
   type DispatchTaskType
 } from '../shared/dispatch-identity'
+import { WRITE_SCOPE_MAX_ITEMS, normalizeWriteScope } from '../shared/write-scope'
 import {
   EVOLUTION_NAME_MAX_CHARS,
   EVOLUTION_NOTE_MAX_CHARS,
@@ -100,6 +102,8 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26'
 const MAX_REPORT_CHUNK_CHARS = 32_000
 const DEFAULT_REPORT_CHUNK_CHARS = 8_000
+const WRITE_SCOPE_ITEM_MAX_LENGTH = 200
+const MAX_RECEIPT_WARNINGS = 5
 
 function readWindow(args: Record<string, unknown>) {
   const offset = typeof args.offset === 'number' && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
@@ -147,6 +151,18 @@ export const AGENTDECK_MCP_TOOLS = {
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
+/** 九个异步协作工具（统一回执最小集：成功 ok:true + accepted:true + nextStep，拒绝 ok:false + accepted:false + error） */
+const ASYNC_COLLAB_TOOL_NAMES = new Set<string>([
+  AGENTDECK_MCP_TOOLS.dispatchWorker,
+  AGENTDECK_MCP_TOOLS.followupWorker,
+  AGENTDECK_MCP_TOOLS.investigate,
+  AGENTDECK_MCP_TOOLS.consultCaptain,
+  AGENTDECK_MCP_TOOLS.borrowWorker,
+  AGENTDECK_MCP_TOOLS.conveneCouncil,
+  AGENTDECK_MCP_TOOLS.askUser,
+  AGENTDECK_MCP_TOOLS.handoffPhase,
+  AGENTDECK_MCP_TOOLS.concludeRelay
+])
 
 /** 识别 AgentDeck 内部协作 MCP 工具名（各 CLI 命名前缀差异：mcp__agentdeck__* / mcp_agentdeck_* / agentdeck:* / 裸名），
  *  供非 yolo 模式的权限桥自动放行，避免领队派单/审核弹人工权限确认。 */
@@ -245,6 +261,8 @@ export interface McpContextSnapshot {
   borrowableAgents?: Array<{ name: string; backend: string; model?: string; role?: string; sharedWorkspace: boolean; note?: string; alreadyConsultant?: boolean; alreadyBorrowedMode?: BorrowMode }>
   userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
   largeRepoHint?: LargeRepoHint
+  /** P-2 B1 只读协作协议会话级冻结快照（缺省按 'legacy' 处置） */
+  collabProtocol?: CollabProtocol
 }
 
 /** 由 TaskRunner 注入给单个 Run 的 MCP 宿主上下文端口 */
@@ -270,8 +288,8 @@ export interface McpRunBinding {
    *  （大仓冷建树）则返回 pending（已受理·建单中），建单在后台继续并照常回灌 */
   askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
   dispatchWorker(call: DelegateCall): Promise<
-    | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean }
-    | { ok: true; pending: true; worker: string; status: 'preparing'; isolatedWorktree: boolean }
+    | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean; dispatchId?: string; warnings?: string[]; adopted?: true }
+    | { ok: true; pending: true; worker: string; status: 'preparing'; isolatedWorktree: boolean; dispatchId?: string; warnings?: string[]; adopted?: true }
     | { ok: false; error: string }
   >
   /** 追问既有子单（同单返工/追问/复审）：与 dispatchWorker 同构的同步快答——校验+异步入队，
@@ -358,6 +376,14 @@ interface ActiveRunEntry {
   initialDynamicConsult: boolean
   /** 会话注册时 hasFeedbackCapability 里对应的咨询资格（leader/solo 且满足咨询暴露资格） */
   initialHasConsultFeedback: boolean
+  /** P-2 B1 只读协作协议会话级冻结快照（缺省 'legacy'；rebindOrRegisterRun 复用会话标记时不刷新） */
+  collabProtocol: CollabProtocol
+  /** 会话注册时的动态名单形态（(!!teamEvolution || canBorrow===true) && roleKind==='leader'），避免 canBorrow 翻转改写 schema/description */
+  initialDynamicRoster: boolean
+  /** 会话注册时的回灌读取能力（控制 agentdeck_read_report 静态暴露），避免 canBorrow 翻转导致工具增删 */
+  initialHasFeedbackCapability: boolean
+  /** 会话注册时的借调工具暴露资格（(leader || solo) && canBorrow===true），避免 canBorrow 翻转导致工具增删 */
+  initialCanBorrowTool: boolean
   /** 当前是否有活跃执行（idle 期设为 false，拒绝闲置调用但保留常驻会话 Token 供 followUp 重绑） */
   active: boolean
   /** 当 binding 未注入 RunFeedbackState（独立单测/兼容调用方）时的隔离回退状态 */
@@ -426,8 +452,8 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     }, required: ['questions'], additionalProperties: false }
   })
 
-  const dynamicRoster = (!!entry.binding.teamEvolution || snap.canBorrow === true) && snap.roleKind === 'leader'
-  const roster = dynamicRoster ? entry.initialSubordinates : snap.subordinates
+  const dynamicRoster = entry.initialDynamicRoster
+  const roster = entry.initialSubordinates
   const workerNames = roster.map((worker) => worker.name)
   const hasInvestigation = (snap.hasInvestigateTool ?? snap.canInvestigate) && roster.length > 0
   const workerTarget = dynamicRoster
@@ -437,9 +463,12 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     const rosterDesc = roster
       .map((s) => `${s.name}（${s.backend}${s.role ? '，' + s.role : ''}${s.sharedWorkspace ? '，只读共享不改文件' : ''}${s.note ? '，' + s.note : ''}）`)
       .join('；')
+    const dispatchAfterClause = entry.collabProtocol === 'b1'
+      ? '派完可继续不产生写入的只读工作，做完结束回复，不轮询。'
+      : '本批派完结束回复，不轮询。'
     tools.push({
       name: AGENTDECK_MCP_TOOLS.dispatchWorker,
-      description: `异步派发独立交付，可向同一队员并行派发不同子单。各单写入范围避免重叠。${hasInvestigation ? '只读核查优先用 agentdeck_investigate。' : ''}${dynamicRoster ? '初始名单（变更后查 agentdeck_context）' : '可派队员'}有${rosterDesc}。pending 表示已受理建单中，切勿当作失败重复派发。本批派完结束回复，不轮询。失败单可能先回灌，其余仍在执行。`,
+      description: `异步派发独立交付，可向同一队员并行派发不同子单。各单写入范围避免重叠。${hasInvestigation ? '只读核查优先用 agentdeck_investigate。' : ''}${dynamicRoster ? '初始名单（变更后查 agentdeck_context）' : '可派队员'}有${rosterDesc}。pending 表示已受理建单中，切勿当作失败重复派发。${dispatchAfterClause}失败单可能先回灌，其余仍在执行。`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -471,6 +500,18 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
             type: 'string',
             enum: [...DISPATCH_TASK_TYPES],
             description: '可选：任务类型，仅用于统计'
+          },
+          writeScope: {
+            type: 'array',
+            items: { type: 'string', maxLength: WRITE_SCOPE_ITEM_MAX_LENGTH },
+            maxItems: WRITE_SCOPE_MAX_ITEMS,
+            description: '可选：本单改动相对路径或尾 / 目录前缀（仅预警）'
+          },
+          leaderWriteScope: {
+            type: 'array',
+            items: { type: 'string', maxLength: WRITE_SCOPE_ITEM_MAX_LENGTH },
+            maxItems: WRITE_SCOPE_MAX_ITEMS,
+            description: '可选：领队本批改动范围（同上格式，仅预警）'
           }
         },
         required: ['to', 'prompt'],
@@ -516,16 +557,8 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
-  // agentdeck_read_report 向所有具备回灌能力的 leader / solo / 会议发言宿主静态暴露（会话内逐字节稳定，绝不按当前报告动态改 schema）
-  const hasFeedbackCapability =
-    (snap.roleKind === 'leader' && roster.length > 0)
-    || entry.initialHasConsultFeedback
-    || ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && (
-      (snap.canConveneCouncil === true && !!entry.binding.innerCouncil)
-      || snap.canBorrow === true
-    ))
-    || hasInvestigation
-  if (hasFeedbackCapability) {
+  // agentdeck_read_report 向所有具备回灌能力的 leader / solo / 会议发言宿主静态暴露（会话注册时冻结，避免中途能力翻转破坏 Prompt Cache）
+  if (entry.initialHasFeedbackCapability) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.readReport,
       description: '分页读完整报告。委派用数字 seq，咨询、会议、调查或借调用 reportId，二选一。编号来自回灌或 agentdeck_context 的 readableReports。hasMore 为真时沿用编号，将 nextOffset 传给 offset。',
@@ -835,7 +868,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
-  if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canBorrow === true) {
+  if (entry.initialCanBorrowTool) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.borrowWorker,
       description: '借用编外（未分配给你的）成员；首次须用户人工审批、不自动通过，批准后在本 Issue（含阶段接力）内成为临时队员，后续可直接派单/调查免重复审批。可借调名单与剩余次数查 agentdeck_context.borrow。默认 readonly 共享工作区只读；edit 建隔离 worktree 改代码（仅限非只读共享成员；已获只读资格再申请 edit 须一次权限升级审批）。受理后结束回复等待审批与结果回灌。',
@@ -923,10 +956,74 @@ function parseThinkingArg(raw: unknown): { thinking?: ThinkingLevel; invalidThin
   return { invalidThinking: raw.trim().slice(0, 40) }
 }
 
+function parseWriteScopeArg(
+  raw: unknown,
+  fieldName: 'writeScope' | 'leaderWriteScope'
+): { entries?: string[]; warnings: string[] } {
+  if (raw === undefined) return { warnings: [] }
+  if (!Array.isArray(raw)) {
+    return { warnings: [`范围预警：${fieldName} 必须为字符串数组，已忽略。`] }
+  }
+  if (raw.length === 0) return { warnings: [] }
+  const candidates: unknown[] = []
+  const tooLongSamples: string[] = []
+  let tooLongCount = 0
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > WRITE_SCOPE_ITEM_MAX_LENGTH) {
+      tooLongCount++
+      if (tooLongSamples.length < 3) tooLongSamples.push(`${item.slice(0, 24)}…`)
+      continue
+    }
+    candidates.push(item)
+  }
+  const normalized = normalizeWriteScope(candidates, { maxItems: WRITE_SCOPE_MAX_ITEMS })
+  const warnings: string[] = []
+  const invalidCount = normalized.rejected.length + tooLongCount
+  if (invalidCount > 0) {
+    const samples = [
+      ...normalized.rejected.slice(0, 3).map((r) => (r.raw.length > 32 ? `${r.raw.slice(0, 32)}…` : r.raw)),
+      ...tooLongSamples
+    ].slice(0, 3)
+    const sampleText = samples.length ? `（如：${samples.join('、')}）` : ''
+    warnings.push(`范围预警：${fieldName} 已忽略 ${invalidCount} 条非法项${sampleText}。`)
+  }
+  if (normalized.truncated > 0) {
+    warnings.push(`范围预警：${fieldName} 超过上限 ${WRITE_SCOPE_MAX_ITEMS} 项，已截断后 ${normalized.truncated} 项。`)
+  }
+  return {
+    ...(normalized.entries.length > 0 ? { entries: normalized.entries } : {}),
+    warnings
+  }
+}
+
+function mergeReceiptWarnings(...lists: Array<readonly string[] | undefined>): string[] | undefined {
+  const out: string[] = []
+  for (const list of lists) {
+    if (!list?.length) continue
+    for (const item of list) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (!trimmed || out.includes(trimmed)) continue
+      out.push(trimmed)
+    }
+  }
+  if (out.length === 0) return undefined
+  if (out.length <= MAX_RECEIPT_WARNINGS) return out
+  const overflow = out.length - (MAX_RECEIPT_WARNINGS - 1)
+  return [...out.slice(0, MAX_RECEIPT_WARNINGS - 1), `另 ${overflow} 条预警已省略`]
+}
+
 async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unknown): Promise<McpToolCallOutcome> {
   const runState = stateOf(entry)
   if (!entry.active || !entry.binding.isActive() || runState.phase !== 'active') {
-    return { isError: true, payload: { ok: false, error: '当前任务运行已结束或未在执行中，不再受理操作。' } }
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        ...(ASYNC_COLLAB_TOOL_NAMES.has(name) ? { accepted: false } : {}),
+        error: '当前任务运行已结束或未在执行中，不再受理操作。'
+      }
+    }
   }
   entry.binding.onActivity?.()
   const args = asRecord(rawArgs) ?? {}
@@ -949,6 +1046,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
   const awaitingUserQuestionError = (actionLabel: string): McpToolCallOutcome => ({
     isError: true,
     payload: {
+      ok: false,
       accepted: false,
       error: `当前回合已调用 agentdeck_ask_user 向用户提问并进入等待选择态，不再受理新的${actionLabel}；请立即结束当前回复等待用户提交选择。`
     }
@@ -956,9 +1054,9 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
 
   switch (name) {
     case AGENTDECK_MCP_TOOLS.askUser: {
-      if (!snap.canAskUser || !entry.binding.askUser) return { isError: true, payload: { ok: false, error: '当前任务不能向用户提问' } }
+      if (!snap.canAskUser || !entry.binding.askUser) return { isError: true, payload: { ok: false, accepted: false, error: '当前任务不能向用户提问' } }
       if (runState.awaitingUserQuestion) {
-        return { isError: true, payload: { ok: false, error: '当前回合已向用户展示选项栏，请勿重复提问；请立即结束当前回复等待用户选择。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前回合已向用户展示选项栏，请勿重复提问；请立即结束当前回复等待用户选择。' } }
       }
       const pendingReasons = collectPendingAsyncReasons()
       if (pendingReasons.length > 0) {
@@ -966,17 +1064,18 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           isError: true,
           payload: {
             ok: false,
+            accepted: false,
             error: `当前回合已有未完成的异步协作（${pendingReasons.join('、')}），不能同时向用户提问；请先结束回复等待结果回灌，再根据结果向用户提问。`
           }
         }
       }
       try {
         const result = entry.binding.askUser(normalizeUserQuestionRequest(rawArgs))
-        if (!result.ok) return { isError: true, payload: result }
+        if (!result.ok) return { isError: true, payload: { ...result, ok: false, accepted: false } }
         runState.awaitingUserQuestion = true
         runState.mcpMutationSeq++
-        return { isError: false, payload: { ok: true, questionId: result.questionId, status: 'waiting_user', nextStep: '选项栏已推送给用户展示。请立即结束本回合回复（不要继续猜测执行或重复提问），用户提交选择后系统会自动将答案回灌到本会话继续执行。' } }
-      } catch (error) { return { isError: true, payload: { ok: false, error: error instanceof Error ? error.message : String(error) } } }
+        return { isError: false, payload: { ok: true, accepted: true, questionId: result.questionId, status: 'waiting_user', nextStep: '选项栏已推送给用户展示。请立即结束本回合回复（不要继续猜测执行或重复提问），用户提交选择后系统会自动将答案回灌到本会话继续执行。' } }
+      } catch (error) { return { isError: true, payload: { ok: false, accepted: false, error: error instanceof Error ? error.message : String(error) } } }
     }
     case AGENTDECK_MCP_TOOLS.context: {
       const memoryIndex = entry.binding.workspaceMemory
@@ -1104,11 +1203,11 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
       if (snap.roleKind !== 'leader' || snap.subordinates.length === 0) {
         reportDispatchRejected('no_roster')
-        return { isError: true, payload: { accepted: false, error: '当前任务角色没有可驱使的队员，不能派发子任务。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前任务角色没有可驱使的队员，不能派发子任务。' } }
       }
       if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
         reportDispatchRejected('budget')
-        return { isError: true, payload: { accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理新派单；请直接完成或输出最终总结。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理新派单；请直接完成或输出最终总结。' } }
       }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
@@ -1117,6 +1216,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: '参数缺失：to 与 prompt 均必须为非空字符串。',
             validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, sharedWorkspace: !!s.sharedWorkspace }))
@@ -1129,13 +1229,18 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
       let taskType: DispatchTaskType | undefined
       let taskTypeIgnored = false
+      const parseWarnings: string[] = []
       if (args.taskType !== undefined) {
         if (isDispatchTaskType(args.taskType)) {
           taskType = args.taskType
         } else {
           taskTypeIgnored = true
+          parseWarnings.push(`taskType 非法（允许值：${DISPATCH_TASK_TYPES.join(' / ')}），已忽略分类标注。`)
         }
       }
+      const parsedWriteScope = parseWriteScopeArg(args.writeScope, 'writeScope')
+      const parsedLeaderWriteScope = parseWriteScopeArg(args.leaderWriteScope, 'leaderWriteScope')
+      parseWarnings.push(...parsedWriteScope.warnings, ...parsedLeaderWriteScope.warnings)
       const call: DelegateCall = {
         to,
         prompt,
@@ -1145,7 +1250,9 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         ...(sparse !== undefined ? { sparse } : {}),
         ...(thinking ? { thinking } : {}),
         ...(invalidThinking ? { invalidThinking } : {}),
-        ...(taskType ? { taskType } : {})
+        ...(taskType ? { taskType } : {}),
+        ...(parsedWriteScope.entries ? { writeScope: parsedWriteScope.entries } : {}),
+        ...(parsedLeaderWriteScope.entries ? { leaderWriteScope: parsedLeaderWriteScope.entries } : {})
       }
       runState.inFlightAsyncAccepts++
       let res: Awaited<ReturnType<McpRunBinding['dispatchWorker']>>
@@ -1158,6 +1265,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: res.error,
             validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, role: s.role ?? '', sharedWorkspace: !!s.sharedWorkspace })),
@@ -1166,35 +1274,51 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         }
       }
       runState.mcpMutationSeq++
+      const warnings = mergeReceiptWarnings(parseWarnings, res.warnings)
+      const isB1 = entry.collabProtocol === 'b1'
       if (res.ok && 'pending' in res) {
         // 建单仍在后台进行（大仓冷建树数分钟）：先回受理，绝不让工具调用挂到撞客户端超时——
         // 否则领队拿到超时报错后误判失败收场，子单建出来时因领队已不归属而被撤销
         return {
           isError: false,
           payload: {
+            ok: true,
             accepted: true,
             pending: true,
+            ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
+            ...(res.adopted === true ? { adopted: true } : {}),
             worker: res.worker,
             status: res.status,
             isolatedWorktree: res.isolatedWorktree,
             ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
-            nextStep: '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
+            ...(warnings ? { warnings } : {}),
+            nextStep: isB1
+              ? '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，不轮询等待；可继续提交本批其余派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌。'
+              : '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
           }
         }
       }
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           ...(res.deduplicated ? { deduplicated: true } : {}),
+          ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
+          ...(res.adopted === true ? { adopted: true } : {}),
           childTaskId: res.childId,
           worker: res.worker,
           status: res.status,
           isolatedWorktree: res.isolatedWorktree,
           ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
+          ...(warnings ? { warnings } : {}),
           nextStep: res.deduplicated
-            ? '完全相同的派单已在队列中，未重复建单。请继续提交其余新派单或结束当前回复等待回灌。'
-            : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
+            ? (isB1
+              ? '完全相同的派单已在队列中，未重复建单，勿重复派发。可继续提交本批其余新派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌（不轮询）。'
+              : '完全相同的派单已在队列中，未重复建单。请继续提交其余新派单或结束当前回复等待回灌。')
+            : (isB1
+              ? '已异步派单并在后台执行。可继续提交本批其余派单（如有），或做不产生写入的只读工作，完成后结束当前回复，不轮询，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
+              : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。')
         }
       }
     }
@@ -1202,10 +1326,10 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.followupWorker: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('追问子单')
       if (snap.roleKind !== 'leader' || !entry.binding.followupWorker) {
-        return { isError: true, payload: { accepted: false, error: '只有领队任务可追问既有子单。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '只有领队任务可追问既有子单。' } }
       }
       if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
-        return { isError: true, payload: { accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理追问；请直接完成或输出最终总结。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理追问；请直接完成或输出最终总结。' } }
       }
       const childTaskId = typeof args.childTaskId === 'string' ? args.childTaskId.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
@@ -1213,6 +1337,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: '参数缺失：childTaskId 与 prompt 均必须为非空字符串。',
             ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {})
@@ -1240,6 +1365,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: res.error,
             ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {}),
@@ -1252,6 +1378,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: false,
           payload: {
+            ok: true,
             accepted: true,
             pending: true,
             childTaskId: res.childId,
@@ -1265,6 +1392,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           ...(res.deduplicated ? { deduplicated: true } : {}),
           ...(res.reusedSamePath ? { reusedSamePath: true } : {}),
@@ -1511,18 +1639,19 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.consultCaptain: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('专项咨询')
       if (!snap.canConsult || snap.consultPeers.length === 0) {
-        return { isError: true, payload: { accepted: false, error: '当前会话不允许发起跨队长咨询，或团队中没有其他可咨询队长。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前会话不允许发起跨队长咨询，或团队中没有其他可咨询队长。' } }
       }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       if (!to || !prompt) {
-        return { isError: true, payload: { accepted: false, error: 'to 与 prompt 均必须为非空字符串。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'to 与 prompt 均必须为非空字符串。' } }
       }
       const peer = snap.consultPeers.find((p) => p.name.toLowerCase() === to.toLowerCase() || p.backend.toLowerCase() === to.toLowerCase())
       if (!peer) {
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: `"${to}" 不在可咨询队长名单里。`,
             validCaptains: snap.consultPeers.map((p) => ({ name: p.name, backend: p.backend, role: p.role ?? '' }))
@@ -1549,6 +1678,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           ...(duplicate ? { deduplicated: true } : {}),
           to: peer.name,
@@ -1561,18 +1691,19 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.investigate: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('只读调查')
       if (!snap.canInvestigate || snap.subordinates.length === 0) {
-        return { isError: true, payload: { accepted: false, error: '当前回合不允许发起只读调查，或名下无可用队员。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前回合不允许发起只读调查，或名下无可用队员。' } }
       }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       if (!to || !prompt) {
-        return { isError: true, payload: { accepted: false, error: 'to 与 prompt 均必须为非空字符串。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'to 与 prompt 均必须为非空字符串。' } }
       }
       const worker = snap.subordinates.find((s) => s.name.toLowerCase() === to.toLowerCase() || s.backend.toLowerCase() === to.toLowerCase())
       if (!worker) {
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: `"${to}" 不在你的队员名单里。`,
             validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend }))
@@ -1598,6 +1729,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           ...(duplicate ? { deduplicated: true } : {}),
           to: worker.name,
@@ -1609,12 +1741,12 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.handoffPhase: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('阶段接力')
       if (!snap.canHandoff) {
-        return { isError: true, payload: { accepted: false, error: '当前任务不支持阶段接力（子任务、办公室会话或无关联 Issue）。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前任务不支持阶段接力（子任务、办公室会话或无关联 Issue）。' } }
       }
       const start = args.start === 'auto' || args.start === 'parked' ? args.start : null
       const brief = typeof args.brief === 'string' ? args.brief.trim() : ''
       if (!start || !brief) {
-        return { isError: true, payload: { accepted: false, error: 'start（"auto" 或 "parked"）与非空 brief 必填。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'start（"auto" 或 "parked"）与非空 brief 必填。' } }
       }
       const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
       const call: ContinueCall = {
@@ -1625,19 +1757,22 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
       const check = entry.binding.validateHandoff(call)
       if (!check.ok) {
-        return { isError: true, payload: { accepted: false, error: check.error } }
+        return { isError: true, payload: { ok: false, accepted: false, error: check.error } }
       }
       runState.actions.handoff = call
       runState.mcpMutationSeq++
       entry.binding.onHandoff?.(call)
+      const note = start === 'auto'
+        ? '阶段接力已登记（auto）：本回合结束后将自动创建并启动下一阶段新会话，请直接收尾当前回复。'
+        : '阶段接力已登记（parked）：本回合结束后将停放下一阶段等待用户手动启动，请在回复中说明停在当前阶段。'
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           start,
-          note: start === 'auto'
-            ? '阶段接力已登记（auto）：本回合结束后将自动创建并启动下一阶段新会话，请直接收尾当前回复。'
-            : '阶段接力已登记（parked）：本回合结束后将停放下一阶段等待用户手动启动，请在回复中说明停在当前阶段。'
+          note,
+          nextStep: note
         }
       }
     }
@@ -1646,15 +1781,15 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('收官申报')
       // 执行分支二次强校验（tools/list 动态裁剪之外的第二道闸）
       if (snap.canConcludeRelay !== true) {
-        return { isError: true, payload: { accepted: false, error: '只有阶段接力的后继棒可以申报收官（首棒、委派子单与会议会话不适用）；若全部完工请直接正常收尾。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '只有阶段接力的后继棒可以申报收官（首棒、委派子单与会议会话不适用）；若全部完工请直接正常收尾。' } }
       }
       const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
       const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
       if (!isRelayConclusionStatus(status)) {
-        return { isError: true, payload: { accepted: false, error: 'status 必须为 "all_done"、"paused" 或 "blocked"。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'status 必须为 "all_done"、"paused" 或 "blocked"。' } }
       }
       if (!summary) {
-        return { isError: true, payload: { accepted: false, error: 'summary（跨阶段总交付摘要）必须为非空字符串。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'summary（跨阶段总交付摘要）必须为非空字符串。' } }
       }
       const completedPhases = Array.isArray(args.completedPhases)
         ? args.completedPhases.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
@@ -1671,16 +1806,19 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       runState.actions.relayConclusion = conclusion
       runState.mcpMutationSeq++
       entry.binding.onConcludeRelay?.(conclusion)
+      const note = status === 'all_done'
+        ? '收官申报已登记（全部施工完成）。请直接结束本回合回复，不要再调用 agentdeck_handoff_phase（接力优先于收官，同回合接力会使本申报被忽略）。'
+        : status === 'paused'
+          ? '收官申报已登记（暂止待确认）。请在回复里写清你在等什么，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
+          : '收官申报已登记（受阻未完）。请在回复里写清受阻点与已尝试的规避，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           status,
-          note: status === 'all_done'
-            ? '收官申报已登记（全部施工完成）。请直接结束本回合回复，不要再调用 agentdeck_handoff_phase（接力优先于收官，同回合接力会使本申报被忽略）。'
-            : status === 'paused'
-              ? '收官申报已登记（暂止待确认）。请在回复里写清你在等什么，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
-              : '收官申报已登记（受阻未完）。请在回复里写清受阻点与已尝试的规避，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
+          note,
+          nextStep: note
         }
       }
     }
@@ -2003,26 +2141,27 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.conveneCouncil: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('脑内会议')
       if ((snap.roleKind !== 'leader' && snap.roleKind !== 'solo') || !snap.canConveneCouncil || !entry.binding.innerCouncil) {
-        return { isError: true, payload: { accepted: false, error: '当前任务角色未启用脑内会议通道（子任务、办公室会话与参会成员不可再发起会议）。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前任务角色未启用脑内会议通道（子任务、办公室会话与参会成员不可再发起会议）。' } }
       }
       const topic = typeof args.topic === 'string' ? args.topic.trim() : ''
       if (!topic) {
-        return { isError: true, payload: { accepted: false, error: 'topic（会议议题）必须为非空字符串。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: 'topic（会议议题）必须为非空字符串。' } }
       }
       const maxMembers = snap.innerCouncilMaxMembers ?? DEFAULT_INNER_COUNCIL_MAX_MEMBERS
       if (!Array.isArray(args.members) || args.members.length === 0) {
-        return { isError: true, payload: { accepted: false, error: `members（分身列表）必须为非空数组（${INNER_COUNCIL_MIN_MEMBERS}–${maxMembers} 位）。`, maxMembers } }
+        return { isError: true, payload: { ok: false, accepted: false, error: `members（分身列表）必须为非空数组（${INNER_COUNCIL_MIN_MEMBERS}–${maxMembers} 位）。`, maxMembers } }
       }
       const members: InnerCouncilMemberInput[] = []
       for (let i = 0; i < args.members.length; i++) {
         const raw = asRecord(args.members[i])
         if (!raw) {
-          return { isError: true, payload: { accepted: false, error: `members[${i}] 必须是对象。` } }
+          return { isError: true, payload: { ok: false, accepted: false, error: `members[${i}] 必须是对象。` } }
         }
         if ((typeof raw.from === 'string' && raw.from.trim()) || (typeof raw.backend === 'string' && raw.backend.trim())) {
           return {
             isError: true,
             payload: {
+              ok: false,
               accepted: false,
               error: '脑内会议仅支持自己分裂分身（一律继承召集人自身的后端与模型，不支持指定 from 或 backend）。如需借用编外团队成员，请改用 agentdeck_borrow_worker 发起人工借调审批。'
             }
@@ -2031,13 +2170,13 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         const mName = typeof raw.name === 'string' ? raw.name.trim() : ''
         const mPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : ''
         if (!mName || !mPrompt) {
-          return { isError: true, payload: { accepted: false, error: `members[${i}] 的 name 与 prompt 均必须为非空字符串。` } }
+          return { isError: true, payload: { ok: false, accepted: false, error: `members[${i}] 的 name 与 prompt 均必须为非空字符串。` } }
         }
         let mThinking: ThinkingLevel | undefined
         if (raw.thinking !== undefined) {
           const parsed = parseThinkingArg(raw.thinking)
           if (!parsed.thinking) {
-            return { isError: true, payload: { accepted: false, error: `分身「${mName}」的 thinking 无效：${parsed.invalidThinking ?? String(raw.thinking)}` } }
+            return { isError: true, payload: { ok: false, accepted: false, error: `分身「${mName}」的 thinking 无效：${parsed.invalidThinking ?? String(raw.thinking)}` } }
           }
           mThinking = parsed.thinking
         }
@@ -2048,7 +2187,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         })
       }
       if (args.rounds !== undefined && (typeof args.rounds !== 'number' || !Number.isInteger(args.rounds) || args.rounds < 1 || args.rounds > INNER_COUNCIL_MAX_ROUNDS)) {
-        return { isError: true, payload: { accepted: false, error: `rounds 必须为 1 或 ${INNER_COUNCIL_MAX_ROUNDS}。` } }
+        return { isError: true, payload: { ok: false, accepted: false, error: `rounds 必须为 1 或 ${INNER_COUNCIL_MAX_ROUNDS}。` } }
       }
       const req: InnerCouncilRequest = {
         topic,
@@ -2069,6 +2208,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: res.error,
             ...(res.maxMembers !== undefined ? { maxMembers: res.maxMembers } : {})
@@ -2076,13 +2216,14 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         }
       }
       if (!entry.active || entry.binding.runId !== boundRunId || stateOf(entry) !== boundState || boundState.phase !== 'active') {
-        return { isError: true, payload: { accepted: false, error: '当前运行已切换或已结束，脑内会议登记已丢弃' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前运行已切换或已结束，脑内会议登记已丢弃' } }
       }
       boundState.actions.councils.push(res.council.id)
       boundState.mcpMutationSeq++
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           councilId: res.council.id,
           topic: res.council.topic,
@@ -2102,7 +2243,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.borrowWorker: {
       if (runState.awaitingUserQuestion) return awaitingUserQuestionError('编外借调')
       if ((snap.roleKind !== 'leader' && snap.roleKind !== 'solo') || snap.canBorrow !== true) {
-        return { isError: true, payload: { accepted: false, error: '当前任务未启用编外借调通道（子任务、办公室会话、会议/咨询会话或设置禁用时不可借调）。' } }
+        return { isError: true, payload: { ok: false, accepted: false, error: '当前任务未启用编外借调通道（子任务、办公室会话、会议/咨询会话或设置禁用时不可借调）。' } }
       }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
@@ -2110,6 +2251,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: '参数缺失：to 与 prompt 均必须为非空字符串。',
             availableAgents: snap.borrowableAgents ?? []
@@ -2119,7 +2261,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       let mode: BorrowMode = 'readonly'
       if (args.mode !== undefined) {
         if (!isBorrowMode(args.mode)) {
-          return { isError: true, payload: { accepted: false, error: `mode 无效：仅支持 ${BORROW_MODES.join(' / ')}。` } }
+          return { isError: true, payload: { ok: false, accepted: false, error: `mode 无效：仅支持 ${BORROW_MODES.join(' / ')}。` } }
         }
         mode = args.mode
       }
@@ -2159,6 +2301,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           return {
             isError: false,
             payload: {
+              ok: true,
               accepted: true,
               ...(duplicate ? { deduplicated: true } : {}),
               to: tempSub.name,
@@ -2177,6 +2320,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           return {
             isError: true,
             payload: {
+              ok: false,
               accepted: false,
               error: `「${tempSub.name}」被配置为只读共享协作，不允许升级为 edit（改代码）模式；请使用 mode: "readonly" 或直接调用 agentdeck_investigate / agentdeck_dispatch_worker。`
             }
@@ -2185,7 +2329,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
 
       if (snap.borrowBudget && snap.borrowBudget.remaining <= 0) {
-        return { isError: true, payload: { accepted: false, error: `本任务编外借调次数已达上限（${snap.borrowBudget.limit} 次），无法继续申请借调。` } }
+        return { isError: true, payload: { ok: false, accepted: false, error: `本任务编外借调次数已达上限（${snap.borrowBudget.limit} 次），无法继续申请借调。` } }
       }
       const target = borrowPool.find((a) => a.name.toLowerCase() === to.toLowerCase())
       if (!target) {
@@ -2193,6 +2337,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: isOwnSub
               ? `「${to}」已经是你的直属队员，无需借调，请直接调用 agentdeck_dispatch_worker 或 agentdeck_investigate。`
@@ -2205,6 +2350,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         return {
           isError: true,
           payload: {
+            ok: false,
             accepted: false,
             error: `「${target.name}」被配置为只读共享协作，不允许以 edit（改代码）模式借调；请改为 mode: "readonly"。`
           }
@@ -2231,6 +2377,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       return {
         isError: false,
         payload: {
+          ok: true,
           accepted: true,
           ...(duplicate ? { deduplicated: true } : {}),
           to: target.name,
@@ -2303,6 +2450,18 @@ export class McpDelegationServer {
     const initialCanConsultTool = Boolean(initialSnap.canConsult) && initialConsultPeers.length > 0
     const initialDynamicConsult = initialSnap.canBorrow === true
     const initialHasConsultFeedback = (initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && initialCanConsultTool
+    const collabProtocol: CollabProtocol = initialSnap.collabProtocol === 'b1' ? 'b1' : 'legacy'
+    const initialDynamicRoster = (!!binding.teamEvolution || initialSnap.canBorrow === true) && initialSnap.roleKind === 'leader'
+    const initialHasInvestigation = (initialSnap.hasInvestigateTool ?? initialSnap.canInvestigate) && initialSubordinates.length > 0
+    const initialCanBorrowTool = (initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && initialSnap.canBorrow === true
+    const initialHasFeedbackCapability =
+      (initialSnap.roleKind === 'leader' && initialSubordinates.length > 0)
+      || initialHasConsultFeedback
+      || ((initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && (
+        (initialSnap.canConveneCouncil === true && !!binding.innerCouncil)
+        || initialSnap.canBorrow === true
+      ))
+      || initialHasInvestigation
     const entry: ActiveRunEntry = {
       taskId: binding.taskId,
       token,
@@ -2314,6 +2473,10 @@ export class McpDelegationServer {
       initialCanConsultTool,
       initialDynamicConsult,
       initialHasConsultFeedback,
+      collabProtocol,
+      initialDynamicRoster,
+      initialHasFeedbackCapability,
+      initialCanBorrowTool,
       active: true,
       fallbackState: createRunFeedbackState(binding.taskId, binding.runId)
     }
@@ -2629,7 +2792,14 @@ export class McpDelegationServer {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) }],
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  ...(ASYNC_COLLAB_TOOL_NAMES.has(name) ? { accepted: false } : {}),
+                  error: err instanceof Error ? err.message : String(err)
+                })
+              }],
               isError: true
             }
           }

@@ -260,9 +260,9 @@ try {
           members: [{ name: '切端', prompt: '测试', backend: 'codex' }]
         }, 22)
         check(
-          badFrom.isError && String(badFrom.payload?.error ?? '').includes('agentdeck_borrow_worker')
-          && badBackend.isError && String(badBackend.payload?.error ?? '').includes('agentdeck_borrow_worker'),
-          '脑内会议显式拒绝 from 与 backend 参数并引导使用 agentdeck_borrow_worker'
+          badFrom.isError && badFrom.payload?.ok === false && badFrom.payload?.accepted === false && String(badFrom.payload?.error ?? '').includes('agentdeck_borrow_worker')
+          && badBackend.isError && badBackend.payload?.ok === false && badBackend.payload?.accepted === false && String(badBackend.payload?.error ?? '').includes('agentdeck_borrow_worker'),
+          '脑内会议显式拒绝 from 与 backend 参数并引导使用 agentdeck_borrow_worker（统一回执 ok:false + accepted:false）'
         )
 
         const conveneRes = await mcpCall(mcpEndpoint, 'agentdeck_convene_council', {
@@ -274,7 +274,7 @@ try {
             { name: '测试与性能审计', prompt: '你是测试审计，必须找出边界漏洞与多余 IO。', thinking: 'high' }
           ]
         }, 3)
-        check(!conveneRes.isError && conveneRes.payload?.accepted === true && conveneRes.payload.plannedRounds === 2, '领队成功召集 2 轮自身分身脑内会议')
+        check(!conveneRes.isError && conveneRes.payload?.ok === true && conveneRes.payload?.accepted === true && typeof conveneRes.payload?.nextStep === 'string' && conveneRes.payload.plannedRounds === 2, '领队成功召集 2 轮自身分身脑内会议（统一回执 ok+accepted+nextStep）')
 
         queueMicrotask(() => {
           events.onEvent({ ts: Date.now(), kind: 'final', text: '已召集架构红队与测试与性能审计召开脑内会议。' }, turn)
@@ -298,7 +298,7 @@ try {
                 prompt: '按脑内会议一致结论落地乐观锁与测试。',
                 reason: '会议收敛后执行'
               }, 200)
-              check(!dispatch.isError && dispatch.payload?.accepted === true, '收到脑内会议纪要后顺利调用 agentdeck_dispatch_worker 派单')
+              check(!dispatch.isError && dispatch.payload?.ok === true && dispatch.payload?.accepted === true && typeof dispatch.payload?.nextStep === 'string', '收到脑内会议纪要后顺利调用 agentdeck_dispatch_worker 派单（统一回执 ok+accepted+nextStep）')
               queueMicrotask(() => {
                 events.onEvent({ ts: Date.now(), kind: 'final', text: '已根据脑内会议纪要派发 Coder 落地。' }, activeTurn)
                 events.onTurnEnd({ ok: true, response: '已根据脑内会议纪要派发 Coder 落地。' }, activeTurn)

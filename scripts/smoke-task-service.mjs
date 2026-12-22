@@ -157,12 +157,13 @@ try {
     const reloaded = new TaskStore(data).get(handoff.id)
     check(reloaded?.goalId === goal.id && reloaded.phaseIndex === 1 && reloaded.continuesFrom === phase0.id, 'tasks.json reload preserves handoff metadata')
 
-    // P-1 防伪与创建期身份解析：外部伪造字段无效；子单/停放接力/Goal 兜底按可信来源冻结；办公室与会议不盖戳
+    // P-1/P-2 防伪与创建期身份解析：外部伪造字段无效；子单/停放接力/Goal 兜底按可信来源冻结；办公室与会议不盖戳
     const forged = service.create({
       title: 'forged', prompt: 'forged', workdir: '',
-      dispatchId: 'dsp_fake', requestSpanId: 'rsp_fake', segmentId: 'seg_fake', dispatchLedger: { v: 1, spans: [], records: [] }
+      dispatchId: 'dsp_fake', requestSpanId: 'rsp_fake', segmentId: 'seg_fake', dispatchLedger: { v: 1, spans: [], records: [] },
+      delegateOwnerRunId: 'run_fake_owner'
     })
-    check(!forged.dispatchId && !forged.requestSpanId && !forged.segmentId && !forged.dispatchLedger, 'ordinary create ignores forged P-1 identity fields')
+    check(!forged.dispatchId && !forged.requestSpanId && !forged.segmentId && !forged.dispatchLedger && !forged.delegateOwnerRunId, 'ordinary create ignores forged P-1/P-2 identity fields (including delegateOwnerRunId)')
     const p1Leader = service.create({ title: 'p1 leader', prompt: 'work', workdir: '' })
     store.update(p1Leader.id, { requestSpanId: 'rsp_ts_1', segmentId: `seg_${p1Leader.id}` })
     const p1DevChild = service.createChildTask({

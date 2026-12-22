@@ -3453,18 +3453,19 @@ try {
               await waitUntil(`m4 diff ${mode} done`, () => store.get(task.id)?.status === 'done', 4000)
               const rpcs = readRpcs()
               const trace = hostManager.drainTrace()
-              // 全字段比对正式事件流（仅剥离非确定性 ts / eventId / runId / turnId / monitorId / elapsedMs）
-              const stripVolatile = (obj) => {
+              // 全字段比对正式事件流（仅剥离非确定性 ts / eventId / runId / turnId / monitorId / elapsedMs 及 P-1 随机 data.requestSpan.id）
+              const stripVolatile = (obj, parentKey = '') => {
                 if (!obj || typeof obj !== 'object') return obj
-                if (Array.isArray(obj)) return obj.map(stripVolatile)
+                if (Array.isArray(obj)) return obj.map((item) => stripVolatile(item, ''))
                 const out = {}
                 for (const [k, v] of Object.entries(obj)) {
                   if (['ts', 'eventId', 'runId', 'turnId', 'monitorId', 'elapsedMs', 'since', 'lastActivityAt', 'startedAt'].includes(k)) continue
-                  out[k] = stripVolatile(v)
+                  if (parentKey === 'requestSpan' && k === 'id') continue
+                  out[k] = stripVolatile(v, k)
                 }
                 return out
               }
-              const normalizedEvents = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER).map(stripVolatile)
+              const normalizedEvents = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER).map((ev) => stripVolatile(ev))
               return {
                 status: store.get(task.id)?.status,
                 result: store.get(task.id)?.result,
@@ -11572,8 +11573,8 @@ try {
           file: 'runner.ts',
           plugins: [makeMultiFileMutator('m6-rt-shutdown-accepts-followup', 'runner.ts', [
             [
-              "  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {\n    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }",
-              "  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {"
+              "  private async followUpInternal(\n    taskId: string,\n    content: string,\n    opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },\n    internalOpts?: { supersededPreviousRun?: boolean }\n  ): Promise<{ ok: boolean; error?: string; finalText?: string }> {\n    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }",
+              "  private async followUpInternal(\n    taskId: string,\n    content: string,\n    opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },\n    internalOpts?: { supersededPreviousRun?: boolean }\n  ): Promise<{ ok: boolean; error?: string; finalText?: string }> {"
             ],
             [
               '    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {\n      if (this.shuttingDown) return null',
@@ -15866,8 +15867,8 @@ try {
             file: 'git.ts',
             extraPlugins: [makeM7CpShimPlugin()],
             extraExternal: ['child_process', 'node:child_process'],
-            find: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                    if (controller.aborted) return abortPath1('重置后状态核验', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                  }\n                }\n                if (controller.aborted) return abortPath1('状态自洽核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {\n                  if (controller.aborted) return abortPath1('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })",
-            replacement: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                  }\n                }\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {",
+            find: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                    if (controller.aborted) return abortPath1('重置后状态核验', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                  }\n                }\n                if (controller.aborted) return abortPath1('状态自洽核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {\n                  if (controller.aborted) return abortPath1('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                  const finalGenProblem = await verifyWorktreeGeneration(root, resolvedPreferred, generationId, branch)\n                  if (finalGenProblem) {\n                    await retainUnverifiablePoolEntry(root, resolvedPreferred, poolMetadata, `重开池交接前代际校验失败（${finalGenProblem}），脱池保留目录禁止强删`, ownerTaskId)\n                    preferredBuildOutcome = 'failed'\n                    preferredBuildDetail = finalGenProblem\n                    return { ok: false, reason: `重开子单工作树失败：${finalGenProblem}` }\n                  }\n                  if (controller.aborted) return abortPath1('交接前代际核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })",
+            replacement: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                  }\n                }\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {\n                  const finalGenProblem = await verifyWorktreeGeneration(root, resolvedPreferred, generationId, branch)\n                  if (finalGenProblem) {\n                    await retainUnverifiablePoolEntry(root, resolvedPreferred, poolMetadata, `重开池交接前代际校验失败（${finalGenProblem}），脱池保留目录禁止强删`, ownerTaskId)\n                    preferredBuildOutcome = 'failed'\n                    preferredBuildDetail = finalGenProblem\n                    return { ok: false, reason: `重开子单工作树失败：${finalGenProblem}` }\n                  }",
             expect: 'M7-R2-ReopenPath1SecondStatusRevocation 违例',
             suite: 'm7-r2-kill-error-barrier-and-post-async-revocation',
             run: (mod) => runM7RedTeamKillErrorAndRevocationSuite(mod, m7MonitorMod, '11c')
@@ -15935,8 +15936,8 @@ try {
             file: 'git.ts',
             extraPlugins: [makeM7CpShimPlugin()],
             extraExternal: ['child_process', 'node:child_process'],
-            find: "    const res = await runGit(workdir, ['update-ref', '-d', ref, expectedSha], 15000, undefined, true)",
-            replacement: "    const res = await runGitWithLockRetry(workdir, ['update-ref', '-d', ref, expectedSha], 15000, undefined, true)",
+            find: "    const res = await runGit(workdir, ['update-ref', '--no-deref', '-d', ref, expectedSha], 15000, undefined, true)",
+            replacement: "    const res = await runGitWithLockRetry(workdir, ['update-ref', '--no-deref', '-d', ref, expectedSha], 15000, undefined, true)",
             expect: 'M7-R3-CondDeleteReverifiesCheckoutEveryAttempt 违例',
             suite: 'm7-r3-final-closure-i16-and-contracts',
             run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13c')

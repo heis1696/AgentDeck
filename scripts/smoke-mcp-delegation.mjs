@@ -29,12 +29,13 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, mcpMod, promptsMod, dispatchIdentityMod, { createClaudeBackend }, { createCodexBackend }, { createZcodeBackend }, { createAgyBackend }] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, mcpMod, promptsMod, dispatchIdentityMod, collabProtocolMod, { createClaudeBackend }, { createCodexBackend }, { createZcodeBackend }, { createAgyBackend }] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/mcp-delegation-server.ts', 'mcp-server.cjs'),
   bundle('src/main/prompts/index.ts', 'prompts.cjs'),
   bundle('src/shared/dispatch-identity.ts', 'dispatch-identity.cjs'),
+  bundle('src/main/collab-protocol.ts', 'collab-protocol.cjs'),
   bundle('src/main/backends/claude.ts', 'claude.cjs'),
   bundle('src/main/backends/codex.ts', 'codex.cjs'),
   bundle('src/main/backends/zcode.ts', 'zcode.cjs'),
@@ -893,25 +894,36 @@ console.log('3. 端到端 MCP 委派闭环：')
     const P1_DISPATCH_WORKER_SCHEMA_DELTA_BYTES = 157
     const P1_LEADER_SCHEMA_DELTA_BYTES = P1_RECORD_ROUND_SCHEMA_DELTA_BYTES + P1_DISPATCH_WORKER_SCHEMA_DELTA_BYTES // 398B
 
-    // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；余量控制在实测值 105% 以内）
+    // P-2 单 2C 批准的精确增量（UTF-8 字节）：
+    // - agentdeck_dispatch_worker 新增 writeScope / leaderWriteScope 可选属性（静态，不随 B1 开关变化）：+344B
+    // - agentdeck_dispatch_worker 顶层描述 B1 开态增量（须 <= 63B）：+42B
+    // 合计对含 dispatch_worker 的 5 类 leader 画像：
+    //   B1 开（默认态）：toolsJsonBytes +386B，inputSchemasJsonBytes +344B，topLevelDescriptionBytes +42B
+    //   B1 关（回退态）：toolsJsonBytes +344B，inputSchemasJsonBytes +344B，topLevelDescriptionBytes +0B
+    // 其余 5 类非 leader 画像（worker / solo / office / consult / council）两态均为 +0B
+    const P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES = 344
+    const P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES = 42
+    const P2_LEADER_B1_TOTAL_DELTA_BYTES = P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES // 386B
+
+    // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
       borrowDescMaxBytes: 510,
       councilDescMaxBytes: 388
     }
-    // P-1 单 1C 上调记录（仅上调受 record_round +241B 与 dispatch_worker +157B 影响的 5 类 leader 画像，
-    // toolsCount 与 maxTopLevelDescriptionBytes 均不动，余量全部 <= 5%）：
-    // - leader-basic：实测 +398B（tools 5214->5612, schemas 3256->3654），预算 5450->5850 / 3410->3810
-    // - leader-full：实测 +398B（tools 21808->22206, schemas 14718->15116），预算 22050->22450 / 15450->15850
-    // - leader-roster-1：实测 +398B（tools 5944->6342, schemas 3729->4127），预算 6200->6600 / 3910->4310
-    // - leader-roster-5：实测 +398B（tools 6259->6657, schemas 3817->4215），预算 6550->6950 / 4000->4400
-    // - leader-roster-20：实测 +398B（tools 7485->7883, schemas 4147->4545），预算 7850->8250 / 4350->4750
+    // P-2 单 2C 上调记录（仅上调受 writeScope/leaderWriteScope +344B 与 B1 描述 +42B 影响的 5 类 leader 画像，
+    // toolsCount 不动，按 B1 开默认态实测值设定且余量全部 <= 5%；B1 关态实测值更小、全部在预算内）：
+    // - leader-basic：实测 5612->5998 / 3654->3998 / 1560->1602，预算 5850->6250 / 3810->4160 / 1630->1675
+    // - leader-full：实测 22206->22592 / 15116->15460 / 5410->5452，预算 22450->22850 / 15850->16200 / 5650->5695
+    // - leader-roster-1：实测 6342->6728 / 4127->4471 / 1752->1794，预算 6600->7000 / 4310->4660 / 1835->1880
+    // - leader-roster-5：实测 6657->7043 / 4215->4559 / 1979->2021，预算 6950->7350 / 4400->4750 / 2075->2120
+    // - leader-roster-20：实测 7883->8269 / 4545->4889 / 2875->2917，预算 8250->8650 / 4750->5100 / 3015->3060
     // - worker / solo / office / consult / council：实测 +0B，预算不动
     const PROFILE_BUDGETS = {
-      'leader-basic': { toolsCount: 6, maxToolsJsonBytes: 5850, maxInputSchemasJsonBytes: 3810, maxTopLevelDescriptionBytes: 1630 },
-      'leader-full': { toolsCount: 25, maxToolsJsonBytes: 22450, maxInputSchemasJsonBytes: 15850, maxTopLevelDescriptionBytes: 5650 },
-      'leader-roster-1': { toolsCount: 7, maxToolsJsonBytes: 6600, maxInputSchemasJsonBytes: 4310, maxTopLevelDescriptionBytes: 1835 },
-      'leader-roster-5': { toolsCount: 7, maxToolsJsonBytes: 6950, maxInputSchemasJsonBytes: 4400, maxTopLevelDescriptionBytes: 2075 },
-      'leader-roster-20': { toolsCount: 7, maxToolsJsonBytes: 8250, maxInputSchemasJsonBytes: 4750, maxTopLevelDescriptionBytes: 3015 },
+      'leader-basic': { toolsCount: 6, maxToolsJsonBytes: 6250, maxInputSchemasJsonBytes: 4160, maxTopLevelDescriptionBytes: 1675 },
+      'leader-full': { toolsCount: 25, maxToolsJsonBytes: 22850, maxInputSchemasJsonBytes: 16200, maxTopLevelDescriptionBytes: 5695 },
+      'leader-roster-1': { toolsCount: 7, maxToolsJsonBytes: 7000, maxInputSchemasJsonBytes: 4660, maxTopLevelDescriptionBytes: 1880 },
+      'leader-roster-5': { toolsCount: 7, maxToolsJsonBytes: 7350, maxInputSchemasJsonBytes: 4750, maxTopLevelDescriptionBytes: 2120 },
+      'leader-roster-20': { toolsCount: 7, maxToolsJsonBytes: 8650, maxInputSchemasJsonBytes: 5100, maxTopLevelDescriptionBytes: 3060 },
       worker: { toolsCount: 4, maxToolsJsonBytes: 1980, maxInputSchemasJsonBytes: 1070, maxTopLevelDescriptionBytes: 630 },
       solo: { toolsCount: 14, maxToolsJsonBytes: 12250, maxInputSchemasJsonBytes: 8430, maxTopLevelDescriptionBytes: 3190 },
       office: { toolsCount: 7, maxToolsJsonBytes: 5000, maxInputSchemasJsonBytes: 3050, maxTopLevelDescriptionBytes: 1470 },
@@ -919,9 +931,9 @@ console.log('3. 端到端 MCP 委派闭环：')
       council: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 }
     }
 
-    const profileSpecs = [
-      ['leader-basic', makeProfileBinding('p_leader_basic', { roleKind: 'leader', subordinates: makeWorkers(3) })],
-      ['leader-full', makeProfileBinding('p_leader_full', {
+    const buildProfileSpecs = (collabProtocol, suffix) => [
+      ['leader-basic', makeProfileBinding(`p_leader_basic_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(3), collabProtocol })],
+      ['leader-full', makeProfileBinding(`p_leader_full_${suffix}`, {
         roleKind: 'leader',
         subordinates: makeWorkers(3),
         consultPeers: [
@@ -936,13 +948,14 @@ console.log('3. 端到端 MCP 委派闭环：')
         canConcludeRelay: true,
         familyNotePermission: 'manage',
         canBorrow: true,
-        canConveneCouncil: true
+        canConveneCouncil: true,
+        collabProtocol
       }, stubPorts)],
-      ['leader-roster-1', makeProfileBinding('p_roster_1', { roleKind: 'leader', subordinates: makeWorkers(1), canInvestigate: true, hasInvestigateTool: true })],
-      ['leader-roster-5', makeProfileBinding('p_roster_5', { roleKind: 'leader', subordinates: makeWorkers(5), canInvestigate: true, hasInvestigateTool: true })],
-      ['leader-roster-20', makeProfileBinding('p_roster_20', { roleKind: 'leader', subordinates: makeWorkers(20), canInvestigate: true, hasInvestigateTool: true })],
-      ['worker', makeProfileBinding('p_worker', { roleKind: 'worker', canReadParentTask: true }, { readParentTask: stubPorts.readParentTask, workspaceMemory: stubPorts.workspaceMemory })],
-      ['solo', makeProfileBinding('p_solo', {
+      ['leader-roster-1', makeProfileBinding(`p_roster_1_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(1), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
+      ['leader-roster-5', makeProfileBinding(`p_roster_5_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(5), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
+      ['leader-roster-20', makeProfileBinding(`p_roster_20_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(20), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
+      ['worker', makeProfileBinding(`p_worker_${suffix}`, { roleKind: 'worker', canReadParentTask: true, collabProtocol }, { readParentTask: stubPorts.readParentTask, workspaceMemory: stubPorts.workspaceMemory })],
+      ['solo', makeProfileBinding(`p_solo_${suffix}`, {
         roleKind: 'solo',
         consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
         canConsult: true,
@@ -950,24 +963,25 @@ console.log('3. 端到端 MCP 委派闭环：')
         canHandoff: true,
         familyNotePermission: 'manage',
         canBorrow: true,
-        canConveneCouncil: true
+        canConveneCouncil: true,
+        collabProtocol
       }, stubPorts)],
-      ['office', makeProfileBinding('p_office', { roleKind: 'office', subordinates: makeWorkers(2), hasInvestigateTool: true, canInvestigate: false }, { workspaceMemory: stubPorts.workspaceMemory })],
-      ['consult', makeProfileBinding('p_consult', { roleKind: 'consult', readOnlyWorkspace: true, workspaceKind: 'shared-readonly' }, { workspaceMemory: stubPorts.workspaceMemory })],
-      ['council', makeProfileBinding('p_council', { roleKind: 'council', readOnlyWorkspace: true, workspaceKind: 'shared-readonly' }, { workspaceMemory: stubPorts.workspaceMemory })]
+      ['office', makeProfileBinding(`p_office_${suffix}`, { roleKind: 'office', subordinates: makeWorkers(2), hasInvestigateTool: true, canInvestigate: false, collabProtocol }, { workspaceMemory: stubPorts.workspaceMemory })],
+      ['consult', makeProfileBinding(`p_consult_${suffix}`, { roleKind: 'consult', readOnlyWorkspace: true, workspaceKind: 'shared-readonly', collabProtocol }, { workspaceMemory: stubPorts.workspaceMemory })],
+      ['council', makeProfileBinding(`p_council_${suffix}`, { roleKind: 'council', readOnlyWorkspace: true, workspaceKind: 'shared-readonly', collabProtocol }, { workspaceMemory: stubPorts.workspaceMemory })]
     ]
 
     const srv7 = new mcpMod.McpDelegationServer()
     const measuredByProfile = new Map()
     const toolsByProfile = new Map()
-    for (const [profileName, binding] of profileSpecs) {
+    for (const [profileName, binding] of buildProfileSpecs('b1', 'b1')) {
       const ep = await srv7.registerRun(binding)
       const tools = await fetchTools(ep, 701)
       const m = measureTools(tools)
       const cap = PROFILE_BUDGETS[profileName]
       measuredByProfile.set(profileName, m)
       toolsByProfile.set(profileName, tools)
-      console.log(`  [metric] ${profileName.padEnd(16)} toolsCount=${m.toolsCount} toolsJsonBytes=${m.toolsJsonBytes} inputSchemasJsonBytes=${m.inputSchemasJsonBytes} topLevelDescriptionBytes=${m.topLevelDescriptionBytes} (budget=${cap.maxToolsJsonBytes}/${cap.maxInputSchemasJsonBytes}/${cap.maxTopLevelDescriptionBytes})`)
+      console.log(`  [metric][b1]     ${profileName.padEnd(16)} toolsCount=${m.toolsCount} toolsJsonBytes=${m.toolsJsonBytes} inputSchemasJsonBytes=${m.inputSchemasJsonBytes} topLevelDescriptionBytes=${m.topLevelDescriptionBytes} (budget=${cap.maxToolsJsonBytes}/${cap.maxInputSchemasJsonBytes}/${cap.maxTopLevelDescriptionBytes})`)
       check(
         m.toolsCount === cap.toolsCount
         && m.toolsJsonBytes <= cap.maxToolsJsonBytes
@@ -977,9 +991,42 @@ console.log('3. 端到端 MCP 委派闭环：')
         && cap.maxInputSchemasJsonBytes <= Math.floor(m.inputSchemasJsonBytes * 1.05)
         && cap.maxTopLevelDescriptionBytes <= Math.floor(m.topLevelDescriptionBytes * 1.05)
         && m.toolsJsonBytes > m.inputSchemasJsonBytes + m.topLevelDescriptionBytes,
-        `7：画像 ${profileName} 工具数与三类字节指标在硬预算内且余量不超过 5%`
+        `7：画像 ${profileName}（B1 开默认态）工具数与三类字节指标在硬预算内且余量不超过 5%`
       )
     }
+
+    // B1 关态（legacy）另测一遍：十类画像全在预算内，五类领队描述差值精确为 P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES，schema 两态逐字节一致
+    const measuredLegacyByProfile = new Map()
+    const toolsLegacyByProfile = new Map()
+    const leaderProfileSet = new Set(['leader-basic', 'leader-full', 'leader-roster-1', 'leader-roster-5', 'leader-roster-20'])
+    for (const [profileName, binding] of buildProfileSpecs('legacy', 'legacy')) {
+      const ep = await srv7.registerRun(binding)
+      const tools = await fetchTools(ep, 702)
+      const m = measureTools(tools)
+      const cap = PROFILE_BUDGETS[profileName]
+      const b1m = measuredByProfile.get(profileName)
+      measuredLegacyByProfile.set(profileName, m)
+      toolsLegacyByProfile.set(profileName, tools)
+      console.log(`  [metric][legacy] ${profileName.padEnd(16)} toolsCount=${m.toolsCount} toolsJsonBytes=${m.toolsJsonBytes} inputSchemasJsonBytes=${m.inputSchemasJsonBytes} topLevelDescriptionBytes=${m.topLevelDescriptionBytes}`)
+      const expectedDescDelta = leaderProfileSet.has(profileName) ? P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES : 0
+      check(
+        m.toolsCount === cap.toolsCount
+        && m.toolsJsonBytes <= cap.maxToolsJsonBytes
+        && m.inputSchemasJsonBytes <= cap.maxInputSchemasJsonBytes
+        && m.topLevelDescriptionBytes <= cap.maxTopLevelDescriptionBytes
+        && (b1m.toolsJsonBytes - m.toolsJsonBytes) === expectedDescDelta
+        && (b1m.topLevelDescriptionBytes - m.topLevelDescriptionBytes) === expectedDescDelta
+        && b1m.inputSchemasJsonBytes === m.inputSchemasJsonBytes,
+        `7：画像 ${profileName}（B1 关态）在预算内，且与 B1 开态差值精确匹配（descDelta=${expectedDescDelta}B, schemaDelta=0B）`
+      )
+    }
+    const dispatchB1DescBytes = utf8Bytes(toolsByProfile.get('leader-full').find((t) => t.name === 'agentdeck_dispatch_worker')?.description ?? '')
+    const dispatchLegacyDescBytes = utf8Bytes(toolsLegacyByProfile.get('leader-full').find((t) => t.name === 'agentdeck_dispatch_worker')?.description ?? '')
+    check(
+      (dispatchB1DescBytes - dispatchLegacyDescBytes) === P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES
+      && P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES <= 63,
+      `7：dispatch_worker B1 描述增量精确为 +${dispatchB1DescBytes - dispatchLegacyDescBytes}B（满足 <= 63B 约束）`
+    )
 
     const r1 = measuredByProfile.get('leader-roster-1')
     const r5 = measuredByProfile.get('leader-roster-5')
@@ -1015,8 +1062,9 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
     check(
       leaderFullM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
-      `7：leader-full 全能力画像描述及扣除 P-1 schema 精确增量(${P1_LEADER_SCHEMA_DELTA_BYTES}B)后的总 JSON 体积均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B - ${P1_LEADER_SCHEMA_DELTA_BYTES}B = ${leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
+      && (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      `7：leader-full 全能力画像描述及扣除 P-1(${P1_LEADER_SCHEMA_DELTA_BYTES}B) 与 P-2(${P2_LEADER_B1_TOTAL_DELTA_BYTES}B) 获批增量后的总 JSON 体积均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B - ${P1_LEADER_SCHEMA_DELTA_BYTES}B - ${P2_LEADER_B1_TOTAL_DELTA_BYTES}B = ${leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
     )
     check(
       soloM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
@@ -1065,11 +1113,13 @@ console.log('3. 端到端 MCP 委派闭环：')
       && sha256Hex(councilSchemaJson) === PRE_COMPRESSION_BASELINE.councilSchemaSha256,
       '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
     )
-    // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B（record_round +241B + dispatch_worker +157B）= 15116B
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES
+    // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES
+    const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
-      leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 25 个工具的 inputSchema 总字节数精确等于压缩前基线(${PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes}B) + P-1 schema 增量(${P1_LEADER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
+      && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
+      `9：leader-full 全部 25 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {
@@ -1145,149 +1195,155 @@ console.log('3. 端到端 MCP 委派闭环：')
       '9：编制能力暴露条件不变（仅 leader 且挂载 teamEvolution 时暴露 5 个编制工具）'
     )
 
-    // ================= 10. tools/list 会话内全维度逐字节稳定性断言（验收 21） =================
-    console.log('10. tools/list 全维度逐字节稳定性断言：')
-    const mutableSubs = makeWorkers(3)
-    const mutableState = {
-      remainingRounds: 6,
-      spawnsSuspended: false,
-      borrowRemaining: 3,
-      councilRemaining: 3,
-      followableChildren: []
-    }
-    const makeStableBinding = (runId) => ({
-      taskId: 't_stability_matrix',
-      runId,
-      isActive: () => true,
-      getInstructions: () => '',
-      getContextSnapshot: () => ({
-        taskId: 't_stability_matrix',
-        title: 'stability-matrix',
+    // ================= 10. tools/list 会话内全维度逐字节稳定性断言（验收 21 / 34：B1 开与关两态全测） =================
+    console.log('10. tools/list 全维度逐字节稳定性断言（B1 开与关两态）：')
+    for (const proto of ['b1', 'legacy']) {
+      const tag = `10[${proto}]`
+      const stableTaskId = `t_stability_matrix_${proto}`
+      const mutableSubs = makeWorkers(3)
+      const mutableState = {
+        remainingRounds: 6,
+        spawnsSuspended: false,
+        borrowRemaining: 3,
+        councilRemaining: 3,
+        followableChildren: []
+      }
+      const makeStableBinding = (runId) => ({
+        taskId: stableTaskId,
+        runId,
+        isActive: () => true,
+        getInstructions: () => '',
+        getContextSnapshot: () => ({
+          taskId: stableTaskId,
+          title: `stability-matrix-${proto}`,
+          roleKind: 'leader',
+          workspaceKind: 'main-workspace',
+          workdir: '/repo',
+          subordinates: mutableSubs,
+          consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
+          remainingRounds: mutableState.remainingRounds,
+          currentDepth: 0,
+          maxDepth: 3,
+          spawnsSuspended: mutableState.spawnsSuspended,
+          canConsult: true,
+          canInvestigate: true,
+          hasInvestigateTool: true,
+          canAskUser: true,
+          canHandoff: true,
+          canConcludeRelay: true,
+          familyNotePermission: 'manage',
+          canBorrow: true,
+          borrowBudget: { used: 3 - mutableState.borrowRemaining, limit: 3, remaining: mutableState.borrowRemaining },
+          borrowableAgents: [{ name: '编外专家', backend: 'codex', role: '架构师', sharedWorkspace: false }],
+          canConveneCouncil: true,
+          innerCouncilBudget: { used: 3 - mutableState.councilRemaining, limit: 3, remaining: mutableState.councilRemaining },
+          followableChildren: mutableState.followableChildren,
+          collabProtocol: proto
+        }),
+        dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+        submitReview: async () => ({ ok: true }),
+        recordRound: () => {},
+        validateHandoff: () => ({ ok: false, error: 'noop' }),
+        ...stubPorts
+      })
+      const stableEp = await srv7.registerRun(makeStableBinding(`run_s1_${proto}`))
+      const baselineJson = JSON.stringify(await fetchTools(stableEp, 1001))
+
+      // 维度 1：同会话重复 tools/list
+      const repeat1 = JSON.stringify(await fetchTools(stableEp, 1002))
+      const repeat2 = JSON.stringify(await fetchTools(stableEp, 1003))
+      check(repeat1 === baselineJson && repeat2 === baselineJson, `${tag}：同会话连续重复调用 tools/list 逐字节一致`)
+
+      // 维度 2：审核窗口变化（activeReports 增、替、清）
+      srv7.setActiveReports(stableTaskId, `run_s1_${proto}`, [
+        { seq: 1, childId: 'c_s1', worker: '队员01', title: '子单1', status: 'done', fullText: '报告1', reviewable: true, canFollowUp: true }
+      ])
+      const ctxAfterRep1 = await mcpCall(stableEp, 'agentdeck_context', {}, 1004)
+      const afterRep1Json = JSON.stringify(await fetchTools(stableEp, 1005))
+      srv7.setActiveReports(stableTaskId, `run_s1_${proto}`, [
+        { seq: 2, childId: 'c_s2', worker: '队员02', title: '子单2', status: 'done', fullText: '报告2', reviewable: true, canFollowUp: true },
+        { seq: 3, childId: 'c_s3', worker: '队员03', title: '子单3', status: 'failed', fullText: '失败3', reviewable: false, canFollowUp: false }
+      ])
+      const ctxAfterRep2 = await mcpCall(stableEp, 'agentdeck_context', {}, 1006)
+      const afterRep2Json = JSON.stringify(await fetchTools(stableEp, 1007))
+      srv7.setActiveReports(stableTaskId, `run_s1_${proto}`, [])
+      const ctxAfterRep0 = await mcpCall(stableEp, 'agentdeck_context', {}, 1008)
+      const afterRep0Json = JSON.stringify(await fetchTools(stableEp, 1009))
+      check(
+        ctxAfterRep1.payload.activeReports.length === 1
+        && ctxAfterRep2.payload.activeReports.length === 2
+        && ctxAfterRep0.payload.activeReports.length === 0
+        && afterRep1Json === baselineJson
+        && afterRep2Json === baselineJson
+        && afterRep0Json === baselineJson,
+        `${tag}：审核窗口变化（activeReports 1 → 2 → 0）后 tools/list 逐字节一致`
+      )
+
+      // 维度 3：委派预算变化（remainingRounds 递减至 0、暂停建单、借调/会议余次归零）
+      mutableState.remainingRounds = 2
+      mutableState.borrowRemaining = 1
+      mutableState.councilRemaining = 1
+      const afterBudgetMidJson = JSON.stringify(await fetchTools(stableEp, 1010))
+      mutableState.remainingRounds = 0
+      mutableState.spawnsSuspended = true
+      mutableState.borrowRemaining = 0
+      mutableState.councilRemaining = 0
+      const ctxAfterBudgetZero = await mcpCall(stableEp, 'agentdeck_context', {}, 1011)
+      const afterBudgetZeroJson = JSON.stringify(await fetchTools(stableEp, 1012))
+      check(
+        ctxAfterBudgetZero.payload.delegation.remainingRounds === 0
+        && ctxAfterBudgetZero.payload.delegation.spawnsSuspended === true
+        && ctxAfterBudgetZero.payload.borrow.remainingBorrows === 0
+        && ctxAfterBudgetZero.payload.innerCouncil.remainingCouncils === 0
+        && afterBudgetMidJson === baselineJson
+        && afterBudgetZeroJson === baselineJson,
+        `${tag}：委派预算变化（remainingRounds 6 → 2 → 0 及暂停建单/借调与会议余次变化）后 tools/list 逐字节一致`
+      )
+
+      // 维度 4：动态成员加入（临时借调成员加入名册；含全能力领队与仅开 borrow 无 teamEvolution 领队）
+      mutableSubs.push({ id: 'w_borrowed_tmp', name: '编外专家', backend: 'codex', role: '架构师', temporaryForIssue: true, borrowMode: 'edit' })
+      mutableState.followableChildren = [{ childTaskId: 'c_s2', worker: '队员02', backend: 'zcode', title: '子单2', status: 'done', sharedWorkspace: false, canFollowUp: true }]
+      const ctxAfterBorrowJoin = await mcpCall(stableEp, 'agentdeck_context', {}, 1013)
+      const afterBorrowJoinJson = JSON.stringify(await fetchTools(stableEp, 1014))
+      check(
+        ctxAfterBorrowJoin.payload.borrow.temporaryMembers.some((m) => m.name === '编外专家' && m.mode === 'edit')
+        && ctxAfterBorrowJoin.payload.delegation.subordinates.some((s) => s.name === '编外专家' && s.temporaryForIssue === true)
+        && afterBorrowJoinJson === baselineJson,
+        `${tag}：临时借调成员加入全能力领队名册后 context 实时可见且 tools/list 逐字节一致`
+      )
+
+      const borrowOnlySubs = makeWorkers(2)
+      const borrowOnlyEp = await srv7.registerRun(makeProfileBinding(`t_borrow_only_stable_${proto}`, {
         roleKind: 'leader',
-        workspaceKind: 'main-workspace',
-        workdir: '/repo',
-        subordinates: mutableSubs,
-        consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
-        remainingRounds: mutableState.remainingRounds,
-        currentDepth: 0,
-        maxDepth: 3,
-        spawnsSuspended: mutableState.spawnsSuspended,
-        canConsult: true,
+        subordinates: borrowOnlySubs,
+        canBorrow: true,
         canInvestigate: true,
         hasInvestigateTool: true,
-        canAskUser: true,
-        canHandoff: true,
-        canConcludeRelay: true,
-        familyNotePermission: 'manage',
-        canBorrow: true,
-        borrowBudget: { used: 3 - mutableState.borrowRemaining, limit: 3, remaining: mutableState.borrowRemaining },
-        borrowableAgents: [{ name: '编外专家', backend: 'codex', role: '架构师', sharedWorkspace: false }],
-        canConveneCouncil: true,
-        innerCouncilBudget: { used: 3 - mutableState.councilRemaining, limit: 3, remaining: mutableState.councilRemaining },
-        followableChildren: mutableState.followableChildren
-      }),
-      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
-      submitReview: async () => ({ ok: true }),
-      recordRound: () => {},
-      validateHandoff: () => ({ ok: false, error: 'noop' }),
-      ...stubPorts
-    })
-    const stableEp = await srv7.registerRun(makeStableBinding('run_s1'))
-    const baselineJson = JSON.stringify(await fetchTools(stableEp, 1001))
+        collabProtocol: proto
+      }))
+      const borrowOnlyBefore = JSON.stringify(await fetchTools(borrowOnlyEp, 1015))
+      borrowOnlySubs.push({ id: 'w_tmp_ro', name: '临时只读专家', backend: 'agy', role: '审码员', sharedWorkspace: true, temporaryForIssue: true, borrowMode: 'readonly' })
+      const borrowOnlyAfter = JSON.stringify(await fetchTools(borrowOnlyEp, 1016))
+      check(borrowOnlyAfter === borrowOnlyBefore, `${tag}：仅开 canBorrow（无 teamEvolution）领队加入临时借调成员后 tools/list 仍逐字节一致`)
 
-    // 维度 1：同会话重复 tools/list
-    const repeat1 = JSON.stringify(await fetchTools(stableEp, 1002))
-    const repeat2 = JSON.stringify(await fetchTools(stableEp, 1003))
-    check(repeat1 === baselineJson && repeat2 === baselineJson, '10：同会话连续重复调用 tools/list 逐字节一致')
-
-    // 维度 2：审核窗口变化（activeReports 增、替、清）
-    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
-      { seq: 1, childId: 'c_s1', worker: '队员01', title: '子单1', status: 'done', fullText: '报告1', reviewable: true, canFollowUp: true }
-    ])
-    const ctxAfterRep1 = await mcpCall(stableEp, 'agentdeck_context', {}, 1004)
-    const afterRep1Json = JSON.stringify(await fetchTools(stableEp, 1005))
-    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
-      { seq: 2, childId: 'c_s2', worker: '队员02', title: '子单2', status: 'done', fullText: '报告2', reviewable: true, canFollowUp: true },
-      { seq: 3, childId: 'c_s3', worker: '队员03', title: '子单3', status: 'failed', fullText: '失败3', reviewable: false, canFollowUp: false }
-    ])
-    const ctxAfterRep2 = await mcpCall(stableEp, 'agentdeck_context', {}, 1006)
-    const afterRep2Json = JSON.stringify(await fetchTools(stableEp, 1007))
-    srv7.setActiveReports('t_stability_matrix', 'run_s1', [])
-    const ctxAfterRep0 = await mcpCall(stableEp, 'agentdeck_context', {}, 1008)
-    const afterRep0Json = JSON.stringify(await fetchTools(stableEp, 1009))
-    check(
-      ctxAfterRep1.payload.activeReports.length === 1
-      && ctxAfterRep2.payload.activeReports.length === 2
-      && ctxAfterRep0.payload.activeReports.length === 0
-      && afterRep1Json === baselineJson
-      && afterRep2Json === baselineJson
-      && afterRep0Json === baselineJson,
-      '10：审核窗口变化（activeReports 1 → 2 → 0）后 tools/list 逐字节一致'
-    )
-
-    // 维度 3：委派预算变化（remainingRounds 递减至 0、暂停建单、借调/会议余次归零）
-    mutableState.remainingRounds = 2
-    mutableState.borrowRemaining = 1
-    mutableState.councilRemaining = 1
-    const afterBudgetMidJson = JSON.stringify(await fetchTools(stableEp, 1010))
-    mutableState.remainingRounds = 0
-    mutableState.spawnsSuspended = true
-    mutableState.borrowRemaining = 0
-    mutableState.councilRemaining = 0
-    const ctxAfterBudgetZero = await mcpCall(stableEp, 'agentdeck_context', {}, 1011)
-    const afterBudgetZeroJson = JSON.stringify(await fetchTools(stableEp, 1012))
-    check(
-      ctxAfterBudgetZero.payload.delegation.remainingRounds === 0
-      && ctxAfterBudgetZero.payload.delegation.spawnsSuspended === true
-      && ctxAfterBudgetZero.payload.borrow.remainingBorrows === 0
-      && ctxAfterBudgetZero.payload.innerCouncil.remainingCouncils === 0
-      && afterBudgetMidJson === baselineJson
-      && afterBudgetZeroJson === baselineJson,
-      '10：委派预算变化（remainingRounds 6 → 2 → 0 及暂停建单/借调与会议余次变化）后 tools/list 逐字节一致'
-    )
-
-    // 维度 4：动态成员加入（临时借调成员加入名册；含全能力领队与仅开 borrow 无 teamEvolution 领队）
-    mutableSubs.push({ id: 'w_borrowed_tmp', name: '编外专家', backend: 'codex', role: '架构师', temporaryForIssue: true, borrowMode: 'edit' })
-    mutableState.followableChildren = [{ childTaskId: 'c_s2', worker: '队员02', backend: 'zcode', title: '子单2', status: 'done', sharedWorkspace: false, canFollowUp: true }]
-    const ctxAfterBorrowJoin = await mcpCall(stableEp, 'agentdeck_context', {}, 1013)
-    const afterBorrowJoinJson = JSON.stringify(await fetchTools(stableEp, 1014))
-    check(
-      ctxAfterBorrowJoin.payload.borrow.temporaryMembers.some((m) => m.name === '编外专家' && m.mode === 'edit')
-      && ctxAfterBorrowJoin.payload.delegation.subordinates.some((s) => s.name === '编外专家' && s.temporaryForIssue === true)
-      && afterBorrowJoinJson === baselineJson,
-      '10：临时借调成员加入全能力领队名册后 context 实时可见且 tools/list 逐字节一致'
-    )
-
-    const borrowOnlySubs = makeWorkers(2)
-    const borrowOnlyEp = await srv7.registerRun(makeProfileBinding('t_borrow_only_stable', {
-      roleKind: 'leader',
-      subordinates: borrowOnlySubs,
-      canBorrow: true,
-      canInvestigate: true,
-      hasInvestigateTool: true
-    }))
-    const borrowOnlyBefore = JSON.stringify(await fetchTools(borrowOnlyEp, 1015))
-    borrowOnlySubs.push({ id: 'w_tmp_ro', name: '临时只读专家', backend: 'agy', role: '审码员', sharedWorkspace: true, temporaryForIssue: true, borrowMode: 'readonly' })
-    const borrowOnlyAfter = JSON.stringify(await fetchTools(borrowOnlyEp, 1016))
-    check(borrowOnlyAfter === borrowOnlyBefore, '10：仅开 canBorrow（无 teamEvolution）领队加入临时借调成员后 tools/list 仍逐字节一致')
-
-    // 维度 5：回灌轮切换（注册新批报告 → 审核 → drainRoundFeedbackActions/drainTurnActions → 常驻会话重绑下一轮）
-    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
-      { seq: 4, childId: 'c_s4', worker: '编外专家', title: '借调交付', status: 'done', fullText: '借调完成', reviewable: true, canFollowUp: true }
-    ])
-    const revFeedback = await mcpCall(stableEp, 'agentdeck_submit_review', { seq: 4, verdict: 'pass', note: '通过' }, 1017)
-    srv7.drainRoundFeedbackActions('t_stability_matrix', 'run_s1')
-    srv7.drainTurnActions('t_stability_matrix', 'run_s1')
-    const afterDrainJson = JSON.stringify(await fetchTools(stableEp, 1018))
-    const reboundEp = await srv7.rebindOrRegisterRun(makeStableBinding('run_s2'))
-    const afterRebindJson = JSON.stringify(await fetchTools(reboundEp, 1019))
-    check(
-      !revFeedback.isError
-      && reboundEp.token === stableEp.token
-      && afterDrainJson === baselineJson
-      && afterRebindJson === baselineJson,
-      '10：回灌轮切换（审核 + 排空动作 + 同会话重绑下轮）后 tools/list 逐字节一致'
-    )
+      // 维度 5：回灌轮切换（注册新批报告 → 审核 → drainRoundFeedbackActions/drainTurnActions → 常驻会话重绑下一轮）
+      srv7.setActiveReports(stableTaskId, `run_s1_${proto}`, [
+        { seq: 4, childId: 'c_s4', worker: '编外专家', title: '借调交付', status: 'done', fullText: '借调完成', reviewable: true, canFollowUp: true }
+      ])
+      const revFeedback = await mcpCall(stableEp, 'agentdeck_submit_review', { seq: 4, verdict: 'pass', note: '通过' }, 1017)
+      srv7.drainRoundFeedbackActions(stableTaskId, `run_s1_${proto}`)
+      srv7.drainTurnActions(stableTaskId, `run_s1_${proto}`)
+      const afterDrainJson = JSON.stringify(await fetchTools(stableEp, 1018))
+      const reboundEp = await srv7.rebindOrRegisterRun(makeStableBinding(`run_s2_${proto}`))
+      const afterRebindJson = JSON.stringify(await fetchTools(reboundEp, 1019))
+      check(
+        !revFeedback.isError
+        && reboundEp.token === stableEp.token
+        && afterDrainJson === baselineJson
+        && afterRebindJson === baselineJson,
+        `${tag}：回灌轮切换（审核 + 排空动作 + 同会话重绑下轮）后 tools/list 逐字节一致`
+      )
+    }
 
     await srv7.close()
   }
@@ -1892,21 +1948,21 @@ console.log('3. 端到端 MCP 委派闭环：')
     await srv12.close()
   }
 
-  // ================= 13. dispatch_worker taskType 透传、容错与文案冻结（验收 27） =================
-  console.log('13. dispatch_worker taskType 透传、容错与文案冻结：')
+  // ================= 13. dispatch_worker taskType 透传、容错与文案双态（验收 27 / 30 / 32） =================
+  console.log('13. dispatch_worker taskType 透传、容错与文案双态（legacy 回退态 + B1 开态）：')
   {
     const { DISPATCH_TASK_TYPES } = dispatchIdentityMod
     const srv13 = new mcpMod.McpDelegationServer()
     const capturedCalls = []
     let nextDispatchMode = 'immediate'
-    const ep13 = await srv13.registerRun({
-      taskId: 't_task_type',
-      runId: 'run_tt_1',
+    const makeBinding13 = (taskId, collabProtocol) => ({
+      taskId,
+      runId: `run_${taskId}`,
       isActive: () => true,
       getInstructions: () => '',
       getContextSnapshot: () => ({
-        taskId: 't_task_type',
-        title: 'task-type',
+        taskId,
+        title: taskId,
         roleKind: 'leader',
         workspaceKind: 'main-workspace',
         workdir: '/repo',
@@ -1918,12 +1974,16 @@ console.log('3. 端到端 MCP 委派闭环：')
         spawnsSuspended: false,
         canConsult: false,
         canInvestigate: false,
-        canHandoff: false
+        canHandoff: false,
+        ...(collabProtocol !== undefined ? { collabProtocol } : {})
       }),
       dispatchWorker: async (call) => {
         capturedCalls.push(call)
         if (nextDispatchMode === 'pending') {
           return { ok: true, pending: true, worker: call.to, status: 'preparing', isolatedWorktree: true }
+        }
+        if (nextDispatchMode === 'dedup') {
+          return { ok: true, childId: 'c_dup', worker: call.to, status: 'queued', isolatedWorktree: true, deduplicated: true }
         }
         return { ok: true, childId: `c_${capturedCalls.length}`, worker: call.to, status: 'queued', isolatedWorktree: true }
       },
@@ -1931,6 +1991,8 @@ console.log('3. 端到端 MCP 委派闭环：')
       recordRound: () => {},
       validateHandoff: () => ({ ok: false, error: 'noop' })
     })
+    // 既有旧文案断言（§5.5.3 获批形式调整）：原断言内容不改，在回退态（collabProtocol='legacy'）下执行
+    const ep13 = await srv13.registerRun(makeBinding13('t_task_type_legacy', 'legacy'))
 
     const tools13 = (await mcpPost(ep13, { jsonrpc: '2.0', id: 1300, method: 'tools/list' })).json.result.tools
     const dispatchTool13 = tools13.find((t) => t.name === 'agentdeck_dispatch_worker')
@@ -1942,8 +2004,18 @@ console.log('3. 端到端 MCP 委派闭环：')
         enum: [...DISPATCH_TASK_TYPES],
         description: '可选：任务类型，仅用于统计'
       })
+      && dispatchTool13.inputSchema.properties.writeScope?.type === 'array'
+      && dispatchTool13.inputSchema.properties.writeScope?.items?.type === 'string'
+      && dispatchTool13.inputSchema.properties.writeScope?.items?.maxLength === 200
+      && dispatchTool13.inputSchema.properties.writeScope?.maxItems === 32
+      && typeof dispatchTool13.inputSchema.properties.writeScope?.description === 'string'
+      && dispatchTool13.inputSchema.properties.leaderWriteScope?.type === 'array'
+      && dispatchTool13.inputSchema.properties.leaderWriteScope?.items?.type === 'string'
+      && dispatchTool13.inputSchema.properties.leaderWriteScope?.items?.maxLength === 200
+      && dispatchTool13.inputSchema.properties.leaderWriteScope?.maxItems === 32
+      && typeof dispatchTool13.inputSchema.properties.leaderWriteScope?.description === 'string'
       && dispatchTool13.description.includes('本批派完结束回复，不轮询。'),
-      '13：dispatch_worker schema 精确追加七值 taskType，且顶层描述与 required 不变'
+      '13[legacy]：dispatch_worker schema 精确含七值 taskType 与静态 writeScope/leaderWriteScope，且回退态顶层描述与 required 不变'
     )
 
     // 不带 taskType 时 call 对象与改动前一致
@@ -1956,7 +2028,7 @@ console.log('3. 端到端 MCP 委派闭环：')
       && plainDisp.payload.nextStep.includes('本批全部派完后请直接结束当前回复')
       && JSON.stringify(Object.keys(plainCall).sort()) === JSON.stringify(['prompt', 'to'])
       && !('taskType' in plainCall),
-      '13：不带 taskType 时 call 对象与改动前一致、回执不含 taskTypeIgnored 且 nextStep 未动'
+      '13[legacy]：不带 taskType 时 call 对象与改动前一致、回执不含 taskTypeIgnored 且回退态 nextStep 未动'
     )
 
     // 七种合法 taskType 全部透传写入 DelegateCall.taskType
@@ -1969,7 +2041,7 @@ console.log('3. 端到端 MCP 委派闭环：')
         allSevenValidOk = false
       }
     }
-    check(allSevenValidOk, '13：全部 7 种合法 taskType 均写入 DelegateCall.taskType 且无 taskTypeIgnored')
+    check(allSevenValidOk, '13[legacy]：全部 7 种合法 taskType 均写入 DelegateCall.taskType 且无 taskTypeIgnored')
 
     // 非法 taskType：即时受理分支与 pending 分支均不拒单、不写入 call.taskType、回执带 taskTypeIgnored: true
     let invalidTaskTypeOk = true
@@ -1997,7 +2069,69 @@ console.log('3. 端到端 MCP 委派闭环：')
         invalidTaskTypeOk = false
       }
     }
-    check(invalidTaskTypeOk, '13：非法 taskType（即时与 pending 分支）均不拒单、不写入 call.taskType、回执含 taskTypeIgnored=true')
+    check(invalidTaskTypeOk, '13[legacy]：非法 taskType（即时与 pending 分支）均不拒单、不写入 call.taskType、回执含 taskTypeIgnored=true')
+
+    // 缺省态（不传 collabProtocol）与显式 'legacy' 逐字节一致
+    nextDispatchMode = 'immediate'
+    const ep13Default = await srv13.registerRun(makeBinding13('t_task_type_default', undefined))
+    const tools13Default = (await mcpPost(ep13Default, { jsonrpc: '2.0', id: 1350, method: 'tools/list' })).json.result.tools
+    const defaultImm = await mcpCall(ep13Default, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '缺省态验证' }, 1351)
+    capturedCalls.shift()
+    check(
+      JSON.stringify(tools13Default) === JSON.stringify(tools13)
+      && defaultImm.payload.nextStep === plainDisp.payload.nextStep,
+      '13[default]：快照缺省 collabProtocol 时按 legacy 处置，tools/list 与回执 nextStep 逐字节一致'
+    )
+
+    // 同等强度的 B1 开态断言（锁新文案 + 保留锁定短语 + 禁止允许写入/向用户提问措辞）
+    const ep13B1 = await srv13.registerRun(makeBinding13('t_task_type_b1', 'b1'))
+    const tools13B1 = (await mcpPost(ep13B1, { jsonrpc: '2.0', id: 1360, method: 'tools/list' })).json.result.tools
+    const dispatchTool13B1 = tools13B1.find((t) => t.name === 'agentdeck_dispatch_worker')
+    const writeForbidRe = /继续修改|可改代码|可写文件|允许写入|向用户提问|agentdeck_ask_user/
+    check(
+      !!dispatchTool13B1
+      && JSON.stringify(dispatchTool13B1.inputSchema) === JSON.stringify(dispatchTool13.inputSchema)
+      && dispatchTool13B1.description.includes('切勿当作失败重复派发')
+      && dispatchTool13B1.description.includes('不轮询')
+      && dispatchTool13B1.description.includes('失败单可能先回灌')
+      && (dispatchTool13B1.description.includes('只读') || dispatchTool13B1.description.includes('不产生写入'))
+      && !dispatchTool13B1.description.includes('本批派完结束回复，不轮询。')
+      && !writeForbidRe.test(dispatchTool13B1.description),
+      '13[b1]：dispatch_worker B1 描述启用只读协作文案、保留锁定短语、不含写入/提问诱导，且 inputSchema 与回退态逐字节一致'
+    )
+    nextDispatchMode = 'immediate'
+    const b1Imm = await mcpCall(ep13B1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: 'B1即时' }, 1361)
+    capturedCalls.shift()
+    nextDispatchMode = 'dedup'
+    const b1Dedup = await mcpCall(ep13B1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: 'B1去重' }, 1362)
+    capturedCalls.shift()
+    nextDispatchMode = 'pending'
+    const b1Pend = await mcpCall(ep13B1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: 'B1挂起', taskType: 'bad' }, 1363)
+    capturedCalls.shift()
+    check(
+      !b1Imm.isError && b1Imm.payload.ok === true && b1Imm.payload.accepted === true
+      && b1Imm.payload.nextStep.includes('不产生写入') && b1Imm.payload.nextStep.includes('只读')
+      && b1Imm.payload.nextStep.includes('不轮询') && b1Imm.payload.nextStep.includes('失败单会先行回灌')
+      && !b1Imm.payload.nextStep.includes('本批全部派完后请直接结束当前回复')
+      && !writeForbidRe.test(b1Imm.payload.nextStep),
+      '13[b1]：即时派单回执 nextStep 为 B1 只读协作文案且保留锁定短语'
+    )
+    check(
+      !b1Dedup.isError && b1Dedup.payload.ok === true && b1Dedup.payload.accepted === true && b1Dedup.payload.deduplicated === true
+      && b1Dedup.payload.nextStep.includes('勿重复派发') && b1Dedup.payload.nextStep.includes('不产生写入')
+      && b1Dedup.payload.nextStep.includes('只读') && b1Dedup.payload.nextStep.includes('不轮询')
+      && !writeForbidRe.test(b1Dedup.payload.nextStep),
+      '13[b1]：去重派单回执 nextStep 为 B1 只读协作文案且保留锁定短语'
+    )
+    check(
+      !b1Pend.isError && b1Pend.payload.ok === true && b1Pend.payload.accepted === true && b1Pend.payload.pending === true
+      && b1Pend.payload.taskTypeIgnored === true
+      && b1Pend.payload.nextStep.includes('不要重复派发') && b1Pend.payload.nextStep.includes('不轮询')
+      && b1Pend.payload.nextStep.includes('不产生写入') && b1Pend.payload.nextStep.includes('只读')
+      && !b1Pend.payload.nextStep.includes('本批全部派完后请直接结束当前回复')
+      && !writeForbidRe.test(b1Pend.payload.nextStep),
+      '13[b1]：pending 派单回执 nextStep 为 B1 只读协作文案且保留锁定短语与 taskTypeIgnored'
+    )
 
     await srv13.close()
   }
@@ -2127,6 +2261,762 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
 
     await srv14.close()
+  }
+
+  // ================= 15. 三处能力暴露冻结：动态名单 / 反馈能力 / 借调暴露（§5.5.3 M8 / 验收 35） =================
+  console.log('15. 三处能力暴露冻结（canBorrow 中途翻转 + 运行时实时校验）：')
+  {
+    const utf8Bytes = (str) => Buffer.byteLength(str, 'utf8')
+    const fetchTools = async (endpoint, id) => {
+      const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/list' })
+      return res.json.result.tools
+    }
+    const diffToolsSummary = (beforeTools, afterTools) => {
+      const beforeJson = JSON.stringify(beforeTools)
+      const afterJson = JSON.stringify(afterTools)
+      const beforeNames = beforeTools.map((t) => t.name)
+      const afterNames = afterTools.map((t) => t.name)
+      const added = afterNames.filter((n) => !beforeNames.includes(n))
+      const removed = beforeNames.filter((n) => !afterNames.includes(n))
+      const changed = []
+      for (const bt of beforeTools) {
+        const at = afterTools.find((t) => t.name === bt.name)
+        if (!at) continue
+        if (JSON.stringify(bt) !== JSON.stringify(at)) {
+          const parts = []
+          if (bt.description !== at.description) parts.push(`description(${utf8Bytes(bt.description)}B->${utf8Bytes(at.description)}B)`)
+          if (JSON.stringify(bt.inputSchema) !== JSON.stringify(at.inputSchema)) {
+            parts.push(`inputSchema(${utf8Bytes(JSON.stringify(bt.inputSchema))}B->${utf8Bytes(JSON.stringify(at.inputSchema))}B)`)
+          }
+          changed.push(`${bt.name}[${parts.join(',')}]`)
+        }
+      }
+      return `delta=${utf8Bytes(afterJson) - utf8Bytes(beforeJson)}B(${utf8Bytes(beforeJson)}B->${utf8Bytes(afterJson)}B), added=[${added.join(',')}], removed=[${removed.join(',')}], changed=[${changed.join('; ')}]`
+    }
+
+    const srv15 = new mcpMod.McpDelegationServer()
+    const borrowable = [{ name: '编外专家', backend: 'codex', role: '架构师', sharedWorkspace: false }]
+
+    // 15A：leader（无 teamEvolution，初始 canBorrow=false）中途翻 true、重绑、追加临时队员，再翻回 false
+    const subsA = [
+      { id: 'w1', name: '队员01', backend: 'codex', role: '工程师' },
+      { id: 'w2', name: '队员02', backend: 'zcode', role: '审码员', sharedWorkspace: true }
+    ]
+    const state15A = { canBorrow: false, subordinates: subsA }
+    const makeBinding15A = (runId) => ({
+      taskId: 't_cap_freeze_15a',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_cap_freeze_15a',
+        title: 'cap-freeze-15a',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: state15A.subordinates,
+        consultPeers: [],
+        remainingRounds: 6,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: true,
+        hasInvestigateTool: true,
+        canHandoff: false,
+        canBorrow: state15A.canBorrow,
+        borrowableAgents: borrowable
+      }),
+      dispatchWorker: async (call) => ({ ok: true, childId: 'c_15a', worker: call.to, status: 'queued', isolatedWorktree: true }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const ep15A = await srv15.registerRun(makeBinding15A('run_15a_1'))
+    const tools15A0 = await fetchTools(ep15A, 1501)
+    const json15A0 = JSON.stringify(tools15A0)
+    const disp15A0 = tools15A0.find((t) => t.name === 'agentdeck_dispatch_worker')
+    const inv15A0 = tools15A0.find((t) => t.name === 'agentdeck_investigate')
+    check(
+      !tools15A0.some((t) => t.name === 'agentdeck_borrow_worker')
+      && Array.isArray(disp15A0?.inputSchema?.properties?.to?.enum)
+      && Array.isArray(inv15A0?.inputSchema?.properties?.to?.enum),
+      '15A：leader 初始 canBorrow=false 时不暴露 borrow_worker，且 dispatch/investigate 为静态 enum 名册'
+    )
+    state15A.canBorrow = true
+    const tools15AFlip = await fetchTools(ep15A, 1502)
+    check(JSON.stringify(tools15AFlip) === json15A0, `15A：leader canBorrow false->true 后全量 tools/list 逐字节一致（${diffToolsSummary(tools15A0, tools15AFlip)}）`)
+    state15A.subordinates = [...subsA, { id: 'w_tmp', name: '临时队员', backend: 'codex', temporaryForIssue: true, borrowMode: 'edit' }]
+    const tools15ASubPush = await fetchTools(ep15A, 1503)
+    check(JSON.stringify(tools15ASubPush) === json15A0, `15A：静态名册会话追加临时队员后全量 tools/list 仍逐字节一致（${diffToolsSummary(tools15A0, tools15ASubPush)}）`)
+    const ep15ARebind = await srv15.rebindOrRegisterRun(makeBinding15A('run_15a_2'))
+    const tools15ARebind = await fetchTools(ep15ARebind, 1504)
+    check(ep15ARebind.token === ep15A.token && JSON.stringify(tools15ARebind) === json15A0, `15A：同标记 rebind 后动态名单与借调暴露仍冻结（${diffToolsSummary(tools15A0, tools15ARebind)}）`)
+    const ctx15ALive = await mcpCall(ep15ARebind, 'agentdeck_context', {}, 1505)
+    const borrow15ALiveOk = await mcpCall(ep15ARebind, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '实时核查' }, 1506)
+    check(
+      ctx15ALive.payload?.borrow?.enabled === true
+      && ctx15ALive.payload?.delegation?.subordinates?.some((s) => s.name === '临时队员')
+      && !borrow15ALiveOk.isError && borrow15ALiveOk.payload?.accepted === true,
+      '15A：运行时实时 canBorrow=true 接受借调且 context 返回最新名册'
+    )
+    state15A.canBorrow = false
+    const borrow15ALiveDeny = await mcpCall(ep15ARebind, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '禁用后再借' }, 1507)
+    check(borrow15ALiveDeny.isError && borrow15ALiveDeny.payload?.accepted === false, '15A：运行时实时 canBorrow=false 拒绝借调')
+
+    // 15B：leader（无 teamEvolution，初始 canBorrow=true）中途翻 false + rebind
+    const state15B = { canBorrow: true }
+    const makeBinding15B = (runId) => ({
+      taskId: 't_cap_freeze_15b',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_cap_freeze_15b',
+        title: 'cap-freeze-15b',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: subsA,
+        consultPeers: [],
+        remainingRounds: 6,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: true,
+        hasInvestigateTool: true,
+        canHandoff: false,
+        canBorrow: state15B.canBorrow,
+        borrowableAgents: borrowable
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const ep15B = await srv15.registerRun(makeBinding15B('run_15b_1'))
+    const tools15B0 = await fetchTools(ep15B, 1510)
+    const json15B0 = JSON.stringify(tools15B0)
+    const disp15B0 = tools15B0.find((t) => t.name === 'agentdeck_dispatch_worker')
+    const inv15B0 = tools15B0.find((t) => t.name === 'agentdeck_investigate')
+    check(
+      tools15B0.some((t) => t.name === 'agentdeck_borrow_worker')
+      && !('enum' in (disp15B0?.inputSchema?.properties?.to ?? {}))
+      && !('enum' in (inv15B0?.inputSchema?.properties?.to ?? {})),
+      '15B：leader 初始 canBorrow=true 时暴露 borrow_worker，且 dispatch/investigate 为动态名册（无 enum）'
+    )
+    state15B.canBorrow = false
+    const tools15BFlip = await fetchTools(ep15B, 1511)
+    check(JSON.stringify(tools15BFlip) === json15B0, `15B：leader canBorrow true->false 后全量 tools/list 逐字节一致（${diffToolsSummary(tools15B0, tools15BFlip)}）`)
+    const ep15BRebind = await srv15.rebindOrRegisterRun(makeBinding15B('run_15b_2'))
+    const tools15BRebind = await fetchTools(ep15BRebind, 1512)
+    check(ep15BRebind.token === ep15B.token && JSON.stringify(tools15BRebind) === json15B0, `15B：同标记 rebind 后动态名册与借调暴露仍冻结（${diffToolsSummary(tools15B0, tools15BRebind)}）`)
+    const borrow15BDeny = await mcpCall(ep15BRebind, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '禁用后调用' }, 1513)
+    check(borrow15BDeny.isError && borrow15BDeny.payload?.accepted === false, '15B：运行时实时 canBorrow=false 拒绝借调')
+
+    // 15C：solo（无咨询/会议，初始 canBorrow=true，仅靠借调具备 read_report 反馈能力）中途翻 false + rebind
+    const state15C = { canBorrow: true }
+    const makeBinding15C = (runId) => ({
+      taskId: 't_cap_freeze_15c',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_cap_freeze_15c',
+        title: 'cap-freeze-15c',
+        roleKind: 'solo',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: [],
+        consultPeers: [],
+        remainingRounds: 0,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false,
+        canBorrow: state15C.canBorrow,
+        borrowableAgents: borrowable
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const ep15C = await srv15.registerRun(makeBinding15C('run_15c_1'))
+    const tools15C0 = await fetchTools(ep15C, 1520)
+    const json15C0 = JSON.stringify(tools15C0)
+    check(
+      tools15C0.some((t) => t.name === 'agentdeck_borrow_worker')
+      && tools15C0.some((t) => t.name === 'agentdeck_read_report'),
+      '15C：solo 初始 canBorrow=true 时暴露 borrow_worker 与 read_report（反馈能力）'
+    )
+    state15C.canBorrow = false
+    const tools15CFlip = await fetchTools(ep15C, 1521)
+    check(JSON.stringify(tools15CFlip) === json15C0, `15C：solo canBorrow true->false 后 borrow_worker 与 read_report 均冻结不消失（${diffToolsSummary(tools15C0, tools15CFlip)}）`)
+    const ep15CRebind = await srv15.rebindOrRegisterRun(makeBinding15C('run_15c_2'))
+    const tools15CRebind = await fetchTools(ep15CRebind, 1522)
+    check(ep15CRebind.token === ep15C.token && JSON.stringify(tools15CRebind) === json15C0, `15C：solo 同标记 rebind 后 tools/list 逐字节一致（${diffToolsSummary(tools15C0, tools15CRebind)}）`)
+    const borrow15CDeny = await mcpCall(ep15CRebind, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '禁用后借调' }, 1523)
+    check(borrow15CDeny.isError && borrow15CDeny.payload?.accepted === false, '15C：solo 运行时实时 canBorrow=false 拒绝借调')
+
+    // 15D：solo（无咨询/会议，初始 canBorrow=false）中途翻 true + rebind
+    const state15D = { canBorrow: false }
+    const makeBinding15D = (runId) => ({
+      taskId: 't_cap_freeze_15d',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_cap_freeze_15d',
+        title: 'cap-freeze-15d',
+        roleKind: 'solo',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: [],
+        consultPeers: [],
+        remainingRounds: 0,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false,
+        canBorrow: state15D.canBorrow,
+        borrowableAgents: borrowable
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const ep15D = await srv15.registerRun(makeBinding15D('run_15d_1'))
+    const tools15D0 = await fetchTools(ep15D, 1530)
+    const json15D0 = JSON.stringify(tools15D0)
+    check(
+      !tools15D0.some((t) => t.name === 'agentdeck_borrow_worker')
+      && !tools15D0.some((t) => t.name === 'agentdeck_read_report'),
+      '15D：solo 初始 canBorrow=false 时不暴露 borrow_worker 与 read_report'
+    )
+    state15D.canBorrow = true
+    const tools15DFlip = await fetchTools(ep15D, 1531)
+    check(JSON.stringify(tools15DFlip) === json15D0, `15D：solo canBorrow false->true 后 tools/list 逐字节一致（不新增 borrow_worker/read_report；${diffToolsSummary(tools15D0, tools15DFlip)}）`)
+    const ep15DRebind = await srv15.rebindOrRegisterRun(makeBinding15D('run_15d_2'))
+    const tools15DRebind = await fetchTools(ep15DRebind, 1532)
+    check(ep15DRebind.token === ep15D.token && JSON.stringify(tools15DRebind) === json15D0, `15D：solo 同标记 rebind 后 tools/list 仍逐字节一致（${diffToolsSummary(tools15D0, tools15DRebind)}）`)
+    const borrow15DAccept = await mcpCall(ep15DRebind, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '开启后借调' }, 1533)
+    check(!borrow15DAccept.isError && borrow15DAccept.payload?.accepted === true, '15D：solo 运行时实时 canBorrow=true 仍可受理借调')
+
+    await srv15.close()
+  }
+
+  // ================= 16. B1 会话冻结、冷恢复、非 dispatch_worker 文案不变与 ask_user 互斥（验收 30 / 31 / 32 / 33） =================
+  console.log('16. B1 会话冻结、冷恢复、非 dispatch_worker 文案不变与 ask_user 互斥：')
+  {
+    const srv16 = new mcpMod.McpDelegationServer()
+    const savedB1Env = process.env.AGENTDECK_B1_READONLY_COLLAB
+    const fetchTools = async (endpoint, id) => {
+      const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/list' })
+      return res.json.result.tools
+    }
+    try {
+      // 16A：B1 开注册 -> 中途改 env 与快照、同标记 rebind 都不变 -> 冷恢复新会话按新值生效
+      process.env.AGENTDECK_B1_READONLY_COLLAB = '1'
+      const state16 = { collabProtocol: collabProtocolMod.resolveCollabProtocol() }
+      let mode16 = 'immediate'
+      const makeBinding16 = (taskId, runId) => ({
+        taskId,
+        runId,
+        isActive: () => true,
+        getInstructions: () => '',
+        getContextSnapshot: () => ({
+          taskId,
+          title: taskId,
+          roleKind: 'leader',
+          workspaceKind: 'main-workspace',
+          workdir: '/repo',
+          subordinates: [{ id: 'w1', name: '队员01', backend: 'codex' }],
+          consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
+          remainingRounds: 6,
+          currentDepth: 0,
+          maxDepth: 3,
+          spawnsSuspended: false,
+          canConsult: true,
+          canInvestigate: true,
+          hasInvestigateTool: true,
+          canAskUser: true,
+          canHandoff: true,
+          canConcludeRelay: true,
+          canBorrow: true,
+          borrowableAgents: [{ name: '编外专家', backend: 'codex', sharedWorkspace: false }],
+          canConveneCouncil: true,
+          collabProtocol: state16.collabProtocol
+        }),
+        askUser: () => ({ ok: true, questionId: 'q_16' }),
+        dispatchWorker: async (call) => {
+          if (mode16 === 'pending') return { ok: true, pending: true, worker: call.to, status: 'preparing', isolatedWorktree: true }
+          if (mode16 === 'dedup') return { ok: true, childId: 'c_dup', worker: call.to, status: 'queued', isolatedWorktree: true, deduplicated: true }
+          return { ok: true, childId: 'c_16', worker: call.to, status: 'queued', isolatedWorktree: true }
+        },
+        followupWorker: async (call) => ({ ok: true, childId: call.childTaskId, worker: '队员01', status: 'queued', isolatedWorktree: true }),
+        submitReview: async () => ({ ok: true }),
+        recordRound: () => {},
+        validateHandoff: () => ({ ok: true }),
+        innerCouncil: {
+          convene: async (req) => ({
+            ok: true,
+            council: { id: 'ccl_16', topic: req.topic, plannedRounds: 1, members: [{ id: 'm1', name: req.members[0].name, backend: 'claude', taskId: 'tm_1' }] }
+          })
+        }
+      })
+
+      const epB1 = await srv16.registerRun(makeBinding16('t_b1_freeze', 'run_b1_1'))
+      const toolsB1_0 = await fetchTools(epB1, 1601)
+      const jsonB1_0 = JSON.stringify(toolsB1_0)
+      const dispB1_0 = await mcpCall(epB1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '首呼' }, 1602)
+
+      // 会话中途改环境变量为关闭，且快照也翻为 legacy -> tools/list 与回执均冻结维持 B1
+      process.env.AGENTDECK_B1_READONLY_COLLAB = '0'
+      state16.collabProtocol = collabProtocolMod.resolveCollabProtocol()
+      check(state16.collabProtocol === 'legacy', '16A：resolveCollabProtocol 随环境变量 AGENTDECK_B1_READONLY_COLLAB=0 切为 legacy')
+      const toolsB1_Mid = await fetchTools(epB1, 1603)
+      const dispB1_Mid = await mcpCall(epB1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '中途改env' }, 1604)
+      mode16 = 'pending'
+      const dispB1_PendMid = await mcpCall(epB1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '中途pending' }, 1605)
+      mode16 = 'immediate'
+      check(
+        JSON.stringify(toolsB1_Mid) === jsonB1_0
+        && dispB1_Mid.payload.nextStep === dispB1_0.payload.nextStep
+        && dispB1_Mid.payload.nextStep.includes('不产生写入')
+        && dispB1_PendMid.payload.nextStep.includes('不产生写入'),
+        '16A：同会话中途改环境变量与快照后 tools/list 与 dispatch_worker 回执均冻结保持 B1'
+      )
+
+      // 同会话标记 rebindOrRegisterRun -> 仍不刷新 B1 快照
+      const epB1Rebind = await srv16.rebindOrRegisterRun(makeBinding16('t_b1_freeze', 'run_b1_2'))
+      const toolsB1_Rebind = await fetchTools(epB1Rebind, 1606)
+      const dispB1_Rebind = await mcpCall(epB1Rebind, 'agentdeck_dispatch_worker', { to: '队员01', prompt: 'rebind后' }, 1607)
+      check(
+        epB1Rebind.token === epB1.token
+        && JSON.stringify(toolsB1_Rebind) === jsonB1_0
+        && dispB1_Rebind.payload.nextStep === dispB1_0.payload.nextStep,
+        '16A：同标记 rebindOrRegisterRun 不刷新 collabProtocol，tools/list 与回执保持 B1'
+      )
+
+      // 冷恢复新会话（unregisterTask + registerRun）-> 按新环境值 legacy 生效
+      srv16.unregisterTask('t_b1_freeze')
+      const epColdLegacy = await srv16.registerRun(makeBinding16('t_b1_freeze', 'run_cold_legacy'))
+      const toolsColdLegacy = await fetchTools(epColdLegacy, 1608)
+      const dispColdLegacy = await mcpCall(epColdLegacy, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '冷恢复legacy' }, 1609)
+      check(
+        epColdLegacy.token !== epB1.token
+        && toolsColdLegacy.find((t) => t.name === 'agentdeck_dispatch_worker').description.includes('本批派完结束回复，不轮询。')
+        && dispColdLegacy.payload.nextStep.includes('本批全部派完后请直接结束当前回复'),
+        '16A：冷恢复新会话按新的 legacy 值生效'
+      )
+
+      // 反向：legacy 启动 -> 改 env 为开并 rebind 保持 legacy -> 冷恢复切 B1
+      process.env.AGENTDECK_B1_READONLY_COLLAB = '1'
+      state16.collabProtocol = collabProtocolMod.resolveCollabProtocol()
+      const epLegacyRebind = await srv16.rebindOrRegisterRun(makeBinding16('t_b1_freeze', 'run_cold_legacy_rebind'))
+      const dispLegacyRebind = await mcpCall(epLegacyRebind, 'agentdeck_dispatch_worker', { to: '队员01', prompt: 'legacy重绑' }, 1610)
+      check(
+        epLegacyRebind.token === epColdLegacy.token
+        && JSON.stringify(await fetchTools(epLegacyRebind, 1611)) === JSON.stringify(toolsColdLegacy)
+        && dispLegacyRebind.payload.nextStep === dispColdLegacy.payload.nextStep,
+        '16A：legacy 会话中途开 env 并 rebind 后仍冻结保持 legacy'
+      )
+      srv16.unregisterTask('t_b1_freeze')
+      const epColdB1 = await srv16.registerRun(makeBinding16('t_b1_freeze', 'run_cold_b1'))
+      const dispColdB1 = await mcpCall(epColdB1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '冷恢复B1' }, 1612)
+      check(
+        JSON.stringify(await fetchTools(epColdB1, 1613)) === jsonB1_0
+        && dispColdB1.payload.nextStep === dispB1_0.payload.nextStep,
+        '16A：冷恢复新会话再次按新值切换回 B1'
+      )
+
+      // 确认 MCP 侧绝不自行读环境变量：env='1' 时快照省略 collabProtocol 仍按 legacy
+      const epNoSnapProto = await srv16.registerRun({
+        ...makeBinding16('t_no_snap_proto', 'run_nsp_1'),
+        getContextSnapshot: () => {
+          const s = makeBinding16('t_no_snap_proto', 'run_nsp_1').getContextSnapshot()
+          delete s.collabProtocol
+          return s
+        }
+      })
+      const dispNoSnapProto = await mcpCall(epNoSnapProto, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '缺省快照' }, 1614)
+      check(
+        dispNoSnapProto.payload.nextStep.includes('本批全部派完后请直接结束当前回复'),
+        '16A：MCP 侧不读环境变量，快照缺省 collabProtocol 时即使 env=1 仍按 legacy'
+      )
+
+      // 16B：非 dispatch_worker 工具两态描述与回执 nextStep 逐字节不变（验收 32）
+      const nonDispatchTools = [
+        'agentdeck_followup_worker',
+        'agentdeck_investigate',
+        'agentdeck_borrow_worker',
+        'agentdeck_convene_council',
+        'agentdeck_consult_captain',
+        'agentdeck_ask_user',
+        'agentdeck_handoff_phase',
+        'agentdeck_conclude_relay'
+      ]
+      const descSameAll = nonDispatchTools.every((toolName) => {
+        const b1Def = toolsB1_0.find((t) => t.name === toolName)
+        const legDef = toolsColdLegacy.find((t) => t.name === toolName)
+        return !!b1Def && !!legDef && JSON.stringify(b1Def) === JSON.stringify(legDef)
+      })
+      check(descSameAll, '16B：全部 8 个非 dispatch_worker 异步工具定义在 B1 开/关两态逐字节一致')
+
+      const callNonDispatchNextSteps = async (proto) => {
+        state16.collabProtocol = proto
+        const out = {}
+        const ep = await srv16.registerRun(makeBinding16(`t_nondisp_${proto}`, `run_nd_${proto}`))
+        out.followup = (await mcpCall(ep, 'agentdeck_followup_worker', { childTaskId: 'c1', prompt: '补改' }, 1620)).payload.nextStep
+        out.investigate = (await mcpCall(ep, 'agentdeck_investigate', { to: '队员01', prompt: '查代码' }, 1621)).payload.nextStep
+        out.borrow = (await mcpCall(ep, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '审码' }, 1622)).payload.nextStep
+        out.council = (await mcpCall(ep, 'agentdeck_convene_council', { topic: '评审', members: [{ name: '红队', prompt: '挑刺' }] }, 1623)).payload.nextStep
+        out.consult = (await mcpCall(ep, 'agentdeck_consult_captain', { to: '顾问甲', prompt: '咨询' }, 1624)).payload.nextStep
+        out.handoff = (await mcpCall(ep, 'agentdeck_handoff_phase', { start: 'auto', brief: '阶段2' }, 1625)).payload.nextStep
+        out.conclude = (await mcpCall(ep, 'agentdeck_conclude_relay', { status: 'all_done', summary: '完工' }, 1626)).payload.nextStep
+        const epAsk = await srv16.registerRun(makeBinding16(`t_nondisp_ask_${proto}`, `run_nda_${proto}`))
+        out.askUser = (await mcpCall(epAsk, 'agentdeck_ask_user', { questions: [{ question: '选哪个', options: [{ label: 'A' }] }] }, 1627)).payload.nextStep
+        return out
+      }
+      const nsB1 = await callNonDispatchNextSteps('b1')
+      const nsLegacy = await callNonDispatchNextSteps('legacy')
+      check(
+        JSON.stringify(nsB1) === JSON.stringify(nsLegacy),
+        '16B：全部 8 个非 dispatch_worker 异步工具的回执 nextStep 在 B1 开/关两态逐字节一致'
+      )
+
+      // 16C：ask_user 互斥在 B1 开/关两态不变（验收 32）
+      for (const proto of ['b1', 'legacy']) {
+        state16.collabProtocol = proto
+        let hostPending = ['在途派单建树(1)']
+        const epMutex1 = await srv16.registerRun({
+          ...makeBinding16(`t_mutex_pending_${proto}`, `run_mp_${proto}`),
+          describePendingAsyncWork: () => hostPending
+        })
+        const askWhilePending = await mcpCall(epMutex1, 'agentdeck_ask_user', {
+          questions: [{ question: '能问吗', options: [{ label: 'A' }] }]
+        }, 1630)
+        check(
+          askWhilePending.isError && askWhilePending.payload.ok === false && askWhilePending.payload.accepted === false,
+          `16C[${proto}]：存在在途派单时 ask_user 互斥拒绝不变（ok:false + accepted:false）`
+        )
+        hostPending = []
+        const askClean = await mcpCall(epMutex1, 'agentdeck_ask_user', {
+          questions: [{ question: '现在能问吗', options: [{ label: 'A' }] }]
+        }, 1631)
+        const dispAfterAsk = await mcpCall(epMutex1, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '问完再派' }, 1632)
+        check(
+          !askClean.isError && askClean.payload.ok === true && askClean.payload.accepted === true
+          && dispAfterAsk.isError && dispAfterAsk.payload.ok === false && dispAfterAsk.payload.accepted === false,
+          `16C[${proto}]：ask_user 受理后 dispatch_worker 互斥拒绝不变`
+        )
+      }
+
+      // 16D：四条回灌 builder 路径（常规/提前失败/拒单/预算收尾）响应 collabProtocol 快照（验收 33 builder 级；runner 联调待领队合入 2B 后执行）
+      const pendingList = [{ worker: '队员01', title: '子单A', status: 'running' }]
+      const fbNormalB1 = promptsMod.buildMcpReportFeedback('报告', '', { mode: 'normal', collabProtocol: 'b1' })
+      const fbRejectsB1 = promptsMod.buildMcpReportFeedback('报告', '拒单', { mode: 'rejects', collabProtocol: 'b1' })
+      const fbFinalB1 = promptsMod.buildMcpReportFeedback('报告', '', { mode: 'final', collabProtocol: 'b1' })
+      const fbFinalLeg = promptsMod.buildMcpReportFeedback('报告', '', { mode: 'final', collabProtocol: 'legacy' })
+      const fbRejPromptB1 = promptsMod.buildMcpRejectionFeedbackPrompt(['to="X"：拒因'], '队员01', undefined, pendingList, { collabProtocol: 'b1' })
+      const fbEarlyB1 = promptsMod.buildMcpEarlyFailureFeedback('失败报告', pendingList, '', { collabProtocol: 'b1' })
+      const fbEarlyBudgetB1 = promptsMod.buildMcpEarlyFailureFeedback('失败报告', pendingList, '', { budgetExhausted: true, collabProtocol: 'b1' })
+      const strictMixedClause = '本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复'
+      check(
+        [fbNormalB1, fbRejectsB1, fbRejPromptB1, fbEarlyB1, fbEarlyBudgetB1].every((t) => t.includes('不产生写入') && t.includes('只读') && t.includes(strictMixedClause))
+        && fbRejPromptB1.includes('请勿现在输出最终总结')
+        && fbEarlyB1.includes('请勿现在输出最终任务总结')
+        && fbEarlyBudgetB1.includes('预算收尾')
+        && fbFinalB1 === fbFinalLeg,
+        '16D：四条回灌路径 builder 级均正确响应 collabProtocol 快照（预算收尾两态一致，其余含只读协作与混合回合从严条款；runner 联调待合入 2B）'
+      )
+    } finally {
+      if (savedB1Env === undefined) delete process.env.AGENTDECK_B1_READONLY_COLLAB
+      else process.env.AGENTDECK_B1_READONLY_COLLAB = savedB1Env
+      await srv16.close()
+    }
+  }
+
+  // ================= 17. 统一回执最小集（9 工具）、dispatch_worker 透传、writeScope 解析容错与 B1 只读继续模拟（验收 36 / 37） =================
+  console.log('17. 统一回执最小集、writeScope 解析容错、worker_reviews 快照与 B1 只读继续模拟：')
+  {
+    const srv17 = new mcpMod.McpDelegationServer()
+    const capturedCalls17 = []
+    let dispatchResultFactory = (call) => ({
+      ok: true,
+      childId: 'c_17',
+      worker: call.to,
+      status: 'queued',
+      isolatedWorktree: true,
+      dispatchId: 'dsp_17_imm',
+      adopted: true,
+      warnings: ['范围预警：与在途单重叠（模拟）']
+    })
+    const workerReviewSnapshotData = [
+      {
+        id: 'w1',
+        name: '队员01',
+        isPrototype: false,
+        scope: 'workspace',
+        locked: false,
+        summary: { total: 3, passed: 2, failed: 1, failureRate: 1 / 3 },
+        recentRecords: [{ ts: 1, childTaskId: 'c1', verdict: 'pass' }]
+      }
+    ]
+    const makeBinding17 = (taskId, runId, overrides = {}) => ({
+      taskId,
+      runId,
+      isActive: () => overrides.active ?? true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId,
+        title: taskId,
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: [{ id: 'w1', name: '队员01', backend: 'codex' }],
+        consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
+        remainingRounds: 6,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: true,
+        canInvestigate: true,
+        hasInvestigateTool: true,
+        canAskUser: true,
+        canHandoff: true,
+        canConcludeRelay: true,
+        canBorrow: true,
+        borrowableAgents: [{ name: '编外专家', backend: 'codex', sharedWorkspace: false }],
+        canConveneCouncil: true,
+        collabProtocol: 'b1',
+        ...(overrides.snap ?? {})
+      }),
+      askUser: () => overrides.askUserResult ?? { ok: true, questionId: 'q_17' },
+      dispatchWorker: async (call) => {
+        capturedCalls17.push(call)
+        return dispatchResultFactory(call)
+      },
+      followupWorker: async (call) => overrides.followupResult ?? { ok: true, childId: call.childTaskId, worker: '队员01', status: 'queued', isolatedWorktree: true },
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => overrides.handoffCheck ?? { ok: true },
+      describePendingAsyncWork: () => overrides.pendingAsyncWork ?? [],
+      workspaceMemory: {
+        getIndex: async () => [{ id: 'mem_1', category: 'decision', title: '约定', refs: [], pinned: false, freshness: { state: 'fresh' } }],
+        read: async () => ({ ok: true, entries: [], missingIds: [] }),
+        search: async () => ({ ok: true, entries: [{ id: 'mem_1', category: 'decision', title: '约定', content: '只读核实', refs: [], pinned: false, freshness: { state: 'fresh' } }] }),
+        upsert: async () => ({ ok: true }),
+        delete: async () => ({ ok: true })
+      },
+      teamEvolution: {
+        getReviews: () => ({ ok: true, workers: workerReviewSnapshotData }),
+        cloneWorker: async () => ({ ok: false, error: 'noop' }),
+        tuneWorker: async () => ({ ok: false, error: 'noop' }),
+        retireWorker: async () => ({ ok: false, error: 'noop' }),
+        togglePrototype: async () => ({ ok: false, error: 'noop' })
+      },
+      innerCouncil: {
+        convene: async (req) => overrides.councilResult ?? {
+          ok: true,
+          council: { id: 'ccl_17', topic: req.topic, plannedRounds: 1, members: [{ id: 'm1', name: req.members[0].name, backend: 'claude', taskId: 'tm_17' }] }
+        }
+      }
+    })
+
+    // 17A：九个异步协作工具成功与拒绝统一回执（ok + accepted + nextStep / ok:false + accepted:false + error）
+    const epOk = await srv17.registerRun(makeBinding17('t_unified_ok', 'run_uok'))
+    const okReceipts = {
+      dispatch: await mcpCall(epOk, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '开发A' }, 1701),
+      followup: await mcpCall(epOk, 'agentdeck_followup_worker', { childTaskId: 'c_17', prompt: '补测' }, 1702),
+      investigate: await mcpCall(epOk, 'agentdeck_investigate', { to: '队员01', prompt: '核查' }, 1703),
+      consult: await mcpCall(epOk, 'agentdeck_consult_captain', { to: '顾问甲', prompt: '复核' }, 1704),
+      borrow: await mcpCall(epOk, 'agentdeck_borrow_worker', { to: '编外专家', mode: 'readonly', prompt: '审码' }, 1705),
+      council: await mcpCall(epOk, 'agentdeck_convene_council', { topic: '会诊', members: [{ name: '红队', prompt: '审查' }] }, 1706),
+      handoff: await mcpCall(epOk, 'agentdeck_handoff_phase', { start: 'parked', brief: '阶段2' }, 1707),
+      conclude: await mcpCall(epOk, 'agentdeck_conclude_relay', { status: 'paused', summary: '等待确认' }, 1708)
+    }
+    const epAskOk = await srv17.registerRun(makeBinding17('t_unified_ask_ok', 'run_uaok'))
+    okReceipts.askUser = await mcpCall(epAskOk, 'agentdeck_ask_user', {
+      questions: [{ question: '方案？', options: [{ label: 'A' }, { label: 'B' }] }]
+    }, 1709)
+    check(
+      Object.values(okReceipts).every((r) => !r.isError && r.payload.ok === true && r.payload.accepted === true && typeof r.payload.nextStep === 'string' && r.payload.nextStep.length > 0),
+      '17A：全部 9 个异步协作工具受理成功均返回 ok:true + accepted:true + 非空 nextStep'
+    )
+    check(
+      typeof okReceipts.handoff.payload.note === 'string'
+      && okReceipts.handoff.payload.nextStep === okReceipts.handoff.payload.note
+      && typeof okReceipts.conclude.payload.note === 'string'
+      && okReceipts.conclude.payload.nextStep === okReceipts.conclude.payload.note,
+      '17A：handoff_phase 与 conclude_relay 保留 note 并补同文 nextStep'
+    )
+    check(
+      okReceipts.dispatch.payload.dispatchId === 'dsp_17_imm'
+      && okReceipts.dispatch.payload.adopted === true
+      && Array.isArray(okReceipts.dispatch.payload.warnings)
+      && okReceipts.dispatch.payload.warnings[0] === '范围预警：与在途单重叠（模拟）',
+      '17A：dispatch_worker 回执透出绑定返回的 dispatchId、adopted 与 warnings'
+    )
+
+    // 9 个工具拒绝回执（参数缺失 / 能力禁用）均含 ok:false + accepted:false + error
+    const epRej = await srv17.registerRun(makeBinding17('t_unified_rej', 'run_urej', {
+      snap: { canConsult: false, canInvestigate: false, canBorrow: false, canConveneCouncil: false, canHandoff: false, canConcludeRelay: false, canAskUser: false, remainingRounds: 0 }
+    }))
+    const rejReceipts = {
+      dispatch: await mcpCall(epRej, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '被拒' }, 1711),
+      followup: await mcpCall(epRej, 'agentdeck_followup_worker', { childTaskId: 'c1', prompt: '被拒' }, 1712),
+      investigate: await mcpCall(epRej, 'agentdeck_investigate', { to: '队员01', prompt: '被拒' }, 1713),
+      consult: await mcpCall(epRej, 'agentdeck_consult_captain', { to: '顾问甲', prompt: '被拒' }, 1714),
+      borrow: await mcpCall(epRej, 'agentdeck_borrow_worker', { to: '编外专家', prompt: '被拒' }, 1715),
+      council: await mcpCall(epRej, 'agentdeck_convene_council', { topic: '被拒', members: [{ name: 'A', prompt: 'P' }] }, 1716),
+      askUser: await mcpCall(epRej, 'agentdeck_ask_user', { questions: [{ question: '被拒', options: [{ label: 'A' }] }] }, 1717),
+      handoff: await mcpCall(epRej, 'agentdeck_handoff_phase', { start: 'auto', brief: '被拒' }, 1718),
+      conclude: await mcpCall(epRej, 'agentdeck_conclude_relay', { status: 'all_done', summary: '被拒' }, 1719)
+    }
+    check(
+      Object.values(rejReceipts).every((r) => r.isError && r.payload.ok === false && r.payload.accepted === false && typeof r.payload.error === 'string' && r.payload.error.length > 0),
+      '17A：全部 9 个异步协作工具拒绝均返回 ok:false + accepted:false + 非空 error'
+    )
+
+    // pending 分支同样透出 dispatchId / adopted / warnings；无 warnings 时省略 warnings 键
+    const epWs = await srv17.registerRun(makeBinding17('t_ws_parse', 'run_ws'))
+    capturedCalls17.length = 0
+    dispatchResultFactory = (call) => ({
+      ok: true,
+      pending: true,
+      worker: call.to,
+      status: 'preparing',
+      isolatedWorktree: true,
+      dispatchId: 'dsp_17_pend',
+      adopted: true
+    })
+    const pendClean = await mcpCall(epWs, 'agentdeck_dispatch_worker', {
+      to: '队员01',
+      prompt: '正常带范围',
+      writeScope: ['src\\main\\a.ts', './src/shared/'],
+      leaderWriteScope: ['docs/plan/']
+    }, 1720)
+    const cleanCall = capturedCalls17.shift()
+    check(
+      !pendClean.isError && pendClean.payload.ok === true && pendClean.payload.accepted === true && pendClean.payload.pending === true
+      && pendClean.payload.dispatchId === 'dsp_17_pend' && pendClean.payload.adopted === true
+      && !('warnings' in pendClean.payload)
+      && JSON.stringify(cleanCall.writeScope) === JSON.stringify(['src/main/a.ts', 'src/shared/'])
+      && JSON.stringify(cleanCall.leaderWriteScope) === JSON.stringify(['docs/plan/']),
+      '17B：合法 writeScope/leaderWriteScope 归一透传进 DelegateCall，无预警时省略 warnings 键，pending 分支透传 dispatchId/adopted'
+    )
+
+    // 17B：writeScope / leaderWriteScope 非数组、非字符串、非法路径、超长、超 32 项均不拒单且写入 warnings
+    dispatchResultFactory = (call) => ({ ok: true, childId: 'c_ws', worker: call.to, status: 'queued', isolatedWorktree: true })
+    const nonArrayRes = await mcpCall(epWs, 'agentdeck_dispatch_worker', {
+      to: '队员01',
+      prompt: '非数组范围',
+      writeScope: 'src/a.ts',
+      leaderWriteScope: 42
+    }, 1721)
+    const nonArrayCall = capturedCalls17.shift()
+    check(
+      !nonArrayRes.isError && nonArrayRes.payload.ok === true && nonArrayRes.payload.accepted === true
+      && !('writeScope' in nonArrayCall) && !('leaderWriteScope' in nonArrayCall)
+      && Array.isArray(nonArrayRes.payload.warnings) && nonArrayRes.payload.warnings.length === 2
+      && nonArrayRes.payload.warnings.every((w) => w.includes('范围预警')),
+      '17B：writeScope/leaderWriteScope 为非数组时不拒单、不写入 DelegateCall、写入范围预警'
+    )
+
+    const mixedInvalidRes = await mcpCall(epWs, 'agentdeck_dispatch_worker', {
+      to: '队员01',
+      prompt: '混合非法项',
+      writeScope: [123, null, '../escape.ts', '/abs/x.ts', 'C:\\win\\a.ts', 'src/*.ts', '   ', 'x'.repeat(201), 'src\\ok.ts', './src/dir/'],
+      leaderWriteScope: ['../bad', 99]
+    }, 1722)
+    const mixedInvalidCall = capturedCalls17.shift()
+    check(
+      !mixedInvalidRes.isError && mixedInvalidRes.payload.ok === true && mixedInvalidRes.payload.accepted === true
+      && JSON.stringify(mixedInvalidCall.writeScope) === JSON.stringify(['src/ok.ts', 'src/dir/'])
+      && !('leaderWriteScope' in mixedInvalidCall)
+      && Array.isArray(mixedInvalidRes.payload.warnings) && mixedInvalidRes.payload.warnings.length === 2
+      && mixedInvalidRes.payload.warnings[0].includes('8 条非法项')
+      && mixedInvalidRes.payload.warnings[1].includes('2 条非法项'),
+      '17B：非字符串/穿越/绝对路径/盘符/通配符/超长项全部丢弃并预警、保留合法项、不拒单'
+    )
+
+    const over32 = Array.from({ length: 35 }, (_, i) => `src/f${i}.ts`)
+    dispatchResultFactory = (call) => ({
+      ok: true,
+      childId: 'c_cap',
+      worker: call.to,
+      status: 'queued',
+      isolatedWorktree: true,
+      warnings: ['范围预警：1', '范围预警：2', '范围预警：3', '范围预警：4', '范围预警：5']
+    })
+    const capRes = await mcpCall(epWs, 'agentdeck_dispatch_worker', {
+      to: '队员01',
+      prompt: '超32项且超5条预警',
+      writeScope: over32
+    }, 1723)
+    const capCall = capturedCalls17.shift()
+    check(
+      !capRes.isError && capCall.writeScope.length === 32
+      && Array.isArray(capRes.payload.warnings) && capRes.payload.warnings.length === 5
+      && capRes.payload.warnings[4].includes('另 2 条'),
+      '17B：writeScope 超 32 项截断并预警，合并预警超 5 条截断并标「另 N 条」'
+    )
+
+    // 17C：worker_reviews 快照不变（不增 accepted / nextStep）
+    const wrRes = await mcpCall(epWs, 'agentdeck_worker_reviews', {}, 1724)
+    check(
+      !wrRes.isError
+      && JSON.stringify(Object.keys(wrRes.payload).sort()) === JSON.stringify(['ok', 'scope', 'workers'])
+      && JSON.stringify(wrRes.payload.workers) === JSON.stringify(workerReviewSnapshotData),
+      '17C：worker_reviews 返回快照保持原字段集合（不增 accepted / nextStep）'
+    )
+
+    // 17D：B1 只读继续 MCP 层模拟（验收 37 MCP 层；端到端真实 runner 联调待领队合入 2B 后执行）
+    let simPending = []
+    let finishWorker = null
+    const workerDonePromise = new Promise((resolve) => { finishWorker = resolve })
+    const epSim = await srv17.registerRun(makeBinding17('t_b1_readonly_sim', 'run_sim_1', {
+      get pendingAsyncWork() { return simPending }
+    }))
+    srv17.setActiveReports('t_b1_readonly_sim', 'run_sim_1', [
+      { seq: 1, childId: 'c_prev', worker: '队员01', title: '上轮报告', status: 'done', fullText: '历史只读参考内容', reviewable: false }
+    ])
+    dispatchResultFactory = (call) => {
+      simPending = ['在途派单(c_sim_2)']
+      setTimeout(() => { finishWorker({ childId: 'c_sim_2', text: '子单并发完成交付' }) }, 20)
+      return { ok: true, childId: 'c_sim_2', worker: call.to, status: 'running', isolatedWorktree: true, dispatchId: 'dsp_sim_2' }
+    }
+    const simDisp = await mcpCall(epSim, 'agentdeck_dispatch_worker', { to: '队员01', prompt: '并发实现模块 B' }, 1730)
+    // 同回合子单仍在执行及完成期间，领队继续调用只读工具（context / memory_search / read_report）不被打断
+    const simCtx = await mcpCall(epSim, 'agentdeck_context', {}, 1731)
+    const simMem = await mcpCall(epSim, 'agentdeck_memory_search', { query: '约定' }, 1732)
+    const simRead = await mcpCall(epSim, 'agentdeck_read_report', { seq: 1 }, 1733)
+    const simAskBlocked = await mcpCall(epSim, 'agentdeck_ask_user', { questions: [{ question: '中断问？', options: [{ label: 'A' }] }] }, 1734)
+    const settledWorker = await workerDonePromise
+    simPending = []
+    // 回合末单次回灌登记
+    srv17.setActiveReports('t_b1_readonly_sim', 'run_sim_1', [
+      { seq: 2, childId: settledWorker.childId, worker: '队员01', title: '并发实现模块 B', status: 'done', fullText: settledWorker.text, reviewable: true }
+    ])
+    const simCtxAfter = await mcpCall(epSim, 'agentdeck_context', {}, 1735)
+    check(
+      !simDisp.isError && simDisp.payload.dispatchId === 'dsp_sim_2' && simDisp.payload.nextStep.includes('不产生写入')
+      && !simCtx.isError && !simMem.isError && simMem.payload.entries.length === 1
+      && !simRead.isError && simRead.payload.content === '历史只读参考内容'
+      && simAskBlocked.isError && simAskBlocked.payload.accepted === false
+      && simCtxAfter.payload.activeReports.length === 1 && simCtxAfter.payload.activeReports[0].seq === 2,
+      '17D：B1 只读继续 MCP 层模拟通过（派单后同回合只读查询不被打断、ask_user 仍互斥、子单结束后单次回灌；端到端联调待合入 2B）'
+    )
+
+    await srv17.close()
   }
 
   if (failures > 0) {

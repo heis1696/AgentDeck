@@ -176,6 +176,7 @@ export function registerIssueIpc(ctx: IpcContext) {
       const existingSuccessor = findHandoffSuccessor(ctx.store.list(), { id: task.id, issueId })
       if (existingSuccessor) {
         if (existingSuccessor.transfer?.toAgentId === target.id) {
+          ctx.runner.invalidateRecoveryTicket?.(task.id)
           return { ok: true, issue: ctx.issueStore.issueForTask(existingSuccessor), task: existingSuccessor, taskId: existingSuccessor.id }
         }
         return { ok: false, error: '该任务已被更新的执行取代，请在 Issue 最新执行上发起转接' }
@@ -257,6 +258,9 @@ export function registerIssueIpc(ctx: IpcContext) {
         ...(parsed.startNow === false ? { parked: true } : {})
       })
       if (!committed.ok) return { ok: false, error: committed.error }
+
+      // 转接成功（含复用已有后继）后显式作废源 Task 恢复交接票据，不依赖后继当前状态推断
+      ctx.runner.invalidateRecoveryTicket?.(task.id)
 
       const created = committed.task
       if (!committed.created) {

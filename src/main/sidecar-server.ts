@@ -22,7 +22,8 @@ const INTERNAL_TASK_FIELDS = [
   'dispatchId',
   'requestSpanId',
   'segmentId',
-  'dispatchLedger'
+  'dispatchLedger',
+  'delegateOwnerRunId'
 ] as const
 function assertNoInternalIdentity(input: JsonRecord): void {
   const found = INTERNAL_TASK_FIELDS.filter((field) => input[field] !== undefined)

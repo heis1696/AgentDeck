@@ -1,6 +1,6 @@
 # 协作调度可见性与安全并行演进方案
 
-> 文档日期：2026-12-21　｜　状态：**P-0 已提交（`15d809e`）；P-1 已并入 main（`8d26f60`），两处遗留的修复在主工作区待提交，记录见 §5.4**
+> 文档日期：2026-12-21　｜　状态：**P-0 已提交（`15d809e`）；P-1 已并入本地 main（`a77585d`，含两处遗留修复，记录见 §5.4）；P-2 施工完成，切口见 §5.5，记录见 §5.6**
 > 核查基线：`main @ 189800a`（v0.48.0）；定稿时 HEAD 为 `f36992a`，两者之间只改了 renderer 的 Agent 分组界面，本方案涉及的 runner、git、prompts、MCP 文件无差异。
 > 执笔：Claude大小姐（领队）　｜　联合讨论：Astra大人（咨询 `cns_mxwvqo9w_29ea75`，R1–R3；R3 终审结论「有条件通过，可进入 P-0 施工」，所列条件已在本稿修订）
 > 输入材料：《改动推荐（原文）》《AgentDeck 多智能体协作优化建议》（均为领队 Agent 使用视角，自述未审计平台内部实现）
@@ -113,7 +113,7 @@ requestSpanId        一次用户普通输入（平台可可靠识别的输入�
 两条实现约束：
 
 - **`dispatchId` 是身份，不天然是幂等键。** 必须保留「稳定请求键 → `dispatchId`」映射，相同工具请求重试时取回既有受理记录，而不是每次新建身份。
-- **稳定请求键必须有有效域。** 不能退化为 `to + prompt` 的全局持久去重，否则不同用户需求里有意重复的同一工作会被吞掉。键限定在原请求所属跨度、逻辑派单身份与恢复谱系内；显式新派单与旧请求重试必须可区分。
+- **稳定请求键必须有有效域。** 不能退化为 `to + prompt` 的全局持久去重，否则不同用户需求里有意重复的同一工作会被吞掉。键限定在原请求所属跨度、逻辑派单身份与恢复谱系内；显式新派单与旧请求重试必须可区分。P-2 的区分规则（§5.5.1）：同一所有权域内同键一律视为重试，跨域是新派；同域内不支持「显式再派一份一模一样的」，重做走原单追问或改写指令。
 - **受理记录先于子单存在。** `pending` 返回时子 Task 可能尚未创建，记录先落领队 Task 的持久化派单账，建单完成后再关联 `childTaskId`。
 - **批次没有显式开启入口。** 同一回合默认只有一个批次；需要新基线或新约定版本时，结束本回合，下一个委派回合自动起新批。不为此新增工具。
 - **P-1 只建立身份与映射，不改运行语义。** 实际建单去重与跨 Run 所有权行为到 P-2 才切换。
@@ -873,7 +873,443 @@ P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegat
 - **每次受理多两到三次整份任务索引写入**（受理、结算、子单启动时的执行尝试）。队员在一次取证里量到 9 次合计 97 毫秒，没有做系统的耗时对照。
 - **稳定请求键仍只是候选键**，`taskType` 与 `dispatchDecision` 仍只有 MCP 通道可填（见 §5.3 偏差 3、8）。
 - 前两项在 P-1 并回 main 后另派一张小单修复（N基米，审核通过），断言落在 `scripts/smoke-dispatch-runtime.mjs`（a–d）与 `scripts/smoke-ui-dispatch-fact.mjs`（e–f）。
-- **`smoke:dispatch-runtime` 断言 21b 偶发失败。** 主工作区复验时第一次跑「持续账写失败」两条断言失败，之后连续 19 次通过，失败那次没有留下细节。该用例的领队任务没有 `continuesFrom`，不经过本次修复的判定；原因未查清，可能是 50 毫秒快答窗口下的时序问题，P-2 动这块时应先把它查实。
+- **`smoke:dispatch-runtime` 断言 21b 偶发失败。** 主工作区复验时第一次跑「持续账写失败」两条断言失败，之后连续 19 次通过，失败那次没有留下细节。该用例的领队任务没有 `continuesFrom`，不经过本次修复的判定；原因未查清，可能是 50 毫秒快答窗口下的时序问题，P-2 动这块时应先把它查实。（P-2 开工前已查，结论见 §5.5.0）
+
+### 5.5 P-2 施工切口
+
+> 核对基线：`main @ a77585d`。证据来自三份只读调查——审码判官 `inv_1`（所有权、退出路径、审核与集成窗口）、N基米 `inv_2`（B1 文案、字节锁、C v1 落点、回执形状）、大D老师 `inv_3`（21b）——与 Astra 复核（咨询 `cns_mxy3wc2n_f1b09f`，R5 结论「需修订」，八项必改 M1–M8；R6 结论「补入六项后即可按既定拓扑派发」，R6-1～R6-6 与追加断言 43–50；均已并入本节）。领队抽查过 `child-spawner.ts:304-600`、`runner.ts:1361-1368`、`:2799-2832`、`:6489-6545`、`:7261-7347`、`:7640-7700`、`delegate-ledger.ts:220-237`、`smoke-dispatch-runtime.mjs:755-905`。标「待施工确认」的由队员核对后写进报告。
+
+**定位：P-2 第一次改运行语义，只改三件事。** ①受理已落账的 MCP 开发单，在领队故障或被新输入取代时不再连坐撤销，经一次明确的「恢复交接」由同任务下一个 Run 收编；②MCP 领队派单后可以继续做只读工作；③派单可声明写入范围，重叠时预警。其余通道（Prompt 协议、借调、调查、原单追问、会议、咨询）的运行语义与文案保持现行。
+
+**底线**（Astra R5）：凡是不能证明仍有资格自动恢复的交付，宁可保留现场、提示核对，也不重新赋予审核与集成权。
+
+#### 5.5.0 开工前查实：21b
+
+- 复现：主工作区 `a77585d` 上连跑 30 次，全部通过；连同 P-1 复验的 20 次，累计 50 次失败 1 次，失败那次没有留下现场。
+- 分析（`inv_3`）：本用例 `workdir` 为空，建单链全在微任务里完成，50 毫秒窗口从未触发，pending 分支到不了；`mutateCalls` 在当前写账次序下是确定的。两条断言同时失败，只能是领队没有正常结束或没有回灌。最可能是 Windows 下存储写偶发失败（rename `EPERM` 或锁超时），回合末事件批提交失败后回合被改写为失败（`turn-events.ts:343-360` → `failTask`），子单被连坐撤销；其次是机器忙时 20 秒的 `waitTerminal` 超时。
+- 结论：**现有证据没有定位到账逻辑缺陷，优先排查事件持久化与超时，原因保留未决。** 不阻塞开工。单 2B 处置三项：①用例 21 失败时打印 `fin`、子单状态、`ackPayload`、回灌次数、跨度与 stderr 关键日志；②失败注入改为按事件判定（领队首个跨度建立后的第一次受理写），不靠全局序号——P-2 会新增账写，原序号必然错位；③产品加固：`dispatchWorker` 的 `.catch` 里 `recordDelegateRejection` 隔离异常（`runner.ts:2804-2807`）；子单已落盘后 `guardedNote` 写事件失败，不得让子单停在 queued 不入队（`child-spawner.ts:977-979`）。
+
+#### 5.5.1 受理成功与去重有效域
+
+**D1 受理成功的口径**
+
+- 只有账里**确实存在**该 `dispatchId` 的受理记录，派单才享受切片 1 的保护。
+- 现状：`recordAccepted` 首写失败时，补写（`runner.ts:844`）只做跨度投影与 `degraded` 标记，并不重放受理；`:859` 返回首次结果。P-2 改为：在 `recordAccepted` 专属路径用**同一个 `dispatchId`** 幂等重试一次受理写，以最终提交的账里有匹配记录为成功条件；仍失败则返回 `null`，派单照常建单（P-1 红线 4 不变），回执不带 `dispatchId`，按旧语义处置。现有 `degraded` 标记保留（`smoke-dispatch-runtime.mjs:899`）。
+- 受理成功、关联写失败（`runner.ts:942` 的 `recordLinked` 是尽力写）：记录会停在 `accepted` 而子单已在跑。凡需要判断「未关联」的地方，先用子单的 `dispatchId` 反查；唯一匹配则修复关联，多条匹配或证据不足则隔离。不得把所有未 `linked` 的记录当作可放弃、可重派。
+
+**去重有效域**
+
+| 情形 | 判定 |
+| --- | --- |
+| 同一 Run 内原样重发 | 维持现状：内存互斥键与落盘 `dedupeKey` 都含 `runId`，字符串逐字节不变（断言 20a、20b） |
+| 经恢复交接收编之后、同一跨度里原样重发（自动重试、手动重跑、Goal 同会话续轮） | 新 Run 继承被收编记录的去重域：同 `requestKey`（本身含跨度）且记录当前 owner 为本 Run，命中即返回既有身份（回执 `deduplicated: true`、`adopted: true`），不新建 |
+| 新跨度（失败后的用户续聊、立即发送） | 新派。被收编的交付以 `observe` 模式登记（见 §5.5.2「恢复登记模式」），只获得等待、读取与追问权，恢复提示列出它们；原始归档身份不变 |
+| 上一 Run 正常结束后的新 Run（断言 20c）、宿主重启后（断言 20d、20e） | 新派，维持现状 |
+
+**产品语义（修订 §3.3）**：同一所有权域内，完全相同的请求一律视为重试，不支持「显式再派一份一模一样的」。这是把今天同一 Run 内已有的语义延伸到恢复交接之后；确实要重做，用原单追问或改写指令。本阶段不新增输入参数，`tools/list` 零增量；回执补 `dispatchId` 只用于对账与恢复提示引用，不作输入凭据。§5.3 偏差 8 按此语义关闭。
+
+**先重发、后收编的竞态**：新 Run 受理一个 MCP 派单之前，若本 Run 持有恢复交接，且交接来源 Run 名下有同 `requestKey`、仍为 `accepted` 的记录，先对账这次旧建单：
+
+- **不从新调用反推旧互斥键**。互斥键用原始 `call.to`（`child-spawner.ts:311`），而目标解析不区分大小写、也允许按 backend 匹配（`:451`），`requestKey` 用解析后的 agentId（`dispatch-ledger.ts:26`）——`to="alpha"` 与 `to="Alpha"` 稳定键相同、互斥键不同。改为宿主内维护 `dispatchId → 原建单 Promise` 索引，原互斥公式与公开签名不变。
+- 取到旧 Promise：等它结算，重跑一次该记录的收编判定，再决定复用既有子单，还是在旧记录已 `abandoned` 时新建。等待结束后重新核对新 Run 的 claim，等待期间失权的调用不得继续派单。
+- 取不到旧 Promise、账仍是 `accepted`：先用 `dispatchId` 反查子单与关联状态；证据不足时不新建，具名拒单（原因含旧 `dispatchId`，提示稍后原单追问或改写指令）。
+- 等待期间快答超窗：照常回 pending，但最终身份未定时**省略 `dispatchId`**，不得把可能被废弃的旧身份当作受理成功返回。
+
+这里是 P-2 唯一新增的 `await`，只发生在有交接、同键、旧建单未结算三者同时成立时，仍在快答窗口竞速之内。
+
+#### 5.5.2 所有权切换（受理所有权切片 1）
+
+**字段**
+
+| 字段 | 语义 |
+| --- | --- |
+| 子 Task `delegateSourceRunId` | 不可变，表示来源 Run；renderer 分轮（`missionTreeModel.ts:172`）与迁移不动 |
+| 子 Task `delegateOwnerRunId?`（新） | 当前有效 owner，缺省等于来源；所有归属判定统一经 `effectiveDelegateOwner(child)` |
+| `DispatchRecord.ownerRunId?`（新） | 缺省等于 `originRunId` |
+| `DispatchRecord.protectable?: true`（新） | P-2 受理时写入，表示具备恢复屏障能力；P-1 旧记录没有，一律不自动收编 |
+| `DispatchRecord.adoptions?`（新） | 最近 4 次 `{ fromRunId, toRunId, at, trigger }` |
+| `DispatchRecord.barrier?`（新） | `{ childRunId, kind: 'review_started' \| 'integration_started', at }`，见下文「恢复屏障」 |
+| `DispatchRecord.isolated?`（新） | `{ reason, at }`；一经标记，任何 Run 不再自动收编 |
+| `TaskExpectation.delegateOwnerRunId`（新） | 依赖归属的条件写都带上，旧 Run 的写入在 CAS 层落空 |
+
+**保护资格**：记录 `channel === 'mcp'`、`protectable`、受理已提交，且子单当前所处的执行属于这条派单的原始执行谱系。按三类判定（R6-1）：
+
+| 子单现状 | 受保护的条件 |
+| --- | --- |
+| 首跑待领取的 queued（尚无 `runId`） | 非 holding、与记录唯一关联、`attempts` 为空，且子单自创建以来从未被领取（无 `startedAt`、`attempt` 为初始值）。并发槽位不足时合法排队的单属于这一类 |
+| 自动重试排队中的 queued 或 failed 退避 | 有明确证据表明是前一次执行的自动重试（自动重试重排会清掉 `runId`，`runner.ts:6075`，不能仅凭 `runId` 缺失推断），且**前驱执行本身受保护** |
+| 已有执行身份（running 或终态） | 当前 `runId` 在 `attempts` 里有记录，且沿谱系回溯到 `initial`：`initial` 受保护；`auto_retry` 继承其前驱的资格，不独立授权 |
+
+`followup`、`user_followup`、`rerun` 及其后的自动重试都不受保护；执行版本缺失、不匹配、谱系断裂时一律不受保护，按现行语义处置。注意现行 `kind` 判定以「是否已有尝试」定 `initial`（`runner.ts:1061`）：首跑尝试写账失败时，后续追问可能被误记成 `initial`。所以 2B 在尝试写账失败时要给该记录打污点（同屏障写失败），不让它之后获得保护。纯函数接受显式的排队与前驱证明，证据不足即拒绝。
+
+**恢复交接票据（M2）**
+
+宿主内存里的一次性票据 `{ taskId, fromRunId, trigger, createdAt, state }`，按精确的领队 Task ID 匹配，不按 Issue、family、segment 或会话查找。
+
+**签发条件**（R6-2）：领队名下存在 P-2 MCP 受理记录，且其中有可恢复的单，或有尚未结算、需要交接对账的 `accepted` 记录（例如只派了一张大仓建树单，收到 pending 就故障）。签票资格与子单自动收编资格是两件事：前者允许尚无子单的 `accepted`，后者仍按上面的严格资格。
+
+**签发时点**（R6-3）——一律在状态 CAS 成功之后、任何异步清理之前同步签发：
+
+1. 领队 Run 以失败结束（`failTask`，含后端故障、回合异常、看门狗判停、后台等待封顶或降级）：落在 `runner.ts:1367` 的失败条件写成功之后、`:1368` 撤销之前；
+2. 立即发送打断：落在 `cancel` 的取消条件写成功（`runner.ts:7691`）之后、`pipeline.settle`（`:7700`）与异步清理（`:7708`）之前，`fromRunId` 取被打断的 Run。不能等 `sendFollowUpNow` 拿到返回值再签——`:7701` 的注释已指出清理完成前就可能有其他重试使用这个 taskId。
+
+**三态生命周期**：`available → reserved(toRunId) → consumed`。
+
+- 新 Run 认领失败：不动票据。
+- 认领成功：预占，其他 Run 不能再消费。首跑在 `runner.ts:5450` 认领；续聊路径是先 arm（`:6340`）后认领（`:6350`），收编须在认领之后。
+- owner 尚未转移就启动失败（基线准备失败 `:5817`、`backend.start` 失败 `:5904`）：释放预占，回到 `available`。
+- owner 已转移后失败：旧票据转 `consumed`，由新失败的 Run 按签发条件签下一跳，不恢复旧票。连续失败时，新票不得覆盖仍在对账的旧建单（旧记录 owner 仍是上一跳，新票的来源要包含它）。
+
+**消费者**：同一领队 Task 下一个认领成功的 Run——自动重试、手动重跑、失败后的用户续聊、立即发送的续聊、Goal 同会话续轮（`goal-controller.ts:1049`、`:1170`）都算；消费时还须核对当前宿主支持该任务作为 MCP 领队恢复，不能只看 taskId。只收编 `ownerRunId === fromRunId` 的记录。
+
+**作废**：用户停止任务（running 的 `:7700`，以及 failed 退避与 queued 取消的 `:7645`、`:7661` 两条路径）、删除任务、源任务进入接力或转接处置、宿主重启。Goal 兜底新建的阶段 Task（`goal-controller.ts:1175`）、接力后继（`handoff.ts:56`）是不同的 Task，不继承票据。办公室、会议、咨询、脚内会议成员不是 MCP 领队（`runner.ts:753`、`:2319`），不签也不消费。
+
+**恢复登记模式**（R6-5）：
+
+| 模式 | 适用 | 权限 |
+| --- | --- | --- |
+| `full` | 消费票据的新 Run 与交付同属一个跨度（自动重试、手动重跑、Goal 同会话续轮） | 按现行规则等待、回灌、审核、集成 |
+| `observe` | 新 Run 开了新跨度（失败后的用户续聊、立即发送） | 可等待、可读取报告全文、可原单追问；**不进审核窗口，不进任何收尾直合或集成分支聚合候选** |
+
+反例：旧需求要实现 A，队员还在做；用户立即发送「不要 A，改做 B」；如果新 Run 以 `full` 收编 A，A 完成回灌后领队没有审核，收尾兜底会自动合入 A（`delegate.ts:1652` 只排除 fail，`:1664`、`:1785` 不要求显式 pass）。跨跨度继承交付不等于继承自动应用授权。领队要采纳 `observe` 交付，用原单追问：追问是本 Run 的普通执行，其报告按现行规则可审可合。
+
+这样，R1 正常结束 → R2 失败 → R3 只收编 R2 的记录；宿主重启后再失败，也捞不到重启前的历史。手动重跑无需改 `src/main/ipc/tasks.ts` 与 `sidecar-server.ts`：票据在失败那一刻签发，与之后怎么重排无关。
+
+与 Astra R5 的差异：Astra 建议把「普通续聊」排除在交接之外。本切口把「失败后的下一次认领」整体视为交接，因为失败后用户续聊是最常见的恢复方式，而且票据来自失败本身、来源 Run 明确，不存在跨代误收编。R6 接受这一偏差，条件是跨跨度的收编只用 `observe` 模式。
+
+**收编时点（M7）**：新 Run 在 `armDelegateSniffer`（`runner.ts:5732`，它会清空 `spawned`，`delegate-ledger.ts:79`）之后、第一个可调用工具的时点之前完成收编并登记；之后每个委派回合末收编之前再扫一次，兜住旧建单在首扫之后才落成的单。登记用新的按 `childId` / `dispatchId` 区分的恢复登记入口，不复用 `to + prompt` 键的 `registerExternalSpawn`（`delegate-ledger.ts:98-104` 同键不登记第二个，同文的历史单会互相覆盖）。
+
+**恢复屏障（M1）**
+
+「未送达」不能证明「未审核、未集成」：审核窗口在回灌发送前就已登记（`delegate.ts:1470`），回灌回合内可以 `submit_review` 并即时合入（`runner.ts:3149`、`:3184`），送达戳要到回合成功返回才盖（`delegate.ts:1512`）；集成分支聚合从 `reportedChildren` 取候选，不要求送达证明（`delegate.ts:1736-1885`）；降级聚合不一定写 `mergedIntoBranch`（`auto-merge.ts:465`、`:576`）；审核战绩允许写失败（`team-evolution.ts:146`）。
+
+所以改为正向屏障：在以下不可逆动作**之前**，按 `dispatchId + childRunId` 写 `barrier`——
+
+- MCP `submit_review` 应用裁决之前（`runner.ts:3149` 一带）；
+- 即时合入之前（`runner.ts:3184`）；
+- 收尾直合之前（`delegate.ts:1543-1663`）；
+- 集成分支聚合之前（`delegate.ts:1742-1885`）；
+- 合入重试与降级聚合之前（`auto-merge.ts`）。
+
+完整入口清单「待施工确认」，2B 报告必须逐处列出。
+
+已确认的入口（Astra R6，完整清单仍「待施工确认」）：
+
+| 路径 | 落点 | 处理 |
+| --- | --- | --- |
+| MCP 裁决 | `runner.ts:3149` | 裁决前写 `review_started` |
+| 即时合入 | `runner.ts:3184` | 进入共享合入函数前或函数内写 `integration_started` |
+| 常规收尾直合 | `delegate.ts:1669` | 在共享 `mergeChildToBase` 内覆盖 |
+| 集成分支聚合 | `delegate.ts:1885` | 每个参与的交付在首次变更前写 |
+| 聚合失败后的 detached 重试 | `delegate.ts:1894` | 复用同一屏障 |
+| 降级聚合 | `auto-merge.ts:465`、`:534` | 由共享入口提前覆盖 |
+| 集成分支重试 | `auto-merge.ts:684` | 确认聚合阶段已覆盖全部成员 |
+| 已有集成记录的手动应用 | `auto-merge.ts:853`、`:872` | 排查 `ownerChild` 可识别的交付，避免漏掉直接来源分支 |
+| Prompt 常规与预算收尾审核 | `delegate.ts:1543`、`:2898` | 保持原行为，普通 Prompt 单不承担屏障义务 |
+| 独立借调合入 | `runner.ts:4659` | 维持原行为 |
+
+**屏障是恢复资格记录，不是 Git 许可函数。** 共享入口先识别受保护的记录，其他通道直接旁路；找不到 `dispatchId`、旧记录没有 `protectable`、屏障写失败，都不得拒绝原有的 Prompt 或借调合入。新增的 owner 校验只约束发生过恢复交接的记录。
+
+失败关闭：
+
+- 屏障写失败时动作照常执行（不改变审核与合入的现行行为），但在宿主内存里给这条记录打污点。切片 1 只处理宿主内交接，内存污点足以兜住；宿主重启不收编。
+- 污点先于动作生效，挂在领队 Task 级别、独立于会话、外部建单账与单个 Run 的生命周期——工作流清扫（`runner.ts:1296`）与执行清扫（`:7703`）都发生在交接期间，不得顺带清掉污点。只在任务删除或宿主重启时消失。
+- 签票、消费以及收编事务提交前都要检查污点，有污点的记录一律隔离。
+- **损坏的恢复字段不能清洗成「无屏障」**：`barrier`、`isolated`、`ownerRunId`、`adoptions` 任一存在但形状非法，迁移清洗时把该记录降为不可恢复（记 `isolated`，原因「恢复字段损坏」），不得删掉字段后保留 `protectable`。
+
+**逐单资格**
+
+| 子单现状（且满足保护资格） | 处置 |
+| --- | --- |
+| holding，或记录未 `linked` 且子单反查不到 | 不收编。由旧建单按现行失活路径收口：记录转 `abandoned`，恢复提示写明「建单中被中止，需要可重派」 |
+| 记录未 `linked` 但子单反查唯一命中 | 先修复关联，再按下面各行判定 |
+| queued（非 holding）、running、failed 且在自动重试退避中 | 收编：转移 owner，登记进新 Run，回合末照常等待，整篇回灌，可审核 |
+| done 或 failed 终态、未送达、**无屏障、无污点**，且无 `worktree.mergedAt` / `mergedIntoBranch`、无 `gitOperation`、子分支不在 `integration.pendingBranches` | 收编：`full` 模式走常规回灌（`registerDelegateBatch` 全文、单号、版本期望），不是 400 字摘要；`observe` 模式只可读、可追问 |
+| done 或 failed 终态、未送达，但有屏障、污点，或上一行任一 Git 证据，或证据矛盾 | 隔离：记 `isolated`，保留现场；恢复提示列为「需人工核对」；任何 Run 不自动审核或集成 |
+| 已送达 | 只转移 owner，使原单追问与查询可用（追问仍须过 `childFollowUpGate`，`runner.ts:2524`）；不重新登记审核窗口，不进收尾兜底，不进等待集合；有屏障或污点的不转移 |
+| cancelled | 不收编，维持现行摘要 |
+
+**原子性**：在单个 `store.transaction` 内重读领队（新 claim 仍当前）、受理记录（owner 仍为票据来源、未隔离、无屏障）、子单（父单、`dispatchId`、当前 `runId` 与执行类型、状态、版本、送达戳、Git 租约），同时写子单 `delegateOwnerRunId` 与记录的 `ownerRunId`、`adoptions`。内存登记放在事务之后，登记前再核一次 owner。
+
+**旧 Run 失权（被取代冻结）**：所有依赖归属的写改按有效 owner 判定并进条件写——送达盖戳（`delegate-ledger.ts:345-352`、`runner.ts:6674`）、追问候选与追问闸（`runner.ts:2734`、`:2848`）、即时合入、收尾兜底与集成分支聚合的候选（`runner.ts:3179`、`delegate.ts:1543-1885`）、外部建单登记回调（`runner.ts:1779`、`:2809`）。立即发送最多只等旧执行两秒（`runner.ts:7325`），不能假设旧回调已全部退出，全靠 owner CAS 让它们落空。
+
+**领队退出路径**
+
+| 退出 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 后端故障、回合异常、看门狗判停（`failTask`） | `abandonEarlySpawns` 撤销外部建单账里 queued/running 的子单；`closeSession` 先清账时不撤（`runner.ts:1319`） | 跳过受保护的单，签发交接票据；Prompt、借调、未落账或不受保护的 MCP 单照旧撤 |
+| 用户停止整个任务（`cancel`，`user-stop`） | 级联取消全部子单（`runner.ts:672-674` 的 settle 钩子按父任务扫） | 不变，已收编的单同样取消；作废票据 |
+| 立即发送（`cancel`，`superseded`） | 与用户停止相同，级联取消 | `pipeline.settle` 传入显式的取消处置字段（`SettleContext` 新增，`issue-pipeline.ts:25`；现状 `runner.ts:7700` 没有传 `releaseCause`），不解析中文原因；钩子按被取消 Run 的有效 owner 筛选，跳过受保护的单，其余照旧取消；签发交接票据 |
+| 立即发送已取消旧 Run、新 Run 却没能启动（`runner.ts:7339`、`:7351`） | — | 受保护的单继续在跑，可在子单卡片上逐个停止（现有入口）；票据留给下一次认领，旧回调不能重新取得权限 |
+| 转接、接力 | 新 Task；源任务按现行停止或正常收尾 | 不变，跨 Task 收编不在切片 1 |
+| Prompt 协议半截输出 | 撤销 | 不变 |
+| 宿主重启 | 启动对账 | 不变，归切片 2 |
+
+**失败领队的停止入口**：领队失败后，`cancel` 对非 running、非待重试的任务直接拒绝（`runner.ts:7664`），界面在失败态也只显示「重试」（`TaskDetail.tsx:1292-1297`）。P-2 不做 renderer 改动，受保护的单经子单自身的停止入口停止。领队级停止入口记为遗留，留到有 UI 交付时按原型规则处理。
+
+**恢复提示**：`delegateRecoveryNotice` 增两段——「已收编 N 单（`dispatchId` 列表）：在跑的结束后、已完成的本回合末整篇回灌，勿重复派发」与「需人工核对 N 单」。已收编的单不再出现在 400 字摘要里。B1 开关不影响这段文案。
+
+**与 `ask_user` 的关系**：收编登记的单计入 `hasPendingSpawns`，新 Run 首回合有收编单在途时 `ask_user` 照现行互斥被拒。互斥规则本身不动。
+
+**已送达历史单的原样重发**（R5 #42）：命中去重域时只返回既有身份，不登记进等待集合、审核窗口或收尾集成候选，不会第二次回灌。
+
+#### 5.5.3 B1 只读协作协议
+
+**开关**：环境变量 `AGENTDECK_B1_READONLY_COLLAB`，`0` / `false` / `off` 回退，默认开启，不进用户设置；新模块 `src/main/collab-protocol.ts` 解析。**会话建立时采样一次**：MCP 侧在 `registerRun` 冻结进 `ActiveRunEntry`，`rebindOrRegisterRun` 复用标记时不刷新；runner 侧保存与常驻会话同生命周期的快照，经 `DelegationContext` 新字段传给委派循环。提示词、工具描述、回执、回灌指导读同一份快照，任何一处都不得另读环境变量。改开关只影响新会话（§3.1 原则 7）。
+
+**范围**：只限 MCP 协议领队、只限与 `dispatch_worker` 有关的文案。Prompt 协议、原单追问、调查、借调、会议、咨询、`ask_user`、接力、收官的文案两态都不变。
+
+**B1 开时的文案**（措辞由单 2C 在下列语义内定稿，领队审核）
+
+| # | 位置 | 改动前 | B1 语义 |
+| --- | --- | --- | --- |
+| 1 | `host.ts:293`（`buildHostFraming` MCP 段，也是外层 addendum 的唯一来源） | 本批派完结束回复，不轮询。 | 派完后可继续做不产生写入的自有工作（核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。 |
+| 2 | `host.ts:401`（`buildMcpDelegationBlock`） | 本批派完结束回复。 | 同 #1 |
+| 3 | `host.ts:193-194`（`buildFallbackMcpBrief`）、`host.ts:266-267`（接口先行，仅 MCP） | 派发后按现行协议结束回复，汇合后执行验收。 | 派发后可继续做只读准备，做完结束回复，汇合后执行验收。Prompt 协议保留原句 |
+| 4 | `mcp-delegation-server.ts:442`（`dispatch_worker` 描述） | 本批派完结束回复，不轮询。 | 派完可继续只读工作，做完结束回复，不轮询。 |
+| 5 | `mcp-delegation-server.ts:1181`、`:1196`、`:1197`（pending、去重、常规三条 `nextStep`） | ……本批全部派完后请直接结束当前回复 | 可继续提交本批其余派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌 |
+| 6 | 回灌 builder：`host.ts:583-584`（`buildMcpReportFeedback` 两档）、`:600`（`buildMcpRejectionFeedbackPrompt`）、`:624-625`（`buildMcpEarlyFailureFeedback`）；调用点 `delegate.ts:1490`、`:1496`、`:2563`、`:2857` 都必须传入快照 | 派完本批直接结束回复 / 处理完毕后直接结束本回合 | 派完或处理完后可做只读工作，再结束回复；同 #1 的混合回合从严条款 |
+
+约束：
+
+- 现有锁定短语保留（「失败单会先行回灌」「pending 已受理」「勿重复派发」「不要重复派发」「切勿当作失败重复派发」「不轮询」「请勿现在输出最终总结」）。
+- 文案里必须出现「只读」或「不产生写入」，不得出现任何允许写入的措辞，不得暗示有在途单时可以向用户提问。
+- `dispatch_worker` 描述增量不超过 63 字节。
+
+**冻结覆盖（M8）**：除 B1 快照外，同一会话还要冻结动态名单形态（`mcp-delegation-server.ts:429`）、反馈能力（`:525`）与借调暴露（`:838`），三处一起冻结，即 §5.4 遗留「`canBorrow` 中途翻转」。先写复现断言（修前应红），再修。
+
+**锁旧文案的断言**（`smoke-prompts.mjs:677-681`、`:685-688`；`smoke-mcp-delegation.mjs:1945`、`:1956`、`:1982`、`:1994`）：原断言内容不改，改为在回退态（开关关）下执行；另加 B1 态的同等强度断言锁新文案；Prompt 协议与非 `dispatch_worker` 工具两态都断言旧文案。回退态锁的是原文案与旧协议行为，不要求整个回执 JSON 与 P-1 逐字节相同——新增的 schema 属性与统一回执字段两态都在。这是本阶段唯一获批的旧断言形式调整，覆盖不减少。
+
+#### 5.5.4 C v1 写入范围预警
+
+- **schema**：`dispatch_worker` 增可选 `writeScope`、`leaderWriteScope`，均为 `{ type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 32 }` 加一句描述。静态属性，不随 B1 开关变化。
+- **归一**（新共享纯函数 `src/shared/write-scope.ts`）：反斜杠转 `/`，去 `./` 与重复分隔符；拒收绝对路径、盘符、`..`、通配符 `* ? [ ]`、空串；以 `/` 结尾视为目录前缀，否则是精确文件；比较键按平台决定大小写（win32 折叠）；非法项丢弃并进预警，不拒单。
+- **重叠**：文件与文件相等；目录前缀包含文件；两个目录前缀互为前缀。`src/a/` 不包含 `src/ab`。
+- **登记**：在 `spawnDelegateChildCore` 通过护栏与落盘查重之后、与 `recordAccepted` 同一同步栈内（第一个 `await gitRepositoryProbe` 之前，`child-spawner.ts:585-615`），经端口 `reserveWriteScope` 同步登记并取回预警。比对对象：本领队任务尚未结算的预约（内存，建单失败或中止即释放）；账中带 `writeScope` 且子单 queued/running 的记录；本批领队声明。命中只预警，不拒单。同键并发共享同一次受理，也共享同一次预约与预警。
+- **领队范围**：按 `batchId` 保存在 `TaskRunner`，随 Run 清理；首次非空声明绑定本批，同批再声明不同范围时预警「沿用首次声明」。派单带了 `writeScope`、本批却没有领队声明时，回执提示「未声明领队范围，未检测与领队的重叠」。
+- **持久化**：`DispatchRecord.writeScope`（归一后，最多 32 项）；领队声明不落账。
+- **回执**：统一 `warnings?: string[]`，最多 5 条，超出写「另 N 条」，一律称「范围预警」；同时写一条时间线系统注记。
+- **回灌越界清单**：子单声明了 `writeScope` 时，按 `worktree.baseSha`（有回放时即回放提交）到 `commitAllDetailed` 之后的 `branchHead`，实算 `git diff --name-only -z --no-renames`（`git.ts` 新增只读薄函数，重命名天然拆成新旧两条路径）。越界文件列进报告正文（`buildChildReportBody`，不动标题行），最多 20 个加计数。常规与提前失败回灌（`delegate.ts:1164-1340`）、预算收尾回灌（`:2651-2735`）两处都接。提交落盘失败或盘点失败时写「无法完整核验」，不写合规；共享工作区、无工作树、无基线时不算。
+- **不做 UI 组件**：只在回执、回灌正文与时间线系统注记里呈现（§4.C 原文；结构化展示属 C v2，归 P-3），本阶段不需要 HTML 原型与 `check:design`。
+
+#### 5.5.5 统一工具回执（最小集）
+
+对九个异步协作工具（`dispatch_worker`、`followup_worker`、`investigate`、`consult_captain`、`borrow_worker`、`convene_council`、`ask_user`、`handoff_phase`、`conclude_relay`）：
+
+- 受理成功时 `ok: true` 与 `accepted: true` 并存，缺哪个补哪个；拒绝时 `ok: false`、`accepted: false`、`error`。
+- 下一步统一叫 `nextStep`：`handoff_phase`、`conclude_relay` 保留 `note`，另补同文 `nextStep`。
+- 非致命提醒统一放 `warnings?: string[]`，没有时省略该键；`taskTypeIgnored` 保留。
+- `dispatch_worker` 回执补 `dispatchId`（受理已提交时）与 `adopted?: true`。来源是 2A 定义的**同步受理快照**：`ChildSpawner` 在受理、去重命中、收编命中时同步写入，按互斥键索引，同键并发的调用方读到同一份；`dispatchWorker` 在快答竞速之后读取，pending 回执也能带上。`spawnDelegateChild` 的公开签名与行为不变（smoke 直连）。
+- 不碰：`record_round`（`deepKeysEqual` 整包锁）、`worker_reviews` 对外投影、其余同步工具；不新增 `status` 枚举。
+
+#### 5.5.6 `tools/list` 字节
+
+- 增量只落在五类领队画像：`dispatch_worker` 描述约 +51～63 B，两个 schema 属性约 +260～350 B；其余五类画像 0 B。
+- `smoke-mcp-delegation.mjs`：
+  - 仿 `:892-894` 登记 `P2_*` 精确增量常量；
+  - 第 9 节 `leader-full` schema 总字节锁改为 `15116 + P-2 实测增量`；
+  - 第 7 节「小于压缩前基线」扣除 P-1 与 P-2 两次获批增量；
+  - 五类领队的 `maxToolsJsonBytes`、`maxInputSchemasJsonBytes`、顶层描述预算按 B1 开（默认态）实测值上调，余量不超过 5%；
+  - B1 关态另测一遍，十类画像都在预算内；
+  - `borrow_worker`、`convene_council` 的 schema 哈希不变。
+
+#### 5.5.7 B1 指标采集
+
+- `RequestSpanRecord` 增 `collabProtocol?: 'b1'`：开跨度时会话为 B1 开且是 MCP 领队。
+- 共享纯函数 `summarizeCollabMetrics(ledger, children)`，按 `collabProtocol` 分组，只出数据、不做界面：
+  - 跨度时长：`openedAt → closedAt`。跨度在下一次普通输入时才关闭（`runner.ts:6430`），所以这是**归属跨度时长，不是交付验收墙钟**；未关闭的跨度记为未完成。
+  - 失败发现延迟：失败单从子单结束到送达（`endedAt → delegateDeliveredAt`），B1 负向指标。
+  - 重复建单：区分**候选重复**（同跨度同 `requestKey` 多条 `linked`，含 20c 这类合法新派）与**确认重复**（同一所有权域内同键多条 `linked`，目标为零）。
+  - 收编数、隔离数、`dedupHits`。
+  - 用量缺失记为未知，不按零计。
+- §6 里「提醒是否有用」靠人工抽样，不自动化。
+
+#### 5.5.8 拆单
+
+先出契约，再并行实现。
+
+| 施工单 | 轮次 | 职责 | 独占修改范围 |
+| --- | --- | --- | --- |
+| 单 2A：契约 | 第一轮 | 新字段与纯函数（账字段、收编、隔离、屏障归约，`effectiveDelegateOwner`，保护资格判定，范围归一与重叠，指标汇总）；持久化、迁移与 `TaskExpectation.delegateOwnerRunId`；内部字段防伪；开关解析；各跨单接口的**类型声明**：恢复交接票据（含 `available` / `reserved` / `consumed` 三态）与恢复登记模式（`full` / `observe`）、同步受理快照端口、`reserveWriteScope` 端口、`DelegationContext` 的 B1 快照字段、`SettleContext` 的取消处置字段、builder 的可选 `collabProtocol`（缺省 `legacy`，零文本变化）、MCP 绑定返回的 `dispatchId` / `warnings` / `adopted`、`DelegateCall` 的两个范围字段。不接任何运行时调用点 | `src/shared/dispatch-identity.ts`、`src/shared/write-scope.ts`（新）、`src/shared/types.ts`、`src/main/store.ts`、`src/main/task-service.ts`、`src/main/sidecar-server.ts` 与桌面 IPC 白名单（仅新内部字段防线）、`src/main/collab-protocol.ts`（新）；仅类型声明：`src/main/delegate.ts`、`src/main/mcp-delegation-server.ts`、`src/main/execution/child-spawner.ts`、`src/main/pipeline/issue-pipeline.ts`、`src/main/prompts/host.ts`；`scripts/smoke-dispatch-identity.mjs`、`smoke-migration.mjs`、`smoke-task-service.mjs`、`smoke-sidecar.mjs`、`smoke-write-scope.mjs`（新）；`package.json` 仅加脚本并接入 `smoke:all` |
+| 单 2B：所有权运行时 | 第二轮 | §5.5.0 处置、§5.5.1、§5.5.2 全部；runner 侧 B1 快照与 `delegate.ts` 四处 builder 传参；同步受理快照的实现；`collabProtocol` 落账；**并承接 R6 在 2A 交付后才定的契约修订**（保护资格三类、损坏恢复字段降为不可恢复、票据三态与 `full` / `observe`、预约释放端口声明），这些修订只由 2B 改 `src/shared/dispatch-identity.ts`，2C 不碰 `src/shared/` | `src/shared/dispatch-identity.ts`（仅 R6 契约修订）、`src/main/runner.ts`、`src/main/execution/child-spawner.ts`、`src/main/execution/delegate-ledger.ts`、`src/main/delegate.ts`、`src/main/prompts/delegation.ts`（仅恢复提示）、`src/main/pipeline/issue-pipeline.ts`（仅取消处置透传）、`src/main/execution/feedback-store.ts` 与 `src/main/auto-merge.ts`（仅屏障与 owner 校验）；`scripts/smoke-dispatch-runtime.mjs`、`smoke-delegate-reject.mjs`、`smoke-dispatch-ack.mjs`、`smoke-queue-recovery.mjs`、`smoke-run-ownership.mjs`、`smoke-delegate-followup.mjs`、`smoke-continue.mjs`、`smoke-dispatch-ownership.mjs`（新）；`package.json` 仅加脚本 |
+| 单 2C：工具面与文案 | 第二轮 | B1 文案与开关冻结、三处能力暴露冻结、`writeScope` schema 与参数解析、统一回执、字节预算 | `src/main/mcp-delegation-server.ts`、`src/main/prompts/host.ts`；`scripts/smoke-mcp-delegation.mjs`、`smoke-prompts.mjs`、`smoke-mcp-ask-user-e2e.mjs`、`smoke-family-relay.mjs`、`smoke-borrow.mjs`、`smoke-inner-council.mjs`（后四个只增回执断言） |
+| 单 2D：C v1 运行时 | 第三轮（2B、2C 都合入后） | 预约登记与释放、领队范围绑定、越界实算与回灌清单、端到端验收 | `src/main/execution/child-spawner.ts`、`src/main/runner.ts`（仅 `reserveWriteScope` 端口与批次领队范围）、`src/main/delegate.ts`（仅报告拼装）、`src/main/git.ts`（仅新增只读函数）、`scripts/smoke-write-scope-runtime.mjs`（新）；`package.json` 仅加脚本 |
+| 领队收口 | 各轮之后 | 本方案、`docs/PROMPTS.md`、`docs/API.md`（若 IPC 面有变）、`docs/graph/INVENTORY.md` 附录 A、`CHANGELOG.md`、预算实测核对、跨单集成验证 | — |
+
+第二轮两张单只依赖单 2A 的契约；发现契约要改，写进报告由领队转交，不自行改 `src/shared/`。上表之外的脚本若需调整，写进报告由领队收口。
+
+跨单端到端的断言（第 22 条的真实 MCP 回执字段、第 33、37 条）在各自工作树里只做端口级验证；领队合入两张单后统一做真实联调，不得用 mock 结果替代最终验收。
+
+#### 5.5.9 断言
+
+**必须保留**（不删除、不弱化）：
+
+- P-0、P-1 的全部断言。
+- `smoke-dispatch-runtime` 断言 20a–20e 原样保留：它们的前置是上一 Run 正常结束或宿主重启，不签发交接票据，切换后仍应成立。
+- `smoke-delegate-reject`：同键并发六断言、P1-17、P1-19、holding 绑定失败的具名撤销、撤销落空或已被领取时让位零回收、Prompt 残缺具名拒、cancelled 零合入零回收。
+- `smoke-delegate-followup` 场景 13（原单追问已启动后领队失效：先停子单再归池、保留分支）。
+- `smoke-queue-recovery` 的 3 恢复、7 具名终态；`smoke-run-ownership` 全部。
+- `smoke-dispatch-ack` 的「pending 时子 Task 尚未创建、账里已有受理」。
+- 锁旧文案的断言按 §5.5.3 移到回退态执行，不删。
+
+**必须新增**
+
+单 2A · 契约
+
+1. 旧记录（无新字段）迁移后原样可用；新字段的非法形状被清洗而不是整条丢弃；`delegateOwnerRunId` 经 IPC、sidecar、普通建单伪造无效。
+2. 收编、隔离、屏障归约各一例；`adoptions` 超过 4 次只留最近 4 次；已隔离或有屏障的记录不能被收编；无 `protectable` 的旧记录不能被收编。
+3. 保护资格：`initial`、`auto_retry` 受保护；`followup`、`user_followup`、`rerun`、执行版本缺失均不受保护。
+4. 范围归一表驱动：反斜杠、`./`、大小写、`..`、绝对路径、盘符、通配符、目录边界（`src/a/` 与 `src/ab`）；重叠三种关系各正反一例。
+5. `summarizeCollabMetrics`：各指标一例；候选重复与确认重复分开；未关闭跨度记未完成；用量缺失不按零。
+6. 开关解析：缺省开，`0` / `false` / `off` 关。
+
+单 2B · 所有权
+
+7. 领队 MCP 派单后后端故障、自动重试：新 Run 收编在跑子单，`dispatchId` 不变，子单只有一个，回合末等待后整篇回灌一次，可 `submit_review`。
+8. 同上，子单在领队失败前已完成、未送达、无屏障：新 Run 整篇回灌、可审核，不再出现在 400 字摘要里。
+9. 领队失败时子单仍在建单中（holding）：按现行收口，记录 `abandoned`，恢复提示写明，不凭空出现第二个子单。
+10. 自动重试的新 Run 原样重发同一派单：返回既有身份，`deduplicated` 与 `adopted` 为真，不新建。
+11. 立即发送打断：在跑的受保护 MCP 单不被取消；旧 Run 的送达、审核、合入全部落空；新 Run 收编；Prompt 单、借调单、不受保护的单照旧取消。
+12. 用户停止：级联取消照旧，含已收编的单，票据作废。
+13. MCP 回灌回合内已经 `submit_review`（及已即时合入），随后领队失败、送达戳为空：记录有屏障，新 Run 不重授审核、不重复合入，列为「需人工核对」。
+14. 回灌失败后走非直合的集成分支聚合：即使子单没有 `mergedIntoBranch`，也有屏障，不能恢复为未审单。
+15. 屏障写失败（注入）、审核战绩写失败、Git 操作已完成而业务记录未写：都不会误授恢复资格。
+16. 已送达子单：owner 转移后可原单追问（仍过 `childFollowUpGate`），不重新登记审核窗口，不进收尾兜底；原样重发只返回既有身份，不进入等待、审核或集成候选。
+17. Prompt 协议同样的回合失败：提前建出的单仍被撤销。
+18. 账持续写失败的 MCP 派单：回执没有 `dispatchId`，领队回合失败照旧撤销；首写失败、重试成功时回执带同一身份，账里确有该记录。
+19. `recordAccepted` 成功而 `recordLinked` 失败、子单已在跑：反查修复关联后收编，不放弃、不重复建单；反查多条命中时隔离。
+20. R1 正常结束 → R2 失败 → R3 恢复：只收编 R2 名下的记录；宿主重启后再失败，不捞重启前的历史。
+21. 旧建单在首扫时尚未落成，新 Run 先原样重发、再放行旧建单：最终只有一个有效子单。
+22. 同键并发两次都返回 pending：两份回执是同一 `dispatchId`。
+23. 立即发送已取消旧 Run、新 Run 启动失败：保留单可见、可在子单上停止；票据留给下一次认领；旧回调不能重新取得权限。
+24. 已收编子单后来被原单追问，领队再失败：沿用既有的追问撤销与现场保留语义（不受保护）。
+25. 旧 Run 被替换后的同文派单、同一子单多次收编、`armDelegateSniffer` 重置、迟到回调交错：登记与回灌都恰好一次。
+26. 两个 TaskStore 实例并发收编同一条记录，只有一个成功。
+27. 一单先失败、其余继续：失败单先行回灌，其余照常在跑（独立断言）。
+28. 领队故障恢复后只处理失败单，不重复建单（与第 27 条分开断言）。
+29. 用例 21：加诊断输出、注入按事件判定后连跑 20 次通过；`dispatchWorker` 异常隔离与 `guardedNote` 写失败各一例。
+
+单 2C · B1 与工具面
+
+30. 开关开：§5.5.3 表中六处均为 B1 文案；开关关：原文案逐字节不变。
+31. 同一会话中途改环境变量、同标记 rebind：`tools/list`、回执、回灌文案都不变；冷恢复的新会话按新值生效。
+32. Prompt 协议与非 `dispatch_worker` 工具两态都是旧文案；混合回合（同批还有原单追问、借调、咨询）按从严条款；`ask_user` 互斥两态不变。
+33. 常规回灌、提前失败回灌、拒单回灌、预算收尾回灌四条路径分别验证收到快照。
+34. 十类画像预算、两把哈希锁、第 10 节各稳定性维度两态全部通过。
+35. 动态名单、反馈能力、借调暴露会话中途翻转，`tools/list` 逐字节一致（修前红、修后绿）；运行时仍按实时能力拒收或受理。
+36. 九个工具的回执 `ok` 与 `accepted` 并存、有 `nextStep`；`record_round` 与 `worker_reviews` 快照不变；`writeScope` 非法项不拒单。
+37. 端到端：B1 开的 MCP 领队派单后在同一回合继续调用只读工具，期间子单完成；领队回合不被打断，回合结束后结果只回灌一次。
+
+单 2D · C v1
+
+38. 两单声明同一公共文件，第二单回执预警；目录前缀包含文件时预警；不重叠时无预警。
+39. 第一单建树挂起时并发发出第二单，第二单仍能看到第一单的预约；同键并发只登记一次预约、两份回执的预警一致。
+40. 领队范围：首次绑定、同批不一致预警、下一批重新绑定。
+41. 预警不拒单，不改变建单结果与回执其他字段；建单失败或中止后预约释放；预警超过 5 条时截断计数。
+42. 越界：子单改了范围外文件，回灌列出；重命名的新旧路径都检查；提交落盘失败或盘点失败时写「无法完整核验」；共享工作区、无基线、未声明范围时不出这一节。
+
+Astra R6 追加（契约部分归 2A，其余归 2B）
+
+43. 保护资格：首跑待领取 queued、自动重试 queued、手动重跑 queued 三类各正反一例；追问后的自动重试不受保护；首跑尝试写账失败后该记录不再受保护。
+44. 领队名下只有一张 pending 单时失败：仍签票，新 Run 正确对账（第 9、21 条也要加这一前置）。
+45. 旧调用与新调用的队员名大小写不同或用 backend 别名、稳定键相同：等待逻辑生效，不重复建单；最终身份未定的 pending 回执不带 `dispatchId`。
+46. 取消已提交、`cancel` 尚未返回时另一次认领；认领成功但 `backend.start` 失败后票据释放；owner 已转移后失败的下一跳签发；failed 退避与 queued 取消路径作废票据。
+47. Goal 同会话自动续轮消费票据；Goal 兜底新建的 Task、接力后继不继承；办公室与会议不签不消费。
+48. 立即发送的新需求明确放弃旧成果：旧交付以 `observe` 登记，可读、可追问，不进审核窗口，不被自动直合或聚合；同跨度自动重试以 `full` 登记。
+49. 损坏的 `barrier`、`isolated`、owner 字段清洗后均不可恢复（2A）；旧 Run 被清扫后内存污点仍在，记录仍被隔离（2B）。
+50. 非受保护通道（Prompt 单、借调单、无 `dispatchId` 的单）在屏障写失败或无记录时，合入行为与改动前一致。
+
+**对 §7 的映射**
+
+| §7 条目 | P-2 覆盖 |
+| --- | --- |
+| 连续追加需求 | P-0 已覆盖，P-2 不变 |
+| 历史可追溯 | P-1 已覆盖，P-2 不变 |
+| 部分失败 | 第 27、28、10 条 |
+| 提前返回 | 第 37 条 |
+| 文件冲突 | 预警部分：第 38–42 条；「不覆盖现场」沿用现行合入判脏，强制门禁归 P-3 |
+| 版本变化（约定 r1→r2） | P-3（D） |
+| 中断恢复（审核通过、集成未完成时重启） | P-3（切片 2）。P-2 只覆盖同宿主、审核前的执行恢复：第 7、8、13、48 条 |
+| 并发 pending 后领队改公共文件 | P-3（基线受理即冻结） |
+| 领队在建树中、子单运行中、已完成未回灌时异常退出 | 第 9、7、8 条 |
+| 子单先失败、其余仍执行，领队不被打断 | 第 27、37 条 |
+| 审核通过后交付版本变化 | P-3（C v2） |
+| 未审、越界、盘点失败时任何自动集成都不能绕过门禁 | P-3（C v2） |
+| 审核后应用前重启、应用后记录前重启 | P-3（切片 2） |
+
+#### 5.5.10 不纳入 P-2
+
+sidecar 运行形态的审核战绩；受理多出的索引写入（P-2 只量不优化）；切片 2（宿主重启对账、审核与集成态分开持久化）；跨 Task 收编；失败领队的停止入口（需 UI）；Prompt 协议的 B1；基线受理即冻结；C v2 门禁与展示。
+
+**领队审核五问**：
+
+1. 所有权切换是否逐处按 §5.5.2 的表；
+2. 白名单外的路径是否保持现行；
+3. 屏障是否覆盖所有不可逆入口，写失败时是否失败关闭；
+4. B1 三类文案是否同步，回退态是否逐字节等于改动前；
+5. `tools/list` 在会话内是否字节稳定，预算常量是否按实测登记。
+
+### 5.6 P-2 施工记录（2026-12-22）
+
+施工：N基米（临时队员，edit）；复核：Astra（切口 R5、R6）、审码判官（合并代码两轮）；审核与文档：领队。P-2 作为整体提交到 main。
+
+**施工单**
+
+| 单 | 内容 | 结论 |
+| --- | --- | --- |
+| 2A 契约 | 新字段、纯归约、范围归一、开关解析、类型声明 | 通过 |
+| 2B 所有权运行时 | §5.5.0–§5.5.2，含 R6 契约修订 | 补改一轮后通过。首版给 `abandonEarlySpawns` 加了兜底扫描，把 Prompt 单与已在等待的单也撤掉，已删 |
+| 2C 工具面与文案 | §5.5.3、§5.5.5、§5.5.6 | 通过 |
+| 2D 范围预警与联调 | §5.5.4，跨单第 22、33、37 条的真实联调 | 达标。审核前换了 Run，没有平台审核结论，由领队手工应用 |
+| 2E 过渡断言 | 2A 写的「六个 builder 零文本变化」在 2C 落地后失效，换成更强的两态断言 | 通过，手工应用 |
+| 2F 合并审查修复 | 见下 | 补改两轮后通过，手工应用 |
+
+**合并审查发现的问题（2F）**
+
+2B 审核时领队只读了关键段落，`runner.ts` 的千余行改动没有逐行读完，下列问题在合并后的独立审查里才发现。四项严重问题都先写出会红的断言再修：
+
+1. 用户换了需求、但新跨度指针写盘失败时，旧需求的交付被当成同一需求接手，会被自动合入。复查又发现限制只在当轮有效，下一轮会忘记。最终按「换需求当时已有的 `dispatchId` 集合」在任务级记住，不影响新需求派出的单。
+2. 接手之后会话断线、改走 resume，等待登记随旧会话清空，子单做完却不回灌。
+3. 接手事务写失败后，同一派单重发会建出第二张。
+4. 新一轮认领之后、执行之前抛异常，任务停在运行中，交接票被占住。
+
+其余一并修复：恢复提示把预测写成事实；等旧建单没有上限，失权与关机时不结束；迟到的异常拒单记到新 Run；屏障没有按实际合入来源写；转接后与 Run 结束后的票据残留；具名拒因写盘失败时丢失；历史隔离记录误拦普通新派；换手时漏放旧 Run 自己的启动句柄。
+
+2F 之后的末次复查：审码判官与 Astra 的模型通道（codex）返回 503，没有跑成；改由大D老师（dsh）做只读静态推演，六项均判关闭，结论「可以提交」，没有提出提交前必修项。跨进程（sidecar 与桌面同时操作同一任务）的极端时序他标为未能确认，依据是认领的持久条件写，没有实测。
+
+**与 §5.5 的偏差**
+
+1. 首次收编发生在首个 MCP 工具调用、会话安装完成或常驻会话回合返回之后，不在 `armDelegateSniffer` 紧后。原因是 MCP 注册会在 `backend.start` 之前同步取上下文快照，在那里收编会让启动失败时 owner 已经转走。因此发送前的恢复提示只能写「正在接手」，实际少于预告时写时间线注记。
+2. 隔离记录不阻断新派，只在当前恢复交接的范围内拒绝同键重发；范围外写一条提示。
+3. 等旧建单的上限取建树总时限（30 分钟）。
+4. 核对通过、没有越界文件时，回灌也写一行「未发现越界文件」，与「无法完整核验」「未声明范围」区分开。
+5. 预算与字节：`dispatch_worker` schema 加 344 字节，描述加 42 字节，`leader-full` schema 总字节锁为 15460。
+6. 顺带修了 `smoke:monitor-invariants`：比对时剥掉 P-1 加的随机跨度编号；三处故障注入的匹配文本早已与源码不符（一处来自 P-0/P-1，两处来自 `9163e7c`），只更新匹配文本。P-0 与 P-1 收口时没有跑这个脚本。
+
+**集成验证**（主工作区，2A–2F 全部合入后，单独占机串行跑，2026-12-22）
+
+通过：`typecheck`、`build`、`check:architecture`、`check:design -- --check-baseline`、`smoke:stage6`、`smoke:monitor-invariants`、`smoke:dispatch-identity`、`smoke:write-scope`、`smoke:write-scope-runtime`、`smoke:dispatch-ownership`、`smoke:dispatch-runtime`、`smoke:p2-integration`、`smoke:mcp-delegation`、`smoke:prompts`、`smoke:dispatch-ack`、`smoke:delegate`、`smoke:delegate-reject`、`smoke:delegate-followup`、`smoke:delegate-mutation`、`smoke:queue-recovery`、`smoke:run-ownership`、`smoke`、`smoke:lifecycle`、`smoke:continue`、`smoke:retry`、`smoke:goal`、`smoke:goal-guards`、`smoke:family-relay`、`smoke:issue-transfer`、`smoke:sidecar`、`smoke:session-mcp`、`smoke:mcp-ask-user`、`smoke:mcp-ask-user-e2e`、`smoke:pending-followup`、`smoke:inner-council`、`smoke:consult`、`smoke:team-evolution`、`smoke:runtime-analytics`、`smoke:migration`、`smoke:task-service`、`smoke:persistence-lock`、`smoke:turn-model`、`smoke:meeting-investigate`、`smoke:ui`、`smoke:borrow`、`smoke:worktrees`（设 `core.autocrlf=false`）。
+
+- `smoke:worktrees` 在本机默认的 `core.autocrlf=true` 下，`smoke:auto-merge` 的 13a、13b、14e 会失败，2B 合入前同样失败，属换行符环境问题。
+- `smoke:borrow` 场景 7 的固定等待是 25 秒，本机贴着上限，时过时不过；`a77585d` 的独立克隆同样超时，放宽等待后两边都通过。
+- `smoke:monitor-invariants` 与其他任务抢机器时，在不同位置失败过两次；单独跑两次（队员工作树、主工作区）都通过。
+- 没有跑：`smoke:all` 全量。
+
+**遗留**
+
+- 手动应用集成分支时，成员按祖先关系与合入标记识别。经 cherry-pick、squash 或重做提交进入集成分支的子单认不出来，合入不受影响，但该子单之后仍可能被当作可接手。
+- 等旧建单的 30 分钟上限与委派收尾预算没有合并计算，极端情况下领队收尾会多等。
+- 领队失败后界面没有「停止」入口，保留的子单要逐个停止；补入口属界面改动，须先出原型。
+- `takeEarlySpawns` 的无参兼容入口没有固定捕获进入时的 Run；生产调用都传了。
+- `failTask` 里 `pushTask` 抛错被隔离后，它承担的其余投影可能被跳过，只留控制台日志。
+- 具名拒单的「已送达」标记写盘失败时，同一条拒因可能再回灌一次；P-2 之前就是如此。
+- 隔离单的同键拒单只保护紧邻的下一次运行；连续失败两次以上后只提示，不再拦截。
+- 已送达且已审核的单不转移归属，自动重试后原样重发会新建，与改动前一致。
+- §5.4 的「sidecar 不写审核战绩」「每次受理多出索引写入」仍在。
+
+**B1 指标采集**
+
+已落账：跨度的 `collabProtocol`、归属跨度时长、失败发现延迟、候选重复与确认重复、收编数、隔离数、`dedupHits`，由 `summarizeCollabMetrics` 汇总。目前只有冒烟数据，没有真实使用样本，也没有界面或导出入口，**现在不足以判断是否做 P-3、P-4**。
 
 ---
 
@@ -927,7 +1363,10 @@ P-1 验证门在路线表所列之外补：`smoke:dispatch-ack`、`smoke:delegat
 | 4 | A3 时间线事实条默认展开还是折叠 | **用户已确认**（2026-12-21）：默认一句，可展开。派单前仍须先出 HTML 原型 |
 | 5 | P-0 收口后是否进入 P-1 | **用户已确认**（2026-12-21）：进入 P-1；P-0 改动授权提交到 main，不推送 |
 | 6 | 主工作区被另一项工作占用时 P-1 如何集成 | **用户已确认**（2026-12-21）：另建独立集成工作树与 `p1-integration` 分支，在该分支本地提交、不推送；主工作区里已应用的单 1A 改动由领队撤回 |
-| 7 | P-1 何时并回 main、是否进入 P-2 | 待用户决定 |
+| 7 | P-1 何时并回 main、是否进入 P-2 | **用户已确认**：P-1 已提交到本地 main（未推送），进入 P-2 |
+| 8 | P-2 逻辑请求标记 | 工程决策，领队已定（§5.5.1）：不新增输入参数，去重有效域跟随所有权；回执补 `dispatchId` 只作对账 |
+| 9 | 立即发送不再撤销受理已落账的 MCP 在途单（改为旧 Run 失权、新 Run 收编） | 按 §4.B 退出原因表落地（§5.5.2），收官时向用户说明 |
+| 10 | P-2 是否提交、是否进入 P-3 | **用户已确认**（2026-12-23）：提交并推送 P-2；暂不进入 P-3，先积累 B1 真实样本再定 |
 
 ---
 

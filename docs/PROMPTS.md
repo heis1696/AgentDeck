@@ -98,7 +98,26 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - **拼装约束**：在 `followUp` 的发送前同步组包里现算，零 await；存活发送断线回落 resume 时重新组包，结果恒含一个锚点。字符数计入迟到调查附件的 `reservedInjectCp`。
 - **回退开关**：环境变量 `AGENTDECK_FOLLOWUP_DISPATCH_ANCHOR` 设为 `0` / `false` / `off` 时完全不注入，默认开启，不是用户设置项。
 - **领队分工原则**：`buildHostFraming` 在原生能力分工声明之后、MCP 工具通道之前，对有队员的领队注入 `【领队分工原则】`（两种协议共用）：交付物变化时重新判断并行价值；多个可独立验收的交付默认考虑分工、有共享文件先指定负责人；明显可拆却自行处理时简述业务原因、单点小改不要求说明；「接口先行」——先完成最小公共接口与验收设计再派发，派发后按现行协议结束回复，汇合后执行验收。无工作区或只读工作区下，接口先行改述为「在派单指令中写明最小公共接口与验收约定」，不要求领队改文件。`buildFallbackMcpBrief` 的「分工红线」与 `buildDelegationBlock` 的「何时派单」同步收敛到同一组语义。
-- **不改派后时序**：以上都不放宽「派完结束回复」。派发后继续做只读工作属于后续阶段的只读协作协议，方案见 `docs/plan/collab-visibility-and-safe-parallel.md`。
+- **不改派后时序**：A1 与 A2 本身不放宽「派完结束回复」。派发后能否继续做只读工作由下面的 B1 开关决定。
+
+**只读协作协议（B1）**
+
+- **范围**：只限 MCP 协议领队、只限 `agentdeck_dispatch_worker`。文本协议，以及原单追问、调查、借调、会议、咨询、提问、接力、收官的文案两态都不变。
+- **两态**：各 builder 的 `collabProtocol` 取 `'b1'` 或 `'legacy'`，缺省 `'legacy'`，逐字节等于旧文案。受影响的有 `buildHostFraming`（MCP 段与接口先行）、`buildFallbackMcpBrief`、`buildMcpDelegationBlock`、`buildMcpReportFeedback`、`buildMcpRejectionFeedbackPrompt`（仅有在途单时）、`buildMcpEarlyFailureFeedback`，以及派单工具的描述与三条 `nextStep`。改其中一处必须同步其余各处，否则模型会先后收到相反的指示。
+- **措辞约束**：必须出现「只读」或「不产生写入」，不得出现允许写入的说法，不得暗示有在途单时可以向用户提问；保留「本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复」。
+- **开关**：环境变量 `AGENTDECK_B1_READONLY_COLLAB`，默认开，`0` / `false` / `off` 关。会话建立时由 runner 采样一次，MCP 侧随会话注册冻结；其他位置不得自行读环境变量。
+
+**恢复提示的三段**
+
+`delegateRecoveryNotice(lines, opts)` 除历史对账摘要外，按需追加：
+
+| 段落 | 含义 |
+|---|---|
+| 「正在接手 N 单（以回合末回灌为准）」/「已收编 N 单」 | 前者是发送前的预览，后者只用于已提交并登记的结果。两者都提示勿重复派发 |
+| 「需人工核对 N 单」 | 已进入审核或合入、或证据不足，任何运行都不自动处理 |
+| 「建单中止 N 单」 | 建单途中被中止，需要可重派 |
+
+旧需求的交付会写明只可等待、阅读、原单追问，不会自动审核或合入。这三段不受 B1 开关影响。
 
 **MCP 工具选择与回执**
 

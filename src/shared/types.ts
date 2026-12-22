@@ -814,6 +814,8 @@ export interface Task {
   /** Durable idempotency key for replayed creation requests. */
   dedupeKey?: string
   delegateSourceRunId?: string
+  /** 委派子单当前有效 owner Run（P-2 经恢复交接收编后写入；缺省等于 delegateSourceRunId，外部建单不可注入） */
+  delegateOwnerRunId?: string
   /** 报告送达领队的时间：委派子单由回灌确认写入；只读调查子单在调查结果回灌成功或迟到回灌送达后写入。
    *  带调查标记却始终没有送达时间的终态调查子单，就是待迟到回灌的那一张。 */
   delegateDeliveredAt?: number

@@ -23,7 +23,7 @@ import {
   type TaskGitOperation
 } from '../shared/types'
 import { normalizeRelayConclusion } from '../shared/family'
-import { normalizeDispatchLedger, type DispatchLedger } from '../shared/dispatch-identity'
+import { effectiveDelegateOwner, normalizeDispatchLedger, type DispatchLedger } from '../shared/dispatch-identity'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { isTaskConsultMeta } from '../shared/consult'
 import { isTaskBorrowMeta } from '../shared/borrow'
@@ -58,7 +58,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
+  'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 const MAX_BACKGROUND_WAIT_TASKS = 32
@@ -260,6 +260,8 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (!isTaskStatus(out.status)) out.status = 'queued'
   if (typeof out.manualStartConfirmedAt !== 'number' || !Number.isFinite(out.manualStartConfirmedAt) || out.manualStartConfirmedAt <= 0) delete out.manualStartConfirmedAt
   if (typeof out.delegateSourceRunId !== 'string' || !out.delegateSourceRunId) delete out.delegateSourceRunId
+  if (typeof out.delegateOwnerRunId === 'string' && out.delegateOwnerRunId.trim()) out.delegateOwnerRunId = out.delegateOwnerRunId.trim()
+  else delete out.delegateOwnerRunId
   if (typeof out.delegateDeliveredAt !== 'number' || !Number.isFinite(out.delegateDeliveredAt) || out.delegateDeliveredAt <= 0
     || out.status === 'queued' || out.status === 'running') delete out.delegateDeliveredAt
   if (Array.isArray(out.delegateRejections)) {
@@ -472,6 +474,8 @@ export interface DispatchLedgerMutationResult {
 export interface TaskExpectation {
   status?: TaskStatus | readonly TaskStatus[]
   runId?: string
+  /** 子单当前有效 owner 条件匹配：undefined = 不检查；非 undefined 时匹配 effectiveDelegateOwner(task)（缺省等价于 delegateSourceRunId） */
+  delegateOwnerRunId?: string
   executionOwner?: ExecutionOwner
   parked?: boolean
   dispatchHold?: boolean
@@ -497,6 +501,9 @@ function matchesTask(task: Task, expected: TaskExpectation): boolean {
     if (key === 'status') {
       const statuses = expected.status
       if (Array.isArray(statuses) ? !statuses.includes(task.status) : task.status !== statuses) return false
+    } else if (key === 'delegateOwnerRunId') {
+      if (expected.delegateOwnerRunId === undefined) continue
+      if (effectiveDelegateOwner(task) !== expected.delegateOwnerRunId) return false
     } else if (key === 'executionOwner') {
       if (!sameExecutionOwner(task.executionOwner, expected.executionOwner)) return false
     } else if (key === 'gitOperationToken') {
@@ -873,10 +880,10 @@ export class TaskStore {
           const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold
           if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined
           const patchKeys = Object.keys(patch) as Array<keyof Task>
-          const isDispatchLedgerOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger')
+          const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'delegateOwnerRunId')
           const task = mutableTask(id)!
           Object.assign(task, patch)
-          if (!isDispatchLedgerOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
+          if (!isDispatchMetaOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
           touched.add(id)
           changed = true
           return task

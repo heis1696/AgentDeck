@@ -235,7 +235,7 @@ export class TaskService {
   }
 
   createTask(input: TaskCreateInput, trigger: RunTrigger = input.trigger ?? 'assignment', delegateSourceRunId?: string): Task {
-    // 公开建单入口绝不接收外部传入的 dispatchId / requestSpanId / segmentId / dispatchLedger：
+    // 公开建单入口绝不接收外部传入的 dispatchId / requestSpanId / segmentId / dispatchLedger / delegateOwnerRunId：
     // 仅经内部 createTaskInternal 的可信身份参数或事务内可信来源解析生成。
     return this.createTaskInternal(input, trigger, delegateSourceRunId)
   }

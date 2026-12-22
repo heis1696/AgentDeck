@@ -2,6 +2,7 @@
 // 状态机：queued → running → done | failed | cancelled
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import {
+  adoptDispatchRecord,
   clampDispatchText,
   closeRequestSpan,
   createDispatchBatchId,
@@ -9,27 +10,39 @@ import {
   createRequestSpanId,
   deriveSegmentId,
   DISPATCH_DECISION_REASON_MAX_CHARS,
+  effectiveDelegateOwner,
+  effectiveDispatchRecordOwner,
   isDispatchDecision,
+  isDispatchExecutionProtected,
+  isolateDispatchRecord,
   makePromptExcerpt,
   markSpanDegraded,
   openRequestSpan,
   recordDispatchAbandoned,
   recordDispatchAccepted,
   recordDispatchAttempt,
+  recordDispatchBarrier,
   recordDispatchBuildFailed,
   recordDispatchDecision,
   recordDispatchDedupHit,
   recordDispatchInvestigation,
   recordDispatchLinked,
   recordDispatchRejection,
+  type CollabProtocol,
+  type DispatchAdoptionTrigger,
   type DispatchAttemptKind,
+  type DispatchBarrierKind,
   type DispatchLedger,
   type DispatchRecord,
+  type DispatchRecoveryMode,
+  type RecoveryHandoffTicket,
   type RequestSpanCloseState,
   type RequestSpanStamp,
   type ReviewActionMeta
 } from '../shared/dispatch-identity'
 import { computeDispatchRequestKey, computePromptDigest } from './dispatch-ledger'
+import { resolveCollabProtocol } from './collab-protocol'
+import { areWriteScopesEqual, findWriteScopeOverlaps, normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../shared/write-scope'
 import path from 'node:path'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
@@ -47,7 +60,7 @@ import { createExecutionOwner } from './persistence'
 import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { resolveAttachedMcpServers } from './backends/mcp-injection'
 import { createDelegationSession, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type DelegationSession, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildFollowUpDispatchAnchor, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildFollowUpDispatchAnchor, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type DelegateRecoveryNoticeOptions, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -68,7 +81,7 @@ import type { ConsultService } from './consult-service'
 import { mergeIssueBorrowedSubordinates, resolveBorrowableAgents, type BorrowService } from './borrow-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { branchHead, commitAllDetailed, createWorktreeAtBranch, getResumableIntegrationBranch, inspectLargeRepoHint, isBranchCheckedOut, isIntegrationBranch, probeBranchExists, probeCurrentBranch, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, verifyManagedIntegrationWorktreeSync, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { branchHead, commitAllDetailed, createWorktreeAtBranch, getResumableIntegrationBranch, inspectLargeRepoHint, isBranchCheckedOut, isIntegrationBranch, probeBranchExists, probeCurrentBranch, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, verifyManagedIntegrationWorktreeSync, WORKTREE_ADD_MAX_TIMEOUT_MS, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
 import { capFamilyNotesDelta, countCodepoints } from './execution/feedback-budget'
 import {
   buildFeedbackCopyMarkdown,
@@ -103,7 +116,7 @@ import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMet
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
-import { ChildSpawner, type DispatchTelemetryPort, type TaskCreator } from './execution/child-spawner'
+import { ChildSpawner, computeSpawnMutexKey, type DispatchTelemetryPort, type OwnershipDispatchReconcileResult, type ReserveWriteScopeInput, type TaskCreator } from './execution/child-spawner'
 import { raceDispatchAck } from './execution/dispatch-ack'
 import { waitForChildTasks, type ChildWaitTuning } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
@@ -121,6 +134,13 @@ export { SessionTurnRouter } from './execution/session-turn-router'
 export { setGitRepositoryProbeCacheProbeForTest } from './execution/git-probe-cache'
 export { setDispatchAckWindowForTest } from './execution/dispatch-ack'
 export type { GitRepositoryProbeCacheEvent } from './execution/git-probe-cache'
+
+/** P-2 交接期对账等待旧在途建单结算的独立超时上限（复用建树总时限常量 WORKTREE_ADD_MAX_TIMEOUT_MS，允许测试注入） */
+export const RECONCILE_OLD_SPAWN_TIMEOUT_MS = WORKTREE_ADD_MAX_TIMEOUT_MS
+let reconcileOldSpawnTimeoutMsOverride: number | null = null
+export function setReconcileOldSpawnTimeoutForTest(ms: number | null | undefined): void {
+  reconcileOldSpawnTimeoutMsOverride = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : null
+}
 
 /** API 预设（主进程 presets.ts 的 ApiPreset 的运行时子集，避免环依赖） */
 interface PresetLike {
@@ -175,7 +195,7 @@ import { Scheduler } from './scheduler'
 import { PermissionBroker } from './permission-broker'
 import { TaskFinalizer } from './task-finalizer'
 import { Executor } from './executor'
-import { IssuePipeline } from './pipeline/issue-pipeline'
+import { IssuePipeline, type CancelDisposition } from './pipeline/issue-pipeline'
 import { FlowEngine, type FlowNode, type FlowState } from './pipeline/flow'
 import { RouteThinkingNode, StartNode, RunningNode, FinalizeNode, type ExecutionPorts } from './pipeline/nodes'
 import { decideRetry } from './retry-policy'
@@ -269,8 +289,54 @@ export class TaskRunner {
   private readonly activeLogicalTurns = new Map<string, { runId: string; turnId: string }>()
   /** P-1 领队当前逻辑回合的惰性派单批次（同一逻辑回合复用，下一逻辑回合开启后轮换） */
   private readonly activeDispatchBatches = new Map<string, { runId: string; turnId?: string; batchId: string }>()
+  /** P-2 C v1 建树前内存写入范围预约（leaderTaskId → Map<reservationKey, entry>），结算（linked/build_failed/abandoned）即释放 */
+  private readonly activeWriteScopeReservations = new Map<string, Map<string, {
+    reservationKey: string
+    dispatchId?: string
+    runId: string
+    batchId?: string
+    to: string
+    scope: string[]
+  }>>()
+  /** P-2 C v1 按 batchId 绑定的本批领队写入范围（不落账，随 Run/任务清理） */
+  private readonly batchLeaderWriteScopes = new Map<string, { taskId: string; runId: string; scope: string[] }>()
   /** P-1 派单账写入失败后的内存降级待补标集合（taskId → Set<requestSpanId>） */
   private readonly pendingDegradedSpans = new Map<string, Set<string>>()
+  /** P-2 任务级内存一次性恢复交接票据（按精确 taskId 索引；重启自动消失） */
+  private readonly recoveryTickets = new Map<string, RecoveryHandoffTicket>()
+  /** P-2 任务级内存污点表（leaderTaskId → Map<dispatchId, reason>）；独立于会话/earlySpawns/单 Run 清扫，只在 forget/shutdown 清理 */
+  private readonly dispatchTaints = new Map<string, Map<string, string>>()
+  /** P-2 任务级换需求前旧跨度→既有派单集合（taskId → Map<oldSpanId, Set<dispatchId>>）；
+   *  独立于单 Run 生命周期，只在 forget/shutdown 清理，clearRunDispatchTransientState 不得碰它；
+   *  记录换需求当下旧跨度已存在的 dispatchId（不依赖时钟），保证指针写失败后跨后继 Run 仍锁定旧交付为 observe 且禁去重，
+   *  同时不误伤指针写失败后由新需求 Run 落到旧跨度名下的新交付。 */
+  private readonly observeOnlySpans = new Map<string, Map<string, Set<string>>>()
+  /** P-2 本 Run 意在开新跨度的显式宿主内存事实（runId → taskId；随 Run 清理，与 requestSpanId 指针是否写成功无关） */
+  private readonly newSpanIntentRuns = new Map<string, string>()
+  /** P-2 本 Run 恢复提示预览中向领队声明「正在接手」的派单集合（用于对比实际收编数，防止落下的单静默消失） */
+  private readonly previewedRecoveryAdoptions = new Map<string, {
+    runId: string
+    items: Map<string, { childId?: string; worker?: string }>
+    reportedMissing: Set<string>
+  }>()
+  /** P-2 交接期对账等待旧建单时的 claim 失权/关机即刻唤醒表（runId → waiters） */
+  private readonly claimInvalidationWaiters = new Map<string, Set<(reason?: 'shutdown' | 'invalidated') => void>>()
+  /** P-2 当前 Run 已消费的交接上下文（按领队 taskId 绑定 runId，供回合末二次扫编、先重发后收编对账、重装重建登记与连续失败下一跳使用） */
+  private readonly activeRunHandoffs = new Map<string, {
+    runId: string
+    trigger: DispatchAdoptionTrigger
+    sourceRunIds: string[]
+    committed: boolean
+    consumedTicket?: RecoveryHandoffTicket
+    takenChildIds: Set<string>
+    adoptedDeliveredIds: Set<string>
+    failedAdoptionReasons: Map<string, string>
+    adoptedRecords: Array<{ dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode }>
+    manualCheckRecords: Array<{ dispatchId: string; childId?: string; worker?: string; reason: string }>
+    abandonedBuildingRecords: Array<{ dispatchId: string; worker?: string; reason?: string }>
+  }>()
+  /** P-2 B1 只读协作协议会话级冻结快照（与常驻会话同生命周期；rebind 不刷新，closeSession/冷恢复/forget/shutdown 重置） */
+  private readonly sessionCollabProtocols = new Map<string, CollabProtocol>()
   /** B3 调查子单首次排队待启动登记：仅建单时尚未运行、未经取消/移动/重跑的原调查单可在首次 runTask 绑定到原监测，防人工重跑冒领 */
   private readonly pendingInitialInvestigationRun = new Set<string>()
   /** H1 自动重试重新排队但尚未启动新运行即被取消的明确谱系（monitorId → 原绑定 runId + 取消快照版本期望），
@@ -381,7 +447,8 @@ export class TaskRunner {
       pushTask: (taskId) => this.pushTask(taskId),
       spawnDelegateChild: (taskId, call) => this.spawnDelegateChild(taskId, call),
       listChildTasks: (parentTaskId) => this.store.list().filter((task) => task.parentTaskId === parentTaskId),
-      hasPendingRetry: (taskId) => this.hasPendingRetry(taskId)
+      hasPendingRetry: (taskId) => this.hasPendingRetry(taskId),
+      shouldPreserveOnLeaderFailure: (leaderTaskId, child) => this.isChildProtectedForLeader(leaderTaskId, child)
     })
     // doom 窗（批次 5）先于回合事件工厂装配：observeToolCall 端口直连（惰性调用，
     // 构造期不触发）；askPermission/isCurrentRun 经端口注入（§6.5）
@@ -637,7 +704,10 @@ export class TaskRunner {
       monitorManager: this.monitorManager,
       emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected),
       onInvestigationRound: (taskId, claim) => this.recordInvestigationRound(taskId, claim),
-      dispatchTelemetry: this.createDispatchTelemetryPort()
+      dispatchTelemetry: this.createDispatchTelemetryPort(),
+      reserveWriteScope: (input) => this.reserveWriteScope(input),
+      releaseWriteScope: (input) => this.releaseWriteScope(input),
+      reconcileOwnershipDispatch: (input) => this.reconcileOwnershipDispatch(input)
     })
     this.permissionBroker = new PermissionBroker((taskId, request) => {
       send('task:permission', { taskId, request })
@@ -668,12 +738,23 @@ export class TaskRunner {
       return !guard || guard(task)
     })
     // 级联取消迁入统一终点处理：取消源的收尾钩子里停掉运行中/排队的子任务
-    // （原 cancel() 内联语义；terminateTask 自带的全量子任务终止不受影响）
+    // （原 cancel() 内联语义；P-2 superseded 时按被取消 Run 的有效 owner 筛选并跳过受保护 MCP 单；
+    // user-stop 照旧全取消，含已收编单；terminateTask 自带的全量子任务终止不受影响）
     this.pipeline.addSettleHook((task, outcome, context) => {
       if (context.source !== 'cancel' || outcome !== 'cancelled') return
+      const isSuperseded = context.cancelDisposition === 'superseded'
+      const cancelledRunId = context.runId
       for (const child of this.store.list().filter((t) =>
         t.parentTaskId === task.id && (t.status === 'running' || t.status === 'queued' || (t.status === 'failed' && this.hasPendingRetry(t.id)))
       )) {
+        if (isSuperseded) {
+          const childOwner = effectiveDelegateOwner(child)
+          if (cancelledRunId && childOwner && childOwner !== cancelledRunId) continue
+          if (this.isChildProtectedForLeader(task.id, child)) {
+            this.note(task.id, `新追问取代当前回合：保留受保护的 MCP 子单「${child.title}」待新回合收编`)
+            continue
+          }
+        }
         void this.cancel(child.id)
       }
     })
@@ -794,12 +875,14 @@ export class TaskRunner {
     })
   }
   /** 旁路派单账写入单点：统一经 store.tryMutateDispatchLedger 原子提交；失败不抛错、尽力标记 degraded；
-   *  纯账变更只发窄 task:updated 推送（不走 pushTask）。 */
+   *  纯账变更只发窄 task:updated 推送（不走 pushTask）。
+   *  opts.retryOriginalOnFailure=true（D1 recordAccepted 专属）：首写失败时先记 degraded 待补标，
+   *  再以同一 reducer（同一 dispatchId）幂等重试一次受理写并顺带落盘 degraded，返回最终提交结果。 */
   private mutateDispatchLedgerBestEffort(
     taskId: string,
     spanId: string | undefined,
     reducer: (ledger: DispatchLedger | undefined, task: Task) => DispatchLedger | undefined,
-    opts: { notify?: boolean; expected?: TaskExpectation; leaderCapable?: boolean; exempt?: boolean; runId?: string } = {}
+    opts: { notify?: boolean; expected?: TaskExpectation; leaderCapable?: boolean; exempt?: boolean; runId?: string; retryOriginalOnFailure?: boolean } = {}
   ): DispatchLedgerMutationResult {
     const applyPendingDegraded = (next: DispatchLedger | undefined): DispatchLedger | undefined => {
       const pending = this.pendingDegradedSpans.get(taskId)
@@ -841,6 +924,23 @@ export class TaskRunner {
         this.pendingDegradedSpans.set(taskId, set)
       }
       set.add(degradedSpanId)
+    }
+    if (opts.retryOriginalOnFailure) {
+      const retry = this.store.tryMutateDispatchLedger(
+        taskId,
+        (current, task) => applyPendingDegraded(reducer(current, task)),
+        opts.expected
+      )
+      if (retry.ok) {
+        clearAppliedDegraded(retry.ledger)
+        if (retry.changed && retry.task && opts.notify !== false) {
+          this.emitTaskUpdated(retry.task)
+        }
+        return retry
+      }
+      return retry
+    }
+    if (degradedSpanId) {
       const fallback = this.store.tryMutateDispatchLedger(taskId, (current, task) => {
         const base = this.ensureSpanProjectionIfCurrent(current, task, degradedSpanId!, {
           runId: opts.runId ?? task.runId,
@@ -874,6 +974,150 @@ export class TaskRunner {
     if (this.activeLogicalTurns.get(taskId)?.runId === runId) this.activeLogicalTurns.delete(taskId)
     if (this.activeDispatchBatches.get(taskId)?.runId === runId) this.activeDispatchBatches.delete(taskId)
     if (this.runRetryOrigin.get(taskId)?.runId === runId) this.runRetryOrigin.delete(taskId)
+    this.newSpanIntentRuns.delete(runId)
+    if (this.previewedRecoveryAdoptions.get(taskId)?.runId === runId) this.previewedRecoveryAdoptions.delete(taskId)
+    this.notifyClaimInvalidated(runId)
+    for (const [bid, entry] of this.batchLeaderWriteScopes) {
+      if (entry.taskId === taskId && entry.runId === runId) this.batchLeaderWriteScopes.delete(bid)
+    }
+    const reservations = this.activeWriteScopeReservations.get(taskId)
+    if (reservations) {
+      for (const [key, entry] of reservations) {
+        if (entry.runId === runId) reservations.delete(key)
+      }
+      if (reservations.size === 0) this.activeWriteScopeReservations.delete(taskId)
+    }
+  }
+  private notifyClaimInvalidated(runId: string | undefined, reason: 'shutdown' | 'invalidated' = 'invalidated'): void {
+    if (!runId) return
+    const waiters = this.claimInvalidationWaiters.get(runId)
+    if (!waiters) return
+    this.claimInvalidationWaiters.delete(runId)
+    for (const wake of waiters) {
+      try { wake(reason) } catch {}
+    }
+  }
+  private notifyAllClaimsInvalidated(reason: 'shutdown' | 'invalidated' = 'invalidated'): void {
+    const all = [...this.claimInvalidationWaiters.values()]
+    this.claimInvalidationWaiters.clear()
+    for (const set of all) {
+      for (const wake of set) {
+        try { wake(reason) } catch {}
+      }
+    }
+  }
+  /** P-2 C v1 写入范围同步预约：在建树前同一同步栈内登记并比对内存预约、在途账单与本批领队声明；命中只预警，绝不拒单 */
+  private reserveWriteScope(input: ReserveWriteScopeInput): string[] {
+    const platform = process.platform
+    const scope = normalizeWriteScope(input.scope, { platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
+    const leaderScopeInput = input.leaderScope?.length
+      ? normalizeWriteScope(input.leaderScope, { platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
+      : []
+    const batchId = input.batchId?.trim() || (input.runId ? this.resolveBatchForAccept(input.leaderTaskId, input.runId).batchId : undefined)
+    const warnings: string[] = []
+    const formatScopeSample = (entries: readonly string[], maxSamples = 3): string => {
+      const shown = entries.slice(0, maxSamples).join('、')
+      return entries.length > maxSamples ? `${shown} 等 ${entries.length} 项` : shown
+    }
+    const formatOverlapSample = (overlaps: ReadonlyArray<{ left: string; right: string }>, maxSamples = 3): string => {
+      const shown = overlaps.slice(0, maxSamples).map((pair) => (pair.left === pair.right ? pair.left : `${pair.left} ↔ ${pair.right}`)).join('、')
+      return overlaps.length > maxSamples ? `${shown} 等 ${overlaps.length} 处` : shown
+    }
+
+    const existingBatchLeader = batchId ? this.batchLeaderWriteScopes.get(batchId) : undefined
+    let boundLeaderScope: string[] | undefined = existingBatchLeader?.scope
+    if (leaderScopeInput.length > 0) {
+      if (!existingBatchLeader) {
+        boundLeaderScope = [...leaderScopeInput]
+        if (batchId) {
+          this.batchLeaderWriteScopes.set(batchId, {
+            taskId: input.leaderTaskId,
+            runId: input.runId,
+            scope: boundLeaderScope
+          })
+        }
+      } else if (!areWriteScopesEqual(existingBatchLeader.scope, leaderScopeInput, platform)) {
+        warnings.push(`范围预警：本批领队范围已绑定（${formatScopeSample(existingBatchLeader.scope)}），本次声明（${formatScopeSample(leaderScopeInput)}）不一致，沿用首次声明。`)
+      }
+    }
+
+    if (scope.length === 0) return warnings
+
+    const taskReservations = this.activeWriteScopeReservations.get(input.leaderTaskId)
+    const reservedDispatchIds = new Set<string>()
+    if (taskReservations) {
+      for (const existing of taskReservations.values()) {
+        if (existing.reservationKey === input.reservationKey) continue
+        if (input.dispatchId && existing.dispatchId === input.dispatchId) continue
+        if (existing.dispatchId) reservedDispatchIds.add(existing.dispatchId)
+        const overlaps = findWriteScopeOverlaps(scope, existing.scope, platform)
+        if (overlaps.length > 0) {
+          const label = existing.dispatchId ? `${existing.to}（${existing.dispatchId}）` : existing.to
+          warnings.push(`范围预警：与在途建单 ${label} 的写入范围重叠（${formatOverlapSample(overlaps)}）。`)
+        }
+      }
+    }
+
+    const leaderTask = this.store.get(input.leaderTaskId)
+    const ledgerRecords = leaderTask?.dispatchLedger?.records ?? []
+    let childrenByDispatchId: Map<string, Task> | null = null
+    for (const rec of ledgerRecords) {
+      if (!rec.writeScope?.length) continue
+      if (input.dispatchId && rec.dispatchId === input.dispatchId) continue
+      if (reservedDispatchIds.has(rec.dispatchId)) continue
+      if (rec.state === 'build_failed' || rec.state === 'abandoned') continue
+      let child: Task | undefined
+      if (rec.childTaskId) {
+        child = this.store.get(rec.childTaskId)
+      } else if (rec.state === 'accepted') {
+        if (!childrenByDispatchId) {
+          childrenByDispatchId = new Map()
+          for (const candidate of this.store.list()) {
+            if (candidate.parentTaskId === input.leaderTaskId && candidate.dispatchId) {
+              childrenByDispatchId.set(candidate.dispatchId, candidate)
+            }
+          }
+        }
+        child = childrenByDispatchId.get(rec.dispatchId)
+      }
+      if (!child || (child.status !== 'queued' && child.status !== 'running')) continue
+      const overlaps = findWriteScopeOverlaps(scope, rec.writeScope, platform)
+      if (overlaps.length > 0) {
+        const statusLabel = child.status === 'running' ? '运行中' : '排队中'
+        warnings.push(`范围预警：与${statusLabel}子单 ${rec.to}（${child.id}）的写入范围重叠（${formatOverlapSample(overlaps)}）。`)
+      }
+    }
+
+    if (boundLeaderScope && boundLeaderScope.length > 0) {
+      const leaderOverlaps = findWriteScopeOverlaps(scope, boundLeaderScope, platform)
+      if (leaderOverlaps.length > 0) {
+        warnings.push(`范围预警：与本批领队写入范围重叠（${formatOverlapSample(leaderOverlaps)}）。`)
+      }
+    } else {
+      warnings.push('范围预警：未声明领队范围，未检测与领队的重叠。')
+    }
+
+    let map = this.activeWriteScopeReservations.get(input.leaderTaskId)
+    if (!map) {
+      map = new Map()
+      this.activeWriteScopeReservations.set(input.leaderTaskId, map)
+    }
+    map.set(input.reservationKey, {
+      reservationKey: input.reservationKey,
+      ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
+      runId: input.runId,
+      ...(batchId ? { batchId } : {}),
+      to: input.to,
+      scope: [...scope]
+    })
+    return warnings
+  }
+  /** P-2 C v1 释放内存写入范围预约（建单失败/中止/抛错，或 linked 后移交账中记录承担） */
+  private releaseWriteScope(input: { leaderTaskId: string; reservationKey: string }): void {
+    const map = this.activeWriteScopeReservations.get(input.leaderTaskId)
+    if (!map) return
+    map.delete(input.reservationKey)
+    if (map.size === 0) this.activeWriteScopeReservations.delete(input.leaderTaskId)
   }
   /** 构造注入给 ChildSpawner 的旁路派单账窄端口 */
   private createDispatchTelemetryPort(): DispatchTelemetryPort {
@@ -889,10 +1133,13 @@ export class TaskRunner {
         const retryEntry = this.runRetryOrigin.get(input.taskId)
         const retryOfRunId = retryEntry && retryEntry.runId === input.originRunId ? retryEntry.retryOfRunId : undefined
         const dispatchId = createDispatchId()
+        const normalizedWriteScope = input.writeScope?.length
+          ? normalizeWriteScope(input.writeScope, { platform: process.platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
+          : []
         const promptDigest = computePromptDigest(input.prompt)
         const promptExcerpt = makePromptExcerpt(input.prompt)
         const now = Date.now()
-        let committedIdentity: { dispatchId: string; requestSpanId: string; segmentId: string; batchId: string } | null = null
+        let resolvedSegmentId = segmentId
         const res = this.mutateDispatchLedgerBestEffort(
           input.taskId,
           spanId,
@@ -901,6 +1148,7 @@ export class TaskRunner {
             const liveSpanId = latestTask.requestSpanId?.trim()
             if (!liveSpanId) return ledger
             const liveSegmentId = latestTask.segmentId?.trim() || deriveSegmentId(latestTask.id)
+            resolvedSegmentId = liveSegmentId
             const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, liveSpanId, {
               runId: input.originRunId,
               leaderCapable,
@@ -913,7 +1161,7 @@ export class TaskRunner {
               agentId: input.requestKeyAgentId,
               prompt: input.prompt
             })
-            const next = recordDispatchAccepted(base, {
+            return recordDispatchAccepted(base, {
               dispatchId,
               requestSpanId: liveSpanId,
               batchId,
@@ -922,6 +1170,8 @@ export class TaskRunner {
               ...(retryOfRunId ? { retryOfRunId } : {}),
               requestKey,
               channel: input.channel,
+              ...(input.channel === 'mcp' ? { protectable: true } : {}),
+              ...(normalizedWriteScope.length ? { writeScope: normalizedWriteScope } : {}),
               ...(input.borrowId ? { borrowId: input.borrowId } : {}),
               to: input.to,
               ...(input.agentId ? { agentId: input.agentId } : {}),
@@ -930,14 +1180,16 @@ export class TaskRunner {
               ...(input.taskType ? { taskType: input.taskType } : {}),
               acceptedAt: now
             })
-            if (next !== ledger) {
-              committedIdentity = { dispatchId, requestSpanId: liveSpanId, segmentId: liveSegmentId, batchId }
-            }
-            return next
           },
-          { leaderCapable, exempt: false, runId: input.originRunId }
+          { leaderCapable, exempt: false, runId: input.originRunId, retryOriginalOnFailure: true }
         )
-        return res.ok ? committedIdentity : null
+        // D1 受理口径：以最终提交的账内确有该 dispatchId 记录为成功，否则返回 null（按旧语义处置）
+        const committed = res.ok
+          ? res.ledger?.records.find((r) => r.dispatchId === dispatchId)
+          : undefined
+        return committed
+          ? { dispatchId: committed.dispatchId, requestSpanId: committed.requestSpanId, segmentId: resolvedSegmentId, batchId: committed.batchId }
+          : null
       },
       recordLinked: (taskId, requestSpanId, dispatchId, childTaskId, linkedAt) => {
         this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
@@ -1054,7 +1306,7 @@ export class TaskRunner {
     const targetRecord = parent.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
     const fallbackSpanId = targetRecord?.requestSpanId ?? child.requestSpanId?.trim() ?? parent.requestSpanId?.trim()
     const startedAt = child.startedAt ?? Date.now()
-    this.mutateDispatchLedgerBestEffort(parentTaskId, fallbackSpanId, (ledger) => {
+    const res = this.mutateDispatchLedgerBestEffort(parentTaskId, fallbackSpanId, (ledger) => {
       if (!ledger) return ledger
       const rec = ledger.records.find((r) => r.dispatchId === dispatchId)
       if (!rec) return ledger
@@ -1071,6 +1323,1304 @@ export class TaskRunner {
         kind,
         startedAt
       })
+    })
+    // R6-1：尝试写账失败给该记录打任务级内存污点，防止后续追问因首跑缺失被误判成 initial 而获得保护
+    if (!res.ok) {
+      this.taintDispatchRecord(parentTaskId, dispatchId, '子单执行尝试写账失败')
+    }
+  }
+
+  // ---- P-2 受理所有权运行时：任务级污点、保护资格、正向屏障、交接票据、原子收编、去重对账与 B1 会话快照 ----
+
+  /** P-2 任务级污点写入（独立于会话/earlySpawns/单 Run 清扫，只在 forget / shutdown 清理） */
+  private taintDispatchRecord(leaderTaskId: string, dispatchId: string, reason: string): void {
+    const cleanId = dispatchId.trim()
+    if (!leaderTaskId || !cleanId) return
+    let map = this.dispatchTaints.get(leaderTaskId)
+    if (!map) {
+      map = new Map<string, string>()
+      this.dispatchTaints.set(leaderTaskId, map)
+    }
+    if (!map.has(cleanId)) map.set(cleanId, reason)
+  }
+
+  private getDispatchTaint(leaderTaskId: string, dispatchId: string): string | undefined {
+    return this.dispatchTaints.get(leaderTaskId)?.get(dispatchId.trim())
+  }
+
+  /** 只读观测口（供测试与诊断核对任务级内存污点在旧 Run 清扫后仍保留） */
+  hasDispatchTaint(leaderTaskId: string, dispatchId: string): boolean {
+    return this.getDispatchTaint(leaderTaskId, dispatchId) !== undefined
+  }
+
+  /** 只读观测口（供测试核对恢复交接票据三态流转） */
+  peekRecoveryTicket(taskId: string): RecoveryHandoffTicket | undefined {
+    const ticket = this.recoveryTickets.get(taskId)
+    if (!ticket) return undefined
+    return {
+      ...ticket,
+      ...(ticket.additionalFromRunIds ? { additionalFromRunIds: [...ticket.additionalFromRunIds] } : {})
+    }
+  }
+
+  /** B1 只读协作协议会话级采样与复用：新会话采样一次，rebind 复用不刷新 */
+  private resolveSessionCollabProtocol(taskId: string, mode: 'new' | 'reuse'): CollabProtocol {
+    if (mode === 'reuse') {
+      const existing = this.sessionCollabProtocols.get(taskId)
+      if (existing) return existing
+    }
+    const sampled = resolveCollabProtocol()
+    this.sessionCollabProtocols.set(taskId, sampled)
+    return sampled
+  }
+
+  /** 开跨度时是否按 MCP 领队记录 collabProtocol='b1' */
+  private isMcpLeaderForCollabSpan(task: Task, backend: AgentBackend | undefined): boolean {
+    if (!backend || this.isDispatchIdentityExempt(task)) return false
+    const host = this.resolveHostContext(task, backend)
+    if (host.office || host.isCouncil || host.isConsult || host.isInvestigation) return false
+    return host.transport === 'mcp' && host.roleKind === 'leader' && host.subs.length > 0
+  }
+
+  /** 校验记录与子单唯一关联（无第二条 linked 记录指向同子单，也无第二个子单回指同 dispatchId） */
+  private isChildUniquelyLinked(leaderTaskId: string, record: DispatchRecord, childId: string): boolean {
+    if (record.state !== 'linked' || record.childTaskId !== childId) return false
+    const leader = this.store.get(leaderTaskId)
+    const ledgerRecords = leader?.dispatchLedger?.records ?? []
+    const linkedCount = ledgerRecords.filter((r) => r.state === 'linked' && r.childTaskId === childId).length
+    if (linkedCount !== 1) return false
+    const childrenWithDispatch = this.store.list().filter((c) => c.parentTaskId === leaderTaskId && c.dispatchId === record.dispatchId)
+    if (childrenWithDispatch.length > 1) return false
+    if (childrenWithDispatch.length === 1 && childrenWithDispatch[0].id !== childId) return false
+    return true
+  }
+
+  /** 判定子单是否具备 P-2 切片 1 保护资格（限 MCP、protectable、落账且未污点/未隔离/无屏障、原始执行谱系） */
+  private isChildProtectedForLeader(leaderTaskId: string, child: Task): boolean {
+    const leader = this.store.get(leaderTaskId)
+    if (!leader || this.isDispatchIdentityExempt(leader)) return false
+    const dispatchId = child.dispatchId?.trim()
+    if (!dispatchId) return false
+    let rec = leader.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+    if (!rec || rec.channel !== 'mcp' || rec.protectable !== true) return false
+    if (this.getDispatchTaint(leaderTaskId, dispatchId) !== undefined) return false
+    if (rec.isolated !== undefined || rec.barrier !== undefined) return false
+    // D1：recordLinked 失败时子单已在跑，按 dispatchId 反查修复关联（多条命中隔离）
+    if (rec.state === 'accepted') {
+      const matches = this.store.list().filter((c) => c.parentTaskId === leaderTaskId && c.dispatchId === dispatchId)
+      if (matches.length === 1 && matches[0].id === child.id) {
+        this.mutateDispatchLedgerBestEffort(leaderTaskId, rec.requestSpanId, (ledger) =>
+          recordDispatchLinked(ledger, { dispatchId, childTaskId: child.id, linkedAt: child.createdAt ?? Date.now() })
+        )
+        rec = this.store.get(leaderTaskId)?.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+        if (!rec || rec.state !== 'linked') return false
+      } else if (matches.length > 1) {
+        this.taintDispatchRecord(leaderTaskId, dispatchId, '受理关联反查命中多条子单，隔离待人工核对')
+        this.mutateDispatchLedgerBestEffort(leaderTaskId, rec.requestSpanId, (ledger) =>
+          isolateDispatchRecord(ledger, { dispatchId, reason: '受理关联反查命中多条子单，隔离待人工核对', at: Date.now() })
+        )
+        return false
+      } else {
+        return false
+      }
+    }
+    const autoRetryOfRunId = child.status === 'queued' && !child.runId
+      ? this.pendingAutoRetryFromRun.get(child.id)
+      : (child.status === 'failed' && this.hasPendingRetry(child.id) ? child.runId : undefined)
+    return isDispatchExecutionProtected(rec, child, {
+      autoRetryOfRunId,
+      uniquelyLinked: this.isChildUniquelyLinked(leaderTaskId, rec, child.id),
+      tainted: false
+    })
+  }
+
+  /**
+   * P-2 正向恢复屏障写入（审核裁决与各类合入之前调用）：
+   * - 屏障只是恢复资格记录，非受保护通道（Prompt/借调/无 dispatchId/无 protectable）直接旁路；
+   * - 写入失败时立即给该记录打任务级内存污点，绝不抛错、绝不拒绝任何审核或合入动作。
+   */
+  private recordProtectedBarrier(
+    leaderTaskId: string,
+    child: Task | undefined,
+    kind: DispatchBarrierKind,
+    explicitChildRunId?: string
+  ): void {
+    const dispatchId = child?.dispatchId?.trim()
+    if (!child || !dispatchId) return
+    const leader = this.store.get(leaderTaskId)
+    const rec = leader?.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+    if (!rec || rec.channel !== 'mcp' || rec.protectable !== true) return
+    const childRunId = explicitChildRunId?.trim() || child.runId?.trim()
+    if (!childRunId) {
+      this.taintDispatchRecord(leaderTaskId, dispatchId, `恢复屏障(${kind})缺少子单运行身份`)
+      return
+    }
+    try {
+      const res = this.mutateDispatchLedgerBestEffort(
+        leaderTaskId,
+        rec.requestSpanId,
+        (ledger) => recordDispatchBarrier(ledger, { dispatchId, childRunId, kind, at: Date.now() }),
+        { notify: false }
+      )
+      const committed = res.ok
+        ? res.ledger?.records.find((r) => r.dispatchId === dispatchId)?.barrier
+        : undefined
+      const ok = Boolean(
+        committed
+        && committed.childRunId === childRunId
+        && (committed.kind === kind || committed.kind === 'integration_started')
+      )
+      if (!ok) {
+        this.taintDispatchRecord(leaderTaskId, dispatchId, `恢复屏障(${kind})写入失败`)
+      }
+    } catch {
+      this.taintDispatchRecord(leaderTaskId, dispatchId, `恢复屏障(${kind})写入异常`)
+    }
+  }
+
+  /** 判定任务是否具备作为 MCP 领队签发/消费恢复交接票据的资格 */
+  private isMcpLeaderEligibleForRecovery(task: Task | undefined, backend?: AgentBackend): boolean {
+    if (!task || this.isDispatchIdentityExempt(task)) return false
+    if (task.council || task.consult || task.investigation || task.borrow?.mode === 'readonly') return false
+    if (task.backend === 'dsh') return false
+    if (findHandoffSuccessor(this.store.list(), task)) return false
+    const resolvedBackend = backend ?? this.backends.get(task.backend)
+    const transport = task.delegationTransport ?? (resolvedBackend ? this.resolveDelegationTransport(resolvedBackend) : undefined)
+    if (transport !== 'mcp') return false
+    if (resolvedBackend) {
+      const host = this.resolveHostContext(task, resolvedBackend)
+      if (host.office || host.isCouncil || host.isConsult || host.isInvestigation || !host.isLeader) return false
+      return true
+    }
+    return Boolean(task.dispatchLedger?.records.some((r) => r.channel === 'mcp' && r.protectable === true))
+  }
+
+  /** 作废指定任务的恢复交接票据（用户停止、删除、接力/转接等；不清任务级污点；公开窄方法供 IPC 转接路径调用） */
+  invalidateRecoveryTicket(taskId: string): void {
+    this.recoveryTickets.delete(taskId)
+  }
+
+  /** P-2 Run 确定结束后按票据身份清理本 Run 消费的 consumed 条目，绝不误删失败/取代时刚签发的下一跳或其他 Run 的票据 */
+  private cleanupConsumedRecoveryTicket(taskId: string, runId: string | undefined, expectedTicket?: RecoveryHandoffTicket): void {
+    if (!runId) return
+    const ticket = this.recoveryTickets.get(taskId)
+    if (!ticket || ticket.state !== 'consumed' || ticket.reservedByRunId !== runId) return
+    if (expectedTicket && ticket !== expectedTicket) return
+    this.recoveryTickets.delete(taskId)
+  }
+
+  /** P-2 在用户续聊/立即发送判定「意在开新跨度」时，把当时旧跨度名下已存在的 dispatchId 记入任务级表（不依赖时钟、与指针写是否成功无关） */
+  private markSpanDispatchesObserveOnly(
+    taskId: string,
+    prevSpanId: string | undefined,
+    taskSnapshot: Task,
+    childrenSnapshot: readonly Task[]
+  ): void {
+    const normalizedSpan = prevSpanId?.trim()
+    if (!normalizedSpan) return
+    let spanMap = this.observeOnlySpans.get(taskId)
+    if (!spanMap) {
+      spanMap = new Map()
+      this.observeOnlySpans.set(taskId, spanMap)
+    }
+    let ids = spanMap.get(normalizedSpan)
+    if (!ids) {
+      ids = new Set()
+      spanMap.set(normalizedSpan, ids)
+    }
+    const records = taskSnapshot.dispatchLedger?.records ?? []
+    for (const rec of records) {
+      if (rec.requestSpanId === normalizedSpan && rec.dispatchId) {
+        ids.add(rec.dispatchId)
+      }
+    }
+    for (const child of childrenSnapshot) {
+      const did = child.dispatchId?.trim()
+      if (!did) continue
+      const linkedRec = records.find((r) => r.dispatchId === did)
+      if (!linkedRec || linkedRec.requestSpanId === normalizedSpan) {
+        ids.add(did)
+      }
+    }
+  }
+
+  /** 判断某条记录是否属于换需求前已受理的旧跨度交付（任务级事实，跨后继 Run 持续生效，不误伤换需求后同跨度新派的交付） */
+  private isObserveOnlyDispatchRecord(
+    taskId: string,
+    rec: Pick<DispatchRecord, 'dispatchId' | 'requestSpanId'>
+  ): boolean {
+    const spanSet = this.observeOnlySpans.get(taskId)?.get(rec.requestSpanId)
+    return Boolean(spanSet && spanSet.has(rec.dispatchId))
+  }
+
+  /** P-2 恢复登记模式唯一判定函数（tryAdoptSingleRecord 与 inspectRecoveryNoticeBuckets 共用，避免双份逻辑漂移）：
+   *  - 本 Run 意在开新跨度（与 requestSpanId 指针是否写成功无关）一律 observe；
+   *  - 任务级 observeOnlySpans 中已登记的换需求前旧交付（跨后继 Run 延续，不误伤新派交付）一律 observe；
+   *  - 历史上已被降为 observe 的记录绝不在后续重试中反向升级回 full；
+   *  - 其余按领队当前 requestSpanId === rec.requestSpanId 判 full，否则 observe。 */
+  private resolveRecoveryAdoptionMode(
+    taskId: string,
+    runId: string,
+    leaderSpanId: string | undefined,
+    rec: Pick<DispatchRecord, 'dispatchId' | 'requestSpanId' | 'adoptions'>
+  ): DispatchRecoveryMode {
+    if (this.newSpanIntentRuns.has(runId)) return 'observe'
+    if (this.isObserveOnlyDispatchRecord(taskId, rec)) return 'observe'
+    if (rec.adoptions?.some((a) => a.mode === 'observe')) return 'observe'
+    const normalizedLeaderSpan = leaderSpanId?.trim()
+    return normalizedLeaderSpan && normalizedLeaderSpan === rec.requestSpanId ? 'full' : 'observe'
+  }
+
+  /** 签发恢复交接票据（在 failTask 失败条件写成功或 cancel superseded 条件写成功后同步调用） */
+  private maybeIssueRecoveryTicket(taskId: string, fromRunId: string | undefined, trigger: DispatchAdoptionTrigger): void {
+    if (!fromRunId) return
+    const task = this.store.get(taskId)
+    if (!this.isMcpLeaderEligibleForRecovery(task)) {
+      this.recoveryTickets.delete(taskId)
+      return
+    }
+    // 收集候选来源：本次退出的 Run，以及连续失败时更早一跳仍未结算的 accepted 来源
+    const prevHandoff = this.activeRunHandoffs.get(taskId)
+    const priorSources = prevHandoff && prevHandoff.runId === fromRunId
+      ? prevHandoff.sourceRunIds.filter((id) => id !== fromRunId)
+      : []
+    const candidateSources = [fromRunId, ...priorSources]
+    const allRecords = task!.dispatchLedger?.records ?? []
+
+    // 先处理污点记录：有内存污点的一律尽力持久化隔离，不计入可恢复签票资格
+    const taintedToIsolate: Array<{ dispatchId: string; spanId: string; reason: string }> = []
+    for (const rec of allRecords) {
+      if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+      const owner = effectiveDispatchRecordOwner(rec)
+      if (!owner || !candidateSources.includes(owner)) continue
+      const taint = this.getDispatchTaint(taskId, rec.dispatchId)
+      if (taint && !rec.isolated) {
+        taintedToIsolate.push({ dispatchId: rec.dispatchId, spanId: rec.requestSpanId, reason: taint })
+      }
+    }
+    for (const item of taintedToIsolate) {
+      this.mutateDispatchLedgerBestEffort(taskId, item.spanId, (ledger) =>
+        isolateDispatchRecord(ledger, { dispatchId: item.dispatchId, reason: item.reason, at: Date.now() })
+      )
+    }
+
+    const refreshedTask = this.store.get(taskId) ?? task!
+    const refreshedRecords = refreshedTask.dispatchLedger?.records ?? []
+    let hasQualifying = false
+    const qualifyingPriorSources = new Set<string>()
+    for (const rec of refreshedRecords) {
+      if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+      const owner = effectiveDispatchRecordOwner(rec)
+      if (!owner || !candidateSources.includes(owner)) continue
+      if (rec.isolated !== undefined) {
+        // 本次刚退出 Run 名下存在未送达且未取消的已隔离记录（含刚由污点隔离的记录）：
+        // 签发一次性交接票据让紧邻恢复 Run 识别其仍在当前恢复所有权域内（只列人工核对、同键重发拒单，绝不自动收编）；
+        // 正常结束（done）不调用本函数，宿主重启后票据自然消失，均不阻断后续新派。
+        if (owner === fromRunId) {
+          const isoChild = rec.childTaskId ? this.store.get(rec.childTaskId) : undefined
+          if (!isoChild || (!isoChild.delegateDeliveredAt && isoChild.status !== 'cancelled')) {
+            hasQualifying = true
+          }
+        }
+        continue
+      }
+      if (this.getDispatchTaint(taskId, rec.dispatchId) !== undefined) continue
+      if (rec.barrier !== undefined) continue
+      if (rec.state === 'accepted') {
+        hasQualifying = true
+        if (owner !== fromRunId) qualifyingPriorSources.add(owner)
+        continue
+      }
+      if (rec.state === 'linked' && rec.childTaskId) {
+        const child = this.store.get(rec.childTaskId)
+        if (!child || child.parentTaskId !== taskId || child.status === 'cancelled') continue
+        if (!this.isChildProtectedForLeader(taskId, child)) continue
+        const childBranch = child.worktree?.branch
+        const inPendingBranches = Boolean(childBranch && refreshedTask.integration?.pendingBranches?.includes(childBranch))
+        const hasGitEvidence = Boolean(child.worktree?.mergedAt || child.worktree?.mergedIntoBranch || child.gitOperation !== undefined || inPendingBranches)
+        if (!child.delegateDeliveredAt && hasGitEvidence && this.isChildTerminalSettled(child)) continue
+        hasQualifying = true
+        if (owner !== fromRunId) qualifyingPriorSources.add(owner)
+      }
+    }
+
+    if (!hasQualifying) {
+      // 若已有释放回 available 的更早跳票据（如本 Run 启动失败前从未转移过 owner），切勿误删它
+      const existing = this.recoveryTickets.get(taskId)
+      if (existing && existing.state === 'available' && existing.fromRunId !== fromRunId) return
+      return
+    }
+
+    const extraSources = [...qualifyingPriorSources]
+    this.recoveryTickets.set(taskId, {
+      taskId,
+      fromRunId,
+      ...(extraSources.length ? { additionalFromRunIds: extraSources } : {}),
+      trigger,
+      createdAt: Date.now(),
+      state: 'available'
+    })
+  }
+
+  /** 新 Run 认领成功后预占交接票据（available → reserved）；认领失败不调用、不改动票据 */
+  private reserveRecoveryTicket(taskId: string, newRunId: string, backend: AgentBackend): RecoveryHandoffTicket | null {
+    const ticket = this.recoveryTickets.get(taskId)
+    if (!ticket || ticket.state !== 'available') return null
+    if (ticket.taskId !== taskId) return null
+    const task = this.store.get(taskId)
+    if (!task || findHandoffSuccessor(this.store.list(), task)) {
+      this.recoveryTickets.delete(taskId)
+      return null
+    }
+    if (!this.isMcpLeaderEligibleForRecovery(task, backend)) {
+      if (this.isDispatchIdentityExempt(task) || task.council || task.consult) {
+        this.recoveryTickets.delete(taskId)
+      }
+      return null
+    }
+    ticket.state = 'reserved'
+    ticket.reservedByRunId = newRunId
+    return ticket
+  }
+
+  /** owner 尚未转移就启动失败（基线失败/backend.start 失败等）：释放预占回到 available */
+  private releaseReservedRecoveryTicket(taskId: string, runId: string): void {
+    const handoff = this.activeRunHandoffs.get(taskId)
+    if (handoff && handoff.runId === runId && handoff.committed) return
+    const ticket = this.recoveryTickets.get(taskId)
+    if (ticket && ticket.state === 'reserved' && ticket.reservedByRunId === runId) {
+      ticket.state = 'available'
+      delete ticket.reservedByRunId
+    }
+    if (handoff && handoff.runId === runId && !handoff.committed) {
+      this.activeRunHandoffs.delete(taskId)
+    }
+  }
+
+  /** 原子收编单条记录：在单次 store.transaction 内重读并同步转移 child.delegateOwnerRunId 与 ledger.ownerRunId/adoptions；
+   *  内存登记在事务提交后、二次核对 owner 通过时才执行。区分「明确不可复用(skip)」与「本次转移失败(transfer_failed)」。 */
+  private tryAdoptSingleRecord(
+    taskId: string,
+    claim: RunClaim,
+    dispatchId: string,
+    trigger: DispatchAdoptionTrigger,
+    sourceRunIds: readonly string[]
+  ):
+    | { kind: 'skip' }
+    | { kind: 'unsettled_accepted' }
+    | { kind: 'transfer_failed'; dispatchId: string; reason: string }
+    | { kind: 'abandoned_building'; dispatchId: string; worker: string; reason?: string }
+    | { kind: 'manual_check'; dispatchId: string; childId?: string; worker: string; reason: string }
+    | { kind: 'adopted_active'; dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode }
+    | { kind: 'adopted_delivered'; dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode } {
+    if (this.shuttingDown || !this.isCurrentRun(claim)) return { kind: 'skip' }
+    const expectedLeader = runCondition(claim)
+    const now = Date.now()
+    const ABORT_ROLLBACK = Symbol('adopt-rollback')
+
+    type TxOutcome =
+      | { kind: 'skip' }
+      | { kind: 'unsettled_accepted' }
+      | { kind: 'transfer_failed'; dispatchId: string; reason: string }
+      | { kind: 'abandoned_building'; dispatchId: string; worker: string; reason?: string }
+      | { kind: 'isolated_multi'; dispatchId: string; worker: string; reason: string }
+      | { kind: 'manual_check'; dispatchId: string; childId?: string; worker: string; reason: string }
+      | { kind: 'adopted_active'; dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode; prompt: string }
+      | { kind: 'adopted_delivered'; dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode }
+
+    let txOutcome: TxOutcome = { kind: 'skip' }
+    try {
+      txOutcome = this.store.transaction((tx): TxOutcome => {
+        const liveLeader = tx.get(taskId)
+        if (!liveLeader || liveLeader.status !== 'running' || liveLeader.runId !== claim.runId || !sameExecutionOwner(liveLeader.executionOwner, claim.owner)) {
+          return { kind: 'skip' }
+        }
+        const allTasks = tx.list()
+        if (findHandoffSuccessor(allTasks, liveLeader)) return { kind: 'skip' }
+        let workingLedger = liveLeader.dispatchLedger
+        if (!workingLedger) return { kind: 'skip' }
+        let liveRec = workingLedger.records.find((r) => r.dispatchId === dispatchId)
+        if (!liveRec || liveRec.channel !== 'mcp' || liveRec.protectable !== true) return { kind: 'skip' }
+        const owner = effectiveDispatchRecordOwner(liveRec)
+        if (!owner || !sourceRunIds.includes(owner)) return { kind: 'skip' }
+        if (liveRec.state === 'build_failed') return { kind: 'skip' }
+        if (liveRec.state === 'abandoned') {
+          return { kind: 'abandoned_building', dispatchId, worker: liveRec.to, ...(liveRec.failReason ? { reason: liveRec.failReason } : {}) }
+        }
+        const taint = this.getDispatchTaint(taskId, dispatchId)
+        if (liveRec.isolated !== undefined) {
+          return { kind: 'manual_check', dispatchId, ...(liveRec.childTaskId ? { childId: liveRec.childTaskId } : {}), worker: liveRec.to, reason: liveRec.isolated.reason }
+        }
+
+        let ledgerDirty = false
+        // D1：未 linked 的 accepted 记录先按子单 dispatchId 反查；唯一命中修复关联，多条命中隔离
+        if (liveRec.state === 'accepted') {
+          const matches = allTasks.filter((c) => c.parentTaskId === taskId && c.dispatchId === dispatchId)
+          if (matches.length === 0) return { kind: 'unsettled_accepted' }
+          if (matches.length > 1) {
+            const reason = '受理关联反查命中多条子单，隔离待人工核对'
+            const isoLedger = isolateDispatchRecord(workingLedger, { dispatchId, reason, at: now })
+            if (isoLedger !== workingLedger) {
+              tx.update(taskId, { dispatchLedger: isoLedger }, expectedLeader)
+            }
+            return { kind: 'isolated_multi', dispatchId, worker: liveRec.to, reason }
+          }
+          const repaired = recordDispatchLinked(workingLedger, {
+            dispatchId,
+            childTaskId: matches[0].id,
+            linkedAt: matches[0].createdAt ?? now
+          })
+          if (repaired === workingLedger) {
+            return { kind: 'transfer_failed', dispatchId, reason: '受理关联修复未生效' }
+          }
+          workingLedger = repaired
+          ledgerDirty = true
+          liveRec = workingLedger.records.find((r) => r.dispatchId === dispatchId)!
+        }
+
+        const commitRepairedIfNeeded = () => {
+          if (ledgerDirty) tx.update(taskId, { dispatchLedger: workingLedger }, expectedLeader)
+        }
+        const isolateInTx = (reason: string, childId?: string): TxOutcome => {
+          const isoLedger = isolateDispatchRecord(workingLedger, { dispatchId, reason, at: now })
+          if (isoLedger !== workingLedger) {
+            tx.update(taskId, { dispatchLedger: isoLedger }, expectedLeader)
+          } else {
+            commitRepairedIfNeeded()
+          }
+          return { kind: 'manual_check', dispatchId, ...(childId ? { childId } : {}), worker: liveRec!.to, reason }
+        }
+
+        const childId = liveRec.childTaskId
+        const liveChild = childId ? tx.get(childId) : undefined
+        if (!liveChild || liveChild.parentTaskId !== taskId || (liveChild.dispatchId && liveChild.dispatchId !== dispatchId)) {
+          return isolateInTx('子单缺失或身份不匹配，隔离待人工核对', childId)
+        }
+        if (liveChild.dispatchHold === true) {
+          commitRepairedIfNeeded()
+          return { kind: 'abandoned_building', dispatchId, worker: liveRec.to, reason: '子单仍在建单门禁中' }
+        }
+        if (liveChild.status === 'cancelled') {
+          commitRepairedIfNeeded()
+          return { kind: 'skip' }
+        }
+        const liveChildOwner = effectiveDelegateOwner(liveChild)
+        if (liveChildOwner && liveChildOwner !== owner) {
+          commitRepairedIfNeeded()
+          if (liveChildOwner === claim.runId) {
+            return { kind: 'transfer_failed', dispatchId, reason: '子单归属与派单账归属不一致' }
+          }
+          return { kind: 'skip' }
+        }
+
+        const linkedToChildCount = workingLedger.records.filter((r) => r.state === 'linked' && r.childTaskId === liveChild.id).length
+        const childrenWithSameDispatch = allTasks.filter((c) => c.parentTaskId === taskId && c.dispatchId === dispatchId).length
+        const uniquelyLinked = linkedToChildCount === 1 && childrenWithSameDispatch <= 1
+        const autoRetryOfRunId = liveChild.status === 'queued' && !liveChild.runId
+          ? this.pendingAutoRetryFromRun.get(liveChild.id)
+          : (liveChild.status === 'failed' && this.hasPendingRetry(liveChild.id) ? liveChild.runId : undefined)
+        const protectedOk = isDispatchExecutionProtected(liveRec, liveChild, {
+          autoRetryOfRunId,
+          uniquelyLinked,
+          tainted: Boolean(taint)
+        })
+        if (!protectedOk) {
+          if (taint) return isolateInTx(taint, liveChild.id)
+          commitRepairedIfNeeded()
+          return { kind: 'skip' }
+        }
+
+        const hasBarrier = liveRec.barrier !== undefined
+        const alreadyDelivered = Boolean(liveChild.delegateDeliveredAt)
+        const isInFlight = liveChild.status === 'queued'
+          || liveChild.status === 'running'
+          || (liveChild.status === 'failed' && this.hasPendingRetry(liveChild.id))
+        const childBranch = liveChild.worktree?.branch
+        const inPendingBranches = Boolean(childBranch && liveLeader.integration?.pendingBranches?.includes(childBranch))
+        const hasGitEvidence = Boolean(
+          liveChild.worktree?.mergedAt
+          || liveChild.worktree?.mergedIntoBranch
+          || liveChild.gitOperation !== undefined
+          || inPendingBranches
+        )
+
+        const mode = this.resolveRecoveryAdoptionMode(taskId, claim.runId, liveLeader.requestSpanId, liveRec)
+
+        if (alreadyDelivered) {
+          if (hasBarrier || taint) {
+            if (taint) return isolateInTx(taint, liveChild.id)
+            commitRepairedIfNeeded()
+            return { kind: 'skip' }
+          }
+          const nextLedger = adoptDispatchRecord(workingLedger, { dispatchId, fromRunId: owner, toRunId: claim.runId, at: now, trigger, mode })
+          if (nextLedger === workingLedger) {
+            commitRepairedIfNeeded()
+            return { kind: 'transfer_failed', dispatchId, reason: '收编状态未变更' }
+          }
+          const updatedChild = tx.update(liveChild.id, { delegateOwnerRunId: claim.runId }, { delegateOwnerRunId: owner })
+          if (!updatedChild) {
+            commitRepairedIfNeeded()
+            return { kind: 'transfer_failed', dispatchId, reason: '子单归属条件写落空' }
+          }
+          const updatedLeader = tx.update(taskId, { dispatchLedger: nextLedger }, expectedLeader)
+          if (!updatedLeader) throw ABORT_ROLLBACK
+          return { kind: 'adopted_delivered', dispatchId, childId: liveChild.id, worker: liveRec.to, status: liveChild.status, mode }
+        }
+
+        if (hasBarrier || taint || (!isInFlight && hasGitEvidence)) {
+          const reason = hasBarrier
+            ? '已存在审核或集成恢复屏障，保留现场待人工核对'
+            : taint
+              ? taint
+              : '子单已存在合入或 Git 操作证据，保留现场待人工核对'
+          return isolateInTx(reason, liveChild.id)
+        }
+
+        const nextLedger = adoptDispatchRecord(workingLedger, { dispatchId, fromRunId: owner, toRunId: claim.runId, at: now, trigger, mode })
+        if (nextLedger === workingLedger) {
+          commitRepairedIfNeeded()
+          return { kind: 'transfer_failed', dispatchId, reason: '收编状态未变更' }
+        }
+        const updatedChild = tx.update(liveChild.id, { delegateOwnerRunId: claim.runId }, { delegateOwnerRunId: owner })
+        if (!updatedChild) {
+          commitRepairedIfNeeded()
+          return { kind: 'transfer_failed', dispatchId, reason: '子单归属条件写落空' }
+        }
+        const updatedLeader = tx.update(taskId, { dispatchLedger: nextLedger }, expectedLeader)
+        if (!updatedLeader) throw ABORT_ROLLBACK
+        return {
+          kind: 'adopted_active',
+          dispatchId,
+          childId: liveChild.id,
+          worker: liveRec.to,
+          status: liveChild.status,
+          mode,
+          prompt: liveChild.prompt
+        }
+      })
+    } catch (error) {
+      if (error === ABORT_ROLLBACK) {
+        return { kind: 'transfer_failed', dispatchId, reason: '领队派单账条件写落空' }
+      }
+      console.error('[TaskRunner] tryAdoptSingleRecord failed', taskId, dispatchId, error)
+      const msg = error instanceof Error ? error.message : String(error)
+      return { kind: 'transfer_failed', dispatchId, reason: `收编事务异常（${msg}）` }
+    }
+
+    if (txOutcome.kind === 'isolated_multi') {
+      this.taintDispatchRecord(taskId, dispatchId, txOutcome.reason)
+      const latestLeader = this.store.get(taskId)
+      if (latestLeader) this.emitTaskUpdated(latestLeader)
+      return { kind: 'manual_check', dispatchId: txOutcome.dispatchId, worker: txOutcome.worker, reason: txOutcome.reason }
+    }
+    if (txOutcome.kind === 'manual_check') {
+      const latestLeader = this.store.get(taskId)
+      if (latestLeader) this.emitTaskUpdated(latestLeader)
+      return txOutcome
+    }
+    if (txOutcome.kind === 'adopted_delivered') {
+      const latestLeader = this.store.get(taskId)
+      if (latestLeader) this.emitTaskUpdated(latestLeader)
+      const latestChild = this.store.get(txOutcome.childId)
+      if (latestChild) this.emitTaskUpdated(latestChild)
+      return txOutcome
+    }
+    if (txOutcome.kind === 'adopted_active') {
+      // 原子性契约：内存登记放在事务提交之后，登记前再核一次 owner 与当前 claim
+      const postChild = this.store.get(txOutcome.childId)
+      if (this.isCurrentRun(claim) && postChild && effectiveDelegateOwner(postChild) === claim.runId) {
+        this.delegateLedger.recordRecoveredSpawn(taskId, {
+          childId: postChild.id,
+          dispatchId: txOutcome.dispatchId,
+          call: { to: txOutcome.worker, prompt: txOutcome.prompt },
+          mode: txOutcome.mode
+        })
+      }
+      const latestLeader = this.store.get(taskId)
+      if (latestLeader) this.emitTaskUpdated(latestLeader)
+      if (postChild) this.emitTaskUpdated(postChild)
+      return {
+        kind: 'adopted_active',
+        dispatchId: txOutcome.dispatchId,
+        childId: txOutcome.childId,
+        worker: txOutcome.worker,
+        status: txOutcome.status,
+        mode: txOutcome.mode
+      }
+    }
+    return txOutcome
+  }
+
+  private recordAdoptOutcomeIntoHandoff(
+    handoff: NonNullable<ReturnType<TaskRunner['activeRunHandoffs']['get']>>,
+    outcome: ReturnType<TaskRunner['tryAdoptSingleRecord']>
+  ): void {
+    if (outcome.kind === 'adopted_active') {
+      handoff.failedAdoptionReasons.delete(outcome.dispatchId)
+      if (!handoff.adoptedRecords.some((a) => a.dispatchId === outcome.dispatchId)) {
+        handoff.adoptedRecords.push({
+          dispatchId: outcome.dispatchId,
+          childId: outcome.childId,
+          worker: outcome.worker,
+          status: outcome.status,
+          mode: outcome.mode
+        })
+      }
+    } else if (outcome.kind === 'adopted_delivered') {
+      handoff.failedAdoptionReasons.delete(outcome.dispatchId)
+      handoff.adoptedDeliveredIds.add(outcome.dispatchId)
+    } else if (outcome.kind === 'manual_check') {
+      handoff.failedAdoptionReasons.delete(outcome.dispatchId)
+      if (!handoff.manualCheckRecords.some((m) => m.dispatchId === outcome.dispatchId)) {
+        handoff.manualCheckRecords.push({
+          dispatchId: outcome.dispatchId,
+          ...(outcome.childId ? { childId: outcome.childId } : {}),
+          worker: outcome.worker,
+          reason: outcome.reason
+        })
+      }
+    } else if (outcome.kind === 'abandoned_building') {
+      handoff.failedAdoptionReasons.delete(outcome.dispatchId)
+      if (!handoff.abandonedBuildingRecords.some((a) => a.dispatchId === outcome.dispatchId)) {
+        handoff.abandonedBuildingRecords.push({
+          dispatchId: outcome.dispatchId,
+          worker: outcome.worker,
+          ...(outcome.reason ? { reason: outcome.reason } : {})
+        })
+      }
+    } else if (outcome.kind === 'transfer_failed') {
+      handoff.failedAdoptionReasons.set(outcome.dispatchId, outcome.reason)
+    }
+  }
+
+  /** 对指定来源 Run 集合执行一轮逐单收编，并把结果记入 activeRunHandoffs */
+  private adoptEligibleRecordsForRun(
+    taskId: string,
+    claim: RunClaim,
+    sourceRunIds: readonly string[],
+    trigger: DispatchAdoptionTrigger,
+    handoff: NonNullable<ReturnType<TaskRunner['activeRunHandoffs']['get']>>
+  ): void {
+    const leader = this.store.get(taskId)
+    if (!leader?.dispatchLedger) return
+    const candidates = leader.dispatchLedger.records
+      .filter((r) => r.channel === 'mcp' && r.protectable === true && sourceRunIds.includes(effectiveDispatchRecordOwner(r) ?? ''))
+      .map((r) => r.dispatchId)
+    for (const dispatchId of candidates) {
+      if (!this.isCurrentRun(claim)) break
+      const outcome = this.tryAdoptSingleRecord(taskId, claim, dispatchId, trigger, sourceRunIds)
+      this.recordAdoptOutcomeIntoHandoff(handoff, outcome)
+    }
+  }
+
+  /** P-2 同一 claim 重绑/重装会话（例如 live→resume 回落 closeSession 清空 delegateLedger）后，
+   *  按 activeRunHandoffs.adoptedRecords 重建等待登记（recordRecoveredSpawn 已幂等）：
+   *  逐条重核 owner===本 Run、未取消、未送达，并显式排除本 Run 委派循环已经取走的单，mode 保持原值。 */
+  private rehydrateAdoptedSpawnsForRun(taskId: string, claim: RunClaim): void {
+    if (!this.isCurrentRun(claim)) return
+    const handoff = this.activeRunHandoffs.get(taskId)
+    if (!handoff || handoff.runId !== claim.runId || !handoff.committed) return
+    for (const item of handoff.adoptedRecords) {
+      if (handoff.takenChildIds.has(item.childId)) continue
+      const child = this.store.get(item.childId)
+      if (!child || child.parentTaskId !== taskId) continue
+      if (effectiveDelegateOwner(child) !== claim.runId) continue
+      if (child.status === 'cancelled' || child.delegateDeliveredAt) continue
+      this.delegateLedger.recordRecoveredSpawn(taskId, {
+        childId: child.id,
+        dispatchId: item.dispatchId,
+        call: { to: item.worker, prompt: child.prompt },
+        mode: item.mode
+      })
+    }
+  }
+
+  /** 记录本 Run 发送前在恢复提示里预览声明为「正在接手」的派单，供实际收编后比对补报 */
+  private recordPreviewedRecoveryAdoptions(
+    taskId: string,
+    runId: string,
+    adopted: ReadonlyArray<{ dispatchId: string; childId?: string; worker?: string }>
+  ): void {
+    if (!adopted.length) return
+    let entry = this.previewedRecoveryAdoptions.get(taskId)
+    if (!entry || entry.runId !== runId) {
+      entry = { runId, items: new Map(), reportedMissing: new Set() }
+      this.previewedRecoveryAdoptions.set(taskId, entry)
+    }
+    for (const item of adopted) {
+      entry.items.set(item.dispatchId, {
+        ...(item.childId ? { childId: item.childId } : {}),
+        ...(item.worker ? { worker: item.worker } : {})
+      })
+    }
+  }
+
+  /** P-2 实际收编数少于预览时，被落下的单不得静默消失：写入时间线注记说明具体 dispatchId 与原因 */
+  private reportDroppedRecoveryPreviews(taskId: string, claim: RunClaim, handoff?: NonNullable<ReturnType<TaskRunner['activeRunHandoffs']['get']>>): void {
+    if (!this.isCurrentRun(claim)) return
+    const preview = this.previewedRecoveryAdoptions.get(taskId)
+    if (!preview || preview.runId !== claim.runId || preview.items.size === 0) return
+    const adoptedIds = new Set<string>(handoff?.adoptedRecords.map((a) => a.dispatchId) ?? [])
+    if (handoff) {
+      for (const id of handoff.adoptedDeliveredIds) adoptedIds.add(id)
+    }
+    const leader = this.store.get(taskId)
+    const droppedDescriptions: string[] = []
+    for (const [dispatchId, meta] of preview.items) {
+      if (adoptedIds.has(dispatchId) || preview.reportedMissing.has(dispatchId)) continue
+      let reason = ''
+      const manual = handoff?.manualCheckRecords.find((m) => m.dispatchId === dispatchId)
+      const abandoned = handoff?.abandonedBuildingRecords.find((a) => a.dispatchId === dispatchId)
+      const failedReason = handoff?.failedAdoptionReasons.get(dispatchId)
+      if (manual) {
+        reason = `已转为需人工核对（${manual.reason}）`
+      } else if (abandoned) {
+        reason = `建单已中止（${abandoned.reason || '未完成建单'}）`
+      } else if (failedReason) {
+        reason = `收编转移失败（${failedReason}）`
+      } else {
+        const rec = leader?.dispatchLedger?.records.find((r) => r.dispatchId === dispatchId)
+        const child = (rec?.childTaskId ? this.store.get(rec.childTaskId) : undefined)
+          ?? (meta.childId ? this.store.get(meta.childId) : undefined)
+        if (!handoff) {
+          reason = '恢复交接票据已失效，未能完成收编'
+        } else if (child?.status === 'cancelled') {
+          reason = '子单已取消'
+        } else if (child?.delegateDeliveredAt) {
+          reason = '子单已送达'
+        } else if (rec?.isolated) {
+          reason = `已隔离待人工核对（${rec.isolated.reason}）`
+        } else if (rec?.barrier) {
+          reason = '已写入审核或集成恢复屏障'
+        } else if (rec?.state === 'abandoned' || rec?.state === 'build_failed') {
+          reason = `原派单已中止或建单失败（${rec.failReason || rec.state}）`
+        } else {
+          reason = '状态变化或不再满足收编条件'
+        }
+      }
+      preview.reportedMissing.add(dispatchId)
+      const label = [dispatchId, meta.worker].filter(Boolean).join(' · ')
+      droppedDescriptions.push(`${label}（${reason}）`)
+    }
+    if (droppedDescriptions.length > 0) {
+      const actualCount = handoff?.adoptedRecords.length ?? 0
+      try {
+        this.note(
+          taskId,
+          `⚠ 恢复接手结果变更：预览正在接手 ${preview.items.size} 单，实际已收编 ${actualCount} 单；以下 ${droppedDescriptions.length} 单未能收编：${droppedDescriptions.join('；')}`,
+          runCondition(claim)
+        )
+      } catch (err) {
+        console.warn('[TaskRunner] Failed to note dropped recovery preview items', taskId, err)
+      }
+    }
+  }
+
+  /** 首次消费预占票据（幂等，在 armDelegateSniffer 之后、首个可调用工具前或会话启动绑定后立即执行）；
+   *  若本 Run 已提交过收编，则按 activeRunHandoffs.adoptedRecords 重建等待登记（覆盖 live→resume 回落）。 */
+  private ensureRecoveryAdoptedForRun(taskId: string, claim: RunClaim): void {
+    if (!this.isCurrentRun(claim)) return
+    const existing = this.activeRunHandoffs.get(taskId)
+    if (existing && existing.runId === claim.runId && existing.committed) {
+      this.rehydrateAdoptedSpawnsForRun(taskId, claim)
+      return
+    }
+    const ticket = this.recoveryTickets.get(taskId)
+    if (!ticket || ticket.state !== 'reserved' || ticket.reservedByRunId !== claim.runId) {
+      this.reportDroppedRecoveryPreviews(taskId, claim, undefined)
+      return
+    }
+    const leader = this.store.get(taskId)
+    if (!this.isMcpLeaderEligibleForRecovery(leader)) {
+      this.recoveryTickets.delete(taskId)
+      this.reportDroppedRecoveryPreviews(taskId, claim, undefined)
+      return
+    }
+    const sourceRunIds = [ticket.fromRunId, ...(ticket.additionalFromRunIds ?? [])]
+    const handoff = {
+      runId: claim.runId,
+      trigger: ticket.trigger,
+      sourceRunIds,
+      committed: true,
+      consumedTicket: ticket,
+      takenChildIds: new Set<string>(),
+      adoptedDeliveredIds: new Set<string>(),
+      failedAdoptionReasons: new Map<string, string>(),
+      adoptedRecords: [] as Array<{ dispatchId: string; childId: string; worker: string; status: string; mode: DispatchRecoveryMode }>,
+      manualCheckRecords: [] as Array<{ dispatchId: string; childId?: string; worker?: string; reason: string }>,
+      abandonedBuildingRecords: [] as Array<{ dispatchId: string; worker?: string; reason?: string }>
+    }
+    // 先把票据置为 consumed 并落入 activeRunHandoffs，防止收编过程中重入或失败释放回 available
+    ticket.state = 'consumed'
+    this.activeRunHandoffs.set(taskId, handoff)
+    this.adoptEligibleRecordsForRun(taskId, claim, sourceRunIds, ticket.trigger, handoff)
+    this.reportDroppedRecoveryPreviews(taskId, claim, handoff)
+  }
+
+  /** 委派回合末 takeEarlySpawns 之前再次扫编，兜住首扫之后才完成建单落盘的旧派单，并确保已收编但尚未取走的单都在台账内 */
+  sweepRecoveryAdoptions(taskId: string, expectedRunId?: string): void {
+    const claim = this.claimForRun(taskId, expectedRunId)
+    if (!claim || !this.isCurrentRun(claim)) return
+    this.ensureRecoveryAdoptedForRun(taskId, claim)
+    const handoff = this.activeRunHandoffs.get(taskId)
+    if (!handoff || handoff.runId !== claim.runId || !handoff.committed) return
+    this.adoptEligibleRecordsForRun(taskId, claim, handoff.sourceRunIds, handoff.trigger, handoff)
+    this.rehydrateAdoptedSpawnsForRun(taskId, claim)
+    this.reportDroppedRecoveryPreviews(taskId, claim, handoff)
+  }
+
+  /** P-2 有界且响应失权与关机的旧建单等待：计时器必须清理且 unref，不得拖住进程退出 */
+  private awaitOldSpawnWithBounds(
+    claim: RunClaim,
+    oldPromise: Promise<Task | null>,
+    isActive: () => boolean
+  ): Promise<'settled' | 'timeout' | 'inactive'> {
+    if (this.shuttingDown || !this.isCurrentRun(claim) || !isActive()) return Promise.resolve('inactive')
+    const timeoutMs = reconcileOldSpawnTimeoutMsOverride ?? RECONCILE_OLD_SPAWN_TIMEOUT_MS
+    return new Promise<'settled' | 'timeout' | 'inactive'>((resolve) => {
+      let done = false
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+      let pollTimer: ReturnType<typeof setInterval> | undefined
+      let waiterSet: Set<(reason?: 'shutdown' | 'invalidated') => void> | undefined
+      const onInvalidated = (reason?: 'shutdown' | 'invalidated') => {
+        if (reason === 'shutdown' || this.shuttingDown || !this.isCurrentRun(claim) || !isActive()) finish('inactive')
+      }
+      const cleanup = () => {
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = undefined
+        }
+        if (pollTimer !== undefined) {
+          clearInterval(pollTimer)
+          pollTimer = undefined
+        }
+        if (waiterSet) {
+          waiterSet.delete(onInvalidated)
+          if (waiterSet.size === 0 && this.claimInvalidationWaiters.get(claim.runId) === waiterSet) {
+            this.claimInvalidationWaiters.delete(claim.runId)
+          }
+          waiterSet = undefined
+        }
+      }
+      const finish = (outcome: 'settled' | 'timeout' | 'inactive') => {
+        if (done) return
+        done = true
+        cleanup()
+        resolve(outcome)
+      }
+      waiterSet = this.claimInvalidationWaiters.get(claim.runId)
+      if (!waiterSet) {
+        waiterSet = new Set()
+        this.claimInvalidationWaiters.set(claim.runId, waiterSet)
+      }
+      waiterSet.add(onInvalidated)
+      timeoutTimer = setTimeout(() => finish('timeout'), timeoutMs)
+      timeoutTimer.unref?.()
+      const pollIntervalMs = Math.min(50, Math.max(10, Math.floor(timeoutMs / 2)))
+      pollTimer = setInterval(() => onInvalidated('invalidated'), pollIntervalMs)
+      pollTimer.unref?.()
+      void Promise.resolve(oldPromise).then(() => finish('settled'), () => finish('settled'))
+      // 注册完成后复验一次，关掉注册前一瞬失权或关机的窗口
+      if (this.shuttingDown || !this.isCurrentRun(claim) || !isActive()) finish('inactive')
+    })
+  }
+
+  /**
+   * P-2 所有权域去重与「先重发后收编」竞态对账（ChildSpawner 经端口调用，仅 MCP 通道）：
+   * 1) 若本 Run 尚未完成首次收编，先同步提交收编；
+   * 2) 凡属意在开新跨度的 Run（即使指针写失败）或记录位于任务级 observeOnlySpans（换需求前旧交付），一律禁用去重复用与旧跨度同键对账；
+   * 3) 命中同跨度、同 requestKey、owner === 本 Run 的非取消 linked 记录 → 返回既有身份（deduplicated + adopted）；
+   * 4) 仅在当前恢复所有权域（存在本 Run 的 activeRunHandoffs 且有效 owner 属于 sourceRunIds 或本 Run）内：
+   *    - 同跨度同键存在已隔离（isolated）记录 → 具名拒单，不降为 proceed_new；
+   *    - 域外的历史隔离记录不阻断新派，仅写一条时间线注记提示待核对旧单；
+   * 5) 若本 Run 持有恢复交接，来源 Run 名下同键仍有 linked 记录 → 重试一次收编，成功即复用，仍失败或隔离则具名拒单（不得降为 proceed_new）；
+   * 6) 若来源 Run 名下同键仍有未结算 accepted 记录：
+   *    - 经 dispatchId → Promise 索引取旧建单 Promise，有界且响应失权/关机地等待其结算后重核 shuttingDown 与 claim 并重跑单条收编；
+   *    - 超时或取不到 Promise 证据不足时具名拒单（含旧 dispatchId），绝不新建。
+   */
+  private async reconcileOwnershipDispatch(input: {
+    taskId: string
+    runId: string
+    requestSpanId: string
+    requestKey: string
+    call: DelegateCall
+    isActive: () => boolean
+  }): Promise<OwnershipDispatchReconcileResult> {
+    const claim = this.claimForRun(input.taskId, input.runId)
+    if (this.shuttingDown || !claim || !this.isCurrentRun(claim) || !input.isActive()) return { kind: 'inactive' }
+    this.ensureRecoveryAdoptedForRun(input.taskId, claim)
+
+    // P-2 #1：本 Run 意在开新跨度时，即使 requestSpanId 指针写失败，也绝不把旧跨度记录当重试复用
+    if (this.newSpanIntentRuns.has(input.runId)) {
+      return { kind: 'proceed_new' }
+    }
+
+    const findAdoptedLinkedMatch = (): OwnershipDispatchReconcileResult | null => {
+      const leader = this.store.get(input.taskId)
+      const records = leader?.dispatchLedger?.records ?? []
+      for (let i = records.length - 1; i >= 0; i--) {
+        const rec = records[i]
+        if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+        if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
+        if (this.isObserveOnlyDispatchRecord(input.taskId, rec)) continue
+        if (rec.isolated !== undefined) continue
+        if (effectiveDispatchRecordOwner(rec) !== input.runId) continue
+        if (rec.originRunId === input.runId && !(rec.adoptions?.length)) continue
+        if (rec.adoptions?.some((a) => a.mode === 'observe')) continue
+        if (rec.state !== 'linked' || !rec.childTaskId) continue
+        const child = this.store.get(rec.childTaskId)
+        if (!child || child.parentTaskId !== input.taskId || child.status === 'cancelled') continue
+        if (effectiveDelegateOwner(child) !== input.runId) continue
+        return {
+          kind: 'adopted_existing',
+          child,
+          dispatchId: rec.dispatchId,
+          requestSpanId: rec.requestSpanId,
+          alreadyDelivered: Boolean(child.delegateDeliveredAt)
+        }
+      }
+      return null
+    }
+
+    const directHit = findAdoptedLinkedMatch()
+    if (directHit) return directHit
+
+    const leader = this.store.get(input.taskId)
+    const records = leader?.dispatchLedger?.records ?? []
+    const handoff = this.activeRunHandoffs.get(input.taskId)
+    const activeHandoff = handoff && handoff.runId === input.runId ? handoff : undefined
+
+    // 区分当前恢复所有权域内与域外的同跨度同键已隔离记录（排除换需求前旧跨度记录）：
+    // 域内隔离记录具名拒单；域外隔离记录（如上一 Run 正常结束、宿主重启后无交接）不阻断新派，仅写时间线注记。
+    let inDomainIsolated: DispatchRecord | undefined
+    let outOfDomainIsolated: DispatchRecord | undefined
+    for (let i = records.length - 1; i >= 0; i--) {
+      const rec = records[i]
+      if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+      if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
+      if (this.isObserveOnlyDispatchRecord(input.taskId, rec)) continue
+      if (rec.isolated === undefined) continue
+      const owner = effectiveDispatchRecordOwner(rec) ?? ''
+      if (activeHandoff && (activeHandoff.sourceRunIds.includes(owner) || owner === input.runId)) {
+        if (!inDomainIsolated) inDomainIsolated = rec
+      } else if (!outOfDomainIsolated) {
+        outOfDomainIsolated = rec
+      }
+    }
+
+    const noteOutOfDomainIsolatedIfAny = () => {
+      if (!outOfDomainIsolated?.isolated) return
+      try {
+        this.note(
+          input.taskId,
+          `ℹ 提示：历史同指令派单 ${outOfDomainIsolated.dispatchId} 曾被隔离待人工核对（${outOfDomainIsolated.isolated.reason}）；不在当前恢复所有权域内，继续按新派处理`,
+          runCondition(claim)
+        )
+      } catch {}
+    }
+
+    if (!activeHandoff) {
+      noteOutOfDomainIsolatedIfAny()
+      return { kind: 'proceed_new' }
+    }
+
+    if (inDomainIsolated?.isolated) {
+      return {
+        kind: 'reject',
+        reason: `旧派单 ${inDomainIsolated.dispatchId} 已隔离待人工核对（${inDomainIsolated.isolated.reason}），拒绝重复新建；请先人工核对现场、原单追问或改写指令`
+      }
+    }
+
+    // P-2 #3：同键对账纳入来源 Run 名下的 linked 记录——先重试一次收编，成功即复用，
+    // 仍失败或隔离则具名拒单（含旧 dispatchId 与处置建议），不得降为 proceed_new
+    for (let i = records.length - 1; i >= 0; i--) {
+      const rec = records[i]
+      if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+      if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
+      if (this.isObserveOnlyDispatchRecord(input.taskId, rec)) continue
+      if (rec.state !== 'linked') continue
+      if (!activeHandoff.sourceRunIds.includes(effectiveDispatchRecordOwner(rec) ?? '')) continue
+
+      const retryOutcome = this.tryAdoptSingleRecord(input.taskId, claim, rec.dispatchId, activeHandoff.trigger, activeHandoff.sourceRunIds)
+      if (this.shuttingDown || !this.isCurrentRun(claim) || !input.isActive()) return { kind: 'inactive' }
+      this.recordAdoptOutcomeIntoHandoff(activeHandoff, retryOutcome)
+      if (retryOutcome.kind === 'adopted_active' || retryOutcome.kind === 'adopted_delivered') {
+        const adoptedHit = findAdoptedLinkedMatch()
+        if (adoptedHit) return adoptedHit
+      }
+      if (retryOutcome.kind === 'manual_check') {
+        return {
+          kind: 'reject',
+          reason: `旧派单 ${rec.dispatchId} 已隔离待人工核对（${retryOutcome.reason}），拒绝重复新建；请先人工核对现场、原单追问或改写指令`
+        }
+      }
+      if (retryOutcome.kind === 'transfer_failed') {
+        return {
+          kind: 'reject',
+          reason: `旧派单 ${rec.dispatchId} 收编转移失败（${retryOutcome.reason}），为防重复建单拒绝新建；请稍后重试、原单追问或改写指令`
+        }
+      }
+      if (retryOutcome.kind === 'skip') {
+        const concurrentHit = findAdoptedLinkedMatch()
+        if (concurrentHit) return concurrentHit
+        // 明确不可复用（子单已取消、不受保护按现行语义应新派等）：继续检查更早记录或允许新派
+        continue
+      }
+      // abandoned_building（子单仍在建单门禁中）继续检查或由旧建单失活收口
+    }
+
+    const latestRecords = this.store.get(input.taskId)?.dispatchLedger?.records ?? []
+    const unsettled = latestRecords.find((rec) =>
+      rec.channel === 'mcp'
+      && rec.protectable === true
+      && rec.requestSpanId === input.requestSpanId
+      && rec.requestKey === input.requestKey
+      && !this.isObserveOnlyDispatchRecord(input.taskId, rec)
+      && rec.state === 'accepted'
+      && activeHandoff.sourceRunIds.includes(effectiveDispatchRecordOwner(rec) ?? '')
+    )
+    if (!unsettled) {
+      noteOutOfDomainIsolatedIfAny()
+      return { kind: 'proceed_new' }
+    }
+
+    const oldPromise = this.childSpawner.getInFlightSpawnByDispatchId(unsettled.dispatchId)
+    if (oldPromise) {
+      const waitStatus = await this.awaitOldSpawnWithBounds(claim, oldPromise, input.isActive)
+      if (waitStatus === 'inactive' || this.shuttingDown || !this.isCurrentRun(claim) || !input.isActive()) {
+        return { kind: 'inactive' }
+      }
+      if (waitStatus === 'timeout') {
+        return {
+          kind: 'reject',
+          reason: `等待旧派单 ${unsettled.dispatchId} 结算超时，为防重复建单拒绝新建；请稍后核对状态、原单追问或改写指令`
+        }
+      }
+      const afterWaitOutcome = this.tryAdoptSingleRecord(input.taskId, claim, unsettled.dispatchId, activeHandoff.trigger, activeHandoff.sourceRunIds)
+      if (this.shuttingDown || !this.isCurrentRun(claim) || !input.isActive()) return { kind: 'inactive' }
+      this.recordAdoptOutcomeIntoHandoff(activeHandoff, afterWaitOutcome)
+      const afterWaitHit = findAdoptedLinkedMatch()
+      if (afterWaitHit) return afterWaitHit
+      if (afterWaitOutcome.kind === 'transfer_failed') {
+        return {
+          kind: 'reject',
+          reason: `旧派单 ${unsettled.dispatchId} 结算后收编转移失败（${afterWaitOutcome.reason}），为防重复建单拒绝新建；请稍后重试、原单追问或改写指令`
+        }
+      }
+      if (afterWaitOutcome.kind === 'manual_check') {
+        return {
+          kind: 'reject',
+          reason: `旧派单 ${unsettled.dispatchId} 已隔离待人工核对（${afterWaitOutcome.reason}），拒绝重复新建；请先人工核对现场、原单追问或改写指令`
+        }
+      }
+      const refreshedRec = this.store.get(input.taskId)?.dispatchLedger?.records.find((r) => r.dispatchId === unsettled.dispatchId)
+      if (!refreshedRec || refreshedRec.state === 'abandoned' || refreshedRec.state === 'build_failed' || afterWaitOutcome.kind === 'skip') {
+        noteOutOfDomainIsolatedIfAny()
+        return { kind: 'proceed_new' }
+      }
+      return {
+        kind: 'reject',
+        reason: `旧派单 ${unsettled.dispatchId} 仍在对账或已隔离（状态：${refreshedRec.isolated ? 'isolated' : refreshedRec.state}），为防重复建单拒绝新建；请稍后核对、原单追问或改写指令`
+      }
+    }
+
+    // 取不到旧 Promise 但账仍为 accepted：反查子单与关联状态；证据不足具名拒单不新建
+    const repairOutcome = this.tryAdoptSingleRecord(input.taskId, claim, unsettled.dispatchId, activeHandoff.trigger, activeHandoff.sourceRunIds)
+    if (this.shuttingDown || !this.isCurrentRun(claim) || !input.isActive()) return { kind: 'inactive' }
+    this.recordAdoptOutcomeIntoHandoff(activeHandoff, repairOutcome)
+    const repairedHit = findAdoptedLinkedMatch()
+    if (repairedHit) return repairedHit
+    if (repairOutcome.kind === 'transfer_failed') {
+      return {
+        kind: 'reject',
+        reason: `旧派单 ${unsettled.dispatchId} 收编转移失败（${repairOutcome.reason}），为防重复建单拒绝新建；请稍后重试、原单追问或改写指令`
+      }
+    }
+    if (repairOutcome.kind === 'manual_check') {
+      return {
+        kind: 'reject',
+        reason: `旧派单 ${unsettled.dispatchId} 已隔离待人工核对（${repairOutcome.reason}），拒绝重复新建；请先人工核对现场、原单追问或改写指令`
+      }
+    }
+    const recAfterRepair = this.store.get(input.taskId)?.dispatchLedger?.records.find((r) => r.dispatchId === unsettled.dispatchId)
+    if (!recAfterRepair || recAfterRepair.state === 'abandoned' || recAfterRepair.state === 'build_failed' || repairOutcome.kind === 'skip') {
+      noteOutOfDomainIsolatedIfAny()
+      return { kind: 'proceed_new' }
+    }
+    return {
+      kind: 'reject',
+      reason: `旧派单 ${unsettled.dispatchId} 尚未结算且无在途建单句柄，证据不足拒绝重复新建；请稍后原单追问或改写指令`
+    }
+  }
+
+  /**
+   * 构造 P-2 恢复提示的分段数据（只读预览，不提前转移 owner、不消费票据）：
+   * - 若本 Run 已提交收编则直接读 activeRunHandoffs，并置 adoptedCommitted=true；
+   * - 若票据处于 reserved（backend.start 之前）则按同一资格规则与同一 mode 判定函数预览，置 adoptedCommitted=false；
+   * - 同时识别全部有屏障/已隔离/有污点/有 Git 证据的未送达记录，归入 manualCheck（不进 400 字摘要）。
+   */
+  private inspectRecoveryNoticeBuckets(
+    taskId: string,
+    claim: RunClaim,
+    reservedTicket: RecoveryHandoffTicket | null,
+    fallbackSourceRunId?: string
+  ): {
+    adopted: NonNullable<DelegateRecoveryNoticeOptions['adopted']>
+    adoptedCommitted: boolean
+    manualCheck: NonNullable<DelegateRecoveryNoticeOptions['manualCheck']>
+    abandonedBuilding: NonNullable<DelegateRecoveryNoticeOptions['abandonedBuilding']>
+    excludedChildIds: Set<string>
+  } {
+    const adopted: Array<{ dispatchId: string; childId?: string; worker?: string; status?: string; mode: DispatchRecoveryMode }> = []
+    const manualCheck: Array<{ dispatchId: string; childId?: string; worker?: string; reason: string }> = []
+    const abandonedBuilding: Array<{ dispatchId: string; worker?: string; reason?: string }> = []
+    const excludedChildIds = new Set<string>()
+    const seenAdopted = new Set<string>()
+    const seenManual = new Set<string>()
+    const seenAbandoned = new Set<string>()
+
+    const leader = this.store.get(taskId)
+    if (!leader?.dispatchLedger) {
+      return { adopted, adoptedCommitted: false, manualCheck, abandonedBuilding, excludedChildIds }
+    }
+
+    const handoff = this.activeRunHandoffs.get(taskId)
+    const activeHandoff = handoff && handoff.runId === claim.runId && handoff.committed ? handoff : undefined
+    const adoptedCommitted = Boolean(activeHandoff)
+    if (activeHandoff) {
+      for (const item of activeHandoff.adoptedRecords) {
+        seenAdopted.add(item.dispatchId)
+        excludedChildIds.add(item.childId)
+        adopted.push(item)
+      }
+      for (const item of activeHandoff.manualCheckRecords) {
+        seenManual.add(item.dispatchId)
+        if (item.childId) excludedChildIds.add(item.childId)
+        manualCheck.push(item)
+      }
+      for (const item of activeHandoff.abandonedBuildingRecords) {
+        seenAbandoned.add(item.dispatchId)
+        abandonedBuilding.push(item)
+      }
+    }
+
+    const hasReservedPreview = Boolean(
+      reservedTicket && reservedTicket.state === 'reserved' && reservedTicket.reservedByRunId === claim.runId
+    )
+    const previewSources = hasReservedPreview
+      ? [reservedTicket!.fromRunId, ...(reservedTicket!.additionalFromRunIds ?? [])]
+      : (activeHandoff ? activeHandoff.sourceRunIds : (fallbackSourceRunId ? [fallbackSourceRunId] : []))
+
+    const allTasks = this.store.list()
+
+    for (const rec of leader.dispatchLedger.records) {
+      if (rec.channel !== 'mcp' || rec.protectable !== true) continue
+      const owner = effectiveDispatchRecordOwner(rec)
+      const taint = this.getDispatchTaint(taskId, rec.dispatchId)
+
+      // 1) 已隔离 / 有屏障 / 有污点且未送达的记录一律归入「需人工核对」（无论是否持有交接票据）
+      if (!seenAdopted.has(rec.dispatchId) && !seenManual.has(rec.dispatchId)) {
+        const child = rec.childTaskId ? this.store.get(rec.childTaskId) : undefined
+        const undeliveredOrMissing = !child || (!child.delegateDeliveredAt && child.status !== 'cancelled')
+        const childBranch = child?.worktree?.branch
+        const inPendingBranches = Boolean(childBranch && leader.integration?.pendingBranches?.includes(childBranch))
+        const hasGitEvidence = Boolean(
+          child
+          && this.isChildTerminalSettled(child)
+          && (child.worktree?.mergedAt || child.worktree?.mergedIntoBranch || child.gitOperation !== undefined || inPendingBranches)
+        )
+        if (undeliveredOrMissing && (rec.isolated !== undefined || rec.barrier !== undefined || taint !== undefined || (previewSources.length > 0 && owner && previewSources.includes(owner) && hasGitEvidence))) {
+          const reason = rec.isolated?.reason
+            || (rec.barrier ? '已存在审核或集成恢复屏障，保留现场待人工核对' : undefined)
+            || taint
+            || '子单已存在合入或 Git 操作证据，保留现场待人工核对'
+          seenManual.add(rec.dispatchId)
+          if (child) excludedChildIds.add(child.id)
+          manualCheck.push({
+            dispatchId: rec.dispatchId,
+            ...(child ? { childId: child.id } : (rec.childTaskId ? { childId: rec.childTaskId } : {})),
+            worker: rec.to,
+            reason
+          })
+          continue
+        }
+      }
+
+      if (!previewSources.length || !owner || !previewSources.includes(owner)) continue
+
+      // 2) 建单中被中止（abandoned / holding）
+      if (rec.state === 'abandoned' && !seenAbandoned.has(rec.dispatchId)) {
+        seenAbandoned.add(rec.dispatchId)
+        abandonedBuilding.push({ dispatchId: rec.dispatchId, worker: rec.to, ...(rec.failReason ? { reason: rec.failReason } : {}) })
+        continue
+      }
+
+      // 3) 仅在持有预占票据（未提交）时做只读预览将被收编的记录；无票据不得虚报已收编
+      if (!hasReservedPreview || activeHandoff || seenAdopted.has(rec.dispatchId) || seenManual.has(rec.dispatchId)) continue
+      if (rec.state === 'build_failed') continue
+      let child: Task | undefined
+      if (rec.state === 'linked' && rec.childTaskId) {
+        child = this.store.get(rec.childTaskId)
+      } else if (rec.state === 'accepted') {
+        const matches = allTasks.filter((c) => c.parentTaskId === taskId && c.dispatchId === rec.dispatchId)
+        if (matches.length === 1) child = matches[0]
+        else if (matches.length > 1) {
+          seenManual.add(rec.dispatchId)
+          manualCheck.push({ dispatchId: rec.dispatchId, worker: rec.to, reason: '受理关联反查命中多条子单，隔离待人工核对' })
+          continue
+        } else {
+          continue
+        }
+      }
+      if (!child || child.parentTaskId !== taskId) continue
+      if (child.dispatchHold === true) {
+        if (!seenAbandoned.has(rec.dispatchId)) {
+          seenAbandoned.add(rec.dispatchId)
+          abandonedBuilding.push({ dispatchId: rec.dispatchId, worker: rec.to, reason: '子单仍在建单门禁中' })
+        }
+        continue
+      }
+      if (child.status === 'cancelled' || child.delegateDeliveredAt) continue
+      const autoRetryOfRunId = child.status === 'queued' && !child.runId
+        ? this.pendingAutoRetryFromRun.get(child.id)
+        : (child.status === 'failed' && this.hasPendingRetry(child.id) ? child.runId : undefined)
+      const recForCheck: DispatchRecord = rec.state === 'accepted'
+        ? { ...rec, state: 'linked', childTaskId: child.id }
+        : rec
+      if (!isDispatchExecutionProtected(recForCheck, child, { autoRetryOfRunId, uniquelyLinked: true, tainted: false })) continue
+      const mode = this.resolveRecoveryAdoptionMode(taskId, claim.runId, leader.requestSpanId, rec)
+      seenAdopted.add(rec.dispatchId)
+      excludedChildIds.add(child.id)
+      adopted.push({
+        dispatchId: rec.dispatchId,
+        childId: child.id,
+        worker: rec.to,
+        status: child.status === 'failed' && this.hasPendingRetry(child.id) ? 'failed，自动重试中' : child.status,
+        mode
+      })
+    }
+
+    return { adopted, adoptedCommitted, manualCheck, abandonedBuilding, excludedChildIds }
+  }
+
+  /** 首跑/自动重试/手动重跑路径的恢复提示拼装（无恢复项时返回空串，首跑零变化） */
+  private buildRunRecoveryNoticePreview(
+    taskId: string,
+    claim: RunClaim,
+    reservedTicket: RecoveryHandoffTicket | null,
+    retryParentRunId?: string
+  ): string {
+    if (!reservedTicket && !retryParentRunId && !this.store.get(taskId)?.dispatchLedger?.records.length) return ''
+    const buckets = this.inspectRecoveryNoticeBuckets(taskId, claim, reservedTicket, retryParentRunId)
+    if (!buckets.adopted.length && !buckets.manualCheck.length && !buckets.abandonedBuilding.length) return ''
+    if (!buckets.adoptedCommitted && buckets.adopted.length > 0) {
+      this.recordPreviewedRecoveryAdoptions(taskId, claim.runId, buckets.adopted)
+    }
+    return delegateRecoveryNotice([], {
+      adopted: buckets.adopted,
+      adoptedCommitted: buckets.adoptedCommitted,
+      manualCheck: buckets.manualCheck,
+      abandonedBuilding: buckets.abandonedBuilding
     })
   }
   /** 构造审核动作身份元数据（子单无 dispatchId 时返回 undefined，不传第四参；不新增 Git 探测或等待） */
@@ -1243,6 +2793,7 @@ export class TaskRunner {
    *  编排已迁内核（drain→双身份校验→sweep→暂存→摘登记→detachSession→释放台账）。 */
   async closeSession(taskId: string, expected?: TaskExpectation, preserveProviderSession = false) {
     this.injectedFamilyNoteVersion.delete(taskId)
+    if (!preserveProviderSession) this.sessionCollabProtocols.delete(taskId)
     await this.kernel.closeSession(taskId, expected, preserveProviderSession)
   }
 
@@ -1258,11 +2809,13 @@ export class TaskRunner {
     this.injectedFamilyNoteVersion.delete(taskId)
     const session = this.kernel.sessionOf(taskId)
     const workdir = this.kernel.workdirOf(taskId) ?? ''
+    const prevClaim = this.kernel.claimOf(taskId)
     this.kernel.sweepTaskExecutionState(taskId, {
       watchdog: 'disarm', retry: true, claim: true, launch: true, session: 'drop',
       workflow: { permissions: true, delegationLedger: true, workerIndex: true },
       lifecycle: 'disposeDrop'
     })
+    if (prevClaim) this.notifyClaimInvalidated(prevClaim.runId)
     // 管线侧同步销账：任务移除后无人能再触发 settle，在途与流水账随行清除
     this.pipeline.drop(taskId)
     // 台账只服务 terminateTask 的平台会话收尾；任务移除后无人能再触发终止，随行清除防累积
@@ -1274,8 +2827,22 @@ export class TaskRunner {
     this.immediateFollowUps.delete(taskId)
     this.activeLogicalTurns.delete(taskId)
     this.activeDispatchBatches.delete(taskId)
+    this.activeWriteScopeReservations.delete(taskId)
+    for (const [bid, entry] of this.batchLeaderWriteScopes) {
+      if (entry.taskId === taskId) this.batchLeaderWriteScopes.delete(bid)
+    }
     this.runRetryOrigin.delete(taskId)
     this.pendingDegradedSpans.delete(taskId)
+    this.recoveryTickets.delete(taskId)
+    this.dispatchTaints.delete(taskId)
+    this.observeOnlySpans.delete(taskId)
+    this.activeRunHandoffs.delete(taskId)
+    this.previewedRecoveryAdoptions.delete(taskId)
+    for (const [rid, tid] of this.newSpanIntentRuns) {
+      if (tid === taskId) this.newSpanIntentRuns.delete(rid)
+    }
+    this.sessionCollabProtocols.delete(taskId)
+    this.childSpawner.clearAcceptSnapshotsForTask(taskId)
     if (session) {
       await awaitCleanup(() => this.kernel.trackSessionRelease(session, workdir, async () => {
         await awaitCleanup(() => session.stop())
@@ -1314,6 +2881,9 @@ export class TaskRunner {
       this.taskLargeRepoHints.delete(taskId)
       this.activeLogicalTurns.delete(taskId)
       this.activeDispatchBatches.delete(taskId)
+      for (const [bid, entry] of this.batchLeaderWriteScopes) {
+        if (entry.taskId === taskId) this.batchLeaderWriteScopes.delete(bid)
+      }
       this.runRetryOrigin.delete(taskId)
     }
     this.delegateLedger.purge(taskId, scope)
@@ -1365,13 +2935,27 @@ export class TaskRunner {
       ...(usage ? { usage } : {}),
       ...(claim ? { terminatedRunId: claim.runId } : {})
     })) return false
+    // P-2 R6-3：若本 Run 在 owner 转移前失败，先释放预占票据回 available；再在失败条件写成功后、abandonEarlySpawns 之前同步签发下一跳交接票据；
+    // 随后按票据身份清理本 Run 已消费的 consumed 条目（绝不误删刚刚签发的下一跳 available 票据）。
+    const failedRunId = claim?.runId ?? task.runId
+    const prevHandoff = failedRunId && this.activeRunHandoffs.get(taskId)?.runId === failedRunId
+      ? this.activeRunHandoffs.get(taskId)
+      : undefined
+    if (failedRunId) this.releaseReservedRecoveryTicket(taskId, failedRunId)
+    this.maybeIssueRecoveryTicket(taskId, failedRunId, 'failure')
+    if (failedRunId) this.cleanupConsumedRecoveryTicket(taskId, failedRunId, prevHandoff?.consumedTicket)
+    if (prevHandoff) {
+      this.activeRunHandoffs.delete(taskId)
+    }
     this.abandonEarlySpawns(taskId)
     if (claim) this.kernel.dropClaimIfCurrent(taskId, claim)
     // 启动句柄按捕获的运行身份清账：失败出口不再把「followUp/隔离回合」的句柄留给
     // isIdle（不依赖持久层当前状态，先摘 claim 也不会让清理失效）。
     if (claim) this.kernel.dropLaunchHandleForClaim(taskId, claim)
+    this.notifyClaimInvalidated(failedRunId)
     this.lifecycle(taskId).setStatus('failed')
-    this.pushTask(taskId)
+    try { this.pushTask(taskId) }
+    catch (pushErr) { console.error('[TaskRunner] Failed to push failed task', taskId, pushErr) }
     // 终点处理走管线单点：清在途账 + 变体钩子 + 流水账（状态已落库，钩子异步不阻断）
     void this.pipeline.settle(taskId, 'failed', { actor: 'runner', ...(claim ? { runId: claim.runId } : {}), reason: error.slice(0, 200) }).catch(() => {})
     return true
@@ -1758,9 +3342,17 @@ export class TaskRunner {
   }
 
   /** facade：收编流式期间提前建的单已迁 ledger（批次 4a；smoke 直连，签名冻结；
-   *  seenKeys 永不清空语义随迁） */
+   *  seenKeys 永不清空语义随迁）。同时在 activeRunHandoffs 登记已被本 Run 委派循环取走的子单，
+   *  确保同一 claim 后续重绑/重装会话重建等待登记时不会重复等待或二次回灌。 */
   async takeEarlySpawns(taskId: string, expectedRunId?: string): Promise<{ entries: Array<{ call: DelegateCall; childId: string }>; seenKeys: Set<string> }> {
-    return this.delegateLedger.takeEarlySpawns(taskId, expectedRunId)
+    const res = await this.delegateLedger.takeEarlySpawns(taskId, expectedRunId)
+    const handoff = this.activeRunHandoffs.get(taskId)
+    if (handoff && handoff.committed && (expectedRunId === undefined || handoff.runId === expectedRunId)) {
+      for (const entry of res.entries) {
+        if (entry.childId) handoff.takenChildIds.add(entry.childId)
+      }
+    }
+    return res
   }
 
   /** facade：具名拒单查账已迁 ledger（批次 4a；smoke 直连，签名冻结；持久层+内存层
@@ -1769,17 +3361,38 @@ export class TaskRunner {
     return this.delegateLedger.delegateRejectionRecorded(taskId, expectedRunId, key)
   }
 
-  /** facade：具名拒单落账已迁 ledger（批次 4a；smoke 直连，签名冻结） */
-  recordDelegateRejection(taskId: string, reason: string, dispatch?: { to: string; prompt: string }) {
-    this.delegateLedger.recordDelegateRejection(taskId, reason, dispatch)
+  /** facade：具名拒单落账已迁 ledger（批次 4a；smoke 直连，签名向后兼容扩展） */
+  recordDelegateRejection(
+    taskId: string,
+    reason: string,
+    dispatch?: { to: string; prompt: string },
+    origin?: { runId?: string; expected?: TaskExpectation }
+  ) {
+    this.delegateLedger.recordDelegateRejection(taskId, reason, dispatch, origin)
   }
 
   /** MCP 派单建出子单后的台账登记与时间线留痕（派单快答与超窗两条路径共用：超窗时领队已先拿到
-   *  「已受理」，登记仍必须发生——回合末收编靠它把这张单并入等待与回灌） */
-  private registerExternalSpawn(taskId: string, call: DelegateCall, child: Task, expected: TaskExpectation): { child: Task; worker: string; deduplicated: boolean } {
-    const deduplicated = this.delegateLedger.recordExternalSpawn(taskId, call, child.id)
+   *  「已受理」，登记仍必须发生——回合末收编靠它把这张单并入等待与回灌；旧 Run 失权或 owner 已转移时静默落空） */
+  private registerExternalSpawn(
+    taskId: string,
+    call: DelegateCall,
+    child: Task,
+    expected: TaskExpectation,
+    opts?: { alreadyDeliveredAdopted?: boolean }
+  ): { child: Task; worker: string; deduplicated: boolean } | null {
+    // 旧 Run 失权校验：超窗/慢建单回调落地前必须核验领队仍持有原 Run 且子单仍归属本 Run
+    if (!this.store.matches(taskId, expected)) return null
+    const liveChild = this.store.get(child.id) ?? child
+    const childOwner = effectiveDelegateOwner(liveChild)
+    const expectedRunId = typeof expected.runId === 'string' && expected.runId.trim() ? expected.runId.trim() : undefined
+    if (expectedRunId && childOwner && childOwner !== expectedRunId) return null
     const team = this.getTeam?.() ?? []
-    const worker = team.find((a) => a.id === child.agentId)?.name ?? call.to
+    const worker = team.find((a) => a.id === liveChild.agentId)?.name ?? call.to
+    // 已送达的被收编单同跨度重复派发命中：只返回既有身份，不登记等待/审核/集成
+    if (opts?.alreadyDeliveredAdopted) {
+      return { child: liveChild, worker, deduplicated: true }
+    }
+    const deduplicated = this.delegateLedger.recordExternalSpawn(taskId, call, liveChild.id)
     if (!deduplicated) {
       this.emitProtocolAction(
         taskId,
@@ -1788,15 +3401,15 @@ export class TaskRunner {
           to: worker,
           ...(call.reason ? { reason: call.reason } : {}),
           prompt: call.prompt,
-          childId: child.id,
+          childId: liveChild.id,
           ...(call.thinking ? { thinking: call.thinking } : {}),
-          ...(child.worktree ? { isolatedWorktree: true } : {})
+          ...(liveChild.worktree ? { isolatedWorktree: true } : {})
         },
         `⚡ 委派 → ${worker}${call.reason ? `（${call.reason}）` : ''}：${call.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
         expected
       )
     }
-    return { child, worker, deduplicated }
+    return { child: liveChild, worker, deduplicated }
   }
 
   /** facade：具名拒单窥探已迁 ledger（批次 4a；smoke 直连，签名冻结） */
@@ -1904,12 +3517,14 @@ export class TaskRunner {
 
   /** 为调查子单终局快照生成条件核验期望（含无 runId 的排队取消态），防发送期间人工重跑后被旧回执盖戳 */
   private childVersionExpectation(snap: Task): TaskExpectation {
+    const owner = effectiveDelegateOwner(snap)
     return {
       status: snap.status,
       runId: snap.runId,
       executionOwner: snap.executionOwner,
       attempt: snap.attempt,
-      endedAt: snap.endedAt
+      endedAt: snap.endedAt,
+      ...(owner ? { delegateOwnerRunId: owner } : {})
     }
   }
 
@@ -2470,7 +4085,10 @@ export class TaskRunner {
       store: this.store,
       pushTask: (id) => this.pushTask(id),
       note: (id, text, expected) => this.note(id, text, expected),
-      releaseWorktreeSessions: (workdir) => this.releaseWorktreeSessions(workdir)
+      releaseWorktreeSessions: (workdir) => this.releaseWorktreeSessions(workdir),
+      recordIntegrationBarrier: ({ leaderTaskId, child, childRunId }) => {
+        this.recordProtectedBarrier(leaderTaskId, child, 'integration_started', childRunId)
+      }
     }
   }
 
@@ -2515,7 +4133,8 @@ export class TaskRunner {
       userRules: ctx.activeRules,
       includePersona: true,
       largeRepoHint: this.taskLargeRepoHints.get(task.id),
-      autoMergeToBase: this.opts().autoMergeToBase === true
+      autoMergeToBase: this.opts().autoMergeToBase === true,
+      collabProtocol: this.resolveSessionCollabProtocol(task.id, 'reuse')
     })
   }
 
@@ -2536,6 +4155,7 @@ export class TaskRunner {
 
   private buildMcpRunBinding(taskId: string, claim: RunClaim, backend: AgentBackend): McpRunBinding {
     const expected = runCondition(claim)
+    const sessionCollabProtocol = this.resolveSessionCollabProtocol(taskId, 'reuse')
     const getLiveContext = () => {
       const current = this.store.get(taskId)
       if (!current) return null
@@ -2593,10 +4213,14 @@ export class TaskRunner {
       runId: claim.runId,
       feedbackState: this.ensureRunFeedbackState(claim),
       isActive: () => this.isCurrentRun(claim),
-      onActivity: () => this.touchWatchdog(taskId),
+      onActivity: () => {
+        this.touchWatchdog(taskId)
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
+      },
       describePendingAsyncWork: () => (this.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
       askUser: (req) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已结束' }
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const state = this.ensureRunFeedbackState(claim)
         if (state.awaitingUserQuestion) return { ok: false, error: '当前回合已向用户展示选项栏，请勿重复提问' }
         const pendingReasons = this.describePendingAsyncWork(taskId, claim)
@@ -2646,7 +4270,8 @@ export class TaskRunner {
           userRules: live.host.activeRules,
           includePersona: true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
-          autoMergeToBase: this.opts().autoMergeToBase === true
+          autoMergeToBase: this.opts().autoMergeToBase === true,
+          collabProtocol: sessionCollabProtocol
         })
       },
       getContextSnapshot: () => {
@@ -2669,7 +4294,8 @@ export class TaskRunner {
             hasInvestigateTool: false,
             canHandoff: false,
             canConcludeRelay: false,
-            familyNotePermission: 'none'
+            familyNotePermission: 'none',
+            collabProtocol: sessionCollabProtocol
           }
         }
         const { task: current, host, family } = live
@@ -2730,9 +4356,10 @@ export class TaskRunner {
           familyId: family.familyId,
           ...(stageLabel ? { stageLabel } : {}),
           canConveneCouncil: host.canConveneCouncil,
+          collabProtocol: sessionCollabProtocol,
           ...(host.roleKind === 'leader' ? {
             followableChildren: this.store.list()
-              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue && !c.investigation)
+              .filter((c) => c.parentTaskId === taskId && effectiveDelegateOwner(c) === claim.runId && !c.suppressIssue && !c.investigation)
               .map((c) => {
                 const gate = this.childFollowUpGate(c)
                 const agent = host.team.find((a) => a.id === c.agentId)
@@ -2786,6 +4413,7 @@ export class TaskRunner {
         }
       },
       readParentTask: ({ scope = 'parent', ...page }) => {
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const current = this.store.get(taskId)
         const parents = current && this.readableParentTasks(current)
         if (!parents) return { ok: false, error: '没有可读取的上级任务原文。' }
@@ -2797,34 +4425,75 @@ export class TaskRunner {
         }
       },
       dispatchWorker: async (call) => {
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         // 建单（worktree 建树 + 领队基线回放）耗时与大仓规模成正比，冷建树可达数分钟：工具调用同步
         // 等它必撞 MCP 客户端超时——领队误判失败收场，子单建出来时领队已不归属而被撤销。故建单照常
         // 启动并登记为在途（回合末收编会等它），但只等一个快答窗口：超窗先回「已受理·建单中」。
+        const mutexKey = computeSpawnMutexKey(taskId, call, claim.runId)
         const settled: Promise<{ child: Task; worker: string; deduplicated: boolean } | null> = this.spawnDelegateChild(taskId, call, claim.runId)
           .catch((error): Task | null => {
-            // 建单通道异常具名拒单：快答窗口内由工具结果原样带回，超窗后由回合末回灌
-            this.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
+            // 建单通道异常具名拒单：快答窗口内由工具结果原样带回，超窗后由回合末回灌；
+            // P-2 #7：携带发起时的 runId 与原执行身份，失权即丢弃不污染新 Run；
+            // §5.5.0 21b：recordDelegateRejection 隔离异常，防止 .catch 自身二次抛出未捕获拒绝。
+            const msg = error instanceof Error ? error.message : String(error)
+            const originRunId = claim.runId
+            const originIdentity = runIdentity(claim)
+            try {
+              if (!this.isCurrentRun(claim)) {
+                this.note(taskId, `⚠ 丢弃已失权运行（${originRunId}）迟到的建单异常拒单（to="${call.to}"：${msg}）`, originIdentity)
+                return null
+              }
+              this.recordDelegateRejection(
+                taskId,
+                `to="${call.to}"：建单异常（${msg}），本单未执行`,
+                { to: call.to, prompt: call.prompt },
+                { runId: originRunId, expected }
+              )
+            } catch (rejectErr) {
+              console.warn('[TaskRunner] Failed to record delegate rejection after spawn error', taskId, rejectErr)
+            }
             return null
           })
-          .then((child) => (child ? this.registerExternalSpawn(taskId, call, child, expected) : null))
+          .then((child) => {
+            if (!child) return null
+            const snap = this.childSpawner.peekAcceptSnapshot(mutexKey)
+            return this.registerExternalSpawn(taskId, call, child, expected, {
+              alreadyDeliveredAdopted: snap?.adopted === true && snap?.alreadyDelivered === true
+            })
+          })
         this.delegateLedger.trackPendingExternalSpawn(taskId, settled)
         const spawned = await raceDispatchAck(settled, undefined, {
           manager: this.monitorManager,
           identity: { taskId, runId: claim.runId },
           targetId: `dispatch:${call.to}`
         })
+        const snap = this.childSpawner.peekAcceptSnapshot(mutexKey)
         if (spawned === undefined) {
           this.note(taskId, `⚡ 已受理：${call.to} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（隔离工作树建立中，大仓可能需要数分钟；建单后自动入队，结果照常回灌）`, expected)
-          return { ok: true, pending: true, worker: call.to, status: 'preparing', isolatedWorktree: true }
+          return {
+            ok: true,
+            pending: true,
+            worker: call.to,
+            status: 'preparing',
+            isolatedWorktree: true,
+            ...(snap?.dispatchId ? { dispatchId: snap.dispatchId } : {}),
+            ...(snap?.adopted ? { adopted: true as const } : {}),
+            ...(snap?.warnings?.length ? { warnings: snap.warnings } : {})
+          }
         }
         if (spawned) {
+          const resolvedDispatchId = snap?.dispatchId ?? (spawned.child.dispatchId?.trim() || undefined)
+          const dedup = Boolean(spawned.deduplicated || snap?.deduplicated)
           return {
             ok: true,
             childId: spawned.child.id,
             worker: spawned.worker,
             status: spawned.child.status,
             isolatedWorktree: !!spawned.child.worktree,
-            ...(spawned.deduplicated ? { deduplicated: true } : {})
+            ...(dedup ? { deduplicated: true } : {}),
+            ...(resolvedDispatchId ? { dispatchId: resolvedDispatchId } : {}),
+            ...(snap?.adopted ? { adopted: true as const } : {}),
+            ...(snap?.warnings?.length ? { warnings: snap.warnings } : {})
           }
         }
         const key = `${call.to}\n${call.prompt}`
@@ -2833,6 +4502,7 @@ export class TaskRunner {
       },
       followupWorker: async (call) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效，追问未受理' }
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const leaderTask = this.store.get(taskId)
         if (!leaderTask) return { ok: false, error: '当前任务不存在，追问未受理' }
         // 剩余轮数预算与暂停态（兼查全链总轮数闸）：与 getContextSnapshot 共用 resolveDelegationBudget 同一事实源
@@ -2845,7 +4515,7 @@ export class TaskRunner {
           return { ok: false, error: '委派轮数预算已耗尽，不再受理追问；请直接完成或输出最终总结' }
         }
         const child = this.store.get(call.childTaskId)
-        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue || child.investigation) {
+        if (!child || child.parentTaskId !== taskId || effectiveDelegateOwner(child) !== claim.runId || child.suppressIssue || child.investigation) {
           return { ok: false, error: `子单 ${call.childTaskId} 不属于本次运行的派发（或已废弃/归属已变化），不能追问` }
         }
         const team = this.getTeam?.() ?? []
@@ -2881,7 +4551,8 @@ export class TaskRunner {
         const expectedChild: TaskExpectation = {
           status: childNow.status, runId: childNow.runId, executionOwner: childNow.executionOwner,
           attempt: childNow.attempt, startedAt: childNow.startedAt, phaseIndex: childNow.phaseIndex,
-          workdir: childNow.workdir, workVersion: childNow.workVersion
+          workdir: childNow.workdir, workVersion: childNow.workVersion,
+          delegateOwnerRunId: claim.runId
         }
         const followupRejectKey = `${workerName}\n${call.prompt}`
         // 异步启动（重开工作树 + followUp）：与 dispatchWorker 同款快答窗口，防大仓检出撞 MCP 超时
@@ -3102,17 +4773,37 @@ export class TaskRunner {
         const guarded = started
           .then((result) => {
             if (!result.ok && this.isCurrentRun(claim)) {
-              this.recordDelegateRejection(taskId, `追问子单 ${child.id}（${workerName}）未执行：${result.error}`, { to: workerName, prompt: call.prompt })
+              this.recordDelegateRejection(
+                taskId,
+                `追问子单 ${child.id}（${workerName}）未执行：${result.error}`,
+                { to: workerName, prompt: call.prompt },
+                { runId: claim.runId, expected }
+              )
             }
             return result
           })
           .catch((error): { ok: false; error: string } => {
-            this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
             const msg = error instanceof Error ? error.message : String(error)
             const err = `追问启动异常：${msg}`
+            const originRunId = claim.runId
+            const originIdentity = runIdentity(claim)
+            if (!this.isCurrentRun(claim)) {
+              try {
+                this.note(taskId, `⚠ 丢弃已失权运行（${originRunId}）迟到的追问异常拒单（${child.id}：${msg}）`, originIdentity)
+              } catch {}
+              return { ok: false, error: err }
+            }
+            this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
             this.note(taskId, `⚠ 追问启动异常（${msg}），预约已释放`, expected)
-            if (this.isCurrentRun(claim)) {
-              this.recordDelegateRejection(taskId, `追问子单 ${child.id}（${workerName}）未执行：${err}`, { to: workerName, prompt: call.prompt })
+            try {
+              this.recordDelegateRejection(
+                taskId,
+                `追问子单 ${child.id}（${workerName}）未执行：${err}`,
+                { to: workerName, prompt: call.prompt },
+                { runId: originRunId, expected }
+              )
+            } catch (rejectErr) {
+              console.warn('[TaskRunner] Failed to record follow-up delegate rejection after error', taskId, rejectErr)
             }
             return { ok: false, error: err }
           })
@@ -3131,13 +4822,21 @@ export class TaskRunner {
         }
         return ack
       },
-      submitReview: async ({ childId, seq, verdict, note, expected: childExpected }) => {
+      submitReview: async ({ childId, seq, verdict, note, expected: rawChildExpected }) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
-        if (childExpected && !this.store.matches(childId, childExpected)) {
-          return { ok: false, error: `子单 #${seq} 在报告发出后已进入新运行，禁止把基于旧报告的审核结论写入新版子单` }
-        }
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const child = this.store.get(childId)
         if (!child || child.status !== 'done') return { ok: false, error: `子单 #${seq} 当前状态不可审核` }
+        const childOwner = effectiveDelegateOwner(child)
+        if (childOwner && childOwner !== claim.runId) {
+          return { ok: false, error: `子单 #${seq} 的归属已转移给其他运行，当前运行无权审核` }
+        }
+        const childExpected: TaskExpectation | undefined = rawChildExpected
+          ? (childOwner ? { ...rawChildExpected, delegateOwnerRunId: claim.runId } : rawChildExpected)
+          : (childOwner ? { delegateOwnerRunId: claim.runId } : undefined)
+        if (childExpected && !this.store.matches(childId, childExpected)) {
+          return { ok: false, error: `子单 #${seq} 在报告发出后已进入新运行或归属已变化，禁止把基于旧报告的审核结论写入新版子单` }
+        }
         const alreadyMergedBranch = child.worktree?.mergedIntoBranch
           || (this.runMergeTrackers.get(taskId)?.mergedChildIds.has(childId) ? this.runMergeTrackers.get(taskId)?.baseBranch : undefined)
         if (verdict === 'fail' && alreadyMergedBranch) {
@@ -3146,6 +4845,11 @@ export class TaskRunner {
             error: `子单 #${seq} 改动已合入 ${alreadyMergedBranch}，无法再改判为 fail 排除合入；如需修正请改派新单或直接修复提交`
           }
         }
+        // P-2 正向恢复屏障：在应用审核裁决之前写入 review_started（失败打污点、绝不阻断审核）
+        const expectedChildRunId = typeof rawChildExpected?.runId === 'string' && rawChildExpected.runId.trim()
+          ? rawChildExpected.runId.trim()
+          : child.runId
+        this.recordProtectedBarrier(taskId, child, 'review_started', expectedChildRunId)
         this.applyChildReview(childId, verdict, note, childExpected)
         this.emitProtocolAction(
           taskId,
@@ -3178,8 +4882,10 @@ export class TaskRunner {
         let merge: ReviewMergeOutcome | undefined
         if (verdict === 'pass' && this.opts().autoMergeToBase === true) {
           if (childExpected && !this.store.matches(childId, childExpected)) {
-            return { ok: false, error: `子单 #${seq} 在审核合入前已进入新运行，取消自动合入` }
+            return { ok: false, error: `子单 #${seq} 在审核合入前已进入新运行或归属已变化，取消自动合入` }
           }
+          // P-2 正向恢复屏障：在即时合入之前写入 integration_started（共享合入函数内亦双保险覆盖）
+          this.recordProtectedBarrier(taskId, this.store.get(childId) ?? child, 'integration_started', expectedChildRunId)
           const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
           merge = await mergeChildToBase(this.autoMergePorts(), tracker, {
             leaderTaskId: taskId,
@@ -3196,6 +4902,7 @@ export class TaskRunner {
       matchesChildVersion: (childId, childExpected) => this.store.matches(childId, childExpected),
       recordRound: (roundNote) => {
         if (!this.isCurrentRun(claim)) return
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const outcome: 'action' | 'no_action' | 'failed' =
           roundNote.outcome === 'action' || roundNote.outcome === 'no_action' || roundNote.outcome === 'failed'
             ? roundNote.outcome
@@ -3274,6 +4981,7 @@ export class TaskRunner {
         )
       },
       validateHandoff: (call) => {
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         const current = this.store.get(taskId)
         if (!current || current.parentTaskId || !current.issueId) {
           return { ok: false, error: '当前任务不支持阶段接力' }
@@ -3645,7 +5353,7 @@ export class TaskRunner {
       const liveSubs = (liveMe?.subordinates ?? []).map((id) => liveTeam.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
       const hasIssueTempSubs = !!this.borrowService && !task.parentTaskId
         && this.borrowService.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
-      if (liveSubs.length > 0 || hasIssueTempSubs || this.delegateLedger.seenKeyCount(taskId) > 0) return true
+      if (liveSubs.length > 0 || hasIssueTempSubs || this.delegateLedger.seenKeyCount(taskId) > 0 || this.delegateLedger.hasPendingSpawns(taskId)) return true
       if (!isMcp && task.agentId && (!liveMe || (liveMe.role && /队长|领队|captain|leader/i.test(liveMe.role)))
         && scanTexts.some((text) => text && parseDelegates(text).length > 0)) {
         return true
@@ -3709,6 +5417,10 @@ export class TaskRunner {
         sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
         canFollowUpChild: (child) => this.childFollowUpGate(child),
         transport: isMcp ? 'mcp' : 'prompt',
+        collabProtocol: this.resolveSessionCollabProtocol(taskId, 'reuse'),
+        recordIntegrationBarrier: (child, childRunId, barrierLeaderTaskId) => {
+          this.recordProtectedBarrier(barrierLeaderTaskId ?? child.parentTaskId ?? taskId, child, 'integration_started', childRunId)
+        },
         persistReportCopy: (input) => this.persistFeedbackCopy(input),
         peekFamilyNotesDelta: () => this.peekFamilyNotesDelta(taskId),
         commitFamilyNotesVersion: (version) => this.commitFamilyNotesVersion(taskId, version),
@@ -3727,7 +5439,10 @@ export class TaskRunner {
         },
         ...(isMcp ? {
           setMcpActiveReports: (reports) => {
-            runState.registry.registerDelegateBatch(reports, { replaceReviewWindow: true })
+            runState.registry.registerDelegateBatch(
+              reports.map((entry) => ({ ...entry, ownerRunId: claim.runId })),
+              { replaceReviewWindow: true }
+            )
             this.mcpServer.setActiveReports(taskId, claim.runId, reports)
           },
           drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId)
@@ -4970,6 +6685,8 @@ export class TaskRunner {
       note('⚠ 阶段接力未生效：处理器未挂接或拒绝创建后继，标记已剥除')
       return { text: stripped, handedOff: false }
     }
+    // P-2：阶段接力后继生效后，原任务交接票据立即作废（后继不继承原任务票据）
+    this.invalidateRecoveryTicket(taskId)
     if (existing) {
       note(`阶段接力后继已存在（${existing.id}），已忽略重复交接`)
       // 接力链已在本回合表态继续：收官申报让位（handedOff=true）
@@ -5140,6 +6857,8 @@ export class TaskRunner {
         }
         // 会话安装唯一入口（六步序列；I1.1：持久绑定成功后才允许进内存表）
         this.kernel.installSession({ taskId, session, router, generation, workdir: task.workdir })
+        // P-2：同 claim 重装会话后按 activeRunHandoffs 重建尚未被委派循环取走的收编等待登记
+        this.rehydrateAdoptedSpawnsForRun(taskId, claim)
       },
       runTurn: async () => {
         state.turnResult = await Promise.race([result, sentinel.timeout])
@@ -5473,7 +7192,24 @@ export class TaskRunner {
       return
     }
     const claim: RunClaim = { taskId, runId, owner }
+    const replacedClaim = this.kernel.claimOf(taskId)
     this.kernel.setClaim(taskId, claim)
+    if (replacedClaim && replacedClaim.runId !== runId) this.notifyClaimInvalidated(replacedClaim.runId)
+    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; errorEndReason?: BackendTurnEndReason; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
+    let runFeedbackState: RunFeedbackState | undefined
+    let router: SessionTurnRouter | undefined
+    let state!: RunState
+    let flowNodes!: FlowNode<RunState>[]
+    let firstTurnState!: { turnRecord: TurnRecord; turnPromise: Promise<BackendTurnResult> }
+    let sentinel!: { timeout: Promise<BackendTurnResult>; cancel: () => void }
+    let failReasonPrefix: string | null = null
+    // 认领成功起至 flowEngine.run 之前统一兜底（覆盖预占票据、盖戳、pushTask、recordUser 与前导准备）：
+    // 任一步抛错时，先释放本 Run 按身份限定的自身资源（无论是否换手均释放，对新 Run 无副作用）；
+    // 仅当本 claim 仍是当前运行时再执行任务级收尾（停看门狗、落 failed、摘 claim、对外 pushTask）。
+    try {
+    // P-2 B1 会话协议快照（首跑采样一次）与恢复交接票据预占（available → reserved；认领成功才预占）
+    const sessionCollabProtocol = this.resolveSessionCollabProtocol(taskId, 'new')
+    const reservedTicket = this.reserveRecoveryTicket(taskId, runId, backend)
     // B3 调查子单运行绑定：自动重试经 pendingAutoRetryFromRun 显式换绑；
     // 首次实际启动仅认领经 pendingInitialInvestigationRun 登记且未经取消/移动/重跑的原排队调查单
     const retryParentRunId = this.pendingAutoRetryFromRun.get(taskId)
@@ -5496,7 +7232,7 @@ export class TaskRunner {
         }
       }
     }
-    const runFeedbackState = this.openRunFeedbackState(claim)
+    runFeedbackState = this.openRunFeedbackState(claim)
     // 重新进入执行：终态收尾登记重置（重跑后再终态，收尾钩子照常执行）
     this.pipeline.reopen(taskId)
     // P-1 首跑/重跑身份盖戳与跨度投影（办公室与会议豁免；指针写入带本次认领条件；失败不阻断启动）
@@ -5540,7 +7276,8 @@ export class TaskRunner {
             ...(claimed.trigger ? { trigger: claimed.trigger } : {}),
             openedAt: Date.now(),
             openedRunId: runId,
-            leaderCapable
+            leaderCapable,
+            ...(openedNewSpan && sessionCollabProtocol === 'b1' && this.isMcpLeaderForCollabSpan(claimed, backend) ? { collabProtocol: 'b1' as const } : {})
           }),
           { notify: false, leaderCapable, exempt: false, runId }
         )
@@ -5551,19 +7288,14 @@ export class TaskRunner {
       this.recordChildDispatchAttempt(claimed, runId, 'run', { isAutoRetry: Boolean(retryParentRunId) })
     }
     this.pushTask(taskId)
-    try {
-      this.recordUser(taskId, task.prompt, runCondition(claim), userSpanStamp)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.closeRunFeedbackState(taskId, runFeedbackState, true)
-      try { this.failTask(taskId, `启动日志持久化失败：${message}`, claim) }
-      catch (failure) { console.error('[TaskRunner] Could not persist launch failure', failure) }
-      return
-    }
+    failReasonPrefix = '启动日志持久化失败'
+    this.recordUser(taskId, task.prompt, runCondition(claim), userSpanStamp)
+    failReasonPrefix = null
     const runGen = this.bumpTurnGen(taskId)
     // 本会话的回合路由器：会话级通道只负责把回调交给它，归属判定集中在路由器里
-    const router = new SessionTurnRouter()
-    const channel = this.sessionChannel(router)
+    const localRouter = new SessionTurnRouter()
+    router = localRouter
+    const channel = this.sessionChannel(localRouter)
 
     // 首回合完成信号（封装为可重建工厂：原生 Fork 失败自动回退快照时可安全切换为全新回合身份）
     const openFirstTurn = () => {
@@ -5571,18 +7303,9 @@ export class TaskRunner {
       const turnPromise = new Promise<BackendTurnResult>((resolve) => {
         resolveTurn = resolve
       })
-      const turnRecord = this.openTurn(taskId, router, claim, runGen, undefined, (r) => resolveTurn(r))
+      const turnRecord = this.openTurn(taskId, localRouter, claim, runGen, undefined, (r) => resolveTurn(r))
       return { turnRecord, turnPromise }
     }
-    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; errorEndReason?: BackendTurnEndReason; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
-    let state!: RunState
-    let flowNodes!: FlowNode<RunState>[]
-    let firstTurnState!: ReturnType<typeof openFirstTurn>
-    let sentinel!: { timeout: Promise<BackendTurnResult>; cancel: () => void }
-    // 前导准备（工作区上下文/大仓提示/记忆索引/prompt 拼装）包在 try/catch 里：任何一步抛错
-    // 都必须把任务落到终态，绝不滞留 running 永久占住并发槽与热更门（旧代码在 prepare 阶段
-    // 抛错时任务会卡死在 running）。首回合身份也推迟到准备完成之后才打开（见下方）。
-    try {
     // agent 身份注入与平台认知分层：
     // - systemPromptMode='native'（claude/codex）：Host Framing + 人设走原生系统/开发者提示层，免疫自动压缩；
     // - delegationTransport='mcp'（claude/codex/zcode）：MCP initialize.instructions 携带 Host Framing，
@@ -5628,7 +7351,8 @@ export class TaskRunner {
           hasInvestigation: hostCtx.hasInvestigation,
           ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
           autoMergeToBase: this.opts().autoMergeToBase === true,
-          largeRepoHint: this.taskLargeRepoHints.get(taskId)
+          largeRepoHint: this.taskLargeRepoHints.get(taskId),
+          collabProtocol: sessionCollabProtocol
         })
         assembled = `${brief}\n\n${taskBody}`
       } else {
@@ -5655,7 +7379,8 @@ export class TaskRunner {
           userRules: hostCtx.activeRules,
           includePersona: false,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
-          autoMergeToBase: this.opts().autoMergeToBase === true
+          autoMergeToBase: this.opts().autoMergeToBase === true,
+          collabProtocol: sessionCollabProtocol
         })
         assembled = hostCtx.framingAgent
           ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team, { structuredTask })}`
@@ -5669,7 +7394,8 @@ export class TaskRunner {
               consultEnabled: hostCtx.canConsult,
               explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
               hasInvestigation: hostCtx.hasInvestigation,
-              ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {})
+              ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
+              collabProtocol: sessionCollabProtocol
             })
           : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly, ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}) })
         if (block) assembled = `${assembled}\n\n${block}`
@@ -5726,7 +7452,10 @@ export class TaskRunner {
     }
     // 前导准备完成：执行仍归本 claim 才占用首回合身份；已换手就直接让位（不开回合、
     // 不写启动句柄），把持久层状态留给替换执行。
-    if (!this.isCurrentRun(claim)) return
+    if (!this.isCurrentRun(claim)) {
+      this.releaseReservedRecoveryTicket(taskId, runId)
+      return
+    }
     firstTurnState = openFirstTurn()
     // 领队会话武装台账：Prompt 模式启用流式正文 XML 嗅探，MCP 模式仅初始化台账、不扫正文 XML
     if (isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -5845,9 +7574,10 @@ export class TaskRunner {
         const isResumingRetry = !!task.sessionId && (task.attempt ?? 0) >= 1 && backend.supportsResume
         const hasPriorProgress = isResumingRetry
           && this.store.readEvents(taskId).some((e) => e.kind === 'text' || e.kind === 'tool' || e.kind === 'final')
-        const launchPrompt = hasPriorProgress
+        const runRecoveryNotice = this.buildRunRecoveryNoticePreview(taskId, claim, reservedTicket, retryParentRunId)
+        const launchPrompt = (hasPriorProgress
           ? '【系统·自动重试续跑】上一回合因瞬态错误中断，请基于当前会话已有进度继续完成原任务，不要从头重复已完成步骤。'
-          : prompt
+          : prompt) + runRecoveryNotice
         let nativeProducedOutput = false
         let usedNativeFork = wantNativeFork
         const attemptEvents: BackendSessionEvents = usedNativeFork
@@ -5911,7 +7641,7 @@ export class TaskRunner {
           this.pushTask(taskId)
           firstTurnState = openFirstTurn()
           state.firstTurnPromise = firstTurnState.turnPromise
-          const fallbackPrompt = buildSnapshotTaskPrompt()
+          const fallbackPrompt = buildSnapshotTaskPrompt() + runRecoveryNotice
           session = await startSession(fallbackPrompt, undefined, firstTurnState.turnRecord, channel)
         }
         if (usedNativeFork && session.sessionId) {
@@ -5938,7 +7668,9 @@ export class TaskRunner {
           throw new Error('会话绑定失败：执行归属已变化')
         }
         // 会话安装唯一入口（六步序列；I1.1：持久绑定成功后才允许进内存表）
-        this.kernel.installSession({ taskId, session, router, generation: runGen, workdir: launchTask.workdir })
+        this.kernel.installSession({ taskId, session, router: localRouter, generation: runGen, workdir: launchTask.workdir })
+        // P-2：会话启动成功后立即提交恢复收编（若启动期间首个 MCP 工具已触发，此处幂等跳过）
+        this.ensureRecoveryAdoptedForRun(taskId, claim)
         state.session = session
       },
       runTurn: async (ctx) => {
@@ -5982,16 +7714,25 @@ export class TaskRunner {
       ? [new RouteThinkingNode(ports), new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)]
       : [new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)]
     } catch (error) {
-      // 前导准备阶段抛错：撤销可能已打开的首回合（事件批随 revoke 作废）、摘启动句柄、
-      // 停看门狗，再把任务落到终态并广播——绝不把任务滞留 running。
+      // 认领后至执行流前任一步抛错：按身份限定且对新 Run 无副作用的自身资源（首回合路由、瞬态账、
+      // 票据预占、反馈态、启动句柄）无论是否换手均释放；任务级收尾（停看门狗、落 failed、摘 claim、
+      // 对外 pushTask）仅在仍持本 claim 时执行。
       const msg = error instanceof Error ? error.message : String(error)
-      router.abandonOpen()
-      this.closeRunFeedbackState(taskId, runFeedbackState, true)
+      const fullError = failReasonPrefix ? `${failReasonPrefix}：${msg}` : msg
+      router?.abandonOpen()
+      this.clearRunDispatchTransientState(taskId, runId)
+      this.releaseReservedRecoveryTicket(taskId, runId)
+      if (runFeedbackState) this.closeRunFeedbackState(taskId, runFeedbackState, true)
+      else this.closeRunFeedbackState(taskId, claim.runId, true)
       this.kernel.dropLaunchHandleForClaim(taskId, claim)
-      this.disarmWatchdog(taskId)
-      try { this.failTask(taskId, msg, claim) }
-      catch (failure) { console.error('[TaskRunner] Could not persist launch preparation failure', failure) }
-      this.pushTask(taskId)
+      if (this.isCurrentRun(claim)) {
+        this.disarmWatchdog(taskId)
+        try { this.failTask(taskId, fullError, claim) }
+        catch (failure) { console.error('[TaskRunner] Could not persist launch preparation failure', failure) }
+        this.kernel.dropClaimIfCurrent(taskId, claim)
+        try { this.pushTask(taskId) }
+        catch (pushErr) { console.error('[TaskRunner] Failed to push launch preparation failure', taskId, pushErr) }
+      }
       return
     }
     const flow = await this.flowEngine.run<RunState>(taskId, flowNodes, state, {
@@ -6001,28 +7742,43 @@ export class TaskRunner {
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.clearRunDispatchTransientState(taskId, claim.runId)
+        this.releaseReservedRecoveryTicket(taskId, claim.runId)
+        this.childSpawner.clearAcceptSnapshotsForTask(taskId, claim.runId)
+        const currentHandoff = this.activeRunHandoffs.get(taskId)?.runId === claim.runId ? this.activeRunHandoffs.get(taskId) : undefined
+        if (error === undefined || state.benign) {
+          this.cleanupConsumedRecoveryTicket(taskId, claim.runId, currentHandoff?.consumedTicket)
+          if (currentHandoff) this.activeRunHandoffs.delete(taskId)
+        }
         this.mcpServer.deactivateRun(taskId, claim.runId)
-        this.closeRunFeedbackState(taskId, runFeedbackState)
+        if (runFeedbackState) this.closeRunFeedbackState(taskId, runFeedbackState)
+        this.closeRunFeedbackState(taskId, claim.runId)
         this.store.flushEvents(taskId)
         // I2.2 时序不变量：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合。
         // 否则启动失败路径（如自动重试前的 429）已接受的进展事件会随批次作废被丢弃，
         // hasPriorProgress 失效、续跑改发完整首轮 prompt。归属已换手时不动新运行的批次。
-        if (this.isCurrentRun(claim) && router.hasOpenTurn()) await this.eventPump.close(taskId)
+        if (this.isCurrentRun(claim) && router?.hasOpenTurn()) await this.eventPump.close(taskId)
         // 按捕获的运行身份清启动句柄（delayMs===0 自动重试会先清 runId，旧的
         // store.matches 守卫会失效导致漏清 → isIdle 永久 false）；并撤销首回合记录。
         this.kernel.dropLaunchHandleForClaim(taskId, claim)
-        router.abandonTurn(firstTurnState.turnRecord.stamp.id)
+        router?.abandonTurn(firstTurnState.turnRecord.stamp.id)
         // 生命周期收尾：仍归本运行且残留挂起态（异常退出未走 onWaitEnd）则清除
         if (this.isCurrentRun(claim) && this.store.get(taskId)?.suspended) {
           this.store.updateIf(taskId, runCondition(claim), { suspended: undefined })
         }
-        this.pushTask(taskId)
+        try { this.pushTask(taskId) }
+        catch (pushErr) { console.error('[TaskRunner] Failed to push task on flow end', taskId, pushErr) }
       }
     })
     if (state.benign) return
     if (flow.error !== undefined) {
-      // 原 try/catch 的 catch 段：归属不在则静默让位，否则关会话+落败+自动重试+失败通知（后台触顶/降级保留会话且禁重试）
-      if (!this.isCurrentRun(claim)) return
+      // 原 try/catch 的 catch 段：归属不在则静默让位（同时清理本 Run 消费的 consumed 票据，不动新 Run 票据），
+      // 否则关会话+落败+自动重试+失败通知（后台触顶/降级保留会话且禁重试）
+      if (!this.isCurrentRun(claim)) {
+        const staleHandoff = this.activeRunHandoffs.get(taskId)?.runId === runId ? this.activeRunHandoffs.get(taskId) : undefined
+        this.cleanupConsumedRecoveryTicket(taskId, runId, staleHandoff?.consumedTicket)
+        if (staleHandoff) this.activeRunHandoffs.delete(taskId)
+        return
+      }
       const msg = flow.error
       const endReason = state.errorEndReason ?? readTurnEndReason(state.result)
       const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
@@ -6325,6 +8081,7 @@ export class TaskRunner {
           this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { relayConclusion: undefined })
           this.pushTask(taskId)
         }
+        this.invalidateRecoveryTicket(taskId)
         const started = prepareManualTaskStart(this.store, existing.id)
         if (started) this.enqueue(started)
         return { ok: true, ...(opts?.collectFinal ? { finalText: '阶段接力后继已存在，未重复创建。' } : {}) }
@@ -6340,6 +8097,7 @@ export class TaskRunner {
     if (hostCtx.isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
 
     const runId = this.newRunId(taskId)
+    let reservedTicket: RecoveryHandoffTicket | null = null
     const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {
       if (this.shuttingDown) return null
       this.doomWindows.forget(taskId)
@@ -6381,93 +8139,119 @@ export class TaskRunner {
         ...(task.suspended ? { suspended: undefined } : {})
       })
       if (!claimed) return null
-      this.sealInvestigationTask(taskId)
       const claim: RunClaim = { taskId, runId, owner }
-      this.kernel.setClaim(taskId, claim)
-      this.runRetryOrigin.delete(taskId)
-      const runFeedbackState = this.openRunFeedbackState(claim)
-      this.pipeline.reopen(taskId)
-      // P-1 续聊跨度开闭与 user 事件戳：用户普通续聊（非显式接力、非办公室/会议）关闭上一跨度并新开跨度；
-      // 其余续聊沿用原跨度（无身份旧任务保持无戳、不建账）。
-      let userSpanStamp: RequestSpanStamp | undefined
-      const exempt = this.isDispatchIdentityExempt(claimed)
-      if (!exempt) {
-        const leaderCapable = this.isLeaderCapable(claimed, backend)
-        if (opts?.origin === 'user' && !wantsHandoff) {
-          const prevSpanId = claimed.requestSpanId?.trim() || undefined
-          const newSpanId = createRequestSpanId()
-          const segmentId = claimed.segmentId?.trim() || deriveSegmentId(claimed.id)
-          const childTasksSnapshot = prevSpanId ? this.store.list().filter((c) => c.parentTaskId === taskId) : []
-          let pointerWritten = false
-          try {
-            pointerWritten = Boolean(this.store.updateIf(taskId, runCondition(claim), {
-              requestSpanId: newSpanId,
-              segmentId
-            }))
-          } catch {
-            pointerWritten = false
-          }
-          if (pointerWritten) {
-            const now = Date.now()
-            this.mutateDispatchLedgerBestEffort(
-              taskId,
-              newSpanId,
-              (ledger) => {
-                let next = ledger
-                if (prevSpanId) {
-                  const outstanding = this.hasOutstandingDeliveries(prevSpanId, next, childTasksSnapshot)
-                  let closeState: RequestSpanCloseState
-                  if (internalOpts?.supersededPreviousRun) {
-                    closeState = 'superseded'
-                  } else if (task.status === 'cancelled') {
-                    closeState = 'cancelled'
-                  } else if (task.status === 'failed' || outstanding) {
-                    closeState = 'incomplete'
-                  } else {
-                    closeState = 'settled'
-                  }
-                  const hasOutstanding = (closeState === 'superseded' || closeState === 'cancelled') && outstanding
-                  next = closeRequestSpan(next, {
-                    requestSpanId: prevSpanId,
-                    closedAt: now,
-                    closeState,
-                    ...(hasOutstanding ? { hasOutstanding: true } : {})
-                  })
-                }
-                return openRequestSpan(next, {
-                  id: newSpanId,
-                  segmentId,
-                  origin: 'followup',
-                  ...(claimed.trigger ? { trigger: claimed.trigger } : {}),
-                  openedAt: now,
-                  openedRunId: runId,
-                  leaderCapable
-                })
-              },
-              { notify: false, leaderCapable, exempt: false, runId }
-            )
-            userSpanStamp = this.buildRequestSpanStamp(newSpanId, true, leaderCapable)
-          }
-        } else if (claimed.requestSpanId?.trim()) {
-          userSpanStamp = this.buildRequestSpanStamp(claimed.requestSpanId.trim(), false, leaderCapable)
-        }
-      }
-      if (claimed.parentTaskId && claimed.dispatchId) {
-        this.recordChildDispatchAttempt(claimed, runId, 'followup', { followUpOrigin: opts?.origin })
-      }
+      let runFeedbackState: RunFeedbackState | undefined
+      let failReasonPrefix = '续聊启动失败'
+      // P-2 #4：认领成功后到 beginRun 返回前统一兜底——任何一步（含 recordUser 与末尾 pushTask）抛错时，
+      // 先释放本 Run 按身份限定的自身资源（瞬态账、票据预占、反馈态、启动句柄，无论是否换手均释放）；
+      // closeSession（入口先无条件清 task 级映射且内核仅校验内存 claim）与任务级收尾（failTask、摘 claim）
+      // 仅在仍持本 claim 时执行，避免误伤新 Run。
       try {
+        this.sealInvestigationTask(taskId)
+        const replacedClaim = this.kernel.claimOf(taskId)
+        this.kernel.setClaim(taskId, claim)
+        if (replacedClaim && replacedClaim.runId !== runId) this.notifyClaimInvalidated(replacedClaim.runId)
+        this.runRetryOrigin.delete(taskId)
+        // P-2 B1 会话协议快照（常驻会话/rebind 复用，不刷新）与恢复交接票据预占
+        const sessionCollabProtocol = this.resolveSessionCollabProtocol(taskId, 'reuse')
+        reservedTicket = this.reserveRecoveryTicket(taskId, runId, backend)
+        runFeedbackState = this.openRunFeedbackState(claim)
+        this.pipeline.reopen(taskId)
+        // P-1 续聊跨度开闭与 user 事件戳：用户普通续聊（非显式接力、非办公室/会议）关闭上一跨度并新开跨度；
+        // 其余续聊沿用原跨度（无身份旧任务保持无戳、不建账）。
+        let userSpanStamp: RequestSpanStamp | undefined
+        const exempt = this.isDispatchIdentityExempt(claimed)
+        if (!exempt) {
+          const leaderCapable = this.isLeaderCapable(claimed, backend)
+          if (opts?.origin === 'user' && !wantsHandoff) {
+            // P-2 #1：将「本 Run 意在开新跨度」与当时旧跨度既有 dispatchId 集合作为显式宿主内存事实记录
+            // （与指针是否写成功无关），确保本 Run 与后续 Run 对换需求前旧交付一律 observe 且禁用去重，
+            // 同时不误伤本 Run 及后继在旧跨度名下新派的新需求交付。
+            this.newSpanIntentRuns.set(runId, taskId)
+            const prevSpanId = claimed.requestSpanId?.trim() || undefined
+            const newSpanId = createRequestSpanId()
+            const segmentId = claimed.segmentId?.trim() || deriveSegmentId(claimed.id)
+            const childTasksSnapshot = prevSpanId ? this.store.list().filter((c) => c.parentTaskId === taskId) : []
+            this.markSpanDispatchesObserveOnly(taskId, prevSpanId, claimed, childTasksSnapshot)
+            let pointerWritten = false
+            try {
+              pointerWritten = Boolean(this.store.updateIf(taskId, runCondition(claim), {
+                requestSpanId: newSpanId,
+                segmentId
+              }))
+            } catch {
+              pointerWritten = false
+            }
+            if (pointerWritten) {
+              const now = Date.now()
+              this.mutateDispatchLedgerBestEffort(
+                taskId,
+                newSpanId,
+                (ledger) => {
+                  let next = ledger
+                  if (prevSpanId) {
+                    const outstanding = this.hasOutstandingDeliveries(prevSpanId, next, childTasksSnapshot)
+                    let closeState: RequestSpanCloseState
+                    if (internalOpts?.supersededPreviousRun) {
+                      closeState = 'superseded'
+                    } else if (task.status === 'cancelled') {
+                      closeState = 'cancelled'
+                    } else if (task.status === 'failed' || outstanding) {
+                      closeState = 'incomplete'
+                    } else {
+                      closeState = 'settled'
+                    }
+                    const hasOutstanding = (closeState === 'superseded' || closeState === 'cancelled') && outstanding
+                    next = closeRequestSpan(next, {
+                      requestSpanId: prevSpanId,
+                      closedAt: now,
+                      closeState,
+                      ...(hasOutstanding ? { hasOutstanding: true } : {})
+                    })
+                  }
+                  return openRequestSpan(next, {
+                    id: newSpanId,
+                    segmentId,
+                    origin: 'followup',
+                    ...(claimed.trigger ? { trigger: claimed.trigger } : {}),
+                    openedAt: now,
+                    openedRunId: runId,
+                    leaderCapable,
+                    ...(sessionCollabProtocol === 'b1' && this.isMcpLeaderForCollabSpan(claimed, backend) ? { collabProtocol: 'b1' as const } : {})
+                  })
+                },
+                { notify: false, leaderCapable, exempt: false, runId }
+              )
+              userSpanStamp = this.buildRequestSpanStamp(newSpanId, true, leaderCapable)
+            }
+          } else if (claimed.requestSpanId?.trim()) {
+            userSpanStamp = this.buildRequestSpanStamp(claimed.requestSpanId.trim(), false, leaderCapable)
+          }
+        }
+        if (claimed.parentTaskId && claimed.dispatchId) {
+          this.recordChildDispatchAttempt(claimed, runId, 'followup', { followUpOrigin: opts?.origin })
+        }
+        failReasonPrefix = '续聊日志持久化失败'
         this.recordUser(taskId, message, runCondition(claim), userSpanStamp)
+        failReasonPrefix = '续聊启动失败'
+        this.pushTask(taskId)
+        return { claim, runFeedbackState }
       } catch (error) {
         const failure = error instanceof Error ? error.message : String(error)
-        this.closeRunFeedbackState(taskId, runFeedbackState, true)
-        try { await this.closeSession(taskId, runIdentity(claim)) }
-        catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
-        try { this.failTask(taskId, `续聊日志持久化失败：${failure}`, claim) }
-        catch (persistError) { console.error('[TaskRunner] Could not persist follow-up failure', persistError) }
+        this.clearRunDispatchTransientState(taskId, runId)
+        this.releaseReservedRecoveryTicket(taskId, runId)
+        if (runFeedbackState) this.closeRunFeedbackState(taskId, runFeedbackState, true)
+        else this.closeRunFeedbackState(taskId, claim.runId, true)
+        this.kernel.dropLaunchHandleForClaim(taskId, claim)
+        if (this.isCurrentRun(claim)) {
+          try { await this.closeSession(taskId, runIdentity(claim)) }
+          catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+          try { this.failTask(taskId, `${failReasonPrefix}：${failure}`, claim) }
+          catch (persistError) { console.error('[TaskRunner] Could not persist follow-up failure', persistError) }
+          this.kernel.dropClaimIfCurrent(taskId, claim)
+        }
         throw error
       }
-      this.pushTask(taskId)
-      return { claim, runFeedbackState }
     }
 
     // A dead live session may fall through to resume. Both paths belong to
@@ -6502,11 +8286,17 @@ export class TaskRunner {
       recoveryChildrenToAck = []
       recoveryRejectsToAck = []
       const liveParent = this.store.get(taskId) ?? task
+      // P-2：已收编与需人工核对的子单从 400 字旧摘要里排除，改由恢复提示分段展示（已收编走整篇回灌）
+      const p2Buckets = this.inspectRecoveryNoticeBuckets(taskId, claim, reservedTicket)
       // §11.2 / §17.2：历史派单恢复对账在发送前零 await 现采现组——
       // 终局与在途子单均列入状态对账提示，但仅对本批确实送出终局结果的终态子单登记版本期望，
       // 严禁把 queued / running / 自动重试退避中的子单当成最终报告盖 delegateDeliveredAt。
       const allPendingChildren = this.store.list().filter((child) =>
-        child.parentTaskId === taskId && child.delegateSourceRunId && child.investigation !== true && !child.delegateDeliveredAt
+        child.parentTaskId === taskId
+        && Boolean(effectiveDelegateOwner(child))
+        && child.investigation !== true
+        && !child.delegateDeliveredAt
+        && !p2Buckets.excludedChildIds.has(child.id)
       )
       const settledPendingChildren = allPendingChildren.filter((child) => this.isChildTerminalSettled(child))
       const inFlightPendingChildren = allPendingChildren.filter((child) => !this.isChildTerminalSettled(child))
@@ -6540,7 +8330,18 @@ export class TaskRunner {
         recoveryLines.push(`- 未建单（运行 ${entry.runId}）：${safeReceipt(entry.reason, 600)}`)
         recoveryRejectsToAck.push(entry)
       }
-      const recoveryNotice = recoveryLines.length ? delegateRecoveryNotice(recoveryLines) : ''
+      const hasP2Notice = p2Buckets.adopted.length > 0 || p2Buckets.manualCheck.length > 0 || p2Buckets.abandonedBuilding.length > 0
+      if (!p2Buckets.adoptedCommitted && p2Buckets.adopted.length > 0) {
+        this.recordPreviewedRecoveryAdoptions(taskId, claim.runId, p2Buckets.adopted)
+      }
+      const recoveryNotice = recoveryLines.length || hasP2Notice
+        ? delegateRecoveryNotice(recoveryLines, hasP2Notice ? {
+            adopted: p2Buckets.adopted,
+            adoptedCommitted: p2Buckets.adoptedCommitted,
+            manualCheck: p2Buckets.manualCheck,
+            abandonedBuilding: p2Buckets.abandonedBuilding
+          } : undefined)
+        : ''
       const freshLate = this.undeliveredInvestigations(liveParent).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
       const enforceChildMonitors = this.monitorManager.modeFor('child-task') === 'enforce'
       let overflowEligible = 0
@@ -6817,6 +8618,8 @@ export class TaskRunner {
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
           if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
+          // P-2 #2：同 claim 重绑后若已提交收编，确保尚未被委派循环取走的收编单在台账内
+          this.rehydrateAdoptedSpawnsForRun(taskId, claim)
           // 收窄 SESSION_DEAD_RE 捕获边界：仅覆盖首条用户追问投递（且要求零副作用才允许降级 resume 重建）；
           // B4：把同步复验/领证/组包延迟到 sendTurnInternal 真正调用后端前零 await 执行。
           const r = await this.sendTurnInternal(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, {
@@ -6872,6 +8675,8 @@ export class TaskRunner {
         }
         if (initialTurnResult) {
           try {
+            // P-2：常驻会话续聊若首轮未触发 MCP 工具，在进入 completeTurn 前提交恢复收编（幂等）
+            this.ensureRecoveryAdoptedForRun(taskId, claim)
             acknowledgeRecovery()
             const activeSession = this.kernel.sessionOf(taskId) ?? liveSession!
             const finalText = await this.completeTurn(taskId, activeSession, initialTurnResult, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
@@ -6946,6 +8751,9 @@ export class TaskRunner {
           const resumeMcpEndpoint = hostCtx.transport === 'mcp'
             ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
             : undefined
+          // P-2 #2：live→resume 回落经 closeSession 清空 delegateLedger 后，在 resume 启动前按
+          // activeRunHandoffs.adoptedRecords 重建尚未取走的等待登记（确保首回合 ask_user 等也可见）
+          this.rehydrateAdoptedSpawnsForRun(taskId, claim)
           const extraMcpServers = this.resolveSessionExtraMcp(taskId, activeTask, me, backend, runCondition(claim), false)
           // B4：在真正启动 resume 会话前同步复验迟到调查、领取 H2 凭据并组装最终消息
           const resumeOutboundContent = prepareLateDeliveryAndOutbound()
@@ -6999,6 +8807,8 @@ export class TaskRunner {
           }
           // 会话安装唯一入口（六步序列；I1.1：持久绑定成功后才允许进内存表）
           this.kernel.installSession({ taskId, session: resumeSession, router, generation: gen, workdir: activeTask.workdir })
+          // P-2：resume 会话启动成功后提交恢复收编（若启动期间首个 MCP 工具已触发，此处幂等跳过）
+          this.ensureRecoveryAdoptedForRun(taskId, claim)
           state.session = resumeSession
         },
         runTurn: async (ctx) => {
@@ -7094,8 +8904,16 @@ export class TaskRunner {
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.clearRunDispatchTransientState(taskId, claim.runId)
+        this.releaseReservedRecoveryTicket(taskId, claim.runId)
+        this.childSpawner.clearAcceptSnapshotsForTask(taskId, claim.runId)
+        const activeHandoff = this.activeRunHandoffs.get(taskId)?.runId === claim.runId ? this.activeRunHandoffs.get(taskId) : undefined
+        this.cleanupConsumedRecoveryTicket(taskId, claim.runId, activeHandoff?.consumedTicket)
+        if (activeHandoff) {
+          this.activeRunHandoffs.delete(taskId)
+        }
         this.mcpServer.deactivateRun(taskId, claim.runId)
         this.closeRunFeedbackState(taskId, runFeedbackState)
+        this.closeRunFeedbackState(taskId, claim.runId)
         // liveSession 续聊与全部早退分支的启动句柄统一在此清账（followUp 从不清账的泄漏根因）
         this.kernel.dropLaunchHandleForClaim(taskId, claim)
       }
@@ -7634,6 +9452,10 @@ export class TaskRunner {
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
+      // P-2：非 running 的用户取消路径同样必须作废恢复交接票据
+      this.invalidateRecoveryTicket(taskId)
+      this.notifyClaimInvalidated(task.runId)
+      if (!preserveProviderSession) this.sessionCollabProtocols.delete(taskId)
       cascadeBusinessCancel(task.runId)
       this.pendingAutoRetryFromRun.delete(taskId)
       this.pendingInitialInvestigationRun.delete(taskId)
@@ -7642,11 +9464,15 @@ export class TaskRunner {
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
       this.store.flushEvents(taskId)
-      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
+      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(task.runId ? { runId: task.runId } : {}), cancelDisposition: 'user-stop', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
       return { ok: true }
     }
     if (task.status === 'queued') {
       if (!cancelObserved(undefined)) return { ok: false, error: '任务状态已变化，取消未生效' }
+      // P-2：排队态用户取消同样作废恢复交接票据
+      this.invalidateRecoveryTicket(taskId)
+      this.notifyClaimInvalidated(task.runId)
+      if (!preserveProviderSession) this.sessionCollabProtocols.delete(taskId)
       cascadeBusinessCancel(task.runId)
       // 尚未获得 runId 或自动重试排队中被取消的调查子单：消费重试谱系并统一封口监测（H1 / B3）
       if (task.investigation === true) {
@@ -7658,7 +9484,7 @@ export class TaskRunner {
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
-      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
+      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(task.runId ? { runId: task.runId } : {}), cancelDisposition: 'user-stop', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
       return { ok: true }
     }
     if (task.status !== 'running') return { ok: false, error: '任务不在运行中' }
@@ -7689,15 +9515,30 @@ export class TaskRunner {
         ...persistSessionId
       })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
-      // 归属核验与取消提交均已落盘：现在按原运行身份精准联动中止该运行发起的咨询与脑内会议
-      cascadeBusinessCancel(claim.runId)
-      if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       // Resolve start/send races immediately via releaseWaiter(cause) (§11.2 / I09):
       // never borrow expire() so cancellation / sendNow produce no false idle timeout or onFire.
       const releaseCause: WatchdogReleaseCause = note?.releaseCause ?? (preserveProviderSession ? 'superseded' : 'user-stop')
+      const cancelDisposition: CancelDisposition = releaseCause === 'superseded' ? 'superseded' : 'user-stop'
+      // P-2 R6-3：在取消条件写成功后、pipeline.settle 与异步清理之前同步处理恢复交接票据
+      const prevCancelHandoff = this.activeRunHandoffs.get(taskId)?.runId === claim.runId ? this.activeRunHandoffs.get(taskId) : undefined
+      if (cancelDisposition === 'superseded') {
+        this.releaseReservedRecoveryTicket(taskId, claim.runId)
+        this.maybeIssueRecoveryTicket(taskId, claim.runId, 'superseded')
+        this.cleanupConsumedRecoveryTicket(taskId, claim.runId, prevCancelHandoff?.consumedTicket)
+        if (prevCancelHandoff) {
+          this.activeRunHandoffs.delete(taskId)
+        }
+      } else {
+        this.invalidateRecoveryTicket(taskId)
+        if (!preserveProviderSession) this.sessionCollabProtocols.delete(taskId)
+      }
+      this.notifyClaimInvalidated(claim.runId)
+      // 归属核验与取消提交均已落盘：现在按原运行身份精准联动中止该运行发起的咨询与脑内会议
+      cascadeBusinessCancel(claim.runId)
+      if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, claim: true, invalidateTurns: true, watchdog: 'release', watchdogReleaseCause: releaseCause })
-      // 终点处理走管线单点（取消源）：级联取消子任务已挂横切收尾钩子，此处只销账
-      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', runId: claim.runId, ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
+      // 终点处理走管线单点（取消源）：级联取消子任务已挂横切收尾钩子，透传 cancelDisposition 区分被取代与用户停止
+      void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', runId: claim.runId, cancelDisposition, ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
       // Detach the cancelled Run before awaiting provider cleanup: a retry may
       // already be using this taskId when stop/close eventually settles.
       this.kernel.sweepTaskExecutionState(taskId, {
@@ -7736,6 +9577,9 @@ export class TaskRunner {
    *  retiredProviderSessions 三组状态）。公共 API 签名冻结（§3 第 2 条，smoke 直连）。 */
   async terminateTask(taskId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
+    this.invalidateRecoveryTicket(taskId)
+    this.notifyClaimInvalidated(task?.runId)
+    this.sessionCollabProtocols.delete(taskId)
     void this.cancelFeedbackForRun(taskId, task?.runId)
     return this.termination.terminateTask(taskId)
   }
@@ -7805,6 +9649,7 @@ export class TaskRunner {
     // Drain accepted events while current Run claims are still valid, then
     // stop accepting provider callbacks before lifecycle invalidation.
     this.shuttingDown = true
+    this.notifyAllClaimsInvalidated('shutdown')
     if (!await this.closeEventBatches(undefined, 2_000)) console.error('[TaskRunner] Shutdown left events in local recovery backups')
     this.disposeEventBatches()
     // First invalidate callbacks and stop owned sessions, then wait for any
@@ -7818,9 +9663,19 @@ export class TaskRunner {
     this.runRetryOrigin.clear()
     this.activeLogicalTurns.clear()
     this.activeDispatchBatches.clear()
+    this.activeWriteScopeReservations.clear()
+    this.batchLeaderWriteScopes.clear()
     this.pendingDegradedSpans.clear()
     this.pendingInitialInvestigationRun.clear()
     this.cancelledRetryLineage.clear()
+    this.recoveryTickets.clear()
+    this.dispatchTaints.clear()
+    this.observeOnlySpans.clear()
+    this.newSpanIntentRuns.clear()
+    this.previewedRecoveryAdoptions.clear()
+    this.notifyAllClaimsInvalidated('shutdown')
+    this.activeRunHandoffs.clear()
+    this.sessionCollabProtocols.clear()
     await this.kernel.shutdownExecutionState()
     this.activeRunsMap.clear()
     this.activeTurns.clear()

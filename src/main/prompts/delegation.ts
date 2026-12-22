@@ -369,9 +369,77 @@ export function policyRejectionPrompt(rejectLines: string[]): string {
     '本任务已达到委派上限（层级或轮数），之后的派单都不会被受理，不要再输出派发标记。请直接输出当前工作结论：被拒的工作自己完成，或在结论里列为未完成。'
 }
 
-/** 重启后追问时附带的历史派单对账（lines 为已转义的逐单回执行） */
-export function delegateRecoveryNotice(lines: string[]): string {
-  return `\n\n【系统·历史派单对账】以下是上次没有确认送达的派单结果。先据此更新你对各派单状态的判断：已接单的不要重派；未建单的是拒单（不在途），按拒因改派、自己做或列为未完成。\n${lines.join('\n')}`
+export interface DelegateRecoveryNoticeOptions {
+  /** P-2 本 Run 已自动收编（或按预占票据预览待接手）的受保护 MCP 派单（含 full / observe 模式） */
+  adopted?: ReadonlyArray<{
+    dispatchId: string
+    childId?: string
+    worker?: string
+    status?: string
+    mode: 'full' | 'observe'
+  }>
+  /** P-2 为 true 表示 adopted 来自 activeRunHandoffs 已提交并登记的结果；false/缺省表示按预占票据预测 */
+  adoptedCommitted?: boolean
+  /** P-2 因已有屏障、污点、Git 证据或异常无法自动收编、需人工核对的派单 */
+  manualCheck?: ReadonlyArray<{
+    dispatchId: string
+    childId?: string
+    worker?: string
+    reason: string
+  }>
+  /** P-2 领队中断时仍在建单中（holding）被中止的派单 */
+  abandonedBuilding?: ReadonlyArray<{
+    dispatchId: string
+    worker?: string
+    reason?: string
+  }>
+}
+
+/** 重启后追问时附带的历史派单对账（lines 为已转义的逐单回执行；opts 为 P-2 收编/人工核对/建单中止分段） */
+export function delegateRecoveryNotice(lines: string[], opts?: DelegateRecoveryNoticeOptions): string {
+  const adopted = opts?.adopted ?? []
+  const manualCheck = opts?.manualCheck ?? []
+  const abandonedBuilding = opts?.abandonedBuilding ?? []
+  if (!adopted.length && !manualCheck.length && !abandonedBuilding.length) {
+    return `\n\n【系统·历史派单对账】以下是上次没有确认送达的派单结果。先据此更新你对各派单状态的判断：已接单的不要重派；未建单的是拒单（不在途），按拒因改派、自己做或列为未完成。\n${lines.join('\n')}`
+  }
+  const sections: string[] = []
+  if (adopted.length > 0) {
+    const ids = adopted.map((item) => item.dispatchId).join('、')
+    const itemLines = adopted.map((item) => {
+      const modeTag = item.mode === 'observe'
+        ? '旧需求的交付，只可等待、阅读、原单追问，不会自动审核或合入；要采纳请用原单追问'
+        : '完整恢复，可审核合入'
+      const meta = [item.childId, item.worker, item.status, modeTag].filter(Boolean).join(' · ')
+      return `- ${item.dispatchId}${meta ? `（${meta}）` : ''}`
+    })
+    const heading = opts?.adoptedCommitted === true
+      ? `已收编 ${adopted.length} 单（${ids}）：在跑的结束后、已完成的本回合末整篇回灌，勿重复派发。`
+      : `正在接手 ${adopted.length} 单（以回合末回灌为准），涉及 ${ids}：在跑的结束后、已完成的本回合末整篇回灌，勿重复派发。`
+    sections.push(`${heading}\n${itemLines.join('\n')}`)
+  }
+  if (manualCheck.length > 0) {
+    const itemLines = manualCheck.map((item) => {
+      const head = [item.dispatchId, item.childId, item.worker].filter(Boolean).join(' · ')
+      return `- ${head}：${item.reason}`
+    })
+    sections.push(
+      `需人工核对 ${manualCheck.length} 单（已保留现场，本回合不自动审核或合入）：\n${itemLines.join('\n')}`
+    )
+  }
+  if (abandonedBuilding.length > 0) {
+    const itemLines = abandonedBuilding.map((item) => {
+      const head = [item.dispatchId, item.worker].filter(Boolean).join(' · ')
+      return `- ${head}：建单中被中止，需要可重派${item.reason ? `（${item.reason}）` : ''}`
+    })
+    sections.push(
+      `建单中止 ${abandonedBuilding.length} 单：\n${itemLines.join('\n')}`
+    )
+  }
+  if (lines.length > 0) {
+    sections.push(lines.join('\n'))
+  }
+  return `\n\n【系统·历史派单对账】以下是上次没有确认送达的派单结果。先据此更新你对各派单状态的判断：已接单的不要重派；未建单的是拒单（不在途），按拒因改派、自己做或列为未完成。\n${sections.join('\n\n')}`
 }
 
 /** 委派报告未能送达领队时落到 Issue 评论的兜底文案头 */

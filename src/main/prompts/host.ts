@@ -2,6 +2,7 @@
 // 全部为纯字符串/纯函数（不 import electron、不放解析器与业务逻辑）。
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
 import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { FAMILY_NOTES_INJECT_MAX_CHARS, FAMILY_NOTE_MAX_CHARS, type FamilyNote } from '../../shared/family'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN, type WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
 import { WORKSPACE_RULES_INJECT_MAX_CHARS, type EffectiveWorkspaceRule } from '../../shared/workspace-rules'
@@ -53,6 +54,8 @@ export interface HostFramingInput {
   largeRepoHint?: LargeRepoHint
   /** true 时审核 pass 即时合入领队当前工作分支（如 main），收尾兜底未标 fail 的 done 子单 */
   autoMergeToBase?: boolean
+  /** P-2 B1 只读协作协议会话级快照（缺省 'legacy'；仅 transport='mcp' 且 collabProtocol='b1' 启用只读协作文案） */
+  collabProtocol?: CollabProtocol
 }
 
 function resolveSubordinates(
@@ -188,10 +191,14 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
   const rules = buildUserRulesSection(userRules)
   if (rules) sections.push(rules)
   if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey, input.extraSubordinates).length) {
+    const isMcpB1 = input.transport === 'mcp' && input.collabProtocol === 'b1'
     const isReadOnlyOrNoWs = input.readOnlyWorkspace || workspaceKind === 'shared-readonly' || workspaceKind === 'no-workspace'
+    const afterDispatch = isMcpB1
+      ? '派发后可继续做只读准备（不产生写入），做完结束回复，汇合后执行验收。'
+      : '派发后按现行协议结束回复，汇合后执行验收。'
     const interfaceClause = isReadOnlyOrNoWs
-      ? '先在派单指令中写明最小公共接口与验收约定，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
-      : '先完成最小公共接口与验收设计，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+      ? `先在派单指令中写明最小公共接口与验收约定，再派发独立实现；${afterDispatch}`
+      : `先完成最小公共接口与验收设计，再派发独立实现；${afterDispatch}`
     sections.push(`分工红线：交付物变化时重新判断并行价值；多个可独立验收的交付优先调用 \`agentdeck_dispatch_worker\` 并行分工，有共享文件先指定负责人；明显可拆却自行处理时简述业务原因，单点小改直接完成。${interfaceClause}身份设定优先于本协议。`)
   }
   if (input.hasWorkspaceMemory && roleKind !== 'worker' && roleKind !== 'council' && roleKind !== 'consult') {
@@ -261,10 +268,14 @@ export function buildHostFraming(input: HostFramingInput): string {
   ]
   sections.push(boundaryLines.join('\n'))
 
+  const isMcpB1 = transport === 'mcp' && input.collabProtocol === 'b1'
   if (roleKind === 'leader' && subs.length > 0) {
+    const interfaceAfterDispatch = isMcpB1
+      ? '派发后可继续做只读准备（不产生写入），做完结束回复，汇合后执行验收。'
+      : '派发后按现行协议结束回复，汇合后执行验收。'
     const interfaceFirstLine = isNoWorkspace || isReadOnlyWorkspace
-      ? '- 接口先行：在派单指令中写明最小公共接口与验收约定，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
-      : '- 接口先行：先完成最小公共接口与验收设计，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+      ? `- 接口先行：在派单指令中写明最小公共接口与验收约定，再派发独立实现；${interfaceAfterDispatch}`
+      : `- 接口先行：先完成最小公共接口与验收设计，再派发独立实现；${interfaceAfterDispatch}`
     sections.push([
       '【领队分工原则】',
       '- 交付物发生变化时重新判断并行价值。',
@@ -290,7 +301,11 @@ export function buildHostFraming(input: HostFramingInput): string {
         return `${sub.name}${tags.length ? `（${tags.join(' · ')}）` : ''}`
       }).join('、')
       toolLines.push(`- 初始队员有${rosterBrief}。${maxRounds ? `委派上限 ${maxRounds} 轮。` : ''}名单变化后查 \`agentdeck_context\`。`)
-      toolLines.push('- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。')
+      toolLines.push(
+        isMcpB1
+          ? '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，其余在途单继续执行。'
+          : '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。'
+      )
       if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
       toolLines.push('- 按需用 `agentdeck_read_report` 读全文，再用 `agentdeck_submit_review` 审核本批可审核的 done 子单。可选用 `agentdeck_record_round` 记录评估。')
@@ -377,7 +392,7 @@ export function buildWorkspaceMemoryIndexBlock(
 export function buildMcpDelegationBlock(
   agent: AgentLike,
   team: AgentLike[],
-  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; hasInvestigation?: boolean; extraSubordinates?: AgentLike[] } = {}
+  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; hasInvestigation?: boolean; extraSubordinates?: AgentLike[]; collabProtocol?: CollabProtocol } = {}
 ): string {
   const subs = resolveSubordinates(agent, team, opts.workspaceKey, opts.extraSubordinates)
   if (!subs.length) return ''
@@ -390,6 +405,10 @@ export function buildMcpDelegationBlock(
     : ''
   const investigation = opts.hasInvestigation === false ? '' : '\n- 只读核查或代码审查当前工作区及未提交改动用 `agentdeck_investigate`。调查结果不审核，调查单不可追问。'
 
+  const afterDispatchLine = opts.collabProtocol === 'b1'
+    ? '- 执行中无法中途打断补话。pending 已受理，勿重复派发。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
+    : '- 执行中无法中途打断补话。pending 已受理，勿重复派发。本批派完结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
+
   return `【你可驱使的队员】
 ${roster}
 
@@ -398,7 +417,7 @@ ${roster}
 - 每单独立会话，写代码使用隔离 worktree，标记只读共享的队员只能查证。各单写入范围避免重叠。
 - 系统不再自动附带任务原文。\`prompt\` 要自包含，写明目标、仓库相对路径、约束和验收。必要背景放 \`background\`。具备权限的队员可用 \`agentdeck_read_parent_task\` 核对背景。
 - 大仓且目录确定时传 \`sparse\` 目录列表。预计报告超过 ${REPORT_INLINE_MAX} 字且需压缩结论时传 \`summary: true\`，全文用 \`agentdeck_read_report\`。
-- 执行中无法中途打断补话。pending 已受理，勿重复派发。本批派完结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。
+${afterDispatchLine}
 - 原单补改或复核用 \`agentdeck_followup_worker\`，仅限可追问的 childTaskId。独立新任务另派新单。`
 }
 
@@ -570,18 +589,23 @@ export function buildFollowUpDispatchAnchor(input: FollowUpDispatchAnchorInput):
 export function buildMcpReportFeedback(
   report: string,
   rejectNotice: string,
-  opts: { mode?: 'normal' | 'rejects' | 'final'; anchor?: string; canManageFamilyNotes?: boolean } = {}
+  opts: { mode?: 'normal' | 'rejects' | 'final'; anchor?: string; canManageFamilyNotes?: boolean; collabProtocol?: CollabProtocol } = {}
 ): string {
   const mode = opts.mode ?? (rejectNotice ? 'rejects' : 'normal')
   const header = mode === 'final'
     ? `${REPORT_PROMPT_HEADER}\n\n【预算收尾】委派轮数预算已用完；以下是循环结束前收编完成的队员结果，此后不再受理新派单。`
     : REPORT_PROMPT_HEADER
   const followUpGuide = '保留 fail 的废弃单集成时自动跳过。原单返工或复核仅选 canFollowUp=true 的委派单，调用 `agentdeck_followup_worker({ childTaskId, prompt })`，回灌后重新审核。调查单不可追问。'
+  const isB1 = opts.collabProtocol === 'b1'
   const step3 = mode === 'final'
     ? '3. 委派轮数预算已用完：不要再调用 `agentdeck_dispatch_worker`。直接输出最终总结；审核为 fail 或未完成的工作，自己补做或在总结里列为未完成。'
     : mode === 'rejects'
-      ? `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单（包括按拒因改派），派完本批直接结束回复；确认没有遗留工作再输出最终总结。${followUpGuide}`
-      : `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单并在派完后直接结束回复；全部完成则直接输出最终总结。${followUpGuide}`
+      ? (isB1
+        ? `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单（包括按拒因改派），派完后可继续做不产生写入的只读工作，做完结束回复即汇合（本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复）；确认没有遗留工作再输出最终总结。${followUpGuide}`
+        : `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单（包括按拒因改派），派完本批直接结束回复；确认没有遗留工作再输出最终总结。${followUpGuide}`)
+      : (isB1
+        ? `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单，派完后可继续做不产生写入的只读工作，做完结束回复即汇合（本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复）；全部完成则直接输出最终总结。${followUpGuide}`
+        : `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单并在派完后直接结束回复；全部完成则直接输出最终总结。${followUpGuide}`)
   const next = [
     '【下一步】',
     '1. 先核实交付，再对本批每个可审核的 done 子单调用 `agentdeck_submit_review({ seq, verdict: "pass" | "fail", note })` 给出审核结论（`seq` 取报告标题里的单号数字，如单号 #1 传 `1`）；需要阅读超长全文时调用 `agentdeck_read_report({ seq })`。',
@@ -594,10 +618,18 @@ export function buildMcpReportFeedback(
 
 /** MCP 模式下的兜底拒单回灌（仅当异步或回合末扫尾出现未同步送达的拒单时使用）。
  *  pending 非空时附带「尚未汇总的其它派单」与防提前总结提醒；不传/为空时输出与旧版逐字一致 */
-export function buildMcpRejectionFeedbackPrompt(rejectLines: string[], rosterText: string, anchor?: string, pending?: ReadonlyArray<PendingChildSummary>): string {
+export function buildMcpRejectionFeedbackPrompt(
+  rejectLines: string[],
+  rosterText: string,
+  anchor?: string,
+  pending?: ReadonlyArray<PendingChildSummary>,
+  opts: { collabProtocol?: CollabProtocol } = {}
+): string {
   const pendingNotice = pending?.length ? `\n\n${formatPendingChildrenNotice(pending)}` : ''
   const waitReminder = pending?.length
-    ? '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+    ? (opts.collabProtocol === 'b1'
+      ? '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕后可继续做不产生写入的只读工作，做完结束本回合（本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复），系统会在其余派单全部完成后统一回灌结果。'
+      : '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。')
     : ''
   const body = `【系统】以下派单没有被执行，队员没有收到任何指令：\n${rejectLines.map((r) => `- ${r}`).join('\n')}\n\n` +
     `${rejectHandlingGuide(rejectLines, 'mcp')}\n你的队员名单：${rosterText || '（空，无人可派）'}${pendingNotice}\n\n` +
@@ -613,16 +645,21 @@ export function buildMcpEarlyFailureFeedback(
   report: string,
   pending: ReadonlyArray<PendingChildSummary>,
   rejectNotice: string,
-  opts: { budgetExhausted?: boolean; anchor?: string } = {}
+  opts: { budgetExhausted?: boolean; anchor?: string; collabProtocol?: CollabProtocol } = {}
 ): string {
   const reason = '以下派单已执行失败，为避免等待其余在途派单过久，系统先行将失败单返回给你及时处置；全部派单尚未完成，切勿误以为本轮已全部结束。'
   const pendingNotice = formatPendingChildrenNotice(pending)
   const step2 = opts.budgetExhausted
     ? '2. 委派轮数预算已用完，不要再调用 `agentdeck_dispatch_worker`；请先自行补做失败单的工作或记录待收尾处理（不要重派仍在途的其它派单）。'
     : '2. 仅针对失败单处理：调用 `agentdeck_dispatch_worker` 改派新单、自行补做，或记录放弃原因（不要重派仍在途的其它派单）。'
+  const isB1 = opts.collabProtocol === 'b1'
   const step3 = opts.budgetExhausted
-    ? '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果，并发预算收尾汇报。'
-    : '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；改派或处理完毕（或决定暂不补派继续等待）后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+    ? (isB1
+      ? '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕后可继续做不产生写入的只读工作，做完结束本回合（本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复），系统会在其余派单全部完成后统一回灌结果，并发预算收尾汇报。'
+      : '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果，并发预算收尾汇报。')
+    : (isB1
+      ? '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；改派或处理完毕（或决定暂不补派继续等待）后可继续做不产生写入的只读工作，做完结束本回合（本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复），系统会在其余派单全部完成后统一回灌结果。'
+      : '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；改派或处理完毕（或决定暂不补派继续等待）后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。')
   const next = [
     '【下一步】',
     '1. 可选：调用 `agentdeck_read_report({ seq })` 查阅失败单完整错误日志，或调用 `agentdeck_record_round` 记录本轮评估（本次提前回报不含已完成单，无需调用 `agentdeck_submit_review`）。',
