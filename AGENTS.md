@@ -33,4 +33,6 @@ npm run smoke:stage6     # 类型 + 事件日志/任务流/回合模型/迁移/i
 - **「发版本」与「换壳（Shell）」解耦**：
   - 热更引擎（`payload` + `renderer`）支持跨 `MINOR`/`PATCH` 升级（只要客户端壳 `>= 0.18.2` 且新版本号严格大于当前版本），每次更新仅 ~15MB。
   - 日常功能/修复发版：`npm run ship -- --bump patch --note "..."` 或 `npm run ship -- --bump minor --note "..."`（默认 `channel=hot`，直接发布干净 SemVer 版本，不重打 331MB 壳包）。
+  - **标准发版全流程（SOP）**：`git pull` 同步最新 main → 跑验证门（三关 + 触及范围的专项冒烟/检查）→ CHANGELOG `[Unreleased]` 收口为版本号与日期 → `npm run ship -- --bump ...`。
+  - **ship 内置 git 提交与推送**：流水线最后一步自动 `git add -A + commit + push origin main`（版本号、CHANGELOG、工作区改动一并进发布提交）。发版前确保工作区只有预期改动；ship 成功后**无需再手动 commit/push**，也不要重复提交。
   - **仅当改动触及以下范围时才加 `--with-shell` 重发三通道基座**：Electron / Node / Chromium 版本升级、原生依赖变更、`src/main/bootstrap.ts` / `src/main/hot/resolve.ts` / `src/main/hot/trust.ts`（壳内不可热更的启动/信任链），或每隔若干个 `MINOR` 版本需同步刷新 GitHub Release 安装包基座时。
