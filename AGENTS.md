@@ -2,15 +2,20 @@
 
 AgentDeck：本地任务看板——把任务派给本地 agent 执行（Electron + React；主进程热更链路零运行时 npm 依赖，五个 CLI 后端适配器可插拔）。
 
-## 验证门（提交前至少过这三关）
+## 验证门（按阶段跑，不要每改一点就跑全套）
 
-```bash
-npm run typecheck        # tsc --noEmit，strict 全开
-npm run build            # electron-vite build（main/preload/renderer 三入口）
-npm run smoke:stage6     # 类型 + 事件日志/任务流/回合模型/迁移/issues 关键冒烟
-```
+| 时机 | 跑什么 |
+|---|---|
+| 开发中、队员交付前 | `npm run smoke:changed`（按未提交改动选测，已含 typecheck / 架构 / 设计检查；已提交的改动加 `-- --base main`） |
+| 合入/提交前，由领队或单兵在汇合后的工作区跑一次 | `npm run build` + `npm run smoke:stage6`（并行，已含 typecheck，不必再单独跑）+ 下述触及范围的专项 |
+| 发版前 | 上一行 + `npm run smoke:all`（并行，约 45 分钟，已含 `smoke:monitor-invariants`） |
 
-改到编排、委派、sidecar、worktree 时加跑对应专项：`npm run smoke`、`npm run smoke:lifecycle`、`npm run smoke:sidecar`、`npm run smoke:worktrees`；改到 `src/main/prompts/` 或拼装/解析提示词的调用点时跑 `npm run smoke:prompts`（约定见 `docs/PROMPTS.md`）；smoke 全量串见 `npm run smoke:all`。
+- 队员只跑 `smoke:changed` 和派单点名的专项，不重复跑 stage6；领队审核时看结果，不逐单重跑。
+- `smoke:changed` 只选离改动最近的一层 smoke；枢纽文件（`runner.ts`、`store.ts` 等）会收敛，单项超过一分钟的只点名不跑；输出里点名的项合入前要补跑，需要全选时加 `-- --deep`。只看清单加 `-- --list`。
+- 套件成员仍在 `package.json` 的 `&&` 串里维护：stage6 改 `smoke:stage6:serial`，全量改 `smoke:all:serial`（这两条也是串行兜底）。新 smoke 要写进 `smoke:all:serial`，否则 `smoke:changed` 只提示、不自动跑。
+- 输出「不稳定」表示并发下失败、单独重跑通过：先看首次日志（`out/smoke-logs/*.pool.log`）查原因，不要当作没发生。
+
+以下专项在合入前跑一次即可。改到编排、委派、sidecar、worktree 时加跑对应专项：`npm run smoke`、`npm run smoke:lifecycle`、`npm run smoke:sidecar`、`npm run smoke:worktrees`；改到 `src/main/prompts/` 或拼装/解析提示词的调用点时跑 `npm run smoke:prompts`（约定见 `docs/PROMPTS.md`）；smoke 全量串见 `npm run smoke:all`。
 
 改到 renderer 令牌/样式（`tokens.css`、`polish/`、组件内联样式）时加跑 `npm run check:design -- --check-baseline`；改到跨进程 import 边界（renderer/main/preload/shared）时加跑 `npm run check:architecture`（全量，2026-10-03 已还清至零、无基线）。design 检查只拦基线外新增（台账在 `scripts/baselines/design-tokens.baseline.json`，规则见 `docs/ARCHITECTURE.md` §14）；**修掉一条存量就从台账删一条**，基线是要还清的过渡态，不是永久豁免。
 

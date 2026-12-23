@@ -290,6 +290,9 @@ rl.on('line', (line) => {
     await osess.close()
 
     const serverCalls = []
+    // 真实 server 在收到 prompt 之后才产出本回合事件；抢先发出会被当作旧回合事件丢弃
+    let markPrompted
+    const prompted = new Promise((resolve) => { markPrompted = resolve })
     const ocServer = opencodeServerMod.createOpencodeServerBackend({
       baseUrl: 'http://fake-oc',
       fetch: async (input, init = {}) => {
@@ -297,8 +300,9 @@ rl.on('line', (line) => {
         serverCalls.push(`${init.method ?? 'GET'} ${u.pathname}`)
         if (u.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.14.46' }))
         if (u.pathname === '/session/oc_srv_1/fork' && init.method === 'POST') return new Response(JSON.stringify({ id: 'oc_srv_forked' }))
-        if (u.pathname === '/session/oc_srv_forked/prompt_async') return new Response(null, { status: 204 })
+        if (u.pathname === '/session/oc_srv_forked/prompt_async') { markPrompted(); return new Response(null, { status: 204 }) }
         if (u.pathname === '/event') {
+          await prompted
           const sse = [
             { id: '1', type: 'message.part.delta', properties: { sessionID: 'oc_srv_forked', field: 'text', delta: 'srv-ok' } },
             { id: '2', type: 'session.idle', properties: { sessionID: 'oc_srv_forked' } }

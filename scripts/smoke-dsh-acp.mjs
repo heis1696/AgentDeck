@@ -97,6 +97,7 @@ let launchHandle = null
 const recorder = {
   onEvent: (e) => events.push(e),
   onHeartbeat: () => { heartbeats.n++ },
+  onTurnActivity: () => { heartbeats.n++ }, // session/update 走活动通道，同样续命
   onTurnEnd: (r) => turnEnds.push(r),
   onPermission: async (req) => { permissions.push(req); return { decision: 'allow', optionId: 'allow-once' } },
   onLaunch: (h) => { launchHandle = h },

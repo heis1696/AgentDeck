@@ -53,7 +53,7 @@ function check(cond, msg) {
   }
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-async function waitForStatus(store, taskId, statuses, timeoutMs = 15_000) {
+async function waitForStatus(store, taskId, statuses, timeoutMs = 90_000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
     const t = store.get(taskId)
@@ -539,7 +539,7 @@ try {
 
     const rootTask = store.create({ title: '测试改代码借调', prompt: '借内核工程师改代码', workdir: repo, backend: 'agy', agentId: 'ag_lead' })
     runner.enqueue(rootTask)
-    const done = await waitForStatus(store, rootTask.id, ['done', 'failed', 'cancelled'], 20_000)
+    const done = await waitForStatus(store, rootTask.id, ['done', 'failed', 'cancelled'])
     check(done.status === 'done', 'edit 借调全流程收尾 done')
     check(Boolean(editChildWorktree?.path) && editChildWorktree.path !== repo, 'edit 借调子单在独立隔离 worktree 中执行')
     check(reviewedPass && fs.existsSync(path.join(repo, 'borrowed.txt')), 'edit 借调纳入 DelegationSession 审核 pass 并自动合入主分支')
@@ -832,7 +832,7 @@ try {
     // 跑 Issue 1 阶段 1
     const stage1 = store.create({ title: 'Issue1-阶段1', prompt: '阶段1', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_temp_1' })
     runner.enqueue(stage1)
-    const done1 = await waitForStatus(store, stage1.id, ['done', 'failed', 'cancelled'], 25_000)
+    const done1 = await waitForStatus(store, stage1.id, ['done', 'failed', 'cancelled'])
     check(done1.status === 'done', 'Issue1 阶段1（首次批准 + 免批派单 + 只读复核 + 升级审批）全流程 done')
     check(!agents.find((a) => a.id === 'ag_lead')?.subordinates?.includes('ag_kernel'), 'grant=once 不修改全局永久编制')
     check(obs.approvalBatches.length === 2, `全程仅触发 2 次审批（首次借调 1 批 + 架构师升级 edit 1 批，实际 ${obs.approvalBatches.length} 批）`)
@@ -871,7 +871,7 @@ try {
     // 跑同 Issue 阶段 2（continuesFrom stage1）
     const stage2 = store.create({ title: 'Issue1-阶段2', prompt: '阶段2', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_temp_1', continuesFrom: stage1.id })
     runner.enqueue(stage2)
-    const done2 = await waitForStatus(store, stage2.id, ['done', 'failed', 'cancelled'], 20_000)
+    const done2 = await waitForStatus(store, stage2.id, ['done', 'failed', 'cancelled'])
     check(done2.status === 'done' && fs.existsSync(path.join(repo, 'stage2.txt')), '同 Issue 阶段 2 免审批派发临时队员并成功合入 stage2.txt')
     check(obs.approvalBatches.length === 2, '阶段 2 全程零新增审批弹窗')
     check(obs.stage2SystemPrompt.includes('内核工程师') && obs.stage2SystemPrompt.includes('本 Issue 临时队员'), '阶段 2 原生 Host Framing 自动列出本 Issue 临时队员')
@@ -879,7 +879,7 @@ try {
     // 跑独立新 Issue 2（验证严格隔离）
     const otherIssue = store.create({ title: 'Issue2-独立任务', prompt: '新任务', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_other_2' })
     runner.enqueue(otherIssue)
-    const doneOther = await waitForStatus(store, otherIssue.id, ['done', 'failed', 'cancelled'], 15_000)
+    const doneOther = await waitForStatus(store, otherIssue.id, ['done', 'failed', 'cancelled'])
     check(doneOther.status === 'done' && Boolean(obs.otherIssueDispatchError), '新 Issue 直接派单给旧 Issue 临时队员被拒绝（严格按 Issue 隔离）')
 
     // 删单生命周期：删 stage1 时因 stage2 仍存活不清空 Issue1 临时队员；删完所有 Issue1 任务后清理

@@ -307,9 +307,11 @@ console.log('\n== 5. sendFollowUpNow：按 itemId 立即发送（中断 + detach
   const res = await runner.sendFollowUpNow(task.id, { itemId: a.item.id })
   assert(res.ok === true && res.interrupted === true, 'itemId 立即发送：中断当前回合')
   assert(b.log.detaches === 1 && b.log.closes === 0, 'detach() 优先于 close()（服务端可恢复会话不被销毁）')
-  assert(b.log.starts.at(-1)?.resumeSessionId === b.log.sessionIds[0], '续聊经首回合 sessionId resume 重建（会话上下文保留）')
   let queue = store.get(task.id)?.pendingFollowUps ?? []
   assert(queue.length === 1 && queue[0].content === '留在队列的乙', '队列其余条目保持不动')
+  // sendFollowUpNow 受理即返回，重建会话在其后异步启动；队列须在此之前取，否则可能已被自动派发
+  await waitFor('int resume start', () => b.log.starts.length === 2)
+  assert(b.log.starts.at(-1)?.resumeSessionId === b.log.sessionIds[0], '续聊经首回合 sessionId resume 重建（会话上下文保留）')
   const statusTextsJoined = statusTexts(store, task.id).join('|')
   assert(statusTextsJoined.includes('⚡ 已中断当前回合，立即发送新追问'), '时间线写 ⚡ 自定义打断文案')
   const texts = userTexts(store, task.id)
@@ -527,6 +529,7 @@ console.log('\n== 8. A1 续聊重评锚点：立即发送 / 队列自动发送 /
   // 路径 1：立即发送（sendFollowUpNow 中断当前回合经 resume 重建发送）
   const sendNowRes = await runner.sendFollowUpNow(task.id, { itemId: q2.item.id })
   assert(sendNowRes.ok === true && sendNowRes.interrupted === true, 'A1-5 立即发送中断当前回合成功')
+  await waitFor('a1 resume start', () => b.log.starts.length === 2)
   const resumeStart = b.log.starts.at(-1)
   assert(
     resumeStart?.prompt?.includes('立即中断发送消息')

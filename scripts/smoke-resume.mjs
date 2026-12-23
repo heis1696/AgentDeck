@@ -1,7 +1,9 @@
-// resume 测试：会话 A 问一个问题 → 关闭连接 → 新连接 resume → 追问
+// 真机测试（需要本机 ZCode 与账号，不在 smoke:all 内）。resume 测试：会话 A 问一个问题 → 关闭连接 → 新连接 resume → 追问
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
+import fs from 'node:fs'
+import os from 'node:os'
 
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'resume-adapter.cjs')
@@ -10,6 +12,7 @@ await build({
   outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron']
 })
 const { createZcodeBackend } = await import(pathToFileURL(outfile).href)
+const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-resume-'))
 const backend = createZcodeBackend(() => ({ nodePath: '', zcodePath: '' }))
 
 function runTurn(prompt, resumeSessionId) {
@@ -20,7 +23,7 @@ function runTurn(prompt, resumeSessionId) {
     const timer = setTimeout(() => done({ error: 'timeout 90s' }), 90000)
     backend.start({
       prompt,
-      workdir: path.join(root, 'tmp-tool-test'),
+      workdir,
       mode: 'yolo',
       resumeSessionId,
       events: {

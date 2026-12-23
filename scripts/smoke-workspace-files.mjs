@@ -107,7 +107,7 @@ try {
       fs.symlinkSync(outside, path.join(ws, 'leak.txt'))
       assert.equal(readWorkspaceFile(ws, 'leak.txt').code, 'escapes-root', '符号链接逃逸被 realpath 拦截')
     } catch (cause) {
-      if (process.platform === 'win32' && String(cause).includes('privilege')) console.log('  ⚠ Windows 无符号链接权限，跳过逃逸用例')
+      if (process.platform === 'win32' && (cause?.code === 'EPERM' || String(cause).includes('privilege'))) console.log('  ⚠ Windows 无符号链接权限，跳过逃逸用例')
       else throw cause
     }
   }

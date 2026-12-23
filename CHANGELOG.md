@@ -2,6 +2,13 @@
 
 本项目所有显著变更记录于此文件。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- **smoke 并行运行与按改动选测**（`scripts/run-smokes.mjs`、`scripts/lib/smoke-graph.mjs`、`package.json`、`AGENTS.md`，仅开发流程，不影响客户端）：`smoke:stage6` 与 `smoke:all` 改为并行执行（stage6 本机约 215 秒降到约 90 秒），成员清单保留在 `smoke:stage6:serial` / `smoke:all:serial`；建 git 仓库的 smoke 限 2 个并发，对时间敏感的单独跑，并发失败自动单独重跑并标记「不稳定」。新增 `smoke:changed`，按未提交改动与 import 依赖只跑最相关的 smoke。验证门改为开发中、合入前、发版前三档。
+- **修复长期失效的 smoke**：`smoke-dsh-acp`、`smoke-pending-followup`、`smoke-fork-and-pin`、`smoke-workspace-files` 的夹具与断言跟上现有实现；`smoke-borrow`、`smoke-worktree-ownership`、`smoke-delegate` 放宽防卡死等待上限；`smoke-delegate` 场景 F 起拆到 `smoke-delegate-scenarios`；`smoke:resume` 需要真实 ZCode 账号，移出 `smoke:all`。
+
 ## [0.51.0] - 2026-12-23
 
 ### 新增

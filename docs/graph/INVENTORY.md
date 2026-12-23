@@ -496,6 +496,8 @@ package.json：61 条直连脚本 + 4 条聚合（`smoke:stage6`、`smoke:stage7
 
 ## 附录 A：smoke 脚本 → src 直连清单（esbuild entryPoints）
 
+> 2026-12-23 增补：`smoke:stage6`、`smoke:all` 改由 `scripts/run-smokes.mjs` 并行执行（成员清单在对应的 `:serial` 脚本）；`smoke-delegate` 场景 F–U 拆到 `smoke-delegate-scenarios`（直连 `runner` / `store` / `delegate` / `git`），共用帮手在 `scripts/fixtures/delegate-smoke.mjs`；`smoke:resume` 为真机测试，已移出全量；`smoke:changed` 用 `scripts/lib/smoke-graph.mjs` 实时推导 smoke → src 触达关系来选测，不读本附录。
+
 > 2026-10-02 会议反馈修订：`smoke-meeting-public`、`smoke-meeting-history` 直连 `main/meeting-context.ts` 的 `assembleMeetingContext`、`publicTurns`、`publicVersion`、`chairTurnIds`，这些导出继续受公共 API 保护；按用户明确要求撤销宿主字符限额/自动摘录，相关限制常量与错误类型退出契约，回归改为验证全部正文完整投递、旧投递审计兼容、千条历史单次序列化。不是按“src 内部零引用”删除测试导出。
 
 > 2026-10-01 增补：`smoke-hot-transaction` 直连消费 `runner.ts` 的 `TaskRunner`（`isIdle` / `sessionCount` / 任务与停机入口）和 `store.ts` 的 `TaskStore`，覆盖已完成缓存会话、追问回合与更新门禁，以及完成任务后的真实 Electron 停机重启；这些导出同样受本附录公共 API 保护规则约束。

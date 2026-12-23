@@ -142,7 +142,7 @@ try {
     const integration = f.execute()
     let timer
     try {
-      await Promise.race([paused, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Git gate did not open')), 10000) })])
+      await Promise.race([paused, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Git gate did not open')), 60000) })])
       const parent = f.peer.get(f.parent.id)
       const child = f.peer.get(f.child.id)
       assert.ok(parent.gitOperation?.token)
@@ -362,7 +362,7 @@ try {
   registerTaskIpc({ store: cancelled.peer, runner: { pushTask() {}, async releaseWorktreeSessions() { return true } }, issueStore: { sync() {}, syncEventually() {} }, getWindow: () => null })
   const cancelledDelete = await globalThis.__worktreeHandlers.get('tasks:delete')(null, cancelled.child.id)
   assert.ok(cancelledDelete.ok, 'explicit deletion of the cancelled child succeeds')
-  const cancelledDeadline = Date.now() + 8000
+  const cancelledDeadline = Date.now() + 30000
   while (Date.now() < cancelledDeadline && (fs.existsSync(cancelledMeta.path) || await git.branchExists(cancelled.repo, cancelledMeta.branch))) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
@@ -741,7 +741,7 @@ try {
     globalThis.__removeWorktreeCalls = 0
     const e2eDelete = await globalThis.__worktreeHandlers.get('tasks:delete')(null, e2eTree.parent.id)
     assert.ok(e2eDelete.ok, '端到端：双别名删单成功')
-    const deadline = Date.now() + 8000
+    const deadline = Date.now() + 30000
     while (Date.now() < deadline && (fs.existsSync(e2eWtPath) || await git.branchExists(e2eTree.repo, e2eBranch))) {
       await new Promise((resolve) => setTimeout(resolve, 50))
     }
@@ -810,7 +810,7 @@ try {
   const deleteResult = await globalThis.__worktreeHandlers.get('tasks:delete')(null, chain2.parent.id)
   assert.ok(deleteResult.ok, 'explicit task deletion succeeds')
   // removeWorktree 是删除处理器里的 fire-and-forget：轮询到目录与分支都消失
-  const explicitDeadline = Date.now() + 8000
+  const explicitDeadline = Date.now() + 30000
   while (Date.now() < explicitDeadline && (fs.existsSync(chain2WtPath) || await git.branchExists(chain2.repo, 'agentdeck/task-' + chain2.parent.id))) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
