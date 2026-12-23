@@ -1,5 +1,6 @@
 import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
+import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from './agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
 import type { Meeting, MeetingCreateInput, MeetingRulingInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
@@ -788,6 +789,12 @@ export interface AgentDeckApi {
     importMd: () => Promise<ImportResult>
     /** 导出 agent 为 .md（Claude subagent 格式，另存对话框） */
     exportMd: (agentId: string) => Promise<ExportResult>
+    /** 一键导出全部 Agent 与分组为配置包（不含 API Key；Optional：兼容热更期旧 preload） */
+    exportAll?: () => Promise<AgentBundleExportResult>
+    /** 选择配置包并预览影响，不写盘 */
+    importAllPreview?: () => Promise<AgentBundlePreviewResult>
+    /** 确认导入：先自动备份当前配置，再按 ID 合并 */
+    importAllApply?: (token: string) => Promise<AgentBundleApplyResult>
     /** 订阅主进程队员名册变更（如领队后台派生/调优后实时刷新 UI） */
     onUpdated?: (cb: (agents: AgentInfo[]) => void) => () => void
     /** 查询队员审核战绩汇总与明细 */

@@ -158,6 +158,7 @@
 
 | 文件 | 一句话职责 | 关键导出 |
 | --- | --- | --- |
+| `src/main/agent-bundle.ts` | Agent 与分组全量配置包的序列化、解析与合并（纯函数；不含 API Key） | `serializeAgentBundle`、`parseAgentBundle`、`mergeAgentBundle` |
 | `src/main/agent-exchange.ts` | 队员定义 ↔ Claude Code subagent Markdown 互换（纯函数；导入内容剥离派发协议标记） | `serializeAgentMarkdown`、`parseAgentMarkdown` |
 | `src/main/skills.ts` | 共享目录技能库：SKILL.md 解析/CRUD/导入（纯 Node，路径参数注入便于 smoke） | `listSkills`、`readSkill`、`saveSkill`、`importSkill`、`parseFrontmatter`、`isValidSkillName` |
 | `src/main/skill-targets.ts` | 技能安装目标注册表（三大 CLI 用户目录 + 中立共享位）与同步状态 | `resolveSkillTargets`、`installSkill`、`uninstallSkill`、`skillSyncState` |

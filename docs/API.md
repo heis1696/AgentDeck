@@ -918,6 +918,7 @@ interface PendingConsultBatch {
 - `resolveConsultMode({ consultMode?, consultEnabled? })`：统一解析有效咨询模式——显式合法 `consultMode` 优先；否则 `consultEnabled === false → 'off'`、`true → 'confirm'`；均缺省返回 `'confirm'`。
 - `settings:set` 校验：`consultMode ∈ {'off','confirm','auto'}`、`consultConfirmSeconds ∈ [2, 30]`、`maxConsultsPerTask ∈ [0, 10]`（0 = 禁用），并继续接受弃用字段 `consultEnabled: boolean`。
 - `agents:save` 校验：`agent[i]` 白名单包含 `consultants?: string[]` 与 `sharedWorkspace?: boolean`；落盘前规范化剔除自引用、系统 Agent 与已删除 ID，系统 Agent 自身不保留 `consultants`。
+- `agents:export-all` / `agents:import-all-preview` / `agents:import-all-apply(token)`：全量配置包（`src/shared/agent-bundle.ts`，JSON，`kind: 'agentdeck-agents'`）。导出 Agent 与分组全字段，API 预设只带被引用项的名称，不含 Key 与 baseURL。导入先预览再凭一次性 `token` 确认，落盘前把当前配置备份到 `userData/agent-backups/`；同 ID 覆盖、新 ID 追加、本机独有的保留。预设先按 ID、再按唯一同名关联，找不到则清空并在预览里列出。
 
 ### 11.3 MCP 工具契约（`agentdeck_consult_captain` / `agentdeck_context`）
 

@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **Agent 配置一键导出与批量导入**（`src/main/agent-bundle.ts`、`src/shared/agent-bundle.ts`、`src/main/ipc/catalog.ts`、`src/renderer/src/components/AgentsView.tsx`）：Agent 页新增「导出全部」与「批量导入」，把全部 Agent（含系统引擎、上下级关系、思考强度、锁定等全字段）和自定义分组存为一个 JSON 文件，不含 API Key 与接口地址。导入前展示新增、覆盖和需重选 API 预设的名单，确认后先自动备份当前配置再合并，本机独有的 Agent 保留。新增冒烟 `smoke:agent-bundle`（已接入 `smoke:all`）。
 - **团队会议 v2 流程引擎（阶段 A 后端）**（`src/shared/meeting.ts`、`src/shared/contracts.ts`、`src/main/meeting-protocol.ts`、`src/main/meeting-controller.ts`、`src/main/meeting-context.ts`、`src/main/meeting-store.ts`、`src/main/prompts/meeting.ts`、`src/main/ipc/meetings.ts`、`src/main/ipc/issues.ts`、`src/preload/index.ts`、`src/main/index.ts`）：
   - 将三角色串行质辩替换为有上限的四阶段流程：`opening`（全员并行、统一快照输入）→ `triage`（主持人归纳与宿主阻塞编号补登、非空 covers 校验与 `blocking` 去向追踪）→ `rebuttal`（仅分歧涉及方并行回应，宿主唯一权威计算分歧状态）→ `verdict`（主持人定稿，不可改写分歧状态且确定性保留主席裁定）。3 人无分歧恰好 4 次发言结案，有分歧不超过 `2N + 2`。
   - 成员准入支持 2–5 名非系统、非 `dsh` Agent（不再要求队长头衔），支持完整多行议题 `brief`、成员关注点 `focus`（≤ 500 字）及 `maxSpeeches`/`maxTokens`/`maxDurationMs` 三类预算上限（`activeMs` 暂停不计、继续不清零；触顶续跑按 `N+2`/目标动作额度、`+20m`、`+tokenBudgetStep` 自动追加；定稿已完成且无新插话拒收无效续跑）。

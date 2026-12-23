@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Users, Upload } from 'lucide-react'
+import { Download, Users, Upload } from 'lucide-react'
 import {
   agentGroupsSupported,
   bridge,
@@ -161,6 +161,9 @@ export function AgentsView() {
   const [draftFromImport, setDraftFromImport] = useState(false)
   const [evaluating, setEvaluating] = useState(false)
   const [evaluation, setEvaluation] = useState<EvaluateOutcome | null>(null)
+
+  // 全量配置包导出 / 导入进行中（防重入）
+  const [bundleBusy, setBundleBusy] = useState(false)
 
   // 团队自进化：审核战绩汇总
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, WorkerReviewSummary>>({})
@@ -939,6 +942,68 @@ export function AgentsView() {
     ui.toast.success(`已导出：${result.path}`)
   }
 
+  const exportAll = async () => {
+    const fn = bridge.agents.exportAll
+    if (!fn || bundleBusy) return
+    setBundleBusy(true)
+    try {
+      const result = await fn()
+      if (!result.ok) {
+        if (!result.cancelled) ui.toast.error('导出失败：' + result.error)
+        return
+      }
+      ui.toast.success(`已导出 ${result.agentCount} 个 Agent、${result.groupCount} 个分组（不含 API Key）：${result.path}`)
+    } catch (err) {
+      ui.toast.error('导出失败：' + (err instanceof Error ? err.message : String(err)))
+    } finally {
+      setBundleBusy(false)
+    }
+  }
+
+  const importAll = async () => {
+    const { importAllPreview, importAllApply } = bridge.agents
+    if (!importAllPreview || !importAllApply || !canWriteAgents || bundleBusy) return
+    setBundleBusy(true)
+    try {
+      const picked = await importAllPreview()
+      if (!picked.ok) {
+        if (!picked.cancelled) ui.toast.error('导入失败：' + picked.error)
+        return
+      }
+      const p = picked.preview
+      const skippedNote = p.skipped ? `，${p.skipped} 项无法识别已跳过` : ''
+      if (!p.added.length && !p.updated.length && !p.groupsAdded && !p.groupsUpdated) {
+        ui.toast.info(`配置包与当前配置一致，无需导入${skippedNote}`)
+        return
+      }
+      const items = [
+        ...(p.added.length ? [{ label: `新增 ${p.added.length} 个`, description: p.added.join('、') }] : []),
+        ...(p.updated.length ? [{ label: `覆盖 ${p.updated.length} 个`, description: p.updated.join('、') }] : []),
+        ...(p.groupsAdded || p.groupsUpdated ? [{ label: '分组', description: `新增 ${p.groupsAdded} 个，更新 ${p.groupsUpdated} 个` }] : []),
+        ...(p.presetMissing.length ? [{ label: '需重选 API 预设', description: p.presetMissing.join('、') }] : []),
+        ...(p.skipped ? [{ label: `跳过 ${p.skipped} 项`, description: '内容不完整或当前版本不支持' }] : [])
+      ]
+      const confirmed = await ui.confirm({
+        title: '导入 Agent 配置？',
+        body: `来自 ${p.fileName}。包内没有的 ${p.kept} 个本机 Agent 会保留。导入前会自动备份当前配置。`,
+        confirmText: '导入',
+        impactSections: [{ title: '导入后的变化', items }]
+      })
+      if (!confirmed) return
+      const result = await importAllApply(picked.token)
+      if (!result.ok) {
+        ui.toast.error('导入失败：' + result.error)
+        return
+      }
+      await Promise.all([loadAgents(), loadGroups()])
+      ui.toast.success(`已导入：新增 ${result.preview.added.length} 个，覆盖 ${result.preview.updated.length} 个。原配置备份在 ${result.backupPath}`)
+    } catch (err) {
+      ui.toast.error('导入失败：' + (err instanceof Error ? err.message : String(err)))
+    } finally {
+      setBundleBusy(false)
+    }
+  }
+
   const runEvaluate = async () => {
     if (!draftResult || evaluating) return
     setEvaluating(true)
@@ -1128,6 +1193,16 @@ export function AgentsView() {
 
   const headerActions = (
     <>
+      {bridge.agents.exportAll && (
+        <button className="btn" type="button" onClick={() => void exportAll()} disabled={bundleBusy || agentsLoadState !== 'ready'} title="导出全部 Agent 与分组为一个 JSON 文件，不含 API Key">
+          <Download size={14} /> 导出全部
+        </button>
+      )}
+      {bridge.agents.importAllPreview && (
+        <button className="btn" type="button" onClick={() => void importAll()} disabled={bundleBusy || !canWriteAgents} title="从导出的 JSON 文件批量导入 Agent 与分组">
+          <Upload size={14} /> 批量导入
+        </button>
+      )}
       <button className="btn" type="button" onClick={() => void importMd()} disabled={!canWriteAgents}>
         <Upload size={14} /> 导入 .md
       </button>

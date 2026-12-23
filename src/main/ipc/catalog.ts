@@ -1,13 +1,17 @@
 import { ipcMain, dialog, app } from 'electron'
 import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { listZcodeModels } from '../backends/zcode-config'
 import { listAgyModels } from '../backends/agy'
 import { listPiModels } from '../backends/pi'
 import { listWorkbuddyModels } from '../backends/workbuddy'
-import { newAgentId, saveAgents } from '../agents'
+import { newAgentId, saveAgents, type Agent } from '../agents'
 import { newAgentGroupId, saveAgentGroups } from '../agent-groups'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
+import { mergeAgentBundle, parseAgentBundle, serializeAgentBundle, type AgentBundle } from '../agent-bundle'
+import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from '../../shared/agent-bundle'
 import type { AgentDraft } from '../../shared/forge'
 import { deriveWorkspaceKeySync } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
@@ -48,7 +52,32 @@ function parsePlaybookRunInput(value: unknown): PlaybookRunInput | undefined {
   return result
 }
 
+/** 配置包大小上限：正常几百 KB，超出基本是选错文件 */
+const MAX_BUNDLE_BYTES = 10 * 1024 * 1024
+
+function fileStamp(date = new Date()): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
 export function registerCatalogIpc(ctx: IpcContext) {
+  /** 用户侧覆盖既有 Agent 前留一份修订快照，供历史回滚 */
+  const recordUserRevisions = (nextAgents: readonly Agent[], reason: string) => {
+    if (!ctx.agentRevisionStore) return
+    const prevById = new Map(ctx.agents.map((a) => [a.id, a]))
+    for (const nextAgent of nextAgents) {
+      const prev = prevById.get(nextAgent.id)
+      if (!prev) continue
+      const changed = prev.name !== nextAgent.name
+        || (prev.role ?? '') !== (nextAgent.role ?? '')
+        || (prev.systemPrompt ?? '') !== (nextAgent.systemPrompt ?? '')
+        || (prev.note ?? '') !== (nextAgent.note ?? '')
+        || (prev.thinking ?? '') !== (nextAgent.thinking ?? '')
+        || Boolean(prev.sharedWorkspace) !== Boolean(nextAgent.sharedWorkspace)
+      if (changed) ctx.agentRevisionStore.record(prev, { kind: 'user', label: '用户' }, reason)
+    }
+  }
+
   ipcMain.handle('automations:list', () => ctx.automationStore.list())
   ipcMain.handle('automations:create', (_e, input: unknown) => ctx.automationStore.create(parseAutomationCreate(input)))
   ipcMain.handle('automations:update', (_e, id: unknown, patch: unknown) => ctx.automationStore.update(parseId(id, 'automationId'), parseAutomationUpdate(patch)))
@@ -101,22 +130,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
         return next
       })
     }
-    if (ctx.agentRevisionStore) {
-      const prevById = new Map(ctx.agents.map((a) => [a.id, a]))
-      for (const nextAgent of parsed) {
-        const prev = prevById.get(nextAgent.id)
-        if (!prev) continue
-        const changed = prev.name !== nextAgent.name
-          || (prev.role ?? '') !== (nextAgent.role ?? '')
-          || (prev.systemPrompt ?? '') !== (nextAgent.systemPrompt ?? '')
-          || (prev.note ?? '') !== (nextAgent.note ?? '')
-          || (prev.thinking ?? '') !== (nextAgent.thinking ?? '')
-          || Boolean(prev.sharedWorkspace) !== Boolean(nextAgent.sharedWorkspace)
-        if (changed) {
-          ctx.agentRevisionStore.record(prev, { kind: 'user', label: '用户' }, '用户手动编辑保存')
-        }
-      }
-    }
+    recordUserRevisions(parsed, '用户手动编辑保存')
     ctx.agents = saveAgents(parsed)
     ctx.broadcastAgents?.(ctx.agents)
     return ctx.agents
@@ -263,6 +277,69 @@ export function registerCatalogIpc(ctx: IpcContext) {
       return { ok: true, path: picked.filePath }
     } catch (err) {
       return { ok: false, error: `写入失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+  })
+
+  // 全量配置包：一键导出（Agent + 分组，不含任何 API Key）/ 选文件预览 / 确认后合并
+  const bundleText = () => serializeAgentBundle(ctx.agents, ctx.agentGroups ?? [], ctx.presets, app.getVersion())
+  let pendingImport: { token: string; fileName: string; bundle: AgentBundle } | null = null
+  const mergePending = (bundle: AgentBundle) => mergeAgentBundle(
+    bundle,
+    { agents: ctx.agents, groups: ctx.agentGroups ?? [], presets: ctx.presets },
+    (backend) => ctx.backends.has(backend)
+  )
+  ipcMain.handle('agents:export-all', async (): Promise<AgentBundleExportResult> => {
+    const picked = await dialog.showSaveDialog({
+      defaultPath: `agentdeck-agents-${fileStamp()}.json`,
+      filters: [{ name: 'AgentDeck Agent 配置包', extensions: ['json'] }]
+    })
+    if (picked.canceled || !picked.filePath) return { ok: false, error: '已取消导出', cancelled: true }
+    try {
+      fs.writeFileSync(picked.filePath, bundleText(), 'utf8')
+      return { ok: true, path: picked.filePath, agentCount: ctx.agents.length, groupCount: ctx.agentGroups?.length ?? 0 }
+    } catch (err) {
+      return { ok: false, error: `写入失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+  })
+  ipcMain.handle('agents:import-all-preview', async (): Promise<AgentBundlePreviewResult> => {
+    pendingImport = null
+    const picked = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'AgentDeck Agent 配置包', extensions: ['json'] }] })
+    const file = picked.filePaths?.[0]
+    if (!file) return { ok: false, error: '已取消导入', cancelled: true }
+    try {
+      if (fs.statSync(file).size > MAX_BUNDLE_BYTES) return { ok: false, error: '文件过大，不是 Agent 配置包' }
+      const parsed = parseAgentBundle(fs.readFileSync(file, 'utf8'))
+      if (!parsed.ok) return parsed
+      const merged = mergePending(parsed.bundle)
+      if (!merged.ok) return merged
+      const fileName = path.basename(file)
+      pendingImport = { token: randomUUID(), fileName, bundle: parsed.bundle }
+      return { ok: true, token: pendingImport.token, preview: { fileName, ...merged.merge.preview } }
+    } catch (err) {
+      return { ok: false, error: `读取失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+  })
+  ipcMain.handle('agents:import-all-apply', (_e, token: unknown): AgentBundleApplyResult => {
+    const pending = pendingImport
+    if (!pending || pending.token !== token) return { ok: false, error: '导入已失效，请重新选择文件' }
+    // 按确认时刻的最新名册重算，避免覆盖预览期间的改动
+    const merged = mergePending(pending.bundle)
+    if (!merged.ok) return merged
+    try {
+      const backupDir = path.join(app.getPath('userData'), 'agent-backups')
+      const backupPath = path.join(backupDir, `before-import-${fileStamp()}.json`)
+      fs.mkdirSync(backupDir, { recursive: true })
+      fs.writeFileSync(backupPath, bundleText(), 'utf8')
+      recordUserRevisions(merged.merge.agents, '导入 Agent 配置包覆盖')
+      // 先落分组再落 Agent：中途失败时不会留下指向不存在分组的归属
+      ctx.agentGroups = saveAgentGroups(merged.merge.groups)
+      ctx.broadcastAgentGroups?.(ctx.agentGroups)
+      ctx.agents = saveAgents(merged.merge.agents)
+      ctx.broadcastAgents?.(ctx.agents)
+      pendingImport = null
+      return { ok: true, preview: { fileName: pending.fileName, ...merged.merge.preview }, backupPath }
+    } catch (err) {
+      return { ok: false, error: `导入失败：${err instanceof Error ? err.message : String(err)}` }
     }
   })
 

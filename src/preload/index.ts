@@ -2,6 +2,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
+import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from '../shared/agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
 import type { TriageAssessInput, TriageAssessResult } from '../shared/triage'
 import type {
@@ -371,6 +372,9 @@ const api: AgentDeckApi = {
     evaluate: (draft: AgentDraft): Promise<EvaluateResult> => invoke('agents:evaluate', draft),
     importMd: (): Promise<ImportResult> => invoke('agents:import-md'),
     exportMd: (agentId: string): Promise<ExportResult> => invoke('agents:export-md', agentId),
+    exportAll: (): Promise<AgentBundleExportResult> => invoke('agents:export-all'),
+    importAllPreview: (): Promise<AgentBundlePreviewResult> => invoke('agents:import-all-preview'),
+    importAllApply: (token: string): Promise<AgentBundleApplyResult> => invoke('agents:import-all-apply', token),
     onUpdated: (cb: (agents: AgentInfo[]) => void): (() => void) => {
       const listener = (_e: unknown, list: AgentInfo[]) => cb(list)
       ipcRenderer.on('agents:updated', listener)
