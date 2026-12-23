@@ -2,7 +2,7 @@ import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunRe
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
-import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
+import type { Meeting, MeetingCreateInput, MeetingRulingInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
@@ -47,7 +47,7 @@ export type {
   RelayConclusionInput,
   RelayConclusionStatus
 } from './family'
-export type { MeetingCreateInput } from './meeting'
+export type { MeetingCreateInput, MeetingRulingInput } from './meeting'
 export type {
   EffectiveWorkspaceRule,
   RuleMatchContext,
@@ -670,6 +670,8 @@ export interface AgentDeckApi {
     pause: (id: string) => Promise<IpcResult>
     resume: (id: string) => Promise<IpcResult>
     interject: (id: string, note: string) => Promise<IpcResult>
+    rule: (id: string, disputeId: string, input: MeetingRulingInput) => Promise<IpcResult>
+    adopt: (id: string) => Promise<IpcResult>
     cancel: (id: string) => Promise<IpcResult>
     approveAction: (meetingId: string, itemIndex: number, verdict: 'approved' | 'rejected') => Promise<IpcResult>
     delete: (id: string) => Promise<IpcResult>

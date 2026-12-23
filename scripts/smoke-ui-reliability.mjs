@@ -76,6 +76,10 @@ const fill = (node, value) => act(async () => {
   Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, value)
   node.dispatchEvent(new window.Event('input', { bubbles: true }))
 })
+const choose = (node, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(node, value)
+  node.dispatchEvent(new window.Event('change', { bubbles: true }))
+})
 const blur = (node) => act(async () => { node.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })) })
 const retry = () => [...host.querySelectorAll('button')].find((node) => node.textContent.trim() === '重试')
 
@@ -212,11 +216,22 @@ try {
   assert.equal(completion.getAttribute('aria-invalid'), null)
   assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
   await click(host.querySelectorAll('.workspace-types button')[2])
-  assert(host.querySelector('#meeting-captains-error'))
-  assert([...host.querySelectorAll('.meeting-selects select')].every((select) => select.getAttribute('aria-invalid') === 'true'))
+  const meetingSelects = () => [...host.querySelectorAll('.meeting-picker .mt-seat select')]
+  assert.equal(meetingSelects().length, 2)
+  assert.equal(host.querySelector('.meeting-picker .mt-error[role="alert"]'), null)
+  assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
+  const firstSeatAgent = meetingSelects()[0].value
+  const secondSeatAgent = meetingSelects()[1].value
+  await choose(meetingSelects()[1], firstSeatAgent)
+  assert(host.querySelector('.meeting-picker .mt-error[role="alert"]')?.textContent.includes('不能重复'))
+  assert(meetingSelects().every((select) => select.getAttribute('aria-invalid') === 'true'))
   assert(host.querySelector('.workspace-actions .primary').disabled)
+  await choose(meetingSelects()[1], secondSeatAgent)
+  assert.equal(host.querySelector('.meeting-picker .mt-error[role="alert"]'), null)
+  assert(meetingSelects().every((select) => select.getAttribute('aria-invalid') === null))
+  assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
   await unmount()
-  console.log('PASS real Workspace: directory retry, completion requirements and captain validation')
+  console.log('PASS real Workspace: directory retry, completion requirements and meeting participant validation')
 
   // Workspace: unbinding workspace submits workdir: '' end-to-end.
   const origIssuesCreate = api.issues.create

@@ -10,6 +10,7 @@
 // - 所有工具均为短平快同步返回（派单只校验+异步入队，严禁在 MCP tool call 内阻塞等子任务）。
 import { normalizeUserQuestionRequest, type UserQuestionRequest } from '../shared/user-question'
 import http from 'node:http'
+import path from 'node:path'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   FAMILY_NOTE_MAX_CHARS,
@@ -95,6 +96,7 @@ import {
   drainRelayConclusionInbox,
   drainRoundFeedbackInbox,
   drainTurnActionInbox,
+  type ReportCopyHint,
   type RunFeedbackState
 } from './execution/feedback-store'
 
@@ -309,6 +311,8 @@ export interface McpRunBinding {
     | { ok: false; error: string }
   /** 实时核验子单是否仍匹配报告发出时的版本快照（防止发中换代后读旧全文或跨代审核） */
   matchesChildVersion?(childId: string, expected: TaskExpectation): boolean
+  /** 未命中内存报告时查询所属任务磁盘副本路径线索（只查当前 taskId，绝不跨任务泄露） */
+  resolveReportCopyHint?(req: { reportId?: string; seq?: number }): ReportCopyHint | null
   /** 记录领队本轮评估 */
   recordRound(note: RoundNote): void
   /** 可选旁路端口：上报 MCP 层受理前拒绝等调度事实（写入失败不得阻断工具返回） */
@@ -1506,18 +1510,45 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           }
         }
       }
+      const resolveMissingCopyHint = (req: { reportId?: string; seq?: number }): ReportCopyHint => {
+        const archiveHint = req.reportId ? runState.registry.getCopyHint(req.reportId) : null
+        const bindingHint = archiveHint?.copyPath ? null : (entry.binding.resolveReportCopyHint?.(req) ?? null)
+        const copyPath = archiveHint?.copyPath?.trim() || bindingHint?.copyPath?.trim() || undefined
+        const rawCopyPaths = !copyPath
+          ? (bindingHint?.copyPaths?.length ? bindingHint.copyPaths : archiveHint?.copyPaths)
+          : undefined
+        const copyPaths = rawCopyPaths?.map((p) => p.trim()).filter(Boolean)
+        let copyDir = bindingHint?.copyDir?.trim() || archiveHint?.copyDir?.trim() || undefined
+        if (!copyPath && !copyPaths?.length && !copyDir && !snap.readOnlyWorkspace && snap.workdir?.trim()) {
+          copyDir = path.join(snap.workdir, '.agentdeck-reports')
+        }
+        return {
+          ...(copyPath ? { copyPath } : {}),
+          ...(copyPaths?.length ? { copyPaths } : {}),
+          ...(copyDir ? { copyDir } : {})
+        }
+      }
+      const formatMissingCopyError = (baseError: string, hint: ReportCopyHint): string => {
+        if (hint.copyPath) return `${baseError}可改读磁盘副本：${hint.copyPath}。`
+        if (hint.copyPaths?.length) return `${baseError}可改读本任务已落盘副本：${hint.copyPaths.join('、')}。`
+        if (hint.copyDir) return `${baseError}可检查报告副本目录：${hint.copyDir}。`
+        return baseError
+      }
       if (hasSeq) {
         const seq = typeof args.seq === 'number' && Number.isInteger(args.seq) && args.seq >= 1 ? args.seq : Number.NaN
         const target = Number.isInteger(seq) ? runState.registry.getBySeq(seq) : undefined
         if (!target) {
           const available = runState.registry.listActiveDelegateReports().map((r) => ({ seq: r.seq, worker: r.worker, status: r.status }))
+          const copyHint = resolveMissingCopyHint(Number.isInteger(seq) ? { seq } : {})
+          const baseError = `未找到单号 #${Number.isFinite(seq) ? seq : String(args.seq ?? '')} 的报告。`
           return {
             isError: true,
             payload: {
               ok: false,
-              error: `未找到单号 #${Number.isFinite(seq) ? seq : String(args.seq ?? '')} 的报告。`,
+              error: formatMissingCopyError(baseError, copyHint),
               availableReports: available,
-              readableReports: runState.registry.listReadableSummary(40)
+              readableReports: runState.registry.listReadableSummary(40),
+              ...copyHint
             }
           }
         }
@@ -1550,12 +1581,15 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       const reportId = typeof args.reportId === 'string' ? args.reportId.trim() : ''
       const target = reportId ? runState.registry.getByReportId(reportId) : undefined
       if (!target) {
+        const copyHint = resolveMissingCopyHint(reportId ? { reportId } : {})
+        const baseError = `未找到报告编号 "${reportId || String(args.reportId ?? '')}" 的报告。`
         return {
           isError: true,
           payload: {
             ok: false,
-            error: `未找到报告编号 "${reportId || String(args.reportId ?? '')}" 的报告。`,
-            readableReports: runState.registry.listReadableSummary(40)
+            error: formatMissingCopyError(baseError, copyHint),
+            readableReports: runState.registry.listReadableSummary(40),
+            ...copyHint
           }
         }
       }

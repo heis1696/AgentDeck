@@ -1,5 +1,6 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
+import { isSessionInvalidError } from './session-errors'
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import {
   adoptDispatchRecord,
@@ -88,8 +89,11 @@ import {
   createRunFeedbackState,
   formatReportTurnSuffix,
   persistFeedbackReportCopy,
+  sanitizeReportTaskId,
+  TaskFeedbackArchive,
   type FeedbackReport,
   type PersistedReportCopyInfo,
+  type ReportCopyHint,
   type RunFeedbackState
 } from './execution/feedback-store'
 import {
@@ -232,6 +236,7 @@ export interface RunnerPorts {
 const SUMMARY_TURN_BUDGET_MS = 120_000
 /** 后端连接已死的特征：命中后丢弃内存会话、降级 resume 重建（不再需要重启应用） */
 const SESSION_DEAD_RE = /连接已关闭|进程退出|EPIPE|ENOTCONN|ECONNRESET|ECONNREFUSED|disconnected/i
+// 远端会话失效判定共用 session-errors.isSessionInvalidError（404 需明确会话语境；503/429/模型 404/超时等临时错误绝不判失效）
 
 /** 兜底等待：立即发送中断后等旧回合收尾的 2s 上限（不无限等，防旧回合挂死拖住新追问） */
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -383,6 +388,8 @@ export class TaskRunner {
   private readonly mcpServer = new McpDelegationServer()
   /** Run 级回灌状态所有权（按 RunClaim 持有，与 McpDelegationServer 解耦；startIsolatedTurn 同 Run 复用，新 Run 新建，compare-and-delete 防误删） */
   private readonly runFeedbackStates = new Map<string, RunFeedbackState>()
+  /** Task 级只读回灌报告档案（跨 Run 保留非派单全文索引；随 forget / shutdown 清理） */
+  private readonly taskFeedbackArchives = new Map<string, TaskFeedbackArchive>()
   /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（由主进程注入 userData/reports） */
   private fallbackReportsDir: string | null = null
   /** 单次运行期自动合入到当前分支的状态追踪器（跨 MCP submit_review 即时合入与委派收尾共享） */
@@ -639,7 +646,11 @@ export class TaskRunner {
       lastClaimOf: (session) => this.kernel.routerOf(session)?.lastClaim,
       dropSessionIfCurrent: (taskId, session) => this.kernel.dropSessionIfCurrent(taskId, session),
       retireSession: (session) => this.kernel.retireSession(session),
-      sweepTaskExecutionState: (taskId, o) => this.kernel.sweepTaskExecutionState(taskId, o),
+      sweepTaskExecutionState: (taskId, o) => {
+        const prevRunId = o.claim ? (this.kernel.claimOf(taskId)?.runId ?? this.store.get(taskId)?.runId) : undefined
+        this.kernel.sweepTaskExecutionState(taskId, o)
+        if (prevRunId) this.notifyClaimInvalidated(prevRunId)
+      },
       trackSessionRelease: (session, workdir, release) => this.kernel.trackSessionRelease(session, workdir, release),
       hasSessionReleaseClaimedBy: (taskId, runId, owner) => this.kernel.hasSessionReleaseClaimedBy(taskId, runId, owner),
       sessionReleasesForTask: (taskId) => this.kernel.sessionReleasesForTask(taskId),
@@ -2797,6 +2808,22 @@ export class TaskRunner {
     await this.kernel.closeSession(taskId, expected, preserveProviderSession)
   }
 
+  /** 会议进入 waiting_user 时的保活释放：优先 detach 断开本地连接并经 parkRetiredSession 保留远端会话，
+   *  停止/散会/删除/结案走 terminateTask 时再彻底关闭；不支持 detach 的后端关闭本地句柄并写退出证明，保留 sessionId 供续聊。 */
+  async detachTaskSession(taskId: string): Promise<{ ok: boolean; error?: string }> {
+    const task = this.store.get(taskId)
+    if (!task) return { ok: true }
+    if (task.status === 'running' || task.status === 'queued' || this.kernel.hasRetryTimer(taskId)) {
+      return { ok: false, error: '任务仍在运行，不能保留会话释放' }
+    }
+    this.injectedFamilyNoteVersion.delete(taskId)
+    const res = await this.kernel.detachTaskSession(taskId, this.opts().terminationTimeoutMs)
+    if (res.ok && res.hadSession && !res.preservedProviderSession && task.meetingId && task.runId) {
+      this.store.updateIf(taskId, { runId: task.runId, executionOwner: task.executionOwner }, { terminatedRunId: task.runId })
+    }
+    return res.ok ? { ok: true } : { ok: false, error: res.error }
+  }
+
   async releaseWorktreeSessions(workdir: string): Promise<boolean> {
     return this.kernel.releaseWorktreeSessions(workdir)
   }
@@ -2843,6 +2870,7 @@ export class TaskRunner {
     }
     this.sessionCollabProtocols.delete(taskId)
     this.childSpawner.clearAcceptSnapshotsForTask(taskId)
+    this.taskFeedbackArchives.delete(taskId)
     if (session) {
       await awaitCleanup(() => this.kernel.trackSessionRelease(session, workdir, async () => {
         await awaitCleanup(() => session.stop())
@@ -3040,16 +3068,159 @@ export class TaskRunner {
     }, input)
   }
 
+  private getOrCreateTaskFeedbackArchive(taskId: string): TaskFeedbackArchive {
+    let archive = this.taskFeedbackArchives.get(taskId)
+    if (!archive) {
+      archive = new TaskFeedbackArchive(taskId)
+      this.taskFeedbackArchives.set(taskId, archive)
+    }
+    return archive
+  }
+
   /** RunFeedbackState 生命周期 1：claimRun 后、registerRun 前创建当前 Run 的独立回灌状态 */
-  private openRunFeedbackState(claim: RunClaim): RunFeedbackState {
+  private openRunFeedbackState(claim: RunClaim, opts?: { resetArchive?: boolean }): RunFeedbackState {
     const prev = this.runFeedbackStates.get(claim.taskId)
     if (prev && prev.runId !== claim.runId) {
       prev.phase = 'closed'
     }
+    if (opts?.resetArchive) {
+      this.taskFeedbackArchives.delete(claim.taskId)
+    }
     const baseRoundsUsed = this.store.get(claim.taskId)?.roundsUsed ?? 0
-    const created = createRunFeedbackState(claim.taskId, claim.runId, baseRoundsUsed)
+    const archive = this.getOrCreateTaskFeedbackArchive(claim.taskId)
+    const created = createRunFeedbackState(claim.taskId, claim.runId, baseRoundsUsed, archive)
     this.runFeedbackStates.set(claim.taskId, created)
     return created
+  }
+
+  /** 未命中内存报告时解析归属于当前 taskId 的磁盘副本路径线索（严格按 taskId 隔离，绝不跨任务泄露） */
+  private resolveTaskReportCopyHint(taskId: string, req: { reportId?: string; seq?: number }): ReportCopyHint | null {
+    const reportId = typeof req.reportId === 'string' ? req.reportId.trim() : ''
+    if (reportId) {
+      const archiveHint = this.taskFeedbackArchives.get(taskId)?.getCopyHint(reportId)
+      if (archiveHint?.copyPath || archiveHint?.copyPaths?.length || archiveHint?.copyDir) {
+        return archiveHint
+      }
+    }
+    const task = this.store.get(taskId)
+    if (!task) return null
+    const backend = this.backends.get(task.backend)
+    const host = backend ? this.resolveHostContext(task, backend) : null
+    const leaderWorkdir = (task.workdir || '').trim()
+    const repoBaseDir = (task.worktree?.repoDir || task.workdir || '').trim()
+    const repoReportsDir = !host?.readOnlyWorkspace && repoBaseDir
+      ? path.join(repoBaseDir, '.agentdeck-reports')
+      : undefined
+    const candidateDirs: Array<{ dir: string; isRepo: boolean }> = []
+    if (repoReportsDir) candidateDirs.push({ dir: repoReportsDir, isRepo: true })
+    if (this.fallbackReportsDir) candidateDirs.push({ dir: this.fallbackReportsDir, isRepo: false })
+    if (candidateDirs.length === 0) return null
+
+    const findExactCopy = (childTaskId: string, round?: number): string | null => {
+      const safeId = sanitizeReportTaskId(childTaskId)
+      if (!safeId) return null
+      const fileName = `${safeId}${formatReportTurnSuffix(round)}.md`
+      for (const { dir, isRepo } of candidateDirs) {
+        const abs = path.join(dir, fileName)
+        try {
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            return isRepo && leaderWorkdir ? reportCopyRelPath(leaderWorkdir, abs) : abs
+          }
+        } catch {
+          // 忽略不可读目录/文件状态探测异常
+        }
+      }
+      return null
+    }
+
+    if (reportId) {
+      const councilMatch = /^ccl_(\d+)_m(\d+)_r([12])$/.exec(reportId)
+      if (councilMatch && this.innerCouncil) {
+        const councilIdx = Number(councilMatch[1]) - 1
+        const memberIdx = Number(councilMatch[2]) - 1
+        const round = Number(councilMatch[3])
+        const councils = [...this.innerCouncil.list(taskId)].sort((a, b) => a.createdAt - b.createdAt)
+        const member = councilIdx >= 0 && memberIdx >= 0 ? councils[councilIdx]?.members?.[memberIdx] : undefined
+        if (member?.taskId) {
+          const copyPath = findExactCopy(member.taskId, round)
+          if (copyPath) return { copyPath }
+        }
+      }
+      const consultMatch = /^cns_(\d+)_r(\d+)$/.exec(reportId)
+      if (consultMatch && this.consultService) {
+        const consultIdx = Number(consultMatch[1]) - 1
+        const round = Number(consultMatch[2])
+        const consults = [...this.consultService.list(taskId)]
+          .filter((c) => Boolean(c.childTaskId))
+          .sort((a, b) => a.createdAt - b.createdAt)
+        const consult = consultIdx >= 0 ? consults[consultIdx] : undefined
+        if (consult?.childTaskId) {
+          const copyPath = findExactCopy(consult.childTaskId, round)
+          if (copyPath) return { copyPath }
+        }
+      }
+    }
+
+    const children = this.store.list()
+      .filter((c) => c.parentTaskId === taskId)
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+    const copyPaths: string[] = []
+    let firstMatchedDir: string | undefined
+    if (children.length > 0) {
+      const childIdSet = new Set(
+        children.map((c) => sanitizeReportTaskId(c.id)).filter((id): id is string => Boolean(id))
+      )
+      const filesByChild = new Map<string, Array<{ formatted: string; dir: string }>>()
+      for (const { dir, isRepo } of candidateDirs) {
+        let entries: fs.Dirent[] = []
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const entry of entries) {
+          if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+          const baseId = entry.name.slice(0, -3).replace(/__t\d+$/, '')
+          if (!childIdSet.has(baseId)) continue
+          const abs = path.join(dir, entry.name)
+          const formatted = isRepo && leaderWorkdir ? reportCopyRelPath(leaderWorkdir, abs) : abs
+          const bucket = filesByChild.get(baseId) ?? []
+          if (!bucket.some((item) => item.formatted === formatted)) {
+            bucket.push({ formatted, dir })
+          }
+          filesByChild.set(baseId, bucket)
+        }
+      }
+      for (const child of children) {
+        const safeId = sanitizeReportTaskId(child.id)
+        if (!safeId) continue
+        const bucket = filesByChild.get(safeId)
+        if (!bucket) continue
+        bucket.sort((a, b) => a.formatted.localeCompare(b.formatted))
+        for (const item of bucket) {
+          if (!copyPaths.includes(item.formatted)) {
+            copyPaths.push(item.formatted)
+            if (!firstMatchedDir) firstMatchedDir = item.dir
+          }
+          if (copyPaths.length >= 5) break
+        }
+        if (copyPaths.length >= 5) break
+      }
+    }
+
+    const existingDir = firstMatchedDir ?? candidateDirs.find(({ dir }) => {
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory()
+      } catch {
+        return false
+      }
+    })?.dir
+    const copyDir = existingDir ?? repoReportsDir ?? this.fallbackReportsDir ?? undefined
+    if (!copyPaths.length && !copyDir) return null
+    return {
+      ...(copyPaths.length ? { copyPaths } : {}),
+      ...(copyDir ? { copyDir } : {})
+    }
   }
 
   /** RunFeedbackState 生命周期 2：同 Run 内获取（startIsolatedTurn 复用同一状态，绝不重置可读索引与动作台账） */
@@ -4900,6 +5071,7 @@ export class TaskRunner {
         return { ok: true, ...(workerReview ? { workerReview } : {}), ...(merge ? { merge } : {}) }
       },
       matchesChildVersion: (childId, childExpected) => this.store.matches(childId, childExpected),
+      resolveReportCopyHint: (req) => this.resolveTaskReportCopyHint(taskId, req),
       recordRound: (roundNote) => {
         if (!this.isCurrentRun(claim)) return
         this.ensureRecoveryAdoptedForRun(taskId, claim)
@@ -7232,7 +7404,7 @@ export class TaskRunner {
         }
       }
     }
-    runFeedbackState = this.openRunFeedbackState(claim)
+    runFeedbackState = this.openRunFeedbackState(claim, { resetArchive: !claimed.sessionId })
     // 重新进入执行：终态收尾登记重置（重跑后再终态，收尾钩子照常执行）
     this.pipeline.reopen(taskId)
     // P-1 首跑/重跑身份盖戳与跨度投影（办公室与会议豁免；指针写入带本次认领条件；失败不阻断启动）
@@ -8032,10 +8204,60 @@ export class TaskRunner {
     return { ok: true, task: persisted, materialized: true }
   }
 
+  /** 续聊准备阶段的归属竞争：收到终止/关机/换代通知立即解除等待，不因上游挂死拖住 terminateTask 的退出确认。 */
+  private raceFollowUpPrep<T>(claim: RunClaim, promise: Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
+    if (this.shuttingDown || !this.isCurrentRun(claim)) {
+      void promise.then(() => {}, () => {})
+      return Promise.resolve({ ok: false })
+    }
+    return new Promise<{ ok: true; value: T } | { ok: false }>((resolve, reject) => {
+      let done = false
+      let waiterSet: Set<(reason?: 'shutdown' | 'invalidated') => void> | undefined
+      const cleanup = () => {
+        if (waiterSet) {
+          waiterSet.delete(onInvalidated)
+          if (waiterSet.size === 0 && this.claimInvalidationWaiters.get(claim.runId) === waiterSet) {
+            this.claimInvalidationWaiters.delete(claim.runId)
+          }
+          waiterSet = undefined
+        }
+      }
+      const onInvalidated = (reason?: 'shutdown' | 'invalidated') => {
+        if (done) return
+        if (reason === 'shutdown' || this.shuttingDown || !this.isCurrentRun(claim)) {
+          done = true
+          cleanup()
+          resolve({ ok: false })
+        }
+      }
+      waiterSet = this.claimInvalidationWaiters.get(claim.runId)
+      if (!waiterSet) {
+        waiterSet = new Set()
+        this.claimInvalidationWaiters.set(claim.runId, waiterSet)
+      }
+      waiterSet.add(onInvalidated)
+      promise.then(
+        (value) => {
+          if (done) return
+          done = true
+          cleanup()
+          resolve({ ok: true, value })
+        },
+        (error) => {
+          if (done) return
+          done = true
+          cleanup()
+          reject(error)
+        }
+      )
+      if (this.shuttingDown || !this.isCurrentRun(claim)) onInvalidated('invalidated')
+    })
+  }
+
   /** 续聊：在已完成任务的会话上追加消息，任务回到 running。
    *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。
    *  opts.origin 为宿主内部显式来源字段（仅服务端可信调用点写死 'user'，不接受外部参数覆盖；未标默认不注入 A1 锚点）。 */
-  async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {
+  async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> {
     return this.followUpInternal(taskId, content, opts)
   }
 
@@ -8044,7 +8266,7 @@ export class TaskRunner {
     content: string,
     opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },
     internalOpts?: { supersededPreviousRun?: boolean }
-  ): Promise<{ ok: boolean; error?: string; finalText?: string }> {
+  ): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> {
     if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
@@ -8089,7 +8311,7 @@ export class TaskRunner {
     }
     const backend = this.backends.get(task.backend)
     if (!backend) return { ok: false, error: '后端不可用' }
-    if (!this.kernel.sessionOf(taskId) && !task.sessionId) return { ok: false, error: '无会话可恢复' }
+    if (!this.kernel.sessionOf(taskId) && !task.sessionId) return { ok: false, error: '无会话可恢复', sessionInvalid: true }
     const hostCtx = this.resolveHostContext(task, backend)
     const baseFollowUpContent = wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message
     // 领队续聊同样武装台账（Prompt 模式开正文嗅探，MCP 模式仅初始化台账）；办公室会话不武装
@@ -8150,6 +8372,7 @@ export class TaskRunner {
         this.sealInvestigationTask(taskId)
         const replacedClaim = this.kernel.claimOf(taskId)
         this.kernel.setClaim(taskId, claim)
+        this.kernel.adoptIdleSessionClaim(taskId, claim)
         if (replacedClaim && replacedClaim.runId !== runId) this.notifyClaimInvalidated(replacedClaim.runId)
         this.runRetryOrigin.delete(taskId)
         // P-2 B1 会话协议快照（常驻会话/rebind 复用，不刷新）与恢复交接票据预占
@@ -8488,16 +8711,21 @@ export class TaskRunner {
     // UI 追问传 wait:false：回合在后台跑、IPC 在 beginRun 后即返回——渲染层 busy 不
     // 锁整轮，否则「停止」会禁用到回合结束。默认（goal/meeting/sidecar 等自动化
     // 调用方）仍等整轮结束以拿 finalText。
-    const runTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string }> => {
+    const runTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> => {
       // 归属与会议守卫拆开裁决：归属已换手 = 本次追问失效（不动替换执行）；仍是本 claim
       // 但会议已停止 = 必须显式收口（关会话 + 落失败终态），否则任务永久滞留 running。
-      if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-      if (!this.meetingGuardAllows(task)) {
-        await this.closeSession(taskId, runIdentity(claim))
-        this.failTask(taskId, '会议执行已终止', claim)
-        this.pushTask(taskId)
-        return { ok: false, error: '会议执行已终止' }
+      const abortIfInactive = async (): Promise<{ ok: false; error: string } | null> => {
+        if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+        if (!this.meetingGuardAllows(this.store.get(taskId) ?? task)) {
+          await this.closeSession(taskId, runIdentity(claim))
+          this.failTask(taskId, '会议执行已终止', claim)
+          this.pushTask(taskId)
+          return { ok: false, error: '会议执行已终止' }
+        }
+        return null
       }
+      const initialAbort = await abortIfInactive()
+      if (initialAbort) return initialAbort
       // 预落盘候选迟到调查的无损副本（纯幂等，不提前盖戳/领证），供发送前零 await 同步装配使用
       const latestTaskForCopies = this.store.get(taskId) ?? task
       const candidateLate = this.undeliveredInvestigations(latestTaskForCopies).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
@@ -8506,7 +8734,7 @@ export class TaskRunner {
         for (const child of candidateLate) {
           const worker = this.workerNameOf(child)
           const rawText = this.lateInvestigationRawText(child)
-          const copy = await this.persistFeedbackCopy({
+          const copyRace = await this.raceFollowUpPrep(claim, this.persistFeedbackCopy({
             sourceTaskId: child.id,
             workdir: child.workdir || latestTaskForCopies.workdir,
             readOnlyWorkspace: isReadOnlyHost,
@@ -8520,9 +8748,11 @@ export class TaskRunner {
               finishedAt: child.endedAt ?? Date.now(),
               body: rawText
             })
-          })
-          if (copy) persistedLateCopies.set(child.id, copy)
-          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          }))
+          if (!copyRace.ok) return { ok: false, error: '回合已失效' }
+          if (copyRace.value) persistedLateCopies.set(child.id, copyRace.value)
+          const afterCopyAbort = await abortIfInactive()
+          if (afterCopyAbort) return afterCopyAbort
         }
       }
       // 追问思考强度解析：显式传入 > doom-loop 待消费升档 > 后台静默分诊（auto + per-turn） > 沿用原档
@@ -8536,17 +8766,20 @@ export class TaskRunner {
         const latest = this.store.get(taskId) ?? task
         let res: TriageAssessResult
         try {
-          res = await this.triageAssessor({
+          const triageRace = await this.raceFollowUpPrep(claim, this.triageAssessor({
             prompt: message,
             agentId: latest.agentId,
             workdir: latest.workdir,
             kind: 'followup',
             currentThinking: latest.thinking
-          })
+          }))
+          if (!triageRace.ok) return { ok: false, error: '回合已失效' }
+          res = triageRace.value
         } catch (err) {
           res = { ok: false, error: err instanceof Error ? err.message : String(err), fallback: 'medium' }
         }
-        if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+        const afterTriageAbort = await abortIfInactive()
+        if (afterTriageAbort) return afterTriageAbort
         if (res.ok) {
           resolvedFollowUpThinking = res.decision.level
           this.store.updateIf(taskId, runCondition(claim), {
@@ -8571,18 +8804,30 @@ export class TaskRunner {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
       }
       // 1) 内存会话健在：直接续聊（核验既有托管集成树并在需要时按需物化独立集成分支，无法物化时 fail-closed 绝不在错误基线上执行）
-      const baseline = await this.ensureTaskIntegrationBaseline(taskId, this.store.get(taskId) ?? task, claim)
+      const baselineRace = await this.raceFollowUpPrep(claim, this.ensureTaskIntegrationBaseline(taskId, this.store.get(taskId) ?? task, claim))
+      if (!baselineRace.ok) return { ok: false, error: '回合已失效' }
+      const baseline = baselineRace.value
       if (!baseline.ok) {
         if (baseline.staleRun || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
         this.failTask(taskId, baseline.error, claim)
         this.pushTask(taskId)
         return { ok: false, error: baseline.error }
       }
+      const afterBaselineAbort = await abortIfInactive()
+      if (afterBaselineAbort) return afterBaselineAbort
       const activeTask = baseline.task
       const materializedIntegrationTree = baseline.materialized
-      if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, activeTask.workdir)
+      if (this.getSharedDir) {
+        const wsRace = await this.raceFollowUpPrep(claim, this.refreshTaskWorkspaceContext(taskId, activeTask.workdir))
+        if (!wsRace.ok) return { ok: false, error: '回合已失效' }
+        const afterWsAbort = await abortIfInactive()
+        if (afterWsAbort) return afterWsAbort
+      }
       if ((activeTask.workdir ?? '').trim() && !activeTask.parentTaskId && !activeTask.council && !activeTask.consult && !isOfficeTask(activeTask) && !activeTask.worktree?.sparseDirs?.length) {
-        await this.refreshTaskLargeRepoHint(activeTask)
+        const hintRace = await this.raceFollowUpPrep(claim, this.refreshTaskLargeRepoHint(activeTask))
+        if (!hintRace.ok) return { ok: false, error: '回合已失效' }
+        const afterHintAbort = await abortIfInactive()
+        if (afterHintAbort) return afterHintAbort
       } else {
         this.taskLargeRepoHints.delete(taskId)
       }
@@ -8597,27 +8842,31 @@ export class TaskRunner {
       if (liveSession && (materializedIntegrationTree || (activeTask.workdir && liveWorkdir && !sameWorktreePath(liveWorkdir, activeTask.workdir)))) {
         await this.closeSession(taskId, runIdentity(claim), true)
         liveSession = undefined
+        const afterRebaseCloseAbort = await abortIfInactive()
+        if (afterRebaseCloseAbort) return afterRebaseCloseAbort
       }
       // 连接无法证明新回合的归属（没有回合标识且上一回合归属已不可信）：不复用，
       // 关掉它走下面的 resume 重建——隔离连接 + 恢复，而不是猜回调属于谁。
       if (liveSession && !this.sessionMayOpenNewTurn(liveSession)) {
         await this.closeSession(taskId, runIdentity(claim), true)
         liveSession = undefined
+        const afterIsolationCloseAbort = await abortIfInactive()
+        if (afterIsolationCloseAbort) return afterIsolationCloseAbort
       }
       if (liveSession) {
         let initialTurnResult: BackendTurnResult | null = null
         try {
           // 同 runTurn 开头：归属与会议守卫拆开裁决（会议中途被停止必须显式收口）
-          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-          if (!this.meetingGuardAllows(task)) {
-            await this.closeSession(taskId, runIdentity(claim))
-            this.failTask(taskId, '会议执行已终止', claim)
-            this.pushTask(taskId)
-            return { ok: false, error: '会议执行已终止' }
-          }
+          const beforeLiveAbort = await abortIfInactive()
+          if (beforeLiveAbort) return beforeLiveAbort
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
-          if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
+          if (hostCtx.transport === 'mcp') {
+            const mcpRace = await this.raceFollowUpPrep(claim, this.prepareMcpEndpoint(taskId, claim, backend, 'rebind'))
+            if (!mcpRace.ok) return { ok: false, error: '回合已失效' }
+            const afterMcpAbort = await abortIfInactive()
+            if (afterMcpAbort) return afterMcpAbort
+          }
           // P-2 #2：同 claim 重绑后若已提交收编，确保尚未被委派循环取走的收编单在台账内
           this.rehydrateAdoptedSpawnsForRun(taskId, claim)
           // 收窄 SESSION_DEAD_RE 捕获边界：仅覆盖首条用户追问投递（且要求零副作用才允许降级 resume 重建）；
@@ -8666,11 +8915,12 @@ export class TaskRunner {
             }
             this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
             this.pushTask(taskId)
-            return { ok: false, error: msg }
+            return { ok: false, error: msg, ...(!preserveBgSession && isSessionInvalidError(msg) ? { sessionInvalid: true } : {}) }
           }
           // 后端连接已死（进程退出/管道断开，且本回合未产生工具/输出副作用）：丢弃内存会话，走下方 resume 重建
           await this.closeSession(taskId, runIdentity(claim), true)
-          if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          const afterFallbackCloseAbort = await abortIfInactive()
+          if (afterFallbackCloseAbort) return afterFallbackCloseAbort
           liveSession = undefined
         }
         if (initialTurnResult) {
@@ -8702,11 +8952,13 @@ export class TaskRunner {
       }
 
       // 2) resume 路径：内存会话丢失（应用重启/连接死亡/归属不可信）时按 sessionId 重建
+      const beforeResumeAbort = await abortIfInactive()
+      if (beforeResumeAbort) return beforeResumeAbort
       if (!task.sessionId) {
         const msg = '无会话可恢复'
         this.failTask(taskId, msg, claim)
         this.pushTask(taskId)
-        return { ok: false, error: msg }
+        return { ok: false, error: msg, sessionInvalid: true }
       }
       // 诚实降级：后端不支持跨进程恢复时不得重建（resumeSessionId 只会被静默忽略、
       // 开新会话冒充恢复成功）——按可行动报错落败，任务显式 failed
@@ -8748,9 +9000,22 @@ export class TaskRunner {
           state.turnStampId = turnRecord.stamp.id
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           const resumeSystemPrompt = this.buildNativeSystemPrompt(activeTask, backend)
-          const resumeMcpEndpoint = hostCtx.transport === 'mcp'
-            ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
-            : undefined
+          let resumeMcpEndpoint: BackendMcpEndpoint | undefined
+          if (hostCtx.transport === 'mcp') {
+            const mcpRace = await this.raceFollowUpPrep(claim, this.prepareMcpEndpoint(taskId, claim, backend, 'new'))
+            if (!mcpRace.ok) {
+              benignExit(ctx, '回合已失效')
+              return
+            }
+            resumeMcpEndpoint = mcpRace.value
+          }
+          if (this.shuttingDown || !this.isCurrentRun(claim)) {
+            benignExit(ctx, '回合已失效')
+            return
+          }
+          if (!this.meetingGuardAllows(this.store.get(taskId) ?? task)) {
+            throw new Error('会议执行已终止')
+          }
           // P-2 #2：live→resume 回落经 closeSession 清空 delegateLedger 后，在 resume 启动前按
           // activeRunHandoffs.adoptedRecords 重建尚未取走的等待登记（确保首回合 ask_user 等也可见）
           this.rehydrateAdoptedSpawnsForRun(taskId, claim)
@@ -8874,10 +9139,13 @@ export class TaskRunner {
       }
       this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
       this.pushTask(taskId)
-      return { ok: false, error: msg }
+      // resume 失败出口：只有错误文本明确表示会话不存在/不可恢复才算失效（backend.start 抛 503/429 等临时错误时
+      // state.session 必为空，绝不能据此销毁 sessionId 重建），否则保留原会话按普通失败重试（增量上下文）
+      const sessionInvalid = !preserveBgSession && isSessionInvalidError(msg)
+      return { ok: false, error: msg, ...(sessionInvalid ? { sessionInvalid: true } : {}) }
     }
 
-    const executeTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string }> => {
+    const executeTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> => {
       try {
         return await runTurn()
       } catch (error) {
@@ -9578,7 +9846,10 @@ export class TaskRunner {
   async terminateTask(taskId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
     this.invalidateRecoveryTicket(taskId)
-    this.notifyClaimInvalidated(task?.runId)
+    // 注意：running 任务的 claim 失权通知必须落在 termination.ts 校验归属并翻 cancelled/清 claim 之后
+    // （由 sweepTaskExecutionState 端口在清 claim 后触发），绝不可提前清空 claimInvalidationWaiters 导致
+    // 准备阶段等待者看到 isCurrentRun 仍为 true 而漏唤醒。
+    if (task && task.status !== 'running') this.notifyClaimInvalidated(task.runId)
     this.sessionCollabProtocols.delete(taskId)
     void this.cancelFeedbackForRun(taskId, task?.runId)
     return this.termination.terminateTask(taskId)
@@ -9687,6 +9958,7 @@ export class TaskRunner {
       this.closeRunFeedbackState(tid, state, true)
     }
     this.runFeedbackStates.clear()
+    this.taskFeedbackArchives.clear()
     this.runMergeTrackers.clear()
     this.activeMeetingTurns.clear()
     this.pendingFollowUpDrains.clear()

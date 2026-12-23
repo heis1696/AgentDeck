@@ -123,6 +123,138 @@ try {
   await evaluate('window.__meetingVisual.showState("failed")')
   await sleep(100)
   check((await visibleText()).includes('停止受阻') && !(await visibleText()).includes('已停止'), '退出未确认如实显示停止受阻')
+
+  // ==================== v2 真实浏览器场景切换 + 520px 窄窗验证 ====================
+  const openV2Scenario = async (key, expectedId) => {
+    await evaluate(`window.__meetingVisual.openV2(${JSON.stringify(key)})`)
+    await until(() => evaluate(`document.querySelector('[data-meeting-detail="${expectedId}"]') !== null && !document.querySelector('[data-turns-error]')`), `v2 scenario ${key}`)
+    await sleep(120)
+  }
+  const controlLabels = () => evaluate('[...document.querySelectorAll(".view-header-actions [data-control]")].map((b) => ({ control: b.dataset.control, text: b.textContent.trim(), primary: b.classList.contains("primary"), disabled: b.disabled }))')
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await evaluate('window.agentdeck.settings.set({ theme: "dark" })')
+  await sleep(100)
+
+  // 1. 并行发言
+  await openV2Scenario('opening', 'visual_v2_opening')
+  check(await evaluate('document.querySelector(".mtd-now")?.innerText.includes("3 位成员正在各自发言，互相看不到对方的内容")'), 'v2 浏览器：并行发言状态行正确')
+  check(await evaluate('[...document.querySelectorAll("[data-member]")].every((el) => /发言中 \\d+:\\d{2}/.test(el.innerText))'), 'v2 浏览器：并行发言展示全员实时计时')
+  {
+    const ctrls = await controlLabels()
+    check(ctrls.some((c) => c.control === 'pause' && c.text === '暂停')
+      && ctrls.some((c) => c.control === 'adopt' && c.text === '按现在的结论散会')
+      && ctrls.some((c) => c.control === 'stop' && c.text === '停止'),
+      'v2 浏览器：并行发言展示暂停/按现在的结论散会/停止按钮')
+  }
+  await screenshot('v2-opening')
+
+  // 2. 等待确认（rebuttal 仅确认项无分歧）
+  await openV2Scenario('rebuttal', 'visual_v2_rebuttal')
+  check(await evaluate('document.querySelector(".mtd-now")?.innerText.trim() === "正在请提出者确认意见是否已解决"'), 'v2 浏览器：rebuttal 仅确认项状态行写明正在请提出者确认意见是否已解决')
+  check(await evaluate('document.querySelector("[data-result-tag]")?.innerText.trim() === "讨论中，尚未定稿"'), 'v2 浏览器：rebuttal 仅确认项结论标签为「讨论中，尚未定稿」而非已达成共识')
+  await evaluate('document.querySelector(".mtd-extra > summary")?.click()')
+  await sleep(80)
+  check(await evaluate('document.querySelector(".mtd-extra")?.innerText.includes("等提出者确认")'), 'v2 浏览器：未结束时阻塞意见去向显示「等提出者确认」')
+  await screenshot('v2-rebuttal-confirm')
+
+  // 3. 等你决定（waiting_user 有分歧 + verdictCompletedRound===round + 520px 窄窗）
+  await openV2Scenario('waiting', 'visual_v2_waiting')
+  check(await evaluate('document.querySelector("[data-meeting-status]")?.innerText.trim() === "等你决定"'), 'v2 浏览器：等你决定状态芯片正确')
+  check(await evaluate('document.querySelector("[data-result-tag]")?.innerText.trim() === "未达成共识，等你决定"'), 'v2 浏览器：等你决定结论标签正确')
+  {
+    const ctrls = await controlLabels()
+    check(ctrls.some((c) => c.control === 'resume' && c.text === '继续' && c.disabled === true)
+      && ctrls.some((c) => c.control === 'adopt' && c.text === '按现在的结论散会')
+      && ctrls.some((c) => c.control === 'stop' && c.text === '停止'),
+      'v2 浏览器：等你决定展示继续禁用+按现在的结论散会+停止')
+  }
+  check(await evaluate('!!document.querySelector("[data-rule-recommendation=D1]") && !!document.querySelector("[data-rule-position=D1]") && !!document.querySelector("[data-rule-custom-toggle=D1]")'),
+    'v2 浏览器：等你决定展示三种分歧裁定按钮')
+  await screenshot('v2-waiting')
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 520, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await sleep(160)
+  {
+    const narrow = await evaluate('({ width: innerWidth, page: document.documentElement.scrollWidth })')
+    check(narrow.page <= narrow.width + 1, `v2 浏览器：等你决定 520px 窄窗无横向溢出 (${narrow.page} <= ${narrow.width})`)
+  }
+  await screenshot('v2-waiting-520')
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await sleep(100)
+
+  // 3b. needsChair 分歧卡（无各方回应，显示「需要你决定」+ 520px 窄窗）
+  await openV2Scenario('needs_chair', 'visual_v2_needs_chair')
+  check(await evaluate('document.querySelector("[data-dispute-needs-chair=D1]")?.innerText.trim() === "需要你决定"'),
+    'v2 浏览器：needsChair 分歧卡显示「需要你决定」')
+  check(await evaluate('document.querySelector("[data-dispute-responses=D1]") === null && !!document.querySelector("[data-rule-recommendation=D1]") && !!document.querySelector("[data-rule-position=D1]") && !!document.querySelector("[data-rule-custom-toggle=D1]")'),
+    'v2 浏览器：needsChair 分歧卡无各方回应时布局完整且展示三种裁定按钮')
+  await screenshot('v2-needs-chair')
+  await send('Emulation.setDeviceMetricsOverride', { width: 520, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await sleep(160)
+  {
+    const narrow = await evaluate('({ width: innerWidth, page: document.documentElement.scrollWidth })')
+    check(narrow.page <= narrow.width + 1, `v2 浏览器：needsChair 分歧卡 520px 窄窗无横向溢出 (${narrow.page} <= ${narrow.width})`)
+  }
+  await screenshot('v2-needs-chair-520')
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await sleep(100)
+
+  // 4. 停止受阻（含 stopIntent==='adopt'、无 stopIntent、cancelled）
+  await openV2Scenario('stop_adopt', 'visual_v2_stop_adopt')
+  {
+    const ctrls = await controlLabels()
+    check(ctrls.length === 3
+      && ctrls.some((c) => c.control === 'resume' && c.text === '继续')
+      && ctrls.some((c) => c.control === 'adopt' && c.text === '重试散会' && c.primary === true)
+      && ctrls.some((c) => c.control === 'stop' && c.text === '停止'),
+      'v2 浏览器：waiting_user + stopState=failed + stopIntent=adopt 显示继续/重试散会(primary)/停止')
+  }
+  await screenshot('v2-stop-failed-adopt')
+
+  await openV2Scenario('stop_plain', 'visual_v2_stop_plain')
+  {
+    const ctrls = await controlLabels()
+    check(ctrls.length === 3
+      && ctrls.some((c) => c.control === 'resume' && c.text === '继续' && c.disabled === false)
+      && ctrls.some((c) => c.control === 'adopt' && c.text === '按现在的结论散会' && c.primary === false)
+      && ctrls.some((c) => c.control === 'stop' && c.text === '停止'),
+      'v2 浏览器：waiting_user + stopState=failed 无 stopIntent 显示继续/按现在的结论散会/停止')
+  }
+
+  await openV2Scenario('stop_cancelled', 'visual_v2_stop_cancelled')
+  {
+    const ctrls = await controlLabels()
+    check(ctrls.length === 1 && ctrls[0].control === 'stop' && ctrls[0].text === '重试停止',
+      'v2 浏览器：cancelled + stopState=failed 只显示重试停止')
+  }
+  await screenshot('v2-stop-failed-cancelled')
+
+  // 5. 已取消（带 minutes）
+  await openV2Scenario('cancelled', 'visual_v2_cancelled')
+  check(await evaluate('document.querySelector("[data-result-tag]")?.innerText.trim() === "会议未完成"'), 'v2 浏览器：已取消带纪要时标签为「会议未完成」绝非已达成共识')
+  check(await evaluate('!!document.querySelector("[data-control=delete]")'), 'v2 浏览器：已取消会议显示删除按钮')
+  await screenshot('v2-cancelled')
+
+  // 6. 达成共识（+ 520px 窄窗）
+  await openV2Scenario('consensus', 'visual_v2_consensus')
+  check(await evaluate('document.querySelector("[data-result-tag]")?.innerText.trim() === "已达成共识"'), 'v2 浏览器：达成共识标签显示「已达成共识」')
+  await evaluate('document.querySelector(".mtd-extra > summary")?.click()')
+  await sleep(80)
+  check(await evaluate('document.querySelector(".mtd-extra")?.innerText.includes("提出者已确认解决") && document.querySelector(".mtd-extra")?.innerText.includes("主持人本人提出，已处理")'),
+    'v2 浏览器：达成共识阻塞去向准确显示已确认解决与主持人本人已处理')
+  check(await evaluate('!!document.querySelector("[data-action-approve=\\"0\\"]") && !!document.querySelector("[data-action-reject=\\"0\\"]") && !!document.querySelector("[data-control=delete]")'),
+    'v2 浏览器：达成共识展示行动项批准/拒绝与删除按钮')
+  await screenshot('v2-consensus')
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 520, height: 1000, deviceScaleFactor: 1, mobile: false })
+  await sleep(160)
+  {
+    const narrow = await evaluate('({ width: innerWidth, page: document.documentElement.scrollWidth })')
+    check(narrow.page <= narrow.width + 1, `v2 浏览器：达成共识 520px 窄窗无横向溢出 (${narrow.page} <= ${narrow.width})`)
+  }
+  await screenshot('v2-consensus-520')
+
   check(pageErrors.length === 0, `浏览器运行时无错误：${pageErrors.join('; ')}`)
   console.log(`MEETING BROWSER SMOKE PASSED: ${checks} checks; screenshots: ${shots}`)
 } catch (error) {

@@ -3,6 +3,7 @@ import type { InnerCouncilRecord } from '../../../../shared/inner-council'
 import type { Meeting } from '../../../../shared/meeting'
 import type { Task } from '../../../../shared/types'
 import { isSuspendedRunning, SUSPENDED_RUNNING_LABEL } from '../../labels'
+import { meetingPresentation, meetingStageLabel } from '../meeting/meetingViewState'
 
 export type MissionNodeKind = 'task' | 'round' | 'council' | 'council_member' | 'consult' | 'meeting'
 
@@ -210,12 +211,24 @@ export function buildMissionTree(
       for (const meeting of attachedMeetings) {
         if (meeting.ownsIssue === false) continue
         const meetingNodeId = `meeting:${meeting.id}`
+        const presentation = meetingPresentation(meeting)
+        const isV2 = meeting.flow === 2 || meeting.stage !== undefined || meeting.speechCount !== undefined || meeting.maxSpeeches !== undefined
+        const speechCount = meeting.speechCount ?? 0
+        const maxSpeeches = meeting.maxSpeeches ?? (2 * meeting.participants.length + 2)
+        const progress = isV2
+          ? (meeting.status === 'concluded' || meeting.status === 'cancelled'
+            ? ` · 共 ${speechCount} 次发言`
+            : ` · ${speechCount}/${maxSpeeches} 次发言`)
+          : ''
+        const stageText = meeting.status === 'active' && !meeting.pauseRequested && !meeting.stopState && !meeting.deleting
+          ? meetingStageLabel(meeting)
+          : presentation.label
         children.push({
           id: meetingNodeId,
           kind: 'meeting',
           title: `团队会议 · ${meeting.topic}`,
-          subtitle: `第 ${meeting.round}/${meeting.maxRounds} 轮 · ${meeting.participants.length} 成员`,
-          status: meeting.status === 'active' ? 'running' : meeting.status === 'concluded' ? 'done' : meeting.status === 'failed' ? 'failed' : 'queued',
+          subtitle: `${stageText}${progress} · ${meeting.participants.length} 成员`,
+          status: presentation.status,
           meetingId: meeting.id,
           depth: 1,
           children: [],

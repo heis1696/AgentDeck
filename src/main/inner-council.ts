@@ -790,6 +790,7 @@ export class InnerCouncilService {
       topic: record.topic,
       plannedRounds: record.plannedRounds,
       status: finalStatus,
+      currentRound: record.currentRound,
       canDispatchWorker,
       members: record.members.map((m) => ({
         name: m.name,
@@ -797,6 +798,8 @@ export class InnerCouncilService {
         status: m.status,
         round1: clampForFeedback(m.rounds[0]?.response),
         round2: clampForFeedback(m.rounds[1]?.response),
+        round1Status: m.rounds[0]?.status,
+        round2Status: m.rounds[1]?.status,
         ...(m.error ? { error: escapeProtocolLiterals(m.error) } : {})
       }))
     })
@@ -1144,6 +1147,8 @@ export class InnerCouncilService {
         if (targets.length) {
           let round2Closed = false
           const round2CapMs = this.resolveTotalCapMs(false)
+          const monoNow = () => this.ports.clock ? this.ports.clock.monotonicNow() : Date.now()
+          const round2StartedMono = monoNow()
           const round2Abort = this.registerWaitAbort(councilId)
           let round2Snapshot: MonitorSnapshot | undefined
           const round2Promise = Promise.all(
@@ -1330,6 +1335,284 @@ export class InnerCouncilService {
                   }
                 })
               })
+            }
+          } else if (
+            round2Wait.exit === 'settled'
+            && !round2Wait.hasError
+            && !this.cancelledIds.has(councilId)
+            && !this.disposed
+            && !this.deletedIds.has(councilId)
+            && isParentAlive()
+          ) {
+            // ---- 第 2 轮并行结算后：对仍失败的成员严格串行自动重试一次（保留第 1 轮观点，绝不伪造 done） ----
+            const retryTargets = record.members.filter((m) => m.rounds[1]?.status === 'failed')
+            for (const member of retryTargets) {
+              if (this.cancelledIds.has(councilId) || this.disposed) break
+              if (this.deletedIds.has(councilId) || !this.ports.store.get(councilId)) return record
+              if (!isParentAlive()) break
+              const remainingCapMs = round2CapMs - Math.max(0, monoNow() - round2StartedMono)
+              if (remainingCapMs <= 0) break
+              const retryTask = this.ports.taskStore.get(member.taskId)
+              if (!retryTask || !this.ports.supportsResume(member.backend) || !retryTask.sessionId) continue
+
+              const retryStart = Date.now()
+              setRecord({
+                ...record,
+                updatedAt: retryStart,
+                members: record.members.map((m) => {
+                  if (m.id !== member.id) return m
+                  const r1 = m.rounds[0]
+                  const r2Prev = m.rounds[1]
+                  return {
+                    ...m,
+                    status: 'running' as const,
+                    rounds: [r1, { ...r2Prev, round: 2 as const, status: 'running' as const, startedAt: retryStart, response: undefined, error: undefined, endedAt: undefined }]
+                  }
+                })
+              })
+              if (!this.persistExisting(record)) return record
+
+              const peers = round1Peers
+                .filter((p) => p.id !== member.id)
+                .map((p) => ({ name: p.name, text: p.text }))
+              const prompt2 = councilRound2Prompt({
+                topic: record.topic,
+                memberName: member.name,
+                peerStatements: peers
+              })
+              let retryClosed = false
+              const retryAbort = this.registerWaitAbort(councilId)
+              let retrySnapshot: MonitorSnapshot | undefined
+              const retryPromise: Promise<{ ok: boolean; error?: string; finalText?: string }> = (async () => {
+                let outcome: { ok: boolean; error?: string; finalText?: string }
+                try {
+                  outcome = await this.ports.followUpTask(member.taskId, prompt2, { collectFinal: true })
+                } catch (err) {
+                  outcome = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                }
+                if (retryClosed || this.deletedIds.has(councilId) || !isParentAlive()) return outcome
+                const rawR2 = outcome.ok ? (outcome.finalText?.trim() ?? '') : ''
+                if (outcome.ok && rawR2) {
+                  const memberTaskNow = this.ports.taskStore.get(member.taskId)
+                  let r2Copy: { copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' } | null = null
+                  if (this.ports.persistReportCopy) {
+                    r2Copy = await this.ports.persistReportCopy({
+                      sourceTaskId: member.taskId,
+                      workdir: record.workdir,
+                      title: `脑内会议(${member.name}) · 第 2 轮：${record.topic}`,
+                      worker: member.name,
+                      status: 'done',
+                      ...(memberTaskNow?.runId ? { runId: memberTaskNow.runId } : {}),
+                      councilId,
+                      round: 2,
+                      body: rawR2,
+                      finishedAt: Date.now()
+                    }).catch(() => null)
+                    if (this.deletedIds.has(councilId) || retryClosed || !isParentAlive()) return outcome
+                  }
+                  this.rememberRawRound(councilId, member.id, 2, {
+                    fullText: rawR2,
+                    ...(memberTaskNow?.runId ? { runId: memberTaskNow.runId } : {}),
+                    ...(r2Copy?.copyPath ? { copyPath: r2Copy.copyPath } : {}),
+                    ...(r2Copy?.copyAbsPath ? { copyAbsPath: r2Copy.copyAbsPath } : {}),
+                    ...(r2Copy?.copyLocation ? { copyLocation: r2Copy.copyLocation } : {})
+                  })
+                }
+                return outcome
+              })()
+              let retryWait: Awaited<ReturnType<typeof waitForChildPromise<{ ok: boolean; error?: string; finalText?: string }>>>
+              try {
+                retryWait = await waitForChildPromise(
+                  retryPromise,
+                  { active: () => isParentAlive() && !this.cancelledIds.has(councilId) && !this.deletedIds.has(councilId) },
+                  {
+                    pollMs: this.pollIntervalMs,
+                    totalCapMs: remainingCapMs,
+                    clock: this.ports.clock,
+                    signal: retryAbort.controller.signal,
+                    onMonitorEnd: (snap) => { retrySnapshot = snap },
+                    ...(this.ports.monitorManager ? {
+                      monitor: {
+                        manager: this.ports.monitorManager,
+                        identity: { taskId: record.parentTaskId, ...(record.parentRunId ? { runId: record.parentRunId } : {}) },
+                        targetId: `council:${councilId}:r2:retry:${member.id}`
+                      }
+                    } : {})
+                  }
+                )
+              } finally {
+                retryClosed = true
+                retryAbort.dispose()
+              }
+
+              if (retryWait.exit === 'capped') {
+                // I07：重试等待触顶绝不取消仍在运行的成员任务，把当前重试成员如实标 failed 并停止后续重试
+                round2Capped = true
+                const capLabel = formatCapLabel(round2CapMs)
+                if (isParentAlive() && !this.deletedIds.has(councilId)) {
+                  this.emitCappedMonitorEvent(record.parentTaskId, retrySnapshot ?? retryWait.snapshot, record.topic, capLabel, 2, record.parentRunId)
+                }
+                const now = Date.now()
+                const capError = `脑内会议第 2 轮自动重试等待已达总上限（${capLabel}），参会任务仍在运行、未被取消，结果尚未确认`
+                setRecord({
+                  ...record,
+                  error: capError,
+                  updatedAt: now,
+                  members: record.members.map((m) => {
+                    if (m.id !== member.id || m.rounds[1]?.status !== 'running') return m
+                    return {
+                      ...m,
+                      status: 'failed' as const,
+                      error: capError,
+                      rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: `第 2 轮自动重试等待已达总上限（${capLabel}，仍在运行、未被取消）`, endedAt: now }]
+                    }
+                  })
+                })
+                this.persistExisting(record)
+                break
+              }
+              if (retryWait.exit === 'inactive') {
+                const now = Date.now()
+                if (this.cancelledIds.has(councilId) || this.disposed) {
+                  const activeRetryTask = this.ports.taskStore.get(member.taskId)
+                  if (activeRetryTask
+                    && (activeRetryTask.status === 'queued'
+                      || activeRetryTask.status === 'running'
+                      || (activeRetryTask.status === 'failed' && this.ports.hasPendingRetry?.(member.taskId) === true))) {
+                    void this.ports.cancelTask(member.taskId).catch(() => {})
+                  }
+                  setRecord({
+                    ...record,
+                    updatedAt: now,
+                    members: record.members.map((m) => ({
+                      ...m,
+                      status: m.status === 'pending' || m.status === 'running' ? 'cancelled' as const : m.status,
+                      rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled' as const, endedAt: now } : r))
+                    }))
+                  })
+                  this.persistExisting(record)
+                  break
+                }
+                waitInterrupted = true
+                const errText = !isParentAlive()
+                  ? '父任务运行已切换，脑内会议第 2 轮自动重试停止等待（仍在运行的参会任务未被取消）'
+                  : '脑内会议第 2 轮自动重试等待被外部监测释放，仍有参会任务未确认终态（未被取消）'
+                setRecord({
+                  ...record,
+                  error: errText,
+                  updatedAt: now,
+                  members: record.members.map((m) => {
+                    if (m.rounds[1]?.status !== 'running') return m
+                    return {
+                      ...m,
+                      status: 'failed' as const,
+                      error: errText,
+                      rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: errText, endedAt: now }]
+                    }
+                  })
+                })
+                this.persistExisting(record)
+                break
+              }
+              if (retryWait.hasError) {
+                // 重试聚合异常：同并行 R2 处理——保留已有观点、running 第 2 轮收口为 failed（绝不伪造 done、绝不取消成员）
+                waitInterrupted = true
+                const now = Date.now()
+                const errMsg = retryWait.error instanceof Error ? retryWait.error.message : String(retryWait.error ?? '未知错误')
+                const errText = `脑内会议第 2 轮自动重试执行异常（${errMsg}），未完成成员结果尚未确认（未被取消）`
+                setRecord({
+                  ...record,
+                  error: errText,
+                  updatedAt: now,
+                  members: record.members.map((m) => {
+                    if (m.rounds[1]?.status !== 'running') return m
+                    return {
+                      ...m,
+                      status: 'failed' as const,
+                      error: errText,
+                      rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: errText, endedAt: now }]
+                    }
+                  })
+                })
+                try { this.persistExisting(record) } catch {}
+                break
+              }
+              if (this.cancelledIds.has(councilId) || this.disposed) {
+                const now = Date.now()
+                setRecord({
+                  ...record,
+                  updatedAt: now,
+                  members: record.members.map((m) => ({
+                    ...m,
+                    status: m.status === 'pending' || m.status === 'running' ? 'cancelled' as const : m.status,
+                    rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled' as const, endedAt: now } : r))
+                  }))
+                })
+                this.persistExisting(record)
+                break
+              }
+              if (this.deletedIds.has(councilId) || !this.ports.store.get(councilId)) return record
+              if (!isParentAlive()) {
+                waitInterrupted = true
+                const now = Date.now()
+                const errText = '父任务运行已切换，脑内会议第 2 轮自动重试停止等待（仍在运行的参会任务未被取消）'
+                setRecord({
+                  ...record,
+                  error: errText,
+                  updatedAt: now,
+                  members: record.members.map((m) => {
+                    if (m.rounds[1]?.status !== 'running') return m
+                    return {
+                      ...m,
+                      status: 'failed' as const,
+                      error: errText,
+                      rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: errText, endedAt: now }]
+                    }
+                  })
+                })
+                this.persistExisting(record)
+                break
+              }
+              const outcome = retryWait.value ?? { ok: false, error: '第 2 轮自动重试未返回结果' }
+              const now = Date.now()
+              if (outcome.ok) {
+                const rawR2 = outcome.finalText?.trim() ?? ''
+                setRecord({
+                  ...record,
+                  updatedAt: now,
+                  members: record.members.map((m) => {
+                    if (m.id !== member.id) return m
+                    const r1 = m.rounds[0]
+                    const memberNext: InnerCouncilMemberRecord = {
+                      ...m,
+                      status: 'done',
+                      rounds: [r1, { ...m.rounds[1], round: 2, status: 'done', error: undefined, response: clampForStore(rawR2) ?? '', endedAt: now }]
+                    }
+                    delete memberNext.error
+                    return memberNext
+                  })
+                })
+                this.persistExisting(record)
+                continue
+              }
+              // 重试仍失败：保留第 1 轮观点，成员保持 done，错误注明「自动重试 1 次仍失败」（避免重复拼接）
+              const baseError = outcome.error || '第 2 轮交叉质询失败'
+              const retryError = baseError.includes('自动重试 1 次仍失败') ? baseError : `${baseError}（自动重试 1 次仍失败）`
+              setRecord({
+                ...record,
+                updatedAt: now,
+                members: record.members.map((m) => {
+                  if (m.id !== member.id) return m
+                  const r1 = m.rounds[0]
+                  return {
+                    ...m,
+                    status: 'done' as const,
+                    error: retryError,
+                    rounds: [r1, { ...m.rounds[1], round: 2, status: 'failed' as const, error: retryError, endedAt: now }]
+                  }
+                })
+              })
+              this.persistExisting(record)
             }
           }
         }

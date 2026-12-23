@@ -326,7 +326,6 @@ html:root .field .field-error {
   font-size: var(--text-micro);
   line-height: var(--leading-normal);
 }
-.meeting-selects > .field-error,
 .settings-card .field > .field-error { grid-column: 1 / -1; }
 html:root .field input[aria-invalid='true'],
 html:root .field textarea[aria-invalid='true'],

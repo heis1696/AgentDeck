@@ -403,6 +403,12 @@ try {
           const isM1 = task.council.memberName === '架构红队'
           if (isM1) obs.m1TaskId = taskId
           else obs.m2TaskId = taskId
+          if (!isM1 && resumeSessionId) {
+            queueMicrotask(() => {
+              events.onTurnEnd({ ok: false, response: '', error: '模拟成员2第2轮网络断连' }, turn)
+            })
+            return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+          }
           const reply = isM1 ? m1R1Original : m2R1Original
           queueMicrotask(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: reply }, turn)
@@ -738,7 +744,11 @@ try {
   // 场景 4：新 Run followUp 状态隔离 + 迟到调查显式导入（inv_1 无损翻阅、
   //         用户 5,000 字追问零裁切）+ 家族备注增量 4k 封顶且仅发送成功推进版本
   // =========================================================================
-  console.log('4. 新 Run followUp 隔离 + 迟到调查 inv_1 无损导入 + 家族备注发送失败不推进版本：')
+  // 场景 4：新 Run followUp 跨 Run 保留只读档案（cns_1_r1）+ 严格隔绝派单 #seq
+  //         + 跨任务隔离 Task B + 迟到调查显式导入（inv_1 无损翻阅、用户 5k 追问零裁切）
+  //         + 家族备注增量 4k 封顶且仅发送成功推进版本
+  // =========================================================================
+  console.log('4. 新 Run followUp 跨 Run 读 cns_1_r1 / 隔绝 #seq / 跨任务隔离 / 迟到调查 inv_1 无损导入：')
   {
     const dataDir = path.join(tmpDir, 's4-data')
     const workdir = path.join(tmpDir, 's4-workdir')
@@ -759,8 +769,14 @@ try {
     let failNextFollowUpSend = false
     const obs4 = {
       followUpPrompts: [],
-      oldConsultRejectedInNewRun: false,
-      lateInvReadResult: null
+      run2ReadableIds: [],
+      run2ConsultReadOk: false,
+      run2DelegateSeqBlocked: false,
+      run2DelegateReviewBlocked: false,
+      lateInvReadResult: null,
+      taskBReadConsultBlocked: false,
+      taskBReadInvBlocked: false,
+      taskBReadableIds: []
     }
 
     const mockBackend = {
@@ -781,11 +797,37 @@ try {
           })
           return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
         }
+        if (task?.parentTaskId) {
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'RUN1_DELEGATE_PAYLOAD' }, turn)
+            events.onTurnEnd({ ok: true, response: 'RUN1_DELEGATE_PAYLOAD' }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        if (task?.title === 'TaskB隔离验证') {
+          const ctxB = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 41)
+          const rCnsB = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 42)
+          const rInvB = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'inv_1' }, 43)
+          obs4.taskBReadableIds = (ctxB.payload?.readableReports ?? []).map((r) => r.reportId)
+          obs4.taskBReadConsultBlocked = rCnsB.isError === true
+          obs4.taskBReadInvBlocked = rInvB.isError === true
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'task-b-done' }, turn)
+            events.onTurnEnd({ ok: true, response: 'task-b-done' }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
         if (resumeSessionId) {
           // 失败后第二次 followUp 走 resume 重建新 Run
           obs4.followUpPrompts.push(prompt)
+          const ctx2 = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 30)
+          obs4.run2ReadableIds = (ctx2.payload?.readableReports ?? []).map((r) => r.reportId)
           const oldRead = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 31)
-          obs4.oldConsultRejectedInNewRun = oldRead.isError === true
+          obs4.run2ConsultReadOk = !oldRead.isError && String(oldRead.payload?.content ?? '').includes('首 Run 咨询意见')
+          const seqRead = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1 }, 32)
+          obs4.run2DelegateSeqBlocked = seqRead.isError === true
+          const revSeq = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }, 33)
+          obs4.run2DelegateReviewBlocked = revSeq.isError === true
           obs4.lateInvReadResult = await readFullReportById(mcpEndpoint, 'inv_1', 4000)
           queueMicrotask(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: 'followup-resume-done' }, turn)
@@ -793,20 +835,26 @@ try {
           })
           return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
         }
-        // 首 Run 发起一次咨询，产生 cns_1_r1
-        await mcpCall(mcpEndpoint, 'agentdeck_consult_captain', { to: 'SpecCap', prompt: '首 Run 咨询' }, 1)
+        // 首 Run 发起一次派单 + 一次咨询，分别产生 #1 与 cns_1_r1
+        await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'DeepSeek', prompt: '首 Run 派单实现' }, 1)
+        await mcpCall(mcpEndpoint, 'agentdeck_consult_captain', { to: 'SpecCap', prompt: '首 Run 咨询' }, 2)
         queueMicrotask(() => {
-          events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-asked-consult' }, turn)
-          events.onTurnEnd({ ok: true, response: 'run1-asked-consult' }, turn)
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-asked-consult-and-delegate' }, turn)
+          events.onTurnEnd({ ok: true, response: 'run1-asked-consult-and-delegate' }, turn)
         })
-        let run1Turn = 1
         return {
           sessionId: sid,
           turnScoped: true,
           async send(content, nextTurn) {
-            run1Turn++
-            if (run1Turn === 2) {
-              // 首 Run 收到咨询回灌后结束 Run 1
+            if (content.includes('首 Run 咨询意见')) {
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-got-consult' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'run1-got-consult' }, nextTurn)
+              })
+              return
+            }
+            if (content.includes('RUN1_DELEGATE_PAYLOAD')) {
+              // 首 Run 收到派单结果后结束 Run 1
               queueMicrotask(() => {
                 events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-done' }, nextTurn)
                 events.onTurnEnd({ ok: true, response: 'run1-done' }, nextTurn)
@@ -907,7 +955,16 @@ try {
       && budgetMod.countCodepoints(platformAttachment) <= budgetMod.FEEDBACK_TOTAL_INJECT_MAX_CP,
       `发送失败未推进家族备注版本（二次追问仍收到备注增量）、迟到调查按节选附送且平台附加块总长 ≤12k（实际 ${budgetMod.countCodepoints(platformAttachment)} cp）`
     )
-    check(obs4.oldConsultRejectedInNewRun === true, '新 Run 严格隔离上一 Run 的 cns_1_r1（不可误读旧 Run 报告）')
+    check(
+      obs4.run2ConsultReadOk
+      && obs4.run2ReadableIds.includes('cns_1_r1')
+      && obs4.run2ReadableIds.includes('inv_1'),
+      `同任务 Run 2 可读取 Run 1 的 cns_1_r1，且 readableReports 含 cns_1_r1 与 inv_1（实际 ${JSON.stringify(obs4.run2ReadableIds)}）`
+    )
+    check(
+      obs4.run2DelegateSeqBlocked && obs4.run2DelegateReviewBlocked && !obs4.run2ReadableIds.includes('dlg_1'),
+      '派单 #seq 与审核窗严格不跨 Run 泄漏（Run 2 拒读 seq=1 且不可审）'
+    )
     check(
       obs4.lateInvReadResult?.ok === true && obs4.lateInvReadResult.text === lateInvOriginal,
       `新 Run 显式导入的迟到调查 inv_1 可经 agentdeck_read_report 逐字节无损还原全部 ${lateInvOriginal.length} 字`
@@ -918,6 +975,365 @@ try {
       fs.existsSync(lateFallbackFile) && fs.readFileSync(lateFallbackFile, 'utf8').includes(lateInvOriginal),
       '非 Git 工作区迟到调查无损落盘至 userData/reports/<realChildTaskId>.md'
     )
+
+    // 独立任务 Task B 绝不能读到 Run 1 的 cns_1_r1 或 inv_1
+    const taskB = taskService.createTask({ title: 'TaskB隔离验证', prompt: 'TASK_B_CHECK', workdir, backend: 'mock', agentId: 'lead' })
+    runner.enqueue(taskB)
+    const doneB = await waitForStatus(store, taskB.id, ['done', 'failed'])
+    check(
+      doneB.status === 'done'
+      && obs4.taskBReadConsultBlocked
+      && obs4.taskBReadInvBlocked
+      && !obs4.taskBReadableIds.includes('cns_1_r1')
+      && !obs4.taskBReadableIds.includes('inv_1'),
+      '独立任务 Task B 严格隔离，绝不能读到 Task A 的 cns_1_r1 或 inv_1'
+    )
+  }
+
+  // =========================================================================
+  // 场景 5：端到端复现问题 2 现场
+  //   - Run 1 开脑内会议期间 enqueuePendingFollowUp → Run 1 收尾 → Run 2 自动拉起可读 ccl_1_m1_r1
+  //   - Run 2 纪要回合中途 sendFollowUpNow 打断切入 Run 3 → Run 3 仍可读 ccl_1_m1_r1 且第 2 场会议得 ccl_2_m1_r1
+  //   - 独立任务 Task B 读 ccl_1_m1_r1 被拒且不泄露内容或磁盘路径
+  //   - 不存在 reportId 与模拟重启（内存清空仅留磁盘副本）给出明确副本路径/目录
+  // =========================================================================
+  console.log('5. 问题 2 端到端现场复现（enqueuePendingFollowUp + sendFollowUpNow + 防覆盖 + 跨任务隔离 + 重启路径兜底）：')
+  {
+    const dataDir = path.join(tmpDir, 's5-data')
+    const repoDir = path.join(tmpDir, 's5-repo')
+    const fallbackDir = path.join(tmpDir, 's5-fallback-reports')
+    fs.mkdirSync(dataDir, { recursive: true })
+    fs.mkdirSync(repoDir, { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'issue2\n')
+    execFileSync('git', ['add', '.'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: repoDir })
+
+    const store = new TaskStore(dataDir)
+    const team = [
+      { id: 'lead', name: 'Lead5', backend: 'mock', role: '领队', canDelegate: true, subordinates: [], consultants: ['astra'] },
+      { id: 'astra', name: 'Astra5', backend: 'mock', role: '专员', isCaptain: true, canDelegate: true, subordinates: [] }
+    ]
+
+    const c1R1Original = makeLongText('ISSUE2_COUNCIL_1_M1_R1', 25_600, 'I2C1')
+    const c2R1Original = makeLongText('ISSUE2_COUNCIL_2_M1_R1', 6_500, 'I2C2')
+    let releaseC1Member = null
+    let signalC1Started = null
+    const c1StartedPromise = new Promise((resolve) => { signalC1Started = resolve })
+    let signalRun2InSummary = null
+    const run2InSummaryPromise = new Promise((resolve) => { signalRun2InSummary = resolve })
+    let releaseRun2SummaryTurn = null
+
+    const obs5 = {
+      c1MemberTaskId: '',
+      c2MemberTaskId: '',
+      run2ReadableIds: [],
+      run2ReadC1: null,
+      run3ReadC1: null,
+      run3ReadC2: null,
+      run3ReadC1AfterC2: null,
+      run3MissingRes: null,
+      taskBReadC1Res: null,
+      run4RestartReadC1Res: null,
+      run4RestartMissingRes: null
+    }
+
+    const createMockBackend = (phaseTag) => ({
+      id: 'mock',
+      label: `Issue2Mock_${phaseTag}`,
+      supportsResume: true,
+      systemPromptMode: 'native',
+      delegationTransport: 'mcp',
+      probe: async () => ({ ok: true, detail: 'ok' }),
+      async start({ taskId, prompt, mcpEndpoint, turn, events, resumeSessionId }) {
+        const task = store.get(taskId)
+        const sid = resumeSessionId || `s5_${taskId}`
+        events.onSessionId?.(sid, turn)
+
+        if (task?.council) {
+          const isC1 = task.council.rolePrompt.includes('第一场红队议题')
+          if (isC1) {
+            obs5.c1MemberTaskId = taskId
+            signalC1Started?.()
+            await new Promise((resolve) => { releaseC1Member = resolve })
+          } else {
+            obs5.c2MemberTaskId = taskId
+          }
+          const reply = isC1 ? c1R1Original : c2R1Original
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: reply }, turn)
+            events.onTurnEnd({ ok: true, response: reply }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+
+        if (task?.consult) {
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'RUN2_CONSULT_SUMMARY_PAYLOAD' }, turn)
+            events.onTurnEnd({ ok: true, response: 'RUN2_CONSULT_SUMMARY_PAYLOAD' }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+
+        if (task?.title === 'TaskB_Issue2隔离') {
+          obs5.taskBReadC1Res = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'ccl_1_m1_r1' }, 501)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'task-b-done' }, turn)
+            events.onTurnEnd({ ok: true, response: 'task-b-done' }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+
+        if (prompt.includes('RUN4_AFTER_RESTART')) {
+          obs5.run4RestartReadC1Res = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'ccl_1_m1_r1' }, 540)
+          obs5.run4RestartMissingRes = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'inv_999' }, 541)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'run4-restart-done' }, turn)
+            events.onTurnEnd({ ok: true, response: 'run4-restart-done' }, turn)
+          })
+          return { sessionId: sid, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+
+        if (prompt.includes('RUN3_INTERRUPT_NOW')) {
+          // Run 3（被 sendFollowUpNow 打断后拉起）：仍能无损读 ccl_1_m1_r1，并开第 2 场会议得 ccl_2_m1_r1
+          obs5.run3ReadC1 = await readFullReportById(mcpEndpoint, 'ccl_1_m1_r1', 6000)
+          await mcpCall(mcpEndpoint, 'agentdeck_convene_council', {
+            topic: '第二场会议（防覆盖）',
+            rounds: 1,
+            members: [{ name: '架构红队2', prompt: '第二场红队议题' }]
+          }, 520)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'run3-convened-c2' }, turn)
+            events.onTurnEnd({ ok: true, response: 'run3-convened-c2' }, turn)
+          })
+          return {
+            sessionId: sid,
+            turnScoped: true,
+            async send(_c2, nextTurn) {
+              obs5.run3ReadC2 = await readFullReportById(mcpEndpoint, 'ccl_2_m1_r1', 6000)
+              obs5.run3ReadC1AfterC2 = await readFullReportById(mcpEndpoint, 'ccl_1_m1_r1', 6000)
+              obs5.run3MissingRes = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'ccl_99_m1_r1' }, 521)
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'run3-done' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'run3-done' }, nextTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+
+        // Run 1：召集第 1 场脑内会议（live session 延续到 Run 2 的 pendingFollowUp 自动发送）
+        await mcpCall(mcpEndpoint, 'agentdeck_convene_council', {
+          topic: '第一场会议（问题2复现）',
+          rounds: 1,
+          members: [{ name: '架构红队1', prompt: '第一场红队议题' }]
+        }, 500)
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-convened-c1' }, turn)
+          events.onTurnEnd({ ok: true, response: 'run1-convened-c1' }, turn)
+        })
+        let aborted = false
+        return {
+          sessionId: sid,
+          turnScoped: true,
+          async send(content, nextTurn) {
+            if (content.includes('RUN2_AUTO_PENDING_FOLLOWUP')) {
+              const ctx2 = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 510)
+              obs5.run2ReadableIds = (ctx2.payload?.readableReports ?? []).map((r) => r.reportId)
+              obs5.run2ReadC1 = await readFullReportById(mcpEndpoint, 'ccl_1_m1_r1', 6000)
+              await mcpCall(mcpEndpoint, 'agentdeck_consult_captain', { to: 'Astra5', prompt: '触发Run2纪要回合' }, 511)
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'run2-requested-consult' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'run2-requested-consult' }, nextTurn)
+              })
+              return
+            }
+            if (content.includes('RUN2_CONSULT_SUMMARY_PAYLOAD')) {
+              // 纪要回灌回合中途挂起，等待测试发起 sendFollowUpNow
+              signalRun2InSummary?.()
+              await new Promise((resolve) => { releaseRun2SummaryTurn = resolve })
+              if (!aborted) {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'run2-finished' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'run2-finished' }, nextTurn)
+              } else {
+                events.onTurnEnd({ ok: false, response: '', error: 'interrupted by sendFollowUpNow' }, nextTurn)
+              }
+              return
+            }
+            queueMicrotask(() => {
+              events.onEvent({ ts: Date.now(), kind: 'final', text: 'run1-summary-done' }, nextTurn)
+              events.onTurnEnd({ ok: true, response: 'run1-summary-done' }, nextTurn)
+            })
+          },
+          async stop() {
+            aborted = true
+            releaseRun2SummaryTurn?.()
+          },
+          async close() {
+            aborted = true
+            releaseRun2SummaryTurn?.()
+          }
+        }
+      }
+    })
+
+    const wireRunner = (theStore, tag) => {
+      const theRunner = new TaskRunner(
+        theStore,
+        new Map([['mock', createMockBackend(tag)]]),
+        () => ({ concurrency: 4, workerConcurrency: 4, mode: 'yolo', notify: false, consultMode: 'auto', maxConsultsPerTask: 4, maxCouncilsPerTask: 4 }),
+        () => {},
+        { send: () => {} }
+      )
+      const theTaskService = new TaskService({ store: theStore, defaultBackend: 'mock', getAgent: (id) => team.find((a) => a.id === id) })
+      theRunner.attachTeam(() => team)
+      theRunner.attachTaskService(theTaskService)
+      theRunner.attachFallbackReportsDir(fallbackDir)
+      const theCouncilService = new councilMod.InnerCouncilService({
+        store: new councilMod.InnerCouncilStore(dataDir),
+        taskStore: theStore,
+        getAgents: () => team,
+        listBackends: () => ['mock'],
+        createCouncilMemberTask: (input) => theStore.create(input),
+        enqueueTask: (t) => theRunner.enqueue(t),
+        followUpTask: (id, content, opts) => theRunner.followUp(id, content, opts),
+        cancelTask: (id) => theRunner.cancel(id),
+        hasPendingRetry: (id) => theRunner.hasPendingRetry(id),
+        supportsResume: () => true,
+        persistReportCopy: (input) => theRunner.persistFeedbackCopy({
+          sourceTaskId: input.sourceTaskId,
+          workdir: input.workdir,
+          turnSuffix: fbStoreMod.formatReportTurnSuffix(input.round),
+          markdown: fbStoreMod.buildFeedbackCopyMarkdown({
+            kind: 'council',
+            sourceTaskId: input.sourceTaskId,
+            title: input.title,
+            worker: input.worker,
+            status: input.status,
+            runId: input.runId,
+            groupId: input.councilId,
+            round: input.round,
+            finishedAt: input.finishedAt,
+            body: input.body
+          })
+        }),
+        pollIntervalMs: 25
+      })
+      theRunner.attachInnerCouncil(theCouncilService)
+      const theConsultService = new consultMod.ConsultService({
+        store: new consultMod.ConsultStore(dataDir),
+        taskStore: theStore,
+        getAgents: () => team,
+        createConsultTask: (input) => theTaskService.createTask({ ...input }, 'meeting'),
+        enqueueTask: (t) => theRunner.enqueue(t),
+        followUpTask: (id, content, opts) => theRunner.followUp(id, content, opts),
+        cancelTask: (id) => theRunner.cancel(id),
+        hasPendingRetry: (id) => theRunner.hasPendingRetry(id),
+        supportsResume: () => true,
+        hasUiClient: () => false,
+        pollIntervalMs: 25
+      })
+      theRunner.attachConsultService(theConsultService)
+      return { runner: theRunner, taskService: theTaskService }
+    }
+
+    const env1 = wireRunner(store, 'phase1')
+    const taskA = env1.taskService.createTask({
+      title: 'TaskA_Issue2复现',
+      prompt: '先开第一场脑内会议',
+      workdir: repoDir,
+      backend: 'mock',
+      agentId: 'lead'
+    })
+    env1.runner.enqueue(taskA)
+
+    // 会议期间用户发消息入队（enqueuePendingFollowUp）
+    await c1StartedPromise
+    const enq = await env1.runner.enqueuePendingFollowUp(taskA.id, 'RUN2_AUTO_PENDING_FOLLOWUP')
+    check(enq.ok === true && enq.queued === true, 'Run 1 脑内会议期间用户消息成功入队 pendingFollowUps')
+    releaseC1Member?.()
+
+    // 等待 Run 2 进入纪要回合（说明 Run 1 已收尾并自动 drain pendingFollowUps 拉起 Run 2）
+    await run2InSummaryPromise
+    check(
+      obs5.run2ReadableIds.includes('ccl_1_m1_r1')
+      && obs5.run2ReadC1?.ok === true
+      && obs5.run2ReadC1.text === c1R1Original,
+      `Run 2（pendingFollowUp 自动拉起）readableReports 含 ccl_1_m1_r1 且完整读回全部 ${c1R1Original.length} 字`
+    )
+
+    // Run 2 纪要回合中途 sendFollowUpNow 打断切入 Run 3
+    const sendNowRes = await env1.runner.sendFollowUpNow(taskA.id, { content: 'RUN3_INTERRUPT_NOW' })
+    check(sendNowRes.ok === true && sendNowRes.interrupted === true, 'sendFollowUpNow 在 Run 2 纪要回合中途打断并切入 Run 3')
+    const doneRun3 = await waitForStatus(store, taskA.id, ['done', 'failed', 'cancelled'])
+    check(doneRun3.status === 'done', `Run 3 正常完成（status=${doneRun3.status}, err=${doneRun3.error ?? ''}）`)
+    check(
+      obs5.run3ReadC1?.ok === true && obs5.run3ReadC1.text === c1R1Original,
+      'sendFollowUpNow 打断切入 Run 3 后仍完整读回 Run 1 的 ccl_1_m1_r1'
+    )
+    check(
+      obs5.run3ReadC2?.ok === true
+      && obs5.run3ReadC2.text === c2R1Original
+      && obs5.run3ReadC1AfterC2?.ok === true
+      && obs5.run3ReadC1AfterC2.text === c1R1Original,
+      'Run 3 新开第 2 场会议获分配 ccl_2_m1_r1，绝不覆盖 ccl_1_m1_r1'
+    )
+    check(
+      obs5.run3MissingRes?.isError === true
+      && Array.isArray(obs5.run3MissingRes.payload?.copyPaths)
+      && obs5.run3MissingRes.payload.copyPaths.some((p) => p.includes(obs5.c1MemberTaskId))
+      && typeof obs5.run3MissingRes.payload?.copyDir === 'string'
+      && String(obs5.run3MissingRes.payload?.error ?? '').includes('可改读本任务已落盘副本'),
+      '读取不存在的 reportId 时错误文案与返回体给出 Task A 落盘 copyPaths 与 copyDir'
+    )
+
+    // 另一独立任务 Task B 绝不读到 Task A 内容或副本路径
+    const taskB = env1.taskService.createTask({
+      title: 'TaskB_Issue2隔离',
+      prompt: '隔离验证',
+      workdir: repoDir,
+      backend: 'mock',
+      agentId: 'lead'
+    })
+    env1.runner.enqueue(taskB)
+    const doneB = await waitForStatus(store, taskB.id, ['done', 'failed'])
+    const serializedB = JSON.stringify(obs5.taskBReadC1Res?.payload ?? {})
+    check(
+      doneB.status === 'done'
+      && obs5.taskBReadC1Res?.isError === true
+      && !serializedB.includes(c1R1Original)
+      && !serializedB.includes(obs5.c1MemberTaskId)
+      && !obs5.taskBReadC1Res.payload?.copyPath
+      && !(obs5.taskBReadC1Res.payload?.copyPaths?.length),
+      '独立任务 Task B 调 read_report({ reportId: "ccl_1_m1_r1" }) 被拒，且绝不泄露 Task A 原文或副本路径'
+    )
+
+    await env1.runner.shutdown()
+
+    // 模拟重启：新建 TaskStore + TaskRunner（内存 archive 清空，仅留磁盘副本与持久化 councils.json）
+    const storeRestarted = new TaskStore(dataDir)
+    const env2 = wireRunner(storeRestarted, 'restarted')
+    const fuRestart = await env2.runner.followUp(taskA.id, 'RUN4_AFTER_RESTART')
+    check(fuRestart.ok === true, `模拟重启后 followUp 成功（err=${fuRestart.error ?? ''}）`)
+    check(
+      obs5.run4RestartReadC1Res?.isError === true
+      && String(obs5.run4RestartReadC1Res.payload?.copyPath ?? '').includes(`${obs5.c1MemberTaskId}.md`)
+      && String(obs5.run4RestartReadC1Res.payload?.error ?? '').includes('可改读磁盘副本')
+      && String(obs5.run4RestartReadC1Res.payload?.error ?? '').includes(`${obs5.c1MemberTaskId}.md`),
+      '模拟重启清空内存后读 ccl_1_m1_r1 返回精确磁盘副本 copyPath 与明确引导文案'
+    )
+    check(
+      obs5.run4RestartMissingRes?.isError === true
+      && Array.isArray(obs5.run4RestartMissingRes.payload?.copyPaths)
+      && obs5.run4RestartMissingRes.payload.copyPaths.some((p) => p.includes(obs5.c1MemberTaskId))
+      && typeof obs5.run4RestartMissingRes.payload?.copyDir === 'string'
+      && String(obs5.run4RestartMissingRes.payload?.error ?? '').includes('可改读本任务已落盘副本'),
+      '模拟重启后读未知 reportId 仍给出本任务磁盘 copyPaths 与 copyDir'
+    )
+    await env2.runner.shutdown()
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

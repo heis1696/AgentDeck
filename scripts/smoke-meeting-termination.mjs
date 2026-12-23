@@ -58,9 +58,16 @@ function makeBackend(cfg, log) {
   const stopMemos = new Map()
   const closeMemos = new Map()
   const respond = (agent, content) => {
-    const agree = (grounds = 'verified') => `<stance verdict="agree" grounds="${grounds}"/>`
-    if (agent === 'gamma') return `${content && content.includes('综合轮') ? '{"decisions":["ship"],"objections":[],"actionItems":[],"openQuestions":[]}' : '{"decisions":["hold"],"objections":[],"actionItems":[],"openQuestions":[]}'}\n${agree('accepted')}`
-    return agree()
+    if (content && content.includes('主持人归纳（triage）')) {
+      return '```json\n{"headline":"ship","consensus":[{"text":"ship","covers":[]}],"disputes":[],"suggestions":[],"actionItems":[],"openQuestions":[],"chairResponses":[]}\n```'
+    }
+    if (content && content.includes('最终定稿（verdict）')) {
+      return '```json\n{"headline":"ship","consensus":["ship"],"suggestions":[],"actionItems":[],"openQuestions":[],"chairResponses":[]}\n```'
+    }
+    if (content && content.includes('分歧回应（rebuttal）')) {
+      return '```json\n{"responses":[]}\n```'
+    }
+    return `独立意见（${agent}）\n\`\`\`json\n{"position":"agree","blocking":[],"suggestions":[]}\n\`\`\``
   }
   return {
     id: 'fake-term',
@@ -289,12 +296,14 @@ console.log('--- meeting guard regression: stop, delete-intent, revival and natu
     ]
   })
   cfg.turnGates.alpha = defer()
+  cfg.turnGates.beta = defer()
+  cfg.turnGates.gamma = defer()
   const started = controller.start(meeting.id)
-  await waitFor(() => store.list().some((t) => t.meetingId === meeting.id && t.status === 'running'), 'member execution in flight')
+  await waitFor(() => store.list().filter((t) => t.meetingId === meeting.id && t.status === 'running').length === 3, 'member executions in flight')
   const stopped = await controller.cancel(meeting.id)
   check(stopped.ok === true, 'meeting stop confirms every member execution exit via terminateTask')
   const membersAfterStop = store.list().filter((t) => t.meetingId === meeting.id)
-  check(membersAfterStop.length >= 1 && membersAfterStop.every((t) => t.status === 'cancelled'), 'in-flight member is cancelled')
+  check(membersAfterStop.length === 3 && membersAfterStop.every((t) => t.status === 'cancelled'), 'in-flight members are cancelled')
   check(runner.sessionCount() === 0, 'member session is stopped and closed after stop')
 
   const revival = await runner.followUp(membersAfterStop[0].id, 'continue anyway')
@@ -320,6 +329,8 @@ console.log('--- meeting guard regression: stop, delete-intent, revival and natu
   const after = await started
   check(after.meeting?.status === 'cancelled' && controller.get(meeting.id)?.stopState === undefined, 'meeting run settles into cancelled without a stuck stop state')
   delete cfg.turnGates.alpha
+  delete cfg.turnGates.beta
+  delete cfg.turnGates.gamma
 
   const meeting2 = controller.create({
     issueId: 'iss_end', topic: 'natural end', maxRounds: 1,
@@ -610,6 +621,8 @@ console.log('--- container projection failure cannot skip member termination ---
   meetingStore.update(meeting.id, { ownsIssue: true, containerTaskId: container.id })
   store.update(container.id, { meetingId: meeting.id, meetingTaskRole: 'container', parked: true })
   cfg.turnGates.alpha = defer()
+  cfg.turnGates.beta = defer()
+  cfg.turnGates.gamma = defer()
   const started = controller.start(meeting.id)
   await waitFor(() => store.list().some((t) => t.meetingId === meeting.id && t.status === 'running'), 'member execution in flight')
   const stopped = await controller.cancel(meeting.id)
@@ -617,6 +630,8 @@ console.log('--- container projection failure cannot skip member termination ---
   check(store.list().every((t) => t.meetingId !== meeting.id || t.status !== 'running'), 'member executions were still terminated')
   check(controller.get(meeting.id)?.stopState === undefined, 'stop settles cleanly despite projection errors')
   cfg.turnGates.alpha.resolve()
+  cfg.turnGates.beta.resolve()
+  cfg.turnGates.gamma.resolve()
   await started
   await runner.shutdown()
 }

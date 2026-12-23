@@ -68,7 +68,7 @@ function fixture(ownsIssue = true) {
       if (state.stopGate) await state.stopGate.promise
       const task = tasks.get(taskId)
       if (task && ['queued', 'running'].includes(task.status)) tasks.update(taskId, { status: 'cancelled' })
-      state.pending.get(taskId)?.resolve({ ok: true, finalText: 'late public response\n<stance verdict="agree" grounds="old"/>', taskId })
+      state.pending.get(taskId)?.resolve({ ok: true, finalText: 'late public response\n```json\n{"position":"old","blocking":[],"suggestions":[]}\n```', taskId })
       return { ok: true }
     },
     async deleteTaskData(meeting, owned) {
@@ -101,9 +101,9 @@ try {
   check(stopped.tasks.get(stopped.container.id).meetingTaskRole === 'container', 'fresh issue is a meeting-owned container')
   check(!stopped.controller.canRunTask(ordinary) && !stopped.controller.canRunTask(stopped.tasks.get(stopped.container.id)), 'ordinary assignment and container cannot execute on the meeting issue')
   const running = stopped.controller.start(stopped.meeting.id)
-  await waitFor(() => stopped.sends.length === 1)
+  await waitFor(() => stopped.sends.length === 3)
   const duplicate = await stopped.controller.start(stopped.meeting.id)
-  check(duplicate.ok && stopped.sends.length === 1, 'duplicate start does not send twice')
+  check(duplicate.ok && stopped.sends.length === 3, 'duplicate start does not send twice')
   const member = stopped.tasks.get(stopped.sends[0].taskId)
   const child = stopped.service.createChildTask({ parentTaskId: member.id, title: 'investigation', prompt: 'read', backend: 'fake' })
   check(child.meetingId === stopped.meeting.id && child.meetingTaskRole === 'investigation' && child.suppressIssue, 'investigation inherits trusted meeting ownership and remains internal')
@@ -115,14 +115,14 @@ try {
   stopped.stopGate.resolve()
   const outcome = await stopping
   await running
-  check(outcome.ok && stopped.sends.length === 1, 'stop drains the run without scheduling the next speaker')
+  check(outcome.ok && stopped.sends.length === 3, 'stop drains the run without scheduling the next stage')
   check(stopped.issues.comments(stopped.issue.id).length === 0, 'late public response cannot publish a comment')
-  check(stopped.controller.get(stopped.meeting.id).currentTurn === undefined, 'stopped meeting clears its active speaker')
+  check(stopped.controller.get(stopped.meeting.id).currentTurn === undefined && stopped.controller.get(stopped.meeting.id).currentTurns === undefined, 'stopped meeting clears its active speakers')
   check((await stopped.controller.cancel(stopped.meeting.id)).ok, 'repeated stop is idempotent')
 
   const failed = fixture()
   const pendingRun = failed.controller.start(failed.meeting.id)
-  await waitFor(() => failed.sends.length === 1)
+  await waitFor(() => failed.sends.length === 3)
   failed.failStop = true
   const failedDeletion = await failed.controller.delete(failed.meeting.id)
   check(!failedDeletion.ok && failed.controller.get(failed.meeting.id).stopState === 'failed', 'unconfirmed provider exit is a visible stop failure')
@@ -144,7 +144,7 @@ try {
   isolated.issues.addComment(isolated.issue.id, 'unrelated existing history')
   isolated.issues.addComment(isolated.issue.id, 'meeting mirror', { type: 'agent', id: 'alpha' }, { meetingId: isolated.meeting.id })
   const isolatedRun = isolated.controller.start(isolated.meeting.id)
-  await waitFor(() => isolated.sends.length === 1)
+  await waitFor(() => isolated.sends.length === 3)
   check((await isolated.controller.delete(isolated.meeting.id)).ok, 'attached meeting deletes its own internal records')
   await isolatedRun
   check(isolated.issues.get(isolated.issue.id) && isolated.tasks.get(isolated.container.id), 'attached issue and ordinary task history are retained')
@@ -154,7 +154,7 @@ try {
 
   const interrupted = fixture()
   const interruptedRun = interrupted.controller.start(interrupted.meeting.id)
-  await waitFor(() => interrupted.sends.length === 1)
+  await waitFor(() => interrupted.sends.length === 3)
   interrupted.failAfterTasks = true
   const interruptedDelete = await interrupted.controller.delete(interrupted.meeting.id)
   await interruptedRun
@@ -163,7 +163,7 @@ try {
   interrupted.recover()
   await waitFor(() => !interrupted.controller.get(interrupted.meeting.id))
   check(!interrupted.issues.get(interrupted.issue.id), 'restart continues deletion without restoring a container task')
-  check(interrupted.sends.length === 1, 'deletion recovery never starts a replacement execution')
+  check(interrupted.sends.length === 3, 'deletion recovery never starts a replacement execution')
 
   if (process.exitCode) throw new Error('meeting lifecycle regression failed')
   console.log('PASS meeting lifecycle: ownership, early fencing, late results, isolation, failure retry and deletion recovery')

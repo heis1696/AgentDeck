@@ -283,17 +283,23 @@ export class MeetingStore {
     if (!Number.isInteger(maxInnerTurns) || maxInnerTurns < 1) throw new Error('maxInnerTurns 必须是正整数')
     if (!Number.isFinite(maxDurationMs) || maxDurationMs < 1) throw new Error('maxDurationMs 必须是正数')
     if (!Number.isInteger(noProgressCap) || noProgressCap < 1) throw new Error('noProgressCap 必须是正整数')
+    if (input.maxSpeeches !== undefined && (!Number.isInteger(input.maxSpeeches) || input.maxSpeeches < 1)) throw new Error('maxSpeeches 必须是正整数')
+    if (input.maxTokens !== undefined && (!Number.isInteger(input.maxTokens) || input.maxTokens < 1)) throw new Error('maxTokens 必须是正整数')
+    const brief = input.brief?.trim() || undefined
     const now = Date.now()
     const meeting: Meeting = {
       id: this.id('meeting'),
       issueId: input.issueId.trim(),
       topic: input.topic.trim(),
+      ...(brief ? { brief } : {}),
       participants: input.participants.map((participant) => ({ ...participant })),
       status: 'draft',
       round: 0,
       maxRounds,
       maxInnerTurns,
       maxDurationMs,
+      ...(input.maxSpeeches !== undefined ? { maxSpeeches: input.maxSpeeches } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens, tokenBudgetStep: input.maxTokens } : {}),
       minutes: [],
       noProgress: 0,
       noProgressCap,

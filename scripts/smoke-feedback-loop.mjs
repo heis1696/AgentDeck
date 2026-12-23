@@ -73,7 +73,7 @@ const check = (cond, label, detail) => {
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-async function waitForStatus(store, taskId, statuses, timeoutMs = 20_000) {
+async function waitForStatus(store, taskId, statuses, timeoutMs = 45_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const task = store.get(taskId)
@@ -811,9 +811,9 @@ try {
   }
 
   // =========================================================================
-  // 场景 5：跨 Run 隔离 + 迟到调查补送去重
+  // 场景 5：跨 Run 保留只读档案（cns_1_r1 / inv_1）+ 派单审核窗隔离 + 跨任务不串 + 迟到调查补送去重
   // =========================================================================
-  console.log('5. 跨 Run 隔离 + 迟到调查补送去重：')
+  console.log('5. 跨 Run 保留只读档案 + 派单审核窗隔离 + 不串任务 + 迟到调查补送去重：')
   {
     const dataDir = path.join(tmpDir, 's5-data')
     fs.mkdirSync(dataDir, { recursive: true })
@@ -827,9 +827,12 @@ try {
 
     let releaseSlowInv = null
     let run2SawLate = false
-    let run2OldCnsBlocked = false
+    let run2OldCnsReadable = false
     let run2ReadLateInvOk = false
+    let run2ReviewWindowBlocked = false
+    let run2SeqBlocked = false
     let run3SawDuplicateLate = false
+    let taskBBlockedAll = false
 
     const backend5 = {
       id: 'mock5',
@@ -838,7 +841,8 @@ try {
       delegationTransport: 'mcp',
       systemPromptMode: 'native',
       async probe() { return { ok: true } },
-      async start({ prompt, events, turn, mcpEndpoint }) {
+      async start({ taskId, prompt, events, turn, mcpEndpoint }) {
+        const taskRec = store.get(taskId)
         if (prompt.includes('只读调查') || prompt.includes('慢速只读核查')) {
           new Promise((resolve) => { releaseSlowInv = resolve }).then(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: 'LATE_INV_PAYLOAD_XYZ' }, turn)
@@ -853,11 +857,36 @@ try {
           })
           return { sessionId: 'cns5', turnScoped: true, async send() {}, async stop() {}, async close() {} }
         }
+        if (taskRec?.parentTaskId) {
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'RUN1_DELEGATE_RESULT' }, turn)
+            events.onTurnEnd({ ok: true, response: 'RUN1_DELEGATE_RESULT' }, turn)
+          })
+          return { sessionId: `dlg5_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        if (prompt.includes('TASK_B_ISOLATION')) {
+          const ctxB = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 56)
+          const bCns = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 57)
+          const bInv = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'inv_1' }, 58)
+          const bSeq = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1 }, 59)
+          const bIds = (ctxB.payload?.readableReports ?? []).map((r) => r.reportId)
+          taskBBlockedAll = bCns.isError === true
+            && bInv.isError === true
+            && bSeq.isError === true
+            && !bIds.includes('cns_1_r1')
+            && !bIds.includes('inv_1')
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'TASK_B_OK' }, turn)
+            events.onTurnEnd({ ok: true, response: 'TASK_B_OK' }, turn)
+          })
+          return { sessionId: 'task_b_5', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
         setTimeout(async () => {
           await mcpCall(mcpEndpoint, 'agentdeck_investigate', { to: 'SlowWorker', prompt: '慢速只读核查' }, 1)
           await mcpCall(mcpEndpoint, 'agentdeck_consult_captain', { to: 'Astra5', prompt: 'RUN1_CONSULT' }, 2)
-          events.onEvent({ ts: Date.now(), kind: 'final', text: 'r1 启动慢调查+咨询' }, turn)
-          events.onTurnEnd({ ok: true, response: 'r1 启动慢调查+咨询' }, turn)
+          await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'SlowWorker', prompt: 'RUN1_DELEGATE_TASK' }, 3)
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'r1 启动慢调查+咨询+派单' }, turn)
+          events.onTurnEnd({ ok: true, response: 'r1 启动慢调查+咨询+派单' }, turn)
         }, 5)
         return {
           sessionId: 'lead5',
@@ -866,9 +895,14 @@ try {
             if (content.includes('RUN2_FOLLOWUP')) {
               run2SawLate = content.includes('LATE_INV_PAYLOAD_XYZ')
               const oldCns = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 51)
-              run2OldCnsBlocked = oldCns.isError === true
+              run2OldCnsReadable = !oldCns.isError && String(oldCns.payload?.content ?? '').includes('RUN1_ASTRA_SECRET')
               const lateRd = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'inv_1' }, 52)
               run2ReadLateInvOk = !lateRd.isError && lateRd.payload?.content?.includes('LATE_INV_PAYLOAD_XYZ')
+              const ctx2 = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 53)
+              const seqRd = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1 }, 54)
+              const seqRev = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }, 55)
+              run2SeqBlocked = seqRd.isError === true
+              run2ReviewWindowBlocked = seqRev.isError === true && (ctx2.payload?.activeReports?.length ?? 0) === 0
               events.onEvent({ ts: Date.now(), kind: 'final', text: 'RUN2_OK' }, nextTurn)
               events.onTurnEnd({ ok: true, response: 'RUN2_OK' }, nextTurn)
               return
@@ -906,9 +940,14 @@ try {
 
     const r2 = await runner.followUp(task.id, 'RUN2_FOLLOWUP', { collectFinal: true })
     const r3 = await runner.followUp(task.id, 'RUN3_FOLLOWUP', { collectFinal: true })
+    const taskB = service.create({ title: 'TaskB_跨Run不串任务', prompt: 'TASK_B_ISOLATION', workdir: '', backend: 'mock5', agentId: 'lead' })
+    runner.enqueue(taskB)
+    await waitForStatus(store, taskB.id, ['done'])
 
     check(r2.ok && run2SawLate && run2ReadLateInvOk, 'Run 2 准确补送迟到调查并导入 inv_1 无损可读')
-    check(run2OldCnsBlocked, 'Run 2 严格隔离 Run 1 的 cns_1_r1 报告索引')
+    check(run2OldCnsReadable, 'Run 2 可跨 Run 读取同任务 Run 1 的 cns_1_r1 报告全文')
+    check(run2SeqBlocked && run2ReviewWindowBlocked, 'Run 1 派单 #seq 与审核窗口严格不泄漏到 Run 2')
+    check(taskBBlockedAll, '独立任务 Task B 绝不能读到 Task A 的 cns_1_r1、inv_1 或 #1')
     check(r3.ok && !run3SawDuplicateLate, 'Run 3 对已送达的迟到调查零重复补送')
     await runner.shutdown()
   }

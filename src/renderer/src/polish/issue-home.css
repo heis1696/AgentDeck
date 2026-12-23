@@ -213,7 +213,6 @@
   .issue-home .workspace-types button svg { flex: 0 0 auto; }
   .issue-home .workspace-actions { justify-content: stretch; }
   .issue-home .workspace-actions .btn { flex: 1; min-width: 0; }
-  .issue-home .meeting-selects { grid-template-columns: 1fr; gap: 8px; }
 }
 @media (max-width: 420px) {
   .issue-home .suggest-row { display: grid; grid-template-columns: 1fr; }

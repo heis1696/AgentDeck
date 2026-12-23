@@ -1,0 +1,30 @@
+/* 会议 v2 创建表单：参会成员选择器（WorkspaceView 与 MeetingPanel 共用）。
+   布局对齐 docs/plan/meeting-v2-prototype.html 的 .seat；色值与字号只引用 tokens.css 令牌。 */
+
+.meeting-picker { display: grid; gap: 8px; min-width: 0; }
+.meeting-picker .mt-label { color: var(--text-dim); font-size: var(--text-caption); }
+.meeting-picker .mt-seat { display: grid; grid-template-columns: minmax(0, 170px) minmax(0, 1fr) auto auto; align-items: center; gap: 8px; }
+.meeting-picker .mt-seat select,
+.meeting-picker .mt-focus { width: 100%; min-width: 0; min-height: 32px; padding: 4px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text); }
+.meeting-picker .mt-seat select:focus-visible,
+.meeting-picker .mt-focus:focus-visible { outline: none; border-color: var(--border-focus); box-shadow: var(--focus-halo); }
+.meeting-picker .mt-seat select[aria-invalid='true'],
+.meeting-picker .mt-focus[aria-invalid='true'] { border-color: var(--status-failed); }
+.meeting-picker .mt-seat .btn { min-height: 32px; white-space: nowrap; }
+.meeting-picker .mt-seat .btn[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+html:root .meeting-picker .btn.quiet { border-color: transparent; background: transparent; color: var(--accent); box-shadow: none; }
+html:root .meeting-picker .btn.quiet:hover:not(:disabled) { background: var(--bg-hover); border-color: transparent; }
+.meeting-picker .btn:disabled { opacity: 0.5; cursor: default; }
+.meeting-picker .mt-add { justify-self: start; }
+.meeting-picker .mt-hint { color: var(--text-dim); font-size: var(--text-caption); font-variant-numeric: tabular-nums; }
+.meeting-picker .mt-error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--status-failed-fg); font-size: var(--text-caption); }
+
+/* 浮窗窄栏（compact）：席位行收为三列，关注点独占第二行 */
+.meeting-picker.compact .mt-seat { grid-template-columns: minmax(0, 1fr) auto auto; }
+.meeting-picker.compact .mt-focus { grid-column: 1 / -1; grid-row: 2; }
+
+/* 窄窗（≤640px）：与 compact 同款折叠 */
+@media (max-width: 640px) {
+  .meeting-picker .mt-seat { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .meeting-picker .mt-focus { grid-column: 1 / -1; grid-row: 2; }
+}

@@ -64,6 +64,8 @@ export interface OfficeFollowUpResult {
   finalText?: string
   /** 本次操作实际使用的会话任务（共享办公室或会议成员会话）。 */
   taskId?: string
+  /** 远端会话已销毁或恢复失败（提示会议控制器清掉失效 sessionId 并以全量上下文重建一次）。 */
+  sessionInvalid?: boolean
 }
 
 export interface OfficeDeliveryResult extends OfficeFollowUpResult {
@@ -93,6 +95,38 @@ export interface OfficeSessionOptions {
 /** 取消检查：signal 已中止就抛出（排队/建单/入队/等待/发送前后共用同一道闸）。 */
 function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
   if (signal?.aborted) throw new Error(message)
+}
+
+/** 将异步操作与 AbortSignal 竞争：signal 中止立即拒绝，并吞掉落后 promise 的晚到异常防止 unhandledRejection。 */
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    void promise.then(() => {}, () => {})
+    return Promise.reject(new Error(message))
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      reject(new Error(message))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      }
+    )
+  })
 }
 
 export interface OfficeRunner {
@@ -210,6 +244,15 @@ export class AgentSessionRegistry {
     return this.pickKey(agentId).existing ?? this.legacyLookup(agentId)
   }
 
+  /** 清除已失效的底层 provider sessionId（远端会话销毁/恢复失败后供下一次 ensure 重新引导）。 */
+  invalidateSession(agentId: string, meetingId?: string): Task | null {
+    const task = this.get(agentId, meetingId)
+    if (!task) return null
+    const updated = this.store.update(task.id, { sessionId: undefined, terminatedRunId: undefined })
+    if (updated) this.note(task.id, '↻ 远端会话已失效，已清除 sessionId 等待重新引导')
+    return updated ?? task
+  }
+
   /** Create/recover a session task and make sure its bootstrap turn finished.
    *  不带 meetingId：共享咨询办公室，含旧键迁移收养（行为与历史版本一致）。
    *  带 meetingId：该会议的成员会话——suppressIssue + officeAgentId（沿用办公室执行协议）
@@ -304,7 +347,7 @@ export class AgentSessionRegistry {
     if (task.status === 'queued' || needsBootstrap) {
       throwIfAborted(signal, `会话操作已取消（${agent.name}）`)
       if (needsBootstrap) {
-        const rebooted = this.store.update(task.id, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, runId: undefined, executionOwner: undefined })
+        const rebooted = this.store.update(task.id, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, runId: undefined, executionOwner: undefined, terminatedRunId: undefined })
         if (rebooted) {
           this.note(task.id, '↻ 会话首回合未建立会话（无 sessionId），重新引导会话启动')
           task = rebooted
@@ -337,15 +380,19 @@ export class AgentSessionRegistry {
       const task = await this.ensure(agent.id, { meetingId, workdir: opts?.workdir, signal })
       throwIfAborted(signal, `会话回合已取消（${task.id}）：收到中止信号，不得恢复会话`)
       // 只传回合协议开关：meetingId/workdir/signal 是注册表内部范围，不进入 runner 协议（且绝不传递 origin）
-      const result = await this.runner.followUp(task.id, content, {
-        collectFinal: opts?.collectFinal ?? true,
-        consultDepth: opts?.consultDepth ?? 0,
-        ...(opts?.onExecution ? { onExecution: opts.onExecution } : {}),
-        ...(opts?.meetingTurn ? { meetingTurn: true } : {})
-      })
+      const result = await raceWithAbortSignal(
+        this.runner.followUp(task.id, content, {
+          collectFinal: opts?.collectFinal ?? true,
+          consultDepth: opts?.consultDepth ?? 0,
+          ...(opts?.onExecution ? { onExecution: opts.onExecution } : {}),
+          ...(opts?.meetingTurn ? { meetingTurn: true } : {})
+        }),
+        signal,
+        `会话回合已取消（${task.id}）：发送期间收到中止信号，结果不作数`
+      )
       throwIfAborted(signal, `会话回合已取消（${task.id}）：发送期间收到中止信号，结果不作数`)
       return { ...result, taskId: task.id }
-    })
+    }, signal, `排队等待期间已取消（${agent.name}）`)
   }
 
   async ensureOffice(agentId: string, options?: { workdir?: string; signal?: AbortSignal }): Promise<Task> { return this.ensure(agentId, options) }
@@ -506,13 +553,19 @@ export class AgentSessionRegistry {
     }
   }
 
-  private async withLock<T>(agentId: string, action: () => Promise<T>): Promise<T> {
+  private async withLock<T>(agentId: string, action: () => Promise<T>, signal?: AbortSignal, abortMessage = '排队等待期间已取消'): Promise<T> {
     const previous = this.locks.get(agentId) ?? Promise.resolve()
     let release!: () => void
     const current = new Promise<void>((resolve) => { release = resolve })
     const chain = previous.then(() => current)
     this.locks.set(agentId, chain)
-    await previous
+    try {
+      await raceWithAbortSignal(previous, signal, abortMessage)
+    } catch (error) {
+      release()
+      if (this.locks.get(agentId) === chain) this.locks.delete(agentId)
+      throw error
+    }
     try {
       return await action()
     } finally {

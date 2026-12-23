@@ -31,14 +31,16 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [councilMod, sharedCouncilMod, mcpMod, promptsMod, validationMod, { TaskStore }, { TaskRunner }] = await Promise.all([
+const [councilMod, sharedCouncilMod, mcpMod, promptsMod, validationMod, { TaskStore }, { TaskRunner }, fbPipelineMod, monitorMod] = await Promise.all([
   bundle('src/main/inner-council.ts', 'inner-council.cjs'),
   bundle('src/shared/inner-council.ts', 'shared-inner-council.cjs'),
   bundle('src/main/mcp-delegation-server.ts', 'mcp-delegation-server.cjs'),
   bundle('src/main/prompts/index.ts', 'prompts.cjs'),
   bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs'),
   bundle('src/main/store.ts', 'store.cjs'),
-  bundle('src/main/runner.ts', 'runner.cjs')
+  bundle('src/main/runner.ts', 'runner.cjs'),
+  bundle('src/main/execution/feedback-pipeline.ts', 'feedback-pipeline.cjs'),
+  bundle('src/main/execution/monitor/index.ts', 'monitor.cjs')
 ])
 
 let failures = 0
@@ -798,6 +800,359 @@ try {
     }))
     const migStore = new TaskStore(migDir)
     check(migStore.get('t_valid')?.council?.memberName === '红队' && migStore.get('t_bad')?.council === undefined, 'TaskStore 迁移保留合法 council 元数据并剥除残缺数据')
+  }
+
+  // ================= 6. 第 2 轮真实状态抬头 + 串行自动重试一次 =================
+  console.log('6. 第 2 轮真实状态抬头与串行自动重试：')
+  {
+    // 轻量直连 harness：直接驱动 InnerCouncilService 的 R1→R2 并行→串行重试链路（绕开 MCP Runner）
+    const buildRetryHarness = ({ name, followUp, parentActiveFn, clock, roundTimeoutMs, pollIntervalMs = 15, supportsResume, membersCount = 3 }) => {
+      const dir = path.join(tmpDir, `r2retry-${name}`)
+      fs.mkdirSync(dir, { recursive: true })
+      const store = new TaskStore(dir)
+      const councilStore = new councilMod.InnerCouncilStore(dir)
+      const calls = []
+      const cancelledTaskIds = []
+      let activeCount = 0
+      const svc = new councilMod.InnerCouncilService({
+        store: councilStore,
+        taskStore: store,
+        getAgents: () => [],
+        listBackends: () => ['claude'],
+        createCouncilMemberTask: (input) => store.create(input),
+        enqueueTask: () => {},
+        followUpTask: async (taskId, content, o) => {
+          const entry = { taskId, startedActive: activeCount, order: calls.length }
+          calls.push(entry)
+          activeCount++
+          try {
+            return await followUp(taskId, entry, o)
+          } finally {
+            activeCount--
+            entry.endedActive = activeCount
+          }
+        },
+        cancelTask: async (id) => { cancelledTaskIds.push(id); store.updateIf(id, {}, { status: 'cancelled', endedAt: Date.now() }) },
+        hasPendingRetry: () => false,
+        supportsResume: supportsResume ?? (() => true),
+        ...(clock ? { clock } : {}),
+        ...(roundTimeoutMs !== undefined ? { roundTimeoutMs } : {}),
+        pollIntervalMs
+      })
+      const parent = store.create({ title: `R2 重试宿主 ${name}`, prompt: 'p', workdir: dir, backend: 'claude' })
+      store.update(parent.id, { status: 'running', runId: `run_${name}` })
+      const start = svc.startCouncil({
+        parentTaskId: parent.id,
+        parentRunId: `run_${name}`,
+        ...(parentActiveFn ? { isParentActive: parentActiveFn } : {}),
+        request: {
+          topic: `R2 重试场景 ${name}`,
+          rounds: 2,
+          members: Array.from({ length: membersCount }, (_, i) => ({ name: `成员${i + 1}`, prompt: `p${i + 1}` }))
+        }
+      })
+      if (!start.ok) throw new Error(`startCouncil failed: ${start.error}`)
+      // R1：全员立即完成并留下会话（syncRound1Members 在首轮等待轮询中同步为 done + response）
+      for (const m of start.council.members) {
+        store.update(m.taskId, { status: 'done', result: `第1轮观点(${m.name})`, sessionId: `s_${m.taskId}`, endedAt: Date.now() })
+      }
+      const taskByMember = new Map(start.council.members.map((m) => [m.taskId, m.name]))
+      const callsByMember = () => {
+        const counts = new Map()
+        for (const c of calls) counts.set(c.taskId, (counts.get(c.taskId) ?? 0) + 1)
+        return counts
+      }
+      return { store, councilStore, svc, calls, cancelledTaskIds, start, taskByMember, callsByMember }
+    }
+
+    const waitForCouncilSettled = async (svc, councilId, timeoutMs = 15_000) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const rec = svc.get(councilId)
+        if (rec && rec.status !== 'running') return rec
+        await wait(10)
+      }
+      throw new Error(`timeout waiting council ${councilId} to settle`)
+    }
+
+    /** 按最终记录构造 runner.ts 同构的 buildCouncilFeedbackPlan 输入（R1 报告 + R2 报告/失败注记） */
+    const specFromRecord = (rec) => ({
+      councilId: rec.id,
+      topic: rec.topic,
+      plannedRounds: rec.plannedRounds,
+      status: rec.status === 'done' || rec.status === 'cancelled' || rec.status === 'failed' ? rec.status : 'done',
+      canDispatchWorker: false,
+      members: rec.members.map((m) => ({
+        name: m.name,
+        backend: m.backend,
+        status: m.status,
+        ...(m.error ? { error: m.error } : {}),
+        round1Report: { reportId: `r1_${m.id}`, status: m.rounds[0]?.status ?? 'done' },
+        ...(m.rounds[1]?.status === 'failed' ? { round2FailedNote: m.rounds[1]?.error || '第 2 轮交叉质询失败' } : {}),
+        ...(m.rounds[1]?.status === 'done' ? { round2Report: { reportId: `r2_${m.id}`, status: 'done' } } : {})
+      }))
+    })
+    const planHeaderText = (spec) => {
+      const plan = fbPipelineMod.buildCouncilFeedbackPlan([spec], 'prompt')
+      return plan.assemblePrompt({ bodyText: '', batchIndex: 0, batchCount: 1, itemModes: [], familyNotesDelta: '', anchor: '' })
+    }
+
+    // ---- 场景 1：第 2 轮全失败（R1 全成功、R2 均 503）→ 3 人并行失败 + 3 人串行重试仍失败 ----
+    {
+      let seq = 0
+      const h = buildRetryHarness({
+        name: 'all-fail',
+        followUp: async () => { seq++; return { ok: false, error: `HTTP 503 #${seq}` } }
+      })
+      const rec = await waitForCouncilSettled(h.svc, h.start.council.id)
+      check(rec.status === 'done', '场景1：第 2 轮全失败后整体仍为 done（第 1 轮观点保留）')
+      check(h.calls.length === 6, `场景1：并行 3 次 + 串行重试 3 次共 6 次 followUpTask（实际 ${h.calls.length}）`)
+      check(
+        h.calls.slice(0, 3).map((c) => c.startedActive).join(',') === '0,1,2'
+        && h.calls.slice(3).every((c) => c.startedActive === 0),
+        '场景1：重试阶段并发度严格为 1（每位成员必须在上一位结束后才启动）'
+      )
+      check(
+        rec.members.length === 3 && rec.members.every((m) => m.rounds[0]?.status === 'done' && (m.rounds[0]?.response ?? '').includes('第1轮观点')),
+        '场景1：3 位成员第 1 轮观点全部保留'
+      )
+      check(
+        rec.members.every((m) => m.rounds[1]?.status === 'failed' && (m.error ?? '').includes('HTTP 503')),
+        '场景1：第 2 轮失败如实落在成员 error 与 rounds[1]'
+      )
+      check(
+        rec.members.every((m) => (m.error.match(/自动重试 1 次仍失败/g) ?? []).length === 1),
+        '场景1：错误注明（自动重试 1 次仍失败）且不重复拼接'
+      )
+      check(
+        (rec.summaryText ?? '').includes('计划 2 轮，第 2 轮 3 人均失败，以下只有第 1 轮独立意见，未经交叉质询')
+        && !(rec.summaryText ?? '').includes('状态：已完成'),
+        '场景1：summaryText 抬头如实写「计划 2 轮，第 2 轮 3 人均失败」且不含「状态：已完成」'
+      )
+      check(
+        planHeaderText(specFromRecord(rec)).includes('计划 2 轮，第 2 轮 3 人均失败，以下只有第 1 轮独立意见，未经交叉质询')
+        && !planHeaderText(specFromRecord(rec)).includes('状态：已完成'),
+        '场景1：buildCouncilFeedbackPlan 抬头与 summaryText 同口径（真实状态抬头）'
+      )
+      const summary = sharedCouncilMod.summarizeCouncilCompletion({
+        plannedRounds: 2,
+        status: 'done',
+        members: rec.members.map((m) => ({ status: m.status, round1Status: m.rounds[0]?.status, round2Status: m.rounds[1]?.status }))
+      })
+      check(
+        summary.round2Done === 0 && summary.round2Failed === 3 && summary.round2AllUnfinished === true
+        && summary.roundLabel === '计划 2 轮'
+        && summary.uiStatusLabel === '仅完成第 1 轮（第 2 轮 3 人均失败）'
+        && (summary.uiRound2Warning ?? '').includes('第 2 轮交叉质询 3 人均失败')
+        && (summary.uiRound2Warning ?? '').includes('未经交叉质询'),
+        '场景1：summarizeCouncilCompletion 的 uiStatusLabel / uiRound2Warning 明确指出第 2 轮未完成'
+      )
+      check(
+        (rec.members[0].rounds[0]?.response ?? '').includes('第1轮观点(成员1)') && (rec.summaryText ?? '').includes('第1轮观点(成员1)'),
+        '场景1：第 1 轮已有观点保留在纪要中'
+      )
+    }
+
+    // ---- 场景 2：第 2 轮部分失败（2 成功 1 始终失败）→ 仅失败的那 1 人串行重试 1 次 ----
+    {
+      const failingTaskId = new Set()
+      const h = buildRetryHarness({
+        name: 'partial-fail',
+        followUp: async (taskId) => {
+          if (failingTaskId.has(taskId)) return { ok: false, error: 'HTTP 503 persist' }
+          return { ok: true, finalText: `第2轮收敛(${h.taskByMember.get(taskId)})` }
+        }
+      })
+      const m3 = h.start.council.members[2]
+      failingTaskId.add(m3.taskId)
+      const rec = await waitForCouncilSettled(h.svc, h.start.council.id)
+      check(h.calls.length === 4, `场景2：仅对失败的 1 人串行重试 1 次，总调用 4 次（实际 ${h.calls.length}）`)
+      const counts = h.callsByMember()
+      check(counts.get(m3.taskId) === 2 && h.calls[3].taskId === m3.taskId && h.calls[3].startedActive === 0, '场景2：第 4 次调用是成员 3 的串行重试且并发度为 1')
+      check(rec.status === 'done', '场景2：整体 done')
+      check(
+        rec.members[0].rounds[1]?.status === 'done' && rec.members[1].rounds[1]?.status === 'done' && rec.members[2].rounds[1]?.status === 'failed',
+        '场景2：2 人第 2 轮完成、1 人失败'
+      )
+      const header = planHeaderText(specFromRecord(rec))
+      check(
+        header.includes('2/3 人完成交叉质询') && header.includes('1 人失败') && !header.includes('状态：已完成'),
+        `场景2：抬头明确写清 2/3 人完成、1 人失败且不含「状态：已完成」`
+      )
+      check(
+        (rec.summaryText ?? '').includes('计划 2 轮，第 2 轮部分完成（2/3 人完成交叉质询，1 人失败，未完成成员仅保留第 1 轮独立意见）'),
+        '场景2：summaryText 抬头同口径写明部分完成'
+      )
+    }
+
+    // ---- 场景 3：并行 503 全失败、串行重试后全部成功 → 抬头恢复「2 轮 ｜ 已完成」 ----
+    {
+      const h = buildRetryHarness({
+        name: 'retry-recovers',
+        followUp: async (taskId, entry) => entry.order < 3
+          ? { ok: false, error: 'HTTP 503 first-parallel' }
+          : { ok: true, finalText: `第2轮收敛重试成功(${h.taskByMember.get(taskId)})` }
+      })
+      const rec = await waitForCouncilSettled(h.svc, h.start.council.id)
+      check(h.calls.length === 6 && h.calls.slice(3).every((c) => c.startedActive === 0), '场景3：3 人首轮并发失败后重试严格串行执行（共 6 次调用）')
+      check(rec.status === 'done' && rec.members.every((m) => m.rounds[1]?.status === 'done'), '场景3：重试后所有成员 rounds[1] 全部 done')
+      check(rec.members.every((m) => m.error === undefined), '场景3：重试成功后成员顶层残留 error 已清除')
+      check(
+        rec.members.every((m) => (m.rounds[1]?.response ?? '').includes('重试成功')),
+        '场景3：R2 响应已落成员记录'
+      )
+      const raws = h.svc.getRawMemberOutputs(rec.id)
+      check(raws.length === 3 && raws.every((r) => r.round2?.status === 'done' && (r.round2.fullText ?? '').includes('重试成功')), '场景3：R2 原始输出就绪（getRawMemberOutputs）')
+      check(
+        (rec.summaryText ?? '').includes('轮次：2 轮 ｜ 状态：已完成') && !(rec.summaryText ?? '').includes('计划 2 轮'),
+        '场景3：全成功后抬头恢复为「轮次：2 轮 ｜ 状态：已完成」（旧文案零回归）'
+      )
+      const summary = sharedCouncilMod.summarizeCouncilCompletion({
+        plannedRounds: 2,
+        status: 'done',
+        members: rec.members.map((m) => ({ status: m.status, round1Status: m.rounds[0]?.status, round2Status: m.rounds[1]?.status }))
+      })
+      check(summary.round2Done === 3 && summary.uiStatusLabel === '已收束 · 2 轮' && summary.uiRound2Warning === undefined, '场景3：全成功 uiStatusLabel 沿用旧文案且无 R2 告警')
+    }
+
+    // ---- 场景 4：重试期间 cancelCouncil → 第 2/3 人绝不被重试、会议 cancelled、R1 观点保留 ----
+    {
+      let releaseRetry
+      const gate = new Promise((resolve) => { releaseRetry = resolve })
+      const h = buildRetryHarness({
+        name: 'cancel-during-retry',
+        followUp: async (taskId, entry) => {
+          if (entry.order < 3) return { ok: false, error: 'HTTP 503 parallel' }
+          await gate
+          return { ok: false, error: 'cancelled-after-gate' }
+        }
+      })
+      const councilId = h.start.council.id
+      const waitFourthCall = (async () => {
+        const deadline = Date.now() + 10_000
+        while (Date.now() < deadline && h.calls.length < 4) await wait(5)
+      })()
+      await waitFourthCall
+      check(h.calls.length === 4, `场景4：重试第 1 人已启动（实际 ${h.calls.length} 次调用）`)
+      await h.svc.cancelCouncil(councilId)
+      releaseRetry({ ok: false, error: 'post-cancel' })
+      const rec = await waitForCouncilSettled(h.svc, councilId)
+      check(h.calls.length === 4, `场景4：取消后第 2、第 3 人绝不被重试（实际 ${h.calls.length} 次调用）`)
+      check(rec.status === 'cancelled', '场景4：会议最终状态为 cancelled')
+      const m1 = rec.members[0]
+      const m2 = rec.members[1]
+      const m3 = rec.members[2]
+      check(m1.rounds[1]?.status === 'cancelled' && m1.status === 'cancelled', '场景4：正在重试的成员 R2 标 cancelled')
+      check(
+        m2.rounds[1]?.status === 'failed' && m3.rounds[1]?.status === 'failed',
+        '场景4：未重试成员 R2 保持并行阶段的 failed'
+      )
+      check(
+        m1.rounds[0]?.status === 'done' && (m1.rounds[0]?.response ?? '').includes('第1轮观点(成员1)')
+          && (rec.summaryText ?? '').includes('第1轮观点(成员1)')
+          && (rec.summaryText ?? '').includes('已被用户手动中止'),
+        '场景4：第 1 轮已有观点保留在纪要中且抬头为「已被用户手动中止」'
+      )
+    }
+
+    // ---- 场景 5a：重试受总等待上限约束（触顶不取消运行中任务 I07、不再发起后续重试） ----
+    {
+      const clock = monitorMod.createManualMonitorClock()
+      let releaseRetry
+      const gate = new Promise((resolve) => { releaseRetry = resolve })
+      const h = buildRetryHarness({
+        name: 'cap-limits-retry',
+        clock,
+        roundTimeoutMs: 5000,
+        followUp: async (taskId, entry) => {
+          if (entry.order < 3) return { ok: false, error: 'HTTP 503 parallel' }
+          await gate
+          return { ok: false, error: 'never-settles-in-time' }
+        }
+      })
+      const councilId = h.start.council.id
+      clock.advance(100)
+      await wait(30)
+      const recAfterR1 = h.svc.get(councilId)
+      check(recAfterR1?.currentRound === 2, '场景5a：推进手动时钟后第 1 轮结算并进入第 2 轮')
+      await wait(30)
+      clock.advance(300)
+      await wait(30)
+      check(h.calls.length === 4, `场景5a：并行 3 次失败后串行重试第 1 人已启动（实际 ${h.calls.length}）`)
+      clock.advance(10_000)
+      releaseRetry({ ok: false, error: 'post-cap' })
+      const rec = await waitForCouncilSettled(h.svc, councilId)
+      check(h.calls.length === 4, `场景5a：总上限耗尽后不再发起剩余成员重试（实际 ${h.calls.length} 次调用）`)
+      check(rec.status === 'failed', '场景5a：重试触顶后整体如实落 failed（不伪造 done）')
+      const m1 = rec.members[0]
+      check(
+        m1.rounds[1]?.status === 'failed' && (m1.rounds[1]?.error ?? '').includes('总上限') && (m1.error ?? '').includes('总上限'),
+        '场景5a：触顶重试成员如实标 failed 并记录触顶错误'
+      )
+      check(
+        rec.members.slice(1).every((m) => m.rounds[1]?.status === 'failed'),
+        '场景5a：其余成员保持第 1 轮完成 + R2 失败'
+      )
+      check(h.cancelledTaskIds.length === 0, '场景5a：I07 触顶绝不取消运行中的参会任务')
+      check(
+        m1.rounds[0]?.status === 'done' && (rec.summaryText ?? '').includes('第1轮观点(成员1)'),
+        '场景5a：触顶后第 1 轮观点仍保留在纪要中'
+      )
+    }
+
+    // ---- 场景 5b：父任务失活后不再发起剩余成员重试 ----
+    {
+      let parentActive = true
+      let releaseRetry
+      const gate = new Promise((resolve) => { releaseRetry = resolve })
+      const h = buildRetryHarness({
+        name: 'parent-death-stops-retry',
+        parentActiveFn: () => parentActive,
+        followUp: async (taskId, entry) => {
+          if (entry.order < 3) return { ok: false, error: 'HTTP 503 parallel' }
+          await gate
+          return { ok: false, error: 'post-parent-death' }
+        }
+      })
+      const councilId = h.start.council.id
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline && h.calls.length < 4) await wait(5)
+      check(h.calls.length === 4, `场景5b：串行重试第 1 人已启动（实际 ${h.calls.length}）`)
+      parentActive = false
+      releaseRetry({ ok: false, error: 'post-parent-death' })
+      const rec = await waitForCouncilSettled(h.svc, councilId)
+      check(h.calls.length === 4, `场景5b：父任务失活后不再发起剩余成员重试（实际 ${h.calls.length} 次调用）`)
+      check(rec.status === 'failed', '场景5b：父任务失活中断重试后整体如实落 failed')
+      const m1 = rec.members[0]
+      check(
+        m1.rounds[1]?.status === 'failed' && (m1.error ?? '').includes('父任务运行已切换'),
+        '场景5b：重试中的成员 R2 如实标 failed 并注明父任务切换'
+      )
+      check(
+        m1.rounds[0]?.status === 'done' && (rec.summaryText ?? '').includes('第1轮观点(成员1)'),
+        '场景5b：第 1 轮观点保留在纪要中'
+      )
+    }
+
+    // ---- 场景 6（口径）：多场纪要抬头与单场同口径 ----
+    {
+      const multiHeader = (() => {
+        const plan = fbPipelineMod.buildCouncilFeedbackPlan([
+          { councilId: 'ccl_x', topic: 'T1', plannedRounds: 2, status: 'done', canDispatchWorker: false, members: [
+            { name: 'A', backend: 'claude', status: 'done', error: 'HTTP 503（自动重试 1 次仍失败）', round1Report: { reportId: 'r1a', status: 'done' }, round2FailedNote: 'HTTP 503（自动重试 1 次仍失败）' }
+          ] },
+          { councilId: 'ccl_y', topic: 'T2', plannedRounds: 1, status: 'done', canDispatchWorker: false, members: [
+            { name: 'B', backend: 'claude', status: 'done', round1Report: { reportId: 'r1b', status: 'done' } }
+          ] }
+        ], 'prompt').assemblePrompt({ bodyText: '', batchIndex: 0, batchCount: 1, itemModes: [], familyNotesDelta: '', anchor: '' })
+        return plan
+      })()
+      check(
+        multiHeader.includes('（ccl_x · 计划 2 轮 · 计划 2 轮，第 2 轮 1 人均失败，以下只有第 1 轮独立意见，未经交叉质询）')
+        && multiHeader.includes('（ccl_y · 1 轮 · 已完成）'),
+        '多场纪要抬头与单场同口径（第 2 轮全失败如实标「计划 2 轮」，单轮全成功保持「已完成」）'
+      )
+    }
   }
 
   console.log(failures === 0 ? '\n✅ INNER COUNCIL SMOKE PASSED' : `\n❌ INNER COUNCIL SMOKE FAILED (${failures} failures)`)

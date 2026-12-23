@@ -8,7 +8,7 @@ import { sameExecutionOwner, type TaskExpectation } from '../store'
 import type { BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from '../backends/types'
 import { runCondition, type RunClaim, type TurnRecord } from './identity'
 import { SessionTurnRouter } from './session-turn-router'
-import { awaitCleanup, checkedCleanup } from './cleanup'
+import { awaitCleanup, checkedCleanup, strictCleanup } from './cleanup'
 import { TurnLifecycle, type EventGateToken } from '../turn-lifecycle'
 import { sameWorktreePath } from '../git'
 import {
@@ -266,6 +266,16 @@ export class ExecutionKernel {
 
   setClaim(taskId: string, claim: RunClaim) {
     this.claims.set(taskId, claim)
+  }
+
+  /** 续聊认领新 Run 后，若该任务已挂载空闲常驻会话，将其路由的 lastClaim 同步过户到新 Run：
+   *  确保准备阶段（openTurn 之前）发生 terminateTask 时，会话归属校验能识别它属于本次 Run，
+   *  同时也让迟到的旧 Run 终止在准备阶段即被 I1.2 拦住。 */
+  adoptIdleSessionClaim(taskId: string, claim: RunClaim) {
+    const session = this.sessions.get(taskId)
+    if (!session) return
+    const router = this.sessionTurns.get(session)
+    if (router && !router.hasOpenTurn()) router.lastClaim = claim
   }
 
   dropClaim(taskId: string) {
@@ -1132,6 +1142,87 @@ export class ExecutionKernel {
       if (stopError) throw stopError
     })
     await awaitCleanup(() => cleanup)
+  }
+
+  /**
+   * 会议进入 waiting_user 等已返回终态时的保活释放：
+   * - 支持 detach 的后端（OpenCode Server / ZCode）：不调 stop()/close()，仅 detach 断开本地连接，
+   *   同时经 retainRetiredSession（parkRetiredSession）挂入退役台账，供停止/散会/删除/结案时彻底关闭；
+   * - 不支持 detach 的后端（一次性 CLI）：关闭本地句柄，保留 task.sessionId 供续聊恢复。
+   * - 若任务非终态或仍有在途回合，拒绝保活释放（调用方应对其走严格 terminateTask）。
+   */
+  async detachTaskSession(
+    taskId: string,
+    timeoutMs = 4_000
+  ): Promise<{ ok: boolean; error?: string; hadSession: boolean; preservedProviderSession: boolean }> {
+    const s = this.sessions.get(taskId)
+    if (!s) {
+      // 首次 detach/close 超时或失败后，session 已从 sessions 摘除但仍挂在释放台账中；
+      // 后台复查再次调用时在此继续等待在途释放或重试失败释放，确认进程已退出后摘账。
+      const pendingReleases = this.sessionReleasesForTask(taskId)
+      if (!pendingReleases.length) return { ok: true, hadSession: false, preservedProviderSession: false }
+      const snap = this.ports.taskSnapshot(taskId)
+      if (!snap || !['done', 'failed', 'cancelled'].includes(snap.status)) {
+        return { ok: false, error: '任务仍在运行，不能保留会话释放', hadSession: true, preservedProviderSession: false }
+      }
+      const problems: string[] = []
+      let preservedProviderSession = false
+      for (const [session, entry] of pendingReleases) {
+        const preserved = Boolean(session.detach)
+        if (preserved) preservedProviderSession = true
+        await strictCleanup(
+          () => entry.failed ? this.trackSessionRelease(session, entry.workdir, entry.release) : entry.promise,
+          preserved ? '会话断开' : '会话关闭',
+          problems,
+          timeoutMs
+        )
+      }
+      return problems.length
+        ? { ok: false, error: problems.join('；'), hadSession: true, preservedProviderSession }
+        : { ok: true, hadSession: true, preservedProviderSession }
+    }
+    const snap = this.ports.taskSnapshot(taskId)
+    if (!snap || !['done', 'failed', 'cancelled'].includes(snap.status) || this.sessionTurns.get(s)?.hasOpenTurn()) {
+      return { ok: false, error: '任务仍在运行，不能保留会话释放', hadSession: true, preservedProviderSession: false }
+    }
+    const workdir = this.sessionWorkdirs.get(taskId) ?? ''
+    const claim = this.claims.get(taskId) ?? this.sessionTurns.get(s)?.lastClaim
+    await this.ports.drainEvents(taskId)
+    if (this.sessions.get(taskId) !== s) return { ok: true, hadSession: false, preservedProviderSession: false }
+    const latestSnap = this.ports.taskSnapshot(taskId)
+    if (!latestSnap || !['done', 'failed', 'cancelled'].includes(latestSnap.status) || this.sessionTurns.get(s)?.hasOpenTurn()) {
+      return { ok: false, error: '任务已恢复运行，放弃保留会话释放', hadSession: true, preservedProviderSession: false }
+    }
+    this.sweepTaskExecutionState(taskId, { invalidateTurns: true, retry: true, launch: true, workflow: { delegationLedger: true } })
+    const preservedProviderSession = Boolean(s.detach)
+    if (preservedProviderSession) {
+      this.ports.retainRetiredSession(`${taskId}:${s.sessionId ?? claim?.runId ?? latestSnap.runId ?? 'detached'}`, { taskId, session: s, closed: false })
+    }
+    this.dropInstalledSession(taskId)
+    this.turnLifecycles.get(taskId)?.detachSession(s)
+    const problems: string[] = []
+    await strictCleanup(() => this.trackSessionRelease(s, workdir, async () => {
+      if (s.detach) {
+        await checkedCleanup(() => s.detach!())
+      } else {
+        await awaitCleanup(() => s.stop())
+        await checkedCleanup(() => s.close())
+      }
+    }), preservedProviderSession ? '会话断开' : '会话关闭', problems, timeoutMs)
+    // 若同任务此前复查/续跑遗留了更早的未完成释放条目，一并收口
+    for (const [staleSession, entry] of this.sessionReleasesForTask(taskId)) {
+      if (staleSession === s) continue
+      const stalePreserved = Boolean(staleSession.detach)
+      await strictCleanup(
+        () => entry.failed ? this.trackSessionRelease(staleSession, entry.workdir, entry.release) : entry.promise,
+        stalePreserved ? '会话断开' : '会话关闭',
+        problems,
+        timeoutMs
+      )
+    }
+    return problems.length
+      ? { ok: false, error: problems.join('；'), hadSession: true, preservedProviderSession }
+      : { ok: true, hadSession: true, preservedProviderSession }
   }
 
   /** 关闭并移除内存会话（容错）：防止放弃的会话继续在后台跑、往任务日志里交错写事件 */

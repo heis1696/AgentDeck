@@ -59,6 +59,7 @@ import { TransferIssueModal } from './TransferIssueModal'
 import { GoalCreateDialog } from './goal/GoalCreateDialog'
 import { MeetingDetail } from './meeting/MeetingDetail'
 import { MeetingPanel } from './meeting/MeetingPanel'
+import { meetingPresentation } from './meeting/meetingViewState'
 import { ActionMenu, type ActionMenuItem } from './task/ActionMenu'
 import { BackgroundWaitBanner } from './task/BackgroundWaitBanner'
 import { CouncilPane } from './task/CouncilPane'
@@ -1071,7 +1072,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     : activeConsult
       ? (activeConsult.status === 'running' ? '讨论中' : activeConsult.status === 'pending_confirm' ? '待确认' : activeConsult.status === 'done' ? '已回复' : activeConsult.status === 'rejected' ? '已跳过' : activeConsult.status === 'failed' ? '失败' : '已中止')
       : activeMeeting
-        ? (activeMeeting.status === 'active' ? '会议中' : activeMeeting.status === 'concluded' ? '已结案' : activeMeeting.status)
+        ? meetingPresentation(activeMeeting).label
         : focusedNodeId === 'goal'
           ? (activeGoal ? '目标模式' : '未开启')
           : taskDisplayStatusLabel(focusedTask)
@@ -1080,7 +1081,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     : activeConsult
       ? nodeStatusTone(activeConsult.status === 'pending_confirm' ? 'queued' : activeConsult.status === 'rejected' ? 'cancelled' : activeConsult.status)
       : activeMeeting
-        ? nodeStatusTone(activeMeeting.status)
+        ? nodeStatusTone(meetingPresentation(activeMeeting).status)
         : focusedNodeId === 'goal'
           ? nodeStatusTone(activeGoal?.status ?? 'queued')
           : isSuspendedRunning(focusedTask)

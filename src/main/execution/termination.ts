@@ -88,6 +88,14 @@ export class TerminationCoordinator {
     return this.targets.size
   }
 
+  /** 该任务是否存在尚未关闭的已断开平台会话（waiting_user detach 保留的会话，停止时必须回收） */
+  private hasRetiredSessionForTask(taskId: string): boolean {
+    for (const entry of this.retiredSessions.values()) {
+      if (entry.taskId === taskId && !entry.closed) return true
+    }
+    return false
+  }
+
   /** closeSession 的平台会话保留候选（内核经 retainRetiredSession 端口上报）：
    *  meetingId 判定与落账都在本单点（批次 2 时曾由 runner 内联，本批收窄归位）。 */
   parkRetiredSession(key: string, entry: RetiredSessionEntry): void {
@@ -163,11 +171,12 @@ export class TerminationCoordinator {
     }
     const registered = this.ports.claimOf(taskId)
     const knownRelease = this.ports.hasSessionReleaseClaimedBy(taskId, current.runId, current.executionOwner)
+    const hasRetired = this.hasRetiredSessionForTask(taskId)
     if (!target && current.meetingId && current.runId && current.terminatedRunId !== current.runId
       && processOwnerState(current.executionOwner) !== 'dead'
       && !(registered?.runId === current.runId && sameExecutionOwner(registered.owner, current.executionOwner))
       && !this.ports.sessionOf(taskId) && !this.ports.getActiveExecutions(taskId).run
-      && !this.ports.getActiveExecutions(taskId).turn && !knownRelease) {
+      && !this.ports.getActiveExecutions(taskId).turn && !knownRelease && !hasRetired) {
       // owner 进程已死时不再拒停：没有任何进程能补上退出确认，等下去是永久死锁
       // （会议既停不掉也删不掉）。owner 存活且无凭据时维持拒停——它的关闭流程可能还在途。
       return { ok: false, error: '历史会议执行退出未确认，已保留任务与日志' }
@@ -238,6 +247,10 @@ export class TerminationCoordinator {
     }
     for (const [key, entry] of this.retiredSessions) {
       if (entry.taskId !== taskId) continue
+      if (entry.session === target.session && target.sessionClosed) {
+        this.retiredSessions.delete(key)
+        continue
+      }
       entry.closing ??= checkedCleanup(() => entry.session.close()).then(() => { entry.closed = true }, (error) => {
         entry.closing = undefined
         throw error

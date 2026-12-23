@@ -1,22 +1,40 @@
 import { ipcMain } from 'electron'
 import { parseContent, parseId, parseNonNegativeInteger } from '../ipc-validation'
-import type { MeetingCreateInput, MeetingRole, MeetingTurnReadQuery } from '../../shared/meeting'
+import {
+  MEETING_FOCUS_MAX_CHARS,
+  type MeetingCreateInput,
+  type MeetingRole,
+  type MeetingRulingInput,
+  type MeetingTurnReadQuery
+} from '../../shared/meeting'
 import type { IpcContext } from './context'
 
-function parseMeetingCreate(value: unknown): MeetingCreateInput {
+const ACCEPTED_ROLES = new Set<MeetingRole>(['host', 'member', 'reporter', 'critic', 'designer'])
+
+export function parseMeetingCreate(value: unknown): MeetingCreateInput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('会议参数必须是对象')
   const input = value as Record<string, unknown>
-  const allowed = new Set(['issueId', 'topic', 'participants', 'maxRounds', 'maxInnerTurns', 'maxDurationMs', 'noProgressCap'])
+  const allowed = new Set(['issueId', 'topic', 'brief', 'participants', 'maxRounds', 'maxInnerTurns', 'maxDurationMs', 'noProgressCap', 'maxSpeeches', 'maxTokens'])
   for (const key of Object.keys(input)) if (!allowed.has(key)) throw new Error(`会议参数包含未知字段: ${key}`)
   if (typeof input.issueId !== 'string' || !input.issueId.trim()) throw new Error('issueId 不能为空')
   if (typeof input.topic !== 'string' || !input.topic.trim()) throw new Error('topic 不能为空')
+  if (input.brief !== undefined && typeof input.brief !== 'string') throw new Error('brief 必须是字符串')
   if (!Array.isArray(input.participants)) throw new Error('participants 必须是数组')
   const participants = input.participants.map((raw, index) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`participants[${index}] 无效`)
     const item = raw as Record<string, unknown>
+    for (const key of Object.keys(item)) {
+      if (!['agentId', 'role', 'focus'].includes(key)) throw new Error(`participants[${index}] 包含未知字段: ${key}`)
+    }
     if (typeof item.agentId !== 'string' || !item.agentId.trim()) throw new Error(`participants[${index}].agentId 无效`)
-    if (item.role !== 'reporter' && item.role !== 'critic' && item.role !== 'designer') throw new Error(`participants[${index}].role 无效`)
-    return { agentId: item.agentId.trim(), role: item.role as MeetingRole }
+    const role = item.role === undefined ? 'member' : item.role
+    if (typeof role !== 'string' || !ACCEPTED_ROLES.has(role as MeetingRole)) throw new Error(`participants[${index}].role 无效`)
+    if (item.focus !== undefined) {
+      if (typeof item.focus !== 'string') throw new Error(`participants[${index}].focus 必须是字符串`)
+      if (item.focus.trim().length > MEETING_FOCUS_MAX_CHARS) throw new Error(`participants[${index}].focus 不能超过 ${MEETING_FOCUS_MAX_CHARS} 字`)
+    }
+    const focus = typeof item.focus === 'string' && item.focus.trim() ? item.focus.trim() : undefined
+    return { agentId: item.agentId.trim(), role: role as MeetingRole, ...(focus ? { focus } : {}) }
   })
   const positive = (name: string) => {
     const candidate = input[name]
@@ -27,16 +45,50 @@ function parseMeetingCreate(value: unknown): MeetingCreateInput {
   const maxRounds = positive('maxRounds')
   const maxInnerTurns = positive('maxInnerTurns')
   const noProgressCap = positive('noProgressCap')
+  const maxSpeeches = positive('maxSpeeches')
+  const maxTokens = positive('maxTokens')
   const maxDurationMs = input.maxDurationMs
   if (maxDurationMs !== undefined && (typeof maxDurationMs !== 'number' || !Number.isFinite(maxDurationMs) || maxDurationMs < 1)) throw new Error('maxDurationMs 必须是正数')
+  const brief = typeof input.brief === 'string' && input.brief.trim() ? input.brief.trim() : undefined
   return {
     issueId: input.issueId.trim(),
     topic: input.topic.trim(),
+    ...(brief ? { brief } : {}),
     participants,
     ...(maxRounds !== undefined ? { maxRounds } : {}),
     ...(maxInnerTurns !== undefined ? { maxInnerTurns } : {}),
     ...(maxDurationMs !== undefined ? { maxDurationMs: maxDurationMs as number } : {}),
-    ...(noProgressCap !== undefined ? { noProgressCap } : {})
+    ...(noProgressCap !== undefined ? { noProgressCap } : {}),
+    ...(maxSpeeches !== undefined ? { maxSpeeches } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {})
+  }
+}
+
+export function parseMeetingRuling(value: unknown): MeetingRulingInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('裁定参数必须是对象')
+  const input = value as Record<string, unknown>
+  for (const key of Object.keys(input)) {
+    if (!['choice', 'agentId', 'text'].includes(key)) throw new Error(`裁定参数包含未知字段: ${key}`)
+  }
+  if (input.choice !== 'recommendation' && input.choice !== 'position' && input.choice !== 'custom') {
+    throw new Error('裁定 choice 无效')
+  }
+  if (input.agentId !== undefined && (typeof input.agentId !== 'string' || !input.agentId.trim())) {
+    throw new Error('裁定 agentId 无效')
+  }
+  if (input.text !== undefined && typeof input.text !== 'string') {
+    throw new Error('裁定 text 必须是字符串')
+  }
+  if (input.choice === 'position' && typeof input.agentId !== 'string') {
+    throw new Error('按立场裁定时必须提供 agentId')
+  }
+  if (input.choice === 'custom' && (typeof input.text !== 'string' || !input.text.trim())) {
+    throw new Error('自定义裁定必须提供非空 text')
+  }
+  return {
+    choice: input.choice,
+    ...(typeof input.agentId === 'string' ? { agentId: input.agentId.trim() } : {}),
+    ...(typeof input.text === 'string' ? { text: input.text.trim() } : {})
   }
 }
 
@@ -91,6 +143,14 @@ export function registerMeetingIpc(ctx: IpcContext) {
   })
   ipcMain.handle('meetings:interject', (_event, id: unknown, note: unknown) => {
     const result = ctx.meetingController.interject(parseId(id, 'meetingId'), parseContent(note, '插话'))
+    return { ok: result.ok, ...(result.error ? { error: result.error } : {}) }
+  })
+  ipcMain.handle('meetings:rule', (_event, id: unknown, disputeId: unknown, input: unknown) => {
+    const result = ctx.meetingController.rule(parseId(id, 'meetingId'), parseId(disputeId, 'disputeId'), parseMeetingRuling(input))
+    return { ok: result.ok, ...(result.error ? { error: result.error } : {}) }
+  })
+  ipcMain.handle('meetings:adopt', async (_event, id: unknown) => {
+    const result = await ctx.meetingController.adopt(parseId(id, 'meetingId'))
     return { ok: result.ok, ...(result.error ? { error: result.error } : {}) }
   })
   ipcMain.handle('meetings:cancel', async (_event, id: unknown) => {

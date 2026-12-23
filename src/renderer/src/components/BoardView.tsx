@@ -610,7 +610,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             type="button"
             className="btn board-card-start"
             disabled={starting === task.id}
-            title={meeting ? `从会议失败处继续：保留发言、上下文与成员会话，从第 ${meeting.round} 轮失败处续跑（不是从头开始）` : '重新运行本执行'}
+            title={meeting ? '从会议中断处继续：保留已有发言、上下文与成员会话，从未完成阶段继续（不是从头开始）' : '重新运行本执行'}
             onClick={() => void (meeting ? continueMeeting(meeting.id, task.id) : retryTask(task.id))}
           >
             {meeting ? '⟳ 从失败处继续' : '⟳ 重新运行'}

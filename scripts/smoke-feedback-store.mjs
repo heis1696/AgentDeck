@@ -294,6 +294,269 @@ console.log('3. 无损落盘（可写 Git / 共享只读 / 非 Git / 写入失�
   }
 }
 
+// ================= 4. TaskFeedbackArchive 跨 Run 读取、单调防碰撞、跨任务隔离与版本淘汰 =================
+console.log('4. TaskFeedbackArchive 跨 Run 读取、防碰撞、防旧版与有界淘汰：')
+{
+  check(storeMod.TASK_FEEDBACK_ARCHIVE_CAP === 200, 'TASK_FEEDBACK_ARCHIVE_CAP 默认上限为 200')
+  const archiveA = new storeMod.TaskFeedbackArchive('task_A')
+  const archiveB = new storeMod.TaskFeedbackArchive('task_B')
+
+  // Run 1：登记 4 类非派单报告 + 1 个派单报告
+  const run1 = storeMod.createRunFeedbackState('task_A', 'run_1', 0, archiveA)
+  run1.registry.registerDelegateBatch([
+    { seq: 1, childId: 't_dlg_r1', worker: 'Coder', title: '派单1', status: 'done', fullText: 'RUN1_DELEGATE', reviewable: true }
+  ])
+  const r1Ccl = run1.registry.registerCouncilReport({
+    councilId: 'ccl_real_1',
+    memberIdx: 1,
+    round: 1,
+    sourceTaskId: 't_ccl_1_m1',
+    title: '红队审视',
+    worker: '红队',
+    status: 'done',
+    fullText: 'RUN1_COUNCIL_M1_R1'
+  })
+  run1.registry.updateCopyInfo(r1Ccl.reportId, {
+    copyPath: '.agentdeck-reports/t_ccl_1_m1.md',
+    copyAbsPath: '/repo/.agentdeck-reports/t_ccl_1_m1.md',
+    copyLocation: 'repo'
+  })
+  run1.registry.registerConsultReport({
+    consultId: 'cns_real_1',
+    round: 1,
+    sourceTaskId: 't_cns_1',
+    title: '架构咨询',
+    worker: 'Astra',
+    status: 'done',
+    fullText: 'RUN1_CONSULT_1_R1'
+  })
+  run1.registry.registerInvestigateReport({
+    sourceTaskId: 't_inv_1',
+    sourceRunId: 'run_inv_1',
+    title: '调查1',
+    worker: 'W1',
+    status: 'done',
+    fullText: 'RUN1_INV_1'
+  })
+  run1.registry.registerBorrowReport({
+    borrowId: 'brw_real_1',
+    sourceTaskId: 't_brw_1',
+    sourceRunId: 'run_brw_1',
+    title: '借调1',
+    worker: 'Guest',
+    status: 'done',
+    fullText: 'RUN1_BRW_1'
+  })
+
+  // Run 2：新建 RunFeedbackState 挂载同一 archiveA
+  const run2 = storeMod.createRunFeedbackState('task_A', 'run_2', 0, archiveA)
+  check(
+    run2.registry.getByReportId('ccl_1_m1_r1')?.fullText === 'RUN1_COUNCIL_M1_R1'
+    && run2.registry.getByReportId('ccl_1_m1_r1')?.copyPath === '.agentdeck-reports/t_ccl_1_m1.md'
+    && run2.registry.getByReportId('cns_1_r1')?.fullText === 'RUN1_CONSULT_1_R1'
+    && run2.registry.getByReportId('inv_1')?.fullText === 'RUN1_INV_1'
+    && run2.registry.getByReportId('brw_1')?.fullText === 'RUN1_BRW_1',
+    'Run 2 跨 Run 读取 Run 1 全部四类非派单报告及 updateCopyInfo 补写路径'
+  )
+  check(
+    run2.registry.getBySeq(1) === undefined
+    && run2.registry.getByReportId('dlg_1') === undefined
+    && run2.registry.getReviewableDelegate(1) === undefined
+    && run2.registry.listActiveDelegateReports().length === 0,
+    'Run 1 派单报告、审核窗口与 #seq 严格按 Run 隔离，不进 archive 也不泄漏到 Run 2'
+  )
+
+  // Run 2 新开会议 / 续旧咨询 / 新咨询 / 新调查 / 新借调 / 新派单：编号单调递增防碰撞
+  const r2Ccl = run2.registry.registerCouncilReport({
+    councilId: 'ccl_real_2',
+    memberIdx: 1,
+    round: 1,
+    sourceTaskId: 't_ccl_2_m1',
+    title: '二场会议',
+    worker: '红队',
+    status: 'done',
+    fullText: 'RUN2_COUNCIL_2_M1_R1'
+  })
+  const r2CnsCont = run2.registry.registerConsultReport({
+    consultId: 'cns_real_1',
+    round: 2,
+    sourceTaskId: 't_cns_1',
+    title: '续聊旧咨询',
+    worker: 'Astra',
+    status: 'done',
+    fullText: 'RUN2_CONSULT_1_R2'
+  })
+  const r2CnsNew = run2.registry.registerConsultReport({
+    consultId: 'cns_real_2',
+    round: 1,
+    sourceTaskId: 't_cns_2',
+    title: '新咨询',
+    worker: 'Sec',
+    status: 'done',
+    fullText: 'RUN2_CONSULT_2_R1'
+  })
+  const r2Inv = run2.registry.registerInvestigateReport({
+    sourceTaskId: 't_inv_2',
+    sourceRunId: 'run_inv_2',
+    title: '调查2',
+    worker: 'W1',
+    status: 'done',
+    fullText: 'RUN2_INV_2'
+  })
+  const r2Brw = run2.registry.registerBorrowReport({
+    borrowId: 'brw_real_2',
+    sourceTaskId: 't_brw_2',
+    sourceRunId: 'run_brw_2',
+    title: '借调2',
+    worker: 'Guest2',
+    status: 'done',
+    fullText: 'RUN2_BRW_2'
+  })
+  run2.registry.registerDelegateBatch([
+    { seq: 1, childId: 't_dlg_r2', worker: 'Coder', title: 'Run2派单1', status: 'done', fullText: 'RUN2_DELEGATE', reviewable: true }
+  ])
+  check(
+    r2Ccl.reportId === 'ccl_2_m1_r1'
+    && run2.registry.getByReportId('ccl_1_m1_r1')?.fullText === 'RUN1_COUNCIL_M1_R1'
+    && r2CnsCont.reportId === 'cns_1_r2'
+    && r2CnsNew.reportId === 'cns_2_r1'
+    && r2Inv.reportId === 'inv_2'
+    && r2Brw.reportId === 'brw_2',
+    'Run 2 单调编号防碰撞：ccl_2_m1_r1 不覆盖 ccl_1_m1_r1、续聊 cns_1_r2、新开 cns_2_r1 / inv_2 / brw_2'
+  )
+  const summary2 = run2.registry.listReadableSummary(50)
+  check(
+    run2.registry.size() === 10
+    && summary2.length === 10
+    && summary2.find((s) => s.reportId === 'dlg_1')?.reviewable === true
+    && summary2.filter((s) => s.reportId !== 'dlg_1').every((s) => s.reviewable === false),
+    'size() 返回去重后总条数(10)，listReadableSummary 合并 archive 与本地派单且仅本 Run 派单 reviewable=true'
+  )
+
+  // 跨任务严格隔离
+  const taskB = storeMod.createRunFeedbackState('task_B', 'run_b1', 0, archiveB)
+  check(
+    taskB.registry.getByReportId('ccl_1_m1_r1') === undefined
+    && taskB.registry.getByReportId('cns_1_r1') === undefined
+    && taskB.registry.getCopyHint('ccl_1_m1_r1') === null
+    && taskB.registry.size() === 0,
+    '不同任务 Task B 的档案完全隔离，读不到 Task A 任何报告或副本线索'
+  )
+
+  // 同 sourceTaskId 幂等更新 vs 新 sourceRunId 淘汰旧版防指向旧报告
+  const verArchive = new storeMod.TaskFeedbackArchive('task_ver')
+  const invA = verArchive.registerInvestigateReport({
+    sourceTaskId: 't_sub_inv',
+    sourceRunId: 'sr_1',
+    title: '调查',
+    worker: 'W',
+    status: 'done',
+    fullText: 'INV_OLD_V1',
+    copyPath: '.agentdeck-reports/t_sub_inv.md'
+  })
+  const invIdem = verArchive.registerInvestigateReport({
+    sourceTaskId: 't_sub_inv',
+    sourceRunId: 'sr_1',
+    title: '调查',
+    worker: 'W',
+    status: 'done',
+    fullText: 'INV_OLD_V1_UPDATED'
+  })
+  check(
+    invA.reportId === 'inv_1' && invIdem.reportId === 'inv_1'
+    && verArchive.getByReportId('inv_1')?.fullText === 'INV_OLD_V1_UPDATED'
+    && verArchive.getByReportId('inv_1')?.copyPath === '.agentdeck-reports/t_sub_inv.md',
+    '调查同 sourceTaskId + 同 sourceRunId 幂等就地更新同一 reportId 且保留 copyPath'
+  )
+  const invRerun = verArchive.registerInvestigateReport({
+    sourceTaskId: 't_sub_inv',
+    sourceRunId: 'sr_2',
+    title: '调查',
+    worker: 'W',
+    status: 'done',
+    fullText: 'INV_NEW_V2'
+  })
+  check(
+    invRerun.reportId === 'inv_2'
+    && verArchive.getByReportId('inv_1') === undefined
+    && verArchive.getCopyHint('inv_1')?.copyPath === '.agentdeck-reports/t_sub_inv.md'
+    && verArchive.getByReportId('inv_2')?.fullText === 'INV_NEW_V2',
+    '调查同 sourceTaskId + 新 sourceRunId 淘汰旧版 inv_1（保留副本路径线索）并分配新号 inv_2'
+  )
+  const brwA = verArchive.registerBorrowReport({
+    borrowId: 'b1',
+    sourceTaskId: 't_sub_brw',
+    sourceRunId: 'br_1',
+    title: '借调',
+    worker: 'B',
+    status: 'done',
+    fullText: 'BRW_V1',
+    copyPath: '.agentdeck-reports/t_sub_brw.md'
+  })
+  const brwRerun = verArchive.registerBorrowReport({
+    borrowId: 'b1',
+    sourceTaskId: 't_sub_brw',
+    sourceRunId: 'br_2',
+    title: '借调',
+    worker: 'B',
+    status: 'done',
+    fullText: 'BRW_V2'
+  })
+  check(
+    brwA.reportId === 'brw_1' && brwRerun.reportId === 'brw_2'
+    && verArchive.getByReportId('brw_1') === undefined
+    && verArchive.getCopyHint('brw_1')?.copyPath === '.agentdeck-reports/t_sub_brw.md',
+    '借调同 sourceTaskId + 新 sourceRunId 淘汰旧版 brw_1（保留副本线索）并分配新号 brw_2'
+  )
+
+  // 同 (councilId, memberIdx, round) / (consultId, round) 就地覆盖最新版本
+  verArchive.registerCouncilReport({
+    councilId: 'c_same', memberIdx: 1, round: 1, sourceTaskId: 'tm1', title: 't', worker: 'm', status: 'done', fullText: 'CCL_V1'
+  })
+  verArchive.registerCouncilReport({
+    councilId: 'c_same', memberIdx: 1, round: 1, sourceTaskId: 'tm1', title: 't', worker: 'm', status: 'done', fullText: 'CCL_V2'
+  })
+  check(verArchive.getByReportId('ccl_1_m1_r1')?.fullText === 'CCL_V2', '同 (councilId, memberIdx, round) 就地覆盖更新')
+
+  // 超上限 FIFO 淘汰 + evictedCopyHints 有界保留副本路径
+  const capped = new storeMod.TaskFeedbackArchive('task_cap', 3)
+  for (let i = 1; i <= 4; i++) {
+    capped.registerInvestigateReport({
+      sourceTaskId: `t_cap_${i}`,
+      sourceRunId: `r_${i}`,
+      title: `C${i}`,
+      worker: 'W',
+      status: 'done',
+      fullText: `BODY_${i}`,
+      copyPath: `.agentdeck-reports/t_cap_${i}.md`
+    })
+  }
+  check(
+    capped.size() === 3
+    && capped.getByReportId('inv_1') === undefined
+    && capped.getCopyHint('inv_1')?.copyPath === '.agentdeck-reports/t_cap_1.md'
+    && capped.getByReportId('inv_4')?.fullText === 'BODY_4',
+    '超 maxReports(3) FIFO 淘汰最早 inv_1，且 getCopyHint 仍精确返回其副本路径'
+  )
+  for (let i = 5; i <= 8; i++) {
+    capped.registerInvestigateReport({
+      sourceTaskId: `t_cap_${i}`,
+      sourceRunId: `r_${i}`,
+      title: `C${i}`,
+      worker: 'W',
+      status: 'done',
+      fullText: `BODY_${i}`,
+      copyPath: `.agentdeck-reports/t_cap_${i}.md`
+    })
+  }
+  check(
+    capped.getCopyHint('inv_1') === null && capped.getCopyHint('inv_5')?.copyPath === '.agentdeck-reports/t_cap_5.md',
+    'evictedCopyHints 同样按 maxReports 有界淘汰最旧线索（保留最新 3 条）'
+  )
+  capped.clear()
+  check(capped.size() === 0 && capped.getCopyHint('inv_5') === null, 'TaskFeedbackArchive.clear 清空档案与淘汰线索')
+}
+
 if (failures > 0) {
   console.error(`\n[smoke-feedback-store] ${failures} check(s) failed`)
   process.exit(1)

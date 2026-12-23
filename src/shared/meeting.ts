@@ -1,14 +1,78 @@
+export const MEETING_FLOW_VERSION = 2 as const
+export const MEETING_MIN_PARTICIPANTS = 2
+export const MEETING_MAX_PARTICIPANTS = 5
+export const MEETING_FOCUS_MAX_CHARS = 500
+/** 时长触顶后用户主动继续的默认延长时间（20 分钟） */
+export const MEETING_DURATION_EXTENSION_MS = 20 * 60 * 1000
+
 export type MeetingStatus = 'draft' | 'active' | 'waiting_user' | 'concluded' | 'cancelled' | 'failed'
 export type MeetingActor = 'host' | 'user'
-export type MeetingRole = 'reporter' | 'critic' | 'designer'
-export type MeetingTurnPhase = 'report' | 'challenge' | 'defense' | 'synthesis'
-export type MeetingStopReason = 'converged' | 'no_progress' | 'budget' | 'failed'
+export type MeetingStage = 'opening' | 'triage' | 'rebuttal' | 'verdict'
+// 旧值保留，仅供历史记录可读
+export type MeetingRole = 'host' | 'member' | 'reporter' | 'critic' | 'designer'
+export type MeetingTurnPhase = MeetingStage | 'report' | 'challenge' | 'defense' | 'synthesis'
+export type MeetingStopReason =
+  | 'converged'
+  | 'no_progress'
+  | 'budget'
+  | 'failed'
+  | 'user_ruling'
+  | 'needs_decision'
+  | 'user_pause'
+  | 'insufficient_speeches'
 
 export interface MeetingParticipant {
   agentId: string
   role: MeetingRole
+  /** 用户给这位成员写的关注点，最长 500 字 */
+  focus?: string
   officeTaskId?: string
   sessionTaskId?: string
+}
+
+export interface MeetingRuling {
+  choice: 'recommendation' | 'position' | 'custom'
+  /** choice='position' 时必填，必须在 positions 内 */
+  agentId?: string
+  /** 宿主写入最终生效的文字；custom 时来自用户 */
+  text: string
+  at: number
+}
+
+export interface MeetingRulingInput {
+  choice: 'recommendation' | 'position' | 'custom'
+  agentId?: string
+  text?: string
+}
+
+export interface MeetingDispute {
+  /** 宿主分配 D1、D2…，整场稳定 */
+  id: string
+  question: string
+  positions: Array<{ agentId: string; stance: string; evidence?: string }>
+  /** 主持人建议，不是裁决 */
+  recommendation?: string
+  /** 不决定的后果 */
+  consequence?: string
+  /** 是否需要主席拍板：取决于用户偏好、风险承受或外部事实，成员达成一致也替代不了 */
+  needsChair?: boolean
+  status: 'open' | 'resolved' | 'ruled'
+  responses?: Array<{ agentId: string; verdict: 'accept' | 'hold'; reason: string; turnId?: string }>
+  ruling?: MeetingRuling
+}
+
+export interface MeetingChairResponse {
+  turnId: string
+  verdict: 'adopted' | 'declined' | 'noted' | 'unanswered'
+  reason: string
+}
+
+export interface MeetingUsageSummary {
+  totalTokens: number
+  costUsd: number
+  /** 任一成员没上报即 false，界面显示「至少」 */
+  tokensReported: boolean
+  costReported: boolean
 }
 
 export interface MeetingObjection {
@@ -43,13 +107,29 @@ export interface MeetingConfirmation {
   verdict: 'agree' | 'disagree' | 'abstain' | 'invalid'
 }
 
+export interface MeetingBlockingResolution {
+  id: string
+  agentId: string
+  text: string
+  coveredBy: 'consensus' | 'dispute'
+  ref: string
+  confirmation?: 'accepted' | 'held' | 'self'
+}
+
 export interface MeetingMinutes {
   round: number
   summary?: string
+  headline?: string
+  outcome?: 'consensus' | 'user_ruling' | 'unresolved'
   decisions: string[]
   objections: MeetingObjection[]
+  disputes?: MeetingDispute[]
+  blocking?: MeetingBlockingResolution[]
+  suggestions?: string[]
   actionItems: MeetingActionItem[]
   openQuestions: string[]
+  chairResponses?: MeetingChairResponse[]
+  absentees?: Array<{ agentId: string; reason: string }>
   provenance: 'consensus:advisory'
   version?: string
   confirmations?: MeetingConfirmation[]
@@ -85,6 +165,8 @@ export interface MeetingTurnDelivery {
   publicVersion?: number
   sourceTurnIds?: string[]
   chairTurnIds?: string[]
+  /** 投递给模型的短标签（如「插话1」）到真实 chair turnId 的映射 */
+  chairLabels?: Record<string, string>
   compression?: MeetingTurnDeliveryCompression
   compressions?: MeetingTurnDeliveryCompression[]
   protectedTurnIds?: string[]
@@ -171,9 +253,23 @@ export interface Meeting {
   workdir?: string
   executionEpoch?: number
   stopState?: 'stopping' | 'failed'
+  /** 持久化的停止意图：adopt 途中重启继续完成散会，cancel 才取消 */
+  stopIntent?: 'adopt' | 'cancel'
   deleting?: boolean
   /** 删除尝试失败过（deleting 保留作重启续删依据；UI 据此放开停止/删除重试按钮） */
   deleteFailed?: boolean
+  /** 缺省 = 旧会议 */
+  flow?: 2
+  /** v2 起始轮次：旧会议升级后仅采用该轮及之后的 v2 纪要，不得采用升级前旧纪要 */
+  v2StartRound?: number
+  /** 结案或等待态落盘后纪要发布失败时标记待补（recover 幂等补发） */
+  pendingMinutesPublish?: string
+  /** 完整议题；topic 只作标题 */
+  brief?: string
+  stage?: MeetingStage
+  /** 明确落盘的阶段成功完成轮次标记，不再从 turn.status === 'done' 推断 */
+  triageCompletedRound?: number
+  verdictCompletedRound?: number
   topic: string
   participants: MeetingParticipant[]
   status: MeetingStatus
@@ -191,8 +287,21 @@ export interface Meeting {
   publicVersion?: number
   turnVersion?: number
   objections?: MeetingObjection[]
-  /** 当前正在发言的与会者（每次发言开始即推送；一回合真实可达 5-15 分钟，不能等轮末才有反馈） */
+  disputes?: MeetingDispute[]
+  /** 当前正在发言的与会者（兼容旧字段，取 currentTurns 第一项） */
   currentTurn?: MeetingCurrentTurn
+  /** 在途发言（并行阶段可同时多人） */
+  currentTurns?: MeetingCurrentTurn[]
+  pauseRequested?: boolean
+  /** 停止中尚未确认退出的 agentId */
+  pendingExits?: string[]
+  speechCount?: number
+  maxSpeeches?: number
+  maxTokens?: number
+  /** 创建时设定的 token 预算步长，触顶后用户主动继续按此增量追加上限 */
+  tokenBudgetStep?: number
+  activeMs?: number
+  usage?: MeetingUsageSummary
   createdAt: number
   updatedAt: number
   concludedAt?: number
@@ -201,11 +310,14 @@ export interface Meeting {
 export interface MeetingCreateInput {
   issueId: string
   topic: string
+  brief?: string
   participants: MeetingParticipant[]
   maxRounds?: number
   maxInnerTurns?: number
   maxDurationMs?: number
   noProgressCap?: number
+  maxSpeeches?: number
+  maxTokens?: number
 }
 
 export const DEFAULT_MEETING_MAX_ROUNDS = 6
@@ -218,15 +330,15 @@ const MEETING_TRANSITIONS: Record<MeetingActor, Record<MeetingStatus, readonly M
   host: {
     draft: ['active', 'cancelled', 'failed'],
     active: ['waiting_user', 'concluded', 'cancelled', 'failed'],
-    waiting_user: ['active', 'cancelled', 'failed'],
+    waiting_user: ['active', 'concluded', 'cancelled', 'failed'],
     concluded: [],
     cancelled: [],
     failed: []
   },
   user: {
     draft: ['active', 'cancelled'],
-    active: ['waiting_user', 'cancelled'],
-    waiting_user: ['active', 'cancelled'],
+    active: ['waiting_user', 'concluded', 'cancelled'],
+    waiting_user: ['active', 'concluded', 'cancelled'],
     concluded: [],
     cancelled: [],
     failed: ['active', 'cancelled']

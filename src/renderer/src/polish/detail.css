@@ -783,17 +783,18 @@ html.light .tab.active {
 .meeting-kicker { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; color: var(--text-faint); font-size: var(--text-caption); }
 .meeting-head-icon { color: var(--teal); }
 .meeting-create { display: flex; flex-direction: column; gap: 7px; }
-.meeting-create input, .meeting-selects select, .meeting-interject input { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink); }
+.meeting-create input, .meeting-create textarea, .meeting-interject input { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink); }
 .meeting-create input { min-height: 30px; padding: 0 8px; }
-.meeting-selects { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-.meeting-selects label { display: flex; flex-direction: column; gap: 3px; color: var(--text-faint); font-size: var(--text-micro); }
-.meeting-selects select { width: 100%; min-height: 27px; padding: 0 4px; font-size: var(--text-micro); }
+.meeting-create textarea { min-height: 0; padding: 6px 8px; resize: vertical; line-height: 1.45; }
 .meeting-create-btn { align-self: flex-start; min-height: 29px; padding: 0 9px; font-size: var(--text-caption); }
 .meeting-status-line { display: flex; align-items: center; gap: 7px; padding: 6px 7px; border-left: 2px solid var(--teal); background: var(--surface); color: var(--ink-dim); font-size: var(--text-caption); }
 .meeting-status-line.status-concluded { border-left-color: var(--status-done); }
 .meeting-status-line.status-failed { border-left-color: var(--status-failed); }
 .meeting-status-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--teal); }
+.meeting-speeches { flex: 0 0 auto; color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.meeting-pausing { flex: 0 0 auto; padding: 1px 6px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent); font-size: var(--text-micro); }
 .meeting-stop-reason { margin-left: auto; overflow: hidden; color: var(--text-faint); text-overflow: ellipsis; white-space: nowrap; }
+.meeting-live { color: var(--teal); font-size: var(--text-caption); overflow-wrap: anywhere; }
 .meeting-participants { display: flex; flex-direction: column; gap: 3px; margin: 8px 0; }
 .meeting-participant { display: grid; grid-template-columns: 34px minmax(0, 1fr) 7px; align-items: center; gap: 6px; min-height: 23px; color: var(--ink-dim); font-size: var(--text-caption); }
 .meeting-role { color: var(--text-faint); font-size: var(--text-micro); }
@@ -803,8 +804,13 @@ html.light .tab.active {
 .meeting-mini-status.concluded { background: var(--status-done); }
 .meeting-minutes { margin: 8px 0; padding-top: 7px; border-top: 1px solid var(--border); }
 .meeting-minutes p { margin: 4px 0; color: var(--ink-dim); font-size: var(--text-caption); line-height: 1.45; }
+.meeting-minutes-meta { color: var(--text-faint); font-size: var(--text-micro); font-variant-numeric: tabular-nums; }
+.meeting-disputes { margin-top: 4px; color: var(--warn); font-size: var(--text-micro); line-height: 1.4; }
 .meeting-open { color: var(--warn); font-size: var(--text-micro); line-height: 1.4; }
 .meeting-actions { display: flex; align-items: center; gap: 5px; margin-top: 7px; }
+.meeting-actions .btn { min-width: 0; min-height: 26px; padding: 0 8px; font-size: var(--text-caption); white-space: nowrap; }
+.meeting-open-btn { flex: 0 0 auto; }
+.meeting-adopt { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
 .meeting-interject { display: flex; flex: 1; min-width: 0; gap: 4px; }
 .meeting-interject input { width: 100%; min-height: 27px; padding: 0 7px; font-size: var(--text-micro); }
 .meeting-action-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-top: 6px; padding: 7px; border-top: 1px solid var(--border); color: var(--ink-dim); font-size: var(--text-caption); }
@@ -816,7 +822,6 @@ html.light .tab.active {
 .meeting-interject-state { color: var(--text-faint); font-size: var(--text-micro); }
 .meeting-interject-state.error { color: var(--status-failed); }
 @container main (max-width: 600px) { .meeting-action-item { flex-direction: column; } .meeting-approval { justify-content: flex-start; } }
-@container main (max-width: 600px) { .meeting-selects { grid-template-columns: 1fr; } }
 
 /* ---- 追问框技能命令菜单（F4）：textarea 上方浮层，与 composer 阅读轴同宽 ---- */
 .detail-page .detail-main > .followup { position: relative; }

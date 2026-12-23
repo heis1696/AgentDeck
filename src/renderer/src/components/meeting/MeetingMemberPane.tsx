@@ -19,27 +19,33 @@
  */
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { FolderSearch, Play, RefreshCw } from 'lucide-react'
+import type { AgentInfo } from '../../../../shared/contracts'
 import type { Meeting, MeetingMemberExecutions, MeetingTurn, MeetingTurnDetail } from '../../../../shared/meeting'
 import type { Task, TaskStatus } from '../../../../shared/types'
 import { bridge } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { meetingRootId } from './meetingViewState'
+import { meetingRootId, meetingStageLabel } from './meetingViewState'
 import { useMeetingSelection } from './meetingSelection'
 import { WorkerPane } from '../task/WorkerPane'
 
-export const MEETING_ROLE_LABEL: Record<string, string> = { reporter: '汇报', critic: '质疑', designer: '答辩' }
+export const MEETING_ROLE_LABEL: Record<string, string> = { host: '主持', member: '成员', reporter: '汇报', critic: '质疑', designer: '答辩' }
 export const MEETING_TURN_STATUS_LABEL: Record<string, string> = {
   pending: '正在准备', speaking: '正在执行', done: '已完成', failed: '失败', cancelled: '已取消', skipped: '已跳过'
 }
-const PHASE_LABEL: Record<string, string> = { report: '汇报', challenge: '质疑', defense: '答辩', synthesis: '综合' }
+const PHASE_LABEL: Record<string, string> = { opening: '独立发言', triage: '主持人归纳', rebuttal: '分歧回应', verdict: '最终定稿', report: '汇报', challenge: '质疑', defense: '答辩', synthesis: '综合' }
+const V2_PHASES = new Set<string>(['opening', 'triage', 'rebuttal', 'verdict'])
 
-/** 发言的上下文标签：实名插话/纪要/确认与阶段发言分开，不把成员角色冒充成阶段名 */
+/** 发言的上下文标签：v2 阶段按阶段名展示（round > 1 补次序），旧阶段保留第 N 轮兼容历史 */
 export function meetingTurnContextLabel(turn: Pick<MeetingTurn, 'purpose' | 'phase' | 'round'>): string {
   if (turn.purpose === 'chair') return '用户插话'
   if (turn.purpose === 'minutes') return '纪要'
   if (turn.purpose === 'review') return '质疑复核'
   if (turn.purpose === 'confirmation') return '成员确认'
-  return `第 ${turn.round} 轮 · ${PHASE_LABEL[turn.phase] ?? turn.phase}`
+  const label = PHASE_LABEL[turn.phase] ?? turn.phase
+  if (V2_PHASES.has(turn.phase)) {
+    return turn.round > 1 ? `${label}（第 ${turn.round} 次）` : label
+  }
+  return `第 ${turn.round} 轮 · ${label}`
 }
 
 /** 成员分栏在 dock 桶里的条目 id（桶本身按 meetingRootId 隔离，id 再带会议 id 双保险） */
@@ -47,13 +53,18 @@ export function meetingMemberItemId(meetingId: string): string { return `meeting
 /** 调查分栏条目 id：就地开在会议 root 下，绝不导航到普通任务页 */
 export function meetingInvestigationItemId(taskId: string): string { return `meeting-investigation:${taskId}` }
 
-/** 实名显示：优先最近一次发言的姓名快照；没有快照（更老的记录）按 agentId 显示，不伪造 */
-export function meetingMemberDisplayName(turns: readonly MeetingTurn[], agentId: string): string {
+/** 实名显示：turn.speaker.name → agents 列表 → agentId */
+export function meetingMemberDisplayName(
+  turns: readonly MeetingTurn[],
+  agentId: string,
+  agents?: readonly Pick<AgentInfo, 'id' | 'name'>[]
+): string {
   for (let index = turns.length - 1; index >= 0; index--) {
     const turn = turns[index]
     if (turn?.agentId === agentId && turn.speaker?.name) return turn.speaker.name
   }
-  return agentId
+  const agentName = agents?.find((item) => item.id === agentId)?.name
+  return agentName || agentId
 }
 
 interface MemberPaneProps {
@@ -61,9 +72,10 @@ interface MemberPaneProps {
   tasks: Task[]
   /** 会议公开时间线快照（来自 useMeetingTurns）：用于实名显示与跟随对齐 */
   turns: readonly MeetingTurnDetail[]
+  agents?: readonly AgentInfo[]
 }
 
-export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
+export function MeetingMemberPane({ meeting, tasks, turns, agents }: MemberPaneProps) {
   const meetingId = meeting.id
   const rootId = meetingRootId(meetingId)
   const [selection, setSelection] = useMeetingSelection(meetingId)
@@ -148,7 +160,7 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
   const resolvedTask = directoryTask ?? (fetchedTaskResolved ? fetchedTask.task : null)
   const taskMissing = !!associatedTaskId && (!!directoryTask || fetchedTaskResolved) && !resolvedTask
 
-  const memberName = meetingMemberDisplayName(turns, agentId)
+  const memberName = meetingMemberDisplayName(turns, agentId, agents)
   const speakerSnapshot = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i--) {
       const turn = turns[i]
@@ -189,13 +201,12 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
     ui.dock.open({ id: meetingInvestigationItemId(investigation.taskId), kind: 'task', title, payload: { taskId: investigation.taskId, ...(investigation.runId ? { execution: { runId: investigation.runId } } : {}) } }, { rootId })
   }
 
-  if (!agentId || !selection) return <div className="mtd-pane" data-member-pane="empty" role="status">还没有选择成员。点击成员或任意发言的「查看本次执行」后，这里就地显示其内部执行。</div>
+  if (!agentId || !selection) return <div className="mtd-pane" data-member-pane="empty" role="status">还没有选择成员。点击成员或任意发言的「查看执行」后，这里就地显示其内部执行。</div>
 
   const executionExact = !!(associatedTaskId && selectedTurn?.runId && selectedTurn?.executionTurnId)
   const turnGone = !!requestedTurnId && turnState && turnState.turnId === requestedTurnId && !turnState.turn
 
-  // 成员执行不可独立重跑（由会议驱动）：失败/暂停的会议在分栏里就地给会议级控制，
-  // 否则用户盯着挂掉的成员执行找不到任何重试入口（zcode 输出超限实战）
+  // 成员执行不可独立重跑（由会议驱动）：失败/暂停的会议在分栏里就地给会议级控制
   const runMeetingControl = async (action: () => Promise<{ ok: boolean; error?: string }>, failure: string) => {
     setControlBusy(true)
     try {
@@ -206,6 +217,8 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
     } finally { setControlBusy(false) }
   }
 
+  const stageName = meetingStageLabel(meeting)
+
   return <div className="mtd-pane" data-member-pane={agentId}>
     <div className="mtd-pane-person">
       <span className="mtd-avatar" aria-hidden="true">{memberName.slice(0, 1)}</span>
@@ -213,7 +226,7 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
     </div>
     {(meeting.status === 'failed' || meeting.status === 'waiting_user') && <div className="mtd-pane-control" data-meeting-control>
       {meeting.status === 'failed'
-        ? <button type="button" className="btn" disabled={controlBusy} data-control="restart-meeting" title={`会议在第 ${meeting.round} 轮失败：${meeting.blockedReason ?? '原因未知'}。保留全部发言与成员会话，从失败处续跑（不是从头开始）`} onClick={() => void runMeetingControl(() => bridge.meetings.start(meetingId), '从失败处继续失败')}><RefreshCw size={13} aria-hidden="true" /> 从失败处继续</button>
+        ? <button type="button" className="btn" disabled={controlBusy} data-control="restart-meeting" title={`会议在「${stageName}」阶段失败：${meeting.blockedReason ?? '原因未知'}。保留全部发言与成员会话，从失败处续跑（不是从头开始）`} onClick={() => void runMeetingControl(() => bridge.meetings.start(meetingId), '从失败处继续失败')}><RefreshCw size={13} aria-hidden="true" /> 从失败处继续</button>
         : <button type="button" className="btn" disabled={controlBusy} data-control="resume-meeting" title="继续这场暂停中的会议" onClick={() => void runMeetingControl(() => bridge.meetings.resume(meetingId), '继续会议失败')}><Play size={13} aria-hidden="true" /> 继续会议</button>}
       {meeting.status === 'failed' && meeting.blockedReason && <span className="mtd-pane-control-reason" title={meeting.blockedReason}>{meeting.blockedReason}</span>}
     </div>}
@@ -264,6 +277,12 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
       {executionExact && resolvedTask && workerExecution && <WorkerPane key={`${resolvedTask.id}:${workerExecution.runId}:${workerExecution.turnId}`} taskId={resolvedTask.id} tasks={workerTasks} onOpen={() => {}} readOnly dockRootId={rootId} execution={workerExecution} />}
       {!selectedTurn && !turnError && <div className="mtd-pane-label">该发言尚未建立可定位的执行。</div>}
     </div>}
+    {selectedTurn?.body && (
+      <details className="mtd-pane-section" data-raw-body>
+        <summary>发言原文（含协议 JSON）</summary>
+        <pre className="mtd-raw-pre">{selectedTurn.body}</pre>
+      </details>
+    )}
     <details className="mtd-pane-section" data-investigations-section>
       <summary>内部调查 · {investigations.length} 条 · 与公开发言分开</summary>
       {!investigations.length && <div className="mtd-pane-label">该成员没有内部调查。</div>}

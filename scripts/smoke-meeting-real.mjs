@@ -119,7 +119,7 @@ async function bundle(source, outfile) {
     if (fixtureGlobal.meetingFixtureCalls > 9) throw new Error('Real meeting call budget exhausted')
     let fixtureToolCatalogueVerified = false
     const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose',
-      '--append-system-prompt', '本次仅做无工具小议题联调。请简洁作答，说明正文不超过180个汉字。必须遵守本轮会议协议；如要求纪要，给出唯一JSON对象；表态标记只能出现在整条回复最后一行。不同意、信息不足时如实表态，不要为通过测试而同意。',
+      '--append-system-prompt', '本次仅做无工具小议题联调。请简洁作答，说明正文不超过180个汉字。必须遵守本轮会议 v2 协议：在回复结尾输出唯一一个 json 围栏代码块（符合当轮字段骨架）。有阻塞问题或不同意时如实填写，不要为通过测试而妥协。',
       '--tools', '', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--settings', '{"disableAllHooks":true}', '--setting-sources', 'user',
       '--permission-mode', 'plan', '--permission-prompts', 'none', '--no-session-persistence',
@@ -257,8 +257,8 @@ async function main() {
   const report = {
     backend: options.backend,
     mode: options.probeOnly ? 'probe-only' : 'real-meeting',
-    limits: { members: 2, rounds: 1, innerTurns: 1, meetingMs: MEETING_BUDGET_MS, wallClockMs: RUN_TIMEOUT_MS },
-    fixtureMembers: ['fixture-reporter', 'fixture-designer'],
+    limits: { members: 2, maxSpeeches: 6, meetingMs: MEETING_BUDGET_MS, wallClockMs: RUN_TIMEOUT_MS },
+    fixtureMembers: ['fixture-host', 'fixture-member'],
     safety: { tools: [], mcpServers: [], hooks: false, skills: false, sessionPersistence: false, supportsResume: false, sessionIdentity: 'logical-in-memory', permissionBypass: false, maxCalls: 9, maxTurnsPerInvocation: 4, budgetUsdPerInvocation: 0.25, budgetUsdTotal: 2.25 }
   }
   if (options.backend === 'codex') report.safety = { sandbox: 'read-only', shell: false, browser: false, plugins: false, mcpServers: [], hooks: false, skills: false, sessionPersistence: false, supportsResume: false, sessionIdentity: 'logical-in-memory', permissionBypass: false, maxCalls: 9, rejectUnexpectedTools: true }
@@ -275,9 +275,10 @@ async function main() {
 
   try {
     if (!options.probeOnly && options.backend === 'codex') report.configuration = prepareCodexFixture(fixtureRoot)
-    const [backendModule, { MeetingController, parseStance }, meetingStoreModule, { AgentSessionRegistry }, { TaskStore }, { TaskService }, { TaskRunner }] = await Promise.all([
+    const [backendModule, { MeetingController }, { parseOpeningOutput, parseTriageOutput, parseVerdictOutput }, meetingStoreModule, { AgentSessionRegistry }, { TaskStore }, { TaskService }, { TaskRunner }] = await Promise.all([
       bundle(backendSpec.source, path.join(bundleDir, 'selected-backend.cjs')),
       bundle('src/main/meeting-controller.ts', path.join(bundleDir, 'meeting-controller.cjs')),
+      bundle('src/main/meeting-protocol.ts', path.join(bundleDir, 'meeting-protocol.cjs')),
       bundle('src/main/meeting-store.ts', path.join(bundleDir, 'meeting-store.cjs')),
       bundle('src/main/agent-sessions.ts', path.join(bundleDir, 'agent-sessions.cjs')),
       bundle('src/main/store.ts', path.join(bundleDir, 'store.cjs')),
@@ -299,24 +300,24 @@ async function main() {
       const taskService = new TaskService({ store: taskStore })
       const agents = [
         {
-          id: 'fixture-reporter',
-          name: 'Fixture Reporter',
+          id: 'fixture-host',
+          name: 'Fixture Host',
           backend: options.backend,
-          role: '队长',
+          role: '工程师',
           subordinates: [],
           thinking: 'off',
           ...(process.env.MEETING_REAL_MODEL ? { model: process.env.MEETING_REAL_MODEL } : {}),
-          systemPrompt: '仅以简短中文讨论“测试夹具是否保持隔离”。本会仅为临时联调：严禁委派、调查、咨询、网络访问、运行命令或使用任何工具；严禁读取、创建、修改或删除任何文件。给出观点及依据。每次发言必须以单独一行 <stance verdict=\u0022agree\u0022 grounds=\u0022简短依据\u0022/> 结束。'
+          systemPrompt: '仅以简短中文讨论“测试夹具是否保持隔离”。本会仅为临时联调：严禁委派、调查、咨询、网络访问、运行命令或使用任何工具；严禁读取、创建、修改或删除任何文件。给出观点及依据，结尾严格按本阶段要求输出唯一一个 ```json 代码块。'
         },
         {
-          id: 'fixture-designer',
-          name: 'Fixture Designer',
+          id: 'fixture-member',
+          name: 'Fixture Member',
           backend: options.backend,
-          role: '队长',
+          role: '工程师',
           subordinates: [],
           thinking: 'off',
           ...(process.env.MEETING_REAL_MODEL ? { model: process.env.MEETING_REAL_MODEL } : {}),
-          systemPrompt: '仅以简短中文讨论“测试夹具是否保持隔离”。本会仅为临时联调：严禁委派、调查、咨询、网络访问、运行命令或使用任何工具；严禁读取、创建、修改或删除任何文件。综合时先输出符合会议 schema 的 JSON 对象，字段为 decisions、objections、actionItems、openQuestions，再以单独一行 <stance verdict=\u0022agree\u0022 grounds=\u0022简短依据\u0022/> 结束。'
+          systemPrompt: '仅以简短中文讨论“测试夹具是否保持隔离”。本会仅为临时联调：严禁委派、调查、咨询、网络访问、运行命令或使用任何工具；严禁读取、创建、修改或删除任何文件。给出观点及依据，结尾严格按本阶段要求输出唯一一个 ```json 代码块。'
         }
       ]
       runner = new TaskRunner(taskStore, new Map([[backend.id, backend]]), () => ({
@@ -361,17 +362,17 @@ async function main() {
         stopTimeoutMs: 5_000
       })
       runner.attachMeetingGuard((task) => controller.canRunTask(task))
+      const brief = `测试夹具是否保持隔离。已知宿主测试前提：两位 fixture 成员仅讨论；会议信息、执行任务和工作目录均在独立临时目录；${options.backend === 'claude' ? 'Claude 逐次验证空工具目录，并禁用 MCP、hooks 及 skills' : 'Codex 使用 read-only 策略，禁用 shell/browser/plugins，不配置 MCP/hooks，禁止工具调用并拒绝非文本工具项，但不保证所有内置工具不可用'}；未向模型提供任何生产会议 ID 或内容。结论只判断这些明确前提是否把本次测试数据保存在独立临时存储中，不要求查证文件，不声称 OS 读取边界已被隔离，不产生行动项。请简短回答。`
       meeting = controller.create({
         issueId: `iss_fixture_${Date.now().toString(36)}`,
-        topic: `测试夹具是否保持隔离。已知宿主测试前提：两位fixture成员仅讨论；会议信息、执行任务和工作目录均在独立临时目录；${options.backend === 'claude' ? 'Claude逐次验证空工具目录，并禁用MCP、hooks及skills' : 'Codex使用read-only策略，禁用shell/browser/plugins，不配置MCP/hooks，禁止工具调用并拒绝非文本工具项，但不保证所有内置工具不可用'}；未向模型提供任何生产会议ID或内容。结论只判断这些明确前提是否把本次测试数据保存在独立临时存储中，不要求查证文件，不声称OS读取边界已被隔离，不产生行动项。请简短回答。`,
+        topic: '测试夹具是否保持隔离',
+        brief,
         participants: [
-          { agentId: 'fixture-reporter', role: 'reporter' },
-          { agentId: 'fixture-designer', role: 'designer' }
+          { agentId: 'fixture-host', role: 'host' },
+          { agentId: 'fixture-member', role: 'member' }
         ],
-        maxRounds: 1,
-        maxInnerTurns: 1,
-        maxDurationMs: MEETING_BUDGET_MS,
-        noProgressCap: 1
+        maxSpeeches: 6,
+        maxDurationMs: MEETING_BUDGET_MS
       })
       report.meetingId = meeting.id
       const startPromise = controller.start(meeting.id)
@@ -398,29 +399,44 @@ async function main() {
       } else {
         const result = outcome.value.value
         const finalMeeting = result.meeting ?? controller.get(meeting.id)
-        const latestStances = new Map()
-        for (const speech of capturedSpeeches) latestStances.set(speech.agentId, parseStance(speech.finalText))
-        const stances = agents.map((agent) => ({ agentId: agent.id, ...(latestStances.get(agent.id) ?? null) }))
+        const storedTurns = meetingStore.readTurns(meeting.id).turns
+        const openingParsed = storedTurns
+          .filter((turn) => turn.phase === 'opening' && turn.status === 'done')
+          .map((turn) => ({ agentId: turn.agentId, parsed: parseOpeningOutput(turn.body ?? '') }))
+        const hostParsed = storedTurns
+          .filter((turn) => (turn.phase === 'triage' || turn.phase === 'verdict') && turn.status === 'done')
+          .map((turn) => ({
+            phase: turn.phase,
+            agentId: turn.agentId,
+            parsed: turn.phase === 'triage' ? parseTriageOutput(turn.body ?? '') : parseVerdictOutput(turn.body ?? '')
+          }))
         const minutes = finalMeeting?.minutes ?? []
+        const latestMinutes = minutes.at(-1)
         const valid = result.ok
           && finalMeeting?.status === 'concluded'
-          && minutes.length === 1
-          && minutes[0].confirmations?.length === agents.length
-          && minutes[0].confirmations.every((confirmation) => confirmation.verdict === 'agree' && confirmation.minutesVersion === minutes[0].version)
-          && stances.every((stance) => stance.verdict === 'agree')
+          && finalMeeting?.flow === 2
+          && minutes.length >= 1
+          && !!latestMinutes?.headline
+          && latestMinutes?.outcome === 'consensus'
+          && openingParsed.length === agents.length
+          && openingParsed.every((entry) => entry.parsed !== null)
+          && hostParsed.some((entry) => entry.parsed !== null)
         report.status = valid ? 'passed' : 'assertion-failed'
         report.meeting = {
           status: finalMeeting?.status,
+          stage: finalMeeting?.stage,
           stopReason: finalMeeting?.stopReason,
-          rounds: finalMeeting?.round,
+          speechCount: finalMeeting?.speechCount,
+          usage: finalMeeting?.usage,
           minutes
         }
-        report.stances = stances
-        report.turns = meetingStore.readTurns(meeting.id).turns.map(({ body, ...turn }) => ({ ...turn, bodyLength: body?.length, bodyTail: body?.slice(-100) }))
+        report.openingParsed = openingParsed
+        report.hostParsed = hostParsed
+        report.turns = storedTurns.map(({ body, ...turn }) => ({ ...turn, bodyLength: body?.length, bodyTail: body?.slice(-100) }))
         report.publicVersion = finalMeeting.publicVersion
         report.speechCount = capturedSpeeches.length
         if (!valid) {
-          report.error = result.error ?? 'Expected one JSON-backed minute and an explicit agreeing stance from both fixture members.'
+          report.error = result.error ?? 'Expected v2 opening + triage/verdict consensus conclusion with valid JSON outputs.'
           process.exitCode = 1
         }
       }

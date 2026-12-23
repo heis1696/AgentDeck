@@ -3,12 +3,29 @@ import { MessageSquare, Plus, Users } from 'lucide-react'
 import { bridge, type AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { FloatWindow } from '../../ui/FloatWindow'
-import { captains } from './captains'
 import { isSystemAgent } from '../../../../shared/triage'
+import { MEETING_MIN_PARTICIPANTS } from '../../../../shared/meeting'
 import { MeetingCard, MEETING_STATUS_LABEL } from './MeetingCard'
+import { meetingRootId } from './meetingViewState'
+import { MeetingParticipantPicker } from './MeetingParticipantPicker'
+import {
+  deriveMeetingTitle,
+  eligibleMeetingAgents,
+  normalizeMeetingSeats,
+  seatsToParticipants,
+  validateMeetingSeats,
+  type MeetingSeat,
+  type MeetingSeatsValidation
+} from './meetingParticipants'
 import type { Meeting } from '../../../../shared/meeting'
 
 type MeetingDataState = 'loading' | 'ready' | 'error'
+
+interface MeetingCreateDraft { brief: string; seats: MeetingSeat[] }
+
+// 创建草稿按 issueId 存模块级：切页关掉浮窗再回来不丢议题与成员配置；创建成功即清空
+const createDrafts = new Map<string, MeetingCreateDraft>()
+const NO_VALIDATION: MeetingSeatsValidation = { ok: true, agentInvalid: [], focusInvalid: [] }
 
 /**
  * 结构化会议浮窗（Issue 详情头部 💬 芯片 / 追问框 /meeting 命令唤起）：
@@ -25,11 +42,11 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
   const [readState, setReadState] = useState<MeetingDataState>('loading')
   const [readError, setReadError] = useState<string | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agentsReady, setAgentsReady] = useState(false)
   const [agentError, setAgentError] = useState<string | null>(null)
-  const [topic, setTopic] = useState('')
-  const [reporter, setReporter] = useState('')
-  const [critic, setCritic] = useState('')
-  const [designer, setDesigner] = useState('')
+  const draft = createDrafts.get(issueId)
+  const [brief, setBrief] = useState(draft?.brief ?? '')
+  const [seats, setSeats] = useState<MeetingSeat[]>(draft?.seats ?? [])
   const [busy, setBusy] = useState(false)
   const [newMeeting, setNewMeeting] = useState(false)
   const readSeq = useRef(0)
@@ -52,14 +69,13 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
   }, [issueId])
 
   const refreshAgents = useCallback(async () => {
+    setAgentsReady(false)
     try {
       const items = await bridge.agents.list()
-      const eligible = captains(items.filter((agent) => !isSystemAgent(agent)))
-      setAgents(eligible)
+      // 参会资格：非系统内置 Agent、非 dsh，不再要求队长头衔
+      setAgents(items.filter((agent) => !isSystemAgent(agent)))
+      setAgentsReady(true)
       setAgentError(null)
-      setReporter((current) => current || eligible[0]?.id || '')
-      setCritic((current) => current || eligible[1]?.id || eligible[0]?.id || '')
-      setDesigner((current) => current || eligible[2]?.id || eligible[0]?.id || '')
     } catch (error) {
       setAgentError(error instanceof Error ? error.message : String(error))
     }
@@ -88,7 +104,23 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
   const current = meetings.find((meeting) => meeting.status === 'active' || meeting.status === 'waiting_user')
   useEffect(() => { onMeeting(current ?? null) }, [current, onMeeting])
 
-  const eligible = useMemo(() => agents.filter((agent) => agent.backend !== 'dsh' && !isSystemAgent(agent)), [agents])
+  const eligible = useMemo(() => eligibleMeetingAgents(agents), [agents])
+  // 成员名单就绪后规范化席位草稿：保留有效选择、恰好一位主持、默认预填两位
+  useEffect(() => {
+    if (!agentsReady) return
+    setSeats((current) => normalizeMeetingSeats(current, eligible))
+  }, [agentsReady, eligible])
+
+  // 草稿回写：有内容就存，清空（创建成功）即删
+  useEffect(() => {
+    if (!brief.trim() && seats.length === 0) createDrafts.delete(issueId)
+    else createDrafts.set(issueId, { brief, seats })
+  }, [issueId, brief, seats])
+
+  const validation = useMemo(
+    () => (agentsReady ? validateMeetingSeats(seats, eligible) : NO_VALIDATION),
+    [agentsReady, seats, eligible]
+  )
   const run = async (action: () => Promise<{ ok: boolean; error?: string }>) => {
     setBusy(true)
     try {
@@ -102,18 +134,19 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
   }
   const create = async () => {
     if (creatingRef.current || readState !== 'ready' || agentError) return
-    if (!topic.trim() || !reporter || !critic || !designer || new Set([reporter, critic, designer]).size < 3) {
-      ui.toast.error('请填写议题并选择三位不同队长')
-      return
-    }
+    if (!brief.trim() || !validateMeetingSeats(seats, eligible).ok) return
     creatingRef.current = true
     setBusy(true)
     try {
-      const meeting = await bridge.meetings.create({ issueId, topic: topic.trim(), participants: [
-        { agentId: reporter, role: 'reporter' }, { agentId: critic, role: 'critic' }, { agentId: designer, role: 'designer' }
-      ] })
+      const meeting = await bridge.meetings.create({
+        issueId,
+        topic: deriveMeetingTitle(brief),
+        brief: brief.trim(),
+        participants: seatsToParticipants(seats)
+      })
       setMeetings((items) => [meeting, ...items])
-      setTopic('')
+      setBrief('')
+      setSeats([])
       setNewMeeting(false)
       await run(() => bridge.meetings.start(meeting.id))
     } catch (error) { ui.toast.error(error instanceof Error ? error.message : '创建会议失败') }
@@ -134,16 +167,30 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
         </div>}
         {showCreate && <div className="meeting-create" data-meeting-state={meetings.length ? 'new' : 'empty'}>
           {!meetings.length && <div className="hint">当前 Issue 还没有会议记录。</div>}
-          {agentError && <div className="meeting-read-error" data-meeting-agent-error>参与者读取失败：{agentError}<button className="btn ghost" type="button" onClick={() => void refreshAgents()}>重试参与者</button></div>}
-          <input value={topic} placeholder="会议议题" onChange={(event) => setTopic(event.target.value)} />
-          <div className="meeting-selects">
-            <label>汇报<select value={reporter} onChange={(event) => setReporter(event.target.value)}>{eligible.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-            <label>质疑<select value={critic} onChange={(event) => setCritic(event.target.value)}>{eligible.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-            <label>答辩<select value={designer} onChange={(event) => setDesigner(event.target.value)}>{eligible.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>
-          </div>
-          <button className="btn primary meeting-create-btn" disabled={busy || !!agentError || eligible.length < 3} onClick={() => void create()}><Plus size={14} /> 创建并开始会议</button>
+          <textarea rows={3} placeholder="要讨论什么…" aria-label="会议议题" value={brief} onChange={(event) => setBrief(event.target.value)} />
+          <MeetingParticipantPicker
+            agents={eligible}
+            seats={seats}
+            onChange={setSeats}
+            validation={validation}
+            compact
+            loading={!agentsReady && !agentError}
+            loadError={agentError}
+            onRetryLoad={() => void refreshAgents()}
+          />
+          <button
+            className="btn primary meeting-create-btn"
+            disabled={busy || !!agentError || eligible.length < MEETING_MIN_PARTICIPANTS || !validation.ok || !brief.trim()}
+            onClick={() => void create()}
+          ><Plus size={14} /> 创建并开始会议</button>
         </div>}
-        {active && <MeetingCard key={active.id} meeting={active} agents={agents} run={run} />}
+        {active && <MeetingCard
+          key={active.id}
+          meeting={active}
+          agents={agents}
+          run={run}
+          onOpenMeeting={() => { onToggle(false); ui.openTask(meetingRootId(active.id)) }}
+        />}
       </section>
     </FloatWindow>}
   </>

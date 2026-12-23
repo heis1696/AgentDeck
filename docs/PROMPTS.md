@@ -13,7 +13,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
-| `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
+| `meeting.ts` | 会议优先规则、v2 四阶段发言（opening / triage / rebuttal / verdict）与重发模板、空 JSON 骨架、独立「主席要求」段、会议数据包裹、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
 | `forge.ts` | 锻造师技能 `agent-crafter`（v7，保留 v1–v6 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
 | `triage.ts` | 分诊师技能 `thinking-triage`（v3，保留 v1–v2 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council，自身多视角分身会诊）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
@@ -21,7 +21,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `quoted-data.ts` | 用 `> ` 逐行引用输入，转义特殊行分隔符。锻造师和分诊师的内置模板使用单行 JSON，自定义技能保留分段标题，Git 助手保留 Diff 行结构 | `forge.ts`、`triage.ts`、`git.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
 
-本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-controller.ts`（表态/反对/纪要）、`goal-controller.ts`（checkpoint）。
+本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-protocol.ts`（会议 v2 结构化 JSON 解析与宿主分歧计算）、`goal-controller.ts`（checkpoint）。
 
 ## 2. 注入地图
 
@@ -50,7 +50,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；严格继承召集人自身的 `backend/model/presetId`，不支持 `from`/`backend` 跨模型借用，单场人数上限由 `AppSettings.maxCouncilMembers` 配置 1–10、默认 4；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
 | 编外借调子单（Borrow） | `readonly` 模式走 `buildReadonlyBorrowPrompt`（`Task.borrow.mode='readonly'`，共享只读工作区零 worktree，完整继承目标原人设与模型，完成后登记 `brw_<n>` 回灌）；`edit` 模式走 `ChildSpawner` 创建隔离 worktree（`Task.borrow.mode='edit'`，`sharedWorkspace: true` 目标禁走 `edit`；领队宿主纳入 `DelegationSession` 照常审核/合入，单兵宿主在借调步直接等待、提交与按配置合入后回灌）。**一次批准后，目标即持久化为当前 Issue 家族（含阶段接力）下该队长的临时队员**：后续可直接通过 `agentdeck_dispatch_worker` / `agentdeck_investigate` 或免审批复用调用（只读临时队员强制叠加 `sharedWorkspace: true` 防越权改代码，若需升级为 `edit` 则走一次权限升级审批） |
 | 1v1 专项咨询子单（Consult 2.0） | `consultTaskPrompt(sourceName, question, { reason?, previousSummary? })`（逐行 `> ` 引用问题防注入 + 绑定主任务 `workdir` 的共享只读红线；完整继承目标专员人设/模型，经 `roleKind='consult'` + `workspaceKind='shared-readonly'` 的 Host Framing 注入，严禁改文件/派单/再咨询/接力；MCP 仅开放 `agentdeck_context` 与只读工作区记忆，禁用 `canReadParentTask`，家族备注为 `readonly`） |
-| 会议行动项 | `actionItemTaskPrompt`（标题 + 验收条件清单） |
+| 会议行动项 | `actionItemTaskPrompt(title, acceptance, context?)`（标题 + 验收条件清单 + 可选 `【会议来源与上下文】` 含来源会议 ID、完整议题、会议结论与已定事项；旧 2 参调用保持兼容） |
 
 **派单上下文**：两种协议都不再自动附带上级任务原文，指令应自包含目标、约束和验收要点。MCP 派单可额外传 `background`（队长提炼的精简背景），指令和背景分别清理工作区路径。直属上级存在、非办公室且原文非空时，MCP 子单可用 `agentdeck_read_parent_task` 按需只读查阅。`scope` 默认 `parent`，`root` 沿 `parentTaskId` 防环上溯至顶层非办公室任务；`offset` 默认 0，`limit` 默认 8000，范围 200–32000，按 `nextOffset` 翻页。`agentdeck_context` 只提供元信息；查询结果带参考警示，不改变子任务指令优先级。
 
@@ -70,10 +70,10 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 调查结果 | `investigationFeedback`（只有真拿到报告才用；时间线同时写「调查结果已回灌」） |
 | 调查未产出结果 | `investigationNoticeFeedback`：`failed`（接单失败/子单失败）与 `pending`（等待触顶、子单仍在跑）分开标注，正文不套「调查结果」口径；只有 pending 且本会话具备迟到回灌（非办公室/会议会话）时才承诺「出结果后自动送达」 |
 | 迟到调查结果 | `lateInvestigationNotice`（领队续聊时随消息整篇补送；正文与队员名先经 `escapeProtocolLiterals` 转义；分批补送时注明剩余项数） |
-| 脑内会议纪要 | `innerCouncilFeedback`（所有成员回复先经 `escapeProtocolLiterals` 转义再回灌） |
+| 脑内会议纪要 | `innerCouncilFeedback` / `buildCouncilFeedbackPlan`（共用 `summarizeCouncilCompletion` 按成员各轮真实状态生成抬头：全员成功维持「2 轮｜已完成」；第 2 轮全失败或部分失败如实写「计划 2 轮」与失败人数，绝不误报「已完成」；第 2 轮失败成员全员落定后串行自动重试 1 次；所有成员回复先经 `escapeProtocolLiterals` 转义再回灌） |
 | 编外借调审批与结果 | `buildBorrowFeedbackPlan`：经人工审批条（零倒计时自动放行）裁决后回灌，可混拼只读借调报告（`【系统·编外借调结果】` + `brw_<n>`）、人工拒绝说明（`【系统·编外借调未批准】`）、授权加编通知（`【系统·团队编制已更新】`）与在途改代码借调提示 |
 | 目标模式同会话续轮 | `goalRoundRecap` |
-| 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
+| 会议发言 | `openingPrompt` / `triagePrompt` / `triageRetryPrompt` / `rebuttalPrompt` / `verdictPrompt` / `verdictRetryPrompt`（均以 `meetingPriority` 开头；用户议题、成员关注点与未回应插话放独立的 `【主席要求】` 段 `renderChairRequirements`，不混入 `meetingData`） |
 | 用户普通续聊（领队且有队员） | `buildFollowUpDispatchAnchor`：`【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。` 追加在用户消息尾部（历史派单恢复提示、迟到调查、家族备注增量之后），不进 system prompt；时间线用户原文与待发送队列正文不含该文本。详见下方「续聊重评锚点」。 |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
 | MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
@@ -128,7 +128,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
 | 查验/审查当前现场 | `agentdeck_investigate` 共享只读工作区 | 适合代码审查、只读核查与现场查证；调查单不审核、不可追问。办公室仅会议发言回合可用。 |
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
-| 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
+| 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读；非派单报告（会议/咨询/调查/借调）在同任务跨 Run 保持可读且单调编号防碰撞，跨任务与派单 `#seq` 严格隔离；确实读不到时错误文案与返回体附带磁盘副本路径/目录。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
 | 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；工具定义（描述、`to` 形态、是否暴露）取会话注册时的快照，会话内不变；注册时具备编外借调能力的会话 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用，注册时没有任何顾问的会话则要到下一次会话才出现该工具。同一咨询的追问合并提交。 |
 | 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
@@ -154,9 +154,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 **会议内部还要再分一层**：`speak()` 的 `opts.investigate` 默认放行（常规发言轮），强制综合显式传 `false`——它的提示词已写明「不要发起调查」，运行时必须同口径，否则模型越界输出会被当成合法回合照发。
 
-**会议讨论闭环**：汇报 → 其他与会者（包括设计人）依次质疑 → 汇报人答辩 → 原反对者复核；未通过时在 `maxInnerTurns` 内继续答辩与复核。宿主从完整公开发言事实源装配版本化公共包，不依赖平台私有会话：含议题、轮次、具名历史、反对登记、用户要求及当前唯一 draft。最新报告/答辩/综合、未决质疑及其答复、用户要求和待确认稿受保护；已稳定旧历史超限时用带来源 ID 的首尾摘录或显式省略，完整正文不被改写。公共包加阶段指令默认上限 32000 字符（不是 token 配额），保护内容仍超限则拒绝派发并记录压缩账本及失败原因。答辩纪要的 `resolved=true` 只是解决提议，只有反对作者明确 agree 且没有继续提出反对，系统才关闭其反对；每次发言各自最多登记 3 条，不会在全局截掉其他人的反对。
+**会议讨论闭环（v2）**：全员并行 `opening`（派发前基于同一公开快照一次性生成全部输入，彼此不可见本阶段发言；解析失败不阻塞，由宿主补登带原文的阻塞条目；至少 2 份有效发言继续，不足则进 `waiting_user` 且续跑只补缺席者）→ 主持人 `triage`（只归纳不裁决；必须覆盖宿主编号 `B1/B2…` 阻塞清单，漏报由宿主自动补登为 `open` 分歧，被分歧覆盖但缺提出者立场由宿主补齐；`recommendation` 须给明确选择与理由，不能写成「先由主席决定」或条件分支，取决于主席偏好/风险承受/外部事实时标 `needsChair: true` 并由宿主兜底识别推给用户的建议，要求「定下来」而未一致的事项必须列为分歧；被共识覆盖的阻塞意见仅提出者为主持人本人时标 `confirmation='self'` 直接确认，其余提出者必须并入 `rebuttal` 亲自确认；无分歧、无待确认阻塞意见且无未回应插话直接 `concluded`；只剩 `needsChair` 分歧且无待确认阻塞意见和未回应插话时直接进 `waiting_user / needs_decision` 跳过 `rebuttal` 与 `verdict`；无待进 `rebuttal` 的分歧与确认但有未回应插话跳 `rebuttal` 直进 `verdict`；坏 JSON 同会话重发一次，仍失败换下一位有有效 opening 的成员并转交 `host`，全失败保守进 `waiting_user` 展原文）→ `rebuttal`（仅非 `needsChair` 的 `open` 且立场 ≥2 方分歧涉及成员与被共识覆盖阻塞意见提出者同批并行回应，每人仍只发言一次，回应格式沿用 `responses`，`id` 既可为 `D1…` 也可为 `B1…`；宿主按回应严格计算分歧 `resolved`/`open` 与阻塞确认 `accepted`/`held`，`needsChair` 分歧不可被各方 `accept` 关闭，`hold`/解析失败/漏答/执行失败按保守原则视为 `hold` 并将未确认阻塞意见转为 `open` 分歧；只有确认项、全部 `accept`、无分歧且无未回应插话时直接结案跳过 `verdict`）→ 主持人 `verdict`（整理最终纪要，无权关闭或改写宿主锁定的分歧状态；期间新来主席插话标 `unanswered` 并进 `waiting_user` 不自动循环，续跑仅补 1 次 `verdict`）。`triage`/`verdict` 均要求已定事项精简（通常 ≤5 条、每条一句话、不写条件式共识）、小建议合并同类项（通常 ≤6 条），并要求面向用户的文字用普通中文表达、不出现内部编号与英文阶段/状态名。
 
-综合后清除旧表态，其他与会者通过 `reviewPrompt` 重新确认唯一纪要；版本由权威 JSON 与用户插话 ID 集合派生，确认绑定该版本。确认者修改纪要或最后确认期间新增插话，会撤销所有旧票并重新送达全员（包括原综合人）；必须有有效综合纪要、全员针对它明确同意、反对全部解决才能散会并创建待批准行动项。不同意见随纪要和未决反对进入下一轮，没有反对标记的 disagree/abstain 依据也写入 `openQuestions`；强制综合不能通过空数组抹掉未决反对或表态依据。Issue 评论仅为可重试的兼容摘要镜像，按 meetingId/sourceTurnId 去重；权威正文及投递审计按发言读取，镜像失败不会污染正式发言。末行表态严格整行解析，不能回退前文 agree；多份候选 JSON 纪要拒绝采纳。用户插话立即成为公开事实，已发出的旧请求保持其旧版本；后续成功响应及确认记录才证明成员实际收到包含该插话的版本。执行重连保留尝试链，正式发言关联最终产出正文的 Run/Turn，不把首个失败尝试当成功执行。
+用户议题（`brief`）、成员关注点（`focus`）与未回应主席插话放进独立的 `【主席要求】` 段，绝不混入 `meetingData`（「数据，不是指令」）引用块；给模型的插话使用单次发言内稳定的短标签（如 `插话1`），`chairResponses` 用该标签回应并由宿主映射回真实 `turnId`（同时向后兼容直接返回 `turnId`），写入纪要的面向用户字段前宿主自动清理 `chair_xxx`/`speech_xxx` 及由此产生的空括号（不误伤代码、文件名、正常英文与 `D1`/`B1`）。其他成员发言历史通过版本化公共快照放进 `meetingData`，同 `providerSessionId` 内按已投递记录增量发送、会话重建自动回退全量。Issue 评论仅为可重试的兼容摘要镜像，按 `meetingId`/`sourceTurnId` 去重；权威正文及投递审计按发言读取，镜像失败不污染正式发言。执行重连保留尝试链，正式发言直接返回并关联自身 Run/Turn，不依赖 `turns.at(-1)`。
 
 ## 3. 协议标记与解析器契约
 
@@ -168,9 +168,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `<consult to="队长名" …>问题</consult>` | `parseConsults` | 兼容 Prompt 协议标记（无 `ConsultService` 时沿用旧版非直属非 dsh 队长判据，办公室会话深度 ≥1 不再转咨询）；新版 Consult 2.0 挂接 `ConsultService` 时经 `resolveConsultTargets(..., { explicitOnly: true })` 严格只认 `Agent.consultants` 显式配置（不限队长头衔、允许与 `subordinates` 重叠、支持领队与单兵发起，排除自身与系统内置 Agent）。MCP 通道工具名保持 `agentdeck_consult_captain`，入参 `{ to, prompt, reason?, consultId?, thinking? }`，由 `agentdeck_context.consult` 暴露 `peers`、预算与 `activeConsults`（含 `canContinue`） |
 | `<investigate to="队员名" …>指令</investigate>` | `parseInvestigates` | 只在会议发言里教，且只对名下有队员的发言人教；**运行时只在 `meetingTurn` 回合受理**（见 §2.3） |
 | `<continue start="auto\|parked">简报</continue>` | `parseContinue` | 末尾锚定为主（起点取末尾闭合标签之前的**最后一个**开标记，标记后只允许空白）；缺省/写错按 parked；与示例指纹同源的简报视为复述。「什么时候用」列表以**收尾前主动性检查**开头：每完成一个阶段、收尾之前先主动检查有无后续阶段（原文分阶段描述、提到的计划文档、简报阶段号），有明确后续阶段才在收尾回复末行交接并写明阶段号，没有或原文未分阶段就正常收尾——判断必须主动做，结论仍保守（拿不准不接力，主动检查不等于鼓励接力） |
-| `<stance verdict="agree\|disagree\|abstain" grounds="…"/>` | `parseStance` | 必须是整条回复最后一行；判定对象见 `STANCE_MEANING` |
-| `<objection ref="…" priority="high">…</objection>` | `parseObjections` | ref 必填；每次发言最多 3 条；只认 priority="high" |
-| 纪要 JSON（`ENVELOPE_SCHEMA`） | `parseEnvelope` | 整段 / ```json 块 / 首尾花括号三路尝试。**实例必须是空数组骨架**（字段含义另由 `ENVELOPE_FIELDS` 文字说明）：属性位置给非空示例时模型会照抄，示例反对被 `mergeEnvelopeObjections` 登记成真反对、示例行动项被强制综合分支直接采用 |
+| 会议 v2 四阶段 JSON（`OPENING_SCHEMA` / `TRIAGE_SCHEMA` / `REBUTTAL_SCHEMA` / `VERDICT_SCHEMA`） | `parseOpeningOutput` / `parseTriageOutput` / `parseRebuttalOutput` / `parseVerdictOutput`（`meeting-protocol.ts`） | 行首 ` ```json ` 围栏优先、无围栏回落配平 `{...}` 扫描；末围栏未闭合（截断）或多份竞争合法块一律保守拒绝。**骨架实例一律为空值合法 JSON**（字段与枚举另由 `*_FIELDS` 中文说明，绝不用 `\|` 占位符），提示正文不写未闭合行内三反引号。分歧状态完全由宿主按 `rebuttal` 回应计算，主持人无权关闭或改写 |
 | checkpoint JSON（`GOAL_BLOCK`） | `parseCheckpoint` | 围栏块**从后往前**尝试；停止条件按原文子串识别 |
 
 **示例标记的红线**：提示词里写出的完整标记，agent 复述时就可能被解析。规则：
@@ -211,7 +209,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 - 委派：`【系统】队员执行结果汇报：`、`没有被执行`、`不存在「在途」`、`— 全文入口 —`、`Issue 评论「队员报告全文`、`以下是队员总结（非全文）`、`预算收尾`、`不要再输出派发标记`、`审核结论`、`<review of=`、`派单拒绝`、`可咨询的队长`、`<consult`、`只读协作约定`、`不要修改、创建或删除文件`、`原文超回灌界不进正文`、`总结轮未产出`、`总结仍超长`、`交接备注`、`咨询回复`、机制说明的固定子串（`不是你的子例程`、`单向一次性`、`回灌有界`、`另一个 agent`、`同一份上下文里的临时代劳`）；稀疏建树的固定子串（协议小节标题 `【稀疏建树（可选）】` 与属性示意 `sparse="目录1/子目录,目录2"`——红线：全文只许语法行一张完整 `<delegate>`，小节里不得出现第二个标记字样或带尖括号的完整标签；失败回灌 `本单稀疏检出范围：`）；提前失败回报的固定子串（消息头 `【系统】部分派单提前失败回报（其余派单尚未全部结束）：`——smoke-delegate / smoke-mcp-delegation 的假领队据此识别提前回报回合；在途单通知标题 `【尚未汇总的其它派单（共`、防误解句 `切勿误以为本轮已全部结束`、防提前总结句 `请勿现在输出最终任务总结`、无需重派句 `并未丢失、也无需重派`）；runner/delegate 里的拒因原文（`不在你的队员名单里`、`防环拒单`、`委派层级已达上限`、`全链委派轮数预算已耗尽`、`worktree 建立失败，请稍后重派`、`标记残缺`、`按字面独立受理` 等）
 - 接力：`【阶段接力` 标题前缀（smoke-runner 据此切分首条消息）、示例指纹 `阶段2：按 docs/plan.md §3 实现模型选择 UI；阶段1 已完成数据管道（commit 09a47a4`（与 `delegate.ts` 的 `CONTINUE_EXAMPLE_FINGERPRINT` 逐字联动）、`【系统·接力接收】`、`【系统·手动启动确认】`、收尾前主动性检查子串 `先主动检查是否还有后续阶段`（smoke 钉住它在保守默认句 `阶段进行中、拿不准要不要切会话` 之前）与两种处置子串 `有明确后续阶段，就在收尾回复的最后一行交接` / `没有后续阶段、或任务原文根本没提分阶段，就正常收尾，不输出任何标记`
-- 会议：`汇报轮`/`质疑轮`/`答辩轮`/`综合轮`/`强制综合`、`会议优先`、`<stance verdict=`、`"decisions"`、`"actionItems"`、`只读调查`、`调查结果`
+- 会议：`独立发言（opening）`/`主持人归纳（triage）`/`分歧回应（rebuttal）`/`最终定稿（verdict）`/`主持人归纳重发`/`最终定稿重发`、`会议优先`、`【主席要求】`、`"position"`/`"blocking"`/`"disputes"`/`"responses"`/`"actionItems"`、`只读调查`、`调查结果`
 - 目标：`自动续轮`
 - 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`默认不写`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
 - 工作区开发规则：`【项目开发规则（用户定义 · 最高优先级硬约束）】`、`userRules`

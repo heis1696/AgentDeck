@@ -64,9 +64,9 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   const visibleStaged = useMemo(() => status.staged.filter(entry => matchesPath(entry, query)), [status.staged, query])
   const hasChanges = !!(pending.length || status.staged.length)
   const autoStageMode = !status.conflictKind && status.staged.length === 0 && pending.length > 0 && !amend && !status.truncated && !status.conflictFiles.length
+  // 合并提交只取暂存区内容（Git 已完整写入），状态列表截断只影响展示、不作提交闸门；未解冲突由 conflictFiles 与主进程 ls-files --unmerged 校验
   const canCommit = !disabled && !draft && !!message.trim() && !status.conflictFiles.length && (merging
-    ? !status.truncated
-    : !status.conflictKind && (!!status.staged.length || amend || autoStageMode))
+    || (!status.conflictKind && (!!status.staged.length || amend || autoStageMode)))
   const head = { dir: status.dir, ...expectedRevision(status) }
   const gitAgent = choice.agents.find(agent => agent.id === 'ag_git') as AgentInfo | undefined
   const needsConfig = configFailure || !!(gitAgent?.backend && gitAgent.backend !== 'zcode' && !gitAgent.presetId?.trim())
@@ -414,7 +414,7 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
         </div>
         <div className="gw-commit-hint" role="note">
           {merging && !status.conflictFiles.length
-            ? (status.truncated ? '状态列表已截断，请在 Git 中核对合并结果。' : '可修改合并说明。提交时只使用暂存区内容，不会自动推送。')
+            ? (status.truncated ? '合并改动较多，状态列表已截断（仅显示部分文件）；提交合并仍会包含全部暂存改动，不会自动推送。' : '可修改合并说明。提交时只使用暂存区内容，不会自动推送。')
             : status.conflictKind || status.conflictFiles.length
             ? '当前存在未解决冲突，请先按上方指引处理冲突后再提交。'
             : !hasChanges && !amend

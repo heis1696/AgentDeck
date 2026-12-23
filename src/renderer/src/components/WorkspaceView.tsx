@@ -3,7 +3,6 @@ import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, 
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
-import { captains } from './meeting/captains'
 import { AgentPicker } from './AgentPicker'
 import { WorkspaceGitCard } from './WorkspaceGitCard'
 import { WorkspaceSwitcher } from './WorkspaceSwitcher'
@@ -13,9 +12,20 @@ import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
 import { useTextareaAutosize } from '../hooks/useTextareaAutosize'
 import type { Task } from '../../../shared/types'
 import { isSystemAgent } from '../../../shared/triage'
+import { MEETING_MIN_PARTICIPANTS } from '../../../shared/meeting'
 import { shouldPromptTriage } from '../ui/triage-flow'
+import { MeetingParticipantPicker } from './meeting/MeetingParticipantPicker'
+import {
+  deriveMeetingTitle,
+  eligibleMeetingAgents,
+  normalizeMeetingSeats,
+  seatsToParticipants,
+  validateMeetingSeats,
+  type MeetingSeat,
+  type MeetingSeatsValidation
+} from './meeting/meetingParticipants'
 
-/** 新建 Issue 的三种类型：普通任务 / 目标模式（自动推进）/ 团队会议（三队长研讨） */
+/** 新建 Issue 的三种类型：普通任务 / 目标模式（自动推进）/ 团队会议（多成员研讨） */
 type IssueKind = 'task' | 'goal' | 'meeting'
 
 // 草稿存模块级：切去任务详情再回来不丢输入（会话内存活；类型与类型相关字段一并保留）
@@ -29,20 +39,11 @@ const draft = {
   stop: '',
   maxRuns: 8,
   hours: 8,
-  reporter: '',
-  critic: '',
-  designer: ''
+  meetingSeats: [] as MeetingSeat[]
 }
 
 /** 兼容保留：旧的「聚焦输入框」DOM 事件名已废弃——请求走 ui.focusComposer()（composerTick） */
 export const FOCUS_WORKSPACE = 'agentdeck:focus-workspace'
-
-/** 从首条消息自动起标题：取首行、剥掉 markdown 记号、压缩空白，截 72 字 */
-function deriveTitle(prompt: string): string {
-  const firstLine = prompt.trim().split(/\r?\n/)[0] ?? ''
-  const cleaned = firstLine.replace(/^#{1,6}\s*/, '').replace(/[*`~_>]+/g, '').replace(/\s+/g, ' ').trim()
-  return (cleaned || firstLine.trim()).slice(0, 72)
-}
 
 /** 多行文本 → 非空行数组（目标模式的完成/停止条件，每行一条） */
 function lines(text: string): string[] {
@@ -111,9 +112,7 @@ export function WorkspaceView({
   const [stop, setStop] = useState(draft.stop)
   const [maxRuns, setMaxRuns] = useState(draft.maxRuns)
   const [hours, setHours] = useState(draft.hours)
-  const [reporter, setReporter] = useState(draft.reporter)
-  const [critic, setCritic] = useState(draft.critic)
-  const [designer, setDesigner] = useState(draft.designer)
+  const [meetingSeats, setMeetingSeats] = useState<MeetingSeat[]>(draft.meetingSeats)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentsLoading, setAgentsLoading] = useState(true)
   const [agentsError, setAgentsError] = useState<string | null>(null)
@@ -176,7 +175,7 @@ export function WorkspaceView({
       const list = await bridge.agents.list()
       if (request !== agentRequestRef.current) return
       setAgents(list)
-      // 系统内置 Agent（锻造师/分诊师）不进入任务执行者或会议队长选择。
+      // 系统内置 Agent（锻造师/分诊师）不进入任务执行者或会议成员选择。
       const available = list.filter((agent) => !isSystemAgent(agent))
       const first = available.find((agent) => agent.id === draft.agentId) ?? available[0]
       draft.agentId = first?.id ?? ''
@@ -193,15 +192,14 @@ export function WorkspaceView({
     return () => { agentRequestRef.current++ }
   }, [loadAgents])
 
-  // 会议型三队长预填：取前三位合格队长（不足三位留空，由校验提示兜底）
+  // 会议型参会成员：资格只看「非系统内置、非 dsh」，不再要求队长头衔
   const availableAgents = useMemo(() => agents.filter((agent) => !isSystemAgent(agent)), [agents])
-  const eligibleCaptains = useMemo(() => captains(availableAgents), [availableAgents])
+  const eligibleMeeting = useMemo(() => eligibleMeetingAgents(availableAgents), [availableAgents])
+  // 成员名单加载/刷新后规范化草稿席位：保留有效选择、恰好一位主持、默认预填两位
   useEffect(() => {
-    if (eligibleCaptains.length < 3) return
-    setReporter((current) => { const next = current && eligibleCaptains.some((a) => a.id === current) ? current : eligibleCaptains[0].id; draft.reporter = next; return next })
-    setCritic((current) => { const next = current && eligibleCaptains.some((a) => a.id === current) ? current : eligibleCaptains[1].id; draft.critic = next; return next })
-    setDesigner((current) => { const next = current && eligibleCaptains.some((a) => a.id === current) ? current : eligibleCaptains[2].id; draft.designer = next; return next })
-  }, [eligibleCaptains])
+    if (agentsLoading || eligibleMeeting.length === 0) return
+    setMeetingSeats((current) => normalizeMeetingSeats(current, eligibleMeeting))
+  }, [agentsLoading, eligibleMeeting])
 
   const composerTick = useInteractionSelector((state) => state.composerTick)
   const handledTickRef = useRef(0)
@@ -255,24 +253,23 @@ export function WorkspaceView({
   useEffect(() => { draft.stop = stop }, [stop])
   useEffect(() => { draft.maxRuns = maxRuns }, [maxRuns])
   useEffect(() => { draft.hours = hours }, [hours])
-  useEffect(() => { draft.reporter = reporter }, [reporter])
-  useEffect(() => { draft.critic = critic }, [critic])
-  useEffect(() => { draft.designer = designer }, [designer])
+  useEffect(() => { draft.meetingSeats = meetingSeats }, [meetingSeats])
 
   const completionConditions = lines(completion)
-  const captainIds = [reporter, critic, designer]
-  const captainsReady = eligibleCaptains.length >= 3 && captainIds.every(Boolean) && new Set(captainIds).size === 3
   const completionInvalid = kind === 'goal' && completionConditions.length === 0
-  const captainsInvalid = kind === 'meeting' && !captainsReady
-  /** 类型级校验：任务恒过；目标需 ≥1 条完成条件；会议需 ≥3 位合格队长且互不重复 */
+  /** 类型级校验：任务恒过；目标需 ≥1 条完成条件；会议需 2～5 位合格成员、无重复、恰好一位主持 */
+  const meetingValidation = useMemo<MeetingSeatsValidation>(
+    () => (agentsLoading || agentsError ? { ok: true, agentInvalid: [], focusInvalid: [] } : validateMeetingSeats(meetingSeats, eligibleMeeting)),
+    [agentsLoading, agentsError, meetingSeats, eligibleMeeting]
+  )
   const directoryBlocked = agentsLoading || !!agentsError
-  const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' ? !completionInvalid : !captainsInvalid))
+  const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' ? !completionInvalid : meetingValidation.ok))
   const submitHint = kind === 'goal'
     ? (completionConditions.length === 0 ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交' : '')
     : kind === 'meeting'
-      ? (eligibleCaptains.length < 3
-        ? '合格队长不足三位——先在「Agent」页配置（角色匹配队长/领队或带队员）'
-        : captainsReady ? '' : '请为汇报 / 质疑 / 答辩指定三位互不相同的队长')
+      ? (eligibleMeeting.length < MEETING_MIN_PARTICIPANTS
+        ? '可选成员不足两位——先在「Agent」页添加。'
+        : meetingValidation.ok ? '' : '请先修正参会成员的问题')
       : ''
 
   const clearPrompt = () => {
@@ -314,7 +311,7 @@ export function WorkspaceView({
       }
       // goal/meeting 的容器 Issue 一律不自动启动：执行由 goal 循环 / 会议调度接管，避免双跑
       const issue = await bridge.issues.create({
-        title: deriveTitle(prompt),
+        title: deriveMeetingTitle(prompt),
         description: prompt.trim(),
         workdir,
         agentId,
@@ -345,12 +342,9 @@ export function WorkspaceView({
       } else if (kind === 'meeting') {
         const meeting = await bridge.meetings.create({
           issueId: issue.id,
-          topic: deriveTitle(prompt),
-          participants: [
-            { agentId: reporter, role: 'reporter' },
-            { agentId: critic, role: 'critic' },
-            { agentId: designer, role: 'designer' }
-          ]
+          topic: deriveMeetingTitle(prompt),
+          brief: prompt.trim(),
+          participants: seatsToParticipants(meetingSeats)
         })
         if (startNow) {
           // meetings.start 要等整场会议结束才返回：挂后台跑，创建成功即跳转，失败 toast
@@ -394,8 +388,6 @@ export function WorkspaceView({
   const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[kind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
   const isLeader = !!selectedAgent?.subordinates?.length && selectedAgent.backend !== 'dsh'
-  /** 队长下拉排除另外两个角色已选的人，从源头杜绝重复 */
-  const captainOptions = (self: string) => eligibleCaptains.filter((a) => a.id !== reporter && a.id !== critic && a.id !== designer || a.id === self)
 
   const agentFieldBlock = kind !== 'meeting' ? (
     agentsLoading ? (
@@ -444,41 +436,17 @@ export function WorkspaceView({
   ) : null
 
   const meetingFieldsBlock = kind === 'meeting' ? (
-    <>
-      {agentsLoading && (
-        <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载队长列表…</div>
-      )}
-      {agentsError && (
-        <div className="workspace-agent-loading workspace-agent-error" role="alert">
-          <span>队长列表加载失败：{agentsError}</span>
-          <button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>
-        </div>
-      )}
-      <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
-        <div className="field">
-          <span>三队长（汇报 / 质疑 / 答辩，不得重复）</span>
-          <div className="meeting-selects">
-            {captainsInvalid && <span id="meeting-captains-error" className="field-error" role="alert">{eligibleCaptains.length < 3 ? '至少需要三位可用队长。' : '请选择三位不同的队长。'}</span>}
-            <label>汇报
-              <select value={reporter} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setReporter(e.target.value)}>
-                {captainOptions(reporter).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-              </select>
-            </label>
-            <label>质疑
-              <select value={critic} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setCritic(e.target.value)}>
-                {captainOptions(critic).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-              </select>
-            </label>
-            <label>答辩
-              <select value={designer} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setDesigner(e.target.value)}>
-                {captainOptions(designer).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-              </select>
-            </label>
-          </div>
-          <p className="hint workspace-mode-hint">会议不设单一执行者：三位队长按轮次「汇报 → 质疑 → 答辩」收敛结论；{eligibleCaptains.length < 3 ? '合格队长不足三位，先去「Agent」页配置。' : '创建后可暂停 / 继续 / 插话。'}</p>
-        </div>
-      </div>
-    </>
+    <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
+      <MeetingParticipantPicker
+        agents={eligibleMeeting}
+        seats={meetingSeats}
+        onChange={setMeetingSeats}
+        validation={meetingValidation}
+        loading={agentsLoading}
+        loadError={agentsError}
+        onRetryLoad={() => void loadAgents()}
+      />
+    </div>
   ) : null
 
   if (variant === 'modal') {

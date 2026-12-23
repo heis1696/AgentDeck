@@ -29,10 +29,11 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, mcpMod, promptsMod, dispatchIdentityMod, collabProtocolMod, { createClaudeBackend }, { createCodexBackend }, { createZcodeBackend }, { createAgyBackend }] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, mcpMod, fbStoreMod, promptsMod, dispatchIdentityMod, collabProtocolMod, { createClaudeBackend }, { createCodexBackend }, { createZcodeBackend }, { createAgyBackend }] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/mcp-delegation-server.ts', 'mcp-server.cjs'),
+  bundle('src/main/execution/feedback-store.ts', 'feedback-store.cjs'),
   bundle('src/main/prompts/index.ts', 'prompts.cjs'),
   bundle('src/shared/dispatch-identity.ts', 'dispatch-identity.cjs'),
   bundle('src/main/collab-protocol.ts', 'collab-protocol.cjs'),
@@ -3017,6 +3018,172 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
 
     await srv17.close()
+  }
+
+  // ================= 18. 找不到报告时给出磁盘副本路径与目录 =================
+  console.log('18. 找不到报告时错误信息与 payload 给出副本路径与目录：')
+  {
+    const srv18 = new mcpMod.McpDelegationServer()
+    const archive18 = new fbStoreMod.TaskFeedbackArchive('t_missing_hint', 1)
+    archive18.registerInvestigateReport({
+      sourceTaskId: 't_evicted_1',
+      sourceRunId: 'run_ev_1',
+      title: '淘汰项',
+      worker: 'W1',
+      status: 'done',
+      fullText: 'OLD_EVICTED_TEXT',
+      copyPath: '.agentdeck-reports/t_evicted_1.md'
+    })
+    archive18.registerInvestigateReport({
+      sourceTaskId: 't_kept_2',
+      sourceRunId: 'run_ev_2',
+      title: '保留项',
+      worker: 'W1',
+      status: 'done',
+      fullText: 'KEPT_TEXT',
+      copyPath: '.agentdeck-reports/t_kept_2.md'
+    })
+    const runState18 = fbStoreMod.createRunFeedbackState('t_missing_hint', 'run_18', 0, archive18)
+
+    // 18A: archive.getCopyHint 命中已淘汰报告的精确 copyPath
+    const ep18a = await srv18.registerRun({
+      taskId: 't_missing_hint',
+      runId: 'run_18',
+      feedbackState: runState18,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_missing_hint',
+        title: 'hint',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '/tmp/repo18',
+        subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }],
+        consultPeers: [],
+        remainingRounds: 3,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' }),
+      resolveReportCopyHint: ({ reportId }) => {
+        if (reportId === 'ccl_1_m1_r1') return { copyPath: '.agentdeck-reports/t_ccl_1.md' }
+        return { copyPaths: ['.agentdeck-reports/t_kept_2.md', '.agentdeck-reports/t_other.md'], copyDir: '/tmp/repo18/.agentdeck-reports' }
+      }
+    })
+    const rEvicted = await mcpCall(ep18a, 'agentdeck_read_report', { reportId: 'inv_1' }, 1801)
+    check(
+      rEvicted.isError
+      && rEvicted.payload.copyPath === '.agentdeck-reports/t_evicted_1.md'
+      && rEvicted.payload.error.includes('可改读磁盘副本：.agentdeck-reports/t_evicted_1.md')
+      && Array.isArray(rEvicted.payload.readableReports)
+      && rEvicted.payload.readableReports.some((r) => r.reportId === 'inv_2'),
+      '18A：archive 淘汰条目的 reportId 找不到时返回精确 copyPath 与 readableReports'
+    )
+    const rBindingExact = await mcpCall(ep18a, 'agentdeck_read_report', { reportId: 'ccl_1_m1_r1' }, 1802)
+    check(
+      rBindingExact.isError
+      && rBindingExact.payload.copyPath === '.agentdeck-reports/t_ccl_1.md'
+      && rBindingExact.payload.error.includes('可改读磁盘副本：.agentdeck-reports/t_ccl_1.md'),
+      '18B：resolveReportCopyHint 命中单文件时返回精确 copyPath 与引导错误文案'
+    )
+    const rBindingList = await mcpCall(ep18a, 'agentdeck_read_report', { reportId: 'unknown_99' }, 1803)
+    check(
+      rBindingList.isError
+      && Array.isArray(rBindingList.payload.copyPaths)
+      && rBindingList.payload.copyPaths.length === 2
+      && rBindingList.payload.copyDir === '/tmp/repo18/.agentdeck-reports'
+      && rBindingList.payload.error.includes('可改读本任务已落盘副本：.agentdeck-reports/t_kept_2.md、.agentdeck-reports/t_other.md'),
+      '18C：未精确命中单文件时返回 copyPaths 列表与 copyDir'
+    )
+    const rSeqList = await mcpCall(ep18a, 'agentdeck_read_report', { seq: 99 }, 1804)
+    check(
+      rSeqList.isError
+      && Array.isArray(rSeqList.payload.availableReports)
+      && Array.isArray(rSeqList.payload.readableReports)
+      && Array.isArray(rSeqList.payload.copyPaths)
+      && rSeqList.payload.copyDir === '/tmp/repo18/.agentdeck-reports'
+      && rSeqList.payload.error.includes('可改读本任务已落盘副本'),
+      '18D：seq 找不到分支同样附带副本路径并保留 availableReports 与 readableReports'
+    )
+
+    // 18E: 无 resolveReportCopyHint 时的 workdir/.agentdeck-reports 兜底 vs readOnlyWorkspace 不兜底
+    const ep18Fallback = await srv18.registerRun({
+      taskId: 't_fallback_dir',
+      runId: 'run_18f',
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_fallback_dir',
+        title: 'fb',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        readOnlyWorkspace: false,
+        workdir: '/tmp/repo18_fb',
+        subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }],
+        consultPeers: [],
+        remainingRounds: 3,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const expectedDir = path.join('/tmp/repo18_fb', '.agentdeck-reports')
+    const rFb = await mcpCall(ep18Fallback, 'agentdeck_read_report', { seq: 1 }, 1805)
+    check(
+      rFb.isError
+      && rFb.payload.copyDir === expectedDir
+      && rFb.payload.error.includes(`可检查报告副本目录：${expectedDir}`),
+      '18E：无回调但非只读工作区有 workdir 时，兜底给出 workdir/.agentdeck-reports'
+    )
+
+    const ep18Ro = await srv18.registerRun({
+      taskId: 't_ro_dir',
+      runId: 'run_18ro',
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_ro_dir',
+        title: 'ro',
+        roleKind: 'leader',
+        workspaceKind: 'shared-readonly',
+        readOnlyWorkspace: true,
+        workdir: '/tmp/repo18_ro',
+        subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }],
+        consultPeers: [],
+        remainingRounds: 3,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const rRo = await mcpCall(ep18Ro, 'agentdeck_read_report', { reportId: 'ccl_1_m1_r1' }, 1806)
+    check(
+      rRo.isError && !('copyDir' in rRo.payload) && !('copyPath' in rRo.payload) && !('copyPaths' in rRo.payload),
+      '18F：只读工作区无回调时不兜底推测仓库 .agentdeck-reports'
+    )
+
+    await srv18.close()
   }
 
   if (failures > 0) {

@@ -194,18 +194,153 @@ export interface RegisterBorrowReportInput {
   copyLocation?: ReportCopyLocation
 }
 
+export const TASK_FEEDBACK_ARCHIVE_CAP = 200
+
+export interface ReportCopyHint {
+  copyPath?: string
+  copyPaths?: string[]
+  copyDir?: string
+}
+
+interface ReportCopyFields {
+  copyPath?: string
+  copyAbsPath?: string
+  copyLocation?: ReportCopyLocation
+}
+
+function pickCopyFields(input: ReportCopyFields, existing?: FeedbackReport): ReportCopyFields {
+  const canInherit = Boolean(
+    existing
+    && (existing.copyPath || existing.copyAbsPath || existing.copyLocation)
+  )
+  const copyPath = input.copyPath ?? (canInherit ? existing?.copyPath : undefined)
+  const copyAbsPath = input.copyAbsPath ?? (canInherit ? existing?.copyAbsPath : undefined)
+  const copyLocation = input.copyLocation ?? (canInherit ? existing?.copyLocation : undefined)
+  return {
+    ...(copyPath ? { copyPath } : {}),
+    ...(copyAbsPath ? { copyAbsPath } : {}),
+    ...(copyLocation ? { copyLocation } : {})
+  }
+}
+
+function applyCopyInfoToReport(existing: FeedbackReport, copy: ReportCopyFields): FeedbackReport {
+  return {
+    ...existing,
+    ...(copy.copyPath !== undefined ? { copyPath: copy.copyPath } : {}),
+    ...(copy.copyAbsPath !== undefined ? { copyAbsPath: copy.copyAbsPath } : {}),
+    ...(copy.copyLocation !== undefined ? { copyLocation: copy.copyLocation } : {})
+  }
+}
+
+function buildConsultReportRecord(
+  reportId: string,
+  round: number,
+  input: RegisterConsultReportInput,
+  existing?: FeedbackReport
+): FeedbackReport {
+  const sameInstance = Boolean(
+    existing
+    && existing.sourceTaskId === input.sourceTaskId
+    && (existing.sourceRunId || undefined) === (input.sourceRunId || undefined)
+  )
+  return {
+    reportId,
+    kind: 'consult',
+    sourceTaskId: input.sourceTaskId,
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    sourceRound: round,
+    ...(input.consultId ? { groupId: input.consultId } : {}),
+    title: input.title,
+    worker: input.worker,
+    status: input.status,
+    fullText: input.fullText,
+    ...pickCopyFields(input, sameInstance ? existing : undefined),
+    reviewable: false,
+    createdAt: Date.now()
+  }
+}
+
+function buildCouncilReportRecord(
+  reportId: string,
+  round: number,
+  input: RegisterCouncilReportInput,
+  existing?: FeedbackReport
+): FeedbackReport {
+  const sameInstance = Boolean(
+    existing
+    && existing.sourceTaskId === input.sourceTaskId
+    && (existing.sourceRunId || undefined) === (input.sourceRunId || undefined)
+  )
+  return {
+    reportId,
+    kind: 'council',
+    sourceTaskId: input.sourceTaskId,
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    sourceRound: round,
+    ...(input.councilId ? { groupId: input.councilId } : {}),
+    title: input.title,
+    worker: input.worker,
+    status: input.status,
+    fullText: input.fullText,
+    ...pickCopyFields(input, sameInstance ? existing : undefined),
+    reviewable: false,
+    createdAt: Date.now()
+  }
+}
+
+function buildInvestigateReportRecord(
+  reportId: string,
+  input: RegisterInvestigateReportInput,
+  existing?: FeedbackReport
+): FeedbackReport {
+  return {
+    reportId,
+    kind: 'investigate',
+    sourceTaskId: input.sourceTaskId,
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    title: input.title,
+    worker: input.worker,
+    status: input.status,
+    fullText: input.fullText,
+    ...pickCopyFields(input, existing),
+    reviewable: false,
+    createdAt: Date.now()
+  }
+}
+
+function buildBorrowReportRecord(
+  reportId: string,
+  input: RegisterBorrowReportInput,
+  existing?: FeedbackReport
+): FeedbackReport {
+  return {
+    reportId,
+    kind: 'borrow',
+    sourceTaskId: input.sourceTaskId,
+    ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+    ...(input.borrowId ? { groupId: input.borrowId } : {}),
+    title: input.title,
+    worker: input.worker,
+    status: input.status,
+    fullText: input.fullText,
+    ...pickCopyFields(input, existing),
+    reviewable: false,
+    createdAt: Date.now()
+  }
+}
+
 /**
- * Run 级统一回灌报告索引：
- * - 一张统一可读索引（reportsById + delegateBySeq）：本 Run 内登记的全部报告均持续可读；
- * - 独立派单审核窗口（reviewWindowSeqs + currentDelegateBatchSeqs）：
- *   非派单报告登记绝不清空派单审核窗口；
- *   派单追问出现同 sourceTaskId 新版本时，旧版本移出审核窗口（不可再审）但保持可读。
+ * Task 级只读回灌报告档案（按 taskId 严格隔离，跨 Run 保留非派单全文索引）：
+ * - 只承接 council / consult / investigate / borrow 四类非派单报告（绝不承接 delegate、审核窗口或 #seq）；
+ * - 跨 Run 保持单调编号与分组映射，避免新 Run 覆盖旧 Run 报告编号；
+ * - 对重跑替换旧版本与 FIFO 淘汰条目保留有界磁盘副本路径线索供 readReport 引导兜底。
  */
-export class FeedbackRegistry {
+export class TaskFeedbackArchive {
+  readonly taskId: string
+  private readonly maxReports: number
   private readonly reportsById = new Map<string, FeedbackReport>()
-  private readonly delegateBySeq = new Map<number, string>()
-  private readonly reviewWindowSeqs = new Set<number>()
-  private currentDelegateBatchSeqs: number[] = []
+  private readonly sourceTaskIndex = new Map<string, string>()
+  private readonly evictedCopyHints = new Map<string, ReportCopyHint>()
   private readonly consultGroupIndex = new Map<string, number>()
   private readonly councilGroupIndex = new Map<string, number>()
   private nextConsultNum = 1
@@ -213,7 +348,214 @@ export class FeedbackRegistry {
   private nextInvestigateNum = 1
   private nextBorrowNum = 1
 
-  /** 登记一轮派单报告；默认刷新当前派单审核窗口，同时保留历史派单全文可读 */
+  constructor(taskId: string, maxReports = TASK_FEEDBACK_ARCHIVE_CAP) {
+    this.taskId = taskId
+    this.maxReports = Math.max(1, Math.floor(maxReports))
+  }
+
+  private sourceKeyOf(kind: FeedbackReportKind, sourceTaskId: string): string {
+    const trimmed = sourceTaskId.trim()
+    return trimmed ? `${kind}:${trimmed}` : ''
+  }
+
+  private recordEvictedCopyHint(report: FeedbackReport): void {
+    const copyPath = report.copyPath?.trim() || report.copyAbsPath?.trim()
+    if (!copyPath) return
+    this.evictedCopyHints.delete(report.reportId)
+    this.evictedCopyHints.set(report.reportId, { copyPath })
+    while (this.evictedCopyHints.size > this.maxReports) {
+      const oldestHintId = this.evictedCopyHints.keys().next().value
+      if (oldestHintId === undefined) break
+      this.evictedCopyHints.delete(oldestHintId)
+    }
+  }
+
+  private evictReport(reportId: string): void {
+    const old = this.reportsById.get(reportId)
+    if (!old) return
+    this.reportsById.delete(reportId)
+    const srcKey = this.sourceKeyOf(old.kind, old.sourceTaskId)
+    if (srcKey && this.sourceTaskIndex.get(srcKey) === reportId) {
+      this.sourceTaskIndex.delete(srcKey)
+    }
+    this.recordEvictedCopyHint(old)
+  }
+
+  private storeReport(report: FeedbackReport): FeedbackReport {
+    this.evictedCopyHints.delete(report.reportId)
+    this.reportsById.set(report.reportId, report)
+    const srcKey = this.sourceKeyOf(report.kind, report.sourceTaskId)
+    if (srcKey) {
+      this.sourceTaskIndex.set(srcKey, report.reportId)
+    }
+    while (this.reportsById.size > this.maxReports) {
+      const oldestId = this.reportsById.keys().next().value
+      if (oldestId === undefined) break
+      this.evictReport(oldestId)
+    }
+    return report
+  }
+
+  private registerBySourceTask(
+    kind: 'investigate' | 'borrow',
+    sourceTaskId: string,
+    sourceRunId: string | undefined,
+    allocateReportId: () => string,
+    buildReport: (reportId: string, existing?: FeedbackReport) => FeedbackReport
+  ): FeedbackReport {
+    const srcKey = this.sourceKeyOf(kind, sourceTaskId)
+    const existingId = srcKey ? this.sourceTaskIndex.get(srcKey) : undefined
+    const existing = existingId ? this.reportsById.get(existingId) : undefined
+    if (existing) {
+      const sameRun = (existing.sourceRunId || undefined) === (sourceRunId || undefined)
+      if (sameRun) {
+        return this.storeReport(buildReport(existing.reportId, existing))
+      }
+      // 子任务重跑产生新版本：淘汰旧 reportId（保留旧副本路径线索），再分配下一个单调编号
+      this.evictReport(existing.reportId)
+    }
+    return this.storeReport(buildReport(allocateReportId()))
+  }
+
+  registerConsultReport(input: RegisterConsultReportInput): FeedbackReport {
+    let groupNum: number
+    if (input.consultId) {
+      const existing = this.consultGroupIndex.get(input.consultId)
+      if (existing !== undefined) {
+        groupNum = existing
+      } else {
+        groupNum = this.nextConsultNum++
+        this.consultGroupIndex.set(input.consultId, groupNum)
+      }
+    } else {
+      groupNum = this.nextConsultNum++
+    }
+    const round = Math.max(1, Math.floor(input.round ?? 1))
+    const reportId = `cns_${groupNum}_r${round}`
+    const existing = this.reportsById.get(reportId)
+    return this.storeReport(buildConsultReportRecord(reportId, round, input, existing))
+  }
+
+  registerCouncilReport(input: RegisterCouncilReportInput): FeedbackReport {
+    let groupNum: number
+    if (input.councilId) {
+      const existing = this.councilGroupIndex.get(input.councilId)
+      if (existing !== undefined) {
+        groupNum = existing
+      } else {
+        groupNum = this.nextCouncilNum++
+        this.councilGroupIndex.set(input.councilId, groupNum)
+      }
+    } else {
+      groupNum = this.nextCouncilNum++
+    }
+    const memberIdx = Math.max(1, Math.floor(input.memberIdx))
+    const round = Math.max(1, Math.floor(input.round))
+    const reportId = `ccl_${groupNum}_m${memberIdx}_r${round}`
+    const existing = this.reportsById.get(reportId)
+    return this.storeReport(buildCouncilReportRecord(reportId, round, input, existing))
+  }
+
+  registerInvestigateReport(input: RegisterInvestigateReportInput): FeedbackReport {
+    return this.registerBySourceTask(
+      'investigate',
+      input.sourceTaskId,
+      input.sourceRunId,
+      () => `inv_${this.nextInvestigateNum++}`,
+      (reportId, existing) => buildInvestigateReportRecord(reportId, input, existing)
+    )
+  }
+
+  registerBorrowReport(input: RegisterBorrowReportInput): FeedbackReport {
+    return this.registerBySourceTask(
+      'borrow',
+      input.sourceTaskId,
+      input.sourceRunId,
+      () => `brw_${this.nextBorrowNum++}`,
+      (reportId, existing) => buildBorrowReportRecord(reportId, input, existing)
+    )
+  }
+
+  updateCopyInfo(reportId: string, copy: ReportCopyFields): void {
+    const existing = this.reportsById.get(reportId)
+    if (existing) {
+      this.reportsById.set(reportId, applyCopyInfoToReport(existing, copy))
+      return
+    }
+    const hintPath = copy.copyPath?.trim() || copy.copyAbsPath?.trim()
+    if (hintPath && this.evictedCopyHints.has(reportId)) {
+      this.evictedCopyHints.set(reportId, { copyPath: hintPath })
+    }
+  }
+
+  getByReportId(reportId: string): FeedbackReport | undefined {
+    return this.reportsById.get(reportId)
+  }
+
+  getCopyHint(reportId: string): ReportCopyHint | null {
+    if (!reportId) return null
+    const active = this.reportsById.get(reportId)
+    if (active) {
+      const copyPath = active.copyPath?.trim() || active.copyAbsPath?.trim()
+      return copyPath ? { copyPath } : null
+    }
+    return this.evictedCopyHints.get(reportId) ?? null
+  }
+
+  listReports(): FeedbackReport[] {
+    return [...this.reportsById.values()]
+  }
+
+  size(): number {
+    return this.reportsById.size
+  }
+
+  clear(): void {
+    this.reportsById.clear()
+    this.sourceTaskIndex.clear()
+    this.evictedCopyHints.clear()
+    this.consultGroupIndex.clear()
+    this.councilGroupIndex.clear()
+    this.nextConsultNum = 1
+    this.nextCouncilNum = 1
+    this.nextInvestigateNum = 1
+    this.nextBorrowNum = 1
+  }
+}
+
+/**
+ * Run 级统一回灌报告索引：
+ * - 一张统一可读索引（reportsById + delegateBySeq，可选挂接 TaskFeedbackArchive 跨 Run 读非派单报告）；
+ * - 独立派单审核窗口（reviewWindowSeqs + currentDelegateBatchSeqs）：
+ *   非派单报告登记绝不清空派单审核窗口；
+ *   派单追问出现同 sourceTaskId 新版本时，旧版本移出审核窗口（不可再审）但保持可读。
+ */
+export class FeedbackRegistry {
+  private readonly archive?: TaskFeedbackArchive
+  private readonly reportsById = new Map<string, FeedbackReport>()
+  private readonly delegateBySeq = new Map<number, string>()
+  private readonly reviewWindowSeqs = new Set<number>()
+  private currentDelegateBatchSeqs: number[] = []
+  private readonly consultGroupIndex = new Map<string, number>()
+  private readonly councilGroupIndex = new Map<string, number>()
+  private readonly registrationOrder = new Map<string, number>()
+  private nextRegistrationOrder = 1
+  private nextConsultNum = 1
+  private nextCouncilNum = 1
+  private nextInvestigateNum = 1
+  private nextBorrowNum = 1
+
+  constructor(archive?: TaskFeedbackArchive) {
+    this.archive = archive
+  }
+
+  private trackRegistrationOrder(reportId: string): void {
+    if (!this.registrationOrder.has(reportId)) {
+      this.registrationOrder.set(reportId, this.nextRegistrationOrder++)
+    }
+  }
+
+  /** 登记一轮派单报告；默认刷新当前派单审核窗口，同时保留历史派单全文可读（绝不进 archive） */
   registerDelegateBatch(
     entries: ReadonlyArray<DelegateBatchEntryInput>,
     opts: { replaceReviewWindow?: boolean } = {}
@@ -269,6 +611,7 @@ export class FeedbackRegistry {
         createdAt: now
       }
       this.reportsById.set(reportId, report)
+      this.trackRegistrationOrder(reportId)
       this.delegateBySeq.set(entry.seq, reportId)
       if (!this.currentDelegateBatchSeqs.includes(entry.seq)) {
         this.currentDelegateBatchSeqs.push(entry.seq)
@@ -285,6 +628,11 @@ export class FeedbackRegistry {
 
   /** 登记 1v1 专项咨询报告（短别名 cns_<n>_r<round>；绝不触动派单审核窗口） */
   registerConsultReport(input: RegisterConsultReportInput): FeedbackReport {
+    if (this.archive) {
+      const report = this.archive.registerConsultReport(input)
+      this.trackRegistrationOrder(report.reportId)
+      return report
+    }
     let groupNum: number
     if (input.consultId) {
       const existing = this.consultGroupIndex.get(input.consultId)
@@ -299,29 +647,19 @@ export class FeedbackRegistry {
     }
     const round = Math.max(1, Math.floor(input.round ?? 1))
     const reportId = `cns_${groupNum}_r${round}`
-    const report: FeedbackReport = {
-      reportId,
-      kind: 'consult',
-      sourceTaskId: input.sourceTaskId,
-      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
-      sourceRound: round,
-      ...(input.consultId ? { groupId: input.consultId } : {}),
-      title: input.title,
-      worker: input.worker,
-      status: input.status,
-      fullText: input.fullText,
-      ...(input.copyPath ? { copyPath: input.copyPath } : {}),
-      ...(input.copyAbsPath ? { copyAbsPath: input.copyAbsPath } : {}),
-      ...(input.copyLocation ? { copyLocation: input.copyLocation } : {}),
-      reviewable: false,
-      createdAt: Date.now()
-    }
+    const report = buildConsultReportRecord(reportId, round, input, this.reportsById.get(reportId))
     this.reportsById.set(reportId, report)
+    this.trackRegistrationOrder(reportId)
     return report
   }
 
   /** 登记脑内会议单人单轮报告（短别名 ccl_<n>_m<memberIdx>_r<round>；绝不触动派单审核窗口） */
   registerCouncilReport(input: RegisterCouncilReportInput): FeedbackReport {
+    if (this.archive) {
+      const report = this.archive.registerCouncilReport(input)
+      this.trackRegistrationOrder(report.reportId)
+      return report
+    }
     let groupNum: number
     if (input.councilId) {
       const existing = this.councilGroupIndex.get(input.councilId)
@@ -337,76 +675,48 @@ export class FeedbackRegistry {
     const memberIdx = Math.max(1, Math.floor(input.memberIdx))
     const round = Math.max(1, Math.floor(input.round))
     const reportId = `ccl_${groupNum}_m${memberIdx}_r${round}`
-    const report: FeedbackReport = {
-      reportId,
-      kind: 'council',
-      sourceTaskId: input.sourceTaskId,
-      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
-      sourceRound: round,
-      ...(input.councilId ? { groupId: input.councilId } : {}),
-      title: input.title,
-      worker: input.worker,
-      status: input.status,
-      fullText: input.fullText,
-      ...(input.copyPath ? { copyPath: input.copyPath } : {}),
-      ...(input.copyAbsPath ? { copyAbsPath: input.copyAbsPath } : {}),
-      ...(input.copyLocation ? { copyLocation: input.copyLocation } : {}),
-      reviewable: false,
-      createdAt: Date.now()
-    }
+    const report = buildCouncilReportRecord(reportId, round, input, this.reportsById.get(reportId))
     this.reportsById.set(reportId, report)
+    this.trackRegistrationOrder(reportId)
     return report
   }
 
   /** 登记只读调查报告（短别名 inv_<n>；绝不触动派单审核窗口） */
   registerInvestigateReport(input: RegisterInvestigateReportInput): FeedbackReport {
+    if (this.archive) {
+      const report = this.archive.registerInvestigateReport(input)
+      this.trackRegistrationOrder(report.reportId)
+      return report
+    }
     const num = this.nextInvestigateNum++
     const reportId = `inv_${num}`
-    const report: FeedbackReport = {
-      reportId,
-      kind: 'investigate',
-      sourceTaskId: input.sourceTaskId,
-      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
-      title: input.title,
-      worker: input.worker,
-      status: input.status,
-      fullText: input.fullText,
-      ...(input.copyPath ? { copyPath: input.copyPath } : {}),
-      ...(input.copyAbsPath ? { copyAbsPath: input.copyAbsPath } : {}),
-      ...(input.copyLocation ? { copyLocation: input.copyLocation } : {}),
-      reviewable: false,
-      createdAt: Date.now()
-    }
+    const report = buildInvestigateReportRecord(reportId, input)
     this.reportsById.set(reportId, report)
+    this.trackRegistrationOrder(reportId)
     return report
   }
 
   /** 登记编外借调报告（短别名 brw_<n>；绝不触动派单审核窗口） */
   registerBorrowReport(input: RegisterBorrowReportInput): FeedbackReport {
+    if (this.archive) {
+      const report = this.archive.registerBorrowReport(input)
+      this.trackRegistrationOrder(report.reportId)
+      return report
+    }
     const num = this.nextBorrowNum++
     const reportId = `brw_${num}`
-    const report: FeedbackReport = {
-      reportId,
-      kind: 'borrow',
-      sourceTaskId: input.sourceTaskId,
-      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
-      ...(input.borrowId ? { groupId: input.borrowId } : {}),
-      title: input.title,
-      worker: input.worker,
-      status: input.status,
-      fullText: input.fullText,
-      ...(input.copyPath ? { copyPath: input.copyPath } : {}),
-      ...(input.copyAbsPath ? { copyAbsPath: input.copyAbsPath } : {}),
-      ...(input.copyLocation ? { copyLocation: input.copyLocation } : {}),
-      reviewable: false,
-      createdAt: Date.now()
-    }
+    const report = buildBorrowReportRecord(reportId, input)
     this.reportsById.set(reportId, report)
+    this.trackRegistrationOrder(reportId)
     return report
   }
 
   getByReportId(reportId: string): FeedbackReport | undefined {
-    return this.reportsById.get(reportId)
+    return this.reportsById.get(reportId) ?? this.archive?.getByReportId(reportId)
+  }
+
+  getCopyHint(reportId: string): ReportCopyHint | null {
+    return this.archive?.getCopyHint(reportId) ?? null
   }
 
   /** 按派单 seq 读取报告全文（本 Run 内历史派单版本持续可读，含追问前旧版本） */
@@ -464,11 +774,22 @@ export class FeedbackRegistry {
     return out
   }
 
-  /** 返回所有可读报告的有界元信息列表（超限时保留最新 limit 条并保持登记顺序） */
+  /** 返回所有可读报告的有界元信息列表（合并 Task 档案与本 Run 报告，超限时保留最新 limit 条并保持登记顺序） */
   listReadableSummary(limit = 50): ReadableReportSummary[] {
-    const all = [...this.reportsById.values()]
+    const merged = new Map<string, FeedbackReport>()
+    if (this.archive) {
+      for (const report of this.archive.listReports()) {
+        merged.set(report.reportId, report)
+      }
+    }
+    for (const report of this.reportsById.values()) {
+      merged.set(report.reportId, report)
+    }
+    const ordered = this.archive && this.registrationOrder.size > 0
+      ? [...merged.values()].sort((a, b) => (this.registrationOrder.get(a.reportId) ?? 0) - (this.registrationOrder.get(b.reportId) ?? 0))
+      : [...merged.values()]
     const cap = Math.max(1, Math.floor(limit))
-    const slice = all.length > cap ? all.slice(all.length - cap) : all
+    const slice = ordered.length > cap ? ordered.slice(ordered.length - cap) : ordered
     return slice.map((r) => ({
       reportId: r.reportId,
       kind: r.kind,
@@ -485,23 +806,25 @@ export class FeedbackRegistry {
     }))
   }
 
-  /** 更新已登记报告的无损副本路径信息（如由 FeedbackPipeline.prepare 补落盘后回填） */
+  /** 更新已登记报告的无损副本路径信息（同时同步 Run 本地与 Task 档案，确保后续 Run 可见 copyPath） */
   updateCopyInfo(
     reportId: string,
-    copy: { copyPath?: string; copyAbsPath?: string; copyLocation?: ReportCopyLocation }
+    copy: ReportCopyFields
   ): void {
     const existing = this.reportsById.get(reportId)
-    if (!existing) return
-    this.reportsById.set(reportId, {
-      ...existing,
-      ...(copy.copyPath !== undefined ? { copyPath: copy.copyPath } : {}),
-      ...(copy.copyAbsPath !== undefined ? { copyAbsPath: copy.copyAbsPath } : {}),
-      ...(copy.copyLocation !== undefined ? { copyLocation: copy.copyLocation } : {})
-    })
+    if (existing) {
+      this.reportsById.set(reportId, applyCopyInfoToReport(existing, copy))
+    }
+    this.archive?.updateCopyInfo(reportId, copy)
   }
 
   size(): number {
-    return this.reportsById.size
+    if (!this.archive) return this.reportsById.size
+    const ids = new Set<string>(this.reportsById.keys())
+    for (const report of this.archive.listReports()) {
+      ids.add(report.reportId)
+    }
+    return ids.size
   }
 
   clear(): void {
@@ -511,6 +834,8 @@ export class FeedbackRegistry {
     this.currentDelegateBatchSeqs = []
     this.consultGroupIndex.clear()
     this.councilGroupIndex.clear()
+    this.registrationOrder.clear()
+    this.nextRegistrationOrder = 1
     this.nextConsultNum = 1
     this.nextCouncilNum = 1
     this.nextInvestigateNum = 1
@@ -588,11 +913,16 @@ export function createRunFeedbackBudget(): RunFeedbackBudget {
   }
 }
 
-export function createRunFeedbackState(taskId: string, runId: string, baseRoundsUsed = 0): RunFeedbackState {
+export function createRunFeedbackState(
+  taskId: string,
+  runId: string,
+  baseRoundsUsed = 0,
+  archive?: TaskFeedbackArchive
+): RunFeedbackState {
   return {
     taskId,
     runId,
-    registry: new FeedbackRegistry(),
+    registry: new FeedbackRegistry(archive),
     actions: createTurnActionInbox(),
     budget: createRunFeedbackBudget(),
     controller: new AbortController(),

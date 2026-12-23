@@ -2,6 +2,46 @@
 
 本项目所有显著变更记录于此文件。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **团队会议 v2 流程引擎（阶段 A 后端）**（`src/shared/meeting.ts`、`src/shared/contracts.ts`、`src/main/meeting-protocol.ts`、`src/main/meeting-controller.ts`、`src/main/meeting-context.ts`、`src/main/meeting-store.ts`、`src/main/prompts/meeting.ts`、`src/main/ipc/meetings.ts`、`src/main/ipc/issues.ts`、`src/preload/index.ts`、`src/main/index.ts`）：
+  - 将三角色串行质辩替换为有上限的四阶段流程：`opening`（全员并行、统一快照输入）→ `triage`（主持人归纳与宿主阻塞编号补登、非空 covers 校验与 `blocking` 去向追踪）→ `rebuttal`（仅分歧涉及方并行回应，宿主唯一权威计算分歧状态）→ `verdict`（主持人定稿，不可改写分歧状态且确定性保留主席裁定）。3 人无分歧恰好 4 次发言结案，有分歧不超过 `2N + 2`。
+  - 成员准入支持 2–5 名非系统、非 `dsh` Agent（不再要求队长头衔），支持完整多行议题 `brief`、成员关注点 `focus`（≤ 500 字）及 `maxSpeeches`/`maxTokens`/`maxDurationMs` 三类预算上限（`activeMs` 暂停不计、继续不清零；触顶续跑按 `N+2`/目标动作额度、`+20m`、`+tokenBudgetStep` 自动追加；定稿已完成且无新插话拒收无效续跑）。
+  - 新增 `meetings:rule`（`waiting_user` 下逐条裁定未决分歧、保留少数意见与未回应插话、最后一条自动结案）与 `meetings:adopt`（持久化 `stopIntent='adopt'`、严格确认退出后结案，重启续完成散会而不翻成取消）；`meetings:interject` 与 `issues:add-comment` 均支持 `active`/`waiting_user` 且避免双写重复评论；批准行动项任务附带会议完整上下文。
+  - 新增冒烟 `smoke:meeting-flow`（覆盖 19 项核心场景及返工回归 `R01-R10`，已接入 `smoke:all`）。
+- **团队会议 v2 界面（阶段 B 渲染层）**（`src/renderer/src/components/meeting/meetingParticipants.ts`、`MeetingParticipantPicker.tsx`、`meetingSpeech.ts`、`meetingViewState.ts`、`MeetingDetail.tsx`、`MeetingMemberPane.tsx`、`MeetingPanel.tsx`、`MeetingCard.tsx`、`WorkspaceView.tsx`、`BoardView.tsx`、`TaskDetail.tsx`、`missionTreeModel.ts`、`polish/meeting-create.css`、`polish/meeting-detail.css`、`polish/detail.css`、`polish/issue-home.css`、`polish/foundation.css`）：
+  - 新建会议与 Issue 浮窗共用 2–5 人参会成员选择器（排除系统 Agent 与 `dsh`，不再要求队长头衔），支持成员关注点（≤ 500 字）、设为主持与移除主持首位接任、防重复校验、`2N+2` 发言上限提示，双入口均透传完整多行 `brief`（`topic` 仅作标题）并保留切页草稿。
+  - 重构独立会议详情页对齐 `docs/plan/meeting-v2-prototype.html`：页头展示阶段/发言计数/累计 tokens（`tokensReported=false` 标注「至少」）与用时（隐藏轮次/水位/输入上下文等内部字段）；一句话状态栏按 `pauseRequested`、`pendingExits` 与阶段直述当前等待；成员网格支持多人并发发言实时计时、停止未退出者与缺席态；结论卡按「结论标题 → 分歧（含回应理由与三种 `meetings.rule` 裁定，已裁定保留立场）→ 已定事项 → 行动项（仅 `concluded` 后可批准）→ 插话回应（显示原文、不露 `turnId`）→ 折叠附加区（小建议/待定问题/阻塞去向 `blocking`/缺席者）」展示；发言记录有结论时默认折叠、进行中默认展开，并隐藏末尾协议 JSON（正文为空时回落可读立场）及 `minutes` 原始 JSON（执行分栏可查原文）。
+  - 浮窗 `MeetingCard` 改为精简状态/结论/分歧数与「打开会议」直达详情；插话框放开至 `active`（含暂停中）与 `waiting_user`，「继续」在定稿已完成且无未回应插话时禁用并说明，触顶时提前说明发言/时长/token 追加额度；「按现在的结论散会」先弹确认说明保留未决分歧再走 `meetings.adopt`；旧会议（无 `flow`）保持可读并展示 `decisions`；扩展 `smoke-ui-goal-meeting`、`smoke:meeting-ui-data`、`smoke:ui-meeting-detail` 并通过 Edge 无头深浅色与 520px 窄窗视觉对照。
+- **团队会议 v2 后端可靠性加固（第三轮）**（`src/shared/meeting.ts`、`src/main/meeting-protocol.ts`、`src/main/meeting-controller.ts`、`src/main/meeting-context.ts`、`src/main/prompts/meeting.ts`、`src/main/agent-sessions.ts`、`src/main/execution/termination.ts`、`src/main/execution/execution-kernel.ts`、`src/main/runner.ts`、`src/main/index.ts`）：
+  - **内存准入闸与落盘容错（P0-1）**：停止/散会/删除一开始即同步关闭按会议 ID 的内存准入闸（`canRunTask` 与派发闸均查此闸），`pendingExits` 写入抛错只记日志，不挡住调用全部成员的 `cancelTask`；权威状态写失败先完成终止再重试写入，仍失败返回 `ok:false` 并保持关闸供重试。
+  - **永不返回成员收口与准备阶段可中断（P0-2）**：`speak()` 竞争会议释放信号（晚到结果丢弃且零未处理 rejection），每批派发按剩余时长武装预算定时器（含暂停等在途发言期），调度器退出与 `terminateTask` 退出证明并行分开结算；`AgentSessionRegistry` 的锁等待/首回合等待/发送均受 `AbortSignal` 约束；`TaskRunner.followUpInternal` 准备阶段与 `claimInvalidationWaiters` 竞争并在每处 `await` 后核验归属，同时 `beginRun` 同步过户空闲会话 `lastClaim`。
+  - **等待态会话保活与单次全量重建（P1-1）**：自然进入 `waiting_user` 时已返回成员通过 `detachTaskSession`（`detach` + `parkRetiredSession`）保留远端会话且保持 `isIdle()` 为真，仅未返回成员走严格终止；停止/散会/删除/结案/裁定结案彻底关闭保留会话；远端会话销毁或恢复失败时清失效 `sessionId`、单次重建并投递全量上下文。
+  - **结案后写入隔离、正文复用、阻塞确认与代次隔离（P1-2～P1-4）**：`concluded`/`waiting_user` 落盘后纪要/镜像/用量写错不回退结论，`recover()` 幂等补发缺失纪要并优先复用已 `done` 且可解析的归纳/定稿正文；被共识覆盖的非主持人阻塞意见须由提出者在 `rebuttal` 确认（`hold`/漏答/失败转 `open` 分歧，纯确认全 `accept` 跳过 `verdict` 直接结案，主持人自提标 `'self'`），被分歧覆盖缺失提出者立场由宿主补齐；升级会议记录 `v2StartRound` 防止误采旧纪要；全路径停止与 `pendingExits` 写入统一校验执行代次。
+  - 新增真实执行层冒烟 `smoke:meeting-runner`（已接入 `smoke:all`）并扩展 `smoke:meeting-flow`（`H01-H08`）与 `smoke:prompts`。
+
+### 修复
+
+- **团队会议 v2 真实试开问题修复**（`src/shared/meeting.ts`、`src/main/meeting-protocol.ts`、`src/main/prompts/meeting.ts`、`src/main/meeting-context.ts`、`src/main/meeting-controller.ts`、`src/main/execution/execution-kernel.ts`、`src/main/runner.ts`、`src/renderer/src/components/meeting/MeetingDetail.tsx`、`src/renderer/src/components/meeting/meetingViewState.ts`）：
+  - **需用户拍板的分歧不再被误判达成共识**：`MeetingDispute` 与 `triage` 分歧草稿新增可选布尔字段 `needsChair`（宿主以纯函数 `recommendationDefersToChair` 兜底识别「由主席决定」「请用户拍板」「主席先定」等推给用户的建议，不误判「主席已要求的格式」等常规提及）；`needsChair` 分歧不进 `rebuttal`、各方 `accept` 不能关闭，只剩该类分歧且无待确认阻塞与未回应插话时 `triage` 后直入 `waiting_user / needs_decision`；最后一条分歧裁定后宿主经 `buildRuledHeadline` 将纪要 `headline` 更新为裁定内容（多条列「已裁定 N 项」要点）并把原 `headline` 移入 `summary`；界面分歧卡显示「需要你决定」标签（沿用 `.mtd-tag.is-wait` 样式）且无回应时布局正常。
+  - **精简结论并消除小建议重复累加**：小建议改为以主持人合并结果为准（`selectHostSuggestions`：`triage` 非空替换 `opening`、`verdict` 非空替换 `triage`，空数组才回退上一份防丢失；成员原始建议仍留在各自发言）；提示词明确 `recommendation` 须给明确选择、已定事项通常 ≤5 条且不写条件式共识、小建议合并同类项通常 ≤6 条。
+  - **消除面向用户的内部编号泄露**：给模型的未回应插话改用单次发言内稳定的短标签（如 `插话1`），`reconcileChairResponses` 映射回真实 `turnId` 并继续兼容直接返回 `turnId`；提示词约束面向用户文字不使用内部编号与英文阶段/状态名；宿主落盘纪要前经 `sanitizeMinutesForUser` / `sanitizeUserFacingText` 自动清理 `chair_xxx`、`speech_xxx` 及其空括号（不误伤代码、文件名、正常英文与 `D1`/`B1`）。
+  - **自然等待释放慢退不再误报停止受阻**：自然进入 `waiting_user` 且全部发言已返回时，保活释放首次超时不立刻判 `stopState='failed'`，转为按执行代次保护的后台有界复查（默认总计约 15 秒，`ExecutionKernel.detachTaskSession` 二次调用接续等待或重试释放台账条目），确认退出即安静清理、到期未退出再标 `stopState='failed'`；复查期间可正常查看与插话，用户点击继续/散会/停止/裁定结案时由代次推进取消复查，真正停止、散会、删除仍严格确认退出。
+- **团队会议 v2 试开前收尾**（`src/main/session-errors.ts`、`src/main/runner.ts`、`src/main/meeting-controller.ts`、`src/renderer/src/components/meeting/meetingViewState.ts`、`MeetingDetail.tsx`、`MeetingCard.tsx`、`src/renderer/src/polish/meeting-detail.css`）：
+  - **恢复会话临时错误不再销毁会话**：新增纯函数 `isSessionInvalidError` 由 `runner.ts` 与 `meeting-controller.ts` 共用，覆盖 7 后端（claude/codex/opencode/zcode/agy/pi/workbuddy）真实会话不存在文案并要求 `404` 具备会话语境；移除 `runner.ts` 续聊失败出口的 `!state.session` 误判，503 无可用账号、429 限流、模型不存在 404、超时等临时错误保留原 `sessionId` 走既有串行增量重试，仅真正会话不存在时单次重建并投递全量上下文。
+  - **结论标签与停止受阻出路**：抽离共享 `meetingResultTag`（`MeetingDetail` 与 `MeetingCard` 共用），仅 `status==='concluded'` 且 `outcome==='consensus'` 显示「已达成共识」，进行中显示「讨论中，尚未定稿」，已取消/失败显示「会议未完成」，旧会议无 `outcome` 显示「历史纪要」；`waiting_user` 停止受阻保留「继续」「按现在的结论散会（`stopIntent==='adopt'` 标「重试散会」并作主按钮）」「停止（确认框写明会议标为已取消且行动项不可再批准）」，`cancelled` 停止受阻仅保留「重试停止」；后端 `settleStop` 收口成功同步清 `stopIntent` 并在非删除态释放内存准入闸。
+  - **退出状态与阻塞意见表达**：`stopState==='stopping'` 且 `pendingExits` 未写入时成员显示「正在确认退出」；阻塞意见去向按 `confirmation`（`accepted`/`self`/`held`/未结束待确认）准确展示；`rebuttal` 仅剩阻塞确认项且无分歧时状态行写「正在请提出者确认意见是否已解决」。更新 `smoke-ui-reliability`、`smoke-ui-task-state` 并固化 `smoke:ui-meeting-browser` 的 v2 六场景与 520px 窄窗回归。
+- **脑内会议第 2 轮失败抬头失实与并发失败未重试**（`src/shared/inner-council.ts`、`src/main/inner-council.ts`、`src/main/prompts/council.ts`、`src/main/execution/feedback-pipeline.ts`、`src/renderer/src/components/task/CouncilPane.tsx`）：
+  - 新增共享纯函数 `summarizeCouncilCompletion`，统一驱动纪要模板（`innerCouncilFeedback`）、回灌管线（`buildCouncilFeedbackPlan`）与 `CouncilPane` 界面状态展示：计划 2 轮但第 2 轮全员失败或部分失败时，抬头与界面如实标明「计划 2 轮」、具体失败/未参与人数与「以下只有第 1 轮独立意见，未经交叉质询」，保留整体 `done` 状态与第 1 轮有效观点，不改变触顶、中断与取消语义。
+  - 第 2 轮并行结算后，对第 2 轮失败成员严格串行自动重试 1 次（受取消、删除、父任务存活与第 2 轮总等待上限约束）；重试成功清除旧错误并落盘无损副本，仍失败则标注「自动重试 1 次仍失败」。
+- **跨 Run 读取脑内会议等回灌 `reportId` 失败与缺失提示缺路径**（`src/main/execution/feedback-store.ts`、`src/main/mcp-delegation-server.ts`、`src/main/runner.ts`）：
+  - 新增 Task 级只读档案 `TaskFeedbackArchive`（按 `taskId` 严格隔离、容量有界），跨同任务后续 Run（含 `pendingFollowUp` 自动续发、`sendFollowUpNow` 打断续聊与普通 `followUp`）保留脑内会议、专项咨询、只读调查与编外借调四类报告及单调编号，防止 `ccl_1_m1_r1` 等编号在换 Run 后读不到或被新会议/新咨询覆盖；派单审核窗口与 `#seq` 保持 Run 级隔离，子任务重跑产生新 `sourceRunId` 时淘汰旧版报告防读旧版本。
+  - `agentdeck_read_report` 确实查无报告时（含重启后内存清空场景），错误文案与返回体附带归属当前任务的精确磁盘副本路径或副本目录线索，不再只提示未找到。
+- **手动合并改动较多时「提交合并」被禁用**（`src/renderer/src/components/git/WorkingTreePane.tsx`、`scripts/smoke-ui-git-workbench.mjs`）：合并待提交状态下不再把状态列表截断（条目超过 2000）当作提交闸门——合并提交只使用暂存区内容（已由 Git 完整写入），未解冲突仍由 `conflictFiles` 与主进程 `ls-files --unmerged` 校验；截断时提交区提示改为「提交合并仍会包含全部暂存改动」，与横幅「点击提交合并完成合并」一致；界面冒烟新增截断状态下提交合并用例。
+### 修复
+
 ## [0.50.0] - 2026-12-23
 
 ### 新增

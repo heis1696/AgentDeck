@@ -1888,6 +1888,11 @@ assert.deepEqual(added, ['/picked-repo'])
   status = { ...pendingStatus, staged: [], untracked: dirty.untracked }
   await refresh()
   assert.equal(mergeEditor().value, 'reviewed merge')
+  // 状态列表截断（合并改动超过条目上限）只影响展示，不得禁用合并提交
+  status = { ...pendingStatus, staged: [], untracked: dirty.untracked, truncated: true, totalEntries: 2493 }
+  await refresh()
+  assert.equal(button(/^提交合并$/).disabled, false, '状态列表截断不得禁用合并提交')
+  assert.match(query('.gw-commit-hint').textContent, /包含全部暂存改动/)
   const beforeMergeStage = count('stage')
   await click(button(/^提交合并$/))
   assert.equal(count('stage'), beforeMergeStage, '合并不得自动加入未跟踪文件')

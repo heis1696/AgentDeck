@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { BrainCircuit, Eye, FileText, Square, Terminal } from 'lucide-react'
-import type { InnerCouncilMemberRecord, InnerCouncilMemberStatus, InnerCouncilRecord, InnerCouncilStatus } from '../../../../shared/inner-council'
+import { summarizeCouncilCompletion, type InnerCouncilMemberRecord, type InnerCouncilMemberStatus, type InnerCouncilRecord, type InnerCouncilStatus } from '../../../../shared/inner-council'
 import type { Task } from '../../../../shared/types'
 import { bridge } from '../../api'
 import { ElapsedTime } from '../../ui/ElapsedTime'
@@ -18,13 +18,6 @@ export interface CouncilPaneProps {
   variant?: 'dock' | 'stage'
   /** 主舞台下点「右侧看实况」时优先把成员钉进右侧分屏 */
   onPinMember?: (memberTaskId: string, memberName: string) => void
-}
-
-const COUNCIL_STATUS_LABEL: Record<InnerCouncilStatus, string> = {
-  running: '讨论中',
-  done: '已收束',
-  cancelled: '已中止',
-  failed: '失败'
 }
 
 const MEMBER_STATUS_LABEL: Record<InnerCouncilMemberStatus, string> = {
@@ -131,24 +124,60 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
     ? [1, 2]
     : [1]
 
+  const completionOf = (rec: InnerCouncilRecord) => summarizeCouncilCompletion({
+    plannedRounds: rec.plannedRounds,
+    status: rec.status,
+    currentRound: rec.currentRound,
+    members: rec.members.map((m) => {
+      const r1 = m.rounds.find((r) => r.round === 1)
+      const r2 = m.rounds.find((r) => r.round === 2)
+      return {
+        status: m.status,
+        ...(r1 ? { round1Status: r1.status, round1HasContent: Boolean(r1.response?.trim()) } : {}),
+        ...(r2 ? { round2Status: r2.status, round2HasContent: Boolean(r2.response?.trim()) } : {})
+      }
+    })
+  })
+  const completion = completionOf(council)
+  const chipStatusOf = (rec: InnerCouncilRecord, summary = completionOf(rec)): InnerCouncilStatus => (
+    rec.status === 'done'
+      ? (summary.round2AllUnfinished ? 'failed' : (summary.round2Partial || summary.round1Partial) ? 'cancelled' : 'done')
+      : rec.status
+  )
+  const chipStatus = chipStatusOf(council, completion)
+  const round2TabSuffix = completion.round2AllUnfinished
+    ? '（未完成）'
+    : completion.round2Partial
+      ? `（${completion.round2Done}/${completion.totalMembers}）`
+      : ''
+  const round2SectionSuffix = completion.round2AllUnfinished
+    ? `（未完成：${completion.round2Failed > 0 ? `${completion.round2Failed} 人失败` : '无人完成'}）`
+    : completion.round2Partial
+      ? `（部分完成：${completion.round2Done}/${completion.totalMembers}）`
+      : ''
+
   return (
     <section className={`council-pane status-${council.status}${variant === 'stage' ? ' is-stage' : ''}`} aria-label="脑内会议详情">
       {siblings.length > 1 && (
         <div className="council-switcher" role="tablist" aria-label="本任务脑内会议列表">
-          {siblings.map((item, idx) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={item.id === council.id}
-              className={`council-switch-pill${item.id === council.id ? ' is-active' : ''}`}
-              title={item.topic}
-              onClick={() => setActiveCouncilId(item.id)}
-            >
-              <span className={`dot dot-${item.status === 'running' ? 'running' : item.status}`} aria-hidden="true" />
-              <span>#{siblings.length - idx} {item.topic}</span>
-            </button>
-          ))}
+          {siblings.map((item, idx) => {
+            const itemSummary = completionOf(item)
+            const itemDot = chipStatusOf(item, itemSummary)
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={item.id === council.id}
+                className={`council-switch-pill${item.id === council.id ? ' is-active' : ''}`}
+                title={`${item.topic}（${itemSummary.uiStatusLabel}）`}
+                onClick={() => setActiveCouncilId(item.id)}
+              >
+                <span className={`dot dot-${itemDot}`} aria-hidden="true" />
+                <span>#{siblings.length - idx} {item.topic}</span>
+              </button>
+            )
+          })}
         </div>
       )}
 
@@ -170,10 +199,9 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
           )}
         </div>
         <div className="council-meta">
-          <span className={`status-chip status-${council.status}`}>
-            <span className={`dot dot-${council.status}`} aria-hidden="true" />
-            {COUNCIL_STATUS_LABEL[council.status]}
-            {council.status === 'running' ? ` · 第 ${council.currentRound}/${council.plannedRounds} 轮` : ` · ${council.plannedRounds} 轮`}
+          <span className={`status-chip status-${chipStatus}`} title={completion.statusText}>
+            <span className={`dot dot-${chipStatus}`} aria-hidden="true" />
+            {completion.uiStatusLabel}
           </span>
           <span className="council-meta-item">{council.members.length} 位成员</span>
           <span className="council-meta-item">⏱ <ElapsedTime startedAt={council.createdAt} endedAt={council.endedAt} running={council.status === 'running'} fallback="0s" /></span>
@@ -189,7 +217,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
               {roundIndices.includes(2) && (
                 <button type="button" role="tab" aria-selected={view === 'minutes' && stageRound === 2} className={`council-subtab${view === 'minutes' && stageRound === 2 ? ' is-active' : ''}`} onClick={() => { setView('minutes'); setStageRound(2) }}>
                   <FileText size={13} aria-hidden="true" />
-                  <span>第 2 轮 · 交叉质询</span>
+                  <span>第 2 轮 · 交叉质询{round2TabSuffix}</span>
                 </button>
               )}
               {council.summaryText && (
@@ -230,7 +258,9 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
         </div>
       </header>
 
-      {council.error && <div className="council-error" role="status">{council.error}</div>}
+      {(council.error || completion.uiRound2Warning) && (
+        <div className="council-error" role="status">{council.error ?? completion.uiRound2Warning}</div>
+      )}
 
       {view === 'minutes' ? (
         <div className="council-body">
@@ -250,9 +280,11 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
             ) : (
               <div className="council-matrix" data-cols={Math.min(3, Math.max(1, council.members.length))}>
                 {council.members.map((member) => {
-                  const dotKind = member.status === 'pending' ? 'queued' : member.status
                   const activeRoundNo = stageRound === 2 && roundIndices.includes(2) ? 2 : 1
                   const entry = member.rounds.find((r) => r.round === activeRoundNo)
+                  const dotKind = entry
+                    ? (entry.status === 'skipped' ? 'cancelled' : entry.status)
+                    : (member.status === 'pending' ? 'queued' : member.status)
                   return (
                     <article key={member.id} className={`council-matrix-col status-${dotKind}`}>
                       <header className="council-matrix-head">
@@ -296,7 +328,14 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
               <div className="council-section-title">参会角色与领队设计提示词</div>
               <div className="council-roster">
                 {council.members.map((member) => {
-                  const dotKind = member.status === 'pending' ? 'queued' : member.status
+                  const r2Entry = council.plannedRounds === 2 ? member.rounds.find((r) => r.round === 2) : undefined
+                  const memberR2Failed = r2Entry?.status === 'failed'
+                  const dotKind = member.status === 'pending'
+                    ? 'queued'
+                    : (member.status === 'done' && memberR2Failed ? 'failed' : member.status)
+                  const memberStateLabel = member.status === 'done' && memberR2Failed
+                    ? '第 1 轮已发言 · 第 2 轮失败'
+                    : MEMBER_STATUS_LABEL[member.status]
                   return (
                     <article key={member.id} className={`council-member-card status-${dotKind}`}>
                       <div className="council-member-head">
@@ -304,7 +343,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
                         <strong>{member.name}</strong>
                         <span className="council-backend-badge">{member.backend}{member.model ? ` · ${member.model}` : ''}</span>
                         {member.sourceAgentName && member.sourceAgentName !== council.leaderName && <span className="council-source-tag">借用 {member.sourceAgentName}</span>}
-                        <span className="council-member-state">{MEMBER_STATUS_LABEL[member.status]}</span>
+                        <span className="council-member-state">{memberStateLabel}</span>
                         <button
                           type="button"
                           className="council-live-link"
@@ -327,7 +366,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
               {roundIndices.map((roundNo) => (
                 <div key={roundNo} className="council-round-section">
                   <div className="council-section-title">
-                    {roundNo === 1 ? '第 1 轮 · 独立研判' : '第 2 轮 · 交叉质询与收敛'}
+                    {roundNo === 1 ? '第 1 轮 · 独立研判' : `第 2 轮 · 交叉质询与收敛${round2SectionSuffix}`}
                   </div>
                   <div className="council-speeches">
                     {council.members.map((member) => {

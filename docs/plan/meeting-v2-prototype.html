@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>团队会议 v2 · 视觉基准</title>
+<style>
+/* 变量名与 src/renderer/src/tokens.css 一致；正式实现只引用令牌，不抄这里的色值 */
+:root{--bg:#0b0b0e;--bg-raised:#111115;--bg-hover:#1b1b22;--bg-inset:#09090c;--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.155);--text:#f3f4f7;--text-dim:#9ca3b3;--accent:#748ffc;--accent-soft:rgba(116,143,252,.15);--cta-bg:#5063ec;--cta-ink:#fff;--status-running:#2dd4bf;--status-running-bg:rgba(45,212,191,.14);--status-running-fg:#5eead4;--status-queued:#f59e0b;--status-queued-bg:rgba(245,158,11,.14);--status-queued-fg:#fcd34d;--status-done:#34d399;--status-done-bg:rgba(52,211,153,.13);--status-done-fg:#6ee7b7;--status-failed:#f87171;--status-failed-bg:rgba(248,113,113,.15);--status-failed-fg:#fca5a5}
+[data-theme=light]{--bg:#f7f8fa;--bg-raised:#fff;--bg-hover:#eef0f4;--bg-inset:#f1f3f6;--border:rgba(15,20,40,.1);--border-strong:rgba(15,20,40,.2);--text:#171a21;--text-dim:#5b6472;--accent:#4a5ee6;--accent-soft:rgba(74,94,230,.1);--status-running-fg:#0f766e;--status-queued-fg:#92580a;--status-done-fg:#0b7a53;--status-failed-fg:#b42318}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+button,textarea,input,select{font:inherit;color:inherit}
+button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.proto{display:flex;gap:6px;flex-wrap:wrap;padding:8px 28px;background:var(--bg-inset);border-bottom:1px dashed var(--border-strong);font-size:12px;align-items:center;color:var(--text-dim)}
+.btn{min-height:32px;padding:4px 12px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-raised);cursor:pointer}
+.btn:hover{background:var(--bg-hover)}.btn.primary{background:var(--cta-bg);color:var(--cta-ink);border-color:transparent}.btn.danger{color:var(--status-failed-fg)}.btn.quiet{border-color:transparent;background:transparent;color:var(--accent)}
+.btn[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft)}.btn:disabled{opacity:.5;cursor:default}
+main{height:calc(100vh - 50px);display:flex;flex-direction:column}
+header{display:flex;gap:16px;align-items:center;padding:14px 28px;border-bottom:1px solid var(--border)}
+h1{font-size:16px;font-weight:600;margin:0}.meta{color:var(--text-dim);font-size:12px;font-variant-numeric:tabular-nums}
+.actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.scroll{flex:1;overflow:auto;padding:20px 28px}.col{max-width:880px;margin:auto;display:grid;gap:20px}
+/* 状态行：一句话说明现在在等谁 */
+.now{display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;background:var(--status-running-bg);color:var(--status-running-fg)}
+.now[data-tone=wait]{background:var(--status-queued-bg);color:var(--status-queued-fg)}.now[data-tone=done]{background:var(--status-done-bg);color:var(--status-done-fg)}.now[data-tone=bad]{background:var(--status-failed-bg);color:var(--status-failed-fg)}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+/* 成员 */
+.members{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
+.member{display:grid;grid-template-columns:28px 1fr;gap:10px;align-items:center;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--bg-raised);text-align:left;cursor:pointer}
+.avatar{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-weight:600}
+.member small{display:block;color:var(--text-dim);font-size:12px}.member small.live{color:var(--status-running-fg)}.member small.bad{color:var(--status-failed-fg)}
+/* 结论 */
+.result{border:1px solid var(--border-strong);border-radius:14px;background:var(--bg-raised);padding:20px 24px;display:grid;gap:20px}
+.tag{font-size:12px;padding:2px 8px;border-radius:6px;background:var(--status-done-bg);color:var(--status-done-fg)}.tag.wait{background:var(--status-queued-bg);color:var(--status-queued-fg)}.tag.rule{background:var(--accent-soft);color:var(--accent)}
+.headline{font-size:19px;line-height:1.5;font-weight:600;margin:8px 0 0;text-wrap:balance}
+h2{font-size:14px;font-weight:600;margin:0 0 8px}ul{margin:0;padding-left:18px}li+li{margin-top:4px}
+.dispute{border-top:1px solid var(--border);padding-top:16px;display:grid;gap:12px}.dispute h3{font-size:15px;margin:0;font-weight:600}
+.positions{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px}
+.position{text-align:left;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--bg-inset);cursor:pointer}.position:hover{border-color:var(--border-strong)}.position[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft)}
+.position b{display:block;font-weight:600}.position span{color:var(--text-dim);font-size:13px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row .grow{flex:1;min-width:200px}
+.item{display:flex;gap:12px;align-items:start;padding:10px 0;border-top:1px solid var(--border)}.item div{flex:1}.item small{display:block;color:var(--text-dim)}
+details{border-top:1px solid var(--border);padding-top:12px}summary{cursor:pointer;color:var(--text-dim)}
+.speech{padding:14px 0;border-bottom:1px solid var(--border)}.speech b{margin-right:8px}.speech p{margin:4px 0 0}.speech.chair{border-left:2px solid var(--accent);padding-left:12px}
+footer{padding:12px 28px 16px;border-top:1px solid var(--border)}.composer{max-width:880px;margin:auto;display:flex;gap:8px;align-items:end}.composer textarea{flex:1;min-height:44px;resize:vertical;padding:10px 12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--bg-inset)}
+.hint{max-width:880px;margin:6px auto 0;font-size:12px;color:var(--text-dim)}
+/* 创建表单 */
+.form{max-width:680px;margin:24px auto;display:grid;gap:16px;padding:20px 24px;border:1px solid var(--border-strong);border-radius:14px;background:var(--bg-raised)}
+.form textarea,.form input,.form select{width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--bg-inset)}
+.seat{display:grid;grid-template-columns:170px 1fr auto auto;gap:8px;align-items:center}.seat+.seat{margin-top:8px}
+[hidden]{display:none!important}
+@media(max-width:640px){header{flex-wrap:wrap}.actions{margin-left:0}.seat{grid-template-columns:1fr auto auto}.seat input{grid-column:1/-1;grid-row:2}.scroll,header,footer{padding-left:16px;padding-right:16px}}
+</style>
+</head>
+<body>
+<div class="proto" id="proto"><span>原型状态：</span></div>
+
+<section id="create" hidden>
+  <div class="form">
+    <label>要讨论什么<textarea rows="4">会议模式该怎么优化？
+约束：不能丢掉停止确认；三个人的会最多花十来分钟。</textarea></label>
+    <div>
+      <h2>参会成员（2～5 位）</h2>
+      <div class="seat"><select><option>Claude大小姐</option></select><input placeholder="关注点，可不填" value="从用户体验看"><button class="btn" aria-pressed="true">主持</button><button class="btn quiet" aria-label="移除 Claude大小姐">移除</button></div>
+      <div class="seat"><select><option>Astra大人</option></select><input placeholder="关注点，可不填"><button class="btn" aria-pressed="false">设为主持</button><button class="btn quiet" aria-label="移除 Astra大人">移除</button></div>
+      <div class="seat"><select><option>N基米</option></select><input placeholder="关注点，可不填" value="专挑风险"><button class="btn" aria-pressed="false">设为主持</button><button class="btn quiet" aria-label="移除 N基米">移除</button></div>
+      <button class="btn quiet">+ 添加成员</button>
+    </div>
+    <div class="meta">最多 8 次发言。主持人只负责归纳，分歧由你决定。</div>
+    <div class="row"><button class="btn primary">开始会议</button><button class="btn">存为草稿</button></div>
+  </div>
+</section>
+
+<main id="detail">
+  <header>
+    <div><h1>会议模式该怎么优化？</h1><div class="meta" id="meta"></div></div>
+    <div class="actions" id="actions"></div>
+  </header>
+  <div class="scroll"><div class="col">
+    <div class="now" role="status" id="now"><i class="dot"></i><span></span></div>
+    <div class="members" id="members"></div>
+    <section class="result" id="result" hidden>
+      <div><span class="tag" id="tag"></span><p class="headline" id="headline"></p></div>
+      <div id="disputes">
+        <div class="dispute">
+          <h3>首轮发言要不要并行？</h3>
+          <div class="positions">
+            <button class="position" aria-pressed="false"><b>Astra大人：并行</b><span>能更快看到三份独立意见，也不会被第一个人带偏。</span></button>
+            <button class="position" aria-pressed="false"><b>N基米：串行</b><span>同一账号并发时会被限流，刚才就发生过。</span></button>
+          </div>
+          <div>主持人建议：并行，失败的人再串行重试一次。<span class="meta">不决定的话，这一项不会进入行动项。</span></div>
+          <div class="row"><button class="btn primary">采纳建议</button><button class="btn" disabled>采纳选中的一方</button><button class="btn quiet">写下我的决定</button></div>
+        </div>
+      </div>
+      <div id="decisions"><h2>已定事项</h2><ul><li>完整议题传给每位成员，标题只用于显示。</li><li>没有未决分歧就立即散会，小建议不阻拦。</li></ul></div>
+      <div id="items"><h2>行动项</h2><div class="item"><div>重写会议回合流程<small>N基米负责。验收：三人会议不超过 8 次发言</small></div><button class="btn">批准并开始</button><button class="btn quiet">拒绝</button></div></div>
+      <div><h2>对你插话的回应</h2><ul><li>“费用要看得见”：已采纳，页头显示累计用量。</li></ul></div>
+      <details><summary>2 条小建议、1 个待定问题</summary><ul><li>散会时发系统通知。</li><li>成员栏显示用时。</li><li>待定：token 上限设多少合适？</li></ul></details>
+    </section>
+    <details id="log"><summary>发言记录</summary>
+      <div class="speech"><b>Astra大人</b><span class="meta">独立发言，2 分 10 秒</span><p>问题不在成员，而在结束条件：现在靠全员表态，任何一句附带意见都会让会议继续。</p></div>
+      <div class="speech chair"><b>你</b><span class="meta">插话</span><p>费用要看得见。</p></div>
+      <div class="speech"><b>N基米</b><span class="meta">独立发言，1 分 48 秒</span><p>同意收紧结束条件，但并行要考虑账号限流。</p></div>
+    </details>
+  </div></div>
+  <footer>
+    <div class="composer"><textarea aria-label="向会议插话" placeholder="补充要求或提问，下一步会逐条回应"></textarea><button class="btn">发送</button></div>
+    <div class="hint" id="hint"></div>
+  </footer>
+</main>
+
+<script>
+const P=['Claude大小姐|主持','Astra大人|成员','N基米|成员，专挑风险']
+const S={
+ '并行发言':{now:['','3 位成员正在各自发言，互相看不到对方的内容'],meta:'独立发言阶段，已用 0/8 次发言',m:['live|发言中 1:12','live|发言中 1:12','live|发言中 1:09'],a:['暂停','按现在的结论散会','停止'],hint:'现在发送，主持人归纳时会回应。',log:1},
+ '正在暂停':{now:['wait','正在暂停：不会再有新发言，等 2 位说完当前这段'],meta:'独立发言阶段，已用 1/8 次发言，至少 21k tokens',m:['|已发言','live|发言中 2:03','live|发言中 2:00'],a:['停止'],hint:'可以继续写，恢复后会一并回应。',log:1},
+ '正在停止':{now:['wait','正在停止：还有 1 位没有确认退出'],meta:'已用 1/8 次发言',m:['|已退出','|已退出','live|等待退出'],a:[],hint:'停止完成前不能插话。',log:1},
+ '停止受阻':{now:['bad','N基米没有确认退出，可能仍在运行'],meta:'已用 1/8 次发言',m:['|已退出','|已退出','bad|未确认退出'],a:['重试停止!'],hint:'会议记录已保留。',log:1},
+ '等你决定':{now:['wait','有 1 个分歧等你决定'],meta:'已用 7/8 次发言，至少 96k tokens，用时 8 分钟',m:['|已发言','|已发言','|已发言'],a:['继续','按现在的结论散会','停止'],r:'wait',hint:'发送后点“继续”，主持人会更新一次结论，多用 1 次发言。'},
+ '达成共识':{now:['done','会议已结束，没有未决分歧'],meta:'共 4 次发言，至少 52k tokens，用时 5 分钟',m:['|已发言','|已发言','|已发言'],a:['删除'],r:'done',hint:'会议已结束。'},
+ '主席裁定':{now:['done','会议已结束，1 个分歧由你裁定'],meta:'共 7 次发言，至少 96k tokens，用时 8 分钟',m:['|已发言','bad|未能发言，已跳过','|已发言'],a:['删除'],r:'rule',hint:'会议已结束。'}
+}
+const $=id=>document.getElementById(id)
+function show(name){
+ document.querySelectorAll('#proto button[data-s]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s===name))
+ $('create').hidden=name!=='创建';$('detail').hidden=name==='创建';if(name==='创建')return
+ const s=S[name];$('now').dataset.tone=s.now[0];$('now').lastElementChild.textContent=s.now[1];$('meta').textContent=s.meta;$('hint').textContent=s.hint
+ $('members').innerHTML=P.map((p,i)=>{const[n,r]=p.split('|'),[c,t]=s.m[i].split('|');return `<button class="member"><span class="avatar">${n[0]}</span><span>${n}<small>${r}</small><small class="${c}">${t}</small></span></button>`}).join('')
+ $('actions').innerHTML=s.a.map(a=>`<button class="btn ${/停止|删除/.test(a)?'danger':''}">${a.replace('!','')}</button>`).join('')
+ $('result').hidden=!s.r;$('log').open=!!s.log
+ if(s.r){$('tag').className='tag '+(s.r==='done'?'':s.r);$('tag').textContent={wait:'未达成共识，等你决定',done:'已达成共识',rule:'主席裁定'}[s.r]
+  $('headline').textContent='重做会议流程：各自独立发言，只讨论分歧，最后由你拍板。';$('disputes').hidden=s.r!=='wait';$('items').querySelectorAll('button').forEach(b=>b.hidden=s.r==='wait')}
+}
+for(const n of ['创建',...Object.keys(S)]){const b=document.createElement('button');b.className='btn';b.dataset.s=n;b.textContent=n;b.onclick=()=>{location.hash=n;show(n)};$('proto').append(b)}
+const t=document.createElement('button');t.className='btn';t.textContent='明暗';t.onclick=()=>{const d=document.documentElement;d.dataset.theme=d.dataset.theme==='dark'?'light':'dark'};$('proto').append(t)
+document.addEventListener('click',e=>{const p=e.target.closest('.position');if(!p)return;p.parentNode.querySelectorAll('.position').forEach(x=>x.setAttribute('aria-pressed',x===p));p.closest('.dispute').querySelectorAll('.row .btn')[1].disabled=false})
+show(decodeURIComponent(location.hash.slice(1))||'等你决定')
+</script>
+</body>
+</html>

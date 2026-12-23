@@ -3,25 +3,26 @@ import { Check, Pause, Play, Send, Square, X } from 'lucide-react'
 import { bridge } from '../../api'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import type { AgentInfo } from '../../../../shared/contracts'
-import type { Meeting, MeetingRole, MeetingTurnPhase } from '../../../../shared/meeting'
+import type { Meeting, MeetingRole } from '../../../../shared/meeting'
+import { meetingPresentation, meetingResultTag, meetingRootId } from './meetingViewState'
+import '../../polish/meeting-detail.css'
 
 export const MEETING_STATUS_LABEL: Record<Meeting['status'], string> = {
-  draft: '草稿', active: '进行中', waiting_user: '等你处理', concluded: '已结束', cancelled: '已取消', failed: '失败'
+  draft: '草稿', active: '进行中', waiting_user: '等你决定', concluded: '已结束', cancelled: '已取消', failed: '失败'
 }
-const ROLE_LABEL: Record<MeetingRole, string> = { reporter: '汇报', critic: '质疑', designer: '答辩' }
-const PHASE_LABEL: Record<MeetingTurnPhase, string> = { report: '汇报', challenge: '质疑', defense: '答辩', synthesis: '综合' }
-const MEETING_STOP_REASON_LABEL: Record<string, string> = {
-  converged: '已达成共识，请复核行动项',
-  no_progress: '已暂停，等待你的决定',
-  budget: '会议预算已耗尽，等待你的决定',
-  failed: '会议执行失败',
-}
+// 旧角色（汇报/质疑/答辩）保留可读，新会议只有主持/成员
+const ROLE_LABEL: Record<MeetingRole, string> = { host: '主持', member: '成员', reporter: '汇报', critic: '质疑', designer: '答辩' }
 
 type MeetingRun = (action: () => Promise<{ ok: boolean; error?: string }>) => Promise<{ ok: boolean; error?: string }>
 type PendingAction = string | null
 
-/** 单场会议的展示与管控：状态行、参与者、最新纪要、暂停/继续/取消/插话与行动项审批（Issue 侧栏与全局会议页共用） */
-export function MeetingCard({ meeting, agents, run }: { meeting: Meeting; agents: AgentInfo[]; run: MeetingRun }) {
+/** 单场会议的浮窗精简卡片：状态与发言计数、在途发言、参与者、结论摘要、散会/插话与行动项审批（详情页裁定走「打开会议」） */
+export function MeetingCard({ meeting, agents, run, onOpenMeeting }: {
+  meeting: Meeting
+  agents: AgentInfo[]
+  run: MeetingRun
+  onOpenMeeting?: () => void
+}) {
   const [note, setNote] = useState('')
   const noteRevision = useRef(0)
   const actionSequence = useRef(0)
@@ -30,6 +31,7 @@ export function MeetingCard({ meeting, agents, run }: { meeting: Meeting; agents
   const [pendingApproval, setPendingApproval] = useState<number | null>(null)
   const pendingActionRef = useRef<PendingAction>(null)
   const pendingCancelConfirmRef = useRef(false)
+  const pendingAdoptConfirmRef = useRef(false)
   const pendingApprovalRef = useRef<number | null>(null)
 
   const setPendingAction = (value: PendingAction) => {
@@ -62,11 +64,30 @@ export function MeetingCard({ meeting, agents, run }: { meeting: Meeting; agents
   }
   const selectedName = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id
   const latest = meeting.minutes[meeting.minutes.length - 1]
-  const stopReason = meeting.status === 'cancelled'
-    ? (meeting.blockedReason ?? '已取消，会议记录保留')
-    : (meeting.stopReason ? MEETING_STOP_REASON_LABEL[meeting.stopReason] ?? meeting.stopReason.replaceAll('_', ' ') : '主持人调度中')
+  const presentation = meetingPresentation(meeting)
+  const resultTag = meetingResultTag(meeting)
+  const deletingLive = !!meeting.deleting && !meeting.deleteFailed
+  const stoppingOrDeleting = deletingLive || meeting.stopState === 'stopping'
+  const stopFailed = meeting.stopState === 'failed'
+  const retryAdopt = meeting.status === 'waiting_user' && stopFailed && meeting.stopIntent === 'adopt'
+  const halted = stoppingOrDeleting || stopFailed
+  const interjectAllowed = (meeting.status === 'active' || meeting.status === 'waiting_user') && !halted
+  // v2 显示发言计数；旧会议没有这些字段就不显示
+  const speechInfo = (() => {
+    if (meeting.flow !== 2) return null
+    const count = meeting.speechCount
+    if (meeting.status === 'concluded') return count ? `共 ${count} 次发言` : null
+    if (meeting.maxSpeeches != null) return `已用 ${count ?? 0}/${meeting.maxSpeeches} 次发言`
+    return count ? `共 ${count} 次发言` : null
+  })()
+  // 在途发言：并行阶段可同时多人；旧字段 currentTurn 兜底为单人（进行中/等你处理时展示）
+  const liveTurns = meeting.status === 'active' || meeting.status === 'waiting_user'
+    ? (meeting.currentTurns?.length ? meeting.currentTurns : meeting.currentTurn ? [meeting.currentTurn] : [])
+    : []
+  const openDisputes = (latest?.disputes ?? meeting.disputes ?? []).filter((dispute) => dispute.status === 'open').length
+  const openMeeting = onOpenMeeting ?? (() => { ui.openTask(meetingRootId(meeting.id)) })
   const sendNote = () => {
-    if (meeting.status !== 'active' || pendingActionRef.current) return
+    if (!interjectAllowed || pendingActionRef.current) return
     const text = note.trim()
     if (!text) return
     const submittedRevision = noteRevision.current
@@ -81,20 +102,48 @@ export function MeetingCard({ meeting, agents, run }: { meeting: Meeting; agents
     })()
   }
   const cancelMeeting = async () => {
-    if (pendingActionRef.current || pendingCancelConfirmRef.current || !['active', 'waiting_user'].includes(meeting.status)) return
+    const canStopHere = meeting.status === 'active'
+      || meeting.status === 'waiting_user'
+      || (meeting.status === 'cancelled' && stopFailed)
+    if (pendingActionRef.current || pendingCancelConfirmRef.current || !canStopHere) return
     pendingCancelConfirmRef.current = true
     try {
       const yes = await ui.confirm({
-        title: '取消会议？',
+        title: meeting.status === 'cancelled' ? '重试停止整场会议？' : '取消会议？',
         body: meeting.status === 'active'
-          ? '会停止当前会议及正在运行的与会任务，并将会议标为已取消。已产生的发言和纪要会保留，取消后不能继续。'
-          : '会将等待中的会议标为已取消。已产生的发言和纪要会保留，取消后不能继续。',
+          ? '会停止当前会议及正在运行的与会任务；会议会标为已取消，行动项将不能再批准。已产生的发言和纪要会保留，取消后不能继续。'
+          : meeting.status === 'waiting_user'
+            ? '会停止当前会议及等待中的与会任务；会议会标为已取消，行动项将不能再批准。已产生的发言和纪要会保留，取消后不能继续。'
+            : '会继续停止仍未确认退出的会议任务；会议会标为已取消，行动项将不能再批准。已产生的发言和纪要会保留。',
         danger: true,
-        confirmText: '取消会议'
+        confirmText: meeting.status === 'cancelled' ? '重试停止' : '取消会议'
       })
       if (yes) await guard('cancel', () => bridge.meetings.cancel(meeting.id))
     } finally {
       pendingCancelConfirmRef.current = false
+    }
+  }
+  const adoptMeeting = async () => {
+    if (pendingActionRef.current || pendingAdoptConfirmRef.current || !['active', 'waiting_user'].includes(meeting.status)) return
+    pendingAdoptConfirmRef.current = true
+    try {
+      const yes = await ui.confirm({
+        title: '按现在的结论散会？',
+        body: openDisputes > 0
+          ? `会议将按当前结论结束：${openDisputes} 个未决分歧会原样保留，在途任务会被停止。`
+          : '会议将按当前结论结束，在途任务会被停止；已有发言和纪要保留。',
+        confirmText: '按现在的结论散会'
+      })
+      if (!yes) return
+      // 旧 preload/测试夹具可能没有 adopt：给出友好提示而不是 TypeError
+      const adopt = bridge.meetings.adopt
+      if (typeof adopt !== 'function') {
+        ui.toast.error('当前版本不支持按现在的结论散会，请更新应用后再试')
+        return
+      }
+      await guard('adopt', () => adopt(meeting.id))
+    } finally {
+      pendingAdoptConfirmRef.current = false
     }
   }
   const approveAction = async (index: number, title: string, owner: string, acceptance: string[]) => {
@@ -115,18 +164,39 @@ export function MeetingCard({ meeting, agents, run }: { meeting: Meeting; agents
   }
 
   return <>
-    <div className={`meeting-status-line status-${meeting.status}`}><span className="meeting-status-dot" /><span>第 {meeting.round || 1} / {meeting.maxRounds} 轮</span><span className="meeting-stop-reason">{stopReason}</span></div>
-    {meeting.status === 'active' && meeting.currentTurn && <div className="meeting-live">🗣 {ROLE_LABEL[meeting.currentTurn.role]}·{selectedName(meeting.currentTurn.agentId)} 发言中（{PHASE_LABEL[meeting.currentTurn.phase]}）——单回合含调查可达 10 分钟以上，请耐心等待</div>}
+    <div className={`meeting-status-line status-${meeting.status}`}>
+      <span className="meeting-status-dot" />
+      <span>{presentation.label}</span>
+      {speechInfo && <span className="meeting-speeches">{speechInfo}</span>}
+      {meeting.pauseRequested && <span className="meeting-pausing">正在暂停</span>}
+      <span className="meeting-stop-reason">{presentation.detail}</span>
+    </div>
+    {liveTurns.length > 0 && <div className="meeting-live">
+      {liveTurns.length === 1
+        ? `${selectedName(liveTurns[0].agentId)} 发言中`
+        : `${liveTurns.length} 人发言中：${liveTurns.map((turn) => selectedName(turn.agentId)).join('、')}`}
+    </div>}
     <div className="meeting-participants">{meeting.participants.map((participant) => <div className="meeting-participant" key={participant.agentId}><span className="meeting-role">{ROLE_LABEL[participant.role]}</span><span>{selectedName(participant.agentId)}</span><span className={`meeting-mini-status ${meeting.status}`} /></div>)}</div>
-    {latest && <div className="meeting-minutes"><span className="prop-label">最新纪要</span><p>{latest.summary || `${latest.decisions.length} 项决定，${latest.objections.length} 条反对`}</p>{latest.openQuestions.length > 0 && <div className="meeting-open">待处理：{latest.openQuestions.join('；')}</div>}</div>}
+    {latest && <div className="meeting-minutes">
+      <span className="prop-label">最新纪要</span>
+      <span className={`mtd-tag${resultTag.tone !== 'done' ? ` is-${resultTag.tone}` : ''}`} data-result-tag>{resultTag.label}</span>
+      <p>{latest.headline || latest.summary || '主持人尚未归纳结论'}</p>
+      <div className="meeting-minutes-meta">{latest.decisions.length} 项决定{latest.actionItems.length ? ` · ${latest.actionItems.length} 项行动项` : ''}</div>
+      {openDisputes > 0 && <div className="meeting-disputes">{openDisputes} 个分歧等你决定</div>}
+    </div>}
     <div className="meeting-actions">
-      {meeting.status === 'draft' && <button className="icon-btn" title="启动会议" disabled={pendingAction === 'start'} onClick={() => void guard('start', () => bridge.meetings.start(meeting.id))}><Play size={14} /></button>}
-      {meeting.status === 'active' && <button className="icon-btn" title="暂停会议" disabled={pendingAction === 'pause'} onClick={() => void guard('pause', () => bridge.meetings.pause(meeting.id))}><Pause size={14} /></button>}
-      {meeting.status === 'waiting_user' && <button className="icon-btn" title="继续会议" disabled={pendingAction === 'resume'} onClick={() => void guard('resume', () => bridge.meetings.resume(meeting.id))}><Play size={14} /></button>}
-      {(meeting.status === 'active' || meeting.status === 'waiting_user') && <button className="icon-btn danger-icon" title="取消会议：停止任务并保留会议记录" disabled={pendingAction === 'cancel'} onClick={() => void cancelMeeting()}><Square size={14} /></button>}
+      <button type="button" className="btn primary meeting-open-btn" onClick={openMeeting}>打开会议</button>
+      {meeting.status === 'draft' && <button className="icon-btn" title="启动会议" disabled={pendingAction === 'start' || halted} onClick={() => void guard('start', () => bridge.meetings.start(meeting.id))}><Play size={14} /></button>}
+      {meeting.status === 'active' && !meeting.pauseRequested && <button className="icon-btn" title="暂停会议" disabled={pendingAction === 'pause' || halted} onClick={() => void guard('pause', () => bridge.meetings.pause(meeting.id))}><Pause size={14} /></button>}
+      {meeting.status === 'waiting_user' && <button className="icon-btn" title="继续会议" disabled={pendingAction === 'resume' || stoppingOrDeleting} onClick={() => void guard('resume', () => bridge.meetings.resume(meeting.id))}><Play size={14} /></button>}
+      {(meeting.status === 'active' || meeting.status === 'waiting_user') && <button type="button" className={retryAdopt ? 'btn primary meeting-adopt' : 'btn meeting-adopt'} disabled={pendingAction === 'adopt' || stoppingOrDeleting || (stopFailed && meeting.status !== 'waiting_user')} onClick={() => void adoptMeeting()}>{retryAdopt ? '重试散会' : '按现在的结论散会'}</button>}
+      {(meeting.status === 'active' || meeting.status === 'waiting_user') && <button className="icon-btn danger-icon" title="取消会议：停止任务并保留会议记录" disabled={pendingAction === 'cancel' || stoppingOrDeleting} onClick={() => void cancelMeeting()}><Square size={14} /></button>}
+      {meeting.status === 'cancelled' && stopFailed && <button type="button" className="btn danger" title="上一次停止未取得退出确认，可重试" disabled={pendingAction === 'cancel' || stoppingOrDeleting} onClick={() => void cancelMeeting()}><Square size={12} /> 重试停止</button>}
+    </div>
+    <div className="meeting-actions">
       <div className="meeting-interject">
-        <input value={note} placeholder="主席插话" aria-label="主席插话" onChange={(event) => { noteRevision.current++; setNote(event.target.value); setNoteError(null) }} onKeyDown={(event) => { if (isComposingKey(event.nativeEvent)) return; if (event.key === 'Enter' && meeting.status === 'active' && !pendingActionRef.current && note.trim()) { event.preventDefault(); sendNote() } }} />
-        <button className="icon-btn" title={pendingAction === `interject:${meeting.id}` ? '插话发送中' : '发送插话'} disabled={pendingAction === `interject:${meeting.id}` || !note.trim() || meeting.status !== 'active'} onClick={sendNote}><Send size={13} /></button>
+        <input value={note} placeholder="主席插话" aria-label="主席插话" disabled={!interjectAllowed} onChange={(event) => { noteRevision.current++; setNote(event.target.value); setNoteError(null) }} onKeyDown={(event) => { if (isComposingKey(event.nativeEvent)) return; if (event.key === 'Enter' && interjectAllowed && !pendingActionRef.current && note.trim()) { event.preventDefault(); sendNote() } }} />
+        <button className="icon-btn" title={pendingAction === `interject:${meeting.id}` ? '插话发送中' : '发送插话'} disabled={!interjectAllowed || pendingAction === `interject:${meeting.id}` || !note.trim()} onClick={sendNote}><Send size={13} /></button>
       </div>
     </div>
     {pendingAction === `interject:${meeting.id}` && <div className="meeting-interject-state" data-interject-state="pending">插话发送中…</div>}

@@ -291,7 +291,7 @@ export function registerIssueIpc(ctx: IpcContext) {
     const comment = issue ? ctx.issueStore.addComment(issue.id, text, undefined, meeting ? { meetingId: meeting.id } : undefined) : null
     let executionTask: Task | undefined
     if (meeting && comment) {
-      if (meeting.status === 'active') ctx.meetingController.interject(meeting.id, text)
+      if (meeting.status === 'active' || meeting.status === 'waiting_user') ctx.meetingController.interject(meeting.id, text, { mirrorCommentId: comment.id })
     } else if (issue && comment) {
       const mention = text.match(/@([^\s@]+)/)?.[1]?.replace(/[),.;:!?]+$/, '').toLowerCase()
       const agent = mention ? ctx.agents.find((item) => !isSystemAgent(item) && (item.name.toLowerCase() === mention || item.id.toLowerCase() === mention)) : undefined

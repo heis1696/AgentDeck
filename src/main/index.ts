@@ -860,6 +860,7 @@ const initMain = async (): Promise<void> => {
         const issue = issueStore.get(issueId)
         return issue ? store.get(issue.taskId) : undefined
       },
+      getIssueDescription: (issueId) => issueStore.get(issueId)?.description,
       isFreshIssue: (issueId) => {
         const issue = issueStore.get(issueId)
         const task = issue ? store.get(issue.taskId) : undefined
@@ -873,6 +874,7 @@ const initMain = async (): Promise<void> => {
         if (!comment) throw new Error('会议评论镜像未写入')
       },
       cancelTask: (taskId) => runner.terminateTask(taskId),
+      releaseSession: (taskId) => runner.detachTaskSession(taskId),
       deleteTaskData: async (meeting, tasks) => {
         const matchesStoppedTask = (task: Task): boolean => {
           const current = store.get(task.id)
