@@ -2,7 +2,7 @@
 
 本项目所有显著变更记录于此文件。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.51.0] - 2026-12-23
 
 ### 新增
 
@@ -41,7 +41,6 @@
   - 新增 Task 级只读档案 `TaskFeedbackArchive`（按 `taskId` 严格隔离、容量有界），跨同任务后续 Run（含 `pendingFollowUp` 自动续发、`sendFollowUpNow` 打断续聊与普通 `followUp`）保留脑内会议、专项咨询、只读调查与编外借调四类报告及单调编号，防止 `ccl_1_m1_r1` 等编号在换 Run 后读不到或被新会议/新咨询覆盖；派单审核窗口与 `#seq` 保持 Run 级隔离，子任务重跑产生新 `sourceRunId` 时淘汰旧版报告防读旧版本。
   - `agentdeck_read_report` 确实查无报告时（含重启后内存清空场景），错误文案与返回体附带归属当前任务的精确磁盘副本路径或副本目录线索，不再只提示未找到。
 - **手动合并改动较多时「提交合并」被禁用**（`src/renderer/src/components/git/WorkingTreePane.tsx`、`scripts/smoke-ui-git-workbench.mjs`）：合并待提交状态下不再把状态列表截断（条目超过 2000）当作提交闸门——合并提交只使用暂存区内容（已由 Git 完整写入），未解冲突仍由 `conflictFiles` 与主进程 `ls-files --unmerged` 校验；截断时提交区提示改为「提交合并仍会包含全部暂存改动」，与横幅「点击提交合并完成合并」一致；界面冒烟新增截断状态下提交合并用例。
-### 修复
 
 ## [0.50.0] - 2026-12-23
 
