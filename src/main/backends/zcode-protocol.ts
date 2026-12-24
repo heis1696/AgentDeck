@@ -19,10 +19,10 @@ export function compactToolArgs(args?: string): string {
   }
 }
 
-export function sessionEvent(message: ZcodeWireMessage): { type: string; payload: JsonObject } | null {
+export function sessionEvent(message: ZcodeWireMessage): { type: string; payload: JsonObject; turnId: string } | null {
   if (message.method !== 'session/event' && message.method !== 'session/event/v2') return null
   const params = zcodeRecord(message.params)
-  return { type: zcodeString(params.type), payload: zcodeRecord(params.payload) }
+  return { type: zcodeString(params.type), payload: zcodeRecord(params.payload), turnId: zcodeString(params.turnId) }
 }
 
 export function runtimePreferences() {

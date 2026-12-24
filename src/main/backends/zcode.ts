@@ -66,6 +66,9 @@ export { isReasoningLevelRejection, modelLevelAdjustment, modelLevelFallbacks, z
 
 const asString = zcodeString
 
+/** 已收尾回合 turnId 的记录上限：迟到帧只在收尾后一两秒内出现，保留最近若干个即可 */
+const CLOSED_TURN_LIMIT = 64
+
 /** 回合裁决上限：send 之后服务端静默此时长仍不给终态的兜底（测试用 AGENTDECK_TURN_CAP_MS 缩短）。
  *  按「静默」计而不是按回合总时长——回合期间每条事件都会重置它（见 settleCapRenewers）。 */
 function turnSettleCapMs(): number {
@@ -920,6 +923,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       /** CLI 自己发起的回调回合：重置回合段状态、按回合上限单独兜底（回调没有 send promise 可挂） */
       const startCallbackTurn = () => {
         clearBgWaitTimers('settled')
+        closeTurn(liveTurnId)
         lastBgTerminalAt = 0
         lastTurnEnd = null
         currentText = ''
@@ -972,6 +976,27 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         if (!callbackEnded && turnInFlight && !lastTurnEnd && !waitingBg) {
           callbackTurnMonitor = nextCallbackMonitor
         }
+      }
+
+      // ── 按 turnId 归属 ─────────────────────────────────────────────────
+      // 服务端每回合先后发两个终态帧（telemetry turn.terminal，1～2ms 后 turn.completed 带整段旧正文），
+      // 标题生成等旁路请求还会带着旧 turnId 迟到一两秒。上层在首帧回调里就能开下一回合并清掉
+      // lastTurnEnd，所以只能按 turnId 认帧。帧里没有 turnId（旧版 CLI）时一律按原行为处理。
+      /** 已收尾/放弃的 turnId → 正常收尾时的发射通道（放弃的回合为 null） */
+      const closedTurns = new Map<string, BackendSessionEvents | null>()
+      /** 最近一个产出过内容、尚可能在服务端跑着的回合：超时/停止等没有终态帧的路径靠它认旧帧 */
+      let liveTurnId = ''
+      /** resume/fork 后、首次 send 前到达的帧只可能属于历史回合 */
+      let openingResumed = !!(resumeSessionId || forkFromSessionId)
+      const closeTurn = (turnId: string, owner: BackendSessionEvents | null = null) => {
+        if (!turnId || closedTurns.has(turnId)) return
+        closedTurns.set(turnId, owner)
+        if (closedTurns.size > CLOSED_TURN_LIMIT) closedTurns.delete(closedTurns.keys().next().value!)
+      }
+      const isClosedTurn = (turnId: string): boolean => {
+        if (!turnId) return false
+        if (openingResumed) closeTurn(turnId)
+        return closedTurns.has(turnId)
       }
 
       /** 压平空白后比较，容忍服务端拼接消息时的换行差异 */
@@ -1046,15 +1071,30 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         }
         const event = sessionEvent(m)
         if (event) {
-          const { type, payload } = event
+          const { type, payload, turnId } = event
+          const stale = isClosedTurn(turnId)
+          // 旧回合的帧整个丢弃。例外：session.updated（后台任务台账跨回合有效）与压缩时间线
+          if (stale && type !== 'session.updated' && type !== 'timeline') {
+            // 尚未开下一回合时，第二个终态帧的 usage 仍是本回合的上下文兜底来源
+            if (payload.usage !== undefined && lastTurnEnd && closedTurns.get(turnId) === channel()) {
+              maybeEmitUsageFallback(payload.usage)
+            }
+            return
+          }
+          // 正在停掉的旧回合：新通道已经立起，它停下前吐的内容不能进新回合
+          const abandoning = swallowingStaleTurnEnd && !!turnId
+          if (type === 'model.streaming' || type === 'tool.updated') {
+            liveTurnId = turnId || liveTurnId
+            if (abandoning) return
+          }
           // §5.4 / I03 / I05：仅真实回合协议消息刷新回合空转证据；标题更新/流恢复噪音、心跳及 process/resourceSample 绝不续命
           const isNoisySessionEvent = type === 'session.titleUpdated' || type === 'streamRecovery.updated' || /heartbeat|ping/i.test(type)
-          if (!isNoisySessionEvent) {
+          if (!isNoisySessionEvent && !stale) {
             noteTurnActivity(type === 'tool.updated' ? 'tool-phase' : 'attributed-message', type)
             channel()?.onTurnActivity?.(type)
           }
           // 实时上下文占用：任一 session/event 载荷带 contextUsage 即解析上报
-          if (payload.contextUsage !== undefined) {
+          if (payload.contextUsage !== undefined && !stale) {
             const parsed = parseZcodeContextUsage(payload.contextUsage, currentModelLabel())
             if (parsed) reportContextUsage(parsed)
           }
@@ -1066,7 +1106,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           // 回合级错误（invalid_model_request 等）以 payload.error 单独下发、不带在终态里，
           // 先记住最近一条，终态无 errorMessage 时用它还原真实原因
           const turnError = zcodeRecord(payload.error)
-          if (turnError.message || turnError.code) {
+          if ((turnError.message || turnError.code) && !stale && !abandoning) {
             lastTurnError = asString(turnError.message) || asString(turnError.code)
             emit({ kind: 'status', text: `⚠ ${lastTurnError}` })
           }
@@ -1081,6 +1121,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 textOverflowed = true
                 emit({ kind: 'status', text: `⚠ 输出超过 ${TEXT_LIMIT / 1000}KB，疑似模型生成循环，强制停止本回合` })
                 conn.request("session/stop", { sessionId: sessionIdHolder.value }).catch(() => {})
+                closeTurn(turnId, channel())
                 handleTurnEnd({
                   response: currentText.slice(0, TEXT_LIMIT),
                   ok: true,
@@ -1164,7 +1205,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               emit({ kind: 'usage', data: payload.usage })
             }
             // 尚无实时推送时的兜底上下文快照（目录窗口，maxTokensSource='catalog'）
-            maybeEmitUsageFallback(payload.usage)
+            if (!abandoning) maybeEmitUsageFallback(payload.usage)
+            // 必须先记账再收尾：onTurnEnd 里可能同步开下一回合
+            closeTurn(turnId, channel())
             handleTurnEnd({
               response: String(payload.response ?? ''),
               ok: payload.resultType !== 'error',
@@ -1181,7 +1224,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {
               emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })
             }
-            if (payload.usage !== undefined) maybeEmitUsageFallback(payload.usage)
+            if (payload.usage !== undefined && !abandoning) maybeEmitUsageFallback(payload.usage)
+            closeTurn(turnId, channel())
             handleTurnEnd({
               response: currentText,
               ok: !failed && !interrupted,
@@ -1271,13 +1315,17 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 }
               }
             }
-          } else if (type === 'turn.started' && isBackgroundCallbackTurnStart(payload)) {
-            if (turnInFlight) {
+          } else if (type === 'turn.started') {
+            if (!isBackgroundCallbackTurnStart(payload)) {
+              liveTurnId = turnId || liveTurnId
+            } else if (turnInFlight) {
               // 我们自己的回合在跑（服务端不会并行开回调回合），静默
             } else if (logicalOpen) {
               // 后台任务跑完，CLI 自己发起回调回合：续跑本逻辑回合
               startCallbackTurn()
+              liveTurnId = turnId
             } else {
+              closeTurn(turnId)
               // 没识别到的后台任务迟到的回调：本逻辑回合已收尾，台账由 session.updated 分支
               // 照常维护，不抛错也不把输出混进已结束的回合
               emit({ kind: 'status', text: '⚠ 收到后台任务回调，但本回合已结束' })
@@ -1329,6 +1377,10 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             return
           }
           if (kind === 'turn.terminal') {
+            const turnId = asString(telemetry.turnId)
+            if (isClosedTurn(turnId)) return
+            const abandoning = swallowingStaleTurnEnd && !!turnId
+            closeTurn(turnId, channel())
             // 备用终态信号：若尚未触发 handleTurnEnd。新版 CLI 不少失败（如
             // CONFIGURATION_ERROR "Select a model before continuing"）只走 telemetry
             // 且 errorMessage 只在这里——必须透出，否则只剩 "turn ended: failed"
@@ -1338,7 +1390,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               if (u && !swallowingStaleTurnEnd && (u.tokenCount || u.durationMs)) {
                 emit({ kind: 'usage', data: { tokenCount: u.tokenCount, durationMs: u.durationMs, toolCallCount: u.toolCallCount } })
               }
-              if (telemetry.usage !== undefined) maybeEmitUsageFallback(telemetry.usage)
+              if (telemetry.usage !== undefined && !abandoning) maybeEmitUsageFallback(telemetry.usage)
               handleTurnEnd({
                 response: currentText,
                 ok: telemetry.status === 'success',
@@ -1514,6 +1566,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         lastBgTerminalAt = 0
         delegationScanAccum = ''
         bgLedger.clear()
+        openingResumed = false
         await conn.request('session/send', { sessionId, content: prompt })
       } catch (error) {
         await conn.kill().catch(() => {})
@@ -1548,6 +1601,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           setTurn(turnStamp)
           // 等待态里的追问与原回合同属一个逻辑回合：委派扫描文本要保留原回合的 <delegate> 标记
           const continuingBgWait = waitingBg
+          // 旧回合没等到终态帧就被放弃（超时、超限等）：此刻起它的帧一律作废
+          if (!turnActive) closeTurn(liveTurnId)
           // 本回合 supersedes 一切未决的回调回合段与竞态定时器：清掉它们的超时，
           // 避免宽限/排水/静默孤儿定时器误杀新回合
           clearCallbackCap('released', 'superseded')
@@ -1575,6 +1630,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 await conn.request('session/stop', { sessionId })
               } catch {}
               await staleEnded
+              // stop 后一直没等到终态也要作废，免得它迟到时收掉新回合
+              closeTurn(liveTurnId)
               turnActive = false
             } finally {
               swallowingStaleTurnEnd = false
