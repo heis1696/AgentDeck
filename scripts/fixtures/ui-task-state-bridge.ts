@@ -344,9 +344,7 @@ const api = {
     list: () => settle(store.meetings.map((meeting) => ({ ...meeting }))),
     onUpdated: never,
     onDeleted: never,
-    create: () => meetingCreateError
-      ? Promise.reject(new Error(meetingCreateError))
-      : Promise.reject(new Error('ui-task-state bridge 未实现：meetings.create')),
+    createRoom: () => Promise.reject(new Error(meetingCreateError ?? 'ui-task-state bridge 未实现：meetings.createRoom')),
     get: () => settle(null)
   },
   agents: {

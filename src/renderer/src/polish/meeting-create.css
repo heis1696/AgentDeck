@@ -1,30 +1,173 @@
-/* 会议 v2 创建表单：参会成员选择器（WorkspaceView 与 MeetingPanel 共用）。
-   布局对齐 docs/plan/meeting-v2-prototype.html 的 .seat；色值与字号只引用 tokens.css 令牌。 */
+/*
+ * 团队会议 v3「开个会」新建表单（新建页与 Issue 详情浮窗共用）与浮窗里的会议卡片。
+ * 视觉基准 docs/plan/meeting-v3-prototype.html；颜色只引用 tokens.css 令牌，插图里的成员色经 --c 传入。
+ */
+.mc { container-type: inline-size; min-width: 0; overflow: auto; padding: 34px 24px 40px; color: var(--text); font: var(--text-body)/var(--leading-normal) var(--font-ui); }
+.mc :is(h1, h2, p) { margin: 0; }
+.mc-form { display: grid; gap: 26px; width: 100%; max-width: 860px; margin: auto; }
+.mc-title { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.mc .mc-title h1 { font-size: calc(var(--text-title) + 6px); font-weight: 700; line-height: var(--leading-normal); letter-spacing: -.02em; }
+.mc-title > :not(h1) { margin-left: auto; }
+.mc-title .workspace-types { margin-bottom: 0; }
+.mc-cap { color: var(--text-faint); font-size: var(--text-caption); }
+.mc-error { color: var(--status-failed-fg); font-size: var(--text-caption); }
+.mc button { cursor: pointer; }
+.mc button:disabled { cursor: default; }
 
-.meeting-picker { display: grid; gap: 8px; min-width: 0; }
-.meeting-picker .mt-label { color: var(--text-dim); font-size: var(--text-caption); }
-.meeting-picker .mt-seat { display: grid; grid-template-columns: minmax(0, 170px) minmax(0, 1fr) auto auto; align-items: center; gap: 8px; }
-.meeting-picker .mt-seat select,
-.meeting-picker .mt-focus { width: 100%; min-width: 0; min-height: 32px; padding: 4px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text); }
-.meeting-picker .mt-seat select:focus-visible,
-.meeting-picker .mt-focus:focus-visible { outline: none; border-color: var(--border-focus); box-shadow: var(--focus-halo); }
-.meeting-picker .mt-seat select[aria-invalid='true'],
-.meeting-picker .mt-focus[aria-invalid='true'] { border-color: var(--status-failed); }
-.meeting-picker .mt-seat .btn { min-height: 32px; white-space: nowrap; }
-.meeting-picker .mt-seat .btn[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
-html:root .meeting-picker .btn.quiet { border-color: transparent; background: transparent; color: var(--accent); box-shadow: none; }
-html:root .meeting-picker .btn.quiet:hover:not(:disabled) { background: var(--bg-hover); border-color: transparent; }
-.meeting-picker .btn:disabled { opacity: 0.5; cursor: default; }
-.meeting-picker .mt-add { justify-self: start; }
-.meeting-picker .mt-hint { color: var(--text-dim); font-size: var(--text-caption); font-variant-numeric: tabular-nums; }
-.meeting-picker .mt-error { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--status-failed-fg); font-size: var(--text-caption); }
+.mc-kinds { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.mc-kind {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  height: 158px;
+  padding: 20px 22px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: calc(var(--radius-lg) + 6px);
+  background: var(--hero-card-bg);
+  box-shadow: var(--card-shadow);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  transition: border-color .18s, box-shadow .18s, transform .18s;
+}
+.mc-kind:hover { transform: translateY(-2px); box-shadow: var(--card-shadow-hover); }
+.mc-kind[aria-checked='true'] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent), 0 10px 34px var(--accent-soft); }
+.mc-kind b { position: relative; z-index: 1; display: block; font-size: calc(var(--text-title) + 2px); font-weight: 700; letter-spacing: -.01em; }
+.mc .mc-kind p { position: relative; z-index: 1; max-width: 15em; margin-top: 4px; color: var(--text-dim); }
+.mc-checked { position: absolute; bottom: 18px; left: 22px; display: flex; align-items: center; gap: 6px; color: var(--accent); font-size: var(--text-caption); font-weight: 600; }
+.mc-kind[aria-checked='false'] .mc-checked { display: none; }
 
-/* 浮窗窄栏（compact）：席位行收为三列，关注点独占第二行 */
-.meeting-picker.compact .mt-seat { grid-template-columns: minmax(0, 1fr) auto auto; }
-.meeting-picker.compact .mt-focus { grid-column: 1 / -1; grid-row: 2; }
+.mc-art { position: absolute; right: 0; bottom: 0; width: 190px; height: 150px; }
+.mc-kind[aria-checked='false'] .mc-art { opacity: .5; filter: saturate(.5); }
+.mc-glow-in { stop-color: var(--accent); stop-opacity: .5; }
+.mc-glow-out { stop-color: var(--accent); stop-opacity: 0; }
+.mc-art-lines path { stroke: var(--c); stroke-width: 1.5; stroke-opacity: .7; }
+.mc-art-dots circle { fill: var(--c); }
+.mc-art-core { fill: var(--accent); }
+.mc-art-mark { stroke: var(--avatar-ink); stroke-width: 2.4; stroke-linecap: round; }
+.mc-art-sheet { fill: var(--accent); fill-opacity: .1; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.5; }
+.mc-art-text { stroke: var(--text-dim); stroke-opacity: .5; stroke-width: 4; stroke-linecap: round; }
+.mc-art-add { fill: var(--status-done); fill-opacity: .28; }
+.mc-art-addline { stroke: var(--status-done); stroke-width: 4; stroke-linecap: round; }
+.mc-art-warn { stroke: var(--status-queued); stroke-width: 4; stroke-linecap: round; }
+.mc-art-tick { stroke: var(--avatar-ink); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
-/* 窄窗（≤640px）：与 compact 同款折叠 */
-@media (max-width: 640px) {
-  .meeting-picker .mt-seat { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .meeting-picker .mt-focus { grid-column: 1 / -1; grid-row: 2; }
+.mc-field h2 { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; font-size: var(--text-body); font-weight: 600; }
+.mc-field h2 span { color: var(--text-faint); font-size: var(--text-caption); font-weight: 400; }
+.mc .mc-idea {
+  display: block;
+  width: 100%;
+  height: 92px;
+  padding: 14px 16px;
+  border: 1px solid var(--composer-border);
+  border-radius: calc(var(--radius-lg) + 2px);
+  outline: 0;
+  background: var(--composer-bg);
+  box-shadow: var(--composer-shadow);
+  color: var(--text);
+  font: calc(var(--ui-font-size) + 1px)/var(--leading-normal) var(--font-ui);
+  resize: none;
+}
+.mc .mc-idea.is-small { box-shadow: none; font-size: var(--text-label); }
+.mc .mc-idea:focus { border-color: var(--border-focus); }
+.mc .mc-in, .mc-picker select {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: calc(var(--radius-md) - 1px);
+  outline: 0;
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+}
+.mc .mc-in:focus { border-color: var(--border-focus); box-shadow: var(--focus-halo); }
+.mc .mc-in::placeholder { color: var(--text-faint); }
+.mc .mc-worry { margin-top: 12px; }
+
+.mc-src { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: calc(var(--radius-lg) + 2px); background: var(--card-bg); box-shadow: var(--card-shadow); }
+.mc-src > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.mc-src b { font-weight: 600; }
+.mc-src .mc-cap { color: var(--text-dim); }
+.mc-medal { display: grid; flex: none; place-items: center; width: 36px; height: 36px; overflow: hidden; border: 1px solid var(--medallion-border); border-radius: calc(var(--radius-lg) - 1px); background: var(--medallion-bg); box-shadow: var(--medallion-glow); color: var(--accent); }
+.mc-medal img { width: 100%; height: 100%; object-fit: cover; }
+.mc-adds { display: flex; flex-wrap: wrap; gap: 8px; }
+.mc .mc-adds .mr-btn[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); }
+.mc-picker { display: grid; gap: 8px; margin-top: 10px; }
+.mc-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mc .mc-line .mc-in { flex: 1; min-width: 160px; width: auto; }
+.mc .mc-line .mc-in.is-short { flex: 0 0 140px; min-width: 0; }
+.mc-picker select { width: auto; }
+.mc-file { position: relative; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border-radius: var(--radius-sm); color: var(--accent); font-size: var(--text-caption); cursor: pointer; }
+.mc-file:hover, .mc-file:focus-within { background: var(--bg-hover); }
+.mc-file input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.mc .mc-meetings { display: grid; max-height: 220px; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.mc-meetings button { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; width: 100%; padding: 8px 0; border: 0; border-bottom: 1px solid var(--border); background: none; color: var(--text); font: inherit; text-align: left; }
+.mc-meetings button:hover b { color: var(--accent); }
+
+.mc-pal { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.mc-p { position: relative; display: grid; gap: 12px; min-width: 0; padding: 16px 14px 14px; border: 1px solid var(--border-strong); border-radius: calc(var(--radius-lg) + 3px); background: var(--card-bg); box-shadow: var(--card-shadow); }
+.mc-who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mc-who .mr-av { --s: 38px; }
+.mc-who > div { min-width: 0; }
+.mc-who b { display: block; overflow: hidden; font-weight: 600; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.mc .mc-p .mc-in { height: 32px; padding: 0 10px; font-size: var(--text-caption); }
+.mc .mc-p .mc-x { position: absolute; top: 7px; right: 7px; opacity: .6; }
+.mc .mc-p .mc-x:hover { opacity: 1; }
+.mc-order { position: absolute; top: 7px; right: 37px; display: flex; opacity: 0; }
+.mc-p:hover .mc-order, .mc-p:focus-within .mc-order { opacity: 1; }
+.mc-p:hover .mc-who b, .mc-p:focus-within .mc-who b { max-width: 7em; }
+.mc-p.is-add { place-content: center; justify-items: center; min-height: 106px; border-style: dashed; box-shadow: none; color: var(--text-dim); }
+.mc-p.is-add select { max-width: 100%; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text); font: inherit; }
+@media (hover: none) { .mc-order { opacity: 1; } }
+
+.mc-start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mc-start > .mc-cap { margin-left: 8px; }
+.mc-foot { margin-left: auto; }
+
+/* 浮窗里的紧凑版 */
+.mc.is-compact { padding: 0; overflow: visible; font-size: var(--text-label); }
+.mc.is-compact .mc-form { gap: 14px; }
+.mc.is-compact .mc-kinds { gap: 8px; }
+.mc.is-compact .mc-kind { height: auto; padding: 10px 12px; border-radius: var(--radius-lg); }
+.mc.is-compact .mc-kind b { font-size: var(--text-body); }
+.mc.is-compact .mc-kind p { font-size: var(--text-caption); }
+.mc.is-compact .mc-checked { display: none; }
+.mc.is-compact .mc-pal { grid-template-columns: 1fr; gap: 8px; }
+.mc.is-compact .mc-p { gap: 8px; padding: 10px; }
+.mc.is-compact .mc-who .mr-av { --s: 28px; }
+.mc.is-compact .mc-order { opacity: 1; }
+.mc.is-compact .mc-p:hover .mc-who b, .mc.is-compact .mc-p:focus-within .mc-who b { max-width: none; }
+
+/* 新建 Issue 页里的团队会议：表单自己带页边距，不套任务表单的卡片 */
+.main .issue-home .workspace.is-meeting, .workspace.is-meeting { padding: 0; }
+.qc-body > .mc { flex: none; padding: 4px 0; overflow: visible; }
+
+/* 浮窗里的会议卡片 */
+.mc-card { display: grid; gap: 8px; min-width: 0; color: var(--text); font-size: var(--text-label); }
+.mc-card p { margin: 0; }
+.mc-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.mc-card-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-card .mr-steps { padding: 0; gap: 4px; }
+.mc-card-seats { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.mc-card-seats .mr-seat { gap: 6px; padding: 2px; }
+.mc-card-seats .mr-seat .mr-av { --s: 22px; }
+.mc-card-say { color: var(--text-dim); overflow-wrap: anywhere; }
+.mc-card-acts { display: flex; gap: 8px; }
+
+@media (max-width: 980px) {
+  .mc-pal { grid-template-columns: 1fr 1fr; }
+  .mc-kinds { grid-template-columns: 1fr; }
+}
+/* 快捷新建弹窗这类窄容器：插图缩小不压文字，成员两列 */
+@container (max-width: 720px) {
+  .mc-art { width: 96px; height: 76px; }
+  .mc:not(.is-compact) .mc-pal { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .mc:not(.is-compact) .mc-form { gap: 16px; }
+  .mc:not(.is-compact) .mc-kind { height: 124px; padding: 14px 18px; }
+  .mc:not(.is-compact) .mc-checked { bottom: 12px; left: 18px; }
+  .mc:not(.is-compact) .mc-p { gap: 8px; padding: 10px; }
+  .mc:not(.is-compact) .mc-idea { height: 72px; }
 }

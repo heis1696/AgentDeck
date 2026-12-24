@@ -9,11 +9,22 @@ await build({
   stdin: { contents: [
     "export * from './src/renderer/src/hooks/meetingTurnsController'",
     "export * from './src/renderer/src/components/meeting/meetingViewState'",
-    "export * from './src/renderer/src/components/meeting/meetingSpeech'"
+    "export * from './src/renderer/src/components/meeting/meetingSpeech'",
+    "export { changeViews, chatBlocks, groupNote, orderEntries, removalProposal, roomStatus, speechView, stepViews } from './src/renderer/src/components/meeting/meetingRoomModel'",
+    "export { countEntries } from './src/shared/meeting-room'"
   ].join('\n'), resolveDir: root, loader: 'ts' },
   outfile, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent'
 })
 const {
+  changeViews,
+  chatBlocks,
+  orderEntries,
+  removalProposal,
+  roomStatus,
+  speechView,
+  groupNote,
+  stepViews,
+  countEntries,
   MeetingTurnsController,
   mergeMeetingTurns,
   meetingRootId,
@@ -280,7 +291,7 @@ check('currentTurnsList 与 currentMeetingSpeech 兼容多人并行在途发言'
   assert.equal(currentMeetingSpeech(multi, [spN]), spN)
 })
 
-check('resumeGuard 正确判定禁继续、插话解除与三种预算追加', () => {
+check('resumeGuard 正确判定禁继续、插话解除与预算追加；时长不设上限', () => {
   const chairAnswered = { id: 'ch_1', meetingId: 'm_v2', round: 1, phase: 'verdict', purpose: 'chair', agentId: 'user', officeTaskId: '', status: 'done', sequence: 1 }
   const chairUnanswered = { id: 'ch_2', meetingId: 'm_v2', round: 1, phase: 'verdict', purpose: 'chair', agentId: 'user', officeTaskId: '', status: 'done', sequence: 2 }
   const waitingVerdict = {
@@ -304,7 +315,7 @@ check('resumeGuard 正确判定禁继续、插话解除与三种预算追加', (
   assert.ok(speechBudget.budgetAddition.includes('5 次发言'))
 
   const durationBudget = resumeGuard({ ...v2Meeting, status: 'waiting_user', stopReason: 'budget', activeMs: 3_600_000, maxDurationMs: 3_600_000 }, [])
-  assert.ok(durationBudget.budgetAddition.includes('20 分钟'))
+  assert.equal(durationBudget.budgetAddition, undefined)
 
   const tokenBudget = resumeGuard({
     ...v2Meeting,
@@ -520,6 +531,137 @@ check('resumeGuard 对 triage 直达 waiting_user（仅 needsChair 分歧）同�
     minutes: [{ round: 1, headline: 'ok', decisions: ['D'], objections: [], disputes: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
   }
   assert.equal(resumeGuard(pausedNoDispute, []).disabled, false)
+})
+
+check('迟到的发言放进它归属的那一圈，不在前面多出一个圈标题', () => {
+  const first = { kind: 'first', n: 1 }
+  const lap = { kind: 'lap', n: 2 }
+  const turn = (id, agentId, sequence, section, startedAt, endedAt, extra = {}) => ({ id, meetingId: 'm', agentId, sequence, status: 'done', purpose: agentId === 'user' ? 'chair' : 'speech', round: 1, phase: 'first', startedAt, endedAt, body: id, room: { section, ...extra } })
+  const late = turn('late', 'z', 1, lap, 10, 90, { late: true })
+  const base = [late, turn('a1', 'a', 2, first, 10, 20), turn('b1', 'b', 3, first, 10, 30), turn('u1', 'user', 4, first, 100, 100)]
+  const meeting = { status: 'waiting_user', room: { kind: 'idea', step: 'first', waiting: 'talk', section: first, seats: [], questions: [] } }
+  const shape = (turns, state) => chatBlocks(turns, state).map((block) => block.kind === 'user' ? 'user' : `${block.key}[${block.turns.map((item) => item.id).join()}]`).join(' ')
+  assert.equal(shape(base.slice(0, 3), meeting), 'first:1[a1,b1] lap:2[late]')
+  const next = [...base, turn('a2', 'a', 5, lap, 110, 120), turn('b2', 'b', 6, lap, 121, 130)]
+  const laps = { ...meeting, room: { ...meeting.room, step: 'laps', section: lap } }
+  assert.equal(shape(next, laps), 'first:1[a1,b1] lap:2[late,u1,a2,b2]')
+  const during = next.map((item) => item.id === 'late' ? { ...item, endedAt: 120.5 } : item)
+  assert.equal(shape(during, laps), 'first:1[a1,b1] user lap:2[a2,late,b2]')
+  assert.equal(speechView({ ...late, body: '**先说** `结论`。[链接](http://x)' }).gist, '先说 结论。')
+})
+
+check('看一遍之后的提示把问题清单里的分歧也算上', () => {
+  const stance = (verdict) => ({ version: 1, verdict, at: 0, ...(verdict === 'object' ? { reason: 'r', alternative: 'x' } : {}) })
+  const entry = (id, area, verdicts, extra = {}) => ({ id, area, title: id, text: id, version: 1, history: [], stances: Object.fromEntries(Object.entries(verdicts).map(([agentId, verdict]) => [agentId, stance(verdict)])), ...extra })
+  const meeting = { status: 'waiting_user', participants: [{ agentId: 'a' }, { agentId: 'b' }], room: { kind: 'review', target: 'document', step: 'final', waiting: 'decide', section: { kind: 'final', n: 1 }, seats: [], questions: [], counts: {} } }
+  const say = (...entries) => roomStatus(meeting, { entries }, [], (id) => id).text
+  const agreed = { a: 'agree', b: 'agree' }
+  assert.equal(say(entry('E1', 'doc', agreed), entry('Q1', 'issue', agreed)), '大家看完了，没有不同意见，等你收尾')
+  assert.equal(say(entry('E1', 'doc', agreed), entry('Q1', 'issue', { a: 'agree', b: 'object' })), '问题清单里有 1 处谈不拢，等你定')
+  assert.equal(say(entry('E1', 'doc', { a: 'agree', b: 'object' }), entry('Q1', 'issue', {}, { linkedIds: ['E1'] })), '有 1 处谈不拢，等你定')
+  assert.equal(say(entry('E1', 'doc', agreed), entry('Q1', 'issue', { a: 'agree', b: 'object' }, { linkedIds: ['E1'] })), '问题清单里有 1 处谈不拢，等你定')
+  assert.equal(say(entry('E1', 'doc', { a: 'agree' })), '大家看完了，还有 1 条有人没表态，等你收尾')
+})
+
+check('正在暂停时卡住的人仍能处理；出故障停着时说清继续会做什么', () => {
+  const meeting = (status, room, extra = {}) => ({ status, participants: [{ agentId: 'a' }, { agentId: 'b' }], room: { kind: 'idea', step: 'laps', section: { kind: 'lap', n: 2 }, lapsLeft: 1, questions: [], counts: {}, ...room }, ...extra })
+  const stuck = roomStatus(meeting('active', { seats: [{ agentId: 'a', state: 'stuck' }, { agentId: 'b', state: 'waiting' }] }, { pauseRequested: true }), null, [], (id) => id)
+  assert.ok(stuck.text.startsWith('正在暂停') && stuck.text.includes('a很久没动静'))
+  assert.deepEqual(stuck.actions.map((action) => action.key), ['keep', 'skip'])
+  const trouble = roomStatus(meeting('waiting_user', { waiting: 'trouble', seats: [{ agentId: 'a', state: 'failed', error: '限流' }, { agentId: 'b', state: 'skipped' }] }), null, [], (id) => id)
+  assert.ok(trouble.text.includes('会再试没说成的人'))
+})
+
+check('提议删掉的条目留在原位，生效了才收起；聊天标签写提议', () => {
+  const agree = { version: 2, verdict: 'agree', at: 0 }
+  const entry = (id, stances, removal) => ({ id, area: 'doc', title: `节${id}`, text: 't', version: 2, history: [], stances, ...(removal ? { removed: true, removal } : {}) })
+  const doc = { entries: [
+    entry('E1', {}),
+    entry('E2', { a: agree }, { by: 'a', reason: '多余', needsConsent: true }),
+    entry('E3', { a: agree, b: agree }, { by: 'a', reason: '多余', needsConsent: true }),
+    entry('E4', { a: agree }, { by: 'a', reason: '重复', into: 'E1', needsConsent: true }),
+    entry('E5', { a: agree }, { by: 'a', reason: '重复', into: 'E1', needsConsent: false })
+  ] }
+  const ids = ['a', 'b']
+  const ordered = orderEntries(doc, 'doc', ids)
+  assert.deepEqual(ordered.shown.map((item) => item.id), ['E1', 'E2', 'E4'])
+  assert.deepEqual(ordered.removed.map((item) => item.id), ['E3', 'E5'])
+  const name = (id) => id.toUpperCase()
+  assert.deepEqual(removalProposal(doc, doc.entries[1], ids, name), { title: 'A提议删掉', reason: '多余', approve: '就删掉' })
+  assert.equal(removalProposal(doc, doc.entries[3], ids, name).title, 'A提议并进「节E1」')
+  assert.equal(removalProposal(doc, doc.entries[2], ids, name), null)
+  const chips = changeViews([
+    { op: 'remove', entryId: 'E2', title: '节E2', ok: true },
+    { op: 'merge', entryId: 'E4', title: '节E4', ok: true },
+    { op: 'merge', entryId: 'E5', title: '节E5', ok: true },
+    { op: 'agree_rest', title: '其余 1 条', ok: true },
+    { op: 'agree_rest', title: '其余条目', ok: false, note: '没生效' }
+  ], doc)
+  assert.deepEqual(chips.map((chip) => chip.label), ['提议删掉', '提议并走', '合并', '其余同意'])
+})
+
+/* ---- 第二轮红队 ---- */
+const upper = (id) => id.toUpperCase()
+const stance = (verdict) => ({ version: 1, verdict, at: 1 })
+const docEntry = (id, votes, extra = {}) => ({ id, area: 'doc', title: `节${id}`, text: 't', version: 1, history: [], stances: Object.fromEntries(Object.entries(votes).map(([who, verdict]) => [who, stance(verdict)])), ...extra })
+const roomOf = (room, extra = {}) => ({ status: 'waiting_user', participants: ['a', 'b', 'c'].map((agentId) => ({ agentId })), room: { kind: 'idea', step: 'final', section: { kind: 'final', n: 1 }, waiting: 'decide', lapsLeft: 0, seats: ['a', 'b', 'c'].map((agentId) => ({ agentId, state: 'done' })), questions: [], counts: { total: 0, user: 0, agreed: 0, objected: 0, pending: 0 }, ...room }, ...extra })
+const said = (agentId, changes = []) => ({ id: `f_${agentId}`, agentId, purpose: 'speech', status: 'done', startedAt: 100, room: { section: { kind: 'final', n: 1 }, changes } })
+const lapOf = (changes = []) => ({ kind: 'group', key: 'final:1', section: { kind: 'final', n: 1 }, turns: [said('a', changes), said('b'), said('c')], live: [] })
+const everyone = { a: 'agree', b: 'agree', c: 'agree' }
+
+check('[甲 P0-2] 有人没表态，圈标题不写「都同意」，条数与顶部一致', () => {
+  const doc = { entries: [docEntry('E1', { a: 'agree', b: 'agree' }), docEntry('E2', everyone)] }
+  assert.equal(groupNote(lapOf(), roomOf({}), doc, true), '3 人看完，1 条还没谈定')
+  assert.ok(roomStatus(roomOf({}), doc, [], upper).text.includes('还有 1 条有人没表态'))
+  assert.equal(groupNote(lapOf(), roomOf({}), { entries: [docEntry('E2', everyone)] }, true), '3 人都同意')
+  assert.equal(groupNote(lapOf(), roomOf({}), null, true), '3 人看完')
+  assert.equal(groupNote(lapOf(), roomOf({}), doc, false), '3 人看完')
+})
+check('[甲 P0-2] 改稿评审：只写在问题上的分歧也算进圈标题', () => {
+  const doc = { entries: [docEntry('n1', everyone), { ...docEntry('q1', { b: 'object' }), area: 'issue' }] }
+  const meeting = roomOf({ kind: 'review', target: 'document' })
+  assert.equal(groupNote(lapOf(), meeting, doc, true), '1 处不同意')
+  assert.ok(roomStatus(meeting, doc, [], upper).text.startsWith('问题清单里有 1 处谈不拢'))
+})
+check('[甲 P0-2] 用户替他们定的不写成「都同意」', () => {
+  const decided = docEntry('E1', { a: 'agree' }, { user: 'decided', history: [{ by: 'user', at: 200 }] })
+  assert.equal(groupNote(lapOf(), roomOf({}), { entries: [decided] }, true), '1 处由你定')
+  const objected = docEntry('E2', {}, { user: 'decided', history: [{ by: 'user', at: 200 }] })
+  assert.equal(groupNote(lapOf([{ op: 'object', entryId: 'E2', title: '节E2', ok: true }]), roomOf({}), { entries: [objected] }, true), '1 处由你定')
+  const premise = docEntry('E3', {}, { user: 'decided', history: [{ by: 'user', at: 1 }] })
+  assert.equal(groupNote(lapOf(), roomOf({}), { entries: [premise, docEntry('E4', everyone)] }, true), '3 人都同意')
+})
+check('[甲 P0-2] 随机组合：写「都同意」时 countEntries 一定没有待表态和分歧', () => {
+  let seed = 7
+  const next = (size) => { seed = (seed * 16807) % 2147483647; return seed % size }
+  let wrote = 0
+  for (let run = 0; run < 2000; run++) {
+    const entries = Array.from({ length: 1 + next(3) }, (_, index) => docEntry(`E${index}`, Object.fromEntries(['a', 'b', 'c'].flatMap((who) => { const pick = next(8); return pick < 6 ? [[who, 'agree']] : pick === 6 ? [[who, 'object']] : [] })), next(5) ? {} : { user: 'decided' }))
+    const note = groupNote(lapOf(), roomOf({}), { entries }, true)
+    if (!note.includes('都同意')) continue
+    wrote++
+    const counts = countEntries({ entries }, ['a', 'b', 'c'], 'doc')
+    assert.equal(counts.pending + counts.objected, 0)
+  }
+  assert.ok(wrote > 100)
+})
+check('[甲 P1-4] 进行中有人失败只给重试和不管他，停下后才给换人', () => {
+  const seats = [{ agentId: 'a', state: 'failed', error: '超时' }, { agentId: 'b', state: 'done' }, { agentId: 'c', state: 'done' }]
+  const keys = (meeting) => roomStatus(meeting, null, [], upper).actions.map((action) => action.key)
+  assert.deepEqual(keys(roomOf({ step: 'laps', section: { kind: 'lap', n: 2 }, waiting: undefined, seats }, { status: 'active' })), ['retry', 'drop'])
+  assert.deepEqual(keys(roomOf({ step: 'laps', section: { kind: 'lap', n: 2 }, waiting: 'talk', seats })), ['retry', 'replace', 'drop'])
+})
+check('[甲 P1-5] 重开后步骤条不显示圈数，提示接着聊什么', () => {
+  const meeting = roomOf({ step: 'laps', waiting: 'talk' })
+  assert.ok(stepViews(meeting).every((step) => !step.sub))
+  assert.equal(roomStatus(meeting, null, [], upper).text, '重新打开了，接着聊什么？')
+  assert.equal(stepViews(roomOf({ step: 'laps', section: { kind: 'lap', n: 4 }, waiting: 'talk' })).find((step) => step.sub).sub, '第 4 圈')
+})
+check('[甲 P0-1] 进程没退出不是停止失败；用户点的停止没成才是', () => {
+  const soft = roomOf({ step: 'laps', section: { kind: 'lap', n: 2 }, waiting: 'talk' }, { stopState: 'failed', pendingExits: ['c', 'c'] })
+  assert.equal(roomStatus(soft, null, [], upper).text, 'C的进程还没退出，可以直接继续。第 2 圈说完了，想留哪个、加点什么？')
+  assert.equal(roomStatus({ ...soft, status: 'concluded' }, null, [], upper).text, 'C的进程还没退出，可以直接继续')
+  assert.ok(roomStatus({ ...soft, status: 'cancelled', stopIntent: 'cancel' }, null, [], upper).text.startsWith('没停下来'))
 })
 
 console.log(`MEETING UI DATA SMOKE PASSED: ${passed} checks`)

@@ -219,7 +219,8 @@ function TaskComposerInput({
       if (res.ok) {
         acceptSubmission(raw, revision)
         onSentFollowUp()
-        if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
+        if (res.warning) ui.toast.info(res.warning)
+        else if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
         void onRefreshEvents()
       } else {
         ui.toast.error(`发送失败：${res.error ?? '未知错误'}`)

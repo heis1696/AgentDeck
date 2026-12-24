@@ -287,7 +287,8 @@ export function registerIssueIpc(ctx: IpcContext) {
   ipcMain.handle('issues:add-comment', (_e, id: unknown, content: unknown) => {
     const issue = ctx.issueStore.get(parseId(id, 'issueId'))
     const text = parseContent(content, '评论')
-    const meeting = issue ? ctx.meetingController?.forIssue?.(issue.id) : null
+    // 普通 Issue 开过的会结束后，评论按普通任务处理，也不再挂在会议名下
+    const meeting = issue ? ctx.meetingController?.holdingIssue?.(issue.id) : null
     const comment = issue ? ctx.issueStore.addComment(issue.id, text, undefined, meeting ? { meetingId: meeting.id } : undefined) : null
     let executionTask: Task | undefined
     if (meeting && comment) {

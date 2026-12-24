@@ -3,7 +3,8 @@ import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from './agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
-import type { Meeting, MeetingCreateInput, MeetingRulingInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
+import type { MeetingDoc, MeetingExportResult, MeetingExportTarget, MeetingRoomCreateInput, MeetingUserAction } from './meeting-room'
+import type { Meeting, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
@@ -48,7 +49,6 @@ export type {
   RelayConclusionInput,
   RelayConclusionStatus
 } from './family'
-export type { MeetingCreateInput, MeetingRulingInput } from './meeting'
 export type {
   EffectiveWorkspaceRule,
   RuleMatchContext,
@@ -666,15 +666,19 @@ export interface AgentDeckApi {
     getTurn: (id: string, turnId: string) => Promise<MeetingTurnDetail | null>
     memberExecutions: (id: string, agentId: string) => Promise<MeetingMemberExecutions | null>
     retryMirrors: (id: string) => Promise<IpcResult>
-    create: (input: MeetingCreateInput) => Promise<Meeting>
+    /** v3：新建点子会 / 评审会 */
+    createRoom: (input: MeetingRoomCreateInput) => Promise<Meeting>
+    /** v3：共用文档；room.docRevision 变化后重新读取 */
+    getDoc: (id: string) => Promise<MeetingDoc | null>
+    /** v3：用户在会议里的全部操作；受理即返回，不等发言结束 */
+    act: (id: string, action: MeetingUserAction) => Promise<IpcResult>
+    /** v3：导出 Markdown；project = 默认存进工作区，由用户在保存框里确认 */
+    exportDoc: (id: string, target: MeetingExportTarget) => Promise<MeetingExportResult>
     start: (id: string) => Promise<IpcResult>
     pause: (id: string) => Promise<IpcResult>
     resume: (id: string) => Promise<IpcResult>
     interject: (id: string, note: string) => Promise<IpcResult>
-    rule: (id: string, disputeId: string, input: MeetingRulingInput) => Promise<IpcResult>
-    adopt: (id: string) => Promise<IpcResult>
     cancel: (id: string) => Promise<IpcResult>
-    approveAction: (meetingId: string, itemIndex: number, verdict: 'approved' | 'rejected') => Promise<IpcResult>
     delete: (id: string) => Promise<IpcResult>
     onUpdated: (cb: (meeting: Meeting) => void) => () => void
     onDeleted: (cb: (meetingId: string) => void) => () => void
@@ -725,6 +729,8 @@ export interface AgentDeckApi {
     probe: () => Promise<{ ok: boolean; detail: string; searched: string[] }>
   }
   pickDir: () => Promise<string>
+  /** 选一个文件，返回绝对路径；取消返回空串 */
+  pickFile: () => Promise<string>
   openPath: (target: string) => Promise<void>
   openWebPreview: (url: string) => Promise<void>
   workspace: {

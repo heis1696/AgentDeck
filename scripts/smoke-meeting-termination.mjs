@@ -25,6 +25,7 @@ const [{ TaskRunner }, { TaskStore }, { TaskService }, { MeetingController }, { 
 ])
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const trio = [{ agentId: 'alpha' }, { agentId: 'beta' }, { agentId: 'gamma' }]
 const check = (condition, label) => {
   console.log(`  ${condition ? 'OK' : 'FAIL'} ${label}`)
   if (!condition) process.exitCode = 1
@@ -57,18 +58,7 @@ function makeBackend(cfg, log) {
   let seq = 0
   const stopMemos = new Map()
   const closeMemos = new Map()
-  const respond = (agent, content) => {
-    if (content && content.includes('主持人归纳（triage）')) {
-      return '```json\n{"headline":"ship","consensus":[{"text":"ship","covers":[]}],"disputes":[],"suggestions":[],"actionItems":[],"openQuestions":[],"chairResponses":[]}\n```'
-    }
-    if (content && content.includes('最终定稿（verdict）')) {
-      return '```json\n{"headline":"ship","consensus":["ship"],"suggestions":[],"actionItems":[],"openQuestions":[],"chairResponses":[]}\n```'
-    }
-    if (content && content.includes('分歧回应（rebuttal）')) {
-      return '```json\n{"responses":[]}\n```'
-    }
-    return `独立意见（${agent}）\n\`\`\`json\n{"position":"agree","blocking":[],"suggestions":[]}\n\`\`\``
-  }
+  const respond = (agent) => `独立意见（${agent}）\n<meeting-data>{"question":"${agent} 想问什么","ops":[]}</meeting-data>`
   return {
     id: 'fake-term',
     label: 'Fake term',
@@ -87,7 +77,7 @@ function makeBackend(cfg, log) {
           events.onTurnEnd({ ok: false, response: '', error: cfg.failError ?? 'HTTP 429 too many requests' }, stamp)
           return
         }
-        const text = content === undefined ? `${agent} first turn done` : respond(agent, content)
+        const text = content === undefined ? `${agent} first turn done` : respond(agent)
         events.onEvent({ ts: Date.now(), kind: 'final', text }, stamp)
         events.onTurnEnd({ ok: true, response: text }, stamp)
       }
@@ -282,19 +272,14 @@ console.log('--- meeting guard regression: stop, delete-intent, revival and natu
   const offices = new AgentSessionRegistry({ store, taskService: service, runner, getAgents: () => agents, waitPollMs: 5, waitTimeoutMs: 5_000 })
   const meetingStore = new MeetingStore(data)
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: store,
     cancelTask: (taskId) => runner.terminateTask(taskId),
     addIssueComment: () => {}
   })
   runner.attachMeetingGuard((task) => controller.canRunTask(task))
 
-  const meeting = controller.create({
-    issueId: 'iss_stop', topic: 'stop barrier', maxRounds: 2,
-    participants: [
-      { agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }
-    ]
-  })
+  const meeting = await controller.createRoom({ issueId: 'iss_stop', kind: 'idea', topic: 'stop barrier', participants: trio })
   cfg.turnGates.alpha = defer()
   cfg.turnGates.beta = defer()
   cfg.turnGates.gamma = defer()
@@ -332,14 +317,13 @@ console.log('--- meeting guard regression: stop, delete-intent, revival and natu
   delete cfg.turnGates.beta
   delete cfg.turnGates.gamma
 
-  const meeting2 = controller.create({
-    issueId: 'iss_end', topic: 'natural end', maxRounds: 1,
-    participants: [
-      { agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }
-    ]
-  })
-  const concluded = await controller.start(meeting2.id)
-  check(concluded.ok === true && concluded.meeting?.status === 'concluded', 'natural conclusion gathers internal execution through terminateTask')
+  const meeting2 = await controller.createRoom({ issueId: 'iss_end', kind: 'idea', topic: 'natural end', participants: trio })
+  await controller.start(meeting2.id)
+  await controller.act(meeting2.id, { type: 'skip_questions' })
+  await waitFor(() => controller.get(meeting2.id)?.status === 'waiting_user', 'first round done')
+  await controller.act(meeting2.id, { type: 'end' })
+  await waitFor(() => controller.get(meeting2.id)?.status === 'concluded' && runner.sessionCount() === 0, 'conclusion cleanup')
+  check(controller.get(meeting2.id)?.stopState === undefined, 'natural conclusion gathers internal execution through terminateTask')
   const members2 = store.list().filter((t) => t.meetingId === meeting2.id)
   check(members2.length === 3 && members2.every((t) => t.status === 'done' && !!t.result), 'concluded member results are preserved verbatim')
   check(runner.sessionCount() === 0, 'idle member sessions are closed after natural conclusion')
@@ -503,17 +487,12 @@ console.log('--- failed epoch commit must not strand the run registration ---')
   const offices = new AgentSessionRegistry({ store, taskService: service, runner, getAgents: () => agents, waitPollMs: 5, waitTimeoutMs: 5_000 })
   const meetingStore = new FlakyEpochStore(data)
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: store,
     cancelTask: (taskId) => runner.terminateTask(taskId),
     addIssueComment: () => {}
   })
-  const meeting = controller.create({
-    issueId: 'iss_epoch', topic: 'epoch commit failure', maxRounds: 1,
-    participants: [
-      { agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }
-    ]
-  })
+  const meeting = await controller.createRoom({ issueId: 'iss_epoch', kind: 'idea', topic: 'epoch commit failure', participants: trio })
   meetingStore.failEpochOnce = true
   let startError = ''
   await controller.start(meeting.id).catch((error) => { startError = String(error?.message ?? error) })
@@ -546,33 +525,32 @@ console.log('--- resume settles a failed stop instead of bouncing the user ---')
   const offices = new AgentSessionRegistry({ store, taskService: service, runner, getAgents: () => agents, waitPollMs: 5, waitTimeoutMs: 5_000 })
   const meetingStore = new MeetingStore(data)
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: store,
     cancelTask: (taskId) => runner.terminateTask(taskId),
     addIssueComment: () => {}
   })
   runner.attachMeetingGuard((task) => controller.canRunTask(task))
-  const participants = [
-    { agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }
-  ]
+  const make = (issueId, topic) => controller.createRoom({ issueId, kind: 'idea', topic, participants: trio })
+  const interrupt = (meeting, patch) => meetingStore.update(meeting.id, { status: 'waiting_user', room: { ...meeting.room, waiting: 'paused' }, ...patch })
 
   // 恢复路径：waiting_user + failed 确认 → 只收口停止账，不得翻成取消
-  const paused = controller.create({ issueId: 'iss_rec', topic: 'recover keeps the pause', maxRounds: 1, maxDurationMs: 8_000, participants })
-  meetingStore.update(paused.id, { status: 'waiting_user', stopState: 'failed', stopReason: 'budget', blockedReason: '终止余波失败' })
+  const paused = await make('iss_rec', 'recover keeps the pause')
+  interrupt(paused, { stopState: 'failed', stopReason: 'user_pause', blockedReason: '终止余波失败' })
   controller.recover()
   await waitFor(() => controller.get(paused.id)?.stopState === undefined, 'recovery settles the failed stop')
   check(controller.get(paused.id)?.status === 'waiting_user', 'recovery never cancels a paused meeting to finish its stop')
 
   // 继续路径：resume 自动收口 failed 确认后照常续跑
-  const stuck = controller.create({ issueId: 'iss_res', topic: 'resume settles the stop', maxRounds: 1, maxDurationMs: 8_000, participants })
-  meetingStore.update(stuck.id, { status: 'waiting_user', stopState: 'failed', stopReason: 'budget', blockedReason: '终止余波失败' })
+  const stuck = await make('iss_res', 'resume settles the stop')
+  interrupt(stuck, { stopState: 'failed', stopReason: 'user_pause', blockedReason: '终止余波失败' })
   const resumed = await controller.resume(stuck.id)
   check(resumed.ok === true, 'resume auto-settles the failed stop instead of refusing')
   const afterResume = controller.get(stuck.id)
-  check(!!afterResume && afterResume.stopState === undefined && ['concluded', 'waiting_user', 'failed', 'cancelled'].includes(afterResume.status), 'resumed meeting runs to a settled state with no lingering stop')
+  check(!!afterResume && afterResume.stopState === undefined && afterResume.status === 'waiting_user', 'resumed meeting runs to a settled state with no lingering stop')
   // stopState=stopping（真正在途的停止）仍然拒绝——那不是自动收口能替的
-  const inFlightStop = controller.create({ issueId: 'iss_stp', topic: 'stopping is respected', maxRounds: 1, maxDurationMs: 8_000, participants })
-  meetingStore.update(inFlightStop.id, { status: 'waiting_user', stopState: 'stopping' })
+  const inFlightStop = await make('iss_stp', 'stopping is respected')
+  interrupt(inFlightStop, { stopState: 'stopping' })
   const refused = await controller.resume(inFlightStop.id)
   check(!refused.ok && refused.error === '请先完成会议停止或删除', 'an in-flight stop (stopping) still refuses resume')
   await runner.shutdown()
@@ -607,17 +585,12 @@ console.log('--- container projection failure cannot skip member termination ---
     }
   }
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: throwingTaskStore,
     cancelTask: (taskId) => taskId === container.id ? Promise.resolve({ ok: true }) : runner.terminateTask(taskId),
     addIssueComment: () => {}
   })
-  const meeting = controller.create({
-    issueId: 'iss_proj', topic: 'projection isolation', maxRounds: 1, maxDurationMs: 8_000,
-    participants: [
-      { agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }
-    ]
-  })
+  const meeting = await controller.createRoom({ issueId: 'iss_proj', kind: 'idea', topic: 'projection isolation', participants: trio })
   meetingStore.update(meeting.id, { ownsIssue: true, containerTaskId: container.id })
   store.update(container.id, { meetingId: meeting.id, meetingTaskRole: 'container', parked: true })
   cfg.turnGates.alpha = defer()
@@ -652,13 +625,13 @@ console.log('--- failed delete re-enables the retry buttons ---')
   const offices = new AgentSessionRegistry({ store, taskService: service, runner, getAgents: () => agents, waitPollMs: 5, waitTimeoutMs: 5_000 })
   const meetingStore = new MeetingStore(data)
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: store,
     cancelTask: (taskId) => runner.terminateTask(taskId),
     addIssueComment: () => {},
     deleteTaskData: async () => ({ ok: false, error: 'worktree cleanup failed' })
   })
-  const meeting = controller.create({ issueId: 'iss_del', topic: 'delete retry', maxRounds: 1, maxDurationMs: 8_000, participants: [{ agentId: 'alpha', role: 'reporter' }, { agentId: 'gamma', role: 'designer' }] })
+  const meeting = await controller.createRoom({ issueId: 'iss_del', kind: 'idea', topic: 'delete retry', participants: [{ agentId: 'alpha' }, { agentId: 'gamma' }] })
   meetingStore.update(meeting.id, { status: 'waiting_user' })
   const failed = await controller.delete(meeting.id)
   check(failed.ok === false, 'delete surfaces the cleanup failure')
@@ -687,15 +660,15 @@ console.log('--- a concurrent stop wins over an in-flight resume settle ---')
   const settleGate = defer()
   let gateOnce = true
   const controller = new MeetingController({
-    store: meetingStore, offices, getAgents: () => agents, taskService: service,
+    store: meetingStore, offices, getAgents: () => agents,
     issueExists: () => true, taskStore: store,
     cancelTask: (taskId) => (gateOnce ? (gateOnce = false, settleGate.promise.then(() => runner.terminateTask(taskId))) : runner.terminateTask(taskId)),
     addIssueComment: () => {}
   })
-  const meeting = controller.create({ issueId: 'iss_race', topic: 'stop beats resume', maxRounds: 1, maxDurationMs: 8_000, participants: [{ agentId: 'alpha', role: 'reporter' }, { agentId: 'gamma', role: 'designer' }] })
+  const meeting = await controller.createRoom({ issueId: 'iss_race', kind: 'idea', topic: 'stop beats resume', participants: [{ agentId: 'alpha' }, { agentId: 'gamma' }] })
   const member = service.createTask({ title: 'member', prompt: 'x', backend: backend.id, meetingId: meeting.id, meetingTaskRole: 'member', suppressIssue: true })
   store.update(member.id, { status: 'done', sessionId: 's-done' })
-  meetingStore.update(meeting.id, { status: 'waiting_user', stopState: 'failed', stopReason: 'budget', blockedReason: '终止余波失败' })
+  meetingStore.update(meeting.id, { status: 'waiting_user', stopState: 'failed', stopReason: 'user_pause', blockedReason: '终止余波失败', room: { ...meeting.room, waiting: 'paused' } })
   const resuming = controller.resume(meeting.id)
   await sleep(30)
   const cancelling = controller.cancel(meeting.id)

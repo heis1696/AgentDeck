@@ -14,6 +14,7 @@ import type { MonitorEventData, MonitorEventKind, ProtocolActionData, Task, Task
 import type { DetachedMonitorGroup, MonitorTimelineEntry, MonitorTimelineGroup, Turn, TurnItem, WorkLogEntry } from '../../hooks/turnModel'
 import { classifyTool, findLastReportItemIndex, mergeTurnUsage, mergeWorkLogEntries, navSummary } from '../../hooks/turnModel'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
+import { MinimapRail } from '../../ui/MinimapRail'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 interface TimelineOptions {
@@ -455,95 +456,23 @@ function turnPreview(turn: Turn): { title: string; body: string } {
 // 线宽编码回合内容量占比；静默态淡灰、悬停加长提亮（带动画）、当前回合青色高亮；
 // 悬停弹出该回合预览，点击跳转；键盘 ↑↓/Home/End 在索引线上同样可走。
 const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNav: number; onNavigate: (index: number) => void }) {
-  const railRef = useRef<HTMLDivElement>(null)
-  const popRef = useRef<HTMLDivElement>(null)
-  const hoveredRef = useRef(-1)
-  const [railH, setRailH] = useState(0)
-  const [hovered, setHovered] = useState(-1)
-  const hasTurns = turns.length > 0
-
-  useEffect(() => {
-    const rail = railRef.current
-    if (!rail) return
-    const measure = () => setRailH(rail.clientHeight)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(rail)
-    return () => observer.disconnect()
-    // 首回合为空时轨道未挂载，回合出现后需重新挂上测量
-  }, [hasTurns])
-
-  const enter = (index: number) => {
-    hoveredRef.current = index
-    setHovered(index)
-    const pop = popRef.current
-    const rail = railRef.current
-    if (pop && rail) {
-      // 与线条同高对齐，夹在轨道范围内
-      const top = itemTop(index)
-      pop.style.top = `${Math.max(18, Math.min(top, rail.clientHeight - 34))}px`
-    }
-  }
-  const leave = () => {
-    hoveredRef.current = -1
-    setHovered(-1)
-  }
-
-  // 线距固定 10px，回合过多时压缩间距塞进轨道；线组整体垂直居中，数量增长时两端对称扩展
-  const itemTop = (index: number) => {
-    const n = turns.length
-    const pitch = n > 1 ? Math.min(10, Math.max(5, (railH - 40) / (n - 1))) : 0
-    return railH / 2 - (pitch * (n - 1)) / 2 + pitch * index
-  }
-
-  if (!turns.length) return null
-  const preview = hovered >= 0 && hovered < turns.length ? turnPreview(turns[hovered]) : null
   return (
-    <div
-      className="chat-minimap"
-      data-count={turns.length}
-      ref={railRef}
-      onMouseLeave={leave}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) leave()
+    <MinimapRail
+      count={turns.length}
+      activeIndex={activeNav}
+      onNavigate={onNavigate}
+      ariaLabel="回合索引"
+      labelFor={(index) => `第 ${index + 1} 回合：${navSummary(turns[index], index)}`}
+      renderPreview={(index) => {
+        const preview = turnPreview(turns[index])
+        return (
+          <>
+            <div className="chat-minimap-pop-head"><span className="chat-minimap-pop-idx">{index + 1}</span>{preview.title || navSummary(turns[index], index)}</div>
+            {preview.body && <div className="chat-minimap-pop-body">{preview.body}</div>}
+          </>
+        )
       }}
-      onKeyDown={(event) => {
-        if (isComposingKey(event.nativeEvent)) return
-        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
-        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.chat-minimap-item'))
-        const current = buttons.indexOf(event.target as HTMLButtonElement)
-        if (current < 0 || !buttons.length) return
-        event.preventDefault()
-        const next = event.key === 'Home'
-          ? 0
-          : event.key === 'End'
-            ? buttons.length - 1
-            : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
-        buttons[next]?.focus()
-      }}
-      role="navigation"
-      aria-label="回合索引"
-    >
-      {turns.map((turn, index) => (
-        <button
-          key={index}
-          type="button"
-          className={`chat-minimap-item${index === activeNav ? ' active' : ''}`}
-          style={{ top: `${itemTop(index)}px` }}
-          onMouseEnter={() => enter(index)}
-          onFocus={() => enter(index)}
-          onClick={() => onNavigate(index)}
-          aria-label={`第 ${index + 1} 回合：${navSummary(turn, index)}`}
-          aria-current={index === activeNav ? 'true' : undefined}
-        />
-      ))}
-      {hovered >= 0 && preview && (
-        <div ref={popRef} className="chat-minimap-pop" style={{ top: itemTop(hovered) }} role="tooltip">
-          <div className="chat-minimap-pop-head"><span className="chat-minimap-pop-idx">{hovered + 1}</span>{preview.title || navSummary(turns[hovered], hovered)}</div>
-          {preview.body && <div className="chat-minimap-pop-body">{preview.body}</div>}
-        </div>
-      )}
-    </div>
+    />
   )
 })
 

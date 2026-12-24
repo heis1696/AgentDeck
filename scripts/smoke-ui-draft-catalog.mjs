@@ -201,9 +201,14 @@ section('目标模式 / 团队会议「稍后」创建：同样先见目录再�
   await unmount()
 
   await mount()
-  await composeLater('评审本迭代的技术方案取舍', 'meeting')
+  await act(async () => { ui.focusComposer(); await sleep(30) })
+  await click([...container.querySelectorAll('[role="tab"]')].find((node) => node.textContent.includes('团队会议')))
+  await act(async () => { await sleep(30) })
+  await typeInto(byQuery('.mc-idea'), '评审本迭代的技术方案取舍')
+  await click(byQuery('[data-meeting-start]'))
+  await act(async () => { await sleep(60) })
   const meetingTask = bridge.store.tasks[0]
-  ok(ui.getState().view === 'detail' && ui.getState().activeId === `meeting:${meetingTask.meetingId}` && byQuery('.meeting-detail')?.textContent.includes(meetingTask.title), '团队会议「稍后」创建后进入独立会议详情')
+  ok(ui.getState().view === 'detail' && ui.getState().activeId === `meeting:${meetingTask.meetingId}` && byQuery('[data-meeting-room]')?.textContent.includes(meetingTask.title), '团队会议创建后进入会议页')
   await unmount()
 }
 
@@ -248,6 +253,8 @@ section('快捷键：菜单（popover）不封锁 Ctrl+N，命令面板（模态
 {
   await mount()
   await act(async () => { ui.focusComposer(); await sleep(30) })
+  ok(active() === byQuery('.mc-idea'), '停在团队会议时「新建」聚焦到会议表单')
+  await click([...container.querySelectorAll('[role="tab"]')].find((node) => node.textContent.trim() === '任务'))
   const prompt = byQuery('.workspace-prompt')
   await click(byQuery('.workspace-switcher')) // 打开工作区切换菜单（popover 层）
   await act(async () => { await sleep(20) })

@@ -1,5 +1,5 @@
-// 团队会议 v2 真实执行层可靠性冒烟（真实 TaskRunner + AgentSessionRegistry + TaskStore + 假后端）
-// 覆盖 7 大类真实竞态与故障注入场景（P0-1 / P0-2 / P1-1 / P1-4），全部使用短超时与注入控制，绝不真实等几十分钟。
+// 团队会议 v3 真实执行层可靠性冒烟（真实 TaskRunner + AgentSessionRegistry + TaskStore + 假后端）
+// 覆盖真实竞态与故障注入场景（P0-1 / P0-2 / P1-1 / P1-4）以及「不等了」经真实执行层的迟到发言，全部使用短超时与注入控制。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -78,52 +78,16 @@ const defer = () => {
   return { promise, resolve, reject }
 }
 
-const json = (obj) => '```json\n' + JSON.stringify(obj) + '\n```'
-const opening = (position, blocking = [], suggestions = []) => `立场：${position}\n${json({ position, blocking, suggestions })}`
-const triage = (overrides = {}) => `归纳：\n${json({
-  headline: '达成一致',
-  consensus: [{ text: '采纳方案', covers: [] }],
-  disputes: [],
-  suggestions: [],
-  actionItems: [],
-  openQuestions: [],
-  chairResponses: [],
-  ...overrides
-})}`
-const rebuttal = (responses) => `回应：\n${json({ responses })}`
-const verdict = (overrides = {}) => `定稿：\n${json({
-  headline: '最终结论',
-  consensus: ['采纳方案'],
-  suggestions: [],
-  actionItems: [],
-  openQuestions: [],
-  chairResponses: [],
-  ...overrides
-})}`
-
-const chairSectionOf = (content) => {
-  const start = content.indexOf('【主席要求】')
-  if (start < 0) return ''
-  const nextData = content.indexOf('【系统·版本化公共上下文', start)
-  return nextData > start ? content.slice(start, nextData) : content.slice(start)
-}
-const chairIdsInPrompt = (content) => [...chairSectionOf(content).matchAll(/^- \[([^\]]+)\]/gm)].map((m) => m[1])
+const speech = (text, data = { ops: [] }) => `${text}\n<meeting-data>${JSON.stringify(data)}</meeting-data>`
 const detectPhase = (content) => {
-  if (!content) return 'bootstrap'
-  if (content.includes('主持人归纳重发')) return 'triage-retry'
-  if (content.includes('最终定稿重发')) return 'verdict-retry'
-  if (content.includes('独立发言（opening）')) return 'opening'
-  if (content.includes('主持人归纳（triage）')) return 'triage'
-  if (content.includes('分歧回应（rebuttal）')) return 'rebuttal'
-  if (content.includes('最终定稿（verdict）')) return 'verdict'
-  return 'other'
+  const title = /【系统·会议·(?:点子会|评审会)·(.+?)】/.exec(content ?? '')?.[1]
+  if (!title) return 'bootstrap'
+  if (title === '先问你') return 'questions'
+  if (title === '第一轮') return 'first'
+  if (title.startsWith('第 ')) return 'lap'
+  return 'final'
 }
-
-const threeMembers = [
-  { agentId: 'alpha', role: 'host' },
-  { agentId: 'beta', role: 'member' },
-  { agentId: 'gamma', role: 'member' }
-]
+const threeMembers = [{ agentId: 'alpha' }, { agentId: 'beta' }, { agentId: 'gamma' }]
 
 /**
  * 构造真实 TaskRunner + AgentSessionRegistry + TaskStore + MeetingController 夹具。
@@ -165,28 +129,7 @@ function makeRealHarness(name, opts = {}) {
     remoteSurvivesClose: opts.remoteSurvivesClose ?? false
   }
 
-  const defaultRespond = (agent, phase, content) => {
-    if (phase === 'opening') return opening(`${agent} 同意方案`)
-    if (phase === 'triage') {
-      const chairIds = chairIdsInPrompt(content)
-      return triage({
-        headline: '一致通过',
-        consensus: [{ text: '执行主方案', covers: [] }],
-        chairResponses: chairIds.map((turnId) => ({ turnId, verdict: 'adopted', reason: '已采纳' }))
-      })
-    }
-    if (phase === 'rebuttal') return rebuttal([])
-    if (phase === 'verdict') {
-      const chairIds = chairIdsInPrompt(content)
-      return verdict({
-        headline: '最终结论',
-        consensus: ['执行主方案'],
-        chairResponses: chairIds.map((turnId) => ({ turnId, verdict: 'adopted', reason: '已采纳' }))
-      })
-    }
-    return opening(`${agent} 默认发言`)
-  }
-
+  const defaultRespond = (agent, phase) => speech(`${agent} 在${phase}的发言`, phase === 'questions' ? { question: `${agent} 想问什么` } : { ops: [] })
   const agentFromPrompt = (prompt, taskId) => {
     const t = taskId ? store.get(taskId) : null
     if (t?.agentId) return t.agentId
@@ -262,9 +205,9 @@ function makeRealHarness(name, opts = {}) {
             events.onTurnEnd({ ok: false, response: '', error: out.error || 'forced error' }, stamp)
             return
           }
-          text = typeof out === 'string' ? out : out.finalText
+          text = out ?? defaultRespond(agent, phase)
         } else {
-          text = defaultRespond(agent, phase, payload)
+          text = defaultRespond(agent, phase)
         }
         events.onEvent({ ts: Date.now(), kind: 'final', text }, stamp)
         events.onTurnEnd({ ok: true, response: text }, stamp)
@@ -339,7 +282,6 @@ function makeRealHarness(name, opts = {}) {
     store: meetingStore,
     offices,
     getAgents: () => agents,
-    taskService: service,
     taskStore: store,
     issueExists: () => true,
     addIssueComment: (issueId, content, authorId, meetingId, sourceTurnId) => {
@@ -371,6 +313,23 @@ function makeRealHarness(name, opts = {}) {
   })
   runner.attachMeetingGuard((task) => controller.canRunTask(task))
 
+  const create = (issueId, topic) => controller.createRoom({ issueId, kind: 'idea', topic, participants: threeMembers })
+  const status = (id) => controller.get(id)
+  const seat = (id, agentId) => controller.get(id).room.seats.find((item) => item.agentId === agentId)
+  const speeches = (id) => meetingStore.turns(id).filter((turn) => turn.purpose === 'speech')
+  const settle = (id, label) => waitFor(() => controller.get(id)?.status !== 'active' && !controller.running.has(id), `${label} settle`)
+  const step = async (id, action, label) => {
+    const result = await controller.act(id, action)
+    if (!result.ok) throw new Error(`${label}: ${result.error}`)
+    await settle(id, label)
+    return controller.get(id)
+  }
+  /** 提问 → 跳过 → 第一轮，停在 talk */
+  const toTalk = async (id, label) => {
+    await bounded(controller.start(id), 4_000, `${label} questions`)
+    return step(id, { type: 'skip_questions' }, label)
+  }
+
   const assertCleanIdle = (label, meetingId) => {
     const runningMeetingTasks = store.list().filter((t) => (!meetingId || t.meetingId === meetingId) && t.status === 'running')
     check(runningMeetingTasks.length === 0, `${label}: 无 running 会议任务（实际 ${runningMeetingTasks.length}）`)
@@ -378,77 +337,54 @@ function makeRealHarness(name, opts = {}) {
   }
 
   return {
-    dir, store, service, runner, offices, meetingStore, controller, agents, cfg, log, liveRemoteSessions, assertCleanIdle
+    dir, store, service, runner, offices, meetingStore, controller, agents, cfg, log, liveRemoteSessions, assertCleanIdle,
+    create, status, seat, speeches, settle, step, toTalk
   }
 }
 
 try {
-  // ========== [1] 三人并行，一人 send 永不返回：cancel / adopt / delete / pause+timeout ==========
-  section('[1] 三人并行，其中一人 send 永不返回：停止 / 散会 / 删除 / 暂停后到时')
+  // ========== [1] 三人同时说，其中一人 send 永不返回：停止 / 删除 / 暂停后不等了 ==========
+  section('[1] 三人同时说，其中一人 send 永不返回：停止 / 删除 / 暂停后不等了')
   {
-    // 1a: cancel
     const h = makeRealHarness('s1-cancel', { neverReturnSend: ['gamma'] })
-    const m = h.controller.create({ issueId: 'iss_1a', topic: '永不返回-停止', participants: threeMembers })
+    const m = await h.create('iss_1a', '永不返回-停止')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '1a gamma entered send')
-    await waitFor(() => h.meetingStore.turns(m.id).filter((t) => t.phase === 'opening' && t.status === 'done').length === 2, '1a alpha/beta done')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'questions'), '1a gamma entered send')
+    await waitFor(() => h.speeches(m.id).filter((t) => t.status === 'done').length === 2, '1a alpha/beta done')
     const stopped = await bounded(h.controller.cancel(m.id), 2_500, '1a cancel')
     await bounded(runP, 2_500, '1a start settle')
-    check(stopped.ok && h.controller.get(m.id)?.status === 'cancelled', '1a: 一人 send 永不返回时 cancel 在有界时间内收口')
+    check(stopped.ok && h.status(m.id)?.status === 'cancelled', '1a: 一人 send 永不返回时 cancel 在有界时间内收口')
     check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, `1a: 会话数归零（live=${h.runner.sessionCount()}, remote=${h.liveRemoteSessions.size}）`)
     h.assertCleanIdle('1a', m.id)
     await h.runner.shutdown()
   }
   {
-    // 1b: adopt
-    const h = makeRealHarness('s1-adopt', { neverReturnSend: ['gamma'] })
-    const m = h.controller.create({ issueId: 'iss_1b', topic: '永不返回-散会', participants: threeMembers })
-    const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '1b gamma entered send')
-    await waitFor(() => h.meetingStore.turns(m.id).filter((t) => t.phase === 'opening' && t.status === 'done').length === 2, '1b alpha/beta done')
-    const adopted = await bounded(h.controller.adopt(m.id), 2_500, '1b adopt')
-    await bounded(runP, 2_500, '1b start settle')
-    check(adopted.ok && h.controller.get(m.id)?.status === 'concluded', '1b: 一人 send 永不返回时 adopt 在有界时间内散会结案')
-    check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, `1b: 会话数归零（live=${h.runner.sessionCount()}, remote=${h.liveRemoteSessions.size}）`)
-    h.assertCleanIdle('1b', m.id)
-    await h.runner.shutdown()
-  }
-  {
-    // 1c: delete
     const h = makeRealHarness('s1-delete', { neverReturnSend: ['gamma'] })
-    const m = h.controller.create({ issueId: 'iss_1c', topic: '永不返回-删除', participants: threeMembers })
+    const m = await h.create('iss_1c', '永不返回-删除')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '1c gamma entered send')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'questions'), '1c gamma entered send')
     const deleted = await bounded(h.controller.delete(m.id), 2_500, '1c delete')
     await bounded(runP, 2_500, '1c start settle')
-    check(deleted.ok && h.controller.get(m.id) === null, '1c: 一人 send 永不返回时 delete 在有界时间内彻底删除')
+    check(deleted.ok && h.status(m.id) === null, '1c: 一人 send 永不返回时 delete 在有界时间内彻底删除')
     check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, `1c: 会话数归零（live=${h.runner.sessionCount()}, remote=${h.liveRemoteSessions.size}）`)
     h.assertCleanIdle('1c', m.id)
     await h.runner.shutdown()
   }
   {
-    // 1d: pause 后到时（短 maxDurationMs）
-    const h = makeRealHarness('s1-pause-timeout', { neverReturnSend: ['gamma'] })
-    const m = h.controller.create({ issueId: 'iss_1d', topic: '永不返回-暂停后到时', participants: threeMembers, maxDurationMs: 500 })
+    const h = makeRealHarness('s1-pause-skip', { neverReturnSend: ['gamma'] })
+    const m = await h.create('iss_1d', '永不返回-暂停后不等了')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '1d gamma entered send')
-    await waitFor(() => h.meetingStore.turns(m.id).filter((t) => t.phase === 'opening' && t.status === 'done').length === 2, '1d alpha/beta done')
-    const paused = h.controller.pause(m.id)
-    check(paused.ok && h.controller.get(m.id)?.pauseRequested === true, '1d: pause 立即生效')
-    const res = await bounded(runP, 2_500, '1d duration timeout settle')
-    const after = h.controller.get(m.id)
-    const doneOpenings = h.meetingStore.turns(m.id).filter((t) => t.phase === 'opening' && t.status === 'done')
-    check(res.ok && after?.status === 'waiting_user' && after?.stopReason === 'budget', `1d: 暂停等在途发言仍受时长定时器约束，到期按 budget 进 waiting_user（实际 status=${after?.status}, stopReason=${after?.stopReason}）`)
-    check(doneOpenings.length === 2, `1d: 保留已完成发言（${doneOpenings.length}/2）`)
-    check(h.runner.sessionCount() === 0, `1d: 内存活跃会话数归零（实际 ${h.runner.sessionCount()}）`)
-    // 未返回者 gamma 的远端会话已关闭，alpha/beta 远端会话保留
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'questions'), '1d gamma entered send')
+    await waitFor(() => h.speeches(m.id).filter((t) => t.status === 'done').length === 2, '1d alpha/beta done')
+    check(h.controller.pause(m.id).ok && h.status(m.id)?.pauseRequested === true, '1d: pause 立即生效')
+    check((await h.controller.act(m.id, { type: 'skip_waiting', agentId: 'gamma' })).ok, '1d: 暂停等在途时可以不等了')
+    const res = await bounded(runP, 2_500, '1d settle')
+    check(res.ok && h.status(m.id)?.status === 'waiting_user' && h.status(m.id)?.room.waiting === 'paused', `1d: 停 paused（实际 ${h.status(m.id)?.room.waiting}）`)
     const gammaTask = h.offices.get('gamma', m.id)
-    check(gammaTask?.status === 'cancelled' && !h.liveRemoteSessions.has(gammaTask?.sessionId), '1d: 未返回的 gamma 走严格终止，远端会话关闭')
-    check(h.liveRemoteSessions.size === 2, `1d: 已返回的 alpha/beta 保留远端会话（实际 ${h.liveRemoteSessions.size}）`)
-    h.assertCleanIdle('1d-waiting', m.id)
-    // 最后停止清理保留的远端会话
+    check(gammaTask?.status === 'running' && h.liveRemoteSessions.has(gammaTask.sessionId), '1d: 不等了的成员仍在执行，会话未被终止')
+    check(h.liveRemoteSessions.size === 3 && h.runner.sessionCount() === 1, `1d: 已返回的 alpha/beta 释放本地连接保留远端会话（live=${h.runner.sessionCount()}, remote=${h.liveRemoteSessions.size}）`)
     const cleanup = await bounded(h.controller.cancel(m.id), 2_500, '1d cleanup cancel')
-    check(cleanup.ok && h.liveRemoteSessions.size === 0 && h.runner.sessionCount() === 0, '1d: 最终停止关闭之前保留的全部远端会话')
+    check(cleanup.ok && h.liveRemoteSessions.size === 0 && h.runner.sessionCount() === 0, '1d: 停止时迟到执行一并终止，保留的远端会话全部关闭')
     h.assertCleanIdle('1d-cancelled', m.id)
     await h.runner.shutdown()
   }
@@ -456,26 +392,24 @@ try {
   // ========== [2] 一人卡在首次建会话；一人卡在发送前准备阶段；各做一次停止 ==========
   section('[2] 卡在首次建会话 / 卡在发送前准备阶段：各做一次停止')
   {
-    // 2a: 卡在首次建会话（bootstrap start 挂起）
     const bootGate = defer()
     const h = makeRealHarness('s2-bootstrap-hang', { bootstrapGates: { gamma: bootGate } })
-    const m = h.controller.create({ issueId: 'iss_2a', topic: '首次建会话卡死', participants: threeMembers })
+    const m = await h.create('iss_2a', '首次建会话卡死')
     const runP = h.controller.start(m.id)
     await waitFor(() => h.log.starts.some((s) => s.agent === 'gamma' && !s.isResume), '2a gamma entered bootstrap')
     const stopped = await bounded(h.controller.cancel(m.id), 2_500, '2a cancel during bootstrap')
     bootGate.resolve()
     await bounded(runP, 2_500, '2a start settle')
-    check(stopped.ok && h.controller.get(m.id)?.status === 'cancelled', '2a: 卡在首次建会话时 cancel 在有界时间内成功收口')
+    check(stopped.ok && h.status(m.id)?.status === 'cancelled', '2a: 卡在首次建会话时 cancel 在有界时间内成功收口')
     check(h.runner.sessionCount() === 0, `2a: 活跃会话归零（实际 ${h.runner.sessionCount()}）`)
     h.assertCleanIdle('2a', m.id)
     await h.runner.shutdown()
   }
   {
-    // 2b: 卡在 followUpInternal 发送前准备阶段（prepareMcpEndpoint / refreshTaskWorkspaceContext 永不返回）
+    // followUpInternal -> prepareMcpEndpoint 永不返回
     const prepEntered = defer()
     const prepHang = defer()
     const h = makeRealHarness('s2-prep-hang', { delegationTransport: 'mcp' })
-    // 拦截 prepareMcpEndpoint 让 gamma 在发送前准备阶段卡住（真实调用链：followUpInternal -> prepareMcpEndpoint）
     const origPrepare = h.runner.prepareMcpEndpoint.bind(h.runner)
     h.runner.prepareMcpEndpoint = async (taskId, claim, backend, mode) => {
       const task = h.store.get(taskId)
@@ -485,7 +419,7 @@ try {
       }
       return origPrepare(taskId, claim, backend, mode)
     }
-    const m = h.controller.create({ issueId: 'iss_2b', topic: '发送前准备阶段卡死', participants: threeMembers })
+    const m = await h.create('iss_2b', '发送前准备阶段卡死')
     const runP = h.controller.start(m.id)
     await bounded(prepEntered.promise, 2_500, '2b gamma entered prep phase')
     const gammaSendsBefore = h.log.sends.filter((s) => s.agent === 'gamma').length
@@ -493,166 +427,99 @@ try {
     await bounded(runP, 2_500, '2b start settle')
     prepHang.resolve()
     await sleep(30)
-    const gammaSendsAfter = h.log.sends.filter((s) => s.agent === 'gamma').length
-    check(stopped.ok && h.controller.get(m.id)?.status === 'cancelled', '2b: 卡在发送前准备阶段时 cancel 在有界时间内收口')
-    check(gammaSendsAfter === gammaSendsBefore, '2b: 准备阶段被终止后不会继续调用后端 send')
+    check(stopped.ok && h.status(m.id)?.status === 'cancelled', '2b: 卡在发送前准备阶段时 cancel 在有界时间内收口')
+    check(h.log.sends.filter((s) => s.agent === 'gamma').length === gammaSendsBefore, '2b: 准备阶段被终止后不会继续调用后端 send')
     check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '2b: 会话与远端会话均归零')
     h.assertCleanIdle('2b', m.id)
     await h.runner.shutdown()
   }
 
-  // ========== [3] 发言途中插话：分别正常继续、停止、散会 ==========
-  section('[3] 发言途中插话：正常继续 / 停止 / 散会')
+  // ========== [3] 发言途中插话：正常继续 / 停止 ==========
+  section('[3] 发言途中插话：正常继续 / 停止')
   {
-    // 3a: 发言途中插话 → 正常继续至结案
     const gate = defer()
     const h = makeRealHarness('s3-interject-continue', { sendGates: { beta: gate } })
-    const m = h.controller.create({ issueId: 'iss_3a', topic: '插话后继续', participants: threeMembers })
+    const m = await h.create('iss_3a', '插话后继续')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'opening'), '3a beta in flight')
-    const inj = h.controller.interject(m.id, '补充约束：必须可灰度回滚')
-    check(inj.ok, '3a: 发言途中插话成功')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'questions'), '3a beta in flight')
+    check(h.controller.interject(m.id, '补充约束：必须可灰度回滚').ok, '3a: 发言途中插话成功')
     gate.resolve()
-    const res = await bounded(runP, 4_000, '3a run conclude')
-    const chairId = h.meetingStore.turns(m.id).find((t) => t.purpose === 'chair')?.id
-    const answered = res.meeting?.minutes.at(-1)?.chairResponses?.some((r) => r.turnId === chairId && r.verdict === 'adopted')
-    check(res.ok && res.meeting?.status === 'concluded' && answered, '3a: 发言途中插话后正常完成并回应插话')
-    check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '3a: 自然结案关闭全部会话')
+    await bounded(runP, 4_000, '3a questions')
+    const after = await h.step(m.id, { type: 'skip_questions' }, '3a first')
+    check(after.room.waiting === 'talk' && h.log.sends.filter((s) => s.phase === 'first').every((s) => s.content.includes('补充约束：必须可灰度回滚')), '3a: 下一段的每个人先回应这句插话')
+    await h.step(m.id, { type: 'end' }, '3a end')
+    await waitFor(() => h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0 && h.runner.isIdle(), '3a sessions closed')
+    check(h.status(m.id).status === 'concluded', '3a: 结束关闭全部会话')
     h.assertCleanIdle('3a', m.id)
     await h.runner.shutdown()
   }
   {
-    // 3b: 发言途中插话 → 停止
     const gate = defer()
     const h = makeRealHarness('s3-interject-cancel', { sendGates: { beta: gate } })
-    const m = h.controller.create({ issueId: 'iss_3b', topic: '插话后停止', participants: threeMembers })
+    const m = await h.create('iss_3b', '插话后停止')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'opening'), '3b beta in flight')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'questions'), '3b beta in flight')
     check(h.controller.interject(m.id, '先别继续，准备停会').ok, '3b: 插话成功')
     const stopped = await bounded(h.controller.cancel(m.id), 2_500, '3b cancel')
     gate.resolve()
     await bounded(runP, 2_500, '3b start settle')
-    check(stopped.ok && h.controller.get(m.id)?.status === 'cancelled', '3b: 插话后停止干净收口')
+    check(stopped.ok && h.status(m.id)?.status === 'cancelled', '3b: 插话后停止干净收口')
     check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '3b: 会话归零')
     h.assertCleanIdle('3b', m.id)
     await h.runner.shutdown()
   }
-  {
-    // 3c: 发言途中插话 → 散会
-    const gate = defer()
-    const h = makeRealHarness('s3-interject-adopt', { sendGates: { beta: gate } })
-    const m = h.controller.create({ issueId: 'iss_3c', topic: '插话后散会', participants: threeMembers })
-    const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'opening'), '3c beta in flight')
-    await waitFor(() => h.meetingStore.turns(m.id).some((t) => t.agentId === 'alpha' && t.status === 'done'), '3c alpha done')
-    check(h.controller.interject(m.id, '记录散会备注').ok, '3c: 插话成功')
-    const adopted = await bounded(h.controller.adopt(m.id), 2_500, '3c adopt')
-    gate.resolve()
-    await bounded(runP, 2_500, '3c start settle')
-    check(adopted.ok && h.controller.get(m.id)?.status === 'concluded', '3c: 插话后散会成功结案')
-    check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '3c: 散会关闭全部会话')
-    h.assertCleanIdle('3c', m.id)
-    await h.runner.shutdown()
-  }
 
-  // ========== [4] 等待后继续：复用会话+增量；会话失效后重建+全量 ==========
-  section('[4] 暂停/等待后继续：保留并复用会话（增量） + 会话失效后重建（全量）')
+  // ========== [4] 停下后继续：复用会话+增量；会话失效后重建+全量 ==========
+  section('[4] 停下后继续：保留并复用会话（增量） + 会话失效后重建（全量） + 重新打开')
   {
-    const h = makeRealHarness('s4-session-preserve-and-rebuild', {
-      respond: ({ agent, phase, content }) => {
-        if (phase === 'opening') return opening(`${agent} 看法`, agent === 'beta' ? ['需要确认缓存策略'] : [])
-        if (phase === 'triage') {
-          return triage({
-            headline: '存在缓存分歧',
-            consensus: [],
-            disputes: [{
-              question: '是否引入本地缓存',
-              covers: ['B1'],
-              positions: [{ agentId: 'alpha', stance: '引入' }, { agentId: 'beta', stance: '不引入' }],
-              recommendation: '先小范围灰度'
-            }]
-          })
-        }
-        if (phase === 'rebuttal') return rebuttal([{ id: 'D1', verdict: 'hold', reason: '仍有顾虑' }])
-        const chairIds = chairIdsInPrompt(content)
-        return verdict({
-          headline: `定稿(${chairIds.length})`,
-          consensus: ['保留现状'],
-          chairResponses: chairIds.map((turnId) => ({ turnId, verdict: 'adopted', reason: '已收悉' }))
-        })
-      }
-    })
-    const m = h.controller.create({ issueId: 'iss_4', topic: '会话保留与重建', participants: threeMembers })
-    const r1 = await bounded(h.controller.start(m.id), 4_000, '4a reach waiting_user')
-    check(r1.ok && r1.meeting?.status === 'waiting_user', '4a: 有分歧自然进入 waiting_user')
+    const h = makeRealHarness('s4-session-preserve-and-rebuild')
+    const m = await h.create('iss_4', '会话保留与重建')
+    const r1 = await h.toTalk(m.id, '4a')
+    check(r1.status === 'waiting_user' && r1.room.waiting === 'talk', '4a: 第一轮后自然停下')
     const alphaSessionBefore = h.offices.get('alpha', m.id)?.sessionId
-    check(!!alphaSessionBefore && h.liveRemoteSessions.has(alphaSessionBefore), '4a: waiting_user 保留远端平台会话（未销毁）')
-    check(h.log.detaches.length >= 3 && h.log.closes.length === 0, `4a: 自然 waiting_user 走 detach 而非 close（detach=${h.log.detaches.length}, close=${h.log.closes.length}）`)
-    check(h.runner.sessionCount() === 0, '4a: 本地连接已释放')
+    check(!!alphaSessionBefore && h.liveRemoteSessions.has(alphaSessionBefore), '4a: 停下时保留远端平台会话（未销毁）')
+    check(h.log.detaches.length >= 3 && h.log.closes.length === 0, `4a: 停下走 detach 而非 close（detach=${h.log.detaches.length}, close=${h.log.closes.length}）`)
+    await waitFor(() => h.runner.sessionCount() === 0, '4a local released')
     h.assertCleanIdle('4a-waiting-with-parked-sessions', m.id)
 
-    // 4b: 插话 → 继续 → 复用同一会话且只投递增量
-    check(h.controller.interject(m.id, '第一次补充：压测指标怎么定').ok, '4b: waiting_user 插话成功')
-    const sendsBeforeResume1 = h.log.sends.length
-    const r2 = await bounded(h.controller.resume(m.id), 4_000, '4b resume with preserved session')
-    const alphaSend1 = h.log.sends.slice(sendsBeforeResume1).find((s) => s.agent === 'alpha')
-    check(r2.ok && r2.meeting?.status === 'waiting_user', '4b: 插话后继续完成补定稿')
+    check(h.controller.interject(m.id, '第一次补充：压测指标怎么定').ok, '4b: 停下时插话成功')
+    const sendsBefore1 = h.log.sends.length
+    const r2 = await h.step(m.id, { type: 'continue', laps: 1 }, '4b')
+    const alphaSend1 = h.log.sends.slice(sendsBefore1).find((s) => s.agent === 'alpha')
+    check(r2.room.waiting === 'talk', '4b: 插话后继续聊完一圈')
     check(alphaSend1?.sessionId === alphaSessionBefore && alphaSend1?.isResume === true, `4b: 复用了同一远端会话（before=${alphaSessionBefore}, resumed=${alphaSend1?.sessionId}）`)
-    check(alphaSend1?.content?.includes('"deliveryMode":"incremental"'), '4b: 同会话继续只投递增量上下文')
-    h.assertCleanIdle('4b-waiting', m.id)
+    check(alphaSend1?.content?.includes('【上次之后的新发言】'), '4b: 同会话继续只投递增量上下文')
 
-    // 4c: 模拟远端会话被销毁 → 插话 → 继续 → 清除失效 sessionId、重建一次新会话并投递全量上下文
     h.liveRemoteSessions.delete(alphaSessionBefore)
     check(h.controller.interject(m.id, '第二次补充：远端重启后如何兜底').ok, '4c: 再次插话成功')
     const startsBeforeRebuild = h.log.starts.length
     const sendsBeforeRebuild = h.log.sends.length
-    const r3 = await bounded(h.controller.resume(m.id), 4_000, '4c resume after remote session destroyed')
+    const r3 = await h.step(m.id, { type: 'continue', laps: 1 }, '4c')
     const alphaStartsAfter = h.log.starts.slice(startsBeforeRebuild).filter((s) => s.agent === 'alpha')
     const alphaSendAfter = h.log.sends.slice(sendsBeforeRebuild).filter((s) => s.agent === 'alpha').at(-1)
     const alphaSessionAfter = h.offices.get('alpha', m.id)?.sessionId
-    check(r3.ok && r3.meeting?.status === 'waiting_user', '4c: 远端会话销毁后自动重建并成功完成定稿')
+    check(r3.room.waiting === 'talk' && h.seat(m.id, 'alpha').state === 'done', '4c: 远端会话销毁后自动重建并说完')
     check(!!alphaSessionAfter && alphaSessionAfter !== alphaSessionBefore, `4c: 重建了新会话（old=${alphaSessionBefore}, new=${alphaSessionAfter}）`)
     check(alphaStartsAfter.filter((s) => !s.isResume).length === 1, `4c: 只重建引导一次（bootstrap 次数=${alphaStartsAfter.filter((s) => !s.isResume).length}）`)
-    check(!!alphaSendAfter && !alphaSendAfter.content.includes('"deliveryMode":"incremental"'), '4c: 重建会话后投递全量上下文而非增量')
-    h.assertCleanIdle('4c-waiting', m.id)
+    check(!!alphaSendAfter && alphaSendAfter.content.includes('【此前的发言】') && !alphaSendAfter.content.includes('【上次之后的新发言】'), '4c: 重建会话后投递全量上下文而非增量')
 
-    // 4d: 最后停止，所有之前保留的远端会话必须全部关闭
-    const finalStop = await bounded(h.controller.cancel(m.id), 2_500, '4d final cancel closes parked sessions')
-    check(finalStop.ok && h.liveRemoteSessions.size === 0 && h.runner.sessionCount() === 0, `4d: 停止后所有保留的远端会话全部关闭无泄漏（remote=${h.liveRemoteSessions.size}）`)
-    h.assertCleanIdle('4d-stopped', m.id)
-    await h.runner.shutdown()
-  }
-  {
-    // 4e: waiting_user 保留远端会话后经最终 rule 结案，同样必须回收全部保留会话
-    const h = makeRealHarness('s4e-rule-closes-parked', {
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening') return opening(`${agent} 看法`, agent === 'beta' ? ['需要确认接口'] : [])
-        if (phase === 'triage') {
-          return triage({
-            headline: '接口分歧',
-            consensus: [],
-            disputes: [{ question: '接口风格', covers: ['B1'], positions: [{ agentId: 'alpha', stance: 'REST' }, { agentId: 'beta', stance: 'RPC' }], recommendation: 'REST' }]
-          })
-        }
-        if (phase === 'rebuttal') return rebuttal([{ id: 'D1', verdict: 'hold', reason: '坚持' }])
-        return verdict({ headline: '待裁定', consensus: [] })
-      }
-    })
-    const m = h.controller.create({ issueId: 'iss_4e', topic: '裁定结案回收保留会话', participants: threeMembers })
-    await bounded(h.controller.start(m.id), 4_000, '4e waiting_user')
-    check(h.liveRemoteSessions.size === 3, `4e: waiting_user 保留全部 3 个远端会话（实际 ${h.liveRemoteSessions.size}）`)
-    const ruled = h.controller.rule(m.id, 'D1', { choice: 'recommendation' })
-    check(ruled.ok && ruled.meeting?.status === 'concluded', '4e: 裁定最后一条分歧后自动结案')
-    await waitFor(() => h.liveRemoteSessions.size === 0, '4e parked sessions closed after rule')
-    check(h.liveRemoteSessions.size === 0 && h.runner.sessionCount() === 0, '4e: rule 结案回收了 waiting_user 保留的全部远端会话')
-    h.assertCleanIdle('4e-ruled', m.id)
+    await h.step(m.id, { type: 'end' }, '4d end')
+    await waitFor(() => h.liveRemoteSessions.size === 0 && h.runner.isIdle(), '4d parked sessions closed')
+    check(h.runner.sessionCount() === 0, '4d: 结束回收全部保留的远端会话')
+    h.assertCleanIdle('4d-concluded', m.id)
+    const sendsBeforeReopen = h.log.sends.length
+    await h.step(m.id, { type: 'reopen' }, '4e reopen')
+    const r5 = await h.step(m.id, { type: 'continue', laps: 1 }, '4e continue')
+    check(r5.room.waiting === 'talk' && h.log.sends.length === sendsBeforeReopen + 3 && ['alpha', 'beta', 'gamma'].every((id) => h.seat(m.id, id).state === 'done'), '4e: 结束后重新打开，经真实执行层继续聊完一圈')
+    const stopped = await bounded(h.controller.cancel(m.id), 2_500, '4e cancel')
+    check(stopped.ok && h.liveRemoteSessions.size === 0 && h.runner.sessionCount() === 0, '4e: 停止后无泄漏')
+    h.assertCleanIdle('4e-stopped', m.id)
     await h.runner.shutdown()
   }
 
-  // ========== [5] 两次写入分别抛 EIO：成员仍被终止，会议可重试收口 ==========
+  // ========== [5] 落盘抛 EIO：成员仍被终止，会议可重试收口 ==========
   section('[5] 落盘抛 EIO：成员仍被真实终止，绝不报成功，可重试收口')
   {
-    // 5a: 停止时初始 save(stopState) 与收口落盘两次分别抛 EIO
     let eioRemaining = 0
     class FlakyMeetingStore extends MeetingStore {
       update(id, patch) {
@@ -665,14 +532,10 @@ try {
         return super.update(id, patch)
       }
     }
-    const h = makeRealHarness('s5a-eio-auth', {
-      neverReturnSend: ['gamma'],
-      meetingStoreFactory: (dir) => new FlakyMeetingStore(dir)
-    })
-    const m = h.controller.create({ issueId: 'iss_5a', topic: '权威写入EIO', participants: threeMembers })
+    const h = makeRealHarness('s5a-eio-auth', { neverReturnSend: ['gamma'], meetingStoreFactory: (dir) => new FlakyMeetingStore(dir) })
+    const m = await h.create('iss_5a', '权威写入EIO')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '5a gamma in flight')
-    // 连续两次权威写入（停止前写 + 终止后重试写）都抛 EIO
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'questions'), '5a gamma in flight')
     eioRemaining = 2
     const firstCancel = await bounded(h.controller.cancel(m.id), 2_500, '5a first cancel under EIO')
     await bounded(runP, 2_500, '5a run settle')
@@ -681,14 +544,12 @@ try {
     check(h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '5a: 成员会话已被真实终止并关闭')
     const sampleMember = h.offices.get('gamma', m.id)
     check(!!sampleMember && h.controller.canRunTask(sampleMember) === false, '5a: 落盘失败后内存准入闸保持关闭，阻止新执行')
-    // 磁盘恢复后再次点击停止，成功收口
     const retryCancel = await bounded(h.controller.cancel(m.id), 2_500, '5a retry cancel')
-    check(retryCancel.ok === true && h.controller.get(m.id)?.status === 'cancelled' && !h.controller.get(m.id)?.stopState, '5a: 再次点击停止成功收口落盘')
+    check(retryCancel.ok === true && h.status(m.id)?.status === 'cancelled' && !h.status(m.id)?.stopState, '5a: 再次点击停止成功收口落盘')
     h.assertCleanIdle('5a', m.id)
     await h.runner.shutdown()
   }
   {
-    // 5b: pendingExits 写入抛 EIO 不挡住真实终止
     let failPendingExits = false
     class PendingExitsFlakyStore extends MeetingStore {
       update(id, patch) {
@@ -701,42 +562,71 @@ try {
         return super.update(id, patch)
       }
     }
-    const h = makeRealHarness('s5b-eio-pending', {
-      neverReturnSend: ['gamma'],
-      meetingStoreFactory: (dir) => new PendingExitsFlakyStore(dir)
-    })
-    const m = h.controller.create({ issueId: 'iss_5b', topic: 'pendingExits写入EIO', participants: threeMembers })
+    const h = makeRealHarness('s5b-eio-pending', { neverReturnSend: ['gamma'], meetingStoreFactory: (dir) => new PendingExitsFlakyStore(dir) })
+    const m = await h.create('iss_5b', 'pendingExits写入EIO')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'opening'), '5b gamma in flight')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'gamma' && s.phase === 'questions'), '5b gamma in flight')
     failPendingExits = true
     const stopped = await bounded(h.controller.cancel(m.id), 2_500, '5b cancel with pendingExits EIO')
     await bounded(runP, 2_500, '5b run settle')
-    check(stopped.ok === true && h.controller.get(m.id)?.status === 'cancelled', '5b: pendingExits 展示字段写 EIO 只记日志，不挡住停止收口')
+    check(stopped.ok === true && h.status(m.id)?.status === 'cancelled', '5b: pendingExits 展示字段写 EIO 只记日志，不挡住停止收口')
     check(h.log.terminateCalls.length >= 3 && h.runner.sessionCount() === 0 && h.liveRemoteSessions.size === 0, '5b: 全部成员仍被真实终止')
     h.assertCleanIdle('5b', m.id)
     await h.runner.shutdown()
   }
 
   // ========== [6] 停止后晚到的发言不产生 turn、评论或状态变化 ==========
-  section('[6] 停止后晚到的发言结果被彻底丢弃（无 done turn、无评论、无状态变化、无未处理 rejection）')
+  section('[6] 停止后晚到的发言结果被彻底丢弃')
   {
     const lateGate = defer()
     const h = makeRealHarness('s6-late-speech', { sendGates: { beta: lateGate, gamma: lateGate } })
-    const m = h.controller.create({ issueId: 'iss_6', topic: '晚到结果丢弃', participants: threeMembers })
+    const m = await h.create('iss_6', '晚到结果丢弃')
     const runP = h.controller.start(m.id)
-    await waitFor(() => h.log.sends.filter((s) => s.phase === 'opening').length === 3, '6 all 3 entered opening')
+    await waitFor(() => h.log.sends.filter((s) => s.phase === 'questions').length === 3, '6 all 3 entered')
     const stopped = await bounded(h.controller.cancel(m.id), 2_500, '6 cancel')
     await bounded(runP, 2_500, '6 run settle')
-    const turnsAtStop = h.meetingStore.turns(m.id).map((t) => ({ id: t.id, status: t.status, agentId: t.agentId }))
+    await sleep(30)
+    const snapshot = () => JSON.stringify(h.meetingStore.turns(m.id).map((t) => ({ id: t.id, status: t.status, agentId: t.agentId })))
+    const turnsAtStop = snapshot()
     const commentsAtStop = h.log.comments.length
-    // 停止完成后才放行晚到的后端回复
     lateGate.resolve()
     await sleep(60)
-    const turnsAfterLate = h.meetingStore.turns(m.id).map((t) => ({ id: t.id, status: t.status, agentId: t.agentId }))
-    check(stopped.ok && h.controller.get(m.id)?.status === 'cancelled', '6: 停止成功且状态保持 cancelled')
-    check(JSON.stringify(turnsAfterLate) === JSON.stringify(turnsAtStop), '6: 晚到发言不新增也不改写任何 turn 状态')
+    check(stopped.ok && h.status(m.id)?.status === 'cancelled', '6: 停止成功且状态保持 cancelled')
+    check(snapshot() === turnsAtStop, '6: 晚到发言不新增也不改写任何 turn 状态')
     check(h.log.comments.length === commentsAtStop, '6: 晚到发言不产生 Issue 评论镜像')
     h.assertCleanIdle('6', m.id)
+    await h.runner.shutdown()
+  }
+
+  // ========== [9] 不等了：执行不杀，迟到发言经真实执行层送达 ==========
+  section('[9] 不等了：停下时迟到成员继续执行，返回后发布并释放会话')
+  {
+    let lateGate = null
+    const h = makeRealHarness('s9-skip-late', {
+      respond: async ({ agent, phase }) => {
+        if (agent === 'beta' && phase === 'lap' && lateGate) await lateGate.promise
+        return undefined
+      }
+    })
+    const m = await h.create('iss_9', '迟到送达')
+    await h.toTalk(m.id, '9')
+    lateGate = defer()
+    check((await h.controller.act(m.id, { type: 'continue', laps: 1 })).ok, '9: 开一圈')
+    await waitFor(() => h.log.sends.some((s) => s.agent === 'beta' && s.phase === 'lap'), '9 beta in flight')
+    await h.step(m.id, { type: 'skip_waiting', agentId: 'beta' }, '9 skip')
+    const task = h.offices.get('beta', m.id)
+    check(h.status(m.id).room.waiting === 'talk' && task.status === 'running' && h.runner.sessionCount() === 1, '9: 其余人说完停下，迟到成员仍在跑')
+    const gate = lateGate
+    lateGate = null
+    gate.resolve()
+    await waitFor(() => h.speeches(m.id).filter((t) => t.agentId === 'beta' && t.phase === 'lap' && t.status === 'done').length === 1, '9 late published')
+    const late = h.speeches(m.id).find((t) => t.agentId === 'beta' && t.phase === 'lap')
+    check(late.room.late === true && late.room.section.n === 3, '9: 迟到发言发布在下一圈')
+    await waitFor(() => h.runner.sessionCount() === 0, '9 late session released')
+    check(h.liveRemoteSessions.has(h.offices.get('beta', m.id).sessionId), '9: 返回后只释放本地连接、保留远端会话')
+    const stopped = await bounded(h.controller.cancel(m.id), 2_500, '9 cancel')
+    check(stopped.ok && h.liveRemoteSessions.size === 0, '9: 停止回收全部会话')
+    h.assertCleanIdle('9', m.id)
     await h.runner.shutdown()
   }
 
@@ -813,325 +703,170 @@ try {
     check(isSessionInvalidError('') === false, '7a: 空串判假')
   }
 
-  section('[7b] 不支持 detach 的后端：waiting_user 后插话恢复——临时错误保会话增量重试，真失效只重建一次')
+  section('[7b] 不支持 detach 的后端：继续时临时错误保会话增量重试，真失效只重建一次')
   {
     const resumeQueue = []
-    const h = makeRealHarness('s7-resume-transient', {
-      supportsDetach: false,
-      remoteSurvivesClose: true,
-      resumeFailures: resumeQueue,
-      respond: ({ agent, phase, content }) => {
-        if (phase === 'opening') return opening(`${agent} 看法`, agent === 'beta' ? ['需要确认回滚方案'] : [])
-        if (phase === 'triage') {
-          return triage({
-            headline: '存在回滚分歧',
-            consensus: [],
-            disputes: [{
-              question: '回滚方案是否保留',
-              covers: ['B1'],
-              positions: [{ agentId: 'alpha', stance: '灰度保留' }, { agentId: 'beta', stance: '直接废弃' }],
-              recommendation: '小范围灰度保留'
-            }]
-          })
-        }
-        if (phase === 'rebuttal') return rebuttal([{ id: 'D1', verdict: 'hold', reason: '仍有顾虑' }])
-        const chairIds = chairIdsInPrompt(content)
-        return verdict({
-          headline: '待裁定',
-          consensus: ['灰度保留'],
-          chairResponses: chairIds.map((turnId) => ({ turnId, verdict: 'adopted', reason: '已收悉' }))
-        })
-      }
-    })
-    const m = h.controller.create({ issueId: 'iss_7b', topic: '临时错误不销毁会话', participants: threeMembers })
-    const r1 = await bounded(h.controller.start(m.id), 4_000, '7b reach waiting_user')
-    check(r1.ok && r1.meeting?.status === 'waiting_user', '7b-0: 有分歧自然进入 waiting_user')
+    const h = makeRealHarness('s7-resume-transient', { supportsDetach: false, remoteSurvivesClose: true, resumeFailures: resumeQueue })
+    const m = await h.create('iss_7b', '临时错误不销毁会话')
+    await h.toTalk(m.id, '7b')
     const alphaSession0 = h.offices.get('alpha', m.id)?.sessionId
-    check(!!alphaSession0 && h.runner.sessionCount() === 0, `7b-0: waiting_user 后本地连接已释放且保留 sessionId（${alphaSession0}）`)
+    await waitFor(() => h.runner.sessionCount() === 0, '7b local released')
+    check(!!alphaSession0, `7b-0: 停下后本地连接已释放且保留 sessionId（${alphaSession0}）`)
 
-    // 临时错误：恢复会话 backend.start 抛出 → 绝不销毁会话，重试仍走同一 sessionId + 增量上下文
-    const transientInjections = [
+    const run = async (label, make) => {
+      check(h.controller.interject(m.id, `插话（${label}）：补充一条约束`).ok, `7b [${label}]: 插话成功`)
+      resumeQueue.length = 0
+      resumeQueue.push(make)
+      const startsMark = h.log.starts.length
+      const sendsMark = h.log.sends.length
+      const sessionBefore = h.offices.get('alpha', m.id)?.sessionId
+      const res = await h.step(m.id, { type: 'continue', laps: 1 }, `7b ${label}`)
+      return {
+        res, sessionBefore, sessionAfter: h.offices.get('alpha', m.id)?.sessionId,
+        starts: h.log.starts.slice(startsMark).filter((s) => s.agent === 'alpha'),
+        send: h.log.sends.slice(sendsMark).filter((s) => s.agent === 'alpha' && s.phase === 'lap').at(-1)
+      }
+    }
+    for (const [label, make] of [
       ['503 无可用账号', () => '503 {"error":{"message":"No available accounts"}}'],
       ['429 限流', () => 'HTTP 429 Too Many Requests'],
       ['模型不存在404', () => 'model not found 404'],
       ['回合超时', () => '回合超时（request timeout）']
-    ]
-    for (const [label, make] of transientInjections) {
-      check(h.controller.interject(m.id, `插话（${label}）：补充一条约束`).ok, `7b 临时[${label}]: waiting_user 插话成功`)
-      resumeQueue.length = 0
-      resumeQueue.push(make)
-      const startsMark = h.log.starts.length
-      const sendsMark = h.log.sends.length
-      const sessionBefore = h.offices.get('alpha', m.id)?.sessionId
-      const res = await bounded(h.controller.resume(m.id), 6_000, `7b 临时[${label}] resume`)
-      const alphaStarts = h.log.starts.slice(startsMark).filter((s) => s.agent === 'alpha')
-      const alphaSends = h.log.sends.slice(sendsMark).filter((s) => s.agent === 'alpha')
-      check(res.ok && res.meeting?.status === 'waiting_user', `7b 临时[${label}]: 注入后自动重试并成功完成定稿`)
-      check(h.offices.get('alpha', m.id)?.sessionId === sessionBefore, `7b 临时[${label}]: 原 sessionId 未变（before=${sessionBefore}, after=${h.offices.get('alpha', m.id)?.sessionId}）`)
-      check(alphaStarts.filter((s) => !s.isResume).length === 0, `7b 临时[${label}]: 未触发重新 bootstrap 引导（非 resume start=${alphaStarts.filter((s) => !s.isResume).length}）`)
-      check(alphaStarts.filter((s) => s.injected).length === 1, `7b 临时[${label}]: 注入错误恰好落在恢复会话（resume start）上（injected=${alphaStarts.filter((s) => s.injected).length}）`)
-      // 恢复路径下失败首发在 backend.start 即抛出、不产生 send 日志，成功重试即唯一（也是最后一条）verdict send
-      const retrySend = alphaSends.filter((s) => s.phase === 'verdict').at(-1)
-      check(!!retrySend && retrySend.content.includes('"deliveryMode":"incremental"'), `7b 临时[${label}]: 重试仍为增量上下文（verdict send 数=${alphaSends.filter((s) => s.phase === 'verdict').length}）`)
+    ]) {
+      const out = await run(label, make)
+      check(out.res.room.waiting === 'talk' && h.seat(m.id, 'alpha').state === 'done', `7b 临时[${label}]: 自动重试一次并说完`)
+      check(out.sessionAfter === out.sessionBefore, `7b 临时[${label}]: 原 sessionId 未变`)
+      check(out.starts.filter((s) => !s.isResume).length === 0 && out.starts.filter((s) => s.injected).length === 1, `7b 临时[${label}]: 未重新引导，错误恰好落在恢复会话上`)
+      check(!!out.send && out.send.content.includes('【上次之后的新发言】'), `7b 临时[${label}]: 重试仍为增量上下文`)
     }
-
-    // 真会话不存在：清失效 sessionId、重新引导一次、投递全量上下文
-    const invalidInjections = [
+    for (const [label, make] of [
       ['opencode 404', (ctx) => `OpenCode POST /session/${ctx.resumeSessionId}/prompt_async failed: HTTP 404`],
       ['agy', (ctx) => `conversation "${ctx.resumeSessionId}" not found`],
       ['codex rollout', (ctx) => `Error: thread/resume: thread/resume failed: no rollout found for thread id ${ctx.resumeSessionId} (code -32600)`],
       ['zcode 谱系', () => 'project.session-lineage-invalid']
-    ]
-    for (const [label, make] of invalidInjections) {
-      check(h.controller.interject(m.id, `插话（真失效 ${label}）：再补充一条约束`).ok, `7b 真失效[${label}]: waiting_user 插话成功`)
-      resumeQueue.length = 0
-      resumeQueue.push(make)
-      const startsMark = h.log.starts.length
-      const sendsMark = h.log.sends.length
-      const sessionBefore = h.offices.get('alpha', m.id)?.sessionId
-      const res = await bounded(h.controller.resume(m.id), 6_000, `7b 真失效[${label}] resume`)
-      const alphaStarts = h.log.starts.slice(startsMark).filter((s) => s.agent === 'alpha')
-      const alphaSends = h.log.sends.slice(sendsMark).filter((s) => s.agent === 'alpha')
-      const sessionAfter = h.offices.get('alpha', m.id)?.sessionId
-      check(res.ok && res.meeting?.status === 'waiting_user', `7b 真失效[${label}]: 重建后成功完成定稿`)
-      check(!!sessionAfter && sessionAfter !== sessionBefore, `7b 真失效[${label}]: 已重建新 sessionId（before=${sessionBefore}, after=${sessionAfter}）`)
-      check(alphaStarts.filter((s) => !s.isResume).length === 1, `7b 真失效[${label}]: 只重建引导一次（bootstrap=${alphaStarts.filter((s) => !s.isResume).length}）`)
-      const lastSend = alphaSends.filter((s) => s.phase === 'verdict').at(-1)
-      check(!!lastSend && !lastSend.content.includes('"deliveryMode":"incremental"'), `7b 真失效[${label}]: 重建会话后投递全量上下文而非增量`)
+    ]) {
+      const out = await run(label, make)
+      check(out.res.room.waiting === 'talk' && h.seat(m.id, 'alpha').state === 'done', `7b 真失效[${label}]: 重建后说完`)
+      check(!!out.sessionAfter && out.sessionAfter !== out.sessionBefore, `7b 真失效[${label}]: 已重建新 sessionId`)
+      check(out.starts.filter((s) => !s.isResume).length === 1, `7b 真失效[${label}]: 只重建引导一次`)
+      check(!!out.send && out.send.content.includes('【此前的发言】') && !out.send.content.includes('【上次之后的新发言】'), `7b 真失效[${label}]: 投递全量上下文`)
     }
-
-    // 收尾：全部保留的本地执行已退出，runner 空闲
     const finalStop = await bounded(h.controller.cancel(m.id), 2_500, '7b final cancel')
-    check(finalStop.ok && h.controller.get(m.id)?.status === 'cancelled' && h.runner.sessionCount() === 0, '7b 收尾: 停止收口且 runner 空闲')
+    check(finalStop.ok && h.status(m.id)?.status === 'cancelled' && h.runner.sessionCount() === 0, '7b 收尾: 停止收口且 runner 空闲')
     h.assertCleanIdle('7b', m.id)
     await h.runner.shutdown()
   }
 
-  // ========== [8] 真实试开问题 #4：自然等待时全部发言已返回，detach 首次超时不立刻判停止受阻，后台有界复查 ==========
-  section('[8] 自然进入等待时全部发言已返回：detach 首次超时后台有界复查、始终不退出终判受阻、复查期继续/散会/停止')
+  // ========== [8] 停下时全部发言已返回，detach 首次超时不立刻判停止受阻，后台有界复查 ==========
+  section('[8] 停下时 detach 超时：后台有界复查、始终不退出终判受阻、复查期继续/结束/停止')
   {
-    // 8a: 首次 detach 超时（process kill timed out），稍后进程已退出 → 不显示受阻，期间可正常查看和插话
     let gammaExited = false
     let gammaDetachOk = false
-    let pauseSent8a = false
-    let h8a
-    h8a = makeRealHarness('s8a-detach-recover', {
-      terminationTimeoutMs: 120,
-      releaseRecheckTimeoutMs: 800,
-      releaseRecheckIntervalMs: 30,
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8a) {
-          pauseSent8a = true
-          h8a.controller.pause(m8a.id)
-        }
-        return phase === 'opening' ? opening(`${agent} 独立意见`) : triage({ headline: '一致通过' })
-      },
+    const h = makeRealHarness('s8a-detach-recover', {
+      terminationTimeoutMs: 120, releaseRecheckTimeoutMs: 800, releaseRecheckIntervalMs: 30,
       detachBehavior: async ({ agent }) => {
         if (agent !== 'gamma') return
         if (!gammaExited) throw new Error('process kill timed out')
         gammaDetachOk = true
       }
     })
-    const m8a = h8a.controller.create({ issueId: 'iss_8a', topic: '暂停后detach首次超时随后退出', participants: threeMembers })
-    const r8a = await bounded(h8a.controller.start(m8a.id), 3_000, '8a start pause')
-    const during8a = h8a.controller.get(m8a.id)
-    check(r8a.ok && during8a?.status === 'waiting_user' && during8a?.stopReason === 'user_pause',
-      `8a: 全部发言返回后暂停自然进入 waiting_user（ok=${r8a.ok}, status=${during8a?.status}）`)
-    check(during8a?.stopState === undefined && during8a?.pendingExits === undefined,
-      `8a: 首次 detach 超时不立刻判停止受阻（stopState=${during8a?.stopState}, pendingExits=${JSON.stringify(during8a?.pendingExits)}）`)
-    check(h8a.controller.interject(m8a.id, '复查期间的插话').ok === true, '8a: 复查期间会议可正常插话')
-    // 稍后模拟进程已退出
+    const m = await h.create('iss_8a', 'detach首次超时随后退出')
+    const r = await bounded(h.controller.start(m.id), 3_000, '8a start')
+    check(r.ok && h.status(m.id)?.room.waiting === 'answers', '8a: 全部发言返回后停下')
+    check(h.status(m.id)?.stopState === undefined && h.status(m.id)?.pendingExits === undefined, '8a: 首次 detach 超时不立刻判停止受阻')
+    check(h.controller.interject(m.id, '复查期间的插话').ok === true, '8a: 复查期间会议可正常插话')
     await sleep(60)
     gammaExited = true
     await waitFor(() => gammaDetachOk, '8a background recheck confirmed gamma detach', 2_000)
     await sleep(120)
-    const after8a = h8a.controller.get(m8a.id)
-    check(after8a?.status === 'waiting_user' && after8a?.stopState === undefined && after8a?.pendingExits === undefined,
-      `8a: 后台复查确认退出后清理干净、始终不显示受阻（stopState=${after8a?.stopState}）`)
-    h8a.assertCleanIdle('8a-waiting', m8a.id)
-    const clean8a = await bounded(h8a.controller.cancel(m8a.id), 2_500, '8a cleanup cancel')
-    check(clean8a.ok && h8a.liveRemoteSessions.size === 0, '8a: 最终停止回收全部远端会话')
-    await h8a.runner.shutdown()
+    check(h.status(m.id)?.stopState === undefined && h.status(m.id)?.pendingExits === undefined, '8a: 后台复查确认退出后清理干净')
+    const clean = await bounded(h.controller.cancel(m.id), 2_500, '8a cleanup cancel')
+    check(clean.ok && h.liveRemoteSessions.size === 0, '8a: 最终停止回收全部远端会话')
+    await h.runner.shutdown()
 
-    // 8a2: 首次 detach 挂起超过 detachTaskSession 上限，随后该挂起 promise 正常完成 → 复查接续等待在途 release 并清理干净
-    const slowDetachGate = defer()
-    let pauseSent8a2 = false
-    let h8a2
-    h8a2 = makeRealHarness('s8a2-detach-slow-hang', {
-      terminationTimeoutMs: 60,
-      releaseRecheckTimeoutMs: 800,
-      releaseRecheckIntervalMs: 30,
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8a2) {
-          pauseSent8a2 = true
-          h8a2.controller.pause(m8a2.id)
-        }
-        return opening(`${agent} 独立意见`)
-      },
-      detachBehavior: async ({ agent }) => {
-        if (agent !== 'gamma') return
-        await slowDetachGate.promise
-      }
+    const slowDetach = defer()
+    const h2 = makeRealHarness('s8a2-detach-slow-hang', {
+      terminationTimeoutMs: 60, releaseRecheckTimeoutMs: 800, releaseRecheckIntervalMs: 30,
+      detachBehavior: async ({ agent }) => { if (agent === 'gamma') await slowDetach.promise }
     })
-    const m8a2 = h8a2.controller.create({ issueId: 'iss_8a2', topic: 'detach慢退后台复查接续', participants: threeMembers })
-    const r8a2 = await bounded(h8a2.controller.start(m8a2.id), 3_000, '8a2 start pause')
-    check(r8a2.ok && h8a2.controller.get(m8a2.id)?.status === 'waiting_user' && h8a2.controller.get(m8a2.id)?.stopState === undefined,
-      '8a2: detach 首次挂起超时不立刻判受阻')
+    const m2 = await h2.create('iss_8a2', 'detach慢退后台复查接续')
+    const r2 = await bounded(h2.controller.start(m2.id), 3_000, '8a2 start')
+    check(r2.ok && h2.status(m2.id)?.stopState === undefined, '8a2: detach 首次挂起超时不立刻判受阻')
     await sleep(50)
-    slowDetachGate.resolve()
+    slowDetach.resolve()
     await sleep(140)
-    check(h8a2.controller.get(m8a2.id)?.stopState === undefined && h8a2.log.detaches.filter((d) => d.agent === 'gamma').length === 1,
-      '8a2: 后台复查复用在途释放 promise 确认退出且不重复调用 detach')
-    const clean8a2 = await bounded(h8a2.controller.cancel(m8a2.id), 2_500, '8a2 cleanup cancel')
-    check(clean8a2.ok && h8a2.liveRemoteSessions.size === 0, '8a2: 清理远端会话完成')
-    await h8a2.runner.shutdown()
+    check(h2.status(m2.id)?.stopState === undefined && h2.log.detaches.filter((d) => d.agent === 'gamma').length === 1, '8a2: 后台复查复用在途释放且不重复调用 detach')
+    const clean2 = await bounded(h2.controller.cancel(m2.id), 2_500, '8a2 cleanup cancel')
+    check(clean2.ok && h2.liveRemoteSessions.size === 0, '8a2: 清理远端会话完成')
+    await h2.runner.shutdown()
 
-    // 8b: 假后端 detach 始终不退出（包含持续报 timeout 与挂起两种情况）→ 复查有界超时后最终显示 stopState='failed'
-    let allowExit8b = false
-    let pauseSent8b = false
-    let h8b
-    h8b = makeRealHarness('s8b-detach-always-stuck', {
-      terminationTimeoutMs: 80,
-      releaseRecheckTimeoutMs: 300,
-      releaseRecheckIntervalMs: 30,
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8b) {
-          pauseSent8b = true
-          h8b.controller.pause(m8b.id)
-        }
-        return phase === 'opening' ? opening(`${agent} 独立意见`) : triage({ headline: '一致通过' })
-      },
-      detachBehavior: async ({ agent }) => {
-        if (agent !== 'gamma') return
-        if (!allowExit8b) throw new Error('process kill timed out')
-      }
+    let allowExit = false
+    const h3 = makeRealHarness('s8b-detach-always-stuck', {
+      terminationTimeoutMs: 80, releaseRecheckTimeoutMs: 300, releaseRecheckIntervalMs: 30,
+      detachBehavior: async ({ agent }) => { if (agent === 'gamma' && !allowExit) throw new Error('process kill timed out') }
     })
-    const m8b = h8b.controller.create({ issueId: 'iss_8b', topic: 'detach始终不退出', participants: threeMembers })
-    const r8b = await bounded(h8b.controller.start(m8b.id), 3_000, '8b start pause')
-    check(r8b.ok && h8b.controller.get(m8b.id)?.stopState === undefined, '8b: 进入等待时先不立刻显示受阻')
-    check(h8b.controller.interject(m8b.id, '复查超时前的插话').ok === true, '8b: 复查期间仍可正常插话')
-    await waitFor(() => h8b.controller.get(m8b.id)?.stopState === 'failed', '8b eventually marks stopState=failed', 2_500)
-    const failed8b = h8b.controller.get(m8b.id)
-    check(failed8b?.status === 'waiting_user' && failed8b?.stopState === 'failed' && failed8b?.pendingExits?.includes('gamma'),
-      `8b: 始终不退出在有界复查结束后最终标 stopState=failed 与 pendingExits（${JSON.stringify(failed8b?.pendingExits)}）`)
-    allowExit8b = true
-    const clean8b = await bounded(h8b.controller.cancel(m8b.id), 2_500, '8b cleanup cancel')
-    check(clean8b.ok && h8b.liveRemoteSessions.size === 0, '8b: 允许退出后停止清理干净')
-    await h8b.runner.shutdown()
+    const m3 = await h3.create('iss_8b', 'detach始终不退出')
+    await bounded(h3.controller.start(m3.id), 3_000, '8b start')
+    check(h3.status(m3.id)?.stopState === undefined, '8b: 停下时先不立刻显示受阻')
+    await waitFor(() => h3.status(m3.id)?.stopState === 'failed', '8b eventually marks stopState=failed', 2_500)
+    check(h3.status(m3.id)?.status === 'waiting_user' && h3.status(m3.id)?.pendingExits?.includes('gamma'), '8b: 复查结束后标 stopState=failed 与 pendingExits')
+    allowExit = true
+    const clean3 = await bounded(h3.controller.cancel(m3.id), 2_500, '8b cleanup cancel')
+    check(clean3.ok && h3.liveRemoteSessions.size === 0, '8b: 允许退出后停止清理干净')
+    await h3.runner.shutdown()
 
-    // 8c: 复查期间点「继续」→ 代次作废旧复查，绝不与继续互相覆盖
-    let gammaStuck8c = true
-    let pauseSent8c = false
-    const triageGate8c = defer()
-    let h8c
-    h8c = makeRealHarness('s8c-recheck-resume', {
-      terminationTimeoutMs: 80,
-      releaseRecheckTimeoutMs: 260,
-      releaseRecheckIntervalMs: 30,
-      respond: async ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8c) {
-          pauseSent8c = true
-          h8c.controller.pause(m8c.id)
-        }
-        if (phase === 'triage') {
-          await triageGate8c.promise
-          return triage({ headline: '继续后一致结案' })
-        }
-        return opening(`${agent} 独立意见`)
-      },
-      detachBehavior: async ({ agent }) => {
-        if (agent === 'gamma' && gammaStuck8c) throw new Error('process kill timed out')
-      }
+    let gammaStuck = true
+    const firstGate = defer()
+    const h4 = makeRealHarness('s8c-recheck-continue', {
+      terminationTimeoutMs: 80, releaseRecheckTimeoutMs: 260, releaseRecheckIntervalMs: 30,
+      respond: async ({ phase }) => { if (phase === 'first') await firstGate.promise; return undefined },
+      detachBehavior: async ({ agent }) => { if (agent === 'gamma' && gammaStuck) throw new Error('process kill timed out') }
     })
-    const m8c = h8c.controller.create({ issueId: 'iss_8c', topic: '复查期间点继续', participants: threeMembers })
-    const r8c1 = await bounded(h8c.controller.start(m8c.id), 3_000, '8c pause')
-    check(r8c1.ok && h8c.controller.get(m8c.id)?.stopState === undefined, '8c: 暂停后进入复查期且未标受阻')
-    const resumeP8c = h8c.controller.resume(m8c.id)
-    await waitFor(() => h8c.log.sends.some((s) => s.phase === 'triage'), '8c resumed into triage')
-    // 等待超过原复查超时时长，确认旧复查已被代次作废，不会把运行中的会议覆写成 stopState=failed
+    const m4 = await h4.create('iss_8c', '复查期间继续')
+    await bounded(h4.controller.start(m4.id), 3_000, '8c start')
+    check((await h4.controller.act(m4.id, { type: 'skip_questions' })).ok, '8c: 复查期间继续开下一段')
+    await waitFor(() => h4.log.sends.some((s) => s.phase === 'first'), '8c into first')
     await sleep(360)
-    const live8c = h8c.controller.get(m8c.id)
-    check(live8c?.status === 'active' && live8c?.stopState === undefined,
-      `8c: 超过原复查超时后继续中的会议未被旧复查覆盖（status=${live8c?.status}, stopState=${live8c?.stopState}）`)
-    gammaStuck8c = false
-    triageGate8c.resolve()
-    const r8c2 = await bounded(resumeP8c, 3_000, '8c resume conclude')
-    check(r8c2.ok && h8c.controller.get(m8c.id)?.status === 'concluded' && h8c.controller.get(m8c.id)?.stopState === undefined,
-      '8c: 继续后正常结案且无残留停止受阻')
-    h8c.assertCleanIdle('8c', m8c.id)
-    await h8c.runner.shutdown()
+    check(h4.status(m4.id)?.status === 'active' && h4.status(m4.id)?.stopState === undefined, '8c: 超过原复查超时后进行中的会议未被旧复查覆盖')
+    gammaStuck = false
+    firstGate.resolve()
+    await h4.settle(m4.id, '8c')
+    check(h4.status(m4.id).room.waiting === 'talk' && h4.status(m4.id).stopState === undefined, '8c: 正常停下且无残留停止受阻')
+    await bounded(h4.controller.cancel(m4.id), 2_500, '8c cleanup')
+    h4.assertCleanIdle('8c', m4.id)
+    await h4.runner.shutdown()
 
-    // 8d: 复查期间点「散会」→ 严格确认退出（仍未退出必拒，退出后结案且不被旧复查覆盖）
-    let gammaStuck8d = true
-    let pauseSent8d = false
-    let h8d
-    h8d = makeRealHarness('s8d-recheck-adopt', {
-      terminationTimeoutMs: 100,
-      releaseRecheckTimeoutMs: 500,
-      releaseRecheckIntervalMs: 30,
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8d) {
-          pauseSent8d = true
-          h8d.controller.pause(m8d.id)
-        }
-        return opening(`${agent} 独立意见`)
-      },
-      detachBehavior: async ({ agent }) => {
-        if (agent === 'gamma' && gammaStuck8d) throw new Error('process kill timed out')
-      },
-      closeBehavior: async ({ agent }) => {
-        if (agent === 'gamma' && gammaStuck8d) throw new Error('gamma still alive on adopt')
+    for (const [name, label] of [['s8d-recheck-end', '结束'], ['s8e-recheck-cancel', '停止']]) {
+      let stuck = false
+      const h5 = makeRealHarness(name, {
+        terminationTimeoutMs: 100, releaseRecheckTimeoutMs: 500, releaseRecheckIntervalMs: 30,
+        detachBehavior: async ({ agent }) => { if (agent === 'gamma' && stuck) throw new Error('process kill timed out') },
+        closeBehavior: async ({ agent }) => { if (agent === 'gamma' && stuck) throw new Error('gamma still alive') }
+      })
+      const m5 = await h5.create(`iss_${name}`, `复查期间点${label}`)
+      await bounded(h5.controller.start(m5.id), 3_000, `${name} questions`)
+      stuck = true
+      await h5.step(m5.id, { type: 'skip_questions' }, name)
+      check(h5.status(m5.id)?.stopState === undefined, `${name}: 停下后进入复查期`)
+      if (label === '结束') {
+        check((await h5.controller.act(m5.id, { type: 'end' })).ok, `${name}: 复查期间结束受理`)
+        await waitFor(() => h5.status(m5.id)?.stopState === 'failed', `${name} exit unconfirmed`)
+        check(h5.status(m5.id).status === 'concluded' && h5.status(m5.id).pendingExits?.includes('gamma'), `${name}: 结束后仍严格确认退出，未退出明说`)
+        stuck = false
+        const retried = await bounded(h5.controller.cancel(m5.id), 2_500, `${name} retry`)
+        await sleep(560)
+        check(retried.ok && h5.status(m5.id).status === 'concluded' && h5.status(m5.id).stopState === undefined, `${name}: 重试停止收口且保持已结束`)
+      } else {
+        const bad = await bounded(h5.controller.cancel(m5.id), 2_500, `${name} strict cancel`)
+        check(!bad.ok && h5.status(m5.id)?.stopState === 'failed' && h5.status(m5.id)?.pendingExits?.includes('gamma'), `${name}: 复查期间停止仍严格确认退出，未退出必报受阻`)
+        stuck = false
+        const okay = await bounded(h5.controller.cancel(m5.id), 2_500, `${name} retry cancel`)
+        await sleep(560)
+        check(okay.ok && h5.status(m5.id)?.status === 'cancelled' && h5.status(m5.id)?.stopState === undefined, `${name}: 退出确认后取消干净且旧复查不覆写`)
       }
-    })
-    const m8d = h8d.controller.create({ issueId: 'iss_8d', topic: '复查期间点散会', participants: threeMembers })
-    const r8d = await bounded(h8d.controller.start(m8d.id), 3_000, '8d pause')
-    check(r8d.ok && h8d.controller.get(m8d.id)?.stopState === undefined, '8d: 暂停后进入复查期')
-    const badAdopt8d = await bounded(h8d.controller.adopt(m8d.id), 2_500, '8d strict adopt fail')
-    check(!badAdopt8d.ok && h8d.controller.get(m8d.id)?.status !== 'concluded' && h8d.controller.get(m8d.id)?.stopState === 'failed' && h8d.controller.get(m8d.id)?.stopIntent === 'adopt',
-      '8d: 复查期间点散会仍严格确认退出，未退出绝不结案')
-    gammaStuck8d = false
-    const okAdopt8d = await bounded(h8d.controller.adopt(m8d.id), 2_500, '8d retry adopt ok')
-    await sleep(560)
-    check(okAdopt8d.ok && h8d.controller.get(m8d.id)?.status === 'concluded' && h8d.controller.get(m8d.id)?.stopState === undefined,
-      '8d: 退出确认后散会结案且原复查绝不覆写结案状态')
-    h8d.assertCleanIdle('8d', m8d.id)
-    await h8d.runner.shutdown()
-
-    // 8e: 复查期间点「停止」→ 严格确认退出（仍未退出必拒，退出后取消且不被旧复查覆盖）
-    let gammaStuck8e = true
-    let pauseSent8e = false
-    let h8e
-    h8e = makeRealHarness('s8e-recheck-cancel', {
-      terminationTimeoutMs: 100,
-      releaseRecheckTimeoutMs: 500,
-      releaseRecheckIntervalMs: 30,
-      respond: ({ agent, phase }) => {
-        if (phase === 'opening' && agent === 'alpha' && !pauseSent8e) {
-          pauseSent8e = true
-          h8e.controller.pause(m8e.id)
-        }
-        return opening(`${agent} 独立意见`)
-      },
-      detachBehavior: async ({ agent }) => {
-        if (agent === 'gamma' && gammaStuck8e) throw new Error('process kill timed out')
-      },
-      closeBehavior: async ({ agent }) => {
-        if (agent === 'gamma' && gammaStuck8e) throw new Error('gamma still alive on cancel')
-      }
-    })
-    const m8e = h8e.controller.create({ issueId: 'iss_8e', topic: '复查期间点停止', participants: threeMembers })
-    const r8e = await bounded(h8e.controller.start(m8e.id), 3_000, '8e pause')
-    check(r8e.ok && h8e.controller.get(m8e.id)?.stopState === undefined, '8e: 暂停后进入复查期')
-    const badCancel8e = await bounded(h8e.controller.cancel(m8e.id), 2_500, '8e strict cancel fail')
-    check(!badCancel8e.ok && h8e.controller.get(m8e.id)?.stopState === 'failed' && h8e.controller.get(m8e.id)?.pendingExits?.includes('gamma'),
-      '8e: 复查期间点停止仍严格确认退出，未退出必报受阻')
-    gammaStuck8e = false
-    const okCancel8e = await bounded(h8e.controller.cancel(m8e.id), 2_500, '8e retry cancel ok')
-    await sleep(560)
-    check(okCancel8e.ok && h8e.controller.get(m8e.id)?.status === 'cancelled' && h8e.controller.get(m8e.id)?.stopState === undefined,
-      '8e: 退出确认后取消干净且原复查绝不覆写状态')
-    h8e.assertCleanIdle('8e', m8e.id)
-    await h8e.runner.shutdown()
+      h5.assertCleanIdle(name, m5.id)
+      await h5.runner.shutdown()
+    }
   }
 
   check(unhandledRejections.length === 0, `全局零 unhandledRejection（实际 ${unhandledRejections.length}：${unhandledRejections.join('; ')}）`)
@@ -1141,7 +876,7 @@ try {
     for (const f of failures) console.log(`  - ${f}`)
     process.exit(1)
   }
-  console.log(`\n✅ MEETING RUNNER SMOKE PASSED: ${total} checks across scenarios 1-8`)
+  console.log(`\n✅ MEETING RUNNER SMOKE PASSED: ${total} checks across scenarios 1-9`)
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true })
 }

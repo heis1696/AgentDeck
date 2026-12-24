@@ -12,18 +12,10 @@ import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
 import { useTextareaAutosize } from '../hooks/useTextareaAutosize'
 import type { Task } from '../../../shared/types'
 import { isSystemAgent } from '../../../shared/triage'
-import { MEETING_MIN_PARTICIPANTS } from '../../../shared/meeting'
 import { shouldPromptTriage } from '../ui/triage-flow'
-import { MeetingParticipantPicker } from './meeting/MeetingParticipantPicker'
-import {
-  deriveMeetingTitle,
-  eligibleMeetingAgents,
-  normalizeMeetingSeats,
-  seatsToParticipants,
-  validateMeetingSeats,
-  type MeetingSeat,
-  type MeetingSeatsValidation
-} from './meeting/meetingParticipants'
+import { MeetingCreate } from './meeting/MeetingCreate'
+import { takeMeetingReviewRequest } from './meeting/meetingCreateDraft'
+import { deriveMeetingTitle } from './meeting/meetingParticipants'
 
 /** 新建 Issue 的三种类型：普通任务 / 目标模式（自动推进）/ 团队会议（多成员研讨） */
 type IssueKind = 'task' | 'goal' | 'meeting'
@@ -38,8 +30,7 @@ const draft = {
   completion: '',
   stop: '',
   maxRuns: 8,
-  hours: 8,
-  meetingSeats: [] as MeetingSeat[]
+  hours: 8
 }
 
 /** 兼容保留：旧的「聚焦输入框」DOM 事件名已废弃——请求走 ui.focusComposer()（composerTick） */
@@ -51,10 +42,9 @@ function lines(text: string): string[] {
 }
 
 // 快捷示例：点击填入输入框（不直接发送），按类型切换；未绑定工作区时换用通用示例
-const SUGGESTIONS: Record<IssueKind, string[]> = {
+const SUGGESTIONS: Record<Exclude<IssueKind, 'meeting'>, string[]> = {
   task: ['审查当前仓库的代码结构，给出重构建议', '给这个项目补一份 README', '找出现有的潜在 bug 并修复'],
-  goal: ['把 docs/ 下的 API 文档全部对齐当前代码', '持续修复 CI 失败用例直到全绿', '把核心模块的测试覆盖率提到 80%'],
-  meeting: ['评审本迭代的技术方案取舍', '复盘上一轮迭代的阻塞与流程问题', '评审搜索排序方案的技术选型']
+  goal: ['把 docs/ 下的 API 文档全部对齐当前代码', '持续修复 CI 失败用例直到全绿', '把核心模块的测试覆盖率提到 80%']
 }
 const NO_WORKSPACE_TASK_SUGGESTIONS = [
   '梳理并对比某个技术方案的优缺点与取舍',
@@ -62,16 +52,14 @@ const NO_WORKSPACE_TASK_SUGGESTIONS = [
   '把下面这段零散想法整理成可执行的行动清单'
 ]
 
-const COMPOSER_LABEL: Record<IssueKind, string> = {
+const COMPOSER_LABEL: Record<Exclude<IssueKind, 'meeting'>, string> = {
   task: '描述目标、约束和验收标准',
-  goal: '描述要持续推进的目标',
-  meeting: '描述会议议题'
+  goal: '描述要持续推进的目标'
 }
 
-const PROMPT_PLACEHOLDER: Record<IssueKind, string> = {
+const PROMPT_PLACEHOLDER: Record<Exclude<IssueKind, 'meeting'>, string> = {
   task: '要 agent 做什么…\n领队队员会自行判断要不要拆分并派给其他队员',
-  goal: '要持续推进的目标是什么…\n完成条件在下方逐条填写（每行一条）',
-  meeting: '这场会议要研讨什么…\n如：评审本迭代的技术方案取舍'
+  goal: '要持续推进的目标是什么…\n完成条件在下方逐条填写（每行一条）'
 }
 
 const KINDS: Array<{ key: IssueKind; label: string; icon: typeof ListTodo }> = [
@@ -112,7 +100,6 @@ export function WorkspaceView({
   const [stop, setStop] = useState(draft.stop)
   const [maxRuns, setMaxRuns] = useState(draft.maxRuns)
   const [hours, setHours] = useState(draft.hours)
-  const [meetingSeats, setMeetingSeats] = useState<MeetingSeat[]>(draft.meetingSeats)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentsLoading, setAgentsLoading] = useState(true)
   const [agentsError, setAgentsError] = useState<string | null>(null)
@@ -192,14 +179,7 @@ export function WorkspaceView({
     return () => { agentRequestRef.current++ }
   }, [loadAgents])
 
-  // 会议型参会成员：资格只看「非系统内置、非 dsh」，不再要求队长头衔
   const availableAgents = useMemo(() => agents.filter((agent) => !isSystemAgent(agent)), [agents])
-  const eligibleMeeting = useMemo(() => eligibleMeetingAgents(availableAgents), [availableAgents])
-  // 成员名单加载/刷新后规范化草稿席位：保留有效选择、恰好一位主持、默认预填两位
-  useEffect(() => {
-    if (agentsLoading || eligibleMeeting.length === 0) return
-    setMeetingSeats((current) => normalizeMeetingSeats(current, eligibleMeeting))
-  }, [agentsLoading, eligibleMeeting])
 
   const composerTick = useInteractionSelector((state) => state.composerTick)
   const handledTickRef = useRef(0)
@@ -211,6 +191,14 @@ export function WorkspaceView({
     handledTickRef.current = composerTick
     promptRef.current?.focus()
   }, [composerTick])
+
+  // 会议页「拿这份开评审会」带过来的：直接切到团队会议
+  useEffect(() => {
+    const request = takeMeetingReviewRequest()
+    if (!request) return
+    setKind('meeting')
+    if (request.workdir) setWorkdir(request.workdir)
+  }, [])
 
   // 草稿回写（保持模块级副本最新）
   useEffect(() => { draft.kind = kind }, [kind])
@@ -253,24 +241,13 @@ export function WorkspaceView({
   useEffect(() => { draft.stop = stop }, [stop])
   useEffect(() => { draft.maxRuns = maxRuns }, [maxRuns])
   useEffect(() => { draft.hours = hours }, [hours])
-  useEffect(() => { draft.meetingSeats = meetingSeats }, [meetingSeats])
 
   const completionConditions = lines(completion)
   const completionInvalid = kind === 'goal' && completionConditions.length === 0
-  /** 类型级校验：任务恒过；目标需 ≥1 条完成条件；会议需 2～5 位合格成员、无重复、恰好一位主持 */
-  const meetingValidation = useMemo<MeetingSeatsValidation>(
-    () => (agentsLoading || agentsError ? { ok: true, agentInvalid: [], focusInvalid: [] } : validateMeetingSeats(meetingSeats, eligibleMeeting)),
-    [agentsLoading, agentsError, meetingSeats, eligibleMeeting]
-  )
+  /** 类型级校验：任务恒过；目标需 ≥1 条完成条件。团队会议是另一张表单（MeetingCreate） */
   const directoryBlocked = agentsLoading || !!agentsError
-  const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' ? !completionInvalid : meetingValidation.ok))
-  const submitHint = kind === 'goal'
-    ? (completionConditions.length === 0 ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交' : '')
-    : kind === 'meeting'
-      ? (eligibleMeeting.length < MEETING_MIN_PARTICIPANTS
-        ? '可选成员不足两位——先在「Agent」页添加。'
-        : meetingValidation.ok ? '' : '请先修正参会成员的问题')
-      : ''
+  const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' && !completionInvalid))
+  const submitHint = kind === 'goal' && completionConditions.length === 0 ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交' : ''
 
   const clearPrompt = () => {
     draft.prompt = ''
@@ -309,7 +286,7 @@ export function WorkspaceView({
           ...(triage.skipTriage ? { skipTriage: true } : {})
         }
       }
-      // goal/meeting 的容器 Issue 一律不自动启动：执行由 goal 循环 / 会议调度接管，避免双跑
+      // goal 的容器 Issue 不自动启动：执行由 goal 循环接管，避免双跑
       const issue = await bridge.issues.create({
         title: deriveMeetingTitle(prompt),
         description: prompt.trim(),
@@ -339,22 +316,6 @@ export function WorkspaceView({
         setCompletion('')
         draft.stop = ''
         setStop('')
-      } else if (kind === 'meeting') {
-        const meeting = await bridge.meetings.create({
-          issueId: issue.id,
-          topic: deriveMeetingTitle(prompt),
-          brief: prompt.trim(),
-          participants: seatsToParticipants(meetingSeats)
-        })
-        if (startNow) {
-          // meetings.start 要等整场会议结束才返回：挂后台跑，创建成功即跳转，失败 toast
-          void bridge.meetings.start(meeting.id)
-            .then((result) => { if (!result.ok) ui.toast.error(result.error ?? '会议启动失败') })
-            .catch((e) => ui.toast.error('会议启动失败: ' + (e instanceof Error ? e.message : String(e))))
-          ui.toast.success('会议已创建，正在开始——在独立会议页跟进')
-        } else {
-          ui.toast.success('会议已创建为草稿——在独立会议页可开始')
-        }
       } else if (!startNow) {
         ui.toast.info('已创建，暂不启动——在任务详情点「开始执行」')
       }
@@ -385,11 +346,12 @@ export function WorkspaceView({
 
   const canSubmit = !!prompt.trim() && kindValid && !busy
   const hasWorkdir = Boolean(workdir.trim())
-  const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[kind]
+  const promptKind = kind === 'meeting' ? 'task' : kind
+  const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[promptKind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
   const isLeader = !!selectedAgent?.subordinates?.length && selectedAgent.backend !== 'dsh'
 
-  const agentFieldBlock = kind !== 'meeting' ? (
+  const agentFieldBlock = (
     agentsLoading ? (
       <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载 Agent…</div>
     ) : agentsError ? (
@@ -402,7 +364,7 @@ export function WorkspaceView({
     ) : (
       <p className="hint">未配置可执行 Agent，默认用 zcode 执行；可在左侧「Agent」页添加。</p>
     )
-  ) : null
+  )
 
   const goalFieldsBlock = kind === 'goal' ? (
     <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
@@ -435,31 +397,68 @@ export function WorkspaceView({
     </div>
   ) : null
 
-  const meetingFieldsBlock = kind === 'meeting' ? (
-    <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
-      <MeetingParticipantPicker
-        agents={eligibleMeeting}
-        seats={meetingSeats}
-        onChange={setMeetingSeats}
-        validation={meetingValidation}
-        loading={agentsLoading}
-        loadError={agentsError}
-        onRetryLoad={() => void loadAgents()}
-      />
+  const kindTabs = (
+    <div className="workspace-types" role="tablist" aria-label="Issue 类型">
+      {KINDS.map(({ key, label, icon: Icon }) => (
+        <button key={key} role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
+          <Icon size={13} aria-hidden="true" /> {label}
+        </button>
+      ))}
     </div>
-  ) : null
+  )
+  const meetingForm = (
+    <MeetingCreate
+      scope="new"
+      header={variant === 'page' ? kindTabs : undefined}
+      focusSignal={composerTick}
+      workdir={workdir.trim()}
+      footer={(
+        <WorkspaceSwitcher
+          dir={workdir}
+          recent={recentWorkspaces}
+          onChoose={(d) => {
+            setWorkdir(d)
+            onChooseWorkspace?.(d)
+          }}
+          onPick={onPickWorkspace}
+        />
+      )}
+      onCreated={async (_meeting, issueTaskId) => {
+        // 执行记录注册与 Issue 落库之间可能有一瞬空档：有界重试取
+        const t = issueTaskId ? await getTaskWhenReady(issueTaskId) : null
+        if (t) onCreated(t)
+        else ui.toast.error('会议已创建，但会议页还打不开，请稍后从看板进入')
+      }}
+    />
+  )
+
+  if (kind === 'meeting') {
+    if (variant === 'modal') {
+      return (
+        <div className="qc-modal-form">
+          <div className="qc-head">
+            {kindTabs}
+            <div className="qc-head-right">
+              <kbd>Esc</kbd>
+              {onClose && (
+                <button type="button" className="icon-btn qc-close-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
+                  <X size={15} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="qc-body">{meetingForm}</div>
+        </div>
+      )
+    }
+    return <div className="workspace is-meeting">{meetingForm}</div>
+  }
 
   if (variant === 'modal') {
     return (
       <div className="qc-modal-form">
         <div className="qc-head">
-          <div className="workspace-types" role="tablist" aria-label="Issue 类型">
-            {KINDS.map(({ key, label, icon: Icon }) => (
-              <button key={key} role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
-                <Icon size={13} aria-hidden="true" /> {label}
-              </button>
-            ))}
-          </div>
+          {kindTabs}
           <div className="qc-head-right">
             <kbd>Esc</kbd>
             {onClose && (
@@ -491,7 +490,7 @@ export function WorkspaceView({
               className="workspace-prompt"
               value={prompt}
               rows={4}
-              placeholder={PROMPT_PLACEHOLDER[kind]}
+              placeholder={PROMPT_PLACEHOLDER[promptKind]}
               role="combobox"
               aria-autocomplete="list"
               aria-haspopup="listbox"
@@ -516,7 +515,14 @@ export function WorkspaceView({
             )}
           </div>
 
-          {kind === 'meeting' ? (
+          <div className="qc-config-grid">
+            <div className="qc-field">
+              <span className="qc-field-label">
+                <span>执行 Agent</span>
+                {isLeader && <span className="qc-leader-pill">领队可派工</span>}
+              </span>
+              {agentFieldBlock}
+            </div>
             <div className="qc-field">
               <span className="qc-field-label">工作区目录</span>
               <WorkspaceSwitcher
@@ -529,32 +535,9 @@ export function WorkspaceView({
                 onPick={onPickWorkspace}
               />
             </div>
-          ) : (
-            <div className="qc-config-grid">
-              <div className="qc-field">
-                <span className="qc-field-label">
-                  <span>执行 Agent</span>
-                  {isLeader && <span className="qc-leader-pill">领队可派工</span>}
-                </span>
-                {agentFieldBlock}
-              </div>
-              <div className="qc-field">
-                <span className="qc-field-label">工作区目录</span>
-                <WorkspaceSwitcher
-                  dir={workdir}
-                  recent={recentWorkspaces}
-                  onChoose={(d) => {
-                    setWorkdir(d)
-                    onChooseWorkspace?.(d)
-                  }}
-                  onPick={onPickWorkspace}
-                />
-              </div>
-            </div>
-          )}
+          </div>
 
           {goalFieldsBlock}
-          {meetingFieldsBlock}
 
           <div className="qc-context-strip">
             <WorkspaceGitCard dir={workdir.trim()} />
@@ -600,7 +583,7 @@ export function WorkspaceView({
           )}
 
           {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
-          {kind !== 'meeting' && selectedAgent && (
+          {selectedAgent && (
             <p className="qc-trigger-line" title="触发预览">
               <Zap size={12} aria-hidden="true" />
               <span>
@@ -644,13 +627,7 @@ export function WorkspaceView({
       <div className="workspace-card">
         {/* 创建表单的标题降为次级（主标题在 Issue 共享页头）；问候语与宣传式引导已移除 */}
         <div className="section-heading"><h3>新建 Issue</h3></div>
-        <div className="workspace-types" role="tablist" aria-label="Issue 类型">
-          {KINDS.map(({ key, label, icon: Icon }) => (
-            <button key={key} role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
-              <Icon size={13} aria-hidden="true" /> {label}
-            </button>
-          ))}
-        </div>
+        {kindTabs}
         <div className="suggest-row">
           {activeSuggestions.map((sg) => (
             <button key={sg} className="suggest-chip" onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
@@ -658,18 +635,15 @@ export function WorkspaceView({
             </button>
           ))}
         </div>
-        {kind !== 'meeting' && (
-          agentsLoading || agentsError || availableAgents.length === 0 ? agentFieldBlock : (
-            <div className="field">
-              <span>执行 Agent{isLeader ? '（领队可按需拆分任务）' : ''}</span>
-              {agentFieldBlock}
-            </div>
-          )
+        {agentsLoading || agentsError || availableAgents.length === 0 ? agentFieldBlock : (
+          <div className="field">
+            <span>执行 Agent{isLeader ? '（领队可按需拆分任务）' : ''}</span>
+            {agentFieldBlock}
+          </div>
         )}
         {goalFieldsBlock}
-        {meetingFieldsBlock}
         <div className="workspace-composer" ref={composerRef}>
-          <div className="composer-label">{COMPOSER_LABEL[kind]}</div>
+          <div className="composer-label">{COMPOSER_LABEL[promptKind]}</div>
           {fileMenuExpanded && (
             <WorkspaceFileMenu
               items={fileMenuItems}
@@ -688,7 +662,7 @@ export function WorkspaceView({
             className="workspace-prompt"
             value={prompt}
             rows={3}
-            placeholder={PROMPT_PLACEHOLDER[kind]}
+            placeholder={PROMPT_PLACEHOLDER[promptKind]}
             /* WAI-ARIA 1.2 组合框（与追问框 SkillMenu 同款契约）：焦点始终留在 textarea，
                @ 文件候选只通过 aria-activedescendant 指认 */
             role="combobox"
@@ -757,7 +731,7 @@ export function WorkspaceView({
           </button>
         </div>
         {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
-        {kind !== 'meeting' && selectedAgent && (
+        {selectedAgent && (
           <p className="trigger-preview" title="触发预览">
             <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
             {isLeader ? ` · 领队，可自行派工给 ${selectedAgent.subordinates?.length} 名队员` : ''}

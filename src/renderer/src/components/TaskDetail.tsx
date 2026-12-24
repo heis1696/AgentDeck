@@ -1052,9 +1052,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       icon: <Trash2 size={13} aria-hidden="true" />,
       danger: true,
       run: async () => {
+        // 普通 Issue 开过的会随最后一个任务一起删：删之前说清楚
+        const met = await bridge.meetings.list().then((list) => list.some((meeting) => meeting.ownsIssue === false && meeting.issueId === rootTask.issueId)).catch(() => false)
         const yes = await ui.confirm({
           title: `删除任务「${rootTask.title}」？`,
-          body: '会删除任务及其历史记录，此操作不可撤销。',
+          body: met
+            ? '会删除任务及其历史记录，此操作不可撤销。这个 Issue 开过会：删掉它最后一个任务时，会议记录和共用文档会一起删除，需要保留请先打开会议导出。'
+            : '会删除任务及其历史记录，此操作不可撤销。',
           danger: true,
           confirmText: '确认删除'
         })

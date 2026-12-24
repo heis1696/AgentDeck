@@ -31,7 +31,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
@@ -210,15 +210,15 @@ const api: AgentDeckApi = {
     getTurn: (id, turnId) => invoke('meetings:get-turn', id, turnId),
     memberExecutions: (id, agentId) => invoke('meetings:member-executions', id, agentId),
     retryMirrors: (id) => invoke('meetings:retry-mirrors', id),
-    create: (input: MeetingCreateInput): Promise<import('../shared/meeting').Meeting> => invoke('meetings:create', input),
+    createRoom: (input) => invoke('meetings:create-room', input),
+    getDoc: (id) => invoke('meetings:get-doc', id),
+    act: (id, action) => invoke('meetings:act', id, action),
+    exportDoc: (id, target) => invoke('meetings:export-doc', id, target),
     start: (id: string) => invoke('meetings:start', id) as Promise<{ ok: boolean; error?: string }>,
     pause: (id: string) => invoke('meetings:pause', id) as Promise<{ ok: boolean; error?: string }>,
     resume: (id: string) => invoke('meetings:resume', id) as Promise<{ ok: boolean; error?: string }>,
     interject: (id: string, note: string) => invoke('meetings:interject', id, note) as Promise<{ ok: boolean; error?: string }>,
-    rule: (id: string, disputeId: string, input: import('../shared/meeting').MeetingRulingInput) => invoke('meetings:rule', id, disputeId, input) as Promise<{ ok: boolean; error?: string }>,
-    adopt: (id: string) => invoke('meetings:adopt', id) as Promise<{ ok: boolean; error?: string }>,
     cancel: (id: string) => invoke('meetings:cancel', id) as Promise<{ ok: boolean; error?: string }>,
-    approveAction: (id: string, index: number, verdict: 'approved' | 'rejected') => invoke('meetings:approve-action', id, index, verdict) as Promise<{ ok: boolean; error?: string }>,
     delete: (id: string) => invoke('meetings:delete', id) as Promise<{ ok: boolean; error?: string }>,
     onUpdated: (cb: (meeting: import('../shared/meeting').Meeting) => void) => {
       const h = (_e: unknown, meeting: import('../shared/meeting').Meeting) => cb(meeting)
@@ -321,6 +321,7 @@ const api: AgentDeckApi = {
     probe: (): Promise<{ ok: boolean; detail: string; searched: string[] }> => invoke('settings:probe')
   },
   pickDir: (): Promise<string> => invoke('dialog:pick-dir'),
+  pickFile: (): Promise<string> => invoke('dialog:pick-file'),
   openPath: (target: string): Promise<void> => invoke('shell:open', target),
   openWebPreview: (url: string): Promise<void> => invoke('web-preview:open', url),
   workspace: {

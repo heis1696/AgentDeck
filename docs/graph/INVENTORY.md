@@ -53,7 +53,8 @@
 | `src/main/retry-policy.ts` | 失败重试决策：是否重试/第几次/是否换新会话/退避时长 | `decideRetry`、`RetryDecision` |
 | `src/main/failure.ts` | 失败分类：后端原始错误 → 稳定 code + 人话标题 + 处置提示（规则按序短路） | `classifyFailure` |
 | `src/main/goal-controller.ts` | 目标自动驾驶状态机：阶段推进、预算护栏（block/no-progress/retry）、doom-loop 检测、验收调用 | `GoalController`、`detectDoomLoop`、`progressKeyForOutput`、阈值常量（`DEFAULT_BLOCK_CAP` 等被 smoke 消费） |
-| `src/main/meeting-controller.ts` | 多人会议编排：回合发言、插话、反对意见、行动项审批、纪要产出 | `MeetingController` |
+| `src/main/meeting-controller.ts` | 团队会议 v3 编排：段执行、在途发言、停止/恢复生命周期、用户操作（只讨论，不建任务） | `MeetingController` |
+| `src/main/meeting-room-doc.ts` / `meeting-room-flow.ts` / `meeting-room-materials.ts` | 共用文档纯函数 / 流程判定纯函数 / 评审材料快照 | `applyMemberOps`、`afterSection`、`snapshotSources` |
 | `src/main/agent-forge.ts` | 锻造师：队员草稿生成/按反馈改进/触发评测（唯一编排入口 runForgeTurn，ctx 注入依赖） | `draftAgent`、`improveAgent`、`evaluateDraft` |
 | `src/main/agent-sessions.ts` | 后端会话登记表：跨任务复用的会话（领队/队员续聊）与办公送达跟进 | `AgentSessionRegistry`、`OfficeFollowUpResult` |
 | `src/main/acceptance-verifier.ts` | 保守的主机侧验收：仅处理带机器前缀的验收判据，自然语言判据返回 null 走兼容路径 | `verifyAcceptance` |
@@ -98,7 +99,7 @@
 | `src/main/ipc/tasks.ts` | `tasks:*` handlers：CRUD/移动/rewind/followUp/权限应答/fileDiff/usage | `registerTaskIpc` |
 | `src/main/ipc/issues.ts` | `issues:*` handlers + `issues:updated` 事件广播 | `registerIssueIpc` |
 | `src/main/ipc/goals.ts` | `goals:*` handlers：创建/演化/回滚/检查点/启停 | `registerGoalIpc` |
-| `src/main/ipc/meetings.ts` | `meetings:*` handlers：创建/启停/插话/行动项裁决 | `registerMeetingIpc` |
+| `src/main/ipc/meetings.ts` | `meetings:*` handlers：创建/启停/插话/用户操作/导出 | `registerMeetingIpc` |
 | `src/main/ipc/catalog.ts` | `agents:*`/`presets:*`/`automations:*` handlers + 锻造师 draft/improve/evaluate + Markdown 导入导出 + 模型目录 | `registerCatalogIpc` |
 | `src/main/ipc/extensions.ts` | 扩展资产 IPC：skills/mcp/hooks 的安装同步、plugins 盘点启停、marketplaces、sources 源仓库 | `registerExtensionsIpc` |
 | `src/main/ipc/skills.ts` | `skills:*` handlers：共享目录技能 CRUD/导入/目标安装 | `registerSkillsIpc` |
@@ -179,7 +180,7 @@
 | `tasks` | list/get/events/create/cancel/followUp/delete/retry/move/start/rewind/rename/fileDiff/respondPermission | task:events-invalidated、task:updated、task:deleted、task:focus、task:event、task:permission | `src/main/ipc/tasks.ts` |
 | `issues` | list/get/create/runs/comments/update/addComment | issues:updated | `src/main/ipc/issues.ts` |
 | `goals` | list/get/create/runs/checkpoints/snapshots/decisions/approveEvolution/evolve/evolveStep/rollback/start/pause/resume/cancel/continue/checkpoint/delete | goals:updated、goals:deleted | `src/main/ipc/goals.ts` |
-| `meetings` | list/get/create/start/pause/resume/interject/cancel/approveAction/delete | meetings:updated、meetings:deleted | `src/main/ipc/meetings.ts` |
+| `meetings` | list/get/createRoom/getDoc/act/exportDoc/start/pause/resume/interject/cancel/delete | meetings:updated、meetings:deleted | `src/main/ipc/meetings.ts` |
 | `automations` | list/create/update/delete/runNow | — | `src/main/ipc/catalog.ts` |
 | `agents` | list/save/models/draft/improve/evaluate/importMd/exportMd | — | `src/main/ipc/catalog.ts` |
 | `presets` | list/save/newId/models | — | `src/main/ipc/catalog.ts` |
@@ -258,7 +259,7 @@ src/main/acceptance-verifier.ts → goal-controller, shared/types
 ### 2.3 主干三：meeting-controller
 
 ```text
-src/main/meeting-controller.ts → agent-sessions(值), meeting-store, delegate(type), task-service(type), shared/meeting
+src/main/meeting-controller.ts → agent-sessions(值), meeting-store, meeting-context, meeting-room-doc/flow/materials, delegate(type), shared/meeting(-room)
 被谁引用（入边）： index.ts、ipc/context(type)
 src/main/agent-sessions.ts  → delegate, store, task-service, shared/types
 src/main/meeting-store.ts   → shared/meeting
@@ -350,7 +351,7 @@ src/main/ipc/context -> src/main/agents, src/main/automation-store, src/main/bac
 src/main/ipc/extensions -> src/main/config-editor, src/main/extension-catalog, src/main/hook-store, src/main/ipc-validation, src/main/ipc/context, src/main/mcp-store, src/main/plugin-cli, src/main/plugin-inventory, src/main/skills, src/main/sources, src/shared/extensions
 src/main/ipc/goals -> src/main/ipc-validation, src/main/ipc/context
 src/main/ipc/issues -> src/main/ipc-validation, src/main/ipc/context, src/shared/types
-src/main/ipc/meetings -> src/main/ipc-validation, src/main/ipc/context, src/shared/meeting
+src/main/ipc/meetings -> src/main/ipc-validation, src/main/ipc/context, src/shared/meeting, src/shared/meeting-room
 src/main/ipc/register -> src/main/ipc/{catalog,context,extensions,goals,issues,meetings,skills,system,tasks,updates}
 src/main/ipc/skills -> src/main/ipc-validation, src/main/ipc/context, src/main/skill-targets, src/main/skills
 src/main/ipc/system -> src/main/analytics, src/main/backends/zcode-config, src/main/git, src/main/ipc-validation, src/main/ipc/context, src/main/runtime
@@ -358,7 +359,7 @@ src/main/ipc/tasks -> src/main/git, src/main/ipc-validation, src/main/ipc/contex
 src/main/ipc/updates -> src/main/ipc/context, src/shared/contracts
 src/main/issue-store -> src/shared/taskflow, src/shared/types
 src/main/mcp-store -> src/main/skills, src/shared/extensions
-src/main/meeting-controller -> src/main/agent-sessions, src/main/delegate(type), src/main/meeting-store, src/main/task-service(type), src/shared/meeting
+src/main/meeting-controller -> src/main/agent-sessions, src/main/delegate(type), src/main/meeting-context, src/main/meeting-room-{doc,flow,materials}, src/main/meeting-store, src/main/prompts/meeting, src/shared/meeting, src/shared/meeting-room
 src/main/meeting-store -> src/shared/meeting
 src/main/permission-broker -> src/shared/contracts
 src/main/plugin-cli -> src/main/backends/cli-common, src/main/backends/cli-locator, src/shared/extensions
@@ -465,7 +466,7 @@ package.json：61 条直连脚本 + 4 条聚合（`smoke:stage6`、`smoke:stage7
 | `src/main/agent-forge.ts` | `ensureForgeSkill`、`buildDraftPrompt`、`parseDraftResponse` 等 8 个纯函数（内部被 draftAgent/improveAgent 组合） |
 | `src/main/config-editor.ts` | `codexConfigFile`、`writeJsonWithBackup`、`readCodexMcpBlock`、`BACKUP_SUFFIX` 等 5 个 |
 | `src/main/delegate.ts` | `ContinueCall`、`RoundNote`、`ReviewCall`、`DelegationContext`、`DelegationOutcome`（类型契约） |
-| `src/main/meeting-controller.ts` | `parseStance`、`stripMeetingTags`、`parseObjections`、`parseEnvelope`（内部解析器） |
+| `src/main/meeting-controller.ts` | `stripMeetingTags`（旧会议发言镜像） |
 | `src/main/runner.ts` | `RunnerPorts`、`TaskCreator`、`ConsultHandler` 等 7 个类型 |
 | `src/main/turn-lifecycle.ts` | `EventGateState`、`TurnHandle` 等 5 个类型 |
 | `src/main/backends/*`、`src/main/hot/*` | 主要是类型/选项契约导出 |
@@ -653,3 +654,5 @@ src/shared/types: taskEventType TASK_EVENT_KINDS TASK_EVENT_MANIFEST (type)Accep
 > 2026-12-22 增补（协作调度可见性 P-2）：新增共享模块 `src/shared/write-scope.ts`（`normalizeWriteScope` / `normalizeWriteScopeEntry` / `writeScopeEntriesOverlap` / `findWriteScopeOverlaps` / `writeScopesOverlap` / `isPathWithinWriteScope` / `findOutOfScopePaths` / `areWriteScopesEqual` / `writeScopeCompareKey` / `isWriteScopeCaseFolded` / `isWriteScopeDir` / `defaultWriteScopePlatform` / `WRITE_SCOPE_MAX_ITEMS`）与主进程模块 `src/main/collab-protocol.ts`（`resolveCollabProtocol` / `resolveB1ReadonlyCollab` / `B1_READONLY_COLLAB_ENV`）。`src/shared/dispatch-identity.ts` 增补 `adoptDispatchRecord` / `isolateDispatchRecord` / `recordDispatchBarrier` / `isDispatchExecutionProtected` / `effectiveDelegateOwner` / `effectiveDispatchRecordOwner` / `summarizeCollabMetrics` 与相关常量、守卫（`DISPATCH_ADOPTION_CAP`、`DISPATCH_RECOVERY_MODES`、`RECOVERY_HANDOFF_TICKET_STATES`、`DISPATCH_CORRUPTED_RECOVERY_REASON`、`isCollabProtocol` 等）。其他新增导出：`src/main/runner.ts` 的 `RECONCILE_OLD_SPAWN_TIMEOUT_MS` / `setReconcileOldSpawnTimeoutForTest`；`src/main/execution/child-spawner.ts` 的 `computeSpawnMutexKey`；`src/main/git.ts` 的 `diffNameOnlyBetween`；`src/main/delegate.ts` 的 `formatWriteScopeReportSection` / `WRITE_SCOPE_OUT_OF_SCOPE_MAX_ITEMS`；`src/main/prompts/delegation.ts` 的 `delegateRecoveryNotice` 增第二个可选参数。新建四个冒烟（均已接入 `smoke:all`）：`scripts/smoke-write-scope.mjs`（直连 `shared/write-scope` + `main/collab-protocol`）、`scripts/smoke-write-scope-runtime.mjs`（直连 `main/runner` + `main/store` + `main/task-service` + `main/git` + `main/delegate`）、`scripts/smoke-dispatch-ownership.mjs`（直连 `main/runner` + `main/store` + `main/task-service` + `main/persistence` + `main/issue-store` + `main/team-evolution` + `main/auto-merge` + `main/execution/feedback-store` + `main/prompts/delegation` + `shared/dispatch-identity`）、`scripts/smoke-p2-integration.mjs`（直连 `main/runner` + `main/store` + `main/task-service` + `main/prompts/host` + `main/prompts/delegation`）。以上导出同样受本附录公共 API 保护规则约束。
 
 > 2026-12-23 增补（团队会议 v2 阶段 A 后端、试开前收尾与真实试开修复）：新增纯 Node 协议模块 `src/main/meeting-protocol.ts`（`OPENING_PARSE_FAILED_BLOCKING` / `extractStructuredJson` / `parseOpeningOutput` / `parseTriageOutput` / `parseRebuttalOutput` / `parseVerdictOutput` / `collectOpeningLedger` / `reconcileTriageResult` / `reconcileTriageDisputes` / `reconcileBlockingConfirmations` / `formatRuledDecision` / `mergeRuledDecisions` / `buildRuledHeadline` / `reconcileRebuttalResponses` / `reconcileChairResponses` / `mergeUniqueStrings` / `selectHostSuggestions` / `recommendationDefersToChair` / `sanitizeUserFacingText` / `sanitizeDisputeForUser` / `sanitizeMinutesForUser` / `normalizeMeetingParticipants`）与纯函数会话失效判定模块 `src/main/session-errors.ts`（`isSessionInvalidError`，`runner.ts` 与 `meeting-controller.ts` 共用，并由 `scripts/smoke-meeting-runner.mjs` 直连）；`src/shared/meeting.ts` 增补 `MEETING_FLOW_VERSION` / `MEETING_MIN_PARTICIPANTS` / `MEETING_MAX_PARTICIPANTS` / `MEETING_FOCUS_MAX_CHARS` / `MEETING_DURATION_EXTENSION_MS` 及 `MeetingStage` / `MeetingBlockingResolution`（含可选 `confirmation`） / `MeetingRuling` / `MeetingRulingInput` / `MeetingDispute`（含可选 `needsChair`） / `MeetingTurnDelivery.chairLabels` / `MeetingChairResponse` / `MeetingUsageSummary` 与 `Meeting.v2StartRound` / `Meeting.pendingMinutesPublish` 等契约；`src/main/meeting-context.ts` 保留既有 `assembleMeetingContext` / `publicTurns` / `publicVersion` / `chairTurnIds` 并新增 `captureMeetingSnapshot` / `assembleV2MeetingContext`；`src/main/ipc/meetings.ts` 新增导出 `parseMeetingRuling`；`src/main/prompts/meeting.ts` 将会议发言提示替换为 v2 导出（`rebuttalPrompt` 支持可选 `confirmations`）并扩展 `actionItemTaskPrompt` 可选上下文参数 `ActionItemTaskPromptContext`（办公室会话与只读调查文案不动）；`src/main/meeting-controller.ts` 移除旧版 `parseStance` / `parseObjections` / `parseEnvelope`（保留 `stripMeetingTags`、`MeetingController` 与类型，支持 `releaseRecheckTimeoutMs`/`releaseRecheckIntervalMs`）；`src/main/runner.ts` 新增 `TaskRunner.detachTaskSession`、`src/main/execution/execution-kernel.ts` 新增 `ExecutionKernel.detachTaskSession`（含二次调用对释放台账条目的续等/重试） / `adoptIdleSessionClaim`、`src/main/agent-sessions.ts` 新增 `AgentSessionRegistry.invalidateSession` 与 `OfficeFollowUpResult.sessionInvalid`；`src/renderer/src/components/meeting/meetingViewState.ts` 新增 `meetingResultTag` / `blockingResolutionLabel`（`MeetingDetail`、`MeetingCard` 与 `smoke-meeting-ui-data` 共用）。新建冒烟 `scripts/smoke-meeting-flow.mjs`（`npm run smoke:meeting-flow`，已接入 `smoke:all`，经 esbuild 直连 `main/meeting-controller` + `main/meeting-store` + `main/meeting-protocol` + `main/meeting-context` + `main/prompts/meeting` + `main/issue-store` + `main/ipc/issues` + `shared/meeting`）与 `scripts/smoke-meeting-runner.mjs`（`npm run smoke:meeting-runner`，已接入 `smoke:all`，经 esbuild 直连 `main/runner` + `main/session-errors` + `main/store` + `main/task-service` + `main/meeting-controller` + `main/meeting-store` + `main/agent-sessions`）；`smoke-prompts` 新增直连 `main/meeting-protocol`；`smoke-meeting-public-ipc` 新增直连 `parseMeetingRuling`。以上导出同样受本附录公共 API 保护规则约束。
+
+> 2026-12-24 增补（团队会议 v3）：按用户确认的 `docs/plan/meeting-v3.md` 用点子会/评审会取代 v2 流程。删除 `src/main/meeting-protocol.ts` 全部导出、`meeting-context.ts` 的 `assembleMeetingContext` / `captureMeetingSnapshot` / `assembleV2MeetingContext`、`prompts/meeting.ts` 的四阶段提示与 `actionItemTaskPrompt` / `renderChairRequirements`、`ipc/meetings.ts` 的 `parseMeetingCreate` / `parseMeetingRuling`、控制器的 `create` / `rule` / `adopt` / `approveAction` 与 `TERMINAL`；`scripts/smoke-meeting-flow.mjs` 随之删除，不变量断言并入 `smoke-meeting-room` / `smoke-meeting` / `smoke-meeting-runner` / `smoke-meeting-termination`。新增直连面：`main/meeting-controller`、`main/meeting-store`（`smoke-meeting-room` 经 `scripts/fixtures/meeting-room-kit.mjs`）、`main/meeting-room-doc`（`splitOriginal` / `parseSpeechData`，`smoke-meeting-room` / `smoke-prompts`）、`main/meeting-room-flow`（`findMention`）、`main/meeting-context`（`assembleRoomHistory` / `publicTurns` / `publicVersion` / `chairTurnIds`）、`main/ipc/meetings`（`parseMeetingRoomCreate` / `parseMeetingAction` / `parseMeetingExportTarget` / `parseMeetingTurnQuery`）、`main/ipc/issues` 与 `main/ipc/tasks`（`smoke-meeting`）、`prompts/meeting`（`roomSpeechPrompt` / `MEETING_DATA_SKELETON` / `QUESTION_DATA_SKELETON`）、`shared/meeting-room`（`resolveEntry` / `entryOptions`）。以上导出同样受本附录公共 API 保护规则约束。

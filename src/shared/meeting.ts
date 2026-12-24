@@ -1,9 +1,7 @@
+import type { MeetingRoom, MeetingTurnRoom } from './meeting-room'
+
 export const MEETING_FLOW_VERSION = 2 as const
-export const MEETING_MIN_PARTICIPANTS = 2
-export const MEETING_MAX_PARTICIPANTS = 5
 export const MEETING_FOCUS_MAX_CHARS = 500
-/** 时长触顶后用户主动继续的默认延长时间（20 分钟） */
-export const MEETING_DURATION_EXTENSION_MS = 20 * 60 * 1000
 
 export type MeetingStatus = 'draft' | 'active' | 'waiting_user' | 'concluded' | 'cancelled' | 'failed'
 export type MeetingActor = 'host' | 'user'
@@ -11,6 +9,8 @@ export type MeetingStage = 'opening' | 'triage' | 'rebuttal' | 'verdict'
 // 旧值保留，仅供历史记录可读
 export type MeetingRole = 'host' | 'member' | 'reporter' | 'critic' | 'designer'
 export type MeetingTurnPhase = MeetingStage | 'report' | 'challenge' | 'defense' | 'synthesis'
+  // v3：开场提问 / 确认审什么 / 第一轮 / 轮流聊 / 看一遍
+  | 'question' | 'scope' | 'first' | 'lap' | 'final'
 export type MeetingStopReason =
   | 'converged'
   | 'no_progress'
@@ -37,12 +37,6 @@ export interface MeetingRuling {
   /** 宿主写入最终生效的文字；custom 时来自用户 */
   text: string
   at: number
-}
-
-export interface MeetingRulingInput {
-  choice: 'recommendation' | 'position' | 'custom'
-  agentId?: string
-  text?: string
 }
 
 export interface MeetingDispute {
@@ -206,6 +200,8 @@ export interface MeetingTurn {
   deliveredAt?: number
   deliveryState?: 'prepared' | 'dispatched' | 'accepted' | 'failed'
   minutesVersion?: string
+  /** v3 发言附加信息；旧会议没有 */
+  room?: MeetingTurnRoom
 }
 
 /** 完整发言详情：正文独立存储，仅经 getTurn/readTurns 拉取，不进入整体索引或广播 */
@@ -258,8 +254,10 @@ export interface Meeting {
   deleting?: boolean
   /** 删除尝试失败过（deleting 保留作重启续删依据；UI 据此放开停止/删除重试按钮） */
   deleteFailed?: boolean
-  /** 缺省 = 旧会议 */
-  flow?: 2
+  /** 缺省 = v1；2 = v2；3 = 点子会 / 评审会。v1、v2 只能查看，未结束的只能散会 */
+  flow?: 2 | 3
+  /** v3 进度，flow === 3 时必有 */
+  room?: MeetingRoom
   /** v2 起始轮次：旧会议升级后仅采用该轮及之后的 v2 纪要，不得采用升级前旧纪要 */
   v2StartRound?: number
   /** 结案或等待态落盘后纪要发布失败时标记待补（recover 幂等补发） */
@@ -339,7 +337,8 @@ const MEETING_TRANSITIONS: Record<MeetingActor, Record<MeetingStatus, readonly M
     draft: ['active', 'cancelled'],
     active: ['waiting_user', 'concluded', 'cancelled'],
     waiting_user: ['active', 'concluded', 'cancelled'],
-    concluded: [],
+    // 仅 v3：已结束的会可以回来继续聊
+    concluded: ['waiting_user'],
     cancelled: [],
     failed: ['active', 'cancelled']
   }

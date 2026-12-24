@@ -157,6 +157,11 @@ export function registerTaskIpc(ctx: IpcContext) {
     const meeting = meetingForTask(taskId)
     if (meeting) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '请通过会议主 Issue 插话' }
+      // 会议自己的 Issue 结束后：只留成评论，并说清楚没有派发
+      if (meeting.status === 'concluded') {
+        ctx.issueStore.addComment(meeting.issueId, text, undefined, { meetingId: meeting.id })
+        return { ok: true, warning: '已留成评论，没有派发；想继续请重新打开会议' }
+      }
       return ctx.meetingController.interject(meeting.id, text)
     }
     return ctx.runner.followUp(taskId, text, { ...parsedOptions, origin: 'user' })
@@ -220,6 +225,16 @@ export function registerTaskIpc(ctx: IpcContext) {
     if (children.some((item) => item.status === 'running')) return { ok: false, error: '请先取消运行中的子任务' }
     const observed = [task, ...children]
     const preById = buildTaskLookup(ctx.store.list())
+    // 普通 Issue 的原任务删光时，它开过的会（记录、文档、临时目录、成员会话）一起删。
+    // 任务本身删不掉时（正在做 git 操作）不能先把会删了
+    if (observed.some((item) => item.gitOperation !== undefined)) return { ok: false, error: '任务状态已变化，请重试' }
+    for (const stranded of ctx.meetingController?.strandedByDeleting?.(observed.map((item) => item.id)) ?? []) {
+      const meetingTasks = ctx.store.list().filter((item) => item.meetingId === stranded.id)
+      const removed = await ctx.meetingController.delete(stranded.id)
+      if (!removed.ok) return removed
+      send('meetings:deleted', stranded.id)
+      pruneFamiliesAfterDelete(meetingTasks, preById)
+    }
     // 删除前先取 workdir（索引里没了任务对象就取不到了）
     const workdirs = collectWorktreeReclaims(observed).map((item) => item.worktreePath)
     // 先按捕获身份校验并提交删除，再清理内存会话：校验失败不留任何副作用，
@@ -267,7 +282,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     const meeting = meetingForTask(taskId)
     if (meeting) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '会议内部任务不可独立重跑' }
-      return ctx.meetingController.start(meeting.id)
+      return meeting.status === 'waiting_user' ? ctx.meetingController.resume(meeting.id) : ctx.meetingController.start(meeting.id)
     }
     const task = ctx.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }

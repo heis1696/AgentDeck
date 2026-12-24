@@ -16,6 +16,7 @@ import {
   type MeetingTurnReadQuery,
   type MeetingTurnUpdatePatch
 } from '../shared/meeting'
+import type { MeetingDoc } from '../shared/meeting-room'
 import { isJsonObject } from './persistence'
 
 /**
@@ -69,6 +70,8 @@ export class MeetingStore {
   private readonly backupFile: string
   private readonly preMigrationFile: string
   private readonly bodiesRoot: string
+  private readonly docsRoot: string
+  private readonly scratchRoot: string
   private writeError: Error | null = null
   private data: MeetingIndexDocument = { schemaVersion: MEETING_INDEX_SCHEMA_VERSION, meetings: [], turns: [] }
 
@@ -78,12 +81,15 @@ export class MeetingStore {
     this.backupFile = `${this.file}.bak`
     this.preMigrationFile = path.join(this.dir, 'index.pre-migration.json')
     this.bodiesRoot = path.join(this.dir, 'bodies')
+    this.docsRoot = path.join(this.dir, 'docs')
+    this.scratchRoot = path.join(this.dir, 'scratch')
     fs.mkdirSync(this.bodiesRoot, { recursive: true })
     this.load()
     this.migrateLegacyWatermarks()
     if (!this.writeError) {
       this.recoverPendingBody()
       this.reclaimOrphanBodies()
+      this.reclaimOrphanRooms()
     }
   }
 
@@ -270,7 +276,10 @@ export class MeetingStore {
   get(id: string) { return this.data.meetings.find((meeting) => meeting.id === id) ?? null }
   turns(meetingId: string) { return this.turnsOf(meetingId).sort((a, b) => a.round - b.round || a.id.localeCompare(b.id)) }
 
-  create(input: MeetingCreateInput): Meeting {
+  /** 先拿编号：建会时临时目录和共用文档要在索引记录之前落好 */
+  newMeetingId(): string { return this.id('meeting') }
+
+  create(input: MeetingCreateInput, initial: Partial<Meeting> = {}): Meeting {
     this.assertWritable()
     if (!input.issueId.trim()) throw new Error('issueId 不能为空')
     if (!input.topic.trim()) throw new Error('topic 不能为空')
@@ -309,7 +318,8 @@ export class MeetingStore {
       publicVersion: 0,
       turnVersion: 0,
       createdAt: now,
-      updatedAt: now
+      updatedAt: now,
+      ...initial
     }
     this.data.meetings.push(meeting)
     this.commit(() => { this.data.meetings = this.data.meetings.filter((item) => item !== meeting) })
@@ -558,9 +568,103 @@ export class MeetingStore {
       this.data.turns = snapshotTurns
       throw error
     }
-    // 正文目录在索引提交成功后清理；失败残留的孤儿由下次加载回收
-    if (SAFE_STORAGE_ID.test(id)) fs.rmSync(path.join(this.bodiesRoot, id), { recursive: true, force: true })
+    // 正文目录、共用文档与临时目录在索引提交成功后清理；失败残留的孤儿由下次加载回收
+    if (SAFE_STORAGE_ID.test(id)) {
+      fs.rmSync(path.join(this.bodiesRoot, id), { recursive: true, force: true })
+      try {
+        this.deleteDoc(id)
+        fs.rmSync(path.join(this.scratchRoot, id), { recursive: true, force: true })
+      } catch (error) {
+        console.warn('[MeetingStore] meeting room cleanup deferred', error)
+      }
+    }
     return true
+  }
+
+  /* ---- 团队会议 v3：共用文档与会议临时目录 ---- */
+
+  /** 会议自己的临时目录（评审材料快照、长报告、无工作区时成员的运行目录） */
+  scratchDir(meetingId: string): string {
+    if (!SAFE_STORAGE_ID.test(meetingId)) throw new Error('非法的会议标识')
+    return path.join(this.scratchRoot, meetingId)
+  }
+
+  private docFile(meetingId: string): string | null {
+    return SAFE_STORAGE_ID.test(meetingId) ? path.join(this.docsRoot, `${meetingId}.json`) : null
+  }
+
+  private readDocFile(file: string, meetingId: string): MeetingDoc {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as MeetingDoc
+    if (!isJsonObject(parsed) || parsed.meetingId !== meetingId || !Array.isArray(parsed.entries) || !Array.isArray(parsed.appliedTurnIds)) throw new Error('Invalid meeting document')
+    return parsed
+  }
+
+  getDoc(meetingId: string): MeetingDoc | null {
+    const file = this.docFile(meetingId)
+    if (!file) return null
+    try {
+      return this.readDocFile(file, meetingId)
+    } catch (error) {
+      let restored: MeetingDoc
+      try {
+        restored = this.readDocFile(`${file}.bak`, meetingId)
+      } catch {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+        throw error
+      }
+      try {
+        fs.copyFileSync(`${file}.bak`, file)
+      } catch (restoreError) {
+        console.warn('[MeetingStore] document self-heal deferred', restoreError)
+      }
+      return restored
+    }
+  }
+
+  saveDoc(doc: MeetingDoc): void {
+    this.assertWritable()
+    const file = this.docFile(doc.meetingId)
+    if (!file) throw new Error('非法的会议标识')
+    fs.mkdirSync(this.docsRoot, { recursive: true })
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(doc))
+    fs.renameSync(`${file}.tmp`, file)
+    try {
+      fs.copyFileSync(file, `${file}.bak`)
+    } catch {}
+  }
+
+  deleteDoc(meetingId: string): void {
+    const file = this.docFile(meetingId)
+    if (!file) return
+    for (const target of [file, `${file}.bak`, `${file}.tmp`]) fs.rmSync(target, { force: true })
+  }
+
+  /** 建会失败：清掉还没有索引记录的临时目录和文档 */
+  discardRoom(meetingId: string): void {
+    if (!SAFE_STORAGE_ID.test(meetingId) || this.get(meetingId)) return
+    this.deleteDoc(meetingId)
+    fs.rmSync(path.join(this.scratchRoot, meetingId), { recursive: true, force: true })
+  }
+
+  private reclaimOrphanRooms() {
+    const known = new Set(this.data.meetings.map((meeting) => meeting.id))
+    for (const root of [this.docsRoot, this.scratchRoot]) {
+      let entries: string[]
+      try {
+        entries = fs.readdirSync(root)
+      } catch {
+        continue
+      }
+      for (const name of entries) {
+        const id = root === this.docsRoot ? name.replace(/\.json(\.bak|\.tmp)?$/, '') : name
+        if (!SAFE_STORAGE_ID.test(id) || known.has(id)) continue
+        try {
+          fs.rmSync(path.join(root, name), { recursive: true, force: true })
+        } catch (error) {
+          console.warn('[MeetingStore] orphan meeting room cleanup deferred', error)
+        }
+      }
+    }
   }
 
   reload() {
@@ -574,6 +678,7 @@ export class MeetingStore {
       if (!this.writeError) {
         this.recoverPendingBody()
         this.reclaimOrphanBodies()
+        this.reclaimOrphanRooms()
       }
     } catch (error) {
       this.data = previous

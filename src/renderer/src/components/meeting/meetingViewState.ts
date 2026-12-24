@@ -1,5 +1,4 @@
 import {
-  MEETING_DURATION_EXTENSION_MS,
   MEETING_FLOW_VERSION,
   type Meeting,
   type MeetingBlockingResolution,
@@ -9,6 +8,7 @@ import {
 } from '../../../../shared/meeting'
 import type { Issue, Task, TaskStatus } from '../../../../shared/types'
 import { formatTokenCount } from './meetingSpeech'
+import { isDone, roomStatus } from './meetingRoomModel'
 
 export type MeetingPresentationTone = 'running' | 'wait' | 'done' | 'bad'
 export type MeetingResultTagTone = 'done' | 'wait' | 'rule' | 'bad' | 'running'
@@ -179,10 +179,6 @@ export function resumeGuard(meeting: Meeting, turns: readonly MeetingTurn[]): Re
   if (meeting.stopReason === 'budget' && speechCount >= maxSpeeches) {
     additions.push(`追加 ${(meeting.participants?.length ?? 0) + 2} 次发言`)
   }
-  const activeMs = meeting.activeMs ?? 0
-  if (meeting.maxDurationMs > 0 && activeMs >= meeting.maxDurationMs) {
-    additions.push(`追加 ${Math.round(MEETING_DURATION_EXTENSION_MS / 60_000)} 分钟`)
-  }
   const usedTokens = meeting.usage?.totalTokens ?? 0
   if (meeting.maxTokens !== undefined && usedTokens >= meeting.maxTokens) {
     const step = meeting.tokenBudgetStep ?? meeting.maxTokens
@@ -232,6 +228,15 @@ export function meetingPresentation(meeting: Meeting, nameOf?: (agentId: string)
           status: 'cancelled',
           tone: 'wait'
         }
+  }
+
+  if (meeting.flow === 3 && meeting.room) {
+    if (isDone(meeting)) return { label: '已结束', detail: '会议已结束', status: 'done', tone: 'done' }
+    const detail = roomStatus(meeting, null, [], resolveName).text
+    if (meeting.status === 'failed') return { label: '执行失败', detail, status: 'failed', tone: 'bad' }
+    if (meeting.status === 'draft') return { label: '待开始', detail, status: 'queued', tone: 'wait' }
+    if (meeting.status === 'waiting_user') return { label: '等你决定', detail, status: 'queued', tone: 'wait' }
+    return { label: meeting.pauseRequested ? '正在暂停' : '进行中', detail, status: 'running', tone: 'running' }
   }
 
   const minutes = meeting.minutes ?? []

@@ -1,17 +1,17 @@
 /**
- * 独立会议详情页（团队会议 v2：一句话状态 + 并行成员栏 + 分歧裁定结论卡 + 可折叠发言记录 + 插话框 + 固定成员执行侧栏）。
+ * 会议详情页入口：flow 3（点子会 / 评审会）走 MeetingRoomView；
+ * 旧版（v1 / v2）会议只读——看发言、纪要、成员执行，外加散会与删除。
  *
- * 生命周期与安全保证：
- * - 控制按钮全部走 meetings API 并尊重主进程结果；start/resume 的 IPC 要等整场会议结束才返回——
- *   转入 active 即释放自身占用，绝不因此禁用停止/散会/插话；
- * - stopState 优先于普通终态（停止受阻即使 status=cancelled 也不显示停止成功）；
- * - 迟到的控制响应一律先核对会议 id（meetingIdRef）再落地，不覆盖新会议，不清空发送期间编辑的新插话；
+ * 旧版页面的安全保证：
+ * - 散会与删除走 meetings API 并尊重主进程结果；stopState 优先于普通终态
+ *   （停止受阻即使 status=cancelled 也不显示停止成功）；
+ * - 迟到的控制响应一律先核对会议 id（meetingIdRef）再落地，不覆盖新会议；
  * - 侧栏按会议 root 显式 ui.dock.open，默认不抢开；用户关闭后任何事件都不重开，保留显式重开入口；
  *   删除成功后清空本会议 dock 桶与选择缓存。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { MessageSquare, Pause, Play, Square, Trash2 } from 'lucide-react'
-import type { Meeting, MeetingRulingInput, MeetingTurnDetail } from '../../../../shared/meeting'
+import { MessageSquare, Square, Trash2 } from 'lucide-react'
+import type { Meeting } from '../../../../shared/meeting'
 import type { AgentInfo, IpcResult } from '../../../../shared/contracts'
 import type { Task } from '../../../../shared/types'
 import { bridge } from '../../api'
@@ -29,8 +29,7 @@ import {
   meetingPresentation,
   meetingResultTag,
   meetingRootId,
-  meetingStageLabel,
-  resumeGuard
+  meetingStageLabel
 } from './meetingViewState'
 import {
   CHAIR_RESPONSE_VERDICT_LABEL,
@@ -50,16 +49,25 @@ import {
   meetingMemberItemId,
   meetingTurnContextLabel
 } from './MeetingMemberPane'
+import { MeetingRoomView } from './MeetingRoomView'
 import '../../polish/meeting-detail.css'
 
 const INVESTIGATION_PREFIX = 'meeting-investigation:'
 
-export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
+interface MeetingDetailProps {
   meeting: Meeting
   tasks: Task[]
   onDeleted?: (meetingId: string) => void
   embedded?: boolean
-}) {
+}
+
+export function MeetingDetail(props: MeetingDetailProps) {
+  return props.meeting.flow === 3 && props.meeting.room
+    ? <MeetingRoomView key={props.meeting.id} {...props} />
+    : <LegacyMeetingDetail {...props} />
+}
+
+function LegacyMeetingDetail({ meeting, tasks, onDeleted, embedded = false }: MeetingDetailProps) {
   const meetingId = meeting.id
   const rootId = meetingRootId(meetingId)
   const meetingIdRef = useRef(meetingId)
@@ -91,7 +99,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   const round = currentMeetingRound(meeting, turns)
   const latestMinutes = meeting.minutes.length ? meeting.minutes[meeting.minutes.length - 1] ?? null : null
   const memberItemId = meetingMemberItemId(meetingId)
-  const guard = useMemo(() => resumeGuard(meeting, turns), [meeting, turns])
 
   // 并行发言实时计时器：仅在 active 且有在途成员时每秒刷新
   const [now, setNow] = useState(() => Date.now())
@@ -112,42 +119,18 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   useEffect(() => {
     if (pendingRef.current && pendingRef.current.meetingId !== meeting.id) setPendingFor(null)
   }, [meeting.id])
-  useEffect(() => {
-    return bridge.meetings.onUpdated((next) => {
-      const current = pendingRef.current
-      if (next.id !== meeting.id || current?.meetingId !== next.id) return
-      if ((current.name === 'start' || current.name === 'resume')
-        && (next.status === 'active' || next.status === 'concluded' || next.status === 'cancelled' || next.status === 'failed')) {
-        setPendingFor(null)
-      }
-    })
-  }, [meeting.id])
-
   const pendingName = pending && pending.meetingId === meetingId ? pending.name : null
-  const shortBusy = pendingName === 'pause' || pendingName === 'stop' || pendingName === 'delete' || pendingName === 'adopt'
+  const shortBusy = pendingName === 'stop' || pendingName === 'delete'
 
-  const runLongControl = async (name: 'start' | 'resume', action: () => Promise<IpcResult>, failureLabel: string) => {
-    const id = meetingIdRef.current
-    if (pendingRef.current?.meetingId === id && pendingRef.current.name === name) return
-    setPendingFor({ meetingId: id, name })
-    try {
-      const result = await action()
-      if (meetingIdRef.current === id && !result.ok) ui.toast.error(result.error ?? failureLabel)
-    } catch (cause) {
-      if (meetingIdRef.current === id) ui.toast.error(cause instanceof Error ? cause.message : failureLabel)
-    } finally {
-      if (pendingRef.current?.meetingId === id && pendingRef.current?.name === name) setPendingFor(null)
-    }
-  }
   const runControl = async (
-    name: 'pause' | 'stop' | 'delete' | 'adopt',
+    name: 'stop' | 'delete',
     action: () => Promise<IpcResult>,
     failureLabel: string,
     confirmOptions?: Parameters<typeof ui.confirm>[0]
   ) => {
     const id = meetingIdRef.current
     const current = pendingRef.current
-    if (current?.meetingId === id && (current.name === 'pause' || current.name === 'stop' || current.name === 'delete' || current.name === 'adopt')) return
+    if (current?.meetingId === id && (current.name === 'stop' || current.name === 'delete')) return
     if (confirmOptions && !(await ui.confirm(confirmOptions))) return
     if (meetingIdRef.current !== id) return
     setPendingFor({ meetingId: id, name })
@@ -172,14 +155,8 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   const deletingLive = !!meeting.deleting && !meeting.deleteFailed
   const stoppingOrDeleting = deletingLive || meeting.stopState === 'stopping'
   const stopFailed = meeting.stopState === 'failed'
-  const retryAdopt = meeting.status === 'waiting_user' && stopFailed && meeting.stopIntent === 'adopt'
-
-  const canStart = !stoppingOrDeleting && !stopFailed && (meeting.status === 'draft' || meeting.status === 'failed')
-  const canPause = !stoppingOrDeleting && !stopFailed && meeting.status === 'active' && !meeting.pauseRequested
-  const canResume = !stoppingOrDeleting && meeting.status === 'waiting_user'
-  const canAdopt = !stoppingOrDeleting && (meeting.status === 'waiting_user' || (!stopFailed && meeting.status === 'active'))
   const canStop = !deletingLive && meeting.stopState !== 'stopping'
-    && (meeting.status === 'active' || meeting.status === 'waiting_user' || stopFailed)
+    && (meeting.status === 'draft' || meeting.status === 'active' || meeting.status === 'waiting_user' || stopFailed)
   const canDelete = !stoppingOrDeleting && !stopFailed
     && (meeting.status === 'draft' || meeting.status === 'failed' || meeting.status === 'concluded' || meeting.status === 'cancelled')
 
@@ -211,16 +188,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
     return <div className="mtd-pane" role="note">未知的会议分栏内容。</div>
   }, [agents, meeting, tasks, turns])
 
-  // 分歧裁定交互状态（按 meetingId 隔离，切换会议立即复位）
-  const [selectedPositions, setSelectedPositions] = useState<Record<string, string>>({})
-  const [customEditor, setCustomEditor] = useState<{ disputeId: string; text: string } | null>(null)
-  const [rulingBusyKey, setRulingBusyKey] = useState<string | null>(null)
-  const rulingBusyRef = useRef<string | null>(null)
-  const setRulingBusy = (value: string | null) => {
-    rulingBusyRef.current = value
-    setRulingBusyKey(value)
-  }
-
   // 发言记录默认展开/折叠（无结论时展开，waiting_user/concluded 有结论时默认折叠；用户手动操作不被重渲染覆盖）
   const defaultLogOpen = !((meeting.status === 'waiting_user' || meeting.status === 'concluded') && !!latestMinutes)
   const [logOpen, setLogOpen] = useState(defaultLogOpen)
@@ -230,9 +197,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
     if (prevMeetingIdForStateRef.current !== meetingId) {
       prevMeetingIdForStateRef.current = meetingId
       userToggledLogRef.current = false
-      setSelectedPositions({})
-      setCustomEditor(null)
-      setRulingBusy(null)
       setLogOpen(defaultLogOpen)
       return
     }
@@ -240,75 +204,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
       setLogOpen(defaultLogOpen)
     }
   }, [meetingId, defaultLogOpen])
-
-  const ruleDispute = async (disputeId: string, input: MeetingRulingInput) => {
-    const id = meetingIdRef.current
-    if (rulingBusyRef.current) return
-    const ruleFn = bridge?.meetings?.rule
-    if (typeof ruleFn !== 'function') {
-      ui.toast.error('当前运行环境暂不支持裁定分歧（请重启以加载新版 preload）')
-      return
-    }
-    const key = `${id}:${disputeId}`
-    setRulingBusy(key)
-    try {
-      const result = await ruleFn(id, disputeId, input)
-      if (meetingIdRef.current !== id) return
-      if (!result.ok) {
-        ui.toast.error(result.error ?? '裁定提交失败')
-      } else {
-        setCustomEditor((cur) => (cur?.disputeId === disputeId ? null : cur))
-      }
-    } catch (cause) {
-      if (meetingIdRef.current === id) ui.toast.error(cause instanceof Error ? cause.message : '裁定提交失败')
-    } finally {
-      if (rulingBusyRef.current === key) setRulingBusy(null)
-    }
-  }
-
-  const adoptMeeting = () => {
-    if (typeof bridge?.meetings?.adopt !== 'function') {
-      ui.toast.error('当前运行环境暂不支持提前散会（请重启以加载新版 preload）')
-      return
-    }
-    void runControl('adopt', () => bridge.meetings.adopt(meeting.id), '提前散会失败', {
-      title: '按现在的结论散会？',
-      body: '会停止当前在途发言并按现有结论结束会议；未决分歧会原样保留，不会自动裁决或补齐共识。',
-      confirmText: '按现在的结论散会'
-    })
-  }
-
-  const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
-  const approvalBusyRef = useRef<string | null>(null)
-  const setApproval = (value: string | null) => {
-    approvalBusyRef.current = value
-    setApprovalBusy(value)
-  }
-  const decideActionItem = async (index: number, verdict: 'approved' | 'rejected') => {
-    const id = meetingIdRef.current
-    const busyKey = `${id}:${index}:${verdict}`
-    if (approvalBusyRef.current) return
-    if (verdict === 'approved') {
-      const item = latestMinutes?.actionItems[index]
-      if (!item) return
-      const owner = resolveMemberName(item.ownerAgentId)
-      const yes = await ui.confirm({
-        title: '批准并开始执行？',
-        body: `将批准行动项「${item.title}」，负责人：${owner}。批准后会释放已停放的任务并立即开始执行；验收条件：${item.acceptance.length ? item.acceptance.join('；') : '未提供'}。`,
-        confirmText: '批准并开始执行'
-      })
-      if (!yes || meetingIdRef.current !== id) return
-    }
-    setApproval(busyKey)
-    try {
-      const result = await bridge.meetings.approveAction(id, index, verdict)
-      if (meetingIdRef.current === id && !result.ok) ui.toast.error(result.error ?? '行动项审批失败')
-    } catch (cause) {
-      if (meetingIdRef.current === id) ui.toast.error(cause instanceof Error ? cause.message : '行动项审批失败')
-    } finally {
-      if (approvalBusyRef.current === busyKey) setApproval(null)
-    }
-  }
 
   // 页头用量行：v2 显示阶段（进行中）、发言进度、tokens（含「至少」前缀）、用时；绝不显示轮次/水位/上下文版本号
   const isV2 = meeting.flow === 2 || meeting.stage !== undefined || meeting.speechCount !== undefined || meeting.maxSpeeches !== undefined
@@ -343,7 +238,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   const rawDisputes = latestMinutes?.disputes ?? meeting.disputes ?? []
   const visibleDisputes = rawDisputes.filter((dispute) => dispute.status === 'open' || dispute.status === 'ruled')
   const hasResultCard = !!latestMinutes || rawDisputes.length > 0
-  const canRuleDisputes = meeting.status === 'waiting_user' && !stoppingOrDeleting && !stopFailed
 
   const resultTag = meetingResultTag(meeting)
 
@@ -367,7 +261,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   if (legacyObjections.length > 0) extraParts.push(`${legacyObjections.length} 条历史反对`)
   const hasExtraSection = extraParts.length > 0
 
-  const resumeHint = canResume ? (guard.reason ?? guard.budgetAddition ?? null) : null
   const turnMap = useMemo(() => new Map(turns.map((turn) => [turn.id, turn])), [turns])
 
   return (
@@ -384,67 +277,21 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
           }
           actions={
             <>
-              {canStart && (
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={pendingName === 'start'}
-                  data-control="start"
-                  title={meeting.status === 'failed' ? '保留已有发言、上下文与成员会话，从失败阶段继续' : undefined}
-                  onClick={() => void runLongControl('start', () => bridge.meetings.start(meeting.id), '会议启动失败')}
-                >
-                  <Play size={13} aria-hidden="true" /> {meeting.status === 'failed' ? '从失败处继续' : '开始会议'}
-                </button>
-              )}
-              {canResume && (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={pendingName === 'resume' || guard.disabled}
-                  data-control="resume"
-                  title={guard.reason ?? guard.budgetAddition ?? undefined}
-                  onClick={() => void runLongControl('resume', () => bridge.meetings.resume(meeting.id), '会议继续失败')}
-                >
-                  <Play size={13} aria-hidden="true" /> 继续
-                </button>
-              )}
-              {canPause && (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={shortBusy}
-                  data-control="pause"
-                  onClick={() => void runControl('pause', () => bridge.meetings.pause(meeting.id), '暂停会议失败')}
-                >
-                  <Pause size={13} aria-hidden="true" /> 暂停
-                </button>
-              )}
-              {canAdopt && (
-                <button
-                  type="button"
-                  className={retryAdopt ? 'btn primary' : 'btn'}
-                  disabled={shortBusy}
-                  data-control="adopt"
-                  onClick={adoptMeeting}
-                >
-                  {retryAdopt ? '重试散会' : '按现在的结论散会'}
-                </button>
-              )}
               {canStop && (
                 <button
                   type="button"
                   className="btn danger"
                   disabled={shortBusy}
                   data-control="stop"
-                  title={stopFailed && meeting.status !== 'waiting_user' ? '上一次停止未取得退出确认，可重试' : '停止整场会议并等待退出确认'}
+                  title={stopFailed ? '上一次停止未取得退出确认，可重试' : '停止整场会议并等待退出确认'}
                   onClick={() => void runControl('stop', () => bridge.meetings.cancel(meeting.id), '停止失败：会议仍未取得退出确认，可重试', {
-                    title: '停止整场会议？',
-                    body: '会停止当前会议及全部成员与调查执行，并等待退出确认；会议会标为已取消，行动项将不能再批准；独立咨询办公室不在停止范围。已产生的发言和纪要保留。',
+                    title: '散会？',
+                    body: '会停止当前会议及全部成员与调查执行，并等待退出确认；会议会标为已取消；独立咨询办公室不在停止范围。已产生的发言和纪要保留。',
                     danger: true,
-                    confirmText: '停止会议'
+                    confirmText: '散会'
                   })}
                 >
-                  <Square size={12} aria-hidden="true" /> {stopFailed && meeting.status !== 'waiting_user' ? '重试停止' : '停止'}
+                  <Square size={12} aria-hidden="true" /> {stopFailed ? '重试停止' : '散会'}
                 </button>
               )}
               {canDelete && (
@@ -469,6 +316,7 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
 
         <div className="mtd-scroll">
           <div className="mtd-col">
+            <p className="mtd-legacy" data-legacy-meeting>旧版会议，只能查看或散会</p>
             <div className="mtd-now-wrap">
               <div
                 className="mtd-now"
@@ -481,9 +329,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
                 <i className="mtd-now-dot" aria-hidden="true" />
                 <span>{presentation.detail}</span>
               </div>
-              {resumeHint && (
-                <div className="mtd-now-hint" data-resume-hint>{resumeHint}</div>
-              )}
             </div>
 
             <div className="mtd-members" role="group" aria-label="参会成员" data-members>
@@ -579,13 +424,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
                 {visibleDisputes.length > 0 && (
                   <div className="mtd-disputes" data-disputes>
                     {visibleDisputes.map((dispute) => {
-                      const selectedAgentId = selectedPositions[dispute.id]
-                      const hasValidSelection = !!selectedAgentId && dispute.positions.some((pos) => pos.agentId === selectedAgentId)
-                      const busy = rulingBusyKey === `${meeting.id}:${dispute.id}`
-                      const isCustomOpen = customEditor?.disputeId === dispute.id
-                      const customText = isCustomOpen ? customEditor.text : ''
-                      const isInteractive = dispute.status === 'open' && canRuleDisputes
-
                       return (
                         <div className="mtd-dispute" key={dispute.id} data-dispute-id={dispute.id} data-dispute-status={dispute.status}>
                           <div className="mtd-dispute-head">
@@ -601,31 +439,12 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
 
                           {dispute.positions.length > 0 && (
                             <div className="mtd-positions">
-                              {dispute.positions.map((pos) => {
-                                const memberName = resolveMemberName(pos.agentId)
-                                const isSelected = selectedAgentId === pos.agentId
-                                return isInteractive ? (
-                                  <button
-                                    key={pos.agentId}
-                                    type="button"
-                                    className="mtd-position"
-                                    data-position-agent={pos.agentId}
-                                    aria-pressed={isSelected}
-                                    onClick={() => setSelectedPositions((prev) => ({
-                                      ...prev,
-                                      [dispute.id]: prev[dispute.id] === pos.agentId ? '' : pos.agentId
-                                    }))}
-                                  >
-                                    <b>{memberName}：{pos.stance}</b>
-                                    {pos.evidence && <span>{pos.evidence}</span>}
-                                  </button>
-                                ) : (
-                                  <div key={pos.agentId} className="mtd-position is-readonly" data-position-agent={pos.agentId}>
-                                    <b>{memberName}：{pos.stance}</b>
-                                    {pos.evidence && <span>{pos.evidence}</span>}
-                                  </div>
-                                )
-                              })}
+                              {dispute.positions.map((pos) => (
+                                <div key={pos.agentId} className="mtd-position is-readonly" data-position-agent={pos.agentId}>
+                                  <b>{resolveMemberName(pos.agentId)}：{pos.stance}</b>
+                                  {pos.evidence && <span>{pos.evidence}</span>}
+                                </div>
+                              ))}
                             </div>
                           )}
 
@@ -648,79 +467,6 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
                               {dispute.recommendation && <span>主持人建议：{dispute.recommendation}</span>}
                               {dispute.consequence && <span className="mtd-meta-text">{dispute.recommendation ? ` ${dispute.consequence}` : dispute.consequence}</span>}
                             </div>
-                          )}
-
-                          {isInteractive && (
-                            <>
-                              <div className="mtd-row">
-                                {dispute.recommendation?.trim() && (
-                                  <button
-                                    type="button"
-                                    className="btn primary"
-                                    disabled={busy}
-                                    data-rule-recommendation={dispute.id}
-                                    onClick={() => void ruleDispute(dispute.id, { choice: 'recommendation' })}
-                                  >
-                                    采纳建议
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  disabled={busy || !hasValidSelection}
-                                  data-rule-position={dispute.id}
-                                  onClick={() => hasValidSelection && void ruleDispute(dispute.id, { choice: 'position', agentId: selectedAgentId })}
-                                >
-                                  采纳选中的一方
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn quiet"
-                                  disabled={busy}
-                                  aria-expanded={isCustomOpen}
-                                  data-rule-custom-toggle={dispute.id}
-                                  onClick={() => setCustomEditor((cur) => (cur?.disputeId === dispute.id ? null : { disputeId: dispute.id, text: '' }))}
-                                >
-                                  写下我的决定
-                                </button>
-                              </div>
-
-                              {isCustomOpen && (
-                                <div className="mtd-custom-ruling">
-                                  <input
-                                    type="text"
-                                    className="mtd-custom-input"
-                                    aria-label={`为分歧「${dispute.question}」写下决定`}
-                                    placeholder="输入你的最终决定…"
-                                    value={customText}
-                                    data-rule-custom-input={dispute.id}
-                                    onChange={(event) => setCustomEditor({ disputeId: dispute.id, text: event.target.value })}
-                                    onKeyDown={(event) => {
-                                      if (event.key !== 'Enter' || event.nativeEvent.isComposing || !customText.trim() || busy) return
-                                      event.preventDefault()
-                                      void ruleDispute(dispute.id, { choice: 'custom', text: customText.trim() })
-                                    }}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="btn primary"
-                                    disabled={busy || !customText.trim()}
-                                    data-rule-custom-submit={dispute.id}
-                                    onClick={() => void ruleDispute(dispute.id, { choice: 'custom', text: customText.trim() })}
-                                  >
-                                    确认决定
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn quiet"
-                                    disabled={busy}
-                                    onClick={() => setCustomEditor(null)}
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              )}
-                            </>
                           )}
 
                           {dispute.status === 'ruled' && dispute.ruling && (
@@ -749,27 +495,13 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
                     <h2>行动项</h2>
                     {actionItems.map((item, index) => {
                       const owner = resolveMemberName(item.ownerAgentId)
-                      const busy = approvalBusy === `${meeting.id}:${index}:approved` || approvalBusy === `${meeting.id}:${index}:rejected`
                       return (
                         <div className="mtd-item" key={`${item.title}-${index}`} data-action-item={index}>
                           <div className="mtd-item-copy">
                             <div>{item.title}</div>
                             <small>{owner}负责{item.acceptance.length ? `。验收：${item.acceptance.join('；')}` : ''}</small>
                           </div>
-                          {meeting.status === 'concluded' && (
-                            item.approval === 'pending' ? (
-                              <div className="mtd-row">
-                                <button type="button" className="btn" disabled={busy} data-action-approve={index} onClick={() => void decideActionItem(index, 'approved')}>
-                                  批准并开始
-                                </button>
-                                <button type="button" className="btn quiet" disabled={busy} data-action-reject={index} title="拒绝行动项，不会启动任务" onClick={() => void decideActionItem(index, 'rejected')}>
-                                  拒绝
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="mtd-tag">{item.approval === 'approved' ? '已批准并已启动' : '已拒绝（未启动）'}</span>
-                            )
-                          )}
+                          {item.approval !== 'pending' && <span className="mtd-tag">{item.approval === 'approved' ? '已批准并已启动' : '已拒绝（未启动）'}</span>}
                         </div>
                       )
                     })}
@@ -897,107 +629,8 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
           </div>
         </div>
 
-        <MeetingComposer key={meeting.id} meeting={meeting} deletingLive={deletingLive} />
       </div>
       <SideDock key={meeting.id} taskId={rootId} tasks={tasks} onOpen={() => {}} renderTask={renderDockTask} />
     </div>
-  )
-}
-
-/** 底部插话输入：active（含暂停中）与 waiting_user 都可用；草稿修订号防迟到响应误清 */
-function MeetingComposer({ meeting, deletingLive }: { meeting: Meeting; deletingLive: boolean }) {
-  const meetingId = meeting.id
-  const meetingIdRef = useRef(meetingId)
-  meetingIdRef.current = meetingId
-  const [note, setNote] = useState('')
-  const noteRevision = useRef(0)
-  const sendingRef = useRef(false)
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  const canInterject = (meeting.status === 'active' || meeting.status === 'waiting_user')
-    && !meeting.stopState
-    && !deletingLive
-
-  const deliveryHint = (() => {
-    if (meeting.stopState === 'failed') return '会议记录已保留。'
-    if (meeting.stopState === 'stopping' || deletingLive) return '停止完成前不能插话。'
-    if (meeting.status === 'concluded' || meeting.status === 'cancelled') return '会议已结束。'
-    if (meeting.status === 'draft' || meeting.status === 'failed') return '会议开始后可以补充要求。'
-    if (meeting.status === 'active' && meeting.pauseRequested) return '可以继续写，恢复后会一并回应。'
-    if (meeting.status === 'waiting_user') return '发送后点“继续”，主持人会更新一次结论，多用 1 次发言。'
-    if (meeting.stage === 'triage' || meeting.stage === 'verdict') return '现在发送，下一步会逐条回应。'
-    return '现在发送，主持人归纳时会回应。'
-  })()
-
-  const send = async () => {
-    const text = note.trim()
-    if (!text || sendingRef.current || !canInterject) return
-    const targetId = meetingIdRef.current
-    const submittedRevision = noteRevision.current
-    sendingRef.current = true
-    setSending(true)
-    setError(null)
-    try {
-      const result = await bridge.meetings.interject(targetId, text)
-      if (meetingIdRef.current !== targetId) return
-      if (result.ok) {
-        if (noteRevision.current === submittedRevision) {
-          noteRevision.current += 1
-          setNote('')
-        }
-      } else {
-        setError(result.error ?? '插话发送失败，草稿已保留')
-      }
-    } catch (cause) {
-      if (meetingIdRef.current === targetId) {
-        setError(cause instanceof Error ? cause.message : '插话发送失败，草稿已保留')
-      }
-    } finally {
-      sendingRef.current = false
-      setSending(false)
-    }
-  }
-
-  return (
-    <footer className="mtd-composer" data-meeting-composer={meetingId}>
-      <div className="mtd-composer-row">
-        <textarea
-          id="mtd-chair-note"
-          aria-label="向会议插话"
-          value={note}
-          disabled={!canInterject}
-          placeholder="补充要求或提问，下一步会逐条回应"
-          onChange={(event) => {
-            noteRevision.current += 1
-            setNote(event.target.value)
-            setError(null)
-          }}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-            event.preventDefault()
-            void send()
-          }}
-        />
-        <button
-          type="button"
-          className="btn"
-          disabled={!canInterject || sending || !note.trim()}
-          data-interject-send
-          onClick={() => void send()}
-        >
-          {sending ? '发送中…' : '发送'}
-        </button>
-      </div>
-      <div className="mtd-hint">{deliveryHint}</div>
-      <div
-        className="mtd-delivery"
-        role="status"
-        data-interject-state={sending ? 'pending' : error ? 'error' : 'idle'}
-        data-tone={error ? 'error' : sending ? 'live' : undefined}
-      >
-        {error ?? (sending ? '插话发送中…' : '')}
-      </div>
-    </footer>
   )
 }

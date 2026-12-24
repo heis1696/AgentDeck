@@ -280,6 +280,26 @@ const api = {
       meetingRows.push(meeting)
       return settle(meeting)
     },
+    createRoom: (input: { issueId: string; kind: 'idea' | 'review'; topic: string; participants: Array<{ agentId: string }> }) => {
+      const task = store.tasks.find((item) => item.issueId === input.issueId)
+      const meeting = {
+        id: nextId('meet'), issueId: input.issueId, flow: 3, topic: input.topic, status: 'draft',
+        ownsIssue: true, containerTaskId: task?.id, participants: input.participants.map((item) => ({ ...item, role: 'member' })),
+        room: {
+          kind: input.kind, step: input.kind === 'idea' ? 'questions' : 'first', section: { kind: 'first', n: 1 }, lapsLeft: 0,
+          seats: input.participants.map((item) => ({ agentId: item.agentId, state: 'waiting' })), parallel: true, questions: [], sources: [],
+          docRevision: 0, docTitle: input.topic, counts: { total: 0, user: 0, agreed: 0, objected: 0, pending: 0 }
+        },
+        minutes: [], pendingChairNotes: [], round: 0, maxDurationMs: 0, noProgress: 0, noProgressCap: 2, failures: 0,
+        maxRounds: 6, maxInnerTurns: 3, createdAt: Date.now(), updatedAt: Date.now(), turnVersion: 0
+      } as unknown as Meeting
+      if (task) { task.meetingId = meeting.id; task.meetingTaskRole = 'container' }
+      meetingRows.push(meeting)
+      return settle(meeting)
+    },
+    getDoc: () => settle(null),
+    act: () => settle({ ok: true }),
+    exportDoc: () => settle({ ok: true }),
     readTurns: (id: string) => settle({ meetingId: id, turns: [], latestVersion: 0, hasMore: false }),
     getTurn: () => settle(null),
     memberExecutions: () => settle(null),

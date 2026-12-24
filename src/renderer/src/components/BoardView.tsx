@@ -605,7 +605,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <time className="board-updated" dateTime={new Date(updatedAt(node)).toISOString()} title={new Date(updatedAt(node)).toLocaleString()}>{relativeBoardTime(updatedAt(node), now)}</time>
         </div>
         {parked && <button type="button" className="btn board-card-start" disabled={starting === task.id} onClick={() => void startTask(task.id)}>▶ 启动</button>}
-        {entry.depth === 0 && (meeting ? meeting.status === 'failed' : !navigationOnly && (task.status === 'failed' || task.status === 'cancelled')) && (
+        {entry.depth === 0 && (meeting ? meeting.flow === 3 && meeting.status === 'failed' : !navigationOnly && (task.status === 'failed' || task.status === 'cancelled')) && (
           <button
             type="button"
             className="btn board-card-start"

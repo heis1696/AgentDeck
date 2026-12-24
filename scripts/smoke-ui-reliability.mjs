@@ -216,20 +216,21 @@ try {
   assert.equal(completion.getAttribute('aria-invalid'), null)
   assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
   await click(host.querySelectorAll('.workspace-types button')[2])
-  const meetingSelects = () => [...host.querySelectorAll('.meeting-picker .mt-seat select')]
-  assert.equal(meetingSelects().length, 2)
-  assert.equal(host.querySelector('.meeting-picker .mt-error[role="alert"]'), null)
-  assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
-  const firstSeatAgent = meetingSelects()[0].value
-  const secondSeatAgent = meetingSelects()[1].value
-  await choose(meetingSelects()[1], firstSeatAgent)
-  assert(host.querySelector('.meeting-picker .mt-error[role="alert"]')?.textContent.includes('不能重复'))
-  assert(meetingSelects().every((select) => select.getAttribute('aria-invalid') === 'true'))
-  assert(host.querySelector('.workspace-actions .primary').disabled)
-  await choose(meetingSelects()[1], secondSeatAgent)
-  assert.equal(host.querySelector('.meeting-picker .mt-error[role="alert"]'), null)
-  assert(meetingSelects().every((select) => select.getAttribute('aria-invalid') === null))
-  assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
+  await act(async () => {})
+  // 团队会议是另一张表单：默认两位成员；删到一位就不能开始，说明原因
+  const seats = () => [...host.querySelectorAll('.mc-p[data-seat]')]
+  const start = () => host.querySelector('[data-meeting-start]')
+  assert.equal(seats().length, 2)
+  assert(start().disabled, '没写想法不能开始')
+  await fill(host.querySelector('.mc-idea'), 'Fixture idea')
+  assert.equal(start().disabled, false)
+  await click(seats()[0].querySelector('.mc-x'))
+  assert(start().disabled)
+  assert(host.querySelector('.mc-start').textContent.includes('至少要 2 个人'))
+  const add = host.querySelector('.mc-p.is-add select')
+  await choose(add, add.options[1].value)
+  assert.equal(seats().length, 2)
+  assert.equal(start().disabled, false)
   await unmount()
   console.log('PASS real Workspace: directory retry, completion requirements and meeting participant validation')
 

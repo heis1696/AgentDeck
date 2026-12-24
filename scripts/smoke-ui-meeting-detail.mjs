@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 /**
- * 会议详情页真实 React DOM 冒烟：真实 MeetingDetail / MeetingMemberPane / SideDock
- * 挂在 jsdom + 独立 meetings 夹具桥（只伪造 readTurns/getTurn/memberExecutions 与
- * meetings 控制结果，不解析兼容评论标题）上，覆盖：
+ * 旧版会议（v1 / v2）详情页真实 React DOM 冒烟：旧会议只能查看、散会、删除。
+ * 真实 MeetingDetail / MeetingMemberPane / SideDock 挂在 jsdom + 独立 meetings 夹具桥
+ * （只伪造 readTurns/getTurn/memberExecutions 与控制结果，不解析兼容评论标题）上，覆盖：
  *  - 初次全量分页（增量不带旧序号下界）、实名时间线、完整 Markdown 正文与缺正文明确缺失；
  *  - 固定所选成员不随他人发言切走；显式跟随只跟正式发言，手动选择退出跟随；
  *  - 旧发言按 getTurn 的 Task/Run/Turn 确切定位，缺关联不回退成员最新 Run；
  *  - 关闭侧栏后事件不能重开；重开/跨挂载恢复本会议选择，不串其他会议；
  *  - memberExecutions 乱序与卸载防护；
- *  - 真实停止/删除/插话控制错误、start/resume 长等待不禁用停止、迟到响应不清新草稿；
- *  - v2 并行发言计时、pauseRequested、pendingExits 退出展示、三种分歧裁定与理由、
- *    提前散会 adopt 确认与错误保护、waiting_user 插话与回应不露 turnId、resumeGuard 与预算追加、
- *    行动项仅 concluded 后可审批、旧会议兼容、协议 JSON 清洗与侧栏原文查看。
+ *  - 停止/删除的真实控制错误；页面上没有启动、继续、暂停、插话、裁定、批准入口；
+ *  - v2 并行发言计时、pendingExits 退出展示、分歧与纪要只读展示、协议 JSON 清洗与侧栏原文查看。
  *
+ * 点子会 / 评审会（flow 3）的界面见 smoke-ui-meeting-room.mjs。
  * Run directly with: node scripts/smoke-ui-meeting-detail.mjs
  * 已由集成侧注册到 package.json 的 smoke:ui。
  */
@@ -556,7 +555,7 @@ try {
   await settle()
   await click(host.querySelector('[data-control="stop"]'))
   const stopDialog = () => document.querySelector('.confirm-dialog')
-  check(!!stopDialog() && stopDialog().textContent.includes('停止整场会议') && stopDialog().textContent.includes('独立咨询办公室'), '停止确认说明整场范围且不含咨询办公室')
+  check(!!stopDialog() && stopDialog().textContent.includes('散会') && stopDialog().textContent.includes('独立咨询办公室'), '散会确认说明整场范围且不含咨询办公室')
   check(callLog.cancel.length === 0, '确认前不调用停止')
   await click([...stopDialog().querySelectorAll('.dialog-footer .btn')][0])
   await settle()
@@ -569,32 +568,21 @@ try {
     '停止失败如实报错（不显示停止成功）')
   check(banner() === '讨论中', '停止失败后横幅仍是讨论中')
 
-  section('start/resume 长等待不禁用停止/散会')
-  resumeScript = ['hang']
-  writeMeetingSelection('meeting_d', null)
-  seedMeeting(makeMeeting('meeting_d', { status: 'waiting_user' }), turnsOf('meeting_d'))
-  await unmount()
-  await mount('meeting_d', taskList())
-  await settle()
-  await click(host.querySelector('[data-control="resume"]'))
-  await settle(3)
-  check(host.querySelector('[data-control="resume"]')?.disabled === true, '继续点击后自身禁用（IPC 等整场结束）')
-  check(host.querySelector('[data-control="stop"]')?.disabled === false, 'resume 等待期间停止仍可用')
-  check(host.querySelector('[data-control="adopt"]')?.disabled === false, 'resume 等待期间按现在的结论散会仍可用')
-  await broadcast('meeting_d', { status: 'active' })
-  check(host.querySelector('[data-control="resume"]') === null && host.querySelector('[data-control="pause"]') !== null,
-    '转入 active 后释放继续占用（不等 IPC 返回）')
-  check(host.querySelector('[data-control="stop"]')?.disabled === false, 'active 后停止仍可用')
-  startScript = ['hang']
-  writeMeetingSelection('meeting_e', null)
+  section('旧版会议只读：没有启动、继续、暂停、插话与裁定入口')
+  const RETIRED = '[data-control="start"], [data-control="resume"], [data-control="pause"], [data-control="adopt"], [data-interject-send], textarea, [data-rule-recommendation], [data-rule-position], [data-rule-custom-toggle], [data-action-approve], [data-action-reject], [data-meeting-control]'
+  for (const status of ['draft', 'active', 'waiting_user', 'failed']) {
+    writeMeetingSelection('meeting_e', null)
+    seedMeeting(makeMeeting('meeting_e', { status }), [])
+    await unmount()
+    await mount('meeting_e', taskList())
+    await settle()
+    check(!host.querySelector(RETIRED) && !!host.querySelector('[data-legacy-meeting]'), `旧版会议 ${status}：只留查看，写明只能查看或散会`)
+  }
   seedMeeting(makeMeeting('meeting_e', { status: 'draft' }), [])
   await unmount()
   await mount('meeting_e', taskList())
   await settle()
-  await click(host.querySelector('[data-control="start"]'))
-  await settle(3)
-  check(host.querySelector('[data-control="start"]')?.disabled === true && host.querySelector('[data-control="delete"]')?.disabled === false,
-    '启动等待期间开始禁用而删除不受影响')
+  check(host.querySelector('[data-control="stop"]')?.textContent.trim() === '散会' && !!host.querySelector('[data-control="delete"]'), '草稿旧会议可散会、可删除')
 
   section('删除成功清缓存，失败不假删')
   writeMeetingSelection('meeting_d', null)
@@ -618,45 +606,6 @@ try {
   check(ui.dock.state(meetingRootId('meeting_d')).items.length === 0 && readMeetingSelection('meeting_d') === null,
     '删除成功后清空本会议侧栏缓存与选择')
 
-  section('插话：迟到响应不清空期间编辑，草稿跨会议隔离')
-  writeMeetingSelection('meeting_f', null)
-  seedMeeting(makeMeeting('meeting_f'), [
-    makeTurn('meeting_f', { id: 'fx_1', sequence: 1, version: 1, agentId: AGENT_A, status: 'done', body: 'F 会议发言。', speaker: SPEAKER[AGENT_A] })
-  ])
-  await unmount()
-  await mount('meeting_f', taskList())
-  await settle()
-  const note = () => host.querySelector('textarea')
-  interjectScript = ['hang']
-  await fill(note(), '第一条意见')
-  await click(host.querySelector('[data-interject-send]'))
-  await settle(3)
-  check(host.querySelector('[data-interject-state]')?.getAttribute('data-interject-state') === 'pending', '插话发送中显示在途状态')
-  await fill(note(), '发送期间改写的第二条')
-  hangingInterjects[0].resolve({ ok: true })
-  await settle()
-  check(note().value === '发送期间改写的第二条', '迟到的成功响应不清空期间编辑的新插话')
-  interjectScript = [{ ok: false, error: '会议已进入停止流程' }]
-  await click(host.querySelector('[data-interject-send]'))
-  await settle()
-  check(host.querySelector('[data-interject-state]')?.getAttribute('data-interject-state') === 'error' && note().value === '发送期间改写的第二条',
-    '发送失败显示原因并保留草稿')
-  interjectScript = ['hang']
-  await click(host.querySelector('[data-interject-send]'))
-  await settle(3)
-  assert.equal(hangingInterjects.length, 2, '第二条插话在途')
-  await unmount()
-  writeMeetingSelection('meeting_g', null)
-  seedMeeting(makeMeeting('meeting_g', { currentTurn: { agentId: AGENT_A, role: 'reporter', phase: 'report', startedAt: Date.now() } }), [
-    makeTurn('meeting_g', { id: 'gx_1', sequence: 1, version: 1, agentId: AGENT_A, status: 'done', body: 'G 会议发言。', speaker: SPEAKER[AGENT_A] })
-  ])
-  await mount('meeting_g', taskList())
-  await settle()
-  await fill(note(), '新会议里编辑的草稿')
-  hangingInterjects[1].resolve({ ok: true })
-  await settle()
-  check(note().value === '新会议里编辑的草稿', '上一场会议迟到的插话响应不影响新会议草稿')
-
   section('旧会议（无 flow 字段）可读，展示旧发言、旧纪要且已定事项与审批可见')
   writeMeetingSelection('meeting_h', null)
   seedMeeting(makeMeeting('meeting_h', {
@@ -677,33 +626,8 @@ try {
   await click(host.querySelector('#mtd-log > summary'))
   await settle()
   check(text().includes('旧版正式汇报正文。'), '手动展开旧会议发言记录可查看旧发言')
-  await click(host.querySelector('[data-action-reject="0"]'))
-  await settle()
-  check(callLog.approve.some(({ id, verdict }) => id === 'meeting_h' && verdict === 'rejected'), '拒绝直接以 rejected 提交（不启动任务）')
-  await click(host.querySelector('[data-action-approve="0"]'))
-  const approveDialog = () => document.querySelector('.confirm-dialog')
-  check(!!approveDialog() && approveDialog().textContent.includes('释放已停放的任务并立即开始执行'), '批准前显式确认启动后果')
-  check(!callLog.approve.some(({ verdict }) => verdict === 'approved'), '确认前不调用批准')
-  await click([...approveDialog().querySelectorAll('.dialog-footer .btn')][1])
-  await settle()
-  check(callLog.approve.some(({ id, verdict }) => id === 'meeting_h' && verdict === 'approved'), '确认后以 approved 提交')
-
-  section('会议插话键盘：Enter 发送，Shift/IME 不误发')
-  seedMeeting(makeMeeting('meeting_keyboard', { status: 'active' }), [])
-  await mount('meeting_keyboard', taskList())
-  await settle()
-  const composer = host.querySelector('textarea')
-  await fill(composer, '键盘发送的主席要求')
-  const interjectBefore = callLog.interject.length
-  await act(async () => {
-    composer.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }))
-    composer.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))
-    await sleep()
-  })
-  check(callLog.interject.length === interjectBefore, 'Shift+Enter 与 IME 组合 Enter 不误发插话')
-  await act(async () => { composer.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await sleep() })
-  check(callLog.interject.at(-1)?.id === 'meeting_keyboard' && callLog.interject.at(-1)?.note === '键盘发送的主席要求', 'Enter 按当前会议范围发送插话')
-  check(composer.value === '', '未编辑的新草稿仅在发送成功后清空')
+  check(!!host.querySelector('[data-action-item="0"]') && !host.querySelector('[data-action-approve="0"]') && !host.querySelector('[data-action-reject="0"]'),
+    '旧纪要的行动项只展示，没有批准或拒绝入口')
 
   // ==================== v2 新增真实 DOM 回归断言 ====================
 
@@ -753,11 +677,9 @@ try {
   })
   check(banner() === '正在暂停' && host.querySelector('.mtd-now')?.textContent.includes('正在暂停：不会再有新发言，等 2 位说完当前这段'),
     'pauseRequested 立即显示暂停说明并标明等几位说完')
-  check(host.querySelector('[data-control="pause"]') === null, 'pauseRequested 时隐藏暂停按钮')
+  check(host.querySelector('[data-control="pause"]') === null, '旧版会议没有暂停按钮')
   check(host.querySelector('.mtd-meta-text')?.textContent === '独立发言阶段，已用 1/8 次发言，至少 21k tokens',
     'tokensReported=false 时显示「至少 21k tokens」')
-  check(host.querySelector('#mtd-chair-note')?.disabled === false && host.querySelector('.mtd-hint')?.textContent.includes('可以继续写'),
-    '暂停中仍允许插话')
 
   await broadcast('meeting_v2_live', {
     status: 'cancelled',
@@ -770,8 +692,6 @@ try {
   check(host.querySelector(`[data-member="${V2_N}"]`)?.textContent.includes('等待退出')
     && host.querySelector(`[data-member="${V2_A}"]`)?.textContent.includes('已退出'),
     'stopping 按 pendingExits 在成员卡区分等待退出与已退出')
-  check(host.querySelector('#mtd-chair-note')?.disabled === true && host.querySelector('.mtd-hint')?.textContent.includes('停止完成前不能插话'),
-    '停止中禁用插话框')
 
   await broadcast('meeting_v2_live', {
     stopState: 'failed',
@@ -783,7 +703,7 @@ try {
     '停止受阻按 pendingExits 在成员卡区分未确认退出与已退出')
   check(host.querySelector('[data-control="stop"]')?.textContent.includes('重试停止'), '停止受阻显示重试停止按钮')
 
-  section('v2 4-8: 三种裁定、提前散会、waiting_user 插话、resumeGuard 与行动项审批时机')
+  section('v2 4-8: 分歧与纪要只读展示')
   writeMeetingSelection('meeting_v2_wait', null)
   const disputesFixture = [
     {
@@ -863,8 +783,6 @@ try {
 
   check(host.querySelector('#mtd-log')?.open === false, 'waiting_user 有结论时默认折叠发言记录')
   check(host.querySelector(`[data-member="${V2_N}"]`)?.textContent.includes('未能发言，已跳过'), 'absentees 成员卡显示未能发言已跳过')
-  check(!!host.querySelector('[data-rule-recommendation="D1"]') && !host.querySelector('[data-rule-recommendation="D2"]'),
-    '有 recommendation 时显示采纳建议，无 recommendation 时隐藏采纳建议')
   check(host.querySelector('[data-dispute-responses="D1"]')?.textContent.includes('接受建议')
     && host.querySelector('[data-dispute-responses="D1"]')?.textContent.includes('坚持原立场')
     && host.querySelector('[data-dispute-responses="D1"]')?.textContent.includes('仍担心极端并发触发限流'),
@@ -874,23 +792,7 @@ try {
     && host.querySelector('[data-dispute-responses="D3"]')?.textContent.includes('希望界面精简'),
     '已裁定分歧显示裁定内容并保留各方立场与回应理由')
 
-  // 三种裁定调用验证
-  check(host.querySelector('[data-rule-position="D1"]')?.disabled === true, '未选择立场时「采纳选中的一方」禁用')
-  await click(host.querySelector('[data-dispute-id="D1"] [data-position-agent="v2_n"]'))
-  check(host.querySelector('[data-dispute-id="D1"] [data-position-agent="v2_n"]')?.getAttribute('aria-pressed') === 'true'
-    && host.querySelector('[data-rule-position="D1"]')?.disabled === false,
-    '选中立场后按钮呈按下态并启用「采纳选中的一方」')
-  await click(host.querySelector('[data-rule-position="D1"]'))
-  await click(host.querySelector('[data-rule-recommendation="D1"]'))
-  await click(host.querySelector('[data-rule-custom-toggle="D2"]'))
-  await fill(host.querySelector('[data-rule-custom-input="D2"]'), '上限设为 2N+2')
-  await click(host.querySelector('[data-rule-custom-submit="D2"]'))
-  check(callLog.rule.some((r) => r.disputeId === 'D1' && r.input.choice === 'position' && r.input.agentId === V2_N),
-    'position 裁定传入准确 disputeId 与 agentId')
-  check(callLog.rule.some((r) => r.disputeId === 'D1' && r.input.choice === 'recommendation'),
-    'recommendation 裁定传入准确 choice')
-  check(callLog.rule.some((r) => r.disputeId === 'D2' && r.input.choice === 'custom' && r.input.text === '上限设为 2N+2'),
-    'custom 裁定传入准确 text')
+  check(!host.querySelector(RETIRED) && !!host.querySelector('[data-dispute-id="D1"] .mtd-position.is-readonly'), '未决分歧只读展示，没有裁定入口')
 
   // chairResponses 原文展示且不露 turnId
   check(host.querySelector('[data-chair-responses]')?.textContent.includes('费用要看得见')
@@ -898,65 +800,15 @@ try {
     && !text().includes(chairTurnId),
     'chairResponses 展示插话原文与结果且绝不暴露 turnId')
 
-  // waiting_user 可插话 + 行动项按钮隐藏
-  check(host.querySelector('#mtd-chair-note')?.disabled === false, 'waiting_user 时允许发送插话')
-  await fill(host.querySelector('#mtd-chair-note'), '再补充一条预算要求')
-  await click(host.querySelector('[data-interject-send]'))
-  await settle()
-  check(callLog.interject.at(-1)?.id === 'meeting_v2_wait' && callLog.interject.at(-1)?.note === '再补充一条预算要求',
-    'waiting_user 时点击发送成功调用 meetings.interject')
-  check(!!host.querySelector('[data-action-item="0"]')
-    && host.querySelector('[data-action-approve="0"]') === null
-    && host.querySelector('[data-action-reject="0"]') === null,
-    'waiting_user 时展示行动项内容但隐藏批准/拒绝按钮')
+  check(!!host.querySelector('[data-action-item="0"]'), '行动项内容只读展示')
 
-  // resumeGuard 禁用与解除 + 三种预算追加提示
-  check(host.querySelector('[data-control="resume"]')?.disabled === true
-    && host.querySelector('[data-resume-hint]')?.textContent.includes('补充要求'),
-    'verdictCompletedRound===round 且无未回应插话时禁用继续并说明原因')
-  await act(async () => {
-    turnStore.get('meeting_v2_wait').push(makeTurn('meeting_v2_wait', {
-      id: 'ch_new_unanswered', sequence: 2, version: 2, agentId: 'user', purpose: 'chair', phase: 'verdict', status: 'done', body: '新插话', speaker: SPEAKER.user
-    }))
-  })
-  await broadcast('meeting_v2_wait', {})
-  check(host.querySelector('[data-control="resume"]')?.disabled === false, '有未回应插话后继续按钮启用')
-
-  await broadcast('meeting_v2_wait', {
-    verdictCompletedRound: undefined,
-    stopReason: 'budget',
-    speechCount: 8,
-    maxSpeeches: 8,
-    activeMs: 3_600_000,
-    maxDurationMs: 3_600_000,
-    maxTokens: 100_000,
-    tokenBudgetStep: 50_000,
-    usage: { totalTokens: 100_000, costUsd: 1, tokensReported: true, costReported: true }
-  })
-  const budgetHint = host.querySelector('[data-resume-hint]')?.textContent ?? ''
-  check(budgetHint.includes('追加 5 次发言') && budgetHint.includes('追加 20 分钟') && budgetHint.includes('追加 50k tokens'),
-    '发言/时长/token 三种预算触顶时准确提示追加额度')
-
-  // adopt 确认与失败保护
-  await click(host.querySelector('[data-control="adopt"]'))
-  check(!!stopDialog() && stopDialog().textContent.includes('未决分歧会原样保留') && callLog.adopt.length === 0,
-    '按现在的结论散会先弹确认并说明未决分歧原样保留')
-  adoptScript = [{ ok: false, error: '停止未确认，禁止结案' }]
-  await click([...stopDialog().querySelectorAll('.dialog-footer .btn')][1])
-  await settle()
-  check(callLog.adopt.length === 1
-    && [...document.querySelectorAll('.toast-error')].some((node) => node.textContent.includes('停止未确认'))
-    && banner() === '等你决定',
-    'adopt 返回 !ok 时 toast 报错且绝不显示已结束')
-
-  // 手动展开发言记录不被重渲染覆盖 + concluded 后显现行动项按钮
+  // 手动展开发言记录不被重渲染覆盖
   await click(host.querySelector('#mtd-log > summary'))
   await settle()
   check(host.querySelector('#mtd-log')?.open === true, '用户手动展开折叠的发言记录')
   await broadcast('meeting_v2_wait', { status: 'concluded', stopReason: 'user_ruling' })
   check(host.querySelector('#mtd-log')?.open === true, '重渲染与状态更新不覆盖用户手动展开状态')
-  check(!!host.querySelector('[data-action-approve="0"]') && !!host.querySelector('[data-action-reject="0"]'),
-    'concluded 后显示行动项批准与拒绝按钮')
+  check(!host.querySelector(RETIRED), '已结束的旧会议同样没有批准入口')
 
   section('v2 9-10: 协议 JSON 清洗 + minutes 不贴 JSON + 执行分栏可查原文')
   writeMeetingSelection('meeting_v2_proto', null)
@@ -1112,37 +964,17 @@ try {
   check(host.querySelector('[data-blocking-id="B1"]')?.textContent.includes('提出者已确认解决')
     && host.querySelector('[data-blocking-id="B2"]')?.textContent.includes('提出者不认可，已转为分歧 D2'),
     '阻塞意见按 accepted 与 held 准确展示去向')
-  check(!!host.querySelector('[data-control="resume"]') && host.querySelector('[data-control="resume"]')?.disabled === true && !!host.querySelector('[data-resume-hint]'),
-    'waiting_user + stopState=failed 时显示「继续」按钮并遵守 resumeGuard 禁用与提示')
-  check(host.querySelector('[data-control="adopt"]')?.textContent.trim() === '重试散会'
-    && host.querySelector('[data-control="adopt"]')?.classList.contains('primary'),
-    'stopIntent=adopt 时散会按钮写成「重试散会」并为主按钮')
-  check(host.querySelector('[data-control="stop"]')?.textContent.trim() === '停止',
-    'waiting_user + stopState=failed 时停止按钮保持「停止」（不是重试停止）')
+  check(!host.querySelector(RETIRED) && host.querySelector('[data-control="stop"]')?.textContent.trim() === '重试停止',
+    'waiting_user + stopState=failed：只给重试停止')
 
-  // 点击停止确认框说明会标为已取消且行动项不能再批准
   await click(host.querySelector('[data-control="stop"]'))
   check(!!stopDialog()
-    && stopDialog().textContent.includes('会议会标为已取消，行动项将不能再批准')
-    && stopDialog().textContent.includes('停止整场会议')
+    && stopDialog().textContent.includes('会议会标为已取消')
     && stopDialog().textContent.includes('独立咨询办公室')
     && stopDialog().textContent.includes('已产生的发言和纪要保留'),
-    '停止确认框写明会标为已取消、行动项不能再批准并保留既有说明')
+    '确认框写明会标为已取消并保留发言和纪要')
   await click([...stopDialog().querySelectorAll('.dialog-footer .btn')][0])
   await settle()
-
-  // 无 stopIntent 时散会按钮维持「按现在的结论散会」非主按钮，有新插话时「继续」启用
-  await act(async () => {
-    turnStore.get('meeting_v2_stop_failed').push(makeTurn('meeting_v2_stop_failed', {
-      id: 'ch_stop_failed_1', sequence: 1, version: 1, agentId: 'user', purpose: 'chair', phase: 'verdict', status: 'done', body: '继续补充', speaker: SPEAKER.user
-    }))
-  })
-  await broadcast('meeting_v2_stop_failed', { stopIntent: undefined })
-  check(host.querySelector('[data-control="resume"]')?.disabled === false,
-    'waiting_user + stopState=failed 有未回应插话时继续按钮可用')
-  check(host.querySelector('[data-control="adopt"]')?.textContent.trim() === '按现在的结论散会'
-    && !host.querySelector('[data-control="adopt"]')?.classList.contains('primary'),
-    'waiting_user + stopState=failed 无 stopIntent 时显示「按现在的结论散会」')
 
   // cancelled + stopState==='failed' 只显示「重试停止」，结论标签显示「会议未完成」
   await broadcast('meeting_v2_stop_failed', { status: 'cancelled', stopIntent: 'cancel' })
@@ -1176,7 +1008,7 @@ try {
   })
   check(host.querySelector('[data-result-tag]')?.textContent === '历史纪要', '旧会议无 outcome 时显示「历史纪要」')
 
-  section('v2 12: needsChair 分歧卡显示「需要你决定」，无 responses 布局正常，triage 直达等待态禁继续')
+  section('v2 12: needsChair 分歧卡显示「需要你决定」，无 responses 布局正常')
   writeMeetingSelection('meeting_v2_needs_chair', null)
   const needsChairDispute = {
     id: 'D1',
@@ -1222,14 +1054,9 @@ try {
     'needsChair 分歧卡显示「需要你决定」标签并沿用原型 .mtd-tag.is-wait 样式')
   check(host.querySelector('[data-dispute-responses="D1"]') === null,
     '无各方回应时不渲染空 responses 列表')
-  check(!!host.querySelector('[data-rule-recommendation="D1"]')
-    && !!host.querySelector('[data-rule-position="D1"]')
-    && !!host.querySelector('[data-rule-custom-toggle="D1"]'),
-    'needsChair 分歧卡三种裁定按钮完整可用')
-  check(host.querySelector('[data-control="resume"]')?.disabled === true,
-    'triage 直达等待态且无新插话时禁用继续按钮')
+  check(!host.querySelector(RETIRED), 'needsChair 分歧卡同样只读')
 } finally {
-  for (const id of ['meeting_a', 'meeting_b', 'meeting_c', 'meeting_d', 'meeting_e', 'meeting_f', 'meeting_g', 'meeting_h', 'meeting_keyboard', 'meeting_v2_live', 'meeting_v2_wait', 'meeting_v2_proto', 'meeting_v2_confirm_only', 'meeting_v2_stop_failed', 'meeting_v2_needs_chair']) {
+  for (const id of ['meeting_a', 'meeting_b', 'meeting_c', 'meeting_d', 'meeting_e', 'meeting_h', 'meeting_v2_live', 'meeting_v2_wait', 'meeting_v2_proto', 'meeting_v2_confirm_only', 'meeting_v2_stop_failed', 'meeting_v2_needs_chair']) {
     writeMeetingSelection(id, null)
   }
   Object.assign(api.meetings, originalMeetings)

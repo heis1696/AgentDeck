@@ -18,13 +18,13 @@
  * WorkerPane 只读日志按所选 Task/Run/Turn 过滤，不回退成员会话的全部历史。
  */
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
-import { FolderSearch, Play, RefreshCw } from 'lucide-react'
+import { FolderSearch } from 'lucide-react'
 import type { AgentInfo } from '../../../../shared/contracts'
 import type { Meeting, MeetingMemberExecutions, MeetingTurn, MeetingTurnDetail } from '../../../../shared/meeting'
 import type { Task, TaskStatus } from '../../../../shared/types'
 import { bridge } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { meetingRootId, meetingStageLabel } from './meetingViewState'
+import { meetingRootId } from './meetingViewState'
 import { useMeetingSelection } from './meetingSelection'
 import { WorkerPane } from '../task/WorkerPane'
 
@@ -96,7 +96,6 @@ export function MeetingMemberPane({ meeting, tasks, turns, agents }: MemberPaneP
   const [turnState, setTurnState] = useState<{ meetingId: string; turnId: string; turn: MeetingTurnDetail | null } | null>(null)
   const [turnError, setTurnError] = useState<string | null>(null)
   const [fetchedTask, setFetchedTask] = useState<{ meetingId: string; taskId: string; task: Task | null } | null>(null)
-  const [controlBusy, setControlBusy] = useState(false)
   const executionRevision = useMemo(
     () => tasks.filter((task) => task.meetingId === meetingId && task.meetingTaskRole !== 'container')
       .map((task) => `${task.id}:${task.runId ?? ''}:${task.status}`).sort().join('|'),
@@ -206,30 +205,11 @@ export function MeetingMemberPane({ meeting, tasks, turns, agents }: MemberPaneP
   const executionExact = !!(associatedTaskId && selectedTurn?.runId && selectedTurn?.executionTurnId)
   const turnGone = !!requestedTurnId && turnState && turnState.turnId === requestedTurnId && !turnState.turn
 
-  // 成员执行不可独立重跑（由会议驱动）：失败/暂停的会议在分栏里就地给会议级控制
-  const runMeetingControl = async (action: () => Promise<{ ok: boolean; error?: string }>, failure: string) => {
-    setControlBusy(true)
-    try {
-      const result = await action()
-      if (!result.ok && result.error) ui.toast.error(`${failure}：${result.error}`)
-    } catch (error) {
-      ui.toast.error(error instanceof Error ? error.message : String(error))
-    } finally { setControlBusy(false) }
-  }
-
-  const stageName = meetingStageLabel(meeting)
-
   return <div className="mtd-pane" data-member-pane={agentId}>
     <div className="mtd-pane-person">
       <span className="mtd-avatar" aria-hidden="true">{memberName.slice(0, 1)}</span>
       <div><strong>{memberName}</strong><span>{roleText || '会议成员'} · 会议范围会话</span></div>
     </div>
-    {(meeting.status === 'failed' || meeting.status === 'waiting_user') && <div className="mtd-pane-control" data-meeting-control>
-      {meeting.status === 'failed'
-        ? <button type="button" className="btn" disabled={controlBusy} data-control="restart-meeting" title={`会议在「${stageName}」阶段失败：${meeting.blockedReason ?? '原因未知'}。保留全部发言与成员会话，从失败处续跑（不是从头开始）`} onClick={() => void runMeetingControl(() => bridge.meetings.start(meetingId), '从失败处继续失败')}><RefreshCw size={13} aria-hidden="true" /> 从失败处继续</button>
-        : <button type="button" className="btn" disabled={controlBusy} data-control="resume-meeting" title="继续这场暂停中的会议" onClick={() => void runMeetingControl(() => bridge.meetings.resume(meetingId), '继续会议失败')}><Play size={13} aria-hidden="true" /> 继续会议</button>}
-      {meeting.status === 'failed' && meeting.blockedReason && <span className="mtd-pane-control-reason" title={meeting.blockedReason}>{meeting.blockedReason}</span>}
-    </div>}
     <div className="mtd-pane-mode">
       <span data-mode-label={followChecked ? 'follow' : 'fixed'}>{followChecked ? '跟随正式发言' : '固定所选成员'}</span>
       <label><input type="checkbox" checked={followChecked} onChange={onToggleFollow} aria-label="跟随当前发言者" />跟随当前发言者</label>

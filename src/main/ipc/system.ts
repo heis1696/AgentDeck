@@ -200,6 +200,12 @@ export function registerSystemIpc(ctx: IpcContext) {
     if (picked) await ctx.rememberPickedWorkspace?.(picked)
     return picked
   })
+  ipcMain.handle('dialog:pick-file', async () => {
+    const window = ctx.getWindow()
+    if (!window) return ''
+    const result = await dialog.showOpenDialog(window, { properties: ['openFile'] })
+    return result.canceled ? '' : result.filePaths[0] ?? ''
+  })
   ipcMain.handle('web-preview:open', async (event, url: unknown) => {
     const window = ctx.getWindow()
     if (!window || window.isDestroyed() || event.sender !== window.webContents) throw new Error('主窗口不可用')

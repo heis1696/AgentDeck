@@ -101,7 +101,7 @@ flowchart LR
   subgraph BYP2["旁路挂点（组合根装配，不经 runner 队列）"]
     GOAL2["goal-controller.ts<br/>目标自动驾驶状态机"]
     ACC2["acceptance-verifier.ts<br/>机器前缀判据验收"]
-    MEET2["meeting-controller.ts<br/>回合发言/插话/行动项"]
+    MEET2["meeting-controller.ts<br/>点子会与评审会：段执行/共用文档/插话"]
     FORGE2["agent-forge.ts<br/>队员锻造 draft/improve/evaluate"]
     AS2["agent-sessions.ts<br/>跨任务会话登记表"]
   end

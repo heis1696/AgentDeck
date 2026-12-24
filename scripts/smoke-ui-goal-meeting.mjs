@@ -3,10 +3,8 @@
  * Batch C component behavior smoke: real GoalPanel/MeetingPanel/MeetingCard/
  * WorkspaceView mounted in React DOM with an isolated bridge fixture.
  *
- * Meeting v2 coverage: shared participant picker (2~5 seats, no captain
- * requirement, system/dsh excluded), duplicate rejection, host handover,
- * draft retention across remounts, brief/topic split, compact card display
- * (speech counts, disputes, adopt-with-conclusion, waiting_user interjection).
+ * Meeting v3 coverage: 点子会 / 评审会新建表单（两张卡片、2~4 人、系统成员与 dsh 排除、
+ * 顺序与提示、草稿按入口保留、创建链路）、浮窗卡片的进度展示、旧版会议只能查看或散会。
  *
  * Run directly with: node scripts/smoke-ui-goal-meeting.mjs
  * This is intentionally not registered in package.json; package scripts are
@@ -86,7 +84,8 @@ const choose = (node, value) => act(async () => {
 })
 const pressEnter = (node) => act(async () => { node.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); await sleep() })
 const buttonByText = (text) => [...host.querySelectorAll('button')].find((button) => button.textContent.includes(text))
-const seatRows = () => [...host.querySelectorAll('.mt-seat')]
+const seats = () => [...host.querySelectorAll('.mc-p[data-seat]')]
+const seatIds = () => seats().map((node) => node.dataset.seat)
 
 const goalListeners = new Set()
 const goalDeletedListeners = new Set()
@@ -101,7 +100,8 @@ let meetingRows = []
 let goalListError = null
 let meetingListError = null
 const goalCalls = { list: 0, cancel: 0 }
-const meetingCalls = { list: 0, interject: 0, cancel: 0, adopt: 0, create: [], approve: [] }
+const meetingCalls = { list: 0, cancel: 0, create: [], start: [], issues: [] }
+let createFailure = null
 
 api.goals.list = async () => {
   goalCalls.list++
@@ -122,24 +122,30 @@ api.meetings.list = async () => {
   return meetingRows.map((meeting) => ({ ...meeting, participants: meeting.participants.map((participant) => ({ ...participant })), minutes: meeting.minutes.map((minute) => ({ ...minute, actionItems: minute.actionItems.map((item) => ({ ...item })) })) }))
 }
 api.meetings.onUpdated = (listener) => { meetingListeners.add(listener); return () => meetingListeners.delete(listener) }
-api.meetings.interject = async () => { meetingCalls.interject++; return { ok: false, error: '主席意见暂不可发送' } }
 api.meetings.cancel = async () => { meetingCalls.cancel++; return { ok: true } }
-api.meetings.approveAction = async (_id, index, verdict) => { meetingCalls.approve.push({ index, verdict }); return { ok: true } }
-api.meetings.adopt = async () => { meetingCalls.adopt++; return { ok: true } }
-// create 记录进 smoke 自己的 meetingRows（与上面被覆盖的 list 同源），保证创建后 refresh 能读到
-api.meetings.create = async (input) => {
-  meetingCalls.create.push({ ...input, participants: input.participants.map((participant) => ({ ...participant })) })
+api.meetings.start = async (id) => { meetingCalls.start.push(id); return { ok: true } }
+const roomOf = (kind, participants, patch = {}) => ({
+  kind, step: 'first', section: { kind: 'first', n: 1 }, lapsLeft: 0, parallel: true, questions: [], sources: [],
+  seats: participants.map((item) => ({ agentId: item.agentId, state: 'done' })), docRevision: 1, docTitle: '文档',
+  counts: { total: 3, user: 1, agreed: 1, objected: 1, pending: 0 }, ...patch
+})
+// createRoom 记录进 smoke 自己的 meetingRows（与上面被覆盖的 list 同源），保证创建后 refresh 能读到
+api.meetings.createRoom = async (input) => {
+  if (createFailure) throw new Error(createFailure)
+  meetingCalls.create.push(JSON.parse(JSON.stringify(input)))
   const meeting = {
-    id: `meeting-smoke-${meetingCalls.create.length}`, issueId: input.issueId, topic: input.topic,
-    participants: input.participants.map((participant) => ({ ...participant })), status: 'draft',
-    round: 0, maxRounds: 6, maxInnerTurns: 3, maxDurationMs: 3_600_000, minutes: [],
+    id: `meeting-smoke-${meetingCalls.create.length}`, issueId: input.issueId, topic: input.topic, flow: 3,
+    participants: input.participants.map((participant) => ({ ...participant, role: 'member' })), status: 'draft',
+    room: roomOf(input.kind, input.participants), round: 0, maxRounds: 6, maxInnerTurns: 3, maxDurationMs: 3_600_000, minutes: [],
     noProgress: 0, noProgressCap: 2, failures: 0, pendingChairNotes: [], createdAt: Date.now(), updatedAt: Date.now()
   }
   meetingRows.push(meeting)
   return meeting
 }
+const issuesCreate = api.issues.create
+api.issues.create = async (input) => { meetingCalls.issues.push(input); return issuesCreate(input) }
 
-// 会议 v2 名册：系统内置（锻造师/分诊师/Git）、dsh 平台都必须被排除；
+// 参会名册：系统内置（锻造师/分诊师/Git）、dsh 平台都必须被排除；
 // 没有任何队长头衔——资格不再要求队长
 const roster = [
   { id: 'ag_forge', name: '锻造师', backend: 'zcode', color: '#111111' },
@@ -165,12 +171,10 @@ const check = (condition, label) => {
   if (!condition) process.exitCode = 1
 }
 
-const LONG_FIRST_LINE = '这行议题特别长需要超过七十二个字才能验证截断'.repeat(4)
-const LONG_BRIEF = `${LONG_FIRST_LINE}\n约束：不能丢掉停止确认。\n补充：浮窗里就能处理裁定。`
-const RETAINED_BRIEF = '换一个议题验证草稿保留\n切去别的页面再回来，输入与成员配置都还在。'
-const PANEL_BRIEF = '评审团队会议 v2 的浮窗与详情页分工\n议题正文多于一行，用来确认完整 brief 原样提交，而 topic 只保留首行标题。'
-const PANEL_BRIEF_2 = '第二轮评审：插话与散会路径\n确认草稿保留后再次创建。'
-const PANEL_TOPIC = '评审团队会议 v2 的浮窗与详情页分工'
+const LONG_FIRST_LINE = '这行想法特别长需要超过七十二个字才能验证截断'.repeat(4)
+const LONG_BRIEF = `${LONG_FIRST_LINE}\n约束：只给朋友玩。`
+const RETAINED_BRIEF = '换一个想法验证草稿保留\n切去别的页面再回来，输入与成员配置都还在。'
+const PANEL_BRIEF = '聊聊团队会议的浮窗\n想法正文多于一行，topic 只保留首行。'
 
 try {
   confirmRoot = createRoot(confirmHost)
@@ -229,7 +233,7 @@ try {
   await click(host.querySelector('[data-meeting-state="error"] button'))
   await settle()
   check(host.querySelector('[data-meeting-state="empty"]'), 'meeting retry recovers to known empty state')
-  check(host.querySelector('.meeting-create-btn')?.textContent.includes('创建并开始'), 'meeting creation names its start consequence')
+  check(host.querySelector('.mc.is-compact [data-meeting-start]'), 'panel reuses the compact creation form')
   await unmount()
   ui.reset()
 
@@ -240,336 +244,107 @@ try {
   await act(async () => { for (const listener of meetingListeners) listener(makeMeeting()) })
   finishMeetingRead([])
   await settle()
-  check(host.querySelector('.meeting-participants') && !host.querySelector('.meeting-create'), 'older empty meeting read cannot overwrite a live meeting')
+  check(host.querySelector('[data-meeting-card]') && !host.querySelector('.meeting-create'), 'older empty meeting read cannot overwrite a live meeting')
   api.meetings.list = readMeetingList
   await unmount()
   ui.reset()
 
-  const activeMeeting = makeMeeting()
-  let resolveInterject
-  api.meetings.interject = () => {
-    meetingCalls.interject++
-    return new Promise((resolve) => { resolveInterject = resolve })
-  }
-  await mount(MeetingCard, { meeting: activeMeeting, agents: cardAgents, run: (action) => action() })
-  const noteInput = host.querySelector('input[aria-label="主席插话"]')
-  await fill(noteInput, '第一条意见')
-  await click(host.querySelector('[title="发送插话"]'))
-  await fill(noteInput, '用户后来改写的意见')
-  await click(host.querySelector('.meeting-interject button'))
-  check(meetingCalls.interject === 1, 'duplicate interjection is rejected while the first request is pending')
-  check(host.querySelector('[data-interject-state="pending"]'), 'interjection exposes pending state')
-  resolveInterject({ ok: true })
+  // ---- 旧版会议卡片：只能查看或散会 ----
+  await mount(MeetingCard, { meeting: makeMeeting({ flow: 2, status: 'waiting_user' }), agents: cardAgents, run: (action) => action() })
+  check(host.textContent.includes('旧版会议，只能查看或散会'), 'legacy card says it is view or dissolve only')
+  check([...host.querySelectorAll('button')].map((node) => node.textContent.trim()).join('|') === '打开会议|散会' && !host.querySelector('input'),
+    'legacy card offers no start, resume, pause, interject or approval entry')
+  await click(buttonByText('散会'))
+  check(document.querySelector('.confirm-dialog')?.textContent.includes('停止当前会议'), 'dissolving explains the consequence')
+  check(meetingCalls.cancel === 0, 'dissolve waits for confirmation')
+  await click(document.querySelector('.confirm-dialog .btn.danger'))
   await settle()
-  check(noteInput.value === '用户后来改写的意见', 'successful interjection does not erase newer draft edits')
-  check(meetingCalls.interject === 1, 'duplicate interjection click is guarded')
-  await click(host.querySelector('.meeting-interject button'))
-  await fill(noteInput, '中间修改')
-  await fill(noteInput, '用户后来改写的意见')
-  resolveInterject({ ok: true })
-  await settle()
-  check(noteInput.value === '用户后来改写的意见', 'same-text interjection ABA preserves the newer draft')
-  await unmount()
-
-  api.meetings.interject = async () => { meetingCalls.interject++; return { ok: false, error: '主席意见被会议状态拒绝' } }
-  await mount(MeetingCard, { meeting: activeMeeting, agents: cardAgents, run: (action) => action() })
-  const failedNote = host.querySelector('input[aria-label="主席插话"]')
-  await fill(failedNote, '失败后仍需修改的意见')
-  await click(host.querySelector('[title="发送插话"]'))
-  await settle()
-  check(failedNote.value === '失败后仍需修改的意见' && host.querySelector('[data-interject-state="error"]'), 'rejected interjection keeps its draft and reports failure')
-  await unmount()
-
-  // v2 变更：waiting_user 也可以插话（旧 v1 断言「waiting 不能插话」已随契约放开更新）
-  const waitingMeeting = makeMeeting({ status: 'waiting_user' })
-  api.meetings.interject = async () => { meetingCalls.interject++; return { ok: true } }
-  const interjectBeforeWaiting = meetingCalls.interject
-  await mount(MeetingCard, { meeting: waitingMeeting, agents: cardAgents, run: (action) => action() })
-  const waitingNote = host.querySelector('input[aria-label="主席插话"]')
-  check(waitingNote && !waitingNote.disabled, 'waiting_user interjection input stays available')
-  await fill(waitingNote, '等待中的意见')
-  await pressEnter(waitingNote)
-  await settle()
-  check(meetingCalls.interject === interjectBeforeWaiting + 1, 'waiting_user accepts chair interjection')
-  await unmount()
-
-  await mount(MeetingCard, { meeting: activeMeeting, agents: cardAgents, run: (action) => action() })
-  await click(host.querySelector('[title^="取消会议"]'))
-  check(document.querySelector('.confirm-dialog')?.textContent.includes('停止当前会议'), 'meeting cancellation explains active task consequence')
-  check(meetingCalls.cancel === 0, 'meeting cancel waits for confirmation')
-  await click(document.querySelector('.confirm-dialog .btn'))
-  check(meetingCalls.cancel === 0, 'cancelled confirmation does not call bridge')
+  check(meetingCalls.cancel === 1, 'confirmed dissolve calls cancel once')
   await unmount()
   ui.reset()
 
-  const actionItem = { title: '执行发布检查', ownerAgentId: 'agent_c1', acceptance: ['npm run typecheck passes', '发布清单已核对'], approval: 'pending', taskId: 'parked-c' }
-  const concludedMeeting = makeMeeting({ status: 'concluded', stopReason: 'converged', minutes: [{ round: 1, summary: '已达成共识', decisions: [], objections: [], actionItems: [actionItem], openQuestions: [], provenance: 'consensus:advisory' }] })
-  await mount(MeetingCard, { meeting: concludedMeeting, agents: cardAgents, run: (action) => action() })
-  check(host.textContent.includes('负责人：甲队长') && host.textContent.includes('验收条件：npm run typecheck passes；发布清单已核对'), 'action item shows assignee and acceptance criteria')
-  const approve = [...host.querySelectorAll('button')].find((button) => button.textContent.includes('批准并开始执行'))
-  await click(approve)
-  check(document.querySelector('.confirm-dialog')?.textContent.includes('释放已停放的任务并立即开始执行'), 'approval confirmation states start consequence')
-  check(meetingCalls.approve.length === 0, 'approval waits for confirmation')
-  await click(document.querySelector('.confirm-dialog .btn.primary'))
-  await settle()
-  check(meetingCalls.approve.some((call) => call.verdict === 'approved'), 'confirmed approval uses approved verdict')
+  await mount(MeetingCard, { meeting: makeMeeting({ flow: 2, status: 'cancelled', stopState: 'failed' }), agents: cardAgents, run: (action) => action() })
+  check(!!buttonByText('重试停止'), 'unconfirmed stop keeps a retry on the legacy card')
   await unmount()
   ui.reset()
 
-  const rejectMeeting = makeMeeting({ id: 'meeting-reject', status: 'concluded', minutes: [{ round: 1, summary: '待复核', decisions: [], objections: [], actionItems: [{ ...actionItem, approval: 'pending' }], openQuestions: [], provenance: 'consensus:advisory' }] })
-  await mount(MeetingCard, { meeting: rejectMeeting, agents: cardAgents, run: (action) => action() })
-  await click([...host.querySelectorAll('button')].find((button) => button.textContent.trim() === '拒绝'))
-  await settle()
-  check(meetingCalls.approve.some((call) => call.verdict === 'rejected'), 'rejecting an action item never uses the start approval verdict')
-  await unmount()
-  ui.reset()
-
-  // ---- MeetingCard v2：精简展示、发言计数、在途发言、分歧、散会与打开会议 ----
-  const v2Meeting = makeMeeting({
-    flow: 2,
-    status: 'waiting_user',
-    speechCount: 5,
-    maxSpeeches: 8,
-    currentTurns: [
-      { agentId: 'agent_c1', role: 'host', phase: 'opening', startedAt: now },
-      { agentId: 'agent_c2', role: 'member', phase: 'opening', startedAt: now }
-    ],
-    disputes: [{ id: 'D1', question: '采用哪种排序方案', positions: [], status: 'open' }],
-    minutes: [{ round: 1, headline: '倾向方案 A', summary: '', decisions: ['决定一', '决定二'], objections: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
-  })
+  // ---- v3 卡片：进度与打开会议 ----
+  const roomParticipants = [{ agentId: 'w1', role: 'member' }, { agentId: 'w2', role: 'member' }]
   let openMeetingCalls = 0
-  await mount(MeetingCard, { meeting: v2Meeting, agents: cardAgents, run: (action) => action(), onOpenMeeting: () => { openMeetingCalls++ } })
-  check(host.textContent.includes('等你决定') && host.textContent.includes('已用 5/8 次发言'), 'v2 status line shows presentation label and speech count')
-  check(host.textContent.includes('2 人发言中') && host.textContent.includes('甲队长、乙队长'), 'concurrent turns show count and member names')
-  check(!host.textContent.includes('🗣') && !host.textContent.includes('第 1 / 2 轮'), 'compact card drops emoji and hardcoded round counter')
-  check(host.textContent.includes('倾向方案 A') && host.textContent.includes('2 项决定'), 'minutes show headline and decision count')
-  check(host.querySelector('.meeting-minutes [data-result-tag]')?.textContent === '未达成共识，等你决定', 'card minutes show shared waiting result tag')
-  check(host.textContent.includes('1 个分歧等你决定'), 'open disputes expose a decision count')
-  check(buttonByText('打开会议'), 'card offers an open-meeting entry')
+  await mount(MeetingCard, {
+    meeting: makeMeeting({ flow: 3, participants: roomParticipants, status: 'waiting_user', room: roomOf('idea', roomParticipants, { waiting: 'talk' }) }),
+    agents: await api.agents.list(), run: (action) => action(), onOpenMeeting: () => { openMeetingCalls++ }
+  })
+  check(host.querySelector('.mr-steps [aria-current="step"]')?.textContent.includes('第一轮'), 'card shows the current step')
+  check(host.textContent.includes('第一轮说完了') && host.textContent.includes('队员一，说完了') && host.textContent.includes('文档 3 条，2 条有结论，1 条有分歧'),
+    'card shows what it is waiting for, seats and document counts')
+  check(!/开工|批准|行动项/.test(host.textContent), 'card has no start-work or approval entry')
   await click(buttonByText('打开会议'))
   check(openMeetingCalls === 1, 'open-meeting button routes through the provided callback')
-  await click(buttonByText('按现在的结论散会'))
-  check(document.querySelector('.confirm-dialog')?.textContent.includes('原样保留'), 'adopt confirmation explains unresolved disputes are preserved')
-  check(meetingCalls.adopt === 0, 'adopt waits for confirmation')
-  await click(document.querySelector('.confirm-dialog .btn.primary'))
-  await settle()
-  check(meetingCalls.adopt === 1, 'confirmed adopt calls the bridge once')
   await unmount()
   ui.reset()
 
-  // ---- MeetingCard 结论标签同源与停止受阻出路 ----
-  const activeWithMinutes = makeMeeting({
-    flow: 2,
-    status: 'active',
-    minutes: [{ round: 1, headline: '先看初版', outcome: 'unresolved', decisions: ['D'], objections: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
-  })
-  await mount(MeetingCard, { meeting: activeWithMinutes, agents: cardAgents, run: (action) => action() })
-  check(host.querySelector('.meeting-minutes [data-result-tag]')?.textContent === '讨论中，尚未定稿', 'active meeting card never misreports consensus')
-  await unmount()
-
-  const consensusCard = makeMeeting({
-    flow: 2,
-    status: 'concluded',
-    stopReason: 'converged',
-    minutes: [{ round: 1, headline: '全部同意', outcome: 'consensus', decisions: ['OK'], objections: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
-  })
-  await mount(MeetingCard, { meeting: consensusCard, agents: cardAgents, run: (action) => action() })
-  check(host.querySelector('.meeting-minutes [data-result-tag]')?.textContent === '已达成共识', 'concluded consensus card shows 已达成共识')
-  await unmount()
-
-  const stopFailedWaitAdopt = makeMeeting({
-    flow: 2,
-    status: 'waiting_user',
-    stopState: 'failed',
-    stopIntent: 'adopt',
-    minutes: [{ round: 1, headline: '等你处理', outcome: 'unresolved', decisions: [], objections: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
-  })
-  await mount(MeetingCard, { meeting: stopFailedWaitAdopt, agents: cardAgents, run: (action) => action() })
-  check(host.querySelector('.meeting-minutes [data-result-tag]')?.textContent === '等待确认', 'waiting_user card without disputes shows 等待确认')
-  const resumeBtn = host.querySelector('[title="继续会议"]')
-  const retryAdoptBtn = host.querySelector('.meeting-adopt')
-  check(resumeBtn && !resumeBtn.disabled, 'waiting_user + stopState=failed keeps resume enabled on card')
-  check(retryAdoptBtn && !retryAdoptBtn.disabled && retryAdoptBtn.textContent.trim() === '重试散会' && retryAdoptBtn.classList.contains('primary'),
-    'waiting_user + stopState=failed + stopIntent=adopt shows primary 重试散会 button on card')
-  await click(host.querySelector('[title^="取消会议"]'))
-  check(document.querySelector('.confirm-dialog')?.textContent.includes('会议会标为已取消，行动项将不能再批准'),
-    'card stop confirmation states cancellation invalidates action item approvals')
-  await click(document.querySelector('.confirm-dialog .btn'))
-  await unmount()
-  ui.reset()
-
-  const stopFailedCancelled = makeMeeting({
-    flow: 2,
-    status: 'cancelled',
-    stopState: 'failed',
-    minutes: [{ round: 1, headline: '中途停止', outcome: 'unresolved', decisions: [], objections: [], actionItems: [], openQuestions: [], provenance: 'consensus:advisory' }]
-  })
-  await mount(MeetingCard, { meeting: stopFailedCancelled, agents: cardAgents, run: (action) => action() })
-  check(host.querySelector('.meeting-minutes [data-result-tag]')?.textContent === '会议未完成', 'cancelled meeting card shows 会议未完成')
-  const cancelledButtons = [...host.querySelectorAll('.meeting-actions > button')].map((b) => b.textContent.trim())
-  check(cancelledButtons.length === 2 && cancelledButtons.includes('打开会议') && cancelledButtons.includes('重试停止'),
-    'cancelled + stopState=failed card only shows 打开会议 and 重试停止')
-  await unmount()
-  ui.reset()
-
-  const pausingMeeting = makeMeeting({ flow: 2, status: 'active', pauseRequested: true, speechCount: 3, maxSpeeches: 8 })
-  await mount(MeetingCard, { meeting: pausingMeeting, agents: cardAgents, run: (action) => action() })
-  check(host.textContent.includes('正在暂停'), 'pause request surfaces a pausing state')
-  check(!host.querySelector('[title="暂停会议"]'), 'pause button hides while a pause is requested')
-  await unmount()
-  ui.reset()
-
-  const adoptless = makeMeeting({ flow: 2, status: 'active' })
-  api.meetings.adopt = undefined
-  const adoptBeforeMissing = meetingCalls.adopt
-  await mount(MeetingCard, { meeting: adoptless, agents: cardAgents, run: (action) => action() })
-  await click(buttonByText('按现在的结论散会'))
-  await click(document.querySelector('.confirm-dialog .btn.primary'))
-  await settle()
-  check(meetingCalls.adopt === adoptBeforeMissing, 'missing adopt bridge degrades to a friendly message instead of TypeError')
-  await unmount()
-  ui.reset()
-  api.meetings.adopt = async () => { meetingCalls.adopt++; return { ok: true } }
-
-  // ---- WorkspaceView：参会成员选择器（资格、席位、主持、草稿、提交负载） ----
+  // ---- WorkspaceView：开个会（资格、人数、顺序、草稿、提交负载） ----
+  meetingRows = []
   let createdCount = 0
-  const mountWorkspace = () => mount(WorkspaceView, { onCreated: () => { createdCount++ }, workspaceDir: '', onPickWorkspace() {}, onOpenWorkspaces() {} })
+  const mountWorkspace = async () => {
+    await mount(WorkspaceView, { onCreated: () => { createdCount++ }, workspaceDir: '', onPickWorkspace() {}, onOpenWorkspaces() {} })
+    await settle()
+    const tab = [...host.querySelectorAll('[role="tab"]')].find((node) => node.textContent.includes('团队会议'))
+    if (tab) await click(tab)
+    await settle()
+  }
   await mountWorkspace()
+  check(host.querySelectorAll('[role="radio"]').length === 2, 'two meeting kinds are offered')
+  check(seats().length === 2, 'meeting form defaults to two members')
+  const options = [...host.querySelectorAll('.mc-p.is-add option')].map((node) => node.textContent)
+  check(options.length > 1 && options.every((name) => !['锻造师', '分诊师', 'Git队员', 'DSH队员'].includes(name)), 'picker excludes system built-ins and dsh without captain requirement')
+  const add = () => host.querySelector('.mc-p.is-add select')
+  await choose(add(), 'w3')
+  await choose(add(), 'w4')
+  check(seats().length === 4 && !add(), 'at most four members')
+  await click(host.querySelector('[data-seat="w4"] [aria-label="把队员四往前挪"]'))
+  check(seatIds().join() === 'w1,w2,w4,w3', 'speaking order is adjustable')
+  await fill(host.querySelector('[data-seat="w2"] input'), '从用户体验看')
+  await fill(host.querySelector('.mc-idea'), RETAINED_BRIEF)
+  await unmount()
+  await mountWorkspace()
+  check(host.querySelector('.mc-idea').value === RETAINED_BRIEF && seatIds().join() === 'w1,w2,w4,w3' && host.querySelector('[data-seat="w2"] input').value === '从用户体验看',
+    'idea, order and member hints survive remount')
+  await fill(host.querySelector('.mc-idea'), LONG_BRIEF)
+  createFailure = '后端暂不可用'
+  await click(host.querySelector('[data-meeting-start]'))
   await settle()
-  await click(buttonByText('团队会议'))
-  await settle()
-  const optionNames = host.querySelectorAll('.mt-seat select option')
-  check(optionNames.length > 0 && [...optionNames].every((option) => !['锻造师', '分诊师', 'Git队员', 'DSH队员'].includes(option.textContent)), 'picker excludes system built-ins and dsh without captain requirement')
-  let rows = seatRows()
-  check(rows.length === 2, 'meeting form defaults to two seats')
-  check(rows[0].querySelector('button[aria-pressed="true"]') != null, 'first default seat is the host')
-  check(rows[1].querySelector('button[aria-pressed="false"]') != null, 'second default seat is a member')
-  check(host.textContent.includes('最多 6 次发言。主持人只负责归纳，分歧由你决定。'), 'speech cap hint follows seat count (2 seats -> 6)')
-  await fill(host.querySelector('textarea.workspace-prompt'), LONG_BRIEF)
-  await click([...host.querySelectorAll('.workspace-actions .btn')].find((button) => button.textContent.includes('创建并开始执行')))
-  await settle()
-  const firstCreate = meetingCalls.create[0]
-  check(firstCreate && firstCreate.participants.length === 2, 'two-seat meeting submits two participants')
-  check(firstCreate?.participants[0]?.role === 'host' && firstCreate?.participants[1]?.role === 'member', 'first seat submits as host, second as member')
-  check(firstCreate?.brief === LONG_BRIEF, 'full multi-line brief reaches meetings.create')
-  check(firstCreate?.topic === LONG_FIRST_LINE.slice(0, 72) && !firstCreate.topic.includes('\n'), 'topic is the single-line title truncated to 72 chars')
-  check(createdCount === 1, 'workspace meeting creation completes and routes to the new task')
+  check(host.querySelector('.mc-error')?.textContent.includes('后端暂不可用') && host.querySelector('.mc-idea').value === LONG_BRIEF, 'creation failure explains and keeps the draft')
+  createFailure = null
+  await click(host.querySelector('[data-meeting-start]'))
+  await settle(8)
+  const created = meetingCalls.create[0]
+  check(meetingCalls.issues.length === 1 && meetingCalls.issues[0].startNow === false, 'issue is created once without auto start, also across a retry')
+  check(created?.kind === 'idea' && created.participants.map((item) => item.agentId).join() === 'w1,w2,w4,w3' && created.participants[1].focus === '从用户体验看', 'order and hints reach createRoom')
+  check(created?.brief === LONG_BRIEF && created.topic === LONG_FIRST_LINE.slice(0, 72), 'full brief and single-line topic reach createRoom')
+  check(meetingCalls.start.join() === 'meeting-smoke-1' && createdCount === 1, 'meeting starts in the background and the form routes to it')
   await unmount()
   ui.reset()
 
-  // 加到 5 人：发言上限提示与添加按钮禁用
-  await mountWorkspace()
-  await settle()
-  await click(buttonByText('团队会议'))
-  await settle()
-  const addBtn = host.querySelector('.mt-add')
-  await click(addBtn)
-  await click(addBtn)
-  await click(addBtn)
-  await settle()
-  rows = seatRows()
-  check(rows.length === 5, 'add members up to five seats')
-  check(host.textContent.includes('最多 12 次发言'), 'speech cap hint follows seat count (5 seats -> 12)')
-  check(addBtn.disabled, 'add button disables at five seats')
-
-  // 换主持 + 移除主持人时首位接任
-  const hostButtonOf = (row) => [...row.querySelectorAll('button')].find((button) => button.getAttribute('aria-pressed') !== null)
-  await click(hostButtonOf(seatRows()[1]))
-  check(seatRows()[1].querySelector('button[aria-pressed="true"]') != null, 'host switch moves aria-pressed to the clicked seat')
-  check(seatRows()[0].querySelector('button[aria-pressed="false"]') != null, 'previous host yields the host mark')
-  await click([...seatRows()[1].querySelectorAll('button')].find((button) => button.getAttribute('aria-label')?.startsWith('移除')))
-  check(seatRows().length === 4, 'removing a seat drops to four rows')
-  check(seatRows()[0].querySelector('button[aria-pressed="true"]') != null, 'removing the host promotes the first remaining seat')
-  await unmount()
-  ui.reset()
-
-  // 草稿保留：切页重挂载后议题、成员、关注点、主持人选择都在
-  await mountWorkspace()
-  await settle()
-  await click(buttonByText('团队会议'))
-  await settle()
-  check(seatRows().length === 4, 'remounted form keeps the previous seat count')
-  await choose(seatRows()[1].querySelector('select'), 'w2')
-  await fill(seatRows()[1].querySelector('.mt-focus'), '从用户体验看')
-  await fill(host.querySelector('textarea.workspace-prompt'), RETAINED_BRIEF)
-  await unmount()
-  await mountWorkspace()
-  await settle()
-  check(host.querySelector('textarea.workspace-prompt').value === RETAINED_BRIEF, 'prompt draft survives remount')
-  rows = seatRows()
-  check(rows[0].querySelector('select').value === 'w1', 'untouched member selection survives remount')
-  check(rows[0].querySelector('button[aria-pressed="true"]') != null, 'host choice survives remount')
-  check(rows[1].querySelector('select').value === 'w2' && rows[1].querySelector('.mt-focus').value === '从用户体验看', 'changed member and focus drafts survive remount')
-
-  // 重复成员被拒：错误提示 + 提交被阻止
-  await choose(rows[1].querySelector('select'), 'w1')
-  await settle()
-  check(host.textContent.includes('参会成员不能重复'), 'duplicate member selection shows a validation error')
-  check(seatRows().filter((row) => row.querySelector('select[aria-invalid="true"]')).length === 2, 'both duplicate rows are marked aria-invalid')
-  const createCallsBefore = meetingCalls.create.length
-  const submitBtn = [...host.querySelectorAll('.workspace-actions .btn')].find((button) => button.textContent.includes('创建并开始执行'))
-  check(submitBtn.disabled, 'submit stays disabled while members duplicate')
-  await click(submitBtn)
-  check(meetingCalls.create.length === createCallsBefore, 'duplicate members never reach meetings.create')
-
-  // 修复重复、补回第 5 人并带关注点创建
-  await choose(seatRows()[1].querySelector('select'), 'w3')
-  await click(host.querySelector('.mt-add'))
-  await settle()
-  rows = seatRows()
-  check(rows.length === 5, 'fifth seat restored for the five-member meeting')
-  check(host.querySelector('.mt-add').disabled, 'add button disables again at five seats')
-  await fill(rows[0].querySelector('.mt-focus'), '专挑风险')
-  await fill(host.querySelector('textarea.workspace-prompt'), LONG_BRIEF)
-  await click(submitBtn)
-  await settle()
-  const fiveCreate = meetingCalls.create.at(-1)
-  check(fiveCreate?.participants.length === 5, 'five-seat meeting submits five participants')
-  check(new Set(fiveCreate?.participants.map((participant) => participant.agentId)).size === 5, 'five-seat participants are all distinct')
-  check(fiveCreate?.participants.filter((participant) => participant.role === 'host').length === 1, 'five-seat meeting keeps exactly one host')
-  check(fiveCreate?.participants[0]?.focus === '专挑风险', 'member focus reaches meetings.create')
-  await unmount()
-  ui.reset()
-
-  // ---- MeetingPanel：compact 选择器、完整 brief、issueId 草稿 Map ----
+  // ---- MeetingPanel：按 Issue 记草稿，挂在当前 Issue 下 ----
   meetingRows = []
   let panelToggleCalls = 0
-  const mountPanel = () => mount(MeetingPanel, { issueId: 'issue-c', open: true, onToggle: (open) => { if (!open) panelToggleCalls++ }, onMeeting() {} })
+  const mountPanel = async () => {
+    await mount(MeetingPanel, { issueId: 'issue-c', open: true, onToggle: (open) => { if (!open) panelToggleCalls++ }, onMeeting() {} })
+    await settle()
+  }
   await mountPanel()
-  await settle()
-  check(host.querySelector('[data-meeting-picker="compact"]'), 'panel picker renders in compact mode')
-  await fill(host.querySelector('textarea[aria-label="会议议题"]'), PANEL_BRIEF)
-  await choose(seatRows()[1].querySelector('select'), 'w4')
-  await click(host.querySelector('.meeting-create-btn'))
-  await settle()
-  const panelCreate = meetingCalls.create.at(-1)
-  check(panelCreate?.brief === PANEL_BRIEF && panelCreate?.topic === PANEL_TOPIC, 'panel submits full brief and single-line topic')
-  check(panelCreate?.participants.length === 2, 'panel creates with two participants')
-  meetingRows.length = 0
-  await unmount()
-  ui.reset()
-
-  // 创建成功后草稿已清空 → 重新填写 → 重挂载后仍在
-  await mountPanel()
-  await settle()
-  check(host.querySelector('textarea[aria-label="会议议题"]').value === '', 'panel draft clears after a successful creation')
-  await fill(host.querySelector('textarea[aria-label="会议议题"]'), PANEL_BRIEF_2)
-  await choose(seatRows()[1].querySelector('select'), 'w4')
-  await fill(seatRows()[1].querySelector('.mt-focus'), '从安全角度看')
+  check(host.querySelector('.mc-idea').value === '', 'panel draft is independent from the new-issue page')
+  await fill(host.querySelector('.mc-idea'), PANEL_BRIEF)
   await unmount()
   await mountPanel()
-  await settle()
-  check(host.querySelector('textarea[aria-label="会议议题"]').value === PANEL_BRIEF_2, 'panel brief draft survives remount')
-  rows = seatRows()
-  check(rows[1].querySelector('select').value === 'w4' && rows[1].querySelector('.mt-focus').value === '从安全角度看', 'panel seat drafts survive remount')
-  await click(host.querySelector('.meeting-create-btn'))
-  await settle()
-  const panelCreate2 = meetingCalls.create.at(-1)
-  check(panelCreate2?.brief === PANEL_BRIEF_2, 'retained panel draft creates with the preserved brief')
-  check(panelCreate2?.participants[1]?.focus === '从安全角度看' && panelCreate2?.participants[1]?.role === 'member', 'retained focus reaches meetings.create with member role')
-  // 浮窗卡片「打开会议」走 onToggle(false) + openTask
-  await click(buttonByText('打开会议'))
-  check(panelToggleCalls === 1, 'panel card open-meeting closes the float window before routing')
+  check(host.querySelector('.mc-idea').value === PANEL_BRIEF, 'panel draft survives remount')
+  const issuesBefore = meetingCalls.issues.length
+  await click(host.querySelector('[data-meeting-start]'))
+  await settle(8)
+  check(meetingCalls.issues.length === issuesBefore && meetingCalls.create.at(-1)?.issueId === 'issue-c', 'panel creates under the current issue')
+  check(panelToggleCalls === 1, 'panel closes before routing to the meeting page')
   meetingRows.length = 0
   await unmount()
   ui.reset()

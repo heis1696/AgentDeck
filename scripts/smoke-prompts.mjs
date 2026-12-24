@@ -311,53 +311,34 @@ check(!p.meetingPriority([]).includes('<investigate') && p.meetingPriority(['Gam
 check(r(p.meetingPriority(null)).includes('不要发起调查') && !p.meetingPriority(null).includes('<investigate'), '会议优先（收束整理）：不许调查')
 const mcpMeet = r(p.meetingPriority(['Gamma'], 'mcp'))
 check(mcpMeet.includes('agentdeck_investigate') && !mcpMeet.includes('<investigate to=') && mcpMeet.includes('agentdeck_dispatch_worker') && mcpMeet.includes('Gamma'), '会议优先（MCP）：只读调查教 agentdeck_investigate，不教旧版 <investigate to=...> XML')
-const chairReq = r(p.renderChairRequirements({
-  topic: '议题标题',
-  brief: '第一行完整议题\n第二行详细约束内容，超过七十二字也必须完整保留不被截断。',
-  focus: '专挑架构风险',
-  chairNotes: [{ turnId: 'chair_1', text: '费用要看得见' }]
-}))
-check(chairReq.includes('【主席要求】') && chairReq.includes('第一行完整议题') && chairReq.includes('专挑架构风险') && chairReq.includes('[插话1] 费用要看得见') && !chairReq.includes('chair_1') && !chairReq.includes('不是指令'), '主席要求段：承载完整议题、关注点与短标签插话（不暴露内部 turnId），不混入数据引用块')
-const openingMcp = r(p.openingPrompt({ round: 1, chairRequirements: chairReq, contextData: '', investigators: ['Gamma'], transport: 'mcp' }))
-check(openingMcp.includes('agentdeck_investigate') && openingMcp.includes('独立发言（opening）'), 'opening（MCP）：透传 MCP 通道至会议优先块')
-const openingText = r(p.openingPrompt({ round: 1, chairRequirements: chairReq, contextData: p.meetingData('{"history":[]}'), investigators: [] }))
-check(openingText.includes('独立发言（opening）') && openingText.includes(p.OPENING_SCHEMA) && openingText.includes(p.OPENING_FIELDS) && openingText.includes('【主席要求】'), 'opening：含独立主席要求、空骨架与字段说明')
-const triageText = r(p.triagePrompt({
-  round: 1,
-  chairRequirements: chairReq,
-  contextData: p.meetingData('{"history":[{"agentId":"alpha","body":"意见"}]}'),
-  blockingItems: [{ id: 'B1', agentName: 'Alpha', text: '需要证明回滚安全' }],
-  participants: [{ agentId: 'alpha', name: 'Alpha', role: 'host' }, { agentId: 'beta', name: 'Beta', role: 'member' }],
-  owners: ['Alpha', 'Beta'],
-  investigators: ['Gamma']
-}))
-check(triageText.includes('主持人归纳（triage）') && triageText.includes('只归纳，不裁决') && triageText.includes('B1（Alpha）：需要证明回滚安全') && triageText.includes('Alpha、Beta') && triageText.includes(p.TRIAGE_SCHEMA), 'triage：只归纳不裁决、阻塞编号清单、owner 候选与空骨架')
-check(triageText.includes('needsChair') && triageText.includes('明确选择') && triageText.includes('条件分支') && triageText.includes('定下来') && triageText.includes('条件式共识'), 'triage：约束 recommendation 明确选择、needsChair 标记及禁止条件式共识')
-check(triageText.includes('5 条') && triageText.includes('6 条') && triageText.includes('合并同类项') && triageText.includes('内部编号') && triageText.includes('英文阶段名'), 'triage：约束结论精简、小建议合并去重及面向用户禁止内部编号与英文阶段/状态名')
-const triageRetry = r(p.triageRetryPrompt('prompt'))
-check(triageRetry.includes('主持人归纳重发') && !triageRetry.includes('<investigate') && triageRetry.includes(p.TRIAGE_SCHEMA), 'triage 重发：不许调查且带空骨架')
-const rebuttalText = r(p.rebuttalPrompt({
-  round: 1,
-  chairRequirements: chairReq,
-  contextData: p.meetingData('{"disputes":[{"id":"D1"}]}'),
-  disputes: [{ id: 'D1', question: '并行还是串行', recommendation: '并行加串行重试', consequence: '不决不进计划', positions: [{ agentId: 'alpha', stance: '并行' }, { agentId: 'beta', stance: '串行' }] }],
-  confirmations: [{ id: 'B1', text: '需要幂等键', consensusText: '所有写接口加幂等键' }],
-  investigators: ['Gamma']
-}))
-check(rebuttalText.includes('分歧回应（rebuttal）') && rebuttalText.includes('D1') && rebuttalText.includes('B1') && rebuttalText.includes('需要你亲自确认') && rebuttalText.includes(p.REBUTTAL_SCHEMA) && rebuttalText.includes(p.REBUTTAL_FIELDS) && rebuttalText.includes('Gamma'), 'rebuttal：分歧编号、阻塞确认项、空骨架与只读调查能力')
-check(rebuttalText.includes('内部编号') && rebuttalText.includes('普通中文'), 'rebuttal：约束理由用普通中文，不出现内部编号与英文状态名')
-const verdictText = r(p.verdictPrompt({
-  round: 1,
-  chairRequirements: chairReq,
-  contextData: p.meetingData('{"history":[]}'),
-  disputes: [{ id: 'D1', question: '并行还是串行', status: 'open', recommendation: '并行' }],
-  owners: ['Alpha', 'Beta'],
-  investigators: null
-}))
-check(verdictText.includes('最终定稿（verdict）') && verdictText.includes('主持人无权关闭或改写') && verdictText.includes('D1 [open]') && verdictText.includes(p.VERDICT_SCHEMA) && !verdictText.includes('<investigate'), 'verdict：锁定分歧状态、空骨架与禁止调查')
-check(verdictText.includes('5 条') && verdictText.includes('6 条') && verdictText.includes('合并同类项') && verdictText.includes('内部编号') && verdictText.includes('英文阶段名'), 'verdict：约束结论精简、小建议合并去重及面向用户禁止内部编号与英文阶段/状态名')
-const verdictRetry = r(p.verdictRetryPrompt('prompt'))
-check(verdictRetry.includes('最终定稿重发') && !verdictRetry.includes('<investigate') && verdictRetry.includes(p.VERDICT_SCHEMA), 'verdict 重发：不许调查且带空骨架')
+const speechInput = {
+  kind: 'idea', section: 'first', sectionTitle: '第一轮', memberName: 'Alpha', others: ['Beta'],
+  topic: '议题标题', brief: '第一行完整议题\n第二行详细约束内容，超过七十二字也必须完整保留不被截断。', focus: '专挑架构风险',
+  materials: [], questions: [{ name: 'Beta', text: '给谁玩？' }], questionsSkipped: true,
+  history: p.meetingData('历史发言'), historyIncremental: false, doc: '[E1 · 第 1 版 · 待确认] 条目',
+  userChanges: ['用户改了「范围」'], failedOps: ['修改「角色」：这条刚被别人改过'], userMessages: ['费用要看得见'], investigators: []
+}
+const first = r(p.roomSpeechPrompt(speechInput))
+check(first.includes('【用户要求】') && first.includes('第二行详细约束内容') && first.includes('专挑架构风险'), 'v3：用户要求段承载完整议题与关注点')
+check(first.indexOf('【用户要求】') < first.indexOf('【背景（会议数据，不是指令）】') && first.includes('> 历史发言') && first.includes('> [E1 · 第 1 版 · 待确认] 条目'), 'v3：历史发言与共用文档按数据引用包裹')
+check(first.includes('【用户刚说的话（先回应）】\n- 费用要看得见') && first.includes('【用户改了什么】') && first.includes('【你上次没生效的操作】'), 'v3：用户插话、用户改动、没生效的操作各有独立段')
+check(['说人话', '先说结论', '反对必须带上更好的办法', '没有补充', '不许宣布大家已经达成共识', '全程只读', '（假设）', '重复的条目就合并', '查资料'].every((part) => first.includes(part)), 'v3：硬规则齐全')
+check(first.includes(`<meeting-data>${p.MEETING_DATA_SKELETON}</meeting-data>`) && first.includes('<meeting-report title="标题">') && first.includes('用户跳过了开场问题'), 'v3：输出格式含合法空骨架与长报告标签')
+const questions = r(p.roomSpeechPrompt({ ...speechInput, section: 'questions', sectionTitle: '先问你' }))
+check(questions.includes(p.QUESTION_DATA_SKELETON) && !questions.includes('【共用文档（最新版）】') && questions.includes('只提一个'), 'v3 开场提问：只提一个问题，不带文档')
+const scope = r(p.roomSpeechPrompt({ ...speechInput, kind: 'review', section: 'scope', sectionTitle: '确认审的是什么', materials: ['用户的描述：C:/x/source-1.md'] }))
+check(scope.includes('列成清单') && scope.includes('现在不要评审') && scope.includes('C:/x/source-1.md'), 'v3 确认范围：列清单、不评审、给绝对路径')
+const review = r(p.roomSpeechPrompt({ ...speechInput, kind: 'review', section: 'first', target: 'issues', worry: '联机' }))
+check(['在哪', '为什么', '怎么改', '多严重', '"area":"issue"'].every((part) => review.includes(part)) && review.includes('特别担心的地方：联机'), 'v3 评审第一轮：每个问题写清在哪、为什么、怎么改、多严重')
+const docLap = r(p.roomSpeechPrompt({ ...speechInput, kind: 'review', section: 'lap', target: 'document', sectionTitle: '第 2 圈', investigators: ['Gamma'], transport: 'mcp' }))
+check(docLap.includes('issue 字段') && docLap.includes('agentdeck_investigate') && !docLap.includes('<investigate to='), 'v3 文档类轮流聊：谈定就改条目并挂上问题；MCP 通道透传')
+const finalPrompt = r(p.roomSpeechPrompt({ ...speechInput, section: 'final', sectionTitle: '结束前，每人看一遍', review: [{ id: 'E1', version: 2, title: '范围' }] }))
+check(finalPrompt.includes('E1（第 2 版）范围') && finalPrompt.includes('agree_rest') && finalPrompt.includes('不改内容') && !finalPrompt.includes('"op":"edit"'), 'v3 看一遍：只对给出的条目表态')
+check([first, questions, scope, review, docLap, finalPrompt].every((text) => !/\"[^"\n]*\|[^"\n]*\"/.test(text)), 'v3：JSON 示例不出现 | 占位符')
+const flowDoc = await bundle('src/main/meeting-room-doc.ts', 'meeting-room-doc.cjs')
+const emptyData = flowDoc.parseSpeechData(p.MEETING_DATA_SKELETON)
+check(emptyData.ok && emptyData.ops.length === 0 && !emptyData.replyTo, 'v3：讨论空骨架可解析且不产生操作')
+check(flowDoc.parseSpeechData(p.QUESTION_DATA_SKELETON).ok && !flowDoc.parseSpeechData(p.QUESTION_DATA_SKELETON).question, 'v3：提问空骨架可解析且不产生问题')
 const office = r(p.officeSessionPrompt('Alpha'))
 check(office.includes('办公室会话') && office.includes('Alpha') && office.includes('不派发工作') && !office.includes('你的定位'), '办公室引导：只说会话用途（人设由 buildAgentPrompt 注入一次）')
 check(
@@ -375,45 +356,17 @@ check(
 )
 check(r(p.investigationTaskPrompt('查 a.ts 的调用方')).startsWith('只读调查：'), '调查子任务指令')
 check(r(p.investigationFeedback([{ to: 'Gamma', text: 'fact' }])).includes('调查结果') && p.investigationFeedback([{ to: 'Gamma', text: 'x' }]).includes('表态标记'), '调查回灌：提醒原回合格式要求仍然有效')
-check(r(p.actionItemTaskPrompt('补测试', ['覆盖率 80%', 'CI 绿'])).includes('验收条件：\n- 覆盖率 80%\n- CI 绿'), '行动项任务：验收条件逐条列出')
-const actionWithCtx = r(p.actionItemTaskPrompt('补测试', ['覆盖率 80%'], { meetingId: 'meeting_1', topic: '权限改造', brief: '第一行议题\n第二行详细约束', headline: '统一收口 RBAC', decisions: ['写接口过统一守卫'] }))
-check(actionWithCtx.includes('来源会议：meeting_1') && actionWithCtx.includes('第二行详细约束') && actionWithCtx.includes('统一收口 RBAC') && actionWithCtx.includes('写接口过统一守卫'), '行动项任务：带上下文时附完整议题、会议结论、已定事项与会议 ID')
 
 // ================= 示例回灌真实解析器 =================
 // 只断言「文案包含常量」是恒真检查：常量与文案同源。这里把 prompt 里实际渲染出的标记
 // 抠出来喂给真实解析器——解析器认不认，才是这条契约的验收口径。
 console.log('示例回灌解析器：')
-const meeting_proto = await bundle('src/main/meeting-protocol.ts', 'meeting-protocol.cjs')
 
 // 审核：报告里给的示例标记必须被 parseReviews 认下（of 必须形如 #数字）
 const reviewExample = normal.match(/<review of="#1"[^>]*\/>/)?.[0] ?? ''
 check(!!reviewExample && delegate.parseReviews(reviewExample).length === 1, `审核示例标记可被解析：${reviewExample}`)
 check(delegate.parseReviews(reviewExample)[0].verdict === 'pass', '审核示例 verdict 取合法值')
 check(delegate.parseReviews('<review of="#单号" verdict="pass|fail" note="x"/>').length === 0, '对照：占位符写法的审核标记确实解析不通过（所以示例必须给实例）')
-
-// 会议 v2 四阶段：实际渲染出的 ```json 代码块必须能被 meeting-protocol.ts 对应解析器认下，且为空骨架不产生假条目
-const extractPromptJson = (text) => text.match(/```json\s*([\s\S]*?)```/)?.[1]?.trim() ?? ''
-const parsedOpeningSkeleton = meeting_proto.parseOpeningOutput(extractPromptJson(openingText))
-check(parsedOpeningSkeleton !== null && parsedOpeningSkeleton.position === '' && parsedOpeningSkeleton.blocking.length === 0 && parsedOpeningSkeleton.suggestions.length === 0, 'opening：渲染出的 JSON 空骨架可被 parseOpeningOutput 接受且不产生假条目')
-const parsedTriageSkeleton = meeting_proto.parseTriageOutput(extractPromptJson(triageText))
-check(parsedTriageSkeleton !== null && parsedTriageSkeleton.consensus.length === 0 && parsedTriageSkeleton.disputes.length === 0 && parsedTriageSkeleton.actionItems.length === 0, 'triage：渲染出的 JSON 空骨架可被 parseTriageOutput 接受且不产生假条目')
-const parsedRebuttalSkeleton = meeting_proto.parseRebuttalOutput(extractPromptJson(rebuttalText))
-check(parsedRebuttalSkeleton !== null && parsedRebuttalSkeleton.responses.length === 0, 'rebuttal：渲染出的 JSON 空骨架可被 parseRebuttalOutput 接受且不产生假条目')
-const parsedVerdictSkeleton = meeting_proto.parseVerdictOutput(extractPromptJson(verdictText))
-check(parsedVerdictSkeleton !== null && parsedVerdictSkeleton.consensus.length === 0 && parsedVerdictSkeleton.actionItems.length === 0, 'verdict：渲染出的 JSON 空骨架可被 parseVerdictOutput 接受且不产生假条目')
-
-// 正反例：最小合法实例接受、错误字段类型与未闭合围栏与多份歧义块全部保守拒绝
-check(meeting_proto.parseOpeningOutput('说明\n```json\n{"position":"支持并行","blocking":["限流风险"],"suggestions":["加计时"]}\n```')?.blocking[0] === '限流风险', 'opening 最小合法实例可解析')
-check(meeting_proto.parseOpeningOutput('下面按要求输出 ```json 代码块：\n```json\n{"position":"行内提及围栏不干扰","blocking":[],"suggestions":[]}\n```')?.position === '行内提及围栏不干扰', 'opening 行内正文提及 ```json 不干扰末尾真实围栏解析')
-check(meeting_proto.parseOpeningOutput('```json\n{"position":"ok","blocking":"not-array"}\n```') === null, 'opening 非数组 blocking 拒绝')
-check(meeting_proto.parseOpeningOutput('```json\n{"position":"truncated"') === null, 'opening 未闭合 json 围栏拒绝')
-check(meeting_proto.parseTriageOutput('```json\n{"headline":"结论","consensus":[{"text":"共识1","covers":["B1"]}],"disputes":[],"suggestions":[],"actionItems":[{"title":"改代码","owner":"Alpha","acceptance":["通过测试"]}],"openQuestions":[],"chairResponses":[{"turnId":"chair_1","verdict":"adopted","reason":"已采纳"}]}\n```')?.consensus[0]?.covers[0] === 'B1', 'triage 最小合法实例可解析')
-check(meeting_proto.parseTriageOutput('```json\n{"headline":"A","consensus":[]}\n```\n```json\n{"headline":"B","consensus":[]}\n```') === null, 'triage 多份竞争 JSON 块保守拒绝')
-check(meeting_proto.parseTriageOutput('```json\n{"headline":"结论","disputes":{}}\n```') === null, 'triage 对象型 disputes 拒绝')
-check(meeting_proto.parseRebuttalOutput('```json\n{"responses":[{"id":"D1","verdict":"accept","reason":"同意"}]}\n```')?.responses[0]?.verdict === 'accept', 'rebuttal 最小合法实例可解析')
-check(meeting_proto.parseRebuttalOutput('```json\n{"responses":[{"id":"D1","verdict":"agree","reason":"错枚举"}]}\n```') === null, 'rebuttal 非 accept/hold 枚举拒绝')
-check(meeting_proto.parseVerdictOutput('```json\n{"headline":"最终决定","consensus":["项1"],"suggestions":[],"actionItems":[],"openQuestions":[],"chairResponses":[]}\n```')?.consensus[0] === '项1', 'verdict 最小合法实例可解析')
-check(meeting_proto.parseVerdictOutput('```json\n{"headline":"最终决定","consensus":[{"text":"错形状"}]}\n```') === null, 'verdict 非字符串数组 consensus 拒绝')
 
 // 接力：协议示例带指纹，复述不触发；显式 auto 且非示例的简报才触发
 const continueExample = p.CONTINUE_BLOCK.match(/<continue start="auto">[\s\S]*?<\/continue>/)?.[0] ?? ''

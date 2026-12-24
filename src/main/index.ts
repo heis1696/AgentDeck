@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeTheme, net, safeStorage, screen, shell } from 'electron'
 import { GitWorkbenchService } from './git-ui'
 import { atomicWriteJson, readJsonFile } from './persistence'
 import { createGitAiReadOnlyBackends } from './git-ui/ai'
@@ -597,7 +597,11 @@ const initMain = async (): Promise<void> => {
           if (isTerminalTaskStatus(task.status)) gitWorkbench?.notifyRepoChanged(task.worktree?.repoDir || task.workdir)
         }
       },
-      onTaskEvent: (taskId, event) => goalController?.onTaskEvent(taskId, event),
+      onTaskEvent: (taskId, event) => {
+        goalController?.onTaskEvent(taskId, event)
+        // 会议只读观察「正在做什么」，不参与执行
+        meetingController?.observeTaskEvent(taskId, event)
+      },
       notify: (task, what, body) => {
         try {
           if (!Notification.isSupported()) return
@@ -847,12 +851,10 @@ const initMain = async (): Promise<void> => {
       offices: agentSessions,
       getAgents: () => agents,
       resolveTransport: resolveBackendTransport,
-      taskService,
-      startTask: (taskId) => {
-        // 与「▶ 启动」按钮、拖动启动共用同一次捕获身份的准备工作
-        const started = prepareManualTaskStart(store, taskId)
-        if (!started) return
-        runner.enqueue(started)
+      showSaveDialog: async (defaultPath) => {
+        const options = { defaultPath, filters: [{ name: 'Markdown', extensions: ['md'] }] }
+        const result = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options)
+        return result.canceled ? null : result.filePath || null
       },
       issueExists: (issueId) => !!issueStore.get(issueId),
       taskStore: store,
@@ -1430,7 +1432,7 @@ const initMain = async (): Promise<void> => {
   const stopRetention = startIssueRetention({
     store, issueStore, taskService,
     activeGoalIssueIds: () => new Set(goalStore.list().filter((goal) => !['completed', 'cancelled'].includes(goal.status)).map((goal) => goal.issueId)),
-    activeMeetingIssueIds: () => new Set(meetingController.list().filter((meeting) => meeting.status === 'active' || meeting.status === 'waiting_user').map((meeting) => meeting.issueId)),
+    activeMeetingIssueIds: () => meetingController.retainedIssueIds(),
     forget: (id) => runner.forget(id),
     onFamilyNotesPrune: (candidateFamilyIds) => {
       if (!familyNoteStore) return

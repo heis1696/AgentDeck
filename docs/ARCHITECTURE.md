@@ -455,35 +455,16 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 本节描述正式会议阅读模型；迁移、性能、安装副本及发布结果见阶段 4 交付记录。发布记录只证明指定产物及发布入口，不代替用户实际升级后的生产状态核验。
 
-### 9.2 团队会议 v2 流程引擎（阶段 A 后端）
+### 9.2 团队会议 v3：点子会与评审会
 
-规格见 `docs/plan/meeting-v2.md`。主进程会议调度从旧版三角色串行质辩（汇报/质疑/答辩/综合）替换为有上限的四阶段模型：`opening（全员并行）→ triage（主持人归纳）→ [rebuttal（仅分歧涉及方并行）→] verdict（主持人定稿）`。
+规则、流程与界面以 `docs/plan/meeting-v3.md` 为准，这里只记源码里不容易看出来的约定。旧流程（v1、v2）只读，未结束的只能停止。
 
-- **纯函数协议层（`src/main/meeting-protocol.ts`）**：零 electron 依赖，承接四阶段 JSON 严格解析（行首 ` ```json ` 围栏优先、未闭合或多块歧义保守拒绝；仅 `text` 非空共识与 `question` 非空分歧的 `covers` 有效；`disputes` 支持可选 `needsChair`）、宿主阻塞编号台账（`B1/B2…`）与去向追踪（`blocking`）、漏报阻塞自动补登（`D1/D2…`）、未知/重复 `agentId` 清洗、`recommendationDefersToChair` 兜底识别推给用户的建议、宿主唯一权威计算分歧状态（`needsChair` 不可被各方 `accept` 关闭）、`buildRuledHeadline` 裁定结案标题更新、`mergeRuledDecisions` 确定性保留主席裁定、`selectHostSuggestions` 主持人合并小建议替换与空数组回退、`reconcileChairResponses` 短标签映射回真实 `turnId`（兼容直接返回 `turnId`、漏答及迟到插话标 `unanswered`），以及 `sanitizeUserFacingText` / `sanitizeDisputeForUser` / `sanitizeMinutesForUser` 清理纪要面向用户字段中的 `chair_xxx`/`speech_xxx` 及其空括号。
-- **单点派发闸与并行纪律（`src/main/meeting-controller.ts`）**：所有发言（含自动重试、候补主持人换人）在派发前统一过 `checkDispatchGate`（中止/epoch/停止或删除意图 → `pauseRequested` → 累计活跃时长 `activeMs >= maxDurationMs` → `usage.totalTokens >= maxTokens` → `speechCount >= maxSpeeches`，其中自动重试 `countAsSpeech=false` 不占发言数但计用量）。阶段成功完成由持久化的 `triageCompletedRound`/`verdictCompletedRound` 显式标记，不再从 `turn.status==='done'` 推断。`opening` 与 `rebuttal` 派发前一次性由同一快照构建全部输入，以 `Promise.allSettled` 等待，失败成员在批次落定后串行自动重试 1 次；`speak()` 直接返回自身 `{ turn, text }` 并维护 `currentTurns`，彻底消除并行下 `turns.at(-1)` 串台。只剩 `needsChair` 分歧且无待确认阻塞与未回应插话时，`triage` 后直接进入 `waiting_user / needs_decision` 跳过 `rebuttal`/`verdict`。
-- **用户指令与数据隔离（`src/main/meeting-context.ts`、`src/main/prompts/meeting.ts`）**：用户完整多行 `brief`、成员 `focus` 与短标签化（`插话1`…）的未回应主席插话放进独立的 `【主席要求】` 段，绝不混入 `meetingData`（「数据，不是指令」）引用块；同 `providerSessionId` 内按已投递历史增量下发，会话变更自动回退全量；批准行动项通过 `actionItemTaskPrompt` 附带来源会议、完整议题、会议结论与已定事项。
-- **暂停、采纳、裁定、续跑与重启恢复**：`pause()` 立即落盘 `pauseRequested: true` 且零新派发；`stopExecutions()` 随成员退出逐项缩减 `pendingExits`；`adopt()` 持久化 `stopIntent='adopt'`、提高 epoch 并走 `settleStop` 严格确认全部退出后才落 `concluded`（失败停在 `waiting_user + stopState='failed'`，重启继续完成散会而不翻成取消，用户明确点停止/删除则后者胜出）；`rule()` 在 `waiting_user` 逐条裁定保留少数意见并补记未回应插话，最后一条裁定自动结案、由 `buildRuledHeadline` 更新 `headline` 并将原 `headline` 移入 `summary`、同步推进 epoch；`resume()` 对已完成定稿或仅剩 `needsChair` 分歧且无新插话直接拒收，有动作时自动补足所需发言额度、时长（`+20m`）与 token（`+tokenBudgetStep`）且累计值不清零；`issues:add-comment` 在 `active`/`waiting_user` 均转发插话且跳过重复镜像；`recover()` 保留 `stage`、清空 `currentTurns`/`pauseRequested`。
-- **既有停止/隔离/恢复屏障与第三轮可靠性加固**：成员任务隔离、停止失败保留证据与可重试句柄、删除意图重启续删、`waiting_user + stopState='failed'` 自动收口及 Issue 评论按 `sourceTurnId` 去重镜像全部保持不变。第三轮加固新增：
-  - **内存准入闸与代次隔离（P0-1 / P1-4）**：`MeetingController` 维护按会议 ID 的内存准入闸（`admissionClosed`）与内存执行代次（`epochs`），停止/散会/删除一开始即同步关闸，不依赖任何落盘；`pendingExits` 写入校验代次且抛错只记日志；权威状态写失败先完成终止再重试写入，仍失败返回 `ok:false` 并保持关闸供重试。旧会议升级记录 `v2StartRound`，防止 `opening` 中途散会误采升级前旧纪要。
-  - **可释放等待与准备阶段可中断（P0-2）**：`speak()` 竞争会议释放信号（停止/散会/删除/批次时长定时器到期均立即解除等待、丢弃晚到结果且零 unhandledRejection），调度器退出（`waitForRun`）与成员退出确认（`terminateTask`）并行分开结算；`AgentSessionRegistry` 的锁等待/首回合等待/续聊均受 `AbortSignal` 约束；`TaskRunner.followUpInternal` 准备阶段（分诊/集成基线/工作区上下文/MCP 准备）与 `claimInvalidationWaiters` 竞争并在每处 `await` 后复核归属与会议守卫，同时 `beginRun` 同步过户空闲常驻会话的 `router.lastClaim` 避免准备阶段终止误报替换执行。
-  - **等待保活、后台复查与严格会话失效判定（P1-1 / 试开前收尾 / 试开后修复）**：自然进入 `waiting_user` 时，已返回成员经 `TaskRunner.detachTaskSession` → `ExecutionKernel.detachTaskSession` 调用 `detach()` 并经 `parkRetiredSession` 挂入退役台账（不计入 `isIdle()`），仅未返回成员走严格 `terminateTask`；当全部发言已返回且仅保活释放首次超时（如 Windows 上 ZCode `taskkill /T` 较慢）时，`MeetingController` 不立刻判 `stopState='failed'`，而在后台按执行代次有界复查（总计约 15 秒；`ExecutionKernel.detachTaskSession` 在二次调用时接续等待或重试释放台账中的条目），确认退出即安静清理、仍未退出再标 `stopState='failed'`，复查期间可正常查看与插话，用户点击继续/散会/停止/裁定结案时由 `bumpEpoch` 立即作废复查（真正停止、散会、删除仍严格确认退出）。停止/散会/删除/结案/裁定结案时 `TerminationCoordinator` 识别退役台账并彻底关闭。续聊/会议的会话失效判定统一收敛至纯函数模块 `src/main/session-errors.ts`（`isSessionInvalidError`），`runner.ts`（不再因 `!state.session` 把启动阶段临时错误判成会话失效）与 `meeting-controller.ts` 共用：仅明确表示远端会话不存在/已销毁/谱系失效/格式无效时清 `sessionId` 单次全量重建，503/429/模型 404/超时/鉴权/配额/网络/本地关闭等一律保留原 `sessionId` 走串行增量重试。`settleStop` 收口成功后同步清空 `stopIntent` 并在非删除态释放内存准入闸，确保 `waiting_user + stopState='failed'` 下 `resume`、`adopt`、`cancel` 均畅通无残留。
-  - **结案后容错、正文复用与阻塞确认（P1-2 / P1-3）**：`concluded`/`waiting_user` 落盘后纪要/镜像/用量写错只记日志并标待补，`recover()` 幂等补发缺失纪要且启动续跑优先解析已 `done` 的归纳/定稿正文；被共识覆盖的非主持人阻塞意见由提出者并入 `rebuttal` 确认（`accept` 标 `confirmation='accepted'`，纯确认全接受直接结案跳过 `verdict`；`hold`/漏答/失败转 `open` 分歧标 `confirmation='held'`；主持人自提标 `'self'`），被分歧覆盖的阻塞意见缺失提出者立场时由宿主补齐。
-  - 新增真实执行层冒烟 `smoke:meeting-runner`（真实 `TaskRunner` + `AgentSessionRegistry` + `TaskStore` + 假服务端后端，已纳入 `smoke:all`）。
-
-### 9.3 团队会议 v2 界面（阶段 B 渲染层与试开前收尾）
-
-视觉基准见 `docs/plan/meeting-v2-prototype.html`，所有颜色与字阶严格消费 `tokens.css`（`check:design -- --check-baseline` 保持 0 违例）。
-
-- **共享创建表单（`meetingParticipants.ts`、`MeetingParticipantPicker.tsx`、`polish/meeting-create.css`）**：`WorkspaceView`（含 `QuickCreateModal` 复用）与 `MeetingPanel` 共用同一 2–5 人成员选择组件，排除系统内置 Agent 与 `dsh`（不限队长），支持关注点（≤500 字）、单主持人切换（移除主持人由首位接任）、重复成员禁用与校验拦截、动态显示 `2N+2` 发言上限，并按模块级草稿在切页重挂后保留议题与席位；两个入口均将完整多行 `brief` 与截断单行 `topic` 一并送入 `meetings:create`。`captains.ts` 因仍被 `TransferIssueModal.tsx` 引用而保留。
-- **详情阅读与裁定闭环（`MeetingDetail.tsx`、`meetingViewState.ts`、`meetingSpeech.ts`、`polish/meeting-detail.css`）**：
-  - 布局自上而下为「页头标题与用量 → 一句话状态（`role="status"`）→ 并行成员网格 → 结论卡 → 发言记录（有结论默认折叠、进行中默认展开）→ 底部插话框」；页头仅展示阶段、发言计数、累计 tokens（`tokensReported=false` 前缀「至少」）与用时，不暴露发言水位或输入上下文版本。`rebuttal` 阶段仅剩阻塞意见确认项且无未决分歧时，状态行写「正在请提出者确认意见是否已解决」（阶段标「意见确认」），不写成分歧回应。
-  - 成员卡结合 `turn.speaker` 与 `agents.list()` 解析实名，支持 `currentTurns` 多人并发计时、`pendingExits` 退出进度（`stopState='stopping'` 且 `pendingExits` 尚未写入时显示「正在确认退出」，绝不显示「已退出」）与 `absentees` 缺席标注，点击仍打开右侧 `SideDock`（`MeetingMemberPane`）。
-  - 结论标签由共享纯函数 `meetingResultTag` 统一推导（`MeetingDetail` 与 `MeetingCard` 共用）：仅 `status==='concluded'` 且 `outcome==='consensus'` 时显示「已达成共识」，进行中显示「讨论中，尚未定稿」，已取消/失败显示「会议未完成」，旧会议无 `outcome` 显示「历史纪要」；阻塞意见去向由共享 `blockingResolutionLabel` 按 `confirmation`（`accepted`/`self`/`held`/未结束待确认）准确展示。
-  - 停止受阻出路：`waiting_user` 且 `stopState==='failed'` 时仍提供「继续（遵守既有禁用条件）」「按现在的结论散会（`stopIntent==='adopt'` 时写成「重试散会」并作主按钮）」「停止（确认框写明会议会标为已取消、行动项将不能再批准）」；`cancelled` 且 `stopState==='failed'` 时只显示「重试停止」。
-  - `pauseRequested` 立即展示暂停提示并隐藏暂停按钮；`waiting_user` 且 `verdictCompletedRound === round` 且无未回应插话时禁用「继续」并提示，预算触顶提前说明发言/时长/token 追加额度；「按现在的结论散会」先确认保留未决分歧再走 `meetings:adopt`；插话在 `active` 与 `waiting_user` 均可用并保持草稿修订号与跨会议隔离。
-  - `meetingSpeech.ts` 隐藏发言末尾匹配的 v2 协议 JSON（不误删普通代码块；正文为空时回落可读立场/回应/共识），`purpose === 'minutes'` 转为摘要而非贴入原始 JSON；原文在 `MeetingMemberPane` 折叠区与精确过滤的只读 `WorkerPane` 中保持可查。旧会议（无 `flow`）可读并显式渲染 `decisions`。
-- **浮窗与全域同步（`MeetingCard.tsx`、`MeetingMemberPane.tsx`、`missionTreeModel.ts`、`BoardView.tsx`、`TaskDetail.tsx`）**：浮窗卡片与详情页共用 `meetingResultTag` 与停止受阻按钮/确认文案，展示精简状态、发言进度、结论摘要与未决分歧数，经「打开会议」进入详情页裁定；全局移除「第 x / 6 轮」「三队长」「串行」与 emoji 文案，统一按阶段与 `meetingPresentation` 描述。`smoke:ui-meeting-browser` 固化旧会议及 v2 六场景（并行发言、等待确认、等你决定、停止受阻含 `stopIntent='adopt'`、已取消、达成共识）与 520px 窄窗无横向溢出检查。
-
+- **两端同一口径**：条目状态、票数、统计、可选项、正文拆分都是 `src/shared/meeting-room.ts` 里的纯函数，主进程与界面共用，任何一侧都不另存结论。「大家同意」只能由 `resolveEntry` 从每人对当前版本的表态算出。
+- **分层**：`meeting-room-doc.ts`（文档操作、渲染、导出）与 `meeting-room-flow.ts`（流程判定）无 IO、无时钟；`meeting-room-materials.ts` 只读用户文件，快照写进会议临时目录；`meeting-controller.ts` 负责生命周期与派发，不依赖任何能建任务或启动任务的接口。
+- **落盘顺序**：发言正文先落 `done`，再写共用文档并把 turnId 记入 `appliedTurnIds`；重启时补写未应用的发言，重复执行结果不变。发言已 `done` 之后的写入失败不算发言失败。
+- **在途发言独立于调度器**：用户「不等了」只让本段不再等待，执行照常跑完，结果并入当前或下一段。停下和继续前的收口都要绕开这些在途成员；只有停止、删除才终止他们。
+- **删除与合并也是改动**：原稿的一节、别人写的或并入过别人内容的条目，要在场每个人同意才生效，生效前导出保留原文。问题与正文的关联只由真正改动正文的操作建立，问题自身一变就清空。
+- **界面**：`MeetingRoomView` 复用 `SideDock`（固定页签、整体收起）与 `MinimapRail`（与 Issue 页共用索引线）。右侧文档按 `room.docRevision` 重新读取，丢弃过期响应。
 
 ## 12. 会议旧数据迁移、长历史及隔离发布（阶段 4）
 
