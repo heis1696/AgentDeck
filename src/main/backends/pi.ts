@@ -752,6 +752,8 @@ export function createPiBackend(): AgentBackend {
         timedOut: boolean
         settling: boolean
         settled: boolean
+        // Pi 可在同一回合内重试多次。仅单次请求的错误能被重试成功消除。
+        attemptError?: string
         turnError?: string
         usage: {
           hasUsage: boolean
@@ -784,6 +786,11 @@ export function createPiBackend(): AgentBackend {
         state.turnEvents.onEvent({ ...e, ts: Date.now() })
       }
 
+      const recordAssistantFailure = (state: ActiveTurnState, message: Record<string, unknown>) => {
+        if (message.stopReason === 'error') state.attemptError = jsonString(message.errorMessage) || 'Pi 回合失败'
+        if (message.stopReason === 'aborted') state.turnError = jsonString(message.errorMessage) || 'Pi 回合已中止'
+      }
+
       const touchTurn = (state: ActiveTurnState | null) => {
         if (!state || state.settled || state.settling) return
         state.idleTimer.refresh()
@@ -798,7 +805,7 @@ export function createPiBackend(): AgentBackend {
         state.settling = true
         clearTurnTimers(state)
 
-        if (opts?.queryStats && !knownContextWindow && !state.turnError && !state.stopRequested && !state.timedOut && !closed && conn.isAlive) {
+        if (opts?.queryStats && !knownContextWindow && !state.turnError && !state.attemptError && !state.stopRequested && !state.timedOut && !closed && conn.isAlive) {
           const stats = await querySessionContextStats(conn)
           if (stats.contextWindow) {
             knownContextWindow = stats.contextWindow
@@ -817,7 +824,7 @@ export function createPiBackend(): AgentBackend {
 
         const durationMs = Math.max(0, Date.now() - state.startedAt)
         const response = opts?.emptySuccess ? '' : state.lastAssistantText
-        const errorMsg = opts?.forceError ?? state.turnError
+        const errorMsg = opts?.forceError ?? state.turnError ?? state.attemptError
         const ok = opts?.emptySuccess ? true : opts?.forceOk !== undefined ? opts.forceOk : (!errorMsg && !state.stopRequested && !state.timedOut)
         const error = ok ? undefined : (errorMsg || (state.stopRequested ? 'Pi 回合已中止' : 'Pi 回合失败'))
         const delegationText = opts?.emptySuccess
@@ -1017,10 +1024,7 @@ export function createPiBackend(): AgentBackend {
             state.delegationSegments.push(msgText)
             state.lastAssistantText = msgText
           }
-          const stopReason = jsonString(message.stopReason)
-          if (stopReason === 'error' || stopReason === 'aborted') {
-            state.turnError = jsonString(message.errorMessage) || (stopReason === 'aborted' ? 'Pi 回合已中止' : 'Pi 回合失败')
-          }
+          recordAssistantFailure(state, message)
           const msgModel = jsonString(message.model).trim()
           if (msgModel) activeModel = msgModel
 
@@ -1080,13 +1084,14 @@ export function createPiBackend(): AgentBackend {
         }
 
         if (eventType === 'auto_retry_end') {
-          const success = j.success !== false
           const finalError = jsonString(j.finalError)
-          if (success) {
+          if (j.success === true) {
+            if (state.turnError || state.stopRequested || state.timedOut) return
+            state.attemptError = undefined
             emitTurn(state, { kind: 'status', text: 'Pi 自动重试成功，继续执行' })
-          } else {
-            if (finalError && !state.turnError) state.turnError = finalError
-            emitTurn(state, { kind: 'status', text: `Pi 自动重试失败${finalError ? `: ${finalError}` : ''}` })
+          } else if (j.success === false || finalError) {
+            state.turnError ||= finalError || state.attemptError || 'Pi 自动重试失败'
+            emitTurn(state, { kind: 'status', text: `Pi 自动重试失败: ${state.turnError}` })
           }
           return
         }
@@ -1099,20 +1104,20 @@ export function createPiBackend(): AgentBackend {
         if (eventType === 'agent_end') {
           state.sawAgentEnd = true
           if (!state.sawAssistantMessageEnd && Array.isArray(j.messages)) {
+            // 兼容只回传消息列表的版本。历史尝试的错误不能覆盖末条助手消息。
+            let lastAssistant: Record<string, unknown> | undefined
             for (const rawMsg of j.messages) {
               const msg = jsonObject(rawMsg)
               if (jsonString(msg.role) !== 'assistant') continue
+              lastAssistant = msg
               const msgText = extractMessageText(msg.content)
               if (msgText.trim()) {
                 if (!state.currentMessageStreamed) emitTurn(state, { kind: 'text', text: msgText })
                 state.delegationSegments.push(msgText)
                 state.lastAssistantText = msgText
               }
-              const stopReason = jsonString(msg.stopReason)
-              if ((stopReason === 'error' || stopReason === 'aborted') && !state.turnError) {
-                state.turnError = jsonString(msg.errorMessage) || (stopReason === 'aborted' ? 'Pi 回合已中止' : 'Pi 回合失败')
-              }
             }
+            if (lastAssistant) recordAssistantFailure(state, lastAssistant)
           }
           if (j.willRetry !== true) {
             if (state.agentEndFallbackTimer) clearTimeout(state.agentEndFallbackTimer)
@@ -1136,7 +1141,7 @@ export function createPiBackend(): AgentBackend {
             ? `Pi 空闲超时 (${state.idleMs}ms)`
             : state.stopRequested
               ? (state.turnError || 'Pi 回合已中止')
-              : (state.turnError || `Pi 进程退出 code=${exitInfo.code}${exitInfo.stderrTail ? `: ${exitInfo.stderrTail.slice(0, 200)}` : ''}`)
+              : (state.turnError || state.attemptError || `Pi 进程退出 code=${exitInfo.code}${exitInfo.stderrTail ? `: ${exitInfo.stderrTail.slice(0, 200)}` : ''}`)
           void settleTurnNow(state, { forceOk: false, forceError: reason, queryStats: false })
         }
       })

@@ -288,6 +288,47 @@ async function main() {
         }
         send({ type: 'response', id: msg.id, command: 'prompt', success: true })
 
+        if (text.startsWith('RETRY_')) {
+          const assistant = (stopReason, errorMessage, value = '') => ({
+            role: 'assistant', stopReason, errorMessage, content: value ? [{ type: 'text', text: value }] : []
+          })
+          const endMessage = message => send({ type: 'message_end', message })
+          const retry = attempt => {
+            const failure = assistant('error', '503 attempt ' + attempt)
+            if (text === 'RETRY_LEGACY') send({ type: 'agent_end', messages: [failure], willRetry: true })
+            else endMessage(failure)
+            send({ type: 'auto_retry_start', attempt, maxAttempts: 3 })
+          }
+          send({ type: 'agent_start' })
+          retry(1)
+          if (text === 'RETRY_EXHAUSTED') {
+            send({ type: 'auto_retry_end', success: false, finalError: '503 exhausted' })
+          } else if (text === 'RETRY_UNCONFIRMED') {
+            send({ type: 'auto_retry_end' })
+          } else if (text === 'RETRY_ABORTED') {
+            endMessage(assistant('aborted', 'aborted during retry'))
+            send({ type: 'auto_retry_end', success: true })
+          } else {
+            if (text === 'RETRY_RECOVERED') {
+              endMessage(assistant('toolUse', undefined, 'progress'))
+              send({ type: 'auto_retry_end', success: true })
+              retry(1)
+              retry(2)
+              endMessage(assistant('toolUse', undefined, 'more progress'))
+            }
+            send({ type: 'auto_retry_end', success: true })
+            if (text === 'RETRY_NEW_ERROR') endMessage(assistant('error', 'new failure'))
+            else if (text !== 'RETRY_LEGACY') endMessage(assistant('stop', undefined, 'complete'))
+          }
+          if (text === 'RETRY_LEGACY') {
+            send({ type: 'agent_end', messages: [assistant('error', '503 attempt 1'), assistant('stop', undefined, 'complete')], willRetry: false })
+          } else {
+            send({ type: 'agent_end', willRetry: false })
+            send({ type: 'agent_settled' })
+          }
+          continue
+        }
+
         if (text === 'WAIT_FOR_ABORT') {
           abortPending = () => {
             send({
@@ -661,8 +702,27 @@ try {
   await session.send('HANDLED_CMD', { seq: 4, id: 'turn-4' })
   ok(turnEnds[3]?.r.ok === true && turnEnds[3]?.r.response === '', 'prompt disposition=handled 直接按成功空响应收口')
 
+  // 同一 Pi 回合可先后多次发生 503，恢复时工具消息可能先于 auto_retry_end。
+  let seq = 4
+  for (const [prompt, expectedError] of [
+    ['RETRY_RECOVERED', undefined],
+    ['RETRY_LEGACY', undefined],
+    ['RETRY_EXHAUSTED', '503 exhausted'],
+    ['RETRY_UNCONFIRMED', '503 attempt 1'],
+    ['RETRY_NEW_ERROR', 'new failure'],
+    ['RETRY_ABORTED', 'aborted during retry']
+  ]) {
+    const stamp = { seq: ++seq, id: 'turn-' + seq }
+    const error = await session.send(prompt, stamp).then(() => undefined, err => err.message)
+    const ends = turnEnds.filter(({ t }) => t?.id === stamp.id)
+    const finals = events.filter(({ e, t }) => t?.id === stamp.id && e.kind === 'final')
+    ok(ends.length === 1 && ends[0].r.ok === !expectedError && ends[0].r.error === expectedError
+      && error === expectedError, prompt + '：回合结果与 send 一致，仅保留有效错误')
+    eq(finals.map(({ e }) => e.text), expectedError ? [] : ['complete'], prompt + '：只为成功回复发送一次 final')
+  }
+
   // === 7. stop() 发送 abort 中止回合 ===
-  const abortTurn = session.send('WAIT_FOR_ABORT', { seq: 5, id: 'turn-5' }).then(
+  const abortTurn = session.send('WAIT_FOR_ABORT', { seq: ++seq, id: 'turn-' + seq }).then(
     () => ({ ok: true }),
     (e) => ({ ok: false, error: e instanceof Error ? e.message : String(e) })
   )
