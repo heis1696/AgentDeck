@@ -512,6 +512,117 @@ const treeItem = pattern => findText('.gw-tree-item', pattern, host)
 const commitRow = pattern => findText('.gw-commit-row', pattern, host)
 const selectedTab = node => node.classList.contains('active') || node.classList.contains('selected') || node.getAttribute('aria-selected') === 'true' || node.getAttribute('aria-pressed') === 'true'
 
+// 用可控的 IPC 返回顺序验证可操作时机，不依赖 CI 机器的计时精度。
+{
+  const original = { repos: api.repos, status: api.status, integrations: api.integrations, refs: api.refs }
+  const key = 'agentdeck:git-workbench:selected-repo'
+  const repo = '/fast'
+  const snapshot = { ...dirty, dir: repo, repoDir: repo }
+  const tasks = Array.from({ length: 185 }, (_, i) => ({
+    id: `t${i}`, workdir: repo, status: 'done',
+    ...(i < 128 ? { worktree: { repoDir: repo } } : {}),
+    ...(i < 26 ? { integration: { mode: 'merged' } } : {})
+  }))
+  const view = { ...props, recentWorkspaces: [repo], tasks }
+  const pending = () => {
+    let finish
+    const result = new Promise(resolve => { finish = resolve })
+    return { result, release: data => act(async () => finish(data)) }
+  }
+  const list = pending(), summary = pending(), branches = pending(), first = pending()
+  const order = []
+  api.repos = () => { order.push('list'); return list.result }
+  api.status = path => { order.push(path); return first.result }
+  api.refs = () => { order.push('refs'); return branches.result }
+  api.integrations = (_path, mode) => {
+    order.push(mode || 'full')
+    return mode ? summary.result : Promise.resolve(ok({ items: [], mainDirty: false }))
+  }
+  await render(GitWorkbenchView, view)
+  assert.equal(order[0], repo, '首次无记忆应优先查询当前目录状态')
+  assert.equal(window.localStorage.getItem(key), null, '探测成功前不得写选择记忆')
+  await render(GitWorkbenchView, { ...view, active: false })
+  await render(GitWorkbenchView, view)
+  await click(button(/^刷新$/, query('.gw-topbar')))
+  assert.deepEqual(order, [repo, 'list'], '反复激活不得重复发起在途请求或提前预检')
+  await first.release(ok(snapshot))
+  assert.equal(button(/全部暂存/).disabled, false, '列表、摘要和 refs 均未返回时可操作工作区')
+  assert.ok(query('.gw-head-id') && !query('.gw-progress-bar'))
+  assert.equal(window.localStorage.getItem(key), repo)
+  assert.deepEqual(order.slice(2).sort(), ['refs', 'summary'])
+  let probes = 0
+  const lock = { ...snapshot, ownership: 'locked-by-task',
+    activeTasks: [{ taskId: 't1', title: '旧任务', status: 'done', gitOperation: true }] }
+  api.status = async () => { probes++; return ok(lock) }
+  const held = { ...view, tasks: tasks.map(t => t.id === 't1' ? { ...t, gitOperation: { token: 'held' } } : t) }
+  await render(GitWorkbenchView, held)
+  assert.equal(button(/全部暂存/).disabled, true, '终态任务仍可持有真实 Git 写锁')
+  assert.match(host.textContent, /任务已结束，正在等待 Git 操作释放工作区/)
+  assert.equal(probes, 1)
+  const released = pending()
+  api.status = () => { probes++; return released.result }
+  await render(GitWorkbenchView, view)
+  assert.equal(probes, 2, '无 Git 事件时，已完成任务释放占用也应主动复核')
+  assert.equal(button(/全部暂存/).disabled, true, '必须等主进程确认解除')
+  await released.release(ok(snapshot))
+  assert.equal(button(/全部暂存/).disabled, false)
+  await render(GitWorkbenchView, { ...view, tasks: tasks.map(t => ({ ...t, title: '仅改标题' })) })
+  assert.equal(probes, 2, '任务元数据更新不应重复读仓')
+  assert.equal(order.filter(name => name === 'refs').length, 1, '锁复核不重读无关引用')
+  api.status = async () => ok(lock)
+  await render(GitWorkbenchView, held)
+  assert.equal(button(/全部暂存/).disabled, true)
+  // 模拟后台写锁释放未再触发 Git 或任务事件。
+  api.status = async () => ok(snapshot)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)) })
+  assert.equal(button(/全部暂存/).disabled, false, '终态占用无广播释放也会自动恢复')
+  api.status = async () => ok(snapshot)
+  await click(tab(/集成分支审查/))
+  assert.equal(order.at(-1), 'full', '显式进入审查无需等待旧摘要')
+  await summary.release(ok({ summaryOnly: true, items: [integration], mainDirty: false }))
+  await list.release(await original.repos(['/late', repo]))
+  await branches.release(ok(refs))
+  assert.ok(!query('.gw-review-link'), '迟到摘要不能覆盖完整审查')
+  assert.equal(query('.gw-repo-select').value, repo, '迟到的列表不能抢当前选择')
+  await act(async () => app.render(null))
+
+  // 记忆目录已失效，随后收到旧锁快照。相同矛盾只复核一次，仍报锁时继续保护。
+  window.localStorage.setItem(key, '/invalid')
+  const paths = []
+  const slowList = pending()
+  api.repos = () => slowList.result
+  api.status = async path => {
+    paths.push(path)
+    return path === '/invalid' ? { ok: false, code: 'not-a-repo', error: '无效目录' } : ok(lock)
+  }
+  await render(GitWorkbenchView, view)
+  assert.deepEqual(paths, ['/invalid', repo, repo])
+  assert.equal(window.localStorage.getItem(key), repo)
+  assert.ok(!host.textContent.includes('无效目录'))
+  await click(tab(/工作区变更/))
+  assert.equal(button(/全部暂存/).disabled, true)
+  await render(GitWorkbenchView, { ...view, active: false })
+  api.status = async () => ok(snapshot)
+  await render(GitWorkbenchView, view)
+  assert.equal(button(/全部暂存/).disabled, false, '切回保活页复核旧锁')
+  await slowList.release({ ok: false, code: 'git-failed', error: '列表失败' })
+  assert.equal(button(/全部暂存/).disabled, false)
+  const failed = pending()
+  api.status = () => failed.result
+  await click(button(/暂存 src\/a\.txt/, fileRow(/a\.txt/)))
+  assert.ok(button(/全部暂存/).disabled && query('.gw-progress-bar'))
+  await failed.release({ ok: false, code: 'git-failed', error: '写后复核失败' })
+  assert.ok(!query('.gw-progress-bar') && !query('.gw-file-row'), '写后复核失败不能保留旧快照或卡住进度条')
+  assert.ok(button(/^拉取$/, query('.gw-topbar')).disabled)
+  api.status = async () => ok(snapshot)
+  await click(button(/^重试$/, query('.gw-workspace')))
+  assert.equal(button(/全部暂存/).disabled, false)
+  await act(async () => app.render(null))
+  window.localStorage.removeItem(key)
+  Object.assign(api, original)
+  calls.length = 0
+}
+
 await render(GitWorkbenchView, props)
 await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-commit-row'), '干净工作区默认图谱')
 assert.deepEqual(last('repos'), [dir, '/task'])
@@ -2361,8 +2472,10 @@ assert.deepEqual(added, ['/picked-repo'])
     api.integrations = () => new Promise(resolve => { finishReview = resolve })
     await click(button(/暂存 src\/a\.txt/, firstFile()))
     assert.ok(button(/全部暂存/).disabled, '写后新状态返回前不能再次写入')
-    Object.assign(api, original)
+    assert.equal(finishReview, undefined, '写后先读取状态，慢审查不抢占复核')
     await act(async () => finishStatus())
+    assert.equal(typeof finishReview, 'function')
+    Object.assign(api, original)
     assert.ok(!button(/全部暂存/).disabled, '慢审查不应阻塞下一次写入')
     assert.equal(last('diff').scope, 'staged')
     assert.deepEqual(['status', 'refs', 'diff'].map((name, i) => count(name) - before[i]), [1, 0, 1], '本地写入与自身通知合并，仅重读一次状态与选中差异')

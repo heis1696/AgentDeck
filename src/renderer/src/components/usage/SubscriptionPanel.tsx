@@ -1,3 +1,4 @@
+import { QuotaMatrix, usesQuotaMatrix } from './QuotaMatrix'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AlertTriangle, ArrowLeftRight, Bell, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Clock, Edit3, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserPlus, Wifi, X } from 'lucide-react'
@@ -1029,7 +1030,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                             >
                               <header className="us-sub-card-head">
                                 <div className="us-sub-card-lead">
-                                  <ProviderIconBadge provider={acc.provider} size="md" className="us-sub-ico" />
+                                  <ProviderIconBadge provider={acc.provider} size="sm" className="us-sub-ico" />
                                   <div className="us-sub-id-col">
                                     <div className="us-sub-id-row">
                                       <strong className="us-sub-id-name" title={acc.sourcePath ?? acc.label}>{primaryName}</strong>
@@ -1044,6 +1045,23 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                       ) : null}
                                     </div>
                                   </div>
+                                </div>
+                                <div className="us-sub-card-foot">
+                                  <span className="us-sub-foot-meta">
+                                    {acc.lastCheckedAt ? `检查于 ${fmtTime(acc.lastCheckedAt)}` : '尚未检查'}
+                                    {acc.canRefreshToken ? <em className="us-chip us-chip-renew">自动续期</em> : null}
+                                  </span>
+                                  {agyEmail && !agyCurrent && state.agyAvailable ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm us-sub-switch-btn"
+                                      title={`切换本机 agy CLI 到 ${acc.email}`}
+                                      disabled={state.agySwitching}
+                                      onClick={() => state.requestAgySwitch(acc.email)}
+                                    >
+                                      <ArrowLeftRight size={12} /> 切换到此账号
+                                    </button>
+                                  ) : null}
                                 </div>
                                 <div className="us-sub-card-ops">
                                   {agyCurrent ? <span className="us-chip us-chip-live"><CheckCircle2 size={10} /> 当前使用</span> : null}
@@ -1070,7 +1088,9 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                 </div>
                               </header>
 
-                              {acc.quota?.windows.length ? (
+                              {acc.provider === 'antigravity' && acc.quota && usesQuotaMatrix(acc.quota.windows) ? (
+                                <QuotaMatrix windows={acc.quota.windows} alertTiers={state.alertTiers} />
+                              ) : acc.quota?.windows.length ? (
                                 <div className="us-sub-windows">
                                   {acc.quota.windows.map((w) => {
                                     const win = computeQuotaWindowView(w, state.alertTiers)
@@ -1093,7 +1113,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                               </span>
                                             ) : null}
                                           </div>
-                                          <span className={`us-sub-win-num ${toneClass}`}>
+                                          <span className={`us-sub-win-num ${toneClass}`} title={formatQuotaPercentText(w)}>
                                             {win.rem !== null ? `${win.rem}%` : '未知'}
                                           </span>
                                         </div>
@@ -1149,27 +1169,11 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                 <div className="us-sub-err"><AlertTriangle size={12} /> <span>{statusView.issueMessage}</span></div>
                               ) : !acc.quota ? (
                                 <div className="us-sub-idle">尚未拉取配额，点击右上角刷新查看实时窗口。</div>
-                              ) : acc.quota.windows.length === 0 && !acc.quota.credits ? (
+                              ) : acc.provider !== 'antigravity' && acc.quota.windows.length === 0 && !acc.quota.credits ? (
                                 <div className="us-sub-idle">账号已连通，暂无返回的配额窗口数据。</div>
                               ) : null}
 
-                              <footer className="us-sub-card-foot">
-                                <span className="us-sub-foot-meta">
-                                  {acc.lastCheckedAt ? `检查于 ${fmtTime(acc.lastCheckedAt)}` : '尚未检查'}
-                                  {acc.canRefreshToken ? <em className="us-chip us-chip-renew">自动续期</em> : null}
-                                </span>
-                                {agyEmail && !agyCurrent && state.agyAvailable ? (
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm us-sub-switch-btn"
-                                    title={`切换本机 agy CLI 到 ${acc.email}`}
-                                    disabled={state.agySwitching}
-                                    onClick={() => state.requestAgySwitch(acc.email)}
-                                  >
-                                    <ArrowLeftRight size={12} /> 切换到此账号
-                                  </button>
-                                ) : null}
-                              </footer>
+
                             </article>
                           )
                         })}

@@ -1,3 +1,4 @@
+import { QuotaMatrix, usesQuotaMatrix } from './QuotaMatrix'
 // 订阅配额悬浮小窗（?window=quota-widget）独立渲染树：310–520px 桌面 HUD。
 // 与主窗 SubscriptionPanel 共用 subscriptionMeta / subscriptionVisuals 的展示口径
 // （厂商配色/图标/简称、配额语义色、状态判定、agy 状态文案），但状态自持：只更新本地 UI 与内联提示条，
@@ -26,6 +27,7 @@ import type { AppSettings } from '../../../../shared/types'
 import {
   PROVIDER_META,
   agySessionActive,
+  formatQuotaPercentText,
   formatAccountHeading,
   formatAgyStatusLine,
   formatAlertTiersBrief
@@ -487,7 +489,9 @@ export function QuotaWidgetApp() {
           {showDistinctEmail ? <span className="qw-email-sub" title={account.email}>{account.email}</span> : null}
         </div>
 
-        {account.quota?.windows.length ? (
+        {account.provider === 'antigravity' && account.quota && usesQuotaMatrix(account.quota.windows) ? (
+          <QuotaMatrix windows={account.quota.windows} alertTiers={alertTiers} />
+        ) : account.quota?.windows.length ? (
           <div className="qw-windows">
             {account.quota.windows.map((w) => {
               const win = computeQuotaWindowView(w, alertTiers)
@@ -507,7 +511,7 @@ export function QuotaWidgetApp() {
                         </span>
                       ) : null}
                     </div>
-                    <span className={`qw-win-num ${toneClass}`}>{win.rem !== null ? `${win.rem}%` : '未知'}</span>
+                    <span className={`qw-win-num ${toneClass}`} title={formatQuotaPercentText(w)}>{win.rem !== null ? `${win.rem}%` : '未知'}</span>
                   </div>
                   <div className={`qw-bar${win.rem === 0 ? ' is-empty' : ''}${win.isUnknown ? ' is-unknown' : ''}${win.hasBoth ? ' is-split' : ''}`}>
                     <i
@@ -561,7 +565,7 @@ export function QuotaWidgetApp() {
           <div className="qw-card-err"><AlertTriangle size={11} aria-hidden="true" /> <span>{statusView.issueMessage}</span></div>
         ) : !account.quota ? (
           <div className="qw-card-idle">尚未拉取配额，点击刷新查看实时窗口。</div>
-        ) : account.quota.windows.length === 0 && !account.quota.credits ? (
+        ) : account.provider !== 'antigravity' && account.quota.windows.length === 0 && !account.quota.credits ? (
           <div className="qw-card-idle">账号已连通，暂无返回的配额窗口数据。</div>
         ) : null}
 

@@ -90,7 +90,7 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
   for (const task of tasks) {
     const workdir = task.worktree?.path || task.workdir
     const root = task.worktree?.repoDir || task.workdir
-    if (task.status === 'queued' || (task.status !== 'running' && !task.gitOperation)) continue
+    if (task.status !== 'running' && !task.gitOperation) continue
     const effective = workdir && await realpath(workdir).catch(() => workdir)
     const bound = task.gitOperation && root && await realpath(root).catch(() => root)
     if ((bound && inside(repoDir, bound)) || (task.status === 'running' && !task.worktree && effective && inside(dir, effective) && !managed(effective))) {

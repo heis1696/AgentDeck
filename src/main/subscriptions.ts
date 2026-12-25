@@ -383,6 +383,9 @@ export function parseCodexQuota(raw: unknown, now = Date.now()): SubscriptionQuo
   return { checkedAt: now, ...(plan ? { plan: plan.toUpperCase() === 'PLUS' ? 'Plus' : plan } : {}), windows, ...(credits ? { credits } : {}) }
 }
 
+// Antigravity retrieveUserQuotaSummary 响应：groups[].buckets[]（脱敏样本形如
+// 「Gemini Models / Claude and GPT models」组 + gemini-5h/gemini-weekly/3p-5h/3p-weekly 桶）。
+// 桶缺 remainingFraction（字段缺失/null/不可解析）时不再丢窗：保留 ID/标签/重置时间，比例记 null，绝不猜额度。
 export function parseAntigravityQuota(raw: unknown, tierRaw?: unknown, now = Date.now()): SubscriptionQuota {
   const body = isRecord(raw) ? (isRecord(raw.body) ? raw.body : raw) : {}
   const groups = Array.isArray(body.groups) ? body.groups : []
@@ -398,18 +401,17 @@ export function parseAntigravityQuota(raw: unknown, tierRaw?: unknown, now = Dat
       const fracRaw = b.remainingFraction ?? b.remaining_fraction
       let remFrac = num(fracRaw)
       if (remFrac === undefined && typeof fracRaw === 'string' && fracRaw.trim().endsWith('%')) {
-        const parsed = Number(fracRaw.trim().slice(0, -1))
-        if (Number.isFinite(parsed)) remFrac = parsed / 100
+        const parsed = num(fracRaw.trim().slice(0, -1))
+        if (parsed !== undefined) remFrac = parsed / 100
       }
-      if (remFrac === undefined) continue
-      const remPct = clampPercent(remFrac > 1 ? remFrac : remFrac * 100)
+      const remPct = remFrac === undefined ? null : clampPercent(remFrac > 1 ? remFrac : remFrac * 100)
       const resetAt = parseTimestampMs(b.resetTime ?? b.reset_time)
       const winLabel = str(b.displayName ?? b.display_name ?? b.window ?? b.description)
       const label = winLabel && winLabel !== groupName ? `${groupName} · ${winLabel}` : groupName
       windows.push({
         id: str(b.bucketId ?? b.bucket_id) ?? `ag-${gi}-${bi}`,
         label,
-        usedPercent: clampPercent(100 - remPct),
+        usedPercent: remPct === null ? null : clampPercent(100 - remPct),
         remainingPercent: remPct,
         resetAt,
         resetLabel: formatResetRelative(resetAt, now)
@@ -1537,6 +1539,8 @@ export class SubscriptionManager {
         account.projectId = str(project) ?? (isRecord(project) ? str(project.id) : undefined) ?? account.projectId
       }
       let lastError = 'Antigravity 配额接口无响应'
+      // 订阅方案决定可用窗口，单独一条周额度也可以是完整结果。
+      let sawEmptyOk = false
       for (const url of ANTIGRAVITY_QUOTA_URLS) {
         try {
           const res = await this.fetchFn(url, {
@@ -1545,15 +1549,20 @@ export class SubscriptionManager {
             body: JSON.stringify(account.projectId ? { project: account.projectId } : {}),
             signal: AbortSignal.timeout(12_000)
           })
-          if (res.ok) return parseAntigravityQuota(await res.json(), tierRaw, now)
+          if (res.ok) {
+            const quota = parseAntigravityQuota(await res.json(), tierRaw, now)
+            if (quota.windows.length) return quota
+            sawEmptyOk = true
+            continue
+          }
           if (res.status === 401 && !isRetry && await this.refreshAccessToken(account)) return this.fetchProviderQuota(account, true)
           lastError = quotaHttpError(res.status, 'Antigravity')
-          if (res.status === 401 || res.status === 403) break
+          if (res.status === 401 || res.status === 403 || res.status === 429) break
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err)
         }
       }
-      throw new Error(lastError)
+      throw new Error(sawEmptyOk ? 'Antigravity 配额接口返回空数据（HTTP 200 无任何配额窗口）' : lastError)
     }
 
     if (account.provider === 'glm') {

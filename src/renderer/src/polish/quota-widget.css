@@ -243,7 +243,7 @@ html.is-quota-widget #root { height: 100vh; }
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-  padding: 10px 11px 9px 14px;
+  padding: 11px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-raised);
@@ -252,39 +252,14 @@ html.is-quota-widget #root { height: 100vh; }
   transition: border-color var(--duration-quick) var(--ease-in-out);
 }
 .qw-card:hover { border-color: var(--border-strong); }
-/* 左侧 3px 克制指示条：默认微弱厂商色，当前使用切翠绿，异常/告急切红 */
-.qw-card::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: color-mix(in srgb, var(--hue, var(--accent)) 62%, transparent);
-}
-.qw-card.is-current::before { background: var(--status-done); }
-.qw-card.is-current { border-color: color-mix(in srgb, var(--status-done) 36%, var(--border)); }
-.qw-card.is-error::before { background: var(--status-failed); }
-.qw-card.is-error { border-color: color-mix(in srgb, var(--status-failed) 40%, var(--border)); }
-
 .qw-card-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .qw-ico { width: 24px; height: 24px; border-radius: var(--radius-sm); }
 .qw-card-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; }
 .qw-provider {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 7px 1px 6px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--hue, var(--accent)) 24%, transparent);
-  background: color-mix(in srgb, var(--hue, var(--accent)) 10%, transparent);
-  font-size: var(--text-micro);
+  font-size: var(--text-caption);
   font-weight: var(--weight-semibold);
   color: var(--text);
-  white-space: nowrap;
 }
-.qw-provider i { width: 5px; height: 5px; border-radius: 50%; background: var(--hue, var(--accent)); }
 .qw-card-ops { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 
 .qw-card-id { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
@@ -588,4 +563,16 @@ html.is-quota-widget #root { height: 100vh; }
 
 @media (prefers-reduced-motion: reduce) {
   .qw-icon-btn, .qw-filter, .qw-card, .qw-bar-rem, .qw-bar-used, .qw-mini-btn { transition: none; animation: none; }
+}
+
+.qw-win-split { display: none; }
+.qw-win-label { white-space: normal; overflow-wrap: anywhere; }
+.qw-card .qw-card-foot { border-top: 0; padding-top: 0; font-size: var(--text-micro); }
+.qw-card .qw-name { font-weight: var(--weight-medium); color: var(--text-dim); }
+.qw-card .quota-matrix-wrap { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
+.qw-card .quota-matrix-note { margin-top: 7px; }
+.qw-card .quota-matrix-extra:only-child {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  margin-top: 0;
+  font-size: var(--text-micro);
 }

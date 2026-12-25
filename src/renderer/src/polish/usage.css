@@ -483,7 +483,7 @@
   animation: us-fade-up 0.24s var(--ease-out) both;
 }
 .us-pg:hover { border-color: var(--border-strong); box-shadow: var(--card-shadow-hover); }
-.us-pg.has-alert { border-color: color-mix(in srgb, var(--status-failed) 38%, var(--border)); }
+
 .us-pg-head {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
   padding: 10px 14px;
@@ -522,7 +522,7 @@
 }
 .us-pg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
 .us-pg-body {
-  padding: 14px;
+  padding: 0 18px;
   background: var(--bg-raised);
 }
 /* ---- 工具栏「余量预警」三档设置：紧凑触发胶囊 + 展开配置浮层 ---- */
@@ -600,32 +600,26 @@
 /* 配额卡片：克制分层中性卡，单号铺展、多号自适应分栏 */
 .us-sub-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
 }
 .us-sub-card {
-  position: relative; display: flex; flex-direction: column; gap: 12px; min-width: 0;
-  padding: 15px 16px 12px;
-  border: 1px solid var(--border); border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg-inset) 34%, var(--bg-raised));
-  box-shadow: var(--card-shadow);
-  overflow: hidden;
-  transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
-  animation: us-fade-up 0.24s var(--ease-out) both;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 0;
+  container-type: inline-size;
 }
-.us-sub-card:hover { border-color: var(--border-strong); box-shadow: var(--card-shadow-hover); }
-.us-sub-card.is-current {
-  border-color: color-mix(in srgb, var(--status-done) 38%, var(--border));
-  box-shadow: inset 3px 0 0 var(--status-done), var(--card-shadow);
+.us-sub-card + .us-sub-card { border-top: 1px solid var(--border); }
+.us-sub-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  min-width: 0;
 }
-.us-sub-card.is-error {
-  border-color: color-mix(in srgb, var(--status-failed) 42%, var(--border));
-  box-shadow: inset 3px 0 0 var(--status-failed), var(--card-shadow);
-}
-
-.us-sub-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 12px; min-width: 0; }
 .us-sub-card-lead { display: flex; align-items: center; gap: 11px; flex: 1 1 200px; min-width: 0; }
-.us-sub-id-col { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-width: 0; }
+.us-sub-id-col { display: flex; flex-flow: row wrap; align-items: center; gap: 6px 10px; flex: 1 1 auto; min-width: 0; }
 .us-sub-id-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .us-sub-id-name {
   flex: 1 1 auto; min-width: 0;
@@ -746,10 +740,12 @@
 }
 .us-sub-idle { font-size: var(--text-micro); color: var(--text-faint); }
 .us-sub-card-foot {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-  margin-top: auto; padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: var(--text-micro); color: var(--text-faint);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
 }
 .us-sub-foot-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; font-variant-numeric: tabular-nums; }
 .us-chip-renew {
@@ -806,6 +802,7 @@
   .us-agy-email { max-width: 160px; }
   .us-sub-toolbar { align-items: flex-start; flex-direction: column; }
   .us-pg-head { align-items: flex-start; flex-direction: column; }
+  .us-pg-head .us-pg-toggle { flex: none; width: 100%; }
   .us-pg-tools { width: 100%; }
   .us-sub-card-ops { margin-left: 0; }
 }
@@ -831,3 +828,82 @@
   background: var(--status-done);
   box-shadow: 0 0 0 2px var(--app-shell);
 }
+
+/* Shared quota table. The widget only changes its spacing and cell layout. */
+.quota-matrix-wrap { min-width: 0; container-type: inline-size; }
+.quota-matrix {
+  display: grid;
+  grid-template-columns: minmax(105px, .58fr) repeat(2, minmax(0, 1fr));
+  gap: 12px 28px;
+  align-items: baseline;
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+.quota-matrix-heading, .quota-matrix-note, .quota-matrix-cell small {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--text-dim);
+}
+.quota-matrix > strong { font-weight: var(--weight-semibold); }
+.quota-matrix-cell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  min-width: 0;
+  gap: 2px 8px;
+  line-height: 1.4;
+}
+.quota-matrix-cell strong {
+  grid-area: 1 / 3;
+  min-width: 4.5ch;
+  text-align: right;
+  font-size: var(--text-body);
+}
+.quota-matrix-cell small { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.quota-matrix-track {
+  grid-area: 1 / 1;
+  height: 5px;
+  background: var(--bg-hover);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+.quota-matrix-cell .is-ok { color: var(--status-done-fg); }
+.quota-matrix-cell .is-notice { color: var(--accent); }
+.quota-matrix-cell .is-warn { color: var(--status-queued); }
+.quota-matrix-cell .is-bad { color: var(--status-failed-fg); }
+.quota-matrix-track i { display: block; height: 100%; background: currentColor; border-radius: inherit; }
+.quota-matrix-alert { grid-area: 1 / 2; font-size: var(--text-micro); }
+
+.quota-matrix-note { display: block; margin-top: 10px; }
+.quota-matrix-extra {
+  display: grid;
+  grid-template-columns: minmax(90px, .58fr) minmax(0, 2fr);
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+}
+@container (max-width: 530px) {
+  .quota-matrix {
+    grid-template-columns: minmax(78px, .86fr) repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .quota-matrix-cell { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 2px; }
+  .quota-matrix-cell strong { grid-area: 1 / 1; text-align: left; font-size: var(--text-caption); }
+  .quota-matrix-track { grid-area: 2 / 1 / auto / -1; height: 4px; }
+
+}
+@container (max-width: 315px) {
+  .quota-matrix { gap: 9px 8px; font-size: var(--text-micro); }
+  .quota-matrix-alert { grid-area: auto; }
+  .quota-matrix-track { grid-area: auto / 1 / auto / -1; }
+  .quota-matrix-cell { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+  .quota-matrix-cell small, .quota-matrix-track { flex-basis: 100%; }
+}
+@container (min-width: 680px) {
+  .us-sub-windows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 32px; }
+  .us-sub-windows .us-sub-win + .us-sub-win { padding-top: 0; border: 0; }
+}
+.us-sub-win-split { display: none; }
+.us-sub-win-label { overflow-wrap: anywhere; }

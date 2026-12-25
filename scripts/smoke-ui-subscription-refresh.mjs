@@ -116,7 +116,13 @@ const richAccounts = () => [
     canRefreshToken: true,
     quota: {
       checkedAt: now - 30_000,
-      windows: [{ id: 'agy-5h', label: '每日限额', usedPercent: 26, remainingPercent: 74, resetAt: now + 3_600_000 }]
+      windows: [
+        { id: 'gemini-5h', label: 'Gemini Models · Five Hour Limit Remaining', usedPercent: 26, remainingPercent: 74, resetAt: now + 3_600_000 },
+        { id: 'gemini-weekly', label: 'Gemini Models · Weekly Limit Remaining', usedPercent: 37, remainingPercent: 63 },
+        { id: '3p-5h', label: 'Claude and GPT models · Five Hour Limit Remaining', usedPercent: 79, remainingPercent: 21 },
+        { id: '3p-weekly', label: 'Claude and GPT models · Weekly Limit Remaining', usedPercent: 92, remainingPercent: 8 },
+        { id: 'extra', label: '自定义很长的额外模型窗口', usedPercent: null, remainingPercent: null }
+      ]
     }
   },
   {
@@ -130,7 +136,7 @@ const richAccounts = () => [
     lastCheckedAt: now - 50_000,
     quota: {
       checkedAt: now - 50_000,
-      windows: [{ id: 'agy-b-5h', label: '每日限额', usedPercent: 79, remainingPercent: 21, resetLabel: '周日重置' }]
+      windows: [{ id: 'gemini-weekly', label: 'Gemini Weekly', usedPercent: 79, remainingPercent: 21, resetLabel: '周日重置' }]
     }
   },
   {
@@ -268,12 +274,16 @@ try {
   const agyCurrentCard = [...agyGroup.querySelectorAll('.us-sub-card')].find((c) => c.textContent.includes('lead@antigravity.dev'))
   assert.ok(agyCurrentCard.className.includes('is-current'), '当前使用的 Antigravity 卡带 .is-current')
   assert.ok(agyCurrentCard.querySelector('.us-chip-live')?.textContent.includes('当前使用'), '当前账号显示「当前使用」徽标')
-  assert.ok(agyCurrentCard.querySelector('.us-sub-win-num.is-ok')?.textContent.includes('74%'), '右对齐大数字显示 74%')
+  assert.deepEqual([...agyCurrentCard.querySelectorAll('.quota-matrix > .quota-matrix-cell strong')].map(n => n.textContent), ['74%', '63%', '21%', '8%'], '四个稳定 bucket 按模型和周期排列')
+  assert.ok(agyCurrentCard.querySelector('.quota-matrix-extra')?.textContent.includes('自定义很长的额外模型窗口未知'), '额外窗口和未知比例保留')
 
   const agyBackupCard = [...agyGroup.querySelectorAll('.us-sub-card')].find((c) => c.textContent.includes('备用极长账号名称'))
   assert.ok(agyBackupCard, '第二张 Antigravity 卡存在')
   assert.ok(agyBackupCard.querySelector('.us-sub-id-email')?.textContent.includes('backup-long-alias@antigravity.dev'), '长备注与邮箱不同时独立列出区分邮箱')
-  assert.ok(agyBackupCard.querySelector('.us-sub-win-alert.is-tier2')?.textContent.includes('偏低'), '剩余 21% 窗口标注「偏低」')
+  assert.ok(agyBackupCard.querySelector('.quota-matrix-alert.is-warn')?.textContent.includes('偏低'), '剩余 21% 窗口标注「偏低」')
+  assert.equal(agyBackupCard.querySelectorAll('.quota-matrix-cell').length, 1)
+  assert.match(agyBackupCard.textContent, /Gemini · 周额度剩余21%/)
+  assert.doesNotMatch(agyBackupCard.textContent, /未返回|Claude|5 小时/)
   assert.ok(agyBackupCard.querySelector('.us-sub-switch-btn'), '非当前 Antigravity 卡提供「切换到此账号」按钮')
 
   const codexWorkCard = [...host.querySelectorAll('[data-provider="codex"] .us-sub-card')].find((c) => c.textContent.includes('工作账号'))
@@ -362,6 +372,17 @@ try {
   assert.deepEqual(agySubmitCalls, [{ sessionId: 's_sub_1', code: '4/0SUB_ENTER' }], 'agy 切号输入框按 Enter 触发提交')
   await unmount()
   console.log('PASS 键盘切换 Tab / API 预设 / agy Enter 切号')
+
+  api.subscriptions.list = async () => [{
+    ...richAccounts().find(account => account.provider === 'antigravity'),
+    quota: { checkedAt: now, windows: [] }
+  }]
+  await mount(SubscriptionsPage)
+  await settle()
+  assert.match(host.querySelector('.quota-matrix-wrap').textContent, /暂无额度数据/)
+  assert.equal(host.querySelectorAll('.quota-matrix-track').length, 0, '未知窗口没有虚构的进度')
+  assert.doesNotMatch(host.querySelector('.quota-matrix-wrap').textContent, /0%/)
+  await unmount()
 
   /* ---------------------------------------- 4. UsageView 隔离与 usage.css 契约检查 */
   console.log('[4] 隔离检查：UsageView 正常渲染，usage.css 保留 Usage 样式与响应式/减动效规则')

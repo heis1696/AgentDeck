@@ -672,31 +672,31 @@ function TaskComposerInput({
           ) : (
             <span><kbd>Enter</kbd> {rootStatus === 'queued' ? '加入待发送' : '发送'}</span>
           )}
-          <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
-        </div>
-        <div className="composer-workdir-bar" role="group" aria-label="当前工作区（实际发送目标）">
-          <FolderOpen size={12} aria-hidden="true" />
-          <span className="composer-workdir-label">工作区</span>
-          <span
-            className={`composer-workdir-path mono${rootWorkdir.trim() ? '' : ' is-empty'}`}
-            title={rootWorkdir.trim() || '此任务未分配工作区，无法引用或复制路径'}
-            tabIndex={0}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') copyWorkdir()
-            }}
-          >
-            {rootWorkdir.trim() || '未分配工作区'}
-          </span>
-          <button
-            type="button"
-            className="btn ghost composer-workdir-copy"
-            disabled={!rootWorkdir.trim()}
-            title={rootWorkdir.trim() ? '复制工作区路径' : '此任务未分配工作区'}
-            onClick={copyWorkdir}
-          >
-            {workdirCopied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            <span>{workdirCopied ? '已复制' : '复制路径'}</span>
-          </button>
+          <span className="composer-newline-tip"><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+          <div className="composer-workdir-bar" role="group" aria-label="当前工作区（实际发送目标）">
+            <FolderOpen size={12} aria-hidden="true" />
+            <span
+              className={`composer-workdir-path mono${rootWorkdir.trim() ? '' : ' is-empty'}`}
+              title={rootWorkdir.trim() || '此任务未分配工作区，无法引用或复制路径'}
+              tabIndex={rootWorkdir.trim() ? 0 : undefined}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') copyWorkdir()
+              }}
+            >
+              {rootWorkdir.trim() || '未分配工作区'}
+            </span>
+            <button
+              type="button"
+              className="composer-workdir-copy"
+              disabled={!rootWorkdir.trim()}
+              aria-label={workdirCopied ? '已复制工作区路径' : '复制工作区路径'}
+              title={rootWorkdir.trim() ? '复制工作区路径' : '此任务未分配工作区'}
+              onClick={copyWorkdir}
+            >
+              {workdirCopied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+              {workdirCopied && <span role="status">已复制</span>}
+            </button>
+          </div>
         </div>
       </div>
     </footer>

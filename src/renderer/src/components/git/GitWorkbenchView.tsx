@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRi
 import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIndexLockInfo, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpProgress, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
-import { sharedPathKey } from '../../../../shared/path-key'
+import { isManagedWorktreePath, sharedPathKey } from '../../../../shared/path-key'
 import { bridge, getGitUiBridge, gitUiUnsupported, subscribeAgentsUpdated, type AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions, type GitFailure } from './controls'
@@ -374,15 +374,43 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh, onSta
 
 function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
   const [added, setAdded] = useState(readAddedRepos)
-  const [location, setLocation] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
+  const [selected, setSelected] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
+  const automatic = useRef(!target)
+  const [invalid, setInvalid] = useState<string[]>([])
+  const [repos, setRepos] = useState<GitRepoSummaryItem[]>([])
+  const candidates = useMemo(() => {
+    const dirs = new Map<string, string>()
+    for (const dir of [...added, ...recentWorkspaces, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]) {
+      if (!dir || isManagedWorktreePath(dir)) continue
+      const key = sharedPathKey(dir)
+      if (!dirs.has(key)) dirs.set(key, dir)
+      if (dirs.size >= 200) break
+    }
+    return [...dirs.values()]
+  }, [added, recentWorkspaces, tasks])
+  // 先直接读取最可能的目录。若无效，只再探一个候选，其余交给后台列表筛选。
+  const eligible = (dir: string) => !invalid.includes(sharedPathKey(dir))
+  const candidate = !invalid.length && candidates.length ? candidates[0]
+    : repos.find(repo => eligible(repo.repoDir))?.repoDir ?? (invalid.length < 2 ? candidates.find(eligible) : undefined)
+  const location = selected ?? (candidate ? { dir: candidate } : null)
+  const choose = (next: GitOpenTarget) => {
+    automatic.current = false
+    setSelected(next)
+  }
+  const onProbe = useCallback((dir: string, valid: boolean) => {
+    if (valid) {
+      automatic.current = false
+      setSelected(previous => previous ?? { dir })
+      try { window.localStorage.setItem(selectedRepoKey, dir) } catch {}
+    } else if (automatic.current) {
+      setInvalid(previous => [...previous, sharedPathKey(dir)])
+      setSelected(null)
+    }
+  }, [])
   const { api, failure, dismiss } = useGitFeedback(rawApi, location?.dir)
   useLayoutEffect(() => {
     if (target) lastConsumedTargetSeq = sequence
   }, [target, sequence])
-  useLayoutEffect(() => {
-    if (!location) return
-    try { window.localStorage.setItem(selectedRepoKey, location.dir) } catch {}
-  }, [location])
   useLayoutEffect(() => {
     if (added.length) {
       try { window.localStorage.setItem(addedReposKey, JSON.stringify(added)) } catch {}
@@ -394,40 +422,35 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
       if (!picked) return
       onAddWorkspace?.(picked)
       setAdded(previous => [picked, ...previous.filter(dir => sharedPathKey(dir) !== sharedPathKey(picked))].slice(0, 200))
-      setLocation({ dir: picked })
+      choose({ dir: picked })
     } catch (reason) { showError(reason) }
   }
-  const [repos, setRepos] = useState<GitRepoSummaryItem[]>([])
   const [listHint, setListHint] = useState('正在查找仓库…')
   const [reload, setReload] = useState(0)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentId, setAgentId] = useState('')
-  const lastFetchedReposKey = useRef('')
-  const candidates = useMemo(() => {
-    const dirs = new Map<string, string>()
-    for (const dir of [...added, ...recentWorkspaces, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]) {
-      if (dir) dirs.set(sharedPathKey(dir), dir)
-      if (dirs.size >= 200) break
-    }
-    return JSON.stringify([...dirs.values()])
-  }, [added, recentWorkspaces, tasks])
+  const listRequest = useRef<{ key: string; result: ReturnType<GitUiBridge['repos']>; applied?: boolean }>()
+  const candidatesKey = JSON.stringify(candidates)
 
   useEffect(() => {
     if (!active) return
-    const fetchKey = `${candidates}::${reload}`
-    if (lastFetchedReposKey.current === fetchKey) return
+    const key = `${candidatesKey}::${reload}`
+    if (listRequest.current?.key !== key) {
+      listRequest.current = { key, result: Promise.resolve().then(() => api.repos(JSON.parse(candidatesKey))) }
+    }
+    const request = listRequest.current
+    if (request.applied) return
     let valid = true
-    void api.repos(JSON.parse(candidates)).then(result => {
+    void request.result.then(result => {
       if (!valid) return
-      if (!result.ok) { setListHint(result.error); return }
-      lastFetchedReposKey.current = fetchKey
+      if (!result.ok) { listRequest.current = undefined; setListHint(result.error); return }
+      request.applied = true
       const list = result.data.filter(repo => repo.isRepo)
       setRepos(list)
       setListHint('暂无 Git 仓库，请先点击「添加仓库」或在工作区选择项目')
-      if (list.length) setLocation(previous => previous || { dir: list[0].repoDir })
-    }).catch(error => { if (valid) setListHint(String(error)) })
+    }).catch(error => { if (valid) { listRequest.current = undefined; setListHint(String(error)) } })
     return () => { valid = false }
-  }, [active, api, candidates, reload])
+  }, [active, api, candidatesKey, reload])
   useEffect(() => {
     let valid = true
     void bridge.agents?.list().then(list => { if (valid) setAgents(list) }).catch(showError)
@@ -435,14 +458,17 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
     return () => { valid = false; unsubscribe() }
   }, [])
 
-  const refreshRepos = () => setReload(value => value + 1)
+  const refreshRepos = () => {
+    setInvalid([])
+    setReload(value => value + 1)
+  }
   if (!location) return <div className="gw">
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
     <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
   </div>
   return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} refreshRepos={refreshRepos} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
-    onRepo={(dir, mode) => setLocation({ dir, mode })} onOpenTask={onOpenTask}
+    onProbe={onProbe} tasks={tasks} onRepo={(dir, mode) => choose({ dir, mode })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
 }
 
@@ -524,6 +550,8 @@ function Preview({ actions, request, revision, onOpenBlame }: {
 
 interface RepositoryProps {
   active: boolean
+  tasks: Task[]
+  onProbe: (dir: string, valid: boolean) => void
   failure?: GitErrorNotice
   dismiss: () => void
   addRepo: () => void
@@ -538,6 +566,12 @@ interface RepositoryProps {
 
 function changeCount(status: GitWorkbenchStatus) {
   return status.staged.length + status.unstaged.length + status.untracked.length + status.conflictFiles.length
+}
+
+function inRepo(dir: string, repoDir: string) {
+  const root = sharedPathKey(repoDir)
+  const key = sharedPathKey(dir)
+  return !!root && (key === root || key.startsWith(root) && (/[\\/]$/.test(root) || /[\\/]/.test(key[root.length])))
 }
 
 function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkingTree, onGoIntegrations, onPush, onPull }: {
@@ -597,7 +631,7 @@ function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkin
   </div>
 }
 
-function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
+function Repository({ active, api, location, repos, choice, onRepo, onProbe, tasks, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
   const { dir } = location
   const dirKey = sharedPathKey(dir)
   const [status, setStatus] = useState<GitWorkbenchStatus>()
@@ -605,6 +639,8 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
   const [error, setError] = useState('')
   const [reviewError, setReviewError] = useState('')
   const [checking, setChecking] = useState(true)
+  const [checkingReviews, setCheckingReviews] = useState(true)
+  const summaryRequested = useRef(false)
   const shell = useRef<HTMLDivElement>(null)
   const [compact, setCompact] = useState(false)
   const [navigation, setNavigation] = useState<boolean>()
@@ -619,7 +655,6 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
   const [mode, setMode] = useState(() => location.mode ?? repoModes.get(dirKey))
   const reviewing = mode === 'integrations'
   const reviewingRef = useRef(reviewing)
-  reviewingRef.current = reviewing
   useLayoutEffect(() => {
     if (mode) repoModes.set(dirKey, mode)
   }, [dirKey, mode])
@@ -631,6 +666,8 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
   const [compareFile, setCompareFile] = useState<GitUiDiffRequest>()
   const [blameTarget, setBlameTarget] = useState<{ file: string; refSha?: string; refLabel?: string } | null>(null)
   const [multiRepoOpen, setMultiRepoOpen] = useState(false)
+  const reviewVisible = reviewing && !compareState && !multiRepoOpen
+  reviewingRef.current = active && reviewVisible
   const showNavigation = (navigation ?? (!compact && !sidebarCollapsed)) && !multiRepoOpen
   const [stashDiff, setStashDiff] = useState<GitUiDiffData>()
   const stashPreviewSeq = useRef(0)
@@ -665,7 +702,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
   const refreshQueued = useRef<'index' | 'full' | undefined>(undefined)
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
-  const entries = useOutput(api, repoDir)
+  const entries = useOutput(api, status?.repoDir ?? '')
   useEffect(() => {
     const opId = activeOp?.opId
     if (!opId) return
@@ -718,21 +755,29 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
     refreshing.current = true
     refreshQueued.current = undefined
     setChecking(true)
+    setCheckingReviews(true)
     setReviewError('')
     lastRefresh.current = Date.now()
     try {
       const statusRequest = api.status(dir)
-      const reviewsRequest = api.integrations(dir, reviewingRef.current ? undefined : 'summary')
+      const readReviews = () => api.integrations(dir, reviewingRef.current ? undefined : 'summary')
         .catch(reason => ({ ok: false as const, error: String(reason) }))
+      // 首次探测、写后复核先让 status 独占前台。已知仓库的普通刷新仍复用并发读探针。
+      const reviewsRequest = full && latestStatus.current && !running.current && activeRef.current ? readReviews() : undefined
+      summaryRequested.current = !reviewingRef.current
       const snapshot = await statusRequest
       if (id !== sequence.current) return
-      if (!snapshot.ok) {
+      setChecking(false)
+      if (!snapshot.ok || snapshot.data.ownership === 'not-a-repo') {
         latestStatus.current = undefined
-        setStatus(undefined); setReviews(undefined); setError(snapshot.error); setChecking(false)
+        setStatus(undefined); setReviews(undefined); setCheckingReviews(false)
+        setError(snapshot.ok ? '此目录不是 Git 仓库' : snapshot.error)
+        if (snapshot.ok || snapshot.code === 'not-a-repo' || snapshot.code === 'dir-not-allowed') onProbe(dir, false)
         return
       }
       const previous = latestStatus.current
       const next = snapshot.data
+      if (!previous) onProbe(dir, true)
       latestStatus.current = next
       setError(''); setStatus(next)
       if (full || !previous || !sameRevision(previous, next) || previous.repoDir !== next.repoDir ||
@@ -742,9 +787,11 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
       setReviews(previous => previous && next.ownership !== 'readonly-managed' &&
         (previous.currentHeadSha !== next.headSha || previous.currentBranch !== next.branch) ? undefined : previous)
       setMode(previous => previous ?? (changeCount(next) ? 'working-tree' : 'log'))
-      void reviewsRequest.then(list => {
+      onSuccess?.()
+      if (!reviewsRequest) summaryRequested.current = !reviewingRef.current
+      void (reviewsRequest ?? readReviews()).then(list => {
         if (id !== sequence.current) return
-        setChecking(false)
+        setCheckingReviews(false)
         if (list.ok && ((list.data.repoDir && sharedPathKey(list.data.repoDir) !== sharedPathKey(next.repoDir)) ||
           (next.ownership !== 'readonly-managed' &&
             ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== next.headSha) ||
@@ -755,12 +802,11 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
         }
         setReviews(list.ok ? list.data : undefined)
         setReviewError(list.ok ? '' : list.error)
-        if (list.ok) onSuccess?.()
       })
     } catch (reason) {
       if (id === sequence.current) {
         latestStatus.current = undefined
-        setError(String(reason)); setStatus(undefined); setReviews(undefined); setChecking(false)
+        setError(String(reason)); setStatus(undefined); setReviews(undefined); setChecking(false); setCheckingReviews(false)
       }
     } finally {
       if (id === sequence.current) {
@@ -768,23 +814,24 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
         if (refreshQueued.current && activeRef.current && !running.current) void readRepository(refreshQueued.current)
       }
     }
-  }, [api, dir])
+  }, [api, dir, onProbe])
 
+  const scheduled = useRef(false)
   const queueRefresh = useCallback((scope: 'index' | 'full') => {
-    const pending = refreshQueued.current
-    if (!pending || scope === 'full') refreshQueued.current = scope
-    if (pending) return
+    if (!refreshQueued.current || scope === 'full') refreshQueued.current = scope
+    if (scheduled.current || !activeRef.current || running.current || refreshing.current) return
+    scheduled.current = true
     queueMicrotask(() => {
+      scheduled.current = false
       if (mounted.current && activeRef.current && !running.current && !refreshing.current && refreshQueued.current) {
         void refresh(refreshQueued.current)
       }
     })
   }, [refresh])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true
-    if (activeRef.current) void refresh()
-    else refreshQueued.current = 'full'
+    queueRefresh('full')
     const focus = () => {
       if (activeRef.current && Date.now() - lastRefresh.current >= 3000) queueRefresh('full')
     }
@@ -794,14 +841,72 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
 
   useEffect(() => {
     if (!active || busy || refreshing.current) return
-    if (refreshQueued.current) void refresh(refreshQueued.current)
-    else if (reviewing && reviews?.summaryOnly && !checking) void refresh()
-  }, [active, busy, reviewing, reviews, checking, refresh])
+    if (refreshQueued.current) queueRefresh(refreshQueued.current)
+    else if (reviewVisible && status && summaryRequested.current) queueRefresh('index')
+  }, [active, busy, reviewVisible, status, checking, queueRefresh])
 
   useEffect(() => api.onChanged(event => {
-    if (sharedPathKey(event.repoDir) !== sharedPathKey(repoDir)) return
+    if (sharedPathKey(event.repoDir) !== sharedPathKey(repoDir) &&
+      !(event.reason === 'task-terminal' && inRepo(event.repoDir, repoDir))) return
     queueRefresh(['stage', 'unstage', 'apply-hunk', 'apply-lines'].includes(event.reason) ? 'index' : 'full')
   }), [api, repoDir, queueRefresh])
+
+  // 任务流只提供失效信号。终态仍可能持有 gitOperation，绝不能按任务状态自行解除写锁。
+  const taskKey = useMemo(() => JSON.stringify(tasks
+    .filter(task => (task.gitOperation || task.status === 'running') && inRepo(task.worktree?.repoDir || task.workdir, repoDir))
+    .map(task => [task.id, task.status, task.gitOperation?.token ?? !!task.gitOperation]).sort()), [tasks, repoDir])
+  const previousTasks = useRef(taskKey)
+  const previousMismatch = useRef('')
+  const wasActive = useRef(active)
+  useEffect(() => {
+    const returning = active && !wasActive.current
+    wasActive.current = active
+    const changed = previousTasks.current !== taskKey
+    previousTasks.current = taskKey
+    // 初次快照也可能来自任务完成之前。对同一矛盾只补读一次，避免持续真锁触发轮询。
+    const mismatch = status?.activeTasks.filter(badge => {
+      const task = tasks.find(candidate => candidate.id === badge.taskId)
+      const state = task?.status ?? badge.status
+      return !task?.gitOperation && (state === 'done' || state === 'failed' || state === 'cancelled')
+    }).map(badge => badge.taskId).sort().join(',') ?? ''
+    const stale = mismatch && previousMismatch.current !== mismatch
+    previousMismatch.current = mismatch
+    if (changed || stale || (returning && status?.ownership === 'locked-by-task' && !refreshing.current)) {
+      queueRefresh('index')
+    }
+  }, [active, status, tasks, taskKey, queueRefresh])
+
+  // 终态通知可能先于工作树清理释放写锁。部分释放路径没有第二次任务广播。
+  // 只在此窗口短暂复核占用；锁仍存在时不重读集成历史，也不自行放开写入。
+  useEffect(() => {
+    if (!active || busy || status?.ownership !== 'locked-by-task') return
+    if (!status.activeTasks.some(task => task.gitOperation && ['done', 'failed', 'cancelled'].includes(task.status))) return
+    let stopped = false
+    let timer: number
+    const delays = [450, 1000, 2000, 4000, 8000]
+    const check = async () => {
+      if (stopped || !activeRef.current || latestStatus.current !== status) return
+      if (!running.current && !refreshing.current) {
+        try {
+          const next = await api.status(dir)
+          if (stopped || !activeRef.current || latestStatus.current !== status) return
+          if (next.ok && next.data.ownership !== 'locked-by-task') {
+            queueRefresh('index')
+            return
+          }
+        } catch { /* 保留已确认的锁，仍可手动刷新 */ }
+      }
+      if (!stopped && delays.length) timer = window.setTimeout(check, delays.shift())
+    }
+    timer = window.setTimeout(check, delays.shift())
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [active, api, busy, dir, queueRefresh, status])
+
+  function refreshAll() {
+    if (refreshing.current || running.current) return
+    void refresh('full', dismiss)
+    refreshRepos()
+  }
 
   const run: GitActions['run'] = async (call, { readOnly, refreshScope, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
     const current = latestStatus.current
@@ -1339,7 +1444,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
           <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => setVaultOpen(true)}><KeyRound size={14} />凭据</button>
         </GitTooltip>
         <GitTooltip title="刷新仓库状态" desc="重新扫描工作区文件变更、分支列表与提交历史">
-          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => { void refresh('full', dismiss); refreshRepos() }}><RefreshCw size={14} />刷新</button>
+          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={refreshAll}><RefreshCw size={14} />刷新</button>
         </GitTooltip>
         <GitTooltip title="命令日志 (Output)" desc="查看提交、拉取、推送等显式 Git 命令执行记录与输出（后台状态刷新默认静默）">
           <button className="gw-btn gw-btn-ghost" aria-expanded={output} onClick={toggle}>
@@ -1355,10 +1460,10 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
       canClear={status.ownership === 'writable-main' && typeof api.clearStaleLock === 'function'}
       busy={busy}
       onClear={() => void handleClearStaleLock()}
-      onRefresh={() => { void refresh('full', dismiss); refreshRepos() }}
+      onRefresh={refreshAll}
     />}
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} onOutput={() => setOutput(true)}
-      onRefresh={busy ? undefined : () => { void refresh('full', dismiss); refreshRepos() }}
+      onRefresh={busy ? undefined : refreshAll}
       onStashUntracked={disabled || !status || !!status.conflictKind ? undefined : () => commands.open('stash', undefined, { includeUntracked: true })}
       onAuthLogin={busy || !status || !(failure.authHost || status.remoteOrigin) || (failure.sync?.op !== 'fetch' && disabled) ? undefined : input => {
         setAuthPrompt({
@@ -1411,7 +1516,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
             if (sharedPathKey(targetDir) !== sharedPathKey(dir)) { onRepo(targetDir, 'integrations'); return }
             if (pending.length) selectReview(pending[0])
             else { setMultiRepoOpen(false); setCompareState(null); setBlameTarget(null); invalidateStash(); setReviewId(''); setMode('integrations') }
-            void refresh()
+            queueRefresh('index')
           }}
           onAddRepo={addRepo}
           onClose={() => setMultiRepoOpen(false)}
@@ -1458,7 +1563,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, 
                 </div>
                 {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
-                  items={items} checking={checking || !!reviews?.summaryOnly} failed={!!reviewError} onReview={selectReview}
+                  items={items} checking={checkingReviews || !!reviews?.summaryOnly} failed={!!reviewError} onReview={selectReview}
                   onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
                   onCompare={item => openCompare(item.targetSha, item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}

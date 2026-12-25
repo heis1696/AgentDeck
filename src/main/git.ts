@@ -6417,6 +6417,8 @@ export async function inspectWorktrees(
     maxIntegratedIdleMs?: number
     initializingCorpseMinAgeMs?: number
     now?: number
+    /** Git 工作台只读取归属和状态，跳过递归容量统计。清理页面默认保留统计。 */
+    measureSize?: boolean
     recycleStaleMetadata?: boolean
   } = {}
 ): Promise<WorktreeInspectItem[]> {
@@ -6536,7 +6538,9 @@ export async function inspectWorktrees(
       continue
     }
 
-    const size = existsOnDisk ? await measureDirSizeBytes(wtPath, Date.now() + DIR_SIZE_TIME_BUDGET_MS) : { bytes: 0, truncated: false }
+    const size = existsOnDisk && options.measureSize !== false
+      ? await measureDirSizeBytes(wtPath, Date.now() + DIR_SIZE_TIME_BUDGET_MS)
+      : { bytes: 0, truncated: existsOnDisk }
     const stat = existsOnDisk ? (() => { try { return fs.statSync(wtPath) } catch { return null } })() : null
 
     if (!metadata || !reliableMetadata) {

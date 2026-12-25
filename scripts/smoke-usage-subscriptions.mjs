@@ -1,4 +1,4 @@
-// 冒烟：用量修复 + 订阅 OAuth/配额解析器/三档剩余预警状态机与本地凭证发现端到端回归
+// 冒烟：用量修复 + 订阅 OAuth/配额解析器（含 Antigravity 丢窗回归）/三档剩余预警状态机与本地凭证发现端到端回归
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -734,6 +734,232 @@ try {
       fs.rmSync(dir, { recursive: true, force: true })
     }
     console.log('  ✓ systemFetch routing, OAuth callback accuracy & singleflight passed')
+  }
+
+  console.log('[8] Antigravity 丢窗回归：缺比例桶保留 + 空 200 端点找回 + 旧配额保留 + 单次 OAuth 刷新（脱敏离线 mock）...')
+  {
+    const now = 1_800_000_000_000
+    const resetAt = new Date(now + 3 * 3_600_000).toISOString()
+    const weekResetAt = new Date(now + 5 * 86_400_000).toISOString()
+
+    // 8.1 解析器：Pro 形态四桶全量（数字、字符串数字、百分号都算数；零值窗口不得丢）
+    const agyFull = {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', remainingFraction: 0.62, resetTime: resetAt },
+            { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', remainingFraction: '0.4', resetTime: weekResetAt }
+          ]
+        },
+        {
+          displayName: 'Claude and GPT models',
+          buckets: [
+            { bucketId: '3p-5h', displayName: 'Five Hour Limit Remaining', remainingFraction: 0, resetTime: resetAt },
+            { bucketId: '3p-weekly', displayName: 'Weekly Limit Remaining', remainingFraction: '85%', resetTime: weekResetAt }
+          ]
+        }
+      ]
+    }
+    const pro = parseAntigravityQuota(agyFull, { paidTier: { id: 'g1-pro-tier', name: 'Pro' } }, now)
+    assert.equal(pro.plan, 'AI Pro')
+    assert.deepEqual(pro.windows.map((w) => w.id), ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'])
+    assert.deepEqual(pro.windows.map((w) => w.remainingPercent), [62, 40, 0, 85])
+    assert.deepEqual(pro.windows.map((w) => w.usedPercent), [38, 60, 100, 15])
+    assert.equal(pro.windows[0].label, 'Gemini Models · Five Hour Limit Remaining')
+    assert.equal(pro.windows[2].label, 'Claude and GPT models · Five Hour Limit Remaining')
+    assert.ok(pro.windows[0].resetLabel)
+
+    // 8.2 解析器：缺比例/null 比例桶保留 ID/标签/重置时间（比例记 null，绝不猜额度），额外模型原样保留
+    const partial = parseAntigravityQuota({
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', resetTime: resetAt },
+            { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', remainingFraction: null, resetTime: weekResetAt }
+          ]
+        },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-weekly', displayName: 'Weekly Limit Remaining' }] },
+        { displayName: 'Extra Model', buckets: [{ bucketId: 'extra-x', displayName: 'X Limit', remainingFraction: 0.9 }] }
+      ]
+    }, undefined, now)
+    assert.equal(partial.windows.length, 4, '缺比例的桶也必须保留窗口身份')
+    const byId = new Map(partial.windows.map((w) => [w.id, w]))
+    assert.equal(byId.get('gemini-5h')?.remainingPercent, null)
+    assert.equal(byId.get('gemini-5h')?.usedPercent, null)
+    assert.equal(byId.get('gemini-5h')?.resetLabel, '3h 后重置')
+    assert.equal(byId.get('gemini-weekly')?.remainingPercent, null)
+    assert.equal(byId.get('3p-weekly')?.remainingPercent, null)
+    assert.ok(byId.get('3p-weekly')?.label.includes('Claude and GPT models'))
+    assert.equal(byId.get('extra-x')?.remainingPercent, 90, '额外模型窗口原样保留')
+    assert.ok(!('plan' in partial), 'tier 缺失时不得编造 plan')
+
+    // 8.3 拉取回归：全离线 fetch mock，覆盖健康单请求 / 空 200 找回 / 残缺保留 / 旧配额保留 / 跨账号不合并 / 单次 OAuth 刷新
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-home-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-store-'))
+    const quotaCalls = []
+    let agyMode = 'healthy'
+    const agyIdentityOnly = {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', resetTime: resetAt },
+            { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', resetTime: weekResetAt }
+          ]
+        }
+      ]
+    }
+    const agyMixed = {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', remainingFraction: 0.3, resetTime: resetAt },
+            { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', resetTime: weekResetAt }
+          ]
+        }
+      ]
+    }
+    const agyWeeklyOnly = { groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', remainingFraction: 0.1 }] }] }
+    const quotaResponseFor = (hostIdx, auth) => {
+      if (auth.endsWith('mock-agy-token-b')) return Response.json(agyWeeklyOnly)
+      if (agyMode === 'healthy') return hostIdx === 0 ? Response.json(agyFull) : Response.json({ groups: [] })
+      if (agyMode === 'first-empty') return hostIdx <= 1 ? Response.json({ groups: [] }) : Response.json(agyFull)
+      if (agyMode === 'weekly-first') return Response.json(hostIdx === 0 ? agyWeeklyOnly : agyFull)
+      if (agyMode === 'throttled') return new Response('', { status: 429 })
+      if (agyMode === 'all-empty') return Response.json({ groups: [] })
+      if (agyMode === 'no-fraction') return hostIdx === 1 ? Response.json({ groups: [] }) : Response.json(agyIdentityOnly)
+      if (agyMode === 'mixed') return hostIdx === 0 ? Response.json(agyMixed) : Response.json({ groups: [] })
+      if (agyMode === 'unauthorized') return hostIdx === 0 ? new Response('', { status: 401 }) : Response.json({ groups: [] })
+      throw new Error(`unexpected agyMode ${agyMode}`)
+    }
+    let refreshGrantCount = 0
+    const agyFetch = async (url, options = {}) => {
+      const u = String(url)
+      if (u.includes('loadCodeAssist')) return Response.json({ cloudaicompanionProject: 'proj-agy-mock', currentTier: { id: 'free-tier', name: 'Free' } })
+      if (u.includes('retrieveUserQuotaSummary')) {
+        const hostIdx = u.includes('.sandbox.') ? 1 : u.startsWith('https://cloudcode-pa') ? 2 : 0
+        quotaCalls.push({ url: u, body: options.body })
+        return quotaResponseFor(hostIdx, String(options.headers?.Authorization ?? ''))
+      }
+      if (u.includes('oauth2.googleapis.com/token')) {
+        const form = new URLSearchParams(options.body)
+        if (form.get('grant_type') === 'refresh_token') {
+          refreshGrantCount++
+          return Response.json({ access_token: 'mock-agy-refreshed-access', expires_in: 3600 })
+        }
+        return Response.json({ access_token: 'mock-agy-code-access', refresh_token: 'mock-agy-refresh', expires_in: 3600 })
+      }
+      if (u.includes('oauth2/v2/userinfo')) return Response.json({ email: 'agy-mock@example.com' })
+      throw new Error(`unexpected URL ${u}`)
+    }
+    try {
+      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, now: () => now, fetchFn: agyFetch })
+      const accA = mgr.addManualToken({ provider: 'antigravity', label: 'AGY A', token: 'mock-agy-token-a' }).account
+      const accB = mgr.addManualToken({ provider: 'antigravity', label: 'AGY B', token: 'mock-agy-token-b' }).account
+
+      // 健康首选端点：单请求、project 透传、四窗口齐全、零值窗口保留
+      let viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.equal(quotaCalls.length, 1, '健康账号单请求，不引入 3 倍请求')
+      assert.deepEqual(JSON.parse(quotaCalls[0].body), { project: 'proj-agy-mock' })
+      assert.deepEqual(viewA.quota.windows.map((w) => [w.id, w.remainingPercent]), [
+        ['gemini-5h', 62], ['gemini-weekly', 40], ['3p-5h', 0], ['3p-weekly', 85]
+      ])
+
+      // 跨账号不合并：B 只有 weekly，A 再次刷新后仍是自己的四窗口
+      const viewB = (await mgr.refreshQuota(accB.id)).find((a) => a.id === accB.id)
+      assert.deepEqual(viewB.quota.windows.map((w) => w.id), ['gemini-weekly'])
+      assert.equal(viewB.quota.windows[0].remainingPercent, 10)
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.quota.windows.length, 4, '不跨账号合并窗口')
+
+      // 首选端点 200 空响应：不短路，从后续端点找回完整源
+      agyMode = 'first-empty'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.equal(viewA.quota.windows.length, 4)
+      assert.equal(quotaCalls.length, 3, '空 200 不短路，走完全部端点从最后一个找回')
+
+      // 套餐到期后只返回周额度，不从其他端点补入并不存在的权益。
+      agyMode = 'weekly-first'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.equal(quotaCalls.length, 1)
+      assert.deepEqual(viewA.quota.windows.map(w => [w.id, w.remainingPercent]), [['gemini-weekly', 10]])
+      agyMode = 'throttled'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(quotaCalls.length, 1, '限流不重试')
+      assert.equal(viewA.status, 'error')
+
+      agyMode = 'mixed'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.equal(quotaCalls.length, 1, '有实际窗口时不额外补查')
+      const mixedById = new Map(viewA.quota.windows.map((w) => [w.id, w]))
+      assert.equal(mixedById.get('gemini-5h')?.remainingPercent, 30)
+      assert.equal(mixedById.get('gemini-weekly')?.remainingPercent, null)
+      assert.ok(mixedById.get('gemini-weekly')?.resetLabel)
+
+      // 仅返回缺比例桶：保留桶身份（null 比例）为最新快照，状态 ok
+      agyMode = 'no-fraction'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.deepEqual(viewA.quota.windows.map((w) => [w.id, w.remainingPercent]), [['gemini-5h', null], ['gemini-weekly', null]])
+      assert.equal(quotaCalls.length, 1, '保留未知读数，不额外补查')
+
+      // 全端点 200 空响应：报错并保留旧有效配额（不清空监控、也不静默把旧值当最新 ok）
+      const beforeError = viewA.quota
+      agyMode = 'all-empty'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'error')
+      assert.match(viewA.error, /空数据/)
+      assert.deepEqual(viewA.quota.windows, beforeError.windows, '错误时保留旧有效配额')
+      assert.equal(viewA.lastCheckedAt, now, 'lastCheckedAt 已更新为本次检查时间')
+
+      // 恢复健康源后自愈
+      agyMode = 'healthy'; quotaCalls.length = 0
+      viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
+      assert.equal(viewA.status, 'ok')
+      assert.equal(viewA.quota.windows.length, 4)
+      assert.equal(quotaCalls.length, 1)
+
+      // 401 单次 OAuth 刷新：整个刷新周期 refresh_token 至多一次，不重复 OAuth
+      agyMode = 'unauthorized'
+      const session = await mgr.startOAuth('antigravity')
+      let oauthResult
+      const oauthState = new URL(session.authUrl).searchParams.get('state')
+      if (session.mode === 'loopback') {
+        const accepted = await fetch(`http://127.0.0.1:51121/oauth-callback?code=mock-code&state=${oauthState}`)
+        assert.equal(accepted.status, 200)
+        for (let i = 0; i < 100 && mgr.oauthStatus(session.sessionId).status === 'pending'; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+        const status = mgr.oauthStatus(session.sessionId)
+        assert.equal(status.status, 'completed')
+        oauthResult = { ok: true, account: status.account }
+      } else {
+        oauthResult = await mgr.submitOAuthCallback(session.sessionId, `http://localhost:51121/oauth-callback?code=mock-code&state=${oauthState}`)
+      }
+      assert.equal(oauthResult.ok, true)
+      const agyAccId = oauthResult.account.id
+      // OAuth 完成后的首次 refreshOne：401 → refresh_token 一次 → 重试仍 401 → 账号报错（不重复刷 OAuth）
+      assert.equal(refreshGrantCount, 1, '一个刷新周期至多一次 OAuth 刷新')
+      // 恢复健康源再刷：token 已续期，不再触发第二次刷新
+      agyMode = 'healthy'
+      const oauthView = (await mgr.refreshQuota(agyAccId)).find((a) => a.id === agyAccId)
+      assert.equal(oauthView.status, 'ok')
+      assert.equal(oauthView.quota.windows.length, 4)
+      assert.equal(refreshGrantCount, 1, '恢复后不重复 OAuth')
+      assert.equal(JSON.stringify(oauthView).includes('mock-agy-refresh'), false, '视图不泄露 refresh token')
+      assert.equal(JSON.stringify(oauthView).includes('mock-agy-refreshed-access'), false, '视图不泄露 access token')
+
+      mgr.dispose()
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    console.log('  ✓ Antigravity window-loss regression passed')
   }
 
   console.log('\n✅ USAGE & SUBSCRIPTIONS SMOKE PASSED')

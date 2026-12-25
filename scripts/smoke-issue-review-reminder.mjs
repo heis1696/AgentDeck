@@ -272,6 +272,8 @@ try {
 
   await renderComposer()
   assert.ok(workdirBar(), '工作区条存在')
+  assert.equal(workdirBar().parentElement, document.querySelector('.followup-hint'), '工作区与发送提示共用一行')
+  assert.ok(workdirBar().parentElement.querySelector('kbd')?.textContent.includes('Enter'))
   assert.equal(workdirPath().textContent, 'C:\\dev\\agentdeck')
   assert.equal(workdirPath().getAttribute('title'), 'C:\\dev\\agentdeck')
   assert.equal(copyBtn().disabled, false)
@@ -281,6 +283,11 @@ try {
   await click(copyBtn())
   assert.deepEqual(clipWrites, ['C:\\dev\\agentdeck'])
   assert.match(copyBtn().textContent, /已复制/)
+
+  await renderComposer({ rootStatus: 'running', rootWorkdir: 'D:/projects/' + 'long/'.repeat(60) })
+  assert.equal(workdirBar().parentElement, document.querySelector('.followup-hint'))
+  assert.match(workdirBar().parentElement.textContent, /完成后发送/)
+  assert.equal(workdirPath().title, 'D:/projects/' + 'long/'.repeat(60))
 
   await renderComposer({ rootWorkdir: '' })
   assert.equal(workdirPath().textContent, '未分配工作区')

@@ -410,7 +410,7 @@ try {
   git('switch', '-c', 'agentdeck/task-locked')
   assert.equal(data(await service.status(dir)).ownership, 'readonly-managed')
   git('switch', 'main')
-  for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'queued', parked: true, gitOperation: {} },
+  for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'queued', parked: true },
     { status: 'running', worktree: { repoDir: dir, path: wt } }]) {
     tasks.push({ id: 'active', workdir: dir, title: 'active', ...task })
     const state = data(await service.status(dir))
@@ -419,7 +419,9 @@ try {
     data(await service.stage({ dir, files: [file] }))
     tasks.pop()
   }
-  tasks.push({ id: 'busy', workdir: wt, status: 'done', worktree: { repoDir: dir, path: wt }, gitOperation: {} })
+  tasks.push({ id: 'busy', workdir: wt, status: 'queued', worktree: { repoDir: dir, path: wt }, gitOperation: {} })
+  assert.equal(data(await service.status(dir)).ownership, 'locked-by-task', 'queued tasks with a live Git operation must block writes')
+  tasks[0].status = 'done'
   const locked = data(await service.status(dir))
   assert.equal(locked.ownership, 'locked-by-task')
   assert.equal(locked.activeTasks[0].gitOperation, true)
@@ -1379,6 +1381,21 @@ try {
     })
     registerGitUiIpc({ gitWorkbench: tierSvc })
     try {
+      // Historical-scale snapshot: removed worktrees and integrations must not
+      // turn into hundreds of Git probes or change the current repository view.
+      const baselineSummary = data(await tierSvc.integrations(repo, 'summary'))
+      const historical = Array.from({ length: 374 }, (_, i) => ({
+        id: `history-${i}`, status: 'done', title: `history ${i}`,
+        workdir: i < 232 ? path.join(temp, `removed-history-${i}`) : repo,
+        ...(i < 232 ? { worktree: { path: path.join(temp, `removed-history-${i}`), repoDir: path.join(temp, `removed-history-${i}`), cleanupStatus: 'removed' } } : {}),
+        ...(i < 40 ? { integration: { branch: `agentdeck/task-history-${i}`, mode: 'integration_branch' } } : {})
+      }))
+      storeTasks.push(...historical)
+      const started = performance.now()
+      const historicalSummary = data(await tierSvc.integrations(repo, 'summary'))
+      console.log(`historical summary: 374 tasks, 232 removed worktrees, 40 integrations: ${Math.round(performance.now() - started)}ms`)
+      assert.deepEqual(historicalSummary, baselineSummary)
+      storeTasks.splice(-historical.length)
       const listed1 = data(await tierSvc.integrations(repo))
       const guard1 = await guardDirectory(deps, repo)
       assert.equal(guard1.pendingIntegrationCount, 1, '仅真正未同步冲突分支计入待合入计数')
@@ -1463,9 +1480,13 @@ try {
         id: 'cleanwt', title: 'cleanup target', status: 'done', workdir: cleanWt.path, worktree: cleanWt.metadata,
         integration: { branch: 'agentdeck/task-cleanwt', mode: 'fallback_dirty' }
       })
+      storeTasks.push(...historical)
+      const cleanupStarted = performance.now()
       const cleaned = data(await tierSvc.dismissIntegration({
         dir: repo, taskId: 'cleanwt', branch: 'agentdeck/task-cleanwt', worktreePath: cleanWt.path, cleanup: true
       }))
+      console.log(`historical cleanup: ${Math.round(performance.now() - cleanupStarted)}ms`)
+      storeTasks.splice(-historical.length)
       assert.equal(cleaned.removedWorktree, true)
       assert.equal(cleaned.deletedBranch, true)
       assert.equal(fs.existsSync(cleanWt.path), false)
@@ -1484,6 +1505,18 @@ try {
       g('checkout', 'main')
       const orphanWt = await createWorktreeAtBranch(repo, 'orphan-wt-dir', 'orphan-wt-branch', 'missing-owner')
       assert.ok(orphanWt)
+      const originalReadDir = fs.promises.readdir
+      let worktreeScans = 0
+      fs.promises.readdir = function (dir, ...args) {
+        if (path.resolve(String(dir)) === path.resolve(orphanWt.path)) worktreeScans++
+        return originalReadDir.call(this, dir, ...args)
+      }
+      try {
+        data(await tierSvc.integrations(repo, 'summary'))
+        assert.equal(worktreeScans, 0, '仓库摘要不递归统计工作树容量')
+      } finally {
+        fs.promises.readdir = originalReadDir
+      }
       const listedOrphanWt = data(await tierSvc.integrations(repo)).items.find(i => i.kind === 'worktree' && i.worktreePath === orphanWt.path)
       assert.equal(listedOrphanWt?.archived, true)
       assert.equal(listedOrphanWt?.archiveReason, 'orphan')
@@ -1599,6 +1632,17 @@ try {
       assert.equal(fs.existsSync(wtA.path), true, 'worktree P survives mid-cleanup running holder race')
       assert.equal(fs.readFileSync(path.join(wtA.path, 'uncommitted-a.txt'), 'utf8'), 'must survive\n', 'uncommitted file survives mid-cleanup running holder race')
       store.update('succ-a', { status: 'done' })
+      const gitOpRaceDeps = {
+        ...deps,
+        runner: { ...deps.runner, releaseWorktreeSessions: async () => {
+          store.update('succ-a', { gitOperation: { token: 'another-operation' } })
+          return true
+        } }
+      }
+      const gitOpRace = data(await dismissIntegration(gitOpRaceDeps, repo, { dir: repo, taskId: 'src-ab', branch: 'agentdeck/task-branch-a', cleanup: true }))
+      assert.equal(gitOpRace.removedWorktree, false, 'a finished holder acquiring a Git operation during cleanup must block removal')
+      assert.equal(fs.existsSync(wtA.path), true)
+      store.update('succ-a', { gitOperation: undefined })
 
       // Blocker 并发回归 2（真实 TaskStore 互斥）：清理开始且已取样持有者之后，新增持有者在删除窗口内尝试 claimRun 或继承绑定该目录，
       // 均必须被共享目录删除锁原子拒绝，彻底闭合新增持有者与 worktree remove 的竞态窗口

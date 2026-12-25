@@ -52,11 +52,15 @@ export function Protection({ status }: { status: GitWorkbenchStatus }) {
     </div>
   }
   if (status.ownership === 'not-a-repo') return <div className="gw-notice">此目录不是 Git 仓库</div>
+  const locked = status.ownership === 'locked-by-task'
+  const holders = locked ? status.activeTasks.filter(task => task.gitOperation) : []
+  const displayed = holders.length ? holders : status.activeTasks
+  const finishing = holders.length > 0 && holders.every(task => ['done', 'failed', 'cancelled'].includes(task.status))
   return <div className="gw-notice" role="status">
-    <strong>{status.ownership === 'locked-by-task' ? '任务运行中 · 写入已锁定' : '托管工作树 · 只读'}</strong>
-    {status.readOnlyReason} {status.managedTask?.title}
-    {status.activeTasks.slice(0, 2).map(task => <span key={task.taskId}>{task.issueIdentifier} {task.title} · {task.status}</span>)}
-    {status.activeTasks.length > 2 && <span>等 {status.activeTasks.length} 个任务</span>}
+    <strong>{locked ? 'Git 操作占用中 · 写入已锁定' : '托管工作树 · 只读'}</strong>
+    {finishing ? '任务已结束，正在等待 Git 操作释放工作区。' : status.readOnlyReason} {status.managedTask?.title}
+    {displayed.slice(0, 2).map(task => <span key={task.taskId}>{task.issueIdentifier} {task.title} · {task.status}</span>)}
+    {displayed.length > 2 && <span>等 {displayed.length} 个任务</span>}
   </div>
 }
 

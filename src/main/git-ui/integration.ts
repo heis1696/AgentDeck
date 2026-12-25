@@ -422,8 +422,9 @@ function resolveBranchCandidate(branch: string, repoTasks: readonly Task[]): Bra
 async function filterRepoTasks(tasks: readonly Task[], rootKey: string, commonKey: string): Promise<Map<string, Task>> {
   const dirs = [...new Set(tasks.map((task) => task.worktree?.repoDir || task.workdir).filter(Boolean))]
   const memberships = await mapLimited(dirs, async (dir) => {
-    const actual = await realpath(dir).catch(() => path.resolve(dir))
-    return sharedPathKey(actual) === rootKey || await commonDirKey(dir) === commonKey
+    // A missing historical directory cannot be a Git worktree. Avoid spawning Git for it.
+    const actual = await realpath(dir).catch(() => undefined)
+    return !!actual && (sharedPathKey(actual) === rootKey || await commonDirKey(actual) === commonKey)
   })
   const repoDirs = new Map(dirs.map((dir, index) => [dir, memberships[index]]))
   return new Map(tasks.filter((task) => repoDirs.get(task.worktree?.repoDir || task.workdir)).map((task) => [task.id, task]))
@@ -490,7 +491,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
       gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', mode === 'summary' ? '--untracked-files=normal' : '--untracked-files=all'], pending),
       gitRead(deps, root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/']),
       gitRead(deps, root, root, ['rev-parse', '--git-common-dir']),
-      inspectWorktrees(root, tasks),
+      inspectWorktrees(root, tasks, { measureSize: false }),
       hasMergeHead(deps, root)
     ] as const
     const [statusText, branchesText, commonText, inspected, mergeInProgress] = await Promise.all(reads).catch(async (error) => {
@@ -513,8 +514,8 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
       if (!actual) return undefined
       const relative = path.relative(path.join(canonicalRoot, '.agentdeck-worktrees'), actual)
       if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined
-      if (await commonDirKey(tree.path) !== commonKey || worktreeInPool(root, tree.path)
-        || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
+      // 在实际读取 status 前校验 Git 归属，避免每个历史工作树都调用两次 rev-parse。
+      if (worktreeInPool(root, tree.path) || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
       return tree
     })
     const visibleInspected = checkedTrees.filter((tree) => tree !== undefined)
@@ -584,7 +585,9 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
       const sourceSha = branches.get(candidate.branch) || ''
       const summary = await summarize(sourceSha)
       let matchingTree = visibleInspected.find((item) => item.branch === candidate.branch && !worktreeInPool(root, item.path))
-      if (matchingTree && await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId) matchingTree = undefined
+      if (matchingTree && (await commonDirKey(matchingTree.path) !== commonKey
+        || worktreeInPool(root, matchingTree.path)
+        || await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId)) matchingTree = undefined
       let treeStatus: ParsedPorcelainV2 | undefined
       if (matchingTree) {
         const worktreeText = await gitRead(deps, root, matchingTree.path, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
@@ -952,7 +955,7 @@ export async function dismissIntegration(
       }
     }
     if (!candidateWorktrees.size && matchBranch && isIntegrationBranch(matchBranch)) {
-      const inspected = await inspectWorktrees(canonicalRoot, allTasks)
+      const inspected = await inspectWorktrees(canonicalRoot, allTasks, { measureSize: false })
       for (const item of inspected) {
         if (item.branch === matchBranch && item.kind !== 'pooled' && !worktreeInPool(canonicalRoot, item.path)) {
           await registerCandidate(item.path, {
@@ -1071,28 +1074,33 @@ export async function dismissIntegration(
           return false
         }
       }
-      const collectDirHoldersSync = (): Task[] => {
-        const holders: Task[] = []
-        for (const liveTask of deps.store.list()) {
-          const holdsDir = Boolean(
-            matchesTargetDirSync(liveTask.worktree?.path)
-            || matchesTargetDirSync(liveTask.workdir)
-            || (diskOwner && liveTask.id === diskOwner)
-          )
-          if (holdsDir) holders.push(liveTask)
+      const collectDirHoldersSync = (candidates: readonly Task[]): Task[] => {
+        // Rebuild for each check to preserve TOCTOU protection, but resolve
+        // shared historical paths only once within that check.
+        const matches = new Map<string, boolean>()
+        const matchesOnce = (dir?: string): boolean => {
+          if (!dir) return false
+          if (!matches.has(dir)) matches.set(dir, matchesTargetDirSync(dir))
+          return matches.get(dir)!
         }
-        return holders
+        return candidates.filter(liveTask => Boolean(
+          (diskOwner && liveTask.id === diskOwner)
+          || matchesOnce(liveTask.worktree?.path)
+          || matchesOnce(liveTask.workdir)
+        ))
       }
       const hasBlockingHolderSync = (ownGitOpToken?: string): boolean => {
-        for (const liveTask of collectDirHoldersSync()) {
-          if (isActiveTask(liveTask)) return true
-          if (liveTask.gitOperation !== undefined && liveTask.gitOperation.token !== ownGitOpToken) return true
-          if (branchForHolderCheck && pendingSources(liveTask).includes(branchForHolderCheck)) return true
-          if (!matchedIdSet.has(liveTask.id) && liveTask.worktree?.ownerTaskId && liveTask.worktree.ownerTaskId === diskOwner && liveTask.integration?.mode !== 'dismissed' && liveTask.integration?.mode !== 'merged_to_base') {
-            if (!branchForHolderCheck || liveTask.worktree.branch !== branchForHolderCheck) return true
-          }
-        }
-        return false
+        // Filter by state before filesystem lookup, retaining finished tasks
+        // that still hold a Git operation.
+        const potentiallyBlocking = deps.store.list().filter(liveTask =>
+          isActiveTask(liveTask)
+          || (liveTask.gitOperation !== undefined && liveTask.gitOperation.token !== ownGitOpToken)
+          || Boolean(branchForHolderCheck && pendingSources(liveTask).includes(branchForHolderCheck))
+          || Boolean(!matchedIdSet.has(liveTask.id) && liveTask.worktree?.ownerTaskId && liveTask.worktree.ownerTaskId === diskOwner
+            && liveTask.integration?.mode !== 'dismissed' && liveTask.integration?.mode !== 'merged_to_base'
+            && (!branchForHolderCheck || liveTask.worktree.branch !== branchForHolderCheck))
+        )
+        return collectDirHoldersSync(potentiallyBlocking).length > 0
       }
       // 先占住跨模块共享的目录删除互斥锁：此后任意已有/新增持有者的 claimRun 与目录继承绑定均被原子拒绝
       const releaseDeleteLock = acquireWorktreeDeleteLock(wtResolved, cand.path)
@@ -1103,7 +1111,7 @@ export async function dismissIntegration(
           continue
         }
         // 与任务运行权（TaskStore.claimRun）双重互斥：占住已知持有者的持久 gitOperation 锁后再异步释放会话并回收目录
-        const holderTargets = collectDirHoldersSync()
+        const holderTargets = collectDirHoldersSync(deps.store.list())
         let wtGitOp: ReturnType<NonNullable<TaskStore['claimGitOperation']>> | undefined
         if (holderTargets.length > 0 && deps.store.claimGitOperation && deps.store.releaseGitOperation) {
           wtGitOp = deps.store.claimGitOperation(holderTargets.map((t) => ({

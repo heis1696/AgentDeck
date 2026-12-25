@@ -140,14 +140,18 @@ const accountsFixture = () => [
     id: 'acc_agy_primary', provider: 'antigravity', source: 'oauth', label: 'Antigravity (primary@antigravity.dev)', email: 'primary@antigravity.dev',
     plan: 'Gemini 3 Pro', canRefreshToken: true,
     quota: { checkedAt: now - 45_000, plan: 'Gemini 3 Pro', windows: [
-      makeWindow({ id: 'agy-daily', label: '每日限额', usedPercent: 47, remainingPercent: 53, resetLabel: '1h 30m 后重置' })
+      makeWindow({ id: 'gemini-5h', label: 'Gemini Models · Five Hour Limit Remaining', usedPercent: 47, remainingPercent: 53, resetLabel: '1h 30m 后重置' }),
+      makeWindow({ id: 'gemini-weekly', label: 'Gemini Models · Weekly Limit Remaining', usedPercent: 30, remainingPercent: 70 }),
+      makeWindow({ id: '3p-5h', label: 'Claude and GPT models · Five Hour Limit Remaining', usedPercent: 80, remainingPercent: 20 }),
+      makeWindow({ id: '3p-weekly', label: 'Claude and GPT models · Weekly Limit Remaining', usedPercent: 10, remainingPercent: 90 }),
+      makeWindow({ id: 'extra', label: '额外模型窗口', usedPercent: null, remainingPercent: null })
     ] }
   }),
   makeAccount({
     id: 'acc_agy_second', provider: 'antigravity', source: 'oauth', label: 'Antigravity (secondary@antigravity.dev)', email: 'secondary@antigravity.dev',
     plan: 'Gemini 3 Pro',
     quota: { checkedAt: now - 45_000, plan: 'Gemini 3 Pro', windows: [
-      makeWindow({ id: 'agy2-daily', label: '每日限额', usedPercent: 12, remainingPercent: 88 })
+      makeWindow({ id: 'gemini-weekly', label: 'Gemini Weekly', usedPercent: 12, remainingPercent: 88 })
     ] }
   })
 ]
@@ -161,6 +165,13 @@ try {
   await settle()
 
   assert.equal(host.querySelectorAll('.qw-card').length, 4, '四张账号卡全部渲染')
+  const agyMatrixCard = [...host.querySelectorAll('.qw-card')].find(c => c.textContent.includes('primary@antigravity.dev'))
+  assert.deepEqual([...agyMatrixCard.querySelectorAll('.quota-matrix > .quota-matrix-cell strong')].map(n => n.textContent), ['53%', '70%', '20%', '90%'], '小窗四个 bucket 顺序正确')
+  assert.ok(agyMatrixCard.querySelector('.quota-matrix-extra')?.textContent.includes('额外模型窗口未知'), '小窗保留额外窗口和未知值')
+  const partialAgyCard = [...host.querySelectorAll('.qw-card')].find(c => c.textContent.includes('secondary@antigravity.dev'))
+  assert.equal(partialAgyCard.querySelectorAll('.quota-matrix-cell').length, 1)
+  assert.match(partialAgyCard.textContent, /Gemini · 周额度剩余88%/)
+  assert.doesNotMatch(partialAgyCard.textContent, /未返回|Claude|5 小时/)
   assert.equal(host.querySelector('[data-qw-danger]'), null, '顶部常驻告警横幅已彻底移除')
   assert.ok(host.querySelector('.qw-pill.is-ok'), '无告急账号时顶栏绿色状态胶囊')
   assert.ok(host.querySelector('.qw-pill.is-ok').textContent.includes('4 账号'), '绿色胶囊计数正确')
@@ -472,6 +483,18 @@ try {
   assert.ok(host.querySelector('.qw-pill.is-ok')?.textContent.includes('1 账号'), '顶栏绿色状态胶囊')
   await unmount()
   console.log('PASS DeepSeek 仅余额账号渲染与零误告警')
+
+  bridge.reset()
+  bridge.seedAccounts([makeAccount({
+    id: 'agy-empty', provider: 'antigravity', label: '无窗口',
+    quota: { checkedAt: now, windows: [] }
+  })])
+  await mount(QuotaWidgetApp)
+  await settle()
+  assert.match(host.querySelector('.quota-matrix-wrap').textContent, /暂无额度数据/)
+  assert.equal(host.querySelector('.quota-matrix-track'), null)
+  assert.doesNotMatch(host.querySelector('.quota-matrix-wrap').textContent, /0%/)
+  await unmount()
 
   // 筛选失效自动复位·形态一：两家厂商 → 筛选 Codex → 远端移除后只剩一家（筛选条隐藏）→ 回落「全部」
   const claudeOnly = () => makeAccount({ id: 'acc_claude', provider: 'claude', source: 'oauth', label: 'Claude (alex@example.com)', email: 'alex@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'c5', label: '5 小时限额', usedPercent: 20, remainingPercent: 80 })] } })
