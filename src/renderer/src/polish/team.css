@@ -70,6 +70,12 @@
   color: var(--accent);
 }
 
+/* 待添加数 > 0：非激活态也用强调色，提示「有预置可添加」 */
+.tm-seg-tab .tm-seg-count.has-pending {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .tm-tab-err-dot {
   width: 6px;
   height: 6px;
@@ -129,6 +135,17 @@
   color: var(--text-faint);
   font-size: var(--text-caption);
   min-width: 0;
+}
+
+.tm-meta {
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-meta strong {
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
 }
 
 .tm-section-actions {
@@ -364,6 +381,25 @@
 .tm-card.is-leader {
   border-color: var(--nav-active-border);
   background: var(--leader-card-bg);
+}
+
+/* 预置队员卡：已在队伍中时整卡降透明度，视觉让位给待添加项 */
+.tm-card.is-added {
+  opacity: 0.82;
+}
+
+/* 预置队员卡整卡不可点（只有「添加」按钮可操作）：不沿用可点卡片的手型、悬停上浮与左侧强调条 */
+.tm-builtin-section .tm-card {
+  cursor: default;
+}
+
+.tm-builtin-section .tm-card:hover {
+  box-shadow: var(--card-shadow);
+  transform: none;
+}
+
+.tm-builtin-section .tm-card:hover::before {
+  background: transparent;
 }
 
 .tm-card::before {
@@ -777,6 +813,78 @@
 .tm-probe-err {
   color: var(--status-failed-fg);
   font-weight: var(--weight-semibold);
+}
+
+/* ---- 预置队员卡片补充：平台小标签与「已在队伍中」状态 ---- */
+.tm-backend {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.tm-in-team {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  /* 队伍里的名字可能很长：状态区允许收缩，文字截断成省略号，完整内容放在 title 里 */
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.tm-in-team-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-in-team svg {
+  color: var(--accent);
+  flex: none;
+}
+
+/* ---- 危险操作条：重置为默认队伍 ---- */
+.tm-danger {
+  margin-top: var(--space-6);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid color-mix(in srgb, var(--err) 26%, transparent);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--err) 5%, transparent);
+}
+
+.tm-danger-title {
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.tm-danger-desc {
+  margin-top: var(--space-1);
+  max-width: 640px;
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+  line-height: var(--leading-normal);
+}
+
+.tm-danger-desc code {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
 }
 
 /* ---- 空态 ---- */

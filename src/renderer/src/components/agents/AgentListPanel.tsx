@@ -49,6 +49,10 @@ export interface AgentListPanelProps {
   agentsRefreshing: boolean
   hasAgentsSnapshot: boolean
   presetsLoadState: 'loading' | 'ready' | 'error'
+  /** 预置队员页签：bridge.agents.defaults / resetDefaults 可用（旧 preload 缺失时整组隐藏） */
+  builtinSupported: boolean
+  /** 预置队员待添加数（默认队伍里非系统引擎且 id 不在当前名单中的个数） */
+  builtinPendingCount: number
   canWriteAgents: boolean
   canManageGroups: boolean
   deletingAgentIds: ReadonlySet<string>
@@ -94,6 +98,8 @@ export function AgentListPanel({
   agentsRefreshing,
   hasAgentsSnapshot,
   presetsLoadState,
+  builtinSupported,
+  builtinPendingCount,
   canWriteAgents,
   canManageGroups,
   deletingAgentIds,
@@ -362,6 +368,20 @@ export function AgentListPanel({
             <span className="tm-seg-count">{presets.length}</span>
             {presetsLoadState === 'error' && <span className="tm-tab-err-dot" title="预设加载失败" />}
           </button>
+          {builtinSupported && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'builtin'}
+              className={`tm-seg-tab ${activeTab === 'builtin' ? 'is-active' : ''}`}
+              onClick={() => onTabChange('builtin')}
+            >
+              预置队员
+              <span className={`tm-seg-count ${builtinPendingCount > 0 ? 'has-pending' : ''}`}>
+                {builtinPendingCount}
+              </span>
+            </button>
+          )}
         </div>
         <span className="tm-nav-hint">点击任意卡片进入全页「Agent 设计工作台」编辑</span>
       </div>

@@ -6,7 +6,7 @@ import { listZcodeModels } from '../backends/zcode-config'
 import { listAgyModels } from '../backends/agy'
 import { listPiModels } from '../backends/pi'
 import { listWorkbuddyModels } from '../backends/workbuddy'
-import { newAgentId, saveAgents, type Agent } from '../agents'
+import { defaultAgents, newAgentId, saveAgents, type Agent } from '../agents'
 import { newAgentGroupId, saveAgentGroups } from '../agent-groups'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
@@ -58,6 +58,33 @@ const MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 function fileStamp(date = new Date()): string {
   const pad = (value: number) => String(value).padStart(2, '0')
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+/**
+ * 写名单备份文件并返回路径。独占创建（wx）+ 同名换序号重试：时间戳只精确到秒，同一秒内的第二次备份
+ * 不得覆盖前一份——那可能是原名单唯一的副本。
+ */
+function writeBackupExclusive(dir: string, prefix: string, text: string): string {
+  fs.mkdirSync(dir, { recursive: true })
+  const stamp = fileStamp()
+  for (let attempt = 0; ; attempt++) {
+    const backupPath = path.join(dir, `${prefix}-${stamp}${attempt > 0 ? `-${attempt}` : ''}.json`)
+    try {
+      fs.writeFileSync(backupPath, text, { encoding: 'utf8', flag: 'wx' })
+      return backupPath
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt >= 99) throw err
+    }
+  }
+}
+
+/** 名单已落盘后的收尾动作（调度泵 / 广播）各自兜底：抛错只记日志，不能把已完成的保存报告成失败 */
+function settleAfterSave(label: string, action: () => void): void {
+  try {
+    action()
+  } catch (err) {
+    console.error(`[Catalog IPC] ${label}失败（名单已保存）`, err)
+  }
 }
 
 export function registerCatalogIpc(ctx: IpcContext) {
@@ -327,10 +354,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
     const merged = mergePending(pending.bundle)
     if (!merged.ok) return merged
     try {
-      const backupDir = path.join(app.getPath('userData'), 'agent-backups')
-      const backupPath = path.join(backupDir, `before-import-${fileStamp()}.json`)
-      fs.mkdirSync(backupDir, { recursive: true })
-      fs.writeFileSync(backupPath, bundleText(), 'utf8')
+      const backupPath = writeBackupExclusive(path.join(app.getPath('userData'), 'agent-backups'), 'before-import', bundleText())
       recordUserRevisions(merged.merge.agents, '导入 Agent 配置包覆盖')
       // 先落分组再落 Agent：中途失败时不会留下指向不存在分组的归属
       ctx.agentGroups = saveAgentGroups(merged.merge.groups)
@@ -343,6 +367,35 @@ export function registerCatalogIpc(ctx: IpcContext) {
     } catch (err) {
       return { ok: false, error: `导入失败：${err instanceof Error ? err.message : String(err)}` }
     }
+  })
+
+  // 预置队员影子存档：代码内置的默认队伍（只读、随版本更新）。启动时不再自动补缺，
+  // 被删除的预置队员由用户在预置库里按需添加
+  ipcMain.handle('agents:defaults', () => defaultAgents())
+  // 整队重置：名单整体换回默认队伍。先备份当前名单（与「导入」同目录，可用导入找回），备份失败则不动名单。
+  // expectedIds 是确认框展示影响范围时的名单 id 快照：确认期间名单若有变化（如领队后台派生队员），
+  // 拒绝执行并让用户重新确认，避免实际移除的队员与用户确认过的范围不一致
+  ipcMain.handle('agents:reset-defaults', (_e, expectedIds: unknown): { ok: boolean; agents?: Agent[]; backupPath?: string; error?: string } => {
+    if (expectedIds !== undefined && expectedIds !== null && !Array.isArray(expectedIds)) {
+      return { ok: false, error: '重置失败：名单快照参数无效' }
+    }
+    if (Array.isArray(expectedIds)) {
+      const current = ctx.agents.map((a) => a.id).sort()
+      const expected = [...new Set(expectedIds.filter((id): id is string => typeof id === 'string'))].sort()
+      const unchanged = current.length === expected.length && current.every((id, index) => id === expected[index])
+      if (!unchanged) return { ok: false, error: '名单在确认期间发生了变化，未执行重置。请重新点击「重置为默认队伍」并确认。' }
+    }
+    let backupPath: string
+    try {
+      backupPath = writeBackupExclusive(path.join(app.getPath('userData'), 'agent-backups'), 'before-reset', bundleText())
+      recordUserRevisions(defaultAgents(), '重置为默认队伍')
+      ctx.agents = saveAgents(defaultAgents())
+    } catch (err) {
+      return { ok: false, error: `重置失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+    settleAfterSave('重置为默认队伍后泵调度', () => ctx.runner?.pumpScheduler?.())
+    settleAfterSave('重置为默认队伍后广播名单', () => ctx.broadcastAgents?.(ctx.agents))
+    return { ok: true, agents: ctx.agents, backupPath }
   })
 
   // 动态思考强度分诊：前端两道 2s 确认条在第 1 道到期/点击「立即评估」后显式触发，绝不在确认窗内偷跑

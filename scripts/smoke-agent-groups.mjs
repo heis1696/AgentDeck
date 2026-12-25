@@ -1,7 +1,8 @@
 // Agent 自定义分组专项冒烟：
 // 覆盖 agent-groups 存储（normalize 排序/色值兜底/重名消解/去重 id/上限截断/落盘回读）、
 // IPC 白名单校验（parseAgentGroups 拒绝面 + parseAgents 的 groupId 透传与拒绝）、
-// Agent 模型兼容（normalizeAgents 剥离系统 Agent groupId）、以及 registerCatalogIpc
+// Agent 模型兼容（normalizeAgents 剥离系统 Agent groupId）、loadAgents 预置补缺（仅系统 Agent）与预置库影子存档 /
+// 整队重置 IPC，以及 registerCatalogIpc
 // 端到端「删组自动清空成员归属 + 广播」。纯本地、零外部模型 API 调用。
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
@@ -37,7 +38,7 @@ const electronStub = {
           ipcMain: { handle: (channel, handler) => globalThis.__agentGroupsIpcHandlers.set(channel, handler) },
           dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showSaveDialog: async () => ({ canceled: true, filePath: undefined }) },
           BrowserWindow: { getAllWindows: () => [] },
-          app: { getPath: () => globalThis.__agentGroupsDir, isPackaged: false }
+          app: { getPath: () => globalThis.__agentGroupsDir, getVersion: () => '0.0.0', isPackaged: false }
         }
       `
     }))
@@ -179,6 +180,7 @@ try {
   const ctx = {
     agentGroups: [groupA, groupB],
     agents: [workerA, workerB, workerFree],
+    presets: [],
     backends: new Map([['zcode', {}]]),
     broadcastAgents: (list) => agentsBroadcasts.push(list),
     broadcastAgentGroups: (groups) => groupsBroadcasts.push(groups)
@@ -220,6 +222,118 @@ try {
   check(savedAgents.find((a) => a.id === 'ag_wb') && !('groupId' in savedAgents.find((a) => a.id === 'ag_wb')), 'agents:save 清除指向不存在分组的 groupId')
   check(savedAgents.find((a) => a.id === 'ag_wa')?.groupId === 'grp_b', '有效 groupId 原样保留')
   check(loadAgentGroups()[0].id === 'grp_b', 'agents:save 不影响分组落盘数据')
+
+  // ---- 9. loadAgents：预置队员不再自动补缺（删除即真实消失，默认配置经 agents:defaults 影子存档按需取用）----
+  console.log('[7] loadAgents 预置补缺（仅系统 Agent）')
+  agentsMod.saveAgents([
+    { id: 'ag_zcode', name: '领队', backend: 'zcode', color: '#4f8cff' },
+    { id: 'ag_claude', name: '大D老师', backend: 'dsh', color: '#d97757' },
+    { id: 'ag_mine', name: '我的Codex', backend: 'codex', color: '#8b95a5' }
+  ])
+  const loaded = agentsMod.loadAgents()
+  const loadedIds = loaded.map((a) => a.id)
+  check(new Set(loadedIds).size === loadedIds.length, '加载结果 id 唯一（无同 id 重复条目）')
+  const claudeSlot = loaded.filter((a) => a.id === 'ag_claude')
+  check(claudeSlot.length === 1 && claudeSlot[0].backend === 'dsh' && claudeSlot[0].name === '大D老师', '预置队员改过平台后保留用户改动，不按原平台补回默认 Claude')
+  check(!loaded.some((a) => a.backend === 'claude'), '原平台（claude）不被重新补入')
+  check(['ag_codex', 'ag_opencode', 'ag_dsh', 'ag_workbuddy'].every((id) => !loadedIds.includes(id)), '不在名单中的平台预置队员一律不自动补入（删除即真实消失）')
+  check(['ag_forge', 'ag_triage', 'ag_git'].every((id) => loadedIds.includes(id)), '系统 Agent 仍按 id 补缺（功能引擎始终存在）')
+  check(loaded.length === 6, '仅补回 3 个系统 Agent，名单不增不减')
+
+  // ---- 10. 预置库影子存档 + 整队重置：只读默认队伍；重置前自动备份（独占创建防同秒覆盖），
+  // 名单快照校验，备份失败则名单不动，收尾动作抛错不影响结果 ----
+  console.log('[8] agents:defaults / agents:reset-defaults 端到端')
+  const defaultsList = handlers.get('agents:defaults')()
+  check(defaultsList.length === agentsMod.defaultAgents().length && defaultsList.some((a) => a.id === 'ag_claude' && a.backend === 'claude'), 'agents:defaults 返回代码内置默认队伍（含原平台 Claude）')
+  defaultsList[0].name = '被篡改'
+  check(handlers.get('agents:defaults')()[0].name !== '被篡改', '默认队伍每次返回新对象，调用方改动不影响影子存档')
+  const backupDir = path.join(fixtureDir, 'agent-backups')
+  const backupIds = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).agents.map((a) => a.id).sort()
+  const defaultIds = defaultsList.map((a) => a.id).sort()
+  const idsOf = (list) => list.map((a) => a.id).sort()
+  const reset = (expectedIds) => handlers.get('agents:reset-defaults')(null, expectedIds)
+
+  agentsBroadcasts.length = 0
+  const resetResult = reset()
+  check(resetResult.ok === true && JSON.stringify(resetResult.agents?.map((a) => a.id).sort()) === JSON.stringify(defaultIds), '整队重置成功并返回默认队伍')
+  check(ctx.agents === resetResult.agents && !ctx.agents.some((a) => a.id === 'ag_wa' || a.id === 'ag_wb'), 'ctx.agents 整体换回默认队伍，原队员移除')
+  check(agentsBroadcasts.length === 1 && agentsBroadcasts[0] === ctx.agents, '重置后触发 agents:updated 广播')
+  const backupPath = resetResult.backupPath
+  const backupWritten = typeof backupPath === 'string' && path.basename(backupPath).startsWith('before-reset-') && fs.existsSync(backupPath)
+  check(backupWritten, '重置前自动写备份文件 agent-backups/before-reset-*.json')
+  check(backupWritten && ['ag_wa', 'ag_wb'].every((id) => backupIds(backupPath).includes(id)), '备份内容为重置前的名单（可用「导入」找回）')
+  check(agentsMod.loadAgents().length === defaultsList.length, '重置结果落盘，重新加载不增不减')
+
+  // 同一秒内连续两次重置：第二份备份换名另存，绝不覆盖第一份（那可能是原名单唯一的副本）
+  ctx.agents = [{ id: 'ag_round2', name: '第二轮', backend: 'zcode', color: '#445566' }]
+  const resetAgain = reset()
+  check(resetAgain.ok === true && resetAgain.backupPath !== backupPath, '同秒内第二次重置的备份换名另存，不与第一份同名')
+  check(['ag_wa', 'ag_wb'].every((id) => backupIds(backupPath).includes(id)) && backupIds(resetAgain.backupPath).join() === 'ag_round2', '两份备份各自保留各自重置前的名单')
+
+  // expectedIds：确认框展示影响范围时的名单快照；确认期间名单有变化则拒绝执行
+  ctx.agents = [{ id: 'ag_now', name: '现名单', backend: 'zcode', color: '#667788' }, { id: 'ag_now2', name: '现名单二', backend: 'zcode', color: '#778899' }]
+  agentsBroadcasts.length = 0
+  const backupsBefore = fs.readdirSync(backupDir).length
+  const refused = reset(['ag_stale'])
+  check(refused.ok === false && String(refused.error).includes('发生了变化'), '名单快照与当前名单不一致时拒绝重置并提示重新确认')
+  check(idsOf(ctx.agents).join() === 'ag_now,ag_now2' && agentsBroadcasts.length === 0 && fs.readdirSync(backupDir).length === backupsBefore, '拒绝时不改名单、不写备份、不广播')
+  const invalidArg = reset('not-an-array')
+  check(invalidArg.ok === false && String(invalidArg.error).includes('参数无效') && idsOf(ctx.agents).join() === 'ag_now,ag_now2', '名单快照参数非数组时拒绝执行')
+  const matched = reset(['ag_now2', 'ag_now', 'ag_now'])
+  check(matched.ok === true && backupIds(matched.backupPath).join() === 'ag_now,ag_now2', '名单快照一致（顺序与重复无关）时正常执行并备份当前名单')
+
+  // 备份失败路径 1：备份目录建不出来（位置被普通文件占住）——内存与磁盘上的自定义名单都原样保留
+  const customRoster = [{ id: 'ag_keep', name: '保留', backend: 'zcode', color: '#112233' }, { id: 'ag_keep2', name: '保留二', backend: 'codex', color: '#223344' }]
+  agentsMod.saveAgents(customRoster)
+  ctx.agents = customRoster.map((a) => ({ ...a }))
+  const diskBefore = idsOf(agentsMod.loadAgents()).join()
+  fs.rmSync(backupDir, { recursive: true, force: true })
+  fs.writeFileSync(backupDir, 'not a dir')
+  agentsBroadcasts.length = 0
+  const failedDir = reset()
+  check(failedDir.ok === false && typeof failedDir.error === 'string', '备份目录不可用时重置返回失败')
+  check(idsOf(ctx.agents).join() === 'ag_keep,ag_keep2', '备份目录不可用：内存名单保持不变')
+  check(idsOf(agentsMod.loadAgents()).join() === diskBefore, '备份目录不可用：磁盘名单保持不变')
+  check(agentsBroadcasts.length === 0, '备份目录不可用：不广播')
+
+  // 备份失败路径 2：目录可用但备份文件写不进去（模拟 EACCES）
+  fs.rmSync(backupDir, { recursive: true, force: true })
+  const realWrite = fs.writeFileSync
+  fs.writeFileSync = function (file, ...rest) {
+    if (String(file).includes('before-reset-')) throw Object.assign(new Error('EACCES 模拟'), { code: 'EACCES' })
+    return realWrite.call(fs, file, ...rest)
+  }
+  let failedWrite
+  try { failedWrite = reset() } finally { fs.writeFileSync = realWrite }
+  check(failedWrite.ok === false && String(failedWrite.error).includes('EACCES'), '备份文件写入失败时重置返回失败并带原因')
+  check(idsOf(ctx.agents).join() === 'ag_keep,ag_keep2', '备份写入失败：内存名单保持不变')
+  check(idsOf(agentsMod.loadAgents()).join() === diskBefore, '备份写入失败：磁盘名单保持不变')
+  check(agentsBroadcasts.length === 0 && fs.existsSync(backupDir) && fs.readdirSync(backupDir).length === 0, '备份写入失败：不广播、不留下备份文件')
+
+  // 名单已落盘后的收尾动作抛错：各自兜底，不能把已完成的重置报告成失败，也不能跳过广播
+  const realBroadcast = ctx.broadcastAgents
+  const realError = console.error
+  console.error = () => {}
+  let broadcastsAttempted = 0
+  ctx.runner = { pumpScheduler: () => { throw new Error('调度泵炸了') } }
+  ctx.broadcastAgents = () => { broadcastsAttempted++ }
+  let pumpFailed
+  try { pumpFailed = reset() } finally { delete ctx.runner; ctx.broadcastAgents = realBroadcast }
+  check(pumpFailed.ok === true && typeof pumpFailed.backupPath === 'string' && JSON.stringify(idsOf(pumpFailed.agents)) === JSON.stringify(defaultIds), '调度泵抛错不影响重置结果：仍返回成功、实际名单与备份路径')
+  check(broadcastsAttempted === 1, '调度泵抛错后仍执行名单广播')
+  ctx.agents = customRoster.map((a) => ({ ...a }))
+  ctx.broadcastAgents = () => { throw new Error('广播炸了') }
+  let broadcastFailed
+  try { broadcastFailed = reset() } finally { ctx.broadcastAgents = realBroadcast; console.error = realError }
+  check(broadcastFailed.ok === true && ctx.agents.length === defaultsList.length, '广播抛错不影响重置结果：名单已换回默认队伍并返回成功')
+
+  // ---- 11. 合法空名单：用户删光了就是删光了，重启只恢复系统引擎，不补回平台预置队员 ----
+  console.log('[9] loadAgents 空名单与损坏存档')
+  agentsMod.saveAgents([])
+  check(idsOf(agentsMod.loadAgents()).join() === 'ag_forge,ag_git,ag_triage', '空数组合法存档：只补回 3 个系统引擎，不补回平台预置队员')
+  fs.writeFileSync(path.join(fixtureDir, 'agents.json'), JSON.stringify([{ id: 'x', name: '坏条目', backend: 'no-such-backend' }]))
+  const corruptLoaded = agentsMod.loadAgents()
+  check(corruptLoaded.length === agentsMod.defaultAgents().length && corruptLoaded.some((a) => a.id === 'ag_claude'), '条目全部无效的存档按损坏处理，回退完整默认队伍')
 
   if (failures > 0) {
     console.log(`\n${failures} 项断言失败`)

@@ -57,7 +57,7 @@ export const PROTOCOL_OPTIONS: Array<{ value: '' | 'custom' | string; label: str
   { value: 'custom', label: '自定义档位…' }
 ]
 
-export type AgentMainTab = 'team' | 'system' | 'presets'
+export type AgentMainTab = 'team' | 'system' | 'presets' | 'builtin'
 export type AgentRoleFilter = 'all' | 'leader' | 'consult' | 'readonly' | 'derived'
 export type StudioRailTab = 'forge' | 'reviews' | 'revs'
 

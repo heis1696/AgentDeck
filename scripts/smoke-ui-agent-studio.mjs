@@ -1,7 +1,8 @@
 // Agent 管理主页与全页 AgentStudio 设计工作台专项 UI 冒烟：
 // 覆盖：分段 Tab / KPI / 角色筛选、全页工作台 4 卡、sharedWorkspace 显式开关、
 //       subordinates & consultants 双栏并行配置与重叠提示、右侧实时名片/双向拓扑、
-//       内嵌锻造师打磨回填与修订历史回滚、系统内置角色视图裁剪、删除级联清理引用。
+//       内嵌锻造师打磨回填与修订历史回滚、系统内置角色视图裁剪、删除级联清理引用、
+//       预置队员页签（角标 / 添加 / 整队重置 / 旧 preload 兼容）。
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -211,6 +212,37 @@ api.agents.rollback = async (agentId, revId) => {
 }
 api.presets.list = async () => [{ id: 'p1', name: '智谱官方', baseURL: 'https://api.z.ai', apiKey: 'sk-test-9999', protocol: 'anthropic', createdAt: 1 }]
 api.presets.models = async () => ({ source: 'catalog', models: ['glm-5', 'glm-4.5-air'] })
+// —— 预置队员影子存档 mock：内置默认队伍只读，每次调用返回新对象（4 平台预置 + 3 系统引擎）——
+const defaultTeam = () => [
+  { id: 'ag_zcode', name: 'ZetCode', backend: 'zcode', color: '#4f8cff', role: '领队', subordinates: ['ag_worker'] },
+  { id: 'ag_claude', name: 'Claude', backend: 'claude', color: '#d97757', role: '工程师' },
+  { id: 'ag_lead', name: 'Antigravity', backend: 'agy', color: '#5c72f5', role: '开发领队' },
+  { id: 'ag_worker', name: 'Codex 预置', backend: 'dsh', color: '#0ea5e9', role: '全栈开发' },
+  { id: 'ag_forge', name: '锻造师', backend: 'zcode', color: '#f59e0b', role: '锻造' },
+  { id: 'ag_triage', name: '分诊师', backend: 'zcode', color: '#06b6d4', role: '分诊' },
+  { id: 'ag_git', name: 'Git 助手', backend: 'zcode', color: '#10b981', role: 'Git 助手' }
+]
+let defaultsCalls = 0
+let resetDefaultsCalls = 0
+let resetDefaultsResult = null
+const resetDefaultsArgs = []
+let resetDefaultsThrow = null
+api.agents.defaults = async () => {
+  defaultsCalls++
+  return defaultTeam().map((a) => ({ ...a }))
+}
+api.agents.resetDefaults = async (expectedIds) => {
+  resetDefaultsCalls++
+  resetDefaultsArgs.push(expectedIds)
+  if (resetDefaultsThrow) throw resetDefaultsThrow
+  if (resetDefaultsResult) return resetDefaultsResult
+  currentAgents = defaultTeam().map((a) => ({ ...a }))
+  return {
+    ok: true,
+    agents: currentAgents.map((a) => ({ ...a })),
+    backupPath: 'C:\\Users\\demo\\agentdeck\\agent-backups\\before-reset-20261225-010733.json'
+  }
+}
 api.mcp = {
   ...(api.mcp ?? {}),
   list: async () => [
@@ -571,6 +603,144 @@ try {
   assert.deepEqual(copy.consultants, [], '副本不复制咨询关系')
   assert(!copy.derivedFrom && !copy.locked && !copy.ownerLeaderId, '副本不复制派生和锁')
   assert.deepEqual(currentAgents.find(a => a.id === 'ag_worker'), sourceBeforeCopy, '创建副本不改源')
+
+  // 9. 系统引擎卡片不再提供删除；普通队员卡片保留
+  const sysTabForDelete = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('系统引擎'))
+  await click(sysTabForDelete)
+  const forgeCardForDelete = host.querySelector('.tm-system-section .tm-card')
+  assert(forgeCardForDelete, '系统引擎页签渲染引擎卡片')
+  assert.equal(forgeCardForDelete.querySelector('button[title="删除"]'), null, '系统引擎卡片不再提供删除按钮')
+  assert.equal(forgeCardForDelete.querySelector('.tm-act-danger'), null, '系统引擎卡片无危险操作位')
+  const teamTabForDelete = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('团队编制'))
+  await click(teamTabForDelete)
+  assert(host.querySelector('.tm-section:first-of-type .tm-card .tm-act-danger'), '普通队员卡片仍保留删除按钮')
+
+  // 10. 预置队员页签：角标 / 面板卡片状态 / 添加 / 整队重置 / 旧 preload 兼容
+  const presetSnapshot = (await api.agents.defaults()).find((a) => a.id === 'ag_zcode')
+  const defaultsCallsBaseline = defaultsCalls
+  const presetTabBtn = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('预置队员'))
+  assert(presetTabBtn, '导航栏渲染第 4 个页签「预置队员」')
+  const presetBadge = presetTabBtn.querySelector('.tm-seg-count')
+  assert.equal(presetBadge.textContent, '2', '角标 = 默认队伍里非系统引擎且未添加的预置队员数')
+  assert(presetBadge.classList.contains('has-pending'), '待添加数 > 0 时角标带 has-pending 强调色')
+  await click(presetTabBtn)
+
+  const presetSection = () => host.querySelector('.tm-builtin-section')
+  const presetSectionEl = presetSection()
+  assert(presetSectionEl && !presetSectionEl.classList.contains('tm-tab-hidden'), '预置队员面板随页签展示')
+  assert(presetSectionEl.textContent.includes('共 4 个预置 · 2 个未添加'), '标题区统计「共 N 个预置 · M 个未添加」')
+  const presetCards = () => [...presetSection().querySelectorAll('.tm-card[data-preset-id]')]
+  assert.deepEqual(
+    presetCards().map((c) => c.dataset.presetId),
+    ['ag_zcode', 'ag_claude', 'ag_lead', 'ag_worker'],
+    '未添加的预置排前面，已在队伍中的排后面，组内保持默认顺序'
+  )
+  const zcCard = presetCards().find((c) => c.dataset.presetId === 'ag_zcode')
+  assert(zcCard.querySelector('button')?.textContent.includes('添加'), '未添加的预置提供「添加」按钮')
+  const leadPresetCard = presetCards().find((c) => c.dataset.presetId === 'ag_lead')
+  assert(leadPresetCard.classList.contains('is-added'), '已在队伍中的预置卡片带 is-added 弱化态')
+  assert(leadPresetCard.querySelector('.tm-in-team')?.textContent.includes('已在队伍中：Antigravity'), '已在队伍中的预置显示「已在队伍中：<队伍名字>」')
+  assert(!leadPresetCard.textContent.includes('队伍中为'), '未改名的预置不显示「队伍中为」行')
+  const workerPresetCard = presetCards().find((c) => c.dataset.presetId === 'ag_worker')
+  assert(workerPresetCard.textContent.includes('队伍中为「Codex」'), '改名过的预置显示「队伍中为「X」」')
+  assert(workerPresetCard.querySelector('.tm-in-team')?.textContent.includes('已在队伍中：Codex（现走 codex）'), '平台与预置不同的追加「（现走 y）」')
+  assert(!presetSection().querySelector('.tm-empty'), '还有待添加项时不显示空状态行')
+
+  // 添加 = 当前名单 + 预置对象原样追加
+  const countBeforeAdd = currentAgents.length
+  await click(zcCard.querySelector('button'))
+  const savedAfterAdd = savedSnapshots.at(-1)
+  assert.equal(savedAfterAdd.length, countBeforeAdd + 1, '添加把预置追加到当前名单末尾')
+  assert.deepEqual(savedAfterAdd.at(-1), presetSnapshot, '保存收到预置对象原样（不裁剪字段）')
+  const badgeAfterFirstAdd = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('预置队员')).querySelector('.tm-seg-count')
+  assert.equal(badgeAfterFirstAdd.textContent, '1', '添加一个后角标减为 1')
+  assert(badgeAfterFirstAdd.classList.contains('has-pending'), '仍有待添加时保持 has-pending')
+  const claudePresetCard = presetSection().querySelector('.tm-card[data-preset-id="ag_claude"]')
+  await click(claudePresetCard.querySelector('button'))
+  const badgeAfterAllAdd = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('预置队员')).querySelector('.tm-seg-count')
+  assert.equal(badgeAfterAllAdd.textContent, '0', '全部添加后角标归零')
+  assert(!badgeAfterAllAdd.classList.contains('has-pending'), '待添加数 = 0 时角标恢复普通样式')
+  assert(presetSection().querySelector('.tm-empty')?.textContent.includes('所有预置队员都已在队伍中。'), 'M = 0 时显示虚线空状态行')
+
+  // 整队重置：危险确认框（N / M / 移除名单）→ 取消不发请求 → 失败分支名单原样保留 → 确认后换回默认队伍并提示备份路径
+  const resetBtnEl = () => [...presetSection().querySelectorAll('button')].find((b) => b.textContent.includes('重置为默认队伍'))
+  const rosterNames = () => [...host.querySelectorAll('.tm-section:first-of-type .tm-card .tm-name')].map((n) => n.textContent)
+  assert(resetBtnEl(), '面板底部提供「重置为默认队伍」危险操作条')
+  const rosterBeforeReset = rosterNames()
+  assert(rosterBeforeReset.includes('Codex 副本'), '重置前名单里有自定义队员（用于核对失败分支名单不变）')
+  const rosterIdsAtConfirm = currentAgents.map((a) => a.id).sort()
+  await click(resetBtnEl())
+  let resetDialog = host.querySelector('.confirm-dialog')
+  assert(resetDialog, '重置弹出现有危险确认框')
+  assert.equal(resetDialog.getAttribute('aria-label'), '重置为默认队伍？', '确认框标题为「重置为默认队伍？」')
+  assert.equal(resetDialog.querySelector('.btn.danger')?.textContent.trim(), '重置', '确认按钮文字为「重置」')
+  assert(resetDialog.textContent.includes('名单将整体换回内置默认队伍（7 个），以下 1 个队员会被移除：'), '确认框正文列出 N=7 与 M=1')
+  assert(resetDialog.textContent.includes('Codex 副本'), '确认框列出将被移除的队员名字')
+  assert(resetDialog.textContent.includes('agent-backups'), '确认框提示自动备份到 agent-backups')
+  // 确认框打开期间重置入口被保存锁挡住：再点一次不会叠加第二个确认框
+  await click(resetBtnEl())
+  assert.equal(host.querySelectorAll('.confirm-dialog').length, 1, '确认框打开期间重复点击重置不会叠加第二个确认框')
+  await click([...resetDialog.querySelectorAll('.dialog-footer button')].find((b) => b.textContent.trim() === '取消'))
+  assert.equal(resetDefaultsCalls, 0, '取消重置不调用 resetDefaults')
+
+  // 失败分支在名单里仍有自定义队员时演练，才能看出名单是否被误动：ok:false 与 IPC 抛错都保留原名单
+  resetDefaultsResult = { ok: false, error: '备份失败，已中止重置' }
+  await click(resetBtnEl())
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+  assert.equal(resetDefaultsCalls, 1, '返回 ok:false 的分支同样发出请求')
+  assert.deepEqual(rosterNames(), rosterBeforeReset, '返回 ok:false 时界面上的名单原样保留')
+  assert(ui.getState().toasts.some((t) => t.text.includes('备份失败，已中止重置')), '返回 ok:false 时显示错误提示')
+  resetDefaultsResult = null
+  resetDefaultsThrow = new Error('IPC 通道已关闭')
+  await click(resetBtnEl())
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+  resetDefaultsThrow = null
+  assert.equal(resetDefaultsCalls, 2, 'IPC 抛错的分支同样发出请求')
+  assert.deepEqual(rosterNames(), rosterBeforeReset, 'IPC 抛错时界面上的名单原样保留')
+  assert(ui.getState().toasts.some((t) => t.text.includes('重置失败：IPC 通道已关闭')), 'IPC 抛错时显示错误提示')
+  assert(!resetBtnEl().disabled, '重置流程结束后保存锁释放，重置入口恢复可用')
+
+  // 成功分支：确认框所基于的名单 id 快照随请求发给主进程，成功后换回默认队伍
+  await click(resetBtnEl())
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+  assert.equal(resetDefaultsCalls, 3, '确认后调用 resetDefaults')
+  assert.deepEqual([...resetDefaultsArgs.at(-1)].sort(), rosterIdsAtConfirm, '确认后把名单 id 快照随请求发给主进程')
+  assert.deepEqual(
+    [...currentAgents.map((a) => a.id)].sort(),
+    ['ag_claude', 'ag_forge', 'ag_git', 'ag_lead', 'ag_triage', 'ag_worker', 'ag_zcode'],
+    '重置成功后名单整体换回默认队伍'
+  )
+  assert(
+    ui.getState().toasts.some((t) => t.text.includes('已重置为默认队伍。原名单已备份：C:\\Users\\demo\\agentdeck\\agent-backups\\before-reset-20261225-010733.json')),
+    '成功提示包含备份路径 backupPath'
+  )
+  const badgeAfterReset = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('预置队员')).querySelector('.tm-seg-count')
+  const rosterAfterReset = rosterNames()
+  assert(!rosterAfterReset.includes('Codex 副本'), '重置成功后界面上的自定义队员消失')
+  assert.equal(badgeAfterReset.textContent, '0', '重置后待添加数归零')
+  assert(!badgeAfterReset.classList.contains('has-pending'), '重置后角标不带 has-pending')
+  // M = 0 分支：正文合并为「恢复为默认配置」
+  resetDefaultsResult = { ok: false, error: '备份失败，已中止重置' }
+  await click(resetBtnEl())
+  resetDialog = host.querySelector('.confirm-dialog')
+  assert(resetDialog, 'M = 0 演练仍先弹确认框')
+  assert(resetDialog.textContent.includes('所有队员恢复为默认配置'), 'M = 0 时正文合并为「恢复为默认配置」')
+  assert(!resetDialog.textContent.includes('会被移除'), 'M = 0 时不再列出移除名单')
+  await click(resetDialog.querySelector('.btn.danger'))
+  assert.equal(resetDefaultsCalls, 4, 'M = 0 失败演练同样发出请求')
+  assert.deepEqual(rosterNames(), rosterAfterReset, 'M = 0 失败演练后界面上的名单不变')
+  assert.equal(currentAgents.length, 7, 'M = 0 失败演练后名单仍为默认队伍')
+  resetDefaultsResult = null
+  assert.equal(defaultsCalls, defaultsCallsBaseline, '添加与重置全程不重复请求默认队伍（仅挂载时加载）')
+
+  // 11. 旧 preload 兼容：bridge.agents.defaults / resetDefaults 缺失时不渲染页签与面板
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  api.agents.defaults = undefined
+  api.agents.resetDefaults = undefined
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+  assert(![...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('预置队员')), '旧 preload 无 defaults 时不渲染「预置队员」页签')
+  assert.equal(host.querySelector('.tm-builtin-section'), null, '旧 preload 下不渲染预置队员面板')
+  assert([...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('团队编制')), '旧 preload 下其余页签照旧')
 
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {

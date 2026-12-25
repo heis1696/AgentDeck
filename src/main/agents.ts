@@ -224,19 +224,21 @@ export function defaultAgents(): Agent[] {
 export function loadAgents(): Agent[] {
   let saved: Agent[] | null = null
   try {
-    const raw = fs.readFileSync(file(), 'utf8')
-    const list = normalizeAgents(JSON.parse(raw))
-    if (list.length) saved = list
+    const raw: unknown = JSON.parse(fs.readFileSync(file(), 'utf8'))
+    // 合法的空数组也是存档（用户删光了就是删光了，重启不能把预置队员补回来）；
+    // 非空但条目全部无效的，按损坏存档处理，回退默认队伍
+    if (Array.isArray(raw)) {
+      const list = normalizeAgents(raw)
+      if (list.length || raw.length === 0) saved = list
+    }
   } catch {}
   if (!saved) return defaultAgents()
-  // 迁移：补上保存文件里缺失的平台预置队员（如新增的 dsh/agy）
-  const have = new Set(saved.map((a) => a.backend))
-  // 系统 Agent（锻造师/分诊师）按 id 补缺：平台与领队同为 zcode，按 backend 补缺盖不住它们
-  const missing = defaultAgents().filter((d) => !have.has(d.backend) && !isSystemAgent(d))
+  // 预置队员的默认配置由 defaultAgents() 充当影子存档（代码内置、不落盘、随版本更新）。
+  // 这里不再启动时自动补缺：用户删除预置队员即真实消失，需要时从预置库按需添加或整队重置
+  // （agents:defaults / agents:reset-defaults）；按 backend 补缺曾把改过平台的预置队员再补成同 id 两条。
+  // 系统 Agent（锻造师/分诊师/Git 助手）是功能引擎，按 id 补缺保持始终存在
   const haveIds = new Set(saved.map((a) => a.id))
-  for (const sys of defaultAgents().filter(isSystemAgent)) {
-    if (!haveIds.has(sys.id)) missing.push(sys)
-  }
+  const missing = defaultAgents().filter((d) => isSystemAgent(d) && !haveIds.has(d.id))
   const merged = missing.length ? dedupeAgentNames([...saved, ...missing]) : dedupeAgentNames(saved)
   return merged
 }

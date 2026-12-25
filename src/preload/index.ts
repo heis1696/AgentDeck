@@ -366,6 +366,11 @@ const api: AgentDeckApi = {
       invoke('agents:list'),
     save: (list: Array<AgentInfo>) =>
       invoke('agents:save', list) as Promise<Array<AgentInfo>>,
+    // 预置队员影子存档（代码内置默认队伍，只读）；resetDefaults 为整队重置，执行前主进程自动备份当前名单
+    defaults: (): Promise<Array<AgentInfo>> =>
+      invoke('agents:defaults'),
+    resetDefaults: (expectedIds?: string[]): Promise<{ ok: boolean; agents?: Array<AgentInfo>; backupPath?: string; error?: string }> =>
+      invoke('agents:reset-defaults', expectedIds),
     models: (backend: string): Promise<AgentModelCatalog> =>
       invoke('agents:models', backend),
     draft: (description: string, answers?: string[]): Promise<DraftResult> => invoke('agents:draft', description, answers ?? null),

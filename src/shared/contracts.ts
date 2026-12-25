@@ -817,6 +817,10 @@ export interface AgentDeckApi {
     importAllPreview?: () => Promise<AgentBundlePreviewResult>
     /** 确认导入：先自动备份当前配置，再按 ID 合并 */
     importAllApply?: (token: string) => Promise<AgentBundleApplyResult>
+    /** 预置队员影子存档：代码内置的默认队伍（只读、随版本更新），被删除的预置队员从这里按需添加（Optional：兼容热更期旧 preload） */
+    defaults?: () => Promise<AgentInfo[]>
+    /** 整队重置：名单整体换回默认队伍；expectedIds 是确认时的名单 id 快照，确认期间名单有变化则拒绝执行。执行前主进程自动备份当前名单到 userData/agent-backups（Optional：兼容热更期旧 preload） */
+    resetDefaults?: (expectedIds?: string[]) => Promise<{ ok: boolean; agents?: AgentInfo[]; backupPath?: string; error?: string }>
     /** 订阅主进程队员名册变更（如领队后台派生/调优后实时刷新 UI） */
     onUpdated?: (cb: (agents: AgentInfo[]) => void) => () => void
     /** 查询队员审核战绩汇总与明细 */

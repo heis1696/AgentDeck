@@ -34,6 +34,7 @@ import { readAgentPreferences, writeAgentPreferences, moveAgentOrder } from './a
 import { AgentStudio } from './agents/AgentStudio'
 import { DraftWizardModal } from './agents/DraftWizardModal'
 import { PresetsPanel, PresetEditorModal } from './agents/PresetsPanel'
+import { BuiltinPresetsPanel, countPendingPresets } from './agents/BuiltinPresetsPanel'
 import {
   isAgentDirty,
   type AgentMainTab,
@@ -92,6 +93,10 @@ export function AgentsView() {
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [groupsError, setGroupsError] = useState<string | null>(null)
   const [presetsError, setPresetsError] = useState<string | null>(null)
+  // 预置队员（内置默认队伍影子存档）：挂载时经 bridge.agents.defaults 加载一次，不随名单变化重复请求
+  const [builtinDefaults, setBuiltinDefaults] = useState<Agent[]>([])
+  const [builtinLoadState, setBuiltinLoadState] = useState<ListLoadState>('loading')
+  const [builtinError, setBuiltinError] = useState<string | null>(null)
   const [agentsRefreshing, setAgentsRefreshing] = useState(true)
   const [groupsRefreshing, setGroupsRefreshing] = useState(true)
   const [presetsRefreshing, setPresetsRefreshing] = useState(true)
@@ -150,6 +155,7 @@ export function AgentsView() {
   const agentsRequestRef = useRef(0)
   const groupsRequestRef = useRef(0)
   const presetsRequestRef = useRef(0)
+  const builtinRequestRef = useRef(0)
   const mcpRequestRef = useRef(0)
   const modelRequestRef = useRef(0)
   const catalogBusyRef = useRef(false)
@@ -261,11 +267,30 @@ export function AgentsView() {
     } catch {}
   }
 
+  const loadBuiltinDefaults = async () => {
+    const fn = bridge.agents.defaults
+    if (typeof fn !== 'function') return
+    const request = ++builtinRequestRef.current
+    setBuiltinLoadState('loading')
+    setBuiltinError(null)
+    try {
+      const next = await fn()
+      if (request !== builtinRequestRef.current) return
+      setBuiltinDefaults(next)
+      setBuiltinLoadState('ready')
+    } catch (cause) {
+      if (request !== builtinRequestRef.current) return
+      setBuiltinError(cause instanceof Error ? cause.message : String(cause))
+      setBuiltinLoadState('error')
+    }
+  }
+
   useEffect(() => {
     void loadAgents()
     void loadGroups()
     void loadPresets()
     void loadMcpServers()
+    void loadBuiltinDefaults()
     const unsubAgents = subscribeAgentsUpdated((next) => {
       agentsSnapshotRef.current = next
       setAgents(next)
@@ -286,6 +311,7 @@ export function AgentsView() {
       groupsRequestRef.current++
       presetsRequestRef.current++
       mcpRequestRef.current++
+      builtinRequestRef.current++
       unsubAgents()
       unsubGroups()
     }
@@ -339,6 +365,9 @@ export function AgentsView() {
   }
 
   const canWriteAgents = canPersistList(agentsLoadState, agentsSnapshotRef.current, agentsRefreshing) && !agentsError && !agentsSaving
+  // 预置队员页签与整队重置只在桥接可用时露出（兼容热更期的旧 preload）
+  const builtinSupported =
+    typeof bridge.agents.defaults === 'function' && typeof bridge.agents.resetDefaults === 'function'
   const canWriteGroups =
     canPersistList(groupsLoadState, groupsSnapshotRef.current, groupsRefreshing) &&
     !groupsError &&
@@ -710,6 +739,11 @@ export function AgentsView() {
     return counts
   }, [agents, groups])
 
+  const builtinPendingCount = useMemo(
+    () => countPendingPresets(builtinDefaults, agents),
+    [builtinDefaults, agents]
+  )
+
   const savePresets_ = async (change: (current: Preset[]) => Preset[]) => {
     const current = presetsSnapshotRef.current
     if (!canWritePresets || !current || presetsSavingRef.current) {
@@ -896,6 +930,60 @@ export function AgentsView() {
     } finally {
       deletingAgentRef.current.delete(id)
       setDeletingAgentIds(new Set(deletingAgentRef.current))
+    }
+  }
+
+  // —— 预置队员：按需添加 / 整队重置 ——
+  const addBuiltinPreset = (preset: Agent) => {
+    // 预置对象原样追加（不裁剪字段），重名由主进程消解
+    void saveAgents_((current) => [...current, preset])
+  }
+
+  const resetToDefaultTeam = async () => {
+    const resetFn = bridge.agents.resetDefaults
+    // 与名单保存共用同一把锁：从打开确认框起到重置结束，重复点击与其它名单写操作都被挡住
+    if (typeof resetFn !== 'function' || !canWriteAgents || builtinLoadState !== 'ready' || agentsSavingRef.current) return
+    agentsSavingRef.current = true
+    setAgentsSaving(true)
+    try {
+      const defaults = builtinDefaults
+      // 确认框里的影响范围基于此刻的名单；expectedIds 随请求发给主进程，确认期间名单有变化则主进程拒绝执行
+      const expectedIds = agents.map((a) => a.id)
+      const removed = agents.filter((a) => !defaults.some((d) => d.id === a.id))
+      const backupHint = '当前名单会先自动备份到 agent-backups 目录，需要时可用「导入」找回。'
+      const confirmed = await ui.confirm({
+        title: '重置为默认队伍？',
+        danger: true,
+        confirmText: '重置',
+        body:
+          removed.length > 0
+            ? [
+                `名单将整体换回内置默认队伍（${defaults.length} 个），以下 ${removed.length} 个队员会被移除：`,
+                removed.slice(0, 8).map((a) => a.name).join('、') + (removed.length > 8 ? '…' : ''),
+                backupHint
+              ].join('\n')
+            : `名单将整体换回内置默认队伍（${defaults.length} 个），所有队员恢复为默认配置。\n${backupHint}`
+      })
+      if (!confirmed) return
+      try {
+        const result = await resetFn(expectedIds)
+        if (!result.ok) {
+          ui.toast.error(result.error ?? '重置为默认队伍失败')
+          return
+        }
+        if (result.agents) {
+          agentsSnapshotRef.current = result.agents
+          setAgents(result.agents)
+          setAgentsLoadState('ready')
+          setAgentsError(null)
+        }
+        ui.toast.success(`已重置为默认队伍。原名单已备份：${result.backupPath ?? ''}`)
+      } catch (cause) {
+        ui.toast.error('重置失败：' + (cause instanceof Error ? cause.message : String(cause)))
+      }
+    } finally {
+      agentsSavingRef.current = false
+      setAgentsSaving(false)
     }
   }
 
@@ -1345,6 +1433,8 @@ export function AgentsView() {
               agentsRefreshing={agentsRefreshing}
               hasAgentsSnapshot={agentsSnapshotRef.current !== null}
               presetsLoadState={presetsLoadState}
+              builtinSupported={builtinSupported}
+              builtinPendingCount={builtinPendingCount}
               canWriteAgents={canWriteAgents}
               canManageGroups={canManageGroups}
               deletingAgentIds={deletingAgentIds}
@@ -1383,6 +1473,19 @@ export function AgentsView() {
               onTest={testPreset}
               onDelete={(id) => void removePreset(id)}
             />
+            {builtinSupported && (
+              <BuiltinPresetsPanel
+                visible={activeTab === 'builtin'}
+                defaults={builtinDefaults}
+                defaultsLoadState={builtinLoadState}
+                defaultsError={builtinError}
+                agents={agents}
+                canWriteAgents={canWriteAgents}
+                onReloadDefaults={() => void loadBuiltinDefaults()}
+                onAddPreset={addBuiltinPreset}
+                onReset={() => void resetToDefaultTeam()}
+              />
+            )}
           </div>
         </>
       )}
