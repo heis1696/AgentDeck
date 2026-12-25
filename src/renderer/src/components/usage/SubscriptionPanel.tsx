@@ -1,4 +1,5 @@
 import { QuotaMatrix, usesQuotaMatrix } from './QuotaMatrix'
+import { SubscriptionOverview } from './SubscriptionOverview'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AlertTriangle, ArrowLeftRight, Bell, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Clock, Edit3, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserPlus, Wifi, X } from 'lucide-react'
@@ -10,6 +11,7 @@ import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetPr
 import {
   API_KEY_PROVIDERS,
   PROVIDER_META,
+  PROVIDER_ORDER,
   SOURCE_LABELS,
   agySessionActive,
   formatAccountHeading,
@@ -23,6 +25,7 @@ import {
 } from './subscriptionMeta'
 import {
   ProviderIconBadge,
+  ResetText,
   computeQuotaWindowView,
   resolveAccountStatusView
 } from './subscriptionVisuals'
@@ -741,6 +744,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
   const [collapsedProviders, setCollapsedProviders] = useState<Set<SubscriptionProvider>>(() => loadCollapsedProviders())
   const { tab, setTab, accounts, presets, probes } = state
   const groups = useMemo(() => groupAccountsByProvider(accounts), [accounts])
+  const listRef = useRef<HTMLDivElement>(null)
 
   if (!state.available) return null
 
@@ -751,6 +755,15 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
       else next.add(provider)
       saveCollapsedProviders(next)
       return next
+    })
+  }
+
+  /** 总览点选：先展开目标分组，再滚动到位 */
+  const revealProvider = (provider: SubscriptionProvider) => {
+    if (collapsedProviders.has(provider)) toggleProvider(provider)
+    requestAnimationFrame(() => {
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      listRef.current?.querySelector(`[data-provider="${provider}"]`)?.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' })
     })
   }
 
@@ -935,11 +948,15 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
             </div>
           </div>
         ) : accounts.length === 0 ? (
-          <div className="us-sub-empty">
-            <ShieldCheck size={20} />
+          <div className="us-sub-empty is-welcome">
+            <span className="us-sub-empty-marks" aria-hidden="true">
+              {PROVIDER_ORDER.map((provider) => (
+                <span key={provider} style={{ '--hue': PROVIDER_META[provider].hue } as React.CSSProperties}><ProviderIconBadge provider={provider} /></span>
+              ))}
+            </span>
             <div className="us-sub-empty-copy">
               <strong>暂未接入订阅账号</strong>
-              <span>支持 Claude / Codex / Antigravity 一键 OAuth 登录，也可自动发现本机 ~/.claude、~/.codex 与 CLIProxyAPI (~/.cli-proxy-api) 凭证文件来实时查看 5 小时 / 周限额；GLM / DeepSeek 可直接粘贴 API Key 查看用量与余额。</span>
+              <span>Claude、Codex、Antigravity 可用 OAuth 登录；本机 CLI 与 CLIProxyAPI 的凭证可自动扫描；GLM、DeepSeek 粘贴 API Key 即可查看用量或余额。</span>
             </div>
             <div className="us-sub-empty-btns">
               <button type="button" className="btn btn-sm" onClick={() => void state.scanLocal()} disabled={state.busyScan}>
@@ -954,7 +971,11 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
             </div>
           </div>
         ) : (
-          <div className="us-pg-list">
+          <>
+          {groups.length >= 2 ? (
+            <SubscriptionOverview accounts={accounts} groups={groups} alertTiers={state.alertTiers} onSelect={revealProvider} />
+          ) : null}
+          <div className="us-pg-list" ref={listRef}>
             {groups.map(({ provider, accounts: groupAccounts }) => {
               const groupMeta = PROVIDER_META[provider]
               const collapsed = collapsedProviders.has(provider)
@@ -978,32 +999,28 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                       data-provider-toggle={provider}
                       onClick={() => toggleProvider(provider)}
                     >
-                      <ChevronDown size={14} className="us-pg-chevron" aria-hidden />
-                      <ProviderIconBadge provider={provider} size="sm" className="us-pg-ico" />
-                      <span className="us-pg-name">{groupMeta.label}</span>
-                      <span className="us-chip us-pg-count">{summary.count} 个账号</span>
+                      <ProviderIconBadge provider={provider} size="md" className="us-pg-ico" />
+                      <span className="us-pg-title">
+                        <span className="us-pg-name">{groupMeta.label}</span>
+                        <span className="us-pg-count">{summary.count} 个账号</span>
+                      </span>
+                      <span className="us-pg-fold">
+                        <span className="us-pg-fold-cue">{collapsed ? '展开' : '收起'}</span>
+                        <ChevronDown size={14} className="us-pg-chevron" aria-hidden />
+                      </span>
                       <span className="us-pg-summaries">
                         {summary.urgentCount > 0 ? (
-                          <span className="us-chip us-pg-summary is-bad">
-                            <AlertTriangle size={10} /> {summary.urgentCount} 项告急
-                          </span>
+                          <span className="us-pg-summary is-bad"><AlertTriangle size={11} aria-hidden /> {summary.urgentCount} 项告急</span>
                         ) : null}
                         {summary.errorCount > 0 ? (
-                          <span className="us-chip us-pg-summary is-bad">
-                            {summary.errorCount} 项异常
-                          </span>
+                          <span className="us-pg-summary is-bad"><AlertTriangle size={11} aria-hidden /> {summary.errorCount} 项异常</span>
                         ) : null}
                         {summary.minRemainingPercent !== null ? (
-                          <span className={`us-chip us-pg-summary ${summary.minTone || 'is-ok'}`}>
-                            最低剩 {summary.minRemainingPercent}%
-                          </span>
+                          <span className={`us-pg-summary ${summary.minTone || 'is-ok'}`}>最低剩 {summary.minRemainingPercent}%</span>
                         ) : summary.balanceSummary ? (
-                          <span className="us-chip us-pg-summary is-balance">
-                            余额 {summary.balanceSummary}
-                          </span>
+                          <span className="us-pg-summary is-balance">余额 {summary.balanceSummary}</span>
                         ) : null}
                       </span>
-                      <span className="us-pg-fold-cue" aria-hidden="true">{collapsed ? '展开' : '收起'}</span>
                     </button>
                     {cliSlot ? <div className="us-pg-tools">{cliSlot}</div> : null}
                   </header>
@@ -1030,7 +1047,6 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                             >
                               <header className="us-sub-card-head">
                                 <div className="us-sub-card-lead">
-                                  <ProviderIconBadge provider={acc.provider} size="sm" className="us-sub-ico" />
                                   <div className="us-sub-id-col">
                                     <div className="us-sub-id-row">
                                       <strong className="us-sub-id-name" title={acc.sourcePath ?? acc.label}>{primaryName}</strong>
@@ -1067,14 +1083,13 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                   {agyCurrent ? <span className="us-chip us-chip-live"><CheckCircle2 size={10} /> 当前使用</span> : null}
                                   <button
                                     type="button"
-                                    className="btn btn-sm us-sub-refresh-btn"
+                                    className="icon-btn"
                                     title="刷新该账号配额"
                                     aria-label={`刷新 ${acc.label}`}
                                     disabled={busy || state.busyRefresh}
                                     onClick={() => void state.refreshQuota(acc.id)}
                                   >
-                                    <RefreshCw size={12} className={busy ? 'spin' : ''} />
-                                    <span>刷新</span>
+                                    <RefreshCw size={13} className={busy ? 'spin' : ''} />
                                   </button>
                                   <button
                                     type="button"
@@ -1090,9 +1105,10 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
 
                               {acc.provider === 'antigravity' && acc.quota && usesQuotaMatrix(acc.quota.windows) ? (
                                 <QuotaMatrix windows={acc.quota.windows} alertTiers={state.alertTiers} />
-                              ) : acc.quota?.windows.length ? (
+                              ) : null}
+                              {acc.quota && (acc.quota.credits || !(acc.provider === 'antigravity' && usesQuotaMatrix(acc.quota.windows))) ? (
                                 <div className="us-sub-windows">
-                                  {acc.quota.windows.map((w) => {
+                                  {(acc.provider === 'antigravity' && usesQuotaMatrix(acc.quota.windows) ? [] : acc.quota.windows).map((w) => {
                                     const win = computeQuotaWindowView(w, state.alertTiers)
                                     const toneClass = win.tone || 'is-unknown'
                                     return (
@@ -1106,7 +1122,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                             {win.resetText ? (
                                               <span className={`us-sub-win-reset${win.resetExpired ? ' is-expired' : ''}`} title={win.resetTooltip ?? undefined}>
                                                 <Clock size={11} aria-hidden="true" />
-                                                <span>{win.resetText}</span>
+                                                <span><ResetText text={win.resetText} /></span>
                                                 {!win.resetExpired && win.resetClock && !win.resetText.includes(win.resetClock) ? (
                                                   <span className="us-sub-win-clock">· {win.resetClock}</span>
                                                 ) : null}
@@ -1114,7 +1130,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                             ) : null}
                                           </div>
                                           <span className={`us-sub-win-num ${toneClass}`} title={formatQuotaPercentText(w)}>
-                                            {win.rem !== null ? `${win.rem}%` : '未知'}
+                                            {win.rem !== null ? <>{win.rem}<small>%</small></> : '未知'}
                                           </span>
                                         </div>
                                         <div className={`us-sub-bar${win.rem === 0 ? ' is-empty' : ''}${win.isUnknown ? ' is-unknown' : ''}${win.hasBoth ? ' is-split' : ''}`}>
@@ -1154,26 +1170,23 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                       </div>
                                     )
                                   })}
-                                </div>
-                              ) : null}
-
-                              {acc.quota?.credits ? (
-                                <div className="us-sub-credits">
-                                  <span>{acc.quota.credits.label}</span>
-                                  <strong>{acc.quota.credits.remaining ?? (acc.quota.credits.unlimited ? '不限额' : acc.quota.credits.detail ?? '未知')}</strong>
-                                  {acc.quota.credits.remaining && acc.quota.credits.detail ? <small>{acc.quota.credits.detail}</small> : null}
+                                  {acc.quota?.credits ? (
+                                    <div className="us-sub-credits">
+                                      <span>{acc.quota.credits.label}</span>
+                                      <strong>{acc.quota.credits.remaining ?? (acc.quota.credits.unlimited ? '不限额' : acc.quota.credits.detail ?? '未知')}</strong>
+                                      {acc.quota.credits.remaining && acc.quota.credits.detail ? <small>{acc.quota.credits.detail}</small> : null}
+                                    </div>
+                                  ) : null}
                                 </div>
                               ) : null}
 
                               {statusView.issueMessage ? (
                                 <div className="us-sub-err"><AlertTriangle size={12} /> <span>{statusView.issueMessage}</span></div>
                               ) : !acc.quota ? (
-                                <div className="us-sub-idle">尚未拉取配额，点击右上角刷新查看实时窗口。</div>
+                                <div className="us-sub-idle">尚未拉取配额，点击右侧刷新查看实时额度。</div>
                               ) : acc.provider !== 'antigravity' && acc.quota.windows.length === 0 && !acc.quota.credits ? (
                                 <div className="us-sub-idle">账号已连通，暂无返回的配额窗口数据。</div>
                               ) : null}
-
-
                             </article>
                           )
                         })}
@@ -1184,6 +1197,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
               )
             })}
           </div>
+          </>
         )
       ) : (
         !state.presetsLoaded && state.presetsError ? (
@@ -1318,15 +1332,20 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
               <div className="us-sub-modal-body">
                 <p className="hint">使用与官方 CLI / CLIProxyAPI 相同的 OAuth PKCE 流程在浏览器中完成订阅登录，不会保存明文密码。</p>
                 <div className="us-sub-oauth-btns">
-                  <button type="button" className="btn" disabled={state.oauthSubmitting} onClick={() => void state.startOAuth('claude')}>
-                    <Link2 size={14} /> Claude (Pro / Max) OAuth
-                  </button>
-                  <button type="button" className="btn" disabled={state.oauthSubmitting} onClick={() => void state.startOAuth('codex')}>
-                    <Link2 size={14} /> Codex (ChatGPT Plus / Pro) OAuth
-                  </button>
-                  <button type="button" className="btn" disabled={state.oauthSubmitting} onClick={() => void state.startOAuth('antigravity')}>
-                    <Link2 size={14} /> Antigravity OAuth
-                  </button>
+                  {([['claude', 'Pro / Max 订阅'], ['codex', 'ChatGPT Plus / Pro 订阅'], ['antigravity', 'Google 账号']] as const).map(([provider, note]) => (
+                    <button
+                      key={provider}
+                      type="button"
+                      className="us-sub-oauth-pick"
+                      style={{ '--hue': PROVIDER_META[provider].hue } as React.CSSProperties}
+                      disabled={state.oauthSubmitting}
+                      onClick={() => void state.startOAuth(provider)}
+                    >
+                      <ProviderIconBadge provider={provider} />
+                      <span><strong>{PROVIDER_META[provider].label}</strong><small>{note}</small></span>
+                      <Link2 size={14} aria-hidden="true" />
+                    </button>
+                  ))}
                 </div>
 
                 {state.oauthSession ? (

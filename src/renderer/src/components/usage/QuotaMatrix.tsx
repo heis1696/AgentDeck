@@ -1,6 +1,6 @@
 import type { QuotaAlertTiers, QuotaWindow } from '../../../../shared/subscriptions'
 import { formatQuotaPercentText } from './subscriptionMeta'
-import { computeQuotaWindowView } from './subscriptionVisuals'
+import { ResetText, computeQuotaWindowView } from './subscriptionVisuals'
 
 type Slot = 'gemini-5h' | 'gemini-weekly' | '3p-5h' | '3p-weekly'
 
@@ -12,6 +12,19 @@ function slotFor(w: QuotaWindow): Slot | null {
   const model = /(?:3p|claude|gpt)/.test(text) ? '3p' : /gemini/.test(text) ? 'gemini' : null
   const period = /(?:5h|five[ -]hour|5[ -]hour|5\s*小时)/.test(text) ? '5h' : /(?:weekly|week|周)/.test(text) ? 'weekly' : null
   return model && period ? `${model}-${period}` as Slot : null
+}
+
+const SLOT_LABELS: Record<Slot, string> = {
+  'gemini-5h': 'Gemini · 5 小时',
+  'gemini-weekly': 'Gemini · 周额度',
+  '3p-5h': 'Claude / GPT · 5 小时',
+  '3p-weekly': 'Claude / GPT · 周额度'
+}
+
+/** 总览用的窗口短名：Antigravity 的英文长标签归一成中文，其余沿用原标签 */
+export function quotaWindowShortLabel(w: QuotaWindow): string {
+  const slot = slotFor(w)
+  return slot ? SLOT_LABELS[slot] : w.label
 }
 
 // 旧账号可能只提供每日额度等独立窗口，沿用包含预警刻度的通用展示。
@@ -40,7 +53,7 @@ export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; a
             <i className={view.tone} style={{ width: view.remPct + '%' }} />
           </span>
         )}
-        {view.resetText && <small title={view.resetTooltip ?? undefined}>{view.resetText}</small>}
+        {view.resetText && <small title={view.resetTooltip ?? undefined}><ResetText text={view.resetText} /></small>}
         {window.used !== undefined && window.limit !== undefined && (
           <small>{window.used}/{window.limit}{window.unit ? ' ' + window.unit : ''}</small>
         )}
@@ -48,12 +61,6 @@ export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; a
     )
   }
 
-  const compactLabels: Record<Slot, string> = {
-    'gemini-5h': 'Gemini · 5 小时',
-    'gemini-weekly': 'Gemini · 周额度',
-    '3p-5h': 'Claude / GPT · 5 小时',
-    '3p-weekly': 'Claude / GPT · 周额度'
-  }
   return (
     <div className="quota-matrix-wrap">
       {slots.size === 4 ? (
@@ -70,7 +77,7 @@ export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; a
         </div>
       ) : [...slots].map(([slot, window]) => (
         <div className="quota-matrix-extra" key={slot}>
-          <strong title={window.label}>{compactLabels[slot]}剩余</strong>
+          <strong title={window.label}>{SLOT_LABELS[slot]}剩余</strong>
           {cell(window, slot)}
         </div>
       ))}

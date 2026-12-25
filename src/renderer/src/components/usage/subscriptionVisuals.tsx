@@ -53,6 +53,13 @@ export function ProviderIconBadge({
   )
 }
 
+/** 重置倒计时文案：把「后重置」拆成独立后缀，窄容器只留时长（完整文案仍在 DOM 与 title 里） */
+export function ResetText({ text }: { text: string }) {
+  const match = /^(.*\S)(\s*后重置)$/.exec(text)
+  if (!match) return <>{text}</>
+  return <>{match[1]}<span className="quota-reset-suffix">{match[2]}</span></>
+}
+
 /** 格式化重置时刻（用于悬浮提示或辅助展示）：当日内显示 HH:MM，跨日显示 M/D HH:MM */
 export function formatResetClock(resetAt: number | undefined): string | null {
   if (!resetAt || !Number.isFinite(resetAt)) return null

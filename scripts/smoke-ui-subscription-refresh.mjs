@@ -265,6 +265,11 @@ try {
   console.log('[2] SubscriptionPanel：多账号区分、当前账号高亮、比例方向、重置时刻、未知与状态识别')
   assert.ok(host.querySelectorAll('.us-provider-ico').length >= 6, '组头与账号卡渲染主题色 Lucide 图标徽章')
 
+  const overview = host.querySelector('[data-subscription-overview]')
+  assert.ok(overview.querySelector('.us-ov-num')?.textContent.includes('8%'), '总览主读数 = 全部账号的最低剩余')
+  assert.ok(overview.querySelector('.us-ov-what')?.textContent.includes('Claude / GPT · 周额度'), '总览标明最低余量所属额度')
+  assert.ok([...overview.querySelectorAll('.us-ov-cell')].find((c) => c.textContent.includes('Kimi'))?.textContent.includes('异常'), '无读数的异常厂商不伪装成 0%')
+
   const agyGroup = host.querySelector('[data-provider="antigravity"]')
   assert.ok(agyGroup.querySelector('.us-pg-fold-cue')?.textContent.includes('收起'), '展开态分组显示「收起」引导提示')
   await click(agyGroup.querySelector('[data-provider-toggle="antigravity"]'), '折叠 Antigravity')
@@ -396,8 +401,11 @@ try {
   const usageCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/usage.css'), 'utf8')
   assert.match(usageCss, /\.us-hero\b/, 'usage.css 保留 Usage Hero 样式')
   assert.match(usageCss, /\.us-chart\b/, 'usage.css 保留 Usage 图表样式')
-  assert.match(usageCss, /\.us-provider-ico\b/, 'usage.css 包含升级后的主题色图标样式')
-  assert.match(usageCss, /@container page \(max-width: 780px\)/, 'usage.css 包含窄容器断点')
+  const subCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/subscriptions.css'), 'utf8')
+  assert.match(subCss, /\.us-provider-ico\b/, 'subscriptions.css 包含主题色图标样式')
+  assert.match(subCss, /@container page \(max-width: 780px\)/, 'subscriptions.css 包含窄容器断点')
+  assert.match(subCss, /@media \(prefers-reduced-motion: reduce\)/, 'subscriptions.css 包含减少动效支持')
+  assert.doesNotMatch(usageCss, /\.us-(?:sub|pg|ov)-/, 'usage.css 不再混入订阅页样式')
   assert.match(usageCss, /@media \(prefers-reduced-motion: reduce\)/, 'usage.css 包含减少动效支持')
   console.log('PASS UsageView 隔离与 usage.css 契约')
 } finally {

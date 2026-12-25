@@ -34,6 +34,7 @@ import {
 } from './subscriptionMeta'
 import {
   ProviderIconBadge,
+  ResetText,
   computeQuotaWindowView,
   formatLatestCheckTime,
   resolveAccountStatusView
@@ -443,6 +444,7 @@ export function QuotaWidgetApp() {
     const agyEmail = account.provider === 'antigravity' && account.email ? account.email.trim().toLowerCase() : null
     const agyCurrent = !!agyEmail && agyOnline && agyEmail === agyEmailNorm
     const statusView = resolveAccountStatusView(account, alertTiers, agyCurrent)
+    const matrix = account.provider === 'antigravity' && !!account.quota && usesQuotaMatrix(account.quota.windows)
     return (
       <article
         key={account.id}
@@ -452,7 +454,7 @@ export function QuotaWidgetApp() {
         <div className="qw-card-top">
           <ProviderIconBadge provider={account.provider} size="sm" className="qw-ico" />
           <div className="qw-card-badges">
-            <span className="qw-provider"><i aria-hidden="true" />{meta.shortLabel}</span>
+            <span className="qw-provider">{meta.shortLabel}</span>
             {account.plan ? <span className="qw-chip qw-chip-plan">{account.plan}</span> : null}
             {agyCurrent ? <span className="qw-chip qw-chip-live">当前使用</span> : null}
             {statusView.statusTag ? (
@@ -460,6 +462,9 @@ export function QuotaWidgetApp() {
             ) : null}
           </div>
           <span className="qw-card-ops">
+            <span className="qw-card-time" title={`${account.lastCheckedAt ? '上次检查时间' : '尚未检查'}${account.canRefreshToken ? ' · 凭证自动续期' : ''}`}>
+              {account.lastCheckedAt ? fmtTime(account.lastCheckedAt) : '未检查'}
+            </span>
             {agyEmail && !agyCurrent && agyAvailable ? (
               <button
                 type="button"
@@ -489,11 +494,12 @@ export function QuotaWidgetApp() {
           {showDistinctEmail ? <span className="qw-email-sub" title={account.email}>{account.email}</span> : null}
         </div>
 
-        {account.provider === 'antigravity' && account.quota && usesQuotaMatrix(account.quota.windows) ? (
+        {matrix && account.quota ? (
           <QuotaMatrix windows={account.quota.windows} alertTiers={alertTiers} />
-        ) : account.quota?.windows.length ? (
+        ) : null}
+        {account.quota && (account.quota.credits || (!matrix && account.quota.windows.length)) ? (
           <div className="qw-windows">
-            {account.quota.windows.map((w) => {
+            {(matrix ? [] : account.quota.windows).map((w) => {
               const win = computeQuotaWindowView(w, alertTiers)
               const toneClass = win.tone || 'is-unknown'
               return (
@@ -507,11 +513,11 @@ export function QuotaWidgetApp() {
                       {win.resetText ? (
                         <span className={`qw-win-reset${win.resetExpired ? ' is-expired' : ''}`} title={win.resetTooltip ?? undefined}>
                           <Clock size={10} aria-hidden="true" />
-                          <span>{win.resetText}</span>
+                          <span><ResetText text={win.resetText} /></span>
                         </span>
                       ) : null}
                     </div>
-                    <span className={`qw-win-num ${toneClass}`} title={formatQuotaPercentText(w)}>{win.rem !== null ? `${win.rem}%` : '未知'}</span>
+                    <span className={`qw-win-num ${toneClass}`} title={formatQuotaPercentText(w)}>{win.rem !== null ? <>{win.rem}<small>%</small></> : '未知'}</span>
                   </div>
                   <div className={`qw-bar${win.rem === 0 ? ' is-empty' : ''}${win.isUnknown ? ' is-unknown' : ''}${win.hasBoth ? ' is-split' : ''}`}>
                     <i
@@ -550,14 +556,13 @@ export function QuotaWidgetApp() {
                 </div>
               )
             })}
-          </div>
-        ) : null}
-
-        {account.quota?.credits ? (
-          <div className="qw-credits">
-            <span>{account.quota.credits.label}</span>
-            <strong>{account.quota.credits.remaining ?? (account.quota.credits.unlimited ? '不限额' : account.quota.credits.detail ?? '未知')}</strong>
-            {account.quota.credits.remaining && account.quota.credits.detail ? <small>{account.quota.credits.detail}</small> : null}
+            {account.quota?.credits ? (
+              <div className="qw-credits">
+                <span>{account.quota.credits.label}</span>
+                <strong>{account.quota.credits.remaining ?? (account.quota.credits.unlimited ? '不限额' : account.quota.credits.detail ?? '未知')}</strong>
+                {account.quota.credits.remaining && account.quota.credits.detail ? <small>{account.quota.credits.detail}</small> : null}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -568,11 +573,6 @@ export function QuotaWidgetApp() {
         ) : account.provider !== 'antigravity' && account.quota.windows.length === 0 && !account.quota.credits ? (
           <div className="qw-card-idle">账号已连通，暂无返回的配额窗口数据。</div>
         ) : null}
-
-        <footer className="qw-card-foot">
-          <span>{account.lastCheckedAt ? `检查于 ${fmtTime(account.lastCheckedAt)}` : '尚未检查'}</span>
-          {account.canRefreshToken ? <em className="qw-chip qw-chip-renew">自动续期</em> : null}
-        </footer>
       </article>
     )
   }
@@ -664,13 +664,21 @@ export function QuotaWidgetApp() {
 
       {providerCounts.length >= 2 && (
         <div className="qw-filters" role="group" aria-label="厂商筛选">
-          <button type="button" className={`qw-filter${providerFilter === 'all' ? ' active' : ''}`} onClick={() => setProviderFilter('all')}>
+          <button type="button" aria-pressed={providerFilter === 'all'} className={`qw-filter${providerFilter === 'all' ? ' active' : ''}`} onClick={() => setProviderFilter('all')}>
             全部 ({accounts.length})
           </button>
           {providerCounts.map(([provider, count]) => (
-            <button key={provider} type="button" className={`qw-filter${providerFilter === provider ? ' active' : ''}`} onClick={() => setProviderFilter(provider)}>
-              <i style={{ background: PROVIDER_META[provider].hue }} aria-hidden="true" />
-              {PROVIDER_META[provider].shortLabel} ({count})
+            <button
+              key={provider}
+              type="button"
+              className={`qw-filter is-provider${providerFilter === provider ? ' active' : ''}${urgentAccounts.some((account) => account.provider === provider) ? ' has-alert' : ''}`}
+              style={{ '--hue': PROVIDER_META[provider].hue } as React.CSSProperties}
+              title={`${PROVIDER_META[provider].label} · ${count} 个账号`}
+              aria-pressed={providerFilter === provider}
+              onClick={() => setProviderFilter(provider)}
+            >
+              <ProviderIconBadge provider={provider} size="sm" />
+              <span className="qw-filter-text">{PROVIDER_META[provider].shortLabel} ({count})</span>
             </button>
           ))}
         </div>

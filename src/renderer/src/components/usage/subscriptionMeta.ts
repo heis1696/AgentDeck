@@ -199,6 +199,22 @@ export function summarizeProviderGroup(accounts: readonly SubscriptionAccountVie
   return { count: accounts.length, urgentCount, errorCount, minRemainingPercent, minTone, balanceSummary }
 }
 
+/** 全部账号里剩余百分比最低的窗口（总览主读数）；没有任何读数时返回 null */
+export function findTightestWindow(accounts: readonly SubscriptionAccountView[]): { account: SubscriptionAccountView; window: QuotaWindow } | null {
+  let best: { account: SubscriptionAccountView; window: QuotaWindow } | null = null
+  let lowest = Infinity
+  for (const account of accounts) {
+    for (const window of account.quota?.windows ?? []) {
+      const remaining = quotaWindowRemaining(window)
+      if (remaining !== null && remaining < lowest) {
+        lowest = remaining
+        best = { account, window }
+      }
+    }
+  }
+  return best
+}
+
 /** 订阅服务商折叠偏好持久化键（默认空 = 全部展开） */
 export const COLLAPSED_PROVIDERS_STORAGE_KEY = 'agentdeck:subscription-collapsed-providers'
 
