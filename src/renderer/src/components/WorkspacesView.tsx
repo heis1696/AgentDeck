@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { ExternalLink, Globe, FolderKanban, FolderOpen, Plus, X } from 'lucide-react'
 import { bridge } from '../api'
 import { extendRecentWorkspaces, sharedPathKey } from '../../../shared/path-key'
@@ -12,7 +12,10 @@ function folderName(dir: string): string {
 
 /**
  * 左侧主导航「工作区」中心页：
- * 将原左上角工作区选择与全局/项目开发规则（Rules）、避坑记忆（Memory）、Git 状态收拢于统一两栏视图。
+ * 顶部拆「项目工作区 / 全局规则」两个分区页签——项目页签收拢原工作区选择与
+ * 项目开发规则（Rules）、避坑记忆（Memory）、Git 状态统一两栏视图；全局页签
+ * 直达全局默认规则（无当前目录也可进入，带生效条数徽标）。两块面板常挂载，
+ * 页签往返保留项目侧 rules/memory 上下文与草稿编辑器（脏编辑保护）。
  */
 export function WorkspacesView({
   dir,
@@ -37,6 +40,20 @@ export function WorkspacesView({
   const [globalCount, setGlobalCount] = useState<number | null>(null)
   const updateGlobalCount = useCallback((count: number) => setGlobalCount(count), [])
   const [globalSyncKey, setGlobalSyncKey] = useState(0)
+  // 顶部两分区页签（项目工作区 / 全局规则）：两块面板常挂载仅切换可见性，
+  // 项目侧 rules/memory 上下文与两侧草稿（脏编辑）在页签往返间均不丢失
+  const [section, setSection] = useState<'project' | 'global'>('project')
+  const onSectionTabKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const next = event.key === 'ArrowRight' || event.key === 'ArrowDown'
+      ? 'global'
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+        ? 'project'
+        : event.key === 'Home' ? 'project' : event.key === 'End' ? 'global' : null
+    if (!next) return
+    event.preventDefault()
+    setSection(next)
+    document.getElementById(next === 'global' ? 'ws-section-tab-global' : 'ws-section-tab-project')?.focus()
+  }, [])
   const items = useMemo(
     () => extendRecentWorkspaces(recent, activeDir ? [activeDir] : [], 16),
     [recent, activeDir]
@@ -56,6 +73,42 @@ export function WorkspacesView({
         }
       />
       <div className="page-content ws-page-stack">
+        <div className="ws-section-tabs" role="tablist" aria-label="工作区视图切换" onKeyDown={onSectionTabKeyDown}>
+          <button
+            type="button"
+            role="tab"
+            id="ws-section-tab-project"
+            aria-selected={section === 'project'}
+            aria-controls="ws-section-panel-project"
+            tabIndex={section === 'project' ? 0 : -1}
+            className={section === 'project' ? 'ws-section-tab is-active' : 'ws-section-tab'}
+            onClick={() => setSection('project')}
+          >
+            <FolderKanban size={14} aria-hidden="true" />
+            <span>项目工作区</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="ws-section-tab-global"
+            aria-selected={section === 'global'}
+            aria-controls="ws-section-panel-global"
+            tabIndex={section === 'global' ? 0 : -1}
+            className={section === 'global' ? 'ws-section-tab is-active' : 'ws-section-tab'}
+            onClick={() => setSection('global')}
+          >
+            <Globe size={14} aria-hidden="true" />
+            <span>全局规则</span>
+            {globalCount !== null && <span className="ws-section-tab-count">{globalCount}</span>}
+          </button>
+        </div>
+        <div
+          id="ws-section-panel-project"
+          role="tabpanel"
+          aria-labelledby="ws-section-tab-project"
+          className="ws-section-panel"
+          hidden={section !== 'project'}
+        >
         <div className="ws-hub">
           <aside className="ws-hub-rail" aria-label="工作区目录列表">
             <div className="ws-hub-rail-head">
@@ -147,7 +200,7 @@ export function WorkspacesView({
                   mode="page"
                   scopeMode="workspace"
                   refreshKey={globalSyncKey}
-                  onManageGlobal={() => document.getElementById('ws-global-rules-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  onManageGlobal={() => setSection('global')}
                 />
               </>
             ) : (
@@ -164,14 +217,21 @@ export function WorkspacesView({
             )}
           </div>
         </div>
-        <section id="ws-global-rules-section" className="ws-global-section" aria-label="全局默认规则">
+        </div>
+        <section
+          id="ws-section-panel-global"
+          role="tabpanel"
+          aria-labelledby="ws-section-tab-global"
+          className="ws-global-section"
+          hidden={section !== 'global'}
+        >
           <div className="ws-global-section-head">
             <div className="ws-global-section-title">
               <Globe size={16} aria-hidden="true" />
               <strong>全局默认规则</strong>
               {globalCount !== null && <span className="ws-hub-default-tag">{globalCount} 条生效</span>}
             </div>
-            <p>对所有工作区默认生效，无需进入单个项目配置；若某项目不需要某条规则，可在上方对应项目中单独屏蔽。</p>
+            <p>对所有工作区默认生效，无需进入单个项目配置；若某项目不需要某条规则，可在「项目工作区」页签对应项目中单独屏蔽。</p>
           </div>
           <WorkspaceContextPanel
             dir=""

@@ -15,12 +15,13 @@ import {
 } from '../../../shared/inner-council'
 import { DEFAULT_MAX_BORROWS_PER_TASK, MAX_BORROWS_PER_TASK_LIMIT } from '../../../shared/borrow'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
-import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
+import { Palette, Play, Bell, Timer, Network, ShieldCheck, FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Search, X, Download, Terminal, SlidersHorizontal, Database } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import { RuntimeView } from './RuntimeView'
 import { UpdatePanel } from './UpdatePanel'
+import { REVIEW_INTERVAL_OPTIONS, readReviewInterval, writeReviewInterval, type ReviewInterval } from './task/IssueReviewReminder'
 import { ui, isComposingKey } from '../ui/interaction-center'
 
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
@@ -117,34 +118,100 @@ const SECTIONS: Array<{ group: string; items: Array<{ id: Section; label: string
   { group: '数据', items: [{ id: 'storage', label: '存储', desc: '数据落盘位置说明' }] }
 ]
 
+const SECTION_ICONS = { general: Settings, updates: Download, runtime: Terminal, advanced: SlidersHorizontal, storage: Database }
+const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; target?: string }> = [
+  { section: 'general', label: '主题与外观', keywords: '深色 浅色 系统 theme', target: '主题' },
+  { section: 'general', label: '界面字号', keywords: '字体 大小 font', target: '界面字号' },
+  { section: 'general', label: '聊天渲染配色', keywords: '颜色 色彩 palette', target: '聊天渲染配色' },
+  { section: 'general', label: '并发任务数', keywords: '执行 concurrency', target: '并发任务数' },
+  { section: 'general', label: '委派队员并发数', keywords: '执行 子任务 worker', target: '委派队员并发数' },
+  { section: 'general', label: '权限模式', keywords: '执行 权限 mode', target: '权限模式' },
+  { section: 'general', label: '任务完成通知', keywords: '失败 系统提醒', target: '任务完成/失败时弹系统通知' },
+  { section: 'general', label: 'Issue 审核提醒间隔', keywords: '通知 审核 review', target: 'Issue 审核提醒间隔' },
+  { section: 'updates', label: '更新与版本', keywords: '升级 热更新 通道 feed update' },
+  { section: 'runtime', label: '执行后端路径', keywords: '运行时 zcode node dsh cli 检测', target: '执行后端 · ZCode / DeepSeek Harness 路径' },
+  { section: 'runtime', label: '运行环境与 CLI', keywords: '后端 健康 状态 版本 更新 runtime' },
+  { section: 'advanced', label: '看门狗与超时', keywords: '空转 权限 分诊 timeout', target: '看门狗与超时' },
+  { section: 'advanced', label: '失败重试', keywords: '次数 退避 429 retry', target: '失败重试' },
+  { section: 'advanced', label: '委派预算', keywords: '轮数 层级 分身 会议 借调 咨询', target: '委派预算' },
+  { section: 'advanced', label: '护栏与回收', keywords: 'doom loop 接力 worktree 清理', target: '护栏与回收' },
+  ...[
+    '回合空转看门狗（分钟）', '权限请求自动拒绝（秒）', '分诊师评估超时上限（秒）',
+    '自动重试次数上限', '限流（429）退避时长（秒）', '单领队委派轮数上限',
+    '全链委派轮数预算', '委派层级上限（层）', '单领队全局专职分身上限',
+    '单领队工作区专属分身上限', '单任务脑内会议次数上限', '单场脑内会议分身人数上限',
+    '单任务编外借调次数上限', '咨询确认条倒计时（秒）', '单任务咨询次数上限',
+    'doom-loop 审批阈值（次）', '阶段接力链上限（次）', '委派 worktree 回收年龄（天）'
+  ].map((label) => ({ section: 'advanced' as const, label, keywords: '调优 执行', target: label })),
+  ...['zcode.cjs 路径（留空 = 自动探测）', 'Node 路径（留空 = 使用内置运行时）', 'DeepSeek Harness bin.js 路径（留空 = 自动扫描）']
+    .map((label) => ({ section: 'runtime' as const, label, keywords: '运行时 后端 路径', target: label })),
+  { section: 'storage', label: '共享目录', keywords: '路径 技能 skills 文件夹', target: '共享目录' },
+  { section: 'storage', label: '存储', keywords: '数据 任务 userData', target: '存储' }
+]
+
 export function SettingsView({ section, onSection }: { section: string; onSection: (s: string) => void }) {
   const active = (SECTIONS.flatMap((g) => g.items).find((item) => item.id === section)?.id ?? 'general') as Section
   const current = SECTIONS.flatMap((g) => g.items).find((item) => item.id === active)!
+  const [visited, setVisited] = useState<Section[]>([active])
+  const [query, setQuery] = useState('')
+  const [selected, setSelected] = useState(0)
+  const [pending, setPending] = useState<typeof SEARCH_ITEMS[number] | null>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const listId = useId()
+  const results = query.trim() ? SEARCH_ITEMS.filter((item) => (item.label + ' ' + item.keywords).toLowerCase().includes(query.trim().toLowerCase())) : []
+  useEffect(() => { setVisited((old) => old.includes(active) ? old : [...old, active]) }, [active])
+  useEffect(() => {
+    if (!pending || pending.section !== active) return
+    let attempts = 0
+    let timer = 0
+    const locate = () => {
+      const root = bodyRef.current?.querySelector<HTMLElement>(`[data-settings-section="${active}"]`)
+      const node = pending.target && root ? [...root.querySelectorAll<HTMLElement>('.field-label, label > span:first-child, h3')].find((el) => el.textContent?.trim() === pending.target) : root
+      if (node) {
+        node.scrollIntoView?.({ block: 'center' })
+        const focus = node.closest('.field')?.querySelector<HTMLElement>('input, button, select')
+        focus?.focus()
+        setPending(null)
+      } else if (++attempts < 30) timer = window.setTimeout(locate, 100)
+      else setPending(null)
+    }
+    timer = window.setTimeout(locate, 0)
+    return () => window.clearTimeout(timer)
+  }, [active, pending, visited])
+  const choose = (item: typeof SEARCH_ITEMS[number]) => { setPending(item); setQuery(''); setSelected(0); onSection(item.section) }
   return (
     <div className="settings-page">
       {/* 页题在两栏之上：全页只有一个主标题，导航与内容都从属于它 */}
       <PageHeader title="设置" icon={<Settings size={16} />} />
       <div className="settings-layout">
         <aside className="settings-nav" aria-label="设置分区">
+          <div className="settings-search">
+            <Search size={16} aria-hidden="true" />
+            <input ref={inputRef} value={query} placeholder="搜索设置" aria-label="搜索设置" role="combobox" aria-expanded={!!query.trim()} aria-controls={listId} aria-activedescendant={results[selected] ? `${listId}-${selected}` : undefined} onChange={(e) => { setQuery(e.target.value); setSelected(0) }} onKeyDown={(e) => { if (isComposingKey(e.nativeEvent)) return; if (e.key === 'ArrowDown' && results.length) { e.preventDefault(); setSelected((selected + 1) % results.length) } else if (e.key === 'ArrowUp' && results.length) { e.preventDefault(); setSelected((selected + results.length - 1) % results.length) } else if (e.key === 'Enter' && results[selected]) { e.preventDefault(); choose(results[selected]) } else if (e.key === 'Escape') { setQuery(''); setSelected(0) } }} />
+            {query && <button type="button" aria-label="清空搜索" onClick={() => { setQuery(''); setSelected(0); inputRef.current?.focus() }}><X size={15} /></button>}
+          </div>
+          {query.trim() && <div className="settings-search-results" id={listId} role="listbox" aria-label="搜索结果">{results.length ? results.map((item, index) => <button type="button" role="option" aria-selected={index === selected} id={`${listId}-${index}`} key={item.section + item.label} onMouseEnter={() => setSelected(index)} onClick={() => choose(item)}><span>{item.label}</span><small>{SECTIONS.flatMap((g) => g.items).find((s) => s.id === item.section)?.label}</small></button>) : <div className="settings-search-empty" role="status">没有匹配的设置</div>}</div>}
           {SECTIONS.map((group) => (
             <div className="settings-nav-group" key={group.group}>
               <div className="settings-nav-group-label">{group.group}</div>
-              {group.items.map((item) => (
-                <button key={item.id} className={`settings-nav-item ${item.id === active ? 'active' : ''}`} onClick={() => onSection(item.id)}>
+              {group.items.map((item) => { const Icon = SECTION_ICONS[item.id]; return (
+                <button type="button" key={item.id} className={`settings-nav-item ${item.id === active ? 'active' : ''}`} aria-current={item.id === active ? 'page' : undefined} onClick={() => onSection(item.id)}>
+                  <Icon size={17} aria-hidden="true" />
                   <span>{item.label}</span>
                   <small>{item.desc}</small>
                 </button>
-              ))}
+              ) })}
             </div>
           ))}
         </aside>
-        <div className="settings-body">
+        <div className="settings-body" ref={bodyRef}>
           <div className="section-heading"><h2>{current.label}</h2><span>{current.desc}</span></div>
-          {active === 'general' && <GeneralSection />}
-          {active === 'updates' && <UpdatePanel />}
-          {active === 'runtime' && <RuntimeSection />}
-          {active === 'advanced' && <AdvancedSection />}
-          {active === 'storage' && <StorageSection />}
+          {(visited.includes('general') || active === 'general') && <div data-settings-section="general" hidden={active !== 'general'}><GeneralSection /></div>}
+          {(visited.includes('updates') || active === 'updates') && <div data-settings-section="updates" hidden={active !== 'updates'}><UpdatePanel /></div>}
+          {(visited.includes('runtime') || active === 'runtime') && <div data-settings-section="runtime" hidden={active !== 'runtime'}><RuntimeSection /></div>}
+          {(visited.includes('advanced') || active === 'advanced') && <div data-settings-section="advanced" hidden={active !== 'advanced'}><AdvancedSection /></div>}
+          {(visited.includes('storage') || active === 'storage') && <div data-settings-section="storage" hidden={active !== 'storage'}><StorageSection /></div>}
         </div>
       </div>
     </div>
@@ -166,6 +233,7 @@ function SettingsState({ loading, error, onRetry }: { loading: boolean; error: s
 function GeneralSection() {
   const { settings, update, refresh, error } = useSettings()
   const paletteLabelId = useId()
+  const [reviewInterval, setReviewInterval] = useState<ReviewInterval>(readReviewInterval)
   /**
    * 设置写盘统一兜错：失败必须看得见（toast + 调优项的 aria 反馈），
    * 绝不静默吞掉 rejection。各控件仍保持「本地草稿 + 即时提交」的既有模式。
@@ -178,7 +246,8 @@ function GeneralSection() {
   return (
     <div className="settings-stack">
       <section className="settings-card">
-        <h3>外观</h3>
+        <h3><Palette size={16} aria-hidden="true" />外观</h3>
+        <p className="hint">调整界面主题、字号和聊天配色。</p>
         <MenuField
           label="主题"
           value={settings.theme ?? 'light'}
@@ -227,7 +296,8 @@ function GeneralSection() {
       </section>
 
       <section className="settings-card">
-        <h3>执行</h3>
+        <h3><Play size={16} aria-hidden="true" />执行</h3>
+        <p className="hint">管理任务并发、权限和完成通知。</p>
         <RangeField
           label="并发任务数"
           min={CONCURRENCY_MIN}
@@ -260,6 +330,23 @@ function GeneralSection() {
           <input type="checkbox" checked={settings.notifyOnDone} onChange={(e) => save({ notifyOnDone: e.target.checked })} />
           <span>任务完成/失败时弹系统通知</span>
         </label>
+      </section>
+
+      <section className="settings-card">
+        <h3><Bell size={16} aria-hidden="true" />通知</h3>
+        <p className="hint">设置任务完成后的审核提醒。</p>
+        <MenuField
+          label="Issue 审核提醒间隔"
+          value={reviewInterval}
+          items={REVIEW_INTERVAL_OPTIONS.map((item) => ({ value: item.value, label: item.label }))}
+          onChange={(value) => {
+            const next = value as ReviewInterval
+            writeReviewInterval(next)
+            setReviewInterval(next)
+            ui.toast.success(next === 'off' ? '已关闭 Issue 审核提醒' : '已保存 Issue 审核提醒间隔')
+          }}
+          hint={<span className="hint">普通任务完成后若 Issue 处于待审查，超过该间隔再回看任务详情时会提醒确认结果（不自动审核）；仅保存在本机。</span>}
+        />
       </section>
     </div>
   )
@@ -376,7 +463,8 @@ function AdvancedSection() {
   return (
     <div className="settings-stack">
       <section className="settings-card">
-        <h3>看门狗与超时</h3>
+        <h3><Timer size={16} aria-hidden="true" />看门狗与超时</h3>
+        <p className="hint">控制任务等待与超时处理。</p>
         <TuningNumber
           label="回合空转看门狗（分钟）" min={1} max={1440}
           value={Math.round(num(settings.turnIdleTimeoutMs, 600_000) / 60_000)}
@@ -398,7 +486,8 @@ function AdvancedSection() {
       </section>
 
       <section className="settings-card">
-        <h3>失败重试</h3>
+        <h3><RefreshCw size={16} aria-hidden="true" />失败重试</h3>
+        <p className="hint">调整失败重试次数和限流退避时间。</p>
         <TuningNumber
           label="自动重试次数上限" min={0} max={10}
           value={num(settings.maxRetryAttempts, 2)}
@@ -414,7 +503,8 @@ function AdvancedSection() {
       </section>
 
       <section className="settings-card">
-        <h3>委派预算</h3>
+        <h3><Network size={16} aria-hidden="true" />委派预算</h3>
+        <p className="hint">限制委派、会议和咨询使用的资源。</p>
         <TuningNumber
           label="单领队委派轮数上限" min={1} max={50}
           value={num(settings.delegateMaxRounds, 6)}
@@ -527,7 +617,8 @@ function AdvancedSection() {
       </section>
 
       <section className="settings-card">
-        <h3>护栏与回收</h3>
+        <h3><ShieldCheck size={16} aria-hidden="true" />护栏与回收</h3>
+        <p className="hint">配置执行护栏与工作区回收。</p>
         <TuningNumber
           label="doom-loop 审批阈值（次）" min={2} max={100}
           value={num(settings.doomLoopThreshold, 3)}
@@ -691,7 +782,7 @@ function RuntimeSection() {
   return (
     <div className="settings-stack">
       <section className="settings-card">
-        <h3>执行后端 · ZCode / DeepSeek Harness 路径</h3>
+        <h3><Terminal size={16} aria-hidden="true" />执行后端 · ZCode / DeepSeek Harness 路径</h3>
         <p className="hint">
           执行后端 = 实际执行任务的 CLI 程序（zcode、claude、codex、opencode、dsh、agy、pi、workbuddy）。zcode 与 dsh
           不是标准 PATH 安装，需要在此指定路径；claude / codex / opencode / agy / pi / workbuddy 装在 PATH 或默认目录即可自动发现，无需配置，未安装也不影响其它后端使用。
@@ -782,7 +873,7 @@ function StorageSection() {
   return (
     <div className="settings-stack">
       <section className="settings-card">
-        <h3>共享目录</h3>
+        <h3><FolderCog size={16} aria-hidden="true" />共享目录</h3>
         <p className="hint">
           存放可手动编辑、可备份、可入库的用户资产（技能库 skills/ 等），与 Claude Code、Codex、ZCode 等工具的 SKILL.md 格式互通。
           应用状态（任务、设置、队伍）仍保存在 userData，两者互不混写。
@@ -795,7 +886,7 @@ function StorageSection() {
         </div>
       </section>
       <section className="settings-card">
-        <h3>存储</h3>
+        <h3><Database size={16} aria-hidden="true" />存储</h3>
         <p className="hint">
           任务数据保存在系统 userData 目录（tasks.json + 每任务 events.jsonl）。
           <br />

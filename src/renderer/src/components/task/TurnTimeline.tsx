@@ -13,6 +13,7 @@ import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { MonitorEventData, MonitorEventKind, ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
 import type { DetachedMonitorGroup, MonitorTimelineEntry, MonitorTimelineGroup, Turn, TurnItem, WorkLogEntry } from '../../hooks/turnModel'
 import { classifyTool, findLastReportItemIndex, mergeTurnUsage, mergeWorkLogEntries, navSummary } from '../../hooks/turnModel'
+import { isRetryNotice } from '../../hooks/retryState'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
 import { MinimapRail } from '../../ui/MinimapRail'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
@@ -476,9 +477,15 @@ const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: 
   )
 })
 
-function LogLineComponent({ event }: { event: TaskEvent }) {
+function LogLineComponent({ event, retryActive }: { event: TaskEvent; retryActive: boolean }) {
   // 本地时区 HH:mm:ss + 完整日期 tooltip：旧实现用 toISOString().slice(11,19) 是 UTC，时区差 8 小时
   const time = fmtClockTime(event.ts)
+  if (!retryActive && isRetryNotice(event)) {
+    return <details className="log-line status">
+      <summary><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span> 重试记录</summary>
+      <span className="log-text">{event.text}</span>
+    </details>
+  }
   if (event.kind === 'status') return <div className="log-line status"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'tool') {
     const toolKind = classifyTool(event.text || '')
@@ -518,7 +525,7 @@ const LogLine = memo(LogLineComponent)
  *  完成后自动收起（details 本身）；「显示全部」是用户的否决权，点开后不再折叠。 */
 const WORKLOG_HEAD = 12
 const WORKLOG_TAIL = 40
-const WorkLog = memo(function WorkLog({ work, monitors, autoOpen }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean }) {
+const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean; activeRetry?: TaskEvent }) {
   const [showAll, setShowAll] = useState(false)
   const [open, setOpen] = useState(autoOpen)
   const manuallyToggled = useRef(false)
@@ -535,7 +542,7 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen }: { work: Task
   const hasChips = parts.length > 0 || Boolean(monitors?.length) || Boolean(durationLabel)
   const renderEntry = (entry: WorkLogEntry, globalIdx: number) =>
     entry.kind === 'event'
-      ? <LogLine key={`e:${entry.event.seq}:${globalIdx}`} event={entry.event} />
+      ? <LogLine key={`e:${entry.event.seq}:${globalIdx}`} event={entry.event} retryActive={entry.event === activeRetry} />
       : <MonitorGroupRow key={`m:${entry.group.monitorId}:${entry.group.firstSeq}`} group={entry.group} compact />
   return <details className="worklog" open={open}>
     <summary onClick={(event) => { event.preventDefault(); manuallyToggled.current = true; setOpen((value) => !value) }}>
@@ -710,8 +717,8 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   turnsSlice,
   startIndex,
   endIndex,
-  resolvedByRound,
-  reportIdx,
+  processItemsByRound,
+  reportText,
   snapshotOnly,
   contextLabel,
   parseProtocolTags,
@@ -729,8 +736,8 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   turnsSlice: readonly Turn[]
   startIndex: number
   endIndex: number
-  resolvedByRound: readonly (readonly TurnItem[])[]
-  reportIdx: number
+  processItemsByRound: readonly (readonly TurnItem[])[]
+  reportText: string
   snapshotOnly: boolean
   contextLabel?: string
   parseProtocolTags: boolean
@@ -753,18 +760,6 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
 
   const isMultiRound = endIndex > startIndex
   const firstTurn = turnsSlice[0]
-  const lastItems = resolvedByRound[resolvedByRound.length - 1]
-  const reportItem = lastItems[reportIdx] as Extract<TurnItem, { type: 'text' | 'final' }>
-
-  const processItemsByRound = useMemo(
-    () => resolvedByRound.map((items, roundOffset) => (
-      roundOffset === resolvedByRound.length - 1
-        ? items.filter((_, itemIdx) => itemIdx !== reportIdx)
-        : items
-    )),
-    [resolvedByRound, reportIdx]
-  )
-
   const summaryStats = useMemo(() => {
     const allWorkEvents: TaskEvent[] = []
     const allMonitors: MonitorTimelineGroup[] = []
@@ -775,7 +770,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
       for (const item of items) {
         if (item.type === 'work') {
           if (isNonEmptyWorkItem(item)) workSegmentCount++
-          allWorkEvents.push(...item.work)
+          for (const event of item.work) allWorkEvents.push(event)
           if (item.monitors?.length) allMonitors.push(...item.monitors)
         } else if (item.type === 'action') {
           actionCount++
@@ -816,6 +811,52 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   const hasChips = summaryStats.allMonitors.length > 0
     || summaryStats.actionCount > 0
     || Boolean(summaryStats.durationLabel)
+
+  // 单段工作沿用 WorkLog 的折叠和协议卡片。多段或中间回复才需要外层。
+  const needsFold = summaryStats.workSegmentCount > 1 || summaryStats.replyCount > 0
+  const renderProcess = () => isMultiRound ? (
+    turnsSlice.map((roundTurn, roundOffset) => {
+      const roundIdx = startIndex + roundOffset
+      const roundAt = turnTime(roundTurn)
+      const roundItems = processItemsByRound[roundOffset] ?? []
+      if (!needsFold && roundOffset === 0 && !roundTurn.sysNotes.length) {
+        return <ProcessRoundItems key={roundIdx} items={roundItems} parseProtocolTags={parseProtocolTags} />
+      }
+      const roundHit = searchMatchSet.has(roundIdx)
+      const roundCurrent = currentSearchMatch === roundIdx
+      return (
+        <div
+          key={roundIdx}
+          className={`turn-process-round${roundHit ? ' is-search-hit' : ''}${roundCurrent ? ' is-search-current' : ''}`}
+          id={roundIdx > startIndex ? `turn-${roundIdx}` : undefined}
+          data-turn-idx={roundIdx > startIndex ? roundIdx : undefined}
+        >
+          <div className="turn-process-round-head">
+            <span className="turn-process-round-label">{`回合 ${String(roundIdx + 1).padStart(2, '0')}`}</span>
+            {roundAt > 0 && <time title={fmtFullTime(roundAt) || fmtTime(roundAt)}>{fmtClockTime(roundAt)}</time>}
+            {roundTurn.sysNotes.length > 0 && (
+              <span className="turn-process-round-note" title={roundTurn.sysNotes.join(' · ')}>
+                · <Zap size={10} aria-hidden="true" /> {roundTurn.sysNotes.join(' · ')}
+              </span>
+            )}
+            {!snapshotOnly && roundIdx > startIndex && (
+              <button
+                type="button"
+                className="turn-process-round-rewind"
+                title="回退到这里（删除本回合及其之后的记录）"
+                onClick={() => onRewind(roundIdx)}
+              >
+                <Undo2 size={11} aria-hidden="true" /> 回退
+              </button>
+            )}
+          </div>
+          <ProcessRoundItems items={roundItems} parseProtocolTags={parseProtocolTags} />
+        </div>
+      )
+    })
+  ) : (
+    <ProcessRoundItems items={processItemsByRound[0] ?? []} parseProtocolTags={parseProtocolTags} />
+  )
 
   return (
     <section
@@ -858,68 +899,27 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
         {startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}
         <Check size={13} aria-label="已完成" />
       </div>
-      <details className="turn-process-fold" open={open}>
-        <summary onClick={(event) => { event.preventDefault(); setOpen((value) => !value) }}>
-          <ChevronRight size={13} className="turn-process-caret" aria-hidden="true" />
-          <span className="turn-process-title">执行过程</span>
-          {metaParts.length > 0 && <span className="turn-process-meta">· {metaParts.join(' · ')}</span>}
-          {hasChips && (
-            <span className="tool-chips">
-              <MonitorChips monitors={summaryStats.allMonitors} />
-              {summaryStats.actionCount > 0 && <span className="tool-chip is-meta">{summaryStats.actionCount} 项协作</span>}
-              {summaryStats.durationLabel && <span className="tool-chip is-time">{summaryStats.durationLabel}</span>}
-            </span>
-          )}
-          <span className="turn-process-toggle-hint">{open ? '收起' : '展开'}</span>
-        </summary>
-        {open && (
-          <div className="turn-process-fold-body">
-            {isMultiRound ? (
-              turnsSlice.map((roundTurn, roundOffset) => {
-                const roundIdx = startIndex + roundOffset
-                const roundAt = turnTime(roundTurn)
-                const roundItems = processItemsByRound[roundOffset] ?? []
-                const roundHit = searchMatchSet.has(roundIdx)
-                const roundCurrent = currentSearchMatch === roundIdx
-                return (
-                  <div
-                    key={roundIdx}
-                    className={`turn-process-round${roundHit ? ' is-search-hit' : ''}${roundCurrent ? ' is-search-current' : ''}`}
-                    id={roundIdx > startIndex ? `turn-${roundIdx}` : undefined}
-                    data-turn-idx={roundIdx > startIndex ? roundIdx : undefined}
-                  >
-                    <div className="turn-process-round-head">
-                      <span className="turn-process-round-label">{`回合 ${String(roundIdx + 1).padStart(2, '0')}`}</span>
-                      {roundAt > 0 && <time title={fmtFullTime(roundAt) || fmtTime(roundAt)}>{fmtClockTime(roundAt)}</time>}
-                      {roundTurn.sysNotes.length > 0 && (
-                        <span className="turn-process-round-note" title={roundTurn.sysNotes.join(' · ')}>
-                          · <Zap size={10} aria-hidden="true" /> {roundTurn.sysNotes.join(' · ')}
-                        </span>
-                      )}
-                      {!snapshotOnly && roundIdx > startIndex && (
-                        <button
-                          type="button"
-                          className="turn-process-round-rewind"
-                          title="回退到这里（删除本回合及其之后的记录）"
-                          onClick={() => onRewind(roundIdx)}
-                        >
-                          <Undo2 size={11} aria-hidden="true" /> 回退
-                        </button>
-                      )}
-                    </div>
-                    <ProcessRoundItems items={roundItems} parseProtocolTags={parseProtocolTags} />
-                  </div>
-                )
-              })
-            ) : (
-              <ProcessRoundItems items={processItemsByRound[0] ?? []} parseProtocolTags={parseProtocolTags} />
+      {needsFold ? (
+        <details className="turn-process-fold" open={open}>
+          <summary onClick={(event) => { event.preventDefault(); setOpen((value) => !value) }}>
+            <ChevronRight size={13} className="turn-process-caret" aria-hidden="true" />
+            <span className="turn-process-title">执行过程</span>
+            {metaParts.length > 0 && <span className="turn-process-meta">· {metaParts.join(' · ')}</span>}
+            {hasChips && (
+              <span className="tool-chips">
+                <MonitorChips monitors={summaryStats.allMonitors} />
+                {summaryStats.actionCount > 0 && <span className="tool-chip is-meta">{summaryStats.actionCount} 项协作</span>}
+                {summaryStats.durationLabel && <span className="tool-chip is-time">{summaryStats.durationLabel}</span>}
+              </span>
             )}
-          </div>
-        )}
-      </details>
+            <span className="turn-process-toggle-hint">{open ? '收起' : '展开'}</span>
+          </summary>
+          {open && <div className="turn-process-fold-body">{renderProcess()}</div>}
+        </details>
+      ) : renderProcess()}
       <div className="bubble agent is-final">
-        <BubbleTools text={reportItem.text} label="回复" />
-        <Markdown text={reportItem.text} parseProtocolTags={parseProtocolTags} />
+        <BubbleTools text={reportText} label="回复" />
+        <Markdown text={reportText} parseProtocolTags={parseProtocolTags} />
         {mergedUsage && <UsageBadge usage={mergedUsage} />}
       </div>
       {dispatchFactSummary && (
@@ -937,6 +937,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
 const TurnRow = memo(function TurnRow({
   agentLabel,
   turn,
+  activeRetry,
   index,
   streaming,
   pending,
@@ -953,6 +954,7 @@ const TurnRow = memo(function TurnRow({
 }: {
   agentLabel: string
   turn: Turn
+  activeRetry?: TaskEvent
   index: number
   streaming: boolean
   pending: boolean
@@ -991,9 +993,12 @@ const TurnRow = memo(function TurnRow({
       </div>
       {turn.userText != null && <div className="bubble user"><pre><ChatText text={turn.userText} /></pre><BubbleTools text={turn.userText} label="提问" /></div>}
       {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
+      {!streaming && activeRetry?.kind === 'status' && (
+        <div className="sys-strip"><div className="sys-note"><Zap size={11} aria-hidden="true" /> {activeRetry.text}</div></div>
+      )}
       {(items.length > 0 || streaming || pending) && <div className="chat-stream-identity"><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
       {items.map((item, itemIndex) => {
-        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} autoOpen={streaming && itemIndex === lastWorkIndex} />
+        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} activeRetry={activeRetry} autoOpen={streaming && itemIndex === lastWorkIndex} />
         if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
         if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} parseProtocolTags={parseProtocolTags} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
         return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} parseProtocolTags={parseProtocolTags} /> : <pre className="streaming">{renderStreamingMarkers(item.text, parseProtocolTags)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
@@ -1073,6 +1078,11 @@ interface ResponseGroupBounds {
   endIndex: number
 }
 
+function startsResponse(turns: readonly Turn[], index: number, detached: ReadonlyMap<number, readonly MonitorTimelineGroup[]>) {
+  return index === 0 || turns[index].userText != null || detached.has(index - 1)
+    || turns[index].requestSpanId !== turns[index - 1].requestSpanId
+}
+
 function buildResponseGroups(
   turns: readonly Turn[],
   firstVisible: number,
@@ -1081,13 +1091,7 @@ function buildResponseGroups(
   if (firstVisible >= turns.length) return []
   const groups: ResponseGroupBounds[] = []
   for (let index = firstVisible; index < turns.length; index++) {
-    const turn = turns[index]
-    const startsNew =
-      index === firstVisible
-      || turn.userText != null
-      || (postTurnDetached.get(index - 1)?.length ?? 0) > 0
-      || turn.requestSpanId !== turns[index - 1].requestSpanId
-    if (startsNew || groups.length === 0) {
+    if (index === firstVisible || startsResponse(turns, index, postTurnDetached)) {
       groups.push({ startIndex: index, endIndex: index })
     } else {
       groups[groups.length - 1].endIndex = index
@@ -1109,7 +1113,32 @@ function buildResponseGroups(
 export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, snapshotStatus, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; snapshotStatus?: Task['status']; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
-  const firstVisible = Math.max(0, turns.length - visibleCount)
+  const { preTurnDetached, postTurnDetached, trailingDetached } = useMemo(() => {
+    const pre: MonitorTimelineGroup[] = []
+    const byTurn = new Map<number, MonitorTimelineGroup[]>()
+    const trailing: MonitorTimelineGroup[] = []
+    if (detachedMonitors?.length) {
+      for (const item of detachedMonitors) {
+        if (item.afterTurnIndex < 0) {
+          pre.push(item.group)
+        } else if (item.afterTurnIndex >= turns.length) {
+          trailing.push(item.group)
+        } else {
+          const bucket = byTurn.get(item.afterTurnIndex)
+          if (bucket) bucket.push(item.group)
+          else byTurn.set(item.afterTurnIndex, [item.group])
+        }
+      }
+    }
+    return { preTurnDetached: pre, postTurnDetached: byTurn, trailingDetached: trailing }
+  }, [detachedMonitors, turns.length])
+
+  // 窗口不能截断请求，否则正文可能落在窗口前，扩窗还会改变折叠组件的 key。
+  const firstVisible = useMemo(() => {
+    let index = Math.max(0, turns.length - visibleCount)
+    while (index > 0 && !startsResponse(turns, index, postTurnDetached)) index--
+    return index
+  }, [turns, visibleCount, postTurnDetached])
   const hiddenBefore = firstVisible
   const sentinelRef = useRef<HTMLDivElement>(null)
   // 跳到未渲染回合：先扩窗，等 DOM 出现后再把全局索引交给宿主滚动
@@ -1146,7 +1175,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     }, { root, rootMargin: '320px 0px 0px 0px' })
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [hiddenBefore, logRef])
+  }, [hiddenBefore, logRef, turns.length])
   // 扩窗锚点恢复：按钮与观察器共用同一条路径——记录扩窗前内容高度，DOM 提交后把
   // 新增高度补回 scrollTop，阅读位置不动；哨兵随新增内容退到视口上方，观察器不会
   // 连环触发把历史一次全加载进来。锁保证一次扩窗未提交（锚点未恢复）前不再叠加触发。
@@ -1162,7 +1191,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     if (expandLockRef.current) return
     expandLockRef.current = true
     expandAnchorRef.current = (innerLogRef.current ?? logRef.current)?.scrollHeight ?? 0
-    setVisibleCount((count) => count + WINDOW_STEP)
+    setVisibleCount(turns.length - firstVisible + WINDOW_STEP)
   }
 
   // 页内搜索（吸收 ZCode find 模式，回合级 MVP）：数据层匹配（不受窗口化影响），命中跳转走 navigateTo
@@ -1255,78 +1284,48 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     : task.delegationTransport === 'prompt'
       ? true
       : !hasStructuredActions
+  // 只读面板已经按执行过滤，不能用任务当前的 Run 覆盖历史选择。
+  const activeRetry = effectiveStatus === 'done' || effectiveStatus === 'cancelled' ? undefined
+    : turns[turns.length - 1]?.pendingRetries?.filter((event) =>
+      snapshotOnly || !task.runId || !event.execution || event.execution.runId === task.runId
+    ).at(-1)
   const contextOptions = useMemo<TimelineOptions>(
     () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }),
     [task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit]
   )
-  const { preTurnDetached, postTurnDetached, trailingDetached } = useMemo(() => {
-    const pre: MonitorTimelineGroup[] = []
-    const byTurn = new Map<number, MonitorTimelineGroup[]>()
-    const trailing: MonitorTimelineGroup[] = []
-    if (detachedMonitors?.length) {
-      for (const item of detachedMonitors) {
-        if (item.afterTurnIndex < 0) {
-          pre.push(item.group)
-        } else if (item.afterTurnIndex >= turns.length) {
-          trailing.push(item.group)
-        } else {
-          const bucket = byTurn.get(item.afterTurnIndex)
-          if (bucket) bucket.push(item.group)
-          else byTurn.set(item.afterTurnIndex, [item.group])
-        }
-      }
-    }
-    return { preTurnDetached: pre, postTurnDetached: byTurn, trailingDetached: trailing }
-  }, [detachedMonitors, turns.length])
-
   const hasLiveBackgroundWait = !snapshotOnly && Boolean(task.backgroundWait?.tasks?.length && task.backgroundWait.phase !== 'orphaned')
   const hasPendingQuestion = !snapshotOnly && task.pendingQuestion?.status === 'pending'
-  const isTerminalFailure = effectiveStatus === 'failed' || effectiveStatus === 'cancelled'
-  const snapshotInFlight = snapshotOnly && (snapshotStatus === 'running' || snapshotStatus === 'queued')
-  const lastGroupCanSettle = !active && !snapshotInFlight && (snapshotOnly || task.status !== 'queued') && !hasLiveBackgroundWait && !hasPendingQuestion && !isTerminalFailure
+  const lastGroupCanSettle = !taskInFlight && !hasLiveBackgroundWait && !hasPendingQuestion
+    && (effectiveStatus === 'done' || effectiveStatus == null)
 
   const renderedGroups = useMemo(() => {
+    const spanStates = new Map(task.dispatchLedger?.spans?.map((span) => [span.id, span.closeState]))
     const bounds = buildResponseGroups(turns, firstVisible, postTurnDetached)
     return bounds.map(({ startIndex, endIndex }) => {
       const turnsSlice = turns.slice(startIndex, endIndex + 1)
-      const lastTurn = turnsSlice[turnsSlice.length - 1]
-      const isLastGroup = endIndex === turns.length - 1
-      const settled = lastTurn.done === true && (!isLastGroup || lastGroupCanSettle)
-      const isMultiRound = endIndex > startIndex
-      if (!settled) {
-        return { startIndex, endIndex, turnsSlice, resolvedByRound: [] as readonly (readonly TurnItem[])[], reportIdx: -1, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
+      const group = { startIndex, endIndex, turnsSlice }
+      const isLast = endIndex === turns.length - 1
+      if (isLast && !lastGroupCanSettle) return group
+      const spanId = turnsSlice[0].requestSpanId
+      const closeState = spanId && spanStates.get(spanId)
+      if (!isLast && closeState && closeState !== 'settled') return group
+      // final 只结束一个逻辑轮次。工具收尾、空 final 和回灌都可能再开无正文尾轮。
+      // 无状态快照至少需要一轮已收口，避免仅凭流式文本猜测成功。
+      const confirmed = effectiveStatus === 'done' || closeState === 'settled' || turnsSlice.some((turn) => turn.done)
+      if (!confirmed) return group
+      const processItemsByRound = turnsSlice.map(resolveTurnRenderItems)
+      for (let round = processItemsByRound.length - 1; round >= 0; round--) {
+        const items = processItemsByRound[round]
+        const index = findLastReportItemIndex(items)
+        if (index < 0) continue
+        const report = items[index]
+        if (report.type !== 'text' && report.type !== 'final') continue
+        processItemsByRound[round] = items.filter((_, i) => i !== index)
+        return { ...group, processItemsByRound, reportText: report.text }
       }
-      const resolvedByRound = turnsSlice.map(resolveTurnRenderItems)
-      const lastItems = resolvedByRound[resolvedByRound.length - 1]
-      const reportIdx = findLastReportItemIndex(lastItems)
-      if (reportIdx < 0) {
-        return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
-      }
-      if (!isMultiRound) {
-        const restItems = lastItems.filter((_, i) => i !== reportIdx)
-        const nonEmptyWorks = restItems.filter((item): item is Extract<TurnItem, { type: 'work' }> => item.type === 'work' && isNonEmptyWorkItem(item))
-        const hasAction = restItems.some((item) => item.type === 'action')
-        const hasMiddleText = restItems.some((item) => (item.type === 'text' || item.type === 'final') && item.text.trim().length > 0)
-        // 无中间回复且最多只有一段工作过程时，不包无意义的外层折叠，避免吞掉单独的接力/协作卡片或单块 worklog
-        if (!hasMiddleText && nonEmptyWorks.length === 0) {
-          return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
-        }
-        if (!hasMiddleText && nonEmptyWorks.length === 1) {
-          if (hasAction || (lastItems.length === 2 && lastItems[0].type === 'work' && reportIdx === 1)) {
-            return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
-          }
-          const reportItem = lastItems[reportIdx] as Extract<TurnItem, { type: 'text' | 'final' }>
-          const turnOverride: Turn = {
-            ...lastTurn,
-            items: [nonEmptyWorks[0], { type: 'final', text: reportItem.text }]
-          }
-          return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride }
-        }
-        return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: true, isMultiRound, turnOverride: undefined as Turn | undefined }
-      }
-      return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: true, isMultiRound, turnOverride: undefined as Turn | undefined }
+      return group
     })
-  }, [turns, firstVisible, postTurnDetached, lastGroupCanSettle])
+  }, [turns, firstVisible, postTurnDetached, lastGroupCanSettle, effectiveStatus, task.dispatchLedger])
 
   useLayoutEffect(() => {
     if (navigationTaskRef.current !== task.id) return
@@ -1339,7 +1338,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
       onNavigateRef.current(index)
       return
     }
-    const targetGroup = renderedGroups.find((g) => g.folded && g.isMultiRound && index > g.startIndex && index <= g.endIndex)
+    const targetGroup = renderedGroups.find((g) => 'reportText' in g && index > g.startIndex && index <= g.endIndex)
     if (targetGroup && pendingExpandRef.current !== index) {
       pendingExpandRef.current = index
       bumpExpandSignal(targetGroup.startIndex)
@@ -1358,7 +1357,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     }
     const hostEl = innerLogRef.current ?? logRef.current
     if (!hostEl?.querySelector(`#turn-${index}`)) {
-      const targetGroup = renderedGroups.find((g) => g.folded && g.isMultiRound && index > g.startIndex && index <= g.endIndex)
+      const targetGroup = renderedGroups.find((g) => 'reportText' in g && index > g.startIndex && index <= g.endIndex)
       if (targetGroup) {
         pendingExpandRef.current = index
         pendingNavRef.current = index
@@ -1421,7 +1420,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
         {firstVisible === 0 && preTurnDetached.length > 0 && <DetachedMonitorStrip groups={preTurnDetached} />}
         {renderedGroups.map((group) => {
           const afterGroups = postTurnDetached.get(group.endIndex)
-          if (group.folded) {
+          if ('reportText' in group) {
             let groupSearchHit = false
             let groupSearchCurrent = false
             for (let idx = group.startIndex; idx <= group.endIndex; idx++) {
@@ -1435,8 +1434,8 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                   turnsSlice={group.turnsSlice}
                   startIndex={group.startIndex}
                   endIndex={group.endIndex}
-                  resolvedByRound={group.resolvedByRound}
-                  reportIdx={group.reportIdx}
+                  processItemsByRound={group.processItemsByRound}
+                  reportText={group.reportText}
                   snapshotOnly={snapshotOnly}
                   contextLabel={contextLabel}
                   parseProtocolTags={parseProtocolTags}
@@ -1466,7 +1465,8 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                   <TurnRow
                     key={`${task.id}:${index}`}
                     agentLabel={agentName || task.backend || '助手'}
-                    turn={group.turnOverride && offset === group.turnsSlice.length - 1 ? group.turnOverride : turn}
+                    turn={turn}
+                    activeRetry={index === turns.length - 1 ? activeRetry : undefined}
                     index={index}
                     streaming={streaming}
                     pending={pending}

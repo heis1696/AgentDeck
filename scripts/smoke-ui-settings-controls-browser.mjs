@@ -46,10 +46,12 @@ const server = createServer(async (request, response) => {
 })
 await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
 const port = server.address().port
-const playwrightRoot = await fs.access(path.join(root, 'out', 'visual-tools', 'node_modules', 'playwright-core', 'index.mjs')).then(() => path.join(root, 'out', 'visual-tools', 'node_modules', 'playwright-core', 'index.mjs')).catch(() => path.join(root, '..', '..', 'out', 'visual-tools', 'node_modules', 'playwright-core', 'index.mjs'))
+const playwrightCandidates = [root, path.dirname(root), path.dirname(path.dirname(root))].map((dir) => path.join(dir, 'out', 'visual-tools', 'node_modules', 'playwright-core', 'index.mjs'))
+const playwrightRoot = (await Promise.all(playwrightCandidates.map(async (file) => await fs.access(file).then(() => file, () => null)))).find(Boolean)
+if (!playwrightRoot) { await new Promise((resolve) => server.close(resolve)); throw new Error('playwright-core not found in the workspace or its parent workspaces') }
 const { chromium } = await import(pathToFileURL(playwrightRoot).href)
 const browser = await chromium.launch({ channel: 'msedge', headless: true })
-const screenshots = path.join(root, 'gui-test-screenshots', 'settings-controls')
+const screenshots = path.join(root, 'out', 'ui-settings-controls-browser-screenshots')
 await fs.mkdir(screenshots, { recursive: true })
 
 const checks = []
@@ -102,7 +104,7 @@ const group = async (label, fn) => {
 }
 const openSection = async (section) => {
   await page.evaluate((name) => window.__settings.ui.openSettings(name), section)
-  await page.locator('.settings-card').first().waitFor()
+  await page.locator('.settings-page [data-settings-section]:not([hidden]) .settings-card').first().waitFor()
   await settle()
 }
 
@@ -171,7 +173,7 @@ const checkDropdownBounds = async (label, selector, labelSelector) => {
 
 const checkSliderLabelSafety = async () => {
   // 外观卡新增「界面字号」滑杆后第一个 range 不再是并发数：按字段标签精确定位
-  const field = page.locator('.settings-page .field').filter({ hasText: '并发任务数' })
+  const field = page.locator('.settings-page [data-settings-section]:not([hidden]) .field').filter({ hasText: '并发任务数' })
   const slider = field.locator('input[type=range]')
   await slider.scrollIntoViewIfNeeded()
   const before = await slider.inputValue()
@@ -190,13 +192,13 @@ const checkSliderLabelSafety = async () => {
 }
 
 const checkToggleLabelSafety = async () => {
-  const box = page.locator('.settings-page input[type=checkbox]').first()
+  const box = page.locator('.settings-page [data-settings-section]:not([hidden]) input[type=checkbox]').first()
   await box.scrollIntoViewIfNeeded()
   const geometry = await box.boundingBox()
   assert.equal(geometry.width, 36, 'toggle track keeps its fixed width')
   assert.equal(geometry.height, 20, 'toggle track keeps its fixed height instead of becoming circular')
   const before = await box.isChecked()
-  const labelText = page.locator('.settings-page .row-field:has(input[type=checkbox]) > span').first()
+  const labelText = page.locator('.settings-page [data-settings-section]:not([hidden]) .row-field:has(input[type=checkbox]) > span').first()
   const textBox = await labelText.boundingBox()
   await page.mouse.click(Math.round(textBox.x + textBox.width / 2), Math.round(textBox.y + textBox.height / 2))
   await settle()
@@ -215,7 +217,7 @@ const checkToggleLabelSafety = async () => {
   })
   assert.equal(thumb.top + thumb.height / 2, afterGeometry.height / 2, 'toggle thumb stays vertically centered')
   assert(thumb.left >= 2 && thumb.left + thumb.width <= afterGeometry.width - 2, 'toggle thumb remains inside the track')
-  const rowBox = await page.locator('.settings-page .row-field:has(input[type=checkbox])').first().boundingBox()
+  const rowBox = await page.locator('.settings-page [data-settings-section]:not([hidden]) .row-field:has(input[type=checkbox])').first().boundingBox()
   await page.mouse.click(Math.round(rowBox.x + rowBox.width / 2), Math.round(rowBox.y + rowBox.height + 14))
   await settle()
   assert.equal(await box.isChecked(), !before, 'clicking blank card space below a checkbox row leaves it unchanged')
@@ -224,7 +226,7 @@ const checkToggleLabelSafety = async () => {
 const checkDisabledControls = async () => {
   await openSection('runtime')
   await page.evaluate(() => window.__settings.probe.reset())
-  const save = page.locator('.settings-page .settings-card').first().getByRole('button', { name: /保存路径/ })
+  const save = page.locator('.settings-page [data-settings-section]:not([hidden]) .settings-card').first().getByRole('button', { name: /保存路径/ })
   assert.equal(await save.isDisabled(), true, 'clean path state keeps 保存路径 disabled')
   const box = await save.boundingBox()
   await page.mouse.click(Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2))
@@ -243,11 +245,11 @@ const checkDisabledControls = async () => {
 const checkWriteQueuePreserved = async () => {
   await openSection('runtime')
   await page.evaluate(() => window.__settings.probe.reset())
-  const inputs = page.locator('.settings-page .settings-card').first().locator('input')
+  const inputs = page.locator('.settings-page [data-settings-section]:not([hidden]) .settings-card').first().locator('input')
   const zcode = inputs.nth(0)
   const node = inputs.nth(1)
-  const save = page.locator('.settings-page .settings-card').first().getByRole('button', { name: /保存路径/ })
-  const probe = page.locator('.settings-page .settings-card').first().getByRole('button', { name: /检测路径可用性/ })
+  const save = page.locator('.settings-page [data-settings-section]:not([hidden]) .settings-card').first().getByRole('button', { name: /保存路径/ })
+  const probe = page.locator('.settings-page [data-settings-section]:not([hidden]) .settings-card').first().getByRole('button', { name: /检测路径可用性/ })
 
   await page.evaluate(() => { window.__settings.probe.saveDelayMs = 150 })
   await zcode.fill('D:\\Slow\\zcode.cjs')
@@ -287,7 +289,7 @@ const checkWriteQueuePreserved = async () => {
 const checkUpdateOrdering = async () => {
   await openSection('updates')
   await page.evaluate(() => window.__settings.probe.reset())
-  const feed = page.locator('.settings-page input').first()
+  const feed = page.locator('.settings-page [data-settings-section]:not([hidden]) input').first()
   await feed.scrollIntoViewIfNeeded()
   await feed.fill('https://feed.example/new')
   const dirty = await page.locator('[data-feed-dirty]').count()
@@ -304,7 +306,7 @@ const checkUpdateOrdering = async () => {
 const checkSectionGeometry = async (width, theme, section) => {
   await openSection(section)
   const geometry = await page.evaluate((minHeight) => {
-    const stack = document.querySelector('.settings-stack')
+    const stack = document.querySelector('[data-settings-section]:not([hidden]) .settings-stack')
     if (!stack) return null
     const body = document.querySelector('.settings-body')
     const bodyRect = body.getBoundingClientRect()
@@ -344,9 +346,9 @@ const checkSectionGeometry = async (width, theme, section) => {
  */
 const checkKeyboardOperation = async (label) => {
   await openSection('general')
-  const trigger = page.locator('.settings-page .menu-trigger').first()
+  const trigger = page.locator('.settings-page [data-settings-section]:not([hidden]) .menu-trigger').first()
   /** 焦点是否正好落在被测触发器上（不是「某个 .menu-trigger」——同页还有第二个下拉） */
-  const triggerFocused = () => page.evaluate(() => document.activeElement === document.querySelector('.settings-page .menu-trigger'))
+  const triggerFocused = () => page.evaluate(() => document.activeElement === document.querySelector('.settings-page [data-settings-section]:not([hidden]) .menu-trigger'))
   const activeOption = () => page.locator('.menu-panel .menu-item.active').textContent()
   await page.locator('.settings-body').click({ position: { x: 4, y: 6 } })
   let tabs = 0
@@ -403,9 +405,9 @@ const checkKeyboardOperation = async (label) => {
 /** 调优数字字段：标签只聚焦输入框，无效值可见且保留草稿，修正后清除错误态 */
 const checkTuningErrorState = async (label) => {
   await openSection('advanced')
-  const tuning = page.locator('.settings-page input[type=number]').first()
+  const tuning = page.locator('.settings-page [data-settings-section]:not([hidden]) input[type=number]').first()
   await tuning.scrollIntoViewIfNeeded()
-  const tuningLabelBox = await page.locator('.settings-page .field:has(> input[type=number]) > span').first().boundingBox()
+  const tuningLabelBox = await page.locator('.settings-page [data-settings-section]:not([hidden]) .field:has(> input[type=number]) > span').first().boundingBox()
   await page.mouse.click(Math.round(tuningLabelBox.x + tuningLabelBox.width / 2), Math.round(tuningLabelBox.y + tuningLabelBox.height / 2))
   await settle()
   check(await page.evaluate(() => document.activeElement?.type === 'number'), `${label}: clicking a tuning label focuses its numeric input`)
@@ -437,13 +439,37 @@ const checkTuningErrorState = async (label) => {
 const checkDisabledVisualState = async (label) => {
   await openSection('runtime')
   const disabledStyle = await page.evaluate(() => {
-    const button = [...document.querySelectorAll('.settings-page .btn')].find((node) => node.disabled)
+    const button = [...document.querySelectorAll('.settings-page [data-settings-section]:not([hidden]) .btn')].find((node) => node.disabled)
     if (!button) return null
     const style = getComputedStyle(button)
     return { text: button.textContent.trim(), cursor: style.cursor, opacity: Number(style.opacity) }
   })
   check(disabledStyle !== null && disabledStyle.cursor === 'not-allowed', `${label}: disabled buttons expose the not-allowed cursor`, disabledStyle)
   check(disabledStyle !== null && disabledStyle.opacity < 1, `${label}: disabled buttons are visually dimmed`, disabledStyle)
+}
+
+/** 搜索和切换分区使用真实键盘及鼠标，验证未保存草稿仍在。 */
+const checkSearchAndDraft = async () => {
+  await openSection('runtime')
+  const runtime = page.locator('[data-settings-section="runtime"]')
+  const pathInput = runtime.locator('input').first()
+  await pathInput.fill('D:\\Draft\\zcode.cjs')
+  const search = page.getByRole('combobox', { name: '搜索设置' })
+  await search.fill('权限')
+  assert.ok(await page.getByRole('option').count() >= 2, '搜索展示相关建议')
+  await search.press('ArrowDown')
+  await search.press('Enter')
+  assert.equal(await page.locator('.settings-nav-item[aria-current="page"]').innerText().then((text) => text.includes('调优')), true, '键盘选择切换到结果所在分区')
+  await search.fill('没有这个设置xyz')
+  assert.match(await page.locator('.settings-search-empty').innerText(), /没有匹配/)
+  await page.getByRole('button', { name: '清空搜索' }).click()
+  assert.equal(await search.inputValue(), '')
+  await search.fill('字号')
+  await search.press('Enter')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'range')
+  assert.match(await page.locator('.settings-nav-item[aria-current="page"]').innerText(), /常规/, '搜索定位到目标控件')
+  await page.getByRole('button', { name: /运行时/ }).click()
+  assert.equal(await pathInput.inputValue(), 'D:\\Draft\\zcode.cjs', '分区切换保留未保存路径')
 }
 
 try {
@@ -468,8 +494,8 @@ try {
       const label = `${width}/${theme}`
       await page.evaluate(async (value) => { await window.__settings.probe.resetAll(); await window.agentdeck.settings.set({ theme: value }) }, theme)
       await openSection('general')
-      await group(`${label}/theme`, () => checkDropdownBounds(`${label}/theme`, '.settings-page .menu-trigger >> nth=0', '.settings-page .field:has(.menu-trigger) >> nth=0 >> span >> nth=0'))
-      await group(`${label}/mode`, () => checkDropdownBounds(`${label}/mode`, '.settings-page .menu-trigger >> nth=1', '.settings-page .field:has(.menu-trigger) >> nth=1 >> span >> nth=0'))
+      await group(`${label}/theme`, () => checkDropdownBounds(`${label}/theme`, '.settings-page [data-settings-section]:not([hidden]) .menu-trigger >> nth=0', '.settings-page [data-settings-section]:not([hidden]) .field:has(.menu-trigger) >> nth=0 >> span >> nth=0'))
+      await group(`${label}/mode`, () => checkDropdownBounds(`${label}/mode`, '.settings-page [data-settings-section]:not([hidden]) .menu-trigger >> nth=1', '.settings-page [data-settings-section]:not([hidden]) .field:has(.menu-trigger) >> nth=1 >> span >> nth=0'))
       await group(`${label}/slider`, checkSliderLabelSafety)
       await group(`${label}/toggle`, checkToggleLabelSafety)
       await group(`${label}/disabled`, checkDisabledControls)
@@ -478,6 +504,20 @@ try {
       await group(`${label}/keyboard`, () => checkKeyboardOperation(label))
       await group(`${label}/tuning`, () => checkTuningErrorState(label))
       await group(`${label}/disabled-style`, () => checkDisabledVisualState(label))
+    }
+  }
+
+  await group('search-and-draft', checkSearchAndDraft)
+  while (await page.getByRole('button', { name: '关闭通知' }).count()) await page.getByRole('button', { name: '关闭通知' }).first().click()
+  for (const width of [640, 420]) {
+    await page.setViewportSize({ width, height: 800 })
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(async (value) => { await window.__settings.probe.resetAll(); await window.agentdeck.settings.set({ theme: value }) }, theme)
+      for (const section of SECTIONS) {
+        await checkSectionGeometry(width, theme, section)
+        geometryCases += 1
+        if (section === 'general' || section === 'runtime') await page.screenshot({ path: path.join(screenshots, `${width}-${theme}-${section}.png`) })
+      }
     }
   }
 

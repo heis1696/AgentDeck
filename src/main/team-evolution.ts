@@ -495,6 +495,7 @@ export class TeamEvolutionService {
         ...(note ? { note } : {}),
         ...(source.model ? { model: source.model } : {}),
         ...(source.presetId ? { presetId: source.presetId } : {}),
+        ...(source.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: source.maxConcurrentTasks } : {}),
         ...(thinking ? { thinking } : {}),
         ...(typeof input.sharedWorkspace === 'boolean'
           ? (input.sharedWorkspace ? { sharedWorkspace: true } : {})

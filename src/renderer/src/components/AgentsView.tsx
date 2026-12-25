@@ -30,6 +30,7 @@ import { AgentListPanel, UNGROUPED_SECTION_KEY } from './agents/AgentListPanel'
 import { AgentGroupManagerModal } from './agents/AgentGroupManagerModal'
 import { AgentGroupMembersModal } from './agents/AgentGroupMembersModal'
 import type { AgentGroupFilterValue, AgentViewMode } from './agents/AgentGroupFilterBar'
+import { readAgentPreferences, writeAgentPreferences, moveAgentOrder } from './agents/agentPreferences'
 import { AgentStudio } from './agents/AgentStudio'
 import { DraftWizardModal } from './agents/DraftWizardModal'
 import { PresetsPanel, PresetEditorModal } from './agents/PresetsPanel'
@@ -49,6 +50,15 @@ export function canPersistList<T>(state: ListLoadState, list: T[] | null, refres
 
 const AGENTS_VIEW_MODE_STORAGE_KEY = 'agentdeck:agents-view-mode'
 const AGENTS_COLLAPSED_GROUPS_STORAGE_KEY = 'agentdeck:agents-collapsed-groups'
+
+// Treat credential assignments and recognizable credential values as sensitive,
+// but do not discard ordinary prose merely mentioning tokens or passwords.
+export function containsCopyCredential(text: string | undefined): boolean {
+  if (!text) return false
+  return /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|client[_-]?secret)\b["']?\s*[:=]\s*["']?[^\s"'`,;}{]{8,}/i.test(text)
+    || /\bbearer\s+[a-z0-9._~+\/-]{8,}/i.test(text)
+    || /\bsk-[a-z0-9_-]{12,}/i.test(text)
+}
 
 function readStoredViewMode(): AgentViewMode {
   try {
@@ -97,6 +107,11 @@ export function AgentsView() {
   const [groupFilter, setGroupFilter] = useState<AgentGroupFilterValue>('all')
   const [viewMode, setViewMode] = useState<AgentViewMode>(() => readStoredViewMode())
   const [collapsedGroupIds, setCollapsedGroupIds] = useState<Set<string>>(() => readStoredCollapsedGroups())
+  const [preferences, setPreferences] = useState(readAgentPreferences)
+  const [favoriteOnly, setFavoriteOnly] = useState(false)
+  const updatePreferences = (change: (prev: typeof preferences) => typeof preferences) => setPreferences(prev => { const next = change(prev); writeAgentPreferences(next); return next })
+  const reorderAgent = (source: string, target: string, after: boolean) => updatePreferences(prev => ({ ...prev, order: moveAgentOrder(agents, prev.order, source, target, after), sort: 'manual' }))
+  const [createGroupMode, setCreateGroupMode] = useState(false)
   const [groupManagerOpen, setGroupManagerOpen] = useState(false)
   const [groupManagerEditId, setGroupManagerEditId] = useState<string | null>(null)
   const [membersModalGroupId, setMembersModalGroupId] = useState<string | null>(null)
@@ -439,6 +454,7 @@ export function AgentsView() {
   }
 
   const openGroupManager = (editGroupId?: string) => {
+    setCreateGroupMode(false)
     setGroupManagerEditId(editGroupId ?? null)
     setGroupManagerOpen(true)
   }
@@ -521,6 +537,11 @@ export function AgentsView() {
           ? [document.elementFromPoint(x, y)].filter((el): el is Element => el !== null)
           : []
     for (const el of elements) {
+      const card = (el as HTMLElement).closest?.('[data-agent-sort-id]') as HTMLElement | null
+      if (card && preferences.sort === 'manual') {
+        const rect = card.getBoundingClientRect()
+        return `__card__${y >= rect.top + rect.height / 2 ? 'after:' : 'before:'}${encodeURIComponent(card.dataset.agentSortId || '')}`
+      }
       const target = (el as HTMLElement).closest?.('[data-drop-group-id]') as HTMLElement | null
       if (target) {
         const key = target.getAttribute('data-drop-group-id')
@@ -631,7 +652,14 @@ export function AgentsView() {
       if (!wasActive) return
       // 刚完成拖拽松手时，抑制紧随其后的合成 click 事件，避免误触发打开 AgentStudio
       suppressCardClickUntilRef.current = Date.now() + 250
-      if (dropKey) {
+      if (dropKey?.startsWith('__card__')) {
+        const [position, encoded] = dropKey.slice(8).split(':')
+        const target = agents.find(a => a.id === decodeURIComponent(encoded || ''))
+        if (target && target.id !== agent.id) {
+          if (viewMode === 'grouped' && (agent.groupId || '') !== (target.groupId || '')) void moveAgentRef.current(agent.id, target.groupId || undefined)
+          reorderAgent(agent.id, target.id, position === 'after')
+        }
+      } else if (dropKey) {
         const targetGroupId = dropKey === UNGROUPED_SECTION_KEY ? undefined : dropKey
         void moveAgentRef.current(agent.id, targetGroupId)
       }
@@ -667,6 +695,7 @@ export function AgentsView() {
 
   const pointerDragTargetLabel = useMemo(() => {
     if (!pointerDrag?.targetKey) return null
+    if (pointerDrag.targetKey.startsWith('__card__')) return '卡片排序位置'
     if (pointerDrag.targetKey === UNGROUPED_SECTION_KEY) return '未分组'
     return groups.find((g) => g.id === pointerDrag.targetKey)?.name ?? null
   }, [pointerDrag, groups])
@@ -711,6 +740,26 @@ export function AgentsView() {
     setEditingOriginal({ ...agent })
     setStudioRailTab(initialTab)
     void loadMcpServers()
+  }
+
+  const duplicateAgent = (source: Agent) => {
+    if (!canWriteAgents || isSystemAgent(source)) return
+    const names = new Set(agents.map(a => a.name.trim().toLocaleLowerCase()))
+    const base = `${source.name} 副本`
+    let name = base
+    for (let n = 2; names.has(name.toLocaleLowerCase()); n++) name = `${base} ${n}`
+    const next: Agent = {
+      id: `ag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`, name,
+      backend: source.backend, model: source.model, presetId: source.presetId, thinking: source.thinking,
+      thinkingProtocol: source.thinkingProtocol, maxConcurrentTasks: source.maxConcurrentTasks, color: source.color, role: source.role,
+      note: containsCopyCredential(source.note) ? '' : source.note,
+      systemPrompt: containsCopyCredential(source.systemPrompt) ? '' : source.systemPrompt,
+      groupId: source.groupId, subordinates: [], consultants: [], sharedWorkspace: source.sharedWorkspace === true
+    }
+    if ((source.systemPrompt && !next.systemPrompt) || (source.note && !next.note)) ui.toast.info('检测到可能的凭据，副本未预填相关文本，请检查后手动填写')
+    setEditing(next)
+    setEditingOriginal(null)
+    setStudioRailTab('forge')
   }
 
   const addAgent = (presetGroupId?: string) => {
@@ -1273,6 +1322,14 @@ export function AgentsView() {
               agentQuery={agentQuery}
               onAgentQueryChange={setAgentQuery}
               groups={groups}
+              preferences={preferences}
+              favoriteOnly={favoriteOnly}
+              onFavoriteOnlyChange={setFavoriteOnly}
+              onToggleFavorite={(id) => updatePreferences(prev => ({ ...prev, favorites: prev.favorites.includes(id) ? prev.favorites.filter(x => x !== id) : [...prev.favorites, id] }))}
+              onSortChange={(sort) => updatePreferences(prev => ({ ...prev, sort }))}
+              onReorder={reorderAgent}
+              onDuplicate={duplicateAgent}
+              onCreateGroup={() => { setCreateGroupMode(true); setGroupManagerEditId(null); setGroupManagerOpen(true) }}
               groupFilter={groupFilter}
               onGroupFilterChange={setGroupFilter}
               viewMode={viewMode}
@@ -1360,6 +1417,7 @@ export function AgentsView() {
         saving={groupsSaving}
         canWrite={canWriteGroups}
         initialEditGroupId={groupManagerEditId}
+        createMode={createGroupMode}
         onClose={() => {
           setGroupManagerOpen(false)
           setGroupManagerEditId(null)

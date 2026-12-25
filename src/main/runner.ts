@@ -785,7 +785,8 @@ export class TaskRunner {
       () => ({ concurrency: this.opts().concurrency, workerConcurrency: this.opts().workerConcurrency }),
       (taskId) => this.trackMap(this.activeRunsMap, taskId, this.run(taskId).catch((error) => {
         console.error('[Scheduler] Task launch failed', error)
-      }))
+      })),
+      (agentId) => this.getTeam?.().find((agent) => agent.id === agentId)?.maxConcurrentTasks
     )
   }
 
@@ -3020,12 +3021,56 @@ export class TaskRunner {
   }
 
   /** 等待结束：按运行归属唤回槽位并清除挂起态（已取消/换手绝不重抢槽位） */
-  private resumeFromWait(taskId: string, claim: RunClaim): void {
-    if (!this.isCurrentRun(claim)) return
-    this.scheduler.reclaimSlot(taskId)
+  private async resumeFromWait(taskId: string, claim: RunClaim): Promise<void> {
+    if (this.shuttingDown || !this.isCurrentRun(claim)) return
+    if (this.scheduler.isYielded(taskId)) {
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      let waiters = this.claimInvalidationWaiters.get(claim.runId)
+      if (!waiters) {
+        waiters = new Set()
+        this.claimInvalidationWaiters.set(claim.runId, waiters)
+      }
+      waiters.add(abort)
+      const ownershipPoll = setInterval(() => { if (this.shuttingDown || !this.isCurrentRun(claim)) controller.abort() }, 500)
+      ownershipPoll.unref?.()
+      try {
+        if (this.shuttingDown || !this.isCurrentRun(claim)) controller.abort()
+        if (!await this.scheduler.waitForReclaim(taskId, controller.signal)) return
+      } finally {
+        clearInterval(ownershipPoll)
+        waiters.delete(abort)
+        if (!waiters.size && this.claimInvalidationWaiters.get(claim.runId) === waiters) this.claimInvalidationWaiters.delete(claim.runId)
+      }
+      if (this.shuttingDown || !this.isCurrentRun(claim)) return
+    }
     if (this.store.get(taskId)?.suspended) {
       this.store.updateIf(taskId, runCondition(claim), { suspended: undefined })
       this.pushTask(taskId)
+    }
+  }
+
+  private async acquireFollowUpAgentSlot(task: Task, claim: RunClaim): Promise<(() => void) | undefined> {
+    if (!task.agentId || this.shuttingDown || !this.isCurrentRun(claim)) return undefined
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    let waiters = this.claimInvalidationWaiters.get(claim.runId)
+    if (!waiters) {
+      waiters = new Set()
+      this.claimInvalidationWaiters.set(claim.runId, waiters)
+    }
+    waiters.add(abort)
+    const ownershipPoll = setInterval(() => { if (this.shuttingDown || !this.isCurrentRun(claim)) controller.abort() }, 500)
+    ownershipPoll.unref?.()
+    try {
+      if (this.shuttingDown || !this.isCurrentRun(claim)) controller.abort()
+      const release = await this.scheduler.acquireExternal(task.id, task.agentId, Boolean(task.parentTaskId), controller.signal)
+      if (this.shuttingDown || !this.isCurrentRun(claim)) { release?.(); return undefined }
+      return release
+    } finally {
+      clearInterval(ownershipPoll)
+      waiters.delete(abort)
+      if (!waiters.size && this.claimInvalidationWaiters.get(claim.runId) === waiters) this.claimInvalidationWaiters.delete(claim.runId)
     }
   }
 
@@ -3764,7 +3809,7 @@ export class TaskRunner {
       active: () => this.isCurrentRun(claim),
       onWaiting: (live) => {
         if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
-        else this.resumeFromWait(sourceTaskId, claim)
+        else return this.resumeFromWait(sourceTaskId, claim)
       },
       onHeartbeat: ({ elapsedMs }) => {
         const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
@@ -6015,7 +6060,7 @@ export class TaskRunner {
         this.suspendForWait(taskId, claim, { reason: 'council', waitingCount: remaining })
         settled = await this.innerCouncil.awaitCouncil(cid, () => this.isCurrentRun(claim))
       } finally {
-        this.resumeFromWait(taskId, claim)
+        await this.resumeFromWait(taskId, claim)
       }
       if (!this.isCurrentRun(claim)) return { handled: false }
       if (settled) {
@@ -6442,7 +6487,7 @@ export class TaskRunner {
         }
       })
     } finally {
-      this.resumeFromWait(taskId, claim)
+      await this.resumeFromWait(taskId, claim)
     }
 
     if (!this.isCurrentRun(claim) || batchOutcome.abandoned) {
@@ -6531,7 +6576,7 @@ export class TaskRunner {
         )
         if (!this.isCurrentRun(claim) || exit === 'inactive') return { handled: false, abandoned: true }
       } finally {
-        this.resumeFromWait(taskId, claim)
+        await this.resumeFromWait(taskId, claim)
       }
 
       const tracker = this.opts().autoMergeToBase === true ? this.getOrCreateMergeTracker(taskId, claim.runId) : null
@@ -6704,7 +6749,7 @@ export class TaskRunner {
           isStillActive: () => this.isCurrentRun(claim)
         })
       } finally {
-        this.resumeFromWait(taskId, claim)
+        await this.resumeFromWait(taskId, claim)
       }
       if (!this.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
     } else {
@@ -8002,6 +8047,8 @@ export class TaskRunner {
         : null
       const requeued = this.store.updateIf(taskId, failedRun, {
         status: 'queued',
+        error: undefined,
+        failure: undefined,
         startedAt: undefined,
         endedAt: undefined,
         runId: undefined,
@@ -9146,7 +9193,12 @@ export class TaskRunner {
     }
 
     const executeTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> => {
+      let releaseAgentSlot: (() => void) | undefined
       try {
+        if (task.agentId) {
+          releaseAgentSlot = await this.acquireFollowUpAgentSlot(task, claim)
+          if (!releaseAgentSlot) return { ok: false, error: '任务等待名额时已取消或执行归属已变更' }
+        }
         return await runTurn()
       } catch (error) {
         // 包住 wait:false 与 wait!==false 两条路：意外抛出（收尾/持久层异常）也要把本运行
@@ -9167,6 +9219,7 @@ export class TaskRunner {
         }
         return { ok: false, error: msg }
       } finally {
+        releaseAgentSlot?.()
         releaseLateMonitorReceipts()
         this.kernel.dropTurnStartObserver(claim.runId)
         this.runMergeTrackers.delete(taskId)

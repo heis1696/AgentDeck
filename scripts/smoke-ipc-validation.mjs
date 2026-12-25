@@ -76,6 +76,13 @@ expectReject(() => validation.parseAgents([{ id: 'same', name: 'One', backend: '
 // 思考强度档位：白名单内原样回传，非法档拒收
 if (validation.parseAgents([{ id: 'ag_2', name: 'Two', backend: 'zcode', color: '#fff', thinking: 'max' }])[0].thinking !== 'max') throw new Error('agent thinking was dropped')
 expectReject(() => validation.parseAgents([{ id: 'ag_2', name: 'Two', backend: 'zcode', color: '#fff', thinking: 'ultra' }]), 'invalid agent thinking')
+for (const value of [1, 32]) {
+  assert.equal(validation.parseAgents([{ id: 'ag_limit', name: 'Limited', backend: 'codex', color: '#fff', maxConcurrentTasks: value }])[0].maxConcurrentTasks, value)
+}
+for (const value of [0, 33, -1, 1.5, null, '1', true]) {
+  expectReject(() => validation.parseAgents([{ id: 'ag_limit', name: 'Limited', backend: 'codex', color: '#fff', maxConcurrentTasks: value }]), 'invalid agent concurrency')
+}
+assert.equal(validation.parseAgents([{ id: 'ag_limit', name: 'Limited', backend: 'codex', color: '#fff' }])[0].maxConcurrentTasks, undefined)
 const presets = validation.parsePresets([{ id: 'pst_1', name: 'Gateway', baseURL: 'https://example.invalid', apiKey: 'secret', createdAt: 1 }])
 if (presets.length !== 1 || presets[0].name !== 'Gateway') throw new Error('valid presets were rejected')
 expectReject(() => validation.parsePresets([{ id: 'pst_1', name: 'Gateway', baseURL: '', apiKey: 'secret', createdAt: 1 }]), 'empty preset URL')

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import childProcess, { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -288,6 +288,45 @@ try {
   delete process.env.GIT_AUTHOR_NAME
   assert.equal(git('log', '-1', '--format=%an <%ae>'), 'Local User <local@example.invalid>')
   assert.equal(git('rev-parse', 'HEAD'), first.sha)
+  {
+    // 只跟踪临时仓库的真实 Git 子进程，按调用数断言，不依赖宿主机时钟。
+    const commands = []
+    const original = childProcess.spawn
+    childProcess.spawn = function (bin, args, ...rest) {
+      if (/git(?:\.exe)?$/i.test(bin)) commands.push(args)
+      return original.call(this, bin, args, ...rest)
+    }
+    try {
+      const [snapshot, summary, output] = await Promise.all([
+        service.status(dir), service.integrations(dir, 'summary'), service.outputList(dir)
+      ])
+      assert.equal(data(snapshot).headSha, data(summary).currentHeadSha)
+      data(output)
+      assert.equal(commands.filter(args => args.includes('--absolute-git-dir')).length, 1, '一次打开只做一轮目录检查')
+      assert.equal(commands.filter(args => args.includes('status')).length, 1, '状态和主仓摘要共用一次扫描')
+      write(file, 'changed\n')
+      const changed = data(await service.status(dir))
+      assert.equal(changed.unstaged[0].path, file, '完成后再次读必须看到外部编辑')
+      assert.equal(commands.filter(args => args.includes('status')).length, 2)
+      commands.length = 0
+      const patch = data(await service.diff({ dir, scope: 'unstaged', file }))
+      assert.equal(commands.filter(args => args.includes('diff')).length, 1)
+      assert.match(patch.diff, /^diff --git /)
+      assert.ok(!patch.diff.includes('\0') && patch.hunkHashes?.length === 1)
+      assert.deepEqual([patch.additions, patch.deletions], [1, 1])
+      write(file, 'binary\0data')
+      const binary = data(await service.diff({ dir, scope: 'unstaged', file }))
+      assert.deepEqual([binary.binary, binary.diff], [true, ''])
+      write(file, '0123456789\n'.repeat(31000))
+      const large = data(await service.diff({ dir, scope: 'unstaged', file }))
+      assert.equal(large.additions, 31000)
+      assert.ok(large.truncated && !large.hunkHashes && Buffer.byteLength(large.diff) <= 256 * 1024)
+      write(file, 'base\n')
+      assert.ok(data(await service.diff({ dir, scope: 'unstaged', file })).empty)
+    } finally {
+      childProcess.spawn = original
+    }
+  }
   const renamed = '改名 文件.txt'
   git('mv', file, renamed)
   const status = parsePorcelainV2Z(git('status', '--porcelain=v2', '--branch', '-z'))
@@ -298,6 +337,11 @@ try {
   git('worktree', 'add', '-b', 'task', wt, 'HEAD')
   code(await service.stage({ dir: wt, files: [file] }), 'readonly-managed')
   assert.equal(data(await service.status(wt)).ownership, 'readonly-managed')
+  write(file, 'main only\n')
+  const [linked, mainSummary] = await Promise.all([service.status(wt), service.integrations(wt, 'summary')])
+  assert.equal(data(linked).unstaged.length, 0)
+  assert.equal(data(mainSummary).mainDirty, true, '关联工作树的摘要必须另读主仓')
+  write(file, 'base\n')
   tasks.push({ id: 'pooled', status: 'done', workdir: wt, worktree: { path: wt, repoDir: dir, cleanupStatus: 'pooled' } })
   code(await service.status(wt), 'dir-not-allowed')
   tasks.pop()
@@ -309,7 +353,7 @@ try {
   execFileSync('git', ['init', '-q', damaged])
   fs.writeFileSync(path.join(damaged, '.git', 'index'), 'broken')
   const repos = data(await service.repos([missing, other, damaged]))
-  assert.deepEqual(repos.map(item => item.repoDir).sort(), [dir, other].sort())
+  assert.deepEqual(repos.map(item => item.repoDir), [other, dir], '并发探测仍按候选顺序返回并跳过损坏与缺失目录')
   assert.equal(data(await service.status(other)).ownership, 'writable-main')
   assert.deepEqual(data(await service.log({ dir: other, scope: 'all' })).commits, [])
   fs.writeFileSync(path.join(other, file), 'keep me')

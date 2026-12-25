@@ -27,6 +27,9 @@ await Promise.all([
   build({ entryPoints: [path.join(root, 'src/main/runner.ts')], outfile: out('runner'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] }),
   build({ entryPoints: [path.join(root, 'src/main/store.ts')], outfile: out('store'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] }),
   build({ entryPoints: [path.join(root, 'src/main/ipc-validation.ts')], outfile: out('validation'), bundle: true, platform: 'node', format: 'cjs', target: 'node18' }),
+  build({ entryPoints: [path.join(root, 'src/main/agents.ts')], outfile: out('agents'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
+  build({ entryPoints: [path.join(root, 'src/main/agent-bundle.ts')], outfile: out('agent-bundle'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
+  build({ entryPoints: [path.join(root, 'src/main/execution/child-wait.ts')], outfile: out('child-wait'), bundle: true, platform: 'node', format: 'cjs', target: 'node18' }),
   build({ entryPoints: [path.join(root, 'src/main/settings.ts')], outfile: out('settings'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] })
 ])
 
@@ -35,6 +38,9 @@ const { TaskRunner } = await import(pathToFileURL(out('runner')).href)
 const { TaskStore } = await import(pathToFileURL(out('store')).href)
 const validation = await import(pathToFileURL(out('validation')).href)
 const settingsModule = await import(pathToFileURL(out('settings')).href)
+const agentsModule = await import(pathToFileURL(out('agents')).href)
+const bundleModule = await import(pathToFileURL(out('agent-bundle')).href)
+const childWait = await import(pathToFileURL(out('child-wait')).href)
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const waitFor = async (predicate, label, timeoutMs = 8000) => {
@@ -185,6 +191,212 @@ async function testSchedulerYieldedExitNoDrift() {
   assert.ok(zeroStats(scheduler2.stats()), `正常结束后归零（got ${JSON.stringify(scheduler2.stats())}）`)
 }
 
+async function testAgentLimitAcrossPools() {
+  const tasks = [
+    makeTask({ id: 'a1', agentId: 'a', createdAt: 1 }),
+    makeTask({ id: 'a2', agentId: 'a', createdAt: 2 }),
+    makeTask({ id: 'b', agentId: 'b', createdAt: 3 }),
+    makeTask({ id: 'aw', agentId: 'a', parentTaskId: 'leader', createdAt: 4 }),
+    makeTask({ id: 'cw', agentId: 'c', parentTaskId: 'leader', createdAt: 5 }),
+    makeTask({ id: 'held', agentId: 'd', dispatchHold: true, createdAt: 6 }),
+    makeTask({ id: 'parked', agentId: 'd', parked: true, createdAt: 7 })
+  ]
+  const started = []
+  const release = new Map()
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 3, workerConcurrency: 2 }), (id) => {
+    started.push(id)
+    // Deliberately leave the task queued until completion to test the launch race.
+    return new Promise((resolve) => release.set(id, () => { tasks.find((t) => t.id === id).status = 'done'; resolve() }))
+  }, (id) => id === 'a' ? 1 : undefined)
+  scheduler.enqueue()
+  scheduler.enqueue()
+  assert.deepEqual(started, ['a1', 'b', 'cw'], 'blocked identity does not block either pool or launch twice')
+  release.get('a1')()
+  await waitFor(() => started.includes('a2'), 'next normal task of the same agent starts after release')
+  assert(!started.includes('aw'), 'worker shares the normal task agent limit')
+  release.get('a2')()
+  await waitFor(() => started.includes('aw'), 'worker starts after same-agent normal tasks')
+  for (const id of ['aw', 'b', 'cw']) release.get(id)()
+  await waitFor(() => zeroStats(scheduler.stats()), 'cross-pool slots are released')
+  assert.equal(new Set(started).size, started.length, 'no task launched twice')
+}
+
+async function testAgentYieldReclaim() {
+  const tasks = [
+    makeTask({ id: 'leader', agentId: 'a', createdAt: 1 }),
+    makeTask({ id: 'child', agentId: 'a', parentTaskId: 'leader', createdAt: 2 }),
+    makeTask({ id: 'later', agentId: 'a', parentTaskId: 'leader', createdAt: 3 }),
+    makeTask({ id: 'other', agentId: 'b', createdAt: 4 })
+  ]
+  const started = []
+  const release = new Map()
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 2, workerConcurrency: 2 }), (id) => {
+    started.push(id)
+    tasks.find((t) => t.id === id).status = 'running'
+    return new Promise((resolve) => release.set(id, () => { tasks.find((t) => t.id === id).status = 'done'; resolve() }))
+  }, (id) => id === 'a' ? 1 : undefined)
+  scheduler.enqueue()
+  assert.deepEqual(started, ['leader', 'other'])
+  assert(scheduler.yieldSlot('leader'))
+  assert(started.includes('child'), 'yield allows a same-agent child to run')
+  assert.equal(scheduler.reclaimSlot('leader'), false, 'synchronous reclaim cannot exceed the agent limit')
+  let resumed = false
+  const reclaim = scheduler.waitForReclaim('leader').then((ok) => { resumed = ok })
+  const duplicateReclaim = scheduler.waitForReclaim('leader')
+  await wait(10)
+  assert.equal(resumed, false)
+  release.get('child')()
+  await reclaim
+  assert.equal(await duplicateReclaim, true, 'concurrent reclaim callers wait for the same slot')
+  assert(resumed, 'waiting leader reclaims the released agent slot')
+  assert(!started.includes('later'), 'reclaim has priority over new same-agent work')
+  release.get('leader')()
+  await waitFor(() => started.includes('later'), 'later task starts after leader finishes')
+  release.get('later')()
+  release.get('other')()
+  await waitFor(() => zeroStats(scheduler.stats()), 'reclaimed slots are released')
+}
+
+async function testAgentReclaimCancellationAndConfig() {
+  const tasks = [makeTask({ id: 'one', agentId: 'a' }), makeTask({ id: 'two', agentId: 'a', parentTaskId: 'one' })]
+  let limit = 1
+  const release = new Map()
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 2, workerConcurrency: 2 }), (id) => {
+    tasks.find((t) => t.id === id).status = 'running'
+    return new Promise((resolve) => release.set(id, () => { tasks.find((t) => t.id === id).status = 'done'; resolve() }))
+  }, () => limit)
+  scheduler.enqueue()
+  scheduler.yieldSlot('one')
+  const abort = new AbortController()
+  const cancelled = scheduler.waitForReclaim('one', abort.signal)
+  abort.abort()
+  assert.equal(await cancelled, false, 'cancelled reclaim wakes without taking a slot')
+  const pending = scheduler.waitForReclaim('one')
+  limit = 2
+  scheduler.enqueue()
+  assert.equal(await pending, true, 'updated agent configuration wakes the waiter')
+  release.get('one')()
+  release.get('two')()
+  await waitFor(() => zeroStats(scheduler.stats()), 'config change leaves no slot drift')
+}
+
+async function testHandoffWaitsForFinalization() {
+  const tasks = [makeTask({ id: 'source', agentId: 'a' })]
+  const started = []
+  const releases = new Map()
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 2 }), (id) => {
+    started.push(id)
+    tasks.find((t) => t.id === id).status = 'running'
+    return new Promise((resolve) => releases.set(id, resolve))
+  }, () => 1)
+  scheduler.enqueue()
+  tasks[0].status = 'done'
+  tasks.push(makeTask({ id: 'successor', agentId: 'b', continuesFrom: 'source' }))
+  scheduler.enqueue()
+  assert.deepEqual(started, ['source'], 'handoff waits for source finalization even after its status becomes done')
+  releases.get('source')()
+  await waitFor(() => started.includes('successor'), 'handoff starts after source finalization')
+  tasks[1].status = 'done'
+  releases.get('successor')()
+  await waitFor(() => zeroStats(scheduler.stats()), 'handoff slots are released')
+}
+
+async function testReplacedRunSlotIdentity() {
+  const task = makeTask({ id: 'same', agentId: 'a' })
+  const releases = []
+  let starts = 0
+  const scheduler = new Scheduler(() => [task], () => ({ concurrency: 2 }), () => {
+    starts++
+    task.status = 'running'
+    task.runId = `run-${starts}`
+    return new Promise((resolve) => releases.push(resolve))
+  }, () => 1)
+  scheduler.enqueue()
+  task.status = 'queued'
+  task.runId = undefined
+  scheduler.enqueue()
+  assert.equal(starts, 1, 'a replaced run still counts against the agent limit until it exits')
+  releases[0]()
+  await waitFor(() => starts === 2, 'replacement starts after old slot exits')
+  scheduler.enqueue()
+  assert.equal(starts, 2, 'replacement is never launched twice')
+  task.status = 'done'
+  releases[1]()
+  await waitFor(() => zeroStats(scheduler.stats()), 'replacement slot is released by identity')
+}
+
+async function testExternalAgentSlot() {
+  // Recovering a leader's session shouldn't enqueue its historical worker.
+  const unrelated = makeTask({ id: 'pending-child', parentTaskId: 'leader', agentId: 'worker' })
+  const launches = []
+  const recovery = new Scheduler(() => [unrelated], () => ({ concurrency: 2 }), async (id) => {
+    launches.push(id)
+    unrelated.status = 'done'
+  })
+  const releaseLeader = await recovery.acquireExternal('leader', 'lead', false)
+  assert(releaseLeader)
+  assert.deepEqual(launches, [], 'follow-up leaves the delivery snapshot intact')
+  releaseLeader()
+  assert.deepEqual(launches, [], 'an unrelated queued task waits for enqueue')
+  recovery.enqueue()
+  assert.deepEqual(launches, ['pending-child'])
+
+  const tasks = [makeTask({ id: 'active', agentId: 'a' }), makeTask({ id: 'next', agentId: 'a' })]
+  const releases = new Map()
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 2 }), (id) => {
+    tasks.find((t) => t.id === id).status = 'running'
+    return new Promise((resolve) => releases.set(id, () => { tasks.find((t) => t.id === id).status = 'done'; resolve() }))
+  }, () => 1)
+  scheduler.enqueue()
+  const abort = new AbortController()
+  const cancelled = scheduler.acquireExternal('cancelled', 'a', false, abort.signal)
+  abort.abort()
+  assert.equal(await cancelled, undefined, 'external slot wait can be cancelled')
+  let externalStarted = false
+  const external = scheduler.acquireExternal('followup', 'a', false).then((release) => { externalStarted = true; return release })
+  releases.get('active')()
+  const releaseExternal = await external
+  assert(externalStarted && releaseExternal)
+  assert(!releases.has('next'), 'follow-up shares the limit and receives priority over new work')
+  assert.equal(scheduler.stats().runningNormal, 0, 'follow-up does not change global pool accounting')
+  assert(scheduler.yieldSlot('followup'))
+  assert(releases.has('next'), 'follow-up yields its agent slot to waiting work')
+  const reclaim = scheduler.waitForReclaim('followup')
+  releases.get('next')()
+  assert.equal(await reclaim, true)
+  releaseExternal()
+  await waitFor(() => zeroStats(scheduler.stats()), 'external slots are released')
+}
+
+async function testAsyncWaitRelease() {
+  let done = false
+  let release
+  let returned = false
+  const task = makeTask({ id: 'child', status: 'running' })
+  const waiting = childWait.waitForChildTasks({
+    ids: () => ['child'], get: () => task, isSettled: () => done, active: () => true,
+    onWaiting: (live) => live === 0 ? new Promise((resolve) => { release = resolve }) : undefined
+  }, { pollMs: 5 }).then((value) => { returned = true; return value })
+  done = true
+  await waitFor(() => !!release, 'child wait invokes asynchronous release')
+  assert.equal(returned, false, 'child wait holds its caller until release completes')
+  release()
+  assert.equal(await waiting, 'settled')
+
+  let settlePromise, releasePromise
+  let promiseReturned = false
+  const value = new Promise((resolve) => { settlePromise = resolve })
+  const promiseWait = childWait.waitForChildPromise(value, {
+    active: () => true,
+    onWaiting: (live) => live === 0 ? new Promise((resolve) => { releasePromise = resolve }) : undefined
+  }, { pollMs: 5 }).then((result) => { promiseReturned = true; return result })
+  settlePromise('done')
+  await waitFor(() => !!releasePromise, 'promise wait invokes asynchronous release')
+  assert.equal(promiseReturned, false)
+  releasePromise()
+  assert.equal((await promiseWait).value, 'done')
+}
+
 // ---------------------------------------------------------------------------
 // 2. TaskRunner 集成测试（假后端）
 // ---------------------------------------------------------------------------
@@ -242,6 +454,150 @@ function makeOpts(initial) {
     delegateMaxDepth: 3
   }
   return opts
+}
+
+async function testRunnerAgentLimit() {
+  const store = makeTempStore()
+  const opts = makeOpts({ concurrency: 2, workerConcurrency: 2 })
+  const releases = new Map()
+  const starts = []
+  const backend = makeFakeBackend((prompt, finish) => {
+    const key = ['limit-a1', 'limit-a2', 'limit-aw', 'limit-b'].find((item) => prompt.includes(item))
+    if (!key) return { response: 'done' }
+    starts.push(key)
+    releases.set(key, () => finish({ response: 'done' }))
+    return { hold: true }
+  })
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => opts, undefined, { send: () => {}, notify: () => {} })
+  runner.attachTeam(() => [{ id: 'a', name: 'A', backend: 'fake', maxConcurrentTasks: 1 }, { id: 'b', name: 'B', backend: 'fake' }])
+  const make = (prompt, agentId, extra = {}) => store.create({ title: prompt, prompt, workdir: '', backend: 'fake', agentId, ...extra })
+  const a1 = make('limit-a1', 'a')
+  const a2 = make('limit-a2', 'a')
+  const b = make('limit-b', 'b')
+  const aw = make('limit-aw', 'a', { parentTaskId: 'external-leader' })
+  runner.enqueue(a1)
+  await waitFor(() => releases.has('limit-a1') && releases.has('limit-b'), 'distinct agent starts while same agent waits')
+  assert.equal(store.get(a2.id).status, 'queued')
+  assert.equal(store.get(aw.id).status, 'queued')
+  releases.get('limit-a1')()
+  await waitFor(() => releases.has('limit-a2'), 'second normal task starts after first completes')
+  assert.equal(store.get(aw.id).status, 'queued')
+  releases.get('limit-a2')()
+  await waitFor(() => releases.has('limit-aw'), 'worker starts after normal task releases identity')
+  releases.get('limit-aw')()
+  releases.get('limit-b')()
+  await waitFor(() => [a1, a2, b, aw].every((t) => store.get(t.id).status === 'done'), 'all limited tasks complete')
+  assert.equal(starts.length, 4)
+  await waitFor(() => zeroStats(runner.scheduler.stats()), 'runner releases agent slots')
+  await runner.shutdown()
+}
+
+async function testFollowUpSharesAgentLimit(mode = 'complete') {
+  const store = makeTempStore()
+  const opts = makeOpts({ concurrency: 2, workerConcurrency: 2 })
+  let releaseOther
+  let sent = false
+  const backend = {
+    id: 'fake', label: 'Fake', supportsResume: true,
+    async probe() { return { ok: true, detail: '' } },
+    async start({ prompt, events, turn, resumeSessionId }) {
+      if (resumeSessionId) sent = true
+      let currentTurn = turn
+      let stopped = false
+      const finish = () => {
+        if (stopped) return
+        events.onEvent({ ts: Date.now(), kind: 'final', text: 'done' }, currentTurn)
+        events.onTurnEnd({ response: 'done', ok: true }, currentTurn)
+      }
+      if (prompt.includes('followup-other')) releaseOther = finish
+      else setTimeout(finish, 10)
+      return {
+        sessionId: `followup-${++sessionSeq}`,
+        async send(_content, nextTurn) { sent = true; currentTurn = nextTurn ?? currentTurn; setTimeout(finish, 10) },
+        async stop() { stopped = true },
+        async close() { stopped = true }
+      }
+    }
+  }
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => opts, undefined, { send: () => {}, notify: () => {} })
+  runner.attachTeam(() => [{ id: 'a', name: 'A', backend: 'fake', maxConcurrentTasks: 1 }])
+  const first = store.create({ title: 'first', prompt: 'followup-first', workdir: '', backend: 'fake', agentId: 'a' })
+  runner.enqueue(first)
+  await waitFor(() => store.get(first.id)?.status === 'done' && zeroStats(runner.scheduler.stats()), 'first turn finishes')
+  const other = store.create({ title: 'other', prompt: 'followup-other', workdir: '', backend: 'fake', agentId: 'a' })
+  runner.enqueue(other)
+  await waitFor(() => !!releaseOther, 'other task starts')
+  const result = await runner.followUp(first.id, 'followup', { wait: false })
+  assert.equal(result.ok, true)
+  await wait(100)
+  assert.equal(sent, false, 'follow-up waits for the running same-agent task')
+  if (mode === 'shutdown') {
+    await runner.shutdown()
+    assert.equal(sent, false, 'shutdown wakes the waiting follow-up without launching it')
+    return
+  }
+  if (mode === 'cancel') {
+    assert.equal((await runner.cancel(first.id)).ok, true)
+    await waitFor(() => store.get(first.id)?.status === 'cancelled', 'waiting follow-up cancels')
+  } else if (mode === 'replace') {
+    store.update(first.id, { status: 'cancelled', runId: 'foreign-run' })
+    await waitFor(() => !runner.activeTurns.has(first.id), 'foreign replacement wakes waiting follow-up')
+  }
+  releaseOther()
+  if (mode === 'complete') {
+    await waitFor(() => sent, 'follow-up starts after agent slot release')
+    await waitFor(() => store.get(first.id)?.status === 'done', 'follow-up completes')
+  } else {
+    await waitFor(() => store.get(other.id)?.status === 'done', 'other work completes after cancellation')
+    await wait(50)
+    assert.equal(sent, false, 'cancelled follow-up is never launched')
+  }
+  await runner.shutdown()
+}
+
+async function testRunnerReclaimWait(mode = 'complete') {
+  const store = makeTempStore()
+  const opts = makeOpts({ concurrency: 2, workerConcurrency: 2 })
+  let finishChild, finishOther
+  let leaderSent = false
+  const backend = makeFakeBackend((prompt, finish) => {
+    if (prompt.includes('reclaim-leader')) return {
+      delegationText: '<delegate to="Worker">reclaim-child</delegate>',
+      onSend: () => { leaderSent = true; return { response: 'done' } }
+    }
+    if (prompt.includes('reclaim-child')) { finishChild = () => finish({ response: 'done' }); return { hold: true } }
+    if (prompt.includes('reclaim-other')) { finishOther = () => finish({ response: 'done' }); return { hold: true } }
+    return { response: 'done' }
+  })
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => opts, undefined, { send: () => {}, notify: () => {} })
+  runner.attachTeam(() => [
+    { id: 'a', name: 'Leader', backend: 'fake', maxConcurrentTasks: 1, subordinates: ['b'] },
+    { id: 'b', name: 'Worker', backend: 'fake' }
+  ])
+  const leader = store.create({ title: 'leader', prompt: 'reclaim-leader', workdir: '', backend: 'fake', agentId: 'a' })
+  runner.enqueue(leader)
+  await waitFor(() => !!finishChild && runner.scheduler.isYielded(leader.id), 'leader is waiting for its child')
+  const other = store.create({ title: 'other', prompt: 'reclaim-other', workdir: '', backend: 'fake', agentId: 'a' })
+  runner.enqueue(other)
+  await waitFor(() => !!finishOther, 'yielded agent slot starts other work')
+  finishChild()
+  await waitFor(() => store.list().some((t) => t.parentTaskId === leader.id && t.status === 'done'), 'child finishes')
+  await wait(700)
+  assert.equal(leaderSent, false, 'leader cannot resume while same agent is executing')
+  assert(runner.scheduler.isYielded(leader.id))
+  if (mode === 'cancel') {
+    await runner.cancel(leader.id)
+    await waitFor(() => store.get(leader.id).status === 'cancelled', 'cancelled reclaim exits')
+    assert.equal(leaderSent, false)
+  } else if (mode === 'replace') {
+    store.update(leader.id, { status: 'cancelled', runId: 'foreign-run' })
+    await waitFor(() => !runner.scheduler.isYielded(leader.id), 'foreign replacement wakes waiting reclaim')
+  }
+  finishOther()
+  if (mode === 'complete') await waitFor(() => store.get(leader.id).status === 'done', 'leader resumes after the slot is released')
+  await waitFor(() => zeroStats(runner.scheduler.stats()), 'reclaim or cancellation releases all slots')
+  assert.equal(leaderSent, mode === 'complete')
+  await runner.shutdown()
 }
 
 async function testLeaderSuspendsAndYieldsSlot() {
@@ -506,15 +862,50 @@ function testSettingsBoundaries() {
   assert.equal(loaded.workerConcurrency, 3)
 }
 
+function testAgentLimitPersistence() {
+  globalThis.__settingsDir = fs.mkdtempSync(path.join(tmp, 'agents-'))
+  const agent = { id: 'persist', name: 'Persist', backend: 'codex', color: '#fff', maxConcurrentTasks: 1 }
+  agentsModule.saveAgents([agent])
+  assert.equal(agentsModule.loadAgents().find((item) => item.id === agent.id).maxConcurrentTasks, 1)
+  assert.equal(agentsModule.normalizeAgent({ ...agent, maxConcurrentTasks: 1.5 }).maxConcurrentTasks, undefined)
+  assert.equal(agentsModule.normalizeAgent({ ...agent, maxConcurrentTasks: 33 }).maxConcurrentTasks, undefined)
+  const exported = bundleModule.serializeAgentBundle([{ ...agent, apiKey: 'credential-should-not-export' }], [], [], 'test')
+  assert(!exported.includes('credential-should-not-export'))
+  const parsed = bundleModule.parseAgentBundle(exported)
+  assert(parsed.ok)
+  assert.equal(parsed.bundle.agents[0].maxConcurrentTasks, 1)
+  const merged = bundleModule.mergeAgentBundle(parsed.bundle, { agents: [], groups: [], presets: [] })
+  assert(merged.ok)
+  assert.equal(merged.merge.agents[0].maxConcurrentTasks, 1)
+  agentsModule.saveAgents([{ ...agent, maxConcurrentTasks: undefined }])
+  assert.equal(agentsModule.loadAgents().find((item) => item.id === agent.id).maxConcurrentTasks, undefined)
+}
+
 const cases = [
   ['Scheduler 高并发 32 无 4 上限', testSchedulerHighConcurrency],
   ['Scheduler yield/reclaim 让槽与软上限', testSchedulerYieldReclaim],
   ['Scheduler 挂起期退出不漂移 + 幂等', testSchedulerYieldedExitNoDrift],
+  ['Agent 上限跨普通与队员池、不阻塞其他 Agent', testAgentLimitAcrossPools],
+  ['Agent 让槽后恢复优先且不超限', testAgentYieldReclaim],
+  ['Agent 恢复等待取消与配置更新', testAgentReclaimCancellationAndConfig],
+  ['接力等待前序任务完成最终收尾', testHandoffWaitsForFinalization],
+  ['换代按运行身份计数且不重复启动', testReplacedRunSlotIdentity],
+  ['追问与派单共享 Agent 槽位', testExternalAgentSlot],
+  ['子任务等待会等待异步恢复回调', testAsyncWaitRelease],
+  ['TaskRunner 按实时 Agent 配置串行', testRunnerAgentLimit],
+  ['TaskRunner 追问等待同 Agent 派单', () => testFollowUpSharesAgentLimit('complete')],
+  ['TaskRunner 取消等待名额的追问', () => testFollowUpSharesAgentLimit('cancel')],
+  ['TaskRunner 追问等待期间跨实例换代', () => testFollowUpSharesAgentLimit('replace')],
+  ['TaskRunner 关闭时唤醒等待名额的追问', () => testFollowUpSharesAgentLimit('shutdown')],
+  ['TaskRunner 恢复等待同 Agent 名额', () => testRunnerReclaimWait('complete')],
+  ['TaskRunner 取消等待恢复的任务', () => testRunnerReclaimWait('cancel')],
+  ['TaskRunner 恢复等待期间跨实例换代', () => testRunnerReclaimWait('replace')],
   ['TaskRunner 队长挂起/让槽/刷新/唤醒', testLeaderSuspendsAndYieldsSlot],
   ['TaskRunner 二层委派防死锁', testTwoLevelDelegationNoDeadlock],
   ['TaskRunner 并发调大即时唤醒', testSettingsConcurrencyPump],
   ['TaskRunner 取消挂起队长不泄漏槽位', testCancelSuspendedLeader],
   ['parseSettingsPatch/loadSettings 1–32 边界', testSettingsBoundaries]
+  ,['Agent 上限保存、清除与配置包', testAgentLimitPersistence]
 ]
 
 let failed = 0

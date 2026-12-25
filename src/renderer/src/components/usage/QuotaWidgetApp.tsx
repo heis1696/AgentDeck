@@ -1,9 +1,9 @@
-// 订阅配额悬浮小窗（?window=quota-widget）独立渲染树：310–420px 桌面 HUD。
-// 与主窗 SubscriptionPanel 共用 subscriptionMeta 的展示口径（厂商配色/简称、配额语义色、
-// agy 状态文案），但状态自持：只更新本地 UI 与内联提示条，绝不调用 bridge.notify
-// （桌面告警通知由主窗 App.tsx 统一发送，小窗隐藏后主窗仍照常提醒）。
+// 订阅配额悬浮小窗（?window=quota-widget）独立渲染树：310–520px 桌面 HUD。
+// 与主窗 SubscriptionPanel 共用 subscriptionMeta / subscriptionVisuals 的展示口径
+// （厂商配色/图标/简称、配额语义色、状态判定、agy 状态文案），但状态自持：只更新本地 UI 与内联提示条，
+// 绝不调用 bridge.notify（桌面告警通知由主窗 App.tsx 统一发送，小窗隐藏后主窗仍照常提醒）。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, ExternalLink, FolderSearch, LoaderCircle, Pin, PinOff, RefreshCw, ShieldCheck, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Clock, ExternalLink, FolderSearch, LoaderCircle, Pin, PinOff, RefreshCw, ShieldCheck, X } from 'lucide-react'
 import {
   bridge,
   fmtTime,
@@ -28,12 +28,14 @@ import {
   agySessionActive,
   formatAccountHeading,
   formatAgyStatusLine,
-  formatAlertTiersBrief,
-  formatResetCountdown,
-  quotaBarTone,
-  quotaWindowRemaining,
-  quotaWindowUsed
+  formatAlertTiersBrief
 } from './subscriptionMeta'
+import {
+  ProviderIconBadge,
+  computeQuotaWindowView,
+  formatLatestCheckTime,
+  resolveAccountStatusView
+} from './subscriptionVisuals'
 
 export function QuotaWidgetApp() {
   const api = bridge.subscriptions
@@ -41,6 +43,8 @@ export function QuotaWidgetApp() {
   const agyAvailable = !!agyApi
 
   const [accounts, setAccounts] = useState<SubscriptionAccountView[]>([])
+  const [accountsLoaded, setAccountsLoaded] = useState(!api)
+  const [accountsError, setAccountsError] = useState<string | null>(api ? null : '当前环境未挂载订阅监控接口')
   // 三档剩余预警档位：与主窗共用主进程落盘配置，告急判定/胶囊/刻度线都以它为准
   const [alertTiers, setAlertTiersState] = useState<QuotaAlertTiers>(() => cloneDefaultQuotaAlertTiers())
   // 小窗渲染树只在无边框窗存在（打开态）时挂载：初始即 open=true。
@@ -71,20 +75,38 @@ export function QuotaWidgetApp() {
   const openRef = useRef(widgetState.open)
   openRef.current = widgetState.open
   const mountedRef = useRef(true)
+  const listSeqRef = useRef(0)
   useEffect(() => () => { mountedRef.current = false }, [])
 
   /* ------------------------------------------------------------ 数据装载与广播同步 */
 
+  const loadAccounts = useCallback(async () => {
+    if (!api) return
+    const seq = ++listSeqRef.current
+    try {
+      const next = await api.list()
+      if (!mountedRef.current || seq !== listSeqRef.current) return
+      setAccounts(next)
+      setAccountsLoaded(true)
+      setAccountsError(null)
+    } catch (err) {
+      if (!mountedRef.current || seq !== listSeqRef.current) return
+      setAccountsError(err instanceof Error ? err.message : String(err))
+    }
+  }, [api])
+
   useEffect(() => {
     if (!api) return
-    void api.list().then(setAccounts).catch(() => {})
+    void loadAccounts()
     void api.getAlertTiers?.().then((tiers) => setAlertTiersState(normalizeQuotaAlertTiers(tiers))).catch(() => {})
     // subscriptions:updated 广播同步（alerts 的桌面通知由主窗负责，这里只更新本地状态）
     return api.onUpdated?.(({ accounts: next, alertTiers: tiers }) => {
       setAccounts(next)
+      setAccountsLoaded(true)
+      setAccountsError(null)
       if (tiers) setAlertTiersState(normalizeQuotaAlertTiers(tiers))
     })
-  }, [api])
+  }, [api, loadAccounts])
 
   useEffect(() => {
     void quotaWidgetGetState().then(setWidgetState).catch(() => {})
@@ -132,11 +154,15 @@ export function QuotaWidgetApp() {
     if (!api || busyRefresh || busyScan) return
     setBusyRefresh(true)
     try {
-      setAccounts(await api.refreshQuota())
+      const next = await api.refreshQuota()
+      if (!mountedRef.current) return
+      setAccounts(next)
+      setAccountsLoaded(true)
+      setAccountsError(null)
     } catch (err) {
       setNotice({ tone: 'error', text: `配额查询失败：${err instanceof Error ? err.message : String(err)}` })
     } finally {
-      setBusyRefresh(false)
+      if (mountedRef.current) setBusyRefresh(false)
     }
   }, [api, busyRefresh, busyScan])
 
@@ -144,11 +170,15 @@ export function QuotaWidgetApp() {
     if (!api) return
     setBusyAccountId(accountId)
     try {
-      setAccounts(await api.refreshQuota(accountId))
+      const next = await api.refreshQuota(accountId)
+      if (!mountedRef.current) return
+      setAccounts(next)
+      setAccountsLoaded(true)
+      setAccountsError(null)
     } catch (err) {
       setNotice({ tone: 'error', text: `配额查询失败：${err instanceof Error ? err.message : String(err)}` })
     } finally {
-      setBusyAccountId(null)
+      if (mountedRef.current) setBusyAccountId(null)
     }
   }, [api])
 
@@ -157,19 +187,27 @@ export function QuotaWidgetApp() {
     setBusyScan(true)
     try {
       const res = await api.scanLocal()
+      if (!mountedRef.current) return
       setAccounts(res.accounts)
+      setAccountsLoaded(true)
+      setAccountsError(null)
       setNotice({ tone: 'info', text: res.discoveredCount ? `已扫描到 ${res.discoveredCount} 个本机 CLI 凭证` : '未发现新的本机 CLI 凭证' })
     } catch (err) {
       setNotice({ tone: 'error', text: `扫描失败：${err instanceof Error ? err.message : String(err)}` })
     } finally {
-      setBusyScan(false)
+      if (mountedRef.current) setBusyScan(false)
     }
   }, [api, busyScan])
 
   /** done 后的静默配额刷新：不带全量 busy 闪烁，失败不打扰 */
   const refreshQuotaSilent = useCallback(() => {
     if (!api) return
-    void api.refreshQuota().then(setAccounts).catch(() => {})
+    void api.refreshQuota().then((next) => {
+      if (!mountedRef.current) return
+      setAccounts(next)
+      setAccountsLoaded(true)
+      setAccountsError(null)
+    }).catch(() => {})
   }, [api])
 
   /* ------------------------------------------------------------ agy 内联切号流 */
@@ -282,6 +320,7 @@ export function QuotaWidgetApp() {
   const agyOnline = !!agyStatus?.installed && !!agyStatus.email
   const agyDotTone = !agyStatus ? 'is-pending' : agyOnline ? 'is-on' : 'is-off'
   const agySwitching = agyBusy || agySessionActive(agySession)
+  const freshnessText = useMemo(() => formatLatestCheckTime(accounts, fmtTime), [accounts])
 
   // 筛选失效自动复位：远端移除某厂商最后一个账号后（或只剩一个厂商、筛选条整个隐藏），
   // 若仍停在该厂商筛选，列表会永久空窗——自动回落到「全部」。
@@ -356,6 +395,12 @@ export function QuotaWidgetApp() {
               <input
                 value={agyCodeInput}
                 onChange={(e) => setAgyCodeInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !agyBusy && agyCodeInput.trim()) {
+                    e.preventDefault()
+                    void submitAgyCode()
+                  }
+                }}
                 placeholder="粘贴授权码或完整回调 URL"
                 aria-label="agy 授权码"
               />
@@ -390,18 +435,28 @@ export function QuotaWidgetApp() {
   const renderCard = (account: SubscriptionAccountView) => {
     const meta = PROVIDER_META[account.provider]
     const heading = formatAccountHeading(account, meta.label)
+    const primaryName = heading || account.email || account.label
+    const showDistinctEmail = !!account.email && account.email.trim().toLowerCase() !== primaryName.trim().toLowerCase()
     const busy = busyAccountId === account.id
     const agyEmail = account.provider === 'antigravity' && account.email ? account.email.trim().toLowerCase() : null
     const agyCurrent = !!agyEmail && agyOnline && agyEmail === agyEmailNorm
-    // 卡片红色边条只认「最紧急」：第三档告急（已启用）或账号本身 error / expired
-    const isError = accountNeedsUrgentAttention(account, alertTiers)
+    const statusView = resolveAccountStatusView(account, alertTiers, agyCurrent)
     return (
-      <article key={account.id} className={`qw-card${isError ? ' is-error' : ''}`} style={{ '--hue': meta.hue } as React.CSSProperties}>
+      <article
+        key={account.id}
+        className={`qw-card${statusView.isErrorCard ? ' is-error' : ''}${agyCurrent ? ' is-current' : ''}`}
+        style={{ '--hue': meta.hue } as React.CSSProperties}
+      >
         <div className="qw-card-top">
-          <span className="qw-provider"><i aria-hidden="true" />{meta.shortLabel}</span>
-          <strong className="qw-name" title={heading || account.email || account.label}>{heading || account.email || account.label}</strong>
-          {account.plan ? <span className="qw-chip qw-chip-plan">{account.plan}</span> : null}
-          {agyCurrent ? <span className="qw-chip qw-chip-live">使用中</span> : null}
+          <ProviderIconBadge provider={account.provider} size="sm" className="qw-ico" />
+          <div className="qw-card-badges">
+            <span className="qw-provider"><i aria-hidden="true" />{meta.shortLabel}</span>
+            {account.plan ? <span className="qw-chip qw-chip-plan">{account.plan}</span> : null}
+            {agyCurrent ? <span className="qw-chip qw-chip-live">当前使用</span> : null}
+            {statusView.statusTag ? (
+              <span className={`qw-chip qw-chip-status is-${statusView.statusTone}`}>{statusView.statusTag}</span>
+            ) : null}
+          </div>
           <span className="qw-card-ops">
             {agyEmail && !agyCurrent && agyAvailable ? (
               <button
@@ -427,34 +482,42 @@ export function QuotaWidgetApp() {
           </span>
         </div>
 
+        <div className="qw-card-id">
+          <strong className="qw-name" title={account.sourcePath ?? account.label}>{primaryName}</strong>
+          {showDistinctEmail ? <span className="qw-email-sub" title={account.email}>{account.email}</span> : null}
+        </div>
+
         {account.quota?.windows.length ? (
           <div className="qw-windows">
             {account.quota.windows.map((w) => {
-              // 与主窗 100% 同一口径：双段对冲电量条（左=剩余，右=已用）+ 三档刻度 + 同侧双标
-              const rem = quotaWindowRemaining(w)
-              const used = quotaWindowUsed(w)
-              const tone = quotaBarTone(w, alertTiers)
-              const resetText = w.resetLabel ?? formatResetCountdown(w.resetAt)
-              const remPct = rem !== null ? Math.min(100, Math.max(0, rem)) : 0
-              const usedPct = used !== null ? Math.min(100, Math.max(0, used)) : (rem !== null ? Math.max(0, 100 - remPct) : 0)
-              const remWidth = remPct > 0 ? Math.max(3, remPct) : 0
-              const usedWidth = usedPct > 0 ? Math.max(3, usedPct) : 0
-              const hasBoth = remPct > 0 && usedPct > 0
+              const win = computeQuotaWindowView(w, alertTiers)
+              const toneClass = win.tone || 'is-unknown'
               return (
                 <div className="qw-win" key={w.id}>
                   <div className="qw-win-top">
-                    <span className="qw-win-label">{w.label}</span>
-                    {resetText ? <span className="qw-win-reset">{resetText}</span> : null}
+                    <div className="qw-win-meta">
+                      <span className="qw-win-label">{w.label}</span>
+                      {win.alertTag ? (
+                        <span className={`qw-win-alert is-${win.alertLevel}`}>{win.alertTag}</span>
+                      ) : null}
+                      {win.resetText ? (
+                        <span className={`qw-win-reset${win.resetExpired ? ' is-expired' : ''}`} title={win.resetTooltip ?? undefined}>
+                          <Clock size={10} aria-hidden="true" />
+                          <span>{win.resetText}</span>
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className={`qw-win-num ${toneClass}`}>{win.rem !== null ? `${win.rem}%` : '未知'}</span>
                   </div>
-                  <div className={`qw-bar${rem === 0 ? ' is-empty' : ''}${hasBoth ? ' is-split' : ''}`}>
+                  <div className={`qw-bar${win.rem === 0 ? ' is-empty' : ''}${win.isUnknown ? ' is-unknown' : ''}${win.hasBoth ? ' is-split' : ''}`}>
                     <i
-                      className={`qw-bar-rem ${tone}${remPct === 0 ? ' is-zero' : ''}${remPct > 0 && usedPct === 0 ? ' is-full' : ''}`}
-                      style={{ width: `${remWidth}%` }}
+                      className={`qw-bar-rem ${win.tone}${win.remPct === 0 ? ' is-zero' : ''}${win.remPct > 0 && win.usedPct === 0 ? ' is-full' : ''}`}
+                      style={{ width: `${win.remWidth}%` }}
                     />
-                    {usedPct > 0 ? (
+                    {win.usedPct > 0 ? (
                       <span
-                        className={`qw-bar-used${remPct === 0 ? ' is-full' : ''}`}
-                        style={{ width: `${usedWidth}%` }}
+                        className={`qw-bar-used${win.remPct === 0 ? ' is-full' : ''}`}
+                        style={{ width: `${win.usedWidth}%` }}
                         aria-hidden="true"
                       />
                     ) : null}
@@ -470,13 +533,13 @@ export function QuotaWidgetApp() {
                     ))}
                   </div>
                   <div className="qw-win-split">
-                    <span className={`qw-rem ${tone}`}>
+                    <span className={`qw-rem ${toneClass}`}>
                       <i aria-hidden="true" />
-                      {rem !== null ? `剩余 ${rem}%` : '剩余 —'}
+                      {win.rem !== null ? `剩余 ${win.rem}%` : '剩余 未知'}
                     </span>
                     <span className="qw-used">
                       <i aria-hidden="true" />
-                      {used !== null ? `已用 ${used}%` : '已用 —'}
+                      {win.used !== null ? `已用 ${win.used}%` : '已用 未知'}
                       {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
                     </span>
                   </div>
@@ -489,13 +552,13 @@ export function QuotaWidgetApp() {
         {account.quota?.credits ? (
           <div className="qw-credits">
             <span>{account.quota.credits.label}</span>
-            <strong>{account.quota.credits.remaining ?? account.quota.credits.detail ?? '—'}</strong>
+            <strong>{account.quota.credits.remaining ?? (account.quota.credits.unlimited ? '不限额' : account.quota.credits.detail ?? '未知')}</strong>
             {account.quota.credits.remaining && account.quota.credits.detail ? <small>{account.quota.credits.detail}</small> : null}
           </div>
         ) : null}
 
-        {account.error ? (
-          <div className="qw-card-err"><AlertTriangle size={11} aria-hidden="true" /> <span>{account.error}</span></div>
+        {statusView.issueMessage ? (
+          <div className="qw-card-err"><AlertTriangle size={11} aria-hidden="true" /> <span>{statusView.issueMessage}</span></div>
         ) : !account.quota ? (
           <div className="qw-card-idle">尚未拉取配额，点击刷新查看实时窗口。</div>
         ) : account.quota.windows.length === 0 && !account.quota.credits ? (
@@ -503,7 +566,7 @@ export function QuotaWidgetApp() {
         ) : null}
 
         <footer className="qw-card-foot">
-          <span>{account.lastCheckedAt ? `检查于 ${fmtTime(account.lastCheckedAt)}` : '待检查'}</span>
+          <span>{account.lastCheckedAt ? `检查于 ${fmtTime(account.lastCheckedAt)}` : '尚未检查'}</span>
           {account.canRefreshToken ? <em className="qw-chip qw-chip-renew">自动续期</em> : null}
         </footer>
       </article>
@@ -517,8 +580,13 @@ export function QuotaWidgetApp() {
         <span className="qw-title">订阅配额</span>
         {urgentAccounts.length > 0 ? (
           <span className="qw-pill is-alarm">{urgentAccounts.length} 告急</span>
-        ) : accounts.length > 0 ? (
+        ) : accountsLoaded && accounts.length > 0 ? (
           <span className="qw-pill is-ok">{accounts.length} 账号</span>
+        ) : !accountsLoaded && !accountsError ? (
+          <span className="qw-pill is-muted">读取中</span>
+        ) : null}
+        {accountsLoaded && accounts.length > 0 && (busyRefresh || freshnessText) ? (
+          <span className="qw-head-sync">{busyRefresh ? '刷新中…' : freshnessText}</span>
         ) : null}
         <div className="qw-head-actions">
           <button
@@ -560,6 +628,14 @@ export function QuotaWidgetApp() {
         </div>
       )}
 
+      {accountsLoaded && accountsError && (
+        <div className="qw-notice is-error" role="status" data-qw-notice>
+          <AlertTriangle size={12} aria-hidden="true" />
+          <span className="qw-notice-text">读取更新失败：{accountsError}</span>
+          <button type="button" className="qw-mini-btn" onClick={() => void loadAccounts()}>重试</button>
+        </div>
+      )}
+
       {agyAvailable && (
         <div className="qw-agy" data-qw-agy>
           <div className="qw-agy-row">
@@ -597,7 +673,26 @@ export function QuotaWidgetApp() {
       )}
 
       <div className="qw-body">
-        {accounts.length === 0 ? (
+        {!accountsLoaded && accountsError ? (
+          <div className="qw-empty is-error" data-qw-error role="alert">
+            <AlertTriangle size={22} className="qw-empty-icon" aria-hidden="true" />
+            <strong>订阅配额读取失败</strong>
+            <span>{accountsError}</span>
+            {api ? (
+              <div className="qw-empty-btns">
+                <button type="button" className="btn btn-sm" onClick={() => void loadAccounts()}>
+                  <RefreshCw size={12} aria-hidden="true" /> 重试
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : !accountsLoaded ? (
+          <div className="qw-empty is-loading" data-qw-loading role="status">
+            <LoaderCircle size={20} className="qw-empty-icon spin" aria-hidden="true" />
+            <strong>正在读取订阅配额…</strong>
+            <span>正在加载已接入的订阅账号与配额窗口。</span>
+          </div>
+        ) : accounts.length === 0 ? (
           <div className="qw-empty" data-qw-empty>
             <ShieldCheck size={26} className="qw-empty-icon" aria-hidden="true" />
             <strong>暂未接入订阅账号</strong>

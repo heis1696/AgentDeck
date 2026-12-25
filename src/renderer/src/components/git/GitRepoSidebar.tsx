@@ -10,21 +10,22 @@ export function reviewKey(item: GitIntegrationWorktreeItem) {
   return JSON.stringify([item.kind, item.taskId, item.branch, item.worktreePath])
 }
 
-export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
-  const [loaded, setLoaded] = useState<{ status: GitWorkbenchStatus; data: GitRefsData }>()
-  const refs = loaded?.status === status ? loaded?.data : undefined
+export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus, revision: number | GitWorkbenchStatus | undefined = status) {
+  const repoDir = status?.repoDir
+  const [loaded, setLoaded] = useState<{ repoDir: string; revision: typeof revision; data: GitRefsData }>()
+  const refs = loaded?.repoDir === repoDir && loaded?.revision === revision ? loaded?.data : undefined
   useEffect(() => {
-    if (!status || typeof api.refs !== 'function') { setLoaded(undefined); return }
+    if (!repoDir || typeof api.refs !== 'function') { setLoaded(undefined); return }
     let valid = true
-    async function load(snapshot: GitWorkbenchStatus) {
+    async function load(repoDir: string) {
       try {
-        const result = await api.refs(snapshot.repoDir)
-        if (valid) setLoaded(result.ok ? { status: snapshot, data: result.data } : undefined)
+        const result = await api.refs(repoDir)
+        if (valid) setLoaded(result.ok ? { repoDir, revision, data: result.data } : undefined)
       } catch { if (valid) setLoaded(undefined) }
     }
-    void load(status)
+    void load(repoDir)
     return () => { valid = false }
-  }, [api, status])
+  }, [api, repoDir, revision])
   return {
     localBranches: refs?.localBranches ?? status?.branches ?? [], remoteBranches: refs?.remoteBranches ?? [],
     tags: refs?.tags ?? [], stashes: refs?.stashes ?? []

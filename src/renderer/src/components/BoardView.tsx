@@ -1,14 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Goal, Issue, IssueStatus, Task } from '../../../shared/types'
+import type { Goal, Issue, IssuePriority, IssueStatus, Task } from '../../../shared/types'
 import type { Meeting } from '../../../shared/meeting'
+import type { AgentInfo } from '../../../shared/contracts'
 import { buildTaskLookup, resolveFamilyId } from '../../../shared/family'
 import { publicTasksOf } from '../../../shared/task-visibility'
 import { canTransitionIssue, validateIssueMove } from '../../../shared/taskflow'
 import { useMeetings } from '../hooks/useMeetings'
 import { useDeltaCatalog, type DeltaCatalogLifecycle, type DeltaCatalogSources } from '../hooks/useDeltaCatalog'
 import { meetingForNavigation, meetingNavigationTasks, meetingPresentation, meetingRootId } from './meeting/meetingViewState'
-import { bridge, fmtDuration } from '../api'
+import { bridge, fmtDuration, subscribeAgentsUpdated } from '../api'
 import { ISSUE_STATUS_LABELS, TASK_STATUS_LABELS, isParkedQueued, isSuspendedRunning, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, suspendedDetailLabel } from '../labels'
+import {
+  activeAdvFilterCount,
+  advFilterSummary,
+  CARD_COLOR_LABELS,
+  collectAgentOptions,
+  collectBackendOptions,
+  collectLabelOptions,
+  collectWorkdirOptions,
+  EMPTY_ADV_FILTERS,
+  isAdvFilterActive,
+  isCardColorMode,
+  matchesAdvFilters,
+  nextCardColorMode,
+  PRIORITY_LABELS,
+  PRIORITY_ORDER
+} from './board/boardFilters'
+import type { BoardAdvFilters, CardColorMode } from './board/boardFilters'
 import { taskService } from '../task-service'
 import { ui } from '../ui/interaction-center'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
@@ -21,7 +39,6 @@ import { currentGitChanges } from '../../../shared/git-snapshot'
 
 type CardKind = 'normal' | 'delegate' | 'handoff' | 'fork' | 'goal' | 'meeting'
 export type BoardNode = { task: Task; issue?: Issue; children: BoardNode[] }
-const PRIORITY_LABELS: Record<Issue['priority'], string> = { urgent: '紧急', high: '高', medium: '中', low: '低', none: '无' }
 const KIND_LABELS: Record<CardKind, string> = { normal: '普通', delegate: '委派', handoff: '接力', fork: 'Fork', goal: '目标', meeting: '会议' }
 const SIDE_COLUMNS = new Set<IssueStatus>(['backlog', 'blocked', 'cancelled'])
 const DAY = 86_400_000
@@ -191,6 +208,10 @@ interface BoardFilters {
   kindFilter: CardKind | 'all'
   highlightRelated: boolean
   expandedSideCols: Set<IssueStatus>
+  /** 卡片配色模式（按类型/按优先级/素色）——纯显示偏好 */
+  cardColor: CardColorMode
+  /** 多维筛选区是否收起 */
+  filtersCollapsed: boolean
 }
 
 function readStorageRecord(key: string): Record<string, unknown> | null {
@@ -203,14 +224,16 @@ function readStorageRecord(key: string): Record<string, unknown> | null {
   }
 }
 
-/** 只读长期偏好：时间范围（永不含 'day'）、仅看主单、类型胶囊、同源高亮、已展开的旁路列 */
+/** 只读长期偏好：时间范围（永不含 'day'）、仅看主单、类型胶囊、同源高亮、已展开的旁路列、卡片配色、筛选区收起态 */
 function readBoardFilters(): BoardFilters {
   const defaults: BoardFilters = {
     timeScope: 'today',
     rootOnly: false,
     kindFilter: 'all',
     highlightRelated: true,
-    expandedSideCols: new Set<IssueStatus>()
+    expandedSideCols: new Set<IssueStatus>(),
+    cardColor: 'type',
+    filtersCollapsed: false
   }
   const saved = readStorageRecord(BOARD_FILTERS_KEY)
   const legacy = saved ? null : readStorageRecord(BOARD_FILTERS_LEGACY_KEY)
@@ -228,7 +251,9 @@ function readBoardFilters(): BoardFilters {
     rootOnly,
     kindFilter: rootOnly && kindFilter === 'delegate' ? 'all' : kindFilter,
     highlightRelated: typeof source.highlightRelated === 'boolean' ? source.highlightRelated : defaults.highlightRelated,
-    expandedSideCols: new Set<IssueStatus>(expanded.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus)))
+    expandedSideCols: new Set<IssueStatus>(expanded.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus))),
+    cardColor: isCardColorMode(source.cardColor) ? source.cardColor : defaults.cardColor,
+    filtersCollapsed: source.filtersCollapsed === true
   }
 }
 
@@ -269,6 +294,11 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [highlightRelated, setHighlightRelated] = useState(savedFilters.highlightRelated)
   const [hoveredFamilyId, setHoveredFamilyId] = useState<string | null>(null)
   const [expandedSideCols, setExpandedSideCols] = useState<Set<IssueStatus>>(() => savedFilters.expandedSideCols)
+  // 多维组合筛选（优先级/队员/后端/工作区/标签/仅置顶）：会话内瞬态，与搜索词一样不落盘
+  const [advFilters, setAdvFilters] = useState<BoardAdvFilters>(EMPTY_ADV_FILTERS)
+  const [advOpen, setAdvOpen] = useState(!savedFilters.filtersCollapsed)
+  const [cardColor, setCardColor] = useState<CardColorMode>(savedFilters.cardColor)
+  const [agents, setAgents] = useState<AgentInfo[]>([])
   const [goals, setGoals] = useState<Goal[]>([])
   const { meetings, error: meetingsError, refresh: refreshMeetings } = useMeetings()
   const [now, setNow] = useState(Date.now)
@@ -317,9 +347,19 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const offGoals = bridge.goals.onUpdated((goal) => setGoals((cur) => cur.some((g) => g.id === goal.id) ? cur.map((g) => g.id === goal.id ? goal : g) : [...cur, goal]))
     const offGoalDeleted = bridge.goals.onDeleted((id) => setGoals((cur) => cur.filter((g) => g.id !== id)))
     void bridge.goals.list().then(setGoals).catch(() => {})
+    // 队员花名册：筛选下拉与卡片署名用（拉一次 + 订阅增量，失败静默降级为按原始 id 展示）
+    let acceptInitialRoster = true
+    const offAgents = subscribeAgentsUpdated((list) => {
+      acceptInitialRoster = false
+      setAgents([...list])
+    })
+    void bridge.agents?.list?.().then((list) => {
+      if (acceptInitialRoster) setAgents(list)
+    }).catch(() => {})
     const timer = window.setInterval(() => setNow(Date.now()), 30_000)
     return () => {
-      offTasks(); offGoals(); offGoalDeleted(); window.clearInterval(timer)
+      acceptInitialRoster = false
+      offTasks(); offGoals(); offGoalDeleted(); offAgents(); window.clearInterval(timer)
       ++issuesRequestRef.current
     }
   }, [refreshIssues])
@@ -348,10 +388,12 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         rootOnly,
         kindFilter,
         highlightRelated,
-        expandedSideCols: [...expandedSideCols]
+        expandedSideCols: [...expandedSideCols],
+        cardColor,
+        filtersCollapsed: !advOpen
       }))
     } catch { /* Storage may be unavailable. */ }
-  }, [timeScope, rootOnly, kindFilter, highlightRelated, expandedSideCols])
+  }, [timeScope, rootOnly, kindFilter, highlightRelated, expandedSideCols, cardColor, advOpen])
   // 单日记忆只在会话内保鲜：看历史日 → 点开详情 → 返回看板仍停在原日，重启应用自动回到默认
   useEffect(() => {
     try {
@@ -423,17 +465,19 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const dayNavValue = timeScope === 'day' && selectedDay != null
     ? String(selectedDay)
     : timeScope === 'today' ? String(todayFloor) : ''
-  const filtering = !!query.trim() || rootOnly || kindFilter !== 'all'
+  const filtering = !!query.trim() || rootOnly || kindFilter !== 'all' || isAdvFilterActive(advFilters)
 
   const matchesCard = useCallback((entry: FlatBoardCard, applyKind: boolean): boolean => {
     const { task, issue } = entry.node
     // 「仅看主单」：隐藏委派子单（嵌套卡 / agent 建单 / 有母单的任务）
     if (rootOnly && (entry.depth > 0 || issue?.createdBy === 'agent' || !!task.parentTaskId)) return false
+    // 多维组合筛选（优先级/队员/后端/工作区/标签/仅置顶）：与置顶条、列计数、子单列表共用同一口径
+    if (!matchesAdvFilters(task, issue, advFilters)) return false
     if (applyKind && kindFilter !== 'all' && cardKindOf(entry) !== kindFilter) return false
     const q = query.trim().toLowerCase()
     if (!q) return true
     return `${issue?.identifier ?? ''} ${task.title} ${task.prompt} ${issue?.labels.join(' ') ?? ''} ${task.backend} ${entry.lineage}`.toLowerCase().includes(q)
-  }, [cardKindOf, kindFilter, query, rootOnly])
+  }, [advFilters, cardKindOf, kindFilter, query, rootOnly])
 
   const baseMatchedCards = useMemo(() => timeFilteredCards.filter((entry) => matchesCard(entry, false)), [matchesCard, timeFilteredCards])
   const visibleCards = useMemo(
@@ -442,11 +486,24 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   )
   const visibleCount = visibleCards.length
 
+  /** 当前筛选下可见卡的 id 集：母单折叠子单列表按同一口径过滤，子列表不再泄露被筛掉的卡 */
+  const visibleChildIds = useMemo(() => new Set(visibleCards.map((entry) => entry.node.task.id)), [visibleCards])
+
   const kindCounts = useMemo(() => {
     const counts: Record<CardKind | 'all', number> = { all: baseMatchedCards.length, normal: 0, delegate: 0, handoff: 0, fork: 0, goal: 0, meeting: 0 }
     for (const entry of baseMatchedCards) counts[cardKindOf(entry)] += 1
     return counts
   }, [baseMatchedCards, cardKindOf])
+
+  // 多维筛选下拉的候选：全部从当前卡面集合推导（队员并入已注册花名册，已删队员的历史卡仍可筛）
+  const agentLabelOf = useCallback((id: string) => agents.find((agent) => agent.id === id)?.name ?? id, [agents])
+  const cardNodes = useMemo(() => flatCards.map((entry) => entry.node), [flatCards])
+  const backendOptions = useMemo(() => collectBackendOptions(cardNodes), [cardNodes])
+  const workdirOptions = useMemo(() => collectWorkdirOptions(cardNodes), [cardNodes])
+  const labelOptions = useMemo(() => collectLabelOptions(cardNodes), [cardNodes])
+  const agentOptions = useMemo(() => collectAgentOptions(cardNodes, agents), [cardNodes, agents])
+  const advCount = activeAdvFilterCount(advFilters)
+  const advSummary = useMemo(() => advFilterSummary(advFilters, agentLabelOf), [advFilters, agentLabelOf])
 
   const familyCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -535,7 +592,9 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const isPinned = !!issue?.pinned
     const kind = cardKindOf(entry)
     const statusKey = nodeStatus(node)
-    const workers = descendantsFlat(node)
+    // 子单列表与列计数同一口径：被筛掉的子单不再出现在母单折叠列表里（含「仅看主单」下的全部隐藏）
+    const allWorkers = descendantsFlat(node)
+    const workers = allWorkers.filter((child) => visibleChildIds.has(child.node.task.id))
     const done = workers.filter((child) => child.node.task.status === 'done').length
     const childListOpen = expandedChildLists.has(task.id)
     const isRelated = activeHighlightGroup === entry.familyId
@@ -543,7 +602,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     return (
       <article
         key={task.id}
-        className={`board-card issue-card kind-${kind} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${suspended ? ' is-suspended' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+        className={`board-card issue-card kind-${kind} prio-${issue?.priority ?? 'none'} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${suspended ? ' is-suspended' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
         data-card-kind={kind}
         data-task-id={task.id}
         data-root-id={entry.rootId}
@@ -599,6 +658,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           {issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}
         </div>
         <div className="board-card-meta">
+          {task.agentId && <span className="board-agent-name" title={`队员：${agentLabelOf(task.agentId)}`}>{agentLabelOf(task.agentId)}</span>}
           <span className="badge board-backend">{task.backend}</span>
           {diffBadge(task)}
           <span className="board-elapsed" title="执行耗时">{elapsed(task, now)}</span>
@@ -637,7 +697,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           >
             <button type="button" className="board-workers-toggle" aria-expanded={childListOpen} onClick={(event) => { event.stopPropagation(); toggleChildList(task.id) }}>
               <ChevronDown size={11} aria-hidden="true" className={childListOpen ? '' : 'is-flipped'} />
-              <span>子单 {workers.length} · 已完成 {done}</span>
+              <span>{workers.length !== allWorkers.length ? `子单 ${workers.length} / ${allWorkers.length}` : `子单 ${workers.length}`} · 已完成 {done}</span>
             </button>
             {childListOpen && (
               <div className="board-child-list">
@@ -677,10 +737,13 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     setTimeScope(next)
     if (next === 'today') setSelectedDay(todayFloor)
   }
-  /** 只清第 2 行的卡片筛选（保留当前时间范围），空态横幅的「清除筛选」用 */
-  const clearCardFilters = () => { setQuery(''); setRootOnly(false); setKindFilter('all') }
+  /** 只清卡片筛选（保留当前时间范围）：搜索词、类型、仅看主单与多维组合条件一并归零；空态横幅的「清除筛选」用 */
+  const clearCardFilters = () => { setQuery(''); setRootOnly(false); setKindFilter('all'); setAdvFilters(EMPTY_ADV_FILTERS) }
   /** 「× 重置」：筛选与时间范围一起归零，回到默认的今天 */
   const clearFilters = () => { clearCardFilters(); goTimeScope('today') }
+  const patchAdvFilters = (patch: Partial<BoardAdvFilters>) => setAdvFilters((cur) => ({ ...cur, ...patch }))
+  /** 筛选行的「清空」：只归零多维组合条件（保留搜索词 / 类型 / 时间范围） */
+  const clearAdvOnly = () => setAdvFilters(EMPTY_ADV_FILTERS)
   const toggleKindFilter = (key: CardKind | 'all') => {
     // 再次点击已选中的具体类型 → 自动切回「全部」，不再需要额外操作解除单类型视角
     if (key !== 'all' && kindFilter === key) { setKindFilter('all'); return }
@@ -952,8 +1015,20 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             ))}
           </div>
 
-          {/* 第 2 行右簇：只留直白开关（隐形的状态下拉/来源下拉全部移除），重置永远在末尾 */}
+          {/* 第 2 行右簇：直白开关 + 筛选区折叠 + 配色模式，重置永远在末尾 */}
           <div className="board-type-right">
+            <button
+              type="button"
+              className={`board-toggle-chip board-adv-toggle${advCount > 0 ? ' is-on' : ''}`}
+              aria-expanded={advOpen}
+              data-filter-toggle="true"
+              title={advCount > 0 ? `收起 / 展开筛选区（生效：${advSummary}）` : '展开更多筛选：优先级 / 队员 / CLI 后端 / 工作区 / 标签 / 仅置顶'}
+              onClick={() => setAdvOpen((open) => !open)}
+            >
+              <span>筛选</span>
+              {advCount > 0 && <span className="board-filter-count" aria-label={`${advCount} 个生效条件`}>{advCount}</span>}
+              <ChevronDown size={12} aria-hidden="true" className={advOpen ? '' : 'is-flipped'} />
+            </button>
             <button
               type="button"
               className={`board-toggle-chip${rootOnly ? ' is-on' : ''}`}
@@ -975,6 +1050,16 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
               <span className="board-toggle-dot" aria-hidden="true" />
               <span>同源高亮</span>
             </button>
+            <button
+              type="button"
+              className="board-toggle-chip board-color-cycle"
+              data-color-cycle="true"
+              title={`切换卡片配色：${CARD_COLOR_LABELS[cardColor]} → ${CARD_COLOR_LABELS[nextCardColorMode(cardColor)]}（偏好自动记忆）`}
+              onClick={() => setCardColor(nextCardColorMode)}
+            >
+              <span className="board-toggle-dot" aria-hidden="true" />
+              <span>{CARD_COLOR_LABELS[cardColor]}</span>
+            </button>
             {(filtering || timeScope !== 'today') && (
               <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={clearFilters}>
                 <X size={13} /> 重置
@@ -982,6 +1067,102 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             )}
           </div>
         </div>
+
+        {/* 第 3 行（可折叠）：多维组合筛选。全部走稳定标识（priority / agentId / backend / workdir / labels / pinned） */}
+        {advOpen && (
+          <div className="board-adv-filters" data-adv-filters="true" role="group" aria-label="多维组合筛选">
+            <label className="board-adv-field">
+              <span>优先级</span>
+              <select
+                data-filter-dim="priority"
+                aria-label="按优先级筛选"
+                className={advFilters.priority !== 'all' ? 'is-set' : ''}
+                value={advFilters.priority}
+                onChange={(event) => patchAdvFilters({ priority: event.target.value as IssuePriority | 'all' })}
+              >
+                <option value="all">全部</option>
+                {PRIORITY_ORDER.map((priority) => <option key={priority} value={priority}>{PRIORITY_LABELS[priority]}</option>)}
+              </select>
+            </label>
+            {agentOptions.length > 0 && (
+              <label className="board-adv-field">
+                <span>队员</span>
+                <select
+                  data-filter-dim="agentId"
+                  aria-label="按队员筛选"
+                  className={advFilters.agentId !== 'all' ? 'is-set' : ''}
+                  value={advFilters.agentId}
+                  onChange={(event) => patchAdvFilters({ agentId: event.target.value })}
+                >
+                  <option value="all">全部</option>
+                  <option value="">（未指定队员）</option>
+                  {agentOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+            )}
+            {backendOptions.length > 1 && (
+              <label className="board-adv-field">
+                <span>后端</span>
+                <select
+                  data-filter-dim="backend"
+                  aria-label="按 CLI 后端筛选"
+                  className={advFilters.backend !== 'all' ? 'is-set' : ''}
+                  value={advFilters.backend}
+                  onChange={(event) => patchAdvFilters({ backend: event.target.value })}
+                >
+                  <option value="all">全部</option>
+                  {backendOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+            )}
+            {workdirOptions.length > 1 && (
+              <label className="board-adv-field">
+                <span>工作区</span>
+                <select
+                  data-filter-dim="workdir"
+                  aria-label="按工作区筛选"
+                  className={advFilters.workdir !== 'all' ? 'is-set' : ''}
+                  value={advFilters.workdir}
+                  onChange={(event) => patchAdvFilters({ workdir: event.target.value })}
+                >
+                  <option value="all">全部</option>
+                  {workdirOptions.map((option) => <option key={option.value} value={option.value} title={option.value || undefined}>{option.label}</option>)}
+                </select>
+              </label>
+            )}
+            {labelOptions.length > 0 && (
+              <label className="board-adv-field">
+                <span>标签</span>
+                <select
+                  data-filter-dim="label"
+                  aria-label="按标签筛选"
+                  className={advFilters.label !== 'all' ? 'is-set' : ''}
+                  value={advFilters.label}
+                  onChange={(event) => patchAdvFilters({ label: event.target.value })}
+                >
+                  <option value="all">全部</option>
+                  {labelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              className={`board-toggle-chip${advFilters.pinnedOnly ? ' is-on' : ''}`}
+              aria-pressed={advFilters.pinnedOnly}
+              data-filter-pinned-only="true"
+              title="只看置顶 / 挂起的 Issue"
+              onClick={() => patchAdvFilters({ pinnedOnly: !advFilters.pinnedOnly })}
+            >
+              <span className="board-toggle-dot" aria-hidden="true" />
+              <span>仅置顶</span>
+            </button>
+            {isAdvFilterActive(advFilters) && (
+              <button type="button" className="board-filter-reset" data-filter-clear="true" title={`清空本行筛选（生效：${advSummary}）；保留时间范围与搜索词`} onClick={clearAdvOnly}>
+                <X size={12} /> 清空
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {issuesError && (
@@ -1049,7 +1230,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
 
       {emptyBanner}
 
-      <div className="board issue-board">
+      <div className="board issue-board" data-card-color={cardColor}>
         {visibleColumns.map(({ column, colCards }) => {
           const items = colCards.filter((entry) => !entry.isOrphan)
           const orphans = colCards.filter((entry) => entry.isOrphan)

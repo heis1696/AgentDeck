@@ -74,6 +74,57 @@ const ok = (condition, label) => {
 }
 const event = (seq, kind, text, data) => ({ seq, ts: seq, kind, ...(text === undefined ? {} : { text }), ...(data === undefined ? {} : { data }) })
 
+// 真实 CLI 批身份，含冻结前缀、同 seq 替换和中途再次掉线。恢复不能依赖 final。
+const batch = (seq, kind, text, data, turn = 'live') => ({
+  ...event(seq, kind, text, data), eventId: `agentdeck:batch:${turn}:${seq}`
+})
+const warning = Object.freeze(batch(8, 'error', 'Reconnecting... 1/5'))
+const pending = [
+  event(1, 'user', 'A'), event(2, 'final', 'a'), event(3, 'user', 'B'), event(4, 'final', 'b'),
+  event(5, 'user', 'C'), event(6, 'final', 'c'), event(7, 'user', 'D'), warning,
+  batch(9, 'usage'), batch(10, 'text', '  '), batch(11, 'status', 'codex 1234…'),
+  batch(12, 'tool', 'Bash', { phase: 'result', ok: false }), batch(13, 'text', '旧轮迟到', undefined, 'old')
+]
+const replay = (events) => {
+  const model = useTurnTimeline(events, 'p')
+  assert.deepEqual(model, buildTurnTimeline(events, 'p'))
+  return model.turns.at(-1)
+}
+globalThis.__resetTurnModelReactStub()
+assert.deepEqual(replay(pending).pendingRetries, [warning])
+const resumed = [...pending, { ...batch(14, 'text', '已恢复'), type: 'text.delta', durability: 'live' }]
+const recovered = replay(resumed)
+assert.equal(recovered.done, false)
+assert.equal(recovered.pendingRetries, undefined)
+assert.equal(recovered.items[0].work[0], warning)
+const again = batch(15, 'error', 'stream disconnected before completion')
+const dropped = [...resumed, again]
+assert.deepEqual(replay(dropped).pendingRetries, [again])
+assert.equal(replay([...dropped, batch(16, 'tool', 'Bash', { phase: 'started' })]).pendingRetries, undefined)
+assert.deepEqual(replay([...dropped, batch(16, 'usage')]).pendingRetries, [again])
+assert.equal(replay([batch(1, 'status', 'Pi 正在自动重试 (1/2)…'), batch(2, 'status', 'Pi 自动重试成功，继续执行')]).pendingRetries, undefined)
+globalThis.__resetTurnModelReactStub()
+
+const scope = { runId: 'r', turnId: 't' }
+const retryError = { ...warning, execution: scope }
+const inspect = (extra, host = {}) => resolveWorkerExecution([retryError, ...extra], { ...scope, ...host })
+assert.equal(inspect([{ ...event(9, 'text', '迟到'), execution: { ...scope, runId: 'old' } }]).error, warning.text)
+for (const progress of [event(9, 'text', '恢复'), event(9, 'tool', 'Read', { phase: 'result', ok: true })]) {
+  const view = inspect([{ ...progress, execution: scope }])
+  assert.equal(view.status, 'running')
+  assert.equal(view.error, undefined)
+  assert.equal(view.endedAt, undefined)
+  assert.equal(view.events[0], retryError)
+}
+assert.equal(inspect([], { status: 'done' }).error, undefined)
+for (const status of ['failed', 'cancelled']) {
+  const view = inspect([{ ...event(9, 'text', '消息'), execution: scope }], { status, error: '终止原因', endedAt: 10 })
+  assert.equal(view.status, status)
+  assert.equal(view.error, '终止原因')
+  assert.equal(view.endedAt, 10)
+}
+ok(true, 'retry progress clears transient errors before final without changing logs or terminal failures')
+
 const merged = mergeTaskEvents([event(2, 'text', 'old'), event(1, 'user', 'first')], [event(2, 'text', 'new'), event(3, 'final', 'done')])
 ok(merged.map((item) => item.seq).join(',') === '1,2,3' && merged[1].text === 'new', 'live events replace duplicate seq and remain ordered')
 
@@ -731,6 +782,35 @@ ok(
   ]) === 0,
   'findLastReportItemIndex skips a whitespace-only final and finds the earlier text'
 )
+
+// 同一监测穿过 final 后的工具、空终态和 CLI 初始化，仍须回到原 work。
+globalThis.__resetTurnModelReactStub()
+const cleanupEvents = [
+  event(1, 'user', '检查'),
+  monitorEvent(2, { monitorId: 'cleanup' }),
+  event(3, 'final', '完成'),
+  event(4, 'tool', 'Read'),
+  event(5, 'final', ''),
+  event(6, 'status', 'codex init'),
+  event(7, 'final', ' '),
+  { ...event(8, 'status', '阶段接力', { action: { kind: 'continue', start: 'auto', brief: '阶段' } }), type: 'agentdeck.action' },
+  monitorEvent(9, { monitorId: 'cleanup', phase: 'ended', liveness: 'dead', exit: 'settled' }, '收尾')
+]
+const cleanupBefore = useTurnTimeline(cleanupEvents.slice(0, -1), '')
+const cleanupAfter = useTurnTimeline(cleanupEvents, '')
+assert.deepEqual(cleanupAfter, buildTurnTimeline(cleanupEvents, ''))
+assert.equal(cleanupBefore.turns[0].monitors[0].entries.length, 1)
+assert.equal(cleanupAfter.turns[0].monitors[0].entries.length, 2)
+assert.equal(cleanupAfter.detachedMonitors.length, 0)
+assert.equal(cleanupAfter.turns.length, 4)
+for (const boundary of [event(8, 'user', '下一问'), event(8, 'status', '结果已回灌')]) {
+  const isolated = buildTurnTimeline([...cleanupEvents.slice(0, 7), boundary, cleanupEvents.at(-1)], '')
+  assert.equal(isolated.detachedMonitors.length, 1)
+}
+const differentExecution = cleanupEvents.map(e => e.kind === 'monitor'
+  ? { ...e, execution: { runId: 'run', turnId: String(e.seq) } } : e)
+assert.equal(buildTurnTimeline(differentExecution, '').detachedMonitors.length, 1)
+ok(true, 'cleanup monitor stays attached across synthetic tails only, with incremental/full parity')
 
 // 4.9) useTurnTimeline 增量切片与全量 buildTurnTimeline 100% deepEqual（同回合 final 后追加 monitor / 跨回合迟到 / 同 seq 替换 reconciled）
 globalThis.__resetTurnModelReactStub?.()

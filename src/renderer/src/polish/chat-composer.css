@@ -124,3 +124,114 @@
     display: none;
   }
 }
+
+/* ---- Issue 聊天：输入框下方当前工作区只读条（实际发送目标 rootWorkdir）---- */
+.chat-composer .composer-workdir-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin: 0 var(--space-2) var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  min-width: 0;
+}
+
+.chat-composer .composer-workdir-bar > svg {
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+
+.chat-composer .composer-workdir-bar .composer-workdir-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+  cursor: text;
+}
+
+.chat-composer .composer-workdir-bar .composer-workdir-path.is-empty {
+  font-style: italic;
+}
+
+.chat-composer .composer-workdir-bar .composer-workdir-copy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+@container (max-width: 440px) {
+  .chat-composer .composer-workdir-bar .composer-workdir-label {
+    display: none;
+  }
+}
+
+/* ---- Issue 待审查提醒浮层：对话流与输入框之间，非阻塞、不抢焦点 ---- */
+.issue-review-reminder-host {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin: 0 auto;
+  padding: 0 var(--space-3) var(--space-2);
+  display: flex;
+  flex-direction: column;
+}
+
+.issue-review-reminder {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-left-color: var(--status-queued);
+  border-radius: var(--radius-md);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--status-queued) 8%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  box-shadow: var(--shadow-sm);
+}
+
+.issue-review-reminder-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.issue-review-reminder-head > svg {
+  flex: 0 0 auto;
+  color: var(--status-queued);
+}
+
+.issue-review-reminder-meta {
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.issue-review-reminder-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+.issue-review-reminder-error {
+  color: var(--status-failed-fg);
+  font-size: var(--text-micro);
+}
+
+.issue-review-reminder-close {
+  color: var(--text-dim);
+}

@@ -123,7 +123,7 @@ try {
     const revStore = new evoMod.AgentRevisionStore(path.join(tmpDir, 'svc-revs'))
     let team = [
       { id: 'ag_lead', name: 'Lead', backend: 'claude', color: '#4f8cff', role: '领队', subordinates: ['ag_proto', 'ag_other_proto'] },
-      { id: 'ag_proto', name: 'Codex', backend: 'codex', color: '#8b95a5', role: '工程师', model: 'gpt-5.2-codex', presetId: 'p1', systemPrompt: '通用开发' },
+      { id: 'ag_proto', name: 'Codex', backend: 'codex', color: '#8b95a5', role: '工程师', model: 'gpt-5.2-codex', presetId: 'p1', maxConcurrentTasks: 1, systemPrompt: '通用开发' },
       { id: 'ag_other_proto', name: 'Claude', backend: 'claude', color: '#d97757', role: '工程师' },
       { id: 'ag_outsider', name: 'Outsider', backend: 'zcode', color: '#111', role: '外人' },
       { id: 'ag_forge', name: '__forge__', backend: 'zcode', color: '#f59e0b', role: '锻造' }
@@ -160,6 +160,7 @@ try {
       && wsClone.worker.backend === 'codex'
       && wsClone.worker.model === 'gpt-5.2-codex'
       && wsClone.worker.presetId === 'p1'
+      && wsClone.worker.maxConcurrentTasks === 1
       && !wsClone.worker.systemPrompt.includes('<delegate'),
       'Copy 派生继承原型 backend/model/presetId 并剥离 XML 协议标记'
     )
@@ -189,6 +190,7 @@ try {
     const tuneLocked = await svc.tuneWorker('ag_lead', { worker: 'Codex·测试', systemPrompt: '改写' }, {})
     const retireLocked = await svc.retireWorker('ag_lead', 'Codex·测试', {})
     check(!tuneLocked.ok && !retireLocked.ok, '用户锁定（locked）后领队不可调优或退役该分身')
+    check(team.find((a) => a.id === globalClone.worker.id)?.maxConcurrentTasks === 1, '锁定和被拒绝的修改保留并发上限')
 
     await svc.toggleLock(globalClone.worker.id, false)
     const tuned = await svc.tuneWorker('ag_lead', { worker: 'Codex·测试', systemPrompt: '升级版单测规范', reason: '针对 fail 调优' }, {})

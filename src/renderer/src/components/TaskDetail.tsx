@@ -66,6 +66,7 @@ import { CouncilPane } from './task/CouncilPane'
 import { ConsultPane } from './task/ConsultPane'
 import { GoalStage } from './task/GoalStage'
 import { InterruptDialog } from './task/InterruptDialog'
+import { IssueReviewReminder, readReviewInterval } from './task/IssueReviewReminder'
 import { MissionTree } from './task/MissionTree'
 import { PermissionPrompt } from './task/PermissionPrompt'
 import { UserQuestionCard } from './task/UserQuestionCard'
@@ -731,16 +732,26 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   // 链尾收官横幅动作：标记 Issue 完成 / 接力下一阶段 / 继续追问排障 / 核对剩余阶段并收尾
   const [bannerBusy, setBannerBusy] = useState(false)
   const handleMarkIssueDone = useCallback(async () => {
-    if (bannerBusy) return
+    if (bannerBusy) return false
     setBannerBusy(true)
     try {
       const ok = await updateWorkflow('done')
       if (ok) ui.toast.success('已标记 Issue 完成')
       else ui.toast.error('状态未更新：流转不合法或 Issue 不存在')
+      return Boolean(ok)
     } finally {
       setBannerBusy(false)
     }
   }, [bannerBusy, updateWorkflow])
+  // 待审查提醒确认前重核：取 Issue 最新状态与任务最新快照，避免陈旧面板误标完成
+  const recheckReviewState = useCallback(async (): Promise<'ok' | 'changed' | 'error'> => {
+    const [next, latest] = await Promise.all([refreshIssue(true), bridge.tasks.get(rootId)])
+    if (!next) return 'error'
+    if (next.id !== issueId || next.taskId !== rootId || next.status !== 'in_review') return 'changed'
+    if (!latest || latest.status !== 'done' || latest.runId !== rootTask.runId ||
+        latest.endedAt !== rootTask.endedAt || latest.attempt !== rootTask.attempt) return 'changed'
+    return 'ok'
+  }, [refreshIssue, issueId, rootId, rootTask.runId, rootTask.endedAt, rootTask.attempt])
   const handleRelayNext = useCallback(async () => {
     const res = await taskService.followUp(rootId, '确认进入下一阶段，请按计划继续推进。', { relay: true, wait: false })
     if (!res.ok) {
@@ -1672,6 +1683,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               onCheckRemaining={() => { void handleCheckRemaining() }}
             />
           </div>
+        )}
+
+        {showFollowUpComposer && (
+          <IssueReviewReminder
+            issue={issue}
+            task={rootTask}
+            loading={issueLoading}
+            interval={readReviewInterval()}
+            onRecheck={recheckReviewState}
+            onApprove={handleMarkIssueDone}
+          />
         )}
 
         {(isChildView || isMemberView) && (

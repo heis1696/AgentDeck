@@ -1,5 +1,6 @@
 import { useMemo, useState, type DragEvent } from 'react'
 import {
+  FolderPlus, Star,
   ChevronsDownUp,
   ChevronsUpDown,
   Layers,
@@ -23,6 +24,11 @@ export const AGENT_DRAG_MIME = 'application/x-agentdeck-agent-id'
 
 export interface AgentGroupFilterBarProps {
   groups: AgentGroupItem[]
+  favoriteOnly: boolean
+  onFavoriteOnlyChange: (value: boolean) => void
+  sort: 'manual' | 'name'
+  onSortChange: (value: 'manual' | 'name') => void
+  onCreateGroup: () => void
   selectedGroup: AgentGroupFilterValue
   onSelectGroup: (next: AgentGroupFilterValue) => void
   totalExecutionCount: number
@@ -44,6 +50,7 @@ export const UNGROUPED_DROP_KEY = '__ungrouped__'
 
 export function AgentGroupFilterBar({
   groups,
+  favoriteOnly, onFavoriteOnlyChange, sort, onSortChange, onCreateGroup,
   selectedGroup,
   onSelectGroup,
   totalExecutionCount,
@@ -67,7 +74,6 @@ export function AgentGroupFilterBar({
     [groups]
   )
 
-  if (groups.length === 0) return null
 
   const makeDropHandlers = (key: string, targetGroupId: string | undefined) => {
     if (!canDropAgents) return {}
@@ -158,6 +164,9 @@ export function AgentGroupFilterBar({
       </div>
 
       <div className="tm-group-bar-actions">
+        <button type="button" className={`tm-group-chip ${favoriteOnly ? 'is-active' : ''}`} aria-pressed={favoriteOnly} onClick={() => onFavoriteOnlyChange(!favoriteOnly)}><Star size={12} fill={favoriteOnly ? 'currentColor' : 'none'} /> 爱用</button>
+        <select aria-label="Agent 排序" value={sort} onChange={e => onSortChange(e.target.value as 'manual' | 'name')}><option value="manual">手动排序</option><option value="name">按名称</option></select>
+        <button type="button" className="btn sm" disabled={!canManage} onClick={onCreateGroup}><FolderPlus size={12} /> 创建分组</button>
         <div className="tm-view-toggle" role="group" aria-label="Agent 列表视图模式">
           <button
             type="button"

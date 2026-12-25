@@ -18,6 +18,15 @@ import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
 import { IssuesView } from './components/IssuesView'
 import { QuickCreateModal } from './components/QuickCreateModal'
+import {
+  AppUpdateNotice,
+  formatUpdateVersion,
+  isUpdateSuppressed,
+  mergeDismissedUpdate,
+  resolveAvailableUpdate,
+  type AvailableUpdateInfo,
+  type DismissedUpdateRecord
+} from './components/AppUpdateNotice'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
@@ -287,25 +296,60 @@ export function App() {
   useEffect(() => bridge.tasks.onDeleted((id) => { clearTaskDraft(id); ui.closeTab(id) }), [])
   useEffect(() => bridge.tasks.onFocusTask((id) => ui.openTask(id)), [])
   const postUpdateToastKey = useRef<string | null>(null)
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateInfo | null>(null)
+  const [dismissedUpdate, setDismissedUpdate] = useState<DismissedUpdateRecord | null>(null)
   useEffect(() => {
+    const updatesApi = bridge?.updates
+    if (!updatesApi) return
     let mounted = true
-    const notify = (snapshot: UpdateStateSnapshot | null | undefined) => {
-      if (!mounted || !snapshot?.justAppliedVersion || !snapshot.postUpdateStatus || snapshot.postUpdateStatus === 'checking') return
+    let receivedStreamSnapshot = false
+    const handleSnapshot = (snapshot: UpdateStateSnapshot | null | undefined) => {
+      if (!mounted || !snapshot || typeof snapshot !== 'object') return
+      const nextAvailable = resolveAvailableUpdate(snapshot)
+      setAvailableUpdate((prev) => (prev?.signature === nextAvailable?.signature ? prev : nextAvailable))
+
+      if (!snapshot.justAppliedVersion || !snapshot.postUpdateStatus || snapshot.postUpdateStatus === 'checking') return
       const key = `${snapshot.justAppliedVersion}:${snapshot.postUpdateStatus}`
       if (postUpdateToastKey.current === key) return
       postUpdateToastKey.current = key
-      const ver = snapshot.activeRendererVersion ?? snapshot.currentVersion
+      const rawVer = snapshot.activeRendererVersion ?? snapshot.currentVersion ?? snapshot.justAppliedVersion
+      const ver = formatUpdateVersion(rawVer) || `v${rawVer}`
       if (snapshot.postUpdateStatus === 'complete') {
-        ui.toast.success(`已更新到 v${ver}，所有更新已全部完成`)
+        ui.toast.success(`已更新到 ${ver}，所有更新已全部完成`)
       } else if (snapshot.postUpdateStatus === 'has-more') {
-        ui.toast.info(`已更新到 v${ver}，检测到还有新版本可更新，请前往「设置 → 更新」`)
+        if (nextAvailable) {
+          ui.toast.success(`已更新到 ${ver}`)
+        } else {
+          ui.toast.info(`已更新到 ${ver}，检测到还有新版本可更新，请前往「设置 → 更新」`)
+        }
       } else {
-        ui.toast.info(`已更新到 v${ver}（未能连接更新源复核是否还有后续更新）`)
+        ui.toast.info(`已更新到 ${ver}（未能连接更新源复核是否还有后续更新）`)
       }
     }
-    bridge.updates?.getState?.().then(notify).catch(() => {})
-    const off = bridge.updates?.onState?.(notify)
-    return () => { mounted = false; off?.() }
+    let off: (() => void) | undefined
+    if (typeof updatesApi.onState === 'function') {
+      try {
+        const unsub = updatesApi.onState((snapshot) => {
+          receivedStreamSnapshot = true
+          handleSnapshot(snapshot)
+        })
+        if (typeof unsub === 'function') off = unsub
+      } catch { /* 兼容旧 bridge */ }
+    }
+    if (typeof updatesApi.getState === 'function') {
+      try {
+        Promise.resolve(updatesApi.getState())
+          .then((snapshot) => {
+            if (!mounted || receivedStreamSnapshot) return
+            handleSnapshot(snapshot)
+          })
+          .catch(() => {})
+      } catch { /* 兼容旧 bridge */ }
+    }
+    return () => {
+      mounted = false
+      off?.()
+    }
   }, [])
   // 全局快捷键：解析与执行都在交互中心（输入法组合中/可编辑元素/浮层打开时让路）
   useEffect(() => {
@@ -391,8 +435,22 @@ export function App() {
       ? <div className="data-state-banner" role="status"><span>{meetingsError ? `会议目录读取失败：${meetingsError}` : meetingsReady ? '会议记录不存在，不能替换为普通任务详情。' : '正在读取会议目录…'}</span><button className="btn" onClick={() => void refreshMeetings()}>重试</button></div>
       : selected ? <TaskDetail task={selected} tasks={tasks} onSelect={openTask} /> : null
 
+  const showUpdateNotice = Boolean(
+    availableUpdate
+    && !(view === 'settings' && settingsSection === 'updates')
+    && !isUpdateSuppressed(availableUpdate, dismissedUpdate)
+  )
+  const dismissUpdateNotice = () => {
+    if (!availableUpdate) return
+    setDismissedUpdate((prev) => mergeDismissedUpdate(prev, availableUpdate))
+  }
+  const viewUpdatesFromNotice = () => {
+    dismissUpdateNotice()
+    openSettings('updates')
+  }
+
   return <div className="app" data-view={view} data-platform={platform}>
-    <ToastHost /><ConfirmHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar /></div><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
+    <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <QuickCreateModal
       open={quickCreateOpen}
       onClose={() => ui.quickCreate.close()}
@@ -457,7 +515,7 @@ export function App() {
           <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
           <button className={view === 'subscriptions' ? 'active' : ''} aria-current={view === 'subscriptions' ? 'page' : undefined} onClick={() => nav('subscriptions')} title={usageUrgentCount > 0 ? `订阅（${usageUrgentCount} 个账号余量告急或异常）` : '订阅'} aria-label="订阅"><ShieldCheck size={17} aria-hidden="true" /><span className="nav-label">订阅</span>{usageUrgentCount > 0 && <span className="rail-badge" aria-hidden="true">{usageUrgentCount > 99 ? '99+' : usageUrgentCount}</span>}</button>
           <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
-          <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
+          <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings(availableUpdate ? 'updates' : undefined)} title={availableUpdate ? `设置（${availableUpdate.staged ? '新版本' : '有新版本'} ${formatUpdateVersion(availableUpdate.targetVersion)}${availableUpdate.staged ? ' 已就绪' : ''}）` : '设置'} aria-label="设置" aria-description={availableUpdate ? `有新版本 ${formatUpdateVersion(availableUpdate.targetVersion)}` : undefined} data-has-update={availableUpdate ? 'true' : undefined}><Settings size={17} aria-hidden="true" />{availableUpdate && <span className="rail-badge rail-badge-update" aria-hidden="true">1</span>}<span className="nav-label">设置</span></button>
         </nav>
         <div className="rail-bottom">
           {widgetSupported && (

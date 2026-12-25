@@ -140,6 +140,57 @@ const runtimeSnapshot = (health, backend, activeTaskCount = 0, checkedAt = Date.
 })
 
 try {
+  {
+  console.log('[0] RuntimeView：CLI 更新检查、确认和结果')
+  let updateCalls = 0
+  let checks = 0
+  let probes = 0
+  let finishUpdate
+  api.runtimes.snapshot = async () => { probes++; return [runtimeSnapshot('online', 'codex'), runtimeSnapshot('online', 'zcode')] }
+  api.runtimes.checkUpdates = async () => {
+    checks++
+    return [
+      { backend: 'codex', status: 'available', current: '1.0.0', target: '1.1.0', docsUrl: 'https://example.test' },
+      { backend: 'zcode', status: 'manual', detail: '桌面端管理', docsUrl: 'https://example.test' }
+    ]
+  }
+  api.runtimes.update = () => { updateCalls++; return new Promise((resolve) => { finishUpdate = resolve }) }
+  await mount(RuntimeView, { embedded: true })
+  assert.equal(checks, 0, '仅用户操作才检查远端')
+  await click(button('检查 CLI 更新'))
+  const codexCard = host.querySelector('[data-runtime-update="codex"]')
+  assert(codexCard.textContent.includes('1.0.0 → 1.1.0'))
+  assert(codexCard.textContent.includes('可更新'))
+  assert(host.querySelector('[data-runtime-update="zcode"]').textContent.includes('桌面端管理'))
+  await click(button('更新', codexCard))
+  assert(confirmHost.querySelector('.confirm-dialog'), '更新前需确认')
+  await click(button('取消', confirmHost))
+  assert.equal(updateCalls, 0, '取消不执行更新')
+  await click(button('更新', codexCard))
+  await click(button('确认更新', confirmHost))
+  assert.equal(updateCalls, 1)
+  assert(host.textContent.includes('更新中'))
+  await act(async () => { finishUpdate({ backend: 'codex', ok: true, version: '1.1.0' }) })
+  await settle()
+  assert(host.textContent.includes('更新成功'))
+  assert(host.textContent.includes('已最新'))
+  assert(probes >= 2, '更新完成后重新探测')
+  await unmount()
+  api.runtimes.snapshot = async () => [runtimeSnapshot('online', 'codex', 1)]
+  api.runtimes.checkUpdates = async () => [{ backend: 'codex', status: 'available', current: '1.0.0', target: '1.1.0', docsUrl: 'https://example.test' }]
+  await mount(RuntimeView)
+  await click(button('检查 CLI 更新'))
+  assert(button('更新', host.querySelector('[data-runtime-update="codex"]')).disabled, '运行中任务阻止更新')
+  await unmount()
+  api.runtimes.snapshot = async () => [runtimeSnapshot('online', 'codex')]
+  api.runtimes.checkUpdates = async () => [{ backend: 'codex', status: 'error', detail: 'offline', docsUrl: 'https://example.test' }]
+  await mount(RuntimeView)
+  await click(button('检查 CLI 更新'))
+  assert(host.textContent.includes('offline'), '检查失败原因可见')
+  assert(button('重试检查'), '检查失败可重试')
+  await unmount()
+  }
+
   /* ------------------------------------------------- 1. RuntimeView 四态 */
   console.log('[1] RuntimeView：loading / error / empty / known + 陈旧快照')
   const agents = await api.agents.list()

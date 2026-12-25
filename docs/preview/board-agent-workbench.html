@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 看板与工作台交互参考</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0b0e;--surface:#15161c;--ink:#f3f4f7;--dim:#a3a8b7;--line:#ffffff1f;--blue:#95acff;--mint:#5dd8b4;--amber:#f3be68;--violet:#bc9af7;--rose:#fa8f9d}
+:root.light{color-scheme:light;--bg:#f5f6fa;--surface:white;--ink:#202332;--dim:#60667a;--line:#1c244023;--blue:#3758c6;--mint:#0e7962;--amber:#945800;--violet:#7c46bd;--rose:#ba3851}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;margin:24px auto;padding:0 20px;max-width:1190px}header,.row,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{margin:24px 0 12px}h2,h3{margin:0;font-size:16px}h3{font-size:13px}small,footer,.muted{color:var(--dim);font-size:12px}.end{margin-left:auto}button,select,input{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:5px 10px}button{cursor:pointer}button:hover,select:hover{border-color:var(--blue)}button.on,.pill{background:color-mix(in srgb,currentColor 11%,var(--surface));color:var(--c,var(--blue))}.pill{padding:2px 7px;border-radius:5px;font-size:11px;font-weight:600}.cta{background:#4a5ee6;color:white}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px;margin-top:14px}.lane,.panel{padding:12px;background:color-mix(in srgb,var(--surface) 60%,var(--bg));border-radius:12px;border:1px solid var(--line)}.lane{min-height:218px}.dot{color:var(--c);font-size:14px}.card{border-radius:9px;padding:12px;border:1px solid color-mix(in srgb,var(--c) 25%,var(--line));border-left:3px solid var(--c);background:linear-gradient(105deg,color-mix(in srgb,var(--c) 8%,var(--surface)),var(--surface));margin-top:10px}p{font-weight:600;font-size:14px;margin:10px 0 15px}footer{font-variant-numeric:tabular-nums}.plain .card{background:var(--surface);border:1px solid var(--line)}.star{color:var(--amber)}.path{flex:1;min-width:105px;color:var(--dim);text-overflow:ellipsis;font:12px Consolas,monospace}.remind{border-color:color-mix(in srgb,var(--amber) 40%,var(--line));margin-bottom:10px}hr{border:0;border-top:1px solid var(--line);margin:12px 0}
+</style>
+<header><h2>看板</h2><button class="end" onclick="document.documentElement.classList.toggle('light')">切换深浅</button><button class="cta">＋ 新建 Issue</button></header>
+<div class="row"><button class="on">活跃</button><button>今天</button><button>近 7 天</button><button>全部</button><input placeholder="搜索标题、编号、标签"><button class="end" onclick="document.body.classList.toggle('plain')">多色卡 · 按类型</button><button>筛选 2</button></div>
+<div class="row" style="margin-top:10px"><select><option>所有类型</option></select><button class="on">高优先级 ×</button><select><option>所有 Agent</option></select><button class="on">Codex ×</button><select><option>工作区</option></select><button>仅置顶</button><button class="end">重置</button></div>
+<div class="grid">
+<section class="lane" style="--c:var(--violet)"><h3 class="row"><span class="dot">●</span>待处理 <small>1</small></h3>
+<article class="card"><div class="row"><small>AD-126</small><span class="pill">目标</span><span class="end muted">高</span></div><p>整理季度迭代目标</p><footer>规划师 · Codex<span class="end">18 分钟前</span></footer></article></section>
+<section class="lane" style="--c:var(--blue)"><h3 class="row"><span class="dot">●</span>进行中 <small>2</small></h3>
+<article class="card"><div class="row"><small>AD-124</small><span class="pill">普通</span><span class="end muted">高</span></div><p>加快工作区切换</p><footer>疾风 · Codex<span class="end">2 / 3 子单</span></footer></article>
+<article class="card" style="--c:var(--mint)"><div class="row"><small>AD-125</small><span class="pill">委派</span><span class="end muted">高</span></div><p>核对历史记录加载耗时</p><footer>星禾 · Codex<span class="end">刚刚</span></footer></article></section>
+<section class="lane" style="--c:var(--amber)"><h3 class="row"><span class="dot">●</span>待审查 <small>1</small></h3>
+<article class="card" style="--c:var(--rose)"><div class="row"><small>AD-122</small><span class="pill">接力</span><span class="end muted">高</span></div><p>复核导出结果与权限</p><footer>星禾 · Codex<span class="end">+42 −6</span></footer></article></section>
+<section class="lane" style="--c:var(--mint)"><h3 class="row"><span class="dot">●</span>已完成 <small>1</small></h3>
+<article class="card" style="--c:var(--blue)"><div class="row"><small>AD-120</small><span class="pill">普通</span><span class="end muted">高</span></div><p>补齐快捷键说明</p><footer>疾风 · Codex<span class="end">1 小时前</span></footer></article></section>
+</div>
+<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr))">
+<div><header><h2>Agent</h2><button class="end">＋ 创建分组</button><button>管理分组</button><button class="cta">＋ 新建 Agent</button></header>
+<section class="panel"><div class="row"><button class="on">全部</button><button>研发 3</button><button>☆ 爱用</button><select class="end"><option>手动排序</option><option>按名称</option></select></div><hr>
+<div class="row"><span class="muted">⠿</span><strong>星禾</strong><span class="pill">Codex</span><button class="star end" title="取消爱用">★</button><button>创建副本</button></div>
+<hr><div class="row"><span class="muted">⠿</span><strong>疾风</strong><span class="pill">Codex</span><button class="end" title="设为爱用">☆</button><button>创建副本</button></div></section></div>
+<div><header><h2>Issue 对话</h2><small class="end">待审查提醒</small><select><option>1 小时后回看</option><option>关闭</option></select></header>
+<div class="panel row remind"><strong>结果符合预期吗？</strong><button class="end">稍后提醒</button><button class="cta">审核通过</button></div>
+<div class="panel"><div class="row"><span class="muted">继续追问或补充要求…</span><button class="cta end">↑ 发送</button></div><hr><footer>工作区<input class="path" readonly value="D:\Projects\agentdeck"><button>复制路径</button></footer></div></div>
+</div>
+<header><h2>更新</h2><small>版本号仅为示意</small></header>
+<section class="panel"><div class="row"><span class="dot" style="--c:var(--mint)">●</span><strong>AgentDeck 有新版本</strong><small>v0.53.0</small><button class="end">稍后</button><button class="on">查看更新</button></div><hr>
+<div class="row"><strong>后端健康</strong><button class="end">检查 CLI 更新</button></div>
+<div class="row" style="margin-top:12px">Codex <small>0.100.0 → 0.101.0</small><span class="pill">可更新</span><button class="end">更新</button></div>
+<hr><div class="row">ZCode <small>桌面端管理</small><button class="end">前往官网</button></div></section>
+</html>

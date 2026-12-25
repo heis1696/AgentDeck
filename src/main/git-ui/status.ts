@@ -30,6 +30,7 @@ export interface ReadContext {
     stderr: string
     truncated: boolean
     code: number | null
+    outputId?: string
     stdoutBuffer?: Buffer
   }>
 }
@@ -85,9 +86,21 @@ function completeStatusOutput(raw: string, truncated: boolean): string {
   return complete
 }
 
+// 同一轮目录检查的工作区与集成摘要共用 Git 原始输出，分别处理截断与文件上限。
+const pendingStatus = new WeakMap<ReadContext, Promise<GitReadResult>>()
+
+export function readPorcelain(ctx: ReadContext) {
+  const pending = pendingStatus.get(ctx)
+  if (pending) return pending
+  const request = runRead(ctx, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'], { maxBytes: STATUS_MAX_BYTES })
+    .finally(() => pendingStatus.delete(ctx))
+  pendingStatus.set(ctx, request)
+  return request
+}
+
 async function readStatus(ctx: ReadContext): Promise<GitUiResult<{ parsed: ParsedPorcelainV2; raw: string; sourceTruncated: boolean }>> {
   if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
-  const result = await runRead(ctx, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'], { maxBytes: STATUS_MAX_BYTES })
+  const result = await readPorcelain(ctx)
   if ((!result.ok && !result.truncated) || !result.stdout) return { ok: false, code: 'git-failed', error: gitError(result) }
   const raw = completeStatusOutput(result.stdout, result.truncated)
   const parsed = parsePorcelainV2Z(raw, 2000)
@@ -159,8 +172,13 @@ async function readPendingMerge(ctx: ReadContext, parsed: ParsedPorcelainV2): Pr
 export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
   try {
     if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
+    const statusRequest = readStatus(ctx)
+    const remoteRequest = resolveRemoteOrigin(
+      (args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then(r => ({ ...r, cancelled: false })),
+      { currentBranch: statusRequest.then(result => result.ok ? result.data.parsed.branch ?? '' : '', () => '') }
+    )
     const [status, branchResult] = await Promise.all([
-      readStatus(ctx),
+      statusRequest,
       runRead(ctx, ['for-each-ref', '--format=%(refname:lstrip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00', 'refs/heads/'], { maxBytes: BRANCH_MAX_BYTES })
     ])
     if (!status.ok) return status
@@ -169,7 +187,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
     const [commitResult, remoteOrigin, pendingMerge, indexLock] = await Promise.all([
       parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
-      resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })), { currentBranch: parsed.branch }),
+      remoteRequest,
       readPendingMerge(ctx, parsed),
       ctx.gitDir ? detectStaleLock(ctx.gitDir, ctx.repoDir).catch(() => undefined) : Promise.resolve(undefined),
       numstat && fillNumstat(ctx, parsed.unstaged, false),

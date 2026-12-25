@@ -25,6 +25,7 @@
  * 运行：node scripts/smoke-ui-quota-widget.mjs
  */
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
@@ -587,6 +588,113 @@ try {
   await act(async () => ui.palette.close())
   await unmount()
   console.log('PASS 主窗导航 / 极窄轨按钮 / 命令面板')
+
+  /* ---------------------------------------- 11. 视觉升级回归：加载/错误态、未知不显示0、长名称与状态标识、Enter 切号 */
+  console.log('[11] QuotaWidgetApp：加载态/失败重试、未知配额不伪造 0、长名称与过期/异常标识、Enter 提交切号与 CSS 契约')
+  bridge.reset()
+  const originalList = api.subscriptions.list
+  let resolveList
+  let rejectList
+  api.subscriptions.list = () => new Promise((resolve, reject) => { resolveList = resolve; rejectList = reject })
+  await mount(QuotaWidgetApp)
+  assert.ok(host.querySelector('[data-qw-loading]'), '读取未返回前渲染加载态')
+  assert.equal(host.querySelector('[data-qw-empty]'), null, '加载态不得提前伪装空态')
+  assert.ok(host.querySelector('.qw-pill.is-muted')?.textContent.includes('读取中'), '加载态顶栏显示「读取中」而非 0 账号')
+
+  await act(async () => rejectList(new Error('accounts storage locked')))
+  await settle()
+  assert.ok(host.querySelector('[data-qw-error]'), '首读失败进入错误态')
+  assert.ok(host.querySelector('[data-qw-error]').textContent.includes('accounts storage locked'), '错误态透出真实原因')
+  assert.equal(host.querySelector('.qw-pill.is-ok'), null, '首读失败不得显示 0 账号')
+
+  api.subscriptions.list = async () => [
+    makeAccount({
+      id: 'acc_long',
+      provider: 'codex',
+      source: 'oauth',
+      label: 'Codex (主力工作空间非常长的账号名称用于验证窄窗下不会挤出或丢失提示)',
+      email: 'very-long-enterprise-user-alias@subdomain.company.example.com',
+      plan: 'Pro',
+      status: 'ok',
+      quota: {
+        checkedAt: now - 15_000,
+        windows: [
+          makeWindow({ id: 'w_unknown', label: '未知读数窗口', usedPercent: null, remainingPercent: null, resetAt: now - 60_000 }),
+          makeWindow({ id: 'w_tier1', label: '周限额', usedPercent: 60, remainingPercent: 40, resetLabel: '周日重置' })
+        ],
+        credits: { label: '扩展额度', unlimited: true }
+      }
+    }),
+    makeAccount({
+      id: 'acc_exp_no_err',
+      provider: 'claude',
+      source: 'oauth',
+      label: 'Claude (过期号)',
+      status: 'expired'
+    }),
+    makeAccount({
+      id: 'acc_agy_cur',
+      provider: 'antigravity',
+      source: 'oauth',
+      label: 'Antigravity (primary@antigravity.dev)',
+      email: 'primary@antigravity.dev',
+      status: 'ok',
+      quota: { checkedAt: now, windows: [makeWindow({ id: 'w_ok', label: '每日限额', usedPercent: 25, remainingPercent: 75 })] }
+    })
+  ]
+  await click(buttonOf('重试', host.querySelector('[data-qw-error]')), '错误态点击重试')
+  await settle()
+
+  assert.equal(host.querySelector('[data-qw-error]'), null, '重试成功后错误态收起')
+  assert.equal(host.querySelectorAll('.qw-card').length, 3, '重试后加载 3 张真实账号卡')
+  const longCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('主力工作空间'))
+  assert.ok(longCard, '长名称账号卡存在')
+  assert.ok(longCard.querySelector('.qw-ico'), '卡片渲染主题色图标徽章')
+  assert.ok(longCard.querySelector('.qw-email-sub')?.textContent.includes('very-long-enterprise-user-alias'), '标题与邮箱不同时独立展示区分邮箱')
+  const unknownWin = [...longCard.querySelectorAll('.qw-win')].find((w) => w.textContent.includes('未知读数窗口'))
+  assert.ok(unknownWin, '未知读数窗口渲染')
+  assert.ok(unknownWin.querySelector('.qw-win-num')?.textContent.includes('未知'), '未知窗口主数字显示「未知」而非 0%')
+  assert.ok(unknownWin.querySelector('.qw-rem')?.textContent.includes('剩余 未知'), '未知窗口剩余标注「剩余 未知」')
+  assert.ok(unknownWin.querySelector('.qw-used')?.textContent.includes('已用 未知'), '未知窗口已用标注「已用 未知」')
+  assert.ok(unknownWin.querySelector('.qw-bar.is-unknown'), '未知窗口进度条标记 is-unknown')
+  assert.ok(unknownWin.querySelector('.qw-win-reset.is-expired')?.textContent.includes('已到重置窗口'), '过期 resetAt 显示「已到重置窗口」')
+  const tier1Win = [...longCard.querySelectorAll('.qw-win')].find((w) => w.textContent.includes('周限额'))
+  assert.ok(tier1Win.querySelector('.qw-win-alert.is-tier1')?.textContent.includes('提醒'), '一档命中窗口展示「提醒」微标签')
+  assert.ok(longCard.querySelector('.qw-credits')?.textContent.includes('不限额'), 'unlimited 余额诚实显示「不限额」')
+
+  const expCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('过期号'))
+  assert.ok(expCard, 'expired 账号卡存在')
+  assert.ok(expCard.className.includes('is-error'), 'expired 状态账号切红')
+  assert.ok(expCard.querySelector('.qw-chip-status.is-bad')?.textContent.includes('已过期'), 'expired 账号展示「已过期」状态标签')
+  assert.ok(expCard.querySelector('.qw-card-err')?.textContent.includes('凭证已过期'), '缺少 error 文案时仍显示明确过期提示')
+
+  const curCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('primary@antigravity.dev'))
+  assert.ok(curCard.className.includes('is-current'), '当前账号卡附加 .is-current 视觉识别')
+  assert.ok(curCard.querySelector('.qw-chip-live')?.textContent.includes('当前使用'), '当前账号标记「当前使用」')
+
+  // 授权码输入框按 Enter 键直接提交切号
+  bridge.scriptSwitchStart([])
+  bridge.scriptSwitchSubmit([])
+  await click(buttonOf('切号'), '切号')
+  await click(buttonOf('确认切换'), '确认切换')
+  const codeInput = host.querySelector('input[aria-label="agy 授权码"]')
+  await act(async () => setNativeValue(codeInput, '4/0ENTER_CODE'))
+  await act(async () => {
+    codeInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+  })
+  await settle()
+  assert.ok(bridge.calls.switchSubmitCalls.includes('4/0ENTER_CODE'), '授权码输入框按 Enter 键触发 switchSubmit')
+  await unmount()
+  api.subscriptions.list = originalList
+
+  // CSS 契约校验：保留拖拽区/非拖拽区、窄屏适配媒体查询与减少动效规则
+  const qwCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/quota-widget.css'), 'utf8')
+  assert.match(qwCss, /\.qw-head[\s\S]*?-webkit-app-region:\s*drag/, 'quota-widget.css 保留顶栏拖拽区')
+  assert.match(qwCss, /\.qw-head-actions[\s\S]*?-webkit-app-region:\s*no-drag/, 'quota-widget.css 保留右侧按钮非拖拽点击区')
+  assert.match(qwCss, /@media\s*\(max-width:\s*365px\)/, 'quota-widget.css 包含窄窗同步文案退让断点')
+  assert.match(qwCss, /@media\s*\(max-width:\s*335px\)/, 'quota-widget.css 包含极窄窗底栏换行断点')
+  assert.match(qwCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'quota-widget.css 包含减少动效支持')
+  console.log('PASS 视觉升级回归：加载/错误态、未知不显示0、长名称与状态标识、Enter 切号与 CSS 契约')
 } finally {
   if (host.hasChildNodes()) await act(async () => { reactRoot.render(null) })
   process.off('unhandledRejection', onUnhandled)

@@ -6,6 +6,7 @@ import { openWebPreview } from '../web-preview'
 import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes, installRuntimeBackend, RUNTIME_INSTALL_SPECS } from '../runtime'
+import { createRuntimeUpdateService } from '../runtime-updates'
 import { zcodeDefaultPaths } from '../backends/zcode-config'
 import { drainWorktreePool, inspectWorktrees, listWorktreeMetadata, pruneWorktrees, shouldKeepTaskWorktree, uniquePathsByKey, worktreePathKey } from '../git'
 import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
@@ -167,6 +168,13 @@ export function registerSystemIpc(ctx: IpcContext) {
       runtimeSnapshotInFlight = flight
     }
     return runtimeSnapshotInFlight
+  })
+  const runtimeUpdates = createRuntimeUpdateService({ backends: () => ctx.backends.values(), tasks: () => ctx.store.list(), dshPath: () => ctx.settings.dshPath })
+  ipcMain.handle('runtime:check-updates', () => runtimeUpdates.checkUpdates())
+  ipcMain.handle('runtime:update', async (_e, input: unknown) => {
+    const backend = parseRuntimeInstallBackend(input)
+    try { return await runtimeUpdates.update(backend) }
+    finally { runtimeGeneration++; runtimeSnapshotCache = null; runtimeSnapshotInFlight = null }
   })
   ipcMain.handle('runtime:install-specs', () => Object.values(RUNTIME_INSTALL_SPECS))
   ipcMain.handle('runtime:install', async (_e, input: unknown) => {

@@ -39,7 +39,7 @@ window.HTMLElement.prototype.getClientRects = function () { return [{ width: 100
 const outfile = path.join(root, 'out/smoke-ui-agent-studio.cjs')
 await build({
   stdin: {
-    contents: "import './scripts/fixtures/ui-visual-bridge'; export { act, createElement, Fragment } from 'react'; export { createRoot } from 'react-dom/client'; export { AgentsView } from './src/renderer/src/components/AgentsView'; export { ConfirmHost } from './src/renderer/src/ui/Confirm';",
+    contents: "import './scripts/fixtures/ui-visual-bridge'; export { act, createElement, Fragment } from 'react'; export { createRoot } from 'react-dom/client'; export { AgentsView, containsCopyCredential } from './src/renderer/src/components/AgentsView'; export { ui } from './src/renderer/src/ui/interaction-center'; export { ConfirmHost } from './src/renderer/src/ui/Confirm';",
     resolveDir: root,
     loader: 'tsx'
   },
@@ -52,7 +52,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, Fragment, createRoot, AgentsView, ConfirmHost } = await import(pathToFileURL(outfile).href)
+const { act, createElement, Fragment, createRoot, AgentsView, containsCopyCredential, ui, ConfirmHost } = await import(pathToFileURL(outfile).href)
 const api = window.agentdeck
 const host = document.getElementById('app')
 let reactRoot = null
@@ -68,6 +68,12 @@ const fill = (node, value) => act(async () => {
   const proto = node.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value)
   node.dispatchEvent(new window.Event('input', { bubbles: true }))
+  await sleep(10)
+})
+const select = (node, value) => act(async () => {
+  assert(node, 'select target exists')
+  node.value = value
+  node.dispatchEvent(new window.Event('change', { bubbles: true }))
   await sleep(10)
 })
 
@@ -92,6 +98,7 @@ const seedAgents = () => [
     role: '全栈开发',
     backend: 'codex',
     model: 'gpt-5.4',
+    maxConcurrentTasks: 2,
     thinking: 'high',
     color: '#0ea5e9',
     subordinates: [],
@@ -111,10 +118,11 @@ const seedAgents = () => [
     subordinates: [],
     consultants: [],
     sharedWorkspace: true,
+    maxConcurrentTasks: 1,
     derivedFrom: 'ag_worker',
     locked: true,
-    systemPrompt: '只读审码',
-    note: '只读代码审查'
+    systemPrompt: 'api_key=exampleCredential123',
+    note: '使用 token 统计、设计 tokens、password 输入框'
   },
   {
     id: 'ag_forge',
@@ -212,11 +220,52 @@ api.mcp = {
 }
 
 try {
+  for (const text of ['使用 token 统计', '设计 tokens', 'password 输入框', 'token = count']) {
+    assert.equal(containsCopyCredential(text), false, `普通说明不应被丢弃: ${text}`)
+  }
+  for (const text of ['api_key=exampleCredential123', 'password: exampleSecret123', 'Bearer exampleBearer123', 'sk-exampleCredential123']) {
+    assert.equal(containsCopyCredential(text), true, '疑似凭据应被拦截')
+  }
   await act(async () => {
     reactRoot = createRoot(host)
     reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost)))
     await sleep(30)
   })
+
+  // 本机爱用与无拖拽排序。
+  const cardIds = () => [...host.querySelectorAll('[data-agent-sort-id]')].map(c => c.dataset.agentSortId)
+  await click(host.querySelector('[data-agent-sort-id="ag_lead"] [aria-label="设为爱用"]'))
+  const favoriteFilter = [...host.querySelectorAll('.tm-group-chip')].find(b => b.textContent.includes('爱用'))
+  await click(favoriteFilter)
+  assert.deepEqual(cardIds(), ['ag_lead'], '爱用筛选')
+  await click(favoriteFilter)
+  await click(host.querySelector('[data-agent-sort-id="ag_worker"] [aria-label="上移"]'))
+  assert.deepEqual(cardIds().slice(0, 2), ['ag_worker', 'ag_lead'], '无拖拽排序')
+  const pref = JSON.parse(localStorage.getItem('agentdeck:agent-list-preferences:v1'))
+  assert.deepEqual(pref.favorites, ['ag_lead'], '爱用持久化')
+  assert.deepEqual(pref.order.slice(0, 2), ['ag_worker', 'ag_lead'], '顺序持久化')
+  await click(host.querySelector('[data-agent-sort-id="ag_worker"] [aria-label="下移"]'))
+
+  await click(host.querySelector('[data-agent-sort-id="ag_advisor"] [aria-label="创建副本"]'))
+  assert.equal(host.querySelector('.as-prompt-editor').value, '', '副本不预填疑似凭据')
+  assert.equal(host.querySelector('input[placeholder^="如：擅长需求拆解"]').value, '使用 token 统计、设计 tokens、password 输入框', '副本保留普通备注')
+  assert.equal(host.querySelector('button[aria-label="切换只读共享工作区"]').getAttribute('aria-checked'), 'true', '只读源的副本预填只读')
+  assert.equal(host.querySelector('#agent-concurrency-limit').value, '1', '副本预填并发上限')
+  assert(ui.getState().toasts.some(t => t.text.includes('检测到可能的凭据')), '略去疑似凭据时提示用户')
+  await click(host.querySelector('.as-topbar-actions .primary'))
+  const advisorCopy = currentAgents.find(a => a.name === '审码判官 副本')
+  assert(advisorCopy && advisorCopy.sharedWorkspace === true, '保存的副本保留只读共享限制')
+  assert.equal(advisorCopy.maxConcurrentTasks, 1, '副本保存并发上限')
+  assert(!advisorCopy.derivedFrom && !advisorCopy.ownerLeaderId && !advisorCopy.locked, '只读副本不继承派生关系或锁')
+  // 移除测试副本并刷新，保持后续原有场景的初始数据。
+  currentAgents = currentAgents.filter(a => a.id !== advisorCopy.id)
+  await act(async () => { reactRoot.unmount(); reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+
+  const originalCount = currentAgents.length
+  await click(host.querySelector('[data-agent-sort-id="ag_lead"] [aria-label="创建副本"]'))
+  assert.equal(host.querySelector('input[placeholder^="如：Antigravity"]').value, 'Antigravity 副本', '副本名称预填')
+  await click(host.querySelector('.as-crumb button'))
+  assert.equal(currentAgents.length, originalCount, '取消副本不创建 Agent')
 
   // 1. 主页 KPI、分段 Tab、双行关系卡与角色筛选
   const kpiVals = [...host.querySelectorAll('.tm-kpi-val')].map((n) => n.textContent)
@@ -240,6 +289,13 @@ try {
   await click(leadCard)
   assert(host.querySelector('.as-studio.dialog'), '切入全页 AgentStudio 工作台')
   assert.equal(host.querySelectorAll('.as-card').length, 4, '左侧渲染 4 张结构化设计卡')
+  const concurrencySelect = host.querySelector('#agent-concurrency-limit')
+  assert.equal(concurrencySelect.value, '', '旧配置缺省跟随全局')
+  await select(concurrencySelect, '1')
+  assert(host.querySelector('.as-dirty-dot'), '仅修改并发上限也显示未保存')
+  await select(concurrencySelect, '')
+  assert.equal(host.querySelector('.as-dirty-dot'), null, '恢复缺省可清除修改状态')
+  await select(concurrencySelect, '1')
 
   // 显式只读共享工作区开关必须直显并可切换
   const sharedSwitch = host.querySelector('button[aria-label="切换只读共享工作区"]')
@@ -290,10 +346,18 @@ try {
   await click(saveBtn)
   assert.equal(host.querySelector('.as-studio'), null, '保存后返回列表主页')
   const savedLead = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
+  assert.equal(savedLead.maxConcurrentTasks, 1, '保存并发上限')
   assert.equal(savedLead.sharedWorkspace, true, '保存透传 sharedWorkspace=true')
   assert.deepEqual(savedLead.attachedMcpServers, ['chrome-devtools'], '保存透传 attachedMcpServers 列表')
   assert.deepEqual(savedLead.consultants, ['ag_advisor', 'ag_worker'], '保存透传完整 consultants 列表')
   assert.equal(savedLead.role, '开发领队 · 架构统筹', '保存包含锻造师回填的角色字段')
+
+  const savedLeadCard = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  await click(savedLeadCard)
+  assert.equal(host.querySelector('#agent-concurrency-limit').value, '1', '重新编辑读取已保存的上限')
+  await select(host.querySelector('#agent-concurrency-limit'), '')
+  await click(host.querySelector('.as-topbar-actions .primary'))
+  assert.equal(currentAgents.find((a) => a.id === 'ag_lead').maxConcurrentTasks, undefined, '清除上限后跟随全局')
 
   // 4. 修订历史回滚联调
   const leadCardAfter = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
@@ -328,8 +392,8 @@ try {
   assert.deepEqual(leadAfterDelete.consultants, ['ag_worker'], '删除审码判官后级联清理了领队的 consultants 引用')
 
   // 7. 自定义分组完整 UI 联调：创建/防重名/分组视图/快捷移组/平铺徽标/工作台切组/删组级联归入未分组
-  assert.equal(host.querySelector('.tm-group-bar'), null, '无分组时不渲染分组工具栏，保持简洁平铺')
-  const openGroupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent.includes('自定义分组'))
+  assert(host.querySelector('.tm-group-bar'), '无分组时仍显示分组工具栏')
+  const openGroupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent.includes('创建分组'))
   assert(openGroupBtn, '无分组时在筛选条提供「自定义分组」入口')
   await click(openGroupBtn)
   assert(host.querySelector('.agm-dialog'), '打开自定义分组管理弹窗')
@@ -475,6 +539,38 @@ try {
   } finally {
     document.elementsFromPoint = origElementsFromPoint
   }
+
+  // 在同组卡片前落下并展示前置落点，隐藏项依然保留在顺序中。
+  const leadSortCard = host.querySelector('[data-agent-sort-id="ag_lead"]')
+  const workerSortCard = host.querySelector('[data-agent-sort-id="ag_worker"]')
+  document.elementsFromPoint = () => [leadSortCard]
+  leadSortCard.getBoundingClientRect = () => ({ top: 100, bottom: 200, height: 100, left: 0, right: 200, width: 200 })
+  try {
+    await act(async () => {
+      workerSortCard.dispatchEvent(new PtrEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }))
+      window.dispatchEvent(new PtrEvent('pointermove', { bubbles: true, clientX: 20, clientY: 110 }))
+      await sleep(10)
+    })
+    assert(leadSortCard.classList.contains('is-sort-before'), '卡片前置落点反馈')
+    await act(async () => { window.dispatchEvent(new PtrEvent('pointerup', { bubbles: true })); await sleep(10) })
+    const order = JSON.parse(localStorage.getItem('agentdeck:agent-list-preferences:v1')).order
+    assert(order.indexOf('ag_worker') < order.indexOf('ag_lead'), '同组拖动调整顺序')
+  } finally { document.elementsFromPoint = origElementsFromPoint }
+
+  await sleep(300)
+  const sourceBeforeCopy = structuredClone(currentAgents.find(a => a.id === 'ag_worker'))
+  await click(host.querySelector('[data-agent-sort-id="ag_worker"] [aria-label="创建副本"]'))
+  await click(host.querySelector('.as-topbar-actions .primary'))
+  const copy = currentAgents.find(a => a.name === 'Codex 副本')
+  assert(copy && copy.id !== sourceBeforeCopy.id, '保存副本生成独立 ID')
+  assert.equal(copy.model, sourceBeforeCopy.model, '副本保留模型')
+  assert.equal(copy.maxConcurrentTasks, 2, '副本保留并发上限')
+  assert.equal(copy.systemPrompt, sourceBeforeCopy.systemPrompt, '副本保留提示词')
+  assert.equal(copy.groupId, sourceBeforeCopy.groupId, '副本保留分组')
+  assert.deepEqual(copy.subordinates, [], '副本不复制协作关系')
+  assert.deepEqual(copy.consultants, [], '副本不复制咨询关系')
+  assert(!copy.derivedFrom && !copy.locked && !copy.ownerLeaderId, '副本不复制派生和锁')
+  assert.deepEqual(currentAgents.find(a => a.id === 'ag_worker'), sourceBeforeCopy, '创建副本不改源')
 
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {

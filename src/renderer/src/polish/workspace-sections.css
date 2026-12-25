@@ -1,0 +1,58 @@
+/* AgentDeck —— 工作区页顶部分区页签（项目工作区 / 全局规则）
+   仅约束 WorkspacesView 的两分区切换与全局规则页签的局部布局：
+   颜色/字号/圆角一律引用 tokens.css 令牌，不写字面量；不新增动效
+   （prefers-reduced-motion 下无影响），深浅主题随令牌自动适配。 */
+
+.ws-section-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  align-self: flex-start;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+.ws-section-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-label);
+  cursor: pointer;
+}
+.ws-section-tab > svg { flex: 0 0 auto; }
+.ws-section-tab:hover { color: var(--text); background: var(--bg-hover); }
+.ws-section-tab.is-active {
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  color: var(--accent);
+}
+.ws-section-tab-count {
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.ws-section-tab:not(.is-active) .ws-section-tab-count {
+  background: var(--bg-inset);
+  color: var(--text-dim);
+}
+
+/* 隐藏态分区整块撤出布局与无障碍树（组件保持挂载，草稿与上下文不丢） */
+.ws-section-panel[hidden],
+.ws-global-section[hidden] { display: none; }
+
+/* 全局规则页签：列表独立滚动，页签头与工具条不随长列表卷走 */
+.ws-global-section .wm-body {
+  max-height: min(56vh, 560px);
+}

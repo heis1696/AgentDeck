@@ -964,6 +964,95 @@ await renderMultiRound('done', {
 assert.equal(host.querySelectorAll('.turn').length, 2, 'detachedMonitors 隔断第 1 轮与第 2–3 轮，绝不跨越重启对账横幅强行合并')
 assert.ok(host.querySelector('.monitor-detached-strip'), '独立横幅保留在两段响应组之间')
 
+// 12g) 真实事件串：回灌后正文早于 CLI、协议、监测及空 final 尾轮。
+await unmount()
+const tailEvents = [
+  ...multiRoundEvents,
+  { seq: 12, ts: NOW, kind: 'status', text: 'codex init' },
+  { seq: 13, ts: NOW, kind: 'tool', text: '尾部检查' },
+  { ...multiProcEvents.at(-2), seq: 14 },
+  { ...asyncTailStartEvents[2], seq: 15 },
+  { seq: 16, ts: NOW, kind: 'status', text: '收尾状态' }
+]
+const tailCalls = []
+const renderTail = (events, status = 'done', props = {}) => render(createElement(TurnTimeline, {
+  task: { id: 'tail', status, backend: 'codex' },
+  ...buildTurnTimeline(events, ''), activeNav: 0, following: true,
+  onFollowLatest: () => {}, onNavigate: idx => tailCalls.push(idx),
+  onRewind: () => {}, logRef: { current: null }, onScroll: () => {}, ...props
+}))
+for (const status of ['running', 'queued', 'failed', 'cancelled']) {
+  await renderTail(tailEvents, status)
+  assert.equal(host.querySelector('.turn-process-fold'), null)
+  assert.ok(host.querySelector('#turn-3 .delegate-card'))
+}
+await renderTail(tailEvents)
+const tailFold = host.querySelector('#turn-0 .turn-process-fold')
+assert.ok(tailFold && !tailFold.open)
+assert.ok(tailFold.nextElementSibling.matches('.bubble.agent.is-final'))
+assert.match(tailFold.nextElementSibling.textContent, /全部重构完成/)
+assert.equal(host.querySelectorAll('.turn').length, 1)
+await click(host.querySelectorAll('.chat-minimap-item')[3])
+assert.equal(tailCalls.at(-1), 3)
+assert.ok(host.querySelector('#turn-3 .delegate-card'))
+assert.ok(host.querySelector('#turn-3 .worklog .monitor-group'))
+assert.match(tailFold.textContent, /收尾状态/)
+assert.match(tailFold.textContent, /第一单通过/)
+assert.equal(host.textContent.split('全部重构完成').length, 2, '展开后正文仍只出现一次')
+await click(tailFold.querySelector('summary'))
+const emptyTail = [...tailEvents, { seq: 17, ts: NOW, kind: 'final', text: '  ' }]
+await renderTail(emptyTail)
+assert.equal(host.querySelector('.turn-process-fold'), tailFold)
+assert.equal(tailFold.open, false, '手动折叠后空终态不得重开')
+await unmount()
+await renderTail(emptyTail, 'running', { snapshotOnly: true, snapshotStatus: 'done' })
+assert.ok(host.querySelector('.turn-process-fold:not([open]) + .bubble.agent.is-final'))
+assert.equal(host.querySelector('.turn-rewind-inline'), null)
+await renderTail(emptyTail, 'done', { snapshotOnly: true, snapshotStatus: 'running' })
+assert.equal(host.querySelector('.turn-process-fold'), null)
+
+const directTail = [
+  { seq: 1, ts: NOW, kind: 'user', text: '验证' },
+  { seq: 2, ts: NOW, kind: 'final', text: '验证通过' },
+  { ...multiProcEvents.at(-2), seq: 3 },
+  { seq: 4, ts: NOW, kind: 'tool', text: '迟到工作' }
+]
+await renderTail(directTail)
+assert.equal(host.querySelector('.turn-process-fold'), null)
+assert.equal(host.querySelectorAll('.worklog').length, 1)
+assert.ok(host.querySelector('#turn-1 .delegate-card'))
+assert.ok(host.querySelector('.worklog:not([open])').compareDocumentPosition(host.querySelector('.is-final')) & window.Node.DOCUMENT_POSITION_FOLLOWING)
+await renderTail([directTail[0], { ...directTail[1], kind: 'text' }, ...directTail.slice(2)])
+assert.ok(host.querySelector('.turn-action + .worklog + .bubble.agent.is-final'))
+assert.equal(host.querySelector('.streaming'), null)
+await renderTail([...directTail, { seq: 5, ts: NOW, kind: 'user', text: '另一个问题' }, { seq: 6, ts: NOW, kind: 'tool', text: '新工作' }])
+assert.equal(host.querySelectorAll('.turn').length, 2)
+assert.match(host.querySelector('#turn-2').textContent, /新工作/)
+assert.doesNotMatch(host.querySelector('#turn-0').textContent, /新工作/)
+
+// 切换到新请求后仍按旧请求终态判断，不把失败的历史记录当成成功。
+const priorSpanEvents = [
+  { ...tailEvents[0], data: { requestSpan: { id: 'rsp_old', opened: true } } },
+  ...tailEvents.slice(1),
+  { seq: 17, ts: NOW, kind: 'user', text: '新请求', data: { requestSpan: { id: 'rsp_new', opened: true } } }
+]
+for (const closeState of ['incomplete', 'cancelled', 'settled']) {
+  const spans = [{ id: 'rsp_old', segmentId: 'seg_old', origin: 'create', openedAt: NOW - 30_000, closedAt: NOW, closeState }]
+  await renderTail(priorSpanEvents, 'running', {
+    task: { id: 'prior', status: 'running', backend: 'codex', dispatchLedger: { v: 1, spans, records: [] } }
+  })
+  assert.equal(Boolean(host.querySelector('#turn-0 .turn-process-fold')), closeState === 'settled')
+  assert.match(host.querySelector('#turn-4').textContent, /新请求/)
+}
+
+// 窗口切在 30 轮以上的收尾组内部时，仍从同一请求起点渲染，导航能挂载尾轮。
+const longTail = [...tailEvents, ...Array.from({ length: 32 }, (_, i) => ({ seq: 17 + i, ts: NOW, kind: 'final', text: '' }))]
+await renderTail(longTail)
+assert.ok(host.querySelector('#turn-0 .turn-process-fold + .is-final'))
+await click(host.querySelectorAll('.chat-minimap-item')[32])
+assert.ok(host.querySelector('#turn-32'))
+assert.equal(tailCalls.at(-1), 32)
+
 // 兼容兜底：外部手造 Turn 直接写 turn.monitors 而未写入任一 work.monitors 时，同样归并进 .worklog 且不落到消息后
 await unmount()
 const handcraftedTurn = {
@@ -1080,6 +1169,55 @@ const xmlWithAction = [
 ]
 await render(createElement(CacheProbe, { events: xmlWithAction, prompt: 'p' }))
 assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(xmlWithAction, 'p'), '首次追加结构化 action 触发去重口径翻转时必须与全量构建一致')
+
+// 14) 复用同一棵时间线，模拟 CLI 增量输出、迟到事件和切任务。
+await unmount()
+function RetryTimeline({ events, task }) {
+  const model = useTurnTimeline(events, 'p')
+  return createElement(TurnTimeline, {
+    ...model, task, activeNav: 0, following: true, logRef: { current: null },
+    onFollowLatest() {}, onNavigate() {}, onRewind() {}, onScroll() {}
+  })
+}
+const showRetry = (events, task) => render(createElement(RetryTimeline, {
+  events, task: { id: 'retry', runId: 'live', title: '重试', prompt: 'p', backend: 'codex', status: 'running', ...task }
+}))
+const cli = (seq, kind, text, runId = 'live') => ({ seq, kind, text, ts: NOW + seq, execution: { runId, turnId: 't' } })
+const lost = [cli(1, 'user', 'p'), cli(2, 'error', 'Reconnecting... 1/5')]
+await showRetry(lost)
+assert.match(host.querySelector('.worklog[open] .log-line.error').textContent, /Reconnecting/)
+const stale = [...lost, cli(3, 'text', '旧运行输出', 'old')]
+await showRetry(stale)
+assert.ok(host.querySelector('.log-line.error'), '旧运行输出不能清除当前重连')
+const live = [...stale, cli(4, 'text', '恢复正文')]
+await showRetry(live)
+assert.ok(host.querySelector('.streaming') && !host.querySelector('.log-line.error'), '首段正文在 final 前消除错误态')
+const history = host.querySelector('details.log-line.status')
+assert.ok(history && !history.open)
+await click(history.querySelector('summary'))
+assert.ok(history.open && history.textContent.includes('Reconnecting'), '仍能展开查看重连原文')
+await showRetry([...live, cli(5, 'error', 'Reconnecting... 2/5', 'old')])
+assert.equal(host.querySelector('.log-line.error'), null, '旧运行的迟到错误不能点亮当前提示')
+const second = [...live, cli(5, 'error', 'Reconnecting... 3/5')]
+await showRetry(second)
+assert.match(host.querySelector('.log-line.error').textContent, /3\/5/)
+await showRetry([...second, { ...cli(6, 'tool', 'Read'), data: { phase: 'started' } }])
+assert.ok(host.querySelector('.worklog[open] .tool') && !host.querySelector('.log-line.error'), '工具启动清除重连并保留展开的工作过程')
+await showRetry(lost)
+await showRetry([cli(1, 'user', 'p'), cli(2, 'text', '同序号新单')], { id: 'other' })
+assert.doesNotMatch(host.textContent, /Reconnecting/)
+await showRetry([...lost, cli(3, 'error', 'HTTP 401 Unauthorized')], { status: 'failed' })
+assert.match(host.textContent, /HTTP 401 Unauthorized/)
+assert.ok([...host.querySelectorAll('.log-line.error')].some((line) => line.textContent.includes('401')))
+const waiting = [cli(1, 'user', 'p'), cli(2, 'status', '⟳ 限流：退避 60s 后自动重试 1/2（续会话）')]
+await showRetry(waiting, { status: 'failed' })
+assert.match(host.querySelector('.sys-note').textContent, /退避/)
+const requeued = [...waiting, { seq: 3, ts: NOW + 3, kind: 'status', text: '⟳ 自动重试 1/2（限流）· 续会话' }]
+await showRetry(requeued, { status: 'queued', runId: undefined })
+assert.match(host.querySelector('.sys-note').textContent, /⟳ 自动重试/)
+await showRetry([...requeued, cli(4, 'user', 'p', 'new'), cli(5, 'text', '继续', 'new')], { runId: 'new' })
+assert.equal(host.querySelector('.sys-note'), null)
+assert.match(host.textContent, /退避/, '退避日志仍可查')
 
 await act(async () => { reactRoot.unmount() })
 dom.window.close()

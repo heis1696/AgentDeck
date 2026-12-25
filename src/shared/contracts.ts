@@ -166,6 +166,7 @@ export interface CompleteBackgroundWaitOptions {
 }
 
 export interface AgentInfo {
+  maxConcurrentTasks?: number
   id: string
   name: string
   backend: string
@@ -567,6 +568,21 @@ export interface RuntimeInstallSpecInfo {
   docsUrl: string
   note: string
 }
+export interface RuntimeUpdateInfo {
+  backend: import('./types').BackendId
+  status: 'available' | 'latest' | 'manual' | 'error'
+  current?: string
+  target?: string
+  detail?: string
+  docsUrl: string
+}
+export interface RuntimeUpdateResult {
+  backend: import('./types').BackendId
+  ok: boolean
+  error?: string
+  version?: string
+  snapshot?: RuntimeSnapshot
+}
 export interface RuntimeInstallResult {
   ok: boolean
   backend: import('./types').BackendId
@@ -832,7 +848,7 @@ export interface AgentDeckApi {
     newId: () => Promise<string>
     models: (presetId: string) => Promise<AgentModelCatalog>
   }
-  runtimes: { snapshot: (options?: { force?: boolean }) => Promise<RuntimeSnapshot[]>; install: (backend: import('./types').BackendId) => Promise<RuntimeInstallResult>; installSpecs: () => Promise<RuntimeInstallSpecInfo[]> }
+  runtimes: { checkUpdates: () => Promise<RuntimeUpdateInfo[]>; update: (backend: import('./types').BackendId) => Promise<RuntimeUpdateResult>; snapshot: (options?: { force?: boolean }) => Promise<RuntimeSnapshot[]>; install: (backend: import('./types').BackendId) => Promise<RuntimeInstallResult>; installSpecs: () => Promise<RuntimeInstallSpecInfo[]> }
   analytics: { summary: (input?: { since?: number; until?: number }) => Promise<AnalyticsSummary> }
   subscriptions?: {
     getThreshold: () => Promise<number>

@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { AGENT_THINKING_VALUES, BACKEND_IDS, type AgentThinking, type BackendId } from '../shared/types'
+import { AGENT_THINKING_VALUES, BACKEND_IDS, CONCURRENCY_MAX, type AgentThinking, type BackendId } from '../shared/types'
 import { isThinkingProtocolId } from '../shared/thinking'
 import { FORGE_AGENT_ID } from '../shared/forge'
 import { GIT_AGENT_ID } from '../shared/git-ui'
@@ -15,6 +15,7 @@ import { LEAD_PERSONA, CLAUDE_PERSONA, CODEX_PERSONA, OPENCODE_PERSONA, DSH_PERS
 export interface Agent {
   id: string
   name: string
+  maxConcurrentTasks?: number
   /** 后端 id: zcode | claude | codex | opencode | dsh | agy | pi | workbuddy */
   backend: string
   /** 定位/头衔，如 领队、前端工程师 */
@@ -100,6 +101,7 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     id,
     name,
     backend: backend as BackendId,
+    ...(typeof raw.maxConcurrentTasks === 'number' && Number.isInteger(raw.maxConcurrentTasks) && raw.maxConcurrentTasks >= 1 && raw.maxConcurrentTasks <= CONCURRENCY_MAX ? { maxConcurrentTasks: raw.maxConcurrentTasks } : {}),
     ...(typeof raw.role === 'string' && raw.role.trim() ? { role: raw.role.trim() } : {}),
     ...(typeof raw.systemPrompt === 'string' && raw.systemPrompt.trim() ? { systemPrompt: raw.systemPrompt.trim() } : {}),
     ...(subordinates?.length ? { subordinates } : {}),

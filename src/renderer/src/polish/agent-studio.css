@@ -441,6 +441,16 @@
   background: color-mix(in srgb, var(--consult-soft) 45%, var(--bg-inset));
 }
 
+.as-concurrency-row {
+  flex-wrap: wrap;
+}
+
+.as-concurrency-select {
+  width: auto;
+  min-width: 130px;
+  max-width: 100%;
+}
+
 .as-toggle-copy {
   min-width: 0;
   flex: 1;

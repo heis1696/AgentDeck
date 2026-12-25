@@ -3388,3 +3388,152 @@ html:root .agent-picker-menu {
   border-color: var(--violet);
   background: var(--bg-hover);
 }
+
+/* ---- 全局更新通知（AppUpdateNotice）与设置入口更新角标 ---- */
+.rail-badge.rail-badge-update {
+  background: var(--status-done);
+  color: var(--bg);
+}
+
+.floating-confirm-stack > .app-update-notice {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  pointer-events: auto;
+}
+
+.app-update-notice {
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--space-3));
+  right: var(--space-4);
+  z-index: 65;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 84px));
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-done) 34%, var(--border-strong));
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-panel);
+  color: var(--text);
+  animation: consult-bar-in var(--duration-base) var(--ease-out);
+}
+
+.app-update-notice-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.app-update-notice-info {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 170px;
+}
+
+.app-update-notice-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-done);
+  box-shadow: 0 0 0 3px var(--status-done-bg);
+}
+
+.app-update-notice-title {
+  flex: 0 0 auto;
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.app-update-notice-version {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-update-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  margin-left: auto;
+}
+
+.app-update-notice-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.app-update-notice-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.app-update-notice-btn.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.app-update-notice-btn.is-primary:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-raised));
+  color: var(--accent);
+}
+
+.app-update-notice-meta {
+  margin: 6px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+  line-height: var(--leading-tight);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .app-update-notice {
+    max-width: calc(100vw - 68px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-update-notice,
+  .app-update-notice-btn {
+    animation: none;
+    transition: none;
+  }
+}

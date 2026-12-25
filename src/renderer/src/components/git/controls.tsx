@@ -15,7 +15,7 @@ export interface GitActions {
   busy: boolean
   busyLabel?: string
   choice: AgentChoice
-  run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; label?: string; opId?: string; silentToast?: boolean; expectedStatus?: GitWorkbenchStatus; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
+  run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; refreshScope?: 'index' | 'full'; label?: string; opId?: string; silentToast?: boolean; expectedStatus?: GitWorkbenchStatus; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
   confirm: (title: string, body: string, confirmText: string) => Promise<boolean>
   confirmIfActive: GitActions['confirm']
   createBranch: (startPoint?: string) => void

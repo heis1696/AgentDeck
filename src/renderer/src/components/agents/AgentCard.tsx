@@ -1,5 +1,6 @@
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import {
+  ArrowDown, ArrowUp, Copy, Star,
   Download,
   History,
   Lock,
@@ -18,6 +19,13 @@ import { THINKING_LABELS, type StudioRailTab } from './constants'
 
 export interface AgentCardProps {
   agent: AgentInfo
+  favorite?: boolean
+  onToggleFavorite?: () => void
+  onDuplicate?: () => void
+  onMoveUp?: () => void
+  onMoveDown?: () => void
+  sortManual?: boolean
+  dropPosition?: 'before' | 'after'
   allAgents: AgentInfo[]
   preset?: ApiPresetInfo
   review?: WorkerReviewSummary
@@ -72,6 +80,7 @@ function systemSummary(agent: AgentInfo): { subtitle: string; badgeClass: string
 
 export function AgentCard({
   agent,
+  favorite, onToggleFavorite, onDuplicate, onMoveUp, onMoveDown, sortManual, dropPosition,
   allAgents,
   preset,
   review,
@@ -116,7 +125,7 @@ export function AgentCard({
         tabIndex={canWrite ? 0 : -1}
         onClick={handleOpen}
         onKeyDown={(e) => {
-          if (isComposingKey(e.nativeEvent) || !canWrite) return
+          if (e.target !== e.currentTarget || isComposingKey(e.nativeEvent) || !canWrite) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             handleOpen()
@@ -129,7 +138,7 @@ export function AgentCard({
           </div>
           <div className="tm-id">
             <div className="tm-name-row">
-              <span className="tm-name">{agent.name}</span>
+              <span className="tm-name" title={agent.name}>{agent.name}</span>
               <span className={`tm-role-tag ${sys.badgeClass}`}>✦ 系统内置</span>
             </div>
             <span className="tm-role" title={sys.subtitle}>{sys.subtitle}</span>
@@ -196,14 +205,15 @@ export function AgentCard({
 
   return (
     <div
-      className={`tm-card ${isLead ? 'is-leader' : ''} ${canDrag ? 'is-draggable' : ''} ${isDragging ? 'is-dragging' : ''}`}
+      data-agent-sort-id={agent.id}
+      className={`tm-card ${dropPosition ? `is-sort-${dropPosition}` : ''} ${isLead ? 'is-leader' : ''} ${canDrag ? 'is-draggable' : ''} ${isDragging ? 'is-dragging' : ''}`}
       role="button"
       aria-disabled={!canWrite}
       tabIndex={canWrite ? 0 : -1}
       onPointerDown={canDrag ? handlePointerDown : undefined}
       onClick={handleOpen}
       onKeyDown={(e) => {
-        if (isComposingKey(e.nativeEvent) || !canWrite) return
+        if (e.target !== e.currentTarget || isComposingKey(e.nativeEvent) || !canWrite) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           handleOpen()
@@ -216,7 +226,7 @@ export function AgentCard({
         </div>
         <div className="tm-id">
           <div className="tm-name-row">
-            <span className="tm-name">{agent.name}</span>
+            <span className="tm-name" title={agent.name}>{agent.name}</span>
             <span className={`tm-role-tag ${roleTag.cls}`} title={roleTag.title}>
               {roleTag.text}
             </span>
@@ -237,72 +247,79 @@ export function AgentCard({
           </span>
         </div>
         <div className="tm-acts" onClick={(e) => e.stopPropagation()}>
-          {groups && groups.length > 0 && onMoveToGroup && onOpenGroupManager && (
-            <AgentGroupMoveMenu
-              agentName={agent.name}
-              currentGroupId={group?.id}
-              groups={groups}
-              disabled={!canWrite}
-              onMoveToGroup={(targetGroupId) => onMoveToGroup(agent.id, targetGroupId)}
-              onOpenManager={onOpenGroupManager}
-            />
-          )}
-          {agent.derivedFrom && (
-            <button
-              type="button"
-              className={agent.locked ? 'tm-act is-locked' : 'tm-act'}
-              title={agent.locked ? '已锁定（点此解锁允许领队调优）' : '点击锁定（防止领队自动修改或退役）'}
-              disabled={!canWrite}
-              onClick={() => onToggleLock(agent)}
-            >
-              {agent.locked ? <Lock size={13} /> : <Unlock size={13} />}
-            </button>
-          )}
-          <button
-            type="button"
-            className="tm-act"
-            title="进入设计工作台编辑"
-            disabled={!canWrite}
-            onClick={() => onOpenStudio(agent, 'forge')}
-          >
-            <Pencil size={13} />
-          </button>
-          <button
-            type="button"
-            className="tm-act"
-            title="用锻造师打磨提示词"
-            disabled={!canWrite}
-            onClick={() => onOpenStudio(agent, 'forge')}
-          >
-            <Sparkles size={13} />
-          </button>
-          <button
-            type="button"
-            className="tm-act"
-            title="修订历史与回滚"
-            disabled={!canWrite}
-            onClick={() => onOpenStudio(agent, 'revs')}
-          >
-            <History size={13} />
-          </button>
-          <button
-            type="button"
-            className="tm-act"
-            title="导出为 .md（Claude subagent 格式）"
-            onClick={() => onExportMd(agent)}
-          >
-            <Download size={13} />
-          </button>
-          <button
-            type="button"
-            className="tm-act tm-act-danger"
-            title="删除"
-            disabled={!canWrite || deleting}
-            onClick={() => onDelete(agent.id)}
-          >
-            <X size={13} />
-          </button>
+          <button type="button" className={`tm-act ${favorite ? 'is-favorite' : ''}`} aria-label={favorite ? '取消爱用' : '设为爱用'} aria-pressed={Boolean(favorite)} title={favorite ? '取消爱用' : '设为爱用'} onClick={onToggleFavorite}><Star size={14} fill={favorite ? 'currentColor' : 'none'} /></button>
+          <button type="button" className="tm-act" aria-label="创建副本" title="创建副本" disabled={!canWrite} onClick={onDuplicate}><Copy size={14} /></button>
         </div>
+      </div>
+
+      <div className="tm-acts tm-card-tools" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="tm-act" aria-label="上移" title="上移" disabled={!sortManual || !onMoveUp} onClick={onMoveUp}><ArrowUp size={14} /></button>
+        <button type="button" className="tm-act" aria-label="下移" title="下移" disabled={!sortManual || !onMoveDown} onClick={onMoveDown}><ArrowDown size={14} /></button>
+        {groups && groups.length > 0 && onMoveToGroup && onOpenGroupManager && (
+          <AgentGroupMoveMenu
+            agentName={agent.name}
+            currentGroupId={group?.id}
+            groups={groups}
+            disabled={!canWrite}
+            onMoveToGroup={(targetGroupId) => onMoveToGroup(agent.id, targetGroupId)}
+            onOpenManager={onOpenGroupManager}
+          />
+        )}
+        {agent.derivedFrom && (
+          <button
+            type="button"
+            className={agent.locked ? 'tm-act is-locked' : 'tm-act'}
+            title={agent.locked ? '已锁定（点此解锁允许领队调优）' : '点击锁定（防止领队自动修改或退役）'}
+            disabled={!canWrite}
+            onClick={() => onToggleLock(agent)}
+          >
+            {agent.locked ? <Lock size={13} /> : <Unlock size={13} />}
+          </button>
+        )}
+        <button
+          type="button"
+          className="tm-act"
+          title="进入设计工作台编辑"
+          disabled={!canWrite}
+          onClick={() => onOpenStudio(agent, 'forge')}
+        >
+          <Pencil size={13} />
+        </button>
+        <button
+          type="button"
+          className="tm-act"
+          title="用锻造师打磨提示词"
+          disabled={!canWrite}
+          onClick={() => onOpenStudio(agent, 'forge')}
+        >
+          <Sparkles size={13} />
+        </button>
+        <button
+          type="button"
+          className="tm-act"
+          title="修订历史与回滚"
+          disabled={!canWrite}
+          onClick={() => onOpenStudio(agent, 'revs')}
+        >
+          <History size={13} />
+        </button>
+        <button
+          type="button"
+          className="tm-act"
+          title="导出为 .md（Claude subagent 格式）"
+          onClick={() => onExportMd(agent)}
+        >
+          <Download size={13} />
+        </button>
+        <button
+          type="button"
+          className="tm-act tm-act-danger"
+          title="删除"
+          disabled={!canWrite || deleting}
+          onClick={() => onDelete(agent.id)}
+        >
+          <X size={13} />
+        </button>
       </div>
 
       {/* 紧凑单行执行引擎条 */}

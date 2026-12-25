@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { ArrowUp, AtSign, Clock, GitFork, Slash, Zap } from 'lucide-react'
+import { ArrowUp, AtSign, Check, Clock, Copy, FolderOpen, GitFork, Slash, Zap } from 'lucide-react'
 import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
@@ -359,6 +359,25 @@ function TaskComposerInput({
     if (!res.ok) ui.toast.error(`清空失败：${res.error ?? '未知错误'}`)
   }, [rootId])
 
+  // 当前工作区只读条：显示实际发送目标（rootWorkdir），可选中、悬浮看全、一键复制带反馈
+  const [workdirCopied, setWorkdirCopied] = useState(false)
+  const copyWorkdir = () => {
+    const target = rootWorkdir.trim()
+    if (!target) return
+    const clipboard = navigator.clipboard
+    if (!clipboard) {
+      ui.toast.error('复制失败，请手动选中路径复制')
+      return
+    }
+    void clipboard.writeText(target).then(() => {
+      setWorkdirCopied(true)
+      ui.toast.success('已复制工作区路径')
+      window.setTimeout(() => setWorkdirCopied(false), 1400)
+    }).catch(() => {
+      ui.toast.error('复制失败，请手动选中路径复制')
+    })
+  }
+
   function toggleFiles() {
     if (composing.current) return
     setSkillMode(null)
@@ -654,6 +673,30 @@ function TaskComposerInput({
             <span><kbd>Enter</kbd> {rootStatus === 'queued' ? '加入待发送' : '发送'}</span>
           )}
           <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+        </div>
+        <div className="composer-workdir-bar" role="group" aria-label="当前工作区（实际发送目标）">
+          <FolderOpen size={12} aria-hidden="true" />
+          <span className="composer-workdir-label">工作区</span>
+          <span
+            className={`composer-workdir-path mono${rootWorkdir.trim() ? '' : ' is-empty'}`}
+            title={rootWorkdir.trim() || '此任务未分配工作区，无法引用或复制路径'}
+            tabIndex={0}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') copyWorkdir()
+            }}
+          >
+            {rootWorkdir.trim() || '未分配工作区'}
+          </span>
+          <button
+            type="button"
+            className="btn ghost composer-workdir-copy"
+            disabled={!rootWorkdir.trim()}
+            title={rootWorkdir.trim() ? '复制工作区路径' : '此任务未分配工作区'}
+            onClick={copyWorkdir}
+          >
+            {workdirCopied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+            <span>{workdirCopied ? '已复制' : '复制路径'}</span>
+          </button>
         </div>
       </div>
     </footer>

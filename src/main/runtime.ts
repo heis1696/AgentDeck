@@ -61,6 +61,12 @@ const npmPackages: Partial<Record<BackendId, string>> = {
   workbuddy: '@tencent-ai/codebuddy-code'
 }
 const installs = new Map<BackendId, Promise<RuntimeInstallResult>>()
+const mutations = new Map<BackendId, 'install' | 'update'>()
+export function acquireRuntimeMutation(backend: BackendId, mode: 'install' | 'update' = 'update'): (() => void) | undefined {
+  if (mutations.has(backend) || (mode === 'update' && mutations.size > 0) || [...mutations.values()].includes('update')) return undefined
+  mutations.set(backend, mode)
+  return () => { mutations.delete(backend) }
+}
 
 function runInstaller(command: string, args: string[], windowsVerbatimArguments = false): Promise<{ output: string; error?: string }> {
   return new Promise((resolve) => {
@@ -99,6 +105,8 @@ export function installRuntimeBackend(backendId: BackendId, backends: Iterable<A
   const existing = installs.get(backendId)
   if (existing) return existing
   const spec = RUNTIME_INSTALL_SPECS[backendId]
+  const release = acquireRuntimeMutation(backendId, 'install')
+  if (!release) return Promise.resolve({ backend: backendId, mode: spec.mode, command: spec.command, output: '', ok: false, error: '此后端正在安装或更新，请稍后重试。' })
   const backendList = [...backends]
   const work = (async (): Promise<RuntimeInstallResult> => {
     const base = { backend: backendId, mode: spec.mode, command: spec.command, output: '' }
@@ -126,6 +134,6 @@ export function installRuntimeBackend(backendId: BackendId, backends: Iterable<A
     return { ...base, output: result.output, ok: !error, ...(error ? { error } : {}), ...(snapshot ? { snapshot } : {}) }
   })().catch((error: unknown): RuntimeInstallResult => ({ backend: backendId, mode: spec.mode, command: spec.command, output: '', ok: false, error: error instanceof Error ? error.message : String(error) }))
   installs.set(backendId, work)
-  void work.finally(() => { if (installs.get(backendId) === work) installs.delete(backendId) })
+  void work.finally(() => { release(); if (installs.get(backendId) === work) installs.delete(backendId) })
   return work
 }

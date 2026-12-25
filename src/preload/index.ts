@@ -411,6 +411,8 @@ const api: AgentDeckApi = {
     models: (presetId: string): Promise<AgentModelCatalog> => invoke('presets:models', presetId)
   },
   runtimes: {
+    checkUpdates: (): Promise<import('../shared/contracts').RuntimeUpdateInfo[]> => invoke('runtime:check-updates'),
+    update: (backend: import('../shared/types').BackendId): Promise<import('../shared/contracts').RuntimeUpdateResult> => invoke('runtime:update', backend),
     snapshot: (options?: { force?: boolean }): Promise<RuntimeSnapshot[]> => invoke('runtime:snapshot', options),
     install: (backend: import('../shared/types').BackendId): Promise<import('../shared/contracts').RuntimeInstallResult> => invoke('runtime:install', backend),
     installSpecs: (): Promise<import('../shared/contracts').RuntimeInstallSpecInfo[]> => invoke('runtime:install-specs')

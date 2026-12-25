@@ -583,3 +583,10 @@
 .runtime-install-note { display: block; margin-top: 6px; color: var(--text-dim); }
 .runtime-install-error { margin-top: 8px; color: var(--text-dim); overflow-wrap: anywhere; }
 .runtime-install-error pre { max-height: 120px; overflow: auto; white-space: pre-wrap; }
+
+.runtime-update-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.runtime-update-heading > div { min-width: 0; }
+.runtime-update { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
+.runtime-update-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.runtime-update-detail { display: block; margin: 6px 0; color: var(--text-dim); }
+.runtime-update-error { color: var(--status-failed); overflow-wrap: anywhere; }

@@ -884,7 +884,7 @@ export function WorkspaceContextPanel({
                   globalRules.length > 0 && <details className="wm-section ws-inherited-rules">
                     <summary>本项目继承的全局规则 · 可单独屏蔽（{globalRules.length} 条）</summary>
                     <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>
-                    <button type="button" className="btn" onClick={onManageGlobal}>前往下方管理全局默认规则 ↓</button>
+                    <button type="button" className="btn" onClick={onManageGlobal}>前往「全局规则」页签管理 →</button>
                   </details>
                 ) : <section className="wm-section">
                   <div className="wm-section-head">

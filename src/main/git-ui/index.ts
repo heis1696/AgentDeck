@@ -24,7 +24,7 @@ import { getLog, getCommitDetail, commitOp, compareRefs, getBlame } from './log'
 import { GitOutput } from './output'
 import { applyHunk, applyLines } from './patch'
 import { getRefs, branchOp, tagOp, stashOp, ignoreFiles, revealFile } from './refs'
-import { getStatus, listRepos } from './status'
+import { getStatus, listRepos, readPorcelain } from './status'
 import { sync, resolveRemoteTarget } from './sync'
 
 export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
@@ -52,6 +52,7 @@ export class GitWorkbenchService implements GitUiBridge {
   private readonly credentials: GitCredentialVault
   private readonly operations = new Map<string, TrackedOperation>()
   private readonly activeWrites = new Set<Promise<void>>()
+  private readonly pendingReads = new Map<string, Promise<RepoContext>>()
   private readonly changed = new Set<(event: GitChangedEvent) => void>()
   private readonly fetchAllProgress = new Set<(event: GitFetchAllProgressEvent) => void>()
   private disposed = false
@@ -94,6 +95,8 @@ export class GitWorkbenchService implements GitUiBridge {
 
   notifyRepoChanged(repoDir: string, reason = 'task-terminal') {
     if (!repoDir || this.disposed) return
+    // 路径可能是别名、子目录或关联工作树，通知后不复用任何旧探针。
+    this.pendingReads.clear()
     const event = { repoDir, reason, ts: Date.now() }
     for (const listener of this.changed) {
       try { listener(event) } catch {}
@@ -200,6 +203,17 @@ export class GitWorkbenchService implements GitUiBridge {
     return ctx
   }
 
+  // 只合并同一原始路径上仍在执行的界面读探针。写入、授权及锁内复核始终独立。
+  private readContext(dir: string) {
+    const pending = this.pendingReads.get(dir)
+    if (pending) return pending
+    const request = this.context(dir).finally(() => {
+      if (this.pendingReads.get(dir) === request) this.pendingReads.delete(dir)
+    })
+    this.pendingReads.set(dir, request)
+    return request
+  }
+
   repos(recentDirs: string[]) {
     return this.run(async () => {
       const recent = await this.deps.recentDirs()
@@ -207,18 +221,27 @@ export class GitWorkbenchService implements GitUiBridge {
       const candidates = [...recentDirs, ...recent, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]
       const dirs = new Map<string, string>()
       for (const dir of candidates) if (dir && !isManagedWorktreePath(dir)) dirs.set(sharedPathKey(dir), dir)
-      const contexts: RepoContext[] = []
-      for (const dir of dirs.values()) {
-        try { contexts.push(await guardDirectory(this.ports, dir, tasks)) } catch { continue }
-      }
-      return listRepos(contexts)
+      const paths = [...dirs.values()]
+      const contexts: (RepoContext | undefined)[] = new Array(paths.length)
+      let next = 0
+      await Promise.all(Array.from({ length: Math.min(4, paths.length) }, async () => {
+        while (next < paths.length) {
+          const index = next++
+          contexts[index] = await guardDirectory(this.ports, paths[index], tasks).catch(() => undefined)
+        }
+      }))
+      return listRepos(contexts.filter((ctx): ctx is RepoContext => !!ctx))
     })
   }
 
-  status(dir: string) { return this.run(async () => getStatus(await this.context(dir))) }
-  diff(input: GitUiDiffRequest) { return this.run(async () => getDiff(await this.context(input.dir), input)) }
+  status(dir: string) { return this.run(async () => getStatus(await this.readContext(dir))) }
+  diff(input: GitUiDiffRequest) { return this.run(async () => getDiff(await this.readContext(input.dir), input)) }
   integrations(dir: string, mode?: 'summary') {
-    return this.run(async () => getIntegrations(this.ports, (await this.context(dir)).repoDir, mode))
+    return this.run(async () => {
+      const ctx = await this.readContext(dir)
+      const summary = mode === 'summary' && ctx.repoDir === ctx.dir ? () => readPorcelain(ctx) : undefined
+      return getIntegrations(this.ports, ctx.repoDir, mode, summary)
+    })
   }
 
   private async authorize(ctx: RepoContext, fetch = false) {
@@ -280,14 +303,16 @@ export class GitWorkbenchService implements GitUiBridge {
         const ctx = await this.context(input.dir)
         await this.authorize(ctx, reason === 'fetch')
         if (this.disposed || ctx.gitDir !== initial.gitDir) throw new GuardError('cancelled', '仓库已变化或工作台已关闭')
-        if (input.expectedHeadSha !== undefined) {
-          const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
+        const [head, branch] = await Promise.all([
+          input.expectedHeadSha !== undefined ? ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD']) : undefined,
+          input.expectedBranch !== undefined ? ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD']) : undefined
+        ])
+        if (head && input.expectedHeadSha !== undefined) {
           if ((!head.ok && head.code !== 1) || head.stdout.trim() !== input.expectedHeadSha.toLowerCase()) {
             throw new GuardError('stale-ref', 'HEAD 已变化，请刷新后重试')
           }
         }
-        if (input.expectedBranch !== undefined) {
-          const branch = await ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+        if (branch) {
           if (branch.truncated || (!branch.ok && branch.code !== 1) || (branch.ok ? branch.stdout.trim() : '') !== input.expectedBranch) {
             throw new GuardError('stale-ref', '当前分支已切换，请刷新后重试')
           }
@@ -359,7 +384,7 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   outputList(dir: string) {
-    return this.run<GitOutputEntry[]>(async () => ({ ok: true, data: this.ports.output.list((await this.context(dir)).repoDir) }))
+    return this.run<GitOutputEntry[]>(async () => ({ ok: true, data: this.ports.output.list((await this.readContext(dir)).repoDir) }))
   }
 
   openBackupsDir(repoDir: string) {
@@ -371,9 +396,9 @@ export class GitWorkbenchService implements GitUiBridge {
     })
   }
 
-  log(input: GitLogRequest) { return this.run(async () => getLog(await this.context(input.dir), input)) }
-  commitDetail(input: GitCommitDetailRequest) { return this.run(async () => getCommitDetail(await this.context(input.dir), input)) }
-  refs(dir: string) { return this.run(async () => getRefs(await this.context(dir))) }
+  log(input: GitLogRequest) { return this.run(async () => getLog(await this.readContext(input.dir), input)) }
+  commitDetail(input: GitCommitDetailRequest) { return this.run(async () => getCommitDetail(await this.readContext(input.dir), input)) }
+  refs(dir: string) { return this.run(async () => getRefs(await this.readContext(dir))) }
   branchOp(input: GitBranchOpInput) { return this.write(input, 'branch-op', write => branchOp(write, input)) }
   tagOp(input: GitTagOpInput) { return this.write(input, 'tag-op', write => tagOp(write, input)) }
   stashOp(input: GitStashOpInput) {

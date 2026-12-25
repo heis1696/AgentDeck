@@ -9,7 +9,6 @@
  */
 import { getDraftBridge } from './ui-draft-bridge'
 import { DEFAULT_SETTINGS, type AppSettings, type RuntimeSnapshot } from '../../src/shared/types'
-import type { PetStateSnapshot } from '../../src/shared/pet'
 import type { UpdateStateSnapshot } from '../../src/shared/contracts'
 
 const mock = getDraftBridge()
@@ -81,23 +80,6 @@ const snapshots: RuntimeSnapshot[] = [
 api.runtimes.snapshot = async () => snapshots.map((snapshot) => ({ ...snapshot }))
 api.agents.list = async () => [{ id: 'lead', name: '工程领队', backend: 'zcode', color: '#339b8d', role: '工程领队' }]
 
-const petState: PetStateSnapshot = {
-  enabled: true,
-  packId: 'default',
-  personaPrompt: '',
-  autonomySec: 60,
-  presetId: '',
-  activePresetId: '',
-  model: '',
-  presets: [],
-  brainStatus: { source: 'none', lastError: '', silenced: false },
-  chatHistory: [],
-  packs: [],
-  zoom: 1,
-  recentEvent: ''
-}
-api.pet.getState = async () => petState
-api.pet.onState = () => () => undefined
 api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })
 
 localStorage.setItem('agentdeck:workspace-dir', 'C:\\Projects\\AgentDeck')

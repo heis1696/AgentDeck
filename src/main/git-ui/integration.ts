@@ -20,6 +20,7 @@ import {
   type ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
+import type { readPorcelain } from './status'
 import type { IntegrationInfo, Task } from '../../shared/types'
 import {
   acquireWorktreeDeleteLock,
@@ -228,8 +229,8 @@ async function mapLimited<Input, Output>(values: readonly Input[], transform: (v
   return results
 }
 
-async function gitRead(_deps: IntegrationDeps, repoDir: string, cwd: string, args: string[]): Promise<string> {
-  const result = await runGitStream(cwd, args, { repoDir, maxBytes: READ_LIMIT })
+async function gitRead(_deps: IntegrationDeps, repoDir: string, cwd: string, args: string[], pending?: ReturnType<typeof readPorcelain>): Promise<string> {
+  const result = await (pending ?? runGitStream(cwd, args, { repoDir, maxBytes: READ_LIMIT }))
   if (!result.ok || result.truncated) {
     const detail = result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'
     const code: GitUiErrorCode = /not a git repository/i.test(detail) ? 'not-a-repo'
@@ -473,15 +474,20 @@ export async function countPendingIntegrations(root: string, common: string, tas
   return preflights.filter((p) => p.preflight !== 'merged' && p.preflight !== 'equivalent' && p.preflight !== 'identical').length
 }
 
-export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mode?: 'summary'): Promise<GitUiResult<GitIntegrationsData>> {
+type SummaryProbe = ReturnType<typeof readPorcelain>
+
+export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mode?: 'summary', summary?: SummaryProbe | (() => SummaryProbe)): Promise<GitUiResult<GitIntegrationsData>> {
+  // 兼容已启动的探针：参数检查或 store.list() 早退时也接住拒绝。正常读取仍等待原 Promise 并报告错误。
+  if (summary && typeof summary !== 'function') void summary.catch(() => undefined)
   if (typeof repoDir !== 'string' || !repoDir.trim()) {
     return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
   }
   try {
     const tasks = deps.store.list()
     const root = path.resolve(repoDir)
+    const pending = mode === 'summary' ? (typeof summary === 'function' ? summary() : summary) : undefined
     const reads = [
-      gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', mode === 'summary' ? '--untracked-files=normal' : '--untracked-files=all']),
+      gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', mode === 'summary' ? '--untracked-files=normal' : '--untracked-files=all'], pending),
       gitRead(deps, root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/']),
       gitRead(deps, root, root, ['rev-parse', '--git-common-dir']),
       inspectWorktrees(root, tasks),

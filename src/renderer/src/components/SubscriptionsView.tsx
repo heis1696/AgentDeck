@@ -21,7 +21,14 @@ export function SubscriptionsView() {
     return subscribeQuotaWidgetState((state) => setWidgetOpen(state.open))
   }, [widgetSupported])
 
-  const { tab, setTab, accounts, presets } = subscriptionMonitor
+  const { tab, setTab, accounts, accountsLoaded, presets, presetsLoaded } = subscriptionMonitor
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      setTab(tab === 'quotas' ? 'presets' : 'quotas')
+    }
+  }
 
   return (
     <div className="psh-page">
@@ -31,7 +38,7 @@ export function SubscriptionsView() {
         actions={
           <div className="us-sub-page-actions">
             {subscriptionMonitor.available ? (
-              <div className="us-sub-tabs" role="tablist">
+              <div className="us-sub-tabs" role="tablist" aria-label="订阅视图切换" onKeyDown={handleTabKeyDown}>
                 <button
                   type="button"
                   role="tab"
@@ -39,7 +46,8 @@ export function SubscriptionsView() {
                   className={tab === 'quotas' ? 'active' : ''}
                   onClick={() => setTab('quotas')}
                 >
-                  订阅账号 ({accounts.length})
+                  <span>订阅账号</span>
+                  {accountsLoaded ? <span className="us-sub-tab-count">{accounts.length}</span> : null}
                 </button>
                 <button
                   type="button"
@@ -48,7 +56,8 @@ export function SubscriptionsView() {
                   className={tab === 'presets' ? 'active' : ''}
                   onClick={() => setTab('presets')}
                 >
-                  API 预设 ({presets.length})
+                  <span>API 预设</span>
+                  {presetsLoaded ? <span className="us-sub-tab-count">{presets.length}</span> : null}
                 </button>
               </div>
             ) : null}

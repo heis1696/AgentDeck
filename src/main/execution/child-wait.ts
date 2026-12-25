@@ -37,7 +37,7 @@ export interface ChildWaitSpec {
   /** 调用方运行归属是否仍有效 */
   active: () => boolean
   /** 在途数量回调：进入等待时带当前数量、数量变化时刷新、等待结束时回 0（挂起态与让出调度槽都挂这里） */
-  onWaiting?: (live: number) => void
+  onWaiting?: (live: number) => void | Promise<void>
   /** 节流心跳：供调用方把「仍在等」落到时间线，避免长时间黑盒 */
   onHeartbeat?: (info: { elapsedMs: number; live: Task[] }) => void
 }
@@ -75,7 +75,7 @@ export interface ChildPromiseWaitSpec<T> {
   /** 将正常返回值映射为目标终态结果（默认 succeeded） */
   outcomeOf?: (value: T) => 'succeeded' | 'failed'
   /** 进入等待回调 1，任意出口归零回调 0（至多一次） */
-  onWaiting?: (live: number) => void
+  onWaiting?: (live: number) => void | Promise<void>
   /** 节流心跳 */
   onHeartbeat?: (info: { elapsedMs: number }) => void
 }
@@ -137,14 +137,10 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
     callbackError = error
     handle?.release('disposed')
   }
-  const releaseWaitingOnce = (suppressThrow = false) => {
+  const releaseWaitingOnce = () => {
     if (!waitingNotified || waitingReleased) return
     waitingReleased = true
-    if (suppressThrow) {
-      try { spec.onWaiting?.(0) } catch {}
-    } else {
-      spec.onWaiting?.(0)
-    }
+    return spec.onWaiting?.(0)
   }
   const emitMonitorEnd = () => {
     if (!allowMonitorEnd || !tuning.onMonitorEnd || !handle) return
@@ -188,7 +184,7 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
       // 仅在仍有在途且数量变化时刷新；归零的收口回调统一交给 finally，避免 0 被回调两次
       if (live.length > 0 && live.length !== liveCount) {
         liveCount = live.length
-        spec.onWaiting?.(live.length)
+        void Promise.resolve(spec.onWaiting?.(live.length)).catch(captureError)
       } else {
         liveCount = live.length
       }
@@ -253,7 +249,8 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
     enteredWait = true
     // H4：调用首次 onWaiting(liveCount) 前即登记归零责任，即使首次 onWaiting 部分生效后抛错也保证 finally 归槽
     waitingNotified = true
-    spec.onWaiting?.(liveCount)
+    const suspended = spec.onWaiting?.(liveCount)
+    if (suspended) await suspended
     const end = await handle.ended
     if (hasCallbackError) throw callbackError
     emitMonitorEnd()
@@ -264,8 +261,12 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
   } finally {
     if (onAbort && tuning.signal) tuning.signal.removeEventListener('abort', onAbort)
     handle.release('disposed')
-    releaseWaitingOnce(exitingWithError)
-    if (ownedLocal) manager.dispose('disposed')
+    try {
+      const resume = releaseWaitingOnce()
+      if (resume) await resume
+    } catch (error) {
+      if (!exitingWithError) throw error
+    } finally { if (ownedLocal) manager.dispose('disposed') }
   }
 }
 
@@ -317,14 +318,10 @@ export async function waitForChildPromise<T>(
     callbackError = error
     handle?.release('disposed')
   }
-  const releasePromiseWaitOnce = (suppressThrow = false) => {
+  const releasePromiseWaitOnce = () => {
     if (!waitingNotified || waitingReleased) return
     waitingReleased = true
-    if (suppressThrow) {
-      try { spec.onWaiting?.(0) } catch {}
-    } else {
-      spec.onWaiting?.(0)
-    }
+    return spec.onWaiting?.(0)
   }
   const captureSnapshot = (): MonitorSnapshot | undefined => {
     if (!allowMonitorEnd || !handle) return undefined
@@ -424,7 +421,8 @@ export async function waitForChildPromise<T>(
       else tuning.signal.addEventListener('abort', onAbort, { once: true })
     }
     waitingNotified = true
-    spec.onWaiting?.(1)
+    const suspended = spec.onWaiting?.(1)
+    if (suspended) await suspended
     const end = await handle.ended
     if (hasCallbackError) throw callbackError
     const snapshot = captureSnapshot()
@@ -440,7 +438,11 @@ export async function waitForChildPromise<T>(
   } finally {
     if (onAbort && tuning.signal) tuning.signal.removeEventListener('abort', onAbort)
     handle.release('disposed')
-    releasePromiseWaitOnce(exitingWithError)
-    if (ownedLocal) { disposedLocal = true; manager.dispose('disposed') }
+    try {
+      const resume = releasePromiseWaitOnce()
+      if (resume) await resume
+    } catch (error) {
+      if (!exitingWithError) throw error
+    } finally { if (ownedLocal) { disposedLocal = true; manager.dispose('disposed') } }
   }
 }

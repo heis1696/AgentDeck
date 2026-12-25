@@ -11,6 +11,7 @@ export interface AgentGroupManagerModalProps {
   memberCounts: Record<string, number>
   saving: boolean
   canWrite: boolean
+  createMode?: boolean
   initialEditGroupId?: string | null
   onClose: () => void
   onSaveGroups: (nextGroups: AgentGroupItem[]) => Promise<boolean>
@@ -42,6 +43,7 @@ export function AgentGroupManagerModal({
   saving,
   canWrite,
   initialEditGroupId,
+  createMode = false,
   onClose,
   onSaveGroups,
   onCreateGroupId,
@@ -297,7 +299,7 @@ export function AgentGroupManagerModal({
         aria-labelledby="agm-dialog-title"
       >
         <div className="agm-head">
-          <h2 id="agm-dialog-title">管理 Agent 分组</h2>
+          <h2 id="agm-dialog-title">{createMode ? '创建分组' : '管理 Agent 分组'}</h2>
           <span className="agm-sub">拖拽卡片或通过快捷菜单归类 · 共 {sortedGroups.length} 个分组</span>
         </div>
 
@@ -311,7 +313,7 @@ export function AgentGroupManagerModal({
               placeholder="新分组名称（如：前端工程、架构评审）"
               aria-label="新分组名称"
               disabled={!canWrite || isBusy}
-              autoFocus={!initialEditGroupId}
+              autoFocus={createMode || !initialEditGroupId}
               onChange={(e) => {
                 setNewName(e.target.value)
                 if (createError) setCreateError(null)

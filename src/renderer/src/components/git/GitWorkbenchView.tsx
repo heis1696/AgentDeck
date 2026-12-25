@@ -372,15 +372,9 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh, onSta
   </div>
 }
 
-interface RepoSnapshotCache {
-  status?: GitWorkbenchStatus
-  reviews?: GitIntegrationsData
-}
-
 function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
   const [added, setAdded] = useState(readAddedRepos)
   const [location, setLocation] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
-  const repoCacheRef = useRef(new Map<string, RepoSnapshotCache>())
   const { api, failure, dismiss } = useGitFeedback(rawApi, location?.dir)
   useLayoutEffect(() => {
     if (target) lastConsumedTargetSeq = sequence
@@ -446,7 +440,7 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
     <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
   </div>
-  return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} repoCache={repoCacheRef.current} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
+  return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} refreshRepos={refreshRepos} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
     onRepo={(dir, mode) => setLocation({ dir, mode })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
@@ -514,7 +508,7 @@ function Preview({ actions, request, revision, onOpenBlame }: {
       if (scope !== 'staged' && scope !== 'unstaged') return
       if (action === 'discard' && !await actions.confirm('丢弃此改动块？', `${file}\n${expectedHunkHeader}\n仅恢复此改动块，操作无法撤销。`, '丢弃此块')) return
       await actions.run(() => api.applyHunk({ dir, file, scope, action, hunkIndex, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
-        label: hunkActionLabel[action]
+        refreshScope: 'index', label: hunkActionLabel[action]
       })
     }}
     onApplyLines={async (action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash) => {
@@ -523,7 +517,7 @@ function Preview({ actions, request, revision, onOpenBlame }: {
       if (scope !== 'staged' && scope !== 'unstaged') return
       if (action === 'discard' && !await actions.confirm('丢弃选中行？', `${file}\n${expectedHunkHeader}\n已勾选 ${lineIndices.length} 行改动，仅恢复这些行，操作无法撤销。`, `丢弃 (${lineIndices.length} 行)`)) return
       await actions.run(() => api.applyLines!({ dir, file, scope, action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
-        label: lineActionLabel[action]
+        refreshScope: 'index', label: lineActionLabel[action]
       })
     }} />
 }
@@ -536,12 +530,10 @@ interface RepositoryProps {
   api: GitUiBridge
   location: GitOpenTarget
   repos: GitRepoSummaryItem[]
-  repoCache: Map<string, RepoSnapshotCache>
   choice: GitActions['choice']
   onRepo: (dir: string, mode?: GitOpenTarget['mode']) => void
   onOpenTask: (id: string) => void
   refreshRepos: () => void
-  reload: number
 }
 
 function changeCount(status: GitWorkbenchStatus) {
@@ -605,12 +597,11 @@ function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkin
   </div>
 }
 
-function Repository({ active, api, location, repos, repoCache, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo, failure, dismiss }: RepositoryProps) {
+function Repository({ active, api, location, repos, choice, onRepo, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
   const { dir } = location
   const dirKey = sharedPathKey(dir)
-  const cached = repoCache.get(dirKey)
-  const [status, setStatus] = useState<GitWorkbenchStatus | undefined>(() => cached?.status)
-  const [reviews, setReviews] = useState<GitIntegrationsData | undefined>(() => cached?.reviews)
+  const [status, setStatus] = useState<GitWorkbenchStatus>()
+  const [reviews, setReviews] = useState<GitIntegrationsData>()
   const [error, setError] = useState('')
   const [reviewError, setReviewError] = useState('')
   const [checking, setChecking] = useState(true)
@@ -647,7 +638,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     setStashDiff(undefined)
     return ++stashPreviewSeq.current
   }
-  const refs = useRepoRefs(api, status)
+  const [reload, setReload] = useState(0)
+  const refs = useRepoRefs(api, status, reload)
   const [mergeTarget, setMergeTarget] = useState<{ status: GitWorkbenchStatus; sources: Map<string, string | undefined> }>()
   const sidebar = useSplitSize('sidebar')
   const upper = useSplitSize('upper')
@@ -655,7 +647,6 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const busy = activeOp !== null
   const { open, menu } = useGitMenu(busy)
   const latestStatus = useRef(status)
-  latestStatus.current = status
   const activeRef = useRef(active)
   activeRef.current = active
   const [selected, setSelected] = useState<WorkingFile>()
@@ -671,7 +662,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const mounted = useRef(false)
   const sequence = useRef(0)
   const refreshing = useRef(false)
-  const refreshQueued = useRef(false)
+  const refreshQueued = useRef<'index' | 'full' | undefined>(undefined)
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
   const entries = useOutput(api, repoDir)
@@ -720,10 +711,12 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     ui.toast.info(next ? '已开启：遇合并冲突时自动派 Agent 智能解决' : '已关闭：遇冲突时改由手动确认或一键派发')
   }
 
-  const refresh = useCallback(async function readRepository() {
+  // 状态决定写入是否可用。集成审查可慢得多，独立返回且只接纳同代结果。
+  const refresh = useCallback(async function readRepository(scope: 'index' | 'full' = 'full', onSuccess?: () => void) {
     const id = ++sequence.current
+    const full = scope === 'full' || refreshQueued.current === 'full'
     refreshing.current = true
-    refreshQueued.current = false
+    refreshQueued.current = undefined
     setChecking(true)
     setReviewError('')
     lastRefresh.current = Date.now()
@@ -733,68 +726,97 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         .catch(reason => ({ ok: false as const, error: String(reason) }))
       const snapshot = await statusRequest
       if (id !== sequence.current) return
-      if (!snapshot.ok) { setStatus(undefined); setReviews(undefined); setError(snapshot.error); return }
-      setError(''); setStatus(snapshot.data)
-      repoCache.set(dirKey, { ...repoCache.get(dirKey), status: snapshot.data })
-      setReviews(previous => previous && snapshot.data.ownership !== 'readonly-managed' &&
-        (previous.currentHeadSha !== snapshot.data.headSha || previous.currentBranch !== snapshot.data.branch) ? undefined : previous)
-      setMode(previous => previous ?? (changeCount(snapshot.data) ? 'working-tree' : 'log'))
-      const list = await reviewsRequest
-      if (id !== sequence.current) return
-      if (list.ok && ((list.data.repoDir && sharedPathKey(list.data.repoDir) !== sharedPathKey(snapshot.data.repoDir)) ||
-        (snapshot.data.ownership !== 'readonly-managed' &&
-          ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== snapshot.data.headSha) ||
-          (list.data.currentBranch !== undefined && list.data.currentBranch !== snapshot.data.branch))))) {
-        setReviews(undefined)
-        repoCache.set(dirKey, { status: snapshot.data })
-        setReviewError('读取期间目标分支或提交已变化，请刷新后重新审查。')
-        return false
+      if (!snapshot.ok) {
+        latestStatus.current = undefined
+        setStatus(undefined); setReviews(undefined); setError(snapshot.error); setChecking(false)
+        return
       }
-      const nextReviews = list.ok ? list.data : undefined
-      setReviews(nextReviews)
-      if (nextReviews) repoCache.set(dirKey, { status: snapshot.data, reviews: nextReviews })
-      setReviewError(list.ok ? '' : list.error)
-      return list.ok
+      const previous = latestStatus.current
+      const next = snapshot.data
+      latestStatus.current = next
+      setError(''); setStatus(next)
+      if (full || !previous || !sameRevision(previous, next) || previous.repoDir !== next.repoDir ||
+        JSON.stringify(previous.branches) !== JSON.stringify(next.branches)) {
+        setReload(value => value + 1)
+      }
+      setReviews(previous => previous && next.ownership !== 'readonly-managed' &&
+        (previous.currentHeadSha !== next.headSha || previous.currentBranch !== next.branch) ? undefined : previous)
+      setMode(previous => previous ?? (changeCount(next) ? 'working-tree' : 'log'))
+      void reviewsRequest.then(list => {
+        if (id !== sequence.current) return
+        setChecking(false)
+        if (list.ok && ((list.data.repoDir && sharedPathKey(list.data.repoDir) !== sharedPathKey(next.repoDir)) ||
+          (next.ownership !== 'readonly-managed' &&
+            ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== next.headSha) ||
+            (list.data.currentBranch !== undefined && list.data.currentBranch !== next.branch))))) {
+          setReviews(undefined)
+          setReviewError('读取期间目标分支或提交已变化，请刷新后重新审查。')
+          return
+        }
+        setReviews(list.ok ? list.data : undefined)
+        setReviewError(list.ok ? '' : list.error)
+        if (list.ok) onSuccess?.()
+      })
     } catch (reason) {
-      if (id === sequence.current) { setError(String(reason)); setStatus(undefined); setReviews(undefined) }
+      if (id === sequence.current) {
+        latestStatus.current = undefined
+        setError(String(reason)); setStatus(undefined); setReviews(undefined); setChecking(false)
+      }
     } finally {
       if (id === sequence.current) {
         refreshing.current = false
-        if (refreshQueued.current && activeRef.current && !running.current) void readRepository()
-        else setChecking(false)
+        if (refreshQueued.current && activeRef.current && !running.current) void readRepository(refreshQueued.current)
       }
     }
-  }, [api, dir, dirKey, repoCache])
+  }, [api, dir])
 
-  useEffect(() => {
-    if (active && !busy && !refreshing.current && (refreshQueued.current || (reviewing && reviews?.summaryOnly && !checking))) void refresh()
-  }, [active, busy, reviewing, reviews, checking, refresh])
+  const queueRefresh = useCallback((scope: 'index' | 'full') => {
+    const pending = refreshQueued.current
+    if (!pending || scope === 'full') refreshQueued.current = scope
+    if (pending) return
+    queueMicrotask(() => {
+      if (mounted.current && activeRef.current && !running.current && !refreshing.current && refreshQueued.current) {
+        void refresh(refreshQueued.current)
+      }
+    })
+  }, [refresh])
 
   useEffect(() => {
     mounted.current = true
-    void refresh()
-    const focus = () => { if (activeRef.current && !running.current && !refreshing.current && Date.now() - lastRefresh.current >= 3000) void refresh() }
+    if (activeRef.current) void refresh()
+    else refreshQueued.current = 'full'
+    const focus = () => {
+      if (activeRef.current && Date.now() - lastRefresh.current >= 3000) queueRefresh('full')
+    }
     window.addEventListener('focus', focus)
     return () => { mounted.current = false; sequence.current++; stashPreviewSeq.current++; window.removeEventListener('focus', focus) }
-  }, [refresh])
-  useEffect(() => api.onChanged(event => {
-    if (running.current || sharedPathKey(event.repoDir) !== sharedPathKey(repoDir)) return
-    if (refreshQueued.current) return
-    refreshQueued.current = true
-    if (!activeRef.current || refreshing.current) return
-    const id = sequence.current
-    queueMicrotask(() => {
-      if (id === sequence.current && activeRef.current && !running.current) void refresh()
-    })
-  }), [api, repoDir, refresh])
+  }, [refresh, queueRefresh])
 
-  const run: GitActions['run'] = async (call, { readOnly, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
+  useEffect(() => {
+    if (!active || busy || refreshing.current) return
+    if (refreshQueued.current) void refresh(refreshQueued.current)
+    else if (reviewing && reviews?.summaryOnly && !checking) void refresh()
+  }, [active, busy, reviewing, reviews, checking, refresh])
+
+  useEffect(() => api.onChanged(event => {
+    if (sharedPathKey(event.repoDir) !== sharedPathKey(repoDir)) return
+    queueRefresh(['stage', 'unstage', 'apply-hunk', 'apply-lines'].includes(event.reason) ? 'index' : 'full')
+  }), [api, repoDir, queueRefresh])
+
+  const run: GitActions['run'] = async (call, { readOnly, refreshScope, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
     const current = latestStatus.current
     const baseline = expectedStatus ?? status
     if (!mounted.current || running.current || !current || current.ownership === 'not-a-repo') return
     if (!readOnly && current.ownership !== 'writable-main') return
     if (!readOnly && (!baseline || !sameRevision(current, baseline))) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
     if (!readOnly) invalidateStash()
+    const refreshAfter = !readOnly || !!refreshScope
+    if (refreshAfter) {
+      // 写前在途的快照不能覆盖写后结果，被打断的完整刷新不能降级成索引刷新。
+      sequence.current++
+      if (refreshing.current) refreshQueued.current = 'full'
+      refreshing.current = false
+    }
     running.current = true
     const startedAt = Date.now()
     setActiveOp({ label, opId, startedAt, lastProgressAt: startedAt })
@@ -807,12 +829,11 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       else if (result.code === 'stale-ref') ui.toast.info('仓库状态刚发生更新，已自动刷新，请确认后再重试')
     } catch (reason) { if (mounted.current) showError(reason) }
     finally {
+      if (mounted.current && refreshAfter) await refresh(refreshScope)
       running.current = false
       if (mounted.current) {
         setActiveOp(null)
-        if (!readOnly) {
-          void refresh()
-        }
+        if (refreshQueued.current && activeRef.current && !refreshing.current) void refresh(refreshQueued.current)
       }
     }
   }
@@ -907,17 +928,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       if (autoResolveConflict && strategy !== 'manual-merge') {
         const files = conflictFound.files?.length ? conflictFound.files : undefined
         ui.toast.info(`检测到合并冲突${files ? `（${files.length} 个文件）` : ''}，正在自动派发 Agent 智能解决…`)
-        const latest = await api.status(dir).catch(() => null)
-        if (latest?.ok && mounted.current) {
-          latestStatus.current = latest.data
-          setStatus(latest.data)
+        const latest = latestStatus.current
+        if (latest && mounted.current) {
           const task = await run(() => api.dispatchAgent({
             dir,
             action: 'resolve-conflict',
             agentId: choice.agentId || undefined,
             files,
             conflictKind: conflictFound?.kind || 'merge'
-          }), { label: '正在自动派发 Agent 智能解冲突…', expectedStatus: latest.data })
+          }), { label: '正在自动派发 Agent 智能解冲突…', expectedStatus: latest })
           if (task) { ui.toast.success(`已自动派发解冲突任务：${task.title}`); onOpenTask(task.taskId) }
         }
       }
@@ -925,19 +944,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     return 'failed'
   }
 
-  async function readPushTarget() {
-    const fresh = await api.status(dir).catch(() => null)
-    if (!fresh?.ok || !mounted.current) return
-    const next = fresh.data
+  function readPushTarget() {
+    const next = latestStatus.current
+    if (!next || !mounted.current) return
     if (!status || next.branch !== status.branch || next.detached || next.unborn || next.conflictKind ||
       next.ownership !== 'writable-main' || next.upstream !== status.upstream || next.remoteOrigin !== status.remoteOrigin ||
       sharedPathKey(next.repoDir) !== sharedPathKey(status.repoDir)) {
       ui.toast.error('拉取后分支、远端或工作区状态已变化，已停止自动推送。请刷新后核对。')
-      void refresh()
       return
     }
-    latestStatus.current = next
-    setStatus(next)
     return next
   }
 
@@ -1011,7 +1026,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     const opLabel = op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
     let pushRejectedBehind = false
     const result = await run(() => api.sync(input), {
-      readOnly: op === 'fetch',
+      readOnly: op === 'fetch', refreshScope: 'full',
       label: opLabel,
       opId,
       expectedStatus: options?.expectedStatus,
@@ -1030,7 +1045,6 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         }
       }
     })
-    if (op === 'fetch' && mounted.current) void refresh()
     if (result) {
       notifySyncSuccess('同步完成', result)
       return
@@ -1325,7 +1339,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
           <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => setVaultOpen(true)}><KeyRound size={14} />凭据</button>
         </GitTooltip>
         <GitTooltip title="刷新仓库状态" desc="重新扫描工作区文件变更、分支列表与提交历史">
-          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}><RefreshCw size={14} />刷新</button>
+          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => { void refresh('full', dismiss); refreshRepos() }}><RefreshCw size={14} />刷新</button>
         </GitTooltip>
         <GitTooltip title="命令日志 (Output)" desc="查看提交、拉取、推送等显式 Git 命令执行记录与输出（后台状态刷新默认静默）">
           <button className="gw-btn gw-btn-ghost" aria-expanded={output} onClick={toggle}>
@@ -1341,10 +1355,10 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       canClear={status.ownership === 'writable-main' && typeof api.clearStaleLock === 'function'}
       busy={busy}
       onClear={() => void handleClearStaleLock()}
-      onRefresh={() => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}
+      onRefresh={() => { void refresh('full', dismiss); refreshRepos() }}
     />}
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} onOutput={() => setOutput(true)}
-      onRefresh={busy ? undefined : () => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}
+      onRefresh={busy ? undefined : () => { void refresh('full', dismiss); refreshRepos() }}
       onStashUntracked={disabled || !status || !!status.conflictKind ? undefined : () => commands.open('stash', undefined, { includeUntracked: true })}
       onAuthLogin={busy || !status || !(failure.authHost || status.remoteOrigin) || (failure.sync?.op !== 'fetch' && disabled) ? undefined : input => {
         setAuthPrompt({

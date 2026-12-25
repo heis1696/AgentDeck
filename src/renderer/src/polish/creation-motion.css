@@ -1,0 +1,260 @@
+/* ============================================================================
+   AgentDeck · creation-motion — 快捷新建（Ctrl+N 弹窗）与首页创建区动效
+   范围纪律：
+   · 只作用 .qc-*（快捷新建弹窗）、.issue-home .workspace*（首页创建区）与
+     创建链路内的 .mc（会议表单）；其余界面一律不碰。
+   · 120–240ms、单次入场：无循环装饰、无 filter、无布局属性动画；动画只挂在
+     挂载 / 状态切换类上，不随输入或值变化触发。
+   · 模态内含 position:fixed 视口锚定下拉（AgentPicker / WorkspaceSwitcher /
+     WorkspaceFileMenu）：.qc-dialog、.qc-body、.qc-composer 等祖先只淡入、
+     不动 transform；其余层级入场统一 fill-mode:backwards（动画结束即卸除
+     transform，绝不留 forwards 的 matrix 残留去劫持 fixed 包含块）。
+   · prefers-reduced-motion：本区动画/过渡/transform 全部关闭（tokens.css 已把
+     --duration-* 压到 0.01s，这里再做硬兜底）。
+   ============================================================================ */
+
+/* ---- 入场关键帧：只声明 from，隐式 to = 自然态；backwards 填充延迟段 ---- */
+@keyframes qcm-fade {
+  from { opacity: 0; }
+}
+
+@keyframes qcm-rise {
+  from { opacity: 0; transform: translateY(7px); }
+}
+
+@keyframes qcm-rise-sm {
+  from { opacity: 0; transform: translateY(4px); }
+}
+
+@keyframes qcm-tab-settle {
+  from { transform: scale(0.94); }
+}
+
+@keyframes qcm-chevron {
+  from { transform: rotate(-90deg); }
+}
+
+/* ---- 1. 弹窗：柔和遮罩 + 对话框淡入 + 分层级入场 ---- */
+.qc-overlay {
+  animation: qcm-fade var(--duration-base) var(--ease-out) backwards;
+}
+
+/* 对话框只淡入：内有 fixed 锚定下拉，任何 transform（含残留下）都会劫持包含块 */
+.qc-dialog {
+  animation: qcm-fade var(--duration-slow) var(--ease-out) backwards;
+}
+
+/* 层级入场：头 → 输入区 → 配置区 → 上下文 → 底部操作，各 180ms、步进 25–40ms */
+.qc-modal-form .qc-head {
+  animation: qcm-rise var(--duration-base) var(--ease-out) backwards;
+}
+
+/* 输入区只动子件（textarea/建议条），不动 .qc-composer 包装（file-menu 的
+   fixed 祖先），文字输入本身无任何动画；@ 文件菜单与空态提示不参与入场，
+   避免随输入挂载重放 */
+.qc-composer .workspace-prompt,
+.qc-composer .qc-suggest-row {
+  animation: qcm-rise var(--duration-base) var(--ease-out) 25ms backwards;
+}
+
+.qc-body > .qc-config-grid {
+  animation: qcm-rise var(--duration-base) var(--ease-out) 40ms backwards;
+}
+
+.qc-body > .qc-mode-panel {
+  animation: qcm-rise var(--duration-base) var(--ease-out) 40ms backwards;
+}
+
+.qc-body > .qc-context-strip {
+  animation: qcm-rise var(--duration-base) var(--ease-out) 80ms backwards;
+}
+
+.qc-body > .qc-trigger-line,
+.qc-body > .hint {
+  animation: qcm-fade var(--duration-base) var(--ease-out) 80ms backwards;
+}
+
+.qc-modal-form .qc-foot {
+  animation: qcm-rise var(--duration-base) var(--ease-out) 120ms backwards;
+}
+
+/* 切到「团队会议」：会议表单整体以内容过渡入场 */
+.qc-body > .mc {
+  animation: qcm-rise var(--duration-base) var(--ease-out) backwards;
+}
+
+/* ---- 2. 首页创建区：卡片入场 + 会议表单切换 ---- */
+.issue-home .workspace-card,
+.issue-home .workspace.is-meeting {
+  animation: qcm-rise var(--duration-slow) var(--ease-out) backwards;
+}
+
+/* ---- 3. 模式切换：选中轻弹 + 内容过渡 ---- */
+.issue-home .workspace-types button.active,
+.qc-head .workspace-types button.active {
+  animation: qcm-tab-settle var(--duration-quick) var(--ease-out);
+}
+
+.issue-home .workspace-types button,
+.qc-head .workspace-types button {
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.issue-home .workspace-types button:active,
+.qc-head .workspace-types button:active {
+  transform: scale(0.96);
+}
+
+/* 目标模式条件面板：随切换挂载入场（页面版） */
+.issue-home .workspace-card > .workspace-mode-fields {
+  animation: qcm-rise-sm var(--duration-base) var(--ease-out) backwards;
+}
+
+/* ---- 4. 输入聚焦：边框 + 光晕 + 面提亮，只动颜色 ---- */
+.qc-composer .workspace-prompt {
+  transition:
+    border-color var(--duration-base) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-in-out),
+    background-color var(--duration-base) var(--ease-in-out);
+}
+
+.qc-composer .workspace-prompt:focus {
+  background: var(--bg-raised);
+}
+
+.issue-home .workspace-prompt {
+  transition:
+    border-color var(--duration-base) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-in-out),
+    background-color var(--duration-base) var(--ease-in-out);
+}
+
+/* 页面输入框聚焦：保留卡片高度并叠统一光晕（比基础环更高权重） */
+.issue-home .workspace-card .workspace-prompt:focus {
+  border-color: var(--focus-ring-color);
+  box-shadow: var(--card-shadow), var(--focus-halo);
+}
+
+/* ---- 5. Agent 选择与操作按钮：hover 轻抬 / 按下微缩 / 忙碌态 ---- */
+.qc-dialog .agent-picker-trigger,
+.issue-home .workspace-card .agent-picker-trigger {
+  transition:
+    border-color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.qc-dialog .agent-picker-trigger:hover,
+.issue-home .workspace-card .agent-picker-trigger:hover {
+  transform: translateY(-1px);
+}
+
+.qc-dialog .agent-picker-trigger:active,
+.issue-home .workspace-card .agent-picker-trigger:active {
+  transform: scale(0.98);
+}
+
+.qc-actions .btn,
+.issue-home .workspace-actions .btn {
+  transition:
+    background var(--duration-base) var(--ease-in-out),
+    border-color var(--duration-base) var(--ease-in-out),
+    color var(--duration-base) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.qc-actions .btn:hover:not(:disabled),
+.issue-home .workspace-actions .btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.qc-actions .btn:active:not(:disabled),
+.issue-home .workspace-actions .btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* 忙碌态：提交按钮光标表达进度（禁用态不变形不抬起） */
+.qc-actions .qc-submit-btn[aria-busy='true'],
+.issue-home .workspace-actions .btn[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* ---- 6. 建议胶囊 / 上下文胶囊 / 关闭按钮：轻触反馈 ---- */
+.qc-suggest-row .suggest-chip {
+  transition:
+    border-color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out),
+    color var(--duration-base) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.qc-suggest-row .suggest-chip:hover,
+.issue-home .workspace-card .suggest-chip:hover {
+  transform: translateY(-1px);
+}
+
+.qc-suggest-row .suggest-chip:active,
+.issue-home .workspace-card .suggest-chip:active {
+  transform: scale(0.96);
+}
+
+.qc-context-pills .qc-mini-pill {
+  transition:
+    border-color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out),
+    color var(--duration-base) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.qc-context-pills .qc-mini-pill:hover {
+  transform: translateY(-1px);
+}
+
+.qc-context-pills .qc-mini-pill:active {
+  transform: scale(0.96);
+}
+
+.qc-close-btn {
+  transition:
+    color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.qc-close-btn:active {
+  transform: scale(0.94);
+}
+
+/* ---- 7. 展开可选内容：箭头方向入场 + 面板轻入 ---- */
+.qc-context-pills .qc-handoff-pill svg,
+.issue-home .handoff-toggle svg {
+  animation: qcm-chevron var(--duration-quick) var(--ease-out) backwards;
+}
+
+.qc-body > .handoff-input,
+.issue-home .handoff-zone .handoff-input {
+  animation: qcm-rise-sm var(--duration-base) var(--ease-out) backwards;
+}
+
+/* 触发预览行随 Agent 选择浮现 */
+.issue-home .trigger-preview {
+  animation: qcm-rise-sm var(--duration-base) var(--ease-out) backwards;
+}
+
+/* ---- 8. 降低动画：本区全部关闭（transform 一并归零，含 busy 旋转） ---- */
+@media (prefers-reduced-motion: reduce) {
+  .qc-overlay,
+  .qc-overlay *,
+  .issue-home .workspace,
+  .issue-home .workspace * {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}

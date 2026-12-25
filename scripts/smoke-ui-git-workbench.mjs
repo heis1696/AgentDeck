@@ -537,6 +537,12 @@ assert.deepEqual(last('integrations'), { repo: dir, mode: 'summary' })
   api.status = originalStatus
   await act(async () => releaseStatus())
   assert.equal(count('integrations'), integrationsBefore + 2, '收到新变更后补读一次最新状态')
+  await waitFor(() => !!query('.gw-commit-row'), '合并刷新后重新显示提交历史')
+  const logBeforeIndex = count('log')
+  const refsBeforeIndex = count('refs')
+  await act(async () => { emit('changed', { repoDir: dir, reason: 'stage', ts: Date.now() }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  assert.deepEqual([count('log'), count('refs')], [logBeforeIndex, refsBeforeIndex], '索引变更不得重置提交历史或分支列表')
 }
 assert.equal(last('refs'), dir)
 for (const label of [/AgentDeck 联动/, /本地分支/, /远端分支/, /标签/, /贮藏/]) assert.match(host.textContent, label)
@@ -2331,6 +2337,51 @@ assert.deepEqual(added, ['/picked-repo'])
   await render(GitWorkbenchView, { ...props, active: false })
   await render(GitWorkbenchView, { ...props, active: true })
   assert.equal(count('status'), statusReadsCleanReturn, '隐藏期间无变更时切回不得重复加载仓库状态')
+
+  {
+    const original = { status: api.status, integrations: api.integrations, stage: api.stage, diff: api.diff }
+    await open({ dir, mode: 'working-tree' })
+    // 两个文件依次选中，先选中的文件最后返回。
+    let finishDiff
+    api.diff = request => new Promise(resolve => { finishDiff = () => resolve(original.diff(request)) })
+    await click(middleFile())
+    api.diff = original.diff
+    await click(firstFile())
+    await act(async () => finishDiff())
+    assert.equal(query('.gw-changes-diff-file strong').title, 'src/a.txt')
+    const before = ['status', 'refs', 'diff'].map(count)
+    let finishStatus, finishReview
+    api.stage = async request => {
+      const result = await original.stage(request)
+      status = { ...dirty, unstaged: dirty.unstaged.slice(1), staged: [...dirty.staged, { path: 'src/a.txt', staged: 'M' }] }
+      emit('changed', { repoDir: dir, reason: 'stage', ts: Date.now() })
+      return result
+    }
+    api.status = repo => new Promise(resolve => { finishStatus = () => resolve(original.status(repo)) })
+    api.integrations = () => new Promise(resolve => { finishReview = resolve })
+    await click(button(/暂存 src\/a\.txt/, firstFile()))
+    assert.ok(button(/全部暂存/).disabled, '写后新状态返回前不能再次写入')
+    Object.assign(api, original)
+    await act(async () => finishStatus())
+    assert.ok(!button(/全部暂存/).disabled, '慢审查不应阻塞下一次写入')
+    assert.equal(last('diff').scope, 'staged')
+    assert.deepEqual(['status', 'refs', 'diff'].map((name, i) => count(name) - before[i]), [1, 0, 1], '本地写入与自身通知合并，仅重读一次状态与选中差异')
+    status = dirty
+    await click(button(/取消暂存 src\/a\.txt/, firstFile()))
+    assert.equal(last('diff').scope, 'unstaged')
+    await act(async () => finishReview(ok({ items: [], mainDirty: false, summaryOnly: true })))
+    assert.match(tab(/集成分支审查/).textContent, /1/, '写前审查不得覆盖新结果')
+
+    let finishOld
+    api.status = () => new Promise(resolve => { finishOld = resolve })
+    await refresh()
+    api.status = original.status
+    await open({ dir: '/other-slow-repo', mode: 'working-tree' })
+    await act(async () => finishOld(ok({ ...clean, dir, repoDir: dir })))
+    assert.equal(last('diff').dir, '/other-slow-repo')
+    assert.ok(firstFile(), '切仓后不得显示原仓库迟到的干净状态')
+    await open({ dir, mode: 'working-tree' })
+  }
 
   // 4) 排雷回归：被 worktree 占用的分支禁用切换/删除 + 冲突「✓ 标记已解决」 + 仅未跟踪文件保存贮藏默认勾 -u
   refs.localBranches = [

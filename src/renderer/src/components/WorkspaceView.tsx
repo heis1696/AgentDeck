@@ -565,7 +565,7 @@ export function WorkspaceView({
                   )}
                 </button>
               )}
-              <button type="button" className="qc-mini-pill" onClick={() => setHandoffOpen((o) => !o)}>
+              <button type="button" className="qc-mini-pill qc-handoff-pill" aria-expanded={handoffOpen} onClick={() => setHandoffOpen((o) => !o)}>
                 {handoffOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
                 <span>交接备注{handoff.trim() ? ' · 已填' : ''}</span>
               </button>
@@ -613,7 +613,7 @@ export function WorkspaceView({
             >
               <Clock3 size={13} aria-hidden="true" /> 稍后执行
             </button>
-            <button type="button" className="btn primary qc-submit-btn" disabled={!canSubmit} onClick={() => void submit(true)} title="创建并立即开始执行">
+            <button type="button" className="btn primary qc-submit-btn" disabled={!canSubmit} aria-busy={busy || undefined} onClick={() => void submit(true)} title="创建并立即开始执行">
               {busy ? <><LoaderCircle size={13} className="spin" aria-hidden="true" /> 创建中…</> : <><ArrowUpRight size={13} aria-hidden="true" /> 创建并开始执行</>}
             </button>
           </div>
@@ -726,7 +726,7 @@ export function WorkspaceView({
           >
             <Clock3 size={14} aria-hidden="true" /> 创建并稍后执行
           </button>
-          <button className="btn primary" disabled={!canSubmit} onClick={() => void submit(true)} title="创建并立即开始执行">
+          <button className="btn primary" disabled={!canSubmit} aria-busy={busy || undefined} onClick={() => void submit(true)} title="创建并立即开始执行">
             {busy ? <><LoaderCircle size={14} className="spin" aria-hidden="true" /> 创建中…</> : <><ArrowUpRight size={14} aria-hidden="true" /> 创建并开始执行</>}
           </button>
         </div>
@@ -741,7 +741,7 @@ export function WorkspaceView({
           </p>
         )}
         <div className="handoff-zone">
-          <button className="link handoff-toggle" onClick={() => setHandoffOpen((o) => !o)}>
+          <button className="link handoff-toggle" aria-expanded={handoffOpen} onClick={() => setHandoffOpen((o) => !o)}>
             {handoffOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />} 交接备注{handoff.trim() ? '（已填写）' : '（可选）'}
           </button>
           {handoffOpen && (

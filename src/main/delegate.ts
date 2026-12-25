@@ -527,6 +527,7 @@ export function parseDelegatesMerged(...texts: string[]): DelegateCall[] {
 }
 
 export interface AgentLike {
+  maxConcurrentTasks?: number
   id: string
   name: string
   backend: string
@@ -681,7 +682,7 @@ export interface DelegationContext {
   /** 领队等待委派子单终态开始/刷新：让出调度槽并同步 Task.suspended（纯状态字段，不发时间线事件） */
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
-  onWaitEnd?: () => void
+  onWaitEnd?: () => void | Promise<void>
   /** 宿主统一监测器（M2/M7：委派子单等待与集成工作树构建交权，enforce 模式） */
   monitorManager?: MonitorManager
   /** 独立宿主监测事件写入口（I05：严禁经 onEvent，不续命看门狗、不触委派嗅探） */

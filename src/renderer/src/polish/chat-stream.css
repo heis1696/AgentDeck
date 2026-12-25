@@ -36,7 +36,7 @@
   background: var(--accent);
   color: var(--bg-raised);
 }
-.chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold) {
+.chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold, .turn-process-round) {
   width: calc(100% - 34px);
   max-width: calc(100% - 34px);
   margin-left: 34px;
@@ -46,6 +46,21 @@
   margin-top: 0;
   padding-top: 0;
   border-top: 0;
+}
+/* Issue 主对话。保留紧凑侧栏和操作控件的字号。 */
+.wb-stage-body > .chat-stream .log.chat :is(.bubble.user > pre, .bubble.agent > .md, .bubble.agent > .streaming) {
+  font-size: calc(var(--text-body) * 1.1);
+  line-height: var(--leading-relaxed);
+  overflow-wrap: anywhere;
+}
+.wb-stage-body > .chat-stream .log.chat .turn > :is(.worklog, .turn-process-fold, .turn-process-round) {
+  margin-block: 8px 10px;
+}
+.wb-stage-body > .chat-stream .log.chat .turn > :is(.worklog, .turn-process-fold) + :is(.worklog, .turn-process-fold) {
+  margin-top: 0;
+}
+.wb-stage-body > .chat-stream .log.chat :is(.turn-process-fold-body, .turn-process-round) {
+  gap: 14px;
 }
 .chat-stream .log.chat .worklog {
   padding-left: 12px;
@@ -111,6 +126,6 @@
   .chat-stream .log.chat .turn-head { gap: 5px; flex-wrap: wrap; }
   .chat-stream .log.chat { padding: 14px 14px 32px 26px; }
   .chat-stream .log.chat .bubble.user { max-width: 90%; }
-  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold) { width: 100%; max-width: 100%; margin-left: 0; }
+  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold, .turn-process-round) { width: 100%; max-width: 100%; margin-left: 0; }
   .chat-stream .chat-search-bar input { width: 110px; }
 }

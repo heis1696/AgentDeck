@@ -566,7 +566,7 @@ export function parseAgents(value: unknown): Agent[] {
   const ids = new Set<string>()
   return value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
-    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes', 'attachedMcpServers', 'groupId'], `agent[${index}]`)
+    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'maxConcurrentTasks', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes', 'attachedMcpServers', 'groupId'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
     const backend = stringValue(input.backend, `agent[${index}].backend`)!
     if (ids.has(id)) throw new Error(`agent id 重复: ${id}`)
@@ -577,6 +577,7 @@ export function parseAgents(value: unknown): Agent[] {
     const workspaceKeys = input.workspaceKeys === undefined ? undefined : stringArrayValue(input.workspaceKeys, `agent[${index}].workspaceKeys`)
     const mutedPrototypes = input.mutedPrototypes === undefined ? undefined : stringArrayValue(input.mutedPrototypes, `agent[${index}].mutedPrototypes`)
     const attachedMcpServers = input.attachedMcpServers === undefined ? undefined : stringArrayValue(input.attachedMcpServers, `agent[${index}].attachedMcpServers`)
+    if (input.maxConcurrentTasks !== undefined && (typeof input.maxConcurrentTasks !== 'number' || !Number.isInteger(input.maxConcurrentTasks) || input.maxConcurrentTasks < 1 || input.maxConcurrentTasks > CONCURRENCY_MAX)) throw new Error(`agent[${index}].maxConcurrentTasks must be an integer from 1 to ${CONCURRENCY_MAX}`)
     if (input.locked !== undefined && typeof input.locked !== 'boolean') throw new Error(`agent[${index}].locked 必须是布尔值`)
     if (input.sharedWorkspace !== undefined && typeof input.sharedWorkspace !== 'boolean') throw new Error(`agent[${index}].sharedWorkspace 必须是布尔值`)
     // groupId：可选字符串，trim 后 ≤64 字符；非空透传（指向已删分组的清理归 agents:save / groups-save 级联）
@@ -599,6 +600,7 @@ export function parseAgents(value: unknown): Agent[] {
       ...(optionalAgentThinking(input.thinking, `agent[${index}].thinking`) ? { thinking: optionalAgentThinking(input.thinking, `agent[${index}].thinking`) } : {}),
       ...(thinkingProtocol ? { thinkingProtocol } : {}),
       ...(input.sharedWorkspace === true ? { sharedWorkspace: true } : {}),
+      ...(input.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: input.maxConcurrentTasks as number } : {}),
       ...(optionalString(input.note, `agent[${index}].note`) ? { note: optionalString(input.note, `agent[${index}].note`) } : {}),
       ...(derivedFrom ? { derivedFrom } : {}),
       ...(ownerLeaderId ? { ownerLeaderId } : {}),

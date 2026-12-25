@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   History,
+  ListChecks,
   Lock,
   Maximize2,
   Minimize2,
@@ -22,7 +23,7 @@ import type {
   ApiPresetInfo,
   WorkerReviewSummary
 } from '../../api'
-import { BACKEND_IDS } from '../../../../shared/types'
+import { BACKEND_IDS, CONCURRENCY_MAX } from '../../../../shared/types'
 import type { McpMeta } from '../../../../shared/extensions'
 import { AGENT_SWATCH_COLORS, isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
@@ -482,6 +483,29 @@ export function AgentStudio({
                     )
                   })}
                 </div>
+              </div>
+
+              <div className="as-toggle-row as-concurrency-row">
+                <div className="as-toggle-copy">
+                  <label className="as-toggle-title" htmlFor="agent-concurrency-limit">
+                    <ListChecks size={16} aria-hidden="true" /> 并发上限
+                  </label>
+                  <div className="as-toggle-desc" id="agent-concurrency-hint">
+                    同一 Agent 同时执行的任务数，超出后排队等待
+                  </div>
+                </div>
+                <select
+                  id="agent-concurrency-limit"
+                  aria-describedby="agent-concurrency-hint"
+                  className="as-select as-concurrency-select"
+                  value={draft.maxConcurrentTasks ?? ''}
+                  onChange={(e) => onChange({ maxConcurrentTasks: e.target.value ? Number(e.target.value) : undefined })}
+                >
+                  <option value="">跟随全局</option>
+                  {Array.from({ length: CONCURRENCY_MAX }, (_, i) => i + 1).map((n) => (
+                    <option key={n} value={n}>{n} 个任务</option>
+                  ))}
+                </select>
               </div>
 
               {/* 显式展示只读共享工作区开关（非系统角色直显，绝不藏进深层折叠） */}

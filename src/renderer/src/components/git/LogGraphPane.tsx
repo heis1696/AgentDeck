@@ -4,7 +4,6 @@ import type {
   CommitLaneEdge, CommitLaneRow, GitBranchSummary, GitCommitDetail, GitCommitRef,
   GitLogCommit, GitUiDiffRequest, GitWorkbenchStatus
 } from '../../../../shared/git-ui'
-import { sharedPathKey } from '../../../../shared/path-key'
 import { ui } from '../../ui/interaction-center'
 import { expectedRevision, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
@@ -95,7 +94,7 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
 }
 
 export function LogGraphPane({
-  active = true, status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
+  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
 }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
@@ -247,32 +246,6 @@ export function LogGraphPane({
     window.addEventListener('resize', measure)
     return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
   }, [])
-
-  const activeRef = useRef(active)
-  activeRef.current = active
-  const staleWhileHidden = useRef(false)
-
-  useEffect(() => {
-    if (active && staleWhileHidden.current) {
-      staleWhileHidden.current = false
-      logSequence.current++
-      loadingRef.current = true
-      setRevision(value => value + 1)
-    }
-  }, [active])
-
-  useEffect(() => {
-    if (typeof api.onChanged !== 'function') return
-    const unsubscribe = api.onChanged(event => {
-      if (sharedPathKey(event.repoDir) === sharedPathKey(status.repoDir)) {
-        if (!activeRef.current) { staleWhileHidden.current = true; return }
-        logSequence.current++
-        loadingRef.current = true
-        setRevision(value => value + 1)
-      }
-    })
-    return () => { if (typeof unsubscribe === 'function') unsubscribe() }
-  }, [api, status.repoDir])
 
   useEffect(() => {
     if (scope.startsWith('refs/heads/') && !branches.some(branch => `refs/heads/${branch.name}` === scope)) {

@@ -112,17 +112,11 @@ async function checkIndexPath(ctx: ReadContext, root: string, file: string, lite
   return null
 }
 
-async function checkTreePath(ctx: ReadContext, root: string, file: string, refs: string[]): Promise<Failure | null> {
-  for (const ref of refs) {
-    const result = await ctx.git(['-C', root, 'cat-file', '-t', `${ref}:${file}`], { maxBytes: 4096 })
-    if (result.truncated) return failure('git-failed', '无法读取 Git 对象类型')
-    if (!result.ok) {
-      if (result.code === 128) continue
-      return gitFailure(result)
-    }
-    if (result.stdout.trim() !== 'blob') return failure('bad-request', '路径不是单个普通文件')
-  }
-  return null
+async function checkTreePath(ctx: ReadContext, root: string, file: string, ref: string): Promise<Failure | null> {
+  const result = await ctx.git(['-C', root, 'cat-file', '-t', `${ref}:${file}`], { maxBytes: 4096 })
+  if (result.truncated) return failure('git-failed', '无法读取 Git 对象类型')
+  if (!result.ok) return result.code === 128 ? null : gitFailure(result)
+  return result.stdout.trim() === 'blob' ? null : failure('bad-request', '路径不是单个普通文件')
 }
 
 interface Numstat {
@@ -347,12 +341,12 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     } else if (input.scope === 'staged') {
       trees.push('HEAD')
     }
-    if (input.scope === 'staged' || input.scope === 'unstaged') {
-      const indexError = await checkIndexPath(ctx, root, file, literal)
-      if (indexError) return indexError
-    }
-    const treeError = await checkTreePath(ctx, root, file, trees)
-    if (treeError) return treeError
+    const actionable = input.scope === 'staged' || input.scope === 'unstaged'
+    const errors = await Promise.all([
+      actionable ? checkIndexPath(ctx, root, file, literal) : null,
+      ...trees.map(ref => checkTreePath(ctx, root, file, ref))
+    ])
+    for (const error of errors) if (error) return error
     const noIndex = input.scope === 'untracked'
     if (noIndex) {
       const untracked = await ctx.git(['-C', root, 'ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', literal], { maxBytes: METADATA_MAX_BYTES })
@@ -370,9 +364,28 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     }
     prefix.push(...DIFF_OPTIONS)
     const tail = [...revisions, '--', literal]
-    const stats = await ctx.git([...prefix, '--numstat', '-z', ...tail], { maxBytes: METADATA_MAX_BYTES })
-    if (stats.truncated || !stats.ok) return gitFailure(stats)
-    const counts = parseNumstat(stats.stdout, file, false)
+    // 工作区单文件只遍历一次。-z --patch 用双 NUL 分隔统计和原始补丁，
+    // 字节切分可保留非 UTF-8 行的 hunk 校验值。冲突合并输出等特殊格式走原路径。
+    let statsText: string | undefined
+    let combined: GitReadResult | undefined
+    if (actionable) {
+      const both = await ctx.git([...prefix, '--numstat', '-z', '--patch', ...HUNK_DIFF_OPTIONS, ...tail],
+        { maxBytes: METADATA_MAX_BYTES + DIFF_MAX_BYTES, captureBuffer: true })
+      if (!both.ok && !both.truncated) return gitFailure(both)
+      const bytes = both.stdoutBuffer
+      const end = bytes?.indexOf('\0\0') ?? -1
+      if (bytes && end >= 0 && end < METADATA_MAX_BYTES) {
+        statsText = bytes.toString('utf8', 0, end)
+        const patch = bytes.subarray(end + 2)
+        combined = { ...both, stdout: patch.toString('utf8'), stdoutBuffer: patch, truncated: both.truncated || patch.length > DIFF_MAX_BYTES }
+      } else if (!both.truncated && !both.stdout) statsText = ''
+    }
+    if (statsText === undefined) {
+      const stats = await ctx.git([...prefix, '--numstat', '-z', ...tail], { maxBytes: METADATA_MAX_BYTES })
+      if (stats.truncated || !stats.ok) return gitFailure(stats)
+      statsText = stats.stdout
+    }
+    const counts = parseNumstat(statsText, file, false)
     if (!counts.ok) return counts
     const checked = await inspectFile(root, file)
     if (!checked.ok) return checked
@@ -393,9 +406,8 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         }
       }
     }
-    const actionable = input.scope === 'staged' || input.scope === 'unstaged'
     const options = { maxBytes: DIFF_MAX_BYTES, captureBuffer: actionable }
-    const patch: GitReadResult & { stdoutBuffer?: Buffer } = await ctx.git([
+    const patch = combined ?? await ctx.git([
       ...prefix, '--patch', ...(actionable ? HUNK_DIFF_OPTIONS : []), ...tail
     ], options)
     if (!patch.ok && !patch.truncated) return gitFailure(patch)

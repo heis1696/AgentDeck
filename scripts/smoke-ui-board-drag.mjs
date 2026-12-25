@@ -4,9 +4,11 @@ import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
 
-// 看板四项反馈冒烟：拖拽期间空旁路列不强制展开（药丸可接收 drop、非法落点 toast）、
-// 母单卡子单快捷跳转折叠项、卡片/列的 Issue 状态标记，以及重构后的工具栏两行簇结构
-// （唯一时间范围分段器 + 纯单日日期导航 + 上下文空态引导横幅）。
+// 看板六项反馈冒烟：拖拽期间空旁路列不强制展开（药丸可接收 drop、非法落点 toast）、
+// 母单卡子单快捷跳转折叠项、卡片/列的 Issue 状态标记，重构后的工具栏两行簇结构
+// （唯一时间范围分段器 + 纯单日日期导航 + 上下文空态引导横幅），
+// 以及多维组合筛选（优先级/队员/后端/工作区/标签/仅置顶：置顶条、列计数、母单子单列表同一口径）、
+// 卡片配色三模式循环（类型/优先级/素色）与长期偏好持久化。
 const root = path.resolve(import.meta.dirname, '..')
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
 const { window } = dom
@@ -27,17 +29,17 @@ const now = Date.now()
 const DAY = 86_400_000
 const todayFloor = new Date(now).setHours(0, 0, 0, 0)
 const issuesState = [
-  { id: 'iss_a', identifier: 'BRD-1', title: '待办母单A', description: '', status: 'todo', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-a' },
-  { id: 'iss_b', identifier: 'BRD-2', title: '已完成单B', description: '', status: 'done', priority: 'none', labels: [], position: 2, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-b' },
-  { id: 'iss_c', identifier: 'BRD-3', title: '母单C', description: '', status: 'in_progress', priority: 'none', labels: [], position: 3, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-c' },
-  { id: 'iss_c1', identifier: 'BRD-4', title: '子单C1', description: '', status: 'todo', priority: 'none', labels: ['委派'], position: 4, createdBy: 'agent', createdAt: now, updatedAt: now, taskId: 'task-c1', parentIssueId: 'iss_c' },
-  { id: 'iss_c2', identifier: 'BRD-5', title: '孙单C2', description: '', status: 'done', priority: 'none', labels: ['委派'], position: 5, createdBy: 'agent', createdAt: now, updatedAt: now, taskId: 'task-c2', parentIssueId: 'iss_c1' }
+  { id: 'iss_a', identifier: 'BRD-1', title: '待办母单A', description: '', status: 'todo', priority: 'high', labels: ['前端'], position: 1, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-a' },
+  { id: 'iss_b', identifier: 'BRD-2', title: '已完成单B', description: '', status: 'done', priority: 'urgent', labels: ['导出'], position: 2, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-b', pinned: true, pinNote: '等验收' },
+  { id: 'iss_c', identifier: 'BRD-3', title: '母单C', description: '', status: 'in_progress', priority: 'medium', labels: [], position: 3, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-c' },
+  { id: 'iss_c1', identifier: 'BRD-4', title: '子单C1', description: '', status: 'todo', priority: 'low', labels: ['委派'], position: 4, createdBy: 'agent', createdAt: now, updatedAt: now, taskId: 'task-c1', parentIssueId: 'iss_c' },
+  { id: 'iss_c2', identifier: 'BRD-5', title: '孙单C2', description: '', status: 'done', priority: 'none', labels: ['委派', '历史'], position: 5, createdBy: 'agent', createdAt: now, updatedAt: now, taskId: 'task-c2', parentIssueId: 'iss_c1' }
 ]
 const tasksState = [
-  { id: 'task-a', issueId: 'iss_a', title: '待办母单A', prompt: 'a', workdir: 'D:/repo', backend: 'zcode', status: 'queued', createdAt: now, eventCount: 0 },
-  { id: 'task-b', issueId: 'iss_b', title: '已完成单B', prompt: 'b', workdir: 'D:/repo', backend: 'codex', status: 'done', createdAt: now, endedAt: now, eventCount: 0 },
-  { id: 'task-c', issueId: 'iss_c', title: '母单C', prompt: 'c', workdir: 'D:/repo', backend: 'zcode', status: 'running', createdAt: now, eventCount: 0 },
-  { id: 'task-c1', issueId: 'iss_c1', parentTaskId: 'task-c', title: '子单C1', prompt: 'c1', workdir: 'D:/repo', backend: 'codex', status: 'queued', createdAt: now, eventCount: 0 },
+  { id: 'task-a', issueId: 'iss_a', title: '待办母单A', prompt: 'a', workdir: 'D:/repo', backend: 'zcode', agentId: 'ag1', status: 'queued', createdAt: now, eventCount: 0 },
+  { id: 'task-b', issueId: 'iss_b', title: '已完成单B', prompt: 'b', workdir: 'D:/other', backend: 'codex', status: 'done', createdAt: now, endedAt: now, eventCount: 0 },
+  { id: 'task-c', issueId: 'iss_c', title: '母单C', prompt: 'c', workdir: 'D:/repo', backend: 'zcode', agentId: 'ag1', status: 'running', createdAt: now, eventCount: 0 },
+  { id: 'task-c1', issueId: 'iss_c1', parentTaskId: 'task-c', title: '子单C1', prompt: 'c1', workdir: 'D:/other', backend: 'codex', agentId: 'ag2', status: 'queued', createdAt: now, eventCount: 0 },
   { id: 'task-c2', issueId: 'iss_c2', parentTaskId: 'task-c1', title: '孙单C2', prompt: 'c2', workdir: 'D:/repo', backend: 'agy', status: 'done', createdAt: now, endedAt: now, eventCount: 0 }
 ]
 let updateCalls = []
@@ -46,7 +48,7 @@ let openCalls = []
 window.agentdeck = {
   platform: 'win32',
   sidecar: { status: async () => ({ status: 'ready' }), onStatus: noopOff },
-  agents: { list: async () => [{ id: 'ag1', name: '队长', backend: 'zcode', role: '领队', color: '#3b82f6' }] },
+  agents: { list: async () => [{ id: 'ag1', name: '队长', backend: 'zcode', role: '领队', color: '#3b82f6' }, { id: 'ag2', name: '星禾', backend: 'codex', role: '队员', color: '#5dd8b4' }], onUpdated: noopOff },
   skills: { list: async () => ({ skills: [] }) },
   goals: { list: async () => [], onUpdated: noopOff, onDeleted: noopOff },
   meetings: { list: async () => [], onUpdated: noopOff, onDeleted: noopOff },
@@ -333,7 +335,160 @@ assert.equal(query('.issues-status-select'), null, 'the redundant status/source 
 assert.ok(query('[data-filter-root-only]')?.classList.contains('board-toggle-chip'), 'root-only is a toggle chip')
 assert.ok(query('.board-related-toggle')?.classList.contains('board-toggle-chip'), 'related highlight shares the same toggle-chip language')
 
+// (5) 多维组合筛选：优先级/队员/后端/工作区/标签/仅置顶 AND 组合；置顶条、列计数、母单子单列表同一口径
+const advRow = () => query('[data-adv-filters]')
+const advSelect = (dim) => advRow()?.querySelector(`select[data-filter-dim="${dim}"]`)
+const setSelect = async (dim, value) => {
+  const select = advSelect(dim)
+  assert.ok(select, `dimension select ${dim} exists`)
+  select.value = value
+  await act(async () => { select.dispatchEvent(new window.Event('change', { bubbles: true })); await sleep(15) })
+}
+const cardIds = () => all('.board-card').map((card) => card.dataset.taskId)
+
+assert.ok(advRow(), 'advanced filter row renders by default (not collapsed)')
+assert.ok(advSelect('priority'), 'priority dimension select exists')
+assert.ok(advSelect('agentId'), 'agent dimension select exists (fixture has registered agents)')
+assert.ok(advSelect('backend'), 'backend dimension select exists (3 distinct backends)')
+assert.ok(advSelect('workdir'), 'workspace dimension select exists (2 distinct workdirs)')
+assert.ok(advSelect('label'), 'label dimension select exists (fixture carries labels)')
+assert.ok(query('[data-filter-pinned-only]'), 'pinned-only chip exists')
+assert.equal(query('[data-filter-clear]'), null, 'row clear button hidden while no adv filter is active')
+assert.ok([...advSelect('agentId').options].some((option) => option.textContent === '队长'), 'agent options resolve registered names')
+assert.ok([...advSelect('agentId').options].some((option) => option.value === ''), 'unassigned-agent option exists')
+
+// (5a) 优先级=高：只剩主单A；置顶条同一口径 → 紧急置顶卡被筛出置顶条；列计数跟随
+await setSelect('priority', 'high')
+assert.deepEqual(cardIds(), ['task-a'], 'priority=high leaves only the high card')
+assert.equal(query('.board-toolbar-count span').textContent, '1 / 5 卡片', 'count capsule shows filtered / total')
+assert.equal(all('.board-pin-item').length, 0, 'pinned urgent card is filtered out of the pinned strip (same predicate)')
+assert.equal(query('.board-col[data-col-status="todo"] .board-col-count').textContent, '1', 'column count follows the filter')
+assert.ok(advSelect('priority').className.includes('is-set'), 'active dimension select lights up')
+assert.ok(query('[data-filter-clear]'), 'row clear button appears once a dimension is active')
+
+// (5b) 与工作区 AND 组合 → 0 卡 → 空态横幅给出「清除筛选」一键重置
+await setSelect('workdir', 'D:/other')
+assert.equal(cardIds().length, 0, 'priority=high AND workdir=D:/other matches nothing')
+const noMatchBanner = query('.board-empty-banner')
+assert.ok(noMatchBanner, 'no-match state renders the banner')
+assert.match(noMatchBanner.textContent, /没有匹配的卡片/, 'banner names the no-match cause')
+await act(async () => {
+  [...noMatchBanner.querySelectorAll('.board-empty-action')].find((button) => button.textContent.includes('清除筛选')).click()
+  await sleep(15)
+})
+assert.equal(cardIds().length, 5, 'banner clear-filter resets the card filters')
+assert.equal(advSelect('priority').value, 'all', 'priority select back to 全部 after banner reset')
+assert.equal(advSelect('workdir').value, 'all', 'workdir select back to 全部 after banner reset')
+assert.equal(all('.board-pin-item').length, 1, 'pinned strip restored after reset')
+
+// (5c) 工作区=D:/repo：母单C仍可见，但其子单列表同口径收窄（另一工作区的子单不再泄露）
+await setSelect('workdir', 'D:/repo')
+assert.deepEqual(cardIds().sort(), ['task-a', 'task-c', 'task-c2'], 'workdir=D:/repo keeps repo-side cards')
+assert.equal(all('.board-pin-item').length, 0, 'pinned card on the other workspace is filtered out of the strip')
+const parentWorkers = query('article[data-task-id="task-c"] .board-workers')
+assert.ok(parentWorkers, 'parent C still renders its collapsible')
+assert.match(parentWorkers.querySelector('.board-workers-toggle').textContent, /子单 1 \/ 2/, 'toggle shows visible/total children under filter')
+// 上一段测试已把 task-c 的子单列表展开：这里直接断言收窄后的行（再点击会把它收起）
+const filteredRows = query('article[data-task-id="task-c"]').querySelectorAll('.board-child-row')
+assert.equal(filteredRows.length, 1, 'child list hides the filtered-out child (no leak)')
+assert.equal(filteredRows[0].dataset.childTaskId, 'task-c2', 'remaining row is the matching child')
+await act(async () => { query('[data-filter-clear]').click(); await sleep(15) })
+
+// (5d) 队员=星禾(ag2) → 只剩委派子单C1（队员按稳定 agentId 匹配）
+await setSelect('agentId', 'ag2')
+assert.deepEqual(cardIds(), ['task-c1'], 'agent=ag2 keeps only the delegated child')
+await act(async () => { query('[data-filter-clear]').click(); await sleep(15) })
+
+// (5e) 标签 × 仅置顶：交集为真则保留，交集为空则给空态
+await setSelect('label', '导出')
+assert.deepEqual(cardIds(), ['task-b'], 'label=导出 keeps only card B')
+const pinnedChip = query('[data-filter-pinned-only]')
+await act(async () => { pinnedChip.click(); await sleep(15) })
+assert.ok(pinnedChip.className.includes('is-on'), 'pinned-only chip lights up')
+assert.deepEqual(cardIds(), ['task-b'], 'label ∩ pinned still keeps card B (it is pinned)')
+await setSelect('label', '前端')
+assert.equal(cardIds().length, 0, 'label=前端 ∩ pinned matches nothing (B is not so labeled)')
+await act(async () => { pinnedChip.click(); await sleep(15) })
+await act(async () => { query('[data-filter-clear]').click(); await sleep(15) })
+assert.equal(cardIds().length, 5, 'row clear restores the full board')
+
+// (5f) 筛选区收起：行消失、按钮徽标计数生效条件、title 摘要条件；再展开条件保留
+await setSelect('workdir', 'D:/other')
+const advToggle = query('[data-filter-toggle]')
+assert.equal(advToggle.querySelector('.board-filter-count').textContent, '1', 'toggle badge counts active conditions')
+await act(async () => { advToggle.click(); await sleep(15) })
+assert.equal(query('[data-adv-filters]'), null, 'collapse hides the adv row')
+assert.ok(advToggle.querySelector('.board-filter-count'), 'badge survives collapse')
+assert.ok(advToggle.title.includes('工作区'), 'collapsed toggle title summarizes the active condition')
+await act(async () => { advToggle.click(); await sleep(15) })
+assert.ok(advRow(), 're-expand restores the adv row')
+assert.equal(advSelect('workdir').value, 'D:/other', 'selection survives collapse/expand')
+await act(async () => { query('[data-filter-clear]').click(); await sleep(15) })
+assert.equal(advToggle.querySelector('.board-filter-count'), null, 'badge disappears once no condition is active')
+
+// (6) 多色卡：type → priority → plain 循环；data-card-color 营到列容器；卡片恒带 prio-* 类
+const boardEl = () => query('.issue-board')
+assert.equal(boardEl().dataset.cardColor, 'type', 'default color mode is by-type')
+const colorBtn = query('[data-color-cycle]')
+assert.match(colorBtn.textContent, /多色卡 · 按类型/, 'cycle button names the current mode')
+await act(async () => { colorBtn.click(); await sleep(15) })
+assert.equal(boardEl().dataset.cardColor, 'priority', 'first click switches to priority mode')
+assert.match(colorBtn.textContent, /多色卡 · 按优先级/, 'button label follows the mode')
+assert.ok(query('article[data-task-id="task-a"]').className.includes('prio-high'), 'cards carry prio-* class for priority tinting')
+await act(async () => { colorBtn.click(); await sleep(15) })
+assert.equal(boardEl().dataset.cardColor, 'plain', 'second click switches to plain mode')
+assert.match(colorBtn.textContent, /素色卡/, 'plain mode labeled')
+await act(async () => { colorBtn.click(); await sleep(15) })
+assert.equal(boardEl().dataset.cardColor, 'type', 'third click wraps back to type mode')
+await act(async () => { colorBtn.click(); await sleep(15) })
+await act(async () => { colorBtn.click(); await sleep(15) })
+assert.equal(boardEl().dataset.cardColor, 'plain', 'ends on plain for the persistence check')
+
+// (7) 筛选生效时拖动回归：priority=high 只剩主单A，仍可拖入 backlog 药丸并落位
+await setSelect('priority', 'high')
+assert.deepEqual(cardIds(), ['task-a'], 'filtered to the high card before drag')
+const dragFiltered = await makeDrag(query('article[data-task-id="task-a"]'))
+const backlogPill2 = query('.board-side-pill[data-pill-status="backlog"]')
+await dragFiltered.fire(backlogPill2, 'dragenter')
+const filteredOver = await dragFiltered.fire(backlogPill2, 'dragover')
+assert.ok(filteredOver.defaultPrevented, 'drag still works under active filters (legal pill accepts)')
+await dragFiltered.fire(backlogPill2, 'drop')
+assert.deepEqual(updateCalls[updateCalls.length - 1], { id: 'iss_a', patch: { status: 'backlog' } }, 'filtered drop still calls move()')
+await dragFiltered.fire(query('article[data-task-id="task-a"]'), 'dragend')
+assert.deepEqual(cardIds(), ['task-a'], 'card stays visible after move (status move does not change its filter match)')
+
+// 工具栏「重置」：多维条件与时间范围一起归零，按钮随之消失
+const resetBtn2 = query('.board-filter-reset')
+assert.ok(resetBtn2, 'toolbar reset appears while filters are active')
+await act(async () => { resetBtn2.click(); await sleep(15) })
+assert.equal(advSelect('priority').value, 'all', 'toolbar reset also clears adv dims')
+assert.equal(cardIds().length, 5, 'toolbar reset restores the full board')
+assert.equal(query('.board-filter-reset'), null, 'reset hides once everything is back to default')
+
+// (8) 偏好持久化：素色卡 + 筛选区收起态 → 重挂载后依然生效（localStorage 偏好）
+await act(async () => { query('[data-filter-toggle]').click(); await sleep(15) })
+assert.equal(query('[data-adv-filters]'), null, 'adv row collapsed before remount')
 await act(async () => reactRoot.unmount())
+// A stale initial roster must not overwrite an update received while loading.
+let finishRoster, publishRoster
+window.agentdeck.agents.list = () => new Promise(resolve => { finishRoster = resolve })
+window.agentdeck.agents.onUpdated = cb => { publishRoster = cb; return () => { publishRoster = undefined } }
+const reactRoot2 = createRoot(app)
+await act(async () => {
+  reactRoot2.render(h(BoardView, { tasks: tasksState, onOpen: (id) => openCalls.push(id), onCreate: () => {} }))
+  await sleep(80)
+})
+assert.equal(query('.issue-board').dataset.cardColor, 'plain', 'color mode preference survives remount')
+assert.equal(query('[data-adv-filters]'), null, 'collapsed filter area survives remount')
+assert.ok(query('[data-filter-toggle]'), 'filter toggle stays available after remount')
+const agentNames = () => all('.board-agent-name').map(node => node.textContent)
+assert.ok(agentNames().includes('ag1'), 'show stable id while the roster is loading')
+await act(async () => publishRoster([{ id: 'ag1', name: '新版名称' }]))
+await act(async () => finishRoster([{ id: 'ag1', name: '旧版名称' }]))
+assert.ok(agentNames().includes('新版名称'), 'newer agent roster wins over late initial response')
+
+await act(async () => reactRoot2.unmount())
+assert.equal(publishRoster, undefined, 'roster listener disposed on unmount')
 dom.window.close()
 
-console.log('BOARD DRAG/COLLAPSE/STATUS/TOOLBAR SMOKE PASSED')
+console.log('BOARD DRAG/COLLAPSE/STATUS/TOOLBAR/FILTER/COLOR SMOKE PASSED')

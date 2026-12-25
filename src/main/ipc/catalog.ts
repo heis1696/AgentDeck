@@ -132,6 +132,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
     }
     recordUserRevisions(parsed, '用户手动编辑保存')
     ctx.agents = saveAgents(parsed)
+    ctx.runner?.pumpScheduler?.()
     ctx.broadcastAgents?.(ctx.agents)
     return ctx.agents
   })
@@ -335,6 +336,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
       ctx.agentGroups = saveAgentGroups(merged.merge.groups)
       ctx.broadcastAgentGroups?.(ctx.agentGroups)
       ctx.agents = saveAgents(merged.merge.agents)
+      ctx.runner?.pumpScheduler?.()
       ctx.broadcastAgents?.(ctx.agents)
       pendingImport = null
       return { ok: true, preview: { fileName: pending.fileName, ...merged.merge.preview }, backupPath }

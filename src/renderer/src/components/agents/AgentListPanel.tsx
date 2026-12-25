@@ -11,6 +11,7 @@ import {
   type AgentGroupFilterValue,
   type AgentViewMode
 } from './AgentGroupFilterBar'
+import { orderAgents, type AgentPreferences } from './agentPreferences'
 import type { AgentMainTab, AgentRoleFilter, StudioRailTab } from './constants'
 
 export const UNGROUPED_SECTION_KEY = UNGROUPED_DROP_KEY
@@ -25,6 +26,14 @@ export interface AgentListPanelProps {
   agentQuery: string
   onAgentQueryChange: (query: string) => void
   groups: AgentGroup[]
+  preferences: AgentPreferences
+  favoriteOnly: boolean
+  onFavoriteOnlyChange: (value: boolean) => void
+  onToggleFavorite: (id: string) => void
+  onSortChange: (sort: 'manual' | 'name') => void
+  onReorder: (source: string, target: string, after: boolean) => void
+  onDuplicate: (agent: AgentInfo) => void
+  onCreateGroup: () => void
   groupFilter: AgentGroupFilterValue
   onGroupFilterChange: (filter: AgentGroupFilterValue) => void
   viewMode: AgentViewMode
@@ -69,6 +78,7 @@ export function AgentListPanel({
   agentQuery,
   onAgentQueryChange,
   groups,
+  preferences, favoriteOnly, onFavoriteOnlyChange, onToggleFavorite, onSortChange, onReorder, onDuplicate, onCreateGroup,
   groupFilter,
   onGroupFilterChange,
   viewMode,
@@ -155,6 +165,7 @@ export function AgentListPanel({
   }
 
   const baseFilteredExecutionAgents = allExecutionAgents.filter((a) => {
+    if (favoriteOnly && !preferences.favorites.includes(a.id)) return false
     if (roleFilter === 'leader' && !(a.subordinates?.length)) return false
     if (roleFilter === 'consult' && !(a.consultants?.length)) return false
     if (roleFilter === 'readonly' && !a.sharedWorkspace) return false
@@ -168,16 +179,17 @@ export function AgentListPanel({
       ? groupFilter
       : 'all'
 
-  const filteredExecutionAgents = baseFilteredExecutionAgents.filter((a) => {
+  const filteredExecutionAgents = orderAgents(baseFilteredExecutionAgents.filter((a) => {
     if (effectiveGroupFilter === 'all') return true
     const grp = resolveGroup(a)
     if (effectiveGroupFilter === 'ungrouped') return !grp
     return grp?.id === effectiveGroupFilter
-  })
+  }), preferences)
 
-  const hasNonGroupFilters = Boolean(normalizedQuery) || roleFilter !== 'all' || Boolean(backendFilter)
+  const hasNonGroupFilters = favoriteOnly || Boolean(normalizedQuery) || roleFilter !== 'all' || Boolean(backendFilter)
   const hasActiveFilters = hasNonGroupFilters || effectiveGroupFilter !== 'all'
   const resetFilters = () => {
+    onFavoriteOnlyChange(false)
     onAgentQueryChange('')
     onRoleFilterChange('all')
     onBackendFilterChange('')
@@ -267,31 +279,52 @@ export function AgentListPanel({
     }
   }
 
-  const renderExecutionCard = (a: AgentInfo, showGroupBadge: boolean) => (
-    <AgentCard
-      key={a.id}
-      agent={a}
-      allAgents={agents}
-      preset={a.presetId ? presetById.get(a.presetId) : undefined}
-      review={reviewSummaries[a.id]}
-      group={resolveGroup(a)}
-      groups={sortedGroups}
-      showGroupBadge={showGroupBadge}
-      draggableEnabled={sortedGroups.length > 0}
-      isDragging={draggingAgentId === a.id}
-      canWrite={canWriteAgents}
-      deleting={deletingAgentIds.has(a.id)}
-      onOpenStudio={onOpenStudio}
-      onToggleLock={onToggleLock}
-      onRestorePrototype={onRestorePrototype}
-      onExportMd={onExportMd}
-      onDelete={onDeleteAgent}
-      onMoveToGroup={onMoveAgentToGroup}
-      onOpenGroupManager={() => onOpenGroupManager()}
-      onPointerDragStart={onStartPointerDrag}
-      shouldSuppressClick={shouldSuppressCardClick}
-    />
-  )
+  // 相邻位置以当前可见分组为准，首尾按钮与实际可操作范围一致。
+  const neighbors = new Map<string, { before?: string; after?: string }>()
+  const tails = new Map<string, string>()
+  for (const agent of filteredExecutionAgents) {
+    const key = showGroupedSections ? resolveGroup(agent)?.id ?? '' : ''
+    const before = tails.get(key)
+    if (before) neighbors.get(before)!.after = agent.id
+    neighbors.set(agent.id, { before })
+    tails.set(key, agent.id)
+  }
+  const renderExecutionCard = (a: AgentInfo, showGroupBadge: boolean) => {
+    const before = neighbors.get(a.id)?.before
+    const after = neighbors.get(a.id)?.after
+    return (
+      <AgentCard
+        key={a.id}
+        favorite={preferences.favorites.includes(a.id)}
+        onToggleFavorite={() => onToggleFavorite(a.id)}
+        onDuplicate={() => onDuplicate(a)}
+        onMoveUp={before ? () => onReorder(a.id, before, false) : undefined}
+        onMoveDown={after ? () => onReorder(a.id, after, true) : undefined}
+        sortManual={preferences.sort === 'manual'}
+        dropPosition={activeDropGroupId === `__card__before:${encodeURIComponent(a.id)}` ? 'before' : activeDropGroupId === `__card__after:${encodeURIComponent(a.id)}` ? 'after' : undefined}
+        agent={a}
+        allAgents={agents}
+        preset={a.presetId ? presetById.get(a.presetId) : undefined}
+        review={reviewSummaries[a.id]}
+        group={resolveGroup(a)}
+        groups={sortedGroups}
+        showGroupBadge={showGroupBadge}
+        draggableEnabled={true}
+        isDragging={draggingAgentId === a.id}
+        canWrite={canWriteAgents}
+        deleting={deletingAgentIds.has(a.id)}
+        onOpenStudio={onOpenStudio}
+        onToggleLock={onToggleLock}
+        onRestorePrototype={onRestorePrototype}
+        onExportMd={onExportMd}
+        onDelete={onDeleteAgent}
+        onMoveToGroup={onMoveAgentToGroup}
+        onOpenGroupManager={() => onOpenGroupManager()}
+        onPointerDragStart={onStartPointerDrag}
+        shouldSuppressClick={shouldSuppressCardClick}
+      />
+    )
+  }
 
   return (
     <>
@@ -462,24 +495,17 @@ export function AgentListPanel({
                 </button>
               )}
             </label>
-            {sortedGroups.length === 0 && (
-              <button
-                type="button"
-                className="btn sm"
-                disabled={!canManageGroups}
-                onClick={() => onOpenGroupManager()}
-                title="创建与管理 Agent 自定义分组"
-              >
-                <FolderPlus size={13} aria-hidden="true" />
-                自定义分组
-              </button>
-            )}
           </div>
         </div>
 
         {/* 自定义分组快捷栏（创建至少 1 个分组后展开） */}
         <AgentGroupFilterBar
           groups={sortedGroups}
+          favoriteOnly={favoriteOnly}
+          onFavoriteOnlyChange={onFavoriteOnlyChange}
+          sort={preferences.sort}
+          onSortChange={onSortChange}
+          onCreateGroup={onCreateGroup}
           selectedGroup={effectiveGroupFilter}
           onSelectGroup={onGroupFilterChange}
           totalExecutionCount={allExecutionAgents.length}

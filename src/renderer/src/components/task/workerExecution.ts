@@ -1,4 +1,5 @@
 import { isTaskStatus, type TaskEvent, type TaskStatus } from '../../../../shared/types'
+import { isRetryNotice, isRetryProgress } from '../../hooks/retryState'
 
 export interface WorkerExecution {
   runId: string
@@ -70,7 +71,11 @@ export function resolveWorkerExecution(events: TaskEvent[], execution: WorkerExe
   let observedStatus: TaskStatus | undefined
   let latestOutcome: TaskEvent | undefined
   for (const event of ordered) {
-    if (event.kind === 'status' && event.data && typeof event.data === 'object') {
+    if (latestOutcome?.kind === 'error' && isRetryNotice(latestOutcome) && isRetryProgress(event)
+      && execution.status !== 'failed' && execution.status !== 'cancelled') {
+      observedStatus = 'running'
+      latestOutcome = undefined
+    } else if (event.kind === 'status' && event.data && typeof event.data === 'object') {
       const status = (event.data as { status?: unknown }).status
       if (isTaskStatus(status)) {
         observedStatus = status
@@ -90,7 +95,7 @@ export function resolveWorkerExecution(events: TaskEvent[], execution: WorkerExe
   const lastEventAt = timestamps.length ? Math.max(...timestamps) : undefined
   const status = execution.status ?? (execution.turnId ? observedStatus : undefined)
   const endedAt = execution.endedAt ?? (execution.turnId && status && status !== 'running' && status !== 'queued' ? latestOutcome?.ts : undefined)
-  const observedError = execution.turnId && latestOutcome?.kind === 'error' ? latestOutcome.text : undefined
+  const observedError = execution.turnId && status !== 'done' && latestOutcome?.kind === 'error' ? latestOutcome.text : undefined
 
   return {
     locatable: true,
@@ -100,6 +105,6 @@ export function resolveWorkerExecution(events: TaskEvent[], execution: WorkerExe
     startedAt,
     endedAt,
     lastEventAt,
-    error: execution.error || observedError || undefined
+    error: status === 'done' ? undefined : execution.error || observedError || undefined
   }
 }

@@ -222,7 +222,7 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
       const files = operationPaths(selected)
       if (!files.length || selected.some(entry => entry.conflicted) || !writeAllowed()) return
       await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }), {
-        expectedStatus: status, label: index ? `正在取消暂存 ${files.length} 个文件…` : `正在暂存 ${files.length} 个文件…`
+        refreshScope: 'index', expectedStatus: status, label: index ? `正在取消暂存 ${files.length} 个文件…` : `正在暂存 ${files.length} 个文件…`
       })
     }
     function discardSelected(paths: string[]) {

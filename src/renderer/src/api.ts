@@ -26,6 +26,15 @@ export function runtimeSnapshot(options?: { force?: boolean }): Promise<RuntimeS
   const fn = bridge?.runtimes?.snapshot
   return typeof fn === 'function' ? fn(options) : Promise.reject(new Error('当前运行环境不支持运行时检测'))
 }
+export function runtimeCheckUpdates(): Promise<import('../../shared/contracts').RuntimeUpdateInfo[]> {
+  const fn = bridge?.runtimes?.checkUpdates
+  return typeof fn === 'function' ? fn() : Promise.reject(new Error('当前运行环境不支持 CLI 更新检查'))
+}
+export function runtimeUpdate(backend: import('../../shared/types').BackendId): Promise<import('../../shared/contracts').RuntimeUpdateResult> {
+  const fn = bridge?.runtimes?.update
+  return typeof fn === 'function' ? fn(backend) : Promise.reject(new Error('当前运行环境不支持 CLI 更新'))
+}
+
 export function runtimeInstallSpecs(): Promise<import('../../shared/contracts').RuntimeInstallSpecInfo[]> {
   const fn = bridge?.runtimes?.installSpecs
   return typeof fn === 'function' ? fn() : Promise.resolve([])

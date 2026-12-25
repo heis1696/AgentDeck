@@ -10,6 +10,7 @@ import {
   type TaskEvent
 } from '../../../shared/types'
 import { codeRangeAt, collectCodeRanges } from '../utils/markdownCodeRanges'
+import { isRetryNotice, isRetryProgress, sameRetryScope } from './retryState'
 
 export type TurnItem =
   | { type: 'text'; text: string; closed: boolean }
@@ -106,6 +107,8 @@ export interface Turn {
   usage: Record<string, unknown> | null
   done: boolean
   streamed: string
+  /** 仅保存各执行尚未恢复的最后一条提示，完整事件仍在工作记录。 */
+  pendingRetries?: TaskEvent[]
   /** 该回合内的折叠监测记录（仅在存在回合内 monitor 事件时设置） */
   monitors?: MonitorTimelineGroup[]
   /** 所属用户输入跨度 ID（由 user 事件 data.requestSpan 盖戳，后续无 user 事件回合沿用前一回合跨度） */
@@ -124,6 +127,16 @@ const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重�
 const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|已先行回灌领队|原因回灌给领队改派|原因回灌给领队|调查结果已回灌|调查尚未完成|调查未产出结果|咨询回复已回灌|脑内会议纪要已回灌)/
 const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh|pi|workbuddy)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
+
+// final 后这些事件可以单独开轮，但仍可能在收尾上一轮的监测。
+function isCleanupStart(event: TaskEvent): boolean {
+  if (event.kind === 'user') return false
+  if (extractProtocolAction(event)) return true
+  if (event.kind === 'status') {
+    return !isFeedbackBoundaryEvent(event) && !FEEDBACK_TURN_RE.test(event.text ?? '') && CLI_TURN_INIT_RE.test(event.text ?? '')
+  }
+  return event.kind === 'tool' || (event.kind === 'final' && !event.text?.trim())
+}
 
 /** 有限正数才可作为回合起始时间戳（历史/手造事件的 ts 可能缺省或无效） */
 function validTs(ts: unknown): number | undefined {
@@ -295,6 +308,7 @@ function buildTurnsIndexed(
   const detachedByKey = new Map<string, DetachedMonitorGroup>()
   const inTurnGroupsByTurn = new WeakMap<Turn, Map<string, MonitorTimelineGroup>>()
   let current: Turn | null = null
+  let cleanupStart = turnIndexOffset
   const open = (
     userText: string | null,
     firstSeq: number,
@@ -306,6 +320,7 @@ function buildTurnsIndexed(
       ? userStamp?.id
       : (list.length > 0 ? list[list.length - 1].requestSpanId : priorSpanId)
     const leaderCapable = userStamp?.leaderCapable === true
+    if (!isCleanupStart(events[eventIndex])) cleanupStart = turnIndexOffset + list.length
     current = {
       userText,
       firstSeq,
@@ -396,6 +411,17 @@ function buildTurnsIndexed(
       const monitorId = data.monitorId
       const currentTurnIndex = turnIndexOffset + list.length - 1
       const ownerTurnIndex = inTurnOwners.get(monitorId)
+      if (ownerTurnIndex !== undefined && ownerTurnIndex >= cleanupStart && ownerTurnIndex < currentTurnIndex
+        && !data.reconciled && !detachedOwners.has(monitorId)) {
+        const owner = list[ownerTurnIndex - turnIndexOffset]
+        const group = inTurnGroupsByTurn.get(owner)?.get(monitorId)
+        const prior = group?.latest.execution
+        if (group && (!prior || !event.execution || (prior.runId === event.execution.runId
+          && (!prior.turnId || !event.execution.turnId || prior.turnId === event.execution.turnId)))) {
+          appendMonitorEntry(group, entry)
+          continue
+        }
+      }
       const ownedByEarlierTurn =
         priorMonitorIds?.has(monitorId) === true
         || detachedOwners.has(monitorId)
@@ -421,6 +447,7 @@ function buildTurnsIndexed(
           attachMonitorGroup(owner, group)
         }
       } else {
+        cleanupStart = currentTurnIndex + 1
         detachedOwners.add(monitorId)
         const key = `${currentTurnIndex}\0${monitorId}`
         const existing = detachedByKey.get(key)
@@ -462,12 +489,25 @@ function buildTurnsIndexed(
     ) {
       turn = open(null, event.seq, eventIndex, validTs(event.ts))
     }
+    if ((event.kind === 'text' || event.kind === 'final') && event.text?.trim()) {
+      cleanupStart = turnIndexOffset + list.length - 1
+    }
     if (protocolAction) {
       closeText(turn)
       turn.items.push({ type: 'action', action: protocolAction, seq: event.seq, ts: event.ts })
       continue
     }
-    if (event.kind === 'text') {
+    const retryNotice = isRetryNotice(event)
+    if (turn.pendingRetries && (retryNotice || isRetryProgress(event) || event.kind === 'error'
+      || (event.kind === 'status' && event.text?.startsWith('Pi 自动重试失败')))) {
+      turn.pendingRetries = turn.pendingRetries.filter((notice) => !sameRetryScope(notice, event))
+      if (!turn.pendingRetries.length) delete turn.pendingRetries
+    }
+    if (retryNotice) {
+      turn.pendingRetries ??= []
+      turn.pendingRetries.push(event)
+      pushWork(turn, event)
+    } else if (event.kind === 'text') {
       const last = turn.items[turn.items.length - 1]
       turn.streamed += event.text ?? ''
       if (last?.type === 'text' && !last.closed) last.text += event.text ?? ''
@@ -605,7 +645,9 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
             }
           }
           if (!appendedActionFlip) {
-            const prefixEnd = Math.max(0, prev.model.turns.length - 2)
+            let prefixEnd = Math.max(0, prev.model.turns.length - 2)
+            // 收尾轮可能更新原监测组，连同其所属轮重建，不能写入冻结前缀。
+            while (prefixEnd > 0 && isCleanupStart(events[prev.starts[prefixEnd]])) prefixEnd--
             const tailEventStart = prefixEnd > 0 ? (prev.starts[prefixEnd] ?? 0) : 0
             const prefix = prefixEnd > 0 ? prev.model.turns.slice(0, prefixEnd) : []
             const prefixDetached = prefixEnd > 0

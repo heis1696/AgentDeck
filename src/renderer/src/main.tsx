@@ -39,6 +39,9 @@ import './polish/dispatch-fact.css'
 import './polish/git-changes.css'
 import './polish/git-history.css'
 import './polish/git-repositories.css'
+import './polish/settings-refresh.css'
+import './polish/workspace-sections.css'
+import './polish/creation-motion.css'
 
 // 渲染页没有 process：平台语义（sharedPathKey 的 win32 折叠/posix 精确分支）只能
 // 用 preload 白名单注入的字面量，必须在首次渲染前落位

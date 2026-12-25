@@ -239,9 +239,9 @@ async function checkHeadPaths(ctx: WriteContext, files: string[]): Promise<Set<s
 }
 
 export async function inspectSelection(ctx: WriteContext, files: string[]): Promise<{ root: string; entries: Map<string, IndexEntry[]> }> {
-  const root = await repositoryRoot(ctx)
+  const [root, entries] = await Promise.all([repositoryRoot(ctx), indexEntries(ctx, files)])
   for (const file of files) await inspectFilesystem(root, file)
-  return { root, entries: await indexEntries(ctx, files) }
+  return { root, entries }
 }
 
 async function expandUntracked(ctx: WriteContext, requested: string[]): Promise<string[]> {
@@ -293,8 +293,7 @@ async function expandRenames(ctx: WriteContext, files: string[]): Promise<string
 export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Promise<GitUiResult<GitStageData>> {
   try {
     const files = await expandRenames(ctx, validateFiles(input.files))
-    await inspectSelection(ctx, files)
-    const hasHead = await checkHeadPaths(ctx, files)
+    const [, hasHead] = await Promise.all([inspectSelection(ctx, files), checkHeadPaths(ctx, files)])
     const result = await ctx.git(hasHead ? ['restore', '--staged', '--', ...files.map(literalPath)] : ['rm', '--cached', '-f', '--', ...files.map(literalPath)], { readOnly: false })
     requireGit(result, '取消暂存')
     return { ok: true, data: { affected: files.length }, ...(result.outputId ? { outputId: result.outputId } : {}) }
