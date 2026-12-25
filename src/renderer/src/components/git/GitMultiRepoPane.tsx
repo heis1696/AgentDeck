@@ -51,7 +51,7 @@ const CONFLICT_KIND_LABEL: Record<GitConflictKind, string> = {
   revert: '还原冲突'
 }
 
-const PENDING_INTEGRATION_HINT = '任务分支提交历史尚未合入当前分支，代码可能已经另行同步'
+const PENDING_INTEGRATION_HINT = '任务交付中仍有尚未完整合入当前分支的改动'
 
 function clampCount(value: number, fallback = 0): number {
   return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
@@ -541,7 +541,7 @@ export function GitMultiRepoPane({
         <div className="gw-repos-int-hint">
           <Info size={13} aria-hidden="true" />
           <span>
-            「待合入」指{PENDING_INTEGRATION_HINT}；点击对应仓库右侧按钮可直接进入任务审查。
+            「待合入」指{PENDING_INTEGRATION_HINT}；点击对应仓库右侧按钮可直接进入任务交付。
           </span>
         </div>
       )}
@@ -703,9 +703,9 @@ export function GitMultiRepoPane({
                   {(repo.pendingIntegrationCount > 0 || repo.pendingIntegrationUnknown) && (
                     <div className="gw-repo-row-aside" data-repo-action="true">
                       <GitTooltip
-                        title={repo.pendingIntegrationUnknown ? '无法统计待合入分支，点击重新审查' : `${repo.pendingIntegrationCount} 个待合入任务分支`}
+                        title={repo.pendingIntegrationUnknown ? '无法统计待合入交付，点击重新核对' : `${repo.pendingIntegrationCount} 份待合入任务交付`}
                         desc={onReviewRepo
-                          ? `${PENDING_INTEGRATION_HINT}。点击直接进入该仓库的任务审查。`
+                          ? `${PENDING_INTEGRATION_HINT}。点击直接进入该仓库的任务交付。`
                           : `${PENDING_INTEGRATION_HINT}。`}
                       >
                         <button
@@ -713,7 +713,7 @@ export function GitMultiRepoPane({
                           className="gw-repo-review-btn"
                           data-repo-action="true"
                           disabled={busy || !onReviewRepo}
-                          aria-label={repo.pendingIntegrationUnknown ? `进入 ${repo.name} 核对任务分支` : `进入 ${repo.name} 审查 ${repo.pendingIntegrationCount} 个待合入任务分支`}
+                          aria-label={repo.pendingIntegrationUnknown ? `进入 ${repo.name} 核对任务交付` : `进入 ${repo.name} 查看 ${repo.pendingIntegrationCount} 份待合入任务交付`}
                           onClick={event => {
                             event.stopPropagation()
                             if (!busy && onReviewRepo) onReviewRepo(repo.repoDir)

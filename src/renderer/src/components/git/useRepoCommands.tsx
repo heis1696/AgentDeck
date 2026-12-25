@@ -1,7 +1,8 @@
 import { useState, type RefObject } from 'react'
 import type { GitStashOpData, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
-import { expectedRevision, sameRevision, type GitActions } from './controls'
+import { expectedRevision, sameRevision, type GitActions, type GitFailure } from './controls'
+import { formatFileConfirmBody } from './gitFileActions'
 import { GitInputDialog, type GitInputDialogProps, type GitInputValue } from './GitInputDialog'
 
 type Dialog = {
@@ -33,7 +34,11 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     if (!sameRevision(current, dialog.revision)) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
     const { kind, target } = dialog
     if (kind === 'branch') {
-      if (checkout && !await confirm('切换到新分支？', `创建并切换到 ${name}。`, '创建并切换')) return
+      // 工作区干净且没有运行中任务时，新建并切换分支不需要二次确认
+      const cleanTree = !current.staged.length && !current.unstaged.length && !current.untracked.length &&
+        !current.conflictKind && !current.conflictFiles.length
+      const confirmSwitch = checkout && (!cleanTree || current.activeTasks.length > 0)
+      if (confirmSwitch && !await confirm('切换到新分支？', `创建并切换到 ${name}。`, '创建并切换')) return
       await run(() => api.branchOp({ ...head, op: 'create', name, startPoint: target, checkout }), { label: checkout ? `正在创建并切换到分支 ${name}…` : `正在创建分支 ${name}…` })
     } else if (kind === 'rename' && target) {
       await run(() => api.branchOp({ ...head, op: 'rename', name: target, newName: name }), { label: `正在重命名分支 ${target}…` })
@@ -47,7 +52,19 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
       const consequence = resetMode === 'hard' ? '将丢弃暂存区和工作区中已跟踪文件的改动，无法撤销！'
         : resetMode === 'mixed' ? '将重置暂存区，保留工作区改动。' : '保留暂存区和工作区改动。'
       if (!await confirm(`${modeNames[resetMode]}（--${resetMode}）？`, `将当前分支重置到 ${target}。${consequence}`, `确认${modeNames[resetMode]}`)) return
-      await run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode }), { label: `正在${modeNames[resetMode]}到 ${target.slice(0, 7)}…` })
+      const doReset = (allowOverwrite: boolean) => {
+        let failure: GitFailure | undefined
+        return run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode, ...(allowOverwrite ? { allowOverwriteUntracked: true } : {}) }), {
+          label: `正在${modeNames[resetMode]}到 ${target.slice(0, 7)}…`,
+          onFailure: failed => { failure = failed }
+        }).then(result => ({ result, failure }))
+      }
+      const first = await doReset(false)
+      // 硬重置会覆盖未跟踪文件时，列出文件再次确认后放行
+      if (!first.result && first.failure?.overwriteFiles?.length) {
+        if (!await confirm('重置会覆盖未跟踪文件？', formatFileConfirmBody('以下未跟踪文件会被重置覆盖，内容将丢失：', first.failure.overwriteFiles), '仍然重置')) return
+        await doReset(true)
+      }
     }
   }
   async function stash(op: 'show-diff' | 'apply' | 'pop' | 'drop', ref: string, expectedSha: string) {

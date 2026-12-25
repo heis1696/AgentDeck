@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from 'react'
 import { isArchivedIntegrationItem, type GitIntegrationWorktreeItem, type GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
+import { canCleanupDeliveryTarget, isAutoManagedBranch } from './deliveryReview'
 
 export interface GitDismissDialogProps {
   item: GitIntegrationWorktreeItem
@@ -10,7 +11,7 @@ export interface GitDismissDialogProps {
   onConfirm: (cleanup: boolean) => void
 }
 
-/** 弃用集成分支 / 标记已人工同步（并可选清理非活跃工作树与本地分支）弹窗 */
+/** 确认已合入并清理 / 标记不需要（并可选清理非活跃工作树与本地托管分支）弹窗 */
 export function GitDismissDialog({ item, status, defaultCleanup = false, onClose, onConfirm }: GitDismissDialogProps) {
   const titleId = useId()
   const layerRef = useInteractionLayer<HTMLDivElement>({
@@ -21,11 +22,12 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
     trap: true
   })
 
-  const archived = isArchivedIntegrationItem(item)
+  const archived = isArchivedIntegrationItem(item) || item.delivery?.verdict === 'landed' || item.delivery?.verdict === 'empty'
+  const isLikelyLanded = item.delivery?.verdict === 'likely-landed'
   const isOrphan = item.archiveReason === 'orphan'
   const hasWorktree = Boolean(item.worktreePath)
-  const isAutoTaskBranch = Boolean(item.branch) && item.branch.startsWith('agentdeck/task-')
-  const canCleanupTarget = hasWorktree || isAutoTaskBranch
+  const isAutoBranch = isAutoManagedBranch(item.branch)
+  const canCleanupTarget = canCleanupDeliveryTarget(item)
   const isCurrentBranch = Boolean(item.branch) && !status?.detached && status?.branch === item.branch
   const branchOnlyBlocked = isCurrentBranch && !hasWorktree
 
@@ -38,17 +40,33 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
     onConfirm(effectiveCleanup)
   }
 
-  const title = archived && defaultCleanup ? '清理已归档分支与工作树' : '弃用 / 标记已人工同步'
-  const pillText = archived ? '释放残留分支与工作树' : '立刻移出待合入告警'
-  const confirmText = effectiveCleanup ? '弃用并清理' : '确认弃用 / 标记已同步'
+  const title = isLikelyLanded && defaultCleanup
+    ? '确认已合入并清理'
+    : archived || defaultCleanup
+      ? '清理分支与工作树'
+      : '标记为不需要'
 
-  const cleanupSubText = hasWorktree && isAutoTaskBranch
+  const pillText = effectiveCleanup ? '删除前保留可恢复快照' : '移出待合入列表'
+
+  const confirmText = isLikelyLanded && defaultCleanup
+    ? (effectiveCleanup ? '确认已合入并清理' : '确认已合入')
+    : archived || defaultCleanup
+      ? (effectiveCleanup ? '确认清理' : '标记已处理')
+      : (effectiveCleanup ? '标记并清理' : '确认不需要')
+
+  const desc = isLikelyLanded && defaultCleanup
+    ? '确认这些改动已合入目标分支后，将移出待你确认列表。删除分支或工作树前会自动保留可恢复的快照。'
+    : archived
+      ? '该任务交付已归入已合入可清理。确认后将清理选中的工作树或本地托管分支，删除前会自动保留可恢复的快照。'
+      : '标记后该任务交付将归入「已合入，可清理」，不再提示合入。'
+
+  const cleanupSubText = hasWorktree && isAutoBranch
     ? isCurrentBranch
-      ? `移除关联的非活跃 .agentdeck-worktrees 目录（主仓当前正检出 ${item.branch}，将跳过删枝）。`
-      : `移除关联的非活跃 .agentdeck-worktrees 目录并删除本地 ${item.branch} 分支（不可撤销）。`
+      ? `移除关联的非活跃工作树目录（当前正检出 ${item.branch}，将跳过删除分支）。`
+      : `移除关联的非活跃工作树目录并删除本地 ${item.branch} 分支（删除前会自动保留可恢复的快照）。`
     : hasWorktree
-      ? '移除关联的非活跃 .agentdeck-worktrees 目录（不可撤销）。'
-      : `删除本地 ${item.branch} 分支（不可撤销）。`
+      ? '移除关联的非活跃工作树目录（删除前会自动保留可恢复的快照）。'
+      : `删除本地 ${item.branch} 分支（删除前会自动保留可恢复的快照）。`
 
   return (
     <div className="overlay" ref={layerRef} onClick={event => { if (event.target === event.currentTarget) onClose() }}>
@@ -60,14 +78,10 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
         <form className="gw-modal-form" onSubmit={handleSubmit}>
           <div className="gw-modal-body">
             <div className="gw-modal-target">
-              <strong>{item.issueIdentifier || item.issueId || item.taskId} · {item.taskTitle}</strong>
-              <code>{item.branch || 'HEAD'} → {item.targetBranch || 'HEAD'} · {item.aheadCount} 个独有提交</code>
+              <strong>{item.issueIdentifier ? `${item.issueIdentifier} · ` : ''}{item.taskTitle}</strong>
+              <code>{item.branch || 'HEAD'} → {item.targetBranch || 'HEAD'}</code>
             </div>
-            <p className="gw-modal-desc">
-              {archived
-                ? '该任务分支已归档（不再计入待合入统计与冲突告警）。确认后将清理选中的非活跃工作树或本地分支。'
-                : '标记后该分支将持久化记为「已弃用 / 已人工同步」，立刻从待合入角标、顶部引导条和冲突告警中消失，仅收纳在侧栏折叠的「历史 / 已归档」分组中。'}
-            </p>
+            <p className="gw-modal-desc">{desc}</p>
             {canCleanupTarget && (
               <label className="gw-check-card">
                 <input
@@ -84,12 +98,12 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
             )}
             {isCurrentBranch && (
               <div className="gw-modal-warn" role="status">
-                提示：当前主仓库正检出分支 <code>{item.branch}</code>，不可直接删除该分支（{hasWorktree ? '可仅清理非活跃工作树或保留标记' : '仅可标记弃用；如需删枝请先切回其他分支'}）。
+                当前主仓库正检出分支 <code>{item.branch}</code>，不会直接删除该分支（{hasWorktree ? '可仅清理工作树或先切回其他分支' : '请先切回其他分支后再删枝'}）。
               </div>
             )}
             {item.worktreeDirty && effectiveCleanup && (
               <div className="gw-modal-warn" role="alert">
-                提示：关联托管工作树存在未提交改动；勾选清理将一并丢弃该工作树中的未提交内容。
+                关联工作树还有未提交改动；清理前会把这些内容一并存入可恢复的快照。
               </div>
             )}
           </div>

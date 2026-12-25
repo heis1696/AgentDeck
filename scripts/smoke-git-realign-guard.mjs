@@ -815,7 +815,9 @@ try {
     try {
       const listed = await service.integrations(dir)
       assert.equal(listed.ok, true, listed.error)
-      assert.equal(listed.data.items.length, 0)
+      // 已合入但分支仍在：归入可清理，不计入待合入；分支已不存在的记录不列出
+      assert.deepEqual(listed.data.items.map(item => [item.branch, item.archived, item.archiveReason, item.needsMerge]),
+        [['agentdeck/task-merged', true, 'merged', false]])
       const repos = await service.repos([dir])
       assert.equal(repos.ok, true, repos.error)
       const repo = repos.data.find((item) => item.repoDir === dir)
@@ -824,7 +826,7 @@ try {
     } finally {
       service.dispose()
     }
-    console.log('OK zombie missing branches and clean merged branches are excluded from integrations and pending count')
+    console.log('OK zombie missing branches are hidden and clean merged branches are archived without pending count')
   }
 
   {
@@ -890,14 +892,15 @@ try {
       const [item] = listed.data.items
       assert.equal(item.kind, 'integration')
       assert.equal(item.aheadCount, 0)
-      assert.equal(item.needsMerge, false)
+      // 工作树里未提交的内容也算交付，不能因分支已合入就被漏掉
+      assert.equal(item.needsMerge, true)
+      assert.equal(item.delivery.includesUncommitted, true)
       assert.equal(item.worktreePath, wt.path)
-      assert.ok(item.changedFiles.some((file) => file.path === 'dirty.txt'))
-      assert.match(item.note || '', /未提交改动/)
+      assert.deepEqual(item.changedFiles.map((file) => file.path), ['dirty.txt'])
     } finally {
       service.dispose()
     }
-    console.log('OK merged integration branch with dirty integrated worktree merges into one non-mergeable item')
+    console.log('OK merged integration branch with dirty integrated worktree keeps uncommitted work visible in one item')
   }
 
   {

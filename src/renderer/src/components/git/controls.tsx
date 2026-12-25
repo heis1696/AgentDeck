@@ -33,9 +33,9 @@ export function sameRevision(current: GitWorkbenchStatus, status: GitWorkbenchSt
   return current.headSha === status.headSha && current.branch === status.branch && current.detached === status.detached
 }
 
-export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disabled: boolean }) {
+export function AgentSelect({ choice, disabled, className }: { choice: AgentChoice; disabled: boolean; className?: string }) {
   const available = choice.agents.filter(agent => !isSystemAgent(agent))
-  return <select aria-label="执行 Agent" disabled={disabled} value={choice.agentId} onChange={event => choice.onAgent(event.target.value)}>
+  return <select aria-label="执行 Agent" className={className} disabled={disabled} value={choice.agentId} onChange={event => choice.onAgent(event.target.value)}>
     <option value="">默认执行 Agent</option>
     {available.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
   </select>

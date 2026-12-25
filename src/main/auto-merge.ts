@@ -876,7 +876,8 @@ async function mergeTaskIntegrationToBaseLocked(
   let failStale = false
   let failAbortFailed = false
   let failKeptConflict = false
-  let failError = ''
+  /** 各失败分支的原因（逐分支留痕，聚合为最终错误信息） */
+  const failureReasons: string[] = []
   let finalHead = ''
   let deliverySha = ''
   let integratedTreeToReset: { path: string; generationId?: string } | null = null
@@ -894,10 +895,36 @@ async function mergeTaskIntegrationToBaseLocked(
           && sameWorktreePath(holder.worktree?.path || holder.workdir, sourceTree.path))
         const status = await runGit(sourceTree.path, ['status', '--porcelain', '--untracked-files=all'], 30000)
         if (shared || !status.ok || status.stdout.trim()) {
-          failDirty = true
-          failError = shared ? '来源工作树仍由其他任务占用' : '来源工作树尚有未保存到分支的改动，已保留现场'
-          remaining.push(...sourceBranches.slice(i), ...deferredSources)
-          break
+          // 兜底落盘：残留改动多来自队员装依赖后 git add 被字面排除路径 exit 1 拒绝、成果滞留现场，
+          // 之后每次合入都报「来源工作树尚有未保存改动」且重试永远失败。树未被其他任务占用、
+          // 所有者已终态（done/failed；cancelled 现场保持人工处置，绝不自动落盘）、归属核对一致
+          // 时，先把现场提交到来源分支再继续合入；commitAllDetailed 内部还会复核归属与代际，
+          // 失败带具体原因并保留现场。审查合入（expectedSourceSha）只应用用户看过的提交，绝不自动落盘。
+          const ownerTask = sourceTree.ownerTaskId ? store.get(sourceTree.ownerTaskId) : undefined
+          const canAutoCommit = !shared && status.ok && !!status.stdout.trim()
+            && (ownerTask?.status === 'done' || ownerTask?.status === 'failed')
+            && !ownerTask?.gitOperation
+            && options.expectedSourceSha === undefined
+            && (await worktreeOwnerTaskId(sourceTree.path)) === sourceTree.ownerTaskId
+          if (canAutoCommit) {
+            const landed = await commitAllDetailed(sourceTree.path, sourceTree.ownerTaskId, sourceTree)
+            if (landed.failed) {
+              failDirty = true
+              failureReasons.push(`来源 ${src} 落盘失败：${landed.reason}（现场已保留）`)
+              remaining.push(src, ...deferredSources)
+              continue
+            }
+            // 落盘成功：下方 reviewedSha 会重新读取分支头，按新提交继续合入
+          } else {
+            failDirty = true
+            failureReasons.push(shared
+              ? `来源 ${src} 仍由其他任务占用`
+              : options.expectedSourceSha !== undefined && status.ok && !!status.stdout.trim()
+                ? `来源 ${src} 尚有未保存到分支的改动；审查合入不自动落盘，请到 Git 工作台的「任务交付」中处理后再合入（现场已保留）`
+                : `来源 ${src} 尚有未保存到分支的改动，已保留现场`)
+            remaining.push(src, ...deferredSources)
+            continue
+          }
         }
       }
       const reviewedSha = options.expectedSourceSha ?? await branchHead(repoDir, `refs/heads/${src}`)
@@ -978,7 +1005,7 @@ async function mergeTaskIntegrationToBaseLocked(
             await deleteSourceBranch()
           } else {
             failDirty = true
-            failError = `来源工作树回收失败（${reclaimed.reason || reclaimed.status}），分支与现场已保留`
+            failureReasons.push(`来源工作树回收失败（${reclaimed.reason || reclaimed.status}），分支与现场已保留`)
             remaining.push(...sourceBranches.slice(i), ...deferredSources)
             break
           }
@@ -998,7 +1025,7 @@ async function mergeTaskIntegrationToBaseLocked(
             }).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
             if (!childReclaimed.ok) {
               failDirty = true
-              failError = `子单来源工作树回收失败（${childReclaimed.reason || childReclaimed.status}），分支与现场已保留`
+              failureReasons.push(`子单来源工作树回收失败（${childReclaimed.reason || childReclaimed.status}），分支与现场已保留`)
               remaining.push(...sourceBranches.slice(i), ...deferredSources)
               break
             }
@@ -1011,18 +1038,26 @@ async function mergeTaskIntegrationToBaseLocked(
           }
         }
       } else {
-        failDirty = res.dirty
-        failConflict = res.conflict
-        failConflictFiles = res.conflictFiles
+        failDirty = failDirty || res.dirty === true
+        failConflict = failConflict || res.conflict === true
+        if (!failConflictFiles?.length && res.conflictFiles?.length) failConflictFiles = res.conflictFiles
         failStale = res.stale === true
         failAbortFailed = res.abortFailed === true
-        failKeptConflict = res.keptConflict === true
-        failError = res.message
-        remaining.push(...sourceBranches.slice(i), ...deferredSources)
-        break
+        failKeptConflict = failKeptConflict || res.keptConflict === true
+        failureReasons.push(`${src}：${res.message}`)
+        if (failStale || failAbortFailed || res.dirty || res.keptConflict) {
+          // stale / abortFailed / 目标工作区脏 / 冲突内容已写入现场（keep-conflict-for-agent）：
+          // 立即停止整批——要么审查信息已过期必须刷新，要么目标工作区状态会阻断或污染后续所有分支的合入
+          remaining.push(...sourceBranches.slice(i), ...deferredSources)
+          break
+        }
+        // 冲突/来源侧失败只影响本分支：现场已保留，继续尝试其余互不依赖的待合入分支
+        remaining.push(src, ...deferredSources)
+        continue
       }
     }
 
+    const failError = failureReasons.join('；')
     if (remaining.length > 0) {
       if (failStale && !succeeded.length) {
         return { ok: false, stale: true, targetBranch, error: failError }

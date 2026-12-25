@@ -36,6 +36,12 @@ export type GitUiResult<T> =
     outputId?: string
     conflictFiles?: string[]
     conflictKind?: GitConflictKind
+    /** 待写入内容里仍有冲突标记（标记已解决、提交、继续时返回），用户确认后可带 allowConflictMarkers 重试 */
+    markerFiles?: GitConflictMarker[]
+    /** 变基当前提交已无改动，需用户确认后带 skipEmpty 重试 */
+    emptyStep?: { sha: string; subject: string }
+    /** 硬重置会覆盖的未跟踪文件，需用户确认后带 allowOverwriteUntracked 重试 */
+    overwriteFiles?: string[]
     authRequired?: boolean
     authHost?: string
     authHint?: GitAuthFailureHint
@@ -53,6 +59,35 @@ export type GitUiResult<T> =
     /** 网络同步超时或连接失败时的内网代理冲突只读诊断 */
     proxyDiagnosis?: GitProxyDiagnosis
   }
+
+export interface GitConflictMarker {
+  path: string
+  /** 首个冲突标记所在行（从 1 开始） */
+  line: number
+}
+
+export interface GitConflictVersionsRequest {
+  dir: string
+  file: string
+}
+
+export interface GitConflictVersion {
+  exists: boolean
+  text?: string
+  binary?: boolean
+  truncated?: boolean
+}
+
+export interface GitConflictVersionsData {
+  file: string
+  base: GitConflictVersion
+  /** 索引第 2 阶段；变基时为目标分支 */
+  ours: GitConflictVersion
+  /** 索引第 3 阶段；变基时为正在重放的提交 */
+  theirs: GitConflictVersion
+  oursLabel: string
+  theirsLabel: string
+}
 
 export interface GitProxyDiagnosis {
   /** 规范化后的内网/本机远端 Origin（如 http://192.168.10.20:9080） */
@@ -201,6 +236,10 @@ export interface GitWorkbenchStatus {
   behind: number
   conflictKind?: GitConflictKind
   conflictFiles: string[]
+  /** 不在 conflictFiles 中、但内容里仍有冲突标记的已改动文件 */
+  markerFiles?: string[]
+  /** 暂存区内容标识；提交时回传，用于确认提交的就是用户看到的内容 */
+  stagedToken?: string
   /** 检测到仓库存在 .git/index.lock 时的只读诊断信息 */
   indexLock?: GitIndexLockInfo
   pendingMerge?: { headSha: string; message: string }
@@ -257,7 +296,80 @@ export interface GitChangedFileSummary {
   path: string
 }
 
+/**
+ * 交付内容相对目标分支的落地状态（按内容判定，不依赖提交历史）：
+ * - identical：目标当前内容与交付完全一致
+ * - superseded：交付的这一版曾出现在目标历史中，之后又被继续修改
+ * - contained：交付新增的行全部能在目标当前内容中找到（推断，非证明）
+ * - partial：只找到一部分新增行
+ * - missing：目标中没有找到这份改动
+ */
+export type GitDeliveryFileState = 'identical' | 'superseded' | 'contained' | 'partial' | 'missing'
+
+/**
+ * 整份交付的结论：
+ * - empty：任务自身没有产生改动（只含领队基线）
+ * - landed：全部文件为 identical / superseded，可证明已合入
+ * - likely-landed：其余文件均为 contained，需用户确认
+ * - partial：部分文件已落地
+ * - pending：没有任何文件落地
+ * - unknown：基线缺失或读取失败，不得据此归档或清理
+ */
+export type GitDeliveryVerdict = 'empty' | 'landed' | 'likely-landed' | 'partial' | 'pending' | 'unknown'
+
+export interface GitDeliveryFile {
+  path: string
+  status: 'A' | 'M' | 'D'
+  state: GitDeliveryFileState
+  /** contained / partial / missing 时的新增行命中数 */
+  matchedLines?: number
+  totalLines?: number
+  binary?: boolean
+  /** 与主工作区当前内容（含未提交改动）逐文件三方合并的预演结果；applied = 工作区已含这份改动，提交后即算合入 */
+  merge?: 'clean' | 'conflict' | 'applied' | 'unknown'
+  /** 主工作区中该文件有未提交改动 */
+  workspaceDirty?: boolean
+}
+
+export interface GitDeliveryReport {
+  verdict: GitDeliveryVerdict
+  /** 队员自身改动的起点（有基线回放时为回放提交，不把领队改动算进来） */
+  baseSha: string
+  /** 交付快照提交；含工作树未提交内容时为临时快照，可直接用于 range diff */
+  snapshotSha: string
+  includesUncommitted: boolean
+  files: GitDeliveryFile[]
+  reason?: string
+}
+
+export interface GitApplyDeliveryInput {
+  dir: string
+  taskId: string
+  branch?: string
+  worktreePath?: string
+  files: string[]
+  /** merge = 三方合并，冲突处写入标记；theirs = 直接采用任务版本 */
+  mode: 'merge' | 'theirs'
+  expectedBaseSha: string
+  expectedSnapshotSha: string
+  expectedHeadSha?: string
+  expectedBranch?: string
+}
+
+export interface GitApplyDeliveryData {
+  applied: string[]
+  /** 已写入冲突标记的文件 */
+  conflictFiles: string[]
+  /** 未写入的文件及原因 */
+  skipped: Array<{ path: string; reason: string }>
+  /** 覆盖前主工作区内容的备份位置 */
+  backupPath?: string
+  message: string
+}
+
 export interface GitIntegrationWorktreeItem {
+  /** 按内容核对的交付报告；summary 模式只带结论，files 为空数组 */
+  delivery?: GitDeliveryReport
   matchesDelivery?: boolean
   kind: 'integration' | 'worktree'
   taskId: string
@@ -354,6 +466,9 @@ export interface GitMergeIntegrationData {
 export interface GitStageInput {
   dir: string
   files: string[]
+  /** 标记冲突已解决时传 true：内容仍有冲突标记则拒绝，除非 allowConflictMarkers */
+  resolving?: boolean
+  allowConflictMarkers?: boolean
   expectedHeadSha?: string
   expectedBranch?: string
 }
@@ -383,6 +498,8 @@ export interface GitCommitInput {
   message: string
   amend?: boolean
   expectedMergeHeadSha?: string
+  expectedStagedToken?: string
+  allowConflictMarkers?: boolean
   expectedHeadSha?: string
   expectedBranch?: string
 }
@@ -466,6 +583,8 @@ export interface GitConflictResolveSideInput {
 export interface GitConflictActionInput {
   dir: string
   kind: GitConflictKind
+  allowConflictMarkers?: boolean
+  skipEmpty?: boolean
 }
 
 export interface GitConflictActionData {
@@ -495,6 +614,7 @@ export type GitDispatchAgentAction =
   | 'explain-commit'
   | 'split-commits'
   | 'summarize-compare'
+  | 'integrate-delivery'
 
 export interface GitDispatchAgentInput {
   dir: string
@@ -513,6 +633,9 @@ export interface GitDispatchAgentInput {
   compareMode?: GitCompareMode
   /** 关联的原任务 ID（例如解集成分支冲突时） */
   relatedTaskId?: string
+  /** action='integrate-delivery' 时必填：交付基线与快照提交 */
+  deliveryBaseSha?: string
+  deliverySnapshotSha?: string
 }
 
 export interface GitDispatchAgentData {
@@ -723,7 +846,7 @@ export type GitCommitOpInput =
   | { dir: string; op: 'checkout-file'; commitSha: string; file: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'cherry-pick'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'revert'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
-  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; allowOverwriteUntracked?: boolean; expectedHeadSha?: string; expectedBranch?: string }
 
 export interface GitCommitOpData {
   op: GitCommitOpInput['op']
@@ -1083,13 +1206,15 @@ export interface GitUiBridge {
   integrations: (repoDir: string, mode?: 'summary') => Promise<GitUiResult<GitIntegrationsData>>
   mergeIntegration: (input: GitMergeIntegrationInput) => Promise<GitUiResult<GitMergeIntegrationData>>
   dismissIntegration?: (input: GitDismissIntegrationInput) => Promise<GitUiResult<GitDismissIntegrationData>>
+  applyDelivery?: (input: GitApplyDeliveryInput) => Promise<GitUiResult<GitApplyDeliveryData>>
   stage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>
   unstage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>
   discard: (input: GitDiscardInput) => Promise<GitUiResult<GitDiscardData>>
   commit: (input: GitCommitInput) => Promise<GitUiResult<GitCommitData>>
   sync: (input: GitSyncInput) => Promise<GitUiResult<GitSyncData>>
   cancelOp: (opId: string) => Promise<{ ok: boolean }>
-  conflictResolveSide: (input: GitConflictResolveSideInput) => Promise<GitUiResult<{ file: string; side: 'ours' | 'theirs'; staged: boolean }>>
+  conflictResolveSide: (input: GitConflictResolveSideInput) => Promise<GitUiResult<{ file: string; side: 'ours' | 'theirs'; staged: boolean; backupPath?: string }>>
+  conflictVersions?: (input: GitConflictVersionsRequest) => Promise<GitUiResult<GitConflictVersionsData>>
   conflictContinue: (input: GitConflictActionInput) => Promise<GitUiResult<GitConflictActionData>>
   conflictAbort: (input: GitConflictActionInput) => Promise<GitUiResult<GitConflictActionData>>
   aiCommitMsg: (input: GitAiCommitMsgInput) => Promise<GitUiResult<GitAiCommitMsgData>>

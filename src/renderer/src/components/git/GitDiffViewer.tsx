@@ -141,30 +141,52 @@ export function GitDiffViewer({
   const current = matches[hit]
   const anchor = block < 0 ? current : hunks[block]
 
+  function move(step: number) {
+    if (matches.length) { setBlock(-1); setHit((hit + step + matches.length) % matches.length) }
+  }
+  function jump(step: number) {
+    if (!hunks.length) return
+    setBlock((block < 0 ? (step > 0 ? 0 : hunks.length - 1) : (block + step + hunks.length) % hunks.length))
+  }
+  const jumpRef = useRef(jump)
+  jumpRef.current = jump
+
   useEffect(() => {
-    const focus = (event: KeyboardEvent) => {
+    const onKey = (event: KeyboardEvent) => {
       const section = pane.current
-      const target = event.target
       const field = input.current
-      if (event.key !== '/' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
-        !section || !field || field.disabled || section.closest('[hidden]')) return
-      if (target instanceof Element && target !== document.body && (
-        !(section.closest('.gw') ?? section).contains(target) || target.closest('input, textarea, select, [contenteditable]')
-      )) return
-      event.preventDefault()
-      field.focus()
-      field.select()
+      if (!section || section.closest('[hidden]') || event.isComposing || event.defaultPrevented) return
+      const target = event.target
+      const inScope = !(target instanceof Element && target !== document.body) ||
+        ((section.closest('.gw') ?? section).contains(target) && !target.closest('input, textarea, select, [contenteditable]'))
+      if (!inScope) return
+      if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && field && !field.disabled) {
+        event.preventDefault()
+        field.focus()
+        field.select()
+        return
+      }
+      // 上一处 / 下一处改动快捷键（与改动块按钮等效）
+      if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+        event.preventDefault()
+        jumpRef.current(event.key === 'ArrowDown' ? 1 : -1)
+      }
     }
-    window.addEventListener('keydown', focus)
-    return () => window.removeEventListener('keydown', focus)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [])
   useLayoutEffect(() => {
     setSelectedByHunk({})
     lastClicked.current = null
   }, [data])
+  const lastViewKey = useRef('')
   useLayoutEffect(() => {
     setHit(0); setBlock(-1); setLimit(800)
-    if (viewport.current) { viewport.current.scrollTop = 0; viewport.current.scrollLeft = 0 }
+    // 同一文件刷新（状态更新、暂存后重读）保留滚动位置；切换文件或视图模式时复位
+    const viewKey = `${data?.file ?? ''}|${split}`
+    const sameView = !!data && lastViewKey.current === viewKey
+    lastViewKey.current = viewKey
+    if (!sameView && viewport.current) { viewport.current.scrollTop = 0; viewport.current.scrollLeft = 0 }
   }, [data, split])
   useEffect(() => {
     if (anchor === undefined) return
@@ -176,13 +198,6 @@ export function GitDiffViewer({
     scroll.scrollTop += rect.top - scroll.getBoundingClientRect().top - (scroll.clientHeight - rect.height) / 2
   }, [anchor, limit, rows])
 
-  function move(step: number) {
-    if (matches.length) { setBlock(-1); setHit((hit + step + matches.length) % matches.length) }
-  }
-  function jump(step: number) {
-    if (!hunks.length) return
-    setBlock((block < 0 ? (step > 0 ? 0 : hunks.length - 1) : (block + step + hunks.length) % hunks.length))
-  }
   function toggleLine(hunkIndex: number, lineIndex: number, event: MouseEvent<HTMLButtonElement>) {
     if (!showLineSelect || hunkBusy) return
     const shiftKey = event.shiftKey
@@ -289,8 +304,8 @@ export function GitDiffViewer({
           <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
         </div>
         <div className="gw-row gw-changes-diff-actions" role="group" aria-label="差异操作">
-          <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
-          <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
+          <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域（Alt+↑）"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" aria-keyshortcuts="Alt+ArrowUp" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
+          <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域（Alt+↓）"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" aria-keyshortcuts="Alt+ArrowDown" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
           <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
           <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
           {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">

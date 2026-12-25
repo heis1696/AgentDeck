@@ -3,11 +3,11 @@ import path from 'node:path'
 import { validDirectoryPath } from '../git-ui/guard'
 import { normalizeGitCredentialHost } from '../../shared/git-ui'
 import type {
-  GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitOpInput,
+  GitApplyDeliveryInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitOpInput,
   GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitCredentialSystemLoginInput,
   GitFetchAllInput, GitIgnoreInput,
   GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
-  GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
+  GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput, GitConflictVersionsRequest,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
   GitSyncInput, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
@@ -152,8 +152,9 @@ function sha256(value: unknown): string {
   return parsed
 }
 const writeFields = { dir: directory, expectedHeadSha: optional(headSha), expectedBranch: optional(branchOrEmpty) }
-const stageFields: Fields<GitStageInput> = { ...writeFields, files }
-const conflictActionFields: Fields<GitConflictActionInput> = { dir: directory, kind: conflictKind }
+const stageFields: Fields<GitStageInput> = { ...writeFields, files, resolving: optional(boolean), allowConflictMarkers: optional(boolean) }
+const unstageFields = { ...writeFields, files }
+const conflictActionFields: Fields<GitConflictActionInput> = { dir: directory, kind: conflictKind, allowConflictMarkers: optional(boolean), skipEmpty: optional(boolean) }
 
 function diff(value: unknown): GitUiDiffRequest {
   const input = object<GitUiDiffRequest>(value, {
@@ -327,13 +328,20 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:dismiss-integration', dismissIntegrationInput, (service, input) => service.dismissIntegration
     ? service.dismissIntegration(input)
     : Promise.resolve({ ok: false, code: 'unsupported', error: '集成分支弃用服务不可用' }))
+  handle('git-ui:apply-delivery', value => object<GitApplyDeliveryInput>(value, {
+    ...writeFields, taskId: id, branch: optional(ref), worktreePath: optional(directory), files,
+    mode: oneOf(['merge', 'theirs'] as const), expectedBaseSha: sha, expectedSnapshotSha: sha
+  }), (service, input) => service.applyDelivery
+    ? service.applyDelivery(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '交付合入服务不可用' }))
   handle('git-ui:stage', (value) => object(value, stageFields), (service, input) => service.stage(input))
-  handle('git-ui:unstage', (value) => object(value, stageFields), (service, input) => service.unstage(input))
+  handle('git-ui:unstage', (value) => object<GitStageInput>(value, { ...unstageFields, resolving: optional(boolean), allowConflictMarkers: optional(boolean) }), (service, input) => service.unstage(input))
   handle('git-ui:discard', (value) => object<GitDiscardInput>(value, {
-    ...stageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
+    ...unstageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
   }), (service, input) => service.discard(input))
   handle('git-ui:commit', (value) => object<GitCommitInput>(value, {
-    ...writeFields, message: content(16 * 1024), amend: optional(boolean), expectedMergeHeadSha: optional(sha)
+    ...writeFields, message: content(16 * 1024), amend: optional(boolean), expectedMergeHeadSha: optional(sha),
+    expectedStagedToken: optional(sha256), allowConflictMarkers: optional(boolean)
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
@@ -364,16 +372,18 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:conflict-resolve-side', (value) => object<GitConflictResolveSideInput>(value, {
     dir: directory, file, side: oneOf(['ours', 'theirs'] as const), markResolved: optional(boolean)
   }), (service, input) => service.conflictResolveSide(input))
+  handle('git-ui:conflict-versions', value => object<GitConflictVersionsRequest>(value, { dir: directory, file }), (service, input) => service.conflictVersions(input))
   handle('git-ui:conflict-continue', (value) => object(value, conflictActionFields), (service, input) => service.conflictContinue(input))
   handle('git-ui:conflict-abort', (value) => object(value, conflictActionFields), (service, input) => service.conflictAbort(input))
   handle('git-ui:ai-commit-msg', (value) => object<GitAiCommitMsgInput>(value, {
     dir: directory, agentId: optional(id), hint: optional(content(4096, true)), opId: optional(id)
   }), (service, input) => service.aiCommitMsg(input))
   handle('git-ui:dispatch-agent', (value) => object<GitDispatchAgentInput>(value, {
-    dir: directory, action: oneOf(['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare'] as const),
+    dir: directory, action: oneOf(['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare', 'integrate-delivery'] as const),
     agentId: optional(id), note: optional(content(8192, true)), files: optional((items) => list(items, file, MAX_FILES, true)),
     conflictKind: optional(conflictKind), sourceBranch: optional(ref), targetBranch: optional(ref),
-    commitSha: optional(shortSha), compareMode: optional(compareMode), relatedTaskId: optional(id)
+    commitSha: optional(shortSha), compareMode: optional(compareMode), relatedTaskId: optional(id),
+    deliveryBaseSha: optional(sha), deliverySnapshotSha: optional(sha)
   }), (service, input) => service.dispatchAgent(input))
   handle('git-ui:output-list', directory, (service, input) => service.outputList(input))
   handle('git-ui:open-backups-dir', directory, (service, input) => service.openBackupsDir(input))
@@ -410,7 +420,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     'checkout-file': { ...commitFields, file },
     'cherry-pick': { ...commitFields, mainline: optional(integer(1, 32)) },
     revert: { ...commitFields, mainline: optional(integer(1, 32)) },
-    reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const) }
+    reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const), allowOverwriteUntracked: optional(boolean) }
   }), (service, input) => service.commitOp(input))
   handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
   handle('git-ui:apply-lines', applyLinesInput, (service, input) => service.applyLines

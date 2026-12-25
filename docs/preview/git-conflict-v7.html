@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 冲突处理 v7</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button{font:inherit;color:var(--text);background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}button:disabled{opacity:.5}
+.bar{padding:12px 18px;border-bottom:1px solid var(--border)}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.end{margin-left:auto}
+.bar strong{font-size:14px;color:var(--status-queued-fg)}.dim{color:var(--text-dim)}
+.layout{display:grid;grid-template-columns:270px minmax(0,1fr);min-height:420px}
+.list{border-right:1px solid var(--border);padding:8px}.f{display:block;width:100%;text-align:left;background:transparent;border:0;padding:6px 8px}
+.f[aria-pressed=true]{background:var(--bg-selected)}.f small{display:block;color:var(--text-faint);font-size:12px}
+.tabs{padding:8px 18px;border-bottom:1px solid var(--border-subtle)}.tabs [aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.cols{display:grid;grid-template-columns:1fr 1fr}.cols>div+div{border-left:1px solid var(--border)}
+.cap{display:flex;align-items:center;padding:7px 14px;border-bottom:1px solid var(--border-subtle)}.cap button{margin-left:auto}
+pre{margin:0;padding:10px 14px;font:12px/1.65 Consolas,monospace;background:var(--bg-inset);min-height:220px;overflow:auto}
+mark{display:block;color:inherit;background:var(--status-queued-bg)}
+.note{padding:8px 18px;color:var(--text-dim)}
+</style>
+<div class="bar"><div class="row"><strong>合并时有 2 个文件冲突，已解决 1 个</strong><button class="end">派 Agent 解决</button><button class="primary" disabled>完成合并</button><button>放弃合并</button></div>
+<div class="dim">选一方的版本，或在编辑器里改好后点「标记已解决」。</div></div>
+<div class="layout"><aside class="list"><button class="f" aria-pressed="true">search.ts<small>双方都修改了</small></button><button class="f">legacy.ts<small>main 删除了，feature 修改了</small></button></aside>
+<main><div class="tabs row"><button aria-pressed="true">双方版本</button><button aria-pressed="false">当前文件</button><button class="end">打开文件</button><button>标记已解决</button></div>
+<div class="cols"><div><div class="cap"><b>main（当前分支）</b><button>用这一版</button></div><pre>export function search(q) {
+<mark>  return index.find(q.trim())</mark>}</pre></div>
+<div><div class="cap"><b>feature/search（要合入的）</b><button>用这一版</button></div><pre>export function search(q) {
+<mark>  return index.query(q, { limit: 50 })</mark>}</pre></div></div>
+<div class="note">「用这一版」会替换整个文件。你在这个文件里手动改过的内容会先备份。某一方删除了文件时，按钮显示「接受删除」。</div></main></div>
+</html>

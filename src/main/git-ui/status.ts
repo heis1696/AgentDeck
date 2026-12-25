@@ -1,9 +1,11 @@
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { parsePorcelainV2Z, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitActiveTaskBadge,
   GitBranchSummary,
   GitConflictKind,
+  GitConflictMarker,
   GitDirOwnership,
   GitRepoSummaryItem,
   GitUiResult,
@@ -11,6 +13,7 @@ import type {
   ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
+import { scanWorktreeMarkers } from './conflict'
 import { detectStaleLock } from './guard'
 import { resolveRemoteOrigin } from './sync'
 
@@ -109,6 +112,33 @@ async function readStatus(ctx: ReadContext): Promise<GitUiResult<{ parsed: Parse
   return { ok: true, data: { parsed, raw, sourceTruncated: result.truncated } }
 }
 
+/** 供 commitChanges 与 status 共用的最小 git 运行器形状 */
+export type StagedTokenGit = (args: string[], opts?: { maxBytes?: number }) => Promise<{ ok: boolean; stdout: string; truncated: boolean }>
+
+/**
+ * 对暂存内容做稳定 SHA-256（不写对象库）：哈希 `git diff --cached --raw` 的
+ * OID / mode / 状态 / 路径。同样内容得到同样 token，任何暂存区变化都会改变 token。
+ */
+export async function computeStagedToken(git: StagedTokenGit): Promise<string | undefined> {
+  const diff = await git(['diff', '--cached', '--raw', '--no-abbrev', '--no-ext-diff', '--no-textconv', '-z'], { maxBytes: 64 * 1024 * 1024 })
+  if (!diff.ok || diff.truncated) return undefined
+  return createHash('sha256').update(diff.stdout).digest('hex')
+}
+
+/** 首屏 markerFiles：只扫已改动、非冲突、非二进制的工作区文件，限制文件数与总字节 */
+async function computeMarkerFiles(ctx: ReadContext, parsed: ParsedPorcelainV2): Promise<GitConflictMarker[] | undefined> {
+  if (parsed.truncated) return undefined
+  const changed = new Map<string, string>()
+  for (const entry of [...parsed.staged, ...parsed.unstaged]) {
+    if (parsed.conflictFiles.includes(entry.path)) continue
+    if (entry.staged === 'D' && entry.unstaged === 'D') continue
+    changed.set(entry.path, entry.path)
+  }
+  if (!changed.size) return undefined
+  const markers = await scanWorktreeMarkers(ctx.dir, [...changed.keys()], { maxFiles: 100, maxBytes: 4 * 1024 * 1024 })
+  return markers.length ? markers : undefined
+}
+
 function parseBranches(raw: string, parsed: ParsedPorcelainV2, truncated: boolean): GitBranchSummary[] {
   const lines = raw.split('\n')
   if (truncated && !raw.endsWith('\n')) lines.pop()
@@ -185,13 +215,15 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const { parsed } = status.data
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
     const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
-    const [commitResult, remoteOrigin, pendingMerge, indexLock] = await Promise.all([
+    const [commitResult, remoteOrigin, pendingMerge, indexLock, , , markerFiles, stagedToken] = await Promise.all([
       parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
       remoteRequest,
       readPendingMerge(ctx, parsed),
       ctx.gitDir ? detectStaleLock(ctx.gitDir, ctx.repoDir).catch(() => undefined) : Promise.resolve(undefined),
       numstat && fillNumstat(ctx, parsed.unstaged, false),
-      numstat && fillNumstat(ctx, parsed.staged, true)
+      numstat && fillNumstat(ctx, parsed.staged, true),
+      computeMarkerFiles(ctx, parsed),
+      parsed.staged.length ? computeStagedToken((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 })) : Promise.resolve(undefined)
     ])
     if (commitResult && (!commitResult.ok || commitResult.truncated)) return { ok: false, code: 'git-failed', error: gitError(commitResult) }
     const commitFields = commitResult?.stdout.replace(/\r?\n$/, '').split('\0')
@@ -213,6 +245,8 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
         ...(remoteOrigin ? { remoteOrigin } : {}),
         truncated: parsed.truncated || branchResult.truncated,
         ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
+        ...(markerFiles ? { markerFiles: markerFiles.map(item => item.path) } : {}),
+        ...(stagedToken ? { stagedToken } : {}),
         ...(indexLock ? { indexLock } : {}),
         ...(pendingMerge ? { pendingMerge } : {}),
         branches: parseBranches(branchResult.stdout, parsed, branchResult.truncated),

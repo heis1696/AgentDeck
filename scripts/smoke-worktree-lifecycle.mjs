@@ -8,7 +8,7 @@ import path from 'node:path'
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'smoke-worktree-lifecycle.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/git.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
-const { createWorktree, createWorktreeAtBranch, listWorktreeMetadata, reclaimWorktree, pruneWorktrees, setWorktreeManualKeep, setWorktreeOwner, branchExists, worktreeAvailability, removeWorktree, clearWorktreePool, clearWorktreeFileCountCache, WORKTREE_POOL_MAX_PER_REPO, WORKTREE_POOL_OWNER, worktreePoolEntriesForTest, setWorktreePathLockProbeForTest, uniquePathsByKey, sweepWorktrees } = await import(pathToFileURL(outfile).href)
+const { createWorktree, createWorktreeAtBranch, listWorktreeMetadata, reclaimWorktree, pruneWorktrees, setWorktreeManualKeep, setWorktreeOwner, branchExists, worktreeAvailability, removeWorktree, clearWorktreePool, clearWorktreeFileCountCache, WORKTREE_POOL_MAX_PER_REPO, WORKTREE_POOL_OWNER, worktreePoolEntriesForTest, setWorktreePathLockProbeForTest, uniquePathsByKey, sweepWorktrees, commitAllDetailed } = await import(pathToFileURL(outfile).href)
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message)
@@ -893,6 +893,65 @@ try {
     } finally {
       fs.rmSync(temp2, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 })
     }
+  }
+
+  // ---- GENERATED_EXCLUDES 落盘回归：装过依赖的托管树带根目录生成物（node_modules/dist/build/
+  // __pycache__）与深层同名目录（src/build/ok.ts）。旧字面排除写法 ':(exclude)node_modules' 命中
+  // .gitignore 时 git add 以 exit 1 拒绝、落盘失败、成果滞留现场，之后合入永远报
+  // 「来源工作树尚有未保存改动」；现行 [x] 通配写法两个变体都必须成功落盘：
+  // 真实源码改动进分支、根目录生成物绝不进分支（排除只作用于根目录，深层同名目录不受影响）。----
+  {
+    const runGeneratedExcludesVariant = async (label, gitignoreBody) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `agentdeck-gen-excludes-${label}-`))
+      try {
+        const repo = path.join(tmp, 'repo')
+        fs.mkdirSync(repo, { recursive: true })
+        const g = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+        g('init', '-q', '-b', 'main')
+        g('config', 'user.email', 'smoke@example.com')
+        g('config', 'user.name', 'AgentDeck Smoke')
+        if (gitignoreBody) fs.writeFileSync(path.join(repo, '.gitignore'), gitignoreBody)
+        fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n')
+        fs.mkdirSync(path.join(repo, 'src', 'build'), { recursive: true })
+        fs.writeFileSync(path.join(repo, 'src', 'build', 'keep.ts'), 'tracked deep same-name file\n')
+        g('add', '.')
+        g('commit', '-qm', 'base')
+        const tree = await createWorktree(repo, 'gen_excl_owner_c1', 'main', 'gen_excl_owner')
+        check(!!tree, `${label} 托管 worktree 创建成功`)
+        // 队员真实源码改动 + 深层同名目录 + 根目录生成物（含装依赖后的 node_modules）
+        fs.writeFileSync(path.join(tree.path, 'src', 'app.ts'), 'real source change\n')
+        fs.writeFileSync(path.join(tree.path, 'src', 'build', 'keep.ts'), 'modified deep same-name file\n')
+        fs.writeFileSync(path.join(tree.path, 'src', 'build', 'ok.ts'), 'new deep same-name file\n')
+        fs.mkdirSync(path.join(tree.path, 'node_modules', 'left-pad'), { recursive: true })
+        fs.writeFileSync(path.join(tree.path, 'node_modules', 'left-pad', 'index.js'), 'junk\n')
+        fs.mkdirSync(path.join(tree.path, 'dist'), { recursive: true })
+        fs.writeFileSync(path.join(tree.path, 'dist', 'out.js'), 'junk\n')
+        fs.mkdirSync(path.join(tree.path, 'build'), { recursive: true })
+        fs.writeFileSync(path.join(tree.path, 'build', 'out.js'), 'junk\n')
+        fs.mkdirSync(path.join(tree.path, '__pycache__'), { recursive: true })
+        fs.writeFileSync(path.join(tree.path, '__pycache__', 'x.pyc'), 'junk\n')
+        fs.writeFileSync(path.join(tree.path, 'debug.pyc'), 'junk\n')
+        const landed = await commitAllDetailed(tree.path, 'gen_excl_owner', tree.metadata)
+        check(landed.committed === true && landed.failed === false, `${label} commitAllDetailed 落盘成功（got ${JSON.stringify(landed)}）`)
+        const branchFiles = g('ls-tree', '-r', '--name-only', tree.branch)
+        check(branchFiles.includes('src/app.ts'), `${label} 真实源码改动已提交进分支`)
+        check(branchFiles.includes('src/build/ok.ts'), `${label} 深层同名目录新文件照常提交（排除只作用于根目录）`)
+        check(branchFiles.includes('src/build/keep.ts') && g('show', `${tree.branch}:src/build/keep.ts`).includes('modified'), `${label} 深层同名目录下追踪文件的改动已提交`)
+        check(!branchFiles.includes('node_modules/left-pad/index.js'), `${label} 根目录 node_modules 未提交`)
+        check(!branchFiles.includes('dist/out.js'), `${label} 根目录 dist 未提交`)
+        check(!branchFiles.includes('build/out.js'), `${label} 根目录 build 未提交`)
+        check(!branchFiles.includes('__pycache__/x.pyc'), `${label} 根目录 __pycache__ 未提交`)
+        check(!branchFiles.includes('debug.pyc'), `${label} *.pyc 未提交`)
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+      }
+    }
+    // 变体 A：.gitignore 含这些目录（原始 bug 形态——旧字面排除写法在此 exit 1 拒绝落盘；
+    // 锚定写法只忽略根目录，深层同名目录不背锅）
+    await runGeneratedExcludesVariant('gitignore-covered', '/node_modules\n/dist\n/build\n/__pycache__\n')
+    // 变体 B：.gitignore 不含这些目录 → 生成物仍被排除，深层同名新文件照常提交
+    await runGeneratedExcludesVariant('no-gitignore-coverage', '*.log\n')
+    console.log('  OK GENERATED_EXCLUDES 落盘回归：两变体落盘成功，根目录生成物不进分支，深层同名目录不受影响')
   }
   console.log('\nWORKTREE LIFECYCLE SMOKE PASSED')
 } finally {

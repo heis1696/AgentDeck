@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { Minus, Plus, RotateCcw, Search, Settings2, X } from 'lucide-react'
-import type { GitStatusEntry, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import type { GitConflictMarker, GitStatusEntry, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { AgentSelect, cancel, expectedRevision, sameRevision, showError, type GitActions } from './controls'
+import { AgentSelect, cancel, expectedRevision, sameRevision, showError, type GitActions, type GitFailure } from './controls'
+import { ConflictMarkerDialog } from './ConflictResolver'
 import { GitFileList, type GitFileListEntry } from './GitFileList'
 import type { GitMenuItem } from './GitContextMenu'
 import { absoluteGitFilePath, copyGitDiff, copyGitText, formatFileConfirmBody, gitFileName, revealGitFile } from './gitFileActions'
@@ -46,6 +47,7 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   const [amendHead, setAmendHead] = useState<string>()
   const [draft, setDraft] = useState('')
   const [configFailure, setConfigFailure] = useState(false)
+  const [markerRequest, setMarkerRequest] = useState<GitConflictMarker[]>()
   const [filter, setFilter] = useState('')
   const pane = useRef<HTMLDivElement>(null)
   const filterInput = useRef<HTMLInputElement>(null)
@@ -150,25 +152,37 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
     }
   }
 
-  async function submit() {
+  async function submit(allowConflictMarkers = false) {
     if (!canCommit || !writeAllowed()) return
-    if (amend && !await actions.confirmIfActive('修正上次提交？', '将本次已暂存改动合并进最近一次本地提交。', '继续提交')) return
+    if (!allowConflictMarkers && amend && !await actions.confirmIfActive('修正上次提交？', '将本次已暂存改动合并进最近一次本地提交。', '继续提交')) return
     if (!writeAllowed()) return
+    // 提交时回传 stagedToken 确认提交的就是用户看到的内容；自动暂存路径的暂存区会变化，无法核对
+    const stagedToken = !autoStageMode && status.stagedToken ? status.stagedToken : undefined
+    const askMarkers = (failed: GitFailure) => {
+      if (failed.markerFiles?.length) setMarkerRequest(failed.markerFiles)
+    }
     if (autoStageMode) {
       const files = pending.map(entry => entry.path)
+      let failure: GitFailure | undefined
       const result = await run(async () => {
-        const staged = await api.stage({ ...head, files })
+        const staged = await api.stage({ ...head, files, ...(allowConflictMarkers ? { allowConflictMarkers: true } : {}) })
         if (!staged.ok) return staged
-        return api.commit({ ...head, message, amend: false })
-      }, { expectedStatus: status, label: `正在暂存全部 (${files.length} 个文件) 并提交…` })
+        return api.commit({ ...head, message, amend: false, ...(allowConflictMarkers ? { allowConflictMarkers: true } : {}) })
+      }, { expectedStatus: status, label: `正在暂存全部 (${files.length} 个文件) 并提交…`, onFailure: failed => { failure = failed } })
+      if (!result && failure) { askMarkers(failure); return }
       if (result && live.current) {
         setMessage(''); setAmendHead(undefined)
         ui.toast.success(`已自动暂存 ${files.length} 个文件并提交 ${result.shortSha} · ${result.summary}`)
       }
       return
     }
-    const result = await run(() => api.commit({ ...head, message, amend, ...(merging ? { expectedMergeHeadSha: merging.headSha } : {}) }),
-      { expectedStatus: status, label: merging ? '正在提交合并…' : amend ? '正在修正上次提交…' : '正在提交改动…' })
+    let failure: GitFailure | undefined
+    const result = await run(() => api.commit({ ...head, message, amend,
+      ...(merging ? { expectedMergeHeadSha: merging.headSha } : {}),
+      ...(stagedToken ? { expectedStagedToken: stagedToken } : {}),
+      ...(allowConflictMarkers ? { allowConflictMarkers: true } : {}) }),
+      { expectedStatus: status, label: merging ? '正在提交合并…' : amend ? '正在修正上次提交…' : '正在提交改动…', onFailure: failed => { failure = failed } })
+    if (!result && failure) { askMarkers(failure); return }
     if (result && live.current) {
       if (!merging) setOrdinaryMessage('')
       setAmendHead(undefined)
@@ -221,9 +235,17 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
       const selected = selectedEntries(paths)
       const files = operationPaths(selected)
       if (!files.length || selected.some(entry => entry.conflicted) || !writeAllowed()) return
+      // 单文件暂存/取消暂存后，把焦点移到相邻文件，方便连续处理（run 返回前已完成刷新）
+      const focusIndex = paths.length === 1 ? entries.findIndex(entry => entry.path === paths[0]) : -1
       await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }), {
         refreshScope: 'index', expectedStatus: status, label: index ? `正在取消暂存 ${files.length} 个文件…` : `正在暂存 ${files.length} 个文件…`
       })
+      if (focusIndex >= 0 && pane.current) {
+        const nextPath = entries[focusIndex + 1]?.path ?? entries[focusIndex - 1]?.path
+        if (nextPath) for (const row of pane.current.querySelectorAll<HTMLElement>('[role="option"][data-path]')) {
+          if (row.getAttribute('data-path') === nextPath) { row.focus(); break }
+        }
+      }
     }
     function discardSelected(paths: string[]) {
       const selected = selectedEntries(paths)
@@ -392,6 +414,9 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
         {needsConfig && <div className="gw-notice" role="status">Git 助手尚未配置可用的 API 预设。
           <button className="gw-btn gw-btn-sm" onClick={() => ui.navigate('agents')}>前往 Agent 管理配置 Git 助手</button>
         </div>}
+        {status.detached && <div className="gw-notice" role="status">当前不在任何分支上（分离 HEAD）。在这里提交，切换分支后不容易找回，建议先新建分支。
+          <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch()}>新建分支</button>
+        </div>}
         <div className="gw-commit-card">
           <textarea aria-label="提交说明" maxLength={16384} disabled={disabled || !!draft} placeholder={draft ? 'Git 助手正在起草…' : '输入提交说明…'} value={message}
             onChange={event => setMessage(event.target.value)} onKeyDown={event => {
@@ -438,5 +463,9 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
         </div>
       </aside>
     </div>
+    {markerRequest && <ConflictMarkerDialog request={{ files: markerRequest, proceedLabel: merging ? '仍要提交合并' : '仍要提交' }}
+      onClose={() => setMarkerRequest(undefined)}
+      onGo={file => { setMarkerRequest(undefined); onSelect({ file, scope: 'unstaged' }) }}
+      onProceed={() => { setMarkerRequest(undefined); void submit(true) }} />}
   </div>
 }

@@ -158,7 +158,126 @@
   .gw-changes-diff .gw-find input[type=search] { flex: 1; }
 }
 
+/* 冲突解决区：文件列表 + 双方版本对照（视觉基准 docs/preview/git-conflict-v7.html） */
+.gw-conflict .gw-resolver {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  gap: var(--space-2);
+  margin-block-start: var(--space-1);
+}
+.gw-resolver-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-block-size: 46vh;
+  overflow: auto;
+  padding-inline-end: var(--space-1);
+  border-inline-end: 1px solid var(--border);
+}
+.gw-resolver-file {
+  display: block;
+  inline-size: 100%;
+  min-inline-size: 0;
+  text-align: start;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+}
+.gw-resolver-file:hover { background: var(--bg-hover); }
+.gw-resolver-file[aria-selected="true"] { background: var(--bg-selected); }
+.gw-resolver-file .gw-clip { display: block; color: var(--text); font-weight: 600; }
+.gw-resolver-file small { display: block; color: var(--text-faint); font-size: var(--text-caption); }
+.gw-resolver-main { display: flex; flex-direction: column; gap: var(--space-2); min-inline-size: 0; }
+.gw-resolver-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.gw-resolver-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.gw-resolver-col { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; }
+.gw-resolver-col + .gw-resolver-col { border-inline-start: 1px solid var(--border); }
+.gw-resolver-cap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+.gw-resolver-cap b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
+.gw-resolver-cap-hint { color: var(--text-faint); font-weight: 400; font-size: var(--text-caption); }
+.gw-resolver-cap button { margin-inline-start: auto; flex: none; }
+.gw-resolver-code {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.65;
+  background: var(--bg-inset);
+  color: var(--text);
+  min-block-size: 8rem;
+  max-block-size: 40vh;
+  overflow: auto;
+  white-space: pre;
+  user-select: text;
+}
+.gw-resolver-code mark { display: block; color: inherit; background: var(--status-queued-bg); }
+.gw-resolver-state { padding: var(--space-3); color: var(--text-dim); }
+.gw-resolver-note { color: var(--text-dim); font-size: var(--text-caption); }
+
+/* status.markerFiles 提示条 */
+.gw-marker-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-1) 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+/* 冲突标记残留确认弹窗 */
+.gw-marker-dialog .gw-marker-list {
+  margin: var(--space-2) 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-block-size: 12rem;
+  overflow: auto;
+}
+.gw-marker-dialog .gw-marker-list li { display: flex; align-items: center; gap: var(--space-2); min-inline-size: 0; }
+
+/* 超长文件列表窗口化渲染：固定行高保证占位高度与真实行一致 */
+.gw-file-list.is-virtual .gw-file-row {
+  flex: none;
+  block-size: var(--control-sm);
+  min-block-size: 0;
+  padding-block: 0;
+}
+
+@media (max-width: 64rem) {
+  .gw-conflict .gw-resolver { grid-template-columns: 1fr; }
+  .gw-resolver-list {
+    max-block-size: 10rem;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--border);
+    padding-inline-end: 0;
+    padding-block-end: var(--space-1);
+  }
+}
+@media (max-width: 48rem) {
+  .gw-resolver-cols { grid-template-columns: 1fr; }
+  .gw-resolver-col + .gw-resolver-col { border-inline-start: 0; border-block-start: 1px solid var(--border); }
+}
+
 .gw-changes-pane :is(.gw-file-list, .gw-file-row, .gw-btn, .gw-input, select, [role="separator"], input[type="checkbox"]):focus-visible,
+.gw-resolver-list :is(button, [role="option"]):focus-visible,
 .gw-changes-diff :is(.gw-btn, .gw-input, .gw-diff-scroll, .gw-line-select):focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-inset);

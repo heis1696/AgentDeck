@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 任务交付审查 v7</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button{font:inherit;color:var(--text);background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:5px 11px;cursor:pointer}
+button:hover{border-color:var(--border-strong)}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+button.ghost{background:transparent;border-color:transparent;color:var(--text-dim)}
+.demo{display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid var(--border);color:var(--text-faint);align-items:center}
+.demo button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.layout{display:grid;grid-template-columns:300px minmax(0,1fr);height:calc(100vh - 47px)}
+.queue{border-right:1px solid var(--border);overflow:auto;padding:8px}
+.group{display:flex;align-items:center;gap:6px;padding:10px 8px 4px;color:var(--text-dim);font-size:12px;font-weight:600}
+.group .count{color:var(--text-faint);font-weight:400}
+.group button{margin-left:auto;font-size:12px;padding:2px 8px;font-weight:400}
+.item{display:grid;grid-template-columns:8px minmax(0,1fr);gap:0 9px;width:100%;text-align:left;border:0;background:transparent;border-radius:6px;padding:7px 8px}
+.item:hover{background:var(--bg-hover)}
+.item[aria-pressed=true]{background:var(--bg-selected)}
+.dot{width:8px;height:8px;border-radius:50%;margin-top:6px;background:var(--text-faint)}
+.dot.need{background:var(--status-queued)}
+.dot.check{background:var(--accent)}
+.dot.done{background:var(--status-done)}
+.item b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item small{grid-column:2;color:var(--text-faint);font-size:12px}
+.main{display:flex;flex-direction:column;min-width:0;overflow:auto}
+.head{padding:14px 18px 12px}
+.title{display:flex;align-items:center;gap:8px}
+.title strong{font-size:15px;font-weight:600}
+.title button{margin-left:auto}
+.verdict{margin:10px 0 2px;font-size:14px;font-weight:600}
+.verdict.need{color:var(--status-queued-fg)}
+.verdict.check{color:var(--accent)}
+.verdict.done{color:var(--status-done-fg)}
+.why{color:var(--text-dim);max-width:72ch}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.actions select{font:inherit;color:var(--text);background:var(--bg-inset);border:1px solid var(--border);border-radius:6px;padding:5px 8px}
+.hint{color:var(--text-faint);font-size:12px;margin-top:8px}
+.files{border-top:1px solid var(--border)}
+.filehead,.file{display:grid;grid-template-columns:22px 20px minmax(0,1fr) 190px 90px;gap:8px;align-items:center;padding:6px 18px}
+.filehead{color:var(--text-faint);font-size:12px;border-bottom:1px solid var(--border-subtle)}
+.file:hover{background:var(--bg-hover)}
+.file.sel{background:var(--bg-selected)}
+.file code{font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file .m{color:var(--accent);font-weight:600}
+.ok{color:var(--status-done-fg)}.warn{color:var(--status-queued-fg)}.dim{color:var(--text-dim)}
+.meta{padding:10px 18px;color:var(--text-faint);font-size:12px;border-top:1px solid var(--border-subtle)}
+.meta code{font-family:Consolas,monospace;color:var(--text-dim)}
+[hidden]{display:none!important}
+@media(max-width:820px){.layout{grid-template-columns:1fr;height:auto}.queue{border-right:0;border-bottom:1px solid var(--border);max-height:240px}.filehead,.file{grid-template-columns:22px 20px minmax(0,1fr) 120px}.filehead>:last-child,.file>:last-child{display:none}}
+</style>
+<div class="demo">预览状态
+  <button aria-pressed="true" data-v="partial">部分未合入</button>
+  <button aria-pressed="false" data-v="likely">看起来已合入</button>
+  <button aria-pressed="false" data-v="landed">已合入</button>
+</div>
+<div class="layout">
+  <aside class="queue" aria-label="任务交付">
+    <div class="group">需要处理 <span class="count">2</span></div>
+    <button class="item" aria-pressed="true"><i class="dot need"></i><b>配额小窗连续列表</b><small>7 个文件，都未完整合入</small></button>
+    <button class="item"><i class="dot need"></i><b>订阅额度按模型显示</b><small>2 个文件，都未完整合入</small></button>
+    <div class="group">待你确认 <span class="count">1</span></div>
+    <button class="item"><i class="dot check"></i><b>Git 首屏加载优化</b><small>内容都能在 main 找到</small></button>
+    <div class="group">已合入，可清理 <span class="count">6</span><button>全部清理</button></div>
+    <button class="item"><i class="dot done"></i><b>更新提示卡片</b><small>4 个文件都已在 main</small></button>
+    <button class="item"><i class="dot done"></i><b>扩展中心扫描</b><small>任务没有产生改动</small></button>
+  </aside>
+  <main class="main">
+    <section class="head" data-s="partial">
+      <div class="title"><strong>配额小窗连续列表</strong><button class="ghost">打开原任务</button></div>
+      <div class="verdict need">7 个文件都还没有完整合入 main</div>
+      <div class="why">部分内容已通过其他提交进入 main。主工作区有未提交改动，合入时会保留。</div>
+      <div class="actions"><button class="primary">合入选中的 7 个文件</button><button>派 Agent 合入</button><select aria-label="执行 Agent"><option>默认执行 Agent</option></select><button class="ghost">不需要了</button></div>
+      <div class="hint">只写入工作区，不提交。2 个文件会留下冲突标记，原内容会先备份。</div>
+    </section>
+    <section class="head" data-s="likely" hidden>
+      <div class="title"><strong>Git 首屏加载优化</strong><button class="ghost">打开原任务</button></div>
+      <div class="verdict check">看起来已经合入 main</div>
+      <div class="why">这份交付新增的 219 行都能在 main 当前内容里找到，但提交记录对不上，请点开文件确认。</div>
+      <div class="actions"><button class="primary">确认已合入并清理</button><button>派 Agent 核对</button><button class="ghost">仍要合入</button></div>
+    </section>
+    <section class="head" data-s="landed" hidden>
+      <div class="title"><strong>更新提示卡片</strong><button class="ghost">打开原任务</button></div>
+      <div class="verdict done">已合入 main，可以清理</div>
+      <div class="why">4 个文件都与 main 一致，或曾以同样内容进入 main 后又被继续修改。</div>
+      <div class="actions"><button class="primary">清理分支与工作树</button></div>
+    </section>
+    <section class="files">
+      <div class="filehead"><input type="checkbox" checked aria-label="全选"><span></span><span>文件</span><span>在 main 中</span><span>合入预演</span></div>
+      <div class="file sel"><input type="checkbox" checked><span class="m">M</span><code>src/renderer/src/polish/quota-widget.css</code><span class="warn">找到 1 / 21 行</span><span class="warn">有冲突</span></div>
+      <div class="file"><input type="checkbox" checked><span class="m">M</span><code>src/renderer/src/components/usage/QuotaMatrix.tsx</code><span class="warn">找到 25 / 51 行</span><span class="warn">有冲突</span></div>
+      <div class="file"><input type="checkbox" checked><span class="m">M</span><code>src/renderer/src/polish/usage.css</code><span class="warn">没有找到</span><span class="dim">可直接合入</span></div>
+      <div class="file"><input type="checkbox"><span class="m">M</span><code>src/renderer/src/App.tsx</code><span class="ok">内容一致</span><span class="dim">无需处理</span></div>
+      <div class="file"><input type="checkbox"><span class="m">M</span><code>src/main/git-ui/commit.ts</code><span class="ok">合入后又有修改</span><span class="dim">无需处理</span></div>
+    </section>
+    <div class="meta">来源 <code>agentdeck/t_my1spm54_358b1abf27ae_c17</code>，对比 <code>main 09ed8fa</code></div>
+  </main>
+</div>
+<script>
+document.querySelectorAll('.demo button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.demo button').forEach(x=>x.setAttribute('aria-pressed',x===b))
+  document.querySelectorAll('[data-s]').forEach(s=>s.hidden=s.dataset.s!==b.dataset.v)
+})
+</script>
+</html>

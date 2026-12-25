@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
-  GitAiCommitMsgInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput,
+  GitAiCommitMsgInput, GitApplyDeliveryInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput,
   GitChangedEvent, GitClearStaleLockData, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
-  GitConflictActionInput, GitConflictResolveSideInput, GitCredentialDeleteInput, GitCredentialEntry,
+  GitConflictActionInput, GitConflictResolveSideInput, GitConflictVersionsRequest, GitCredentialDeleteInput, GitCredentialEntry,
   GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput,
   GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
@@ -14,7 +14,9 @@ import type {
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
 import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
 import { commitChanges, conflictAbort, conflictContinue, conflictResolveSide, discardFiles, stageFiles, unstageFiles, type WriteContext } from './commit'
+import { getConflictVersions } from './conflict'
 import { GitCredentialVault, type GitCredentialCrypto } from './credentials'
+import { applyDelivery } from './delivery'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
 import { clearStaleIndexLock, detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
@@ -292,6 +294,10 @@ export class GitWorkbenchService implements GitUiBridge {
     return this.write(input, 'dismiss-integration', (_write, ctx) => dismissIntegration(this.ports, ctx.repoDir, input))
   }
 
+  applyDelivery(input: GitApplyDeliveryInput) {
+    return this.write(input, 'apply-delivery', (_write, ctx) => applyDelivery(this.ports, ctx, input))
+  }
+
   private write<T>(input: { dir: string; expectedHeadSha?: string; expectedBranch?: string }, reason: string,
     action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>,
     options?: { trackWrite?: boolean }) {
@@ -321,7 +327,8 @@ export class GitWorkbenchService implements GitUiBridge {
           gitDir: ctx.gitDir,
           git: (args, opts) => runGitStream(ctx.dir, args, { output: this.ports.output, ...opts, repoDir: ctx.repoDir }),
           trashFile: this.deps.trashItem,
-          conflictKind: () => detectConflict(ctx.gitDir)
+          conflictKind: () => detectConflict(ctx.gitDir),
+          output: this.ports.output
         }
         if (!trackWrite) {
           try { return await action(write, ctx) } finally { this.notifyRepoChanged(ctx.repoDir, reason) }
@@ -348,6 +355,7 @@ export class GitWorkbenchService implements GitUiBridge {
     return this.write(input, 'clear-stale-lock', (_write, ctx) => clearStaleIndexLock(ctx))
   }
   conflictResolveSide(input: GitConflictResolveSideInput) { return this.write(input, 'resolve', ctx => conflictResolveSide(ctx, input)) }
+  conflictVersions(input: GitConflictVersionsRequest) { return this.run(async () => getConflictVersions(await this.context(input.dir), input)) }
   conflictContinue(input: GitConflictActionInput) { return this.write(input, 'continue', ctx => conflictContinue(ctx, input)) }
   conflictAbort(input: GitConflictActionInput) { return this.write(input, 'abort', ctx => conflictAbort(ctx, input)) }
   sync(input: GitSyncInput) {

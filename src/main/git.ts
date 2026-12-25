@@ -4948,6 +4948,13 @@ export interface CommitAllResult {
   reason: string
 }
 
+/** 常见生成物的排除规则。首字母写成 [x] 通配：字面路径命中 .gitignore 时 `git add` 会以 exit 1 拒绝，
+ *  导致装过依赖的隔离树无法落盘；通配形式不触发该检查，排除范围不变。 */
+export const GENERATED_EXCLUDES: readonly string[] = [
+  ...['[_]_pycache__', '[n]ode_modules', '[d]ist', '[b]uild'].flatMap(name => [`:(exclude,glob)${name}`, `:(exclude,glob)${name}/**`]),
+  ':(exclude)*.pyc'
+]
+
 /** 把 workdir 里所有改动（含未跟踪）提交到当前分支；agent 身份。
  *  稀疏树必须 `add -A --sparse`：cone 外的队员成果会被 skip-worktree 位拦下——git 2.49
  *  实测不带该旗标整个 add 以 exit 1 拒收（范围内改动也一起进不了提交，调用方再无视
@@ -4982,10 +4989,10 @@ async function commitManagedChanges(workdir: string, taskId: string, expected?: 
   if (!statusProbe.stdout.trim()) return { committed: false, failed: false, reason: '' }
   const sparse = await isSparseWorktree(workdir)
   // 排除常见生成物（worker 运行时产生的缓存/构建产物）；此 git 不支持 :! 简写，用长格式
-  const added = await runGit(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ':(exclude)__pycache__', ':(exclude)*.pyc', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)build'], statusTimeout, undefined, true)
+  const added = await runGit(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ...GENERATED_EXCLUDES], statusTimeout, undefined, true)
   let addedFinal = added
   if (!addedFinal.ok && isGitLockError(addedFinal)) {
-    addedFinal = await runGitWithLockRetry(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ':(exclude)__pycache__', ':(exclude)*.pyc', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)build'], statusTimeout, undefined, true)
+    addedFinal = await runGitWithLockRetry(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ...GENERATED_EXCLUDES], statusTimeout, undefined, true)
   }
   if (!addedFinal.ok) return { committed: false, failed: true, reason: gitError(addedFinal) }
   const staged = await runGitWithLockRetry(workdir, [...perf, 'diff', '--cached', '--name-only'], statusTimeout, readOnlyGitEnv(), true)
@@ -5803,7 +5810,7 @@ async function deleteBranchAtExpectedSha(workdir: string, name: string, expected
  *  目录与 git 注册保留、HEAD detach 解绑分支占用（分支生命周期由调用方决定）、元数据挂池标记，下一次派单换基线秒级复用。 */
 export async function reclaimWorktree(
   wtDir: string,
-  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; expectedBranch?: string; beforeReclaim?: (wtDir: string) => Promise<boolean>; beforeRemoveAttempt?: () => Promise<string | null> } = {}
+  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; expectedBranch?: string; allowDetached?: boolean; beforeReclaim?: (wtDir: string) => Promise<boolean>; beforeRemoveAttempt?: () => Promise<string | null> } = {}
 ): Promise<WorktreeCleanupResult> {
   return withWorktreePathLock(wtDir, () => reclaimWorktreeUnlocked(wtDir, options))
 }
@@ -5820,6 +5827,8 @@ async function reclaimWorktreeUnlocked(
     expectedOwnerTaskId?: string
     expectedGenerationId?: string
     expectedBranch?: string
+    /** 允许树处于分离 HEAD；调用方须在 beforeRemoveAttempt 中自行核对检出状态 */
+    allowDetached?: boolean
     beforeReclaim?: (wtDir: string) => Promise<boolean>
     beforeRemoveAttempt?: () => Promise<string | null>
   } = {}
@@ -5861,7 +5870,7 @@ async function reclaimWorktreeUnlocked(
       repoDir,
       wtDir,
       expectedGenerationId,
-      metadata?.cleanupStatus === 'pooled' ? undefined : metadata?.branch || undefined
+      metadata?.cleanupStatus === 'pooled' || options.allowDetached ? undefined : metadata?.branch || undefined
     )
     if (generationMismatch) return { ok: false, status: 'retained', path: wtDir, reason: generationMismatch }
   }
@@ -5942,7 +5951,7 @@ async function reclaimWorktreeUnlocked(
               repoDir,
               wtDir,
               expectedGenerationId,
-              metadata?.cleanupStatus === 'pooled' ? undefined : metadata?.branch || undefined
+              metadata?.cleanupStatus === 'pooled' || options.allowDetached ? undefined : metadata?.branch || undefined
             )
             if (g) return g
           }

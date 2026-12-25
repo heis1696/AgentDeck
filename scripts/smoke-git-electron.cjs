@@ -48,6 +48,7 @@ if (!process.versions.electron) {
     const click = async selector => {
       const point = await evaluate(`(() => {
         const node = document.querySelector(${JSON.stringify(selector)})
+        if (!node) return false
         const rect = node.getBoundingClientRect()
         const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2)
         return node.contains(document.elementFromPoint(x, y)) && { x, y }
@@ -80,18 +81,18 @@ if (!process.versions.electron) {
         await capture(`${width}-${theme}`)
         assert.ok(await evaluate(`document.documentElement.scrollWidth <= window.innerWidth && !!document.querySelector('.gw-sidebar') === ${width >= 960}`))
         await click('.gw-review-link')
-        await ready(`document.querySelector('.gw-review')?.textContent.includes('历史待确认')`)
-        assert.ok(await evaluate(`document.querySelector('.gw-review .gw-btn-primary').disabled`))
+        await ready(`document.querySelector('.gw-review')?.textContent.includes('还没有完整合入')`)
+        assert.ok(await evaluate(`!document.querySelector('.gw-review .gw-btn-primary').disabled`), '主工作区有改动时仍可合入')
         await capture(`${width}-${theme}-review`)
         await click('.gw-tabs > :nth-child(2) button')
         await ready(`!!document.querySelector('.gw-working:not([hidden]) .gw-file-row')`)
       }
     }
-    await click('.gw-repo-tools > button')
+    await click('.gw-repo-tools button')
     await ready(`!!document.querySelector('.gw-sidebar')`)
     await click('.gw-task-branch')
     await ready(`!document.querySelector('.gw-sidebar') && !!document.querySelector('.gw-review')`)
-    await click('.gw-repo-tools button[aria-pressed]')
+    await click('.gw-repo-tools > :last-child button')
     await ready(`document.querySelectorAll('.gw-repo-review-btn').length === 2`)
     await capture('780-light-repositories')
     await click('.gw-repo-card[data-repo-dir="/fixture/tools"] .gw-repo-review-btn')
@@ -118,8 +119,19 @@ function installBridge() {
     integrations: async repoDir => ok({ repoDir, currentBranch: branch, currentHeadSha: headSha, mainDirty: true, items: [{
       taskId: 'search', taskTitle: '改进仓库搜索与历史筛选', issueIdentifier: 'AD-42', taskStatus: 'done', kind: 'integration',
       branch: 'agentdeck/task-search', targetBranch: branch, sourceSha: 'b'.repeat(40), targetSha: headSha, mergeBaseSha: 'c'.repeat(40),
-      preflight: 'identical', aheadCount: 2, needsMerge: true, changedFiles: [{ path: file, status: 'M' }]
-    }] }),
+      preflight: 'conflict', aheadCount: 2, needsMerge: true, changedFiles: [{ path: file, status: 'M' }],
+      delivery: { verdict: 'partial', baseSha: 'c'.repeat(40), snapshotSha: 'b'.repeat(40), includesUncommitted: true, files: [
+        { path: file, status: 'M', state: 'partial', matchedLines: 25, totalLines: 51, merge: 'conflict', workspaceDirty: true },
+        { path: 'src/styles/search.css', status: 'M', state: 'missing', matchedLines: 0, totalLines: 24, merge: 'clean' },
+        { path: 'src/index.ts', status: 'A', state: 'identical' }
+      ] }
+    }, ...['landed', 'likely-landed'].map(verdict => ({
+      taskId: verdict, taskTitle: verdict === 'landed' ? '更新提示卡片' : '首屏加载优化', taskStatus: 'done', kind: 'integration', branch: 'agentdeck/t_' + verdict,
+      targetBranch: branch, sourceSha: 'd'.repeat(40), targetSha: headSha, aheadCount: 1, needsMerge: false, archived: verdict === 'landed', changedFiles: [{ path: file, status: 'M' }],
+      delivery: { verdict, baseSha: 'c'.repeat(40), snapshotSha: 'd'.repeat(40), includesUncommitted: false, files: [{ path: file, status: 'M', state: verdict === 'landed' ? 'identical' : 'contained', matchedLines: 9, totalLines: 9 }] }
+    }))] }),
+    applyDelivery: async () => ok({ applied: [], skipped: [], conflictFiles: [], message: '' }),
+    dismissIntegration: async () => ok({ updatedTaskIds: [], message: '' }),
     onChanged: listen, onOutput: listen, outputList: async () => ok([]),
     diff: async request => ok({ ...request, diff: '@@ -1,2 +1,2 @@\n-const limit = 20\n+const limit = 40\n return limit\n', additions: 1, deletions: 1 })
   } }

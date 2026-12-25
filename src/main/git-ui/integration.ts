@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import {
   parsePorcelainV2Z,
   sanitizeGitOutput,
-  type GitChangedFileSummary,
+  type GitApplyDeliveryInput,
+  type GitDeliveryReport,
   type GitDismissIntegrationData,
   type GitDismissIntegrationInput,
   type GitIntegrationWorktreeItem,
@@ -24,7 +25,7 @@ import type { readPorcelain } from './status'
 import type { IntegrationInfo, Task } from '../../shared/types'
 import {
   acquireWorktreeDeleteLock,
-  deleteBranch,
+  isBranchCheckedOut,
   inspectWorktrees,
   isIntegrationBranch,
   isLegacyMislabeledIntegrationBranch,
@@ -40,6 +41,7 @@ import type { TaskMergeToBaseOptions } from '../auto-merge'
 import type { IssueStore } from '../issue-store'
 import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
+import { deliverySnapshot, deliveryStatus, inspectDelivery, type InspectDeliveryInput } from './delivery'
 import { runGitStream } from './exec'
 import type { GitOutput } from './output'
 
@@ -229,7 +231,7 @@ async function mapLimited<Input, Output>(values: readonly Input[], transform: (v
   return results
 }
 
-async function gitRead(_deps: IntegrationDeps, repoDir: string, cwd: string, args: string[], pending?: ReturnType<typeof readPorcelain>): Promise<string> {
+async function gitRead(repoDir: string, cwd: string, args: string[], pending?: ReturnType<typeof readPorcelain>): Promise<string> {
   const result = await (pending ?? runGitStream(cwd, args, { repoDir, maxBytes: READ_LIMIT }))
   if (!result.ok || result.truncated) {
     const detail = result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'
@@ -274,27 +276,6 @@ function parseBranches(raw: string): Map<string, string> {
   return branches
 }
 
-function parseChangedFiles(raw: string): GitChangedFileSummary[] {
-  if (!raw) return []
-  const fields = raw.split('\0')
-  if (fields.pop() !== '') throw new ReadError('文件清单不完整', 'git-failed')
-  const files: GitChangedFileSummary[] = []
-  for (let index = 0; index < fields.length;) {
-    const status = fields[index++]
-    if (!/^[A-Z][0-9]*$/.test(status) || index >= fields.length) {
-      throw new ReadError('无法解析文件清单', 'git-failed')
-    }
-    let filePath = fields[index++]
-    if (status.startsWith('R') || status.startsWith('C')) {
-      if (index >= fields.length) throw new ReadError('重命名文件清单不完整', 'git-failed')
-      filePath = fields[index++]
-    }
-    if (!filePath) throw new ReadError('文件清单包含空路径', 'git-failed')
-    files.push({ status, path: filePath })
-  }
-  return files
-}
-
 function ignoredUntracked(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/')
   return normalized.endsWith('.pyc') || normalized.split('/').some((segment) => IGNORED_UNTRACKED_SEGMENTS.has(segment))
@@ -303,21 +284,6 @@ function ignoredUntracked(filePath: string): boolean {
 function isDirty(status: ParsedPorcelainV2): boolean {
   return status.staged.length > 0 || status.unstaged.length > 0
     || status.untracked.some((entry) => !ignoredUntracked(entry.path))
-}
-
-function withWorktreeChanges(files: GitChangedFileSummary[], status: ParsedPorcelainV2): GitChangedFileSummary[] {
-  const byPath = new Map(files.map((file) => [file.path, file]))
-  for (const entry of [...status.staged, ...status.unstaged, ...status.untracked]) {
-    const code = entry.conflicted ? 'U' : entry.untracked ? '?' : entry.unstaged || entry.staged
-    if (entry.origPath) byPath.delete(entry.origPath)
-    if (code) byPath.set(entry.path, { status: code, path: entry.path })
-  }
-  return [...byPath.values()]
-}
-
-function appendNote(...notes: Array<string | undefined>): string | undefined {
-  const text = notes.filter(Boolean).join('；')
-  return text || undefined
 }
 
 function taskDetails(deps: IntegrationDeps, task: Task | undefined, taskId: string): Pick<GitIntegrationWorktreeItem, 'taskId' | 'issueId' | 'issueIdentifier' | 'taskTitle' | 'taskStatus'> {
@@ -430,344 +396,268 @@ async function filterRepoTasks(tasks: readonly Task[], rootKey: string, commonKe
   return new Map(tasks.filter((task) => repoDirs.get(task.worktree?.repoDir || task.workdir)).map((task) => [task.id, task]))
 }
 
-export async function countPendingIntegrations(root: string, common: string, tasks: readonly Task[]): Promise<number | undefined> {
-  if (!tasks.some((task) => pendingSources(task).length > 0)) return 0
-  const head = (await readFile(path.join(common, 'HEAD'), 'utf8')).trim().match(/^ref: refs\/heads\/(.+)$/)?.[1]
-  if (!head || isIntegrationBranch(head)) return 0
-  const [headProbe, refs] = await Promise.all([
-    runGitStream(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { maxBytes: 1024 }),
-    runGitStream(root, ['for-each-ref', '--no-merged', 'HEAD', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/'], { maxBytes: READ_LIMIT })
-  ])
-  if (headProbe.truncated || (!headProbe.ok && headProbe.code !== 1)) return undefined
-  const targetSha = headProbe.ok ? headProbe.stdout.trim().toLowerCase() : ''
-  if (!targetSha || !OID_PATTERN.test(targetSha)) return 0
-  if (!refs.ok || refs.truncated) return undefined
-  let unmerged: Map<string, string>
-  try {
-    unmerged = parseBranches(refs.stdout)
-  } catch {
-    return undefined
-  }
-  if (!unmerged.size) return 0
-
-  const relevantCandidates = tasks.filter((task) => {
-    for (const branch of unmerged.keys()) {
-      if (taskReferencesBranch(task, branch)) return true
-    }
-    return false
-  })
-  if (!relevantCandidates.length) return 0
-
-  const canonicalRoot = await realpath(root).catch(() => path.resolve(root))
-  const canonicalCommon = await realpath(common).catch(() => path.resolve(common))
-  const repoTasks = await filterRepoTasks(relevantCandidates, sharedPathKey(canonicalRoot), sharedPathKey(canonicalCommon))
-  if (!repoTasks.size) return 0
-
-  const repoTaskList = [...repoTasks.values()]
-  const pendingBranches: Array<[string, string]> = []
-  for (const [branch, sourceSha] of unmerged) {
-    const resolved = resolveBranchCandidate(branch, repoTaskList)
-    if (resolved?.pending) pendingBranches.push([branch, sourceSha])
-  }
-  if (!pendingBranches.length) return 0
-
-  const preflights = await mapLimited(pendingBranches, ([, sourceSha]) => inspectIntegrationHistory(root, targetSha, sourceSha))
-  return preflights.filter((p) => p.preflight !== 'merged' && p.preflight !== 'equivalent' && p.preflight !== 'identical').length
-}
-
+const managedBranch = (name?: string): name is string => !!name && /^agentdeck\/.+/.test(name)
+const busy = (task: Task) => isActiveTask(task) || task.gitOperation !== undefined
 type SummaryProbe = ReturnType<typeof readPorcelain>
 
-export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mode?: 'summary', summary?: SummaryProbe | (() => SummaryProbe)): Promise<GitUiResult<GitIntegrationsData>> {
-  // 兼容已启动的探针：参数检查或 store.list() 早退时也接住拒绝。正常读取仍等待原 Promise 并报告错误。
-  if (summary && typeof summary !== 'function') void summary.catch(() => undefined)
-  if (typeof repoDir !== 'string' || !repoDir.trim()) {
-    return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
+interface Source {
+  branch: string
+  sourceSha: string
+  worktreePath?: string
+  owner?: string
+  taskId: string
+  task?: Task
+  related: Task[]
+  dismissed: boolean
+  pending: boolean
+}
+
+function holdsSource(task: Task, source: Pick<Source, 'owner' | 'branch' | 'worktreePath'>) {
+  return task.id === source.owner || taskReferencesBranch(task, source.branch)
+    || !!(source.worktreePath && [task.worktree?.path, task.workdir].some(dir => dir && worktreePathKey(dir) === worktreePathKey(source.worktreePath!)))
+}
+
+/** 只为现存引用和实际登记的工作树找任务。历史记录本身从不触发逐任务 Git 查询。 */
+async function sources(root: string, tasks: readonly Task[]) {
+  const [refs, registrations, common] = await Promise.all([
+    gitRead(root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/agentdeck/']),
+    gitRead(root, root, ['worktree', 'list', '--porcelain', '-z']),
+    gitRead(root, root, ['rev-parse', '--git-common-dir'])
+  ])
+  const branches = parseBranches(refs)
+  const commonKey = sharedPathKey(await realpath(path.resolve(root, common.trim())))
+  const canonicalRoot = await realpath(root)
+  const managed = path.join(canonicalRoot, '.agentdeck-worktrees')
+  const metadata = new Map(listWorktreeMetadata(root)
+    .filter(m => worktreePathKey(m.repoDir) === worktreePathKey(canonicalRoot))
+    .map(m => [worktreePathKey(m.path), m]))
+  const trees: Pick<Source, 'branch' | 'sourceSha' | 'worktreePath' | 'owner'>[] = []
+  for (const record of registrations.split('\0\0')) {
+    const lines = record.split('\0')
+    const dir = lines[0].slice('worktree '.length)
+    if (!dir || worktreePathKey(path.dirname(dir)) !== worktreePathKey(managed)) continue
+    const branch = lines.find(line => line.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) ?? ''
+    const sourceSha = lines.find(line => line.startsWith('HEAD '))?.slice(5) ?? ''
+    const owner = metadata.get(worktreePathKey(dir))?.ownerTaskId
+    if (owner === WORKTREE_POOL_OWNER || worktreeInPool(root, dir)) {
+      branches.delete(branch)
+      continue
+    }
+    if (!owner) continue
+    const actual = await realpath(dir).catch(() => '')
+    if (!actual || worktreePathKey(actual) !== worktreePathKey(dir)) continue
+    trees.push({ branch, sourceSha, worktreePath: actual, owner })
+    branches.delete(branch)
   }
+  for (const [branch, sourceSha] of branches) trees.push({ branch, sourceSha })
+  const relevant = tasks.filter(task => trees.some(tree => holdsSource(task, tree)))
+  const repoTasks = [...(await filterRepoTasks(relevant, sharedPathKey(canonicalRoot), commonKey)).values()]
+  const items: Source[] = trees.map(tree => {
+    const related = repoTasks.filter(task => holdsSource(task, tree))
+    const resolved = resolveBranchCandidate(tree.branch, related)
+    const task = pickPreferredTask(related.filter(isActiveTask)) ?? resolved?.task ?? pickPreferredTask(related)
+    const taskId = task?.id ?? tree.owner ?? tree.branch.replace(/^agentdeck\/(?:task-)?/, '')
+    return { ...tree, taskId, task, related, pending: !!resolved?.pending,
+      dismissed: resolved?.dismissed ?? task?.integration?.mode === 'dismissed' }
+  })
+  return { items, commonKey }
+}
+
+interface History { aheadCount: number; mergeBaseSha: string; baseSha: string }
+const historyCache = new Map<string, History>()
+
+async function sourceHistory(root: string, source: Source, target: string, refresh = false): Promise<History> {
+  const sha = source.sourceSha
+  if (!OID_PATTERN.test(sha) || !OID_PATTERN.test(target)) throw new Error('缺少来源或目标提交')
+  const integration = isIntegrationBranch(source.branch)
+  const records = integration ? [] : source.related
+    .filter(t => t.worktree && (source.branch ? t.worktree.branch === source.branch : holdsSource(t, source)))
+    .sort((a, b) => a.createdAt - b.createdAt || (a.phaseIndex ?? 0) - (b.phaseIndex ?? 0))
+  const candidates = [...new Set(records.map(t => t.worktree!.replay?.commitSha || t.worktree!.baseSha))]
+  const key = JSON.stringify([root, sha, target, integration, candidates])
+  const cached = historyCache.get(key)
+  if (cached && !refresh) return cached
+  const [common, count] = await Promise.all([
+    gitRead(root, root, ['--no-replace-objects', 'merge-base', '--all', target, sha]),
+    gitRead(root, root, ['--no-replace-objects', 'rev-list', '--count', `${target}..${sha}`])
+  ])
+  if (!OID_PATTERN.test(common.trim()) || !/^\d+$/.test(count.trim())) throw new Error('无法确定唯一的共同祖先')
+  const mergeBaseSha = common.trim()
+  let baseSha = mergeBaseSha
+  if (records.length) {
+    baseSha = ''
+    for (const candidate of candidates) {
+      if (!OID_PATTERN.test(candidate)) continue
+      const probe = await runGitStream(root, ['--no-replace-objects', 'merge-base', '--is-ancestor', candidate, sha], { timeoutMs: 15000 })
+      if (probe.truncated || probe.timedOut || (!probe.ok && probe.code !== 1)) throw new Error('无法核实任务基线')
+      if (probe.ok) { baseSha = candidate; break }
+    }
+    if (!baseSha) throw new Error('没有仍为交付祖先的任务基线')
+  } else if (!integration && mergeBaseSha !== sha) {
+    const log = await gitRead(root, root, ['--no-replace-objects', 'log', '--reverse', '--topo-order', '--format=%H %s', `${mergeBaseSha}..${sha}`])
+    const first = log.split('\n').find(line => /^[a-f0-9]+ agentdeck: (?:baseline$|领队未提交基线回放)/.test(line))
+    if (first) baseSha = first.split(' ')[0]
+  }
+  const history = { aheadCount: Number(count), mergeBaseSha, baseSha }
+  historyCache.set(key, history)
+  if (historyCache.size > 512) historyCache.delete(historyCache.keys().next().value!)
+  return history
+}
+
+async function verifyTree(source: Source, root: string, commonKey: string) {
+  const dir = source.worktreePath
+  if (!dir) return
+  if (await commonDirKey(dir) !== commonKey || worktreeInPool(root, dir) || await worktreeOwnerTaskId(dir) !== source.owner) {
+    throw new Error('托管工作树归属已变化')
+  }
+  const status = await deliveryStatus(dir)
+  if (status.headSha !== source.sourceSha || status.branch !== source.branch) throw new Error('工作树检出状态已变化')
+  return status
+}
+
+export async function deliverySourceForApply(deps: IntegrationDeps, root: string, input: GitApplyDeliveryInput):
+  Promise<GitUiResult<{ inspection: InspectDeliveryInput; locked: () => boolean }>> {
+  const { items, commonKey } = await sources(root, deps.store.list())
+  const matches = items.filter(s => (s.taskId === input.taskId || s.related.some(t => t.id === input.taskId))
+    && (input.branch === undefined || s.branch === input.branch)
+    && (!input.worktreePath || (s.worktreePath && worktreePathKey(s.worktreePath) === worktreePathKey(input.worktreePath))))
+  if (matches.length !== 1) return { ok: false, code: 'stale-ref', error: '交付来源已变化，请刷新后重试' }
+  const source = matches[0]
+  const locked = () => deps.store.list().some(t => busy(t) && (t.id === input.taskId || source.related.some(r => r.id === t.id)
+    || (!!source.worktreePath && t.worktree?.path && worktreePathKey(t.worktree.path) === worktreePathKey(source.worktreePath))
+    || (t.worktree?.repoDir && worktreePathKey(t.worktree.repoDir) === worktreePathKey(root) && taskReferencesBranch(t, source.branch))))
+  if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
+  const targetSha = (await gitRead(root, root, ['rev-parse', '--verify', 'HEAD'])).trim()
+  await verifyTree(source, root, commonKey)
+  const history = await sourceHistory(root, source, targetSha, true).catch(() => undefined)
+  if (!history) return { ok: false, code: 'stale-ref', error: '来源基线无法核实，请刷新后重试' }
+  const { baseSha } = history
+  return { ok: true, data: { locked, inspection: {
+    root, targetSha, baseSha, sourceSha: source.sourceSha, worktreePath: source.worktreePath
+  } } }
+}
+
+async function listDeliveries(root: string, tasks: readonly Task[], targetSha: string, summary: boolean) {
+  const { items, commonKey } = await sources(root, tasks)
+  // 已合入的分支可以一次证明 source 就是 merge-base。无单独基线、无工作树时也就没有交付差异。
+  const mergedTips = new Set<string>()
+  if (items.length && OID_PATTERN.test(targetSha)) {
+    const merged = await gitRead(root, root, ['--no-replace-objects', 'for-each-ref', `--merged=${targetSha}`,
+      '--format=%(objectname)', 'refs/heads/agentdeck/'])
+    for (const line of merged.trim().split(/\r?\n/)) if (OID_PATTERN.test(line)) mergedTips.add(line)
+  }
+  return mapLimited(items, async source => {
+    let status: ParsedPorcelainV2 | undefined
+    let history: History | undefined
+    let delivery: GitDeliveryReport
+    try {
+      if (source.related.some(isActiveTask)) throw new Error('任务仍在运行，暂不核对')
+      status = await verifyTree(source, root, commonKey)
+      const { sourceSha, worktreePath, branch } = source
+      const useCommonBase = isIntegrationBranch(branch) || !source.related.some(t => t.worktree?.branch === branch)
+      if (!worktreePath && useCommonBase && mergedTips.has(sourceSha)) {
+        history = { aheadCount: 0, baseSha: sourceSha, mergeBaseSha: sourceSha }
+        delivery = { verdict: 'empty', baseSha: sourceSha, snapshotSha: sourceSha, includesUncommitted: false, files: [] }
+      } else {
+        history = await sourceHistory(root, source, targetSha)
+        delivery = await inspectDelivery({ root, targetSha, summary, baseSha: history.baseSha, sourceSha, worktreePath }, status)
+      }
+      if (source.worktreePath && (worktreeInPool(root, source.worktreePath) || await worktreeOwnerTaskId(source.worktreePath) !== source.owner)) {
+        throw new Error('工作树归属已变化，请刷新后重试')
+      }
+    } catch (error) {
+      delivery = { baseSha: history?.baseSha ?? '', snapshotSha: source.sourceSha, includesUncommitted: false,
+        files: [], verdict: 'unknown', reason: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
+    }
+    const merged = history?.aheadCount === 0 && !delivery.includesUncommitted
+    const proven = delivery.verdict === 'landed' || delivery.verdict === 'empty'
+    const archiveReason = source.dismissed ? 'dismissed' : proven ? merged ? 'merged' : 'equivalent' : undefined
+    const needsMerge = !source.dismissed && (delivery.verdict === 'partial' || delivery.verdict === 'pending')
+    return { source, status, history, delivery, archiveReason, needsMerge } as const
+  })
+}
+
+export async function countPendingIntegrations(root: string, _common: string, tasks: readonly Task[]): Promise<number | undefined> {
+  try {
+    const target = await runGitStream(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { maxBytes: 1024 })
+    if (target.truncated || (!target.ok && target.code !== 1)) return undefined
+    if (!target.ok) return 0
+    return (await listDeliveries(root, tasks, target.stdout.trim(), true)).filter(row => row.needsMerge).length
+  } catch { return undefined }
+}
+
+export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mode?: 'summary', summary?: SummaryProbe | (() => SummaryProbe)): Promise<GitUiResult<GitIntegrationsData>> {
+  if (summary && typeof summary !== 'function') void summary.catch(() => undefined)
+  if (typeof repoDir !== 'string' || !repoDir.trim()) return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
   try {
     const tasks = deps.store.list()
     const root = path.resolve(repoDir)
-    const pending = mode === 'summary' ? (typeof summary === 'function' ? summary() : summary) : undefined
-    const reads = [
-      gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', mode === 'summary' ? '--untracked-files=normal' : '--untracked-files=all'], pending),
-      gitRead(deps, root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/']),
-      gitRead(deps, root, root, ['rev-parse', '--git-common-dir']),
-      inspectWorktrees(root, tasks, { measureSize: false }),
+    const brief = mode === 'summary'
+    const pending = brief ? (typeof summary === 'function' ? summary() : summary) : undefined
+    const [statusText, merging] = await Promise.all([
+      gitRead(root, root, ['status', '--porcelain=v2', '--branch', '-z', brief ? '--untracked-files=normal' : '--untracked-files=all'], pending),
       hasMergeHead(deps, root)
-    ] as const
-    const [statusText, branchesText, commonText, inspected, mergeInProgress] = await Promise.all(reads).catch(async (error) => {
-      await Promise.allSettled(reads)
-      throw error
-    })
-    const status = parsePorcelainV2Z(statusText, Number.MAX_SAFE_INTEGER)
-    if (!status.branch && !status.detached) throw new ReadError('无法读取当前分支状态', 'git-failed')
-    const commonKey = sharedPathKey(await realpath(path.resolve(root, commonText.trim())))
-    const canonicalRoot = await realpath(root)
-    const rootKey = sharedPathKey(canonicalRoot)
-    const branches = parseBranches(branchesText)
-    const inspectedOwners = new Set(inspected.map((item) => item.ownerTaskId).filter((owner): owner is string => !!owner))
-    const candidates = tasks.filter((task) => task.integration || task.worktree || inspectedOwners.has(task.id) || branches.has(`agentdeck/task-${task.id}`))
-    const repoTasks = await filterRepoTasks(candidates, rootKey, commonKey)
-    const repoTaskList = [...repoTasks.values()]
-    const possibleTrees = inspected.filter((item) => item.ownerTaskId && item.kind !== 'pooled' && !worktreeInPool(root, item.path))
-    const checkedTrees = await mapLimited(possibleTrees, async (tree) => {
-      const actual = await realpath(tree.path).catch(() => '')
-      if (!actual) return undefined
-      const relative = path.relative(path.join(canonicalRoot, '.agentdeck-worktrees'), actual)
-      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined
-      // 在实际读取 status 前校验 Git 归属，避免每个历史工作树都调用两次 rev-parse。
-      if (worktreeInPool(root, tree.path) || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
-      return tree
-    })
-    const visibleInspected = checkedTrees.filter((tree) => tree !== undefined)
-    const targetSha = status.headSha.toLowerCase()
-    const summaries = new Map<string, Promise<{ aheadCount: number; changedFiles: GitChangedFileSummary[]; note?: string }>>()
-    const summarize = (sourceSha: string): Promise<{ aheadCount: number; changedFiles: GitChangedFileSummary[]; note?: string }> => {
-      if (!sourceSha || !targetSha || sourceSha === targetSha) return Promise.resolve({ aheadCount: 0, changedFiles: [] })
-      let pending = summaries.get(sourceSha)
-      if (!pending) {
-        pending = (async () => {
-          const count = await gitRead(deps, root, root, ['rev-list', '--count', `${targetSha}..${sourceSha}`])
-          if (!/^\d+\s*$/.test(count)) throw new ReadError('无法解析领先提交数', 'git-failed')
-          const aheadCount = Number(count.trim())
-          if (!Number.isSafeInteger(aheadCount)) throw new ReadError('领先提交数超出安全范围', 'git-failed')
-          if (mode === 'summary') return { aheadCount, changedFiles: [] }
-          const diffArgs = ['diff', '--name-status', '-z', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '--find-renames']
-          let diff: string
-          let note: string | undefined
-          try {
-            diff = await gitRead(deps, root, root, [...diffArgs, `${targetSha}...${sourceSha}`, '--'])
-          } catch (error) {
-            if (!(error instanceof ReadError) || !/no merge base/i.test(error.message)) throw error
-            diff = await gitRead(deps, root, root, [...diffArgs, targetSha, sourceSha, '--'])
-            note = '源与目标没有共同祖先；文件清单按双端快照比较，受控合入可能失败'
-          }
-          return { aheadCount, changedFiles: parseChangedFiles(diff), ...(note ? { note } : {}) }
-        })()
-        summaries.set(sourceSha, pending)
+    ])
+    const main = parsePorcelainV2Z(statusText, Number.MAX_SAFE_INTEGER)
+    if (!main.branch && !main.detached) throw new ReadError('无法读取当前分支状态', 'git-failed')
+    const targetSha = main.headSha.toLowerCase()
+    const rows = await listDeliveries(root, tasks, targetSha, brief)
+    const matches = new Map<string, Promise<boolean>>()
+    const items = await mapLimited(rows, async ({ source, status, history, delivery, archiveReason, needsMerge }): Promise<GitIntegrationWorktreeItem> => {
+      const { task, taskId, branch, sourceSha, worktreePath } = source
+      const scope = task?.issueId || taskId
+      if (needsMerge && source.pending && main.branch && isDirty(main) && !merging && !main.staged.length && !main.conflictFiles.length && !matches.has(scope)) {
+        matches.set(scope, matchesWorkspaceDelivery(root, main.branch, targetSha, scope).catch(() => false))
       }
-      return pending
-    }
-
-    type Candidate = { taskId: string; branch: string; task?: Task; pending: boolean; dismissed: boolean }
-    const branchSet = new Set<string>()
-    for (const task of repoTaskList) {
-      for (const branch of pendingSources(task)) branchSet.add(branch)
-    }
-    for (const branch of branches.keys()) {
-      if (isIntegrationBranch(branch)) branchSet.add(branch)
-    }
-    const integrationCandidates: Candidate[] = []
-    for (const branch of branchSet) {
-      const resolved = resolveBranchCandidate(branch, repoTaskList)
-      if (resolved?.task) {
-        integrationCandidates.push({
-          taskId: resolved.task.id,
-          branch,
-          task: resolved.task,
-          pending: resolved.pending,
-          dismissed: resolved.dismissed
-        })
-      } else {
-        const taskId = branch.slice('agentdeck/task-'.length)
-        integrationCandidates.push({
-          taskId,
-          branch,
-          task: repoTasks.get(taskId),
-          pending: false,
-          dismissed: false
-        })
+      const conflicts = delivery.files.filter(f => f.merge === 'conflict').map(f => f.path)
+      const preflight: Preflight = brief || archiveReason === 'dismissed' ? {} : {
+        mergeBaseSha: history?.mergeBaseSha,
+        preflight: archiveReason ?? (delivery.verdict === 'unknown' || delivery.files.some(f => f.merge === 'unknown')
+          ? 'unknown' : conflicts.length ? 'conflict' : 'clean'),
+        ...(conflicts.length ? { preflightConflicts: conflicts } : {}),
+        ...(delivery.reason ? { preflightReason: delivery.reason } : {})
       }
-    }
-
-    const consumedTreeKeys = new Set<string>()
-    const workspaceMatches = new Map<string, Promise<boolean>>()
-    const integrationItems = await mapLimited(integrationCandidates, async (candidate) => {
-      const sourceSha = branches.get(candidate.branch) || ''
-      const summary = await summarize(sourceSha)
-      let matchingTree = visibleInspected.find((item) => item.branch === candidate.branch && !worktreeInPool(root, item.path))
-      if (matchingTree && (await commonDirKey(matchingTree.path) !== commonKey
-        || worktreeInPool(root, matchingTree.path)
-        || await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId)) matchingTree = undefined
-      let treeStatus: ParsedPorcelainV2 | undefined
-      if (matchingTree) {
-        const worktreeText = await gitRead(deps, root, matchingTree.path, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
-        if (worktreeInPool(root, matchingTree.path) || await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId) {
-          matchingTree = undefined
-        } else {
-          const parsed = parsePorcelainV2Z(worktreeText, Number.MAX_SAFE_INTEGER)
-          if (!parsed.branch && !parsed.detached) throw new ReadError('无法读取托管工作树状态', 'git-failed')
-          treeStatus = parsed
-          consumedTreeKeys.add(sharedPathKey(matchingTree.path))
-        }
-      }
-      const activeTask = isActiveTask(candidate.task) || (matchingTree?.ownerTaskId ? isActiveTask(repoTasks.get(matchingTree.ownerTaskId)) : false)
-      const hasWorktreeDirty = Boolean(treeStatus && (isDirty(treeStatus) || treeStatus.conflictFiles.length > 0))
-      if ((!sourceSha || (targetSha && summary.aheadCount === 0)) && !hasWorktreeDirty && !activeTask) return undefined
-      let preflight: Preflight = {}
-      let needsMerge = false
-      let archived = false
-      let archiveReason: GitIntegrationWorktreeItem['archiveReason']
-
-      if (candidate.dismissed) {
-        if (mode !== 'summary' && sourceSha && targetSha && summary.aheadCount === 0) {
-          preflight = { preflight: 'merged' }
-        }
-        needsMerge = false
-        if (!activeTask) {
-          archived = true
-          archiveReason = 'dismissed'
-        }
-      } else if (sourceSha && targetSha && summary.aheadCount === 0) {
-        if (mode !== 'summary') {
-          preflight = { preflight: 'merged' }
-        }
-        needsMerge = false
-        if (!activeTask && !hasWorktreeDirty) {
-          archived = true
-          archiveReason = 'merged'
-        }
-      } else if (candidate.pending) {
-        if (mode !== 'summary') {
-          preflight = await inspectIntegrationHistory(root, targetSha, sourceSha)
-        }
-        const synced = preflight.preflight === 'equivalent' || preflight.preflight === 'identical' || preflight.preflight === 'merged'
-        needsMerge = !synced && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch) && summary.aheadCount > 0
-        if (synced && !activeTask && !hasWorktreeDirty) {
-          archived = true
-          archiveReason = preflight.preflight === 'merged' ? 'merged' : 'equivalent'
-        }
-      } else {
-        needsMerge = false
-        if (summary.aheadCount > 0 && !activeTask && !hasWorktreeDirty && isIntegrationBranch(candidate.branch)) {
-          let orphanEquivalent = false
-          if (mode !== 'summary' && targetSha && sourceSha) {
-            const baseProbe = await runGitStream(root, ['merge-base', '--all', targetSha, sourceSha], {
-              timeoutMs: PREFLIGHT_TIMEOUT_MS,
-              maxBytes: PREFLIGHT_MAX_BYTES
-            })
-            const bases = baseProbe.ok && !baseProbe.truncated ? baseProbe.stdout.trim().split(/\s+/) : []
-            if (bases.length === 1 && PREFLIGHT_OID.test(bases[0]) && await checkCherryEquivalent(root, targetSha, sourceSha)) {
-              preflight = {
-                preflight: 'equivalent',
-                mergeBaseSha: bases[0].toLowerCase(),
-                preflightReason: '所有独有提交均已通过等价补丁同步到目标分支'
-              }
-              orphanEquivalent = true
-            }
-          }
-          archived = true
-          archiveReason = orphanEquivalent ? 'equivalent' : 'orphan'
-        }
-      }
-      const changedFiles = treeStatus ? withWorktreeChanges(summary.changedFiles, treeStatus) : summary.changedFiles
-      const note = appendNote(
-        candidate.task?.integration?.note,
-        !candidate.pending && !candidate.task?.integration ? '没有可用于受控合入的任务集成记录' : undefined,
-        summary.note,
-        targetSha && summary.aheadCount === 0 && hasWorktreeDirty ? '分支提交已合入当前分支，但托管工作树仍有未提交改动' : undefined,
-        !targetSha ? '当前仓库没有可审查的目标提交' : undefined
-      )
-      const scope = candidate.task?.issueId || candidate.taskId
-      if (scope && needsMerge && status.branch && isDirty(status) && !mergeInProgress && !status.staged.length && !status.conflictFiles.length && !workspaceMatches.has(scope)) {
-        workspaceMatches.set(scope, matchesWorkspaceDelivery(root, status.branch, targetSha, scope).catch(() => false))
-      }
-      const item: GitIntegrationWorktreeItem = {
-        kind: 'integration',
-        ...(scope && await workspaceMatches.get(scope) ? { matchesDelivery: true } : {}),
-        ...taskDetails(deps, candidate.task, candidate.taskId),
-        branch: candidate.branch,
-        sourceSha,
-        targetBranch: status.branch,
-        targetSha,
-        aheadCount: summary.aheadCount,
-        changedFiles,
-        ...preflight,
-        ...(treeStatus ? { worktreeDirty: hasWorktreeDirty } : {}),
-        ...(matchingTree ? { worktreePath: matchingTree.path } : {}),
-        ...(candidate.task?.integration?.mode ? { mode: candidate.task.integration.mode } : {}),
-        ...(note ? { note } : {}),
-        ...(treeStatus?.conflictFiles.length ? { conflictFiles: treeStatus.conflictFiles } : {}),
-        needsMerge,
-        archived,
-        ...(archived && archiveReason ? { archiveReason } : {}),
-        readOnly: true
-      }
-      return { item, priority: candidate.pending ? 0 : 3 }
-    })
-
-    const worktreeItems = await mapLimited(visibleInspected, async (tree) => {
-      if (consumedTreeKeys.has(sharedPathKey(tree.path))) return undefined
-      if (!tree.ownerTaskId || worktreeInPool(root, tree.path)) return undefined
-      if (await commonDirKey(tree.path) !== commonKey || worktreeInPool(root, tree.path)) return undefined
-      const worktreeText = await gitRead(deps, root, tree.path, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
-      if (worktreeInPool(root, tree.path) || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
-      const treeStatus = parsePorcelainV2Z(worktreeText, Number.MAX_SAFE_INTEGER)
-      if (!treeStatus.branch && !treeStatus.detached) throw new ReadError('无法读取托管工作树状态', 'git-failed')
-      const sourceSha = treeStatus.headSha.toLowerCase()
-      const summary = await summarize(sourceSha)
-      if (worktreeInPool(root, tree.path) || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
-      const task = repoTasks.get(tree.ownerTaskId)
-      const activeTask = isActiveTask(task)
-      const hasWorktreeDirty = isDirty(treeStatus) || treeStatus.conflictFiles.length > 0
-      const changedFiles = withWorktreeChanges(summary.changedFiles, treeStatus)
-      if (!activeTask && targetSha && summary.aheadCount === 0 && changedFiles.length === 0 && !treeStatus.conflictFiles.length) {
-        return undefined
-      }
-      const dismissed = !activeTask && task?.integration?.mode === 'dismissed'
-      const orphanClean = !activeTask && !task && !hasWorktreeDirty
-      const archived = dismissed || orphanClean
-      const archiveReason: GitIntegrationWorktreeItem['archiveReason'] = dismissed
-        ? 'dismissed'
-        : orphanClean
-          ? 'orphan'
-          : undefined
-      const note = appendNote(tree.reason, summary.note, !targetSha ? '当前仓库没有可审查的目标提交' : undefined)
-      const item: GitIntegrationWorktreeItem = {
-        kind: 'worktree',
-        ...taskDetails(deps, task, tree.ownerTaskId),
-        branch: treeStatus.branch || tree.branch || task?.worktree?.branch || '',
-        sourceSha,
-        targetBranch: status.branch,
-        targetSha,
-        aheadCount: summary.aheadCount,
-        changedFiles,
-        worktreePath: tree.path,
-        worktreeDirty: hasWorktreeDirty,
+      return {
+        kind: !worktreePath || isIntegrationBranch(branch) ? 'integration' : 'worktree',
+        ...taskDetails(deps, task, taskId), branch, sourceSha, targetSha, targetBranch: main.branch,
+        aheadCount: history?.aheadCount ?? 0, delivery, ...preflight,
+        changedFiles: delivery.files.map(({ path, status }) => ({ path, status })),
+        ...(worktreePath ? { worktreePath, worktreeDirty: !!status && (isDirty(status) || !!status.conflictFiles.length) } : {}),
+        ...(status?.conflictFiles.length ? { conflictFiles: status.conflictFiles } : {}),
         ...(task?.integration?.mode ? { mode: task.integration.mode } : {}),
-        ...(note ? { note } : {}),
-        ...(treeStatus.conflictFiles.length ? { conflictFiles: treeStatus.conflictFiles } : {}),
-        needsMerge: false,
-        archived,
-        ...(archived && archiveReason ? { archiveReason } : {}),
-        readOnly: true
+        ...(task?.integration?.note ? { note: task.integration.note } : {}),
+        ...(await matches.get(scope) ? { matchesDelivery: true } : {}),
+        needsMerge, archived: !!archiveReason, ...(archiveReason ? { archiveReason } : {}), readOnly: true
       }
-      return { item, priority: activeTask ? 1 : 2 }
     })
-    const items = [...integrationItems, ...worktreeItems]
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
-      .filter((entry) => entry.item.kind !== 'worktree' || !entry.item.worktreePath || !worktreeInPool(root, entry.item.worktreePath))
-      .sort((left, right) => (
-        Number(Boolean(left.item.archived)) - Number(Boolean(right.item.archived))
-        || Number(!left.item.needsMerge) - Number(!right.item.needsMerge)
-        || left.priority - right.priority
-        || left.item.taskId.localeCompare(right.item.taskId)
-        || left.item.branch.localeCompare(right.item.branch)
-      ))
-      .map((entry) => {
-        if (entry.item.kind !== 'integration' || !entry.item.worktreePath || !worktreeInPool(root, entry.item.worktreePath)) return entry.item
-        const { worktreePath: _worktreePath, ...item } = entry.item
-        return item
-      })
+    items.sort((a, b) => Number(a.archived) - Number(b.archived) || Number(b.needsMerge) - Number(a.needsMerge)
+      || a.taskId.localeCompare(b.taskId) || a.branch.localeCompare(b.branch))
     return { ok: true, data: {
-      repoDir: root, currentBranch: status.branch, currentHeadSha: targetSha, mainDirty: mergeInProgress || isDirty(status),
-      ...(mode === 'summary' ? { summaryOnly: true, items: items.map(item => ({ ...item, changedFiles: [] })) } : { items })
+      repoDir: root, currentBranch: main.branch, currentHeadSha: targetSha, mainDirty: merging || isDirty(main),
+      ...(brief ? { summaryOnly: true } : {}), items: items.filter(item => !item.worktreePath || !worktreeInPool(root, item.worktreePath))
     } }
   } catch (error) {
-    if (error instanceof ReadError) {
-      return { ok: false, code: error.code, error: error.message, ...(error.outputId ? { outputId: error.outputId } : {}) }
-    }
-    throw error
+    if (error instanceof ReadError) return { ok: false, code: error.code, error: error.message, outputId: error.outputId }
+    return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
   }
+}
+
+/** 与分支列表/历史图使用的 heads、remotes、tags 隔离。创建和裁剪共用一次引用事务。 */
+async function saveTrash(root: string, sha: string) {
+  if (!OID_PATTERN.test(sha)) throw new Error('无法确认要保存的提交')
+  const prefix = 'refs/agentdeck/trash/'
+  const refs = await gitRead(root, root, ['for-each-ref', '--sort=-refname', '--format=%(refname) %(objectname)', prefix])
+  const lines = refs.split(/\r?\n/).filter(Boolean)
+  const commands = [`create ${prefix}${Date.now()}-${randomUUID()} ${sha}`]
+  for (const line of lines.slice(49)) {
+    const [ref, old] = line.split(' ')
+    if (!ref.startsWith(prefix) || !OID_PATTERN.test(old)) throw new Error('无法核实恢复记录')
+    commands.push(`delete ${ref} ${old}`)
+  }
+  const saved = await runGitStream(root, ['update-ref', '--no-deref', '--stdin'], {
+    input: commands.join('\n') + '\n', readOnly: false, timeoutMs: 15000
+  })
+  if (!saved.ok || saved.truncated) throw new Error('保存恢复快照失败')
 }
 
 export async function dismissIntegration(
@@ -785,8 +675,8 @@ export async function dismissIntegration(
     return { ok: false, code: 'bad-request', error: '至少需要提供任务 ID、分支名或工作树路径之一' }
   }
   const cleanup = input.cleanup === true
-  if (branch && cleanup && !isIntegrationBranch(branch)) {
-    return { ok: false, code: 'bad-request', error: '仅允许清理托管集成分支（agentdeck/task-*），严禁删除普通分支' }
+  if (branch && cleanup && !managedBranch(branch)) {
+    return { ok: false, code: 'bad-request', error: '仅允许清理托管分支（agentdeck/*），严禁删除普通分支' }
   }
 
   const root = path.resolve(repoDir)
@@ -868,9 +758,9 @@ export async function dismissIntegration(
   const seedTask = taskId ? repoTaskMap.get(taskId) : undefined
   let matchBranch = branch
   if (!matchBranch && seedTask) {
-    if (seedTask.integration?.branch && isIntegrationBranch(seedTask.integration.branch)) {
+    if (seedTask.integration?.branch && managedBranch(seedTask.integration.branch)) {
       matchBranch = seedTask.integration.branch
-    } else if (seedTask.worktree?.branch && isIntegrationBranch(seedTask.worktree.branch)) {
+    } else if (seedTask.worktree?.branch && managedBranch(seedTask.worktree.branch)) {
       matchBranch = seedTask.worktree.branch
     }
   }
@@ -954,7 +844,7 @@ export async function dismissIntegration(
         })
       }
     }
-    if (!candidateWorktrees.size && matchBranch && isIntegrationBranch(matchBranch)) {
+    if (!candidateWorktrees.size && matchBranch && managedBranch(matchBranch)) {
       const inspected = await inspectWorktrees(canonicalRoot, allTasks, { measureSize: false })
       for (const item of inspected) {
         if (item.branch === matchBranch && item.kind !== 'pooled' && !worktreeInPool(canonicalRoot, item.path)) {
@@ -1015,6 +905,9 @@ export async function dismissIntegration(
   }
 
   const warnings: string[] = []
+  const saved = new Set<string>()
+  let savedTip: string | undefined
+  let detachedTree = false
   let removedWorktree: boolean | undefined
   let deletedBranch: boolean | undefined
   let effectiveBranch = branch ?? matchBranch
@@ -1136,6 +1029,7 @@ export async function dismissIntegration(
             ...(expectedOwnerTaskId ? { expectedOwnerTaskId } : {}),
             ...(expectedGenerationId ? { expectedGenerationId } : {}),
             ...(expectedBranch ? { expectedBranch } : {}),
+            ...(!branch ? { allowDetached: true } : {}),
             beforeReclaim: async (w) => {
               if (hasBlockingHolderSync(wtGitOp?.token)) return false
               if (deps.runner.releaseWorktreeSessions) {
@@ -1145,7 +1039,22 @@ export async function dismissIntegration(
               if (hasBlockingHolderSync(wtGitOp?.token)) return false
               return true
             },
-            beforeRemoveAttempt: async () => hasBlockingHolderSync(wtGitOp?.token) ? 'worktree has active or pending holder' : null
+            beforeRemoveAttempt: async () => {
+              if (hasBlockingHolderSync(wtGitOp?.token)) return 'worktree has active or pending holder'
+              try {
+                const status = await deliveryStatus(wtResolved)
+                const detached = !branch && status.detached
+                if ((!detached && status.branch !== expectedBranch) || await commonDirKey(wtResolved) !== commonKey) return '工作树检出状态已变化'
+                const sha = await deliverySnapshot(status.headSha, wtResolved, status)
+                if (!saved.has(sha)) await saveTrash(canonicalRoot, sha)
+                saved.add(sha)
+                if (detached) detachedTree = true
+                else savedTip = status.headSha
+              } catch (error) {
+                return `无法保存恢复快照，已保留工作树：${sanitizeGitOutput(String(error))}`
+              }
+              return hasBlockingHolderSync(wtGitOp?.token) ? 'worktree has active or pending holder' : null
+            }
           })
         } finally {
           if (wtGitOp) deps.store.releaseGitOperation?.(wtGitOp)
@@ -1156,7 +1065,7 @@ export async function dismissIntegration(
       if (!reclaimed) continue
       if (reclaimed.ok) {
         removedWorktree = true
-        if (!effectiveBranch && reclaimed.branch && isIntegrationBranch(reclaimed.branch)) {
+        if (!effectiveBranch && reclaimed.branch && managedBranch(reclaimed.branch)) {
           effectiveBranch = reclaimed.branch
         }
         for (const task of matchedTasks) {
@@ -1179,21 +1088,30 @@ export async function dismissIntegration(
       }
     }
 
-    if (effectiveBranch && isIntegrationBranch(effectiveBranch)) {
-      const headRef = await runGitStream(canonicalRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { maxBytes: 1024 })
-      const currentBranch = headRef.ok && !headRef.truncated ? headRef.stdout.trim() : ''
-      if (currentBranch === effectiveBranch) {
-        warnings.push(`主仓库当前正检出集成分支 ${effectiveBranch}，已跳过删除分支`)
-      } else {
-        const exists = await runGitStream(canonicalRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${effectiveBranch}`], { maxBytes: 1024 })
-        if (exists.ok) {
-          const deleted = await deleteBranch(canonicalRoot, effectiveBranch)
-          if (deleted) {
-            deletedBranch = true
-          } else {
-            warnings.push(`删除集成分支 ${effectiveBranch} 失败`)
+    if (effectiveBranch && managedBranch(effectiveBranch) && !warnings.length && !detachedTree) {
+      const ref = `refs/heads/${effectiveBranch}`
+      const tip = await runGitStream(canonicalRoot, ['show-ref', '--verify', '--hash', ref], { maxBytes: 1024 })
+      if (tip.ok && !tip.truncated && OID_PATTERN.test(tip.stdout.trim())) {
+        const sha = tip.stdout.trim()
+        try {
+          if (savedTip && savedTip !== sha) throw new Error('分支已变化')
+          if (!savedTip) {
+            await saveTrash(canonicalRoot, sha)
+            saved.add(sha)
           }
+          const checked = await isBranchCheckedOut(canonicalRoot, effectiveBranch)
+          const symbolic = await runGitStream(canonicalRoot, ['symbolic-ref', '--quiet', ref])
+          if (!checked.ok || checked.checkedOut || symbolic.code !== 1 || symbolic.timedOut || symbolic.truncated) throw new Error('分支已检出或无法核实分支状态')
+          if (deps.store.list().some(t => busy(t) && matchedIdSet.has(t.id))) throw new Error('关联任务已开始运行')
+          // 以已保存的分支头为条件删除，拒绝丢弃并发更新。
+          const deleted = await runGitStream(canonicalRoot, ['update-ref', '--no-deref', '-d', ref, sha], { readOnly: false, lockRetryDelaysMs: [] })
+          if (!deleted.ok || deleted.truncated) throw new Error('分支已变化或无法删除')
+          deletedBranch = true
+        } catch (error) {
+          warnings.push(`已保留分支 ${effectiveBranch}：${sanitizeGitOutput(String(error))}`)
         }
+      } else if (tip.truncated || tip.timedOut || !/not a valid ref/i.test(tip.stderr)) {
+        warnings.push(`无法核实分支 ${effectiveBranch}，跳过删除`)
       }
     }
   }
@@ -1207,9 +1125,10 @@ export async function dismissIntegration(
   }
 
   const parts: string[] = []
-  if (updatedTaskIds.length) parts.push(`已将 ${updatedTaskIds.length} 个关联任务标记为弃用 / 已人工同步`)
+  if (updatedTaskIds.length) parts.push(`已将 ${updatedTaskIds.length} 个关联任务标记为已处理`)
   if (removedWorktree) parts.push('已清理托管工作树')
-  if (deletedBranch && effectiveBranch) parts.push(`已删除集成分支 ${effectiveBranch}`)
+  if (deletedBranch && effectiveBranch) parts.push(`已删除分支 ${effectiveBranch}`)
+  if (saved.size) parts.push(`可恢复提交 ${[...saved].map(sha => sha.slice(0, 12)).join('、')}`)
   if (warnings.length) parts.push(`警告：${warnings.join('；')}`)
   const message = parts.join('；') || '已完成弃用处理'
   record(true, message, true)

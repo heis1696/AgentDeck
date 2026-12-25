@@ -42,6 +42,7 @@ await build({
       export { ToastHost } from './src/renderer/src/ui/Toasts'
       export { GitWorkbenchView } from './src/renderer/src/components/git/GitWorkbenchView'
       export { GitDiffViewer } from './src/renderer/src/components/git/GitDiffViewer'
+      export { TaskDetail } from './src/renderer/src/components/TaskDetail'
     `}
   ` },
   outfile, bundle: true, format: 'cjs', platform: 'node', jsx: 'automatic', packages: 'external'
@@ -312,6 +313,8 @@ let releaseSync
 let fetchAllMode = 'success'
 let releaseFetchAll
 let pendingStashPreview
+let applyDeliveryImpl
+let dismissIntegrationImpl
 let reads = 0
 let savedCredentials = []
 let systemHelperAvailable = true
@@ -428,14 +431,28 @@ const api = window.agentdeck.gitUi = {
   cancelOp: async opId => { remember('cancel', opId); return { ok: true } },
   dispatchAgent: command('dispatch', { taskId: 'new-task', title: '智能审查' }),
   mergeIntegration: command('merge', { merged: true, message: '完成' }),
-  dismissIntegration: command('dismissIntegration', request => ({
-    taskId: request.taskId,
-    branch: request.branch,
-    updatedTaskIds: request.taskId ? [request.taskId] : [],
-    removedWorktree: Boolean(request.cleanup && request.worktreePath),
-    deletedBranch: Boolean(request.cleanup && request.branch),
-    message: request.cleanup ? '已弃用并清理分支与工作树' : '已标记为已人工同步 / 弃用'
-  })),
+  applyDelivery: request => {
+    if (applyDeliveryImpl) return applyDeliveryImpl(request)
+    remember('applyDelivery', request)
+    return Promise.resolve(ok({
+      applied: request.files,
+      conflictFiles: [],
+      skipped: [],
+      message: `已将 ${request.files.length} 个文件写入工作区`
+    }))
+  },
+  dismissIntegration: request => {
+    if (dismissIntegrationImpl) return dismissIntegrationImpl(request)
+    remember('dismissIntegration', request)
+    return Promise.resolve(ok({
+      taskId: request.taskId,
+      branch: request.branch,
+      updatedTaskIds: request.taskId ? [request.taskId] : [],
+      removedWorktree: Boolean(request.cleanup && request.worktreePath),
+      deletedBranch: Boolean(request.cleanup && request.branch),
+      message: request.cleanup ? '已弃用并清理分支与工作树' : '已标记为已人工同步 / 弃用'
+    }))
+  },
   conflictResolveSide: command('adopt', { file: 'src/a.txt', side: 'ours', staged: true }),
   conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
   clearStaleLock: command('clearStaleLock', { cleared: true, path: '/repo/.git/index.lock', ageMs: 45_000, size: 0, summary: '已安全清除陈旧锁文件 .git/index.lock（残留 45 秒）' }),
@@ -577,7 +594,7 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)) })
   assert.equal(button(/全部暂存/).disabled, false, '终态占用无广播释放也会自动恢复')
   api.status = async () => ok(snapshot)
-  await click(tab(/集成分支审查/))
+  await click(tab(/任务交付/))
   assert.equal(order.at(-1), 'full', '显式进入审查无需等待旧摘要')
   await summary.release(ok({ summaryOnly: true, items: [integration], mainDirty: false }))
   await list.release(await original.repos(['/late', repo]))
@@ -626,8 +643,8 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
 await render(GitWorkbenchView, props)
 await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-commit-row'), '干净工作区默认图谱')
 assert.deepEqual(last('repos'), [dir, '/task'])
-assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交历史|工作区变更|集成分支审查/)?.[0]),
-  ['提交历史', '工作区变更', '集成分支审查'])
+assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交历史|工作区变更|任务交付/)?.[0]),
+  ['提交历史', '工作区变更', '任务交付'])
 assert.ok(selectedTab(tab(/提交历史/)))
 assert.deepEqual(last('integrations'), { repo: dir, mode: 'summary' })
 {
@@ -778,7 +795,7 @@ await render(GitWorkbenchView, props)
 await open({ dir })
 assert.ok(selectedTab(tab(/工作区变更/)), '脏工作区应默认进入工作区变更')
 assert.match(tab(/工作区变更/).textContent, /6/)
-assert.match(tab(/集成分支审查/).textContent, /1/)
+assert.match(tab(/任务交付/).textContent, /1/)
 const firstFile = () => fileRow(/a\.txt/)
 const middleFile = () => fileRow(/b\.txt/)
 const thirdFile = () => fileRow(/c\.txt/)
@@ -1298,37 +1315,43 @@ assert.notEqual(query('.gw-wt-commit textarea').value, '过期草稿')
 draftMode = 'success'
 
 await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic', focusFile: 'review.txt' })
-assert.ok(selectedTab(tab(/集成分支审查/)))
-await waitFor(() => last('diff')?.scope === 'range', '集成分支 Diff')
+assert.ok(selectedTab(tab(/任务交付/)))
+await waitFor(() => last('diff')?.scope === 'range', '任务交付 Diff')
 assert.deepEqual(last('diff'), { dir, scope: 'range', baseRef: head, targetRef: firstParent, file: 'review.txt' })
-assert.match(host.textContent, /AD-42/)
-await click(button(/应用到工作区/))
-if (ui.getState().confirm) await confirm(false)
-assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main',
-  expectedSourceSha: firstParent, expectedTargetSha: head, strategy: 'abort-on-conflict' })
+assert.match(host.textContent, /集成测试/)
+assert.equal(all('button', query('.gw-review')).some(node => /应用到工作区/.test(textOf(node))), false, '旧的 mergeIntegration 入口应已移除')
+await click(button(/与 main 现状对比/, query('.gw-review')))
+await waitFor(() => last('diff')?.compareMode === 'two-dot', '旧版数据也能切换与目标分支现状对比')
+assert.deepEqual(last('diff'), { dir, scope: 'range', baseRef: head, targetRef: firstParent, file: 'review.txt', compareMode: 'two-dot' })
+await click(button(/任务改了什么/, query('.gw-review')))
+await waitFor(() => !last('diff')?.compareMode, '切回任务改了什么')
+
+const dismissBeforeLegacy = count('dismissIntegration')
+await click(button(/不需要了/, query('.gw-review')))
+await waitFor(() => !!query('.gw-modal[role=dialog]', document), '旧版条目仍可打开不需要弹窗')
+await click(button(/确认不需要/, query('.gw-modal[role=dialog]', document)))
+await waitFor(() => count('dismissIntegration') === dismissBeforeLegacy + 1 && !query('.gw-modal', document), '旧版条目可标记不需要')
 
 const branchOpsBeforeDelete = count('branchOp')
-await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic', focusFile: 'review.txt' })
-await waitFor(() => !!query('.gw-review') && !!button(/删除分支/, query('.gw-review')), '集成分支审查渲染删除按钮')
-await click(button(/删除分支/, query('.gw-review')))
+await context(treeItem(/集成测试/))
+for (const label of [/打开原任务/, /复制分支名/, /删除分支 topic/]) menuItem(label)
+await click(menuItem(/复制分支名/))
+await waitFor(() => clipboard === 'topic', '复制分支名')
+await context(treeItem(/集成测试/))
+await click(menuItem(/删除分支 topic/))
 const deleteRequest = await confirm()
 assert.equal(deleteRequest.danger, true)
 assert.match(deleteRequest.body, /2/)
-await waitFor(() => count('branchOp') === branchOpsBeforeDelete + 1, '删除集成分支调用 branchOp')
+await waitFor(() => count('branchOp') === branchOpsBeforeDelete + 1, '侧栏删除任务分支调用 branchOp')
 assert.deepEqual(last('branchOp'), { dir, op: 'delete', name: 'topic', force: true, expectedHeadSha: head, expectedBranch: 'main' })
-
-await context(treeItem(/topic/))
-for (const label of [/打开原任务/, /复制分支名/, /删除分支 topic/]) menuItem(label)
-await click(menuItem(/复制分支名/))
-await waitFor(() => clipboard === 'topic', '复制集成分支名')
 
 integration.worktreePath = '/worktrees/topic'
 await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic' })
-await waitFor(() => !!query('.gw-review'), '带工作树的集成分支渲染')
-assert.ok(button(/查看工作树实时改动/, query('.gw-review')), '集成分支合并工作树后仍可查看实时改动')
-const worktreeDelete = button(/删除分支/, query('.gw-review'))
-assert.equal(worktreeDelete.disabled, true, '托管工作树检出时删除分支按钮必须禁用')
-assert.match(worktreeDelete.title, /工作树/)
+await waitFor(() => !!query('.gw-review'), '带工作树的任务交付渲染')
+assert.ok(button(/查看工作树实时改动/, query('.gw-review')), '带工作树交付可查看实时改动')
+await context(treeItem(/集成测试/))
+assert.equal(menuItem(/删除分支 topic/).disabled, true, '工作树检出时侧栏删除分支菜单应禁用')
+await closeMenu()
 delete integration.worktreePath
 
 {
@@ -1347,27 +1370,17 @@ delete integration.worktreePath
   await key(query('.gw-nav-filter'), 'Escape')
   assert.equal(all('.gw-task-branch').length, 2)
   assert.equal(query('.gw-review-link').textContent.trim(), '1 待合入')
-  assert.equal(query('.badge', tab(/集成分支审查/)).textContent, '1')
+  assert.equal(query('.badge', tab(/任务交付/)).textContent, '1')
   await click(query('.gw-review-link'))
   assert.deepEqual(reviewModes, ['summary', undefined])
-  assert.match(query('.gw-review').textContent, /内容相同.*历史待确认/)
-  assert.match(query('.gw-review').textContent, /两端快照相同/)
+  assert.match(query('.gw-review').textContent, /看起来已经合入 main/)
+  assert.doesNotMatch(host.textContent, /集成分支|历史待确认|等价同步/)
   assert.equal(last('diff').baseRef, base)
-  const beforeMerge = count('merge')
-  await click(button(/应用到工作区/))
-  assert.match(ui.getState().confirm.body, /topic.*→ main.*\n.*仅写入工作区，不暂存、不提交/)
-  await act(async () => ui.confirmHost.respond(false))
-  assert.equal(count('merge'), beforeMerge)
-  await click(button(/比较两端快照/))
+  await click(button(/对比快照/, query('.gw-review')))
   await waitFor(() => last('compareRefs')?.mode === 'two-dot', '按两端提交比较文件快照')
   assert.equal(last('compareRefs').baseRef, head)
   assert.equal(last('compareRefs').targetRef, firstParent)
   await click(button(/关闭对比/, query('.gw-compare-pane')))
-  api.integrations = async () => ok({ ...result, mainDirty: true, items: [{ ...synced, preflight: 'conflict', preflightConflicts: ['src/conflict.ts'] }] })
-  await refresh()
-  assert.equal(button(/应用到工作区/).disabled, true)
-  assert.match(query('.gw-review').textContent, /未提交改动/)
-  assert.match(query('.gw-review').textContent, /src\/conflict.ts/)
   api.integrations = async () => ok({ ...result, currentHeadSha: secondParent })
   await refresh()
   assert.ok(!query('.gw-review-link') && !query('.gw-review'))
@@ -2483,7 +2496,7 @@ assert.deepEqual(added, ['/picked-repo'])
     await click(button(/取消暂存 src\/a\.txt/, firstFile()))
     assert.equal(last('diff').scope, 'unstaged')
     await act(async () => finishReview(ok({ items: [], mainDirty: false, summaryOnly: true })))
-    assert.match(tab(/集成分支审查/).textContent, /1/, '写前审查不得覆盖新结果')
+    assert.match(tab(/任务交付/).textContent, /1/, '写前审查不得覆盖新结果')
 
     let finishOld
     api.status = () => new Promise(resolve => { finishOld = resolve })
@@ -2522,35 +2535,180 @@ assert.deepEqual(added, ['/picked-repo'])
   refs.localBranches = branches
   status = dirty
 
-  // ===== 集成分支状态分层静音与一键「弃用 / 标记已人工同步（可选清理）」 =====
+  // ===== v7 任务交付审查：六种 verdict、脏工作区合入、冲突覆盖、派 Agent、双模式 diff、批量清理部分失败与旧版降级 =====
   {
     const originalReviews = api.integrations
-    const archivedEquivalent = {
+    const originalApply = api.applyDelivery
+    const originalRepos = api.repos
+
+    const partialItem = {
       kind: 'integration',
-      taskId: 'arch-eq',
-      issueIdentifier: 'AD-108',
-      taskTitle: '等价同步任务',
+      taskId: 'del-partial',
+      issueIdentifier: 'AD-201',
+      taskTitle: '配额小窗连续列表',
       taskStatus: 'done',
-      branch: 'agentdeck/task-t_108',
+      branch: 'agentdeck/t_partial_c1',
       sourceSha: firstParent,
       targetBranch: 'main',
       targetSha: head,
       aheadCount: 2,
+      worktreePath: '/wt/t_partial_c1',
       needsMerge: true,
-      preflight: 'conflict',
-      mode: 'fallback_conflict',
-      conflictFiles: ['src/fake-conflict.ts'],
+      archived: false,
+      changedFiles: [
+        { status: 'M', path: 'src/a.ts' },
+        { status: 'A', path: 'src/b.ts' },
+        { status: 'M', path: 'src/c.ts' },
+        { status: 'M', path: 'src/d.ts' }
+      ],
+      delivery: {
+        verdict: 'partial',
+        baseSha: base,
+        snapshotSha: secondParent,
+        includesUncommitted: true,
+        files: [
+          { path: 'src/a.ts', status: 'M', state: 'partial', matchedLines: 1, totalLines: 21, merge: 'conflict', workspaceDirty: true },
+          { path: 'src/b.ts', status: 'A', state: 'missing', merge: 'clean' },
+          { path: 'src/c.ts', status: 'M', state: 'identical', merge: 'clean' },
+          { path: 'src/d.ts', status: 'M', state: 'superseded', merge: 'clean' }
+        ]
+      }
+    }
+
+    const pendingItem = {
+      kind: 'worktree',
+      taskId: 'del-pending',
+      issueIdentifier: 'AD-202',
+      taskTitle: '工作区待提交交付',
+      taskStatus: 'done',
+      branch: 'agentdeck/t_pending_c1',
+      sourceSha: head,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 0,
+      worktreePath: '/wt/t_pending_c1',
+      needsMerge: true,
+      archived: false,
+      changedFiles: [{ status: 'M', path: 'src/pending.ts' }],
+      delivery: {
+        verdict: 'pending',
+        baseSha: base,
+        snapshotSha: firstParent,
+        includesUncommitted: true,
+        files: [
+          { path: 'src/pending.ts', status: 'M', state: 'missing', merge: 'applied', workspaceDirty: true }
+        ]
+      }
+    }
+
+    const unknownItem = {
+      kind: 'integration',
+      taskId: 'del-unknown',
+      issueIdentifier: 'AD-203',
+      taskTitle: '缺少基线的交付',
+      taskStatus: 'done',
+      branch: 'agentdeck/t_unknown_c1',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 1,
+      needsMerge: false,
+      archived: false,
+      changedFiles: [{ status: 'M', path: 'src/unk.ts' }],
+      delivery: {
+        verdict: 'unknown',
+        baseSha: '',
+        snapshotSha: firstParent,
+        includesUncommitted: false,
+        files: [{ path: 'src/unk.ts', status: 'M', state: 'missing', merge: 'unknown' }],
+        reason: '无法确定任务起点提交'
+      }
+    }
+
+    const likelyItem = {
+      kind: 'integration',
+      taskId: 'del-likely',
+      issueIdentifier: 'AD-204',
+      taskTitle: 'Git 首屏加载优化',
+      taskStatus: 'done',
+      branch: 'agentdeck/t_likely_c1',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 1,
+      needsMerge: false,
+      archived: false,
+      changedFiles: [{ status: 'M', path: 'src/fast.ts' }],
+      delivery: {
+        verdict: 'likely-landed',
+        baseSha: base,
+        snapshotSha: firstParent,
+        includesUncommitted: false,
+        files: [
+          { path: 'src/fast.ts', status: 'M', state: 'contained', matchedLines: 12, totalLines: 12, merge: 'clean' }
+        ]
+      }
+    }
+
+    const landedItem = {
+      kind: 'integration',
+      taskId: 'del-landed',
+      issueIdentifier: 'AD-205',
+      taskTitle: '更新提示卡片',
+      taskStatus: 'done',
+      branch: 'agentdeck/t_landed_c1',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 1,
+      worktreePath: '/wt/t_landed_c1',
+      needsMerge: false,
       archived: true,
       archiveReason: 'equivalent',
-      changedFiles: [{ status: 'M', path: 'review.txt' }]
+      changedFiles: [{ status: 'M', path: 'src/landed.ts' }],
+      delivery: {
+        verdict: 'landed',
+        baseSha: base,
+        snapshotSha: firstParent,
+        includesUncommitted: false,
+        files: [
+          { path: 'src/landed.ts', status: 'M', state: 'identical', merge: 'clean' }
+        ]
+      }
     }
-    const archivedDismissed = {
-      kind: 'integration',
-      taskId: 'arch-dis',
-      issueIdentifier: 'AD-094',
-      taskTitle: '已弃用草稿实验',
+
+    const emptyItem = {
+      kind: 'worktree',
+      taskId: 'del-empty',
+      issueIdentifier: 'AD-206',
+      taskTitle: '扩展中心扫描',
       taskStatus: 'done',
-      branch: 'agentdeck/task-t_094',
+      branch: 'agentdeck/t_empty_c1',
+      sourceSha: head,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 0,
+      worktreePath: '/wt/t_empty_c1',
+      needsMerge: false,
+      archived: true,
+      archiveReason: 'equivalent',
+      changedFiles: [],
+      delivery: {
+        verdict: 'empty',
+        baseSha: head,
+        snapshotSha: head,
+        includesUncommitted: false,
+        files: []
+      }
+    }
+
+    const dismissedItem = {
+      kind: 'integration',
+      taskId: 'del-dismissed',
+      issueIdentifier: 'AD-207',
+      taskTitle: '已标记不需要草稿',
+      taskStatus: 'done',
+      branch: 'agentdeck/t_dis_c1',
       sourceSha: firstParent,
       targetBranch: 'main',
       targetSha: head,
@@ -2559,43 +2717,41 @@ assert.deepEqual(added, ['/picked-repo'])
       mode: 'dismissed',
       archived: true,
       archiveReason: 'dismissed',
-      changedFiles: []
-    }
-    const archivedOrphan = {
-      kind: 'integration',
-      taskId: 'arch-orp',
-      taskTitle: '历史分支残留',
-      taskStatus: 'done',
-      branch: 'agentdeck/task-t_old',
-      sourceSha: firstParent,
-      targetBranch: 'main',
-      targetSha: head,
-      aheadCount: 1,
-      needsMerge: false,
-      archived: true,
-      archiveReason: 'orphan',
-      changedFiles: []
-    }
-    const activeConflict = {
-      kind: 'integration',
-      taskId: 'act-1',
-      issueIdentifier: 'AD-112',
-      taskTitle: '活跃冲突分支',
-      taskStatus: 'done',
-      branch: 'agentdeck/task-t_112',
-      sourceSha: firstParent,
-      targetBranch: 'main',
-      targetSha: head,
-      aheadCount: 3,
-      worktreePath: '/wt/t_112',
-      worktreeDirty: true,
-      needsMerge: true,
-      preflight: 'conflict',
-      preflightConflicts: ['src/conflict.ts'],
-      changedFiles: [{ status: 'M', path: 'src/conflict.ts' }]
+      changedFiles: [{ status: 'M', path: 'src/dis.ts' }],
+      delivery: {
+        verdict: 'pending',
+        baseSha: base,
+        snapshotSha: secondParent,
+        includesUncommitted: false,
+        files: [{ path: 'src/dis.ts', status: 'M', state: 'missing', merge: 'clean' }]
+      }
     }
 
-    // 1) 全归档静音场景（含故意混入 preflight:'conflict' + mode:'fallback_conflict' 伴随 archived:true 验证前端防线）
+    const runningItem = {
+      kind: 'worktree',
+      taskId: 'del-running',
+      issueIdentifier: 'AD-208',
+      taskTitle: '正在执行的任务',
+      taskStatus: 'running',
+      branch: 'agentdeck/t_running_c1',
+      sourceSha: head,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 0,
+      worktreePath: '/wt/t_running_c1',
+      needsMerge: false,
+      archived: false,
+      changedFiles: [{ status: 'M', path: 'src/run.ts' }],
+      delivery: {
+        verdict: 'unknown',
+        baseSha: base,
+        snapshotSha: firstParent,
+        includesUncommitted: true,
+        files: [{ path: 'src/run.ts', status: 'M', state: 'missing', merge: 'clean' }]
+      }
+    }
+
+    // 1) 全已合入静音场景 + 即使旧字段混入 conflict 也不报错不标红
     const syncedClean = { ...clean, ahead: 0, behind: 0, upstream: 'origin/main' }
     status = syncedClean
     api.integrations = async () => ok({
@@ -2603,116 +2759,247 @@ assert.deepEqual(added, ['/picked-repo'])
       currentBranch: 'main',
       currentHeadSha: head,
       mainDirty: false,
-      items: [archivedEquivalent, archivedDismissed, archivedOrphan]
+      items: [landedItem, emptyItem, dismissedItem]
     })
     await open({ dir, mode: 'log' })
-    await waitFor(() => !!query('.gw-archived-tree'), '全归档静音分组就绪')
-    assert.ok(!query('.gw-review-link'), '全归档时顶部不应显示待合入按钮')
-    assert.ok(query('.gw-guide-bar.is-ok'), '全归档且工作区干净时引导条应为绿色干净态')
-    assert.match(query('.gw-guide-bar').textContent, /工作区干净/)
-    assert.equal(query('.badge', tab(/集成分支审查/)).textContent.trim(), '0', 'Tab 徽标应为 0')
-    const agentSectionQuiet = findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host)
-    assert.equal(query('.gw-tree-head .cnt', agentSectionQuiet).textContent.trim(), '0', '侧栏 AgentDeck 联动头部计数应为 0')
-    assert.match(agentSectionQuiet.textContent, /暂无活跃待合入任务分支/)
-    const archivedTreeQuiet = query('.gw-archived-tree', agentSectionQuiet)
-    assert.equal(archivedTreeQuiet.open, false, '历史 / 已归档分组默认应折叠')
-    assert.equal(query('.gw-sub-tree-head .cnt', archivedTreeQuiet).textContent.trim(), '3', '归档子分组计数应为 3')
-    assert.equal(all('.gw-pill-err', query('.gw-sidebar')).length, 0, '全归档侧栏绝不可渲染红色冲突胶囊')
-    assert.equal(all('.gw-task-branch.is-archived', archivedTreeQuiet).length, 3)
-    assert.match(archivedTreeQuiet.textContent, /已等价同步/)
-    assert.match(archivedTreeQuiet.textContent, /已弃用/)
-    assert.match(archivedTreeQuiet.textContent, /历史残留/)
-    await click(tab(/集成分支审查/))
-    await waitFor(() => !!query('.gw-review-empty'), '全归档默认不强选归档项而展示清爽空态')
-    assert.match(query('.gw-review-empty').textContent, /当前没有待合入的活跃任务分支/)
-    // 展开归档分组查看等价同步项，验证审查页不标红色冲突
-    await click(query('.gw-sub-tree-head', archivedTreeQuiet))
-    assert.equal(archivedTreeQuiet.open, true)
-    await click(treeItem(/AD-108/))
-    await waitFor(() => !!query('.gw-review'), '点击侧栏归档项进入审查视图')
-    assert.equal(all('.gw-pill-err', query('.gw-review')).length, 0, '归档项在审查页绝不可标红色冲突')
-    assert.ok(!query('.gw-notice', query('.gw-review')), '归档项不可展示冲突处理告警框')
-    assert.ok(!all('button', query('.gw-review')).some(n => /应用到工作区/.test(textOf(n))), '归档项不应展示应用到工作区主按钮')
-    assert.match(query('.gw-review').textContent, /已等价同步/)
-    assert.ok(query('.gw-review-explain.is-ok', query('.gw-review')), '等价同步说明框应带 .is-ok')
+    await waitFor(() => !!query('.gw-delivery-done-section'), '全已合入交付分组就绪')
+    assert.ok(!query('.gw-review-link'), '无 needsMerge 时顶部不应显示待合入按钮')
+    assert.ok(query('.gw-guide-bar.is-ok'), '无待合入且工作区干净时引导条应为绿色干净态')
+    assert.equal(query('.badge', tab(/任务交付/)).textContent.trim(), '0', 'Tab 徽标只数 needsMerge')
+    assert.doesNotMatch(host.textContent, /集成分支|历史待确认|等价同步/)
 
-    // 2) 混合场景（1 个活跃 conflict + needsMerge:true + 2 个归档项）
+    await click(tab(/任务交付/))
+    await waitFor(() => !!query('.gw-review-empty'), '无待合入时进入任务交付展示清爽提示')
+    // 已合入与已弃用项均可点击查看 diff 与切换对比模式
+    await click(treeItem(/更新提示卡片/))
+    await waitFor(() => !!query('.gw-delivery-pane') && last('diff')?.file === 'src/landed.ts', '已合入交付也能看 diff')
+    assert.equal(last('diff').baseRef, base)
+    assert.equal(last('diff').targetRef, firstParent)
+    await click(button(/与 main 现状对比/, query('.gw-delivery-pane')))
+    await waitFor(() => last('diff')?.baseRef === head && last('diff')?.targetRef === firstParent && last('diff')?.compareMode === 'two-dot', '已合入交付可切换现状对比')
+    await click(treeItem(/已标记不需要草稿/))
+    await waitFor(() => last('diff')?.file === 'src/dis.ts', '已弃用交付也能看 diff')
+    assert.equal(last('diff').baseRef, base)
+    assert.equal(last('diff').targetRef, secondParent)
+
+    // 2) 混合全部六种 verdict + 运行中任务：侧栏分组、计数口径（只数 needsMerge）与悬停提示
+    status = syncedClean
     api.integrations = async () => ok({
       repoDir: dir,
       currentBranch: 'main',
       currentHeadSha: head,
       mainDirty: false,
-      items: [archivedEquivalent, activeConflict, archivedDismissed]
+      items: [partialItem, pendingItem, unknownItem, likelyItem, landedItem, emptyItem, dismissedItem, runningItem]
     })
     await open({ dir, mode: 'log' })
     await waitFor(() => !!query('.gw-review-link'), '混合场景顶栏待合入按钮就绪')
-    assert.equal(query('.gw-review-link').textContent.trim(), '1 待合入')
-    assert.equal(query('.badge', tab(/集成分支审查/)).textContent.trim(), '1')
-    const agentSectionMixed = findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host)
-    assert.equal(query('.gw-tree-head .cnt', agentSectionMixed).textContent.trim(), '1')
-    assert.ok(query('.gw-task-branch:not(.is-archived) .gw-pill-err', agentSectionMixed), '活跃冲突项应保留红色冲突胶囊')
-    assert.match(query('.gw-pill-err', agentSectionMixed).textContent, /冲突/)
-    assert.match(query('.gw-guide-bar').textContent, /有 1 个 Agent 任务分支待审查合入/)
+    assert.equal(query('.gw-review-link').textContent.trim(), '2 待合入', '只数 needsMerge（partial + pending = 2）')
+    assert.equal(query('.badge', tab(/任务交付/)).textContent.trim(), '2')
+    assert.match(query('.gw-guide-bar').textContent, /2 份任务交付待合入/)
+    // 多仓总览计数同步为 2
+    await click(button(/多仓总览/, query('.gw-topbar')))
+    await waitFor(() => !!query('.gw-multirepo-pane'), '打开多仓总览核对计数')
+    const currentRepoCard = all('.gw-repo-card', query('.gw-multirepo-pane')).find(card => card.getAttribute('data-repo-dir') === dir)
+    assert.match(query('.gw-repo-review-btn', currentRepoCard).textContent, /2 待合入/)
+    await click(button(/返回当前仓库/, query('.gw-multirepo-pane')))
 
-    // 3a) 侧栏右键菜单触发「标记已人工同步 / 弃用…」弹窗，勾选清理提交
-    const dismissBeforeSidebar = count('dismissIntegration')
-    await context(treeItem(/AD-112/))
-    await click(menuItem(/标记已人工同步 \/ 弃用/))
-    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '侧栏右键应打开弃用确认弹窗')
-    let dismissModal = query('.gw-modal[role=dialog]', document)
-    const cleanupCheckbox = query('input[type=checkbox]', dismissModal)
-    assert.ok(cleanupCheckbox && !cleanupCheckbox.checked, '默认不应勾选清理')
-    assert.match(button(/确认弃用/, dismissModal).textContent, /确认弃用 \/ 标记已同步/)
-    await click(cleanupCheckbox)
-    assert.equal(cleanupCheckbox.checked, true)
-    await waitFor(() => !!query('.gw-modal-warn', dismissModal), '脏工作树且勾选清理时应显示警告')
-    assert.match(query('.gw-modal-warn', dismissModal).textContent, /未提交改动/)
-    await click(button(/^弃用并清理$/, dismissModal))
-    await waitFor(() => count('dismissIntegration') === dismissBeforeSidebar + 1 && !query('.gw-modal', document), '提交弃用并清理')
-    assert.deepEqual(last('dismissIntegration'), {
-      dir,
-      taskId: 'act-1',
-      branch: 'agentdeck/task-t_112',
-      worktreePath: '/wt/t_112',
-      cleanup: true,
-      expectedHeadSha: head,
-      expectedBranch: 'main'
+    // 切换主工作区为脏状态 + mainDirty=true
+    status = dirty
+    api.integrations = async () => ok({
+      repoDir: dir,
+      currentBranch: 'main',
+      currentHeadSha: head,
+      mainDirty: true,
+      items: [partialItem, pendingItem, unknownItem, likelyItem, landedItem, emptyItem, dismissedItem, runningItem]
     })
+    await refresh()
+    await waitFor(() => !!query('.gw-sidebar .gw-delivery-group'), '脏工作区状态同步就绪')
 
-    // 3b) 审查页顶部「弃用 / 已同步」按钮打开弹窗不勾选清理提交
+    const agentSection = findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host)
+    const needGroup = query('[aria-label="需要处理"]', agentSection)
+    const checkGroup = query('[aria-label="待你确认"]', agentSection)
+    const runningGroup = query('[aria-label="运行中"]', agentSection)
+    const doneGroup = query('[aria-label="已合入，可清理"]', agentSection)
+    assert.equal(query('.gw-delivery-group-cnt', needGroup).textContent.trim(), '3', '需要处理包含 partial/pending/unknown')
+    assert.equal(query('.gw-delivery-group-cnt', checkGroup).textContent.trim(), '1', '待你确认包含 likely-landed')
+    assert.equal(query('.gw-delivery-group-cnt', runningGroup).textContent.trim(), '1', '运行中任务单独分组')
+    assert.equal(query('.gw-delivery-group-cnt', doneGroup).textContent.trim(), '3', '已合入可清理包含 landed/empty/dismissed')
+    const partialRow = treeItem(/配额小窗连续列表/)
+    assert.ok(!partialRow.textContent.includes('agentdeck/t_partial_c1'), '侧栏行文本不直接塞长分支名')
+    assert.match(partialRow.getAttribute('title') || '', /agentdeck\/t_partial_c1/, '分支名放到悬停提示')
+
+    // 3) 进入 partial（主工作区脏 + 预演有冲突）：默认勾选、不可禁用、确认提示、派 Agent 与双模式 diff
     await click(query('.gw-review-link'))
-    await waitFor(() => !!query('.gw-review') && all('.gw-review-picker optgroup').length === 2, '进入审查页并按活跃/归档分组渲染选择器')
-    const optgroups = all('.gw-review-picker optgroup')
-    assert.deepEqual(optgroups.map(group => group.label), ['活跃 / 待合入', '历史 / 已归档'])
-    const dismissBeforeReview = count('dismissIntegration')
-    await click(button(/弃用 \/ 已同步/, query('.gw-review')))
-    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '审查页顶部按钮应打开弃用确认弹窗')
-    dismissModal = query('.gw-modal[role=dialog]', document)
-    assert.equal(query('input[type=checkbox]', dismissModal).checked, false)
-    await click(button(/确认弃用 \/ 标记已同步/, dismissModal))
-    await waitFor(() => count('dismissIntegration') === dismissBeforeReview + 1 && !query('.gw-modal', document), '提交仅标记弃用')
-    assert.deepEqual(last('dismissIntegration'), {
+    await waitFor(() => !!query('.gw-delivery-pane') && /7 个|4 个文件/.test(query('.gw-delivery-verdict').textContent), '进入 partial 交付详情')
+    assert.match(query('.gw-delivery-why').textContent, /主工作区有未提交改动，合入时会保留/)
+    const fileChecks = all('.gw-delivery-file input[type=checkbox]', query('.gw-delivery-pane'))
+    assert.deepEqual(fileChecks.map(cb => cb.checked), [true, true, false, false], '默认只勾选 partial 与 missing')
+    const mergeBtn = button(/合入选中的 2 个文件/, query('.gw-delivery-pane'))
+    assert.equal(mergeBtn.disabled, false, '主工作区脏且预演有冲突时，合入按钮绝不能禁用')
+    assert.match(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent, /1 个文件会留下冲突标记.*原内容会先备份/)
+
+    // 验证两种 diff 对比请求参数
+    assert.equal(last('diff').baseRef, base)
+    assert.equal(last('diff').targetRef, secondParent)
+    await click(button(/与 main 现状对比/, query('.gw-delivery-pane')))
+    await waitFor(() => last('diff')?.baseRef === head && last('diff')?.targetRef === secondParent && last('diff')?.compareMode === 'two-dot', '切换为与目标分支现状对比 two-dot')
+    await click(button(/任务改了什么/, query('.gw-delivery-pane')))
+    await waitFor(() => last('diff')?.baseRef === base && last('diff')?.targetRef === secondParent, '切回任务改了什么')
+
+    // 验证派 Agent 合入参数（integrate-delivery）
+    await input(query('select[aria-label="执行 Agent"]', query('.gw-delivery-pane')), 'dev')
+    const dispatchBeforeDelivery = count('dispatch')
+    await click(button(/派 Agent 合入/, query('.gw-delivery-pane')))
+    await waitFor(() => count('dispatch') === dispatchBeforeDelivery + 1, '派发 integrate-delivery 任务')
+    assert.deepEqual(last('dispatch'), {
       dir,
-      taskId: 'act-1',
-      branch: 'agentdeck/task-t_112',
-      worktreePath: '/wt/t_112',
-      cleanup: false,
+      action: 'integrate-delivery',
+      agentId: 'dev',
+      deliveryBaseSha: base,
+      deliverySnapshotSha: secondParent,
+      files: ['src/a.ts', 'src/b.ts'],
+      relatedTaskId: 'del-partial',
+      sourceBranch: 'agentdeck/t_partial_c1',
+      targetBranch: 'main'
+    })
+
+    // 点击合入选中的 2 个文件 -> 确认弹窗说明保留改动、冲突标记、备份 -> 返回冲突时跳到工作区选中首个冲突文件
+    const applyBeforeMerge = count('applyDelivery')
+    applyDeliveryImpl = async request => {
+      remember('applyDelivery', request)
+      status = { ...dirty, unstaged: [{ path: 'src/a.ts', unstaged: 'M' }, ...dirty.unstaged] }
+      return ok({
+        applied: ['src/a.ts', 'src/b.ts'],
+        conflictFiles: ['src/a.ts'],
+        skipped: [],
+        backupPath: '/backup/p1.patch',
+        message: '已写入，1 个文件有冲突'
+      })
+    }
+    await click(mergeBtn)
+    const mergeConfirm = ui.getState().confirm
+    assert.ok(mergeConfirm, '点击合入需先确认')
+    assert.match(mergeConfirm.body, /保留现有改动/)
+    assert.match(mergeConfirm.body, /1 个文件预计会留下冲突标记/)
+    assert.match(mergeConfirm.body, /原内容会先备份/)
+    await confirm(false)
+    await waitFor(() => count('applyDelivery') === applyBeforeMerge + 1 && selectedTab(tab(/工作区变更/)), '有冲突时跳到工作区变更')
+    assert.deepEqual(last('applyDelivery'), {
+      dir,
+      taskId: 'del-partial',
+      branch: 'agentdeck/t_partial_c1',
+      worktreePath: '/wt/t_partial_c1',
+      files: ['src/a.ts', 'src/b.ts'],
+      mode: 'merge',
+      expectedBaseSha: base,
+      expectedSnapshotSha: secondParent,
       expectedHeadSha: head,
       expectedBranch: 'main'
     })
+    assert.equal(query('.gw-file-row[aria-current="true"]')?.getAttribute('data-path'), 'src/a.ts', '应自动选中并预览首个冲突文件')
+    assert.equal(last('diff')?.file, 'src/a.ts', '应自动加载首个冲突文件 Diff')
+    assert.equal(last('diff')?.scope, 'unstaged')
 
-    // 3c) 归档项清理入口与 Esc 关闭弹窗测试
-    const archivedTreeMixed = query('.gw-archived-tree', findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host))
-    await click(query('.gw-sub-tree-head', archivedTreeMixed))
-    await click(treeItem(/AD-108/))
-    await waitFor(() => !!button(/清理分支与工作树/, query('.gw-review')), '等价同步归档项应显示清理分支与工作树按钮')
-    await click(button(/清理分支与工作树/, query('.gw-review')))
-    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '点击清理分支与工作树打开弹窗')
-    assert.equal(query('.gw-modal input[type=checkbox]', document).checked, true, '归档清理弹窗应默认勾选清理')
-    await key(query('.gw-modal[role=dialog]', document), 'Escape')
-    await waitFor(() => !query('.gw-modal', document), 'Esc 应能关闭弃用/清理弹窗')
+    // 4) 无冲突合入成功提示 + 单个冲突文件「用任务版本覆盖」(mode=theirs)
+    await click(tab(/任务交付/))
+    await click(treeItem(/配额小窗连续列表/))
+    await waitFor(() => !!query('.gw-delivery-pane'), '回到 partial 交付')
+    applyDeliveryImpl = undefined
+    await click(button(/用任务版本覆盖/, query('.gw-delivery-pane')))
+    const theirsConfirm = ui.getState().confirm
+    assert.ok(theirsConfirm && theirsConfirm.danger, '单文件覆盖需危险二次确认')
+    await confirm(true)
+    await waitFor(() => last('applyDelivery')?.mode === 'theirs', '执行单文件 mode=theirs 覆盖')
+    assert.deepEqual(last('applyDelivery').files, ['src/a.ts'])
+    assert.ok(query('.gw-delivery-alert.is-ok', query('.gw-delivery-pane')), '无冲突合入应提示检查后提交')
 
+    // 5) 其余 verdict 覆盖：pending(applied)、unknown、likely-landed（派 Agent 核对 + 确认已合入并清理）
+    await click(treeItem(/工作区待提交交付/))
+    await waitFor(() => /已在工作区，待提交/.test(query('.gw-delivery-pane').textContent), 'pending + merge=applied 显示已在工作区，待提交')
+    assert.equal(last('diff').baseRef, base)
+    assert.equal(last('diff').targetRef, firstParent)
+
+    await click(treeItem(/缺少基线的交付/))
+    await waitFor(() => /暂时无法判断/.test(query('.gw-delivery-verdict').textContent), 'unknown verdict 展示')
+    assert.equal(button(/合入选中的/, query('.gw-delivery-pane')).disabled, true, '缺少基线时合入禁用')
+    assert.match(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent, /缺少交付起点或快照提交/)
+
+    await click(treeItem(/Git 首屏加载优化/))
+    await waitFor(() => /看起来已经合入 main/.test(query('.gw-delivery-verdict').textContent), 'likely-landed verdict 展示')
+    assert.match(query('.gw-delivery-why').textContent, /新增的 12 行都能在 main 当前内容里找到/)
+    const dispatchBeforeCheck = count('dispatch')
+    await click(button(/派 Agent 核对/, query('.gw-delivery-pane')))
+    await waitFor(() => count('dispatch') === dispatchBeforeCheck + 1, 'likely-landed 派 Agent 核对参数正确')
+    assert.equal(last('dispatch').action, 'integrate-delivery')
+    assert.deepEqual(last('dispatch').files, ['src/fast.ts'])
+    await click(button(/确认已合入并清理/, query('.gw-delivery-pane')))
+    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '确认已合入并清理打开确认弹窗')
+    const dismissModal = query('.gw-modal[role=dialog]', document)
+    assert.doesNotMatch(dismissModal.textContent, /不可撤销/, '清理弹窗文案不应出现不可撤销')
+    assert.match(dismissModal.textContent, /可恢复的快照/, '应说明保留可恢复快照')
+    const dismissBeforeLikely = count('dismissIntegration')
+    await click(button(/^确认已合入并清理$/, dismissModal))
+    await waitFor(() => count('dismissIntegration') === dismissBeforeLikely + 1, '确认已合入并清理调用 dismissIntegration')
+    assert.equal(last('dismissIntegration').cleanup, true)
+
+    // 6) 真实禁用原因展示：readonly-managed / locked-by-task / 主仓 conflictKind / running 任务
+    await click(treeItem(/正在执行的任务/))
+    await waitFor(() => /任务运行中/.test(query('.gw-delivery-verdict').textContent), 'running 任务显示原因')
+    assert.match(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent, /任务尚未结束/)
+
+    await click(treeItem(/配额小窗连续列表/))
+    status = { ...dirty, conflictKind: 'merge', conflictFiles: ['src/conflict.ts'] }
+    await refresh()
+    await waitFor(() => button(/合入选中的/, query('.gw-delivery-pane')).disabled === true, '主仓正在合并时禁用合入')
+    assert.match(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent, /主仓库当前正在合并/)
+
+    status = { ...dirty, ownership: 'readonly-managed', readOnlyReason: '只读目录' }
+    await refresh()
+    await waitFor(() => /当前目录为只读状态/.test(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent), '只读目录必须显示禁用原因')
+    status = dirty
+    await refresh()
+    await waitFor(() => !button(/^全部清理/, query('[aria-label="已合入，可清理"]', host)).disabled, '恢复主仓可清理状态')
+
+    // 7) 全部清理：一次确认，同一个 actions.run 顺序处理，部分失败不中断其余并汇总成功/失败数
+    await act(async () => { ui.toast.clear() })
+    const dismissCalls = []
+    dismissIntegrationImpl = async request => {
+      dismissCalls.push(request)
+      remember('dismissIntegration', request)
+      if (request.taskId === 'del-empty') return { ok: false, code: 'git-failed', error: '工作树被占用' }
+      return ok({
+        taskId: request.taskId,
+        branch: request.branch,
+        updatedTaskIds: [request.taskId],
+        removedWorktree: Boolean(request.cleanup && request.worktreePath),
+        deletedBranch: Boolean(request.cleanup && request.branch),
+        message: '已清理'
+      })
+    }
+    await click(button(/^全部清理/, query('[aria-label="已合入，可清理"]', host)))
+    const batchConfirm = ui.getState().confirm
+    assert.ok(batchConfirm, '全部清理应弹出一次确认')
+    assert.doesNotMatch(batchConfirm.body, /不可撤销/)
+    assert.match(batchConfirm.body, /可恢复的快照/)
+    await confirm(false)
+    await waitFor(() => dismissCalls.length === 2, '全部清理应在一次 run 内顺序处理全部项，个别失败不中断其余')
+    assert.deepEqual(dismissCalls.map(c => c.taskId), ['del-landed', 'del-empty'])
+    assert.equal(dismissCalls[0].cleanup, true, 'agentdeck/t_* 托管分支应随全部清理一起清理')
+    assert.ok(ui.getState().toasts.some(t => /成功 1 项.*失败 1 项/.test(t.text)), '应汇总全部清理的成功与失败数')
+
+    // 8) 旧版降级：api.applyDelivery 缺失时不报错且显示文件列表与清理操作
+    delete api.applyDelivery
+    await open({ dir, mode: 'integrations', focusTaskId: 'del-partial' })
+    await waitFor(() => !!query('.gw-delivery-pane'), '缺少 applyDelivery 时仍可渲染')
+    assert.ok(query('.gw-delivery-file', query('.gw-delivery-pane')), '仍展示文件列表')
+    assert.equal(all('button', query('.gw-delivery-pane')).some(b => /合入选中的/.test(textOf(b))), false, '缺少 applyDelivery 时不渲染合入按钮')
+    assert.ok(button(/不需要了/, query('.gw-delivery-pane')), '仍提供弃用/清理操作')
+
+    api.applyDelivery = originalApply
+    applyDeliveryImpl = undefined
+    dismissIntegrationImpl = undefined
     api.integrations = originalReviews
+    api.repos = originalRepos
     status = dirty
   }
 
@@ -2959,6 +3246,74 @@ assert.deepEqual(added, ['/picked-repo'])
       api.sync = originalSync
       status = dirty
     }
+  }
+  // ===== TaskDetail 集成横幅：「在 Git 工作台处理」定位跳转到 integrations =====
+  {
+    const { TaskDetail } = bundle
+    const noopSub = () => () => {}
+    window.matchMedia ||= () => ({ matches: false, media: '', onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false } })
+    window.Element.prototype.scrollIntoView ||= () => {}
+    window.Element.prototype.scrollTo ||= () => {}
+    globalThis.ResizeObserver ||= class { observe() {} unobserve() {} disconnect() {} }
+    globalThis.requestAnimationFrame ||= window.requestAnimationFrame.bind(window)
+    globalThis.cancelAnimationFrame ||= window.cancelAnimationFrame.bind(window)
+    globalThis.getComputedStyle ||= window.getComputedStyle.bind(window)
+    Object.assign(window.agentdeck, {
+      goals: { list: async () => [], onUpdated: noopSub, onDeleted: noopSub },
+      meetings: { list: async () => [], onUpdated: noopSub, onDeleted: noopSub },
+      skills: { list: async () => ({ skills: [] }) },
+      tasks: {
+        events: async () => [],
+        onEvent: noopSub,
+        onEventsInvalidated: noopSub,
+        get: async () => null,
+        onPermission: noopSub,
+        pendingPermissions: async () => [],
+        mergeToBase: async () => ({ ok: true })
+      },
+      sidecar: { onStatus: noopSub },
+      issues: { get: async () => null, comments: async () => [], runs: async () => [], onUpdated: noopSub, update: async () => null },
+      permissions: { list: async () => [], onPrompt: noopSub, onResolved: noopSub },
+      familyNotes: { list: async () => ({ notes: [] }), onUpdated: noopSub, onDeleted: noopSub }
+    })
+    const bannerTask = {
+      id: 't_banner',
+      issueId: 'iss_banner',
+      title: '交付横幅跳转测试',
+      prompt: 'test',
+      workdir: '/tmp/wt_banner',
+      backend: 'codex',
+      status: 'done',
+      runId: 'run_banner',
+      createdAt: Date.now(),
+      worktree: {
+        ownerTaskId: 't_banner',
+        repoDir: '/repo',
+        path: '/tmp/wt_banner',
+        branch: 'agentdeck/t_banner',
+        baseSha: base,
+        createdAt: Date.now(),
+        cleanupStatus: 'active'
+      },
+      integration: {
+        branch: 'agentdeck/t_banner',
+        targetBranch: 'main',
+        mode: 'fallback_conflict',
+        note: '自动合入存在冲突，请处理',
+        runId: 'run_banner'
+      }
+    }
+    await render(TaskDetail, { task: bannerTask, tasks: [bannerTask], onSelect: () => {} })
+    const jumpBtn = await waitFor(() => button(/在 Git 工作台处理/, host), 'TaskDetail 集成横幅应展示在 Git 工作台处理')
+      .then(() => button(/在 Git 工作台处理/, host))
+    await click(jumpBtn)
+    assert.equal(ui.getState().view, 'git')
+    assert.deepEqual(ui.getState().gitTarget, {
+      dir: '/repo',
+      mode: 'integrations',
+      focusTaskId: 't_banner',
+      focusBranch: 'agentdeck/t_banner'
+    })
   }
 }
 await act(async () => { app.unmount() })

@@ -22,6 +22,8 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       if (started !== generation || (background && reads.get(operation) !== request)) return result
       if (result.ok) {
         setFailure(previous => !background || previous?.operation === operation ? undefined : previous)
+      } else if (result.markerFiles?.length || result.emptyStep || result.overwriteFiles?.length) {
+        setFailure(undefined) // 由对应的确认框处理
       } else if ((result.code !== 'cancelled' && !result.cancelled) || result.interruptedWrite) {
         setFailure({ ...result, operation, sync })
       }
@@ -32,14 +34,14 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       ...bridge,
       repos: dirs => observe('列出仓库', () => bridge.repos(dirs), true),
       status: path => observe('读取仓库状态', () => bridge.status(path), true),
-      integrations: (path, mode) => observe('读取集成分支', () => bridge.integrations(path, mode), true),
+      integrations: (path, mode) => observe('读取任务交付', () => bridge.integrations(path, mode), true),
       outputList: path => observe('读取命令日志', () => bridge.outputList(path), true),
       refs: path => observe('读取分支与标签', () => bridge.refs(path), true),
       log: input => observe('读取提交历史', () => bridge.log(input), true),
       commitDetail: input => observe('读取提交详情', () => bridge.commitDetail(input), true),
       diff: input => observe('读取差异', () => bridge.diff(input), true),
-      mergeIntegration: input => observe('合入集成分支', () => bridge.mergeIntegration(input)),
-      dismissIntegration: input => observe('弃用集成分支', () => bridge.dismissIntegration!(input)),
+      mergeIntegration: input => observe('合入任务交付', () => bridge.mergeIntegration(input)),
+      dismissIntegration: input => observe('处理任务交付', () => bridge.dismissIntegration!(input)),
       stage: input => observe('暂存', () => bridge.stage(input)),
       unstage: input => observe('取消暂存', () => bridge.unstage(input)),
       discard: input => observe('丢弃改动', () => bridge.discard(input)),

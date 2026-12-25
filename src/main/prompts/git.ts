@@ -21,6 +21,8 @@ export interface GitTaskPromptContext {
   quotedSourceBranch?: string
   quotedTargetBranch?: string
   quotedCompareLabel?: string
+  /** 交付基线与快照提交（integrate-delivery） */
+  quotedDelivery?: string
   quotedNote?: string
   quotedRelatedTaskId?: string
   conflictKind?: GitConflictKind
@@ -73,6 +75,10 @@ export function buildGitTaskPrompt(context: GitTaskPromptContext): { title: stri
     'summarize-compare': {
       title: '总结 Git 对比改动',
       instructions: '只读分析两个提交或分支之间的对比改动。先说明基准、目标和实际比较方式，注意区分共同祖先与两端直接比较。按模块概括目标侧的行为变化、接口兼容性、潜在风险和重点核验项。以范围内差异为准，不用提交列表替代补丁证据。不得修改文件、暂存、提交或推送。'
+    },
+    'integrate-delivery': {
+      title: '合入任务交付',
+      instructions: '把一份未合入的任务交付整合进当前工作区。交付内容是基线提交到快照提交之间的差异，用 git diff 和 git show 读取。当前分支可能已用其他提交包含其中一部分，先逐文件核对哪些已存在、哪些确实缺失，只补缺失的部分，不要用旧版本覆盖后来的修改。工作区可能有用户未提交的改动，必须保留。只编辑清单内的文件，确需改动其他文件时先说明原因。遇到业务取舍时保留现状并报告。不要暂存、提交、推送、切换分支，也不要删除来源分支或工作树。完成后按仓库 AGENTS.md 运行适用的检查。最终报告逐个文件说明：已存在、已补入或未处理及原因，并给出能否弃用这份交付的结论。'
     }
   }
   const action = actions[context.action]
@@ -87,6 +93,9 @@ export function buildGitTaskPrompt(context: GitTaskPromptContext): { title: stri
   }
   if (context.action === 'summarize-compare' && context.quotedCompareLabel) {
     parts.push(`【对比范围】\n${context.quotedCompareLabel}`)
+  }
+  if (context.action === 'integrate-delivery' && context.quotedDelivery) {
+    parts.push(`【交付范围】\n${context.quotedDelivery}`)
   }
   if (context.quotedRelatedTaskId) parts.push(`【关联任务】\n${context.quotedRelatedTaskId}`)
   if (context.quotedFiles) parts.push(`【文件清单${context.action === 'resolve-conflict' ? '（每行一个 JSON 字符串）' : ''}】\n${context.quotedFiles}`)

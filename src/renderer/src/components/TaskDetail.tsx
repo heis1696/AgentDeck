@@ -967,6 +967,24 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     || currentIntegration?.mode === 'fallback_conflict'
     || currentIntegration?.mode === 'failed'
   )
+  const gitRepoDir = focusedTask.worktree?.repoDir || rootTask.worktree?.repoDir || rootTask.workdir || previewDirectory(focusedTask)
+  const hasPendingDeliveryBranch = Boolean(
+    currentIntegration
+    && currentIntegration.mode !== 'merged_to_base'
+    && currentIntegration.mode !== 'dismissed'
+    && (
+      hasMergeableBranch
+      || (currentIntegration.pendingBranches && currentIntegration.pendingBranches.length > 0)
+      || currentIntegration.mode === 'integration_branch'
+      || Boolean(currentIntegration.branch && currentIntegration.branch.startsWith('agentdeck/'))
+    )
+  )
+  const canOpenGitDelivery = Boolean(
+    gitRepoDir
+    && currentIntegration
+    && currentIntegration.mode !== 'dismissed'
+    && (isIntegrationWarn || hasPendingDeliveryBranch)
+  )
   const fileStatMatch = gitChanges?.stat.match(/(\d+)\s+file/)
   const diffLinesCount = gitChanges?.stat ? gitChanges.stat.split(/\r?\n/).filter((l) => l.includes('|')).length : 0
   const diffTotal = fileStatMatch ? Number(fileStatMatch[1]) : (diffLinesCount || (gitChanges?.diff ? 1 : 0))
@@ -1578,6 +1596,22 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                     onClick={() => void handleMergeToBase()}
                   >
                     {mergingToBase ? '应用中…' : `应用到 ${mergeTargetLabel} 工作区`}
+                  </button>
+                )}
+                {canOpenGitDelivery && (
+                  <button
+                    type="button"
+                    className="mini link"
+                    onClick={() => ui.openGit({
+                      dir: gitRepoDir,
+                      mode: 'integrations',
+                      focusTaskId: focusedTask.id,
+                      ...(currentIntegration.branch || currentIntegration.pendingBranches?.[0]
+                        ? { focusBranch: currentIntegration.branch || currentIntegration.pendingBranches?.[0] }
+                        : {})
+                    })}
+                  >
+                    在 Git 工作台处理
                   </button>
                 )}
                 {currentIntegration.branch && (previewDirectory(focusedTask) || rootTask.workdir) && (

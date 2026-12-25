@@ -1,4 +1,6 @@
 import { constants as fsConstants, promises as fs } from 'node:fs'
+import { lstat } from 'node:fs/promises'
+import path from 'node:path'
 import { parseGitBlamePorcelain, parseGitLogOutput, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitBlameData, GitBlameRequest, GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange,
@@ -26,7 +28,8 @@ class LogError extends Error {
     message: string,
     readonly outputId?: string,
     readonly interruptedWrite?: boolean,
-    readonly staleLockDetected?: boolean
+    readonly staleLockDetected?: boolean,
+    readonly overwriteFiles?: string[]
   ) { super(message) }
 }
 
@@ -39,7 +42,8 @@ function fail(error: unknown): GitUiResult<never> {
     ...(error instanceof LogError && error.outputId ? { outputId: error.outputId } : {}),
     ...(code === 'cancelled' ? { cancelled: true } : {}),
     ...(error instanceof LogError && error.interruptedWrite ? { interruptedWrite: true } : {}),
-    ...(error instanceof LogError && error.staleLockDetected ? { staleLockDetected: true } : {})
+    ...(error instanceof LogError && error.staleLockDetected ? { staleLockDetected: true } : {}),
+    ...(error instanceof LogError && error.overwriteFiles?.length ? { overwriteFiles: error.overwriteFiles } : {})
   }
 }
 
@@ -460,6 +464,38 @@ export async function getBlame(ctx: RepoContext, input: GitBlameRequest): Promis
   } catch (error) { return fail(error) }
 }
 
+/** 硬重置会覆盖的未跟踪文件（含忽略文件、文件与目录互相遮挡）。只查目标有而索引没有的路径 */
+async function findHardResetOverwrites(write: WriteContext, sha: string): Promise<string[]> {
+  const root = checked(await write.git(['rev-parse', '--show-toplevel']), '获取仓库根目录').replace(/\r?\n$/, '')
+  const incoming = checked(await write.git(['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=D', '-z', sha], { maxBytes: MAX_OUTPUT }), '比较重置目标').split('\0').filter(Boolean)
+  const kinds = new Map<string, Promise<'none' | 'dir' | 'file'>>()
+  const kind = (file: string) => {
+    const known = kinds.get(file)
+    if (known) return known
+    const value = lstat(path.join(root, ...file.split('/'))).then(stat => stat.isDirectory() ? 'dir' as const : 'file' as const, () => 'none' as const)
+    kinds.set(file, value)
+    return value
+  }
+  const blocked = new Set<string>()
+  for (const file of incoming) {
+    const parts = file.split('/')
+    for (let depth = 1; depth <= parts.length; depth++) {
+      const current = parts.slice(0, depth).join('/')
+      const found = await kind(current)
+      if (found === 'none') break
+      if (found === 'file' || depth === parts.length) { blocked.add(current); break }
+    }
+  }
+  const magic = process.platform === 'win32' || process.platform === 'darwin' ? ':(top,literal,icase)' : ':(top,literal)'
+  const paths = [...blocked]
+  const overwrite = new Set<string>()
+  for (let index = 0; index < paths.length; index += 100) {
+    const listed = checked(await write.git(['ls-files', '--others', '--full-name', '-z', '--', ...paths.slice(index, index + 100).map(file => magic + file)], { maxBytes: MAX_OUTPUT }), '检查未跟踪文件')
+    for (const file of listed.split('\0')) if (file) overwrite.add(file)
+  }
+  return [...overwrite]
+}
+
 export async function commitOp(write: WriteContext, input: GitCommitOpInput): Promise<GitUiResult<GitCommitOpData>> {
   try {
     if (!['checkout', 'checkout-file', 'cherry-pick', 'revert', 'reset'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
@@ -490,6 +526,13 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
       if (parentCount > 1 && (!Number.isSafeInteger(input.mainline) || input.mainline! < 1 || input.mainline! > parentCount)) throw new LogError('bad-request', '合并提交需指定主线父提交编号')
       if (parentCount <= 1 && input.mainline !== undefined) throw new LogError('bad-request', '非合并提交不能指定主线父提交编号')
       args = [input.op, ...(input.op === 'revert' ? ['--no-edit'] : []), ...(input.mainline !== undefined ? ['-m', String(input.mainline)] : []), sha]
+    }
+    // 硬重置：执行前找出会被覆盖的未跟踪文件（含忽略文件、目录与文件互相遮挡），未显式授权则拒绝
+    if (input.op === 'reset' && input.resetMode === 'hard' && input.allowOverwriteUntracked !== true) {
+      const overwriteFiles = await findHardResetOverwrites(write, sha)
+      if (overwriteFiles.length) {
+        throw new LogError('git-failed', `硬重置会覆盖 ${overwriteFiles.length} 个未跟踪文件（含忽略文件），请确认后再执行`, undefined, undefined, undefined, overwriteFiles)
+      }
     }
     const isLargeWrite = input.op === 'checkout' || input.op === 'reset' || input.op === 'cherry-pick' || input.op === 'revert'
     const result = await write.git(args, {

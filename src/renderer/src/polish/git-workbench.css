@@ -1628,3 +1628,363 @@ details.gw-archived-tree .gw-tree-items { margin-left: 8px; padding: 4px 2px 2px
   line-height: 1.5;
 }
 .gw-modal-warn code { font-family: var(--font-mono); }
+
+/* ============================================================
+   v7 任务交付审查队列与详情页（对齐 docs/preview/git-delivery-review-v7.html）
+   ============================================================ */
+.gw-delivery-queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gw-delivery-queue-section + .gw-delivery-queue-section {
+  margin-top: 4px;
+}
+
+.gw-delivery-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 4px;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+}
+
+.gw-delivery-group-cnt {
+  color: var(--text-faint);
+  font-weight: var(--weight-regular);
+  font-variant-numeric: tabular-nums;
+}
+
+.gw-delivery-clean-all {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 8px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+}
+
+.gw-sidebar .gw-tree-item.gw-delivery-item {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr);
+  gap: 1px 9px;
+  align-items: start;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+
+.gw-sidebar .gw-tree-item.gw-delivery-item.is-archived {
+  color: var(--text-dim);
+}
+
+.gw-sidebar .gw-tree-item.gw-delivery-item:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.gw-sidebar .gw-tree-item.gw-delivery-item[aria-pressed="true"],
+.gw-sidebar .gw-tree-item.gw-delivery-item.active {
+  background: var(--bg-selected);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+  box-shadow: none;
+}
+
+.gw-delivery-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 5px;
+  background: var(--text-faint);
+}
+
+.gw-delivery-dot.is-need { background: var(--status-queued); }
+.gw-delivery-dot.is-check { background: var(--accent); }
+.gw-delivery-dot.is-done { background: var(--status-done); }
+.gw-delivery-dot.is-run { background: var(--status-running); }
+
+.gw-delivery-item-title {
+  grid-column: 2;
+  min-width: 0;
+  font-weight: var(--weight-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-delivery-item-sub {
+  grid-column: 2;
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-review.gw-delivery-pane {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  container-type: inline-size;
+}
+
+.gw-delivery-head {
+  padding: 14px 18px 12px;
+}
+
+.gw-delivery-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gw-delivery-title strong {
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-delivery-verdict {
+  margin: 10px 0 2px;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+}
+
+.gw-delivery-verdict.is-need { color: var(--status-queued-fg); }
+.gw-delivery-verdict.is-check { color: var(--accent); }
+.gw-delivery-verdict.is-done { color: var(--status-done-fg); }
+.gw-delivery-verdict.is-run { color: var(--status-running-fg); }
+.gw-delivery-verdict.is-muted { color: var(--text-dim); }
+
+.gw-delivery-why {
+  color: var(--text-dim);
+  max-width: 72ch;
+  line-height: var(--leading-normal);
+}
+
+.gw-delivery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  align-items: center;
+}
+
+.gw-delivery-actions .gw-select {
+  max-width: 220px;
+}
+
+.gw-delivery-hint {
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  margin-top: 8px;
+}
+
+.gw-delivery-hint.is-warn {
+  color: var(--status-queued-fg);
+}
+
+.gw-delivery-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+}
+
+.gw-delivery-alert.is-err {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  border: 1px solid color-mix(in srgb, var(--status-failed) 28%, transparent);
+}
+
+.gw-delivery-alert.is-ok {
+  background: var(--status-done-bg);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--status-done) 28%, transparent);
+}
+
+.gw-delivery-alert-text,
+.gw-delivery-alert-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gw-delivery-alert-sub {
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.gw-delivery-files {
+  border-top: 1px solid var(--border);
+}
+
+.gw-delivery-files-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.gw-delivery-files-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text-dim);
+}
+
+.gw-delivery-filehead,
+.gw-delivery-file {
+  display: grid;
+  grid-template-columns: 22px 20px minmax(0, 1fr) 170px minmax(110px, auto);
+  gap: 8px;
+  align-items: center;
+  padding: 6px 18px;
+}
+
+.gw-delivery-filehead.is-legacy,
+.gw-delivery-file.is-legacy {
+  grid-template-columns: 20px minmax(0, 1fr);
+}
+
+.gw-delivery-filehead {
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.gw-delivery-file:hover {
+  background: var(--bg-hover);
+}
+
+.gw-delivery-file.is-selected {
+  background: var(--bg-selected);
+}
+
+.gw-delivery-code {
+  font-weight: var(--weight-semibold);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  text-align: center;
+}
+
+.gw-delivery-code.is-M { color: var(--accent); }
+.gw-delivery-code.is-A { color: var(--status-done-fg); }
+.gw-delivery-code.is-D { color: var(--status-failed-fg); }
+.gw-delivery-code.is-R { color: var(--violet); }
+
+.gw-delivery-pane .gw-delivery-filepath,
+.gw-delivery-pane .gw-delivery-filepath[aria-pressed="true"] {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  min-height: 22px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.gw-delivery-pane .gw-delivery-filepath:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+.gw-delivery-filepath code {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-delivery-col-state,
+.gw-delivery-col-merge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+}
+
+.gw-delivery-col-state.is-ok,
+.gw-delivery-col-merge.is-ok { color: var(--status-done-fg); }
+
+.gw-delivery-col-state.is-warn,
+.gw-delivery-col-merge.is-warn { color: var(--status-queued-fg); }
+
+.gw-delivery-col-state.is-dim,
+.gw-delivery-col-merge.is-dim { color: var(--text-dim); }
+
+.gw-delivery-theirs-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: var(--text-micro);
+}
+
+.gw-delivery-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.gw-delivery-meta code {
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+@container (max-width: 680px) {
+  .gw-delivery-head,
+  .gw-delivery-files-bar,
+  .gw-delivery-filehead,
+  .gw-delivery-file,
+  .gw-delivery-meta {
+    padding-inline: 12px;
+  }
+
+  .gw-delivery-filehead {
+    display: none;
+  }
+
+  .gw-delivery-file:not(.is-legacy) {
+    grid-template-columns: 22px 20px minmax(0, 1fr);
+    row-gap: 4px;
+  }
+
+  .gw-delivery-file:not(.is-legacy) .gw-delivery-col-state {
+    grid-column: 3;
+  }
+
+  .gw-delivery-file:not(.is-legacy) .gw-delivery-col-merge {
+    grid-column: 3;
+  }
+}

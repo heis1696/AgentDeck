@@ -148,7 +148,8 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 38)
+  assert.equal(invokes.length, 40)
+  assert.ok(invokes.includes('git-ui:apply-delivery') && invokes.includes('git-ui:conflict-versions'))
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'invalid' }), 'bad-request')
@@ -1272,8 +1273,9 @@ try {
     assert.ok(summary.items.every(item => !item.preflight && !item.changedFiles.length))
     assert.equal(data(await handlers.get('git-ui:integrations')({}, { repoDir: repo, mode: 'summary' })).summaryOnly, true)
     const guarded = await guardDirectory(deps, repo)
-    assert.equal(detail.items.filter(item => item.needsMerge).length, 2)
-    assert.equal(guarded.pendingIntegrationCount, 2)
+    assert.equal(detail.items.filter(item => item.needsMerge).length, 1)
+    assert.equal(guarded.pendingIntegrationCount, 1)
+    assert.equal(detail.items.find(item => item.taskId === 'orphan').delivery.verdict, 'unknown')
     assert.equal(detail.items.some(item => item.taskId === 'missing'), false)
     assert.equal((await inspectIntegrationHistory(repo, target, '')).preflight, 'unknown')
     assert.equal(detail.items.find(item => item.taskId === 'orphan').preflight, 'unknown')
@@ -1398,7 +1400,7 @@ try {
       storeTasks.splice(-historical.length)
       const listed1 = data(await tierSvc.integrations(repo))
       const guard1 = await guardDirectory(deps, repo)
-      assert.equal(guard1.pendingIntegrationCount, 1, '仅真正未同步冲突分支计入待合入计数')
+      assert.equal(guard1.pendingIntegrationCount, 2, '未合入的无记录分支也计入待合入')
       const cherryItem = listed1.items.find(i => i.taskId === 'cherry')
       const squashItem = listed1.items.find(i => i.taskId === 'squash')
       const conflictItem = listed1.items.find(i => i.taskId === 'conflict')
@@ -1416,15 +1418,15 @@ try {
       assert.equal(conflictItem?.needsMerge, true)
       assert.equal(conflictItem?.archived, false)
       assert.equal(isArchivedIntegrationItem(conflictItem), false)
-      assert.equal(orphanItem?.needsMerge, false)
-      assert.equal(orphanItem?.archived, true)
-      assert.equal(orphanItem?.archiveReason, 'orphan')
+      assert.equal(orphanItem?.needsMerge, true)
+      assert.equal(orphanItem?.archived, false)
+      assert.equal(orphanItem?.delivery.verdict, 'pending')
       assert.notEqual(orphanItem?.preflight, 'conflict')
       // 非归档待合入排最前，已归档排在末尾
       assert.equal(listed1.items[0].taskId, 'conflict')
-      assert.ok(listed1.items.slice(1).every(item => item.archived === true))
+      assert.ok(listed1.items.slice(2).every(item => item.archived === true))
 
-      // 多阶段接力任务：仅标记弃用（不清理分支），联动更新同分支所有阶段，计数立刻归 0
+      // 多阶段接力任务：仅标记弃用（不清理分支），联动更新同分支所有阶段，计数仅剩无记录分支
       storeTasks.push(
         { id: 'conflict-s1', title: 'stage 1', status: 'done', workdir: repo, phaseIndex: 0, createdAt: 310, integration: { branch: 'agentdeck/task-conflict', mode: 'integration_branch' } },
         { id: 'conflict-s2', title: 'stage 2', status: 'done', workdir: repo, phaseIndex: 1, continuesFrom: 'conflict-s1', createdAt: 320, integration: { branch: 'agentdeck/task-conflict', mode: 'fallback_conflict', pendingBranches: ['agentdeck/task-conflict'] } }
@@ -1446,7 +1448,7 @@ try {
       assert.ok(typeof store.get('conflict-s2').integration.dismissedAt === 'number')
       assert.equal(store.get('conflict-s2').integration.note, '已人工cherry-pick同步')
       assert.ok(pushedIds.includes('conflict-s2'))
-      assert.equal(await guardDirectory(deps, repo).then(r => r.pendingIntegrationCount), 0)
+      assert.equal(await guardDirectory(deps, repo).then(r => r.pendingIntegrationCount), 1)
       const listed2 = data(await tierSvc.integrations(repo))
       const dismissedConflictItem = listed2.items.find(i => i.branch === 'agentdeck/task-conflict')
       assert.equal(dismissedConflictItem?.mode, 'dismissed')
@@ -1467,7 +1469,7 @@ try {
         { id: 'revive-new', title: 'new', status: 'done', workdir: repo, phaseIndex: 1, continuesFrom: 'revive-old', createdAt: 200, integration: { branch: 'agentdeck/task-revive', mode: 'dismissed', dismissedAt: Date.now() } }
       )
       g('branch', 'agentdeck/task-revive', 'agentdeck/task-orphan-unmerged')
-      assert.equal((await guardDirectory(deps, repo)).pendingIntegrationCount, 0)
+      assert.equal((await guardDirectory(deps, repo)).pendingIntegrationCount, 1)
 
       // 弃用并清理：移除非活跃托管 worktree + 删除 agentdeck/task-* 分支；拒绝删普通分支；拒绝弃用运行中任务
       g('checkout', '-b', 'agentdeck/task-cleanwt')
@@ -1518,9 +1520,9 @@ try {
         fs.promises.readdir = originalReadDir
       }
       const listedOrphanWt = data(await tierSvc.integrations(repo)).items.find(i => i.kind === 'worktree' && i.worktreePath === orphanWt.path)
-      assert.equal(listedOrphanWt?.archived, true)
-      assert.equal(listedOrphanWt?.archiveReason, 'orphan')
-      assert.equal(listedOrphanWt?.needsMerge, false)
+      assert.equal(listedOrphanWt?.archived, false)
+      assert.equal(listedOrphanWt?.delivery.verdict, 'pending')
+      assert.equal(listedOrphanWt?.needsMerge, true)
       // 绑定非活跃已弃用任务 -> archiveReason: 'dismissed'
       storeTasks.push({ id: 'missing-owner', title: 'dismissed wt', status: 'done', workdir: orphanWt.path, worktree: orphanWt.metadata, integration: { mode: 'dismissed', dismissedAt: Date.now() } })
       const listedDismissedWt = data(await tierSvc.integrations(repo)).items.find(i => i.kind === 'worktree' && i.worktreePath === orphanWt.path)

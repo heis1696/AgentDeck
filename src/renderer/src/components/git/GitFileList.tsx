@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { GitCommitFileChange } from '../../../../shared/git-ui'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 
@@ -27,6 +27,12 @@ interface Props {
   busy?: boolean
 }
 
+// 超过该数量时启用窗口化渲染。ROW_HEIGHT 与 .gw-file-row 的固定行高（30px / var(--control-sm)）一致。
+const VIRTUAL_THRESHOLD = 300
+const ROW_HEIGHT = 30
+const OVERSCAN = 12
+const FALLBACK_VIEWPORT = ROW_HEIGHT * 20
+
 function fileNameParts(path: string): { name: string; parent: string } {
   const trimmed = path.replace(/\/+$/, '')
   const separator = trimmed.lastIndexOf('/')
@@ -38,14 +44,22 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, previe
   const [internalSelection, setInternalSelection] = useState<string[]>([])
   const anchor = useRef<string>()
   const [focusedPath, setFocusedPath] = useState<string>()
+  const listRef = useRef<HTMLDivElement>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(0)
   const { open, close, menu } = useGitMenu(busy)
   const paths = files.map(file => file.path)
   const pathsKey = JSON.stringify(paths)
   const available = new Set(paths)
   const selection = (selectedPaths ?? internalSelection).filter(path => available.has(path))
   const selected = new Set(selection)
+  const virtual = files.length > VIRTUAL_THRESHOLD
+  const start = virtual ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN) : 0
+  const end = virtual ? Math.min(files.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_VIEWPORT)) / ROW_HEIGHT) + OVERSCAN) : files.length
+  const renderedPaths = virtual ? new Set(paths.slice(start, end)) : undefined
 
-  const tabStop = focusedPath && available.has(focusedPath) ? focusedPath : selection[0] ?? paths[0]
+  const tabStop = focusedPath && (!renderedPaths || renderedPaths.has(focusedPath)) && available.has(focusedPath)
+    ? focusedPath : selection[0] ?? paths[0]
 
   useLayoutEffect(() => {
     const present = new Set(JSON.parse(pathsKey) as string[])
@@ -58,17 +72,56 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, previe
 
   useLayoutEffect(() => { close() }, [pathsKey, menuRevision, close])
 
+  useEffect(() => {
+    if (!virtual) return
+    const element = listRef.current
+    if (!element) return
+    const measure = () => setViewportHeight(element.clientHeight)
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
+    observer?.observe(element)
+    window.addEventListener('resize', measure)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
+  }, [virtual])
+
+  // 列表收缩后滚动位置可能越界，收敛回有效范围，避免渲染窗口停在列表之外
+  useLayoutEffect(() => {
+    if (!virtual) { setScrollTop(0); return }
+    const maxScroll = Math.max(0, files.length * ROW_HEIGHT - (viewportHeight || FALLBACK_VIEWPORT))
+    setScrollTop(previous => Math.min(previous, maxScroll))
+  }, [virtual, files.length, viewportHeight])
+
   function updateSelection(next: string[]) {
     if (selectedPaths === undefined) setInternalSelection(next)
     onSelectionChange?.(next)
   }
 
+  function focusRow(index: number) {
+    const container = listRef.current
+    const target = paths[index]
+    if (!container || target === undefined) return
+    for (const row of container.querySelectorAll<HTMLElement>('[role="option"]')) {
+      if (row.getAttribute('data-path') === target) { row.focus(); return }
+    }
+    // 窗口化下目标行可能未渲染：先滚到目标附近（同步窗口状态，等滚动事件不可靠），等重渲染后再补焦点
+    if (virtual) {
+      const nextScroll = Math.max(0, index * ROW_HEIGHT - container.clientHeight / 2)
+      container.scrollTop = nextScroll
+      setScrollTop(nextScroll)
+      window.requestAnimationFrame(() => {
+        for (const row of container.querySelectorAll<HTMLElement>('[role="option"]')) {
+          if (row.getAttribute('data-path') === target) { row.focus(); return }
+        }
+      })
+    }
+  }
+
   function select(path: string, event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) {
     let next: string[]
     if (event.shiftKey) {
-      const start = paths.indexOf(anchor.current ?? selection[0] ?? path)
-      const end = paths.indexOf(path)
-      const range = paths.slice(Math.min(start < 0 ? end : start, end), Math.max(start, end) + 1)
+      const fromIndex = paths.indexOf(anchor.current ?? selection[0] ?? path)
+      const toIndex = paths.indexOf(path)
+      const range = paths.slice(Math.min(fromIndex < 0 ? toIndex : fromIndex, toIndex), Math.max(fromIndex, toIndex) + 1)
       const combined = new Set(event.ctrlKey || event.metaKey ? [...selection, ...range] : range)
       next = paths.filter(item => combined.has(item))
     } else if (event.ctrlKey || event.metaKey) {
@@ -108,7 +161,7 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, previe
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? paths.length - 1
         : current < 0 ? 0 : Math.max(0, Math.min(paths.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))
       if (!(event.ctrlKey || event.metaKey) || event.shiftKey) select(paths[next], event)
-      event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')[next]?.focus()
+      focusRow(next)
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault()
       updateSelection(paths)
@@ -122,13 +175,17 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, previe
   }
 
   return <>
-    <div className="gw-file-list" role="listbox" aria-label={label} aria-multiselectable="true" tabIndex={paths.length ? -1 : 0} onKeyDown={keyboard}>
+    <div ref={listRef} className={`gw-file-list${virtual ? ' is-virtual' : ''}`} role="listbox" aria-label={label} aria-multiselectable="true"
+      tabIndex={paths.length ? -1 : 0} onKeyDown={keyboard}
+      onScroll={virtual ? event => setScrollTop(event.currentTarget.scrollTop) : undefined}>
       {!files.length && <div className="gw-empty">{emptyText}</div>}
-      {files.map(file => {
+      {virtual && start > 0 && <div aria-hidden="true" style={{ height: start * ROW_HEIGHT }} />}
+      {files.slice(start, end).map((file, offset) => {
         const { name, parent } = fileNameParts(file.path)
         const code = file.status?.charAt(0) || 'M'
         return <div key={file.path} className={`gw-file-row${selected.has(file.path) ? ' selected' : ''}`}
           role="option" aria-selected={selected.has(file.path)} aria-current={previewedPath === file.path || undefined}
+          aria-posinset={virtual ? start + offset + 1 : undefined} aria-setsize={virtual ? files.length : undefined}
           data-path={file.path} tabIndex={file.path === tabStop ? 0 : -1} onFocus={() => setFocusedPath(file.path)} title={file.origPath ? `${file.origPath} → ${file.path}` : file.path}
           onClick={event => { event.currentTarget.focus(); select(file.path, event) }}
           onContextMenu={event => { event.currentTarget.focus(); contextMenu(event, file.path) }}
@@ -154,6 +211,7 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, previe
           {rowActions && <span className="gw-row-hover-acts" onClick={event => event.stopPropagation()}>{rowActions(file)}</span>}
         </div>
       })}
+      {virtual && end < files.length && <div aria-hidden="true" style={{ height: (files.length - end) * ROW_HEIGHT }} />}
     </div>
     {menu}
   </>

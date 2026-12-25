@@ -1156,11 +1156,12 @@ try {
     fs.writeFileSync(path.join(wtPartialB.path, 'partial-b.txt'), 'b committed\n')
     gitRun(['add', 'partial-b.txt'], wtPartialB.path)
     gitRun(['commit', '-qm', 'partial b'], wtPartialB.path)
-    // 在 B 的工作树留未提交文件，迫使 A 归池后 B 预检报脏并触发部分失败退出路径
+    // 在 B 的工作树留未提交文件，且 B 标为 cancelled（cancelled 现场不自动落盘），
+    // 迫使 A 归池后 B 预检报脏并触发部分失败退出路径；若 B 是 done 所有者会走兜底落盘后照常合入
     fs.writeFileSync(path.join(wtPartialB.path, 'partial-b-dirty.txt'), 'dirty uncommitted\n')
     const peerHolder = env.store.create({ title: '共享持有者', prompt: 'p', workdir: wtPartialA.path, backend: 'mock', agentId: 'lead', continuesFrom: leader.id })
     env.store.update(peerHolder.id, { status: 'done', workdir: wtPartialA.path, worktree: { ...wtPartialA.metadata } })
-    env.store.update(childB.id, { status: 'done', workdir: wtPartialB.path, worktree: { ...wtPartialB.metadata, branch: wtPartialB.branch } })
+    env.store.update(childB.id, { status: 'cancelled', workdir: wtPartialB.path, worktree: { ...wtPartialB.metadata, branch: wtPartialB.branch } })
     env.store.update(leader.id, {
       status: 'done',
       workdir: wtPartialA.path,
@@ -1290,6 +1291,114 @@ try {
     )
     fs.rmSync(path.join(env.repo, 'reclaim-child.txt'), { force: true })
     fs.rmSync(path.join(wtRecChild.path, 'late-uncommitted.txt'), { force: true })
+
+    await env.runner.shutdown()
+  }
+
+  // 15. 手动合入兜底落盘与多分支软失败继续：
+  //  a) done 所有者的来源树带未保存改动 → 先自动落盘到来源分支再合入，成果不再永久卡「未保存改动」
+  //  b) cancelled 所有者的未保存现场 → 不自动落盘、现场原样保留、来源分支不动
+  //  c) 审查合入（expectedSourceSha）遇未保存改动 → 保持拒绝，提示到 Git 工作台「任务交付」处理
+  //  d) 多分支：cancelled 脏分支与冲突分支软失败后，互不依赖的干净分支继续合入，pendingBranches 只留未完成
+  console.log('\n场景 15：手动合入兜底落盘、cancelled 保留现场、审查合入不落盘、多分支软失败继续：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      initFiles: { 'shared.txt': 'base\n' },
+      workers: [{ id: 'n15', agentId: 'ag_n15', name: 'Noop15', onWork: async () => '完成' }],
+      leaderScripts: [async () => '首轮完成。']
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '手动合入兜底落盘')
+    check(leader.status === 'done', '15 前置领队完成')
+    const ports = { store: env.store, pushTask: () => {}, note: () => {} }
+    const makeChildFixture = async (tag, ownerStatus) => {
+      const child = env.store.create({ title: `子单${tag}`, prompt: 'p', workdir: env.repo, backend: 'mock', agentId: 'w1', parentTaskId: leader.id })
+      const wt = await gitMod.createWorktree(env.repo, `child-${leader.id}-${tag}`, 'main', child.id)
+      check(!!wt, `15 创建托管来源树 ${tag} 成功`)
+      fs.writeFileSync(path.join(wt.path, `committed-${tag}.txt`), `committed ${tag}\n`)
+      gitRun(['add', `committed-${tag}.txt`], wt.path)
+      gitRun(['commit', '-qm', `child ${tag} committed work`], wt.path)
+      fs.writeFileSync(path.join(wt.path, `unsaved-${tag}.txt`), `unsaved ${tag} scene\n`)
+      env.store.update(child.id, { status: ownerStatus, workdir: wt.path, worktree: { ...wt.metadata } })
+      return { child, wt }
+    }
+    const setIntegration = (branch, pendingBranches) => env.store.update(leader.id, {
+      status: 'done',
+      workdir: env.repo,
+      worktree: undefined,
+      integration: { branch, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches, note: '15 手动合入' }
+    })
+
+    // 15a. done 所有者 + 未保存改动 → 自动落盘后合入成功
+    {
+      const { wt } = await makeChildFixture('auto-a', 'done')
+      setIntegration(wt.branch, [wt.branch])
+      const resA = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+      check(resA.ok === true, `15a done 所有者未保存现场自动落盘后合入成功（res=${JSON.stringify(resA)}）`)
+      check(fs.readFileSync(path.join(env.repo, 'committed-auto-a.txt'), 'utf8') === 'committed auto-a\n', '15a 已提交成果进入 main 工作区')
+      check(fs.readFileSync(path.join(env.repo, 'unsaved-auto-a.txt'), 'utf8') === 'unsaved auto-a scene\n', '15a 未保存改动经兜底落盘后也进入 main 工作区，不再反复卡「未保存改动」')
+      const afterA = env.store.get(leader.id)
+      check(afterA.integration?.mode === 'merged_to_base', `15a integration 转为 merged_to_base（mode=${afterA.integration?.mode}）`)
+      check(gitRun(['branch', '--list', wt.branch], env.repo) === '', '15a 合入完成后来源分支清理')
+      fs.rmSync(path.join(env.repo, 'committed-auto-a.txt'), { force: true })
+      fs.rmSync(path.join(env.repo, 'unsaved-auto-a.txt'), { force: true })
+    }
+
+    // 15b. cancelled 所有者 + 未保存改动 → 不自动落盘，保持拒绝、现场原样
+    {
+      const { wt } = await makeChildFixture('cancel-b', 'cancelled')
+      const beforeB = gitRun(['rev-parse', wt.branch], env.repo)
+      setIntegration(wt.branch, [wt.branch])
+      const resB = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+      check(resB.ok === false && resB.dirty === true, `15b cancelled 所有者现场不自动落盘，合入被拒（res=${JSON.stringify(resB)}）`)
+      check(String(resB.error ?? '').includes('未保存'), `15b 错误提示保留现场（error=${resB.error ?? ''}）`)
+      check(gitRun(['rev-parse', wt.branch], env.repo) === beforeB, '15b 来源分支头未移动（cancelled 现场不落盘）')
+      check(!fs.existsSync(path.join(env.repo, 'committed-cancel-b.txt')), '15b main 未被污染')
+      check(gitRun(['status', '--porcelain'], wt.path).includes('unsaved-cancel-b.txt'), '15b 工作树现场原样保留')
+      check((env.store.get(leader.id).integration?.pendingBranches ?? []).includes(wt.branch), '15b pendingBranches 保留来源分支')
+    }
+
+    // 15c. 审查合入（expectedSourceSha）+ 未保存改动 → 不自动落盘，提示到 Git 工作台「任务交付」
+    {
+      const { wt } = await makeChildFixture('review-c', 'done')
+      const reviewedShaC = gitRun(['rev-parse', wt.branch], env.repo)
+      setIntegration(wt.branch, [wt.branch])
+      const resC = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { expectedSourceSha: reviewedShaC })
+      check(resC.ok === false && resC.dirty === true && !resC.stale, `15c 审查合入遇未保存改动保持拒绝（res=${JSON.stringify(resC)}）`)
+      check(String(resC.error ?? '').includes('任务交付') && String(resC.error ?? '').includes('Git 工作台'), `15c 错误提示指到 Git 工作台「任务交付」（error=${resC.error ?? ''}）`)
+      check(gitRun(['rev-parse', wt.branch], env.repo) === reviewedShaC, '15c 来源分支未被自动落盘推进')
+      check(!fs.existsSync(path.join(env.repo, 'committed-review-c.txt')), '15c 未合入任何内容到 main')
+    }
+
+    // 15d. 多分支：cancelled 脏分支 + 冲突分支软失败后，干净分支继续合入
+    {
+      const { wt: wtD } = await makeChildFixture('dirty-d', 'cancelled')
+      const beforeD = gitRun(['rev-parse', wtD.branch], env.repo)
+      const conflictBranch = `agentdeck/task-${leader.id}-conflict`
+      gitRun(['checkout', '-b', conflictBranch], env.repo)
+      fs.writeFileSync(path.join(env.repo, 'shared.txt'), 'branch conflict side\n')
+      gitRun(['add', 'shared.txt'], env.repo)
+      gitRun(['commit', '-qm', 'branch side'], env.repo)
+      gitRun(['checkout', 'main'], env.repo)
+      fs.writeFileSync(path.join(env.repo, 'shared.txt'), 'main side\n')
+      gitRun(['add', 'shared.txt'], env.repo)
+      gitRun(['commit', '-qm', 'main side'], env.repo)
+      const { wt: wtE } = await makeChildFixture('clean-e', 'done')
+      setIntegration(wtD.branch, [wtD.branch, conflictBranch, wtE.branch])
+      const resD = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+      check(resD.ok === false && resD.conflict === true && resD.dirty === true, `15d 干净分支合入、脏/冲突分支软失败保留（res=${JSON.stringify(resD)}）`)
+      check((resD.sourceBranches ?? []).includes(wtE.branch), '15d 结果记录干净分支已合入')
+      check(fs.readFileSync(path.join(env.repo, 'committed-clean-e.txt'), 'utf8') === 'committed clean-e\n', '15d 互不依赖的干净分支在前面分支失败后仍继续合入')
+      check(fs.readFileSync(path.join(env.repo, 'shared.txt'), 'utf8') === 'main side\n', '15d 冲突分支未污染 main 工作区')
+      check(gitRun(['rev-parse', wtD.branch], env.repo) === beforeD, '15d cancelled 脏分支现场未落盘、分支头未动')
+      check(!fs.existsSync(path.join(env.repo, 'committed-dirty-d.txt')), '15d 脏分支成果未进入 main')
+      const pendingD = env.store.get(leader.id).integration?.pendingBranches ?? []
+      check(pendingD.includes(wtD.branch) && pendingD.includes(conflictBranch) && !pendingD.includes(wtE.branch), `15d pendingBranches 只留未完成分支（${JSON.stringify(pendingD)}）`)
+      check(String(resD.error ?? '').includes('未保存') && String(resD.error ?? '').includes('应用冲突'), `15d 错误信息包含两个分支的失败原因（error=${resD.error ?? ''}）`)
+      check(String(env.store.get(leader.id).integration?.note ?? '').includes(conflictBranch), '15d 失败原因保留在 integration note')
+      fs.rmSync(path.join(env.repo, 'committed-clean-e.txt'), { force: true })
+    }
 
     await env.runner.shutdown()
   }

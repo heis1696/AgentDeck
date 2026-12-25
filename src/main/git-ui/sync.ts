@@ -2,7 +2,7 @@ import { classifyGitAuthFailure, defaultGitPatUsername, detectGitCredentialProvi
 import type { GitConflictKind, GitCredentialProvider, GitDirOwnership, GitInterruptedPullDiagnosis, GitProxyDiagnosis, GitSyncData, GitSyncInput, GitSyncEphemeralCredential, GitUiResult } from '../../shared/git-ui'
 import type { WriteContext } from './commit'
 import { createHash } from 'node:crypto'
-import { lstat, realpath } from 'node:fs/promises'
+import { lstat, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { gitAuthHintMessage, isGcmBuiltinProvider } from './credentials'
 import type { CredentialSession, GitCredentialVault } from './credentials'
@@ -589,7 +589,22 @@ export async function resolveRemoteOrigin(
   return (await resolveRemoteTarget(git, options))?.origin
 }
 
-async function pushArgs(ctx: WriteContext, signal?: AbortSignal) {
+interface PushPlan {
+  args: string[]
+  remote: string
+  target: string
+  summary: string
+  pushToken: string
+  pushTargetKey: string
+  pushWorkerKey: string | undefined
+  canAutoPull: boolean
+  url: string
+  branchName: string
+  destination: string
+  setUpstream: boolean
+}
+
+async function pushArgs(ctx: WriteContext, signal?: AbortSignal): Promise<PushPlan | Failure> {
   const reject = (error: string): Failure => ({ ok: false, code: 'bad-request', error })
   const branch = await ctx.git(['symbolic-ref', '--quiet', 'HEAD'], { signal })
   if (branch.cancelled || signal?.aborted) return cancelled(branch.outputId)
@@ -599,6 +614,9 @@ async function pushArgs(ctx: WriteContext, signal?: AbortSignal) {
   const source = branch.stdout.trim()
   const branchName = source.slice('refs/heads/'.length)
   if (!source.startsWith('refs/heads/') || /^agentdeck\//i.test(branchName)) return reject('不能推送内部工作分支')
+  // 推送入口遇到未合并索引一律拒绝（含自动贮藏恢复冲突这类无操作标志的未合并状态）
+  const unmerged = await conflictDetails(ctx)
+  if (unmerged.conflictFiles?.length) return { ok: false, code: 'conflict', error: '还有未解决的冲突，请处理后再推送', ...unmerged }
   const remotes = await ctx.git(['remote'], { signal })
   if (!remotes.ok || remotes.truncated || remotes.cancelled) return commandFailure(remotes, signal)
   const names = remotes.stdout.split(/\r?\n/).filter(Boolean)
@@ -662,9 +680,9 @@ async function pushArgs(ctx: WriteContext, signal?: AbortSignal) {
 
 async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitConflictKind; conflictFiles?: string[] }> {
   const conflictKind = await ctx.conflictKind()
-  if (!conflictKind) return {}
   const files = await ctx.git(['diff', '--name-only', '--diff-filter=U', '-z'])
-  return { conflictKind, ...(files.ok && !files.truncated ? { conflictFiles: files.stdout.split('\0').filter(Boolean) } : {}) }
+  const conflictFiles = files.ok && !files.truncated ? files.stdout.split('\0').filter(Boolean) : []
+  return { ...(conflictKind ? { conflictKind } : {}), ...(conflictFiles.length ? { conflictFiles } : {}) }
 }
 
 interface PullPlan {
@@ -672,8 +690,6 @@ interface PullPlan {
   remote: string
   mergeRef?: string
   fetchArgs?: string[]
-  /** 是否以 FETCH_HEAD 优先解析目标提交（如 pushToken 或无 remote.<r>.fetch 映射时） */
-  preferFetchHead: boolean
   /** 仅本地仓库上游（branch.<name>.remote === '.'）时直接合并的目标引用 */
   localTargetRef?: string
 }
@@ -685,43 +701,40 @@ async function resolvePullPlan(ctx: WriteContext, signal?: AbortSignal): Promise
     return { ok: false, code: 'git-failed', error: '当前处于游离 HEAD 状态，无法执行拉取，请先切换到本地分支。' }
   }
   const branchName = branch.stdout.trim()
-  const [cfgRemote, cfgMerge, upstream] = await Promise.all([
+  const [cfgRemote, cfgMerge] = await Promise.all([
     ctx.git(['config', '--get', `branch.${branchName}.remote`], { signal, maxBytes: 4096 }),
-    ctx.git(['config', '--get', `branch.${branchName}.merge`], { signal, maxBytes: 4096 }),
-    ctx.git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], { signal, maxBytes: 4096 })
+    ctx.git(['config', '--get', `branch.${branchName}.merge`], { signal, maxBytes: 4096 })
   ])
   for (const probe of [cfgRemote, cfgMerge]) {
     if (probe.cancelled || signal?.aborted) return cancelled(probe.outputId)
     if (probe.truncated || (!probe.ok && probe.code !== 1)) return commandFailure(probe, signal)
   }
-  if (upstream.cancelled || signal?.aborted) return cancelled(upstream.outputId)
 
   const remote = cfgRemote.stdout.trim()
   const mergeRef = cfgMerge.stdout.trim()
-  const upstreamRef = upstream.ok && !upstream.truncated ? upstream.stdout.trim() : ''
-  if (!remote || (!mergeRef && !upstreamRef)) {
-    return { ok: false, code: 'git-failed', error: `当前分支「${branchName}」尚未配置远端上游分支，无法执行拉取。` }
+  // 只使用当前分支配置的上游：remote 与 merge 都必须存在，绝不退回 FETCH_HEAD 里的其他引用
+  if (!remote || !mergeRef) {
+    return { ok: false, code: 'git-failed', error: `当前分支「${branchName}」尚未配置远端上游分支（branch.${branchName}.merge），无法执行拉取，请重新设置上游。` }
   }
   if (remote === '.') {
     return {
       branchName,
       remote,
-      ...(mergeRef ? { mergeRef } : {}),
-      preferFetchHead: false,
-      localTargetRef: mergeRef || upstreamRef
+      mergeRef,
+      localTargetRef: mergeRef
     }
   }
   const refspecs = await ctx.git(['config', '--get-all', `remote.${remote}.fetch`], { signal, maxBytes: 16 * 1024 })
   if (refspecs.cancelled || signal?.aborted) return cancelled(refspecs.outputId)
   const hasRefspecs = refspecs.ok && !refspecs.truncated && Boolean(refspecs.stdout.trim())
   const fetchArgs = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--progress', '--no-recurse-submodules', '--', remote]
-  if (!hasRefspecs && mergeRef) fetchArgs.push(mergeRef)
+  // 没有 fetch 映射时只抓取配置的 mergeRef，再用 FETCH_HEAD
+  if (!hasRefspecs) fetchArgs.push(mergeRef)
   return {
     branchName,
     remote,
-    ...(mergeRef ? { mergeRef } : {}),
-    fetchArgs,
-    preferFetchHead: !hasRefspecs
+    mergeRef,
+    fetchArgs
   }
 }
 
@@ -743,28 +756,24 @@ async function verifyExpectedRevision(ctx: WriteContext, input: GitSyncInput, si
   return undefined
 }
 
+/** 只取本轮 fetch 中标记为待合并、且与所配置上游同名的引用。远端分支已删除时 FETCH_HEAD 里没有它 */
 async function resolveFetchedTargetSha(ctx: WriteContext, plan: PullPlan, signal?: AbortSignal, outputId?: string): Promise<{ sha: string } | Failure> {
-  const candidates = plan.localTargetRef
-    ? [`${plan.localTargetRef}^{commit}`]
-    : plan.preferFetchHead
-      ? ['FETCH_HEAD^{commit}', '@{upstream}^{commit}']
-      : ['@{upstream}^{commit}', 'FETCH_HEAD^{commit}']
-  let lastResult: GitResult | undefined
-  for (const ref of candidates) {
-    const resolved = await ctx.git(['rev-parse', '--verify', ref], { signal, maxBytes: 256 })
-    if (resolved.cancelled || signal?.aborted) return cancelled(resolved.outputId ?? outputId)
-    if (resolved.ok && !resolved.truncated) {
-      const sha = resolved.stdout.trim()
-      if (SHA_RE.test(sha)) return { sha }
+  let target = plan.localTargetRef
+  if (!target) {
+    const ref = plan.mergeRef ?? ''
+    const label = ref.startsWith('refs/heads/') ? `branch '${ref.slice(11)}'` : ref.startsWith('refs/tags/') ? `tag '${ref.slice(10)}'` : `'${ref}'`
+    const fetched = ctx.gitDir ? await readFile(path.join(ctx.gitDir, 'FETCH_HEAD'), 'utf8').catch(() => '') : ''
+    target = fetched.split('\n').map(line => line.split('\t'))
+      .find(([sha, skip, description]) => SHA_RE.test(sha) && !skip && (description === label || description?.startsWith(`${label} of `)))?.[0]
+    if (!target) {
+      return { ok: false, code: 'git-failed', error: `远端分支 ${ref.replace(/^refs\/heads\//, '')} 已删除或不存在，请重新设置上游后再拉取。`, ...(outputId ? { outputId } : {}) }
     }
-    lastResult = resolved
   }
-  return {
-    ok: false,
-    code: 'git-failed',
-    error: sanitizeGitOutput(lastResult?.stderr.trim() || '无法解析远端上游提交（上游分支可能已被删除或尚未推送）'),
-    ...(outputId ? { outputId } : {})
-  }
+  const resolved = await ctx.git(['rev-parse', '--verify', `${target}^{commit}`], { signal, maxBytes: 256 })
+  if (resolved.cancelled || signal?.aborted) return cancelled(resolved.outputId ?? outputId)
+  const sha = resolved.stdout.trim()
+  if (resolved.ok && !resolved.truncated && SHA_RE.test(sha)) return { sha }
+  return { ok: false, code: 'git-failed', error: sanitizeGitOutput(resolved.stderr.trim() || '无法解析上游提交，请重新设置上游后重试'), ...(outputId ? { outputId } : {}) }
 }
 
 async function finalizeCredentialAdoption(
@@ -874,7 +883,6 @@ export async function sync(
           remote: confirmed.remote,
           mergeRef: confirmed.target,
           fetchArgs: ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--progress', '--no-recurse-submodules', '--', confirmed.remote, confirmed.target],
-          preferFetchHead: true
         }
       } else {
         const resolved = await resolvePullPlan(ctx, signal)
@@ -972,6 +980,8 @@ export async function sync(
 
     // ===== G1：拉取严格拆分为「阶段 1 网络 fetch（零工作区写入）」+「阶段 2 本地 merge/rebase（独立预算与写盘保护）」 =====
     if (input.op === 'pull' && pullPlan) {
+      const existing = await conflictDetails(ctx)
+      if (existing.conflictFiles?.length) return { ok: false, code: 'conflict', error: '还有未解决的冲突，请处理后再拉取', ...existing }
       let fetchOutputId: string | undefined
       if (pullPlan.fetchArgs) {
         hooks?.onPhaseChange?.('network')
@@ -990,6 +1000,9 @@ export async function sync(
         fetchOutputId = fetched.outputId
         if (!fetched.ok || fetched.cancelled) {
           const failed = commandFailure(fetched, signal, remoteOrigin)
+          if (!fetched.cancelled && !signal?.aborted && /couldn't find remote ref/i.test(fetched.stderr)) {
+            return { ...failed, error: `远端分支 ${pullPlan.mergeRef ?? ''} 已删除或不存在，请重新设置上游后再拉取。\n${failed.error}` }
+          }
           return await maybeAttachProxyDiagnosis(ctx, failed, remoteOrigin, remoteUrl, signal)
         }
       }
@@ -1082,13 +1095,36 @@ export async function sync(
       }
 
       if (applyResult.ok && !applyResult.cancelled) {
-        const mergePending = await ctx.conflictKind() === 'merge'
+        const kind = await ctx.conflictKind()
+        if (kind === 'merge') {
+          return {
+            ok: true,
+            data: {
+              op: 'pull',
+              summary: '合并结果已暂存，请检查提交说明和改动后点击「提交合并」。',
+              mergePending: true,
+              ...(credentialSaved ? { credentialSaved } : {}),
+              ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
+            },
+            ...(applyResult.outputId ? { outputId: applyResult.outputId } : fetchOutputId ? { outputId: fetchOutputId } : {})
+          }
+        }
+        // 自动贮藏恢复冲突：合并/变基成功但恢复本地改动时冲突（无 MERGE_HEAD，仅索引未合并）
+        const unmerged = await conflictDetails(ctx)
+        if (unmerged.conflictFiles?.length) {
+          return {
+            ok: false,
+            code: 'conflict',
+            conflictFiles: unmerged.conflictFiles,
+            error: '远端更新已应用，但恢复本地暂存改动时发生冲突；原贮藏已保留（可从贮藏列表恢复），请解决冲突后提交。',
+            ...(applyResult.outputId ? { outputId: applyResult.outputId } : {})
+          }
+        }
         return {
           ok: true,
           data: {
             op: 'pull',
-            summary: mergePending ? '合并结果已暂存，请检查提交说明和改动后点击「提交合并」。' : formatSyncSummary('pull', applyResult.stdout, applyResult.stderr),
-            ...(mergePending ? { mergePending: true } : {}),
+            summary: formatSyncSummary('pull', applyResult.stdout, applyResult.stderr),
             ...(credentialSaved ? { credentialSaved } : {}),
             ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
           },
@@ -1115,7 +1151,12 @@ export async function sync(
         }
       }
       const details = await conflictDetails(ctx)
-      return details.conflictKind ? { ...failed, code: 'conflict', ...details } : failed
+      if (details.conflictKind) return { ...failed, code: 'conflict', ...details }
+      // 无操作标志但索引仍有未合并条目（自动贮藏恢复冲突）：返回 conflict 与冲突文件
+      if (details.conflictFiles?.length) {
+        return { ...failed, code: 'conflict', ...details, error: '远端更新已应用，但恢复本地暂存改动时发生冲突；原贮藏已保留（可从贮藏列表恢复），请解决冲突后提交。' }
+      }
+      return failed
     }
 
     // ===== fetch / push 路径（接入 G2 网络分档进度超时） =====

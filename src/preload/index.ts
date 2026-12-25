@@ -35,7 +35,7 @@ import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevis
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
-  GitApplyHunkInput,
+  GitApplyDeliveryInput, GitApplyHunkInput, GitConflictVersionsRequest,
   GitApplyLinesInput,
   GitBlameRequest,
   GitBranchOpInput,
@@ -591,6 +591,7 @@ const api: AgentDeckApi = {
     integrations: (repoDir: string, mode?: 'summary') => invoke('git-ui:integrations', mode ? { repoDir, mode } : repoDir),
     mergeIntegration: (input: GitMergeIntegrationInput) => invoke('git-ui:merge-integration', input),
     dismissIntegration: (input: GitDismissIntegrationInput) => invoke('git-ui:dismiss-integration', input),
+    applyDelivery: (input: GitApplyDeliveryInput) => invoke('git-ui:apply-delivery', input),
     stage: (input: GitStageInput) => invoke('git-ui:stage', input),
     unstage: (input: GitStageInput) => invoke('git-ui:unstage', input),
     discard: (input: GitDiscardInput) => invoke('git-ui:discard', input),
@@ -598,6 +599,7 @@ const api: AgentDeckApi = {
     sync: (input: GitSyncInput) => invoke('git-ui:sync', input),
     cancelOp: (opId: string) => invoke('git-ui:cancel-op', opId),
     conflictResolveSide: (input: GitConflictResolveSideInput) => invoke('git-ui:conflict-resolve-side', input),
+    conflictVersions: (input: GitConflictVersionsRequest) => invoke('git-ui:conflict-versions', input),
     conflictContinue: (input: GitConflictActionInput) => invoke('git-ui:conflict-continue', input),
     conflictAbort: (input: GitConflictActionInput) => invoke('git-ui:conflict-abort', input),
     aiCommitMsg: (input: GitAiCommitMsgInput) => invoke('git-ui:ai-commit-msg', input),

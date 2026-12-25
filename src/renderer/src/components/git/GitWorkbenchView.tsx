@@ -25,6 +25,7 @@ import { useGitFeedback, type GitErrorNotice } from './useGitFeedback'
 import { copyGitText, summarizeGitMessage } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 import { IntegrationReviewPane } from './IntegrationReviewPane'
+import { getDeliveryDiffRequest, getDeliveryGroup, isPendingIntegration, type DeliveryDiffMode } from './deliveryReview'
 import { WorkingTreePane, type WorkingFile } from './WorkingTreePane'
 
 interface Props {
@@ -614,9 +615,9 @@ function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkin
     detail = '点击右侧按钮即可上传到远端仓库。'
     primaryAction = { label: status.upstream ? `推送 ${status.ahead} 个提交` : '首次推送到远端', onClick: onPush, disabled: busy }
   } else if (pendingIntegrationCount > 0) {
-    headline = `有 ${pendingIntegrationCount} 个 Agent 任务分支待审查合入`
-    detail = '你可以检查改动并一键合入当前分支。'
-    if (mode !== 'integrations') primaryAction = { label: '去审查合入', onClick: onGoIntegrations }
+    headline = `有 ${pendingIntegrationCount} 份任务交付待合入`
+    detail = '可以查看改动并合入当前分支。'
+    if (mode !== 'integrations') primaryAction = { label: '去查看交付', onClick: onGoIntegrations }
   } else {
     tone = 'ok'
     headline = `当前分支 ${branchLabel} 工作区干净${status.upstream ? '，已与远端同步' : ''}`
@@ -689,6 +690,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
   const [selected, setSelected] = useState<WorkingFile>()
   const [reviewId, setReviewId] = useState('')
   const [reviewFile, setReviewFile] = useState(location.focusFile)
+  const [deliveryDiffMode, setDeliveryDiffMode] = useState<DeliveryDiffMode>('task')
   const [pullMode, setPullMode] = useState<GitPullMode>(readPullMode)
   const [autoResolveConflict, setAutoResolveConflict] = useState<boolean>(readAutoResolve)
   const [output, setOutput] = useState(false)
@@ -1190,18 +1192,23 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
 
   const items = reviews?.items ?? []
   const activeItems = items.filter(item => !isArchivedIntegrationItem(item))
-  const pending = activeItems.filter(item => item.needsMerge)
+  const pending = items.filter(item => isPendingIntegration(item, status))
+  const needItems = items.filter(item => getDeliveryGroup(item, status) === 'need')
   const overviewRepos = useMemo(() => repos.map(repo => reviews && sharedPathKey(repo.repoDir) === sharedPathKey(repoDir)
     ? { ...repo, pendingIntegrationCount: pending.length, pendingIntegrationUnknown: false } : repo), [repos, reviews, repoDir, pending.length])
   const review = reviews?.summaryOnly ? undefined : reviewId ? items.find(item => reviewKey(item) === reviewId)
-    : location.focusTaskId || location.focusBranch ? items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) &&
-      (!location.focusBranch || item.branch === location.focusBranch)) || items.find(item => item.taskId === location.focusTaskId)
-      : pending[0] || activeItems[0]
+    : location.focusTaskId || location.focusBranch ? (
+      items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) && (!location.focusBranch || item.branch === location.focusBranch))
+      || (location.focusTaskId ? items.find(item => item.taskId === location.focusTaskId) : undefined)
+      || (location.focusBranch ? items.find(item => item.branch === location.focusBranch) : undefined)
+    ) : pending[0] || needItems[0] || activeItems[0]
   function selectReview(item: GitIntegrationWorktreeItem) {
     if (compact) setNavigation(false)
     invalidateStash()
     setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false)
-    setMode('integrations'); setReviewId(reviewKey(item)); setReviewFile(undefined)
+    const nextKey = reviewKey(item)
+    if (nextKey !== reviewId) setDeliveryDiffMode('task')
+    setMode('integrations'); setReviewId(nextKey); setReviewFile(undefined)
   }
   function fileHistory(path: string) {
     invalidateStash()
@@ -1250,11 +1257,18 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
   const working = selected && status?.conflictFiles.includes(selected.file) ? selected
     : workingFiles.find(entry => entry.file === preferredFile && entry.scope === selected?.scope)
     || workingFiles.find(entry => entry.file === preferredFile) || workingFiles[0]
-  const file = review?.changedFiles.find(entry => entry.path === reviewFile)?.path || review?.changedFiles[0]?.path
+  const reviewFiles = useMemo(() => {
+    if (!review) return []
+    if (review.delivery && review.delivery.files.length > 0) {
+      return review.delivery.files.map(entry => entry.path)
+    }
+    return review.changedFiles.map(entry => entry.path)
+  }, [review])
+  const file = reviewFiles.find(entry => entry === reviewFile) || reviewFiles[0]
   const request: GitUiDiffRequest | undefined = compareState
     ? compareFile
     : reviewing
-      ? review?.sourceSha && review.targetSha && file ? { dir: repoDir, scope: 'range', file, baseRef: review.mergeBaseSha || review.targetSha, targetRef: review.sourceSha } : undefined
+      ? (review && file ? getDeliveryDiffRequest(repoDir, review, file, deliveryDiffMode, status?.headSha) : undefined)
       : mode === 'log' ? logFile : working && { dir, ...working }
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
@@ -1262,7 +1276,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
   const tabs = [
     ['log', '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
     ['working-tree', '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
-    ['integrations', '集成分支审查', reviews ? pendingIntegrationCount : undefined, '数字仅统计提交历史尚未合入的任务分支。代码可能已通过其他提交同步。']
+    ['integrations', '任务交付', reviews ? pendingIntegrationCount : undefined, '查看任务交付的核对结论，合入改动或清理分支与工作树']
   ] as const
 
   async function handleDismissConfirm(cleanup: boolean) {
@@ -1286,12 +1300,13 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
       }),
       {
         expectedStatus: snapshot,
-        label: cleanup ? '正在弃用并清理分支与工作树…' : '正在标记集成分支已弃用…'
+        label: cleanup ? '正在清理分支与工作树…' : '正在标记任务交付已处理…'
       }
     )
     if (!data) return
-    ui.toast.success(data.message)
-    if (cleanup && reviewId === dismissedKey) {
+    if (data.warnings?.length) ui.toast.warn(data.message)
+    else ui.toast.success(data.message)
+    if (reviewId === dismissedKey) {
       setReviewId('')
       setReviewFile(undefined)
     }
@@ -1385,7 +1400,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
           <ChevronDown size={12} aria-hidden="true" />
         </button>
       </GitTooltip>}
-      {!!pending.length && <GitTooltip title={`${pending.length} 个任务分支待合入`} desc={`目标 ${pending[0].targetBranch} 尚未包含这些提交。代码可能已另行同步，点击核对任务、文件与冲突。`}>
+      {!!pending.length && <GitTooltip title={`${pending.length} 份任务交付待合入`} desc={`有改动尚未完整合入 ${pending[0].targetBranch || '目标分支'}，点击核对文件并合入。`}>
         <button type="button" className="gw-btn gw-review-link" onClick={() => selectReview(pending[0])}>
           <GitMerge size={14} />{pending.length} 待合入<ChevronRight size={13} />
         </button>
@@ -1478,8 +1493,16 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
     <div className="gw-body">
       {showNavigation && <>
         <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
+          reviewing={reviewVisible}
           onReview={selectReview}
           onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
+          onBatchCleaned={cleanedKeys => {
+            if (cleanedKeys.includes(reviewId)) {
+              setReviewId('')
+              setReviewFile(undefined)
+            }
+            refreshRepos()
+          }}
           onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
           actions={actions} commands={commands} refs={refs} />
         <div {...sidebar.splitter} />
@@ -1524,7 +1547,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
         /> : status ? <>
           <ConflictBanner status={status} actions={actions} onPreview={workingTree}
             autoResolveConflict={autoResolveConflict} onToggleAutoResolve={pullMode === 'manual-merge' ? undefined : updateAutoResolve} />
-          {!compareState && <SmartGuideBar
+          {!compareState && mode !== 'integrations' && <SmartGuideBar
             status={status}
             mode={mode}
             pendingIntegrationCount={pendingIntegrationCount}
@@ -1561,11 +1584,13 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
                     onOpenBlame={filePath => openBlame(filePath)}
                     onSelect={input => { invalidateStash(); setBlameTarget(null); setSelected(input) }} />
                 </div>
-                {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
+                {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.delivery?.snapshotSha ?? review.sourceSha}:${review.targetSha}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
+                  diffMode={deliveryDiffMode} onChangeDiffMode={setDeliveryDiffMode}
+                  sidebarHidden={!showNavigation}
                   items={items} checking={checkingReviews || !!reviews?.summaryOnly} failed={!!reviewError} onReview={selectReview}
                   onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
-                  onCompare={item => openCompare(item.targetSha, item.sourceSha, 'two-dot')}
+                  onCompare={item => openCompare(item.targetSha, item.delivery?.snapshotSha || item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
               </>}
             </section>

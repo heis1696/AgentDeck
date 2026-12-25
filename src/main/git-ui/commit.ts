@@ -1,12 +1,14 @@
 import type { Stats } from 'node:fs'
-import { link, lstat, mkdir, readFile, realpath, rename, rmdir, unlink } from 'node:fs/promises'
+import { copyFile, link, lstat, mkdir, readFile, realpath, rename, rmdir, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitStreamOptions, GitStreamResult } from './exec'
+import { scanIndexMarkers, scanWorktreeMarkers } from './conflict'
+import { computeStagedToken } from './status'
 import type {
   GitCommitData, GitCommitInput, GitConflictActionData, GitConflictActionInput,
-  GitConflictKind, GitConflictResolveSideInput, GitDiscardData, GitDiscardInput,
+  GitConflictKind, GitConflictMarker, GitConflictResolveSideInput, GitDiscardData, GitDiscardInput,
   GitStageData, GitStageInput, GitUiErrorCode, GitUiResult
 } from '../../shared/git-ui'
 
@@ -15,6 +17,8 @@ export interface WriteContext {
   git: (args: string[], opts?: GitStreamOptions) => Promise<GitStreamResult>
   trashFile?: (absPath: string) => Promise<void>
   conflictKind: () => Promise<GitConflictKind | undefined>
+  /** 覆盖前备份原内容的输出仓（index.ts 接线：output: this.ports.output）；缺省时跳过备份 */
+  output?: { backup: (repoDir: string, op: string, content: string | Buffer) => Promise<string> }
 }
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
@@ -30,7 +34,10 @@ class OperationError extends Error {
     readonly code: GitUiErrorCode = 'git-failed',
     readonly outputId?: string,
     readonly interruptedWrite?: boolean,
-    readonly staleLockDetected?: boolean
+    readonly staleLockDetected?: boolean,
+    readonly markerFiles?: GitConflictMarker[],
+    readonly emptyStep?: { sha: string; subject: string },
+    readonly overwriteFiles?: string[]
   ) {
     super(message)
   }
@@ -45,7 +52,10 @@ function failure(error: unknown): GitFailure {
       ...(error.outputId ? { outputId: error.outputId } : {}),
       ...(error.code === 'cancelled' ? { cancelled: true } : {}),
       ...(error.interruptedWrite ? { interruptedWrite: true } : {}),
-      ...(error.staleLockDetected ? { staleLockDetected: true } : {})
+      ...(error.staleLockDetected ? { staleLockDetected: true } : {}),
+      ...(error.markerFiles?.length ? { markerFiles: error.markerFiles } : {}),
+      ...(error.emptyStep ? { emptyStep: error.emptyStep } : {}),
+      ...(error.overwriteFiles?.length ? { overwriteFiles: error.overwriteFiles } : {})
     }
   }
   return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
@@ -261,6 +271,13 @@ export async function stageFiles(ctx: WriteContext, input: GitStageInput): Promi
   try {
     const files = await expandUntracked(ctx, input.files)
     await inspectSelection(ctx, files)
+    if (input.resolving === true) {
+      const root = await repositoryRoot(ctx)
+      const markers = await scanWorktreeMarkers(root, files, { maxFiles: 2000, maxBytes: 128 * 1024 * 1024, maxFileBytes: 64 * 1024 * 1024 })
+      if (markers.length && !input.allowConflictMarkers) {
+        throw new OperationError(`待标记文件仍含冲突标记（${markers.length} 个），请先解决冲突内容或确认后重试`, 'conflict', undefined, undefined, undefined, markers)
+      }
+    }
     const result = await ctx.git(['add', '--', ...files.map(literalPath)], { readOnly: false })
     requireGit(result, '暂存文件')
     return { ok: true, data: { affected: files.length }, ...(result.outputId ? { outputId: result.outputId } : {}) }
@@ -512,6 +529,14 @@ export async function commitChanges(ctx: WriteContext, input: GitCommitInput): P
       requireGit(unresolved, '检查合并冲突')
       if (unresolved.stdout) throw new OperationError('请先解决并暂存全部冲突文件', 'conflict')
     }
+    if (input.expectedStagedToken !== undefined) {
+      const token = await computeStagedToken(ctx.git)
+      if (token === undefined || token !== input.expectedStagedToken) {
+        throw new OperationError('暂存内容已变化，请刷新后重新确认提交', 'stale-ref')
+      }
+    }
+    // 只查相对 HEAD 有变化的暂存文件，命中冲突标记则拒绝（除非用户显式确认 allowConflictMarkers）
+    await checkStagedMarkers(ctx, input.allowConflictMarkers)
     const result = await ctx.git(['commit', ...(input.amend ? ['--amend'] : []), '-m', input.message], { readOnly: false, env })
     requireGit(result, '提交')
     const details = await ctx.git(['log', '-1', '--format=%H%x00%h%x00%s'])
@@ -533,23 +558,78 @@ async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitC
   return { ...(conflictKind ? { conflictKind } : {}), conflictFiles: files.stdout.split('\0').filter(Boolean) }
 }
 
-export async function conflictResolveSide(ctx: WriteContext, input: GitConflictResolveSideInput): Promise<GitUiResult<{ file: string; side: 'ours' | 'theirs'; staged: boolean }>> {
+/** 写入前检查暂存内容是否仍含冲突标记（只查相对 HEAD 有变化的暂存文件） */
+async function checkStagedMarkers(ctx: WriteContext, allowConflictMarkers: boolean | undefined): Promise<void> {
+  if (allowConflictMarkers) return
+  const stagedList = await ctx.git(['diff', '--cached', '--name-only', '--no-renames', '-z'], { maxBytes: MAX_PATH_BYTES })
+  requireGit(stagedList, '检查暂存文件')
+  const stagedFiles = stagedList.stdout.split('\0').filter(Boolean)
+  if (!stagedFiles.length) return
+  const markers = await scanIndexMarkers(ctx.git, chunkPathsByBudget(stagedFiles))
+  if (markers.length) {
+    throw new OperationError(`暂存内容中仍有冲突标记（${markers.length} 个文件），请处理后再继续或确认重试`, 'conflict', undefined, undefined, undefined, markers)
+  }
+}
+
+/** 覆盖或删除前，工作区内容与所选一方不同就先备份；备份失败则不继续 */
+async function backupBeforeResolve(ctx: WriteContext, root: string, file: string, sideOid?: string): Promise<string | undefined> {
+  if (!ctx.output) return undefined
+  const stat = await inspectFilesystem(root, file)
+  if (!stat) return undefined
+  const absolute = path.join(root, ...file.split('/'))
+  if (sideOid) {
+    const hashed = await ctx.git(['hash-object', '--', absolute], { maxBytes: 256 })
+    if (hashed.ok && hashed.stdout.trim().toLowerCase() === sideOid.toLowerCase()) return undefined
+  }
+  if (stat.size <= 2 * 1024 * 1024) return ctx.output.backup(root, `conflict-${path.basename(file)}`, await readFile(absolute))
+  // 超过补丁备份上限的大文件放进 Git 目录下的隔离区，避免大文件冲突无法处理
+  const gitDir = await resolveGitDirForIndex(ctx, root)
+  const dir = path.join(gitDir || path.join(root, '.git'), 'agentdeck-trash', randomUUID())
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const target = path.join(dir, path.basename(file))
+  await copyFile(absolute, target)
+  return target
+}
+
+export async function conflictResolveSide(ctx: WriteContext, input: GitConflictResolveSideInput): Promise<GitUiResult<{ file: string; side: 'ours' | 'theirs'; staged: boolean; backupPath?: string }>> {
   try {
     if (input.side !== 'ours' && input.side !== 'theirs') throw new OperationError('无效的冲突处理侧', 'bad-request')
     const [file] = validateFiles([input.file])
-    const { entries } = await inspectSelection(ctx, [file])
-    if (!await ctx.conflictKind() || !entries.get(file)?.some((entry) => entry.stage !== 0)) throw new OperationError('文件不处于冲突状态', 'bad-request')
+    const { root, entries } = await inspectSelection(ctx, [file])
+    const fileEntries = entries.get(file) ?? []
+    if (!fileEntries.some((entry) => entry.stage !== 0)) throw new OperationError('文件不处于冲突状态', 'bad-request')
+    const stageNum = input.side === 'ours' ? 2 : 3
+    const selected = fileEntries.find((entry) => entry.stage === stageNum)
+    // 选中的一方删除了文件：执行删除并标记已解决（git rm -f 会清除未合并条目并暂存删除）
+    const backupPath = await backupBeforeResolve(ctx, root, file, selected?.oid)
+    if (!selected) {
+      const removed = await ctx.git(['rm', '-f', '--', literalPath(file)], { readOnly: false })
+      requireGit(removed, '删除冲突文件')
+      return { ok: true, data: { file, side: input.side, staged: true, ...(backupPath ? { backupPath } : {}) }, ...(removed.outputId ? { outputId: removed.outputId } : {}) }
+    }
     const result = await ctx.git(['checkout', `--${input.side}`, '--', literalPath(file)], { readOnly: false })
     requireGit(result, '选用冲突侧')
     if (input.markResolved) {
       const added = await ctx.git(['add', '--', literalPath(file)], { readOnly: false })
       if (!added.ok || added.cancelled || added.truncated) throw new OperationError(`冲突侧已写入，但暂存失败：${added.stderr.trim() || added.stdout.trim() || 'Git 命令失败'}`, added.cancelled ? 'cancelled' : 'git-failed', added.outputId)
-      return { ok: true, data: { file, side: input.side, staged: true }, ...(added.outputId ? { outputId: added.outputId } : {}) }
+      return { ok: true, data: { file, side: input.side, staged: true, ...(backupPath ? { backupPath } : {}) }, ...(added.outputId ? { outputId: added.outputId } : {}) }
     }
-    return { ok: true, data: { file, side: input.side, staged: false }, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    return { ok: true, data: { file, side: input.side, staged: false, ...(backupPath ? { backupPath } : {}) }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) {
     return failure(error)
   }
+}
+
+/** 正在处理的提交是否已没有改动（暂存区与 HEAD 相同）。交互变基的 edit 停顿不算 */
+async function emptyStep(ctx: WriteContext, kind: 'rebase' | 'cherry-pick' | 'revert'): Promise<{ sha: string; subject: string } | undefined> {
+  const staged = await ctx.git(['diff', '--cached', '--quiet'])
+  if (!staged.ok) return undefined
+  if (kind === 'rebase' && ctx.gitDir && await lstat(path.join(ctx.gitDir, 'rebase-merge', 'amend')).then(() => true, () => false)) return undefined
+  const ref = { rebase: 'REBASE_HEAD', 'cherry-pick': 'CHERRY_PICK_HEAD', revert: 'REVERT_HEAD' }[kind]
+  const commit = await ctx.git(['log', '-1', '--format=%H%x00%s', ref], { maxBytes: 64 * 1024 })
+  if (!commit.ok || commit.truncated) return undefined
+  const [sha, subject = ''] = commit.stdout.trim().split('\0')
+  return sha ? { sha, subject } : undefined
 }
 
 async function conflictAction(ctx: WriteContext, input: GitConflictActionInput, action: 'continue' | 'abort'): Promise<GitUiResult<GitConflictActionData>> {
@@ -558,23 +638,39 @@ async function conflictAction(ctx: WriteContext, input: GitConflictActionInput, 
     const current = await ctx.conflictKind()
     if (current !== input.kind) throw new OperationError(`当前冲突状态不是 ${input.kind}，请刷新后重试`, 'bad-request')
     const env = { ...process.env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' }
-    let result = await ctx.git(['-c', 'core.editor=true', input.kind, `--${action}`], { readOnly: false, env })
-    let details = await conflictDetails(ctx)
-    // rebase 解决冲突后若本次提交变为无改动（空提交），git rebase --continue 会报 "No changes - did you forget to use 'git add'?"；
-    // 核实确实 0 冲突且暂存区空时自动改走 --skip，避免用户点「完成并继续」莫名失败。
-    if (action === 'continue' && input.kind === 'rebase' && !result.ok && !result.cancelled && !result.truncated
-      && details.conflictKind === 'rebase' && !(details.conflictFiles?.length)
-      && /no changes - did you forget|nothing to commit|empty commit/i.test(`${result.stderr}\n${result.stdout}`)) {
-      const stagedCheck = await ctx.git(['diff', '--cached', '--quiet'])
-      if (stagedCheck.ok && !stagedCheck.truncated) {
-        result = await ctx.git(['-c', 'core.editor=true', 'rebase', '--skip'], { readOnly: false, env })
-        details = await conflictDetails(ctx)
+
+    let verb: 'continue' | 'abort' | 'skip' = action
+    if (action === 'continue') {
+      const before = await conflictDetails(ctx)
+      if (!before.conflictFiles?.length) {
+        await checkStagedMarkers(ctx, input.allowConflictMarkers)
+        if (input.kind !== 'merge') {
+          const dirty = await ctx.git(['diff', '--name-only', '-z'], { maxBytes: MAX_PATH_BYTES })
+          requireGit(dirty, '检查未暂存改动')
+          const dirtyFiles = dirty.stdout.split('\0').filter(Boolean)
+          if (dirtyFiles.length && input.kind === 'rebase') {
+            return { ok: false, code: 'conflict', error: `还有 ${dirtyFiles.length} 个文件的改动没有暂存，请先暂存或丢弃再继续`, conflictKind: input.kind, conflictFiles: dirtyFiles }
+          }
+          // 新版 Git 会静默丢弃已无改动的提交并返回成功，因此必须在继续之前判断
+          const step = await emptyStep(ctx, input.kind)
+          if (step) {
+            if (!input.skipEmpty) {
+              return { ok: false, code: 'conflict', error: `提交 ${step.sha.slice(0, 7)} ${step.subject} 已没有改动，确认后可跳过`, conflictKind: input.kind, emptyStep: step }
+            }
+            verb = 'skip'
+          }
+        }
       }
     }
+
+    const result = await ctx.git(['-c', 'core.editor=true', input.kind, `--${verb}`], { readOnly: false, env })
+    const details = await conflictDetails(ctx)
     if (result.cancelled) return { ok: false, code: 'cancelled', error: '冲突操作已取消', cancelled: true, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
     if (!result.ok || result.truncated || details.conflictKind || details.conflictFiles?.length) {
       const rawMsg = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || '操作后冲突中间态未清除')
-      const friendly = action === 'continue' && details.conflictFiles?.length
+      const friendly = !details.conflictKind && details.conflictFiles?.length && result.ok
+        ? '操作已完成，但恢复本地改动时发生冲突。原改动仍保留在贮藏里，请解决冲突后提交。'
+        : action === 'continue' && details.conflictFiles?.length
         ? `仍有 ${details.conflictFiles.length} 个文件未标记已解决，请先处理并点击「标记已解决」后再继续。\n${rawMsg}`
         : rawMsg
       return { ok: false, code: details.conflictKind || details.conflictFiles?.length ? 'conflict' : 'git-failed', error: friendly, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }

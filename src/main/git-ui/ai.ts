@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { scanWorktreeMarkers } from './conflict'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -595,7 +596,7 @@ export async function dispatchGitAgent(
 ): Promise<GitUiResult<GitDispatchAgentData>> {
   let createdId = ''
   try {
-    if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare'].includes(input.action)) {
+    if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare', 'integrate-delivery'].includes(input.action)) {
       throw new GitAiError('bad-request', '不支持的 Git 任务类型')
     }
     if (input.conflictKind !== undefined && !['merge', 'rebase', 'cherry-pick', 'revert'].includes(input.conflictKind)) {
@@ -617,7 +618,13 @@ export async function dispatchGitAgent(
     if (input.action === 'resolve-conflict') {
       const conflict = await readGit(deps, input.dir, ['diff', ...DIFF_FLAGS, '--name-only', '--diff-filter=U', '-z'], LIST_BUDGET)
       if (conflict.truncated) throw new GitAiError('git-failed', '冲突文件清单过长，无法完整派发')
-      const conflictFiles = workspaceConflict ? files : conflict.stdout.split('\0').filter(Boolean)
+      const unmerged = conflict.stdout.split('\0').filter(Boolean)
+      // 合入交付会在工作区留下冲突标记而不进入合并状态，此时按文件内容确认
+      const marked = !unmerged.length && !workspaceConflict && files.length
+        ? (await scanWorktreeMarkers((await readGit(deps, input.dir, ['rev-parse', '--show-toplevel'], 8192)).stdout.trim(), files)).map(item => item.path)
+        : []
+      if (marked.length) workspaceConflict = true
+      const conflictFiles = marked.length ? marked : workspaceConflict ? files : unmerged
       context.workspaceConflict = workspaceConflict
       if (!conflictFiles.length) throw new GitAiError('conflict', '当前没有未解决的冲突文件')
       context.quotedFiles = quoteGitPromptData(conflictFiles.map((file) => JSON.stringify(file)).join('\n'))
@@ -635,6 +642,17 @@ export async function dispatchGitAgent(
           : undefined
         context.quotedSourceBranch = quoted(source?.ok && source.stdout.trim() ? `${source.stdout.trim()}（分支名未知，请核实）` : '未知，请核实冲突来源', 1024)
       }
+    } else if (input.action === 'integrate-delivery') {
+      if (![input.deliveryBaseSha, input.deliverySnapshotSha].every(value => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value ?? ''))) {
+        throw new GitAiError('bad-request', '缺少交付基线或快照提交')
+      }
+      const base = input.deliveryBaseSha!, snapshot = input.deliverySnapshotSha!
+      if (!files.length) throw new GitAiError('bad-request', '请选择要合入的文件')
+      const stat = await readGit(deps, input.dir, ['diff', ...DIFF_FLAGS, '--stat', base, snapshot, '--', ...files.map(file => `:(top,literal)${file}`)], DIFF_BUDGET)
+      const status = await readGit(deps, input.dir, ['status', '--short', '--branch', '--untracked-files=all'], LIST_BUDGET)
+      context.quotedDelivery = quoteGitPromptData(`基线提交 ${base}\n快照提交 ${snapshot}\n${stat.stdout}`)
+      context.quotedFiles = quoteGitPromptData(files.map(file => JSON.stringify(file)).join('\n'))
+      context.quotedStatus = quoteGitPromptData(status.stdout)
     } else if (input.action === 'explain-commit') {
       const sha = input.commitSha?.trim() ?? ''
       if (!/^[0-9a-f]{7,64}$/i.test(sha)) throw new GitAiError('bad-request', '请选择有效的提交 SHA')
