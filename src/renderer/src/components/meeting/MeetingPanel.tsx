@@ -10,6 +10,8 @@ import { MeetingCreate } from './MeetingCreate'
 import type { Meeting } from '../../../../shared/meeting'
 
 type MeetingDataState = 'loading' | 'ready' | 'error'
+interface ScopedMeetings { issueId: string; items: Meeting[]; readState: MeetingDataState; readError: string | null }
+interface ScopedWorkdir { issueId: string; value: string }
 
 /**
  * 团队会议浮窗（Issue 详情头部 💬 芯片 / 追问框 /meeting 命令唤起）：
@@ -22,26 +24,42 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
   onToggle: (open: boolean) => void
   onMeeting: (meeting: Meeting | null) => void
 }) {
-  const [meetings, setMeetings] = useState<Meeting[]>([])
-  const [readState, setReadState] = useState<MeetingDataState>('loading')
-  const [readError, setReadError] = useState<string | null>(null)
+  const [meetingsState, setMeetingsState] = useState<ScopedMeetings>(() => ({ issueId, items: [], readState: 'loading', readError: null }))
   const [agents, setAgents] = useState<AgentInfo[]>([])
-  const [workdir, setWorkdir] = useState('')
+  const [workdirState, setWorkdirState] = useState<ScopedWorkdir>(() => ({ issueId, value: '' }))
   const readSeq = useRef(0)
+
+  const meetings = meetingsState.issueId === issueId ? meetingsState.items : []
+  const readState: MeetingDataState = meetingsState.issueId === issueId ? meetingsState.readState : 'loading'
+  const readError = meetingsState.issueId === issueId ? meetingsState.readError : null
+  const workdir = workdirState.issueId === issueId ? workdirState.value : ''
 
   const refresh = useCallback(async () => {
     const seq = ++readSeq.current
-    setReadState('loading')
+    setMeetingsState((prev) => ({
+      issueId,
+      items: prev.issueId === issueId ? prev.items : [],
+      readState: 'loading',
+      readError: null
+    }))
     try {
       const items = await bridge.meetings.list()
       if (seq !== readSeq.current) return
-      setMeetings(items.filter((meeting) => meeting.issueId === issueId))
-      setReadError(null)
-      setReadState('ready')
+      setMeetingsState({
+        issueId,
+        items: items.filter((meeting) => meeting.issueId === issueId),
+        readState: 'ready',
+        readError: null
+      })
     } catch (error) {
       if (seq !== readSeq.current) return
-      setReadError(error instanceof Error ? error.message : String(error))
-      setReadState('error')
+      const message = error instanceof Error ? error.message : String(error)
+      setMeetingsState((prev) => ({
+        issueId,
+        items: prev.issueId === issueId ? prev.items : [],
+        readState: 'error',
+        readError: message
+      }))
     }
   }, [issueId])
 
@@ -54,10 +72,11 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
 
   useEffect(() => {
     let alive = true
+    setWorkdirState({ issueId, value: '' })
     void bridge.issues.get(issueId)
       .then((issue) => (issue?.taskId ? bridge.tasks.get(issue.taskId) : null))
-      .then((task) => { if (alive) setWorkdir(task?.workdir ?? '') })
-      .catch(() => {})
+      .then((task) => { if (alive) setWorkdirState({ issueId, value: task?.workdir ?? '' }) })
+      .catch(() => { if (alive) setWorkdirState({ issueId, value: '' }) })
     return () => { alive = false }
   }, [issueId])
 
@@ -67,13 +86,20 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
     const off = bridge.meetings.onUpdated((meeting) => {
       if (meeting.issueId !== issueId) return
       readSeq.current++
-      setReadState('ready')
-      setReadError(null)
-      setMeetings((currentMeetings) => currentMeetings.some((current) => current.id === meeting.id)
-        ? currentMeetings.map((current) => current.id === meeting.id ? meeting : current)
-        : [meeting, ...currentMeetings])
+      setMeetingsState((prev) => {
+        const list = prev.issueId === issueId ? prev.items : []
+        const items = list.some((current) => current.id === meeting.id)
+          ? list.map((current) => current.id === meeting.id ? meeting : current)
+          : [meeting, ...list]
+        return { issueId, items, readState: 'ready', readError: null }
+      })
     })
-    const offDeleted = bridge.meetings.onDeleted((id) => { setMeetings((items) => items.filter((meeting) => meeting.id !== id)); void refresh() })
+    const offDeleted = bridge.meetings.onDeleted((id) => {
+      setMeetingsState((prev) => prev.issueId === issueId
+        ? { ...prev, items: prev.items.filter((meeting) => meeting.id !== id) }
+        : prev)
+      void refresh()
+    })
     return () => { readSeq.current++; off(); offDeleted() }
   }, [issueId, refresh, refreshAgents])
 
@@ -103,13 +129,17 @@ export function MeetingPanel({ issueId, open, onToggle, onMeeting }: {
         {showCreate && <div className="meeting-create" data-meeting-state="empty">
           <div className="hint">当前 Issue 还没有会议记录。</div>
           <MeetingCreate
+            key={issueId}
             scope={`issue:${issueId}`}
             issueId={issueId}
             workdir={workdir}
             compact
             onCreated={(meeting) => {
               readSeq.current++
-              setMeetings((items) => [meeting, ...items.filter((item) => item.id !== meeting.id)])
+              setMeetingsState((prev) => {
+                const list = prev.issueId === issueId ? prev.items : []
+                return { issueId, items: [meeting, ...list.filter((item) => item.id !== meeting.id)], readState: 'ready', readError: null }
+              })
               onToggle(false)
               ui.openTask(meetingRootId(meeting.id))
             }}

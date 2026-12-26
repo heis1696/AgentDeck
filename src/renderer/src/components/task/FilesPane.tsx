@@ -17,7 +17,7 @@ function entryFileIcon(name: string) {
 }
 
 export const FilesPane = memo(function FilesPane({ taskId, workdir, dockRootId, onPreview }: { taskId: string; workdir: string; dockRootId?: string; onPreview?: () => void }) {
-  const [cache, setCache] = useState(new Map<string, WorkspaceEntry[]>())
+  const [cache, setCache] = useState(new Map<string, { entries: WorkspaceEntry[]; truncated: boolean }>())
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState<Set<string>>(new Set())
   const [errors, setErrors] = useState<Set<string>>(new Set())
@@ -33,7 +33,7 @@ export const FilesPane = memo(function FilesPane({ taskId, workdir, dockRootId, 
       const result = await workspaceListEntries(workdir, subdir)
       if (generation.current !== epoch) return
       if (result.ok) {
-        setCache((current) => new Map(current).set(subdir, result.entries))
+        setCache((current) => new Map(current).set(subdir, { entries: result.entries, truncated: result.truncated === true }))
         setErrors((current) => { const next = new Set(current); next.delete(subdir); return next })
       } else setErrors((current) => new Set(current).add(subdir))
     } catch {
@@ -63,24 +63,28 @@ export const FilesPane = memo(function FilesPane({ taskId, workdir, dockRootId, 
   }
   const renderDir = (subdir: string, depth: number): React.ReactNode => {
     if (errors.has(subdir)) return <button type="button" className="files-status" onClick={() => void load(subdir, generation.current)}>读取失败，点击重试</button>
-    const entries = cache.get(subdir)
-    if (!entries) return null
+    const cached = cache.get(subdir)
+    if (!cached) return null
+    const { entries, truncated } = cached
     const prefix = subdir ? `${subdir}/` : ''
-    return entries.map((entry) => entry.kind === 'dir'
-      ? <div key={entry.name} className="files-node">
-          <button type="button" className="files-row files-dir" style={{ paddingLeft: 8 + depth * 14 }} aria-expanded={expanded.has(prefix + entry.name)} onClick={() => toggle(prefix + entry.name)}>
-            {expanded.has(prefix + entry.name) ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-            <Folder size={13} aria-hidden="true" /><span className="files-name">{entry.name}</span>
-          </button>
-          {expanded.has(prefix + entry.name) && (loading.has(prefix + entry.name)
-            ? <div className="files-status" style={{ paddingLeft: 8 + (depth + 1) * 14 }}>加载中…</div>
-            : renderDir(prefix + entry.name, depth + 1))}
-        </div>
-      : <button type="button" key={entry.name} className="files-row files-file" style={{ paddingLeft: 8 + depth * 14 + 16 }} title={`${prefix}${entry.name}`} onClick={() => { openWorkspacePreview({ taskId, workdir, path: prefix + entry.name, dockRootId }); onPreview?.() }}>
-          {entryFileIcon(entry.name)}<span className="files-name">{entry.name}</span>
-        </button>)
+    return <>
+      {entries.map((entry) => entry.kind === 'dir'
+        ? <div key={entry.name} className="files-node">
+            <button type="button" className="files-row files-dir" style={{ paddingLeft: 8 + depth * 14 }} aria-expanded={expanded.has(prefix + entry.name)} onClick={() => toggle(prefix + entry.name)}>
+              {expanded.has(prefix + entry.name) ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+              <Folder size={13} aria-hidden="true" /><span className="files-name">{entry.name}</span>
+            </button>
+            {expanded.has(prefix + entry.name) && (loading.has(prefix + entry.name)
+              ? <div className="files-status" style={{ paddingLeft: 8 + (depth + 1) * 14 }}>加载中…</div>
+              : renderDir(prefix + entry.name, depth + 1))}
+          </div>
+        : <button type="button" key={entry.name} className="files-row files-file" style={{ paddingLeft: 8 + depth * 14 + 16 }} title={`${prefix}${entry.name}`} onClick={() => { openWorkspacePreview({ taskId, workdir, path: prefix + entry.name, dockRootId }); onPreview?.() }}>
+            {entryFileIcon(entry.name)}<span className="files-name">{entry.name}</span>
+          </button>)}
+      {truncated && <div className="files-status" style={{ paddingLeft: 8 + depth * 14 }}>目录条目过多，仅显示前 500 项</div>}
+    </>
   }
-  const rootEntries = cache.get('')
+  const rootEntries = cache.get('')?.entries
   return <div className="files-pane" aria-label="工作区文件树">
     <div className="files-head"><FolderOpen size={13} aria-hidden="true" /><span className="files-root mono" title={workdir}>{rootName}</span>
       <button type="button" className="icon-btn files-refresh" title="刷新文件树" aria-label="刷新文件树" onClick={reset}><RefreshCw size={12} aria-hidden="true" /></button>

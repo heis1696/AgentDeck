@@ -274,6 +274,8 @@ export class DevServerManager {
       if (managed.child !== child) return
       managed.child = null
       managed.state.status = 'error'
+      // 停止/异常退出后清掉旧地址，界面不再挂一个打不开的网页，能看到错误并重新启动
+      managed.state.url = undefined
       managed.state.error = error.message
       managed.state.logs.push(`[error] ${error.message}`)
       this.emit(managed)
@@ -282,6 +284,7 @@ export class DevServerManager {
       if (managed.child !== child) return
       managed.child = null
       managed.state.exitCode = code
+      managed.state.url = undefined
       if (managed.stopping) {
         managed.state.status = 'stopped'
       } else {
@@ -308,6 +311,8 @@ export class DevServerManager {
     }
     managed.state.status = 'stopped'
     managed.state.pid = undefined
+    // 手动停止后旧地址已不可访问，一并清掉
+    managed.state.url = undefined
     this.emit(managed)
     return this.snapshot(managed)
   }

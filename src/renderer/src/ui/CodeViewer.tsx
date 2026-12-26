@@ -58,9 +58,38 @@ export function parseUnifiedDiff(diff: string): CodeRow[] {
   const rows: CodeRow[] = []
   let oldNo = 0
   let newNo = 0
-  for (const raw of lines(diff)) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
-    if (hunk) { oldNo = Number(hunk[1]); newNo = Number(hunk[2]); rows.push({ text: raw, number: newNo, kind: 'hunk' }); continue }
+  // hunk 内按头声明的行数消费正文：hunk 里的 --- old / +++ new 是正文，不能当成文件头吞掉；
+  // 文件头只在 hunk 外跳过。省略行数按 1 算；diff 被截断时按已有行结束，不报错。
+  let remainingOld = 0
+  let remainingNew = 0
+  const all = lines(diff)
+  // 末尾换行产生的空项不是文件里的行，跳过，避免多出一个可跳转的虚假空行
+  if (all.length > 0 && all[all.length - 1] === '' && /\n$/.test(diff)) all.pop()
+  for (const raw of all) {
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw)
+    if (hunk) {
+      oldNo = Number(hunk[1])
+      newNo = Number(hunk[3])
+      remainingOld = hunk[2] === undefined ? 1 : Number(hunk[2])
+      remainingNew = hunk[4] === undefined ? 1 : Number(hunk[4])
+      rows.push({ text: raw, number: newNo, kind: 'hunk' })
+      continue
+    }
+    if (remainingOld > 0 || remainingNew > 0) {
+      if (raw.startsWith('\\')) continue // "\ No newline" 标记不是内容行
+      if (raw.startsWith('-') && remainingOld > 0) { rows.push({ text: raw.slice(1), number: oldNo, oldNumber: oldNo, kind: 'deleted' }); oldNo++; remainingOld--; continue }
+      if (raw.startsWith('+') && remainingNew > 0) { rows.push({ text: raw.slice(1), number: newNo, newNumber: newNo, kind: 'added' }); newNo++; remainingNew--; continue }
+      if ((raw.startsWith(' ') || raw === '') && remainingOld > 0 && remainingNew > 0) {
+        remainingOld--
+        remainingNew--
+        rows.push({ text: raw.startsWith(' ') ? raw.slice(1) : raw, number: newNo, oldNumber: oldNo, newNumber: newNo, kind: 'normal' })
+        oldNo++; newNo++
+        continue
+      }
+      // 行数声明与正文对不上（截断/手写 diff）：作废剩余计数，本行退回文件行处理
+      remainingOld = 0
+      remainingNew = 0
+    }
     if (raw.startsWith('diff --git ') || raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ') || raw.startsWith('new file mode') || raw.startsWith('deleted file mode') || raw.startsWith('Binary files') || raw.startsWith('\\ No newline')) continue
     if (raw.startsWith('-')) { rows.push({ text: raw.slice(1), number: oldNo, oldNumber: oldNo, kind: 'deleted' }); oldNo++; continue }
     if (raw.startsWith('+')) { rows.push({ text: raw.slice(1), number: newNo, newNumber: newNo, kind: 'added' }); newNo++; continue }
@@ -254,7 +283,7 @@ function CodeSnapshot({ file, initialLine, content, oldString, newString, trunca
   const totalDels = deletions ?? 0
   const changeTotal = totalAdds + totalDels
   return <section className={`code-viewer${wrap ? ' is-wrapped' : ''}${isDiff ? ' is-diff' : ''}`} aria-label={`${file} 只读代码`} onKeyDown={onViewerKeyDown}>
-    {truncated && <div className="code-warning" role="status">内容已截断：工具事件最多保留 64 KB，以下不是完整文件。</div>}
+    {truncated && <div className="code-warning" role="status">{isDiff ? '改动太大，这里只显示前面一部分。' : '内容已截断：工具事件最多保留 64 KB，以下不是完整文件。'}</div>}
     <header className="code-toolbar">
       <span className="code-filename" title={file}>{file.split(/[\\/]/).pop()}</span>
       <span className="code-language">{language} · {isDiff ? 'git diff' : '只读'}</span>

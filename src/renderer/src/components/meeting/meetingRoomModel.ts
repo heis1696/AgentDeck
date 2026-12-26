@@ -309,19 +309,39 @@ export type ChatBlock = ChatGroup | { kind: 'user'; key: string; turn: MeetingTu
 
 const HIDDEN_STATUS = new Set(['pending', 'speaking'])
 
+function sectionRank(section: MeetingSection): number {
+  if (section.kind === 'questions') return 0
+  if (section.kind === 'scope') return 1
+  if (section.kind === 'first') return 2
+  if (section.kind === 'lap') return 2 + section.n
+  return 1_000_000 + section.n
+}
+
 /** 迟到的发言派发得早、说完得晚：按说完的时刻放进它归属的那一段，不留在派发时的位置 */
 function placeLateTurns(turns: readonly MeetingTurnDetail[]): MeetingTurnDetail[] {
   const late = turns.filter((turn) => turn.room?.late && !isUserTurn(turn))
   if (!late.length) return [...turns]
   const ordered = turns.filter((turn) => !late.includes(turn))
   for (const turn of [...late].sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0))) {
-    const key = sectionKey(turn.room!.section)
-    const own = ordered.findIndex((item) => !isUserTurn(item) && !!item.room && sectionKey(item.room.section) === key)
-    const before = own < 0 ? ordered : ordered.slice(0, own)
-    // 至少排在前几段之后
-    const floor = before.reduce((max, item, index) => (isUserTurn(item) ? max : index + 1), 0)
-    const ended = ordered.findIndex((item) => (item.startedAt ?? 0) > (turn.endedAt ?? Infinity))
-    ordered.splice(Math.max(floor, ended < 0 ? ordered.length : ended), 0, turn)
+    const rank = sectionRank(turn.room!.section)
+    let floor = 0
+    for (let i = 0; i < ordered.length; i++) {
+      const item = ordered[i]
+      if (!isUserTurn(item) && item.room && sectionRank(item.room.section) < rank) floor = i + 1
+    }
+    let ceiling = ordered.length
+    for (let i = floor; i < ordered.length; i++) {
+      const item = ordered[i]
+      if (!isUserTurn(item) && item.room && sectionRank(item.room.section) > rank) { ceiling = i; break }
+    }
+    const endedAt = turn.endedAt ?? Infinity
+    let pos = ceiling
+    for (let i = floor; i < ceiling; i++) {
+      const item = ordered[i]
+      const startedAt = item.startedAt ?? item.endedAt ?? 0
+      if (startedAt > endedAt) { pos = i; break }
+    }
+    ordered.splice(pos, 0, turn)
   }
   return ordered
 }

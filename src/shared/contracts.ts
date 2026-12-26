@@ -387,9 +387,14 @@ export interface GoalCheckpointInput {
   blockers: string[]
 }
 
+/** 机器可判读的错误码：渲染层据此分流提示与兜底，严禁靠匹配中文文案判因 */
+export type IpcResultCode = 'pending_followup_already_sent' | 'pending_followup_not_found' | 'task_busy'
+
 export interface IpcResult {
   ok: boolean
   error?: string
+  /** 失败细分码（可选）：pending_followup_already_sent = 待发送条目已被自动发出；task_busy = 任务运行/排队中追问被拒 */
+  code?: IpcResultCode
   warning?: string
 }
 
@@ -508,6 +513,12 @@ export interface WorkspaceFileRead {
   truncated?: boolean
   size?: number
   image?: { mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; base64: string }
+}
+
+/** 聊天文件引用核实结果（workspace:resolveLinks）：真实存在的文件及其所在根目录 */
+export interface WorkspaceFileLink {
+  workdir: string
+  path: string
 }
 
 /** Renderer-safe snapshot of the optional business-brain sidecar. */
@@ -756,6 +767,8 @@ export interface AgentDeckApi {
     listEntries: (dir: string, subdir: string) => Promise<WorkspaceEntriesResult>
     /** 读文件（文件浏览 tab）：相对路径、realpath 防越界、512KB 上限、二进制拒绝 */
     readFile: (dir: string, path: string) => Promise<WorkspaceFileRead>
+    /** 批量核实聊天里的文件引用（单次最多 200 条）；结果与入参等长，null = 不存在或同名不唯一；fresh = 重建文件索引 */
+    resolveLinks?: (dir: string, paths: string[], fresh?: boolean) => Promise<Array<WorkspaceFileLink | null>>
     /** 桌面级全类型文件预览元数据与本地 127.0.0.1 流式预览 URL */
     previewMeta?: (dir: string, path: string) => Promise<WorkspacePreviewMeta>
     /** 注册独立沙箱 HTML（HTML / JSX / TSX 单文件预览） */

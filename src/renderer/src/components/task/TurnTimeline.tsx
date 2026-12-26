@@ -16,6 +16,7 @@ import { classifyTool, findLastReportItemIndex, mergeTurnUsage, mergeWorkLogEntr
 import { isRetryNotice } from '../../hooks/retryState'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
 import { MinimapRail } from '../../ui/MinimapRail'
+import { scrollElementTo } from '../../ui/motion'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 interface TimelineOptions {
@@ -51,8 +52,8 @@ function EditBadge({ edit, seq }: { edit: DockEditMetadata; seq: number }) {
     void bridge.tasks.fileDiff(taskId, edit.file).then((r) => {
       if (!r) { ui.dock.update(handle, { payload: { diffNote: 'git diff 未返回数据，当前为工具入参快照' } }); return }
       const patch = r.ok
-        ? r.diff
-          ? { diff: r.diff, additions: r.additions ?? edit.additions, deletions: r.deletions ?? edit.deletions, binary: r.binary, diffNote: r.binary ? '二进制文件，仅统计' : 'git 未提交 diff（工作区 + 暂存）' }
+        ? r.diff || r.binary
+          ? { diff: r.diff, additions: r.additions ?? edit.additions, deletions: r.deletions ?? edit.deletions, binary: r.binary, truncated: r.truncated === true, diffNote: r.binary ? '二进制文件有未提交改动，无法显示内容' : 'git 未提交 diff（工作区 + 暂存）' }
           : { diffNote: `git 显示无未提交改动（${r.note ?? 'clean'}）——回退为工具入参快照` }
         : { diffNote: `git diff 不可用（${r.error ?? r.code ?? '失败'}）——回退为工具入参快照` }
       ui.dock.update(handle, { payload: patch })
@@ -525,13 +526,24 @@ const LogLine = memo(LogLineComponent)
  *  完成后自动收起（details 本身）；「显示全部」是用户的否决权，点开后不再折叠。 */
 const WORKLOG_HEAD = 12
 const WORKLOG_TAIL = 40
-const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean; activeRetry?: TaskEvent }) {
+const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, searchFocus }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean; activeRetry?: TaskEvent; searchFocus?: SearchFocus }) {
   const [showAll, setShowAll] = useState(false)
   const [open, setOpen] = useState(autoOpen)
   const manuallyToggled = useRef(false)
   useEffect(() => { if (!manuallyToggled.current) setOpen(autoOpen) }, [autoOpen])
   const entries = useMemo(() => mergeWorkLogEntries(work, monitors), [work, monitors])
   const { toolCallCount, parts, durationLabel } = useMemo(() => summarizeWorkTools(work), [work])
+  // 页内搜索定位到这里：展开工作过程；命中在被折叠的中段时一并显示全部
+  const [handledFocus, setHandledFocus] = useState(0)
+  if (searchFocus && searchFocus.nonce !== handledFocus) {
+    setHandledFocus(searchFocus.nonce)
+    const hit = entries.findIndex((entry) => (entry.kind === 'event' ? eventSearchText(entry.event) : monitorSearchText(entry.group)).toLowerCase().includes(searchFocus.query))
+    if (hit >= 0) {
+      manuallyToggled.current = true
+      setOpen(true)
+      if (hit >= WORKLOG_HEAD && hit < entries.length - WORKLOG_TAIL) setShowAll(true)
+    }
+  }
   if (entries.length === 0) return null
   const total = entries.length
   const capped = !showAll && total > WORKLOG_HEAD + WORKLOG_TAIL + 12
@@ -615,6 +627,26 @@ function formatMonitorEvidence(data: MonitorEventData): string {
   return parts.join(' · ')
 }
 
+/** 当前要定位的搜索命中；nonce 每次跳转递增，同一处也能重新展开 */
+interface SearchFocus { query: string; nonce: number }
+
+function eventSearchText(event: TaskEvent): string {
+  const data = event.data as { args?: unknown; preview?: unknown } | undefined
+  return [event.text, data?.args, data?.preview].filter((part) => typeof part === 'string').join('\n')
+}
+
+function monitorSearchText(group: MonitorTimelineGroup): string {
+  return [group.target.label ?? group.target.id, ...group.entries.map((entry) => entry.text ?? '')].join('\n')
+}
+
+const monitorKey = (group: MonitorTimelineGroup) => `${group.monitorId}:${group.firstSeq}`
+
+/** 命中只在工作过程里（正文、提问、协作卡片都没有）时才需要展开它 */
+function matchesOnlyInWork(turn: Turn, query: string): boolean {
+  const outside = { ...turn, monitors: undefined, items: turn.items.filter((item) => item.type !== 'work') }
+  return !turnSearchText(outside).toLowerCase().includes(query)
+}
+
 /** 轻量折叠监测条：同 monitorId 折叠为单行摘要，展开后按时间线列出全部阶段与独立文件线索 */
 const MonitorGroupRow = memo(function MonitorGroupRow({ group, compact = false }: { group: MonitorTimelineGroup; compact?: boolean }) {
   const kindLabel = MONITOR_KIND_LABELS[group.monitorKind] ?? group.monitorKind
@@ -625,7 +657,7 @@ const MonitorGroupRow = memo(function MonitorGroupRow({ group, compact = false }
   const elapsedText = group.latest.data.elapsedMs > 0 ? fmtDuration(group.latest.data.elapsedMs) : ''
   const metaText = elapsedText || (!compact ? fmtClockTime(group.latest.ts) : '')
   return (
-    <details className="monitor-group">
+    <details className="monitor-group" data-monitor-key={monitorKey(group)}>
       <summary>
         {startClock && <span className="monitor-ts" title={fmtFullTime(startTs) || undefined}>{startClock}</span>}
         <ChevronRight size={12} className="monitor-caret" aria-hidden="true" />
@@ -679,17 +711,19 @@ function isNonEmptyWorkItem(item: Extract<TurnItem, { type: 'work' }>): boolean 
 
 const ProcessRoundItems = memo(function ProcessRoundItems({
   items,
-  parseProtocolTags
+  parseProtocolTags,
+  searchFocus
 }: {
   items: readonly TurnItem[]
   parseProtocolTags: boolean
+  searchFocus?: SearchFocus
 }) {
   return (
     <>
       {items.map((item, itemIndex) => {
         if (item.type === 'work') {
           if (!isNonEmptyWorkItem(item)) return null
-          return <WorkLog key={`w:${itemIndex}`} work={item.work} monitors={item.monitors} autoOpen={false} />
+          return <WorkLog key={`w:${itemIndex}`} work={item.work} monitors={item.monitors} autoOpen={false} searchFocus={searchFocus} />
         }
         if (item.type === 'action') {
           return (
@@ -726,8 +760,10 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   isSearchCurrent,
   searchMatchSet,
   currentSearchMatch,
+  searchFocus,
   expandSignal,
   onRewind,
+  rewindDisabled,
   dispatchFactSummary,
   onOpenDispatchChild,
   canOpenDispatchChild
@@ -745,8 +781,11 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   isSearchCurrent: boolean
   searchMatchSet: ReadonlySet<number>
   currentSearchMatch: number | undefined
+  searchFocus?: SearchFocus
   expandSignal: number
   onRewind: (index: number) => void
+  /** 非空 = 当前任务状态不允许回退（运行中/排队中），按钮禁用并说明原因 */
+  rewindDisabled?: string
   dispatchFactSummary?: DispatchSpanSummary
   onOpenDispatchChild?: (childTaskId: string) => void
   canOpenDispatchChild?: (childTaskId: string) => boolean
@@ -756,6 +795,15 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   if (expandSignal !== handledSignal) {
     setHandledSignal(expandSignal)
     if (expandSignal > 0 && !open) setOpen(true)
+  }
+  const focusTurn = searchFocus && currentSearchMatch !== undefined ? turnsSlice[currentSearchMatch - startIndex] : undefined
+  const workFocus = focusTurn && matchesOnlyInWork(focusTurn, searchFocus!.query) ? searchFocus : undefined
+  const [handledFocus, setHandledFocus] = useState(0)
+  if (searchFocus && focusTurn && searchFocus.nonce !== handledFocus) {
+    setHandledFocus(searchFocus.nonce)
+    // 提问和最终回复本来就看得见；命中在中间过程里才展开
+    const shown = [focusTurn === turnsSlice[0] ? focusTurn.userText ?? '' : '', reportText].join('\n').toLowerCase()
+    if (!open && !shown.includes(searchFocus.query)) setOpen(true)
   }
 
   const isMultiRound = endIndex > startIndex
@@ -820,7 +868,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
       const roundAt = turnTime(roundTurn)
       const roundItems = processItemsByRound[roundOffset] ?? []
       if (!needsFold && roundOffset === 0 && !roundTurn.sysNotes.length) {
-        return <ProcessRoundItems key={roundIdx} items={roundItems} parseProtocolTags={parseProtocolTags} />
+        return <ProcessRoundItems key={roundIdx} items={roundItems} parseProtocolTags={parseProtocolTags} searchFocus={roundIdx === currentSearchMatch ? workFocus : undefined} />
       }
       const roundHit = searchMatchSet.has(roundIdx)
       const roundCurrent = currentSearchMatch === roundIdx
@@ -843,19 +891,20 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
               <button
                 type="button"
                 className="turn-process-round-rewind"
-                title="回退到这里（删除本回合及其之后的记录）"
+                disabled={Boolean(rewindDisabled)}
+                title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'}
                 onClick={() => onRewind(roundIdx)}
               >
                 <Undo2 size={11} aria-hidden="true" /> 回退
               </button>
             )}
           </div>
-          <ProcessRoundItems items={roundItems} parseProtocolTags={parseProtocolTags} />
+          <ProcessRoundItems items={roundItems} parseProtocolTags={parseProtocolTags} searchFocus={roundCurrent ? workFocus : undefined} />
         </div>
       )
     })
   ) : (
-    <ProcessRoundItems items={processItemsByRound[0] ?? []} parseProtocolTags={parseProtocolTags} />
+    <ProcessRoundItems items={processItemsByRound[0] ?? []} parseProtocolTags={parseProtocolTags} searchFocus={workFocus} />
   )
 
   return (
@@ -873,7 +922,8 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
           <button
             className="turn-rewind-inline"
             type="button"
-            title="回退到这里（删除本回合及其之后的记录）"
+            disabled={Boolean(rewindDisabled)}
+            title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'}
             onClick={() => onRewind(startIndex)}
           >
             <Undo2 size={12} aria-hidden="true" /> 回退
@@ -947,7 +997,9 @@ const TurnRow = memo(function TurnRow({
   parseProtocolTags,
   isSearchHit,
   isSearchCurrent,
+  searchFocus,
   onRewind,
+  rewindDisabled,
   dispatchFactSummary,
   onOpenDispatchChild,
   canOpenDispatchChild
@@ -964,12 +1016,16 @@ const TurnRow = memo(function TurnRow({
   parseProtocolTags: boolean
   isSearchHit: boolean
   isSearchCurrent: boolean
+  searchFocus?: SearchFocus
   onRewind: (index: number) => void
+  /** 非空 = 当前任务状态不允许回退（运行中/排队中），按钮禁用并说明原因 */
+  rewindDisabled?: string
   dispatchFactSummary?: DispatchSpanSummary
   onOpenDispatchChild?: (childTaskId: string) => void
   canOpenDispatchChild?: (childTaskId: string) => boolean
 }) {
   const items = useMemo(() => resolveTurnRenderItems(turn), [turn])
+  const workFocus = searchFocus && matchesOnlyInWork(turn, searchFocus.query) ? searchFocus : undefined
   const lastItem = items[items.length - 1]
   const endsWithOpenText = lastItem?.type === 'text' && !lastItem.closed
   const finalIndex = items.findIndex((item) => item.type === 'final')
@@ -989,7 +1045,7 @@ const TurnRow = memo(function TurnRow({
           {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
         </span>
         <span className="turn-rule" aria-hidden="true" />
-        {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
+        {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" disabled={Boolean(rewindDisabled)} title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'} onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
       </div>
       {turn.userText != null && <div className="bubble user"><pre><ChatText text={turn.userText} /></pre><BubbleTools text={turn.userText} label="提问" /></div>}
       {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
@@ -998,7 +1054,7 @@ const TurnRow = memo(function TurnRow({
       )}
       {(items.length > 0 || streaming || pending) && <div className="chat-stream-identity"><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
       {items.map((item, itemIndex) => {
-        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} activeRetry={activeRetry} autoOpen={streaming && itemIndex === lastWorkIndex} />
+        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} activeRetry={activeRetry} autoOpen={streaming && itemIndex === lastWorkIndex} searchFocus={workFocus} />
         if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
         if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} parseProtocolTags={parseProtocolTags} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
         return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} parseProtocolTags={parseProtocolTags} /> : <pre className="streaming">{renderStreamingMarkers(item.text, parseProtocolTags)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
@@ -1031,8 +1087,7 @@ function turnSearchText(turn: Turn): string {
   const addMonitorText = (group: MonitorTimelineGroup) => {
     if (seenMonitors.has(group)) return
     seenMonitors.add(group)
-    parts.push(group.target.label ?? group.target.id)
-    for (const entry of group.entries) if (entry.text) parts.push(entry.text)
+    parts.push(monitorSearchText(group))
   }
   for (const item of turn.items) {
     if (item.type === 'final' || item.type === 'text') parts.push(item.text)
@@ -1056,12 +1111,7 @@ function turnSearchText(turn: Turn): string {
         parts.push(a.topic, ...a.members.flatMap((m) => [m.name, m.backend, m.rolePrompt]))
       }
     } else {
-      for (const event of item.work) {
-        if (event.text) parts.push(event.text)
-        const data = event.data as { args?: unknown; preview?: unknown } | undefined
-        if (typeof data?.args === 'string') parts.push(data.args)
-        if (typeof data?.preview === 'string') parts.push(data.preview)
-      }
+      for (const event of item.work) parts.push(eventSearchText(event))
       if (item.monitors?.length) {
         for (const group of item.monitors) addMonitorText(group)
       }
@@ -1071,6 +1121,26 @@ function turnSearchText(turn: Turn): string {
     for (const group of turn.monitors) addMonitorText(group)
   }
   return parts.join('\n')
+}
+
+/** 一处搜索命中：某个回合，或某条回合外监测记录 */
+type SearchMatch =
+  | { key: string; turn: number; afterTurn?: undefined; monitor?: undefined }
+  | { key: string; turn?: undefined; afterTurn: number; monitor: string }
+
+const includesQuery = (element: Element, query: string) => `${element.textContent ?? ''}\n${element.getAttribute('title') ?? ''}`.toLowerCase().includes(query)
+
+function findSearchTarget(host: HTMLElement, match: SearchMatch, query: string): Element | undefined {
+  if (match.monitor !== undefined) return [...host.querySelectorAll<HTMLElement>('.monitor-group')].find((node) => node.dataset.monitorKey === match.monitor)
+  const turn = host.querySelector(`#turn-${match.turn}`)
+  return [...turn?.querySelectorAll('.bubble, .sys-note, .turn-process-round-note, .turn-action, .log-line, .monitor-group, .dispatch-fact') ?? []].find((node) => includesQuery(node, query))
+}
+
+/** 展开命中所在的原生折叠块；工作过程与执行过程由 React 状态控制，不在这里动 */
+function revealDetails(target: Element, host: Element, query: string) {
+  const open = (node: Element) => { if (node.matches('details:not(.worklog, .turn-process-fold)')) node.setAttribute('open', '') }
+  for (let node: Element | null = target; node && node !== host; node = node.parentElement) open(node)
+  target.querySelectorAll('details').forEach((node) => { if (includesQuery(node, query)) open(node) })
 }
 
 interface ResponseGroupBounds {
@@ -1112,6 +1182,13 @@ function buildResponseGroups(
  */
 export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, snapshotStatus, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; snapshotStatus?: Task['status']; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
+  // 回退会把会话截断到指定回合之前：运行中点了没反应（宿主拦截）、排队中会被主进程拒绝——
+  // 这两种状态直接禁用并说明原因，而不是让用户点一个无效按钮。
+  const rewindDisabled = !snapshotOnly && task.status === 'running'
+    ? '任务运行中，停止后再回退'
+    : !snapshotOnly && task.status === 'queued'
+      ? '任务排队中，暂不能回退'
+      : undefined
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   const { preTurnDetached, postTurnDetached, trailingDetached } = useMemo(() => {
     const pre: MonitorTimelineGroup[] = []
@@ -1208,7 +1285,11 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     restoreFocus: false
   })
   const [searchQuery, setSearchQuery] = useState('')
-  const [searchPos, setSearchPos] = useState(-1)
+  // 记住命中项本身而不是序号：历史增删后仍指向同一处，消失了就回到未定位
+  const [searchKey, setSearchKey] = useState<string | null>(null)
+  const [searchNonce, setSearchNonce] = useState(0)
+  const pendingRevealRef = useRef(false)
+  const revealedRef = useRef<Element | null>(null)
   useLayoutEffect(() => {
     navigationTaskRef.current = task.id
     pendingNavRef.current = null
@@ -1219,7 +1300,8 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     setExpandSignals(new Map())
     setSearchOpen(false)
     setSearchQuery('')
-    setSearchPos(-1)
+    setSearchKey(null)
+    pendingRevealRef.current = false
   }, [task.id])
   const factStripHidden = isDispatchFactStripHidden()
   const childTaskById = useMemo(() => {
@@ -1264,15 +1346,30 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
 
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    if (!q) return [] as number[]
-    return turns.reduce<number[]>((acc, turn, index) => {
+    const matches: SearchMatch[] = []
+    if (!q) return matches
+    // 回合外的监测记录也显示在时间线里，按显示顺序一起参与搜索
+    const addMonitors = (groups: readonly MonitorTimelineGroup[] | undefined, afterTurn: number) => {
+      for (const group of groups ?? []) if (monitorSearchText(group).toLowerCase().includes(q)) matches.push({ key: `m:${monitorKey(group)}`, afterTurn, monitor: monitorKey(group) })
+    }
+    addMonitors(preTurnDetached, -1)
+    turns.forEach((turn, index) => {
       const summary = spanSummaryByTurnIndex.get(index)
       const haystack = summary ? `${turnSearchText(turn)}\n${dispatchSummarySearchText(summary)}` : turnSearchText(turn)
-      if (haystack.toLowerCase().includes(q)) acc.push(index)
-      return acc
-    }, [])
-  }, [turns, searchQuery, spanSummaryByTurnIndex])
-  const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches])
+      if (haystack.toLowerCase().includes(q)) matches.push({ key: `t:${turn.firstSeq}`, turn: index })
+      addMonitors(postTurnDetached.get(index), index)
+    })
+    addMonitors(trailingDetached, turns.length - 1)
+    return matches
+  }, [turns, searchQuery, spanSummaryByTurnIndex, preTurnDetached, postTurnDetached, trailingDetached])
+  const searchMatchSet = useMemo(() => new Set(searchMatches.flatMap((match) => match.turn === undefined ? [] : [match.turn])), [searchMatches])
+  const searchPos = searchKey === null ? -1 : searchMatches.findIndex((match) => match.key === searchKey)
+  const currentMatch = searchPos >= 0 ? searchMatches[searchPos] : undefined
+  const currentSearchMatch = currentMatch?.turn
+  const searchFocus = useMemo<SearchFocus | undefined>(() => {
+    const query = searchQuery.trim().toLowerCase()
+    return searchOpen && query && searchKey !== null ? { query, nonce: searchNonce } : undefined
+  }, [searchOpen, searchQuery, searchKey, searchNonce])
   const hasStructuredActions = useMemo(
     () => turns.some((turn) => turn.items.some((item) => item.type === 'action')),
     [turns]
@@ -1372,14 +1469,35 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
 
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return
-    const next = searchPos < 0 || searchPos >= searchMatches.length ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
-    setSearchPos(next)
-    navigateTo(searchMatches[next])
+    const next = searchPos < 0 ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
+    const match = searchMatches[next]
+    setSearchKey(match.key)
+    setSearchNonce((value) => value + 1)
+    pendingRevealRef.current = true
+    // 监测条没有回合锚点：先把它所在的那一组带进窗口，再由下面的 effect 对准
+    let index = match.turn ?? Math.max(0, match.afterTurn)
+    if (match.turn === undefined) while (index > 0 && !startsResponse(turns, index, postTurnDetached)) index--
+    navigateTo(index)
   }
-  const currentSearchMatch = searchPos >= 0 ? searchMatches[searchPos] : undefined
+  // 回合进入视野后再对准具体那一行，并展开挡住它的折叠卡片
+  useLayoutEffect(() => {
+    const clear = () => { revealedRef.current?.removeAttribute('data-search-focus'); revealedRef.current = null }
+    if (!searchFocus || !currentMatch) { clear(); return }
+    if (!pendingRevealRef.current || pendingNavRef.current != null) return
+    const host = innerLogRef.current ?? logRef.current
+    if (!host) return
+    pendingRevealRef.current = false
+    clear()
+    const target = findSearchTarget(host, currentMatch, searchFocus.query)
+    if (!target) return
+    target.setAttribute('data-search-focus', '')
+    revealedRef.current = target
+    revealDetails(target, host, searchFocus.query)
+    scrollElementTo(host, Math.max(0, host.scrollTop + target.getBoundingClientRect().top - host.getBoundingClientRect().top - 80))
+  }, [searchFocus, currentMatch, visibleCount, expandSignals, renderedGroups, logRef])
 
   return (
-    <ChatResources taskId={task.id} dockRootId={dockRootId} workdir={snapshotOnly ? undefined : previewDirectory(task)}>
+    <ChatResources taskId={task.id} dockRootId={dockRootId} workdir={snapshotOnly ? undefined : previewDirectory(task)} revision={`${task.status}:${turns.length}`} reclaimedDir={worktreeReclaimed(task) ? task.worktree?.path : undefined}>
     <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap chat-stream${following ? ' is-following' : ' is-reading'}`}>
       <TurnMinimap key={task.id} turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
@@ -1402,7 +1520,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
               value={searchQuery}
               placeholder="在执行记录中查找…"
               aria-label="在执行记录中查找"
-              onChange={(event) => { setSearchQuery(event.target.value); setSearchPos(-1) }}
+              onChange={(event) => { setSearchQuery(event.target.value); setSearchKey(null) }}
               onKeyDown={(event) => {
                 if (isComposingKey(event.nativeEvent)) return
                 if (event.key === 'Enter') { event.preventDefault(); gotoMatch(event.shiftKey ? -1 : 1) }
@@ -1443,8 +1561,10 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                   isSearchCurrent={groupSearchCurrent}
                   searchMatchSet={searchMatchSet}
                   currentSearchMatch={currentSearchMatch}
+                  searchFocus={groupSearchCurrent ? searchFocus : undefined}
                   expandSignal={expandSignals.get(group.startIndex) ?? 0}
                   onRewind={onRewind}
+                  rewindDisabled={rewindDisabled}
                   dispatchFactSummary={spanSummaryByTurnIndex.get(group.endIndex)}
                   onOpenDispatchChild={onOpenDispatchChild}
                   canOpenDispatchChild={canOpenDispatchChild}
@@ -1476,7 +1596,9 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
                     parseProtocolTags={parseProtocolTags}
                     isSearchHit={isSearchHit}
                     isSearchCurrent={isSearchCurrent}
+                    searchFocus={isSearchCurrent ? searchFocus : undefined}
                     onRewind={onRewind}
+                    rewindDisabled={rewindDisabled}
                     dispatchFactSummary={spanSummaryByTurnIndex.get(index)}
                     onOpenDispatchChild={onOpenDispatchChild}
                     canOpenDispatchChild={canOpenDispatchChild}

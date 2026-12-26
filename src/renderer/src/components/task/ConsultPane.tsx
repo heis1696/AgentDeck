@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, FileText, MessageSquare, PanelRight, Square, Terminal } from 'lucide-react'
 import type { ConsultRecord, ConsultStatus } from '../../../../shared/consult'
 import type { Task } from '../../../../shared/types'
@@ -71,6 +71,9 @@ export function ConsultPane({
   const [userPickedView, setUserPickedView] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [copied, setCopied] = useState(false)
+  // userPickedView 只经 ref 读取：作为依赖会把「切视图」变成重新拉取，整块闪回加载态
+  const userPickedViewRef = useRef(userPickedView)
+  userPickedViewRef.current = userPickedView
 
   useEffect(() => {
     setActiveConsultId(consultId)
@@ -93,7 +96,7 @@ export function ConsultPane({
       const resolved = current ?? list.find((c) => c.id === activeConsultId) ?? null
       setConsult(resolved)
       setSiblings(list)
-      if (resolved && !userPickedView) {
+      if (resolved && !userPickedViewRef.current) {
         setView(resolved.status === 'running' && resolved.childTaskId ? 'live' : 'qa')
       }
       setLoading(false)
@@ -121,7 +124,7 @@ export function ConsultPane({
       offUpdate()
       offDelete()
     }
-  }, [activeConsultId, taskId, userPickedView])
+  }, [activeConsultId, taskId])
 
   const selectView = (nextView: 'live' | 'qa') => {
     setUserPickedView(true)

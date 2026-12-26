@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Check, Clock, Pencil, X, Zap } from 'lucide-react'
 import type { PendingFollowUp, Task } from '../../../../shared/types'
-import { isComposingKey } from '../../ui/interaction-center'
-import { useTaskScopedState } from '../../hooks/taskDrafts'
+import { isComposingKey, ui } from '../../ui/interaction-center'
+import { patchTaskDraft, taskDraftSlot, useTaskScopedState } from '../../hooks/taskDrafts'
 
 export interface PendingFollowUpTrayProps {
   taskId: string
@@ -18,6 +18,8 @@ export interface PendingFollowUpTrayProps {
   onUpdate: (itemId: string, content: string) => Promise<boolean> | boolean
   onRemove: (itemId: string) => Promise<void> | void
   onClearAll: () => Promise<void> | void
+  /** 编辑态开/关上报：宿主据此在队列瞬时清空时保持托盘挂载，恢复逻辑才来得及跑 */
+  onEditingActive?: (editing: boolean) => void
 }
 
 export const PendingFollowUpTray = memo(function PendingFollowUpTray({
@@ -31,7 +33,8 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
   onSendNow,
   onUpdate,
   onRemove,
-  onClearAll
+  onClearAll,
+  onEditingActive
 }: PendingFollowUpTrayProps) {
   // 内联编辑态是瞬态会话：切任务 A→B 立刻作废，不跟到别的任务上（也不自行恢复）
   const [editingId, setEditingId] = useTaskScopedState<string | null>(taskId, null)
@@ -53,6 +56,31 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
   useEffect(() => {
     if (editingId) editBoxRef.current?.focus()
   }, [editingId])
+
+  useEffect(() => {
+    onEditingActive?.(editingId !== null)
+  }, [editingId, onEditingActive])
+
+  /** 编辑内容放回输入框：已有草稿则追加不覆盖，并说明原因（该条已被自动发出） */
+  const restoreEditToPrompt = useCallback((content: string) => {
+    const text = content.trim()
+    if (!text) return
+    const existing = taskDraftSlot(taskId).prompt
+    const base = existing.trim() ? existing.replace(/\s+$/, '') : ''
+    patchTaskDraft(taskId, { prompt: base ? `${base}\n${text}` : text, historyIndex: -1, browseDraft: '' })
+    ui.toast.info('该消息已自动发出，编辑内容已放回输入框')
+  }, [taskId])
+
+  // 正在编辑的条目因自动发出从队列消失（保存失败或没来得及保存都一样）：编辑内容放回输入框，绝不丢字。
+  // 用户主动移除/清空的路径会先关掉编辑态，不会走到这里。
+  useEffect(() => {
+    if (!editingId) return
+    if (items.some((item) => item.id === editingId)) return
+    const draft = editDraft
+    setEditingId(null)
+    setEditDraft('')
+    restoreEditToPrompt(draft)
+  }, [editingId, items, editDraft, restoreEditToPrompt, setEditDraft, setEditingId])
 
   const runAction = useCallback((pending: { current: boolean }, job: () => Promise<unknown> | void) => {
     if (pending.current) return
@@ -97,6 +125,8 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
     runAction(actionBusyRef, () => onRemove(itemId))
   }
   const handleClearAll = () => {
+    // 用户主动清空：先关掉编辑态，被清掉的条目不回填输入框
+    cancelEdit()
     runAction(clearingRef, () => onClearAll())
   }
 

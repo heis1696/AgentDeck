@@ -12,6 +12,7 @@ import {
   resolveSafeWorkspaceFile,
   statWorkspaceFile
 } from '../workspace-listing'
+import { resolveWorkspaceLinks, WORKSPACE_LINK_BATCH } from '../workspace-links'
 import {
   deleteWorkspaceMemory,
   ensureWorkspaceMemoryDir,
@@ -35,6 +36,7 @@ import type {
   SandboxRegisterInput,
   SandboxRegisterResult,
   WorkspaceEntriesResult,
+  WorkspaceFileLink,
   WorkspaceFileRead,
   WorkspaceGitSummary,
   WorkspaceMemoryListResult,
@@ -96,6 +98,15 @@ export function registerWorkspaceIpc(
     if (!base.ok) return { ok: false, code: 'bad-dir', error: `工作目录不可用：${base.reason}`, path: String(file ?? '') }
     if (typeof file !== 'string') return { ok: false, code: 'bad-path', error: '文件路径必须是字符串', path: '' }
     return readWorkspaceFile(base.value, file)
+  })
+
+  // 渲染契约：workspace:resolveLinks(dir, paths) —— 聊天文件引用先核实再显示成链接。
+  //   dir 可以是已删除的托管工作树（退回主仓库）；结果与入参等长，非法项与未命中一律 null，不 reject。
+  ipcMain.handle('workspace:resolveLinks', async (_e, dir: unknown, files: unknown, fresh: unknown): Promise<Array<WorkspaceFileLink | null>> => {
+    if (!Array.isArray(files)) return []
+    const list = files.slice(0, WORKSPACE_LINK_BATCH).map((file) => typeof file === 'string' && file.length <= 1000 ? file : '')
+    if (typeof dir !== 'string' || !dir.trim() || dir.includes('\0') || dir.length > 400) return list.map(() => null)
+    return resolveWorkspaceLinks(dir.trim(), list, fresh === true)
   })
 
   ipcMain.handle('workspace:memoryList', (_e, dir: unknown): Promise<WorkspaceMemoryListResult> => {
@@ -305,15 +316,55 @@ export function registerWorkspaceIpc(
     const targetBase = path.basename(resolved.real)
     const sender = event.sender
     let timer: NodeJS.Timeout | undefined
+    let missTimer: NodeJS.Timeout | undefined
     let lastMtime = resolved.stat.mtimeMs
     let closed = false
+    /** stat 连续失败（原子替换的瞬间文件会短暂消失）：复查后仍不在才判删除，避免误报 */
+    let missing = false
+    let deletedNotified = false
     let watcher: fs.FSWatcher
     const cleanup = () => {
       if (closed) return
       closed = true
       if (timer) { clearTimeout(timer); timer = undefined }
+      if (missTimer) { clearTimeout(missTimer); missTimer = undefined }
       try { watcher?.close() } catch { /* ignore */ }
+      // 取消监听时移除 destroyed 钩子，反复打开预览不再累积监听器
+      sender.removeListener('destroyed', cleanup)
       watchers.delete(watchId)
+    }
+    const notifyChange = (mtime: number) => {
+      sender.send('workspace:file-changed', {
+        watchId,
+        workdir: base.value,
+        path: resolved.rel,
+        mtimeMs: mtime
+      })
+    }
+    /** stat 一次：存在则照常比对 mtime；暂时消失先延迟复查（原子替换瞬间不误报），确认没了才通知 */
+    const probe = () => {
+      if (closed) return
+      try {
+        const st = fs.statSync(resolved.real)
+        missing = false
+        if (deletedNotified || st.mtimeMs !== lastMtime) {
+          lastMtime = st.mtimeMs
+          deletedNotified = false
+          notifyChange(st.mtimeMs)
+        }
+      } catch {
+        if (!missing) {
+          missing = true
+          missTimer = setTimeout(probe, 500)
+          return
+        }
+        missing = false
+        if (!deletedNotified) {
+          deletedNotified = true
+          // mtime 0 表示文件已被删除；界面照常提示「已变更」，刷新时自然看到不存在
+          notifyChange(0)
+        }
+      }
     }
     try {
       watcher = fs.watch(targetDir, { persistent: false }, (_ev, changedName) => {
@@ -327,18 +378,7 @@ export function registerWorkspaceIpc(
         timer = setTimeout(() => {
           timer = undefined
           if (closed || sender.isDestroyed()) { cleanup(); return }
-          try {
-            const st = fs.statSync(resolved.real)
-            if (st.mtimeMs !== lastMtime) {
-              lastMtime = st.mtimeMs
-              sender.send('workspace:file-changed', {
-                watchId,
-                workdir: base.value,
-                path: resolved.rel,
-                mtimeMs: st.mtimeMs
-              })
-            }
-          } catch { /* 文件可能正在原子替换或已删除 */ }
+          probe()
         }, 250)
       })
       watcher.on('error', cleanup)

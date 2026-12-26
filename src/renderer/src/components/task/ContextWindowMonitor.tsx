@@ -144,6 +144,8 @@ export function ContextWindowTrigger({
   const [compactPending, setCompactPending] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
+  // 接力在途锁（同步 ref）：状态更新前的连点不会再发起第二条接力
+  const relayBusyRef = useRef(false)
 
   useInteractionLayer<HTMLSpanElement>({
     open,
@@ -212,11 +214,14 @@ export function ContextWindowTrigger({
   }
 
   const runRelay = async () => {
-    if (!onRelay || relayDisabled) return
+    if (!onRelay || relayDisabled || relayBusyRef.current) return
+    relayBusyRef.current = true
     try {
       await onRelay()
     } catch {
       // 同上：错误提示归宿主
+    } finally {
+      relayBusyRef.current = false
     }
   }
 

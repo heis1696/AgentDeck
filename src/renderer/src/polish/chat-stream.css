@@ -129,3 +129,10 @@
   .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold, .turn-process-round) { width: 100%; max-width: 100%; margin-left: 0; }
   .chat-stream .chat-search-bar input { width: 110px; }
 }
+
+/* 页内搜索对准的那一行 */
+.chat-stream [data-search-focus] {
+  outline: 1.5px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}

@@ -41,8 +41,10 @@ const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
 const update = (sid, text) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
 const finishPrompt = (msg, text) => {
   turnCount++
-  update(msg.params.sessionId, '第一段')
-  update(msg.params.sessionId, 'chunk2-' + turnCount + (text.includes('HANG') ? '' : ''))
+  // 一条回复分多个 agent_message_chunk：夹带片间空白（前片尾/后片头空格），钉住 join 保留空白 + trim 只修两端
+  update(msg.params.sessionId, '第一段 ')
+  update(msg.params.sessionId, ' chunk2-' + turnCount + (text.includes('HANG') ? '' : ''))
+  update(msg.params.sessionId, ' tail')
   send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
   pendingPrompt = null
 }
@@ -124,16 +126,16 @@ const session = await startDshAcpSession({
 assert(session.sessionId === 'fake-sess-1', 'session/new 返回 sessionId（fake-sess-1）')
 assert(launchHandle && typeof launchHandle.stop === 'function', '启动即注册停止句柄（启动窗口期可取消）')
 const texts1 = events.filter((e) => e.kind === 'text').map((e) => e.text)
-assert(JSON.stringify(texts1) === JSON.stringify(['第一段', 'chunk2-1']), `agent_message_chunk 逐条转 text 事件 (${texts1.join('|')})`)
-assert(events.some((e) => e.kind === 'final' && e.text === 'chunk2-1'), 'final 事件 = 最后一条 committed 消息')
-assert(turnEnds.at(-1)?.ok && turnEnds.at(-1)?.response === 'chunk2-1', '首回合 onTurnEnd ok')
+assert(JSON.stringify(texts1) === JSON.stringify(['第一段 ', ' chunk2-1', ' tail']), `agent_message_chunk 逐条转 text 事件 (${texts1.join('|')})`)
+assert(events.some((e) => e.kind === 'final' && e.text === '第一段  chunk2-1 tail'), 'final 事件 = 全部分片按原顺序 join 后 trim（片间空白保留）')
+assert(turnEnds.at(-1)?.ok && turnEnds.at(-1)?.response === '第一段  chunk2-1 tail', '首回合 onTurnEnd response 携带完整拼接正文')
 assert(heartbeats.n >= 2, '每条协议通知都触发心跳（看门狗续命）')
 
 // ---- 2) 续聊：同 session 第二回合 ----
 events.length = 0
 await session.send('再次提问')
 const texts2 = events.filter((e) => e.kind === 'text').map((e) => e.text)
-assert(texts2.length === 2 && texts2[1] === 'chunk2-2', `send() 同会话续聊生效 (${texts2.join('|')})`)
+assert(texts2.length === 3 && texts2[1] === ' chunk2-2', `send() 同会话续聊生效 (${texts2.join('|')})`)
 
 // ---- 3) 权限桥接：request_permission → onPermission → 选择回传 ----
 events.length = 0

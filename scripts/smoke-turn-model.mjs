@@ -415,6 +415,46 @@ const promptCodeTurns = buildTurns([
 const promptCodeCount = promptCodeTurns.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
 ok(promptCodeCount === 2, 'Prompt mode dedupe skips <delegate> inside inline code and fenced code blocks')
 
+// ==================== collectCodeRanges：CommonMark 块边界（引用/列表/缩进代码块） ====================
+const codeRangesOutfile = path.join(root, 'out', 'smoke-code-ranges.cjs')
+await build({
+  entryPoints: [path.join(root, 'src/renderer/src/utils/markdownCodeRanges.ts')],
+  outfile: codeRangesOutfile,
+  bundle: true, platform: 'node', format: 'cjs', target: 'node18'
+})
+const { collectCodeRanges, codeRangeAt } = await import(pathToFileURL(codeRangesOutfile).href)
+const covered = (text) => codeRangeAt(text.indexOf('<delegate'), collectCodeRanges(text)) !== undefined
+ok(covered('> ```xml\n> <delegate to="x">示例</delegate>\n> ```\n'), 'collectCodeRanges: fence inside blockquote is code')
+ok(covered('> ~~~xml\n> <delegate to="x">示例</delegate>\n> ~~~\n'), 'collectCodeRanges: tilde fence inside blockquote is code')
+ok(covered('> > ~~~js\n> > <delegate to="x">示例</delegate>\n> > ~~~\n'), 'collectCodeRanges: fence inside nested blockquote is code')
+ok(covered('- 说明\n  ```xml\n  <delegate to="x">示例</delegate>\n  ```\n'), 'collectCodeRanges: indented fence inside bullet list is code')
+ok(covered('1. 说明\n    ```xml\n    <delegate to="x">示例</delegate>\n    ```\n'), 'collectCodeRanges: indented fence inside ordered list is code')
+ok(covered('上文\n\n    <delegate to="x">示例</delegate>\n'), 'collectCodeRanges: 4-space indented code block is code')
+ok(covered('上文\n\n\t<delegate to="x">示例</delegate>\n'), 'collectCodeRanges: tab-indented code block is code')
+ok(covered('- 说明\n\n      <delegate to="x">示例</delegate>\n'), 'collectCodeRanges: blank line + 4-relative indent inside list item is code')
+ok(covered('> ```xml\n> <delegate to="x">示例</delegate>\n'), 'collectCodeRanges: unclosed fence inside blockquote runs to quote end')
+const unclosedQuoteText = '> ```xml\n> <delegate to="x">示例</delegate>\n\n<delegate to="y">真实</delegate>\n'
+const unclosedQuoteRanges = collectCodeRanges(unclosedQuoteText)
+ok(
+  codeRangeAt(unclosedQuoteText.indexOf('<delegate to="x"'), unclosedQuoteRanges) !== undefined
+  && codeRangeAt(unclosedQuoteText.indexOf('<delegate to="y"'), unclosedQuoteRanges) === undefined,
+  'collectCodeRanges: unclosed quote fence ends at quote end; following real delegate stays outside code'
+)
+ok(!covered('- 说明\n  <delegate to="x">真实派单</delegate>\n'), 'collectCodeRanges: list continuation line is not code (negative)')
+ok(!covered('段落文字\n    <delegate to="x">真实派单</delegate>\n'), 'collectCodeRanges: indented paragraph continuation is not code (negative)')
+ok(covered('上文\r\n\r\n    <delegate to="x">示例</delegate>\r\n'), 'collectCodeRanges: CRLF blank line + 4-space indent is code')
+ok(covered('> 上文\r\n>\r\n>     <delegate to="x">示例</delegate>\r\n'), 'collectCodeRanges: CRLF quote blank line + indent is code')
+
+// 列表续行里的真实派单穿过 collectCodeRanges 仍被跨回合去重（不是代码，不被跳过）
+const listContDedupe = buildTurns([
+  event(1, 'user', '派单'),
+  event(2, 'final', '- 说明\n  <delegate to="zcode" reason="r">实现 A</delegate>'),
+  event(3, 'user', '复述'),
+  event(4, 'final', '复述 - 说明\n  <delegate to="zcode" reason="r">实现 A</delegate>')
+], 'x')
+const listContCount = listContDedupe.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
+ok(listContCount === 1, 'list continuation delegate is still deduped (not mistaken for code)')
+
 // ==================== M3 结构化 monitor 事件回归断言（§10 全部 7 条规则） ====================
 const monitorData = (over = {}) => ({
   schema: 1,
@@ -742,6 +782,9 @@ ok(
   && mergeTurnUsage(null, { inputTokens: 3 }).inputTokens === 3,
   'mergeTurnUsage is exported and keeps additive token accounting'
 )
+const codexUsage = mergeTurnUsage({ input_tokens: 100, cached_input_tokens: 5, usageScope: 'session', usageSessionId: 's1', durationMs: 10 }, { input_tokens: 160, cached_input_tokens: 9, usageScope: 'session', usageSessionId: 's1', durationMs: 20 })
+ok(codexUsage.input_tokens === 160 && codexUsage.durationMs === 30, '同一会话的累计用量取最新快照，耗时照常相加')
+ok(mergeTurnUsage({ input_tokens: 100, usageScope: 'session', usageSessionId: 's1' }, { input_tokens: 40, usageScope: 'session', usageSessionId: 's2' }).input_tokens === 140, '不同会话的累计用量仍相加')
 
 // 4.8) findLastReportItemIndex：final / 非空 text / 忽略尾部空白 text / 纯工具动作返回 -1
 const reportItems = (items) => findLastReportItemIndex(items)

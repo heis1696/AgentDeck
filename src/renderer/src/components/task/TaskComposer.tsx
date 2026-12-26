@@ -186,7 +186,12 @@ function TaskComposerInput({
   }
 
   async function sendFollowUp(relay = false) {
-    if (rootStatus === 'running' || rootStatus === 'queued') return
+    if (rootStatus === 'running' || rootStatus === 'queued') {
+      // 点击瞬间状态已切运行/排队（按钮闭包还是旧态）：不再静默丢弃，转入待发送队列
+      ui.toast.info('任务已在执行，该追问已加入待发送队列')
+      void enqueuePending(relay)
+      return
+    }
     const submission = beginSubmission()
     if (!submission) return
     const { raw, revision, content } = submission
@@ -222,6 +227,19 @@ function TaskComposerInput({
         if (res.warning) ui.toast.info(res.warning)
         else if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
         void onRefreshEvents()
+      } else if (res.code === 'task_busy') {
+        // 点击瞬间任务恰好已被拉起为运行/排队（主进程权威判定）：顺势入队，内容不丢也不重复发送
+        ui.toast.info('任务已在执行，该追问已加入待发送队列')
+        const enq = await taskService.enqueueFollowUp(rootId, { content, ...(relay ? { relay: true } : {}) })
+        if (enq.ok) {
+          acceptSubmission(raw, revision)
+          if (enq.dispatched) {
+            onSentFollowUp()
+            void onRefreshEvents()
+          }
+        } else {
+          ui.toast.error(`加入待发送失败：${enq.error ?? '未知错误'}`)
+        }
       } else {
         ui.toast.error(`发送失败：${res.error ?? '未知错误'}`)
       }
@@ -253,12 +271,12 @@ function TaskComposerInput({
   }, [rootHasHandoff, rootHasPendingQuestion, rootStatus])
 
   /** 运行/排队中：完成后发送（加入待发送队列，完成后由主进程按 FIFO 自动发出） */
-  async function enqueuePending() {
+  async function enqueuePending(relay = false) {
     const submission = beginSubmission()
     if (!submission) return
     const { raw, revision, content } = submission
     try {
-      const res = await taskService.enqueueFollowUp(rootId, { content })
+      const res = await taskService.enqueueFollowUp(rootId, { content, ...(relay ? { relay: true } : {}) })
       if (res.ok) {
         acceptSubmission(raw, revision)
         // 提交瞬间任务恰好已可续聊：主进程直接发起追问而非排队
@@ -349,9 +367,19 @@ function TaskComposerInput({
     return res.ok
   }, [rootId])
 
+  // 托盘内联编辑进行中时即使队列瞬时清空（该条被自动发出）也要保持挂载：
+  // 否则「编辑内容放回输入框」的恢复逻辑会随组件一起卸载，编辑内容就此丢失
+  const [trayEditing, setTrayEditing] = useState(false)
+  const onTrayEditingActive = useCallback((editing: boolean) => setTrayEditing(editing), [])
+
   const removeTrayItem = useCallback(async (itemId: string) => {
     const res = await taskService.removePendingFollowUp(rootId, itemId)
-    if (!res.ok) ui.toast.error(`移除失败：${res.error ?? '未知错误'}`)
+    if (!res.ok) {
+      // 主进程错误码区分「已自动发出」与「不存在」：前者不是失败，别让用户以为丢了消息
+      ui.toast.error(res.code === 'pending_followup_already_sent'
+        ? '该消息已自动发出，无法移除'
+        : `移除失败：${res.error ?? '未知错误'}`)
+    }
   }, [rootId])
 
   const clearTray = useCallback(async () => {
@@ -504,7 +532,7 @@ function TaskComposerInput({
             <div className="skill-menu-head" role="status">{fileMenu.status}</div>
           </div>
         ))}
-        {rootPendingFollowUps.length > 0 && (
+        {(rootPendingFollowUps.length > 0 || trayEditing) && (
           <PendingFollowUpTray
             taskId={rootId}
             items={rootPendingFollowUps}
@@ -517,6 +545,7 @@ function TaskComposerInput({
             onUpdate={updateTrayItem}
             onRemove={removeTrayItem}
             onClearAll={clearTray}
+            onEditingActive={onTrayEditingActive}
           />
         )}
         <div className="followup-row">

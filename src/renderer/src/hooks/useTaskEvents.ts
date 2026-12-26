@@ -7,7 +7,7 @@ import { usePermissions } from './usePermissions'
 export { mergeTaskEvents } from './eventMerge'
 
 const taskEventsSource: TaskEventsSource = {
-  readSnapshot: (taskId) => bridge.tasks.events(taskId, 0),
+  readSnapshot: (taskId, afterSeq) => bridge.tasks.events(taskId, afterSeq ?? 0),
   onEvent: (callback) => bridge.tasks.onEvent(callback),
   onEventsInvalidated: (callback) => bridge.tasks.onEventsInvalidated(callback),
   onSidecarStatus: (callback) => bridge.sidecar.onStatus((snapshot) => callback(snapshot.status))

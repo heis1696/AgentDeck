@@ -759,6 +759,42 @@ section('审查项 4 / 6：CodeViewer 在 diff 中按新旧文件绝对行号跳
   await unmount()
 }
 
+/* -------------------- 12b. diff 正文含 --- / +++ 与末尾换行、省略/截断行数 -------------------- */
+
+section('diff 行模型：hunk 正文的 --- / +++ 不吞、末尾换行无虚假空行、省略行数按 1、截断不报错')
+{
+  const tricky = [
+    'diff --git a/a.md b/a.md',
+    'index 0000001..0000002 100644',
+    '--- a/a.md',
+    '+++ b/a.md',
+    '@@ -1,3 +1,3 @@',
+    ' ctx1',
+    '--- old body line',
+    '+++ new body line',
+    ' ctx3',
+    '@@ -5 +5 @@',
+    '-old5',
+    '+new5'
+  ].join('\n') + '\n'
+  const rows = parseUnifiedDiff(tricky)
+  ok(rows.length === 8 && rows[rows.length - 1].text === 'new5', `正文 --- / +++ 按内容计、末尾换行无虚假空行（实测 ${rows.length} 行）`)
+  ok(findDiffRowIndex(rows, 2, 'old') === 2 && rows[2].kind === 'deleted' && rows[2].text === '-- old body line', 'hunk 里的 --- old 是删除行且行号连续（修复前被当文件头吞掉、行号全部错位）')
+  ok(findDiffRowIndex(rows, 2, 'new') === 3 && rows[3].kind === 'added' && rows[3].text === '++ new body line', 'hunk 里的 +++ new 是新增行（修复前整行丢失）')
+  ok(findDiffRowIndex(rows, 3, 'new') === 4 && rows[4].text === 'ctx3', '后续上下文行号不被前面的吞行带偏')
+  ok(findDiffRowIndex(rows, 5, 'new') === 7, '省略行数（@@ -5 +5 @@）按 1 处理')
+  const truncated = ['diff --git a/x b/x', '@@ -1,5 +1,5 @@', ' ctx', '+added'].join('\n')
+  const truncatedRows = parseUnifiedDiff(truncated)
+  ok(truncatedRows.length === 3 && truncatedRows[2].text === 'added', '被截断的 diff 按已有行结束，不报错（修复前会错位到文件头分支）')
+  ok(findDiffRowIndex(truncatedRows, 3, 'new') === -1, '截断 diff 里未出现的行号不误命中')
+  const phantom = ['@@ -1,2 +1,2 @@', ' a', ' b'].join('\n') + '\n'
+  ok(parseUnifiedDiff(phantom).length === 3, '末尾换行不产生可跳转的虚假空行（hunk + 2 内容行；修复前多 1 行）')
+  await render(createElement(CodeViewer, { file: 'a.md', diff: tricky }))
+  await settle()
+  ok(container.querySelectorAll('.code-line').length === 8, 'diff 视图行数与行模型一致（8 行）')
+  await unmount()
+}
+
 /* ------------------------------- 13. 审查项 5：textarea/listbox 的 aria 与 Tab 序列 */
 
 section('审查项 5：追问框（combobox）↔ 技能 listbox 的 aria 关系与选项 Tab 序列')

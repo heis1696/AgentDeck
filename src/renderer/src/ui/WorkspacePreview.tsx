@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AgentDeckApi } from '../../../shared/contracts'
 import {
   classifyPreviewFile,
@@ -50,6 +50,13 @@ function defaultViewMode(category: PreviewCategory): PreviewViewMode {
   return 'preview'
 }
 
+/** 默认先进预览模式的分类：带有效行号打开时改入源码视图，行号才能落到具体行 */
+const LINE_JUMP_CATEGORIES: readonly PreviewCategory[] = ['markdown', 'html', 'json', 'csv', 'svg']
+
+function normalizeLineNumber(line: number | undefined): number | undefined {
+  return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 ? line : undefined
+}
+
 function modeOptionsFor(category: PreviewCategory): PreviewModeOption[] | undefined {
   switch (category) {
     case 'html':
@@ -85,6 +92,8 @@ export function WorkspacePreview({
   workdir,
   path,
   line,
+  taskId,
+  dockRootId,
   reclaimed,
   fullscreen,
   onToggleFullscreen
@@ -92,6 +101,10 @@ export function WorkspacePreview({
   workdir: string
   path: string
   line?: number
+  /** 分页 payload 自带：Markdown 内本地链接核实与打开需要 */
+  taskId?: string
+  /** SideDock 传入根任务 id：预览内链接回到正确的分栏 */
+  dockRootId?: string
   reclaimed?: boolean
   fullscreen?: boolean
   onToggleFullscreen?: () => void
@@ -101,19 +114,30 @@ export function WorkspacePreview({
   const [changedNotice, setChangedNotice] = useState(false)
   const [devServerMode, setDevServerMode] = useState(false)
   const [devServerUrl, setDevServerUrl] = useState<string | undefined>(undefined)
+  // 本次打开请求带的定位行：仅打开时生效（看图器切到同目录其他图片后不再沿用旧行号）
+  const [openLine, setOpenLine] = useState<number | undefined>(() => normalizeLineNumber(line))
 
   useEffect(() => {
     setActivePath(path)
+    setOpenLine(normalizeLineNumber(line))
     setChangedNotice(false)
     setDevServerMode(false)
-  }, [workdir, path])
+  }, [workdir, path, line])
 
   const initialCategory = useMemo(() => classifyPreviewFile(activePath), [activePath])
-  const [viewMode, setViewMode] = useState<PreviewViewMode>(() => defaultViewMode(initialCategory))
+  const [viewMode, setViewMode] = useState<PreviewViewMode>(() => (
+    openLine && LINE_JUMP_CATEGORIES.includes(initialCategory) ? 'source' : defaultViewMode(initialCategory)
+  ))
   const [loaded, setLoaded] = useState<LoadedState>({ status: 'loading', category: initialCategory })
   const [sandboxState, setSandboxState] = useState<{ status: 'idle' | 'compiling' | 'ready' | 'error'; url?: string; error?: string; durationMs?: number }>({ status: 'idle' })
 
+  // 切换文件（含看图器同目录切换）才重置视图模式；刷新必须保留用户已选的「源码/预览」
+  const switchedPathRef = useRef(activePath)
+  const resolvedPathRef = useRef<string | null>(null)
   useEffect(() => {
+    if (switchedPathRef.current === activePath) return
+    switchedPathRef.current = activePath
+    setOpenLine(undefined)
     setViewMode(defaultViewMode(classifyPreviewFile(activePath)))
     setSandboxState({ status: 'idle' })
   }, [activePath])
@@ -172,18 +196,25 @@ export function WorkspacePreview({
           return
         }
         const category = meta.category ?? classifyPreviewFile(activePath, meta.mime, meta.isBinary)
-        setViewMode(defaultViewMode(category))
+        // 刷新要保留用户已选的「源码/预览」；只有首次读到真实类型、且与按扩展名猜的不同（如无扩展名的图片）才改用它的默认模式
+        let mode = viewMode
+        if (resolvedPathRef.current !== activePath) {
+          resolvedPathRef.current = activePath
+          if (category !== classifyPreviewFile(activePath)) { mode = defaultViewMode(category); setViewMode(mode) }
+        }
+        const bustUrl = (url: string | undefined) => url ? `${url}${url.includes('?') ? '&' : '?'}v=${version}` : url
         const baseLoaded: LoadedState = {
           status: 'ready',
           meta,
           category,
-          imageUrl: (category === 'image' || category === 'svg') ? meta.url : undefined,
+          // 资源地址随刷新次数变化：文件被改动后点刷新不再吃浏览器缓存的旧内容
+          imageUrl: (category === 'image' || category === 'svg') ? bustUrl(meta.url) : undefined,
           imageMime: meta.mime,
           imageSize: meta.size
         }
 
         // 若当前分类需要读取文本内容，或没有静态 URL 兜底
-        if (needsTextRead(category, defaultViewMode(category)) || (!meta.url && category !== 'binary')) {
+        if (needsTextRead(category, mode) || (!meta.url && category !== 'binary')) {
           const read = await workspaceReadFile(workdir, activePath)
           if (cancelled) return
           if (read.ok && read.image) {
@@ -380,7 +411,7 @@ export function WorkspacePreview({
         ) : loaded.textContent === undefined ? (
           <div className="workspace-preview-message" role="status">正在加载源码…</div>
         ) : (
-          <CodeViewer file={activePath} content={loaded.textContent} initialLine={line} />
+          <CodeViewer file={activePath} content={loaded.textContent} initialLine={openLine} />
         )
       ) : category === 'html' ? (
         loaded.meta?.url ? (
@@ -400,7 +431,7 @@ export function WorkspacePreview({
             statusRight={formatFileSize(loaded.textContent?.length)}
           />
         ) : (
-          <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={line} />
+          <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={openLine} />
         )
       ) : category === 'jsx' ? (
         sandboxState.status === 'compiling' || sandboxState.status === 'idle' ? (
@@ -441,14 +472,18 @@ export function WorkspacePreview({
             filePath={activePath}
             baseUrl={loaded.meta?.baseUrl}
             size={loaded.meta?.size ?? loaded.textContent?.length}
+            workdir={workdir}
+            taskId={taskId}
+            dockRootId={dockRootId}
+            refreshKey={version}
           />
         )
       ) : category === 'pdf' && loaded.meta?.url ? (
-        <PdfPreviewPane url={loaded.meta.url} title={activePath} size={loaded.meta.size} />
+        <PdfPreviewPane url={`${loaded.meta.url}?v=${version}`} title={activePath} size={loaded.meta.size} />
       ) : (category === 'video' || category === 'audio') && loaded.meta?.url ? (
         <MediaPreviewPane
           kind={category}
-          url={loaded.meta.url}
+          url={`${loaded.meta.url}?v=${version}`}
           name={loaded.meta.name}
           mime={loaded.meta.mime}
           size={loaded.meta.size}
@@ -478,7 +513,7 @@ export function WorkspacePreview({
       ) : category === 'xlsx' && loaded.meta?.url ? (
         <XlsxPreviewPane url={loaded.meta.url} size={loaded.meta.size} />
       ) : (
-        <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={line} />
+        <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={openLine} />
       )}
     </section>
   )

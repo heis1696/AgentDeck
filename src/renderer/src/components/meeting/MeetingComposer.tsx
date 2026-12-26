@@ -20,6 +20,8 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
   const room = meeting.room!
   const [text, setText] = useState(() => drafts.get(meeting.id) ?? '')
   const [laps, setLaps] = useState(1)
+  const advanceLockRef = useRef(false)
+  useEffect(() => { advanceLockRef.current = false }, [meeting.id])
   const textRef = useRef(text)
   textRef.current = text
   useEffect(() => {
@@ -48,8 +50,9 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
   if (stopBlocked(meeting)) return null
 
   if (isDone(meeting)) {
+    const hasDoc = room.counts.total > 0
     const reopen = (
-      <MrButton tone={room.kind === 'review' ? 'ghost' : undefined} icon={<MessagesSquare aria-hidden="true" />} disabled={busy.has('reopen') || meeting.status !== 'concluded'} data-compose="reopen" onClick={() => void act({ type: 'reopen' })}>回来继续聊</MrButton>
+      <MrButton tone={room.kind === 'review' ? 'ghost' : hasDoc ? undefined : 'primary'} icon={<MessagesSquare aria-hidden="true" />} disabled={busy.has('reopen') || meeting.status !== 'concluded'} data-compose="reopen" onClick={() => void act({ type: 'reopen' })}>回来继续聊</MrButton>
     )
     const save = hasWorkspace && (
       <MrButton tone={room.kind === 'review' ? undefined : 'ghost'} icon={<FolderInput aria-hidden="true" />} disabled={busy.has('export')} data-compose="project" onClick={() => onExport('project')}>存进项目</MrButton>
@@ -58,7 +61,7 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
       <footer className="mr-fin">
         {room.kind === 'idea' ? (
           <>
-            <MrButton tone="primary" icon={<ScanSearch aria-hidden="true" />} data-compose="review" onClick={onReview}>拿这份开评审会</MrButton>
+            {hasDoc && <MrButton tone="primary" icon={<ScanSearch aria-hidden="true" />} data-compose="review" onClick={onReview}>拿这份开评审会</MrButton>}
             {reopen}
             <MrButton tone="ghost" icon={<Download aria-hidden="true" />} disabled={busy.has('export')} data-compose="export" onClick={() => onExport('file')}>{exportLabel}</MrButton>
             {save}
@@ -99,6 +102,8 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
   if (waiting === 'answers' || waiting === 'scope') return null
 
   const mode = active ? 'running' : waiting === 'decide' ? 'decide' : waiting === 'paused' || waiting === 'restarted' || waiting === 'trouble' ? 'held' : 'talk'
+  const canSend = mode === 'running' || mode === 'held'
+  const stepping = busy.has('advance') || busy.has('wrap_up') || busy.has('continue') || busy.has('end')
 
   /** 发出去成功、且期间没再改字，才清空输入框 */
   const submit = async (run: () => Promise<boolean>) => {
@@ -108,17 +113,28 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
       setText('')
     }
   }
+  const runAdvance = async (action: Parameters<RoomAct>[0]) => {
+    if (stepping || advanceLockRef.current) return false
+    advanceLockRef.current = true
+    try {
+      return await act(action, 'advance')
+    } finally {
+      advanceLockRef.current = false
+    }
+  }
   const say = () => {
-    if (!trimmed || busy.has('say')) return
+    if (!canSend || !trimmed || busy.has('say')) return
     void submit(() => act({ type: 'say', text: trimmed }))
   }
   const withText = trimmed ? { text: trimmed } : {}
   const sample = meeting.participants[room.kind === 'review' ? 0 : 1] ?? meeting.participants[0]
   const fullName = members.get(sample?.agentId ?? '')?.name ?? 'Astra'
-  const shortName = fullName.replace(/大人$|大小姐$/, '')
-  // 短名撞了别人的名字就点不准，示例用全名
-  const ambiguous = [...members.values()].some((member) => member.name !== fullName && member.name.startsWith(shortName))
-  const sampleName = ambiguous ? fullName : shortName
+  const shortMemberName = (name: string) => name.replace(/(大人|老师|大小姐|二小姐|三小姐|小姐|基米|先生|同学)$/, '').replace(/[·\s_-]+$/, '').trim()
+  const shortName = shortMemberName(fullName)
+  const shorts = [...members.values()].map((member) => shortMemberName(member.name).toLowerCase())
+  // 短名撞了别人的名字就点不准（用全名）；缩短后只剩 1 个字时示例带 @，与主进程 findMention 一致
+  const ambiguous = !shortName || shorts.filter((name) => name === shortName.toLowerCase()).length > 1
+  const sampleName = ambiguous ? fullName : shortName.length === 1 && shortName !== fullName.trim() ? `@${shortName}` : shortName
 
   const placeholder = mode === 'talk' ? `说说你的想法，或点名：${sampleName}，你怎么看？`
     : mode === 'decide' ? '还想聊什么就写在这里' : '随时可以插话，下一个人先接你的话'
@@ -137,7 +153,7 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key !== 'Enter' || event.shiftKey || isComposingKey(event.nativeEvent)) return
+          if (!canSend || event.key !== 'Enter' || event.shiftKey || isComposingKey(event.nativeEvent)) return
           event.preventDefault()
           say()
         }}
@@ -157,14 +173,14 @@ export function MeetingComposer({ meeting, members, busy, act, onReview, onExpor
             <div className="mr-seg" role="group" aria-label="再聊几圈">
               {[1, 2, 3].map((count) => <button key={count} type="button" aria-pressed={laps === count} data-laps={count} onClick={() => setLaps(count)}>{count} 圈</button>)}
             </div>
-            <MrButton icon={<Flag aria-hidden="true" />} disabled={busy.has('wrap_up') || busy.has('continue')} data-compose="wrap" onClick={() => void submit(() => act({ type: 'wrap_up', ...withText }))}>差不多了</MrButton>
-            <MrButton tone="primary" icon={<Play aria-hidden="true" />} disabled={busy.has('wrap_up') || busy.has('continue')} data-compose="continue" onClick={() => void submit(() => act({ type: 'continue', laps, ...withText }))}>继续聊</MrButton>
+            <MrButton icon={<Flag aria-hidden="true" />} disabled={stepping} data-compose="wrap" onClick={() => void submit(() => runAdvance({ type: 'wrap_up', ...withText }))}>差不多了</MrButton>
+            <MrButton tone="primary" icon={<Play aria-hidden="true" />} disabled={stepping} data-compose="continue" onClick={() => void submit(() => runAdvance({ type: 'continue', laps, ...withText }))}>继续聊</MrButton>
           </>
         )}
         {mode === 'decide' && (
           <>
-            <MrButton disabled={busy.has('continue') || busy.has('end')} data-compose="continue" onClick={() => void submit(() => act({ type: 'continue', laps: 1, ...withText }))}>回去继续聊</MrButton>
-            <MrButton tone="primary" icon={<Check aria-hidden="true" />} disabled={busy.has('continue') || busy.has('end')} data-compose="end" onClick={() => void act({ type: 'end' })}>就这样，结束</MrButton>
+            <MrButton disabled={stepping} data-compose="continue" onClick={() => void submit(() => runAdvance({ type: 'continue', laps: 1, ...withText }))}>回去继续聊</MrButton>
+            <MrButton tone="primary" icon={<Check aria-hidden="true" />} disabled={stepping} data-compose="end" onClick={() => void runAdvance({ type: 'end' })}>就这样，结束</MrButton>
           </>
         )}
       </div>

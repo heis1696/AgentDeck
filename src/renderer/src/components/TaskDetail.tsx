@@ -47,7 +47,7 @@ import { ElapsedTime } from '../ui/ElapsedTime'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { scrollElementTo } from '../ui/motion'
 import { ChatResources } from './ChatResources'
-import { previewDirectory } from '../ui/openWorkspacePreview'
+import { previewDirectory, worktreeReclaimed } from '../ui/openWorkspacePreview'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { useTaskEvents } from '../hooks/useTaskEvents'
@@ -115,7 +115,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
   const [councils, setCouncils] = useState<InnerCouncilRecord[]>([])
   const [consults, setConsults] = useState<ConsultRecord[]>([])
-  const [cancellingConsultId, setCancellingConsultId] = useState<string | null>(null)
+  // 停止咨询按咨询各自记录进行中：停第一条未返回时第二条照常可停（同步 ref 拦同一条连点）
+  const [cancellingConsultIds, setCancellingConsultIds] = useState<ReadonlySet<string>>(() => new Set())
+  const cancellingConsultIdsRef = useRef<ReadonlySet<string>>(new Set())
   const [goals, setGoals] = useState<Goal[]>([])
   const [meetings, setMeetings] = useState<Meeting[]>([])
   const [agents, setAgents] = useState<AgentInfo[]>([])
@@ -445,7 +447,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     ? attachedMeetings.find((m) => m.id === focusedNode.meetingId) ?? null
     : null
 
-  const { events, refreshEvents, permission, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
+  const { events, refreshEvents, permission, permissionCount, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
   const { turns, detachedMonitors } = useTurnTimeline(events, focusedTask.prompt, { dedupeXmlDelegates: focusedTask.delegationTransport !== 'mcp' })
   const issueRefreshKey = `${rootTask.status}:${rootTask.endedAt ?? ''}:${rootTask.result?.length ?? 0}`
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, issueRefreshKey)
@@ -577,17 +579,24 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [dockRootId, viewportWidth])
 
   const handleCancelConsult = useCallback(async (consultId: string) => {
-    if (cancellingConsultId || !bridge?.consults?.cancel) return
-    setCancellingConsultId(consultId)
+    if (!bridge?.consults?.cancel) return
+    if (cancellingConsultIdsRef.current.has(consultId)) return
+    const next = new Set(cancellingConsultIdsRef.current)
+    next.add(consultId)
+    cancellingConsultIdsRef.current = next
+    setCancellingConsultIds(next)
     try {
       const res = await bridge.consults.cancel(consultId)
       if (!res.ok) ui.toast.error(res.error ?? '停止咨询失败')
     } catch (err) {
       ui.toast.error(err instanceof Error ? err.message : '停止咨询失败')
     } finally {
-      setCancellingConsultId(null)
+      const rest = new Set(cancellingConsultIdsRef.current)
+      rest.delete(consultId)
+      cancellingConsultIdsRef.current = rest
+      setCancellingConsultIds(rest)
     }
-  }, [cancellingConsultId])
+  }, [])
 
   // Ctrl+1..5 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
   useEffect(() => {
@@ -632,7 +641,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const updateActiveNav = useCallback(() => {
     const el = logRef.current
     if (!el) return
-    const nodes = Array.from(el.querySelectorAll<HTMLElement>('.turn[data-turn-idx]'))
+    const nodes = Array.from(el.querySelectorAll<HTMLElement>('[data-turn-idx]'))
     if (!nodes.length) {
       setActiveNav(0)
       return
@@ -705,7 +714,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const handleRewind = useCallback(async (index: number) => {
     const turn = turns[index]
     const seq = turn?.firstSeq
-    if (seq === undefined || focusedTask.status === 'running') return
+    if (seq === undefined) return
+    if (focusedTask.status === 'running' || focusedTask.status === 'queued') {
+      ui.toast.info(focusedTask.status === 'running' ? '任务运行中，停止后再回退' : '任务排队中，暂不能回退')
+      return
+    }
     const ok = await ui.confirm({
       title: '回滚到此回合？',
       body: `将把任务会话回退到第 ${index + 1} 轮之前，之后的对话记录将被截断。`,
@@ -713,7 +726,18 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       confirmText: '确认回滚'
     })
     if (!ok) return
-    const res = await taskService.rewind(focusedTask.id, seq)
+    // 确认框停留期间任务可能已被切换状态或开始新一轮：以主进程最新快照为准再放行
+    const latest = await bridge.tasks.get(focusedTask.id).catch(() => null)
+    if (!latest) {
+      ui.toast.error('任务已不存在，无法回退')
+      return
+    }
+    if (latest.status === 'running' || latest.status === 'queued') {
+      ui.toast.info(latest.status === 'running' ? '任务已开始运行，停止后再回退' : '任务已进入排队，暂不能回退')
+      return
+    }
+    // 主进程保留 seq <= 传入值的事件：要去掉这一回合，得传它首条事件的前一个序号
+    const res = await taskService.rewind(focusedTask.id, Math.max(0, seq - 1))
     if (res.ok) {
       ui.toast.success('已回滚到指定回合')
       void refreshEvents()
@@ -729,20 +753,31 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (log) log.scrollTop = log.scrollHeight
   }, [])
 
-  // 链尾收官横幅动作：标记 Issue 完成 / 接力下一阶段 / 继续追问排障 / 核对剩余阶段并收尾
+  // 链尾收官横幅动作：标记 Issue 完成 / 接力下一阶段 / 继续追问排障 / 核对剩余阶段并收尾。
+  // 四个动作共用一把同步 ref 锁：state 异步批量更新挡不住同帧连点，只有 ref 拦得住。
   const [bannerBusy, setBannerBusy] = useState(false)
-  const handleMarkIssueDone = useCallback(async () => {
-    if (bannerBusy) return false
+  const bannerBusyRef = useRef(false)
+  const beginBannerAction = useCallback(() => {
+    if (bannerBusyRef.current) return false
+    bannerBusyRef.current = true
     setBannerBusy(true)
+    return true
+  }, [])
+  const endBannerAction = useCallback(() => {
+    bannerBusyRef.current = false
+    setBannerBusy(false)
+  }, [])
+  const handleMarkIssueDone = useCallback(async () => {
+    if (!beginBannerAction()) return false
     try {
       const ok = await updateWorkflow('done')
       if (ok) ui.toast.success('已标记 Issue 完成')
       else ui.toast.error('状态未更新：流转不合法或 Issue 不存在')
       return Boolean(ok)
     } finally {
-      setBannerBusy(false)
+      endBannerAction()
     }
-  }, [bannerBusy, updateWorkflow])
+  }, [beginBannerAction, endBannerAction, updateWorkflow])
   // 待审查提醒确认前重核：取 Issue 最新状态与任务最新快照，避免陈旧面板误标完成
   const recheckReviewState = useCallback(async (): Promise<'ok' | 'changed' | 'error'> => {
     const [next, latest] = await Promise.all([refreshIssue(true), bridge.tasks.get(rootId)])
@@ -753,23 +788,33 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     return 'ok'
   }, [refreshIssue, issueId, rootId, rootTask.runId, rootTask.endedAt, rootTask.attempt])
   const handleRelayNext = useCallback(async () => {
-    const res = await taskService.followUp(rootId, '确认进入下一阶段，请按计划继续推进。', { relay: true, wait: false })
-    if (!res.ok) {
-      ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
-      return
+    if (!beginBannerAction()) return
+    try {
+      const res = await taskService.followUp(rootId, '确认进入下一阶段，请按计划继续推进。', { relay: true, wait: false })
+      if (!res.ok) {
+        ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
+        return
+      }
+      onSentFollowUp()
+      refreshEvents()
+    } finally {
+      endBannerAction()
     }
-    onSentFollowUp()
-    refreshEvents()
-  }, [onSentFollowUp, refreshEvents, rootId])
+  }, [beginBannerAction, endBannerAction, onSentFollowUp, refreshEvents, rootId])
   const handleCheckRemaining = useCallback(async () => {
-    const res = await taskService.followUp(rootId, RELAY_CHECK_REMAINING_PROMPT, { wait: false })
-    if (!res.ok) {
-      ui.toast.error(`追问发送失败：${res.error ?? '未知错误'}`)
-      return
+    if (!beginBannerAction()) return
+    try {
+      const res = await taskService.followUp(rootId, RELAY_CHECK_REMAINING_PROMPT, { wait: false })
+      if (!res.ok) {
+        ui.toast.error(`追问发送失败：${res.error ?? '未知错误'}`)
+        return
+      }
+      onSentFollowUp()
+      refreshEvents()
+    } finally {
+      endBannerAction()
     }
-    onSentFollowUp()
-    refreshEvents()
-  }, [onSentFollowUp, refreshEvents, rootId])
+  }, [beginBannerAction, endBannerAction, onSentFollowUp, refreshEvents, rootId])
   // 会话上下文窗口：主动压缩 / 从上下文预警直接发起接力（按目标任务 id 记 busy，输入框与抽屉共用同一态）
   const [compactingTaskId, setCompactingTaskId] = useState<string | null>(null)
   const handleCompactSession = useCallback(async (targetTaskId: string) => {
@@ -798,19 +843,24 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const handleCompactRootSession = useCallback(() => handleCompactSession(rootId), [handleCompactSession, rootId])
   const handleCompactFocusedSession = useCallback(() => handleCompactSession(focusedTask.id), [focusedTask.id, handleCompactSession])
   const handleRelayFromContext = useCallback(async () => {
-    const res = await taskService.followUp(
-      rootId,
-      '当前会话上下文占用较高，请基于已完成进展生成完整交接简报并接力到下一阶段继续推进。',
-      { relay: true, wait: false }
-    )
-    if (!res.ok) {
-      ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
-      return
+    if (!beginBannerAction()) return
+    try {
+      const res = await taskService.followUp(
+        rootId,
+        '当前会话上下文占用较高，请基于已完成进展生成完整交接简报并接力到下一阶段继续推进。',
+        { relay: true, wait: false }
+      )
+      if (!res.ok) {
+        ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
+        return
+      }
+      ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
+      onSentFollowUp()
+      void refreshEvents()
+    } finally {
+      endBannerAction()
     }
-    ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
-    onSentFollowUp()
-    void refreshEvents()
-  }, [onSentFollowUp, refreshEvents, rootId])
+  }, [beginBannerAction, endBannerAction, onSentFollowUp, refreshEvents, rootId])
   const handleFocusComposer = useCallback(() => {
     document.querySelector<HTMLTextAreaElement>('.wb-stage .followup textarea')?.focus()
   }, [])
@@ -1183,7 +1233,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
 
   return (
-    <ChatResources taskId={focusedTask.id} dockRootId={dockRootId} workdir={previewDirectory(focusedTask) || rootTask.workdir}>
+    <ChatResources taskId={focusedTask.id} dockRootId={dockRootId} workdir={previewDirectory(focusedTask) || rootTask.workdir} revision={focusedTask.status} reclaimedDir={worktreeReclaimed(focusedTask) ? focusedTask.worktree?.path : undefined}>
     <div className="detail detail-page wb-shell">
       <MissionTree
         rootTask={rootTask}
@@ -1510,8 +1560,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                     <button
                       type="button"
                       className="wb-consult-chip-stop"
-                      disabled={cancellingConsultId === item.id}
-                      title={`中止向 ${item.targetAgentName} 的咨询（不停止主任务）`}
+                      disabled={cancellingConsultIds.has(item.id)}
+                      title={cancellingConsultIds.has(item.id) ? '正在停止这条咨询…' : `中止向 ${item.targetAgentName} 的咨询（不停止主任务）`}
                       aria-label={`停止咨询 ${item.targetAgentName}`}
                       onClick={() => void handleCancelConsult(item.id)}
                     >
@@ -1533,6 +1583,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             {permission && (
               <div className="wb-approval-strip">
                 <PermissionPrompt permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
+                {permissionCount > 1 && <div className="wb-approval-msg">还有 {permissionCount - 1} 条待审批</div>}
                 {permissionError && <div className="wb-approval-msg is-err">{permissionError}</div>}
                 {permissionNotice && <div className="wb-approval-msg">{permissionNotice}</div>}
               </div>

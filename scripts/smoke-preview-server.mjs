@@ -75,6 +75,13 @@ try {
   const plainHtmlText = await plainHtmlRes.text()
   assert.equal(plainHtmlText.includes('data-ad-bridge'), false)
 
+  // 刷新计数查询参数（?v=N）不影响命中同一文件（预览刷新靠它换地址绕开旧缓存）
+  const bustedHtmlRes = await fetch(`${htmlUrl}?v=1`)
+  assert.equal(bustedHtmlRes.status, 200)
+  assert.equal(await bustedHtmlRes.text(), plainHtmlText, '带 ?v= 查询参数仍返回同一文件（#8）')
+  const bustedBridgeRes = await fetch(`${htmlUrl}?__ad_bridge=1&ch=smoke_ch2&v=2`)
+  assert.equal(await bustedBridgeRes.text().then((t) => t.includes('data-ad-bridge="1"')), true, '查询参数与控制台桥共存（#8）')
+
   const bridgeHtmlRes = await fetch(`${htmlUrl}?__ad_bridge=1&ch=smoke_ch1`)
   assert.equal(bridgeHtmlRes.status, 200)
   const bridgeHtmlText = await bridgeHtmlRes.text()
@@ -181,6 +188,8 @@ try {
 
   const stopped = await devManager.stop(projDir)
   assert.equal(stopped.status, 'stopped')
+  assert.equal(stopped.url, undefined, '手动停止后 url 已清除（#10，修复前继续返回旧地址）')
+  assert.equal(devManager.status(projDir).url, undefined, 'status 查询同样不再返回旧地址（#10）')
   // 等待端口释放
   let closed = false
   for (let i = 0; i < 20; i++) {
@@ -193,6 +202,27 @@ try {
     }
   }
   assert.equal(closed, true, '停止 Dev Server 后端口应释放')
+
+  // 异常退出：url 一并清除，status 落到 error，界面能看到错误说明（#10）
+  fs.writeFileSync(path.join(projDir, 'crash-srv.cjs'), `
+    console.log('  Local: http://127.0.0.1:59999/');
+    process.exit(3);
+  `)
+  fs.writeFileSync(path.join(projDir, 'package.json'), JSON.stringify({
+    name: 'demo-vite-app',
+    devDependencies: { vite: '^5.0.0' },
+    scripts: { dev: 'node server.cjs', preview: 'node server.cjs', 'serve-crash': 'node crash-srv.cjs' }
+  }))
+  await devManager.start(projDir, 'serve-crash')
+  let crashState
+  for (let i = 0; i < 80; i++) {
+    crashState = devManager.status(projDir)
+    if (crashState.status === 'error') break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.equal(crashState.status, 'error', '异常退出落到 error')
+  assert.equal(crashState.url, undefined, '异常退出后 url 已清除（#10，修复前保留打不开的地址）')
+  assert.ok(crashState.error, '异常退出带错误说明（#10）')
 
   console.log('✅ preview server & dev server smoke passed')
 } finally {

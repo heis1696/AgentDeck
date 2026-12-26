@@ -34,7 +34,8 @@ const message = [
   '已调整导出尺寸，图片会保留原始比例。',
   '`D:\\work\\src\\export.ts:24:3`　![封面](assets/cover%20image.png)　[查看文档](https://example.org/docs)',
   '```typescript\nconst size = { width: 1440, height: 960 }\nawait exportCover(size)\n```',
-  '相关文件 [配置](app.ts:4) 和 docs/guide.md。'
+  '相关文件 [配置](app.ts:4) 和 docs/guide.md。',
+  '不存在的 `src/gone.ts`、[旧文档](docs/gone.md)、gone.css，省略前缀的 `guide.md`，稍后删除的 `temp.ts`。'
 ].join('\n\n')
 writeFileSync(path.join(output, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="stylesheet" href="studio.css"><div id="root"></div><script>
   window.message=${JSON.stringify(message)}; window.calls=[];
@@ -42,7 +43,7 @@ writeFileSync(path.join(output, 'index.html'), `<!doctype html><html lang="zh-CN
   const ctx=canvas.getContext('2d'); const sky=ctx.createLinearGradient(0,0,0,960);sky.addColorStop(0,'#91b9df');sky.addColorStop(1,'#fff0cf');
   ctx.fillStyle=sky;ctx.fillRect(0,0,1440,960);ctx.fillStyle='#ffe5ac';ctx.beginPath();ctx.arc(955,344,94,0,Math.PI*2);ctx.fill();
   for(const [x,y,color] of [[0,320,'#38788c'],[1440,210,'#154957']]){ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x,960);ctx.lineTo(1440-x,960);ctx.fill()}
-  window.agentdeck={openWebPreview:async url=>calls.push(['web',url]),openPath:async url=>calls.push(['external',url]),workspace:{readFile:async (dir,file)=>{
+  window.agentdeck={openWebPreview:async url=>calls.push(['web',url]),openPath:async url=>calls.push(['external',url]),workspace:{resolveLinks:async (dir,files)=>files.map(file=>/gone/.test(file)||window.removed===file?null:{workdir:dir,path:file==='guide.md'?'docs/guide.md':file}),readFile:async (dir,file)=>{
     calls.push([dir,file]);return file.endsWith('.png')?{ok:true,image:{mime:'image/png',base64:canvas.toDataURL().split(',')[1]}}:{ok:true,content:Array.from({length:50},(_,index)=>'const line'+(index+1)+' = '+index).join('\\n')}
   }}};
 </script><script src="studio.js"></script></html>`)
@@ -75,6 +76,13 @@ async function run() {
     assert.equal(await evaluate(`inspectChat.chatResource(${JSON.stringify(address)},'D:/work',true)`), null)
   }
   assert.ok(await evaluate(`!!pick('配置') && !!pick('docs/guide.md') && !!pick('src/export.ts:2')`))
+  await wait(`!!pick('配置') && !!pick('temp.ts')`)
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.chat-resource')].map(el=>el.textContent).filter(text=>/gone|旧文档/.test(text))`), [], '不存在的文件不能显示成链接')
+  assert.ok(await evaluate(`document.body.innerText.includes('src/gone.ts') && document.body.innerText.includes('旧文档') && document.body.innerText.includes('gone.css')`), '未命中保留原文')
+  assert.match(await evaluate(`pick('guide.md').title`), /docs\/guide\.md/)
+  await evaluate(`window.removed='temp.ts';pick('temp.ts').click()`)
+  await wait(`!pick('temp.ts')`)
+  assert.equal(await evaluate(`Object.values(inspectChat.ui.getState().docks).flatMap(dock=>dock.items).length`), 0, '点击时已删除的文件不打开空预览')
   await evaluate(`pick('查看文档').click();pick('查看文档').dispatchEvent(new MouseEvent('click',{bubbles:true,ctrlKey:true}))`)
   await wait(`document.querySelector('.pv-web-frame')?.getAttribute('src')==='https://example.org/docs'`)
   await evaluate(`document.querySelector('[aria-label*="独立网页窗口"]').click()`)

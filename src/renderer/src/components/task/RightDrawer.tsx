@@ -140,6 +140,12 @@ export function RightDrawer({
   const [fileSubTab, setFileSubTab] = useState<'changes' | 'tree' | 'preview'>(() => (activeFileEntry ? 'preview' : 'changes'))
   const [propsSubTab, setPropsSubTab] = useState<'meta' | 'activity' | 'result'>(initialPropsFocus)
   const [labelDraft, setLabelDraft] = useState('')
+  // 换到另一个 Issue 时清空标签草稿：残留草稿回车会把上一个 Issue 想加的标签落到新 Issue 上
+  const labelDraftIssueRef = useRef(issueId)
+  if (labelDraftIssueRef.current !== issueId) {
+    labelDraftIssueRef.current = issueId
+    setLabelDraft('')
+  }
   const [pinNoteEditing, setPinNoteEditing] = useState(false)
   const [pinNoteDraft, setPinNoteDraft] = useState('')
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)

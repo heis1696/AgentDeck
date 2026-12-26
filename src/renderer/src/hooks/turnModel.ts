@@ -533,9 +533,15 @@ function buildTurnsIndexed(
       } else if (last?.type === 'text' && !last.closed) {
         // 终态只含最后一条 assistant 消息（zcode 协议语义）：末尾开放气泡就地转正。
         // 空 final（zcode 以 response || error || '' 兜底发出）不能拿空终态抹掉
-        // 已流式展示的正文——就地收口保留内容
-        if (finalText) turn.items[turn.items.length - 1] = { type: 'final', text: event.text ?? '' }
-        else last.closed = true
+        // 已流式展示的正文——就地收口保留内容。
+        // 旧日志（dsh 分片 / codex 多条 agent_message）里流式正文是完整回复而 final 只回放最后一条：
+        // 气泡去空白后以 final 结尾时，保留气泡完整正文转正，前文不再被 final 覆盖丢失；
+        // final 与流式内容完全不同时仍以 final 为准（历史行为不变）。
+        if (finalText) {
+          const lastText = last.text
+          const kept = lastText && compact(lastText).endsWith(fullFinal) ? lastText : (event.text ?? '')
+          turn.items[turn.items.length - 1] = { type: 'final', text: kept }
+        } else last.closed = true
       } else if (finalText) {
         const duplicate = turn.items.some((item) => (item.type === 'text' || item.type === 'final') && squashText(item.text) === finalText)
         if (!duplicate) turn.items.push({ type: 'final', text: event.text ?? '' })
@@ -729,12 +735,18 @@ const ADDITIVE_USAGE_KEYS = new Set([
   'durationMs', 'duration_ms', 'elapsedMs'
 ])
 
+/** codex 每回合上报的是整个会话的累计值（旧日志没有 usageScope，靠 cached_input_tokens 识别） */
+const isSessionUsage = (usage: Record<string, unknown>) => usage.usageScope === 'session' || 'cached_input_tokens' in usage
+const DURATION_USAGE_KEYS = new Set(['durationMs', 'duration_ms', 'elapsedMs'])
+
 export function mergeTurnUsage(prev: Record<string, unknown> | null, incoming: Record<string, unknown>): Record<string, unknown> {
   if (!prev) return incoming
   const next: Record<string, unknown> = { ...prev }
+  // 同一会话的累计快照取最新一份，相加会重复计算；耗时始终是单回合的，照常累加
+  const snapshot = isSessionUsage(prev) && isSessionUsage(incoming) && prev.usageSessionId === incoming.usageSessionId
   for (const [key, value] of Object.entries(incoming)) {
     const existing = next[key]
-    if (ADDITIVE_USAGE_KEYS.has(key) && typeof existing === 'number' && Number.isFinite(existing) && typeof value === 'number' && Number.isFinite(value)) {
+    if (ADDITIVE_USAGE_KEYS.has(key) && !(snapshot && !DURATION_USAGE_KEYS.has(key)) && typeof existing === 'number' && Number.isFinite(existing) && typeof value === 'number' && Number.isFinite(value)) {
       next[key] = existing + value
     } else {
       next[key] = value

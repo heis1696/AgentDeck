@@ -234,4 +234,174 @@ ok(
 const tableHtml = render('| 语义 | 值 |\n| --- | --- |\n| ts | 蓝 |')
 ok(has(tableHtml, 'md-table-wrap') && has(tableHtml, '<table>') && has(tableHtml, '<th>'), 'GFM table wrapped in .md-table-wrap')
 
+// ---------- 问题 1：流式行内标记复用最终扫描的配对逻辑 ----------
+const streamPairHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('<delegate to="A">first\n\nTail\n<delegate to="B">real</delegate>')))
+ok(
+  has(streamPairHtml, 'first')
+  && has(streamPairHtml, 'Tail')
+  && has(streamPairHtml, '委派 → B')
+  && !has(streamPairHtml, '委派 → A')
+  && has(streamPairHtml, '&lt;delegate to=&quot;A&quot;&gt;')
+  && streamPairHtml.split('stream-tag').length - 1 === 1,
+  'streaming markers: unclosed delegate stays raw, later closed pair still pills (no phantom swallow)'
+)
+
+const streamContHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('<continue start="auto">first\n\nTail\n<continue start="parked">real</continue>')))
+ok(
+  has(streamContHtml, 'Tail')
+  && has(streamContHtml, '阶段接力')
+  && has(streamContHtml, '&lt;continue start=&quot;auto&quot;&gt;')
+  && streamContHtml.split('stream-tag-violet').length - 1 === 1,
+  'streaming markers: continue uses the same pairing rule'
+)
+
+const streamCodeCloseHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('<delegate to="A">实现 `</delegate>` 转义</delegate>')))
+ok(
+  streamCodeCloseHtml.split('stream-tag').length - 1 === 1
+  && has(streamCodeCloseHtml, '委派 → A')
+  && !has(streamCodeCloseHtml, '&lt;/delegate'),
+  'streaming markers: inline-code closing tag does not end the pair early'
+)
+
+// ---------- 问题 2：collectCodeRanges 补齐 CommonMark 块边界（渲染级） ----------
+const quoteFence = render('示例：\n> ```xml\n> <delegate to="x">示例派单</delegate>\n> ```\n结尾')
+ok(!has(quoteFence, 'delegate-card') && has(quoteFence, 'md-code') && has(quoteFence, '结尾'), 'fenced code inside blockquote does not card protocol tags')
+
+const nestedQuoteFence = render('> > ~~~xml\n> > <continue start="auto">示例</continue>\n> > ~~~\n')
+ok(!has(nestedQuoteFence, 'continue-card') && has(nestedQuoteFence, 'md-code'), 'fenced code inside nested blockquote stays code')
+
+const listFence = render('- 说明\n  ```xml\n  <delegate to="x">示例派单</delegate>\n  ```\n')
+ok(!has(listFence, 'delegate-card') && has(listFence, 'md-code'), 'indented fence inside list item stays code')
+
+const orderedFence = render('1. 说明\n    ```xml\n    <delegate to="x">示例派单</delegate>\n    ```\n')
+ok(!has(orderedFence, 'delegate-card'), '4-space-indented fence inside ordered list item stays code')
+
+const indentCode = render('上文\n\n    <delegate to="x">示例派单</delegate>\n\n<delegate to="y">真实派单</delegate>')
+ok(
+  indentCode.split('delegate-card-head').length - 1 === 1
+  && has(indentCode, '示例派单')
+  && has(indentCode, '真实派单'),
+  '4-space indented code block keeps protocol tags as code; real delegate after still cards'
+)
+
+const tabCode = render('上文\n\n\t<delegate to="x">示例派单</delegate>\n')
+ok(!has(tabCode, 'delegate-card'), 'tab-indented code block keeps protocol tags as code')
+
+const unclosedQuoteFence = render('> ```xml\n> <delegate to="x">示例派单</delegate>\n\n<delegate to="y">真实派单</delegate>')
+ok(
+  unclosedQuoteFence.split('delegate-card-head').length - 1 === 1
+  && has(unclosedQuoteFence, '真实派单'),
+  'unclosed fence inside blockquote runs to quote end; real delegate after still cards'
+)
+
+// 问题 2 反例：列表续行 / 段落缩进续行里的真实派单仍必须卡片化（不是代码）
+const listContinuationReal = render('- 说明\n  <delegate to="x">真实派单</delegate>\n')
+ok(has(listContinuationReal, 'delegate-card') && has(listContinuationReal, '真实派单'), 'list continuation line with real delegate still cards (negative: not code)')
+
+const paraContinuationReal = render('段落文字\n    <delegate to="x">真实派单</delegate>')
+ok(has(paraContinuationReal, 'delegate-card') && has(paraContinuationReal, '真实派单'), 'indented paragraph continuation with real delegate still cards (negative: not code)')
+
+// MCP 模式：引用内围栏代码不再被补反斜杠（波浪围栏+无语言标签 → 纯文本渲染，可精确断言反斜杠）
+const mcpQuoteFenceHtml = renderToStaticMarkup(React.createElement(Markdown, {
+  text: '> ~~~\n> <delegate to="x">示例派单</delegate>\n> ~~~\n',
+  parseProtocolTags: false
+}))
+ok(
+  has(mcpQuoteFenceHtml, '&lt;delegate to=&quot;x&quot;&gt;示例派单&lt;/delegate&gt;')
+  && !has(mcpQuoteFenceHtml, '\\&lt;'),
+  'MCP mode does not add escape backslash inside fenced code in blockquotes'
+)
+
+// ---------- 问题 3：仅图片的提示卡不丢正文；行内代码标记不误判 ----------
+const imageOnlyCallout = render('> [!NOTE]\n> ![fig](image.png)')
+ok(
+  has(imageOnlyCallout, 'md-callout md-callout-note')
+  && has(imageOnlyCallout, 'md-callout-body')
+  && has(imageOnlyCallout, 'fig'),
+  'callout with image-only body keeps the image paragraph'
+)
+
+const inlineCodeMarker = render('> `[!TIP]` 这里是行内代码说明')
+ok(
+  !has(inlineCodeMarker, 'md-callout')
+  && has(inlineCodeMarker, '<blockquote>')
+  && has(inlineCodeMarker, '<code>[!TIP]</code>'),
+  'inline-code [!TIP] at paragraph start is not a callout marker'
+)
+
+// ---------- 问题 4：标题/表头/单元格/行内强调里的裸文件路径链接化（真实 DOM + 文件核实兜底通道） ----------
+{
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<div id="app"></div>', { url: 'http://localhost/', pretendToBeVisual: true, runScripts: 'outside-only' })
+  const { window } = dom
+  window.IS_REACT_ACT_ENVIRONMENT = true
+  window.MessageChannel = class {
+    port1 = { onmessage: null }
+    port2 = { postMessage: () => window.setTimeout(() => this.port1.onmessage?.(), 0) }
+  }
+  // 不提供 resolveLinks：useFileLink 走 Promise.resolve 兜底，所有路径视为存在
+  window.agentdeck = {}
+  const { outputFiles } = await build({
+    stdin: { resolveDir: root, loader: 'tsx', contents: `
+      import { createElement, act } from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { ChatResources } from './src/renderer/src/components/ChatResources'
+      import { Markdown } from './src/renderer/src/components/Markdown'
+      window.harness = { createElement, act, createRoot, ChatResources, Markdown }
+    ` },
+    bundle: true, write: false, jsx: 'automatic', platform: 'browser', format: 'iife'
+  })
+  window.eval(outputFiles[0].text)
+  const { createElement, act, createRoot, ChatResources, Markdown } = window.harness
+  const domRoot = createRoot(window.document.querySelector('#app'))
+  const mdText = [
+    '# 见 src/main/index.ts',
+    '',
+    '| src/main/index.ts | 说明 |',
+    '| :- | -: |',
+    '| **docs/guide.md** | ~~src/renderer/main.tsx~~ |',
+    '',
+    '*斜体 docs/guide.md* 与 [**src/main/index.ts**](https://example.com) 链接内不嵌套'
+  ].join('\n')
+  await act(async () => {
+    domRoot.render(createElement(ChatResources, { taskId: 't', workdir: 'C:/proj' }, createElement(Markdown, { text: mdText })))
+    await new Promise((resolve) => window.setTimeout(resolve, 30))
+  })
+  await act(async () => {
+    await new Promise((resolve) => window.setTimeout(resolve, 30))
+  })
+  const doc = window.document
+  const buttonsIn = (selector) => doc.querySelectorAll(selector + ' button.chat-resource')
+  ok(
+    buttonsIn('h1').length === 1 && doc.querySelector('h1 button.chat-resource').textContent === 'src/main/index.ts',
+    'bare file path inside heading becomes a link button'
+  )
+  const ths = doc.querySelectorAll('th')
+  ok(
+    ths.length === 2
+    && ths[0].style.textAlign === 'left'
+    && ths[1].style.textAlign === 'right'
+    && buttonsIn('th').length === 1,
+    'table header alignment styles are preserved and header cell path becomes a link button'
+  )
+  const tds = doc.querySelectorAll('td')
+  ok(
+    tds.length === 2
+    && tds[0].style.textAlign === 'left'
+    && tds[1].style.textAlign === 'right'
+    && buttonsIn('td').length === 2
+    && buttonsIn('strong').length === 1
+    && buttonsIn('del').length === 1,
+    'table cell alignment preserved and cell paths (bold/strike) become link buttons'
+  )
+  ok(buttonsIn('em').length === 1, 'bare file path inside italic becomes a link button')
+  const outerLink = doc.querySelector('button.chat-resource.is-web')
+  ok(
+    outerLink && outerLink.querySelector('button.chat-resource') === null,
+    'link text inside a link is not linkified again (no nested links)'
+  )
+  await act(async () => domRoot.unmount())
+  window.close()
+}
+
 if (!process.exitCode) console.log('\n✅ MARKDOWN SMOKE PASSED')

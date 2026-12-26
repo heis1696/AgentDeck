@@ -4,6 +4,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, Download, FilePenLine, History, MessagesSquare, Pencil, Plus, Undo2, X } from 'lucide-react'
+import { isComposingKey } from '../../ui/interaction-center'
 import {
   countEntries,
   type MeetingDoc,
@@ -87,6 +88,11 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
   const ids = memberIdsOf(meeting)
   const nameOf = (id: string) => (id === 'user' ? '你' : id === 'original' ? '原稿' : members.get(id)?.name ?? id)
   const editable = !isDone(meeting) && (meeting.status === 'active' || meeting.status === 'waiting_user') && !stopBlocked(meeting)
+  const lockReason = isDone(meeting) ? '会议已结束，不能再提交修改，你输入的文字还留着'
+    : stopBlocked(meeting) || meeting.status === 'cancelled' ? '会议已经停止，不能再提交修改，你输入的文字还留着'
+      : meeting.status === 'draft' ? '会议还没开始，还不能提交'
+        : !editable ? '现在不能提交修改，你输入的文字还留着'
+          : null
   // 后端只在停下等你时接受「再聊聊」
   const discussable = meeting.status === 'waiting_user' && (room.waiting === 'talk' || room.waiting === 'decide')
   const reviewDocument = room.kind === 'review' && room.target === 'document'
@@ -149,6 +155,24 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
     }
   }, [doc?.revision, edits])
 
+  // 外部更新移除了原本选中的裁定选项时清掉失效选择，免得同选项日后重现时误复用
+  useEffect(() => {
+    if (!doc) return
+    setPicks((current) => {
+      let changed = false
+      const next: Record<string, string> = {}
+      for (const [entryId, pickedId] of Object.entries(current)) {
+        const entry = doc.entries.find((item) => item.id === entryId)
+        const valid = !!entry && !!disputeView(doc, entry, ids)?.options.some((option) => option.id === pickedId)
+        if (valid) next[entryId] = pickedId
+        else changed = true
+      }
+      return changed ? next : current
+    })
+  }, [doc?.revision])
+
+  const editLockRef = useRef<Set<string>>(new Set())
+
   if (!doc || !doc.entries.length) {
     return (
       <section className="mr-doc" ref={scrollRef} aria-label="共用文档">
@@ -158,7 +182,7 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
             <b>还是空的</b>谁有结论，谁就往里写
           </div>
         </div>
-        {((editable && room.step !== 'questions') || adding) && <AddEntry adding={adding} setAdding={setAdding} busy={busy} act={act} area={area} />}
+        {((editable && room.step !== 'questions') || adding) && <AddEntry adding={adding} setAdding={setAdding} busy={busy} act={act} area={area} editable={editable} lockReason={lockReason} />}
       </section>
     )
   }
@@ -193,18 +217,24 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
   const changedUnder = (entry: MeetingEntry, draft: EditDraft) => entry.version !== draft.version || gone(entry)
   /** 原样提交；一个字没改就不提交，不产生新版本 */
   const submitEdit = async (entry: MeetingEntry, draft: EditDraft, version: number) => {
-    const ok = await act({ type: 'edit_entry', entryId: entry.id, version, title: draft.title, text: draft.text }, `entry:${entry.id}`)
-    if (ok) closeEdit(entry.id)
+    if (editLockRef.current.has(entry.id)) return
+    editLockRef.current.add(entry.id)
+    try {
+      const ok = await act({ type: 'edit_entry', entryId: entry.id, version, title: draft.title, text: draft.text }, `entry:${entry.id}`)
+      if (ok) closeEdit(entry.id)
+    } finally {
+      editLockRef.current.delete(entry.id)
+    }
   }
   const saveEdit = async (entry: MeetingEntry) => {
     const draft = edits[entry.id]
-    if (!draft || !draft.title.trim() || changedUnder(entry, draft)) return
+    if (!editable || busy.has(`entry:${entry.id}`) || !draft || !draft.title.trim() || !draft.text.trim() || changedUnder(entry, draft)) return
     if (!touched(draft)) closeEdit(entry.id)
     else await submitEdit(entry, draft, draft.version)
   }
   const overwrite = async (entry: MeetingEntry) => {
     const draft = edits[entry.id]
-    if (!draft || !draft.title.trim()) return
+    if (!editable || busy.has(`entry:${entry.id}`) || !draft || !draft.title.trim() || !draft.text.trim()) return
     // 已经删掉的要先放回来（版本 +1），才改得进去
     const restore = gone(entry)
     if (restore && !await act({ type: 'restore_entry', entryId: entry.id }, `entry:${entry.id}`)) return
@@ -213,11 +243,22 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
 
   const editor = (entry: MeetingEntry, draft: EditDraft, working: boolean) => {
     const conflict = changedUnder(entry, draft)
+    const canSave = editable && !working && !!draft.title.trim() && !!draft.text.trim()
     const by = nameOf(entry.history.at(-1)?.by ?? 'original')
     const what = gone(entry) ? (entry.removal?.into ? '并走了' : '删掉了') : entry.removed ? '提议删掉了' : '改过了'
     return (
       <form className="mr-edit" onSubmit={(event) => { event.preventDefault(); void saveEdit(entry) }} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); closeEdit(entry.id) } }}>
-        <input aria-label="条目标题" value={draft.title} autoFocus onChange={(event) => patchEdit(entry.id, { title: event.target.value })} />
+        <input
+          aria-label="条目标题"
+          value={draft.title}
+          autoFocus
+          onChange={(event) => patchEdit(entry.id, { title: event.target.value })}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            if (!isComposingKey(event.nativeEvent)) void saveEdit(entry)
+          }}
+        />
         <textarea aria-label="条目正文" rows={3} value={draft.text} onChange={(event) => patchEdit(entry.id, { text: event.target.value })} />
         {conflict && (
           <div className="mr-now" role="alert">
@@ -229,14 +270,15 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
         <div className="mr-row">
           {conflict ? (
             <>
-              <MrButton tone="primary" size="sm" disabled={working || !draft.title.trim()} onClick={() => void overwrite(entry)} data-entry-act="overwrite">用我的覆盖</MrButton>
+              <MrButton tone="primary" size="sm" disabled={!canSave} onClick={() => void overwrite(entry)} data-entry-act="overwrite">用我的覆盖</MrButton>
               <MrButton tone="ghost" size="sm" disabled={working} onClick={() => closeEdit(entry.id)} data-entry-act="discard">放弃我的</MrButton>
+              {lockReason && <span className="mr-cap mr-faint" role="status">{lockReason}</span>}
             </>
           ) : (
             <>
-              <MrButton tone="primary" size="sm" disabled={working || !draft.title.trim()} onClick={() => void saveEdit(entry)} data-entry-act="save">改好了</MrButton>
+              <MrButton tone="primary" size="sm" disabled={!canSave} onClick={() => void saveEdit(entry)} data-entry-act="save">改好了</MrButton>
               <MrButton tone="ghost" size="sm" onClick={() => closeEdit(entry.id)}>取消</MrButton>
-              <span className="mr-cap mr-faint">你改过的直接算你定了</span>
+              <span className="mr-cap mr-faint" role={lockReason ? 'status' : undefined}>{lockReason ?? '你改过的直接算你定了'}</span>
             </>
           )}
         </div>
@@ -267,7 +309,9 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
     const proposal = removalProposal(doc, entry, ids, nameOf)
     // 评审文档的分歧只在「问题」视图里摆选项，「新版」保持可读；删不删的分歧只有这一处能选
     const dispute = editable && status === 'objected' && view !== 'compare' && (proposal || !(reviewDocument && view === 'doc')) ? disputeView(doc, entry, ids) : null
-    const picked = dispute ? picks[entry.id] ?? dispute.preset ?? '' : ''
+    const rawPick = picks[entry.id]
+    const validPick = rawPick && dispute?.options.some((option) => option.id === rawPick) ? rawPick : undefined
+    const picked = dispute ? validPick ?? dispute.preset ?? '' : ''
     const key = `entry:${entry.id}`
     const working = busy.has(key)
     const draft = edits[entry.id]
@@ -342,7 +386,7 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
               ))}
             </div>
             <div className="mr-row mr-pick-acts">
-              <MrButton tone="primary" size="sm" disabled={working || !picked} data-entry-act="decide-option" onClick={() => void act({ type: 'decide_entry', entryId: dispute.entry.id, version: dispute.entry.version, option: picked }, key)}>按我选的定</MrButton>
+              <MrButton tone="primary" size="sm" disabled={working || !picked} data-entry-act="decide-option" onClick={() => { if (!editable || working || !picked) return; void act({ type: 'decide_entry', entryId: dispute.entry.id, version: dispute.entry.version, option: picked }, key) }}>按我选的定</MrButton>
               {discussable && <MrButton tone="ghost" size="sm" disabled={working} data-entry-act="discuss" onClick={() => void act({ type: 'discuss_entry', entryId: dispute.entry.id }, key)}>让他们再聊聊</MrButton>}
             </div>
           </>
@@ -427,7 +471,7 @@ export function MeetingDocPane({ meeting, doc, members, tab, onTab, locate, busy
           </div>
         )}
       </div>
-      {(editable || adding) && view !== 'compare' && <AddEntry adding={adding} setAdding={setAdding} busy={busy} act={act} area={area} />}
+      {(editable || adding) && view !== 'compare' && <AddEntry adding={adding} setAdding={setAdding} busy={busy} act={act} area={area} editable={editable} lockReason={lockReason} />}
     </section>
   )
 }
@@ -437,13 +481,19 @@ function shownForCompare(doc: MeetingDoc, gone: (entry: MeetingEntry) => boolean
   return doc.entries.filter((entry) => entry.area === 'doc' && (entry.original || (!gone(entry) && entry.text.trim())))
 }
 
-function AddEntry({ adding, setAdding, busy, act, area }: {
+function AddEntry({ adding, setAdding, busy, act, area, editable, lockReason }: {
   adding: { title: string; text: string } | null
   setAdding: (value: { title: string; text: string } | null) => void
   busy: ReadonlySet<string>
   act: RoomAct
   area: 'doc' | 'issue'
+  editable: boolean
+  lockReason: string | null
 }) {
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
+  const aliveRef = useRef(true)
+  useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false } }, [])
   if (!adding) {
     return (
       <div className="mr-add">
@@ -451,17 +501,40 @@ function AddEntry({ adding, setAdding, busy, act, area }: {
       </div>
     )
   }
+  const addingBusy = submitting || busy.has('add_entry')
+  const canSave = editable && !addingBusy && !!adding.title.trim() && !!adding.text.trim()
   const save = async () => {
-    if (!adding.title.trim()) return
-    if (await act({ type: 'add_entry', area, title: adding.title.trim(), text: adding.text }, 'add_entry')) setAdding(null)
+    if (!canSave || submittingRef.current) return
+    submittingRef.current = true
+    setSubmitting(true)
+    try {
+      if (await act({ type: 'add_entry', area, title: adding.title.trim(), text: adding.text }, 'add_entry')) {
+        if (aliveRef.current) setAdding(null)
+      }
+    } finally {
+      submittingRef.current = false
+      if (aliveRef.current) setSubmitting(false)
+    }
   }
   return (
     <form className="mr-edit mr-add" onSubmit={(event) => { event.preventDefault(); void save() }} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); setAdding(null) } }}>
-      <input aria-label="新条目标题" placeholder="标题" autoFocus value={adding.title} onChange={(event) => setAdding({ ...adding, title: event.target.value })} />
+      <input
+        aria-label="新条目标题"
+        placeholder="标题"
+        autoFocus
+        value={adding.title}
+        onChange={(event) => setAdding({ ...adding, title: event.target.value })}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter') return
+          event.preventDefault()
+          if (!isComposingKey(event.nativeEvent)) void save()
+        }}
+      />
       <textarea aria-label="新条目正文" placeholder="内容" rows={3} value={adding.text} onChange={(event) => setAdding({ ...adding, text: event.target.value })} />
       <div className="mr-row">
-        <MrButton tone="primary" size="sm" disabled={busy.has('add_entry') || !adding.title.trim() || !adding.text.trim()} onClick={() => void save()}>加进去</MrButton>
+        <MrButton tone="primary" size="sm" disabled={!canSave} onClick={() => void save()}>加进去</MrButton>
         <MrButton tone="ghost" size="sm" onClick={() => setAdding(null)}>取消</MrButton>
+        {lockReason && <span className="mr-cap mr-faint" role="status">{lockReason}</span>}
       </div>
     </form>
   )

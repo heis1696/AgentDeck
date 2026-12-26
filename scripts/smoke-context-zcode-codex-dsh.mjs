@@ -409,7 +409,10 @@ process.stdin.on('data', () => {})
 process.stdout.write(line({ type: 'thread.started', thread_id: sid }))
 setTimeout(() => {
   fs.appendFileSync(file, line({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: usage2, model_context_window: 400000 } } }))
-  process.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'codex-ok' } }))
+  // 同一回合连续两条 agent_message（中间没有工具事件）：第二条的 text 必须前置空行边界，
+  // 回合终态转正末尾气泡时前一条正文不被糊掉
+  process.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'codex-part-1' } }))
+  process.stdout.write(line({ type: 'item.completed', item: { type: 'agent_message', text: 'codex-part-2' } }))
   process.stdout.write(line({ type: 'turn.completed', usage: { input_tokens: 1900, output_tokens: 100 } }))
   setTimeout(() => process.exit(0), 50)
 }, 900)
@@ -427,6 +430,7 @@ setTimeout(() => {
 
   const codexBackend = codex.createCodexBackend()
   const timeline = []
+  const emitted = []
   let ctxCount = 0
   let turnEnd = null
   const codexSession = await codexBackend.start({
@@ -434,7 +438,7 @@ setTimeout(() => {
     workdir: tmp,
     mode: 'yolo',
     events: {
-      onEvent: () => {},
+      onEvent: (e) => { emitted.push(e) },
       onContextUsage: (patch) => {
         ctxCount++
         timeline.push({ kind: 'ctx', used: patch.usedTokens })
@@ -448,6 +452,12 @@ setTimeout(() => {
   await wait(200)
   assert(codexSession.sessionId === 'codex-ctx-smoke-1', 'fake codex 会话 id 已识别')
   assert(turnEnd?.ok === true, 'fake codex 回合正常收尾')
+  const codexTexts = emitted.filter((e) => e.kind === 'text').map((e) => e.text)
+  assert(JSON.stringify(codexTexts) === JSON.stringify(['codex-part-1', '\n\ncodex-part-2']), `连续第二条 agent_message 的 text 前置一个空行边界（got ${JSON.stringify(codexTexts)}）`)
+  const codexFinals = emitted.filter((e) => e.kind === 'final')
+  assert(codexFinals.length === 1 && codexFinals[0].text === 'codex-part-2', 'final 只在回合终态发一次且仍为最后一条消息')
+  assert(turnEnd.response === 'codex-part-2', 'response 语义不变：最后一条 agent_message')
+  assert(turnEnd.delegationText === 'codex-part-1\ncodex-part-2', 'messageTexts 派单解析不受影响：全部消息按原顺序换行拼接')
   assert(ctxCount >= 2, `轮询 + 终态补采共上报 ≥2 次上下文（实际 ${ctxCount}）`)
   const firstCtxAt = timeline.findIndex((e) => e.kind === 'ctx' && e.used === 1000)
   const endAt = timeline.findIndex((e) => e.kind === 'end')

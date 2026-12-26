@@ -305,7 +305,7 @@ export function createCodexBackend(): AgentBackend {
           if (it.type === 'agent_message') {
             finalText = jsonString(it.text)
             if (finalText) messageTexts.push(finalText)
-            emit({ kind: 'text', text: finalText })
+            emit({ kind: 'text', text: finalText && messageTexts.length > 1 ? '\n\n' + finalText : finalText }) // 连续第二条 agent_message 起前置一个空行作气泡边界（CommonMark 段落分隔；final/response/messageTexts 语义不变）
           } else if (it.type === 'command_execution' || it.type === 'mcp_tool_call' || it.type === 'collab_agent_tool_call' || it.type === 'collabAgentToolCall' || it.type === 'sleep') {
             const name = itemNames.get(jsonString(it.id)) ?? (
               it.type === 'command_execution' ? 'Bash'

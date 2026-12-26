@@ -37,6 +37,8 @@ export interface TaskStateBridge {
     removePendingFollowUp: Array<{ taskId: string; itemId?: string }>
     /** 立即发送：正文直发（content）或指定队列条目（itemId） */
     sendFollowUpNow: Array<{ taskId: string; input: { content?: string; itemId?: string; relay?: boolean } }>
+    /** 会话回退：回归「确认框返回后任务已切换状态」的拦截断言 */
+    rewind: Array<{ taskId: string; toSeq: number }>
   }
   /** 每个任务的 events 读取延迟（ms）：制造「旧任务的快照晚于切任务回来」 */
   eventsDelay: Map<string, number>
@@ -57,6 +59,8 @@ export interface TaskStateBridge {
   pushTask(task: Task): void
   /** 结算所有挂起的追问响应 */
   settleFollowUps(result?: { ok: boolean; error?: string }): void
+  /** 标记一条待发送已被自动发出：此后移除它会拿到 pending_followup_already_sent 错误码 */
+  markPendingFollowUpSent(itemId: string): void
   reset(): void
 }
 
@@ -85,8 +89,12 @@ const calls = {
   enqueueFollowUp: [] as Array<{ taskId: string; input: { content: string; relay?: boolean } }>,
   updatePendingFollowUp: [] as Array<{ taskId: string; itemId: string; content: string }>,
   removePendingFollowUp: [] as Array<{ taskId: string; itemId?: string }>,
-  sendFollowUpNow: [] as Array<{ taskId: string; input: { content?: string; itemId?: string; relay?: boolean } }>
+  sendFollowUpNow: [] as Array<{ taskId: string; input: { content?: string; itemId?: string; relay?: boolean } }>,
+  rewind: [] as Array<{ taskId: string; toSeq: number }>
 }
+
+/** 已被自动发出的待发送条目 id：移除它们时按主进程契约返回 pending_followup_already_sent 码 */
+const sentPendingFollowUpIds = new Set<string>()
 
 /** 任务 id → 事件列表（读取时返回副本） */
 const events = new Map<string, TaskEvent[]>()
@@ -186,6 +194,9 @@ const bridgeMock: TaskStateBridge = {
   settleFollowUps(result = { ok: true }) {
     while (pendingFollowUps.length) pendingFollowUps.shift()?.resolve(result)
   },
+  markPendingFollowUpSent(itemId: string) {
+    sentPendingFollowUpIds.add(itemId)
+  },
   reset() {
     store.tasks = []
     store.issues = []
@@ -201,6 +212,8 @@ const bridgeMock: TaskStateBridge = {
     calls.updatePendingFollowUp.length = 0
     calls.removePendingFollowUp.length = 0
     calls.sendFollowUpNow.length = 0
+    calls.rewind.length = 0
+    sentPendingFollowUpIds.clear()
     events.clear()
     eventsDelay.clear()
     issueUpdateDelay.clear()
@@ -268,6 +281,10 @@ const api = {
       calls.removePendingFollowUp.push({ taskId, itemId })
       const task = tasksOf().find((candidate) => candidate.id === taskId)
       if (!task) return settle({ ok: false, error: '任务不存在（烟测桥）' })
+      // 与主进程契约一致：刚被自动发出的条目带错误码拒绝（渲染层据此把「移除失败」换成明确提示）
+      if (itemId && sentPendingFollowUpIds.has(itemId)) {
+        return settle({ ok: false, code: 'pending_followup_already_sent', error: '该消息已自动发出' })
+      }
       mutateTask(taskId, (target) => {
         target.pendingFollowUps = itemId ? (target.pendingFollowUps ?? []).filter((entry) => entry.id !== itemId) : []
       })
@@ -297,7 +314,10 @@ const api = {
     retry: () => settle({ ok: true }),
     delete: () => settle({ ok: true }),
     move: () => settle({ ok: true }),
-    rewind: () => settle({ ok: true }),
+    rewind: (taskId: string, toSeq: number) => {
+      calls.rewind.push({ taskId, toSeq })
+      return settle({ ok: true })
+    },
     create: missing('tasks.create'),
     fileDiff: () => settle({ ok: true, file: '', additions: 0, deletions: 0, diff: '', binary: false, truncated: false }),
     onUpdated: (listener: (task: Task) => void) => subscribe(listeners.taskUpdated, listener),

@@ -348,6 +348,79 @@ try {
   meetingRows.length = 0
   await unmount()
   ui.reset()
+
+  // 回归（#3）：issueId 切换时立即清空旧会议与 workdir、不把旧会议上报给新 Issue；同 Issue 读取失败保留上次数据
+  const origIssuesGet = api.issues.get
+  const origTasksGet = api.tasks.get
+  const origOnDeleted = api.meetings.onDeleted
+  const deletedListeners = new Set()
+  const reportedByIssue = []
+  let currentIssueProp = 'issue-a'
+  const recordMeeting = (meeting) => reportedByIssue.push({ issueId: currentIssueProp, meetingId: meeting?.id ?? null })
+  const meetingA = makeMeeting({ id: 'meeting-a', issueId: 'issue-a', status: 'active' })
+  const workdirA = 'C:/repo/issue-a'
+  meetingRows = [meetingA]
+  api.issues.get = async (id) => (id === 'issue-a' ? { id: 'issue-a', identifier: 'ISS-A', title: 'A', description: '', status: 'todo', priority: 'none', labels: [], position: 0, createdBy: 'smoke', createdAt: now, updatedAt: now, taskId: 'task-a' } : null)
+  api.tasks.get = async (id) => (id === 'task-a' ? { ...task, id: 'task-a', issueId: 'issue-a', workdir: workdirA } : null)
+  api.meetings.onDeleted = (listener) => { deletedListeners.add(listener); return () => deletedListeners.delete(listener) }
+  await mount(MeetingPanel, { issueId: 'issue-a', open: true, onToggle() {}, onMeeting: recordMeeting })
+  await settle()
+  check(!!host.querySelector('[data-meeting-card="meeting-a"]') && reportedByIssue.at(-1)?.meetingId === 'meeting-a', 'panel loads and reports issue-a meeting')
+
+  // 切到 issue-b 且读取挂起：不得保留或上报 issue-a 的会议
+  let rejectIssueBRead
+  api.meetings.list = () => new Promise((_resolve, reject) => { rejectIssueBRead = reject })
+  reportedByIssue.length = 0
+  currentIssueProp = 'issue-b'
+  await mount(MeetingPanel, { issueId: 'issue-b', open: true, onToggle() {}, onMeeting: recordMeeting })
+  check(!!host.querySelector('[data-meeting-state="loading"]') && !host.querySelector('[data-meeting-card="meeting-a"]'), 'switching issueId immediately clears previous meeting during loading')
+  check(reportedByIssue.every((entry) => entry.meetingId === null), 'switching issueId never reports previous issue meeting while loading')
+
+  // issue-b 读取失败：不得显示 issue-a 的旧卡片或旧数据提示，也不上报旧会议
+  rejectIssueBRead(new Error('issue-b read failed'))
+  await settle()
+  check(!!host.querySelector('[data-meeting-state="error"]') && !host.querySelector('[data-meeting-state="stale"]') && !host.querySelector('[data-meeting-card="meeting-a"]'), 'switching issueId shows fresh error without leaking previous issue meeting')
+  check(reportedByIssue.every((entry) => entry.meetingId === null), 'switching issueId never reports previous issue meeting on read error')
+
+  // issue-b 恢复为空且 issues.get 仍未返回时：workdir 也必须立即清空，不能残留 issue-a 的 workdirA
+  let resolveIssueBGet
+  api.issues.get = (id) => (id === 'issue-a'
+    ? origIssuesGet(id)
+    : new Promise((resolve) => { resolveIssueBGet = resolve }))
+  api.meetings.list = async () => []
+  await click(host.querySelector('[data-meeting-state="error"] button, [data-meeting-state="stale"] button'))
+  await settle()
+  check(!!host.querySelector('[data-meeting-state="empty"]'), 'issue-b retries to empty state')
+  await click(host.querySelector('[data-kind="review"]'))
+  await click(host.querySelector('[data-add-source="changes"]'))
+  check(host.textContent.includes('审代码改动需要先选一个工作区') && !host.querySelector('[data-add-confirm="uncommitted"]'),
+    'switching issueId clears previous workdir instead of leaking workdirA')
+  resolveIssueBGet?.(null)
+  await settle()
+  await click(host.querySelector('[data-kind="idea"]'))
+  await fill(host.querySelector('.mc-idea'), 'issue-b 自己的想法')
+  const createCountBeforeB = meetingCalls.create.length
+  await click(host.querySelector('[data-meeting-start]'))
+  await settle(6)
+  check(meetingCalls.create.length === createCountBeforeB + 1 && meetingCalls.create.at(-1)?.issueId === 'issue-b',
+    'issue-b creates meeting under issue-b without leaking issue-a')
+
+  // 同一 Issue（issue-a）读取失败时仍保留上次成功数据
+  meetingRows = [meetingA]
+  api.meetings.list = readMeetingList
+  currentIssueProp = 'issue-a'
+  await mount(MeetingPanel, { issueId: 'issue-a', open: true, onToggle() {}, onMeeting: recordMeeting })
+  await settle()
+  api.meetings.list = async () => { throw new Error('same-issue temporary error') }
+  await act(async () => { for (const listener of deletedListeners) listener('non-existent-id') })
+  await settle()
+  check(!!host.querySelector('[data-meeting-state="stale"]') && !!host.querySelector('[data-meeting-card="meeting-a"]'), 'same issueId read failure keeps last known good meeting')
+  api.meetings.onDeleted = origOnDeleted
+  api.meetings.list = readMeetingList
+  api.issues.get = origIssuesGet
+  api.tasks.get = origTasksGet
+  await unmount()
+  ui.reset()
 } finally {
   Object.assign(api.goals, original.goals)
   Object.assign(api.meetings, original.meetings)

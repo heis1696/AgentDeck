@@ -10,7 +10,7 @@ import { mimeForExt } from './preview-server'
 export const WORKSPACE_LISTING_CAP = 500
 
 /** 重目录跳过名单：这些目录对「给 agent 圈文件上下文」没有价值且动辄上万条 */
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', '.next', 'coverage', 'release', '.agentdeck-worktrees', '.agentdeck-reports'])
+export const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', '.next', 'coverage', 'release', '.agentdeck-worktrees', '.agentdeck-reports'])
 
 function bad(code: WorkspaceEntriesResult['code'], error: string): WorkspaceEntriesResult {
   return { ok: false, code, error, entries: [], truncated: false }
@@ -62,6 +62,51 @@ export const WORKSPACE_IMAGE_READ_CAP = 10 * 1024 * 1024
 
 /** 二进制嗅探窗口：前 8KB 出现 NUL 字节即判二进制（git 同款启发式） */
 const BINARY_SNIFF = 8 * 1024
+
+/** UTF-16 BOM 识别：FF FE = LE、FE FF = BE（BOM 本身会在解码时剥掉） */
+function utf16BomOf(data: Buffer): 'utf-16le' | 'utf-16be' | undefined {
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) return 'utf-16le'
+  if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) return 'utf-16be'
+  return undefined
+}
+
+/** 末尾截断的 UTF-8 多字节序列长度：512KB 截断点落在字符中间时不至于整份文件判成非 UTF-8 */
+function trailingPartialUtf8Length(data: Buffer): number {
+  const len = data.length
+  let lead = len - 1
+  while (lead >= 0 && lead >= len - 4 && (data[lead] & 0xc0) === 0x80) lead--
+  if (lead < 0) return 0
+  const byte = data[lead]
+  const need = (byte & 0xe0) === 0xc0 ? 1 : (byte & 0xf0) === 0xe0 ? 2 : (byte & 0xf8) === 0xf0 ? 3 : 0
+  return need > 0 && len - 1 - lead < need ? lead : 0
+}
+
+/**
+ * 文本解码（读文件与二进制嗅探共用）：UTF-16LE/BE 按 BOM 直接解；
+ * 无 BOM 先严格 UTF-8（合法 UTF-8 的结果与 BOM 处理保持不变，前导 EF BB BF 一并剥掉），
+ * 失败再试 gb18030（中文 Windows 常见编码）；两者都解不动返回 undefined（调用方按现状兜底）。
+ */
+export function decodeWorkspaceText(data: Buffer): string | undefined {
+  const bom16 = utf16BomOf(data)
+  if (bom16) return new TextDecoder(bom16).decode(data)
+  const strictUtf8 = new TextDecoder('utf-8', { fatal: true })
+  try {
+    return strictUtf8.decode(data)
+  } catch {
+    const partial = trailingPartialUtf8Length(data)
+    if (partial > 0) {
+      try {
+        return strictUtf8.decode(data.subarray(0, partial))
+      } catch { /* 落到 gb18030 */ }
+    }
+  }
+  try {
+    // fatal：gb18030 也解不动的字节（真二进制误入）按现状兜底，不产 U+FFFD 假文本
+    return new TextDecoder('gb18030', { fatal: true }).decode(data)
+  } catch {
+    return undefined
+  }
+}
 
 function badRead(code: WorkspaceFileRead['code'], error: string, rel: string): WorkspaceFileRead {
   return { ok: false, code, error, path: rel }
@@ -116,8 +161,10 @@ export function readWorkspaceFile(baseDir: string, relative: string): WorkspaceF
     const data = buffer.subarray(0, length)
     if (length !== stat.size || !data.subarray(0, h.length).equals(h)) return badRead('read-failed', '文件正在变化，请刷新重试', rel)
     if (mime) return { ok: true, path: rel, size: length, image: { mime, base64: data.toString('base64') } }
-    if (data.subarray(0, BINARY_SNIFF).includes(0)) return { ok: true, code: 'binary', path: rel, size: length }
-    return { ok: true, path: rel, content: data.toString('utf8'), size: length }
+    // UTF-16 文本按 BOM 剥掉 BOM 后不含 NUL；先看 BOM 再做 NUL 嗅探，避免文本被判成二进制
+    if (!utf16BomOf(data) && data.subarray(0, BINARY_SNIFF).includes(0)) return { ok: true, code: 'binary', path: rel, size: length }
+    const text = decodeWorkspaceText(data)
+    return { ok: true, path: rel, content: text ?? data.toString('utf8'), size: length }
   } catch (cause) {
     return badRead('read-failed', cause instanceof Error ? cause.message : String(cause), rel)
   } finally {
@@ -210,7 +257,8 @@ export function statWorkspaceFile(baseDir: string, relative: string): WorkspaceP
         : h.length >= 12 && h.subarray(0, 4).toString('ascii') === 'RIFF' && h.subarray(8, 12).toString('ascii') === 'WEBP' ? 'image/webp'
         : h.length >= 5 && h.subarray(0, 5).toString('ascii') === '%PDF-' ? 'application/pdf'
         : undefined
-      isBinary = h.includes(0)
+      // 与 readWorkspaceFile 一致：UTF-16 文本按 BOM 认出，NUL 嗅探只对无 BOM 的内容生效
+      isBinary = utf16BomOf(h) ? false : h.includes(0)
     }
   } catch (cause) {
     return {

@@ -37,6 +37,7 @@ window.ResizeObserver = ResizeObserverStub
 globalThis.ResizeObserver = ResizeObserverStub
 window.Element.prototype.getClientRects = function () { return [{ width: 120, height: 20 }] }
 window.Element.prototype.scrollIntoView = function () {}
+globalThis.CSS ??= { escape: (value) => String(value).replace(/([^\w-])/g, '\\$1') }
 
 const outfile = path.join(root, 'out/smoke-ui-meeting-detail.cjs')
 await build({
@@ -1055,8 +1056,87 @@ try {
   check(host.querySelector('[data-dispute-responses="D1"]') === null,
     '无各方回应时不渲染空 responses 列表')
   check(!host.querySelector(RETIRED), 'needsChair 分歧卡同样只读')
+
+  section('回归（#4）：旧版 MeetingDetail 渲染处包有 ChatResources，文件链接与分屏落到会议 SideDock 且不误报工作区已更换')
+  const origWorkspace = api.workspace
+  api.workspace = {
+    ...origWorkspace,
+    resolveLinks: async (dir, paths) => paths.map((p) => ({ workdir: dir, path: p })),
+    preview: async () => ({ ok: true, kind: 'text', text: 'export const app = 1' }),
+    readFile: async () => ({ ok: true, content: 'export const app = 1' })
+  }
+  ui.setTasks([
+    { id: 'meeting:meeting_legacy_links', title: '文件链接会议' },
+    { id: 'meeting:meeting_room_inv', title: '调查刷新会议' },
+    ...seededTaskIds.map((id) => ({ id, title: id }))
+  ])
+  seedMeeting(makeMeeting('meeting_legacy_links', { workdir: 'C:/repo/demo', status: 'waiting_user' }), [
+    makeTurn('meeting_legacy_links', {
+      id: 'leg_1', sequence: 1, version: 1, agentId: AGENT_A, status: 'done',
+      body: '请看 `src/app.ts`\n\n```ts\nconst ok = 1\n```',
+      speaker: SPEAKER[AGENT_A]
+    })
+  ])
+  await unmount()
+  await mount('meeting_legacy_links', [
+    ...taskList(),
+    { id: meetingRootId('meeting_legacy_links'), title: '文件链接会议', prompt: '', workdir: 'C:/repo/demo', backend: 'meeting', meetingId: 'meeting_legacy_links', meetingTaskRole: 'container', status: 'queued', createdAt: 1, eventCount: 0 }
+  ])
+  await settle(10)
+  const fileBtn = host.querySelector('.mtd-body .chat-resource')
+  const codeBtn = host.querySelector('.mtd-body .chat-code-open')
+  check(!!fileBtn && !!codeBtn, '（#4）旧版 MeetingDetail 识别文件链接并展示代码分屏按钮')
+  if (fileBtn) {
+    await click(fileBtn)
+    await settle()
+    const dockItems = ui.dock.state(meetingRootId('meeting_legacy_links')).items
+    check(dockItems.some((item) => item.kind === 'preview' && item.payload.path === 'src/app.ts') && !host.textContent.includes('任务工作区已更换'),
+      '（#4）文件链接落在会议自己的 SideDock 且 staleDirectory 不误判')
+  }
+  if (codeBtn) {
+    await click(codeBtn)
+    await settle()
+    check(ui.dock.state(meetingRootId('meeting_legacy_links')).items.some((item) => item.id.startsWith('snippet:') && (item.kind === 'snippet' || item.kind === 'file')),
+      '（#4）代码分屏落在会议自己的 SideDock')
+  }
+
+  section('回归（#9）：MeetingRoomMemberPane 在发言进行中随任务变化刷新内部调查列表')
+  const invMeeting = makeMeeting('meeting_room_inv', {
+    flow: 3,
+    status: 'active',
+    participants: [{ agentId: AGENT_A, role: 'member' }, { agentId: AGENT_B, role: 'member' }],
+    room: {
+      kind: 'idea', step: 'laps', section: { kind: 'lap', n: 2 }, lapsLeft: 1, parallel: false,
+      seats: [{ agentId: AGENT_A, state: 'speaking', doing: '调查中' }, { agentId: AGENT_B, state: 'next' }],
+      questions: [], sources: [], docRevision: 0, docTitle: '文档',
+      counts: { total: 0, user: 0, agreed: 0, objected: 0, pending: 0 }
+    }
+  })
+  api.meetings.getDoc = async () => ({ meetingId: 'meeting_room_inv', revision: 0, title: '文档', entries: [], appliedTurnIds: [] })
+  investigationStore.set(`meeting_room_inv:${AGENT_A}`, [])
+  seedMeeting(invMeeting, [
+    makeTurn('meeting_room_inv', {
+      id: 'rm_sp_1', sequence: 1, version: 1, agentId: AGENT_A, status: 'speaking',
+      sessionTaskId: 'task_member_a', runId: 'run_a_live', executionTurnId: 'et_live',
+      speaker: SPEAKER[AGENT_A], room: { section: { kind: 'lap', n: 2 } }
+    })
+  ])
+  await unmount()
+  await mount('meeting_room_inv', taskList())
+  await settle()
+  await click(host.querySelector('.mr-seat[data-who="agent_a"]'))
+  await settle()
+  check(!host.querySelector('[data-investigation="task_inv"]'), '（#9）初始无内部调查')
+  investigationStore.set(`meeting_room_inv:${AGENT_A}`, [{ taskId: 'task_inv', runId: 'run_inv_1', status: 'running' }])
+  await mount('meeting_room_inv', [
+    ...taskList(),
+    { id: 'task_inv', title: '并发调查', prompt: '', workdir: '', backend: 'zcode', status: 'running', meetingId: 'meeting_room_inv', meetingTaskRole: 'investigation', runId: 'run_inv_1', createdAt: 1, eventCount: 0 }
+  ])
+  await settle()
+  check(!!host.querySelector('[data-investigation="task_inv"]'), '（#9）turnVersion 未变但内部调查任务变化时刷新内部调查列表')
+  api.workspace = origWorkspace
 } finally {
-  for (const id of ['meeting_a', 'meeting_b', 'meeting_c', 'meeting_d', 'meeting_e', 'meeting_h', 'meeting_v2_live', 'meeting_v2_wait', 'meeting_v2_proto', 'meeting_v2_confirm_only', 'meeting_v2_stop_failed', 'meeting_v2_needs_chair']) {
+  for (const id of ['meeting_a', 'meeting_b', 'meeting_c', 'meeting_d', 'meeting_e', 'meeting_h', 'meeting_v2_live', 'meeting_v2_wait', 'meeting_v2_proto', 'meeting_v2_confirm_only', 'meeting_v2_stop_failed', 'meeting_v2_needs_chair', 'meeting_legacy_links', 'meeting_room_inv']) {
     writeMeetingSelection(id, null)
   }
   Object.assign(api.meetings, originalMeetings)

@@ -42,7 +42,7 @@ export function MinimapRail({ count, activeIndex, onNavigate, labelFor, renderPr
   }
   // 线距固定 10px，条目过多时压缩间距塞进轨道；线组整体垂直居中，数量增长时两端对称扩展
   const itemTop = (index: number) => {
-    const pitch = count > 1 ? Math.min(10, Math.max(5, (railH - 40 - gapTotal) / (count - 1))) : 0
+    const pitch = count > 1 ? Math.min(10, Math.max(0, (railH - 40 - gapTotal) / (count - 1))) : 0
     return railH / 2 - (pitch * (count - 1) + gapTotal) / 2 + pitch * index + (gaps[index] ?? 0)
   }
 

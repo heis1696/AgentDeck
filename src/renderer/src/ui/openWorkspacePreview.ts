@@ -17,15 +17,17 @@ export interface WorkspacePreviewInput {
   path: string
   line?: number
   dockRootId?: string
+  /** 引用所在的任务目录；与 workdir 不同表示工作树已删除、改看主仓库 */
+  sourceDir?: string
 }
 
 /** 打开工作区桌面全类型只读预览；dock 只保存定位信息，不保存文件内容。 */
-export function openWorkspacePreview({ taskId, workdir, path, line, dockRootId }: WorkspacePreviewInput): void {
+export function openWorkspacePreview({ taskId, workdir, path, line, dockRootId, sourceDir }: WorkspacePreviewInput): void {
   ui.dock.open({
     id: `preview:${JSON.stringify([taskId, workdir, path])}`,
     kind: 'preview',
     title: path.split('/').pop() || path,
-    payload: { taskId, workdir, path, line: Number.isSafeInteger(line) && line! > 0 ? line : undefined }
+    payload: { taskId, workdir, path, line: Number.isSafeInteger(line) && line! > 0 ? line : undefined, sourceDir: sourceDir && sourceDir !== workdir ? sourceDir : undefined }
   }, dockRootId ? { rootId: dockRootId } : undefined)
 }
 

@@ -256,7 +256,7 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false, 
   if (!active && !pinned) return null
   const taskOf = (id: string) => tasks.find((item) => item.id === id)
   const owner = active ? taskOf(active.payload.taskId) : undefined
-  const staleDirectory = owner && (active!.kind === 'preview' || active!.kind === 'files') && active!.payload.workdir !== previewDirectory(owner)
+  const staleDirectory = owner && (active!.kind === 'preview' || active!.kind === 'files') && ((active!.kind === 'preview' && active!.payload.sourceDir) || active!.payload.workdir) !== previewDirectory(owner)
   const maxWidth = dockMaxWidth()
   const toggleFullscreen = () => setFullscreen((v) => !v)
   return <aside ref={asideRef} className={`side-dock${embedded ? ' is-embedded' : ''}${fullscreen ? ' is-fullscreen' : ''}${pinned ? ' has-pinned' : ''}`} aria-label={pinned ? `${pinned.title}与分页` : '子任务与文件预览'} style={embedded || fullscreen || fluid ? undefined : { width }}>
@@ -351,7 +351,7 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false, 
         {staleDirectory ? <div className="workspace-preview-message" role="status">任务工作区已更换，请从对话或文件树重新打开。</div> : active.kind === 'file'
           ? <CodeViewer key={active.id} {...active.payload} />
           : active.kind === 'preview'
-            ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} reclaimed={owner && worktreeReclaimed(owner)} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
+            ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} reclaimed={Boolean(active.payload.sourceDir) || (owner && worktreeReclaimed(owner))} dockRootId={rootId} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
             : active.kind === 'web'
               ? <EmbeddedWebPane key={`${active.id}:${active.token}`} url={active.payload.url} title={active.title} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
               : active.kind === 'snippet'

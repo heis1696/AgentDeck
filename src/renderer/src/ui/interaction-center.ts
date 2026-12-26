@@ -51,13 +51,15 @@ export interface DockFileDiff {
   deletions?: number
   diffNote?: string
   binary?: boolean
+  /** 随 diff 一起回写时表示 git diff 被截断，覆盖工具快照自己的截断标记 */
+  truncated?: boolean
 }
 export type DockItem =
   | { id: string; kind: 'task'; title: string; payload: { taskId: string; execution?: { runId: string } } }
   | { id: string; kind: 'council'; title: string; payload: { taskId: string; councilId: string } }
   | { id: string; kind: 'consult'; title: string; payload: { taskId: string; consultId: string } }
   | { id: string; kind: 'file'; title: string; payload: DockEditMetadata & { taskId: string } & DockFileDiff }
-  | { id: string; kind: 'preview'; title: string; payload: { taskId: string; workdir: string; path: string; line?: number } }
+  | { id: string; kind: 'preview'; title: string; payload: { taskId: string; workdir: string; path: string; line?: number; sourceDir?: string } }
   | { id: string; kind: 'web'; title: string; payload: { taskId: string; url: string } }
   | { id: string; kind: 'snippet'; title: string; payload: { taskId: string; file: string; code: string; lang?: string; workdir?: string } }
   | { id: string; kind: 'files'; title: string; payload: { taskId: string; workdir: string } }

@@ -20,6 +20,7 @@ import { useInteractionSelector } from '../../hooks/useInteraction'
 import { useMeetingTurns } from '../../hooks/useMeetingTurns'
 import { PageHeader } from '../../ui/PageHeader'
 import { Markdown } from '../Markdown'
+import { ChatResources } from '../ChatResources'
 import { SideDock } from '../../ui/SideDock'
 import {
   blockingResolutionLabel,
@@ -264,6 +265,7 @@ function LegacyMeetingDetail({ meeting, tasks, onDeleted, embedded = false }: Me
   const turnMap = useMemo(() => new Map(turns.map((turn) => [turn.id, turn])), [turns])
 
   return (
+    <ChatResources taskId={rootId} dockRootId={rootId} workdir={meeting.workdir || undefined} revision={`${meeting.status}:${meeting.turnVersion ?? turns.length}`}>
     <div className={`detail meeting-detail${embedded ? ' is-embedded' : ''}`} data-meeting-detail={meeting.id}>
       <div className="detail-left">
         <PageHeader
@@ -632,5 +634,6 @@ function LegacyMeetingDetail({ meeting, tasks, onDeleted, embedded = false }: Me
       </div>
       <SideDock key={meeting.id} taskId={rootId} tasks={tasks} onOpen={() => {}} renderTask={renderDockTask} />
     </div>
+    </ChatResources>
   )
 }

@@ -169,6 +169,10 @@ console.log('\n== 2. 运行中入队 → done 后 FIFO 自动逐条发送，isId
   await waitFor('final idle', () => store.get(task.id)?.status === 'done' && runner.isIdle() === true)
   assert(store.get(task.id)?.pendingFollowUps === undefined, '清空后队列字段移除')
 
+  // 回归（错误码区分「已发出」与「不存在」）：自动发出后再删除，返回可判读的 already_sent 码
+  const removeSent = runner.removePendingFollowUp(task.id, add1.item.id)
+  assert(removeSent.ok === false && removeSent.code === 'pending_followup_already_sent' && removeSent.error === '该消息已自动发出', '删除已自动发出的条目带 pending_followup_already_sent 码')
+
   // 2a. 过渡期精确性：done 落库后、旧回合 finally 收尾前，管线在途账保活 isIdle() === false。
   // 注入一个永不收尾的旧 activeRun 模拟「旧回合尚未 finally」——drain 必须等待而非摘队头。
   const tHold = store.create({ title: '保活任务', prompt: 'P', workdir: '', backend: 'b_fifo' })
@@ -277,6 +281,9 @@ console.log('\n== 4. 运行中编辑 / 单条删除 / 清空 ==')
 
   const delMissing = runner.removePendingFollowUp(task.id, 'pfu_nope')
   assert(delMissing.ok === false, '删除不存在条目报错')
+  assert(delMissing.code === 'pending_followup_not_found', '删除不存在条目带 pending_followup_not_found 码（与已发出区分）')
+  const busyFollowUp = await runner.followUp(task.id, '运行中直发试试')
+  assert(busyFollowUp.ok === false && busyFollowUp.code === 'task_busy' && busyFollowUp.error.includes('任务正在运行'), '运行中 followUp 被拒并带 task_busy 码（渲染层据此兜底入队）')
   assert(runner.removePendingFollowUp(task.id, a.item.id).ok === true, '单条删除成功')
   queue = store.get(task.id)?.pendingFollowUps ?? []
   assert(queue.length === 1 && queue[0].content === '丙改', '删除后队列仅剩编辑后条目')
@@ -306,6 +313,8 @@ console.log('\n== 5. sendFollowUpNow：按 itemId 立即发送（中断 + detach
 
   const res = await runner.sendFollowUpNow(task.id, { itemId: a.item.id })
   assert(res.ok === true && res.interrupted === true, 'itemId 立即发送：中断当前回合')
+  const removeNowSent = runner.removePendingFollowUp(task.id, a.item.id)
+  assert(removeNowSent.ok === false && removeNowSent.code === 'pending_followup_already_sent', '立即发送取走的条目同样标记为已发出')
   assert(b.log.detaches === 1 && b.log.closes === 0, 'detach() 优先于 close()（服务端可恢复会话不被销毁）')
   let queue = store.get(task.id)?.pendingFollowUps ?? []
   assert(queue.length === 1 && queue[0].content === '留在队列的乙', '队列其余条目保持不动')

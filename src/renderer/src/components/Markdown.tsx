@@ -3,7 +3,7 @@
 //   <delegate to reason>派单</delegate>、<continue start>硬切简报</continue>、
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
-import { Children, cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Children, cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { ChatImage, ChatLink, ChatText, InlineCode, SplitCode } from './ChatResources'
 import { ui } from '../ui/interaction-center'
 import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, FileEdit, Info, Lightbulb, Lock, MessageSquare, PauseCircle, RotateCcw, Search, ShieldAlert, ShieldCheck, Sparkles, StickyNote, Zap } from 'lucide-react'
@@ -466,31 +466,58 @@ export function FamilyNoteChip({ op, noteId, content, authorName }: {
 // 流式过程中的行内标记渲染：Prompt 模式下已完整闭合的协议标记即时卡片化，
 // 未闭合的残余文本保持原样（闭合瞬间自动变身）；MCP 模式（parseProtocolTags=false）
 // 所有协作动作走结构化事件，正文原样展示、绝不把误写/讨论中的 XML 标签渲染成胶囊。
+// 配对规则复用最终扫描 pushMarkdown 的 nextFamilyMatch 与代码区判断：
+// 只把确定闭合的标记转成胶囊，未闭合的开标签保留原文（否则非贪婪配对会幻影认领
+// 后方真实派单的闭合标签，把中间正文一起吞掉；行内代码里的 </delegate> 也不提前闭合）。
 export function renderStreamingMarkers(text: string, parseProtocolTags = true): ReactNode {
   if (!parseProtocolTags) return text
-  const re = /<delegate\b[^>]*>[\s\S]*?<\/delegate>|<continue\b[^>]*>[\s\S]*?<\/continue>|<(?:round|review)\b[^>]*?\/>/g
   const codeRanges = collectCodeRanges(text)
   const nodes: ReactNode[] = []
   let last = 0
   let m: RegExpExecArray | null
-  while ((m = re.exec(text))) {
-    const inside = codeRangeAt(m.index, codeRanges)
-    if (inside) { re.lastIndex = inside.end; continue }
-    if (m.index > last) nodes.push(text.slice(last, m.index))
-    const tag = m[0]
-    const key = `m${m.index}`
-    if (tag.startsWith('<round')) {
-      nodes.push(<RoundChip key={key} inline outcome={tagAttr(tag, ROUND_OUTCOME_RE)} reason={tagAttr(tag, ROUND_REASON_RE)} />)
-    } else if (tag.startsWith('<review')) {
+  PROTOCOL_TAG_RE.lastIndex = 0
+  while ((m = PROTOCOL_TAG_RE.exec(text))) {
+    const start = m.index
+    if (start < last) { PROTOCOL_TAG_RE.lastIndex = last; continue }
+    const inside = codeRangeAt(start, codeRanges)
+    if (inside) { PROTOCOL_TAG_RE.lastIndex = inside.end; continue }
+    if (start > last) nodes.push(text.slice(last, start))
+    const name = m[2] ?? m[3]
+    if (name === 'round' || name === 'review') {
       nodes.push(
-        <ReviewChip key={key} inline of={tagAttr(tag, REVIEW_OF_RE)} verdict={tagAttr(tag, REVIEW_VERDICT_RE)} note={tagAttr(tag, REVIEW_NOTE_RE)} />
+        name === 'round' ? (
+          <RoundChip key={nodes.length} inline outcome={tagAttr(m[0], ROUND_OUTCOME_RE)} reason={tagAttr(m[0], ROUND_REASON_RE)} />
+        ) : (
+          <ReviewChip key={nodes.length} inline of={tagAttr(m[0], REVIEW_OF_RE)} verdict={tagAttr(m[0], REVIEW_VERDICT_RE)} note={tagAttr(m[0], REVIEW_NOTE_RE)} />
+        )
       )
-    } else if (tag.startsWith('<delegate')) {
-      nodes.push(<span key={key} className="stream-tag"><Zap size={11} aria-hidden="true" /> 委派 → {tagAttr(tag, DELEGATE_TO_RE) ?? '…'}</span>)
-    } else {
-      nodes.push(<span key={key} className="stream-tag stream-tag-violet"><FastForward size={11} aria-hidden="true" /> 阶段接力</span>)
+      last = start + m[0].length
+      PROTOCOL_TAG_RE.lastIndex = last
+      continue
     }
-    last = m.index + tag.length
+    if (m[1] === '/') {
+      // 游离闭合标签：保留原文（与旧流式行为一致，不吞可见文本）
+      nodes.push(m[0])
+      last = start + m[0].length
+      PROTOCOL_TAG_RE.lastIndex = last
+      continue
+    }
+    // 成对标记：向后找同类标签，必须是闭合标签才配对；先撞到同类开标签或找不到闭合
+    // 说明当前标记未闭合（流式尚未吐完），开标签保留原文，等闭合瞬间下一次渲染再变身
+    const same = nextFamilyMatch(FAMILY_RE[name], text, start + m[0].length, codeRanges)
+    if (!same || same[1] !== '/') {
+      nodes.push(m[0])
+      last = start + m[0].length
+      PROTOCOL_TAG_RE.lastIndex = last
+      continue
+    }
+    last = same.index + same[0].length
+    PROTOCOL_TAG_RE.lastIndex = last
+    if (name === 'delegate') {
+      nodes.push(<span key={nodes.length} className="stream-tag"><Zap size={11} aria-hidden="true" /> 委派 → {tagAttr(m[0], DELEGATE_TO_RE) ?? '…'}</span>)
+    } else {
+      nodes.push(<span key={nodes.length} className="stream-tag stream-tag-violet"><FastForward size={11} aria-hidden="true" /> 阶段接力</span>)
+    }
   }
   nodes.push(text.slice(last))
   return nodes
@@ -797,10 +824,22 @@ function isCalloutBlank(node: ReactNode): boolean {
   return false
 }
 
+// 提示卡标记判定：标记必须是首段开头首个文本节点里的字面文本。
+// 行内代码（`[!TIP]`）、加粗等元素包裹的标记不是提示卡标记——引用里讨论这种
+// 标记语法时不能误染成色卡。
+function calloutKindOf(children: ReactNode): string | null {
+  const firstPara = Array.isArray(children) ? children.find((child) => isValidElement(child)) : children
+  if (!isValidElement(firstPara)) return null
+  const inner = (firstPara.props as { children?: ReactNode }).children
+  const firstText = Array.isArray(inner) ? inner[0] : inner
+  if (typeof firstText !== 'string') return null
+  const match = CALLOUT_DETECT_RE.exec(firstText)
+  return match ? match[1].toLowerCase() : null
+}
+
 function calloutView(children: ReactNode): ReactNode | null {
-  const match = CALLOUT_DETECT_RE.exec(extractText(children))
-  if (!match) return null
-  const kind = match[1].toLowerCase()
+  const kind = calloutKindOf(children)
+  if (!kind) return null
   const meta = CALLOUT_META[kind]
   if (!meta) return null
   let stripped = false
@@ -824,7 +863,8 @@ function calloutView(children: ReactNode): ReactNode | null {
     return node
   }
   const body = walk(children)
-  const hasBody = extractText(body).trim().length > 0
+  // 剥除标记后用 isCalloutBlank 判断：仅图片等无纯文本但含元素节点的正文不丢
+  const hasBody = !isCalloutBlank(body)
   return (
     <div className={`md-callout md-callout-${kind}`}>
       <div className="md-callout-title">
@@ -844,11 +884,32 @@ function resourceUrl(url: string) {
   return /^(?:file:\/\/\/|[a-z]:(?:[\\/]|%5c)|[^/:]+\.\w+:\d+(?::\d+)?$)/i.test(url) ? url : defaultUrlTransform(url)
 }
 
+// 标题/表头/单元格/行内强调里的裸文件路径同样走 linkedText 链接化；
+// th/td 原样转发 style（表格对齐），其余原有属性一并保留；
+// 链接文字内部由 ChatResources 的 InsideLink 上下文保证不再嵌套链接
+const headingView = (Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') =>
+  ({ node: _node, children, ...rest }: { node?: unknown; children?: ReactNode }) => <Tag {...rest}>{linkedText(children)}</Tag>
+const cellView = (Tag: 'th' | 'td') =>
+  ({ node: _node, children, ...rest }: { node?: unknown; children?: ReactNode; style?: CSSProperties }) => <Tag {...rest}>{linkedText(children)}</Tag>
+const inlineView = (Tag: 'strong' | 'em' | 'del') =>
+  ({ node: _node, children, ...rest }: { node?: unknown; children?: ReactNode }) => <Tag {...rest}>{linkedText(children)}</Tag>
+
 const MD_COMPONENTS = {
   pre: preOverride,
   code: InlineCode,
   p: ({ children }: { children?: ReactNode }) => <p>{linkedText(children)}</p>,
   li: ({ children, className }: { children?: ReactNode; className?: string }) => <li className={className}>{linkedText(children)}</li>,
+  h1: headingView('h1'),
+  h2: headingView('h2'),
+  h3: headingView('h3'),
+  h4: headingView('h4'),
+  h5: headingView('h5'),
+  h6: headingView('h6'),
+  th: cellView('th'),
+  td: cellView('td'),
+  strong: inlineView('strong'),
+  em: inlineView('em'),
+  del: inlineView('del'),
   blockquote: ({ children }: { children?: ReactNode }) => calloutView(children) ?? <blockquote>{children}</blockquote>,
   table: ({ children }: { children?: ReactNode }) => (
     <div className="md-table-wrap">

@@ -548,6 +548,31 @@ check('迟到的发言放进它归属的那一圈，不在前面多出一个圈�
   const during = next.map((item) => item.id === 'late' ? { ...item, endedAt: 120.5 } : item)
   assert.equal(shape(during, laps), 'first:1[a1,b1] user lap:2[a2,late,b2]')
   assert.equal(speechView({ ...late, body: '**先说** `结论`。[链接](http://x)' }).gist, '先说 结论。')
+
+  // 回归（#2）：某一圈只有迟到发言时不排到后面圈次之后，也不插到更早的用户插话之前
+  const lap3 = { kind: 'lap', n: 3 }
+  const final1 = { kind: 'final', n: 1 }
+  const soloLateTurns = [
+    turn('late2', 'z', 1, lap, 10, 90, { late: true }),
+    turn('a1', 'a', 2, first, 10, 20),
+    turn('b1', 'b', 3, first, 10, 30),
+    turn('u_early', 'user', 4, first, 40, 40),
+    turn('a3', 'a', 5, lap3, 110, 120),
+    turn('f1', 'a', 6, final1, 130, 140)
+  ]
+  const finalState = { ...meeting, room: { ...meeting.room, step: 'final', section: final1 } }
+  assert.equal(shape(soloLateTurns, finalState), 'first:1[a1,b1] user lap:2[late2] lap:3[a3] final:1[f1]')
+  const extraSlowLate = soloLateTurns.map((item) => item.id === 'late2' ? { ...item, endedAt: 115 } : item)
+  assert.equal(shape(extraSlowLate, finalState), 'first:1[a1,b1] user lap:2[late2] lap:3[a3] final:1[f1]')
+  const withEarlyAndLaterUser = [
+    turn('late2', 'z', 1, lap, 10, 90, { late: true }),
+    turn('a1', 'a', 2, first, 10, 20),
+    turn('b1', 'b', 3, first, 10, 30),
+    turn('u_early', 'user', 4, first, 40, 40),
+    turn('u_after', 'user', 5, first, 100, 100),
+    turn('a2', 'a', 6, lap, 110, 120)
+  ]
+  assert.equal(shape(withEarlyAndLaterUser, laps), 'first:1[a1,b1] user lap:2[late2,u_after,a2]')
 })
 
 check('看一遍之后的提示把问题清单里的分歧也算上', () => {

@@ -4,9 +4,13 @@ import { mergeTaskEvents } from './eventMerge'
 
 export const TASK_EVENT_BATCH_DELAY_MS = 16
 export const TASK_EVENT_BATCH_MAX_ITEMS = 64
+// 主进程单次 tasks:events 返回上限：store.readEvents(id, afterSeq, limit=5000)（sidecar 路径
+// events.read → sidecar-server → 同一 store 默认值）。渲染层据此判断「短页 = 已读完」，避免
+// 为普通短任务多发一次空页请求；满页才按 lastSeq 继续翻。
+export const TASK_EVENTS_PAGE_LIMIT = 5000
 
 export interface TaskEventsSource {
-  readSnapshot: (taskId: string) => Promise<TaskEvent[]>
+  readSnapshot: (taskId: string, afterSeq?: number) => Promise<TaskEvent[]>
   onEvent: (callback: (taskId: string, event: TaskEvent) => void) => () => void
   onEventsInvalidated: (callback: (taskId: string) => void) => () => void
   onSidecarStatus: (callback: (status: SidecarSnapshot['status']) => void) => () => void
@@ -73,9 +77,24 @@ export class TaskEventsController {
     this.loadingRequest = request
     this.pendingSnapshot = []
     this.flushBatch()
+    const snapshot: TaskEvent[] = []
     try {
-      const snapshot = await this.source.readSnapshot(this.taskId)
-      if (this.disposed || request !== this.requestId) return snapshot
+      // 按每页最后的 seq 翻页直到读完；全部读完后一次提交（快照仍是权威替换）。
+      // 翻页期间 loadingRequest 保持非零：到达的实时事件进 pendingSnapshot，终态一并合并，不丢。
+      let afterSeq = 0
+      for (;;) {
+        const page = await this.source.readSnapshot(this.taskId, afterSeq)
+        // 任务切换 / 更新的刷新请求已接管：旧请求不再继续翻页，也不提交
+        if (this.disposed || request !== this.requestId) return snapshot
+        if (!page.length) break
+        const lastSeq = page[page.length - 1].seq
+        // seq 没有前进（服务端忽略 afterSeq 的兜底）：立即退出，防死循环
+        if (lastSeq <= afterSeq) break
+        snapshot.push(...page)
+        // 短页 = 已读完（普通短任务只发一次请求）；满页才继续翻
+        if (page.length < TASK_EVENTS_PAGE_LIMIT) break
+        afterSeq = lastSeq
+      }
       const pending = this.pendingSnapshot
       this.pendingSnapshot = []
       this.loadingRequest = 0

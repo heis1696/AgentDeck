@@ -47,7 +47,7 @@ export function WorkerPane({ taskId, tasks, onOpen, readOnly = false, dockRootId
 }
 
 function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task: Task; onOpen: (id: string) => void; readOnly: boolean; dockRootId?: string; execution?: WorkerExecution }) {
-  const { events: taskEvents, permission, permissionBusy, permissionError, permissionNotice, refreshPermissions, answerPermission } = useTaskEvents(task.id)
+  const { events: taskEvents, permission, permissionCount, permissionBusy, permissionError, permissionNotice, refreshPermissions, answerPermission } = useTaskEvents(task.id)
   const executionView = useMemo(() => (readOnly ? resolveWorkerExecution(taskEvents, execution) : null), [readOnly, taskEvents, execution])
   const events = readOnly ? executionView!.events : taskEvents
   const { turns, detachedMonitors } = useTurnTimeline(events, readOnly ? '' : task.prompt, { dedupeXmlDelegates: task.delegationTransport !== 'mcp' })
@@ -136,7 +136,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
         return
       }
       // 窗口化后 .turn 只含最近 N 个回合：高亮索引取 data-turn-idx（全局回合号），不数 DOM 序
-      const nodes = currentLog.querySelectorAll<HTMLElement>('.turn')
+      const nodes = currentLog.querySelectorAll<HTMLElement>('[data-turn-idx]')
       let active = nodes.length ? Number(nodes[0].dataset.turnIdx ?? '0') : 0
       const top = currentLog.getBoundingClientRect().top
       nodes.forEach((node) => { if (node.getBoundingClientRect().top - top <= 70) active = Number(node.dataset.turnIdx ?? '0') })
@@ -213,6 +213,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     {error && <div className="worker-pane-error" role="status">{error}</div>}
     {bgWait && <BackgroundWaitBanner compact wait={bgWait} busy={bgCompleteBusy} onCompleteNow={() => void handleCompleteBgWait()} />}
     {!readOnly && permission && <PermissionPrompt key={permission.requestToken ?? permission.requestId} permission={permission} busy={permissionBusy} onAnswer={(choice) => void answerPermission(choice)} />}
+    {!readOnly && permission && permissionCount > 1 && <div className="data-state-banner" role="status">还有 {permissionCount - 1} 条待审批</div>}
     {!readOnly && permissionError && <div className="data-state-banner" role="alert"><span>{permissionError}</span><button type="button" className="btn" onClick={() => void refreshPermissions()}><RefreshCw size={13} /> 刷新审批</button></div>}
     {!readOnly && permissionNotice && <div className="data-state-banner" role="status">{permissionNotice}</div>}
     {readOnly && !executionView?.locatable && <div className="data-state-banner" role="status">未提供有效的 Run 标识，无法安全定位会议执行记录；为避免显示其他历史日志，已隐藏日志。</div>}

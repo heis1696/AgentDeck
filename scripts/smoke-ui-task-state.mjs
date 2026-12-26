@@ -377,6 +377,152 @@ section('待发送托盘：排队中只入队不打断，终态 failed 显示暂
   await unmount()
 }
 
+/* ------------- 10. 回退门禁 / 托盘编辑防丢字 / 收官横幅防连点（本轮修复的回归） ------------- */
+
+const rewindButtons = () => [...container.querySelectorAll('.turn-rewind-inline, .turn-process-round-rewind')]
+const confirmRollbackButton = () => [...(byQuery('.confirm-dialog')?.querySelectorAll('button') ?? [])].find((node) => node.textContent.includes('确认回滚')) ?? null
+const taskNow = () => bridge.store.tasks.find((task) => task.id === 'taskA')
+const TWO_TURNS = [
+  { seq: 1, ts: 1_700_000_000_000, kind: 'user', text: '第一问' },
+  { seq: 2, ts: 1_700_000_000_001, kind: 'text', text: '第一答' },
+  { seq: 3, ts: 1_700_000_000_002, kind: 'user', text: '第二问' },
+  { seq: 4, ts: 1_700_000_000_003, kind: 'text', text: '第二答' }
+]
+
+section('回退门禁：运行中/排队中回退按钮禁用并说明原因；确认期间任务开跑会被最新快照拦截')
+{
+  await mount('running', [], () => bridge.setEvents('taskA', TWO_TURNS))
+  await openTask('taskA')
+  ok(rewindButtons().length > 0, '运行中时间线渲染出回退按钮')
+  ok(rewindButtons().every((btn) => btn.disabled), '运行中回退按钮全部禁用（修复前可点但毫无反应）')
+  ok(rewindButtons().every((btn) => (btn.title ?? '').includes('停止后再回退')), '运行中按钮 title 说明「停止后再回退」')
+  await unmount()
+
+  await mount('queued', [], () => bridge.setEvents('taskA', TWO_TURNS))
+  await openTask('taskA')
+  ok(rewindButtons().length > 0 && rewindButtons().every((btn) => btn.disabled), '排队中回退按钮禁用（修复前点击会被主进程报错）')
+  ok(rewindButtons().every((btn) => (btn.title ?? '').includes('排队')), '排队中按钮 title 说明排队原因')
+  await unmount()
+
+  await mount('done', [], () => bridge.setEvents('taskA', TWO_TURNS))
+  await openTask('taskA')
+  await click(rewindButtons()[0])
+  ok(!!byQuery('.confirm-dialog'), '终态点击回退弹出确认框')
+  await act(async () => { bridge.pushTask({ ...taskNow(), status: 'running' }); await sleep(10) })
+  await click(confirmRollbackButton())
+  ok(bridge.calls.rewind.length === 0, '确认期间任务恰好开跑：回退被最新快照拦截，不发 rewind（修复前会照发）')
+  ok(container.textContent.includes('停止后再回退'), '拦截时给出「停止后再回退」提示')
+  await unmount()
+
+  await mount('done', [], () => bridge.setEvents('taskA', TWO_TURNS))
+  await openTask('taskA')
+  await click(rewindButtons()[0])
+  await click(confirmRollbackButton())
+  await act(async () => { await sleep(10) })
+  ok(bridge.calls.rewind.length === 1 && bridge.calls.rewind[0].toSeq === 2, '回退到第 2 轮之前：只保留到上一轮最后一条（seq 2），不留下第 2 轮的提问')
+  await unmount()
+}
+
+section('托盘编辑防丢字：条目被自动发出后编辑内容放回输入框；用户清空不回填；移除已发出条目有明确提示')
+{
+  await mount('running')
+  await openTask('taskA')
+  await typeInto(followBox(), '第一条')
+  await keyOn(followBox(), 'Enter')
+  await typeInto(followBox(), '第二条')
+  await keyOn(followBox(), 'Enter')
+  ok(trayItems().length === 2, '两条待发送就位（防丢字用例前置）')
+
+  // 场景 1：正在编辑、还没点保存，该条被自动发出 → 编辑内容放回输入框
+  await click(trayEditBtn())
+  ok(!!trayEditBox(), '编辑第一条打开')
+  await typeInto(trayEditBox(), '第一条（改到一半）')
+  await act(async () => {
+    const task = taskNow()
+    task.pendingFollowUps = (task.pendingFollowUps ?? []).filter((entry) => entry.id !== 'pf_1')
+    bridge.pushTask(task)
+    await sleep(20)
+  })
+  ok(followBox().value === '第一条（改到一半）', '没点保存条目就被发出：编辑内容放回输入框（修复前直接丢失）')
+  ok(container.textContent.includes('该消息已自动发出，编辑内容已放回输入框'), '放回时说明原因')
+  ok(!trayEditBox(), '编辑态随恢复关闭')
+
+  // 场景 2：输入框已有草稿时再丢一条 → 追加不覆盖
+  await typeInto(followBox(), '已有草稿')
+  await click(trayEditBtn())
+  await typeInto(trayEditBox(), '第二条（编辑中）')
+  await act(async () => {
+    const task = taskNow()
+    task.pendingFollowUps = []
+    bridge.pushTask(task)
+    await sleep(20)
+  })
+  ok(followBox().value === '已有草稿\n第二条（编辑中）', '已有草稿时编辑内容追加在后（不覆盖）')
+  ok(!pendingTray(), '队列清空且编辑恢复完成后托盘收起（保持挂载只为恢复，不残留空托盘）')
+
+  // 场景 3：用户主动清空正在编辑的条目 → 不回填
+  await typeInto(followBox(), '队列里的一条')
+  await keyOn(followBox(), 'Enter')
+  await typeInto(followBox(), '先放着')
+  await click(trayEditBtn())
+  await typeInto(trayEditBox(), '清空也不想回填的草稿')
+  await click(byQuery('.wb-pending-clear'))
+  await act(async () => { await sleep(20) })
+  ok(followBox().value === '先放着', '用户主动清空：编辑内容不放回输入框')
+  ok(!pendingTray(), '清空后托盘消失')
+
+  // 场景 4：移除一条刚被自动发出的消息 → 明确说「已自动发出」，不再说「移除失败」
+  await typeInto(followBox(), '会被自动发出的一条')
+  await keyOn(followBox(), 'Enter')
+  const lastItemId = taskNow()?.pendingFollowUps?.[0]?.id
+  ok(Boolean(lastItemId), '场景 4 的待发送条目就位')
+  bridge.markPendingFollowUpSent(lastItemId)
+  await click(trayRemoveBtn())
+  ok(container.textContent.includes('该消息已自动发出，无法移除'), '移除已自动发出的消息给出明确提示（修复前是「移除失败」）')
+  ok(!container.textContent.includes('移除失败'), '不再出现误导性的「移除失败」')
+  await unmount()
+}
+
+section('收官横幅防连点：接力与核对剩余共用同步 ref 锁，在途时同帧连点不重发')
+{
+  await mount('done', [], () => {
+    const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
+    const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    relayed.continuesFrom = origin.id
+    relayed.trigger = 'handoff'
+    relayed.relayConclusion = { status: 'paused', summary: '暂止等确认', phases: [], concludedAt: Date.now() }
+  })
+  await openTask('taskA')
+  const bannerButton = (text) => [...container.querySelectorAll('.relay-end-banner-host button')].find((node) => node.textContent.includes(text)) ?? null
+  const relayBtn = bannerButton('接力下一阶段')
+  ok(!!relayBtn, 'paused 收官横幅出现接力按钮')
+  bridge.holdFollowUps = true
+  await act(async () => { relayBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); relayBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); await sleep(20) })
+  ok(bridge.calls.followUp.length === 1, '同帧连点两次只发出一条接力（修复前会发两条）')
+  await act(async () => { bridge.settleFollowUps({ ok: true }); await sleep(10) })
+  await click(relayBtn)
+  bridge.holdFollowUps = false
+  await act(async () => { bridge.settleFollowUps({ ok: true }); await sleep(10) })
+  ok(bridge.calls.followUp.length === 2, '在途结算后锁释放：可再次接力')
+
+  await unmount()
+  await mount('done', [], () => {
+    const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
+    const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    relayed.continuesFrom = origin.id
+    relayed.trigger = 'handoff'
+  })
+  await openTask('taskA')
+  const checkBtn = [...container.querySelectorAll('.relay-end-banner-host button')].find((node) => node.textContent.includes('核对剩余阶段并收尾')) ?? null
+  ok(!!checkBtn, '未申报收官横幅出现「核对剩余阶段并收尾」按钮')
+  bridge.holdFollowUps = true
+  await act(async () => { checkBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); checkBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })); await sleep(20) })
+  ok(bridge.calls.followUp.length === 1, '核对剩余同样被同步 ref 拦截连点')
+  bridge.holdFollowUps = false
+  await act(async () => { bridge.settleFollowUps({ ok: true }); await sleep(10) })
+  await unmount()
+}
+
 section('Follow-up guards and complete worker-result access')
 {
   await mount('done', ['done', 'done', 'failed', 'cancelled', 'done'])

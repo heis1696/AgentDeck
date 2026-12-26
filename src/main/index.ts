@@ -374,6 +374,14 @@ function createWindow() {
       } catch { /* 提示失败不影响隐藏 */ }
     }
   })
+  // 主窗口只显示应用自身：拖入文件、误点链接都不能把界面导航走（页面自身刷新除外）
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url.split('#')[0] !== mainWindow?.webContents.getURL().split('#')[0]) event.preventDefault()
+  })
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^(?:https?|mailto):/i.test(url)) void import('electron').then(({ shell }) => shell.openExternal(url)).catch(() => {})
+    return { action: 'deny' }
+  })
   // 运行期自愈（§4.3）：热渲染层加载失败/渲染进程反复崩溃 → 隔离坏版本并回退内置
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3 /* ERR_ABORTED 中断类 */) return

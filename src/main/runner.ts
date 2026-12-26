@@ -8355,7 +8355,7 @@ export class TaskRunner {
   /** 续聊：在已完成任务的会话上追加消息，任务回到 running。
    *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。
    *  opts.origin 为宿主内部显式来源字段（仅服务端可信调用点写死 'user'，不接受外部参数覆盖；未标默认不注入 A1 锚点）。 */
-  async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> {
+  async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode; finalText?: string; sessionInvalid?: boolean }> {
     return this.followUpInternal(taskId, content, opts)
   }
 
@@ -8364,17 +8364,17 @@ export class TaskRunner {
     content: string,
     opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },
     internalOpts?: { supersededPreviousRun?: boolean }
-  ): Promise<{ ok: boolean; error?: string; finalText?: string; sessionInvalid?: boolean }> {
+  ): Promise<{ ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode; finalText?: string; sessionInvalid?: boolean }> {
     if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
     const message = content.trim()
     if (!message) return { ok: false, error: '追问不能为空' }
     if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
-    if (task.status === 'running') return { ok: false, error: '任务正在运行（长时间无输出时可先「停止」再「重新运行」）' }
+    if (task.status === 'running') return { ok: false, code: 'task_busy', error: '任务正在运行（长时间无输出时可先「停止」再「重新运行」）' }
     if (this.compactingTasks.has(taskId)) return { ok: false, error: '当前会话正在压缩上下文，请稍候片刻再发送' }
     // cancelled 也放行：目标模式停止/用户取消后的任务仍可追问续聊，别把 Issue 卡死在"任务尚未完成"
-    if (task.status !== 'done' && task.status !== 'failed' && task.status !== 'cancelled') return { ok: false, error: '任务尚未完成' }
+    if (task.status !== 'done' && task.status !== 'failed' && task.status !== 'cancelled') return { ok: false, code: 'task_busy', error: '任务尚未完成' }
     if (task.pendingQuestion?.status === 'pending') {
       this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
       this.pushTask(taskId)
@@ -9420,8 +9420,23 @@ export class TaskRunner {
     return { ok: true }
   }
 
+  /** 已被取走派发的待发送条目 id（FIFO 有界）：移除时据此区分「已自动发出」与「不存在」 */
+  private readonly dispatchedPendingFollowUpIds = new Set<string>()
+  private readonly dispatchedPendingFollowUpOrder: string[] = []
+
+  /** 标记一条待发送已被取走派发（自动 drain 或立即发送） */
+  private markPendingFollowUpDispatched(id: string) {
+    if (this.dispatchedPendingFollowUpIds.has(id)) return
+    this.dispatchedPendingFollowUpIds.add(id)
+    this.dispatchedPendingFollowUpOrder.push(id)
+    while (this.dispatchedPendingFollowUpOrder.length > 64) {
+      const oldest = this.dispatchedPendingFollowUpOrder.shift()
+      if (oldest !== undefined) this.dispatchedPendingFollowUpIds.delete(oldest)
+    }
+  }
+
   /** 移除待发送条目；省略 itemId = 清空该任务全部待发送 */
-  removePendingFollowUp(taskId: string, itemId?: string): { ok: boolean; error?: string } {
+  removePendingFollowUp(taskId: string, itemId?: string): { ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode } {
     if (!this.store.get(taskId)) return { ok: false, error: '任务不存在' }
     let ok = true
     this.store.transaction((tx) => {
@@ -9440,7 +9455,14 @@ export class TaskRunner {
       next.splice(index, 1)
       tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
     })
-    if (!ok) return { ok: false, error: '待发送消息不存在或已被发送' }
+    if (!ok) {
+      const alreadySent = itemId !== undefined && this.dispatchedPendingFollowUpIds.has(itemId)
+      return {
+        ok: false,
+        code: alreadySent ? 'pending_followup_already_sent' : 'pending_followup_not_found',
+        error: alreadySent ? '该消息已自动发出' : '待发送消息不存在或已被发送'
+      }
+    }
     this.pushTask(taskId)
     return { ok: true }
   }
@@ -9499,6 +9521,7 @@ export class TaskRunner {
           tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
         })
         if (!removedItem) return { ok: false, error: '待发送消息不存在或已被发送' }
+        this.markPendingFollowUpDispatched(removedItem.id)
         this.pushTask(taskId)
       }
       let interrupted = false
@@ -9583,6 +9606,7 @@ export class TaskRunner {
         })
         if (!popped) return
         head = popped
+        this.markPendingFollowUpDispatched(head.id)
         this.pushTask(taskId)
         let res: { ok: boolean; error?: string }
         try { res = await this.followUp(taskId, head.content, { wait: false, relay: head.relay, origin: 'user' }) }

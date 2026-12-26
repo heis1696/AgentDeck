@@ -35,7 +35,7 @@ window.agentdeck = {
 const outfile = path.join(root, 'out/smoke-turn-window.cjs')
 await build({
   stdin: {
-    contents: "export { act, createElement } from 'react'; export { createRoot } from 'react-dom/client'; export { TurnTimeline } from './src/renderer/src/components/task/TurnTimeline';",
+    contents: "export { act, createElement } from 'react'; export { createRoot } from 'react-dom/client'; export { TurnTimeline } from './src/renderer/src/components/task/TurnTimeline'; export { ui } from './src/renderer/src/ui/interaction-center';",
     resolveDir: root,
     loader: 'tsx'
   },
@@ -47,7 +47,7 @@ await build({
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'lucide-react'],
   logLevel: 'silent'
 })
-const { act, createElement, createRoot, TurnTimeline } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, TurnTimeline, ui } = await import(pathToFileURL(outfile).href)
 
 const TOTAL_TURNS = 500
 const now = Date.now()
@@ -187,6 +187,59 @@ await act(async () => {
   workSearch.dispatchEvent(new window.Event('input', { bubbles: true }))
 })
 assert.match(logHost.querySelector('.chat-search-count').textContent, /1$/, 'tool arguments are searchable')
+
+// 搜索命中折叠内容：展开并对准那一行；历史变化后序号不错位；回合外监测也能搜到
+const typeSearch = (value) => act(async () => {
+  const input = logHost.querySelector('.chat-search-bar input')
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value)
+  input.dispatchEvent(new window.Event('input', { bubbles: true }))
+})
+const pressEnter = () => act(async () => { logHost.querySelector('.chat-search-bar input').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
+const counter = () => logHost.querySelector('.chat-search-count').textContent
+const longWork = Array.from({ length: 200 }, (_, i) => ({ seq: 10 + i, ts: now + i, kind: 'tool', text: i === 100 ? 'needle-mid' : `t${i}`, data: { phase: 'started' } }))
+const foldTurns = [
+  { userText: '甲 common', firstSeq: 1, sysNotes: [], usage: null, done: true, streamed: '', items: [{ type: 'text', text: 'needle-reply', closed: true }, { type: 'work', work: longWork }, { type: 'final', text: '甲答' }] },
+  { userText: '乙 common', firstSeq: 500, sysNotes: [], usage: null, done: true, streamed: '', items: [{ type: 'final', text: '乙答' }] },
+  { userText: '丙 common', firstSeq: 600, sysNotes: [], usage: null, done: true, streamed: '', items: [{ type: 'final', text: '丙答' }] }
+]
+const monitorData = { phase: 'ended', monitorId: 'mon1', kind: 'process', target: { id: 'p1', label: 'needle-monitor' }, evidenceKind: 'exit', liveness: 'dead', progress: 'none', elapsedMs: 0 }
+const monitorEntry = { seq: 700, ts: now, text: '对账', data: monitorData }
+const detached = [{ afterTurnIndex: 2, group: { monitorId: 'mon1', monitorKind: 'process', target: monitorData.target, firstSeq: 700, entries: [monitorEntry], latest: monitorEntry } }]
+const renderFold = (list) => act(async () => { reactRoot.render(createElement(TurnTimeline, {
+  task: { ...task, id: 't5' }, turns: list, detachedMonitors: detached, activeNav: 0, following: true,
+  onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {}
+})) })
+await renderFold(foldTurns)
+await act(async () => { logHost.querySelector('.chat-search-trigger').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+assert.equal(logHost.querySelector('.turn-process-fold').open, false)
+await typeSearch('needle-mid'); await pressEnter()
+assert.equal(logHost.querySelector('.turn-process-fold').open, true, '命中中间过程时展开执行过程')
+assert.equal(logHost.querySelector('.turn-process-fold .worklog').open, true, '命中工具行时展开工作过程')
+assert.match(logHost.querySelector('[data-search-focus]')?.textContent ?? '', /needle-mid/, '被省略的中段也能对准')
+await typeSearch('needle-monitor'); await pressEnter()
+assert.equal(counter(), '1/1', '回合外监测可搜索')
+assert.ok(logHost.querySelector('.monitor-group[data-search-focus]'), '对准回合外监测条')
+await typeSearch('common'); await pressEnter(); await pressEnter(); await pressEnter()
+assert.equal(counter(), '3/3')
+await renderFold(foldTurns.slice(0, 2))
+assert.equal(counter(), '–/2', '命中项被截断后重置，不显示 3/2')
+await pressEnter(); await pressEnter()
+await renderFold([{ ...foldTurns[0], firstSeq: 0 }, ...foldTurns.slice(0, 2)])
+assert.equal(counter(), '3/3', '前面插入回合后仍指向原来那一处')
+assert.equal(logHost.querySelector('.is-search-current')?.dataset.turnIdx, '2')
+
+// 二进制与截断的 git diff：不能说成「无改动」，截断要提示
+const editTurn = { userText: '改', firstSeq: 1, sysNotes: [], usage: null, done: false, streamed: '', items: [{ type: 'work', work: [{ seq: 2, ts: now, kind: 'tool', text: 'Edit', data: { phase: 'result', ok: true, edit: { file: 'a.bin', additions: 1, deletions: 0 } } }] }] }
+const openEdit = async (id, result) => {
+  window.agentdeck.tasks.fileDiff = async () => result
+  await act(async () => { reactRoot.render(createElement(TurnTimeline, { task: { ...task, id, status: 'running' }, turns: [editTurn], activeNav: 0, following: true, onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {} })) })
+  await act(async () => { logHost.querySelector('.timeline-edit-badge').dispatchEvent(new window.MouseEvent('click', { bubbles: true })); await new Promise((done) => setTimeout(done, 5)) })
+  return Object.values(ui.getState().docks).flatMap((dock) => dock.items).find((item) => item.payload.taskId === id).payload
+}
+const binaryPayload = await openEdit('t6', { ok: true, binary: true, diff: '', additions: 0, deletions: 0 })
+assert.equal(binaryPayload.binary, true)
+assert.match(binaryPayload.diffNote, /二进制文件有未提交改动/)
+assert.equal((await openEdit('t7', { ok: true, diff: '@@ -1 +1 @@\n-a\n+b\n', truncated: true })).truncated, true, 'git diff 截断状态传到预览')
 
 await act(async () => { reactRoot.unmount() })
 console.log('✅ TURN WINDOW SMOKE PASSED: 500 回合窗口化渲染 30、扩窗/跳转旧回合/长 worklog 折叠全过')

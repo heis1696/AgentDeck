@@ -123,13 +123,18 @@ export function MeetingRoomMemberPane({ meeting, tasks, turns, agentId, member, 
 
   const [executions, setExecutions] = useState<MeetingMemberExecutions | null>(null)
   const request = useRef(0)
+  const executionRevision = useMemo(
+    () => tasks.filter((task) => task.meetingId === meeting.id && task.meetingTaskRole !== 'container')
+      .map((task) => `${task.id}:${task.runId ?? ''}:${task.status}`).sort().join('|'),
+    [tasks, meeting.id]
+  )
   useEffect(() => {
     const token = ++request.current
     bridge.meetings.memberExecutions(meeting.id, agentId)
       .then((data) => { if (token === request.current) setExecutions(data) })
       .catch(() => { if (token === request.current) setExecutions(null) })
     return () => { ++request.current }
-  }, [meeting.id, agentId, meeting.turnVersion])
+  }, [meeting.id, agentId, meeting.turnVersion, executionRevision])
   const investigations = executions?.agentId === agentId ? executions.investigations : []
 
   const name = member?.name ?? agentId

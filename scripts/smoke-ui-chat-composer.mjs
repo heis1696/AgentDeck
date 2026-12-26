@@ -35,15 +35,34 @@ window.agentdeck = {
 
 const { outputFiles } = await build({
   stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
-    import { createElement, act } from 'react'
+    import { createElement, act, useRef, useState } from 'react'
     import { createRoot } from 'react-dom/client'
     import { TaskComposer } from './src/renderer/src/components/task/TaskComposer'
-    window.harness = { createElement, act, createRoot, TaskComposer }
+    import { useFileReferenceMenu } from './src/renderer/src/hooks/useFileReferenceMenu'
+    import { ToastHost } from './src/renderer/src/ui/Toasts'
+    // @ 引用补全探针：直接驱动 useFileReferenceMenu（WorkspaceView 同款状态机）
+    function RefMenuProbe() {
+      const textareaRef = useRef(null)
+      const [value, setValue] = useState('')
+      const menu = useFileReferenceMenu({ workdir: 'workspace', textareaRef })
+      window.harness.refMenu = {
+        set(next, caret) { setValue(next); menu.onTextChange(next, caret) },
+        pick(item) {
+          const result = menu.pick(item, value)
+          if (result) setValue(result.value)
+          return result
+        },
+        items: menu.items,
+        open: menu.open
+      }
+      return <textarea ref={textareaRef} value={value} data-ref-menu-probe="true" onChange={(event) => { setValue(event.target.value); menu.onTextChange(event.target.value, event.currentTarget.selectionStart) }} />
+    }
+    window.harness = { createElement, act, createRoot, TaskComposer, ToastHost, RefMenuProbe }
   ` },
   bundle: true, write: false, jsx: 'automatic', platform: 'browser', format: 'iife'
 })
 window.eval(outputFiles[0].text)
-const { createElement, act, createRoot, TaskComposer } = window.harness
+const { createElement, act, createRoot, TaskComposer, ToastHost, RefMenuProbe } = window.harness
 const root = createRoot(document.querySelector('#app'))
 const props = {
   rootId: 'composer-task', rootWorkdir: 'workspace', rootStatus: 'done', rootBackend: 'codex', rootSessionId: 'session',
@@ -152,6 +171,38 @@ try {
   await key('Enter', { ctrlKey: true })
   assert.equal(calls.length, 3)
   assert.equal(input().value, '门禁草稿')
+
+  // 回归（点击瞬间任务已被拉起）：直发被主进程以 task_busy 拒绝 → 顺势加入待发送队列，内容不丢不重发
+  const toastHost = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () => toastHost.render(createElement(ToastHost)))
+  await render({ rootStatus: 'done' })
+  await type('竞态消息')
+  const sendsBefore = calls.filter(([kind]) => kind === 'send').length
+  const sendButton = [...document.querySelectorAll('.followup-row button')].find((node) => node.textContent.trim() === '发送')
+  await click(sendButton)
+  assert.deepEqual(calls.at(-1), ['send', '竞态消息'])
+  await act(async () => accept({ ok: false, code: 'task_busy', error: '任务正在运行（长时间无输出时可先「停止」再「重新运行」）' }))
+  assert.deepEqual(calls.at(-1), ['queue', '竞态消息'])
+  assert.equal(input().value, '')
+  assert.ok(document.body.textContent.includes('任务已在执行，该追问已加入待发送队列'), 'task_busy 兜底入队给出提示（修复前只有「发送失败」）')
+  assert.equal(calls.filter(([kind]) => kind === 'send').length, sendsBefore + 1, '竞态消息只直发一次，不重复发送')
+
+  // 回归（@ 片段中间选中文件）：整段替换 @ 片段，不留后半截字符（对齐 useComposerFilePicker）
+  const probeRoot = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () => probeRoot.render(createElement(RefMenuProbe)))
+  const probeArea = () => document.querySelector('[data-ref-menu-probe]')
+  await act(async () => window.harness.refMenu.set('@docs/gui 尾巴', 7))
+  await act(async () => loadNested(entries(['file', 'guide.md'])))
+  const probeItem = window.harness.refMenu.items[0]
+  assert.ok(probeItem?.path === 'docs/guide.md', '探针候选列表就位')
+  probeArea().setSelectionRange(7, 7)
+  let picked
+  await act(async () => { picked = window.harness.refMenu.pick(probeItem) })
+  assert.equal(picked?.value, '@docs/guide.md 尾巴', '光标在 @ 片段中间：后半截被一起替换（修复前残留「i」）')
+  assert.equal(picked?.caret, '@docs/guide.md'.length, '落点在插入文本之后')
+  assert.equal(probeArea().value, '@docs/guide.md 尾巴', '受控输入框与返回值一致')
+  await act(async () => probeRoot.unmount())
+  await act(async () => toastHost.unmount())
   console.log('✓ Chat composer preserves drafts, completion, IME, history and send gates')
 } finally {
   await act(async () => root.unmount())

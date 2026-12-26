@@ -14,6 +14,7 @@ import { useMeetingTurns } from '../../hooks/useMeetingTurns'
 import { ui, type DockEntry } from '../../ui/interaction-center'
 import { SideDock } from '../../ui/SideDock'
 import { MeetingChat, type JumpRequest } from './MeetingChat'
+import { ChatResources } from '../ChatResources'
 import { MeetingComposer } from './MeetingComposer'
 import { MeetingDocPane, type LocateRequest } from './MeetingDocPane'
 import { MeetingInvestigationPane, meetingMemberItemId } from './MeetingMemberPane'
@@ -160,9 +161,20 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
     setExitFullscreen((value) => value + 1)
     setJump({ turnId, nonce: ++nonce.current })
   }
+  const followTabRef = useRef<string | null>(null)
   const openMember = useCallback((agentId: string, turnId: string | null = null) => {
+    const id = `${memberPrefix}${agentId}`
+    if (followTabRef.current === id) followTabRef.current = null
     setLayoutState((current) => {
-      const next = { ...current, docActive: false, dockOpen: true, pane: 'doc' as const, runs: { ...current.runs, [agentId]: turnId } }
+      const next = { ...current, follow: false, docActive: false, dockOpen: true, pane: 'doc' as const, runs: { ...current.runs, [agentId]: turnId } }
+      layouts.set(meeting.id, next)
+      return next
+    })
+    ui.dock.open({ id, kind: 'task', title: nameOf(agentId), payload: { taskId: rootId } }, { rootId })
+  }, [meeting.id, memberPrefix, nameOf, rootId])
+  const followMember = useCallback((agentId: string) => {
+    setLayoutState((current) => {
+      const next = { ...current, docActive: false, dockOpen: true, runs: { ...current.runs, [agentId]: null } }
       layouts.set(meeting.id, next)
       return next
     })
@@ -179,18 +191,20 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
   }, [bucket, memberPrefix, nameOf, rootId])
 
   const speaking = room.seats.find((seat) => seat.state === 'speaking' || seat.state === 'stuck')?.agentId
-  const followed = useRef<string | null>(null)
   useEffect(() => {
-    if (!layout.follow || !speaking) return
+    if (!layout.follow || !layout.dockOpen || layout.docActive || !speaking) return
     const id = `${memberPrefix}${speaking}`
-    if (followed.current === id && bucket?.activeId === id) return
-    const previous = followed.current
+    const previous = followTabRef.current
+    if (previous === id && bucket?.activeId === id) return
     const existed = bucket?.items.some((item) => item.id === id)
-    followed.current = id
-    openMember(speaking)
-    // 跟随自己开的上一个页签随手收掉，免得一圈下来开一排
-    if (previous && previous !== id && !existed) ui.dock.close(previous, { rootId })
-  }, [layout.follow, speaking])
+    // 只收掉跟随自己新开的上一张页签，绝不关闭用户手动打开的成员页签
+    if (previous && previous !== id) {
+      ui.dock.close(previous, { rootId })
+      followTabRef.current = null
+    }
+    if (!existed) followTabRef.current = id
+    followMember(speaking)
+  }, [layout.follow, layout.dockOpen, layout.docActive, speaking])
 
   const renderDockTask = useCallback((entry: Extract<DockEntry, { kind: 'task' }>) => {
     if (entry.id.startsWith(INVESTIGATION_PREFIX)) {
@@ -209,10 +223,13 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
         turnId={layout.runs[agentId] ?? null}
         follow={layout.follow}
         onSelectTurn={(turnId) => setLayout({ follow: false, runs: { ...layout.runs, [agentId]: turnId } })}
-        onFollow={(follow) => { followed.current = entry.id; setLayout({ follow }) }}
+        onFollow={(follow) => {
+          followTabRef.current = follow && agentId === speaking ? entry.id : null
+          setLayout({ follow })
+        }}
       />
     )
-  }, [meeting, tasks, turns, members, memberPrefix, layout.runs, layout.follow, setLayout])
+  }, [meeting, tasks, turns, members, memberPrefix, layout.runs, layout.follow, setLayout, speaking])
 
   /* ---- 顶部按钮 ---- */
   const control = async (name: HeaderControl) => {
@@ -254,6 +271,7 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
     }
   }
   const openReview = async () => {
+    if (!room.counts.total) return
     if (hasMeetingDraft('new')) {
       const yes = await ui.confirm({ title: '换掉没提交的草稿？', body: '新建页里还有一份没开始的会议草稿，用这份开评审会会把它覆盖掉。', danger: true, confirmText: '覆盖' })
       if (!yes) return
@@ -281,6 +299,7 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
   )
 
   return (
+    <ChatResources taskId={rootId} dockRootId={rootId} workdir={meeting.workdir || undefined} revision={`${meeting.status}:${meeting.turnVersion ?? turns.length}:${room.docRevision}`}>
     <div className={`mr${embedded ? ' is-embedded' : ''}`} data-meeting-detail={meeting.id} data-meeting-room={meeting.id}>
       <MeetingRoomHeader
         meeting={meeting}
@@ -342,5 +361,6 @@ export function MeetingRoomView({ meeting, tasks, onDeleted, embedded = false }:
       </div>
       <MeetingComposer meeting={meeting} members={members} busy={busy} act={act} onReview={() => void openReview()} onExport={(target) => void exportDoc(target)} />
     </div>
+    </ChatResources>
   )
 }

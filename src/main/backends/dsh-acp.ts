@@ -592,7 +592,9 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
             return
           }
           const texts = turn?.texts ?? []
-          const response = (texts.length ? texts[texts.length - 1] : '').trim()
+          // 一条回复按 agent_message_chunk 分片到达：按原顺序 join（保留分片间原有空白）后统一 trim。
+          // 过去只取最后一片：界面在回合结束时只剩最后一小段，派单解析拿到的 response 也不完整。
+          const response = texts.join('').trim()
           if (response) emit({ kind: 'final', text: response })
           settleTurn({ ok: !!response || stopReason !== 'max_tokens', response }, first)
         })()

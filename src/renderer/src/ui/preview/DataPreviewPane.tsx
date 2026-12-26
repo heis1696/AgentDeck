@@ -248,15 +248,17 @@ export function JsonTreePane({
 
   const parsed = useMemo<{ ok: true; data: unknown; count: number } | { ok: false; error: string }>(() => {
     try {
+      // 带 UTF-8 BOM 的文件先剥掉前导 BOM，否则 JSON.parse 会报语法错误
+      const clean = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content
       if (isJsonl) {
-        const lines = content.split(/\r\n|\n|\r/).filter((l) => l.trim().length > 0)
+        const lines = clean.split(/\r\n|\n|\r/).filter((l) => l.trim().length > 0)
         const items = lines.map((line, i) => {
           try { return JSON.parse(line) }
           catch (err) { throw new Error(`第 ${i + 1} 行 JSON 语法错误：${err instanceof Error ? err.message : String(err)}`) }
         })
         return { ok: true, data: items, count: items.length }
       }
-      const data = JSON.parse(content)
+      const data = JSON.parse(clean)
       const count = Array.isArray(data) ? data.length : (data && typeof data === 'object' ? Object.keys(data).length : 1)
       return { ok: true, data, count }
     } catch (cause) {

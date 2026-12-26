@@ -13,7 +13,33 @@ await build({
   format: 'cjs',
   target: 'node18'
 })
-const { TaskEventsController, TASK_EVENT_BATCH_MAX_ITEMS } = await import(pathToFileURL(outfile).href)
+const { TaskEventsController, TASK_EVENT_BATCH_MAX_ITEMS, TASK_EVENTS_PAGE_LIMIT } = await import(pathToFileURL(outfile).href)
+const turnModelOutfile = path.join(root, 'out', 'smoke-renderer-turn-model.cjs')
+const reactStub = {
+  name: 'stub-react',
+  setup(builder) {
+    builder.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'react-stub' }))
+    builder.onLoad({ filter: /.*/, namespace: 'react-stub' }, () => ({
+      contents: [
+        'let slot = null;',
+        'export const useRef = (v) => { if (!slot) slot = { current: v }; return slot; };',
+        'export const useMemo = (fn) => fn();',
+        'globalThis.__resetTurnModelReactStub = () => { slot = null; };'
+      ].join('\n'),
+      loader: 'js'
+    }))
+  }
+}
+await build({
+  entryPoints: [path.join(root, 'src/renderer/src/hooks/turnModel.ts')],
+  outfile: turnModelOutfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18',
+  plugins: [reactStub]
+})
+const { buildTurnTimeline, useTurnTimeline } = await import(pathToFileURL(turnModelOutfile).href)
 const markdownOutfile = path.join(root, 'out', 'smoke-renderer-markdown.cjs')
 await build({
   entryPoints: [path.join(root, 'src/renderer/src/components/Markdown.tsx')],
@@ -175,6 +201,208 @@ console.log('  ✓ unchanged Markdown text skips parsing')
   controller.dispose()
   assert.equal(scheduler.timers.size, 0, 'dispose cancels the batching timer')
   assert.equal(bus.listenerCount, 0, 'dispose removes all event subscriptions')
+}
+
+// ═══ readSnapshot 翻页：按每页最后 seq 继续读，直到读完，全部读完后一次提交 ═══
+const pageLimit = TASK_EVENTS_PAGE_LIMIT ?? 5000 // 主进程 store.readEvents 默认上限（sidecar 同路径，见 src/main/store.ts）
+{
+  const total = 12000
+  const store = Array.from({ length: total }, (_, i) => event(i + 1, `ev-${i + 1}`))
+  const reads = []
+  const changes = []
+  const bus = createSource(async (taskId, afterSeq) => {
+    reads.push(afterSeq)
+    return store.filter((e) => e.seq > afterSeq).slice(0, pageLimit)
+  })
+  const controller = new TaskEventsController('paged', bus.source, (events) => { changes.push(events) }, { scheduler: new FakeScheduler() })
+  await controller.refresh()
+  assert.deepEqual(reads, [0, 5000, 10000], '翻页按每页最后的 seq 继续读（0 → 5000 → 10000）')
+  assert.equal(changes.length, 1, '全部分页读完后才一次提交')
+  assert.equal(changes[0].length, total, `超过主进程单页上限（5000）的事件全部保留（got ${changes[0].length}）`)
+  controller.dispose()
+}
+
+// 普通短任务：只读一页，不多发一次请求
+{
+  const reads = []
+  let latest = []
+  const bus = createSource(async (taskId, afterSeq) => {
+    reads.push(afterSeq)
+    return [event(1, 'short')].filter((e) => e.seq > afterSeq)
+  })
+  const controller = new TaskEventsController('short', bus.source, (events) => { latest = events }, { scheduler: new FakeScheduler() })
+  await controller.refresh()
+  assert.deepEqual(reads, [0], '短日志只发一次读取请求')
+  assert.deepEqual(latest.map((e) => e.text), ['short'])
+  controller.dispose()
+}
+
+// 翻页期间到达的实时事件不丢（进入 pendingSnapshot，终态一次合并）
+{
+  const total = 5100
+  const store = Array.from({ length: total }, (_, i) => event(i + 1, `p-${i + 1}`))
+  const gate = deferred()
+  const reads = []
+  let latest = []
+  const bus = createSource(async (taskId, afterSeq) => {
+    reads.push(afterSeq)
+    if (afterSeq === 0) await gate.promise
+    return store.filter((e) => e.seq > afterSeq).slice(0, pageLimit)
+  })
+  const controller = new TaskEventsController('paged-live', bus.source, (events) => { latest = events }, { scheduler: new FakeScheduler() })
+  const refresh = controller.refresh()
+  gate.resolve()
+  bus.emitEvent('paged-live', event(total + 1, 'live-during-pagination'))
+  await refresh
+  assert.equal(latest.length, total + 1, '翻页期间的实时事件并入快照提交')
+  assert.ok(latest.some((e) => e.text === 'live-during-pagination'), '翻页期间到达的事件没有丢')
+  controller.dispose()
+}
+
+// 任务切换/更新的刷新请求接管后：旧请求不再继续翻页，也不提交
+{
+  const total = 12000
+  const store = Array.from({ length: total }, (_, i) => event(i + 1))
+  const gate1 = deferred()
+  const gate2 = deferred()
+  let reads = 0
+  let latest = []
+  const bus = createSource(async (taskId, afterSeq) => {
+    const myRead = ++reads
+    if (afterSeq === 0 && myRead === 1) await gate1.promise
+    if (afterSeq === 0 && myRead === 2) await gate2.promise
+    return store.filter((e) => e.seq > afterSeq).slice(0, pageLimit)
+  })
+  const controller = new TaskEventsController('stale', bus.source, (events) => { latest = events }, { scheduler: new FakeScheduler() })
+  const stale = controller.refresh()
+  await tick()
+  const fresh = controller.refresh()
+  await tick()
+  gate1.resolve()
+  await stale
+  assert.equal(reads, 2, '旧请求在第一页返回后即停止：不再继续翻页')
+  gate2.resolve()
+  await fresh
+  assert.equal(reads, 4, '新请求正常翻页到读完')
+  assert.equal(latest.length, total, '旧请求不提交，新请求的完整快照落地')
+  controller.dispose()
+}
+
+// seq 没有前进时必须退出，不能死循环（服务端忽略 afterSeq 的兜底）
+{
+  const firstPage = Array.from({ length: pageLimit }, (_, i) => event(i + 1))
+  let reads = 0
+  let latest = []
+  const bus = createSource(async () => { reads++; return firstPage })
+  const controller = new TaskEventsController('stuck', bus.source, (events) => { latest = events }, { scheduler: new FakeScheduler() })
+  await controller.refresh()
+  assert.equal(reads, 2, 'seq 不前进时多读一页即退出（不无限翻页）')
+  assert.equal(latest.length, pageLimit)
+  controller.dispose()
+}
+
+// 翻页快照仍是权威替换：回退后旧尾部不能复活
+{
+  let durable = Array.from({ length: pageLimit + 100 }, (_, i) => event(i + 1, `d-${i + 1}`))
+  let latest = []
+  const bus = createSource(async (taskId, afterSeq) => durable.filter((e) => e.seq > afterSeq).slice(0, pageLimit))
+  const controller = new TaskEventsController('paged-rewind', bus.source, (events) => { latest = events }, { scheduler: new FakeScheduler() })
+  await controller.refresh()
+  assert.equal(latest.length, pageLimit + 100)
+  durable = [event(1, 'kept')]
+  bus.invalidate('paged-rewind')
+  await tick()
+  assert.deepEqual(latest.map((e) => e.seq), [1], '翻页快照回退后旧尾部不复活')
+  controller.dispose()
+}
+
+// ═══ turnModel final 分支：末尾开放气泡正文比 final 长且去空白后以 final 结尾 → 保留气泡完整正文转正 ═══
+const tmev = (seq, kind, text) => ({ seq, ts: seq, kind, text })
+{
+  // dsh 分片 / codex 多条 agent_message 的旧日志形态：流式正文是完整回复，final 只回放最后一条
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '第一段正文'),
+    tmev(3, 'text', ' 第二段结论 '),
+    tmev(4, 'final', '第二段结论')
+  ]
+  const full = buildTurnTimeline(events, 'x')
+  const bubbles = full.turns[0].items.filter((item) => item.type === 'final')
+  assert.equal(bubbles.length, 1, '正文比 final 长的回合收敛为单一 final 气泡（不重复）')
+  assert.equal(bubbles[0].text, '第一段正文 第二段结论 ', 'final 气泡保留完整正文（含片间空白），前文不再被 final 覆盖')
+  globalThis.__resetTurnModelReactStub()
+  assert.deepEqual(useTurnTimeline(events, 'x'), full, '增量 useTurnTimeline 与全量 buildTurnTimeline 一致')
+}
+{
+  // codex 新版日志形态：第二条 agent_message 带空行边界 → 边界随气泡完整保留
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '前一条消息'),
+    tmev(3, 'text', '\n\n后一条消息'),
+    tmev(4, 'final', '后一条消息')
+  ]
+  const full = buildTurnTimeline(events, 'x')
+  const bubbles = full.turns[0].items.filter((item) => item.type === 'final')
+  assert.equal(bubbles.length, 1, '连续两条消息收敛为单一 final 气泡')
+  assert.equal(bubbles[0].text, '前一条消息\n\n后一条消息', '连续两条消息的空行边界随气泡完整保留')
+}
+{
+  // final 与流式内容完全不同：仍以 final 为准（历史行为不变）
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '流式残片'),
+    tmev(3, 'final', '终态是别的内容')
+  ]
+  const model = buildTurnTimeline(events, 'x')
+  const bubbles = model.turns[0].items.filter((item) => item.type === 'text' || item.type === 'final')
+  assert.equal(bubbles.length, 1, '无关 final 不产生双份回复')
+  assert.equal(bubbles[0].text, '终态是别的内容', 'final 与流式完全不同时仍以 final 为准')
+}
+{
+  // final 包含全部流式正文：收敛为一个气泡（历史行为不变）
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '部分'),
+    tmev(3, 'text', '回复'),
+    tmev(4, 'final', '部分回复完整版')
+  ]
+  const model = buildTurnTimeline(events, 'x')
+  const bubbles = model.turns[0].items.filter((item) => item.type === 'text' || item.type === 'final')
+  assert.equal(bubbles.length, 1, 'final 包含全部流式正文时收敛为单一气泡')
+  assert.equal(bubbles[0].type, 'final', '收敛气泡是终态气泡')
+  assert.equal(bubbles[0].text, '部分回复完整版', '终态气泡携带完整 final 文本')
+}
+{
+  // 空 final 不抹掉正文：只收口（历史行为不变）
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '这段回复必须留下'),
+    tmev(3, 'final', '   ')
+  ]
+  const model = buildTurnTimeline(events, 'x')
+  const items = model.turns[0].items
+  assert.equal(items.length, 1, '空 final 不新增气泡')
+  assert.equal(items[0].type, 'text', '正文仍是普通 text 气泡')
+  assert.equal(items[0].closed, true, '空 final 收口正文气泡')
+  assert.equal(items[0].text, '这段回复必须留下', '空 final 不抹正文')
+}
+{
+  // absorbFinalFragments 去重：status 切碎的尾段碎片仍被终态吸收（历史行为不变）
+  const events = [
+    tmev(1, 'user', '任务'),
+    tmev(2, 'text', '先看结构。'),
+    tmev(3, 'tool', 'Bash'),
+    tmev(4, 'tool', 'Bash'),
+    tmev(5, 'text', '根因定位完毕，现在派发修复：'),
+    tmev(6, 'text', '<delegate to="zcode">实现补丁</delegate>'),
+    tmev(7, 'status', '⚡ 已接单：ZCode ← 实现补丁'),
+    tmev(8, 'text', ' <round outcome="action"/>'),
+    tmev(9, 'final', '根因定位完毕，现在派发修复：<delegate to="zcode">实现补丁</delegate> <round outcome="action"/>')
+  ]
+  const model = buildTurnTimeline(events, 'x')
+  const bubbles = model.turns[0].items.filter((item) => item.type === 'text' || item.type === 'final')
+  assert.equal(bubbles.length, 2, '碎片吸收去重：早段正文气泡 + 单一终态气泡')
+  assert.ok(bubbles.some((item) => item.type === 'final' && item.text.startsWith('根因定位完毕')), '尾段碎片收敛进终态不重复')
 }
 
 if (!process.exitCode) console.log('\n✅ RENDERER EVENTS SMOKE PASSED')

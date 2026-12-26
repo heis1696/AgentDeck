@@ -35,15 +35,17 @@ export function useFileReferenceMenu(options: {
     const { subdir, filter } = splitToken(token)
     const seq = ++seqRef.current
     const cached = cacheRef.current.get(subdir)
-    if (cached) { setItems(filterEntries(cached, filter, subdir)); setActive(0); setOpen(true); return }
-    setItems([])
+    // 先用缓存即时响应，再向磁盘刷新：agent 随时在增删文件，只读缓存会列出已删除的条目
+    setItems(cached ? filterEntries(cached, filter, subdir) : [])
     setActive(0)
     setOpen(true)
     void workspaceListEntries(base, subdir).then((result) => {
       if (seq !== seqRef.current) return
-      if (!result.ok) { setOpen(false); return }
+      if (!result.ok) { cacheRef.current.delete(subdir); setOpen(false); return }
       cacheRef.current.set(subdir, result.entries)
-      setItems(filterEntries(result.entries, filter, subdir))
+      const next = filterEntries(result.entries, filter, subdir)
+      setItems(next)
+      setActive((index) => Math.min(index, Math.max(0, next.length - 1)))
     }).catch(() => { if (seq === seqRef.current) setOpen(false) })
   }, [workdir])
 
@@ -74,8 +76,11 @@ export function useFileReferenceMenu(options: {
     const caret = el?.selectionStart ?? value.length
     const token = detectFileToken(value, caret)
     const start = token ? token.at : caret
-    const insert = item.kind === 'dir' ? `${item.path}/` : `${item.path} `
-    const next = value.slice(0, start) + insert + value.slice(caret)
+    // 光标停在 @ 片段中间时，后半截也属于被替换的片段：整段吃掉，不残留在插入文本之后
+    const suffix = token ? /^[^\s@]*/.exec(value.slice(caret))?.[0] ?? '' : ''
+    const after = value.slice(caret + suffix.length)
+    const insert = item.kind === 'dir' ? `${item.path}/` : `${item.path}${/^\s/.test(after) ? '' : ' '}`
+    const next = value.slice(0, start) + insert + after
     if (item.kind === 'dir') run(`${item.path}/`)
     else { setOpen(false); setItems([]) }
     return { value: next, caret: start + insert.length }
