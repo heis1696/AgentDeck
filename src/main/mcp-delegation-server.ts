@@ -1449,7 +1449,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         ? res.merge.status === 'fallback_conflict'
           ? `${res.merge.message}。可调用 agentdeck_followup_worker 让队员在隔离工作树处理冲突后重新提交审核。`
           : res.merge.status === 'fallback_dirty'
-            ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有未提交改动，已安全降级合入集成分支 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；提交或清理工作区后系统收尾或用户可一键合入。`
+            ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有与本次交付重叠的未提交改动，来源已保存在 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；重叠的文件提交或还原后系统会自动重试，总结时请列出这份待合入交付。`
             : res.merge.status === 'merged'
               ? `改动已应用到 ${res.merge.targetBranch ?? '当前分支'} 工作区，未暂存、未提交。可直接验证或继续派单。`
               : undefined

@@ -661,6 +661,58 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
   }
 }
 
+/** 按内容核对本仓库的待合入记录：分支已删除、内容已落地或已弃用的来源销账。
+ *  返回疑似已合入的来源，它们等用户确认，不参与自动重试。 */
+export async function reconcileIntegrationRecords(
+  deps: { store: Pick<TaskStore, 'list' | 'get' | 'updateIf'>; pushTask?: (taskId: string) => void },
+  root: string,
+  taskIds: readonly string[]
+): Promise<Set<string>> {
+  const [refs, head, target] = await Promise.all([
+    gitRead(root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/agentdeck/']),
+    gitRead(root, root, ['rev-parse', '--verify', 'HEAD']),
+    runGitStream(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { maxBytes: 4096 })
+  ])
+  const existing = parseBranches(refs)
+  const current = target.ok ? target.stdout.trim() : ''
+  const rows = new Map((await listDeliveries(root, deps.store.list(), head.trim(), true)).map(row => [row.source.branch, row]))
+  const uncertain = new Set([...rows].filter(([, row]) => row.delivery.verdict === 'likely-landed').map(([branch]) => branch))
+  for (const id of taskIds) {
+    const task = deps.store.get(id)
+    const record = task?.integration
+    if (!task || !record || busy(task)) continue
+    const settled = (branch: string) => {
+      if (!existing.has(branch)) return true
+      const row = rows.get(branch)
+      if (!row) return false
+      return row.source.dismissed || (!!current && current === record.targetBranch
+        && (row.delivery.verdict === 'landed' || row.delivery.verdict === 'empty'))
+    }
+    const pending = record.pendingBranches ?? []
+    const held = record.heldBranches ?? []
+    const nextPending = pending.filter(branch => !settled(branch))
+    const nextHeld = held.filter(item => !settled(item.branch))
+    if (nextPending.length === pending.length && nextHeld.length === held.length) continue
+    const { pendingBranches: _pending, heldBranches: _held, retryHeads, ...rest } = record
+    const heads = Object.entries(retryHeads ?? {}).filter(([branch]) => nextPending.includes(branch))
+    const next: IntegrationInfo = {
+      ...rest,
+      ...(nextPending.length ? {
+        branch: rest.branch && nextPending.includes(rest.branch) ? rest.branch : nextPending[0],
+        pendingBranches: nextPending
+      } : pending.length && rest.mode !== 'dismissed' ? {
+        branch: rest.targetBranch ?? current,
+        mode: 'merged_to_base' as const,
+        note: '待合入来源已核对，内容已在目标分支或分支已清理'
+      } : {}),
+      ...(nextHeld.length ? { heldBranches: nextHeld } : {}),
+      ...(heads.length ? { retryHeads: Object.fromEntries(heads) } : {})
+    }
+    if (deps.store.updateIf(id, { status: task.status, runId: task.runId, workVersion: task.workVersion }, { integration: next })) deps.pushTask?.(id)
+  }
+  return uncertain
+}
+
 /** 与分支列表/历史图使用的 heads、remotes、tags 隔离。创建和裁剪共用一次引用事务。 */
 async function saveTrash(root: string, sha: string) {
   if (!OID_PATTERN.test(sha)) throw new Error('无法确认要保存的提交')
@@ -893,7 +945,12 @@ export async function dismissIntegration(
   const dismissNote = input.note?.trim() || '已标记弃用 / 已人工同步'
   const updatedTaskIds: string[] = []
   for (const task of matchedTasks) {
-    const existing = task.integration
+    const existing = task.integration && { ...task.integration }
+    if (existing?.heldBranches) {
+      const held = branch ? existing.heldBranches.filter(item => item.branch !== branch) : []
+      if (held.length) existing.heldBranches = held
+      else delete existing.heldBranches
+    }
     const existingPending = (existing?.pendingBranches ?? []).filter(Boolean)
     const nextPending = branch ? existingPending.filter((item) => item !== branch) : []
     let nextIntegration: IntegrationInfo

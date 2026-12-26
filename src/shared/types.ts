@@ -588,6 +588,10 @@ export interface IntegrationInfo {
   targetBranch?: string
   /** 尚未合入目标基线的待合入分支列表（降级到集成分支时为 [agentdeck/task-<id>]，或保留的子单工作分支） */
   pendingBranches?: string[]
+  /** 可由后台自动重试的来源及其审核时的提交；分支再变化就不再自动合入 */
+  retryHeads?: Record<string, string>
+  /** 不会自动合入、需要人工决定去留的子单分支（执行失败或审核退回） */
+  heldBranches?: Array<{ branch: string; reason: 'failed' | 'rejected'; taskId: string }>
   /** 产出本条集成状态的执行 runId（用于任务详情判断横幅归属当前运行，避免重试后展示陈旧横幅） */
   runId?: string
 }

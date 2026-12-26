@@ -43,6 +43,7 @@ import {
 } from '../shared/dispatch-identity'
 import { computeDispatchRequestKey, computePromptDigest } from './dispatch-ledger'
 import { resolveCollabProtocol } from './collab-protocol'
+import { deliveryRepoKey, hasOpenDelivery } from './merge-queue'
 import { areWriteScopesEqual, findWriteScopeOverlaps, normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../shared/write-scope'
 import path from 'node:path'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
@@ -61,7 +62,7 @@ import { createExecutionOwner } from './persistence'
 import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { resolveAttachedMcpServers } from './backends/mcp-injection'
 import { createDelegationSession, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type DelegationSession, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildFollowUpDispatchAnchor, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type DelegateRecoveryNoticeOptions, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildFollowUpDispatchAnchor, buildOpenDeliveriesNotice, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type DelegateRecoveryNoticeOptions, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -4085,6 +4086,21 @@ export class TaskRunner {
       maxDepth: delegationBudget.maxDepth,
       spawnsSuspended: delegationBudget.spawnsSuspended
     })
+  }
+
+  /** 续聊时附带本家族未处置的交付，并提示同仓库其他任务的数量 */
+  private openDeliveriesNotice(task: Task): string {
+    const key = deliveryRepoKey(task)
+    if (!key) return ''
+    const open = this.store.list().filter(item => hasOpenDelivery(item) && deliveryRepoKey(item) === key)
+    if (!open.length) return ''
+    const isOwn = (item: Task) => item.id === task.id || (!!task.issueId && item.issueId === task.issueId)
+    const pendingOf = (item: Task) => item.integration?.mode === 'dismissed' ? [] : item.integration?.pendingBranches ?? []
+    const heldOf = (item: Task) => item.integration?.heldBranches ?? []
+    return buildOpenDeliveriesNotice(
+      open.filter(isOwn).map(item => ({ title: item.title, pending: pendingOf(item), held: heldOf(item) })),
+      open.filter(item => !isOwn(item)).reduce((sum, item) => sum + pendingOf(item).length + heldOf(item).length, 0)
+    )
   }
 
   /** 解析当前后端生效的宿主系统提示通道 */
@@ -8736,7 +8752,8 @@ export class TaskRunner {
         origin: opts?.origin,
         relay: opts?.relay
       })
-      const dispatchAnchorSuffix = dispatchAnchorText ? `\n\n${dispatchAnchorText}` : ''
+      const deliveriesNotice = dispatchAnchorText ? this.openDeliveriesNotice(liveParent) : ''
+      const dispatchAnchorSuffix = dispatchAnchorText ? `\n\n${dispatchAnchorText}${deliveriesNotice ? `\n\n${deliveriesNotice}` : ''}` : ''
       let lateNotice = ''
       if (deliverableLateBatch.length) {
         const lateReports: FeedbackReport[] = deliverableLateBatch.map(({ child }) => {

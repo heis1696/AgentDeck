@@ -585,6 +585,24 @@ export function buildFollowUpDispatchAnchor(input: FollowUpDispatchAnchorInput):
   return `【领队调度】可写 ${writable} / 只读 ${readonly} · 委派剩余 ${remaining} 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。`
 }
 
+export interface OpenDeliveryLine { title: string; pending: string[]; held: Array<{ branch: string; reason: 'failed' | 'rejected' }> }
+
+/** 续聊时告知领队仍未处置的交付；全部处理完为空串 */
+export function buildOpenDeliveriesNotice(own: readonly OpenDeliveryLine[], otherCount: number): string {
+  if (!own.length && otherCount <= 0) return ''
+  const list = (items: string[]) => `${items.slice(0, 8).join('、')}${items.length > 8 ? ` 等 ${items.length} 个` : ''}`
+  const lines = own.slice(0, 5).map(item => [
+    `- ${item.title.replace(/\s+/g, ' ').slice(0, 40)}`,
+    item.pending.length ? `待合入 ${list(item.pending)}` : '',
+    item.held.length ? `待决定去留 ${list(item.held.map(h => `${h.branch}（${h.reason === 'failed' ? '执行失败' : '审核退回'}）`))}` : ''
+  ].filter(Boolean).join('：'))
+  return [
+    '【未处置的交付】待合入的来源会在重叠文件提交或还原后自动重试，冲突和待决定去留的需要处理。收尾时逐项说明结果，不要遗漏。',
+    ...lines,
+    ...(otherCount > 0 ? [`- 本仓库其他任务另有 ${otherCount} 份，属于各自任务，除非用户要求否则不要处理。`] : [])
+  ].join('\n')
+}
+
 /** MCP 模式下的委派结果回灌（零 XML 语法，引导调用 agentdeck_submit_review / agentdeck_read_report / agentdeck_dispatch_worker） */
 export function buildMcpReportFeedback(
   report: string,

@@ -19,7 +19,15 @@
 设置项 `autoMergeToBase` 默认开启（可在「设置 → 调优 → 委派预算」关闭切回仅合入隔离集成分支模式）：
 - **审核 `pass` 即时合入**：领队提交 `agentdeck_submit_review(pass)`（或 Prompt 模式 `<review verdict="pass">`）时，经 `mergeBranchIntoWorkdir` 串行队列立刻将该子单分支合入领队当前工作分支（如 `main`），领队当场即可验证并让后续派单基于最新代码继续；合并成功后归池回收目录并清理已合并子单分支。
 - **收尾兜底**：委派循环结束时，未显式标 `fail` 的 `done` 子单自动兜底合入当前分支；`fail` 废弃单、`failed` 失败单与 `cancelled` 取消单绝不自动合入当前分支（工作分支/现场原样保留）。
-- **Fail-closed 降级与一键重试**：主工作区有未提交改动（脏）时绝不覆写或私自提交用户改动，自动对象库降级合入 `agentdeck/task-<id>`；遇到合并冲突时立刻 `git merge --abort` 保持当前分支干净并保留子单分支（冲突文件清单同步回灌给领队，支持追问队员解冲突后复审翻盘）。任务详情集成横幅提供「合并到 `<目标分支>`」按钮（`tasks:merge-to-base`），主工作区清理或解冲突后可一键重试合入当前分支；已纳入 `npm run smoke:auto-merge` / `npm run smoke:worktrees`。
+- **Fail-closed 降级与重试**：只检查本次交付要写的路径。这些路径在主工作区有未提交或已暂存的改动时，绝不覆写或私自提交，自动对象库降级合入 `agentdeck/task-<id>`；遇到合并冲突时立刻 `git merge --abort` 保持当前分支干净并保留子单分支（冲突文件清单同步回灌给领队，支持追问队员解冲突后复审翻盘）。任务详情集成横幅提供「合并到 `<目标分支>`」按钮（`tasks:merge-to-base`），主工作区清理或解冲突后可一键重试合入当前分支；已纳入 `npm run smoke:auto-merge` / `npm run smoke:worktrees`。
+
+### 待合入队列
+
+`src/main/merge-queue.ts` 按仓库处理已结束任务的待合入记录。任务结束、Git 工作台操作后触发，另每两分钟补查一次；仓库状态与上次相同则跳过。
+
+- **销账**：分支已删除，或内容核对为已合入、无改动的来源移出记录，不删除分支。疑似已合入的留给用户确认，也不自动重试。
+- **重试**：只处理 `integration.retryHeads` 登记的来源，且分支提交须与审核时一致，主仓库须在原目标分支上。按任务完成先后合入。关闭 `autoMergeToBase` 时只销账。
+- **跨轮累计**：新一轮运行不覆盖仍未处置的 `pendingBranches`。执行失败和审核退回的分支记入 `heldBranches`，不自动合入，由用户或领队决定去留。
 
 ### 任务交付核对与手动合入
 

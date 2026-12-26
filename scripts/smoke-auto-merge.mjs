@@ -497,11 +497,12 @@ try {
       leaderScripts: [
         async (cap) => {
           await callTool(cap, 'agentdeck_dispatch_worker', { to: 'DirtyCaseCoder', prompt: '写 from-worker.txt' })
-          // 模拟用户在主工作区留下未提交本地修改
-          fs.writeFileSync(path.join(cap.repo, 'user-wip.txt'), 'do not touch\n')
           return '已派发。'
         },
         async (cap, content) => {
+          // 用户在主工作区留下未提交修改：user-wip.txt 不相关，from-worker.txt 与交付重叠
+          fs.writeFileSync(path.join(cap.repo, 'user-wip.txt'), 'do not touch\n')
+          fs.writeFileSync(path.join(cap.repo, 'from-worker.txt'), 'user draft\n')
           const kids = parseReportChildren(content)
           const rev = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass' })
           check(!rev.isError && rev.payload.merge?.status === 'fallback_dirty', `主工作区脏时降级 fallback_dirty（实际 ${rev.payload.merge?.status}）`)
@@ -514,7 +515,8 @@ try {
     const leader = await runLeader(env, '脏工作区降级与重试')
     check(leader.status === 'done', '领队 done')
     check(fs.readFileSync(path.join(env.repo, 'user-wip.txt'), 'utf8') === 'do not touch\n', '用户未提交改动原封不动')
-    check(!fs.existsSync(path.join(env.repo, 'from-worker.txt')), '脏状态下未强行修改 main 工作区')
+    check(fs.readFileSync(path.join(env.repo, 'from-worker.txt'), 'utf8') === 'user draft\n', '重叠文件保留用户内容，未强行修改 main 工作区')
+    check(Boolean(leader.integration?.retryHeads?.[leader.integration.pendingBranches?.[0]]), '暂缓来源登记了可自动重试的提交')
     check(leader.integration?.mode === 'fallback_dirty' && leader.integration?.pendingBranches?.length === 1, `integration 记录 fallback_dirty 与 pendingBranches（mode=${leader.integration?.mode}）`)
     const integBr = leader.integration.pendingBranches[0]
     check((gitShowOrNull(env.repo, integBr, 'from-worker.txt') ?? '').includes('worker feature'), '降级集成分支完整保存队员成果')
@@ -525,11 +527,10 @@ try {
     const stillDirty = await env.runner.mergeTaskToBase(leader.id)
     check(!stillDirty.ok && stillDirty.dirty === true, '主工作区仍脏时 mergeTaskToBase 拒绝并返回 dirty=true')
 
-    // 用户清理/提交后点一键重试合并 → 成功合入 main 并清理集成分支
-    gitRun(['add', 'user-wip.txt'], env.repo)
-    gitRun(['commit', '-qm', 'user commits wip'], env.repo)
+    // 重叠文件移走后重试 → 成功；不相关的 user-wip.txt 仍未提交也不阻挡
+    fs.rmSync(path.join(env.repo, 'from-worker.txt'))
     const retried = await env.runner.mergeTaskToBase(leader.id)
-    check(retried.ok && retried.targetBranch === 'main', `主工作区干净后 mergeTaskToBase 成功合入 main（error=${retried.error ?? ''}）`)
+    check(retried.ok && retried.targetBranch === 'main', `重叠解除后 mergeTaskToBase 成功合入 main（error=${retried.error ?? ''}）`)
     check(fs.existsSync(path.join(env.repo, 'from-worker.txt')), 'main 工作区已出现 from-worker.txt')
     check(gitRun(['branch', '--list', integBr], env.repo) === '', '合并完成后自动清理降级集成分支')
     const afterRetry = env.store.get(leader.id)
@@ -947,8 +948,8 @@ try {
           return '已派发。'
         },
         async (cap) => {
-          // 制造主工作区脏状态（改动已追踪文件），迫使收尾严格走 fallback_dirty
-          fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'line1\nuser local edit\n')
+          // 制造主工作区脏状态（与交付重叠的本地文件），迫使收尾严格走 fallback_dirty
+          fs.writeFileSync(path.join(cap.repo, 'fb-dirty-feature.txt'), 'user local edit\n')
           await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
           return '已触发降级。'
         },
@@ -962,7 +963,7 @@ try {
     const afterFu = await runFollowUp(env, leader.id, '帮我看看主工作区改动', '13a-降级追问')
     check(countWorktreeBuildEvents(env.store, leader.id) === wtEventsBefore, '13a fallback_dirty 追问零新增 worktree-build 监测')
     check(afterFu.workdir === env.repo && !afterFu.worktree, '13a fallback_dirty 追问保持主仓库工作区不切树')
-    gitRun(['checkout', '--', 'shared.txt'], env.repo)
+    fs.rmSync(path.join(env.repo, 'fb-dirty-feature.txt'))
     const retried = await env.runner.mergeTaskToBase(leader.id)
     const appliedBody = fs.existsSync(path.join(env.repo, 'fb-dirty-feature.txt'))
       ? fs.readFileSync(path.join(env.repo, 'fb-dirty-feature.txt'), 'utf8')

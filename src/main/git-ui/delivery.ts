@@ -244,6 +244,10 @@ async function compare(root: string, base: string, snapshot: string, target: str
   const blob = await blobs(root, result.flatMap(({ change, target }) => [change.before, change.after, target]))
   for (const { file, change, target } of result) {
     if ([change.before, change.after, target].some(e => binary(blob(e)))) file.binary = true
+    // 只有行尾不同时内容已经落地，不算缺失
+    else if (file.state === 'missing' && change.after && target && change.after.mode === target.mode && regular(target)
+      && sameBytes(normalize(blob(change.after)), normalize(blob(target)))
+      && !sameBytes(normalize(blob(change.before)), normalize(blob(target)))) file.state = 'identical'
   }
   const text = result.filter(({ file, change, target }) => file.state === 'missing' && !file.binary
     && change.after && regular(change.before) && regular(change.after) && regular(target))

@@ -291,6 +291,22 @@ try {
     assert.equal(most.files[0].missingLines.length, 3)
     assert.equal((await deliver('half', 30, 15)).verdict, 'partial', '只命中一半仍是未合入')
     assert.equal((await deliver('tiny', 5, 4)).verdict, 'partial', '改动太短不凭重合行放行')
+    // 目标里只是行尾不同，内容已落地；只改行尾的交付仍如实算缺失
+    const eol = async (name, before, delivered, landed) => {
+      e('checkout', '-q', '-b', `${name}-base`, first)
+      put(evolved, `${name}.txt`, before)
+      e('add', '-A'); e('commit', '-qm', `${name} base`)
+      const base = e('rev-parse', 'HEAD')
+      put(evolved, `${name}.txt`, delivered)
+      e('add', '-A'); e('commit', '-qm', `${name} delivery`)
+      const source = e('rev-parse', 'HEAD')
+      e('checkout', '-q', '-b', `${name}-target`, base)
+      put(evolved, `${name}.txt`, landed)
+      e('add', '-A'); e('commit', '-q', '--allow-empty', '-m', `${name} target`)
+      return (await inspectDelivery({ root: evolved, baseSha: base, sourceSha: source, targetSha: e('rev-parse', 'HEAD') })).verdict
+    }
+    assert.equal(await eol('eol', 'old\n', 'new\r\nline\r\n', 'new\nline\n'), 'landed')
+    assert.notEqual(await eol('eolonly', 'same\nline\n', 'same\r\nline\r\n', 'same\nline\n'), 'landed')
   }
   // 稀疏检出外的交付也必须可见。核对只使用临时索引，不扩展 cone。
   g('branch', 'sparse-base', main)

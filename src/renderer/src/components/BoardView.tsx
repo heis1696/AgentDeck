@@ -655,6 +655,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             ? <span className="badge badge-suspended" title={suspendedDetailLabel(task)}>{SUSPENDED_RUNNING_LABEL}</span>
             : <span className="board-running-label">运行中</span>)}
           {workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
+          {!navigationOnly && task.integration?.mode !== 'dismissed' && !!task.integration?.pendingBranches?.length && <span className="badge badge-parked" title={task.integration.note || '重叠的文件提交或还原后会自动重试'}>待合入 {task.integration.pendingBranches.length}</span>}
+          {!navigationOnly && !!task.integration?.heldBranches?.length && <span className="badge badge-meta" title="执行失败或审核退回的分支，需在 Git 任务交付中决定合入或清理">待处理分支 {task.integration.heldBranches.length}</span>}
           {issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}
         </div>
         <div className="board-card-meta">

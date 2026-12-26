@@ -7377,9 +7377,27 @@ export interface WorkdirMergeResult {
   abortFailed?: boolean
   keptConflict?: boolean
   conflictFiles?: string[]
+  /** dirty 时与本次交付重叠的本地改动路径；为空表示整体状态不允许应用 */
+  overlapFiles?: string[]
   targetBranch?: string
   headSha?: string
   message: string
+}
+
+/** 交付路径与本地改动的重叠：同名（忽略大小写）或互为父子目录 */
+function overlappingPaths(touched: readonly string[], local: readonly string[]): string[] {
+  const key = (name: string) => name.replace(/\/$/, '').toLowerCase()
+  const parents = (name: string) => {
+    const out: string[] = []
+    for (let at = name.lastIndexOf('/'); at > 0; at = name.lastIndexOf('/', at - 1)) out.push(name.slice(0, at))
+    return out
+  }
+  const exact = new Set(touched.map(key))
+  const above = new Set([...exact].flatMap(parents))
+  return [...new Set(local)].filter(name => {
+    const value = key(name)
+    return exact.has(value) || above.has(value) || parents(value).some(parent => exact.has(parent))
+  })
 }
 
 async function publishDelivery(root: string, raw: string, patch: string, env: NodeJS.ProcessEnv, timeout: number, validate: () => Promise<WorkdirMergeResult | undefined>): Promise<string | undefined> {
@@ -7489,9 +7507,19 @@ export async function matchesWorkspaceDelivery(dir: string, branch: string, head
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agentdeck-preview-'))
   const env = { ...readOnlyGitEnv(), GIT_INDEX_FILE: path.join(directory, 'index') }
   try {
-    if (!(await runGit(root, ['read-tree', saved], 30000, env)).ok || !(await runGit(root, ['update-index', '--refresh'], 30000, env)).ok) return false
-    const extra = await runGit(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30000, env)
-    return extra.ok && !extra.stdout.split('\0').some(name => name && !isExcludedUntrackedArtifact(name))
+    if (!(await runGit(root, ['read-tree', saved], 30000, env)).ok) return false
+    const refreshed = await runGit(root, ['update-index', '-q', '--refresh'], 30000, env)
+    if (!refreshed.ok && refreshed.code !== 1) return false
+    // 只核对本交付涉及的路径，其他 issue 或用户的改动不影响结论
+    const [delivered, changed, extra] = await Promise.all([
+      runGit(root, ['diff-tree', '-r', '--no-renames', '--name-only', '-z', head, saved, '--'], 30000, env),
+      runGit(root, ['diff-files', '--no-ext-diff', '--name-only', '-z', '--'], 30000, env),
+      runGit(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30000, env)
+    ])
+    if (!delivered.ok || !changed.ok || !extra.ok) return false
+    const names = (raw: string) => raw.split('\0').filter(Boolean)
+    const touched = names(delivered.stdout)
+    return touched.length > 0 && !overlappingPaths(touched, [...names(changed.stdout), ...names(extra.stdout)]).length
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
   }
@@ -7570,11 +7598,16 @@ export async function mergeBranchIntoWorkdir(
     const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agentdeck-apply-'))
     const env = { ...readOnlyGitEnv(), GIT_INDEX_FILE: path.join(directory, 'index') }
     const privateGit = (args: string[]) => runGit(root, [...gitPerfArgs(false), ...args], timeout, env, true)
-    const dirty = () => refuse('工作区或暂存区有其他改动，已停止应用', { targetBranch, dirty: true })
+    const dirty = (files: string[] = []) => refuse(files.length
+      ? `工作区中 ${files.slice(0, 5).join('、')}${files.length > 5 ? ` 等 ${files.length} 个文件` : ''} 有未提交改动，与本次交付重叠，已停止应用`
+      : '工作区或暂存区有其他改动，已停止应用', { targetBranch, dirty: true, ...(files.length ? { overlapFiles: files } : {}) })
+    const names = (raw: string) => raw.split('\0').filter(Boolean)
+    // 本次交付要写的路径。普通工作区只要求这些路径没有别人的改动，托管集成树仍要求整体干净。
+    let touched: string[] = []
     try {
       const current = async () => {
         const [staged, merge, unchanged] = await Promise.all([
-          runGit(root, ['diff', '--quiet', '--cached', '--no-ext-diff', headBefore, '--'], timeout, readOnlyGitEnv()),
+          runGit(root, ['diff', '--cached', '--no-ext-diff', '--no-renames', '--name-only', '-z', headBefore, '--'], timeout, readOnlyGitEnv()),
           runGit(root, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv()),
           refsStillCurrent()
         ])
@@ -7582,19 +7615,38 @@ export async function mergeBranchIntoWorkdir(
           return refuse('来源、目标或交付快照已变化，请重新审查', { targetBranch, stale: true })
         }
         if (merge.code !== 1) return refuse('检测到其他合并操作，请检查工作区', { targetBranch, stale: true })
-        return staged.ok ? undefined : dirty()
+        if (!staged.ok) return dirty()
+        const stagedPaths = names(staged.stdout)
+        if (managed) return stagedPaths.length ? dirty(stagedPaths) : undefined
+        const overlap = overlappingPaths(touched, stagedPaths)
+        return overlap.length ? dirty(overlap) : undefined
+      }
+      const localChanges = async (): Promise<string[] | undefined> => {
+        const refreshed = await privateGit(['update-index', '-q', '--refresh'])
+        if (!refreshed.ok && refreshed.code !== 1) return undefined
+        const [changed, untracked] = await Promise.all([
+          privateGit(['diff-files', '--no-ext-diff', '--name-only', '-z', '--']),
+          privateGit(['ls-files', '--others', '--exclude-standard', '-z'])
+        ])
+        if (!changed.ok || !untracked.ok) return undefined
+        return [...names(changed.stdout), ...names(untracked.stdout).filter(name => !isExcludedUntrackedArtifact(name))]
       }
       const initialFailure = await current()
       if (initialFailure) return initialFailure
       if (!(await privateGit(['read-tree', previous])).ok) return dirty()
-      if (!(await privateGit(['update-index', '--refresh'])).ok) {
-        const clean = saved && await worktreeDirty(root)
-        if (!clean || !clean.ok || clean.dirty) return dirty()
-        previous = headBefore
-        if (!(await privateGit(['read-tree', previous])).ok || !(await privateGit(['update-index', '--refresh'])).ok) return dirty()
+      let local = await localChanges()
+      if (!local) return dirty()
+      if (local.length && saved) {
+        // 上次交付已被用户整体还原：改以 HEAD 为起点
+        const clean = await worktreeDirty(root)
+        if (clean.ok && !clean.dirty) {
+          previous = headBefore
+          if (!(await privateGit(['read-tree', previous])).ok) return dirty()
+          local = await localChanges()
+          if (!local) return dirty()
+        }
       }
-      const untracked = await privateGit(['ls-files', '--others', '--exclude-standard', '-z'])
-      if (!untracked.ok || untracked.stdout.split('\0').some(name => name && !isExcludedUntrackedArtifact(name))) return dirty()
+      if (managed && local.length) return dirty(local)
       if (await isBranchAncestor(root, sourceHead, previous)) {
         return { ok: true, advanced: false, conflict: false, dirty: false, targetBranch, headSha: headBefore, deliverySha: previous, message: '' }
       }
@@ -7621,6 +7673,9 @@ export async function mergeBranchIntoWorkdir(
       if (!modes.ok || /(?:^|\0):(?:160000 |\d{6} 160000 )/.test(modes.stdout)) {
         return refuse('无法安全应用子模块指针或核对文件类型，已保留来源', { targetBranch, stale: true })
       }
+      touched = modes.stdout.split('\0').filter((_, index) => index % 2 === 1)
+      const overlap = overlappingPaths(touched, local)
+      if (overlap.length) return dirty(overlap)
       if (!beforeTree || await hasUnsafeCheckoutOverlap(root, beforeTree, tree, timeout, env)) return dirty()
       const changed = tree !== beforeTree
       const patch = path.join(directory, 'delivery.patch')

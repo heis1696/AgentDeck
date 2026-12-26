@@ -65,6 +65,7 @@ import { resolveHotState } from './hot/resolve'
 import { clearPointer, readPointer } from './hot/pointer'
 import { HotUpdater } from './hot/updater'
 import { sweepOldShellDirs } from './hot/shell'
+import { MergeQueue } from './merge-queue'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
 import { registerElectronNetFetch } from './net-fetch'
@@ -85,6 +86,8 @@ let store: TaskStore
 let backgroundTaskStore: BackgroundTaskStore | null = null
 let runner: TaskRunner
 let gitWorkbench: GitWorkbenchService | undefined
+let mergeQueue: MergeQueue | undefined
+let mergeQueueTimer: ReturnType<typeof setInterval> | undefined
 let issueStore: IssueStore
 let goalStore: GoalStore
 let goalController!: GoalController
@@ -1370,7 +1373,20 @@ const initMain = async (): Promise<void> => {
       }
     })
     gitWorkbench.onOutput(entry => mainWindow?.webContents.send('git-ui:output', entry))
-    gitWorkbench.onChanged(event => mainWindow?.webContents.send('git-ui:changed', event))
+    gitWorkbench.onChanged(event => {
+      mainWindow?.webContents.send('git-ui:changed', event)
+      mergeQueue?.schedule()
+    })
+    mergeQueue = new MergeQueue({
+      store,
+      enabled: () => settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase ?? true,
+      merge: (taskId, options) => runner.mergeTaskToBase(taskId, options),
+      pushTask: taskId => runner.pushTask(taskId)
+    })
+    mergeQueue.schedule()
+    // 用户在终端或编辑器里提交、还原文件时没有应用内事件，定时补查
+    mergeQueueTimer = setInterval(() => mergeQueue?.schedule(), 2 * 60 * 1000)
+    mergeQueueTimer.unref?.()
     gitWorkbench.onFetchAllProgress(event => mainWindow?.webContents.send('git-ui:fetch-all-progress', event))
     previewServer = new PreviewStaticServer()
     devServerManager = new DevServerManager({
@@ -1503,8 +1519,11 @@ app.on('before-quit', (event) => {
   const workbenchDispose = gitWorkbench?.dispose()
   if (automationTimer) clearInterval(automationTimer)
   if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
+  if (mergeQueueTimer) clearInterval(mergeQueueTimer)
+  const mergeQueueDispose = mergeQueue?.dispose()
   hotUpdater?.stop()
   void (async () => {
+    try { await mergeQueueDispose } catch {}
     try { await workbenchDispose } catch { /* 清理失败不阻断退出 */ }
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
     if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()

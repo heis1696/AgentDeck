@@ -10,6 +10,7 @@ import { findOutOfScopePaths, normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from 
 import {
   RunBaseMergeTracker,
   buildAutoMergeIntegrationInfo,
+  carryPendingIntegration,
   mergeChildToBase,
   retryPendingIntegrationBranchToBase,
   type ReviewMergeOutcome
@@ -1793,6 +1794,7 @@ async function finalizeDelegationSession(
     let idx = 0
     let skippedFailCount = 0
     let skippedFailedCount = 0
+    const heldBranches: NonNullable<IntegrationInfo['heldBranches']> = []
     for (const cid of new Set(allChildren)) {
       idx++
       // P-2 R6-5：observe 模式收编的跨跨度交付绝不进入收尾自动直合候选
@@ -1806,11 +1808,13 @@ async function finalizeDelegationSession(
       const priorVerdict = reviewVerdicts.get(cid)
       if (priorVerdict?.verdict === 'fail') {
         skippedFailCount++
+        if (c.worktree?.branch) heldBranches.push({ branch: c.worktree.branch, reason: 'rejected', taskId: cid })
         note(`单 #${idx} 审核为 fail（废弃单）不并入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
         continue
       }
       if (c.status !== 'done') {
         skippedFailedCount++
+        if (c.worktree?.branch) heldBranches.push({ branch: c.worktree.branch, reason: 'failed', taskId: cid })
         note(`单 #${idx} 状态为 ${c.status}，不自动合入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
         continue
       }
@@ -1887,6 +1891,9 @@ async function finalizeDelegationSession(
         }
       }
     }
+    // 上一轮仍未处置的来源与本轮退回、失败的单一并留在记录里
+    if (integrationRecord && heldBranches.length) integrationRecord = { ...integrationRecord, heldBranches }
+    integrationRecord = carryPendingIntegration(store.get(taskId)?.integration, integrationRecord, mergeTracker)
   } else if (hasRepo && task.workdir && baseBranch && allChildren.length) {
     const childIdentity = (child: Task): TaskExpectation => {
       const owner = effectiveDelegateOwner(child)
