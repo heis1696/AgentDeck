@@ -11,6 +11,7 @@ import {
   Maximize2,
   Minimize2,
   Plug,
+  Power,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -71,6 +72,7 @@ export interface AgentStudioProps {
   onSave: () => void
   onExportMd: (agent: AgentInfo) => void
   onToggleLock: (agent: AgentInfo) => void
+  onToggleEnabled: (agent: AgentInfo, disabled: boolean) => void
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onApplyPatchAndSave: (patch: Partial<AgentInfo>) => Promise<void>
   onConvertFailureToMemory: (workerName: string, note: string, childTitle: string) => Promise<void>
@@ -103,6 +105,7 @@ export function AgentStudio({
   onSave,
   onExportMd,
   onToggleLock,
+  onToggleEnabled,
   onRestorePrototype,
   onApplyPatchAndSave,
   onConvertFailureToMemory,
@@ -324,6 +327,29 @@ export function AgentStudio({
                   </label>
                 </div>
               </div>
+
+              {!isSys && !isNew && (
+                <div className="as-toggle-row">
+                  <div className="as-toggle-copy">
+                    <div className="as-toggle-title">
+                      <Power size={13} />
+                      参与协作（启用后领队才能看到并派单给它）
+                    </div>
+                    <div className="as-toggle-desc">
+                      关闭后保留它和领队之间的编制关系，但所有领队都看不到、派不到、借不到它，也不能向它咨询；重新开启即恢复。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={!draft.disabled}
+                    aria-label="切换启用状态"
+                    className={`as-switch ${draft.disabled ? '' : 'is-on'}`}
+                    disabled={!canWriteAgents}
+                    onClick={() => onToggleEnabled(draft, !draft.disabled)}
+                  />
+                </div>
+              )}
 
               {!isSys && draft.derivedFrom && !isNew && (
                 <div className="as-toggle-row">

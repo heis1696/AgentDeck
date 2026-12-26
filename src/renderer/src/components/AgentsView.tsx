@@ -11,6 +11,7 @@ import {
   subscribeAgentGroupsUpdated,
   subscribeAgentsUpdated,
   toggleAgentLock,
+  toggleAgentEnabled,
   toggleLeaderPrototype,
   workspaceMemoryUpsert,
   type AgentGroup,
@@ -1179,6 +1180,21 @@ export function AgentsView() {
     ui.toast.success(!a.locked ? `已锁定「${a.name}」` : `已解锁「${a.name}」`)
   }
 
+  const handleToggleEnabled = async (a: Agent, disabled: boolean) => {
+    const res = await toggleAgentEnabled(a.id, disabled)
+    if (!res.ok) return ui.toast.error(res.error ?? '切换启用状态失败')
+    if (res.agents) {
+      agentsSnapshotRef.current = res.agents
+      setAgents(res.agents)
+    }
+    const refreshed = editing?.id === a.id ? res.agents?.find((item) => item.id === a.id) : undefined
+    if (refreshed) {
+      setEditing((prev) => (prev ? { ...prev, disabled: refreshed.disabled } : prev))
+      setEditingOriginal((prev) => (prev ? { ...prev, disabled: refreshed.disabled } : prev))
+    }
+    ui.toast.success(disabled ? `已停用「${a.name}」，领队将看不到它` : `已启用「${a.name}」`)
+  }
+
   const handleRestorePrototype = async (leaderId: string, protoId: string) => {
     const res = await toggleLeaderPrototype(leaderId, protoId, true)
     if (!res.ok) {
@@ -1383,6 +1399,7 @@ export function AgentsView() {
           onSave={() => void commitEditing()}
           onExportMd={(a) => void exportMd(a)}
           onToggleLock={(a) => void handleToggleLock(a)}
+          onToggleEnabled={(a, disabled) => void handleToggleEnabled(a, disabled)}
           onRestorePrototype={(lid, pid) => void handleRestorePrototype(lid, pid)}
           onApplyPatchAndSave={handleApplyPatchAndSave}
           onConvertFailureToMemory={convertFailureToMemory}
@@ -1445,6 +1462,7 @@ export function AgentsView() {
               onReloadAgents={() => void loadAgents()}
               onOpenStudio={openStudio}
               onToggleLock={(a) => void handleToggleLock(a)}
+              onToggleEnabled={(a, disabled) => void handleToggleEnabled(a, disabled)}
               onRestorePrototype={(lid, pid) => void handleRestorePrototype(lid, pid)}
               onExportMd={(a) => void exportMd(a)}
               onDeleteAgent={(id) => void removeAgent(id)}

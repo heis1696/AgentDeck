@@ -191,6 +191,8 @@ export interface AgentInfo {
   workspaceKeys?: string[]
   /** 用户锁定标记（true 时领队不可再自动改写或退役） */
   locked?: boolean
+  /** 用户停用标记（true 时保留编制但不参与协作：领队看不到、派不到、借不到，也不可被咨询） */
+  disabled?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
   /** 按需会话级挂载的 MCP 服务器名称列表 */
@@ -844,6 +846,8 @@ export interface AgentDeckApi {
     rollback?: (agentId: string, revisionId: string) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
     /** 锁定或解锁队员（防止领队自动修改/退役） */
     toggleLock?: (agentId: string, locked: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
+    /** 启用/停用队员（停用后领队看不到、派不到该成员，编制关系保留） */
+    toggleEnabled?: (agentId: string, disabled: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
     /** 恢复或停用领队名下的通用原型 */
     togglePrototype?: (leaderId: string, prototypeId: string, active: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
     /** 自定义分组：列表（Optional for compatibility with an older preload during renderer hot updates.） */

@@ -31,6 +31,7 @@ import {
   type WorkerReviewRecord,
   type WorkerReviewSummary
 } from '../shared/team-evolution'
+import { isAgentDisabled } from '../shared/team-evolution'
 import { atomicWriteJson } from './persistence'
 import type { Agent } from './agents'
 
@@ -402,7 +403,7 @@ export class TeamEvolutionService {
     const q = query.trim().toLowerCase()
     if (!q) return undefined
     const subSet = new Set(leader.subordinates ?? [])
-    const subs = team.filter((a) => subSet.has(a.id))
+    const subs = team.filter((a) => subSet.has(a.id) && !isAgentDisabled(a))
     return subs.find((a) => a.id.toLowerCase() === q) ?? subs.find((a) => a.name.toLowerCase() === q)
   }
 
@@ -415,7 +416,7 @@ export class TeamEvolutionService {
     const leader = team.find((a) => a.id === leaderId)
     if (!leader) return { ok: false, error: '当前领队不存在于名册中' }
     const subIds = new Set(leader.subordinates ?? [])
-    let targets = team.filter((a) => subIds.has(a.id) && !isSystemAgent(a))
+    let targets = team.filter((a) => subIds.has(a.id) && !isSystemAgent(a) && !isAgentDisabled(a))
     if (workerQuery?.trim()) {
       const hit = this.findLeaderSub(leader, team, workerQuery)
       if (!hit) return { ok: false, error: `未在你名下找到队员 "${workerQuery.trim()}"` }

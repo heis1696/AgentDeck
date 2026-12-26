@@ -186,6 +186,22 @@ export function registerCatalogIpc(ctx: IpcContext) {
     if (typeof locked !== 'boolean') return { ok: false, error: 'locked 必须是布尔值' }
     return ctx.teamEvolution.toggleLock(parseId(agentId, 'agentId'), locked)
   })
+  ipcMain.handle('agents:toggle-enabled', (_e, agentId: unknown, disabled: unknown) => {
+    const id = parseId(agentId, 'agentId')
+    if (typeof disabled !== 'boolean') return { ok: false, error: 'disabled 必须是布尔值' }
+    const target = ctx.agents.find((agent) => agent.id === id)
+    if (!target) return { ok: false, error: '目标 Agent 不存在' }
+    // 停用只影响领队侧可见性：保留编制关系（subordinates/consultants 不动），启用即恢复
+    ctx.agents = saveAgents(ctx.agents.map((agent) => {
+      if (agent.id !== id) return agent
+      const next = { ...agent }
+      if (disabled) next.disabled = true
+      else delete next.disabled
+      return next
+    }))
+    ctx.broadcastAgents?.(ctx.agents)
+    return { ok: true, agents: ctx.agents }
+  })
   ipcMain.handle('agents:toggle-prototype', (_e, leaderId: unknown, prototypeId: unknown, active: unknown) => {
     if (!ctx.teamEvolution) return { ok: false, error: '团队自进化服务未初始化' }
     if (typeof active !== 'boolean') return { ok: false, error: 'active 必须是布尔值' }

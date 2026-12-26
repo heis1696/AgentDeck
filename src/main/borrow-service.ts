@@ -112,6 +112,8 @@ export function resolveBorrowableAgents(
   for (const candidate of team) {
     if (!candidate.id || candidate.id === me?.id) continue
     if (isSystemAgent(candidate)) continue
+    // 用户停用的成员对所有领队不可见：不进可借调编外名单
+    if (candidate.disabled === true) continue
     if (activeSubIds.has(candidate.id)) continue
     if (opts.availableBackends && !opts.availableBackends.has(candidate.backend)) continue
     if (candidate.workspaceKeys?.length) {

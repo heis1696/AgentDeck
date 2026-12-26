@@ -139,6 +139,7 @@ export function RelationPicker({
                     <span className="as-cand-name">
                       <span className="as-cand-name-text">{a.name}</span>
                       {alsoCon && <span className="as-overlap-tag">同为专员</span>}
+                      {a.disabled && <span className="as-overlap-tag">已停用</span>}
                     </span>
                     <span className="as-cand-meta">
                       {a.backend}{a.model ? ` · ${a.model}` : ''}
@@ -228,6 +229,7 @@ export function RelationPicker({
                     <span className="as-cand-name">
                       <span className="as-cand-name-text">{a.name}</span>
                       {alsoSub && <span className="as-overlap-tag">同为队员</span>}
+                      {a.disabled && <span className="as-overlap-tag">已停用</span>}
                       {a.sharedWorkspace && <span className="as-readonly-tag">只读</span>}
                     </span>
                     <span className="as-cand-meta">

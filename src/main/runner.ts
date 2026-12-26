@@ -5617,7 +5617,9 @@ export class TaskRunner {
       if (isRestrictedHost || isInvestigation || task.backend === 'dsh') return false
       const liveTeam = this.getTeam?.() ?? []
       const liveMe = liveTeam.find((a) => a.id === task.agentId)
-      const liveSubs = (liveMe?.subordinates ?? []).map((id) => liveTeam.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
+      const liveSubs = (liveMe?.subordinates ?? [])
+        .map((id) => liveTeam.find((a) => a.id === id))
+        .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(liveMe, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
       const hasIssueTempSubs = !!this.borrowService && !task.parentTaskId
         && this.borrowService.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
       if (liveSubs.length > 0 || hasIssueTempSubs || this.delegateLedger.seenKeyCount(taskId) > 0 || this.delegateLedger.hasPendingSpawns(taskId)) return true

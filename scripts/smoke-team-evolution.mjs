@@ -207,6 +207,17 @@ try {
       '工作区专属分身仅在匹配仓库活跃，停用的通用原型已隐藏'
     )
 
+    // 用户停用开关：disabled 归一化保真，且仍在编制里的停用成员对领队不可见
+    const disabledWorker = agentsMod.normalizeAgent({ ...wsClone.worker, disabled: true })
+    const enabledAgain = agentsMod.normalizeAgent({ ...disabledWorker, disabled: false })
+    check(
+      disabledWorker?.disabled === true
+      && enabledAgain?.disabled === undefined
+      && !sharedEvoMod.isSubordinateActiveForLeader(leadRef, disabledWorker, keyAWt)
+      && sharedEvoMod.isSubordinateActiveForLeader(leadRef, enabledAgain, keyAWt),
+      'disabled=true 归一化保真，停用成员即使仍在领队名下也不活跃'
+    )
+
     // 退役最后一个全局替代者 -> 通用原型自动恢复启用
     const retired = await svc.retireWorker('ag_lead', 'Codex·测试', { reason: '不再需要' })
     check(

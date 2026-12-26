@@ -47,6 +47,8 @@ export interface Agent {
   workspaceKeys?: string[]
   /** 用户锁定标记（true 时领队不可再自动改写或退役） */
   locked?: boolean
+  /** 用户停用标记（true 时保留编制但不参与协作：领队看不到、派不到、借不到，也不可被咨询） */
+  disabled?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
   /** 按需会话级挂载的 MCP 服务器名称列表（引用共享目录 mcp/<name>.mcp.json） */
@@ -117,6 +119,7 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(ownerLeaderId ? { ownerLeaderId } : {}),
     ...(workspaceKeys?.length ? { workspaceKeys } : {}),
     ...(raw.locked === true ? { locked: true } : {}),
+    ...(raw.disabled === true ? { disabled: true } : {}),
     ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
     ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
     ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim().slice(0, 64) } : {})

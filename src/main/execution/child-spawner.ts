@@ -1312,7 +1312,9 @@ export class ChildSpawner {
     if (!this.store.matches(taskId, expected)) return null
     const team = this.getTeam?.() ?? []
     const me = team.find((agent) => agent.id === task.agentId)
-    const subs = (me?.subordinates ?? []).map((id) => team.find((agent) => agent.id === id)).filter(Boolean) as AgentLike[]
+    const subs = (me?.subordinates ?? [])
+      .map((id) => team.find((agent) => agent.id === id))
+      .filter((agent): agent is AgentLike => !!agent && isSubordinateActiveForLeader(me, agent, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
     const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs) ?? []
     if (extraSubs.length) subs.push(...extraSubs)
     let target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())

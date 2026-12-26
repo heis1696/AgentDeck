@@ -397,6 +397,8 @@ const api: AgentDeckApi = {
       invoke('agents:toggle-lock', agentId, locked),
     togglePrototype: (leaderId: string, prototypeId: string, active: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
       invoke('agents:toggle-prototype', leaderId, prototypeId, active),
+    toggleEnabled: (agentId: string, disabled: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
+      invoke('agents:toggle-enabled', agentId, disabled),
     groupsList: (): Promise<AgentGroup[]> => invoke('agents:groups-list'),
     groupsSave: (list: AgentGroup[]): Promise<AgentGroup[]> => invoke('agents:groups-save', list) as Promise<AgentGroup[]>,
     groupsNewId: (): Promise<string> => invoke('agents:groups-new-id'),

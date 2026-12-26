@@ -434,6 +434,10 @@ export function toggleAgentLock(agentId: string, locked: boolean): Promise<{ ok:
   const fn = bridge?.agents?.toggleLock
   return typeof fn === 'function' ? fn(agentId, locked) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持锁定（请重启以加载新版 preload）' })
 }
+export function toggleAgentEnabled(agentId: string, disabled: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> {
+  const fn = bridge?.agents?.toggleEnabled
+  return typeof fn === 'function' ? fn(agentId, disabled) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持启用开关（请重启以加载新版 preload）' })
+}
 export function toggleLeaderPrototype(leaderId: string, prototypeId: string, active: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> {
   const fn = bridge?.agents?.togglePrototype
   return typeof fn === 'function' ? fn(leaderId, prototypeId, active) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持原型开关（请重启以加载新版 preload）' })

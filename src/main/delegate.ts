@@ -87,6 +87,7 @@ import {
 import type { PersistedReportCopyInfo } from './execution/feedback-store'
 import { newFeedbackId } from './execution/feedback-pipeline'
 import { currentGitChanges } from '../shared/git-snapshot'
+import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import type { McpActiveReportEntry } from './mcp-delegation-server'
 
 // 拒因摘录标记、回灌界与协议字面量转义由提示词/预算纯模块单源定义；此处转出口供 runner/smoke 沿用旧导入路径
@@ -554,6 +555,8 @@ export interface AgentLike {
   ownerLeaderId?: string
   workspaceKeys?: string[]
   locked?: boolean
+  /** 用户停用标记：true 时领队看不到、派不到、借不到，也不可被咨询 */
+  disabled?: boolean
   /** 运行期临时叠加：true 表示该成员经人工批准成为当前 Issue 内的临时借调队员（非全局永久编制） */
   temporaryForIssue?: boolean
   /** 运行期临时叠加：本 Issue 获批的临时借调权限上限（readonly / edit） */
@@ -2355,7 +2358,9 @@ export async function createDelegationSession(
     && child.worktree.ownerTaskId === child.id
     && sameWorktreePath(child.worktree.path, child.workdir)
   const me = team.find((a) => a.id === task.agentId)
-  const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter(Boolean) as AgentLike[]
+  const subs = (me?.subordinates ?? [])
+    .map((id) => team.find((a) => a.id === id))
+    .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
   const extraSubs = ctx.getExtraSubordinates?.(task, me, subs) ?? []
   if (extraSubs.length) subs.push(...extraSubs)
 

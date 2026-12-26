@@ -6,6 +6,7 @@ import {
   Lock,
   MessageCircle,
   Pencil,
+  Power,
   Sparkles,
   Unlock,
   X,
@@ -40,6 +41,7 @@ export interface AgentCardProps {
   deleting: boolean
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
   onToggleLock: (agent: AgentInfo) => void
+  onToggleEnabled: (agent: AgentInfo, disabled: boolean) => void
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: AgentInfo) => void
   onDelete: (id: string) => void
@@ -95,6 +97,7 @@ export function AgentCard({
   deleting,
   onOpenStudio,
   onToggleLock,
+  onToggleEnabled,
   onRestorePrototype,
   onExportMd,
   onDelete,
@@ -239,6 +242,11 @@ export function AgentCard({
                 {group.name}
               </span>
             )}
+            {agent.disabled && (
+              <span className="tm-lock-flag" title="已停用：领队看不到、派不到该成员">
+                <Power size={11} />
+              </span>
+            )}
             {agent.locked && (
               <span className="tm-lock-flag" title="已锁定（领队不可自动调优或退役）">
                 <Lock size={11} />
@@ -267,6 +275,19 @@ export function AgentCard({
             onMoveToGroup={(targetGroupId) => onMoveToGroup(agent.id, targetGroupId)}
             onOpenManager={onOpenGroupManager}
           />
+        )}
+        {!isSystemAgent(agent) && (
+          <button
+            type="button"
+            className="tm-act"
+            aria-pressed={Boolean(agent.disabled)}
+            aria-label={agent.disabled ? `启用「${agent.name}」` : `停用「${agent.name}」`}
+            title={agent.disabled ? '已停用（点此启用）：领队目前看不到它' : '点击停用：保留编制，但领队看不到、派不到它'}
+            disabled={!canWrite}
+            onClick={() => onToggleEnabled(agent, !agent.disabled)}
+          >
+            <Power size={13} />
+          </button>
         )}
         {agent.derivedFrom && (
           <button

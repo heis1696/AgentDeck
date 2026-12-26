@@ -125,14 +125,21 @@ export function deriveWorkspaceKeySync(workdir?: string, repoDir?: string): stri
 
 /**
  * 判定队员当前是否对领队处于活跃可派状态：
+ * - 若队员被用户停用（disabled=true），返回 false：即便仍在领队名下，领队也看不到、派不到它；
  * - 若该队员（通用原型）在领队的 mutedPrototypes 中，返回 false；
  * - 若该队员绑定了工作区作用域（workspaceKeys 非空），仅当当前 workspaceKey 命中时返回 true。
  */
+/** 队员是否被用户停用：停用成员对所有领队不可见、不可派、不可借、不可咨询 */
+export function isAgentDisabled(agent: { disabled?: boolean } | undefined): boolean {
+  return agent?.disabled === true
+}
+
 export function isSubordinateActiveForLeader(
   leader: { mutedPrototypes?: ReadonlyArray<string> } | undefined,
-  sub: { id: string; derivedFrom?: string; workspaceKeys?: ReadonlyArray<string> },
+  sub: { id: string; derivedFrom?: string; workspaceKeys?: ReadonlyArray<string>; disabled?: boolean },
   workspaceKey?: string
 ): boolean {
+  if (isAgentDisabled(sub)) return false
   if (leader?.mutedPrototypes?.includes(sub.id)) return false
   if (sub.workspaceKeys && sub.workspaceKeys.length > 0) {
     if (!workspaceKey) return false

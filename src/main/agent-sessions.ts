@@ -427,7 +427,7 @@ export class AgentSessionRegistry {
       (excludeAgentId ? agents.find((agent) => agent.id === excludeAgentId)?.subordinates ?? [] : [])
     )
     return agents.find((agent) => {
-      if (agent.id === excludeAgentId || subordinateIds.has(agent.id)) return false
+      if (agent.id === excludeAgentId || subordinateIds.has(agent.id) || agent.disabled === true) return false
       return isCaptainLike(agent) && (
         agent.id.toLowerCase() === needle ||
         agent.name.toLowerCase() === needle ||

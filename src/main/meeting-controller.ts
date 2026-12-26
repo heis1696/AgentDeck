@@ -45,6 +45,7 @@ import { isSessionInvalidError } from './session-errors'
 import type { TaskStore } from './store'
 import type { Task } from '../shared/types'
 import { isSystemAgent } from '../shared/triage'
+import { isSubordinateActiveForLeader } from '../shared/team-evolution'
 import {
   MEETING_FOCUS_MAX_CHARS,
   type Meeting,
@@ -2086,7 +2087,10 @@ export class MeetingController {
   private investigatorNames(agentId: string): string[] {
     const agents = this.getAgents()
     const me = agents.find((agent) => agent.id === agentId)
-    return (me?.subordinates ?? []).map((id) => agents.find((agent) => agent.id === id)?.name).filter((name): name is string => !!name)
+    return (me?.subordinates ?? [])
+      .map((id) => agents.find((agent) => agent.id === id))
+      .filter((sub): sub is typeof sub & { name: string } => !!sub && isSubordinateActiveForLeader(me, sub))
+      .map((sub) => sub.name)
   }
 
   private transportFor(agentId: string): 'mcp' | 'prompt' {

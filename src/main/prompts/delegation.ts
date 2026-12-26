@@ -63,7 +63,7 @@ export function resolveConsultTargets(
     for (const id of agent.consultants) {
       if (!id || id === agent.id || seen.has(id)) continue
       const candidate = team.find((a) => a.id === id)
-      if (!candidate || isSystemAgent(candidate)) continue
+      if (!candidate || isSystemAgent(candidate) || candidate.disabled === true) continue
       seen.add(id)
       out.push(candidate)
     }
@@ -72,7 +72,7 @@ export function resolveConsultTargets(
   if (opts?.explicitOnly) return []
   const subordinateIds = new Set([...(agent.subordinates ?? []), ...(opts?.subs ?? []).map((a) => a.id)])
   return team.filter((a) => {
-    if (a.id === agent.id || a.backend.toLowerCase() === 'dsh' || subordinateIds.has(a.id) || isSystemAgent(a)) return false
+    if (a.id === agent.id || a.disabled === true || a.backend.toLowerCase() === 'dsh' || subordinateIds.has(a.id) || isSystemAgent(a)) return false
     return isCaptainLike(a)
   })
 }
