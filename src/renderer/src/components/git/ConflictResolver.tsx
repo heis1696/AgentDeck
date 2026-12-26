@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Check, ExternalLink } from 'lucide-react'
 import type { GitConflictMarker, GitConflictVersionsData, GitUiDiffData, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { GitDiffViewer } from './GitDiffViewer'
@@ -179,9 +180,9 @@ export function ConflictResolver({ status, files, disabled, oursHint = '（当�
             onClick={() => setTab('current')}>当前文件</button>
         </div>
         <span className="gw-spacer" />
-        <button type="button" className="gw-btn gw-btn-sm" disabled={disabled} title="用系统默认编辑器打开此文件" onClick={() => onOpenFile(selected)}>打开文件</button>
+        <button type="button" className="gw-btn gw-btn-sm" disabled={disabled} title="用系统默认编辑器打开此文件" onClick={() => onOpenFile(selected)}><ExternalLink size={13} aria-hidden="true" />打开文件</button>
         <button type="button" className="gw-btn gw-btn-sm" disabled={disabled || !selected}
-          title="如果已在此文件中改好冲突，点此加入暂存区并标记已解决" onClick={() => onMarkResolved(selected)}>标记已解决</button>
+          title="如果已在此文件中改好冲突，点此加入暂存区并标记已解决" onClick={() => onMarkResolved(selected)}><Check size={13} aria-hidden="true" />标记已解决</button>
       </div>
       {tab === 'versions'
         ? data

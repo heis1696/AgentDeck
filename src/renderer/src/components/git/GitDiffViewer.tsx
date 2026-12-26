@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, History, Search, WrapText } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Columns2, Copy, History, Minus, Plus, RotateCcw, Rows2, Search, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
 import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
@@ -10,6 +10,9 @@ type Cell = {
   kind: SideBySideCellKind | 'meta'
   text: string
   number?: number
+  /** 统一视图的旧行号与新行号 */
+  oldNo?: number
+  newNo?: number
   hunkIndex?: number
   lineIndex?: number
 }
@@ -26,12 +29,17 @@ function diffRows(diff: string, split: boolean): Row[] {
   let hunkIndex = 0
   let currentHunk = -1
   let hunkLineIdx = 0
+  let oldNo = 0
+  let newNo = 0
   const lines = splitDiffLines(diff)
   return lines.map(text => {
     const hunk = text.startsWith('@@')
-    const indexedHunk = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text)
+    const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
+    const indexedHunk = !!range
     if (hunk) {
       inHunk = true
+      oldNo = range ? Number(range[1]) : 0
+      newNo = range ? Number(range[2]) : 0
       if (indexedHunk) {
         currentHunk = hunkIndex
         hunkLineIdx = 0
@@ -50,10 +58,12 @@ function diffRows(diff: string, split: boolean): Row[] {
       const idx = hunkLineIdx++
       if (kind === 'add' || kind === 'del') lineIndex = idx
     }
+    const numbered = currentHunk >= 0 && kind !== 'meta'
+    const numbers = numbered ? { oldNo: kind === 'add' ? undefined : oldNo++, newNo: kind === 'del' ? undefined : newNo++ } : {}
     return {
       hunk,
       hunkIndex: indexedHunk ? hunkIndex++ : undefined,
-      cells: [{ kind, text, ...(lineIndex !== undefined ? { hunkIndex: currentHunk, lineIndex } : {}) }]
+      cells: [{ kind, text, ...numbers, ...(lineIndex !== undefined ? { hunkIndex: currentHunk, lineIndex } : {}) }]
     }
   })
 }
@@ -83,8 +93,13 @@ function useHighlight(rows: Row[], file: string, split: boolean) {
   return colors
 }
 
+const layoutKey = 'agentdeck:git-workbench:diff-layout'
+function readPreferSplit() {
+  try { return window.localStorage.getItem(layoutKey) === 'split' } catch { return false }
+}
+
 export function GitDiffViewer({
-  data, hint, initialSplit = true, canApplyHunk = false, canApplyLines = false, hunkBusy = false,
+  data, hint, initialSplit, canApplyHunk = false, canApplyLines = false, hunkBusy = false,
   onApplyHunk, onApplyLines, canBlame = false, onOpenBlame
 }: {
   data?: GitUiDiffData
@@ -98,7 +113,11 @@ export function GitDiffViewer({
   canBlame?: boolean
   onOpenBlame?: () => void
 }) {
-  const [preferSplit, setPreferSplit] = useState(initialSplit)
+  const [preferSplit, setPreferSplit] = useState(() => initialSplit ?? readPreferSplit())
+  function chooseLayout(next: boolean) {
+    setPreferSplit(next)
+    try { window.localStorage.setItem(layoutKey, next ? 'split' : 'unified') } catch {}
+  }
   const [wrap, setWrap] = useState(false)
   const [query, setQuery] = useState('')
   const [hit, setHit] = useState(0)
@@ -281,10 +300,10 @@ export function GitDiffViewer({
       <div className="gw-changes-diff-controls">
         <div className="gw-row gw-segmented" role="group" aria-label="差异展示模式">
           <GitTooltip title="左右分栏对比" desc={combined ? '合并冲突的多父提交差异仅支持统一内联格式' : '左侧旧版本、右侧新版本并排对照查看'}>
-            <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} onClick={() => setPreferSplit(true)}>左右分栏</button>
+            <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} onClick={() => chooseLayout(true)}><Columns2 size={14} aria-hidden="true" /><span className="gw-diff-label">左右分栏</span></button>
           </GitTooltip>
           <GitTooltip title="统一内联视图" desc="在同一列中逐行展示删除与新增的代码行">
-            <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
+            <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => chooseLayout(false)}><Rows2 size={14} aria-hidden="true" /><span className="gw-diff-label">统一内联</span></button>
           </GitTooltip>
         </div>
         <div className="gw-row gw-find" role="search">
@@ -307,9 +326,9 @@ export function GitDiffViewer({
           <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域（Alt+↑）"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" aria-keyshortcuts="Alt+ArrowUp" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
           <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域（Alt+↓）"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" aria-keyshortcuts="Alt+ArrowDown" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
           <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
-          <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
+          <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} /><span className="gw-diff-label">复制差异</span></button></GitTooltip>
           {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">
-            <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} />追溯</button>
+            <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} /><span className="gw-diff-label">追溯</span></button>
           </GitTooltip>}
         </div>
       </div>
@@ -346,21 +365,22 @@ export function GitDiffViewer({
                         <span className="gw-hunk-sep" aria-hidden="true" />
                       </>}
                       {data.scope === 'unstaged' ? <>
-                        <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('stage', row)}>暂存此块</button>
-                        <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={actDisabled} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
-                      </> : <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
+                        <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('stage', row)}><Plus size={13} aria-hidden="true" />暂存此块</button>
+                        <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={actDisabled} onClick={() => applyHunk('discard', row)}><RotateCcw size={13} aria-hidden="true" />丢弃此块</button>
+                      </> : <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('unstage', row)}><Minus size={13} aria-hidden="true" />取消暂存此块</button>}
                     </span>
                   })()}
                 </div> : <>
                   {selectable ? <button type="button" className={`gw-line-select${lineChecked ? ' checked' : ''}`}
                     disabled={hunkBusy} aria-pressed={lineChecked}
-                    aria-label={`${lineChecked ? '取消勾选' : '勾选'}第 ${cell.number ?? (cell.lineIndex! + 1)} 行变更`}
+                    aria-label={`${lineChecked ? '取消勾选' : '勾选'}第 ${cell.number ?? cell.newNo ?? cell.oldNo ?? (cell.lineIndex! + 1)} 行变更`}
                     data-hunk={cell.hunkIndex} data-hunk-line={cell.lineIndex}
                     title="单击勾选此行，Shift+单击连续勾选"
                     onClick={event => toggleLine(cell.hunkIndex!, cell.lineIndex!, event)}>
-                    <span className="gw-line-check" aria-hidden="true">{lineChecked ? '✓' : ''}</span>
+                    <span className="gw-line-check" aria-hidden="true">{lineChecked && <Check size={10} strokeWidth={3} />}</span>
                     {split && <span className="gw-ln-num">{cell.number}</span>}
                   </button> : split && <span className="gw-number gw-ln">{cell.number}</span>}
+                  {!split && !combined && cell.kind !== 'meta' && <span className="gw-unified-nums" aria-hidden="true"><i>{cell.oldNo}</i><i>{cell.newNo}</i></span>}
                   <code>{content(cell, index === current)}</code>
                 </>}
               </td>

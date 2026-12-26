@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, Terminal } from 'lucide-react'
+import { ChevronDown, ChevronUp, CircleCheck, CircleX, Terminal } from 'lucide-react'
 import { sanitizeGitOutput, type GitOutputEntry } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
 import { useSplitSize } from './useSplitSizes'
@@ -12,7 +12,7 @@ interface Props {
 
 function Command({ entry, latest = false }: { entry: GitOutputEntry; latest?: boolean }) {
   const errorDot = latest && !entry.ok
-  return <><span className={errorDot ? 'gw-dot-err' : entry.ok ? 'gw-good' : 'gw-danger'} role="img" aria-label={entry.ok ? '成功' : '失败'}>{!errorDot && '●'}</span>
+  return <><span className={errorDot ? 'gw-dot-err' : entry.ok ? 'gw-good' : 'gw-danger'} role="img" aria-label={entry.ok ? '成功' : '失败'}>{!errorDot && (entry.ok ? <CircleCheck size={13} aria-hidden="true" /> : <CircleX size={13} aria-hidden="true" />)}</span>
     <code className="gw-clip">{sanitizeGitOutput(entry.cmd)}</code><span className="gw-end">{entry.durationMs} ms</span></>
 }
 

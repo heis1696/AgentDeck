@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
-import { Minus, Plus, RotateCcw, Search, Settings2, X } from 'lucide-react'
+import { Archive, ArrowLeftToLine, ArrowRightToLine, CircleCheck, CircleCheckBig, Copy, ExternalLink, EyeOff, FileDiff, FileMinus, FilePlus, FolderSearch, History, Minus, Plus, RotateCcw, ScanSearch, Search, Settings2, Sparkles, Split, X, ListMinus, ListPlus } from 'lucide-react'
 import type { GitConflictMarker, GitStatusEntry, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
@@ -222,6 +222,7 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   function table(entries: GitStatusEntry[], total: number, index: boolean) {
     const label = index ? '取消暂存' : '暂存'
     const Icon = index ? Minus : Plus
+    const AllIcon = index ? ListMinus : ListPlus
     const entriesByPath = new Map(entries.map(entry => [entry.path, entry]))
     const currentSelection = (index ? stagedSelection : pendingSelection).filter(path => entriesByPath.has(path))
     const selectionHasConflict = currentSelection.some(path => entriesByPath.get(path)?.conflicted)
@@ -301,35 +302,35 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
       const isDirEntry = path.endsWith('/')
       return [
         ...(hasConflict ? [
-          { label: '采用己方版本', title: '保留当前分支的版本内容 (Ours)', disabled, action: () => void resolveSelected(paths, 'ours', false) },
-          { label: '采用对方版本', title: '采用传入分支的版本内容 (Theirs)', disabled, action: () => void resolveSelected(paths, 'theirs', false) },
-          { label: '采用己方并标记已解决', title: '保留己方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'ours', true) },
-          { label: '采用对方并标记已解决', title: '采用对方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'theirs', true) },
-          { label: '✨ 让 Agent 智能解决冲突', ai: true, disabled, action: () => void dispatch({ action: 'resolve-conflict', files: conflictFiles, conflictKind: status.conflictKind }) },
+          { icon: ArrowLeftToLine, label: '采用己方版本', title: '保留当前分支的版本内容 (Ours)', disabled, action: () => void resolveSelected(paths, 'ours', false) },
+          { icon: ArrowRightToLine, label: '采用对方版本', title: '采用传入分支的版本内容 (Theirs)', disabled, action: () => void resolveSelected(paths, 'theirs', false) },
+          { icon: CircleCheck, label: '采用己方并标记已解决', title: '保留己方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'ours', true) },
+          { icon: CircleCheckBig, label: '采用对方并标记已解决', title: '采用对方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'theirs', true) },
+          { label: '让 Agent 智能解决冲突', ai: true, disabled, action: () => void dispatch({ action: 'resolve-conflict', files: conflictFiles, conflictKind: status.conflictKind }) },
           { divider: true as const }
         ] : []),
-        { label: index ? '取消暂存' : '暂存选中项', title: index ? '移出暂存区，保留工作区修改 (Unstage)' : '加入暂存区准备提交 (Stage)', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(paths) },
-        { label: '仅贮藏选中文件…', title: '只把选中的文件临时存进贮藏，不影响其他改动', disabled: disabled || hasConflict || typeof api.stashOp !== 'function', action: () => void stashSelected(paths) },
-        { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', title: '不可撤销地还原改动（未跟踪文件移入回收站）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
+        { icon: index ? FileMinus : FilePlus, label: index ? '取消暂存' : '暂存选中项', title: index ? '移出暂存区，保留工作区修改 (Unstage)' : '加入暂存区准备提交 (Stage)', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(paths) },
+        { icon: Archive, label: '仅贮藏选中文件…', title: '只把选中的文件临时存进贮藏，不影响其他改动', disabled: disabled || hasConflict || typeof api.stashOp !== 'function', action: () => void stashSelected(paths) },
+        { icon: RotateCcw, label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', title: '不可撤销地还原改动（未跟踪文件移入回收站）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
         { divider: true },
-        { label: '打开文件（默认程序）', title: isDirEntry ? '目录请使用「在资源管理器中定位」' : '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function' || isDirEntry, action: () => void revealGitFile(api, status.dir, path, true) },
-        { label: '在资源管理器中定位', title: '在系统文件管理器中选中此项', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
-        { label: '查看此文件提交历史', title: isDirEntry ? '未跟踪目录暂无提交历史' : '在提交历史中筛选仅包含此文件的历史记录（追踪重命名 --follow）', disabled: !onFileHistory || isDirEntry, action: () => onFileHistory?.(path) },
-        { label: '查看逐行追溯 (Blame)', title: isDirEntry ? '未跟踪目录不支持逐行追溯' : '查看此文件每一行的最后修改提交、作者与时间', disabled: !onOpenBlame || scope === 'untracked' || isDirEntry, action: () => onOpenBlame?.(path) },
+        { icon: ExternalLink, label: '打开文件（默认程序）', title: isDirEntry ? '目录请使用「在资源管理器中定位」' : '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function' || isDirEntry, action: () => void revealGitFile(api, status.dir, path, true) },
+        { icon: FolderSearch, label: '在资源管理器中定位', title: '在系统文件管理器中选中此项', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+        { icon: History, label: '查看此文件提交历史', title: isDirEntry ? '未跟踪目录暂无提交历史' : '在提交历史中筛选仅包含此文件的历史记录（追踪重命名 --follow）', disabled: !onFileHistory || isDirEntry, action: () => onFileHistory?.(path) },
+        { icon: ScanSearch, label: '查看逐行追溯 (Blame)', title: isDirEntry ? '未跟踪目录不支持逐行追溯' : '查看此文件每一行的最后修改提交、作者与时间', disabled: !onOpenBlame || scope === 'untracked' || isDirEntry, action: () => onOpenBlame?.(path) },
         { divider: true },
-        { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
-        { label: '复制绝对路径', action: () => void copyGitText(paths.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
-        { label: '复制文件名', action: () => void copyGitText(paths.map(gitFileName).join('\n'), '文件名') },
-        { label: '复制文件差异补丁', title: isDirEntry ? '未跟踪目录暂不支持直接复制补丁，暂存后可逐文件复制' : '复制当前文件的统一差异补丁文本 (Diff)', disabled: typeof api.diff !== 'function' || isDirEntry, action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
+        { icon: Copy, label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
+        { icon: Copy, label: '复制绝对路径', action: () => void copyGitText(paths.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
+        { icon: Copy, label: '复制文件名', action: () => void copyGitText(paths.map(gitFileName).join('\n'), '文件名') },
+        { icon: FileDiff, label: '复制文件差异补丁', title: isDirEntry ? '未跟踪目录暂不支持直接复制补丁，暂存后可逐文件复制' : '复制当前文件的统一差异补丁文本 (Diff)', disabled: typeof api.diff !== 'function' || isDirEntry, action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
         ...(!index ? [
           { divider: true as const },
-          { label: '加入 .gitignore', title: '让 Git 忽略所选文件路径', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) },
-          ...(extension ? [{ label: `按扩展名忽略 (*${extension})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`*${ignorePattern(extension).slice(1)}`]) }] : []),
-          ...(parent ? [{ label: `按目录忽略 (${parent})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`${ignorePattern(parent.slice(0, -1))}/`]) }] : [])
+          { icon: EyeOff, label: '加入 .gitignore', title: '让 Git 忽略所选文件路径', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) },
+          ...(extension ? [{ icon: EyeOff, label: `按扩展名忽略 (*${extension})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`*${ignorePattern(extension).slice(1)}`]) }] : []),
+          ...(parent ? [{ icon: EyeOff, label: `按目录忽略 (${parent})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`${ignorePattern(parent.slice(0, -1))}/`]) }] : [])
         ] : []),
         { divider: true },
-        { label: '✨ 让 Agent 审查选中文件', ai: true, disabled: actions.busy, action: () => void dispatch({ action: 'review-changes', files: paths }) },
-        { label: '✨ 让 Agent 按逻辑拆提交', ai: true, disabled, action: () => { if (writeAllowed()) void dispatch({ action: 'split-commits', files: paths }) } }
+        { icon: ScanSearch, label: '让 Agent 审查选中文件', ai: true, disabled: actions.busy, action: () => void dispatch({ action: 'review-changes', files: paths }) },
+        { icon: Split, label: '让 Agent 按逻辑拆提交', ai: true, disabled, action: () => { if (writeAllowed()) void dispatch({ action: 'split-commits', files: paths }) } }
       ]
     }
     const shortcut = (event: KeyboardEvent<HTMLDivElement>, paths: string[]) => {
@@ -353,9 +354,9 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
           {!!currentSelection.length && <span className="gw-changes-selected-count">已选 {currentSelection.length} 项</span>}
         </div>
         <div className="gw-changes-section-actions">
-          <button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(currentSelection)}>{label}选中 ({currentSelection.length})</button>
-          {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discardSelected(currentSelection)}>丢弃选中</button>}
-          <button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}>{allLabel}</button>
+          <button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(currentSelection)}><Icon size={13} aria-hidden="true" />{label}选中 ({currentSelection.length})</button>
+          {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discardSelected(currentSelection)}><RotateCcw size={13} aria-hidden="true" />丢弃选中</button>}
+          <button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}><AllIcon size={13} aria-hidden="true" />{allLabel}</button>
         </div>
       </div>
       <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'}
@@ -404,7 +405,7 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
           <div className="gw-row gw-changes-commit-tools">
             {draft ? <button className="gw-btn gw-btn-sm" onClick={() => { activeDraft.current = ''; setDraft(''); void cancel(api, draft) }}>停止</button>
               : <GitTooltip title="AI 起草提交说明" desc="让 Git 助手分析当前改动并自动生成中文提交说明">
-                <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={actions.busy || !hasChanges} onClick={() => void generate()}>✨ AI 起草</button>
+                <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={actions.busy || !hasChanges} onClick={() => void generate()}><Sparkles size={14} aria-hidden="true" />AI 起草</button>
               </GitTooltip>}
             <GitTooltip title="配置 Git 助手" desc="前往 Agent 管理页配置 Git 助手使用的模型预设">
               <button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="配置 Git 助手" onClick={() => ui.navigate('agents')}><Settings2 size={14} /></button>
@@ -437,28 +438,18 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
             </GitTooltip>
           </div>
         </div>
-        <div className="gw-commit-hint" role="note">
+        {(merging || !!status.conflictKind || !!status.conflictFiles.length) && <div className="gw-commit-hint" role="note">
           {merging && !status.conflictFiles.length
             ? (status.truncated ? '合并改动较多，状态列表已截断（仅显示部分文件）；提交合并仍会包含全部暂存改动，不会自动推送。' : '可修改合并说明。提交时只使用暂存区内容，不会自动推送。')
-            : status.conflictKind || status.conflictFiles.length
-            ? '当前存在未解决冲突，请先按上方指引处理冲突后再提交。'
-            : !hasChanges && !amend
-              ? '工作区暂无未提交改动。修改文件后，直接在此填写说明即可提交。'
-              : autoStageMode
-                ? (message.trim()
-                  ? <><b>一键提交模式：</b>将自动暂存并提交全部 {pending.length} 个改动；若只想提交部分文件，请先点文件旁「+」。</>
-                  : <>先填写提交说明（或点右上角「✨ AI 起草」），即可直接一键提交全部 {pending.length} 个改动。</>)
-                : !message.trim()
-                  ? <>已暂存 {status.staged.length} 个文件，填写提交说明（或点「✨ AI 起草」）即可提交。</>
-                  : <>将仅提交已暂存的 {status.staged.length} 个文件（按 Ctrl+Enter 快速提交）。</>}
-        </div>
+            : '当前存在未解决冲突，请先按上方指引处理冲突后再提交。'}
+        </div>}
         <div className="gw-row gw-wrap gw-tools">
           <AgentSelect choice={choice} disabled={actions.busy} />
           <GitTooltip title="Agent 审查改动" desc="派发 Agent 检查当前改动的逻辑漏洞、边界问题与风格风险">
-            <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={actions.busy || !hasChanges} onClick={() => void dispatch({ action: 'review-changes' })}>✨ Agent 审查改动</button>
+            <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={actions.busy || !hasChanges} onClick={() => void dispatch({ action: 'review-changes' })}><ScanSearch size={14} aria-hidden="true" />Agent 审查改动</button>
           </GitTooltip>
           <GitTooltip title="Agent 按逻辑拆提交" desc={query ? '清空筛选后可按整个工作区的改动拆分提交' : '让 Agent 将混在一起的改动按功能拆分为多次提交'}>
-            <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={disabled || !hasChanges || !!query} onClick={() => { if (writeAllowed()) void dispatch({ action: 'split-commits' }) }}>✨ Agent 按逻辑拆提交</button>
+            <button className="gw-btn gw-btn-sm gw-btn-ai gw-btn-ghost" disabled={disabled || !hasChanges || !!query} onClick={() => { if (writeAllowed()) void dispatch({ action: 'split-commits' }) }}><Split size={14} aria-hidden="true" />Agent 按逻辑拆提交</button>
           </GitTooltip>
         </div>
       </aside>

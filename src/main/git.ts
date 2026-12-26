@@ -5738,6 +5738,73 @@ async function worktreeDirty(wtDir: string): Promise<{ ok: boolean; dirty: boole
   return { ok: true, dirty: false, artifactsOnly: sawArtifact }
 }
 
+/** 列出目录树内的全部链接（含 Windows 目录联接），不进入链接目标。 */
+async function findLinksInTree(root: string): Promise<string[]> {
+  const links: string[] = []
+  const pending = [root]
+  while (pending.length) {
+    const batch = pending.splice(0, 32)
+    const found = await Promise.all(batch.map(async (dir) => {
+      try {
+        return { dir, entries: await fs.promises.readdir(dir, { withFileTypes: true }) }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') return { dir, entries: [] }
+        throw error
+      }
+    }))
+    for (const { dir, entries } of found) {
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        if (entry.isSymbolicLink()) links.push(full)
+        else if (entry.isDirectory()) pending.push(full)
+      }
+    }
+  }
+  return links
+}
+
+/** Windows 版 git worktree remove 会穿过目录联接，删掉联接目标里的文件（例如指向主仓库的
+ *  node_modules）。移除前先摘掉树内的链接本身，目标内容不动。任何一步无法确认都返回
+ *  失败原因，调用方不得继续移除。 */
+async function detachWorktreeLinks(
+  wtDir: string,
+  force: boolean,
+  beforeAttempt?: () => Promise<string | null>
+): Promise<{ guardBlocked?: string; failure?: string }> {
+  if (process.platform !== 'win32') return {}
+  try {
+    const links = await findLinksInTree(wtDir)
+    if (!links.length) return {}
+    const blocked = await beforeAttempt?.()
+    if (blocked) return { guardBlocked: blocked }
+    let removable = links
+    if (!force) {
+      const listed = await runGit(wtDir, ['ls-files', '-s', '-z'], 30000, readOnlyGitEnv(), true)
+      if (!listed.ok) return { failure: `无法核对工作树内的链接，保留现场（${gitError(listed)}）` }
+      // 普通回收要求工作树干净：已跟踪的符号链接留给 git 自己删，提前摘掉会让工作树变脏
+      const tracked = new Set(listed.stdout.split('\0')
+        .filter(line => line.startsWith('120000 '))
+        .map(line => worktreePathKey(path.join(wtDir, line.slice(line.indexOf('\t') + 1)))))
+      removable = links.filter(link => !tracked.has(worktreePathKey(link)))
+      if (!removable.length) return {}
+      const status = await runGit(wtDir, ['status', '--porcelain', '-z'], 30000, readOnlyGitEnv(), true)
+      if (!status.ok) return { failure: `无法核对工作树状态，保留现场（${gitError(status)}）` }
+      if (status.stdout) return { failure: '工作树有未提交改动且包含目录链接，保留现场' }
+    }
+    for (const link of removable) {
+      try {
+        await fs.promises.unlink(link)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+    return {}
+  } catch (error) {
+    return { failure: `无法安全解除工作树内的目录链接，保留现场（${error instanceof Error ? error.message : String(error)}）` }
+  }
+}
+
 async function removeWorktreeDir(
   repoDir: string,
   wtDir: string,
@@ -5747,6 +5814,13 @@ async function removeWorktreeDir(
   const forceFlags = options.unlockLocked ? ['--force', '--force'] : options.force ? ['--force'] : []
   const args = ['worktree', 'remove', ...forceFlags, wtDir]
   const attempt = async (): Promise<GitCommandResult> => {
+    const detached = await detachWorktreeLinks(wtDir, forceFlags.length > 0, options.beforeAttempt)
+    if (detached.guardBlocked || detached.failure) {
+      return {
+        ok: false, stdout: '', stderr: detached.guardBlocked ?? detached.failure ?? '', code: null,
+        ...(detached.guardBlocked ? { guardBlocked: detached.guardBlocked } : {})
+      }
+    }
     const removed = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, options.beforeAttempt)
     if (!removed.ok || process.platform !== 'win32') return removed
     const listing = await runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'], 15000, readOnlyGitEnv())

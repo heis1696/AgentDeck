@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Archive, ChevronRight, GitBranch, Globe, Layers, Tag, type LucideIcon } from 'lucide-react'
+import { Archive, ArchiveRestore, ChevronRight, CircleCheck, CircleX, Copy, ExternalLink, Eye, GitBranch, GitBranchPlus, GitCompareArrows, GitMerge, GitPullRequestArrow, Globe, Layers, Lock, type LucideIcon, PackageOpen, PencilLine, Tag, Trash2 } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
 import { expectedRevision, showError, type GitActions } from './controls'
@@ -192,27 +192,27 @@ export function GitRepoSidebar({
     const canCleanup = canCleanupDeliveryTarget(item)
     const dismissDisabled = disabled || running
     const menuItems: GitMenuItem[] = [
-      { label: '打开原任务', action: () => actions.onOpenTask(item.taskId) }
+      { icon: ExternalLink, label: '打开原任务', action: () => actions.onOpenTask(item.taskId) }
     ]
-    if (item.branch) menuItems.push({ label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
+    if (item.branch) menuItems.push({ icon: Copy, label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
     if (typeof api.dismissIntegration === 'function' && onRequestDismiss) {
       if (group === 'check') {
         menuItems.push({ divider: true }, {
-          label: '确认已合入并清理…',
+          icon: CircleCheck, label: '确认已合入并清理…',
           disabled: dismissDisabled,
           action: () => onRequestDismiss(item, true)
         })
       } else if (group === 'done') {
         if (canCleanup) {
           menuItems.push({ divider: true }, {
-            label: '清理分支与工作树…',
+            icon: Trash2, label: '清理分支与工作树…',
             disabled: dismissDisabled,
             action: () => onRequestDismiss(item, true)
           })
         }
       } else if (group === 'need') {
         menuItems.push({ divider: true }, {
-          label: '不需要了…',
+          icon: CircleX, label: '不需要了…',
           disabled: dismissDisabled,
           action: () => onRequestDismiss(item, false)
         })
@@ -220,7 +220,7 @@ export function GitRepoSidebar({
     }
     if (item.kind === 'integration' && item.branch && item.sourceSha) {
       menuItems.push({ divider: true }, {
-        label: `删除分支 ${item.branch}`, danger: true,
+        icon: Trash2, label: `删除分支 ${item.branch}`, danger: true,
         disabled: disabled || running || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
         action: () => void removeIntegrationBranch(item)
       })
@@ -242,8 +242,8 @@ export function GitRepoSidebar({
 
   function integrations(name: string, refKind: 'local' | 'remote', current = false): GitMenuItem[] {
     return [
-      { label: `将 ${name} 合并到当前分支`, title: '合并指定分支到当前分支 (Merge)', disabled: disabled || current, action: () => void integrate('merge', name, refKind) },
-      { label: `将当前分支变基到 ${name}`, title: '将当前分支的本地提交重放到目标分支之后 (Rebase)', disabled: disabled || current, action: () => void integrate('rebase', name, refKind) }
+      { icon: GitMerge, label: `将 ${name} 合并到当前分支`, title: '合并指定分支到当前分支 (Merge)', disabled: disabled || current, action: () => void integrate('merge', name, refKind) },
+      { icon: GitPullRequestArrow, label: `将当前分支变基到 ${name}`, title: '将当前分支的本地提交重放到目标分支之后 (Rebase)', disabled: disabled || current, action: () => void integrate('rebase', name, refKind) }
     ]
   }
 
@@ -281,12 +281,12 @@ export function GitRepoSidebar({
   function localBranchMenu(name: string, current: boolean, checkedOutWorktree?: string): GitMenuItem[] {
     const occupiedHint = checkedOutWorktree ? `正被其他工作树占用 (${checkedOutWorktree})，暂不可切换或删除` : undefined
     return [
-      { label: `切换到 ${name}`, title: occupiedHint || '检出并切换到此本地分支 (Checkout)', disabled: disabled || current || !!checkedOutWorktree, action: () => void checkout(name) },
-      { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
-      ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+      { icon: GitBranch, label: `切换到 ${name}`, title: occupiedHint || '检出并切换到此本地分支 (Checkout)', disabled: disabled || current || !!checkedOutWorktree, action: () => void checkout(name) },
+      { icon: GitBranchPlus, label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
+      ...(onCompareWithCurrent ? [{ icon: GitCompareArrows, label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
       ...integrations(name, 'local', current), { divider: true },
-      { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
-      { label: `删除分支 ${name}`, title: occupiedHint, disabled: disabled || current || !!checkedOutWorktree, danger: true, action: () => void removeBranch(name) }
+      { icon: PencilLine, label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
+      { icon: Trash2, label: `删除分支 ${name}`, title: occupiedHint, disabled: disabled || current || !!checkedOutWorktree, danger: true, action: () => void removeBranch(name) }
     ]
   }
 
@@ -295,10 +295,12 @@ export function GitRepoSidebar({
     const itemsMenu = () => localBranchMenu(name, current, checkedOutWorktree)
     return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current}
       title={checkedOutWorktree ? `${name}（正被其他工作树占用：${checkedOutWorktree}）` : `${name}（单击打开操作菜单，双击快速切换）`}
-      onClick={event => open(event, itemsMenu())}
+      onClick={event => open(event, itemsMenu(), { describe: true })}
       onDoubleClick={() => !current && !disabled && !checkedOutWorktree && void checkout(name)}
-      onContextMenu={event => open(event, itemsMenu())}>
-      <span className="gw-clip">{current && '★ '}{checkedOutWorktree && '🔒 '}{name}</span>
+      onContextMenu={event => open(event, itemsMenu(), { describe: true })}>
+      {checkedOutWorktree ? <Lock className="gw-tree-item-icon" size={13} aria-hidden="true" /> : <GitBranch className="gw-tree-item-icon" size={13} aria-hidden="true" />}
+      <span className="gw-clip">{name}</span>
+      {current && <span className="gw-tree-current">当前</span>}
       {!current && !checkedOutWorktree && <span className="gw-tree-switch-hint" aria-hidden="true">操作</span>}
       {(ahead > 0 || behind > 0) && <span className="meta">{ahead > 0 ? `↑${ahead}` : ''}{ahead > 0 && behind > 0 ? ' ' : ''}{behind > 0 ? `↓${behind}` : ''}</span>}
     </button>
@@ -387,40 +389,40 @@ export function GitRepoSidebar({
     <Group title="远端分支" desc="远端服务器上的跟踪分支，单击或右键可检出到本地或合并" count={remoteBranches.length} icon={Globe} iconClass="cat-remote" empty="暂无远端分支">
       {remoteBranches.map(({ name, shortName }) => {
         const remoteMenu = (): GitMenuItem[] => [
-          { label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) },
-          ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+          { icon: GitBranchPlus, label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) },
+          ...(onCompareWithCurrent ? [{ icon: GitCompareArrows, label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
           ...integrations(name, 'remote'),
-          { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
+          { icon: Copy, label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
         ]
         return <button key={name} className="gw-tree-item" title={`${name}（单击或右键检出/合并）`}
-          onClick={event => open(event, remoteMenu())}
-          onContextMenu={event => open(event, remoteMenu())}><span className="gw-clip">{name}</span></button>
+          onClick={event => open(event, remoteMenu(), { describe: true })}
+          onContextMenu={event => open(event, remoteMenu(), { describe: true })}><span className="gw-clip">{name}</span></button>
       })}
     </Group>
     <Group title="标签" desc="版本发布里程碑标记 (Tags)，单击或右键可检出或基于标签建分支" count={tags.length} icon={Tag} iconClass="cat-tag" empty="暂无标签">
       {tags.map(({ name, sha, shortSha }) => {
         const tagMenu = (): GitMenuItem[] => [
-          { label: '检出此标签', title: '检出标签对应提交并进入分离 HEAD 状态 (Checkout)', disabled, action: async () => {
+          { icon: Tag, label: '检出此标签', title: '检出标签对应提交并进入分离 HEAD 状态 (Checkout)', disabled, action: async () => {
             if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }), { label: `正在检出标签 ${name}…` })
           } },
-          { label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
-          ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与标签 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
-          { label: '删除标签', disabled, danger: true, action: async () => {
+          { icon: GitBranchPlus, label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
+          ...(onCompareWithCurrent ? [{ icon: GitCompareArrows, label: '与当前分支对比', title: `对比当前分支与标签 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+          { icon: Trash2, label: '删除标签', disabled, danger: true, action: async () => {
             if (await confirm('删除标签？', `删除本地标签 ${name}。`, '删除')) await run(() => api.tagOp({ ...head, op: 'delete', name }), { label: `正在删除标签 ${name}…` })
           } }
         ]
         return <button key={name} className="gw-tree-item" title={`${name} (${shortSha})`}
-          onClick={event => open(event, tagMenu())}
-          onContextMenu={event => open(event, tagMenu())}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>
+          onClick={event => open(event, tagMenu(), { describe: true })}
+          onContextMenu={event => open(event, tagMenu(), { describe: true })}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>
       })}
     </Group>
     <Group title="贮藏" desc="临时保存的改动快照 (Stashes)，单击预览差异，右键应用、弹出或删除" count={stashes.length} icon={Archive} iconClass="cat-stash" empty="暂无贮藏">
       {stashes.map(({ ref, message, index, sha }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}
         onClick={() => void commands.stash('show-diff', ref, sha)} onContextMenu={event => open(event, [
-          { label: '查看贮藏差异', action: () => void commands.stash('show-diff', ref, sha) },
-          { label: `应用贮藏 ${ref}`, title: '恢复改动到工作区并保留贮藏记录 (Apply)', disabled, action: () => void commands.stash('apply', ref, sha) },
-          { label: `弹出贮藏 ${ref}`, title: '恢复改动到工作区并移出贮藏列表 (Pop)', disabled, action: () => void commands.stash('pop', ref, sha) }, { divider: true },
-          { label: `删除贮藏 ${ref}`, title: '永久丢弃该条贮藏记录 (Drop)', disabled, danger: true, action: () => void commands.stash('drop', ref, sha) }
+          { icon: Eye, label: '查看贮藏差异', action: () => void commands.stash('show-diff', ref, sha) },
+          { icon: ArchiveRestore, label: `应用贮藏 ${ref}`, title: '恢复改动到工作区并保留贮藏记录 (Apply)', disabled, action: () => void commands.stash('apply', ref, sha) },
+          { icon: PackageOpen, label: `弹出贮藏 ${ref}`, title: '恢复改动到工作区并移出贮藏列表 (Pop)', disabled, action: () => void commands.stash('pop', ref, sha) }, { divider: true },
+          { icon: Trash2, label: `删除贮藏 ${ref}`, title: '永久丢弃该条贮藏记录 (Drop)', disabled, danger: true, action: () => void commands.stash('drop', ref, sha) }
         ])}><span className="gw-clip">{message}</span><span className="meta">{`@{${index}}`}</span></button>)}
     </Group>
     {menu}

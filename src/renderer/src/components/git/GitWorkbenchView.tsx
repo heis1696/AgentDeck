@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { AlertTriangle, ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, GitMerge, KeyRound, LayoutGrid, LoaderCircle, Lock, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
-import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIndexLockInfo, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpProgress, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
+import { Archive, ArchiveRestore, ArrowDownToLine, ArrowDownUp, ArrowUpFromLine, Bot, ChevronDown, CloudDownload, Copy, Eye, Files, FolderArchive, FolderPlus, GitBranch, GitBranchPlus, GitCompareArrows, GitGraph, GitMerge, KeyRound, LayoutGrid, Lock, PackageCheck, PackageOpen, PanelLeftClose, PanelLeftOpen, PencilLine, RefreshCw, SquareTerminal, Trash2, X } from 'lucide-react'
+import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { isManagedWorktreePath, sharedPathKey } from '../../../../shared/path-key'
@@ -8,6 +8,7 @@ import { bridge, getGitUiBridge, gitUiUnsupported, subscribeAgentsUpdated, type 
 import { ui } from '../../ui/interaction-center'
 import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions, type GitFailure } from './controls'
 import { ConflictBanner } from './ConflictBanner'
+import { ErrorBanner, formatLockAgeLabel, IndexLockBanner, OperationProgressBar, SmartGuideBar, type ActiveOperation } from './GitBanners'
 import { GitBlameView } from './GitBlameView'
 import { GitComparePane } from './GitComparePane'
 import { GitCredentialLoginDialog, GitCredentialVaultDialog } from './GitCredentialDialog'
@@ -15,11 +16,13 @@ import { GitDiffViewer } from './GitDiffViewer'
 import { GitDismissDialog } from './GitDismissDialog'
 import { GitMultiRepoPane } from './GitMultiRepoPane'
 import { GitOutputDrawer } from './GitOutputDrawer'
+import { GitPreview } from './GitPreview'
+import { GitToolButton } from './GitToolButton'
 import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
 import { GitInputDialog } from './GitInputDialog'
 import { GitTooltip } from './GitTooltip'
 import { LogGraphPane } from './LogGraphPane'
-import { useGitMenu } from './GitContextMenu'
+import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { useRepoCommands } from './useRepoCommands'
 import { useGitFeedback, type GitErrorNotice } from './useGitFeedback'
 import { copyGitText, summarizeGitMessage } from './gitFileActions'
@@ -36,16 +39,6 @@ interface Props {
   onOpenTask: (id: string) => void
 }
 
-interface ActiveOperation {
-  label: string
-  opId?: string
-  startedAt: number
-  progress?: GitOpProgress
-  lastProgressAt: number
-}
-
-const WRITE_FORCE_CANCEL_STALL_SECONDS = 60
-
 interface AuthPromptState {
   retry: GitSyncInput
   host: string
@@ -60,23 +53,6 @@ interface SyncAuthOptions {
   authProviderHint?: GitCredentialProvider
   ephemeralCredential?: GitSyncEphemeralCredential
   saveCredentialOnSuccess?: boolean
-}
-
-function authBannerHint(authHint?: GitAuthFailureHint): string {
-  switch (authHint) {
-    case 'two-factor-required':
-      return '远端已开启双重验证（2FA）或禁用密码登录 — 请点击「凭据登录」，使用「访问令牌 (PAT)」或「浏览器 / 系统登录」'
-    case 'gcm-oauth-unconfigured':
-      return '企业自建服务器未配置系统 GCM OAuth 应用 — 请点击「凭据登录」，改用「访问令牌 (PAT)」登录并加密保存'
-    case 'token-scope':
-      return '访问令牌已过期或权限不足 — 请点击「凭据登录」重新生成令牌（GitLab 需勾选 read_repository 与 write_repository）'
-    case 'gcm-unavailable':
-      return '本机未检测到可用系统凭据管理器（GCM） — 请点击「凭据登录」，使用「访问令牌 (PAT)」完成认证'
-    case 'interactive-cancelled':
-      return '上次浏览器 / 系统登录已取消 — 可点击「凭据登录」重新发起或改用「访问令牌 (PAT)」'
-    default:
-      return '凭据缺失或已失效 — 可点击「凭据登录」，使用「访问令牌 (PAT)」、「浏览器 / 系统登录」或账号密码完成认证'
-  }
 }
 
 function buildSyncInput(base: GitSyncInput, options?: SyncAuthOptions): GitSyncInput {
@@ -185,194 +161,6 @@ export function GitWorkbenchView(props: Props) {
 }
 export default GitWorkbenchView
 
-function OperationProgressBar({ activeOp, onCancel, onOutput }: {
-  activeOp: ActiveOperation
-  onCancel?: () => void
-  onOutput: () => void
-}) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    setNow(Date.now())
-    const timer = window.setInterval(() => {
-      setNow(Date.now())
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [activeOp.startedAt])
-  const elapsed = Math.max(0, Math.floor((now - activeOp.startedAt) / 1000))
-  const progress = activeOp.progress
-  const rawPercent = progress?.percent
-  const percent = typeof rawPercent === 'number' && Number.isFinite(rawPercent)
-    ? Math.min(100, Math.max(0, Math.round(rawPercent)))
-    : undefined
-  const determinate = percent !== undefined
-  const writeProtected = progress?.cancellable === false
-  const stalledSec = Math.max(0, Math.floor((now - activeOp.lastProgressAt) / 1000))
-  const canForceCancel = writeProtected && stalledSec >= WRITE_FORCE_CANCEL_STALL_SECONDS
-
-  async function handleForceCancel() {
-    if (!onCancel) return
-    const confirmed = await ui.confirm({
-      title: '强制中止本地写盘？',
-      body: '当前 Git 正在写入工作区与 .git/index，已超过 60 秒无新进展。强制中止可能导致 .git/index.lock 死锁或部分文件写入不完整，之后需刷新并核对工作区状态。确认强制中止？',
-      confirmText: '强制中止',
-      danger: true
-    })
-    if (confirmed) onCancel()
-  }
-
-  return (
-    <div
-      className={`gw-progress-bar${writeProtected ? ' is-writing' : ''}${determinate ? ' is-determinate' : ''}`}
-      role="status"
-      aria-live="polite"
-      data-stage={progress?.stage ?? 'default'}
-      data-percent={determinate ? String(percent) : undefined}
-    >
-      <LoaderCircle size={14} className="gw-spin" aria-hidden="true" />
-      <span className="gw-progress-title">{activeOp.label}</span>
-      {progress?.label && <span className="gw-progress-stage">{progress.label}</span>}
-      {determinate && !progress?.label?.includes(`${percent}%`) && <span className="gw-progress-pct">{percent}%</span>}
-      <span className="gw-progress-meta">已耗时 {elapsed} 秒</span>
-      <span className="gw-progress-lock">{writeProtected ? '本地写盘保护中 · 请勿强退' : '执行中已锁定其他写入操作'}</span>
-      <div className="gw-spacer" />
-      <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={onOutput}>查看命令日志</button>
-      {onCancel && (
-        writeProtected
-          ? (canForceCancel
-            ? <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" title="写盘停滞超过 60 秒，可强制中止（可能遗留 .git/index.lock）" onClick={() => void handleForceCancel()}>强制中止</button>
-            : <button type="button" className="gw-btn gw-btn-sm gw-btn-writing-guard" disabled title="强制中断本地写盘可能导致 .git/index.lock 死锁与文件残缺">正在写入工作区，请稍候…</button>)
-          : <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" onClick={onCancel}>取消操作</button>
-      )}
-      {determinate && (
-        <div
-          className="gw-progress-track"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={percent}
-          aria-label={progress?.label || activeOp.label}
-        >
-          <div className="gw-progress-fill" style={{ width: `${percent}%` }} />
-        </div>
-      )}
-    </div>
-  )
-}
-
-function formatLockAgeLabel(ageMs: number): string {
-  const sec = Math.max(0, Math.round(ageMs / 1000))
-  if (sec < 60) return `${sec} 秒`
-  const min = Math.floor(sec / 60)
-  const rem = sec % 60
-  if (min < 60) return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分钟`
-  const hrs = Math.floor(min / 60)
-  return `超过 ${hrs} 小时`
-}
-
-function IndexLockBanner({ lock, canClear, busy, onClear, onRefresh }: {
-  lock: GitIndexLockInfo
-  canClear: boolean
-  busy: boolean
-  onClear: () => void
-  onRefresh: () => void
-}) {
-  const ageText = formatLockAgeLabel(lock.ageMs)
-  return <div className={`gw-lock-banner${lock.likelyStale ? ' is-stale' : ''}`} role="alert" data-stale={lock.likelyStale ? 'true' : 'false'}>
-    <span className="gw-lock-banner-icon" aria-hidden="true">
-      {lock.likelyStale ? <AlertTriangle size={14} /> : <Lock size={14} />}
-    </span>
-    <span className="gw-lock-banner-text">
-      <strong>{lock.likelyStale ? '检测到疑似陈旧锁文件 .git/index.lock' : '检测到锁文件 .git/index.lock'}</strong>
-      <span className="gw-lock-banner-detail">
-        {lock.likelyStale
-          ? `已残留约 ${ageText}（${lock.size} 字节），未检测到活跃占用进程，可能阻塞提交、拉取与分支操作。`
-          : `已存在约 ${ageText}（${lock.size} 字节），可能有其他 Git 进程正在写入该仓库，请稍候刷新检查。`}
-      </span>
-    </span>
-    <div className="gw-lock-banner-acts">
-      {lock.likelyStale && canClear && <button type="button" className="gw-btn gw-btn-sm gw-btn-danger" disabled={busy} onClick={onClear}>清除死锁</button>}
-      <button type="button" className="gw-btn gw-btn-sm" disabled={busy} onClick={onRefresh}>刷新状态</button>
-    </div>
-  </div>
-}
-
-function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh, onStashUntracked }: {
-  failure: GitErrorNotice
-  dismiss: () => void
-  onOutput?: () => void
-  onAuthLogin?: (input: GitSyncInput) => void
-  onRefresh?: () => void
-  onStashUntracked?: () => void
-}) {
-  const { operation, code, error, sync, interruptedWrite, staleLockDetected, overwriteKind, interruptedPullDiagnosis, proxyDiagnosis } = failure
-  const auth = code === 'auth-required'
-  const isUntrackedOverwrite = overwriteKind === 'untracked'
-    || /untracked working tree files?.*would be overwritten by (?:merge|checkout)/i.test(error)
-  const [expanded, setExpanded] = useState(false)
-  useEffect(() => { setExpanded(false) }, [failure])
-  const lines = useMemo(() => error.split(/\r?\n/).filter(line => line.trim()), [error])
-  const canExpand = lines.length > 1 || error.length > 100 || (auth && !!failure.authHint) || !!interruptedWrite || !!staleLockDetected || !!interruptedPullDiagnosis || !!proxyDiagnosis || code === 'timeout'
-  const summary = useMemo(() => summarizeGitMessage(error, 120), [error])
-  const diffPreview = interruptedPullDiagnosis?.differentFiles?.slice(0, 5) ?? []
-
-  return <div className="gw-error-banner" role="alert">
-    <div className="gw-error-banner-head">
-      <span className="gw-error-pill">{interruptedWrite ? `⚠ ${operation}写入中断` : staleLockDetected ? `🔒 ${operation}遇死锁` : code === 'timeout' ? `⏱ ${operation}超时` : `✕ ${operation}失败`}</span>
-      <span className="gw-error-banner-summary" title={summary}>{summary}</span>
-      <div className="gw-error-banner-acts">
-        {isUntrackedOverwrite && onStashUntracked && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={onStashUntracked}>贮藏全部（含未跟踪）</button>}
-        {(interruptedWrite || staleLockDetected) && onRefresh && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={onRefresh}>刷新检查状态</button>}
-        {canExpand && <button type="button" className="gw-btn gw-btn-sm" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
-          {expanded ? <><ChevronDown size={13} /> 收起详情</> : <><ChevronRight size={13} /> 展开详情 ({lines.length} 行)</>}
-        </button>}
-        {auth && sync && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" disabled={!onAuthLogin} onClick={() => onAuthLogin?.(sync)}>🔑 凭据登录</button>}
-        <button type="button" className="gw-btn gw-btn-sm" onClick={() => void copyGitText(`${code}\n${error}`, '报错')}>复制报错</button>
-        {onOutput && <button type="button" className="gw-btn gw-btn-sm" onClick={onOutput}>命令日志</button>}
-        <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭错误" onClick={dismiss}>×</button>
-      </div>
-    </div>
-    {interruptedWrite && <div className="gw-error-write-hint" role="note">
-      本次中断发生在写入工作区或 .git/index 阶段，可能遗留 <code>.git/index.lock</code> 锁文件或半写入文件，建议先刷新并核对工作区状态后再重试。
-    </div>}
-    {staleLockDetected && !interruptedWrite && <div className="gw-error-write-hint" role="note">
-      检测到陈旧锁文件 <code>.git/index.lock</code> 导致重试提前终止；请确认无外部 Git 进程后，点击刷新并在上方锁告警横幅中核实「清除死锁」。
-    </div>}
-    {proxyDiagnosis && <div className="gw-error-proxy" role="note">
-      <div className="gw-error-proxy-head">
-        <strong>内网代理诊断</strong>
-        <span className="gw-error-proxy-badge">{proxyDiagnosis.proxyUrl}</span>
-      </div>
-      <span className="gw-error-proxy-summary">{proxyDiagnosis.summary}</span>
-      <div className="gw-error-proxy-cmd-row">
-        <code className="gw-error-proxy-cmd">{proxyDiagnosis.bypassCommand}</code>
-        <button
-          type="button"
-          className="gw-btn gw-btn-sm gw-btn-primary"
-          onClick={() => void copyGitText(proxyDiagnosis.bypassCommand, '跳过代理命令')}
-        >
-          复制跳过代理命令
-        </button>
-      </div>
-    </div>}
-    {code === 'timeout' && !interruptedWrite && !proxyDiagnosis && <div className="gw-error-timeout-hint" role="note">
-      操作超时：请检查网络连接、VPN/代理配置或远端服务状态后重试；大仓拉取已下载的 Git 对象会保存在本地，重新拉取无需从头下载。
-    </div>}
-    {interruptedPullDiagnosis && <div className="gw-error-diagnosis" role="note">
-      <span>{interruptedPullDiagnosis.summary}</span>
-      {diffPreview.length > 0 && <span className="gw-error-diagnosis-files">
-        差异文件：{diffPreview.join('、')}{interruptedPullDiagnosis.differentCount > diffPreview.length ? ` 等 ${interruptedPullDiagnosis.differentCount} 个` : ''}
-      </span>}
-    </div>}
-    {expanded && <div className="gw-error-detail-box">
-      <div className="gw-error-detail-meta">
-        <span className="gw-error-code">{code}</span>
-        {auth && <span className="gw-auth-hint">{authBannerHint(failure.authHint)}</span>}
-      </div>
-      <pre className="gw-error-banner-text">{error}</pre>
-    </div>}
-  </div>
-}
-
 function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
   const [added, setAdded] = useState(readAddedRepos)
   const [selected, setSelected] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
@@ -465,7 +253,7 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
   }
   if (!location) return <div className="gw">
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
-    <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
+    <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
   </div>
   return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} refreshRepos={refreshRepos} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
@@ -489,64 +277,6 @@ function useOutput(api: GitUiBridge, repoDir: string) {
     return () => { valid = false; unsubscribe() }
   }, [api, repoDir])
   return entries
-}
-
-function Preview({ actions, request, revision, onOpenBlame }: {
-  actions: GitActions
-  request?: GitUiDiffRequest
-  revision: GitWorkbenchStatus
-  onOpenBlame?: (file: string, refSha?: string, refLabel?: string) => void
-}) {
-  const { api } = actions
-  const [result, setResult] = useState<{ key: string; revision?: GitWorkbenchStatus; data?: GitUiDiffData; hint?: string }>()
-  const sequence = useRef(0)
-  const key = JSON.stringify(request || null)
-  useEffect(() => {
-    const id = ++sequence.current
-    const input: GitUiDiffRequest | null = JSON.parse(key)
-    if (!input) return
-    if (input.file.endsWith('/')) {
-      setResult({ key, hint: '未跟踪目录无法直接预览，暂存后可逐文件查看差异。' })
-      return
-    }
-    void api.diff(input).then(value => {
-      if (id === sequence.current) setResult(value.ok ? { key, revision, data: value.data } : { key, hint: value.error })
-    }).catch(error => { if (id === sequence.current) setResult({ key, hint: String(error) }) })
-    return () => { sequence.current++ }
-  }, [api, key, revision])
-  const current = result?.key === key && (!result.revision || result.revision === revision) ? result : undefined
-  const hunkActionLabel = { stage: '正在暂存差异块…', unstage: '正在取消暂存差异块…', discard: '正在丢弃差异块…' } as const
-  const lineActionLabel = { stage: '正在暂存选中行…', unstage: '正在取消暂存选中行…', discard: '正在丢弃选中行…' } as const
-  const canApplyHunk = !!request && revision.ownership === 'writable-main' && !revision.conflictFiles.includes(request.file) && typeof api.applyHunk === 'function'
-  const canApplyLines = canApplyHunk && typeof api.applyLines === 'function'
-  const canBlame = !!request && typeof api.blame === 'function' && !!onOpenBlame && request.scope !== 'untracked'
-  return <GitDiffViewer data={current?.data} hint={current?.hint || (request && !current ? '正在读取差异…' : undefined)}
-    canApplyHunk={canApplyHunk} canApplyLines={canApplyLines}
-    hunkBusy={actions.busy || current?.revision !== revision}
-    canBlame={canBlame}
-    onOpenBlame={canBlame ? () => {
-      if (!request) return
-      const refSha = request.scope === 'commit' ? request.baseRef : request.scope === 'range' ? request.targetRef : undefined
-      onOpenBlame?.(request.file, refSha, refSha ? refSha.slice(0, 7) : undefined)
-    } : undefined}
-    onApplyHunk={async (action, hunkIndex, expectedHunkHeader, expectedHunkHash) => {
-      if (!request) return
-      const { dir, file, scope } = request
-      if (scope !== 'staged' && scope !== 'unstaged') return
-      if (action === 'discard' && !await actions.confirm('丢弃此改动块？', `${file}\n${expectedHunkHeader}\n仅恢复此改动块，操作无法撤销。`, '丢弃此块')) return
-      await actions.run(() => api.applyHunk({ dir, file, scope, action, hunkIndex, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
-        refreshScope: 'index', label: hunkActionLabel[action]
-      })
-    }}
-    onApplyLines={async (action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash) => {
-      if (!request || typeof api.applyLines !== 'function' || !expectedHunkHash || !lineIndices.length) return
-      const { dir, file, scope } = request
-      if (scope !== 'staged' && scope !== 'unstaged') return
-      if (action === 'discard' && !await actions.confirm('丢弃选中行？', `${file}\n${expectedHunkHeader}\n已勾选 ${lineIndices.length} 行改动，仅恢复这些行，操作无法撤销。`, `丢弃 (${lineIndices.length} 行)`)) return
-      await actions.run(() => api.applyLines!({ dir, file, scope, action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
-        refreshScope: 'index', label: lineActionLabel[action]
-      })
-    }} />
 }
 
 interface RepositoryProps {
@@ -573,63 +303,6 @@ function inRepo(dir: string, repoDir: string) {
   const root = sharedPathKey(repoDir)
   const key = sharedPathKey(dir)
   return !!root && (key === root || key.startsWith(root) && (/[\\/]$/.test(root) || /[\\/]/.test(key[root.length])))
-}
-
-function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkingTree, onGoIntegrations, onPush, onPull }: {
-  status: GitWorkbenchStatus
-  mode?: GitOpenTarget['mode']
-  pendingIntegrationCount: number
-  busy: boolean
-  onGoWorkingTree: () => void
-  onGoIntegrations: () => void
-  onPush: () => void
-  onPull: () => void
-}) {
-  if (status.ownership !== 'writable-main' || status.conflictKind || status.conflictFiles.length) return null
-  const pendingCount = status.unstaged.length + status.untracked.length
-  const stagedCount = status.staged.length
-  const totalChanges = pendingCount + stagedCount
-  const branchLabel = status.branch || status.headSha.slice(0, 8)
-  let tone: 'info' | 'ok' = 'info'
-  let headline = ''
-  let detail = ''
-  let primaryAction: { label: string; onClick: () => void; disabled?: boolean } | null = null
-
-  if (stagedCount > 0) {
-    headline = `已暂存 ${stagedCount} 个文件准备提交`
-    detail = pendingCount > 0
-      ? `另有 ${pendingCount} 个未暂存改动；在右侧写说明（或点「✨ AI 起草」）即可提交已暂存文件。`
-      : '在右侧填写提交说明（或点「✨ AI 起草」）后点击提交即可。'
-    if (mode !== 'working-tree') primaryAction = { label: '去工作区提交', onClick: onGoWorkingTree }
-  } else if (pendingCount > 0) {
-    headline = `当前有 ${pendingCount} 个文件改动未提交${status.ahead > 0 ? `（另有 ${status.ahead} 个本地提交待推送）` : ''}`
-    detail = '无需手动暂存：在右侧写说明可直接一键提交全部；只想提交部分请先点文件旁「+」。'
-    if (mode !== 'working-tree') primaryAction = { label: '去工作区查看', onClick: onGoWorkingTree }
-    else if (status.ahead > 0 && !status.detached && !status.unborn) primaryAction = { label: `推送待上传 (${status.ahead})`, onClick: onPush, disabled: busy }
-  } else if (status.behind > 0) {
-    headline = `远端分支有 ${status.behind} 个新提交可更新到本地`
-    detail = '工作区很干净，建议先拉取保持最新。'
-    primaryAction = { label: `立即拉取 (↓${status.behind})`, onClick: onPull, disabled: busy }
-  } else if (status.ahead > 0 && !status.detached && !status.unborn) {
-    headline = `工作区干净，本地有 ${status.ahead} 个提交待推送到远端`
-    detail = '点击右侧按钮即可上传到远端仓库。'
-    primaryAction = { label: status.upstream ? `推送 ${status.ahead} 个提交` : '首次推送到远端', onClick: onPush, disabled: busy }
-  } else if (pendingIntegrationCount > 0) {
-    headline = `有 ${pendingIntegrationCount} 份任务交付待合入`
-    detail = '可以查看改动并合入当前分支。'
-    if (mode !== 'integrations') primaryAction = { label: '去查看交付', onClick: onGoIntegrations }
-  } else {
-    tone = 'ok'
-    headline = `当前分支 ${branchLabel} 工作区干净${status.upstream ? '，已与远端同步' : ''}`
-    detail = totalChanges === 0 ? '可在此浏览提交历史，或点击顶部分支胶囊切换/新建分支。' : ''
-  }
-
-  return <div className={`gw-guide-bar${tone === 'ok' ? ' is-ok' : ''}`} role="status">
-    <span className="gw-guide-dot" aria-hidden="true" />
-    <span className="gw-guide-text"><b>{headline}</b>{detail && <span className="gw-guide-sub">{detail}</span>}</span>
-    <span className="gw-spacer" />
-    {primaryAction && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" disabled={primaryAction.disabled} onClick={primaryAction.onClick}>{primaryAction.label}</button>}
-  </div>
 }
 
 function Repository({ active, api, location, repos, choice, onRepo, onProbe, tasks, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
@@ -1274,9 +947,9 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
   const toggle = () => setOutput(value => !value)
   const pendingIntegrationCount = pending.length
   const tabs = [
-    ['log', '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
-    ['working-tree', '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
-    ['integrations', '任务交付', reviews ? pendingIntegrationCount : undefined, '查看任务交付的核对结论，合入改动或清理分支与工作树']
+    ['log', GitGraph, '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
+    ['working-tree', Files, '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
+    ['integrations', PackageCheck, '任务交付', reviews ? pendingIntegrationCount : undefined, '查看任务交付的核对结论，合入改动或清理分支与工作树']
   ] as const
 
   async function handleDismissConfirm(cleanup: boolean) {
@@ -1347,23 +1020,74 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
     const regular = refs.localBranches.filter(branch => !branch.name.startsWith('agentdeck/'))
     const autoCount = refs.localBranches.length - regular.length
     const list = regular.length ? regular : refs.localBranches.slice(0, 12)
-    const branchItems = list.map(branch => {
+    const branchItems: GitMenuItem[] = list.map(branch => {
       const current = !status.detached && status.branch === branch.name
-      const syncHint = branch.ahead || branch.behind ? ` (${branch.ahead ? `↑${branch.ahead}` : ''}${branch.ahead && branch.behind ? ' ' : ''}${branch.behind ? `↓${branch.behind}` : ''})` : ''
       const occupied = !!branch.checkedOutWorktree
       return {
-        label: `${current ? '✓ ' : occupied ? '🔒 ' : ''}${branch.name}${syncHint}`,
-        title: current ? '当前所在分支' : occupied ? `正被其他工作树占用 (${branch.checkedOutWorktree})，暂不可切换` : `切换到本地分支 ${branch.name}`,
+        label: branch.name,
+        icon: occupied ? Lock : GitBranch,
+        ...(current ? { checked: true } : {}),
+        meta: [branch.ahead ? `↑${branch.ahead}` : '', branch.behind ? `↓${branch.behind}` : ''].filter(Boolean).join(' ') || undefined,
+        title: current ? '当前所在分支' : occupied ? `正被其他工作树占用，暂不可切换：${branch.checkedOutWorktree}` : undefined,
         disabled: disabled || current || occupied,
         action: () => void checkoutLocalBranch(branch.name)
       }
     })
     open(event, [
+      { heading: '切换本地分支' },
       ...branchItems,
-      ...(autoCount > 0 ? [{ label: `另有 ${autoCount} 个 Agent 自动分支（可在左侧边栏展开）`, disabled: true, action: () => {} }] : []),
+      ...(autoCount > 0 ? [{ label: `另有 ${autoCount} 个 Agent 自动分支`, title: '在左侧「本地分支」里展开查看', icon: Bot, disabled: true, action: () => {} }] : []),
       { divider: true },
-      { label: '+ 新建分支…', title: '基于当前提交创建一个新的本地分支', disabled, action: () => commands.createBranch() }
-    ])
+      { heading: '当前分支' },
+      { label: '新建分支…', title: '从当前提交创建，可选择是否立即切换', icon: GitBranchPlus, disabled, action: () => commands.createBranch() },
+      { label: '合并其他分支…', title: '把另一个本地或远端分支合并进来', icon: GitMerge, disabled: mergeDisabled, action: openMerge },
+      { label: '重命名当前分支…', title: '只改本地名称，远端分支不受影响', icon: PencilLine, disabled: disabled || status.detached || !status.branch, action: () => commands.open('rename', status.branch) },
+      { label: '与其他分支对比', title: '查看两个分支之间的全部文件差异', icon: GitCompareArrows, disabled: busy || status.unborn, action: () => openCompare() },
+      { label: '复制分支名', icon: Copy, disabled: !status.branch, action: () => void copyGitText(status.branch, '分支名') }
+    ], { describe: true })
+  }
+
+  const mergeDisabled = disabled || !status?.branch || status.detached || !!status.conflictKind
+  function openMerge() {
+    if (!status) return
+    const sources = new Map<string, string | undefined>()
+    for (const branch of refs.localBranches) if (branch.name !== status.branch && !/^agentdeck\//i.test(branch.name)) sources.set(`refs/heads/${branch.name}`, branch.sha)
+    for (const branch of refs.remoteBranches) if (!/^agentdeck\//i.test(branch.shortName)) sources.set(`refs/remotes/${branch.name}`, branch.sha)
+    setMergeTarget({ status, sources })
+  }
+
+  function openSyncMenu(event: Parameters<typeof open>[0]) {
+    const pushBlocked = disabled || !!status?.conflictKind || status?.detached || status?.unborn
+    const manual = pullMode === 'manual-merge'
+    open(event, [
+      { heading: '同步' },
+      { label: '一键同步', title: '先拉取远端更新，再推送本地提交', icon: ArrowDownUp, disabled: pushBlocked, action: () => void smartSyncAll() },
+      { label: '仅检查远端更新', title: '只刷新领先和落后的数量，不改动本地文件（Fetch）', icon: CloudDownload, disabled: busy || !status || status.ownership === 'not-a-repo', action: () => void sync('fetch') },
+      { divider: true },
+      { heading: '拉取方式' },
+      { label: '智能合并', title: '能快进就快进，分叉时自动创建合并提交', checked: pullMode === 'merge', action: () => updatePullMode('merge') },
+      { label: '手动合并', title: '分叉时先暂存合并结果，由你检查后提交', checked: manual, action: () => updatePullMode('manual-merge') },
+      { label: '变基更新', title: '把本地提交接到远端最新提交之后，提交 ID 会改变', checked: pullMode === 'rebase', action: () => updatePullMode('rebase') },
+      { label: '仅快进', title: '本地与远端分叉时停止，不做任何改动', checked: pullMode === 'ff-only', action: () => updatePullMode('ff-only') },
+      { divider: true },
+      { heading: '遇到冲突' },
+      { label: '遇冲突时自动派 Agent 智能解决', title: manual ? '手动合并时不会自动派发，可在冲突区按需派 Agent' : '拉取或推送合并出现冲突时，自动派 Agent 处理', checked: autoResolveConflict && !manual, meta: autoResolveConflict && !manual ? '已开启' : '已关闭', disabled: manual, action: () => updateAutoResolve(!autoResolveConflict) }
+    ], { describe: true })
+  }
+
+  function openStashMenu(event: Parameters<typeof open>[0]) {
+    const latest = refs.stashes[0]
+    open(event, [
+      { heading: '保存' },
+      { label: '保存贮藏…', title: '临时收起当前改动，让工作区恢复干净', icon: Archive, action: () => commands.open('stash') },
+      { label: '保存贮藏，包含未跟踪文件…', title: '连同还没加入 Git 的新文件一起收起', icon: FolderArchive, disabled: !status?.untracked.length, action: () => commands.open('stash', undefined, { includeUntracked: true }) },
+      { divider: true },
+      { heading: latest ? `最新贮藏：${latest.message}` : '还没有贮藏' },
+      { label: '查看贮藏差异', title: '在下方预览改动，不影响工作区', icon: Eye, disabled: !latest, action: () => void commands.stash('show-diff', 'stash@{0}', latest?.sha) },
+      { label: '应用最新贮藏', title: '恢复改动，贮藏记录保留', icon: ArchiveRestore, disabled: !latest, action: () => void commands.stash('apply', 'stash@{0}', latest?.sha) },
+      { label: '弹出最新贮藏', title: '恢复改动，成功后删除这条贮藏', icon: PackageOpen, disabled: !latest, action: () => void commands.stash('pop', 'stash@{0}', latest?.sha) },
+      { label: '删除最新贮藏', title: '永久删除，无法撤销', icon: Trash2, danger: true, disabled: !latest, action: () => void commands.stash('drop', 'stash@{0}', latest?.sha) }
+    ], { describe: true })
   }
 
   return <div ref={shell} className="gw gw-shell" aria-label="Git 工作台" data-compact={compact}>
@@ -1380,14 +1104,6 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
             {repos.map(repo => <option key={repo.repoDir} value={repo.repoDir} title={repo.repoDir}>{repo.name}{repos.some(other => other !== repo && other.name === repo.name) && ` · ${repo.repoDir}`}</option>)}
           </select>
         </GitTooltip>
-        <GitTooltip title="添加本地仓库" desc="选择本机已有 Git 目录并常驻保存到列表">
-          <button className="gw-btn gw-btn-ghost" aria-label="+ 添加仓库" disabled={busy} onClick={addRepo}>+<span className="gw-optional"> 添加仓库</span></button>
-        </GitTooltip>
-        <GitTooltip title="多仓库总览" desc="集中查看全部已知仓库的分支、改动、冲突与待合入状态，支持一键批量检查远端更新">
-          <button type="button" className="gw-btn gw-btn-ghost" aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)}>
-            <LayoutGrid size={14} /><span>多仓总览</span>
-          </button>
-        </GitTooltip>
       </div>
       {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}（点击切换）`} desc={`点击快速切换本地分支或新建分支 · 提交 ${status.headSha.slice(0, 8)} · ↑ 本地待推送 · ↓ 远端待拉取`}>
         <button type="button" className="gw-branch-pill gw-branch-btn" disabled={busy} onClick={openBranchQuickMenu}>
@@ -1400,72 +1116,43 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
           <ChevronDown size={12} aria-hidden="true" />
         </button>
       </GitTooltip>}
-      {!!pending.length && <GitTooltip title={`${pending.length} 份任务交付待合入`} desc={`有改动尚未完整合入 ${pending[0].targetBranch || '目标分支'}，点击核对文件并合入。`}>
-        <button type="button" className="gw-btn gw-review-link" onClick={() => selectReview(pending[0])}>
-          <GitMerge size={14} />{pending.length} 待合入<ChevronRight size={13} />
-        </button>
-      </GitTooltip>}
       <div className="gw-sep" />
-      <div className="gw-segmented" role="group" aria-label="远端同步">
-        <GitTooltip title="拉取最新代码" desc={pullMode === 'manual-merge' ? '手动合并 · 能快进时直接更新，分叉时由你处理冲突、检查并提交合并结果' : `一步拉取远端更新（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}>
-          <button className={`gw-btn${status && status.behind > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}>
-            <ArrowDownToLine size={14} />{status && status.behind > 0 ? <>拉取<span className="gw-sync-badge">↓{status.behind}</span></> : '拉取'}
-          </button>
-        </GitTooltip>
-        <GitTooltip title="推送到远端" desc={pullMode === 'manual-merge' ? '如需合并，推送会暂停。请手动提交合并结果后再推送。' : '把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送'}>
-          <button className={`gw-btn${status && status.ahead > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || !!status?.conflictKind || status?.detached || status?.unborn} onClick={() => void sync('push')}>
-            <ArrowUpFromLine size={14} />{status && !status.upstream ? '首次推送' : status && status.ahead > 0 ? <>推送<span className="gw-sync-badge">↑{status.ahead}</span></> : '推送'}
-          </button>
-        </GitTooltip>
-        <GitTooltip title="更多同步与冲突选项" desc="一键同步、仅检查远端更新（不改本地）、开关「遇冲突自动派 Agent 解决」及切换拉取方式">
-          <button className="gw-btn gw-sync-more" aria-label="同步选项" disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={event => open(event, [
-            { label: '一键同步（先拉取再推送）', title: '一步拉取远端更新并推送本地提交', disabled: disabled || !!status?.conflictKind || status?.detached || status?.unborn, action: () => void smartSyncAll() },
-            { label: '仅检查远端更新（不改本地代码）', title: '仅查询服务器有没有新提交并刷新 ↑↓ 计数，不改动你本地任何文件 (Fetch)', disabled: busy || !status || status.ownership === 'not-a-repo', action: () => void sync('fetch') },
-            { divider: true },
-            { label: pullMode === 'manual-merge' ? '手动合并期间暂停自动派 Agent' : `${autoResolveConflict ? '✓ ' : ''}遇冲突时自动派 Agent 智能解决`, disabled: pullMode === 'manual-merge', title: pullMode === 'manual-merge' ? '手动合并时可按需派发 Agent' : '开启后，拉取或推送合并发生冲突时会自动派发 Agent 智能处理', ai: true, action: () => updateAutoResolve(!autoResolveConflict) },
-            { divider: true },
-            { label: `${pullMode === 'merge' ? '● ' : '○ '}拉取方式：智能合并（自动提交）`, title: '能快进就快进，分叉且无冲突时自动创建合并提交', action: () => updatePullMode('merge') },
-            { label: `${pullMode === 'manual-merge' ? '● ' : '○ '}拉取方式：手动合并（自己提交）`, title: '能快进就快进，分叉时暂存合并结果并预填提交说明，由你解决冲突并提交', action: () => updatePullMode('manual-merge') },
-            { label: `${pullMode === 'rebase' ? '● ' : '○ '}拉取方式：变基更新（线性历史）`, title: '把本地提交逐个重放到远端最新提交之后，重放的提交会获得新的 ID', action: () => updatePullMode('rebase') },
-            { label: `${pullMode === 'ff-only' ? '● ' : '○ '}拉取方式：仅快进（分叉时中止）`, title: '仅当本地未分叉时更新，分叉时报错中止 (ff-only)', action: () => updatePullMode('ff-only') }
-          ])}>{autoResolveConflict && pullMode !== 'manual-merge' && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
-        </GitTooltip>
+      <div className="gw-toolset" role="group" aria-label="远端同步">
+        <GitToolButton icon={ArrowDownToLine} label="拉取" tone="in" tip="拉取最新代码"
+          desc={pullMode === 'manual-merge' ? '手动合并 · 能快进时直接更新，分叉时由你处理冲突、检查并提交合并结果' : `一步拉取远端更新（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}
+          count={status && status.behind > 0 ? `↓${status.behind}` : undefined}
+          disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')} />
+        <GitToolButton icon={ArrowUpFromLine} label={status && !status.upstream ? '首次推送' : '推送'} tone="out" tip="推送到远端"
+          desc={pullMode === 'manual-merge' ? '如需合并，推送会暂停。请手动提交合并结果后再推送。' : '把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送'}
+          count={status && status.ahead > 0 ? `↑${status.ahead}` : undefined}
+          disabled={disabled || !!status?.conflictKind || status?.detached || status?.unborn} onClick={() => void sync('push')} />
+        <GitToolButton icon={ArrowDownUp} label="同步" aria-label="同步选项" menu tip="同步选项" desc="一键同步、检查远端更新、拉取方式和冲突处理"
+          disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={openSyncMenu}>
+          {autoResolveConflict && pullMode !== 'manual-merge' && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}
+        </GitToolButton>
       </div>
       <div className="gw-sep" />
-      <div className="gw-group gw-branch-tools">
-        <GitTooltip title="合并分支" desc="选择本地或远端跟踪分支，合并到当前分支">
-          <button className="gw-btn gw-btn-ghost" disabled={disabled || !status?.branch || status.detached || !!status.conflictKind} onClick={() => {
-            if (!status) return
-            const sources = new Map<string, string | undefined>()
-            for (const branch of refs.localBranches) if (branch.name !== status.branch && !/^agentdeck\//i.test(branch.name)) sources.set(`refs/heads/${branch.name}`, branch.sha)
-            for (const branch of refs.remoteBranches) if (!/^agentdeck\//i.test(branch.shortName)) sources.set(`refs/remotes/${branch.name}`, branch.sha)
-            setMergeTarget({ status, sources })
-          }}><GitMerge size={14} />合并</button>
-        </GitTooltip>
-        <GitTooltip title="新建分支" desc="基于当前提交创建一个新的本地分支">
-          <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={() => commands.createBranch()}>+ 新建分支</button>
-        </GitTooltip>
-        <GitTooltip title="贮藏 (Stash)" desc="把当前未提交的改动临时存起来，切分支或拉代码后再恢复">
-          <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={event => open(event, [
-            { label: '保存贮藏…', title: '将当前工作区与暂存区改动保存到贮藏栈', action: () => commands.open('stash') }, { divider: true },
-            { label: '应用最新贮藏', title: '将最近一条贮藏应用回工作区并保留记录', disabled: !refs.stashes.length, action: () => void commands.stash('apply', 'stash@{0}', refs.stashes[0]?.sha) },
-            { label: '弹出最新贮藏', title: '将最近一条贮藏应用回工作区并删除该记录', disabled: !refs.stashes.length, action: () => void commands.stash('pop', 'stash@{0}', refs.stashes[0]?.sha) }
-          ])}>贮藏 ▾</button>
-        </GitTooltip>
+      <div className="gw-toolset" role="group" aria-label="分支与贮藏">
+        <GitToolButton icon={GitMerge} label="合并" tone="branch" collapsible tip="合并分支" desc="选择本地或远端跟踪分支，合并到当前分支" disabled={mergeDisabled} onClick={openMerge} />
+        <GitToolButton icon={GitBranchPlus} label="新建分支" tone="branch" collapsible tip="新建分支" desc="基于当前提交创建一个新的本地分支" disabled={disabled} onClick={() => commands.createBranch()} />
+        <GitToolButton icon={Archive} label="贮藏" tone="stash" collapsible menu tip="贮藏 (Stash)" desc="把当前未提交的改动临时存起来，切分支或拉代码后再恢复"
+          count={refs.stashes.length || undefined} disabled={disabled} onClick={openStashMenu} />
       </div>
+      {!!pending.length && <>
+        <div className="gw-sep" />
+        <GitToolButton icon={PackageCheck} label="待合入" tone="task" className="gw-review-link" count={pending.length} tip={`${pending.length} 份任务交付待合入`}
+          desc={`有改动尚未完整合入 ${pending[0].targetBranch || '目标分支'}，点击核对文件并合入。`} onClick={() => selectReview(pending[0])} />
+      </>}
       <div className="gw-spacer" />
-      <div className="gw-group gw-utility-tools">
-        <GitTooltip title="凭据密码库" desc="使用系统加密管理各 Git 服务器的账号与访问令牌，拉取/推送免重复输入">
-          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => setVaultOpen(true)}><KeyRound size={14} />凭据</button>
-        </GitTooltip>
-        <GitTooltip title="刷新仓库状态" desc="重新扫描工作区文件变更、分支列表与提交历史">
-          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={refreshAll}><RefreshCw size={14} />刷新</button>
-        </GitTooltip>
-        <GitTooltip title="命令日志 (Output)" desc="查看提交、拉取、推送等显式 Git 命令执行记录与输出（后台状态刷新默认静默）">
-          <button className="gw-btn gw-btn-ghost" aria-expanded={output} onClick={toggle}>
-            {entries[0]?.ok === false && <span className="gw-dot-err" aria-label="最近命令失败" />}<Terminal size={14} />命令日志
-          </button>
-        </GitTooltip>
+      <div className="gw-toolset gw-utility-tools" role="group" aria-label="仓库与工具">
+        <GitToolButton icon={LayoutGrid} label="多仓总览" collapsible tip="多仓库总览" desc="集中查看全部已知仓库的分支、改动、冲突与待合入状态，支持一键批量检查远端更新"
+          aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)} />
+        <GitToolButton icon={FolderPlus} label="添加仓库" collapsible tip="添加本地仓库" desc="选择本机已有 Git 目录并常驻保存到列表" disabled={busy} onClick={addRepo} />
+        <GitToolButton icon={KeyRound} label="凭据" collapsible tip="凭据密码库" desc="使用系统加密管理各 Git 服务器的账号与访问令牌，拉取/推送免重复输入" disabled={busy} onClick={() => setVaultOpen(true)} />
+        <GitToolButton icon={RefreshCw} label="刷新" collapsible tip="刷新仓库状态" desc="重新扫描工作区文件变更、分支列表与提交历史" disabled={busy} onClick={refreshAll} />
+        <GitToolButton icon={SquareTerminal} label="命令日志" collapsible tip="命令日志" desc="查看提交、拉取、推送等 Git 命令的执行记录与输出" aria-expanded={output} onClick={toggle}>
+          {entries[0]?.ok === false && <span className="gw-dot-err" aria-label="最近命令失败" />}
+        </GitToolButton>
       </div>
     </header>
     {activeOp && <OperationProgressBar activeOp={activeOp} onOutput={() => setOutput(true)}
@@ -1510,10 +1197,10 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
       <main className="gw-workspace">
         <div className="gw-modebar">
           <div className="gw-tabs">
-            {tabs.map(([key, title, count, desc]) => <GitTooltip key={key} title={title} desc={desc}>
+            {tabs.map(([key, TabIcon, title, count, desc]) => <GitTooltip key={key} title={title} desc={desc}>
               <button className={`gw-tab${!multiRepoOpen && !compareState && mode === key ? ' active' : ''}`}
                 aria-pressed={!multiRepoOpen && !compareState && mode === key}
-                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}>{title}{count !== undefined && <span className={`badge${key === 'integrations' && count > 0 ? ' has-pending' : ''}`}>{count}</span>}</button>
+                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}><TabIcon size={15} strokeWidth={1.75} aria-hidden="true" />{title}{count !== undefined && <span className={`badge${key === 'integrations' && count > 0 ? ' has-pending' : ''}`}>{count}</span>}</button>
             </GitTooltip>)}
           </div>
           <GitTooltip title="对比分支或提交" desc="任意对比两个分支、标签或提交哈希之间的全部文件改动，并可让 Agent 一键总结">
@@ -1611,7 +1298,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
                 <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => invalidateStash()}><X size={13} />退出贮藏预览</button>
               </div>
               <GitDiffViewer data={stashDiff} />
-            </div> : <Preview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
+            </div> : <GitPreview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
           </div>
         </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'} {error && <button onClick={() => void refresh()}>重试</button>}</div>}
       </main>

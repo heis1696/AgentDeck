@@ -214,26 +214,6 @@
   flex: none;
 }
 
-/* ---- 待合入语义轻提示 ---- */
-.gw-multirepo-pane .gw-repos-int-hint {
-  flex: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 6px 14px;
-  background: color-mix(in srgb, var(--status-queued-bg) 55%, var(--bg));
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-dim);
-  font-size: var(--text-micro);
-  line-height: var(--leading-normal);
-}
-
-.gw-multirepo-pane .gw-repos-int-hint svg {
-  color: var(--status-queued-fg);
-  margin-top: 2px;
-  flex: none;
-}
-
 /* ---- 滚动区与空态 ---- */
 .gw-multirepo-pane .gw-multirepo-scroll {
   flex: 1;
@@ -644,8 +624,7 @@
 @container (max-width: 420px) {
   .gw-multirepo-pane .gw-repos-header,
   .gw-multirepo-pane .gw-batch-bar,
-  .gw-multirepo-pane .gw-repos-banner,
-  .gw-multirepo-pane .gw-repos-int-hint {
+  .gw-multirepo-pane .gw-repos-banner {
     padding-inline: 10px;
   }
 

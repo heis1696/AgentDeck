@@ -22,7 +22,7 @@ if (!process.versions.electron) {
   const profile = fs.mkdtempSync(path.join(output, 'profile-'))
   try {
     const result = spawnSync(require('electron'), [__filename], {
-      stdio: 'inherit', timeout: 45000, windowsHide: true, env: { ...process.env, GIT_FIXTURE_PROFILE: profile }
+      stdio: 'inherit', timeout: 120000, windowsHide: true, env: { ...process.env, GIT_FIXTURE_PROFILE: profile }
     })
     if (result.error) throw result.error
     process.exitCode = result.status ?? 1
@@ -92,12 +92,93 @@ if (!process.versions.electron) {
     await ready(`!!document.querySelector('.gw-sidebar')`)
     await click('.gw-task-branch')
     await ready(`!document.querySelector('.gw-sidebar') && !!document.querySelector('.gw-review')`)
-    await click('.gw-repo-tools > :last-child button')
+    await click('.gw-utility-tools > :first-child button')
     await ready(`document.querySelectorAll('.gw-repo-review-btn').length === 2`)
     await capture('780-light-repositories')
     await click('.gw-repo-card[data-repo-dir="/fixture/tools"] .gw-repo-review-btn')
     await ready(`document.querySelector('.gw-repo-select').value === '/fixture/tools' && !!document.querySelector('.gw-review')`)
-    console.log('Git Electron smoke passed at 1320 and 780 CSS pixels in light and dark modes')
+    // 其余页面、菜单和弹窗：逐一截图，并检查横向溢出与顶栏行数
+    const clickText = async (selector, text) => {
+      const id = await evaluate(`(() => {
+        document.querySelectorAll('[data-shot]').forEach(node => node.removeAttribute('data-shot'))
+        const node = [...document.querySelectorAll(${JSON.stringify(selector)})].find(item => item.textContent.includes(${JSON.stringify(text)}))
+        node?.setAttribute('data-shot', '1')
+        return !!node
+      })()`)
+      assert.ok(id, `未找到 ${selector} ${text}`)
+      await click('[data-shot]')
+    }
+    const contextMenu = async selector => {
+      const point = await evaluate(`(() => { const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: Math.round(rect.left + 60), y: Math.round(rect.top + 12) } })()`)
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ ...point, type, button: 'right', clickCount: 1 })
+      await ready(`!!document.querySelector('.gw-ctx-menu')`)
+    }
+    const escape = async () => {
+      for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'Escape' })
+      await ready(`!document.querySelector('.gw-ctx-menu') && !document.querySelector('.overlay')`)
+    }
+    const load = async (scene, width, theme) => {
+      win.setContentSize(width, 810)
+      await win.loadFile(path.join(output, 'index.html'), { query: { scene } })
+      await evaluate(`document.documentElement.classList.toggle('light', ${theme === 'light'})`)
+      await ready(`!!document.querySelector('.gw-shell') && document.querySelector('.gw-shell').dataset.compact === '${width < 960}' && !!document.querySelector('.gw-tab')`)
+      await wait(250)
+    }
+    const shot = async name => {
+      await capture(name)
+      const layout = await evaluate(`(() => {
+        const bar = document.querySelector('.gw-topbar')
+        return { overflow: document.documentElement.scrollWidth - window.innerWidth, bar: bar.scrollWidth - bar.clientWidth, height: bar.offsetHeight }
+      })()`)
+      assert.ok(layout.overflow <= 0 && layout.bar <= 0, `${name} 横向溢出 ${JSON.stringify(layout)}`)
+      assert.ok(layout.height <= 64, `${name} 顶栏不是一行 ${JSON.stringify(layout)}`)
+    }
+    for (const [width, theme] of [[1320, 'dark'], [1320, 'light'], [780, 'light']]) {
+      const prefix = `${width}-${theme}`
+      await load('many', width, theme)
+      await shot(`${prefix}-many`)
+      await click('.gw-tabs > :nth-child(1) button')
+      await ready(`document.querySelectorAll('.gw-commit-row').length > 5 && !!document.querySelector('.gw-commit-title')`)
+      await shot(`${prefix}-log`)
+      await clickText('.gw-modebar button', '对比')
+      await ready(`!!document.querySelector('.gw-compare-pane .gw-file-row')`)
+      await shot(`${prefix}-compare`)
+      await load('conflict', width, theme)
+      await ready(`!!document.querySelector('.gw-resolver-code')`)
+      await shot(`${prefix}-conflict`)
+    }
+    await load('many', 1320, 'dark')
+    for (const [text, name] of [['同步', 'sync'], ['贮藏', 'stash']]) {
+      await clickText('.gw-tool', text)
+      await ready(`!!document.querySelector('.gw-ctx-menu')`)
+      await shot(`1320-dark-menu-${name}`)
+      await escape()
+    }
+    await click('.gw-branch-pill')
+    await shot('1320-dark-menu-branch')
+    await escape()
+    await contextMenu('.gw-file-row')
+    await shot('1320-dark-menu-file')
+    await escape()
+    await clickText('.gw-tool', '合并')
+    await ready(`!!document.querySelector('.gw-input-dialog')`)
+    await shot('1320-dark-dialog-merge')
+    await escape()
+    await clickText('.gw-tool', '凭据')
+    await ready(`!!document.querySelector('.gw-vault-dialog')`)
+    await shot('1320-dark-dialog-vault')
+    await load('clean', 1320, 'light')
+    await click('.gw-tabs > :nth-child(1) button')
+    await ready(`!!document.querySelector('.gw-commit-row')`)
+    await contextMenu('.gw-commit-row:nth-of-type(4)')
+    await shot('1320-light-menu-commit')
+    await clickText('.gw-ctx-item', '重置当前分支')
+    await ready(`!!document.querySelector('.gw-input-dialog')`)
+    await shot('1320-light-dialog-reset')
+    await escape()
+    await click('.gw-tabs > :nth-child(2) button')
+    await shot('1320-light-clean')
+    console.log('Git Electron smoke passed: 1320 and 780 CSS pixels, light and dark, all pages, menus and dialogs')
     app.quit()
   }).catch(error => { console.error(error); app.exit(1) })
 }
@@ -109,13 +190,36 @@ function installBridge() {
   const branches = [{ name: branch, current: true, ahead: 1, behind: 0 }, { name: 'feature/search', ahead: 0, behind: 0 }]
   const ok = data => ({ ok: true, data })
   const listen = () => () => {}
+  const scene = new URLSearchParams(location.search).get('scene') || ''
+  const text = value => ({ exists: true, text: value })
+  const dirs = ['src/main/git-ui', 'src/renderer/src/components/git', 'scripts', 'docs/plan']
+  const names = ['status', 'delivery', 'integration-review-pane', 'log-graph', 'conflict-resolver']
+  const many = Array.from({ length: 40 }, (_, i) => ({ path: `${dirs[i % 4]}/${names[i % 5]}-${i + 1}.ts`, unstaged: 'MMD'[i % 3], additions: i * 3 + 1, deletions: i % 7 }))
+  const sha = value => value.toString(16).padStart(40, '0')
+  const subjects = ['任务交付按内容核对，支持有冲突时合入', '预置队员影子存档与整队重置', '合并 feature/search', '搜索结果按最近使用排序', '搜索框支持拼音首字母', '修复空仓库首次推送', '发布 0.54.0', '拉取前检查会被覆盖的未跟踪文件', '推送失败时提示远端有新提交', '差异区支持逐行暂存', '收紧提交图泳道宽度', '初始化仓库']
+  const parents = [[1], [2], [5, 3], [4], [5], [6], [7], [8], [9], [10], [11], []]
+  const authors = ['林舟', '林舟', '周宁', '周宁', '陈安', '林舟', '林舟', '周宁', '陈安', '林舟', '陈安', '林舟']
+  const refsAt = { 0: [{ name: 'main', kind: 'head', isHead: true }], 1: [{ name: 'origin/main', kind: 'remote' }], 3: [{ name: 'feature/search', kind: 'branch' }], 6: [{ name: 'v0.54.0', kind: 'tag' }] }
+  const commits = subjects.map((subject, i) => ({ hash: i ? sha(i) : headSha, shortHash: (i ? sha(i + 0xa1b2c0) : headSha).slice(-7), parents: parents[i].map(sha), subject,
+    author: authors[i], authorEmail: 'dev@example.com', authorDate: new Date(Date.now() - i * 9e6 - 6e5).toISOString(), refs: refsAt[i] || [] }))
+  const changed = [{ path: file, status: 'M', additions: 12, deletions: 4 }, { path: 'src/styles/search.css', status: 'M', additions: 24, deletions: 3 }, { path: 'src/index.ts', status: 'A', additions: 6, deletions: 0 }]
   window.agentdeck = { agents: { list: async () => [] }, gitUi: {
     repos: async dirs => ok(dirs.map(repoDir => ({ repoDir, name: repoDir.split('/').pop(), branch, isRepo: true,
       ahead: 1, behind: 0, staged: 1, unstaged: 1, untracked: 0, conflicted: 0, pendingIntegrationCount: 1, activeTaskCount: 0 }))),
-    status: async dir => ok({ dir, repoDir: dir, branch, branches, headSha, ownership: 'writable-main', activeTasks: [],
-      upstream: 'origin/main', conflictFiles: [], ahead: 1, behind: 0, totalEntries: 2, staged: [{ path: 'index.ts', staged: 'A' }],
-      unstaged: [{ path: file, unstaged: 'M', additions: 1, deletions: 1 }], untracked: [] }),
-    refs: async () => ok({ localBranches: branches, remoteBranches: [{ name: 'origin/main' }], tags: [], stashes: [] }),
+    log: async () => ok({ commits, hasMore: false, nextSkip: commits.length, headSha }),
+    commitDetail: async ({ commitSha }) => ok({ ...commits.find(item => item.hash === commitSha), body: '逐文件比对内容，已经进入主线的改动不再提示待合入。', committer: '林舟', committerDate: new Date().toISOString(), files: changed }),
+    compareRefs: async ({ baseRef, targetRef, mode }) => ok({ baseRef, targetRef, baseSha: headSha, targetSha: sha(3), mergeBaseSha: sha(5), mode, effectiveMode: mode, aheadCount: 4, behindCount: 2, totalAdditions: 42, totalDeletions: 7, files: changed }),
+    blame: async ({ file }) => ok({ file, ignoreWhitespace: false, binary: false, truncated: false, totalLines: 0, lines: [] }),
+    stashOp: async () => ok({ summary: '' }), branchOp: async () => ok({ summary: '' }), commitOp: async () => ok({ summary: '' }), tagOp: async () => ok({ summary: '' }), sync: async () => ok({ summary: '' }),
+    credentialList: async () => ok({ encryptionAvailable: true, items: [], entries: [] }),
+    revealFile: async () => ok({}), ignoreFile: async () => ok({ added: [] }), applyHunk: async () => ok({}), applyLines: async () => ok({}),
+    conflictVersions: async dirAndFile => ok({ file: dirAndFile.file, oursLabel: 'main', theirsLabel: 'feature/search', base: text('const limit = 20\n'),
+      ours: text('export function search(query: string) {\n  const limit = 40\n  const needle = query.trim()\n  return repositories.slice(0, limit)\n}\n'), theirs: text('export function search(query: string) {\n  const limit = 100\n  return repositories.slice(0, limit)\n}\n') }),
+    status: async dir => ok({ ...(scene === 'conflict' ? { conflictKind: 'merge' } : {}), dir, repoDir: dir, branch, branches, headSha, ownership: 'writable-main', activeTasks: [],
+      upstream: 'origin/main', conflictFiles: scene === 'conflict' ? [file, 'src/legacy/filter.ts'] : [], ahead: 1, behind: scene === 'many' ? 3 : 0, totalEntries: 2, staged: scene === 'clean' ? [] : [{ path: 'index.ts', staged: 'A' }],
+      unstaged: scene === 'clean' ? [] : scene === 'many' ? many : scene === 'conflict' ? [{ path: file, unstaged: 'U', conflicted: true, conflictCode: 'UU' }, { path: 'src/legacy/filter.ts', unstaged: 'U', conflicted: true, conflictCode: 'UD' }]
+        : [{ path: file, unstaged: 'M', additions: 1, deletions: 1 }], untracked: scene === 'many' ? [{ path: 'notes/review.txt', untracked: true }] : [] }),
+    refs: async () => ok({ localBranches: branches, remoteBranches: [{ name: 'origin/main' }], tags: scene ? [{ name: 'v0.54.0', sha: sha(6), shortSha: '0000006' }] : [], stashes: scene ? [{ ref: 'stash@{0}', index: 0, sha: sha(99), message: '调整筛选交互' }] : [] }),
     integrations: async repoDir => ok({ repoDir, currentBranch: branch, currentHeadSha: headSha, mainDirty: true, items: [{
       taskId: 'search', taskTitle: '改进仓库搜索与历史筛选', issueIdentifier: 'AD-42', taskStatus: 'done', kind: 'integration',
       branch: 'agentdeck/task-search', targetBranch: branch, sourceSha: 'b'.repeat(40), targetSha: headSha, mergeBaseSha: 'c'.repeat(40),

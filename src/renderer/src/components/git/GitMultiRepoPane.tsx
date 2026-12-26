@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
-  AlertCircle, ArrowRight, CheckCircle2, FolderGit2, GitBranch, Info,
+  AlertCircle, ArrowRight, CheckCircle2, FolderGit2, GitBranch,
   LoaderCircle, Plus, RefreshCw, Search, X
 } from 'lucide-react'
 import type {
@@ -186,10 +186,6 @@ export function GitMultiRepoPane({
     )
   }, [mergedRepos, trimmedQuery])
 
-  const pendingIntegrationTotal = useMemo(
-    () => mergedRepos.reduce((acc, repo) => acc + Math.max(0, repo.pendingIntegrationCount || 0), 0),
-    [mergedRepos]
-  )
 
   const batchRunning = !!batchOpId
   const isCancelling = batchRunning && cancellingOpId === batchOpId
@@ -534,15 +530,6 @@ export function GitMultiRepoPane({
           >
             <X size={13} aria-hidden="true" />
           </button>
-        </div>
-      )}
-
-      {pendingIntegrationTotal > 0 && (
-        <div className="gw-repos-int-hint">
-          <Info size={13} aria-hidden="true" />
-          <span>
-            「待合入」指{PENDING_INTEGRATION_HINT}；点击对应仓库右侧按钮可直接进入任务交付。
-          </span>
         </div>
       )}
 

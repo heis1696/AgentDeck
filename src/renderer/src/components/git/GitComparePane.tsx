@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ArrowLeftRight, Sparkles, X } from 'lucide-react'
+import { ArrowLeftRight, Copy, ExternalLink, FolderSearch, ScanSearch, Sparkles, X } from 'lucide-react'
 import type {
   GitCompareMode, GitCompareRefsData, GitRefsData, GitUiDiffRequest, GitWorkbenchStatus
 } from '../../../../shared/git-ui'
@@ -158,16 +158,16 @@ export function GitComparePane({
     const data = state.data
     const files = paths.length ? paths : [path]
     return [
-      { label: '查看目标版本逐行追溯 (Blame)', title: `在目标引用 ${data?.targetRef || ''} 上追溯此文件每行修改来源`, disabled: !onOpenBlame || !data, action: () => { if (data) onOpenBlame?.(path, data.targetSha) } },
+      { icon: ScanSearch, label: '查看目标版本逐行追溯 (Blame)', title: `在目标引用 ${data?.targetRef || ''} 上追溯此文件每行修改来源`, disabled: !onOpenBlame || !data, action: () => { if (data) onOpenBlame?.(path, data.targetSha) } },
       { divider: true },
-      { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
-      { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+      { icon: ExternalLink, label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
+      { icon: FolderSearch, label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
       { divider: true },
-      { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copyGitText(files.join('\n'), '相对路径') },
-      { label: '复制绝对路径', action: () => void copyGitText(files.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
-      { label: '复制文件名', action: () => void copyGitText(files.map(gitFileName).join('\n'), '文件名') },
+      { icon: Copy, label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copyGitText(files.join('\n'), '相对路径') },
+      { icon: Copy, label: '复制绝对路径', action: () => void copyGitText(files.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
+      { icon: Copy, label: '复制文件名', action: () => void copyGitText(files.map(gitFileName).join('\n'), '文件名') },
       { divider: true },
-      { label: '✨ 让 Agent 总结选中文件对比', ai: true, disabled: actions.busy || !data, action: () => summarizeCompare(files) }
+      { label: '让 Agent 总结选中文件对比', ai: true, disabled: actions.busy || !data, action: () => summarizeCompare(files) }
     ]
   }
 

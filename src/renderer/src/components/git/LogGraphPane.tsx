@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type CSSProperties } from 'react'
+import { Cherry, Copy, ExternalLink, FileText, FolderSearch, GitBranchPlus, GitCommitHorizontal, GitCompareArrows, History, RotateCcw, ScanSearch, Sparkles, Tag, Undo2, X } from 'lucide-react'
 import { computeCommitLanes } from '../../../../shared/git-ui'
 import type {
   CommitLaneEdge, CommitLaneRow, GitBranchSummary, GitCommitDetail, GitCommitRef,
@@ -61,12 +62,27 @@ function formatRelativeTime(value: string) {
   return relativeTime.format(Math.round(seconds), 'second')
 }
 
+function formatFullTime(value: string) {
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : value
+}
+
 function refClass(ref: GitCommitRef) {
   return ref.kind === 'integration' ? 'gw-ref-int' : `gw-ref-${ref.kind}`
 }
 
 function refLabel(ref: GitCommitRef) {
   return ref.kind === 'head' && ref.name !== 'HEAD' ? `HEAD → ${ref.name}` : ref.name
+}
+
+function authorTone(author: string) {
+  let hash = 0
+  for (const char of author) hash = (hash * 31 + char.codePointAt(0)!) >>> 0
+  return `var(--git-lane-${hash % 8})`
+}
+
+function AuthorMark({ author }: { author: string }) {
+  return <i className="gw-author-mark" style={{ '--gw-author': authorTone(author) } as CSSProperties} aria-hidden="true">{[...author.trim()][0]?.toUpperCase() || '?'}</i>
 }
 
 function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean }) {
@@ -357,7 +373,7 @@ export function LogGraphPane({
   }
 
   const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
-  const graphWidth = lanes.reduce((width, lane) => Math.max(width, LANE_START * 2 + (lane.laneCount - 1) * LANE_GAP + 4), 96)
+  const graphWidth = lanes.reduce((width, lane) => Math.max(width, LANE_START * 2 + (lane.laneCount - 1) * LANE_GAP + 4), 40)
   const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
   const end = Math.min(log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
 
@@ -402,12 +418,12 @@ export function LogGraphPane({
     const hasTwoPicked = comparePick.length === 2 && comparePick.includes(commit.hash)
     const compareItems: GitMenuItem[] = onCompareRefs ? [
       ...(hasTwoPicked ? [{
-        label: '对比这两次提交',
+        icon: GitCompareArrows, label: '对比这两次提交',
         title: `对比 ${comparePick[0].slice(0, 7)} 与 ${comparePick[1].slice(0, 7)} 的全部改动`,
         action: () => onCompareRefs(comparePick[0], comparePick[1])
       }] : []),
       ...(status.headSha && commit.hash !== status.headSha ? [{
-        label: '与当前 HEAD 对比',
+        icon: GitCompareArrows, label: '与当前 HEAD 对比',
         title: `对比此提交 (${commit.shortHash || commit.hash.slice(0, 7)}) 与当前 HEAD 的差异`,
         action: () => onCompareRefs(commit.hash, status.branch || status.headSha)
       }] : []),
@@ -415,16 +431,16 @@ export function LogGraphPane({
     ] : []
     return [
       ...compareItems,
-      { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)}`, title: '检出此提交到工作区（分离 HEAD 状态，Checkout）', disabled, action: () => void commitOp('checkout', commit) },
-      { label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
-      { label: '在此提交打标签…', title: '为此提交创建版本标签 (Tag)', disabled, action: () => actions.createTag(commit.hash) },
+      { icon: GitCommitHorizontal, label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)}`, title: '检出此提交到工作区（分离 HEAD 状态，Checkout）', disabled, action: () => void commitOp('checkout', commit) },
+      { icon: GitBranchPlus, label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
+      { icon: Tag, label: '在此提交打标签…', title: '为此提交创建版本标签 (Tag)', disabled, action: () => actions.createTag(commit.hash) },
       { divider: true },
-      { label: '拣选到当前分支', title: mergeHint || '把此提交的改动复制到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, action: () => void commitOp('cherry-pick', commit) },
-      { label: '撤销此提交（新建还原提交）', title: mergeHint || '生成一条反向提交来抵消此提交改动 (Revert)', disabled: disabled || !!mergeHint, action: () => void commitOp('revert', commit) },
-      { label: '重置当前分支到此提交…', title: '将当前分支指针回退到此提交，支持软/混合/硬重置 (Reset)', disabled, danger: true, action: () => actions.reset(commit.hash) },
+      { icon: Cherry, label: '拣选到当前分支', title: mergeHint || '把此提交的改动复制到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, action: () => void commitOp('cherry-pick', commit) },
+      { icon: Undo2, label: '撤销此提交（新建还原提交）', title: mergeHint || '生成一条反向提交来抵消此提交改动 (Revert)', disabled: disabled || !!mergeHint, action: () => void commitOp('revert', commit) },
+      { icon: RotateCcw, label: '重置当前分支到此提交…', title: '将当前分支指针回退到此提交，支持软/混合/硬重置 (Reset)', disabled, danger: true, action: () => actions.reset(commit.hash) },
       { divider: true },
-      { label: '复制完整提交哈希 (Hash)', action: () => void copy(commit.hash, 'Hash') },
-      { label: '✨ 让 Agent 解释此次提交', ai: true, disabled: actions.busy, action: () => explain(commit) }
+      { icon: Copy, label: '复制完整提交哈希 (Hash)', action: () => void copy(commit.hash, 'Hash') },
+      { label: '让 Agent 解释此次提交', ai: true, disabled: actions.busy, action: () => explain(commit) }
     ]
   }
 
@@ -432,18 +448,18 @@ export function LogGraphPane({
     const commit = detail?.hash === selected ? detail : undefined
     const files = paths.length ? paths : [path]
     return [
-      { label: '还原此文件到此提交版本', title: '用当前历史提交中的文件内容覆盖工作区', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
+      { icon: RotateCcw, label: '还原此文件到此提交版本', title: '用当前历史提交中的文件内容覆盖工作区', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
       { divider: true },
-      { label: '查看此文件提交历史', title: '在提交历史中筛选仅修改过此文件的提交（追踪重命名 --follow）', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
-      { label: '查看此版本逐行追溯 (Blame)', title: '追溯此提交版本下该文件每一行的来源提交与作者', disabled: !onOpenBlame || !commit, action: () => { if (commit) onOpenBlame?.(path, commit.hash) } },
-      { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
-      { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+      { icon: History, label: '查看此文件提交历史', title: '在提交历史中筛选仅修改过此文件的提交（追踪重命名 --follow）', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+      { icon: ScanSearch, label: '查看此版本逐行追溯 (Blame)', title: '追溯此提交版本下该文件每一行的来源提交与作者', disabled: !onOpenBlame || !commit, action: () => { if (commit) onOpenBlame?.(path, commit.hash) } },
+      { icon: ExternalLink, label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
+      { icon: FolderSearch, label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
       { divider: true },
-      { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(files.join('\n'), '路径') },
-      { label: '复制绝对路径', action: () => void copy(files.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
-      { label: '复制文件名', action: () => void copy(files.map(gitFileName).join('\n'), '文件名') },
+      { icon: Copy, label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(files.join('\n'), '路径') },
+      { icon: Copy, label: '复制绝对路径', action: () => void copy(files.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
+      { icon: Copy, label: '复制文件名', action: () => void copy(files.map(gitFileName).join('\n'), '文件名') },
       { divider: true },
-      { label: '✨ 让 Agent 解释此次提交', ai: true, disabled: actions.busy || !commit, action: () => { if (commit) void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash, files }) } }
+      { label: '让 Agent 解释此次提交', ai: true, disabled: actions.busy || !commit, action: () => { if (commit) void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash, files }) } }
     ]
   }
 
@@ -454,7 +470,7 @@ export function LogGraphPane({
     <div className="gw-log-left">
       <div className="gw-log-filter">
         {pathFilter && <button type="button" className="gw-filter-chip" title={`${pathFilter}（已开启 --follow 追踪重命名）`} aria-label={`清除文件筛选 ${pathFilter}`}
-          disabled={!onClearPathFilter} onClick={() => { invalidateSearch(); onClearPathFilter?.() }}>📄 <span>{pathFilter}</span> ×</button>}
+          disabled={!onClearPathFilter} onClick={() => { invalidateSearch(); onClearPathFilter?.() }}><FileText size={13} aria-hidden="true" /><span>{pathFilter}</span><X size={12} aria-hidden="true" /></button>}
         {pathFilter && onOpenBlame && <GitTooltip title="追溯此文件 (Blame)" desc="打开此文件的逐行修改追溯视图">
           <button type="button" className="gw-btn gw-btn-sm" onClick={() => onOpenBlame(pathFilter)}>追溯</button>
         </GitTooltip>}
@@ -492,7 +508,7 @@ export function LogGraphPane({
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash, event.ctrlKey || event.metaKey) }
             }} onContextMenu={event => {
               if (!isComparePicked) chooseCommit(commit.hash)
-              open(event, commitMenu(commit))
+              open(event, commitMenu(commit), { describe: true })
             }}>
             <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
             <div className="gw-commit-msg">
@@ -501,7 +517,7 @@ export function LogGraphPane({
               {pathFilter && !commit.fileOrigPath && commit.filePath && commit.filePath !== pathFilter && <span className="gw-ref-chip gw-ref-remote" title={`当时路径：${commit.filePath}`}>{commit.filePath}</span>}
               <span className="gw-clip" title={commit.subject}>{commit.subject}</span>
             </div>
-            <span className="gw-dim gw-clip" title={commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author}>{commit.author}</span>
+            <span className="gw-dim gw-author" title={commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author}><AuthorMark author={commit.author} /><span className="gw-clip">{commit.author}</span></span>
             <span className="gw-mono gw-faint" title={commit.hash}>{commit.shortHash || commit.hash.slice(0, 7)}</span>
             <span className="gw-faint" title={commit.authorDate}>{formatRelativeTime(commit.authorDate)}</span>
           </div>
@@ -525,30 +541,28 @@ export function LogGraphPane({
             {currentCommit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
           </div>}
           {currentCommit.body && <div className="gw-commit-body gw-dim" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{currentCommit.body}</div>}
-          <div className="gw-dim" title={currentCommit.authorEmail}>{currentCommit.author} · {currentCommit.authorDate}<span className="gw-faint">（{formatRelativeTime(currentCommit.authorDate)}）</span></div>
-          <div className="gw-commit-sha-row">
-            <span className="gw-mono gw-faint gw-commit-sha" title={currentCommit.hash}>{currentCommit.hash}</span>
-            <button type="button" className="gw-btn gw-btn-sm gw-copy-sha" title="复制完整提交哈希 (Hash)"
-              onClick={() => void copy(currentCommit.hash, 'Hash')}>复制哈希</button>
+          <div className="gw-dim gw-author" title={currentCommit.authorEmail}><AuthorMark author={currentCommit.author} />{currentCommit.author} <span className="gw-faint" title={currentCommit.authorDate}>{formatFullTime(currentCommit.authorDate)}（{formatRelativeTime(currentCommit.authorDate)}）</span>
+            <button type="button" className="gw-btn gw-btn-sm gw-copy-sha" title={`复制完整提交哈希：${currentCommit.hash}`} aria-label="复制哈希"
+              onClick={() => void copy(currentCommit.hash, 'Hash')}><Copy size={12} aria-hidden="true" />{currentCommit.shortHash || currentCommit.hash.slice(0, 7)}</button>
           </div>
           <div className="gw-commit-actions">
             <GitTooltip title="Agent 解释提交" desc="派发 Agent 结合改动内容通俗总结本次提交的目的与影响">
-              <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy} onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
+              <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy} onClick={() => explain(currentCommit)}><Sparkles size={13} aria-hidden="true" />让 Agent 解释提交</button>
             </GitTooltip>
             <GitTooltip title="拣选 (Cherry-Pick)" desc={mergeHint || '把这条提交的改动单独复制到当前分支'}>
-              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}>拣选</button>
+              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}><Cherry size={13} aria-hidden="true" />拣选</button>
             </GitTooltip>
             <GitTooltip title="撤销提交 (Revert)" desc={mergeHint || '创建一条新的反向提交来抵消本次改动'}>
-              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('revert', currentCommit)}>还原提交</button>
+              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('revert', currentCommit)}><Undo2 size={13} aria-hidden="true" />还原提交</button>
             </GitTooltip>
             <GitTooltip title="新建分支" desc="以此提交为起点创建一个新分支">
-              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}>新建分支</button>
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}><GitBranchPlus size={13} aria-hidden="true" />新建分支</button>
             </GitTooltip>
             <GitTooltip title="创建标签 (Tag)" desc="为这条提交打上版本标记">
-              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}>打标签</button>
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}><Tag size={13} aria-hidden="true" />打标签</button>
             </GitTooltip>
             <GitTooltip title="重置分支 (Reset)" desc="把当前分支回退到此提交（可选软/混合/硬重置）">
-              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}>重置 ▾</button>
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}><RotateCcw size={13} aria-hidden="true" />重置</button>
             </GitTooltip>
           </div>
         </div>

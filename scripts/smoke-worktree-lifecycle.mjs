@@ -953,6 +953,51 @@ try {
     await runGeneratedExcludesVariant('no-gitignore-coverage', '*.log\n')
     console.log('  OK GENERATED_EXCLUDES 落盘回归：两变体落盘成功，根目录生成物不进分支，深层同名目录不受影响')
   }
+  // ---- 目录联接回归：Windows 版 git worktree remove 会穿过联接删掉目标里的文件。
+  // 队员把 node_modules 联接到主仓库后，回收工作树曾清空主仓库依赖。----
+  if (process.platform === 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-junction-'))
+    try {
+      const repo = path.join(tmp, 'repo')
+      fs.mkdirSync(repo, { recursive: true })
+      const g = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+      g('init', '-q', '-b', 'main')
+      g('config', 'user.email', 'smoke@example.com')
+      g('config', 'user.name', 'AgentDeck Smoke')
+      fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n')
+      fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n')
+      g('add', '.')
+      g('commit', '-qm', 'base')
+      const deps = path.join(repo, 'node_modules')
+      const kept = path.join(deps, 'left-pad', 'index.js')
+      const seed = () => { fs.mkdirSync(path.dirname(kept), { recursive: true }); fs.writeFileSync(kept, 'keep\n') }
+      const intact = () => fs.existsSync(kept) && fs.readFileSync(kept, 'utf8') === 'keep\n'
+      for (const [label, rel, force] of [
+        ['根目录联接，普通回收', 'node_modules', false],
+        ['根目录联接，强制回收', 'node_modules', true],
+        ['深层联接，强制回收', path.join('packages', 'app', 'node_modules'), true]
+      ]) {
+        seed()
+        const name = `junction_${rel.length}_${force}`
+        const tree = await createWorktree(repo, name, 'main', name)
+        const link = path.join(tree.path, rel)
+        fs.mkdirSync(path.dirname(link), { recursive: true })
+        fs.symlinkSync(deps, link, 'junction')
+        const result = await reclaimWorktree(tree.path, { force, deleteBranch: true, expectedOwnerTaskId: name })
+        check(result.ok && !fs.existsSync(tree.path), `${label}：工作树已移除（${result.reason ?? 'ok'}）`)
+        check(intact(), `${label}：联接目标里的依赖完好`)
+      }
+      seed()
+      const dirtyTree = await createWorktree(repo, 'junction_dirty', 'main', 'junction_dirty')
+      const dirtyLink = path.join(dirtyTree.path, 'node_modules')
+      fs.symlinkSync(deps, dirtyLink, 'junction')
+      fs.writeFileSync(path.join(dirtyTree.path, 'base.txt'), 'unsaved\n')
+      const refused = await reclaimWorktree(dirtyTree.path, { expectedOwnerTaskId: 'junction_dirty' })
+      check(!refused.ok && fs.existsSync(dirtyLink) && intact(), '有未提交改动时保留工作树、联接和依赖')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+    }
+  }
   console.log('\nWORKTREE LIFECYCLE SMOKE PASSED')
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })

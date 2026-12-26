@@ -57,7 +57,7 @@
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .gw-changes-pane .gw-file-row[aria-current="true"] b { color: var(--accent); }
-.gw-changes-pane .gw-file-name b { flex: 0 1 auto; min-width: 0; }
+.gw-changes-pane .gw-file-name b { flex: 0 0 auto; min-width: 0; max-width: 100%; }
 .gw-changes-pane .gw-file-name span { flex: 0 1 auto; min-width: 0; color: var(--text-dim); }
 .gw-changes-pane .gw-stat-mini { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .gw-changes-pane .gw-row-hover-acts { opacity: 1; }
@@ -149,7 +149,11 @@
 .gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary) { background: transparent; border-color: transparent; }
 .gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary):hover { background: var(--bg-hover); }
 .gw-changes-diff .gw-changes-diff-more { margin: var(--space-2); }
-@container gw-changes-diff (max-width: 45rem) {
+@container gw-changes-diff (max-width: 52rem) {
+  .gw-changes-diff .gw-diff-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .gw-changes-diff .gw-changes-diff-path strong { flex-shrink: 0; max-width: 100%; }
+}
+@container gw-changes-diff (max-width: 34rem) {
   .gw-changes-diff .gw-changes-diff-file { flex-basis: 100%; }
   .gw-changes-diff .gw-changes-diff-controls { justify-content: flex-start; }
 }

@@ -28,6 +28,21 @@
 .gw-commit-row.compare-picked.selected { box-shadow: inset 3px 0 0 var(--accent); }
 .gw-graph-list:focus-visible { outline: none; }
 
+.gw-author { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gw-author-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--gw-author) 26%, var(--bg-raised));
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-style: normal;
+  font-weight: var(--weight-semibold);
+}
+
 /* ---------- 图谱：HEAD 节点光环 ---------- */
 .gw-head-ring { pointer-events: none; }
 
@@ -65,11 +80,14 @@
 
 /* ---------- 提交详情侧栏 ---------- */
 .gw-log-right { container-type: inline-size; }
-.gw-log-right .gw-commit-meta { gap: 6px; padding: 12px 14px; }
-.gw-log-right .gw-commit-title { font-size: var(--text-title-sm); line-height: 1.4; overflow-wrap: anywhere; }
+.gw-log-right .gw-commit-meta { gap: 5px; padding: 8px 12px; }
+.gw-log-right .gw-commit-title { font-size: var(--text-body); line-height: 1.4; overflow-wrap: anywhere; }
 .gw-commit-refs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .gw-commit-refs .gw-ref-chip { max-width: 100%; overflow: hidden; }
 .gw-commit-body {
+  max-height: 7.2em;
+  overflow-y: auto;
+  flex: none;
   padding: 6px 8px;
   border-left: 2px solid var(--border-strong);
   border-radius: var(--radius-xs);
@@ -77,9 +95,8 @@
   font-size: var(--text-caption);
   line-height: 1.6;
 }
-.gw-commit-sha-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.gw-commit-sha { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
-.gw-copy-sha { flex: none; font-size: var(--text-micro); }
+.gw-copy-sha { flex: none; margin-left: auto; font-family: var(--font-mono); }
+.gw-log-right .gw-author { flex-wrap: wrap; }
 
 /* ---------- 双引用对比：方向标签与互换按钮 ---------- */
 .gw-compare-pane { container-type: inline-size; }

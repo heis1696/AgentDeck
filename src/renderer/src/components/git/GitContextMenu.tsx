@@ -1,18 +1,35 @@
 import { useCallback, useEffect, useLayoutEffect, useState, type MouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { Check, Sparkles, type LucideIcon } from 'lucide-react'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 export type GitMenuItem =
   | { divider: true }
-  | { label: string; action: () => void; disabled?: boolean; danger?: boolean; ai?: boolean; kbd?: string; title?: string }
+  | { heading: string }
+  | {
+    label: string
+    action: () => void
+    disabled?: boolean
+    danger?: boolean
+    ai?: boolean
+    kbd?: string
+    /** 默认作为悬停提示；菜单以 describe 打开时直接显示在名称下方 */
+    title?: string
+    icon?: LucideIcon
+    /** 右侧的补充信息，例如 ↑1 或数量 */
+    meta?: string
+    /** 可勾选的选项传布尔值，普通操作不传 */
+    checked?: boolean
+  }
 
 interface MenuState {
   x: number
   y: number
   items: GitMenuItem[]
+  describe: boolean
 }
 
-export function useGitMenu(busy = false): { open: (event: MouseEvent, items: GitMenuItem[]) => void; close: () => void; menu: ReactNode } {
+export function useGitMenu(busy = false): { open: (event: MouseEvent, items: GitMenuItem[], options?: { describe?: boolean }) => void; close: () => void; menu: ReactNode } {
   const [state, setState] = useState<MenuState | null>(null)
   useEffect(() => {
     if (busy) setState(null)
@@ -26,14 +43,15 @@ export function useGitMenu(busy = false): { open: (event: MouseEvent, items: Git
     closeOnOutside: true
   })
 
-  const open = useCallback((event: MouseEvent, items: GitMenuItem[]) => {
+  const open = useCallback((event: MouseEvent, items: GitMenuItem[], options?: { describe?: boolean }) => {
     event.preventDefault()
     event.stopPropagation()
     const anchor = event.currentTarget.getBoundingClientRect()
     setState({
       x: event.type === 'click' ? anchor.left : event.clientX,
       y: event.type === 'click' ? anchor.bottom : event.clientY,
-      items
+      items,
+      describe: options?.describe === true
     })
   }, [])
 
@@ -69,7 +87,7 @@ export function useGitMenu(busy = false): { open: (event: MouseEvent, items: Git
   const menu = state ? createPortal(
     <div
       ref={menuRef}
-      className="gw-ctx-menu open"
+      className={`gw-ctx-menu open${state.describe ? ' is-described' : ''}`}
       role="menu"
       tabIndex={-1}
       style={{ position: 'fixed', left: state.x, top: state.y, minWidth: 'min(210px, calc(100vw - 16px))', maxWidth: 'calc(100vw - 16px)', maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
@@ -87,17 +105,29 @@ export function useGitMenu(busy = false): { open: (event: MouseEvent, items: Git
         buttons[next].focus()
       }}
     >
-      {state.items.map((item, index) => 'divider' in item
-        ? <div className="gw-ctx-divider" role="separator" key={index} />
-        : <button
+      {state.items.map((item, index) => {
+        if ('divider' in item) return <div className="gw-ctx-divider" role="separator" key={index} />
+        if ('heading' in item) return <div className="gw-ctx-heading" role="presentation" key={index}>{item.heading}</div>
+        const Icon = item.checked ? Check : item.checked === false ? undefined : item.icon ?? (item.ai ? Sparkles : undefined)
+        return <button
           type="button"
-          role="menuitem"
+          role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+          aria-checked={item.checked}
           className={`gw-ctx-item${item.danger ? ' danger' : ''}${item.ai ? ' ai' : ''}`}
           disabled={item.disabled}
-          title={item.title}
+          title={state.describe ? undefined : item.title}
           key={index}
           onClick={() => { setState(null); item.action() }}
-        ><span>{item.label}</span>{item.kbd && <span className="gw-ctx-kbd">{item.kbd}</span>}</button>)}
+        >
+          <span className="gw-ctx-icon" aria-hidden="true">{Icon && <Icon size={15} strokeWidth={1.75} />}</span>
+          <span className="gw-ctx-text">
+            <span>{item.label}</span>
+            {state.describe && item.title && <small>{item.title}</small>}
+          </span>
+          {item.meta && <span className="gw-ctx-meta">{item.meta}</span>}
+          {item.kbd && <kbd className="gw-ctx-kbd">{item.kbd}</kbd>}
+        </button>
+      })}
     </div>,
     document.body
   ) : null

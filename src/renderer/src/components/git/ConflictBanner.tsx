@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { AlertTriangle, Bot, Check, CircleX } from 'lucide-react'
 import type { GitConflictMarker, GitConflictVersionsData, GitUiDiffData, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
 import { revealGitFile } from './gitFileActions'
@@ -105,7 +106,7 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
   }
 
   const headline = merging && !files.length ? '合并待提交'
-    : files.length ? (kind ? `正在${kindLabel} (${kind})，遇到 ${files.length} 个文件冲突` : `有 ${files.length} 个未合并文件`)
+    : files.length ? (kind ? `正在${kindLabel}，遇到 ${files.length} 个文件冲突` : `有 ${files.length} 个未合并文件`)
     : kind ? `${kindLabel}冲突已全部解决，可继续` : ''
   const stepGuide = merging
     ? files.length ? '可以选择一方的版本，或在编辑器中修改后点「标记已解决」。全部解决后，在工作区检查并提交合并。' : '请在工作区核对暂存内容和提交说明，点击「提交合并」完成合并。'
@@ -116,11 +117,11 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
 
   return <section className="gw-conflict" aria-label="冲突处理">
     {(kind || !!files.length) && <><div className="gw-row gw-wrap">
-      <strong>{headline}</strong>
+      <strong className="gw-conflict-title"><AlertTriangle size={15} aria-hidden="true" />{headline}</strong>
       {!!files.length && <>
         <AgentSelect choice={choice} disabled={disabled} />
         <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled} title="派发 Agent 结合上下文解决所有冲突文件"
-          onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}>派 Agent 解决</button>
+          onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}><Bot size={13} aria-hidden="true" />派 Agent 解决</button>
         {onToggleAutoResolve && <label className="gw-auto-resolve-opt" title="开启后，拉取或推送合并遇到冲突时将自动派发 Agent 解决">
           <input type="checkbox" checked={autoResolveConflict} onChange={event => onToggleAutoResolve(event.target.checked)} />
           <span>遇冲突自动派 Agent</span>
@@ -128,8 +129,8 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
       </>}
       {merging && <button className="gw-btn gw-btn-sm" onClick={() => onPreview()}>查看合并结果</button>}
       {kind && !merging && <button className="gw-btn gw-btn-sm gw-btn-primary" disabled={disabled || !!files.length}
-        title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}>完成{kindLabel}</button>}
-      {kind && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled} title="中止并恢复到冲突前的状态" onClick={() => void finish(true)}>放弃{kindLabel}</button>}
+        title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}><Check size={13} aria-hidden="true" />完成{kindLabel}</button>}
+      {kind && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled} title="中止并恢复到冲突前的状态" onClick={() => void finish(true)}><CircleX size={13} aria-hidden="true" />放弃{kindLabel}</button>}
     </div>
     <div className="gw-conflict-steps">{stepGuide}</div></>}
     {markerFiles?.length ? <div className="gw-marker-note" role="status">
@@ -152,7 +153,7 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
           <button className="gw-path" title={file} onClick={() => onPreview(file)}><b data-code="U">U</b><span className="gw-clip">{file}</span></button>
           <button className="gw-btn gw-btn-sm" disabled={disabled} title="保留当前分支的内容并标记已解决" onClick={() => void adopt(file, 'ours')}>采用己方（本地）</button>
           <button className="gw-btn gw-btn-sm" disabled={disabled} title="采用传入分支的内容并标记已解决" onClick={() => void adopt(file, 'theirs')}>采用对方</button>
-          <button className="gw-btn gw-btn-sm" disabled={disabled} title="如果你已在编辑器中手动解决此文件冲突，点此加入暂存区并标记已解决" onClick={() => void markResolved(file)}>✓ 标记已解决</button>
+          <button className="gw-btn gw-btn-sm" disabled={disabled} title="如果你已在编辑器中手动解决此文件冲突，点此加入暂存区并标记已解决" onClick={() => void markResolved(file)}><Check size={13} aria-hidden="true" />标记已解决</button>
         </div>)}
       </div>)}
     {markerRequest && <ConflictMarkerDialog request={{ files: markerRequest.files, proceedLabel: markerRequest.proceedLabel }}

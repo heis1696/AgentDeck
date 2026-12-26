@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { GitCompareArrows } from 'lucide-react'
+import { Bot, CircleCheck, CircleX, ExternalLink, GitCompareArrows, GitMerge, Trash2, X } from 'lucide-react'
 import {
   isArchivedIntegrationItem,
   type GitApplyDeliveryData,
@@ -327,7 +327,7 @@ export function IntegrationReviewPane({
           <strong>{item.taskTitle}</strong>
           {picker}
           <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost gw-end" onClick={() => actions.onOpenTask(taskId)}>
-            打开原任务
+            <ExternalLink size={14} aria-hidden="true" />打开原任务
           </button>
         </div>
 
@@ -348,7 +348,7 @@ export function IntegrationReviewPane({
                   title={dismissBlockedReason || '清理残留分支与工作树（删除前保留快照）'}
                   onClick={() => onRequestDismiss!(item, true)}
                 >
-                  清理分支与工作树
+                  <Trash2 size={14} aria-hidden="true" />清理分支与工作树
                 </button>
               )
             ) : isLandedOrEmpty ? (
@@ -373,7 +373,7 @@ export function IntegrationReviewPane({
                     title={dismissBlockedReason || '确认已合入并清理关联分支或工作树'}
                     onClick={() => onRequestDismiss!(item, true)}
                   >
-                    确认已合入并清理
+                    <CircleCheck size={14} aria-hidden="true" />确认已合入并清理
                   </button>
                 )}
                 <button
@@ -383,7 +383,7 @@ export function IntegrationReviewPane({
                   title={agentBlockedReason || '派 Agent 逐文件核对是否已合入'}
                   onClick={() => void dispatchDelivery()}
                 >
-                  派 Agent 核对
+                  <Bot size={14} aria-hidden="true" />派 Agent 核对
                 </button>
                 <AgentSelect className="gw-select" choice={choice} disabled={Boolean(agentBlockedReason)} />
                 <button
@@ -393,7 +393,7 @@ export function IntegrationReviewPane({
                   title={forceMergeBlockedReason || '仍然把任务改动写入主工作区'}
                   onClick={() => void applyFiles(forceMergeFiles, 'merge')}
                 >
-                  仍要合入
+                  <GitMerge size={14} aria-hidden="true" />仍要合入
                 </button>
               </>
             ) : (
@@ -405,7 +405,7 @@ export function IntegrationReviewPane({
                   title={mergeBlockedReason || '仅写入主工作区，不暂存、不提交'}
                   onClick={() => void applyFiles(selectedPaths, 'merge')}
                 >
-                  合入选中的 {selectedPaths.length} 个文件
+                  <GitMerge size={14} aria-hidden="true" />合入选中的 {selectedPaths.length} 个文件
                 </button>
                 <button
                   type="button"
@@ -414,7 +414,7 @@ export function IntegrationReviewPane({
                   title={agentBlockedReason || '派 Agent 合入选中改动'}
                   onClick={() => void dispatchDelivery()}
                 >
-                  派 Agent 合入
+                  <Bot size={14} aria-hidden="true" />派 Agent 合入
                 </button>
                 <AgentSelect className="gw-select" choice={choice} disabled={Boolean(agentBlockedReason)} />
                 {showDismissBtn && (
@@ -425,7 +425,7 @@ export function IntegrationReviewPane({
                     title={dismissBlockedReason || '标记为不需要合入'}
                     onClick={() => onRequestDismiss!(item, false)}
                   >
-                    不需要了
+                    <CircleX size={14} aria-hidden="true" />不需要了
                   </button>
                 )}
               </>
@@ -441,7 +441,7 @@ export function IntegrationReviewPane({
                     title={dismissBlockedReason || '清理分支与工作树（删除前保留快照）'}
                     onClick={() => onRequestDismiss!(item, true)}
                   >
-                    清理分支与工作树
+                    <Trash2 size={14} aria-hidden="true" />清理分支与工作树
                   </button>
                 )
               ) : isLikelyLanded ? (
@@ -454,7 +454,7 @@ export function IntegrationReviewPane({
                       title={dismissBlockedReason || '确认已合入并清理'}
                       onClick={() => onRequestDismiss!(item, true)}
                     >
-                      确认已合入并清理
+                      <CircleCheck size={14} aria-hidden="true" />确认已合入并清理
                     </button>
                   )}
                   {delivery && (
@@ -466,7 +466,7 @@ export function IntegrationReviewPane({
                         title={agentBlockedReason || '派 Agent 核对是否已合入'}
                         onClick={() => void dispatchDelivery()}
                       >
-                        派 Agent 核对
+                        <Bot size={14} aria-hidden="true" />派 Agent 核对
                       </button>
                       <AgentSelect className="gw-select" choice={choice} disabled={Boolean(agentBlockedReason)} />
                     </>
@@ -483,7 +483,7 @@ export function IntegrationReviewPane({
                         title={agentBlockedReason || '派 Agent 合入改动'}
                         onClick={() => void dispatchDelivery()}
                       >
-                        派 Agent 合入
+                        <Bot size={14} aria-hidden="true" />派 Agent 合入
                       </button>
                       <AgentSelect className="gw-select" choice={choice} disabled={Boolean(agentBlockedReason)} />
                     </>
@@ -496,7 +496,7 @@ export function IntegrationReviewPane({
                       title={dismissBlockedReason || '标记为不需要合入'}
                       onClick={() => onRequestDismiss!(item, false)}
                     >
-                      不需要了
+                      <CircleX size={14} aria-hidden="true" />不需要了
                     </button>
                   )}
                 </>
@@ -515,7 +515,7 @@ export function IntegrationReviewPane({
           <div className="gw-delivery-alert is-err" role="alert">
             <span className="gw-delivery-alert-text">{failure.error}</span>
             <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭错误提示" onClick={() => setFailure(undefined)}>
-              ×
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -542,7 +542,7 @@ export function IntegrationReviewPane({
               去工作区查看
             </button>
             <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭提示" onClick={() => setApplySummary(undefined)}>
-              ×
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
