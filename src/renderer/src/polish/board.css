@@ -183,7 +183,8 @@
 .board-card .board-card-start:disabled { opacity: 0.55; cursor: default; }
 
 .board-page { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
-.board-page .board { flex: 1; min-height: 0; }
+/* 列区透明：主题画布与环境光由 .board-page 整页铺底，不能在这里再盖一层底色 */
+.board-page .board { flex: 1; min-height: 0; background: transparent; }
 .board-toolbar { flex-shrink: 0; flex-wrap: wrap; }
 .board-retention-note { font-size: var(--text-micro); color: var(--text-dim); }
 .board-orphans { display: flex; flex-direction: column; gap: 8px; margin-top: auto; padding-top: 14px; border-top: 1px dashed var(--border); }
@@ -602,7 +603,7 @@
   gap: 9px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
-  background: var(--header-bg);
+  background: transparent;
 }
 
 .board-toolbar-row1,

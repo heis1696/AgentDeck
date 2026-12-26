@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Bot, CircleCheck, CircleX, ExternalLink, GitCompareArrows, GitMerge, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Bot, CircleCheck, CircleX, ExternalLink, GitCompareArrows, GitMerge, Trash2, X } from 'lucide-react'
 import {
   isArchivedIntegrationItem,
   type GitApplyDeliveryData,
@@ -13,13 +13,16 @@ import {
   canCleanupDeliveryTarget,
   getDeliveryFileMergeInfo,
   getDeliveryFileStateInfo,
+  getDeliveryName,
   getDeliveryPresentation,
+  getMissingLines,
+  reviewKey,
   isDefaultCheckedDeliveryFile,
   isDeliveryTaskRunning,
   isFullSha,
   type DeliveryDiffMode
 } from './deliveryReview'
-import { reviewKey } from './GitRepoSidebar'
+import { DeliveryOverview } from './DeliveryOverview'
 
 interface Props {
   status: GitWorkbenchStatus
@@ -28,9 +31,10 @@ interface Props {
   items: GitIntegrationWorktreeItem[]
   checking: boolean
   failed: boolean
-  sidebarHidden?: boolean
   onReview: (item: GitIntegrationWorktreeItem) => void
   onRequestDismiss?: (item: GitIntegrationWorktreeItem, defaultCleanup?: boolean) => void
+  onBatchCleaned?: (cleanedKeys: string[]) => void
+  onShowAll: () => void
   onCompare: (item: GitIntegrationWorktreeItem) => void
   mainDirty: boolean
   file?: string
@@ -52,8 +56,8 @@ function statusCodeLabel(code: string): string {
 }
 
 export function IntegrationReviewPane({
-  status, actions, item, items, checking, failed, sidebarHidden = false,
-  onReview, onRequestDismiss, onCompare, mainDirty, file, diffMode, onChangeDiffMode, onSelect, onWorkingTree
+  status, actions, item, items, checking, failed,
+  onReview, onRequestDismiss, onBatchCleaned, onShowAll, onCompare, mainDirty, file, diffMode, onChangeDiffMode, onSelect, onWorkingTree
 }: Props) {
   const { api, run, choice } = actions
   const [failure, setFailure] = useState<GitFailure>()
@@ -82,7 +86,7 @@ export function IntegrationReviewPane({
     if (selectAllRef.current) selectAllRef.current.indeterminate = someChecked
   }, [someChecked])
 
-  const picker = items.length > 0 && (!item || (sidebarHidden && items.length > 1)) ? (
+  const picker = items.length > 0 && !item ? (
     <select
       className="gw-select gw-review-picker"
       aria-label="选择任务交付"
@@ -95,7 +99,7 @@ export function IntegrationReviewPane({
       {!item && <option disabled value="">选择任务交付</option>}
       {items.map(entry => (
         <option key={reviewKey(entry)} value={reviewKey(entry)}>
-          {entry.issueIdentifier ? `${entry.issueIdentifier} · ` : ''}{entry.taskTitle}
+          {entry.issueIdentifier ? `${entry.issueIdentifier} · ` : ''}{getDeliveryName(entry).title}
         </option>
       ))}
     </select>
@@ -105,6 +109,11 @@ export function IntegrationReviewPane({
     () => items.filter(entry => !isArchivedIntegrationItem(entry) && !isDeliveryTaskRunning(entry, status)).length,
     [items, status]
   )
+
+  if (!item && items.length > 0 && !failed) {
+    return <DeliveryOverview status={status} actions={actions} items={items} checking={checking}
+      onReview={onReview} onRequestDismiss={onRequestDismiss} onBatchCleaned={onBatchCleaned} />
+  }
 
   if (!item) {
     return (
@@ -158,6 +167,8 @@ export function IntegrationReviewPane({
             ? '任务尚未结束，请等待任务完成后再操作'
             : ''
 
+  const { title, from } = getDeliveryName(item)
+  const missing = getMissingLines(item)
   const presentation = getDeliveryPresentation(item, mainDirty, status)
   const selectedPaths = deliveryFiles.filter(entry => checked.has(entry.path)).map(entry => entry.path)
   const unlandedPaths = deliveryFiles
@@ -324,18 +335,27 @@ export function IntegrationReviewPane({
     <section className="gw-review gw-delivery-pane gw-scroll">
       <div className="gw-delivery-head">
         <div className="gw-delivery-title">
-          <strong>{item.taskTitle}</strong>
-          {picker}
+          <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={onShowAll}><ArrowLeft size={14} aria-hidden="true" />全部交付</button>
+          <strong title={item.worker?.title ?? item.taskTitle}>{title}</strong>
           <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost gw-end" onClick={() => actions.onOpenTask(taskId)}>
             <ExternalLink size={14} aria-hidden="true" />打开原任务
           </button>
         </div>
 
+        {from && <div className="gw-delivery-from">{from}</div>}
         <div className={`gw-delivery-verdict is-${presentation.tone}`}>{presentation.headline}</div>
         <div className="gw-delivery-why">
           {presentation.reason}
           {!!item.conflictFiles?.length && <span> 工作树存在未解决冲突：{item.conflictFiles.join('、')}。</span>}
         </div>
+
+        {missing.length > 0 && !dismissed && <details className="gw-delivery-missing" open={isLikelyLanded}>
+          <summary>{targetLabel} 里没找到的内容，{missing.length} 个文件</summary>
+          {missing.map(entry => <div key={entry.path}>
+            <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" title={entry.path} onClick={() => { onChangeDiffMode('target'); onSelect(entry.path) }}>{entry.path.split('/').pop()}</button>
+            <pre>{entry.lines.join('\n')}{entry.more > 0 ? `\n另有 ${entry.more} 行` : ''}</pre>
+          </div>)}
+        </details>}
 
         <div className="gw-delivery-actions">
           {useDeliveryFlow && delivery ? (

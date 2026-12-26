@@ -165,11 +165,14 @@ function compareLines(file: GitDeliveryFile, patch: string, target: Buffer, unch
   const current = multiset(target.toString().split('\n'))
   const hits = (prefix: string) => {
     let total = 0, matched = 0
+    const missing: string[] = []
     for (const [line, count] of multiset(body.filter(l => l.startsWith(prefix)).map(l => l.slice(1)))) {
       total += count
-      matched += Math.min(count, current.get(line) ?? 0)
+      const found = Math.min(count, current.get(line) ?? 0)
+      matched += found
+      if (found < count && missing.length < 8) missing.push(line.slice(0, 200))
     }
-    return { total, matched }
+    return { total, matched, missing }
   }
   const added = hits('+'), removed = hits('-')
   file.matchedLines = added.matched
@@ -181,13 +184,22 @@ function compareLines(file: GitDeliveryFile, patch: string, target: Buffer, unch
     }
   } else if (added.matched) {
     file.state = added.matched === added.total && (!removed.total || removed.matched < removed.total) ? 'contained' : 'partial'
+    if (added.missing.length) file.missingLines = added.missing
   }
 }
+
+/** 目标分支也改过这个文件，且新增行大多能找到：多半是合入后又被继续修改 */
+const mostlyLanded = (f: GitDeliveryFile) => f.state === 'partial' && !!f.totalLines
+  && f.matchedLines! < f.totalLines && f.matchedLines! * 3 >= f.totalLines * 2
 
 function verdict(files: GitDeliveryFile[]): GitDeliveryVerdict {
   if (!files.length) return 'empty'
   if (files.every(f => f.state === 'identical' || f.state === 'superseded')) return 'landed'
   if (files.every(f => f.state !== 'missing' && f.state !== 'partial')) return 'likely-landed'
+  // 只归入「待你确认」，不算已合入，也不会被批量清理。短小改动容易碰巧重合，须另有整文件一致或足够多的命中行
+  const evidence = files.some(f => f.state === 'identical' || f.state === 'superseded')
+    || files.reduce((sum, f) => sum + (f.matchedLines ?? 0), 0) >= 20
+  if (evidence && files.every(f => (f.state !== 'missing' && f.state !== 'partial') || mostlyLanded(f))) return 'likely-landed'
   return files.every(f => f.state === 'missing') ? 'pending' : 'partial'
 }
 

@@ -111,6 +111,7 @@ try {
   assert.equal(byName['partial.txt'].matchedLines, 1)
   assert.equal(byName['partial.txt'].totalLines, 2)
   assert.equal(byName['contained.txt'].totalLines, 2)
+  assert.equal(byName['partial.txt'].missingLines?.length, 1, '列出目标分支里没找到的新增行')
   const snapshot = report.snapshotSha
   assert.equal(g('show', `${snapshot}:待提交.txt`), 'worktree version')
   assert.equal(g('show', '-s', '--format=%ct', snapshot), g('show', '-s', '--format=%ct', sourceSha))
@@ -259,6 +260,38 @@ try {
   assert.equal(recent.length, 50)
   assert.ok(recent.includes(trash))
   assert.ok(!recent.includes('refs/agentdeck/trash/00000'))
+  // 合入后又被继续修改：命中足够多才归入「待你确认」，绝不算已合入；命中少或证据太短仍是未合入
+  {
+    const evolved = path.join(temp, 'evolved')
+    fs.mkdirSync(evolved)
+    const e = (...args) => git(evolved, ...args)
+    e('init', '-q', '-b', 'main')
+    e('config', 'user.name', 'Test')
+    e('config', 'user.email', 'test@example.com')
+    e('config', 'core.autocrlf', 'false')
+    e('commit', '-q', '--allow-empty', '-m', 'initial')
+    const first = e('rev-parse', 'HEAD')
+    const line = i => `delivered content line ${i}\n`
+    const deliver = async (name, count, kept) => {
+      e('checkout', '-q', '-b', `${name}-base`, first)
+      put(evolved, `${name}.txt`, 'start\n')
+      e('add', '-A'); e('commit', '-qm', `${name} base`)
+      const base = e('rev-parse', 'HEAD')
+      put(evolved, `${name}.txt`, 'start\n' + Array.from({ length: count }, (_, i) => line(i)).join(''))
+      e('add', '-A'); e('commit', '-qm', `${name} delivery`)
+      const source = e('rev-parse', 'HEAD')
+      e('checkout', '-q', '-b', `${name}-target`, base)
+      put(evolved, `${name}.txt`, 'start\n' + Array.from({ length: count }, (_, i) => i < kept ? line(i) : `rewritten ${i}\n`).join(''))
+      e('add', '-A'); e('commit', '-qm', `${name} target`)
+      return inspectDelivery({ root: evolved, baseSha: base, sourceSha: source, targetSha: e('rev-parse', 'HEAD') })
+    }
+    const most = await deliver('most', 30, 27)
+    assert.equal(most.verdict, 'likely-landed', '30 行命中 27 行归入待确认')
+    assert.equal(most.files[0].state, 'partial', '文件状态仍如实标为部分合入')
+    assert.equal(most.files[0].missingLines.length, 3)
+    assert.equal((await deliver('half', 30, 15)).verdict, 'partial', '只命中一半仍是未合入')
+    assert.equal((await deliver('tiny', 5, 4)).verdict, 'partial', '改动太短不凭重合行放行')
+  }
   // 稀疏检出外的交付也必须可见。核对只使用临时索引，不扩展 cone。
   g('branch', 'sparse-base', main)
   const sparse = await createWorktree(root, 't_sparse_c2', 'sparse-base', 'sparse-owner')

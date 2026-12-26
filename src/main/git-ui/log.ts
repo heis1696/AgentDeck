@@ -170,27 +170,30 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1) || input.skip !== undefined && (!Number.isSafeInteger(input.skip) || input.skip < 0)) throw new LogError('bad-request', '无效的分页参数')
     if (input.query !== undefined && typeof input.query !== 'string' || input.author !== undefined && (typeof input.author !== 'string' || /[\x00\r\n]/.test(input.author))) throw new LogError('bad-request', '无效的搜索参数')
     const scope = input.scope ?? 'current'
-    if (scope !== 'all' && scope !== 'current' && !validRef(scope)) throw new LogError('bad-request', '无效的引用')
+    const wide = scope === 'all' || scope === 'primary'
+    if (!wide && scope !== 'current' && !validRef(scope)) throw new LogError('bad-request', '无效的引用')
     if (input.path !== undefined && (typeof input.path !== 'string' || !input.path || /[\x00\r\n\\]/.test(input.path) || input.path.startsWith('/') || /^[a-z]:/i.test(input.path) || input.path.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) throw new LogError('bad-request', '无效的路径')
     if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 ||
       input.snapshotTips.some(sha => typeof sha !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
     let snapshotTips = input.snapshotTips
     const [head, refsResult] = await Promise.all([
       headSha(ctx),
-      !snapshotTips && scope === 'all'
-        ? ctx.git(['for-each-ref', '--sort=-committerdate', '--format=%(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags'], { maxBytes: MAX_OUTPUT })
+      !snapshotTips && wide
+        ? ctx.git(['for-each-ref', '--sort=-committerdate', '--format=%(objectname) %(refname)', 'refs/heads', 'refs/remotes', ...(scope === 'all' ? ['refs/tags'] : [])], { maxBytes: MAX_OUTPUT })
         : undefined
     ])
     if (!snapshotTips && scope === 'current' && head) snapshotTips = [head]
-    if (!snapshotTips && scope !== 'all' && scope !== 'current') {
+    if (!snapshotTips && !wide && scope !== 'current') {
       const resolved = await ctx.git(['rev-parse', '--verify', '--end-of-options', `${scope}^{commit}`])
       if (resolved.truncated) checked(resolved, '校验引用')
       if (!resolved.ok) throw new LogError('not-found', '引用不存在或不是提交')
       snapshotTips = [resolved.stdout.trim()]
     }
     if (refsResult) {
-      const refs = checked(refsResult, '读取引用')
-      snapshotTips = [...new Set([...(head ? [head] : []), ...refs.split('\n').map(value => value.trim()).filter(Boolean)])].slice(0, 500)
+      const refs = checked(refsResult, '读取引用').split('\n').map(line => line.trim()).filter(Boolean)
+        .filter(line => scope === 'all' || !/^\S+ refs\/(?:heads|remotes\/[^/]+)\/agentdeck\//.test(line))
+        .map(line => line.split(' ')[0])
+      snapshotTips = [...new Set([...(head ? [head] : []), ...refs])].slice(0, 500)
     }
     if (!snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
     const limit = Math.min(input.limit ?? 200, 500)

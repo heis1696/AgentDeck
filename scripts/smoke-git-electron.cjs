@@ -81,6 +81,8 @@ if (!process.versions.electron) {
         await capture(`${width}-${theme}`)
         assert.ok(await evaluate(`document.documentElement.scrollWidth <= window.innerWidth && !!document.querySelector('.gw-sidebar') === ${width >= 960}`))
         await click('.gw-review-link')
+        await ready(`!!document.querySelector('.gw-delivery-overview')`)
+        await click('.gw-overview-group.is-need .gw-overview-main')
         await ready(`document.querySelector('.gw-review')?.textContent.includes('还没有完整合入')`)
         assert.ok(await evaluate(`!document.querySelector('.gw-review .gw-btn-primary').disabled`), '主工作区有改动时仍可合入')
         await capture(`${width}-${theme}-review`)
@@ -147,6 +149,20 @@ if (!process.versions.electron) {
       await ready(`!!document.querySelector('.gw-resolver-code')`)
       await shot(`${prefix}-conflict`)
     }
+    for (const [width, theme] of [[1320, 'dark'], [1320, 'light'], [780, 'light']]) {
+      await load('busy', width, theme)
+      await click('.gw-tabs > :nth-child(1) button')
+      await ready(`document.querySelectorAll('.gw-commit-row').length > 5`)
+      const room = await evaluate(`(() => { const rows = [...document.querySelectorAll('.gw-commit-row')]; return { graph: Math.max(...rows.map(row => row.querySelector('svg').getBoundingClientRect().width)), message: Math.min(...rows.map(row => row.querySelector('.gw-commit-msg > .gw-clip').getBoundingClientRect().width)) } })()`)
+      assert.ok(room.graph <= 140 && room.message >= 90, `分支很多时提交说明被挤压 ${JSON.stringify(room)}`)
+      await shot(`${width}-${theme}-busy-log`)
+      await click('.gw-review-link')
+      await ready(`!!document.querySelector('.gw-delivery-overview')`)
+      await shot(`${width}-${theme}-deliveries`)
+      await click('.gw-overview-group.is-check .gw-overview-main')
+      await ready(`!!document.querySelector('.gw-delivery-missing[open]')`)
+      await shot(`${width}-${theme}-delivery-check`)
+    }
     await load('many', 1320, 'dark')
     for (const [text, name] of [['同步', 'sync'], ['贮藏', 'stash']]) {
       await clickText('.gw-tool', text)
@@ -202,12 +218,25 @@ function installBridge() {
   const refsAt = { 0: [{ name: 'main', kind: 'head', isHead: true }], 1: [{ name: 'origin/main', kind: 'remote' }], 3: [{ name: 'feature/search', kind: 'branch' }], 6: [{ name: 'v0.54.0', kind: 'tag' }] }
   const commits = subjects.map((subject, i) => ({ hash: i ? sha(i) : headSha, shortHash: (i ? sha(i + 0xa1b2c0) : headSha).slice(-7), parents: parents[i].map(sha), subject,
     author: authors[i], authorEmail: 'dev@example.com', authorDate: new Date(Date.now() - i * 9e6 - 6e5).toISOString(), refs: refsAt[i] || [] }))
+  // 24 条长期不合并的分支交错排列，用来检查提交图宽度
+  const busyCommits = Array.from({ length: 48 }, (_, i) => ({ hash: sha(1000 + i), shortHash: sha(0xb000000 + i).slice(-7), parents: i < 24 ? [sha(1024 + i)] : [], subject: subjects[i % subjects.length],
+    author: authors[i % authors.length], authorEmail: 'dev@example.com', authorDate: new Date(Date.now() - i * 9e6).toISOString(), refs: i < 24 ? [1, 2, 3].slice(0, i % 4).map(n => ({ name: `archive/20261225/branch-${i}-${n}`, kind: 'tag' })) : [] }))
+  const delivered = (n, title, verdict, files, extra = {}) => ({ taskId: 'root', taskTitle: '对整个项目的美术和视效进行一次大升级', taskStatus: 'done', kind: 'integration', branch: `agentdeck/t_root_c${n}`,
+    worker: { taskId: `w${n}`, title, status: 'done' }, targetBranch: branch, sourceSha: sha(500 + n), targetSha: headSha, aheadCount: 2, needsMerge: verdict === 'partial', archived: verdict === 'landed',
+    changedFiles: files.map(f => ({ path: f.path, status: f.status })), delivery: { verdict, baseSha: sha(400), snapshotSha: sha(500 + n), includesUncommitted: false, files }, ...extra })
+  const partialFile = (path, matchedLines, totalLines, ...missingLines) => ({ path, status: 'M', state: 'partial', matchedLines, totalLines, missingLines, merge: 'conflict' })
+  const busyDeliveries = [
+    delivered(2, '大D老师: 目标：为失败单先行回灌补充覆盖用例。', 'partial', [partialFile('scripts/smoke-investigate-wake.mjs', 17, 279, 'const late = await waitForWake()'), { path: 'scripts/tmp-debug.mjs', status: 'A', state: 'missing', matchedLines: 0, totalLines: 111, merge: 'clean' }]),
+    delivered(5, '大D老师: 【目标】给「Git 工作台」「用量」「订阅」「设置」做精致度升级。布局不变。', 'likely-landed', [partialFile('src/renderer/src/components/SettingsView.tsx', 4, 5, '<label className="field checkbox">'), partialFile('src/renderer/src/polish/operations.css', 25, 27, '.settings-stack .field.checkbox { display: flex; align-items: center; }')]),
+    delivered(9, 'ZCode-flash编程: 【目标】给「看板」和「新建 Issue」做精致度升级。', 'likely-landed', [partialFile('src/renderer/src/components/BoardView.tsx', 5, 7, '{parked && <span className="badge badge-parked">等你启动</span>}')]),
+    ...[3, 7, 8, 10].map(n => delivered(n, `H基米: 【目标】给第 ${n} 个页面做精致度升级。`, 'landed', [{ path: file, status: 'M', state: 'identical' }]))
+  ]
   const changed = [{ path: file, status: 'M', additions: 12, deletions: 4 }, { path: 'src/styles/search.css', status: 'M', additions: 24, deletions: 3 }, { path: 'src/index.ts', status: 'A', additions: 6, deletions: 0 }]
   window.agentdeck = { agents: { list: async () => [] }, gitUi: {
     repos: async dirs => ok(dirs.map(repoDir => ({ repoDir, name: repoDir.split('/').pop(), branch, isRepo: true,
       ahead: 1, behind: 0, staged: 1, unstaged: 1, untracked: 0, conflicted: 0, pendingIntegrationCount: 1, activeTaskCount: 0 }))),
-    log: async () => ok({ commits, hasMore: false, nextSkip: commits.length, headSha }),
-    commitDetail: async ({ commitSha }) => ok({ ...commits.find(item => item.hash === commitSha), body: '逐文件比对内容，已经进入主线的改动不再提示待合入。', committer: '林舟', committerDate: new Date().toISOString(), files: changed }),
+    log: async ({ scope: range }) => ok({ commits: scene === 'busy' && range !== 'current' ? busyCommits : commits, hasMore: false, nextSkip: commits.length, headSha }),
+    commitDetail: async ({ commitSha }) => ok({ ...[...commits, ...busyCommits].find(item => item.hash === commitSha), body: '逐文件比对内容，已经进入主线的改动不再提示待合入。', committer: '林舟', committerDate: new Date().toISOString(), files: changed }),
     compareRefs: async ({ baseRef, targetRef, mode }) => ok({ baseRef, targetRef, baseSha: headSha, targetSha: sha(3), mergeBaseSha: sha(5), mode, effectiveMode: mode, aheadCount: 4, behindCount: 2, totalAdditions: 42, totalDeletions: 7, files: changed }),
     blame: async ({ file }) => ok({ file, ignoreWhitespace: false, binary: false, truncated: false, totalLines: 0, lines: [] }),
     stashOp: async () => ok({ summary: '' }), branchOp: async () => ok({ summary: '' }), commitOp: async () => ok({ summary: '' }), tagOp: async () => ok({ summary: '' }), sync: async () => ok({ summary: '' }),
@@ -220,7 +249,7 @@ function installBridge() {
       unstaged: scene === 'clean' ? [] : scene === 'many' ? many : scene === 'conflict' ? [{ path: file, unstaged: 'U', conflicted: true, conflictCode: 'UU' }, { path: 'src/legacy/filter.ts', unstaged: 'U', conflicted: true, conflictCode: 'UD' }]
         : [{ path: file, unstaged: 'M', additions: 1, deletions: 1 }], untracked: scene === 'many' ? [{ path: 'notes/review.txt', untracked: true }] : [] }),
     refs: async () => ok({ localBranches: branches, remoteBranches: [{ name: 'origin/main' }], tags: scene ? [{ name: 'v0.54.0', sha: sha(6), shortSha: '0000006' }] : [], stashes: scene ? [{ ref: 'stash@{0}', index: 0, sha: sha(99), message: '调整筛选交互' }] : [] }),
-    integrations: async repoDir => ok({ repoDir, currentBranch: branch, currentHeadSha: headSha, mainDirty: true, items: [{
+    integrations: async repoDir => ok({ repoDir, currentBranch: branch, currentHeadSha: headSha, mainDirty: true, items: scene === 'busy' ? busyDeliveries : [{
       taskId: 'search', taskTitle: '改进仓库搜索与历史筛选', issueIdentifier: 'AD-42', taskStatus: 'done', kind: 'integration',
       branch: 'agentdeck/task-search', targetBranch: branch, sourceSha: 'b'.repeat(40), targetSha: headSha, mergeBaseSha: 'c'.repeat(40),
       preflight: 'conflict', aheadCount: 2, needsMerge: true, changedFiles: [{ path: file, status: 'M' }],

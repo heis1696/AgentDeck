@@ -297,6 +297,24 @@ function taskDetails(deps: IntegrationDeps, task: Task | undefined, taskId: stri
   }
 }
 
+/** 找出实际完成改动的子任务和发起它的顶层任务，让同一任务的多份交付能区分开 */
+function deliveryOrigin(tasks: ReadonlyMap<string, Task>, source: Pick<Source, 'branch' | 'taskId' | 'owner' | 'related'>): Pick<GitIntegrationWorktreeItem, 'worker' | 'rootTask'> {
+  const workers = source.related.filter(task => task.parentTaskId && (task.id === source.owner || (source.branch && task.worktree?.branch === source.branch)))
+    .sort((a, b) => Number(b.status === 'done') - Number(a.status === 'done') || taskRecency(b) - taskRecency(a))
+  const worker = workers[0]
+  // 子单分支名是「顶层任务 ID + _c序号」，任务记录已删时仍能认出来源
+  let root = tasks.get(worker?.id ?? source.taskId) ?? tasks.get(source.taskId.replace(/_c\d+$/, ''))
+  for (let depth = 0; root?.parentTaskId && depth < 8; depth++) {
+    const parent = tasks.get(root.parentTaskId)
+    if (!parent) break
+    root = parent
+  }
+  return {
+    ...(worker ? { worker: { taskId: worker.id, title: worker.title, status: worker.status, ...(worker.endedAt ? { endedAt: worker.endedAt } : {}) } } : {}),
+    ...(root && root.id !== source.taskId ? { rootTask: { taskId: root.id, title: root.title } } : {})
+  }
+}
+
 function isActiveTask(task: Task | undefined): boolean {
   return task?.status === 'running' || task?.status === 'queued'
 }
@@ -603,6 +621,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
     const targetSha = main.headSha.toLowerCase()
     const rows = await listDeliveries(root, tasks, targetSha, brief)
     const matches = new Map<string, Promise<boolean>>()
+    const tasksById = new Map(tasks.map(task => [task.id, task]))
     const items = await mapLimited(rows, async ({ source, status, history, delivery, archiveReason, needsMerge }): Promise<GitIntegrationWorktreeItem> => {
       const { task, taskId, branch, sourceSha, worktreePath } = source
       const scope = task?.issueId || taskId
@@ -619,7 +638,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
       }
       return {
         kind: !worktreePath || isIntegrationBranch(branch) ? 'integration' : 'worktree',
-        ...taskDetails(deps, task, taskId), branch, sourceSha, targetSha, targetBranch: main.branch,
+        ...taskDetails(deps, task, taskId), ...deliveryOrigin(tasksById, source), branch, sourceSha, targetSha, targetBranch: main.branch,
         aheadCount: history?.aheadCount ?? 0, delivery, ...preflight,
         changedFiles: delivery.files.map(({ path, status }) => ({ path, status })),
         ...(worktreePath ? { worktreePath, worktreeDirty: !!status && (isDirty(status) || !!status.conflictFiles.length) } : {}),

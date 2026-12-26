@@ -1376,6 +1376,9 @@ delete integration.worktreePath
   assert.equal(query('.badge', tab(/任务交付/)).textContent, '1')
   await click(query('.gw-review-link'))
   assert.deepEqual(reviewModes, ['summary', undefined])
+  await waitFor(() => !!query('.gw-delivery-overview'), '待合入先进入交付总览')
+  assert.ok(!query('.gw-diff-pane'), '总览不显示空的差异区')
+  await click(treeItem(/集成测试/))
   assert.match(query('.gw-review').textContent, /看起来已经合入 main/)
   assert.doesNotMatch(host.textContent, /集成分支|历史待确认|等价同步/)
   assert.equal(last('diff').baseRef, base)
@@ -2772,7 +2775,7 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.doesNotMatch(host.textContent, /集成分支|历史待确认|等价同步/)
 
     await click(tab(/任务交付/))
-    await waitFor(() => !!query('.gw-review-empty'), '无待合入时进入任务交付展示清爽提示')
+    await waitFor(() => /所有任务改动都已处理/.test(query('.gw-delivery-overview h2')?.textContent || ''), '无待合入时总览说明已全部处理')
     // 已合入与已弃用项均可点击查看 diff 与切换对比模式
     await click(treeItem(/更新提示卡片/))
     await waitFor(() => !!query('.gw-delivery-pane') && last('diff')?.file === 'src/landed.ts', '已合入交付也能看 diff')
@@ -2833,6 +2836,13 @@ assert.deepEqual(added, ['/picked-repo'])
 
     // 3) 进入 partial（主工作区脏 + 预演有冲突）：默认勾选、不可禁用、确认提示、派 Agent 与双模式 diff
     await click(query('.gw-review-link'))
+    await waitFor(() => !!query('.gw-delivery-overview'), '待合入进入交付总览')
+    assert.equal(query('.gw-delivery-overview h2').textContent, '3 份改动还没合入 main')
+    const overviewGroup = name => query(`.gw-overview-group.is-${name}`)
+    assert.deepEqual(['need', 'check', 'running', 'done'].map(name => all('.gw-overview-row', overviewGroup(name)).length), [3, 1, 1, 3], '总览四组与侧栏一致')
+    assert.match(button(/清理 2 份/, overviewGroup('done')).textContent, /2/, '批量清理只含已证明合入或无改动的交付')
+    assert.ok(button(/确认已合入/, overviewGroup('check')), '看起来已合入的交付可直接确认')
+    await click(button(/查看并合入/, all('.gw-overview-row', overviewGroup('need')).find(node => /配额小窗连续列表/.test(node.textContent))))
     await waitFor(() => !!query('.gw-delivery-pane') && /7 个|4 个文件/.test(query('.gw-delivery-verdict').textContent), '进入 partial 交付详情')
     assert.match(query('.gw-delivery-why').textContent, /主工作区有未提交改动，合入时会保留/)
     const fileChecks = all('.gw-delivery-file input[type=checkbox]', query('.gw-delivery-pane'))
@@ -2841,6 +2851,10 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.equal(mergeBtn.disabled, false, '主工作区脏且预演有冲突时，合入按钮绝不能禁用')
     assert.match(query('.gw-delivery-hint', query('.gw-delivery-pane')).textContent, /1 个文件会留下冲突标记.*原内容会先备份/)
 
+    await click(button(/全部交付/, query('.gw-delivery-pane')))
+    await waitFor(() => !!query('.gw-delivery-overview'), '详情可返回总览')
+    await click(treeItem(/配额小窗连续列表/))
+    await waitFor(() => !!query('.gw-delivery-pane'), '从侧栏回到详情')
     // 验证两种 diff 对比请求参数
     assert.equal(last('diff').baseRef, base)
     assert.equal(last('diff').targetRef, secondParent)
@@ -2879,7 +2893,7 @@ assert.deepEqual(added, ['/picked-repo'])
         message: '已写入，1 个文件有冲突'
       })
     }
-    await click(mergeBtn)
+    await click(button(/合入选中的 2 个文件/, query('.gw-delivery-pane')))
     const mergeConfirm = ui.getState().confirm
     assert.ok(mergeConfirm, '点击合入需先确认')
     assert.match(mergeConfirm.body, /保留现有改动/)

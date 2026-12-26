@@ -19,7 +19,7 @@ html[data-skin='aurora'] main.main::before {
     radial-gradient(ellipse 40% 34% at 52% 84%, var(--ambient-3), transparent 70%);
   animation: skin-ambient 48s ease-in-out infinite alternate;
 }
-html[data-skin='aurora'] .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) { background-color: transparent; }
+html[data-skin='aurora'] .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page, .board-page) { background-color: transparent; }
 @keyframes skin-ambient {
   from { transform: translate3d(-5%, -3%, 0) scale(1); }
   to { transform: translate3d(6%, 5%, 0) scale(1.1); }

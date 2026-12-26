@@ -1,7 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, CircleCheck, CircleX, Copy, ExternalLink, Eye, GitBranch, GitBranchPlus, GitCompareArrows, GitMerge, GitPullRequestArrow, Globe, Layers, Lock, type LucideIcon, PackageOpen, PencilLine, Tag, Trash2 } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
-import { ui } from '../../ui/interaction-center'
 import { expectedRevision, showError, type GitActions } from './controls'
 import {
   canCleanupDeliveryTarget,
@@ -10,15 +9,14 @@ import {
   isCleanableDoneItem,
   isDeliveryTaskRunning,
   isPendingIntegration,
+  getDeliveryName,
+  reviewKey,
   type DeliveryGroup
 } from './deliveryReview'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitTooltip } from './GitTooltip'
+import { useBatchClean } from './useBatchClean'
 import type { useRepoCommands } from './useRepoCommands'
-
-export function reviewKey(item: GitIntegrationWorktreeItem) {
-  return JSON.stringify([item.kind, item.taskId, item.branch, item.worktreePath])
-}
 
 export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus, revision: number | GitWorkbenchStatus | undefined = status) {
   const repoDir = status?.repoDir
@@ -86,7 +84,7 @@ export function GitRepoSidebar({
   const remoteBranches = refs.remoteBranches.filter(branch => matches(branch.name))
   const tags = refs.tags.filter(tag => matches(tag.name))
   const stashes = refs.stashes.filter(stash => matches(`${stash.ref} ${stash.message}`))
-  const tasks = items.filter(item => matches(`${item.taskTitle} ${item.issueIdentifier ?? ''} ${item.taskId} ${item.branch}`))
+  const tasks = items.filter(item => matches(`${item.taskTitle} ${item.worker?.title ?? ''} ${item.rootTask?.title ?? ''} ${item.issueIdentifier ?? ''} ${item.taskId} ${item.branch}`))
 
   const needItems: GitIntegrationWorktreeItem[] = []
   const checkItems: GitIntegrationWorktreeItem[] = []
@@ -100,6 +98,7 @@ export function GitRepoSidebar({
     else doneItems.push(item)
   }
   const cleanableDoneItems = doneItems.filter(isCleanableDoneItem)
+  const handleBatchClean = useBatchClean(cleanableDoneItems, status, actions, onBatchCleaned)
   const pendingCount = tasks.filter(item => isPendingIntegration(item, status)).length
 
   async function checkout(name: string, createLocal?: string) {
@@ -122,69 +121,6 @@ export function GitRepoSidebar({
       ? `将强制删除分支 ${branch}（含 ${item.aheadCount} 个尚未合入 ${item.targetBranch} 的提交）。`
       : `将删除分支 ${branch}。`, '删除分支')) return
     await run(() => api.branchOp({ ...head, op: 'delete', name: branch, force: item.aheadCount > 0 }), { label: `正在删除分支 ${branch}…` })
-  }
-
-  async function handleBatchClean() {
-    if (disabled || typeof api.dismissIntegration !== 'function' || !cleanableDoneItems.length || !status) return
-    const targets = cleanableDoneItems
-    const previewLines = targets.slice(0, 5).map(entry => `· ${entry.taskTitle}`).join('\n')
-    const moreLine = targets.length > 5 ? `\n…等共 ${targets.length} 项` : ''
-    const confirmed = await ui.confirm({
-      title: `清理全部 ${targets.length} 项已合入交付？`,
-      body: `将清理以下任务交付的分支与非活跃工作树（删除前会保留可恢复的快照）：\n${previewLines}${moreLine}`,
-      confirmText: '全部清理',
-      danger: false
-    })
-    if (!confirmed) return
-    const snapshot = status
-    const summary = await run(async () => {
-      let succeeded = 0
-      let failed = 0
-      const succeededKeys: string[] = []
-      const failedReasons: string[] = []
-      for (const entry of targets) {
-        const hasWorktree = Boolean(entry.worktreePath)
-        const isManaged = canCleanupDeliveryTarget(entry)
-        const isCurrent = Boolean(entry.branch && !snapshot.detached && snapshot.branch === entry.branch)
-        const cleanup = isManaged && !(isCurrent && !hasWorktree)
-        try {
-          const res = await api.dismissIntegration!({
-            dir: snapshot.dir,
-            taskId: entry.taskId,
-            ...(entry.branch ? { branch: entry.branch } : {}),
-            ...(entry.worktreePath ? { worktreePath: entry.worktreePath } : {}),
-            cleanup,
-            ...expectedRevision(snapshot)
-          })
-          if (res.ok && res.data.warnings?.length) {
-            failed++
-            failedReasons.push(`${entry.taskTitle}：${res.data.warnings[0]}`)
-          } else if (res.ok) {
-            succeeded++
-            succeededKeys.push(reviewKey(entry))
-          } else {
-            failed++
-            failedReasons.push(`${entry.taskTitle}：${res.error}`)
-          }
-        } catch (error) {
-          failed++
-          failedReasons.push(`${entry.taskTitle}：${error instanceof Error ? error.message : String(error)}`)
-        }
-      }
-      return { ok: true as const, data: { succeeded, failed, succeededKeys, failedReasons } }
-    }, {
-      expectedStatus: snapshot,
-      label: `正在清理 ${targets.length} 项已合入交付…`
-    })
-    if (!summary) return
-    onBatchCleaned?.(summary.succeededKeys)
-    if (summary.failed === 0) {
-      ui.toast.success(`已清理 ${summary.succeeded} 项已合入交付`)
-    } else if (summary.succeeded > 0) {
-      ui.toast.warn(`批量清理完成：成功 ${summary.succeeded} 项，失败 ${summary.failed} 项${summary.failedReasons[0] ? `（${summary.failedReasons[0]}）` : ''}`)
-    } else {
-      ui.toast.error(`批量清理失败（${summary.failed} 项）${summary.failedReasons[0] ? `：${summary.failedReasons[0]}` : ''}`)
-    }
   }
 
   function integrationMenu(item: GitIntegrationWorktreeItem, group: DeliveryGroup): GitMenuItem[] {
@@ -257,11 +193,13 @@ export function GitRepoSidebar({
     const summary = getSidebarDeliverySummary(item, status)
     const branchText = item.branch || 'HEAD'
     const targetText = item.targetBranch || 'HEAD'
+    const { title, from } = getDeliveryName(item)
     const tooltip = [
-      item.issueIdentifier ? `${item.issueIdentifier} · ${item.taskTitle}` : item.taskTitle,
+      item.issueIdentifier ? `${item.issueIdentifier} · ${title}` : title,
+      from,
       `分支 ${branchText} → ${targetText}`,
       summary
-    ].join(' · ')
+    ].filter(Boolean).join(' · ')
     const dotClass = group === 'need' ? 'need' : group === 'check' ? 'check' : group === 'running' ? 'run' : 'done'
     return <button
       key={reviewKey(item)}
@@ -273,7 +211,7 @@ export function GitRepoSidebar({
       onContextMenu={event => open(event, integrationMenu(item, group))}
     >
       <i className={`gw-delivery-dot is-${dotClass}`} aria-hidden="true" />
-      <b className="gw-delivery-item-title">{item.taskTitle}</b>
+      <b className="gw-delivery-item-title">{title}</b>
       <small className="gw-delivery-item-sub">{summary}</small>
     </button>
   }
@@ -369,7 +307,9 @@ export function GitRepoSidebar({
               </button>
             )}
           </div>
-          {doneItems.map(item => renderTaskItem(item, 'done'))}
+          {doneItems.length > 3 && !keyword
+            ? <details className="gw-delivery-done-more"><summary>查看 {doneItems.length} 项</summary>{doneItems.map(item => renderTaskItem(item, 'done'))}</details>
+            : doneItems.map(item => renderTaskItem(item, 'done'))}
         </div>
       )}
     </Group>

@@ -420,6 +420,12 @@ try {
   for (const commit of basic.commits) {
     for (const parentHash of commit.parents) assert.ok(basicIndex.get(parentHash) > basicIndex.get(commit.hash))
   }
+  // 常用分支不含 agentdeck/*（本地与远端）和仅由标签保留的历史
+  const primary = data(await service.log({ dir: repo, scope: 'primary' }))
+  assert.ok(!primary.commits.some(commit => commit.hash === i1), 'primary 不含任务分支独有提交')
+  assert.ok(primary.commits.some(commit => commit.hash === c4), 'primary 保留普通分支提交')
+  const primaryPage = data(await service.log({ dir: repo, scope: 'primary', limit: 2, skip: 2, snapshotTips: primary.snapshotTips }))
+  assert.deepEqual(primaryPage.commits.map(commit => commit.hash), primary.commits.slice(2, 4).map(commit => commit.hash), 'primary 翻页沿用同一快照')
   const alice = data(await service.log({ dir: repo, scope: 'all', author: 'Alice' }))
   sameSet(hashesOf(alice.commits), hashesOf(rawLogCommits(repo, ['--all', '--author=Alice'])), 'author 检索应与 git log --author 集合一致')
   assert.equal(alice.commits.length, 1)

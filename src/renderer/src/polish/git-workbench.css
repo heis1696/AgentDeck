@@ -1250,7 +1250,8 @@
 .gw-log-filter input { min-width: 0; cursor: text; }
 .gw-log-filter select { height: 26px; max-width: 46%; }
 .gw-commit-meta { max-height: 65%; min-height: 0; overflow: auto; overflow-wrap: anywhere; user-select: text; }
-.gw-commit-row .gw-ref-chip { max-width: 60%; overflow: hidden; white-space: nowrap; }
+.gw-commit-row .gw-ref-chip { display: block; flex: 0 1 auto; min-width: 2.5em; max-width: 28%; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gw-commit-msg > .gw-clip { flex: 1 0 55%; }
 .gw-wt-commit label { display: inline-flex; gap: 4px; align-items: center; }
 .gw-wt-commit strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .gw-wt-commit > .gw-row { flex: none; }
@@ -2033,3 +2034,40 @@
 .gw-option-card.is-danger:has(input:checked) { border-color: var(--status-failed); background: var(--status-failed-bg); }
 .gw-option-card.is-danger input { accent-color: var(--status-failed); }
 .gw-option-card.is-danger b { color: var(--status-failed-fg); }
+
+/* ============================================================
+   任务交付总览
+   ============================================================ */
+.gw-review.gw-delivery-overview { display: block; padding: 18px 22px 28px; }
+.gw-overview-head h2 { margin: 0; color: var(--text); font-size: var(--text-title-sm); font-weight: var(--weight-semibold); }
+.gw-delivery-overview p { margin: 3px 0 0; color: var(--text-dim); font-size: var(--text-caption); line-height: var(--leading-normal); }
+.gw-overview-group { --gw-overview-tone: var(--text-faint); margin-top: 20px; }
+.gw-overview-group.is-need { --gw-overview-tone: var(--status-queued); }
+.gw-overview-group.is-check { --gw-overview-tone: var(--accent); }
+.gw-overview-group.is-running { --gw-overview-tone: var(--status-running); }
+.gw-overview-group.is-done { --gw-overview-tone: var(--status-done); }
+.gw-overview-title { display: flex; align-items: center; gap: 8px; }
+.gw-overview-title i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--gw-overview-tone); }
+.gw-overview-title h3 { margin: 0; color: var(--text); font-size: var(--text-label); font-weight: var(--weight-semibold); }
+.gw-overview-title > span { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.gw-overview-group ul { margin: 8px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--border-subtle); }
+.gw-overview-group summary { width: fit-content; margin-top: 6px; padding: 3px 6px; border-radius: var(--radius-xs); color: var(--text-dim); font-size: var(--text-caption); }
+.gw-overview-row { display: flex; align-items: center; gap: 12px; padding: 4px 6px 4px 0; border-bottom: 1px solid var(--border-subtle); }
+.gw-overview-row:hover { background: var(--bg-hover); }
+.gw-delivery-overview .gw-overview-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 5px 8px; border: 0; background: transparent; text-align: left; }
+.gw-overview-main > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gw-overview-main b { color: var(--text); font-weight: var(--weight-medium); }
+.gw-overview-main small { color: var(--text-faint); font-size: var(--text-caption); }
+.gw-overview-main small span { margin-right: 12px; color: var(--text-dim); }
+.gw-overview-main code { color: var(--text-faint); font-family: var(--font-mono); font-size: var(--text-micro); }
+.gw-overview-acts { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.gw-delivery-from { margin-top: 2px; color: var(--text-dim); font-size: var(--text-caption); }
+.gw-delivery-missing { margin-top: 8px; font-size: var(--text-caption); }
+.gw-delivery-missing > summary { width: fit-content; padding: 2px 4px; border-radius: var(--radius-xs); color: var(--text); }
+.gw-delivery-missing > div { margin-top: 4px; }
+.gw-delivery-missing pre { margin: 2px 0 0; padding: 6px 10px; max-height: 9em; overflow: auto; border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text); font-family: var(--font-mono); font-size: var(--text-caption); line-height: var(--leading-normal); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.gw-delivery-done-more > summary { width: fit-content; padding: 3px 8px; border-radius: var(--radius-xs); color: var(--text-dim); font-size: var(--text-caption); }
+@container (max-width: 680px) {
+  .gw-overview-row { flex-wrap: wrap; gap: 2px; }
+  .gw-overview-main { flex-basis: 100%; }
+}

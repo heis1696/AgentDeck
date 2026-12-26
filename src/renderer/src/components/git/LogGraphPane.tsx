@@ -44,7 +44,20 @@ const ROW_HEIGHT = 30
 const OVERSCAN = 15
 const FALLBACK_HEIGHT = ROW_HEIGHT * 15
 const LANE_START = 16
-const LANE_GAP = 18
+const LANE_GAP = 14
+/** 最多画这么多列，更靠右的并行分支并到最后一列，给提交说明留出宽度 */
+const MAX_LANES = 8
+const MAX_REFS = 2
+const scopeKey = 'agentdeck:git-workbench:log-scope'
+const laneX = (col: number) => LANE_START + Math.min(col, MAX_LANES - 1) * LANE_GAP
+
+function readScope() {
+  try {
+    const saved = window.localStorage.getItem(scopeKey)
+    if (saved === 'all' || saved === 'current') return saved
+  } catch {}
+  return 'primary'
+}
 const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
 
 function formatRelativeTime(value: string) {
@@ -86,11 +99,12 @@ function AuthorMark({ author }: { author: string }) {
 }
 
 function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean }) {
-  const fromX = LANE_START + edge.fromCol * LANE_GAP
-  const toX = LANE_START + edge.toCol * LANE_GAP
+  const fromX = laneX(edge.fromCol)
+  const toX = laneX(edge.toCol)
   const fromY = incoming ? 0 : ROW_HEIGHT / 2
   const toY = incoming ? ROW_HEIGHT / 2 : ROW_HEIGHT
-  const stroke = `var(--git-lane-${edge.colorIndex})`
+  const folded = edge.fromCol >= MAX_LANES - 1 && edge.toCol >= MAX_LANES - 1
+  const stroke = folded ? 'var(--border-strong)' : `var(--git-lane-${edge.colorIndex})`
   if (fromX === toX) return <line x1={fromX} y1={fromY} x2={toX} y2={toY} stroke={stroke} strokeWidth="2" />
   const middleY = (fromY + toY) / 2
   return <path d={`M ${fromX} ${fromY} C ${fromX} ${middleY}, ${toX} ${middleY}, ${toX} ${toY}`}
@@ -98,7 +112,7 @@ function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean 
 }
 
 function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number; head: boolean }) {
-  const cx = LANE_START + lane.col * LANE_GAP
+  const cx = laneX(lane.col)
   return <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} aria-hidden="true">
     {lane.incoming.map((edge, index) => <LaneEdge key={`in-${index}`} edge={edge} incoming />)}
     {lane.outgoing.map((edge, index) => <LaneEdge key={`out-${index}`} edge={edge} incoming={false} />)}
@@ -116,7 +130,7 @@ export function LogGraphPane({
   const { size, splitter } = useSplitSize('log')
   const { open, menu } = useGitMenu(actions.busy)
   const [query, setQuery] = useState('')
-  const [scope, setScope] = useState('all')
+  const [scope, setScope] = useState(readScope)
   const [revision, setRevision] = useState(0)
   const [log, setLog] = useState<LogState>({ commits: [], nextSkip: 0, hasMore: false, loading: true })
   const [selected, setSelected] = useState('')
@@ -266,9 +280,14 @@ export function LogGraphPane({
   useEffect(() => {
     if (scope.startsWith('refs/heads/') && !branches.some(branch => `refs/heads/${branch.name}` === scope)) {
       invalidateSearch()
-      setScope('all')
+      setScope('primary')
     }
   }, [branches, scope])
+
+  function chooseScope(next: string) {
+    setScope(next)
+    try { window.localStorage.setItem(scopeKey, next.startsWith('refs/') ? 'primary' : next) } catch {}
+  }
 
   useEffect(() => {
     const sequence = ++logSequence.current
@@ -290,6 +309,8 @@ export function LogGraphPane({
         const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter, follow: true } : {}) })
         if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         if (!result.ok) {
+          // 旧主进程不认识 primary，会当成分支名查找
+          if (scope === 'primary' && result.code === 'not-found') { setScope('all'); return }
           setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: result.error })
           selectCommit('')
           return
@@ -373,7 +394,6 @@ export function LogGraphPane({
   }
 
   const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
-  const graphWidth = lanes.reduce((width, lane) => Math.max(width, LANE_START * 2 + (lane.laneCount - 1) * LANE_GAP + 4), 40)
   const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
   const end = Math.min(log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
 
@@ -477,8 +497,9 @@ export function LogGraphPane({
         <input type="search" aria-label="搜索提交" placeholder="搜索提交信息 / Hash / 作者 / 分支名…"
           value={query} onChange={event => { invalidateSearch(); setQuery(event.target.value) }} />
         <select className="gw-select" aria-label="提交范围" value={scope}
-          onChange={event => { invalidateSearch(); setScope(event.target.value) }}>
-          <option value="all">全部分支</option>
+          onChange={event => { invalidateSearch(); chooseScope(event.target.value) }}>
+          <option value="primary">常用分支</option>
+          <option value="all">全部，含任务分支和标签</option>
           <option value="current">仅当前分支{status.branch ? ` (${status.branch})` : ''}</option>
           {branches.map(branch => <option key={branch.name} value={`refs/heads/${branch.name}`}>{branch.name}</option>)}
         </select>
@@ -498,6 +519,8 @@ export function LogGraphPane({
         <div aria-hidden="true" style={{ height: start * ROW_HEIGHT }} />
         {log.commits.slice(start, end).map((commit, offset) => {
           const lane = lanes[start + offset]
+          // 每行只占自己需要的宽度，提交说明紧跟在分支线后面
+          const graphWidth = laneX(lane.laneCount - 1) + LANE_START + 4
           const isSelected = commit.hash === selected
           const isComparePicked = comparePick.includes(commit.hash)
           const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
@@ -512,7 +535,8 @@ export function LogGraphPane({
             }}>
             <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
             <div className="gw-commit-msg">
-              {commit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
+              {commit.refs.slice(0, MAX_REFS).map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
+              {commit.refs.length > MAX_REFS && <span className="gw-ref-chip gw-ref-remote" title={commit.refs.slice(MAX_REFS).map(refLabel).join('\n')}>+{commit.refs.length - MAX_REFS}</span>}
               {pathFilter && commit.fileOrigPath && <span className="gw-ref-chip gw-ref-remote" title={`重命名：${commit.fileOrigPath} → ${commit.filePath || pathFilter}`}>原名：{commit.fileOrigPath}</span>}
               {pathFilter && !commit.fileOrigPath && commit.filePath && commit.filePath !== pathFilter && <span className="gw-ref-chip gw-ref-remote" title={`当时路径：${commit.filePath}`}>{commit.filePath}</span>}
               <span className="gw-clip" title={commit.subject}>{commit.subject}</span>

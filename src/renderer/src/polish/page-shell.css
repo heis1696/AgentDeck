@@ -36,7 +36,7 @@
 
 /* Canvas treatment and shared page gutters belong to the application shell. */
 main.main { background: var(--bg); }
-.main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) {
+.main > :is(.page-surface, .psh-page, .tasks-column, .settings-page, .board-page) {
   background-color: var(--bg);
   background-image: var(--canvas-image);
   background-size: var(--canvas-size);

@@ -324,6 +324,8 @@ export interface GitDeliveryFile {
   /** contained / partial / missing 时的新增行命中数 */
   matchedLines?: number
   totalLines?: number
+  /** 在目标分支里没找到的新增行（最多 8 行，供直接展示） */
+  missingLines?: string[]
   binary?: boolean
   /** 与主工作区当前内容（含未提交改动）逐文件三方合并的预演结果；applied = 工作区已含这份改动，提交后即算合入 */
   merge?: 'clean' | 'conflict' | 'applied' | 'unknown'
@@ -377,6 +379,10 @@ export interface GitIntegrationWorktreeItem {
   issueIdentifier?: string
   taskTitle: string
   taskStatus: string
+  /** 实际完成这份改动的子任务。同一任务有多份交付时用它区分 */
+  worker?: { taskId: string; title: string; status: string; endedAt?: number }
+  /** 发起这份交付的顶层任务，与 taskId 不同时才有 */
+  rootTask?: { taskId: string; title: string }
   branch: string
   sourceSha: string
   targetBranch: string
@@ -725,8 +731,8 @@ export interface GitLogRequest {
   limit?: number
   /** 分页偏移量，默认 0 */
   skip?: number
-  /** 'all' = 全部分支/标签；'current' = 仅当前分支；或指定具体 ref 名 */
-  scope?: 'all' | 'current' | string
+  /** 'all' = 全部分支/标签；'primary' = 本地与远端分支，不含 agentdeck/* 和仅由标签保留的历史；'current' = 仅当前分支；或指定具体 ref 名 */
+  scope?: 'all' | 'primary' | 'current' | string
   /** 首屏返回的提交 tip SHA 快照，用于翻页期间固定拓扑序列不漂移 */
   snapshotTips?: string[]
   /** 按提交信息 / Hash / 作者 / Ref 关键词筛选 */

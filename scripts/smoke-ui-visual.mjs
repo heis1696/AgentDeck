@@ -442,6 +442,11 @@ if (process.argv.includes('--serve')) {
           }), theme)
           check(state.skin === skin && state.lightClass === (theme === 'light'), `${skin}/${theme}/${view}: dataset.skin and theme class reflect the settings`, state)
           check(state.overflow <= 1 && state.bodyOverflow <= 1, `${skin}/${theme}/${view}: page has no horizontal overflow`, state)
+          if (view === 'board') {
+            // 主题背景由 .board-page 整页铺底：工具栏与列区都不得再盖底色，否则背景只剩上半截
+            const layers = await page.evaluate(() => ['.board-toolbar', '.issue-board'].map((selector) => getComputedStyle(document.querySelector(selector)).backgroundColor))
+            check(layers.every((color) => color === 'rgba(0, 0, 0, 0)'), `${skin}/${theme}/board: theme canvas shows through the whole board`, layers)
+          }
           await page.screenshot({ path: path.join(shots, `skin-${skin}-${theme}-${view}.png`) })
         }
       }

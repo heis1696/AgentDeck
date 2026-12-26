@@ -13,6 +13,10 @@ export type DeliveryDiffMode = 'task' | 'target'
 
 const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 
+export function reviewKey(item: GitIntegrationWorktreeItem) {
+  return JSON.stringify([item.kind, item.taskId, item.branch, item.worktreePath])
+}
+
 export function isFullSha(sha?: string): boolean {
   return FULL_SHA_RE.test(sha ?? '')
 }
@@ -60,6 +64,32 @@ export function isCleanableDoneItem(item: GitIntegrationWorktreeItem): boolean {
   return item.archiveReason === 'merged' || item.archiveReason === 'equivalent'
 }
 
+/** 交付的可读名称。派单标题带「队员: 【目标】」前缀，拆开后同一任务的多份交付才分得清 */
+export function getDeliveryName(item: GitIntegrationWorktreeItem): { title: string; from: string } {
+  const root = item.rootTask?.title ?? (item.worker ? item.taskTitle : '')
+  const part = /_c(\d+)$/.exec(item.branch)?.[1]
+  const raw = item.worker?.title ?? (item.taskTitle === item.taskId ? '' : item.taskTitle)
+  if (!raw) {
+    return { title: root || item.branch || item.taskId, from: part ? `第 ${part} 份子任务，任务记录已删除` : '任务记录已删除' }
+  }
+  const match = item.worker || item.rootTask ? /^([^:：\n]{1,24})[:：]\s*([\s\S]+)$/.exec(raw) : null
+  const text = (match?.[2] ?? raw).replace(/^(?:调查\s*)?(?:【[^】]*】|目标[:：])\s*/, '').split(/[。\n]/)[0].trim()
+  const worker = match?.[1] ?? (!item.worker && part ? `第 ${part} 份子任务` : '')
+  return { title: text || raw, from: [worker, root && root !== raw ? `来自「${root}」` : ''].filter(Boolean).join('，') }
+}
+
+/** 目标分支里没找到的新增行，按文件列出 */
+export function getMissingLines(item: GitIntegrationWorktreeItem): { path: string; lines: string[]; more: number }[] {
+  return (item.delivery?.files ?? []).filter(file => file.missingLines?.length).map(file => {
+    const lines = file.missingLines!
+    return { path: file.path, lines, more: Math.max(0, (file.totalLines ?? 0) - (file.matchedLines ?? 0) - lines.length) }
+  })
+}
+
+function lineCounts(files: readonly GitDeliveryFile[]) {
+  return files.reduce((sum, file) => ({ matched: sum.matched + (file.matchedLines ?? 0), total: sum.total + (file.totalLines ?? 0) }), { matched: 0, total: 0 })
+}
+
 export function getDeliveryFileCount(item: GitIntegrationWorktreeItem): number {
   if (item.delivery && item.delivery.files.length > 0) return item.delivery.files.length
   return item.changedFiles.length
@@ -84,8 +114,10 @@ export function getSidebarDeliverySummary(item: GitIntegrationWorktreeItem, stat
         return '任务没有产生改动'
       case 'landed':
         return total > 0 ? `${total} 个文件都已在 ${target}` : `改动都已在 ${target}`
-      case 'likely-landed':
-        return `内容都能在 ${target} 找到`
+      case 'likely-landed': {
+        const { matched, total } = lineCounts(files)
+        return matched < total ? `有 ${total - matched} 行在 ${target} 里没找到` : `内容都能在 ${target} 找到`
+      }
       case 'partial': {
         if (files.length > 0) {
           const unlanded = files.filter(f => f.state !== 'identical' && f.state !== 'superseded').length
@@ -192,11 +224,13 @@ export function getDeliveryPresentation(
         }
       }
       case 'likely-landed': {
-        const addedLines = files.reduce((sum, entry) => sum + (entry.totalLines ?? 0), 0)
+        const { matched, total: addedLines } = lineCounts(files)
         return {
           tone: verdictTone(verdict),
           headline: `看起来已经合入 ${target}`,
-          reason: addedLines > 0
+          reason: matched < addedLines
+            ? `有差别的文件里，新增的 ${addedLines} 行有 ${matched} 行能在 ${target} 找到，其余多半是合入后又改过。请看下面没找到的内容，确认不缺就可以清理。`
+            : addedLines > 0
             ? `这份交付新增的 ${addedLines} 行都能在 ${target} 当前内容里找到，但提交记录对不上，请点开文件确认。`
             : `这份交付的改动都能在 ${target} 当前内容里找到，但提交记录对不上，请点开文件确认。`
         }

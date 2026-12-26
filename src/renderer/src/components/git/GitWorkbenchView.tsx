@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Archive, ArchiveRestore, ArrowDownToLine, ArrowDownUp, ArrowUpFromLine, Bot, ChevronDown, CloudDownload, Copy, Eye, Files, FolderArchive, FolderPlus, GitBranch, GitBranchPlus, GitCompareArrows, GitGraph, GitMerge, KeyRound, LayoutGrid, Lock, PackageCheck, PackageOpen, PanelLeftClose, PanelLeftOpen, PencilLine, RefreshCw, SquareTerminal, Trash2, X } from 'lucide-react'
-import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
+import { type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { isManagedWorktreePath, sharedPathKey } from '../../../../shared/path-key'
@@ -18,7 +18,7 @@ import { GitMultiRepoPane } from './GitMultiRepoPane'
 import { GitOutputDrawer } from './GitOutputDrawer'
 import { GitPreview } from './GitPreview'
 import { GitToolButton } from './GitToolButton'
-import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
+import { GitRepoSidebar, useRepoRefs } from './GitRepoSidebar'
 import { GitInputDialog } from './GitInputDialog'
 import { GitTooltip } from './GitTooltip'
 import { LogGraphPane } from './LogGraphPane'
@@ -28,7 +28,7 @@ import { useGitFeedback, type GitErrorNotice } from './useGitFeedback'
 import { copyGitText, summarizeGitMessage } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 import { IntegrationReviewPane } from './IntegrationReviewPane'
-import { getDeliveryDiffRequest, getDeliveryGroup, isPendingIntegration, type DeliveryDiffMode } from './deliveryReview'
+import { getDeliveryDiffRequest, isPendingIntegration, reviewKey, type DeliveryDiffMode } from './deliveryReview'
 import { WorkingTreePane, type WorkingFile } from './WorkingTreePane'
 
 interface Props {
@@ -82,6 +82,7 @@ const addedReposKey = 'agentdeck:git-workbench:added-repos'
 const pullModeKey = 'agentdeck:git-workbench:pull-mode'
 const autoResolveKey = 'agentdeck:git-workbench:auto-resolve-conflict'
 const sidebarCollapsedKey = 'agentdeck:git-workbench:sidebar-collapsed'
+const ALL_REVIEWS = '*'
 const repoModes = new Map<string, NonNullable<GitOpenTarget['mode']>>()
 let lastConsumedTargetSeq = 0
 
@@ -864,9 +865,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
   }
 
   const items = reviews?.items ?? []
-  const activeItems = items.filter(item => !isArchivedIntegrationItem(item))
   const pending = items.filter(item => isPendingIntegration(item, status))
-  const needItems = items.filter(item => getDeliveryGroup(item, status) === 'need')
   const overviewRepos = useMemo(() => repos.map(repo => reviews && sharedPathKey(repo.repoDir) === sharedPathKey(repoDir)
     ? { ...repo, pendingIntegrationCount: pending.length, pendingIntegrationUnknown: false } : repo), [repos, reviews, repoDir, pending.length])
   const review = reviews?.summaryOnly ? undefined : reviewId ? items.find(item => reviewKey(item) === reviewId)
@@ -874,7 +873,18 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
       items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) && (!location.focusBranch || item.branch === location.focusBranch))
       || (location.focusTaskId ? items.find(item => item.taskId === location.focusTaskId) : undefined)
       || (location.focusBranch ? items.find(item => item.branch === location.focusBranch) : undefined)
-    ) : pending[0] || needItems[0] || activeItems[0]
+    ) : undefined
+  /** 任务交付总览。ALL_REVIEWS 覆盖外部跳转指定的任务 */
+  function showDeliveries() {
+    if (compact) setNavigation(false)
+    invalidateStash()
+    setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false)
+    setMode('integrations'); setReviewId(ALL_REVIEWS); setReviewFile(undefined)
+  }
+  function dropCleanedReviews(cleanedKeys: string[]) {
+    if (cleanedKeys.includes(reviewId)) { setReviewId(ALL_REVIEWS); setReviewFile(undefined) }
+    refreshRepos()
+  }
   function selectReview(item: GitIntegrationWorktreeItem) {
     if (compact) setNavigation(false)
     invalidateStash()
@@ -943,6 +953,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
     : reviewing
       ? (review && file ? getDeliveryDiffRequest(repoDir, review, file, deliveryDiffMode, status?.headSha) : undefined)
       : mode === 'log' ? logFile : working && { dir, ...working }
+  const overview = reviewing && !compareState && !review && !stashDiff && !blameTarget
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
   const pendingIntegrationCount = pending.length
@@ -980,7 +991,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
     if (data.warnings?.length) ui.toast.warn(data.message)
     else ui.toast.success(data.message)
     if (reviewId === dismissedKey) {
-      setReviewId('')
+      setReviewId(ALL_REVIEWS)
       setReviewFile(undefined)
     }
     refreshRepos()
@@ -1141,7 +1152,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
       {!!pending.length && <>
         <div className="gw-sep" />
         <GitToolButton icon={PackageCheck} label="待合入" tone="task" className="gw-review-link" count={pending.length} tip={`${pending.length} 份任务交付待合入`}
-          desc={`有改动尚未完整合入 ${pending[0].targetBranch || '目标分支'}，点击核对文件并合入。`} onClick={() => selectReview(pending[0])} />
+          desc={`有改动还没进入 ${pending[0].targetBranch || '目标分支'}，点击查看清单。`} onClick={showDeliveries} />
       </>}
       <div className="gw-spacer" />
       <div className="gw-toolset gw-utility-tools" role="group" aria-label="仓库与工具">
@@ -1183,13 +1194,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
           reviewing={reviewVisible}
           onReview={selectReview}
           onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
-          onBatchCleaned={cleanedKeys => {
-            if (cleanedKeys.includes(reviewId)) {
-              setReviewId('')
-              setReviewFile(undefined)
-            }
-            refreshRepos()
-          }}
+          onBatchCleaned={dropCleanedReviews}
           onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
           actions={actions} commands={commands} refs={refs} />
         <div {...sidebar.splitter} />
@@ -1200,7 +1205,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
             {tabs.map(([key, TabIcon, title, count, desc]) => <GitTooltip key={key} title={title} desc={desc}>
               <button className={`gw-tab${!multiRepoOpen && !compareState && mode === key ? ' active' : ''}`}
                 aria-pressed={!multiRepoOpen && !compareState && mode === key}
-                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}><TabIcon size={15} strokeWidth={1.75} aria-hidden="true" />{title}{count !== undefined && <span className={`badge${key === 'integrations' && count > 0 ? ' has-pending' : ''}`}>{count}</span>}</button>
+                onClick={() => { if (key === 'integrations') { showDeliveries(); return } invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}><TabIcon size={15} strokeWidth={1.75} aria-hidden="true" />{title}{count !== undefined && <span className={`badge${key === 'integrations' && count > 0 ? ' has-pending' : ''}`}>{count}</span>}</button>
             </GitTooltip>)}
           </div>
           <GitTooltip title="对比分支或提交" desc="任意对比两个分支、标签或提交哈希之间的全部文件改动，并可让 Agent 一键总结">
@@ -1224,8 +1229,7 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
           onSelectRepo={targetDir => { setMultiRepoOpen(false); onRepo(targetDir) }}
           onReviewRepo={targetDir => {
             if (sharedPathKey(targetDir) !== sharedPathKey(dir)) { onRepo(targetDir, 'integrations'); return }
-            if (pending.length) selectReview(pending[0])
-            else { setMultiRepoOpen(false); setCompareState(null); setBlameTarget(null); invalidateStash(); setReviewId(''); setMode('integrations') }
+            showDeliveries()
             queueRefresh('index')
           }}
           onAddRepo={addRepo}
@@ -1240,12 +1244,12 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
             pendingIntegrationCount={pendingIntegrationCount}
             busy={busy}
             onGoWorkingTree={() => workingTree()}
-            onGoIntegrations={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode('integrations') }}
+            onGoIntegrations={showDeliveries}
             onPush={() => void sync('push')}
             onPull={() => void sync('pull')}
           />}
           <div className="gw-content">
-            <section className="gw-upper" style={{ height: `${upper.size}%` }}>
+            <section className="gw-upper" style={overview ? { flex: 1 } : { height: `${upper.size}%` }}>
               {compareState ? <GitComparePane
                 status={status}
                 refs={refs}
@@ -1274,15 +1278,15 @@ function Repository({ active, api, location, repos, choice, onRepo, onProbe, tas
                 {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.delivery?.snapshotSha ?? review.sourceSha}:${review.targetSha}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
                   diffMode={deliveryDiffMode} onChangeDiffMode={setDeliveryDiffMode}
-                  sidebarHidden={!showNavigation}
                   items={items} checking={checkingReviews || !!reviews?.summaryOnly} failed={!!reviewError} onReview={selectReview}
                   onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
+                  onBatchCleaned={dropCleanedReviews} onShowAll={showDeliveries}
                   onCompare={item => openCompare(item.targetSha, item.delivery?.snapshotSha || item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
               </>}
             </section>
-            <div {...upper.splitter} />
-            {blameTarget ? <GitBlameView
+            {!overview && <div {...upper.splitter} />}
+            {overview ? null : blameTarget ? <GitBlameView
               api={api}
               dir={dir}
               file={blameTarget.file}
