@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { Plus, X } from 'lucide-react'
+import { CornerDownRight, Pause, Plus, RotateCw, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
 import { PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, isParkedQueued, isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
 import { isComposingKey } from '../ui/interaction-center'
@@ -129,9 +129,9 @@ export function TabBar({
             title={`${task.title}${task.parentTaskId ? '（子任务）' : ''}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
           >
             <span className={`dot dot-${suspended ? 'suspended' : task.status}`} aria-hidden="true" />
-            <span className="tab-title">{task.parentTaskId ? '└ ' : ''}{task.title}</span>
-            {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}>⟳{task.attempt}</span>}
-            {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? '⏸' : '…'}</span>}
+            <span className="tab-title">{task.parentTaskId ? <><CornerDownRight size={11} aria-hidden="true" /> </> : ''}{task.title}</span>
+            {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}><RotateCw size={11} aria-hidden="true" />{task.attempt}</span>}
+            {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? <Pause size={11} aria-hidden="true" /> : '…'}</span>}
             {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}
             {task.status === 'running' && !suspended && <span className="tab-progress" aria-hidden="true" />}
             <button

@@ -56,3 +56,45 @@
 .ws-global-section .wm-body {
   max-height: min(56vh, 560px);
 }
+
+/* ---- 工作区页质感统一：目录项、仓库信息卡、规则与记忆页签 ----
+   只改描边、圆角与状态反馈；限定在 .workspaces-page 内，抽屉外壳不受影响。 */
+.workspaces-page :is(.ws-section-tabs, .ws-hub-rail, .ws-hub-repo, .wm-panel, .ws-global-section) {
+  border-color: var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--card-shadow);
+}
+/* 内层容器圆角小于外层 */
+.workspaces-page :is(.workspace-git-card, .ws-hub-item, .ws-hub-item-btn, .ws-section-tab, .wm-tab, .wm-card) {
+  border-radius: var(--radius-sm);
+}
+.workspaces-page :is(.workspace-git-card, .wm-card) { border-color: var(--border); }
+.workspaces-page :is(.ws-hub-item, .ws-section-tab, .wm-tab, .wm-filter, .wm-preset-chip, .wm-card) {
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+.workspaces-page .wm-card:hover { border-color: var(--border-strong); }
+.workspaces-page :is(.ws-hub-item:not(.is-active), .ws-section-tab:not(.is-active), .wm-tab:not(.is-active)):hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+}
+.workspaces-page :is(.ws-section-tab, .wm-tab, .wm-filter).is-active { border-color: var(--nav-active-border); }
+.workspaces-page :is(.ws-section-tab, .wm-tab, .wm-filter, .wm-preset-chip, .wm-leader-toggle):active:not(:disabled),
+.workspaces-page .ws-hub-item:has(> .ws-hub-item-btn:active) { transform: scale(0.985); }
+.workspaces-page .wm-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.workspaces-page .wm-preset-chip:disabled { cursor: default; opacity: var(--disabled-opacity); }
+.workspaces-page .ws-inherited-rules > .btn > svg { flex: none; }
+.workspaces-page .wm-editor :is(input:not([type='checkbox']), select, textarea):hover:not(:focus) {
+  border-color: var(--border-strong);
+}
+.workspaces-page .wm-editor :is(input:not([type='checkbox']), select, textarea):focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-halo);
+}

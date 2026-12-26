@@ -212,18 +212,18 @@ try {
 
   /* ------------------------------------------ 3. 矩阵 6 后端同步切换 + 列头批量重同步 + Agent 按需挂载 */
   console.log('[3] 矩阵状态符号 / 单元格切换 / 列头批量重同步 / Agent 按需挂载')
-  assert.equal(cellBtn('skill:alpha-audit', 'claude').textContent, '✓', 'alpha-audit CC 显示 ✓')
-  assert.equal(cellBtn('skill:alpha-audit', 'zcode').textContent, '○', 'alpha-audit ZC 显示 ○')
-  assert.equal(cellBtn('skill:alpha-audit', 'codex').textContent, '↻', 'alpha-audit CX 显示 ↻')
-  assert.equal(cellBtn('skill:alpha-audit', 'agy').textContent, '◈', 'alpha-audit AGY 经 agents 共享位显示 ◈')
-  assert.equal(cellBtn('skill:alpha-audit', 'opencode').textContent, '◈', 'alpha-audit OC 经 agents 共享位显示 ◈')
-  assert.equal(cellBtn('skill:alpha-audit', 'dsh').textContent, '◈', 'alpha-audit DSH 经 agents 共享位显示 ◈')
+  assert.equal(cellBtn('skill:alpha-audit', 'claude').getAttribute('data-cell-state'), 'synced', 'alpha-audit CC 状态为 synced')
+  assert.equal(cellBtn('skill:alpha-audit', 'zcode').getAttribute('data-cell-state'), 'missing', 'alpha-audit ZC 状态为 missing')
+  assert.equal(cellBtn('skill:alpha-audit', 'codex').getAttribute('data-cell-state'), 'outdated', 'alpha-audit CX 状态为 outdated')
+  assert.equal(cellBtn('skill:alpha-audit', 'agy').getAttribute('data-cell-state'), 'shared', 'alpha-audit AGY 经 agents 共享位状态为 shared')
+  assert.equal(cellBtn('skill:alpha-audit', 'opencode').getAttribute('data-cell-state'), 'shared', 'alpha-audit OC 经 agents 共享位状态为 shared')
+  assert.equal(cellBtn('skill:alpha-audit', 'dsh').getAttribute('data-cell-state'), 'shared', 'alpha-audit DSH 经 agents 共享位状态为 shared')
 
-  assert.equal(cellBtn('mcp:filesystem', 'agy').textContent, '◌', 'MCP AGY 显示 ◌ 仅会话注入')
-  assert.equal(cellBtn('mcp:filesystem', 'dsh').textContent, '—', 'MCP DSH 显示 — 不支持')
+  assert.equal(cellBtn('mcp:filesystem', 'agy').getAttribute('data-cell-state'), 'session', 'MCP AGY 状态为 session 仅会话注入')
+  assert.equal(cellBtn('mcp:filesystem', 'dsh').getAttribute('data-cell-state'), 'none', 'MCP DSH 状态为 none 不支持')
   assert.equal(cellBtn('mcp:filesystem', 'dsh').disabled, true, 'MCP DSH 按钮禁用')
-  assert.equal(cellBtn('mcp:linear-remote', 'codex').textContent, '—', 'http 类型 MCP 在 Codex 显示 — 不支持')
-  assert.equal(cellBtn('mcp:linear-remote', 'opencode').textContent, '✓', 'MCP 在 OpenCode 显示 ✓')
+  assert.equal(cellBtn('mcp:linear-remote', 'codex').getAttribute('data-cell-state'), 'none', 'http 类型 MCP 在 Codex 状态为 none 不支持')
+  assert.equal(cellBtn('mcp:linear-remote', 'opencode').getAttribute('data-cell-state'), 'synced', 'MCP 在 OpenCode 状态为 synced')
 
   const opsLog = []
   api.skills.install = async (name, targetId) => {
@@ -250,26 +250,26 @@ try {
   // 点击 ZC 安装 alpha-audit
   await click(cellBtn('skill:alpha-audit', 'zcode'), '安装 alpha-audit 到 zcode')
   await settle()
-  assert(opsLog.includes('skill:install:alpha-audit:zcode'), '点 ○ 触发 skills.install')
-  assert.equal(cellBtn('skill:alpha-audit', 'zcode').textContent, '✓', '安装后立即变为 ✓')
+  assert(opsLog.includes('skill:install:alpha-audit:zcode'), '点 missing 触发 skills.install')
+  assert.equal(cellBtn('skill:alpha-audit', 'zcode').getAttribute('data-cell-state'), 'synced', '安装后立即变为 synced')
 
   // 点击 AGY 卸载 agents 共享位
   await click(cellBtn('skill:alpha-audit', 'agy'), '卸载 alpha-audit 的 agents 共享位')
   await settle()
-  assert(opsLog.includes('skill:uninstall:alpha-audit:agents'), '点 ◈ 触发 skills.uninstall(agents)')
-  assert.equal(cellBtn('skill:alpha-audit', 'dsh').textContent, '○', '卸载 agents 后 AGY/OC/DSH 同步回落 ○')
+  assert(opsLog.includes('skill:uninstall:alpha-audit:agents'), '点 shared 触发 skills.uninstall(agents)')
+  assert.equal(cellBtn('skill:alpha-audit', 'dsh').getAttribute('data-cell-state'), 'missing', '卸载 agents 后 AGY/OC/DSH 同步回落 missing')
 
   // 点击 DSH 重新安装 agents 共享位
   await click(cellBtn('skill:alpha-audit', 'dsh'), '同步 alpha-audit 到 agents 共享位')
   await settle()
-  assert(opsLog.includes('skill:install:alpha-audit:agents'), '点共享 CLI 的 ○ 触发 skills.install(agents)')
-  assert.equal(cellBtn('skill:alpha-audit', 'agy').textContent, '◈', '同步 agents 后现代 CLI 再次显示 ◈')
+  assert(opsLog.includes('skill:install:alpha-audit:agents'), '点共享 CLI 的 missing 触发 skills.install(agents)')
+  assert.equal(cellBtn('skill:alpha-audit', 'agy').getAttribute('data-cell-state'), 'shared', '同步 agents 后现代 CLI 再次显示 shared')
 
   // 点击 CX 列头批量重同步 outdated（alpha-audit）
   await click(host.querySelector('[data-batch-backend="codex"]'), '点击 CX 列头批量重同步')
   await settle()
   assert(opsLog.includes('skill:install:alpha-audit:codex'), '列头批量重同步修复 outdated 项')
-  assert.equal(cellBtn('skill:alpha-audit', 'codex').textContent, '✓', '批量重同步后变为 ✓')
+  assert.equal(cellBtn('skill:alpha-audit', 'codex').getAttribute('data-cell-state'), 'synced', '批量重同步后变为 synced')
 
   // 点击 MCP AGY ◌ 格给出提示
   await click(cellBtn('mcp:filesystem', 'agy'), '点击 MCP AGY ◌ 提示会话注入')

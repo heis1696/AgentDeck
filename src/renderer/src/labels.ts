@@ -9,7 +9,7 @@ export const TASK_STATUS_LABELS: Record<Task['status'], string> = {
 export const isParkedQueued = (task: Pick<Task, 'status' | 'parked'>): boolean => task.status === 'queued' && task.parked === true
 
 /** parked 任务统一口径文案（主进程侧新指引/评论同口径，勿用「待启动」） */
-export const PARKED_QUEUED_LABEL = '⏸ 等你启动'
+export const PARKED_QUEUED_LABEL = '等你启动'
 
 /** running 且带 suspended：已让出并发槽、静待队员回报 / 脑内会议收束 / 只读调查结果的领队任务 */
 export const isSuspendedRunning = (task: Pick<Task, 'status' | 'suspended'>): boolean => task.status === 'running' && task.suspended != null

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { RotateCcw, Sparkles } from 'lucide-react'
+import { Check, RotateCcw, Sparkles } from 'lucide-react'
 import {
   bridge,
   fetchAgentRevisions,
@@ -177,7 +177,8 @@ export function ForgeAssistRail({
           className={`as-rail-tab ${activeTab === 'forge' ? 'is-active' : ''}`}
           onClick={() => onTabChange('forge')}
         >
-          ✦ 锻造师打磨
+          <Sparkles size={12} aria-hidden="true" />
+          锻造师打磨
         </button>
         <button
           type="button"
@@ -258,7 +259,12 @@ export function ForgeAssistRail({
                             className="btn sm"
                             onClick={() => setPicked({ ...picked, [key]: !checked })}
                           >
-                            {checked ? '✓ 采纳' : '跳过'}
+                            {checked ? (
+                              <>
+                                <Check size={12} aria-hidden="true" />
+                                采纳
+                              </>
+                            ) : '跳过'}
                           </button>
                         </div>
                         <span className="as-diff-del">- {briefText(oldV, 180) || '（空）'}</span>

@@ -134,10 +134,12 @@ export function QuotaWidgetApp() {
     const apply = () => {
       document.documentElement.classList.toggle('light', theme === 'light' || (theme === 'system' && mq.matches))
       document.documentElement.style.setProperty('--ui-font-size', `${settings?.uiFontSize ?? 14}px`)
+      document.documentElement.dataset.skin = settings?.skin ?? 'obsidian'
+      document.documentElement.dataset.effects = settings?.calmEffects ? 'calm' : 'full'
     }
     apply()
     if (theme === 'system') { mq.addEventListener('change', apply); return () => mq.removeEventListener('change', apply) }
-  }, [settings?.theme, settings?.uiFontSize])
+  }, [settings?.theme, settings?.uiFontSize, settings?.skin, settings?.calmEffects])
 
   /* ------------------------------------------------------------ 刷新与扫描 */
 

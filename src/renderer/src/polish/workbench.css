@@ -1870,9 +1870,9 @@ html:root .agent-picker-menu {
 }
 
 .wb-stage-actions .action-menu-trigger {
-  height: 32px;
-  min-height: 32px;
-  min-width: 32px;
+  height: 30px;
+  min-height: 30px;
+  min-width: 30px;
   padding: 0 8px;
 }
 

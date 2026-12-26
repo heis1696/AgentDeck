@@ -4,7 +4,7 @@
  * 来源二：我的已登记扩展源（bridge.sources.listSkills / importSkill）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, CloudDownload, ExternalLink, Globe, RefreshCw, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, CloudDownload, ExternalLink, Globe, RefreshCw, Sparkles, X } from 'lucide-react'
 import { bridge, useSettings } from '../../api'
 import { EmptyState } from '../../ui/EmptyState'
 import { ui } from '../../ui/interaction-center'
@@ -315,7 +315,8 @@ export function OnlineDiscoverPanel({
               {groups ? `${groups.length} 个含技能扩展源` : ''}
             </span>
             <button type="button" className="btn ghost ch-btn-xs" onClick={onOpenSources}>
-              管理扩展源 →
+              <span>管理扩展源</span>
+              <ArrowRight size={12} aria-hidden="true" />
             </button>
           </div>
 

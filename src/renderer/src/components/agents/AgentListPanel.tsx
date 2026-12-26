@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent } from 'react'
-import { ChevronDown, FolderPlus, Pencil, Plus, RefreshCw, Search, UserPlus, Users, X } from 'lucide-react'
+import { ChevronDown, FolderPlus, MessageCircle, Pencil, Plus, RefreshCw, Search, UserPlus, Users, X, Zap } from 'lucide-react'
 import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
 import { EmptyState } from '../../ui/EmptyState'
 import { isSystemAgent } from '../../../../shared/triage'
@@ -401,7 +401,7 @@ export function AgentListPanel({
                 <div className="tm-kpi-label">领队（可派单）</div>
                 <div className="tm-kpi-val">{leaderCount}</div>
               </div>
-              <span className="tm-kpi-badge is-indigo">⚡ 编排核心</span>
+              <span className="tm-kpi-badge is-indigo"><Zap size={11} aria-hidden="true" />编排核心</span>
             </button>
             <button
               type="button"
@@ -413,7 +413,7 @@ export function AgentListPanel({
                 <div className="tm-kpi-label">已配置咨询关系</div>
                 <div className="tm-kpi-val">{consultCount}</div>
               </div>
-              <span className="tm-kpi-badge is-consult">💬 专项讨论</span>
+              <span className="tm-kpi-badge is-consult"><MessageCircle size={11} aria-hidden="true" />专项讨论</span>
             </button>
             <button
               type="button"
@@ -457,14 +457,16 @@ export function AgentListPanel({
               className={`tm-filter-pill ${roleFilter === 'leader' ? 'is-active' : ''}`}
               onClick={() => onRoleFilterChange('leader')}
             >
-              ⚡ 领队 ({leaderCount})
+              <Zap size={12} aria-hidden="true" />
+              领队 ({leaderCount})
             </button>
             <button
               type="button"
               className={`tm-filter-pill is-consult ${roleFilter === 'consult' ? 'is-active' : ''}`}
               onClick={() => onRoleFilterChange('consult')}
             >
-              💬 已配咨询 ({consultCount})
+              <MessageCircle size={12} aria-hidden="true" />
+              已配咨询 ({consultCount})
             </button>
             <button
               type="button"

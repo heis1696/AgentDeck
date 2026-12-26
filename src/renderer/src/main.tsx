@@ -7,6 +7,7 @@ import { dismissSplash } from './splash'
 import { setSharedPathKeyPlatform } from '../../shared/path-key'
 import './styles.css'
 import './tokens.css'
+import './skins.css'
 import './polish/foundation.css'
 import './polish/page-shell.css'
 import './polish/issue-home.css'
@@ -43,6 +44,8 @@ import './polish/git-repositories.css'
 import './polish/settings-refresh.css'
 import './polish/workspace-sections.css'
 import './polish/creation-motion.css'
+import './polish/skin-effects.css'
+import './polish/refine.css'
 
 // 渲染页没有 process：平台语义（sharedPathKey 的 win32 折叠/posix 精确分支）只能
 // 用 preload 白名单注入的字面量，必须在首次渲染前落位

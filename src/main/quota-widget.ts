@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { BrowserWindow, globalShortcut, screen } from 'electron'
-import type { AppSettings } from '../shared/types'
+import { DEFAULT_SETTINGS, SKIN_CHROME, type AppSettings, type Skin } from '../shared/types'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetBounds, type QuotaWidgetState } from '../shared/subscriptions'
 import { atomicWriteJson } from './persistence'
 
@@ -23,9 +23,9 @@ const PERSIST_FILE = 'quota-widget.json'
 const SAVE_DEBOUNCE_MS = 300
 const WIDGET_STATE_CHANNEL = 'quota-widget:state'
 
-/** 小窗背景色（dark #0b0b0e / light #fafaf7；'system' 由调用方解析后再传入 applyTheme） */
-export function widgetThemeColor(theme: AppSettings['theme'] | undefined): string {
-  return theme === 'dark' ? '#0b0b0e' : '#fafaf7'
+/** 小窗背景色：随「主题 × 深浅」取 SKIN_CHROME（'system' 由调用方解析后再传入 applyTheme） */
+export function widgetThemeColor(theme: AppSettings['theme'] | undefined, skin: Skin = DEFAULT_SETTINGS.skin): string {
+  return SKIN_CHROME[skin][theme === 'dark' ? 'dark' : 'light'].backgroundColor
 }
 
 /** 恢复几何钳制：宽高钳到 [MIN, MAX]；原位与任一 workArea 重叠足够大则夹回该屏，否则落主屏右下角（留 16px 边距） */
@@ -138,6 +138,7 @@ export class QuotaWidgetController {
   private pinned: boolean
   private savedBounds: Partial<QuotaWidgetBounds> | undefined
   private theme: AppSettings['theme'] | undefined
+  private skin: Skin | undefined
   private readonly shortcut: string
   private shortcutRegistered = false
   private disposing = false
@@ -181,7 +182,7 @@ export class QuotaWidgetController {
       this.window = this.deps.createWindow({
         bounds: (this.deps.resolveBounds ?? defaultResolveBounds)(this.savedBounds),
         alwaysOnTop: this.pinned,
-        backgroundColor: widgetThemeColor(this.theme)
+        backgroundColor: widgetThemeColor(this.theme, this.skin)
       })
       this.wireWindow(this.window)
       // show/focus 经端口发出：Electron 工厂在 ready-to-show 前空操作（就绪时按 isOpen 收敛，避免白屏闪烁），假窗直通
@@ -217,10 +218,11 @@ export class QuotaWidgetController {
     return this.getState()
   }
 
-  applyTheme(theme: AppSettings['theme'] | undefined): void {
+  applyTheme(theme: AppSettings['theme'] | undefined, skin?: Skin): void {
     this.theme = theme
+    this.skin = skin
     if (!this.window || this.window.isDestroyed()) return
-    try { this.window.setBackgroundColor?.(widgetThemeColor(theme)) } catch { /* ignore */ }
+    try { this.window.setBackgroundColor?.(widgetThemeColor(theme, skin)) } catch { /* ignore */ }
   }
 
   openUsageView(): void {

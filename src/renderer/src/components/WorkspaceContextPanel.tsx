@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BookMarked, Crown, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowRight, BookMarked, Crown, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
 import {
   workspaceMemoryDelete,
   workspaceMemoryList,
@@ -754,7 +754,7 @@ export function WorkspaceContextPanel({
                     setPresetsOpen(false)
                   }}
                 >
-                  + {preset.title}
+                  <Plus size={12} aria-hidden="true" /> {preset.title}
                 </button>
               ))}
             </div>
@@ -884,7 +884,7 @@ export function WorkspaceContextPanel({
                   globalRules.length > 0 && <details className="wm-section ws-inherited-rules">
                     <summary>本项目继承的全局规则 · 可单独屏蔽（{globalRules.length} 条）</summary>
                     <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>
-                    <button type="button" className="btn" onClick={onManageGlobal}>前往「全局规则」页签管理 →</button>
+                    <button type="button" className="btn" onClick={onManageGlobal}>前往「全局规则」页签管理 <ArrowRight size={13} aria-hidden="true" /></button>
                   </details>
                 ) : <section className="wm-section">
                   <div className="wm-section-head">

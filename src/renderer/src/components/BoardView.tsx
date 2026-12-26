@@ -34,7 +34,7 @@ import { IssueIdChip } from '../ui/IssueIdChip'
 import { EmptyState } from '../ui/EmptyState'
 import { ForkIssueModal } from './ForkIssueModal'
 import { TransferIssueModal } from './TransferIssueModal'
-import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, GitFork, ListTodo, LoaderCircle, Pin, PinOff, Plus, RefreshCw, Search, X } from 'lucide-react'
+import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, GitFork, ListTodo, LoaderCircle, Pause, Pin, PinOff, Play, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { currentGitChanges } from '../../../shared/git-snapshot'
 
 type CardKind = 'normal' | 'delegate' | 'handoff' | 'fork' | 'goal' | 'meeting'
@@ -602,7 +602,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     return (
       <article
         key={task.id}
-        className={`board-card issue-card kind-${kind} prio-${issue?.priority ?? 'none'} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${suspended ? ' is-suspended' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+        className={`board-card issue-card${task.status === 'running' && !suspended ? ' fx-running' : ''} kind-${kind} prio-${issue?.priority ?? 'none'} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${suspended ? ' is-suspended' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
         data-card-kind={kind}
         data-task-id={task.id}
         data-root-id={entry.rootId}
@@ -650,7 +650,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <span className="board-kind-badge">{KIND_LABELS[kind]}</span>
           {task.investigation && <span className="badge badge-meta" title="共享工作区只读调查，不改文件">只读调查</span>}
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
-          {parked && <span className="badge badge-parked">{PARKED_QUEUED_LABEL}</span>}
+          {parked && <span className="badge badge-parked"><Pause size={10} aria-hidden="true" /> {PARKED_QUEUED_LABEL}</span>}
           {!meeting && task.status === 'running' && (suspended
             ? <span className="badge badge-suspended" title={suspendedDetailLabel(task)}>{SUSPENDED_RUNNING_LABEL}</span>
             : <span className="board-running-label">运行中</span>)}
@@ -664,7 +664,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <span className="board-elapsed" title="执行耗时">{elapsed(task, now)}</span>
           <time className="board-updated" dateTime={new Date(updatedAt(node)).toISOString()} title={new Date(updatedAt(node)).toLocaleString()}>{relativeBoardTime(updatedAt(node), now)}</time>
         </div>
-        {parked && <button type="button" className="btn board-card-start" disabled={starting === task.id} onClick={() => void startTask(task.id)}>▶ 启动</button>}
+        {parked && <button type="button" className="btn board-card-start" disabled={starting === task.id} onClick={() => void startTask(task.id)}><Play size={11} aria-hidden="true" /> 启动</button>}
         {entry.depth === 0 && (meeting ? meeting.flow === 3 && meeting.status === 'failed' : !navigationOnly && (task.status === 'failed' || task.status === 'cancelled')) && (
           <button
             type="button"
@@ -673,7 +673,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             title={meeting ? '从会议中断处继续：保留已有发言、上下文与成员会话，从未完成阶段继续（不是从头开始）' : '重新运行本执行'}
             onClick={() => void (meeting ? continueMeeting(meeting.id, task.id) : retryTask(task.id))}
           >
-            {meeting ? '⟳ 从失败处继续' : '⟳ 重新运行'}
+            <RotateCw size={11} aria-hidden="true" />
+            {meeting ? '从失败处继续' : '重新运行'}
           </button>
         )}
         {entry.depth > 0 && (node.task.status === 'failed' || node.task.status === 'cancelled') && (
@@ -684,7 +685,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             title="重新运行本子单（领队在环时结果照常回灌）"
             onClick={() => void retryTask(node.task.id)}
           >
-            ⟳ 重新运行
+            <RotateCw size={11} aria-hidden="true" /> 重新运行
           </button>
         )}
         {workers.length > 0 && (

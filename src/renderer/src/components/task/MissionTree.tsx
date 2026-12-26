@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessageSquare, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
+import { ArrowRight, BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessageSquare, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, TASK_STATUS_LABELS } from '../../labels'
 import { countDescendantStats, flattenMissionNodes, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
@@ -317,7 +317,7 @@ export const MissionTree = memo(function MissionTree({
                 {forkedChildren.map((child) => (
                   <button type="button" className="wb-fork-chip" key={child.id} onClick={() => onSelectTask(child.id)} title={`打开派生分支：${child.title}`}>
                     <GitFork size={12} aria-hidden="true" />
-                    <span>派生 → {child.title}</span>
+                    <span>派生 <ArrowRight size={11} aria-hidden="true" /> {child.title}</span>
                   </button>
                 ))}
               </div>
@@ -366,7 +366,7 @@ export const MissionTree = memo(function MissionTree({
                 <button type="button" className="wb-single-summary-btn" onClick={onOpenFiles}>
                   <FileCode2 size={12} aria-hidden="true" />
                   <span>工作区改动 {diffCount} 个文件</span>
-                  <span>查看 →</span>
+                  <span>查看 <ArrowRight size={11} aria-hidden="true" /></span>
                 </button>
               )}
             </div>
@@ -424,7 +424,7 @@ export const MissionTree = memo(function MissionTree({
           </div>
           <div className="wb-goal-dock-meta">
             <span>{GOAL_STATUS_LABELS[goal.status]}</span>
-            <span>{goal.currentRunId ? '推进中' : '查看详情 →'}</span>
+            <span>{goal.currentRunId ? '推进中' : <>查看详情 <ArrowRight size={11} aria-hidden="true" /></>}</span>
           </div>
         </div>
       ) : (!isSingleNode && (onOpenGoalCreate || onOpenMeeting)) ? (

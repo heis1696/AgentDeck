@@ -1,0 +1,90 @@
+/* ============================================================
+   主题视效层：环境光与「运行中」签名动效的唯一出处
+   - 环境光只动 transform，不用 blur / backdrop-filter
+   - .fx-running 挂在正在执行的卡片/面板上：全站只有运行态会动
+   - 根元素 data-effects='calm'（设置 · 减少视效）或系统减少动态时静止
+   ============================================================ */
+
+/* ---- 极光环境光 ---- */
+html[data-skin='aurora'] main.main { position: relative; isolation: isolate; overflow: hidden; }
+html[data-skin='aurora'] main.main::before {
+  content: '';
+  position: absolute;
+  inset: -30%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 38% 42% at 28% 24%, var(--ambient-1), transparent 70%),
+    radial-gradient(ellipse 34% 40% at 76% 34%, var(--ambient-2), transparent 70%),
+    radial-gradient(ellipse 40% 34% at 52% 84%, var(--ambient-3), transparent 70%);
+  animation: skin-ambient 48s ease-in-out infinite alternate;
+}
+html[data-skin='aurora'] .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) { background-color: transparent; }
+@keyframes skin-ambient {
+  from { transform: translate3d(-5%, -3%, 0) scale(1); }
+  to { transform: translate3d(6%, 5%, 0) scale(1.1); }
+}
+
+/* ---- 运行中签名：流光描边 ---- */
+@property --fx-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+.fx-running { position: relative; }
+.fx-running::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  padding: 1.5px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: conic-gradient(from var(--fx-angle), transparent 0 56%, var(--status-running) 82%, var(--accent) 94%, transparent);
+  mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
+  animation: fx-orbit 4.5s linear infinite;
+}
+@keyframes fx-orbit { to { --fx-angle: 360deg; } }
+
+/* 甲板：底边行进信号条 */
+html[data-skin='deck'] .fx-running::after {
+  inset: auto 0 0;
+  height: 3px;
+  padding: 0;
+  mask: none;
+  border-radius: 0;
+  background: repeating-linear-gradient(90deg, var(--status-running) 0 10px, transparent 10px 16px);
+  animation: fx-march 1s linear infinite;
+}
+@keyframes fx-march { to { background-position: 16px 0; } }
+
+/* 墨纸 / 减少视效 / 系统减少动态：静态描边，状态仍然可辨 */
+html[data-skin='ink'] .fx-running::after,
+html[data-effects='calm'] .fx-running::after {
+  background: var(--status-running);
+  animation: none;
+}
+html[data-effects='calm'] main.main::before { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  html:root .fx-running::after { background: var(--status-running); }
+}
+
+/* ---- 设置页主题选择卡：卡片自带 data-skin，直接渲染该主题的真实令牌 ---- */
+.skin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: var(--space-3); }
+.skin-card { display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.skin-card-name { margin-top: var(--space-2); font-size: var(--text-label); font-weight: var(--weight-semibold); }
+.skin-card-desc { color: var(--text-dim); font-size: var(--text-micro); line-height: var(--leading-tight); }
+.skin-preview {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  height: 92px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--edge) 22%, transparent);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  transition: box-shadow var(--duration-base) var(--ease-in-out);
+}
+.skin-preview > i { background: var(--app-shell); border-right: 1px solid color-mix(in srgb, var(--edge) 12%, transparent); }
+.skin-preview > span { display: flex; flex-direction: column; justify-content: space-between; padding: 10px; background: radial-gradient(ellipse at 90% 0%, var(--ambient-2), transparent 70%), radial-gradient(ellipse at 0% 0%, var(--ambient-1), transparent 70%); }
+.skin-preview b { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid color-mix(in srgb, var(--edge) 14%, transparent); border-radius: var(--radius-md); background: var(--bg-raised); }
+.skin-preview b::before { content: ''; width: 62%; height: 4px; border-radius: 2px; background: var(--text); }
+.skin-preview b::after { content: ''; width: 40%; height: 4px; border-radius: 2px; background: var(--status-running); }
+.skin-preview em { align-self: flex-end; width: 38px; height: 13px; border-radius: var(--radius-sm); background: var(--cta-bg); }
+.skin-card:hover .skin-preview { box-shadow: 0 0 0 1px var(--accent); }
+.skin-card[aria-checked='true'] .skin-preview { box-shadow: 0 0 0 2px var(--accent); }
+.skin-card:focus-visible { border-radius: var(--radius-md); }

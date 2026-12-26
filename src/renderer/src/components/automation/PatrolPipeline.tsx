@@ -1,4 +1,21 @@
-import { ChevronDown, FlaskConical, Pencil, Play, Plus, RotateCcw, Trash2 } from 'lucide-react'
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Bot,
+  Check,
+  ChevronDown,
+  Clock,
+  FlaskConical,
+  GitCompare,
+  History,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  TriangleAlert
+} from 'lucide-react'
 import {
   BACKEND_IDS,
   type Automation,
@@ -25,6 +42,7 @@ import {
   runStatusMeta,
   type PatrolTemplatePreset
 } from './automationModel'
+import { PipelineGlyphIcon, RunStatusIcon } from './automationIcons'
 import type { PopoverSpec } from './InlinePopover'
 
 export function PatrolPipeline({
@@ -271,24 +289,30 @@ export function PatrolPipeline({
 
                   <div className="ad-mini-pipe" aria-hidden="true">
                     <span className={`ad-mp-node ${item.enabled ? 'ok' : 'skip'}`}>
-                      ◷ {formatScheduleLabel(item.schedule, item.scheduleMinutes)}
+                      <Clock size={11} aria-hidden="true" />
+                      {formatScheduleLabel(item.schedule, item.scheduleMinutes)}
                     </span>
                     <span className={`ad-mp-line ${item.enabled ? 'ok' : 'dead'}`} />
                     <span className={`ad-mp-node ${!item.enabled ? 'dead' : shortGit ? 'skip' : 'ok'}`}>
-                      ◇ {shortGit ? '未变跳过' : item.changeGate === 'always' ? '无门控' : '门控'}
+                      <GitCompare size={11} aria-hidden="true" />
+                      {shortGit ? '未变跳过' : item.changeGate === 'always' ? '无门控' : '门控'}
                     </span>
                     <span className={`ad-mp-line ${!item.enabled || shortGit ? 'dead' : 'ok'}`} />
                     <span className={`ad-mp-node ${!item.enabled || shortGit ? 'dead' : shortQuota ? 'warn' : 'ok'}`}>
-                      ◈ {shortQuota ? '配额熔断' : '配额'}
+                      <ShieldCheck size={11} aria-hidden="true" />
+                      {shortQuota ? '配额熔断' : '配额'}
                     </span>
                     <span className={`ad-mp-line ${!item.enabled || shortGit || shortQuota ? 'dead' : 'ok'}`} />
                     <span className={`ad-mp-node ${!item.enabled || shortGit || shortQuota ? 'dead' : isAlert ? 'warn' : 'ok'}`}>
-                      ◎ {agentLabel}
+                      <Bot size={11} aria-hidden="true" />
+                      {agentLabel}
                     </span>
                   </div>
 
                   <span className="ad-pc-meta">
-                    {shortQuota ? '配额熔断跳过' : isAlert ? '! 发现告警' : formatNextRunLabel(item)}
+                    {shortQuota ? '配额熔断跳过' : isAlert ? (
+                      <><TriangleAlert size={12} aria-hidden="true" />发现告警</>
+                    ) : formatNextRunLabel(item)}
                   </span>
 
                   <div className="ad-pc-actions" onClick={(event) => event.stopPropagation()}>
@@ -352,12 +376,12 @@ export function PatrolPipeline({
                       {!item.enabled
                         ? '已暂停'
                         : proj.statusKind === 'run'
-                          ? '● 执行中'
+                          ? <><RunStatusIcon kind="dot" />执行中</>
                           : proj.statusKind === 'alert'
-                            ? '! 异常告警'
+                            ? <><RunStatusIcon kind="alert" />异常告警</>
                             : proj.statusKind === 'failed'
-                              ? '✗ 执行失败'
-                              : '● 已启用'}
+                              ? <><RunStatusIcon kind="x" />执行失败</>
+                              : <><RunStatusIcon kind="dot" />已启用</>}
                     </span>
                     {item.workdir ? (
                       <span className="ad-pe-workdir mono" title={item.workdir}>{basenameOfPath(item.workdir)}</span>
@@ -423,7 +447,8 @@ export function PatrolPipeline({
                 {proj.mode === 'replay' && (
                   <div className="ad-replay-banner" role="status" data-replay-banner>
                     <span>
-                      ⏮ 正在回放历史执行：<b>{proj.timeLabel || '历史时刻'}</b> — 整条 5 节点管线已还原当次真实路径
+                      <History size={13} aria-hidden="true" />
+                      正在回放历史执行：<b>{proj.timeLabel || '历史时刻'}</b> — 整条 5 节点管线已还原当次真实路径
                     </span>
                     <button type="button" className="btn xs" onClick={() => onSelectReplay(item.id, null)}>
                       <RotateCcw size={12} /> 返回当前实时态
@@ -434,7 +459,8 @@ export function PatrolPipeline({
                 {proj.mode === 'dryrun' && dryRun && (
                   <div className="ad-replay-banner dryrun" role="status" data-dryrun-banner>
                     <span>
-                      🧪 下一次运行预演结果（零消耗推演）：{dryRun.summary}
+                      <FlaskConical size={13} aria-hidden="true" />
+                      下一次运行预演结果（零消耗推演）：{dryRun.summary}
                     </span>
                     <button type="button" className="btn xs" onClick={() => onClearDryRun(item.id)}>
                       结束预演
@@ -491,7 +517,7 @@ export function PatrolPipeline({
                           openSchedulePopover(event.currentTarget, item)
                         }}
                       >
-                        <span className="ad-p-glyph">◷</span>
+                        <span className="ad-p-glyph"><Clock size={16} aria-hidden="true" /></span>
                         <span className="ad-p-label">触发日程</span>
                         <span className="ad-p-val">{formatScheduleLabel(item.schedule, item.scheduleMinutes)}</span>
                         <span className="ad-p-sub">{proj.n1Sub}</span>
@@ -508,7 +534,7 @@ export function PatrolPipeline({
                           openGatePopover(event.currentTarget, item)
                         }}
                       >
-                        <span className="ad-p-glyph">{proj.n2Glyph}</span>
+                        <span className="ad-p-glyph"><PipelineGlyphIcon kind={proj.n2Glyph} /></span>
                         <span className="ad-p-label">变动门控</span>
                         <span className="ad-p-val">{formatGateLabel(item.changeGate)}</span>
                         <span className="ad-p-sub" title={proj.n2Sub}>{proj.n2Sub}</span>
@@ -525,7 +551,7 @@ export function PatrolPipeline({
                           openQuotaPopover(event.currentTarget, item)
                         }}
                       >
-                        <span className="ad-p-glyph">{proj.n3Glyph}</span>
+                        <span className="ad-p-glyph"><PipelineGlyphIcon kind={proj.n3Glyph} /></span>
                         <span className="ad-p-label">配额保护</span>
                         <span className="ad-p-val">{formatQuotaLabel(item.quotaGuard)}</span>
                         <span className="ad-p-sub" title={proj.n3Sub}>{proj.n3Sub}</span>
@@ -542,7 +568,7 @@ export function PatrolPipeline({
                           openAgentPopover(event.currentTarget, item)
                         }}
                       >
-                        <span className="ad-p-glyph">◎</span>
+                        <span className="ad-p-glyph"><Bot size={16} aria-hidden="true" /></span>
                         <span className="ad-p-label">执行者</span>
                         <span className="ad-p-val">{agentLabel}</span>
                         <span className="ad-p-sub" title={proj.n4Sub}>{proj.n4Sub}</span>
@@ -560,7 +586,7 @@ export function PatrolPipeline({
                             openOutputPopover(event.currentTarget, item)
                           }}
                         >
-                          <span className="ad-f-dot">✓</span>
+                          <span className="ad-f-dot"><Check size={12} aria-hidden="true" /></span>
                           <span>
                             <b>正常通过</b> · {outputMode === 'always_issue' ? '建 Issue' : '仅写入历史'}
                           </span>
@@ -580,9 +606,11 @@ export function PatrolPipeline({
                             }
                           }}
                         >
-                          <span className="ad-f-dot">!</span>
+                          <span className="ad-f-dot"><TriangleAlert size={11} aria-hidden="true" /></span>
                           <span>
-                            <b>发现异常</b> · {proj.issueIdentifier ? `建 ${proj.issueIdentifier} ↗` : outputMode === 'log_only' ? '记入历史' : '自动建 Issue'}
+                            <b>发现异常</b> · {proj.issueIdentifier ? (
+                              <>建 {proj.issueIdentifier} <ArrowUpRight className="ad-inline-icon" size={12} aria-hidden="true" /></>
+                            ) : outputMode === 'log_only' ? '记入历史' : '自动建 Issue'}
                           </span>
                         </button>
                       </div>
@@ -616,7 +644,7 @@ export function PatrolPipeline({
                     <span title={proj.summary}>{proj.summary}</span>
                     {proj.taskId && onOpenTask && (
                       <button type="button" className="btn xs" onClick={() => onOpenTask(proj.taskId!)}>
-                        查看 {proj.issueIdentifier || '任务'} →
+                        查看 {proj.issueIdentifier || '任务'} <ArrowRight size={12} aria-hidden="true" />
                       </button>
                     )}
                   </div>

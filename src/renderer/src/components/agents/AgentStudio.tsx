@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import {
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   Download,
@@ -13,8 +14,10 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  TriangleAlert,
   Type,
-  Unlock
+  Unlock,
+  X
 } from 'lucide-react'
 import type {
   AgentGroup,
@@ -179,8 +182,8 @@ export function AgentStudio({
               ? `新建「${draft.name.trim() || '未命名 Agent'}」`
               : `编辑「${draft.name.trim() || '未命名 Agent'}」`}
           </h1>
-          {isSys && <span className="tm-role-tag is-derived">✦ 系统内置引擎</span>}
-          {dirty && <span className="as-dirty-dot">● 有未保存修改</span>}
+          {isSys && <span className="tm-role-tag is-derived"><Sparkles size={11} aria-hidden="true" />系统内置引擎</span>}
+          {dirty && <span className="as-dirty-dot">有未保存修改</span>}
         </div>
 
         <div className="as-topbar-actions dialog-footer">
@@ -573,7 +576,7 @@ export function AgentStudio({
                           onClick={() => toggleAttachedMcp(name)}
                         >
                           <span className="as-mono">{name}</span>
-                          <span className="as-mcp-transport">已缺失 ×</span>
+                          <span className="as-mcp-transport">已缺失<X size={10} aria-hidden="true" /></span>
                         </button>
                       ))}
                     </div>
@@ -630,11 +633,21 @@ export function AgentStudio({
                               onChange={(e) => onChange({ thinkingProtocol: `custom:${e.target.value}` })}
                             />
                             <span className="as-field-hint">
-                              {raw.trim()
-                                ? parsed
-                                  ? `✓ 档位：${parsed.join(' → ')}`
-                                  : '⚠ 无法解析档位列表（例：low, medium, high）'
-                                : '填写该模型支持的档位列表（从低到高）'}
+                              {raw.trim() ? (
+                                parsed ? (
+                                  <span className="as-ladder-status">
+                                    <Check size={12} aria-hidden="true" />
+                                    档位：{parsed.join(' → ')}
+                                  </span>
+                                ) : (
+                                  <span className="as-ladder-status is-warn">
+                                    <TriangleAlert size={12} aria-hidden="true" />
+                                    无法解析档位列表（例：low, medium, high）
+                                  </span>
+                                )
+                              ) : (
+                                '填写该模型支持的档位列表（从低到高）'
+                              )}
                             </span>
                           </>
                         )

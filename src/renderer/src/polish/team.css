@@ -175,12 +175,13 @@
   box-shadow: var(--card-shadow);
   text-align: left;
   cursor: pointer;
-  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out), transform var(--duration-quick) var(--ease-out);
 }
 
 .tm-kpi-card:hover {
   border-color: var(--border-strong);
   background: var(--bg-raised);
+  transform: translateY(-1px);
 }
 
 .tm-kpi-card.is-active {
@@ -204,6 +205,9 @@
 }
 
 .tm-kpi-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 3px 9px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
@@ -250,6 +254,9 @@
 }
 
 .tm-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid var(--border);
   background: var(--bg-raised);
   color: var(--text-dim);
@@ -415,9 +422,14 @@
 }
 
 .tm-card:hover {
-  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  border-color: var(--border-strong);
   box-shadow: var(--card-shadow-hover);
   transform: translateY(-1px);
+}
+
+/* 领队卡静止描边即强调态（accent 系），悬停沿用 accent 深化而非通用灰描边 */
+.tm-card.is-leader:hover {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
 }
 
 .tm-card:hover::before,
@@ -483,6 +495,7 @@
 .tm-role-tag {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
@@ -637,7 +650,7 @@
   font-weight: var(--weight-semibold);
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .tm-rel-label.is-sub {
@@ -692,7 +705,6 @@
 
 .tm-rel-empty {
   color: var(--text-faint);
-  font-style: italic;
   font-size: var(--text-micro);
 }
 
@@ -787,6 +799,9 @@
 }
 
 .tm-enter-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: var(--accent);
   font-weight: var(--weight-semibold);
   white-space: nowrap;
@@ -803,6 +818,23 @@
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.tm-probe-ok,
+.tm-probe-err {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tm-probe-ok::before,
+.tm-probe-err::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  flex: none;
 }
 
 .tm-probe-ok {
@@ -947,7 +979,8 @@
   .tm-card {
     padding: 14px;
   }
-  .tm-card:hover {
+  .tm-card:hover,
+  .tm-kpi-card:hover {
     transform: none;
   }
 }

@@ -160,7 +160,7 @@ export function FamilyNotesPane({ familyId, notes, loading = false, onRefresh }:
         <div className="fn-composer-bar">
           <label className="fn-lock-check" title="开启后仅用户本人可修改或删除，队长不可擅改">
             <input type="checkbox" checked={draftLocked} onChange={(event) => setDraftLocked(event.target.checked)} />
-            <span>🔒 锁定保护（仅用户可改删）</span>
+            <span><Lock size={12} aria-hidden="true" /> 锁定保护（仅用户可改删）</span>
           </label>
           <div className="fn-composer-right">
             <span className="fn-char-count">{draft.length}/{FAMILY_NOTE_MAX_CHARS}</span>

@@ -518,7 +518,7 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 白名单（不算违例）：
 
-- `src/renderer/src/tokens.css` 本身——令牌唯一权威来源；
+- `src/renderer/src/tokens.css`（基础令牌）与 `src/renderer/src/skins.css`（各主题的种子令牌，由 `npm run smoke:skins` 校验完整性与对比度）；
 - `transparent` 与 alpha=0 的色值（`rgba(0, 0, 0, 0)`、`#rrggbb00`）；
 - 0 长度值（`font-size: 0` / `0px`）；
 - 值里含 `var(` 的令牌引用（含 `var(--text-title, 16px)` 这种带兜底值的写法）；

@@ -32,7 +32,7 @@ try {
   const boardSource = fs.readFileSync(path.join(root, 'src/renderer/src/components/BoardView.tsx'), 'utf8')
   assert.match(boardSource, /!navigationOnly && \(task\.status === 'failed' \|\| task\.status === 'cancelled'\)[\s\S]{0,500}retryTask\(task\.id\)/, 'failed and cancelled board cards expose an in-place rerun wired to tasks:retry')
   assert.match(boardSource, /meeting\.status === 'failed'[\s\S]{0,400}continueMeeting\(meeting\.id, task\.id\)/, 'failed meeting cards expose continue-from-failure wired to meetings:start')
-  assert.match(boardSource, /meeting \? '⟳ 从失败处继续' : '⟳ 重新运行'/, 'meeting cards label the action continue-from-failure, not ambiguous restart')
+  assert.match(boardSource, /meeting \? '从失败处继续' : '重新运行'/, 'meeting cards label the action continue-from-failure, not ambiguous restart (icon rendered separately as RotateCw)')
   assert.match(boardSource, /node\.task\.status === 'failed' \|\| node\.task\.status === 'cancelled'[\s\S]{0,300}retryTask\(node\.task\.id\)/, 'failed and cancelled delegate child rows expose an in-place rerun too')
   const data = path.join(temp, 'data')
   store = new TaskStore(data)

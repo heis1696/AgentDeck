@@ -1,4 +1,5 @@
 import type { AgentGroup, AgentInfo, ApiPresetInfo } from '../../api'
+import { ArrowLeft, MessageCircle, Plug, Zap } from 'lucide-react'
 import { isSystemAgent } from '../../../../shared/triage'
 import { THINKING_LABELS } from './constants'
 
@@ -33,7 +34,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
       <div className="as-rail-card">
         <div className="as-rail-title">
           <span>名片实时预览</span>
-          <span className="as-live-dot">● 同步</span>
+          <span className="as-live-dot">同步</span>
         </div>
 
         <div className="as-preview-head">
@@ -94,7 +95,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
           </div>
           <div className="as-topo-box">
             <div className="as-topo-row">
-              <span className="as-topo-dir">⚡ 我可驱使</span>
+              <span className="as-topo-dir"><Zap size={11} aria-hidden="true" />我可驱使</span>
               <div className="as-topo-nodes">
                 {outboundSubs.length > 0 ? (
                   outboundSubs.map((a) => (
@@ -110,7 +111,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
             </div>
 
             <div className="as-topo-row">
-              <span className="as-topo-dir">💬 我可咨询</span>
+              <span className="as-topo-dir"><MessageCircle size={11} aria-hidden="true" />我可咨询</span>
               <div className="as-topo-nodes">
                 {outboundCons.length > 0 ? (
                   outboundCons.map((a) => (
@@ -126,7 +127,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
             </div>
 
             <div className="as-topo-row">
-              <span className="as-topo-dir">← 谁驱使我</span>
+              <span className="as-topo-dir"><ArrowLeft size={11} aria-hidden="true" />谁驱使我</span>
               <div className="as-topo-nodes">
                 {inboundLeaders.length > 0 ? (
                   inboundLeaders.map((a) => (
@@ -142,7 +143,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
             </div>
 
             <div className="as-topo-row">
-              <span className="as-topo-dir">← 谁咨询我</span>
+              <span className="as-topo-dir"><ArrowLeft size={11} aria-hidden="true" />谁咨询我</span>
               <div className="as-topo-nodes">
                 {inboundConsult.length > 0 ? (
                   inboundConsult.map((a) => (
@@ -158,7 +159,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
             </div>
             {(draft.attachedMcpServers?.length ?? 0) > 0 && (
               <div className="as-topo-row">
-                <span className="as-topo-dir">🔌 挂载 MCP</span>
+                <span className="as-topo-dir"><Plug size={11} aria-hidden="true" />挂载 MCP</span>
                 <div className="as-topo-nodes">
                   {draft.attachedMcpServers!.map((name) => (
                     <span key={name} className="as-topo-node as-mono">

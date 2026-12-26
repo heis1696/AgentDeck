@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN" data-skin="obsidian" data-effects="full">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck 精致度基准 v3（布局不变）</title>
+<!-- 直接引用产品真实令牌与精修层 -->
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<link rel="stylesheet" href="../../src/renderer/src/skins.css">
+<link rel="stylesheet" href="../../src/renderer/src/polish/skin-effects.css">
+<link rel="stylesheet" href="../../src/renderer/src/polish/refine.css">
+<style>
+*{box-sizing:border-box;margin:0}
+body{padding:0 32px 60px;background:var(--bg);color:var(--text);font:var(--text-label)/1.55 var(--font-ui)}
+button{font:inherit;color:inherit;cursor:pointer}
+nav{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;gap:4px;padding:12px 0;background:var(--bg)}
+nav button{padding:4px 11px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-raised)}
+nav .on{border-color:var(--accent);color:var(--accent)}
+h1{font-size:var(--text-page-title);margin:12px 0 4px}h2{font-size:var(--text-title-sm);margin:34px 0 4px}
+p{color:var(--text-dim);max-width:76ch;margin-bottom:12px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,420px));gap:12px 28px}.pair>div>small{display:block;margin-bottom:6px;color:var(--text-faint)}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+svg{width:1em;height:1em;font-size:14px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:0 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-hover)}
+.btn:hover{border-color:var(--border-strong)}
+.btn.primary{border-color:var(--cta-border);background:var(--cta-bg);color:var(--cta-ink);box-shadow:var(--cta-shadow);font-weight:600}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:var(--radius-pill);font-size:var(--text-micro);font-weight:600}
+.card{padding:14px 16px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--card-bg);box-shadow:var(--card-shadow);transition:border-color var(--duration-base) var(--ease-in-out),transform var(--duration-base) var(--ease-out),box-shadow var(--duration-base) var(--ease-out)}
+.card.hov:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--card-shadow-hover)}
+.card b{display:block;margin:4px 0 8px}
+.inset{padding:8px 11px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-inset)}
+.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.empty{color:var(--text-faint)}
+</style>
+</head>
+<body>
+<nav id="ctl"></nav>
+<h1>精致度基准：布局不变，只改质感</h1>
+<p>元素的位置、顺序、尺寸和入口保持原样。下面每一项左边是现状，右边是目标。</p>
+
+<h2>1. 图标：表情和字符符号换成线性图标</h2>
+<p>统一用 lucide-react，线宽保持默认，颜色跟随文字，加 aria-hidden。图标与文字间距 5 到 6px。</p>
+<div class="pair">
+  <div><small>现状</small><div class="row"><span class="pill" style="background:var(--tint-indigo-bg);color:var(--tint-indigo-fg)">⚡ 领队</span><span class="pill" style="background:var(--consult-soft);color:var(--consult-fg)">💬 可咨询</span><button class="btn">▶ 启动</button><button class="btn">✦ 从描述生成</button></div></div>
+  <div><small>目标</small><div class="row"><span class="pill" style="background:var(--tint-indigo-bg);color:var(--tint-indigo-fg)"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>领队</span><span class="pill" style="background:var(--consult-soft);color:var(--consult-fg)"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>可咨询</span><button class="btn"><svg viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></svg>启动</button><button class="btn"><svg viewBox="0 0 24 24"><path d="m12 3 2 7 7 2-7 2-2 7-2-7-7-2 7-2z"/></svg>从描述生成</button></div></div>
+</div>
+<p class="num" style="margin-top:14px">⚡ Zap　💬 MessageCircle　✦ Sparkles　★ Star　◷ Clock　◇ GitCompare　◈ ShieldCheck　◎ Bot　⏸ Pause　▶ Play　⟳ RotateCw　↻ RefreshCw　✓ Check　✗ X　⚠ TriangleAlert　⊘ Ban　● 圆点元素　→ ArrowRight　▾ ChevronDown</p>
+
+<h2>2. 卡片：细边框、一层高光、克制的悬停</h2>
+<p>描边用 --border，悬停只到 --border-strong，上浮 1px。静止的卡片不发光。选中用 --accent 描边。</p>
+<div class="pair">
+  <div><small>现状：静止卡片描边过亮</small><div class="card" style="border-color:var(--text-faint)"><span class="num empty">AD-105</span><b>完善用量统计与错误归因</b>工程领队</div></div>
+  <div><small>目标（悬停试试）</small><div class="card hov"><span class="num empty">AD-105</span><b>完善用量统计与错误归因</b>工程领队</div></div>
+  <div><small>目标：运行中，全站唯一的常驻动画</small><div class="card fx-running"><span class="num empty">AD-101</span><b>统一页面标题与内容布局</b>工程领队</div></div>
+</div>
+
+<h2>3. 圆角、内嵌区与徽章</h2>
+<p>圆角只用 --radius-xs / sm / md / lg / pill，这样甲板主题会自动变直、极光主题会自动变圆。内层圆角不大于外层。1 到 3px 的细线、色块、进度条可以保留原值。</p>
+<div class="pair"><div><small>目标</small><div class="card"><div class="inset">平台 <strong>zcode</strong>，思考 <strong>默认</strong></div><div class="row" style="margin-top:10px"><span class="pill" style="background:var(--status-done-bg);color:var(--status-done-fg)">已完成</span><span class="pill" style="background:var(--status-queued-bg);color:var(--status-queued-fg)">待办</span><span class="pill" style="background:var(--status-failed-bg);color:var(--status-failed-fg)">受阻</span></div></div></div></div>
+
+<h2>4. 文字与空态</h2>
+<p>中文不用斜体。数字用等宽字体和 tabular-nums。空值用 --text-faint。状态淡底上的文字用对应的 --status-*-fg。</p>
+<div class="pair"><div><small>现状</small><i class="empty">未分配咨询对象</i></div><div><small>目标</small><span class="empty">未分配咨询对象</span></div></div>
+
+<h2>5. 反馈</h2>
+<p>可点的元素都要有悬停、按下、键盘焦点和禁用四种状态。过渡用 --duration-* 与 --ease-*，只过渡颜色、边框、阴影和 transform，不写 transition: all。</p>
+<div class="row"><button class="btn primary">主操作</button><button class="btn">次操作</button><button class="btn" disabled style="opacity:var(--disabled-opacity)">禁用</button></div>
+<script>
+const S={skin:'obsidian',theme:'dark'}
+for(const [k,v] of new URLSearchParams(location.search)) if(k in S) S[k]=v
+const O=[['skin','obsidian','曜石'],['skin','deck','指挥甲板'],['skin','aurora','极光玻璃'],['skin','ink','墨纸'],['skin','ember','余烬'],['theme','dark','深色'],['theme','light','浅色']]
+function draw(){const h=document.documentElement;h.dataset.skin=S.skin;h.classList.toggle('light',S.theme=='light');ctl.innerHTML=O.map(([k,v,n])=>`<button data-k="${k}" data-v="${v}" class="${S[k]==v?'on':''}">${n}</button>`).join('')}
+ctl.onclick=e=>{const b=e.target.closest('button');if(b){S[b.dataset.k]=b.dataset.v;draw()}}
+draw()
+</script>
+</body>
+</html>

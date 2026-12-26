@@ -37,7 +37,7 @@ import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
 import { clearTaskDraft } from './hooks/taskDrafts'
-import { CHAT_PALETTES, type Issue, type Task } from '../../shared/types'
+import { CHAT_PALETTES, SKINS, type Issue, type Task } from '../../shared/types'
 import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
 import { dismissSplash } from './splash'
@@ -202,6 +202,17 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.chatPalette = settings?.chatPalette ?? 'prism'
   }, [settings?.chatPalette])
+
+  // 界面主题与视效开关：data-skin 切换 skins.css 的令牌块，data-effects 供 skin-effects.css 停用动画
+  useEffect(() => {
+    const root = document.documentElement
+    const skin = settings?.skin ?? 'obsidian'
+    root.dataset.effects = settings?.calmEffects ? 'calm' : 'full'
+    const fade = root.dataset.skin && root.dataset.skin !== skin && !settings?.calmEffects
+      && 'startViewTransition' in document && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (fade) document.startViewTransition(() => { root.dataset.skin = skin })
+    else root.dataset.skin = skin
+  }, [settings?.skin, settings?.calmEffects])
 
   // 中心持有最新任务目录：祖先链解析（子任务→领队）、删除清理、dock 桶剪枝都以它为准。
   // 目录写入带提交戳（数据面 source + 快照 version）：effect 用「本次渲染的快照」如实声明
@@ -386,6 +397,7 @@ export function App() {
       ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Git 工作台', () => ui.openGit()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
+      { id: 'skin', group: '操作', label: '切换界面主题', run: () => void update({ skin: SKINS[(SKINS.indexOf(settings?.skin ?? 'obsidian') + 1) % SKINS.length] }) },
       { id: 'chat-palette', group: '操作', label: '切换聊天渲染配色', run: () => { const order = CHAT_PALETTES; const next = order[(order.indexOf(settings?.chatPalette ?? 'prism') + 1) % order.length]; void update({ chatPalette: next }) } },
       ...(widgetSupported ? [{ id: 'quota-widget', group: '操作', label: quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗', hint: quotaWidgetShortcut, run: () => void quotaWidgetToggle() }] : []),
       ...publicTasksOf(navigationEntries).map((task) => {
@@ -413,7 +425,7 @@ export function App() {
         }
       })
     ]
-  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, settings?.chatPalette, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
+  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, settings?.skin, settings?.chatPalette, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const currentPublicList = publicList.filter((item) => {

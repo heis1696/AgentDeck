@@ -1,0 +1,71 @@
+/* ============================================================
+   全站精修层（refine）：共享控件的质感与反馈，最后加载
+   - 只改材质、反馈与动效，不改任何元素的位置、尺寸与顺序
+   - 页面专属样式仍归各自的 polish/*.css，不写在这里
+   - 动效均为一次性反馈；常驻动画只属于运行态（skin-effects.css）
+   ============================================================ */
+
+/* ---- 按钮：按下有回弹，主按钮悬停带主色柔光 ---- */
+.btn, .new-task-btn, .icon-btn {
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+:is(.btn, .new-task-btn, .icon-btn):active:not(:disabled) { transform: scale(0.975); }
+:is(.btn.primary, .new-task-btn):hover:not(:disabled) { box-shadow: var(--cta-shadow), 0 4px 18px var(--accent-glow); }
+.btn > svg { transition: transform var(--duration-base) var(--ease-out); }
+
+/* ---- 主导航：图标悬停轻微放大 ---- */
+.rail-sidebar .nav button > svg { transition: transform var(--duration-base) var(--ease-out), color var(--duration-quick) var(--ease-in-out); }
+.rail-sidebar .nav button:hover > svg { transform: scale(1.09); }
+
+/* ---- 浮层：统一底色、内侧高光与入场 ---- */
+.menu-panel, .palette, .toast, .board-context-menu { background: var(--bg-overlay); }
+.menu-panel, .board-context-menu { box-shadow: var(--menu-shadow), inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent); }
+.palette, .toast { box-shadow: var(--shadow-pop), inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent); }
+.menu-panel { transform-origin: top; animation: refine-pop var(--duration-quick) var(--ease-out); }
+.palette { animation: refine-pop var(--duration-base) var(--ease-out); }
+.toast { animation: refine-toast var(--duration-slow) var(--ease-out); }
+@keyframes refine-pop { from { opacity: 0; transform: translateY(-4px) scale(0.985); } }
+@keyframes refine-toast { from { opacity: 0; transform: translateX(14px); } }
+.menu-item { transition: background var(--duration-quick) var(--ease-in-out); }
+.menu-check { display: inline-flex; align-items: center; }
+
+/* ---- 通知：图标与首行对齐 ---- */
+.toast-icon { display: inline-flex; flex: none; margin-top: 1px; }
+.toast-action { display: inline-flex; align-items: center; }
+
+/* ---- 命令面板：输入区不画焦点线，选中行带主色标记 ---- */
+html:root .palette .palette-input:focus,
+html:root .palette .palette-input:focus-visible { outline: none; box-shadow: none; border-bottom-color: var(--border); }
+.palette-item { position: relative; }
+.palette-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+/* ---- 工作区 Git 状态卡：图标与文字同行居中 ---- */
+.workspace-git-card :is(.wg-branch, .wg-sync) { display: inline-flex; align-items: center; gap: 4px; }
+
+/* ---- 任务详情窄窗：抽屉按钮只留图标（title 仍给出名称），把宽度让给任务标题 ---- */
+@media (max-width: 1040px) {
+  .wb-drawer-triggers .wb-drawer-pill > span:not(.wb-pill-badge) { display: none; }
+  /* 任务树展开时再收一档：后端标签让位，「复制结果」只留图标（按钮自带 title） */
+  .wb-mission-tree:not(.is-collapsed) ~ .wb-stage .wb-meta-inline { display: none; }
+  .wb-mission-tree:not(.is-collapsed) ~ .wb-stage .wb-stage-actions > .btn[title^='复制最终结果'] { gap: 0; font-size: 0; }
+}
+
+/* ---- 甲板主题：状态点换成信号灯条，与小圆角语言一致 ---- */
+html[data-skin='deck'] :is(.dot, .wb-dot, .board-toggle-dot) { border-radius: var(--radius-xs); }
+
+/* ---- 主题切换：整页交叉淡化（App.tsx 用 View Transition 触发） ---- */
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: var(--duration-slow); }

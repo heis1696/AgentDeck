@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { Check, FolderInput } from 'lucide-react'
+import { Check, FolderInput, Plus } from 'lucide-react'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isComposingKey } from '../../ui/interaction-center'
 import type { AgentGroupItem } from './AgentGroupFilterBar'
@@ -172,7 +172,8 @@ export function AgentGroupMoveMenu({
             }}
           >
             <span className="tm-move-item-left">
-              <span className="tm-move-item-name">＋ 管理分组…</span>
+              <Plus size={12} aria-hidden="true" />
+              <span className="tm-move-item-name">管理分组…</span>
             </span>
           </button>
         </div>

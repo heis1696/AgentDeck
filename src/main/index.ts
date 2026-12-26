@@ -51,7 +51,7 @@ import { createAgyBackend } from './backends/agy'
 import { createPiBackend } from './backends/pi'
 import { createWorkbuddyBackend } from './backends/workbuddy'
 import type { AgentBackend } from './backends/types'
-import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
+import { DEFAULT_SETTINGS, SKIN_CHROME, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import type { AgentGroup } from '../shared/contracts'
 import { ensureSharedDir } from './skills'
 import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
@@ -217,10 +217,9 @@ function resolveWindowTheme(theme: AppSettings['theme'] | undefined): 'dark' | '
   return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
 }
 
+/** 标题栏配色随「主题 × 深浅」走，取值与渲染层 --app-shell / --text-dim 同源 */
 function windowChromePalette(mode: 'dark' | 'light'): { backgroundColor: string; symbolColor: string } {
-  return mode === 'dark'
-    ? { backgroundColor: '#070709', symbolColor: '#9ca3b3' }
-    : { backgroundColor: '#efefe9', symbolColor: '#52535e' }
+  return SKIN_CHROME[settings?.skin ?? DEFAULT_SETTINGS.skin][mode]
 }
 
 function applyWindowChrome(win: BrowserWindow | null, theme: AppSettings['theme'] | undefined): void {
@@ -487,7 +486,7 @@ const initMain = async (): Promise<void> => {
   createWindow()
   nativeTheme.on('updated', () => {
     if (settings?.theme === 'system') applyWindowChrome(mainWindow, 'system')
-    quotaWidget?.applyTheme(resolveWindowTheme(settings?.theme))
+    quotaWidget?.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   })
   // 订阅配额小窗：settings 就绪后、托盘/IPC 注册之前初始化——托盘菜单与 quota-widget:* IPC 都要用
   //（全局快捷键占用时降级为不注册；窗口建在首次 open，主题/导航经回调注入）
@@ -500,7 +499,7 @@ const initMain = async (): Promise<void> => {
     },
     onOpenUsage: () => openUsageView()
   })
-  quotaWidget.applyTheme(resolveWindowTheme(settings?.theme))
+  quotaWidget.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   createTray()
   const fallbackReportsDir = path.join(app.getPath('userData'), FALLBACK_REPORTS_SUBDIR)
   try {
@@ -1383,7 +1382,7 @@ const initMain = async (): Promise<void> => {
       setSettings: (next) => {
         settings = saveSettings(next)
         applyWindowChrome(mainWindow, settings.theme)
-        quotaWidget?.applyTheme(resolveWindowTheme(settings.theme))
+        quotaWidget?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)
       },
       get sharedDir() { return resolveSharedDir() },
       store,

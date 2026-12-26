@@ -274,11 +274,13 @@
   border-spacing: 0;
   font-size: var(--text-caption);
 }
+/* 渐变表头挂在 thead tr 上整行连续（挂在 th 上会按单元格重复断段） */
+.md-table-wrap thead tr { background: var(--chat-table-head-bg); }
 .md-table-wrap th {
   padding: 8px 12px;
   border: 0;
   border-bottom: 1px solid var(--chat-table-border);
-  background: var(--chat-table-head-bg);
+  background: transparent;
   color: var(--chat-table-head-fg);
   font-weight: var(--weight-semibold);
   text-align: left;
@@ -315,7 +317,8 @@
   padding: 8px 12px;
   border: 0;
   border-bottom: 1px solid var(--chat-table-border);
-  background: var(--chat-table-head-bg);
+  /* 裸表格兼容路径：无法整行连续渐变，改用同色系单色淡底 */
+  background: color-mix(in srgb, var(--chat-table-head-fg) 11%, transparent);
   color: var(--chat-table-head-fg);
   font-weight: var(--weight-semibold);
   text-align: left;
@@ -361,6 +364,14 @@
 }
 /* 尾行去底线需压过 .bubble.agent .md td (0,3,1) 的重加，故加 .md 前缀提到 (0,3,3) */
 .md .md-table-wrap tbody tr:last-child td { border-bottom: 0; }
+/* 表头底色收回给 thead tr（连续渐变），压过靠后的裸表 th 单色规则 */
+.md .md-table-wrap th,
+.bubble.agent .md .md-table-wrap th,
+.timeline-content .md .md-table-wrap th,
+.mtd-body .md .md-table-wrap th,
+.council-speech-md .md .md-table-wrap th {
+  background: transparent;
+}
 
 /* ---- 彩虹渐变发丝分隔线（minimal 退化为素色，经 --chat-hr-bg） ---- */
 .md hr, .bubble.agent .md hr, .timeline-content .md hr,

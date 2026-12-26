@@ -330,16 +330,44 @@
   cursor: not-allowed;
 }
 
-/* Slider: full width, semantic accent, numeric read-out and scale. */
+/* Slider: 4px self-drawn track, accent-filled progress (--range-progress), raised-ring thumb, accent-soft hover halo. */
 .settings-page .settings-stack input[type='range'] {
+  appearance: none;
+  border: 0;
   width: 100%;
   height: 24px;
   min-height: 24px;
   margin: 0;
-  accent-color: var(--accent);
+  padding: 0;
+  background: transparent;
   cursor: pointer;
 }
-.settings-page .settings-stack input[type='range']:focus-visible { outline: none; border-radius: var(--radius-pill); box-shadow: var(--focus-halo); }
+.settings-page .settings-stack input[type='range']::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(to right, var(--accent) var(--range-progress, 0%), var(--bg-inset) var(--range-progress, 0%));
+}
+.settings-page .settings-stack input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 2px solid var(--bg-raised);
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  transition: box-shadow var(--duration-quick) var(--ease-out);
+}
+.settings-page .settings-stack input[type='range']:hover:not(:disabled)::-webkit-slider-thumb {
+  box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 5px var(--accent-soft);
+}
+.settings-page .settings-stack input[type='range']:active:not(:disabled)::-webkit-slider-thumb {
+  box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 6px var(--accent-soft);
+}
+.settings-page .settings-stack input[type='range']:focus-visible { outline: none; }
+.settings-page .settings-stack input[type='range']:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 3px var(--accent-soft), 0 0 0 5px var(--bg-raised);
+}
 .settings-page .settings-stack .field-scale {
   display: flex;
   justify-content: space-between;
@@ -383,7 +411,7 @@
 .settings-page .settings-stack .field input[type='checkbox']:focus-visible { outline: none; box-shadow: var(--focus-halo); }
 .settings-page .settings-stack .field input[type='checkbox']:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; background: var(--disabled-bg); border-color: var(--disabled-border); }
 .settings-page .settings-stack .toggle-field { display: flex; align-items: center; gap: 10px; min-height: var(--control-md); }
-.settings-page .settings-stack .toggle-field > span:last-child { color: var(--text); font-weight: var(--weight-regular); }
+.settings-page .settings-stack .toggle-field > span:last-child { margin-bottom: 0; color: var(--text); font-weight: var(--weight-regular); }
 
 /* Download progress and inline status text reuse the same surface and rhythm. */
 .settings-page .settings-stack .progress-track {

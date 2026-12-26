@@ -5,6 +5,7 @@ import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { Menu } from '../../ui/Menu'
 import type { AgentInfo } from '../../../../shared/contracts'
 import { isSystemAgent } from '../../../../shared/triage'
+import { ChevronDown, ChevronUp } from 'lucide-react'
 
 /** 创建对话框的预填信息：来自 Issue 绑定任务的 title/workdir/agentId/backend */
 export interface GoalPrefill {
@@ -79,7 +80,7 @@ export function GoalCreateDialog({ issueId, prefill, onClose }: { issueId: strin
           items={[{ value: prefill.agentId ?? '', label: prefill.agentId ? '沿用当前 Issue 的 Agent' : '不指定（按平台默认执行）' }, ...agents.filter((a) => !isSystemAgent(a) && a.id !== prefill.agentId).map((a) => ({ value: a.id, label: a.name }))]}
           value={draft.agentId}
           onChange={(v) => setDraft({ ...draft, agentId: v })}
-          trigger={(cur, open) => <button className="btn menu-trigger" type="button">{cur?.label ?? '不指定'} <span className="menu-caret">{open ? '▴' : '▾'}</span></button>}
+          trigger={(cur, open) => <button className="btn menu-trigger" type="button">{cur?.label ?? '不指定'} <span className="menu-caret" aria-hidden="true">{open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span></button>}
         />
       </label>
       <label className="field row" style={{ gap: 8, alignItems: 'center' }}>

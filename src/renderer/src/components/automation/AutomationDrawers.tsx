@@ -12,6 +12,7 @@ import {
   runStatusMeta,
   type PlaybookItem
 } from './automationModel'
+import { RunStatusIcon } from './automationIcons'
 
 export type AutomationDrawerKind = 'runs' | 'playbooks' | null
 
@@ -160,7 +161,7 @@ export function AutomationDrawers({
                     return (
                       <div className="ad-drawer-card" key={run.id} data-run-record-id={run.id}>
                         <div className="ad-dc-head">
-                          <span className={`ad-pill ${meta.pillClass}`}>{meta.label}</span>
+                          <span className={`ad-pill ${meta.pillClass}`}><RunStatusIcon kind={meta.icon} />{meta.label}</span>
                           <strong>{name}</strong>
                           <span className="ad-dc-time">{formatShortClock(run.startedAt)}</span>
                         </div>

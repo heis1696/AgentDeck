@@ -41,6 +41,7 @@
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-dim);
 }
+.settings-page .settings-card > h3 + p.hint:first-of-type { max-width: none; }
 .settings-page .settings-card > .field > .hint { margin-top: 4px; }
 .settings-page .settings-search-results { max-height: min(36vh, 320px); overflow-y: auto; }
 .settings-page .settings-card > .field + .field { padding-top: 16px; border-top: 1px solid var(--border); }

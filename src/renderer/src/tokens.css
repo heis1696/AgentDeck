@@ -16,61 +16,71 @@
    ============================================================ */
 
 /* ---- 暗色模式（默认：Aurora Midnight 极光夜舱）---- */
-:root {
+:root,
+[data-skin='obsidian'] {
   /* 原生控件与滚动条跟随主题 */
   color-scheme: dark;
 
+  /* 主题种子：skins.css 逐套覆盖；其余令牌由种子推导，不在主题里重复声明 */
+  --edge: #ffffff;              /* 发丝线/高光的基色 */
+  --accent-2: #3ad6c3;          /* 副强调：渐变与图表的第二色 */
+  --canvas-image: radial-gradient(ellipse 60% 420px at 72% -120px, color-mix(in srgb, var(--accent) 11%, transparent), transparent 72%);
+  --canvas-size: auto;
+  --ambient-1: transparent;    /* 环境光斑：只有极光主题启用 */
+  --ambient-2: transparent;
+  --ambient-3: transparent;
+
   /* 克制双光源环境晕影（极简哑光曜石，不泛蓝紫雾霾） */
-  --canvas-aurora-a: rgba(116, 143, 252, 0.025);
+  --canvas-aurora-a: color-mix(in srgb, var(--accent) 2.5%, transparent);
   --canvas-aurora-b: rgba(45, 212, 191, 0.015);
   --canvas-aurora-c: transparent;
   --canvas-dot: transparent;
-  --sidebar-glow: rgba(116, 143, 252, 0.04);
+  --sidebar-glow: color-mix(in srgb, var(--accent) 4%, transparent);
   --header-bg: var(--bg);
-  --surface-glass: rgba(17, 17, 21, 0.94);
-  --lane-bg: linear-gradient(180deg, rgba(17, 17, 21, 0.84) 0%, rgba(11, 11, 14, 0.64) 100%);
-  --nav-active-bg: rgba(116, 143, 252, 0.12);
-  --nav-active-border: rgba(116, 143, 252, 0.28);
-  --nav-pill-glow: 0 0 10px rgba(116, 143, 252, 0.45);
+  --surface-glass: color-mix(in srgb, var(--bg-raised) 94%, transparent);
+  --lane-bg: color-mix(in srgb, var(--bg-inset) 72%, transparent);
+  --nav-active-bg: color-mix(in srgb, var(--accent) 12%, transparent);
+  --nav-active-border: color-mix(in srgb, var(--accent) 28%, transparent);
+  --nav-pill-glow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
 
   /* Obsidian Studio 中性曜石四层表面 */
-  --app-shell: #070709;
-  --bg: #0b0b0e;
-  --bg-raised: #111115;
-  --bg-hover: #1b1b22;
-  --bg-inset: #09090c;
+  --app-shell: #0a0b0f;
+  --bg: #101217;
+  --bg-raised: #171a21;
+  --bg-hover: #20242d;
+  --bg-inset: #0c0e12;
   --bg-input-focus: color-mix(in srgb, var(--bg-inset) 86%, var(--accent) 14%);
-  --bg-selected: #1d2030;
-  --bg-overlay: #16161b;
+  --bg-selected: #222842;
+  --bg-overlay: #1c2029;
 
   /* 精密发丝边界与对比文字 */
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.155);
-  --border-subtle: rgba(255, 255, 255, 0.048);
+  --border: color-mix(in srgb, var(--edge) 10%, transparent);
+  --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+  --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
   --border-focus: color-mix(in srgb, var(--accent) 68%, var(--border));
 
   /* 文字 */
-  --text: #f3f4f7;
-  --text-dim: #9ca3b3;
-  --text-faint: #6b7282;
+  --text: #f1f3f8;
+  --text-dim: #a4abba;
+  --text-faint: #808899;
 
   /* 品牌色：冷静饱满钴靛 */
-  --accent: #748ffc;
+  --accent: #7f97ff;
   --accent-ink: #070b1d;
-  --accent-soft: rgba(116, 143, 252, 0.15);
-  --accent-glow: rgba(116, 143, 252, 0.28);
-  --accent-hover: #8ca4ff;
-  --accent-active: #5c76f2;
-  --accent-gradient-text: linear-gradient(120deg, #93a8ff 0%, #5eead4 100%);
-  --accent-line-gradient: linear-gradient(90deg, #748ffc 0%, #2dd4bf 100%);
+  --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+  --accent-hover: #98abff;
+  --accent-active: #6780f2;
+  --accent-gradient-text: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 100%);
+  --accent-line-gradient: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
 
   /* 主 CTA 绸缎双阶渐变 */
-  --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
-  --cta-hover: linear-gradient(180deg, #697ff8 0%, #5569ed 100%);
+  --cta-bg: linear-gradient(180deg, #4c61e6 0%, #4053d6 100%);
+  --cta-hover: linear-gradient(180deg, #5468ea 0%, #485cdf 100%);
   --cta-active: linear-gradient(180deg, #4b60e6 0%, #3e51d4 100%);
   --cta-ink: #ffffff;
   --cta-border: rgba(255, 255, 255, 0.16);
-  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px rgba(74, 94, 230, 0.32);
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px color-mix(in srgb, var(--accent) 32%, transparent);
 
   /* 状态色 */
   --status-running: #2dd4bf;
@@ -126,11 +136,11 @@
   --issue-status-cancelled: var(--status-cancelled);
 
   /* 玻璃斜面卡片、奖章焦点与阴影体系 */
-  --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
-  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(116, 143, 252, 0.08), transparent 65%), linear-gradient(180deg, #16161b 0%, #111115 100%);
-  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(116, 143, 252, 0.09), transparent 68%), linear-gradient(180deg, #16161b 0%, #111115 100%);
+  --card-bg: linear-gradient(180deg, color-mix(in srgb, var(--bg-raised) 97%, var(--edge)) 0%, var(--bg-raised) 100%);
+  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 65%), var(--bg-raised);
+  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 68%), var(--bg-raised);
   --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 10px rgba(0, 0, 0, 0.28);
-  --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 22px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(116, 143, 252, 0.22);
+  --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 22px rgba(0, 0, 0, 0.38), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
   --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(2, 5, 16, 0.28);
   --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.34);
   --menu-shadow: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.34);
@@ -140,10 +150,10 @@
   --shadow-lg: var(--shadow-pop);
 
   /* 宝石徽章焦点与多色奖章 */
-  --medallion-bg: linear-gradient(135deg, rgba(128, 152, 255, 0.22) 0%, rgba(45, 212, 191, 0.14) 100%);
-  --medallion-border: rgba(128, 152, 255, 0.3);
-  --medallion-glow: 0 4px 16px rgba(99, 102, 241, 0.22);
-  --tint-indigo-bg: rgba(128, 152, 255, 0.18);
+  --medallion-bg: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, transparent) 0%, rgba(45, 212, 191, 0.14) 100%);
+  --medallion-border: color-mix(in srgb, var(--accent) 30%, transparent);
+  --medallion-glow: 0 4px 16px color-mix(in srgb, var(--accent) 22%, transparent);
+  --tint-indigo-bg: color-mix(in srgb, var(--accent) 18%, transparent);
   --tint-indigo-fg: #9bb0ff;
   --tint-amber-bg: rgba(245, 158, 11, 0.18);
   --tint-amber-fg: #fcd34d;
@@ -169,8 +179,8 @@
   --bubble-agent-shadow: none;
   --chat-card-bg: rgba(255, 255, 255, 0.028);
   --chat-card-hover-bg: rgba(255, 255, 255, 0.048);
-  --composer-bg: #131318;
-  --composer-border: rgba(255, 255, 255, 0.11);
+  --composer-bg: var(--bg-raised);
+  --composer-border: var(--border-strong);
   --composer-bar-bg: transparent;
   --composer-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --send-btn-bg: #f3f4f7;
@@ -179,7 +189,7 @@
   --worklog-bg: transparent;
   --worklog-head-bg: transparent;
   --worklog-chip-bg: rgba(255, 255, 255, 0.055);
-  --code-bg: #0c0c10;
+  --code-bg: var(--bg-inset);
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(255, 255, 255, 0.07);
   --avatar-ink: #ffffff;
@@ -356,7 +366,7 @@
   /* ---- CHAT PALETTE 1: PRISM 棱镜语义彩绘（Dark 默认） ---- */
   --chat-h1-color: #93b4ff;
   --chat-h1-gradient: linear-gradient(105deg, #93b4ff 0%, #38bdf8 48%, #2dd4bf 100%);
-  --chat-h1-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.72) 0%, rgba(45, 212, 191, 0.56) 46%, rgba(167, 139, 250, 0.28) 76%, transparent 100%);
+  --chat-h1-rule: linear-gradient(90deg, color-mix(in srgb, var(--accent) 72%, transparent) 0%, rgba(45, 212, 191, 0.56) 46%, rgba(167, 139, 250, 0.28) 76%, transparent 100%);
   --chat-h1-shadow: none;
   --chat-h2-color: #5eead4;
   --chat-h2-bar: linear-gradient(180deg, #2dd4bf 0%, #34d399 100%);
@@ -375,23 +385,23 @@
   --chat-inline-code-bg: rgba(244, 114, 182, 0.13);
   --chat-inline-code-border: rgba(244, 114, 182, 0.3);
   --chat-kbd-fg: #c7d2fe;
-  --chat-kbd-bg: rgba(116, 143, 252, 0.15);
-  --chat-kbd-border: rgba(116, 143, 252, 0.36);
+  --chat-kbd-bg: color-mix(in srgb, var(--accent) 15%, transparent);
+  --chat-kbd-border: color-mix(in srgb, var(--accent) 36%, transparent);
   --chat-quote-bar: linear-gradient(180deg, #a78bfa 0%, #38bdf8 100%);
   --chat-quote-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.11) 0%, rgba(56, 189, 248, 0.04) 100%);
   --chat-quote-fg: #d6daea;
-  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(116, 143, 252, 0.62) 24%, rgba(45, 212, 191, 0.68) 50%, rgba(244, 114, 182, 0.58) 76%, transparent 100%);
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent) 62%, transparent) 24%, rgba(45, 212, 191, 0.68) 50%, rgba(244, 114, 182, 0.58) 76%, transparent 100%);
   --chat-hr-glow: none;
   --chat-marker-1: #2dd4bf;
   --chat-marker-2: #a78bfa;
   --chat-marker-3: #fb923c;
   --chat-marker-ol: #748ffc;
   --chat-check-accent: #34d399;
-  --chat-table-border: rgba(116, 143, 252, 0.24);
+  --chat-table-border: color-mix(in srgb, var(--accent) 24%, transparent);
   --chat-table-cell-border: rgba(255, 255, 255, 0.065);
-  --chat-table-head-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.17) 0%, rgba(45, 212, 191, 0.11) 100%);
+  --chat-table-head-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 17%, transparent) 0%, rgba(45, 212, 191, 0.11) 100%);
   --chat-table-head-fg: #bfdbfe;
-  --chat-table-zebra: rgba(116, 143, 252, 0.045);
+  --chat-table-zebra: color-mix(in srgb, var(--accent) 4.5%, transparent);
   --chat-table-hover: rgba(45, 212, 191, 0.09);
   --chat-callout-note-fg: #38bdf8;
   --chat-callout-note-bg: rgba(56, 189, 248, 0.095);
@@ -410,9 +420,9 @@
   --chat-callout-caution-border: rgba(248, 113, 113, 0.38);
 
   /* 代码块语言色标 + 升级高亮 */
-  --chat-code-bg: #0c0d13;
-  --chat-code-border: rgba(116, 143, 252, 0.2);
-  --chat-code-bar-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(45, 212, 191, 0.04) 65%, transparent 100%);
+  --chat-code-bg: var(--bg-inset);
+  --chat-code-border: color-mix(in srgb, var(--accent) 20%, transparent);
+  --chat-code-bar-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 11%, transparent) 0%, rgba(45, 212, 191, 0.04) 65%, transparent 100%);
   --code-tone-ts: #60a5fa;
   --code-tone-js: #fbbf24;
   --code-tone-py: #34d399;
@@ -438,15 +448,15 @@
   --git-lane-7: #f472b6;
 
   /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效 */
-  --chat-user-bg: linear-gradient(135deg, rgba(116, 143, 252, 0.17) 0%, rgba(167, 139, 250, 0.11) 100%);
-  --chat-user-border: rgba(129, 152, 255, 0.34);
-  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 16px rgba(99, 102, 241, 0.12);
-  --chat-turn-badge-bg: rgba(116, 143, 252, 0.14);
+  --chat-user-bg: linear-gradient(135deg, color-mix(in srgb, var(--accent) 17%, transparent) 0%, rgba(167, 139, 250, 0.11) 100%);
+  --chat-user-border: color-mix(in srgb, var(--accent) 34%, transparent);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 16px color-mix(in srgb, var(--accent) 12%, transparent);
+  --chat-turn-badge-bg: color-mix(in srgb, var(--accent) 14%, transparent);
   --chat-turn-badge-fg: #a5b4fc;
-  --chat-turn-badge-border: rgba(116, 143, 252, 0.28);
+  --chat-turn-badge-border: color-mix(in srgb, var(--accent) 28%, transparent);
   --chat-turn-done-fg: #6ee7b7;
-  --chat-turn-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.28) 0%, rgba(45, 212, 191, 0.14) 50%, transparent 100%);
-  --chat-turn-divider: linear-gradient(90deg, rgba(116, 143, 252, 0.2) 0%, rgba(45, 212, 191, 0.16) 50%, transparent 100%);
+  --chat-turn-rule: linear-gradient(90deg, color-mix(in srgb, var(--accent) 28%, transparent) 0%, rgba(45, 212, 191, 0.14) 50%, transparent 100%);
+  --chat-turn-divider: linear-gradient(90deg, color-mix(in srgb, var(--accent) 20%, transparent) 0%, rgba(45, 212, 191, 0.16) 50%, transparent 100%);
   --chat-tool-read-fg: #7dd3fc;
   --chat-tool-read-bg: rgba(56, 189, 248, 0.13);
   --chat-tool-edit-fg: #6ee7b7;
@@ -463,7 +473,7 @@
   --chat-sys-border: rgba(245, 158, 11, 0.24);
   --chat-proto-bar-w: 3px;
   --chat-proto-delegate-accent: #748ffc;
-  --chat-proto-delegate-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(116, 143, 252, 0.03) 100%);
+  --chat-proto-delegate-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 11%, transparent) 0%, color-mix(in srgb, var(--accent) 3%, transparent) 100%);
   --chat-proto-followup-accent: #a78bfa;
   --chat-proto-followup-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.12) 0%, rgba(167, 139, 250, 0.03) 100%);
   --chat-proto-consult-accent: #38bdf8;
@@ -471,7 +481,7 @@
   --chat-proto-investigate-accent: #f59e0b;
   --chat-proto-investigate-bg: linear-gradient(90deg, rgba(245, 158, 11, 0.11) 0%, rgba(245, 158, 11, 0.03) 100%);
   --chat-proto-council-accent: #2dd4bf;
-  --chat-proto-council-bg: linear-gradient(90deg, rgba(45, 212, 191, 0.11) 0%, rgba(116, 143, 252, 0.06) 100%);
+  --chat-proto-council-bg: linear-gradient(90deg, rgba(45, 212, 191, 0.11) 0%, color-mix(in srgb, var(--accent) 6%, transparent) 100%);
   --chat-proto-continue-accent: #c084fc;
   --chat-proto-continue-bg: linear-gradient(90deg, rgba(192, 132, 252, 0.13) 0%, rgba(244, 114, 182, 0.04) 100%);
   --chat-dot-1: #748ffc;
@@ -479,69 +489,79 @@
   --chat-dot-3: #f472b6;
   --chat-caret: #2dd4bf;
   --chat-caret-glow: 0 0 8px rgba(45, 212, 191, 0.65);
-  --chat-usage-bg: rgba(116, 143, 252, 0.09);
-  --chat-usage-border: rgba(116, 143, 252, 0.24);
+  --chat-usage-bg: color-mix(in srgb, var(--accent) 9%, transparent);
+  --chat-usage-border: color-mix(in srgb, var(--accent) 24%, transparent);
   --chat-usage-fg: #a5b4fc;
   --chat-minimap-active: linear-gradient(90deg, #748ffc, #2dd4bf);
   --chat-minimap-glow: 0 0 8px rgba(45, 212, 191, 0.55);
 }
 
 /* ---- 浅色模式（Luminous Mist Porcelain 晨光釉瓷）---- */
-html.light {
+html.light,
+html.light [data-skin='obsidian'] {
   color-scheme: light;
 
-  --canvas-aurora-a: rgba(76, 98, 232, 0.025);
+  /* 主题种子：skins.css 逐套覆盖；其余令牌由种子推导，不在主题里重复声明 */
+  --edge: #161a26;              /* 发丝线/高光的基色 */
+  --accent-2: #0b7f74;          /* 副强调：渐变与图表的第二色 */
+  --canvas-image: radial-gradient(ellipse 60% 420px at 72% -120px, color-mix(in srgb, var(--accent) 7%, transparent), transparent 72%);
+  --canvas-size: auto;
+  --ambient-1: transparent;    /* 环境光斑：只有极光主题启用 */
+  --ambient-2: transparent;
+  --ambient-3: transparent;
+
+  --canvas-aurora-a: color-mix(in srgb, var(--accent) 2.5%, transparent);
   --canvas-aurora-b: rgba(13, 148, 136, 0.02);
   --canvas-aurora-c: transparent;
   --canvas-dot: transparent;
-  --sidebar-glow: rgba(76, 98, 232, 0.035);
+  --sidebar-glow: color-mix(in srgb, var(--accent) 3.5%, transparent);
   --header-bg: var(--bg);
-  --surface-glass: rgba(250, 250, 247, 0.94);
-  --lane-bg: linear-gradient(180deg, rgba(242, 242, 237, 0.78) 0%, rgba(247, 247, 243, 0.56) 100%);
-  --nav-active-bg: rgba(76, 98, 232, 0.09);
-  --nav-active-border: rgba(76, 98, 232, 0.24);
-  --nav-pill-glow: 0 0 8px rgba(76, 98, 232, 0.35);
+  --surface-glass: color-mix(in srgb, var(--bg-raised) 94%, transparent);
+  --lane-bg: color-mix(in srgb, var(--bg-inset) 72%, transparent);
+  --nav-active-bg: color-mix(in srgb, var(--accent) 9%, transparent);
+  --nav-active-border: color-mix(in srgb, var(--accent) 24%, transparent);
+  --nav-pill-glow: 0 0 8px color-mix(in srgb, var(--accent) 35%, transparent);
 
   /* Warm Alabaster 暖釉瓷白四层表面 */
-  --app-shell: #efefe9;
-  --bg: #fafaf7;
+  --app-shell: #e9ebf1;
+  --bg: #f5f6fa;
   --bg-raised: #ffffff;
-  --bg-hover: #f0f0ea;
-  --bg-inset: #f2f2ed;
+  --bg-hover: #eaedf4;
+  --bg-inset: #eef0f5;
   --bg-input-focus: #ffffff;
-  --bg-selected: #ebeef9;
+  --bg-selected: #e3e8fb;
   --bg-overlay: #ffffff;
 
-  --border: rgba(22, 22, 26, 0.085);
-  --border-strong: rgba(22, 22, 26, 0.17);
-  --border-subtle: rgba(22, 22, 26, 0.05);
+  --border: color-mix(in srgb, var(--edge) 10%, transparent);
+  --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+  --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
   --border-focus: color-mix(in srgb, var(--accent) 55%, var(--border));
 
-  --text: #16161a;
-  --text-dim: #52535e;
-  --text-faint: #7d7f8b;
+  --text: #151823;
+  --text-dim: #525a6b;
+  --text-faint: #626a7b;
 
   /* 品牌色与缎面渐变 */
-  --accent: #4c62e8;
+  --accent: #4459e0;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(67, 83, 229, 0.1);
-  --accent-glow: rgba(67, 83, 229, 0.2);
-  --accent-hover: #3545d6;
-  --accent-active: #2b3bc7;
-  --accent-gradient-text: linear-gradient(120deg, #4353e5 0%, #0d9488 100%);
-  --accent-line-gradient: linear-gradient(90deg, #4b5ef0 0%, #0d9488 100%);
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 20%, transparent);
+  --accent-hover: #374ace;
+  --accent-active: #2c3db6;
+  --accent-gradient-text: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 100%);
+  --accent-line-gradient: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
 
   --cta-bg: linear-gradient(180deg, #4b5ef0 0%, #3d4fe0 100%);
-  --cta-hover: linear-gradient(180deg, #5668f4 0%, #4456e6 100%);
+  --cta-hover: linear-gradient(180deg, #4d61ea 0%, #4055de 100%);
   --cta-active: linear-gradient(180deg, #3c4ed9 0%, #3141c9 100%);
   --cta-ink: #ffffff;
-  --cta-border: rgba(45, 58, 160, 0.18);
-  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px rgba(61, 79, 224, 0.24);
+  --cta-border: color-mix(in srgb, var(--accent) 18%, transparent);
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
 
-  --status-running: #0d9488;
+  --status-running: #0b7f74;
   --status-running-bg: rgba(13, 148, 136, 0.11);
   --status-running-glow: rgba(13, 148, 136, 0.2);
-  --status-running-fg: #0f766e;
+  --status-running-fg: #0a6b62;
 
   --status-queued: #b45309;
   --status-queued-bg: rgba(180, 83, 9, 0.1);
@@ -577,21 +597,21 @@ html.light {
   --consult-border: rgba(2, 132, 199, 0.28);
   --consult-fg: #0369a1;
 
-  --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfcfa 100%);
-  --hero-card-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f3 100%);
-  --leader-card-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f3 100%);
+  --card-bg: var(--bg-raised);
+  --hero-card-bg: var(--bg-raised);
+  --leader-card-bg: var(--bg-raised);
   --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.035);
-  --card-shadow-hover: 0 8px 20px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(67, 83, 229, 0.16);
+  --card-shadow-hover: 0 8px 20px rgba(15, 23, 42, 0.08), 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
   --btn-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   --seg-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
   --menu-shadow: 0 18px 44px rgba(15, 23, 42, 0.13), 0 3px 12px rgba(15, 23, 42, 0.06);
   --shadow-pop: 0 28px 64px rgba(15, 23, 42, 0.16), 0 6px 18px rgba(15, 23, 42, 0.08);
   --shadow-panel: 0 12px 30px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.05);
 
-  --medallion-bg: linear-gradient(135deg, rgba(79, 99, 246, 0.14) 0%, rgba(13, 148, 136, 0.1) 100%);
-  --medallion-border: rgba(67, 85, 232, 0.22);
-  --medallion-glow: 0 4px 14px rgba(67, 85, 232, 0.14);
-  --tint-indigo-bg: rgba(67, 85, 232, 0.12);
+  --medallion-bg: linear-gradient(135deg, color-mix(in srgb, var(--accent) 14%, transparent) 0%, rgba(13, 148, 136, 0.1) 100%);
+  --medallion-border: color-mix(in srgb, var(--accent) 22%, transparent);
+  --medallion-glow: 0 4px 14px color-mix(in srgb, var(--accent) 14%, transparent);
+  --tint-indigo-bg: color-mix(in srgb, var(--accent) 12%, transparent);
   --tint-indigo-fg: #3b4cd6;
   --tint-amber-bg: rgba(217, 119, 6, 0.12);
   --tint-amber-fg: #b45309;
@@ -602,7 +622,7 @@ html.light {
 
   --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.85);
 
-  --bubble-user-bg: #f1f1ec;
+  --bubble-user-bg: var(--bg-inset);
   --bubble-user-border: rgba(22, 22, 26, 0.08);
   --bubble-user-shadow: none;
   --bubble-agent-bg: transparent;
@@ -612,8 +632,8 @@ html.light {
   --bubble-agent-shadow: none;
   --chat-card-bg: rgba(22, 22, 26, 0.025);
   --chat-card-hover-bg: rgba(22, 22, 26, 0.045);
-  --composer-bg: #ffffff;
-  --composer-border: rgba(22, 22, 26, 0.12);
+  --composer-bg: var(--bg-raised);
+  --composer-border: var(--border-strong);
   --composer-bar-bg: transparent;
   --composer-shadow: 0 10px 28px rgba(22, 22, 26, 0.07), 0 1px 3px rgba(22, 22, 26, 0.04);
   --send-btn-bg: #16161a;
@@ -622,7 +642,7 @@ html.light {
   --worklog-bg: transparent;
   --worklog-head-bg: transparent;
   --worklog-chip-bg: rgba(22, 22, 26, 0.055);
-  --code-bg: #f4f4ef;
+  --code-bg: var(--bg-inset);
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(15, 23, 42, 0.06);
   --avatar-ink: #ffffff;
@@ -681,18 +701,18 @@ html.light {
   --chat-quote-bar: linear-gradient(180deg, #7c3aed 0%, #0284c7 100%);
   --chat-quote-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.075) 0%, rgba(2, 132, 199, 0.03) 100%);
   --chat-quote-fg: #3f3f4e;
-  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(76, 98, 232, 0.45) 25%, rgba(13, 148, 136, 0.5) 50%, rgba(219, 39, 119, 0.42) 75%, transparent 100%);
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent) 45%, transparent) 25%, rgba(13, 148, 136, 0.5) 50%, rgba(219, 39, 119, 0.42) 75%, transparent 100%);
   --chat-hr-glow: none;
   --chat-marker-1: #0d9488;
   --chat-marker-2: #7c3aed;
   --chat-marker-3: #d97706;
   --chat-marker-ol: #4c62e8;
   --chat-check-accent: #15803d;
-  --chat-table-border: rgba(76, 98, 232, 0.2);
+  --chat-table-border: color-mix(in srgb, var(--accent) 20%, transparent);
   --chat-table-cell-border: rgba(22, 22, 26, 0.07);
-  --chat-table-head-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.11) 0%, rgba(13, 148, 136, 0.08) 100%);
+  --chat-table-head-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 11%, transparent) 0%, rgba(13, 148, 136, 0.08) 100%);
   --chat-table-head-fg: #312e81;
-  --chat-table-zebra: rgba(76, 98, 232, 0.03);
+  --chat-table-zebra: color-mix(in srgb, var(--accent) 3%, transparent);
   --chat-table-hover: rgba(13, 148, 136, 0.07);
   --chat-callout-note-fg: #0369a1;
   --chat-callout-note-bg: rgba(2, 132, 199, 0.075);
@@ -711,9 +731,9 @@ html.light {
   --chat-callout-caution-border: rgba(225, 29, 72, 0.3);
 
   /* 代码块语言色标 + 高亮（浅色） */
-  --chat-code-bg: #f6f6f2;
-  --chat-code-border: rgba(76, 98, 232, 0.18);
-  --chat-code-bar-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.08) 0%, rgba(13, 148, 136, 0.04) 65%, transparent 100%);
+  --chat-code-bg: var(--bg-inset);
+  --chat-code-border: color-mix(in srgb, var(--accent) 18%, transparent);
+  --chat-code-bar-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 8%, transparent) 0%, rgba(13, 148, 136, 0.04) 65%, transparent 100%);
   --code-tone-ts: #2563eb;
   --code-tone-js: #b45309;
   --code-tone-py: #15803d;
@@ -739,15 +759,15 @@ html.light {
   --git-lane-7: #be185d;
 
   /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效（浅色） */
-  --chat-user-bg: linear-gradient(135deg, rgba(76, 98, 232, 0.1) 0%, rgba(124, 58, 237, 0.07) 100%);
-  --chat-user-border: rgba(76, 98, 232, 0.25);
-  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 10px rgba(76, 98, 232, 0.07);
-  --chat-turn-badge-bg: rgba(76, 98, 232, 0.1);
+  --chat-user-bg: linear-gradient(135deg, color-mix(in srgb, var(--accent) 10%, transparent) 0%, rgba(124, 58, 237, 0.07) 100%);
+  --chat-user-border: color-mix(in srgb, var(--accent) 25%, transparent);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 10px color-mix(in srgb, var(--accent) 7%, transparent);
+  --chat-turn-badge-bg: color-mix(in srgb, var(--accent) 10%, transparent);
   --chat-turn-badge-fg: #3b4cd6;
-  --chat-turn-badge-border: rgba(76, 98, 232, 0.22);
+  --chat-turn-badge-border: color-mix(in srgb, var(--accent) 22%, transparent);
   --chat-turn-done-fg: #15803d;
-  --chat-turn-rule: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.12) 55%, transparent 100%);
-  --chat-turn-divider: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.16) 50%, transparent 100%);
+  --chat-turn-rule: linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent) 0%, rgba(13, 148, 136, 0.12) 55%, transparent 100%);
+  --chat-turn-divider: linear-gradient(90deg, color-mix(in srgb, var(--accent) 22%, transparent) 0%, rgba(13, 148, 136, 0.16) 50%, transparent 100%);
   --chat-tool-read-fg: #0369a1;
   --chat-tool-read-bg: rgba(2, 132, 199, 0.1);
   --chat-tool-edit-fg: #15803d;
@@ -764,7 +784,7 @@ html.light {
   --chat-sys-border: rgba(217, 119, 6, 0.24);
   --chat-proto-bar-w: 3px;
   --chat-proto-delegate-accent: #4c62e8;
-  --chat-proto-delegate-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.075) 0%, rgba(76, 98, 232, 0.02) 100%);
+  --chat-proto-delegate-bg: linear-gradient(90deg, color-mix(in srgb, var(--accent) 7.5%, transparent) 0%, color-mix(in srgb, var(--accent) 2%, transparent) 100%);
   --chat-proto-followup-accent: #7c3aed;
   --chat-proto-followup-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.08) 0%, rgba(124, 58, 237, 0.02) 100%);
   --chat-proto-consult-accent: #0284c7;
@@ -772,7 +792,7 @@ html.light {
   --chat-proto-investigate-accent: #d97706;
   --chat-proto-investigate-bg: linear-gradient(90deg, rgba(217, 119, 6, 0.08) 0%, rgba(217, 119, 6, 0.02) 100%);
   --chat-proto-council-accent: #0d9488;
-  --chat-proto-council-bg: linear-gradient(90deg, rgba(13, 148, 136, 0.08) 0%, rgba(76, 98, 232, 0.04) 100%);
+  --chat-proto-council-bg: linear-gradient(90deg, rgba(13, 148, 136, 0.08) 0%, color-mix(in srgb, var(--accent) 4%, transparent) 100%);
   --chat-proto-continue-accent: #9333ea;
   --chat-proto-continue-bg: linear-gradient(90deg, rgba(147, 51, 234, 0.085) 0%, rgba(219, 39, 119, 0.025) 100%);
   --chat-dot-1: #4c62e8;
@@ -780,8 +800,8 @@ html.light {
   --chat-dot-3: #db2777;
   --chat-caret: #0d9488;
   --chat-caret-glow: none;
-  --chat-usage-bg: rgba(76, 98, 232, 0.075);
-  --chat-usage-border: rgba(76, 98, 232, 0.2);
+  --chat-usage-bg: color-mix(in srgb, var(--accent) 7.5%, transparent);
+  --chat-usage-border: color-mix(in srgb, var(--accent) 20%, transparent);
   --chat-usage-fg: #3b4cd6;
   --chat-minimap-active: linear-gradient(90deg, #4c62e8, #0d9488);
   --chat-minimap-glow: none;

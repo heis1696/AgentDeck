@@ -41,6 +41,13 @@ for (const palette of ['prism', 'neon', 'pastel', 'minimal']) {
 for (const value of ['rainbow', 123, null, true, {}, []]) {
   expectReject(() => validation.parseSettingsPatch({ chatPalette: value }), `invalid chat palette ${JSON.stringify(value)}`)
 }
+// 界面主题与减少视效：白名单与布尔校验
+for (const skin of ['obsidian', 'deck', 'aurora', 'ink', 'ember']) {
+  if (validation.parseSettingsPatch({ skin }).skin !== skin) throw new Error(`valid skin ${skin} was rejected`)
+}
+for (const value of ['rainbow', 1, null, true, {}, []]) expectReject(() => validation.parseSettingsPatch({ skin: value }), `invalid skin ${JSON.stringify(value)}`)
+if (validation.parseSettingsPatch({ calmEffects: true }).calmEffects !== true) throw new Error('calmEffects was rejected')
+for (const value of ['true', 1, null]) expectReject(() => validation.parseSettingsPatch({ calmEffects: value }), 'non-boolean calmEffects')
 // 调优参数：合法值放行、越界值拒绝（区间与 ipc-validation 的 settingsIntRanges 对齐）
 const tuning = validation.parseSettingsPatch({
   turnIdleTimeoutMs: 300_000, permissionTimeoutMs: 60_000, maxRetryAttempts: 0, retryBackoffMs: 0,

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlarmClock, ExternalLink, FolderOpen, History, LoaderCircle, Plus, RefreshCw } from 'lucide-react'
+import { AlarmClock, ArrowRight, ChevronDown, ExternalLink, FolderOpen, History, LoaderCircle, Plus, RefreshCw } from 'lucide-react'
 import { bridge, type AgentInfo } from '../api'
 import type {
   Automation,
@@ -27,6 +27,7 @@ import {
   type PatrolTemplatePreset,
   type PlaybookItem
 } from './automation/automationModel'
+import { RunStatusIcon } from './automation/automationIcons'
 import { InlinePopover, type PopoverSpec } from './automation/InlinePopover'
 import { PlaybookLaunchpad, type PlaybookLaunchOverrides } from './automation/PlaybookLaunchpad'
 import { PatrolPipeline } from './automation/PatrolPipeline'
@@ -645,7 +646,7 @@ export function AutomationView(props: {
           >
             <FolderOpen size={13} aria-hidden="true" />
             <span>{activeWorkspace || '选择工作区'}</span>
-            <span className="ad-caret" aria-hidden="true">▾</span>
+            <ChevronDown className="ad-caret" size={13} aria-hidden="true" />
           </button>
         }
         actions={
@@ -758,7 +759,7 @@ export function AutomationView(props: {
               {latestRun && latestRunMeta ? (
                 <>
                   <div className="ad-activity-left">
-                    <span className={`ad-pill ${latestRunMeta.pillClass}`}>{latestRunMeta.label}</span>
+                    <span className={`ad-pill ${latestRunMeta.pillClass}`}><RunStatusIcon kind={latestRunMeta.icon} />{latestRunMeta.label}</span>
                     <span className="ad-activity-time">{formatShortClock(latestRun.startedAt)}</span>
                     <span className="ad-activity-text">
                       <strong>{latestRun.automationName || itemsById[latestRun.automationId]?.name || '自动化'}</strong>
@@ -773,7 +774,7 @@ export function AutomationView(props: {
                       </button>
                     )}
                     <button type="button" className="btn xs ghost" onClick={() => setDrawer('runs')}>
-                      全部记录 →
+                      全部记录 <ArrowRight size={12} aria-hidden="true" />
                     </button>
                   </div>
                 </>
@@ -786,7 +787,7 @@ export function AutomationView(props: {
                     </span>
                   </div>
                   <button type="button" className="btn xs ghost" onClick={() => setDrawer('runs')}>
-                    运行记录 →
+                    运行记录 <ArrowRight size={12} aria-hidden="true" />
                   </button>
                 </>
               )}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { FolderOpen, GitBranch, RefreshCw } from 'lucide-react'
+import { ArrowDown, ArrowUp, FolderOpen, GitBranch, RefreshCw } from 'lucide-react'
 import { ui } from '../ui/interaction-center'
 import { bridge, workspaceGitSummary, type WorkspaceGitSummary } from '../api'
 
@@ -41,9 +41,9 @@ export function WorkspaceGitCardView({ summary, onRefresh, onOpen, onOpenGit }: 
   const untracked = summary.untracked ?? 0
   const dirty = staged + unstaged + untracked
   return <div className="workspace-git-card" data-ok>
-    <span className="wg-branch mono" title={`分支 ${summary.branch ?? '—'}`}>⎇ {summary.branch ?? '—'}</span>
-    {(summary.ahead ?? 0) > 0 && <span className="wg-sync" title={`领先远端 ${summary.ahead} 个提交（未推送）`}>↑ {summary.ahead}</span>}
-    {(summary.behind ?? 0) > 0 && <span className="wg-sync is-behind" title={`落后远端 ${summary.behind} 个提交（先拉取再派单更稳）`}>↓ {summary.behind}</span>}
+    <span className="wg-branch mono" title={`分支 ${summary.branch ?? '—'}`}><GitBranch size={12} aria-hidden="true" /> {summary.branch ?? '—'}</span>
+    {(summary.ahead ?? 0) > 0 && <span className="wg-sync" title={`领先远端 ${summary.ahead} 个提交（未推送）`}><ArrowUp size={11} aria-hidden="true" /> {summary.ahead}</span>}
+    {(summary.behind ?? 0) > 0 && <span className="wg-sync is-behind" title={`落后远端 ${summary.behind} 个提交（先拉取再派单更稳）`}><ArrowDown size={11} aria-hidden="true" /> {summary.behind}</span>}
     <span className={dirty ? 'wg-dirty is-dirty' : 'wg-dirty is-clean'} title={`暂存 ${staged} · 未暂存 ${unstaged} · 未跟踪 ${untracked}`}>
       {dirty ? `${dirty} 处未提交` : '工作区干净'}
     </span>

@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowRight,
   ChevronDown,
   FileCode2,
   FolderOpen,
@@ -42,7 +43,7 @@ import {
   type MatrixBackendDef,
   type MatrixCellInfo
 } from './extensions/shared/capability-model'
-import { errText, type TargetStates } from './extensions/shared/ui'
+import { CellStateIcon, errText, type TargetStates } from './extensions/shared/ui'
 import type { CliScanResult, McpMeta, McpTarget } from '../../../shared/extensions'
 import type { SkillMeta, SkillTarget } from '../../../shared/skills'
 import { isSystemAgent } from '../../../shared/triage'
@@ -249,8 +250,8 @@ export function ExtensionsView() {
           await bridge.skills.install(row.name, cell.targetId)
           ui.toast.success(
             cell.targetId === 'agents'
-              ? `◈ 已同步「${row.name}」到 ~/.agents/skills 共享位`
-              : `✓ 已同步「${row.name}」到 ${backend.label}`
+              ? `已同步「${row.name}」到 ~/.agents/skills 共享位`
+              : `已同步「${row.name}」到 ${backend.label}`
           )
         }
       } else {
@@ -260,7 +261,7 @@ export function ExtensionsView() {
         } else {
           const result = await bridge.mcp.install(row.name, cell.targetId)
           if (result.ok === false) ui.toast.info(result.error ?? '该目标不支持此服务器类型，已跳过')
-          else ui.toast.success(`✓ 已同步「${row.name}」到 ${backend.label}（已保留 .agentdeck-bak）`)
+          else ui.toast.success(`已同步「${row.name}」到 ${backend.label}（已保留 .agentdeck-bak）`)
         }
       }
       await refreshAll()
@@ -713,19 +714,20 @@ export function ExtensionsView() {
               {/* 底部精简图例 + 诚实收拢的高级入口 */}
               <footer className="ch-matrix-footer">
                 <div className="ch-legend" aria-label="矩阵状态符号图例">
-                  <span><b className="st-synced">✓</b> 已同步</span>
-                  <span><b className="st-missing">○</b> 未安装</span>
-                  <span><b className="st-outdated">↻</b> 有差异</span>
-                  <span><b className="st-shared">◈</b> 共享位生效</span>
-                  <span><b className="st-session">◌</b> 仅会话注入</span>
-                  <span><b className="st-none">—</b> 不支持</span>
+                  <span><b className="st-synced" aria-hidden="true"><CellStateIcon state="synced" /></b> 已同步</span>
+                  <span><b className="st-missing" aria-hidden="true"><CellStateIcon state="missing" /></b> 未安装</span>
+                  <span><b className="st-outdated" aria-hidden="true"><CellStateIcon state="outdated" /></b> 有差异</span>
+                  <span><b className="st-shared" aria-hidden="true"><CellStateIcon state="shared" /></b> 共享位生效</span>
+                  <span><b className="st-session" aria-hidden="true"><CellStateIcon state="session" /></b> 仅会话注入</span>
+                  <span><b className="st-none" aria-hidden="true"><CellStateIcon state="none" /></b> 不支持</span>
                 </div>
                 <button
                   type="button"
                   className="btn ch-advanced-entry"
                   onClick={() => setAdvancedOpen(true)}
                 >
-                  CLI 高级管理 · Hooks / 插件 →
+                  <span>CLI 高级管理 · Hooks / 插件</span>
+                  <ArrowRight size={14} aria-hidden="true" />
                 </button>
               </footer>
             </>

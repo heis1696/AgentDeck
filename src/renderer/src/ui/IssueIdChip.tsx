@@ -1,4 +1,5 @@
 import { useState, type MouseEvent } from 'react'
+import { Check } from 'lucide-react'
 import { ui } from './interaction-center'
 
 /** Issue 原始 id（iss_xxx）小横条：调试定位用。点击复制到剪贴板；必须拦住冒泡，不能触发行/卡片的打开。 */
@@ -20,7 +21,7 @@ export function IssueIdChip({ id }: { id: string }) {
       onClick={copy}
       onKeyDown={(event) => event.stopPropagation()}
     >
-      {copied ? '✓ 已复制' : id}
+      {copied ? <><Check size={11} aria-hidden="true" /> 已复制</> : id}
     </button>
   )
 }

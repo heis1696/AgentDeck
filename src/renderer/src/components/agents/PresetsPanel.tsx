@@ -156,9 +156,9 @@ export function PresetsPanel({
                 <span>{boundCount > 0 ? `已被 ${boundCount} 个 Agent 绑定` : '暂未被 Agent 绑定'}</span>
                 {probe ? (
                   probe.ok ? (
-                    <span className="tm-probe-ok">● 连通正常 · {probe.modelCount ?? 0} 模型</span>
+                    <span className="tm-probe-ok">连通正常 · {probe.modelCount ?? 0} 模型</span>
                   ) : (
-                    <span className="tm-probe-err" title={probe.error}>● 拉取失败</span>
+                    <span className="tm-probe-err" title={probe.error}>拉取失败</span>
                   )
                 ) : (
                   <span>点击编辑密钥与协议</span>

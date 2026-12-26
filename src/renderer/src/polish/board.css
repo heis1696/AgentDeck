@@ -35,6 +35,7 @@
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
+  line-height: 1.2;
   white-space: nowrap;
 }
 
@@ -67,7 +68,8 @@
   background: var(--bg-inset);
   color: var(--text-faint);
   font-size: var(--text-micro);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
+  line-height: 1.2;
   white-space: nowrap;
 }
 .board-card .board-card-meta .badge-meta { flex-shrink: 0; }
@@ -151,10 +153,14 @@
   --card-fill: var(--bg-raised);
 }
 .board-card .badge-parked {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   background: var(--status-queued-bg);
   border-color: color-mix(in srgb, var(--status-queued) 42%, transparent);
   color: var(--warn);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
+  line-height: 1.2;
 }
 .board-card .board-card-start {
   flex-shrink: 0;
@@ -198,7 +204,7 @@
 .board-day-nav-btn:disabled { opacity: 0.4; cursor: default; }
 .board-day-nav-label { min-width: 92px; color: var(--text); font-size: var(--text-caption); font-weight: 700; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
 .board-day-nav-label.is-today { color: var(--accent); }
-.board-day-nav-today { min-height: 22px; padding: 0 9px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: var(--text-micro); font-weight: 600; cursor: pointer; }
+.board-day-nav-today { min-height: 24px; padding: 0 9px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: var(--text-micro); font-weight: var(--weight-semibold); cursor: pointer; }
 .board-day-nav-today:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 /* disabled ⇔ 今天已被选中（该按钮唯一的禁用条件）：以实底 accent 呈现选中态，不再灰掉 */
 .board-day-nav-today:disabled { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); cursor: default; }
@@ -224,6 +230,9 @@
   border-color: var(--card-edge);
   background: var(--card-fill);
 }
+/* 悬停统一到 --border-strong：静态描边（含状态/配色染色）恒低于悬停线；同源高亮卡保持 accent 描边（含悬停时） */
+.board-page .board-card.issue-card:hover { --card-edge: var(--border-strong); }
+.board-page .board-card.issue-card.is-related { --card-edge: var(--accent); }
 .board-card.kind-normal { --card-accent: var(--text-dim); --kind-color: var(--text-dim); }
 .board-card.kind-delegate { --card-accent: var(--violet); --kind-color: var(--violet); }
 .board-card.kind-handoff { --card-accent: var(--accent); --kind-color: var(--accent); }
@@ -246,9 +255,10 @@
 .board-card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .board-card-open:focus-visible, .board-workers-toggle:focus-visible, .board-child-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 .board-card-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; font-size: var(--text-micro); }
-.board-kind-badge { color: var(--kind-color, var(--card-accent)); background: color-mix(in srgb, var(--kind-color, var(--card-accent)) 12%, transparent); padding: 2px 6px; border-radius: var(--radius-sm); font-weight: 600; }
+/* 类型徽章与状态徽章同基线：同高（micro×1.2 + 1px 7px）、同圆角（pill）、同字重（semibold） */
+.board-kind-badge { display: inline-flex; align-items: center; color: var(--kind-color, var(--card-accent)); background: color-mix(in srgb, var(--kind-color, var(--card-accent)) 12%, transparent); padding: 1px 7px; border-radius: var(--radius-pill); font-size: var(--text-micro); font-weight: var(--weight-semibold); line-height: 1.2; }
 /* 卡片 Issue 状态徽章：与左状态条同色（--card-status），一眼可辨 */
-.board-status-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px 1px 6px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--card-status) 13%, transparent); color: var(--card-status); font-size: var(--text-micro); font-weight: var(--weight-semibold); white-space: nowrap; }
+.board-status-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px 1px 6px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--card-status) 13%, transparent); color: var(--card-status); font-size: var(--text-micro); font-weight: var(--weight-semibold); line-height: 1.2; white-space: nowrap; }
 .board-status-badge .dot { width: 6px; height: 6px; background: var(--card-status); }
 .board-running-label { color: var(--status-running); }
 .board-card .board-card-meta { flex-wrap: wrap; overflow: visible; color: var(--text-dim); font-size: var(--text-micro); }
@@ -268,14 +278,14 @@
 .board-child-row .dot { flex-shrink: 0; }
 .board-child-tier { flex-shrink: 0; padding: 0 4px; border-radius: var(--radius-xs); background: var(--violet-soft); color: var(--violet); font-family: var(--mono); }
 .board-child-title { flex: 1; min-width: 0; overflow: hidden; color: var(--text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.board-child-backend { flex-shrink: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--bg-inset); color: var(--text-faint); font-family: var(--mono); font-size: 11px; line-height: 15px; }
+.board-child-backend { flex-shrink: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--bg-inset); color: var(--text-faint); font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; }
 .board-child-run { flex-shrink: 0; }
 .board-child-run.run-queued { color: var(--status-queued); }
 .board-child-run.run-running { color: var(--status-running); }
 .board-child-run.run-done { color: var(--ok); }
 .board-child-run.run-failed { color: var(--err); }
 .board-child-run.run-cancelled { color: var(--text-dim); }
-.board-child-diff { display: inline-flex; gap: 5px; flex-shrink: 0; margin-left: auto; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); font-family: var(--mono); font-size: 11px; line-height: 15px; color: var(--text-dim); }
+.board-child-diff { display: inline-flex; gap: 5px; flex-shrink: 0; margin-left: auto; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; color: var(--text-dim); }
 .board-child-diff .diff-add { color: var(--ok); }
 .board-child-diff .diff-del { color: var(--err); }
 /* 运行中状态：静态描边 + 脉冲圆点表达（呼吸光环/整卡脉冲已按规范移除） */
@@ -290,7 +300,8 @@
   background: var(--status-suspended-bg);
   border-color: color-mix(in srgb, var(--status-suspended) 42%, transparent);
   color: var(--status-suspended-fg);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
+  line-height: 1.2;
 }
 @media (prefers-reduced-motion: reduce) { .board-card { transition: none; } }
 
@@ -305,7 +316,7 @@
 .board-card .board-workers, .board-child-list { min-width: 0; max-width: 100%; }
 .board-child-backend { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-child-diff { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.board-day-nav-all { min-height: 22px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: var(--text-micro); font-weight: 600; cursor: pointer; }
+.board-day-nav-all { min-height: 24px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: var(--text-micro); font-weight: var(--weight-semibold); cursor: pointer; }
 .board-day-nav-all:hover { border-color: var(--accent); color: var(--accent); }
 .board-day-nav-all.is-active { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
 .board-day-nav-all.is-active:hover { color: var(--accent-ink); } /* 实底 accent 上只允许墨色文字，:hover 不得改回 accent 字色 */
@@ -462,7 +473,8 @@
   gap: 3px;
   background: var(--status-queued-bg);
   color: var(--warn);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
+  line-height: 1.2;
 }
 .board-card.is-pinned {
   --card-edge: color-mix(in srgb, var(--warn) 38%, var(--border));
@@ -652,6 +664,13 @@
   box-shadow: var(--seg-active-shadow);
 }
 
+/* 工具栏控件键盘焦点统一：2px accent 外环（分段按钮/药丸/开关/重置/清空；日期导航与筛选 select 已有同款规则） */
+.board-toolbar :is(.issues-scopes button, .board-type-pill, .board-toggle-chip, .board-side-pill, .board-filter-reset, .board-search-clear):focus-visible,
+.board-empty-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* 第 1 行右簇：日期导航 + 旁路列药丸 + 新建任务，紧凑成组、整体右对齐（组内只有固定 gap） */
 .board-row1-right {
   display: inline-flex;
@@ -674,7 +693,10 @@
 }
 
 .board-side-pill {
-  padding: 3px 9px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 10px;
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-pill);
   background: transparent;
@@ -718,7 +740,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
+  min-height: 26px;
+  padding: 0 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--bg-raised);
@@ -957,8 +980,8 @@
   white-space: nowrap;
 }
 
+/* 同源高亮：描边经 --card-edge 生效（见上方 is-related 变量规则），这里只叠 accent 柔光环 */
 .board-card.is-related {
-  border-color: var(--accent);
   box-shadow: var(--card-shadow-hover), 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
@@ -1134,7 +1157,7 @@
   transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
 }
 
-.board-adv-field select:hover { border-color: var(--border-strong); color: var(--text); }
+.board-adv-field select:hover { border-color: var(--border-strong); background: var(--bg-hover); color: var(--text); }
 .board-adv-field select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* 生效中的维度：accent 点亮，与「仅置顶」等胶囊开关同一语言 */
@@ -1173,10 +1196,12 @@
 
 /* ---------- 卡片配色模式：type=按类型 / priority=按优先级 / plain=素色 ----------
    只染无强状态语义的卡：运行中 / 挂起 / 停放 / 置顶保留各自状态轮廓（:not 排除）；
-   染色走 --card-edge / --card-fill 变量，与状态规则同一消费点，不直写 border/background。 */
+   染色走 --card-edge / --card-fill 变量，与状态规则同一消费点，不直写 border/background。
+   描边 = accent 低透明度直染（约等于 --border 的亮度级），彩色类型仍可辨且不再发亮；
+   面内染色继续走 8% 渐变，类型辨识主要靠面内 tint 与类型徽章。 */
 .issue-board[data-card-color='type'] .board-card.issue-card:not(.status-running):not(.is-suspended):not(.is-parked):not(.is-pinned),
 .issue-board[data-card-color='priority'] .board-card.issue-card:not(.status-running):not(.is-suspended):not(.is-parked):not(.is-pinned) {
-  --card-edge: color-mix(in srgb, var(--card-accent) 30%, var(--border));
+  --card-edge: color-mix(in srgb, var(--card-accent) 14%, transparent);
   --card-fill: linear-gradient(105deg, color-mix(in srgb, var(--card-accent) 8%, var(--bg-raised)), var(--bg-raised));
 }
 

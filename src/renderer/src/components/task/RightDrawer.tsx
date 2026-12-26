@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
-import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X } from 'lucide-react'
+import { ArrowLeftRight, Ban, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X } from 'lucide-react'
 import { previewDirectory } from '../../ui/openWorkspacePreview'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
 import type { FamilyNote } from '../../../../shared/family'
@@ -85,8 +85,8 @@ function IssueFlowRail({ status }: { status: IssueStatus }) {
           <i className="issue-flow-dot" title={WORKFLOW_LABELS[station]} />
         </span>
       ))}
-      {status === 'blocked' && <span className="issue-flow-side is-blocked" title="受阻">⛔</span>}
-      {status === 'cancelled' && <span className="issue-flow-side is-cancelled" title="已取消">✕</span>}
+      {status === 'blocked' && <span className="issue-flow-side is-blocked" title="受阻"><Ban size={10} aria-hidden="true" /></span>}
+      {status === 'cancelled' && <span className="issue-flow-side is-cancelled" title="已取消"><X size={10} aria-hidden="true" /></span>}
     </span>
   )
 }
@@ -524,7 +524,7 @@ export function RightDrawer({
                     动态 ({runs.length + comments.filter((c) => c.author.type === 'agent').length})
                   </button>
                   <button type="button" role="tab" aria-selected={propsSubTab === 'result'} className={`wb-subseg-btn${propsSubTab === 'result' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('result')}>
-                    最终结果{focusedTask.result ? ' ●' : ''}
+                    最终结果{focusedTask.result ? <span className="wb-subseg-result-dot" aria-hidden="true" /> : ''}
                   </button>
                 </div>
               </div>

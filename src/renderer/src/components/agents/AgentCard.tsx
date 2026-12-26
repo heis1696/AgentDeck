@@ -1,13 +1,15 @@
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import {
-  ArrowDown, ArrowUp, Copy, Star,
+  ArrowDown, ArrowRight, ArrowUp, Copy, Star,
   Download,
   History,
   Lock,
+  MessageCircle,
   Pencil,
   Sparkles,
   Unlock,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
 import { isComposingKey } from '../../ui/interaction-center'
@@ -139,7 +141,7 @@ export function AgentCard({
           <div className="tm-id">
             <div className="tm-name-row">
               <span className="tm-name" title={agent.name}>{agent.name}</span>
-              <span className={`tm-role-tag ${sys.badgeClass}`}>✦ 系统内置</span>
+              <span className={`tm-role-tag ${sys.badgeClass}`}><Sparkles size={11} aria-hidden="true" />系统内置</span>
             </div>
             <span className="tm-role" title={sys.subtitle}>{sys.subtitle}</span>
           </div>
@@ -173,14 +175,14 @@ export function AgentCard({
 
         <div className="tm-card-foot">
           <span>{sys.footHint}</span>
-          <span className="tm-enter-link">配置引擎 →</span>
+          <span className="tm-enter-link">配置引擎<ArrowRight size={11} aria-hidden="true" /></span>
         </div>
       </div>
     )
   }
 
   const roleTag = isLead
-    ? { cls: 'is-lead', text: '⚡ 领队' }
+    ? { cls: 'is-lead', text: '领队' }
     : agent.derivedFrom
       ? {
           cls: 'is-derived',
@@ -228,6 +230,7 @@ export function AgentCard({
           <div className="tm-name-row">
             <span className="tm-name" title={agent.name}>{agent.name}</span>
             <span className={`tm-role-tag ${roleTag.cls}`} title={roleTag.title}>
+              {isLead && <Zap size={11} aria-hidden="true" />}
               {roleTag.text}
             </span>
             {showGroupBadge && group && (
@@ -359,7 +362,7 @@ export function AgentCard({
       {/* 双行协作关系区：⚡ 可驱使 + 💬 可咨询 */}
       <div className="tm-relations">
         <div className="tm-rel-row">
-          <span className="tm-rel-label is-sub">⚡ 可驱使</span>
+          <span className="tm-rel-label is-sub"><Zap size={11} aria-hidden="true" />可驱使</span>
           {subAgents.length > 0 ? (
             <>
               {subAgents.slice(0, MAX_REL_PILLS).map((sub) => (
@@ -378,7 +381,7 @@ export function AgentCard({
         </div>
 
         <div className="tm-rel-row">
-          <span className="tm-rel-label is-con">💬 可咨询</span>
+          <span className="tm-rel-label is-con"><MessageCircle size={11} aria-hidden="true" />可咨询</span>
           {conAgents.length > 0 ? (
             <>
               {conAgents.slice(0, MAX_REL_PILLS).map((con) => (
@@ -446,7 +449,7 @@ export function AgentCard({
             {proto ? ` · 源自 ${proto.name}` : ''}
           </span>
         )}
-        <span className="tm-enter-link">进入设计 →</span>
+        <span className="tm-enter-link">进入设计<ArrowRight size={11} aria-hidden="true" /></span>
       </div>
     </div>
   )

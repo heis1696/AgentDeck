@@ -3,7 +3,24 @@
  * 纯函数与安装目标 chip 行，供 skills / mcp / hooks / plugins / sources 各域单向依赖。
  * 本目录不得反向 import 任何域，避免成环（smoke-ui-interaction-center 全树 0 环守卫）。
  */
+import { Check, Circle, CircleDashed, Minus, RefreshCw, ShieldCheck, type LucideIcon } from 'lucide-react'
 import type { DiscoveredAsset, SyncState } from '../../../../../shared/extensions'
+import type { CellVisualState } from './capability-model'
+
+export const CELL_STATE_ICON: Record<CellVisualState, LucideIcon> = {
+  synced: Check,
+  missing: Circle,
+  outdated: RefreshCw,
+  shared: ShieldCheck,
+  session: CircleDashed,
+  none: Minus
+}
+
+/** 能力矩阵单元格与底部图例共用的状态图标，每种状态形状独立 */
+export function CellStateIcon({ state, size = 14 }: { state: CellVisualState; size?: number }) {
+  const Icon = CELL_STATE_ICON[state]
+  return <Icon size={size} aria-hidden="true" />
+}
 
 export type TargetStates = Record<string, Record<string, SyncState>>
 

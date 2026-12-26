@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Search, UserPlus, X } from 'lucide-react'
+import { ArrowRight, Check, Search, UserPlus, X } from 'lucide-react'
 import type { AgentGroup, AgentInfo } from '../../api'
 import { isSystemAgent } from '../../../../shared/triage'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
@@ -278,7 +278,7 @@ export function AgentGroupMembersModal({
                       <span className="agm-member-tag is-other" title={`当前属于「${currentGroup.name}」`}>
                         <span className="tm-group-dot" style={{ background: currentGroup.color }} aria-hidden="true" />
                         <span>{currentGroup.name}</span>
-                        {checked && <span className="agm-member-transfer">→ 移入</span>}
+                        {checked && <span className="agm-member-transfer"><ArrowRight size={11} aria-hidden="true" />移入</span>}
                       </span>
                     ) : (
                       <span className="agm-member-tag is-ungrouped">

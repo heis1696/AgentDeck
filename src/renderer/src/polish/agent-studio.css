@@ -77,6 +77,15 @@
   font-weight: var(--weight-semibold);
 }
 
+.as-dirty-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  flex: none;
+}
+
 .as-topbar-actions.dialog-footer {
   display: flex;
   align-items: center;
@@ -208,6 +217,22 @@
   font-size: var(--text-micro);
   color: var(--text-faint);
   font-weight: var(--weight-regular);
+}
+
+/* 思考协议自定义档位解析结果：✓ / ⚠ 图标 + 结果文字 */
+.as-ladder-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.as-ladder-status > svg {
+  color: var(--status-done-fg);
+  flex: none;
+}
+
+.as-ladder-status.is-warn > svg {
+  color: var(--status-queued-fg);
 }
 
 .as-mono {
@@ -674,6 +699,8 @@
 }
 
 .as-picked-chip button {
+  display: inline-flex;
+  align-items: center;
   border: 0;
   background: transparent;
   color: inherit;
@@ -882,9 +909,21 @@
 }
 
 .as-live-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: var(--text-micro);
   color: var(--status-done-fg);
   font-weight: var(--weight-semibold);
+}
+
+.as-live-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  flex: none;
 }
 
 .as-preview-head {
@@ -965,6 +1004,14 @@
   font-size: var(--text-micro);
   color: var(--text-faint);
   padding-top: 2px;
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.as-topo-dir > svg {
+  flex: none;
+  margin-top: 1px;
 }
 
 .as-topo-nodes {
@@ -1005,6 +1052,10 @@
 
 .as-rail-tab {
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   border: 0;
   background: transparent;
   color: var(--text-dim);
@@ -1264,6 +1315,12 @@
 }
 
 /* ---- 向导弹窗辅助样式（DraftWizardModal / PresetEditorModal） ---- */
+.as-draft-dialog h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .as-modal-acts {
   display: flex;
   align-items: center;
@@ -1299,6 +1356,26 @@
   display: grid;
   gap: 4px;
   margin-top: 4px;
+}
+
+.as-eval-list .hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+/* 评测路由逐条判定：✓ 接对 / ✗ 判错 */
+.as-eval-verdict > svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.as-eval-verdict.is-ok > svg {
+  color: var(--status-done-fg);
+}
+
+.as-eval-verdict.is-miss > svg {
+  color: var(--status-failed-fg);
 }
 
 /* ---- 会话级 MCP 装配区（Card 02） ---- */
@@ -1379,6 +1456,9 @@
 }
 
 .as-mcp-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: var(--text-micro);
   opacity: 0.78;
 }

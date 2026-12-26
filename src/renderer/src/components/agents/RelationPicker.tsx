@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Check, Search, X } from 'lucide-react'
+import { Check, MessageCircle, Search, X, Zap } from 'lucide-react'
 import type { AgentInfo } from '../../api'
 import { isSystemAgent } from '../../../../shared/triage'
 
@@ -65,7 +65,7 @@ export function RelationPicker({
       {/* 左栏：可驱使的队员 */}
       <div className="as-rel-panel">
         <div className="as-rel-panel-head">
-          <span className="as-rel-panel-title is-sub">⚡ 可驱使的队员</span>
+          <span className="as-rel-panel-title is-sub"><Zap size={12} aria-hidden="true" />可驱使的队员</span>
           <span className="as-rel-count">{pickedSubAgents.length}</span>
         </div>
         <p className="as-rel-panel-desc">
@@ -83,7 +83,7 @@ export function RelationPicker({
                   aria-label={`移除队员 ${a.name}`}
                   onClick={() => toggleSub(a.id)}
                 >
-                  ×
+                  <X size={11} aria-hidden="true" />
                 </button>
               </span>
             ))
@@ -154,7 +154,7 @@ export function RelationPicker({
       {/* 右栏：可咨询的专员（核心新增） */}
       <div className="as-rel-panel is-consult">
         <div className="as-rel-panel-head">
-          <span className="as-rel-panel-title is-con">💬 可咨询的专员</span>
+          <span className="as-rel-panel-title is-con"><MessageCircle size={12} aria-hidden="true" />可咨询的专员</span>
           <span className="as-rel-count is-con">{pickedConAgents.length}</span>
         </div>
         <p className="as-rel-panel-desc">
@@ -172,7 +172,7 @@ export function RelationPicker({
                   aria-label={`移除专员 ${a.name}`}
                   onClick={() => toggleCon(a.id)}
                 >
-                  ×
+                  <X size={11} aria-hidden="true" />
                 </button>
               </span>
             ))

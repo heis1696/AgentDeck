@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { MessagesSquare, Target, Zap } from 'lucide-react'
+import { ArrowUpDown, MessagesSquare, Target, Zap } from 'lucide-react'
 import type { SkillMeta } from '../../../../shared/skills'
 
 /** 内置本地命令：选中后由前端直接打开对应浮窗/创建流程，不发给后端 */
@@ -58,7 +58,7 @@ export function SkillMenu({ items, activeIndex, onHover, onPickCommand, onPickSk
   const firstSkill = items.findIndex((item) => item.kind === 'skill')
   return (
     <div className="skill-menu">
-      <div className="skill-menu-head">命令与技能 · {items.length} 项 · ↑↓ 选择，Enter/Tab 确认</div>
+      <div className="skill-menu-head">命令与技能 · {items.length} 项 · <ArrowUpDown size={11} aria-hidden="true" /> 选择，Enter/Tab 确认</div>
       <div className="skill-menu-list" id={SKILL_MENU_LISTBOX_ID} role="listbox" aria-label="命令与技能" ref={listRef}>
         {items.map((item, index) => (
           <div key={item.kind === 'command' ? `cmd-${item.key}` : `skill-${item.skill.name}`} className="skill-menu-slot">

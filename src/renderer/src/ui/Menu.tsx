@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Check } from 'lucide-react'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { isComposingKey } from './interaction-center'
 
@@ -71,7 +72,7 @@ export function Menu({ items, value, onChange, trigger, align = 'left', width }:
               onMouseEnter={() => setActive(i)}
               onClick={() => { onChange(it.value); setOpen(false) }}
             >
-              <span className="menu-check">{it.value === value ? '✓' : ''}</span>
+              <span className="menu-check">{it.value === value && <Check size={14} aria-hidden="true" />}</span>
               <span className="menu-label">{it.label}</span>
               {it.hint && <span className="menu-hint">{it.hint}</span>}
             </button>

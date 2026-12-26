@@ -298,7 +298,7 @@ try {
     const opened = h.controller.open()
     ok(opened.open === true && opened.pinned === true, 'open() 返回 open:true')
     ok(h.created.length === 1 && h.created[0].init.bounds.x === 1548 && h.created[0].init.bounds.y === 524, '首窗落主屏右下角（经 resolveBounds）')
-    ok(h.created[0].init.alwaysOnTop === true && h.created[0].init.backgroundColor === '#fafaf7', '首窗 init：置顶 + 浅色背景（theme 未设）')
+    ok(h.created[0].init.alwaysOnTop === true && h.created[0].init.backgroundColor === '#e9ebf1', '首窗 init：置顶 + 浅色背景（theme 未设）')
     ok(h.broadcasts.at(-1)?.open === true, 'open 广播 open:true')
 
     const closed = h.controller.close()
@@ -350,8 +350,8 @@ try {
 
     h.controller.open()
     h.controller.applyTheme('dark')
-    ok(win.backgroundColors.at(-1) === '#0b0b0e', 'applyTheme(dark) 活窗换深色背景')
-    ok(widgetThemeColor('dark') === '#0b0b0e' && widgetThemeColor('light') === '#fafaf7' && widgetThemeColor(undefined) === '#fafaf7', 'widgetThemeColor 主题映射')
+    ok(win.backgroundColors.at(-1) === '#0a0b0f', 'applyTheme(dark) 活窗换深色背景')
+    ok(widgetThemeColor('dark') === '#0a0b0f' && widgetThemeColor('light') === '#e9ebf1' && widgetThemeColor(undefined) === '#e9ebf1' && widgetThemeColor('dark', 'deck') === '#0a1012', 'widgetThemeColor 主题映射')
 
     h.controller.openUsageView()
     ok(h.usageCalls.length === 1, 'openUsageView 转发注入回调')
@@ -379,7 +379,7 @@ try {
     h.controller.open()
     const init = h.created[0].init
     ok(init.bounds.x === 2000 && init.bounds.y === 100 && init.bounds.width === 400 && init.bounds.height === 420, '持久化 bounds 原位恢复（副屏内）')
-    ok(init.alwaysOnTop === false && init.backgroundColor === '#0b0b0e', '恢复置顶状态与已应用主题')
+    ok(init.alwaysOnTop === false && init.backgroundColor === '#0a0b0f', '恢复置顶状态与已应用主题')
     h.controller.dispose()
     ok(h.shortcuts.size === 0, 'dispose 注销全局快捷键')
     ok(h.created[0].destroyed === true, 'dispose 销毁窗口')

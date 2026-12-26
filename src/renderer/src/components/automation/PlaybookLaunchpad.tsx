@@ -1,4 +1,4 @@
-import { ArrowRight, Play, Plus, Save, Star, Zap } from 'lucide-react'
+import { ArrowRight, ChevronDown, CornerDownLeft, Play, Plus, Save, Star, Zap } from 'lucide-react'
 import { BACKEND_IDS, type AutomationOutputMode } from '../../../../shared/types'
 import { isSystemAgent } from '../../../../shared/triage'
 import { bridge, type AgentInfo } from '../../api'
@@ -10,6 +10,7 @@ import {
   outputPairFromMode,
   type PlaybookItem
 } from './automationModel'
+import { FavMarkIcon } from './automationIcons'
 import type { PopoverSpec } from './InlinePopover'
 
 export interface PlaybookLaunchOverrides {
@@ -295,7 +296,7 @@ export function PlaybookLaunchpad({
                     }}
                   >
                     <span>{workdirDisplay}</span>
-                    <span className="ad-caret" aria-hidden="true">▾</span>
+                    <ChevronDown className="ad-caret" size={13} aria-hidden="true" />
                   </button>
                 )
               }
@@ -313,7 +314,7 @@ export function PlaybookLaunchpad({
                     }}
                   >
                     <span>{formatAgentFull(selectedAgentId || undefined, agents)}</span>
-                    <span className="ad-caret" aria-hidden="true">▾</span>
+                    <ChevronDown className="ad-caret" size={13} aria-hidden="true" />
                   </button>
                 )
               }
@@ -331,7 +332,7 @@ export function PlaybookLaunchpad({
                     }}
                   >
                     <span>{formatOutputModeLabel(selectedOutputMode)}</span>
-                    <span className="ad-caret" aria-hidden="true">▾</span>
+                    <ChevronDown className="ad-caret" size={13} aria-hidden="true" />
                   </button>
                 )
               }
@@ -350,7 +351,7 @@ export function PlaybookLaunchpad({
                   }}
                 >
                   <span>{value}</span>
-                  <span className="ad-caret" aria-hidden="true">▾</span>
+                  <ChevronDown className="ad-caret" size={13} aria-hidden="true" />
                 </button>
               )
             })}
@@ -363,7 +364,7 @@ export function PlaybookLaunchpad({
               data-launch-playbook
               onClick={() => onLaunch(active, resolvedState)}
             >
-              <Play size={14} /> {launching ? '启动中…' : '启动剧本'} <kbd>↵</kbd>
+              <Play size={14} /> {launching ? '启动中…' : '启动剧本'} <kbd><CornerDownLeft size={11} aria-hidden="true" /></kbd>
             </button>
           </div>
         </div>
@@ -379,6 +380,7 @@ export function PlaybookLaunchpad({
                 className={`ad-lp-fav ${item.id === active.id ? 'active' : ''}`}
                 onClick={() => onSelectActive(item.id)}
               >
+                <FavMarkIcon mark={item.favMark} />
                 {item.favLabel}
               </button>
             ))}

@@ -38,11 +38,8 @@
 main.main { background: var(--bg); }
 .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) {
   background-color: var(--bg);
-  background-image:
-    radial-gradient(ellipse 64% 46% at 16% -10%, var(--canvas-aurora-a), transparent 68%),
-    radial-gradient(ellipse 52% 40% at 86% -6%, var(--canvas-aurora-b), transparent 64%);
-  background-repeat: no-repeat, no-repeat;
-  background-size: 100% 100%, 100% 100%;
+  background-image: var(--canvas-image);
+  background-size: var(--canvas-size);
 }
 .main .page-content,
 .main .psh-body,

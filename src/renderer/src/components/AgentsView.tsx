@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Download, Users, Upload } from 'lucide-react'
+import { Download, Plus, Sparkles, Users, Upload } from 'lucide-react'
 import {
   agentGroupsSupported,
   bridge,
@@ -1344,10 +1344,12 @@ export function AgentsView() {
         <Upload size={14} /> 导入 .md
       </button>
       <button className="btn" type="button" onClick={openDraft} disabled={!canWriteAgents}>
-        ✦ 从描述生成
+        <Sparkles size={14} aria-hidden="true" />
+        从描述生成
       </button>
       <button className="btn primary" type="button" onClick={() => addAgent()} disabled={!canWriteAgents}>
-        ＋ 新建 Agent
+        <Plus size={14} aria-hidden="true" />
+        新建 Agent
       </button>
     </>
   )

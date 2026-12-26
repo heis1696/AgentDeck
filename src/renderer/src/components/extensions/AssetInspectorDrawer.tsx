@@ -5,7 +5,7 @@
  * - MCP：编辑传输配置（stdio/http/sse）+ 连通性探测 bridge.mcp.probe + 同步目标 + Agent 绑定摘要 + 保存 / 删除
  */
 import { useEffect, useRef, useState } from 'react'
-import { Activity, LoaderCircle, RefreshCw, Server, Sparkles, Trash2, X } from 'lucide-react'
+import { Activity, Check, LoaderCircle, RefreshCw, Server, Sparkles, Trash2, X } from 'lucide-react'
 import { bridge, type AgentInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { ui } from '../../ui/interaction-center'
@@ -594,7 +594,14 @@ export function AssetInspectorDrawer({
               {(probeResult || probeError) && (
                 <div className={`ch-probe-box ${probeError || !probeResult?.ok ? 'is-fail' : 'is-ok'}`} data-mcp-probe-result>
                   <div className="ch-probe-head">
-                    <b>{probeError ? '✗ 探测出错' : probeResult?.ok ? '✓ 连通性正常' : '✗ 探测失败'}</b>
+                    <b className="ch-probe-status">
+                      {probeError || !probeResult?.ok ? (
+                        <X size={13} aria-hidden="true" />
+                      ) : (
+                        <Check size={13} aria-hidden="true" />
+                      )}
+                      <span>{probeError ? '探测出错' : probeResult?.ok ? '连通性正常' : '探测失败'}</span>
+                    </b>
                     {probeResult && <span className="ch-probe-latency">{probeResult.latencyMs}ms</span>}
                   </div>
                   <p>{probeError ?? probeResult?.detail}</p>

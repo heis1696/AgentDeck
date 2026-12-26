@@ -1,0 +1,270 @@
+/* ============================================================
+   界面主题（skin）：根元素 data-skin 驱动，每套都有深浅两版
+   - 默认主题「曜石」就是 tokens.css 的基础值，不在本文件重复
+   - 每套只声明种子（表面 / 文字 / 强调 / 形状）与必要的例外；
+     边框、淡底、阴影等由 tokens.css 从种子推导
+   - 选择器同时命中根元素与设置页预览卡（预览卡自带 data-skin，直接用真实令牌）
+   - 级联：html.light 基础值 (0,1,1) 高于深色块 (0,1,0)，低于浅色块 (0,2,1)，
+     因此浅色块必须声明全部种子；scripts/smoke-skins.mjs 校验完整性与对比度
+   ============================================================ */
+
+/* ---- 指挥甲板（deck）：石墨蓝绿 + 琥珀主色，小圆角、细网格、信号灯；排队改用黄绿，避免与琥珀主色混淆 ---- */
+[data-skin='deck'] {
+  --ambient-1: transparent;
+  --ambient-2: transparent;
+  --ambient-3: transparent;
+  --radius-xs: 2px;
+  --radius-sm: 3px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius: 4px;
+  --radius-bubble: 6px;
+  --radius-bubble-tail: 2px;
+  --app-shell: #0a1012;
+  --bg: #10181a;
+  --bg-raised: #172225;
+  --bg-hover: #203034;
+  --bg-inset: #0c1315;
+  --bg-selected: #33301c;
+  --bg-overlay: #1c2a2e;
+  --edge: #a9d6d2;
+  --text: #e9f2f0;
+  --text-dim: #a0b5b2;
+  --text-faint: #7b918f;
+  --accent: #f5a83d;
+  --accent-ink: #1b1405;
+  --accent-hover: #ffbd63;
+  --accent-active: #dc9029;
+  --accent-2: #4fd1b8;
+  --cta-bg: #f5a83d;
+  --cta-hover: #ffb857;
+  --cta-active: #dc9029;
+  --cta-ink: #1b1405;
+  --canvas-image: linear-gradient(color-mix(in srgb, var(--edge) 3.5%, transparent) 1px, transparent 1px), linear-gradient(90deg, color-mix(in srgb, var(--edge) 3.5%, transparent) 1px, transparent 1px);
+  --canvas-size: 32px 32px;
+  --status-queued: #d2dc5a;
+  --status-queued-fg: #e3eb85;
+  --status-queued-bg: color-mix(in srgb, var(--status-queued) 14%, transparent);
+  --status-queued-glow: color-mix(in srgb, var(--status-queued) 24%, transparent);
+}
+html.light[data-skin='deck'],
+html.light [data-skin='deck'] {
+  --app-shell: #d9e1e0;
+  --bg: #e8eeed;
+  --bg-raised: #f9fbfb;
+  --bg-hover: #dce5e4;
+  --bg-inset: #dfe7e6;
+  --bg-selected: #f0e3c8;
+  --bg-overlay: #ffffff;
+  --edge: #17393a;
+  --text: #10201f;
+  --text-dim: #435654;
+  --text-faint: #526562;
+  --accent: #8f5200;
+  --accent-ink: #ffffff;
+  --accent-hover: #774400;
+  --accent-active: #633900;
+  --accent-2: #0b7466;
+  --cta-bg: #17393a;
+  --cta-hover: #1f4a4b;
+  --cta-active: #102b2c;
+  --cta-ink: #ffffff;
+  --canvas-image: linear-gradient(color-mix(in srgb, var(--edge) 5%, transparent) 1px, transparent 1px), linear-gradient(90deg, color-mix(in srgb, var(--edge) 5%, transparent) 1px, transparent 1px);
+  --canvas-size: 32px 32px;
+  --status-queued: #666b00;
+  --status-queued-fg: #565a00;
+  --status-queued-bg: color-mix(in srgb, var(--status-queued) 14%, transparent);
+  --status-queued-glow: color-mix(in srgb, var(--status-queued) 24%, transparent);
+}
+
+/* ---- 极光玻璃（aurora）：紫蓝青极光底、半透明卡片、大圆角；浮层与输入面保持不透明，保证可读 ---- */
+[data-skin='aurora'] {
+  --radius-xs: 7px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius: 14px;
+  --app-shell: #0d0b1f;
+  --bg: #0f0d24;
+  --bg-raised: #1b1836;
+  --bg-hover: #282349;
+  --bg-inset: #121029;
+  --bg-selected: #322a63;
+  --bg-overlay: #211d42;
+  --edge: #e4dcff;
+  --text: #f7f5ff;
+  --text-dim: #bdb8d8;
+  --text-faint: #938eb3;
+  --accent: #b79bff;
+  --accent-ink: #160d33;
+  --accent-hover: #c9b4ff;
+  --accent-active: #a183f5;
+  --accent-2: #54e3d0;
+  --cta-bg: linear-gradient(110deg, #7450ea 0%, #386bd6 100%);
+  --cta-hover: linear-gradient(110deg, #7a57ee 0%, #3d70da 100%);
+  --cta-active: linear-gradient(110deg, #6a47de 0%, #3466cf 100%);
+  --cta-ink: #ffffff;
+  --canvas-image: none;
+  --canvas-size: auto;
+  --card-bg: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+  --lane-bg: color-mix(in srgb, var(--bg-inset) 46%, transparent);
+  --header-bg: transparent;
+  --ambient-1: #5b36d680;
+  --ambient-2: #0f7f9380;
+  --ambient-3: #a22d7c59;
+}
+html.light[data-skin='aurora'],
+html.light [data-skin='aurora'] {
+  --app-shell: #e4e0f5;
+  --bg: #efedfa;
+  --bg-raised: #ffffff;
+  --bg-hover: #e8e3f8;
+  --bg-inset: #f3f1fb;
+  --bg-selected: #e2d9fb;
+  --bg-overlay: #ffffff;
+  --edge: #35276e;
+  --text: #1b1633;
+  --text-dim: #554f70;
+  --text-faint: #645d7e;
+  --accent: #6540d8;
+  --accent-ink: #ffffff;
+  --accent-hover: #5532c2;
+  --accent-active: #4728a6;
+  --accent-2: #0b7a75;
+  --cta-bg: linear-gradient(110deg, #6a47e4 0%, #346ad8 100%);
+  --cta-hover: linear-gradient(110deg, #5d3ad6 0%, #2b5fca 100%);
+  --cta-active: linear-gradient(110deg, #5130c4 0%, #2553b6 100%);
+  --cta-ink: #ffffff;
+  --canvas-image: none;
+  --canvas-size: auto;
+  --card-bg: color-mix(in srgb, var(--bg-raised) 78%, transparent);
+  --lane-bg: color-mix(in srgb, var(--bg-raised) 42%, transparent);
+  --header-bg: transparent;
+  --ambient-1: #b9a4ff99;
+  --ambient-2: #93e2e699;
+  --ambient-3: #ffbfe080;
+}
+
+/* ---- 墨纸（ink）：黑白灰排版感，靠字重与留白分层，零环境视效；长文与低配机器首选 ---- */
+[data-skin='ink'] {
+  --ambient-1: transparent;
+  --ambient-2: transparent;
+  --ambient-3: transparent;
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 9px;
+  --radius: 7px;
+  --app-shell: #0d0d0d;
+  --bg: #141414;
+  --bg-raised: #1c1c1c;
+  --bg-hover: #282828;
+  --bg-inset: #0f0f0f;
+  --bg-selected: #303030;
+  --bg-overlay: #222222;
+  --edge: #ffffff;
+  --text: #f2f2f0;
+  --text-dim: #b0b0ac;
+  --text-faint: #8a8a86;
+  --accent: #e6e6e1;
+  --accent-ink: #141414;
+  --accent-hover: #ffffff;
+  --accent-active: #c9c9c4;
+  --accent-2: #a8a8a2;
+  --cta-bg: #efefea;
+  --cta-hover: #ffffff;
+  --cta-active: #d2d2cc;
+  --cta-ink: #141414;
+  --canvas-image: none;
+  --canvas-size: auto;
+}
+html.light[data-skin='ink'],
+html.light [data-skin='ink'] {
+  --app-shell: #e9e9e6;
+  --bg: #f7f7f5;
+  --bg-raised: #ffffff;
+  --bg-hover: #ebebe8;
+  --bg-inset: #f0f0ed;
+  --bg-selected: #e0e0dc;
+  --bg-overlay: #ffffff;
+  --edge: #111111;
+  --text: #141414;
+  --text-dim: #4f4f4c;
+  --text-faint: #696965;
+  --accent: #262624;
+  --accent-ink: #ffffff;
+  --accent-hover: #000000;
+  --accent-active: #3d3d3a;
+  --accent-2: #62625e;
+  --cta-bg: #1c1c1a;
+  --cta-hover: #333330;
+  --cta-active: #000000;
+  --cta-ink: #ffffff;
+  --canvas-image: none;
+  --canvas-size: auto;
+}
+
+/* ---- 余烬（ember）：深梅底配珊瑚主色，暖调夜间；失败态改偏品红，避免与珊瑚主色混淆 ---- */
+[data-skin='ember'] {
+  --ambient-1: transparent;
+  --ambient-2: transparent;
+  --ambient-3: transparent;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius: 12px;
+  --app-shell: #130c11;
+  --bg: #1a1218;
+  --bg-raised: #241a21;
+  --bg-hover: #32242d;
+  --bg-inset: #150e13;
+  --bg-selected: #452a2c;
+  --bg-overlay: #2b2027;
+  --edge: #ffe3dc;
+  --text: #faf1f0;
+  --text-dim: #c4b0b4;
+  --text-faint: #998388;
+  --accent: #ff9b7a;
+  --accent-ink: #2a0f07;
+  --accent-hover: #ffb298;
+  --accent-active: #ea8362;
+  --accent-2: #e7b766;
+  --cta-bg: #ff9b7a;
+  --cta-hover: #ffad91;
+  --cta-active: #ea8362;
+  --cta-ink: #2a0f07;
+  --canvas-image: radial-gradient(ellipse 70% 460px at 20% -140px, color-mix(in srgb, var(--accent) 13%, transparent), transparent 72%);
+  --canvas-size: auto;
+  --status-failed: #ff6fa3;
+  --status-failed-fg: #ff9dc0;
+  --status-failed-bg: color-mix(in srgb, var(--status-failed) 14%, transparent);
+}
+html.light[data-skin='ember'],
+html.light [data-skin='ember'] {
+  --app-shell: #eee2e1;
+  --bg: #f9f2f1;
+  --bg-raised: #ffffff;
+  --bg-hover: #f2e5e3;
+  --bg-inset: #f4eae9;
+  --bg-selected: #fbdcd3;
+  --bg-overlay: #ffffff;
+  --edge: #3a1a20;
+  --text: #2a171b;
+  --text-dim: #66494f;
+  --text-faint: #775a60;
+  --accent: #b0401f;
+  --accent-ink: #ffffff;
+  --accent-hover: #953317;
+  --accent-active: #7c2911;
+  --accent-2: #85590c;
+  --cta-bg: #b0401f;
+  --cta-hover: #9f3819;
+  --cta-active: #862d12;
+  --cta-ink: #ffffff;
+  --canvas-image: radial-gradient(ellipse 70% 460px at 20% -140px, color-mix(in srgb, var(--accent) 10%, transparent), transparent 72%);
+  --canvas-size: auto;
+  --status-failed: #b3125a;
+  --status-failed-fg: #970c4a;
+  --status-failed-bg: color-mix(in srgb, var(--status-failed) 14%, transparent);
+}

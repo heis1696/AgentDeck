@@ -1351,12 +1351,27 @@ export type Theme = 'dark' | 'light' | 'system'
 export const CHAT_PALETTES = ['prism', 'neon', 'pastel', 'minimal'] as const
 export type ChatPalette = (typeof CHAT_PALETTES)[number]
 
+/** 界面主题：根元素 data-skin 驱动（tokens.css 为曜石基础值，skins.css 覆盖其余各套），与深浅 theme 正交 */
+export const SKINS = ['obsidian', 'deck', 'aurora', 'ink', 'ember'] as const
+export type Skin = (typeof SKINS)[number]
+
+/** 窗口标题栏配色：与 tokens.css / skins.css 的 --app-shell、--text-dim 同值（smoke-skins 校验） */
+export const SKIN_CHROME: Record<Skin, Record<'dark' | 'light', { backgroundColor: string; symbolColor: string }>> = {
+  obsidian: { dark: { backgroundColor: '#0a0b0f', symbolColor: '#a4abba' }, light: { backgroundColor: '#e9ebf1', symbolColor: '#525a6b' } },
+  deck: { dark: { backgroundColor: '#0a1012', symbolColor: '#a0b5b2' }, light: { backgroundColor: '#d9e1e0', symbolColor: '#435654' } },
+  aurora: { dark: { backgroundColor: '#0d0b1f', symbolColor: '#bdb8d8' }, light: { backgroundColor: '#e4e0f5', symbolColor: '#554f70' } },
+  ink: { dark: { backgroundColor: '#0d0d0d', symbolColor: '#b0b0ac' }, light: { backgroundColor: '#e9e9e6', symbolColor: '#4f4f4c' } },
+  ember: { dark: { backgroundColor: '#130c11', symbolColor: '#c4b0b4' }, light: { backgroundColor: '#eee2e1', symbolColor: '#66494f' } }
+}
+
 /** 主任务与委派队员并发数合法区间（前后端与设置页滑杆唯一真相源） */
 export const CONCURRENCY_MIN = 1
 export const CONCURRENCY_MAX = 32
 
 export interface AppSettings {
   theme: Theme
+  skin: Skin // 界面主题（曜石/甲板/极光/墨纸/余烬），默认 obsidian
+  calmEffects: boolean // 减少视效：停用环境光与运行态流光动画
   uiFontSize: number // 界面字号基准（px），字阶令牌由 calc(var(--ui-font-size) ± N) 推导；合法区间 [12,16]
   chatPalette: ChatPalette // 聊天渲染配色（棱镜/霓虹/柔彩/极简），默认 prism
   zcodePath: string // zcode.cjs 路径
@@ -1406,6 +1421,8 @@ export interface AppSettings {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
+  skin: 'obsidian',
+  calmEffects: false,
   uiFontSize: 14,
   chatPalette: 'prism',
   zcodePath: '',

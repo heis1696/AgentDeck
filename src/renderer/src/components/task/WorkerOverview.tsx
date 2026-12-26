@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { CircleDashed, ExternalLink, Square, Users } from 'lucide-react'
+import { CircleDashed, ExternalLink, RotateCw, Square, Users } from 'lucide-react'
 import { fmtDuration } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { taskService } from '../../task-service'
@@ -44,7 +44,7 @@ function WorkerRow({ task, now, onOpen, onStop }: { task: Task; now: number; onO
     {task.workerIndex != null && <span className="worker-index">#{task.workerIndex}</span>}
     <span className="worker-title">{task.title}</span>
     <span className="worker-state mini">{workerState(task, now)}</span>
-    {!!task.attempt && <span className="mini dim">⟳{task.attempt}</span>}
+    {!!task.attempt && <span className="mini dim"><RotateCw size={11} aria-hidden="true" />{task.attempt}</span>}
     {currentGitChanges(task) && <span className="mini dim" title="已记录本次执行的 Git 快照">· Git</span>}
     {stoppable && <button
       type="button"

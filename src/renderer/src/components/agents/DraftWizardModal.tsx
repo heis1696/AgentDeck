@@ -1,4 +1,5 @@
 import type { AgentDraft, EvaluateOutcome } from '../../api'
+import { ArrowLeft, Check, Sparkles, X } from 'lucide-react'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { briefText } from './constants'
 
@@ -69,7 +70,7 @@ export function DraftWizardModal({
       <div className="dialog as-draft-dialog">
         {stage === 'input' && (
           <>
-            <h2>✦ 从描述生成 Agent</h2>
+            <h2><Sparkles size={14} aria-hidden="true" />从描述生成 Agent</h2>
             <label className="field">
               <span>描述（职责 / 专长 / 风格，一句话即可）</span>
               <textarea
@@ -115,7 +116,8 @@ export function DraftWizardModal({
               <span className="hint">回答可留空——留空即按锻造师自己的理解生成</span>
               <div className="as-modal-acts">
                 <button className="btn" type="button" onClick={() => onStageChange('input')} disabled={drafting}>
-                  ← 改描述
+                  <ArrowLeft size={12} aria-hidden="true" />
+                  改描述
                 </button>
                 <button className="btn" type="button" onClick={() => onRunDraft([])} disabled={drafting}>
                   跳过追问
@@ -160,7 +162,12 @@ export function DraftWizardModal({
                     type="button"
                     onClick={() => onTogglePick(key)}
                   >
-                    {draftPicked[key] ? '✓ 填入' : '已跳过'}
+                    {draftPicked[key] ? (
+                      <>
+                        <Check size={12} aria-hidden="true" />
+                        填入
+                      </>
+                    ) : '已跳过'}
                   </button>
                 </div>
               </div>
@@ -174,8 +181,9 @@ export function DraftWizardModal({
                 </span>
                 <div className="as-eval-list">
                   {evaluation.verdicts.map((v, i) => (
-                    <span key={i} className="hint">
-                      {v.matched === v.shouldMatch ? '✓' : '✗'} {v.input}（应{v.shouldMatch ? '接' : '不接'} · 判{v.matched ? '接' : '不接'}）
+                    <span key={i} className={`hint as-eval-verdict ${v.matched === v.shouldMatch ? 'is-ok' : 'is-miss'}`}>
+                      {v.matched === v.shouldMatch ? <Check size={11} aria-hidden="true" /> : <X size={11} aria-hidden="true" />}
+                      <span>{v.input}（应{v.shouldMatch ? '接' : '不接'} · 判{v.matched ? '接' : '不接'}）</span>
                     </span>
                   ))}
                   {evaluation.suggestion && <span className="hint">建议：{evaluation.suggestion}</span>}

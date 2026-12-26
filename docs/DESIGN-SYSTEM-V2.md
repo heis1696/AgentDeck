@@ -1,4 +1,10 @@
 # AgentDeck 设计体系 v2
+> 2026-12-26 更新：新增界面主题（skin），与深浅正交，由根元素 `data-skin` 切换。
+> - 曜石是默认主题，取值就是 `tokens.css` 的基础值；甲板、极光、墨纸、余烬在 `src/renderer/src/skins.css` 里只覆盖种子令牌（表面、文字、强调、形状），边框、淡底和阴影由种子推导。
+> - 新增或修改主题：改 `skins.css`、`src/shared/types.ts` 的 `SKINS` 与 `SKIN_CHROME`、设置页 `SKIN_OPTIONS`，再跑 `npm run smoke:skins`（种子完整性、文字对比度、标题栏配色）。
+> - 常驻动画只归运行态：可复用类 `.fx-running` 在 `polish/skin-effects.css`；唯一例外是极光主题的背景。两者都受「减少视效」（`data-effects='calm'`）和系统减少动态控制。
+> - 共享控件的质感与反馈在 `polish/refine.css`（最后加载）。界面图标统一用 lucide-react，不用表情或字符符号。
+> - 视觉验收：`npm run ui:shots -- --pages board --skins obsidian,deck` 出图，`node scripts/smoke-ui-visual.mjs` 查几何与主题切换。
 > 2026-10-03 更新：字阶改为**相对公式**（`--ui-font-size` 基准，见 §〇 与 §2.2），新增「最高优先级约束」（§〇），阴影收敛为浮层专属（§〇 第 4 条）。当前配色、排印、间距、圆角和动效一律以 `src/renderer/src/tokens.css` 为准。
 > 2026-09-20 更新：本文保留 v2 设计背景；下文蓝色强调、运行态光晕、按钮上浮和 12px 面板圆角不再是现行要求。
 > ✅ 校验于 `6b2f038` / v0.22.0-hot.19（2026-09-19 文档审计）——令牌与组件规格仍为现行视觉规范；§5「styles.css 重组方案」已执行完毕，0.19.0 起页面级样式迁移至 `src/renderer/src/polish/` 命名空间（foundation / page-shell / usage / team / board / detail / dock / issue-home）；§3.14 详情页属性栏已被 0.22.0 反馈迭代改版（SideDock 分栏）取代。

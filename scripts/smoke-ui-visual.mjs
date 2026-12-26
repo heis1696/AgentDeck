@@ -2,6 +2,8 @@
 import { build } from 'vite'
 import react from '@vitejs/plugin-react'
 import { createServer } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -29,7 +31,11 @@ if (process.argv.includes('--serve')) {
 } else {
   let browser
   try {
-    const { chromium } = await import(pathToFileURL(path.join(root, 'out/visual-tools/node_modules/playwright-core/index.mjs')).href)
+    // playwright-core 装在主工作区的 out/ 下（不入库）；隔离工作树里回退到主仓库那份（与 ui-skin-shots.mjs 同策略）
+    const mainRoot = path.dirname(execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root, encoding: 'utf8' }).trim())
+    const tools = [root, mainRoot].map((dir) => path.join(dir, 'out/visual-tools/node_modules/playwright-core/index.mjs')).find(existsSync)
+    if (!tools) throw new Error('缺少 out/visual-tools/node_modules/playwright-core，无法截图')
+    const { chromium } = await import(pathToFileURL(tools).href)
     browser = await chromium.launch({ channel: 'msedge', headless: true })
     const shots = path.join(root, 'gui-test-screenshots', process.env.VISUAL_RUN ?? 'visual-repair')
     await fs.mkdir(shots, { recursive: true })
@@ -43,63 +49,65 @@ if (process.argv.includes('--serve')) {
     const images = []
     const checks = []
     const check = (ok, label, details) => { checks.push({ ok, label, ...(details ? { details } : {}) }); if (!ok) console.error(`FAIL: ${label}${details ? ` ${JSON.stringify(details)}` : ''}`) }
-    const checkPopover = async (label) => {
-      const geometry = await page.locator('.meta-info-pop').evaluate(async (el) => {
-        // reduced-motion 把全局过渡压成 0.01ms 微过渡：placeInfoPopover 落定宽度后的首次测量
-        // 仍会返回起点几何（带 dock 时 420 而非 406），在过渡窗口内断言必然误判。这里先等几何
-        // 收敛——rect 连续两帧不变且宽度达到内联目标值——再测量；等不到就抛错，绝不放行。
-        const inlineWidth = parseFloat(el.style.width)
-        const settled = await new Promise((resolve) => {
-          let previous = ''
-          let frames = 0
-          const tick = () => {
-            const rect = el.getBoundingClientRect()
-            const snapshot = JSON.stringify(rect.toJSON())
-            if (Math.abs(rect.width - inlineWidth) <= 0.5 && snapshot === previous) { resolve(true); return }
-            previous = snapshot
-            if (++frames >= 120) { resolve(false); return }
-            requestAnimationFrame(tick)
-          }
-          requestAnimationFrame(tick)
-        })
-        if (!settled) throw new Error(`popover geometry did not settle to inline width ${inlineWidth} within 120 frames`)
-        const pop = el.getBoundingClientRect()
-        const detail = el.closest('.detail-left').getBoundingClientRect()
-        const sidebar = document.querySelector('.sidebar').getBoundingClientRect()
-        const visible = el.contains(document.elementFromPoint(pop.x + pop.width / 2, pop.y + Math.min(40, pop.height / 2)))
-        const blocked = [...document.querySelectorAll('.sidebar .nav button')].filter((button) => {
-          const r = button.getBoundingClientRect()
-          return !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
-        }).map((button) => button.textContent.trim())
-        return { left: pop.left, right: pop.right, top: pop.top, bottom: pop.bottom, detailLeft: detail.left, detailRight: detail.right, sidebarRight: sidebar.right, viewportHeight: innerHeight, visible, blocked }
+    // 任务详情 = .wb-shell（左树 + .wb-stage 主舞台 + #wb-right-drawer 右侧检视抽屉，内嵌 .side-dock.is-embedded）。
+    // 断言全部基于类名/属性/几何关系，不依赖颜色、图标字符或像素。
+    const checkDrawerShell = async (label) => {
+      const geometry = await page.evaluate(() => {
+        const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } }
+        const shell = document.querySelector('.wb-shell')
+        const stage = document.querySelector('.wb-stage')
+        const drawer = document.querySelector('#wb-right-drawer')
+        const covered = [...drawer.querySelectorAll('button, input, select, textarea')]
+          .filter((el) => el.getClientRects().length && !el.disabled)
+          .filter((el) => {
+            const r = el.getBoundingClientRect()
+            if (r.width <= 0 || r.height <= 0) return false
+            const x = r.left + Math.min(10, r.width / 2)
+            const y = r.top + Math.min(10, r.height / 2)
+            if (x < 0 || x >= innerWidth || y < 0 || y >= innerHeight) return false
+            return !el.contains(document.elementFromPoint(x, y))
+          })
+          .map((el) => el.textContent.trim() || el.getAttribute('aria-label') || 'control')
+        // >1160px 抽屉是 flex 兄弟（并排）；≤1160px 转为覆盖在舞台右缘上的悬浮层（workbench.css 媒体查询）
+        return { overlay: innerWidth <= 1160, drawer: box(drawer), stage: box(stage), shell: box(shell), overflow: shell.scrollWidth - shell.clientWidth, viewportWidth: innerWidth, viewportHeight: innerHeight, covered }
       })
-      check(geometry.left >= geometry.detailLeft + 7 && geometry.right <= geometry.detailRight - 7, `${label}: information popover stays inside detail column`, geometry)
-      check(geometry.left >= geometry.sidebarRight && geometry.blocked.length === 0, `${label}: information popover leaves sidebar navigation clickable`, geometry)
-      check(geometry.visible && geometry.top >= 0 && geometry.bottom <= geometry.viewportHeight + 1, `${label}: information popover is visible within viewport`, geometry)
+      if (geometry.overlay) {
+        check(geometry.drawer.right >= geometry.stage.right - 1 && geometry.drawer.left >= geometry.stage.left && geometry.drawer.right <= geometry.viewportWidth + 1, `${label}: drawer overlays the stage's right edge without covering it all`, geometry)
+      } else {
+        check(geometry.drawer.left >= geometry.stage.right - 1, `${label}: drawer sits beside the stage instead of overlapping it`, geometry)
+      }
+      check(geometry.drawer.right <= geometry.viewportWidth + 1 && geometry.drawer.top >= 0 && geometry.drawer.bottom <= geometry.viewportHeight + 1, `${label}: drawer stays inside the viewport`, geometry)
+      check(geometry.drawer.width >= 310 && geometry.stage.width >= 355 && geometry.overflow <= 1, `${label}: stage and drawer fit without horizontal overflow`, geometry)
+      check(geometry.covered.length === 0, `${label}: drawer controls stay hit-testable`, geometry)
     }
-    const checkDockRow = async (label, parentTop) => {
-      const geometry = await page.locator('.dock-tab-row.is-active').evaluate((el) => {
+    const checkDockRow = async (label, readingTop) => {
+      const geometry = await page.locator('.dock-tab-row.is-active').evaluate((el, expected) => {
         const row = el.getBoundingClientRect()
         const strip = el.closest('.dock-tabs')
         const bounds = strip.getBoundingClientRect()
         const close = el.querySelector('.dock-tab-close').getBoundingClientRect()
-        return { rowLeft: row.left, rowRight: row.right, stripLeft: bounds.left, stripRight: bounds.right, closeLeft: close.left, closeRight: close.right, closeWidth: close.width, overflowing: strip.scrollWidth > strip.clientWidth, parentTop: el.closest('.detail').scrollTop }
-      })
+        const log = document.querySelector('.wb-stage-body .log.chat')
+        return { rowLeft: row.left, rowRight: row.right, stripLeft: bounds.left, stripRight: bounds.right, closeLeft: close.left, closeRight: close.right, closeWidth: close.width, overflowing: strip.scrollWidth > strip.clientWidth, readingTop: log ? log.scrollTop : expected }
+      }, readingTop)
       check(geometry.overflowing, `${label}: fixture has genuine tab overflow`)
       check(geometry.rowLeft >= geometry.stripLeft - 1 && geometry.rowRight <= geometry.stripRight + 1, `${label}: entire active tab row is visible`, geometry)
       check(geometry.closeWidth > 0 && geometry.closeLeft >= geometry.stripLeft - 1 && geometry.closeRight <= geometry.stripRight + 1, `${label}: active tab close button is fully visible`, geometry)
-      check(geometry.parentTop === parentTop, `${label}: parent task scroll position is preserved`, geometry)
+      check(geometry.readingTop === readingTop, `${label}: reading scroll position is preserved`, geometry)
     }
-    const checkDockColumns = async (label) => {
-      const geometry = await page.locator('.detail').evaluate((detail) => {
-        const bounds = detail.getBoundingClientRect()
-        const left = detail.querySelector('.detail-left').getBoundingClientRect()
-        const dock = detail.querySelector('.side-dock').getBoundingClientRect()
-        return { top: bounds.top, bottom: bounds.bottom, right: bounds.right, leftWidth: left.width, leftRight: left.right, dockLeft: dock.left, dockTop: dock.top, dockBottom: dock.bottom, dockRight: dock.right, dockWidth: dock.width, overflow: detail.scrollWidth - detail.clientWidth }
-      })
-      check(Math.abs(geometry.dockTop - geometry.top) < 1 && geometry.dockLeft >= geometry.leftRight - 1, `${label}: dock stays beside the task instead of below it`, geometry)
-      check(geometry.leftWidth >= 339 && geometry.dockWidth >= 279 && geometry.dockRight <= geometry.right + 1 && geometry.overflow <= 1, `${label}: both columns fit without horizontal overflow`, geometry)
-      check(geometry.dockBottom <= geometry.bottom + 1, `${label}: dock remains within the task viewport`, geometry)
+    const popupFits = async (selector) => page.locator(selector).evaluate((popup) => {
+      const box = popup.getBoundingClientRect()
+      return box.left >= 0 && box.right <= innerWidth + 1 && box.top >= 0 && box.bottom <= innerHeight + 1
+        && [...popup.querySelectorAll('button')].every((button) => { const r = button.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right + 1 && button.scrollWidth <= button.clientWidth + 1 })
+    })
+    const openPropsDrawer = async () => {
+      await page.locator('.wb-drawer-pill').filter({ hasText: '属性' }).click()
+      await page.waitForSelector('.wb-drawer-props')
+    }
+    const closeDrawer = async () => {
+      if (await page.locator('#wb-right-drawer').count()) {
+        await page.locator('.wb-drawer-close').click()
+        await page.waitForSelector('#wb-right-drawer', { state: 'detached' })
+      }
     }
     for (const width of [1440, 980]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
@@ -116,10 +124,12 @@ if (process.argv.includes('--serve')) {
             const selectors = { issues: '.workspace-card', agents: '.tm-section-head', subscriptions: '.us-danger-banner, .us-sub', usage: '.us-hero', skills: '.ext-tabs', board: '.board-toolbar', automation: '.automation-content', settings: '.settings-layout' }
             const content = document.querySelector(selectors[view])
             const preceding = view === 'issues' ? document.querySelector('.issue-open-strip') ?? header : header
-            return { h1s: [...document.querySelectorAll('main h1')].filter((el) => el.getClientRects().length).length, font: s.fontSize, weight: s.fontWeight, leading: s.lineHeight, header: rect(header), title: rect(title), main: rect(document.querySelector('main')), contentGap: content ? rect(content).y - (rect(preceding).y + rect(preceding).h) : null, texture: getComputedStyle(document.querySelector('main > :last-child')).backgroundImage !== 'none', overflow: document.querySelector('main').scrollWidth - document.querySelector('main').clientWidth, clipped: [...header.querySelectorAll('button')].filter((el) => el.getClientRects().length && !el.disabled).filter((el) => { const r = el.getBoundingClientRect(); return r.right > innerWidth + 1 || r.left < 0 || r.bottom > innerHeight }).map((el) => el.textContent.trim()) }
+            // 页头是容器查询驱动（page-header.css）：容器 ≤760px 时 padding 24→16px，标题偏移随之 52→44
+            const expectedInset = document.querySelector('main').clientWidth <= 760 ? 44 : 52
+            return { expectedInset, h1s: [...document.querySelectorAll('main h1')].filter((el) => el.getClientRects().length).length, font: s.fontSize, weight: s.fontWeight, leading: s.lineHeight, header: rect(header), title: rect(title), main: rect(document.querySelector('main')), contentGap: content ? rect(content).y - (rect(preceding).y + rect(preceding).h) : null, texture: getComputedStyle(document.querySelector('main > :last-child')).backgroundImage !== 'none', overflow: document.querySelector('main').scrollWidth - document.querySelector('main').clientWidth, clipped: [...header.querySelectorAll('button')].filter((el) => el.getClientRects().length && !el.disabled).filter((el) => { const r = el.getBoundingClientRect(); return r.right > innerWidth + 1 || r.left < 0 || r.bottom > innerHeight }).map((el) => el.textContent.trim()) }
           }, view)
           check(info.header.h === 72, `${width}/${theme}/${view}: 72px page header`)
-          check(Math.abs(info.title.x - info.main.x - (width === 1440 ? 52 : 44)) < 1, `${width}/${theme}/${view}: aligned title`)
+          check(Math.abs(info.title.x - info.main.x - info.expectedInset) < 1, `${width}/${theme}/${view}: aligned title`)
           check(info.contentGap !== null && info.contentGap >= 0 && info.contentGap <= 40, `${width}/${theme}/${view}: content begins beneath header, no decorative spacer`)
           check(info.texture, `${width}/${theme}/${view}: background texture rendered`)
           metrics.push({ width, theme, view, ...info })
@@ -128,33 +138,39 @@ if (process.argv.includes('--serve')) {
           await page.locator('.view-header').screenshot({ path: path.join(shots, `header-${name}`) })
           images.push({ width, theme, view, name })
         }
+        // —— 任务详情：wb-stage 主舞台 + 右侧检视抽屉 ——
         await page.evaluate(() => { const { ui, mock } = window.__visual; ui.setTasks(mock.store.tasks); ui.openTask('visual-0') })
-        await page.waitForSelector('.detail-left > .view-header')
-        await page.locator('#detail-tab-log').click()
+        await page.waitForSelector('.wb-stage .task-title-text')
+        await page.locator('.wb-stage-body .bubble.user').waitFor()
         const detailCanvas = await page.evaluate(() => ({
-          promptPosition: getComputedStyle(document.querySelector('.bubble.user')).position,
-          detail: getComputedStyle(document.querySelector('.detail')).backgroundColor,
-          content: getComputedStyle(document.querySelector('.detail-main')).backgroundColor
+          promptPosition: getComputedStyle(document.querySelector('.wb-stage-body .bubble.user')).position,
+          stage: getComputedStyle(document.querySelector('.wb-stage')).backgroundColor,
+          body: getComputedStyle(document.querySelector('.wb-stage-body')).backgroundColor
         }))
         check(detailCanvas.promptPosition !== 'sticky' && detailCanvas.promptPosition !== 'fixed', `${width}/${theme}: user bubbles stay in the scrolling flow`, detailCanvas)
-        check(detailCanvas.detail === 'rgba(0, 0, 0, 0)' && detailCanvas.content === 'rgba(0, 0, 0, 0)', `${width}/${theme}: detail content exposes the shared background canvas`, detailCanvas)
-        check(await page.locator('.title-edit').evaluate((el) => getComputedStyle(el).opacity === '1'), `${width}/${theme}: rename button visible`)
-        const scrollBefore = await page.locator('.detail').evaluate((el) => el.scrollTop)
+        check(detailCanvas.stage === 'rgba(0, 0, 0, 0)' && detailCanvas.body === 'rgba(0, 0, 0, 0)', `${width}/${theme}: detail content exposes the shared background canvas`, detailCanvas)
+        check(await page.locator('.wb-stage .title-edit').evaluate((el) => getComputedStyle(el).opacity === '1'), `${width}/${theme}: rename button visible`)
+        const readingTop = await page.locator('.wb-stage-body .log.chat').evaluate((el) => el.scrollTop)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-detail.png`) })
-        await page.locator('.meta-info-btn').click()
-        await checkPopover(`${width}/${theme}/without-dock`)
+        // 属性与元数据抽屉（原「任务信息弹层」的信息现在住在这里）
+        await openPropsDrawer()
+        await checkDrawerShell(`${width}/${theme}/props-drawer`)
+        const promptFits = await page.locator('.wb-drawer-props .meta-info-prompt').evaluate((el) => {
+          const box = el.closest('#wb-right-drawer').getBoundingClientRect()
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.left >= box.left - 1 && r.right <= box.right + 1 && el.scrollWidth <= el.clientWidth + 1
+        })
+        check(promptFits, `${width}/${theme}: raw prompt stays inside the drawer without clipping`)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-information.png`) })
-        await page.keyboard.press('Escape')
+        await closeDrawer()
+        // 分屏对照：dock 项展开抽屉并内嵌 SideDock
         await page.evaluate(() => window.__visual.ui.dock.open({ id: 'preview-file', kind: 'file', title: 'PageHeader.tsx', payload: { taskId: 'visual-0', file: 'src/renderer/src/ui/PageHeader.tsx', diff: '@@ -100,2 +100,2 @@\n-old heading\n+shared heading\n context', additions: 1, deletions: 1 } }))
-        await page.waitForSelector('.side-dock')
+        await page.waitForSelector('#wb-right-drawer .side-dock')
         await page.waitForTimeout(100)
-        check(await page.locator('.detail').evaluate((el, top) => el.scrollTop === top, scrollBefore), `${width}/${theme}: opening dock preserves task header position`)
-        await checkDockColumns(`${width}/${theme}/open`)
+        check(await page.locator('.wb-stage-body .log.chat').evaluate((el, top) => el.scrollTop === top, readingTop), `${width}/${theme}: opening the drawer keeps the reading position`)
+        await checkDrawerShell(`${width}/${theme}/dock-open`)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-dock.png`) })
-        await page.locator('.meta-info-btn').click()
-        await checkPopover(`${width}/${theme}/with-dock`)
-        await page.keyboard.press('Escape')
-        const parentTop = await page.locator('.detail').evaluate((el) => el.scrollTop)
+        const parentTop = await page.locator('.wb-stage-body .log.chat').evaluate((el) => el.scrollTop)
         await page.evaluate(() => {
           for (let i = 0; i < 8; i++) window.__visual.ui.dock.open({ id: `overflow-${i}`, kind: 'file', title: `LongFileNameForTabOverflow-${i}.tsx`, payload: { taskId: 'visual-0', file: `src/LongFileNameForTabOverflow-${i}.tsx`, content: 'export const ready = true' } })
         })
@@ -168,43 +184,39 @@ if (process.argv.includes('--serve')) {
         await page.waitForTimeout(100)
         await checkDockRow(`${width}/${theme}/keyboard-last-tab`, parentTop)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-many-tabs.png`) })
-        await page.locator('.detail').evaluate((el, top) => { el.scrollTop = top }, parentTop)
+        await page.locator('.wb-stage-body .log.chat').evaluate((el, top) => { el.scrollTop = top }, parentTop)
         await page.evaluate(() => { for (let i = 0; i < 8; i++) window.__visual.ui.dock.close(`overflow-${i}`, { rootId: 'visual-0' }) })
-        await page.locator('.dock-splitter').focus()
-        await page.keyboard.press('Home')
-        await checkDockColumns(`${width}/${theme}/maximum-width`)
-        if (width === 980) {
-          await page.setViewportSize({ width: 967, height: 560 })
-          await page.waitForTimeout(100)
-          await checkDockColumns(`${width}/${theme}/window-frame-inset`)
-          await page.setViewportSize({ width, height: 560 })
-        }
-        await page.keyboard.press('End')
-        await checkDockColumns(`${width}/${theme}/minimum-width`)
-        await page.keyboard.press('Enter')
         await page.evaluate(() => window.__visual.ui.dock.close('preview-file', { rootId: 'visual-0' }))
-        check(await page.locator('.detail-left').evaluate((el) => Math.abs(el.getBoundingClientRect().width - el.closest('.detail').getBoundingClientRect().width) < 1), `${width}/${theme}: closing dock restores the full task width`)
+        await closeDrawer()
+        check(await page.locator('.wb-stage').evaluate((el) => Math.abs(el.getBoundingClientRect().right - el.closest('.wb-shell').getBoundingClientRect().right) < 1), `${width}/${theme}: closing the drawer restores the full stage width`)
       }
     }
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.locator('.meta-info-btn').click()
+    await openPropsDrawer()
     await page.setViewportSize({ width: 980, height: 560 })
     await page.waitForTimeout(150)
-    await checkPopover('resize-while-open/980')
+    await checkDrawerShell('resize-while-open/980')
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.waitForTimeout(150)
-    const hit = await page.locator('.meta-info-pop').evaluate((el) => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + Math.min(60, r.height / 2))) })
-    check(hit, 'Task information popover is painted above content and is not clipped')
-    await page.keyboard.press('Escape')
-    await page.locator('.title-edit').click()
-    await page.locator('.title-edit-input').fill('验证超长任务标题：统一页面布局、视觉层级、背景纹理以及侧边预览开启后的标题和操作可达性')
-    await page.locator('.title-edit-input').press('Enter')
+    const hit = await page.locator('#wb-right-drawer').evaluate((el) => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + Math.min(60, r.height / 2))) })
+    check(hit, 'Right drawer is painted above content and is not clipped')
+    await closeDrawer()
+    await page.locator('.wb-stage .title-edit').click()
+    await page.locator('.wb-stage .title-edit-input').fill('验证超长任务标题：统一页面布局、视觉层级、背景纹理以及侧边预览开启后的标题和操作可达性')
+    await page.locator('.wb-stage .title-edit-input').press('Enter')
     await page.evaluate(() => window.__visual.mock.fireTaskUpdated('visual-0'))
     await page.locator('.task-title-text').filter({ hasText: '验证超长任务标题' }).waitFor()
     await page.setViewportSize({ width: 980, height: 560 })
     await page.waitForTimeout(150)
-    const longTitle = await page.locator('.task-title-text').evaluate((el) => { const r = el.getBoundingClientRect(); return r.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1 })
-    check(longTitle, 'Long task title wraps without clipping or horizontal overflow')
+    const longTitle = await page.evaluate(() => {
+      const title = document.querySelector('.wb-stage .task-title-text')
+      const r = title.getBoundingClientRect()
+      return { right: r.right, left: r.left, viewportWidth: innerWidth, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }
+    })
+    check(longTitle.right <= longTitle.viewportWidth + 1 && longTitle.left >= 0 && longTitle.overflow <= 1, 'Long task title truncates inside the stage header without horizontal overflow', longTitle)
+    await page.locator('.wb-stage .title-edit').click()
+    check(await page.locator('.wb-stage .title-edit-input').inputValue() === '验证超长任务标题：统一页面布局、视觉层级、背景纹理以及侧边预览开启后的标题和操作可达性', 'Renaming keeps the full long title editable')
+    await page.locator('.wb-stage .title-edit-input').press('Escape')
     await page.screenshot({ path: path.join(shots, '980-dark-long-title.png') })
 
     await page.evaluate(() => {
@@ -261,7 +273,7 @@ if (process.argv.includes('--serve')) {
     await page.keyboard.press('Escape')
 
     await page.evaluate(() => {
-      const { ui, mock } = window.__visual
+      const { mock, ui } = window.__visual
       const child = mock.seedTask({ id: 'approval-worker', title: '需要权限的子任务', prompt: 'Permission fixture', status: 'running' })
       child.parentTaskId = 'visual-0'
       mock.fireTaskUpdated(child.id)
@@ -275,13 +287,14 @@ if (process.argv.includes('--serve')) {
           { optionId: 'deny', name: '拒绝', response: { decision: 'deny' } }
         ]
       }]
+      ui.navigate('board')
     })
     for (const width of [1440, 980]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
       for (const theme of ['light', 'dark']) {
         await page.evaluate(async (theme) => { await window.agentdeck.settings.set({ theme }); window.__visual.ui.navigate('board') }, theme)
         await page.locator('.board-page').waitFor()
-        await page.evaluate(() => { window.__visual.ui.openTask('visual-0'); window.__visual.ui.dock.open({ id: 'task:approval-worker', kind: 'task', title: '需要权限的子任务', payload: { taskId: 'approval-worker' } }) })
+        await page.evaluate(() => { window.__visual.ui.openTask('visual-0'); window.__visual.ui.dock.open({ id: 'task:approval-worker', kind: 'task', title: '需要权限的子任务', payload: { taskId: 'approval-worker' } }, { rootId: 'visual-0' }) })
         await page.locator('.worker-pane .permission-banner').waitFor()
         const approvals = await page.locator('.permission-banner').evaluateAll((banners) => banners.map((banner) => {
           const bounds = banner.getBoundingClientRect()
@@ -294,6 +307,7 @@ if (process.argv.includes('--serve')) {
         await page.locator('.worker-pane .permission-banner').scrollIntoViewIfNeeded()
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-permissions.png`) })
         await page.evaluate(() => window.__visual.ui.dock.close('task:approval-worker', { rootId: 'visual-0' }))
+        await closeDrawer()
       }
     }
     await page.evaluate(() => {
@@ -310,12 +324,6 @@ if (process.argv.includes('--serve')) {
         minutes: [{ round: 2, summary: '验收方案已确认', decisions: [], objections: [], openQuestions: [], actionItems: [{ title: '核对长路径与窄窗口下的操作可达性', ownerAgentId: 'lead', acceptance: ['类型检查和构建通过', '全部必要操作均可在最小窗口中完成，长文本不能覆盖后续内容'], approval: 'pending', taskId: 'visual-1' }] }],
         noProgress: 0, noProgressCap: 2, failures: 0, pendingChairNotes: [], stopReason: 'converged', createdAt: now, updatedAt: now
       }]
-      window.agentdeck.meetings.approveAction = async () => { window.__workflowMutations++; return { ok: true } }
-    })
-    const popupFits = async (selector) => page.locator(selector).evaluate((popup) => {
-      const box = popup.getBoundingClientRect()
-      return box.left >= 0 && box.right <= innerWidth + 1 && box.top >= 0 && box.bottom <= innerHeight + 1
-        && [...popup.querySelectorAll('button')].every((button) => { const r = button.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right + 1 && button.scrollWidth <= button.clientWidth + 1 })
     })
     for (const width of [1440, 980]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
@@ -323,124 +331,154 @@ if (process.argv.includes('--serve')) {
         await page.evaluate(async (theme) => { await window.agentdeck.settings.set({ theme }); window.__visual.ui.navigate('board') }, theme)
         await page.locator('.board-page').waitFor()
         await page.evaluate(() => window.__visual.ui.openTask('visual-0'))
-        await page.locator('.float-chip.is-goal').click()
-        await page.locator('.goal-panel').waitFor()
-        check(await popupFits('.float-window'), `${width}/${theme}: goal controls fit the floating window`)
+        await page.waitForSelector('.wb-stage')
+        if (width === 980) {
+          // ≤1040 且任务树展开时最挤：refine.css 会把抽屉按钮等收成图标，标题必须仍然可读。
+          const titleWidth = await page.locator('.wb-stage .wb-stage-title').evaluate((el) => Math.round(el.getBoundingClientRect().width))
+          check(titleWidth >= 40, `${width}/${theme}: task title stays legible beside the header action bar`, { titleWidth })
+        }
+        // 目标模式：主舞台全宽视图（原浮窗已改为 GoalStage）
+        await page.evaluate(() => window.__visual.ui.focusStageNode('visual-0', 'goal'))
+        await page.locator('.wb-goal-hero').waitFor()
+        check(await popupFits('.wb-goal-hero'), `${width}/${theme}: goal controls fit the stage`)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-goal.png`) })
-        await page.locator('.goal-panel [title^="取消目标"]').click()
+        await page.locator('.wb-goal-actions [title="停止并取消目标"]').click()
+        await page.locator('.confirm-dialog').waitFor()
         check(await popupFits('.confirm-dialog'), `${width}/${theme}: goal cancellation consequence fits the dialog`)
         await page.locator('.confirm-dialog').getByRole('button', { name: '取消', exact: true }).click()
-        await page.keyboard.press('Escape')
+        check(await page.evaluate(() => window.__workflowMutations === 0), `${width}/${theme}: cancelling confirmations makes no execution calls`)
+        await page.evaluate(() => window.__visual.ui.focusStageNode('visual-0', null))
+        // 会议：/meeting 唤起浮窗；会议详情在主舞台内嵌呈现（MeetingDetail embedded）
         await page.locator('.followup textarea').fill('/meeting')
         await page.locator('.followup textarea').press('Enter')
-        await page.locator('.meeting-action-item').waitFor()
-        check(await popupFits('.float-window'), `${width}/${theme}: meeting action context and approval controls fit`)
+        await page.locator('.float-window .meeting-panel .mc-card').waitFor()
+        check(await popupFits('.float-window'), `${width}/${theme}: meeting card and controls fit the floating window`)
         await page.screenshot({ path: path.join(shots, `${width}-${theme}-meeting.png`) })
-        await page.locator('.float-window').getByRole('button', { name: '批准并开始执行', exact: true }).click()
-        check(await popupFits('.confirm-dialog'), `${width}/${theme}: approval consequence fits the dialog`)
-        await page.screenshot({ path: path.join(shots, `${width}-${theme}-meeting-approval.png`) })
-        await page.locator('.confirm-dialog').getByRole('button', { name: '取消', exact: true }).click()
-        check(await page.evaluate(() => window.__workflowMutations === 0), `${width}/${theme}: cancelling confirmations makes no execution calls`)
         await page.keyboard.press('Escape')
+        await page.evaluate(() => window.__visual.ui.focusStageNode('visual-0', 'meeting:visual-meeting'))
+        await page.locator('.wb-stage-body [data-meeting-detail]').waitFor()
+        const actionFits = await page.evaluate(() => {
+          const stage = document.querySelector('.wb-stage').getBoundingClientRect()
+          const items = [...document.querySelectorAll('[data-action-item]')]
+          return { count: items.length, fit: items.every((item) => { const r = item.getBoundingClientRect(); return r.width > 0 && r.left >= stage.left - 1 && r.right <= stage.right + 1 && item.scrollWidth <= item.clientWidth + 1 }), overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }
+        })
+        check(actionFits.count === 1 && actionFits.fit && actionFits.overflow <= 1, `${width}/${theme}: meeting action items fit the stage without clipping`, actionFits)
+        await page.screenshot({ path: path.join(shots, `${width}-${theme}-meeting-detail.png`) })
+        await page.evaluate(() => window.__visual.ui.focusStageNode('visual-0', null))
       }
     }
+    await page.setViewportSize({ width: 1440, height: 900 })
     await page.evaluate(() => {
       const { mock, ui } = window.__visual
       const start = Date.now() - 120000
-      window.__workerStart = start
       window.agentdeck.goals.list = async () => []
       window.agentdeck.meetings.list = async () => []
+      window.agentdeck.tasks.events = async (id) => id === 'visual-0' ? [
+        { seq: 1, ts: start, kind: 'user', text: 'Long-response scroll regression' },
+        { seq: 2, ts: start + 1, kind: 'final', text: Array.from({ length: 80 }, (_, i) => `Response paragraph ${i}`).join('\n\n') }
+      ] : [{ seq: 1, ts: start + 90000, kind: 'final', text: mock.store.tasks.find((task) => task.id === id)?.result ?? 'Worker output' }]
       for (let i = 0; i < 7; i++) {
         const task = mock.seedTask({ id: `feedback-worker-${i}`, title: `队员 ${i + 1}：检查多回合任务在窄窗口下的结果和状态展示`, prompt: `worker-${i}`, status: 'done' })
-        Object.assign(task, { parentTaskId: 'visual-0', workerIndex: i + 1, createdAt: i === 6 ? start - 1000 : start + (i < 2 ? 5000 + i * 1000 : 65000 + i * 1000), result: `Worker result ${i + 1}` })
+        Object.assign(task, { parentTaskId: 'visual-0', workerIndex: i + 1, result: `Worker result ${i + 1}` })
         mock.fireTaskUpdated(task.id)
       }
       ui.setTasks(mock.store.tasks)
-      window.agentdeck.tasks.events = async (id) => id === 'visual-0' ? [
-        { seq: 1, ts: start, kind: 'user', text: 'First round prompt' },
-        { seq: 2, ts: start + 10000, kind: 'final', text: 'First round result' },
-        { seq: 3, ts: start + 60000, kind: 'user', text: 'Second round prompt' },
-        { seq: 4, ts: start + 90000, kind: 'text', text: 'Second round progress' }
-      ] : [{ seq: 1, ts: start + 90000, kind: 'final', text: mock.store.tasks.find((task) => task.id === id)?.result ?? 'Worker output' }]
-    })
-    for (const width of [1440, 980]) {
-      await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
-      for (const theme of ['light', 'dark']) {
-        await page.evaluate(async (theme) => {
-          await window.agentdeck.settings.set({ theme })
-          const { mock, ui } = window.__visual
-          mock.store.tasks.find((task) => task.id === 'visual-0').status = 'running'
-          for (let i = 0; i < 7; i++) {
-            const task = mock.store.tasks.find((item) => item.id === `feedback-worker-${i}`)
-            task.status = ['done', 'failed', 'running', 'queued', 'queued', 'done', 'done'][i]
-            task.parked = i === 4
-            mock.fireTaskUpdated(task.id)
-          }
-          mock.fireTaskUpdated('visual-0')
-          ui.navigate('board')
-        }, theme)
-        await page.locator('.board-page').waitFor()
-        await page.evaluate(() => window.__visual.ui.openTask('visual-0'))
-        await page.locator('.worker-overview-trigger').waitFor()
-        check(await page.locator('#detail-tab-log').getAttribute('aria-selected') === 'true', `${width}/${theme}: execution records are the default detail view`)
-        check(await page.locator('.detail-main .tab-primary').count() === 2 && await page.locator('.detail-main .tab-secondary').count() === 2, `${width}/${theme}: history and result use compact secondary view controls`)
-        const readingBox = () => page.locator('.detail-main').evaluate((element) => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height } })
-        const beforeWorkers = await readingBox()
-        await page.locator('.worker-overview-trigger').click()
-        await page.locator('.worker-overview').waitFor()
-        const afterWorkers = await readingBox()
-        check(Object.keys(beforeWorkers).every((key) => Math.abs(beforeWorkers[key] - afterWorkers[key]) <= 1), `${width}/${theme}: worker window does not resize or move the reading area`, { beforeWorkers, afterWorkers })
-        check(await popupFits('.float-window'), `${width}/${theme}: worker overview fits the viewport`)
-        const roundNames = await page.locator('.worker-round-head > strong').allTextContents()
-        check(roundNames.includes('回合 1') && roundNames.includes('回合 2') && roundNames.includes('未分类记录'), `${width}/${theme}: workers retain distinct turn and unknown groups`, roundNames)
-        await page.screenshot({ path: path.join(shots, `${width}-${theme}-worker-rounds.png`) })
-        await page.evaluate(() => {
-          const { mock } = window.__visual
-          for (const task of mock.store.tasks.filter((task) => task.parentTaskId === 'visual-0')) { task.status = 'done'; task.parked = false; mock.fireTaskUpdated(task.id) }
-        })
-        await page.waitForFunction(() => document.querySelectorAll('.worker-round-active [data-worker-id]').length === 0)
-        check(await page.locator('.worker-round-ended [data-worker-id^="feedback-worker-"]').count() === 7, `${width}/${theme}: the final finishing worker also moves into its ended group`)
-        check(await page.locator('.detail-main .workers-pane').count() === 0, `${width}/${theme}: no inline worker list consumes content space`)
-        await page.screenshot({ path: path.join(shots, `${width}-${theme}-workers-ended.png`) })
-        await page.locator('[data-worker-id="feedback-worker-5"]').click()
-        await page.locator('.worker-pane').waitFor()
-        check(await page.locator('.worker-pane').textContent().then((text) => text.includes('Worker result 6')), `${width}/${theme}: selecting a worker reaches its output`)
-        check(await page.locator('.worker-overview').count() === 0, `${width}/${theme}: selecting output dismisses the overview`)
-        await page.evaluate(() => {
-          const { mock, ui } = window.__visual
-          ui.dock.close('task:feedback-worker-5', { rootId: 'visual-0' })
-          const task = mock.store.tasks.find((task) => task.id === 'visual-0')
-          delete task.gitDiff; delete task.gitStat
-          mock.fireTaskUpdated(task.id)
-        })
-        await page.locator('#detail-tab-git').click()
-        check(await page.locator('.git-pane').getAttribute('data-snapshot-state') === 'executing', `${width}/${theme}: Git remains accessible before snapshot collection`)
-        await page.evaluate(() => { const { mock } = window.__visual; mock.store.tasks.find((task) => task.id === 'visual-0').status = 'done'; mock.fireTaskUpdated('visual-0') })
-        await page.waitForSelector('.git-pane[data-snapshot-state=unavailable]')
-        check(await page.locator('#detail-tab-git').isEnabled(), `${width}/${theme}: completed tasks without snapshots keep Git access`)
-        await page.screenshot({ path: path.join(shots, `${width}-${theme}-git-unavailable.png`) })
-      }
-    }
-    await page.evaluate(() => {
-      const now = Date.now()
-      window.agentdeck.tasks.events = async () => [
-        { seq: 1, ts: now, kind: 'user', text: 'Long-response scroll regression' },
-        { seq: 2, ts: now + 1, kind: 'final', text: Array.from({ length: 80 }, (_, i) => `Response paragraph ${i}`).join('\n\n') }
-      ]
-      window.__visual.ui.navigate('board')
+      const root = mock.store.tasks.find((task) => task.id === 'visual-0')
+      root.status = 'running'
+      delete root.gitDiff
+      delete root.gitStat
+      delete root.gitSnapshot
+      mock.fireTaskUpdated('visual-0')
+      ui.navigate('board')
     })
     await page.locator('.board-page').waitFor()
     await page.evaluate(() => window.__visual.ui.openTask('visual-0'))
-    await page.locator('#detail-tab-log').click()
-    const scrollLog = page.locator('.detail-main .log.chat')
+    await page.waitForSelector('.wb-stage .task-title-text')
+    const workerRows = await page.locator('.wb-mission-tree .wb-topo-row').count()
+    check(workerRows >= 7, 'Workers stay reachable in the mission tree', { workerRows })
+    check(await page.locator('.wb-stage-body .workers-pane').count() === 0, 'No inline worker list consumes the reading column')
+    await page.locator('.wb-drawer-pill').filter({ hasText: '文件' }).click()
+    await page.waitForSelector('.wb-drawer-files .git-pane')
+    check(await page.locator('.wb-drawer-files .git-pane').getAttribute('data-snapshot-state') === 'executing', 'Git remains accessible before snapshot collection')
+    await page.evaluate(() => { const { mock } = window.__visual; mock.store.tasks.find((task) => task.id === 'visual-0').status = 'done'; mock.fireTaskUpdated('visual-0') })
+    await page.waitForSelector('.git-pane[data-snapshot-state=unavailable]')
+    check(await page.locator('.wb-drawer-pill').filter({ hasText: '文件' }).isEnabled() && await page.locator('.wb-drawer-files .git-pane').isVisible(), 'Completed tasks without snapshots keep Git access')
+    await page.screenshot({ path: path.join(shots, 'git-unavailable.png') })
+    await closeDrawer()
+    await page.evaluate(() => window.__visual.ui.dock.open({ id: 'task:feedback-worker-0', kind: 'task', title: '队员 1：检查多回合任务在窄窗口下的结果和状态展示', payload: { taskId: 'feedback-worker-0' } }, { rootId: 'visual-0' }))
+    await page.locator('.worker-pane').waitFor()
+    check(await page.locator('.worker-pane').textContent().then((text) => text.includes('Worker result 1')), 'Selecting a worker reaches its output in the split pane')
+    await page.evaluate(() => window.__visual.ui.dock.close('task:feedback-worker-0', { rootId: 'visual-0' }))
+    await closeDrawer()
+    await page.setViewportSize({ width: 980, height: 560 })
+    await page.waitForTimeout(150)
+    const scrollLog = page.locator('.wb-stage-body .log.chat')
     await scrollLog.evaluate((log) => { log.scrollTop = 0 })
     await page.waitForTimeout(100)
-    const promptBefore = await page.locator('.detail-main .bubble.user').evaluate((bubble) => bubble.getBoundingClientRect().top)
+    const promptBefore = await page.locator('.wb-stage-body .bubble.user').evaluate((bubble) => bubble.getBoundingClientRect().top)
     await scrollLog.evaluate((log) => { log.scrollTop = 180 })
     await page.waitForTimeout(100)
-    const promptAfter = await page.locator('.detail-main .bubble.user').evaluate((bubble) => bubble.getBoundingClientRect().top)
+    const promptAfter = await page.locator('.wb-stage-body .bubble.user').evaluate((bubble) => bubble.getBoundingClientRect().top)
     check(Math.abs(promptBefore - promptAfter - 180) <= 2, 'Scrolling long responses moves the user bubble by the full scroll distance', { promptBefore, promptAfter })
     await page.screenshot({ path: path.join(shots, '980-dark-user-bubble-scroll.png') })
+
+    // —— 五套主题 × 深浅：看板与设置页确认 skin 生效、无横向溢出、无页面错误 ——
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const skins = ['obsidian', 'deck', 'aurora', 'ink', 'ember']
+    const errorsBeforeSkins = errors.length
+    for (const skin of skins) {
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate(async ({ skin, theme }) => { await window.agentdeck.settings.set({ skin, theme }) }, { skin, theme })
+        await page.waitForTimeout(250)
+        for (const view of ['board', 'settings']) {
+          await page.evaluate((view) => window.__visual.ui.navigate(view), view)
+          await page.locator(view === 'board' ? '.board-page' : '.settings-layout').waitFor()
+          await page.waitForTimeout(150)
+          const state = await page.evaluate((theme) => ({
+            skin: document.documentElement.dataset.skin,
+            lightClass: document.documentElement.classList.contains('light'),
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            bodyOverflow: document.body.scrollWidth - document.body.clientWidth
+          }), theme)
+          check(state.skin === skin && state.lightClass === (theme === 'light'), `${skin}/${theme}/${view}: dataset.skin and theme class reflect the settings`, state)
+          check(state.overflow <= 1 && state.bodyOverflow <= 1, `${skin}/${theme}/${view}: page has no horizontal overflow`, state)
+          await page.screenshot({ path: path.join(shots, `skin-${skin}-${theme}-${view}.png`) })
+        }
+      }
+    }
+    check(errors.length === errorsBeforeSkins, 'Theme switching raises no page errors', { errors: errors.slice(errorsBeforeSkins) })
+
+    // —— 减少视效：独立页面（未开 reduced motion）验证运行态流光真的停用 ——
+    const calmErrors = []
+    const calmPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
+    calmPage.on('pageerror', (error) => { calmErrors.push(error.message); console.error(error.message) })
+    try {
+      await calmPage.goto(url)
+      await calmPage.waitForSelector('.view-header', { state: 'attached' })
+      await calmPage.evaluate(() => {
+        const { ui, mock } = window.__visual
+        ui.setTasks(mock.store.tasks)
+        ui.navigate('board')
+      })
+      await calmPage.locator('.board-card.fx-running').first().waitFor()
+      const fullEffects = await calmPage.locator('.board-card.fx-running').first().evaluate((el) => ({
+        effects: document.documentElement.dataset.effects,
+        animation: getComputedStyle(el, '::after').animationName
+      }))
+      check(fullEffects.effects === 'full' && fullEffects.animation !== 'none', 'With effects enabled the running card animates its signature glow', fullEffects)
+      await calmPage.evaluate(async () => { await window.agentdeck.settings.set({ calmEffects: true }) })
+      await calmPage.waitForTimeout(200)
+      const calm = await calmPage.locator('.board-card.fx-running').first().evaluate((el) => ({
+        effects: document.documentElement.dataset.effects,
+        animation: getComputedStyle(el, '::after').animationName
+      }))
+      check(calm.effects === 'calm' && calm.animation === 'none', 'Calm effects stop the running-card animation', calm)
+      check(calmErrors.length === 0, 'Calm-effects page raises no page errors', { errors: calmErrors })
+    } finally {
+      await calmPage.close()
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 })
     await fs.writeFile(path.join(shots, 'metrics.json'), JSON.stringify({ metrics, checks, errors }, null, 2))
     const ordered = pages.flatMap(([view]) => images.filter((item) => item.width === 1440 && item.view === view))
     const cells = await Promise.all(ordered.map(async (item) => `<figure><figcaption>${item.theme} / ${item.view}</figcaption><img src="data:image/png;base64,${(await fs.readFile(path.join(shots, item.name))).toString('base64')}"></figure>`))

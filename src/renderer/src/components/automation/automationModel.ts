@@ -18,9 +18,13 @@ export type SentencePart =
   | { kind: 'output' }
   | { kind: 'var'; key: string; mono?: boolean }
 
+/** 剧本快捷页签的标记种类：组件据此渲染图标，数据里不再带字符前缀 */
+export type PlaybookFavMark = 'pinned' | 'plain'
+
 export interface BuiltinPlaybookPreset {
   id: string
   favLabel: string
+  favMark: PlaybookFavMark
   name: string
   description: string
   meta: string
@@ -36,7 +40,8 @@ export const ACTIVE_WORKSPACE_TOKEN = '__active_workspace__'
 export const BUILTIN_PLAYBOOKS: readonly BuiltinPlaybookPreset[] = [
   {
     id: 'builtin:ship-gate',
-    favLabel: '★ 发版全检',
+    favLabel: '发版全检',
+    favMark: 'pinned',
     name: '发版前全量门禁与发布说明',
     description: '运行 typecheck、build、关键 smoke 门禁与设计/架构检查，生成发布说明',
     meta: '开箱剧本 · 发版门禁',
@@ -73,7 +78,8 @@ export const BUILTIN_PLAYBOOKS: readonly BuiltinPlaybookPreset[] = [
   },
   {
     id: 'builtin:risk-audit',
-    favLabel: '◇ 风险审计',
+    favLabel: '风险审计',
+    favMark: 'plain',
     name: '近期代码改动风险深度审计',
     description: '排查竞态条件、密钥字面量、边界缺口与跨进程越界风险',
     meta: '开箱剧本 · 竞态与安全',
@@ -110,7 +116,8 @@ export const BUILTIN_PLAYBOOKS: readonly BuiltinPlaybookPreset[] = [
   },
   {
     id: 'builtin:docs-drift',
-    favLabel: '◇ 文档巡检',
+    favLabel: '文档巡检',
+    favMark: 'plain',
     name: '架构文档与实现漂移校准',
     description: '对照源码与核心文档逐项核查模块边界、IPC 契约与目录清单',
     meta: '开箱剧本 · 免手写长 Prompt',
@@ -139,7 +146,8 @@ export const BUILTIN_PLAYBOOKS: readonly BuiltinPlaybookPreset[] = [
   },
   {
     id: 'builtin:arch-council',
-    favLabel: '◇ 架构会诊',
+    favLabel: '架构会诊',
+    favMark: 'plain',
     name: '重构前 3 视角脑内会诊',
     description: '多视角只读评估重构风险、不可打破契约与分阶段落地顺序',
     meta: '开箱剧本 · 只读多视角研判',
@@ -237,6 +245,7 @@ export type PlaybookItem =
     description: string
     meta: string
     favLabel: string
+    favMark: PlaybookFavMark
     prompt: string
     workdir: string
     agentId?: string
@@ -255,6 +264,7 @@ export type PlaybookItem =
     description: string
     meta: string
     favLabel: string
+    favMark: PlaybookFavMark
     prompt: string
     workdir: string
     agentId?: string
@@ -358,7 +368,8 @@ export function toPlaybookItem(item: Automation): PlaybookItem {
     name: item.name,
     description: item.description ?? '',
     meta: item.lastRunAt ? `最近运行 · ${formatRelativeShort(item.lastRunAt)}` : '自建剧本',
-    favLabel: `${item.pinned ? '★ ' : '◇ '}${item.name}`,
+    favLabel: item.name,
+    favMark: item.pinned ? 'pinned' : 'plain',
     prompt: item.prompt,
     workdir: item.workdir || ACTIVE_WORKSPACE_TOKEN,
     agentId: item.agentId,
@@ -380,6 +391,7 @@ export function builtinToPlaybookItem(preset: BuiltinPlaybookPreset): PlaybookIt
     description: preset.description,
     meta: preset.meta,
     favLabel: preset.favLabel,
+    favMark: preset.favMark,
     prompt: preset.prompt,
     workdir: ACTIVE_WORKSPACE_TOKEN,
     variables: preset.variables.map((v) => ({ ...v })),
@@ -500,24 +512,27 @@ export function formatDurationCompact(start?: number, end?: number): string {
   return `${m}m${s % 60}s`
 }
 
+export type RunStatusIconKind = 'dot' | 'check' | 'alert' | 'x' | 'ban' | 'pause'
+
 export function runStatusMeta(status?: AutomationRunStatus): {
   label: string
+  icon?: RunStatusIconKind
   pillClass: string
   tickClass: string
 } {
   switch (status) {
     case 'running':
-      return { label: '● 执行中', pillClass: 'run', tickClass: 't-run' }
+      return { label: '执行中', icon: 'dot', pillClass: 'run', tickClass: 't-run' }
     case 'ok':
-      return { label: '✓ 通过', pillClass: 'ok', tickClass: 't-ok' }
+      return { label: '通过', icon: 'check', pillClass: 'ok', tickClass: 't-ok' }
     case 'alert':
-      return { label: '! 异常告警', pillClass: 'warn', tickClass: 't-alert' }
+      return { label: '异常告警', icon: 'alert', pillClass: 'warn', tickClass: 't-alert' }
     case 'failed':
-      return { label: '✗ 执行失败', pillClass: 'err', tickClass: 't-fail' }
+      return { label: '执行失败', icon: 'x', pillClass: 'err', tickClass: 't-fail' }
     case 'skipped_no_change':
-      return { label: '⊘ 零消耗跳过', pillClass: '', tickClass: 't-skip' }
+      return { label: '零消耗跳过', icon: 'ban', pillClass: '', tickClass: 't-skip' }
     case 'skipped_quota_low':
-      return { label: '⏸ 配额熔断', pillClass: 'violet', tickClass: 't-quota' }
+      return { label: '配额熔断', icon: 'pause', pillClass: 'violet', tickClass: 't-quota' }
     default:
       return { label: '待触发', pillClass: '', tickClass: 't-skip' }
   }
@@ -526,6 +541,8 @@ export function runStatusMeta(status?: AutomationRunStatus): {
 export type PipelineNodeState = 'st-ok' | 'st-run' | 'st-stop' | 'st-warn' | 'st-err' | 'st-dead'
 export type PipelineLineState = 'ok' | 'active' | 'warn' | 'muted' | 'dead'
 
+export type PipelineGlyph = 'gate' | 'ban' | 'quota' | 'pause'
+
 export interface PipelineProjection {
   mode: 'live' | 'replay' | 'dryrun'
   statusKind: 'run' | 'ok' | 'alert' | 'failed' | 'skip' | 'quota' | 'idle' | 'paused'
@@ -533,8 +550,8 @@ export interface PipelineProjection {
   n2: PipelineNodeState
   n3: PipelineNodeState
   n4: PipelineNodeState
-  n2Glyph: string
-  n3Glyph: string
+  n2Glyph: PipelineGlyph
+  n3Glyph: PipelineGlyph
   n1Sub: string
   n2Sub: string
   n3Sub: string
@@ -584,8 +601,8 @@ export function projectPipelineState(params: {
       n2,
       n3,
       n4,
-      n2Glyph: stop === 'git_gate' || stop === 'workdir' ? '⊘' : '◇',
-      n3Glyph: stop === 'quota_guard' ? '⏸' : '◈',
+      n2Glyph: stop === 'git_gate' || stop === 'workdir' ? 'ban' : 'gate',
+      n3Glyph: stop === 'quota_guard' ? 'pause' : 'quota',
       n1Sub: patrol.enabled ? formatNextRunLabel(patrol) : '已暂停',
       n2Sub: dryRun.gitNote || formatGateLabel(patrol.changeGate),
       n3Sub: dryRun.quotaNote || formatQuotaLabel(patrol.quotaGuard),
@@ -613,8 +630,8 @@ export function projectPipelineState(params: {
         n2: 'st-dead',
         n3: 'st-dead',
         n4: 'st-dead',
-        n2Glyph: '◇',
-        n3Glyph: '◈',
+        n2Glyph: 'gate',
+        n3Glyph: 'quota',
         n1Sub: '已暂停 · 点击启用',
         n2Sub: patrol.workdir ? '门控待命' : '待配置工作区',
         n3Sub: formatQuotaLabel(patrol.quotaGuard),
@@ -643,8 +660,8 @@ export function projectPipelineState(params: {
       n2: isSkip ? 'st-stop' : 'st-ok',
       n3: isSkip ? 'st-dead' : isQuota ? 'st-warn' : 'st-ok',
       n4: shortCircuited ? 'st-dead' : isRunning ? 'st-run' : isFailed ? 'st-err' : 'st-ok',
-      n2Glyph: isSkip ? '⊘' : '◇',
-      n3Glyph: isQuota ? '⏸' : '◈',
+      n2Glyph: isSkip ? 'ban' : 'gate',
+      n3Glyph: isQuota ? 'pause' : 'quota',
       n1Sub: formatNextRunLabel(patrol),
       n2Sub: patrol.workdir ? formatGateShort(patrol.changeGate) : '未绑定目录',
       n3Sub: formatQuotaLabel(patrol.quotaGuard),
@@ -685,8 +702,8 @@ export function projectPipelineState(params: {
     n2: isSkip ? 'st-stop' : 'st-ok',
     n3: isSkip ? 'st-dead' : isQuota ? 'st-warn' : 'st-ok',
     n4: shortCircuited ? 'st-dead' : isRun ? 'st-run' : isFailed ? 'st-err' : 'st-ok',
-    n2Glyph: isSkip ? '⊘' : '◇',
-    n3Glyph: isQuota ? '⏸' : '◈',
+    n2Glyph: isSkip ? 'ban' : 'gate',
+    n3Glyph: isQuota ? 'pause' : 'quota',
     n1Sub: mode === 'replay' ? (formatShortClock(targetRun.startedAt) || '历史时刻') : formatNextRunLabel(patrol),
     n2Sub: targetRun.gitNote || (isSkip ? '未变化 · 零消耗跳过' : formatGateShort(patrol.changeGate)),
     n3Sub: isSkip ? '未检测' : (targetRun.quotaNote || formatQuotaLabel(patrol.quotaGuard)),

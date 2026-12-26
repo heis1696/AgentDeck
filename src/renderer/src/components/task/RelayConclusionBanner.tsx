@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, FastForward, HelpCircle, MessageSquare, PauseCircle } from 'lucide-react'
+import { AlertTriangle, Check, CheckCircle2, Circle, FastForward, HelpCircle, MessageSquare, PauseCircle } from 'lucide-react'
 import type { RelayConclusion } from '../../../../shared/family'
 import type { IssueStatus } from '../../../../shared/types'
 import { fmtTime } from '../../api'
@@ -155,7 +155,7 @@ export function RelayConclusionBanner({
           <span className="relay-phase-label">{copy.phaseLabel}：</span>
           {phases.map((phase) => (
             <span key={phase} className={`relay-phase-chip is-${copy.phaseKind}`}>
-              {copy.phaseMark && <span aria-hidden="true">{copy.phaseMark}</span>}
+              {copy.phaseKind === 'done' ? <Check size={11} aria-hidden="true" /> : <Circle size={11} aria-hidden="true" />}
               {phase}
             </span>
           ))}

@@ -100,12 +100,12 @@
 .code-filename { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .code-language { color: var(--text-dim); font-size: var(--text-micro); }
 .code-counts { display: inline-flex; gap: 5px; font-family: var(--font-mono); }
-.code-viewer button, .worker-pane-title button { padding: 4px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text-dim); font: inherit; cursor: pointer; }
+.code-viewer button, .worker-pane-title button { padding: 4px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--bg); color: var(--text-dim); font: inherit; cursor: pointer; }
 .code-viewer button:hover, .worker-pane-title button:hover { background: var(--bg-hover); color: var(--text); }
 .code-viewer button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .code-viewer button:disabled { opacity: .45; cursor: default; }
 .code-search { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 7px 10px; border-bottom: 1px solid var(--border); }
-.code-search input { flex: 1 1 110px; width: 100%; min-width: 70px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-inset); color: var(--text); padding: 5px 7px; font: inherit; }
+.code-search input { flex: 1 1 110px; width: 100%; min-width: 70px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--bg-inset); color: var(--text); padding: 5px 7px; font: inherit; }
 .code-search input:focus { outline: 1px solid var(--accent); }
 .code-search > span { color: var(--text-dim); font-size: var(--text-micro); white-space: nowrap; }
 .code-warning { padding: 8px 10px; background: var(--status-queued-bg); color: var(--warn); border-bottom: 1px solid var(--warn); line-height: 1.6; }
@@ -141,7 +141,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane-title h2 { flex: 1; min-width: 0; margin: 0; color: var(--text); font-size: var(--text-label); line-height: 1.5; overflow-wrap: anywhere; }
 .worker-pane-title button { display: grid; place-items: center; flex-shrink: 0; padding: 5px; }
 .worker-pane-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 8px; font-size: var(--text-micro); color: var(--text-dim); }
-.worker-pane-backend { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; font-family: var(--font-mono); }
+.worker-pane-backend { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); font-family: var(--font-mono); }
 .worker-pane-readonly { margin-left: auto; color: var(--text-faint); }
 .worker-pane-timeline { display: flex; flex: 1 1 0; min-height: 100px; overflow: hidden; }
 .worker-pane .chat-wrap { display: flex; flex: 1; min-width: 0; min-height: 0; padding: 0; gap: 0; overflow: hidden; }
@@ -293,10 +293,10 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-change-bar i.is-del { background: var(--err); }
 .code-goto { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .code-goto input { flex: 0 0 64px; min-width: 0; }
-.code-goto input { width: 64px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-inset); color: var(--text); font: inherit; }
+.code-goto input { width: 64px; padding: 5px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--bg-inset); color: var(--text); font: inherit; }
 .code-goto input:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* diff 跳转的新/旧文件侧选择器：与行号输入框同一套外观（审查项 4） */
-.code-goto-side { width: 66px; padding: 5px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-inset); color: var(--text-dim); font: inherit; }
+.code-goto-side { width: 66px; padding: 5px 4px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--bg-inset); color: var(--text-dim); font: inherit; }
 .code-goto-side:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* 行号/符号列横向吸附：横向滚动时始终知道读到第几行 */
 .code-viewer .code-line-number { position: sticky; z-index: 2; left: 0; background: var(--bg); }

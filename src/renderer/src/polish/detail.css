@@ -24,6 +24,11 @@
 .detail-page .log.chat {
   background: transparent;
 }
+/* 极光主题：背景光斑会穿过透明阅读面干扰正文——给阅读列加不透明度更高的底色（令牌混色），
+   树列 / 页头 / 输入区自带不透明底色，不在此列 */
+html[data-skin='aurora'] :is(.detail-page .wb-stage, .detail-page .detail-left, .detail-page .detail-body, .detail-page .log.chat, .meeting-detail .detail-left) {
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+}
 
 /* Task detail uses the shared header contract with a stacked metadata variant. */
 .detail-left > header.view-header[data-page-header] { align-items: flex-start; }
@@ -513,6 +518,8 @@ html.light .detail-actions .detail-btn-ghost-danger {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .detail .issue-flow-side {
+  display: inline-flex;
+  align-items: center;
   margin-left: 6px;
   font-size: var(--text-micro);
   line-height: 1;
@@ -1008,6 +1015,12 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
 /* 顶部任务页签条：运行反馈（不定量进度檐 + 重试/停放标识）与状态点语义 */
 :is(.detail-page, .app-titlebar) .tab-bar .tab { position: relative; }
 :is(.detail-page, .app-titlebar) .tab-bar .tab .tab-flag { flex: 0 0 auto; color: var(--status-queued); font: 600 var(--text-micro) var(--font-ui); }
+:is(.detail-page, .app-titlebar) .tab-bar .tab .tab-flag svg { display: block; }
+/* 子任务前缀图标与标题文字同行对齐，不破坏标题省略号（保持块级内联流） */
+:is(.detail-page, .app-titlebar) .tab-bar .tab .tab-title svg { vertical-align: -2px; margin-right: 4px; }
+.wb-subseg-result-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--status-done); }
+/* 行内替换符号后的 lucide 图标与文字基线对齐 */
+.council-meta-item svg, .fn-lock-check svg, .worker-overview-row .mini svg, .worker-overview-row .worker-state svg { vertical-align: -2px; }
 :is(.detail-page, .app-titlebar) .tab-bar .tab .tab-flag.is-suspended { color: var(--status-suspended-fg); font-weight: 600; }
 :is(.detail-page, .app-titlebar) .tab-bar .tab .tab-progress {
   position: absolute;

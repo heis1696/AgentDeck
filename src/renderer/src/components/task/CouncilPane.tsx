@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BrainCircuit, Eye, FileText, Square, Terminal } from 'lucide-react'
+import { BrainCircuit, Clock, Eye, FileText, Square, Terminal } from 'lucide-react'
 import { summarizeCouncilCompletion, type InnerCouncilMemberRecord, type InnerCouncilMemberStatus, type InnerCouncilRecord, type InnerCouncilStatus } from '../../../../shared/inner-council'
 import type { Task } from '../../../../shared/types'
 import { bridge } from '../../api'
@@ -204,7 +204,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
             {completion.uiStatusLabel}
           </span>
           <span className="council-meta-item">{council.members.length} 位成员</span>
-          <span className="council-meta-item">⏱ <ElapsedTime startedAt={council.createdAt} endedAt={council.endedAt} running={council.status === 'running'} fallback="0s" /></span>
+          <span className="council-meta-item"><Clock size={12} aria-hidden="true" /> <ElapsedTime startedAt={council.createdAt} endedAt={council.endedAt} running={council.status === 'running'} fallback="0s" /></span>
           <span className="council-meta-readonly">只读会诊 · 零文件改动</span>
         </div>
         <div className="council-subtabs" role="tablist" aria-label="脑内会议视图">

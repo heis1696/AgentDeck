@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings, type ChatPalette } from '../../../shared/types'
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings, type ChatPalette, type Skin } from '../../../shared/types'
 import {
   DEFAULT_CONSULT_CONFIRM_SECONDS,
   DEFAULT_MAX_CONSULTS_PER_TASK,
@@ -15,7 +15,7 @@ import {
 } from '../../../shared/inner-council'
 import { DEFAULT_MAX_BORROWS_PER_TASK, MAX_BORROWS_PER_TASK_LIMIT } from '../../../shared/borrow'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
-import { Palette, Play, Bell, Timer, Network, ShieldCheck, FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Search, X, Download, Terminal, SlidersHorizontal, Database } from 'lucide-react'
+import { Palette, Play, Bell, Check, ChevronDown, ChevronUp, Timer, Network, ShieldCheck, FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Search, X, Download, Terminal, SlidersHorizontal, Database } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
@@ -59,7 +59,7 @@ function MenuField({ label, value, items, onChange, hint }: {
             aria-expanded={open}
           >
             <span className="menu-trigger-value" id={valueId}>{cur?.label ?? current?.label ?? value}</span>
-            <span className="menu-caret" aria-hidden="true">{open ? '▴' : '▾'}</span>
+            <span className="menu-caret" aria-hidden="true">{open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span>
           </button>
         )}
       />
@@ -78,6 +78,7 @@ function RangeField({ label, value, min, max, hint, onChange }: {
   onChange: (value: number) => void
 }) {
   const id = useId()
+  const progress = min === max ? 0 : Math.round(((value - min) / (max - min)) * 100)
   return (
     <div className="field">
       <div className="field-label-row">
@@ -91,6 +92,7 @@ function RangeField({ label, value, min, max, hint, onChange }: {
         max={max}
         step={1}
         value={value}
+        style={{ '--range-progress': `${progress}%` } as CSSProperties}
         aria-valuetext={`${value}（范围 ${min} 到 ${max}）`}
         onChange={(e) => onChange(Number(e.target.value))}
       />
@@ -109,6 +111,15 @@ const CHAT_PALETTE_OPTIONS: Array<{ value: ChatPalette; label: string; desc: str
   { value: 'minimal', label: '素雅极简', desc: '克制单色编辑感，专注纯文本' }
 ]
 
+/** 界面主题 5 套：预览卡自带 data-skin，直接用该主题的真实令牌渲染（样式见 polish/skin-effects.css） */
+const SKIN_OPTIONS: Array<{ value: Skin; label: string; desc: string }> = [
+  { value: 'obsidian', label: '曜石', desc: '冷灰分层，钴蓝主色' },
+  { value: 'deck', label: '指挥甲板', desc: '石墨蓝绿，琥珀主色，小圆角' },
+  { value: 'aurora', label: '极光玻璃', desc: '流动极光，半透明卡片' },
+  { value: 'ink', label: '墨纸', desc: '黑白灰，无环境视效' },
+  { value: 'ember', label: '余烬', desc: '深梅暖调，珊瑚主色' }
+]
+
 /** 设置分区（侧栏导航用）；队伍已提级为顶级 Agent tab，运行时页并入设置 */
 type Section = 'general' | 'runtime' | 'advanced' | 'storage' | 'updates'
 
@@ -121,6 +132,8 @@ const SECTIONS: Array<{ group: string; items: Array<{ id: Section; label: string
 const SECTION_ICONS = { general: Settings, updates: Download, runtime: Terminal, advanced: SlidersHorizontal, storage: Database }
 const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; target?: string }> = [
   { section: 'general', label: '主题与外观', keywords: '深色 浅色 系统 theme', target: '主题' },
+  { section: 'general', label: '界面主题', keywords: '皮肤 曜石 甲板 极光 墨纸 余烬 skin', target: '界面主题' },
+  { section: 'general', label: '减少视效', keywords: '动画 极光 流光 性能 effects', target: '减少视效（停用极光流动与运行中流光）' },
   { section: 'general', label: '界面字号', keywords: '字体 大小 font', target: '界面字号' },
   { section: 'general', label: '聊天渲染配色', keywords: '颜色 色彩 palette', target: '聊天渲染配色' },
   { section: 'general', label: '并发任务数', keywords: '执行 concurrency', target: '并发任务数' },
@@ -233,6 +246,7 @@ function SettingsState({ loading, error, onRetry }: { loading: boolean; error: s
 function GeneralSection() {
   const { settings, update, refresh, error } = useSettings()
   const paletteLabelId = useId()
+  const skinLabelId = useId()
   const [reviewInterval, setReviewInterval] = useState<ReviewInterval>(readReviewInterval)
   /**
    * 设置写盘统一兜错：失败必须看得见（toast + 调优项的 aria 反馈），
@@ -248,6 +262,30 @@ function GeneralSection() {
       <section className="settings-card">
         <h3><Palette size={16} aria-hidden="true" />外观</h3>
         <p className="hint">调整界面主题、字号和聊天配色。</p>
+        <div className="field">
+          <span className="field-label" id={skinLabelId}>界面主题</span>
+          <div className="skin-grid" role="radiogroup" aria-labelledby={skinLabelId}>
+            {SKIN_OPTIONS.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                role="radio"
+                aria-checked={(settings.skin ?? 'obsidian') === item.value}
+                className="skin-card"
+                onClick={() => save({ skin: item.value })}
+              >
+                <span className="skin-preview" data-skin={item.value} aria-hidden="true"><i /><span><b /><em /></span></span>
+                <span className="skin-card-name">{item.label}</span>
+                <span className="skin-card-desc">{item.desc}</span>
+              </button>
+            ))}
+          </div>
+          <span className="hint">每套都有深色和浅色两版，由下方的「主题」切换。</span>
+        </div>
+        <label className="field row-field toggle-field">
+          <input type="checkbox" checked={settings.calmEffects ?? false} onChange={(e) => save({ calmEffects: e.target.checked })} />
+          <span>减少视效（停用极光流动与运行中流光）</span>
+        </label>
         <MenuField
           label="主题"
           value={settings.theme ?? 'light'}
@@ -820,7 +858,7 @@ function RuntimeSection() {
               data-paths-probe-stale={probe.paths === pathsKey(draftPaths) ? undefined : ''}
               title={probe.paths === pathsKey(draftPaths) ? undefined : '该结果对应上次保存的路径'}
             >
-              {probe.ok ? '✓ ' : '✗ '}
+              {probe.ok ? <Check size={13} aria-hidden="true" /> : <X size={13} aria-hidden="true" />}{' '}
               {probe.detail}
               {probe.paths === pathsKey(draftPaths) ? '' : '（对应上次保存的路径；输入已改动，需重新检测）'}
             </span>

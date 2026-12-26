@@ -22,6 +22,10 @@
     background var(--duration-quick) var(--ease-in-out);
 }
 
+.tm-group-bar:hover {
+  border-color: var(--border-strong);
+}
+
 .tm-group-bar.is-drag-active {
   position: sticky;
   top: 0;
@@ -182,6 +186,10 @@
     border-color var(--duration-quick) var(--ease-in-out),
     box-shadow var(--duration-quick) var(--ease-in-out),
     background var(--duration-quick) var(--ease-in-out);
+}
+
+.tm-group-section:hover {
+  border-color: var(--border-strong);
 }
 
 .tm-group-section.is-drop-target {
@@ -461,7 +469,7 @@
 .tm-move-item-left {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   flex: 1;
 }
@@ -859,6 +867,9 @@
 }
 
 .agm-member-transfer {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   color: var(--accent);
   font-weight: var(--weight-semibold);
 }

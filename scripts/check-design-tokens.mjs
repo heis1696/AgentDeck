@@ -30,6 +30,8 @@ const SCAN_ROOT = 'src/renderer/src';
 const BASELINE_FILE = 'scripts/baselines/design-tokens.baseline.json';
 // 令牌权威来源（唯一允许写死色值的文件）
 const TOKEN_FILE = 'src/renderer/src/tokens.css';
+// 主题令牌块（data-skin）：与 tokens.css 同属令牌层，由 smoke-skins 校验完整性与对比度
+const SKIN_FILE = 'src/renderer/src/skins.css';
 // 规格点名的核心扫描面：缺失即视为检查器坏了
 const REQUIRED_FILES = [TOKEN_FILE, 'src/renderer/src/styles.css'];
 // 扫描下限护栏（继承 graph-index 的教训：空扫描不得静默 exit 0）
@@ -235,7 +237,7 @@ function writeBaseline(hits, stats, previous) {
     generator: 'scripts/check-design-tokens.mjs',
     note: '过渡台账：只允许缩小。还清后重跑 --baseline 收缩；不是永久豁免。约定见 docs/ARCHITECTURE.md §14。',
     scope: [`${SCAN_ROOT}/**/*.css`, `${SCAN_ROOT}/**/*.{ts,tsx}`],
-    whitelist: [TOKEN_FILE, 'transparent / alpha=0', '0 值', 'var() 令牌值', '--font-mono / --mono 规则块', 'design-ok 行内注释'],
+    whitelist: [TOKEN_FILE, SKIN_FILE, 'transparent / alpha=0', '0 值', 'var() 令牌值', '--font-mono / --mono 规则块', 'design-ok 行内注释'],
     rules: RULES,
     generatedAt: new Date().toISOString(),
     summary: { files: stats.files, scanned: stats.files - 1, css: stats.css, code: stats.code, violations: hits.length, byRule },
@@ -294,7 +296,7 @@ function main() {
 
   const raw = [];
   for (const file of files) {
-    if (file === TOKEN_FILE) continue; // 令牌唯一权威来源，白名单
+    if (file === TOKEN_FILE || file === SKIN_FILE) continue; // 令牌唯一权威来源，白名单
     if (file.endsWith('.css')) scanCss(file, raw);
     else scanCode(file, raw);
   }

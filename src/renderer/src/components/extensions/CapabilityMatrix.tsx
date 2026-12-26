@@ -3,18 +3,18 @@
  * 严格单向依赖 shared/capability-model 与 hooks/useInteractionLayer，无跨域导入环。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Layers, Plus, ScanSearch, Server, Sparkles } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Layers, Minus, Plus, RefreshCw, ScanSearch, Server, Sparkles } from 'lucide-react'
 import type { AgentInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { EmptyState } from '../../ui/EmptyState'
 import {
-  CELL_GLYPH,
   MATRIX_BACKENDS,
   type CapabilityRow,
   type MatrixBackendDef,
   type MatrixBackendId,
   type MatrixCellInfo
 } from './shared/capability-model'
+import { CellStateIcon } from './shared/ui'
 
 const SESSION_MCP_BACKENDS = new Set(['claude', 'codex', 'agy', 'pi', 'workbuddy'])
 
@@ -211,7 +211,12 @@ export function CapabilityMatrix({
                       <b>{backend.short}</b>
                       <span>
                         {stats.activeCount}
-                        {stats.outdatedCount > 0 && <em className="ch-th-outdated"> · {stats.outdatedCount}↻</em>}
+                        {stats.outdatedCount > 0 && (
+                          <em className="ch-th-outdated" aria-label={`${stats.outdatedCount} 项有差异`}>
+                            · {stats.outdatedCount}
+                            <RefreshCw size={10} aria-hidden="true" />
+                          </em>
+                        )}
                       </span>
                     </button>
                   </th>
@@ -223,7 +228,7 @@ export function CapabilityMatrix({
           <tbody>
             {sections.length === 0 ? (
               <tr>
-                <td colSpan={8} className="ch-matrix-no-match">
+                <td colSpan={MATRIX_BACKENDS.length + 2} className="ch-matrix-no-match">
                   <span>当前筛选无匹配能力 — 可调整筛选条件，或点上方</span>
                   <button type="button" className="btn ch-btn-xs" onClick={onOpenDiscover}>
                     <Sparkles size={12} /> 在线发现
@@ -342,7 +347,7 @@ function SectionGroup({
   return (
     <>
       <tr className="ch-matrix-section-row">
-        <td colSpan={8}>
+        <td colSpan={MATRIX_BACKENDS.length + 2}>
           <button
             type="button"
             className="ch-section-toggle"
@@ -392,18 +397,21 @@ function SectionGroup({
                   className={`ch-cell-btn st-${cell.visualState}`}
                   disabled={cellDisabled}
                   data-toggle-cell={`${row.key}|${backend.id}`}
+                  data-cell-state={cell.visualState}
                   title={`${backend.label}：${cell.tooltip}`}
                   aria-label={`${row.name} 在 ${backend.label}：${cell.tooltip}`}
                   onClick={() => onToggleCell(row, backend, cell)}
                 >
-                  {CELL_GLYPH[cell.visualState]}
+                  <CellStateIcon state={cell.visualState} />
                 </button>
               </td>
             )
           })}
           <td className="col-div">
             {row.kind === 'skill' ? (
-              <span className="ch-na-dash" aria-label="Skill 走全局分发同步">—</span>
+              <span className="ch-na-dash" aria-label="Skill 走全局分发同步">
+                <Minus size={14} aria-hidden="true" />
+              </span>
             ) : (
               <button
                 type="button"
@@ -430,7 +438,10 @@ function SectionGroup({
                     </span>
                   </>
                 ) : (
-                  <span>＋ 挂载</span>
+                  <>
+                    <Plus size={12} aria-hidden="true" />
+                    <span>挂载</span>
+                  </>
                 )}
               </button>
             )}

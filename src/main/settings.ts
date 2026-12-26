@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
+import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, SKINS, type AppSettings } from '../shared/types'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
@@ -26,6 +26,9 @@ export function loadSettings(): AppSettings {
     if (!(CHAT_PALETTES as readonly string[]).includes(merged.chatPalette)) {
       merged.chatPalette = DEFAULT_SETTINGS.chatPalette
     }
+    // 界面主题同理：非法值会让 data-skin 选择器失配、窗口标题栏取不到配色
+    if (!(SKINS as readonly string[]).includes(merged.skin)) merged.skin = DEFAULT_SETTINGS.skin
+    if (typeof merged.calmEffects !== 'boolean') merged.calmEffects = DEFAULT_SETTINGS.calmEffects
     // 并发上限读取侧归一化：非法/越界值回退默认，防止手改配置把调度器打穿
     if (!Number.isInteger(merged.concurrency) || merged.concurrency < CONCURRENCY_MIN || merged.concurrency > CONCURRENCY_MAX) {
       merged.concurrency = DEFAULT_SETTINGS.concurrency
