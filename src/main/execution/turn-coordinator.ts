@@ -78,6 +78,8 @@ export interface TurnCoordinatorPorts {
   readonly adoptDelegation?: (scanTexts: readonly string[], latestResponse: string) => Promise<DelegateAdoptionResult>
   /** 查询是否存在尚未完成汇报的在途委派子单 */
   readonly hasPendingDelegationChildren?: () => boolean
+  /** 在途委派子单里是否已有终局失败的单（真则派单等待插队到 investigate/borrow/consult/council 之前，先行回灌失败单） */
+  readonly hasSettledDelegationFailure?: () => boolean
   /** 关闭后续流式/MCP 新建派单 */
   readonly suspendDelegationSpawns?: () => void
   /** P6：幂等执行唯一一次委派收尾（遗留拒单 + Git 集成） */
@@ -250,6 +252,29 @@ export class TurnCoordinator {
         }
 
         // P5：统一动作闭环（按优先级 investigate → consult → council → delegate）
+        // 例外：在途派单里已有终局失败单时，派单等待插队——它只会把失败单先行回灌（其余在途单留在
+        // pendingChildren），避免被可能长达数十分钟的调查/借调/咨询/会议等待饿死。未提供的动作不被消费，
+        // 领队处理完失败单的下一轮迭代照常继续。
+        let delegateAttempted = false
+        const delegateFailureFirst = async (): Promise<boolean> => {
+          if (!wantDelegateWait || delegateAttempted || !ports.hasSettledDelegationFailure?.() || !ports.runDelegationWaitStep) return false
+          delegateAttempted = true
+          const dlgRes = await ports.runDelegationWaitStep()
+          if (dlgRes.abandoned || !ports.isActive()) {
+            abandoned = true
+            return true
+          }
+          if (dlgRes.halted) {
+            delegationHalted = true
+            return true
+          }
+          if (dlgRes.handled) applyTurn(dlgRes)
+          return dlgRes.handled
+        }
+        if (wantDelegateWait && ports.hasSettledDelegationFailure?.()) {
+          if (await delegateFailureFirst()) continue
+        }
+
         if (wantInvestigate && ports.runInvestigateStep) {
           const invRes = await ports.runInvestigateStep()
           if (invRes.abandoned || !ports.isActive()) {
@@ -261,9 +286,13 @@ export class TurnCoordinator {
             applyTurn(invRes)
             continue
           }
+          // 调查等待中途被在途派单的终局失败唤醒而让位（handled=false）：失败单先回灌，
+          // 未完成的调查留到下一轮续等
+          if (await delegateFailureFirst()) continue
         }
 
         if (wantBorrow && ports.runBorrowStep) {
+          if (await delegateFailureFirst()) continue
           const brwRes = await ports.runBorrowStep()
           if (brwRes.abandoned || !ports.isActive()) {
             abandoned = true
@@ -280,6 +309,7 @@ export class TurnCoordinator {
         }
 
         if (wantConsult && ports.runConsultStep) {
+          if (await delegateFailureFirst()) continue
           const cnsRes = await ports.runConsultStep()
           if (cnsRes.abandoned || !ports.isActive()) {
             abandoned = true
@@ -293,6 +323,7 @@ export class TurnCoordinator {
         }
 
         if (wantCouncil && ports.runCouncilStep) {
+          if (await delegateFailureFirst()) continue
           const cclRes = await ports.runCouncilStep()
           if (cclRes.abandoned || !ports.isActive()) {
             abandoned = true
@@ -305,7 +336,7 @@ export class TurnCoordinator {
           }
         }
 
-        if (wantDelegateWait && ports.runDelegationWaitStep) {
+        if (wantDelegateWait && !delegateAttempted && ports.runDelegationWaitStep) {
           const dlgRes = await ports.runDelegationWaitStep()
           if (dlgRes.abandoned || !ports.isActive()) {
             abandoned = true

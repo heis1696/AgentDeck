@@ -241,6 +241,16 @@ const SESSION_DEAD_RE = /连接已关闭|进程退出|EPIPE|ENOTCONN|ECONNRESET|
 /** 兜底等待：立即发送中断后等旧回合收尾的 2s 上限（不无限等，防旧回合挂死拖住新追问） */
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
+/** 只读调查批量等待的提前唤醒与续等钩子（在途派单终局失败时让位给失败单先行回灌） */
+interface InvestigateBatchWake {
+  /** 提前唤醒条件（如在途派单出现终局失败）：成立即放弃本次等待、不产出回执 */
+  wakeIf?: () => boolean
+  onWoken?: () => void
+  /** 续等：上次被唤醒的调查子单（calls 下标 → 子单 id），跳过建单直接重新等待 */
+  resume?: ReadonlyMap<number, string>
+  onSpawned?: (spawned: Map<number, string>) => void
+}
+
 export class TaskRunner {
   private store: TaskStore
   private backends: Map<string, AgentBackend>
@@ -3764,17 +3774,31 @@ export class TaskRunner {
     sourceTaskId: string,
     calls: readonly InvestigateCall[],
     depth: number,
-    wait: ChildWaitTuning = {}
+    wait: ChildWaitTuning = {},
+    wake?: {
+      /** 提前唤醒条件（如在途派单出现终局失败）：成立即放弃本次等待、不产出回执 */
+      wakeIf?: () => boolean
+      onWoken?: () => void
+      /** 续等：上次被唤醒的调查子单（calls 下标 → 子单 id），跳过建单直接重新等待 */
+      resume?: ReadonlyMap<number, string>
+      onSpawned?: (spawned: Map<number, string>) => void
+    }
   ): Promise<Array<InvestigateReceipt | null>> {
     const results: Array<InvestigateReceipt | null> = new Array(calls.length).fill(null)
     // H1：建单前先冻结父运行归属，防止异步建单期间父任务换代后旧调查借新运行挂起/抢槽
     const claim = this.kernel.claimOf(sourceTaskId)
     if (!claim || !this.isCurrentRun(claim)) return results
-    const spawned: Array<{ index: number; call: InvestigateCall; child: Task }> = []
+    const spawned: Array<{ index: number; call: InvestigateCall; child: { id: string } }> = []
+    const spawnedIds = new Map<number, string>()
     for (let i = 0; i < calls.length; i++) {
       const call = calls[i]
       if (depth >= 1) {
         results[i] = { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
+        continue
+      }
+      const resumedId = wake?.resume?.get(i)
+      if (resumedId) {
+        spawned.push({ index: i, call, child: { id: resumedId } })
         continue
       }
       const child = await this.spawnInvestigateChild(sourceTaskId, call)
@@ -3784,20 +3808,21 @@ export class TaskRunner {
         continue
       }
       const freshChild = this.store.get(child.id) ?? child
-      const initialTargetRunId = freshChild.runId ?? child.runId
-      if (!initialTargetRunId && freshChild.status === 'queued') {
+      if (!(freshChild.runId ?? child.runId) && freshChild.status === 'queued') {
         this.pendingInitialInvestigationRun.add(child.id)
       }
+      spawnedIds.set(i, child.id)
       spawned.push({ index: i, call, child })
     }
     if (!spawned.length) return results
+    wake?.onSpawned?.(spawnedIds)
     const capMs = wait.totalCapMs ?? waitTotalCapMs()
     const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
     const settledSnapshots = new Map<string, Task>()
     let singleMonitorId: string | undefined
     const singleTarget = spawned.length === 1 ? spawned[0] : undefined
-    const singleFresh = singleTarget ? (this.store.get(singleTarget.child.id) ?? singleTarget.child) : undefined
-    const singleInitialRunId = singleTarget ? (singleFresh?.runId ?? singleTarget.child.runId) : undefined
+    const singleFresh = singleTarget ? this.store.get(singleTarget.child.id) : undefined
+    const singleInitialRunId = singleTarget ? singleFresh?.runId : undefined
     const exit = await waitForChildTasks({
       ids: () => spawned.map((item) => item.child.id),
       get: (id) => this.store.get(id),
@@ -3806,6 +3831,7 @@ export class TaskRunner {
         if (settled && !settledSnapshots.has(task.id)) settledSnapshots.set(task.id, { ...task })
         return settled
       },
+      wakeIf: wake?.wakeIf,
       active: () => this.isCurrentRun(claim),
       onWaiting: (live) => {
         if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
@@ -3857,6 +3883,12 @@ export class TaskRunner {
           }
     })
     if (exit === 'inactive' || !this.isCurrentRun(claim)) return calls.map(() => null)
+    // 被提前唤醒（在途派单终局失败要先行回灌）：不产出任何回执，调查子单不取消、不盖送达戳，
+    // 由调用方记下子单 id，下一轮续等
+    if (exit === 'woken' && wake) {
+      wake?.onWoken?.()
+      return calls.map(() => null)
+    }
     for (const { index, child } of spawned) {
       const monitorId = singleTarget?.child.id === child.id ? singleMonitorId : undefined
       const boundRunId = monitorId ? this.monitorManager.get(monitorId)?.target.runId : undefined
@@ -5552,6 +5584,8 @@ export class TaskRunner {
       : MAX_CONSULT_ROUNDS
 
     let investigateTurns = 0
+    // 被在途派单终局失败唤醒而让位的调查：保留原调用与已建子单，下一轮续等（绝不重复建单）
+    let parkedInvestigate: { calls: InvestigateCall[]; spawned: Map<number, string> } | null = null
     let borrowTurns = 0
     let councilTurns = 0
     let consultRounds = 0
@@ -5765,6 +5799,7 @@ export class TaskRunner {
         return delegationSession.adoptTurn(scanTexts, latestResponse)
       },
       hasPendingDelegationChildren: () => delegationSession?.hasPendingChildren() ?? false,
+      hasSettledDelegationFailure: () => delegationSession?.hasSettledFailure() ?? false,
       suspendDelegationSpawns: () => {
         delegationSession?.suspendSpawns()
         this.suspendDelegateSpawns(taskId)
@@ -5808,18 +5843,33 @@ export class TaskRunner {
         if (!delegationSession) return { handled: false }
         return delegationSession.deliverRejections()
       },
-      hasPendingInvestigate: () => canInvestigate && investigateTurns < investigateLoopCap && runState.actions.investigates.length > 0,
+      hasPendingInvestigate: () => canInvestigate && investigateTurns < investigateLoopCap && (runState.actions.investigates.length > 0 || parkedInvestigate !== null),
       hasPendingBorrow: () => canBorrow && borrowTurns < borrowLoopCap && runState.actions.borrows.length > 0,
       hasPendingConsult: () => canConsult && consultRounds < maxConsultLoopRounds && runState.actions.consults.length > 0,
       hasPendingCouncil: () => canCouncil && councilTurns < councilLoopCap && runState.actions.councils.length > 0,
       runInvestigateStep: async () => {
         if (!canInvestigate || investigateTurns >= investigateLoopCap) return { handled: false }
-        const calls = runState.actions.investigates.splice(0)
-        if (!calls.length) return { handled: false }
+        if (!parkedInvestigate) {
+          const queued = runState.actions.investigates.splice(0)
+          if (!queued.length) return { handled: false }
+          parkedInvestigate = { calls: queued, spawned: new Map() }
+        }
+        const parked = parkedInvestigate
+        let woken = false
         try {
-          const outcome = await this.executeInvestigateCalls(taskId, session, calls, task.parentTaskId ? 1 : 0, claim)
+          const outcome = await this.executeInvestigateCalls(taskId, session, parked.calls, task.parentTaskId ? 1 : 0, claim, {
+            wakeIf: () => delegationSession?.hasSettledFailure() ?? false,
+            onWoken: () => { woken = true },
+            resume: parked.spawned.size ? parked.spawned : undefined,
+            onSpawned: (ids) => { for (const [index, id] of ids) parked.spawned.set(index, id) }
+          })
           if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (woken) {
+            this.note(taskId, '⚡ 在途派单出现终局失败：暂停等待只读调查，失败单先行回灌；调查子单继续运行，结果稍后续等回灌', expected)
+            return { handled: false }
+          }
           if (!outcome.handled) return { handled: false }
+          parkedInvestigate = null
           investigateTurns++
           return {
             handled: true,
@@ -6183,7 +6233,8 @@ export class TaskRunner {
     session: BackendSession,
     rawCalls: readonly InvestigateCall[],
     depth: number,
-    claim: RunClaim
+    claim: RunClaim,
+    wake?: InvestigateBatchWake
   ): Promise<{ handled: boolean; finalText: string; scanTexts: string[] }> {
     const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
     const seen = new Set<string>()
@@ -6205,7 +6256,7 @@ export class TaskRunner {
     let receipts: Array<InvestigateReceipt | null>
     if (batchWait !== undefined) {
       if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
-      receipts = await this.runInvestigateBatch(taskId, calls, depth, batchWait)
+      receipts = await this.runInvestigateBatch(taskId, calls, depth, batchWait, wake)
       if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
     } else {
       receipts = []

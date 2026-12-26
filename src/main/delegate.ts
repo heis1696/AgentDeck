@@ -780,6 +780,8 @@ export interface DelegationSession {
   hasChildren(): boolean
   /** 本 Run 是否仍有尚未最终汇报的在途子任务 */
   hasPendingChildren(): boolean
+  /** 在途子单里是否已有终局失败的单（供回合协调器让派单等待插队，失败单先行回灌） */
+  hasSettledFailure(): boolean
   /** 返回当前在途子单摘要（转义后供拒单/停靠提示复用） */
   peekPendingSummaries(): PendingChildSummary[]
   /** 关闭后续流式/MCP 新建派单 */
@@ -3293,6 +3295,10 @@ export async function createDelegationSession(
     },
     hasPendingChildren() {
       return state.pendingChildren.size > 0
+    },
+    hasSettledFailure() {
+      for (const id of state.pendingChildren.keys()) if (isSettledFailure(id)) return true
+      return false
     },
     peekPendingSummaries() {
       return buildPendingSummaries()
