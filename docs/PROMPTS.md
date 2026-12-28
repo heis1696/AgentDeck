@@ -133,7 +133,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；工具定义（描述、`to` 形态、是否暴露）取会话注册时的快照，会话内不变；注册时具备编外借调能力的会话 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用，注册时没有任何顾问的会话则要到下一次会话才出现该工具。同一咨询的追问合并提交。 |
 | 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
-`childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
+`childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。每题的自定义补充缺省开启：模型不传 `allowCustom` 也保留「其他 / 自定义补充说明」入口，选项已穷举（如是/否确认）时才传 `false` 关闭。
 
 回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
 

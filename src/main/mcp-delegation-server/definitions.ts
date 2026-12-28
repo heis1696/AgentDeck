@@ -68,7 +68,7 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       questions: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'object', properties: {
         question: { type: 'string', minLength: 1, maxLength: 200 }, options: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: { label: { type: 'string', minLength: 1, maxLength: 200 }, description: { type: 'string', maxLength: 2000 }, recommended: { type: 'boolean' } }, required: ['label'], additionalProperties: false } },
         multiSelect: { type: 'boolean', description: '允许同时选多项，默认单选' },
-        allowCustom: { type: 'boolean', description: '允许用户填写自定义答案，默认关闭' }
+        allowCustom: { type: 'boolean', description: '默认开启自定义补充，传 false 关闭' }
       }, required: ['question', 'options'], additionalProperties: false } }
     }, required: ['questions'], additionalProperties: false }
   })

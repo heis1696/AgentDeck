@@ -78,8 +78,9 @@ export function normalizeUserQuestionRequest(value: unknown): UserQuestionReques
     })
     if (new Set(options.map((option) => option.label)).size !== options.length) throw new Error('option labels must be unique')
     const multiSelect = flag(item.multiSelect, 'multiSelect')
-    const allowCustom = flag(item.allowCustom, 'allowCustom')
-    return { question, options, ...(multiSelect !== undefined ? { multiSelect } : {}), ...(allowCustom !== undefined ? { allowCustom } : {}) }
+    // 自定义补充缺省开启：不再依赖模型主动传 true，换模型也不会丢掉「选项都不合适」的兜底入口；显式 false 才关闭
+    const allowCustom = flag(item.allowCustom, 'allowCustom') ?? true
+    return { question, options, ...(multiSelect !== undefined ? { multiSelect } : {}), allowCustom }
   })
   return { ...(title ? { title } : {}), ...(description ? { description } : {}), questions }
 }

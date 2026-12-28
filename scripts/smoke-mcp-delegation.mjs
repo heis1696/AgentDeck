@@ -906,6 +906,10 @@ console.log('3. 端到端 MCP 委派闭环：')
     const P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES = 42
     const P2_LEADER_B1_TOTAL_DELTA_BYTES = P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES // 386B
 
+    // P-4 ask_user 自定义补充缺省开启：allowCustom 描述由「允许用户填写自定义答案，默认关闭」(48B) 改为
+    // 「默认开启自定义补充，传 false 关闭」(46B)，inputSchema 精确 -2B；仅影响带 ask_user 的画像（leader-* / solo），两态同增量
+    const P4_ASK_USER_SCHEMA_DELTA_BYTES = -2
+
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
       borrowDescMaxBytes: 510,
@@ -1114,13 +1118,14 @@ console.log('3. 端到端 MCP 委派闭环：')
       && sha256Hex(councilSchemaJson) === PRE_COMPRESSION_BASELINE.councilSchemaSha256,
       '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
     )
-    // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES
+    // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
+    // 再加 P-4 ask_user allowCustom 描述改写精确增量 -2B = 15458B（25 个工具）
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 25 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      `9：leader-full 全部 25 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {

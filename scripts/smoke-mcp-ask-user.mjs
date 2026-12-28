@@ -8,10 +8,14 @@ const outfile = path.join(root, 'out', 'smoke-user-question.cjs')
 await build({ entryPoints: [path.join(root, 'src/shared/user-question.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
 const { normalizeUserQuestionRequest, formatUserQuestionAnswer } = await import(pathToFileURL(outfile).href)
 const request = normalizeUserQuestionRequest({ title: '  Plan  ', questions: [
-  { question: 'Choose', options: [{ label: 'A', recommended: true }, { label: 'B' }] },
+  { question: 'Choose', options: [{ label: 'A', recommended: true }, { label: 'B' }], allowCustom: false },
   { question: 'Features', options: [{ label: 'X' }, { label: 'Y' }], multiSelect: true, allowCustom: true }
 ] })
 assert.equal(request.title, 'Plan')
+// 模型省略 allowCustom 时缺省开启：换模型也不会丢掉「选项都不合适」的兜底入口，且仅填补充即可提交
+const defaulted = normalizeUserQuestionRequest({ questions: [{ question: 'Q', options: [{ label: 'A' }] }] })
+assert.equal(defaulted.questions[0].allowCustom, true)
+assert.match(formatUserQuestionAnswer({ ...defaulted, questionId: 'q2', status: 'pending', createdAt: 1 }, [{ selected: [], custom: 'only custom' }]), /补充：only custom/)
 const pending = { ...request, questionId: 'q1', status: 'pending', createdAt: 1 }
 const formatted = formatUserQuestionAnswer(pending, [{ selected: ['A'] }, { selected: ['X', 'Y'], custom: 'extra' }])
 assert.match(formatted, /A/)
