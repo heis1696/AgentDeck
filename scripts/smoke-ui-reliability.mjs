@@ -263,6 +263,14 @@ try {
     await click(host.querySelector('.workspace-actions .primary'))
     assert.equal(createdPayload?.workdir, '', 'submitting unbound task sends empty workdir')
     assert.equal(createdTask?.id, 't_unbound', 'unbound task creation completes and reports task')
+    assert.equal('continuousRelay' in createdPayload, false, 'continuous relay is off unless the user turns it on')
+    const relayToggle = () => [...host.querySelectorAll('.handoff-zone .qc-mini-pill')].find((node) => node.textContent.includes('持续施工'))
+    await click(relayToggle())
+    assert.equal(relayToggle().getAttribute('aria-pressed'), 'true', 'continuous relay toggle reports its state')
+    await fill(host.querySelector('.workspace-prompt'), 'Phased work')
+    await click(host.querySelector('.workspace-actions .primary'))
+    assert.equal(createdPayload?.continuousRelay, true, 'continuous relay reaches the create payload')
+    assert.equal(relayToggle().getAttribute('aria-pressed'), 'false', 'continuous relay resets after submit')
   } finally {
     api.issues.create = origIssuesCreate
     api.tasks.get = origTasksGet

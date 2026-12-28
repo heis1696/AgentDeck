@@ -7,6 +7,7 @@ import path from 'node:path'
 import { app } from 'electron'
 import { FORGE_SKILL_NAME, isForgeAgent, type AgentDraft, type DraftResult, type EvaluateResult, type ImproveResult } from '../shared/forge'
 import { isSystemAgent } from '../shared/triage'
+import { stripProtocolTags } from '../shared/protocol-tags'
 // 技能正文与三模式 prompt 组装集中在 src/main/prompts/forge.ts
 import { FORGE_SKILL_MD, FORGE_SKILL_BODIES_PREVIOUS, FORGE_SKILL_BODY, buildDraftPrompt, buildImprovePrompt, buildEvaluatePrompt } from './prompts/forge'
 import { ensureBuiltinSkill, parseFrontmatter, skillsDir } from './skills'
@@ -46,11 +47,10 @@ export function resolveForgeSkillBody(sharedDir: string): string {
 
 
 /** 派发协议标记：混进字段值会劫持领队的派发/接力循环，逐字段剥离 */
-const DISPATCH_TAG_RE = /<\/?(?:delegate|consult|investigate|continue|round|review)\b[^>]*>/gi
 
 /** 字段清洗：非字符串归空 → 剥派发标记 → trim → 超长截断 */
 function cleanField(value: unknown, maxLen: number): string {
-  return typeof value === 'string' ? value.replace(DISPATCH_TAG_RE, '').trim().slice(0, maxLen) : ''
+  return typeof value === 'string' ? stripProtocolTags(value).trim().slice(0, maxLen) : ''
 }
 
 /** 容错修复：模型常把长 systemPrompt 里的换行/制表符原样写进 JSON 字符串，逐字符转义字符串内的裸控制字符 */
@@ -153,7 +153,7 @@ export function parseImproveResponse(response: string): ImproveResult {
   const changes = Array.isArray(raw.changes)
     ? raw.changes
       .filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
-      .map((c) => c.replace(DISPATCH_TAG_RE, '').trim().slice(0, 120))
+      .map((c) => stripProtocolTags(c).trim().slice(0, 120))
       .slice(0, 3)
     : []
   return { ok: true, outcome: { draft: draft.draft, changes } }

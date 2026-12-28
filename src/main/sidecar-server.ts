@@ -1,5 +1,6 @@
 import fs from 'node:fs'
-import { prepareManualTaskStart, taskIdentity } from './handoff'
+import { prepareManualTaskStart } from './handoff'
+import { requeueForFreshRun } from './task-lifecycle'
 import { atomicWriteJson } from './persistence'
 import { parseCompleteBackgroundWaitOptions, parseFollowUpOptions, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseSendFollowUpNow } from './ipc-validation'
 import path from 'node:path'
@@ -249,18 +250,11 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         if (typeof params.id !== 'string') throw new Error('task id is required')
         const task = runtime.store.get(params.id)
         if (!task || task.status === 'running' || task.status === 'queued') throw new Error('task cannot be retried')
-        const captured = taskIdentity(task)
-        // Validate first, clean up second: the conditional requeue is the only
-        // proof the observed run still owns the record. Cleanup of a rejected
-        // retry must not touch a replacement run's session.
-        const requeued = runtime.store.updateIf(task.id, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, contextUsage: undefined })
-        // Same actionable guidance as the desktop IPC tasks:retry — a bare
-        // "aborted" tells a CLI agent nothing it can act on.
-        if (!requeued) throw new Error('任务状态已变化，请重试')
-        if (task.investigation === true) runtime.runner.sealInvestigationTask(task.id)
-        await runtime.runner.closeSession(task.id, { runId: task.runId, executionOwner: task.executionOwner })
+        // Same reset, guards and actionable errors as the desktop tasks:retry.
+        const requeued = await requeueForFreshRun(runtime, task.id, 'start')
+        if (!requeued.ok) throw new Error(requeued.error)
         runtime.start()
-        runtime.runner.enqueue(requeued)
+        runtime.runner.enqueue(requeued.task)
         result = { ok: true }
       } else if (method === 'tasks.followup') {
         if (typeof params.id !== 'string' || typeof params.content !== 'string') throw new Error('task id and content are required')

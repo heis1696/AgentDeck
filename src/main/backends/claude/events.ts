@@ -1,0 +1,137 @@
+import { isJsonObject, jsonNumber, jsonObject, jsonString, toolEvent, type JsonObject } from '../cli-common'
+import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
+import { bgDrainGraceMs } from '../background-tasks'
+import { anthropicContextUsage, modelContextWindow } from './usage'
+import { handleClaudeSystemEvent } from './events-system'
+import type { ClaudeTurnContext } from './types'
+
+function handleAssistantEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+  const { bg, settlement, usage, config, pendingEdits } = ctx
+  // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
+  // 其 usage 也属于子代理自身的请求，不能计入当前主会话上下文占用
+  if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+  const message = jsonObject(j.message)
+  const msgModel = jsonString(message.model).trim()
+  if (msgModel) usage.activeModel = msgModel
+  const contextUsage = anthropicContextUsage(message.usage)
+  if (contextUsage) {
+    usage.sawAssistantUsage = true
+    config.events.onContextUsage?.({ ...contextUsage, ...(msgModel ? { model: msgModel } : {}) })
+  }
+  if (!Array.isArray(message.content)) return
+  bg.clearDrainTimer()
+  // 排水窗交权后未收到 init/task_notification 而直接迎来主助手发言：
+  // 必须对称退出后台等待态，恢复 CLI 进程与宿主回合看门狗预算，杜绝永久冻结
+  if (bg.bgWaiting && bg.bgTasks.size === 0) {
+    settlement.emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+    bg.exitBgWait('settled')
+  }
+  for (const value of message.content as unknown[]) {
+    const part = jsonObject(value)
+    if (part.type === 'text' && part.text) {
+      settlement.emit({ kind: 'text', text: jsonString(part.text) })
+      settlement.pushDelegation(jsonString(part.text))
+    } else if (part.type === 'tool_use') {
+      const name = jsonString(part.name)
+      // 编辑元数据用**未截断**的原始入参算；args 字段仍只给 200 字预览
+      const rawArgs = stringifyToolArgs(part.input)
+      const edit = parseEditMeta(name, rawArgs)
+      const toolUseId = jsonString(part.id)
+      if (edit && toolUseId) pendingEdits.set(toolUseId, edit)
+      let toolArgs = ''
+      try {
+        toolArgs = JSON.stringify(part.input).slice(0, 200)
+      } catch {}
+      settlement.emit(toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit))
+    }
+  }
+}
+
+function handleUserEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+  const { bg, settlement, pendingEdits } = ctx
+  if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+  bg.clearDrainTimer()
+  if (bg.bgWaiting && bg.bgTasks.size === 0) {
+    settlement.emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+    bg.exitBgWait('settled')
+  }
+  for (const value of jsonObject(j.message).content as unknown[]) {
+    const part = jsonObject(value)
+    if (part.type === 'tool_result') {
+      const preview = typeof part.content === 'string'
+        ? part.content.slice(0, 300)
+        : Array.isArray(part.content)
+          ? part.content.map(jsonObject).filter((content) => content.type === 'text').map((content) => jsonString(content.text)).join('\n').slice(0, 300)
+          : ''
+      const toolUseId = jsonString(part.tool_use_id)
+      const edit = toolUseId ? pendingEdits.get(toolUseId) ?? null : null
+      if (toolUseId) pendingEdits.delete(toolUseId)
+      settlement.emit(toolEvent('result', '', { ok: !part.is_error, preview, toolId: toolUseId }, edit))
+    }
+  }
+}
+
+function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+  const { bg, settlement, usage, config } = ctx
+  // 注意：后台任务场景进程会吐出多段 result（首段如 "STARTED"，末段才是真实交付），
+  // 这里只落账不收口；收口时机由下方三分支决定。
+  const response = jsonString(j.result)
+  usage.resultCount++
+  usage.latestResult = { response, ok: !j.is_error, error: j.is_error ? response : undefined }
+  usage.latestCostUsd = jsonNumber(j.total_cost_usd) ?? usage.latestCostUsd
+  usage.latestNumTurns = jsonNumber(j.num_turns) ?? usage.latestNumTurns
+  usage.latestDurationMs = jsonNumber(j.duration_ms) ?? usage.latestDurationMs
+  usage.latestModelUsage = j.modelUsage
+  const rawUsage = jsonObject(j.usage)
+  if (Object.keys(rawUsage).length) {
+    usage.latestUsageRaw = rawUsage
+    usage.tokenSums.input += jsonNumber(rawUsage.input_tokens) ?? 0
+    usage.tokenSums.output += jsonNumber(rawUsage.output_tokens) ?? 0
+    usage.tokenSums.cacheRead += jsonNumber(rawUsage.cache_read_input_tokens) ?? 0
+    usage.tokenSums.cacheCreation += jsonNumber(rawUsage.cache_creation_input_tokens) ?? 0
+  }
+  settlement.pushDelegation(response)
+  usage.usagePending = true
+  // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型）；
+  // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照。
+  const providerWindow = modelContextWindow(j.modelUsage, usage.activeModel)
+  if (providerWindow) {
+    config.events.onContextUsage?.({
+      maxTokens: providerWindow.maxTokens,
+      maxTokensSource: 'provider',
+      ...(providerWindow.model ? { model: providerWindow.model } : {})
+    })
+  }
+  if (!usage.sawAssistantUsage) {
+    const fallbackUsage = anthropicContextUsage(rawUsage)
+    if (fallbackUsage) {
+      config.events.onContextUsage?.({ ...fallbackUsage, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
+    }
+  }
+  if (!bg.sawBackgroundTask && bg.bgTasks.size === 0) {
+    // 普通无后台任务回合：与旧行为逐字段一致，0ms 立即收尾
+    settlement.emitUsageAndFinal()
+    settlement.finish(!j.is_error, response, j.is_error ? response : undefined)
+  } else if (bg.bgTasks.size > 0) {
+    // 仍有活跃后台任务：进入等待态（心跳续命 + 兜底定时器），等回调回合最终 result
+    bg.enterBgWait()
+  } else {
+    // 观测过后台任务且台账已清空：
+    // - resultCount===1 可能是「快速后台任务在首 result 前已完成、Claude 即将发回调 LLM 请求」的竞态，
+    //   默认给 45s 宽限（一旦 init/assistant 到达立即取消；若无回调，真实进程在 <100ms 内退出并经 runner.exited 收口）；
+    // - resultCount>1 或测试显式覆写 AGENTDECK_BG_DRAIN_GRACE_MS 时走短宽限兜底。
+    bg.armDrainGrace(usage.resultCount === 1 && !process.env.AGENTDECK_BG_DRAIN_GRACE_MS ? Math.max(bgDrainGraceMs(), 45_000) : bgDrainGraceMs())
+  }
+}
+
+export function createClaudeLineHandler(ctx: ClaudeTurnContext): (obj: unknown) => void {
+  return (obj: unknown) => {
+    if (!isJsonObject(obj)) return
+    const j = obj
+    ctx.config.events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
+    if (j.type === 'system') handleClaudeSystemEvent(ctx, j)
+    else if (j.type === 'assistant') handleAssistantEvent(ctx, j)
+    else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) handleUserEvent(ctx, j)
+    else if (j.type === 'result') handleResultEvent(ctx, j)
+  }
+}

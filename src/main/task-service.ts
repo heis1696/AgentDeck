@@ -7,6 +7,7 @@ import type { TaskBorrowMeta } from '../shared/borrow'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
+import { collectTaskCascade } from './task-lifecycle'
 import { resolveInheritedIntegrationState } from './git'
 import { assertOrdinaryTaskAgent } from './ordinary-task-agent'
 
@@ -28,6 +29,8 @@ export interface TaskCreateInput {
   thinkingReason?: string
   skipTriage?: boolean
   handoff?: string
+  /** 持续施工；子单、目标、会议和内部会话传了也不生效 */
+  continuousRelay?: boolean
   transfer?: TaskTransferMeta
   startNow?: boolean
   parked?: boolean
@@ -164,19 +167,7 @@ export class TaskService {
   }
 
   taskCascade(taskIds: string[]): Task[] {
-    const ids = new Set(taskIds)
-    const tasks = this.store.list()
-    let changed = true
-    while (changed) {
-      changed = false
-      for (const task of tasks) {
-        if (task.parentTaskId && ids.has(task.parentTaskId) && !ids.has(task.id)) {
-          ids.add(task.id)
-          changed = true
-        }
-      }
-    }
-    return tasks.filter((task) => ids.has(task.id))
+    return collectTaskCascade(this.store.list(), taskIds)
   }
 
   /** Retention deletes data only: never remove a branch or worktree. */
@@ -185,14 +176,7 @@ export class TaskService {
     const terminal = (items: Task[]) => items.every((task) => ['done', 'failed', 'cancelled'].includes(task.status))
     if (!terminal(tasks) || !validate(tasks)) return null
     const deleted = this.store.transaction((tx) => {
-      const ids = new Set(taskIds)
-      const all = tx.list()
-      let grew = true
-      while (grew) {
-        grew = false
-        for (const task of all) if (task.parentTaskId && ids.has(task.parentTaskId) && !ids.has(task.id)) { ids.add(task.id); grew = true }
-      }
-      const current = all.filter((task) => ids.has(task.id))
+      const current = collectTaskCascade(tx.list(), taskIds)
       if (current.some((task) => task.gitOperation !== undefined)) return null
       if (current.length !== tasks.length || !terminal(current) || !current.every((task) => tasks.some((prior) => prior.id === task.id && prior.runId === task.runId && sameExecutionOwner(prior.executionOwner, task.executionOwner))) || !validate(current)) return null
       for (const task of current) tx.delete(task.id)
@@ -315,6 +299,9 @@ export class TaskService {
         ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),
         ...(input.skipTriage ? { skipTriage: true } : {}),
         ...(input.handoff?.trim() ? { handoff: input.handoff.trim() } : {}),
+        ...(input.continuousRelay === true && !input.parentTaskId && !input.goalId && !input.meetingId
+          && !input.officeAgentId && !input.consult && !input.council && !input.investigation && !input.suppressIssue
+          ? { continuousRelay: true } : {}),
         ...(input.startNow === false || input.parked ? { parked: true } : {}),
         ...(input.backgroundRunning ? { backgroundRunning: true } : {}),
         ...(input.suppressIssue ? { suppressIssue: true } : {}),
@@ -444,6 +431,7 @@ export class TaskService {
         title: '▶ ' + (firstLine?.slice(0, 40) ?? source.title + ' (next phase)'),
         prompt: brief, workdir: inherited.workdir, agentId: source.agentId, backend: source.backend,
         issueId, continuesFrom: source.id, trigger: 'handoff',
+        ...(source.continuousRelay && !source.goalId ? { continuousRelay: true } : {}),
         ...(familyId?.trim() ? { familyId: familyId.trim() } : {}),
         ...(inherited.integration ? { integration: inherited.integration } : {}),
         ...(inherited.worktree ? { worktree: inherited.worktree } : {}),

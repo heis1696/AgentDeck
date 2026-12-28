@@ -121,10 +121,17 @@ export class PermissionBroker {
     }
   }
 
+  /** 任务删除后连同内容版本一起清掉；cancelTask 只拒绝在途请求，任务还可能重跑 */
+  forgetTask(taskId: string) {
+    this.cancelTask(taskId)
+    this.taskVersions.delete(taskId)
+  }
+
   shutdown() {
     this.closed = true
     for (const [key, pending] of [...this.pending]) {
       this.settle(key, pending, { decision: 'deny' }, 'cancelled')
     }
+    this.taskVersions.clear()
   }
 }

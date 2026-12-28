@@ -1,0 +1,66 @@
+// 服务名、工具名与工具分类。
+
+/** 内部 MCP 工具名常量（单源定义，供 MCP Server、权限自动放行与冒烟测试共用） */
+export const AGENTDECK_MCP_SERVER_NAME = 'agentdeck' as const
+
+export const AGENTDECK_MCP_TOOLS = {
+  askUser: 'agentdeck_ask_user',
+  context: 'agentdeck_context',
+  dispatchWorker: 'agentdeck_dispatch_worker',
+  followupWorker: 'agentdeck_followup_worker',
+  submitReview: 'agentdeck_submit_review',
+  readReport: 'agentdeck_read_report',
+  readParentTask: 'agentdeck_read_parent_task',
+  recordRound: 'agentdeck_record_round',
+  consultCaptain: 'agentdeck_consult_captain',
+  investigate: 'agentdeck_investigate',
+  borrowWorker: 'agentdeck_borrow_worker',
+  handoffPhase: 'agentdeck_handoff_phase',
+  memoryRead: 'agentdeck_memory_read',
+  memorySearch: 'agentdeck_memory_search',
+  memoryUpsert: 'agentdeck_memory_upsert',
+  memoryDelete: 'agentdeck_memory_delete',
+  workerReviews: 'agentdeck_worker_reviews',
+  cloneWorker: 'agentdeck_clone_worker',
+  tuneWorker: 'agentdeck_tune_worker',
+  retireWorker: 'agentdeck_retire_worker',
+  togglePrototype: 'agentdeck_toggle_prototype',
+  conveneCouncil: 'agentdeck_convene_council',
+  concludeRelay: 'agentdeck_conclude_relay',
+  familyNoteAdd: 'agentdeck_family_note_add',
+  familyNoteUpdate: 'agentdeck_family_note_update',
+  familyNoteDelete: 'agentdeck_family_note_delete'
+} as const
+
+const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
+
+/** 九个异步协作工具（统一回执最小集：成功 ok:true + accepted:true + nextStep，拒绝 ok:false + accepted:false + error） */
+export const ASYNC_COLLAB_TOOL_NAMES = new Set<string>([
+  AGENTDECK_MCP_TOOLS.dispatchWorker,
+  AGENTDECK_MCP_TOOLS.followupWorker,
+  AGENTDECK_MCP_TOOLS.investigate,
+  AGENTDECK_MCP_TOOLS.consultCaptain,
+  AGENTDECK_MCP_TOOLS.borrowWorker,
+  AGENTDECK_MCP_TOOLS.conveneCouncil,
+  AGENTDECK_MCP_TOOLS.askUser,
+  AGENTDECK_MCP_TOOLS.handoffPhase,
+  AGENTDECK_MCP_TOOLS.concludeRelay
+])
+
+/** 识别 AgentDeck 内部协作 MCP 工具名（各 CLI 命名前缀差异：mcp__agentdeck__* / mcp_agentdeck_* / agentdeck:* / 裸名），
+ *  供非 yolo 模式的权限桥自动放行，避免领队派单/审核弹人工权限确认。 */
+export function isAgentDeckMcpToolName(toolName: string): boolean {
+  const normalized = toolName.trim().toLowerCase()
+  if (!normalized) return false
+  if (INTERNAL_TOOL_NAMES.has(normalized)) return true
+  if (
+    normalized.startsWith('mcp__agentdeck__')
+    || normalized.startsWith('mcp_agentdeck_')
+    || normalized.startsWith('agentdeck__')
+    || normalized.startsWith('agentdeck:')
+    || normalized.startsWith('agentdeck/')
+  ) {
+    return true
+  }
+  return false
+}

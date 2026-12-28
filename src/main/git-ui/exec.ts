@@ -5,6 +5,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitOpProgress, GitOpProgressPhase, GitOutputEntry } from '../../shared/git-ui'
+import { GIT_CONFIG_ENV_KEYS, GIT_REPO_ENV_KEYS, gitPerfArgs, taskkillTree, TREE_KILL_CLOSE_GRACE_MS } from '../git/process'
 import { FoldingTextWindow, type GitOutput } from './output'
 import { createGitProgressTracker, toGitOpProgress, type ParsedGitProgress } from './progress'
 
@@ -75,18 +76,12 @@ const DEFAULT_TIMEOUT_MS = 120_000
 const LOCK_RETRY_DELAYS_MS = [300, 600, 1000, 1400, 1800]
 const STALE_LOCK_EARLY_STOP_AGE_MS = 30_000
 const STALE_LOCK_EARLY_STOP_MIN_RETRIES = 2
+// 只看 stderr 且锚定行首：业务输出里提到 index.lock 不算撞锁。委派侧用更宽的 GIT_LOCK_ERROR_RE，两者有意不同。
 const LOCK_CONFLICT = /^(?:(?:fatal|error):\s*)?(?:Unable to create '[^\r\n']*\.lock': File exists|Another git process seems to be running|(?:[^\r\n]*[\\/])?index\.lock(?:\r?$|: File exists))/im
 const MAX_LOG_BYTES = 32 * 1024
 const LOG_WINDOW_BYTES = MAX_LOG_BYTES - 128
 const PUBLISH_THROTTLE_MS = 200
-const KILL_DEADLINE_MS = 3_000
-const CLOSE_GRACE_MS = 500
-const REPO_ENV_KEYS = new Set([
-  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CEILING_DIRECTORIES', 'GIT_NAMESPACE',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'
-])
+const STRIPPED_ENV_KEYS = new Set<string>([...GIT_REPO_ENV_KEYS, ...GIT_CONFIG_ENV_KEYS])
 
 function scrubSecrets(text: string, secrets?: readonly string[]): string {
   if (!text || !secrets?.length) return text
@@ -113,7 +108,7 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   }
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase()
-    if (REPO_ENV_KEYS.has(upper) || upper.startsWith('GIT_AUTHOR_') || upper.startsWith('GIT_COMMITTER_')
+    if (STRIPPED_ENV_KEYS.has(upper) || upper.startsWith('GIT_AUTHOR_') || upper.startsWith('GIT_COMMITTER_')
       || upper.startsWith('GIT_CONFIG_KEY_') || upper.startsWith('GIT_CONFIG_VALUE_')
       || upper === 'GIT_TERMINAL_PROMPT' || upper === 'GCM_INTERACTIVE' || upper === 'LC_ALL'
       || (options.readOnly !== false && upper === 'GIT_OPTIONAL_LOCKS')) delete env[key]
@@ -135,38 +130,14 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   return env
 }
 
-function killTree(child: ChildProcess): Promise<boolean> {
-  if (!child.pid) return Promise.resolve(false)
-  if (process.platform !== 'win32') {
-    try { process.kill(-child.pid, 'SIGKILL'); return Promise.resolve(true) } catch {
-      try { child.kill('SIGKILL') } catch {}
-      return Promise.resolve(false)
-    }
-  }
-  return new Promise((resolve) => {
-    try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-      let finished = false
-      const deadline = setTimeout(() => {
-        try { killer.kill('SIGKILL') } catch {}
-        finish(false)
-      }, KILL_DEADLINE_MS)
-      deadline.unref()
-      const finish = (killed: boolean) => {
-        if (finished) return
-        finished = true
-        clearTimeout(deadline)
-        if (!killed) { try { child.kill('SIGKILL') } catch {} }
-        resolve(killed)
-      }
-      killer.once('error', () => finish(false))
-      killer.once('exit', (code) => finish(code === 0))
-      killer.once('close', (code) => finish(code === 0))
-    } catch {
-      try { child.kill('SIGKILL') } catch {}
-      resolve(false)
-    }
-  })
+/** 返回是否已发起整树强杀（只用于诊断文案与截断判定，不代表已确认停写）。 */
+async function killTree(child: ChildProcess): Promise<boolean> {
+  if (!child.pid) return false
+  let killed = false
+  if (process.platform === 'win32') killed = (await taskkillTree(child.pid)).confirmed
+  else try { process.kill(-child.pid, 'SIGKILL'); killed = true } catch { /* 进程组已不在 */ }
+  if (!killed) { try { child.kill('SIGKILL') } catch { /* 已退出 */ } }
+  return killed
 }
 
 function formatCommand(cwd: string, args: string[]): string {
@@ -358,7 +329,7 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
           child?.stderr?.destroy()
           child?.unref()
           void finish(exitCode, exitSignal)
-        }, CLOSE_GRACE_MS)
+        }, TREE_KILL_CLOSE_GRACE_MS)
         closeGrace.unref()
       })
     }
@@ -522,14 +493,8 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
       return
     }
     try {
-      // Windows Git 2.50 下系统 etc/gitconfig 开启 core.fscache=true 时，配合 checkout.workers>1 执行写操作
-      // 会触发 "unable to stat just-written file: No such file or directory"；写命令显式关闭 fscache，只读命令保留提速。
-      const perfArgs = [
-        '-c', 'core.preloadindex=true',
-        ...(process.platform === 'win32' ? ['-c', `core.fscache=${readOnly ? 'true' : 'false'}`, '-c', 'core.longpaths=true'] : [])
-      ]
       const internalArgs = options.internalArgs ? [...options.internalArgs] : []
-      child = spawn('git', ['-C', cwd, ...perfArgs, ...internalArgs, ...args], {
+      child = spawn('git', ['-C', cwd, ...gitPerfArgs(readOnly), ...internalArgs, ...args], {
         env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
       })
       if (options.input !== undefined && child.stdin) {

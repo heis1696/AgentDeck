@@ -15,8 +15,7 @@ import {
   type MatrixCellInfo
 } from './shared/capability-model'
 import { CellStateIcon } from './shared/ui'
-
-const SESSION_MCP_BACKENDS = new Set(['claude', 'codex', 'agy', 'pi', 'workbuddy'])
+import { backendHas } from '../../../../shared/backend-capabilities'
 
 interface AttachPopoverState {
   mcpName: string
@@ -283,7 +282,7 @@ export function CapabilityMatrix({
             <div className="ch-pop-list">
               {assignableAgents.map((agent) => {
                 const attached = Boolean(agent.attachedMcpServers?.includes(attachPopover.mcpName))
-                const supportsSession = SESSION_MCP_BACKENDS.has(agent.backend)
+                const supportsSession = backendHas(agent.backend, 'sessionMcp')
                 return (
                   <button
                     key={agent.id}

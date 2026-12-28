@@ -5,7 +5,6 @@
 //   执行批准后的编制授权回调、并发跑完 readonly 只读借调子单并捕获原始全文，以及将批准的 edit
 //   借调项规范化交还给调用方走 ChildSpawner 隔离 worktree 建单。
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
 import type { Task, ThinkingLevel, ThinkingSource } from '../shared/types'
 import { buildTaskLookup, resolveFamilyId } from '../shared/family'
 import { isSubordinateActiveForLeader } from '../shared/team-evolution'
@@ -30,19 +29,14 @@ import {
   type PendingBorrowItem,
   type TaskBorrowMeta
 } from '../shared/borrow'
-import { escapeProtocolLiterals, type AgentLike } from './delegate'
+import type { AgentLike } from './collab-types'
+import { escapeProtocolLiterals } from './execution/feedback-budget'
 import { waitForChildTasks } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
-import { atomicWriteJson, readJsonFile } from './persistence'
+import { clampForStore, CollabRecordStore, newCollabId } from './collab-record-store'
 
 const BORROW_SCHEMA_VERSION = 1 as const
 const DEFAULT_POLL_INTERVAL_MS = 200
-
-interface PersistedBorrowDoc {
-  schemaVersion: number
-  borrows: BorrowRecord[]
-  issueMembers?: IssueBorrowedMember[]
-}
 
 export interface BorrowableAgentInfo {
   agent: AgentLike
@@ -241,19 +235,6 @@ export interface BorrowBatchOutcome {
   abandoned?: boolean
 }
 
-function newBorrowId(prefix: 'brw' | 'bbat' | 'bitm'): string {
-  return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
-}
-
-function clampForStore(text: string | undefined): string | undefined {
-  if (!text) return undefined
-  const trimmed = text.trim()
-  if (!trimmed) return undefined
-  return trimmed.length > BORROW_STORED_RESPONSE_MAX_CHARS
-    ? `${trimmed.slice(0, BORROW_STORED_RESPONSE_MAX_CHARS)}\n\n…（过长已截断）`
-    : trimmed
-}
-
 function isValidBorrowRecordShape(raw: unknown): raw is BorrowRecord {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
@@ -278,41 +259,27 @@ function isValidIssueBorrowedMemberShape(raw: unknown): raw is IssueBorrowedMemb
     && (rec.leaderAgentId === undefined || typeof rec.leaderAgentId === 'string')
 }
 
-export class BorrowStore {
-  private readonly file: string
-  private borrows: BorrowRecord[] = []
-  private issueMembers: IssueBorrowedMember[] = []
+export class BorrowStore extends CollabRecordStore<BorrowRecord> {
+  private issueMembers: IssueBorrowedMember[]
 
   constructor(userDataDir: string) {
-    this.file = path.join(userDataDir, 'borrows.json')
-    const loaded = this.load()
-    this.borrows = loaded.borrows
-    this.issueMembers = loaded.issueMembers
-  }
-
-  private load(): { borrows: BorrowRecord[]; issueMembers: IssueBorrowedMember[] } {
-    const raw: unknown = readJsonFile(this.file, { schemaVersion: BORROW_SCHEMA_VERSION, borrows: [], issueMembers: [] })
-    const items = Array.isArray(raw)
-      ? raw
-      : (raw && typeof raw === 'object' && Array.isArray((raw as Partial<PersistedBorrowDoc>).borrows))
-        ? (raw as Partial<PersistedBorrowDoc>).borrows!
-        : []
-    const members = raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray((raw as Partial<PersistedBorrowDoc>).issueMembers)
-      ? (raw as Partial<PersistedBorrowDoc>).issueMembers!
-      : []
-    return {
-      borrows: items.filter(isValidBorrowRecordShape),
-      issueMembers: members.filter(isValidIssueBorrowedMemberShape)
-    }
-  }
-
-  private save(): void {
-    const doc: PersistedBorrowDoc = {
+    let members: IssueBorrowedMember[] = []
+    super({
+      file: path.join(userDataDir, 'borrows.json'),
+      key: 'borrows',
       schemaVersion: BORROW_SCHEMA_VERSION,
-      borrows: this.borrows,
-      issueMembers: this.issueMembers
-    }
-    atomicWriteJson(this.file, doc)
+      cap: BORROW_STORED_CAP,
+      isValid: isValidBorrowRecordShape,
+      isLive: (b) => b.status === 'pending_approval' || b.status === 'running',
+      onLoad: (document) => {
+        if (Array.isArray(document.issueMembers)) members = document.issueMembers.filter(isValidIssueBorrowedMemberShape)
+      }
+    })
+    this.issueMembers = members
+  }
+
+  protected override extraDocument(): Record<string, unknown> {
+    return { issueMembers: this.issueMembers }
   }
 
   listIssueMembers(familyId: string, leaderAgentId?: string): IssueBorrowedMember[] {
@@ -374,68 +341,19 @@ export class BorrowStore {
     return removed
   }
 
-  list(parentTaskId?: string): BorrowRecord[] {
-    const base = parentTaskId ? this.borrows.filter((b) => b.parentTaskId === parentTaskId) : this.borrows
-    return [...base].sort((a, b) => b.createdAt - a.createdAt)
-  }
-
-  get(borrowId: string): BorrowRecord | undefined {
-    return this.borrows.find((b) => b.id === borrowId)
-  }
-
-  upsert(record: BorrowRecord): BorrowRecord {
-    const idx = this.borrows.findIndex((b) => b.id === record.id)
-    if (idx >= 0) {
-      this.borrows[idx] = record
-    } else {
-      this.borrows.push(record)
-    }
-    if (this.borrows.length > BORROW_STORED_CAP) {
-      const live = this.borrows.filter((b) => b.status === 'pending_approval' || b.status === 'running')
-      const settled = this.borrows
-        .filter((b) => b.status !== 'pending_approval' && b.status !== 'running')
-        .sort((a, b) => a.createdAt - b.createdAt)
-      const keepSettled = Math.max(0, BORROW_STORED_CAP - live.length)
-      this.borrows = [...(keepSettled > 0 ? settled.slice(-keepSettled) : []), ...live]
-        .sort((a, b) => a.createdAt - b.createdAt)
-    }
-    this.save()
-    return record
-  }
-
   deleteByParentTasks(parentTaskIds: readonly string[]): string[] {
-    if (!parentTaskIds.length) return []
     const targets = new Set(parentTaskIds)
-    const deleted: string[] = []
-    this.borrows = this.borrows.filter((b) => {
-      if (targets.has(b.parentTaskId)) {
-        deleted.push(b.id)
-        return false
-      }
-      return true
-    })
-    if (deleted.length) this.save()
-    return deleted
+    return this.removeWhere((b) => targets.has(b.parentTaskId))
   }
 
   recoverRunning(now = Date.now()): BorrowRecord[] {
-    const recovered: BorrowRecord[] = []
-    let changed = false
-    this.borrows = this.borrows.map((b) => {
-      if (b.status !== 'pending_approval' && b.status !== 'running') return b
-      changed = true
-      const next: BorrowRecord = {
-        ...b,
-        status: b.status === 'pending_approval' ? 'cancelled' : 'failed',
-        error: b.status === 'pending_approval' ? '应用重启导致借调审批中断' : (b.error || '应用重启导致借调执行中断'),
-        updatedAt: now,
-        endedAt: now
-      }
-      recovered.push(next)
-      return next
-    })
-    if (changed) this.save()
-    return recovered
+    return this.settleLive((b) => ({
+      ...b,
+      status: b.status === 'pending_approval' ? 'cancelled' : 'failed',
+      error: b.status === 'pending_approval' ? '应用重启导致借调审批中断' : (b.error || '应用重启导致借调执行中断'),
+      updatedAt: now,
+      endedAt: now
+    }))
   }
 }
 
@@ -733,7 +651,7 @@ export class BorrowService {
       ...existing,
       status,
       ...(detail?.error ? { error: detail.error } : {}),
-      ...(detail?.response ? { response: clampForStore(detail.response) } : {}),
+      ...(detail?.response ? { response: clampForStore(detail.response, BORROW_STORED_RESPONSE_MAX_CHARS) } : {}),
       updatedAt: now,
       endedAt: now
     }
@@ -832,7 +750,7 @@ export class BorrowService {
             continue
           }
           if (existingTemp.mode === 'edit' || mode === 'readonly') {
-            const borrowId = newBorrowId('brw')
+            const borrowId = newCollabId('brw')
             const reusedRec: BorrowRecord = {
               id: borrowId,
               parentTaskId: parent.id,
@@ -938,8 +856,8 @@ export class BorrowService {
       }
 
       remaining--
-      const borrowId = newBorrowId('brw')
-      const itemId = newBorrowId('bitm')
+      const borrowId = newCollabId('brw')
+      const itemId = newCollabId('bitm')
       const record: BorrowRecord = {
         id: borrowId,
         parentTaskId: parent.id,
@@ -971,7 +889,7 @@ export class BorrowService {
     }
 
     if (staged.length > 0) {
-      const batchId = newBorrowId('bbat')
+      const batchId = newCollabId('bbat')
       const pendingItems: PendingBorrowItem[] = staged.map(({ itemId, record, info }) => ({
         itemId,
         borrowId: record.id,
@@ -1245,7 +1163,7 @@ export class BorrowService {
       const settledRec: BorrowRecord = {
         ...rec,
         status,
-        ...(rawText ? { response: clampForStore(rawText) } : {}),
+        ...(rawText ? { response: clampForStore(rawText, BORROW_STORED_RESPONSE_MAX_CHARS) } : {}),
         ...(errText ? { error: errText } : {}),
         updatedAt: finishedAt,
         endedAt: finishedAt

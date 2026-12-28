@@ -2,7 +2,8 @@
 // 全部为纯字符串/纯函数（不 import electron）——业务模块只从这里取文案，解析器仍在 delegate.ts。
 // AgentLike 是委派域核心类型（定义在 delegate.ts），type-only 引入：编译期擦除，不构成运行时环依赖。
 // 措辞约定（术语表、单一发射点、规则放在决策处）与注入地图见 docs/PROMPTS.md。
-import type { AgentLike } from '../delegate'
+import { backendHas } from '../../shared/backend-capabilities'
+import type { AgentLike } from '../collab-types'
 import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 
@@ -72,7 +73,7 @@ export function resolveConsultTargets(
   if (opts?.explicitOnly) return []
   const subordinateIds = new Set([...(agent.subordinates ?? []), ...(opts?.subs ?? []).map((a) => a.id)])
   return team.filter((a) => {
-    if (a.id === agent.id || a.disabled === true || a.backend.toLowerCase() === 'dsh' || subordinateIds.has(a.id) || isSystemAgent(a)) return false
+    if (a.id === agent.id || a.disabled === true || !backendHas(a.backend, 'resumable') || subordinateIds.has(a.id) || isSystemAgent(a)) return false
     return isCaptainLike(a)
   })
 }

@@ -28,7 +28,7 @@ const electronStub = {
 const gatePlugin = {
   name: 'pause-real-git',
   setup(builder) {
-    builder.onResolve({ filter: /^\.\/git$/ }, (args) => args.importer.endsWith('delegate.ts') ? { path: 'git', namespace: 'git-gate' } : undefined)
+    builder.onResolve({ filter: /^\.\.?\/git$/ }, (args) => /((delegate|worktree-return)\.ts|[\\/]delegate[\\/][\w-]+\.ts)$/.test(args.importer) ? { path: 'git', namespace: 'git-gate' } : undefined)
     builder.onResolve({ filter: /.*/, namespace: 'git-gate' }, () => ({ path: gitSource, namespace: 'file' }))
     builder.onLoad({ filter: /.*/, namespace: 'git-gate' }, () => ({
       loader: 'js',

@@ -224,6 +224,21 @@ try {
     })
     check(txListCalls === 1 && goalNoDedupe.requestSpanId === 'rsp_g_1', 'Goal fallback create without dedupeKey calls tx.list() once')
 
+    // Continuous construction uses the existing same-Issue phase transition.
+    const relayRoot = service.create({ title: 'phases', prompt: 'Implement phase 1 and 2', continuousRelay: true })
+    const next = { sourceTaskId: relayRoot.id, issueId: relayRoot.issueId, brief: '阶段 2/2 完成验证并交付', start: 'auto' }
+    const phase = service.resolveHandoffTask(next)
+    check(relayRoot.continuousRelay && !relayRoot.goalId && phase?.created && phase.task.continuousRelay
+      && phase.task.issueId === relayRoot.issueId && phase.task.continuesFrom === relayRoot.id && !phase.task.parked,
+      'continuous relay reaches a fresh phase of the same Issue without a Goal')
+    check(service.resolveHandoffTask(next)?.created === false, 'continuous relay replays cannot enqueue a second phase')
+    const isolated = service.create({ title: 'child', prompt: 'work', parentTaskId: relayRoot.id, continuousRelay: true })
+    const goalOnly = service.create({ title: 'goal', prompt: 'work', goalId: 'separate_goal', continuousRelay: true })
+    check(!isolated.continuousRelay && !goalOnly.continuousRelay && !user.continuousRelay, 'other tasks keep their own execution policy')
+    store.flush()
+    const restored = new TaskStore(data, { recoverRunning: false })
+    check(phase && restored.get(phase.task.id)?.continuousRelay === true, 'phase policy survives reopening the store')
+
     // Runner notes append asynchronously flushed snapshots; drain them before
     // removing the temporary directory so no timer can write after cleanup.
     store.flush()

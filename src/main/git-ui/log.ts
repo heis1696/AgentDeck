@@ -10,7 +10,7 @@ import type {
 import type { RepoContext } from './guard'
 import { validateFiles, type WriteContext } from './commit'
 import { GIT_PROGRESS_POLICIES } from './progress'
-import { safePath } from './refs'
+import { safePath } from './safe-path'
 
 type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean; outputId?: string; stdoutBuffer?: Buffer }
 type GitRunner = Pick<RepoContext, 'git'>

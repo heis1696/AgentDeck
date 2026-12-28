@@ -1,3 +1,4 @@
+import { backendHas } from '../../../../shared/backend-capabilities'
 import { MEETING_ROOM_MAX_MEMBERS, MEETING_ROOM_MIN_MEMBERS } from '../../../../shared/meeting-room'
 import { MEETING_FOCUS_MAX_CHARS } from '../../../../shared/meeting'
 import type { AgentInfo } from '../../../../shared/contracts'
@@ -16,7 +17,7 @@ export interface MeetingSeat {
 
 /** 参会资格：非系统内置 Agent、非 dsh 平台；不要求队长头衔 */
 export function eligibleMeetingAgents(agents: AgentInfo[]): AgentInfo[] {
-  return agents.filter((agent) => !isSystemAgent(agent) && agent.backend.toLowerCase() !== 'dsh')
+  return agents.filter((agent) => !isSystemAgent(agent) && backendHas(agent.backend, 'resumable'))
 }
 
 /** 共享标题推导：取首行、剥 markdown 记号、压缩空白、截 72 字（topic 只作标题） */

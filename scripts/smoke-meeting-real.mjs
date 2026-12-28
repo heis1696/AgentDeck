@@ -61,6 +61,7 @@ async function bundle(source, outfile) {
   const safeClaude = source === 'src/main/backends/claude.ts'
   const safeCodex = source === 'src/main/backends/codex.ts'
   let transformed = false
+  const claudeChecks = { args: false, resume: false, binding: false, line: false }
   await build({
     entryPoints: [path.join(ROOT, source)],
     outfile,
@@ -70,7 +71,11 @@ async function bundle(source, outfile) {
     target: 'node18',
     external: ['electron'],
     plugins: safeClaude || safeCodex ? [{ name: 'text-only-meeting-fixture', setup(plugin) {
-      plugin.onLoad({ filter: /[/\\]backends[/\\](claude|codex)\.ts$/ }, (args) => {
+      plugin.onLoad({
+        filter: safeCodex
+          ? /[/\\]backends[/\\]codex\.ts$/
+          : /[/\\]backends[/\\]claude[/\\](?:run-turn|backend|events|events-system)\.ts$/
+      }, (args) => {
         let contents = fs.readFileSync(args.path, 'utf8')
         if (safeCodex) {
           const start = contents.indexOf('    const common =')
@@ -110,54 +115,68 @@ async function bundle(source, outfile) {
           transformed = true
           return { contents, loader: 'ts' }
         }
-        const start = contents.indexOf('    const args = [')
-        const end = contents.indexOf("    let sessionId =", start)
-        if (start < 0 || end < start) throw new Error('Cannot verify Claude fixture safety transform')
-        const safeArgs = `    const fixtureGlobal = globalThis as unknown as { meetingFixtureCalls?: number }
-    fixtureGlobal.meetingFixtureCalls = (fixtureGlobal.meetingFixtureCalls ?? 0) + 1
-    if (fixtureGlobal.meetingFixtureCalls > 9) throw new Error('Real meeting call budget exhausted')
-    let fixtureToolCatalogueVerified = false
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose',
-      '--append-system-prompt', '本次仅做无工具小议题联调。请简洁作答，说明正文不超过180个汉字。必须遵守本轮会议的输出格式：回复最后一块是 meeting-data 数据块。不同意时如实填写，不要为通过测试而妥协。',
-      '--tools', '', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      '--settings', '{"disableAllHooks":true}', '--setting-sources', 'user',
-      '--permission-mode', 'plan', '--permission-prompts', 'none', '--no-session-persistence',
-      '--max-turns', '4', '--max-budget-usd', '0.25', '--effort', 'low',
-      ...(model ? ['--model', model] : [])]
+        const normalizedPath = args.path.replace(/\\/g, '/')
+        if (normalizedPath.endsWith('/claude/run-turn.ts')) {
+          const start = contents.indexOf('  const args = [')
+          const end = contents.indexOf('  const usage =', start)
+          if (start < 0 || end < start) throw new Error('Cannot verify Claude fixture safety transform (args)')
+          const safeArgs = `  const fixtureGlobal = globalThis as unknown as { meetingFixtureCalls?: number }
+  fixtureGlobal.meetingFixtureCalls = (fixtureGlobal.meetingFixtureCalls ?? 0) + 1
+  if (fixtureGlobal.meetingFixtureCalls > 9) throw new Error('Real meeting call budget exhausted')
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose',
+    '--append-system-prompt', '本次仅做无工具小议题联调。请简洁作答，说明正文不超过180个汉字。必须遵守本轮会议的输出格式：回复最后一块是 meeting-data 数据块。不同意时如实填写，不要为通过测试而妥协。',
+    '--tools', '', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    '--settings', '{"disableAllHooks":true}', '--setting-sources', 'user',
+    '--permission-mode', 'plan', '--permission-prompts', 'none', '--no-session-persistence',
+    '--max-turns', '4', '--max-budget-usd', '0.25', '--effort', 'low',
+    ...(model ? ['--model', model] : [])]
 `
-        contents = contents.slice(0, start) + safeArgs + contents.slice(end)
-        const sessionBinding = '          sessionId = jsonString(j.session_id, sessionId)'
-        if (!contents.includes(sessionBinding) || !contents.includes('    supportsResume: true,')) throw new Error('Cannot verify stateless fixture session binding')
-        contents = contents.replace(sessionBinding, '          sessionId = resumeSessionId || jsonString(j.session_id, sessionId)')
-        contents = contents.replace('    supportsResume: true,', '    supportsResume: false,')
-        contents = contents.replace('        const j = obj', `        const j = obj
-        if (j.type === 'system' && j.subtype === 'init') {
-          const state = globalThis as unknown as { meetingFixtureTools?: unknown[]; meetingFixtureModels?: unknown[] }
-          state.meetingFixtureTools ??= []
-          state.meetingFixtureTools.push(j.tools)
-          state.meetingFixtureModels ??= []
-          state.meetingFixtureModels.push(j.model)
-          const sessions = globalThis as unknown as { meetingFixtureProviderSessions?: unknown[] }
-          sessions.meetingFixtureProviderSessions ??= []
-          sessions.meetingFixtureProviderSessions.push(j.session_id)
-          if (!Array.isArray(j.tools) || j.tools.length) {
-            finish(false, '', 'Text-only fixture tool catalogue is not empty')
-            void runner.kill()
-            return
-          }
-          fixtureToolCatalogueVerified = true
+          contents = contents.slice(0, start) + safeArgs + contents.slice(end)
+          claudeChecks.args = true
+        } else if (normalizedPath.endsWith('/claude/backend.ts')) {
+          if (!contents.includes('    supportsResume: true,')) throw new Error('Cannot verify stateless fixture supportsResume')
+          contents = contents.replace('    supportsResume: true,', '    supportsResume: false,')
+          claudeChecks.resume = true
+        } else if (normalizedPath.endsWith('/claude/events-system.ts')) {
+          const sessionBinding = '  settlement.sessionId = jsonString(j.session_id, settlement.sessionId)'
+          if (!contents.includes(sessionBinding)) throw new Error('Cannot verify stateless fixture session binding')
+          contents = contents.replace(sessionBinding, '  settlement.sessionId = ctx.config.resumeSessionId || jsonString(j.session_id, settlement.sessionId)')
+          claudeChecks.binding = true
+        } else if (normalizedPath.endsWith('/claude/events.ts')) {
+          const handlerHeader = 'export function createClaudeLineHandler(ctx: ClaudeTurnContext): (obj: unknown) => void {'
+          const lineObj = '    const j = obj'
+          if (!contents.includes(handlerHeader) || !contents.includes(lineObj)) throw new Error('Cannot verify Claude fixture line guard')
+          contents = contents.replace(handlerHeader, `${handlerHeader}\n  let fixtureToolCatalogueVerified = false`)
+          contents = contents.replace(lineObj, `    const j = obj
+    if (j.type === 'system' && j.subtype === 'init') {
+      const state = globalThis as unknown as { meetingFixtureTools?: unknown[]; meetingFixtureModels?: unknown[] }
+      state.meetingFixtureTools ??= []
+      state.meetingFixtureTools.push(j.tools)
+      state.meetingFixtureModels ??= []
+      state.meetingFixtureModels.push(j.model)
+      const sessions = globalThis as unknown as { meetingFixtureProviderSessions?: unknown[] }
+      sessions.meetingFixtureProviderSessions ??= []
+      sessions.meetingFixtureProviderSessions.push(j.session_id)
+      if (!Array.isArray(j.tools) || j.tools.length) {
+        ctx.settlement.finish(false, '', 'Text-only fixture tool catalogue is not empty')
+        void ctx.settlement.runner?.kill()
+        return
+      }
+      fixtureToolCatalogueVerified = true
+    }
+    if ((j.type === 'assistant' || j.type === 'result') && !fixtureToolCatalogueVerified) {
+      ctx.settlement.finish(false, '', 'Missing verified empty CLI tool catalogue')
+      void ctx.settlement.runner?.kill()
+      return
+    }
+    if (j.type === 'result') {
+      const state = globalThis as unknown as { meetingFixtureResults?: unknown[] }
+      state.meetingFixtureResults ??= []
+      state.meetingFixtureResults.push({ subtype: j.subtype, isError: j.is_error, numTurns: j.num_turns, costUsd: j.total_cost_usd, resultPreview: typeof j.result === 'string' ? j.result.slice(0, 160) : undefined, resultTail: typeof j.result === 'string' ? j.result.slice(-200) : undefined, errors: j.errors })
+    }`)
+          claudeChecks.line = true
         }
-        if ((j.type === 'assistant' || j.type === 'result') && !fixtureToolCatalogueVerified) {
-          finish(false, '', 'Missing verified empty CLI tool catalogue')
-          void runner.kill()
-          return
-        }
-        if (j.type === 'result') {
-          const state = globalThis as unknown as { meetingFixtureResults?: unknown[] }
-          state.meetingFixtureResults ??= []
-          state.meetingFixtureResults.push({ subtype: j.subtype, isError: j.is_error, numTurns: j.num_turns, costUsd: j.total_cost_usd, resultPreview: typeof j.result === 'string' ? j.result.slice(0, 160) : undefined, resultTail: typeof j.result === 'string' ? j.result.slice(-200) : undefined, errors: j.errors })
-        }`)
-        transformed = true
+        transformed = claudeChecks.args && claudeChecks.resume && claudeChecks.binding && claudeChecks.line
         return { contents, loader: 'ts' }
       })
     } }] : []

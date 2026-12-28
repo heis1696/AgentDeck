@@ -3,8 +3,7 @@ import type { TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import type { TaskService } from './task-service'
 import type { EventLog } from './event-log'
-import { deleteReportCopies, resolveRepositoryRoot } from './git'
-import { deleteFallbackReportCopies } from './execution/feedback-store'
+import { cleanupReportCopies, cleanupTaskRecords, pruneDeletedFamilies, reclaimDeletedWorktrees, resolveReportRoots, resolveTaskFamilies, type TaskCleanupDeps } from './task-cleanup'
 
 const DAY = 86_400_000
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
@@ -17,11 +16,8 @@ export interface RetentionDeps {
   forget(id: string): unknown
   eventLog: Pick<EventLog, 'append'>
   onTaskDeleted?(id: string): void
-  /** 每组过期 Issue/Task 删除落定后回调：候选 familyId 交给家族备注回收检查（全清空才物理删文件） */
-  onFamilyNotesPrune?(candidateFamilyIds: readonly string[]): void
-  reclaimWorktrees?(tasks: readonly Task[]): void | Promise<void>
-  /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（userData/reports，随过期任务级联清理） */
-  fallbackReportsDir?: string
+  /** 记录、报告副本、工作树、家族备注的清理依赖；省略时只删任务与 Issue */
+  cleanup?: TaskCleanupDeps
   now?(): number
 }
 export interface RetentionReport { deletedIssues: number; deletedTasks: number; deletedComments: number; deletedRuns: number }
@@ -101,18 +97,11 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
         return current.safe && current.tasks.length === ids.size && current.tasks.every((task) => ids.has(task.id))
           && current.issues.length === plan.issues.length && current.issues.every((item) => plan.issues.some((prior) => prior.id === item.id))
       }
-      // 报告副本 GC 挂线二（retention 级联）：删除前按计划内任务收齐主仓库根（worktree
-      // 内外一致解析）；删除落定后副本随任务一并清掉，不留孤儿全文
-      const copyRoots = new Set<string>()
-      for (const task of plan.tasks) {
-        if (task.worktree?.repoDir) copyRoots.add(task.worktree.repoDir)
-        else if (task.workdir) {
-          try {
-            const root = await resolveRepositoryRoot(task.workdir)
-            if (root) copyRoots.add(root)
-          } catch { /* 非仓库目录无副本可清 */ }
-        }
-      }
+      // 仓库根与家族都要在删除前解析
+      const reportRoots = deps.cleanup ? await resolveReportRoots(plan.tasks) : []
+      const families = deps.cleanup
+        ? [...plan.issues.map((item) => item.familyId?.trim() || item.id), ...resolveTaskFamilies(deps.cleanup, plan.tasks)]
+        : []
       const deleted = await taskService.deleteTerminalCascade([...ids], deps.forget, valid)
       if (!deleted) continue
       // No await between task removal and projection removal: sync cannot
@@ -122,32 +111,15 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
         report.deletedRuns += issueStore.runs(item.id).length
         if (issueStore.deleteIssue(item.id)) report.deletedIssues++
       }
-      deleteReportCopies([...copyRoots], deleted)
-      if (deps.fallbackReportsDir) deleteFallbackReportCopies(deps.fallbackReportsDir, deleted)
-      if (deps.reclaimWorktrees) {
+      if (deps.cleanup) {
+        cleanupTaskRecords(deps.cleanup, deleted)
+        cleanupReportCopies(deps.cleanup, deleted, reportRoots)
         const deletedSet = new Set(deleted)
-        const reclaimedTasks = plan.tasks.filter((task) => deletedSet.has(task.id))
-        if (reclaimedTasks.length) {
-          try { await deps.reclaimWorktrees(reclaimedTasks) }
-          catch (error) { console.warn('[retention] Failed to reclaim expired worktrees', error) }
-        }
+        await reclaimDeletedWorktrees(deps.cleanup, plan.tasks.filter((task) => deletedSet.has(task.id)))
       }
       report.deletedTasks += deleted.length
       for (const id of deleted) deps.onTaskDeleted?.(id)
-      // 家族备注回收检查：收集被删组覆盖的 familyId（Issue 取 familyId ?? id，任务取落盘值），
-      // 由消费方对剩余 Task/Issue 复核全清空后连带物理销毁该家族的备注库文件
-      if (deps.onFamilyNotesPrune) {
-        const candidateFamilies = new Set<string>()
-        for (const item of plan.issues) {
-          const familyId = typeof item.familyId === 'string' && item.familyId.trim() ? item.familyId.trim() : item.id
-          if (familyId) candidateFamilies.add(familyId)
-        }
-        for (const task of plan.tasks) {
-          const familyId = typeof task.familyId === 'string' ? task.familyId.trim() : ''
-          if (familyId) candidateFamilies.add(familyId)
-        }
-        if (candidateFamilies.size) deps.onFamilyNotesPrune([...candidateFamilies])
-      }
+      if (deps.cleanup) pruneDeletedFamilies(deps.cleanup, families)
     }
     issueStore.sync(store.list())
     return report

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { types } from 'node:util'
 import type { ExecutionOwner } from '../shared/types'
 
@@ -257,11 +257,15 @@ export function replaceFileSync(
  *  - `mode`：tmp 写入与改盘后的权限位；给了就 rename 后再 chmod 兜底（对抗 umask 抠位），不给则保持既有的 0600 默认、不做 chmod。
  *  - `compact`：大型索引文件使用紧凑 JSON 序列化，跳过缩进排版开销。 */
 export function atomicWriteJson(file: string, value: unknown, options: { mode?: number; compact?: boolean } = {}): void {
+  atomicWriteText(file, options.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2), options)
+}
+
+/** 原子写的文本通道：唯一 tmp + fsync + 带占用重试的改名。 */
+export function atomicWriteText(file: string, text: string, options: { mode?: number } = {}): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
-  const serialized = options.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)
   try {
-    fs.writeFileSync(temporary, serialized, { encoding: 'utf8', flag: 'wx', mode: options.mode ?? 0o600 })
+    fs.writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx', mode: options.mode ?? 0o600 })
     const fd = fs.openSync(temporary, 'r+')
     try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     replaceFileSync(temporary, file)
@@ -274,5 +278,22 @@ export function atomicWriteJson(file: string, value: unknown, options: { mode?: 
       if (code !== 'ENOENT' && !TRANSIENT_RENAME_CODES.has(code ?? '')) throw error
       if (code !== 'ENOENT') setTimeout(() => { try { fs.unlinkSync(temporary) } catch { /* 残留一个 .tmp，不影响目标文件 */ } }, 1_000).unref?.()
     }
+  }
+}
+
+/**
+ * 存档读不出来、调用方即将回退默认值时先留一份副本，避免下次保存把原内容盖掉。
+ * 副本名取内容摘要：同一份坏文件反复启动只留一份。
+ */
+export function preserveUnreadableFile(file: string): string | null {
+  try {
+    const digest = createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 8)
+    const copy = `${file}.corrupt-${digest}`
+    if (!fs.existsSync(copy)) fs.copyFileSync(file, copy)
+    console.error(`[persistence] ${path.basename(file)} 无法读取，已保留副本 ${copy}`)
+    return copy
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') console.error(`[persistence] ${path.basename(file)} 无法读取，副本也未能保留`, error)
+    return null
   }
 }

@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { AGENT_THINKING_VALUES, type AgentThinking } from '../shared/types'
 import { isSystemAgent } from '../shared/triage'
 import { isDispatchTaskType, type ReviewActionMeta } from '../shared/dispatch-identity'
+import { isAgentDisabled } from '../shared/team-evolution'
 import {
   AGENT_REVISION_RING_CAP,
   DEFAULT_MAX_GLOBAL_CLONES,
@@ -31,7 +32,6 @@ import {
   type WorkerReviewRecord,
   type WorkerReviewSummary
 } from '../shared/team-evolution'
-import { isAgentDisabled } from '../shared/team-evolution'
 import { atomicWriteJson } from './persistence'
 import type { Agent } from './agents'
 

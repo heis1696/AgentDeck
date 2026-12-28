@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
+import { atomicWriteJson, preserveUnreadableFile } from './persistence'
 import { AGENT_THINKING_VALUES, BACKEND_IDS, CONCURRENCY_MAX, type AgentThinking, type BackendId } from '../shared/types'
 import { isThinkingProtocolId } from '../shared/thinking'
 import { FORGE_AGENT_ID } from '../shared/forge'
@@ -235,7 +236,10 @@ export function loadAgents(): Agent[] {
       if (list.length || raw.length === 0) saved = list
     }
   } catch {}
-  if (!saved) return defaultAgents()
+  if (!saved) {
+    preserveUnreadableFile(file())
+    return defaultAgents()
+  }
   // 预置队员的默认配置由 defaultAgents() 充当影子存档（代码内置、不落盘、随版本更新）。
   // 这里不再启动时自动补缺：用户删除预置队员即真实消失，需要时从预置库按需添加或整队重置
   // （agents:defaults / agents:reset-defaults）；按 backend 补缺曾把改过平台的预置队员再补成同 id 两条。
@@ -262,8 +266,7 @@ export function dedupeAgentNames(agents: Agent[]): Agent[] {
 
 export function saveAgents(agents: Agent[]): Agent[] {
   agents = dedupeAgentNames(normalizeAgents(agents))
-  fs.mkdirSync(path.dirname(file()), { recursive: true })
-  fs.writeFileSync(file(), JSON.stringify(agents, null, 2))
+  atomicWriteJson(file(), agents)
   return agents
 }
 

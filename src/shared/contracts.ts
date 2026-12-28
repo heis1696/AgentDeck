@@ -241,6 +241,7 @@ export interface TaskCreateInput {
   thinkingReason?: string
   skipTriage?: boolean
   handoff?: string
+  continuousRelay?: boolean
   startNow?: boolean
   trigger?: RunTrigger
   /** Stable request key for replay-safe Task creation across restarts. */
@@ -260,6 +261,7 @@ export interface IssueCreateInput {
   thinkingReason?: string
   skipTriage?: boolean
   handoff?: string
+  continuousRelay?: boolean
   startNow?: boolean
   trigger?: RunTrigger
   requestId?: string

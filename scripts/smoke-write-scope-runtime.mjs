@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { build } from 'esbuild'
+import { mutationPlugin } from './lib/source-mutation.mjs'
 import { pathToFileURL } from 'node:url'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -88,33 +89,14 @@ function makeGitRepo(prefix = 'p2-2d-repo-') {
   return { repo, git }
 }
 
-const gitHooksPlugin = {
-  name: 'p2-2d-git-hooks',
-  setup(b) {
-    b.onLoad({ filter: /src[\\/]main[\\/]git\.ts$/ }, async (args) => {
-      let src = await fs.promises.readFile(args.path, 'utf8')
-      const wtMarker = 'export async function createWorktree('
-      if (!src.includes(wtMarker)) throw new Error('createWorktree anchor not found')
-      src = src.replace(
-        wtMarker,
-        'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__wsCreateWorktreeHook === "function") {\n    const r = await globalThis.__wsCreateWorktreeHook(__wtArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree('
-      )
-      const commitMarker = 'export async function commitAllDetailed('
-      if (!src.includes(commitMarker)) throw new Error('commitAllDetailed anchor not found')
-      src = src.replace(
-        commitMarker,
-        'export async function commitAllDetailed(...__cArgs) {\n  if (typeof globalThis.__wsCommitAllHook === "function") {\n    const r = await globalThis.__wsCommitAllHook(__cArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCommitAllDetailed(...__cArgs)\n}\nasync function __origCommitAllDetailed('
-      )
-      const diffMarker = 'export async function diffNameOnlyBetween('
-      if (!src.includes(diffMarker)) throw new Error('diffNameOnlyBetween anchor not found')
-      src = src.replace(
-        diffMarker,
-        'export async function diffNameOnlyBetween(...__dArgs) {\n  if (typeof globalThis.__wsDiffNameOnlyHook === "function") {\n    const r = await globalThis.__wsDiffNameOnlyHook(__dArgs)\n    if (r && r.override) return r.value\n  }\n  return __origDiffNameOnlyBetween(...__dArgs)\n}\nasync function __origDiffNameOnlyBetween('
-      )
-      return { contents: src, loader: 'ts' }
-    })
-  }
-}
+const gitHooksPlugin = mutationPlugin('p2-2d-git-hooks', 'src/main/git.ts', [
+  ['export async function createWorktree(',
+    'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__wsCreateWorktreeHook === "function") {\n    const r = await globalThis.__wsCreateWorktreeHook(__wtArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree('],
+  ['export async function commitAllDetailed(',
+    'export async function commitAllDetailed(...__cArgs) {\n  if (typeof globalThis.__wsCommitAllHook === "function") {\n    const r = await globalThis.__wsCommitAllHook(__cArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCommitAllDetailed(...__cArgs)\n}\nasync function __origCommitAllDetailed('],
+  ['export async function diffNameOnlyBetween(',
+    'export async function diffNameOnlyBetween(...__dArgs) {\n  if (typeof globalThis.__wsDiffNameOnlyHook === "function") {\n    const r = await globalThis.__wsDiffNameOnlyHook(__dArgs)\n    if (r && r.override) return r.value\n  }\n  return __origDiffNameOnlyBetween(...__dArgs)\n}\nasync function __origDiffNameOnlyBetween(']
+])
 
 async function bundleMod(relSrc, outName, extraPlugins = []) {
   const outfile = path.join(bundleDir, outName)
@@ -365,7 +347,7 @@ try {
     ok(statusNotes.some((t) => t.startsWith('⚡ 已接单：')), '5. 既有「⚡ 已接单：」时间线注记锚文保持不变')
 
     // Run 结束清理检查
-    ok(runner.batchLeaderWriteScopes.size === 0 && runner.activeWriteScopeReservations.size === 0, 'Run 结束后批次领队范围与内存预约清空无泄漏')
+    ok(runner.writeScopes.leaderScopes.size === 0 && runner.writeScopes.reservations.size === 0, 'Run 结束后批次领队范围与内存预约清空无泄漏')
     await runner.shutdown()
   }
 
@@ -434,8 +416,8 @@ try {
     const runner = new TaskRunner(store, new Map([['mcpfake', leadBackend], ['worker', makeWorkerBackend()]]), () => ({ concurrency: 6, workerConcurrency: 6, mode: 'yolo', notify: false, autoMergeToBase: false }))
     runner.attachTeam(() => TEAM)
     runner.attachTaskCreator(service)
-    const origReserve = runner.reserveWriteScope.bind(runner)
-    runner.reserveWriteScope = (input) => {
+    const origReserve = runner.writeScopes.reserve.bind(runner.writeScopes)
+    runner.writeScopes.reserve = (input) => {
       if (input.to === 'Beta' && input.scope.includes('src/hot.ts')) {
         // rConcurrentDiff 调一次，sameKey 并发两单只能再调一次（总计 2 次，而非 3 次）
         reserveCallsForSameKey++
@@ -628,11 +610,11 @@ try {
     const tAb = service.create({ title: '41e abandoned 释放', prompt: 'p', workdir: repo, backend: 'mcpfake', agentId: 'L1' })
     runnerAb.enqueue(tAb)
     await abortWtEntered
-    ok((runnerAb.activeWriteScopeReservations.get(tAb.id)?.size ?? 0) === 1, '41e 挂起期间内存预约存在')
+    ok((runnerAb.writeScopes.reservations.get(tAb.id)?.size ?? 0) === 1, '41e 挂起期间内存预约存在')
     await runnerAb.cancel(tAb.id)
     releaseAbortWt?.()
-    await waitFor(() => (runnerAb.activeWriteScopeReservations.get(tAb.id)?.size ?? 0) === 0, 5_000)
-    ok((runnerAb.activeWriteScopeReservations.get(tAb.id)?.size ?? 0) === 0, '41e abandoned 中止后内存预约同步释放')
+    await waitFor(() => (runnerAb.writeScopes.reservations.get(tAb.id)?.size ?? 0) === 0, 5_000)
+    ok((runnerAb.writeScopes.reservations.get(tAb.id)?.size ?? 0) === 0, '41e abandoned 中止后内存预约同步释放')
 
     globalThis.__wsCreateWorktreeHook = undefined
     setDispatchAckWindowForTest(8_000)

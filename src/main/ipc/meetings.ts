@@ -10,7 +10,22 @@ import {
   type MeetingSource,
   type MeetingUserAction
 } from '../../shared/meeting-room'
+import { pruneDeletedFamilies, resolveTaskFamilies } from '../task-cleanup'
 import type { IpcContext } from './context'
+
+/** 删除会议并回收随之清空的家族备注；从会议页删除与从任务删除走同一条路。 */
+export async function deleteMeetingWithFamilies(ctx: IpcContext, meetingId: string) {
+  const meeting = ctx.familyNoteStore ? ctx.meetingController.get(meetingId) : null
+  const families = meeting
+    ? [meeting.issueId, ...resolveTaskFamilies(ctx, ctx.store.list().filter((task) => task.meetingId === meetingId || (meeting.ownsIssue && task.issueId === meeting.issueId)))]
+    : []
+  const result = await ctx.meetingController.delete(meetingId)
+  if (result.ok) {
+    ctx.getWindow()?.webContents.send('meetings:deleted', meetingId)
+    pruneDeletedFamilies(ctx, families)
+  }
+  return result
+}
 
 const TOPIC_MAX = 500
 const BRIEF_MAX = 50_000
@@ -257,9 +272,6 @@ export function registerMeetingIpc(ctx: IpcContext) {
   ipcMain.handle('meetings:interject', (_event, id: unknown, note: unknown) => status(ctx.meetingController.interject(parseId(id, 'meetingId'), parseContent(note, '插话'))))
   ipcMain.handle('meetings:cancel', async (_event, id: unknown) => status(await ctx.meetingController.cancel(parseId(id, 'meetingId'))))
   ipcMain.handle('meetings:delete', async (_event, id: unknown) => {
-    const meetingId = parseId(id, 'meetingId')
-    const result = await ctx.meetingController.delete(meetingId)
-    if (result.ok) send('meetings:deleted', meetingId)
-    return result
+    return deleteMeetingWithFamilies(ctx, parseId(id, 'meetingId'))
   })
 }

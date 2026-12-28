@@ -6,6 +6,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import { execFileSync } from 'node:child_process'
+import { mutateGroup } from './lib/source-mutation.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 
@@ -14,12 +15,8 @@ function mutatedTree(mutations) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mut-src-'))
   fs.cpSync(path.join(root, 'src'), path.join(dir, 'src'), { recursive: true })
   for (const mutation of mutations) {
-    const target = path.join(dir, mutation.file)
-    // 仓库工作副本是 CRLF；锚点统一按 LF 书写，先归一化再替换
-    let src = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
-    if (!src.includes(mutation.find)) throw new Error(`变异锚点未命中（${mutation.file}）：${mutation.find.slice(0, 60)}…`)
-    src = src.replace(mutation.find, mutation.replace)
-    fs.writeFileSync(target, src)
+    // 锚点按 LF 书写；实现搬进同名目录后仍能命中
+    for (const [target, contents] of mutateGroup(mutation.find.slice(0, 60), mutation.file, [[mutation.find, mutation.replace]], dir)) fs.writeFileSync(target, contents)
   }
   return dir
 }
@@ -1261,12 +1258,12 @@ const MUTATIONS = [
     mutations: [
       {
         file: 'src/main/delegate.ts',
-        find: "      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue",
-        replace: "      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue"
+        find: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue",
+        replace: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue"
       },
       {
         file: 'src/main/delegate.ts',
-        find: "          // cancelled 收编单只留终局回执：用户取消的半成品不进集成分支、现场不清理\n          //（恢复「cancelled 现场保持原样交人工」契约——不 merge、不 commitAll、不回收，\n          // 半成品改动以未提交状态留在其 worktree，交由保留判定与人工处理）。\n          if (c.status === 'cancelled') continue",
+        find: "        // cancelled 收编单只留终局回执：用户取消的半成品不进集成分支、现场不清理\n        //（恢复「cancelled 现场保持原样交人工」契约——不 merge、不 commitAll、不回收，\n        // 半成品改动以未提交状态留在其 worktree，交由保留判定与人工处理）。\n        if (c.status === 'cancelled') continue",
         replace: ''
       }
     ],
@@ -1326,8 +1323,8 @@ const MUTATIONS = [
     name: '红8｜重跑僵尸根断：旧代码（retry 无门禁拒绝 + store 无全库不变式）下「持门禁单重跑不产生 queued+hold」断言必红',
     mutations: [
       {
-        file: 'src/main/ipc/tasks.ts',
-        find: "    // 重跑僵尸根断：持门禁的单（建单未完成，磁盘归属未核实）重跑回队即 queued+hold 僵尸\n    //（调度器永不可见）——拒绝原单重跑，给可行动提示；工作树核实后的重派由删单重派承担\n    if (task.dispatchHold === true) return { ok: false, error: '本单建单未完成（磁盘归属未核实），不能重新运行；请删除本单后重新委派' }",
+        file: 'src/main/task-lifecycle.ts',
+        find: "  if (task.dispatchHold === true) return { ok: false, error: '本单建单未完成（磁盘归属未核实），不能重新运行；请删除本单后重新委派' }",
         replace: ''
       },
       {
@@ -1542,7 +1539,7 @@ const MUTATIONS = [
     name: '红15｜删单回收去重：旧代码（字面量 Map 键）下「同一棵树的双别名写法只回收一次、保留首个原始写法与 owner」断言必红',
     mutations: [
       {
-        file: 'src/main/ipc/tasks.ts',
+        file: 'src/main/task-cleanup.ts',
         find: "    const key = worktreePathKey(worktreePath)",
         replace: "    const key = worktreePath"
       }
@@ -1632,8 +1629,8 @@ const MUTATIONS = [
     mutations: [
       {
         file: 'src/main/git.ts',
-        find: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })',
-        replace: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, deleteBranch: true, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })'
+        find: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })\n          .catch((): WorktreeCleanupResult',
+        replace: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, deleteBranch: true, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })\n          .catch((): WorktreeCleanupResult'
       }
     ],
     bundles: [{ src: 'src/main/git.ts', var: 'GIT' }],

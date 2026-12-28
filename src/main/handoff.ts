@@ -43,6 +43,11 @@ function phaseKey(brief: string): string | undefined {
   return match?.slice(1).find(Boolean)?.split('.').map(Number).join('.')
 }
 
+export function isContinuousRelayTask(task: Task): boolean {
+  return task.continuousRelay === true && !!task.issueId && !task.goalId && !task.parentTaskId
+    && !task.meetingId && !task.council && !task.consult && !task.officeAgentId
+}
+
 export function repeatsHandoffPhase(source: Pick<Task, 'continuesFrom' | 'prompt'>, brief: string): boolean {
   if (!source.continuesFrom) return false
   const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/g, ' ')

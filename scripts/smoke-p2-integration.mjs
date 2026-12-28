@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { build } from 'esbuild'
+import { mutationPlugin } from './lib/source-mutation.mjs'
 import { pathToFileURL } from 'node:url'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -83,21 +84,10 @@ function makeGitRepo(prefix = 'p2-int-repo-') {
   return { repo, git }
 }
 
-const gitWorktreeHookPlugin = {
-  name: 'p2-int-git-hook',
-  setup(b) {
-    b.onLoad({ filter: /src[\\/]main[\\/]git\.ts$/ }, async (args) => {
-      const src = await fs.promises.readFile(args.path, 'utf8')
-      const marker = 'export async function createWorktree('
-      if (!src.includes(marker)) throw new Error('createWorktree anchor not found')
-      const patched = src.replace(
-        marker,
-        'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__p2IntCreateWorktreeHook === "function") {\n    const r = await globalThis.__p2IntCreateWorktreeHook(__wtArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree('
-      )
-      return { contents: patched, loader: 'ts' }
-    })
-  }
-}
+const gitWorktreeHookPlugin = mutationPlugin('p2-int-git-hook', 'src/main/git.ts', [
+  ['export async function createWorktree(',
+    'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__p2IntCreateWorktreeHook === "function") {\n    const r = await globalThis.__p2IntCreateWorktreeHook(__wtArgs)\n    if (r && r.override) return r.value\n  }\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree(']
+])
 
 async function bundleMod(relSrc, outName, extraPlugins = []) {
   const outfile = path.join(bundleDir, outName)

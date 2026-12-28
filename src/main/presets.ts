@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { systemFetch } from './net-fetch'
+import { atomicWriteJson, preserveUnreadableFile } from './persistence'
 
 export interface ApiPreset {
   id: string
@@ -54,16 +55,18 @@ const file = () => path.join(app.getPath('userData'), 'api-presets.json')
 
 export function loadPresets(): ApiPreset[] {
   try {
-    const list = normalizePresets(JSON.parse(fs.readFileSync(file(), 'utf8')))
-    if (list.length) return list
+    const raw: unknown = JSON.parse(fs.readFileSync(file(), 'utf8'))
+    const list = normalizePresets(raw)
+    // 空数组是合法存档；非数组或条目全部无效才算损坏
+    if (list.length || (Array.isArray(raw) && raw.length === 0)) return list
   } catch {}
+  preserveUnreadableFile(file())
   return []
 }
 
 export function savePresets(presets: ApiPreset[]): ApiPreset[] {
   presets = normalizePresets(presets)
-  fs.mkdirSync(path.dirname(file()), { recursive: true })
-  fs.writeFileSync(file(), JSON.stringify(presets, null, 2))
+  atomicWriteJson(file(), presets)
   return presets
 }
 

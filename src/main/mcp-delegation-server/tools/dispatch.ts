@@ -1,0 +1,292 @@
+// 派单、追问与审核。
+import {
+  DISPATCH_TASK_TYPES,
+  isDispatchTaskType,
+  type DispatchFactInput,
+  type DispatchTaskType
+} from '../../../shared/dispatch-identity'
+import type { DelegateCall } from '../../collab-types'
+import { type McpToolCallOutcome, type McpRunBinding, stateOf } from '../types'
+import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings } from '../args'
+import { type ToolCallContext, awaitingUserQuestionError } from '../context'
+
+export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
+  const { entry, runState, snap, args } = ctx
+  const reportDispatchRejected = (code: DispatchFactInput['code']) => {
+    try {
+      entry.binding.recordDispatchFact?.({ kind: 'dispatch_rejected', code })
+    } catch {
+      // 旁路事实写入失败不得阻断或改变工具返回
+    }
+  }
+  if (runState.awaitingUserQuestion) {
+    reportDispatchRejected('awaiting_user')
+    return awaitingUserQuestionError('派单')
+  }
+  if (snap.roleKind !== 'leader' || snap.subordinates.length === 0) {
+    reportDispatchRejected('no_roster')
+    return { isError: true, payload: { ok: false, accepted: false, error: '当前任务角色没有可驱使的队员，不能派发子任务。' } }
+  }
+  if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
+    reportDispatchRejected('budget')
+    return { isError: true, payload: { ok: false, accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理新派单；请直接完成或输出最终总结。' } }
+  }
+  const to = typeof args.to === 'string' ? args.to.trim() : ''
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+  if (!to || !prompt) {
+    reportDispatchRejected('invalid_args')
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        accepted: false,
+        error: '参数缺失：to 与 prompt 均必须为非空字符串。',
+        validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, sharedWorkspace: !!s.sharedWorkspace }))
+      }
+    }
+  }
+  const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+  const summary = args.summary === true
+  const sparse = parseSparseArg(args.sparse)
+  const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+  let taskType: DispatchTaskType | undefined
+  let taskTypeIgnored = false
+  const parseWarnings: string[] = []
+  if (args.taskType !== undefined) {
+    if (isDispatchTaskType(args.taskType)) {
+      taskType = args.taskType
+    } else {
+      taskTypeIgnored = true
+      parseWarnings.push(`taskType 非法（允许值：${DISPATCH_TASK_TYPES.join(' / ')}），已忽略分类标注。`)
+    }
+  }
+  const parsedWriteScope = parseWriteScopeArg(args.writeScope, 'writeScope')
+  const parsedLeaderWriteScope = parseWriteScopeArg(args.leaderWriteScope, 'leaderWriteScope')
+  parseWarnings.push(...parsedWriteScope.warnings, ...parsedLeaderWriteScope.warnings)
+  const call: DelegateCall = {
+    to,
+    prompt,
+    ...(typeof args.background === 'string' && args.background.trim() ? { background: args.background.trim() } : {}),
+    ...(reason ? { reason } : {}),
+    ...(summary ? { summary: true } : {}),
+    ...(sparse !== undefined ? { sparse } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(invalidThinking ? { invalidThinking } : {}),
+    ...(taskType ? { taskType } : {}),
+    ...(parsedWriteScope.entries ? { writeScope: parsedWriteScope.entries } : {}),
+    ...(parsedLeaderWriteScope.entries ? { leaderWriteScope: parsedLeaderWriteScope.entries } : {})
+  }
+  runState.inFlightAsyncAccepts++
+  let res: Awaited<ReturnType<McpRunBinding['dispatchWorker']>>
+  try {
+    res = await entry.binding.dispatchWorker(call)
+  } finally {
+    runState.inFlightAsyncAccepts = Math.max(0, runState.inFlightAsyncAccepts - 1)
+  }
+  if (!res.ok) {
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        accepted: false,
+        error: res.error,
+        validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, role: s.role ?? '', sharedWorkspace: !!s.sharedWorkspace })),
+        hint: '本单未建单（队员未收到任何指令）。请按错误原因在本回合直接改派、调整参数或自行处理。'
+      }
+    }
+  }
+  runState.mcpMutationSeq++
+  const warnings = mergeReceiptWarnings(parseWarnings, res.warnings)
+  const isB1 = entry.collabProtocol === 'b1'
+  if (res.ok && 'pending' in res) {
+    // 建单仍在后台进行（大仓冷建树数分钟）：先回受理，绝不让工具调用挂到撞客户端超时——
+    // 否则领队拿到超时报错后误判失败收场，子单建出来时因领队已不归属而被撤销
+    return {
+      isError: false,
+      payload: {
+        ok: true,
+        accepted: true,
+        pending: true,
+        ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
+        ...(res.adopted === true ? { adopted: true } : {}),
+        worker: res.worker,
+        status: res.status,
+        isolatedWorktree: res.isolatedWorktree,
+        ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
+        ...(warnings ? { warnings } : {}),
+        nextStep: isB1
+          ? '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，不轮询等待；可继续提交本批其余派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌。'
+          : '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
+      }
+    }
+  }
+  return {
+    isError: false,
+    payload: {
+      ok: true,
+      accepted: true,
+      ...(res.deduplicated ? { deduplicated: true } : {}),
+      ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
+      ...(res.adopted === true ? { adopted: true } : {}),
+      childTaskId: res.childId,
+      worker: res.worker,
+      status: res.status,
+      isolatedWorktree: res.isolatedWorktree,
+      ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
+      ...(warnings ? { warnings } : {}),
+      nextStep: res.deduplicated
+        ? (isB1
+          ? '完全相同的派单已在队列中，未重复建单，勿重复派发。可继续提交本批其余新派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌（不轮询）。'
+          : '完全相同的派单已在队列中，未重复建单。请继续提交其余新派单或结束当前回复等待回灌。')
+        : (isB1
+          ? '已异步派单并在后台执行。可继续提交本批其余派单（如有），或做不产生写入的只读工作，完成后结束当前回复，不轮询，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
+          : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。')
+    }
+  }
+}
+
+export async function followupWorker(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
+  const { entry, runState, snap, args } = ctx
+  if (runState.awaitingUserQuestion) return awaitingUserQuestionError('追问子单')
+  if (snap.roleKind !== 'leader' || !entry.binding.followupWorker) {
+    return { isError: true, payload: { ok: false, accepted: false, error: '只有领队任务可追问既有子单。' } }
+  }
+  if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
+    return { isError: true, payload: { ok: false, accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理追问；请直接完成或输出最终总结。' } }
+  }
+  const childTaskId = typeof args.childTaskId === 'string' ? args.childTaskId.trim() : ''
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+  if (!childTaskId || !prompt) {
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        accepted: false,
+        error: '参数缺失：childTaskId 与 prompt 均必须为非空字符串。',
+        ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {})
+      }
+    }
+  }
+  const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+  const summary = args.summary === true
+  const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+  runState.inFlightAsyncAccepts++
+  let res: Awaited<ReturnType<NonNullable<McpRunBinding['followupWorker']>>>
+  try {
+    res = await entry.binding.followupWorker({
+      childTaskId,
+      prompt,
+      ...(reason ? { reason } : {}),
+      ...(summary ? { summary: true } : {}),
+      ...(thinking ? { thinking } : {}),
+      ...(invalidThinking ? { invalidThinking } : {})
+    })
+  } finally {
+    runState.inFlightAsyncAccepts = Math.max(0, runState.inFlightAsyncAccepts - 1)
+  }
+  if (!res.ok) {
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        accepted: false,
+        error: res.error,
+        ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {}),
+        hint: '本条追问未受理（原单会话未动）。请按错误原因改用正确的 childTaskId、改派新单或自行处理。'
+      }
+    }
+  }
+  runState.mcpMutationSeq++
+  if ('pending' in res) {
+    return {
+      isError: false,
+      payload: {
+        ok: true,
+        accepted: true,
+        pending: true,
+        childTaskId: res.childId,
+        worker: res.worker,
+        status: res.status,
+        isolatedWorktree: res.isolatedWorktree,
+        nextStep: '追问已受理，正在后台准备（隔离工作树按需重开可能需要时间）；准备完成后自动在原单会话续聊，结果照常回灌。不要重复追问，也不要轮询等待；请直接结束当前回复。'
+      }
+    }
+  }
+  return {
+    isError: false,
+    payload: {
+      ok: true,
+      accepted: true,
+      ...(res.deduplicated ? { deduplicated: true } : {}),
+      ...(res.reusedSamePath ? { reusedSamePath: true } : {}),
+      childTaskId: res.childId,
+      worker: res.worker,
+      status: res.status,
+      isolatedWorktree: res.isolatedWorktree,
+      nextStep: res.deduplicated
+        ? '完全相同的追问已在队列中，未重复发起。请直接结束当前回复，等待追问结果回灌。'
+        : '追问已在原单会话异步续聊。请直接结束当前回复，不要轮询等待；AgentDeck 会在追问完成后自动把结果回灌给你（含本轮增量改动摘录）。'
+    }
+  }
+}
+
+export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
+  const { entry, runState, args } = ctx
+  const seq = typeof args.seq === 'number' && Number.isInteger(args.seq) ? args.seq : Number.NaN
+  const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? args.verdict : null
+  const note = typeof args.note === 'string' && args.note.trim() ? args.note.trim() : undefined
+  const target = Number.isInteger(seq) ? runState.registry.getReviewableDelegate(seq) : undefined
+  if (!target || target.kind !== 'delegate') {
+    const available = runState.registry.listReviewableDelegates().map((r) => ({ seq: r.seq, worker: r.worker, title: r.title }))
+    return { isError: true, payload: { ok: false, error: `单号 #${Number.isFinite(seq) ? seq : String(args.seq ?? '')} 不可审核或不存在。`, reviewableReports: available } }
+  }
+  if (!verdict) {
+    return { isError: true, payload: { ok: false, error: 'verdict 必须为 "pass" 或 "fail"。' } }
+  }
+  if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {
+    return { isError: true, payload: { ok: false, error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告已失效，禁止把基于旧报告的审核结论写入新版子单。` } }
+  }
+  const boundRunId = entry.binding.runId
+  const boundState = runState
+  const res = await entry.binding.submitReview({
+    childId: target.sourceTaskId,
+    seq,
+    verdict,
+    note,
+    ...(target.expected ? { expected: target.expected } : {})
+  })
+  if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+  if (!entry.active || entry.binding.runId !== boundRunId || stateOf(entry) !== boundState || boundState.phase !== 'active') {
+    return { isError: true, payload: { ok: false, error: '当前运行已切换或已结束，审核结果未写入新运行' } }
+  }
+  boundState.actions.reviews = boundState.actions.reviews.filter((r) => r.childId !== target.sourceTaskId)
+  boundState.actions.reviews.push({ of: `#${seq}`, seq, childId: target.sourceTaskId, verdict, ...(note ? { note } : {}) })
+  boundState.mcpMutationSeq++
+  const highFailureHint = verdict === 'fail' && res.workerReview?.highFailureAlert
+    ? `队员「${target.worker}」近期退回率偏高（总计 ${res.workerReview.total} 单，退回 ${res.workerReview.failed} 单）：可调用 agentdeck_worker_reviews 查看历史退回明细，并考虑用 agentdeck_clone_worker / agentdeck_tune_worker 专职化或调优该队员。`
+    : undefined
+  const mergeHint = verdict === 'pass' && res.merge
+    ? res.merge.status === 'fallback_conflict'
+      ? `${res.merge.message}。可调用 agentdeck_followup_worker 让队员在隔离工作树处理冲突后重新提交审核。`
+      : res.merge.status === 'fallback_dirty'
+        ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有与本次交付重叠的未提交改动，来源已保存在 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；重叠的文件提交或还原后系统会自动重试，总结时请列出这份待合入交付。`
+        : res.merge.status === 'merged'
+          ? `改动已应用到 ${res.merge.targetBranch ?? '当前分支'} 工作区，未暂存、未提交。可直接验证或继续派单。`
+          : undefined
+    : undefined
+  const hint = highFailureHint ?? mergeHint
+  return {
+    isError: false,
+    payload: {
+      ok: true,
+      seq,
+      childId: target.sourceTaskId,
+      worker: target.worker,
+      verdict,
+      ...(note ? { note } : {}),
+      ...(res.workerReview ? { workerReview: res.workerReview } : {}),
+      ...(res.merge ? { merge: res.merge } : {}),
+      ...(hint ? { hint } : {})
+    }
+  }
+}

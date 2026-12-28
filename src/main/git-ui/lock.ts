@@ -1,23 +1,15 @@
 import { execFile } from 'node:child_process'
 import { realpath } from 'node:fs/promises'
 import path from 'node:path'
+import { dropEnvKeys, readOnlyGitEnv } from '../git/process'
 import { sharedPathKey } from '../../shared/path-key'
 
 const repoWriteLocks = new Map<string, Promise<void>>()
-const redirectEnvKeys = new Set([
-  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CEILING_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_CONFIG',
-  'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'
-])
 
 async function repoLockKey(dir: string): Promise<string> {
   if (!dir) throw new Error('repository directory is required')
   const workdir = path.resolve(dir)
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
-  for (const key of Object.keys(env)) {
-    if (redirectEnvKeys.has(key.toUpperCase())) delete env[key]
-  }
+  const env = dropEnvKeys(readOnlyGitEnv(), ['GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'])
   const commonDir = await new Promise<string>((resolve, reject) => {
     execFile('git', ['-C', workdir, 'rev-parse', '--git-common-dir'], {
       env, timeout: 15000, windowsHide: true

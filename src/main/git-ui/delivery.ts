@@ -1,19 +1,16 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
   parsePorcelainV2Z, sanitizeGitOutput,
-  type GitApplyDeliveryData, type GitApplyDeliveryInput, type GitDeliveryFile, type GitDeliveryReport,
-  type GitDeliveryVerdict, type GitUiResult, type ParsedPorcelainV2
+  type GitApplyDeliveryInput, type GitDeliveryFile, type GitDeliveryReport,
+  type GitDeliveryVerdict, type ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { GENERATED_EXCLUDES } from '../git'
 import { runGitStream, type GitStreamOptions } from './exec'
-import { detectConflict, type RepoContext } from './guard'
-import { deliverySourceForApply, type IntegrationDeps } from './integration'
-import { safePath } from './refs'
+import { safePath } from './safe-path'
 
 export interface InspectDeliveryInput {
   root: string
@@ -25,15 +22,15 @@ export interface InspectDeliveryInput {
   summary?: boolean
 }
 
-const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+export const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const LIMIT = 32 * 1024 * 1024
 const TIMEOUT = 15_000
-const DIFF = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=none']
+export const DIFF = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=none']
 const RAW = [...DIFF, '--raw', '--no-abbrev', '-z']
 const exec = promisify(execFile)
-const message = (err: unknown) => sanitizeGitOutput(err instanceof Error ? err.message : String(err)).slice(0, 500)
+export const message = (err: unknown) => sanitizeGitOutput(err instanceof Error ? err.message : String(err)).slice(0, 500)
 
-async function git(root: string, args: string[], opts: GitStreamOptions = {}) {
+export async function git(root: string, args: string[], opts: GitStreamOptions = {}) {
   const result = await runGitStream(root, ['--no-replace-objects', ...args], {
     maxBytes: LIMIT, timeoutMs: TIMEOUT, ...opts
   })
@@ -44,12 +41,12 @@ async function git(root: string, args: string[], opts: GitStreamOptions = {}) {
   return result
 }
 
-function oid(value: string): string {
+export function oid(value: string): string {
   if (!OID.test(value)) throw new Error('缺少有效的 Git 提交或对象编号')
   return value
 }
 
-async function temporary<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+export async function temporary<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-delivery-'))
   try { return await fn(dir) } finally { await rm(dir, { recursive: true, force: true }) }
 }
@@ -272,7 +269,7 @@ async function compare(root: string, base: string, snapshot: string, target: str
 
 // 缓存只含提交间证据，工作区与预演每次重读。避免大仓单份清单占满缓存。
 const reports = new Map<string, Evidence[]>()
-async function evidence(input: InspectDeliveryInput, snapshot: string, refresh = false) {
+export async function evidence(input: InspectDeliveryInput, snapshot: string, refresh = false) {
   const { root, baseSha, targetSha } = input
   const key = JSON.stringify([root, oid(baseSha), oid(snapshot), oid(targetSha)])
   const cached = reports.get(key)
@@ -286,14 +283,14 @@ async function evidence(input: InspectDeliveryInput, snapshot: string, refresh =
 }
 
 interface DiskFile { bytes?: Buffer; mode?: number }
-interface Plan {
+export interface Plan {
   file: GitDeliveryFile
   original: DiskFile
   next: DiskFile
   skip?: string
 }
 
-async function readWorkspace(root: string, name: string): Promise<DiskFile> {
+export async function readWorkspace(root: string, name: string): Promise<DiskFile> {
   if (/^\.agentdeck-(worktrees|reports)(?:\/|$)/i.test(name)) throw new Error('不能写入托管目录')
   const dest = await safePath(root, name, true)
   const info = await lstat(dest).catch((error: NodeJS.ErrnoException) => {
@@ -304,7 +301,7 @@ async function readWorkspace(root: string, name: string): Promise<DiskFile> {
   return { bytes: await readFile(dest), mode: info.mode & 0o777 }
 }
 
-const sameBytes = (a?: Buffer, b?: Buffer) => a === b || (!!a && !!b && a.equals(b))
+export const sameBytes = (a?: Buffer, b?: Buffer) => a === b || (!!a && !!b && a.equals(b))
 const normalize = (bytes?: Buffer) => bytes && Buffer.from(bytes.toString().replace(/\r\n/g, '\n'))
 
 /** merge-file 只看三个普通文件，不走仓库的 attributes、合并驱动或外部 diff。 */
@@ -327,7 +324,7 @@ async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer) {
   })
 }
 
-async function planFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode']): Promise<Plan[]> {
+export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode']): Promise<Plan[]> {
   if (!rows.length) return []
   const [index, config, blob] = await Promise.all([
     git(root, ['ls-files', '-t', '--stage', '-z']),
@@ -421,117 +418,4 @@ export async function inspectDelivery(input: InspectDeliveryInput, status?: Pars
   } catch (error) {
     return { baseSha, snapshotSha, includesUncommitted: snapshotSha !== input.sourceSha, files: [], verdict: 'unknown', reason: message(error) }
   }
-}
-
-/** 构造仅含本批路径的两棵树，生成「写入后 → 写入前」补丁。原始字节不经 clean 过滤。 */
-async function backupPatch(root: string, plans: Plan[]) {
-  return temporary(async tmp => {
-    const tree = async (side: 'original' | 'next') => {
-      const temporaryIndex = path.join(tmp, side)
-      const entries: string[] = []
-      for (const plan of plans) {
-        const { bytes, mode } = plan[side]
-        if (!bytes) continue
-        const sha = oid((await git(root, ['hash-object', '-w', '--no-filters', '--stdin'], { input: bytes })).stdout.trim())
-        entries.push(`${mode && (mode & 0o111) ? '100755' : '100644'} ${sha}\t${plan.file.path}\0`)
-      }
-      if (entries.length) {
-        await git(root, ['-c', `core.hooksPath=${tmp}`, 'update-index', '-z', '--index-info'], { temporaryIndex, input: entries.join('') })
-      }
-      return oid((await git(root, ['write-tree'], { temporaryIndex })).stdout.trim())
-    }
-    const [from, to] = await Promise.all([tree('next'), tree('original')])
-    const patch = await git(root, ['diff', ...DIFF, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--'], { captureBuffer: true })
-    if (!patch.stdoutBuffer?.length) throw new Error('无法生成恢复补丁')
-    return patch.stdoutBuffer
-  })
-}
-
-async function writePlan(root: string, plan: Plan) {
-  const { file, original, next } = plan
-  const dest = await safePath(root, file.path, true)
-  const tmp = path.join(path.dirname(dest), `.agentdeck-${randomUUID()}.tmp`)
-  let created = false
-  try {
-    if (next.bytes) {
-      await mkdir(path.dirname(dest), { recursive: true })
-      await safePath(root, file.path, true)
-      await writeFile(tmp, next.bytes, { flag: 'wx', mode: 0o600 })
-      created = true
-      if (process.platform !== 'win32' && next.mode !== undefined) await chmod(tmp, next.mode)
-    }
-    const now = await readWorkspace(root, file.path)
-    if (!sameBytes(now.bytes, original.bytes) || now.mode !== original.mode) throw new Error('备份后工作区文件已变化')
-    if (next.bytes) await rename(tmp, dest)
-    else await unlink(dest)
-  } finally {
-    if (created) await unlink(tmp).catch(() => {})
-  }
-}
-
-export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, input: GitApplyDeliveryInput): Promise<GitUiResult<GitApplyDeliveryData>> {
-  const ts = Date.now(), outputId = randomUUID(), root = ctx.repoDir
-  const data: GitApplyDeliveryData = { applied: [], skipped: [], conflictFiles: [], message: '' }
-  const run = async (): Promise<GitUiResult<GitApplyDeliveryData>> => {
-    if (!input?.taskId || !['merge', 'theirs'].includes(input.mode) || !Array.isArray(input.files) || !input.files.length
-      || !OID.test(input.expectedBaseSha) || !OID.test(input.expectedSnapshotSha)) {
-      return { ok: false, code: 'bad-request', error: '交付参数不完整' }
-    }
-    const conflict = async () => ctx.conflictKind || await detectConflict(ctx.gitDir) || (await git(root, ['ls-files', '-u', '-z'])).stdout
-    if (await conflict()) {
-      return { ok: false, code: 'conflict', error: '请先处理主工作区正在进行的合并或冲突' }
-    }
-    const source = await deliverySourceForApply(deps, root, input)
-    if (!source.ok) return source
-    const { inspection, locked } = source.data
-    const snapshot = await deliverySnapshot(inspection.sourceSha, inspection.worktreePath)
-    if (inspection.baseSha !== input.expectedBaseSha || snapshot !== input.expectedSnapshotSha) {
-      return { ok: false, code: 'stale-ref', error: '交付基线或内容已变化，请刷新后重试' }
-    }
-    const rows = await evidence(inspection, snapshot, true)
-    const names = new Set(input.files)
-    const selected = rows.filter(r => names.has(r.file.path))
-    if (selected.length !== names.size) return { ok: false, code: 'bad-request', error: '所选文件不属于这份交付' }
-    const plans = await planFiles(root, selected, input.mode)
-    const writes = plans.filter(p => !p.skip && p.file.merge !== 'applied')
-    if (writes.length) {
-      const patch = await backupPatch(root, writes)
-      if (patch.length <= 2 * 1024 * 1024) data.backupPath = await deps.output.backup(root, 'apply-delivery', patch)
-      else {
-        // 超过命令日志备份上限（常见于图片、模型等素材）时改存到 Git 目录，不让整批合入失败
-        const dir = path.join(ctx.gitDir, 'agentdeck-trash', randomUUID())
-        await mkdir(dir, { recursive: true, mode: 0o700 })
-        data.backupPath = path.join(dir, 'apply-delivery.patch')
-        await writeFile(data.backupPath, patch, { flag: 'wx', mode: 0o600 })
-      }
-      if (!data.backupPath) throw new Error('备份失败，未写入任何文件')
-      if (await conflict()) return { ok: false, code: 'conflict', error: '主工作区已进入合并或冲突状态' }
-      if ((await git(root, ['rev-parse', 'HEAD'])).stdout.trim() !== inspection.targetSha) {
-        return { ok: false, code: 'stale-ref', error: '目标提交已变化，请刷新后重试' }
-      }
-    }
-    if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
-    for (const plan of plans) {
-      const name = plan.file.path
-      try {
-        if (plan.skip || locked()) {
-          data.skipped.push({ path: name, reason: plan.skip || '来源任务已开始运行' })
-          continue
-        }
-        if (plan.file.merge !== 'applied') await writePlan(root, plan)
-        if (plan.file.merge === 'conflict') data.conflictFiles.push(name)
-        else data.applied.push(name)
-      } catch (error) {
-        data.skipped.push({ path: name, reason: message(error) })
-      }
-    }
-    data.message = `已合入 ${data.applied.length} 个文件，冲突 ${data.conflictFiles.length} 个，跳过 ${data.skipped.length} 个`
-    return { ok: true, data }
-  }
-  const result = await run().catch((error): GitUiResult<GitApplyDeliveryData> => ({ ok: false, code: 'git-failed', error: message(error) }))
-  deps.output.record({
-    id: outputId, repoDir: root, ts, durationMs: Date.now() - ts, cmd: `AgentDeck apply-delivery ${JSON.stringify(input?.taskId)}`,
-    ok: result.ok, code: result.ok ? 0 : 1, stdout: result.ok ? data.message : '', stderr: result.ok ? '' : result.error, backupPath: data.backupPath
-  })
-  return { ...result, outputId }
 }

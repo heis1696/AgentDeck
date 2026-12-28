@@ -1,5 +1,6 @@
+import { backendHas } from '../../../shared/backend-capabilities'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, X, Zap } from 'lucide-react'
+import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, Infinity as InfinityIcon, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, X, Zap } from 'lucide-react'
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
@@ -27,6 +28,7 @@ const draft = {
   workdir: '',
   agentId: '',
   handoff: '',
+  continuousRelay: false,
   completion: '',
   stop: '',
   maxRuns: 8,
@@ -96,6 +98,7 @@ export function WorkspaceView({
   const [agentId, setAgentId] = useState(draft.agentId)
   const [handoff, setHandoff] = useState(draft.handoff)
   const [handoffOpen, setHandoffOpen] = useState(false)
+  const [continuousRelay, setContinuousRelay] = useState(draft.continuousRelay)
   const [completion, setCompletion] = useState(draft.completion)
   const [stop, setStop] = useState(draft.stop)
   const [maxRuns, setMaxRuns] = useState(draft.maxRuns)
@@ -237,6 +240,7 @@ export function WorkspaceView({
   }, [workdir, contextTick])
   useEffect(() => { draft.agentId = agentId }, [agentId])
   useEffect(() => { draft.handoff = handoff }, [handoff])
+  useEffect(() => { draft.continuousRelay = continuousRelay }, [continuousRelay])
   useEffect(() => { draft.completion = completion }, [completion])
   useEffect(() => { draft.stop = stop }, [stop])
   useEffect(() => { draft.maxRuns = maxRuns }, [maxRuns])
@@ -249,6 +253,14 @@ export function WorkspaceView({
   const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' && !completionInvalid))
   const submitHint = kind === 'goal' && completionConditions.length === 0 ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交' : ''
 
+  const continuousRelayToggle = kind === 'task' && (
+    <button type="button" className="qc-mini-pill" aria-pressed={continuousRelay} onClick={() => setContinuousRelay((on) => !on)}>
+      <InfinityIcon size={12} aria-hidden="true" />
+      <span>持续施工</span>
+    </button>
+  )
+  const continuousRelayHint = kind === 'task' && continuousRelay && <p className="hint">完成一阶段后自动接力。遇到阻塞或需要确认时停下。</p>
+
   const clearPrompt = () => {
     draft.prompt = ''
     setPrompt('')
@@ -256,6 +268,8 @@ export function WorkspaceView({
     draft.handoff = ''
     setHandoff('')
     setHandoffOpen(false)
+    draft.continuousRelay = false
+    setContinuousRelay(false)
     if (promptRef.current) promptRef.current.style.height = 'auto'
   }
 
@@ -294,6 +308,7 @@ export function WorkspaceView({
         agentId,
         ...triageFields,
         handoff: handoff.trim() || undefined,
+        ...(kind === 'task' && continuousRelay ? { continuousRelay: true } : {}),
         startNow: kind === 'task' ? startNow : false,
         trigger: 'assignment'
       })
@@ -349,7 +364,7 @@ export function WorkspaceView({
   const promptKind = kind === 'meeting' ? 'task' : kind
   const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[promptKind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
-  const isLeader = !!selectedAgent?.subordinates?.length && selectedAgent.backend !== 'dsh'
+  const isLeader = !!selectedAgent?.subordinates?.length && backendHas(selectedAgent.backend, 'resumable')
 
   const agentFieldBlock = (
     agentsLoading ? (
@@ -565,6 +580,7 @@ export function WorkspaceView({
                   )}
                 </button>
               )}
+              {continuousRelayToggle}
               <button type="button" className="qc-mini-pill qc-handoff-pill" aria-expanded={handoffOpen} onClick={() => setHandoffOpen((o) => !o)}>
                 {handoffOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
                 <span>交接备注{handoff.trim() ? ' · 已填' : ''}</span>
@@ -582,6 +598,7 @@ export function WorkspaceView({
             />
           )}
 
+          {continuousRelayHint}
           {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
           {selectedAgent && (
             <p className="qc-trigger-line" title="触发预览">
@@ -740,6 +757,7 @@ export function WorkspaceView({
             {handoff.trim() ? ' · 含交接备注' : ''}）
           </p>
         )}
+        {kind === 'task' && <div className="handoff-zone">{continuousRelayToggle}{continuousRelayHint}</div>}
         <div className="handoff-zone">
           <button className="link handoff-toggle" aria-expanded={handoffOpen} onClick={() => setHandoffOpen((o) => !o)}>
             {handoffOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />} 交接备注{handoff.trim() ? '（已填写）' : '（可选）'}

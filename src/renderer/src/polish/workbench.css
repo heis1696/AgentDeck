@@ -777,6 +777,12 @@ html:root .agent-picker-menu {
   transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
 }
 
+.qc-mini-pill[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .qc-mini-pill:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);

@@ -3,7 +3,6 @@
 // - ConsultConfirmBroker：管理发起前倒计时默许确认批次（零偷跑；前端控制短倒计时与悬停暂停，主进程保底超时防失联）；
 // - ConsultService：校验显式配置的 Agent.consultants、创建挂在主任务下的共享只读子单、支持同任务多轮续聊与单次中止。
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
 import type { Task, TaskEvent, ThinkingLevel, ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
 import {
@@ -23,8 +22,9 @@ import {
   type PendingConsultItem,
   type TaskConsultMeta
 } from '../shared/consult'
-import { escapeProtocolLiterals, type AgentLike, type ConsultCall } from './delegate'
-import { atomicWriteJson, readJsonFile } from './persistence'
+import type { AgentLike, ConsultCall } from './collab-types'
+import { escapeProtocolLiterals } from './execution/feedback-budget'
+import { clampForFeedback, clampForStore, CollabRecordStore, formatCapLabel, newCollabId } from './collab-record-store'
 import { consultFollowUpPrompt, consultTaskPrompt, resolveConsultTargets } from './prompts/delegation'
 import { waitForChildPromise, waitForChildTasks, type ChildWaitExit } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
@@ -37,15 +37,6 @@ const DEFAULT_POLL_INTERVAL_MS = 200
 // 与运行中咨询子单的统一等待总上限 waitTotalCapMs 分离，不套「活着就一直等」）。
 const BROKER_MIN_FALLBACK_MS = 90_000
 const BROKER_PAUSED_SAFETY_MS = 10 * 60 * 1000
-
-function formatCapLabel(capMs: number): string {
-  return capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
-}
-
-interface PersistedConsultDoc {
-  schemaVersion: number
-  consults: ConsultRecord[]
-}
 
 export interface CreateConsultTaskInput {
   title: string
@@ -149,27 +140,6 @@ export interface ConsultAnswerItem {
   copyLocation?: 'repo' | 'userdata'
 }
 
-function newId(prefix: 'cns' | 'cbt' | 'cit'): string {
-  return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
-}
-
-function clampForFeedback(text: string | undefined, max = CONSULT_RESPONSE_MAX_CHARS): string | undefined {
-  if (!text) return undefined
-  const trimmed = text.trim()
-  if (!trimmed) return undefined
-  const clipped = trimmed.length > max ? `${trimmed.slice(0, max)}…（已截断）` : trimmed
-  return escapeProtocolLiterals(clipped)
-}
-
-function clampForStore(text: string | undefined): string | undefined {
-  if (!text) return undefined
-  const trimmed = text.trim()
-  if (!trimmed) return undefined
-  return trimmed.length > CONSULT_STORED_RESPONSE_MAX_CHARS
-    ? `${trimmed.slice(0, CONSULT_STORED_RESPONSE_MAX_CHARS)}\n\n…（过长已截断）`
-    : trimmed
-}
-
 function isValidConsultRecord(raw: unknown): raw is ConsultRecord {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
@@ -180,88 +150,33 @@ function isValidConsultRecord(raw: unknown): raw is ConsultRecord {
     && Array.isArray(rec.rounds)
 }
 
-export class ConsultStore {
-  private readonly file: string
-  private consults: ConsultRecord[] = []
-
+export class ConsultStore extends CollabRecordStore<ConsultRecord> {
   constructor(userDataDir: string) {
-    this.file = path.join(userDataDir, 'consults.json')
-    this.consults = this.load()
-  }
-
-  private load(): ConsultRecord[] {
-    const raw: unknown = readJsonFile(this.file, { schemaVersion: CONSULT_SCHEMA_VERSION, consults: [] })
-    const items = Array.isArray(raw)
-      ? raw
-      : (raw && typeof raw === 'object' && Array.isArray((raw as Partial<PersistedConsultDoc>).consults))
-        ? (raw as Partial<PersistedConsultDoc>).consults!
-        : []
-    return items.filter(isValidConsultRecord)
-  }
-
-  private save(): void {
-    const doc: PersistedConsultDoc = {
+    super({
+      file: path.join(userDataDir, 'consults.json'),
+      key: 'consults',
       schemaVersion: CONSULT_SCHEMA_VERSION,
-      consults: this.consults
-    }
-    atomicWriteJson(this.file, doc)
-  }
-
-  list(parentTaskId?: string): ConsultRecord[] {
-    const base = parentTaskId
-      ? this.consults.filter((c) => c.parentTaskId === parentTaskId)
-      : this.consults
-    return [...base].sort((a, b) => b.createdAt - a.createdAt)
-  }
-
-  get(consultId: string): ConsultRecord | undefined {
-    return this.consults.find((c) => c.id === consultId)
-  }
-
-  upsert(record: ConsultRecord): ConsultRecord {
-    const idx = this.consults.findIndex((c) => c.id === record.id)
-    if (idx >= 0) this.consults[idx] = record
-    else this.consults.push(record)
-    if (this.consults.length > CONSULT_STORED_CAP) {
-      const active = this.consults.filter((c) => c.status === 'running' || c.status === 'pending_confirm')
-      const settled = this.consults
-        .filter((c) => c.status !== 'running' && c.status !== 'pending_confirm')
-        .sort((a, b) => a.createdAt - b.createdAt)
-      const keepSettled = Math.max(0, CONSULT_STORED_CAP - active.length)
-      this.consults = [...active, ...settled.slice(Math.max(0, settled.length - keepSettled))]
-    }
-    this.save()
-    return record
+      cap: CONSULT_STORED_CAP,
+      isValid: isValidConsultRecord,
+      isLive: (c) => c.status === 'running' || c.status === 'pending_confirm'
+    })
   }
 
   deleteForTasks(taskIds: readonly string[]): string[] {
-    if (!taskIds.length) return []
     const set = new Set(taskIds)
-    const removed: string[] = []
-    this.consults = this.consults.filter((c) => {
-      if (set.has(c.parentTaskId) || (c.childTaskId && set.has(c.childTaskId))) {
-        removed.push(c.id)
-        return false
-      }
-      return true
-    })
-    if (removed.length) this.save()
-    return removed
+    return this.removeWhere((c) => set.has(c.parentTaskId) || (!!c.childTaskId && set.has(c.childTaskId)))
   }
 
   /** 应用重启恢复：将遗留的 pending_confirm / running 记录统一收口为 cancelled */
   recoverRunning(now = Date.now()): ConsultRecord[] {
-    const touched: ConsultRecord[] = []
-    for (let i = 0; i < this.consults.length; i++) {
-      const rec = this.consults[i]
-      if (rec.status !== 'running' && rec.status !== 'pending_confirm') continue
+    return this.settleLive((rec) => {
       const rounds = rec.rounds.map((r) => (
         r.status === 'running' || r.status === 'pending_confirm'
           ? { ...r, status: 'cancelled' as const, error: r.error ?? '应用重启导致咨询中断', endedAt: r.endedAt ?? now }
           : r
       ))
       const hasDoneRound = rounds.some((r) => r.status === 'done')
-      const next: ConsultRecord = {
+      return {
         ...rec,
         status: hasDoneRound ? 'done' : 'cancelled',
         error: hasDoneRound ? rec.error : (rec.error ?? '应用重启导致咨询中断'),
@@ -269,11 +184,7 @@ export class ConsultStore {
         updatedAt: now,
         endedAt: rec.endedAt ?? now
       }
-      this.consults[i] = next
-      touched.push(next)
-    }
-    if (touched.length) this.save()
-    return touched
+    })
   }
 }
 
@@ -755,7 +666,7 @@ export class ConsultService {
           startedAt: now
         }
         record = {
-          id: newId('cns'),
+          id: newCollabId('cns'),
           parentTaskId: parent.id,
           ...(familyId ? { familyId } : {}),
           ...(sourceAgent ? { sourceAgentId: sourceAgent.id } : {}),
@@ -790,7 +701,7 @@ export class ConsultService {
       remainingBudget--
       if (input.sourceRunId) this.consultSourceRun.set(record.id, input.sourceRunId)
       planned.push({
-        itemId: newId('cit'),
+        itemId: newCollabId('cit'),
         call,
         target,
         record,
@@ -807,7 +718,7 @@ export class ConsultService {
     if (input.consultMode === 'confirm') {
       const confirmMs = Math.max(2, input.confirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS) * 1000
       const batch: PendingConsultBatch = {
-        batchId: newId('cbt'),
+        batchId: newCollabId('cbt'),
         parentTaskId: parent.id,
         parentTaskTitle: parent.title,
         sourceAgentName: sourceName,
@@ -1124,7 +1035,7 @@ export class ConsultService {
         }).catch(() => null)
       }
 
-      const storedAnswer = clampForStore(rawFullText)
+      const storedAnswer = clampForStore(rawFullText, CONSULT_STORED_RESPONSE_MAX_CHARS)
       const latest = this.ports.store.get(consultId) ?? rec
       this.saveAndEmit({
         ...latest,
@@ -1145,7 +1056,7 @@ export class ConsultService {
         round: item.roundNumber,
         ...(rec.childTaskId ? { childTaskId: rec.childTaskId } : {}),
         ...(sourceRunId ? { sourceRunId } : {}),
-        text: clampForFeedback(rawFullText) ?? '（对方未返回文字意见）',
+        text: clampForFeedback(rawFullText, CONSULT_RESPONSE_MAX_CHARS) ?? '（对方未返回文字意见）',
         fullText: rawFullText,
         ...(copyInfo?.copyPath ? { copyPath: copyInfo.copyPath } : {}),
         ...(copyInfo?.copyAbsPath ? { copyAbsPath: copyInfo.copyAbsPath } : {}),

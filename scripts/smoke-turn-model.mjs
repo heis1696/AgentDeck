@@ -343,6 +343,13 @@ const mcpRoundTrip = buildTurns([
   event(16, 'text', '审核通过，已汇总完成。'),
   event(17, 'final', '审核通过，已汇总完成。')
 ], 'x')
+// 正文审核：回复里已有 <review> 标记，留痕事件不另画卡片、不在 final 之后另开回合
+const textReview = buildTurns([
+  event(1, 'user', '派单'),
+  event(2, 'final', '<review of="#1" verdict="pass"/> 完成。'),
+  actionEvent(3, { kind: 'review', of: '#1', verdict: 'pass', fromText: true }, '单 #1 审核通过')
+], 'x')
+ok(textReview.length === 1 && !textReview[0].items.some((item) => item.type === 'action'), 'text-channel review stays in its own turn without a duplicate card')
 ok(mcpRoundTrip.length === 2, 'worker feedback opens a dedicated second turn')
 ok(mcpRoundTrip[0].done === true && mcpRoundTrip[0].items.filter((i) => i.type === 'work').length === 1 && mcpRoundTrip[0].items.filter((i) => i.type === 'action').length === 1, 'round 1 keeps only its own worklog and delegate card')
 ok(mcpRoundTrip[1].sysNotes.some((n) => n.includes('第 1 轮结果已回灌')), 'round 2 carries the feedback banner at its head')

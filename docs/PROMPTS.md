@@ -32,7 +32,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 1. 普通正文使用 `【任务】` 标头。仅当有 `parentTaskId` 且正文以 `【只读协作约定】` 或 `【子任务指令】` 加换行开头时，沿用已有标头，不再套 `【任务】`。原生系统提示后端直接发送正文，fallback + MCP 前置 `buildFallbackMcpBrief`，fallback + Prompt 通过 `buildAgentPrompt` 注入身份。`buildUserRulesSection` 按角色注入用户定义的全局与工作区开发规则。
 2. `handoffNoteBlock`：有指派交接备注时
 3. 具备领队资格且有可用队员时，MCP 使用 `buildMcpDelegationBlock`，文本协议使用 `buildDelegationBlock`。
-4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。
+4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。开启持续施工的任务再追加 `continuousRelayCue(transport)`，首阶段也可申报收官。
 5. 后继任务按通道追加 `MCP_HANDOFF_RECEIVE_CUE` 或 `HANDOFF_RECEIVE_CUE`，用户手动确认时追加 `HANDOFF_START_CONFIRMED_CUE`。转交任务保留自己的接收提示。
 6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）、`resolveConsultMode`（兼容旧 `consultEnabled`）与 `explicitConsultantsOnly`（新版 `ConsultService` 挂载时仅认显式 `Agent.consultants`）过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
@@ -74,6 +74,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `roomSpeechPrompt`（以 `meetingPriority` 开头；用户议题、关注点、担心点与材料路径放 `【用户要求】` 段，历史发言与共用文档经 `meetingData` 引用包裹；用户插话、用户改动、本人没生效的操作各有独立段；见 §3.1） |
 | 用户普通续聊（领队且有队员） | `buildFollowUpDispatchAnchor`：`【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。` 追加在用户消息尾部（历史派单恢复提示、迟到调查、家族备注增量之后），不进 system prompt；时间线用户原文与待发送队列正文不含该文本。详见下方「续聊重评锚点」。 |
+| 持续施工阶段结束时既没接力也没收官 | `continuousRelayCheckCue(transport)`，每次运行最多一次。此时委派收尾已完成，只受理接力、收官和提问；已有后继、已收官、等待用户选择、已有待发送追问、接力被拒或达到回灌上限时不发。 |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
 | MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
 

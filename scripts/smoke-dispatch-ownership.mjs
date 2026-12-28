@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { build } from 'esbuild'
+import { mutationPlugin } from './lib/source-mutation.mjs'
 import { pathToFileURL } from 'node:url'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -90,21 +91,10 @@ async function bundleMod(relSrc, outName, extraPlugins = []) {
   return import(pathToFileURL(outfile).href)
 }
 
-const gitWorktreeHookPlugin = {
-  name: 'p2-git-worktree-hook',
-  setup(b) {
-    b.onLoad({ filter: /src[\\/]main[\\/]git\.ts$/ }, async (args) => {
-      const src = await fs.promises.readFile(args.path, 'utf8')
-      const marker = 'export async function createWorktree('
-      if (!src.includes(marker)) throw new Error('createWorktree anchor not found in git.ts')
-      const patched = src.replace(
-        marker,
-        'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__p2CreateWorktreeHook === "function") await globalThis.__p2CreateWorktreeHook(__wtArgs)\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree('
-      )
-      return { contents: patched, loader: 'ts' }
-    })
-  }
-}
+const gitWorktreeHookPlugin = mutationPlugin('p2-git-worktree-hook', 'src/main/git.ts', [
+  ['export async function createWorktree(',
+    'export async function createWorktree(...__wtArgs) {\n  if (typeof globalThis.__p2CreateWorktreeHook === "function") await globalThis.__p2CreateWorktreeHook(__wtArgs)\n  return __origCreateWorktree(...__wtArgs)\n}\nasync function __origCreateWorktree(']
+])
 
 const [
   { TaskStore },
@@ -1448,13 +1438,13 @@ try {
     })
     service19.createChildTask({ title: 'dup1', prompt: 'p', workdir: '', backend: 'worker', agentId: 'W1', parentTaskId: t19b.id, workerIndex: 1, dispatchId: dispMulti, delegateSourceRunId: 'run19b_1' })
     service19.createChildTask({ title: 'dup2', prompt: 'p', workdir: '', backend: 'worker', agentId: 'W1', parentTaskId: t19b.id, workerIndex: 2, dispatchId: dispMulti, delegateSourceRunId: 'run19b_1' })
-    runner19.maybeIssueRecoveryTicket(t19b.id, 'run19b_1', 'failure')
+    runner19.dispatchRecovery.maybeIssueRecoveryTicket(t19b.id, 'run19b_1', 'failure')
     const owner19b = createExecutionOwner()
     const claimed19b = store19.claimRun(t19b.id, { status: 'failed' }, 'run19b_2', owner19b)
     const claim19b = { taskId: t19b.id, runId: 'run19b_2', owner: claimed19b.executionOwner }
     runner19.kernel.setClaim(t19b.id, claim19b)
-    runner19.reserveRecoveryTicket(t19b.id, claim19b.runId, lead19)
-    runner19.ensureRecoveryAdoptedForRun(t19b.id, claim19b)
+    runner19.dispatchRecovery.reserveRecoveryTicket(t19b.id, claim19b.runId, lead19)
+    runner19.dispatchRecovery.ensureRecoveryAdoptedForRun(t19b.id, claim19b)
     const rec19b = store19.get(t19b.id)?.dispatchLedger?.records?.[0]
     ok(rec19b?.isolated !== undefined && rec19b?.adoptions === undefined, `19b 反查多条命中自动隔离且不收编（isolated=${JSON.stringify(rec19b?.isolated)}）`)
     await runner19.shutdown()
@@ -1491,12 +1481,12 @@ try {
     })
 
     // R2 失败签票 → R3 消费：只收编 R2，不触碰 R1
-    runner20.maybeIssueRecoveryTicket(t20.id, 'R2', 'failure')
+    runner20.dispatchRecovery.maybeIssueRecoveryTicket(t20.id, 'R2', 'failure')
     const claimedR3 = store20.claimRun(t20.id, { status: 'failed' }, 'R3', createExecutionOwner())
     const claimR3 = { taskId: t20.id, runId: 'R3', owner: claimedR3.executionOwner }
     runner20.kernel.setClaim(t20.id, claimR3)
-    runner20.reserveRecoveryTicket(t20.id, 'R3', lead20)
-    runner20.ensureRecoveryAdoptedForRun(t20.id, claimR3)
+    runner20.dispatchRecovery.reserveRecoveryTicket(t20.id, 'R3', lead20)
+    runner20.dispatchRecovery.ensureRecoveryAdoptedForRun(t20.id, claimR3)
     ok(effectiveDelegateOwner(store20.get(cR1.id)) === 'R1' && effectiveDelegateOwner(store20.get(cR2.id)) === 'R3',
       '20a R3 仅收编 R2 名下的记录，绝不碰 R1 名下记录')
 
@@ -1506,7 +1496,7 @@ try {
     const restartedRunner = new TaskRunner(restartedStore, new Map([['mcpfake', lead20], ['worker', makeWorkerBackend()]]), () => ({ concurrency: 2, mode: 'yolo', notify: false }))
     restartedRunner.attachTeam(() => DEFAULT_TEAM)
     ok(restartedRunner.peekRecoveryTicket(t20.id) === undefined, '20b 宿主重启后交接票据自然作废')
-    restartedRunner.maybeIssueRecoveryTicket(t20.id, 'R4_after_restart', 'failure')
+    restartedRunner.dispatchRecovery.maybeIssueRecoveryTicket(t20.id, 'R4_after_restart', 'failure')
     ok(restartedRunner.peekRecoveryTicket(t20.id) === undefined, '20b 重启后新 Run 失败不会捞重启前的历史记录签票')
     await restartedRunner.shutdown()
   }
@@ -1773,13 +1763,13 @@ try {
     ok(stopChild.ok && store23.get(sp23.childId)?.status === 'cancelled', '23 保留子单可直接单独停止')
 
     // 46d: failed 退避路径与 queued 路径的 cancel 均作废票据
-    runner23.recoveryTickets.set(t23.id, { taskId: t23.id, fromRunId: run3Id23, trigger: 'failure', createdAt: Date.now(), state: 'available' })
+    runner23.dispatchRecovery.state.tickets.set(t23.id, { taskId: t23.id, fromRunId: run3Id23, trigger: 'failure', createdAt: Date.now(), state: 'available' })
     runner23.kernel.armRetryTimer(t23.id, setTimeout(() => {}, 60_000))
     const cancelFailedRetry = await runner23.cancel(t23.id, { reason: '取消退避重试' })
     ok(cancelFailedRetry.ok && runner23.peekRecoveryTicket(t23.id) === undefined, '46d failed+退避路径 cancel 作废票据')
 
     const t23q = service23.create({ title: '46d queued cancel', prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1' })
-    runner23.recoveryTickets.set(t23q.id, { taskId: t23q.id, fromRunId: 'run_q', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+    runner23.dispatchRecovery.state.tickets.set(t23q.id, { taskId: t23q.id, fromRunId: 'run_q', trigger: 'failure', createdAt: Date.now(), state: 'available' })
     const cancelQueued = await runner23.cancel(t23q.id, { reason: '取消排队任务' })
     ok(cancelQueued.ok && runner23.peekRecoveryTicket(t23q.id) === undefined, '46d queued 路径 cancel 作废票据')
 
@@ -2151,23 +2141,23 @@ try {
 
     // 1) 首跑待领取 queued（非 holding）→ true；holding（建单期即带 dispatchHold）→ false
     const cInitQ = mkProtectedPair('dsp_43_initq', { status: 'queued', runId: undefined, startedAt: undefined, attempt: 0 })
-    ok(runner43.isChildProtectedForLeader(t43.id, cInitQ) === true, '43a 首跑待领取 queued 受保护')
+    ok(runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, cInitQ) === true, '43a 首跑待领取 queued 受保护')
     const cHoldQ = mkProtectedPair('dsp_43_holdq', {}, [], { dispatchHold: true })
-    ok(cHoldQ.dispatchHold === true && runner43.isChildProtectedForLeader(t43.id, cHoldQ) === false, '43a holding 中的 queued 不受保护')
+    ok(cHoldQ.dispatchHold === true && runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, cHoldQ) === false, '43a holding 中的 queued 不受保护')
 
     // 2) 自动重试 queued（经 pendingAutoRetryFromRun 传入受保护前驱）→ true；手动重跑 queued（无前驱证明）→ false
     const cRetryQ = mkProtectedPair('dsp_43_retryq', { status: 'queued', runId: undefined, startedAt: undefined, attempt: 1 }, [{ childRunId: 'cr_1', kind: 'initial', startedAt: 4 }])
-    ok(runner43.isChildProtectedForLeader(t43.id, cRetryQ) === false, '43b 无前驱证明的手动重跑 queued 不受保护')
-    runner43.pendingAutoRetryFromRun.set(cRetryQ.id, 'cr_1')
-    ok(runner43.isChildProtectedForLeader(t43.id, cRetryQ) === true, '43b 携带受保护前驱的自动重试 queued 受保护')
+    ok(runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, cRetryQ) === false, '43b 无前驱证明的手动重跑 queued 不受保护')
+    runner43.taskScopes.of(cRetryQ.id).autoRetryFromRunId = 'cr_1'
+    ok(runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, cRetryQ) === true, '43b 携带受保护前驱的自动重试 queued 受保护')
 
     // 3) 追问后的自动重试 queued → false
     const cFuRetryQ = mkProtectedPair('dsp_43_furetry', { status: 'queued', runId: undefined, startedAt: undefined, attempt: 1 }, [
       { childRunId: 'cr_a', kind: 'initial', startedAt: 4 },
       { childRunId: 'cr_b', kind: 'followup', startedAt: 5 }
     ])
-    runner43.pendingAutoRetryFromRun.set(cFuRetryQ.id, 'cr_b')
-    ok(runner43.isChildProtectedForLeader(t43.id, cFuRetryQ) === false, '43c 追问后的自动重试 queued 不受保护')
+    runner43.taskScopes.of(cFuRetryQ.id).autoRetryFromRunId = 'cr_b'
+    ok(runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, cFuRetryQ) === false, '43c 追问后的自动重试 queued 不受保护')
 
     // 4) 首跑尝试写账失败（recordChildDispatchAttempt 失败）→ 给记录打污点 → 不再受保护
     const cAttemptFail = mkProtectedPair('dsp_43_attfail', { status: 'running', runId: 'cr_fail_att' })
@@ -2175,7 +2165,7 @@ try {
     store43.mutateDispatchLedger = () => { throw new Error('injected attempt write failure') }
     runner43.recordChildDispatchAttempt(cAttemptFail, 'cr_fail_att', 'run', { isAutoRetry: false })
     store43.mutateDispatchLedger = origMut43
-    ok(runner43.hasDispatchTaint(t43.id, 'dsp_43_attfail') && runner43.isChildProtectedForLeader(t43.id, store43.get(cAttemptFail.id)) === false,
+    ok(runner43.hasDispatchTaint(t43.id, 'dsp_43_attfail') && runner43.dispatchRecovery.isChildProtectedForLeader(t43.id, store43.get(cAttemptFail.id)) === false,
       '43d 首跑尝试写账失败后打内存污点，该记录不再受保护')
 
     await runner43.shutdown()
@@ -2257,24 +2247,24 @@ try {
 
     // 47b: Goal 兜底新建 Task（不同 taskId）与接力后继（continuesFrom）均不继承原任务票据
     const src47 = service47.create({ title: '47b 源任务', prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1', goalId: 'goal_47b' })
-    runner47.recoveryTickets.set(src47.id, { taskId: src47.id, fromRunId: 'R_src', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+    runner47.dispatchRecovery.state.tickets.set(src47.id, { taskId: src47.id, fromRunId: 'R_src', trigger: 'failure', createdAt: Date.now(), state: 'available' })
     const fallbackNewGoalTask = service47.create({ title: '47b Goal 兜底新任务', prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1', goalId: 'goal_47b' })
-    ok(runner47.reserveRecoveryTicket(fallbackNewGoalTask.id, 'R_fb', lead47) === null, '47b Goal 兜底新建 Task（不同 taskId）不继承源任务票据')
+    ok(runner47.dispatchRecovery.reserveRecoveryTicket(fallbackNewGoalTask.id, 'R_fb', lead47) === null, '47b Goal 兜底新建 Task（不同 taskId）不继承源任务票据')
     const handoffSucc = service47.createHandoffTask({ sourceTaskId: src47.id, issueId: src47.issueId, brief: '阶段二', start: 'parked' })
-    ok(runner47.reserveRecoveryTicket(handoffSucc.id, 'R_ho', lead47) === null, '47b 接力后继不继承源任务票据')
-    ok(runner47.reserveRecoveryTicket(src47.id, 'R_src2', lead47) === null && runner47.peekRecoveryTicket(src47.id) === undefined,
+    ok(runner47.dispatchRecovery.reserveRecoveryTicket(handoffSucc.id, 'R_ho', lead47) === null, '47b 接力后继不继承源任务票据')
+    ok(runner47.dispatchRecovery.reserveRecoveryTicket(src47.id, 'R_src2', lead47) === null && runner47.peekRecoveryTicket(src47.id) === undefined,
       '47b 存在接力后继后源任务票据作废且不可再消费')
 
     // 47c: 办公室与会议会话既不签票也不消费票据
     const office47 = store47.create({ title: '47c 办公室', prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1', officeAgentId: 'L1', suppressIssue: true })
     const meeting47 = store47.create({ title: '47c 会议', prompt: 'p', workdir: '', backend: 'mcpfake', agentId: 'L1', meetingId: 'mtg_47', meetingTaskRole: 'member', suppressIssue: true })
-    runner47.maybeIssueRecoveryTicket(office47.id, 'R_off', 'failure')
-    runner47.maybeIssueRecoveryTicket(meeting47.id, 'R_mtg', 'failure')
+    runner47.dispatchRecovery.maybeIssueRecoveryTicket(office47.id, 'R_off', 'failure')
+    runner47.dispatchRecovery.maybeIssueRecoveryTicket(meeting47.id, 'R_mtg', 'failure')
     ok(runner47.peekRecoveryTicket(office47.id) === undefined && runner47.peekRecoveryTicket(meeting47.id) === undefined,
       '47c 办公室与会议不签发恢复票据')
-    runner47.recoveryTickets.set(office47.id, { taskId: office47.id, fromRunId: 'R_off', trigger: 'failure', createdAt: Date.now(), state: 'available' })
-    runner47.recoveryTickets.set(meeting47.id, { taskId: meeting47.id, fromRunId: 'R_mtg', trigger: 'failure', createdAt: Date.now(), state: 'available' })
-    ok(runner47.reserveRecoveryTicket(office47.id, 'R_off2', lead47) === null && runner47.reserveRecoveryTicket(meeting47.id, 'R_mtg2', lead47) === null,
+    runner47.dispatchRecovery.state.tickets.set(office47.id, { taskId: office47.id, fromRunId: 'R_off', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+    runner47.dispatchRecovery.state.tickets.set(meeting47.id, { taskId: meeting47.id, fromRunId: 'R_mtg', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+    ok(runner47.dispatchRecovery.reserveRecoveryTicket(office47.id, 'R_off2', lead47) === null && runner47.dispatchRecovery.reserveRecoveryTicket(meeting47.id, 'R_mtg2', lead47) === null,
       '47c 办公室与会议不消费恢复票据')
     await runner47.shutdown()
   }
@@ -2776,7 +2766,7 @@ try {
           isoFirst = await b.dispatchWorker({ to: 'Alpha', prompt: '隔离重发测试单' })
           await waitFor(() => storeIso.get(isoFirst.childId)?.status === 'done', 10_000)
           // 注入污点令 Run 1 失败时将其隔离
-          runnerIso.taintDispatchRecord(taskId, isoFirst.dispatchId, '注入屏障写失败污点')
+          runnerIso.dispatchRecovery.state.taint(taskId, isoFirst.dispatchId, '注入屏障写失败污点')
           queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: '503 fail' }, turn))
           return { sessionId: 'sess_p1_3b_1', turnScoped: true, async send() {}, async stop() {}, async close() {} }
         }
@@ -2953,7 +2943,7 @@ try {
       const tRun = serviceRun.create({ title: '2F-P1-4b run() 异常兜底', prompt: '首跑', workdir: '', backend: 'mcpfake', agentId: 'L1' })
       runTargetId = tRun.id
       // 模拟上一跳留下的 available 票据，验证 run() 认领后 pushTask 抛错时释放回 available
-      runnerRun.recoveryTickets.set(tRun.id, { taskId: tRun.id, fromRunId: 'R_prev_4b', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+      runnerRun.dispatchRecovery.state.tickets.set(tRun.id, { taskId: tRun.id, fromRunId: 'R_prev_4b', trigger: 'failure', createdAt: Date.now(), state: 'available' })
       throwRunPush = true
       runnerRun.enqueue(tRun)
       await sleep(150)
@@ -3008,9 +2998,9 @@ try {
           runnerSwap.kernel.setClaim(swapTargetId, swapNewClaim)
           swapNewFeedback = runnerSwap.openRunFeedbackState(swapNewClaim)
           swapNewSentinel = runnerSwap.idleSentinel(swapTargetId)
-          runnerSwap.sessionCollabProtocols.set(swapTargetId, 'b1')
-          runnerSwap.injectedFamilyNoteVersion.set(swapTargetId, 7)
-          runnerSwap.recoveryTickets.set(swapTargetId, { taskId: swapTargetId, fromRunId: 'R_external_prev', trigger: 'failure', createdAt: Date.now(), state: 'reserved', reservedByRunId: 'R_external_new' })
+          runnerSwap.taskScopes.of(swapTargetId).collabProtocol = 'b1'
+          runnerSwap.taskScopes.of(swapTargetId).familyNoteVersion = 7
+          runnerSwap.dispatchRecovery.state.tickets.set(swapTargetId, { taskId: swapTargetId, fromRunId: 'R_external_prev', trigger: 'failure', createdAt: Date.now(), state: 'reserved', reservedByRunId: 'R_external_new' })
           throw new Error('injected post-swap pushTask failure')
         }
       }
@@ -3042,8 +3032,8 @@ try {
         && swapNewFeedback?.phase === 'active'
         && !swapNewFeedback?.controller.signal.aborted
         && runnerSwap.kernel.hasActiveWatchdog(tSwap.id) === true
-        && runnerSwap.sessionCollabProtocols.get(tSwap.id) === 'b1'
-        && runnerSwap.injectedFamilyNoteVersion.get(tSwap.id) === 7,
+        && runnerSwap.taskScopes.peek(tSwap.id)?.collabProtocol === 'b1'
+        && runnerSwap.taskScopes.peek(tSwap.id)?.familyNoteVersion === 7,
         '2F-P1-4c beginRun 换手后新 Run 的 claim/反馈态/看门狗/会话协议快照均未被改动')
       // 新 Run 正常收尾后，isIdle 不得被旧 Run 的句柄卡住
       swapNewSentinel?.cancel()
@@ -3106,7 +3096,7 @@ try {
       const finSwap2R1 = await waitTerminal(storeSwap2, tSwap2.id)
       r1Swap2Id = finSwap2R1?.runId ?? ''
       // 预置上一跳 available 票据，beginRun 认领后会将其 reserved 给旧 Run
-      runnerSwap2.recoveryTickets.set(tSwap2.id, { taskId: tSwap2.id, fromRunId: r1Swap2Id, trigger: 'failure', createdAt: Date.now(), state: 'available' })
+      runnerSwap2.dispatchRecovery.state.tickets.set(tSwap2.id, { taskId: tSwap2.id, fromRunId: r1Swap2Id, trigger: 'failure', createdAt: Date.now(), state: 'available' })
       swap2Armed = true
       const resSwap2 = await runnerSwap2.followUp(tSwap2.id, '触发换手并验证旧资源释放')
       const curSwap2 = storeSwap2.get(tSwap2.id)
@@ -3164,7 +3154,7 @@ try {
         title: '2F-P1-4c run() 换手释放旧资源', prompt: '首跑', workdir: '', backend: 'mcpfake', agentId: 'L1',
         thinking: 'high', thinkingSource: 'user'
       })
-      runnerRunSwap1.recoveryTickets.set(tRunSwap1.id, { taskId: tRunSwap1.id, fromRunId: 'R_prev_run_4c1', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+      runnerRunSwap1.dispatchRecovery.state.tickets.set(tRunSwap1.id, { taskId: tRunSwap1.id, fromRunId: 'R_prev_run_4c1', trigger: 'failure', createdAt: Date.now(), state: 'available' })
       runnerMod.SessionTurnRouter.prototype.abandonOpen = function patchedAbandonOpen(...args) {
         runSwap1AbandonCalls++
         return origAbandonOpen.apply(this, args)
@@ -3257,7 +3247,7 @@ try {
           runnerRunSwap2.kernel.setClaim(tid, runSwap2NewClaim)
           runSwap2NewFeedback = runnerRunSwap2.openRunFeedbackState(runSwap2NewClaim)
           runSwap2NewSentinel = runnerRunSwap2.idleSentinel(tid)
-          runnerRunSwap2.recoveryTickets.set(tid, { taskId: tid, fromRunId: 'R_prev_run_4c2', trigger: 'failure', createdAt: Date.now(), state: 'reserved', reservedByRunId: 'R_run_ext_2' })
+          runnerRunSwap2.dispatchRecovery.state.tickets.set(tid, { taskId: tid, fromRunId: 'R_prev_run_4c2', trigger: 'failure', createdAt: Date.now(), state: 'reserved', reservedByRunId: 'R_run_ext_2' })
           throw new Error('injected post-swap run() new-run-intact failure')
         }
         return origNoteRunSwap2(tid, text, expected)
@@ -3531,7 +3521,7 @@ try {
       })
       neverSettledDispatchId = acc.dispatchId
       runner6a.childSpawner.spawnInFlightByDispatchId.set(neverSettledDispatchId, new Promise(() => {}))
-      runner6a.maybeIssueRecoveryTicket(t6a.id, r1.runId, 'failure')
+      runner6a.dispatchRecovery.maybeIssueRecoveryTicket(t6a.id, r1.runId, 'failure')
       await runner6a.followUp(t6a.id, '同跨度重发触发超时')
       const children6a = store6a.list().filter((c) => c.parentTaskId === t6a.id)
       ok(timeoutRes?.ok === false && typeof timeoutRes.error === 'string' && timeoutRes.error.includes(neverSettledDispatchId) && timeoutRes.error.includes('超时'),
@@ -3564,7 +3554,7 @@ try {
         const cur = store6b.get(taskId)
         const rec = cur.dispatchLedger.records[0]
         const t0 = Date.now()
-        const p = runner6b.reconcileOwnershipDispatch({
+        const p = runner6b.dispatchRecovery.reconcileOwnershipDispatch({
           taskId,
           runId: cur.runId,
           requestSpanId: rec.requestSpanId,
@@ -3600,7 +3590,7 @@ try {
         prompt: '失权中断等待'
       })
       runner6b.childSpawner.spawnInFlightByDispatchId.set(acc.dispatchId, new Promise(() => {}))
-      runner6b.maybeIssueRecoveryTicket(t6b.id, r1.runId, 'failure')
+      runner6b.dispatchRecovery.maybeIssueRecoveryTicket(t6b.id, r1.runId, 'failure')
       const fuP = runner6b.followUp(t6b.id, '进入对账等待后失权', { wait: false })
       await inReconcileP
       await sleep(30)
@@ -3935,13 +3925,13 @@ try {
       issueStore9.sync(store9.list())
 
       // 9a：首次转接成功 → 源任务票据显式作废
-      runner9.recoveryTickets.set(src9.id, { taskId: src9.id, fromRunId: 'R_src_9', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+      runner9.dispatchRecovery.state.tickets.set(src9.id, { taskId: src9.id, fromRunId: 'R_src_9', trigger: 'failure', createdAt: Date.now(), state: 'available' })
       const tr1 = await transferHandler({}, { sourceTaskId: src9.id, targetAgentId: 'L2', startNow: false })
       ok(tr1.ok === true && runner9.peekRecoveryTicket(src9.id) === undefined,
         `2F-P3-9a 新建后继转接成功后显式作废源 Task 票据（tr1.ok=${tr1.ok}, ticket=${JSON.stringify(runner9.peekRecoveryTicket(src9.id))}）`)
 
       // 9b：复用已有后继成功 → 同样显式作废源 Task 票据（即使后继已存在且又手动置回了票据）
-      runner9.recoveryTickets.set(src9.id, { taskId: src9.id, fromRunId: 'R_src_9', trigger: 'failure', createdAt: Date.now(), state: 'available' })
+      runner9.dispatchRecovery.state.tickets.set(src9.id, { taskId: src9.id, fromRunId: 'R_src_9', trigger: 'failure', createdAt: Date.now(), state: 'available' })
       const tr2 = await transferHandler({}, { sourceTaskId: src9.id, targetAgentId: 'L2', startNow: false })
       ok(tr2.ok === true && tr2.taskId === tr1.taskId && runner9.peekRecoveryTicket(src9.id) === undefined,
         `2F-P3-9b 复用已有后继转接成功后显式作废源 Task 票据（tr2.ok=${tr2.ok}, ticket=${JSON.stringify(runner9.peekRecoveryTicket(src9.id))}）`)
@@ -4572,7 +4562,7 @@ try {
         const b = getBinding(runner2b1, mcpEndpoint)
         first2b = await b.dispatchWorker({ to: 'Alpha', prompt: '宿主重启后的隔离同键单' })
         await waitFor(() => store2b1.get(first2b.childId)?.status === 'done', 10_000)
-        runner2b1.taintDispatchRecord(taskId, first2b.dispatchId, '重启前屏障写败污点')
+        runner2b1.dispatchRecovery.state.taint(taskId, first2b.dispatchId, '重启前屏障写败污点')
         queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: '503 crash before restart' }, turn))
         return { sessionId: 'sl_r2_2b_1', turnScoped: true, async send() {}, async stop() {}, async close() {} }
       }
@@ -4663,7 +4653,7 @@ try {
           if (runNo === 1) {
             firstDisp = await b.dispatchWorker({ to: 'Alpha', prompt: `写败兜底单-${mode}` })
             await waitFor(() => store.get(firstDisp.childId)?.status === 'done', 10_000)
-            runner.taintDispatchRecord(taskId, firstDisp.dispatchId, `隔离原因-${mode}`)
+            runner.dispatchRecovery.state.taint(taskId, firstDisp.dispatchId, `隔离原因-${mode}`)
             queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: '503 fail' }, turn))
             return { sessionId: `sl_3_${mode}_1`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
           }
@@ -4793,7 +4783,7 @@ try {
       })
       neverSettledDid3c = acc.dispatchId
       runner3c.childSpawner.spawnInFlightByDispatchId.set(neverSettledDid3c, new Promise(() => {}))
-      runner3c.maybeIssueRecoveryTicket(t3c.id, r1.runId, 'failure')
+      runner3c.dispatchRecovery.maybeIssueRecoveryTicket(t3c.id, r1.runId, 'failure')
       store3c.updateIf = (id, expected, patch) => {
         if (injectRejectThrow3c && id === t3c.id && patch && 'delegateRejections' in patch) {
           throw new Error('injected pending rejection updateIf throw 3c')
@@ -4922,18 +4912,18 @@ try {
       did4 = acc.dispatchId
       const oldPromise4 = new Promise((r) => { resolveOldSpawn4 = r })
       runner4.childSpawner.spawnInFlightByDispatchId.set(did4, oldPromise4)
-      runner4.maybeIssueRecoveryTicket(t4.id, r1.runId, 'failure')
+      runner4.dispatchRecovery.maybeIssueRecoveryTicket(t4.id, r1.runId, 'failure')
 
       // 模拟 R2 已认领并持有交接进入对账等待（持久 running，无外层 watchdog 改写终态——真实关机刻意保留持久 running）
       const owner4 = createExecutionOwner()
       const claimed4 = store4.claimRun(t4.id, { status: 'failed' }, 'R2_shutdown_4', owner4)
       const claim4 = { taskId: t4.id, runId: 'R2_shutdown_4', owner: claimed4.executionOwner }
       runner4.kernel.setClaim(t4.id, claim4)
-      runner4.reserveRecoveryTicket(t4.id, claim4.runId, lead4)
-      runner4.ensureRecoveryAdoptedForRun(t4.id, claim4)
+      runner4.dispatchRecovery.reserveRecoveryTicket(t4.id, claim4.runId, lead4)
+      runner4.dispatchRecovery.ensureRecoveryAdoptedForRun(t4.id, claim4)
       const rec4 = store4.get(t4.id).dispatchLedger.records.find((r) => r.dispatchId === did4)
 
-      const reconcilePromise4 = runner4.reconcileOwnershipDispatch({
+      const reconcilePromise4 = runner4.dispatchRecovery.reconcileOwnershipDispatch({
         taskId: t4.id,
         runId: claim4.runId,
         requestSpanId: rec4.requestSpanId,
@@ -4941,7 +4931,7 @@ try {
         call: { to: 'Alpha', prompt: '关机中断对账等待单' },
         isActive: () => store4.get(t4.id)?.runId === claim4.runId && store4.get(t4.id)?.status === 'running'
       })
-      await waitFor(() => runner4.claimInvalidationWaiters.size > 0, 2_000)
+      await waitFor(() => runner4.claimWaiters.size > 0, 2_000)
       const tShutdownStart = Date.now()
       const keepAlive4 = setTimeout(() => {}, 10_000)
       let reconcileRes4
@@ -4958,8 +4948,8 @@ try {
       ok(store4.get(t4.id)?.status === 'running', `2F-R2-4 前置：关机保留持久 running 状态（status=${store4.get(t4.id)?.status}）`)
       ok(reconcileRes4?.kind === 'inactive' && shutdownWaitMs < 1_500,
         `2F-R2-4 关机时强制立即以 inactive 结束对账等待（res=${JSON.stringify(reconcileRes4)}, elapsed=${shutdownWaitMs}ms）`)
-      ok(runner4.claimInvalidationWaiters.size === 0,
-        `2F-R2-4 关机后唤醒表与计时器已清空（waiters=${runner4.claimInvalidationWaiters.size}）`)
+      ok(runner4.claimWaiters.size === 0,
+        `2F-R2-4 关机后唤醒表与计时器已清空（waiters=${runner4.claimWaiters.size}）`)
 
       // 关机后旧 Promise 随后结算（即便老建单落出子单），绝不得再产生收编或由 R2 新建子单
       const childrenBeforeLateSettle = store4.list().filter((c) => c.parentTaskId === t4.id).length

@@ -1,0 +1,103 @@
+import type { ContextUsagePatch } from '../../../shared/types'
+import { jsonNumber, jsonObject, jsonString } from '../cli-common'
+import type { BackendSession, BackendTurnOptions, BackendTurnStamp } from '../types'
+import { CLOSE_GRACE_MS } from './rpc'
+import { COMPACT_TIMEOUT_MS } from './compact'
+import { cleanupFiles } from './temp-files'
+import { querySessionContextStats, settleTurnNow, stopActiveOrProcess } from './settlement'
+import type { PiSessionContext } from './types'
+import type { PiExecuteTurn } from './run-turn'
+
+/** 关闭会话：结算在途回合 → 拒未决请求 → 关 stdin → 宽限等待 → 树杀，任何路径都清临时文件（原 start 闭包提升） */
+export async function closePiSession(ctx: PiSessionContext): Promise<void> {
+  if (ctx.scope.closed) {
+    cleanupFiles(ctx.tempFiles)
+    return
+  }
+  ctx.scope.closed = true
+  const state = ctx.scope.activeTurn
+  if (state && !state.settled && !state.settling) {
+    await settleTurnNow(ctx, state, { forceOk: false, forceError: 'Pi 会话已关闭', queryStats: false })
+  }
+  ctx.conn.rejectAllPending(new Error('Pi 会话已关闭'))
+  ctx.conn.closeStdin()
+  const exitedGracefully = await Promise.race([
+    ctx.conn.exited.then(() => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), CLOSE_GRACE_MS))
+  ])
+  if (!exitedGracefully) {
+    const killRes = await ctx.conn.kill()
+    if (!killRes.ok) {
+      cleanupFiles(ctx.tempFiles)
+      throw new Error(killRes.error || 'Pi process cleanup failed')
+    }
+  } else {
+    ctx.conn.destroyStreams()
+  }
+  cleanupFiles(ctx.tempFiles)
+}
+
+/** 组装 BackendSession：turnScoped 常驻会话的 send / stop / compact / close（原 start 闭包提升） */
+export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn): BackendSession {
+  const session: BackendSession = {
+    sessionId: ctx.scope.resolvedSessionId,
+    turnScoped: true,
+
+    async send(content: string, turnStamp?: BackendTurnStamp, opts?: BackendTurnOptions) {
+      const res = await executeTurn(content, turnStamp, opts, true)
+      if (!res.ok) throw new Error(res.error || 'Pi 回合失败')
+    },
+
+    async stop() {
+      await stopActiveOrProcess(ctx)
+    },
+
+    async compact(instructions?: string) {
+      if (ctx.scope.closed || !ctx.conn.isAlive) return { ok: false, error: 'Pi 会话已关闭' }
+      if (ctx.scope.activeTurn) return { ok: false, error: '当前回合仍在进行，请待回合结束后再压缩上下文' }
+      if (ctx.scope.compactInFlight) return { ok: false, error: '正在压缩会话上下文，请稍候' }
+      ctx.scope.compactInFlight = true
+      let eventPatch: ContextUsagePatch | undefined
+      ctx.scope.compactObserver = (patch) => {
+        eventPatch = patch
+      }
+      try {
+        const trimmedInstructions = instructions?.trim()
+        const res = await ctx.conn.request(
+          'compact',
+          trimmedInstructions ? { customInstructions: trimmedInstructions } : {},
+          COMPACT_TIMEOUT_MS
+        )
+        if (res.success === false) {
+          return { ok: false, error: jsonString(res.error) || 'pi compact 失败' }
+        }
+        const resData = jsonObject(res.data)
+        const resAfter = jsonNumber(resData.estimatedTokensAfter) ?? jsonNumber(resData.tokensAfter)
+        let afterTokens = (resAfter !== undefined && resAfter > 0 ? Math.round(resAfter) : undefined) ?? eventPatch?.usedTokens
+        if (!afterTokens || !ctx.scope.knownContextWindow) {
+          const stats = await querySessionContextStats(ctx.conn)
+          if (!ctx.scope.knownContextWindow && stats.contextWindow) ctx.scope.knownContextWindow = stats.contextWindow
+          if (!afterTokens && stats.tokens) afterTokens = stats.tokens
+        }
+        const patch: ContextUsagePatch = {
+          compactEvent: true,
+          ...(afterTokens ? { usedTokens: afterTokens } : {}),
+          ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
+          ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
+        }
+        ctx.scope.lastTurnEvents.onContextUsage?.(patch)
+        return { ok: true, contextUsage: patch }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      } finally {
+        ctx.scope.compactObserver = undefined
+        ctx.scope.compactInFlight = false
+      }
+    },
+
+    async close() {
+      await closePiSession(ctx)
+    }
+  }
+  return session
+}

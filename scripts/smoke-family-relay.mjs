@@ -573,6 +573,36 @@ runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
   check(runner['resolveTaskFamilyMeta'](store.get(successorOf2.id)).stageIndex === 4 && runner['resolveTaskFamilyMeta'](store.get(successorOf2.id)).originTask.id === origin.id, '链头与前序：第 4 棒 origin 指向首棒')
 }
 
+// 6e. 持续施工：首阶段可收官；既没接力也没收官时最多核对一次
+{
+  const DONE = '全部完成。<relay-conclusion status="all_done">单阶段完工</relay-conclusion>'
+  const NEXT = '继续下一阶段。<continue start="auto">核对后续阶段：实施并验证接口</continue>'
+  promptRules.set('核对后续阶段：实施并验证接口', [DONE])
+  const cases = [
+    ['直接收官', [DONE], { status: 'all_done', checks: 0 }],
+    ['直接接力', [NEXT], { checks: 0, successor: true }],
+    ['核对后收官', ['阶段汇报正文。', '等你确认。<relay-conclusion status="paused">等待确认</relay-conclusion>'], { status: 'paused', checks: 1, keeps: '阶段汇报正文' }],
+    ['核对后接力', ['阶段汇报正文。', NEXT], { checks: 1, successor: true, keeps: '阶段汇报正文' }],
+    ['核对后仍无声明', ['阶段汇报正文。', '没有补充。'], { checks: 1, note: '核对后仍没有接力或收官申报', keeps: '阶段汇报正文' }],
+    ['普通任务不核对', ['阶段汇报正文。'], { checks: 0, off: true }],
+    ['目标任务不核对', ['阶段汇报正文。'], { checks: 0, extra: { goalId: 'goal_x' }, off: true, flag: true }]
+  ]
+  for (const [name, replies, want] of cases) {
+    const task = store.create({ title: name, prompt: '分阶段施工', workdir: '', backend: 'fake', agentId: 'L', issueId: `iss_cont_${name}`, ...(want.off && !want.flag ? {} : { continuousRelay: true }), ...want.extra })
+    queues.set(task.id, [...replies])
+    runner.enqueue(store.get(task.id))
+    await waitForStatus(store, task.id, ['done', 'failed'])
+    const done = store.get(task.id)
+    const sent = (sends.get(task.id) ?? []).filter((text) => text.includes('【系统·阶段状态核对】'))
+    check(done.status === 'done' && firstPrompts.get(task.id).includes('【持续施工】') === !want.off, `持续施工·${name}：首条提示符合开关`)
+    check(done.relayConclusion?.status === want.status, `持续施工·${name}：收官状态（${done.relayConclusion?.status}）`)
+    check(sent.length === want.checks, `持续施工·${name}：核对 ${want.checks} 次（${sent.length}）`)
+    check(store.list().some((t) => t.continuesFrom === task.id) === !!want.successor, `持续施工·${name}：后继${want.successor ? '已创建' : '未创建'}`)
+    if (want.keeps) check(done.result.includes(want.keeps) && !/<(continue|relay-conclusion)/.test(done.result), `持续施工·${name}：阶段汇报没有被核对回复覆盖，标记不外漏`)
+    if (want.note) check(store.readEvents(task.id).some((e) => e.text?.includes(want.note)), `持续施工·${name}：时间线说明已停止自动推进`)
+  }
+}
+
 await runner.shutdown()
 
 // ================= 7. Runner 端到端（MCP 模式：动态工具 + 自写不回灌 + stageLabel 元信息） =================
@@ -604,6 +634,13 @@ console.log('7. Runner 端到端（MCP 模式）：')
         async send(content, nextTurn) {
           if (!captured.sends.has(taskId)) captured.sends.set(taskId, [])
           captured.sends.get(taskId).push(content)
+          const cfgNow = plan.get(taskId) ?? {}
+          if (cfgNow.failSend) {
+            setTimeout(() => events.onTurnEnd({ response: '', ok: false, error: cfgNow.failSend }, nextTurn), 20)
+            return
+          }
+          captured.sendResults ??= new Map()
+          for (const call of cfgNow.sendCalls ?? []) captured.sendResults.set(call.id, await mcpCall(mcpEndpoint, call.name, call.args, call.id))
           const t = q.length > 1 ? q.shift() : q[0]
           setTimeout(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: t }, nextTurn)
@@ -633,6 +670,39 @@ console.log('7. Runner 端到端（MCP 模式）：')
   mcpRunner.enqueue(mcpStore.get(mOrigin.id))
   await waitForStatus(mcpStore, mOrigin.id, ['done'])
   check(firstBatHasNoConclude === true, 'MCP e2e：首棒 tools/list 无 conclude_relay')
+
+  // 持续施工（MCP）：首阶段有收官工具；核对回合只受理接力、收官和提问
+  {
+    const start = async (title, cfg, replies, prepare) => {
+      const task = mcpStore.create({ title, prompt: '实施并验证', workdir: '', backend: 'mcpfake', agentId: 'ML', issueId: `iss_MC_${title}`, continuousRelay: true })
+      let names = []
+      plan.set(task.id, { ...cfg, check: (list) => { names = list; prepare?.(task) } })
+      queues.set(task.id, replies)
+      mcpRunner.enqueue(mcpStore.get(task.id))
+      await waitForStatus(mcpStore, task.id, ['done', 'failed'])
+      const checks = (captured.sends.get(task.id) ?? []).filter((text) => text.includes('【系统·阶段状态核对】')).length
+      return { task: mcpStore.get(task.id), names, checks, notes: mcpStore.readEvents(task.id).map((e) => e.text ?? '') }
+    }
+    const conclude = await start('核对收官', { sendCalls: [
+      { name: 'agentdeck_investigate', args: { to: 'McpBoss', prompt: '查证' }, id: 60 },
+      { name: 'agentdeck_conclude_relay', args: { status: 'blocked', summary: '等待外部信息' }, id: 61 }
+    ] }, ['阶段汇报正文。', '受阻。'])
+    check(conclude.names.includes('agentdeck_conclude_relay') && conclude.task.relayConclusion?.status === 'blocked' && conclude.checks === 1, 'MCP 持续施工：首阶段核对回合可收官，只核对一次')
+    check(conclude.task.result.includes('阶段汇报正文') && conclude.task.result.includes('受阻'), 'MCP 持续施工：阶段汇报与核对回复都保留')
+
+    const handoff = await start('核对接力', { sendCalls: [{ name: 'agentdeck_handoff_phase', args: { start: 'parked', brief: '下一阶段：实施并验证接口' }, id: 62 }] }, ['阶段汇报正文。', '进入下一阶段。'])
+    check(mcpStore.list().some((t) => t.continuesFrom === handoff.task.id) && handoff.checks === 1, 'MCP 持续施工：核对回合可接力')
+
+    const ask = { name: 'agentdeck_ask_user', args: { title: '请选择', questions: [{ question: '选择方案', options: [{ label: '方案一' }, { label: '方案二' }] }] }, id: 63 }
+    const waiting = await start('等待选择', { calls: [ask] }, ['等待用户选择。'])
+    check(waiting.task.pendingQuestion?.status === 'pending' && waiting.checks === 0, 'MCP 持续施工：等待用户选择时不核对')
+
+    const queued = await start('已有追问', {}, ['阶段汇报正文。'], (task) => mcpStore.update(task.id, { pendingFollowUps: [{ id: 'pf_1', content: '用户补充', createdAt: Date.now() }] }))
+    check(queued.checks === 0 || (captured.sends.get(queued.task.id) ?? [])[0].includes('用户补充'), 'MCP 持续施工：已排队的用户追问优先于核对')
+
+    const failed = await start('核对失败', { failSend: '模型服务暂时不可用' }, ['阶段汇报正文。'])
+    check(failed.task.status === 'done' && failed.task.result.includes('阶段汇报正文') && failed.notes.some((text) => text.includes('阶段状态核对失败')), 'MCP 持续施工：核对回合失败不推翻已完成的阶段')
+  }
 
   // 后继棒：有 conclude_relay + 全量家族工具；经 MCP 自写备注与收官
   mcpNotes.add('iss_MR', 'MCP 家族既有备注：禁止直推 main', user)

@@ -1,0 +1,148 @@
+// 顶栏左半：左树开关、面包屑或标题重命名、接力胶囊与状态胶囊。
+import type { RefObject } from 'react'
+import { ArrowLeft, BrainCircuit, ChevronRight, PanelLeft, PanelLeftClose, Search, Target, Zap } from 'lucide-react'
+import type { Task } from '../../../../shared/types'
+import { suspendedDetailLabel } from '../../labels'
+import { isComposingKey } from '../../ui/interaction-center'
+import { previewDirectory } from '../../ui/openWorkspacePreview'
+import type { findBreadcrumb, MissionTreeNode } from '../task/missionTreeModel'
+
+interface StageCrumbBarProps {
+  treeCollapsed: boolean
+  hasTopology: boolean
+  treeNodes: MissionTreeNode[]
+  handleToggleTree: () => void
+  focusedNodeId: string
+  rootId: string
+  handleFocusNode: (nodeId: string) => void
+  isMemberView: boolean
+  isChildView: boolean
+  focusedTask: Task
+  renaming: boolean
+  renameInputRef: RefObject<HTMLInputElement>
+  renameDraft: string
+  setRenameDraft: (next: string) => void
+  commitRename: (restoreFocus?: boolean) => Promise<void>
+  cancelRename: () => void
+  renameTriggerRef: RefObject<HTMLButtonElement>
+  startRename: () => void
+  rootTask: Task
+  breadcrumb: ReturnType<typeof findBreadcrumb>
+  showRelayPill: boolean
+  relayConclusion: Task['relayConclusion']
+  handleRelayPillClick: () => void
+  relayStage: number
+  relays: { length: number }
+  showTaskContext: boolean
+  statusTone: string
+  statusLabel: string
+}
+
+export function StageCrumbBar({
+  treeCollapsed, hasTopology, treeNodes, handleToggleTree, focusedNodeId, rootId, handleFocusNode, isMemberView, isChildView, focusedTask, renaming, renameInputRef, renameDraft, setRenameDraft, commitRename, cancelRename, renameTriggerRef, startRename, rootTask, breadcrumb, showRelayPill, relayConclusion, handleRelayPillClick, relayStage, relays, showTaskContext, statusTone, statusLabel
+}: StageCrumbBarProps) {
+  return (
+    <div className="wb-stage-crumb-bar">
+      <button
+        type="button"
+        className={`btn mini ghost wb-tree-toggle${!treeCollapsed ? ' is-on' : ''}`}
+        onClick={handleToggleTree}
+        title={treeCollapsed ? (hasTopology ? '展开执行拓扑' : '展开任务概览与协作扩展') : '收起侧栏'}
+        aria-label={treeCollapsed ? '展开执行拓扑' : '收起执行拓扑'}
+      >
+        {treeCollapsed ? <PanelLeft size={14} aria-hidden="true" /> : <PanelLeftClose size={14} aria-hidden="true" />}
+        {treeCollapsed && hasTopology && treeNodes.length > 1 && <span className="wb-tree-count">{treeNodes.length}</span>}
+      </button>
+
+      {focusedNodeId !== rootId && (
+        <button type="button" className="wb-return-root" onClick={() => handleFocusNode(rootId)}>
+          <ArrowLeft size={14} aria-hidden="true" /> 返回母单
+        </button>
+      )}
+      {isMemberView ? (
+        <span className="wb-stage-kind"><BrainCircuit size={13} aria-hidden="true" /> 会诊成员</span>
+      ) : isChildView ? (
+        <span className="wb-stage-kind">{focusedTask.investigation ? <Search size={13} aria-hidden="true" /> : <Zap size={13} aria-hidden="true" />} {focusedTask.investigation ? '只读调查' : '派单'}{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
+      ) : null}
+
+      {focusedNodeId === rootId ? (
+        renaming ? (
+          <input
+            ref={renameInputRef}
+            autoFocus
+            className="title-edit-input"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onBlur={() => { void commitRename(false) }}
+            onKeyDown={(e) => {
+              if (isComposingKey(e.nativeEvent)) return
+              if (e.key === 'Enter') { e.preventDefault(); void commitRename(true) }
+              else if (e.key === 'Escape') { e.preventDefault(); cancelRename() }
+            }}
+          />
+        ) : (
+          <button
+            ref={renameTriggerRef}
+            type="button"
+            className="title-edit wb-stage-title"
+            onClick={startRename}
+            title="点击重命名"
+          >
+            <span className="task-title-text">{rootTask.title}</span>
+          </button>
+        )
+      ) : (
+        <nav className="wb-breadcrumb" aria-label="执行路径">
+          {focusedNodeId === 'goal' ? (
+            <>
+              <button type="button" className="wb-crumb-btn" onClick={() => handleFocusNode(rootId)}>
+                {rootTask.title}
+              </button>
+              <ChevronRight size={12} className="wb-crumb-sep" aria-hidden="true" />
+              <span className="wb-crumb-current"><Target size={12} aria-hidden="true" /> 目标模式</span>
+            </>
+          ) : (
+            breadcrumb.map((crumb, idx) => (
+              <span key={crumb.id} className="wb-crumb-seg">
+                {idx > 0 && <ChevronRight size={12} className="wb-crumb-sep" aria-hidden="true" />}
+                {idx === breadcrumb.length - 1 ? (
+                  <span className="wb-crumb-current">{crumb.title}</span>
+                ) : (
+                  <button type="button" className="wb-crumb-btn" onClick={() => handleFocusNode(crumb.id)}>
+                    {crumb.title}
+                  </button>
+                )}
+              </span>
+            ))
+          )}
+        </nav>
+      )}
+
+      {showRelayPill && (
+        <button
+          type="button"
+          className={`wb-relay-pill${relayConclusion ? ` is-${relayConclusion.status.replace('_', '-')}` : ''}`}
+          onClick={handleRelayPillClick}
+          title="点击展开执行拓扑查看接力谱系"
+        >
+          <span className="wb-relay-dot" aria-hidden="true" />
+          <span>
+            {rootTask.continuousRelay ? `持续施工 · 第 ${relayStage} 阶段` : `接力 ${relayStage}/${relays.length}`}
+            {relayConclusion?.status === 'all_done' ? ' · 全部完工' : relayConclusion?.status === 'paused' ? ' · 已暂止' : relayConclusion?.status === 'blocked' ? ' · 受阻' : ''}
+          </span>
+        </button>
+      )}
+
+      {showTaskContext && (
+        <span className="wb-meta-inline mono" title={`执行后端 ${focusedTask.backend}`}>
+          {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}{!(previewDirectory(focusedTask) || rootTask.workdir) ? ' · 无工作区' : ''}
+        </span>
+      )}
+
+      <span className={`wb-status-pill is-${statusTone}`} title={suspendedDetailLabel(focusedTask) || undefined}>
+        <i className={`wb-dot is-${statusTone}`} />
+        {statusLabel}
+      </span>
+    </div>
+  )
+}

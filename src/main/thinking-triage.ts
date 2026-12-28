@@ -26,6 +26,7 @@ import {
 } from './prompts/triage'
 import { ensureBuiltinSkill, parseFrontmatter, skillsDir } from './skills'
 import { chatCompletion as defaultChatCompletion } from './llm-client'
+import { stripProtocolTags } from '../shared/protocol-tags'
 import type { ApiPreset } from './presets'
 import type { AgentBackend, BackendSession, BackendTurnResult } from './backends/types'
 
@@ -36,7 +37,6 @@ export const TRIAGE_CLI_TIMEOUT_MS = 300_000
 export const TRIAGE_FALLBACK_LEVEL: ThinkingLevel = 'medium'
 
 /** 派发协议标记：混进 reason 可能污染时间线/回灌，逐项剥离 */
-const DISPATCH_TAG_RE = /<\/?(?:delegate|consult|investigate|continue|round|review)\b[^>]*>/gi
 
 export interface TriageAgentLike {
   id: string
@@ -104,7 +104,7 @@ export function parseTriageResponse(response: string): { ok: true; level: Thinki
     const rawLevel = typeof rec.level === 'string' ? rec.level.trim().toLowerCase() : ''
     if (!isThinkingLevel(rawLevel)) throw new Error(`level 无效: ${String(rec.level ?? '')}`)
     const reason = typeof rec.reason === 'string'
-      ? rec.reason.replace(DISPATCH_TAG_RE, '').replace(/\s+/g, ' ').trim().slice(0, 60)
+      ? stripProtocolTags(rec.reason).replace(/\s+/g, ' ').trim().slice(0, 60)
       : ''
     return { ok: true, level: rawLevel, reason: reason || '分诊师自动定档' }
   } catch (err) {

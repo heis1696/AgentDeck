@@ -523,6 +523,21 @@ section('收官横幅防连点：接力与核对剩余共用同步 ref 锁，在
   await unmount()
 }
 
+section('持续施工首阶段：单棒也显示阶段胶囊与收官横幅')
+{
+  const start = async (extra) => {
+    await mount('done', [], () => Object.assign(bridge.store.tasks.find((task) => task.id === 'taskA'), extra))
+    await openTask('taskA')
+  }
+  await start({})
+  ok(!byQuery('.wb-relay-pill') && !byQuery('.relay-end-banner-host'), '普通单棒任务不显示胶囊与收官横幅')
+  await unmount()
+  await start({ continuousRelay: true })
+  ok(byQuery('.wb-relay-pill')?.textContent.includes('持续施工 · 第 1 阶段'), '首阶段显示持续施工胶囊')
+  ok(byQuery('.relay-end-banner-host')?.textContent.includes('核对剩余阶段并收尾'), '首阶段未声明完工时给出人工入口')
+  await unmount()
+}
+
 section('Follow-up guards and complete worker-result access')
 {
   await mount('done', ['done', 'done', 'failed', 'cancelled', 'done'])

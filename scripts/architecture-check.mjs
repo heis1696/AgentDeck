@@ -9,6 +9,8 @@
 //   [renderer-imports-electron]  renderer 不得 require/import electron（只经 preload 暴露的 window.agentdeck）
 //   [import-unresolved]          依赖解析不了（相对路径写错 / 别名未建模 / 依赖没声明）——解析不了 = 检查有盲区
 //   [alias-not-modeled]          electron.vite.config.ts 里有 resolve.alias，但 tsconfig paths 未建模（同上）
+//   [runtime-cycle]              运行时 import 成环（纯类型导入不算）；存量环成员记在结构基线里，只减不增
+//   [file-growth]                超大文件继续变大；上限记在结构基线里，只减不增
 //
 // import 解析覆盖：相对路径（含目录 index 与各类扩展名）、tsconfig.json paths 别名、本仓内建别名
 // （shared/*、@shared/*、@/*）、Node 内建、package.json 声明的依赖。别名不建模则越界检查必然漏——
@@ -34,6 +36,8 @@ const rel_ = (p) => relative(root, p).split('\\').join('/');
 
 const SCAN_ROOT = 'src';
 const BASELINE_FILE = 'scripts/baselines/architecture.baseline.json';
+// 结构基线：存量环成员与超大文件上限。手工维护，只许删条目或调低数字。
+const STRUCTURE_FILE = 'scripts/baselines/architecture-structure.baseline.json';
 const DOMAINS = ['main', 'preload', 'renderer', 'shared'];
 // 扫描下限护栏（继承 graph-index 的教训：空扫描不得静默 exit 0）
 const MIN_MODULES = 150;
@@ -46,6 +50,8 @@ const RULES = {
   'main-imports-renderer': 'main 不得依赖渲染层（src/renderer/**）——渲染资源应落在 src/shared 或主进程自有资产目录',
   'renderer-imports-electron': 'renderer 不得直接引入 electron（require 与 import 皆禁）——只经 preload 的 window.agentdeck',
   'import-unresolved': 'import 无法解析（相对路径/别名/依赖缺失）——解析不到就等于该依赖没被检查',
+  'runtime-cycle': '运行时 import 成环——把共用部分下沉到更底层的模块，或改为 import type',
+  'file-growth': '超大文件只减不增——新功能放进独立模块，不要继续往里加',
   'alias-not-modeled': 'vite 配了 resolve.alias 但 tsconfig paths 未建模——别名不建模则依赖方向检查有盲区',
 };
 
@@ -156,6 +162,19 @@ function extractSpecifiers(masked, inString) {
 
 // ---------------------------------------------------------------- 违例行采集
 
+/** 整句只导入类型（import type / 花括号内全是 type 成员）：编译期擦除，不构成运行时依赖 */
+function typeOnlyIndexes(masked) {
+  const spans = [];
+  const re = /(?:^|[\s;])(?:import|export)\s+(type\s+)?([^'"`;]*?)\sfrom\s+['"][^'"]+['"]/g;
+  let m;
+  while ((m = re.exec(masked))) {
+    const clause = m[2].trim();
+    const named = clause.match(/^\{([\s\S]*)\}$/)?.[1].split(',').map((s) => s.trim()).filter(Boolean);
+    if (m[1] || (named?.length && named.every((s) => /^type\s/.test(s)))) spans.push([m.index, m.index + m[0].length]);
+  }
+  return (index) => spans.some(([from, to]) => index >= from && index < to);
+}
+
 function scanModule(file, ctx, list) {
   const raw = readFileSync(abs(file), 'utf8');
   const lines = raw.split(/\r?\n/);
@@ -164,6 +183,10 @@ function scanModule(file, ctx, list) {
   const from = domainOf(file);
   const seen = new Set();
   const specifiers = extractSpecifiers(masked, inString);
+  const isTypeOnly = typeOnlyIndexes(masked);
+  const runtimeDeps = new Set();
+  ctx.graph.set(file, runtimeDeps);
+  ctx.lines.set(file, raw.split('\n').length - (raw.endsWith('\n') ? 1 : 0));
 
   for (const { spec, index } of specifiers) {
     const line = lineOfAt(starts, index);
@@ -192,6 +215,8 @@ function scanModule(file, ctx, list) {
       }
     }
 
+    if (target && MODULE_RE.test(target) && !isTypeOnly(index)) runtimeDeps.add(target);
+
     const push = (rule, note) => {
       const dedupe = `${rule}\0${line}\0${bare}`;
       if (seen.has(dedupe)) return;
@@ -219,6 +244,55 @@ function scanModule(file, ctx, list) {
     else if (kind === 'unknown-package') push('import-unresolved', '既非 Node 内建、也非 package.json 声明依赖、也不匹配任何别名');
   }
   return specifiers.length;
+}
+
+/** 强连通分量（Tarjan）：返回成员数大于 1 的运行时环 */
+function findCycles(graph) {
+  const order = new Map();
+  const low = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const cycles = [];
+  const visit = (node) => {
+    order.set(node, order.size);
+    low.set(node, order.get(node));
+    stack.push(node);
+    onStack.add(node);
+    for (const next of graph.get(node) ?? []) {
+      if (!graph.has(next)) continue;
+      if (!order.has(next)) { visit(next); low.set(node, Math.min(low.get(node), low.get(next))); }
+      else if (onStack.has(next)) low.set(node, Math.min(low.get(node), order.get(next)));
+    }
+    if (low.get(node) !== order.get(node)) return;
+    const members = [];
+    let member;
+    do { member = stack.pop(); onStack.delete(member); members.push(member); } while (member !== node);
+    if (members.length > 1) cycles.push(members.sort());
+  };
+  for (const node of graph.keys()) if (!order.has(node)) visit(node);
+  return cycles;
+}
+
+function checkStructure(ctx, list) {
+  let baseline;
+  try {
+    baseline = JSON.parse(readFileSync(abs(STRUCTURE_FILE), 'utf8'));
+  } catch (err) {
+    console.error(`✗ 结构基线读取失败（${STRUCTURE_FILE}）：${err.message}`);
+    process.exit(1);
+  }
+  const { defaultMaxLines, maxLines, runtimeCycleFiles } = baseline;
+  const known = new Set(runtimeCycleFiles);
+  for (const members of findCycles(ctx.graph)) {
+    for (const file of members.filter((f) => !known.has(f))) {
+      list.push({ rule: 'runtime-cycle', file, line: 1, spec: 'cycle', note: `环成员：${members.join('、')}`, text: '' });
+    }
+  }
+  for (const [file, count] of ctx.lines) {
+    if (file.startsWith(`${SCAN_ROOT}/renderer/out/`)) continue; // 构建产物
+    const limit = maxLines[file] ?? defaultMaxLines;
+    if (count > limit) list.push({ rule: 'file-growth', file, line: count, spec: 'lines', note: `${count} 行，上限 ${limit}`, text: '' });
+  }
 }
 
 /** vite 配了 alias 却不在 tsconfig 建模 → 依赖检查有盲区，必须显式失败 */
@@ -343,12 +417,13 @@ function main() {
   }
 
   const { table: aliases, hasPaths } = loadAliases();
-  const ctx = { aliases, hasPaths, packages: declaredDependencies() };
+  const ctx = { aliases, hasPaths, packages: declaredDependencies(), graph: new Map(), lines: new Map() };
 
   const raw = [];
   let edges = 0;
   for (const file of modules) edges += scanModule(file, ctx, raw);
   checkViteAlias(ctx, raw);
+  checkStructure(ctx, raw);
 
   const hits = withKeys(sortHits(raw));
   const stats = { modules: modules.length, edges };
@@ -397,7 +472,7 @@ function main() {
       console.log(`\n✗ ${hits.length} 处越界（${detail}）`);
       console.log('  过渡期可用 --baseline 记台账、--check-baseline 只报新增；基线只许缩小，约定见 docs/ARCHITECTURE.md §14。');
     } else {
-      console.log('✓ 无越界：renderer/preload/main 依赖方向与 electron 引入面全部合规。');
+      console.log('✓ 无越界：renderer/preload/main 依赖方向与 electron 引入面全部合规；运行时环与超大文件未超出结构基线。');
     }
   }
   if (hits.length) process.exitCode = 1;

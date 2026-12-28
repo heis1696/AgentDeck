@@ -3,6 +3,8 @@
 // - TaskUsage（既有）：全会话跨步/跨轮累计计费 token 总和；
 // - TaskContextUsage（本模块）：当前活跃会话最新单步请求占用的上下文窗口（输入+缓存+输出）与模型上限。
 
+import { BACKEND_IDS, backendHas } from './backend-capabilities'
+
 /** 上下文窗口上限的数据来源：provider=CLI 协议/落盘直报；catalog=本地 provider 目录配置；inferred=按模型家族表推断 */
 export type ContextWindowSource = 'provider' | 'catalog' | 'inferred'
 
@@ -68,10 +70,10 @@ export interface ContextCompactResult {
 }
 
 /** 原生支持会话内上下文压缩的后端 id 清单 */
-export const NATIVE_COMPACT_BACKENDS: readonly string[] = ['zcode', 'opencode', 'claude', 'pi', 'workbuddy']
+export const NATIVE_COMPACT_BACKENDS: readonly string[] = BACKEND_IDS.filter((id) => backendHas(id, 'nativeCompact'))
 
 export function backendSupportsNativeCompact(backend?: string): boolean {
-  return typeof backend === 'string' && NATIVE_COMPACT_BACKENDS.includes(backend)
+  return backendHas(backend, 'nativeCompact')
 }
 
 /** 上下文窗口三档预警阈值（占用比） */

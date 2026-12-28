@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { sharedPathKey } from '../shared/path-key'
+import { createKeyedQueue } from './keyed-queue'
+import { atomicWriteText } from './persistence'
 import {
   WORKSPACE_RULE_MAX_CONTENT_CHARS,
   WORKSPACE_RULE_MAX_TITLE_CHARS,
@@ -22,7 +24,7 @@ import {
   type WorkspaceRulesListResult,
   type WorkspaceRulesMutationResult
 } from '../shared/workspace-rules'
-import { escapeProtocolLiterals } from './delegate'
+import { escapeProtocolLiterals } from './execution/feedback-budget'
 import { resolveWorkspaceMemoryLocation } from './workspace-memory'
 
 const STORE_SCHEMA_VERSION = 1
@@ -42,30 +44,7 @@ interface PersistedWorkspaceRulesFile {
 }
 
 /** 单文件串行写锁队列（key = sharedPathKey(file)） */
-const writeQueues = new Map<string, Promise<unknown>>()
-
-function withWriteLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
-  const prev = writeQueues.get(lockKey) ?? Promise.resolve()
-  const run = prev.then(task, task)
-  const settled = run.then(() => undefined, () => undefined)
-  writeQueues.set(lockKey, settled)
-  void settled.finally(() => {
-    if (writeQueues.get(lockKey) === settled) writeQueues.delete(lockKey)
-  })
-  return run
-}
-
-function writeFileAtomic(file: string, content: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-  try {
-    fs.writeFileSync(tmp, content, 'utf8')
-    fs.renameSync(tmp, file)
-  } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch {}
-    throw err
-  }
-}
+const withWriteLock = createKeyedQueue()
 
 function resolveGlobalRulesLocation(sharedDir: string): { storageDir: string; storeFile: string } | null {
   if (typeof sharedDir !== 'string' || !sharedDir.trim()) return null
@@ -315,7 +294,7 @@ export async function upsertWorkspaceRule(
     try {
       if (storage.scope === 'global') {
         const payload: PersistedGlobalRulesFile = { schemaVersion: STORE_SCHEMA_VERSION, updatedAt: now, rules }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       } else {
         const wsRead = read as { ok: true; rules: WorkspaceRuleEntry[]; mutedGlobalIds: string[] }
         const payload: PersistedWorkspaceRulesFile = {
@@ -325,7 +304,7 @@ export async function upsertWorkspaceRule(
           rules,
           ...(wsRead.mutedGlobalIds.length ? { mutedGlobalIds: wsRead.mutedGlobalIds } : {})
         }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       }
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入规则文件失败' }
@@ -363,7 +342,7 @@ export async function deleteWorkspaceRule(
     try {
       if (storage.scope === 'global') {
         const payload: PersistedGlobalRulesFile = { schemaVersion: STORE_SCHEMA_VERSION, updatedAt: now, rules }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       } else {
         const wsRead = read as { ok: true; rules: WorkspaceRuleEntry[]; mutedGlobalIds: string[] }
         const payload: PersistedWorkspaceRulesFile = {
@@ -373,7 +352,7 @@ export async function deleteWorkspaceRule(
           rules,
           ...(wsRead.mutedGlobalIds.length ? { mutedGlobalIds: wsRead.mutedGlobalIds } : {})
         }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       }
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入规则文件失败' }
@@ -413,7 +392,7 @@ export async function setWorkspaceRuleEnabled(
     try {
       if (storage.scope === 'global') {
         const payload: PersistedGlobalRulesFile = { schemaVersion: STORE_SCHEMA_VERSION, updatedAt: now, rules }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       } else {
         const wsRead = read as { ok: true; rules: WorkspaceRuleEntry[]; mutedGlobalIds: string[] }
         const payload: PersistedWorkspaceRulesFile = {
@@ -423,7 +402,7 @@ export async function setWorkspaceRuleEnabled(
           rules,
           ...(wsRead.mutedGlobalIds.length ? { mutedGlobalIds: wsRead.mutedGlobalIds } : {})
         }
-        writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+        atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
       }
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入规则文件失败' }
@@ -460,7 +439,7 @@ export async function setGlobalRuleMuted(
       ...(nextMuted.size ? { mutedGlobalIds: [...nextMuted] } : {})
     }
     try {
-      writeFileAtomic(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
+      atomicWriteText(storage.storeFile, JSON.stringify(payload, null, 2) + '\n')
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '写入屏蔽状态失败' }
     }

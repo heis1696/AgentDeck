@@ -4,9 +4,6 @@ import { THINKING_PROTOCOLS } from '../../../../shared/thinking'
 /** v1 支持预设注入执行的后端面（Agent 表单的预设提示文案据此区分，非预设归属）：zcode（runtimeModel）/ claude（spawn env）/ pi（临时扩展 registerProvider） */
 export const CONNECTION_BACKENDS = ['zcode', 'claude', 'pi']
 
-/** 支持按会话零污染注入外部 MCP（Agent.attachedMcpServers）的后端面 */
-export const SESSION_MCP_BACKENDS = ['claude', 'agy', 'codex', 'pi', 'workbuddy']
-
 export interface BackendMeta {
   label: string
   sub: string

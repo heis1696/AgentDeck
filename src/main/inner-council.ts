@@ -2,8 +2,8 @@
 // - InnerCouncilStore：持久化 userData/councils.json（原子写入，上限 200 条）；
 // - InnerCouncilService：校验议题与成员配置、按需继承领队或借用任意 Agent 的异构模型/预设、
 //   创建隔离只读会话任务、编排 1–2 轮并发讨论与交叉质询，并生成转义后的回灌纪要。
+import { backendHas } from '../shared/backend-capabilities'
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
 import { isThinkingLevel, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
 import {
@@ -25,8 +25,9 @@ import {
   type InnerCouncilRequest,
   type TaskCouncilMeta
 } from '../shared/inner-council'
-import { escapeProtocolLiterals, type AgentLike } from './delegate'
-import { atomicWriteJson, readJsonFile } from './persistence'
+import type { AgentLike } from './collab-types'
+import { escapeProtocolLiterals } from './execution/feedback-budget'
+import { clampForFeedback, clampForStore, CollabRecordStore, formatCapLabel, newCollabId } from './collab-record-store'
 import { councilRound1Prompt, councilRound2Prompt, innerCouncilFeedback } from './prompts'
 import { waitForChildPromise, waitForChildTasks } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
@@ -36,15 +37,6 @@ import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
 const COUNCIL_SCHEMA_VERSION = 1 as const
 const DEFAULT_POLL_INTERVAL_MS = 250
 const UI_STORED_RESPONSE_MAX_CHARS = 24_000
-
-function formatCapLabel(capMs: number): string {
-  return capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
-}
-
-interface PersistedCouncilDoc {
-  schemaVersion: number
-  councils: InnerCouncilRecord[]
-}
 
 export interface CreateCouncilMemberTaskInput {
   title: string
@@ -131,25 +123,6 @@ export interface CouncilMemberRawOutput {
   round2?: CouncilMemberRawRound
 }
 
-function newCouncilId(prefix: 'ccl' | 'cmem'): string {
-  return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
-}
-
-function clampForFeedback(text: string | undefined, max = INNER_COUNCIL_MEMBER_RESPONSE_MAX_CHARS): string | undefined {
-  if (!text) return undefined
-  const trimmed = text.trim()
-  if (!trimmed) return undefined
-  const clipped = trimmed.length > max ? `${trimmed.slice(0, max)}…（已截断）` : trimmed
-  return escapeProtocolLiterals(clipped)
-}
-
-function clampForStore(text: string | undefined): string | undefined {
-  if (!text) return undefined
-  const trimmed = text.trim()
-  if (!trimmed) return undefined
-  return trimmed.length > UI_STORED_RESPONSE_MAX_CHARS ? `${trimmed.slice(0, UI_STORED_RESPONSE_MAX_CHARS)}\n\n…（过长已截断）` : trimmed
-}
-
 function isValidRecordShape(raw: unknown): raw is InnerCouncilRecord {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
@@ -159,83 +132,25 @@ function isValidRecordShape(raw: unknown): raw is InnerCouncilRecord {
     && Array.isArray(rec.members)
 }
 
-export class InnerCouncilStore {
-  private readonly file: string
-  private councils: InnerCouncilRecord[] = []
-
+export class InnerCouncilStore extends CollabRecordStore<InnerCouncilRecord> {
   constructor(userDataDir: string) {
-    this.file = path.join(userDataDir, 'councils.json')
-    this.councils = this.load()
-  }
-
-  private load(): InnerCouncilRecord[] {
-    const raw: unknown = readJsonFile(this.file, { schemaVersion: COUNCIL_SCHEMA_VERSION, councils: [] })
-    const items = Array.isArray(raw)
-      ? raw
-      : (raw && typeof raw === 'object' && Array.isArray((raw as Partial<PersistedCouncilDoc>).councils))
-        ? (raw as Partial<PersistedCouncilDoc>).councils!
-        : []
-    return items.filter(isValidRecordShape)
-  }
-
-  private save(): void {
-    const doc: PersistedCouncilDoc = {
+    super({
+      file: path.join(userDataDir, 'councils.json'),
+      key: 'councils',
       schemaVersion: COUNCIL_SCHEMA_VERSION,
-      councils: this.councils
-    }
-    atomicWriteJson(this.file, doc)
-  }
-
-  list(parentTaskId?: string): InnerCouncilRecord[] {
-    const base = parentTaskId ? this.councils.filter((c) => c.parentTaskId === parentTaskId) : this.councils
-    return [...base].sort((a, b) => b.createdAt - a.createdAt)
-  }
-
-  get(councilId: string): InnerCouncilRecord | undefined {
-    return this.councils.find((c) => c.id === councilId)
-  }
-
-  upsert(record: InnerCouncilRecord): InnerCouncilRecord {
-    const idx = this.councils.findIndex((c) => c.id === record.id)
-    if (idx >= 0) {
-      this.councils[idx] = record
-    } else {
-      this.councils.push(record)
-    }
-    if (this.councils.length > INNER_COUNCIL_STORED_CAP) {
-      const running = this.councils.filter((c) => c.status === 'running')
-      const settled = this.councils
-        .filter((c) => c.status !== 'running')
-        .sort((a, b) => a.createdAt - b.createdAt)
-      const keepSettledCount = Math.max(0, INNER_COUNCIL_STORED_CAP - running.length)
-      const keptSettled = keepSettledCount > 0 ? settled.slice(-keepSettledCount) : []
-      this.councils = [...keptSettled, ...running].sort((a, b) => a.createdAt - b.createdAt)
-    }
-    this.save()
-    return record
+      cap: INNER_COUNCIL_STORED_CAP,
+      isValid: isValidRecordShape,
+      isLive: (c) => c.status === 'running'
+    })
   }
 
   deleteByParentTasks(parentTaskIds: readonly string[]): string[] {
-    if (!parentTaskIds.length) return []
     const targets = new Set(parentTaskIds)
-    const deleted: string[] = []
-    this.councils = this.councils.filter((c) => {
-      if (targets.has(c.parentTaskId)) {
-        deleted.push(c.id)
-        return false
-      }
-      return true
-    })
-    if (deleted.length) this.save()
-    return deleted
+    return this.removeWhere((c) => targets.has(c.parentTaskId))
   }
 
   recoverRunning(now = Date.now()): InnerCouncilRecord[] {
-    const recovered: InnerCouncilRecord[] = []
-    let changed = false
-    this.councils = this.councils.map((c) => {
-      if (c.status !== 'running') return c
-      changed = true
+    return this.settleLive((c) => {
       const members: InnerCouncilMemberRecord[] = c.members.map((m) => {
         const rounds = m.rounds.map((r) => (
           r.status === 'running'
@@ -246,19 +161,8 @@ export class InnerCouncilStore {
         const error = status === 'failed' ? (m.error || '应用重启导致中断') : m.error
         return { ...m, status, ...(error ? { error } : {}), rounds }
       })
-      const next: InnerCouncilRecord = {
-        ...c,
-        status: 'failed',
-        error: '应用重启导致脑内会议中断',
-        updatedAt: now,
-        endedAt: now,
-        members
-      }
-      recovered.push(next)
-      return next
+      return { ...c, status: 'failed', error: '应用重启导致脑内会议中断', updatedAt: now, endedAt: now, members }
     })
-    if (changed) this.save()
-    return recovered
   }
 }
 
@@ -443,7 +347,7 @@ export class InnerCouncilService {
     if (parent.council) return { ok: false, error: '脑内会议参会者禁止递归召集新会议' }
     if (parent.consult) return { ok: false, error: '专项咨询会话禁止发起脑内会议' }
     if (parent.borrow) return { ok: false, error: '借调子任务禁止发起脑内会议' }
-    if (parent.backend.toLowerCase() === 'dsh') {
+    if (!backendHas(parent.backend, 'resumable')) {
       return { ok: false, error: '当前后端不支持脑内会议' }
     }
 
@@ -478,10 +382,10 @@ export class InnerCouncilService {
     const team = this.ports.getAgents()
     const leader = parent.agentId ? team.find((a) => a.id === parent.agentId) : undefined
     const leaderName = leader?.name || parent.backend
-    const isHostLeader = !!leader?.subordinates?.length && parent.backend.toLowerCase() !== 'dsh'
-    const availableBackends = this.ports.listBackends().filter((b) => b.toLowerCase() !== 'dsh')
+    const isHostLeader = !!leader?.subordinates?.length && backendHas(parent.backend, 'resumable')
+    const availableBackends = this.ports.listBackends().filter((b) => backendHas(b, 'resumable'))
     const leaderBackend = leader?.backend || parent.backend
-    if (leaderBackend.toLowerCase() === 'dsh' || !availableBackends.includes(leaderBackend)) {
+    if (!backendHas(leaderBackend, 'resumable') || !availableBackends.includes(leaderBackend)) {
       return {
         ok: false,
         error: `宿主默认后端「${leaderBackend}」当前不可用于脑内会议`
@@ -517,7 +421,7 @@ export class InnerCouncilService {
       }
 
       plans.push({
-        id: newCouncilId('cmem'),
+        id: newCollabId('cmem'),
         name,
         rolePrompt,
         backend: leaderBackend,
@@ -532,7 +436,7 @@ export class InnerCouncilService {
       ? 2
       : INNER_COUNCIL_DEFAULT_ROUNDS
 
-    const councilId = newCouncilId('ccl')
+    const councilId = newCollabId('ccl')
     const now = Date.now()
     const peerRefs = plans.map((p) => ({ name: p.name }))
     const members: InnerCouncilMemberRecord[] = []
@@ -784,7 +688,7 @@ export class InnerCouncilService {
     const team = this.ports.getAgents()
     const parentTask = this.ports.taskStore.get(record.parentTaskId)
     const leaderAgent = record.leaderAgentId ? team.find((a) => a.id === record.leaderAgentId) : undefined
-    const canDispatchWorker = !!leaderAgent?.subordinates?.length && (parentTask?.backend.toLowerCase() ?? '') !== 'dsh'
+    const canDispatchWorker = !!leaderAgent?.subordinates?.length && backendHas(parentTask?.backend, 'resumable')
     return innerCouncilFeedback({
       councilId: record.id,
       topic: record.topic,
@@ -796,8 +700,8 @@ export class InnerCouncilService {
         name: m.name,
         backend: m.backend,
         status: m.status,
-        round1: clampForFeedback(m.rounds[0]?.response),
-        round2: clampForFeedback(m.rounds[1]?.response),
+        round1: clampForFeedback(m.rounds[0]?.response, INNER_COUNCIL_MEMBER_RESPONSE_MAX_CHARS),
+        round2: clampForFeedback(m.rounds[1]?.response, INNER_COUNCIL_MEMBER_RESPONSE_MAX_CHARS),
         round1Status: m.rounds[0]?.status,
         round2Status: m.rounds[1]?.status,
         ...(m.error ? { error: escapeProtocolLiterals(m.error) } : {})
@@ -948,7 +852,7 @@ export class InnerCouncilService {
             ? {
                 ...r1,
                 status: task.status as InnerCouncilMemberRecord['rounds'][number]['status'],
-                ...(task.status === 'done' ? { response: clampForStore(rawR1) ?? '' } : {}),
+                ...(task.status === 'done' ? { response: clampForStore(rawR1, UI_STORED_RESPONSE_MAX_CHARS) ?? '' } : {}),
                 ...(task.error ? { error: task.error } : {}),
                 endedAt: task.endedAt ?? now
               }
@@ -1111,7 +1015,7 @@ export class InnerCouncilService {
         .map((m) => ({
           id: m.id,
           name: m.name,
-          text: clampForFeedback(m.rounds[0]?.response) ?? ''
+          text: clampForFeedback(m.rounds[0]?.response, INNER_COUNCIL_MEMBER_RESPONSE_MAX_CHARS) ?? ''
         }))
 
       if (round1Peers.length >= 2) {
@@ -1214,7 +1118,7 @@ export class InnerCouncilService {
                     return {
                       ...m,
                       status: 'done',
-                      rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(rawR2) ?? '', endedAt: endAt }]
+                      rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(rawR2, UI_STORED_RESPONSE_MAX_CHARS) ?? '', endedAt: endAt }]
                     }
                   }
                   // 第 1 轮已经完成时，第 2 轮失败只标记第 2 轮失败，不丢弃第 1 轮已有观点
@@ -1586,7 +1490,7 @@ export class InnerCouncilService {
                     const memberNext: InnerCouncilMemberRecord = {
                       ...m,
                       status: 'done',
-                      rounds: [r1, { ...m.rounds[1], round: 2, status: 'done', error: undefined, response: clampForStore(rawR2) ?? '', endedAt: now }]
+                      rounds: [r1, { ...m.rounds[1], round: 2, status: 'done', error: undefined, response: clampForStore(rawR2, UI_STORED_RESPONSE_MAX_CHARS) ?? '', endedAt: now }]
                     }
                     delete memberNext.error
                     return memberNext

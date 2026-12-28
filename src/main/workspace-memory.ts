@@ -25,6 +25,8 @@ import {
   type WorkspaceMemoryUpsertInput
 } from '../shared/workspace-memory'
 import { sharedPathKey } from '../shared/path-key'
+import { createKeyedQueue } from './keyed-queue'
+import { atomicWriteText } from './persistence'
 import { runGit, worktreeAvailability } from './git'
 
 const MAX_REF_FILE_BYTES = 2 * 1024 * 1024
@@ -46,30 +48,7 @@ export interface WorkspaceMemoryLocation {
 }
 
 /** 单工作区串行写锁队列（key = sharedPathKey(storeFile)） */
-const writeQueues = new Map<string, Promise<unknown>>()
-
-function withWriteLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
-  const prev = writeQueues.get(lockKey) ?? Promise.resolve()
-  const run = prev.then(task, task)
-  const settled = run.then(() => undefined, () => undefined)
-  writeQueues.set(lockKey, settled)
-  void settled.finally(() => {
-    if (writeQueues.get(lockKey) === settled) writeQueues.delete(lockKey)
-  })
-  return run
-}
-
-function writeFileAtomic(file: string, content: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-  try {
-    fs.writeFileSync(tmp, content, 'utf8')
-    fs.renameSync(tmp, file)
-  } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch {}
-    throw err
-  }
-}
+const withWriteLock = createKeyedQueue()
 
 function validDir(dir: string): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof dir !== 'string' || !dir.trim()) return { ok: false, error: '工作区路径为空' }
@@ -508,7 +487,7 @@ export async function upsertWorkspaceMemory(
       entries
     }
     try {
-      writeFileAtomic(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
+      atomicWriteText(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入记忆文件失败' }
     }
@@ -561,7 +540,7 @@ export async function deleteWorkspaceMemory(
       entries: nextEntries
     }
     try {
-      writeFileAtomic(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
+      atomicWriteText(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入记忆文件失败' }
     }
@@ -605,7 +584,7 @@ export async function setWorkspaceMemoryPinned(
       entries
     }
     try {
-      writeFileAtomic(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
+      atomicWriteText(loc.storeFile, JSON.stringify(payload, null, 2) + '\n')
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入记忆文件失败' }
     }

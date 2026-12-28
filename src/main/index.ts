@@ -1,9 +1,6 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeTheme, net, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeTheme, net, screen } from 'electron'
 import { GitWorkbenchService } from './git-ui'
-import { atomicWriteJson, readJsonFile } from './persistence'
-import { createGitAiReadOnlyBackends } from './git-ui/ai'
-import { sharedPathKey } from '../shared/path-key'
 import { isTerminalTaskStatus } from '../shared/taskflow'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -18,7 +15,7 @@ import { consultRequestPrompt } from './prompts'
 import { MeetingController } from './meeting-controller'
 import { MeetingStore } from './meeting-store'
 import { TaskService } from './task-service'
-import { prepareManualTaskStart, reconcileStartupTasks } from './handoff'
+import { reconcileStartupTasks } from './handoff'
 import { EventLog } from './event-log'
 import { startIssueRetention } from './retention'
 import { AutomationStore } from './automation-store'
@@ -35,28 +32,20 @@ import {
 import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
 import { loadAgentGroups } from './agent-groups'
 import { loadPresets, type ApiPreset } from './presets'
-import { deriveWorkspaceKeySync } from '../shared/team-evolution'
-import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore, recordWorkerReviewSafely } from './team-evolution'
+import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
 import { InnerCouncilService, InnerCouncilStore } from './inner-council'
 import { ConsultService, ConsultStore } from './consult-service'
 import { BorrowService, BorrowStore } from './borrow-service'
-import { FamilyNoteStore, pruneOrphanFamilyNotes } from './family-notes'
-import { createZcodeBackend } from './backends/zcode'
-import { createClaudeBackend } from './backends/claude'
-import { createCodexBackend } from './backends/codex'
-import { createOpencodeBackend } from './backends/opencode'
-import { createDshBackend } from './backends/dsh'
-import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
-import { createAgyBackend } from './backends/agy'
-import { createPiBackend } from './backends/pi'
-import { createWorkbuddyBackend } from './backends/workbuddy'
+import { FamilyNoteStore } from './family-notes'
+import { createHostMonitorManager, createStageRelayHandler, hostGoalPorts, hostRunnerOptions, registerHostBackends } from './host-assembly'
 import type { AgentBackend } from './backends/types'
 import { DEFAULT_SETTINGS, SKIN_CHROME, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import type { AgentGroup } from '../shared/contracts'
 import { ensureSharedDir } from './skills'
-import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
-import { buildFeedbackCopyMarkdown, deleteFallbackReportCopies, FALLBACK_REPORTS_SUBDIR, formatReportTurnSuffix, sweepFallbackReportCopies } from './execution/feedback-store'
-import { collectWorktreeReclaims } from './ipc/tasks'
+import { setWorktreeOwner } from './git'
+import { FALLBACK_REPORTS_SUBDIR } from './execution/feedback-store'
+import type { TaskCleanupDeps } from './task-cleanup'
+import { deleteMeetingTasks } from './meeting-task-delete'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
 import { SidecarManager } from './sidecar'
@@ -69,12 +58,18 @@ import { MergeQueue } from './merge-queue'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
 import { registerElectronNetFetch } from './net-fetch'
-import { MonitorManager, createSystemMonitorClock } from './execution/monitor'
 import type { SubscriptionManager } from './subscriptions'
 import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
 import { PreviewStaticServer } from './preview-server'
 import { DevServerManager } from './dev-server-manager'
+import { createAutomationNotifier, createRunnerTaskNotifier } from './index/system-notifications'
+import { createCollabTaskWiring } from './index/collab-services'
+import { createIssueOpsWiring } from './index/issue-ops'
+import { startWorktreeMaintenanceLoop } from './index/worktree-maintenance-loop'
+import { createHotUpdater } from './index/hot-updater'
+import { createKnownWorkspaces } from './index/known-workspaces'
+import { createGitWorkbenchService } from './index/git-workbench'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -513,6 +508,18 @@ const initMain = async (): Promise<void> => {
   quotaWidget.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   createTray()
   const fallbackReportsDir = path.join(app.getPath('userData'), FALLBACK_REPORTS_SUBDIR)
+  // 各服务稍后才创建，用 getter 取当前值；家族备注的删除广播由 familyNoteStore 订阅负责
+  const cleanupDeps: TaskCleanupDeps = {
+    get store() { return store },
+    get issueStore() { return issueStore },
+    get runner() { return runner },
+    get meetingController() { return meetingController },
+    get innerCouncil() { return innerCouncil ?? undefined },
+    get consultService() { return consultService ?? undefined },
+    get borrowService() { return borrowService ?? undefined },
+    get familyNoteStore() { return familyNoteStore ?? undefined },
+    fallbackReportsDir
+  }
   try {
     // Claim raw orphan runs before TaskStore performs restart migration. The
     // sidecar is the durable owner of this boundary; otherwise the compatibility
@@ -543,19 +550,11 @@ const initMain = async (): Promise<void> => {
       onDeleted: (familyId) => mainWindow?.webContents.send('family-notes:deleted', familyId)
     })
 
-    const zcode = createZcodeBackend(() => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath }))
-    backends.set(zcode.id, zcode)
-    backends.set('claude', createClaudeBackend())
-    backends.set('codex', createCodexBackend())
-    backends.set('opencode', createOpencodeBackend())
-    // 凭证桥接的老格式投影含密钥，落应用数据目录（不进可入库同步的共享目录）
-    backends.set('dsh', createDshBackend(
-      () => ({ dshPath: settings.dshPath }),
-      () => resolveDshCredentialsBridge({ dir: app.getPath('userData') })
-    ))
-    backends.set('agy', createAgyBackend())
-    backends.set('pi', createPiBackend())
-    backends.set('workbuddy', createWorkbuddyBackend())
+    const zcode = registerHostBackends(backends, {
+      zcodePaths: () => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath }),
+      dshPaths: () => ({ dshPath: settings.dshPath }),
+      dshCredentialsDir: () => app.getPath('userData')
+    })
     agents = loadAgents()
     agentGroups = loadAgentGroups()
 
@@ -566,27 +565,10 @@ const initMain = async (): Promise<void> => {
     })
 
     // Electron 主进程宿主统一监测器（§2.3 一宿主一管理器；M2–M7 全 6 类活跃策略已交权 enforce）
-    const monitorManager = new MonitorManager({
-      clock: createSystemMonitorClock(),
-      hostInstanceId: 'electron-main',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce', 'worktree-build': 'enforce' } }
-    })
+    const monitorManager = createHostMonitorManager('electron-main')
 
     runner = new TaskRunner(store, backends, () => ({
-      concurrency: settings.concurrency,
-      mode: settings.mode,
-      notify: settings.notifyOnDone,
-      workerConcurrency: settings.workerConcurrency,
-      turnIdleTimeoutMs: settings.turnIdleTimeoutMs,
-      permissionTimeoutMs: settings.permissionTimeoutMs,
-      maxRetryAttempts: settings.maxRetryAttempts,
-      retryBackoffMs: settings.retryBackoffMs,
-      maxHandoffChain: settings.maxHandoffChain,
-      delegateMaxRounds: settings.delegateMaxRounds,
-      delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
-      delegateMaxDepth: settings.delegateMaxDepth,
-      doomLoopThreshold: settings.doomLoopThreshold,
-      autoMergeToBase: settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase,
+      ...hostRunnerOptions(settings),
       consultMode: settings.consultMode ?? DEFAULT_SETTINGS.consultMode,
       consultConfirmSeconds: settings.consultConfirmSeconds ?? DEFAULT_SETTINGS.consultConfirmSeconds,
       maxConsultsPerTask: settings.maxConsultsPerTask ?? DEFAULT_SETTINGS.maxConsultsPerTask,
@@ -612,18 +594,7 @@ const initMain = async (): Promise<void> => {
         // 会议只读观察「正在做什么」，不参与执行
         meetingController?.observeTaskEvent(taskId, event)
       },
-      notify: (task, what, body) => {
-        try {
-          if (!Notification.isSupported()) return
-          const notification = new Notification({ title: `任务${what}: ${task.title}`, body: (body || '').slice(0, 180) })
-          notification.on('click', () => {
-            mainWindow?.show()
-            mainWindow?.focus()
-            mainWindow?.webContents.send('task:focus', task.id)
-          })
-          notification.show()
-        } catch {}
-      }
+      notify: createRunnerTaskNotifier({ getMainWindow: () => mainWindow })
     })
     const broadcastAgents = (list: Agent[]) => {
       mainWindow?.webContents.send('agents:updated', list)
@@ -651,6 +622,13 @@ const initMain = async (): Promise<void> => {
       const parentAgent = parent?.agentId ? agents.find((a) => a.id === parent.agentId) : undefined
       return parentAgent?.sharedWorkspace === true
     }
+    // 脑内会议、咨询、借调三个服务的建单与报告落盘装配在 index/collab-services.ts
+    //（taskService / runner 为模块级变量，经取值函数读取；isReadOnlyParentOf 仍按最新 agents / store 计算）
+    const collabWiring = createCollabTaskWiring({
+      getTaskService: () => taskService,
+      getRunner: () => runner,
+      isReadOnlyParentOf
+    })
     runner.attachTeam(() => agents)
     runner.attachSharedDir(() => resolveSharedDir())
     runner.attachFallbackReportsDir(fallbackReportsDir)
@@ -662,21 +640,7 @@ const initMain = async (): Promise<void> => {
       taskStore: store,
       getAgents: () => agents,
       listBackends: () => [...backends.keys()],
-      createCouncilMemberTask: (input) => taskService.createTask({
-        title: input.title,
-        prompt: input.prompt,
-        workdir: input.workdir,
-        backend: input.backend,
-        ...(input.thinking ? { thinking: input.thinking } : {}),
-        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
-        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
-        parentTaskId: input.parentTaskId,
-        ...(input.familyId ? { familyId: input.familyId } : {}),
-        suppressIssue: input.suppressIssue,
-        trigger: input.trigger,
-        unavailableReason: input.unavailableReason,
-        council: input.council
-      }, 'meeting'),
+      createCouncilMemberTask: collabWiring.createCouncilMemberTask,
       enqueueTask: (task) => runner.enqueue(task),
       followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? { collectFinal: opts.collectFinal } : undefined),
       cancelTask: (taskId) => runner.cancel(taskId),
@@ -686,24 +650,7 @@ const initMain = async (): Promise<void> => {
         && process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase() !== 'prompt'
         && !!resolveSharedDir()
         && !!workdir.trim(),
-      persistReportCopy: (input) => runner.persistFeedbackCopy({
-        sourceTaskId: input.sourceTaskId,
-        workdir: input.workdir,
-        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
-        turnSuffix: formatReportTurnSuffix(input.round),
-        markdown: buildFeedbackCopyMarkdown({
-          kind: 'council',
-          sourceTaskId: input.sourceTaskId,
-          title: input.title,
-          worker: input.worker,
-          status: input.status,
-          runId: input.runId,
-          groupId: input.councilId,
-          round: input.round,
-          finishedAt: input.finishedAt,
-          body: input.body
-        })
-      }),
+      persistReportCopy: collabWiring.persistCouncilReportCopy,
       onUpdated: (council) => mainWindow?.webContents.send('councils:updated', council),
       onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId),
       monitorManager,
@@ -719,46 +666,14 @@ const initMain = async (): Promise<void> => {
       store: consultStore,
       taskStore: store,
       getAgents: () => agents,
-      createConsultTask: (input) => taskService.createTask({
-        title: input.title,
-        prompt: input.prompt,
-        workdir: input.workdir,
-        backend: input.backend,
-        agentId: input.agentId,
-        ...(input.thinking ? { thinking: input.thinking } : {}),
-        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
-        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
-        parentTaskId: input.parentTaskId,
-        ...(input.familyId ? { familyId: input.familyId } : {}),
-        suppressIssue: input.suppressIssue,
-        trigger: input.trigger,
-        unavailableReason: input.unavailableReason,
-        consult: input.consult
-      }, 'meeting'),
+      createConsultTask: collabWiring.createConsultTask,
       enqueueTask: (task) => runner.enqueue(task),
       followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? { collectFinal: opts.collectFinal, ...(opts.thinking ? { thinking: opts.thinking } : {}) } : undefined),
       cancelTask: (taskId) => runner.cancel(taskId),
       hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
       supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
       hasUiClient: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
-      persistReportCopy: (input) => runner.persistFeedbackCopy({
-        sourceTaskId: input.sourceTaskId,
-        workdir: input.workdir,
-        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
-        turnSuffix: formatReportTurnSuffix(input.round),
-        markdown: buildFeedbackCopyMarkdown({
-          kind: 'consult',
-          sourceTaskId: input.sourceTaskId,
-          title: input.title,
-          worker: input.worker,
-          status: input.status,
-          runId: input.runId,
-          groupId: input.consultId,
-          round: input.round,
-          finishedAt: input.finishedAt,
-          body: input.body
-        })
-      }),
+      persistReportCopy: collabWiring.persistConsultReportCopy,
       onUpdated: (record) => mainWindow?.webContents.send('consults:updated', record),
       onDeleted: (consultId) => mainWindow?.webContents.send('consults:deleted', consultId),
       onConfirmRequest: (batch) => mainWindow?.webContents.send('consults:confirm-request', batch),
@@ -778,22 +693,7 @@ const initMain = async (): Promise<void> => {
       taskStore: store,
       getAgents: () => agents,
       listBackends: () => [...backends.keys()],
-      createReadonlyTask: (input) => taskService.createTask({
-        title: input.title,
-        prompt: input.prompt,
-        workdir: input.workdir,
-        backend: input.backend,
-        agentId: input.agentId,
-        ...(input.thinking ? { thinking: input.thinking } : {}),
-        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
-        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
-        parentTaskId: input.parentTaskId,
-        ...(input.familyId ? { familyId: input.familyId } : {}),
-        suppressIssue: input.suppressIssue,
-        trigger: input.trigger,
-        unavailableReason: input.unavailableReason,
-        borrow: input.borrow
-      }, 'assignment'),
+      createReadonlyTask: collabWiring.createReadonlyTask,
       enqueueTask: (task) => runner.enqueue(task),
       cancelTask: (taskId) => runner.cancel(taskId),
       hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
@@ -802,22 +702,7 @@ const initMain = async (): Promise<void> => {
         const res = await teamEvolution.grantRelation(leaderId, targetId, relation)
         return res.ok ? { ok: true } : { ok: false, error: res.error }
       },
-      persistReportCopy: (input) => runner.persistFeedbackCopy({
-        sourceTaskId: input.sourceTaskId,
-        workdir: input.workdir,
-        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
-        markdown: buildFeedbackCopyMarkdown({
-          kind: 'borrow',
-          sourceTaskId: input.sourceTaskId,
-          title: input.title,
-          worker: input.worker,
-          status: input.status,
-          runId: input.runId,
-          groupId: input.borrowId,
-          finishedAt: input.finishedAt,
-          body: input.body
-        })
-      }),
+      persistReportCopy: collabWiring.persistBorrowReportCopy,
       onUpdated: (record) => mainWindow?.webContents.send('borrows:updated', record),
       onDeleted: (borrowId) => mainWindow?.webContents.send('borrows:deleted', borrowId),
       onApprovalRequest: (batch) => mainWindow?.webContents.send('borrows:approval-request', batch),
@@ -888,41 +773,9 @@ const initMain = async (): Promise<void> => {
       cancelTask: (taskId) => runner.terminateTask(taskId),
       releaseSession: (taskId) => runner.detachTaskSession(taskId),
       deleteTaskData: async (meeting, tasks) => {
-        const matchesStoppedTask = (task: Task): boolean => {
-          const current = store.get(task.id)
-          return !!current && current.meetingId === meeting.id && !current.gitOperation
-            && ['done', 'failed', 'cancelled'].includes(current.status)
-            && store.matches(task.id, { runId: task.runId, executionOwner: task.executionOwner })
-        }
-        if (!tasks.every(matchesStoppedTask)) return { ok: false, error: '会议执行归属已变化，未清理任务与日志' }
-        if (meeting.ownsIssue && store.list().some((task) => task.issueId === meeting.issueId && task.meetingId !== meeting.id)) {
-          return { ok: false, error: 'Issue 存在不属于会议的执行，已保留历史，不能整单删除' }
-        }
-        const roots = new Set<string>()
-        for (const task of tasks) {
-          if (task.worktree?.repoDir) roots.add(task.worktree.repoDir)
-          else if (task.workdir) {
-            const root = await resolveRepositoryRoot(task.workdir)
-            if (root) roots.add(root)
-          }
-          if (task.worktree) {
-            const reclaimed = await reclaimWorktree(task.worktree.path, {
-              deleteBranch: true,
-              expectedOwnerTaskId: task.worktree.ownerTaskId,
-              expectedGenerationId: task.worktree.generationId,
-              beforeReclaim: async (workdir) => matchesStoppedTask(task)
-                && await runner.releaseWorktreeSessions(workdir) && matchesStoppedTask(task)
-            })
-            if (!reclaimed.ok) return { ok: false, error: `会议工作树尚未安全回收：${task.worktree.path}` }
-          }
-        }
-        const deleted = await taskService.deleteTerminalCascade(tasks.map((task) => task.id), (taskId) => runner.forget(taskId),
-          (current) => current.every((task) => tasks.some((captured) => captured.id === task.id && matchesStoppedTask(captured))))
-        if (!deleted) return { ok: false, error: '会议任务状态或归属已变化，请重试删除' }
-        deleteReportCopies([...roots], deleted)
-        deleteFallbackReportCopies(fallbackReportsDir, deleted)
-        for (const taskId of deleted) mainWindow?.webContents.send('task:deleted', taskId)
-        return { ok: true }
+        const result = await deleteMeetingTasks({ ...cleanupDeps, store, runner, taskService }, meeting, tasks)
+        if (result.ok) for (const taskId of result.deleted) mainWindow?.webContents.send('task:deleted', taskId)
+        return result
       },
       deleteMeetingComments: (meetingId) => issueStore.deleteMeetingComments(meetingId),
       deleteIssue: (issueId) => { issueStore.deleteIssue(issueId) }
@@ -970,70 +823,16 @@ const initMain = async (): Promise<void> => {
     } catch (error) {
       console.error('[startup] 启动对账失败（应用继续启动，遗留任务保留可手动处理）', error)
     }
-    const collectKnownWorktreeRepos = () => uniquePathsByKey([
-      ...store.list().map((t) => t.worktree?.repoDir || t.workdir),
-      ...goalStore.list().map((g) => g.workdir),
-      ...automationStore.list().map((a) => a.workdir)
-    ])
-    const repoHasNoTasks = (repoDir: string) => {
-      const rootKey = worktreePathKey(repoDir)
-      const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`
-      return !store.list().some((t) => [t.worktree?.repoDir, t.workdir].some((candidate) => {
-        if (!candidate) return false
-        const key = worktreePathKey(candidate)
-        return key === rootKey || key.startsWith(rootPrefix)
-      }))
-    }
-    const makeWorktreeLease = (repoDir: string, owner: string, merge: boolean) => {
-      const claim = store.claimWorktreeCleanup(repoDir, owner, merge)
-      if (claim) return { release: () => { try { store.releaseGitOperation(claim) } catch {} } }
-      if (merge && repoHasNoTasks(repoDir)) return { release: () => {} }
-      return undefined
-    }
-    let worktreeMaintenanceBusy = false
-    const INTEGRATED_WORKTREE_IDLE_TTL_MS = 24 * 60 * 60 * 1000
-    const runWorktreeMaintenancePass = async ({ startup }: { startup: boolean }) => {
-      if (quitting || worktreeMaintenanceBusy) return
-      worktreeMaintenanceBusy = true
-      try {
-        if (!startup) {
-          await evictIdlePoolEntries().catch(() => {})
-        }
-        for (const dir of collectKnownWorktreeRepos()) {
-          if (quitting) break
-          try {
-            const allTasks = store.list()
-            const report = await sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(allTasks, dir, owner, worktree, { maxIntegratedIdleMs: INTEGRATED_WORKTREE_IDLE_TTL_MS }), {
-              beforeReclaim: (wtDir) => runner.releaseWorktreeSessions(wtDir),
-              claimWorktree: (owner, merge) => makeWorktreeLease(dir, owner, merge)
-            })
-            for (const failure of report.failed) store.noteWorktreeCleanupFailure(dir, failure)
-            const taskByWtKey = new Map<string, Task>()
-            for (const item of allTasks) {
-              if (item.worktree) taskByWtKey.set(worktreePathKey(item.worktree.path), item)
-            }
-            for (const metadata of listWorktreeMetadata(dir)) {
-              const task = taskByWtKey.get(worktreePathKey(metadata.path))
-              if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
-                store.update(task.id, { worktree: metadata })
-              }
-            }
-          } catch {}
-          if (startup) {
-            void sweepReportCopies(dir, (id) => !!store.get(id)).catch(() => {})
-          }
-        }
-        if (startup) {
-          try { sweepFallbackReportCopies(fallbackReportsDir, (id) => !!store.get(id)) } catch {}
-        }
-      } finally {
-        worktreeMaintenanceBusy = false
-      }
-    }
-    // 启动对账完成后再后台清扫遗留 worktree（避免早于启动对账误触孤儿状态）
-    void runWorktreeMaintenancePass({ startup: true })
-    worktreeMaintenanceTimer = setInterval(() => void runWorktreeMaintenancePass({ startup: false }), 30 * 60 * 1000)
-    worktreeMaintenanceTimer.unref?.()
+    // 工作树定时清扫在 index/worktree-maintenance-loop.ts（collectKnownWorktreeRepos / runWorktreeMaintenancePass
+    // 随迁）；计时器归 index.ts 所有，before-quit 清理
+    worktreeMaintenanceTimer = startWorktreeMaintenanceLoop({
+      getQuitting: () => quitting,
+      getStore: () => store,
+      getGoalStore: () => goalStore,
+      getAutomationStore: () => automationStore,
+      getRunner: () => runner,
+      fallbackReportsDir
+    })
     presets = loadPresets()
     runner.attachPresets(() => presets)
     triageBroker = new TriageBroker()
@@ -1046,47 +845,15 @@ const initMain = async (): Promise<void> => {
       homedir: app.getPath('home'),
       timeoutMs: settings.triageTimeoutMs
     }, input))
-    runner.attachIssueOps({
-      reviewStatus: (childId, verdict, note, meta) => {
-        const child = store.get(childId)
-        if (!child) return
-        if (child.agentId) {
-          const parent = child.parentTaskId ? store.get(child.parentTaskId) : undefined
-          const workerAgent = agents.find((a) => a.id === child.agentId)
-          const wsKey = deriveWorkspaceKeySync(parent?.workdir || child.workdir, child.worktree?.repoDir)
-          recordWorkerReviewSafely(workerReviewStore, {
-            leaderId: parent?.agentId ?? '',
-            workerId: child.agentId,
-            workerName: workerAgent?.name ?? child.backend,
-            childTaskId: child.id,
-            childTitle: child.title,
-            ...(wsKey ? { workspaceKey: wsKey } : {}),
-            verdict,
-            ...(note ? { note } : {}),
-            ...(child.thinking ? { thinking: child.thinking } : {}),
-            ...(child.worktree ? { isolatedWorktree: true } : {}),
-            ...(meta ? { meta } : {})
-          })
-        }
-        if (!child.issueId) return
-        // 机器收口通道：审核裁决直达终态/受阻，不走人工流转矩阵
-        issueStore.settleWorkflow(child.issueId, verdict === 'pass' ? 'done' : 'blocked')
-        if (note) {
-          // 审核备注走统一中继：评论未送达（Issue 不存在）降级为子任务事件留痕
-          relayIssueCommentOrEvent(issueRelay, {
-            issueId: child.issueId,
-            taskId: childId,
-            comment: `审核${verdict === 'pass' ? '通过' : '退回'}：${note}`,
-            fallbackEventText: `⚠ 审核评论未送达（Issue 不存在）；审核${verdict === 'pass' ? '通过' : '退回'}：${note}`,
-            author: { type: 'agent', id: 'reviewer' }
-          })
-        }
-        publishIssueUpdate(child)
-      },
-      addIssueComment: (issueId, text) => {
-        return issueStore.addComment(issueId, text, { type: 'agent', id: 'relay' })
-      }
-    })
+    // 审核与评论接线在 index/issue-ops.ts（reviewStatus / addIssueComment 随迁）
+    runner.attachIssueOps(createIssueOpsWiring({
+      getStore: () => store,
+      getAgents: () => agents,
+      getIssueStore: () => issueStore,
+      workerReviewStore,
+      issueRelay,
+      publishIssueUpdate
+    }))
 
     /** Single creation path for user issues, automation runs, and legacy tasks. */
     const createTask = (input: CreateTaskInput, trigger: RunTrigger = 'assignment') => taskService.createTask(input, trigger)
@@ -1095,36 +862,9 @@ const initMain = async (): Promise<void> => {
     // intentionally installed after createTask so every compatibility run uses
     // the same creation path and retains the existing task/JSONL contract.
     goalController = new GoalController(goalStore, {
-      createTask: (input) => taskService.createTask({
-        title: input.title,
-        prompt: input.prompt,
-        workdir: input.workdir,
-        backend: input.backend,
-        agentId: input.agentId,
-        ...(input.thinking ? { thinking: input.thinking } : {}),
-        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
-        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
-        issueId: input.issueId,
-        goalId: input.goalId,
-        phaseIndex: input.phaseIndex,
-        dedupeKey: input.dedupeKey,
-        startNow: input.startNow
-      }, input.trigger),
+      ...hostGoalPorts({ taskService, store, runner, getAgents: () => agents, getSettings: () => settings }),
       doomLoopThreshold: () => settings.doomLoopThreshold,
-      maxRetryAttempts: () => settings.maxRetryAttempts,
       verifyAcceptance: (goal, task) => verifyAcceptance(goal, task),
-      enqueueTask: (task) => runner.enqueue(task),
-      startTask: (task) => {
-        return prepareManualTaskStart(store, task.id) ?? store.get(task.id) ?? task
-      },
-      cancelTask: (taskId) => runner.cancel(taskId),
-      listTasks: () => store.list(),
-      continueTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? {
-        ...(opts.thinking ? { thinking: opts.thinking } : {}),
-        ...(opts.thinkingSource ? { thinkingSource: opts.thinkingSource } : {}),
-        ...(opts.thinkingReason ? { thinkingReason: opts.thinkingReason } : {})
-      } : undefined),
-      isAutoThinking: (agentId) => !!agentId && agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
       resolveTransport: resolveBackendTransport,
       onGuard: (goal, reason, detail) => {
         const task = store.list().find((candidate) => candidate.goalId === goal.id)
@@ -1150,37 +890,14 @@ const initMain = async (): Promise<void> => {
     // An active goal must never resume silently after an application restart.
     goalController.recover(store.list())
 
-    // 阶段接力（<continue>）：同一 Issue 上创建后继执行——新会话硬切，简报为唯一携带物
-    runner.attachContinue(({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason }) => {
-      const source = store.get(sourceTaskId)
-      if (!source) return null
-      const resolved = taskService.resolveHandoffTask({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason })
-      if (!resolved) return null
-      const { task, created } = resolved
-      if (!created) {
-        notifyTaskChanged(task)
-        return task
-      }
-      if (!task.parked && task.status === 'queued') runner.enqueue(task)
-      else {
-        notifyTaskChanged(task)
-        // 停放的后继对用户是隐形的（调度泵与重启对账都跳过 parked）——落一条 Issue 评论
-        // 把"等你启动"喊到用户看得到的地方，而不是只留在旧执行的时间线尾部。
-        // Only a newly created successor gets a visible handoff notice.
-        if (task.parked && task.issueId) {
-          const firstLine = task.prompt.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? task.title
-          // 停放通知走统一中继：评论未送达（Issue 不存在）降级为后继任务事件留痕
-          relayIssueCommentOrEvent(issueRelay, {
-            issueId: task.issueId,
-            taskId: task.id,
-            comment: `⏸ 阶段接力已备好：${firstLine.slice(0, 80)}——下一阶段在等你启动（打开该 Issue 的最新执行，点「▶ 启动」）`,
-            fallbackEventText: `⚠ 停放通知未送达（Issue 不存在）：阶段接力已备好，等用户启动`,
-            author: { type: 'agent', id: source.agentId ?? 'relay' }
-          })
-        }
-      }
-      return task
-    })
+    // 阶段接力（<continue>）
+    runner.attachContinue(createStageRelayHandler({
+      store,
+      taskService,
+      enqueueTask: (task) => runner.enqueue(task),
+      notifyTaskChanged,
+      issueRelay
+    }))
 
     // 自动化 v2：任务剧本（Playbooks）+ 智能值班（Patrols）统一由 AutomationEngine 调度，
     // 运行历史、Git 变动门控、配额熔断、Dry-Run 与 PATROL_VERDICT 终态回写全部在引擎内闭环。
@@ -1194,18 +911,7 @@ const initMain = async (): Promise<void> => {
       getAgents: () => agents,
       getSubscriptionAccounts: () => subscriptionManager?.list() ?? [],
       getAlertTiers: () => subscriptionManager?.getAlertTiers?.(),
-      notify: ({ title, body, taskId }) => {
-        try {
-          if (!Notification.isSupported()) return
-          const notification = new Notification({ title, body: (body || '').slice(0, 180) })
-          notification.on('click', () => {
-            mainWindow?.show()
-            mainWindow?.focus()
-            if (taskId) mainWindow?.webContents.send('task:focus', taskId)
-          })
-          notification.show()
-        } catch {}
-      },
+      notify: createAutomationNotifier({ getMainWindow: () => mainWindow }),
       notifyTaskChanged: (task) => notifyTaskChanged(task)
     })
     const runAutomation = (id: string) => automationEngine?.runNow(id).task ?? null
@@ -1228,149 +934,36 @@ const initMain = async (): Promise<void> => {
     runner.pipeline.addSource({ label: 'automation', size: () => (automationBusy ? 1 : 0) })
 
     // 热更状态机装配（§5.1 UpdaterDeps 注入；空闲门控 = runner.isIdle 单点，automation 已入管线）
-    hotUpdater = new HotUpdater({
+    // 构造接线在 index/hot-updater.ts；quitting 写回经 markQuitting 回调（变量所有权仍在 index.ts）
+    hotUpdater = createHotUpdater({
       getWindow: () => mainWindow,
-      isMainIdle: () => runner.isIdle(),
-      getBusyReasons: () => runner.describeBusyReasons(),
-      relaunchForUpdate: (version) => {
-        quitting = true
-        // 剥离上一轮热更参数再补新值：逐轮累积会让后续实例带着一堆陈旧的
-        // --agentdeck-hot-applied/--relaunch-retry 启动，干扰取锁重试环与状态上报
-        const stale = new Set(['--agentdeck-hot-applied', '--agentdeck-relaunch-retry', '--agentdeck-hot-fallback'])
-        const cleanArgs: string[] = []
-        const rest = process.argv.slice(1)
-        for (let i = 0; i < rest.length; i++) {
-          if (stale.has(rest[i])) {
-            if (rest[i] === '--agentdeck-hot-applied') i++ // 跳过其版本值参数
-            continue
-          }
-          cleanArgs.push(rest[i])
-        }
-        app.relaunch({ args: [...cleanArgs, '--agentdeck-hot-applied', version, '--agentdeck-relaunch-retry'] })
-        app.quit()
-      },
-      settings: () => settings,
-      getUserDataDir: () => app.getPath('userData'),
-      getShellVersion: () => app.getVersion(),
-      getAppDir: () => (app.isPackaged ? path.dirname(process.execPath) : null),
-      quitForShellUpdate: () => {
-        quitting = true
-        app.quit()
-      }
+      getRunner: () => runner,
+      getSettings: () => settings,
+      markQuitting: () => { quitting = true }
     })
 
     subscriptionManager = createElectronSubscriptionManager()
 
-    const knownFile = path.join(app.getPath('userData'), 'git-known-workspaces.json')
-    const legacyAllowedFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
-    const pickedWorkspaces = new Map<string, { dir: string; realDir: string }>()
-    const addDirs = (dirs: Map<string, string>, values: unknown) => {
-      if (!Array.isArray(values)) return
-      for (const dir of values) {
-        if (typeof dir === 'string' && path.isAbsolute(dir)) dirs.set(sharedPathKey(dir), dir)
-      }
-    }
-    const addVerifiedDirs = (dirs: Map<string, string>, values: unknown) => {
-      if (!Array.isArray(values)) return false
-      let found = false
-      for (const dir of values) {
-        if (typeof dir !== 'string' || !path.isAbsolute(dir)) continue
-        try { fs.realpathSync(dir) } catch { continue }
-        dirs.set(sharedPathKey(dir), dir)
-        found = true
-      }
-      return found
-    }
-    const loadWorkspaceFile = (file: string) => {
-      let saved: unknown
-      try {
-        saved = readJsonFile<unknown>(file, [])
-      } catch { return 0 }
-      if (!Array.isArray(saved)) return 0
-      let accepted = 0
-      for (const item of saved) {
-        const dir = typeof item === 'string' ? item : item?.dir
-        if (typeof dir !== 'string' || !path.isAbsolute(dir)) continue
-        const recordedReal = typeof item === 'string' ? undefined : item.realDir
-        if (recordedReal !== undefined && (typeof recordedReal !== 'string' || !path.isAbsolute(recordedReal))) continue
-        const key = sharedPathKey(dir)
-        if (pickedWorkspaces.has(key)) continue
-        try {
-          const currentReal = fs.realpathSync(dir)
-          if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
-          pickedWorkspaces.set(key, { dir, realDir: currentReal })
-          accepted++
-        } catch {}
-      }
-      return accepted
-    }
-    loadWorkspaceFile(knownFile)
-    if (loadWorkspaceFile(legacyAllowedFile) > 0) {
-      try { atomicWriteJson(knownFile, [...pickedWorkspaces.values()]) } catch {}
-    }
-    const rememberPickedWorkspace = async (dir: string) => {
-      if (!dir || !path.isAbsolute(dir)) return
-      try {
-        const realDir = fs.realpathSync(dir)
-        pickedWorkspaces.set(sharedPathKey(dir), { dir, realDir })
-        atomicWriteJson(knownFile, [...pickedWorkspaces.values()])
-      } catch {}
-    }
-    const recentDirs = async () => {
-      const dirs = new Map<string, string>()
-      for (const entry of pickedWorkspaces.values()) {
-        try {
-          if (sharedPathKey(fs.realpathSync(entry.dir)) === sharedPathKey(entry.realDir)) {
-            dirs.set(sharedPathKey(entry.dir), entry.dir)
-          }
-        } catch {}
-      }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        const contents = mainWindow.webContents
-        const script = `(() => {
-          const current = localStorage.getItem('agentdeck:workspace-dir')
-          let recent = []
-          try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
-          return [current, ...(Array.isArray(recent) ? recent : [])]
-        })()`
-        let isolatedValid = false
-        try {
-          const saved = await contents.executeJavaScriptInIsolatedWorld(1001, [{ code: script }])
-          isolatedValid = addVerifiedDirs(dirs, saved)
-        } catch {}
-        if (!isolatedValid) {
-          try { addVerifiedDirs(dirs, await contents.executeJavaScript(script)) } catch {}
-        }
-      }
-      addDirs(dirs, goalStore.list().map(goal => goal.workdir))
-      addDirs(dirs, automationStore.list().map(automation => automation.workdir))
-      addDirs(dirs, store.list().map(task => task.worktree?.repoDir || task.workdir))
-      return [...dirs.values()]
-    }
-    gitWorkbench = new GitWorkbenchService({
-      store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
-      trashItem: file => shell.trashItem(file),
-      showItemInFolder: file => shell.showItemInFolder(file),
-      openPath: dir => shell.openPath(dir),
-      credentialCrypto: {
-        isEncryptionAvailable: () => {
-          try { return safeStorage.isEncryptionAvailable() } catch { return false }
-        },
-        encrypt: (plain: string) => {
-          if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密不可用')
-          return `enc:${safeStorage.encryptString(plain).toString('base64')}`
-        },
-        decrypt: (cipher: string) => {
-          if (!cipher.startsWith('enc:') || !safeStorage.isEncryptionAvailable()) return ''
-          try { return safeStorage.decryptString(Buffer.from(cipher.slice(4), 'base64')) } catch { return '' }
-        }
-      },
-      ai: {
-        get agents() { return agents },
-        get presets() { return presets },
-        readOnlyBackends: createGitAiReadOnlyBackends(() => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath })),
-        createTask, enqueueTask: task => runner.enqueue(task)
-      }
+    // 近期工作区名单在 index/known-workspaces.ts（pickedWorkspaces / loadWorkspaceFile /
+    // rememberPickedWorkspace / recentDirs 随迁，名单状态归该模块所有）
+    const { rememberPickedWorkspace, recentDirs } = createKnownWorkspaces({
+      userDataDir: app.getPath('userData'),
+      getMainWindow: () => mainWindow,
+      getStore: () => store,
+      getGoalStore: () => goalStore,
+      getAutomationStore: () => automationStore
+    })
+    // Git 工作台装配在 index/git-workbench.ts（凭据加密、AI 只读后端随迁）
+    gitWorkbench = createGitWorkbenchService({
+      getStore: () => store,
+      getIssueStore: () => issueStore,
+      getRunner: () => runner,
+      userDataDir: app.getPath('userData'),
+      recentDirs,
+      getAgents: () => agents,
+      getPresets: () => presets,
+      getZcodePaths: () => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath }),
+      createTask
     })
     gitWorkbench.onOutput(entry => mainWindow?.webContents.send('git-ui:output', entry))
     gitWorkbench.onChanged(event => {
@@ -1457,28 +1050,9 @@ const initMain = async (): Promise<void> => {
     activeGoalIssueIds: () => new Set(goalStore.list().filter((goal) => !['completed', 'cancelled'].includes(goal.status)).map((goal) => goal.issueId)),
     activeMeetingIssueIds: () => meetingController.retainedIssueIds(),
     forget: (id) => runner.forget(id),
-    onFamilyNotesPrune: (candidateFamilyIds) => {
-      if (!familyNoteStore) return
-      try {
-        const meetingsById = new Map(meetingController.list().map((meeting) => [meeting.id, { id: meeting.id, issueId: meeting.issueId }]))
-        pruneOrphanFamilyNotes(candidateFamilyIds, store.list(), issueStore.list(), familyNoteStore, undefined, meetingsById)
-      } catch (error) {
-        console.warn('[retention] 家族备注回收失败（非致命）', error)
-      }
-    },
-    reclaimWorktrees: async (tasks) => {
-      for (const item of collectWorktreeReclaims(tasks, store.list())) {
-        await removeWorktree(item.worktreePath, item.ownerTaskId, (w) => runner.releaseWorktreeSessions(w)).catch(() => false)
-      }
-    },
+    cleanup: cleanupDeps,
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
-    fallbackReportsDir,
-    onTaskDeleted: (id) => {
-      innerCouncil?.deleteForTasks([id])
-      consultService?.deleteForTasks([id])
-      borrowService?.deleteForTasks([id])
-      mainWindow?.webContents.send('task:deleted', id)
-    }
+    onTaskDeleted: (id) => mainWindow?.webContents.send('task:deleted', id)
   })
   app.once('before-quit', stopRetention)
 

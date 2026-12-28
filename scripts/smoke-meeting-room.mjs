@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createRoomKit } from './fixtures/meeting-room-kit.mjs'
+import { moduleGroup } from './lib/source-mutation.mjs'
 
 const kit = await createRoomKit('agentdeck-meeting-room-')
 const { check, sleep, until, defer, speech, defaultRespond, shared, fixture } = kit
@@ -519,8 +520,11 @@ try {
 
   section('[S13] 会议里没有任何开工路径')
   {
-    const source = ['meeting-controller.ts', 'meeting-room-doc.ts', 'meeting-room-flow.ts', 'meeting-room-materials.ts', 'meeting-context.ts', 'ipc/meetings.ts']
-      .map((name) => fs.readFileSync(path.resolve(import.meta.dirname, '../src/main', name), 'utf8')).join('\n')
+    // meeting-controller.ts 是门面，实现拆在 meeting-controller/ 下：用 moduleGroup 一起读，禁词断言保持不变
+    const source = [...moduleGroup('meeting-controller.ts', path.resolve(import.meta.dirname, '..')),
+      ...['meeting-room-doc.ts', 'meeting-room-flow.ts', 'meeting-room-materials.ts', 'meeting-context.ts', 'ipc/meetings.ts']
+        .map((name) => path.resolve(import.meta.dirname, '../src/main', name))]
+      .map((full) => fs.readFileSync(full, 'utf8')).join('\n')
     check(!/createTask|startTask|enqueue|taskService|approveAction|actionItem/.test(source), '会议代码里没有建任务、启动任务、批准行动项的调用')
     const state = fixture()
     const id = await state.toTalk()

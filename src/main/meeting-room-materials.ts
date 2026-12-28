@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { dropEnvKeys, readOnlyGitEnv } from './git/process'
 import { reviewTargetOf, type MeetingReviewTarget, type MeetingSource } from '../shared/meeting-room'
 
 export const MATERIAL_TEXT_MAX = 1_000_000
@@ -79,8 +80,7 @@ function readDocument(file: string): string {
 }
 
 function git(workdir: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_EXTERNAL_DIFF']) delete env[key]
+  const env = dropEnvKeys(readOnlyGitEnv(), ['GIT_EXTERNAL_DIFF'])
   return new Promise((resolve) => {
     execFile('git', ['-C', workdir, '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', ...args], { env, windowsHide: true, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({ ok: !error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (error ? error.message : '') })

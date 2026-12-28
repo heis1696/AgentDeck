@@ -2,6 +2,7 @@
  * Capability Hub v2 纯模型层：6 后端定义、矩阵单元格状态解析、语义符号与过滤逻辑。
  * 本文件仅依赖 shared/ 类型与纯函数，不引入任何 UI 组件，确保域间零导入环。
  */
+import { BACKEND_CAPABILITIES } from '../../../../../shared/backend-capabilities'
 import type { AgentInfo } from '../../../api'
 import type { McpMeta, McpTarget, McpTransport } from '../../../../../shared/extensions'
 import type { SkillMeta, SkillTarget, SyncState } from '../../../../../shared/skills'
@@ -20,14 +21,14 @@ export interface MatrixBackendDef {
 }
 
 export const MATRIX_BACKENDS: readonly MatrixBackendDef[] = [
-  { id: 'claude', short: 'CC', label: 'Claude Code', usesSharedAgentsSkills: false, supportsSessionMcp: true },
-  { id: 'zcode', short: 'ZC', label: 'ZCode', usesSharedAgentsSkills: false, supportsSessionMcp: false },
-  { id: 'codex', short: 'CX', label: 'Codex', usesSharedAgentsSkills: false, supportsSessionMcp: true },
-  { id: 'agy', short: 'AGY', label: 'Antigravity', usesSharedAgentsSkills: true, supportsSessionMcp: true },
-  { id: 'opencode', short: 'OC', label: 'OpenCode', usesSharedAgentsSkills: true, supportsSessionMcp: false },
-  { id: 'dsh', short: 'DSH', label: 'DeepSeek Harness', usesSharedAgentsSkills: true, supportsSessionMcp: false },
-  { id: 'pi', short: 'PI', label: 'Pi Agent', usesSharedAgentsSkills: true, supportsSessionMcp: true },
-  { id: 'workbuddy', short: 'WB', label: 'WorkBuddy', usesSharedAgentsSkills: true, supportsSessionMcp: true }
+  { id: 'claude', short: 'CC', label: 'Claude Code', usesSharedAgentsSkills: false, supportsSessionMcp: BACKEND_CAPABILITIES.claude.sessionMcp },
+  { id: 'zcode', short: 'ZC', label: 'ZCode', usesSharedAgentsSkills: false, supportsSessionMcp: BACKEND_CAPABILITIES.zcode.sessionMcp },
+  { id: 'codex', short: 'CX', label: 'Codex', usesSharedAgentsSkills: false, supportsSessionMcp: BACKEND_CAPABILITIES.codex.sessionMcp },
+  { id: 'agy', short: 'AGY', label: 'Antigravity', usesSharedAgentsSkills: true, supportsSessionMcp: BACKEND_CAPABILITIES.agy.sessionMcp },
+  { id: 'opencode', short: 'OC', label: 'OpenCode', usesSharedAgentsSkills: true, supportsSessionMcp: BACKEND_CAPABILITIES.opencode.sessionMcp },
+  { id: 'dsh', short: 'DSH', label: 'DeepSeek Harness', usesSharedAgentsSkills: true, supportsSessionMcp: BACKEND_CAPABILITIES.dsh.sessionMcp },
+  { id: 'pi', short: 'PI', label: 'Pi Agent', usesSharedAgentsSkills: true, supportsSessionMcp: BACKEND_CAPABILITIES.pi.sessionMcp },
+  { id: 'workbuddy', short: 'WB', label: 'WorkBuddy', usesSharedAgentsSkills: true, supportsSessionMcp: BACKEND_CAPABILITIES.workbuddy.sessionMcp }
 ]
 
 export type CellVisualState = 'synced' | 'missing' | 'outdated' | 'shared' | 'session' | 'none'

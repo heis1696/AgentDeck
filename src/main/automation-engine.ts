@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { readOnlyGitEnv } from './git/process'
 import type {
   AgentThinking,
   Automation,
@@ -243,6 +244,7 @@ export function computeGitFingerprint(workdir: string, gate: PatrolChangeGate): 
 function runGit(args: string[]): { ok: boolean; out: string; err: string } {
   try {
     const result = spawnSync('git', args, {
+      env: readOnlyGitEnv(),
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5_000,

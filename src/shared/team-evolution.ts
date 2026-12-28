@@ -2,6 +2,7 @@
  * 团队自进化（审核战绩沉淀、原型 Copy 派生、修订回滚与原型停用）共享契约与纯函数。
  * 纯 TypeScript：严禁 import node:*、electron、main 或 renderer。
  */
+import { stripProtocolTags } from './protocol-tags'
 import type { AgentThinking } from './types'
 import type { ReviewActionMeta } from './dispatch-identity'
 import { sharedPathKey } from './path-key'
@@ -101,12 +102,10 @@ export interface TuneWorkerInput {
   reason?: string
 }
 
-const PROTOCOL_TAG_RE = /<\/?(?:delegate|consult|investigate|continue|round|review)\b[^>]*>/gi
-
 /** 剥离派发/协作 XML 协议标记并限长，防止派生或调优人设夹带提示注入 */
 export function sanitizeEvolutionText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return ''
-  return raw.replace(PROTOCOL_TAG_RE, '').trim().slice(0, maxLen)
+  return stripProtocolTags(raw).trim().slice(0, maxLen)
 }
 
 /**

@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { moduleGroup, mutationPlugin } from './lib/source-mutation.mjs'
 
 const temp = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-monitor-'))
 const entry = path.resolve('src/main/execution/monitor/index.ts')
@@ -1825,19 +1826,10 @@ try {
     // 真实源码变异红证（runner.ts）：验证把 B2 改回先 slice(0, 5) 必然让 late-batch-skip-starvation 变红
     {
       const runnerMutOut = path.join(temp, 'runner-mut-b2.cjs')
-      const b2Plugin = {
-        name: 'mutate-late-batch-starvation',
-        setup(builder) {
-          builder.onLoad({ filter: /runner[.]ts$/ }, async (args) => {
-            if (path.basename(args.path) !== 'runner.ts') return undefined
-            const src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
-            const find = '      for (const child of freshLate) {'
-            const parts = src.split(find)
-            if (parts.length !== 2) throw new Error(`变异过期: late-batch-starvation (${parts.length - 1} matches)`)
-            return { contents: parts.join('      for (const child of freshLate.slice(0, LATE_INVESTIGATION_MAX_REPORTS)) {'), loader: 'ts' }
-          })
-        }
-      }
+      const b2Plugin = mutationPlugin('late-batch-starvation', 'main/runner.ts', [[
+        '    for (const child of freshLate) {',
+        '    for (const child of freshLate.slice(0, LATE_INVESTIGATION_MAX_REPORTS)) {'
+      ]])
       await build({ entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: runnerMutOut, plugins: [b2Plugin], logLevel: 'silent' })
       const { TaskRunner: MutatedRunner } = (await import(pathToFileURL(runnerMutOut).href)).default
       let failedMsg = ''
@@ -2329,20 +2321,7 @@ try {
       console.log('PASS m3-i15-restart-reconcile-and-clue-separation')
 
       // M3 真实源码变异红证（5 项：每项精确命中目标不变量断言，不把任意异常算红证）
-      const makeSingleFileMutator = (id, fileName, find, replacement) => ({
-        name: `mutate-${id}`,
-        setup(builder) {
-          builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
-            const norm = args.path.replace(/\\/g, '/')
-            const matched = fileName.includes('/') ? norm.endsWith(`/${fileName}`) : path.basename(args.path) === fileName
-            if (!matched) return undefined
-            const src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
-            const parts = src.split(find)
-            if (parts.length !== 2) throw new Error(`变异过期: ${id} (${parts.length - 1} matches in ${fileName})`)
-            return { contents: parts.join(replacement), loader: 'ts' }
-          })
-        }
-      })
+      const makeSingleFileMutator = (id, fileName, find, replacement) => mutationPlugin(id, fileName, [[find, replacement]])
       // 变异 1：turn-events.ts onMonitorSignal 违规调用 touchWatchdog → 必须触发 I05 看门狗红证
       {
         const out = path.join(temp, 'm3-mut-watchdog.cjs')
@@ -2890,21 +2869,7 @@ try {
       const bgWaitMonMod = (await import(pathToFileURL(bgWaitMonOut).href)).default
       const fsSyncForM4 = await import('node:fs')
 
-      const makeMultiFileMutator = (id, fileName, replacements) => ({
-        name: `mutate-${id}`,
-        setup(builder) {
-          builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
-            if (path.basename(args.path) !== fileName) return undefined
-            let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
-            for (const [find, replacement] of replacements) {
-              const parts = src.split(find)
-              if (parts.length !== 2) throw new Error(`变异过期: ${id} (${parts.length - 1} matches in ${fileName})`)
-              src = parts.join(replacement)
-            }
-            return { contents: src, loader: 'ts' }
-          })
-        }
-      })
+      const makeMultiFileMutator = (id, fileName, replacements) => mutationPlugin(id, fileName, replacements)
 
       // 构造可控 ZCode 假 app-server（记录全部 RPC，支持真实子进程存活验活、backgroundBashOutput 畸形/正常查询、回调触发与排水窗竞速）
       const writeM4FakeZcodeServer = async (dir) => {
@@ -4945,8 +4910,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-zcode-silent-cancels',
             'zcode.ts',
-            "            if (update.progress === 'stalled' && prevProgress !== 'stalled') {",
-            "            if (update.progress === 'stalled' && prevProgress !== 'stalled') {\n              cancelResidualBackgroundTasks(bgLedger.list().map((entry) => entry.taskId))"
+            "      if (update.progress === 'stalled' && prevProgress !== 'stalled') {",
+            "      if (update.progress === 'stalled' && prevProgress !== 'stalled') {\n        bg.cancelResidualBackgroundTasks(bg.bgLedger.list().map((entry) => entry.taskId))"
           )]
         })
         const mutZcode = (await import(pathToFileURL(out).href)).default
@@ -4963,8 +4928,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-zcode-capped-ok-true',
             'zcode.ts',
-            "            finalizeLogicalTurn({\n              response: prev?.response ?? currentText,\n              ok: false,\n              error: capError,\n              endReason: 'background-wait-capped',",
-            "            finalizeLogicalTurn({\n              response: prev?.response ?? currentText,\n              ok: true,\n              error: undefined,\n              endReason: 'background-wait-capped',"
+            "      ctx.finalizeLogicalTurn({\n        response: prev?.response ?? turn.currentText,\n        ok: false,\n        error: capError,\n        endReason: 'background-wait-capped',",
+            "      ctx.finalizeLogicalTurn({\n        response: prev?.response ?? turn.currentText,\n        ok: true,\n        error: undefined,\n        endReason: 'background-wait-capped',"
           )]
         })
         const mutZcode = (await import(pathToFileURL(out).href)).default
@@ -4981,8 +4946,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-zcode-capped-cancels',
             'zcode.ts',
-            "            emit({ kind: 'status', text: `⚠ ${capError}` })\n            const prev = lastTurnEnd",
-            "            cancelResidualBackgroundTasks(entries.map((entry) => entry.taskId))\n            emit({ kind: 'status', text: `⚠ ${capError}` })\n            const prev = lastTurnEnd"
+            "      turn.emit({ kind: 'status', text: `⚠ ${capError}` })\n      const prev = turn.lastTurnEnd",
+            "      bg.cancelResidualBackgroundTasks(entries.map((entry) => entry.taskId))\n      turn.emit({ kind: 'status', text: `⚠ ${capError}` })\n      const prev = turn.lastTurnEnd"
           )]
         })
         const mutZcode = (await import(pathToFileURL(out).href)).default
@@ -4999,8 +4964,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-zcode-capped-kills-session',
             'runner.ts',
-            "          const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'\n          if (preserveBgSession) {\n            // M4 I06/I07",
-            "          const preserveBgSession = false\n          if (preserveBgSession) {\n            // M4 I06/I07"
+            "    const keepSession = isBackgroundWaitEnd(endReason)",
+            "    const keepSession = false"
           )]
         })
         const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
@@ -5014,12 +4979,10 @@ try {
         const out = path.join(temp, 'm4-mut-capped-retries-429.cjs')
         await build({
           entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
-          plugins: [makeSingleFileMutator(
-            'm4-capped-retries-429-label',
-            'runner.ts',
-            "          if (this.failTask(taskId, r.error || '回合失败', claim, endReason ? { endReason } : undefined)) {\n            if (!preserveBgSession) this.maybeAutoRetry(taskId, claim)",
-            "          if (this.failTask(taskId, r.error || '回合失败', claim)) {\n            this.maybeAutoRetry(taskId, claim)"
-          )]
+          plugins: [makeMultiFileMutator('m4-capped-retries-429-label', 'runner.ts', [
+            ["    return { failed: this.failTask(claim.taskId, error, claim, endReason ? { endReason } : undefined), sessionKept }", "    return { failed: this.failTask(claim.taskId, error, claim), sessionKept }"],
+            ["    if (!sessionKept) ports.maybeAutoRetry(taskId, claim)", "    ports.maybeAutoRetry(taskId, claim)"]
+          ])]
         })
         const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
         let msg = ''
@@ -5139,8 +5102,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-claude-capped-ok-true',
             'claude.ts',
-            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })",
-            "            finish(true, latestResult?.response ?? '', undefined, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })"
+            "            settlement.finish(false, usage.latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })",
+            "            settlement.finish(true, usage.latestResult?.response ?? '', undefined, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })"
           )]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -5155,8 +5118,8 @@ try {
         await build({
           entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
           plugins: [makeMultiFileMutator('m4-claude-drain-not-cleared', 'claude.ts', [
-            ["          if (bgTasks.size > 0) {\n            clearDrainTimer()\n          }", "          if (false) {\n            clearDrainTimer()\n          }"],
-            ["        if (settled || bgTasks.size > 0 || myGen !== drainGen) return", "        if (settled) return"]
+            ["  if (bg.bgTasks.size > 0) {\n    bg.clearDrainTimer()\n  }", "  if (false) {\n    bg.clearDrainTimer()\n  }"],
+            ["        if (settlement.settled || state.bgTasks.size > 0 || myGen !== state.drainGen) return", "        if (settlement.settled) return"]
           ])]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -5173,8 +5136,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-claude-exit-pending-ok',
             'claude.ts',
-            "        if (bgTasks.size > 0) {\n          // I06/I07：仍有未决后台任务时进程提前退出",
-            "        if (false && bgTasks.size > 0) {\n          // I06/I07：仍有未决后台任务时进程提前退出"
+            "      if (bg.bgTasks.size > 0) {\n        // I06/I07：仍有未决后台任务时进程提前退出",
+            "      if (false && bg.bgTasks.size > 0) {\n        // I06/I07：仍有未决后台任务时进程提前退出"
           )]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -5191,8 +5154,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-agy-capped-ok-true',
             'agy.ts',
-            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')",
-            "            finish(true, response, undefined, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')"
+            "            settlement.finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')",
+            "            settlement.finish(true, response, undefined, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')"
           )]
         })
         const mutAgy = (await import(pathToFileURL(out).href)).default
@@ -5261,8 +5224,8 @@ try {
         await build({
           entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
           plugins: [makeMultiFileMutator('m4-claude-empty-list-keeps-cap', 'claude.ts', [
-            ["              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = bgWaitController\n              bgWaitController = undefined", "              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = undefined"],
-            ["        onCapped: () => {\n          if (settled || !bgWaiting) return\n          if (bgTasks.size === 0) {\n            // 兜底防线：台账已空时触顶绝不得静默吞掉导致 CLI/宿主看门狗永久冻结\n            exitBgWait('released')\n            finishWithLatest(false)\n            return\n          }", "        onCapped: () => {\n          if (settled || !bgWaiting) return"]
+            ["      // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n      const ctrl = bg.bgWaitController\n      bg.bgWaitController = undefined", "      // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n      const ctrl = undefined"],
+            ["        onCapped: () => {\n          if (settlement.settled || !state.bgWaiting) return\n          if (state.bgTasks.size === 0) {\n            // 兜底防线：台账已空时触顶绝不得静默吞掉导致 CLI/宿主看门狗永久冻结\n            state.exitBgWait('released')\n            settlement.finishWithLatest(false)\n            return\n          }", "        onCapped: () => {\n          if (settlement.settled || !state.bgWaiting) return"]
           ])]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -5279,8 +5242,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-zcode-fallback-misses-reattach',
             'zcode.ts',
-            "                onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)",
-            "                void bgId"
+            "      state.onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)",
+            "      void bgId"
           )]
         })
         const mutZcode = (await import(pathToFileURL(out).href)).default
@@ -5315,8 +5278,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-claude-capped-kills-tree',
             'claude.ts',
-            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            runner.detach()",
-            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            void runner.kill().catch(() => {})"
+            "            settlement.finish(false, usage.latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            settlement.runner?.detach()",
+            "            settlement.finish(false, usage.latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            void settlement.runner?.kill().catch(() => {})"
           )]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -5333,8 +5296,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-agy-capped-kills-tree',
             'agy.ts',
-            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            runner.detach()",
-            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            void runner.kill().catch(() => {})"
+            "            settlement.finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            settlement.runner?.detach()",
+            "            settlement.finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            void settlement.runner?.kill().catch(() => {})"
           )]
         })
         const mutAgy = (await import(pathToFileURL(out).href)).default
@@ -5418,8 +5381,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-reattach-resets-budget',
             'zcode.ts',
-            "          since: bgWaitSince,\n          totalMs: remainingTotalMs,",
-            "          since: bgWaitSince,\n          totalMs: bgWaitCapMs(),"
+            "    since: bg.bgWaitSince,\n    totalMs: remainingTotalMs,",
+            "    since: bg.bgWaitSince,\n    totalMs: bgWaitCapMs(),"
           )]
         })
         const mutZcode = (await import(pathToFileURL(out).href)).default
@@ -5436,8 +5399,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-delegate-read-eio-clobbers-endreason',
             'delegate.ts',
-            "        } catch (err) {\n          console.error('[Delegate] fallback excerpt build failed', err)\n        }",
-            "        } catch (err) {\n          throw err\n        }"
+            "    } catch (err) {\n      console.error('[Delegate] fallback excerpt build failed', err)\n    }",
+            "    } catch (err) {\n      throw err\n    }"
           )]
         })
         const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
@@ -5472,8 +5435,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-claude-dup-empty-resets-drain',
             'claude.ts',
-            "              } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {\n                bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()\n              }",
-            "              } else if (bgWaitRemainingBudgetMs !== undefined) {\n                bgWaitDrainStartedMono = performance.now()\n              }"
+            "      } else if (bg.bgWaitRemainingBudgetMs !== undefined && bg.bgWaitDrainStartedMono === undefined) {\n        bg.bgWaitDrainStartedMono = bg.bgWaitDrainClock ? bg.bgWaitDrainClock() : performance.now()\n      }",
+            "      } else if (bg.bgWaitRemainingBudgetMs !== undefined) {\n        bg.bgWaitDrainStartedMono = performance.now()\n      }"
           )]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -7160,7 +7123,7 @@ try {
                 pushTask: () => {},
                 pushEvent: () => {},
                 setMcpActiveReports: (reports) => { latestMcpReports = reports.map((r) => ({ ...r })) },
-                applyReview: (cid, verdict) => { appliedReviews.push({ cid, verdict }) },
+                applyReview: ({ childId, verdict }) => { appliedReviews.push({ cid: childId, verdict }); return { ok: true, child: store.get(childId) } },
                 onReviewPassMerge: async (cid) => { mergedChildren.push(cid); return undefined }
               }
             )
@@ -7278,7 +7241,7 @@ try {
                 pushTask: () => {},
                 pushEvent: () => {},
                 setMcpActiveReports: (reports) => { tailMcp = reports.map((r) => ({ ...r })) },
-                applyReview: (cid, v) => { tailReviews.push({ cid, v }) }
+                applyReview: ({ childId, verdict }) => { tailReviews.push({ cid: childId, v: verdict }); return { ok: true, child: store.get(childId) } }
               }
             )
             assert.equal(sendCount, 2, '应进入预算收尾第 2 次 sendTurn')
@@ -7960,8 +7923,8 @@ try {
           id: 'm5-recovery-stamps-inflight',
           entry: 'src/main/runner.ts',
           file: 'runner.ts',
-          find: '      for (const item of recoveryChildrenToAck) {\n        const latest = this.store.get(item.childId)\n        if (!latest || latest.parentTaskId !== taskId || latest.delegateSourceRunId !== item.delegateSourceRunId) continue\n        this.markChildReportDelivered(item.childId, item.runId, item.expected)\n      }',
-          replacement: '      for (const child of this.store.list().filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId && !c.delegateDeliveredAt)) {\n        this.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })\n      }',
+          find: '    for (const item of this.recoveryChildrenToAck) {\n      const latest = this.ports.store.get(item.childId)\n      if (!latest || latest.parentTaskId !== taskId || latest.delegateSourceRunId !== item.delegateSourceRunId) continue\n      this.ports.markChildReportDelivered(item.childId, item.runId, item.expected)\n    }',
+          replacement: '    for (const child of this.ports.store.list().filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId && !c.delegateDeliveredAt)) {\n      this.ports.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })\n    }',
           expect: 'M5-Delivery-Recovery-InFlight 违例',
           suite: 'm5-delivery-tightening-recovery-and-ledger',
           run: (mod) => runM5DeliveryTightening(mod.TaskRunner, TaskStore, ledgerMod.DelegateLedger)
@@ -7970,8 +7933,8 @@ try {
           id: 'm5-recovery-stamps-midturn',
           entry: 'src/main/runner.ts',
           file: 'runner.ts',
-          find: '        if (settled) {\n          recoveryChildrenToAck.push({\n            childId: child.id,\n            runId: child.runId,\n            delegateSourceRunId: child.delegateSourceRunId!,\n            expected: this.childVersionExpectation(child)\n          })\n        }',
-          replacement: '        recoveryChildrenToAck.push({\n          childId: child.id,\n          runId: child.runId,\n          delegateSourceRunId: child.delegateSourceRunId!,\n          expected: { runId: child.runId }\n        })',
+          find: '      if (settled) {\n        this.recoveryChildrenToAck.push({\n          childId: child.id,\n          runId: child.runId,\n          delegateSourceRunId: child.delegateSourceRunId!,\n          expected: this.ports.childVersionExpectation(child)\n        })\n      }',
+          replacement: '      this.recoveryChildrenToAck.push({\n        childId: child.id,\n        runId: child.runId,\n        delegateSourceRunId: child.delegateSourceRunId!,\n        expected: { runId: child.runId }\n      })',
           expect: 'M5-Delivery-Recovery-MidTurn 违例',
           suite: 'm5-delivery-tightening-recovery-and-ledger',
           run: (mod) => runM5DeliveryTightening(mod.TaskRunner, TaskStore, ledgerMod.DelegateLedger)
@@ -8000,8 +7963,8 @@ try {
           id: 'm5-rt-recovery-old-result',
           entry: 'src/main/runner.ts',
           file: 'runner.ts',
-          find: "        const detail = !settled\n          ? ''\n          : child.status === 'done'\n            ? (child.result ? `；结果：${safeReceipt(child.result, 400)}` : '')\n            : child.status === 'failed'\n              ? (child.error ? `；错误：${safeReceipt(child.error, 400)}` : '；执行失败（无详细错误）')\n              : (child.error ? `；原因：${safeReceipt(child.error, 400)}` : '')",
-          replacement: "        const detail = child.result ? `；结果：${safeReceipt(child.result, 400)}` : (settled && child.status === 'failed' && child.error ? `；错误：${safeReceipt(child.error, 400)}` : '')",
+          find: "      const detail = !settled\n        ? ''\n        : child.status === 'done'\n          ? (child.result ? `；结果：${safeReceipt(child.result, 400)}` : '')\n          : child.status === 'failed'\n            ? (child.error ? `；错误：${safeReceipt(child.error, 400)}` : '；执行失败（无详细错误）')\n            : (child.error ? `；原因：${safeReceipt(child.error, 400)}` : '')",
+          replacement: "      const detail = child.result ? `；结果：${safeReceipt(child.result, 400)}` : (settled && child.status === 'failed' && child.error ? `；错误：${safeReceipt(child.error, 400)}` : '')",
           expect: 'M5-RT-H1a-OldResult 违例',
           suite: 'm5-redteam-closure',
           run: (mod) => runM5RedteamClosure({ RunnerCtor: mod.TaskRunner })
@@ -8100,8 +8063,8 @@ try {
           id: 'm5-r2-presend-keeps-old-body',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: `            roundRenderSpecs[idxInfo.entryIdx] = {\n              seq: idxInfo.seq,\n              childId: id,\n              workerLabel: idxInfo.workerLabel,\n              title: liveTitle,\n              status: liveStatus,\n              bodyInput: { status: liveStatus },\n              overrideBody: driftNote\n            }`,
-          replacement: '            void liveStatus',
+          find: `          roundRenderSpecs[idxInfo.entryIdx] = {\n            seq: idxInfo.seq,\n            childId: id,\n            workerLabel: idxInfo.workerLabel,\n            title: liveTitle,\n            status: liveStatus,\n            bodyInput: { status: liveStatus },\n            overrideBody: driftNote\n          }`,
+          replacement: '          void liveStatus',
           expect: 'M5-R2-H1b-PreSendBody 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
@@ -8110,8 +8073,8 @@ try {
           id: 'm5-r2-midsend-review-applies',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: '        const sentExpected = deliverExpectations.get(childId)\n        // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论\n        if (!sentExpected || !store.matches(childId, sentExpected)) continue',
-          replacement: '        const sentExpected = deliverExpectations.get(childId)\n        void sentExpected',
+          find: '    const sentExpected = expectations.get(childId)\n    // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论\n    if (!sentExpected || !store.matches(childId, sentExpected)) continue',
+          replacement: '    const sentExpected = expectations.get(childId)\n    void sentExpected',
           expect: 'M5-R2-H1b-MidSendReview 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
@@ -8120,8 +8083,8 @@ try {
           id: 'm5-r2-mcp-readreport-stale',
           entry: 'src/main/mcp-delegation-server.ts',
           file: 'mcp-delegation-server.ts',
-          find: "        if (isCurrentBatch && target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {\n          return {\n            isError: true,\n            payload: {\n              ok: false,\n              error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n            }\n          }\n        }",
-          replacement: '        if (false) return { isError: true, payload: { ok: false } }',
+          find: "    if (isCurrentBatch && target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {\n      return {\n        isError: true,\n        payload: {\n          ok: false,\n          error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n        }\n      }\n    }",
+          replacement: '    if (false) return { isError: true, payload: { ok: false } }',
           expect: 'M5-R2-H1b-McpStaleReport 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ McpServerMod: mod })
@@ -8130,8 +8093,8 @@ try {
           id: 'm5-r2-tail-presend-old-body',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: `            tailRenderSpecs[idxInfo.entryIdx] = {\n              seq: idxInfo.seq,\n              childId: id,\n              workerLabel: idxInfo.workerLabel,\n              title: liveTitle,\n              status: liveStatus,\n              bodyInput: { status: liveStatus },\n              overrideBody: driftNote\n            }`,
-          replacement: '            void liveStatus',
+          find: `          tailRenderSpecs[idxInfo.entryIdx] = {\n            seq: idxInfo.seq,\n            childId: id,\n            workerLabel: idxInfo.workerLabel,\n            title: liveTitle,\n            status: liveStatus,\n            bodyInput: { status: liveStatus },\n            overrideBody: driftNote\n          }`,
+          replacement: '          void liveStatus',
           expect: 'M5-R2-H1b-TailPreSend 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
@@ -8140,8 +8103,8 @@ try {
           id: 'm5-r2-fallback-excerpt-old-result',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: "            const settled = child ? isChildSettled(id) : false\n            const summary = !child\n              ? '（任务已不存在）'\n              : !settled\n                ? `（${child.status === 'failed' ? '自动重试中' : '运行中'}，尚未终局）`\n                : child.status === 'done'\n                  ? ((child.result ?? '').slice(0, 400) || '（无最终输出）')\n                  : child.status === 'failed'\n                    ? (child.error ? `错误：${child.error.slice(0, 400)}` : '（执行失败）')\n                    : (child.error ? `原因：${child.error.slice(0, 400)}` : '（已取消）')",
-          replacement: "            const summary = (child?.result ?? '').slice(0, 400) || '（无最终输出）'",
+          find: "        const settled = child ? isChildSettled(id) : false\n        const summary = !child\n          ? '（任务已不存在）'\n          : !settled\n            ? `（${child.status === 'failed' ? '自动重试中' : '运行中'}，尚未终局）`\n            : child.status === 'done'\n              ? ((child.result ?? '').slice(0, 400) || '（无最终输出）')\n              : child.status === 'failed'\n                ? (child.error ? `错误：${child.error.slice(0, 400)}` : '（执行失败）')\n                : (child.error ? `原因：${child.error.slice(0, 400)}` : '（已取消）')",
+          replacement: "        const summary = (child?.result ?? '').slice(0, 400) || '（无最终输出）'",
           expect: 'M5-R2-H1b-FallbackExcerpt 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
@@ -8199,31 +8162,16 @@ try {
         {
           id: 'm5-r3-automerge-ignores-expected',
           entry: 'src/main/auto-merge.ts',
-          plugins: [{
-            name: 'mutate-m5-r3-automerge-ignores-expected',
-            setup(builder) {
-              builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
-                if (path.basename(args.path) !== 'auto-merge.ts') return undefined
-                let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
-                const reps = [
-                  [
-                    "  if (expectedChild && !store.matches(childId, expectedChild)) {\n    const msg = `子单 #${seq} 已进入新运行，跳过基于旧版报告的自动合入`\n    note(leaderTaskId, `⚠ ${msg}`, expectedLeader)\n    return { status: 'failed', message: msg }\n  }",
-                    '  void expectedChild'
-                  ],
-                  [
-                    '  const capturedChild: TaskExpectation = expectedChild\n    ? { ...childIdentityOf(child), ...expectedChild }\n    : childIdentityOf(child)',
-                    '  const capturedChild: TaskExpectation = childIdentityOf(child)'
-                  ]
-                ]
-                for (const [find, rep] of reps) {
-                  const parts = src.split(find)
-                  if (parts.length !== 2) throw new Error(`变异过期: m5-r3-automerge-ignores-expected (${parts.length - 1} matches)`)
-                  src = parts.join(rep)
-                }
-                return { contents: src, loader: 'ts' }
-              })
-            }
-          }],
+          plugins: [mutationPlugin('m5-r3-automerge-ignores-expected', 'main/auto-merge.ts', [
+          [
+            "  if (expectedChild && !store.matches(childId, expectedChild)) {\n    const msg = `子单 #${seq} 已进入新运行，跳过基于旧版报告的自动合入`\n    note(leaderTaskId, `⚠ ${msg}`, expectedLeader)\n    return { status: 'failed', message: msg }\n  }",
+            '  void expectedChild'
+          ],
+          [
+            '  const capturedChild: TaskExpectation = expectedChild\n    ? { ...childIdentityOf(child), ...expectedChild }\n    : childIdentityOf(child)',
+            '  const capturedChild: TaskExpectation = childIdentityOf(child)'
+          ]
+          ])],
           expect: 'M5-R3-AutoMerge-QueuedDrift 违例',
           suite: 'm5-redteam-r3-closure',
           run: (mod) => runM5RedteamR3Closure({ AutoMergeMod: mod })
@@ -8232,8 +8180,8 @@ try {
           id: 'm5-r3-runner-review-drops-expected',
           entry: 'src/main/runner.ts',
           file: 'runner.ts',
-          find: "            ...(childExpected ? { expectedChild: childExpected } : {}),\n            trigger: 'review_pass',",
-          replacement: "            trigger: 'review_pass',",
+          find: "          ...(childExpected ? { expectedChild: childExpected } : {}),\n          trigger: 'review_pass',",
+          replacement: "          trigger: 'review_pass',",
           expect: 'M5-R3-Runner-ReviewQueuedDrift 违例',
           suite: 'm5-redteam-r3-closure',
           run: (mod) => runM5RedteamR3Closure({ RunnerCtor: mod.TaskRunner })
@@ -8242,8 +8190,8 @@ try {
           id: 'm5-r3-loopend-skips-delivered-check',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: '      // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n      const deliveredExpected = deliveredChildExpectations.get(cid)\n      if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n        note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n        continue\n      }\n      await mergeChildToBase(autoMergePorts, mergeTracker, {\n        leaderTaskId: taskId,\n        childId: cid,\n        seq: idx,\n        expectedLeader: expected,\n        expectedChild: deliveredExpected,\n        trigger: \'loop_end\',\n        isActive: active\n      })',
-          replacement: '      await mergeChildToBase(autoMergePorts, mergeTracker, {\n        leaderTaskId: taskId,\n        childId: cid,\n        seq: idx,\n        expectedLeader: expected,\n        trigger: \'loop_end\',\n        isActive: active\n      })',
+          find: '    // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n    const deliveredExpected = deliveredChildExpectations.get(cid)\n    if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n      note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n      continue\n    }\n    await mergeChildToBase(autoMergePorts, mergeTracker, {\n      leaderTaskId: taskId,\n      childId: cid,\n      seq: idx,\n      expectedLeader: expected,\n      expectedChild: deliveredExpected,\n      trigger: \'loop_end\',\n      isActive: active\n    })',
+          replacement: '    await mergeChildToBase(autoMergePorts, mergeTracker, {\n      leaderTaskId: taskId,\n      childId: cid,\n      seq: idx,\n      expectedLeader: expected,\n      trigger: \'loop_end\',\n      isActive: active\n    })',
           expect: 'M5-R3-AutoMerge-LoopEndDrift 违例',
           suite: 'm5-redteam-r3-closure',
           run: (mod) => runM5RedteamR3Closure({ DelegateMod: mod })
@@ -11411,8 +11359,8 @@ try {
           id: 'm6-zcode-sample-renews-turn',
           entry: 'src/main/backends/zcode.ts',
           file: 'zcode.ts',
-          find: '        noteTurnHeartbeat(m.method)\n        channel()?.onHeartbeat?.()',
-          replacement: "        noteTurnActivity('attributed-message', m.method)\n        channel()?.onTurnActivity?.(m.method)",
+          find: '    monitor.noteTurnHeartbeat(m.method)\n    turn.channel()?.onHeartbeat?.()',
+          replacement: "    monitor.noteTurnActivity('attributed-message', m.method)\n    turn.channel()?.onTurnActivity?.(m.method)",
           expect: 'M6-I05-ZcodeResourceSampleNoRenew 违例',
           suite: 'm6-i03-i05-heartbeat-and-total-cap',
           run: (mod) => runM6I03I05HeartbeatAndTotalCap({ ZcodeMod: mod })
@@ -11451,8 +11399,8 @@ try {
           id: 'm6-usage-before-close-zcode',
           entry: 'src/main/backends/zcode.ts',
           file: 'zcode.ts',
-          find: "            if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n            }\n            if (payload.usage !== undefined && !abandoning) maybeEmitUsageFallback(payload.usage)\n            closeTurn(turnId, channel())\n            handleTurnEnd({\n              response: currentText,\n              ok: !failed && !interrupted,\n              error: failed\n                ? (asString(payload.errorMessage) || asString(payload.errorCode) || lastTurnError || `turn ended: ${type}`)\n                : interrupted\n                  ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n                  : undefined\n            })",
-          replacement: "            closeTurn(turnId, channel())\n            handleTurnEnd({\n              response: currentText,\n              ok: !failed && !interrupted,\n              error: failed\n                ? (asString(payload.errorMessage) || asString(payload.errorCode) || lastTurnError || `turn ended: ${type}`)\n                : interrupted\n                  ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n                  : undefined\n            })\n            if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n            }\n            if (payload.usage !== undefined && !abandoning) maybeEmitUsageFallback(payload.usage)",
+          find: "    if (!alreadyEnded && !turn.swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n      turn.emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n    }\n    if (payload.usage !== undefined && !abandoning) context.maybeEmitUsageFallback(payload.usage)\n    turn.closeTurn(turnId, turn.channel())\n    ctx.handleTurnEnd({\n      response: turn.currentText,\n      ok: !failed && !interrupted,\n      error: failed\n        ? (asString(payload.errorMessage) || asString(payload.errorCode) || turn.lastTurnError || `turn ended: ${type}`)\n        : interrupted\n          ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n          : undefined\n    }, undefined, turnId)",
+          replacement: "    turn.closeTurn(turnId, turn.channel())\n    ctx.handleTurnEnd({\n      response: turn.currentText,\n      ok: !failed && !interrupted,\n      error: failed\n        ? (asString(payload.errorMessage) || asString(payload.errorCode) || turn.lastTurnError || `turn ended: ${type}`)\n        : interrupted\n          ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n          : undefined\n    }, undefined, turnId)\n    if (!alreadyEnded && !turn.swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n      turn.emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n    }\n    if (payload.usage !== undefined && !abandoning) context.maybeEmitUsageFallback(payload.usage)",
           expect: 'M6-I11-ZcodeUsageBeforeClose 违例',
           suite: 'm6-i11-usage-before-close-and-four-steps',
           run: (mod) => runM6I11UsageBeforeClose({ ZcodeMod: mod })
@@ -11573,12 +11521,12 @@ try {
           file: 'runner.ts',
           plugins: [makeMultiFileMutator('m6-rt-shutdown-accepts-followup', 'runner.ts', [
             [
-              "  private async followUpInternal(\n    taskId: string,\n    content: string,\n    opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },\n    internalOpts?: { supersededPreviousRun?: boolean }\n  ): Promise<{ ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode; finalText?: string; sessionInvalid?: boolean }> {\n    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }",
-              "  private async followUpInternal(\n    taskId: string,\n    content: string,\n    opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void },\n    internalOpts?: { supersededPreviousRun?: boolean }\n  ): Promise<{ ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode; finalText?: string; sessionInvalid?: boolean }> {"
+              "): { settled: FollowUpResult } | { settled?: undefined; admitted: AdmittedFollowUp } {\n  if (ports.shuttingDown) return { settled: { ok: false, error: '运行器正在关闭' } }",
+              "): { settled: FollowUpResult } | { settled?: undefined; admitted: AdmittedFollowUp } {"
             ],
             [
-              '    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {\n      if (this.shuttingDown) return null',
-              '    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {'
+              '  const { taskId, task, message, opts, backend, hostCtx, wantsHandoff } = follow\n  if (ports.shuttingDown) return null',
+              '  const { taskId, task, message, opts, backend, hostCtx, wantsHandoff } = follow'
             ]
           ])],
           expect: 'M6-RT-ShutdownGate 违例',
@@ -11599,8 +11547,8 @@ try {
           id: 'm6-rt-claude-drain-assistant-freezes',
           entry: 'src/main/backends/claude.ts',
           file: 'claude.ts',
-          find: "          // 排水窗交权后未收到 init/task_notification 而直接迎来主助手发言：\n          // 必须对称退出后台等待态，恢复 CLI 进程与宿主回合看门狗预算，杜绝永久冻结\n          if (bgWaiting && bgTasks.size === 0) {\n            emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })\n            exitBgWait('settled')\n          }",
-          replacement: '          void bgWaiting',
+          find: "  // 排水窗交权后未收到 init/task_notification 而直接迎来主助手发言：\n  // 必须对称退出后台等待态，恢复 CLI 进程与宿主回合看门狗预算，杜绝永久冻结\n  if (bg.bgWaiting && bg.bgTasks.size === 0) {\n    settlement.emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })\n    bg.exitBgWait('settled')\n  }",
+          replacement: '  void bg.bgWaiting',
           expect: 'M6-RT-ClaudeDrainAssistantResumes 违例',
           suite: 'm6-rt-claude-drain-resume-and-bg-observer-symmetry',
           run: (mod) => runM6RtClaudeDrainAndBgObserver({ ClaudeMod: mod })
@@ -11659,8 +11607,8 @@ try {
           id: 'm6-rt-zcode-noise-renews',
           entry: 'src/main/backends/zcode.ts',
           file: 'zcode.ts',
-          find: "          const isNoisySessionEvent = type === 'session.titleUpdated' || type === 'streamRecovery.updated' || /heartbeat|ping/i.test(type)",
-          replacement: '          const isNoisySessionEvent = false',
+          find: "  const isNoisySessionEvent = type === 'session.titleUpdated' || type === 'streamRecovery.updated' || /heartbeat|ping/i.test(type)",
+          replacement: '  const isNoisySessionEvent = false',
           expect: 'M6-RT-ZcodeCallbackAndNoise 违例',
           suite: 'm6-rt-opencode-server-and-zcode-callback',
           run: (mod) => runM6RtOpencodeAndZcodeCallback({ ZcodeMod: mod })
@@ -11669,8 +11617,8 @@ try {
           id: 'm6-rt-zcode-callback-monitor-removed',
           entry: 'src/main/backends/zcode.ts',
           file: 'zcode.ts',
-          find: "        nextCallbackMonitor = startTurnMonitor({\n          scope: 'zcode-callback',",
-          replacement: "        nextCallbackMonitor = undefined; if (false) startTurnMonitor({\n          scope: 'zcode-callback',",
+          find: "  nextCallbackMonitor = monitor.startTurnMonitor({\n    scope: 'zcode-callback',",
+          replacement: "  nextCallbackMonitor = undefined; if (false) monitor.startTurnMonitor({\n    scope: 'zcode-callback',",
           expect: 'M6-RT-ZcodeCallbackAndNoise 违例',
           suite: 'm6-rt-opencode-server-and-zcode-callback',
           run: (mod) => runM6RtOpencodeAndZcodeCallback({ ZcodeMod: mod })
@@ -11719,8 +11667,8 @@ try {
           id: 'm6-r2-claude-empty-taskid-cancels-drain',
           entry: 'src/main/backends/claude.ts',
           file: 'claude.ts',
-          find: '          const taskId = jsonString(j.task_id)\n          // 缺失或空 task_id 的畸形帧不得撤排水窗或空挂载后台监测器（防后续空台账触顶/静默永久冻结）\n          if (!taskId) return\n          clearDrainTimer()',
-          replacement: '          const taskId = jsonString(j.task_id)\n          clearDrainTimer()',
+          find: '  const taskId = jsonString(j.task_id)\n  // 缺失或空 task_id 的畸形帧不得撤排水窗或空挂载后台监测器（防后续空台账触顶/静默永久冻结）\n  if (!taskId) return\n  bg.clearDrainTimer()',
+          replacement: '  const taskId = jsonString(j.task_id)\n  bg.clearDrainTimer()',
           expect: 'M6-R2-ClaudeEmptyTaskIdDrain 违例',
           suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
           run: (mod) => runM6R2Closure({ ClaudeMod: mod })
@@ -12789,13 +12737,18 @@ try {
 
         // 6) M7 全链收口审计回归：三组合根 6 类全 enforce、git.ts 零独立超时定时器、7 类内置策略齐备、稀疏写命令全带 gitPerfArgs(false)
         async function runM7AuditSuite() {
-          for (const rel of ['src/main/index.ts', 'src/main/sidecar-runtime.ts', 'src/main/runner.ts']) {
+          for (const rel of ['src/main/host-assembly.ts', 'src/main/runner.ts']) {
             const src = await readFile(path.resolve(rel), 'utf8')
             for (const kind of ["'child-task': 'enforce'", "'dispatch-ack': 'enforce'", "'background-task': 'enforce'", "turn: 'enforce'", "'tool-call': 'enforce'", "'worktree-build': 'enforce'"]) {
               assert.ok(src.includes(kind), `M7-Audit-CompositionRoot 违例：${rel} 缺少 ${kind}`)
             }
           }
-          const gitSrc = await readFile(path.resolve('src/main/git.ts'), 'utf8')
+          for (const rel of ['src/main/index.ts', 'src/main/sidecar-runtime.ts']) {
+            const src = await readFile(path.resolve(rel), 'utf8')
+            assert.ok(src.includes('createHostMonitorManager('), `M7-Audit-CompositionRoot 违例：${rel} 未经 createHostMonitorManager 创建监测器`)
+            assert.equal(src.includes('new MonitorManager'), false, `M7-Audit-CompositionRoot 违例：${rel} 不得自行 new MonitorManager`)
+          }
+          const gitSrc = (await Promise.all(moduleGroup('src/main/git.ts').map((file) => readFile(file, 'utf8')))).join('\n')
           assert.equal(gitSrc.includes('onTimeoutCheck'), false, 'M7-Audit-NoDualTimer 违例：git.ts 不得残留旧手写 onTimeoutCheck 定时器')
           for (const kind of ['child-task', 'dispatch-ack', 'background-task', 'turn', 'tool-call', 'worktree-build', 'external-process']) {
             assert.ok(m7MonitorMod.builtInStrategies[kind], `M7-Audit-Strategies 违例：builtInStrategies 缺少 ${kind}`)
@@ -15747,8 +15700,8 @@ try {
             file: 'git.ts',
             extraPlugins: [makeM7CpShimPlugin()],
             extraExternal: ['child_process', 'node:child_process'],
-            find: "        if (!rec.ok) {\n          const ownershipMismatch = rec.status === 'retained' && /generation|owner|pointer|detached|mismatch/i.test(rec.reason ?? '')",
-            replacement: "        if (false && !rec.ok) {\n          const ownershipMismatch = rec.status === 'retained' && /generation|owner|pointer|detached|mismatch/i.test(rec.reason ?? '')",
+            find: "        if (!rec.ok) {\n          const residue = [...(rec.residue ?? [`目录 ${wtPath}`])]",
+            replacement: "        if (false && !rec.ok) {\n          const residue = [...(rec.residue ?? [`目录 ${wtPath}`])]",
             expect: 'M7-R2-EvictOwnershipRefusalStopsBranchDelete 违例',
             suite: 'm7-r2-branch-and-merge-ownership-i16',
             run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10b')
@@ -15877,8 +15830,8 @@ try {
             id: 'm7-r2-followup-failed-drops-stage4-audit',
             entry: 'src/main/runner.ts',
             file: 'runner.ts',
-            find: "              emitWorktreeCleanupVerificationEvent({\n                manager: this.monitorManager,\n                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),\n                sourceMonitorId: reopened.monitorId,",
-            replacement: "              if (false) emitWorktreeCleanupVerificationEvent({\n                manager: this.monitorManager,\n                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),\n                sourceMonitorId: reopened.monitorId,",
+            find: "                onMonitorEvent: (event) => ports.emitHostMonitorEvent(taskId, event, runIdentity(claim)),\n                sourceMonitorId: failedTree.monitorId,",
+            replacement: "                sourceMonitorId: failedTree.monitorId,",
             expect: 'M7-R2-FollowUpFailedEmitsStage4Audit 违例',
             suite: 'm7-r2-followup-stage4-audit-and-bgwait-contract',
             run: (mod) => runM7RedTeamFollowUpAuditAndBgWaitContractSuite(mod.TaskRunner, m7GitMod, '12a')
@@ -16209,26 +16162,7 @@ try {
             run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14k')
           }
         ]
-        const makeM7Mutator = (mut) => {
-          const pairs = [[mut.find, mut.replacement], ...(mut.extraReplacements ?? [])]
-          return {
-            name: `mutate-${mut.id}`,
-            setup(builder) {
-              builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
-                const norm = args.path.replace(/\\/g, '/')
-                const matched = mut.file.includes('/') ? norm.endsWith(`/${mut.file}`) : path.basename(args.path) === mut.file
-                if (!matched) return undefined
-                let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
-                for (const [find, repl] of pairs) {
-                  const parts = src.split(find)
-                  if (parts.length !== 2) throw new Error(`变异锚点过期: ${mut.id} (${parts.length - 1} matches)`)
-                  src = parts.join(repl)
-                }
-                return { contents: src, loader: 'ts' }
-              })
-            }
-          }
-        }
+        const makeM7Mutator = (mut) => mutationPlugin(mut.id, mut.file, [[mut.find, mut.replacement], ...(mut.extraReplacements ?? [])])
         for (const mut of m7Mutations) {
           const mod = await m7Load(
             mut.entry,

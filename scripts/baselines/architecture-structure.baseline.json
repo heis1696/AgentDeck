@@ -1,0 +1,30 @@
+{
+  "note": "只许删条目或调低数字，不许为过检查而放宽。约定见 docs/ARCHITECTURE.md §14。",
+  "defaultMaxLines": 1000,
+  "maxLines": {
+    "src/main/runner.ts": 3900,
+    "src/main/inner-council.ts": 1600,
+    "src/renderer/src/components/task/TurnTimeline.tsx": 1700,
+    "src/main/index.ts": 1150,
+    "src/shared/types.ts": 1500,
+    "src/main/consult-service.ts": 1300,
+    "src/main/execution/child-spawner.ts": 1400,
+    "src/main/execution/execution-kernel.ts": 1400,
+    "src/main/git-ui/integration.ts": 1400,
+    "src/main/store.ts": 1400,
+    "src/main/auto-merge.ts": 1300,
+    "src/main/background-task-store.ts": 1300,
+    "src/main/borrow-service.ts": 1200,
+    "src/main/execution/feedback-store.ts": 1300,
+    "src/main/git-ui/sync.ts": 1300,
+    "src/main/execution/background-observer.ts": 1200,
+    "src/main/execution/worktree-build-monitor.ts": 1200,
+    "src/main/goal-controller.ts": 1200,
+    "src/renderer/src/components/WorkspaceContextPanel.tsx": 1200,
+    "src/main/backends/opencode-server.ts": 1100,
+    "src/main/issue-store.ts": 1100,
+    "src/renderer/src/components/Markdown.tsx": 1100,
+    "src/shared/contracts.ts": 1100
+  },
+  "runtimeCycleFiles": []
+}

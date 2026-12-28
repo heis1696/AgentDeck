@@ -7,24 +7,34 @@ import { IssueStore } from './issue-store'
 import { FamilyNoteStore } from './family-notes'
 import { GoalStore } from './goal-store'
 import { GoalController } from './goal-controller'
+import { createHostMonitorManager, createStageRelayHandler, hostGoalPorts, hostRunnerOptions, registerHostBackends, type HostWiringPoint } from './host-assembly'
 import { TaskService } from './task-service'
 import type { TaskCreateInput } from './task-service'
 import { TaskRunner } from './runner'
-import { MonitorManager, createSystemMonitorClock } from './execution/monitor'
+import type { MonitorManager } from './execution/monitor'
 import type { AgentBackend } from './backends/types'
-import { prepareManualTaskStart } from './handoff'
-import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
-import { createAgyBackend } from './backends/agy'
-import { createClaudeBackend } from './backends/claude'
-import { createCodexBackend } from './backends/codex'
-import { createDshBackend } from './backends/dsh'
-import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
-import { createOpencodeBackend } from './backends/opencode'
-import { createPiBackend } from './backends/pi'
-import { createWorkbuddyBackend } from './backends/workbuddy'
-import { createZcodeBackend } from './backends/zcode'
+import type { IssueRelayChannels } from './issue-relay'
 
 type SidecarAgent = { id: string; name: string; backend: string; role?: string; systemPrompt?: string; subordinates?: string[]; model?: string; presetId?: string; thinking?: AgentThinking; color?: string }
+
+/** sidecar 已接的接线点；其余必须在下表声明原因，漏写或多写过不了 typecheck */
+type SidecarWiring = 'attachTeam' | 'attachTaskService' | 'attachFamilyNotes' | 'attachContinue'
+
+export const SIDECAR_UNSUPPORTED_WIRING: Record<Exclude<HostWiringPoint, SidecarWiring>, string> = {
+  attachSharedDir: '不解析共享目录，避坑记忆、工作区开发规则与成员挂载的 MCP 不可用',
+  attachFallbackReportsDir: '没有托管报告兜底目录，写不进仓库的报告副本不落盘',
+  attachTeamEvolution: '名册只读，不支持团队自进化写回',
+  attachInnerCouncil: '没有脑内会议服务',
+  attachConsultService: '专项咨询需要界面倒计时确认，没有界面通道',
+  attachBorrowService: '编外借调需要人工审批，没有界面通道',
+  attachPresets: '不读取 API 预设，成员引用的连接覆盖不生效',
+  attachTriage: '没有后台思考分诊器',
+  attachConsult: '没有办公室会话注册表，无法解析咨询对象',
+  attachInvestigate: '不开放只读调查',
+  attachMeetingGuard: '没有会议控制器，无会议准入可查',
+  attachMeetingsLookup: '没有会议控制器，会议成员家族经任务记录回溯',
+  attachIssueOps: '审核裁决、评审记录与 Issue 评论口只在主进程装配'
+}
 
 function readJson(file: string): unknown {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
@@ -81,42 +91,15 @@ export class SidecarRuntime {
     // projection retries. This also makes startup resilient to a transient
     // write/fsync/rename failure in the projection file.
     this.issueStore.syncEventually(this.store.list())
-    const backends = new Map<string, AgentBackend>([
-      ['agy', createAgyBackend()],
-      ['claude', createClaudeBackend()],
-      ['codex', createCodexBackend()],
-      ['dsh', createDshBackend(
-        () => ({ dshPath: this.settings.dshPath }),
-        // 凭证桥接的老格式投影含密钥，落应用数据目录（不进可入库同步的共享目录）
-        () => resolveDshCredentialsBridge({ dir: this.userDataDir })
-      )],
-      ['opencode', createOpencodeBackend()],
-      ['pi', createPiBackend()],
-      ['workbuddy', createWorkbuddyBackend()],
-      ['zcode', createZcodeBackend(() => ({ nodePath: this.settings.nodePath, zcodePath: this.settings.zcodePath }))]
-    ])
-    this.taskService = new TaskService({ store: this.store, issueStore: this.issueStore, getAgent: (id) => this.agents.find((agent) => agent.id === id) })
-    this.monitorManager = new MonitorManager({
-      clock: createSystemMonitorClock(),
-      hostInstanceId: 'sidecar',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce', 'worktree-build': 'enforce' } }
+    const backends = new Map<string, AgentBackend>()
+    registerHostBackends(backends, {
+      zcodePaths: () => ({ nodePath: this.settings.nodePath, zcodePath: this.settings.zcodePath }),
+      dshPaths: () => ({ dshPath: this.settings.dshPath }),
+      dshCredentialsDir: () => this.userDataDir
     })
-    this.runner = new TaskRunner(this.store, backends, () => ({
-      concurrency: this.settings.concurrency,
-      mode: this.settings.mode,
-      notify: this.settings.notifyOnDone,
-      workerConcurrency: this.settings.workerConcurrency,
-      turnIdleTimeoutMs: this.settings.turnIdleTimeoutMs,
-      permissionTimeoutMs: this.settings.permissionTimeoutMs,
-      maxRetryAttempts: this.settings.maxRetryAttempts,
-      retryBackoffMs: this.settings.retryBackoffMs,
-      maxHandoffChain: this.settings.maxHandoffChain,
-      delegateMaxRounds: this.settings.delegateMaxRounds,
-      delegateMaxTotalRounds: this.settings.delegateMaxTotalRounds,
-      delegateMaxDepth: this.settings.delegateMaxDepth,
-      doomLoopThreshold: this.settings.doomLoopThreshold,
-      autoMergeToBase: this.settings.autoMergeToBase ?? true
-    }), (task) => this.onTaskChanged(task), {
+    this.taskService = new TaskService({ store: this.store, issueStore: this.issueStore, getAgent: (id) => this.agents.find((agent) => agent.id === id) })
+    this.monitorManager = createHostMonitorManager('sidecar')
+    this.runner = new TaskRunner(this.store, backends, () => hostRunnerOptions(this.settings), (task) => this.onTaskChanged(task), {
       monitorManager: this.monitorManager,
       backgroundTaskStore: this.backgroundTaskStore,
       send: () => {},
@@ -129,46 +112,16 @@ export class SidecarRuntime {
     this.familyNotes = new FamilyNoteStore(userDataDir)
     this.runner.attachFamilyNotes(this.familyNotes)
     this.goalController = new GoalController(this.goalStore = new GoalStore(userDataDir), {
-      createTask: (input) => this.taskService.createTask({ title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend, agentId: input.agentId, ...(input.thinking ? { thinking: input.thinking } : {}), ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}), ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}), issueId: input.issueId, goalId: input.goalId, phaseIndex: input.phaseIndex, dedupeKey: input.dedupeKey, startNow: input.startNow }, input.trigger),
+      ...hostGoalPorts({ taskService: this.taskService, store: this.store, runner: this.runner, getAgents: () => this.agents, getSettings: () => this.settings })
+    })
+    this.runner.attachContinue(createStageRelayHandler({
+      store: this.store,
+      taskService: this.taskService,
       enqueueTask: (task) => this.runner.enqueue(task),
-      startTask: (task) => prepareManualTaskStart(this.store, task.id) ?? this.store.get(task.id) ?? task,
-      cancelTask: (taskId) => this.runner.cancel(taskId),
-      listTasks: () => this.store.list(),
-      continueTask: (taskId, content, opts) => this.runner.followUp(taskId, content, opts ? {
-        ...(opts.thinking ? { thinking: opts.thinking } : {}),
-        ...(opts.thinkingSource ? { thinkingSource: opts.thinkingSource } : {}),
-        ...(opts.thinkingReason ? { thinkingReason: opts.thinkingReason } : {})
-      } : undefined),
-      isAutoThinking: (agentId) => !!agentId && this.agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
-      maxRetryAttempts: () => this.settings.maxRetryAttempts
-    })
-    this.runner.attachContinue(({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason }) => {
-      const source = this.store.get(sourceTaskId)
-      const resolved = this.taskService.resolveHandoffTask({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason })
-      if (!resolved) return null
-      const { task, created } = resolved
-      if (!created) {
-        this.onTaskChanged(task)
-        return task
-      }
-      if (!task.parked && task.status === 'queued') this.runner.enqueue(task)
-      else this.onTaskChanged(task)
-      // 与主进程接线（index.ts attachContinue）对齐：停放的后继对用户是隐形的
-      // （调度泵与重启对账都跳过 parked），sidecar 又没有 notifyTaskChanged 推送通道——
-      // 落一条 Issue 评论把"等你启动"喊到用户看得到的地方，只在新建时追加。
-      // 停放通知走统一中继：评论未送达（Issue 不存在）降级为后继任务事件留痕（落盘即证据）。
-      if (task.parked && task.issueId) {
-        const firstLine = task.prompt.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? task.title
-        relayIssueCommentOrEvent(this.issueRelay, {
-          issueId: task.issueId,
-          taskId: task.id,
-          comment: `⏸ 阶段接力已备好：${firstLine.slice(0, 80)}——下一阶段在等你启动（打开该 Issue 的最新执行，点「▶ 启动」）`,
-          fallbackEventText: `⚠ 停放通知未送达（Issue 不存在）：阶段接力已备好，等用户启动`,
-          author: { type: 'agent', id: source?.agentId ?? 'relay' }
-        })
-      }
-      return task
-    })
+      // 调用时再取 onTaskChanged；sidecar 没有界面推送通道
+      notifyTaskChanged: (task) => this.onTaskChanged(task),
+      issueRelay: this.issueRelay
+    }))
   }
 
   private get issueRelay(): IssueRelayChannels {

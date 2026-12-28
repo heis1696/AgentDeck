@@ -128,10 +128,16 @@ const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|已先行回
 const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh|pi|workbuddy)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
 
+/** 要单独画卡片的协作动作。正文审核在回复里已有标记，按普通状态留在原回合。 */
+function cardAction(event: TaskEvent): ProtocolActionData | null {
+  const action = extractProtocolAction(event)
+  return action?.kind === 'review' && action.fromText ? null : action
+}
+
 // final 后这些事件可以单独开轮，但仍可能在收尾上一轮的监测。
 function isCleanupStart(event: TaskEvent): boolean {
   if (event.kind === 'user') return false
-  if (extractProtocolAction(event)) return true
+  if (cardAction(event)) return true
   if (event.kind === 'status') {
     return !isFeedbackBoundaryEvent(event) && !FEEDBACK_TURN_RE.test(event.text ?? '') && CLI_TURN_INIT_RE.test(event.text ?? '')
   }
@@ -465,7 +471,7 @@ function buildTurnsIndexed(
       open(event.text ?? '', event.seq, eventIndex, validTs(event.ts), extractRequestSpanStamp(event))
       continue
     }
-    const protocolAction = extractProtocolAction(event)
+    const protocolAction = cardAction(event)
     if (event.kind === 'status' && !protocolAction && (isFeedbackBoundaryEvent(event) || FEEDBACK_TURN_RE.test(event.text ?? ''))) {
       if (current && (current.items.length > 0 || current.done)) {
         closeText(current)
@@ -644,7 +650,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
           let appendedActionFlip = false
           if (dedupeXmlDelegates === undefined && !prev.hasStructuredAction) {
             for (let i = prev.eventLength; i < events.length; i++) {
-              if (extractProtocolAction(events[i])) {
+              if (cardAction(events[i])) {
                 appendedActionFlip = true
                 break
               }

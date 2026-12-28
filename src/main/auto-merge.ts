@@ -17,13 +17,13 @@ import {
   mergeBranchInto,
   mergeBranchIntoWorkdir,
   probeCurrentBranch,
-  reclaimWorktree,
   resolveRepositoryRoot,
   runGit,
   sameWorktreePath,
   worktreeInPool,
   worktreeOwnerTaskId
 } from './git'
+import { isWorktreeTransferred, returnWorktree, withCleanupResult } from './worktree-return'
 
 /** 单次审核 pass / 收尾兜底自动合入的结果（既回传 MCP submit_review，也用于时间线与最终汇总） */
 export interface ReviewMergeOutcome {
@@ -322,7 +322,7 @@ async function mergeChildToBaseExclusive(
   },
   lockedDir: string
 ): Promise<ReviewMergeOutcome> {
-  const { store, pushTask, note, releaseWorktreeSessions } = ports
+  const { store, pushTask, note } = ports
   const { leaderTaskId, childId, seq, expectedLeader, expectedChild, trigger, isActive } = input
 
   if (!isActive()) return { status: 'failed', message: '领队运行已失效，跳过合并' }
@@ -646,21 +646,13 @@ async function mergeChildToBaseExclusive(
       let treeTransferred = false
       let cleanupOk = true
       if (childOwnsItsWorktree(leader, child) && !earlyPooled && !terminalReclaimed) {
-        const reclaimed = await reclaimWorktree(child.workdir, {
-          repool: true,
-          expectedOwnerTaskId: child.id,
-          beforeReclaim: releaseWorktreeSessions ? (wd) => releaseWorktreeSessions(wd) : undefined,
-          ...(child.worktree?.generationId ? { expectedGenerationId: child.worktree.generationId } : {})
-        })
+        const reclaimed = await returnWorktree({ path: child.workdir, ownerTaskId: child.id, generationId: child.worktree?.generationId }, ports)
         if (!isActive()) return { status: 'failed', message: '领队运行已失效' }
-        treeTransferred = !reclaimed.ok && reclaimed.status === 'retained' && (reclaimed.reason ?? '').includes('ownership changed')
+        treeTransferred = isWorktreeTransferred(reclaimed)
         if (!treeTransferred && child.worktree) {
           store.updateIf(childId, childOpExpected, {
             worktree: {
-              ...child.worktree,
-              cleanupStatus: reclaimed.status,
-              ...(reclaimed.reason ? { cleanupReason: reclaimed.reason } : {}),
-              ...(reclaimed.ok ? { cleanedAt: Date.now() } : {}),
+              ...withCleanupResult(child.worktree, reclaimed),
               ...(mergedBranches.size > 0 && !fallbackDirtyTriggered ? { mergedIntoBranch: baseBranch, mergedAt: Date.now() } : {})
             }
           })
@@ -829,7 +821,7 @@ async function mergeTaskIntegrationToBaseLocked(
   lockedRepoDir: string,
   options: TaskMergeToBaseOptions
 ): Promise<TaskMergeToBaseExtendedResult> {
-  const { store, pushTask, note, releaseWorktreeSessions } = ports
+  const { store, pushTask, note } = ports
   const task = store.get(taskId)
   if (!task) return { ok: false, error: '任务不存在' }
   if (task.status === 'running' || task.status === 'queued') {
@@ -1068,12 +1060,7 @@ async function mergeTaskIntegrationToBaseLocked(
           && task.worktree.path
           && !sameWorktreePath(task.worktree.path, repoDir)
         ) {
-          const reclaimed = await reclaimWorktree(task.worktree.path, {
-            repool: true,
-            expectedOwnerTaskId: task.worktree.ownerTaskId || task.id,
-            beforeReclaim: releaseWorktreeSessions ? (wd) => releaseWorktreeSessions(wd) : undefined,
-            ...(task.worktree.generationId ? { expectedGenerationId: task.worktree.generationId } : {})
-          }).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
+          const reclaimed = await returnWorktree({ ...task.worktree, ownerTaskId: task.worktree.ownerTaskId || task.id }, ports).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
           if (reclaimed.ok) {
             integratedTreeToReset = { path: task.worktree.path, generationId: task.worktree.generationId }
             await deleteSourceBranch()
@@ -1091,12 +1078,7 @@ async function mergeTaskIntegrationToBaseLocked(
             && !worktreeInPool(repoDir, ownerChild.worktree.path)
             && fs.existsSync(ownerChild.worktree.path)
           ) {
-            const childReclaimed = await reclaimWorktree(ownerChild.worktree.path, {
-              repool: true,
-              expectedOwnerTaskId: ownerChild.worktree.ownerTaskId || ownerChild.id,
-              beforeReclaim: releaseWorktreeSessions ? (wd) => releaseWorktreeSessions(wd) : undefined,
-              ...(ownerChild.worktree.generationId ? { expectedGenerationId: ownerChild.worktree.generationId } : {})
-            }).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
+            const childReclaimed = await returnWorktree({ ...ownerChild.worktree, ownerTaskId: ownerChild.worktree.ownerTaskId || ownerChild.id }, ports).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
             if (!childReclaimed.ok) {
               failDirty = true
               failureReasons.push(`子单来源工作树回收失败（${childReclaimed.reason || childReclaimed.status}），分支与现场已保留`)

@@ -4,9 +4,9 @@
 import { parseFrontmatter } from './skills'
 import type { Agent } from './agents'
 import type { AgentDraft, ImportResult } from '../shared/forge'
+import { stripProtocolTags } from '../shared/protocol-tags'
 
 /** 派发协议标记：导入内容来自任意来源，进系统提示词前剥离（与 agent-forge 同款规则） */
-const DISPATCH_TAG_RE = /<\/?(?:delegate|consult|continue|round|review)\b[^>]*>/gi
 
 /** agentdeck Agent → subagent Markdown（description 由 role/note 拼合；无人设的锻造师不参与导出） */
 export function serializeAgentMarkdown(agent: Agent): string {
@@ -28,10 +28,10 @@ export function serializeAgentMarkdown(agent: Agent): string {
 export function parseAgentMarkdown(raw: string): ImportResult {
   const { data, body } = parseFrontmatter(raw)
   const name = (data.name ?? '').trim().slice(0, 32)
-  const systemPrompt = body.replace(DISPATCH_TAG_RE, '').trim().slice(0, 4000)
+  const systemPrompt = stripProtocolTags(body).trim().slice(0, 4000)
   if (!name) return { ok: false, error: 'frontmatter 缺少 name（不是合法的 subagent 文件）' }
   if (!systemPrompt) return { ok: false, error: '正文为空——subagent 正文应为人设 system prompt' }
-  const note = (data.description ?? '').replace(DISPATCH_TAG_RE, '').trim().slice(0, 200)
+  const note = stripProtocolTags(data.description ?? '').trim().slice(0, 200)
   const model = (data.model ?? '').trim().slice(0, 64)
   const color = (data.color ?? '').trim()
   const draft: AgentDraft = {

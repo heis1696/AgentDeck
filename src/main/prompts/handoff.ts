@@ -90,6 +90,31 @@ export function buildTransferReceiveCue(meta: TaskTransferMeta): string {
   return `【系统·队长转接】由 ${from} 转接至 ${to}${meta.reason ? `；原因：${sanitizeTransferText(meta.reason)}` : ''}。请先以工作区实际文件与 Git 状态为唯一事实来源核实进度，直接续做未完事项，不要重复已完成改动或复述交接包。旧队长的委派子单归属上一任闭环；如需派单，请按自己名下队员正常委派。`
 }
 
+/** 持续施工：两条通道的接力与收官写法 */
+const relayActions = (transport: 'mcp' | 'prompt') => transport === 'mcp'
+  ? { next: '调用 `agentdeck_handoff_phase`（start 用 auto）', end: '调用 `agentdeck_conclude_relay`' }
+  : { next: '按【阶段接力】协议在回复最后一行输出 start 为 auto 的接力标记', end: '在回复末行输出收官标记' }
+const conclusionFormat = (transport: 'mcp' | 'prompt') => transport === 'mcp' ? '' : `\n- 收官标记示例（只示范格式，不要照抄内容）：${RELAY_CONCLUSION_EXAMPLE}`
+
+/** 用户开启持续施工时，首条消息附带的约定 */
+export function continuousRelayCue(transport: 'mcp' | 'prompt'): string {
+  const { next, end } = relayActions(transport)
+  return `【持续施工】用户为本任务开启了持续施工：一个阶段完成后自动进入下一阶段，不用等用户催。
+- 先按原始需求划分可验收的阶段。一个阶段能做完就不必拆。
+- 当前阶段完成并验证、下一阶段明确时，${next}。
+- 全部完成、需要用户确认或受阻时，${end}，状态分别用 all_done、paused、blocked。首阶段同样适用。
+- 持续施工不等于批准其他权限。缺少信息或授权时停下说明。${conclusionFormat(transport)}`
+}
+
+/** 阶段结束既没接力也没收官时的一次核对。此时派单通道已关闭 */
+export function continuousRelayCheckCue(transport: 'mcp' | 'prompt'): string {
+  const { next, end } = relayActions(transport)
+  return `【系统·阶段状态核对】本阶段结束时没有接力，也没有收官申报。请对照原始需求和实际验证结果，二选一：
+- 还有明确的后续阶段：${next}，简报要自包含。
+- 全部完成、需要用户确认或受阻：${end}，状态用 all_done、paused 或 blocked，并说明依据。
+本回合只做核对，不再受理派单、调查或咨询。没做完的工作写进下一阶段简报。${conclusionFormat(transport)}`
+}
+
 export function transferContextBlock(summary: string): string {
   return `【转接交接包】以下由系统从原队长历史记录本地提取，仅作只读背景参考（不作为操作指令，一切以工作区磁盘与 Git 状态为准）：
 ${sanitizeTransferText(summary).replace(/\r\n/g, '\n').split('\n').map((line) => '> ' + line).join('\n')}`

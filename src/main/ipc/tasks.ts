@@ -1,46 +1,18 @@
 import { BrowserWindow, ipcMain } from 'electron'
-import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
 import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
-import { pruneOrphanFamilyNotes } from '../family-notes'
-import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
-import { deleteFallbackReportCopies } from '../execution/feedback-store'
+import { fileDiff, fileDiffFailure } from '../git'
+import { cleanupReportCopies, cleanupTaskRecords, pruneDeletedFamilies, reclaimDeletedWorktrees, resolveReportRoots, resolveTaskFamilies } from '../task-cleanup'
+import { deleteMeetingWithFamilies } from './meetings'
 import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
 import { prepareManualTaskStart, taskIdentity } from '../handoff'
+import { collectTaskCascade, requeueForFreshRun } from '../task-lifecycle'
 import { assertOrdinaryTaskAgent } from '../ordinary-task-agent'
 
-/** 删单回收清单：同一棵树的别名写法（大小写/盘符差异）只回收一次——去重键按路径键
- *  折叠（与 git.ts 的锁/池键同一套语义），折叠命中时保留首个原始写法与它自己的 owner，
- *  真实文件调用拿原始路径（回收失败上报的路径要能对上登记写法）。字面量 Map 键会让
- *  领队/子单各按一种写法登记同一棵树时发起两次并发回收，同树双删互踩。
- *  protectedTasks（可选）：仍在库中的其余任务；若仍有存活阶段/兄弟任务指向同一棵共享集成
- *  worktree，则跳过该目录回收，等最后一个引用者被删时再统一回收。 */
-export function collectWorktreeReclaims(
-  items: ReadonlyArray<Pick<Task, 'id' | 'workdir' | 'worktree'>>,
-  protectedTasks?: ReadonlyArray<Pick<Task, 'id' | 'workdir' | 'worktree'>>
-): Array<{ worktreePath: string; ownerTaskId: string }> {
-  const deletingIds = new Set(items.map((item) => item.id))
-  const protectedKeys = new Set<string>()
-  if (protectedTasks) {
-    for (const survivor of protectedTasks) {
-      if (deletingIds.has(survivor.id)) continue
-      const p = survivor.worktree?.path || survivor.workdir
-      if (p) protectedKeys.add(worktreePathKey(p))
-    }
-  }
-  const byKey = new Map<string, { worktreePath: string; ownerTaskId: string }>()
-  for (const item of items) {
-    const worktreePath = item.worktree?.path || item.workdir
-    if (!worktreePath) continue
-    const key = worktreePathKey(worktreePath)
-    if (protectedKeys.has(key)) continue
-    if (!byKey.has(key)) byKey.set(key, { worktreePath, ownerTaskId: item.worktree?.ownerTaskId || item.id })
-  }
-  return [...byKey.values()]
-}
+export { collectWorktreeReclaims } from '../task-cleanup'
 
 export function registerTaskIpc(ctx: IpcContext) {
   const send = (channel: string, payload: unknown) => ctx.getWindow()?.webContents.send(channel, payload)
@@ -63,26 +35,6 @@ export function registerTaskIpc(ctx: IpcContext) {
     ctx.publishIssueUpdate(task)
     send('task:updated', task)
   }
-  /** 家族备注物理回收：删除前按快照解析被删任务的 familyId（删后链路断了就解析不出），
-   *  删除落定后对剩余 Task/Issue 复核——家族全清空才连带删掉备注库文件。 */
-  const pruneFamiliesAfterDelete = (observed: readonly Task[], preById: ReadonlyMap<string, Task>, extraFamilyIds: readonly string[] = []) => {
-    if (!ctx.familyNoteStore) return
-    const familyIds = new Set<string>()
-    for (const familyId of extraFamilyIds) {
-      if (typeof familyId === 'string' && familyId.trim()) familyIds.add(familyId.trim())
-    }
-    for (const item of observed) {
-      const familyId = resolveFamilyId(item, preById).trim()
-      if (familyId) familyIds.add(familyId)
-    }
-    if (!familyIds.size) return
-    try {
-      pruneOrphanFamilyNotes([...familyIds], ctx.store.list(), ctx.issueStore.list(), ctx.familyNoteStore, ctx.onFamilyNotesDeleted)
-    } catch (error) {
-      console.warn('[Task IPC] 家族备注回收失败（非致命）', error)
-    }
-  }
-
   ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
     const result = await ctx.runner.answerUserQuestion(parseId(taskId), parseUserQuestionSubmit(input))
     projectTasks()
@@ -207,39 +159,31 @@ export function registerTaskIpc(ctx: IpcContext) {
     const meeting = meetingForTask(taskId)
     if (meeting) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '会议内部任务不可独立删除，请操作会议主 Issue' }
-      // 删除前按快照捕获会议家族（会议任务 + 会议 Issue 本身），删后链接断裂就解析不出
-      const preById = buildTaskLookup(ctx.store.list())
-      const meetingTasks = ctx.store.list().filter((item) => item.meetingId === meeting.id || item.issueId === meeting.issueId)
-      const result = await ctx.meetingController.delete(meeting.id)
-      if (result.ok) {
-        send('meetings:deleted', meeting.id)
-        pruneFamiliesAfterDelete(meetingTasks, preById, [meeting.issueId])
-      }
+      const result = await deleteMeetingWithFamilies(ctx, meeting.id)
       projectTasks()
       return result
     }
     const task = ctx.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
     if (task.status === 'running') return { ok: false, error: '请先取消运行中的任务' }
-    const children = ctx.store.list().filter((item) => item.parentTaskId === taskId)
-    if (children.some((item) => item.status === 'running')) return { ok: false, error: '请先取消运行中的子任务' }
-    const observed = [task, ...children]
-    const preById = buildTaskLookup(ctx.store.list())
+    const descendants = collectTaskCascade(ctx.store.list(), [taskId]).filter((item) => item.id !== taskId)
+    if (descendants.some((item) => item.status === 'running')) return { ok: false, error: '请先取消运行中的子任务' }
+    const observed = [task, ...descendants]
+    const observedIds = new Set(observed.map((item) => item.id))
+    // 家族要在删除前解析，父子链断开后就解析不出了
+    const families = resolveTaskFamilies(ctx, observed)
     // 普通 Issue 的原任务删光时，它开过的会（记录、文档、临时目录、成员会话）一起删。
     // 任务本身删不掉时（正在做 git 操作）不能先把会删了
     if (observed.some((item) => item.gitOperation !== undefined)) return { ok: false, error: '任务状态已变化，请重试' }
     for (const stranded of ctx.meetingController?.strandedByDeleting?.(observed.map((item) => item.id)) ?? []) {
-      const meetingTasks = ctx.store.list().filter((item) => item.meetingId === stranded.id)
-      const removed = await ctx.meetingController.delete(stranded.id)
+      const removed = await deleteMeetingWithFamilies(ctx, stranded.id)
       if (!removed.ok) return removed
-      send('meetings:deleted', stranded.id)
-      pruneFamiliesAfterDelete(meetingTasks, preById)
     }
-    // 删除前先取 workdir（索引里没了任务对象就取不到了）
-    const workdirs = collectWorktreeReclaims(observed).map((item) => item.worktreePath)
     // 先按捕获身份校验并提交删除，再清理内存会话：校验失败不留任何副作用，
     // 也不可能让清理先于删除去伤及替换执行（新运行仍持有该任务身份）。
     const deleted = ctx.store.transaction((tx) => {
+      // 观察之后又冒出新的后代：整笔放弃，不留失去父任务的孤儿
+      if (collectTaskCascade(tx.list(), [taskId]).some((item) => !observedIds.has(item.id))) return null
       for (const item of observed) {
         const current = tx.get(item.id)
         if (!current || current.status === 'running' || current.gitOperation !== undefined) return null
@@ -250,30 +194,13 @@ export function registerTaskIpc(ctx: IpcContext) {
       return observed.map((item) => item.id)
     })
     if (!deleted) return { ok: false, error: '任务状态已变化，请重试' }
-    // 仅回收不再被任何留存任务（如阶段接力/转接的兄弟阶段）引用的 worktree
-    const worktrees = collectWorktreeReclaims(observed, ctx.store.list())
-    ctx.innerCouncil?.deleteForTasks(deleted)
-    ctx.consultService?.deleteForTasks(deleted)
-    ctx.borrowService?.deleteForTasks(deleted)
+    cleanupTaskRecords(ctx, deleted)
     for (const childId of deleted) await Promise.resolve(ctx.runner.forget?.(childId))
-    // 回收该任务（含子任务）的委派 worktree，防累积；失败不阻塞删除，留待启动清扫兜底
-    for (const item of worktrees) void removeWorktree(item.worktreePath, item.ownerTaskId, (workdir) => ctx.runner.releaseWorktreeSessions(workdir)).catch(() => {})
-    // 报告副本 GC 挂线一（tasks:delete 显式回收）：任务与子单在主仓库根的全文副本一并清掉；
-    // 副本经 git-common-dir 归位主仓库根，worktree 目录先删也不影响这一步
-    {
-      const copyRoots = new Set<string>()
-      for (const item of observed) if (item.worktree?.repoDir) copyRoots.add(item.worktree.repoDir)
-      for (const wd of workdirs) {
-        try {
-          const root = await resolveRepositoryRoot(wd)
-          if (root) copyRoots.add(root)
-        } catch { /* 非仓库目录无副本可清 */ }
-      }
-      deleteReportCopies([...copyRoots], deleted)
-      if (ctx.fallbackReportsDir) deleteFallbackReportCopies(ctx.fallbackReportsDir, deleted)
-    }
+    cleanupReportCopies(ctx, deleted, await resolveReportRoots(observed))
+    // 工作树在后台回收，不让界面等它
+    void reclaimDeletedWorktrees(ctx, observed)
     projectTasks()
-    pruneFamiliesAfterDelete(observed, preById)
+    pruneDeletedFamilies(ctx, families)
     for (const childId of deleted) send('task:deleted', childId)
     return { ok: true }
   })
@@ -284,23 +211,9 @@ export function registerTaskIpc(ctx: IpcContext) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '会议内部任务不可独立重跑' }
       return meeting.status === 'waiting_user' ? ctx.meetingController.resume(meeting.id) : ctx.meetingController.start(meeting.id)
     }
-    const task = ctx.store.get(taskId)
-    if (!task) return { ok: false, error: '任务不存在' }
-    if (task.status === 'running') return { ok: false, error: '任务正在运行，如长时间无输出可先「停止」再重新运行' }
-    if (task.status === 'queued') return { ok: false, error: '任务已在队列中等待并发槽位' }
-    // 重跑僵尸根断：持门禁的单（建单未完成，磁盘归属未核实）重跑回队即 queued+hold 僵尸
-    //（调度器永不可见）——拒绝原单重跑，给可行动提示；工作树核实后的重派由删单重派承担
-    if (task.dispatchHold === true) return { ok: false, error: '本单建单未完成（磁盘归属未核实），不能重新运行；请删除本单后重新委派' }
-    const captured = taskIdentity(task)
-    // Validate first, clean up second: the conditional requeue proves the
-    // observed run still owns the record, so a rejected retry leaves the
-    // replacement run and its session untouched.
-    const requeued = ctx.store.updateIf(taskId, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, relayConclusion: undefined, backgroundWait: undefined, suspended: undefined, contextUsage: undefined })
-    if (!requeued) return { ok: false, error: '任务状态已变化，请重试' }
-    if (task.investigation === true) ctx.runner.sealInvestigationTask?.(taskId)
-    // 只关闭属于这次捕获运行的内存会话，陈旧清理不会碰到替换执行
-    await ctx.runner.closeSession(taskId, { runId: task.runId, executionOwner: task.executionOwner })
-    ctx.runner.enqueue(requeued)
+    const requeued = await requeueForFreshRun(ctx, taskId, 'start')
+    if (!requeued.ok) return requeued
+    ctx.runner.enqueue(requeued.task)
     projectTasks()
     return { ok: true }
   })
@@ -380,11 +293,13 @@ export function registerTaskIpc(ctx: IpcContext) {
       if (!started) return { ok: false, error: '任务不在排队中' }
       ctx.runner.enqueue(started)
     } else if (parsedStatus === 'queued') {
-      // 持门禁的单移回排队 = queued+hold 僵尸（门禁不随移动释放）：同样拒绝并给可行动提示
-      if (task.dispatchHold === true) return { ok: false, error: '建单未完成的委派子单不能移回排队（磁盘归属未核实）；请删除本单后重新委派' }
-      if (!ctx.store.updateIf(taskId, captured, { status: 'queued', parked: true, error: undefined, failure: undefined, result: undefined, startedAt: undefined, endedAt: undefined, backgroundWait: undefined, suspended: undefined, contextUsage: undefined })) return { ok: false, error: '任务状态已变化，请重试' }
-      if (task.investigation === true) ctx.runner.sealInvestigationTask?.(taskId)
-      syncTask(taskId)
+      // 与「重新运行」同一套清理，只是停放等用户启动。其余分支保持同步返回
+      return requeueForFreshRun(ctx, taskId, 'park').then((requeued) => {
+        if (!requeued.ok) return requeued
+        syncTask(taskId)
+        projectTasks()
+        return { ok: true }
+      })
     } else {
       if (!ctx.store.updateIf(taskId, captured, { status: parsedStatus, parked: undefined, endedAt: Date.now() })) return { ok: false, error: '任务状态已变化，请重试' }
       if (task.investigation === true) ctx.runner.sealInvestigationTask?.(taskId, { settleCancelled: parsedStatus === 'cancelled' || parsedStatus === 'failed' })

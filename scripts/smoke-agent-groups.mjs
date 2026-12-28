@@ -334,6 +334,15 @@ try {
   fs.writeFileSync(path.join(fixtureDir, 'agents.json'), JSON.stringify([{ id: 'x', name: '坏条目', backend: 'no-such-backend' }]))
   const corruptLoaded = agentsMod.loadAgents()
   check(corruptLoaded.length === agentsMod.defaultAgents().length && corruptLoaded.some((a) => a.id === 'ag_claude'), '条目全部无效的存档按损坏处理，回退完整默认队伍')
+  const copies = () => fs.readdirSync(fixtureDir).filter((name) => name.startsWith('agents.json.corrupt-'))
+  fs.writeFileSync(path.join(fixtureDir, 'agents.json'), '[{"id":"half')
+  const copiesBefore = copies().length
+  agentsMod.loadAgents()
+  agentsMod.loadAgents()
+  check(copies().length === copiesBefore + 1, '写了一半的存档只留一份副本，重复启动不增加')
+  agentsMod.saveAgents(agentsMod.defaultAgents())
+  check(copies().some((name) => fs.readFileSync(path.join(fixtureDir, name), 'utf8') === '[{"id":"half'), '回退默认队伍并再次保存后，原内容仍可找回')
+  check(!fs.readdirSync(fixtureDir).some((name) => name.endsWith('.tmp')), '保存不残留临时文件')
 
   if (failures > 0) {
     console.log(`\n${failures} 项断言失败`)

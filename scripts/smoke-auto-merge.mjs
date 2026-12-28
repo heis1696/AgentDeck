@@ -1195,7 +1195,7 @@ try {
         setup(b) {
           b.onResolve({ filter: /^\.\/git$/ }, (args) => {
             if (args.namespace === 'reclaim-shim') return { path: path.join(root, 'src/main/git.ts') }
-            if (args.importer.endsWith('auto-merge.ts')) return { path: 'reclaim-git-shim', namespace: 'reclaim-shim' }
+            if (args.importer.endsWith('worktree-return.ts')) return { path: 'reclaim-git-shim', namespace: 'reclaim-shim' }
             return null
           })
           b.onLoad({ filter: /.*/, namespace: 'reclaim-shim' }, () => ({

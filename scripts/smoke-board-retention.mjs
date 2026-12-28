@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { moduleGroup } from './lib/source-mutation.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-board-retention-'))
@@ -29,7 +30,7 @@ try {
   // 失败/取消的看板卡片必须有就地重跑入口（zcode 输出超限实战：只能点进详情才能重跑）；
   // 会议卡片是「从失败处继续」（保留轮次/发言/成员会话续跑）——与普通任务的清会话重跑
   // 语义不同，命名不得歧义（用户实战误以为会议重启=从头开始而不敢点）
-  const boardSource = fs.readFileSync(path.join(root, 'src/renderer/src/components/BoardView.tsx'), 'utf8')
+  const boardSource = moduleGroup('components/BoardView.tsx', root).map((file) => fs.readFileSync(file, 'utf8')).join('\n')
   assert.match(boardSource, /!navigationOnly && \(task\.status === 'failed' \|\| task\.status === 'cancelled'\)[\s\S]{0,500}retryTask\(task\.id\)/, 'failed and cancelled board cards expose an in-place rerun wired to tasks:retry')
   assert.match(boardSource, /meeting\.status === 'failed'[\s\S]{0,400}continueMeeting\(meeting\.id, task\.id\)/, 'failed meeting cards expose continue-from-failure wired to meetings:start')
   assert.match(boardSource, /meeting \? '从失败处继续' : '重新运行'/, 'meeting cards label the action continue-from-failure, not ambiguous restart (icon rendered separately as RotateCw)')

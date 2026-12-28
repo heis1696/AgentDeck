@@ -8,7 +8,7 @@ import type { BorrowCall } from '../../shared/borrow'
 import type { RelayConclusionInput } from '../../shared/family'
 import type { TaskExpectation } from '../store'
 import type { BackendTurnEndReason } from '../backends/types'
-import type { ConsultCall, ContinueCall, InvestigateCall, ReviewCall, RoundNote } from '../delegate'
+import type { ConsultCall, ContinueCall, InvestigateCall, ReviewCall, RoundNote } from '../collab-types'
 import type { McpActiveReportEntry } from '../mcp-delegation-server'
 
 export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate' | 'borrow'

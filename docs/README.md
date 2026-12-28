@@ -25,6 +25,7 @@
 
 | 文档 | 一句话 | 状态 |
 |---|---|---|
+| [plan/architecture-convergence.md](plan/architecture-convergence.md) | 架构收敛施工计划：流程统一、唯一来源、runner 状态拆分的阶段、边界与验收 | A · 已实现 |
 | [features/desktop-pet.md](features/desktop-pet.md) | 小助理（桌宠）现行功能契约：设置项名、`pet.json` 字段、七态状态名为稳定契约 | A · 0.23.0 上线 |
 | [plan/pet-pack-ai-generation.md](plan/pet-pack-ai-generation.md) | 八态素材包 AI 生成配方 | A · 被 `src/main/pet/pet-gen.ts` 按节引用 |
 | [plan/desktop-pet-standalone.md](plan/desktop-pet-standalone.md) | 小助理独立窗口/独立仓库/多宠路线图 | B · 阶段 1 已实现，后续阶段未施工 |
@@ -56,6 +57,7 @@
 | 文档 | 一句话 | 状态 |
 |---|---|---|
 | [AGENTDECK-ANALYSIS.md](archive/reports/AGENTDECK-ANALYSIS.md) | v0.3.0 封板 demo 的全量源码分析（健康基线 + 问题清单） | B · 对象已落后 30+ 个版本 |
+| [ARCHITECTURE-AUDIT-2026-12.md](archive/reports/ARCHITECTURE-AUDIT-2026-12.md) | 2026-12-27 三轮架构审查合并档案（结构、耦合与重复、流程未统一），含待修清单与实施顺序 | B · 基线 v0.58.0，所列问题待排期 |
 | [ARCHITECTURE-REVIEW.md](archive/reports/ARCHITECTURE-REVIEW.md) | 2026-09-09 执行管线全局体检 | B · 多数发现已修复 |
 | [CONCURRENCY-HOTFIX-REPORT.md](archive/reports/CONCURRENCY-HOTFIX-REPORT.md) | 2026-09-08 并发缺陷临时止血报告 | B · 已被阶段 8 正式收口取代 |
 | [MULTICA-PROMPTS.md](archive/reports/MULTICA-PROMPTS.md) | Multica 提示词源码级拆解（0.15.0 委派协议升级依据） | B · 长期参考 |

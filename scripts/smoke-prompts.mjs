@@ -301,6 +301,12 @@ check(p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') > -1 &
   p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') < p.CONTINUE_BLOCK.indexOf('阶段进行中、拿不准要不要切会话'),
   '接力协议：主动性检查位于「什么时候用」列表开头（保守默认句之前）')
 check(p.HANDOFF_RECEIVE_CUE.includes('【系统·接力接收】') && p.HANDOFF_START_CONFIRMED_CUE.includes('【系统·手动启动确认】'), '接手/启动确认标题')
+for (const cue of [p.continuousRelayCue, p.continuousRelayCheckCue]) {
+  const [mcp, text] = [cue('mcp'), cue('prompt')]
+  check(['agentdeck_handoff_phase', 'agentdeck_conclude_relay'].every((name) => mcp.includes(name) && !text.includes(name)) && !mcp.includes('<relay-conclusion') && text.includes(p.RELAY_CONCLUSION_EXAMPLE), '持续施工：两条通道各说各的接力与收官写法')
+  check(['all_done', 'paused', 'blocked'].every((status) => mcp.includes(status) && text.includes(status)) && delegate.parseContinue(text).length === 0, '持续施工：三种收官状态齐全，复述提示不触发接力')
+  rendered.push(mcp, text)
+}
 rendered.push(p.CONTINUE_BLOCK, p.HANDOFF_CUE, p.HANDOFF_RECEIVE_CUE, p.HANDOFF_START_CONFIRMED_CUE)
 
 // ================= 会议 =================

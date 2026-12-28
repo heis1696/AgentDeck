@@ -21,6 +21,7 @@ export type { ConsultMode, TaskConsultMeta } from './consult'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
 import type { TaskContextUsage } from './context-usage'
+import { BACKEND_IDS, backendHas, type BackendId } from './backend-capabilities'
 import { isDispatchDecision, type DispatchDecision, type DispatchLedger } from './dispatch-identity'
 export type { ContextAlertTier, ContextBreakdownItem, ContextCompactResult, ContextUsagePatch, ContextWindowSource, TaskContextUsage } from './context-usage'
 export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context-usage'
@@ -135,12 +136,10 @@ export interface TaskSuspendedState {
   waitingCount?: number
 }
 
-/** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
-export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy' | 'pi' | 'workbuddy'
-export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy', 'pi', 'workbuddy']
-export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode', 'pi', 'workbuddy']
+export { BACKEND_IDS, type BackendId }
+export const NATIVE_FORK_BACKENDS: readonly BackendId[] = BACKEND_IDS.filter((id) => backendHas(id, 'nativeFork'))
 export function backendSupportsNativeFork(backend: string | undefined): boolean {
-  return typeof backend === 'string' && (NATIVE_FORK_BACKENDS as readonly string[]).includes(backend)
+  return backendHas(backend, 'nativeFork')
 }
 export type TaskForkMode = 'native' | 'snapshot'
 
@@ -771,6 +770,8 @@ export interface Task {
   roundsUsed?: number
   /** 交接备注（本次执行重点，创建时填写，注入 prompt） */
   handoff?: string
+  /** 持续施工：用户创建普通任务时主动开启，只沿同一 Issue 的阶段接力继承 */
+  continuousRelay?: boolean
   /** 阶段接力来源（<continue> 后继指向其前一阶段执行；同 issue 串行链） */
   continuesFrom?: string
   /** 统一家族 ID（创始顶层任务的根 Issue ID；接力/转接/委派子单/脑内会议自动继承） */
@@ -1082,6 +1083,8 @@ export type ProtocolActionData =
       verdict: 'pass' | 'fail'
       note?: string
       childId?: string
+      /** 结论来自回复正文里的 <review>，正文已显示审核标记 */
+      fromText?: true
     }
   | {
       kind: 'consult'
@@ -1220,7 +1223,8 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         of: a.of,
         verdict: a.verdict,
         ...(optStr(a.note) ? { note: optStr(a.note) } : {}),
-        ...(optStr(a.childId) ? { childId: optStr(a.childId) } : {})
+        ...(optStr(a.childId) ? { childId: optStr(a.childId) } : {}),
+        ...(a.fromText === true ? { fromText: true as const } : {})
       }
     }
     case 'consult': {

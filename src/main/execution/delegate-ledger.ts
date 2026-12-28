@@ -7,7 +7,9 @@
 import type { Task } from '../../shared/types'
 import { effectiveDelegateOwner, type DispatchRecoveryMode } from '../../shared/dispatch-identity'
 import { sameExecutionOwner, type TaskExpectation } from '../store'
-import { parseDelegates, DELEGATE_REJECT_EXCERPT_MARK, type DelegateCall } from '../delegate'
+import { parseDelegates } from '../delegate/protocol'
+import { DELEGATE_REJECT_EXCERPT_MARK } from '../prompts'
+import type { DelegateCall } from '../collab-types'
 import type { RunClaim } from './identity'
 
 /**

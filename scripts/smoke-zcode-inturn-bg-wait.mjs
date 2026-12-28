@@ -10,10 +10,13 @@ const root = path.resolve(import.meta.dirname, '..')
 const wireTap = {
   name: 'inturn-wire-tap',
   setup(context) {
-    context.onLoad({ filter: /[\\/]zcode\.ts$/ }, async ({ path: file }) => {
+    context.onLoad({ filter: /[\\/]zcode(?:[\\/]background)?\.ts$/ }, async ({ path: file }) => {
       const source = await fs.promises.readFile(file, 'utf8')
       const marker = 'const bgLedger = createZcodeBackgroundLedger()'
-      if (!source.includes(marker)) throw new Error(`ledger tap marker missing in ${file}`)
+      if (!source.includes(marker)) {
+        if (/[\\/]zcode\.ts$/.test(file) && fs.existsSync(path.join(path.dirname(file), 'zcode', 'background.ts'))) return undefined
+        throw new Error(`ledger tap marker missing in ${file}`)
+      }
       return { contents: source.replace(marker, `${marker}\n      ;(globalThis as any).__inturnLedgers?.push(bgLedger)`), loader: 'ts', resolveDir: path.dirname(file) }
     })
     context.onLoad({ filter: /zcode-transport\.ts$/ }, async ({ path: file }) => {

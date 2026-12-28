@@ -15,13 +15,11 @@
  *      - 2s 到期或点「立即执行」→ 以分诊定档放行；点其他档位 → 以用户改档放行；
  *      - 点「取消」/ Esc → 返回 { action: 'cancelled' }，保留输入框草稿。
  */
+import { backendHas } from '../../../shared/backend-capabilities'
 import type { AgentThinking, ThinkingLevel, ThinkingSource } from '../../../shared/types'
 import type { TriageAssessInput, TriageAssessResult, TriageDecision } from '../../../shared/triage'
 
 export const TRIAGE_CONFIRM_MS = 2000
-
-/** 支持同会话回合级热切思考强度的后端（追问场景可触发分诊确认条） */
-const PER_TURN_THINKING_BACKENDS = new Set(['claude', 'codex', 'zcode', 'agy', 'pi', 'workbuddy'])
 
 export interface TriagePromptAgentLike {
   backend: string
@@ -33,7 +31,7 @@ export function shouldPromptTriage(input: { agent?: TriagePromptAgentLike | null
   const { agent, kind } = input
   if (!agent || agent.thinking !== 'auto') return false
   if (kind === 'task') return agent.backend !== 'opencode'
-  return PER_TURN_THINKING_BACKENDS.has(agent.backend)
+  return backendHas(agent.backend, 'perTurnThinking')
 }
 
 export type TriageStage = 'idle' | 'confirm-triage' | 'assessing' | 'confirm-level'

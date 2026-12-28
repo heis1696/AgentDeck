@@ -414,6 +414,61 @@ try {
     check(bStore.list(rootTask.id)[0]?.status === 'rejected', 'borrows.json 记录 status=rejected')
   }
 
+  console.log('\n4b. 借调回灌撞上后台等待触顶：保留会话、不自动重试：')
+  {
+    const dir = path.join(tmpDir, 'e2e-capped')
+    fs.mkdirSync(dir, { recursive: true })
+    const store = new TaskStore(dir)
+    const agents = [
+      { id: 'ag_lead', name: 'N基米', backend: 'agy', subordinates: [] },
+      { id: 'ag_judge', name: '审码判官', backend: 'codex', sharedWorkspace: true }
+    ]
+    let starts = 0
+    let closes = 0
+    let svcRef = null
+    const agyBackend = {
+      id: 'agy', label: 'MockAgy', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+      probe: async () => ({ ok: true, detail: 'ok' }),
+      async start({ mcpEndpoint, turn, events }) {
+        starts++
+        events.onSessionId?.('sess_cap', turn)
+        await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '审码判官', mode: 'readonly', prompt: '审码' }, 1)
+        queueMicrotask(() => events.onTurnEnd({ ok: true, response: '申请借调中' }, turn))
+        return {
+          sessionId: 'sess_cap', turnScoped: true,
+          async send(_content, t2) {
+            queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: '后台等待达到上限', endReason: 'background-wait-capped' }, t2))
+          },
+          async stop() {},
+          async close() { closes++ }
+        }
+      }
+    }
+    const runner = new TaskRunner(store, new Map([['agy', agyBackend], ['codex', { ...agyBackend, id: 'codex' }]]), () => ({
+      concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, borrowEnabled: true, maxBorrowsPerTask: 3
+    }))
+    runner.attachTeam(() => agents)
+    const svc = new borrowMod.BorrowService({
+      store: new borrowMod.BorrowStore(dir), taskStore: store, getAgents: () => agents, listBackends: () => ['agy', 'codex'],
+      createReadonlyTask: (input) => store.create(input), enqueueTask: (t) => runner.enqueue(t), cancelTask: (id) => runner.cancel(id),
+      hasUiClient: () => true,
+      onApprovalRequest: (batch) => setTimeout(() => svcRef.resolveApprovalBatch({
+        batchId: batch.batchId, decisions: batch.items.map((item) => ({ itemId: item.itemId, approved: false })), reason: 'reject_all'
+      }), 20),
+      pollIntervalMs: 20
+    })
+    svcRef = svc
+    runner.attachBorrowService(svc)
+    const rootTask = store.create({ title: '借调回灌触顶', prompt: 'p', workdir: dir, backend: 'agy', agentId: 'ag_lead' })
+    runner.enqueue(rootTask)
+    const done = await waitForStatus(store, rootTask.id, ['done', 'failed', 'cancelled'])
+    await wait(100)
+    check(done.status === 'failed' && String(done.error).includes('后台等待达到上限'), '触顶原因落到任务失败信息')
+    check(closes === 0, `后台任务可能仍在跑，会话不得关闭（关闭 ${closes} 次）`)
+    check(starts === 1 && !runner.hasPendingRetry(rootTask.id), '触顶不自动重试')
+    await runner.shutdown()
+  }
+
   console.log('\n5. 端到端 edit 借调（真实 git 隔离 worktree）+ grant=add_subordinate + 自动审核合入：')
   {
     const dir = path.join(tmpDir, 'e2e-edit')

@@ -6,7 +6,7 @@ import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { FAMILY_NOTES_INJECT_MAX_CHARS, FAMILY_NOTE_MAX_CHARS, type FamilyNote } from '../../shared/family'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN, type WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
 import { WORKSPACE_RULES_INJECT_MAX_CHARS, type EffectiveWorkspaceRule } from '../../shared/workspace-rules'
-import type { AgentLike } from '../delegate'
+import type { AgentLike } from '../collab-types'
 import type { LargeRepoHint } from '../git'
 import {
   EARLY_FAILURE_PROMPT_HEADER,
@@ -29,7 +29,7 @@ export interface HostFramingInput {
   readOnlyWorkspace?: boolean
   transport: 'mcp' | 'prompt'
   canHandoff?: boolean
-  /** 接力后继棒（canHandoff 且有 continuesFrom）才暴露收官申报工具说明；首棒/子单/会议不暴露 */
+  /** 接力后继与持续施工首阶段才暴露收官申报工具说明；普通首棒/子单/会议不暴露 */
   canConcludeRelay?: boolean
   canReadParentTask?: boolean
   /** 家族临时备注权限（manage=顶层负责人可增改删 / readonly=子单、会议及办公室只读 / none=无注入面） */
@@ -317,7 +317,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 分阶段长任务到达明确阶段边界、需要硬切新会话推进下一阶段时，调用 `agentdeck_handoff_phase` 登记自包含简报。')
     }
     if (canConcludeRelay && roleKind !== 'worker' && roleKind !== 'office' && roleKind !== 'council' && roleKind !== 'consult') {
-      toolLines.push('- 阶段接力收官申报（接力后继棒专用）：你作为接力后继完成本阶段且决定不再接力时，必须调用 `agentdeck_conclude_relay` 显式申报整体施工总状态（status：all_done=全部完工 / paused=暂止待确认 / blocked=受阻未完）与跨阶段总结（summary，可用 completedPhases / remainingPhases 列阶段）；同回合已调用 `agentdeck_handoff_phase` 继续接力时不要收官（以接力为准）。')
+      toolLines.push('- 阶段接力收官申报：完成本阶段且决定不再接力时，必须调用 `agentdeck_conclude_relay` 显式申报整体施工总状态（status：all_done=全部完工 / paused=暂止待确认 / blocked=受阻未完）与跨阶段总结（summary，可用 completedPhases / remainingPhases 列阶段）；同回合已调用 `agentdeck_handoff_phase` 继续接力时不要收官（以接力为准）。')
     }
     if (input.canReadParentTask) {
       toolLines.push('- 上级任务原文（只读按需查阅）：如需核对上级任务完整原文（例如指令引用了未展开细节），可调用 `agentdeck_read_parent_task` 分页只读查阅（仅作背景参考，以【子任务指令】为准）。')
@@ -430,7 +430,7 @@ export function buildMcpContinueBlock(canConcludeRelay: boolean, canManageNotes:
     '- 正常传 `start: "auto"`，仅用户明确要求手动启动时传 `start: "parked"` 并说明停在哪一阶段。'
   ]
   if (canManageNotes) lines.push(`- 可按需用 \`agentdeck_family_note_add\` / \`agentdeck_family_note_update\` 锚定已定的完整施工步骤与关键施工细节，避免偏离主线。不强制，单条上限 ${FAMILY_NOTE_MAX_CHARS} 字，超长拒写。`)
-  if (canConcludeRelay) lines.push('- 后继棒不再接力时，必须调用 `agentdeck_conclude_relay` 申报整体状态与跨阶段总结。已接力则不收官。')
+  if (canConcludeRelay) lines.push('- 不再接力时，必须调用 `agentdeck_conclude_relay` 申报整体状态与跨阶段总结。已接力则不收官。')
   return lines.join('\n')
 }
 

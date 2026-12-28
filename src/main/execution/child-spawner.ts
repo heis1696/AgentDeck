@@ -16,10 +16,12 @@ export type { RecoveryHandoffTicket }
 import { computeDispatchRequestKey } from '../dispatch-ledger'
 import { isSystemAgent } from '../../shared/triage'
 import type { TaskExpectation, TaskStore } from '../store'
-import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
+import { parseSparseAttr, sanitizeChildPrompt } from '../delegate/protocol'
+import { MAX_DEPTH, MAX_TOTAL_ROUNDS } from '../delegate/limits'
+import type { AgentLike, DelegateCall, InvestigateCall } from '../collab-types'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
 import { buildChildPrompt, investigationTaskPrompt } from '../prompts'
-import { probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
+import { isForeignWorktree, probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
 import { runCondition, runIdentity, type RunClaim } from './identity'
 import { gitRepositoryProbe } from './git-probe-cache'
 import type { DelegateLedger } from './delegate-ledger'
@@ -339,9 +341,7 @@ export class ChildSpawner {
       : (!tipSha && input.worktree.branch
         ? [`分支 ${input.worktree.branch}（缺少可信预期基线 SHA，保守保留）`]
         : (failureReason ? [`目录 ${input.wtPath}`] : []))
-    const ownership = failureReason && /owner|generation|pointer|not owned|mismatch|偏离预期基线/i.test(failureReason)
-      ? 'foreign' as const
-      : 'owned' as const
+    const ownership = isForeignWorktree(cleanupResult) ? 'foreign' as const : 'owned' as const
     emitWorktreeCleanupVerificationEvent({
       manager: this.ports.monitorManager,
       onMonitorEvent: input.emitMonitorEvent,

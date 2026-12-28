@@ -4,7 +4,7 @@
 // ③ locked=initializing 崩溃残尸清理：宽限期内保留、租约拒绝保留、活任务 owner 保留、有效租约强解锁回收且不删分支
 // ④ 已完成集成工作树目录按空闲 TTL 回收 + 保留集成分支 + 按需 allowPoolReuse 秒级重建
 // ⑤ 大仓工程化：gitOpTimeoutFor 规模档位、inspectLargeRepoHint 主要目录聚合、稀疏 misses 保留全量池树、evictIdlePoolEntries TTL 逐出、inspectWorktrees 盘点分类
-// ⑥ 保留清扫联动：retention.sweepExpiredIssues 在级联删单后触发 reclaimWorktrees
+// ⑥ 保留清扫联动：retention.sweepExpiredIssues 级联删单后真实回收工作树；回收被拒时给出结构化原因码
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
@@ -351,29 +351,37 @@ try {
     console.log('PASS ⑤ large-repo thresholds, topDirs hint, sparse pool preservation, and pool idle TTL')
   }
 
-  // ⑥ 保留清扫联动 reclaimWorktrees
+  // ⑥ 回收原因码 + 保留清扫真实回收工作树
   {
     const oldTs = Date.now() - 40 * 86_400_000
+    const repo = initRepo('repo-retention')
+    const tree = await gitMod.createWorktree(repo, 't-ret-1', 'main', 't-ret-1')
+    const reclaim = (options) => gitMod.reclaimWorktree(tree.path, { repool: true, ...options })
+    assert.equal((await reclaim({ expectedOwnerTaskId: 'other' })).code, 'owner-changed', '⑥ 归属已转移')
+    assert.equal((await reclaim({ expectedOwnerTaskId: 't-ret-1', expectedGenerationId: 'stale' })).code, 'identity-mismatch', '⑥ 世代不符')
+    fs.writeFileSync(path.join(tree.path, 'draft.txt'), 'draft')
+    const dirty = await reclaim({ expectedOwnerTaskId: 't-ret-1' })
+    assert.ok(!dirty.ok && dirty.code === undefined, '⑥ 有未提交改动不是归属问题')
+    fs.rmSync(path.join(tree.path, 'draft.txt'))
+    const marker = path.join(runGit(tree.path, ['rev-parse', '--absolute-git-dir']), 'agentdeck-generation')
+    const generation = fs.readFileSync(marker, 'utf8')
+    fs.writeFileSync(marker, 'replaced')
+    assert.equal((await reclaim({ expectedOwnerTaskId: 't-ret-1' })).code, 'identity-mismatch', '⑥ 磁盘上的世代标记已被替换')
+    fs.writeFileSync(marker, generation)
+    const drifting = await gitMod.createWorktree(repo, 't-ret-drift', 'main', 't-ret-drift')
+    const drifted = await gitMod.reclaimWorktree(drifting.path, { deleteBranch: true, expectedOwnerTaskId: 't-ret-drift', expectedBranchTipSha: '1'.repeat(40) })
+    assert.equal(drifted.code, 'branch-drifted', '⑥ 分支偏离预期基线')
     const expiredTask = {
       id: 't-ret-1',
       issueId: 'iss_ret_1',
       status: 'done',
-      workdir: path.join(temp, 'ret-wt'),
+      workdir: tree.path,
       createdAt: oldTs,
       endedAt: oldTs,
-      worktree: {
-        ownerTaskId: 't-ret-1',
-        generationId: 'g1',
-        repoDir: temp,
-        path: path.join(temp, 'ret-wt'),
-        branch: 'agentdeck/t-ret-1',
-        baseSha: 'abc',
-        createdAt: oldTs,
-        cleanupStatus: 'active'
-      }
+      worktree: tree.metadata
     }
     const expiredIssue = { id: 'iss_ret_1', taskId: 't-ret-1', updatedAt: oldTs }
-    const reclaimedCalls = []
+    const releasedSessions = []
     let taskDeleted = false
     const deps = {
       store: { list: () => (taskDeleted ? [] : [expiredTask]) },
@@ -392,12 +400,13 @@ try {
       activeGoalIssueIds: () => new Set(),
       activeMeetingIssueIds: () => new Set(),
       forget: () => {},
-      eventLog: { append: () => {} },
-      reclaimWorktrees: async (tasks) => { reclaimedCalls.push(...tasks.map((t) => t.id)) }
+      eventLog: { append: () => {} }
     }
+    deps.cleanup = { store: deps.store, issueStore: deps.issueStore, runner: { releaseWorktreeSessions: async (workdir) => { releasedSessions.push(workdir); return true } } }
     const rep = await retentionMod.sweepExpiredIssues(deps, 30)
     assert.equal(rep.deletedTasks, 1)
-    assert.deepEqual(reclaimedCalls, ['t-ret-1'], '⑥ retention.sweepExpiredIssues invokes reclaimWorktrees for expired deleted tasks')
+    assert.deepEqual(releasedSessions, [tree.path], '⑥ 回收前先释放会话，且只回收一次')
+    assert.ok(!fs.existsSync(tree.path) && !(await gitMod.branchExists(repo, tree.branch)), '⑥ 过期任务的工作树与分支都已清掉')
     console.log('PASS ⑥ retention sweep triggers worktree reclaim')
   }
   // ⑦ 陈旧孤立 .metadata/*.json 忽略/回收 + 残留注册安全不变量 + dismissed 集成不钉树

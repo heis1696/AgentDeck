@@ -1,3 +1,4 @@
+import { backendHas } from '../../../../shared/backend-capabilities'
 import { useRef, useState } from 'react'
 import {
   ArrowLeft,
@@ -37,7 +38,6 @@ import {
   BACKEND_META,
   CONNECTION_BACKENDS,
   PROTOCOL_OPTIONS,
-  SESSION_MCP_BACKENDS,
   THINKING_OPTIONS,
   isAgentDirty,
   type StudioRailTab
@@ -158,7 +158,7 @@ export function AgentStudio({
   const attachedMcp = draft.attachedMcpServers ?? []
   const knownMcpNames = new Set(mcpServers.map((m) => m.name))
   const missingAttachedMcp = attachedMcp.filter((name) => !knownMcpNames.has(name))
-  const supportsSessionMcp = SESSION_MCP_BACKENDS.includes(draft.backend)
+  const supportsSessionMcp = backendHas(draft.backend, 'sessionMcp')
   const toggleAttachedMcp = (name: string) => {
     const next = attachedMcp.includes(name)
       ? attachedMcp.filter((item) => item !== name)

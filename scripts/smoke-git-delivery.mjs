@@ -21,7 +21,7 @@ try {
   const outfile = path.join(temp, 'delivery.cjs')
   await build({
     stdin: { resolveDir: path.resolve(import.meta.dirname, '..'), contents: [
-      ...['delivery', 'integration', 'guard', 'output', 'log', 'refs'].map(name => `export * from './src/main/git-ui/${name}'`),
+      ...['delivery', 'delivery-apply', 'integration', 'guard', 'output', 'log', 'refs'].map(name => `export * from './src/main/git-ui/${name}'`),
       "export { createWorktree } from './src/main/git'"
     ].join('\n') },
     bundle: true, platform: 'node', format: 'cjs', outfile

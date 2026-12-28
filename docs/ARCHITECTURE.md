@@ -171,13 +171,18 @@ src/
 │   ├── ipc-validation.ts     parseId/parseContent/parseTaskCreate… 纯校验器
 │   ├── runner.ts             执行协调、会话映射、取消级联、委派/接力/目标接入、
 │   │                         followUp（done/failed/cancelled 均可续聊）
+│   ├── host-assembly.ts      两个宿主共用的装配：监测器、后端注册、运行选项、阶段接力、Goal 端口、接线点名单
+│   ├── index/                组合根的成段装配：协作服务、审核接线、热更、Git 工作台、近期工作区、工作树清扫、通知
+│   ├── runner/               first-run 首跑、follow-up 续聊、turn-completion 回合收尾与接力、mcp-binding 工具绑定、
+│   │                         collab 调查/咨询/会议/借调；运行级与任务级状态（scopes）、宿主上下文、待发送队列、
+│   │                         派单账本与恢复、需求跨度、写入范围预约、集成基线、归属失效唤醒
 │   ├── scheduler.ts          普通任务/worker 双通道队列与并发槽（parked 跳过）
 │   ├── executor.ts           start/超时/取消竞态与迟到 session 清理
 │   ├── retry-policy.ts       失败 attempt、resume/fresh 和退避纯策略
 │   ├── permission-broker.ts  权限等待、响应、超时与取消清理
 │   ├── task-finalizer.ts     最终文本、用量、Git 快照与状态落盘
 │   ├── delegate.ts           委派协议：解析/身份注入/循环/worktree 派发与回收/
-│   │                         集成/<review> 审核/<continue> 接力/<round> 评估
+│   │                         集成/<review> 审核/<continue> 接力/<round> 评估（门面，实现在 delegate/）
 │   ├── issue-relay.ts        Issue 评论统一中继：64KB 通道钳制 + 未送达统一降级
 │   │                         （warn + 任务事件 + pushEvent，绝不静默丢）
 │   ├── goal-controller.ts    目标模式循环引擎：Issue 收养、checkpoint、续轮/护栏决策、
@@ -540,6 +545,8 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 | `renderer-imports-electron` | renderer 出现 `require('electron')` **或** `import … from 'electron'` |
 | `import-unresolved` | 相对路径解析不到文件 / 别名解析不到文件 / 说明符既非 Node 内建、也非 `package.json` 声明依赖、也不匹配任何别名 |
 | `alias-not-modeled` | `electron.vite.config.ts` 出现 `resolve.alias`，但 `tsconfig.json` 的 `compilerOptions.paths` 未建模 |
+| `runtime-cycle` | 运行时 import 成环（纯类型导入不算）；存量环成员登记在 `scripts/baselines/architecture-structure.baseline.json` |
+| `file-growth` | 文件超过 1000 行，或超过结构基线里登记的上限；上限只许调低 |
 
 `src/shared/**` 是跨进程契约层，四域都可依赖；renderer 需要的类型一律从 `src/shared` 取，不从 `src/main` / `src/preload` 取。
 
@@ -565,7 +572,7 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 ### 14.7 不在本版范围
 
-`src/shared` 反向纯净性（shared 不得反向依赖三域）、模块环检测、IPC channel 清单与 `docs/API.md` 的一致性——留待后续批次，起步版不一次吞太多规则。
+`src/shared` 反向纯净性（shared 不得反向依赖三域）、类型环检测、IPC channel 清单与 `docs/API.md` 的一致性——留待后续批次，起步版不一次吞太多规则。
 
 ---
 

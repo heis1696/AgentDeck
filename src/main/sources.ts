@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { repoProbeEnv } from './git/process'
 import type { DiscoveredAsset, ExtSourceMeta, MarketplacePluginInfo, MarketplaceRegisterResult, SkillDiscoveryGroup, SkillsFromUrlResult, SkillsShEntry, SourceKind } from '../shared/extensions'
 import { claudeSettingsFile, readJsonSafe, registerMarketplaceToClaude, registerMarketplaceToZcode } from './config-editor'
 import { assertInside, importSkill, isValidSkillName, parseFrontmatter, skillsDir } from './skills'
@@ -63,7 +64,7 @@ const GIT_TIMEOUT_MS = 60_000
 function runGit(args: string[]): void {
   const windows = process.platform === 'win32'
   const finalArgs = windows ? args.map((arg) => (/^[\w.@:/\\-]+$/.test(arg) ? arg : `"${arg}"`)) : args
-  const result = spawnSync('git', finalArgs, { shell: windows, encoding: 'utf8', timeout: GIT_TIMEOUT_MS })
+  const result = spawnSync('git', finalArgs, { shell: windows, env: repoProbeEnv(), encoding: 'utf8', timeout: GIT_TIMEOUT_MS })
   if (result.error) throw new Error(`git 执行失败: ${result.error.message}`)
   if (result.status !== 0) throw new Error(`git ${args.join(' ')} 失败: ${(result.stderr || result.stdout || '').trim()}`)
 }
@@ -72,7 +73,7 @@ async function runGitAsync(args: string[]): Promise<void> {
   const windows = process.platform === 'win32'
   const finalArgs = windows ? args.map((arg) => (/^[\w.@:/\\-]+$/.test(arg) ? arg : `"${arg}"`)) : args
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('git', finalArgs, { shell: windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn('git', finalArgs, { shell: windows, windowsHide: true, env: repoProbeEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     let settled = false

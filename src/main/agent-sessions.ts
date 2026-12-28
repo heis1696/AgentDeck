@@ -1,5 +1,7 @@
+import { backendHas } from '../shared/backend-capabilities'
 import type { RunTrigger, Task, TaskEvent } from '../shared/types'
-import type { AgentLike } from './delegate'
+import type { AgentLike } from './collab-types'
+import { formatCapLabel } from './collab-record-store'
 import type { TaskCreateInput, TaskService } from './task-service'
 import type { TaskStore } from './store'
 import { officeSessionPrompt } from './prompts/meeting'
@@ -8,10 +10,6 @@ import { waitForChildTasks } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
 import type { MonitorClock, MonitorManager, MonitorSnapshot } from './execution/monitor'
 import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
-
-function formatCapLabel(capMs: number): string {
-  return capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
-}
 
 /** 旧办公室会话的键前缀（仅用于识别与迁移历史单，不作运行期建键） */
 export const OFFICE_TASK_KEY_PREFIX = 'office_'
@@ -461,7 +459,7 @@ export class AgentSessionRegistry {
   private resolveAgent(agentId: string): AgentLike {
     const agent = this.getAgents().find((candidate) => candidate.id === agentId)
     if (!agent) throw new Error(`办公室队长不存在: ${agentId}`)
-    if (agent.backend.toLowerCase() === 'dsh') throw new Error('DeepSeek Harness 不支持跨重启续聊，不能进入办公室会话')
+    if (!backendHas(agent.backend, 'resumable')) throw new Error('DeepSeek Harness 不支持跨重启续聊，不能进入办公室会话')
     return agent
   }
 

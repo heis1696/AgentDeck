@@ -172,7 +172,7 @@ export function parseRepoRelativePath(value: unknown, label = 'file'): string {
 
 export function parseTaskCreate(value: unknown): TaskCreateInput {
   const input = record(value, '任务参数')
-  assertKeys(input, ['title', 'prompt', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'startNow', 'trigger', 'requestId', 'idempotencyKey'], '任务参数')
+  assertKeys(input, ['title', 'prompt', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'startNow', 'trigger', 'requestId', 'idempotencyKey'], '任务参数')
   const trigger = input.trigger
   if (trigger !== undefined && (typeof trigger !== 'string' || !triggers.has(trigger as RunTrigger))) throw new Error('trigger 无效')
   if (input.startNow !== undefined && typeof input.startNow !== 'boolean') throw new Error('startNow 必须是布尔值')
@@ -191,6 +191,7 @@ export function parseTaskCreate(value: unknown): TaskCreateInput {
     ...(thinkingReason ? { thinkingReason } : {}),
     ...(input.skipTriage === true ? { skipTriage: true } : {}),
     handoff: optionalString(input.handoff, 'handoff'),
+    ...(input.continuousRelay !== undefined && booleanValue(input.continuousRelay, 'continuousRelay') ? { continuousRelay: true } : {}),
     startNow: input.startNow as boolean | undefined,
     trigger: trigger as RunTrigger | undefined,
     requestId: optionalString(input.requestId, 'requestId'),
@@ -200,7 +201,7 @@ export function parseTaskCreate(value: unknown): TaskCreateInput {
 
 export function parseIssueCreate(value: unknown): IssueCreateInput {
   const input = record(value, 'Issue 参数')
-  assertKeys(input, ['title', 'description', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'startNow', 'trigger', 'titleAuto', 'requestId', 'idempotencyKey'], 'Issue 参数')
+  assertKeys(input, ['title', 'description', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'startNow', 'trigger', 'titleAuto', 'requestId', 'idempotencyKey'], 'Issue 参数')
   const task = parseTaskCreate({
     title: input.title,
     prompt: input.description,
@@ -212,6 +213,7 @@ export function parseIssueCreate(value: unknown): IssueCreateInput {
     thinkingReason: input.thinkingReason,
     skipTriage: input.skipTriage,
     handoff: input.handoff,
+    continuousRelay: input.continuousRelay,
     startNow: input.startNow,
     trigger: input.trigger,
     requestId: input.requestId,
@@ -230,6 +232,7 @@ export function parseIssueCreate(value: unknown): IssueCreateInput {
     ...(task.thinkingReason ? { thinkingReason: task.thinkingReason } : {}),
     ...(task.skipTriage ? { skipTriage: true } : {}),
     handoff: task.handoff,
+    ...(task.continuousRelay ? { continuousRelay: true } : {}),
     startNow: task.startNow,
     trigger: task.trigger,
     requestId: task.requestId,
