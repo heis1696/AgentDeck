@@ -1,0 +1,461 @@
+<!doctype html>
+<!-- 开机动画场景（WebGL2 路径追踪）：画面是时间的纯函数，由 scripts/render-splash.mjs 逐帧累积采样后压成 splash.mp4。
+     预览用 node scripts/render-splash.mjs --preview（低采样实时播放）；Windows 上普通浏览器默认的 D3D11 后端编译不了这个着色器。
+     叙事：一个任务点亮 → 光沿刻线分派给 5 块卡片并行执行 → 每块翻转成图标的一个构件 → 拼成 AgentDeck。 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <style>html, body { margin: 0; background: #0a0b0f; overflow: hidden } canvas { display: block; width: 100vw; height: 100vh; object-fit: cover }</style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <script id="trace" type="x-shader">#version 300 es
+      precision highp float; precision highp int;
+      out vec4 outColor;
+      uniform vec2 uRes;
+      uniform int uPass;
+      uniform vec3 uCam, uRight, uUp, uFwd;
+      uniform float uTan, uFocus, uAperture;
+      uniform vec3 uPos[5], uHalf[5];
+      uniform mat3 uRot[5];
+      uniform vec4 uCard[5];      // x 白瓷化 0..1, y 边缘光, z 进度, w 完成
+      uniform float uClip;
+      uniform vec4 uRing;         // 半径, 截面半宽, 截面半高, 自发光
+      uniform vec3 uRingPos;
+      uniform mat3 uRingRot;
+      uniform vec2 uDot;          // 半径, 亮度
+      uniform float uTrace[3], uTraceGlow;
+      uniform float uEnv, uSweep, uSweepGain;
+      uniform sampler2D uText;
+      uniform vec2 uReveal;       // 扫光位置, 副标题
+
+      const float PI = 3.14159265;
+      const vec3 TEAL = vec3(0.10, 0.80, 0.68), BLUE = vec3(0.10, 0.30, 1.0), ICE = vec3(0.45, 0.68, 1.0);
+      const vec2 HUB = vec2(0.0, 0.74);
+
+      uint seed;
+      float rnd() {
+        seed = seed * 747796405u + 2891336453u;
+        uint w = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+        return float((w >> 22u) ^ w) / 4294967296.0;
+      }
+
+      // 前两次弹射用低差异序列（像素各自偏移），同样采样数下噪点少得多
+      float base[8];
+      const float STEP[8] = float[8](0.41421356, 0.73205081, 0.23606798, 0.64575131, 0.31662479, 0.60555128, 0.12310563, 0.35889894);
+      float lowd(int i) { return fract(base[i] + float(uPass) * STEP[i]); }
+
+      float box(vec3 p, vec3 h, float r) {
+        vec3 q = abs(p) - h + r;
+        return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+      }
+      float smax(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return max(a, b) + h * h * k * 0.25; }
+
+      int gId;
+      float map(vec3 p) {
+        float d = length(p - vec3(HUB, 0.24)) - uDot.x; gId = 6;
+        vec3 q = (p - uRingPos) * uRingRot;
+        vec2 s = abs(vec2(length(q.xy) - uRing.x, q.z)) - uRing.yz;
+        float rr = min(0.045, min(uRing.y, uRing.z) * 0.9);
+        s += rr;
+        float dr = length(max(s, 0.0)) + min(max(s.x, s.y), 0.0) - rr;
+        if (dr < d) { d = dr; gId = 5; }
+        for (int i = 0; i < 5; i++) {
+          vec3 l = (p - uPos[i]) * uRot[i];
+          float b = box(l, uHalf[i], 0.035);
+          if (i == 1 || i == 3) {
+            b = smax(b, abs(p.x) - 1.175 - uClip, 0.04);
+            b = smax(b, -1.35 - uClip - p.y, 0.04);
+          }
+          if (b < d) { d = b; gId = i; }
+        }
+        return d;
+      }
+      vec3 normal(vec3 p) {
+        const vec2 e = vec2(1.0, -1.0) * 0.0006;
+        return normalize(e.xyy * map(p + e.xyy) + e.yyx * map(p + e.yyx) + e.yxy * map(p + e.yxy) + e.xxx * map(p + e.xxx));
+      }
+
+      // 摄影棚布光：左右长条柔光箱 + 顶后方轮廓光 + 一条可移动的扫光
+      float softbox(vec3 d, vec3 c, vec3 u, vec2 size, float edge) {
+        vec3 v = cross(c, u);
+        float z = dot(d, c);
+        if (z <= 0.0) return 0.0;
+        vec2 q = abs(vec2(dot(d, u), dot(d, v)) / z) - size;
+        return smoothstep(edge, 0.0, max(q.x, q.y));
+      }
+      vec3 env(vec3 d, bool viaTable) {
+        vec3 c = vec3(0.010, 0.012, 0.018);
+        c += vec3(0.80, 0.89, 1.0) * 4.6 * softbox(d, normalize(vec3(-0.80, 0.42, 0.62)), normalize(vec3(0.42, 0.80, 0.0)), vec2(0.85, 0.20), 0.22);
+        c += vec3(0.42, 0.60, 1.0) * 2.2 * softbox(d, normalize(vec3(0.92, -0.10, 0.42)), normalize(vec3(0.10, 0.92, 0.0)), vec2(0.95, 0.12), 0.18);
+        c += vec3(0.92, 0.95, 1.0) * 3.4 * softbox(d, normalize(vec3(0.15, 0.62, 0.78)), vec3(1.0, 0.0, 0.0), vec2(0.90, 0.09), 0.12);
+        float hz = (d.z - 0.17) / 0.05;
+        c += vec3(0.16, 0.30, 0.75) * 0.20 * exp(-hz * hz) * smoothstep(0.2, 1.0, d.y);
+        c *= uEnv;
+        if (viaTable) return c * 0.14;   // 台面少映灯箱、不映扫光，否则会整片泛灰
+        vec3 sc = normalize(vec3(uSweep, 0.25, 0.8));
+        c += vec3(0.95, 0.97, 1.0) * uSweepGain * softbox(d, sc, normalize(cross(sc, vec3(0.9, -0.35, 0.0))), vec2(1.4, 0.06), 0.10);
+        return c;
+      }
+
+      // 台面刻线：圆点 → 母线 → 各卡片。返回（距离, 沿线弧长）
+      vec2 seg(vec2 p, vec2 a, vec2 b, float s0) {
+        vec2 ab = b - a; float l = max(length(ab), 1e-4), h = clamp(dot(p - a, ab) / (l * l), 0.0, 1.0);
+        return vec2(length(p - a - ab * h), s0 + h * l);
+      }
+      vec2 arc(vec2 p, vec2 c, vec2 a, vec2 b, float r, float s0) {
+        vec2 q = p - c;
+        if (dot(q, a) < 0.0 || dot(q, b) < 0.0) return vec2(1e3, 0.0);
+        return vec2(abs(length(q) - r), s0 + atan(dot(q, b), dot(q, a)) * r);
+      }
+      vec2 near(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+      vec2 route(vec2 p, float x) {
+        const float bus = -0.42, end = -1.42, r = 0.26;
+        if (x < 0.01) return seg(p, HUB, vec2(0.0, end), 0.0);
+        float s1 = HUB.y - bus - r, s2 = s1 + r * PI * 0.5, s3 = s2 + x - 2.0 * r, s4 = s3 + r * PI * 0.5;
+        vec2 d = seg(p, HUB, vec2(0.0, bus + r), 0.0);
+        d = near(d, arc(p, vec2(r, bus + r), vec2(-1.0, 0.0), vec2(0.0, -1.0), r, s1));
+        d = near(d, seg(p, vec2(r, bus), vec2(x - r, bus), s2));
+        d = near(d, arc(p, vec2(x - r, bus - r), vec2(0.0, 1.0), vec2(1.0, 0.0), r, s3));
+        return near(d, seg(p, vec2(x, bus - r), vec2(x, end), s4));
+      }
+
+      struct Mat { vec3 alb, f0, emi; float rough; };
+
+      Mat tableMat(vec3 p) {
+        Mat m = Mat(vec3(0.0030, 0.0034, 0.0048), vec3(0.04), vec3(0.0), 0.17);
+        vec2 q = vec2(abs(p.x), p.y);
+        if (uTraceGlow > 0.0 && q.x < 4.0 && abs(p.y) < 2.5) {
+          for (int i = 0; i < 3; i++) {
+            vec2 d = route(q, float(i) * 1.5);
+            if (d.x < 0.03) {
+              m.rough = 0.35;
+              float lit = smoothstep(uTrace[i], uTrace[i] - 0.05, d.y);
+              float head = exp(-max(uTrace[i] - d.y, 0.0) * 2.6);
+              if (d.x < 0.014) m.emi = max(m.emi, uTraceGlow * lit * (ICE * 1.5 + mix(ICE, vec3(1.0), 0.6) * 15.0 * head));
+            }
+          }
+        }
+        vec2 uv = vec2(p.x / 6.4 + 0.5, (p.y + 2.98) / 1.6 + 0.5);
+        if (uReveal.x > -4.0 && uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
+          vec2 tx = textureLod(uText, uv, 1.0).rg;   // 循环里没有可靠的隐式梯度，显式取一级
+          float k = smoothstep(0.0, 0.9, uReveal.x - p.x), eg = (uReveal.x - p.x - 0.35) / 0.32, edge = exp(-eg * eg);
+          m.emi += vec3(0.93, 0.96, 1.0) * tx.r * (k * 0.92 + edge * 2.2) + vec3(0.62, 0.70, 0.86) * tx.g * 0.42 * uReveal.y;
+        }
+        return m;
+      }
+
+      Mat objectMat(int id, vec3 p, vec3 n) {
+        if (id == 6) return Mat(vec3(0.8), vec3(0.04), mix(vec3(0.80, 0.89, 1.0), vec3(0.93, 0.96, 1.0), 0.5) * uDot.y, 0.3);
+        if (id == 5) {
+          float g = clamp((p.y - HUB.y) / 2.0 + 0.5, 0.0, 1.0);
+          vec3 c = mix(vec3(0.085, 0.215, 1.0), vec3(0.035, 0.120, 1.0), g);
+          return Mat(c * 0.35, vec3(0.045), c * uRing.w, 0.16);
+        }
+        vec4 k = uCard[id];
+        vec3 l = (p - uPos[id]) * uRot[id], ln = n * uRot[id], h = uHalf[id];
+        Mat m;
+        m.alb = mix(vec3(0.010, 0.012, 0.018), vec3(0.50, 0.52, 0.57), k.x);
+        m.f0 = vec3(mix(0.06, 0.045, k.x)); m.rough = mix(0.07, 0.20, k.x); m.emi = vec3(0.0);
+        float dark = 1.0 - k.x;
+        if (dark > 0.0) {
+          vec3 tone = mix(TEAL, vec3(0.45, 1.0, 0.82), k.w);
+          if (abs(ln.z) < 0.6 && abs(l.z) < 0.016) m.emi = tone * k.y * dark;
+          if (ln.z > 0.9) {
+            float x0 = -h.x + 0.15, x1 = h.x - 0.15, y = l.y;
+            float bar = step(abs(y + h.y - 0.17), 0.013) * step(x0, l.x) * step(l.x, x1);
+            float px = mix(x0, x1, k.z);
+            m.emi += bar * dark * (l.x < px ? tone * (2.2 + 9.0 * exp(-(px - l.x) * 9.0) * (1.0 - k.w)) : vec3(0.02, 0.024, 0.032)) * min(k.y, 1.0);
+            float led = length(l.xy - vec2(x0 + 0.035, h.y - 0.18));
+            m.emi += tone * step(led, 0.035) * 4.5 * min(k.y, 1.0) * dark;
+            m.emi += vec3(0.30, 0.34, 0.42) * step(abs(y - h.y + 0.18), 0.016) * step(x0 + 0.13, l.x) * step(l.x, x0 + 0.13 + 0.30 + 0.07 * float((id * 3) % 4)) * min(k.y, 1.0) * dark;
+          }
+        }
+        return m;
+      }
+
+      // 返回命中距离；id 7 = 台面，-1 = 未命中
+      float trace(vec3 o, vec3 d, out int id) {
+        id = -1;
+        float tp = d.z < -1e-5 ? -o.z / d.z : 1e4, t = 0.0;
+        if (tp < 0.0) tp = 1e4;
+        // 物体都在包围盒内，盒外直接跳过
+        vec3 inv = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1e-6), a = (vec3(-4.2, -2.8, -0.1) - o) * inv, b = (vec3(4.2, 2.0, 2.4) - o) * inv;
+        vec3 lo = min(a, b), hi = max(a, b);
+        float t0 = max(max(lo.x, lo.y), max(lo.z, 0.0)), t1 = min(min(hi.x, hi.y), min(hi.z, tp));
+        if (t0 < t1) {
+          t = t0;
+          for (int i = 0; i < 110; i++) {
+            float h = map(o + d * t);
+            if (h < 0.0005) { id = gId; return t; }
+            t += h;
+            if (t > t1) break;
+          }
+        }
+        if (tp < 1e3) { id = 7; return tp; }
+        return 1e4;
+      }
+
+      vec3 radiance(vec3 o, vec3 d) {
+        vec3 L = vec3(0.0), T = vec3(1.0); bool viaTable = false;
+        for (int b = 0; b < 4; b++) {
+          int id; float t = trace(o, d, id);
+          if (id < 0) { if (b > 0) L += T * env(d, viaTable); break; }
+          vec3 p = o + d * t, n = id == 7 ? vec3(0.0, 0.0, 1.0) : normal(p);
+          Mat m;
+          if (id == 7) m = tableMat(p); else m = objectMat(id, p, n);
+          float fade = b == 0 ? exp(-pow(max(length(p.xy) - 6.0, 0.0) * 0.12, 2.0)) : 1.0;
+          vec3 e = m.emi; if (b > 0) e = min(e, vec3(9.0));
+          L += T * e; T *= fade;
+          vec3 v = -d; float nv = clamp(dot(n, v), 1e-3, 1.0);
+          vec3 F = m.f0 + (max(vec3(1.0 - m.rough), m.f0) - m.f0) * pow(1.0 - nv, 5.0);
+          float lf = max(F.r, max(F.g, F.b)), ld = max(m.alb.r, max(m.alb.g, m.alb.b)) * (1.0 - lf);
+          float ps = clamp(lf / (lf + ld), 0.15, 0.92);
+          vec3 up = abs(n.z) < 0.99 ? vec3(0, 0, 1) : vec3(1, 0, 0), tx = normalize(cross(up, n)), ty = cross(n, tx);
+          bool q = b < 2; float r1 = q ? lowd(b * 3) : rnd(), r2 = q ? lowd(b * 3 + 1) : rnd(), r3 = q ? lowd(b * 3 + 2) : rnd();
+          if (r3 < ps) {
+            // GGX 可见法线采样
+            float al = m.rough * m.rough;
+            vec3 ve = vec3(dot(v, tx), dot(v, ty), nv), vh = normalize(vec3(al * ve.xy, ve.z));
+            float ll = dot(vh.xy, vh.xy);
+            vec3 q1 = ll > 0.0 ? vec3(-vh.y, vh.x, 0.0) / sqrt(ll) : vec3(1, 0, 0), q2 = cross(vh, q1);
+            float r = sqrt(r1), ph = 2.0 * PI * r2, a1 = r * cos(ph), a2 = r * sin(ph), s = 0.5 * (1.0 + vh.z);
+            a2 = (1.0 - s) * sqrt(max(0.0, 1.0 - a1 * a1)) + s * a2;
+            vec3 nh = a1 * q1 + a2 * q2 + sqrt(max(0.0, 1.0 - a1 * a1 - a2 * a2)) * vh;
+            vec3 hh = normalize(vec3(al * nh.xy, max(0.0, nh.z)));
+            vec3 h = hh.x * tx + hh.y * ty + hh.z * n;
+            d = reflect(-v, h);
+            float nl = dot(n, d); if (nl <= 0.0) break;
+            float g = 2.0 * nl / (nl + sqrt(al * al + (1.0 - al * al) * nl * nl));
+            T *= F * g / ps;
+          } else {
+            float r = sqrt(r1), ph = 2.0 * PI * r2;
+            d = normalize(r * cos(ph) * tx + r * sin(ph) * ty + sqrt(1.0 - r1) * n);
+            T *= m.alb * (1.0 - F) / (1.0 - ps);
+          }
+          viaTable = id == 7;
+          o = p + n * 0.002;
+          if (max(T.r, max(T.g, T.b)) < 0.002) break;
+        }
+        return L;
+      }
+
+      void main() {
+        // 种子与帧号无关：静止段的残余噪声不闪，也更好压
+        uvec2 px = uvec2(gl_FragCoord.xy);
+        seed = px.x * 1973u + px.y * 9277u + 1u; rnd(); seed ^= px.y * 7919u; rnd();
+        for (int i = 0; i < 8; i++) base[i] = rnd();
+        seed += uint(uPass) * 26699u; rnd();
+        vec2 j = fract(vec2(0.7548777, 0.5698403) * float(uPass) + 0.5);
+        vec2 q = (gl_FragCoord.xy - 0.5 + j - 0.5 * uRes) / uRes.y * 2.0 * uTan;
+        vec3 dir = uFwd + q.x * uRight + q.y * uUp;
+        float r = sqrt(lowd(6)) * uAperture, a = lowd(7) * 2.0 * PI;
+        vec3 off = (uRight * cos(a) + uUp * sin(a)) * r;
+        vec3 c = radiance(uCam + off, normalize(dir * uFocus - off));
+        if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);   // 一个坏样本会被泛光扩散到整屏
+        outColor = vec4(min(c, vec3(40.0)), 1.0);
+      }
+    </script>
+    <script id="down" type="x-shader">#version 300 es
+      precision highp float; out vec4 o; uniform sampler2D uTex; uniform vec2 uRes; uniform float uGain;
+      void main() {
+        vec2 uv = gl_FragCoord.xy / uRes, h = 0.5 / uRes;
+        o = (texture(uTex, uv) * 4.0 + texture(uTex, uv - h) + texture(uTex, uv + h) + texture(uTex, uv + vec2(h.x, -h.y)) + texture(uTex, uv + vec2(-h.x, h.y))) / 8.0 * uGain;
+      }
+    </script>
+    <script id="up" type="x-shader">#version 300 es
+      precision highp float; out vec4 o; uniform sampler2D uTex; uniform vec2 uRes; uniform float uGain;
+      void main() {
+        vec2 uv = gl_FragCoord.xy / uRes, h = 1.0 / uRes;
+        o = (texture(uTex, uv + vec2(-h.x * 2.0, 0)) + texture(uTex, uv + vec2(h.x * 2.0, 0)) + texture(uTex, uv + vec2(0, h.y * 2.0)) + texture(uTex, uv - vec2(0, h.y * 2.0))
+          + 2.0 * (texture(uTex, uv + h) + texture(uTex, uv - h) + texture(uTex, uv + vec2(h.x, -h.y)) + texture(uTex, uv + vec2(-h.x, h.y)))) / 12.0 * uGain;
+      }
+    </script>
+    <script id="grade" type="x-shader">#version 300 es
+      precision highp float; out vec4 o; uniform sampler2D uTex, uBloom; uniform vec2 uRes; uniform float uGain;
+      float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+      void main() {
+        vec2 uv = gl_FragCoord.xy / uRes, c = uv - 0.5;
+        vec3 x = texture(uTex, uv).rgb * uGain + texture(uBloom, uv).rgb * 0.042;
+        x *= 1.0 - 0.55 * smoothstep(0.25, 0.85, length(c * vec2(1.1, 1.0)));
+        x = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);   // ACES 近似
+        x = clamp(x, 0.0, 1.0);
+        x = mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x));
+        x = vec3(10.0, 11.0, 15.0) / 255.0 + x * (1.0 - vec3(10.0, 11.0, 15.0) / 255.0);
+        o = vec4(x + (hash(gl_FragCoord.xy) + hash(gl_FragCoord.xy + 71.7) - 1.0) / 255.0, 1.0);   // 抖动防色带
+      }
+    </script>
+    <script>
+      // INTRO 与 src/renderer/index.html 里 video 的 data-intro 同值；其后到 TOTAL 是首尾同画面的待机循环
+      const INTRO = 2.8, TOTAL = 6.8, SHUTTER = 1 / 120
+      const query = new URLSearchParams(location.search)
+      const live = !query.has('render') && !query.has('t')
+      const SCALE = Number(query.get('scale') || (live ? 0.75 : 1)), W = 1280 * SCALE, H = 800 * SCALE
+      const canvas = document.getElementById('c')
+      canvas.width = W; canvas.height = H
+      const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false })
+      if (!gl.getExtension('EXT_color_buffer_float') || !gl.getExtension('EXT_float_blend')) throw new Error('需要支持浮点渲染目标的 GPU')
+      gl.getExtension('OES_texture_float_linear')
+
+      /* ---------- 时间轴 ---------- */
+      const clamp = (v) => Math.min(1, Math.max(0, v))
+      const span = (t, a, b) => clamp((t - a) / (b - a))
+      const lerp = (a, b, k) => a + (b - a) * k
+      const smooth = (k) => k * k * k * (k * (k * 6 - 15) + 10)
+      const out = (k) => 1 - Math.pow(1 - k, 3)
+      const RAD = Math.PI / 180
+      // R = Rz(a) · Rx(b) · Ry(c)，列主序
+      function rotation(a, b, c = 0) {
+        const [ca, sa, cb, sb, cc, sc] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(c), Math.sin(c)]
+        return [ca * cc - sa * sb * sc, sa * cc + ca * sb * sc, -cb * sc, -sa * cb, ca * cb, sb, ca * sc + sa * sb * cc, sa * sc - ca * sb * cc, cb * cc]
+      }
+
+      // 构件终点取自 build/icon.png：40 图标像素 = 1 单位，(128,148) 为原点
+      const STRUT = Math.atan2(46.5, 56)
+      const PARTS = [
+        { x: -0.545, y: -1.6625, h: [0.585, 0.115], a: 0 },
+        { x: -0.7, y: -0.83, h: [1.0, 0.184], a: STRUT },
+        { x: 0, y: -0.82, h: [0.82, 0.1875], a: Math.PI / 2 },
+        { x: 0.7, y: -0.83, h: [1.0, 0.184], a: -STRUT },
+        { x: 0.545, y: -1.6625, h: [0.585, 0.115], a: 0 }
+      ]
+      const DONE = [1.26, 1.12, 1.2, 1.08, 1.3]
+      const FLY = [1.5, 1.38, 1.32, 1.42, 1.54]
+
+      function sceneAt(t) {
+        const s = { pos: [], half: [], rot: [], card: [] }
+        const idle = t > INTRO ? (t - INTRO) / (TOTAL - INTRO) : 0
+        for (let i = 0; i < 5; i++) {
+          const part = PARTS[i], slot = i - 2, wake = 0.52 + Math.abs(slot) * 0.09
+          const k = smooth(span(t, FLY[i], FLY[i] + 0.72)), arc = Math.sin(k * Math.PI)
+          const lift = out(span(t, wake, wake + 0.45)) * 0.1
+          s.pos.push(lerp(slot * 1.5, part.x, k), lerp(-1.85, part.y, k), lerp(0.09 + lift, 0.125, k) + arc * 0.75)
+          s.half.push(lerp(0.62, part.h[0], k), lerp(0.42, part.h[1], k), lerp(0.055, 0.115, k))
+          // 飞行途中翻面：深色玻璃翻成白瓷
+          s.rot.push(...rotation(part.a * k, Math.PI * k, 0))
+          s.card.push(smooth(span(k, 0.25, 0.7)), out(span(t, wake, wake + 0.2)) * 3.2, smooth(span(t, wake + 0.12, DONE[i])), out(span(t, DONE[i], DONE[i] + 0.12)))
+        }
+        const flip = smooth(span(t, 1.45, 2.16)), birth = out(span(t, 0.06, 0.5))
+        s.clip = lerp(3, 0, smooth(span(t, 1.75, 2.1)))
+        const flash = Math.exp(-Math.pow((t - 2.2) / 0.11, 2)), breathe = Math.pow(Math.sin(idle * Math.PI), 2)
+        s.ring = [lerp(0.46 * birth + 0.02, 0.855, flip), lerp(0.014, 0.1625, flip), lerp(0.014, 0.14, flip), lerp(6.5 * birth, 0.85, smooth(span(flip, 0.1, 0.8))) + flash * 0.9 + breathe * 0.16]
+        s.ringPos = [0, 0.74, lerp(0.05, 0.19, flip) + Math.sin(flip * Math.PI) * 0.95]
+        s.ringRot = rotation(0.5 * Math.sin(flip * Math.PI), Math.PI * flip)
+        const lit = out(span(t, 0, 0.22))
+        s.dot = [lerp(0.12, 0.2125, flip) * lit + 1e-4, lit * lerp(10, 1.0, flip) + flash * 1.2]
+        s.trace = [0, 1, 2].map((i) => lerp(-0.1, 5.4, Math.pow(span(t, 0.2, 0.92 + i * 0.02), 1.25)))
+        s.traceGlow = 1 - smooth(span(t, 1.25, 1.75))
+        s.env = lerp(0.1, 0.62, smooth(span(t, 0.1, 1.0))) + 0.38 * smooth(span(t, 1.3, 2.2))
+        const sweep = t <= INTRO ? span(t, 1.9, INTRO) : idle
+        s.sweep = lerp(-2.6, 2.6, smooth(sweep)); s.sweepGain = 7 * Math.pow(Math.sin(sweep * Math.PI), 2)
+        s.reveal = [lerp(-4, 4.4, smooth(span(t, 1.98, 2.76))), smooth(span(t, 2.3, 2.76))]
+
+        // 摇臂镜头：低机位贴台面 → 接近俯视，留一点倾角保住厚度
+        const push = out(span(t, 0, 1.6)), crane = smooth(span(t, 0.95, 2.42))
+        const el = lerp(lerp(13, 19, push), 76, crane) * RAD, az = lerp(lerp(-34, -22, push), 0, crane) * RAD
+        const dist = Math.exp(lerp(Math.log(lerp(14.4, 13.2, push)), Math.log(29), crane))
+        const target = [lerp(0.1, 0, crane), lerp(-0.85, -0.98, crane), lerp(0.1, 0, crane)]
+        const back = [Math.sin(az) * Math.cos(el), -Math.cos(az) * Math.cos(el), Math.sin(el)]
+        s.up = [-Math.sin(az) * Math.sin(el), Math.cos(az) * Math.sin(el), Math.cos(el)]
+        s.fwd = back.map((v) => -v)
+        s.right = [Math.cos(az), Math.sin(az), 0]
+        s.cam = target.map((v, i) => v + back[i] * dist)
+        s.focus = dist; s.aperture = lerp(0.17, 0, smooth(span(t, 1.0, 2.3)))
+        return s
+      }
+
+      /* ---------- GPU ---------- */
+      function program(id) {
+        const p = gl.createProgram()
+        for (const [type, src] of [[gl.VERTEX_SHADER, '#version 300 es\nvoid main(){vec2 p=vec2(gl_VertexID==1?3:-1,gl_VertexID==2?3:-1);gl_Position=vec4(p,0,1);}'], [gl.FRAGMENT_SHADER, document.getElementById(id).textContent.trim()]]) {
+          const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh)
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(id + ': ' + gl.getShaderInfoLog(sh))
+          gl.attachShader(p, sh)
+        }
+        gl.linkProgram(p)
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(id + ': ' + gl.getProgramInfoLog(p))
+        const cache = {}
+        return { p, u: (name) => (cache[name] ??= gl.getUniformLocation(p, name)) }
+      }
+      function target(w, h, internal, type) {
+        const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex)
+        gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null)
+        for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v)
+        const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+        return { tex, fb, w, h }
+      }
+      const trace = program('trace'), down = program('down'), up = program('up'), grade = program('grade')
+      gl.bindVertexArray(gl.createVertexArray())
+      const accum = target(W, H, gl.RGBA32F, gl.FLOAT)
+      const chain = Array.from({ length: 7 }, (_, i) => target(Math.max(2, W >> (i + 1)), Math.max(2, H >> (i + 1)), gl.RGBA16F, gl.HALF_FLOAT))
+
+      // 字标贴图：R = AgentDeck，G = 副标题；随台面一起渲染
+      const textTex = gl.createTexture()
+      {
+        const c = document.createElement('canvas'); c.width = 4096; c.height = 1024
+        const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, 4096, 1024); g.textAlign = 'center'; g.globalCompositeOperation = 'lighter'
+        g.font = "600 500px 'Segoe UI Variable Display', 'Segoe UI', sans-serif"; g.letterSpacing = '4px'; g.fillStyle = '#f00'; g.fillText('AgentDeck', 2050, 470)
+        g.font = "400 158px 'Microsoft YaHei', sans-serif"; g.letterSpacing = '76px'; g.fillStyle = '#0f0'; g.fillText('本地任务看板', 2086, 850)
+        gl.bindTexture(gl.TEXTURE_2D, textTex); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c); gl.generateMipmap(gl.TEXTURE_2D)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      }
+
+      function sample(t, pass) {
+        const s = sceneAt(t), u = trace.u
+        gl.useProgram(trace.p)
+        gl.uniform2f(u('uRes'), W, H); gl.uniform1i(u('uPass'), pass)
+        gl.uniform3fv(u('uCam'), s.cam); gl.uniform3fv(u('uRight'), s.right); gl.uniform3fv(u('uUp'), s.up); gl.uniform3fv(u('uFwd'), s.fwd)
+        gl.uniform1f(u('uTan'), 0.22); gl.uniform1f(u('uFocus'), s.focus); gl.uniform1f(u('uAperture'), s.aperture)
+        gl.uniform3fv(u('uPos'), s.pos); gl.uniform3fv(u('uHalf'), s.half); gl.uniformMatrix3fv(u('uRot'), false, s.rot); gl.uniform4fv(u('uCard'), s.card)
+        gl.uniform1f(u('uClip'), s.clip); gl.uniform4fv(u('uRing'), s.ring); gl.uniform3fv(u('uRingPos'), s.ringPos); gl.uniformMatrix3fv(u('uRingRot'), false, s.ringRot)
+        gl.uniform2fv(u('uDot'), s.dot); gl.uniform1fv(u('uTrace'), s.trace); gl.uniform1f(u('uTraceGlow'), s.traceGlow)
+        gl.uniform1f(u('uEnv'), s.env); gl.uniform1f(u('uSweep'), s.sweep); gl.uniform1f(u('uSweepGain'), s.sweepGain); gl.uniform2fv(u('uReveal'), s.reveal)
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, textTex); gl.uniform1i(u('uText'), 0)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, accum.fb); gl.viewport(0, 0, W, H)
+        gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disable(gl.BLEND)
+      }
+      function pass(prog, src, dst, gain, add = false) {
+        gl.useProgram(prog.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src.tex)
+        gl.uniform1i(prog.u('uTex'), 0); gl.uniform2f(prog.u('uRes'), dst ? dst.w : W, dst ? dst.h : H); gl.uniform1f(prog.u('uGain'), gain)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.fb : null); gl.viewport(0, 0, dst ? dst.w : W, dst ? dst.h : H)
+        if (add) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE) }
+        gl.drawArrays(gl.TRIANGLES, 0, 3); gl.disable(gl.BLEND)
+      }
+      function develop(count) {
+        pass(down, accum, chain[0], 1 / count)
+        for (let i = 1; i < chain.length; i++) pass(down, chain[i - 1], chain[i], 1)
+        for (let i = chain.length - 1; i > 0; i--) pass(up, chain[i], chain[i - 1], 0.9, true)
+        gl.useProgram(grade.p); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, chain[0].tex); gl.uniform1i(grade.u('uBloom'), 1)
+        pass(grade, accum, null, 1 / count)
+      }
+      const clear = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, accum.fb); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT) }
+      const one = new Uint8Array(4)
+      const settle = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, one) }
+
+      window.splash = {
+        INTRO, TOTAL,
+        // 每次采样取快门内的不同时刻，运动模糊由此自然得到；分批等待 GPU，避免触发驱动超时
+        frame(t, spp) {
+          clear()
+          for (let i = 0; i < spp; i++) { sample(t + ((i + 0.5) / spp - 0.5) * SHUTTER, i); if (i % 8 === 7) settle() }
+          develop(spp)
+          return canvas.toDataURL('image/png').slice(22)
+        }
+      }
+      if (query.has('t')) {
+        let n = 0; clear()
+        const tick = () => { for (let i = 0; i < 2; i++) sample(Number(query.get('t')), n++); develop(n); if (n < 512) requestAnimationFrame(tick) }
+        tick()
+      } else if (live) {
+        const t0 = performance.now()
+        const tick = () => {
+          const e = (performance.now() - t0) / 1000, t = e < TOTAL ? e : INTRO + ((e - INTRO) % (TOTAL - INTRO))
+          clear(); for (let i = 0; i < 4; i++) sample(t, i); develop(4); requestAnimationFrame(tick)
+        }
+        tick()
+      }
+    </script>
+  </body>
+</html>

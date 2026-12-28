@@ -559,7 +559,7 @@ try {
       const rootEl = document.getElementById('root');
       const splash = document.getElementById('splash');
       const readyDom = document.readyState === 'complete' && !!rootEl && rootEl.childElementCount > 0;
-      const hydrated = readyDom && !!window.agentdeck && (!splash || splash.classList.contains('splash-done'));
+      const hydrated = readyDom && !!window.agentdeck && (!splash || splash.dataset.done === '1');
       return { readyDom, hydrated };
     })()`)
     const nowMs = performance.now() - tSpawn
@@ -572,8 +572,9 @@ try {
   }
   if (interactiveMs === null) throw new Error('Renderer did not become interactive within 30s')
 
-  // Verify splash node & video decoder teardown (splash waits 700ms after splash-done)
-  await sleep(900)
+  // Verify splash node & video decoder teardown (splash plays out its intro, then fades for 700ms)
+  const splashDeadline = performance.now() + 5_000
+  while (performance.now() < splashDeadline && await cdp.evaluate(`!!document.getElementById('splash')`)) await sleep(50)
   const splashCheck = await cdp.evaluate(`(() => {
     const splash = document.getElementById('splash');
     const videos = document.querySelectorAll('#splash video, video');

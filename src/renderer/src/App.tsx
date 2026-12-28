@@ -196,7 +196,7 @@ export function App() {
   }, [settings?.theme])
 
   // 开机动画（index.html 静态层，盖住 bundle 加载与首屏数据装载期的白屏）收场：
-  // 任务目录拿到第一份真实快照即淡出让首屏接棒；加载故障/渲染崩溃的兜底在
+  // 任务目录拿到第一份真实快照即收场（片头未播完则等它播完，见 splash.ts）；加载故障/渲染崩溃的兜底在
   // main.tsx 顶层（不随 React 树陪葬），桌宠窗在 index.html 解析期就 display:none
   useEffect(() => {
     if (ready) dismissSplash()
