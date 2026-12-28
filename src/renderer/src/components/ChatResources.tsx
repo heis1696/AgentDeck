@@ -1,6 +1,7 @@
-import { createContext, useContext, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowRight, FileCode2, FileText, Film, FolderOpen, Globe2, Image as ImageIcon, Music, PanelRightOpen, Play, X } from 'lucide-react'
-import type { AgentDeckApi } from '../../../shared/contracts'
+import { createContext, useContext, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { ArrowRight, Copy, ExternalLink, FileCode2, FileText, Film, FolderOpen, FolderSearch, Globe2, Image as ImageIcon, Music, PanelRightOpen, Play, X } from 'lucide-react'
+import { useGitMenu, type GitMenuItem } from './git/GitContextMenu'
+import type { AgentDeckApi, IpcResult, WorkspaceFileLink } from '../../../shared/contracts'
 import { checkFileLink, useFileLink } from '../hooks/useFileLink'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { ui } from '../ui/interaction-center'
@@ -11,10 +12,64 @@ import { chatResource, resourceSpans, type ChatResource } from '../utils/chatRes
 interface Scope { taskId: string; workdir?: string; dockRootId?: string; /** 变化时重新核实文件引用 */ revision?: string; /** 本任务已回收的工作树目录，可能正被别的任务使用 */ reclaimedDir?: string }
 const Resources = createContext<Scope | null>(null)
 const InsideLink = createContext(false)
+/** 右键资源按钮：入参是核实过的文件（file）或网址（web） */
+type OpenResourceMenu = (event: MouseEvent<HTMLElement>, resource: ChatResource, link?: WorkspaceFileLink) => void
+const ResourceMenu = createContext<OpenResourceMenu | null>(null)
+
+/** 调用时才取 bridge：本模块会在没有 window 的环境里被加载 */
+function workspaceCall(name: 'revealFile' | 'openExternalFile', dir: string, file: string): Promise<IpcResult> {
+  const fn = (window as unknown as { agentdeck?: AgentDeckApi }).agentdeck?.workspace?.[name]
+  return typeof fn === 'function' ? fn(dir, file) : Promise.resolve({ ok: false, error: '当前环境不支持该操作' })
+}
+
+async function runFileAction(name: 'revealFile' | 'openExternalFile', dir: string, file: string) {
+  try {
+    const outcome = await workspaceCall(name, dir, file)
+    if (!outcome.ok) ui.toast.error(outcome.error ?? '操作失败')
+  } catch { ui.toast.error('操作失败，请重试') }
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    ui.toast.success(`${label}已复制`)
+  } catch { ui.toast.error('复制失败') }
+}
+
+/** 与 Git 面板的「复制路径」保持一致：Windows 用反斜杠 */
+function absoluteFilePath(dir: string, file: string) {
+  const windows = /^[a-z]:/i.test(dir) || dir.startsWith('\\\\') || dir.startsWith('//') || (!dir.startsWith('/') && dir.includes('\\'))
+  return windows ? `${dir.replace(/\//g, '\\').replace(/\\+$/, '')}\\${file.replace(/\//g, '\\')}` : `${dir.replace(/\/+$/, '')}/${file}`
+}
+
+function fileMenuItems(resource: Extract<ChatResource, { kind: 'file' }>, link: WorkspaceFileLink, scope: Scope): GitMenuItem[] {
+  const absolute = absoluteFilePath(link.workdir, link.path)
+  return [
+    { icon: PanelRightOpen, label: '分屏预览', action: () => void openFile(resource, scope) },
+    { icon: FolderSearch, label: '在资源管理器中定位', title: '在系统文件管理器中选中此文件', action: () => void runFileAction('revealFile', link.workdir, link.path) },
+    { icon: ExternalLink, label: '用默认程序打开', action: () => void runFileAction('openExternalFile', link.workdir, link.path) },
+    { divider: true },
+    { icon: Copy, label: '复制文件路径', title: absolute, action: () => void copyText(absolute, '文件路径') }
+  ]
+}
+
+function webMenuItems(resource: Extract<ChatResource, { kind: 'web' }>, scope: Scope | null): GitMenuItem[] {
+  return [
+    { icon: ExternalLink, label: '在系统浏览器中打开', action: () => openWeb(resource, scope, { external: true, popout: false }) },
+    { icon: PanelRightOpen, label: '分屏预览', action: () => openWeb(resource, scope, { external: false, popout: false }) },
+    { icon: Copy, label: '复制链接', action: () => void copyText(resource.url, '链接') }
+  ]
+}
 
 export function ChatResources({ taskId, workdir, dockRootId, revision, reclaimedDir, children }: Scope & { children: ReactNode }) {
   const scope = useMemo(() => ({ taskId, workdir, dockRootId, revision, reclaimedDir }), [taskId, workdir, dockRootId, revision, reclaimedDir])
-  return <Resources.Provider value={scope}>{children}</Resources.Provider>
+  const menu = useGitMenu()
+  const openMenu: OpenResourceMenu = (event, resource, link) => {
+    menu.open(event, resource.kind === 'file'
+      ? (link ? fileMenuItems(resource, link, scope) : [])
+      : webMenuItems(resource, scope))
+  }
+  return <Resources.Provider value={scope}><ResourceMenu.Provider value={openMenu}>{children}{menu.menu}</ResourceMenu.Provider></Resources.Provider>
 }
 
 /** 指向本任务已回收工作树的路径改认主仓库同一位置，避免打开别的任务的文件 */
@@ -89,11 +144,13 @@ function fileIconFor(filePath: string) {
 
 function ResourceButton({ resource, children, icon = false, fallback }: { resource: ChatResource; children: ReactNode; icon?: boolean; fallback: ReactNode }) {
   const scope = useContext(Resources)
+  const openMenu = useContext(ResourceMenu)
   if (resource.kind === 'file') return scope?.workdir
     ? <FileButton resource={resource} scope={scope} workdir={scope.workdir} icon={icon} fallback={fallback}>{children}</FileButton>
     : <>{fallback}</>
   return <button type="button" className="chat-resource is-web" title={`分屏预览 ${resource.url}（Alt 点击独立窗 · Ctrl / ⌘ 点击系统浏览器）`}
-    onClick={(event) => openWeb(resource, scope, { external: event.metaKey || event.ctrlKey, popout: event.altKey })}>
+    onClick={(event) => openWeb(resource, scope, { external: event.metaKey || event.ctrlKey, popout: event.altKey })}
+    onContextMenu={openMenu ? (event) => openMenu(event, resource) : undefined}>
     {icon && <Globe2 size={13} aria-hidden="true" />}<InsideLink.Provider value={true}>{children}</InsideLink.Provider>
   </button>
 }
@@ -101,10 +158,12 @@ function ResourceButton({ resource, children, icon = false, fallback }: { resour
 /** 文件引用：核实存在后才显示成链接，核实中或不存在时按普通文字展示 */
 function FileButton({ resource, scope, workdir, children, icon, fallback }: { resource: Extract<ChatResource, { kind: 'file' }>; scope: Scope; workdir: string; children: ReactNode; icon: boolean; fallback: ReactNode }) {
   const link = useFileLink(workdir, ownPath(resource.path, scope), scope.revision)
+  const openMenu = useContext(ResourceMenu)
   if (!link) return <>{fallback}</>
   const Icon = fileIconFor(link.path)
   return <button type="button" className="chat-resource" title={`分屏预览 ${link.path}${resource.line ? ` · 第 ${resource.line} 行` : ''}`}
-    onClick={() => void openFile(resource, scope)}>
+    onClick={() => void openFile(resource, scope)}
+    onContextMenu={openMenu ? (event) => openMenu(event, resource, link) : undefined}>
     {icon && <Icon size={13} aria-hidden="true" />}<InsideLink.Provider value={true}>{children}</InsideLink.Provider>
   </button>
 }
