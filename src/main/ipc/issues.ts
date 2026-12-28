@@ -1,4 +1,5 @@
-import { ipcMain } from 'electron'
+import * as electron from 'electron'
+const { ipcMain } = electron
 import { isSystemAgent } from '../../shared/triage'
 import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
 import type { IssueForkResult } from '../../shared/contracts'
@@ -7,7 +8,8 @@ import { workspaceGitSummary } from '../git'
 import { findHandoffSuccessor } from '../handoff'
 import { buildGoalTransferPrompt, buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTask, resolveTransferTitle } from '../transfer'
 import { deriveForkTitle, resolveForkMode } from '../fork'
-import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer } from '../ipc-validation'
+import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer, parseLastOpenIssueInput } from '../ipc-validation'
+import { clearLastOpenIssue, loadLastOpenIssue, saveLastOpenIssue } from '../last-open-issue'
 import { assertOrdinaryTaskAgent, ordinaryTaskAgentError } from '../ordinary-task-agent'
 import type { IpcContext } from './context'
 
@@ -305,4 +307,8 @@ export function registerIssueIpc(ctx: IpcContext) {
     if (issue && comment) sendUpdate(executionTask?.id ?? issue.taskId, issue.id, issue, executionTask ? ctx.issueStore.runForTask(executionTask.id) ?? null : ctx.issueStore.runForTask(issue.taskId) ?? null)
     return comment
   })
+  const lastOpenDir = () => ctx.userDataDir ?? electron.app.getPath('userData')
+  ipcMain.handle('issues:last-open-get', () => loadLastOpenIssue(lastOpenDir()))
+  ipcMain.handle('issues:last-open-set', (_e, input: unknown) => saveLastOpenIssue(lastOpenDir(), parseLastOpenIssueInput(input)))
+  ipcMain.handle('issues:last-open-clear', () => ({ ok: clearLastOpenIssue(lastOpenDir()) }))
 }

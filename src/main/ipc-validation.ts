@@ -4,6 +4,7 @@ import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInp
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
+import { LAST_OPEN_ISSUE_MAX_ID_CHARS, LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS, LAST_OPEN_ISSUE_MAX_TITLE_CHARS, LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS, type LastOpenIssueInput, type LastOpenIssueKind } from '../shared/last-open-issue'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -883,5 +884,57 @@ export function parseFamilyNoteToggleLock(value: unknown): FamilyNoteToggleLockI
     familyId: stringValue(input.familyId, 'familyId')!,
     noteId: stringValue(input.noteId, 'noteId')!,
     locked: booleanValue(input.locked, 'locked')!
+  }
+}
+
+// ---- 上次打开的 Issue（issues:last-open-set）入参白名单 ----
+
+const lastOpenIssueKinds = new Set<LastOpenIssueKind>(['task', 'meeting'])
+
+function boundedLastOpenString(value: unknown, label: string, max: number, required: true): string
+function boundedLastOpenString(value: unknown, label: string, max: number, required?: false): string | undefined
+function boundedLastOpenString(value: unknown, label: string, max: number, required = false): string | undefined {
+  const trimmed = stringValue(value, label, required)
+  if (!trimmed) return undefined
+  if (trimmed.length > max) throw new Error(`${label} 不能超过 ${max} 个字符`)
+  return trimmed
+}
+
+export function parseLastOpenIssueInput(value: unknown): LastOpenIssueInput {
+  const input = record(value, '上次打开的 Issue 参数')
+  assertKeys(input, ['targetId', 'kind', 'taskId', 'issueId', 'issueIdentifier', 'meetingId', 'title', 'workdir', 'openedAt'], '上次打开的 Issue 参数')
+  const targetId = boundedLastOpenString(input.targetId, 'targetId', LAST_OPEN_ISSUE_MAX_ID_CHARS, true)
+  if (typeof input.kind !== 'string' || !lastOpenIssueKinds.has(input.kind as LastOpenIssueKind)) {
+    throw new Error(`kind 无效: ${String(input.kind)}`)
+  }
+  const kind = input.kind as LastOpenIssueKind
+  const title = boundedLastOpenString(input.title, 'title', LAST_OPEN_ISSUE_MAX_TITLE_CHARS, true)
+  const taskId = boundedLastOpenString(input.taskId, 'taskId', LAST_OPEN_ISSUE_MAX_ID_CHARS)
+  const issueId = boundedLastOpenString(input.issueId, 'issueId', LAST_OPEN_ISSUE_MAX_ID_CHARS)
+  const issueIdentifier = boundedLastOpenString(input.issueIdentifier, 'issueIdentifier', LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS)
+  const meetingId = boundedLastOpenString(input.meetingId, 'meetingId', LAST_OPEN_ISSUE_MAX_ID_CHARS)
+  if (kind === 'meeting') {
+    if (!meetingId) throw new Error('meetingId 不能为空')
+    if (targetId !== `meeting:${meetingId}`) throw new Error('会议 targetId 与 meetingId 不一致')
+  } else if (targetId.startsWith('meeting:')) {
+    throw new Error('task 类型的 targetId 不能使用 meeting: 前缀')
+  }
+  const workdir = boundedLastOpenString(input.workdir, 'workdir', LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS)
+  const rawOpenedAt = finiteNumber(input.openedAt, 'openedAt', false)
+  let openedAt: number | undefined
+  if (rawOpenedAt !== undefined) {
+    openedAt = Math.trunc(rawOpenedAt)
+    if (openedAt <= 0) throw new Error('openedAt 必须是正数')
+  }
+  return {
+    targetId,
+    kind,
+    ...(taskId ? { taskId } : {}),
+    ...(issueId ? { issueId } : {}),
+    ...(issueIdentifier ? { issueIdentifier } : {}),
+    ...(meetingId ? { meetingId } : {}),
+    title,
+    ...(workdir ? { workdir } : {}),
+    ...(openedAt !== undefined ? { openedAt } : {})
   }
 }

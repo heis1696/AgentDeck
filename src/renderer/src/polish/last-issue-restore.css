@@ -1,0 +1,357 @@
+/* ============================================================
+   启动恢复上次打开的 Issue 快捷弹窗（LastIssueRestoreNotice）
+   挂入 .floating-confirm-stack，与 BorrowConfirmBar / AppUpdateNotice 同栈纵向堆叠；
+   严格对齐 docs/preview/last-issue-restore-v1.html 与 tokens.css，零硬编码色值与非令牌裸 px 字号。
+   ============================================================ */
+
+.floating-confirm-stack > .last-issue-restore-notice {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  pointer-events: auto;
+}
+
+.last-issue-restore-notice {
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--space-3));
+  right: var(--space-4);
+  z-index: 68;
+  width: min(392px, calc(100vw - 84px));
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-panel);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  animation: last-issue-restore-in var(--duration-base) var(--ease-out);
+}
+
+.lir-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.lir-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.lir-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.lir-title {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lir-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
+.lir-time {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lir-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.lir-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.lir-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--space-2) 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  min-width: 0;
+}
+
+.lir-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.lir-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--status-done);
+}
+
+.lir-dot.is-running {
+  background: var(--status-running);
+  box-shadow: 0 0 0 3px var(--status-running-bg);
+}
+
+.lir-dot.is-queued {
+  background: var(--status-queued);
+}
+
+.lir-dot.is-done {
+  background: var(--status-done);
+}
+
+.lir-dot.is-failed {
+  background: var(--status-failed);
+}
+
+.lir-dot.is-suspended {
+  background: var(--status-suspended);
+}
+
+.lir-dot.is-cancelled {
+  background: var(--status-cancelled);
+}
+
+.lir-issue-title {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.lir-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding-left: 16px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.lir-id {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.lir-id.is-meeting {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-semibold);
+}
+
+.lir-status {
+  flex: none;
+  font-weight: var(--weight-medium);
+  color: var(--text-dim);
+}
+
+.lir-status.is-running {
+  color: var(--status-running-fg);
+}
+
+.lir-status.is-queued {
+  color: var(--status-queued-fg);
+}
+
+.lir-status.is-done {
+  color: var(--status-done-fg);
+}
+
+.lir-status.is-failed {
+  color: var(--status-failed-fg);
+}
+
+.lir-status.is-suspended {
+  color: var(--status-suspended-fg);
+}
+
+.lir-status.is-cancelled {
+  color: var(--status-cancelled-fg);
+}
+
+.lir-sep {
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+
+.lir-workspace {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 180px;
+  color: var(--text-faint);
+}
+
+.lir-workspace-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lir-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.lir-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.lir-hint kbd {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.lir-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.lir-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.lir-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.lir-btn.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.lir-btn.is-primary:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-raised));
+  color: var(--accent);
+}
+
+@keyframes last-issue-restore-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 640px) {
+  .last-issue-restore-notice {
+    width: min(392px, calc(100vw - 68px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .last-issue-restore-notice,
+  .lir-close,
+  .lir-btn {
+    animation: none;
+    transition: none;
+  }
+}
+
+:root[data-effects='calm'] .last-issue-restore-notice,
+:root[data-effects='calm'] .lir-close,
+:root[data-effects='calm'] .lir-btn {
+  animation: none;
+  transition: none;
+}

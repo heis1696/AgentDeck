@@ -1,0 +1,806 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck — 恢复上次打开的 Issue 快捷弹窗（视觉基准 v1）</title>
+  <style>
+    /* ============================================================
+       与 src/renderer/src/tokens.css 严格同源的暗/浅令牌子集
+       ============================================================ */
+    :root {
+      color-scheme: dark;
+      --edge: #ffffff;
+      --app-shell: #0a0b0f;
+      --bg: #101217;
+      --bg-raised: #171a21;
+      --bg-hover: #20242d;
+      --bg-inset: #0c0e12;
+      --bg-overlay: #1c2029;
+      --border: color-mix(in srgb, var(--edge) 10%, transparent);
+      --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+      --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+      --text: #f1f3f8;
+      --text-dim: #a4abba;
+      --text-faint: #808899;
+      --accent: #7f97ff;
+      --accent-ink: #070b1d;
+      --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+      --accent-hover: #98abff;
+      --status-running: #2dd4bf;
+      --status-running-bg: rgba(45, 212, 191, 0.14);
+      --status-running-fg: #5eead4;
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+      --status-suspended: #a78bfa;
+      --status-suspended-bg: rgba(167, 139, 250, 0.14);
+      --status-suspended-fg: #c4b5fd;
+      --type-meeting: #38bdf8;
+      --consult-soft: rgba(56, 189, 248, 0.14);
+      --consult-border: rgba(56, 189, 248, 0.32);
+      --consult-fg: #7dd3fc;
+      --shadow-panel: 0 14px 34px rgba(0, 0, 0, 0.46), 0 3px 10px rgba(0, 0, 0, 0.28);
+      --radius-xs: 5px;
+      --radius-sm: 7px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --ui-font-size: 14px;
+      --text-micro: calc(var(--ui-font-size) - 3px);
+      --text-caption: calc(var(--ui-font-size) - 2px);
+      --text-label: calc(var(--ui-font-size) - 1px);
+      --text-body: var(--ui-font-size);
+      --leading-tight: 1.4;
+      --weight-regular: 400;
+      --weight-medium: 500;
+      --weight-semibold: 600;
+      --weight-bold: 700;
+      --font-ui: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+      --font-mono: 'Cascadia Code', Consolas, 'Courier New', monospace;
+      --duration-quick: 0.12s;
+      --duration-base: 0.18s;
+      --ease-out: cubic-bezier(0.2, 0, 0, 1);
+      --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+      --titlebar-h: 38px;
+    }
+
+    html.light {
+      color-scheme: light;
+      --edge: #161a26;
+      --app-shell: #e9ebf1;
+      --bg: #f5f6fa;
+      --bg-raised: #ffffff;
+      --bg-hover: #eaedf4;
+      --bg-inset: #eef0f5;
+      --bg-overlay: #ffffff;
+      --border: color-mix(in srgb, var(--edge) 10%, transparent);
+      --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+      --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+      --text: #151823;
+      --text-dim: #525a6b;
+      --text-faint: #626a7b;
+      --accent: #4459e0;
+      --accent-ink: #ffffff;
+      --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+      --accent-hover: #374ace;
+      --status-running: #0b7f74;
+      --status-running-bg: rgba(13, 148, 136, 0.11);
+      --status-running-fg: #0a6b62;
+      --status-queued: #b45309;
+      --status-queued-bg: rgba(180, 83, 9, 0.1);
+      --status-queued-fg: #92400e;
+      --status-done: #15803d;
+      --status-done-bg: rgba(21, 128, 61, 0.1);
+      --status-done-fg: #166534;
+      --status-failed: #dc2626;
+      --status-failed-bg: rgba(220, 38, 38, 0.1);
+      --status-failed-fg: #b91c1c;
+      --status-suspended: #7c3aed;
+      --status-suspended-bg: rgba(124, 58, 237, 0.1);
+      --status-suspended-fg: #6d28d9;
+      --type-meeting: #0284c7;
+      --consult-soft: rgba(2, 132, 199, 0.11);
+      --consult-border: rgba(2, 132, 199, 0.28);
+      --consult-fg: #0369a1;
+      --shadow-panel: 0 12px 30px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.05);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-ui);
+      font-size: var(--text-body);
+      background: var(--app-shell);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    /* ---- 预览壳与控制条 ---- */
+    .preview-toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 90;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 20px;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border);
+    }
+    .preview-toolbar h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .preview-toolbar-controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .preview-chip {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-size: var(--text-caption);
+      cursor: pointer;
+    }
+    .preview-chip:hover { background: var(--bg-hover); }
+
+    /* ---- 模拟应用窗口上下文 ---- */
+    .mock-shell {
+      position: relative;
+      margin: 20px;
+      height: 460px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .mock-titlebar {
+      height: var(--titlebar-h);
+      background: var(--app-shell);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      padding: 0 14px;
+      gap: 10px;
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+    }
+    .mock-brand-mark {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .mock-body {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    .mock-rail {
+      width: 58px;
+      background: var(--app-shell);
+      border-right: 1px solid var(--border);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      align-items: center;
+    }
+    .mock-rail-dot {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-subtle);
+    }
+    .mock-rail-dot.is-active {
+      border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+      background: var(--accent-soft);
+    }
+    .mock-board {
+      flex: 1;
+      padding: 18px 22px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      opacity: 0.72;
+    }
+    .mock-col {
+      border-radius: var(--radius-md);
+      background: color-mix(in srgb, var(--bg-inset) 72%, transparent);
+      border: 1px solid var(--border-subtle);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mock-col-title {
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+    .mock-card {
+      height: 62px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+    }
+
+    /* ============================================================
+       目标组件真实样式：LastIssueRestoreNotice（挂入 .floating-confirm-stack）
+       ============================================================ */
+    .floating-confirm-stack {
+      position: absolute;
+      top: calc(var(--titlebar-h) + var(--space-3));
+      right: var(--space-4);
+      z-index: 70;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: var(--space-2);
+      pointer-events: none;
+      max-width: calc(100% - var(--space-4) * 2);
+    }
+
+    .floating-confirm-stack > .last-issue-restore-notice,
+    .floating-confirm-stack > .app-update-notice {
+      position: static;
+      top: auto;
+      right: auto;
+      z-index: auto;
+      pointer-events: auto;
+    }
+
+    .last-issue-restore-notice {
+      width: min(392px, calc(100vw - 84px));
+      padding: var(--space-3);
+      border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+      border-radius: var(--radius-lg);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-panel);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      animation: last-issue-restore-in var(--duration-base) var(--ease-out);
+    }
+
+    .lir-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      min-width: 0;
+    }
+
+    .lir-heading {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      min-width: 0;
+      flex: 1;
+    }
+
+    .lir-icon {
+      width: 22px;
+      height: 22px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+
+    .lir-title {
+      font-size: var(--text-label);
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .lir-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      flex: none;
+    }
+
+    .lir-time {
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .lir-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border: 0;
+      border-radius: var(--radius-xs);
+      background: transparent;
+      color: var(--text-dim);
+      cursor: pointer;
+      transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+    }
+
+    .lir-close:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+
+    .lir-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: var(--space-2) 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      min-width: 0;
+    }
+
+    .lir-card-top {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-2);
+      min-width: 0;
+    }
+
+    .lir-dot {
+      flex: none;
+      width: 8px;
+      height: 8px;
+      margin-top: 5px;
+      border-radius: 50%;
+      background: var(--status-done);
+    }
+    .lir-dot.is-running {
+      background: var(--status-running);
+      box-shadow: 0 0 0 3px var(--status-running-bg);
+    }
+    .lir-dot.is-queued { background: var(--status-queued); }
+    .lir-dot.is-done { background: var(--status-done); }
+    .lir-dot.is-failed { background: var(--status-failed); }
+    .lir-dot.is-suspended { background: var(--status-suspended); }
+
+    .lir-issue-title {
+      margin: 0;
+      flex: 1;
+      min-width: 0;
+      font-size: var(--text-label);
+      font-weight: var(--weight-semibold);
+      line-height: var(--leading-tight);
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+
+    .lir-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+      padding-left: 16px;
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+    }
+
+    .lir-id {
+      flex: none;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .lir-id.is-meeting {
+      border-color: var(--consult-border);
+      background: var(--consult-soft);
+      color: var(--consult-fg);
+      font-family: var(--font-ui);
+      font-weight: var(--weight-semibold);
+    }
+
+    .lir-status {
+      flex: none;
+      font-weight: var(--weight-medium);
+      color: var(--text-dim);
+    }
+    .lir-status.is-running { color: var(--status-running-fg); }
+    .lir-status.is-queued { color: var(--status-queued-fg); }
+    .lir-status.is-done { color: var(--status-done-fg); }
+    .lir-status.is-failed { color: var(--status-failed-fg); }
+    .lir-status.is-suspended { color: var(--status-suspended-fg); }
+
+    .lir-sep {
+      color: var(--text-faint);
+      opacity: 0.7;
+    }
+
+    .lir-workspace {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+      max-width: 180px;
+      color: var(--text-faint);
+    }
+
+    .lir-workspace-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lir-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .lir-hint {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+    }
+
+    .lir-hint kbd {
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+    }
+
+    .lir-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    .lir-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-1);
+      height: 28px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font-size: var(--text-caption);
+      font-weight: var(--weight-medium);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+    }
+
+    .lir-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .lir-btn.is-primary {
+      border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: var(--weight-semibold);
+    }
+
+    .lir-btn.is-primary:hover {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 22%, var(--bg-raised));
+      color: var(--accent);
+    }
+
+    /* 仅预览对比用：AppUpdateNotice 同栈叠放参考 */
+    .app-update-notice {
+      width: max-content;
+      max-width: min(440px, calc(100vw - 84px));
+      padding: 10px 12px;
+      border: 1px solid color-mix(in srgb, var(--status-done) 34%, var(--border-strong));
+      border-radius: var(--radius-lg);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-panel);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: var(--text-caption);
+    }
+    .app-update-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--status-done);
+      box-shadow: 0 0 0 3px var(--status-done-bg);
+    }
+
+    /* ---- 状态变体陈列区 ---- */
+    .variants-grid {
+      margin: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(390px, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+    .variant-box {
+      padding: 16px;
+      border-radius: var(--radius-md);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .variant-label {
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+      font-family: var(--font-mono);
+    }
+
+    @keyframes last-issue-restore-in {
+      from { opacity: 0; transform: translateY(-8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body>
+  <header class="preview-toolbar">
+    <h1>AgentDeck · 恢复上次打开的 Issue 快捷弹窗（视觉基准 v1）</h1>
+    <div class="preview-toolbar-controls">
+      <button class="preview-chip" id="toggle-theme" type="button">切换深 / 浅主题</button>
+      <button class="preview-chip" id="toggle-update" type="button">切换与更新通知同屏堆叠</button>
+    </div>
+  </header>
+
+  <!-- 1. 主场景：启动后在看板右上角 .floating-confirm-stack 内浮出 -->
+  <section class="mock-shell" aria-label="启动态窗口预览">
+    <div class="mock-titlebar">
+      <span class="mock-brand-mark">A</span>
+      <span>AgentDeck</span>
+    </div>
+    <div class="mock-body">
+      <div class="mock-rail">
+        <div class="mock-rail-dot"></div>
+        <div class="mock-rail-dot is-active"></div>
+        <div class="mock-rail-dot"></div>
+        <div class="mock-rail-dot"></div>
+      </div>
+      <div class="mock-board">
+        <div class="mock-col">
+          <div class="mock-col-title">进行中 · 2</div>
+          <div class="mock-card"></div>
+          <div class="mock-card"></div>
+        </div>
+        <div class="mock-col">
+          <div class="mock-col-title">待审查 · 3</div>
+          <div class="mock-card"></div>
+          <div class="mock-card"></div>
+          <div class="mock-card"></div>
+        </div>
+        <div class="mock-col">
+          <div class="mock-col-title">已完成 · 4</div>
+          <div class="mock-card"></div>
+          <div class="mock-card"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="floating-confirm-stack">
+      <section class="last-issue-restore-notice" role="status" aria-live="polite" aria-label="恢复上次打开的 Issue">
+        <div class="lir-head">
+          <div class="lir-heading">
+            <span class="lir-icon" aria-hidden="true">↺</span>
+            <strong class="lir-title">恢复上次打开的 Issue</strong>
+          </div>
+          <div class="lir-head-right">
+            <span class="lir-time">20:42</span>
+            <button type="button" class="lir-close" aria-label="关闭恢复提示" title="关闭">✕</button>
+          </div>
+        </div>
+        <div class="lir-card">
+          <div class="lir-card-top">
+            <span class="lir-dot is-running" aria-hidden="true"></span>
+            <p class="lir-issue-title">加一个简单的功能，无论怎样退出的应用程序，下一次打开都可以有一个快捷弹窗来恢复上一次打开的 issue</p>
+          </div>
+          <div class="lir-meta">
+            <span class="lir-id">ISS-184</span>
+            <span class="lir-status is-running">运行中</span>
+            <span class="lir-sep" aria-hidden="true">·</span>
+            <span class="lir-workspace" title="D:\agentdeck">
+              <span aria-hidden="true">📁</span>
+              <span class="lir-workspace-name">agentdeck</span>
+            </span>
+          </div>
+        </div>
+        <div class="lir-foot">
+          <span class="lir-hint"><kbd>Esc</kbd> 关闭</span>
+          <div class="lir-actions">
+            <button type="button" class="lir-btn">稍后</button>
+            <button type="button" class="lir-btn is-primary">恢复打开 ↗</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="app-update-notice" id="mock-update-notice" style="display:none">
+        <span class="app-update-dot"></span>
+        <strong>AgentDeck 有新版本</strong>
+        <span style="font-family:var(--font-mono);color:var(--text-dim)">v0.59.0</span>
+        <button type="button" class="lir-btn">稍后</button>
+        <button type="button" class="lir-btn is-primary">查看更新 ↗</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. 变体矩阵：已完成 / 失败 / 团队会议 -->
+  <section class="variants-grid" aria-label="不同 Issue 状态变体">
+    <div class="variant-box">
+      <div class="variant-label">Variant A · 已完成普通 Issue（短标题 + 无工作区）</div>
+      <section class="last-issue-restore-notice">
+        <div class="lir-head">
+          <div class="lir-heading">
+            <span class="lir-icon" aria-hidden="true">↺</span>
+            <strong class="lir-title">恢复上次打开的 Issue</strong>
+          </div>
+          <div class="lir-head-right">
+            <span class="lir-time">12/27 19:15</span>
+            <button type="button" class="lir-close" aria-label="关闭恢复提示">✕</button>
+          </div>
+        </div>
+        <div class="lir-card">
+          <div class="lir-card-top">
+            <span class="lir-dot is-done" aria-hidden="true"></span>
+            <p class="lir-issue-title">修复 Windows 托盘退出后窗口几何还原偏移</p>
+          </div>
+          <div class="lir-meta">
+            <span class="lir-id">ISS-179</span>
+            <span class="lir-status is-done">已完成</span>
+          </div>
+        </div>
+        <div class="lir-foot">
+          <span class="lir-hint"><kbd>Esc</kbd> 关闭</span>
+          <div class="lir-actions">
+            <button type="button" class="lir-btn">稍后</button>
+            <button type="button" class="lir-btn is-primary">恢复打开 ↗</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="variant-box">
+      <div class="variant-label">Variant B · 团队会议 Issue</div>
+      <section class="last-issue-restore-notice">
+        <div class="lir-head">
+          <div class="lir-heading">
+            <span class="lir-icon" aria-hidden="true">↺</span>
+            <strong class="lir-title">恢复上次打开的 Issue</strong>
+          </div>
+          <div class="lir-head-right">
+            <span class="lir-time">18:30</span>
+            <button type="button" class="lir-close" aria-label="关闭恢复提示">✕</button>
+          </div>
+        </div>
+        <div class="lir-card">
+          <div class="lir-card-top">
+            <span class="lir-dot is-queued" aria-hidden="true"></span>
+            <p class="lir-issue-title">热更新双通道发布流程评审会</p>
+          </div>
+          <div class="lir-meta">
+            <span class="lir-id is-meeting">会议</span>
+            <span class="lir-status is-queued">等你决定</span>
+            <span class="lir-sep" aria-hidden="true">·</span>
+            <span class="lir-workspace" title="D:\agentdeck">
+              <span aria-hidden="true">📁</span>
+              <span class="lir-workspace-name">agentdeck</span>
+            </span>
+          </div>
+        </div>
+        <div class="lir-foot">
+          <span class="lir-hint"><kbd>Esc</kbd> 关闭</span>
+          <div class="lir-actions">
+            <button type="button" class="lir-btn">稍后</button>
+            <button type="button" class="lir-btn is-primary">恢复打开 ↗</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="variant-box">
+      <div class="variant-label">Variant C · 失败待排查 Issue（超长目录名省略）</div>
+      <section class="last-issue-restore-notice">
+        <div class="lir-head">
+          <div class="lir-heading">
+            <span class="lir-icon" aria-hidden="true">↺</span>
+            <strong class="lir-title">恢复上次打开的 Issue</strong>
+          </div>
+          <div class="lir-head-right">
+            <span class="lir-time">刚刚</span>
+            <button type="button" class="lir-close" aria-label="关闭恢复提示">✕</button>
+          </div>
+        </div>
+        <div class="lir-card">
+          <div class="lir-card-top">
+            <span class="lir-dot is-failed" aria-hidden="true"></span>
+            <p class="lir-issue-title">排查 sidecar 重连后孤儿任务状态未同步</p>
+          </div>
+          <div class="lir-meta">
+            <span class="lir-id">ISS-182</span>
+            <span class="lir-status is-failed">失败</span>
+            <span class="lir-sep" aria-hidden="true">·</span>
+            <span class="lir-workspace" title="D:\projects\very-long-workspace-directory-name">
+              <span aria-hidden="true">📁</span>
+              <span class="lir-workspace-name">very-long-workspace-directory-name</span>
+            </span>
+          </div>
+        </div>
+        <div class="lir-foot">
+          <span class="lir-hint"><kbd>Esc</kbd> 关闭</span>
+          <div class="lir-actions">
+            <button type="button" class="lir-btn">稍后</button>
+            <button type="button" class="lir-btn is-primary">恢复打开 ↗</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <script>
+    document.getElementById('toggle-theme').addEventListener('click', () => {
+      document.documentElement.classList.toggle('light')
+    })
+    document.getElementById('toggle-update').addEventListener('click', () => {
+      const el = document.getElementById('mock-update-notice')
+      el.style.display = el.style.display === 'none' ? 'flex' : 'none'
+    })
+  </script>
+</body>
+</html>

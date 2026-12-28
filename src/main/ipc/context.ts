@@ -74,6 +74,8 @@ export interface IpcContext {
   readonly onFamilyNotesDeleted?: (familyId: string) => void
   /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（userData/reports，供删单回收） */
   readonly fallbackReportsDir?: string
+  /** 可选 userData 目录覆盖（供 issues:last-open-* 等持久化单测注入；生产态回退 app.getPath('userData')） */
+  readonly userDataDir?: string
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]

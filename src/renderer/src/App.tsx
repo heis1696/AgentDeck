@@ -27,6 +27,16 @@ import {
   type AvailableUpdateInfo,
   type DismissedUpdateRecord
 } from './components/AppUpdateNotice'
+import {
+  LastIssueRestoreNotice,
+  buildLastOpenIssueInput,
+  clearLastOpenIssueRecord,
+  lastOpenIssueSignature,
+  loadLastOpenIssueRecord,
+  resolveLastOpenIssueCandidate,
+  saveLastOpenIssueRecord,
+  type LastOpenIssueRecord
+} from './components/LastIssueRestoreNotice'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
@@ -61,7 +71,7 @@ const MAX_RECENT_WORKSPACES = 8
 export function App() {
   const { tasks, refresh, ready, error: tasksError, version: tasksVersion, source: tasksSource, latestVersion: tasksLatestVersion } = useTasks()
   const { settings, update } = useSettings()
-  const { issues } = useIssues()
+  const { issues, ready: issuesReady, error: issuesError } = useIssues()
   const { meetings, ready: meetingsReady, error: meetingsError, refresh: refreshMeetings } = useMeetings()
   const navigationEntries = useMemo(() => meetingNavigationEntries(tasks, meetings, issues), [tasks, meetings, issues])
   // 界面交互状态（视图/页签/面板/设置分区）全部来自交互中心：宿主只订阅，不再各持一份
@@ -461,8 +471,93 @@ export function App() {
     openSettings('updates')
   }
 
+  const [savedLastOpen, setSavedLastOpen] = useState<LastOpenIssueRecord | null>(null)
+  const [hasOpenedIssue, setHasOpenedIssue] = useState(false)
+  const [restoreDismissed, setRestoreDismissed] = useState(false)
+  const openedInSessionRef = useRef(false)
+  const openSessionRef = useRef<{ activeId: string; openedAt: number } | null>(null)
+  const lastPersistedSigRef = useRef<string | null>(null)
+  const inFlightPersistSigRef = useRef<string | null>(null)
+  const persistSeqRef = useRef(0)
+
+  useEffect(() => {
+    let mounted = true
+    void loadLastOpenIssueRecord(bridge?.issues).then((record) => {
+      if (!mounted || openedInSessionRef.current) return
+      setSavedLastOpen(record)
+    })
+    return () => {
+      mounted = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!activeId) {
+      // 关闭最后一个页签后不清空磁盘记录，但重置会话打开态：下次重新打开同一目标会记录新的打开时间并允许重落盘
+      openSessionRef.current = null
+      lastPersistedSigRef.current = null
+      inFlightPersistSigRef.current = null
+      return
+    }
+    openedInSessionRef.current = true
+    setHasOpenedIssue(true)
+    if (openSessionRef.current?.activeId !== activeId) {
+      openSessionRef.current = { activeId, openedAt: Date.now() }
+    }
+    const input = buildLastOpenIssueInput(activeId, {
+      tasks,
+      issues,
+      meetings,
+      meetingsReady,
+      openedAt: openSessionRef.current.openedAt
+    })
+    if (!input) return
+    const sig = lastOpenIssueSignature(input)
+    if (sig === lastPersistedSigRef.current || sig === inFlightPersistSigRef.current) return
+    const seq = ++persistSeqRef.current
+    inFlightPersistSigRef.current = sig
+    void saveLastOpenIssueRecord(input, bridge?.issues).then((saved) => {
+      if (inFlightPersistSigRef.current === sig) inFlightPersistSigRef.current = null
+      if (seq !== persistSeqRef.current) return
+      if (saved) lastPersistedSigRef.current = sig
+    })
+  }, [activeId, tasks, issues, meetings, meetingsReady])
+
+  const lastOpenResolution = useMemo(
+    () =>
+      resolveLastOpenIssueCandidate(savedLastOpen, {
+        tasks,
+        issues,
+        meetings,
+        tasksReady: ready,
+        issuesReady,
+        meetingsReady,
+        tasksError,
+        issuesError,
+        meetingsError
+      }),
+    [savedLastOpen, tasks, issues, meetings, ready, issuesReady, meetingsReady, tasksError, issuesError, meetingsError]
+  )
+
+  useEffect(() => {
+    if (savedLastOpen !== null && !hasOpenedIssue && lastOpenResolution.status === 'missing') {
+      void clearLastOpenIssueRecord(bridge?.issues)
+      setSavedLastOpen(null)
+    }
+  }, [savedLastOpen, hasOpenedIssue, lastOpenResolution.status])
+
+  const showLastIssueRestore = !hasOpenedIssue && !restoreDismissed && lastOpenResolution.status === 'ready'
+  const restoreLastIssue = () => {
+    if (lastOpenResolution.status !== 'ready') return
+    setRestoreDismissed(true)
+    openTask(lastOpenResolution.candidate.openTargetId)
+  }
+  const dismissLastIssueRestore = () => {
+    setRestoreDismissed(true)
+  }
+
   return <div className="app" data-view={view} data-platform={platform}>
-    <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
+    <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showLastIssueRestore && lastOpenResolution.status === 'ready' && <LastIssueRestoreNotice candidate={lastOpenResolution.candidate} onRestore={restoreLastIssue} onDismiss={dismissLastIssueRestore} />}{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <QuickCreateModal
       open={quickCreateOpen}
       onClose={() => ui.quickCreate.close()}

@@ -32,6 +32,7 @@ import type {
   SkillsShEntry
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileLink, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
+import type { LastOpenIssueInput, LastOpenIssueRecord } from '../shared/last-open-issue'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
@@ -168,6 +169,9 @@ const api: AgentDeckApi = {
     transferPreview: (sourceTaskId: string): Promise<IssueTransferPreview> => invoke('issues:transfer-preview', sourceTaskId),
     transfer: (input: IssueTransferInput): Promise<IssueTransferResult> => invoke('issues:transfer', input),
     addComment: (id: string, content: string): Promise<Comment | null> => invoke('issues:add-comment', id, content),
+    getLastOpen: (): Promise<LastOpenIssueRecord | null> => invoke('issues:last-open-get'),
+    setLastOpen: (record: LastOpenIssueInput): Promise<LastOpenIssueRecord | null> => invoke('issues:last-open-set', record),
+    clearLastOpen: (): Promise<{ ok: boolean }> => invoke('issues:last-open-clear'),
     onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => {
       const h = (_e: unknown, payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => cb(payload)
       ipcRenderer.on('issues:updated', h)

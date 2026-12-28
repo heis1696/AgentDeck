@@ -5,7 +5,7 @@ import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, Run
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetState } from '../../shared/subscriptions'
 import { createDeltaList } from './data-store'
 import type { DeltaList } from './data-store'
-import { useDeltaCatalog, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
+import { useDeltaCatalog, type DeltaCatalogLifecycle, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
 
 /** 队员（agent 身份）——与主进程 agents.ts 的 Agent 对齐 */
 export type { AgentGroup, AgentInfo, AgentModelCatalog, InnerCouncilRecord }
@@ -573,6 +573,8 @@ export async function getTaskWhenReady(id: string, opts: { attempts?: number; de
  *  对账兜底：保留窗 GC 删除 Issue 不广播（主进程仅 deleteIssue 落盘），但 GC 会级联删
  *  任务并逐个广播 task:deleted——借此低频触发一次全量刷新，防止 GC 残影长期滞留。 */
 export function useIssues() {
+  const [ready, setReady] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   // 数据面收敛到 useDeltaCatalog（与 useMeetings / BoardView 共用同一编排）；
   // 广播是 payload 形态（issue 或 issueId），在此适配成 upsert/remove 两个端口。
   const sources = useMemo<DeltaCatalogSources<Issue>>(() => ({
@@ -585,12 +587,17 @@ export function useIssues() {
     // 对账兜底：GC 删 Issue 不广播，但会级联广播 task:deleted——借此全量刷新防残影
     onCascadeDeleted: (refresh) => bridge.tasks.onDeleted(() => refresh())
   }), [])
+  const lifecycle = useMemo<DeltaCatalogLifecycle>(() => ({
+    onReadSuccess: () => { setReady(true); setError(null) },
+    onReadFailure: (cause) => { setError(cause instanceof Error ? cause.message : String(cause)) }
+  }), [])
   const { items: issues, refresh } = useDeltaCatalog<Issue>(
     (issue) => issue.id,
     (left, right) => right.updatedAt - left.updatedAt,
-    sources
+    sources,
+    lifecycle
   )
-  return { issues, refresh }
+  return { issues, refresh, ready, error }
 }
 
 export function useSettings() {
@@ -747,4 +754,19 @@ export function getGitUiBridge(): import('../../shared/git-ui').GitUiBridge | nu
 }
 export function gitUiUnsupported<T>(): import('../../shared/git-ui').GitUiResult<T> {
   return { ok: false, code: 'unsupported', error: GIT_UI_UNSUPPORTED_ERROR }
+}
+
+/** 上次打开的 Issue（issues:last-open-*）：兼容热更期旧 preload 缺方法场景 */
+export type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueRecord } from '../../shared/contracts'
+export function issueGetLastOpen(): Promise<import('../../shared/contracts').LastOpenIssueRecord | null> {
+  const fn = bridge?.issues?.getLastOpen
+  return typeof fn === 'function' ? fn() : Promise.resolve(null)
+}
+export function issueSetLastOpen(record: import('../../shared/contracts').LastOpenIssueInput): Promise<import('../../shared/contracts').LastOpenIssueRecord | null> {
+  const fn = bridge?.issues?.setLastOpen
+  return typeof fn === 'function' ? fn(record) : Promise.resolve(null)
+}
+export function issueClearLastOpen(): Promise<{ ok: boolean }> {
+  const fn = bridge?.issues?.clearLastOpen
+  return typeof fn === 'function' ? fn() : Promise.resolve({ ok: false })
 }
