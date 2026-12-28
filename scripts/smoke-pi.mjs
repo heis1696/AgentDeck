@@ -4,7 +4,7 @@
 // 长驻双向 RPC 会话（同一进程多轮复用 / get_state / turnScoped / BackendTurnStamp 隔离）、
 // 严格 LF JSONL（U+2028/U+2029 不分帧 / CRLF 剥离）、tool_execution + edit-meta、
 // message_end 用量与实时 onContextUsage、delegationText、agent_settled + get_session_stats 兜底、
-// 旧版 agent_end 150ms 收口、disposition:'handled'、extension_ui_request 自动取消、
+// 旧版 agent_end 2000ms 收口、disposition:'handled'、extension_ui_request 自动取消、
 // --append-system-prompt / --extension 隔离注入与 close() 零残留、--fork 原生分叉、
 // 存活 compact() 与离线 compactSession()、stop() 发送 abort 中止与缺失二进制降级。
 import fs from 'node:fs'
@@ -329,6 +329,36 @@ async function main() {
           continue
         }
 
+        if (text === 'DELAYED_CONTINUATION') {
+          send({ type: 'agent_start' })
+          send({ type: 'agent_end', willRetry: false })
+          setTimeout(() => {
+            send({ type: 'agent_start' })
+            send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'continued' }], stopReason: 'stop' } })
+            send({ type: 'agent_end', willRetry: false })
+            send({ type: 'agent_settled' })
+          }, 300)
+          continue
+        }
+
+        if (text === 'SETTLED_ABORTED') {
+          send({ type: 'agent_start' })
+          send({ type: 'agent_end', willRetry: false })
+          send({ type: 'agent_settled', aborted: true })
+          continue
+        }
+
+        if (text === 'TOOL_ACTIVITY') {
+          send({ type: 'tool_execution_start', toolCallId: 'active', toolName: 'bash', args: {} })
+          send({ type: 'tool_execution_update', toolCallId: 'unknown', toolName: 'bash' })
+          send({ type: 'tool_execution_update', toolCallId: 'active', toolName: 'bash', partialResult: { content: [{ type: 'text', text: 'progress' }] } })
+          send({ type: 'tool_execution_end', toolCallId: 'active', toolName: 'bash', result: {} })
+          send({ type: 'tool_execution_update', toolCallId: 'active', toolName: 'bash' })
+          send({ type: 'agent_end', willRetry: false })
+          send({ type: 'agent_settled' })
+          continue
+        }
+
         if (text === 'WAIT_FOR_ABORT') {
           abortPending = () => {
             send({
@@ -560,6 +590,7 @@ try {
   const sessionIds = []
   const turnEnds = []
   let heartbeats = 0
+  const activities = []
   const turn1 = { seq: 1, id: 'turn-1' }
   const turn2 = { seq: 2, id: 'turn-2' }
 
@@ -582,6 +613,7 @@ try {
     events: {
       onEvent: (e, t) => events.push({ e, t }),
       onHeartbeat: (t) => { if (t?.id) heartbeats++ },
+      onTurnActivity: (detail, t) => activities.push({ detail, t }),
       onSessionId: (sid, t) => sessionIds.push({ sid, t }),
       onContextUsage: (u, t) => ctxPatches.push({ u, t }),
       onTurnEnd: (r, t) => turnEnds.push({ r, t })
@@ -706,7 +738,6 @@ try {
   let seq = 4
   for (const [prompt, expectedError] of [
     ['RETRY_RECOVERED', undefined],
-    ['RETRY_LEGACY', undefined],
     ['RETRY_EXHAUSTED', '503 exhausted'],
     ['RETRY_UNCONFIRMED', '503 attempt 1'],
     ['RETRY_NEW_ERROR', 'new failure'],
@@ -720,6 +751,26 @@ try {
       && error === expectedError, prompt + '：回合结果与 send 一致，仅保留有效错误')
     eq(finals.map(({ e }) => e.text), expectedError ? [] : ['complete'], prompt + '：只为成功回复发送一次 final')
   }
+
+  const delayedStamp = { seq: ++seq, id: 'turn-' + seq }
+  let delayedDone = false
+  const delayed = session.send('DELAYED_CONTINUATION', delayedStamp).then(() => { delayedDone = true })
+  await new Promise((r) => setTimeout(r, 220))
+  ok(!delayedDone && !turnEnds.some(({ t }) => t?.id === delayedStamp.id), 'Known support waits after agent_end')
+  await delayed
+  ok(turnEnds.find(({ t }) => t?.id === delayedStamp.id)?.r.response === 'continued'
+    && events.some(({ e, t }) => t?.id === delayedStamp.id && e.kind === 'final' && e.text === 'continued'),
+    'Continuation after 300ms delivers final text')
+
+  const abortedStamp = { seq: ++seq, id: 'turn-' + seq }
+  const settledAbortError = await session.send('SETTLED_ABORTED', abortedStamp).then(() => '', (err) => err.message)
+  ok(settledAbortError.includes('\u4e2d\u6b62') && turnEnds.find(({ t }) => t?.id === abortedStamp.id)?.r.ok === false,
+    'agent_settled aborted fails the turn')
+
+  const activityStamp = { seq: ++seq, id: 'turn-' + seq }
+  await session.send('TOOL_ACTIVITY', activityStamp)
+  ok(activities.filter(({ t }) => t?.id === activityStamp.id).length === 1,
+    'Only updates for an active tool call trigger onTurnActivity')
 
   // === 7. stop() 发送 abort 中止回合 ===
   const abortTurn = session.send('WAIT_FOR_ABORT', { seq: ++seq, id: 'turn-' + seq }).then(
@@ -737,11 +788,12 @@ try {
     'session.close() 后零临时文件残留'
   )
 
-  // === 8. 旧版 Pi 0.x agent_end 150ms 兜底 + get_session_stats 补充 contextWindow ===
+  // === 8. 旧版 Pi 0.x agent_end 2000ms 兜底 + get_session_stats 补充 contextWindow ===
   console.log('兼容兜底与分叉/离线压缩：')
   process.env.FAKE_PI_NO_CONTEXT_WINDOW = '1'
   const legacyCtx = []
   const legacyEnds = []
+  const legacyStarted = Date.now()
   const legacySession = await backend.start({
     prompt: 'LEGACY_NO_SETTLED',
     workdir: tmpRoot,
@@ -753,13 +805,17 @@ try {
       onTurnEnd: (r) => legacyEnds.push(r)
     }
   })
+  const legacyElapsed = Date.now() - legacyStarted
+  const legacyRetryError = await legacySession.send('RETRY_LEGACY', { seq: 2, id: 'turn-legacy-retry' }).then(() => undefined, err => err.message)
+  ok(legacyRetryError === undefined && legacyEnds[1]?.response === 'complete', 'Legacy willRetry=true recovers successfully')
   await legacySession.close()
   delete process.env.FAKE_PI_NO_CONTEXT_WINDOW
   ok(
     legacyEnds[0]?.ok === true
+    && legacyElapsed >= 1900 && legacyElapsed < 10000
     && legacyEnds[0]?.response === 'legacy-ok'
     && legacyCtx.some((u) => u.maxTokens === 128000 && u.maxTokensSource === 'provider'),
-    '无 agent_settled 时通过 agent_end 150ms 兜底收口并用 get_session_stats 补充 contextWindow'
+    '无 agent_settled 时通过 agent_end 2000ms 兜底收口并用 get_session_stats 补充 contextWindow'
   )
 
   // === 9. --fork 原生分叉 ===

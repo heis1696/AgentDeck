@@ -246,6 +246,27 @@ export function isBackgroundCallbackTurnStart(payload: JsonObject): boolean {
   return payload.inputSource === 'background_task'
 }
 
+/** 「后台启动迹象」判定输入（zcode.ts 每回合段维护，回合段起步时重置） */
+export interface ZcodeBackgroundStartHints {
+  /** 本回合最近一次 tool.updated(kind:started/scheduled) 的时刻（0 = 本回合无工具活动） */
+  lastToolStartAt: number
+  /** 最近一次工具启动之后是否已收到任一 tool.updated(kind:result) */
+  gotResultSinceLastStart: boolean
+  /** 本回合是否出现过内容命中后台启动文案（extractBackgroundTaskIdFromToolResult）的工具结果 */
+  sawBackgroundStartText: boolean
+}
+
+/** 成功终态先于后台登记到达时，判定是否要开有界的迟到登记窗口（纯函数，smoke 直连固化）：
+ *  存在「后台启动迹象」——在途工具（started/scheduled 距终态还在窗口内且尚无结果），
+ *  或本回合见过后台启动文案——说明 CLI 可能正把任务挂后台、登记帧乱序在终态之后才到，
+ *  此刻不能立刻按成功收尾，否则迟到的登记与回调全被旧帧过滤丢弃。 */
+export function hasBackgroundStartHints(hints: ZcodeBackgroundStartHints, nowMs: number, windowMs: number): boolean {
+  if (hints.sawBackgroundStartText) return true
+  return hints.lastToolStartAt > 0
+    && nowMs - hints.lastToolStartAt <= windowMs
+    && !hints.gotResultSinceLastStart
+}
+
 /** 纯函数：这次登记是否带来真实进展（新任务，或进展指纹变化）。
  *  prev 缺指纹时不算进展（等下一次带指纹的推送裁决）；指纹一致的重复快照不算进展。 */
 export function zcodeBackgroundHasProgress(prev: ZcodeBackgroundEntry | undefined, next: ZcodeBackgroundEntry): boolean {

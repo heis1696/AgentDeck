@@ -37,6 +37,7 @@ import {
   extractBackgroundOutputPathFromToolResult,
   extractBackgroundTaskIdFromToolResult,
   formatBgDuration,
+  hasBackgroundStartHints,
   isBackgroundCallbackTurnStart,
   isZcodeBackgroundUpdate,
   toZcodeBackgroundWait,
@@ -577,6 +578,18 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       /** 竞态 1 宽限定时器：回合刚结束、台账已空，短等 CLI 的回调回合开口再收尾 */
       let bgGraceTimer: NodeJS.Timeout | undefined
       let bgGraceEnded: { response: string; ok: boolean; error?: string; delegationText?: string } | null = null
+      /** 开窗回合的 turnId（startBgGraceTimer 记）：窗口内迟到的同 turnId 工具结果允许穿过旧帧过滤补登记 */
+      let bgGraceTurnId = ''
+      /** 「后台启动迹象」判定输入（每回合段经 resetBgStartHints 重置）：最近工具启动时刻 /
+       *  启动后是否已有结果 / 是否见过后台启动文案——成功终态先于后台登记时的迟到窗口开关 */
+      let bgLastToolStartAt = 0
+      let bgGotResultSinceStart = true
+      let bgSawStartText = false
+      const resetBgStartHints = () => {
+        bgLastToolStartAt = 0
+        bgGotResultSinceStart = true
+        bgSawStartText = false
+      }
       /** 竞态 2 排水定时器：等待态中最后一个任务已移除但 CLI 不发回调，到点自动收尾 */
       let bgDrainTimer: NodeJS.Timeout | undefined
       /** M4 唯一后台等待监测句柄（经宿主 MonitorManager 或独立单次实例裁决，绝不保留双定时器） */
@@ -595,6 +608,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       ) => {
         waitingBg = false
         bgGraceEnded = null
+        bgGraceTurnId = ''
         bgWaitProgress = undefined
         bgWaitTaskLiveness = undefined
         bgWaitRemainingBudgetMs = undefined
@@ -731,15 +745,19 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       }
 
       /** 竞态 1 宽限窗：回合结束前瞬间有后台任务刚进终态（台账已空），CLI 的回调回合可能
-       *  已在排队、几十到几百毫秒内触发 turn.started——短等片刻即可无缝接住 */
-      const startBgGraceTimer = (ended: { response: string; ok: boolean; error?: string; delegationText?: string }) => {
+       *  已在排队、几十到几百毫秒内触发 turn.started——短等片刻即可无缝接住。
+       *  迟到登记窗口（成功终态先于后台登记、台账仍空但有「后台启动迹象」）共用同一窗：
+       *  窗口内台账非空 → 到点转正式等待态，仍空 → 按原结果收尾，不伪造 ok。 */
+      const startBgGraceTimer = (ended: { response: string; ok: boolean; error?: string; delegationText?: string }, turnId = '') => {
         // 本回合段已结束：放宽 turnInFlight，迟到的 turn.started 才能被识别为回调回合开口
         // （enterBgWait 路径同样置 false，两条等待路径语义一致）
         turnInFlight = false
         if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
         bgGraceEnded = ended
+        bgGraceTurnId = turnId
         bgGraceTimer = setTimeout(() => {
           bgGraceTimer = undefined
+          bgGraceTurnId = ''
           const pending = bgGraceEnded
           bgGraceEnded = null
           if (!pending || !logicalOpen || waitingBg || turnInFlight) return
@@ -882,6 +900,20 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           if (waitingBg) pushBgWaitSnapshot()
         }
       }
+      /** 工具结果宣告后台任务时的兜底登记（正文不回放为普通事件）：返回命中的后台任务 id，
+       *  内容不命中返回 null。正常回合的 result 分支与迟到登记窗口的旧帧补登记共用。 */
+      const registerBackgroundFromToolResult = (toolCallId: string, toolName: string, content: unknown): string | null => {
+        const bgId = typeof content === 'string' ? extractBackgroundTaskIdFromToolResult(content) : null
+        if (!bgId || bgLedger.has(bgId)) return bgId
+        // M3：顺手提取输出文件路径线索记入台账（文件线索不等于进程存活）
+        const bgOutputPath = typeof content === 'string' ? extractBackgroundOutputPathFromToolResult(content) : null
+        bgLedger.register({ taskId: bgId, toolCallId, toolName: toolName || 'Bash', ...(bgOutputPath ? { outputPath: bgOutputPath } : {}) })
+        const registered = bgLedger.get(bgId)
+        if (registered) emitBgMonitorSignal(bgObservation(registered, 'registered'))
+        // 若正在 post-turn 排水窗中由工具结果兜底登记了新后台任务，同样立即撤排水窗并重挂唯一监测器（防失控永久占槽）
+        onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)
+        return bgId
+      }
       /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待；唯一裁决权交 MonitorManager（M4）。 */
       const enterBgWait = () => {
         clearCallbackCap()
@@ -931,6 +963,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         lastTurnError = ''
         textOverflowed = false
         resetContextTurnState()
+        resetBgStartHints()
         turnInFlight = true
         turnActive = true
         channel()?.onBackgroundWait?.(null)
@@ -1001,7 +1034,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
 
       /** 压平空白后比较，容忍服务端拼接消息时的换行差异 */
       const squash = (s: string) => s.replace(/\s+/g, ' ').trim()
-      const handleTurnEnd = (r: { response: string; ok: boolean; error?: string }, opts?: { force?: boolean }) => {
+      const handleTurnEnd = (r: { response: string; ok: boolean; error?: string }, opts?: { force?: boolean }, turnId = '') => {
         // 协议每回合会发两种终态（完整回合回复 + 最后一条消息），只取首个完整版（每回合段去重）
         if (lastTurnEnd) return
         // 首个终态的 response 是完整回合回复：包含本回合所有中间回复（已随 text 事件
@@ -1034,7 +1067,19 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           // 竞态 1：回合结束前瞬间有后台任务刚进终态（台账已清空），CLI 的回调回合可能
           // 已在排队——挂短宽限窗接住 turn.started，而不是立刻判完成
           if (lastBgTerminalAt > 0 && Date.now() - lastBgTerminalAt <= bgCallbackGraceMs()) {
-            startBgGraceTimer(ended)
+            startBgGraceTimer(ended, turnId)
+            return
+          }
+          // 迟到登记窗口：成功终态先于后台登记到达（CLI 事件乱序），此刻台账为空但存在
+          // 「后台启动迹象」——立刻收尾会让迟到的登记与回调全被旧帧过滤丢弃。挂同一宽限
+          // 窗等补登记：窗口内台账非空 → 到点转正式等待态；仍空 → 按原结果收尾，不伪造 ok。
+          // 失败/中止/强制收口（上方守卫）与逻辑回合已关闭（logicalOpen）不开窗
+          if (hasBackgroundStartHints(
+            { lastToolStartAt: bgLastToolStartAt, gotResultSinceLastStart: bgGotResultSinceStart, sawBackgroundStartText: bgSawStartText },
+            Date.now(),
+            bgCallbackGraceMs()
+          )) {
+            startBgGraceTimer(ended, turnId)
             return
           }
         }
@@ -1075,6 +1120,12 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           const stale = isClosedTurn(turnId)
           // 旧回合的帧整个丢弃。例外：session.updated（后台任务台账跨回合有效）与压缩时间线
           if (stale && type !== 'session.updated' && type !== 'timeline') {
+            // 迟到登记窗口开放期间：收尾回合的同 turnId 工具结果可能迟到宣告后台任务
+            // （成功终态先于登记的乱序帧序）——允许穿过旧帧过滤，仅用于登记，
+            // 正文不当普通事件回放（此刻回合段已结束，回放只会污染已交付的终段）
+            if (bgGraceTurnId !== '' && turnId === bgGraceTurnId && type === 'tool.updated' && asString(payload.kind) === 'result') {
+              registerBackgroundFromToolResult(asString(payload.toolCallId), asString(payload.toolName), zcodeRecord(payload.result).content)
+            }
             // 尚未开下一回合时，第二个终态帧的 usage 仍是本回合的上下文兜底来源
             if (payload.usage !== undefined && lastTurnEnd && closedTurns.get(turnId) === channel()) {
               maybeEmitUsageFallback(payload.usage)
@@ -1126,7 +1177,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                   response: currentText.slice(0, TEXT_LIMIT),
                   ok: true,
                   error: undefined
-                }, { force: true })
+                }, { force: true }, turnId)
               }
             } else if (k === 'tool_input_start') {
               // 工具活动开始：此后的文本属于新的一条 assistant 消息
@@ -1151,6 +1202,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               lastSegment = ''
               // 新工具活动开始：竞态 1 的「刚完成」宽限窗不再适用（CLI 明显在跑新东西）
               lastBgTerminalAt = 0
+              // 迟到登记窗口判定输入：在途工具起点（started/scheduled 起算，收到 result 即销项）
+              bgLastToolStartAt = Date.now()
+              bgGotResultSinceStart = false
               emit({
                 kind: 'tool',
                 text: toolName,
@@ -1163,6 +1217,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               })
             } else if (k === 'result') {
               lastSegment = ''
+              // 工具已出结果：在途工具的「后台启动迹象」销项
+              bgGotResultSinceStart = true
               const res = zcodeRecord(payload.result)
               const preview =
                 typeof res.content === 'string'
@@ -1184,18 +1240,14 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               })
               // 兜底登记：result 内容宣告后台任务而台账里没有（session.updated 登记乱序/丢失）。
               // 不在这里报「已启动」：紧随其后的 session.updated 才带 description/command，状态行由它发
-              const bgId = typeof res.content === 'string' ? extractBackgroundTaskIdFromToolResult(res.content) : null
-              if (bgId && !bgLedger.has(bgId)) {
-                // M3：顺手提取输出文件路径线索记入台账（文件线索不等于进程存活）
-                const bgOutputPath = typeof res.content === 'string' ? extractBackgroundOutputPathFromToolResult(res.content) : null
-                bgLedger.register({ taskId: bgId, toolCallId, toolName: toolName || 'Bash', ...(bgOutputPath ? { outputPath: bgOutputPath } : {}) })
-                const registered = bgLedger.get(bgId)
-                if (registered) emitBgMonitorSignal(bgObservation(registered, 'registered'))
-                // 若正在 post-turn 排水窗中由工具结果兜底登记了新后台任务，同样立即撤排水窗并重挂唯一监测器（防失控永久占槽）
-                onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)
-              }
+              // 内容命中后台启动文案即记「后台启动迹象」（迟到登记窗口的判定输入，与是否登记成功无关）
+              if (registerBackgroundFromToolResult(toolCallId, toolName, res.content)) bgSawStartText = true
+            } else if (k === 'scheduled') {
+              // 排程同样是在途工具（迟到登记窗口的判定输入），正文照旧静默
+              bgLastToolStartAt = Date.now()
+              bgGotResultSinceStart = false
             }
-            // scheduled 阶段静默
+            // 其余阶段静默
           } else if (payload.response !== undefined && payload.usage !== undefined) {
             // 回合终态：payload 带 response + usage。
             // usage 必须在 handleTurnEnd（同步触发 batcher.close 关门）之前发射，否则会被 batcher 静默丢弃；
@@ -1212,7 +1264,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               response: String(payload.response ?? ''),
               ok: payload.resultType !== 'error',
               error: payload.resultType === 'error' ? String(payload.response ?? '') : undefined
-            })
+            }, undefined, turnId)
           } else if (type === 'turn.completed' || type === 'turn.failed' || asString(payload.kind) === 'turn.terminal') {
             // 0.16.x 服务端的回合终态事实：kind:"turn.terminal" + status/resultType +
             // tokenCount/durationMs/toolCallCount，payload 里没有 response/usage 字段
@@ -1234,7 +1286,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 : interrupted
                   ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`
                   : undefined
-            })
+            }, undefined, turnId)
           } else if (type === 'checkpoint.created') {
             emit({ kind: 'status', text: 'checkpoint' })
           } else if (type === 'model.request.status') {
@@ -1395,7 +1447,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 response: currentText,
                 ok: telemetry.status === 'success',
                 error: telemetry.status === 'success' ? undefined : (asString(telemetry.errorMessage) || asString(telemetry.errorCode) || lastTurnError || `turn ended: ${telemetry.status}`)
-              })
+              }, undefined, turnId)
             }
           }
           // telemetry 的 model.request.status 与 session/event 重复，静默
@@ -1560,10 +1612,12 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         lastTurnError = ''
         textOverflowed = false
         resetContextTurnState()
+        resetBgStartHints()
         turnActive = true
         turnInFlight = true
         logicalOpen = true
         lastBgTerminalAt = 0
+        bgGraceTurnId = ''
         delegationScanAccum = ''
         bgLedger.clear()
         openingResumed = false
@@ -1609,6 +1663,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           lastBgTerminalAt = 0
           if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
           bgGraceEnded = null
+          bgGraceTurnId = ''
           if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
           // 串行化：上一回合仍在跑（调用方已放弃等待/被中断，含回调回合进行中）时，先停掉它
           // 并等终态，否则两个回合的流式事件与终态会互相错配——旧终态误 resolve 新等待、
@@ -1665,6 +1720,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           lastTurnError = ''
           textOverflowed = false
           resetContextTurnState()
+          resetBgStartHints()
           if (!continuingBgWait) delegationScanAccum = ''
           turnActive = true
           turnInFlight = true

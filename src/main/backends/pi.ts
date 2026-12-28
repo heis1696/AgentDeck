@@ -43,7 +43,9 @@ const STATS_TIMEOUT_MS = 2_000
 const COMPACT_TIMEOUT_MS = 120_000
 const ABORT_TIMEOUT_MS = 3_000
 const CLOSE_GRACE_MS = 2_000
-const AGENT_END_FALLBACK_MS = 150
+// Pi 0.80.4 起支持 agent_settled；get_state 不暴露版本，按进程观察事件判定。
+const configuredFallbackMs = Number(process.env.AGENTDECK_PI_AGENT_END_FALLBACK_MS)
+const AGENT_END_FALLBACK_MS = Number.isFinite(configuredFallbackMs) && configuredFallbackMs > 0 ? configuredFallbackMs : 2_000
 
 function piExecEnv(command: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = extra ? { ...process.env, ...extra } : { ...process.env }
@@ -770,6 +772,7 @@ export function createPiBackend(): AgentBackend {
         resolve: (result: BackendTurnResult) => void
       }
 
+      let supportsAgentSettled = false
       let activeTurn: ActiveTurnState | null = null
       let turnChain: Promise<void> = Promise.resolve()
 
@@ -919,6 +922,10 @@ export function createPiBackend(): AgentBackend {
         }
 
         if (eventType === 'compaction_start') {
+          if (activeTurn?.agentEndFallbackTimer) {
+            clearTimeout(activeTurn.agentEndFallbackTimer)
+            activeTurn.agentEndFallbackTimer = undefined
+          }
           if (activeTurn) emitTurn(activeTurn, { kind: 'status', text: '✦ Pi 正在压缩会话上下文…' })
           else lastTurnEvents.onEvent({ kind: 'status', text: '✦ Pi 正在压缩会话上下文…', ts: Date.now() })
           return
@@ -986,6 +993,11 @@ export function createPiBackend(): AgentBackend {
         }
 
         if (eventType === 'tool_execution_update') {
+          const toolCallId = jsonString(j.toolCallId)
+          if (toolCallId && state.pendingEdits.has(toolCallId)) {
+            touchTurn(state)
+            state.turnEvents.onTurnActivity?.()
+          }
           return
         }
 
@@ -1097,6 +1109,8 @@ export function createPiBackend(): AgentBackend {
         }
 
         if (eventType === 'agent_settled') {
+          supportsAgentSettled = true
+          if (j.aborted === true) state.turnError ||= 'Pi 回合已中止'
           void settleTurnNow(state, { queryStats: true })
           return
         }
@@ -1119,7 +1133,7 @@ export function createPiBackend(): AgentBackend {
             }
             if (lastAssistant) recordAssistantFailure(state, lastAssistant)
           }
-          if (j.willRetry !== true) {
+          if (j.willRetry !== true && !supportsAgentSettled) {
             if (state.agentEndFallbackTimer) clearTimeout(state.agentEndFallbackTimer)
             state.agentEndFallbackTimer = setTimeout(() => {
               state.agentEndFallbackTimer = undefined

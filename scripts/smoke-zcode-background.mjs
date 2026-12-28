@@ -18,6 +18,10 @@
 // [14] bg-manual-complete    : completeBackgroundWait 跳过等待（显式人工裁决：取消残留 + 快照归 null + 立刻收尾）
 // [15] bg-cancelled-no-callback: 取消后 CLI 永不发回调 → 排水窗到点自动 ok:true 收尾
 // [16] bg-query-running-capped : 同实例 backgroundBashOutput 证实 running 时静默仍推进 stalled，capped 报仍在运行/被预算截断且零取消
+// [17] bg-late-tool-reg        : 成功终态先于后台登记（乱序帧序）→ 迟到的同 turnId 工具结果穿过旧帧过滤补登记 → 回调回合结果交付
+// [18] bg-late-session-reg     : 同 [17] 但迟到登记只经 session.updated；窗口到点转正式等待态，迟到的回调仍被接住
+// [19] bg-late-window-expire   : 有「后台启动迹象」但窗口内无登记无回调 → 到点按首回合原结果及时收口、不多等
+// [20] bg-fail-no-window       : 失败终态不开迟到登记窗口，立即按错误收口
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -52,6 +56,90 @@ const bg = await import(pathToFileURL(ledgerOut).href)
 const fixture = path.join(root, 'scripts', 'fixtures', 'fake-zcode-app-server.mjs')
 const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zbg-'))
 
+// 迟到登记窗口专用仿真服务端（本 smoke 运行时生成到临时目录，不改动共享 fixture）：
+// 共享 fixture 表达不了「成功终态先于后台登记到达」的乱序帧序（v4/telemetry turn.terminal
+// 先关回合、迟到的 tool.updated/session.updated 再补登记——真实缺陷的到达顺序）。
+// 场景（FAKE_SCENARIO 选择）：
+//   bg-late-tool-reg     : 首回合段（文本 STARTED + 在途工具 started 无 result）→ telemetry turn.terminal
+//                          success 先到 → +60ms 迟到同 turnId 工具结果宣告 exec_late → 补 session.updated
+//                          登记 → 完成后回调回合（窗口内）→ CALLBACK-DONE
+//   bg-late-session-reg  : 同上但无迟到工具结果，登记只经 session.updated（旧帧过滤的既有豁免通道）；
+//                          回调晚于窗口（+1120ms > 窗口 800ms）→ 窗口到点先转正式等待态再接回调
+//   bg-late-window-expire: 首回合段同上 → telemetry 终态后窗口内无任何登记也无回调 → 到点按原结果收尾
+//   bg-fail-no-window    : 首回合段同上 → telemetry turn.terminal failed → 不开窗立即收口
+const lateRegFixture = path.join(workdir, 'fake-zcode-late-reg.mjs')
+fs.writeFileSync(lateRegFixture, `
+import readline from 'node:readline'
+const scenario = process.env.FAKE_SCENARIO
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const event = (turnId, type, payload) => write({ method: 'session/event', params: { turnId, type, payload } })
+const delta = (turnId, text) => event(turnId, 'model.streaming', { kind: 'text_delta', delta: text })
+const toolStarted = (turnId, callId) => event(turnId, 'tool.updated', { kind: 'started', toolCallId: callId, toolName: 'Bash', args: '{"command":"sleep 12"}' })
+const lateToolResult = (turnId, callId, taskId) => event(turnId, 'tool.updated', { kind: 'result', toolCallId: callId, toolName: 'Bash', result: { success: true, content: 'Command running in background with ID: ' + taskId + '. Output is being written to: ' + taskId + '.log. You will be notified when it completes.' } })
+const bgUpdate = (taskId, status, extra = {}) => write({ method: 'session/event', params: { type: 'session.updated', payload: { taskId, toolCallId: 'call_' + taskId, toolName: 'Bash', taskKind: 'bash', command: 'sleep 12', description: 'Fake background ' + taskId, status, ...extra } } })
+const terminalTelemetry = (turnId, status) => write({ method: 'v4/telemetry/event', params: { turnId, kind: 'turn.terminal', status } })
+const callbackTurn = (text) => {
+  event('turn_cb', 'turn.started', { backgroundSource: 'bash', inputSource: 'background_task', input: '<task-notification><task-id>bg</task-id></task-notification>' })
+  delta('turn_cb', text)
+  event('turn_cb', 'turn.completed', { kind: 'turn.terminal', status: 'success', resultType: 'finish', durationMs: 9, tokenCount: 7, toolCallCount: 0 })
+}
+// 首回合段：文本 + 在途工具（started 无 result）——「后台启动迹象」的判定输入
+const firstSegment = (turnId) => {
+  event(turnId, 'turn.started', {})
+  delta(turnId, 'STARTED')
+  toolStarted(turnId, 'call_late')
+}
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  if (msg.method === 'session/create') return write({ id: msg.id, result: { session: { sessionId: 'sess_late' } } })
+  if (msg.id !== undefined) write({ id: msg.id, result: {} })
+  if (msg.method !== 'session/send') return
+  if (scenario === 'bg-late-tool-reg') {
+    firstSegment('turn_late')
+    terminalTelemetry('turn_late', 'success')
+    setTimeout(() => {
+      // 迟到：同 turnId 的工具结果宣告后台任务（此刻回合已被首个终态关闭），随后补 session.updated 登记
+      lateToolResult('turn_late', 'call_late', 'exec_late')
+      event('turn_late', 'turn.completed', { response: 'STARTED', usage: { inputTokens: 1, outputTokens: 1 } })
+      setTimeout(() => {
+        bgUpdate('exec_late', 'running')
+        setTimeout(() => {
+          bgUpdate('exec_late', 'completed', { completedAt: Date.now() })
+          callbackTurn('LATE-CALLBACK-DONE')
+        }, 120)
+      }, 60)
+    }, 60)
+    return
+  }
+  if (scenario === 'bg-late-session-reg') {
+    firstSegment('turn_late')
+    terminalTelemetry('turn_late', 'success')
+    setTimeout(() => {
+      // 迟到登记只经 session.updated（无迟到工具结果）
+      bgUpdate('exec_late2', 'running')
+      setTimeout(() => {
+        bgUpdate('exec_late2', 'completed', { completedAt: Date.now() })
+        // 回调晚于迟到登记窗口（120+1000 > 窗口 800ms）：窗口到点台账非空先转正式等待态，回调再被接住
+        callbackTurn('LATE-SESSION-CB-DONE')
+      }, 1000)
+    }, 60)
+    return
+  }
+  if (scenario === 'bg-late-window-expire') {
+    firstSegment('turn_late')
+    terminalTelemetry('turn_late', 'success')
+    // 窗口内无任何迟到登记、也无回调：到点按首回合原结果收尾
+    return
+  }
+  if (scenario === 'bg-fail-no-window') {
+    firstSegment('turn_late')
+    terminalTelemetry('turn_late', 'failed')
+    return
+  }
+})
+`)
+
 let failed = false
 const assert = (cond, msg) => {
   if (!cond) throw new Error(`ASSERT FAIL: ${msg}`)
@@ -75,10 +163,10 @@ const waitUntil = (fn, ms = 6000, label = 'condition') => new Promise((resolve, 
 })
 const isWaitingStatus = (e) => e.kind === 'status' && /后台任务还在跑/.test(e.text ?? '')
 
-async function runScenario({ scenario, env = {} }) {
+async function runScenario({ scenario, env = {}, fixture: fixturePath = fixture }) {
   process.env.FAKE_SCENARIO = scenario
   for (const [k, v] of Object.entries(env)) process.env[k] = v
-  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixturePath }))
   const events = []
   const turnEnds = []
   const heartbeats = []
@@ -134,9 +222,9 @@ async function runScenario({ scenario, env = {} }) {
   }
 }
 
-async function scenario(name, env, body) {
+async function scenario(name, env, body, fixturePath) {
   console.log(`[${name}] ...`)
-  const run = await runScenario({ scenario: name, env })
+  const run = await runScenario({ scenario: name, env, ...(fixturePath ? { fixture: fixturePath } : {}) })
   try {
     await body(run)
   } catch (error) {
@@ -174,6 +262,14 @@ console.log('[0] zcode-background 纯函数面...')
   assert(bg.isBackgroundCallbackTurnStart({ backgroundSource: 'bash', inputSource: 'background_task' }) === true, '回调回合识别（backgroundSource）')
   assert(bg.isBackgroundCallbackTurnStart({ inputSource: 'background_task' }) === true, '回调回合识别（仅 inputSource，OR 条件）')
   assert(bg.isBackgroundCallbackTurnStart({}) === false && bg.isBackgroundCallbackTurnStart({ backgroundSource: '' }) === false && bg.isBackgroundCallbackTurnStart({ inputSource: 'user' }) === false, '普通回合不识别为回调')
+  // 「后台启动迹象」判定（迟到登记窗口的开关，hasBackgroundStartHints 纯函数）
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 0, gotResultSinceLastStart: true, sawBackgroundStartText: false }, 1000, 1500) === false, '无工具活动不开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 900, gotResultSinceLastStart: true, sawBackgroundStartText: false }, 1000, 1500) === false, '工具已出结果不开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 900, gotResultSinceLastStart: false, sawBackgroundStartText: false }, 1000, 1500) === true, '在途工具（窗口内启动尚无结果）开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 900, gotResultSinceLastStart: false, sawBackgroundStartText: false }, 1000, 1000) === true, '窗口边界（距终态恰好 windowMs）开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 900, gotResultSinceLastStart: false, sawBackgroundStartText: false }, 3000, 1500) === false, '工具启动早于窗口不开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 0, gotResultSinceLastStart: true, sawBackgroundStartText: true }, 1000, 1500) === true, '见过后台启动文案即开窗')
+  assert(bg.hasBackgroundStartHints({ lastToolStartAt: 3000, gotResultSinceLastStart: true, sawBackgroundStartText: true }, 10000, 1500) === true, '后台启动文案优先于窗口时效')
   // Subagent / DynamicWorkflow 载荷识别（zcode.cjs 2026-12-13：default 分支 → session.updated）
   assert(bg.isZcodeBackgroundUpdate({ agentId: 'agent_1', background: true }) === true, 'SubagentSpawned（background+agentId 无 status）识别')
   assert(bg.isZcodeBackgroundUpdate({ agentId: 'a' }) === false, '裸 agentId 无 status/phase/background 不识别')
@@ -480,6 +576,67 @@ await scenario('bg-query-running-capped', { AGENTDECK_BG_QUIET_MS: '100', AGENTD
   await wait(200)
   assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '仍在运行绝不取消后台任务')
 })
+
+// ---- [17] bg-late-tool-reg：成功终态先于后台登记 → 迟到工具结果补登记 → 回调回合结果交付 ----
+// 缺陷帧序（真机乱序）：telemetry turn.terminal 先关回合并按台账为空立刻收尾，迟到的
+// tool.updated "running in background with ID: x" 被旧帧过滤、回调 turn.started 又因回合
+// 已关闭被主动掐断。修复后：有「后台启动迹象」不立刻收尾，窗口内迟到登记生效、回调照常接住
+await scenario('bg-late-tool-reg', { AGENTDECK_BG_CALLBACK_GRACE_MS: '800' }, async (run) => {
+  const r = await withTimeout(run.firstTurnEnd, 8000, '迟到登记后回调收尾')
+  assert(r.ok, `迟到登记接住后台任务并等回调收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('LATE-CALLBACK-DONE'), `最终交付的是回调回合结果而非首回合结果 (got ${JSON.stringify(r.response).slice(0, 80)})`)
+  assert(!(r.response ?? '').includes('STARTED'), '首回合半截结果不被当最终交付')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1 && (finals[0].text ?? '').includes('LATE-CALLBACK-DONE'), 'final 恰好一次且为回调内容')
+  assert(run.events.some((e) => e.kind === 'status' && /后台任务已启动/.test(e.text ?? '')), '迟到的工具结果完成了后台任务登记')
+  assert(run.events.some((e) => e.kind === 'status' && /继续执行/.test(e.text ?? '')), '回调回合照常开启')
+  const lateResultEvents = run.events.filter((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data?.toolCallId === 'call_late')
+  assert(lateResultEvents.length === 0, '迟到的工具结果只用于登记，正文不当普通事件回放')
+}, lateRegFixture)
+
+// ---- [18] bg-late-session-reg：迟到登记只经 session.updated；窗口到点转正式等待态，迟到回调仍被接住 ----
+await scenario('bg-late-session-reg', { AGENTDECK_BG_CALLBACK_GRACE_MS: '800' }, async (run) => {
+  const r = await withTimeout(run.firstTurnEnd, 9000, 'session.updated 迟到登记后回调收尾')
+  assert(r.ok, `session.updated 迟到登记生效并等回调收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('LATE-SESSION-CB-DONE'), `最终交付的是回调回合结果 (got ${JSON.stringify(r.response).slice(0, 80)})`)
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1 && (finals[0].text ?? '').includes('LATE-SESSION-CB-DONE'), 'final 恰好一次且为回调内容')
+  assert(run.events.some(isWaitingStatus), '窗口到点台账非空，转正式后台等待态（等待回调晚于窗口）')
+  assert(run.events.some((e) => e.kind === 'status' && /后台任务已启动/.test(e.text ?? '') && /exec_late2/.test(e.text ?? '')), 'session.updated 的迟到登记报已启动')
+}, lateRegFixture)
+
+// ---- [19] bg-late-window-expire：有后台启动迹象但窗口内无登记无回调 → 按原结果及时收口 ----
+await scenario('bg-late-window-expire', { AGENTDECK_BG_CALLBACK_GRACE_MS: '400' }, async (run) => {
+  await waitUntil(() => run.events.some((e) => e.kind === 'text' && (e.text ?? '').includes('STARTED')), 6000, '首回合文本出现')
+  const t0 = Date.now()
+  const r = await withTimeout(run.firstTurnEnd, 3000, '窗口到期按原结果收尾')
+  const elapsed = Date.now() - t0
+  assert(r.ok, `窗口到期台账仍空按原结果正常收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('STARTED'), '交付的是首回合原结果（不伪造、不吞掉）')
+  assert(elapsed < 1200, `窗口（400ms）到点即收口、不多等（耗时 ${elapsed}ms）`)
+  assert(!run.events.some(isWaitingStatus), '台账为空不进后台等待态')
+  await wait(200)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1 && (finals[0].text ?? '').includes('STARTED'), 'final 恰好一次且为首回合内容')
+}, lateRegFixture)
+
+// ---- [20] bg-fail-no-window：失败终态不开迟到登记窗口 ----
+await scenario('bg-fail-no-window', { AGENTDECK_BG_CALLBACK_GRACE_MS: '800' }, async (run) => {
+  await waitUntil(() => run.events.some((e) => e.kind === 'text' && (e.text ?? '').includes('STARTED')), 6000, '首回合文本出现')
+  const t0 = Date.now()
+  const r = await withTimeout(run.firstTurnEnd, 3000, '失败终态立即收尾')
+  const elapsed = Date.now() - t0
+  assert(r.ok === false, `失败终态以错误收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert(elapsed < 500, `失败终态不开窗、立即收口（耗时 ${elapsed}ms，窗口 800ms 未等满）`)
+  await wait(200)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  assert(!run.events.some(isWaitingStatus), '失败终态不进后台等待态')
+}, lateRegFixture)
 
 if (failed) process.exit(1)
 console.log('✅ SMOKE PASSED')
