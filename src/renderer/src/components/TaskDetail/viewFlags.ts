@@ -21,7 +21,7 @@ interface ViewFlagsOptions {
 
 export function deriveViewFlags({
   focusedNode, focusedNodeId, focusedTask, rootTask, rootId, activeCouncil, activeConsult, activeMeeting,
-  handoffSuccessor, currentIntegration, turns
+  handoffSuccessor, currentIntegration
 }: ViewFlagsOptions) {
   const isChildView = focusedNode?.kind === 'task' && focusedTask.id !== rootId
   const isMemberView = focusedNode?.kind === 'council_member'
@@ -38,7 +38,11 @@ export function deriveViewFlags({
     && (focusedTask.status === 'running' || focusedTask.backgroundWait.phase === 'orphaned')
     ? focusedTask.backgroundWait
     : null
-  const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
+  // 普通多轮对话不再常驻「交接摘要」条（原始指令已在首轮与属性抽屉中）；
+  // 持续施工任务的交接上下文已整合进右侧抽屉「施工」页签，仅子单/会诊成员或无施工档案的真实转接/交接保留。
+  const showHandoffBrief = showTaskContext && (
+    isChildView || isMemberView || (!focusedTask.relayProgress && (Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer)))
+  )
 
   return {
     isChildView, isMemberView, showTaskContext, canTransferRoot, showFollowUpComposer, showRunRail,

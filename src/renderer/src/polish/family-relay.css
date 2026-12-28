@@ -77,6 +77,11 @@
   gap: 10px;
 }
 
+.relay-end-banner.is-collapsed {
+  padding: 7px 12px;
+  gap: 0;
+}
+
 .relay-end-banner.is-all-done {
   border-left-color: var(--status-done);
   background: linear-gradient(90deg, color-mix(in srgb, var(--status-done) 7%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
@@ -102,6 +107,11 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.relay-end-banner.is-collapsed .relay-end-top {
+  align-items: center;
 }
 
 .relay-end-head {
@@ -109,6 +119,8 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
 }
 
 .relay-end-badge {
@@ -205,6 +217,56 @@
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+/* 折叠 / 关闭：幽灵按钮；双类选择器用于压过全局 .icon-btn 的尺寸与底色 */
+.relay-end-actions .relay-end-toggle,
+.relay-end-actions .relay-end-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.relay-end-actions .relay-end-close {
+  width: 26px;
+  padding: 0;
+}
+
+.relay-end-actions .relay-end-toggle:hover,
+.relay-end-actions .relay-end-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* 收起态压低控件，使整条约 36px */
+.relay-end-banner.is-collapsed .relay-end-actions .btn {
+  min-height: 22px;
+  height: 22px;
+  padding-block: 0;
+}
+
+.relay-end-banner.is-collapsed .relay-end-actions .relay-end-toggle,
+.relay-end-banner.is-collapsed .relay-end-actions .relay-end-close {
+  height: 22px;
+}
+
+.relay-end-banner.is-collapsed .relay-end-actions .relay-end-close {
+  width: 22px;
 }
 
 /* 收官动作按钮色语义（对齐原型 done-cta / warn-cta / violet-cta）*/

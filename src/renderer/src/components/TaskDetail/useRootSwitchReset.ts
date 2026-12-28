@@ -11,12 +11,16 @@ interface RootSwitchResetOptions {
   setNarrowTreeCollapsed: (next: boolean) => void
   drawerTab: DrawerTab | null
   setDrawerTab: (next: DrawerTab | null) => void
+  checkpointsOpen: boolean
+  setCheckpointsOpen: (next: boolean) => void
+  quickGuideOpen: boolean
+  setQuickGuideOpen: (next: boolean) => void
   reportedMeetingRef: MutableRefObject<string | null>
 }
 
 export function useRootSwitchReset({
   rootId, familyId, renaming, setRenaming, narrowTreeCollapsed, setNarrowTreeCollapsed,
-  drawerTab, setDrawerTab, reportedMeetingRef
+  drawerTab, setDrawerTab, checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen, reportedMeetingRef
 }: RootSwitchResetOptions) {
   // 跨家族时抽屉与窄屏临时收起回归默认；同家族切根保留，左树偏好保存在交互中心
   const prevRootRef = useRef(rootId)
@@ -25,6 +29,8 @@ export function useRootSwitchReset({
     prevRootRef.current = rootId
     reportedMeetingRef.current = null
     if (renaming) setRenaming(false)
+    if (checkpointsOpen) setCheckpointsOpen(false)
+    if (quickGuideOpen) setQuickGuideOpen(false)
     if (prevFamilyRef.current !== familyId) {
       if (narrowTreeCollapsed) setNarrowTreeCollapsed(false)
       if (drawerTab !== null) setDrawerTab(null)

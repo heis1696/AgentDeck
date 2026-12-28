@@ -1603,7 +1603,10 @@ html:root .agent-picker-menu {
 }
 
 .wb-stage-head {
-  flex: 0 0 48px;
+  position: relative;
+  z-index: 26;
+  container-type: inline-size;
+  flex: 0 0 auto;
   min-height: 48px;
   padding: 6px 18px;
   display: flex;
@@ -1882,6 +1885,12 @@ html:root .agent-picker-menu {
   padding: 0 8px;
 }
 
+.wb-cp-trigger.is-active {
+  border-color: var(--nav-active-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 /* Segmented Drawer Pill Rail */
 .wb-drawer-triggers {
   display: inline-flex;
@@ -1944,6 +1953,38 @@ html:root .agent-picker-menu {
 .wb-drawer-pill.is-active .wb-pill-badge {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.wb-pill-badge.is-err,
+.wb-drawer-pill.is-active .wb-pill-badge.is-err {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.wb-pill-badge.is-warn,
+.wb-drawer-pill.is-active .wb-pill-badge.is-warn {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.wb-pill-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-running);
+}
+
+.wb-pill-dot.is-err {
+  background: var(--status-failed);
+}
+
+.wb-pill-dot.is-warn {
+  background: var(--status-queued);
+}
+
+.wb-pill-dot.is-live {
+  background: var(--status-running);
 }
 
 .wb-run-rail {
@@ -2890,7 +2931,8 @@ html:root .agent-picker-menu {
 }
 
 .wb-drawer-files,
-.wb-drawer-props {
+.wb-drawer-props,
+.wb-drawer-relay {
   flex: 1 1 0;
   min-height: 0;
   display: flex;
@@ -3170,6 +3212,33 @@ html:root .agent-picker-menu {
   }
 }
 
+@container (max-width: 820px) {
+  .wb-meta-inline {
+    display: none;
+  }
+}
+
+@container (max-width: 680px) {
+  .wb-cp-trigger-label {
+    display: none;
+  }
+  .wb-drawer-pill {
+    padding: 0 6px;
+  }
+}
+
+@container (max-width: 560px) {
+  .wb-drawer-pill > span:not(.wb-pill-badge):not(.wb-pill-dot) {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .wb-meta-inline {
+    display: none;
+  }
+}
+
 @media (max-width: 1040px) {
   .wb-mission-tree {
     flex: 0 0 220px;
@@ -3183,6 +3252,12 @@ html:root .agent-picker-menu {
   .wb-handoff-body {
     padding-left: 24px;
     padding-right: 20px;
+  }
+}
+
+@media (max-width: 760px) {
+  .wb-cp-trigger-label {
+    display: none;
   }
 }
 

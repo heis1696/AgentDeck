@@ -1,18 +1,21 @@
 // 任务详情页主组件：按固定顺序挂载各 hook（effect 顺序依赖它），再拼装各界面区域。
-import { useCallback } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import type { Task } from '../../../../shared/types'
 import { useIssueDetails } from '../../hooks/useIssueDetails'
 import { useTaskEvents } from '../../hooks/useTaskEvents'
 import { useTurnTimeline } from '../../hooks/turnModel'
 import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
-import { isParkedQueued, PARKED_QUEUED_LABEL } from '../../labels'
 import { ChatResources } from '../ChatResources'
 import { IssueReviewReminder, readReviewInterval } from '../task/IssueReviewReminder'
 import { MissionTree } from '../task/MissionTree'
 import { RelayConclusionBanner } from '../task/RelayConclusionBanner'
-import { CheckpointsPanel } from '../task/CheckpointsPanel'
-import { RelayReview } from '../task/RelayReview'
+import { CheckpointsPanel, hasCheckpointCapability } from '../task/CheckpointsPanel'
+import { RelayReview, RelayReviewModal, hasRelayReviewCapability, type RelayReviewView } from '../task/RelayReview'
+import { RelayAlertStrip, type RelayAlertTargetSection } from '../task/RelayAlertStrip'
 import { RelayLivePanel } from '../task/RelayLivePanel'
+import { RelayQuickGuidePopover } from '../task/RelayQuickGuidePopover'
+import { deriveRelayLiveSignals } from '../task/relayLiveModel'
+import { ui } from '../../ui/interaction-center'
 import { RightDrawer } from '../task/RightDrawer'
 import { TaskComposer } from '../task/TaskComposer'
 import { UserQuestionCard } from '../task/UserQuestionCard'
@@ -52,13 +55,43 @@ import { useRenameState, useTitleRename } from './useTitleRename'
 import { useWorkbenchPanels } from './useWorkbenchPanels'
 import { deriveViewFlags } from './viewFlags'
 
+const CONCLUSION_DISMISS_STORAGE_KEY = 'agentdeck:relay-conclusion-dismissed'
+
+function readDismissedConclusions(): string[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(CONCLUSION_DISMISS_STORAGE_KEY) ?? '[]')
+    return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string').slice(-120) : []
+  } catch {
+    return []
+  }
+}
+
+function writeDismissedConclusions(keys: readonly string[]) {
+  try {
+    localStorage.setItem(CONCLUSION_DISMISS_STORAGE_KEY, JSON.stringify(keys.slice(-120)))
+  } catch {
+    /* 静默降级：隐私/配额受限时退回内存态 */
+  }
+}
+
 export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[]; onSelect: (id: string) => void }) {
   const { rootTask, rootId, issueId, dockRootId, familyId, familyKey } = useTaskFamily(task, tasks)
   const {
     narrowTreeCollapsed, setNarrowTreeCollapsed, lineageOpenSeq, setLineageOpenSeq,
     drawerTab, setDrawerTab, propsFocus, setPropsFocus, drawerFocusSeq, setDrawerFocusSeq,
-    filesTriggerRef, splitTriggerRef, notesTriggerRef, propsTriggerRef, lastDrawerTriggerRef, viewportWidth
+    checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
+    filesTriggerRef, splitTriggerRef, relayTriggerRef, notesTriggerRef, propsTriggerRef,
+    checkpointsTriggerRef, quickGuideTriggerRef, lastDrawerTriggerRef, viewportWidth
   } = useWorkbenchPanels()
+  const [relayReviewView, setRelayReviewView] = useState<RelayReviewView | undefined>(undefined)
+  const [relayFocusSection, setRelayFocusSection] = useState<{ target: RelayAlertTargetSection; seq: number } | undefined>(undefined)
+  const [dismissedConclusionKeys, setDismissedConclusionKeys] = useState<string[]>(readDismissedConclusions)
+  const prevReviewRootRef = useRef(rootId)
+  if (prevReviewRootRef.current !== rootId) {
+    prevReviewRootRef.current = rootId
+    if (relayReviewView !== undefined) setRelayReviewView(undefined)
+    if (relayFocusSection !== undefined) setRelayFocusSection(undefined)
+  }
   const renameState = useRenameState()
   const { renaming, setRenaming, renameDraft, setRenameDraft, renameTriggerRef, renameInputRef } = renameState
   const {
@@ -68,7 +101,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   } = useTaskDialogs()
   useRootSwitchReset({
     rootId, familyId, renaming, setRenaming, narrowTreeCollapsed, setNarrowTreeCollapsed,
-    drawerTab, setDrawerTab, reportedMeetingRef
+    drawerTab, setDrawerTab, checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
+    reportedMeetingRef
   })
 
   const councils = useInnerCouncils(familyKey, rootId)
@@ -91,6 +125,33 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const inRelay = relays.length > 1 || rootTask.continuousRelay === true || Boolean(progress) || Boolean(relayConclusion)
   const showRelayPill = inRelay && focusedNodeId === rootId
   const showRelayEndBanner = focusedNodeId === rootId && inRelay && isLastRelay && rootTask.status === 'done' && rootTask.pendingQuestion?.status !== 'pending'
+  const relaySignals = useMemo(() => deriveRelayLiveSignals(rootTask, rootId, tasks), [rootId, rootTask, tasks])
+  const showRelayTab = focusedNodeId === rootId && relaySignals.showRelayLive
+  const relayBadgeTone: 'err' | 'warn' | 'live' | null = relaySignals.urgentTone ?? (relaySignals.executionLive ? 'live' : null)
+  const canOpenCheckpoints = focusedNodeId === rootId && Boolean(issueId) && !rootTask.goalId && !rootTask.parentTaskId && !rootTask.suppressIssue
+    && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId && !handoffSuccessor && hasCheckpointCapability()
+  const conclusionKey = showRelayEndBanner
+    ? `${rootId}:${relayConclusion?.status ?? 'undeclared'}:${relayConclusion?.declaredAt ?? 0}:${rootTask.endedAt ?? 0}`
+    : ''
+  const conclusionDismissed = Boolean(conclusionKey && dismissedConclusionKeys.includes(conclusionKey))
+  const handleDismissConclusion = useCallback(() => {
+    if (!conclusionKey) return
+    setDismissedConclusionKeys((prev) => {
+      if (prev.includes(conclusionKey)) return prev
+      const next = [...prev, conclusionKey].slice(-120)
+      writeDismissedConclusions(next)
+      return next
+    })
+  }, [conclusionKey])
+  const handleRestoreConclusion = useCallback(() => {
+    if (!conclusionKey) return
+    setDismissedConclusionKeys((prev) => {
+      if (!prev.includes(conclusionKey)) return prev
+      const next = prev.filter((item) => item !== conclusionKey)
+      writeDismissedConclusions(next)
+      return next
+    })
+  }, [conclusionKey])
 
   const { events, refreshEvents, permission, permissionCount, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
   const { turns, detachedMonitors } = useTurnTimeline(events, focusedTask.prompt, { dedupeXmlDelegates: focusedTask.delegationTransport !== 'mcp' })
@@ -101,17 +162,64 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     rootId, dockRootId, consults, viewportWidth, setDrawerTab, setNarrowTreeCollapsed
   })
   const { openDrawer, switchDrawerFromInside, onOpenFilesDrawer } = useDrawerControls({
-    viewportWidth, setDrawerTab, setNarrowTreeCollapsed, setPropsFocus, setDrawerFocusSeq,
-    filesTriggerRef, splitTriggerRef, notesTriggerRef, propsTriggerRef, lastDrawerTriggerRef
+    viewportWidth, showRelayTab, setDrawerTab, setNarrowTreeCollapsed, setPropsFocus, setDrawerFocusSeq,
+    filesTriggerRef, splitTriggerRef, relayTriggerRef, notesTriggerRef, propsTriggerRef, lastDrawerTriggerRef
   })
-  const { handleToggleTree, handleFocusNode, handleRelayPillClick, handleMeetingReport } = useStageNavigation({
+  const { handleToggleTree, handleFocusNode, handleRelayPillClick: baseRelayPillClick, handleMeetingReport } = useStageNavigation({
     rootId, relays, treeCollapsed, viewportWidth, setDrawerTab, setNarrowTreeCollapsed,
     setLineageOpenSeq, setMeetingOpen, meetingOpenRef, reportedMeetingRef
   })
+  const handleRelayPillClick = useCallback(() => {
+    if (conclusionDismissed) handleRestoreConclusion()
+    baseRelayPillClick()
+  }, [baseRelayPillClick, conclusionDismissed, handleRestoreConclusion])
   const {
     logRef, following, activeNav, handleLogScroll, followLatest, navigateToTurn, onSentFollowUp
   } = useTimelineScroll(turns, focusedNodeId, focusedTask)
-  const { handleRewind, openAt } = useRewind(focusedTask, turns)
+  const { handleRewind, openAt, clearOpenAt } = useRewind(focusedTask, turns, {
+    hasIssue: Boolean(issueId),
+    hasHandoffSuccessor: Boolean(handoffSuccessor)
+  })
+  // 回合「回退」触发 openAt 时在渲染期打开检查点居中弹窗，避免闪烁并保持同步测试可测
+  const lastOpenAtNonceRef = useRef(0)
+  const openAtNonce = openAt?.nonce ?? 0
+  if (openAtNonce > 0 && openAtNonce !== lastOpenAtNonceRef.current) {
+    lastOpenAtNonceRef.current = openAtNonce
+    if (canOpenCheckpoints && !checkpointsOpen) setCheckpointsOpen(true)
+  }
+  const handleOpenCheckpoints = useCallback(() => {
+    clearOpenAt()
+    setCheckpointsOpen(true)
+  }, [clearOpenAt, setCheckpointsOpen])
+  const handleCloseCheckpoints = useCallback(() => {
+    setCheckpointsOpen(false)
+    clearOpenAt()
+  }, [clearOpenAt, setCheckpointsOpen])
+  const handleOpenRelayReview = useCallback((view: RelayReviewView) => {
+    if (!hasRelayReviewCapability()) {
+      ui.toast.info('请更新并重启客户端以查看阶段成果和旁路提问')
+      return
+    }
+    setRelayReviewView(view)
+  }, [])
+  const handleOpenRelayFromAlert = useCallback((section: RelayAlertTargetSection = 'controls') => {
+    if (relayTriggerRef.current) lastDrawerTriggerRef.current = relayTriggerRef.current
+    setDrawerTab('relay')
+    setDrawerFocusSeq((seq) => seq + 1)
+    setRelayFocusSection((prev) => ({ target: section, seq: (prev?.seq ?? 0) + 1 }))
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
+  }, [lastDrawerTriggerRef, relayTriggerRef, setDrawerFocusSeq, setDrawerTab, setNarrowTreeCollapsed, viewportWidth])
+
+  // 失去挂载资格时主动清理对应浮层/抽屉打开状态，防止条件恢复时旧弹层自行重开
+  const canQuickGuide = showRelayTab && relaySignals.guideTargets.length > 0
+  if (!canQuickGuide && quickGuideOpen) setQuickGuideOpen(false)
+  if (!canOpenCheckpoints && checkpointsOpen) {
+    setCheckpointsOpen(false)
+    clearOpenAt()
+  }
+  if ((!progress || focusedNodeId !== rootId) && relayReviewView !== undefined) setRelayReviewView(undefined)
+  if (drawerTab === 'relay' && !showRelayTab) setDrawerTab(null)
+  const effectiveDrawerTab = drawerTab === 'relay' && !showRelayTab ? null : drawerTab
   const {
     bannerBusy, handleMarkIssueDone, recheckReviewState, handleRelayNext, handleCheckRemaining,
     handleRelayFromContext, handleFocusComposer
@@ -138,19 +246,28 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     handoffSuccessor, currentIntegration, turns
   })
   const moreActions = buildMoreActions({
-    canTransferRoot, activeGoal, rootTask, rootId, focusedTask, setForkOpen, setTransferOpen,
-    setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
+    canTransferRoot, activeGoal, rootTask, rootId, focusedTask,
+    canOpenCheckpoints, onOpenCheckpoints: handleOpenCheckpoints,
+    hasRelayReview: Boolean(progress) && focusedNodeId === rootId,
+    onOpenRelayReview: handleOpenRelayReview,
+    conclusionDismissed, onRestoreConclusion: handleRestoreConclusion,
+    setForkOpen, setTransferOpen, setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
   })
   const { statusLabel, statusTone } = deriveStageStatus({
     activeCouncil, activeConsult, activeMeeting, focusedNodeId, activeGoal, focusedTask
   })
 
-  const compactOverlayOpen = (drawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
+  const compactOverlayOpen = (effectiveDrawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
 
   const { rootElapsedNode, rootTokenText } = useRootMeta(rootTask)
   const {
     currentActivity, lastEventAt, runningWorkersCount, activeChildren, focusedCouncils, runningCouncil, focusedConsults, runningConsult, stage
   } = useRunRailInfo({ events, tasks, rootId, councils, consults, focusedTask })
+  // 收敛已结束的专项咨询条：仅在进行中或待确认时占行提示，历史咨询留在左树与分屏抽屉
+  const activeConsults = useMemo(
+    () => focusedConsults.filter((item) => item.status === 'running' || item.status === 'pending_confirm'),
+    [focusedConsults]
+  )
   const focusedAgentName = agents.find((agent) => agent.id === focusedTask.agentId)?.name
 
   return (
@@ -202,7 +319,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             activeCouncil={activeCouncil} activeConsult={activeConsult} activeMeeting={activeMeeting}
             focusedTask={focusedTask} handleStartTask={handleStartTask} interruptBusy={interruptBusy}
             setInterruptOpen={setInterruptOpen} stopRootTask={stopRootTask} handleRetryTask={handleRetryTask}
-            copyResultText={copyResultText} filesTriggerRef={filesTriggerRef} drawerTab={drawerTab}
+            copyResultText={copyResultText} canOpenCheckpoints={canOpenCheckpoints}
+            checkpointsOpen={checkpointsOpen} checkpointsTriggerRef={checkpointsTriggerRef}
+            onOpenCheckpoints={handleOpenCheckpoints} showRelayTab={showRelayTab}
+            relayTriggerRef={relayTriggerRef} relayBadgeCount={relaySignals.urgentCount}
+            relayBadgeTone={relayBadgeTone} filesTriggerRef={filesTriggerRef} drawerTab={effectiveDrawerTab}
             openDrawer={openDrawer} diffTotal={diffTotal} splitTriggerRef={splitTriggerRef}
             dockCount={dockCount} propsTriggerRef={propsTriggerRef} notesTriggerRef={notesTriggerRef}
             familyNotes={familyNotes} moreActions={moreActions}
@@ -231,12 +352,36 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             onCompleteBgWait={bgWait ? handleCompleteBgWait : undefined}
             stopBusy={interruptBusy}
             onStopTask={() => (focusedTask.parentTaskId && focusedTask.status === 'running' ? setInterruptOpen(true) : void stopRootTask())}
+            canQuickGuide={canQuickGuide}
+            quickGuideOpen={quickGuideOpen}
+            quickGuideTriggerRef={quickGuideTriggerRef}
+            onToggleQuickGuide={() => setQuickGuideOpen((open) => !open)}
+            onCloseQuickGuide={() => setQuickGuideOpen(false)}
+            quickGuidePopover={canQuickGuide ? (
+              <RelayQuickGuidePopover
+                rootId={rootId}
+                signals={relaySignals}
+                open={quickGuideOpen}
+                onClose={() => setQuickGuideOpen(false)}
+                restoreFocusRef={quickGuideTriggerRef}
+                managedLayer
+                onRefreshEvents={refreshEvents}
+              />
+            ) : undefined}
           />
         )}
 
-        {showTaskContext && focusedConsults.length > 0 && (
+        {showRelayTab && effectiveDrawerTab !== 'relay' && relaySignals.urgentTone && (
+          <RelayAlertStrip
+            signals={relaySignals}
+            onOpenRelayDrawer={handleOpenRelayFromAlert}
+            onRefreshEvents={refreshEvents}
+          />
+        )}
+
+        {showTaskContext && activeConsults.length > 0 && (
           <ConsultStrip
-            focusedConsults={focusedConsults} pinnedSplitId={pinnedSplitId} pinConsultSplit={pinConsultSplit}
+            focusedConsults={activeConsults} pinnedSplitId={pinnedSplitId} pinConsultSplit={pinConsultSplit}
             cancellingConsultIds={cancellingConsultIds} handleCancelConsult={handleCancelConsult}
           />
         )}
@@ -257,55 +402,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           />
         )}
 
-        {progress && focusedNodeId === rootId && (
-          <details className="wb-handoff-brief" key={rootTask.id}>
-            <summary className="wb-handoff-summary">
-              <span className="wb-handoff-tag">
-                {isParkedQueued(rootTask) && rootTask.relayMode === 'context' && !rootTask.transfer
-                  ? '同阶段续做 · 等你启动'
-                  : `第 ${progress.stage} 阶段 · ${isParkedQueued(rootTask) ? PARKED_QUEUED_LABEL : { active: '施工中', paused: '已暂停', blocked: '受阻', finished: '已收官', stopped: '已停止' }[progress.state]}`}
-              </span>
-              <span className="wb-handoff-preview">
-                {rootTask.relayMode === 'context' && !rootTask.transfer ? '同阶段续做 · ' : ''}
-                {progress.nextStep || progress.latestEvidence || progress.reason}
-              </span>
-              <span className="wb-handoff-meta">
-                {relaySessionIndex != null ? `会话 ${relaySessionIndex} · ` : ''}
-                {relayHandoffCount != null ? `已接力 ${relayHandoffCount} 次 · ` : ''}
-                需求 v{progress.requirementVersion} · 计划 v{progress.planVersion}
-              </span>
-            </summary>
-            <div className="wb-handoff-body">
-              {rootTask.relayMode === 'context' && !rootTask.transfer && (
-                <div>续做方式　同阶段换会话续做（不升阶）</div>
-              )}
-              <div>启动依据　{progress.reason}</div>
-              <div>最近证据　{progress.latestEvidence || '暂无可核实的记录'}</div>
-              {progress.nextStep && <div>下一步　{progress.nextStep}</div>}
-            </div>
-          </details>
-        )}
-        {/* 施工控制面板：接力任务看进度；普通任务执行中也可指导 / 紧急停止；
-            已收官 / 已停止但有既有回执或未决外部动作时保持可见（面板内控制禁用） */}
-        {focusedNodeId === rootId && !rootTask.goalId && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId
-          && (tasks.some(t => t.parentTaskId === rootId && t.relayActions?.length) || Boolean(progress) || rootTask.status === 'running' || rootTask.status === 'queued'
-            || Boolean(rootTask.relayMessages?.length) || Boolean(rootTask.relayActions?.length)
-            || Boolean(rootTask.relayGuard) || Boolean(rootTask.relayResources)) && (
-          <RelayLivePanel
-            rootTask={rootTask}
-            rootId={rootId}
-            tasks={tasks}
-            onSentFollowUp={onSentFollowUp}
-            onRefreshEvents={refreshEvents}
-          />
-        )}
-        {focusedNodeId === rootId && issueId && !rootTask.goalId && !rootTask.parentTaskId && !rootTask.suppressIssue
-          && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId && !handoffSuccessor && (
-          <CheckpointsPanel key={JSON.stringify([rootId, rootTask.runId, rootTask.status])} taskId={rootId} onSelect={onSelect} onRefresh={refreshEvents} openAt={openAt} />
-        )}
-        {progress && focusedNodeId === rootId && (
-          <RelayReview key={'review-' + rootId} taskId={rootId} onSent={() => { void refreshEvents() }} />
-        )}
         {showHandoffBrief && <HandoffBrief isChildView={isChildView} focusedTask={focusedTask} />}
 
         <StageBody
@@ -320,9 +416,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           pinConsultSplit={pinConsultSplit}
         />
 
-        {showRelayEndBanner && (
+        {showRelayEndBanner && !conclusionDismissed && (
           <div className="relay-end-banner-host">
             <RelayConclusionBanner
+              taskId={`${rootId}:${issue?.status === 'done' ? 'done' : 'open'}`}
               state={relayConclusion?.status ?? 'undeclared'}
               stage={relayStage}
               totalStages={totalStages}
@@ -332,6 +429,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               continuousRelay={rootTask.continuousRelay}
               conclusion={relayConclusion}
               issueStatus={issue?.status}
+              defaultCollapsed={relayConclusion?.status === 'all_done' && issue?.status === 'done'}
+              dismissed={conclusionDismissed}
+              onDismiss={handleDismissConclusion}
               busy={bannerBusy}
               onMarkIssueDone={() => { void handleMarkIssueDone() }}
               onRelayNext={() => { void handleRelayNext() }}
@@ -380,6 +480,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             rootContextUsage={rootTask.contextUsage}
             rootUsage={rootTask.usage}
             rootRunId={rootTask.runId}
+            rootPredictionRunModel={rootTask.predictionRunModel}
+            rootHasBackgroundWait={Boolean(rootTask.backgroundWait)}
+            rootHasGitOperation={Boolean(rootTask.gitOperation)}
             rootRequestSpanId={rootTask.requestSpanId}
             relayRequirementVersion={progress?.requirementVersion}
             compacting={compactingTaskId === rootId}
@@ -407,9 +510,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         />
       )}
 
-      {drawerTab !== null && (
+      {effectiveDrawerTab !== null && (
         <RightDrawer
-          tab={drawerTab}
+          tab={effectiveDrawerTab}
           rootTask={rootTask}
           focusedTask={focusedTask}
           tasks={tasks}
@@ -436,6 +539,46 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           onPinSplit={handlePinSplit}
           onRefreshIssue={() => { void refreshIssue() }}
           onUpdateWorkflow={async (status) => !!(await updateWorkflow(status))}
+          showRelayTab={showRelayTab}
+          relayBadgeCount={relaySignals.urgentCount}
+          relayBadgeTone={relayBadgeTone}
+          relayContent={showRelayTab ? (
+            <RelayLivePanel
+              variant="drawer"
+              rootTask={rootTask}
+              rootId={rootId}
+              tasks={tasks}
+              onSentFollowUp={onSentFollowUp}
+              onRefreshEvents={refreshEvents}
+              reviewSlot={progress ? <RelayReview key={'review-' + rootId} taskId={rootId} onSent={() => { void refreshEvents() }} /> : undefined}
+              conclusionDismissed={conclusionDismissed}
+              onRestoreConclusion={handleRestoreConclusion}
+              focusSection={relayFocusSection}
+            />
+          ) : undefined}
+        />
+      )}
+
+      {canOpenCheckpoints && (
+        <CheckpointsPanel
+          key={JSON.stringify([rootId, rootTask.runId, rootTask.status])}
+          variant="dialog"
+          open={checkpointsOpen}
+          onClose={handleCloseCheckpoints}
+          restoreFocusRef={checkpointsTriggerRef}
+          taskId={rootId}
+          onSelect={onSelect}
+          onRefresh={refreshEvents}
+          openAt={openAt}
+        />
+      )}
+
+      {relayReviewView && progress && focusedNodeId === rootId && (
+        <RelayReviewModal
+          taskId={rootId}
+          view={relayReviewView}
+          onSent={() => { void refreshEvents() }}
+          onClose={() => setRelayReviewView(undefined)}
         />
       )}
 

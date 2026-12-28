@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
-import { ArrowLeftRight, Ban, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { ArrowLeftRight, Ban, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X, Zap } from 'lucide-react'
 import { previewDirectory } from '../../ui/openWorkspacePreview'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
 import type { FamilyNote } from '../../../../shared/family'
@@ -22,7 +22,7 @@ import { ActivityTimeline } from './ActivityTimeline'
 import { ContextWindowCard } from './ContextWindowMonitor'
 import { buildRelayChain, resolveRelayMetrics, type MissionTreeNode } from './missionTreeModel'
 
-export type DrawerTab = 'files' | 'split' | 'notes' | 'props'
+export type DrawerTab = 'files' | 'split' | 'relay' | 'notes' | 'props'
 
 const DRAWER_WIDTH_KEY = 'agentdeck:drawer-width'
 const DRAWER_MIN = 320
@@ -74,6 +74,11 @@ export interface RightDrawerProps {
   onPinSplit: (node: MissionTreeNode) => void
   onRefreshIssue: () => void
   onUpdateWorkflow: (status: IssueStatus) => Promise<boolean>
+  /** 是否在抽屉中展示条件性「施工」页签（运行/排队/持续施工/回执/资源/外部操作时开启） */
+  showRelayTab?: boolean
+  relayBadgeCount?: number
+  relayBadgeTone?: 'err' | 'warn' | 'live' | null
+  relayContent?: ReactNode
 }
 
 function IssueFlowRail({ status }: { status: IssueStatus }) {
@@ -93,11 +98,9 @@ function IssueFlowRail({ status }: { status: IssueStatus }) {
 
 /**
  * 右侧按需检视抽屉（默认关闭，不常驻抢占聊天阅读面）：
- * 四页签聚合「文件与改动（Git Diff / 工作区文件树 / 代码预览）」、「分屏对照（SideDock）」、
- * 「家族临时备注（FamilyNotesPane）」、「属性与动态」。
+ * 聚合「文件与改动（Git Diff / 工作区文件树 / 代码预览）」、「分屏对照（SideDock）」、
+ * 条件性「施工（控制/简报/回执/资源/指导）」、「属性与动态」与「家族临时备注（FamilyNotesPane）」。
  */
-const DRAWER_TAB_ORDER: readonly DrawerTab[] = ['files', 'split', 'props', 'notes']
-
 export function RightDrawer({
   tab,
   rootTask,
@@ -125,8 +128,17 @@ export function RightDrawer({
   onFocusStageNode,
   onPinSplit,
   onRefreshIssue,
-  onUpdateWorkflow
+  onUpdateWorkflow,
+  showRelayTab = false,
+  relayBadgeCount = 0,
+  relayBadgeTone = null,
+  relayContent
 }: RightDrawerProps) {
+  const drawerTabOrder = useMemo<readonly DrawerTab[]>(
+    () => (showRelayTab ? ['files', 'split', 'relay', 'props', 'notes'] : ['files', 'split', 'props', 'notes']),
+    [showRelayTab]
+  )
+  const effectiveTab: DrawerTab = tab === 'relay' && !showRelayTab ? 'props' : tab
   const rootId = ui.rootTaskId(rootTask.id)
   const bucket = useInteractionSelector((state) => state.docks[rootId])
   const dockItems = bucket?.items ?? []
@@ -170,7 +182,7 @@ export function RightDrawer({
   const pendingWidthRef = useRef<number | null>(null)
   const dragFrameRef = useRef(0)
   const splitterRef = useRef<HTMLDivElement>(null)
-  const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, notes: null, props: null })
+  const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, relay: null, notes: null, props: null })
   const pendingKeyFocusRef = useRef(false)
   const lastFocusSeqRef = useRef(0)
 
@@ -203,24 +215,24 @@ export function RightDrawer({
     if (seqChanged) lastFocusSeqRef.current = focusTabSeq
     if (seqChanged || pendingKeyFocusRef.current) {
       pendingKeyFocusRef.current = false
-      tabRefs.current[tab]?.focus()
+      tabRefs.current[effectiveTab]?.focus()
     }
-  }, [focusTabSeq, tab])
+  }, [focusTabSeq, effectiveTab])
 
   const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (isComposingKey(event.nativeEvent)) return
-    const currentIndex = DRAWER_TAB_ORDER.indexOf(tab)
+    const currentIndex = drawerTabOrder.indexOf(effectiveTab)
     if (currentIndex < 0) return
     let nextIndex: number | null = null
-    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % DRAWER_TAB_ORDER.length
-    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + DRAWER_TAB_ORDER.length) % DRAWER_TAB_ORDER.length
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % drawerTabOrder.length
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + drawerTabOrder.length) % drawerTabOrder.length
     else if (event.key === 'Home') nextIndex = 0
-    else if (event.key === 'End') nextIndex = DRAWER_TAB_ORDER.length - 1
+    else if (event.key === 'End') nextIndex = drawerTabOrder.length - 1
     if (nextIndex === null) return
     event.preventDefault()
     pendingKeyFocusRef.current = true
-    const nextTab = DRAWER_TAB_ORDER[nextIndex]
-    if (nextTab === tab) {
+    const nextTab = drawerTabOrder[nextIndex]
+    if (nextTab === effectiveTab) {
       pendingKeyFocusRef.current = false
       tabRefs.current[nextTab]?.focus()
     } else {
@@ -370,10 +382,10 @@ export function RightDrawer({
               id="wb-drawer-tab-files"
               type="button"
               role="tab"
-              tabIndex={tab === 'files' ? 0 : -1}
-              aria-selected={tab === 'files'}
+              tabIndex={effectiveTab === 'files' ? 0 : -1}
+              aria-selected={effectiveTab === 'files'}
               aria-controls="wb-drawer-tabpanel"
-              className={`wb-drawer-tab${tab === 'files' ? ' is-active' : ''}`}
+              className={`wb-drawer-tab${effectiveTab === 'files' ? ' is-active' : ''}`}
               onClick={() => onTabChange('files')}
               onKeyDown={onTabKeyDown}
             >
@@ -384,24 +396,48 @@ export function RightDrawer({
               id="wb-drawer-tab-split"
               type="button"
               role="tab"
-              tabIndex={tab === 'split' ? 0 : -1}
-              aria-selected={tab === 'split'}
+              tabIndex={effectiveTab === 'split' ? 0 : -1}
+              aria-selected={effectiveTab === 'split'}
               aria-controls="wb-drawer-tabpanel"
-              className={`wb-drawer-tab${tab === 'split' ? ' is-active' : ''}`}
+              className={`wb-drawer-tab${effectiveTab === 'split' ? ' is-active' : ''}`}
               onClick={() => onTabChange('split')}
               onKeyDown={onTabKeyDown}
             >
               分屏对照{dockItems.length > 0 ? ` (${dockItems.length})` : ''}
             </button>
+            {showRelayTab && (
+              <button
+                ref={(el) => { tabRefs.current.relay = el }}
+                id="wb-drawer-tab-relay"
+                type="button"
+                role="tab"
+                tabIndex={effectiveTab === 'relay' ? 0 : -1}
+                aria-selected={effectiveTab === 'relay'}
+                aria-controls="wb-drawer-tabpanel"
+                className={`wb-drawer-tab${effectiveTab === 'relay' ? ' is-active' : ''}`}
+                onClick={() => onTabChange('relay')}
+                onKeyDown={onTabKeyDown}
+              >
+                <Zap size={12} aria-hidden="true" />
+                施工
+                {relayBadgeCount > 0 ? (
+                  <span className={`wb-pill-badge${relayBadgeTone === 'err' ? ' is-err' : relayBadgeTone === 'warn' ? ' is-warn' : ''}`}>
+                    {relayBadgeCount}
+                  </span>
+                ) : relayBadgeTone ? (
+                  <span className={`wb-pill-dot is-${relayBadgeTone}`} aria-hidden="true" />
+                ) : null}
+              </button>
+            )}
             <button
               ref={(el) => { tabRefs.current.props = el }}
               id="wb-drawer-tab-props"
               type="button"
               role="tab"
-              tabIndex={tab === 'props' ? 0 : -1}
-              aria-selected={tab === 'props'}
+              tabIndex={effectiveTab === 'props' ? 0 : -1}
+              aria-selected={effectiveTab === 'props'}
               aria-controls="wb-drawer-tabpanel"
-              className={`wb-drawer-tab${tab === 'props' ? ' is-active' : ''}`}
+              className={`wb-drawer-tab${effectiveTab === 'props' ? ' is-active' : ''}`}
               onClick={() => onTabChange('props')}
               onKeyDown={onTabKeyDown}
             >
@@ -412,10 +448,10 @@ export function RightDrawer({
               id="wb-drawer-tab-notes"
               type="button"
               role="tab"
-              tabIndex={tab === 'notes' ? 0 : -1}
-              aria-selected={tab === 'notes'}
+              tabIndex={effectiveTab === 'notes' ? 0 : -1}
+              aria-selected={effectiveTab === 'notes'}
               aria-controls="wb-drawer-tabpanel"
-              className={`wb-drawer-tab${tab === 'notes' ? ' is-active' : ''}`}
+              className={`wb-drawer-tab${effectiveTab === 'notes' ? ' is-active' : ''}`}
               onClick={() => onTabChange('notes')}
               onKeyDown={onTabKeyDown}
             >
@@ -428,8 +464,8 @@ export function RightDrawer({
           </button>
         </header>
 
-        <div id="wb-drawer-tabpanel" className="wb-drawer-body" role="tabpanel" aria-labelledby={`wb-drawer-tab-${tab}`}>
-          {tab === 'files' && (
+        <div id="wb-drawer-tabpanel" className="wb-drawer-body" role="tabpanel" aria-labelledby={`wb-drawer-tab-${effectiveTab}`}>
+          {effectiveTab === 'files' && (
             <div className="wb-drawer-files">
               <div className="wb-drawer-subbar">
                 <div className="wb-subseg" role="tablist">
@@ -472,7 +508,7 @@ export function RightDrawer({
             </div>
           )}
 
-          {tab === 'split' && (
+          {effectiveTab === 'split' && (
             <div className="wb-drawer-split">
               <div className="wb-split-toolbar">
                 <select
@@ -510,7 +546,13 @@ export function RightDrawer({
             </div>
           )}
 
-          {tab === 'notes' && (
+          {effectiveTab === 'relay' && showRelayTab && (
+            <div className="wb-drawer-relay">
+              {relayContent}
+            </div>
+          )}
+
+          {effectiveTab === 'notes' && (
             <FamilyNotesPane
               familyId={familyId}
               notes={familyNotes}
@@ -519,7 +561,7 @@ export function RightDrawer({
             />
           )}
 
-          {tab === 'props' && (
+          {effectiveTab === 'props' && (
             <div className="wb-drawer-props">
               <div className="wb-drawer-subbar">
                 <div className="wb-subseg" role="tablist">

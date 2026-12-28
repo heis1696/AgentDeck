@@ -478,3 +478,357 @@
     padding: 6px 16px 10px;
   }
 }
+
+/* ============================================================
+   抽屉模式（.relay-live.is-drawer）、紧急单行提示条与运行檐悬浮指导浮层
+   视觉基准：docs/plan/issue-header-declutter-preview.html
+   ============================================================ */
+
+.relay-live.is-drawer {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  padding: var(--space-3) 14px var(--space-4);
+  gap: var(--space-3);
+  border-bottom: 0;
+  background: transparent;
+}
+
+.relay-live.is-drawer .relay-live-drawer-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.relay-live.is-drawer .relay-live-drawer-card.is-sections {
+  gap: 0;
+  padding: var(--space-1) var(--space-3);
+}
+
+.relay-live.is-drawer .relay-live-head {
+  padding: 0;
+}
+
+.relay-live.is-drawer .relay-live-guard,
+.relay-live.is-drawer .relay-live-context {
+  margin: 0;
+}
+
+.relay-live.is-drawer .relay-live-drawer-shortcuts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.relay-live.is-drawer .relay-live-drawer-shortcuts .relay-review-links {
+  padding: 0;
+}
+
+.relay-live.is-drawer .relay-live-brief {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-2);
+}
+
+.relay-live.is-drawer .relay-live-brief-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  transition: color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-live.is-drawer .relay-live-brief-summary:hover {
+  color: var(--text);
+}
+
+.relay-live.is-drawer .relay-live-brief-summary::-webkit-details-marker {
+  display: none;
+}
+
+.relay-live.is-drawer .relay-live-brief[open] > .relay-live-brief-summary .relay-live-caret {
+  transform: rotate(180deg);
+}
+
+.relay-live.is-drawer .relay-live-brief-grid {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  gap: var(--space-1) var(--space-2);
+  margin: var(--space-2) 0 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.relay-live.is-drawer .relay-live-brief-grid dt {
+  color: var(--text-faint);
+}
+
+.relay-live.is-drawer .relay-live-brief-grid dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.relay-live.is-drawer .relay-live-handoff-packet {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.relay-live.is-drawer .relay-live-handoff-packet > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  transition: color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-live.is-drawer .relay-live-handoff-packet > summary:hover {
+  color: var(--text);
+}
+
+.relay-live.is-drawer .relay-live-handoff-packet > summary::-webkit-details-marker {
+  display: none;
+}
+
+.relay-live.is-drawer .relay-live-handoff-packet[open] > summary .relay-live-caret {
+  transform: rotate(180deg);
+}
+
+.relay-live.is-drawer .relay-live-handoff-body {
+  margin-top: var(--space-2);
+  color: var(--text);
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+}
+
+.relay-live.is-drawer .relay-live-scroll {
+  flex: 0 0 auto;
+  overflow: visible;
+  padding: 0;
+}
+
+.relay-live.is-drawer .relay-live-section {
+  padding: 6px 0;
+}
+
+.relay-live.is-drawer .relay-live-drawer-card.is-sections > .relay-live-scroll > .relay-live-section:first-child,
+.relay-live.is-drawer .relay-live-drawer-card.is-sections > .relay-live-guide:first-child {
+  border-top: 0;
+}
+
+.relay-live.is-drawer .relay-live-guide {
+  padding: 6px 0;
+}
+
+/* ---- 2. 按需单行紧急提示条（平时 0px） ---- */
+.wb-relay-alert-strip {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  padding: 5px 32px 5px 46px;
+}
+
+.wb-relay-alert-strip.is-warn {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.wb-relay-alert-strip.is-err {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.wb-relay-alert-inner {
+  max-width: var(--chat-reading-max);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 24px;
+  min-width: 0;
+  font-size: var(--text-caption);
+}
+
+.wb-relay-alert-icon {
+  flex: 0 0 auto;
+}
+
+.wb-relay-alert-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-medium);
+}
+
+.wb-relay-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+.wb-relay-alert-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-relay-alert-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.wb-relay-alert-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+/* ---- 3. 运行檐锚定的悬浮「追加指导」浮层 ---- */
+.wb-quick-guide-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: max(20px, calc(50% - 440px));
+  width: min(440px, calc(100% - 32px));
+  z-index: 42;
+  padding: var(--space-3) 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wb-quick-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.wb-quick-guide-head b {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.wb-quick-guide-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-quick-guide-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-quick-guide-targets {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+}
+
+.wb-quick-guide-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.wb-quick-guide-targets-hint {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.wb-quick-guide-textarea {
+  width: 100%;
+  min-height: 64px;
+  padding: var(--space-2) 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-body);
+  resize: vertical;
+  transition: border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-quick-guide-textarea:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.wb-quick-guide-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.wb-quick-guide-hint {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+@media (max-width: 1040px) {
+  .wb-relay-alert-strip {
+    padding-left: var(--space-6);
+    padding-right: var(--space-5);
+  }
+}
+
+@media (max-width: 700px) {
+  .wb-relay-alert-strip {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .wb-quick-guide-popover {
+    right: 14px;
+    width: calc(100% - 28px);
+  }
+}

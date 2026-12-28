@@ -220,6 +220,40 @@
   white-space: nowrap;
 }
 
+.run-rail-guide-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--nav-active-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.run-rail-guide-btn:hover,
+.run-rail-guide-btn.is-open {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent-hover);
+  border-color: var(--accent);
+}
+
+.run-rail-guide-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
 .wb-run-rail .run-rail-bar {
   position: absolute;
   left: 0;

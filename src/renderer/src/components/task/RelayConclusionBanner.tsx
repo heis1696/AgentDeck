@@ -1,4 +1,5 @@
-import { AlertTriangle, Check, CheckCircle2, Circle, FastForward, HelpCircle, MessageSquare, PauseCircle } from 'lucide-react'
+import { useState } from 'react'
+import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronUp, Circle, FastForward, HelpCircle, MessageSquare, PauseCircle, X } from 'lucide-react'
 import type { RelayConclusion } from '../../../../shared/family'
 import type { IssueStatus } from '../../../../shared/types'
 import { fmtTime } from '../../api'
@@ -28,6 +29,14 @@ export interface RelayConclusionBannerProps {
   onRelayNext?: () => void
   onFocusComposer?: () => void
   onCheckRemaining?: () => void
+  /** 切换任务或收官结论更新时，用于复位本地折叠/隐藏态 */
+  taskId?: string
+  /** 初始是否收起为单行（仅在挂载与复位时读取） */
+  defaultCollapsed?: boolean
+  /** 外部受控隐藏态 */
+  dismissed?: boolean
+  /** 点击 × 时调用；未传则组件自行隐藏 */
+  onDismiss?: () => void
 }
 
 interface RelayEndCopy {
@@ -126,8 +135,21 @@ export function RelayConclusionBanner({
   onMarkIssueDone,
   onRelayNext,
   onFocusComposer,
-  onCheckRemaining
+  onCheckRemaining,
+  taskId,
+  defaultCollapsed,
+  dismissed,
+  onDismiss
 }: RelayConclusionBannerProps) {
+  const resetKey = `${taskId ?? ''}:${state}:${conclusion?.declaredAt ?? 0}`
+  const [local, setLocal] = useState(() => ({ key: resetKey, collapsed: Boolean(defaultCollapsed), dismissed: false }))
+  // 渲染期复位（而非 effect），避免切换任务时先闪一帧旧的折叠/隐藏态
+  if (local.key !== resetKey) {
+    setLocal({ key: resetKey, collapsed: Boolean(defaultCollapsed), dismissed: false })
+  }
+  if (dismissed || local.dismissed) return null
+  const collapsed = local.collapsed
+
   const copy = buildCopy(state, stage, totalStages, conclusion, sessionIndex, totalSessions, handoffCount)
 
   const badgeIcon = state === 'all_done'
@@ -165,17 +187,42 @@ export function RelayConclusionBanner({
   const phases = copy.phases?.length ? copy.phases : null
 
   return (
-    <section className={`relay-end-banner is-${state.replace('_', '-')}`} role="status" aria-live="polite">
+    <section className={`relay-end-banner is-${state.replace('_', '-')}${collapsed ? ' is-collapsed' : ''}`} role="status" aria-live="polite">
       <div className="relay-end-top">
         <div className="relay-end-head">
           <span className="relay-end-badge">{badgeIcon}{copy.badge}</span>
           <span className="relay-end-title">{copy.title}</span>
           {copy.meta && <span className="relay-end-meta">{copy.meta}</span>}
         </div>
-        <div className="relay-end-actions">{actions}</div>
+        <div className="relay-end-actions">
+          {actions}
+          <button
+            type="button"
+            className="relay-end-toggle"
+            aria-expanded={!collapsed}
+            title={collapsed ? '展开收官详情' : '收起为单行'}
+            onClick={() => setLocal((prev) => ({ ...prev, collapsed: !prev.collapsed }))}
+          >
+            {collapsed
+              ? <><ChevronDown size={13} aria-hidden="true" /> 展开</>
+              : <><ChevronUp size={13} aria-hidden="true" /> 收起</>}
+          </button>
+          <button
+            type="button"
+            className="icon-btn relay-end-close"
+            aria-label="关闭收官汇报"
+            title="隐藏此汇报（可在顶栏接力胶囊或更多菜单重新显示）"
+            onClick={() => {
+              if (onDismiss) onDismiss()
+              else setLocal((prev) => ({ ...prev, dismissed: true }))
+            }}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      {copy.summary && <p className="relay-end-summary">{copy.summary}</p>}
-      {phases && (
+      {!collapsed && copy.summary && <p className="relay-end-summary">{copy.summary}</p>}
+      {!collapsed && phases && (
         <div className="relay-end-phases">
           <span className="relay-phase-label">{copy.phaseLabel}：</span>
           {phases.map((phase) => (

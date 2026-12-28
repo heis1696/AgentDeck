@@ -8,10 +8,15 @@ export function useWorkbenchPanels() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null)
   const [propsFocus, setPropsFocus] = useState<'meta' | 'activity' | 'result'>('meta')
   const [drawerFocusSeq, setDrawerFocusSeq] = useState(0)
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false)
+  const [quickGuideOpen, setQuickGuideOpen] = useState(false)
   const filesTriggerRef = useRef<HTMLButtonElement>(null)
   const splitTriggerRef = useRef<HTMLButtonElement>(null)
+  const relayTriggerRef = useRef<HTMLButtonElement>(null)
   const notesTriggerRef = useRef<HTMLButtonElement>(null)
   const propsTriggerRef = useRef<HTMLButtonElement>(null)
+  const checkpointsTriggerRef = useRef<HTMLButtonElement>(null)
+  const quickGuideTriggerRef = useRef<HTMLButtonElement>(null)
   const lastDrawerTriggerRef = useRef<HTMLElement | null>(null)
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280))
 
@@ -27,6 +32,8 @@ export function useWorkbenchPanels() {
   return {
     narrowTreeCollapsed, setNarrowTreeCollapsed, lineageOpenSeq, setLineageOpenSeq,
     drawerTab, setDrawerTab, propsFocus, setPropsFocus, drawerFocusSeq, setDrawerFocusSeq,
-    filesTriggerRef, splitTriggerRef, notesTriggerRef, propsTriggerRef, lastDrawerTriggerRef, viewportWidth
+    checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
+    filesTriggerRef, splitTriggerRef, relayTriggerRef, notesTriggerRef, propsTriggerRef,
+    checkpointsTriggerRef, quickGuideTriggerRef, lastDrawerTriggerRef, viewportWidth
   }
 }

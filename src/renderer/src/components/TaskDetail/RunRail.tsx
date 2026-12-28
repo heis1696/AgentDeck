@@ -1,6 +1,6 @@
 // 运行檐：运行 / 排队中的实时阶段状态条与可展开诊断浮层。
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { BrainCircuit, ChevronDown, MessageSquare, Users, Wrench } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { BrainCircuit, ChevronDown, MessageSquare, Users, Wrench, Zap } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
 import {
   describeTaskRuntimeStage,
@@ -37,6 +37,13 @@ interface RunRailProps {
   onCompleteBgWait?: () => Promise<void> | void
   stopBusy?: boolean
   onStopTask?: () => void
+  /** 运行中悬浮「追加指导」入口（仅存在运行目标时出现，盖在聊天区上方零推挤） */
+  canQuickGuide?: boolean
+  quickGuideOpen?: boolean
+  quickGuideTriggerRef?: RefObject<HTMLButtonElement>
+  onToggleQuickGuide?: () => void
+  onCloseQuickGuide?: () => void
+  quickGuidePopover?: ReactNode
 }
 
 export function RunRail({
@@ -59,7 +66,13 @@ export function RunRail({
   bgCompleteBusy = false,
   onCompleteBgWait,
   stopBusy = false,
-  onStopTask
+  onStopTask,
+  canQuickGuide = false,
+  quickGuideOpen = false,
+  quickGuideTriggerRef,
+  onToggleQuickGuide,
+  onCloseQuickGuide,
+  quickGuidePopover
 }: RunRailProps) {
   const [diagOpen, setDiagOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -79,13 +92,20 @@ export function RunRail({
     return () => window.clearInterval(timer)
   }, [focusedTask.id, focusedTask.status])
 
+  // 诊断浮层与悬浮「追加指导」共用同一个层根 wrapRef（包含两侧触发按钮与弹层主体）：
+  // 1) 再点触发按钮落在层内，不会触发外点 mousedown 先关、click 又开的抖动；
+  // 2) 由 interactionLayers 统一写内联 z-index 到 .wb-run-rail-host，保证后开的浮层压过右侧抽屉。
+  const anyPopoverOpen = diagOpen || quickGuideOpen
   useInteractionLayer<HTMLDivElement>({
-    open: diagOpen,
-    onClose: () => setDiagOpen(false),
+    open: anyPopoverOpen,
+    onClose: () => {
+      if (quickGuideOpen) onCloseQuickGuide?.()
+      if (diagOpen) setDiagOpen(false)
+    },
     kind: 'popover',
-    name: 'runtime-diagnostics',
+    name: quickGuideOpen ? 'relay-quick-guide' : 'runtime-diagnostics',
     closeOnOutside: true,
-    restoreFocusRef: triggerRef,
+    restoreFocusRef: quickGuideOpen && quickGuideTriggerRef ? quickGuideTriggerRef : triggerRef,
     autoFocus: false,
     layerRef: wrapRef
   })
@@ -160,7 +180,10 @@ export function RunRail({
             aria-haspopup="dialog"
             aria-expanded={diagOpen}
             title="点击展开实时运行态与卡点诊断"
-            onClick={() => setDiagOpen((open) => !open)}
+            onClick={() => {
+              if (!diagOpen) onCloseQuickGuide?.()
+              setDiagOpen((open) => !open)
+            }}
           >
             <span className="run-rail-pulse" aria-hidden="true" />
             <span className="run-rail-phase-chip run-rail-state" role="status" aria-live="polite">{phaseText}</span>
@@ -237,6 +260,24 @@ export function RunRail({
               )}
             </div>
           )}
+
+          {canQuickGuide && onToggleQuickGuide && (
+            <button
+              ref={quickGuideTriggerRef}
+              type="button"
+              className={`run-rail-guide-btn${quickGuideOpen ? ' is-open' : ''}`}
+              aria-haspopup="dialog"
+              aria-expanded={quickGuideOpen}
+              title="在安全执行点向运行中的队长或队员追加指导"
+              onClick={() => {
+                setDiagOpen(false)
+                onToggleQuickGuide()
+              }}
+            >
+              <Zap size={11} aria-hidden="true" />
+              <span>追加指导</span>
+            </button>
+          )}
         </div>
         <span className="run-rail-bar" aria-hidden="true"><i /></span>
       </div>
@@ -266,6 +307,8 @@ export function RunRail({
           onClose={() => setDiagOpen(false)}
         />
       )}
+
+      {quickGuidePopover}
     </div>
   )
 }

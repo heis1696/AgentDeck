@@ -8,22 +8,35 @@ import { RelayDiscussionPanel } from './RelayDiscussionPanel'
 import { RelayArtifactsPanel } from './RelayArtifactsPanel'
 import './relay-review.css'
 
-type View = '阶段成果' | '旁路提问'
+export type RelayReviewView = '阶段成果' | '旁路提问'
+
+export function hasRelayReviewCapability(): boolean {
+  return Boolean(bridge?.relayReview)
+}
+
 type Props = { taskId: string; onSent: () => void }
 export function RelayReview({ taskId, onSent }: Props) {
-  const [view, setView] = useState<View>()
+  const [view, setView] = useState<RelayReviewView>()
   const api = bridge?.relayReview
   return <div className="relay-review-links">
     {api ? <>
-      <button type="button" onClick={() => setView('阶段成果')}><Files size={14} />阶段成果</button>
-      <button type="button" onClick={() => setView('旁路提问')}><MessagesSquare size={14} />旁路提问</button>
-      {view && createPortal(<ReviewDialog key={taskId} api={api} taskId={taskId} view={view}
-        onSent={onSent} onClose={() => setView(undefined)} />, document.body)}
+      <button type="button" onClick={() => setView('阶段成果')}><Files size={14} aria-hidden="true" />阶段成果</button>
+      <button type="button" onClick={() => setView('旁路提问')}><MessagesSquare size={14} aria-hidden="true" />旁路提问</button>
+      {view && <RelayReviewModal taskId={taskId} view={view} onSent={onSent} onClose={() => setView(undefined)} />}
     </> : <small>请更新并重启客户端以查看阶段成果和旁路提问。</small>}
   </div>
 }
 
-function ReviewDialog({ api, taskId, view, onClose, onSent }: Props & { api: RelayReviewApi; view: View; onClose: () => void }) {
+export function RelayReviewModal({ taskId, view, onSent, onClose }: Props & { view: RelayReviewView; onClose: () => void }) {
+  const api = bridge?.relayReview
+  if (!api) return null
+  return createPortal(
+    <ReviewDialog key={`${taskId}:${view}`} api={api} taskId={taskId} view={view} onSent={onSent} onClose={onClose} />,
+    document.body
+  )
+}
+
+function ReviewDialog({ api, taskId, view, onClose, onSent }: Props & { api: RelayReviewApi; view: RelayReviewView; onClose: () => void }) {
   const ref = useInteractionLayer<HTMLDivElement>({ open: true, kind: 'modal', name: 'relay-review', trap: true, onClose })
   const [overview, setOverview] = useState<RelayReviewOverview>()
   const [selected, setSelected] = useState('')

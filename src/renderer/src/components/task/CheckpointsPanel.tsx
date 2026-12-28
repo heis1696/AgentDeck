@@ -2,24 +2,28 @@
  * 检查点独立面板（阶段 8，视觉基准 docs/plan/relay-checkpoints-preview.html）。
  *
  * 职责边界：
- * - 按 src/shared/checkpoints.ts 调用可选 bridge.checkpoints；缺能力时完全隐藏。
+ * - 按 src/shared/checkpoints.ts 调用可选 bridge.checkpoints；缺能力时完全隐藏（hasCheckpointCapability 供顶栏入口探测）。
  * - 默认收起，展开再加载；支持按回合 / 阶段 / 队员成果筛选与下拉精确选择。
  * - openAt 变化时自动展开并精确匹配 (sourceTaskId, throughSeq)；未命中提示失效且不默认恢复。
  * - 展示会话摘要、信息缺口、文件差异、冲突及原因、外部操作状态及回执（强调不撤销、不重放）。
  * - 三种独立动作（从检查点分叉 / 恢复会话 / 恢复选中文件）按 blocked 禁用，确认后才 apply；
  *   文件默认全不选，仅 restorable 文件可选；防重复提交，处理过期、任务/选项切换竞态、刷新与新 taskId 跳转。
+ * - variant="dialog"：独立居中弹窗（视觉基准 docs/plan/issue-header-declutter-preview.html），打开即自动加载
+ *   （有效 openAt 走精确定位），关闭走「applying 忽略 → 取消确认 → 关闭」分层，分叉跳转后随关；inline 默认形态不变。
  */
 import {
   useCallback, useEffect, useId, useMemo, useRef, useState,
-  type KeyboardEvent as ReactKeyboardEvent
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject
 } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, GitFork, History, RefreshCw, RotateCcw } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, GitFork, History, RefreshCw, RotateCcw, X } from 'lucide-react'
 import type {
   Checkpoint, CheckpointApi, CheckpointApply, CheckpointFile, CheckpointPreview
 } from '../../../../shared/checkpoints'
 import type { AgentDeckApi } from '../../../../shared/contracts'
 import type { RelayAction } from '../../../../shared/relay-live'
 import { bridge } from '../../api'
+import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import './checkpoints.css'
 
@@ -34,6 +38,15 @@ export interface CheckpointsPanelProps {
   onSelect: (id: string) => void
   onRefresh: () => void
   openAt?: CheckpointsPanelOpenAt
+  /**
+   * dialog 形态扩展（全部可选，inline 默认形态不受影响）：variant 未传为 inline；
+   * open 未传视为 true、传 false 时不挂载 DOM、零桥调用；onClose 关闭回调；
+   * restoreFocusRef 为关闭后焦点归还兜底 ref（触发按钮被替换/卸载时使用）。
+   */
+  variant?: 'inline' | 'dialog'
+  open?: boolean
+  onClose?: () => void
+  restoreFocusRef?: RefObject<HTMLElement | null>
 }
 
 type CheckpointKind = Checkpoint['kind']
@@ -89,6 +102,11 @@ function getCheckpointApi(): CheckpointApi | undefined {
     return undefined
   }
   return candidate
+}
+
+/** 顶栏入口探测：当前 bridge 是否具备完整检查点能力（缺能力时不渲染「检查点」入口按钮）。 */
+export function hasCheckpointCapability(): boolean {
+  return getCheckpointApi() !== undefined
 }
 
 function errorMessage(cause: unknown, fallback: string): string {
@@ -152,21 +170,13 @@ function CheckpointFilesSection({
               <div key={file.id} className="checkpoints-file-item" data-checkpoint-file-id={file.id}>
                 <label className={selectable && !applying ? 'checkpoints-file-label' : 'checkpoints-file-label is-disabled'}>
                   <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={!selectable || applying}
+                    type="checkbox" checked={checked} disabled={!selectable || applying}
                     onChange={(event) => onToggleFile(file.id, event.currentTarget.checked)}
                   />
                   <span className="checkpoints-file-path">{file.path}</span>
-                  {file.restorable ? (
-                    <small className="checkpoints-file-reason">
-                      可恢复{file.reason ? ` · ${file.reason}` : ''}
-                    </small>
-                  ) : (
-                    <strong className="checkpoints-file-conflict">
-                      保留 · {file.reason || '后续有其他修改或归属冲突'}
-                    </strong>
-                  )}
+                  {file.restorable
+                    ? <small className="checkpoints-file-reason">可恢复{file.reason ? ` · ${file.reason}` : ''}</small>
+                    : <strong className="checkpoints-file-conflict">保留 · {file.reason || '后续有其他修改或归属冲突'}</strong>}
                 </label>
                 {file.diff && (
                   <details className="checkpoints-diff">
@@ -217,7 +227,9 @@ function CheckpointActionsSection({ actions }: { actions: readonly RelayAction[]
   )
 }
 
-export function CheckpointsPanel({ taskId, onSelect, onRefresh, openAt }: CheckpointsPanelProps) {
+export function CheckpointsPanel({
+  taskId, onSelect, onRefresh, openAt, variant = 'inline', open, onClose, restoreFocusRef
+}: CheckpointsPanelProps) {
   const api = getCheckpointApi()
   const openAtKey = openAtKeyOf(openAt)
   const [consumed, setConsumed] = useState<{ key: string; forTaskId: string } | null>(null)
@@ -241,6 +253,8 @@ export function CheckpointsPanel({ taskId, onSelect, onRefresh, openAt }: Checkp
   }, [api, consumed, openAtKey, taskId])
 
   if (!api) return null
+  // 弹窗关闭：不挂载 DOM、不发起 list/preview（openAt 消费记账只是本地状态，不触桥）
+  if (variant === 'dialog' && open === false) return null
 
   return (
     <CheckpointsPanelInner
@@ -249,14 +263,20 @@ export function CheckpointsPanel({ taskId, onSelect, onRefresh, openAt }: Checkp
       onSelect={onSelect}
       onRefresh={onRefresh}
       openAt={activeOpenAt}
+      asDialog={variant === 'dialog'}
+      onClose={onClose}
+      restoreFocusRef={restoreFocusRef}
     />
   )
 }
 
-function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: CheckpointsPanelProps) {
+function CheckpointsPanelInner({
+  taskId, onSelect, onRefresh, openAt, asDialog = false, onClose, restoreFocusRef
+}: Omit<CheckpointsPanelProps, 'variant' | 'open'> & { asDialog?: boolean }) {
   const bodyId = useId()
   const openAtKey = openAtKeyOf(openAt)
-  const [expanded, setExpanded] = useState<boolean>(() => Boolean(openAt))
+  // 弹窗打开即展开（无展开/收起交互）；内联保持「默认收起，openAt 预定位时展开」
+  const [expanded, setExpanded] = useState<boolean>(() => Boolean(openAt) || asDialog)
   const [points, setPoints] = useState<Checkpoint[]>([])
   const [listGaps, setListGaps] = useState<string[]>([])
   const [listLoading, setListLoading] = useState(false)
@@ -298,6 +318,29 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
   onRefreshRef.current = onRefresh
   const tabRefs = useRef(new Map<CheckpointKind, HTMLButtonElement>())
   const confirmBoxRef = useRef<HTMLDivElement | null>(null)
+  const asDialogRef = useRef(asDialog)
+  asDialogRef.current = asDialog
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  /** 弹窗安全分层关闭（Escape / 关闭钮共用）：applying 忽略 → 先取消二次确认 → 再关闭 */
+  const handleDialogClose = () => {
+    if (applying) return
+    if (pendingConfirm) {
+      setPendingConfirm(null)
+      return
+    }
+    onClose?.()
+  }
+  // 弹窗模态层（内联 open 恒 false，hook 完全惰性）：Escape / 焦点陷阱 / 关闭后焦点归还
+  const overlayRef = useInteractionLayer<HTMLDivElement>({
+    open: asDialog,
+    onClose: handleDialogClose,
+    kind: 'modal',
+    name: 'checkpoints-dialog',
+    trap: true,
+    restoreFocusRef
+  })
 
   useEffect(() => {
     mountedRef.current = true
@@ -474,6 +517,12 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
     setExpanded(true)
     void loadListAndPreview({ trigger: 'openAt', target })
   }, [loadListAndPreview, openAtKey])
+
+  // 弹窗打开即自动加载；带有效 openAt 时由上方 openAt 副作用精确定位，两者按 openAtKey 互斥防重复 list。
+  useEffect(() => {
+    if (!asDialog || openAtKey) return
+    void loadListAndPreview({ trigger: 'expand' })
+  }, [asDialog, loadListAndPreview, openAtKey])
 
   const handleToggleExpand = useCallback(() => {
     if (expanded) {
@@ -673,6 +722,8 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
 
       if (res.taskId && res.taskId !== myTaskId) {
         onSelectRef.current(res.taskId)
+        // 弹窗中分叉跳转到新 Issue 后任务上下文已切换，随跳转关闭弹窗
+        if (asDialogRef.current) onCloseRef.current?.()
         return
       }
       void loadListAndPreview({ trigger: 'postApply', preferredId: confirm.checkpointId })
@@ -705,9 +756,11 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
     return items
   }, [preview])
 
-  return (
+  const section = (
     <section
-      className={expanded ? 'checkpoints-panel' : 'checkpoints-panel is-collapsed'}
+      className={asDialog ? 'checkpoints-panel checkpoints-dialog' : expanded ? 'checkpoints-panel' : 'checkpoints-panel is-collapsed'}
+      role={asDialog ? 'dialog' : undefined}
+      aria-modal={asDialog || undefined}
       aria-label="检查点"
       data-task-id={taskId}
       onKeyDown={(event) => {
@@ -720,30 +773,31 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
       }}
     >
       <header className="checkpoints-head">
-        <b className="checkpoints-title"><History size={14} aria-hidden="true" />检查点</b>
+        <b className="checkpoints-title"><History size={asDialog ? 15 : 14} aria-hidden="true" />检查点</b>
         {headerMeta && <small className="checkpoints-meta">{headerMeta}</small>}
         <div className="checkpoints-head-actions">
+          {/* 内联展开态与弹窗恒展开态都显示刷新；弹窗不再有展开/收起按钮，换成关闭按钮 */}
           {expanded && (
-            <button
-              type="button"
-              className="checkpoints-btn is-small"
-              disabled={applying}
-              aria-busy={listLoading}
-              onClick={handleRefresh}
-            >
+            <button type="button" className="checkpoints-btn is-small" disabled={applying} aria-busy={listLoading} onClick={handleRefresh}>
               <RefreshCw size={12} aria-hidden="true" />
               刷新
             </button>
           )}
-          <button
-            type="button"
-            className="checkpoints-btn is-small"
-            aria-expanded={expanded}
-            aria-controls={expanded ? bodyId : undefined}
-            onClick={handleToggleExpand}
-          >
-            {expanded ? <><ChevronUp size={13} aria-hidden="true" />收起</> : <><ChevronDown size={13} aria-hidden="true" />展开</>}
-          </button>
+          {asDialog ? (
+            <button type="button" className="checkpoints-close-btn" disabled={applying} aria-label="关闭检查点" onClick={handleDialogClose}>
+              <X size={15} aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="checkpoints-btn is-small"
+              aria-expanded={expanded}
+              aria-controls={expanded ? bodyId : undefined}
+              onClick={handleToggleExpand}
+            >
+              {expanded ? <><ChevronUp size={13} aria-hidden="true" />收起</> : <><ChevronDown size={13} aria-hidden="true" />展开</>}
+            </button>
+          )}
         </div>
       </header>
 
@@ -755,16 +809,10 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
                 const selected = activeKind === tab.kind
                 return (
                   <button
-                    key={tab.kind}
+                    key={tab.kind} type="button" role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1}
                     ref={(node) => { if (node) tabRefs.current.set(tab.kind, node); else tabRefs.current.delete(tab.kind) }}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    tabIndex={selected ? 0 : -1}
-                    className={selected ? 'checkpoints-btn is-active' : 'checkpoints-btn'}
-                    disabled={applying}
-                    onClick={() => selectKind(tab.kind)}
-                    onKeyDown={handleKindKeyDown(index)}
+                    className={selected ? 'checkpoints-btn is-active' : 'checkpoints-btn'} disabled={applying}
+                    onClick={() => selectKind(tab.kind)} onKeyDown={handleKindKeyDown(index)}
                   >
                     {tab.label}
                   </button>
@@ -773,9 +821,7 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
             </div>
 
             <select
-              className="checkpoints-select"
-              aria-label="选择检查点"
-              value={selectedId}
+              className="checkpoints-select" aria-label="选择检查点" value={selectedId}
               disabled={listLoading || applying || kindPoints.length === 0}
               onChange={(event) => handleSelectCheckpoint(event.currentTarget.value)}
             >
@@ -845,17 +891,14 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
               <small className="checkpoints-point-meta">
                 来源任务 {preview.point.sourceTaskId} · 阶段任务 {preview.point.stageTaskId} · 序号 #{preview.point.throughSeq}
                 {preview.point.workerTaskId ? ` · 队员 ${preview.point.workerTaskId}` : ''}
-                {preview.point.runId ? ` · 运行 ${preview.point.runId}` : ''}
-                {` · 版本 ${preview.revision}`}
+                {preview.point.runId ? ` · 运行 ${preview.point.runId}` : ''}{` · 版本 ${preview.revision}`}
               </small>
 
               <aside className="checkpoints-aside" aria-label="会话摘要">
                 <span className="checkpoints-aside-label">会话摘要</span>
-                {preview.conversation.trim() ? (
-                  <p className="checkpoints-conversation-text">{preview.conversation}</p>
-                ) : (
-                  <p className="checkpoints-muted">此检查点暂无可展示的会话摘要。</p>
-                )}
+                {preview.conversation.trim()
+                  ? <p className="checkpoints-conversation-text">{preview.conversation}</p>
+                  : <p className="checkpoints-muted">此检查点暂无可展示的会话摘要。</p>}
               </aside>
 
               <CheckpointFilesSection
@@ -877,11 +920,7 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
               {pendingConfirm && (
                 <div ref={confirmBoxRef} className="checkpoints-confirm" role="region" aria-label="确认检查点操作" tabIndex={-1}>
                   <div className="checkpoints-confirm-title">
-                    {pendingConfirm.mode === 'fork'
-                      ? '确认从检查点分叉？'
-                      : pendingConfirm.mode === 'session'
-                        ? '确认恢复会话？'
-                        : `确认恢复选中的 ${pendingConfirm.fileIds.length} 个文件？`}
+                    {pendingConfirm.mode === 'fork' ? '确认从检查点分叉？' : pendingConfirm.mode === 'session' ? '确认恢复会话？' : `确认恢复选中的 ${pendingConfirm.fileIds.length} 个文件？`}
                   </div>
                   <p className="checkpoints-confirm-body">
                     {pendingConfirm.mode === 'fork'
@@ -898,19 +937,11 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
                   <div className="checkpoints-confirm-actions">
                     <button type="button" className="checkpoints-btn" disabled={applying} onClick={() => setPendingConfirm(null)}>取消</button>
                     <button
-                      type="button"
+                      type="button" aria-busy={applying} disabled={applying}
                       className={pendingConfirm.mode === 'code' ? 'checkpoints-btn is-danger' : 'checkpoints-btn is-primary'}
-                      disabled={applying}
-                      aria-busy={applying}
                       onClick={() => { void handleConfirmApply() }}
                     >
-                      {applying
-                        ? '正在执行…'
-                        : pendingConfirm.mode === 'fork'
-                          ? '确认分叉'
-                          : pendingConfirm.mode === 'session'
-                            ? '确认恢复会话'
-                            : `确认恢复文件 (${pendingConfirm.fileIds.length})`}
+                      {applying ? '正在执行…' : pendingConfirm.mode === 'fork' ? '确认分叉' : pendingConfirm.mode === 'session' ? '确认恢复会话' : `确认恢复文件 (${pendingConfirm.fileIds.length})`}
                     </button>
                   </div>
                 </div>
@@ -918,9 +949,7 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
 
               <footer className="checkpoints-footer">
                 <button
-                  type="button"
-                  className="checkpoints-btn"
-                  disabled={!canFork}
+                  type="button" className="checkpoints-btn" disabled={!canFork}
                   title={preview.forkBlocked || '基于此检查点新建独立停放 Issue，不改源文件、不自动执行'}
                   onClick={() => requestConfirm('fork')}
                 >
@@ -928,9 +957,7 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
                   从检查点分叉
                 </button>
                 <button
-                  type="button"
-                  className="checkpoints-btn"
-                  disabled={!canRestoreSession}
+                  type="button" className="checkpoints-btn" disabled={!canRestoreSession}
                   title={preview.sessionBlocked || '只在当前 Issue 沿用检查点对话与最新约束，不改代码、不自动执行'}
                   onClick={() => requestConfirm('session')}
                 >
@@ -938,16 +965,10 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
                   恢复会话
                 </button>
                 <button
-                  type="button"
-                  className="checkpoints-btn is-primary"
-                  disabled={!canRestoreCode}
-                  title={
-                    preview.codeBlocked
-                      ? preview.codeBlocked
-                      : selectedRestorableFiles.length === 0
-                        ? '请先勾选至少一个可恢复文件'
-                        : `仅恢复选中的 ${selectedRestorableFiles.length} 个文件`
-                  }
+                  type="button" className="checkpoints-btn is-primary" disabled={!canRestoreCode}
+                  title={preview.codeBlocked
+                    ? preview.codeBlocked
+                    : selectedRestorableFiles.length === 0 ? '请先勾选至少一个可恢复文件' : `仅恢复选中的 ${selectedRestorableFiles.length} 个文件`}
                   onClick={() => requestConfirm('code')}
                 >
                   恢复选中文件 ({selectedRestorableFiles.length})
@@ -958,5 +979,14 @@ function CheckpointsPanelInner({ taskId, onSelect, onRefresh, openAt }: Checkpoi
         </div>
       )}
     </section>
+  )
+
+  if (!asDialog) return section
+  // 弹窗渲染在宿主容器内（不用 createPortal，保持既有容器选择器可用）；
+  // 只响应遮罩本身点击（event.target === event.currentTarget），走与 Esc / × 相同的分层关闭（先消确认再关窗）。
+  return (
+    <div className="checkpoints-overlay" ref={overlayRef} onClick={(event) => { if (event.target === event.currentTarget) handleDialogClose() }}>
+      {section}
+    </div>
   )
 }

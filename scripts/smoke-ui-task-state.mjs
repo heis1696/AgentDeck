@@ -579,9 +579,12 @@ section('旁路讨论与阶段成果独立于主输入框和其他 Issue')
     })
     await openTask('taskA')
     await typeInto(followBox(), '保留主会话草稿')
+    ok(!byQuery('.wb-stage > .relay-review-links') && !byQuery('.wb-stage > .relay-live'), '阶段审阅入口与施工控制面不再常驻挤压聊天顶栏')
+    await click(drawerTrigger('施工'))
+    ok(!!byQuery('#wb-right-drawer .relay-review-links'), '打开右侧「施工」抽屉可访问阶段成果与旁路提问')
     const view = selector => window.document.querySelector('.relay-review-dialog ' + selector)
     const review = async label => {
-      await click([...container.querySelectorAll('.relay-review-links button')].find(n => n.textContent === label))
+      await click([...container.querySelectorAll('#wb-right-drawer .relay-review-links button')].find(n => n.textContent === label))
       await act(async () => { await sleep(10) })
     }
     await review('旁路提问')
@@ -593,9 +596,174 @@ section('旁路讨论与阶段成果独立于主输入框和其他 Issue')
     await review('阶段成果')
     ok(!!view('.relay-artifacts'), '真实详情页可打开阶段成果')
     await click(view('button[aria-label="关闭"]'))
+    // 关闭抽屉后，顶栏更多菜单也可直达阶段成果弹窗
+    await click(byQuery('.wb-drawer-close'))
+    await click(byQuery('.wb-stage-actions .action-menu-trigger'))
+    await click([...container.querySelectorAll('.action-menu-item')].find(n => n.textContent.includes('阶段成果')))
+    await act(async () => { await sleep(10) })
+    ok(!!view('.relay-artifacts'), '关闭抽屉时可通过顶栏更多菜单直达阶段成果弹窗')
+    await click(view('button[aria-label="关闭"]'))
     ok(followBox().value === '保留主会话草稿' && !bridge.calls.followUp.length, '旁路输入和关闭不发送、不覆盖主草稿')
   } finally {
     window.agentdeck.relayReview = previous
+    await unmount()
+  }
+}
+
+section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加指导、紧急单行提示与收官可折叠/关闭')
+{
+  const prevCheckpoints = window.agentdeck.checkpoints
+  const prevRelayCmd = window.agentdeck.tasks.relayCommand
+  const prevConsultList = window.agentdeck.consult?.list
+  const relayCommands = []
+  const cpPoint = { id: 'cp-1', kind: 'turn', label: '第 2 轮前', throughSeq: 2, sourceTaskId: 'taskA', stage: 1, stageTaskId: 'taskA', sessionIndex: 1 }
+  window.agentdeck.checkpoints = {
+    list: async () => ({ points: [cpPoint], gaps: [] }),
+    preview: async () => ({ point: cpPoint, revision: 'rev-1', conversation: '第 1 轮摘要', files: [], actions: [], gaps: [] }),
+    apply: async () => ({ ok: true })
+  }
+  window.agentdeck.tasks.relayCommand = async (cmd) => { relayCommands.push(cmd); return { ok: true } }
+  const FOUR_TURNS = [
+    { seq: 1, ts: 1, kind: 'user', text: 'Q1' }, { seq: 2, ts: 2, kind: 'text', text: 'A1' },
+    { seq: 3, ts: 3, kind: 'user', text: 'Q2' }, { seq: 4, ts: 4, kind: 'text', text: 'A2' },
+    { seq: 5, ts: 5, kind: 'user', text: 'Q3' }, { seq: 6, ts: 6, kind: 'text', text: 'A3' }
+  ]
+  try {
+    // 1) 普通多轮对话：无交接摘要、无内联检查点、无施工控制条，点顶栏检查点弹出居中 Dialog
+    await mount('done', [], () => bridge.setEvents('taskA', FOUR_TURNS))
+    await openTask('taskA')
+    ok(!byQuery('.wb-handoff-brief'), '普通多轮对话（>2 轮）不再在顶部常驻「交接摘要」条')
+    ok(!byQuery('.checkpoints-panel'), '检查点未打开时零 DOM 占高')
+    ok(!byQuery('.wb-stage > .relay-live'), '主舞台顶部无常驻 RelayLivePanel')
+    ok(!byQuery('.wb-relay-alert-strip'), '常态下无紧急提示条')
+    await click(byQuery('.wb-cp-trigger'))
+    await act(async () => { await sleep(15) })
+    ok(!!byQuery('.checkpoints-overlay .checkpoints-dialog[role="dialog"]'), '点击顶栏「检查点」打开独立居中弹窗')
+    // P1 #2：模态打开期间 Ctrl+1..6 不得在模态上方偷开背景抽屉
+    await act(async () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true }))
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '6', ctrlKey: true, bubbles: true, cancelable: true }))
+      await sleep(10)
+    })
+    ok(!byQuery('#wb-right-drawer'), '检查点模态打开时 Ctrl+1/6 不得在模态上方打开抽屉')
+    await click(byQuery('button[aria-label="关闭检查点"]'))
+    ok(!byQuery('.checkpoints-dialog'), '关闭检查点弹窗后彻底卸载')
+    // P1 #1：回合回退 → 关闭 → 再次回合回退必须正常重新打开
+    await click(rewindButtons()[0])
+    await act(async () => { await sleep(15) })
+    ok(!!byQuery('.checkpoints-dialog'), '首次回合回退打开检查点弹窗')
+    await click(byQuery('button[aria-label="关闭检查点"]'))
+    ok(!byQuery('.checkpoints-dialog'), '首次回合回退后关闭弹窗')
+    await click(rewindButtons()[0])
+    await act(async () => { await sleep(15) })
+    ok(!!byQuery('.checkpoints-dialog'), '关闭后第二次点击回合回退仍能正常打开检查点弹窗')
+    await click(byQuery('button[aria-label="关闭检查点"]'))
+    await unmount()
+
+    // P0：已结束普通 Issue 仅二级后代队员存在未核实外部操作，必须保留告警条与「施工」核实入口
+    await mount('done', ['done'], () => {
+      const grand = bridge.seedTask({ id: 'grand-worker', title: '二级队员', prompt: '', status: 'done' })
+      grand.parentTaskId = 'worker-0'
+      grand.relayActions = [{ id: 'act-grand-1', kind: 'deploy', target: 'staging', taskId: 'grand-worker', runId: 'run-grand', at: 1000, state: 'unknown' }]
+    })
+    await openTask('taskA')
+    ok(!!byQuery('.wb-relay-alert-strip.is-err'), '二级队员存在未核实外部操作时，主舞台显示紧急提示条')
+    ok(!!drawerTrigger('施工'), '二级队员存在未核实外部操作时，顶栏显示「施工」抽屉入口')
+    await click(byQuery('.wb-relay-alert-btn'))
+    ok(byQuery('#wb-drawer-tab-relay')?.getAttribute('aria-selected') === 'true', '点击「前往核实」直达施工抽屉')
+    ok(byQuery('#relay-live-actions-summary')?.parentElement?.open === true, '直达施工抽屉后自动展开待核实外部操作区')
+    await unmount()
+
+    // P1 #6：独立自动化运行任务不出追加指导与施工抽屉
+    await mount('running', [], () => {
+      const t = bridge.store.tasks.find(item => item.id === 'taskA')
+      t.runId = 'run-auto-1'
+      t.automationId = 'auto-1'
+    })
+    await openTask('taskA')
+    ok(!byQuery('.run-rail-guide-btn') && !drawerTrigger('施工'), '独立自动化任务不展示追加指导与施工页签')
+    await unmount()
+
+    // 2) 持续施工运行态 + 待核实外部操作：无顶栏叠层、运行檐悬浮追加指导（含 mousedown→click 与切节点清理）、按需紧急单行条直达抽屉
+    await mount('running', ['running'], () => {
+      const t = bridge.store.tasks.find(item => item.id === 'taskA')
+      t.runId = 'run-live-1'
+      t.relayProgress = { stage: 2, stageTaskId: 'taskA', rootTaskId: 'taskA', title: '顶栏减负', state: 'active', planVersion: 1, requirementVersion: 2, sessionIndex: 2, reason: '分阶段施工', latestEvidence: '原型已落地', nextStep: '跑全量冒烟' }
+      t.relayResources = { models: [{ model: 'mock-model', durationMs: 60_000, tokens: 1200 }], archiveBytes: 4096 }
+      t.relayActions = [{ id: 'act-1', kind: 'deploy', target: 'prod', taskId: 'taskA', runId: 'run-live-1', at: 1000, state: 'unknown' }]
+    })
+    await openTask('taskA')
+    ok(!byQuery('.wb-handoff-brief') && !byQuery('.wb-stage > .relay-live') && !byQuery('.checkpoints-panel'), '持续施工运行态聊天上方零常驻叠层')
+    ok(!!byQuery('.wb-relay-alert-strip.is-err'), '存在未核实外部操作时展示单行紧急提示条')
+    await click(byQuery('.run-rail-guide-btn'))
+    ok(!!byQuery('.wb-quick-guide-popover[role="dialog"]'), '点击运行檐「追加指导」打开悬浮浮层')
+    // P1 #3：真实 mousedown + click 再次点击触发按钮必须平稳关闭，不出现外点先关、click 又开的回弹
+    await act(async () => {
+      const btn = byQuery('.run-rail-guide-btn')
+      btn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+      btn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      await sleep(10)
+    })
+    ok(!byQuery('.wb-quick-guide-popover'), '再次 mousedown+click 触发按钮关闭悬浮追加指导，不回弹重开')
+    // 重新打开后切到子单再返回母单，旧 quickGuideOpen 不残留自开（P1 #4）
+    await click(byQuery('.run-rail-guide-btn'))
+    ok(!!byQuery('.wb-quick-guide-popover[role="dialog"]'), '再次点击可重新打开悬浮追加指导')
+    await click([...container.querySelectorAll('.wb-mission-tree .wb-topo-row')].find(r => r.textContent.includes('Worker 0')))
+    await click(byQuery('.wb-return-root'))
+    ok(!byQuery('.wb-quick-guide-popover'), '切离母单再返回后，悬浮追加指导不自行重开')
+    await click(byQuery('.run-rail-guide-btn'))
+    await typeInto(byQuery('.wb-quick-guide-textarea'), '优先检查窄屏换行')
+    await click([...container.querySelectorAll('.wb-quick-guide-popover button')].find(b => b.textContent.includes('立即指导')))
+    await act(async () => { await sleep(15) })
+    ok(relayCommands.length === 1 && relayCommands[0].action === 'guide' && relayCommands[0].content === '优先检查窄屏换行', '悬浮追加指导发送正确 guide 指令')
+    ok(!byQuery('.wb-quick-guide-popover'), '发送成功后自动关闭悬浮追加指导浮层')
+    await click(byQuery('.wb-relay-alert-btn'))
+    ok(byQuery('#wb-drawer-tab-relay')?.getAttribute('aria-selected') === 'true', '点紧急条「前往核实」直达右侧「施工」抽屉')
+    ok(!byQuery('.wb-relay-alert-strip'), '打开「施工」抽屉后不再重复展示顶部紧急条')
+    ok(!!byQuery('#wb-right-drawer .relay-live.is-drawer') && byQuery('#wb-right-drawer').textContent.includes('分阶段施工'), '施工抽屉内合并展示了原施工简报与控制面')
+    await unmount()
+
+    // 3) 专项咨询条：已结束不占行，运行中仍展示
+    if (window.agentdeck.consult) {
+      let consultState = 'done'
+      window.agentdeck.consult.list = async () => [{
+        id: 'cns-1', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人',
+        status: consultState, reason: '设计复核', rounds: [{ round: 1, prompt: '问', answer: '答', createdAt: 1 }], createdAt: 1
+      }]
+      await mount('done')
+      await openTask('taskA')
+      await act(async () => { await sleep(15) })
+      ok(!byQuery('.wb-consult-strip'), '已结束的专项咨询不再在顶部常驻整行条')
+      await unmount()
+
+      consultState = 'running'
+      await mount('running')
+      await openTask('taskA')
+      await act(async () => { await sleep(15) })
+      ok(!!byQuery('.wb-consult-strip'), '进行中的专项咨询保留顶部轻量提示条以便随时中止')
+      await unmount()
+    }
+
+    // 4) 多阶段收官汇报：支持单行折叠、× 彻底隐藏（含宿主留白）及点击顶栏接力胶囊恢复
+    await mount('done', [], () => {
+      const t = bridge.store.tasks.find(item => item.id === 'taskA')
+      t.continuousRelay = true
+      t.relayConclusion = { status: 'all_done', summary: '全部三阶段已完成', completedPhases: ['阶段 1', '阶段 2'], declaredAt: 2000 }
+    })
+    await openTask('taskA')
+    ok(!!byQuery('.relay-end-banner') && byQuery('.relay-end-summary')?.textContent.includes('全部三阶段已完成'), '收官汇报初始展示完整摘要')
+    await click(byQuery('.relay-end-toggle'))
+    ok(!!byQuery('.relay-end-banner.is-collapsed') && !byQuery('.relay-end-summary'), '点击收起压为单行并隐藏摘要与阶段标签')
+    await click(byQuery('.relay-end-close'))
+    ok(!byQuery('.relay-end-banner-host'), '点击 × 后连同宿主占位一并隐藏（零残留留白）')
+    await click(byQuery('.wb-relay-pill'))
+    ok(!!byQuery('.relay-end-banner-host'), '点击顶栏接力胶囊可重新呼出已隐藏的收官汇报')
+  } finally {
+    if (prevCheckpoints === undefined) delete window.agentdeck.checkpoints
+    else window.agentdeck.checkpoints = prevCheckpoints
+    if (prevRelayCmd === undefined) delete window.agentdeck.tasks.relayCommand
+    else window.agentdeck.tasks.relayCommand = prevRelayCmd
+    if (window.agentdeck.consult && prevConsultList) window.agentdeck.consult.list = prevConsultList
     await unmount()
   }
 }

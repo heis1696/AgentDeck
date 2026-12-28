@@ -1,0 +1,1195 @@
+<!doctype html>
+<html lang="zh-CN" data-skin="obsidian">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgentDeck · Issue 聊天顶栏减负与收纳视觉基准原型</title>
+  <style>
+    /* =====================================================================
+       严格对齐 src/renderer/src/tokens.css 的暗色（obsidian）与浅色（daylight）令牌
+       ===================================================================== */
+    :root, [data-skin='obsidian'] {
+      color-scheme: dark;
+      --edge: #ffffff;
+      --app-shell: #0a0b0f;
+      --bg: #101217;
+      --bg-raised: #171a21;
+      --bg-hover: #20242d;
+      --bg-inset: #0c0e12;
+      --bg-overlay: #1c2029;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.19);
+      --border-subtle: rgba(255, 255, 255, 0.06);
+      --border-focus: rgba(127, 151, 255, 0.68);
+      --text: #f1f3f8;
+      --text-dim: #a4abba;
+      --text-faint: #808899;
+      --accent: #7f97ff;
+      --accent-hover: #98abff;
+      --accent-soft: rgba(127, 151, 255, 0.15);
+      --nav-active-border: rgba(127, 151, 255, 0.28);
+      --status-running: #2dd4bf;
+      --status-running-bg: rgba(45, 212, 191, 0.14);
+      --status-running-fg: #5eead4;
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --violet-line: rgba(167, 139, 250, 0.36);
+      --tint-violet-fg: #c4b5fd;
+      --scrim: rgba(4, 6, 14, 0.72);
+      --shadow-pop: 0 28px 68px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.38);
+      --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.34);
+      --composer-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --bubble-user-bg: rgba(255, 255, 255, 0.055);
+      --bubble-user-border: rgba(255, 255, 255, 0.09);
+      --radius-xs: 5px;
+      --radius-sm: 7px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --ui-font-size: 14px;
+      --text-micro: 11px;
+      --text-caption: 12px;
+      --text-label: 13px;
+      --text-body: 14px;
+      --text-title-sm: 16px;
+      --font-ui: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --font-mono: 'Cascadia Code', Consolas, monospace;
+      --chat-reading-max: 880px;
+    }
+
+    [data-skin='daylight'] {
+      color-scheme: light;
+      --app-shell: #eef1f6;
+      --bg: #f8f9fc;
+      --bg-raised: #ffffff;
+      --bg-hover: #edf0f7;
+      --bg-inset: #f1f3f8;
+      --bg-overlay: #ffffff;
+      --border: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.20);
+      --border-subtle: rgba(15, 23, 42, 0.06);
+      --border-focus: rgba(79, 102, 224, 0.65);
+      --text: #111827;
+      --text-dim: #4b5563;
+      --text-faint: #6b7280;
+      --accent: #4f66e0;
+      --accent-hover: #3f54cc;
+      --accent-soft: rgba(79, 102, 224, 0.12);
+      --nav-active-border: rgba(79, 102, 224, 0.28);
+      --status-running: #0d9488;
+      --status-running-bg: rgba(13, 148, 136, 0.12);
+      --status-running-fg: #0f766e;
+      --status-queued: #d97706;
+      --status-queued-bg: rgba(217, 119, 6, 0.12);
+      --status-queued-fg: #b45309;
+      --status-done: #059669;
+      --status-done-bg: rgba(5, 150, 105, 0.12);
+      --status-done-fg: #047857;
+      --status-failed: #dc2626;
+      --status-failed-bg: rgba(220, 38, 38, 0.11);
+      --status-failed-fg: #b91c1c;
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.11);
+      --violet-line: rgba(124, 58, 237, 0.30);
+      --tint-violet-fg: #6d28d9;
+      --scrim: rgba(15, 23, 42, 0.45);
+      --shadow-pop: 0 24px 60px rgba(15, 23, 42, 0.20), 0 4px 14px rgba(15, 23, 42, 0.10);
+      --seg-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+      --composer-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+      --bubble-user-bg: rgba(15, 23, 42, 0.045);
+      --bubble-user-border: rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--app-shell);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: var(--text-body);
+      line-height: 1.55;
+    }
+
+    /* 演示控制顶栏（非产品 UI） */
+    .proto-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 16px;
+      background: var(--bg-inset);
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+    }
+    .proto-toolbar b { color: var(--text); font-weight: 600; }
+    .proto-toolbar .spacer { flex: 1; }
+    .proto-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font: inherit;
+      font-size: var(--text-caption);
+      cursor: pointer;
+    }
+    .proto-chip.is-on {
+      border-color: var(--nav-active-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* 模拟工作台壳体 */
+    .proto-viewport {
+      height: calc(100vh - 45px);
+      display: flex;
+      justify-content: center;
+      background: var(--app-shell);
+      padding: 12px;
+      overflow: hidden;
+    }
+    .app-frame {
+      width: 100%;
+      max-width: 1400px;
+      height: 100%;
+      display: flex;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      background: var(--bg);
+      box-shadow: var(--shadow-pop);
+      position: relative;
+      transition: max-width 200ms ease;
+    }
+    .app-frame.w-medium { max-width: 1020px; }
+    .app-frame.w-narrow { max-width: 720px; }
+
+    /* 左侧极窄栏 + 执行拓扑占位 */
+    .left-rail {
+      width: 52px;
+      flex: 0 0 52px;
+      background: var(--app-shell);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 12px 0;
+      gap: 10px;
+    }
+    .rail-icon {
+      width: 34px; height: 34px;
+      border-radius: var(--radius-md);
+      background: var(--bg-raised);
+      border: 1px solid var(--border-subtle);
+    }
+    .rail-icon.is-active {
+      background: var(--accent-soft);
+      border-color: var(--nav-active-border);
+    }
+
+    /* =====================================================================
+       核心区域：三区工作台主舞台 .wb-stage + 右侧抽屉 .wb-right-drawer
+       ===================================================================== */
+    .wb-shell {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      position: relative;
+      overflow: hidden;
+    }
+    .wb-stage {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    /* 1. 主顶栏 .wb-stage-head (固定 48px) */
+    .wb-stage-head {
+      flex: 0 0 48px;
+      min-height: 48px;
+      padding: 6px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .wb-stage-crumb-bar {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .wb-stage-title {
+      font-size: var(--text-title-sm);
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .wb-relay-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--violet-line);
+      background: var(--violet-soft);
+      color: var(--tint-violet-fg);
+      font-size: var(--text-micro);
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .wb-relay-pill.is-all-done {
+      border-color: rgba(52, 211, 153, 0.36);
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+    }
+    .wb-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .wb-meta-inline {
+      flex: 0 0 auto;
+      padding: 2px 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      color: var(--text-faint);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      white-space: nowrap;
+    }
+    .wb-status-pill {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      font-size: var(--text-micro);
+      font-weight: 600;
+      background: var(--status-running-bg);
+      color: var(--status-running-fg);
+      border: 1px solid rgba(45, 212, 191, 0.30);
+      white-space: nowrap;
+    }
+    .wb-status-pill.is-done {
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+      border-color: rgba(52, 211, 153, 0.28);
+    }
+
+    .wb-stage-actions {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text);
+      font: inherit;
+      font-size: var(--text-caption);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-hover); }
+    .btn.danger {
+      color: var(--status-failed-fg);
+      border-color: rgba(248, 113, 113, 0.34);
+      background: var(--status-failed-bg);
+    }
+    .btn.ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--text-dim);
+    }
+    .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+    .btn.primary {
+      border-color: transparent;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .btn.done-cta {
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+      border-color: rgba(52, 211, 153, 0.38);
+    }
+
+    /* 顶栏右侧抽屉触发组（新增条件性「施工」页签，含告警角标） */
+    .wb-drawer-triggers {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-inset);
+    }
+    .wb-drawer-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-dim);
+      font: inherit;
+      font-size: var(--text-caption);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .wb-drawer-pill:hover { background: var(--bg-hover); color: var(--text); }
+    .wb-drawer-pill.is-active {
+      border-color: var(--border);
+      background: var(--bg-raised);
+      color: var(--accent);
+      font-weight: 600;
+      box-shadow: var(--seg-active-shadow);
+    }
+    .wb-pill-badge {
+      padding: 0 5px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      font-weight: 700;
+      line-height: 1.35;
+    }
+    .wb-pill-badge.is-err {
+      background: var(--status-failed-bg);
+      color: var(--status-failed-fg);
+    }
+    .wb-pill-badge.is-warn {
+      background: var(--status-queued-bg);
+      color: var(--status-queued-fg);
+    }
+    .wb-pill-dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--status-running);
+    }
+    .wb-pill-dot.is-err { background: var(--status-failed); }
+    .wb-pill-dot.is-warn { background: var(--status-queued); }
+
+    .app-frame.w-medium .wb-meta-inline,
+    .app-frame.w-narrow .wb-meta-inline { display: none; }
+    .app-frame.w-narrow .wb-drawer-pill > span:not(.wb-pill-badge),
+    .app-frame.w-narrow .wb-cp-trigger-label { display: none; }
+
+    /* 2. 运行檐 .wb-run-rail（仅运行/排队中，36px 单行 + 右侧「追加指导」浮层触发器） */
+    .wb-run-rail-host {
+      position: relative;
+      flex: 0 0 auto;
+      z-index: 24;
+    }
+    .wb-run-rail {
+      padding: 0 28px 0 42px;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border-subtle);
+      position: relative;
+    }
+    .wb-run-rail-inner {
+      width: 100%;
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      min-height: 36px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+    }
+    .run-rail-phase {
+      display: inline-flex; align-items: center; gap: 7px;
+      color: var(--status-running-fg); font-weight: 600;
+    }
+    .run-rail-pulse {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--status-running);
+      box-shadow: 0 0 0 3px var(--status-running-bg);
+    }
+    .run-rail-detail {
+      color: var(--text-dim);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      flex: 1 1 120px; min-width: 0;
+    }
+    .run-rail-meta {
+      font-size: var(--text-micro); color: var(--text-faint);
+      font-family: var(--font-mono); white-space: nowrap;
+    }
+    .run-rail-guide-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--nav-active-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font: inherit;
+      font-size: var(--text-micro);
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+    .run-rail-guide-btn:hover, .run-rail-guide-btn.is-open {
+      background: rgba(127, 151, 255, 0.24);
+    }
+
+    /* 2b. 悬浮「追加指导」浮层（盖在聊天区上方，零推挤） */
+    .wb-quick-guide-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: max(20px, calc(50% - 440px));
+      width: min(440px, calc(100% - 32px));
+      z-index: 42;
+      padding: 12px 14px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-pop);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .wb-quick-guide-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .wb-quick-guide-head b { font-size: var(--text-label); font-weight: 600; }
+    .wb-quick-guide-targets {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      font-size: var(--text-caption);
+    }
+    .wb-quick-guide-targets label {
+      display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+    }
+    .wb-quick-guide-textarea {
+      width: 100%; min-height: 64px; padding: 8px 10px;
+      border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--bg-inset); color: var(--text);
+      font: inherit; font-size: var(--text-body); resize: vertical;
+    }
+    .wb-quick-guide-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: var(--text-micro); color: var(--text-faint);
+    }
+
+    /* 3. 按需单行紧急提示条（仅在未核实外部操作 / 防空转异常 / 暂停 / 队员阻塞 且抽屉关闭时出现；常态 0px！） */
+    .wb-relay-alert-strip {
+      flex: 0 0 auto;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--status-failed-bg);
+      color: var(--status-failed-fg);
+      padding: 5px 28px 5px 42px;
+    }
+    .wb-relay-alert-strip.is-warn {
+      background: var(--status-queued-bg);
+      color: var(--status-queued-fg);
+    }
+    .wb-relay-alert-inner {
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-caption);
+      min-height: 24px;
+    }
+    .wb-relay-alert-text {
+      flex: 1 1 0;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .wb-relay-alert-btn {
+      height: 22px;
+      padding: 0 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid currentColor;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: var(--text-micro);
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .wb-relay-alert-btn:hover { background: rgba(255,255,255,0.08); }
+
+    /* 4. 宽敞的聊天正文流 .wb-stage-body（核心阅读区！） */
+    .wb-stage-body {
+      flex: 1 1 0;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 32px 24px 46px;
+    }
+    .chat-col {
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .msg-user {
+      align-self: flex-end;
+      max-width: 78%;
+      padding: 10px 14px;
+      border-radius: 16px 16px 6px 16px;
+      background: var(--bubble-user-bg);
+      border: 1px solid var(--bubble-user-border);
+      font-size: var(--text-body);
+    }
+    .msg-agent {
+      padding-top: 6px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg-agent-head {
+      display: flex; align-items: center; gap: 8px;
+      font-size: var(--text-caption); color: var(--text-dim);
+    }
+    .msg-agent-head b { color: var(--text); }
+    .turn-rewind-link {
+      margin-left: auto;
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      border-radius: var(--radius-xs);
+      padding: 2px 8px;
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .turn-rewind-link:hover { color: var(--accent); border-color: var(--nav-active-border); }
+
+    /* 5. 可折叠 + 可关闭（×）的链尾收官汇报条 .relay-end-banner */
+    .relay-end-banner-host {
+      width: 100%;
+      max-width: var(--chat-reading-max);
+      margin: 0 auto;
+      padding: 0 24px 8px;
+      flex: 0 0 auto;
+    }
+    .relay-end-banner {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--status-done);
+      border-radius: var(--radius-md);
+      background: linear-gradient(90deg, rgba(52, 211, 153, 0.08) 0%, var(--bg-raised) 48%);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .relay-end-banner.is-collapsed {
+      padding: 7px 12px;
+      gap: 0;
+    }
+    .relay-end-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .relay-end-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+    .relay-end-badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: var(--radius-pill);
+      background: var(--status-done-bg); color: var(--status-done-fg);
+      font-size: var(--text-micro); font-weight: 600;
+    }
+    .relay-end-title { font-size: var(--text-label); font-weight: 600; }
+    .relay-end-meta { font-size: var(--text-micro); color: var(--text-faint); font-family: var(--font-mono); }
+    .relay-end-actions {
+      display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+    }
+    .relay-end-toggle, .relay-end-close {
+      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      height: 26px; padding: 0 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      font: inherit; font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .relay-end-close { width: 26px; padding: 0; }
+    .relay-end-toggle:hover, .relay-end-close:hover { background: var(--bg-hover); color: var(--text); }
+    .relay-end-summary { margin: 0; font-size: var(--text-caption); color: var(--text-dim); }
+    .relay-end-phases { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: var(--text-micro); }
+    .relay-phase-chip {
+      padding: 2px 8px; border-radius: var(--radius-xs);
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      background: var(--bg-inset); color: var(--status-done-fg);
+    }
+
+    /* 6. 底部输入框占位 */
+    .wb-stage-compose {
+      flex: 0 0 auto;
+      padding: 6px 32px 14px 46px;
+    }
+    .composer-box {
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-raised);
+      padding: 10px 12px 8px;
+      box-shadow: var(--composer-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .composer-placeholder { color: var(--text-faint); font-size: var(--text-body); }
+    .composer-bar { display: flex; align-items: center; justify-content: space-between; font-size: var(--text-caption); color: var(--text-dim); }
+
+    /* =====================================================================
+       右侧按需检视抽屉 .wb-right-drawer（「施工」页签全高容纳原顶栏堆叠项）
+       ===================================================================== */
+    .wb-right-drawer {
+      width: 400px;
+      flex: 0 0 400px;
+      border-left: 1px solid var(--border);
+      background: var(--bg-raised);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .wb-drawer-head {
+      flex: 0 0 44px;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .wb-drawer-tabs {
+      display: flex; align-items: center; gap: 2px; overflow-x: auto;
+    }
+    .wb-drawer-tab {
+      height: 30px; padding: 0 8px; border-radius: var(--radius-sm);
+      border: 0; background: transparent; color: var(--text-dim);
+      font: inherit; font-size: var(--text-caption); cursor: pointer; white-space: nowrap;
+    }
+    .wb-drawer-tab.is-active {
+      background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    }
+    .wb-drawer-body {
+      flex: 1 1 0;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .drawer-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: var(--text-caption);
+    }
+    .drawer-card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      flex-wrap: wrap;
+    }
+    .drawer-card-head b { font-size: var(--text-label); font-weight: 600; }
+    .drawer-row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .drawer-meta-grid {
+      display: grid; grid-template-columns: 64px 1fr; gap: 4px 8px;
+      color: var(--text-dim); font-size: var(--text-caption);
+    }
+    .drawer-meta-grid dt { color: var(--text-faint); }
+    .drawer-meta-grid dd { margin: 0; color: var(--text); }
+    .drawer-section details {
+      border-top: 1px solid var(--border-subtle);
+      padding: 6px 0;
+    }
+    .drawer-section summary {
+      cursor: pointer; font-weight: 600; color: var(--text-dim); list-style: none;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+
+    /* =====================================================================
+       居中检查点弹窗 .checkpoints-overlay + .checkpoints-dialog（独立 Dialog）
+       ===================================================================== */
+    .checkpoints-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 65;
+      background: var(--scrim);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .checkpoints-dialog {
+      width: min(760px, 94%);
+      max-height: 86%;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-pop);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .checkpoints-dialog-head {
+      flex: 0 0 auto;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .checkpoints-dialog-head b { font-size: var(--text-title-sm); }
+    .checkpoints-dialog-head small { color: var(--text-dim); margin-right: auto; font-size: var(--text-caption); }
+    .checkpoints-dialog-body {
+      flex: 1 1 0;
+      overflow-y: auto;
+      padding: 14px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: var(--text-caption);
+    }
+    .cp-nav { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .cp-select {
+      flex: 1 1 240px; padding: 5px 10px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border); background: var(--bg-raised); color: var(--text);
+      font: inherit;
+    }
+    .cp-diff {
+      margin: 0; padding: 10px; border-radius: var(--radius-sm);
+      background: var(--bg-inset); border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono); font-size: var(--text-caption);
+      white-space: pre-wrap;
+    }
+    .cp-footer {
+      display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+      padding-top: 8px; border-top: 1px solid var(--border-subtle);
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="proto-toolbar">
+    <b>视觉基准原型 · Issue 聊天顶栏减负</b>
+    <button class="proto-chip is-on" id="btn-mode-running" onclick="setScenario('running')">场景 A：持续施工运行中（零叠层）</button>
+    <button class="proto-chip" id="btn-mode-alert" onclick="setScenario('alert')">场景 B：有待核实外部操作告警</button>
+    <button class="proto-chip" id="btn-mode-done" onclick="setScenario('done')">场景 C：多阶段收官（可折叠/可×）</button>
+    <span class="spacer"></span>
+    <button class="proto-chip" onclick="setWidth('wide')">宽屏 1400</button>
+    <button class="proto-chip" onclick="setWidth('medium')">中屏 1020</button>
+    <button class="proto-chip" onclick="setWidth('narrow')">窄屏 720</button>
+    <button class="proto-chip" onclick="toggleSkin()">切换暗/浅皮肤</button>
+  </div>
+
+  <div class="proto-viewport">
+    <div class="app-frame" id="frame">
+      <aside class="left-rail" aria-hidden="true">
+        <div class="rail-icon is-active"></div>
+        <div class="rail-icon"></div>
+        <div class="rail-icon"></div>
+      </aside>
+
+      <div class="wb-shell">
+        <div class="wb-stage">
+          <!-- 1. 主顶栏：始终单一 48px 行，不增加多层横条 -->
+          <header class="wb-stage-head">
+            <div class="wb-stage-crumb-bar">
+              <button class="btn ghost" style="padding:0 6px" title="执行拓扑">☰</button>
+              <span class="wb-stage-title">Issue 聊天界面顶栏减负与交互收敛</span>
+              <button class="wb-relay-pill" id="relay-pill" onclick="toggleDrawer()">
+                <span class="wb-dot"></span>
+                <span id="relay-pill-text">持续施工 · 第 2 阶段</span>
+              </button>
+              <span class="wb-meta-inline">agy · 思考:high</span>
+              <span class="wb-status-pill" id="status-pill">
+                <span class="wb-dot"></span>
+                <span id="status-text">运行中</span>
+              </span>
+            </div>
+
+            <div class="wb-stage-actions">
+              <button class="btn">⇄ 转接队长</button>
+              <button class="btn danger" id="btn-stop">■ 停止</button>
+              <button class="btn" id="btn-checkpoints" onclick="openCheckpoints()" title="检查点：按回合、阶段或队员预览与恢复">
+                ↺ <span class="wb-cp-trigger-label">检查点</span>
+              </button>
+
+              <div class="wb-drawer-triggers" role="toolbar" aria-label="右侧检视抽屉">
+                <button class="wb-drawer-pill">📄 <span>文件</span> <span class="wb-pill-badge">6</span></button>
+                <button class="wb-drawer-pill">◫ <span>分屏</span></button>
+                <button class="wb-drawer-pill" id="pill-relay" onclick="toggleDrawer()">
+                  ⚡ <span>施工</span>
+                  <span class="wb-pill-dot" id="relay-dot"></span>
+                  <span class="wb-pill-badge is-err hidden" id="relay-badge">1</span>
+                </button>
+                <button class="wb-drawer-pill">ⓘ <span>属性</span></button>
+                <button class="wb-drawer-pill">📝 <span>备注</span> <span class="wb-pill-badge">2</span></button>
+              </div>
+
+              <button class="btn ghost" style="padding:0 8px" title="更多操作（含阶段成果、旁路提问、检查点）">⋯</button>
+            </div>
+          </header>
+
+          <!-- 2. 运行檐：仅运行/排队中出现（36px），内嵌「追加指导」浮层触发器 -->
+          <div class="wb-run-rail-host" id="run-rail-host">
+            <div class="wb-run-rail">
+              <div class="wb-run-rail-inner">
+                <span class="run-rail-phase"><span class="run-rail-pulse"></span>工具执行中</span>
+                <span class="run-rail-detail">正在核查 TaskDetailPage.tsx 与 RightDrawer.tsx ▾</span>
+                <span class="run-rail-meta">本步 12s · 总计 2m 14s · 4 回合</span>
+                <button class="run-rail-guide-btn" id="btn-quick-guide" onclick="toggleQuickGuide()">
+                  ⚡ 追加指导
+                </button>
+              </div>
+            </div>
+
+            <!-- 悬浮「追加指导」浮层：绝对定位盖在聊天区上方，绝不推挤聊天流 -->
+            <div class="wb-quick-guide-popover hidden" id="quick-guide-popover" role="dialog" aria-label="追加指导">
+              <div class="wb-quick-guide-head">
+                <b>追加指导（安全执行点送达）</b>
+                <button class="btn ghost" style="height:24px;padding:0 6px" onclick="toggleQuickGuide(false)">✕</button>
+              </div>
+              <div class="wb-quick-guide-targets">
+                <label><input type="checkbox" checked /> 队长</label>
+                <label><input type="checkbox" checked /> ZCode-flash编程 · 弹窗改造</label>
+                <span style="color:var(--text-faint);font-size:11px">仅当前运行中目标可选</span>
+              </div>
+              <textarea class="wb-quick-guide-textarea" placeholder="向所选目标追加要求…（Ctrl+Enter 立即指导）"></textarea>
+              <div class="wb-quick-guide-foot">
+                <span>下方「完成后发送」仅发给队长</span>
+                <button class="btn primary" onclick="toggleQuickGuide(false)">⚡ 立即指导</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 紧急单行提示条：常态隐藏（0px），仅未核实外部操作 / 防空转 / 暂停且抽屉未开时出现 -->
+          <div class="wb-relay-alert-strip hidden" id="alert-strip" role="alert">
+            <div class="wb-relay-alert-inner">
+              <span>⚠</span>
+              <span class="wb-relay-alert-text">有 1 项外部操作结果未知（远端部署 webhook），请核实后确认</span>
+              <button class="wb-relay-alert-btn" onclick="openDrawer()">前往核实</button>
+            </div>
+          </div>
+
+          <!-- 4. 聊天正文流：零顶部叠层，获得最大化可视高度！ -->
+          <main class="wb-stage-body">
+            <div class="chat-col">
+              <div class="msg-user">
+                现在增加了不少功能后，issue内的聊天界面这块顶栏已经会多好多东西了，导致实际的内容部分能看到的部分被减少（什么资源啊、追加指导啊、检查点啊啥的）
+              </div>
+              <div class="msg-agent">
+                <div class="msg-agent-head">
+                  <b>N基米 · 首席架构师</b>
+                  <span>刚刚</span>
+                  <button class="turn-rewind-link" onclick="openCheckpoints()">↺ 回退到此轮前</button>
+                </div>
+                <div>
+                  已将原先堆叠在聊天流上方的 5 层常驻条全部收口：
+                  <ul>
+                    <li><b>检查点</b>：移出顶栏，改为居中独立弹窗（点击顶栏「检查点」或回合「回退」直达）；</li>
+                    <li><b>施工控制 / 资源 / 消息回执 / 施工简报 / 阶段成果 / 旁路提问</b>：收纳进右侧抽屉「施工」页签（常态 0px 占高）；</li>
+                    <li><b>追加指导</b>：在运行条右侧一键弹出悬浮浮层（覆盖不推挤聊天）；</li>
+                    <li><b>历史冗余</b>：普通多轮聊天不再弹出「交接摘要」，已结束的「专项咨询」不再占整行；</li>
+                    <li><b>收官汇报</b>：支持一键收起为 36px 单行条或点 × 隐藏，并可在顶栏接力胶囊/施工抽屉随时恢复。</li>
+                  </ul>
+                </div>
+              </div>
+              <div class="msg-agent">
+                <div class="msg-agent-head">
+                  <b>对话正文阅读区示意</b>
+                  <span>可视高度提升 220px ~ 480px</span>
+                </div>
+                <div style="color:var(--text-dim)">
+                  即使在持续施工多阶段运行态下，中间聊天区依然可以完整展示大段代码讨论、派单进度卡与多轮上下文，不再被 6 层折叠栏压缩成一条缝隙。
+                </div>
+              </div>
+            </div>
+          </main>
+
+          <!-- 5. 链尾收官汇报：支持「收起/展开」与「× 隐藏」 -->
+          <div class="relay-end-banner-host hidden" id="conclusion-host">
+            <section class="relay-end-banner" id="conclusion-banner">
+              <div class="relay-end-top">
+                <div class="relay-end-head">
+                  <span class="relay-end-badge">✓ 全部施工完成</span>
+                  <span class="relay-end-title">接力链全部阶段已收官</span>
+                  <span class="relay-end-meta">共 3 阶段 · 已接力 2 次</span>
+                </div>
+                <div class="relay-end-actions">
+                  <button class="btn done-cta" style="height:26px;padding:0 9px">✓ 标记 Issue 完成</button>
+                  <button class="relay-end-toggle" id="btn-toggle-conclusion" onclick="toggleConclusionCollapse()">▴ 收起</button>
+                  <button class="relay-end-close" title="隐藏此汇报（可在施工面板重新显示）" onclick="dismissConclusion()">✕</button>
+                </div>
+              </div>
+              <p class="relay-end-summary" id="conclusion-summary">所有阶段均已验证通过，构建与冒烟门禁全绿。</p>
+              <div class="relay-end-phases" id="conclusion-phases">
+                <span style="color:var(--text-faint)">已完成阶段：</span>
+                <span class="relay-phase-chip">✓ 阶段 1 · 视觉原型与模型</span>
+                <span class="relay-phase-chip">✓ 阶段 2 · 组件收纳改造</span>
+                <span class="relay-phase-chip">✓ 阶段 3 · 全量冒烟验收</span>
+              </div>
+            </section>
+          </div>
+
+          <!-- 6. 底部输入框 -->
+          <footer class="wb-stage-compose">
+            <div class="composer-box">
+              <div class="composer-placeholder">继续追问、补充要求，或输入 @ 引用文件 / 调用技能…</div>
+              <div class="composer-bar">
+                <span>@ 文件　/ 技能</span>
+                <span>上下文 34%　Fork　[发送 ↑]</span>
+              </div>
+            </div>
+          </footer>
+        </div>
+
+        <!-- 右侧按需抽屉：新增条件性「施工」页签（默认关闭，0px 占高） -->
+        <aside class="wb-right-drawer hidden" id="right-drawer" aria-label="右侧检视抽屉">
+          <header class="wb-drawer-head">
+            <div class="wb-drawer-tabs">
+              <button class="wb-drawer-tab">文件与改动</button>
+              <button class="wb-drawer-tab">分屏对照</button>
+              <button class="wb-drawer-tab is-active">施工</button>
+              <button class="wb-drawer-tab">属性与动态</button>
+              <button class="wb-drawer-tab">备注 (2)</button>
+            </div>
+            <button class="btn ghost" style="height:26px;padding:0 6px" onclick="toggleDrawer(false)">✕</button>
+          </header>
+          <div class="wb-drawer-body">
+            <!-- 合并后的施工进度简报 + 阶段控制 -->
+            <div class="drawer-card">
+              <div class="drawer-card-head">
+                <b>第 2 阶段 · 施工中</b>
+                <span style="color:var(--text-faint);font-family:var(--font-mono);font-size:11px">会话 3 · 接力 1 次 · 需求 v2 · 计划 v1</span>
+              </div>
+              <div class="drawer-row-actions">
+                <button class="btn" style="height:26px">⏸ 暂停</button>
+                <button class="btn" style="height:26px">■ 结束施工</button>
+                <button class="btn danger" style="height:26px">🛑 紧急停止</button>
+              </div>
+              <dl class="drawer-meta-grid">
+                <dt>启动依据</dt><dd>用户开启持续施工并确认顶栏减负方案</dd>
+                <dt>最近证据</dt><dd>CheckpointsPanel 弹窗版与 RelayLivePanel 抽屉版已就绪</dd>
+                <dt>下一步</dt><dd>完成 TaskDetailPage 装配并跑 smoke:stage6</dd>
+              </dl>
+              <div class="drawer-row-actions" style="padding-top:4px;border-top:1px solid var(--border-subtle)">
+                <button class="btn primary" style="height:26px">📑 阶段成果</button>
+                <button class="btn primary" style="height:26px">💬 旁路提问</button>
+                <button class="btn ghost hidden" id="btn-restore-conclusion" style="height:26px" onclick="restoreConclusion()">重新显示收官汇报</button>
+              </div>
+            </div>
+
+            <!-- 原 RelayLivePanel 各区块在全高抽屉里舒展排布 -->
+            <div class="drawer-card drawer-section">
+              <details open>
+                <summary><span>待核实的外部操作 · 1</span><span>▾</span></summary>
+                <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+                  <div style="color:var(--status-failed-fg)">结果未知 · 远端部署 webhook · 02:49</div>
+                  <div class="drawer-row-actions">
+                    <button class="btn" style="height:24px">已确认成功</button>
+                    <button class="btn danger" style="height:24px">确认未执行</button>
+                  </div>
+                </div>
+              </details>
+              <details>
+                <summary><span>消息与回执 · 1 条已送达</span><span>▾</span></summary>
+                <p style="margin:6px 0 0;color:var(--text-dim)">你的指导：弹窗宽度对齐 760px · 队长 已送达</p>
+              </details>
+              <details>
+                <summary><span>资源 · 档案 42 KB</span><span>▾</span></summary>
+                <p style="margin:6px 0 0;color:var(--text-dim)">gemini-neon · 2 分钟 · 48,210 Token</p>
+              </details>
+              <details>
+                <summary><span>追加指导（安全执行点送达）· 已选 2 个对象</span><span>▾</span></summary>
+                <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+                  <textarea class="wb-quick-guide-textarea" placeholder="向所选目标追加要求…"></textarea>
+                  <button class="btn primary" style="align-self:flex-start;height:26px">⚡ 立即指导</button>
+                </div>
+              </details>
+            </div>
+          </div>
+        </aside>
+
+        <!-- 独立居中「检查点」弹窗 Dialog -->
+        <div class="checkpoints-overlay hidden" id="checkpoints-overlay" onclick="if(event.target===this) closeCheckpoints()">
+          <section class="checkpoints-dialog" role="dialog" aria-modal="true" aria-label="检查点">
+            <header class="checkpoints-dialog-head">
+              <b>↺ 检查点</b>
+              <small>阶段 2 · 会话 3</small>
+              <button class="btn" style="height:26px">↻ 刷新</button>
+              <button class="btn ghost" style="height:26px;padding:0 7px" onclick="closeCheckpoints()" aria-label="关闭检查点">✕</button>
+            </header>
+            <div class="checkpoints-dialog-body">
+              <div class="cp-nav">
+                <button class="btn primary" style="height:28px">回合</button>
+                <button class="btn" style="height:28px">阶段</button>
+                <button class="btn" style="height:28px">队员成果</button>
+                <select class="cp-select">
+                  <option>第 3 轮开始前 · TaskDetailPage 布局重构前 (#18)</option>
+                  <option>第 2 轮开始前 · 用户确认收纳方案 (#11)</option>
+                </select>
+              </div>
+              <div style="color:var(--text-dim)">
+                将从这一轮开始前的对话继续。恢复会话只在当前 Issue 沿用检查点对话和最新约束，不改代码；分叉新建独立停放 Issue，不改源文件；均不自动执行。
+              </div>
+              <div class="drawer-card" style="background:var(--bg-inset)">
+                <b>代码恢复预览（默认全不选，宽弹窗查看 diff 更清晰）</b>
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                  <input type="checkbox" />
+                  <span style="font-family:var(--font-mono)">src/renderer/src/components/TaskDetail/TaskDetailPage.tsx</span>
+                  <span style="color:var(--text-dim)">可恢复</span>
+                </label>
+                <pre class="cp-diff">- &lt;CheckpointsPanel taskId={rootId} ... /&gt;
++ &lt;CheckpointsPanel variant="dialog" open={checkpointsOpen} ... /&gt;</pre>
+              </div>
+              <div class="cp-footer">
+                <button class="btn">⑂ 从检查点分叉</button>
+                <button class="btn primary">↺ 恢复会话</button>
+                <button class="btn" disabled>恢复选中文件</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let drawerOpen = false;
+    let quickGuideOpen = false;
+    let conclusionCollapsed = false;
+    let conclusionDismissed = false;
+
+    function toggleDrawer(force) {
+      drawerOpen = typeof force === 'boolean' ? force : !drawerOpen;
+      document.getElementById('right-drawer').classList.toggle('hidden', !drawerOpen);
+      document.getElementById('pill-relay').classList.toggle('is-active', drawerOpen);
+      if (drawerOpen) document.getElementById('alert-strip').classList.add('hidden');
+    }
+    function openDrawer() { toggleDrawer(true); }
+
+    function toggleQuickGuide(force) {
+      quickGuideOpen = typeof force === 'boolean' ? force : !quickGuideOpen;
+      document.getElementById('quick-guide-popover').classList.toggle('hidden', !quickGuideOpen);
+      document.getElementById('btn-quick-guide').classList.toggle('is-open', quickGuideOpen);
+    }
+
+    function openCheckpoints() {
+      document.getElementById('checkpoints-overlay').classList.remove('hidden');
+    }
+    function closeCheckpoints() {
+      document.getElementById('checkpoints-overlay').classList.add('hidden');
+    }
+
+    function toggleConclusionCollapse() {
+      conclusionCollapsed = !conclusionCollapsed;
+      const banner = document.getElementById('conclusion-banner');
+      banner.classList.toggle('is-collapsed', conclusionCollapsed);
+      document.getElementById('conclusion-summary').classList.toggle('hidden', conclusionCollapsed);
+      document.getElementById('conclusion-phases').classList.toggle('hidden', conclusionCollapsed);
+      document.getElementById('btn-toggle-conclusion').textContent = conclusionCollapsed ? '▾ 展开' : '▴ 收起';
+    }
+    function dismissConclusion() {
+      conclusionDismissed = true;
+      document.getElementById('conclusion-host').classList.add('hidden');
+      document.getElementById('btn-restore-conclusion').classList.remove('hidden');
+    }
+    function restoreConclusion() {
+      conclusionDismissed = false;
+      document.getElementById('conclusion-host').classList.remove('hidden');
+      document.getElementById('btn-restore-conclusion').classList.add('hidden');
+    }
+
+    function setScenario(mode) {
+      ['running', 'alert', 'done'].forEach(k => {
+        document.getElementById('btn-mode-' + k).classList.toggle('is-on', k === mode);
+      });
+      toggleQuickGuide(false);
+      const isDone = mode === 'done';
+      document.getElementById('run-rail-host').classList.toggle('hidden', isDone);
+      document.getElementById('btn-stop').classList.toggle('hidden', isDone);
+      document.getElementById('alert-strip').classList.toggle('hidden', mode !== 'alert' || drawerOpen);
+      document.getElementById('relay-badge').classList.toggle('hidden', mode !== 'alert');
+      document.getElementById('relay-dot').classList.toggle('hidden', mode === 'alert' || isDone);
+      document.getElementById('status-pill').classList.toggle('is-done', isDone);
+      document.getElementById('status-text').textContent = isDone ? '已完成' : '运行中';
+      document.getElementById('relay-pill').classList.toggle('is-all-done', isDone);
+      document.getElementById('relay-pill-text').textContent = isDone ? '持续施工 · 第 3 阶段 · 全部完工' : '持续施工 · 第 2 阶段';
+      document.getElementById('conclusion-host').classList.toggle('hidden', !isDone || conclusionDismissed);
+    }
+
+    function setWidth(w) {
+      const frame = document.getElementById('frame');
+      frame.classList.remove('w-medium', 'w-narrow');
+      if (w === 'medium') frame.classList.add('w-medium');
+      if (w === 'narrow') frame.classList.add('w-narrow');
+    }
+
+    function toggleSkin() {
+      const html = document.documentElement;
+      html.setAttribute('data-skin', html.getAttribute('data-skin') === 'obsidian' ? 'daylight' : 'obsidian');
+    }
+  </script>
+</body>
+</html>

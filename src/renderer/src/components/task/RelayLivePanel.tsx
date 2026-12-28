@@ -21,19 +21,20 @@
  *   队长），面板不重复提供输入入口，避免误以为会发给队员。
  * 旧 preload 不支持施工控制时，保留草稿并提示用户重启。
  */
-import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  AlertOctagon, ChevronDown, PauseCircle, Play, ShieldAlert,
+  AlertOctagon, ChevronDown, PauseCircle, Play, RotateCcw, ShieldAlert,
   Square, Undo2, Zap
 } from 'lucide-react'
-import { effectiveDelegateOwner } from '../../../../shared/dispatch-identity'
-import type { RelayAction, RelayCommand, RelayTarget } from '../../../../shared/relay-live'
+import type { RelayCommand, RelayTarget } from '../../../../shared/relay-live'
 import type { Task } from '../../../../shared/types'
 import { fmtTime, relayCommand } from '../../api'
 import { isParkedQueued, PARKED_QUEUED_LABEL } from '../../labels'
-import { ui } from '../../ui/interaction-center'
+import { isComposingKey, ui } from '../../ui/interaction-center'
 import { useTaskScopedState } from '../../hooks/taskDrafts'
+import { Markdown } from '../Markdown'
 import { buildRelayChain, formatRelayTrailStep, resolveRelayMetrics } from './missionTreeModel'
+import { deriveRelayLiveSignals, isDirectDelegateMember, newRelayCommandId } from './relayLiveModel'
 import './relay-live.css'
 
 export interface RelayLivePanelProps {
@@ -45,6 +46,16 @@ export interface RelayLivePanelProps {
   /** 与既有追问发送同源的刷新：待发送队列 / 事件流 */
   onSentFollowUp: () => void
   onRefreshEvents: () => Promise<unknown> | void
+  /** 展示形态：inline（内联主舞台，默认向后兼容）| drawer（右侧抽屉全高滚动流） */
+  variant?: 'inline' | 'drawer'
+  /** 抽屉模式下内嵌阶段审阅入口（阶段成果 / 旁路提问） */
+  reviewSlot?: ReactNode
+  /** 收官汇报横幅是否已被用户关闭 */
+  conclusionDismissed?: boolean
+  /** 重新显示收官汇报横幅 */
+  onRestoreConclusion?: () => void
+  /** 从紧急单行提示条直达时，强制展开并滚动/聚焦对应区块 */
+  focusSection?: { target: 'actions' | 'messages' | 'controls'; seq: number }
 }
 
 const PROGRESS_STATE_LABEL = {
@@ -113,12 +124,6 @@ const ACTION_STATE_TONE = {
   not_executed: 'is-dim'
 } as const
 
-/** 每条施工控制指令唯一 id（一次操作一个，重放不会重复执行） */
-function newCommandId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return `rlc_${crypto.randomUUID()}`
-  return `rlc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-}
-
 function formatDuration(ms?: number): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '耗时未知'
   if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))} 秒`
@@ -137,84 +142,34 @@ function formatBytes(bytes?: number): string {
   return `${Math.round(bytes / (1024 * 1024) * 10) / 10} MB`
 }
 
-/** 直属委派队员（排除脑内会议 / 咨询 / 办公室 / 调查会话，口径同 missionTreeModel） */
-function isDirectDelegateMember(task: Task, rootId: string): boolean {
-  return task.parentTaskId === rootId && !task.council && !task.consult && !task.officeAgentId
-    && task.meetingTaskRole !== 'member' && task.meetingTaskRole !== 'investigation' && !task.investigation
-}
-
-/** 同 Issue continuesFrom 上溯链（不含自身，防环）：历史棒次的执行任务 */
-function collectRelayAncestorTasks(task: Task, tasksById: Map<string, Task>): Task[] {
-  const chain: Task[] = []
-  const seen = new Set<string>([task.id])
-  let cursor = task.continuesFrom
-  while (cursor) {
-    if (seen.has(cursor)) break
-    seen.add(cursor)
-    const prev = tasksById.get(cursor)
-    if (!prev || prev.issueId !== task.issueId || prev.parentTaskId) break
-    chain.push(prev)
-    cursor = prev.continuesFrom
-  }
-  return chain
-}
-
-/** 指定任务的全部子孙（parentTaskId 递归，防环）：本棒派生任务 */
-function collectDescendantTasks(roots: Task[], tasks: readonly Task[]): Task[] {
-  const byParent = new Map<string, Task[]>()
-  for (const item of tasks) {
-    if (!item.parentTaskId) continue
-    const list = byParent.get(item.parentTaskId) ?? []
-    list.push(item)
-    byParent.set(item.parentTaskId, list)
-  }
-  const out: Task[] = []
-  const seen = new Set(roots.map(t => t.id))
-  const walk = (id: string) => {
-    for (const child of byParent.get(id) ?? []) {
-      if (seen.has(child.id)) continue
-      seen.add(child.id)
-      out.push(child)
-      walk(child.id)
-    }
-  }
-  for (const root of roots) walk(root.id)
-  return out
-}
-
-interface GuideTargetOption {
-  /** RelayTarget.taskId */
-  taskId: string
-  label: string
-  /** 寻址目标自身运行：队长=rootTask.runId；队员=child.runId（owner 只用于过滤归属） */
-  runId: string | null
-  requestSpanId: string | null
-}
-
-interface RelayActionEntry {
-  action: RelayAction
-  /** 动作来源任务（当前棒次 / 子孙 / 历史棒次） */
-  sourceLabel: string
-  /** 仅当前顶层（最新执行）的未决动作可核实 */
-  verifiable: boolean
-}
-
-/** 折叠区块：受控 open + onToggle 同步（默认收起次要信息） */
+/** 折叠区块：受控 open + onToggle 同步（默认收起次要信息；外部 forceOpenSeq 递增时强制展开并滚动定位） */
 function RelayCollapse(props: {
   id: string
   className?: string
   defaultOpen: boolean
+  forceOpenSeq?: number
   summary: ReactNode
   children: ReactNode
 }) {
   const [open, setOpen] = useState(props.defaultOpen)
+  const summaryRef = useRef<HTMLElement | null>(null)
+  const lastForceSeqRef = useRef(0)
+  useEffect(() => {
+    const seq = props.forceOpenSeq ?? 0
+    if (seq > 0 && seq !== lastForceSeqRef.current) {
+      lastForceSeqRef.current = seq
+      setOpen(true)
+      summaryRef.current?.scrollIntoView?.({ block: 'nearest' })
+      summaryRef.current?.focus?.()
+    }
+  }, [props.forceOpenSeq])
   return (
     <details
       className={props.className ? `relay-live-section ${props.className}` : 'relay-live-section'}
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary className="relay-live-summary" id={`${props.id}-summary`}>
+      <summary ref={summaryRef} className="relay-live-summary" id={`${props.id}-summary`}>
         <span className="relay-live-summary-text">{props.summary}</span>
         <ChevronDown size={13} className="relay-live-caret" aria-hidden="true" />
       </summary>
@@ -225,7 +180,19 @@ function RelayCollapse(props: {
   )
 }
 
-function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefreshEvents }: RelayLivePanelProps) {
+function RelayLivePanelInner({
+  rootTask,
+  rootId,
+  tasks,
+  onSentFollowUp: _onSentFollowUp,
+  onRefreshEvents,
+  variant = 'inline',
+  reviewSlot,
+  conclusionDismissed = false,
+  onRestoreConclusion,
+  focusSection
+}: RelayLivePanelProps) {
+  const isDrawer = variant === 'drawer'
   const progress = rootTask.relayProgress
   const guard = rootTask.relayGuard
   const resources = rootTask.relayResources
@@ -234,6 +201,7 @@ function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefres
   // 操作防连点锁（同 useRelayActions：state 异步批量更新挡不住同帧连点，只有 ref 拦得住）
   const [opBusy, setOpBusy] = useState(false)
   const opBusyRef = useRef(false)
+  const [briefOpen, setBriefOpen] = useState(true)
   const withOpLock = useCallback(async (work: () => Promise<void>) => {
     if (opBusyRef.current) return
     opBusyRef.current = true
@@ -246,64 +214,28 @@ function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefres
     }
   }, [])
 
+  const signals = useMemo(() => deriveRelayLiveSignals(rootTask, rootId, tasks), [rootTask, rootId, tasks])
+  const {
+    running,
+    queued,
+    latest,
+    executionLive,
+    controlLive,
+    paused,
+    topTarget,
+    requirementVersion,
+    guideAddress: address,
+    guideTargets,
+    pendingActions,
+    verifiableUnknownCount
+  } = signals
+
   // 指导草稿与本地偏好按任务分槽：切任务即作废，不串味也不残留（陈旧草稿另由 expected CAS 兜底）
-  const address = JSON.stringify([rootId, rootTask.runId, rootTask.requestSpanId, progress?.requirementVersion,
-    tasks.filter(t => t.parentTaskId === rootId && t.status === 'running' && effectiveDelegateOwner(t) === rootTask.runId)
-      .map(t => [t.id, t.runId, t.requestSpanId]).sort()])
   const [guideDraft, setGuideDraft] = useTaskScopedState(rootId, '')
   const [draftAddress, setDraftAddress] = useTaskScopedState(rootId, '')
   const [resourceWarn, setResourceWarn] = useTaskScopedState(rootId, false)
   // 目标勾选覆写：新出现的成员按默认值浮出，用户手动改过的保持不变
   const [targetOverrides, setTargetOverrides] = useTaskScopedState<Record<string, boolean>>(address, {})
-
-  const running = rootTask.status === 'running'
-  const queued = rootTask.status === 'queued'
-  const latest = !rootTask.deliveryTransferToTaskId && !tasks.some(t => t.continuesFrom === rootId &&
-    (t.status !== 'cancelled' || t.relayControl === 'pause' || t.relayControl === 'stop'))
-  const executionLive = latest && (running || queued)
-  const controlLive = (latest && rootTask.relayControl === 'pause') || Boolean(progress
-    && (progress.state === 'active' || progress.state === 'paused' || progress.state === 'blocked')
-    && latest && (executionLive || progress.state === 'paused'))
-
-  /** 顶层 Target：指导 / 控制指令的寻址与 expected CAS 口径（runId / requestSpanId 缺省 null） */
-  const topTarget = useMemo<RelayTarget>(() => ({
-    taskId: rootId,
-    runId: rootTask.runId ?? null,
-    requestSpanId: rootTask.requestSpanId ?? null
-  }), [rootId, rootTask.runId, rootTask.requestSpanId])
-  const requirementVersion = progress?.requirementVersion ?? 1
-
-  /**
-   * 指导对象：只含当前运行的队长 / 队员，未运行目标不出现。
-   * effectiveDelegateOwner(child) 仅用于过滤「是否归属当前 rootTask.runId」的成员；
-   * RelayTarget 一律用 child 自身 runId / requestSpanId，绝不用 owner run 替代。
-   */
-  const guideTargets = useMemo<GuideTargetOption[]>(() => {
-    const list: GuideTargetOption[] = []
-    if (!latest || rootTask.relayControl === 'pause' || rootTask.relayControl === 'stop') return list
-    if (running) {
-      list.push({
-        taskId: rootId,
-        label: '队长',
-        runId: rootTask.runId ?? null,
-        requestSpanId: rootTask.requestSpanId ?? null
-      })
-    }
-    if (rootTask.runId) {
-      for (const task of tasks) {
-        if (!isDirectDelegateMember(task, rootId)) continue
-        if (task.status !== 'running') continue
-        if (effectiveDelegateOwner(task) !== rootTask.runId) continue
-        list.push({
-          taskId: task.id,
-          label: task.title || task.agentId || '队员',
-          runId: task.runId ?? null,
-          requestSpanId: task.requestSpanId ?? null
-        })
-      }
-    }
-    return list
-  }, [latest, queued, rootId, rootTask.relayControl, rootTask.requestSpanId, rootTask.runId, running, tasks])
 
   const selectedTargets = useMemo(
     () => guideTargets.filter((target) => targetOverrides[target.taskId] ?? true),
@@ -320,37 +252,11 @@ function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefres
     return map
   }, [rootId, tasks])
 
-  /**
-   * 外部动作跨任务聚合：当前顶层 + 全部子孙 + continuesFrom 上溯链的未决记录
-   * （unknown / inflight）；已确认成功的动作只读取回执，不重复进列表。
-   */
-  const pendingActions = useMemo<RelayActionEntry[]>(() => {
-    const tasksById = new Map(tasks.map((task) => [task.id, task]))
-    const roots = [rootTask, ...collectRelayAncestorTasks(rootTask, tasksById)]
-    const scope = [...roots, ...collectDescendantTasks(roots, tasks)]
-    const seen = new Set<string>()
-    const entries: RelayActionEntry[] = []
-    for (const task of scope) {
-      for (const action of task.relayActions ?? []) {
-        if (action.state !== 'unknown' && action.state !== 'inflight') continue
-        if (seen.has(action.id)) continue
-        seen.add(action.id)
-        entries.push({
-          action,
-          sourceLabel: task.id === rootId ? (task.title || '当前棒次') : (task.title || task.id),
-          verifiable: latest && (action.state === 'unknown' || task.status !== 'running')
-        })
-      }
-    }
-    return entries
-  }, [latest, rootId, rootTask, tasks])
-  const verifiableUnknownCount = pendingActions.filter((entry) => entry.verifiable).length
-
   // 受理只说明宿主已登记，实际送达看逐人回执。
   const issueRelayCommand = useCallback(async (
     partial: Omit<RelayCommand, 'id' | 'taskId' | 'runId' | 'requestSpanId' | 'requirementVersion'>
   ): Promise<boolean> => {
-    const command: RelayCommand = { ...topTarget, id: newCommandId(), requirementVersion, ...partial }
+    const command: RelayCommand = { ...topTarget, id: newRelayCommandId(), requirementVersion, ...partial }
     try {
       const res = await relayCommand(command)
       if (!res.ok) {
@@ -373,7 +279,6 @@ function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefres
   const isParkedContext = isParked && isContextEntry
 
   // ---- 施工控制 ----
-  const paused = rootTask.relayControl === 'pause' || (progress?.state === 'paused' && !isParked)
   const handlePauseResume = () => withOpLock(async () => {
     const ok = await issueRelayCommand({ action: paused ? 'resume' : 'pause' })
     if (ok) {
@@ -510,281 +415,387 @@ function RelayLivePanelInner({ rootTask, rootId, tasks, onSentFollowUp, onRefres
   const stageTrailText = metrics.stageEntries.length > 1
     ? metrics.stageEntries.map(formatRelayTrailStep).join('　→　')
     : ''
+  const versionMetaText = progress ? `需求 v${progress.requirementVersion} · 计划 v${progress.planVersion}` : ''
+  const headMetaText = isDrawer
+    ? [!isParkedContext ? sessionMetaText : '', versionMetaText].filter(Boolean).join(' · ')
+    : (!isParkedContext ? sessionMetaText : '')
 
-  return (
-    <section className="relay-live" aria-label="运行中指导与施工控制">
-      <div className="relay-live-head">
-        {isParkedContext ? (
-          <b className="relay-live-stage">同阶段续做</b>
-        ) : hasRelayContext ? (
-          <b className="relay-live-stage">第 {metrics.stage} 阶段</b>
-        ) : (
-          <b className="relay-live-stage">施工控制</b>
-        )}
-        <span className={`relay-live-tag ${stateTag.tone}`}>{stateTag.label}</span>
-        {!isParkedContext && sessionMetaText && (
-          <small className="relay-live-meta">{sessionMetaText}</small>
-        )}
-        <span className="relay-live-head-spacer" />
-        <div className="relay-live-controls">
-        {paused && controlLive ? (
-          <button
-            type="button"
-            className="relay-live-btn"
-            disabled={opBusy}
-            title="恢复施工：恢复前将复核现场与最新要求"
-            onClick={() => { void handlePauseResume() }}
-          >
-            <Play size={12} aria-hidden="true" /> 恢复施工
-          </button>
-        ) : progress ? (
-          <button
-            type="button"
-            className="relay-live-btn"
-            disabled={opBusy || !controlLive || !running || paused}
-            title={!controlLive
-              ? '当前没有可暂停的进行中施工'
-              : paused
-                ? '施工已处于暂停态'
-                : running ? '暂停施工：在安全执行点停下并保留断点' : '任务尚未开始执行，无可暂停的运行'}
-            onClick={() => { void handlePauseResume() }}
-          >
-            <PauseCircle size={12} aria-hidden="true" /> 暂停
-          </button>
-        ) : null}
-        {progress && (
-          <button
-            type="button"
-            className="relay-live-btn"
-            disabled={opBusy || !controlLive}
-            title={controlLive ? '通知队长在安全点收尾当前阶段施工' : '当前没有进行中的施工'}
-            onClick={() => { void handleEnd() }}
-          >
-            <Square size={12} aria-hidden="true" /> 结束施工
-          </button>
-        )}
+  const headNode = (
+    <div className="relay-live-head">
+      {isParkedContext ? (
+        <b className="relay-live-stage">同阶段续做</b>
+      ) : hasRelayContext ? (
+        <b className="relay-live-stage">第 {metrics.stage} 阶段</b>
+      ) : (
+        <b className="relay-live-stage">施工控制</b>
+      )}
+      <span className={`relay-live-tag ${stateTag.tone}`}>{stateTag.label}</span>
+      {headMetaText && (
+        <small className="relay-live-meta">{headMetaText}</small>
+      )}
+      <span className="relay-live-head-spacer" />
+      <div className="relay-live-controls">
+      {paused && controlLive ? (
         <button
           type="button"
-          className="relay-live-btn is-danger"
-          disabled={opBusy || !executionLive}
-          title={executionLive ? '立即阻止新派单、接力与重试' : '当前没有进行中的施工'}
-          onClick={() => { void handleEmergency() }}
+          className="relay-live-btn"
+          disabled={opBusy}
+          title="恢复施工：恢复前将复核现场与最新要求"
+          onClick={() => { void handlePauseResume() }}
         >
-          <AlertOctagon size={12} aria-hidden="true" /> 紧急停止
+          <Play size={12} aria-hidden="true" /> 恢复施工
         </button>
-        </div>
-      </div>
-
-      {guard && (
-        <div className={`relay-live-guard ${guard.decision === 'continue' ? '' : guard.decision === 'correct' ? 'is-warn' : 'is-err'}`}>
-          <ShieldAlert size={12} aria-hidden="true" />
-          <span>防空转 · {GUARD_DECISION_LABEL[guard.decision]}：{guard.reason}</span>
-        </div>
-      )}
-
-      {(contextNoteText || parkedHint || stageTrailText) && (
-        <div className="relay-live-context">
-          {contextNoteText && <p className="relay-live-context-note">{contextNoteText}</p>}
-          {parkedHint && <div className="relay-live-context-trail">{parkedHint}</div>}
-          {stageTrailText && <div className="relay-live-context-trail">{stageTrailText}</div>}
-        </div>
-      )}
-
-      <div className="relay-live-scroll">
-        {messages.length > 0 && <RelayCollapse
-          id="relay-live-messages"
-          defaultOpen={pendingDeliveries.length > 0 || memberReports.length > 0}
-          summary={<>消息与回执{pendingDeliveries.length > 0 ? ` · ${pendingDeliveries.length} 条待送达` : ''}</>}
+      ) : progress ? (
+        <button
+          type="button"
+          className="relay-live-btn"
+          disabled={opBusy || !controlLive || !running || paused}
+          title={!controlLive
+            ? '当前没有可暂停的进行中施工'
+            : paused
+              ? '施工已处于暂停态'
+              : running ? '暂停施工：在安全执行点停下并保留断点' : '任务尚未开始执行，无可暂停的运行'}
+          onClick={() => { void handlePauseResume() }}
         >
-          {userMessages.map((message) => {
-            const withdrawable = latest && message.action === 'guide' && message.receipts.some(r => !['withdrawn', 'delivered'].includes(r.state))
-            return (
-              <div className="relay-live-msg" key={message.id}>
-                <div className="relay-live-msg-head">
-                  <b>{MESSAGE_ACTION_LABEL[message.action] ?? '施工操作'}</b>
-                  <span className="relay-live-msg-time">{fmtTime(message.at)}</span>
-                  {withdrawable && (
-                    <button
-                      type="button"
-                      className="relay-live-btn is-small"
-                      disabled={opBusy}
-                      title="撤回尚未送达的指导（已送达的回执不可撤回）"
-                      onClick={() => { void handleWithdraw(message.id) }}
-                    >
-                      <Undo2 size={11} aria-hidden="true" /> 撤回待送达
-                    </button>
-                  )}
-                </div>
-                {message.content && <p className="relay-live-msg-content">{message.content}</p>}
-                {message.receipts.length > 0 && (
-                  <div className="relay-live-receipts">
-                    {message.receipts.map((receipt, index) => (
-                      <span
-                        key={`${receipt.taskId}:${receipt.at}:${index}`}
-                        className={`relay-live-receipt ${RECEIPT_TONE[receipt.state]}`}
-                      >
-                        {targetNames.get(receipt.taskId) ?? receipt.taskId} · {RECEIPT_LABEL[receipt.state]}
-                        {receipt.detail ? `，${receipt.detail}` : ''}
-                      </span>
-                    ))}
-                  </div>
+          <PauseCircle size={12} aria-hidden="true" /> 暂停
+        </button>
+      ) : null}
+      {progress && (
+        <button
+          type="button"
+          className="relay-live-btn"
+          disabled={opBusy || !controlLive}
+          title={controlLive ? '通知队长在安全点收尾当前阶段施工' : '当前没有进行中的施工'}
+          onClick={() => { void handleEnd() }}
+        >
+          <Square size={12} aria-hidden="true" /> 结束施工
+        </button>
+      )}
+      <button
+        type="button"
+        className="relay-live-btn is-danger"
+        disabled={opBusy || !executionLive}
+        title={executionLive ? '立即阻止新派单、接力与重试' : '当前没有进行中的施工'}
+        onClick={() => { void handleEmergency() }}
+      >
+        <AlertOctagon size={12} aria-hidden="true" /> 紧急停止
+      </button>
+      </div>
+    </div>
+  )
+
+  const guardNode = guard && (
+    <div className={`relay-live-guard ${guard.decision === 'continue' ? '' : guard.decision === 'correct' ? 'is-warn' : 'is-err'}`}>
+      <ShieldAlert size={12} aria-hidden="true" />
+      <span>防空转 · {GUARD_DECISION_LABEL[guard.decision]}：{guard.reason}</span>
+    </div>
+  )
+
+  const contextNode = (contextNoteText || parkedHint || stageTrailText) && (
+    <div className="relay-live-context">
+      {contextNoteText && <p className="relay-live-context-note">{contextNoteText}</p>}
+      {parkedHint && <div className="relay-live-context-trail">{parkedHint}</div>}
+      {stageTrailText && <div className="relay-live-context-trail">{stageTrailText}</div>}
+    </div>
+  )
+
+  const hasScrollSections = messages.length > 0 || Boolean(resources) || pendingActions.length > 0
+
+  const scrollNode = (
+    <div className="relay-live-scroll">
+      {messages.length > 0 && <RelayCollapse
+        id="relay-live-messages"
+        defaultOpen={pendingDeliveries.length > 0 || memberReports.length > 0}
+        forceOpenSeq={focusSection?.target === 'messages' ? focusSection.seq : 0}
+        summary={<>消息与回执{pendingDeliveries.length > 0 ? ` · ${pendingDeliveries.length} 条待送达` : ''}</>}
+      >
+        {userMessages.map((message) => {
+          const withdrawable = latest && message.action === 'guide' && message.receipts.some(r => !['withdrawn', 'delivered'].includes(r.state))
+          return (
+            <div className="relay-live-msg" key={message.id}>
+              <div className="relay-live-msg-head">
+                <b>{MESSAGE_ACTION_LABEL[message.action] ?? '施工操作'}</b>
+                <span className="relay-live-msg-time">{fmtTime(message.at)}</span>
+                {withdrawable && (
+                  <button
+                    type="button"
+                    className="relay-live-btn is-small"
+                    disabled={opBusy}
+                    title="撤回尚未送达的指导（已送达的回执不可撤回）"
+                    onClick={() => { void handleWithdraw(message.id) }}
+                  >
+                    <Undo2 size={11} aria-hidden="true" /> 撤回待送达
+                  </button>
                 )}
               </div>
-            )
-          })}
-          {memberReports.map((message) => (
-            <div className="relay-live-msg is-report" key={message.id}>
-              <div className="relay-live-msg-head">
-                <b>{MESSAGE_ACTION_LABEL[message.action]}</b>
-                <small>{targetNames.get(message.taskId) ?? message.taskId}</small>
-                <span className="relay-live-msg-time">{fmtTime(message.at)}</span>
-              </div>
               {message.content && <p className="relay-live-msg-content">{message.content}</p>}
-            </div>
-          ))}
-        </RelayCollapse>}
-
-        {resources && (
-          <RelayCollapse
-            id="relay-live-resources"
-            defaultOpen={false}
-            summary={<>资源{warnModels.length > 0 ? ' · 已触发消耗预警' : ''}{archiveText ? ` · 档案 ${archiveText}` : ''}{idleStages > 0 ? ` · 连续 ${idleStages} 阶段无进展` : ''}</>}
-          >
-            {resources.models.map((model) => {
-              const warned = warnModels.includes(model)
-              return (
-                <p className={`relay-live-res-row${warned ? ' is-warned' : ''}`} key={model.model}>
-                  <b>{model.model}</b>
-                  <span>{formatDuration(model.durationMs)}</span>
-                  <span>{formatTokens(model.tokens)}{model.tokens == null ? '' : ' Token'}</span>
-                  {hasIdleUsage && (typeof model.idleMs === 'number' || typeof model.idleTokens === 'number') && (
-                    <small>无进展消耗 {formatDuration(model.idleMs)} · {formatTokens(model.idleTokens)} Token</small>
-                  )}
-                  {warned && <small className="relay-live-res-warn">用量异常，请留意</small>}
-                </p>
-              )
-            })}
-            <label className="relay-live-res-warn-toggle">
-              <input
-                type="checkbox"
-                checked={resourceWarn}
-                onChange={(event) => setResourceWarn(event.currentTarget.checked)}
-              />
-              资源预警（仅本地提示，不自动停止施工）
-            </label>
-          </RelayCollapse>
-        )}
-
-        {pendingActions.length > 0 && <RelayCollapse
-          id="relay-live-actions"
-          defaultOpen={verifiableUnknownCount > 0}
-          className={pendingActions.length > 0 ? 'is-danger' : undefined}
-          summary={<>待核实的外部操作{verifiableUnknownCount > 0 ? ` · ${verifiableUnknownCount}` : ''}</>}
-        >
-          {pendingActions.map(({ action, sourceLabel, verifiable }) => (
-            <div className="relay-live-action" key={action.id}>
-              <div className="relay-live-row">
-                <b>{action.kind}</b>
-                <span title={action.target}>{action.target.startsWith('sha256:') ? '目标摘要 ' + action.target.slice(7, 19) : action.target}</span>
-                <small>{fmtTime(action.at)}</small>
-                {action.scope && <small title={action.scope}>{action.scope.startsWith('sha256:') ? '范围摘要 ' + action.scope.slice(7, 19) : action.scope}</small>}
-                <small>来源：{sourceLabel}</small>
-              </div>
-              {verifiable ? (
-                <div className="relay-live-row">
-                  <span className={`relay-live-receipt ${ACTION_STATE_TONE[action.state]}`}>{ACTION_STATE_LABEL[action.state]}</span>
-                  <button
-                    type="button"
-                    className="relay-live-btn is-small"
-                    disabled={opBusy}
-                    title="核实目标系统确认成功后勾选"
-                    onClick={() => { void handleVerify(action.id, 'confirmed') }}
-                  >
-                    已确认成功
-                  </button>
-                  <button
-                    type="button"
-                    className="relay-live-btn is-small"
-                    disabled={opBusy}
-                    title="核实后确认该操作未实际执行（需二次确认）"
-                    onClick={() => { void handleVerify(action.id, 'not_executed') }}
-                  >
-                    确认未执行
-                  </button>
-                </div>
-              ) : action.state === 'unknown' ? (
-                <div className="relay-live-row">
-                  <span className="relay-live-receipt is-err">结果未知 · 请前往最新执行核实</span>
-                  <small>历史执行无核实权限</small>
-                </div>
-              ) : (
-                <div className="relay-live-row">
-                  <span className={`relay-live-receipt ${ACTION_STATE_TONE[action.state]}`}>{ACTION_STATE_LABEL[action.state]}</span>
-                  {action.receipt && <small>回执：{action.receipt}</small>}
+              {message.receipts.length > 0 && (
+                <div className="relay-live-receipts">
+                  {message.receipts.map((receipt, index) => (
+                    <span
+                      key={`${receipt.taskId}:${receipt.at}:${index}`}
+                      className={`relay-live-receipt ${RECEIPT_TONE[receipt.state]}`}
+                    >
+                      {targetNames.get(receipt.taskId) ?? receipt.taskId} · {RECEIPT_LABEL[receipt.state]}
+                      {receipt.detail ? `，${receipt.detail}` : ''}
+                    </span>
+                  ))}
                 </div>
               )}
             </div>
-          ))}
-        </RelayCollapse>}
-      </div>
+          )
+        })}
+        {memberReports.map((message) => (
+          <div className="relay-live-msg is-report" key={message.id}>
+            <div className="relay-live-msg-head">
+              <b>{MESSAGE_ACTION_LABEL[message.action]}</b>
+              <small>{targetNames.get(message.taskId) ?? message.taskId}</small>
+              <span className="relay-live-msg-time">{fmtTime(message.at)}</span>
+            </div>
+            {message.content && <p className="relay-live-msg-content">{message.content}</p>}
+          </div>
+        ))}
+      </RelayCollapse>}
 
-      {guideTargets.length > 0 && (
+      {resources && (
         <RelayCollapse
-          id="relay-live-guide"
-          className="relay-live-guide"
+          id="relay-live-resources"
           defaultOpen={false}
-          summary={<>追加指导（安全执行点送达）{selectedTargets.length > 0 ? ` · 已选 ${selectedTargets.length} 个对象` : ''}</>}
+          summary={<>资源{warnModels.length > 0 ? ' · 已触发消耗预警' : ''}{archiveText ? ` · 档案 ${archiveText}` : ''}{idleStages > 0 ? ` · 连续 ${idleStages} 阶段无进展` : ''}</>}
         >
-          <div className="relay-live-targets" role="group" aria-label="选择指导对象">
-            {guideTargets.map((target) => (
-              <label key={target.taskId} className="relay-live-target">
-                <input
-                  type="checkbox"
-                  checked={targetOverrides[target.taskId] ?? true}
-                  disabled={opBusy}
-                  onChange={(event) => {
-                    // state 更新器晚于事件派发执行，届时 currentTarget 已置空，先取值再进 updater
-                    const checked = event.currentTarget.checked
-                    setTargetOverrides((current) => ({ ...current, [target.taskId]: checked }))
-                  }}
-                />
-                <span>{target.label}</span>
-              </label>
-            ))}
-            <small className="relay-live-targets-hint">仅当前运行中的目标可选</small>
-          </div>
-          <textarea
-            className="relay-live-input"
-            aria-label="追加要求"
-            placeholder="向所选目标追加要求…"
-            rows={2}
-            value={guideDraft}
-            disabled={opBusy}
-            onChange={(event) => { setGuideDraft(event.currentTarget.value); setDraftAddress(address) }}
-          />
-          {needsConfirmation && (
-            <button type="button" className="relay-live-btn" onClick={() => setDraftAddress(address)}>
-              运行或需求已变化，确认当前对象和草稿
-            </button>
-          )}
-          <div className="relay-live-guide-actions">
-            <button
-              type="button"
-              className="relay-live-btn is-primary"
-              disabled={opBusy || !draft || !guideGate.ok || selectedTargets.length === 0}
-              title={!guideGate.ok
-                ? guideGate.reason
-                : selectedTargets.length === 0 ? '请至少选择一位指导对象' : '在后端支持的安全执行点送达所选目标'}
-              onClick={() => { void handleGuideNow() }}
-            >
-              <Zap size={12} aria-hidden="true" /> 立即指导
-            </button>
-          </div>
-          <small className="relay-live-hint">
-            下方「完成后发送」和「停止并发送」仅发给队长。
-          </small>
+          {resources.models.map((model) => {
+            const warned = warnModels.includes(model)
+            return (
+              <p className={`relay-live-res-row${warned ? ' is-warned' : ''}`} key={model.model}>
+                <b>{model.model}</b>
+                <span>{formatDuration(model.durationMs)}</span>
+                <span>{formatTokens(model.tokens)}{model.tokens == null ? '' : ' Token'}</span>
+                {hasIdleUsage && (typeof model.idleMs === 'number' || typeof model.idleTokens === 'number') && (
+                  <small>无进展消耗 {formatDuration(model.idleMs)} · {formatTokens(model.idleTokens)} Token</small>
+                )}
+                {warned && <small className="relay-live-res-warn">用量异常，请留意</small>}
+              </p>
+            )
+          })}
+          <label className="relay-live-res-warn-toggle">
+            <input
+              type="checkbox"
+              checked={resourceWarn}
+              onChange={(event) => setResourceWarn(event.currentTarget.checked)}
+            />
+            资源预警（仅本地提示，不自动停止施工）
+          </label>
         </RelayCollapse>
       )}
+
+      {pendingActions.length > 0 && <RelayCollapse
+        id="relay-live-actions"
+        defaultOpen={verifiableUnknownCount > 0}
+        forceOpenSeq={focusSection?.target === 'actions' ? focusSection.seq : 0}
+        className={pendingActions.length > 0 ? 'is-danger' : undefined}
+        summary={<>待核实的外部操作{verifiableUnknownCount > 0 ? ` · ${verifiableUnknownCount}` : ''}</>}
+      >
+        {pendingActions.map(({ action, sourceLabel, verifiable }) => (
+          <div className="relay-live-action" key={action.id}>
+            <div className="relay-live-row">
+              <b>{action.kind}</b>
+              <span title={action.target}>{action.target.startsWith('sha256:') ? '目标摘要 ' + action.target.slice(7, 19) : action.target}</span>
+              <small>{fmtTime(action.at)}</small>
+              {action.scope && <small title={action.scope}>{action.scope.startsWith('sha256:') ? '范围摘要 ' + action.scope.slice(7, 19) : action.scope}</small>}
+              <small>来源：{sourceLabel}</small>
+            </div>
+            {verifiable ? (
+              <div className="relay-live-row">
+                <span className={`relay-live-receipt ${ACTION_STATE_TONE[action.state]}`}>{ACTION_STATE_LABEL[action.state]}</span>
+                <button
+                  type="button"
+                  className="relay-live-btn is-small"
+                  disabled={opBusy}
+                  title="核实目标系统确认成功后勾选"
+                  onClick={() => { void handleVerify(action.id, 'confirmed') }}
+                >
+                  已确认成功
+                </button>
+                <button
+                  type="button"
+                  className="relay-live-btn is-small"
+                  disabled={opBusy}
+                  title="核实后确认该操作未实际执行（需二次确认）"
+                  onClick={() => { void handleVerify(action.id, 'not_executed') }}
+                >
+                  确认未执行
+                </button>
+              </div>
+            ) : action.state === 'unknown' ? (
+              <div className="relay-live-row">
+                <span className="relay-live-receipt is-err">结果未知 · 请前往最新执行核实</span>
+                <small>历史执行无核实权限</small>
+              </div>
+            ) : (
+              <div className="relay-live-row">
+                <span className={`relay-live-receipt ${ACTION_STATE_TONE[action.state]}`}>{ACTION_STATE_LABEL[action.state]}</span>
+                {action.receipt && <small>回执：{action.receipt}</small>}
+              </div>
+            )}
+          </div>
+        ))}
+      </RelayCollapse>}
+    </div>
+  )
+
+  const guideNode = guideTargets.length > 0 && (
+    <RelayCollapse
+      id="relay-live-guide"
+      className="relay-live-guide"
+      defaultOpen={false}
+      summary={<>追加指导（安全执行点送达）{selectedTargets.length > 0 ? ` · 已选 ${selectedTargets.length} 个对象` : ''}</>}
+    >
+      <div className="relay-live-targets" role="group" aria-label="选择指导对象">
+        {guideTargets.map((target) => (
+          <label key={target.taskId} className="relay-live-target">
+            <input
+              type="checkbox"
+              checked={targetOverrides[target.taskId] ?? true}
+              disabled={opBusy}
+              onChange={(event) => {
+                // state 更新器晚于事件派发执行，届时 currentTarget 已置空，先取值再进 updater
+                const checked = event.currentTarget.checked
+                setTargetOverrides((current) => ({ ...current, [target.taskId]: checked }))
+              }}
+            />
+            <span>{target.label}</span>
+          </label>
+        ))}
+        <small className="relay-live-targets-hint">仅当前运行中的目标可选</small>
+      </div>
+      <textarea
+        className="relay-live-input"
+        aria-label="追加要求"
+        placeholder="向所选目标追加要求…"
+        rows={2}
+        value={guideDraft}
+        disabled={opBusy}
+        onChange={(event) => { setGuideDraft(event.currentTarget.value); setDraftAddress(address) }}
+        onKeyDown={(event) => {
+          if (isComposingKey(event.nativeEvent)) return
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === 'Enter') {
+            event.preventDefault()
+            void handleGuideNow()
+          }
+        }}
+      />
+      {needsConfirmation && (
+        <button type="button" className="relay-live-btn" onClick={() => setDraftAddress(address)}>
+          运行或需求已变化，确认当前对象和草稿
+        </button>
+      )}
+      <div className="relay-live-guide-actions">
+        <button
+          type="button"
+          className="relay-live-btn is-primary"
+          disabled={opBusy || !draft || !guideGate.ok || selectedTargets.length === 0}
+          title={!guideGate.ok
+            ? guideGate.reason
+            : selectedTargets.length === 0 ? '请至少选择一位指导对象' : '在后端支持的安全执行点送达所选目标'}
+          onClick={() => { void handleGuideNow() }}
+        >
+          <Zap size={12} aria-hidden="true" /> 立即指导
+        </button>
+      </div>
+      <small className="relay-live-hint">
+        下方「完成后发送」和「停止并发送」仅发给队长。
+      </small>
+    </RelayCollapse>
+  )
+
+  if (isDrawer) {
+    const hasShortcuts = Boolean(reviewSlot) || (conclusionDismissed && Boolean(onRestoreConclusion))
+    const hasBrief = Boolean(progress) || Boolean(rootTask.handoff)
+    return (
+      <section className="relay-live is-drawer" aria-label="运行中指导与施工控制">
+        <div className="relay-live-drawer-card">
+          {headNode}
+          {hasShortcuts && (
+            <div className="relay-live-drawer-shortcuts">
+              {reviewSlot}
+              {conclusionDismissed && onRestoreConclusion && (
+                <button type="button" className="relay-live-btn" onClick={onRestoreConclusion}>
+                  <RotateCcw size={12} aria-hidden="true" /> 重新显示收官汇报
+                </button>
+              )}
+            </div>
+          )}
+          {guardNode}
+          {contextNode}
+          {hasBrief && (
+            <details
+              className="relay-live-brief"
+              open={briefOpen}
+              onToggle={(event) => setBriefOpen(event.currentTarget.open)}
+            >
+              <summary className="relay-live-brief-summary">
+                <span className="relay-live-summary-text">
+                  {progress ? `施工进度简报 · ${versionMetaText}` : '交接上下文包'}
+                </span>
+                <ChevronDown size={13} className="relay-live-caret" aria-hidden="true" />
+              </summary>
+              {progress && (
+                <dl className="relay-live-brief-grid">
+                  {isContextEntry && (
+                    <>
+                      <dt>续做方式</dt>
+                      <dd>同阶段换会话续做（不升阶）</dd>
+                    </>
+                  )}
+                  <dt>启动依据</dt>
+                  <dd>{progress.reason}</dd>
+                  <dt>最近证据</dt>
+                  <dd>{progress.latestEvidence || '暂无可核实的记录'}</dd>
+                  {progress.nextStep && (
+                    <>
+                      <dt>下一步</dt>
+                      <dd>{progress.nextStep}</dd>
+                    </>
+                  )}
+                </dl>
+              )}
+              {rootTask.handoff && (
+                progress ? (
+                  <details className="relay-live-handoff-packet">
+                    <summary>
+                      <span className="relay-live-summary-text">交接上下文包</span>
+                      <ChevronDown size={12} className="relay-live-caret" aria-hidden="true" />
+                    </summary>
+                    <div className="relay-live-handoff-body">
+                      <Markdown text={rootTask.handoff} parseProtocolTags={false} />
+                    </div>
+                  </details>
+                ) : (
+                  <div className="relay-live-handoff-body">
+                    <Markdown text={rootTask.handoff} parseProtocolTags={false} />
+                  </div>
+                )
+              )}
+            </details>
+          )}
+        </div>
+        {(hasScrollSections || guideTargets.length > 0) && (
+          <div className="relay-live-drawer-card is-sections">
+            {hasScrollSections && scrollNode}
+            {guideNode}
+          </div>
+        )}
+      </section>
+    )
+  }
+
+  return (
+    <section className="relay-live" aria-label="运行中指导与施工控制">
+      {headNode}
+      {guardNode}
+      {contextNode}
+      {scrollNode}
+      {guideNode}
     </section>
   )
 }

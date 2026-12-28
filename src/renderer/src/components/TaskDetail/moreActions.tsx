@@ -1,11 +1,12 @@
 // 顶栏「更多」菜单项。
-import { ArrowRightLeft, Copy, FolderOpen, GitFork, MessagesSquare, Target, Trash2 } from 'lucide-react'
+import { ArrowRightLeft, Copy, Files, FolderOpen, GitFork, History, MessagesSquare, RotateCcw, Target, Trash2 } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { bridge } from '../../api'
 import { taskService } from '../../task-service'
 import { ui } from '../../ui/interaction-center'
 import { previewDirectory } from '../../ui/openWorkspacePreview'
 import type { ActionMenuItem } from '../task/ActionMenu'
+import type { RelayReviewView } from '../task/RelayReview'
 
 interface MoreActionsOptions {
   canTransferRoot: boolean
@@ -13,6 +14,12 @@ interface MoreActionsOptions {
   rootTask: Task
   rootId: string
   focusedTask: Task
+  canOpenCheckpoints?: boolean
+  onOpenCheckpoints?: () => void
+  hasRelayReview?: boolean
+  onOpenRelayReview?: (view: RelayReviewView) => void
+  conclusionDismissed?: boolean
+  onRestoreConclusion?: () => void
   setForkOpen: (next: boolean) => void
   setTransferOpen: (next: boolean) => void
   setGoalCreateOpen: (next: boolean) => void
@@ -23,10 +30,39 @@ interface MoreActionsOptions {
 }
 
 export function buildMoreActions({
-  canTransferRoot, activeGoal, rootTask, rootId, focusedTask, setForkOpen, setTransferOpen,
-  setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
+  canTransferRoot, activeGoal, rootTask, rootId, focusedTask,
+  canOpenCheckpoints, onOpenCheckpoints, hasRelayReview, onOpenRelayReview,
+  conclusionDismissed, onRestoreConclusion,
+  setForkOpen, setTransferOpen, setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
 }: MoreActionsOptions) {
   const moreActions: ActionMenuItem[] = [
+    ...(canOpenCheckpoints && onOpenCheckpoints ? [{
+      key: 'checkpoints',
+      label: '检查点…',
+      icon: <History size={13} aria-hidden="true" />,
+      hint: '回退 / 分叉',
+      run: onOpenCheckpoints
+    }] : []),
+    ...(hasRelayReview && onOpenRelayReview ? [
+      {
+        key: 'relay-artifacts',
+        label: '阶段成果…',
+        icon: <Files size={13} aria-hidden="true" />,
+        run: () => onOpenRelayReview('阶段成果')
+      },
+      {
+        key: 'relay-discussion',
+        label: '旁路提问…',
+        icon: <MessagesSquare size={13} aria-hidden="true" />,
+        run: () => onOpenRelayReview('旁路提问')
+      }
+    ] : []),
+    ...(conclusionDismissed && onRestoreConclusion ? [{
+      key: 'restore-conclusion',
+      label: '显示收官汇报',
+      icon: <RotateCcw size={13} aria-hidden="true" />,
+      run: onRestoreConclusion
+    }] : []),
     {
       key: 'fork',
       label: 'Fork 新 Issue…',
