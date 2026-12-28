@@ -9,6 +9,7 @@ import type { DoomWindow } from '../../execution/doom-window'
 import type { ExecutionKernel } from '../../execution/execution-kernel'
 import type { PersistedReportCopyInfo, RunFeedbackState } from '../../execution/feedback-store'
 import type { RunClaim, TurnRecord } from '../../execution/identity'
+import type { RuntimeStatusTracker } from '../../execution/runtime-status'
 import type { MonitorManager } from '../../execution/monitor'
 import type { SessionTurnRouter } from '../../execution/session-turn-router'
 import type { FlowEngine } from '../../pipeline/flow'
@@ -47,6 +48,7 @@ export interface AdmissionPorts {
 export interface FollowUpClaimPorts {
   readonly shuttingDown: boolean
   readonly store: Pick<TaskStore, 'claimRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   readonly doomWindows: Pick<DoomWindow, 'forget'>
   readonly requestSpans: Pick<RequestSpans, 'stampFollowUp'>
   sealInvestigationTask(taskId: string): void
@@ -83,6 +85,7 @@ export interface FollowUpTurnPorts extends RunGuardPorts {
   readonly taskScopes: Pick<TaskScopes, 'of'>
   readonly kernel: Pick<ExecutionKernel, 'sessionOf' | 'workdirOf'>
   readonly triageAssessor: ((input: TriageAssessInput) => Promise<TriageAssessResult>) | null
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   meetingGuardAllows(task: Task): boolean
   closeSession(taskId: string, expected?: TaskExpectation, preserveProviderSession?: boolean): Promise<void>
   failTask(taskId: string, error: string, claim?: RunClaim): void
@@ -105,6 +108,7 @@ export interface LiveTurnPorts extends RunGuardPorts {
   readonly runScopes: Pick<RunScopes, 'of'>
   readonly kernel: Pick<ExecutionKernel, 'sessionOf'>
   readonly dispatchRecovery: Pick<DispatchRecovery, 'rehydrateAdoptedSpawnsForRun' | 'ensureRecoveryAdoptedForRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   opts(): { notify: boolean }
   raceFollowUpPrep<T>(claim: RunClaim, promise: Promise<T>): Promise<{ ok: true; value: T } | { ok: false }>
   prepareMcpEndpoint(taskId: string, claim: RunClaim, backend: AgentBackend, mode: 'rebind'): Promise<BackendMcpEndpoint | undefined>
@@ -126,6 +130,7 @@ export interface ResumeTurnPorts extends RunGuardPorts {
   readonly runScopes: Pick<RunScopes, 'of'>
   readonly flowEngine: Pick<FlowEngine, 'run'>
   readonly dispatchRecovery: Pick<DispatchRecovery, 'rehydrateAdoptedSpawnsForRun' | 'ensureRecoveryAdoptedForRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase' | 'setPhaseIf'>
   opts(): { notify: boolean }
   failTask(taskId: string, error: string, claim?: RunClaim, opts?: { endReason?: BackendTurnEndReason }): void
   pushTask(taskId: string): void
@@ -158,6 +163,7 @@ export interface FollowUpPorts {
   readonly resume: ResumeTurnPorts
   readonly kernel: Pick<ExecutionKernel, 'registerTurnStartObserver' | 'dropTurnStartObserver' | 'dropLaunchHandleForClaim'>
   readonly dispatchRecovery: Pick<DispatchRecovery, 'finishRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase' | 'setPhaseIf'>
   newRunId(taskId: string): string
   isCurrentRun(claim: RunClaim | undefined): boolean
   failTurn(claim: RunClaim, error: string, endReason: BackendTurnEndReason | undefined): Promise<{ failed: boolean; sessionKept: boolean }>

@@ -398,6 +398,7 @@ export class ExecutionKernel {
       onMonitorSignal: (signal, stamp) => { pick(stamp)?.events.onMonitorSignal?.(signal) },
       onBackgroundWaitStart: (request, stamp) => pick(stamp)?.events.onBackgroundWaitStart?.(request),
       onContextUsage: (usage, stamp) => { pick(stamp)?.events.onContextUsage?.(usage) },
+      onRuntimeHint: (hint, stamp) => { pick(stamp)?.events.onRuntimeHint?.(hint) },
       onLaunch: (handle) => {
         const record = router.current()
         // 辅助回合（已终态会话上的总结轮）不继承运行归属：既不误杀总结轮进程，
@@ -1322,6 +1323,25 @@ export class ExecutionKernel {
 
   dropSessionRelease(session: BackendSession) {
     this.worktreeSessionReleases.delete(session)
+  }
+
+  /** 只读导出当前任务看门狗状态快照（供深度诊断使用，绝不刷新活动时刻） */
+  watchdogSnapshot(taskId: string): {
+    lastActivityAt: number
+    budgetMs: number
+    pausedReasons: string[]
+    openTools: string[]
+    anonymousTools: number
+  } | undefined {
+    const w = this.turnWatchdogs.get(taskId)
+    if (!w || w.settled) return undefined
+    return {
+      lastActivityAt: w.lastActivity,
+      budgetMs: w.budgetMs,
+      pausedReasons: [...w.pauseReasons],
+      openTools: [...w.tools],
+      anonymousTools: w.anonymousTools
+    }
   }
 
   // ---------------------------------------------------------------- 关机边界

@@ -29,19 +29,24 @@ export function registerTaskIpc(ctx: IpcContext) {
       console.error('[Task IPC] Issue projection pending; committed Task retained', error)
     }
   }
+  const hydrate = (task: Task): Task => ctx.runner.hydrateTask?.(task) ?? task
   const syncTask = (taskId: string) => {
     const task = ctx.store.get(taskId)
     if (!task) return
     ctx.publishIssueUpdate(task)
-    send('task:updated', task)
+    send('task:updated', hydrate(task))
   }
   ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
     const result = await ctx.runner.answerUserQuestion(parseId(taskId), parseUserQuestionSubmit(input))
     projectTasks()
     return result
   })
-  ipcMain.handle('tasks:list', () => ctx.store.list())
-  ipcMain.handle('tasks:get', (_e, id: unknown) => ctx.store.get(parseId(id)) ?? null)
+  ipcMain.handle('tasks:list', () => ctx.store.list().map(hydrate))
+  ipcMain.handle('tasks:get', (_e, id: unknown) => {
+    const task = ctx.store.get(parseId(id))
+    return task ? hydrate(task) : null
+  })
+  ipcMain.handle('tasks:runtime-diagnostics', (_e, id: unknown) => ctx.runner.getRuntimeDiagnostics?.(parseId(id)) ?? null)
   ipcMain.handle('tasks:events', async (_e, id: unknown, afterSeq: unknown) => {
     const taskId = parseId(id)
     const cursor = afterSeq === undefined ? 0 : parseNonNegativeInteger(afterSeq, 'afterSeq')

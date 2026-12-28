@@ -48,6 +48,7 @@ async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: 
       const promptText = isMcp
         ? buildMcpPolicyRejectionPrompt(rejects, anchor || undefined)
         : (anchor ? `${policyRejectionPrompt(rejects)}\n\n${anchor}` : policyRejectionPrompt(rejects))
+      ctx.onRuntimePhase?.('delivering_feedback', '回灌委派护栏拒单说明给领队')
       const turn = await runner.sendTurn(taskId, session, promptText, runId)
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '拒单回灌失败', turn.endReason) : undefined
       if (!checkActive(structuredTurnErr)) {
@@ -179,6 +180,12 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
   }
 
   const nextRound = state.rounds + 1
+  ctx.onRuntimePhase?.(
+    'adopting_delegates',
+    fresh.length
+      ? `第 ${nextRound} 轮收编并创建 ${fresh.length + early.entries.length} 个委派子单与工作树`
+      : `第 ${nextRound} 轮收编 ${early.entries.length} 个已接单委派任务`
+  )
   const roundChildren = new Map<string, DelegateCall>()
   const acceptedKeys = new Set<string>()
   for (const entry of early.entries) {

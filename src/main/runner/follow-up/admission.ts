@@ -1,6 +1,8 @@
 // 续聊准入校验与接力后继复用（同步零 await）。
 import { findHandoffSuccessor, prepareManualTaskStart } from '../../handoff'
 import { MCP_HANDOFF_CUE, HANDOFF_CUE } from '../../prompts'
+import { formatUserQuestionAnswer, type UserQuestionSubmitInput } from '../../../shared/user-question'
+import type { TaskStore } from '../../store'
 import { requestSpanStamp } from '../request-span'
 import type { AdmissionPorts } from './ports'
 import type { AdmittedFollowUp, FollowUpOptions, FollowUpResult } from './state'
@@ -62,4 +64,47 @@ export function admitFollowUp(
   // 领队续聊同样武装台账（Prompt 模式开正文嗅探，MCP 模式仅初始化台账）；办公室会话不武装
   if (hostCtx.isLeader) ports.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
   return { admitted: { taskId, task, message, opts, backend, hostCtx, wantsHandoff, baseFollowUpContent } }
+}
+
+export interface AnswerUserQuestionPorts {
+  readonly shuttingDown: boolean
+  readonly store: Pick<TaskStore, 'get' | 'updateIf'>
+  pushTask(taskId: string): void
+  note(taskId: string, text: string): void
+  followUp(taskId: string, content: string, opts: { wait: false; skipTriage: true }): Promise<{ ok: boolean; error?: string }>
+}
+
+/** 处理 ask_user 选项栏提交并唤醒续聊 */
+export async function answerUserQuestionFlow(
+  ports: AnswerUserQuestionPorts,
+  taskId: string,
+  input: UserQuestionSubmitInput
+): Promise<{ ok: boolean; error?: string }> {
+  if (ports.shuttingDown) return { ok: false, error: '运行器正在关闭' }
+  const task = ports.store.get(taskId)
+  if (!task) return { ok: false, error: '任务不存在' }
+  if (task.status === 'running') return { ok: false, error: '任务正在执行中，暂不可提交选项' }
+  const pq = task.pendingQuestion
+  if (!pq || pq.status !== 'pending' || pq.questionId !== input.questionId) return { ok: false, error: '选项栏不存在或已失效' }
+  const expected = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
+  if (input.action === 'cancel') {
+    if (!ports.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'cancelled', answeredAt: Date.now() } })) return { ok: false, error: '任务状态已变化' }
+    ports.note(taskId, '已跳过选项栏')
+    ports.pushTask(taskId)
+    return { ok: true }
+  }
+  let formatted: string
+  try { formatted = formatUserQuestionAnswer(pq, input.answers ?? []) } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
+  if (!ports.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'answered', answeredAt: Date.now(), answers: input.answers } })) return { ok: false, error: '任务状态已变化' }
+  ports.pushTask(taskId)
+  let result: { ok: boolean; error?: string }
+  try { result = await ports.followUp(taskId, formatted, { wait: false, skipTriage: true }) } catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) } }
+  if (!result.ok) {
+    const current = ports.store.get(taskId)
+    if (current?.pendingQuestion?.questionId === pq.questionId && current.pendingQuestion.status === 'answered') {
+      ports.store.updateIf(taskId, { status: current.status, runId: current.runId, executionOwner: current.executionOwner }, { pendingQuestion: pq })
+      ports.pushTask(taskId)
+    }
+  }
+  return result
 }

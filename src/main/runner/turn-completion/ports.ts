@@ -14,6 +14,7 @@ import type { DelegationContext } from '../../delegate/types'
 import type { DelegateLedger } from '../../execution/delegate-ledger'
 import type { PersistedReportCopyInfo, RunFeedbackState } from '../../execution/feedback-store'
 import type { RunClaim } from '../../execution/identity'
+import type { RuntimeStatusTracker } from '../../execution/runtime-status'
 import type { MonitorManager } from '../../execution/monitor'
 import type { McpDelegationServer } from '../../mcp-delegation-server'
 import type { TaskExpectation, TaskStore } from '../../store'
@@ -31,6 +32,7 @@ export interface DelegationContextPorts {
   readonly taskScopes: Pick<TaskScopes, 'peek'>
   readonly delegateLedger: Pick<DelegateLedger, 'seenKeyCount' | 'hasPendingSpawns'>
   readonly dispatchRecovery: Pick<DispatchRecovery, 'recordProtectedBarrier'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>
   opts(): {
     mode: string; notify: boolean; concurrency: number; workerConcurrency?: number
     delegateMaxRounds?: number; delegateMaxTotalRounds?: number; delegateMaxDepth?: number
@@ -47,7 +49,7 @@ export interface DelegationContextPorts {
   isCurrentRun(claim: RunClaim | undefined): boolean
   pushTask(taskId: string): void
   pushEvent(taskId: string, e: TaskEvent): void
-  suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number }): void
+  suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number; targetId?: string; detail?: string }): void
   resumeFromWait(taskId: string, claim: RunClaim): Promise<void>
   emitHostMonitorEvent: NonNullable<DelegationContext['emitHostMonitorEvent']>
   childReviewPorts(taskId: string, runId: string, expected: TaskExpectation): ChildReviewPorts
@@ -149,6 +151,7 @@ export interface CompleteTurnPorts {
   readonly store: Pick<TaskStore, 'get' | 'list'>
   readonly runScopes: Pick<RunScopes, 'of'>
   readonly mcpServer: Pick<McpDelegationServer, 'hasRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>
   opts(): {
     maxFeedbackTurns?: number
     delegateMaxRounds?: number

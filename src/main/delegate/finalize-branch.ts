@@ -75,6 +75,7 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
   } else {
     try {
       integrationBranch = `agentdeck/task-${taskId}`
+      ctx.onRuntimePhase?.('integrating_git', `合入集成分支 ${integrationBranch}`)
       // 续链二次集成：领队 workdir 已是检出集成分支的托管 worktree（上一轮集成切过基线）。
       // 临时 worktree 再检出同一分支会被 git 拒绝——此轮 merge 就地做（mergeIntoManagedWorktree
       // 只接受 .agentdeck-worktrees 托管目录，用户工作副本绝不就地改）；证据 diff 改用本轮

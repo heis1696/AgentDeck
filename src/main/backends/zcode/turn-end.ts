@@ -66,6 +66,12 @@ export function handleTurnEnd(
     // 竞态 1：回合结束前瞬间有后台任务刚进终态（台账已清空），CLI 的回调回合可能
     // 已在排队——挂短宽限窗接住 turn.started，而不是立刻判完成
     if (bg.lastBgTerminalAt > 0 && Date.now() - bg.lastBgTerminalAt <= bgCallbackGraceMs()) {
+      turn.channel()?.onRuntimeHint?.({
+        phase: 'backend_settling',
+        detail: 'zcode 回复已输出，等待后台回调宽限窗收口',
+        afterReply: true,
+        replyEmittedAt: Date.now()
+      })
       bg.startBgGraceTimer(ended, turnId)
       return
     }
@@ -78,6 +84,12 @@ export function handleTurnEnd(
       Date.now(),
       bgCallbackGraceMs()
     )) {
+      turn.channel()?.onRuntimeHint?.({
+        phase: 'backend_settling',
+        detail: 'zcode 回复已输出，等待后台回调宽限窗收口',
+        afterReply: true,
+        replyEmittedAt: Date.now()
+      })
       bg.startBgGraceTimer(ended, turnId)
       return
     }

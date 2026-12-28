@@ -1,6 +1,6 @@
 // preload：向渲染层暴露类型安全的 IPC 桥
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, TaskEvent, TaskRuntimeDiagnostics, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
 import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from '../shared/agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
@@ -93,6 +93,7 @@ const api: AgentDeckApi = {
     answerQuestion: (taskId: string, input: import('../shared/user-question').UserQuestionSubmitInput) => invoke('tasks:answer-question', taskId, input) as Promise<{ ok: boolean; error?: string }>,
     list: (): Promise<Task[]> => invoke('tasks:list'),
     get: (id: string): Promise<Task | null> => invoke('tasks:get', id),
+    runtimeDiagnostics: (id: string): Promise<TaskRuntimeDiagnostics | null> => invoke('tasks:runtime-diagnostics', id),
     events: (id: string, afterSeq = 0): Promise<TaskEvent[]> => invoke('tasks:events', id, afterSeq),
     create: (input: TaskCreateInput) =>
       invoke('tasks:create', input) as Promise<Task>,

@@ -26,6 +26,7 @@ export async function runLiveTurn(
     ports.runScopes.of(taskId, claim.runId).meetingTurn = opts?.meetingTurn === true
     // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
     if (hostCtx.transport === 'mcp') {
+      ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '重绑本地 MCP 委派端点' })
       const mcpRace = await ports.raceFollowUpPrep(claim, ports.prepareMcpEndpoint(taskId, claim, backend, 'rebind'))
       if (!mcpRace.ok) return { ok: false, error: '回合已失效' }
       const afterMcpAbort = await abortIfInactive()

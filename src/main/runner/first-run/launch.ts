@@ -27,6 +27,7 @@ export async function startFirstRun(
     || (launchTask.worktree && isIntegrationBranch(launchTask.worktree.branch))
   )
   if (needsBaselineCheck && !launchTask.council && !isOfficeTask(launchTask)) {
+    ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '核验并物化集成工作树基线' })
     const baseline = await ports.ensureTaskIntegrationBaseline(taskId, launchTask, claim)
     if (!baseline.ok) {
       if (baseline.staleRun || !ports.isCurrentRun(claim)) {
@@ -49,9 +50,17 @@ export async function startFirstRun(
   }
   const effectiveThinking = progress.state.resolvedThinking ?? resolveStaticThinking(launchTask, me)
   // 非 MCP 后端零额外 microtask 让出，保持 claimRun 后立即同步进入 backend.start
+  if (hostCtx.transport === 'mcp') {
+    ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '准备本地 MCP 委派端点' })
+  }
   const mcpEndpoint = hostCtx.transport === 'mcp'
     ? await ports.prepareMcpEndpoint(taskId, claim, backend, 'new')
     : undefined
+  if (!ports.isCurrentRun(claim)) {
+    progress.state.benign = true
+    ctx.interrupted = { reason: 'MCP 端点就绪后执行已换手' }
+    return
+  }
   const extraMcpServers = ports.resolveSessionExtraMcp(taskId, launchTask, me, backend, runCondition(claim), true)
   // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，
   // 若零进展即失败（如首调即 429）仍发完整 prompt 确保任务指令不丢失。
@@ -89,6 +98,7 @@ export async function startFirstRun(
   })
   let session: BackendSession
   try {
+    ports.runtimeStatus?.setPhase(taskId, 'starting', { runId: claim.runId, detail: `启动 ${backend.id} 会话` })
     session = await startSession(launchPrompt, usedNativeFork ? task.forkFromSessionId : undefined, progress.firstTurnState.turnRecord, attemptEvents)
   } catch (err) {
     if (!usedNativeFork || nativeProducedOutput || !ports.isCurrentRun(claim)) throw err
@@ -115,5 +125,11 @@ export async function startFirstRun(
   }
   // P-2：会话启动成功后立即提交恢复收编（若启动期间首个 MCP 工具已触发，此处幂等跳过）
   ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
+  ports.runtimeStatus?.setPhaseIf(
+    taskId,
+    (cur) => !cur || cur.group === 'prepare',
+    'thinking',
+    { runId: claim.runId, clearReply: true }
+  )
   progress.state.session = session
 }

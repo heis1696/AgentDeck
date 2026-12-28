@@ -11,6 +11,7 @@ import type { RunClaim, TurnRecord } from '../../execution/identity'
 import type { SessionTurnRouter } from '../../execution/session-turn-router'
 import type { McpDelegationServer } from '../../mcp-delegation-server'
 import type { FlowEngine } from '../../pipeline/flow'
+import type { RuntimeStatusTracker } from '../../execution/runtime-status'
 import type { TaskExpectation, TaskStore } from '../../store'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { IntegrationBaselineResult } from '../integration-baseline'
@@ -22,6 +23,7 @@ import type { SessionLaunch, TurnHostContext } from '../turn-host'
 export interface FirstRunClaimPorts {
   readonly shuttingDown: boolean
   readonly store: Pick<TaskStore, 'get' | 'claimRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   readonly doomWindows: Pick<DoomWindow, 'forget'>
   readonly backends: ReadonlyMap<string, AgentBackend>
   readonly requestSpans: Pick<RequestSpans, 'stampRun'>
@@ -51,6 +53,7 @@ export interface FirstRunPromptPorts {
 export interface FirstRunTriagePorts {
   readonly store: Pick<TaskStore, 'get' | 'updateIf'>
   readonly triageAssessor: ((input: TriageAssessInput) => Promise<TriageAssessResult>) | null
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   touchWatchdog(taskId: string): void
   isCurrentRun(claim: RunClaim | undefined): boolean
   note(taskId: string, text: string, expected?: TaskExpectation): void
@@ -62,6 +65,7 @@ export interface FirstRunLaunchPorts {
   readonly store: Pick<TaskStore, 'get' | 'readEvents' | 'updateIf'>
   readonly getSharedDir: (() => string) | null
   readonly dispatchRecovery: Pick<DispatchRecovery, 'buildNoticePreview' | 'ensureRecoveryAdoptedForRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase' | 'setPhaseIf'>
   isCurrentRun(claim: RunClaim | undefined): boolean
   note(taskId: string, text: string, expected?: TaskExpectation): void
   pushTask(taskId: string): void
@@ -85,6 +89,7 @@ export interface FirstRunPorts {
   readonly flowEngine: Pick<FlowEngine, 'run'>
   readonly mcpServer: Pick<McpDelegationServer, 'deactivateRun'>
   readonly dispatchRecovery: Pick<DispatchRecovery, 'finishRun'>
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase' | 'setPhaseIf'>
   opts(): { notify: boolean }
   isCurrentRun(claim: RunClaim | undefined): boolean
   pushTask(taskId: string): void

@@ -64,9 +64,15 @@ export interface DelegationContext {
   /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发；透传已送达子单版本期望） */
   onReviewPassMerge?: (childId: string, seq: number, expectedChild?: TaskExpectation) => Promise<ReviewMergeOutcome | undefined>
   /** 领队等待委派子单终态开始/刷新：让出调度槽并同步 Task.suspended（纯状态字段，不发时间线事件） */
-  onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
+  onWaitStart?: (info: { reason: 'delegating'; waitingCount: number; targetId?: string }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
   onWaitEnd?: () => void | Promise<void>
+  /** 运行期实时阶段推进回调（委派建单/报告采集/子单总结/回灌续轮/Git集成） */
+  onRuntimePhase?: (
+    phase: import('../../shared/runtime-status').RuntimeStageId,
+    detail?: string,
+    blocker?: import('../../shared/runtime-status').RuntimeBlocker | null
+  ) => void
   /** 宿主统一监测器（M2/M7：委派子单等待与集成工作树构建交权，enforce 模式） */
   monitorManager?: MonitorManager
   /** 独立宿主监测事件写入口（I05：严禁经 onEvent，不续命看门狗、不触委派嗅探） */

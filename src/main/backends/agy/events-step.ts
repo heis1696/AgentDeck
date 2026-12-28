@@ -36,8 +36,16 @@ function handleAgentResponseStep(ctx: AgyTurnContext, su: JsonObject, stepIndex:
     }
   }
   // 有已登记后台活动、agent_response 完成（回合文本已交付）而 result 还没来：
-  // agy 留在进程内等后台回调，进入等待态续命
-  if (state === 'DONE' && bg.bgTasks.size > 0 && !settlement.settled) bg.enterBgWait()
+  // agy 留在进程内等后台回调，进入等待态续命；无后台活动时发后端收口轻量提示
+  if (state === 'DONE' && !settlement.settled) {
+    if (bg.bgTasks.size > 0) bg.enterBgWait()
+    else ctx.config.events.onRuntimeHint?.({
+      phase: 'backend_settling',
+      detail: 'agy 回复已输出，等待 CLI 返回 result 与退出',
+      afterReply: true,
+      replyEmittedAt: Date.now()
+    })
+  }
 }
 
 function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number | undefined, stepType: string, state: string): void {

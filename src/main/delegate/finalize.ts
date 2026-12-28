@@ -56,10 +56,12 @@ export async function finalizeDelegationSession(
   let gitStat = ''
   let gitSnapshot: Task['gitSnapshot']
   if (autoMergeToBase && mergeTracker && hasRepo && task.workdir && baseBranch && allChildren.length) {
+    ctx.onRuntimePhase?.('integrating_git', `自动合入目标分支 ${baseBranch}`)
     const merged = await autoMergeOnFinalize(rt, mergeTracker)
     if (!merged) return abandoned()
     ;({ integrationRecord, gitDiff, gitStat, gitSnapshot } = merged)
   } else if (hasRepo && task.workdir && baseBranch && allChildren.length) {
+    ctx.onRuntimePhase?.('integrating_git', `聚合集成分支 agentdeck/task-${taskId}（目标 ${baseBranch}）`)
     const merged = await mergeIntoIntegrationBranch(rt)
     if (!merged) return abandoned()
     ;({ integrationNote, integrationBranch, gitDiff, gitStat, gitSnapshot } = merged)

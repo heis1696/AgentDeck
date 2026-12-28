@@ -58,6 +58,10 @@ export function claimFirstRun(ports: FirstRunClaimPorts, taskId: string): Claime
 export function openFirstRun(ports: FirstRunClaimPorts, run: ClaimedFirstRun, progress: FirstRunProgress) {
   const { taskId, task, claimed, backend, runId, claim } = run
   const { collabProtocol: sessionCollabProtocol, reservedTicket } = ports.openClaimedRun(claim, backend, 'new', { resetArchive: !claimed.sessionId })
+  ports.runtimeStatus?.beginRun(taskId, runId, 'preparing', {
+    detail: '认领任务并初始化运行上下文',
+    clearReply: true
+  })
   const retryParentRunId = ports.bindInvestigationRun(task, runId)
   const userSpanStamp = ports.requestSpans.stampRun({ claim, task: claimed, backend, collabProtocol: sessionCollabProtocol })
   if (claimed.parentTaskId && claimed.dispatchId) {

@@ -120,6 +120,12 @@ function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
     // - resultCount===1 可能是「快速后台任务在首 result 前已完成、Claude 即将发回调 LLM 请求」的竞态，
     //   默认给 45s 宽限（一旦 init/assistant 到达立即取消；若无回调，真实进程在 <100ms 内退出并经 runner.exited 收口）；
     // - resultCount>1 或测试显式覆写 AGENTDECK_BG_DRAIN_GRACE_MS 时走短宽限兜底。
+    config.events.onRuntimeHint?.({
+      phase: 'backend_settling',
+      detail: 'claude 回复已输出，等待回调宽限窗或进程退出',
+      afterReply: true,
+      replyEmittedAt: Date.now()
+    })
     bg.armDrainGrace(usage.resultCount === 1 && !process.env.AGENTDECK_BG_DRAIN_GRACE_MS ? Math.max(bgDrainGraceMs(), 45_000) : bgDrainGraceMs())
   }
 }

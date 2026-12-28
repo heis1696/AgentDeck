@@ -1,0 +1,772 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentDeck · Issue 实时运行状态与卡点诊断视觉原型 v1</title>
+<style>
+  /* 与 src/renderer/src/tokens.css 严格一致的明暗令牌（生产 CSS 须 100% 引用 var(--*)，零硬编码色值/字号） */
+  :root {
+    color-scheme: dark;
+    --app-shell: #0a0b0f;
+    --bg: #101217;
+    --bg-raised: #171a21;
+    --bg-hover: #20242d;
+    --bg-inset: #0c0e12;
+    --bg-overlay: #1c2029;
+    --border: rgba(255, 255, 255, 0.1);
+    --border-strong: rgba(255, 255, 255, 0.19);
+    --border-subtle: rgba(255, 255, 255, 0.06);
+    --text: #f1f3f8;
+    --text-dim: #a4abba;
+    --text-faint: #808899;
+    --accent: #7f97ff;
+    --accent-soft: rgba(127, 151, 255, 0.15);
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --status-suspended: #a78bfa;
+    --status-suspended-bg: rgba(167, 139, 250, 0.14);
+    --status-suspended-fg: #c4b5fd;
+    --violet: #a78bfa;
+    --violet-line: rgba(167, 139, 250, 0.36);
+    --shadow-pop: 0 24px 60px rgba(0, 0, 0, 0.56), 0 6px 18px rgba(0, 0, 0, 0.36);
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+    --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --text-micro: 11px;
+    --text-caption: 12px;
+    --text-label: 12.5px;
+    --text-body: 13.5px;
+    --text-title-sm: 15px;
+  }
+
+  html.light {
+    color-scheme: light;
+    --app-shell: #f1f3f7;
+    --bg: #f8f9fc;
+    --bg-raised: #ffffff;
+    --bg-hover: #eef1f7;
+    --bg-inset: #f2f4f9;
+    --bg-overlay: #ffffff;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --border-subtle: rgba(15, 23, 42, 0.05);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #6b7280;
+    --accent: #4f67ec;
+    --accent-soft: rgba(79, 103, 236, 0.12);
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.12);
+    --status-running-fg: #0f766e;
+    --status-queued: #d97706;
+    --status-queued-bg: rgba(217, 119, 6, 0.12);
+    --status-queued-fg: #b45309;
+    --status-done: #059669;
+    --status-done-bg: rgba(5, 150, 105, 0.12);
+    --status-done-fg: #047857;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.12);
+    --status-failed-fg: #b91c1c;
+    --status-suspended: #7c3aed;
+    --status-suspended-bg: rgba(124, 58, 237, 0.12);
+    --status-suspended-fg: #6d28d9;
+    --violet: #7c3aed;
+    --violet-line: rgba(124, 58, 237, 0.28);
+    --shadow-pop: 0 22px 52px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--app-shell);
+    color: var(--text);
+    padding: 24px;
+    line-height: 1.5;
+  }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  .proto-shell { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .proto-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-raised);
+  }
+  .proto-bar h1 { font-size: var(--text-title-sm); font-weight: 600; }
+  .proto-bar p { font-size: var(--text-caption); color: var(--text-dim); }
+  .proto-controls { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+    border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-raised);
+    color: var(--text); font-size: var(--text-caption); font-weight: 500; cursor: pointer;
+  }
+  .btn:hover { background: var(--bg-hover); }
+  .btn.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .btn.danger { border-color: rgba(248, 113, 113, 0.35); color: var(--status-failed-fg); background: var(--status-failed-bg); }
+  .btn.warn { border-color: rgba(245, 158, 11, 0.4); color: var(--status-queued-fg); background: var(--status-queued-bg); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+  .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+
+  /* ============================================================
+     1. 详情页顶部：升级版运行檐 (.wb-run-rail) + 展开诊断浮层 (.rt-diag-popover)
+     ============================================================ */
+  .stage-frame {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg);
+    overflow: visible;
+  }
+  .stage-head-mock {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 24px; border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--text-body); font-weight: 600;
+  }
+  .stage-head-mock .pill {
+    font-size: var(--text-micro); font-weight: 600; padding: 2px 8px;
+    border-radius: var(--radius-pill); background: var(--status-running-bg); color: var(--status-running-fg);
+  }
+
+  /* 升级版运行檐：左侧可点击展开诊断，保留流光底条与紧凑单行 */
+  .wb-run-rail {
+    position: relative;
+    padding: 0 24px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .wb-run-rail-inner {
+    max-width: 880px;
+    margin: 0 auto;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-caption);
+    color: var(--text-dim);
+    flex-wrap: nowrap;
+  }
+  .run-rail-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 26px;
+    padding: 0 8px 0 6px;
+    margin-left: -6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .run-rail-trigger:hover,
+  .run-rail-trigger.is-open {
+    background: var(--bg-hover);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .run-rail-pulse {
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-running);
+    box-shadow: 0 0 0 3px var(--status-running-bg);
+    animation: rt-pulse 1.5s infinite;
+  }
+  .wb-run-rail.is-suspended .run-rail-pulse {
+    background: transparent;
+    border: 1.5px solid var(--status-suspended);
+    box-shadow: 0 0 0 2px var(--status-suspended-bg);
+    animation: none;
+  }
+  .wb-run-rail.is-quiet .run-rail-pulse,
+  .wb-run-rail.is-stalled .run-rail-pulse {
+    background: var(--status-queued);
+    box-shadow: 0 0 0 3px var(--status-queued-bg);
+  }
+  .wb-run-rail.is-stalled .run-rail-pulse {
+    background: var(--status-failed);
+    box-shadow: 0 0 0 3px var(--status-failed-bg);
+  }
+  @keyframes rt-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.55; transform: scale(0.92); }
+  }
+
+  .run-rail-phase-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 600;
+    color: var(--status-running-fg);
+    white-space: nowrap;
+  }
+  .wb-run-rail.is-suspended .run-rail-phase-chip { color: var(--status-suspended-fg); }
+  .wb-run-rail.is-quiet .run-rail-phase-chip { color: var(--status-queued-fg); }
+  .wb-run-rail.is-stalled .run-rail-phase-chip { color: var(--status-failed-fg); }
+
+  .run-rail-after-reply-tag {
+    font-size: var(--text-micro);
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .run-rail-detail {
+    min-width: 0;
+    max-width: 300px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-dim);
+  }
+  .run-rail-sep { color: var(--text-faint); opacity: 0.55; flex: none; }
+  .run-rail-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    white-space: nowrap;
+    flex: none;
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+  }
+  .run-rail-silence {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+  }
+  .run-rail-silence.is-quiet {
+    background: var(--status-queued-bg);
+    color: var(--status-queued-fg);
+  }
+  .run-rail-silence.is-stalled {
+    background: var(--status-failed-bg);
+    color: var(--status-failed-fg);
+  }
+  .run-rail-chevron {
+    font-size: 10px;
+    color: var(--text-faint);
+    transition: transform 160ms ease;
+  }
+  .run-rail-trigger.is-open .run-rail-chevron { transform: rotate(180deg); color: var(--text); }
+
+  .run-rail-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px; overflow: hidden;
+  }
+  .run-rail-bar i {
+    display: block; width: 32%; height: 100%;
+    background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, transparent 100%);
+    animation: rt-slide 1.8s ease-in-out infinite;
+  }
+  .wb-run-rail.is-quiet .run-rail-bar i {
+    background: linear-gradient(90deg, transparent 0%, var(--status-queued) 50%, transparent 100%);
+  }
+  .wb-run-rail.is-stalled .run-rail-bar i {
+    width: 100%;
+    animation: none;
+    background: linear-gradient(90deg, transparent 0%, var(--status-failed) 50%, transparent 100%);
+  }
+  @keyframes rt-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(310%); }
+  }
+
+  /* ============================================================
+     2. 展开式实时诊断浮层 (.rt-diag-popover)
+     ============================================================ */
+  .stage-canvas-mock {
+    position: relative;
+    min-height: 410px;
+    padding: 16px 24px 24px;
+  }
+  .chat-bg-hint {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 14px 16px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-md);
+    color: var(--text-dim);
+    font-size: var(--text-body);
+    opacity: 0.55;
+  }
+
+  .rt-diag-popover {
+    position: absolute;
+    top: 8px;
+    left: max(24px, calc(50% - 440px));
+    width: min(468px, calc(100% - 48px));
+    z-index: 40;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--bg-overlay);
+    box-shadow: var(--shadow-pop);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .rt-diag-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  }
+  .rt-diag-title-group { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .rt-diag-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .rt-diag-title { font-size: var(--text-body); font-weight: 600; color: var(--text); }
+  .rt-diag-badge {
+    font-size: var(--text-micro); font-weight: 600; padding: 1px 7px; border-radius: var(--radius-pill);
+    background: var(--status-running-bg); color: var(--status-running-fg);
+  }
+  .rt-diag-badge.is-quiet { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .rt-diag-badge.is-stalled { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .rt-diag-badge.is-suspended { background: var(--status-suspended-bg); color: var(--status-suspended-fg); }
+  .rt-diag-sub { font-size: var(--text-micro); color: var(--text-faint); }
+
+  /* 回复已出醒目提示条（直击「回复完了还在跑」痛点） */
+  .rt-after-reply-callout {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(127, 151, 255, 0.28);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: var(--text-caption);
+  }
+  .rt-after-reply-callout.is-stalled {
+    border-color: rgba(248, 113, 113, 0.35);
+    background: var(--status-failed-bg);
+  }
+
+  /* 4 步流水线总览条：准备 → 执行 → 协作 → 收尾 */
+  .rt-pipeline {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .rt-pipe-step {
+    display: flex; flex-direction: column; gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-inset);
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+  }
+  .rt-pipe-step-top { display: flex; align-items: center; gap: 5px; font-weight: 600; }
+  .rt-pipe-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); flex: none; }
+  .rt-pipe-step.is-done { color: var(--text-dim); border-color: rgba(52, 211, 153, 0.22); }
+  .rt-pipe-step.is-done .rt-pipe-dot { background: var(--status-done); }
+  .rt-pipe-step.is-active {
+    color: var(--text);
+    border-color: rgba(45, 212, 191, 0.42);
+    background: var(--status-running-bg);
+  }
+  .rt-pipe-step.is-active .rt-pipe-dot { background: var(--status-running); }
+  .rt-pipe-step.is-active.is-quiet {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: var(--status-queued-bg);
+  }
+  .rt-pipe-step.is-active.is-quiet .rt-pipe-dot { background: var(--status-queued); }
+  .rt-pipe-step.is-active.is-stalled {
+    border-color: rgba(248, 113, 113, 0.45);
+    background: var(--status-failed-bg);
+  }
+  .rt-pipe-step.is-active.is-stalled .rt-pipe-dot { background: var(--status-failed); }
+
+  /* 核心指标三格 */
+  .rt-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .rt-metric {
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .rt-metric-k { font-size: var(--text-micro); color: var(--text-faint); }
+  .rt-metric-v { font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+  .rt-metric-v.is-warn { color: var(--status-queued-fg); }
+  .rt-metric-v.is-err { color: var(--status-failed-fg); }
+
+  /* 当前卡点 / 详情说明块 */
+  .rt-detail-box {
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+    font-size: var(--text-caption);
+  }
+  .rt-detail-row { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+  .rt-detail-label { color: var(--text-faint); font-size: var(--text-micro); flex: none; }
+  .rt-detail-val { color: var(--text); text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* 阶段轨迹 */
+  .rt-history { display: flex; flex-direction: column; gap: 4px; }
+  .rt-section-title { font-size: var(--text-micro); font-weight: 600; color: var(--text-faint); letter-spacing: 0.02em; }
+  .rt-history-list {
+    display: flex; flex-direction: column; gap: 3px;
+    max-height: 112px; overflow-y: auto;
+  }
+  .rt-history-item {
+    display: flex; align-items: center; gap: 7px;
+    font-size: var(--text-micro); color: var(--text-dim);
+    padding: 3px 6px; border-radius: var(--radius-xs);
+  }
+  .rt-history-item.is-current { background: var(--bg-hover); color: var(--text); font-weight: 500; }
+  .rt-history-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-faint); flex: none; }
+  .rt-history-item.is-current .rt-history-dot { background: var(--status-running); }
+  .rt-history-name { white-space: nowrap; }
+  .rt-history-detail { color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .rt-history-dur { margin-left: auto; color: var(--text-faint); flex: none; }
+
+  /* 内核技术明细（可折叠） */
+  .rt-tech-details summary {
+    font-size: var(--text-micro); color: var(--text-faint); cursor: pointer; user-select: none;
+  }
+  .rt-tech-grid {
+    margin-top: 6px; padding: 8px; border-radius: var(--radius-sm);
+    background: var(--bg-inset); border: 1px solid var(--border-subtle);
+    font-size: var(--text-micro); color: var(--text-dim);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+
+  /* 底部安全快捷操作区 */
+  .rt-diag-actions {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+  .rt-diag-actions .spacer { flex: 1; }
+
+  /* ============================================================
+     3. 看板卡片 & 页签同步预览
+     ============================================================ */
+  .sub-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .sub-grid { grid-template-columns: 1fr; } }
+  .preview-box {
+    border: 1px solid var(--border); border-radius: var(--radius-lg);
+    background: var(--bg-raised); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .preview-box h2 { font-size: var(--text-caption); color: var(--text-faint); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+
+  .board-card-mock {
+    border: 1px solid var(--border); border-left: 3px solid var(--status-running);
+    border-radius: var(--radius-md); background: var(--bg); padding: 11px 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .board-card-title { font-size: var(--text-body); font-weight: 600; }
+  .board-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .board-stage-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 7px; border-radius: var(--radius-pill);
+    font-size: var(--text-micro); font-weight: 600;
+    background: var(--status-running-bg); color: var(--status-running-fg);
+  }
+  .board-stage-pill.is-after-reply {
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .board-stage-pill.is-quiet {
+    background: var(--status-queued-bg); color: var(--status-queued-fg);
+  }
+  .board-stage-pill.is-suspended {
+    background: var(--status-suspended-bg); color: var(--status-suspended-fg);
+  }
+
+  .tab-strip-mock {
+    display: flex; gap: 6px; padding: 6px; border-radius: var(--radius-md);
+    background: var(--bg-inset); border: 1px solid var(--border-subtle);
+  }
+  .tab-mock {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: var(--radius-sm);
+    background: var(--bg-raised); border: 1px solid var(--border);
+    font-size: var(--text-caption); max-width: 240px;
+  }
+  .tab-stage-sub {
+    font-size: var(--text-micro); color: var(--status-running-fg); white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="proto-shell">
+  <div class="proto-bar">
+    <div>
+      <h1>AgentDeck · Issue 实时运行状态与卡点诊断（视觉基准 v1）</h1>
+      <p>切换下方场景预览「运行檐」「诊断浮层」「看板卡片」「页签同步」四处联动表现</p>
+    </div>
+    <div class="proto-controls">
+      <button class="btn is-active" data-scene="settling">回复后 · 等后端收口</button>
+      <button class="btn" data-scene="git">回复后 · Git 合入中</button>
+      <button class="btn" data-scene="workers">协作挂起 · 等队员回报</button>
+      <button class="btn" data-scene="bgwait">后台等待 · 可跳过</button>
+      <button class="btn" data-scene="tool">回合中 · 执行工具</button>
+      <button class="btn" id="themeToggle">切换明/暗色</button>
+    </div>
+  </div>
+
+  <!-- 1. 详情页顶部 RunRail + 展开浮层 -->
+  <section class="stage-frame">
+    <div class="stage-head-mock">
+      <span>修复 Worktree 合并并发竞态并补齐回归测试</span>
+      <span class="pill" id="headPill">执行中</span>
+    </div>
+
+    <div class="wb-run-rail is-quiet" id="runRail">
+      <div class="wb-run-rail-inner">
+        <button class="run-rail-trigger is-open" id="railTrigger" type="button">
+          <span class="run-rail-pulse"></span>
+          <span class="run-rail-phase-chip" id="railPhase">等待后端进程收口</span>
+          <span class="run-rail-after-reply-tag" id="railAfterReply">回复已出</span>
+          <span class="run-rail-detail" id="railDetail">agy 回复文本已输出，等待 CLI 返回 result 退出</span>
+          <span class="run-rail-chevron">▾</span>
+        </button>
+
+        <div class="run-rail-meta">
+          <span class="mono" id="railStageAge">本步 19s</span>
+          <span class="run-rail-sep">·</span>
+          <span class="run-rail-silence is-quiet" id="railSilence">静默 19s</span>
+          <span class="run-rail-sep">·</span>
+          <span class="mono">总计 2m 14s</span>
+          <span class="run-rail-sep">·</span>
+          <span>2 回合</span>
+        </div>
+      </div>
+      <span class="run-rail-bar"><i></i></span>
+    </div>
+
+    <div class="stage-canvas-mock">
+      <div class="chat-bg-hint">
+        （正文区）模型回复已经完整渲染在对话流末尾，但顶部仍显示运行中——用户点一下顶部运行檐，立刻展开下方诊断浮层定位卡点：
+      </div>
+
+      <div class="rt-diag-popover" id="diagPopover">
+        <div class="rt-diag-head">
+          <div class="rt-diag-title-group">
+            <div class="rt-diag-title-row">
+              <span class="rt-diag-title" id="popTitle">等待后端进程收口</span>
+              <span class="rt-diag-badge is-quiet" id="popBadge">静默偏久</span>
+            </div>
+            <span class="rt-diag-sub mono" id="popSub">phase: backend_settling · backend: agy · flow: running</span>
+          </div>
+          <button class="btn ghost" type="button" id="popClose">✕</button>
+        </div>
+
+        <div class="rt-after-reply-callout" id="popCallout">
+          <span>💬</span>
+          <span id="popCalloutText">模型回复已于 <strong>19s 前</strong> 输出，当前并非在思考，而是在等待后端进程收口。</span>
+        </div>
+
+        <div class="rt-pipeline" id="popPipeline">
+          <div class="rt-pipe-step is-done"><div class="rt-pipe-step-top"><span class="rt-pipe-dot"></span>准备</div><span>完成</span></div>
+          <div class="rt-pipe-step is-active is-quiet"><div class="rt-pipe-step-top"><span class="rt-pipe-dot"></span>执行</div><span>收口中</span></div>
+          <div class="rt-pipe-step"><div class="rt-pipe-step-top"><span class="rt-pipe-dot"></span>协作</div><span>待定</span></div>
+          <div class="rt-pipe-step"><div class="rt-pipe-step-top"><span class="rt-pipe-dot"></span>收尾</div><span>未开始</span></div>
+        </div>
+
+        <div class="rt-metrics">
+          <div class="rt-metric"><span class="rt-metric-k">本阶段停留</span><span class="rt-metric-v mono" id="mStage">19s</span></div>
+          <div class="rt-metric"><span class="rt-metric-k">距上次输出</span><span class="rt-metric-v mono is-warn" id="mSilent">19s</span></div>
+          <div class="rt-metric"><span class="rt-metric-k">看门狗余量</span><span class="rt-metric-v mono" id="mBudget">9m 41s</span></div>
+        </div>
+
+        <div class="rt-detail-box">
+          <div class="rt-detail-row"><span class="rt-detail-label">当前详情</span><span class="rt-detail-val" id="dDetail">agy 回复文本已输出，等待 CLI 返回 result 退出</span></div>
+          <div class="rt-detail-row"><span class="rt-detail-label">阻塞对象</span><span class="rt-detail-val" id="dBlocker">后端进程 agy（已连接会话 · 活跃启动句柄）</span></div>
+        </div>
+
+        <div class="rt-history">
+          <div class="rt-section-title">最近阶段轨迹</div>
+          <div class="rt-history-list" id="popHistory">
+            <div class="rt-history-item"><span class="rt-history-dot"></span><span class="rt-history-name">启动后端会话</span><span class="rt-history-detail">agy</span><span class="rt-history-dur mono">1s</span></div>
+            <div class="rt-history-item"><span class="rt-history-dot"></span><span class="rt-history-name">执行工具中</span><span class="rt-history-detail">run_command · npm run smoke:changed</span><span class="rt-history-dur mono">48s</span></div>
+            <div class="rt-history-item"><span class="rt-history-dot"></span><span class="rt-history-name">正在生成回复</span><span class="rt-history-detail">流式输出完成</span><span class="rt-history-dur mono">12s</span></div>
+            <div class="rt-history-item is-current"><span class="rt-history-dot"></span><span class="rt-history-name">等待后端进程收口</span><span class="rt-history-detail">等待 result 帧与进程退出</span><span class="rt-history-dur mono">19s</span></div>
+          </div>
+        </div>
+
+        <details class="rt-tech-details">
+          <summary>内核诊断明细（Flow / Pipeline / Watchdog / Monitor）</summary>
+          <div class="rt-tech-grid mono" id="popTech">
+            <div>flowNode: running · sessionConnected: true · launchHandle: true</div>
+            <div>pipelineOps: [t_demo:node:running]</div>
+            <div>monitors: turn(alive, quiet, 19s)</div>
+          </div>
+        </details>
+
+        <div class="rt-diag-actions" id="popActions">
+          <button class="btn" type="button">复制诊断摘要</button>
+          <span class="spacer"></span>
+          <button class="btn danger" type="button">停止运行</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. 看板卡片 & 页签同步预览 -->
+  <div class="sub-grid">
+    <section class="preview-box">
+      <h2>看板卡片（BoardView）实时阶段徽章</h2>
+      <div class="board-card-mock">
+        <div class="board-card-title">修复 Worktree 合并并发竞态并补齐回归测试</div>
+        <div class="board-tags">
+          <span class="board-stage-pill is-quiet" id="boardPill">● 等后端收口 · 19s</span>
+          <span class="mono" style="font-size:11px;color:var(--text-faint)">悬停 tooltip：回复已出 · agy 等待进程返回 result</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="preview-box">
+      <h2>顶部页签（TabBar）实时阶段同步</h2>
+      <div class="tab-strip-mock">
+        <div class="tab-mock" id="tabMock" title="等待后端进程收口 · agy 回复文本已输出，等待 CLI 返回 result 退出">
+          <span class="run-rail-pulse" style="width:6px;height:6px"></span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">修复 Worktree 合并竞态…</span>
+          <span class="tab-stage-sub" id="tabStage">等后端收口</span>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+const SCENES = {
+  settling: {
+    railCls: 'is-quiet', headPill: '执行中', phase: '等待后端进程收口', afterReply: true,
+    detail: 'agy 回复文本已输出，等待 CLI 返回 result 退出', stageAge: '本步 19s',
+    silenceCls: 'is-quiet', silenceText: '静默 19s', badgeCls: 'is-quiet', badgeText: '静默偏久',
+    sub: 'phase: backend_settling · backend: agy · flow: running',
+    callout: '模型回复已于 <strong>19s 前</strong> 输出，当前并非在思考，而是在等待后端进程收口。',
+    pipe: ['done', 'active is-quiet', '', ''],
+    metrics: ['19s', '19s', '9m 41s'],
+    blocker: '后端进程 agy（已连接会话 · 活跃启动句柄）',
+    boardPill: '● 等后端收口 · 19s', boardCls: 'is-quiet', tabStage: '等后端收口',
+    actions: '<button class="btn">复制诊断摘要</button><span class="spacer"></span><button class="btn danger">停止运行</button>'
+  },
+  git: {
+    railCls: 'is-live', headPill: '执行中', phase: 'Git 集成合入中', afterReply: true,
+    detail: '正在将 2 个子单分支应用到 main 工作区并校验补丁', stageAge: '本步 8s',
+    silenceCls: '', silenceText: '活跃', badgeCls: '', badgeText: '正常推进',
+    sub: 'phase: integrating_git · backend: agy · flow: finalize',
+    callout: '模型回复已于 <strong>11s 前</strong> 输出，正在把审核通过的改动合入当前工作区。',
+    pipe: ['done', 'done', 'done', 'active'],
+    metrics: ['8s', '3s', '—'],
+    blocker: 'Git 自动合入（目标分支 main）',
+    boardPill: '● Git 合入中 · 8s', boardCls: 'is-after-reply', tabStage: 'Git 合入中',
+    actions: '<button class="btn">复制诊断摘要</button><span class="spacer"></span><button class="btn danger">停止运行</button>'
+  },
+  workers: {
+    railCls: 'is-suspended', headPill: '挂起', phase: '等待队员回报', afterReply: true,
+    detail: '2 个子单运行中（大D老师 · 主进程追踪 / H基米 · 前端运行檐）', stageAge: '本步 1m 24s',
+    silenceCls: '', silenceText: '活跃', badgeCls: 'is-suspended', badgeText: '已让出并发槽',
+    sub: 'phase: waiting_workers · suspended: delegating · flow: finalize',
+    callout: '领队本轮已派单并让出并发槽，正在等待 <strong>2 个队员子单</strong> 完成后回灌。',
+    pipe: ['done', 'done', 'active', ''],
+    metrics: ['1m 24s', '6s', '已暂停'],
+    blocker: '2 个队员子单（大D老师 · H基米）',
+    boardPill: '● 等队员回报 (2)', boardCls: 'is-suspended', tabStage: '等队员回报',
+    actions: '<button class="btn">查看阻塞子单 →</button><button class="btn">复制诊断摘要</button><span class="spacer"></span><button class="btn danger">停止运行</button>'
+  },
+  bgwait: {
+    railCls: 'is-stalled', headPill: '执行中', phase: '等待后台任务回调', afterReply: true,
+    detail: '后台命令 npm run dev 已 6m 12s 无新输出', stageAge: '本步 6m 12s',
+    silenceCls: 'is-stalled', silenceText: '停滞 6m 12s', badgeCls: 'is-stalled', badgeText: '疑似残留进程',
+    sub: 'phase: background_wait · backend: claude · bgPhase: post-turn',
+    callout: '模型回复已于 <strong>6m 12s 前</strong> 输出，CLI 仍在等待 1 个后台任务结束。如为残留常驻进程可跳过完成。',
+    pipe: ['done', 'active is-stalled', '', ''],
+    metrics: ['6m 12s', '6m 12s', '后台托管'],
+    blocker: '后台 bash：npm run dev（存活未知）',
+    boardPill: '● 等后台回调 · 6m', boardCls: 'is-quiet', tabStage: '等后台回调',
+    actions: '<button class="btn warn">跳过等待并按当前回复完成</button><button class="btn">复制诊断摘要</button><span class="spacer"></span><button class="btn danger">停止运行</button>'
+  },
+  tool: {
+    railCls: 'is-live', headPill: '执行中', phase: '执行工具中', afterReply: false,
+    detail: 'run_command · npm run smoke:stage6', stageAge: '本步 22s',
+    silenceCls: '', silenceText: '活跃', badgeCls: '', badgeText: '进行中',
+    sub: 'phase: tool · backend: claude · flow: running',
+    callout: '',
+    pipe: ['done', 'active', '', ''],
+    metrics: ['22s', '4s', '29m 38s'],
+    blocker: '工具调用：run_command',
+    boardPill: '● 跑工具中 · 22s', boardCls: '', tabStage: '跑工具中',
+    actions: '<button class="btn">复制诊断摘要</button><span class="spacer"></span><button class="btn danger">停止运行</button>'
+  }
+};
+
+function applyScene(key) {
+  const s = SCENES[key];
+  document.querySelectorAll('[data-scene]').forEach(b => b.classList.toggle('is-active', b.dataset.scene === key));
+  document.getElementById('runRail').className = 'wb-run-rail ' + s.railCls;
+  document.getElementById('headPill').textContent = s.headPill;
+  document.getElementById('railPhase').textContent = s.phase;
+  document.getElementById('railAfterReply').style.display = s.afterReply ? '' : 'none';
+  document.getElementById('railDetail').textContent = s.detail;
+  document.getElementById('railStageAge').textContent = s.stageAge;
+  const sil = document.getElementById('railSilence');
+  sil.className = 'run-rail-silence ' + s.silenceCls;
+  sil.textContent = s.silenceText;
+  sil.style.display = s.silenceCls ? '' : 'none';
+  document.getElementById('popTitle').textContent = s.phase;
+  const badge = document.getElementById('popBadge');
+  badge.className = 'rt-diag-badge ' + s.badgeCls;
+  badge.textContent = s.badgeText;
+  document.getElementById('popSub').textContent = s.sub;
+  const callout = document.getElementById('popCallout');
+  callout.style.display = s.callout ? '' : 'none';
+  callout.className = 'rt-after-reply-callout' + (s.railCls === 'is-stalled' ? ' is-stalled' : '');
+  document.getElementById('popCalloutText').innerHTML = s.callout;
+  const steps = document.querySelectorAll('#popPipeline .rt-pipe-step');
+  ['准备','执行','协作','收尾'].forEach((name, i) => {
+    steps[i].className = 'rt-pipe-step ' + (s.pipe[i] ? 'is-' + s.pipe[i].replace(/^is-/, '') : '');
+    steps[i].lastElementChild.textContent = s.pipe[i].includes('done') ? '已完成' : s.pipe[i].includes('active') ? '当前' : '未到';
+  });
+  document.getElementById('mStage').textContent = s.metrics[0];
+  document.getElementById('mSilent').textContent = s.metrics[1];
+  document.getElementById('mBudget').textContent = s.metrics[2];
+  document.getElementById('dDetail').textContent = s.detail;
+  document.getElementById('dBlocker').textContent = s.blocker;
+  document.getElementById('popActions').innerHTML = s.actions;
+  const bp = document.getElementById('boardPill');
+  bp.className = 'board-stage-pill ' + s.boardCls;
+  bp.textContent = s.boardPill;
+  document.getElementById('tabStage').textContent = s.tabStage;
+}
+
+document.querySelectorAll('[data-scene]').forEach(btn => btn.addEventListener('click', () => applyScene(btn.dataset.scene)));
+document.getElementById('themeToggle').addEventListener('click', () => document.documentElement.classList.toggle('light'));
+document.getElementById('railTrigger').addEventListener('click', () => {
+  const pop = document.getElementById('diagPopover');
+  const open = pop.style.display === 'none';
+  pop.style.display = open ? '' : 'none';
+  document.getElementById('railTrigger').classList.toggle('is-open', open);
+});
+document.getElementById('popClose').addEventListener('click', () => {
+  document.getElementById('diagPopover').style.display = 'none';
+  document.getElementById('railTrigger').classList.remove('is-open');
+});
+</script>
+</body>
+</html>

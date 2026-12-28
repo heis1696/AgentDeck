@@ -14,12 +14,15 @@
 // - I2.4 flush 失败分支与终态同构：同一条 closeTurn → onTurnEnd → resolveResume 链；
 // - I2.5 接受即恢复边界：STAGED_BATCH_ID_PREFIX 暂存批身份，合并判定放行暂存身份。
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
+import type { BackendRuntimeHint } from '../../shared/runtime-status'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation } from '../store'
 import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest, TurnMonitorController, TurnMonitorRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
+import { isAgentDeckMcpToolName } from '../mcp-delegation-server/tool-names'
 import { runCondition, type RunClaim } from './identity'
+import type { RuntimeStatusTracker } from './runtime-status'
 import type { SessionTurnRouter } from './session-turn-router'
 import type { TurnEventsRequest } from './execution-kernel'
 
@@ -106,9 +109,14 @@ export interface TurnEventsPorts {
   //    onMonitorSignal 绝不续命看门狗、不触委派嗅探、不计工具（I05 硬红线）。
   onMonitorSignal?(taskId: string, signal: BackendMonitorSignal, claim: RunClaim, stamp: BackendTurnStamp): void
   onBackgroundWait?(taskId: string, wait: TaskBackgroundWait | null, claim: RunClaim, stamp: BackendTurnStamp): void
-  /** M4 后台等待裁决挂接：经宿主唯一 MonitorManager(background-task) 裁决，绝不续命看门狗（I05） */
+  /** M3 后台等待裁决挂接：经宿主唯一 MonitorManager(background-task) 裁决，绝不续命看门狗（I05） */
   onBackgroundWaitStart?(taskId: string, request: BackgroundWaitMonitorRequest, claim: RunClaim, stamp: BackendTurnStamp): BackgroundWaitController | undefined
   onTurnEndCleanup?(taskId: string, claim: RunClaim, stamp: BackendTurnStamp): void
+  /** 运行期状态追踪窄端口（纯内存投影，绝不写盘或刷新看门狗） */
+  runtimeStatus?: Pick<
+    RuntimeStatusTracker,
+    'setPhase' | 'clearTurnTools' | 'noteActivity' | 'noteToolStart' | 'noteToolEnd' | 'noteReplyEmitted' | 'noteBackendHint' | 'beginPermission' | 'endPermission' | 'syncBackgroundWait'
+  >
   // ── 只读探针（取消/关机编排态，runner 持有；I2.2/I2.3 分支的裁决输入）
   isCancelling(taskId: string): boolean
   isShuttingDown(): boolean
@@ -152,6 +160,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     /** 本回合适配器挂载的回合静默监测句柄：回合作废或终态时兜底释放，结构性杜绝 activeOwnerCount 泄漏（I13） */
     const activeTurnMonitors = new Set<TurnMonitorController>()
     const releaseTurnMonitors = (reason: 'superseded' | 'disposed' = 'disposed') => {
+      deps.runtimeStatus?.clearTurnTools(taskId, claim.runId)
       if (!activeTurnMonitors.size) return
       for (const ctrl of [...activeTurnMonitors]) {
         activeTurnMonitors.delete(ctrl)
@@ -268,6 +277,36 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         let e = { ...incoming, ...(meetingExecution ? { execution: meetingExecution } : {}) }
         if (!active(e.kind)) return
         onObservedEvent?.(e)
+        if (deps.runtimeStatus) {
+          if (e.kind === 'text') {
+            deps.runtimeStatus.noteActivity(taskId, { runId: claim.runId, phase: 'streaming' })
+          } else if (e.kind === 'tool') {
+            const rawData = e.data && typeof e.data === 'object' ? e.data as Record<string, unknown> : {}
+            const phase = typeof rawData.phase === 'string'
+              ? rawData.phase
+              : (typeof rawData.status === 'string' ? rawData.status : undefined)
+            const rawToolId = rawData.toolId ?? rawData.toolCallId ?? rawData.callId
+            const toolId = typeof rawToolId === 'string' && rawToolId.trim()
+              ? rawToolId.trim()
+              : (typeof rawToolId === 'number' && Number.isFinite(rawToolId) ? String(rawToolId) : undefined)
+            const rawName = (e.text || (typeof rawData.name === 'string' ? rawData.name : '')).trim()
+            if (phase === 'started' || phase === 'running') {
+              const editFile = rawData.edit && typeof rawData.edit === 'object'
+                ? (rawData.edit as { file?: unknown }).file
+                : undefined
+              const argDetail = typeof editFile === 'string'
+                ? editFile
+                : (typeof rawData.args === 'string' ? rawData.args : undefined)
+              deps.runtimeStatus.noteToolStart(taskId, { toolId, name: rawName || 'tool', detail: argDetail, runId: claim.runId })
+            } else if (phase === 'result' || phase === 'completed' || phase === 'failed' || phase === 'error' || phase === 'cancelled' || phase === 'canceled') {
+              deps.runtimeStatus.noteToolEnd(taskId, { toolId, ...(rawName ? { name: rawName } : {}), runId: claim.runId })
+            } else {
+              deps.runtimeStatus.noteActivity(taskId, { runId: claim.runId })
+            }
+          } else if (e.kind === 'final') {
+            deps.runtimeStatus.noteReplyEmitted(taskId, { runId: claim.runId })
+          }
+        }
         if (e.kind === 'tool') {
           // The runner owns the live PermissionBroker decision in production.
           // Mark the forwarded event so GoalController does not run a second
@@ -296,7 +335,12 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       // M6（I03/I05）：平台心跳绝不刷新回合空转预算或绝对上限，只记入 heartbeatCount
       onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.onWatchdogHeartbeat?.(taskId) },
       // M6（§5.4）：仅明确归属本回合的静默协议活动（思考增量/tool_input_delta/有归属帧）才推进回合空转证据
-      onTurnActivity: () => { if (durableActive(undefined, false, 1_000)) deps.touchWatchdog(taskId) },
+      onTurnActivity: (detail?: string) => {
+        if (durableActive(undefined, false, 1_000)) {
+          deps.touchWatchdog(taskId)
+          deps.runtimeStatus?.noteActivity(taskId, { runId: claim.runId, ...(detail ? { detail } : {}) })
+        }
+      },
       onTurnMonitorStart: deps.onTurnMonitorStart
         ? (request: TurnMonitorRequest) => {
             if (!active()) return undefined
@@ -335,6 +379,12 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
             deps.pushTask(taskId)
           }
         }
+        deps.runtimeStatus?.clearTurnTools(taskId, claim.runId)
+        deps.runtimeStatus?.setPhase(taskId, 'flushing_events', {
+          runId: claim.runId,
+          detail: '排空回合事件日志并确认落盘',
+          afterReply: true
+        })
         // ── I2.1 终态四步（注释锚点，施工禁止重排）────────────────────────
         // ① 持久提交：batcher.close 等待已接受事件全部落盘（未提交分支与终态同构，I2.4）
         // ② 门禁收口：router.closeTurn 先关闭本回合，再投递
@@ -383,6 +433,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       },
       onBackgroundWait: (wait: TaskBackgroundWait | null) => {
         if (!active()) return
+        deps.runtimeStatus?.syncBackgroundWait(taskId, wait, claim.runId)
         // M3：提供了观察协调器端口时交权（协调器区分 in-turn/post-turn 投影）；否则保留原有默认写入行为
         if (deps.onBackgroundWait) {
           deps.onBackgroundWait(taskId, wait, claim, stamp)
@@ -433,9 +484,27 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         if (!deps.updateIf(taskId, runCondition(claim), { contextUsage: next })) return
         deps.pushTask(taskId)
       },
-      onPermission: (req: PermissionRequest) => durableActive()
-        ? deps.askPermission(taskId, req)
-        : Promise.resolve({ decision: 'deny' as const })
+      onRuntimeHint: (hint: BackendRuntimeHint) => {
+        if (!active()) return
+        // I05 硬红线：适配器轻量提示严禁触碰看门狗活动时间戳，仅推进可观测运行阶段
+        deps.runtimeStatus?.noteBackendHint(taskId, hint, claim.runId)
+      },
+      onPermission: async (req: PermissionRequest) => {
+        if (!durableActive()) return { decision: 'deny' as const }
+        const track = Boolean(deps.runtimeStatus && !isAgentDeckMcpToolName(req.toolName))
+        if (track) {
+          deps.runtimeStatus?.beginPermission(taskId, {
+            runId: claim.runId,
+            detail: req.toolName ? `审批 ${req.toolName}` : req.reason,
+            token: req
+          })
+        }
+        try {
+          return await deps.askPermission(taskId, req)
+        } finally {
+          if (track) deps.runtimeStatus?.endPermission(taskId, { runId: claim.runId, token: req })
+        }
+      }
     }
   }
 }

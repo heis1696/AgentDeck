@@ -31,6 +31,7 @@ export function planThinking(ports: FirstRunTriagePorts, run: FirstRunFrame, pro
 
 export async function routeThinking(ports: FirstRunTriagePorts, run: FirstRunFrame, progress: FirstRunProgress, ctx: FlowContext<RunState>): Promise<void> {
   const { taskId, task, claim } = run
+  ports.runtimeStatus?.setPhase(taskId, 'triage', { runId: claim.runId, detail: '评估任务复杂度与思考强度' })
   const latest = ports.store.get(taskId) ?? task
   const kind: TriageAssessInput['kind'] = latest.parentTaskId
     ? 'delegate'

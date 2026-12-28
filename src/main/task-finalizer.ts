@@ -11,7 +11,8 @@ export class TaskFinalizer {
     private readonly pushTask: (taskId: string) => void,
     private readonly snapshot: (workdir: string) => Promise<{ diff: string; stat: string; snapshot?: TaskGitSnapshot }> = snapshotGitAfter,
     /** 终点端口：终态字段落库后回调（Issue 管线的 settle 单点收尾） */
-    private readonly onTerminal?: (taskId: string, outcome: 'done' | 'failed' | 'cancelled') => void | Promise<void>
+    private readonly onTerminal?: (taskId: string, outcome: 'done' | 'failed' | 'cancelled') => void | Promise<void>,
+    private readonly onPhase?: (taskId: string, phase: 'finalizing_snapshot', expected?: TaskExpectation) => void
   ) {}
 
   /**
@@ -45,6 +46,7 @@ export class TaskFinalizer {
       const finals = events.filter((event) => event.kind === 'final')
       result = finals[finals.length - 1]?.text ?? ''
     }
+    this.onPhase?.(taskId, 'finalizing_snapshot', running)
     const captured = await this.snapshot(task.workdir)
     const current = this.store.get(taskId)
     if (!current || !this.store.matches(taskId, identity)) {

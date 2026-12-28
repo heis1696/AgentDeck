@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskRuntimeDiagnostics, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from './agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
@@ -645,6 +645,8 @@ export interface AgentDeckApi {
     fileDiff: (taskId: string, file: string) => Promise<FileDiffResult>
     /** Optional for compatibility with an older preload during renderer hot updates. */
     mergeToBase?: (taskId: string) => Promise<TaskMergeToBaseResult>
+    /** 按需拉取当前任务深度运行态与卡点诊断快照（热更兼容旧 preload 设为可选）。 */
+    runtimeDiagnostics?: (id: string) => Promise<TaskRuntimeDiagnostics | null>
     onEventsInvalidated: (cb: (taskId: string) => void) => () => void
     onUpdated: (cb: (task: Task) => void) => () => void
     onDeleted: (cb: (id: string) => void) => () => void

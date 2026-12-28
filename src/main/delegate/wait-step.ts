@@ -60,7 +60,14 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       isSettled: (child) => isChildSettled(child.id),
       wakeIf: (ids) => ids.some(isSettledFailure),
       active,
-      onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
+      onWaiting: (live) => {
+        if (live > 0) {
+          const firstActive = [...pendingChildren.keys()].find((id) => !isChildSettled(id)) ?? [...pendingChildren.keys()][0]
+          ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live, ...(firstActive ? { targetId: firstActive } : {}) })
+        } else {
+          return ctx.onWaitEnd?.()
+        }
+      }
     }, ctx.monitorManager ? {
       monitor: {
         manager: ctx.monitorManager,
@@ -102,6 +109,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
     // 落盘失败绝不静默（P0：稀疏树 add 曾整批拒收+调用方无视返回值=成果全丢）：具名
     // 时间线注记 + 回灌报告标记（commitLosses 随下方报告组装进正文），现场保留。
     const commitLosses = new Map<string, string>()
+    ctx.onRuntimePhase?.('collecting_reports', `落盘并归档 ${deliverIds.length} 个子单报告`)
     for (const id of deliverIds) {
       const c = store.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
@@ -194,6 +202,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       if (!fullResult || countCodepoints(fullResult) <= REPORT_INLINE_MAX) continue
       if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       const seq = seqBase + idx + 1
+      ctx.onRuntimePhase?.('summarizing_worker', `生成子单 #${seq} 摘要（${id}）`)
       let turn: BackendTurnResult | null | undefined
       try {
         turn = await ctx.sendChildSummaryTurn?.(id, childSummaryPrompt())
@@ -412,6 +421,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       activeReportSeqs: isEarlyFailureReturn ? [] : roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
     }) ?? ''
     try {
+      ctx.onRuntimePhase?.('delivering_feedback', resultNote)
       const turn = await sendBudgetedDelegateFeedback(rt, {
         channel: isEarlyFailureReturn ? 'delegate_early_fail' : 'delegate',
         boundaryText: resultNote,

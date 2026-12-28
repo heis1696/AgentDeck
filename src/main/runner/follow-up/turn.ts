@@ -30,12 +30,14 @@ function createAbortIfInactive(ports: FollowUpTurnPorts, follow: ClaimedFollowUp
 }
 
 export async function runFollowUpTurn(
-  allPorts: Pick<FollowUpPorts, 'turn' | 'live' | 'resume'>,
+  allPorts: Pick<FollowUpPorts, 'turn' | 'live' | 'resume' | 'runtimeStatus'>,
   follow: ClaimedFollowUp,
   late: LateDelivery,
   failFollowUp: FailFollowUp
 ): Promise<FollowUpTurnResult> {
-  const ports = allPorts.turn
+  const ports = allPorts.turn.runtimeStatus ? allPorts.turn : { ...allPorts.turn, runtimeStatus: allPorts.runtimeStatus }
+  const livePorts = allPorts.live.runtimeStatus ? allPorts.live : { ...allPorts.live, runtimeStatus: allPorts.runtimeStatus }
+  const resumePorts = allPorts.resume.runtimeStatus ? allPorts.resume : { ...allPorts.resume, runtimeStatus: allPorts.runtimeStatus }
   const { taskId, task, message, opts, backend, hostCtx, claim } = follow
   const me = hostCtx.me
   const abortIfInactive = createAbortIfInactive(ports, follow)
@@ -81,6 +83,7 @@ export async function runFollowUpTurn(
     const latest = ports.store.get(taskId) ?? task
     let res: TriageAssessResult
     try {
+      ports.runtimeStatus?.setPhase(taskId, 'triage', { runId: claim.runId, detail: '评估续聊思考强度' })
       const triageRace = await ports.raceFollowUpPrep(claim, ports.triageAssessor({
         prompt: message,
         agentId: latest.agentId,
@@ -119,6 +122,7 @@ export async function runFollowUpTurn(
     resolvedFollowUpThinking = resolveStaticThinking(ports.store.get(taskId) ?? task, me)
   }
   // 1) 内存会话健在：直接续聊（核验既有托管集成树并在需要时按需物化独立集成分支，无法物化时 fail-closed 绝不在错误基线上执行）
+  ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '核验集成工作树基线并刷新上下文' })
   const baselineRace = await ports.raceFollowUpPrep(claim, ports.ensureTaskIntegrationBaseline(taskId, ports.store.get(taskId) ?? task, claim))
   if (!baselineRace.ok) return { ok: false, error: '回合已失效' }
   const baseline = baselineRace.value
@@ -147,6 +151,7 @@ export async function runFollowUpTurn(
   // 换基线判定按别名折叠等价（与 git.ts 路径键同源）：同一目录的大小写/盘符别名写法
   // 不是换基线，误判会每次追问都丢弃内存会话走 resume 重建（白丢会话上下文）
   if (liveSession && (materializedIntegrationTree || (activeTask.workdir && liveWorkdir && !sameWorktreePath(liveWorkdir, activeTask.workdir)))) {
+    ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '切换工作目录，重建后端会话' })
     await ports.closeSession(taskId, runIdentity(claim), true)
     liveSession = undefined
     const afterRebaseCloseAbort = await abortIfInactive()
@@ -155,13 +160,14 @@ export async function runFollowUpTurn(
   // 连接无法证明新回合的归属（没有回合标识且上一回合归属已不可信）：不复用，
   // 关掉它走下面的 resume 重建——隔离连接 + 恢复，而不是猜回调属于谁。
   if (liveSession && !ports.sessionMayOpenNewTurn(liveSession)) {
+    ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '重置隔离会话后恢复续聊' })
     await ports.closeSession(taskId, runIdentity(claim), true)
     liveSession = undefined
     const afterIsolationCloseAbort = await abortIfInactive()
     if (afterIsolationCloseAbort) return afterIsolationCloseAbort
   }
   const turn = { abortIfInactive, late, activeTask, thinking: resolvedFollowUpThinking }
-  const resume = () => runResumeTurn(allPorts.resume, follow, turn)
-  if (liveSession) return await runLiveTurn(allPorts.live, follow, { ...turn, failFollowUp }, liveSession, resume)
+  const resume = () => runResumeTurn(resumePorts, follow, turn)
+  if (liveSession) return await runLiveTurn(livePorts, follow, { ...turn, failFollowUp }, liveSession, resume)
   return await resume()
 }

@@ -12,6 +12,7 @@ import type { ChildWaitTuning } from '../../execution/child-wait'
 import type { FeedbackPipeline } from '../../execution/feedback-pipeline'
 import type { RunFeedbackState } from '../../execution/feedback-store'
 import type { RunClaim } from '../../execution/identity'
+import type { RuntimeStatusTracker } from '../../execution/runtime-status'
 import type { MonitorManager } from '../../execution/monitor'
 import type { InnerCouncilService } from '../../inner-council'
 import type { McpDelegationServer } from '../../mcp-delegation-server'
@@ -22,7 +23,8 @@ import type { InvestigateBatchWake, InvestigateReceipt } from './types'
 
 /** 让出与唤回调度槽，必须成对使用 */
 interface WaitPorts {
-  suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number }): void
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>
+  suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number; targetId?: string; detail?: string }): void
   resumeFromWait(taskId: string, claim: RunClaim): Promise<void>
 }
 
@@ -75,6 +77,7 @@ export interface InvestigateBatchPorts extends WaitPorts, RunPorts {
 
 /** 调查结果回灌 */
 export interface InvestigateTurnPorts extends FeedbackPorts {
+  readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>
   isCurrentRun(claim: RunClaim | undefined): boolean
   readonly store: Pick<TaskStore, 'get' | 'matches'>
   readonly taskScopes: Pick<TaskScopes, 'peek'>

@@ -57,6 +57,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs, type WatchdogReleaseCause } from './execution/execution-kernel'
+import { RuntimeStatusTracker, collectTaskRuntimeDiagnostics, hydrateTaskWithRuntimeStatus, syncSuspendedWaitPhase, type TaskRuntimeDiagnostics } from './execution/runtime-status'
 import { MonitorManager, createSystemMonitorClock, type MonitorSignalPort } from './execution/monitor'
 import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
 import { openTurnSettleMonitor } from './execution/turn-settle-monitor'
@@ -95,7 +96,8 @@ import { isBackgroundWaitEnd, SESSION_DEAD_RE } from './runner/session-end'
 import { resolveStaticThinking, THINKING_LABEL } from './runner/thinking'
 import type { SessionLaunch } from './runner/turn-host'
 
-import { formatUserQuestionAnswer, type UserQuestionSubmitInput } from '../shared/user-question'
+import { type UserQuestionSubmitInput } from '../shared/user-question'
+import { answerUserQuestionFlow } from './runner/follow-up/admission'
 
 // 冻结面：以下符号的 smoke 直连消费以 `./runner` 为准（AGENTS.md 铁律），实现已在批次 1
 // 迁入 src/main/execution/*，这里按原名 re-export——调用方与 smoke 零改动。
@@ -271,6 +273,7 @@ export class TaskRunner {
   private activeTurns = new Map<string, Promise<unknown>>()
   /** 本地回环 Per-Run MCP Server（惰性拉起，服务支持 delegationTransport='mcp' 的后端） */
   private readonly mcpServer = new McpDelegationServer()
+  private readonly runtimeStatus: RuntimeStatusTracker
   /** Run 级回灌状态所有权（按 RunClaim 持有，与 McpDelegationServer 解耦；startIsolatedTurn 同 Run 复用，新 Run 新建，compare-and-delete 防误删） */
   private readonly runFeedbackStates = new Map<string, RunFeedbackState>()
   /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（由主进程注入 userData/reports） */
@@ -287,6 +290,17 @@ export class TaskRunner {
     this.backends = backends
     this.opts = opts
     this.onTaskChanged = onTaskChanged
+    this.runtimeStatus = new RuntimeStatusTracker({
+      // 纯内存 O(1) 归属守卫（严禁在流式热路径访问 store.matches）：
+      // 运行态认领由 kernel.claims 实时维护，延迟自动重试由 retryTimers 维护
+      isRunActive: (id, runId) => this.kernel.claimOf(id)?.runId === runId || this.hasPendingRetry(id),
+      onChanged: (id) => queueMicrotask(() => {
+        if (!this.shuttingDown && this.runtimeStatus.get(id)) {
+          const t = this.store.get(id)
+          if (t && (t.status === 'running' || t.status === 'queued')) this.emitTaskUpdated(t)
+        }
+      })
+    })
     const send = ports.send ?? (() => {})
     const notify = ports.notify ?? (() => {})
     this.ports = {
@@ -457,7 +471,8 @@ export class TaskRunner {
       // 事件批登记（批次 3a EventPump 窄面：revoke=dispose+摘账，forget=仅摘账）
       register: (batcher, taskId) => this.eventPump.register(batcher, taskId),
       revoke: (batcher) => this.eventPump.revoke(batcher),
-      forget: (batcher) => this.eventPump.forget(batcher)
+      forget: (batcher) => this.eventPump.forget(batcher),
+      runtimeStatus: this.runtimeStatus
     })
     // 执行内核先于一切编排组件装配：端口回调引用 runner 编排面（惰性调用，构造期不触发）
     this.kernel = new ExecutionKernel({
@@ -666,6 +681,10 @@ export class TaskRunner {
     }, () => this.opts().permissionTimeoutMs ?? 5 * 60 * 1000, (taskId) => this.workVersion(taskId))
     this.finalizer = new TaskFinalizer(store, (taskId) => this.pushTask(taskId), undefined, (taskId, outcome) => {
       void this.pipeline.settle(taskId, outcome, { actor: 'runner' })
+    }, (taskId, phase, expected) => {
+      const current = this.store.get(taskId)
+      if (!current || (expected && !this.store.matches(taskId, expected))) return
+      this.runtimeStatus.setPhase(taskId, phase, { runId: current.runId, detail: '生成 Git 快照与聚合用量' })
     })
     // Issue 管线：状态/准入/在途/终点的单点裁决。既有在途 Map 以只读源接入（迁移期
     // 兼容，语义零变化）；新机制的在途操作一律走管线账本，不再自建 Map 挂进 isIdle。
@@ -753,6 +772,15 @@ export class TaskRunner {
       monitorManager: this.monitorManager,
       hasPendingRetry: (taskId) => this.hasPendingRetry(taskId)
     })
+    const waitPorts = {
+      runtimeStatus: this.runtimeStatus,
+      suspendForWait: (taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number; targetId?: string; detail?: string }) => this.suspendForWait(taskId, claim, info),
+      resumeFromWait: (taskId: string, claim: RunClaim) => this.resumeFromWait(taskId, claim)
+    }
+    const feedbackPorts = {
+      ensureRunFeedbackState: (claim: RunClaim) => this.ensureRunFeedbackState(claim),
+      createFeedbackPipeline: (taskId: string, session: BackendSession, claim: RunClaim) => this.createFeedbackPipeline(taskId, session, claim)
+    }
     this.investigateBatch = new InvestigateBatch({
       store: this.store,
       taskScopes: this.taskScopes,
@@ -760,8 +788,7 @@ export class TaskRunner {
       childSpawner: this.childSpawner,
       claimOf: (taskId) => this.kernel.claimOf(taskId),
       isCurrentRun: (claim) => this.isCurrentRun(claim),
-      suspendForWait: (taskId, claim, info) => this.suspendForWait(taskId, claim, info),
-      resumeFromWait: (taskId, claim) => this.resumeFromWait(taskId, claim),
+      ...waitPorts,
       note: (taskId, text, expected) => this.note(taskId, text, expected),
       spawnInvestigateChild: (taskId, call) => this.spawnInvestigateChild(taskId, call),
       isInvestigationSettled: (task) => this.isInvestigationSettled(task),
@@ -777,9 +804,9 @@ export class TaskRunner {
       taskScopes: this.taskScopes,
       monitorManager: this.monitorManager,
       mcpServer: this.mcpServer,
+      runtimeStatus: this.runtimeStatus,
       isCurrentRun: (claim) => this.isCurrentRun(claim),
-      ensureRunFeedbackState: (claim) => this.ensureRunFeedbackState(claim),
-      createFeedbackPipeline: (taskId, session, claim) => this.createFeedbackPipeline(taskId, session, claim),
+      ...feedbackPorts,
       currentBatchWait: () => this.onInvestigate ? this.investigateBatch.batchWaitOf(this.onInvestigate) : undefined,
       runInvestigateBatch: (taskId, calls, depth, wait, wake) => this.investigateBatch.runInvestigateBatch(taskId, calls, depth, wait, wake),
       investigate: (input) => this.onInvestigate?.(input),
@@ -792,10 +819,8 @@ export class TaskRunner {
       store: this.store,
       mcpServer: this.mcpServer,
       isCurrentRun: (claim) => this.isCurrentRun(claim),
-      suspendForWait: (taskId, claim, info) => this.suspendForWait(taskId, claim, info),
-      resumeFromWait: (taskId, claim) => this.resumeFromWait(taskId, claim),
-      ensureRunFeedbackState: (claim) => this.ensureRunFeedbackState(claim),
-      createFeedbackPipeline: (taskId, session, claim) => this.createFeedbackPipeline(taskId, session, claim),
+      ...waitPorts,
+      ...feedbackPorts,
       opts: () => this.opts(),
       consultService: () => this.consultService,
       consult: (input) => this.onConsult?.(input)
@@ -805,10 +830,8 @@ export class TaskRunner {
       mcpServer: this.mcpServer,
       isCurrentRun: (claim) => this.isCurrentRun(claim),
       note: (taskId, text, expected) => this.note(taskId, text, expected),
-      suspendForWait: (taskId, claim, info) => this.suspendForWait(taskId, claim, info),
-      resumeFromWait: (taskId, claim) => this.resumeFromWait(taskId, claim),
-      ensureRunFeedbackState: (claim) => this.ensureRunFeedbackState(claim),
-      createFeedbackPipeline: (taskId, session, claim) => this.createFeedbackPipeline(taskId, session, claim),
+      ...waitPorts,
+      ...feedbackPorts,
       innerCouncil: () => this.innerCouncil,
       team: () => this.getTeam?.() ?? [],
       backendOf: (backendId) => this.backends.get(backendId),
@@ -820,10 +843,8 @@ export class TaskRunner {
       childSpawner: this.childSpawner,
       isCurrentRun: (claim) => this.isCurrentRun(claim),
       note: (taskId, text, expected) => this.note(taskId, text, expected),
-      suspendForWait: (taskId, claim, info) => this.suspendForWait(taskId, claim, info),
-      resumeFromWait: (taskId, claim) => this.resumeFromWait(taskId, claim),
-      ensureRunFeedbackState: (claim) => this.ensureRunFeedbackState(claim),
-      createFeedbackPipeline: (taskId, session, claim) => this.createFeedbackPipeline(taskId, session, claim),
+      ...waitPorts,
+      ...feedbackPorts,
       borrowService: () => this.borrowService,
       opts: () => this.opts(),
       resolveTaskFamilyMeta: (task) => this.resolveTaskFamilyMeta(task),
@@ -900,6 +921,7 @@ export class TaskRunner {
       store: this.store,
       runScopes: this.runScopes,
       mcpServer: this.mcpServer,
+      runtimeStatus: this.runtimeStatus,
       opts: () => this.opts(),
       hasInnerCouncil: () => !!this.innerCouncil,
       hasBorrowService: () => !!this.borrowService,
@@ -963,12 +985,27 @@ export class TaskRunner {
         })
       }
     }
+    if (task.status === 'done' || task.status === 'cancelled' || (task.status === 'failed' && !this.hasPendingRetry(task.id))) {
+      this.runtimeStatus.clear(task.id)
+    }
     this.onTaskChanged?.(task)
-    this.ports.send('task:updated', task)
+    this.ports.send('task:updated', this.hydrateTask(task))
   }
   /** 纯派单账变更的窄推送（只发 task:updated，不刷新权限版本、不唤醒接力调度、不结算借调、不触发 onTaskChanged） */
   private emitTaskUpdated(task: Task) {
-    this.ports.send('task:updated', task)
+    this.ports.send('task:updated', this.hydrateTask(task))
+  }
+  hydrateTask(task: Task): Task {
+    return hydrateTaskWithRuntimeStatus(task, this.runtimeStatus, { hasPendingRetry: (id) => this.hasPendingRetry(id) })
+  }
+  getRuntimeDiagnostics(taskId: string): TaskRuntimeDiagnostics | null {
+    return collectTaskRuntimeDiagnostics({
+      taskId, tracker: this.runtimeStatus, getTask: (id) => this.store.get(id), listTasks: () => this.store.list(),
+      activeFlows: () => this.flowEngine.activeFlows(), ledgerEntries: () => this.pipeline.ledgerEntries(),
+      hasSession: (id) => Boolean(this.kernel.sessionOf(id)), hasLaunchHandle: (id) => this.kernel.launchHandles.has(id),
+      hasPendingRetry: (id) => this.hasPendingRetry(id), pendingPermissionCount: (id) => this.permissionBroker.pendingFor(id).length,
+      watchdogSnapshot: (id) => this.kernel.watchdogSnapshot(id), monitorsForTask: (id) => this.monitorManager.findByIdentity({ taskId: id })
+    })
   }
   /** 办公室会话、会议会话及其下属子单一律不盖调度跨度戳、不建派单账 */
   private isDispatchIdentityExempt(task: Task): boolean {
@@ -1186,7 +1223,10 @@ export class TaskRunner {
       return Promise.resolve({ ...(allowOpt ? { optionId: allowOpt.optionId } : {}), decision: 'allow' })
     }
     const workVersion = this.workVersion(taskId)
-    return this.permissionBroker.ask(taskId, { ...req, workVersion }, workVersion)
+    this.runtimeStatus.beginPermission(taskId, { runId: this.kernel.claimOf(taskId)?.runId, detail: req.toolName ? `审批 ${req.toolName}` : req.reason, token: req })
+    return this.permissionBroker.ask(taskId, { ...req, workVersion }, workVersion).finally(() => {
+      this.runtimeStatus.endPermission(taskId, { token: req })
+    })
   }
 
   /** Hash the execution-relevant task snapshot. Status/results are excluded so
@@ -1290,6 +1330,7 @@ export class TaskRunner {
    *  执行态由内核 sweep 按固定次序清；运行级、任务级状态整体释放作用域。
    *  新增状态加成 runner/scopes.ts 的字段即可，不必改这里。 */
   async forget(taskId: string) {
+    this.runtimeStatus.clear(taskId)
     this.disposeEventBatches(taskId)
     const session = this.kernel.sessionOf(taskId)
     const workdir = this.kernel.workdirOf(taskId) ?? ''
@@ -1424,7 +1465,7 @@ export class TaskRunner {
   pumpScheduler(): void { this.scheduler.enqueue() }
 
   /** 领队等待队员/脑内会议期间：同步 Task.suspended 快照并让出调度槽（幂等） */
-  private suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number }): void {
+  private suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number; targetId?: string; detail?: string }): void {
     if (!this.isCurrentRun(claim)) return
     const prev = this.store.get(taskId)?.suspended
     const suspended: TaskSuspendedState = {
@@ -1437,6 +1478,7 @@ export class TaskRunner {
       this.store.updateIf(taskId, runCondition(claim), { suspended })
       this.pushTask(taskId)
     }
+    syncSuspendedWaitPhase(this.runtimeStatus, taskId, claim.runId, info)
     this.scheduler.yieldSlot(taskId)
   }
 
@@ -1444,6 +1486,9 @@ export class TaskRunner {
   private async resumeFromWait(taskId: string, claim: RunClaim): Promise<void> {
     if (this.shuttingDown || !this.isCurrentRun(claim)) return
     if (this.scheduler.isYielded(taskId)) {
+      this.runtimeStatus.setPhase(taskId, 'reclaiming_slot', {
+        runId: claim.runId, detail: '等待恢复调度并发槽位', blocker: { kind: 'slot', label: '等待恢复调度并发槽位', targetId: taskId }, afterReply: true
+      })
       const controller = new AbortController()
       const abort = () => controller.abort()
       const unregister = this.claimWaiters.add(claim.runId, abort)
@@ -2680,6 +2725,7 @@ export class TaskRunner {
           ctx.interrupted = { reason: 'empty-content' }
           return
         }
+        this.runtimeStatus.setPhase(taskId, 'starting', { runId: claim.runId, detail: `启动隔离会话 ${backend.id}` })
         const session = await this.launchSession(claim, {
           task, me, backend, prompt, systemPrompt, mcpEndpoint, extraMcpServers, resumeSessionId,
           cwdTask: task,
@@ -2691,6 +2737,7 @@ export class TaskRunner {
         if (!await this.bindSession(claim, { session, router, generation, workdir: task.workdir })) {
           throw new Error('Task execution is no longer active')
         }
+        this.runtimeStatus.setPhaseIf(taskId, (cur) => !cur || cur.group === 'prepare', 'thinking', { runId: claim.runId, clearReply: true })
         // P-2：同 claim 重装会话后按收编结果重建尚未被委派循环取走的收编等待登记
         this.dispatchRecovery.rehydrateAdoptedSpawnsForRun(taskId, claim)
       },
@@ -2801,6 +2848,11 @@ export class TaskRunner {
       if (this.shuttingDown || idleFired !== undefined || !this.kernel.hasActiveWatchdog(taskId) || !life.accepts(turn.token)) {
         const result = await Promise.race([timeout, settled])
         return result ?? { ok: false, response: '', error: '回合已失效' }
+      }
+      this.runtimeStatus.clearTurnTools(taskId, claim.runId)
+      const curPhase = this.runtimeStatus.get(taskId)?.phase
+      if (curPhase !== 'delivering_feedback' && curPhase !== 'rechecking_relay') {
+        this.runtimeStatus.setPhase(taskId, 'thinking', { runId: claim.runId, clearReply: true })
       }
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
@@ -3040,6 +3092,7 @@ export class TaskRunner {
       flowEngine: this.flowEngine,
       mcpServer: this.mcpServer,
       dispatchRecovery: this.dispatchRecovery,
+      runtimeStatus: this.runtimeStatus,
       opts: () => this.opts(),
       isCurrentRun,
       pushTask,
@@ -3137,9 +3190,12 @@ export class TaskRunner {
         text: `⟳ ${failure.title}：退避 ${Math.round(delayMs / 1000)}s 后自动重试 ${next}/2（${fresh ? '新会话' : '续会话'}）${goalBudget}`
       }, failedRun)
       if (full) this.pushEvent(taskId, full)
-      this.pushTask(taskId)
       const timer = setTimeout(schedule, delayMs)
       this.kernel.armRetryTimer(taskId, timer)
+      this.runtimeStatus.setPhase(taskId, 'retrying', {
+        runId: claim?.runId ?? task.runId, detail: `${failure.title}：约 ${Math.round(delayMs / 1000)}s 后自动重试`, clearReply: true
+      })
+      this.pushTask(taskId)
     } else {
       schedule()
     }
@@ -3347,6 +3403,7 @@ export class TaskRunner {
       },
       kernel: this.kernel,
       dispatchRecovery: this.dispatchRecovery,
+      runtimeStatus: this.runtimeStatus,
       newRunId: (taskId) => this.newRunId(taskId),
       isCurrentRun,
       failTurn: (claim, error, endReason) => this.failTurn(claim, error, endReason),
@@ -3797,6 +3854,7 @@ export class TaskRunner {
     // —— 执行态半部在内核 shutdownExecutionState 单点收口（F2）；runner 只清
     // 自己持有的工作流态与 executor/permissionBroker。
     this.monitorManager.dispose('shutdown')
+    this.runtimeStatus.dispose()
     this.backgroundObserver.clearAll()
     try { this.backgroundTaskStore?.flush() } catch (error) { console.error('[TaskRunner] Failed to flush background task ledger on shutdown', error) }
     this.writeScopes.clear()
@@ -3819,33 +3877,11 @@ export class TaskRunner {
   }
 
   async answerUserQuestion(taskId: string, input: UserQuestionSubmitInput): Promise<{ ok: boolean; error?: string }> {
-    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
-    const task = this.store.get(taskId)
-    if (!task) return { ok: false, error: '任务不存在' }
-    if (task.status === 'running') return { ok: false, error: '任务正在执行中，暂不可提交选项' }
-    const pq = task.pendingQuestion
-    if (!pq || pq.status !== 'pending' || pq.questionId !== input.questionId) return { ok: false, error: '选项栏不存在或已失效' }
-    const expected = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
-    if (input.action === 'cancel') {
-      if (!this.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'cancelled', answeredAt: Date.now() } })) return { ok: false, error: '任务状态已变化' }
-      this.note(taskId, '已跳过选项栏')
-      this.pushTask(taskId)
-      return { ok: true }
-    }
-    let formatted: string
-    try { formatted = formatUserQuestionAnswer(pq, input.answers ?? []) } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    if (!this.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'answered', answeredAt: Date.now(), answers: input.answers } })) return { ok: false, error: '任务状态已变化' }
-    this.pushTask(taskId)
-    let result: { ok: boolean; error?: string }
-    try { result = await this.followUp(taskId, formatted, { wait: false, skipTriage: true }) } catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    if (!result.ok) {
-      const current = this.store.get(taskId)
-      if (current?.pendingQuestion?.questionId === pq.questionId && current.pendingQuestion.status === 'answered') {
-        this.store.updateIf(taskId, { status: current.status, runId: current.runId, executionOwner: current.executionOwner }, { pendingQuestion: pq })
-        this.pushTask(taskId)
-      }
-    }
-    return result
+    return answerUserQuestionFlow({
+      shuttingDown: this.shuttingDown, store: this.store, pushTask: (id) => this.pushTask(id),
+      note: (id, text) => this.note(id, text),
+      followUp: (id, content, opts) => this.followUp(id, content, opts)
+    }, taskId, input)
   }
 
   sessionCount() {

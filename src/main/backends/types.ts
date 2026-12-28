@@ -1,6 +1,6 @@
 // AgentBackend：执行后端适配器接口。
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
-import type { BackgroundTaskKind, ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { BackgroundTaskKind, BackendRuntimeHint, ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
 import type { McpTransport } from '../../shared/extensions'
 export type { PermissionRequest } from '../../shared/contracts'
@@ -177,6 +177,8 @@ export interface BackendSessionEvents {
   onBackgroundWaitStart?: (request: BackgroundWaitMonitorRequest, turn?: BackendTurnStamp) => BackgroundWaitController | undefined
   /** 会话上下文窗口实时占用快照更新（最新单步输入+缓存+输出、模型窗口上限、压缩事件等） */
   onContextUsage?: (usage: ContextUsagePatch, turn?: BackendTurnStamp) => void
+  /** 适配器轻量运行态提示（如回复已出等待进程退出/回调宽限窗）；纯观测投影，严禁触发看门狗续命（I05） */
+  onRuntimeHint?: (hint: BackendRuntimeHint, turn?: BackendTurnStamp) => void
 }
 
 /**
@@ -197,7 +199,8 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
     onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined,
     onMonitorSignal: events.onMonitorSignal ? (signal) => events.onMonitorSignal?.(signal, turn) : undefined,
     onBackgroundWaitStart: events.onBackgroundWaitStart ? (request) => events.onBackgroundWaitStart?.(request, turn) : undefined,
-    onContextUsage: events.onContextUsage ? (usage) => events.onContextUsage?.(usage, turn) : undefined
+    onContextUsage: events.onContextUsage ? (usage) => events.onContextUsage?.(usage, turn) : undefined,
+    onRuntimeHint: events.onRuntimeHint ? (hint) => events.onRuntimeHint?.(hint, turn) : undefined
   }
 }
 

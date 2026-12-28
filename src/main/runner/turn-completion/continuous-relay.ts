@@ -23,6 +23,11 @@ export async function recheckContinuousRelay(ports: CompleteTurnPorts, frame: Tu
   scope.relayRechecked = true
   ports.suspendDelegateSpawns(taskId)
   ports.note(taskId, '本阶段没有接力也没有收官申报，正在核对剩余阶段', expected)
+  ports.runtimeStatus?.setPhase(taskId, 'rechecking_relay', {
+    runId: claim.runId,
+    detail: '持续施工收尾核对，确认继续接力或收官',
+    afterReply: true
+  })
   let sent = false
   const check = await ports.sendTurn(taskId, session, () => {
     if (!needed()) return null

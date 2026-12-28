@@ -21,10 +21,24 @@ export type { ConsultMode, TaskConsultMeta } from './consult'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
 import type { TaskContextUsage } from './context-usage'
+import type { TaskRuntimeStatus } from './runtime-status'
 import { BACKEND_IDS, backendHas, type BackendId } from './backend-capabilities'
 import { isDispatchDecision, type DispatchDecision, type DispatchLedger } from './dispatch-identity'
 export type { ContextAlertTier, ContextBreakdownItem, ContextCompactResult, ContextUsagePatch, ContextWindowSource, TaskContextUsage } from './context-usage'
 export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context-usage'
+export type {
+  BackendRuntimeHint,
+  RuntimeBlocker,
+  RuntimeBlockerKind,
+  RuntimeSilenceState,
+  RuntimeStageDisplaySummary,
+  RuntimeStageGroup,
+  RuntimeStageHistoryEntry,
+  RuntimeStageId,
+  RuntimeStageMeta,
+  TaskRuntimeDiagnostics,
+  TaskRuntimeStatus
+} from './runtime-status'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -812,6 +826,8 @@ export interface Task {
   backgroundWait?: TaskBackgroundWait
   /** 运行期挂起态（领队已派发队员/脑内会议并主动让出并发调度槽、等待回报；非持久态，恢复/终态或重启后自动清空） */
   suspended?: TaskSuspendedState
+  /** 运行期实时阶段与卡点快照（纯内存投影，绝不写入 tasks/index.json、不刷新 Issue.updatedAt，终态自动清空） */
+  runtimeStatus?: TaskRuntimeStatus
   /** zcode 会话 id，用于续聊 */
   sessionId?: string
   /** Stable snapshot of task content used to invalidate stale approvals. */

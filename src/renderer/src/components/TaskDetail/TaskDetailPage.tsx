@@ -144,8 +144,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
   const { rootElapsedNode, rootTokenText } = useRootMeta(rootTask)
   const {
-    currentActivity, lastEventAt, runningWorkersCount, runningCouncil, focusedConsults, runningConsult
+    currentActivity, lastEventAt, runningWorkersCount, activeChildren, focusedCouncils, runningCouncil, focusedConsults, runningConsult, stage
   } = useRunRailInfo({ events, tasks, rootId, councils, consults, focusedTask })
+  const focusedAgentName = agents.find((agent) => agent.id === focusedTask.agentId)?.name
 
   return (
     <ChatResources taskId={focusedTask.id} dockRootId={dockRootId} workdir={previewDirectory(focusedTask) || rootTask.workdir} revision={focusedTask.status} reclaimedDir={worktreeReclaimed(focusedTask) ? focusedTask.worktree?.path : undefined}>
@@ -203,10 +204,26 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
         {showRunRail && (
           <RunRail
-            focusedTask={focusedTask} statusLabel={statusLabel} currentActivity={currentActivity}
-            turns={turns} lastEventAt={lastEventAt} runningWorkersCount={runningWorkersCount}
-            runningCouncil={runningCouncil} handleFocusNode={handleFocusNode} runningConsult={runningConsult}
+            focusedTask={focusedTask}
+            statusLabel={statusLabel}
+            currentActivity={currentActivity}
+            stage={stage}
+            turns={turns}
+            lastEventAt={lastEventAt}
+            runningWorkersCount={runningWorkersCount}
+            activeChildren={activeChildren}
+            focusedCouncils={focusedCouncils}
+            runningCouncil={runningCouncil}
+            handleFocusNode={handleFocusNode}
+            focusedConsults={focusedConsults}
+            runningConsult={runningConsult}
             pinConsultSplit={pinConsultSplit}
+            agentName={focusedAgentName}
+            bgWait={bgWait}
+            bgCompleteBusy={bgCompleteBusy}
+            onCompleteBgWait={bgWait ? handleCompleteBgWait : undefined}
+            stopBusy={interruptBusy}
+            onStopTask={() => (focusedTask.parentTaskId && focusedTask.status === 'running' ? setInterruptOpen(true) : void stopRootTask())}
           />
         )}
 

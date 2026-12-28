@@ -15,6 +15,9 @@ import { planThinking, routeThinking } from './triage'
 export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promise<void> {
   const claimedRun = claimFirstRun(ports.claim, taskId)
   if (!claimedRun) return
+  const claimPorts = ports.claim.runtimeStatus ? ports.claim : { ...ports.claim, runtimeStatus: ports.runtimeStatus }
+  const triagePorts = ports.triage.runtimeStatus ? ports.triage : { ...ports.triage, runtimeStatus: ports.runtimeStatus }
+  const launchPorts = ports.launch.runtimeStatus ? ports.launch : { ...ports.launch, runtimeStatus: ports.runtimeStatus }
   const { task, backend, runId, claim } = claimedRun
   const progress = new FirstRunProgress()
   const failRun = async (error: string | undefined, endReason: BackendTurnEndReason | undefined) => {
@@ -25,7 +28,7 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
   }
   // 认领成功起至 flowEngine.run 之前，任一步抛错都走 failLaunch
   try {
-  const { sessionCollabProtocol, reservedTicket, retryParentRunId } = openFirstRun(ports.claim, claimedRun, progress)
+  const { sessionCollabProtocol, reservedTicket, retryParentRunId } = openFirstRun(claimPorts, claimedRun, progress)
   const runGen = ports.bumpTurnGen(taskId)
   // 本会话的回合路由器：会话级通道只负责把回调交给它，归属判定集中在路由器里
   const localRouter = new SessionTurnRouter()
@@ -86,10 +89,10 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
   // 良性早退（绑定换手/回合失效）用协作中断表达，真错误走流错误路径（关会话+落败
   // +自动重试），外层 finally 映射到流级 onFlowEnd 端口。
   progress.state = { firstTurnPromise: progress.firstTurnState.turnPromise }
-  const needsTriage = planThinking(ports.triage, run, progress)
+  const needsTriage = planThinking(triagePorts, run, progress)
   const nodePorts: ExecutionPorts<RunState> = {
-    routeThinking: (ctx) => routeThinking(ports.triage, run, progress, ctx),
-    start: (ctx) => startFirstRun(ports.launch, run, prompts, progress, ctx),
+    routeThinking: (ctx) => routeThinking(triagePorts, run, progress, ctx),
+    start: (ctx) => startFirstRun(launchPorts, run, prompts, progress, ctx),
     runTurn: async (ctx) => {
       // 首回合由同一哨兵继续护送：长时间无任何进展先停回合再判失败，不再无限等待
       try {
@@ -132,6 +135,9 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
     onFlowEnd: async (_ctx, error) => {
       if (error !== undefined) progress.state.errorEndReason = readTurnEndReason(error)
       progress.sentinel.cancel()
+      if (ports.isCurrentRun(claim)) {
+        ports.runtimeStatus?.setPhase(taskId, 'flushing_events', { runId, detail: '排空事件日志与结束本轮会话' })
+      }
       // 落盘失败不能挡住后面的释放和失败终态
       try { ports.store.flushEvents(taskId) }
       catch (flushErr) { console.error('[TaskRunner] Failed to flush events on flow end', taskId, flushErr) }

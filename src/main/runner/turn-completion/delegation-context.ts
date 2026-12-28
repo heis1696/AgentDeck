@@ -76,6 +76,11 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
     pushEvent: (id, e) => ports.pushEvent(id, e),
     onWaitStart: (info) => ports.suspendForWait(taskId, claim, info),
     onWaitEnd: () => ports.resumeFromWait(taskId, claim),
+    onRuntimePhase: (phase, detail, blocker) => {
+      if (ports.isCurrentRun(claim)) {
+        ports.runtimeStatus?.setPhase(taskId, phase, { runId: claim.runId, detail, blocker })
+      }
+    },
     monitorManager: ports.monitorManager,
     emitHostMonitorEvent: (id, event, exp) => ports.emitHostMonitorEvent(id, event, exp),
     applyReview: (input) => decideChildReview(ports.childReviewPorts(taskId, claim.runId, expected), input),

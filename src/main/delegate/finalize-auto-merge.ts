@@ -63,6 +63,7 @@ export async function autoMergeOnFinalize(rt: DelegationSessionRuntime, mergeTra
       note(`单 #${idx} 状态为 ${c.status}，不自动合入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
       continue
     }
+    ctx.onRuntimePhase?.('integrating_git', `合入单 #${idx} 到目标分支 ${baseBranch}`)
     // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单
     const deliveredExpected = deliveredChildExpectations.get(cid)
     if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {

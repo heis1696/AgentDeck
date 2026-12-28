@@ -135,6 +135,11 @@ export class InvestigateTurn {
       : ''
     const pipeline = this.ports.createFeedbackPipeline(taskId, session, claim)
     const plan = buildInvestigateFeedbackPlan({ reports: registeredReports, noticeBlock, transport })
+    this.ports.runtimeStatus?.setPhase(taskId, 'delivering_feedback', {
+      runId: claim.runId,
+      detail: '回灌只读调查结果，等待领队继续',
+      afterReply: true
+    })
     let delivered: Awaited<ReturnType<FeedbackPipeline['deliver']>>
     try {
       delivered = await pipeline.deliver({

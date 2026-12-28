@@ -59,6 +59,10 @@ export async function beginFollowUpRun(
   try {
     ports.sealInvestigationTask(taskId)
     const { collabProtocol, reservedTicket, feedback } = ports.openClaimedRun(claim, backend, 'reuse')
+    ports.runtimeStatus?.beginRun(taskId, runId, 'preparing', {
+      detail: '认领续聊回合与准备历史上下文',
+      clearReply: true
+    })
     // 只有用户普通续聊算新需求；显式接力与自动化续聊沿用原跨度
     const userSpanStamp = ports.requestSpans.stampFollowUp({ claim, task: claimed, backend, collabProtocol }, {
       newRequest: opts?.origin === 'user' && !wantsHandoff,

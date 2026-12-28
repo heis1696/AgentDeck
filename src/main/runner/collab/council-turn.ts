@@ -27,7 +27,12 @@ export class CouncilTurn {
       const remaining = councilIds.length - ci
       let settled: Awaited<ReturnType<InnerCouncilService['awaitCouncil']>> | undefined
       try {
-        this.ports.suspendForWait(taskId, claim, { reason: 'council', waitingCount: remaining })
+        this.ports.suspendForWait(taskId, claim, {
+          reason: 'council',
+          waitingCount: remaining,
+          targetId: cid,
+          detail: `等待脑内会议（${cid}）纪要（剩余 ${remaining} 场）`
+        })
         settled = await this.ports.innerCouncil()!.awaitCouncil(cid, () => this.ports.isCurrentRun(claim))
       } finally {
         await this.ports.resumeFromWait(taskId, claim)
@@ -131,6 +136,11 @@ export class CouncilTurn {
 
     const pipeline = this.ports.createFeedbackPipeline(taskId, session, claim)
     const plan = buildCouncilFeedbackPlan(councilSpecs, transport)
+    this.ports.runtimeStatus?.setPhase(taskId, 'delivering_feedback', {
+      runId: claim.runId,
+      detail: '回灌脑内会议纪要，等待领队继续',
+      afterReply: true
+    })
     const delivered = await pipeline.deliver({
       channel: 'council',
       boundaryText: host?.roleKind === 'leader' ? '脑内会议纪要已回灌，等待领队继续' : '脑内会议纪要已回灌，等待继续',

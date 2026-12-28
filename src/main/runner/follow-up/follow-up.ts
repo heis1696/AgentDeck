@@ -23,7 +23,8 @@ export async function runFollowUp(
   // A dead live session may fall through to resume. Both paths belong to
   // this one follow-up Run, so initialize its identity exactly once.
   let opened: Awaited<ReturnType<typeof beginFollowUpRun>>
-  try { opened = await beginFollowUpRun(ports.claim, admitted, runId, internalOpts) }
+  const claimPorts = ports.claim.runtimeStatus ? ports.claim : { ...ports.claim, runtimeStatus: ports.runtimeStatus }
+  try { opened = await beginFollowUpRun(claimPorts, admitted, runId, internalOpts) }
   catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
   if (!opened) return { ok: false, error: '任务已开始新的执行，本次追问未生效' }
   const { claim } = opened
@@ -48,6 +49,11 @@ export async function runFollowUp(
     let releaseAgentSlot: (() => void) | undefined
     try {
       if (task.agentId) {
+        if (!ports.isCurrentRun(claim)) return { ok: false, error: '任务等待名额时已取消或执行归属已变更' }
+        ports.runtimeStatus?.setPhase(taskId, 'preparing', {
+          runId: claim.runId,
+          detail: '等待同成员并发槽位'
+        })
         releaseAgentSlot = await ports.acquireFollowUpAgentSlot(task, claim)
         if (!releaseAgentSlot) return { ok: false, error: '任务等待名额时已取消或执行归属已变更' }
       }

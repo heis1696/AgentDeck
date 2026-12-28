@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { CornerDownRight, Pause, Plus, RotateCw, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
+import { describeTaskRuntimeStage, evaluateRuntimeSilence } from '../../../shared/runtime-status'
 import { PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, isParkedQueued, isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
 import { isComposingKey } from '../ui/interaction-center'
 
@@ -113,6 +114,20 @@ export function TabBar({
         const isActive = task.id === activeId
         const suspended = isSuspendedRunning(task)
         const state = taskDisplayStatusLabel(task)
+        const stageSummary = describeTaskRuntimeStage(task)
+        const silence = task.runtimeStatus ? evaluateRuntimeSilence(task.runtimeStatus) : null
+        const stageSubTone = suspended
+          ? 'is-suspended'
+          : silence?.state === 'stalled'
+            ? 'is-stalled'
+            : silence?.state === 'quiet'
+              ? 'is-quiet'
+              : stageSummary?.afterReply
+                ? 'is-after-reply'
+                : ''
+        const stageHover = stageSummary
+          ? `${task.title}${task.parentTaskId ? '（子任务）' : ''} — ${stageSummary.label}${stageSummary.detail ? `：${stageSummary.detail}` : ''}`
+          : `${task.title}${task.parentTaskId ? '（子任务）' : ''}`
         return (
           <div
             key={task.id}
@@ -124,12 +139,17 @@ export function TabBar({
             onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onClose(task.id) } }}
             role="tab"
             aria-selected={isActive}
-            aria-label={`${task.title}（${state}）${index + 1}/${visible.length}`}
+            aria-label={`${task.title}（${suspended ? `${SUSPENDED_RUNNING_LABEL}${stageSummary ? ` · ${stageSummary.shortLabel}` : ''}` : (stageSummary && task.runtimeStatus ? stageSummary.shortLabel : state)}）${index + 1}/${visible.length}`}
             tabIndex={isActive ? 0 : -1}
-            title={`${task.title}${task.parentTaskId ? '（子任务）' : ''}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
+            title={`${stageHover}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
           >
             <span className={`dot dot-${suspended ? 'suspended' : task.status}`} aria-hidden="true" />
             <span className="tab-title">{task.parentTaskId ? <><CornerDownRight size={11} aria-hidden="true" /> </> : ''}{task.title}</span>
+            {!suspended && task.runtimeStatus && stageSummary && (
+              <span className={`tab-stage-sub${stageSubTone ? ` ${stageSubTone}` : ''}`} aria-hidden="true">
+                {stageSummary.shortLabel}
+              </span>
+            )}
             {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}><RotateCw size={11} aria-hidden="true" />{task.attempt}</span>}
             {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? <Pause size={11} aria-hidden="true" /> : '…'}</span>}
             {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}

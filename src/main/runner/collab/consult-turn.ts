@@ -70,6 +70,11 @@ export class ConsultTurn {
     }
     const pipeline = this.ports.createFeedbackPipeline(taskId, session, claim)
     const plan = buildConsultFeedbackPlan(entries, transport)
+    this.ports.runtimeStatus?.setPhase(taskId, 'delivering_feedback', {
+      runId: claim.runId,
+      detail: '回灌咨询回复，等待领队继续',
+      afterReply: true
+    })
     const result = await pipeline.deliver({
       channel: 'consult',
       boundaryText: '咨询回复已回灌，等待继续',
@@ -117,10 +122,62 @@ export class ConsultTurn {
       copyLocation?: 'repo' | 'userdata'
     }> = []
     if (this.ports.consultService()) {
+      const svc = this.ports.consultService()!
       const task = this.ports.store.get(taskId)
+      const syncConsultPhase = () => {
+        if (!this.ports.isCurrentRun(claim)) return
+        const recs = svc.list(taskId)
+        const pendingRecs = recs.filter((r) => r.status === 'pending_confirm')
+        const runningRecs = recs.filter((r) => r.status === 'running')
+        const pendingBatch = svc.listPendingBatches().find((b) => b.parentTaskId === taskId)
+        if (pendingBatch) {
+          const firstPendingRec = pendingRecs[0]
+          this.ports.runtimeStatus?.setPhase(taskId, 'waiting_consult_confirm', {
+            runId: claim.runId,
+            detail: `等待确认 ${pendingBatch.items.length} 项专项咨询`,
+            blocker: {
+              kind: 'consult',
+              label: '等待专项咨询确认',
+              count: pendingBatch.items.length,
+              ...(firstPendingRec ? { targetId: firstPendingRec.id } : {})
+            },
+            afterReply: true
+          })
+          return
+        }
+        if (runningRecs.length > 0) {
+          const first = runningRecs[0]
+          this.ports.runtimeStatus?.setPhase(taskId, 'waiting_consult', {
+            runId: claim.runId,
+            detail: `等待专员 ${first.targetAgentName} 回复`,
+            blocker: { kind: 'consult', label: `等待专员 ${first.targetAgentName} 回复`, count: runningRecs.length, targetId: first.id },
+            afterReply: true
+          })
+        } else if (pendingRecs.length > 0) {
+          const first = pendingRecs[0]
+          this.ports.runtimeStatus?.setPhase(taskId, 'waiting_consult_confirm', {
+            runId: claim.runId,
+            detail: `等待确认咨询 ${first.targetAgentName}`,
+            blocker: { kind: 'consult', label: '等待专项咨询确认', count: pendingRecs.length, targetId: first.id },
+            afterReply: true
+          })
+        }
+      }
+      let syncTimer: ReturnType<typeof setInterval> | undefined
       try {
         this.ports.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
-        answers = await this.ports.consultService()!.executeBatch({
+        if (consultMode === 'confirm') {
+          this.ports.runtimeStatus?.setPhase(taskId, 'waiting_consult_confirm', {
+            runId: claim.runId,
+            detail: `等待确认 ${calls.length} 项专项咨询`,
+            blocker: { kind: 'consult', label: '等待专项咨询确认', count: calls.length },
+            afterReply: true
+          })
+        }
+        syncTimer = setInterval(syncConsultPhase, 200)
+        syncTimer.unref?.()
+        queueMicrotask(syncConsultPhase)
+        answers = await svc.executeBatch({
           sourceTaskId: taskId,
           sourceRunId: claim.runId,
           sourceOwnerToken: claim.owner?.instance,
@@ -133,6 +190,7 @@ export class ConsultTurn {
           isStillActive: () => this.ports.isCurrentRun(claim)
         })
       } finally {
+        if (syncTimer) clearInterval(syncTimer)
         await this.ports.resumeFromWait(taskId, claim)
       }
       if (!this.ports.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }

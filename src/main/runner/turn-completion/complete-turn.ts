@@ -15,6 +15,7 @@ import { createTurnState, type TurnFrame } from './turn-state'
 
 /** Finish one successful turn via TurnCoordinator unified outer action loop (investigate → consult → council → delegate → handoff/conclude_relay). */
 export async function completeTurn(ports: CompleteTurnPorts, taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth: number, meetingTurn: boolean, relayRequested: boolean): Promise<string> {
+  const delegationPorts = ports.delegation.runtimeStatus ? ports.delegation : { ...ports.delegation, runtimeStatus: ports.runtimeStatus }
   const task = ports.store.get(taskId)!
   const expected = runCondition(claim)
   const runState = ports.ensureRunFeedbackState(claim)
@@ -82,7 +83,7 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
     syncTurnFeedback: (responseText) => {
       state.delegationSession?.syncTurnFeedback(responseText)
     },
-    ensureDelegation: (scanTexts) => ensureDelegation(ports.delegation, frame, state, scanTexts),
+    ensureDelegation: (scanTexts) => ensureDelegation(delegationPorts, frame, state, scanTexts),
     absorbPromptActions: (scanTexts, currentFinal) => absorbPromptActions(ports.promptActions, frame, state, scanTexts, currentFinal),
     adoptDelegation: async (scanTexts, latestResponse) => {
       if (!state.delegationSession) {
@@ -126,6 +127,13 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
   if (coordResult.abandoned || !ports.isCurrentRun(claim)) return finalText
   ports.syncTaskRoundsUsed(taskId, claim)
   if (coordResult.parkedForUserQuestion || ports.store.get(taskId)?.pendingQuestion?.status === 'pending') {
+    const pendingQ = ports.store.get(taskId)?.pendingQuestion
+    ports.runtimeStatus?.setPhase(taskId, 'waiting_user_question', {
+      runId: claim.runId,
+      detail: pendingQ?.title || '等待用户在选项栏中选择提交',
+      blocker: { kind: 'question', label: '等待用户回答选项栏', targetId: taskId },
+      afterReply: true
+    })
     ports.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', expected)
   } else {
     const latestTask = ports.store.get(taskId) ?? task

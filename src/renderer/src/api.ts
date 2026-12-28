@@ -714,6 +714,15 @@ export function compactTaskSession(id: string, instructions?: string): Promise<i
     : Promise.resolve({ ok: false, error: '当前运行版本暂不支持压缩上下文，请重启应用以加载新版组件' })
 }
 
+export type { TaskRuntimeDiagnostics, TaskRuntimeStatus } from '../../shared/types'
+
+/** 按需拉取当前任务深度运行态与卡点诊断快照（兼容旧版 preload，缺失或抛错时降级返回 null） */
+export function taskRuntimeDiagnostics(taskId: string): Promise<import('../../shared/types').TaskRuntimeDiagnostics | null> {
+  const fn = bridge?.tasks?.runtimeDiagnostics
+  if (typeof fn !== 'function') return Promise.resolve(null)
+  return fn(taskId).catch(() => null)
+}
+
 const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
 export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
   const fn = bridge?.tasks?.enqueueFollowUp

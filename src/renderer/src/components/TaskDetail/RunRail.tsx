@@ -1,10 +1,18 @@
-// 运行檐：运行 / 排队中的实时状态条。
-import { BrainCircuit, MessageSquare, Users, Wrench } from 'lucide-react'
+// 运行檐：运行 / 排队中的实时阶段状态条与可展开诊断浮层。
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { BrainCircuit, ChevronDown, MessageSquare, Users, Wrench } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
-import { fmtTime } from '../../api'
+import {
+  describeTaskRuntimeStage,
+  evaluateRuntimeSilence,
+  formatRuntimeAge,
+  getRuntimeStageMeta
+} from '../../../../shared/runtime-status'
+import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isParkedQueued, isSuspendedRunning, suspendedDetailLabel } from '../../labels'
 import { ElapsedTime } from '../../ui/ElapsedTime'
-import type { useRunRailInfo } from './useRunRailInfo'
+import { RuntimeDiagnosticsPopover } from './RuntimeDiagnosticsPopover'
+import type { ResolvedRunRailStage, useRunRailInfo } from './useRunRailInfo'
 
 type RunRailInfo = ReturnType<typeof useRunRailInfo>
 
@@ -12,89 +20,252 @@ interface RunRailProps {
   focusedTask: Task
   statusLabel: string
   currentActivity: RunRailInfo['currentActivity']
+  stage?: ResolvedRunRailStage | null
   turns: { length: number }
   lastEventAt: number
   runningWorkersCount: number
+  activeChildren?: Task[]
+  focusedCouncils?: RunRailInfo['focusedCouncils']
   runningCouncil: RunRailInfo['runningCouncil']
   handleFocusNode: (nodeId: string) => void
+  focusedConsults?: RunRailInfo['focusedConsults']
   runningConsult: RunRailInfo['runningConsult']
   pinConsultSplit: (consultId: string, parentTaskId: string, title: string) => void
+  agentName?: string
+  bgWait?: Task['backgroundWait'] | null
+  bgCompleteBusy?: boolean
+  onCompleteBgWait?: () => Promise<void> | void
+  stopBusy?: boolean
+  onStopTask?: () => void
 }
 
 export function RunRail({
-  focusedTask, statusLabel, currentActivity, turns, lastEventAt, runningWorkersCount, runningCouncil, handleFocusNode, runningConsult, pinConsultSplit
+  focusedTask,
+  statusLabel,
+  currentActivity,
+  stage: providedStage,
+  turns,
+  lastEventAt,
+  runningWorkersCount,
+  activeChildren = [],
+  focusedCouncils = [],
+  runningCouncil,
+  handleFocusNode,
+  focusedConsults = [],
+  runningConsult,
+  pinConsultSplit,
+  agentName,
+  bgWait = null,
+  bgCompleteBusy = false,
+  onCompleteBgWait,
+  stopBusy = false,
+  onStopTask
 }: RunRailProps) {
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+
+  // 切换聚焦任务时自动收起浮层，避免诊断面板跨任务串味
+  useEffect(() => {
+    setDiagOpen(false)
+  }, [focusedTask.id])
+
+  // 运行/排队期间每秒 tick 一次本地 now，让「本步 Xs」「静默 Xs」「回复已于 Xs 前输出」实时跳动
+  useEffect(() => {
+    setNow(Date.now())
+    if (focusedTask.status !== 'running' && focusedTask.status !== 'queued') return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [focusedTask.id, focusedTask.status])
+
+  useInteractionLayer<HTMLDivElement>({
+    open: diagOpen,
+    onClose: () => setDiagOpen(false),
+    kind: 'popover',
+    name: 'runtime-diagnostics',
+    closeOnOutside: true,
+    restoreFocusRef: triggerRef,
+    autoFocus: false,
+    layerRef: wrapRef
+  })
+
+  // 允许单测或调用方不显式传 stage 时自行从 focusedTask / currentActivity 兜底合成
+  const resolvedStage = useMemo<ResolvedRunRailStage>(() => {
+    if (providedStage) return providedStage
+    const described = describeTaskRuntimeStage(focusedTask)
+    const phase = described?.phase ?? (currentActivity ? 'tool' : 'thinking')
+    const meta = getRuntimeStageMeta(phase)
+    const since = described?.since || currentActivity?.startedAt || lastEventAt || focusedTask.startedAt || focusedTask.createdAt || now
+    return {
+      phase,
+      group: meta.group,
+      label: described?.label ?? meta.label,
+      shortLabel: meta.shortLabel,
+      ...(described?.detail ? { detail: described.detail } : currentActivity ? { detail: currentActivity.label } : {}),
+      since,
+      lastActivityAt: focusedTask.runtimeStatus?.lastActivityAt || focusedTask.backgroundWait?.lastActivityAt || lastEventAt || since,
+      ...(focusedTask.runtimeStatus?.replyEmittedAt ? { replyEmittedAt: focusedTask.runtimeStatus.replyEmittedAt } : {}),
+      afterReply: Boolean(described?.afterReply),
+      fromRuntimeStatus: Boolean(focusedTask.runtimeStatus)
+    }
+  }, [currentActivity, focusedTask, lastEventAt, now, providedStage])
+
+  const suspended = isSuspendedRunning(focusedTask)
+  const silence = useMemo(
+    () => evaluateRuntimeSilence(
+      {
+        phase: resolvedStage.phase,
+        since: resolvedStage.since,
+        lastActivityAt: resolvedStage.lastActivityAt
+      },
+      now
+    ),
+    [now, resolvedStage.lastActivityAt, resolvedStage.phase, resolvedStage.since]
+  )
+
+  const effectiveSilence = suspended ? 'normal' : silence.state
+  const railToneCls = suspended
+    ? ' is-suspended'
+    : effectiveSilence === 'stalled'
+      ? ' is-stalled'
+      : effectiveSilence === 'quiet'
+        ? ' is-quiet'
+        : focusedTask.status === 'running'
+          ? ' is-live'
+          : ''
+
+  const phaseText = suspended
+    ? (resolvedStage.fromRuntimeStatus ? `${statusLabel} · ${resolvedStage.label}` : statusLabel)
+    : resolvedStage.label
+
+  const detailText = suspended
+    ? (resolvedStage.fromRuntimeStatus && resolvedStage.detail ? resolvedStage.detail : suspendedDetailLabel(focusedTask))
+    : (resolvedStage.detail || currentActivity?.label || '')
+
+  const showToolIcon = !suspended && resolvedStage.phase === 'tool' && Boolean(currentActivity)
+  const showSilenceBadge = !suspended && (effectiveSilence === 'quiet' || effectiveSilence === 'stalled')
+  const firstActiveChild = activeChildren[0]
+
   return (
-    <div className={`run-rail wb-run-rail status-${focusedTask.status}${isSuspendedRunning(focusedTask) ? ' is-suspended' : focusedTask.status === 'running' ? ' is-live' : ''}`} role="status" aria-live="polite">
-      <div className="wb-run-rail-inner">
-        <span className="run-rail-pulse" aria-hidden="true" />
-        <strong className="run-rail-state">{statusLabel}</strong>
-        {isSuspendedRunning(focusedTask) ? (
-          <>
+    <div className="wb-run-rail-host" ref={wrapRef}>
+      <div
+        className={`run-rail wb-run-rail status-${focusedTask.status}${railToneCls}`}
+      >
+        <div className="wb-run-rail-inner">
+          <button
+            ref={triggerRef}
+            type="button"
+            className={`run-rail-trigger${diagOpen ? ' is-open' : ''}`}
+            aria-haspopup="dialog"
+            aria-expanded={diagOpen}
+            title="点击展开实时运行态与卡点诊断"
+            onClick={() => setDiagOpen((open) => !open)}
+          >
+            <span className="run-rail-pulse" aria-hidden="true" />
+            <span className="run-rail-phase-chip run-rail-state" role="status" aria-live="polite">{phaseText}</span>
+            {resolvedStage.afterReply && (
+              <span className="run-rail-after-reply-tag">回复已出</span>
+            )}
+            {detailText && (
+              <span
+                className={`run-rail-detail${showToolIcon ? ' is-activity' : ''}`}
+                title={!suspended && currentActivity ? currentActivity.title : detailText}
+              >
+                {showToolIcon && <Wrench size={11} aria-hidden="true" />}
+                <span>{detailText}</span>
+              </span>
+            )}
+            <ChevronDown size={12} className="run-rail-chevron" aria-hidden="true" />
+          </button>
+
+          <div className="run-rail-meta" aria-live="off">
+            <span className="mono">本步 {formatRuntimeAge(silence.stageElapsedMs)}</span>
+            {showSilenceBadge && (
+              <span className={`run-rail-silence is-${effectiveSilence}`}>
+                {effectiveSilence === 'stalled' ? '停滞' : '静默'} {formatRuntimeAge(silence.silentMs)}
+              </span>
+            )}
             <span className="run-rail-sep" aria-hidden="true">·</span>
-            <span className="run-rail-item is-suspended-detail" title={suspendedDetailLabel(focusedTask)}>
-              {suspendedDetailLabel(focusedTask)}
+            <span>
+              {focusedTask.status === 'running'
+                ? <>总计 <ElapsedTime startedAt={focusedTask.startedAt} endedAt={focusedTask.endedAt} running fallback="0s" /></>
+                : isParkedQueued(focusedTask) ? '等你启动' : '等待调度'}
             </span>
-          </>
-        ) : currentActivity && (
-          <>
             <span className="run-rail-sep" aria-hidden="true">·</span>
-            <span className="run-rail-item is-activity" aria-hidden="true" title={currentActivity.title}>
-              {currentActivity.started && <Wrench size={11} aria-hidden="true" />}
-              {currentActivity.label}
-            </span>
-          </>
-        )}
-        <span className="run-rail-item" aria-hidden="true">
-          {focusedTask.status === 'running'
-            ? <ElapsedTime startedAt={focusedTask.startedAt} endedAt={focusedTask.endedAt} running prefix="已用 " fallback="已用 0s" />
-            : isParkedQueued(focusedTask) ? '等你启动' : '等待调度'}
-        </span>
-        <span className="run-rail-sep" aria-hidden="true">·</span>
-        <span className="run-rail-item">{turns.length} 回合</span>
-        {lastEventAt > 0 && (
-          <>
-            <span className="run-rail-sep" aria-hidden="true">·</span>
-            <span className="run-rail-item" aria-hidden="true">最近事件 {fmtTime(lastEventAt)}</span>
-          </>
-        )}
-        {runningWorkersCount > 0 && (
-          <>
-            <span className="run-rail-sep" aria-hidden="true">·</span>
-            <span className="run-rail-item is-squad" aria-hidden="true">
-              <Users size={11} aria-hidden="true" /> {runningWorkersCount} 队员运行中
-            </span>
-          </>
-        )}
-        {runningCouncil && (
-          <>
-            <span className="run-rail-sep" aria-hidden="true">·</span>
-            <button
-              type="button"
-              className="run-rail-item is-squad"
-              onClick={() => handleFocusNode(`council:${runningCouncil.id}`)}
-              title={`打开脑内会议：${runningCouncil.topic}`}
-            >
-              <BrainCircuit size={11} aria-hidden="true" /> 脑内会议 {runningCouncil.currentRound}/{runningCouncil.plannedRounds}
-            </button>
-          </>
-        )}
-        {runningConsult && (
-          <>
-            <span className="run-rail-sep" aria-hidden="true">·</span>
-            <button
-              type="button"
-              className="run-rail-item is-squad"
-              onClick={() => pinConsultSplit(runningConsult.id, runningConsult.parentTaskId, `咨询 · ${runningConsult.targetAgentName}`)}
-              title={`打开右侧分屏查看向「${runningConsult.targetAgentName}」的专项咨询实况`}
-            >
-              <MessageSquare size={11} aria-hidden="true" />
-              {runningConsult.status === 'pending_confirm' ? `待确认咨询 ${runningConsult.targetAgentName}` : `正在咨询 ${runningConsult.targetAgentName}`}
-            </button>
-          </>
-        )}
+            <span>{turns.length} 回合</span>
+          </div>
+
+          {(runningWorkersCount > 0 || runningCouncil || runningConsult) && (
+            <div className="run-rail-squads">
+              {runningWorkersCount > 0 && (
+                firstActiveChild ? (
+                  <button
+                    type="button"
+                    className="run-rail-item is-squad"
+                    onClick={() => handleFocusNode(firstActiveChild.id)}
+                    title={`查看运行中队员：${firstActiveChild.title}`}
+                  >
+                    <Users size={11} aria-hidden="true" /> {runningWorkersCount} 队员运行中
+                  </button>
+                ) : (
+                  <span className="run-rail-item is-squad" aria-hidden="true">
+                    <Users size={11} aria-hidden="true" /> {runningWorkersCount} 队员运行中
+                  </span>
+                )
+              )}
+              {runningCouncil && (
+                <button
+                  type="button"
+                  className="run-rail-item is-squad"
+                  onClick={() => handleFocusNode(`council:${runningCouncil.id}`)}
+                  title={`打开脑内会议：${runningCouncil.topic}`}
+                >
+                  <BrainCircuit size={11} aria-hidden="true" /> 脑内会议 {runningCouncil.currentRound}/{runningCouncil.plannedRounds}
+                </button>
+              )}
+              {runningConsult && (
+                <button
+                  type="button"
+                  className="run-rail-item is-squad"
+                  onClick={() => pinConsultSplit(runningConsult.id, runningConsult.parentTaskId, `咨询 · ${runningConsult.targetAgentName}`)}
+                  title={`打开右侧分屏查看向「${runningConsult.targetAgentName}」的专项咨询实况`}
+                >
+                  <MessageSquare size={11} aria-hidden="true" />
+                  {runningConsult.status === 'pending_confirm' ? `待确认咨询 ${runningConsult.targetAgentName}` : `正在咨询 ${runningConsult.targetAgentName}`}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <span className="run-rail-bar" aria-hidden="true"><i /></span>
       </div>
-      <span className="run-rail-bar" aria-hidden="true"><i /></span>
+
+      {diagOpen && (
+        <RuntimeDiagnosticsPopover
+          focusedTask={focusedTask}
+          stage={resolvedStage}
+          silenceState={effectiveSilence}
+          silentMs={silence.silentMs}
+          stageElapsedMs={silence.stageElapsedMs}
+          now={now}
+          agentName={agentName}
+          currentActivity={currentActivity}
+          activeChildren={activeChildren}
+          focusedCouncils={focusedCouncils}
+          runningCouncil={runningCouncil}
+          focusedConsults={focusedConsults}
+          runningConsult={runningConsult}
+          bgWait={bgWait ?? (focusedTask.backgroundWait?.tasks?.length ? focusedTask.backgroundWait : null)}
+          bgCompleteBusy={bgCompleteBusy}
+          onCompleteBgWait={onCompleteBgWait}
+          stopBusy={stopBusy}
+          onStopTask={onStopTask}
+          onFocusNode={handleFocusNode}
+          pinConsultSplit={pinConsultSplit}
+          onClose={() => setDiagOpen(false)}
+        />
+      )}
     </div>
   )
 }

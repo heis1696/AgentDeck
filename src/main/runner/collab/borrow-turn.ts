@@ -52,7 +52,37 @@ export class BorrowTurn {
         workspaceKey,
         maxBorrowsPerTask: limit,
         isActive: () => this.ports.isCurrentRun(claim),
-        onStatus: (text) => this.ports.note(taskId, text, expected),
+        onStatus: (text) => {
+          this.ports.note(taskId, text, expected)
+          const svc = this.ports.borrowService()
+          if (text.startsWith('🛂')) {
+            const batch = svc?.listPendingBatches().find((b) => b.parentTaskId === taskId)
+            this.ports.runtimeStatus?.setPhase(taskId, 'waiting_borrow_approval', {
+              runId: claim.runId,
+              detail: text.replace(/^🛂\s*/, ''),
+              blocker: {
+                kind: 'borrow',
+                label: '等待编外借调人工审批',
+                count: batch?.items.length ?? rawCalls.length
+              },
+              afterReply: true
+            })
+          } else if (text.startsWith('⏳')) {
+            const running = svc?.list(taskId).filter((r) => r.status === 'running') ?? []
+            const targetId = running.find((r) => r.childTaskId)?.childTaskId
+            this.ports.runtimeStatus?.setPhase(taskId, 'waiting_borrow', {
+              runId: claim.runId,
+              detail: text.replace(/^⏳\s*/, ''),
+              blocker: {
+                kind: 'borrow',
+                label: `等待 ${running.length || rawCalls.length} 个只读借调子单完成`,
+                count: running.length || rawCalls.length,
+                ...(targetId ? { targetId } : {})
+              },
+              afterReply: true
+            })
+          }
+        },
         onApprovalDecided: (item) => {
           if (!this.ports.isCurrentRun(claim)) return
           const modeLabel = item.mode === 'edit' ? '可改代码' : '只读'
@@ -159,7 +189,13 @@ export class BorrowTurn {
     const soloEditReports: FeedbackReport[] = []
     if (soloEditTasks.length > 0) {
       try {
-        this.ports.suspendForWait(taskId, claim, { reason: 'borrowing', waitingCount: soloEditTasks.length })
+        const firstSoloId = soloEditTasks[0]?.child.id
+        this.ports.suspendForWait(taskId, claim, {
+          reason: 'borrowing',
+          waitingCount: soloEditTasks.length,
+          ...(firstSoloId ? { targetId: firstSoloId } : {}),
+          detail: `等待 ${soloEditTasks.length} 个改代码借调子单完成`
+        })
         const exit = await waitForChildTasks(
           {
             ids: () => soloEditTasks.map((s) => s.child.id),
@@ -281,6 +317,11 @@ export class BorrowTurn {
       reports: registeredReports,
       noticeBlock: noticeSections.join('\n\n'),
       transport: 'mcp'
+    })
+    this.ports.runtimeStatus?.setPhase(taskId, 'delivering_feedback', {
+      runId: claim.runId,
+      detail: boundaryText,
+      afterReply: true
     })
     const delivered = await pipeline.deliver({
       channel: 'borrow',

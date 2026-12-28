@@ -70,6 +70,7 @@ export async function runResumeTurn(
       const resumeSystemPrompt = ports.buildNativeSystemPrompt(activeTask, backend)
       let resumeMcpEndpoint: BackendMcpEndpoint | undefined
       if (hostCtx.transport === 'mcp') {
+        ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '重建本地 MCP 委派端点' })
         const mcpRace = await ports.raceFollowUpPrep(claim, ports.prepareMcpEndpoint(taskId, claim, backend, 'new'))
         if (!mcpRace.ok) {
           benignExit(ctx, '回合已失效')
@@ -90,6 +91,7 @@ export async function runResumeTurn(
       const extraMcpServers = ports.resolveSessionExtraMcp(taskId, activeTask, me, backend, runCondition(claim), false)
       // B4：在真正启动 resume 会话前同步复验迟到调查、领取 H2 凭据并组装最终消息
       const resumeOutboundContent = late.prepareLateDeliveryAndOutbound()
+      ports.runtimeStatus?.setPhase(taskId, 'starting', { runId: claim.runId, detail: `按会话 ${task.sessionId} 恢复 ${backend.id}` })
       const resumeSession = await ports.launchSession(claim, {
         task, me, backend, extraMcpServers,
         prompt: resumeOutboundContent,
@@ -111,6 +113,12 @@ export async function runResumeTurn(
       }
       // P-2：resume 会话启动成功后提交恢复收编（若启动期间首个 MCP 工具已触发，此处幂等跳过）
       ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
+      ports.runtimeStatus?.setPhaseIf(
+        taskId,
+        (cur) => !cur || cur.group === 'prepare',
+        'thinking',
+        { runId: claim.runId, clearReply: true }
+      )
       state.session = resumeSession
     },
     runTurn: async (ctx) => {
@@ -138,6 +146,9 @@ export async function runResumeTurn(
     onFlowEnd: async (ctx, error) => {
       if (error !== undefined) state.errorEndReason = readTurnEndReason(error)
       sentinel.cancel()
+      if (ports.isCurrentRun(claim)) {
+        ports.runtimeStatus?.setPhase(taskId, 'flushing_events', { runId: claim.runId, detail: '排空事件日志与结束本轮会话' })
+      }
       if (error !== undefined) unregisterResume()
       else if (ports.lifecycle(taskId).generation === (state.generation as number)) unregisterResume()
       const router = state.router as SessionTurnRouter | undefined

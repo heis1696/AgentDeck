@@ -126,8 +126,19 @@ export class InvestigateBatch {
       wakeIf: wake?.wakeIf,
       active: () => this.ports.isCurrentRun(claim),
       onWaiting: (live) => {
-        if (live > 0) this.ports.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
-        else return this.ports.resumeFromWait(sourceTaskId, claim)
+        if (live > 0) {
+          const firstActive = spawned.find((item) => {
+            const latest = this.ports.store.get(item.child.id)
+            return !latest || !this.ports.isInvestigationSettled(latest)
+          })?.child.id ?? spawned[0]?.child.id
+          this.ports.suspendForWait(sourceTaskId, claim, {
+            reason: 'investigating',
+            waitingCount: live,
+            ...(firstActive ? { targetId: firstActive } : {})
+          })
+        } else {
+          return this.ports.resumeFromWait(sourceTaskId, claim)
+        }
       },
       onHeartbeat: ({ elapsedMs }) => {
         const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
