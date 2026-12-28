@@ -149,7 +149,8 @@ export const MissionTree = memo(function MissionTree({
       || (node.taskId != null && pinnedSplitId === `task:${node.taskId}`)
       || (node.councilId != null && pinnedSplitId === `council:${node.councilId}`)
       || (node.consultId != null && pinnedSplitId === `consult:${node.consultId}`)
-    const canSplit = node.kind === 'task' || node.kind === 'council_member' || node.kind === 'council' || node.kind === 'consult'
+    // 根节点就是队长本人这张单：主舞台已在展示它，钉到右侧只会自己对照自己
+    const canSplit = node.depth > 0 && (node.kind === 'task' || node.kind === 'council_member' || node.kind === 'council' || node.kind === 'consult')
     const onCaretClick = (event: React.MouseEvent) => { event.stopPropagation(); toggleExpand(node) }
     const icon = node.kind === 'council' ? <BrainCircuit size={13} aria-hidden="true" />
       : node.kind === 'consult' ? <MessageSquare size={13} aria-hidden="true" />
@@ -195,7 +196,7 @@ export const MissionTree = memo(function MissionTree({
             }
           }}
           aria-expanded={hasChildren ? isExpanded : undefined}
-          title={node.kind === 'round' ? node.title : `${node.title}\n点击在主舞台打开 · Shift+点击在右侧分屏对照`}
+          title={node.kind === 'round' || !canSplit ? node.title : `${node.title}\n点击在主舞台打开 · Shift+点击在右侧分屏对照`}
         >
           <button
             type="button"
