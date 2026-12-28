@@ -170,8 +170,108 @@ try {
     getWindow: () => null
   })
   const preview = globalThis.transferHandlers.get('issues:transfer-preview')
-  const run = globalThis.transferHandlers.get('issues:transfer')
+  const commitTransfer = globalThis.transferHandlers.get('issues:transfer')
+  const run = async (event, data) => {
+    const { previewRevision } = await preview(event, data.sourceTaskId)
+    return commitTransfer(event, { ...data, previewRevision })
+  }
   issues.sync(store.list())
+  // Preview is tied to a run even when the source task id stays the same.
+  const race = service.create({ title: 'transfer-race', prompt: 'work', workdir: '', agentId: 'old', continuousRelay: true })
+  const ask = { status: 'pending', questionId: 'race-q', title: '继续吗', createdAt: Date.now(), questions: [{ question: 'Choose', options: [{ label: 'A' }, { label: 'B' }] }] }
+  store.update(race.id, { status: 'running', runId: 'first' })
+  const initial = await preview(null, race.id)
+  store.update(race.id, { runId: 'second' })
+  const request = { sourceTaskId: race.id, targetAgentId: 'new', stopRunning: true, summary: '手写交接' }
+  assert.equal((await commitTransfer(null, { ...request, previewRevision: initial.previewRevision })).ok, false, 'old preview cannot stop replacement Run')
+  assert.equal(store.get(race.id).status, 'running')
+  assert.equal(cancelled.length, 0)
+  store.update(race.id, { status: 'done', pendingQuestion: ask, pendingFollowUps: [{ id: 'm1', content: '保留指令', createdAt: Date.now() }] })
+  const beforeReject = await preview(null, race.id)
+  const originalTransaction = store.transaction.bind(store)
+  let injected = false
+  store.transaction = (fn) => originalTransaction(tx => {
+    if (!injected) {
+      injected = true
+      tx.create({ title: 'replacement', prompt: 'other', backend: 'zcode', workdir: '', issueId: race.issueId, continuesFrom: race.id })
+    }
+    return fn(tx)
+  })
+  try {
+    assert.equal((await commitTransfer(null, { ...request, previewRevision: beforeReject.previewRevision })).ok, false)
+    assert.ok(injected)
+    assert.equal(store.get(race.id).pendingQuestion.status, 'pending', 'rejected transfer preserves question')
+  } finally { store.transaction = originalTransaction }
+  const newer = store.list().find(t => t.continuesFrom === race.id)
+  store.update(newer.id, { status: 'cancelled' })
+  const moved = await run(null, { ...request, startNow: false })
+  assert.ok(moved.ok, moved.error)
+  assert.equal(store.get(race.id).pendingQuestion.status, 'cancelled')
+  assert.equal(store.get(race.id).pendingFollowUps?.length ?? 0, 0)
+  assert.deepEqual(moved.task.pendingQuestion.questions, ask.questions)
+  assert.equal(moved.task.pendingFollowUps[0].id, 'm1')
+  assert.equal(moved.task.continuousRelay, true)
+  assert.equal(moved.task.parked, true)
+  assert.equal((await preview(null, race.id)).latestTaskId, moved.task.id)
+
+  const { createExecutionOwner } = await load('src/main/persistence.ts', 'transfer-owner')
+  const reader = new TaskStore(dir, { recoverRunning: false })
+  assert.equal(reader.get(moved.task.id).pendingQuestion.status, 'pending', 'transferred question survives reopening the store')
+  store.update(moved.task.id, { parked: undefined })
+  assert.equal(reader.claimRun(moved.task.id, { status: 'queued' }, 'early', createExecutionOwner()), undefined,
+    'unanswered transferred work cannot start from a parallel scheduler')
+  store.update(moved.task.id, { parked: true })
+  const answerRunner = new TaskRunner(store, new Map(), () => ({ concurrency: 1, mode: 'direct', notify: false }), () => {})
+  try {
+    const answer = { action: 'submit', questionId: ask.questionId, answers: [{ selected: ['B'] }] }
+    assert.equal((await answerRunner.answerUserQuestion(race.id, answer)).ok, false)
+    assert.equal((await answerRunner.answerUserQuestion(moved.task.id, answer)).ok, true)
+    assert.equal((await answerRunner.answerUserQuestion(moved.task.id, answer)).ok, false)
+    const answered = store.get(moved.task.id)
+    assert.equal(answered.pendingQuestion.status, 'answered')
+    assert.equal(answered.parked, true, 'answers cannot silently start parked work')
+    assert.ok(answered.prompt.includes('Choose') && answered.prompt.includes('B'))
+  } finally { await answerRunner.shutdown() }
+  const old = service.create({ title: 'historical', prompt: 'origin', workdir: '', agentId: 'old' })
+  let tip = old
+  for (let i = 2; i <= 4; i++) {
+    store.update(tip.id, { status: 'done' })
+    tip = service.createHandoffTask({ sourceTaskId: tip.id, issueId: old.issueId, brief: '阶段 ' + i + ' 工作安排', start: 'auto' })
+  }
+  store.update(tip.id, { status: 'failed' })
+  assert.equal((await preview(null, old.id)).latestTaskId, tip.id, 'historical entry can locate current execution in one hop')
+  const originalGet = issues.get.bind(issues)
+  issues.get = id => id === old.issueId ? { ...originalGet(id), taskId: old.id } : originalGet(id)
+  try { assert.equal((await preview(null, tip.id)).ok, true, 'stale projection cannot block the current execution') }
+  finally { issues.get = originalGet }
+  const originalPreview = await preview(null, tip.id)
+  const waiting = service.create({ title: 'waiting', prompt: 'child', workdir: '', parentTaskId: tip.id })
+  const waitingRequest = { sourceTaskId: tip.id, targetAgentId: 'new', startNow: false }
+  assert.equal((await commitTransfer(null, { ...waitingRequest, previewRevision: originalPreview.previewRevision })).ok, false,
+    'a new child invalidates the preview')
+  const ownership = await run(null, waitingRequest)
+  assert.ok(ownership.ok, ownership.error)
+  assert.equal(store.get(waiting.id).parked, true)
+
+  store.update(waiting.id, { parked: undefined })
+  assert.equal(reader.claimRun(waiting.id, { status: 'queued' }, 'late', createExecutionOwner()), undefined,
+    'an old worker cannot be claimed after transfer even if a stale queue writer unparked it')
+  store.update(waiting.id, { parked: true })
+  const qSource = service.create({ title: 'autostart after answer', prompt: 'go', workdir: '', agentId: 'old' })
+  store.update(qSource.id, { status: 'done', pendingQuestion: ask })
+  const qTarget = await run(null, { sourceTaskId: qSource.id, targetAgentId: 'new', startNow: true })
+  assert.ok(qTarget.ok, qTarget.error)
+  assert.ok(!enqueued.includes(qTarget.taskId), 'unanswered transfer is not sent to backend')
+  const launched = []
+  const responder = new TaskRunner(store, new Map(), () => ({ concurrency: 1, mode: 'direct', notify: false }), () => {})
+  responder.enqueue = t => launched.push(t.id)
+  try {
+    const reply = { action: 'submit', questionId: ask.questionId, answers: [{ selected: ['A'] }] }
+    assert.ok((await responder.answerUserQuestion(qTarget.taskId, reply)).ok)
+    assert.equal((await responder.answerUserQuestion(qTarget.taskId, reply)).ok, false)
+    assert.deepEqual(launched, [qTarget.taskId], 'auto transfer queues exactly once after the answer')
+  } finally { await responder.shutdown() }
+
   // Set manual statusOverride = done via valid workflow transitions to verify transfer explicitly reopens Issue
   issues.update(origin.issueId, { status: 'in_progress' })
   issues.update(origin.issueId, { status: 'in_review' })
@@ -248,6 +348,9 @@ try {
     const rStore = new TaskStore(realDir)
     const rIssues = new IssueStore(realDir)
     const rService = new TaskService({ store: rStore, issueStore: rIssues })
+    // Give the preview and transfer time to finish under parallel Git load.
+    // A retry that fires first invalidates the preview, which is a different case.
+    const retryBackoffMs = 1500
     const starts = []
     const makeBackend = (name, failFirst = false) => {
       let calls = 0
@@ -279,7 +382,7 @@ try {
     const realRunner = new TaskRunner(
       rStore,
       backends,
-      () => ({ concurrency: 2, mode: 'direct', notify: false, workerConcurrency: 2, maxRetryAttempts: 2, retryBackoffMs: 120 }),
+      () => ({ concurrency: 2, mode: 'direct', notify: false, workerConcurrency: 2, maxRetryAttempts: 2, retryBackoffMs }),
       (t) => { if (t) rIssues.syncTask(t) }
     )
     realRunner.attachTeam(() => rAgents)
@@ -304,11 +407,12 @@ try {
       await new Promise((r) => setTimeout(r, 20))
     }
     assert.equal(realRunner.hasPendingRetry(failingTask.id), true, 'expected zcode 429 failure to arm retry timer')
-    const transferred = await realTransfer(null, { sourceTaskId: failingTask.id, targetAgentId: 'new', reason: 'zcode 限流' })
-    assert.equal(transferred.ok, true)
+    const realPreview = await globalThis.transferHandlers.get('issues:transfer-preview')(null, failingTask.id)
+    const transferred = await realTransfer(null, { previewRevision: realPreview.previewRevision, sourceTaskId: failingTask.id, targetAgentId: 'new', reason: 'zcode 限流' })
+    assert.equal(transferred.ok, true, transferred.error)
     assert.equal(realRunner.hasPendingRetry(failingTask.id), false, 'transfer must clear pending retry timer on source task')
     // Wait past the retry backoff window to verify old zcode backend is NEVER started a second time
-    await new Promise((r) => setTimeout(r, 350))
+    await new Promise((r) => setTimeout(r, retryBackoffMs + 250))
     assert.deepEqual(starts, ['zcode#1', 'agy#1'], `old backend must not resurrect after transfer; got starts=${JSON.stringify(starts)}`)
     assert.equal(rStore.get(transferred.taskId).status, 'done')
   } finally {
@@ -649,6 +753,388 @@ try {
       assert.equal(meetingTransfer.task.segmentId, undefined, 'P1-29 会议来源转接不生成 segmentId')
     } finally {
       fs.rmSync(tDir, { recursive: true, force: true })
+    }
+  }
+
+  // A8: real TaskStore + TaskRunner + MCP, including a second transfer and restart.
+  {
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-takeover-'))
+    let runner
+    try {
+      const tStore = new TaskStore(tDir)
+      const service = new TaskService({ store: tStore })
+      const source = tStore.create({ title: 'old leader', prompt: 'work', workdir: 'C:/legacy-repo', backend: 'old', agentId: 'old', issueId: 'iss_delivery_a8' })
+      tStore.update(source.id, { status: 'done', runId: 'old-run', endedAt: Date.now() })
+      const createChild = (name, extra = {}) => {
+        const c = tStore.create({ title: name, prompt: 'implement same dispatch', workdir: '', backend: 'worker', agentId: 'W', parentTaskId: source.id, delegateSourceRunId: 'old-run' })
+        tStore.update(c.id, { status: 'done', runId: `child-${name}`, result: `full report ${name}`, endedAt: Date.now(), ...extra })
+        return c
+      }
+      const pending = createChild('pending')
+      const legacy = createChild('legacy')
+      tStore.update(legacy.id, { prompt: '【子任务指令】\n修复 src/a.ts' })
+      const ambiguous = createChild('ambiguous')
+      tStore.update(ambiguous.id, { workdir: 'C:/unknown-delivery' })
+      const lateBefore = createChild('late-before')
+      const lateAfter = createChild('late-after')
+      const rejected = createChild('rejected', { deliveryReview: { verdict: 'fail', childRunId: 'child-rejected', reviewerRunId: 'old-run', at: Date.now() } })
+      const merged = createChild('merged', { worktree: { repoDir: tDir, path: path.join(tDir, 'missing-tree'), branch: 'agentdeck/merged', baseSha: 'abc', createdAt: Date.now(), cleanupStatus: 'retained', mergedIntoBranch: 'main', mergedAt: Date.now() } })
+      const queued = tStore.create({ title: 'queued', prompt: 'queued work', workdir: '', backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-run' })
+      const transferTo = (from, agentId, expectedRevision) => transfer.resolveTransferTask(tStore, {
+        sourceTaskId: from.id, issueId: 'iss_delivery_a8', expectedRunId: from.runId, expectedExecutionOwner: from.executionOwner,
+        ...(expectedRevision ? { expectedRevision } : {}),
+        title: 'successor', prompt: 'continue', workdir: '', agentId, backend: 'mcpfake', handoff: '',
+        transfer: { fromTaskId: from.id, fromBackend: from.backend, toBackend: 'mcpfake', toAgentId: agentId, transferredAt: Date.now() }
+      })
+      const transferState = await load('src/main/transfer-state.ts', 'delivery-transfer-state')
+      const revision = transferState.transferRevision(tStore.get(source.id), transferState.transferTeam(tStore.list(), source.id))
+      tStore.update(pending.id, { gitStat: 'late preview evidence' })
+      assert.equal(transferTo(tStore.get(source.id), 'L1', revision).ok, false, 'late evidence invalidates transfer preview')
+      assert.equal(tStore.list().filter(t => t.continuesFrom === source.id).length, 0)
+      tStore.update(pending.id, { gitStat: undefined })
+      const first = transferTo(tStore.get(source.id), 'L1')
+      assert.equal(first.ok, true)
+      assert.equal(transferTo(tStore.get(source.id), 'L1').task.id, first.task.id, 'repeated transfer reuses successor')
+      assert.equal(tStore.get(source.id).deliveryTransferToTaskId, first.task.id)
+      assert.equal(tStore.get(pending.id).deliveryHandoff.state, 'pending_review')
+      assert.equal(tStore.get(rejected.id).deliveryHandoff.state, 'rejected')
+      assert.equal(tStore.get(merged.id).deliveryHandoff.state, 'merged')
+      assert.equal(tStore.get(queued.id).deliveryHandoff.state, 'quarantined')
+      assert.equal(tStore.get(queued.id).parked, true)
+      assert.equal(tStore.get(pending.id).parentTaskId, source.id)
+      assert.equal(tStore.get(pending.id).delegateSourceRunId, 'old-run')
+      const corrupt = migrateTaskRecord({ ...tStore.get(pending.id), deliveryHandoff: { ...tStore.get(pending.id).deliveryHandoff, childVersion: 'broken' } }, 1)
+      assert.equal(corrupt.deliveryHandoff.state, 'quarantined')
+      assert.match(corrupt.delegateOwnerRunId, /^transfer:/, 'corrupt disposition cannot recover an old owner')
+      tStore.update(lateBefore.id, { result: 'late result before claim' })
+
+      const calls = []
+      const team = [
+        { id: 'L1', name: 'Leader1', role: '领队', backend: 'mcpfake', subordinates: ['W'] },
+        { id: 'L2', name: 'Leader2', role: '领队', backend: 'mcpfake', subordinates: [] },
+        { id: 'W', name: 'Worker', role: '工程师', backend: 'worker' }
+      ]
+      async function call(endpoint, name, args = {}) {
+        const response = await fetch(endpoint.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })
+        const body = await response.json()
+        return { isError: body.result?.isError === true, payload: JSON.parse(body.result.content[0].text) }
+      }
+      const backend = {
+        id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+        async probe() { return { ok: true, detail: 'ok' } },
+        async start({ taskId, mcpEndpoint, events, turn }) {
+          assert.ok(mcpEndpoint.toolNames.includes('agentdeck_read_report'))
+          assert.ok(mcpEndpoint.toolNames.includes('agentdeck_submit_review'))
+          const ctx = await call(mcpEndpoint, 'agentdeck_context')
+          const item = ctx.payload.activeReports.find(r => r.childTaskId === pending.id)
+          assert.ok(item?.reviewable, 'transferred report is available at startup')
+          const full = await call(mcpEndpoint, 'agentdeck_read_report', { seq: item.seq })
+          assert.match(full.payload.content, /full report pending/)
+          if (tStore.get(taskId).agentId === 'L1') {
+            const staleItem = ctx.payload.activeReports.find(r => r.childTaskId === lateAfter.id)
+            assert.ok(staleItem)
+            tStore.update(lateAfter.id, { result: 'late result after report' })
+            const staleContext = await call(mcpEndpoint, 'agentdeck_context')
+            assert.equal(staleContext.payload.activeReports.find(r => r.childTaskId === lateAfter.id)?.reviewable, false, 'late result immediately removes active review eligibility')
+            const staleRead = await call(mcpEndpoint, 'agentdeck_read_report', { seq: staleItem.seq })
+            const staleReview = await call(mcpEndpoint, 'agentdeck_submit_review', { seq: staleItem.seq, verdict: 'pass' })
+            const duplicate = await call(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Worker', prompt: 'implement same dispatch' })
+            const legacyDuplicate = await call(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Worker', prompt: '修复 C:/legacy-repo/src/a.ts' })
+            calls.push({ ctx: ctx.payload, duplicate, legacyDuplicate, staleRead, staleReview })
+          } else {
+            const reviewed = await call(mcpEndpoint, 'agentdeck_submit_review', { seq: item.seq, verdict: 'pass' })
+            const ambiguousItem = ctx.payload.activeReports.find(r => r.childTaskId === ambiguous.id)
+            const ambiguousReviewed = await call(mcpEndpoint, 'agentdeck_submit_review', { seq: ambiguousItem.seq, verdict: 'pass' })
+            const after = await call(mcpEndpoint, 'agentdeck_context')
+            const repeated = await call(mcpEndpoint, 'agentdeck_submit_review', { seq: item.seq, verdict: 'pass' })
+            calls.push({ ctx: ctx.payload, reviewed, ambiguousReviewed, repeated, after: after.payload })
+          }
+          queueMicrotask(() => { events.onEvent({ ts: Date.now(), kind: 'final', text: 'continue' }, turn); events.onTurnEnd({ ok: true, response: 'continue' }, turn) })
+          return { sessionId: `s-${taskId}`, turnScoped: true,
+            async send(_content, nextTurn) { queueMicrotask(() => { events.onEvent({ ts: Date.now(), kind: 'final', text: 'continue' }, nextTurn); events.onTurnEnd({ ok: true, response: 'continue' }, nextTurn) }) },
+            async stop() {}, async close() {} }
+        }
+      }
+      const runTask = async (task) => {
+        runner = new TaskRunner(tStore, new Map([['mcpfake', backend]]), () => ({ concurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+        runner.attachTeam(() => team)
+        runner.attachTaskCreator(service)
+        runner.attachIssueOps({ reviewStatus: () => {} })
+        runner.enqueue(task)
+        const until = Date.now() + 15_000
+        while (Date.now() < until && !['done', 'failed', 'cancelled'].includes(tStore.get(task.id)?.status)) await new Promise(r => setTimeout(r, 25))
+        assert.equal(tStore.get(task.id)?.status, 'done', tStore.get(task.id)?.error)
+        await runner.shutdown()
+        runner = undefined
+      }
+      await runTask(first.task)
+      assert.equal(calls[0].duplicate.isError, true, 'duplicate dispatch is blocked')
+      assert.equal(calls[0].legacyDuplicate.isError, true, 'legacy sanitized dispatch is blocked')
+      assert.equal(calls[0].staleRead.isError, true, 'late result invalidates report')
+      assert.equal(calls[0].staleReview.isError, true, 'late result cannot receive prior review')
+      assert.equal(tStore.get(lateBefore.id).deliveryHandoff.state, 'quarantined')
+      assert.equal(tStore.get(pending.id).deliveryHandoff.state, 'pending_review')
+      const firstRun = tStore.get(first.task.id).runId
+      const second = transferTo(tStore.get(first.task.id), 'L2')
+      assert.equal(second.ok, true, JSON.stringify(second))
+      assert.equal(tStore.get(pending.id).deliveryHandoff.ownerTaskId, second.task.id)
+      assert.equal(tStore.get(lateAfter.id).deliveryHandoff.state, 'quarantined')
+      assert.notEqual(tStore.get(pending.id).delegateOwnerRunId, firstRun)
+      assert.equal(new TaskStore(tDir, { recoverRunning: false }).get(pending.id).deliveryHandoff.ownerTaskId, second.task.id, 'handoff persists across reopen')
+      await runTask(second.task)
+      assert.equal(calls[1].reviewed.isError, false, JSON.stringify(calls[1].reviewed.payload))
+      assert.equal(calls[1].ambiguousReviewed.isError, false)
+      assert.equal(tStore.get(ambiguous.id).deliveryHandoff.state, 'approved', 'unknown workspace remains unresolved')
+      assert.equal(calls[1].repeated.isError, true, 'a delivery cannot be reviewed twice')
+      assert.equal(calls[1].after.activeReports.find(r => r.childTaskId === pending.id)?.reviewable, false, 'reviewed delivery leaves the MCP review window')
+      const child = tStore.get(pending.id)
+      assert.equal(child.deliveryHandoff.state, 'accepted')
+      assert.equal(child.deliveryHandoff.ownerRunId, tStore.get(second.task.id).runId)
+      assert.equal(child.deliveryReview.verdict, 'pass')
+      assert.equal(child.parentTaskId, source.id)
+      assert.equal(child.runId, 'child-pending')
+      assert.equal(tStore.list().filter(t => t.parentTaskId === second.task.id).length, 0, 'old worker is not restarted or duplicated')
+      const third = transferTo(tStore.get(second.task.id), 'L3')
+      assert.equal(third.ok, true)
+      assert.equal(tStore.get(pending.id).deliveryHandoff.state, 'accepted', 'accepted no-Git report is not replayed')
+      const deliveryHelpers = await load('src/main/delivery-handoff.ts', 'delivery-helpers')
+      assert.equal(deliveryHelpers.isUnresolvedTransferredDelivery(tStore.get(pending.id)), false)
+      tStore.update(pending.id, { gitDiff: 'late file evidence' })
+      assert.equal(deliveryHelpers.isUnresolvedTransferredDelivery(tStore.get(pending.id)), true, 'late evidence protects an accepted report')
+    } finally {
+      if (runner) await runner.shutdown()
+      fs.rmSync(tDir, { recursive: true, force: true })
+    }
+  }
+
+  // Prompt transport uses the same delivered-version review gate.
+  {
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-prompt-'))
+    let runner
+    try {
+      const tStore = new TaskStore(tDir)
+      const service = new TaskService({ store: tStore })
+      const source = tStore.create({ title: 'source', prompt: 'work', workdir: '', backend: 'old', agentId: 'old', issueId: 'iss_prompt_delivery' })
+      tStore.update(source.id, { status: 'done', runId: 'old-prompt-run', endedAt: Date.now() })
+      const child = tStore.create({ title: 'old child', prompt: 'work item', workdir: '', backend: 'worker', agentId: 'W', parentTaskId: source.id, delegateSourceRunId: 'old-prompt-run' })
+      tStore.update(child.id, { status: 'done', runId: 'old-child-run', result: 'prompt transport full report', endedAt: Date.now() })
+      const next = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: source.id, issueId: 'iss_prompt_delivery', expectedRunId: 'old-prompt-run', title: 'new', prompt: 'continue', workdir: '',
+        agentId: 'L', backend: 'promptfake', handoff: '',
+        transfer: { fromTaskId: source.id, fromBackend: 'old', toBackend: 'promptfake', toAgentId: 'L', transferredAt: Date.now() }
+      })
+      assert.equal(next.ok, true)
+      let feedback = ''
+      const backend = { id: 'promptfake', label: 'Prompt', supportsResume: true, delegationTransport: 'prompt',
+        async probe() { return { ok: true } },
+        async start({ events, turn }) {
+          queueMicrotask(() => { events.onEvent({ ts: Date.now(), kind: 'final', text: 'continue' }, turn); events.onTurnEnd({ ok: true, response: 'continue' }, turn) })
+          return { sessionId: 'prompt-session', turnScoped: true,
+            async send(content, nextTurn) {
+              feedback = content
+              const response = '<review of="#2" verdict="pass" note="checked"/>'
+              queueMicrotask(() => { events.onEvent({ ts: Date.now(), kind: 'final', text: response }, nextTurn); events.onTurnEnd({ ok: true, response }, nextTurn) })
+            }, async stop() {}, async close() {} }
+        }
+      }
+      runner = new TaskRunner(tStore, new Map([['promptfake', backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [{ id: 'L', name: 'Leader', role: '领队', backend: 'promptfake', subordinates: ['W'] }, { id: 'W', name: 'Worker', role: '工程师', backend: 'worker' }])
+      runner.attachTaskCreator(service)
+      runner.attachIssueOps({ reviewStatus: () => {} })
+      runner.enqueue(next.task)
+      const until = Date.now() + 15_000
+      while (Date.now() < until && !['done', 'failed', 'cancelled'].includes(tStore.get(next.task.id)?.status)) await new Promise(r => setTimeout(r, 25))
+      assert.equal(tStore.get(next.task.id)?.status, 'done', tStore.get(next.task.id)?.error)
+      assert.match(feedback, /prompt transport full report/)
+      assert.equal(tStore.get(child.id).deliveryHandoff.state, 'accepted')
+      assert.equal(tStore.get(child.id).deliveryReview.verdict, 'pass')
+    } finally {
+      if (runner) await runner.shutdown()
+      fs.rmSync(tDir, { recursive: true, force: true })
+    }
+  }
+
+  // Real Git integration: pending delivery is gated, pass applies exactly once.
+  {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-git-'))
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-git-store-'))
+    const tree = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-child-tree-'))
+    const tree2 = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-partial-tree-'))
+    const tree3 = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-drift-tree-'))
+    const tree4 = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-manual-tree-'))
+    const tree5 = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-dirty-tree-'))
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: { ...process.env,
+      GIT_AUTHOR_EMAIL: 'smoke@example.invalid', GIT_COMMITTER_EMAIL: 'smoke@example.invalid', GIT_AUTHOR_NAME: 'Smoke', GIT_COMMITTER_NAME: 'Smoke' } }).trim()
+    try {
+      const [auto, { createExecutionOwner }, { decideChildReview }, { applyDelivery }] = await Promise.all([
+        load('src/main/auto-merge.ts', 'delivery-auto-merge'), load('src/main/persistence.ts', 'delivery-persistence'), load('src/main/child-review.ts', 'delivery-child-review'), load('src/main/git-ui/delivery-apply.ts', 'delivery-apply')
+      ])
+      git(repo, 'init', '-q', '-b', 'main')
+      git(repo, 'config', 'user.email', 'smoke@example.invalid')
+      git(repo, 'config', 'user.name', 'Smoke')
+      fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n')
+      git(repo, 'add', 'base.txt')
+      git(repo, 'commit', '-qm', 'base')
+      const base = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/delivery-test', tree)
+      fs.writeFileSync(path.join(tree, 'delivery.txt'), 'once\n')
+      git(tree, 'add', 'delivery.txt')
+      git(tree, 'commit', '-qm', 'delivery')
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/delivery-partial', tree2)
+      fs.writeFileSync(path.join(tree2, 'partial.txt'), 'partial\n')
+      git(tree2, 'add', 'partial.txt')
+      git(tree2, 'commit', '-qm', 'partial')
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/delivery-drift', tree3)
+      fs.writeFileSync(path.join(tree3, 'drift.txt'), 'original\n')
+      git(tree3, 'add', 'drift.txt')
+      git(tree3, 'commit', '-qm', 'original')
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/delivery-manual', tree4)
+      fs.writeFileSync(path.join(tree4, 'manual-a.txt'), 'manual a\n')
+      fs.writeFileSync(path.join(tree4, 'manual-b.txt'), 'manual b\n')
+      git(tree4, 'add', 'manual-a.txt', 'manual-b.txt')
+      git(tree4, 'commit', '-qm', 'manual')
+      const manualHead = git(tree4, 'rev-parse', 'HEAD')
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/delivery-dirty', tree5)
+      fs.writeFileSync(path.join(tree5, 'dirty-source.txt'), 'committed\n')
+      git(tree5, 'add', 'dirty-source.txt')
+      git(tree5, 'commit', '-qm', 'dirty source')
+      const tStore = new TaskStore(dataDir)
+      const source = tStore.create({ title: 'source', prompt: 'work', workdir: repo, backend: 'old', issueId: 'iss_git_delivery' })
+      tStore.update(source.id, { status: 'done', runId: 'old-git-run', endedAt: Date.now(),
+        integration: { mode: 'fallback_conflict', branch: 'agentdeck/task-old', targetBranch: 'main', pendingBranches: ['agentdeck/unresolved'], retryHeads: { 'agentdeck/unresolved': base } } })
+      const child = tStore.create({ title: 'git child', prompt: 'git work', workdir: tree, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-git-run' })
+      tStore.update(child.id, { status: 'done', runId: 'child-git-run', result: 'git delivery', endedAt: Date.now(),
+        worktree: { ownerTaskId: child.id, repoDir: repo, path: tree, branch: 'agentdeck/delivery-test', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' } })
+      const partial = tStore.create({ title: 'partial child', prompt: 'partial work', workdir: tree2, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-git-run' })
+      tStore.update(partial.id, { status: 'done', runId: 'child-partial-run', result: 'partial delivery', endedAt: Date.now(),
+        integration: { mode: 'fallback_dirty', pendingBranches: ['agentdeck/missing-nested'] },
+        worktree: { ownerTaskId: partial.id, repoDir: repo, path: tree2, branch: 'agentdeck/delivery-partial', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' } })
+      const drift = tStore.create({ title: 'drift child', prompt: 'drift work', workdir: tree3, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-git-run' })
+      tStore.update(drift.id, { status: 'done', runId: 'child-drift-run', result: 'original report', endedAt: Date.now(),
+        worktree: { ownerTaskId: drift.id, repoDir: repo, path: tree3, branch: 'agentdeck/delivery-drift', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' } })
+      const manual = tStore.create({ title: 'manual child', prompt: 'manual work', workdir: tree4, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-git-run' })
+      tStore.update(manual.id, { status: 'done', runId: 'child-manual-run', result: 'manual report', endedAt: Date.now(),
+        worktree: { ownerTaskId: manual.id, repoDir: repo, path: tree4, branch: 'agentdeck/delivery-manual', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' } })
+      const dirty = tStore.create({ title: 'dirty child', prompt: 'dirty work', workdir: tree5, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-git-run' })
+      tStore.update(dirty.id, { status: 'done', runId: 'child-dirty-run', result: 'dirty report', endedAt: Date.now(),
+        worktree: { ownerTaskId: dirty.id, repoDir: repo, path: tree5, branch: 'agentdeck/delivery-dirty', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' } })
+      const xfer = transfer.resolveTransferTask(tStore, { sourceTaskId: source.id, issueId: 'iss_git_delivery', expectedRunId: 'old-git-run',
+        title: 'next', prompt: 'continue', workdir: repo, agentId: 'new', backend: 'new', handoff: '',
+        transfer: { fromTaskId: source.id, fromBackend: 'old', toBackend: 'new', toAgentId: 'new', transferredAt: Date.now() } })
+      assert.equal(xfer.ok, true)
+      assert.deepEqual(xfer.task.integration.pendingBranches, ['agentdeck/unresolved'])
+      assert.equal(xfer.task.deliveryIntegrationNeedsReview, true)
+      const ports = { store: tStore, note() {}, pushTask() {} }
+      const staleMerge = await auto.mergeTaskIntegrationToBase(ports, source.id)
+      assert.equal(staleMerge.ok, false)
+      assert.match(staleMerge.error, /已转接/)
+      const autoRetry = await auto.mergeTaskIntegrationToBase(ports, xfer.task.id, { auto: { branches: ['agentdeck/unresolved'] } })
+      assert.equal(autoRetry.ok, false)
+      assert.match(autoRetry.error, /重新核对/)
+      const owner = createExecutionOwner()
+      const claimed = tStore.claimRun(xfer.task.id, { status: 'queued' }, 'new-git-run', owner)
+      assert.ok(claimed)
+      assert.equal(tStore.get(drift.id).deliveryHandoff.sourceHead, git(tree3, 'rev-parse', 'HEAD'))
+      fs.writeFileSync(path.join(tree3, 'drift.txt'), 'changed after transfer\n')
+      git(tree3, 'add', 'drift.txt')
+      git(tree3, 'commit', '-qm', 'late change')
+      const staleSourceReview = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: drift.id, seq: 3, verdict: 'pass', expected: { status: 'done', runId: 'child-drift-run', delegateOwnerRunId: 'new-git-run' } })
+      assert.equal(staleSourceReview.ok, false, 'changed source commit cannot be reviewed')
+      const manualReview = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: manual.id, seq: 4, verdict: 'pass', expected: { status: 'done', runId: 'child-manual-run', delegateOwnerRunId: 'new-git-run' } })
+      assert.equal(manualReview.ok, true)
+      const manualPorts = { store: tStore, issueStore: { get() {} }, runner: {}, output: { record() {}, async backup(_root, _kind, patch) { const file = path.join(dataDir, 'backup.patch'); fs.writeFileSync(file, patch); return file } } }
+      const manualCtx = { repoDir: repo, gitDir: path.join(repo, '.git') }
+      const applyFile = file => applyDelivery(manualPorts, manualCtx, { taskId: manual.id, dir: repo, branch: 'agentdeck/delivery-manual', mode: 'merge', files: [file], expectedBaseSha: base, expectedSnapshotSha: manualHead })
+      const activeManual = await applyFile('manual-a.txt')
+      assert.equal(activeManual.ok, false, 'manual apply waits for the owner run to stop')
+      const leaderExpected = { status: 'running', runId: 'new-git-run', executionOwner: claimed.executionOwner }
+      const childExpected = { status: 'done', runId: 'child-git-run', delegateOwnerRunId: 'new-git-run' }
+      const tracker = new auto.RunBaseMergeTracker(xfer.task.id, 'new-git-run')
+      const input = { leaderTaskId: xfer.task.id, childId: child.id, seq: 1, expectedLeader: leaderExpected, expectedChild: childExpected, trigger: 'review_pass', isActive: () => tStore.matches(xfer.task.id, leaderExpected) }
+      fs.writeFileSync(path.join(tree5, 'late-untracked.txt'), 'preserve\n')
+      const dirtyReview = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: dirty.id, seq: 5, verdict: 'pass', expected: { status: 'done', runId: 'child-dirty-run', delegateOwnerRunId: 'new-git-run' } })
+      assert.equal(dirtyReview.ok, true)
+      const dirtyMerge = await auto.mergeChildToBase(ports, tracker, { ...input, childId: dirty.id, seq: 5, expectedChild: dirtyReview.expected })
+      assert.equal(dirtyMerge.status, 'failed', 'uncommitted source work is not silently ignored')
+      assert.equal(tStore.get(dirty.id).deliveryHandoff.state, 'quarantined')
+      assert.equal(fs.readFileSync(path.join(tree5, 'late-untracked.txt'), 'utf8'), 'preserve\n')
+      assert.equal(fs.existsSync(path.join(repo, 'dirty-source.txt')), false)
+      const blocked = await auto.mergeChildToBase(ports, tracker, input)
+      assert.equal(blocked.status, 'failed')
+      assert.equal(fs.existsSync(path.join(repo, 'delivery.txt')), false)
+      const review = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: child.id, seq: 1, verdict: 'pass', expected: childExpected })
+      assert.equal(review.ok, true)
+      input.expectedChild = review.expected
+      assert.equal(tStore.get(child.id).deliveryHandoff.targetHead, base)
+      const reviewedTarget = git(repo, 'branch', '--show-current')
+      git(repo, 'switch', '-qc', 'different-target')
+      const staleTarget = await auto.mergeChildToBase(ports, new auto.RunBaseMergeTracker(xfer.task.id, 'new-git-run'), input)
+      assert.equal(staleTarget.status, 'failed')
+      assert.match(staleTarget.message, /基线/)
+      assert.equal(fs.existsSync(path.join(repo, 'delivery.txt')), false, 'changed review target refuses writes')
+      git(repo, 'switch', '-q', reviewedTarget)
+      const applied = await auto.mergeChildToBase(ports, tracker, input)
+      assert.equal(applied.status, 'merged', JSON.stringify(applied))
+      assert.equal(fs.readFileSync(path.join(repo, 'delivery.txt'), 'utf8'), 'once\n')
+      assert.equal(tStore.get(child.id).deliveryHandoff.state, 'merged')
+      const replay = await auto.mergeChildToBase(ports, tracker, input)
+      assert.equal(replay.status, 'failed')
+      assert.equal(fs.readFileSync(path.join(repo, 'delivery.txt'), 'utf8'), 'once\n')
+      const partialExpected = { status: 'done', runId: 'child-partial-run', delegateOwnerRunId: 'new-git-run' }
+      const partialReview = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: partial.id, seq: 2, verdict: 'pass', expected: partialExpected })
+      assert.equal(partialReview.ok, true)
+      const partialInput = { ...input, childId: partial.id, seq: 2, expectedChild: partialReview.expected }
+      const partialResult = await auto.mergeChildToBase(ports, tracker, partialInput)
+      assert.equal(partialResult.status, 'failed')
+      assert.equal(fs.readFileSync(path.join(repo, 'partial.txt'), 'utf8'), 'partial\n')
+      assert.equal(tStore.get(partial.id).deliveryHandoff.state, 'quarantined')
+      assert.equal((await auto.mergeChildToBase(ports, tracker, partialInput)).status, 'failed', 'partial application cannot be replayed')
+      assert.equal(tStore.get(xfer.task.id).deliveryIntegrationNeedsReview, true)
+      tStore.update(xfer.task.id, { status: 'done', endedAt: Date.now() })
+      const racingPorts = { ...manualPorts, output: { ...manualPorts.output, async backup(root, kind, patch) {
+        tStore.update(manual.id, { result: 'late result during apply' })
+        return manualPorts.output.backup(root, kind, patch)
+      } } }
+      const racedApply = await applyDelivery(racingPorts, manualCtx, { taskId: manual.id, dir: repo, branch: 'agentdeck/delivery-manual', mode: 'merge', files: ['manual-a.txt'], expectedBaseSha: base, expectedSnapshotSha: manualHead })
+      assert.equal(racedApply.ok, false, 'late delivery version blocks file application')
+      assert.equal(fs.existsSync(path.join(repo, 'manual-a.txt')), false)
+      tStore.update(manual.id, { result: 'manual report' })
+      const firstFile = await applyFile('manual-a.txt')
+      assert.equal(firstFile.ok, true, JSON.stringify(firstFile))
+      assert.equal(fs.readFileSync(path.join(repo, 'manual-a.txt'), 'utf8'), 'manual a\n')
+      assert.equal(tStore.get(manual.id).deliveryHandoff.state, 'quarantined')
+      const ended = tStore.get(xfer.task.id)
+      const again = transfer.resolveTransferTask(tStore, { sourceTaskId: ended.id, issueId: 'iss_git_delivery', expectedRunId: ended.runId, expectedExecutionOwner: ended.executionOwner,
+        title: 'next again', prompt: 'continue', workdir: repo, agentId: 'third', backend: 'new', handoff: '',
+        transfer: { fromTaskId: ended.id, fromBackend: 'new', toBackend: 'new', toAgentId: 'third', transferredAt: Date.now() } })
+      assert.equal(again.ok, true, JSON.stringify(again))
+      tStore.update(again.task.id, { status: 'done', runId: 'third-run', endedAt: Date.now() })
+      const secondFile = await applyFile('manual-b.txt')
+      assert.equal(secondFile.ok, true, JSON.stringify(secondFile))
+      assert.equal(fs.readFileSync(path.join(repo, 'manual-b.txt'), 'utf8'), 'manual b\n')
+      const beforeReplay = fs.statSync(path.join(repo, 'manual-a.txt'), { bigint: true }).mtimeNs
+      const againFirst = await applyFile('manual-a.txt')
+      assert.equal(againFirst.ok, true, JSON.stringify(againFirst))
+      assert.equal(fs.statSync(path.join(repo, 'manual-a.txt'), { bigint: true }).mtimeNs, beforeReplay, 'manual replay does not rewrite an applied file')
+      assert.equal(tStore.get(child.id).deliveryHandoff.state, 'merged')
+      assert.equal(tStore.get(partial.id).deliveryHandoff.state, 'quarantined')
+      const late = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: partial.id, seq: 2, verdict: 'pass', expected: partialExpected })
+      assert.equal(late.ok, false, 'late prior leader review is refused')
+    } finally {
+      fs.rmSync(tree5, { recursive: true, force: true })
+      fs.rmSync(tree4, { recursive: true, force: true })
+      fs.rmSync(tree3, { recursive: true, force: true })
+      fs.rmSync(tree2, { recursive: true, force: true })
+      fs.rmSync(tree, { recursive: true, force: true })
+      fs.rmSync(repo, { recursive: true, force: true })
+      fs.rmSync(dataDir, { recursive: true, force: true })
     }
   }
 

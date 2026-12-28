@@ -3317,6 +3317,12 @@ html:root .agent-picker-menu {
   color: var(--text-faint);
   font-size: var(--text-micro);
 }
+.wb-relay-meta-line {
+  padding: 1px 4px 3px;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
 /* ---- 极窄轨：订阅配额小窗快捷图标按钮（rail-theme-btn 上方，34×34 同规格） ---- */
 .rail-widget-btn {
   position: relative;

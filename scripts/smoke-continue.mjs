@@ -1,6 +1,6 @@
 // 阶段接力冒烟（AGENT-PROFILES-PLAN Phase 5）：
 // <continue> 硬切——同 issue 新 run、新会话，简报为唯一携带物。
-// 覆盖：parked/auto 两种启动、多源解析（标记只在流式来源）、护栏（自继链上限、
+// 覆盖：parked/auto 两种启动、多源解析（标记只在流式来源）、护栏（长链接力、
 // 委派子任务禁用）、标记不外漏、结果指向行。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
@@ -116,10 +116,9 @@ assert(succA?.agentId === 'L' && succA?.backend === 'lead', '场景 A：继承 a
 assert(succA?.continuesFrom === a.id, '场景 A：continuesFrom 指向前一阶段')
 assert(store.get(a.id).result.includes('阶段接力') && !store.get(a.id).result.includes('<continue'), '场景 A：结果含指向行、无标记外漏')
 
-// 场景 B：auto 接力 + 自继链上限护栏
-// 预置 8 个 handoff 任务把预算耗尽
+// 场景 B：已有 8 次接力仍可建单，使用记录队列的宿主避免无限重复模拟回复
 for (let i = 0; i < 8; i++) {
-  const t = store.create({ title: `h${i}`, prompt: 'x', workdir: '', backend: 'lead', agentId: 'L', issueId: 'iss_B', trigger: 'handoff' })
+  const t = store.create({ title: `h${i}`, prompt: 'x', workdir: '', backend: 'lead', agentId: 'L', issueId: 'iss_B', trigger: 'handoff', parked: true })
   created.push(t.id)
 }
 const autoText = '本阶段完成。<continue start="auto">下一阶段：继续推进</continue>'
@@ -127,8 +126,8 @@ const runnerB = new TaskRunner(store, new Map([['lead', continueBackend('lead', 
 runnerB.attachTeam(() => team)
 runnerB.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
   const source = store.get(sourceTaskId)
-  const t = store.create({ title: '▶ ' + brief.slice(0, 20), prompt: brief, workdir: source.workdir, backend: source.backend, agentId: source.agentId, issueId, trigger: 'handoff' })
-  runnerB.enqueue(store.get(t.id))
+  const t = store.create({ title: '▶ ' + brief.slice(0, 20), prompt: brief, workdir: source.workdir, backend: source.backend, agentId: source.agentId, issueId, trigger: 'handoff', continuesFrom: sourceTaskId, parked: true })
+  created.push(t.id)
   return store.get(t.id)
 })
 const b = store.create({ title: '阶段一 B', prompt: '干活', workdir: '', backend: 'lead', agentId: 'L' })
@@ -138,8 +137,8 @@ const t1 = Date.now()
 while (Date.now() - t1 < 15000 && store.get(b.id)?.status !== 'done') await new Promise((r) => setTimeout(r, 100))
 assert(store.get(b.id)?.status === 'done', '场景 B：任务 done')
 const events = store.readEvents(b.id).map((e) => e.text ?? '').join('\n')
-assert(events.includes('阶段接力已达上限'), '场景 B：自继链 ≥8 被拒绝（事件留痕）')
-assert(!store.list().some((t) => t.issueId === 'iss_B' && t.trigger === 'handoff' && t.title.startsWith('▶')), '场景 B：拒绝后未创建后继')
+assert(events.includes('阶段接力') && events.includes('排队'), '场景 B：第九次接力成功留痕')
+assert(store.list().filter((t) => t.issueId === 'iss_B' && t.trigger === 'handoff' && t.title.startsWith('▶')).length === 1, '场景 B：唯一后继')
 
 // 场景 C：委派子任务（parentTaskId）输出 continue —— 被忽略
 const runnerC = new TaskRunner(store, new Map([['wrk', continueBackend('wrk', '子任务完成。<continue start="auto">想接力</continue>', '')]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }), () => {})
@@ -314,6 +313,9 @@ const phaseBackend = {
       const persisted = JSON.parse(fs.readFileSync(path.join(chainDir, 'tasks/tasks.json'), 'utf8'))
       predecessorStates.push([chainStore.get(current.continuesFrom)?.status, persisted.tasks.find((task) => task.id === current.continuesFrom)?.status])
     }
+    // A changed phase number or an assistant's assertion alone isn't evidence.
+    if (launches === 2) events.onEvent({ ts: Date.now(), kind: 'tool', text: 'Edit',
+      data: { phase: 'result', toolId: 'implementation', ok: true, edit: { file: 'src/report.ts', additions: 8, deletions: 0 } } })
     const result = prompt.includes('阶段3：最终验收') ? '验收完成' : prompt.includes('阶段2：实现功能')
       ? '阶段2已完成。<continue start="auto">阶段3：最终验收</continue>'
       : '阶段1已完成。<continue start="auto">阶段2：实现功能</continue>'
@@ -492,6 +494,8 @@ for (const fault of ['event', 'terminal']) {
 
     // H3b：commondir 缺失、worktree 缺 generationId 或源仓库 .git 丢失时均必须 fail-closed 回退到 repoDir、不继承陈旧 worktree
     fs.rmSync(path.join(wtGitDir, 'commondir'), { force: true })
+    assert(!runtime.taskService.resolveHandoffTask({ sourceTaskId: h3Next.task.id, issueId: 'iss_H3', brief: '阶段3：跳过等待', start: 'auto' }), '场景 H3b：停放中的任务不能接力')
+    runtime.store.update(h3Next.task.id, { parked: undefined, manualStartConfirmedAt: Date.now(), status: 'running', runId: 'h3b' })
     const h3NoCommon = runtime.taskService.resolveHandoffTask({
       sourceTaskId: h3Next.task.id,
       issueId: 'iss_H3',
@@ -550,6 +554,26 @@ for (const fault of ['event', 'terminal']) {
   } finally {
     fs.rmSync(h3Repo, { recursive: true, force: true })
   }
+}
+// ---- 场景 I（A4）：普通接力落地前已有待发输入 → 阻断建后继并具名留痕，原任务完成后队列自动派发 ----
+{
+  const a4Runtime = new SidecarRuntime(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-a4-')))
+  const a4Store = a4Runtime.store
+  const a4Service = a4Runtime.taskService
+  const a4Runner = new TaskRunner(a4Store, new Map([['lead', continueBackend('lead', '阶段1完成。<continue start="auto">阶段2：继续施工</continue>', '追问回合完成')]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }), () => {})
+  a4Runner.attachContinue((input) => { const next = a4Service.createHandoffTask(input); if (next && !next.parked) a4Runner.enqueue(next); return next })
+  const a4Src = a4Service.createTask({ title: 'A4 阶段一', prompt: '阶段1：施工', backend: 'lead' })
+  // 先到的待发输入：启动前已入队，回合收尾的接力落地必须让它先行
+  a4Store.update(a4Src.id, { pendingFollowUps: [{ id: 'pfu_a4_c', content: '先到的追问', createdAt: Date.now() }] })
+  a4Runner.enqueue(a4Store.get(a4Src.id))
+  for (let i = 0; i < 100 && a4Store.get(a4Src.id)?.status !== 'done'; i++) await new Promise((r) => setTimeout(r, 20))
+  assert(!a4Store.list().some((t) => t.continuesFrom === a4Src.id), '场景 A4：待发输入未处置时不创建后继（不再静默滞留队列）')
+  assert(a4Store.readEvents(a4Src.id).some((ev) => (ev.text ?? '').includes('阶段接力已阻止')), '场景 A4：阻断具名留痕（用户输入优先于新接力）')
+  for (let i = 0; i < 200 && (a4Store.get(a4Src.id)?.pendingFollowUps?.length ?? 1) !== 0; i++) await new Promise((r) => setTimeout(r, 50))
+  assert((a4Store.get(a4Src.id)?.pendingFollowUps?.length ?? 0) === 0, '场景 A4：阻断后原任务队列按原规则自动派发')
+  assert(a4Store.get(a4Src.id)?.status === 'done' && a4Runner.isIdle(), '场景 A4：派发完成后原任务收工且空闲')
+  await a4Runner.shutdown()
+  await a4Runtime.close()
 }
 await runtime.close()
 console.log('\n✅ CONTINUE SMOKE PASSED')

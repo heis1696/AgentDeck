@@ -5,10 +5,14 @@ import { useIssueDetails } from '../../hooks/useIssueDetails'
 import { useTaskEvents } from '../../hooks/useTaskEvents'
 import { useTurnTimeline } from '../../hooks/turnModel'
 import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
+import { isParkedQueued, PARKED_QUEUED_LABEL } from '../../labels'
 import { ChatResources } from '../ChatResources'
 import { IssueReviewReminder, readReviewInterval } from '../task/IssueReviewReminder'
 import { MissionTree } from '../task/MissionTree'
 import { RelayConclusionBanner } from '../task/RelayConclusionBanner'
+import { CheckpointsPanel } from '../task/CheckpointsPanel'
+import { RelayReview } from '../task/RelayReview'
+import { RelayLivePanel } from '../task/RelayLivePanel'
 import { RightDrawer } from '../task/RightDrawer'
 import { TaskComposer } from '../task/TaskComposer'
 import { UserQuestionCard } from '../task/UserQuestionCard'
@@ -73,7 +77,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const activeGoal = useIssueGoal(issueId)
   const attachedMeetings = useIssueMeetings(issueId)
   const { agents, skills } = useAgentRoster()
-  const { relays, handoffSuccessor, forkParent, forkedChildren, relayStage, isLastRelay } = useTaskLineage(rootTask, rootId, tasks, onSelect)
+  const { relays, handoffSuccessor, forkParent, forkedChildren, relayStage, totalStages, relaySessionIndex, relayHandoffCount, totalSessions, isLastRelay } = useTaskLineage(rootTask, rootId, tasks, onSelect)
   const { tree, treeNodes } = useMissionTree(rootTask, tasks, councils, attachedMeetings, consults)
   const { hasTopology, treeCollapsed } = useTreeCollapse({
     rootId, tree, relays, forkParent, forkedChildren, activeGoal, viewportWidth, narrowTreeCollapsed
@@ -81,9 +85,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const {
     focusedNode, focusedNodeId, focusedTask, childTasksOfFocused, activeCouncil, activeConsult, activeMeeting, breadcrumb
   } = useStageFocus({ task, tasks, rootTask, rootId, tree, treeNodes, councils, consults, attachedMeetings })
-  // 顶栏接力胶囊与链尾收官横幅的显示条件（规则见 useTaskLineage.ts 的接力链定位注释）
+  // 顶栏接力胶囊与链尾收官横幅的显示条件（首阶段持续施工/已建档/已收官同样可见）
+  const progress = rootTask.relayProgress
   const relayConclusion = rootTask.relayConclusion
-  const inRelay = relays.length > 1 || rootTask.continuousRelay === true
+  const inRelay = relays.length > 1 || rootTask.continuousRelay === true || Boolean(progress) || Boolean(relayConclusion)
   const showRelayPill = inRelay && focusedNodeId === rootId
   const showRelayEndBanner = focusedNodeId === rootId && inRelay && isLastRelay && rootTask.status === 'done' && rootTask.pendingQuestion?.status !== 'pending'
 
@@ -106,7 +111,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const {
     logRef, following, activeNav, handleLogScroll, followLatest, navigateToTurn, onSentFollowUp
   } = useTimelineScroll(turns, focusedNodeId, focusedTask)
-  const handleRewind = useRewind(focusedTask, turns, refreshEvents)
+  const { handleRewind, openAt } = useRewind(focusedTask, turns)
   const {
     bannerBusy, handleMarkIssueDone, recheckReviewState, handleRelayNext, handleCheckRemaining,
     handleRelayFromContext, handleFocusComposer
@@ -186,7 +191,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             cancelRename={cancelRename} renameTriggerRef={renameTriggerRef} startRename={startRename}
             rootTask={rootTask} breadcrumb={breadcrumb} showRelayPill={showRelayPill}
             relayConclusion={relayConclusion} handleRelayPillClick={handleRelayPillClick}
-            relayStage={relayStage} relays={relays} showTaskContext={showTaskContext} statusTone={statusTone}
+            relayStage={relayStage} totalStages={totalStages} sessionIndex={relaySessionIndex}
+            totalSessions={totalSessions} handoffCount={relayHandoffCount}
+            relays={relays} showTaskContext={showTaskContext} statusTone={statusTone}
             statusLabel={statusLabel}
           />
 
@@ -250,6 +257,55 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           />
         )}
 
+        {progress && focusedNodeId === rootId && (
+          <details className="wb-handoff-brief" key={rootTask.id}>
+            <summary className="wb-handoff-summary">
+              <span className="wb-handoff-tag">
+                {isParkedQueued(rootTask) && rootTask.relayMode === 'context' && !rootTask.transfer
+                  ? '同阶段续做 · 等你启动'
+                  : `第 ${progress.stage} 阶段 · ${isParkedQueued(rootTask) ? PARKED_QUEUED_LABEL : { active: '施工中', paused: '已暂停', blocked: '受阻', finished: '已收官', stopped: '已停止' }[progress.state]}`}
+              </span>
+              <span className="wb-handoff-preview">
+                {rootTask.relayMode === 'context' && !rootTask.transfer ? '同阶段续做 · ' : ''}
+                {progress.nextStep || progress.latestEvidence || progress.reason}
+              </span>
+              <span className="wb-handoff-meta">
+                {relaySessionIndex != null ? `会话 ${relaySessionIndex} · ` : ''}
+                {relayHandoffCount != null ? `已接力 ${relayHandoffCount} 次 · ` : ''}
+                需求 v{progress.requirementVersion} · 计划 v{progress.planVersion}
+              </span>
+            </summary>
+            <div className="wb-handoff-body">
+              {rootTask.relayMode === 'context' && !rootTask.transfer && (
+                <div>续做方式　同阶段换会话续做（不升阶）</div>
+              )}
+              <div>启动依据　{progress.reason}</div>
+              <div>最近证据　{progress.latestEvidence || '暂无可核实的记录'}</div>
+              {progress.nextStep && <div>下一步　{progress.nextStep}</div>}
+            </div>
+          </details>
+        )}
+        {/* 施工控制面板：接力任务看进度；普通任务执行中也可指导 / 紧急停止；
+            已收官 / 已停止但有既有回执或未决外部动作时保持可见（面板内控制禁用） */}
+        {focusedNodeId === rootId && !rootTask.goalId && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId
+          && (tasks.some(t => t.parentTaskId === rootId && t.relayActions?.length) || Boolean(progress) || rootTask.status === 'running' || rootTask.status === 'queued'
+            || Boolean(rootTask.relayMessages?.length) || Boolean(rootTask.relayActions?.length)
+            || Boolean(rootTask.relayGuard) || Boolean(rootTask.relayResources)) && (
+          <RelayLivePanel
+            rootTask={rootTask}
+            rootId={rootId}
+            tasks={tasks}
+            onSentFollowUp={onSentFollowUp}
+            onRefreshEvents={refreshEvents}
+          />
+        )}
+        {focusedNodeId === rootId && issueId && !rootTask.goalId && !rootTask.parentTaskId && !rootTask.suppressIssue
+          && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId && !handoffSuccessor && (
+          <CheckpointsPanel key={JSON.stringify([rootId, rootTask.runId, rootTask.status])} taskId={rootId} onSelect={onSelect} onRefresh={refreshEvents} openAt={openAt} />
+        )}
+        {progress && focusedNodeId === rootId && (
+          <RelayReview key={'review-' + rootId} taskId={rootId} onSent={() => { void refreshEvents() }} />
+        )}
         {showHandoffBrief && <HandoffBrief isChildView={isChildView} focusedTask={focusedTask} />}
 
         <StageBody
@@ -269,7 +325,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             <RelayConclusionBanner
               state={relayConclusion?.status ?? 'undeclared'}
               stage={relayStage}
-              totalStages={relays.length}
+              totalStages={totalStages}
+              sessionIndex={relaySessionIndex}
+              totalSessions={totalSessions}
+              handoffCount={relayHandoffCount}
+              continuousRelay={rootTask.continuousRelay}
               conclusion={relayConclusion}
               issueStatus={issue?.status}
               busy={bannerBusy}
@@ -314,9 +374,14 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             rootSessionId={rootTask.sessionId}
             rootPendingFollowUps={rootTask.pendingFollowUps ?? EMPTY_PENDING_FOLLOWUPS}
             rootHasPendingQuestion={rootTask.pendingQuestion?.status === 'pending'}
+            rootHasPendingPermission={Boolean(permission) || permissionCount > 0}
             rootHasHandoff={Boolean(handoffSuccessor)}
+            rootHandoffMode={handoffSuccessor?.transfer ? undefined : handoffSuccessor?.relayMode}
             rootContextUsage={rootTask.contextUsage}
             rootUsage={rootTask.usage}
+            rootRunId={rootTask.runId}
+            rootRequestSpanId={rootTask.requestSpanId}
+            relayRequirementVersion={progress?.requirementVersion}
             compacting={compactingTaskId === rootId}
             onCompactSession={handleCompactRootSession}
             onRelayFromContext={handleRelayFromContext}

@@ -5,7 +5,8 @@ import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
 import type { IssueForkResult } from '../../shared/contracts'
 import type { Task } from '../../shared/types'
 import { workspaceGitSummary } from '../git'
-import { findHandoffSuccessor } from '../handoff'
+import { staleTransfer, transferRevision, transferSource, transferTeam } from '../transfer-state'
+import { findHandoffSuccessor, taskIdentity } from '../handoff'
 import { buildGoalTransferPrompt, buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTask, resolveTransferTitle } from '../transfer'
 import { deriveForkTitle, resolveForkMode } from '../fork'
 import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer, parseLastOpenIssueInput } from '../ipc-validation'
@@ -120,18 +121,13 @@ export function registerIssueIpc(ctx: IpcContext) {
     return { task }
   }
   const sourceIssueFor = (task: Task) => (task.issueId ? ctx.issueStore.get(task.issueId) : undefined) ?? ctx.issueStore.list().find((item) => item.taskId === task.id)
-  const isSupersededSource = (task: Task, issueId: string, issue?: ReturnType<typeof sourceIssueFor>) => {
-    if (issue && issue.taskId && issue.taskId !== task.id) return true
+  const inspectTransfer = (taskId: string, issueId: string) => {
     const all = ctx.store.list()
-    if (findHandoffSuccessor(all, { id: task.id, issueId })) return true
-    return all.some((candidate) =>
-      candidate.id !== task.id
-      && candidate.issueId === issueId
-      && !candidate.parentTaskId
-      && !candidate.suppressIssue
-      && candidate.status !== 'cancelled'
-      && candidate.createdAt > task.createdAt
-    )
+    const current = all.find(t => t.id === taskId)
+    if (!current) return
+    const latest = transferSource(all, current, issueId)
+    const children = transferTeam(all, current.id)
+    return { current, latest, children, revision: transferRevision(current, children) }
   }
   const goalFor = (issueId: string) => {
     const goals = (ctx.goalController?.list() ?? []).filter((goal) => goal.issueId === issueId && goal.status !== 'completed' && goal.status !== 'cancelled')
@@ -142,19 +138,32 @@ export function registerIssueIpc(ctx: IpcContext) {
     if (task.workdir?.trim()) {
       try { gitSummary = await workspaceGitSummary(task.workdir) } catch { /* non-repository or inaccessible workspace */ }
     }
-    return buildTransferContext({ sourceTask: task, sourceIssue: sourceIssueFor(task), allTasks: ctx.store.list(), readEvents: (id) => ctx.store.readEvents(id, 0, Number.MAX_SAFE_INTEGER), gitSummary, agents: ctx.agents })
+    return buildTransferContext({ archive: ctx.store.relayArchive?.(task.id), sourceTask: task, sourceIssue: sourceIssueFor(task), allTasks: ctx.store.list(), readEvents: (id) => ctx.store.readEvents(id, 0, Number.MAX_SAFE_INTEGER), gitSummary, agents: ctx.agents })
   }
   ipcMain.handle('issues:transfer-preview', async (_e, id: unknown) => {
     const source = findSource(parseId(id, 'sourceTaskId'))
     if (!source.task) return { ok: false, error: source.error }
     const task = source.task, issue = sourceIssueFor(task)
     const issueId = task.issueId ?? issue?.id ?? `iss_${task.id}`
-    if (isSupersededSource(task, issueId, issue)) {
-      return { ok: false, error: '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接' }
+    const snapshot = inspectTransfer(task.id, issueId)
+    if (!snapshot || snapshot.latest?.id !== task.id) {
+      return { ok: false, latestTaskId: snapshot?.latest?.id, error: snapshot?.latest
+        ? '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接'
+        : '无法确定唯一的最新执行，请刷新任务列表后重试' }
     }
     const goal = goalFor(issueId)
-    const runningChildrenCount = ctx.store.list().filter((child) => child.parentTaskId === task.id && child.status === 'running').length
-    return { ok: true, sourceTaskId: task.id, issueId, issueIdentifier: issue?.identifier, issueTitle: issue?.title, sourceStatus: task.status, sourceAgentId: task.agentId, sourceAgentName: ctx.agents.find((a) => a.id === task.agentId)?.name, sourceBackend: task.backend, running: task.status === 'running', hasRunningChildren: runningChildrenCount > 0, runningChildrenCount, goalId: goal?.id, goalStatus: goal?.status, ...await contextFor(task) }
+    const runningChildrenCount = snapshot.children.filter(child => child.status === 'running').length
+    const context = await contextFor(snapshot.current)
+    const fresh = inspectTransfer(task.id, issueId)
+    if (fresh?.latest?.id !== task.id || fresh.revision !== snapshot.revision) return staleTransfer()
+    return {
+      ok: true, sourceTaskId: task.id, issueId, issueIdentifier: issue?.identifier, issueTitle: issue?.title,
+      previewRevision: snapshot.revision, sourceStatus: snapshot.current.status,
+      sourceAgentId: snapshot.current.agentId, sourceAgentName: ctx.agents.find(a => a.id === snapshot.current.agentId)?.name,
+      sourceBackend: snapshot.current.backend, running: snapshot.current.status === 'running',
+      hasPendingQuestion: snapshot.current.pendingQuestion?.status === 'pending',
+      hasRunningChildren: runningChildrenCount > 0, runningChildrenCount, goalId: goal?.id, goalStatus: goal?.status, ...context
+    }
   })
   ipcMain.handle('issues:transfer', async (_e, input: unknown) => {
     const parsed = parseIssueTransfer(input)
@@ -183,47 +192,50 @@ export function registerIssueIpc(ctx: IpcContext) {
         }
         return { ok: false, error: '该任务已被更新的执行取代，请在 Issue 最新执行上发起转接' }
       }
-      if (isSupersededSource(task, issueId, issue)) {
-        return { ok: false, error: '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接' }
-      }
-
-      const runningChildren = ctx.store.list().filter((child) => child.parentTaskId === task.id && child.status === 'running')
-      if ((task.status === 'running' || runningChildren.length) && !parsed.stopRunning) {
+      const initial = inspectTransfer(task.id, issueId)
+      if (!initial || initial.latest?.id !== task.id || initial.revision !== parsed.previewRevision) return staleTransfer()
+      task = initial.current
+      const running = initial.children.filter(child => child.status === 'running')
+      if ((task.status === 'running' || running.length) && !parsed.stopRunning) {
         return { ok: false, error: '原任务或子任务仍在运行中，请先停止或确认「停止原执行并转接」' }
       }
-
-      // 在停机和清提问之前先准备好备用摘要，避免摘要失败留下已停机残局，同时保住挂起提问上下文
+      if (task.gitOperation || initial.children.some(child => child.gitOperation)) {
+        return { ok: false, error: '仍有 Git 操作进行中，请稍后重试' }
+      }
       const summary = parsed.summary?.trim() || (await contextFor(task)).summary
       const goal = goalFor(issueId)
       const fromAgent = ctx.agents.find((a) => a.id === task.agentId)
       const reason = parsed.reason?.trim()
 
-      // 停机阶段：停止运行中子单、停止运行中/排队中源任务，并显式清掉失败任务的自动退避重试定时器
-      if (parsed.stopRunning) {
-        for (const child of runningChildren) await ctx.runner.cancel(child.id, { reason: 'Issue 转接新队长，停止原执行' })
-        if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)) {
-          await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+      // 每次异步间隙后重新核对整个预览，只有本请求明确停止的运行允许变成 cancelled。
+      const stopping = [...running]
+      if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)) stopping.push(task)
+      const stopped = new Set<string>()
+      const stillCurrent = () => {
+        const snapshot = inspectTransfer(task.id, issueId)
+        if (!snapshot || snapshot.latest?.id !== task.id) return
+        const restoreStatus = (t: Task) => {
+          if (!stopped.has(t.id) || t.status !== 'cancelled') return t
+          const old = t.id === initial.current.id ? initial.current : initial.children.find(c => c.id === t.id)
+          return old ? { ...t, status: old.status, parked: old.parked } : t
         }
-      } else if (task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)) {
-        await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
-        const afterCancel = ctx.store.get(task.id) ?? task
-        if (afterCancel.status === 'queued') {
-          if (ctx.store.updateIf(afterCancel.id, { status: afterCancel.status, runId: afterCancel.runId, executionOwner: afterCancel.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })) {
-            if (afterCancel.investigation === true) ctx.runner.sealInvestigationTask?.(afterCancel.id, { settleCancelled: true })
-          }
-          ctx.runner.pushTask?.(afterCancel.id)
-        }
+        if (transferRevision(restoreStatus(snapshot.current), snapshot.children.map(restoreStatus)) !== initial.revision) return
+        return snapshot
       }
-
-      task = ctx.store.get(task.id) ?? task
-      if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id) || ctx.store.list().some((child) => child.parentTaskId === task.id && child.status === 'running')) {
+      for (const entry of stopping) {
+        if (!stillCurrent()) return staleTransfer()
+        const result = await ctx.runner.cancel(entry.id, {
+          reason: 'Issue 转接新队长，停止原执行', transferExpected: taskIdentity(entry)
+        })
+        if (result?.ok === false || result?.warning) return { ok: false, error: result.warning || result.error || '原执行停止失败，请重新预览', stalePreview: true }
+        stopped.add(entry.id)
+      }
+      const final = stillCurrent()
+      if (!final) return staleTransfer()
+      task = final.current
+      if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)
+        || final.children.some(child => child.status === 'running')) {
         return { ok: false, error: '原任务、待重试定时任务或子任务停止失败，无法转接' }
-      }
-
-      if (task.pendingQuestion?.status === 'pending') {
-        ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
-        ctx.runner.pushTask?.(task.id)
-        task = ctx.store.get(task.id) ?? task
       }
 
       const prompt = goal
@@ -233,6 +245,7 @@ export function registerIssueIpc(ctx: IpcContext) {
       const committed = resolveTransferTask(ctx.store, {
         sourceTaskId: task.id,
         issueId,
+        expectedRevision: final.revision,
         expectedRunId: task.runId,
         expectedExecutionOwner: task.executionOwner,
         title: resolveTransferTitle(issue, task),
@@ -243,6 +256,7 @@ export function registerIssueIpc(ctx: IpcContext) {
         handoff: summary,
         transfer: {
           fromTaskId: task.id,
+          ...(parsed.instruction?.trim() ? { userInstruction: parsed.instruction.trim() } : {}),
           ...(task.agentId ? { fromAgentId: task.agentId } : {}),
           ...(fromAgent?.name ? { fromAgentName: fromAgent.name } : {}),
           fromBackend: task.backend,
@@ -259,7 +273,7 @@ export function registerIssueIpc(ctx: IpcContext) {
         ...(parsed.skipTriage ? { skipTriage: true } : {}),
         ...(parsed.startNow === false ? { parked: true } : {})
       })
-      if (!committed.ok) return { ok: false, error: committed.error }
+      if (!committed.ok) return { ok: false, error: committed.error, stalePreview: true }
 
       // 转接成功（含复用已有后继）后显式作废源 Task 恢复交接票据，不依赖后继当前状态推断
       ctx.runner.invalidateRecoveryTicket?.(task.id)
@@ -274,7 +288,8 @@ export function registerIssueIpc(ctx: IpcContext) {
       const updatedGoal = goal ? ctx.goalController?.transferLeader?.(issueId, { task: created, agentId: target.id, backend: target.backend }) : null
       ctx.publishIssueUpdate(created)
       ctx.runner.pushTask?.(created.id)
-      if (parsed.startNow !== false) ctx.runner.enqueue(created)
+      ctx.runner.pushTask?.(task.id)
+      if (parsed.startNow !== false && !created.parked && created.pendingQuestion?.status !== 'pending') ctx.runner.enqueue(created)
       // 审计评论作为独立非致命副作用：写失败不得打断已落盘且入队的转接成功响应
       try {
         ctx.issueStore.addComment(issueId, `🔁 队长转接：${fromAgent?.name || task.backend} → ${target.name || target.backend}${reason ? `（原因：${reason}）` : ''}`, { type: 'user', id: 'user' })

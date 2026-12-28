@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 阶段成果与旁路提问</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:light dark;--bg:#f3f5f9;--panel:#fff;--ink:#202736;--muted:#616e82;--line:#dfe4ee;--accent:#465aca;--tint:#edf0ff;--warning:#946015}
+@media(prefers-color-scheme:dark){:root{--bg:#101217;--panel:#171a21;--ink:#e9ebf1;--muted:#a4abba;--line:#323745;--accent:#a0b0ff;--tint:#222842;--warning:#f4c27a}}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(690px,94%);margin:32px auto}section{padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:12px 0;overflow-wrap:anywhere}
+header,footer,nav,label{display:flex;gap:8px;flex-wrap:wrap;align-items:center}small,summary{font-size:12px;color:var(--muted)}p{margin:7px 0}header b{font-size:15px;margin-right:auto}footer{justify-content:flex-end}
+button,select,textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:4px 9px;max-width:100%}
+button{cursor:pointer}button:hover,button.active,em{color:var(--accent);background:var(--tint);border-color:transparent}em{padding:2px 6px;border-radius:5px;font-style:normal}
+strong{color:var(--warning);font-weight:500}textarea{width:100%;resize:vertical;margin:8px 0;display:block}article{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+pre{background:var(--bg);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+</style>
+<main><nav><small>第 3 阶段 · 会话 5</small><button onclick="show(0)">阶段成果</button><button onclick="show(1)">旁路提问</button></nav>
+<section>
+<header><b>阶段成果</b><select><option>第 3 阶段 · 导出服务</option></select><button onclick="show(-1)">关闭</button></header>
+<p><small>会话 3 – 5 · 需求 v4</small></p>
+<nav><button class="active">计划 v2 · 校验 CSV</button><button>计划 v1</button><button>全部计划</button></nav>
+<article><nav><em>测试</em><b>导出权限回归</b><small>工具记录 · 会话 5 · #127</small></nav>
+<p>3 项通过，1 项待核实</p><details open><summary>查看原始证据 · #127</summary><pre>PASS  csv-header   3 / 3
+SKIP  workspace-policy</pre></details>
+<small>版本 7d90af2 · 批注仅在本地保存</small>
+<textarea rows="2" placeholder="对这个版本留下批注"></textarea><footer><button class="active">保存批注</button></footer></article>
+<article><nav><em>报告</em><b>导出接口交付</b><small>队员 · 会话 4</small><button>查看原文</button></nav></article>
+<article><nav><em>差异</em><b>export.ts</b><small>+12 −3</small><button>查看差异</button></nav></article>
+<article><nav><em>截图</em><b>export-dialog.png</b><button>查看截图</button></nav></article>
+<article><strong>旧版批注 · 请重新定位</strong><p>补一个只读工作区用例。</p><small>版本 9c2c102 · 保留原反馈</small></article>
+</section>
+<section>
+<header><b>旁路提问</b><select><option>第 3 阶段 · 导出服务</option></select><button onclick="show(-1)">关闭</button></header>
+<p><small>独立只读讨论 · 关闭会清除本次对话，主会话保持原样。</small></p>
+<nav><select><option>评审员 · 模型 A</option></select><small>gateway.example · 按模型计费</small></nav>
+<label><input type="checkbox" checked>允许此工作区向模型发送旁路问题</label>
+<textarea rows="2">这个阶段还有哪些权限场景没验证？</textarea>
+<footer><button>预览发送内容</button></footer>
+<article><details open><summary>即将发送给模型 A 的内容</summary><pre>第 3 阶段 · 计划 v2
+校验 CSV 格式与工作区权限
+这个阶段还有哪些权限场景没验证？</pre></details>
+<footer><button>取消</button><button class="active">确认发送给模型 A</button></footer></article>
+<article><nav><em>模型 A</em><small>仅供讨论</small></nav><p>只读工作区的导出用例尚未执行。</p>
+<footer><button onclick="document.querySelector('#edit').hidden=false">转为施工指令</button></footer>
+<div id="edit" hidden><textarea>请补测只读工作区的导出行为。</textarea><small>发给当前队长 · 需求 v4</small>
+<footer><button onclick="document.querySelector('#edit').hidden=true">取消</button><button class="active">确认发送施工指令</button></footer></div></article>
+</section></main>
+<script>function show(i){document.querySelectorAll('section').forEach((s,n)=>s.hidden=n!==i)}</script></html>

@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'reac
 import { ArrowRight, BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessageSquare, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, TASK_STATUS_LABELS } from '../../labels'
-import { countDescendantStats, flattenMissionNodes, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
+import { countDescendantStats, flattenMissionNodes, resolveRelayMetrics, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
 
 export interface MissionTreeProps {
   rootTask: Task
@@ -129,9 +129,15 @@ export const MissionTree = memo(function MissionTree({
 
   const hasLineage = relays.length > 1 || !!forkParent || forkedChildren.length > 0
   const activeRelayIndex = Math.max(0, relays.findIndex((entry) => entry.task.id === rootTask.id))
+  const relayMetrics = useMemo(() => resolveRelayMetrics(rootTask, relays), [relays, rootTask])
   const forkCount = (forkParent ? 1 : 0) + forkedChildren.length
+  const relayPillText = relays.length > 1
+    ? (relayMetrics.totalSessions > relayMetrics.totalStages
+      ? `${relayMetrics.totalStages > 1 ? `第 ${relayMetrics.stage}/${relayMetrics.totalStages} 阶段` : `第 ${relayMetrics.stage} 阶段`} · 会话 ${relayMetrics.sessionIndex ?? (activeRelayIndex + 1)}/${relayMetrics.totalSessions}`
+      : `接力 ${relayMetrics.stage}/${relayMetrics.totalStages}`)
+    : ''
   const lineageSummary = [
-    relays.length > 1 ? `接力 ${activeRelayIndex + 1}/${relays.length}` : '',
+    relayPillText,
     forkCount > 0 ? `分叉 ${forkCount}` : ''
   ].filter(Boolean).join(' · ')
 
@@ -292,21 +298,42 @@ export const MissionTree = memo(function MissionTree({
             {lineageOpen && (
               <div className="wb-lineage-box">
                 {relays.length > 1 && (
-                  <div className="wb-relay-rail" aria-label="阶段接力">
-                    {relays.map((entry) => (
-                      <button
-                        key={entry.task.id}
-                        type="button"
-                        className={`wb-relay-step${entry.task.id === rootTask.id ? ' is-current' : ''}`}
-                        title={`第 ${entry.stage} 棒：${entry.task.title}${isParkedQueued(entry.task) ? `（${PARKED_QUEUED_LABEL}）` : ''}${entry.task.transfer ? ` · 转接自 ${entry.task.transfer.fromAgentName || entry.task.transfer.fromBackend} → ${entry.task.transfer.toAgentName || entry.task.transfer.toBackend}` : ''}`}
-                        onClick={() => onSelectTask(entry.task.id)}
-                      >
-                        <span className="wb-relay-num">{entry.stage}</span>
-                        <span className="wb-relay-label">{entry.task.title}</span>
-                        <span className="wb-relay-backend">{entry.task.backend}{entry.task.transfer ? ` · 转接自 ${entry.task.transfer.fromAgentName || entry.task.transfer.fromBackend}` : ''}</span>
-                      </button>
-                    ))}
-                  </div>
+                  <>
+                    <div className="wb-relay-meta-line">
+                      第 {relayMetrics.stage} 阶段
+                      {relayMetrics.sessionIndex != null ? ` · 会话 ${relayMetrics.sessionIndex}` : ''}
+                      {relayMetrics.handoffCount != null ? ` · 已接力 ${relayMetrics.handoffCount} 次` : ''}
+                    </div>
+                    <div className="wb-relay-rail" aria-label="阶段接力">
+                      {relays.map((entry) => {
+                        const edgeText = entry.edgeKind === 'transfer'
+                          ? '转接'
+                          : entry.edgeKind === 'context'
+                            ? '同阶段续做'
+                            : ''
+                        const metaParts = [
+                          entry.sessionIndex != null ? `会话 ${entry.sessionIndex}` : '',
+                          edgeText,
+                          entry.task.backend,
+                          isParkedQueued(entry.task) ? PARKED_QUEUED_LABEL : ''
+                        ].filter(Boolean)
+                        const stepTitle = `第 ${entry.stage} 阶段${entry.sessionIndex != null ? ` · 会话 ${entry.sessionIndex}` : ''}${edgeText ? `（${edgeText}）` : ''}：${entry.task.title}${isParkedQueued(entry.task) ? `（${PARKED_QUEUED_LABEL}）` : ''}${entry.task.transfer ? ` · 转接自 ${entry.task.transfer.fromAgentName || entry.task.transfer.fromBackend} → ${entry.task.transfer.toAgentName || entry.task.transfer.toBackend}` : ''}`
+                        return (
+                          <button
+                            key={entry.task.id}
+                            type="button"
+                            className={`wb-relay-step${entry.task.id === rootTask.id ? ' is-current' : ''}`}
+                            title={stepTitle}
+                            onClick={() => onSelectTask(entry.task.id)}
+                          >
+                            <span className="wb-relay-num">{entry.stage}</span>
+                            <span className="wb-relay-label">{entry.task.title}</span>
+                            <span className="wb-relay-backend">{metaParts.join(' · ')}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </>
                 )}
                 {forkParent && (
                   <button type="button" className="wb-fork-chip" onClick={() => onSelectTask(forkParent.id)} title={`返回源任务：${forkParent.title}`}>

@@ -1101,6 +1101,9 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
     { id: 'WQS', name: 'SlowQ', backend: 'wqs', role: '慢队员', systemPrompt: '' },
     { id: 'WQR', name: 'RepairQ', backend: 'wqr', role: '改派队员', systemPrompt: '' }
   ]
+  // Keep the slow fixture in flight until the early report is observed, independent of Git latency.
+  let releaseSlowQ
+  const earlyReportQ = new Promise(resolve => { releaseSlowQ = resolve })
   const earlyFeedbacksQ = []
   const fullFeedbacksQ = []
   let leaderTaskQ = null
@@ -1122,6 +1125,7 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
           setTimeout(() => {
             if (content.includes('部分派单提前失败回报')) {
               earlyFeedbacksQ.push(content)
+              releaseSlowQ()
               // 首次回灌时慢单必须仍在途，送达回执只标失败单；防误解文案与在途单名单齐备
               const fastChild = store.list().find((t) => t.parentTaskId === leaderTaskQ.id && t.agentId === 'WQF')
               const slowChild = store.list().find((t) => t.parentTaskId === leaderTaskQ.id && t.agentId === 'WQS')
@@ -1156,11 +1160,16 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
       }
     }
   }
-  const makeQWorker = (file, ms, fail) => ({
+  const makeQWorker = (file, ms, fail, waitForReport = false) => ({
     id: 'wq', label: 'wq',
     async probe() { return { ok: true, detail: '' } },
     async start({ workdir, events }) {
-      setTimeout(() => {
+      setTimeout(async () => {
+        if (waitForReport) {
+          const timeout = setTimeout(() => assert(false, '场景 Q：等待提前回报超时'), 30000)
+          await earlyReportQ
+          clearTimeout(timeout)
+        }
         fs.writeFileSync(path.join(workdir, file), `${file} v2\n`)
         if (fail) events.onTurnEnd({ response: `${file} 改完但收尾失败`, ok: false, error: 'boom: fast fail' })
         else events.onTurnEnd({ response: `已升级 ${file}`, ok: true })
@@ -1171,7 +1180,7 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
   const runnerQ = new TaskRunner(store, new Map([
     ['leadQ', leaderQ],
     ['wqf', { ...makeQWorker('q1.txt', 60, true), id: 'wqf', label: 'wqf' }],
-    ['wqs', { ...makeQWorker('q2.txt', 2000, false), id: 'wqs', label: 'wqs' }],
+    ['wqs', { ...makeQWorker('q2.txt', 2000, false, true), id: 'wqs', label: 'wqs' }],
     ['wqr', { ...makeQWorker('q3.txt', 60, false), id: 'wqr', label: 'wqr' }]
   ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 3, maxRetryAttempts: 0 }))
   runnerQ.attachTeam(() => teamQ)

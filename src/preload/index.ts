@@ -103,6 +103,7 @@ const api: AgentDeckApi = {
     compactSession: (id: string, instructions?: string) => invoke('tasks:compact', id, instructions) as Promise<ContextCompactResult>,
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) =>
       invoke('tasks:followup', id, content, opts) as Promise<{ ok: boolean; error?: string }>,
+    relayCommand: (input: import('../shared/relay-live').RelayCommand) => invoke('tasks:relay-command', input) as Promise<IpcResult>,
     enqueueFollowUp: (id: string, input: PendingFollowUpAddInput) =>
       invoke('tasks:followup-queue-add', id, input) as Promise<PendingFollowUpAddResult>,
     updatePendingFollowUp: (id: string, itemId: string, content: string) =>
@@ -250,6 +251,28 @@ const api: AgentDeckApi = {
       ipcRenderer.on('councils:deleted', h)
       return () => ipcRenderer.removeListener('councils:deleted', h)
     }
+  },
+  checkpoints: {
+    list: input => invoke('checkpoints:list', input),
+    preview: input => invoke('checkpoints:preview', input),
+    apply: input => invoke('checkpoints:apply', input)
+  },
+  composerPrediction: {
+    request: input => invoke('composer-prediction:request', input),
+    cancel: input => invoke('composer-prediction:cancel', input),
+    policy: input => invoke('composer-prediction:policy', input),
+    setPolicy: input => invoke('composer-prediction:set-policy', input)
+  },
+  relayReview: {
+    overview: id => invoke('relay-review:overview', id),
+    policy: input => invoke('relay-review:policy', input),
+    preview: input => invoke('relay-review:preview', input),
+    ask: input => invoke('relay-review:ask', input),
+    close: id => invoke('relay-review:close', id),
+    promote: input => invoke('relay-review:promote', input),
+    artifacts: input => invoke('relay-review:artifacts', input),
+    detail: input => invoke('relay-review:detail', input),
+    annotate: input => invoke('relay-review:annotate', input)
   },
   consults: {
     list: (parentTaskId?: string): Promise<import('../shared/consult').ConsultRecord[]> => invoke('consults:list', parentTaskId),

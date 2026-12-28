@@ -80,7 +80,7 @@ export class MergeQueue {
   private async pass(): Promise<void> {
     const repos = new Map<string, { root: string; tasks: Task[] }>()
     for (const task of this.deps.store.list()) {
-      if (!TERMINAL.has(task.status) || task.gitOperation || !hasOpenDelivery(task)) continue
+      if (!TERMINAL.has(task.status) || task.gitOperation || task.deliveryTransferToTaskId || task.deliveryIntegrationNeedsReview || !hasOpenDelivery(task)) continue
       const dir = deliveryRepoDir(task)
       const root = dir ? await resolveRepositoryRoot(path.resolve(dir)).catch(() => null) : null
       if (!root) continue
@@ -107,8 +107,9 @@ export class MergeQueue {
     const order = [...tasks].sort((a, b) => (a.endedAt ?? a.createdAt) - (b.endedAt ?? b.createdAt))
     for (const { id } of order) {
       if (this.disposed) return
-      const record = this.deps.store.get(id)?.integration
-      if (!record || record.mode === 'dismissed') continue
+      const current = this.deps.store.get(id)
+      const record = current?.integration
+      if (!record || current?.deliveryTransferToTaskId || current?.deliveryIntegrationNeedsReview || record.mode === 'dismissed') continue
       const branches = (record.pendingBranches ?? []).filter(branch => record.retryHeads?.[branch] && !uncertain.has(branch))
       if (branches.length) await this.deps.merge(id, { auto: { branches } })
     }

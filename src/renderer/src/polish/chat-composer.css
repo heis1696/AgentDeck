@@ -23,6 +23,56 @@
   padding: var(--space-2);
 }
 
+.chat-composer .composer-prediction-policy,
+.chat-composer .composer-prediction-suggestion {
+  min-width: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  font-size: var(--text-caption);
+}
+
+.chat-composer .composer-prediction-policy {
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.chat-composer .composer-prediction-policy summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.chat-composer .composer-prediction-recipient,
+.chat-composer .composer-prediction-policy button {
+  margin-block-start: var(--space-1);
+}
+
+.chat-composer .composer-prediction-policy small {
+  display: block;
+}
+
+.chat-composer .composer-prediction-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+}
+
+.chat-composer .composer-prediction-suggestion > span {
+  flex: 1 1 calc(var(--space-8) * 4);
+  min-width: 0;
+  color: var(--text);
+}
+
+.chat-composer .composer-prediction-suggestion kbd {
+  padding-inline: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
 .chat-composer.wb-stage-compose .followup .wb-compose-bar {
   position: relative;
   flex-wrap: wrap;

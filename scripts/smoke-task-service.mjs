@@ -232,6 +232,25 @@ try {
       && phase.task.issueId === relayRoot.issueId && phase.task.continuesFrom === relayRoot.id && !phase.task.parked,
       'continuous relay reaches a fresh phase of the same Issue without a Goal')
     check(service.resolveHandoffTask(next)?.created === false, 'continuous relay replays cannot enqueue a second phase')
+    // A4：先到的待答/待发输入优先于新接力——无有效后继时阻断建后继，清空后放行；已有后继重放幂等
+    const a4Source = service.create({ title: 'a4 source', prompt: 'phase work', workdir: '' })
+    store.update(a4Source.id, { pendingFollowUps: [{ id: 'pfu_a4', content: '先到的追问', createdAt: Date.now() }] })
+    const a4Input = { sourceTaskId: a4Source.id, issueId: a4Source.issueId, brief: '阶段2：A4 阻断验证', start: 'parked' }
+    check(service.resolveHandoffTask(a4Input) === null, 'queued follow-ups block creating a new handoff successor')
+    check((store.get(a4Source.id)?.pendingFollowUps?.length ?? 0) === 1, 'blocked handoff leaves the pending queue untouched')
+    store.update(a4Source.id, {
+      pendingQuestion: {
+        questionId: 'q_a4', status: 'pending', title: '选择', description: '请选择', createdAt: Date.now(),
+        questions: [{ question: '选择', options: [{ label: 'A', recommended: true }], multiSelect: false, allowCustom: true }]
+      }
+    })
+    check(service.resolveHandoffTask(a4Input) === null, 'a pending question blocks creating a new handoff successor')
+    store.update(a4Source.id, { pendingQuestion: { ...store.get(a4Source.id)?.pendingQuestion, status: 'answered' }, pendingFollowUps: undefined })
+    const a4Successor = service.createHandoffTask(a4Input)
+    check(!!a4Successor && a4Successor.continuesFrom === a4Source.id, 'cleared pending input allows the handoff again')
+    store.update(a4Source.id, { pendingFollowUps: [{ id: 'pfu_a4_replay', content: '后继已存在后的新消息', createdAt: Date.now() }] })
+    const a4Replay = service.resolveHandoffTask(a4Input)
+    check(a4Replay?.created === false && a4Replay.task.id === a4Successor?.id, 'existing successor replay stays idempotent even with pending input')
     const isolated = service.create({ title: 'child', prompt: 'work', parentTaskId: relayRoot.id, continuousRelay: true })
     const goalOnly = service.create({ title: 'goal', prompt: 'work', goalId: 'separate_goal', continuousRelay: true })
     check(!isolated.continuousRelay && !goalOnly.continuousRelay && !user.continuousRelay, 'other tasks keep their own execution policy')

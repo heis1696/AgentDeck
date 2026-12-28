@@ -1,4 +1,6 @@
 import type { Task } from '../shared/types'
+import { relayHold } from './relay-gate'
+import { transferredWorkerIds } from './relay-safety'
 
 export interface SchedulerLimits {
   concurrency: number
@@ -79,11 +81,13 @@ export class Scheduler {
       if (resumeOnly) return
       const { concurrency, workerConcurrency } = this.limits()
       const tasks = this.listTasks()
+      const transferred = transferredWorkerIds(tasks)
       const active = new Set(tasks.filter((task) => task.status === 'queued' || task.status === 'running').map((task) => task.id))
       for (const entry of this.allSlots) active.add(entry.taskId)
       const queued = tasks
         // dispatchHold：归属绑定+登记核实未完成的委派子单，自创建起对调度器不可见
-        .filter((task) => task.status === 'queued' && !task.parked && !task.dispatchHold && task.gitOperation === undefined)
+        .filter((task) => task.status === 'queued' && !task.parked && !task.dispatchHold && task.gitOperation === undefined && !transferred.has(task.id) && !relayHold(tasks, task.id)
+          && !(task.transfer && task.pendingQuestion?.status === 'pending'))
         // A handoff may be created before its source finishes asynchronous
         // finalization. Spare concurrency must not overlap those phases.
         .filter((task) => !task.continuesFrom || !active.has(task.continuesFrom))

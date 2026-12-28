@@ -22,6 +22,14 @@ export class EventPump<T> {
     this.batches.set(batcher, taskId)
   }
 
+  /** Publish evidence before synchronous MCP admission. Keep the turn open for later events. */
+  flush(taskId: string): boolean {
+    for (const [batcher, owner] of this.batches) {
+      if (owner === taskId && !batcher.flush()) return false
+    }
+    return true
+  }
+
   /** 仅摘台账登记：批已成功 close（持久提交完成），无需 dispose */
   forget(batcher: BoundedEventBatcher<T>): void {
     this.batches.delete(batcher)

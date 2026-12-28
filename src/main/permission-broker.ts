@@ -1,21 +1,23 @@
+import { randomUUID } from 'node:crypto'
 import type { PermissionRequest } from '../shared/contracts'
 import { permissionDecision } from '../shared/permission'
 
 type Decision = { optionId?: string; decision: 'allow' | 'deny' }
 export type WorkVersion = string | number
-type Pending = { taskId: string; workVersion: WorkVersion; request: PermissionRequest; resolve: (decision: Decision) => void; timer: NodeJS.Timeout }
+type Pending = { taskId: string; workVersion: WorkVersion; request: PermissionRequest; resolve: (decision: Decision) => void; timer: NodeJS.Timeout; original: PermissionRequest; fingerprint: string }
 
 export class PermissionBroker {
   private pending = new Map<string, Pending>()
   private taskVersions = new Map<string, WorkVersion>()
-  private requestSequence = 0
   private closed = false
 
   constructor(
     private readonly onRequest: (taskId: string, request: PermissionRequest) => void,
     /** 固定毫秒数或实时读取设置的取值函数（每次 ask 时取当前值，改设置无需重启） */
     private readonly timeoutMs: number | (() => number) = 5 * 60 * 1000,
-    private readonly getWorkVersion?: (taskId: string) => WorkVersion | undefined
+    private readonly getWorkVersion?: (taskId: string) => WorkVersion | undefined,
+    private readonly requireToken = false,
+    private readonly onAnswer?: (id: string, request: PermissionRequest, decision: 'allow' | 'deny') => void
   ) {}
 
   private timeout(): number {
@@ -23,7 +25,16 @@ export class PermissionBroker {
   }
 
   pendingFor(taskId: string): PermissionRequest[] {
-    return [...this.pending.values()].filter((pending) => pending.taskId === taskId).map((pending) => pending.request)
+    return [...this.pending.values()].filter((pending) => pending.taskId === taskId).map((pending) => structuredClone(pending.request))
+  }
+
+  /** Refresh only tasks with pending requests; never traverse tasks when idle. */
+  refreshPending(affected?: (taskId: string) => boolean) {
+    if (!this.getWorkVersion || this.pending.size === 0) return
+    for (const taskId of new Set([...this.pending.values()].map((entry) => entry.taskId))) {
+      if (affected && !affected(taskId)) continue
+      this.setWorkVersion(taskId, this.getWorkVersion(taskId) ?? 'denied')
+    }
   }
 
   private publish(taskId: string, request: PermissionRequest) {
@@ -81,16 +92,20 @@ export class PermissionBroker {
       }
       this.settle(key, previous, { decision: 'deny' }, 'invalidated')
     }
+    let fingerprint: string
+    let copy: PermissionRequest
+    try { fingerprint = JSON.stringify(request); copy = structuredClone(request) }
+    catch { return Promise.resolve({ decision: 'deny' }) }
     return new Promise((resolve) => {
       const requestedAt = Date.now()
       const timeout = this.timeout()
-      const published = { ...request, workVersion: snapshot, requestedAt, expiresAt: requestedAt + timeout, requestToken: `${requestedAt}:${++this.requestSequence}`, resolution: undefined }
+      const published = { ...copy, workVersion: snapshot, requestedAt, expiresAt: requestedAt + timeout, requestToken: randomUUID(), resolution: undefined }
       const timer = setTimeout(() => {
         const pending = this.pending.get(key)
         if (pending?.request === published) this.settle(key, pending, { decision: 'deny' }, 'expired')
       }, timeout)
-      this.pending.set(key, { taskId, workVersion: snapshot, request: published, resolve, timer })
-      this.publish(taskId, published)
+      this.pending.set(key, { taskId, workVersion: snapshot, request: published, original: request, fingerprint, resolve, timer })
+      this.publish(taskId, structuredClone(published))
     })
   }
 
@@ -98,10 +113,20 @@ export class PermissionBroker {
     const key = String(requestId)
     const pending = this.pending.get(key)
     if (!pending) return { ok: false, error: '请求不存在或已超时' }
+    if (this.requireToken && decision === 'allow' && !requestToken) {
+      this.settle(key, pending, { decision: 'deny' }, 'invalidated')
+      return { ok: false, error: '权限请求已更新，请重新选择' }
+    }
     if (requestToken !== undefined && requestToken !== pending.request.requestToken) return { ok: false, error: '权限请求已更新，请重新选择' }
     if (pending.request.expiresAt! <= Date.now()) {
       this.settle(key, pending, { decision: 'deny' }, 'expired')
       return { ok: false, error: '权限请求已超时并拒绝' }
+    }
+    let unchanged = false
+    try { unchanged = JSON.stringify(pending.original) === pending.fingerprint } catch { /* reject */ }
+    if (!unchanged) {
+      this.settle(key, pending, { decision: 'deny' }, 'invalidated')
+      return { ok: false, error: '权限请求内容已更改，请重新选择' }
     }
     const current = this.getWorkVersion?.(pending.taskId) ?? this.taskVersions.get(pending.taskId) ?? pending.workVersion
     if ((workVersion !== undefined && workVersion !== pending.workVersion) || current !== pending.workVersion) {
@@ -111,6 +136,7 @@ export class PermissionBroker {
     const option = pending.request.options.find((item) => item.optionId === optionId && permissionDecision(item.response.decision) === decision)
     if (decision === 'allow' && !option) return { ok: false, error: '授权选项无效，请重新选择' }
     this.settle(key, pending, { ...(option ? { optionId } : {}), decision }, 'answered')
+    this.onAnswer?.(pending.taskId, pending.request, decision)
     return { ok: true }
   }
 

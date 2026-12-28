@@ -8,11 +8,15 @@ import { isOfficeTask } from '../../agent-sessions'
 import type { BorrowService } from '../../borrow-service'
 import type { ConsultService } from '../../consult-service'
 import { MAX_DEPTH } from '../../delegate'
+import { contextAlertTier } from '../../../shared/context-usage'
+import { findHandoffSuccessor } from '../../handoff'
 import type { InnerCouncilService } from '../../inner-council'
 import { readTextPage, type McpRunBinding } from '../../mcp-delegation-server'
 import { buildHostFraming } from '../../prompts'
 import type { TaskStore } from '../../store'
 import type { TeamEvolutionService } from '../../team-evolution'
+import { relayHold } from '../../relay-gate'
+import { hasPendingRelayInput } from '../../relay-safety'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { RunScopes, TaskScopes } from '../scopes'
 import { stageLabelOf, type McpBindingContext, type McpHostContext, type StageLabelPorts } from './context'
@@ -159,6 +163,13 @@ export function createContextSnapshotHandlers(
         hasInvestigateTool: host.hasInvestigation,
         canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council && !current.consult,
         canHandoff: host.canHandoff,
+        ...(current.relayProgress ? { relay: {
+          stage: current.relayProgress.stage, stageTaskId: current.relayProgress.stageTaskId,
+          sessionIndex: current.relayProgress.sessionIndex, handoffCount: current.relayProgress.handoffCount,
+          state: current.relayProgress.state, requirementVersion: current.relayProgress.requirementVersion,
+          contextAlert: contextAlertTier(current.contextUsage)
+        } } : {}),
+        relayBlockedByPendingInput: (hasPendingRelayInput(current) || !!relayHold(ports.store.list(), taskId)) && !findHandoffSuccessor(ports.store.list(), current),
         canConcludeRelay: host.canConcludeRelay,
         canReadParentTask: !!host.parents,
         ...(host.parents ? { parentTask: {

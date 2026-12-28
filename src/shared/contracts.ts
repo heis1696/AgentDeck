@@ -320,7 +320,11 @@ export interface IssueTransferPreviewStats {
   failureCode?: string
 }
 
+/** 由主进程生成的转接快照版本，不向渲染层暴露运行凭据。 */
 export interface IssueTransferPreview {
+  previewRevision?: string
+  latestTaskId?: string
+  hasPendingQuestion?: boolean
   ok: boolean
   error?: string
   sourceTaskId?: string
@@ -341,6 +345,7 @@ export interface IssueTransferPreview {
 }
 
 export interface IssueTransferInput {
+  previewRevision?: string
   sourceTaskId: string
   targetAgentId: string
   instruction?: string
@@ -355,6 +360,7 @@ export interface IssueTransferInput {
 }
 
 export interface IssueTransferResult {
+  stalePreview?: boolean
   ok: boolean
   error?: string
   issue?: Issue
@@ -418,6 +424,7 @@ export interface PendingFollowUpAddResult extends IpcResult {
 }
 
 export interface SendFollowUpNowInput {
+  expected?: import('./relay-live').RelayTarget & { requirementVersion: number }
   /** 直接从输入框立即发送时的正文（与 itemId 二选一） */
   content?: string
   /** 从待发送队列挑选指定条目立即发送（与 content 二选一） */
@@ -631,6 +638,7 @@ export interface AgentDeckApi {
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) => Promise<IpcResult>
     /** 将追问加入待发送队列（执行/排队中自动排队；恰已完成时直接发起追问）。可选字段兼容旧 preload。 */
     enqueueFollowUp?: (id: string, input: PendingFollowUpAddInput) => Promise<PendingFollowUpAddResult>
+    relayCommand?: (input: import('./relay-live').RelayCommand) => Promise<IpcResult>
     /** 修改待发送队列中指定条目的正文。可选字段兼容旧 preload。 */
     updatePendingFollowUp?: (id: string, itemId: string, content: string) => Promise<IpcResult>
     /** 移除待发送队列中指定条目（不传 itemId 表示清空该任务全部待发送）。可选字段兼容旧 preload。 */
@@ -731,6 +739,9 @@ export interface AgentDeckApi {
     onUpdated: (cb: (council: InnerCouncilRecord) => void) => () => void
     onDeleted: (cb: (councilId: string) => void) => () => void
   }
+  checkpoints?: import('./checkpoints').CheckpointApi
+  composerPrediction?: import('./composer-prediction').ComposerPredictionApi
+  relayReview?: import('./relay-review').RelayReviewApi
   consults?: {
     list: (parentTaskId?: string) => Promise<ConsultRecord[]>
     get: (consultId: string) => Promise<ConsultRecord | null>

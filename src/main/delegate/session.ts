@@ -21,6 +21,7 @@ import type {
 import type { DelegationSessionRuntime } from './runtime'
 import { ancestorBudget } from './budget'
 import { adoptDelegationTurn } from './adopt'
+import { listTransferredDeliveries, transferableReviewEntries } from '../delivery-handoff'
 import { feedbackRejections } from './rejections'
 import { runDelegationWaitStep } from './wait-step'
 import { finalizeDelegationSession } from './finalize'
@@ -107,7 +108,8 @@ export async function createDelegationSession(
     if (full) pushEvent(taskId, full)
   }
 
-  const hasRepo = subs.length && task.workdir ? await isGitRepo(task.workdir) : false
+  const transferred = task.transfer && runId ? transferableReviewEntries(store.list(), taskId, runId) : []
+  const hasRepo = (subs.length > 0 || transferred.length > 0) && task.workdir ? await isGitRepo(task.workdir) : false
   if (!active()) return null
   const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
   if (!active()) return null
@@ -140,7 +142,7 @@ export async function createDelegationSession(
     hasRepo,
     baseBranch,
     rounds: 0,
-    deliveredReportSeq: 0,
+    deliveredReportSeq: task.transfer ? listTransferredDeliveries(store.list(), taskId).length : 0,
     rejectedFeedbacks: 0,
     bailed: false,
     budgetTailCollected: false,
@@ -152,6 +154,14 @@ export async function createDelegationSession(
     reviewVerdicts: new Map<string, { verdict: 'pass' | 'fail'; note?: string }>(),
     pendingChildren: new Map<string, DelegateCall>(),
     observeOnlyChildIds: new Set<string>()
+  }
+
+  // Deliver through the existing report/review path, without starting old workers.
+  for (const entry of transferred) {
+    const child = store.get(entry.childId)
+    if (!child) continue
+    state.allChildren.push(child.id)
+    state.pendingChildren.set(child.id, { to: entry.worker, prompt: child.prompt })
   }
 
   const pendingRejections = () => typeof runner.peekDelegateRejections === 'function'

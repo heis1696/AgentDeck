@@ -8,6 +8,11 @@ import { findHandoffSuccessor } from './handoff'
 import { isIntegrationBranch, isLegacyMislabeledIntegrationBranch, resolveInheritedIntegrationState } from './git'
 import { goalLaunchPrompt } from './prompts/goal'
 import { sanitizeTransferText } from './prompts/handoff'
+import type { RelayArchive } from './relay-archive'
+import { relayBrief } from './relay-brief'
+import { awaitingVerification, pendingGuidance } from './relay-gate'
+import { transferRevision, transferTeam, transferSource } from './transfer-state'
+import { MANUAL_DELIVERY_REASON, deliverySourceHead, deliveryVersion } from './delivery-handoff'
 import { sameExecutionOwner, type TaskStore } from './store'
 
 export { sanitizeTransferText }
@@ -101,29 +106,34 @@ export function buildTransferContext(input: {
   sourceTask: Task
   sourceIssue?: Pick<Issue, 'id' | 'identifier' | 'title'>
   chain?: readonly Task[]
+  archive?: RelayArchive
   allTasks: readonly Task[]
   readEvents: (taskId: string) => readonly TaskEvent[]
   gitSummary?: WorkspaceGitSummary
   agents?: readonly Pick<Agent, 'id' | 'name' | 'backend'>[]
 }): { summary: string; stats: IssueTransferPreviewStats } {
   const { sourceTask: task, allTasks, gitSummary: git } = input
-  const chain = input.chain?.length ? input.chain : collectTransferChain(task, allTasks)
+  const archive = input.archive
+  const chain = archive?.chain ?? (input.chain?.length ? input.chain : collectTransferChain(task, allTasks))
   const chainIds = new Set(chain.map((c) => c.id))
-  const children = allTasks.filter((t) => t.parentTaskId === task.id && !t.council && !t.officeAgentId && !t.meetingId && t.meetingTaskRole !== 'member' && t.meetingTaskRole !== 'investigation')
+  const children = allTasks.filter((t) => (t.parentTaskId === task.id || t.deliveryHandoff?.ownerTaskId === task.id) && !t.council && !t.officeAgentId && !t.meetingId && t.meetingTaskRole !== 'member' && t.meetingTaskRole !== 'investigation')
   const relatedChildren = allTasks.filter((t) => t.parentTaskId && chainIds.has(t.parentTaskId) && !t.council && !t.officeAgentId && !t.meetingId)
-  const events = input.readEvents(task.id)
-  const turns = collectTransferTurns(events, task.result)
+  const events = archive ? [] : input.readEvents(task.id)
+  const indexed = archive?.snapshot.indexes.find(i => i.taskId === task.id)
+  const turns = indexed?.recent.length ? indexed.recent : collectTransferTurns(events, task.result)
 
   const files = new Set<string>()
   const addFile = (raw: string | undefined) => {
     const clean = raw?.trim()
     if (clean) files.add(clean)
   }
+  if (archive) for (const idx of archive.snapshot.indexes) idx.files.forEach(addFile)
   for (const t of [...chain, ...relatedChildren]) {
     for (const line of (t.gitStat || '').split(/\r?\n/)) {
       const bar = line.indexOf('|')
       if (bar > 0) addFile(line.slice(0, bar))
     }
+    if (archive) continue
     const tEvents = t.id === task.id ? events : input.readEvents(t.id)
     for (const e of tEvents) {
       const data = e.data as { edit?: { file?: unknown } } | undefined
@@ -152,7 +162,7 @@ export function buildTransferContext(input: {
     `${agentNameOf(task)}（${task.backend}） · 状态：${task.status}`
   ]
   if (failure) statusLines.push(`失败信息：${clipText(failure, 600)}`)
-  if (pendingSummary) statusLines.push(`挂起提问（转接时自动取消）：${pendingSummary}`)
+  if (pendingSummary) statusLines.push(`待答问题（随转接移交）：${pendingSummary}`)
   const status = statusLines.join('\n')
 
   const gitLines = ['【工作区与 Git 现场】']
@@ -202,10 +212,11 @@ export function buildTransferContext(input: {
   const conversation = `【近期关键对话与结论（按时间顺序）】\n${selectedTurns.join('\n\n') || '无记录'}`
 
   const rawSummary = [
-    clipText(intro, 1_900),
+    ...(archive ? [relayBrief(archive)] : []),
+    clipText(intro, archive ? 650 : 1_900),
     clipText(status, 950),
-    clipText(gitText, 1_200),
-    workerText ? clipText(workerText, 1_650) : '',
+    clipText(gitText, archive ? 620 : 1_200),
+    workerText ? clipText(workerText, archive ? 600 : 1_650) : '',
     clipText(conversation, 2_700)
   ].filter(Boolean).join('\n\n')
   const summary = clipText(sanitizeTransferText(rawSummary), TRANSFER_SUMMARY_MAX_CHARS)
@@ -254,6 +265,7 @@ export function buildGoalTransferPrompt(
 export interface ResolveTransferTaskInput {
   sourceTaskId: string
   issueId: string
+  expectedRevision?: string
   expectedRunId?: string
   expectedExecutionOwner?: ExecutionOwner
   title: string
@@ -281,9 +293,18 @@ export type ResolveTransferTaskResult =
  * 杜绝同源重复转接与历史旧棒绕过最新执行；对相同源任务与目标队长的重放请求保持幂等返回同一后继。
  */
 export function resolveTransferTask(
-  store: Pick<TaskStore, 'transaction'>,
+  store: Pick<TaskStore, 'transaction'> & Partial<Pick<TaskStore, 'readEvents' | 'list'>>,
   input: ResolveTransferTaskInput
 ): ResolveTransferTaskResult {
+  let history: TaskEvent[] | undefined
+  if (store.list?.().some(t => t.parentTaskId === input.sourceTaskId || t.deliveryHandoff?.ownerTaskId === input.sourceTaskId)) {
+    try { history = store.readEvents?.(input.sourceTaskId, 0, Number.MAX_SAFE_INTEGER) } catch { /* unknown history is quarantined */ }
+  }
+  const heads = new Map<string, { version: string; head?: string }>()
+  for (const child of store.list?.() ?? []) {
+    if ((child.parentTaskId !== input.sourceTaskId && child.deliveryHandoff?.ownerTaskId !== input.sourceTaskId) || !child.worktree?.branch || child.status !== 'done' || child.worktree.mergedIntoBranch || child.worktree.mergedAt) continue
+    heads.set(child.id, { version: deliveryVersion(child), head: deliverySourceHead(child) })
+  }
   return store.transaction((tx): ResolveTransferTaskResult => {
     const source = tx.get(input.sourceTaskId)
     if (!source) return { ok: false, error: '原任务不存在或已被清理' }
@@ -295,6 +316,14 @@ export function resolveTransferTask(
       }
       return { ok: false, error: '该任务已被更新的执行取代，请在 Issue 最新执行上发起转接' }
     }
+    const children = transferTeam(all, source.id)
+    if (children.some(t => t.status === 'running' || t.gitOperation) || source.gitOperation) {
+      return { ok: false, error: '原任务或子任务仍在运行或处理 Git 操作，请刷新后重试' }
+    }
+    if (input.expectedRevision && (
+      transferSource(all, source, input.issueId)?.id !== source.id ||
+      transferRevision(source, children) !== input.expectedRevision
+    )) return { ok: false, error: '转接来源已变化，请刷新后重试' }
     const supersededByNewer = all.some((candidate) =>
       candidate.id !== source.id
       && candidate.issueId === input.issueId
@@ -325,6 +354,7 @@ export function resolveTransferTask(
       workdir: inherited.workdir,
       issueId: input.issueId,
       continuesFrom: source.id,
+      ...(source.continuousRelay && !input.goalId && !source.goalId ? { continuousRelay: true } : {}),
       trigger: 'handoff',
       ...(familyId.trim() ? { familyId: familyId.trim() } : {}),
       agentId: input.agentId,
@@ -342,6 +372,83 @@ export function resolveTransferTask(
       ...(input.parked ? { parked: true } : {}),
       ...(inheritedRequestSpanId ? { requestSpanId: inheritedRequestSpanId } : {})
     })
+    const frozen = source.relayControl === 'pause' || source.relayControl === 'stop' || source.relayGuard?.decision === 'pause'
+    if (frozen || awaitingVerification(all, source.id) || pendingGuidance(source)) {
+      tx.update(created.id, { parked: true, relayControl: source.relayControl === 'stop' ? 'stop' : 'pause',
+        relayGuard: source.relayGuard,
+        relayMessages: source.relayMessages?.filter(m => m.action === 'guide').map(m => ({ ...m, receipts: m.receipts.map(r =>
+          r.state === 'delivered' || r.state === 'withdrawn' ? r : { ...r, state: 'stale' as const, detail: '队长已转接，请撤回后确认新对象' }) })) })
+    }
+    // A fallback/conflict record is not copied by the ordinary handoff helper.
+    // Preserve every unresolved branch, but require a fresh source/target review.
+    const pendingIntegration = source.integration && source.integration.mode !== 'dismissed'
+      && (!!source.integration.pendingBranches?.length || !!source.integration.heldBranches?.length)
+    if (pendingIntegration && !tx.update(created.id, { integration: { ...source.integration, runId: undefined }, deliveryIntegrationNeedsReview: true })) {
+      throw new Error('待集成交付移交失败')
+    }
+    if (!tx.update(source.id, { deliveryTransferToTaskId: created.id })) throw new Error('交付归属封存失败')
+    // Seal the old disposition in the same transaction as the successor.
+    // Only direct deliveries (or deliveries explicitly handed to this source) move;
+    // nested children are evidence of their own parent, not independent merge units.
+    for (const child of children) {
+      const previous = child.deliveryHandoff
+      if (child.parentTaskId !== source.id && previous?.ownerTaskId !== source.id) continue
+      if (previous && previous.ownerTaskId !== source.id) continue
+      if (child.investigation || child.consult || child.council || child.borrow?.mode === 'readonly') continue
+      const originalLeader = all.find(t => t.id === child.parentTaskId)
+      const record = originalLeader?.dispatchLedger?.records.find(r => r.dispatchId && r.dispatchId === child.dispatchId)
+      const held = [source, originalLeader].some(t => t?.integration?.heldBranches?.some(h => h.taskId === child.id || h.branch === child.worktree?.branch))
+      const action = history?.map(e => (e.data as { action?: { kind?: string; childId?: string; verdict?: string } } | undefined)?.action)
+        .filter(a => a?.kind === 'review' && a.childId === child.id).pop()
+      const review = child.deliveryReview
+      const priorVerdict = review && review.childRunId === child.runId ? review.verdict
+        : action?.verdict === 'pass' || action?.verdict === 'fail' ? action.verdict : previous?.priorVerdict
+      const merged = !!(child.worktree?.mergedIntoBranch || child.worktree?.mergedAt || previous?.state === 'merged')
+      const rejected = priorVerdict === 'fail' || previous?.state === 'rejected'
+      const version = deliveryVersion(child)
+      const captured = heads.get(child.id)
+      const sourceHead = previous?.sourceHead ?? captured?.head
+      const sourceUncertain = !!child.worktree?.branch && (!captured?.head || captured.version !== version
+        || (!!previous?.sourceHead && previous.sourceHead !== captured.head))
+      const historyIncomplete = !history || (source.eventCount ?? 0) > history.length
+        || (!!child.delegateDeliveredAt && (source.eventCount ?? 0) === 0)
+      const uncertain = sourceUncertain || (!!previous && previous.childVersion !== version) || historyIncomplete || !child.runId || child.status !== 'done' || !!child.gitOperation || !!record?.isolated
+        || !!held || previous?.state === 'quarantined'
+        || (!!record?.barrier && !priorVerdict) || record?.barrier?.kind === 'integration_started'
+        || (!!priorVerdict && !!source.integration?.pendingBranches?.some(b => b === source.integration?.branch || b === `agentdeck/task-${source.id}`))
+      const accepted = previous?.state === 'accepted' && previous.childVersion === version && !sourceUncertain
+      const state = merged ? 'merged' as const : rejected ? 'rejected' as const : accepted ? 'accepted' as const
+        : uncertain ? 'quarantined' as const : 'pending_review' as const
+      const handoff = {
+        ownerTaskId: created.id, fromTaskId: source.id, childRunId: child.runId || 'unknown', childVersion: version,
+        transferredAt: Date.now(), state,
+        ...(sourceHead ? { sourceHead } : {}),
+        ...(record?.promptDigest || previous?.promptDigest ? { promptDigest: record?.promptDigest || previous?.promptDigest } : {}),
+        ...(priorVerdict ? { priorVerdict } : {}),
+        ...(state === 'quarantined' ? { reason: previous?.state === 'quarantined' && previous.reason === MANUAL_DELIVERY_REASON
+          && previous.childVersion === version && !sourceUncertain ? MANUAL_DELIVERY_REASON : '交付状态或历史审核证据不完整，需人工核对' } : {})
+      }
+      if (!tx.update(child.id, { deliveryHandoff: handoff, delegateOwnerRunId: `transfer:${created.id}` })) {
+        throw new Error('交付处置权移交失败')
+      }
+    }
+    // 只在成功创建后继的同一事务中移交输入，手写摘要不影响结构化问卷。
+    const pending = source.pendingQuestion?.status === 'pending' ? source.pendingQuestion : undefined
+    const queue = source.pendingFollowUps?.length ? source.pendingFollowUps : undefined
+    if (pending || queue) {
+      tx.update(created.id, {
+        ...(pending ? { pendingQuestion: pending } : {}),
+        ...(queue ? { pendingFollowUps: queue } : {})
+      })
+      tx.update(source.id, {
+        ...(pending ? { pendingQuestion: { ...pending, status: 'cancelled', answeredAt: Date.now() } } : {}),
+        ...(queue ? { pendingFollowUps: undefined } : {})
+      })
+    }
+    // 与 TaskStore.claimRun 共用同一事务锁。抢先领取的子单会在前面阻止转接。
+    for (const child of children) {
+      if (child.status === 'queued' && !child.parked) tx.update(child.id, { parked: true })
+    }
     if (!exemptFromDispatchIdentity) {
       tx.update(created.id, { segmentId: deriveSegmentId(created.id) })
     }

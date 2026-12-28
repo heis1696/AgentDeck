@@ -87,7 +87,6 @@ export function hostRunnerOptions(settings: AppSettings) {
     permissionTimeoutMs: settings.permissionTimeoutMs,
     maxRetryAttempts: settings.maxRetryAttempts,
     retryBackoffMs: settings.retryBackoffMs,
-    maxHandoffChain: settings.maxHandoffChain,
     delegateMaxRounds: settings.delegateMaxRounds,
     delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
     delegateMaxDepth: settings.delegateMaxDepth,
@@ -104,10 +103,11 @@ export function createStageRelayHandler(deps: {
   notifyTaskChanged: (task: Task) => void
   issueRelay: IssueRelayChannels
 }): (input: Parameters<ContinueHandler>[0]) => Task | null {
-  return ({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason }) => {
+  return (input) => {
+    const { sourceTaskId } = input
     const source = deps.store.get(sourceTaskId)
     if (!source) return null
-    const resolved = deps.taskService.resolveHandoffTask({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason })
+    const resolved = deps.taskService.resolveHandoffTask(input)
     if (!resolved) return null
     const { task, created } = resolved
     if (!created) {
@@ -120,13 +120,14 @@ export function createStageRelayHandler(deps: {
       // 停放的后继对用户是隐形的（调度泵与重启对账都跳过 parked）——落一条 Issue 评论
       // 把"等你启动"喊到用户看得到的地方，只在新建时追加。
       if (task.parked && task.issueId) {
+        const label = task.relayMode === 'context' ? '同阶段续做' : '阶段接力'
         const firstLine = task.prompt.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? task.title
         // 停放通知走统一中继：评论未送达（Issue 不存在）降级为后继任务事件留痕
         relayIssueCommentOrEvent(deps.issueRelay, {
           issueId: task.issueId,
           taskId: task.id,
-          comment: `⏸ 阶段接力已备好：${firstLine.slice(0, 80)}——下一阶段在等你启动（打开该 Issue 的最新执行，点「▶ 启动」）`,
-          fallbackEventText: `⚠ 停放通知未送达（Issue 不存在）：阶段接力已备好，等用户启动`,
+          comment: `⏸ ${label}已备好：${firstLine.slice(0, 80)}——新会话在等你启动（打开该 Issue 的最新执行，点「▶ 启动」）`,
+          fallbackEventText: `⚠ 停放通知未送达（Issue 不存在）：${label}已备好，等用户启动`,
           author: { type: 'agent', id: source.agentId ?? 'relay' }
         })
       }

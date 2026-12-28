@@ -906,6 +906,13 @@ console.log('3. 端到端 MCP 委派闭环：')
     const P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES = 42
     const P2_LEADER_B1_TOTAL_DELTA_BYTES = P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES // 386B
 
+    // P-3 施工计划登记（agentdeck_register_relay_plan，canHandoff 画像 +1 工具）批准的精确增量（UTF-8 字节）：
+    // - 顶层描述 +330B；inputSchema +579B；含数组分隔符的总 JSON +982B；b1 / legacy 两态同增量（工具定义不含协议分支）
+    // - 仅影响 canHandoff 的画像：leader-full 与 solo（leader-basic/roster-* 未开 canHandoff，两态均 +0B）
+    const P3_RELAY_PLAN_DESC_DELTA_BYTES = 330
+    const P3_RELAY_PLAN_SCHEMA_DELTA_BYTES = 579
+    const P3_RELAY_PLAN_TOTAL_DELTA_BYTES = 982
+
     // P-4 ask_user 自定义补充缺省开启：allowCustom 描述由「允许用户填写自定义答案，默认关闭」(48B) 改为
     // 「默认开启自定义补充，传 false 关闭」(46B)，inputSchema 精确 -2B；仅影响带 ask_user 的画像（leader-* / solo），两态同增量
     const P4_ASK_USER_SCHEMA_DELTA_BYTES = -2
@@ -923,14 +930,17 @@ console.log('3. 端到端 MCP 委派闭环：')
     // - leader-roster-5：实测 6657->7043 / 4215->4559 / 1979->2021，预算 6950->7350 / 4400->4750 / 2075->2120
     // - leader-roster-20：实测 7883->8269 / 4545->4889 / 2875->2917，预算 8250->8650 / 4750->5100 / 3015->3060
     // - worker / solo / office / consult / council：实测 +0B，预算不动
+    // - 2026-12-28 施工计划登记 P-3（agentdeck_register_relay_plan，canHandoff 画像各 +1 工具，两态同增量
+    //   json +982 / schema +579 / desc +330）：leader-full 实测 22577->23559 / 15460->16039 / 5437->5767，预算按实测定稿；
+    //   solo 实测 12018->13000 / 8034->8613 / 3044->3374，预算按实测定稿
     const PROFILE_BUDGETS = {
       'leader-basic': { toolsCount: 6, maxToolsJsonBytes: 6250, maxInputSchemasJsonBytes: 4160, maxTopLevelDescriptionBytes: 1675 },
-      'leader-full': { toolsCount: 25, maxToolsJsonBytes: 22850, maxInputSchemasJsonBytes: 16200, maxTopLevelDescriptionBytes: 5695 },
+      'leader-full': { toolsCount: 26, maxToolsJsonBytes: 23559, maxInputSchemasJsonBytes: 16039, maxTopLevelDescriptionBytes: 5767 },
       'leader-roster-1': { toolsCount: 7, maxToolsJsonBytes: 7000, maxInputSchemasJsonBytes: 4660, maxTopLevelDescriptionBytes: 1880 },
       'leader-roster-5': { toolsCount: 7, maxToolsJsonBytes: 7350, maxInputSchemasJsonBytes: 4750, maxTopLevelDescriptionBytes: 2120 },
       'leader-roster-20': { toolsCount: 7, maxToolsJsonBytes: 8650, maxInputSchemasJsonBytes: 5100, maxTopLevelDescriptionBytes: 3060 },
       worker: { toolsCount: 4, maxToolsJsonBytes: 1980, maxInputSchemasJsonBytes: 1070, maxTopLevelDescriptionBytes: 630 },
-      solo: { toolsCount: 14, maxToolsJsonBytes: 12250, maxInputSchemasJsonBytes: 8430, maxTopLevelDescriptionBytes: 3190 },
+      solo: { toolsCount: 15, maxToolsJsonBytes: 13000, maxInputSchemasJsonBytes: 8613, maxTopLevelDescriptionBytes: 3374 },
       office: { toolsCount: 7, maxToolsJsonBytes: 5000, maxInputSchemasJsonBytes: 3050, maxTopLevelDescriptionBytes: 1470 },
       consult: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 },
       council: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 }
@@ -1066,15 +1076,14 @@ console.log('3. 端到端 MCP 委派闭环：')
       `7：convene_council 描述体积严格小于压缩前基线且不超上限（${councilDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.councilDescBytes}B，上限 ${DESCRIPTION_BUDGETS.councilDescMaxBytes}B）`
     )
     check(
-      leaderFullM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
-      `7：leader-full 全能力画像描述及扣除 P-1(${P1_LEADER_SCHEMA_DELTA_BYTES}B) 与 P-2(${P2_LEADER_B1_TOTAL_DELTA_BYTES}B) 获批增量后的总 JSON 体积均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B - ${P1_LEADER_SCHEMA_DELTA_BYTES}B - ${P2_LEADER_B1_TOTAL_DELTA_BYTES}B = ${leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
+      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      `7：leader-full 全能力画像扣除 P-1(${P1_LEADER_SCHEMA_DELTA_BYTES}B)/P-2(${P2_LEADER_B1_TOTAL_DELTA_BYTES}B)/P-3(${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B) 获批增量后的总 JSON 与扣除描述增量后的 desc 均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B - ${P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES}B - ${P3_RELAY_PLAN_DESC_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B - 获批增量 = ${leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
     )
     check(
-      soloM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
-      && soloM.toolsJsonBytes < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
-      `7：solo 画像描述与总 JSON 体积均严格小于压缩前基线（desc ${soloM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes}B；json ${soloM.toolsJsonBytes}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes}B）`
+      (soloM.topLevelDescriptionBytes - P3_RELAY_PLAN_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
+      && (soloM.toolsJsonBytes - P3_RELAY_PLAN_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
+      `7：solo 画像扣除 P-3(${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B) 获批增量后的描述与总 JSON 体积均严格小于压缩前基线（desc ${soloM.topLevelDescriptionBytes}B - ${P3_RELAY_PLAN_DESC_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes}B；json ${soloM.toolsJsonBytes}B - ${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes}B）`
     )
 
     // ================= 8. 压缩后语义保留断言（验收 22） =================
@@ -1119,13 +1128,13 @@ console.log('3. 端到端 MCP 委派闭环：')
       '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
-    // 再加 P-4 ask_user allowCustom 描述改写精确增量 -2B = 15458B（25 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES
+    // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B = 16037B（26 个工具）
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 25 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      `9：leader-full 全部 26 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {

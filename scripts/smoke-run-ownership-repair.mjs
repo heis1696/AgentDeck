@@ -299,11 +299,28 @@ async function main() {
 
     const stale = prompts[0]
     const resolved = runnerA.resolvePermission(stale.requestId, 'allow', 'allow', stale.requestToken)
-    check(resolved.ok === true, `the stale approval is still answerable (got ${JSON.stringify(resolved)})`)
+    check(resolved.ok === false, `the stale approval is rejected (got ${JSON.stringify(resolved)})`)
     await sleep(150)
     latestEvents.onEvent(toolEvent())
     check(await until(() => prompts.length === 2), `the replacement run still trips the guard (prompts ${prompts.length})`)
     check(!storeA.readEvents(task.id).some((event) => (event.text ?? '').includes('人工审批通过')), 'the stale approval wrote no event into the replacement run')
+    const fresh = prompts[1]
+    const freshResult = runnerA.resolvePermission(fresh.requestId, 'allow', 'allow', fresh.requestToken)
+    check(freshResult.ok === true, `the current run approval remains answerable (got ${JSON.stringify(freshResult)})`)
+    const child = storeA.create({ title: 'read-only', prompt: 'inspect', workdir: '', backend: backend.id, parentTaskId: task.id, investigation: true })
+    const permission = (requestId, toolName) => ({ requestId, toolName, reason: 'test', riskLevel: 'low', input: { path: 'a' }, options: [{ optionId: 'allow', name: 'allow', response: { decision: 'allow' } }] })
+    check((await runnerA.askPermission(child.id, permission('write-denied', 'Write'))).decision === 'deny', 'readonly worker refuses write approval')
+    const reading = runnerA.askPermission(child.id, permission('read-allowed', 'Read'))
+    const readPending = runnerA.pendingPermissions(child.id)[0]
+    check(!!readPending && runnerA.resolvePermission(readPending.requestId, 'allow', 'allow', readPending.requestToken).ok, 'readonly worker can approve a known read tool')
+    check((await reading).decision === 'allow', 'readonly read reaches the provider')
+    const beforePause = runnerA.askPermission(child.id, permission('parent-pause', 'Read'))
+    const oldToken = runnerA.pendingPermissions(child.id)[0].requestToken
+    storeA.update(task.id, { relayControl: 'pause' })
+    runnerA.pushTask(task.id)
+    check((await beforePause).decision === 'deny', 'parent push invalidates a child pending approval')
+    check(!runnerA.resolvePermission('parent-pause', 'allow', 'allow', oldToken).ok, 'child token cannot be replayed after parent pause')
+
     await runnerA.shutdown()
   }
 

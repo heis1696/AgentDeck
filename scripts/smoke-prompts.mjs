@@ -295,7 +295,7 @@ check(p.CONTINUE_BLOCK.includes('什么时候用') && p.CONTINUE_BLOCK.includes(
 // 固化三段措辞（检查动作、两种处置），并钉住位置——必须在保守默认句之前（列表开头）。
 check(p.CONTINUE_BLOCK.includes('先主动检查是否还有后续阶段') &&
   p.CONTINUE_BLOCK.includes('有明确后续阶段，就在收尾回复的最后一行交接') &&
-  p.CONTINUE_BLOCK.includes('没有后续阶段、或任务原文根本没提分阶段，就正常收尾，不输出任何标记'),
+  p.CONTINUE_BLOCK.includes('没有后续阶段时，持续施工或接力任务申报收官') && p.CONTINUE_BLOCK.includes('普通单轮任务正常收尾，不输出任何标记'),
   '接力协议：收尾前主动检查后续阶段（检查动作 + 有/无后续阶段两种处置的措辞）')
 check(p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') > -1 &&
   p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') < p.CONTINUE_BLOCK.indexOf('阶段进行中、拿不准要不要切会话'),

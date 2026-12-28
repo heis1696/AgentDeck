@@ -36,6 +36,7 @@ const DELEGATE_REASON_RE = /\breason\s*=\s*"([^"]*)"/
 // 无 to 的委派降级卡片 / 未闭合标记的提示文案
 const TRUNCATED_HINT = '未闭合'
 const CONTINUE_START_RE = /\bstart\s*=\s*"([^"]*)"/
+const CONTINUE_MODE_RE = /\bmode\s*=\s*["']([^"']*)["']/
 const ROUND_OUTCOME_RE = /\boutcome\s*=\s*"([^"]*)"/
 const ROUND_REASON_RE = /\breason\s*=\s*"([^"]*)"/
 const REVIEW_OF_RE = /\bof\s*=\s*"([^"]*)"/
@@ -159,24 +160,25 @@ function DelegateFallbackCard({ prompt, truncated }: { prompt: string; truncated
   )
 }
 
-// 硬切接力卡片：领队输出 <continue start> 时，本回合在此硬切新会话，简报是唯一携带物。
-// 紫色系对齐看板上已有的「阶段接力」徽章（.badge-handoff）。
-export function ContinueCard({ start, brief, truncated }: { start?: string; brief: string; truncated?: boolean }) {
+// 硬切接力卡片：领队输出 <continue start [mode]> 时，本回合在此硬切新会话，简报是唯一携带物。
+// 紫色系对齐看板上已有的「阶段接力」徽章（.badge-handoff）；mode="context" 时展示为同阶段续做。
+export function ContinueCard({ start, mode, brief, truncated }: { start?: string; mode?: string; brief: string; truncated?: boolean }) {
   const body = brief.trim()
   const excerpt = excerptOf(body)
+  const isContext = mode === 'context'
   return (
     <div className="continue-card">
       <div className="continue-card-head">
         <span className="continue-card-icon"><FastForward size={12} aria-hidden="true" /></span>
-        <span className="continue-card-tag">硬切</span>
-        <span className="continue-card-title">阶段接力</span>
+        <span className="continue-card-tag">{isContext ? '换会话' : '硬切'}</span>
+        <span className="continue-card-title">{isContext ? '同阶段续做' : '阶段接力'}</span>
         <span className="continue-card-mode">{start === 'parked' ? '等你启动' : '自动开始'}</span>
         {truncated ? <span className="continue-card-mode" title="协议标记未闭合，以下内容按原文展示">{TRUNCATED_HINT}</span> : null}
       </div>
       <details className="continue-card-body" open={truncated ? true : undefined}>
         <summary>
           <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
-          <span className="continue-card-summary-label">交接简报</span>
+          <span className="continue-card-summary-label">{isContext ? '续做简报' : '交接简报'}</span>
           {excerpt ? <span className="continue-card-excerpt">{excerpt}</span> : null}
         </summary>
         <pre>{body || '（无内容）'}</pre>
@@ -516,7 +518,8 @@ export function renderStreamingMarkers(text: string, parseProtocolTags = true): 
     if (name === 'delegate') {
       nodes.push(<span key={nodes.length} className="stream-tag"><Zap size={11} aria-hidden="true" /> 委派 → {tagAttr(m[0], DELEGATE_TO_RE) ?? '…'}</span>)
     } else {
-      nodes.push(<span key={nodes.length} className="stream-tag stream-tag-violet"><FastForward size={11} aria-hidden="true" /> 阶段接力</span>)
+      const contMode = tagAttr(m[0], CONTINUE_MODE_RE)
+      nodes.push(<span key={nodes.length} className="stream-tag stream-tag-violet"><FastForward size={11} aria-hidden="true" /> {contMode === 'context' ? '同阶段续做' : '阶段接力'}</span>)
     }
   }
   nodes.push(text.slice(last))
@@ -957,7 +960,7 @@ function nextFamilyMatch(family: RegExp, text: string, from: number, codeRanges:
 // 协议标记 → 卡片/芯片；truncated 表示标记未闭合（流式被截断），此时展开正文避免内容被折叠隐藏
 function pushProtocolCard(name: string, openTag: string, body: string, truncated: boolean, nodes: ReactNode[]) {
   if (name === 'continue') {
-    nodes.push(<ContinueCard key={nodes.length} start={tagAttr(openTag, CONTINUE_START_RE)} brief={body} truncated={truncated} />)
+    nodes.push(<ContinueCard key={nodes.length} start={tagAttr(openTag, CONTINUE_START_RE)} mode={tagAttr(openTag, CONTINUE_MODE_RE)} brief={body} truncated={truncated} />)
     return
   }
   const to = tagAttr(openTag, DELEGATE_TO_RE)

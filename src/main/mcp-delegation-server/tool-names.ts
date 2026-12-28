@@ -6,6 +6,8 @@ export const AGENTDECK_MCP_SERVER_NAME = 'agentdeck' as const
 export const AGENTDECK_MCP_TOOLS = {
   askUser: 'agentdeck_ask_user',
   context: 'agentdeck_context',
+  readGuidance: 'agentdeck_read_guidance',
+  reportProgress: 'agentdeck_report_progress',
   dispatchWorker: 'agentdeck_dispatch_worker',
   followupWorker: 'agentdeck_followup_worker',
   submitReview: 'agentdeck_submit_review',
@@ -16,6 +18,7 @@ export const AGENTDECK_MCP_TOOLS = {
   investigate: 'agentdeck_investigate',
   borrowWorker: 'agentdeck_borrow_worker',
   handoffPhase: 'agentdeck_handoff_phase',
+  registerRelayPlan: 'agentdeck_register_relay_plan',
   memoryRead: 'agentdeck_memory_read',
   memorySearch: 'agentdeck_memory_search',
   memoryUpsert: 'agentdeck_memory_upsert',
@@ -34,7 +37,7 @@ export const AGENTDECK_MCP_TOOLS = {
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
 
-/** 九个异步协作工具（统一回执最小集：成功 ok:true + accepted:true + nextStep，拒绝 ok:false + accepted:false + error） */
+/** 十个异步协作工具（统一回执最小集：成功 ok:true + accepted:true + nextStep，拒绝 ok:false + accepted:false + error） */
 export const ASYNC_COLLAB_TOOL_NAMES = new Set<string>([
   AGENTDECK_MCP_TOOLS.dispatchWorker,
   AGENTDECK_MCP_TOOLS.followupWorker,
@@ -44,6 +47,7 @@ export const ASYNC_COLLAB_TOOL_NAMES = new Set<string>([
   AGENTDECK_MCP_TOOLS.conveneCouncil,
   AGENTDECK_MCP_TOOLS.askUser,
   AGENTDECK_MCP_TOOLS.handoffPhase,
+  AGENTDECK_MCP_TOOLS.registerRelayPlan,
   AGENTDECK_MCP_TOOLS.concludeRelay
 ])
 

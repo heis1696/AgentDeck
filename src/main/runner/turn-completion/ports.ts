@@ -1,6 +1,6 @@
 // 回合收尾各模块的宿主端口。每个模块只声明自己用到的动作；
 // attach* 注入的服务与处理器晚于构造才赋值，一律做成函数，调用时读取。
-import type { ProtocolActionData, Task, TaskEvent, TaskSuspendedReason, ThinkingLevel, ThinkingSource } from '../../../shared/types'
+import type { ProtocolActionData, Task, TaskEvent, TaskSuspendedReason } from '../../../shared/types'
 import type { CollabProtocol } from '../../../shared/dispatch-identity'
 import type { BorrowCall } from '../../../shared/borrow'
 import type { ConsultMode } from '../../../shared/consult'
@@ -126,18 +126,17 @@ export interface HandoffOutcome {
 export interface HandoffPorts {
   readonly store: Pick<TaskStore, 'appendEvent' | 'list'>
   readonly mcpServer: Pick<McpDelegationServer, 'hasRun' | 'drainHandoff'>
-  /** 配置缺省时的接力链上限（MAX_HANDOFF_CHAIN） */
-  readonly defaultMaxHandoffChain: number
-  opts(): { maxHandoffChain?: number }
+  relayBusy?(id: string): boolean
   pushEvent(taskId: string, e: TaskEvent): void
   /** 调用当前接力处理器；未接线返回 undefined */
-  continueWith(input: { sourceTaskId: string; issueId: string; brief: string; start: 'auto' | 'parked'; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string }): unknown
+  continueWith(input: import('../../task-service').HandoffTaskCreateInput): unknown
   invalidateRecoveryTicket(taskId: string): void
 }
 
 /** 接力收官申报 */
 export interface RelayConclusionPorts {
-  readonly store: Pick<TaskStore, 'get' | 'updateIf'>
+  relayBusy?(id: string): boolean
+  readonly store: Pick<TaskStore, 'get' | 'updateIf' | 'list'>
   readonly mcpServer: Pick<McpDelegationServer, 'hasRun' | 'drainRelayConclusion'>
   note(taskId: string, text: string, expected?: TaskExpectation): void
   emitProtocolAction(taskId: string, action: ProtocolActionData, text: string, expected?: TaskExpectation): void
@@ -145,10 +144,12 @@ export interface RelayConclusionPorts {
 
 /** TurnCoordinator 组装与回合收尾；各步骤的端口按模块分组下传 */
 export interface CompleteTurnPorts {
+  relayBusy?(id: string): boolean
   readonly delegation: DelegationContextPorts
   readonly promptActions: PromptActionPorts
   readonly channels: ChannelStepPorts
-  readonly store: Pick<TaskStore, 'get' | 'list'>
+  /** 含 transaction：施工计划登记（relay-plan）的 Prompt 通道受理即原子落盘 */
+  readonly store: Pick<TaskStore, 'get' | 'list' | 'transaction'>
   readonly runScopes: Pick<RunScopes, 'of'>
   readonly mcpServer: Pick<McpDelegationServer, 'hasRun'>
   readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>

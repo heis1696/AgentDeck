@@ -16,7 +16,9 @@
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import type { BackendRuntimeHint } from '../../shared/runtime-status'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
-import type { TaskExpectation } from '../store'
+import type { TaskExpectation, TaskStore } from '../store'
+import { classifyRelayTool, createRelayToolObserver, findRelayAction, reserveRelayAction, verifyRelayAction } from '../relay-actions'
+import { createCheckpointEditObserver } from '../checkpoint-code-observer'
 import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest, TurnMonitorController, TurnMonitorRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
@@ -79,6 +81,8 @@ function eventSize(event: RunnerEvent): number {
  * isShuttingDown() 只读探针；批次 3a EventPump 的登记窄面 register/revoke。
  */
 export interface TurnEventsPorts {
+  /** Optional durable external-action ledger, supplied by the runner. */
+  relayStore?: Pick<TaskStore, 'get' | 'list' | 'transaction'>
   // ── store 持久化写路径（事件日志与恢复副本双写的全部入口）
   stagePendingEvents(taskId: string, turnId: string, runId: string, events: readonly RunnerEvent[], expected: TaskExpectation, openedAt: number): boolean
   appendEvents(taskId: string, events: readonly RunnerEvent[], expected: TaskExpectation): TaskEvent[]
@@ -137,6 +141,8 @@ export interface TurnEventsPorts {
 export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest) => BackendSessionEvents {
   return ({ taskId, router, claim, token, stamp, onTurnEnd, onRevokeRegister, onObservedEvent }: TurnEventsRequest): BackendSessionEvents => {
     const life = deps.lifecycle(taskId)
+    const relayObserver = deps.relayStore ? createRelayToolObserver(deps.relayStore, claim) : undefined
+    const checkpointObserver = createCheckpointEditObserver(() => deps.taskOf(taskId), claim, stamp.id)
     const active = (kind?: string, terminal = false) => {
       if (deps.claimOf(taskId) !== claim) return false
       return life.accepts(token, { kind, terminal })
@@ -267,6 +273,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     // 向后兼容：smoke-usage-subscriptions 直连消费本工厂时不传该钩子。
     onRevokeRegister?.(() => {
       releaseTurnMonitors('superseded')
+      relayObserver?.dispose()
+      checkpointObserver.dispose()
       deps.revoke(batcher)
     })
     return {
@@ -276,7 +284,15 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // ordinary text is merged without changing its persistence semantics.
         let e = { ...incoming, ...(meetingExecution ? { execution: meetingExecution } : {}) }
         if (!active(e.kind)) return
+        if (e.kind === 'final') e.execution = { runId: claim.runId, turnId: stamp.id }
+        if (e.kind === 'tool') checkpointObserver.observe(e, () => durableActive(e.kind))
         onObservedEvent?.(e)
+        if (e.kind === 'tool' && relayObserver) {
+          // This observes backend activity; it cannot stop a tool already run
+          // by a backend that bypasses the host approval callback.
+          try { relayObserver.observe(e) }
+          catch { console.error('[TaskRunner] External action observation could not be persisted') }
+        }
         if (deps.runtimeStatus) {
           if (e.kind === 'text') {
             deps.runtimeStatus.noteActivity(taskId, { runId: claim.runId, phase: 'streaming' })
@@ -320,6 +336,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // is flushed synchronously by onTurnEnd below.
         if (!batcher.add(e) && !deps.isShuttingDown() && !terminalStarted && durableActive(e.kind)) {
           terminalStarted = true
+          relayObserver?.dispose()
+          checkpointObserver.dispose()
           deps.revoke(batcher)
           const failure: BackendTurnResult = {
             ok: false,
@@ -364,6 +382,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       onTurnEnd: (r: BackendTurnResult) => {
         if (terminalStarted) return
         terminalStarted = true
+        relayObserver?.dispose()
+        checkpointObserver.dispose()
         releaseTurnMonitors('disposed')
         if (!durableActive('final', true)) {
           deps.revoke(batcher)
@@ -491,6 +511,18 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       },
       onPermission: async (req: PermissionRequest) => {
         if (!durableActive()) return { decision: 'deny' as const }
+        const relayKey = deps.relayStore ? classifyRelayTool(req.toolName, req.input) : undefined
+        let relayWorkVersion: string | null | undefined
+        if (relayKey && deps.relayStore) {
+          try {
+            if (relayKey.partial || findRelayAction(deps.relayStore, taskId, relayKey).state !== 'available') return { decision: 'deny' as const }
+            const task = deps.relayStore.get(taskId)
+            if (!task) return { decision: 'deny' as const }
+            relayWorkVersion = task.workVersion ?? null
+          } catch {
+            return { decision: 'deny' as const }
+          }
+        }
         const track = Boolean(deps.runtimeStatus && !isAgentDeckMcpToolName(req.toolName))
         if (track) {
           deps.runtimeStatus?.beginPermission(taskId, {
@@ -500,7 +532,21 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           })
         }
         try {
-          return await deps.askPermission(taskId, req)
+          const choice = await deps.askPermission(taskId, req)
+          if (choice.decision !== 'allow' || !relayKey || !deps.relayStore) return choice
+          if (!durableActive()) return { decision: 'deny' as const }
+          try {
+            const reserved = reserveRelayAction(deps.relayStore, claim, relayKey, relayWorkVersion)
+            if (!reserved.ok) return { decision: 'deny' as const }
+            if (!durableActive()) {
+              verifyRelayAction(deps.relayStore, taskId, reserved.action.id, { outcome: 'not_executed' })
+              return { decision: 'deny' as const }
+            }
+            relayObserver?.approved(relayKey, reserved.action)
+            return choice
+          } catch {
+            return { decision: 'deny' as const }
+          }
         } finally {
           if (track) deps.runtimeStatus?.endPermission(taskId, { runId: claim.runId, token: req })
         }

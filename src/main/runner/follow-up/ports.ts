@@ -37,7 +37,7 @@ export interface AdmissionPorts {
   pushTask(taskId: string): void
   isDispatchIdentityExempt(task: Task): boolean
   isLeaderCapable(task: Task, backend: AgentBackend | undefined): boolean
-  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp): void
+  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp, origin?: 'user' | 'system'): void
   invalidateRecoveryTicket(taskId: string): void
   enqueue(task: Task): void
   resolveHostContext(task: Task, backend: AgentBackend): TurnHostContext
@@ -54,7 +54,7 @@ export interface FollowUpClaimPorts {
   sealInvestigationTask(taskId: string): void
   openClaimedRun(claim: RunClaim, backend: AgentBackend, session: 'reuse'): { collabProtocol: CollabProtocol; reservedTicket: RecoveryHandoffTicket | null; feedback: RunFeedbackState }
   recordChildDispatchAttempt(claimed: Task, runId: string, kind: 'followup', opts: { followUpOrigin?: 'user' }): void
-  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp): void
+  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp, origin?: 'user' | 'system'): void
   pushTask(taskId: string): void
   failLaunch(claim: RunClaim, error: string, opts?: { closeSession?: boolean }): Promise<boolean>
 }

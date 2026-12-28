@@ -20,7 +20,7 @@ import { FilesPane } from './FilesPane'
 import { FamilyNotesPane } from './FamilyNotesPane'
 import { ActivityTimeline } from './ActivityTimeline'
 import { ContextWindowCard } from './ContextWindowMonitor'
-import type { MissionTreeNode } from './missionTreeModel'
+import { buildRelayChain, resolveRelayMetrics, type MissionTreeNode } from './missionTreeModel'
 
 export type DrawerTab = 'files' | 'split' | 'notes' | 'props'
 
@@ -638,6 +638,22 @@ export function RightDrawer({
                   <section className="wb-prop-card">
                     <strong>执行环境与用量</strong>
                     <div className="wb-prop-row"><span>状态</span><span className={`status-chip status-${focusedTask.status}`}>{stateLabel}</span></div>
+                    {focusedTask.id === rootTask.id && (Boolean(focusedTask.relayProgress) || Boolean(focusedTask.continuesFrom) || focusedTask.continuousRelay === true || focusedTask.relayMode === 'context' || Boolean(focusedTask.transfer)) && (() => {
+                      const relays = buildRelayChain(rootTask, tasks)
+                      const m = resolveRelayMetrics(rootTask, relays)
+                      const edgeTag = focusedTask.transfer
+                        ? '队长转接'
+                        : focusedTask.relayMode === 'context'
+                          ? '同阶段续做'
+                          : ''
+                      const parts = [
+                        `第 ${m.stage} 阶段`,
+                        m.sessionIndex != null ? `会话 ${m.sessionIndex}` : '',
+                        m.handoffCount != null ? `已接力 ${m.handoffCount} 次` : '',
+                        edgeTag
+                      ].filter(Boolean)
+                      return <div className="wb-prop-row"><span>施工阶段</span><span>{parts.join(' · ')}</span></div>
+                    })()}
                     <div className="wb-prop-row"><span>后端</span><span className="mono">{focusedTask.backend}</span></div>
                     {focusedTask.thinking && (
                       <div className="wb-prop-row">
@@ -705,6 +721,7 @@ export function RightDrawer({
               {propsSubTab === 'activity' && (
                 <ActivityTimeline
                   task={focusedTask}
+                  tasks={tasks}
                   issueIdentifier={issue?.identifier}
                   runs={runs}
                   comments={comments}

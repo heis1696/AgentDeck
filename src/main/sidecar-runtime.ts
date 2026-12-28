@@ -42,7 +42,9 @@ function readJson(file: string): unknown {
 
 function loadSettings(userDataDir: string): AppSettings {
   const raw = readJson(path.join(userDataDir, 'settings.json'))
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...DEFAULT_SETTINGS, ...(raw as Partial<AppSettings>) } : { ...DEFAULT_SETTINGS }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_SETTINGS }
+  Reflect.deleteProperty(raw, 'maxHandoffChain')
+  return { ...DEFAULT_SETTINGS, ...(raw as Partial<AppSettings>) }
 }
 
 function loadAgents(userDataDir: string): SidecarAgent[] {

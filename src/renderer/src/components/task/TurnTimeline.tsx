@@ -302,7 +302,7 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
       )
     }
     case 'continue':
-      return <ContinueCard start={action.start} brief={action.brief} />
+      return <ContinueCard start={action.start} mode={action.mode} brief={action.brief} />
     case 'conclude_relay':
       return <RelayConclusionCard status={action.status} summary={action.summary} completedPhases={action.completedPhases} remainingPhases={action.remainingPhases} />
     case 'family_note':
@@ -892,7 +892,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
                 type="button"
                 className="turn-process-round-rewind"
                 disabled={Boolean(rewindDisabled)}
-                title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'}
+                title={rewindDisabled ?? '预览此回合的检查点'}
                 onClick={() => onRewind(roundIdx)}
               >
                 <Undo2 size={11} aria-hidden="true" /> 回退
@@ -923,7 +923,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
             className="turn-rewind-inline"
             type="button"
             disabled={Boolean(rewindDisabled)}
-            title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'}
+            title={rewindDisabled ?? '预览此回合的检查点'}
             onClick={() => onRewind(startIndex)}
           >
             <Undo2 size={12} aria-hidden="true" /> 回退
@@ -1045,7 +1045,7 @@ const TurnRow = memo(function TurnRow({
           {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
         </span>
         <span className="turn-rule" aria-hidden="true" />
-        {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" disabled={Boolean(rewindDisabled)} title={rewindDisabled ?? '回退到这里（删除本回合及其之后的记录）'} onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
+        {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" disabled={Boolean(rewindDisabled)} title={rewindDisabled ?? '预览此回合的检查点'} onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 检查点</button>}
       </div>
       {turn.userText != null && <div className="bubble user"><pre><ChatText text={turn.userText} /></pre><BubbleTools text={turn.userText} label="提问" /></div>}
       {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
@@ -1098,7 +1098,7 @@ function turnSearchText(turn: Turn): string {
       } else if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup' || a.kind === 'borrow') {
         parts.push(a.to, a.reason ?? '', a.prompt)
       } else if (a.kind === 'continue') {
-        parts.push(a.start, a.brief)
+        parts.push(a.start, a.mode ?? '', a.brief)
       } else if (a.kind === 'conclude_relay') {
         parts.push(a.status, a.summary, ...(a.completedPhases ?? []), ...(a.remainingPhases ?? []))
       } else if (a.kind === 'family_note') {

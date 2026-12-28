@@ -4,13 +4,16 @@ import type { Task } from '../../../shared/types'
 import { parseContinueMerged, stripContinue } from '../../delegate'
 import { runCondition, type RunClaim } from '../../execution/identity'
 import { findHandoffSuccessor, isContinuousRelayTask, repeatsHandoffPhase } from '../../handoff'
+import { relayHold } from '../../relay-gate'
+import { checkRelayAdvance } from '../../relay-admission'
+import { hasPendingRelayInput } from '../../relay-safety'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from '../../relay-conclusion'
 import type { TaskExpectation } from '../../store'
 import type { HandoffOutcome, HandoffPorts, RelayConclusionPorts } from './ports'
 
 /**
  * 阶段接力：回合文本里有 <continue>（或 MCP 模式调用了 agentdeck_handoff_phase）时在同一 Issue 创建后继执行（新会话硬切）。
- * 护栏：委派子任务不参与（生命周期归委派循环）；同 issue handoff 任务 ≥ 8 拒绝；
+ * 护栏：委派子任务不参与（生命周期归委派循环）；同阶段换会话要求上下文紧张且交接有实质增量；
  * 剥掉标记防止外漏，并在结果末尾留指向。
  * 返回 handedOff：本回合是否以接力收场（true = 同回合残留的收官申报必须让位给接力）；
  * attempted：提出了接力但没有生效，持续施工据此不再追加核对。
@@ -59,20 +62,31 @@ export function handleContinue(ports: HandoffPorts, taskId: string, task: Task, 
   if (cont.loose) note('阶段接力标记不在回复末尾（其后仍有内容），已按显式 start="auto" 兜底解析')
   if (cont.invalidThinking) note(`⚠ 阶段接力 thinking 属性无效（${cont.invalidThinking}），仅接受 off/low/medium/high/xhigh/max，已忽略`)
   const existing = findHandoffSuccessor(ports.store.list(), task)
-  if (!existing && repeatsHandoffPhase(task, cont.brief)) {
+  const intent = task.relayIntent
+  if (!existing && mcpCont && intent && (intent.runId !== task.runId || intent.brief !== cont.brief || intent.start !== cont.start
+    || intent.mode !== cont.mode || (intent.requirementVersion && intent.requirementVersion !== task.relayProgress?.requirementVersion))) {
+    note('交接请求或需求版本已变化，请按最新要求重新确认')
+    return { text: stripped, handedOff: false, attempted: true }
+  }
+  if (!existing && mcpCont && !task.relayIntent && task.relayMessages?.some(m => m.action === 'guide' && m.runId === task.runId)) {
+    note('用户指导已使先前交接请求失效，请按最新要求重新确认')
+    return { text: stripped, handedOff: false, attempted: true }
+  }
+  // A4：先到的待答/待发输入优先于新接力——无有效后继且本轮任务仍带未决用户输入时拒绝本次接力
+  // 并具名留痕（权威复核在 TaskService.resolveHandoffTask 事务内）。attempted 让持续施工收尾
+  // 核对不再追加补问；原任务正常完成后待发送队列按既有规则自动派发。
+  if (!existing && hasPendingRelayInput(task)) {
+    note('⚠ 阶段接力已阻止：本阶段仍有待答问题或待发送消息，先到的用户输入优先于新接力；待输入处置完成后再接力')
+    return { text: stripped, handedOff: false, attempted: true }
+  }
+  const blocked = !existing && checkRelayAdvance(ports.store, task, cont.brief, expected, cont.mode, ports.relayBusy)
+  if (blocked) {
+    note('阶段接力已阻止：' + blocked)
+    return { text: stripped + '\n\n' + blocked, handedOff: false, attempted: true }
+  }
+  if (!existing && cont.mode !== 'context' && repeatsHandoffPhase(task, cont.brief)) {
     note('阶段接力已阻止：简报仍指向当前阶段，请在当前会话继续处理或等待用户回复')
     return { text: `${stripped}\n\n已阻止重复交接当前阶段，保留当前会话。`, handedOff: false, attempted: true }
-  }
-  // Cancelled handoffs are abandoned attempts and must not consume the
-  // finite relay chain budget. Failed, queued, running and completed
-  // handoffs remain durable chain members for audit and loop prevention.
-  const chainLimit = ports.opts().maxHandoffChain ?? ports.defaultMaxHandoffChain
-  const handoffCount = new Set(ports.store.list().filter((t) =>
-    t.issueId === task.issueId && t.trigger === 'handoff' && t.status !== 'cancelled'
-  ).map((t) => t.continuesFrom ?? t.id)).size
-  if (!existing && handoffCount >= chainLimit) {
-    note(`⚠ 阶段接力已达上限（${chainLimit} 次），${isMcp ? '阶段接力请求' : '<continue>'} 被拒绝；请人工推进后续阶段`)
-    return { text: stripped, handedOff: false, attempted: true }
   }
   let ok = false
   try {
@@ -81,6 +95,9 @@ export function handleContinue(ports: HandoffPorts, taskId: string, task: Task, 
       issueId,
       brief: cont.brief,
       start: cont.start,
+      ...(cont.mode ? { mode: cont.mode } : {}),
+      observed: { runId: expected.runId, executionOwner: expected.executionOwner, requestSpanId: task.requestSpanId,
+        requirementVersion: task.relayProgress?.requirementVersion, workVersion: task.workVersion },
       ...(cont.thinking ? { thinking: cont.thinking, thinkingSource: 'leader' as const, thinkingReason: '阶段接力指定思考强度' } : {})
     })
   } catch (e) {
@@ -88,9 +105,10 @@ export function handleContinue(ports: HandoffPorts, taskId: string, task: Task, 
     return { text: stripped, handedOff: false, attempted: true }
   }
   if (!ok) {
-    // 接线回归可观测：处理器未挂接（attachContinue 缺失）或拒绝建单（如源任务已不存在）。
+    // 接线回归可观测：处理器未挂接（attachContinue 缺失）或拒绝建单（如源任务已不存在、
+    // 与上方快照核对之间恰好又来了待答/待发输入——事务内复核为准）。
     // 此前这里静默吞掉标记，与"agent 没输出标记"无从区分——正是硬切"看起来失效"的盲区。
-    note('⚠ 阶段接力未生效：处理器未挂接或拒绝创建后继，标记已剥除')
+    note('⚠ 阶段接力未生效：处理器未挂接或拒绝创建后继（如本阶段仍有待答/待发送输入），标记已剥除')
     return { text: stripped, handedOff: false, attempted: true }
   }
   // P-2：阶段接力后继生效后，原任务交接票据立即作废（后继不继承原任务票据）
@@ -100,11 +118,11 @@ export function handleContinue(ports: HandoffPorts, taskId: string, task: Task, 
     // 接力链已在本回合表态继续：收官申报让位（handedOff=true）
     return { text: `${stripped}\n\n阶段接力后继已存在，未创建或启动新的执行。`, handedOff: true }
   }
-  note(`阶段接力：下一阶段已${cont.start === 'auto' ? '排队（本阶段收尾后自动执行）' : '备好（等你启动）'}（同一 Issue 的新执行 #${handoffCount + 1}）`)
-  return {
-    text: `${stripped}\n\n→ 阶段接力：下一阶段已${cont.start === 'auto' ? '排队（本阶段收尾后自动执行）' : '备好（等你启动，见该 Issue 的「▶ 启动」）'}，见该 Issue 的最新执行。`,
-    handedOff: true
-  }
+  const target = cont.mode === 'context' ? '同阶段续做：新会话' : '阶段接力：下一阶段'
+  const count = (task.relayProgress?.handoffCount ?? 0) + 1
+  const state = cont.start === 'auto' ? '排队（本回合收尾后自动执行）' : '备好（等你启动，见该 Issue 的「▶ 启动」）'
+  note(target + '已' + state + '（接力 #' + count + '）')
+  return { text: stripped + '\n\n→ ' + target + '已' + state + '，见该 Issue 的最新执行。', handedOff: true }
 }
 
 /**
@@ -136,6 +154,11 @@ export function settleRelayConclusion(ports: RelayConclusionPorts, taskId: strin
   const conclusion = normalizeRelayConclusion(raw ? { ...raw, source: isMcp ? 'mcp' : 'prompt' } : null)
   if (!conclusion) return stripPromptTag()
   const current = ports.store.get(taskId)
+  if (conclusion.status === 'all_done' && (!current || current.parked || hasPendingRelayInput(current)
+    || current.deliveryIntegrationNeedsReview || ports.relayBusy?.(taskId) || relayHold(ports.store.list(), taskId))) {
+    ports.note(taskId, '仍有未决事项，未接受完工申报', expected)
+    return stripPromptTag()
+  }
   if (!current || !ports.store.updateIf(taskId, expected, { relayConclusion: conclusion })) return stripPromptTag()
   const timeline = relayConclusionTimelineText(conclusion)
   ports.note(taskId, timeline, expected)

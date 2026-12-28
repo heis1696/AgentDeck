@@ -3,6 +3,7 @@ import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../../s
 import { mergeChildToBase } from '../../auto-merge'
 import { mergeIssueBorrowedSubordinates } from '../../borrow-service'
 import { decideChildReview } from '../../child-review'
+import { transferableReviewEntries } from '../../delivery-handoff'
 import type { AgentLike } from '../../collab-types'
 import { createDelegationSession, parseDelegates } from '../../delegate'
 import type { DelegationContext } from '../../delegate/types'
@@ -15,6 +16,7 @@ import type { TurnFrame, TurnState } from './turn-state'
 export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, scanTexts: readonly string[]): boolean {
   const { taskId, task, isInvestigation, isRestrictedHost, isMcp } = frame
   if (isRestrictedHost || isInvestigation || task.backend === 'dsh') return false
+  if (task.transfer && transferableReviewEntries(ports.store.list(), taskId, frame.claim.runId).length) return true
   const liveTeam = ports.team()
   const liveMe = liveTeam.find((a) => a.id === task.agentId)
   const liveSubs = (liveMe?.subordinates ?? [])

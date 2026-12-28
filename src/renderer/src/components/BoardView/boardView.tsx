@@ -132,6 +132,15 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         <div className="board-card-tags">
           <span className="board-status-badge"><span className="dot" aria-hidden="true" />{ISSUE_STATUS_LABELS[statusKey]}</span>
           <span className="board-kind-badge">{KIND_LABELS[kind]}</span>
+          {!navigationOnly && task.relayProgress && (
+            <span className="badge badge-meta" title="当前施工阶段与会话进度">
+              第 {task.relayProgress.stage} 阶段
+              {task.relayProgress.sessionIndex != null ? ` · 会话 ${task.relayProgress.sessionIndex}` : ''}
+              {task.relayProgress.handoffCount != null && task.relayProgress.handoffCount > 0 ? ` · 接力 ${task.relayProgress.handoffCount}` : ''}
+            </span>
+          )}
+          {!navigationOnly && task.relayMode === 'context' && !task.transfer && <span className="badge badge-meta" title="同阶段换会话续做（不升阶）">同阶段续做</span>}
+          {!navigationOnly && task.transfer && <span className="badge badge-meta" title="队长转接（不升阶）">转接</span>}
           {task.investigation && <span className="badge badge-meta" title="共享工作区只读调查，不改文件">只读调查</span>}
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked"><Pause size={10} aria-hidden="true" /> {PARKED_QUEUED_LABEL}</span>}

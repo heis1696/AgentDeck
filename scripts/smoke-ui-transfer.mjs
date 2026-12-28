@@ -59,12 +59,15 @@ window.agentdeck = {
     runs: async () => [],
     comments: async () => [],
     onUpdated: noopOff,
-    transferPreview: async () => {
+    transferPreview: async (id) => {
+      if (id === 'history') return { ok: false, latestTaskId: 'tail', error: '已不是最新执行' }
+      if (id === 'tail') return { ok: true, sourceAgentId: 'new', previewRevision: 'latest', summary: '实际末棒' }
       if (previewMode === 'stale-idle') {
-        return { ok: true, running: false, hasRunningChildren: false, summary: '初始摘要', stats: { turnsCount: 1, childrenCount: 0, touchedFilesCount: 1, chainLength: 1 } }
+        return { ok: true, previewRevision: 'idle', running: false, hasRunningChildren: false, summary: '初始摘要', stats: { turnsCount: 1, childrenCount: 0, touchedFilesCount: 1, chainLength: 1 } }
       }
       return {
         ok: true,
+        previewRevision: 'active',
         running: true,
         hasRunningChildren: true,
         runningChildrenCount: 2,
@@ -147,7 +150,7 @@ await setValue(summary, '交接内容')
 await click(app.querySelector('input[type=checkbox]'))
 assert.equal(button('确认转接并启动').disabled, false)
 await click(button('确认转接并启动'))
-assert.deepEqual(transferCalls[0], { sourceTaskId: 'old-task', targetAgentId: 'new', summary: '交接内容', reason: '订阅配额用完', startNow: true, stopRunning: true })
+assert.deepEqual(transferCalls[0], { sourceTaskId: 'old-task', previewRevision: 'active', targetAgentId: 'new', summary: '交接内容', reason: '订阅配额用完', startNow: true, stopRunning: true })
 assert.equal(transferredResult.taskId, 'next-task')
 
 // 2. Stale preview conflict recovery: preserves user-edited summary/reason and surfaces stopRunning checkbox
@@ -171,6 +174,19 @@ await click(button('确认转接并启动'))
 // Server rejected because task became running -> modal silently refreshed preview & surfaced stop checkbox without wiping edited summary!
 assert.ok(app.querySelector('input[type=checkbox]'), 'stale preview conflict must auto-refresh and surface stopRunning checkbox')
 assert.equal(app.querySelector('textarea[rows="6"]').value, '用户已编辑交接包', 'conflict refresh must preserve user-edited summary')
+
+assert.equal(app.querySelector('input[type=checkbox]').checked, false)
+await act(async () => reactRoot.render(h(TransferIssueModal, {
+  open: true, sourceTask: { id: 'history', title: '旧阶段', agentId: 'old', backend: 'zcode' },
+  onClose() {}, onTransferred() {}
+})))
+await click(button('前往最新执行并转接'))
+assert.equal(app.querySelector('textarea[rows="6"]').value, '实际末棒')
+assert.notEqual(app.querySelector('select').value, 'new', 'new owner cannot transfer to itself')
+await click(button('确认转接并启动'))
+assert.equal(transferCalls.at(-1).sourceTaskId, 'tail')
+assert.equal(transferCalls.at(-1).previewRevision, 'latest')
+assert.equal(transferCalls.at(-1).stopRunning, false)
 
 // 3. No other candidate agent hint
 agentList = [{ id: 'old', name: '旧队长', backend: 'zcode', role: '队长', color: '#3b82f6' }]

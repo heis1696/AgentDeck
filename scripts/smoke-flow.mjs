@@ -187,7 +187,7 @@ try {
   let goalRuntime = new SidecarRuntime(goalData)
   try {
     const prior = goalRuntime.taskService.createTask({ title: 'previous', prompt: '阶段1：完成', backend: 'zcode', startNow: false })
-    goalRuntime.store.update(prior.id, { status: 'done' })
+    goalRuntime.store.update(prior.id, { status: 'done', parked: undefined, manualStartConfirmedAt: Date.now() })
     const successor = goalRuntime.taskService.createHandoffTask({ sourceTaskId: prior.id, issueId: prior.issueId, brief: '阶段2：待明确启动', start: 'parked' })
     registerGoalIpc({ goalController: goalRuntime.goalController })
     globalThis.__flowHandlers.get('goals:create')(null, goalInput(prior.issueId, true))

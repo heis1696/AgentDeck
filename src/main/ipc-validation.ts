@@ -16,7 +16,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -26,7 +26,6 @@ const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: nu
   triageTimeoutMs: [5_000, 3_600_000],
   maxRetryAttempts: [0, 10],
   retryBackoffMs: [0, 3_600_000],
-  maxHandoffChain: [1, 100],
   delegateMaxRounds: [1, 50],
   delegateMaxTotalRounds: [1, 200],
   delegateMaxDepth: [1, 10],
@@ -443,6 +442,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   for (const key of Object.keys(input)) if (!settingsKeys.has(key as keyof AppSettings)) throw new Error(`未知设置项: ${key}`)
   if (input.theme !== undefined && !['dark', 'light', 'system'].includes(String(input.theme))) throw new Error('theme 无效')
   if (input.mode !== undefined && !['yolo', 'build', 'edit', 'plan'].includes(String(input.mode))) throw new Error('mode 无效')
+  if (input.composerPrediction !== undefined && !['off', 'local', 'model'].includes(input.composerPrediction as string)) throw new Error('composerPrediction 无效')
   if (input.chatPalette !== undefined && !(CHAT_PALETTES as readonly string[]).includes(input.chatPalette as string)) throw new Error('chatPalette 无效')
   if (input.skin !== undefined && !(SKINS as readonly string[]).includes(input.skin as string)) throw new Error('skin 无效')
   if (input.calmEffects !== undefined && typeof input.calmEffects !== 'boolean') throw new Error('calmEffects 必须是布尔值')
@@ -732,7 +732,7 @@ export function parsePendingFollowUpRemove(itemId: unknown): { itemId?: string }
  *  不可同时提供、也不可同时为空 */
 export function parseSendFollowUpNow(value: unknown): SendFollowUpNowInput {
   const input = record(value, '立即发送参数')
-  assertKeys(input, ['content', 'itemId', 'relay', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage'], '立即发送参数')
+  assertKeys(input, ['content', 'itemId', 'relay', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'expected'], '立即发送参数')
   const hasContent = input.content !== undefined
   const hasItemId = input.itemId !== undefined
   if (hasContent === hasItemId) throw new Error('content 与 itemId 必须二选一')
@@ -740,6 +740,7 @@ export function parseSendFollowUpNow(value: unknown): SendFollowUpNowInput {
   const thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
   const thinkingReason = optionalString(input.thinkingReason, 'thinkingReason')?.slice(0, 120)
   return {
+    ...(input.expected !== undefined ? { expected: parseRelayObservation(input.expected) } : {}),
     ...(hasContent ? { content: parsePendingFollowUpContent(input.content, '待发送内容') } : {}),
     ...(hasItemId ? { itemId: parseId(input.itemId, 'itemId') } : {}),
     ...(input.relay !== undefined ? { relay: booleanValue(input.relay, 'relay') } : {}),
@@ -748,6 +749,44 @@ export function parseSendFollowUpNow(value: unknown): SendFollowUpNowInput {
     ...(thinkingReason ? { thinkingReason } : {}),
     ...(input.skipTriage !== undefined ? { skipTriage: booleanValue(input.skipTriage, 'skipTriage') } : {})
   }
+}
+
+function parseRelayTarget(value: unknown): import('../shared/relay-live').RelayTarget {
+  const obj = record(value, '消息目标')
+  assertKeys(obj, ['taskId', 'runId', 'requestSpanId'], '消息目标')
+  return { taskId: parseId(obj.taskId), runId: obj.runId === null ? null : parseId(obj.runId),
+    requestSpanId: obj.requestSpanId === null ? null : parseId(obj.requestSpanId) }
+}
+
+function parseRelayObservation(value: unknown) {
+  const { requirementVersion, ...target } = record(value, '执行身份')
+  if (typeof requirementVersion !== 'number' || !Number.isSafeInteger(requirementVersion) || requirementVersion < 1) throw new Error('需求版本无效')
+  return { ...parseRelayTarget(target), requirementVersion }
+}
+
+export function parseRelayCommand(value: unknown): import('../shared/relay-live').RelayCommand {
+  const { action, id, targets, content, referenceId, outcome, review, ...observation } = record(value, '施工控制')
+  const base = { ...parseRelayObservation(observation), id: parseId(id) }
+  if (base.id.length > 200) throw new Error('消息编号过长')
+  if (action === 'guide') {
+    if (referenceId !== undefined || outcome !== undefined || !Array.isArray(targets) || !targets.length || targets.length > 100) throw new Error('指导对象无效')
+    const parsed = targets.map(parseRelayTarget)
+    if (new Set(parsed.map(x => x.taskId)).size !== parsed.length) throw new Error('指导对象重复')
+    const message = { ...base, action: 'guide' as const, targets: parsed, content: parsePendingFollowUpContent(content, '指导内容') }
+    if (review === undefined) return message
+    const context = record(review, '咨询来源')
+    assertKeys(context, ['stageTaskId', 'planVersion', 'workVersion'], '咨询来源')
+    const planVersion = context.planVersion
+    if (typeof planVersion !== 'number' || !Number.isSafeInteger(planVersion) || planVersion < 1) throw new Error('计划版本无效')
+    return { ...message, review: { stageTaskId: parseId(context.stageTaskId), planVersion,
+      workVersion: context.workVersion === null ? null : parseId(context.workVersion) } }
+  }
+  if (review !== undefined || targets !== undefined || content !== undefined) throw new Error('控制参数无效')
+  if (action === 'verify' && (outcome === 'confirmed' || outcome === 'not_executed')) return { ...base, action, referenceId: parseId(referenceId), outcome }
+  if (outcome !== undefined) throw new Error('核实结果无效')
+  if (action === 'withdraw') return { ...base, action, referenceId: parseId(referenceId) }
+  if (referenceId === undefined && (action === 'pause' || action === 'resume' || action === 'end' || action === 'emergency')) return { ...base, action }
+  throw new Error('施工控制操作无效')
 }
 
 const triageKinds = new Set(['task', 'followup', 'delegate', 'goal', 'handoff'] as const)
@@ -833,14 +872,14 @@ export function parseUserQuestionSubmit(value: unknown): import('../shared/user-
 
 export function parseIssueTransfer(value: unknown): IssueTransferInput {
   const input = record(value, '转接参数')
-  assertKeys(input, ['sourceTaskId', 'targetAgentId', 'instruction', 'summary', 'reason', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'stopRunning'], '转接参数')
+  assertKeys(input, ['sourceTaskId', 'targetAgentId', 'previewRevision', 'instruction', 'summary', 'reason', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'stopRunning'], '转接参数')
   const sourceTaskId = parseId(input.sourceTaskId, 'sourceTaskId')
   const targetAgentId = parseId(input.targetAgentId, 'targetAgentId')
   const text = (key: string, max: number) => { const v = optionalRawString(input[key], key); if (v !== undefined && v.length > max) throw new Error(`${key} 超过长度上限`); return v }
   const instruction = text('instruction', 4000), summary = text('summary', 12000), reason = text('reason', 200), thinkingReason = text('thinkingReason', 120)
   const thinking = optionalThinking(input.thinking, 'thinking'), thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
   const skipTriage = booleanValue(input.skipTriage, 'skipTriage', false), startNow = booleanValue(input.startNow, 'startNow', false), stopRunning = booleanValue(input.stopRunning, 'stopRunning', false)
-  return { sourceTaskId, targetAgentId, instruction, summary, reason, thinking, thinkingSource, thinkingReason, skipTriage, startNow, stopRunning }
+  return { sourceTaskId, targetAgentId, ...(input.previewRevision !== undefined ? { previewRevision: text('previewRevision', 128) } : {}), instruction, summary, reason, thinking, thinkingSource, thinkingReason, skipTriage, startNow, stopRunning }
 }
 
 // ---- 家族临时备注（family-notes:* IPC）入参白名单 ----

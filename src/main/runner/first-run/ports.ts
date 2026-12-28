@@ -40,7 +40,7 @@ export interface FirstRunClaimPorts {
 
 /** 首条消息组装 */
 export interface FirstRunPromptPorts {
-  readonly store: Pick<TaskStore, 'get' | 'readEvents'>
+  readonly store: Pick<TaskStore, 'get' | 'readEvents' | 'relayArchive'>
   readonly taskScopes: Pick<TaskScopes, 'of' | 'peek'>
   readonly getSharedDir: (() => string) | null
   readonly teamEvolution: object | null

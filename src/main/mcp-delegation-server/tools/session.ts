@@ -40,6 +40,11 @@ export function askUser(ctx: ToolCallContext): McpToolCallOutcome {
 
 export async function context(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
   const { entry, runState, snap } = ctx
+  const currentTransferReport = (seq: number): boolean => {
+    const report = runState.registry.getBySeq(seq)
+    if (!report?.expected?.deliveryVersion) return true
+    return entry.binding.matchesChildVersion?.(report.sourceTaskId, report.expected) === true
+  }
   const memoryIndex = entry.binding.workspaceMemory
     ? await entry.binding.workspaceMemory.getIndex().catch(() => [])
     : null
@@ -91,14 +96,16 @@ export async function context(ctx: ToolCallContext): Promise<McpToolCallOutcome>
         worker: r.worker,
         title: r.title,
         status: r.status,
-        reviewable: r.reviewable,
+        reviewable: r.reviewable && currentTransferReport(r.seq),
         childTaskId: r.childId,
         canFollowUp: r.canFollowUp === true,
         ...(r.followUpUnavailableReason ? { followUpUnavailableReason: r.followUpUnavailableReason } : {}),
         fullChars: r.fullText.length
       })),
-      readableReports: runState.registry.listReadableSummary(40),
+      readableReports: runState.registry.listReadableSummary(40).map(r =>
+        r.reviewable && r.seq !== undefined ? { ...r, reviewable: currentTransferReport(r.seq) } : r),
       canHandoff: snap.canHandoff,
+      ...(snap.relay ? { relay: snap.relay } : {}),
       canInvestigate: snap.canInvestigate,
       canConcludeRelay: snap.canConcludeRelay === true,
       ...(snap.largeRepoHint ? { largeRepoHint: snap.largeRepoHint } : {}),

@@ -11,6 +11,7 @@ import type { ProtocolActionData, Task } from '../../../shared/types'
 import { mergeChildToBase, type AutoMergeHostPorts, type ReviewMergeOutcome, type RunBaseMergeTracker } from '../../auto-merge'
 import type { AgentBackend } from '../../backends/types'
 import { decideChildReview, type ChildReviewPorts } from '../../child-review'
+import { deliverySourceUnchanged } from '../../delivery-handoff'
 import type { RunClaim } from '../../execution/identity'
 import type { McpRunBinding } from '../../mcp-delegation-server'
 import type { DispatchLedgerMutationResult, TaskExpectation, TaskStore } from '../../store'
@@ -95,7 +96,11 @@ export function createReviewHandlers(
       }
       return { ok: true, ...(workerReview ? { workerReview } : {}), ...(merge ? { merge } : {}) }
     },
-    matchesChildVersion: (childId, childExpected) => ports.store.matches(childId, childExpected),
+    matchesChildVersion: (childId, childExpected) => {
+      if (!ports.store.matches(childId, childExpected)) return false
+      const child = ports.store.get(childId)
+      return !!child && deliverySourceUnchanged(child)
+    },
     resolveReportCopyHint: (req) => resolveTaskReportCopyHint(ports, taskId, req),
     recordRound: (roundNote) => {
       if (!ports.isCurrentRun(claim)) return

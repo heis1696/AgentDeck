@@ -19,6 +19,7 @@ import {
 } from './consult'
 export type { ConsultMode, TaskConsultMeta } from './consult'
 import type { PendingUserQuestion } from './user-question'
+import type { RelayTaskFields } from './relay-progress'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
 import type { TaskContextUsage } from './context-usage'
 import type { TaskRuntimeStatus } from './runtime-status'
@@ -685,8 +686,12 @@ export interface TaskGitOperation {
   createdAt: number
 }
 
+export type { DeliveryHandoff } from './relay-progress'
+
 /** 跨队长转接元数据（同 Issue 从原队长转交至新队长时写入，供首轮提示词定调与 UI 谱系展示） */
 export interface TaskTransferMeta {
+  /** Only the explicitly entered supplement, never the generated handover. */
+  userInstruction?: string
   fromTaskId: string
   fromAgentId?: string
   fromAgentName?: string
@@ -714,7 +719,7 @@ export interface PendingFollowUp {
   lastError?: string
 }
 
-export interface Task {
+export interface Task extends RelayTaskFields {
   privateCwd?: boolean
   id: string
   title: string
@@ -784,9 +789,7 @@ export interface Task {
   roundsUsed?: number
   /** 交接备注（本次执行重点，创建时填写，注入 prompt） */
   handoff?: string
-  /** 持续施工：用户创建普通任务时主动开启，只沿同一 Issue 的阶段接力继承 */
-  continuousRelay?: boolean
-  /** 阶段接力来源（<continue> 后继指向其前一阶段执行；同 issue 串行链） */
+  /** 前一执行，含阶段接力、同阶段换会话与转接 */
   continuesFrom?: string
   /** 统一家族 ID（创始顶层任务的根 Issue ID；接力/转接/委派子单/脑内会议自动继承） */
   familyId?: string
@@ -798,6 +801,7 @@ export interface Task {
   forkedFromTaskId?: string
   forkedFromIssueId?: string
   /** 首回合原生会话 Fork 源会话 ID（仅在尚无自身 sessionId 时消费一次，之后按普通 sessionId 续聊） */
+  checkpointOrigin?: { taskId: string; checkpointId: string; mode: 'session' | 'fork' }
   forkFromSessionId?: string
   forkMode?: TaskForkMode
   /** 暂不启动：创建后停放在队列外，等用户手动开始 */
@@ -834,6 +838,13 @@ export interface Task {
   workVersion?: string
   /** Durable idempotency key for replayed creation requests. */
   dedupeKey?: string
+  /** The transferable right to review this particular child run. */
+  deliveryHandoff?: import('./relay-progress').DeliveryHandoff
+  /** The prior leader may no longer retry its integration after transfer. */
+  deliveryTransferToTaskId?: string
+  /** Inherited pending branches require a fresh source/target review. */
+  deliveryIntegrationNeedsReview?: boolean
+  deliveryReview?: { verdict: 'pass' | 'fail'; childRunId: string; reviewerRunId: string; at: number }
   delegateSourceRunId?: string
   /** 委派子单当前有效 owner Run（P-2 经恢复交接收编后写入；缺省等于 delegateSourceRunId，外部建单不可注入） */
   delegateOwnerRunId?: string
@@ -1068,6 +1079,7 @@ export type ProtocolActionData =
     }
   | {
       kind: 'continue'
+      mode?: import('./relay-progress').RelayMode
       start: 'auto' | 'parked'
       brief: string
       thinking?: ThinkingLevel
@@ -1192,6 +1204,7 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
       if ((a.start !== 'auto' && a.start !== 'parked') || typeof a.brief !== 'string') return null
       return {
         kind: 'continue',
+        ...(a.mode === 'context' || a.mode === 'phase' ? { mode: a.mode } : {}),
         start: a.start,
         brief: a.brief,
         ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {})
@@ -1409,10 +1422,10 @@ export interface AppSettings {
   // —— 运行调优参数（设置界面「调优」分区；保持默认 = 出厂行为）——
   turnIdleTimeoutMs: number // 回合空转看门狗：等待终态期间无任何事件达此时长判超时（有事件续命）
   permissionTimeoutMs: number // 权限请求无响应自动拒绝时限
+  composerPrediction?: import('./composer-prediction').PredictionMode
   triageTimeoutMs: number // 分诊师评估超时兜底上限（默认 5 分钟；超时自动降级默认档）
   maxRetryAttempts: number // 瞬态失败（限流/超时/崩溃/沙箱）自动重试上限
   retryBackoffMs: number // 限流（429）退避时长
-  maxHandoffChain: number // 阶段接力（<continue>）链上限，防无限自继
   delegateMaxRounds: number // 单领队委派循环轮数上限
   delegateMaxTotalRounds: number // 全链委派轮数预算（二层委派祖先轮数计入）
   delegateMaxDepth: number // 委派层级上限（领队→子领队→队员）
@@ -1459,10 +1472,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sharedDir: '',
   turnIdleTimeoutMs: 600_000,
   permissionTimeoutMs: 300_000,
+  composerPrediction: 'local',
   triageTimeoutMs: 300_000,
   maxRetryAttempts: 2,
   retryBackoffMs: 60_000,
-  maxHandoffChain: 8,
   delegateMaxRounds: 6,
   delegateMaxTotalRounds: 8,
   delegateMaxDepth: 3,

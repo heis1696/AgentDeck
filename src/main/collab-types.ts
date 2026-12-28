@@ -57,6 +57,7 @@ export interface InvestigateCall {
 }
 
 export interface ContinueCall {
+  mode?: import('../shared/relay-progress').RelayMode
   /** 下一阶段简报（自包含：目标/方案文档路径/上阶段成果/关键文件:行号/约束） */
   brief: string
   /** auto = 用户已明确要求继续，立即执行；parked = agent 备好等用户启动 */

@@ -43,7 +43,12 @@ function isRecommendedLeader(agent: AgentInfo): boolean {
  * - 留在同一 Issue 内接力（continuesFrom），保留完整谱系与 Runs 历史，并同步切换关联目标模式队长；
  * - 原任务或子单运行中时，要求显式勾选「先停止当前执行，再转接给新队长」。
  */
-export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onTransferred }: TransferIssueModalProps) {
+export function TransferIssueModal(props: TransferIssueModalProps) {
+  if (!props.open || !props.sourceTask) return null
+  return <TransferDialog key={props.sourceTask.id} {...props} sourceTask={props.sourceTask} />
+}
+
+function TransferDialog({ open, sourceTask, sourceIssue, onClose, onTransferred }: TransferIssueModalProps & { sourceTask: Task }) {
   const [preview, setPreview] = useState<IssueTransferPreview | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentId, setAgentId] = useState('')
@@ -54,7 +59,8 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
   const [stopRunning, setStopRunning] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const [refreshTick, setRefreshTick] = useState(0)
+  const [previewId, setPreviewId] = useState(sourceTask.id)
+  const [previousSummary, setPreviousSummary] = useState('')
   const [summaryEdited, setSummaryEdited] = useState(false)
 
   const layerRef = useInteractionLayer<HTMLDivElement>({
@@ -65,61 +71,48 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     trap: true
   })
 
-  // 打开弹窗或切换源任务时重置草稿并拉取预览
+  // 仅用户选择切换时才改变来源。每次重取都撤销旧的停止确认。
   useEffect(() => {
-    if (!open || !sourceTask) return
     let alive = true
-    setPreview(null)
-    setAgents([])
-    setAgentId('')
-    setThinking('')
-    setReason('')
-    setInstruction('')
-    setSummary('')
-    setSummaryEdited(false)
     setStopRunning(false)
-    setSubmitting(false)
-    void Promise.all([issueTransferPreview(sourceTask.id), bridge.agents.list()])
+    setPreview(null)
+    void Promise.all([issueTransferPreview(previewId), bridge.agents.list()])
       .then(([result, list]) => {
         if (!alive) return
-        const available = list.filter((agent) => !isSystemAgent(agent))
-        setPreview(result)
-        setSummary(result.summary ?? '')
+        const available = list.filter(agent => !isSystemAgent(agent))
         setAgents(available)
-        const firstPick =
-          available.find((a) => a.id !== sourceTask.agentId && isRecommendedLeader(a))
-          ?? available.find((a) => a.id !== sourceTask.agentId)
-        setAgentId(firstPick?.id ?? '')
+        setPreview(result)
+        if (!result.ok) return
+        if (!summaryEdited) setSummary(result.summary ?? '')
+        const current = result.sourceAgentId ?? sourceTask.agentId
+        const firstPick = available.find(a => a.id !== current && isRecommendedLeader(a))
+          ?? available.find(a => a.id !== current)
+        setAgentId(id => available.some(a => a.id === id && id !== current) ? id : firstPick?.id ?? '')
       })
       .catch((error: unknown) => {
         if (alive) setPreview({ ok: false, error: error instanceof Error ? error.message : '加载转接预览失败' })
       })
     return () => { alive = false }
-  }, [open, sourceTask?.id, attempt])
+  }, [previewId, attempt])
 
-  // 提交因状态变化（如源任务刚进入运行中）被拒绝时，静默刷新预览但保留用户已编辑的草稿
-  useEffect(() => {
-    if (!open || !sourceTask || refreshTick === 0) return
-    let alive = true
-    void issueTransferPreview(sourceTask.id)
-      .then((result) => {
-        if (!alive) return
-        setPreview(result)
-        if (!summaryEdited && result.summary) setSummary(result.summary)
-      })
-      .catch(() => {})
-    return () => { alive = false }
-  }, [open, sourceTask?.id, refreshTick])
+  const switchToLatest = (id: string) => {
+    if (summaryEdited) setPreviousSummary(summary)
+    setSummaryEdited(false)
+    setSummary('')
+    setPreview(null)
+    setAgentId('')
+    setStopRunning(false)
+    setPreviewId(id)
+  }
 
   const leaderAgents = useMemo(() => agents.filter((a) => isRecommendedLeader(a)), [agents])
   const otherAgents = useMemo(() => agents.filter((a) => !isRecommendedLeader(a)), [agents])
 
-  if (!open || !sourceTask) return null
-
-  const selected = agents.find((agent) => agent.id === agentId && agent.id !== sourceTask.agentId)
-  const hasCandidates = agents.some((agent) => agent.id !== sourceTask.agentId)
+  const currentAgent = preview?.sourceAgentId ?? sourceTask.agentId
+  const selected = agents.find(agent => agent.id === agentId && agent.id !== currentAgent)
+  const hasCandidates = agents.some(agent => agent.id !== currentAgent)
   const needsStop = Boolean(preview?.running || preview?.hasRunningChildren)
-  const canSubmit = Boolean(preview?.ok && selected && (!needsStop || stopRunning) && !submitting)
+  const canSubmit = Boolean(preview?.ok && preview.previewRevision && selected && (!needsStop || stopRunning) && !submitting)
   const summaryModified = Boolean(preview?.ok && summary !== (preview.summary ?? ''))
   const stats = preview?.stats
 
@@ -128,7 +121,8 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     setSubmitting(true)
     try {
       const res = await issueTransfer({
-        sourceTaskId: sourceTask.id,
+        sourceTaskId: previewId,
+        previewRevision: preview?.previewRevision,
         targetAgentId: selected.id,
         ...(instruction.trim() ? { instruction: instruction.trim() } : {}),
         ...(summary.trim() ? { summary } : {}),
@@ -139,12 +133,14 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
       })
       if (!res.ok) {
         ui.toast.error(res.error ?? '转接队长失败')
-        if (res.error && /运行中|已变化|最新执行|已被更新/.test(res.error)) {
-          setRefreshTick((n) => n + 1)
+        if (res.stalePreview || (res.error && /运行中|已变化|最新执行|已被更新/.test(res.error))) {
+          setStopRunning(false)
+          setPreview(null)
+          setAttempt(n => n + 1)
         }
         return
       }
-      ui.toast.success(`已转接给 ${selected.name}（${selected.backend}）${startNow ? '' : '，已暂存待启动'}`)
+      ui.toast.success(`已转接给 ${selected.name}（${selected.backend}）${!startNow ? '，已暂存待启动' : preview?.hasPendingQuestion ? '，等待处理问题' : ''}`)
       onTransferred(res)
     } catch (error) {
       ui.toast.error(error instanceof Error ? error.message : '转接队长失败')
@@ -165,7 +161,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     const parts = [agent.name, agent.backend]
     if (agent.model) parts.push(agent.model)
     if (agent.subordinates?.length) parts.push(`${agent.subordinates.length} 队员`)
-    const suffix = agent.id === sourceTask.agentId ? '（当前）' : ''
+    const suffix = agent.id === currentAgent ? '（当前）' : ''
     return `${parts.join(' · ')}${suffix}`
   }
 
@@ -185,7 +181,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
                 {preview?.issueIdentifier ?? sourceIssue?.identifier ?? sourceTask.id} · {preview?.issueTitle ?? sourceIssue?.title ?? sourceTask.title}
               </p>
               <span className="transfer-current-badge">
-                当前：{preview?.sourceAgentName ?? sourceTask.agentId ?? sourceTask.backend} · {preview?.sourceBackend ?? sourceTask.backend}
+                当前：{preview?.sourceAgentName ?? currentAgent ?? sourceTask.backend} · {preview?.sourceBackend ?? sourceTask.backend}
               </span>
             </div>
           </div>
@@ -208,13 +204,21 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
             <div className="transfer-banner-row">
               <TriangleAlert size={14} aria-hidden="true" />
               <span>{preview.error ?? '加载转接预览失败'}</span>
-              <button type="button" className="btn mini" onClick={() => setAttempt((n) => n + 1)}>重试</button>
+              {preview.latestTaskId ? (
+                <button type="button" className="btn mini" onClick={() => switchToLatest(preview.latestTaskId!)}>前往最新执行并转接</button>
+              ) : <button type="button" className="btn mini" onClick={() => setAttempt(n => n + 1)}>重试</button>}
             </div>
           </div>
         )}
 
         {preview?.ok && (
           <>
+            {previewId !== sourceTask.id && (
+              <div className="transfer-notice">已切换到最新执行，请核对当前队长和交接内容。</div>
+            )}
+            {previousSummary && <details><summary>查看上一阶段的手写摘要（仅供对照）</summary><p>{previousSummary}</p></details>}
+            {!preview.previewRevision && <div role="alert" className="transfer-warning">当前主进程不支持转接校验，请更新并重新打开应用。</div>}
+            {preview.hasPendingQuestion && <div className="transfer-notice">待答问题将一并转交。请先在新任务中处理问题，再继续施工。</div>}
             {needsStop && (
               <div className="transfer-warning" role="alert">
                 <div className="transfer-banner-row">
@@ -259,7 +263,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
                   {leaderAgents.length > 0 && (
                     <optgroup label="领队 / 队长（推荐）">
                       {leaderAgents.map((agent) => (
-                        <option key={agent.id} value={agent.id} disabled={agent.id === sourceTask.agentId}>
+                        <option key={agent.id} value={agent.id} disabled={agent.id === currentAgent}>
                           {formatAgentOption(agent)}
                         </option>
                       ))}
@@ -268,7 +272,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
                   {otherAgents.length > 0 && (
                     <optgroup label="其他可用 Agent">
                       {otherAgents.map((agent) => (
-                        <option key={agent.id} value={agent.id} disabled={agent.id === sourceTask.agentId}>
+                        <option key={agent.id} value={agent.id} disabled={agent.id === currentAgent}>
                           {formatAgentOption(agent)}
                         </option>
                       ))}

@@ -13,6 +13,7 @@ import { withWorktreePathLock } from './locks'
 import { isExcludedUntrackedArtifact, worktreeDirty } from './worktree-remove'
 import { normalizeRepoFilePath } from './diff'
 import { hasUnsafeCheckoutOverlap } from './merge'
+import { observeCheckpointDelivery } from '../checkpoint-code-receipt'
 
 export interface WorkdirMergeResult {
   deliverySha?: string
@@ -318,13 +319,21 @@ export async function mergeBranchIntoWorkdir(
       const snapshot = await privateGit([...AGENT_GIT_IDENTITY, 'commit-tree', tree, '-p', previous, '-p', sourceHead, '-m', 'agentdeck: workspace snapshot'])
       if (!snapshot.ok) return refuse(gitError(snapshot), { targetBranch })
       const deliverySha = snapshot.stdout.trim()
+      const observeDelivery = changed && !conflict && options.taskId
+        ? await observeCheckpointDelivery({
+          root, repoDir: managed?.repoDir, gitDir: (await git(root, ['rev-parse', '--absolute-git-dir'], 15000, readOnlyGitEnv())).trim(),
+          names: touched, source: sourceHead, sourceBranch, targetTaskId: options.taskId, targetGeneration: managed?.generationId,
+          branch: targetBranch, previous, replay
+        }) : undefined
       const writeFailure = await current()
       if (writeFailure) return writeFailure
       if (managed && !conflict) {
         const updated = await runGit(root, ['read-tree', '-m', '-u', headBefore, tree], timeout, undefined, true)
+        const seal = updated.ok ? observeDelivery?.(deliverySha) : undefined
         if (!updated.ok || !await ownsTarget() || !await refsStillCurrent()) return refuse('集成工作树更新失败，已保留来源', { targetBranch, stale: true })
         const moved = await privateGit(['update-ref', '--no-deref', `refs/heads/${targetBranch}`, deliverySha, headBefore])
         if (!moved.ok) return refuse('集成分支已变化，已保留来源', { targetBranch, stale: true })
+        seal?.()
         return { ok: true, advanced: changed, conflict: false, dirty: false, targetBranch, headSha: deliverySha, deliverySha, message: '' }
       }
       if (changed) {
@@ -332,10 +341,12 @@ export async function mergeBranchIntoWorkdir(
         if (failure) return refuse(failure, { targetBranch, stale: true })
       }
       if (conflict) return refuse('已按请求将冲突内容写入工作区，未提交', { targetBranch, conflict, conflictFiles, keptConflict: true })
+      const seal = observeDelivery?.(deliverySha)
       const result = await privateGit(['write-tree'])
       if (!result.ok || result.stdout.trim() !== tree || await current()) return refuse('应用后校验失败，请检查工作区，来源已保留', { targetBranch, stale: true })
       const recorded = await privateGit(['update-ref', '--no-deref', ref, deliverySha, saved || '0'.repeat(headBefore.length)])
       if (!recorded.ok) return refuse('工作区已应用，但恢复记录写入失败，来源已保留', { targetBranch, stale: true })
+      seal?.()
       return { ok: true, advanced: changed, conflict: false, dirty: false, targetBranch, headSha: headBefore, deliverySha, message: '' }
     } finally {
       await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})

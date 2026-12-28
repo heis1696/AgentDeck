@@ -6,7 +6,7 @@
 //      ZCode 来源构成拆解、偏高/告急预警条、按 Escape 与点击外部关闭；
 //   3. 「压缩上下文」经 taskService.compactSession 落到 bridge；compacting / running / !hasSession 禁用态；
 //      旧版 preload 无通道时兜底回执（ok:false + 重启提示）；
-//   4. 「接力下一阶段」回调，critical 档带 primary 高亮，running / hasHandoff 禁用；
+//   4. 「核对接力」回调，critical 档带 primary 高亮，running / hasHandoff 禁用；
 //   5. ContextWindowCard 紧凑卡片（数值/模型/来源/缓存/压缩次数 + 紧凑压缩按钮）；
 //   6. WorkerPane 元信息行渲染 ContextWindowBadge（tier 着色 + 完整 title）；
 //   7. TaskComposer 运行中 .followup-hint .is-live 仍精确等于「执行中」，胶囊挂在 Fork 之前。
@@ -367,30 +367,30 @@ const renderRelay = async ({ usage = criticalUsage, backend = 'codex', status = 
 }
 await renderRelay()
 await click(trigger())
-let relayBtn = buttonByText('接力下一阶段', popover())
-assert.ok(relayBtn, '提供 onRelay 时展示「接力下一阶段」')
+let relayBtn = buttonByText('核对接力', popover())
+assert.ok(relayBtn, '提供 onRelay 时展示「核对接力」')
 assert.ok(relayBtn.classList.contains('primary'), 'critical 档接力按钮用 btn primary 醒目高亮')
-assert.ok(popover().querySelector('.ctx-advisory.is-critical').textContent.includes('接力下一阶段'))
+assert.ok(popover().querySelector('.ctx-advisory.is-critical').textContent.includes('核对接力'))
 await click(relayBtn)
 assert.equal(relayClicks, 1, '点击触发 onRelay 回调')
 
 await unmount()
 await renderRelay({ usage: normalUsage, backend: 'claude' })
 await click(trigger())
-relayBtn = buttonByText('接力下一阶段', popover())
+relayBtn = buttonByText('核对接力', popover())
 assert.equal(relayBtn.classList.contains('primary'), false, '健康档接力按钮不倒置主色高亮')
 
 await unmount()
 await renderRelay({ status: 'running' })
 await click(trigger())
-relayBtn = buttonByText('接力下一阶段', popover())
+relayBtn = buttonByText('核对接力', popover())
 assert.equal(relayBtn.disabled, true, '任务运行中禁用接力')
 assert.ok((relayBtn.getAttribute('title') ?? '').includes('执行中'))
 
 await unmount()
 await renderRelay({ hasHandoff: true })
 await click(trigger())
-relayBtn = buttonByText('接力下一阶段', popover())
+relayBtn = buttonByText('核对接力', popover())
 assert.equal(relayBtn.disabled, true, '已交接后禁用重复接力')
 assert.ok((relayBtn.getAttribute('title') ?? '').includes('交接简报'))
 

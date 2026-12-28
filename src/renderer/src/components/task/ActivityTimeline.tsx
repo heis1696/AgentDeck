@@ -5,6 +5,7 @@ import { fmtDuration, fmtFullTime, fmtTime, fmtTokens } from '../../api'
 import { isComposingKey } from '../../ui/interaction-center'
 import { resolveExecutionDurationMs } from '../../../../shared/taskflow'
 import type { Comment, Run, Task } from '../../../../shared/types'
+import { buildRelayChain, resolveRelayMetrics, type RelayMetrics } from './missionTreeModel'
 
 const RUN_TRIGGER_TEXT: Record<Run['trigger'], string> = {
   assignment: '由指派触发',
@@ -44,8 +45,23 @@ function dayKey(at: number, todayStart: number, yesterdayStart: number): string 
  * 默认单行截断，点击展开全文。用户评论入口已下线，仅 agent 评论可见。
  * 本轮升级：按天分节、状态图标化、展开态箭头与 aria-expanded、窄窗自动换行。
  */
-export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIdentifier, runs, comments, onShowLog, loading = false, error, onRetry }: { task: Task; issueIdentifier?: string; runs: Run[]; comments: Comment[]; onShowLog: () => void; loading?: boolean; error?: string | null; onRetry?: () => void }) {
+export const ActivityTimeline = memo(function ActivityTimeline({ task, tasks, issueIdentifier, runs, comments, onShowLog, loading = false, error, onRetry }: { task: Task; tasks?: readonly Task[]; issueIdentifier?: string; runs: Run[]; comments: Comment[]; onShowLog: () => void; loading?: boolean; error?: string | null; onRetry?: () => void }) {
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const taskById = useMemo(() => {
+    const map = new Map<string, Task>((tasks ?? []).map((t) => [t.id, t]))
+    map.set(task.id, task)
+    return map
+  }, [task, tasks])
+  const handoffMetricsByTaskId = useMemo(() => {
+    const allTasks = [...taskById.values()]
+    const cache = new Map<string, RelayMetrics>()
+    for (const run of runs) {
+      if (run.trigger !== 'handoff' || cache.has(run.taskId)) continue
+      const runTask = taskById.get(run.taskId)
+      if (runTask) cache.set(run.taskId, resolveRelayMetrics(runTask, buildRelayChain(runTask, allTasks)))
+    }
+    return cache
+  }, [runs, taskById])
   const { agentComments, items, runningRuns } = useMemo(() => {
     const filteredComments = comments.filter((comment) => comment.author.type === 'agent')
     const merged = [
@@ -80,18 +96,33 @@ export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIden
       {items.map((item) => (
         <Fragment key={item.kind === 'run' ? `run-${item.run.id}` : `comment-${item.comment.id}`}>
           {item.showDay && <div className="timeline-day" role="separator">{item.day}</div>}
-          {item.kind === 'run' ? (
-            <article className="timeline-item timeline-run">
-              <span className={`timeline-marker dot-${RUN_STATE[item.run.status].dot}`} aria-hidden="true" />
-              <div className="timeline-content timeline-line">
-                <strong>{RUN_STATE[item.run.status].label}</strong>
-                {item.run.trigger === 'handoff' && <span className="badge badge-handoff"><FastForward size={11} aria-hidden="true" /> 接力</span>}
-                <span className="timeline-sentence">{RUN_TRIGGER_TEXT[item.run.trigger]}{(() => { const dur = resolveExecutionDurationMs(item.run); return dur ? ` · ${fmtDuration(dur)}` : '' })()}{(() => { const u = item.run.usage; if (!u) return null; const tok = Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0)); return tok > 0 ? ` · ${fmtTokens(tok)} tokens` : null })()}</span>
-                {item.run.taskId === task.id && <button className="link timeline-action" onClick={onShowLog}><ScrollText size={11} aria-hidden="true" /> 查看执行记录</button>}
-                <time dateTime={item.at ? new Date(item.at).toISOString() : undefined} title={fmtFullTime(item.at) || undefined}>{item.run.startedAt ? fmtTime(item.run.startedAt) : '时间未知'}</time>
-              </div>
-            </article>
-          ) : (
+          {item.kind === 'run' ? (() => {
+            const runTask = taskById.get(item.run.taskId)
+            const isTransfer = item.run.trigger === 'handoff' && Boolean(runTask?.transfer)
+            const isContext = item.run.trigger === 'handoff' && !runTask?.transfer && runTask?.relayMode === 'context'
+            const handoffMeta = item.run.trigger === 'handoff' ? handoffMetricsByTaskId.get(item.run.taskId) : undefined
+            const stageTag = handoffMeta
+              ? ` · 第 ${handoffMeta.stage} 阶段${handoffMeta.sessionIndex != null ? ` · 会话 ${handoffMeta.sessionIndex}` : ''}`
+              : ''
+            const triggerText = isTransfer
+              ? '由队长转接触发（同 Issue 换队长续跑）'
+              : isContext
+                ? '由同阶段换会话续做触发'
+                : RUN_TRIGGER_TEXT[item.run.trigger]
+            const badgeText = isTransfer ? '转接' : isContext ? '同阶段续做' : '接力'
+            return (
+              <article className="timeline-item timeline-run">
+                <span className={`timeline-marker dot-${RUN_STATE[item.run.status].dot}`} aria-hidden="true" />
+                <div className="timeline-content timeline-line">
+                  <strong>{RUN_STATE[item.run.status].label}</strong>
+                  {item.run.trigger === 'handoff' && <span className="badge badge-handoff"><FastForward size={11} aria-hidden="true" /> {badgeText}</span>}
+                  <span className="timeline-sentence">{triggerText}{stageTag}{(() => { const dur = resolveExecutionDurationMs(item.run); return dur ? ` · ${fmtDuration(dur)}` : '' })()}{(() => { const u = item.run.usage; if (!u) return null; const tok = Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0)); return tok > 0 ? ` · ${fmtTokens(tok)} tokens` : null })()}</span>
+                  {item.run.taskId === task.id && <button className="link timeline-action" onClick={onShowLog}><ScrollText size={11} aria-hidden="true" /> 查看执行记录</button>}
+                  <time dateTime={item.at ? new Date(item.at).toISOString() : undefined} title={fmtFullTime(item.at) || undefined}>{item.run.startedAt ? fmtTime(item.run.startedAt) : '时间未知'}</time>
+                </div>
+              </article>
+            )
+          })() : (
             <article className={`timeline-item timeline-comment ${item.comment.author.type}`}>
               <span className="timeline-marker timeline-avatar" aria-hidden="true">A</span>
               <div

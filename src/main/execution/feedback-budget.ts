@@ -29,8 +29,8 @@ export const FEEDBACK_INLINE_MAX_CP: Readonly<Record<FeedbackReportKind, number>
   borrow: 3_500
 }
 
-/** 协议字面量破坏正则（与 delegate.ts 同源：七类标记开/闭、围栏、系统头、三级标题） */
-const PROTOCOL_LITERAL_RE = /<\/?(?:delegate|consult|investigate|review|round|continue|relay-conclusion)\b|```|【系统|###/g
+/** 协议字面量破坏正则（与 delegate.ts 同源：八类标记开/闭、围栏、系统头、三级标题） */
+const PROTOCOL_LITERAL_RE = /<\/?(?:delegate|consult|investigate|review|round|continue|relay-conclusion|relay-plan)\b|```|【系统|###/g
 
 /** 序列内部破坏：命中字面量在末字符前插 `\`；破坏后的形态不再命中，重复处理幂等 */
 export function escapeProtocolLiterals(text: string): string {

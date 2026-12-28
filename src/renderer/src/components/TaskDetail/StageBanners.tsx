@@ -91,14 +91,22 @@ export function StageBanners({
           <span className="handoff-successor-text">
             {handoffSuccessor.transfer
               ? `已转接给 ${handoffSuccessor.transfer.toAgentName || handoffSuccessor.transfer.toBackend}（${taskDisplayStatusLabel(handoffSuccessor)}）`
-              : `已接力到下一阶段（${taskDisplayStatusLabel(handoffSuccessor)}）：${handoffSuccessor.title}`}
+              : handoffSuccessor.relayMode === 'context'
+                ? `已同阶段换会话续做（${taskDisplayStatusLabel(handoffSuccessor)}）：${handoffSuccessor.title}`
+                : `已接力到下一阶段（${taskDisplayStatusLabel(handoffSuccessor)}）：${handoffSuccessor.title}`}
           </span>
           <button
             type="button"
             className="btn mini handoff-successor-jump"
             onClick={() => onSelect(handoffSuccessor.id)}
           >
-            <span>{handoffSuccessor.transfer ? '前往新队长执行' : '前往下一阶段'}</span>
+            <span>
+              {handoffSuccessor.transfer
+                ? '前往新队长执行'
+                : handoffSuccessor.relayMode === 'context'
+                  ? '前往新会话'
+                  : '前往下一阶段'}
+            </span>
             <ArrowRight size={12} aria-hidden="true" />
           </button>
         </div>

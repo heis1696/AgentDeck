@@ -425,6 +425,10 @@ await runner4.shutdown()
 
 // ================= A1 续聊重评锚点全链路验收（断言 1-4 / 6-12 / 回退开关） =================
 {
+  // 前面的看门狗用例刻意使用 300ms。A1 需要真实的本地 MCP 往返和落盘，
+  // 给它与 waitDone 相同的窗口，避免机器繁忙时被无关的短看门狗终止。
+  const priorIdleMs = process.env.AGENTDECK_TURN_IDLE_MS
+  process.env.AGENTDECK_TURN_IDLE_MS = '5000'
   const a1Tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-a1-'))
   const familyNotesOut = path.join(root, 'out', 'smoke-family-notes.cjs')
   await build({
@@ -1019,7 +1023,7 @@ await runner4.shutdown()
   a1RetryRunner.enqueue(fbLeadTask)
   await waitDone(a1Store, fbLeadTask.id)
   const fbFuRes = await a1RetryRunner.followUp(fbLeadTask.id, '拆分子任务', { origin: 'user' })
-  assert(fbFuRes.ok && feedbackLog.sends.length === 2, `A1-12 续聊派单并收到自动回灌 (sends=${feedbackLog.sends.length})`)
+  assert(fbFuRes.ok && feedbackLog.sends.length === 2, `A1-12 续聊派单并收到自动回灌 (sends=${feedbackLog.sends.length}, error=${fbFuRes.error ?? 'none'})`)
   assert(
     countAnchor(feedbackLog.sends[0]) === 1
     && !feedbackLog.sends[0].includes('【AgentDeck 状态锚点】'),
@@ -1033,6 +1037,7 @@ await runner4.shutdown()
 
   await a1RetryRunner.shutdown()
   await a1Runner.shutdown()
+  process.env.AGENTDECK_TURN_IDLE_MS = priorIdleMs
   fs.rmSync(a1Tmp, { recursive: true, force: true })
 }
 

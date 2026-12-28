@@ -1,6 +1,7 @@
 // 委派会话内部共用件：运行时依赖包 rt、回灌渲染规格、子单版本期望。
 import type { FeedbackBoundaryChannel, Task } from '../../shared/types'
 import { effectiveDelegateOwner } from '../../shared/dispatch-identity'
+import { deliveryVersion } from '../delivery-handoff'
 import { RunBaseMergeTracker } from '../auto-merge'
 import type { TaskExpectation } from '../store'
 import type { BackendSession } from '../backends/types'
@@ -28,7 +29,8 @@ export const childVersionExpectation = (c: Task): TaskExpectation => {
     executionOwner: c.executionOwner,
     attempt: c.attempt,
     endedAt: c.endedAt,
-    ...(owner ? { delegateOwnerRunId: owner } : {})
+    ...(owner ? { delegateOwnerRunId: owner } : {}),
+    ...(c.deliveryHandoff ? { deliveryVersion: deliveryVersion(c) } : {})
   }
 }
 
@@ -39,6 +41,7 @@ export const sameChildVersion = (a: TaskExpectation, b: TaskExpectation): boolea
   && a.attempt === b.attempt
   && a.endedAt === b.endedAt
   && a.delegateOwnerRunId === b.delegateOwnerRunId
+  && a.deliveryVersion === b.deliveryVersion
 
 export interface DelegationSessionRuntime {
   readonly taskId: string

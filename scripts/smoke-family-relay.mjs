@@ -492,6 +492,9 @@ runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
     '复核完成，验收清单无遗留问题。'
   ])
   const succ2 = store.create({ title: '▶ 阶段3：验收', prompt: '阶段 3/3（最终阶段）：验收施工。', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', trigger: 'handoff', continuesFrom: succ1.id })
+  store.appendEvent(succ2.id, { ts: Date.now(), kind: 'tool', text: 'Bash', data: {
+    toolId: 'phase3-acceptance', phase: 'result', args: { command: 'npm test' }, ok: false, preview: 'failed: missing regression case'
+  } })
   queues.set(succ2.id, ['验收中发现新增收尾项。<continue start="auto">阶段4：回归验收新增收尾项（阶段1~3 已完成，commit def）</continue>\n<relay-conclusion status="all_done">同回合冲突收官</relay-conclusion>'])
   runner.enqueue(store.get(succ2.id))
   await waitForStatus(store, succ2.id, ['done'])
@@ -579,6 +582,8 @@ runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
   const NEXT = '继续下一阶段。<continue start="auto">核对后续阶段：实施并验证接口</continue>'
   promptRules.set('核对后续阶段：实施并验证接口', [DONE])
   const cases = [
+    ['自主登记后收官', ['<relay-plan reason="拆分工作">核对接口和测试</relay-plan>' + DONE], { off: true, status: 'all_done', checks: 0 }],
+    ['自主登记后核对', ['<relay-plan reason="补充验收">核对接口和测试</relay-plan>', DONE], { off: true, status: 'all_done', checks: 1 }],
     ['直接收官', [DONE], { status: 'all_done', checks: 0 }],
     ['直接接力', [NEXT], { checks: 0, successor: true }],
     ['核对后收官', ['阶段汇报正文。', '等你确认。<relay-conclusion status="paused">等待确认</relay-conclusion>'], { status: 'paused', checks: 1, keeps: '阶段汇报正文' }],
@@ -599,6 +604,11 @@ runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
     check(sent.length === want.checks, `持续施工·${name}：核对 ${want.checks} 次（${sent.length}）`)
     check(store.list().some((t) => t.continuesFrom === task.id) === !!want.successor, `持续施工·${name}：后继${want.successor ? '已创建' : '未创建'}`)
     if (want.keeps) check(done.result.includes(want.keeps) && !/<(continue|relay-conclusion)/.test(done.result), `持续施工·${name}：阶段汇报没有被核对回复覆盖，标记不外漏`)
+    if (name === '核对后仍无声明') {
+      queues.set(task.id, ['继续处理。'])
+      check((await runner.followUp(task.id, '继续处理。', { collectFinal: true })).ok, '同阶段后续运行仍可手动追问')
+      check(store.get(task.id).relayRechecked && sends.get(task.id).filter(s => s.includes('【系统·阶段状态核对】')).length === 1, '同一阶段后续运行不再重复补核')
+    }
     if (want.note) check(store.readEvents(task.id).some((e) => e.text?.includes(want.note)), `持续施工·${name}：时间线说明已停止自动推进`)
   }
 }

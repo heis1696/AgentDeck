@@ -731,6 +731,10 @@ export function taskRuntimeDiagnostics(taskId: string): Promise<import('../../sh
 }
 
 const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
+export function relayCommand(input: import('../../shared/relay-live').RelayCommand): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.tasks?.relayCommand
+  return typeof fn === 'function' ? fn(input) : Promise.resolve({ ok: false, error: '当前环境不支持施工控制，请重启以加载新版 preload' })
+}
 export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
   const fn = bridge?.tasks?.enqueueFollowUp
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })

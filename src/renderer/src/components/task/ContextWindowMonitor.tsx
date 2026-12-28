@@ -196,10 +196,10 @@ export function ContextWindowTrigger({
 
   const relayDisabled = statusBusy || hasHandoff
   const relayTitle = statusBusy
-    ? '任务执行中，本轮完成后再发起接力'
+    ? '任务执行中，本轮完成后再发起核对接力'
     : hasHandoff
       ? '已生成交接简报，无需重复接力'
-      : '基于已完成进展生成完整交接简报，接力到下一阶段继续推进'
+      : '由后端核对当前阶段是否已完成，或未完成且有新进展时换会话续做'
 
   const runCompact = async () => {
     if (!onCompact || compactDisabled) return
@@ -357,8 +357,8 @@ export function ContextWindowTrigger({
           {(tier === 'warn' || tier === 'critical') && sampled && (
             <div className={`ctx-advisory is-${tier}`}>
               {tier === 'critical'
-                ? `上下文已占 ${pctText}，接近窗口上限，建议立即「接力下一阶段」以全新上下文无缝续跑。`
-                : `上下文已达 ${pctText}${thresholdPct !== null ? `，接近自动压缩阈值（${Math.round(thresholdPct)}%）` : ''}。可提前压缩会话或接力到下一阶段，保持推理稳定。`}
+                ? `上下文已占 ${pctText}，接近窗口上限。可先压缩会话；当前阶段还没做完且有新进展，或本阶段已完成时，可点「核对接力」由后端判断是否换会话续做。`
+                : `上下文已达 ${pctText}${thresholdPct !== null ? `，接近自动压缩阈值（${Math.round(thresholdPct)}%）` : ''}。可先压缩会话；当前阶段还没做完且有新进展时，也可点「核对接力」由后端判断是否换会话续做。`}
             </div>
           )}
 
@@ -386,7 +386,7 @@ export function ContextWindowTrigger({
                   title={relayTitle}
                   onClick={() => { void runRelay() }}
                 >
-                  接力下一阶段
+                  核对接力
                 </button>
               )}
             </div>

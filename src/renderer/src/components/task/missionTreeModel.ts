@@ -29,9 +29,24 @@ export interface MissionTreeNode {
   endedAt?: number
 }
 
+export type RelayEdgeKind = 'root' | 'phase' | 'context' | 'transfer'
+
 export interface RelayChainEntry {
   task: Task
   stage: number
+  sessionIndex?: number
+  handoffCount?: number
+  edgeKind: RelayEdgeKind
+  stageTaskId: string
+}
+
+export interface RelayMetrics {
+  stage: number
+  totalStages: number
+  sessionIndex?: number
+  totalSessions: number
+  handoffCount?: number
+  stageEntries: RelayChainEntry[]
 }
 
 function taskSortOrder(a: Task, b: Task): number {
@@ -42,29 +57,117 @@ function taskSortOrder(a: Task, b: Task): number {
   return a.id.localeCompare(b.id)
 }
 
+function resolveRelayEdgeKind(entry: Task, index: number): RelayEdgeKind {
+  if (entry.transfer) return 'transfer'
+  if (index === 0 && !entry.continuesFrom) return 'root'
+  if (entry.relayMode === 'context') return 'context'
+  return 'phase'
+}
+
 /**
- * 沿 continuesFrom 构造完整阶段接力链（从第 1 棒到最新一棒，防环）。
+ * 沿 continuesFrom 构造完整接力/会话谱系链（从第 1 棒到最新一棒，防环）：
+ * - transfer 独立，不计入阶段升阶也不计入 handoffCount；
+ * - relayMode === 'context' 表示同阶段换会话续做，不升阶但计入 handoffCount；
+ * - 旧记录缺省 relayMode 按 phase（升阶）兼容；
+ * - 若链头缺少更早历史且未提供 sessionIndex / handoffCount，则仅输出可确知的字段。
  */
 export function buildRelayChain(task: Task, tasks: readonly Task[]): RelayChainEntry[] {
   const byId = new Map(tasks.map((t) => [t.id, t]))
+  const successors = new Map<string, Task>()
+  for (const candidate of tasks) {
+    const parent = candidate.continuesFrom
+    if (!parent || candidate.issueId !== task.issueId) continue
+    const prior = successors.get(parent)
+    if (!prior || (prior.status === 'cancelled' && candidate.status !== 'cancelled')) successors.set(parent, candidate)
+  }
   const backward: Task[] = [task]
   const seen = new Set<string>([task.id])
   let cursor = task.continuesFrom ? byId.get(task.continuesFrom) : undefined
-  while (cursor && !seen.has(cursor.id)) {
+  while (cursor && cursor.issueId === task.issueId && !seen.has(cursor.id)) {
     seen.add(cursor.id)
-    backward.unshift(cursor)
+    backward.push(cursor)
     cursor = cursor.continuesFrom ? byId.get(cursor.continuesFrom) : undefined
   }
-  const chain: Task[] = [...backward]
+  const chain = backward.reverse()
   let tail = task
   while (true) {
-    const next = tasks.find((candidate) => candidate.continuesFrom === tail.id && !seen.has(candidate.id))
-    if (!next) break
+    const next = successors.get(tail.id)
+    if (!next || seen.has(next.id)) break
     seen.add(next.id)
     chain.push(next)
     tail = next
   }
-  return chain.map((entry, index) => ({ task: entry, stage: index + 1 }))
+
+  const edgeKinds = chain.map((entry, index) => resolveRelayEdgeKind(entry, index))
+  const relStage = new Array<number>(chain.length).fill(0)
+  const relSession = new Array<number>(chain.length).fill(0)
+  const relHandoff = new Array<number>(chain.length).fill(0)
+  for (let i = 1; i < chain.length; i++) {
+    relSession[i] = relSession[i - 1] + 1
+    relHandoff[i] = relHandoff[i - 1] + (edgeKinds[i] === 'transfer' ? 0 : 1)
+    relStage[i] = relStage[i - 1] + (edgeKinds[i] === 'phase' ? 1 : 0)
+  }
+
+  let anchorStageIdx = -1
+  let anchorSessionIdx = -1
+  let anchorHandoffIdx = -1
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const p = chain[i].relayProgress
+    if (!p) continue
+    if (anchorStageIdx < 0) anchorStageIdx = i
+    if (anchorSessionIdx < 0 && typeof p.sessionIndex === 'number') anchorSessionIdx = i
+    if (anchorHandoffIdx < 0 && typeof p.handoffCount === 'number') anchorHandoffIdx = i
+  }
+
+  const baseStage = anchorStageIdx >= 0
+    ? Math.max(1, chain[anchorStageIdx].relayProgress!.stage - relStage[anchorStageIdx])
+    : 1
+  const stageShifted = baseStage > 1
+  const fromRoot = !chain[0].continuesFrom && !stageShifted
+
+  const sessionKnown = anchorSessionIdx >= 0 || fromRoot
+  const baseSession = anchorSessionIdx >= 0
+    ? Math.max(1, chain[anchorSessionIdx].relayProgress!.sessionIndex! - relSession[anchorSessionIdx])
+    : 1
+
+  const handoffKnown = anchorHandoffIdx >= 0 || fromRoot
+  const baseHandoff = anchorHandoffIdx >= 0
+    ? Math.max(0, chain[anchorHandoffIdx].relayProgress!.handoffCount! - relHandoff[anchorHandoffIdx])
+    : 0
+
+  let currentStageTaskId = chain[0].id
+  return chain.map((entry, index) => {
+    const p = entry.relayProgress
+    const edgeKind = edgeKinds[index]
+    if (p?.stageTaskId) currentStageTaskId = p.stageTaskId
+    else if (index === 0 || edgeKind === 'phase') currentStageTaskId = entry.id
+    return {
+      task: entry,
+      stage: p?.stage ?? (baseStage + relStage[index]),
+      ...(sessionKnown ? { sessionIndex: p?.sessionIndex ?? (baseSession + relSession[index]) } : {}),
+      ...(handoffKnown ? { handoffCount: p?.handoffCount ?? (baseHandoff + relHandoff[index]) } : {}),
+      edgeKind,
+      stageTaskId: currentStageTaskId
+    }
+  })
+}
+
+export function resolveRelayMetrics(task: Task, relays: readonly RelayChainEntry[]): RelayMetrics {
+  const activeEntry = relays.find((entry) => entry.task.id === task.id)
+  const stage = task.relayProgress?.stage ?? activeEntry?.stage ?? 1
+  const totalStages = Math.max(stage, ...relays.map((entry) => entry.stage))
+  const sessionIndex = task.relayProgress?.sessionIndex ?? activeEntry?.sessionIndex
+  const handoffCount = task.relayProgress?.handoffCount ?? activeEntry?.handoffCount
+  const totalSessions = Math.max(relays.length, sessionIndex ?? relays.length)
+  const stageEntries = relays.filter((entry) => entry.stage === stage)
+  return { stage, totalStages, sessionIndex, totalSessions, handoffCount, stageEntries }
+}
+
+export function formatRelayTrailStep(entry: RelayChainEntry): string {
+  const sessionPart = entry.sessionIndex != null ? ` · 会话 ${entry.sessionIndex}` : ''
+  if (entry.edgeKind === 'transfer') return `转接${sessionPart}`
+  if (entry.edgeKind === 'context') return `同阶段续做${sessionPart}`
+  return `第 ${entry.stage} 阶段${sessionPart}`
 }
 
 /**

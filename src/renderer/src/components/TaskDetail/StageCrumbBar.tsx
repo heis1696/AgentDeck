@@ -32,6 +32,10 @@ interface StageCrumbBarProps {
   relayConclusion: Task['relayConclusion']
   handleRelayPillClick: () => void
   relayStage: number
+  totalStages?: number
+  sessionIndex?: number
+  totalSessions?: number
+  handoffCount?: number
   relays: { length: number }
   showTaskContext: boolean
   statusTone: string
@@ -39,8 +43,23 @@ interface StageCrumbBarProps {
 }
 
 export function StageCrumbBar({
-  treeCollapsed, hasTopology, treeNodes, handleToggleTree, focusedNodeId, rootId, handleFocusNode, isMemberView, isChildView, focusedTask, renaming, renameInputRef, renameDraft, setRenameDraft, commitRename, cancelRename, renameTriggerRef, startRename, rootTask, breadcrumb, showRelayPill, relayConclusion, handleRelayPillClick, relayStage, relays, showTaskContext, statusTone, statusLabel
+  treeCollapsed, hasTopology, treeNodes, handleToggleTree, focusedNodeId, rootId, handleFocusNode, isMemberView, isChildView, focusedTask, renaming, renameInputRef, renameDraft, setRenameDraft, commitRename, cancelRename, renameTriggerRef, startRename, rootTask, breadcrumb, showRelayPill, relayConclusion, handleRelayPillClick, relayStage, totalStages, sessionIndex, totalSessions, handoffCount, relays, showTaskContext, statusTone, statusLabel
 }: StageCrumbBarProps) {
+  const stageTotal = totalStages ?? Math.max(relayStage, relays.length)
+  const sessionTotal = totalSessions ?? relays.length
+  const relayPillTitle = [
+    `第 ${relayStage} 阶段`,
+    sessionIndex != null ? `会话 ${sessionIndex}` : '',
+    handoffCount != null ? `已接力 ${handoffCount} 次` : '',
+    '点击展开执行拓扑查看接力谱系'
+  ].filter(Boolean).join(' · ')
+  const relayPillText = rootTask.continuousRelay
+    ? `持续施工 · 第 ${relayStage} 阶段`
+    : sessionTotal > stageTotal
+      ? `${stageTotal > 1 ? `第 ${relayStage}/${stageTotal} 阶段` : `第 ${relayStage} 阶段`} · 会话 ${sessionIndex ?? relays.length}/${sessionTotal}`
+      : stageTotal > 1
+        ? `接力 ${relayStage}/${stageTotal}`
+        : `第 ${relayStage} 阶段`
   return (
     <div className="wb-stage-crumb-bar">
       <button
@@ -123,11 +142,11 @@ export function StageCrumbBar({
           type="button"
           className={`wb-relay-pill${relayConclusion ? ` is-${relayConclusion.status.replace('_', '-')}` : ''}`}
           onClick={handleRelayPillClick}
-          title="点击展开执行拓扑查看接力谱系"
+          title={relayPillTitle}
         >
           <span className="wb-relay-dot" aria-hidden="true" />
           <span>
-            {rootTask.continuousRelay ? `持续施工 · 第 ${relayStage} 阶段` : `接力 ${relayStage}/${relays.length}`}
+            {relayPillText}
             {relayConclusion?.status === 'all_done' ? ' · 全部完工' : relayConclusion?.status === 'paused' ? ' · 已暂止' : relayConclusion?.status === 'blocked' ? ' · 受阻' : ''}
           </span>
         </button>

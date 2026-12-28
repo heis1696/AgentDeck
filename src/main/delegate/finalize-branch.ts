@@ -3,12 +3,14 @@ import path from 'node:path'
 import fs from 'node:fs'
 import type { Task, TaskEvent } from '../../shared/types'
 import { effectiveDelegateOwner } from '../../shared/dispatch-identity'
+import { deliveryVersion } from '../delivery-handoff'
 import type { TaskExpectation } from '../store'
 import {
   branchExists,
   branchDiffSummary,
   branchHead,
   commitAllDetailed,
+  runGit,
   createWorktreeAtBranch,
   deleteBranch,
   isBranchAncestor,
@@ -51,11 +53,14 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
       status: child.status, runId: child.runId, executionOwner: child.executionOwner,
       attempt: child.attempt, startedAt: child.startedAt, phaseIndex: child.phaseIndex,
       workdir: child.workdir, workVersion: child.workVersion,
-      ...(runId && owner ? { delegateOwnerRunId: runId } : {})
+      ...(runId && owner ? { delegateOwnerRunId: runId } : {}),
+      ...(child.deliveryHandoff ? { deliveryVersion: child.deliveryHandoff.childVersion } : {})
     }
   }
   const candidates = [...reportedChildren.values()].filter((child) => {
     if (!child.workdir) return false
+    const h = store.get(child.id)?.deliveryHandoff
+    if (h && (h.ownerTaskId !== taskId || h.ownerRunId !== runId || h.childRunId !== child.runId || h.childVersion !== deliveryVersion(child) || h.state !== 'approved')) return false
     if (state.observeOnlyChildIds.has(child.id)) return false
     const owner = effectiveDelegateOwner(child)
     if (runId && owner && owner !== runId) return false
@@ -112,6 +117,8 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
         if (state.observeOnlyChildIds.has(cid)) continue
         const c = reportedChildren.get(cid)
         if (!c || !c.workdir) continue
+        const h = store.get(cid)?.deliveryHandoff
+        if (h && (h.ownerTaskId !== taskId || h.ownerRunId !== runId || h.childRunId !== c.runId || h.childVersion !== deliveryVersion(c) || h.state !== 'approved')) continue
         const childOwner = effectiveDelegateOwner(c)
         if (runId && childOwner && childOwner !== runId) continue
         // cancelled 收编单只留终局回执：用户取消的半成品不进集成分支、现场不清理
@@ -134,6 +141,17 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
         const ownBranch = delegateChildBranch(c, taskId, idx)
         const subIntegration = await branchExists(task.workdir, `agentdeck/task-${cid}`) ? `agentdeck/task-${cid}` : ''
         if (!active()) return null
+        if (h && !ownBranch && !subIntegration) continue
+        if (h && ownBranch && (!h.sourceHead || await branchHead(task.workdir, `refs/heads/${ownBranch}`) !== h.sourceHead)) {
+          note(`单 #${idx} 源分支已变化，跳过集成`)
+          continue
+        }
+        if (h && (!store.updateIf(taskId, { ...expected, gitOperationToken: operation.token }, { deliveryIntegrationNeedsReview: true })
+          || !store.updateIf(cid, capturedChild, { deliveryHandoff: { ...h, state: 'quarantined', reason: '集成已开始，需核对结果' } }))) {
+          allOk = false
+          problems.push(`单 #${idx} 无法持久化集成屏障`)
+          break
+        }
         // 归池前移接驳（终态已提前归池的子单，集成只剩分支级动作）：
         // ① 树在池（worktreeInPool 以池登记为准，store 的 cleanupStatus 可能带崩溃窗滞后）
         //    ——跳过回收（活跃池条目 reclaim 必被拒）；
@@ -170,7 +188,15 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
         let deliveryLost = false
         const treeStillOurs = !earlyPooled && !terminalReclaimed
           && !!c.workdir && (await worktreeOwnerTaskId(c.workdir)) === c.id
-        if (ownBranch && treeStillOurs) {
+        if (ownBranch && h && c.workdir && fs.existsSync(c.workdir) && !earlyPooled) {
+          const status = await runGit(c.workdir, ['status', '--porcelain=v1', '--untracked-files=all'])
+          if (!status.ok || status.stdout.trim()) {
+            allOk = false
+            problems.push(`单 #${idx} 的原工作树有未核验改动，保留现场`)
+            break
+          }
+        }
+        if (ownBranch && treeStillOurs && !h) {
           const landed = await commitAllDetailed(c.workdir, c.id, c.worktree)
           if (!active()) return null
           if (landed.failed) {
@@ -201,16 +227,23 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
           // P-2 正向恢复屏障：集成分支聚合与 detached 重试前写入 integration_started 屏障
           // （旁路非受保护通道，写失败打内存污点且绝不拒合入）
           try { ctx.recordIntegrationBarrier?.(c, c.runId) } catch {}
+          if (h && b === ownBranch && await branchHead(task.workdir, `refs/heads/${b}`) !== h.sourceHead) {
+            childOk = false
+            allOk = false
+            problems.push(`单 #${idx} 源提交已变化，需重新核对`)
+            break
+          }
+          const reviewedSource = h && b === ownBranch ? h.sourceHead! : b!
           let r = leaderOnIntegration
-            ? await mergeIntoManagedWorktree(task.workdir, b!, taskId)
-            : await mergeBranchInto(task.workdir, integrationBranch, b!)
+            ? await mergeIntoManagedWorktree(task.workdir, reviewedSource, taskId)
+            : await mergeBranchInto(task.workdir, integrationBranch, reviewedSource)
           if (!active()) return null
           // 续链退路：就地合并被拒且非冲突（commitAll 后仍不干净、状态不可判等）→
           // 退回临时 worktree 通道——同分支双检出（--detach）合并后 update-ref 回指，
           // 托管副本按幻影暂存守卫对齐。冲突不走此路（abort 后留待人工/下轮改派）。
           if (!r.ok && !r.conflict && leaderOnIntegration) {
             note(`就地合并 ${b} 被拒（${r.message.slice(0, 120)}），退回临时 worktree 通道重试`)
-            const viaDetach = await mergeIntoManagedWorktreeDetached(task.workdir, b!, taskId)
+            const viaDetach = await mergeIntoManagedWorktreeDetached(task.workdir, reviewedSource, taskId)
             if (!active()) return null
             r = viaDetach.ok ? viaDetach : { ...viaDetach, message: `${r.message}；临时 worktree 通道仍失败：${viaDetach.message}` }
           }
@@ -237,7 +270,7 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
         // 见上方接驳注释），只剩分支删除；树被后续派单复用的（ownership changed）
         // 同样只跳过树侧动作，分支删除照旧（该分支已无人检出、改动已合并）。
         let treeTransferred = false
-        if (childOk && childOwnsWorktree(c)) {
+        if (childOk && !h && childOwnsWorktree(c)) {
           if (!earlyPooled && !terminalReclaimed) {
             const reclaimed = await returnWorktree({ path: c.workdir, ownerTaskId: c.id, generationId: c.worktree?.generationId }, runner)
             if (!active()) return null
@@ -269,6 +302,12 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
             }
           }
           if (!active()) return null
+        }
+        if (h && childOk) {
+          store.updateIf(cid, capturedChild, {
+            deliveryHandoff: { ...h, state: 'merged', reason: `已进入集成分支 ${integrationBranch}` },
+            ...(c.worktree ? { worktree: { ...c.worktree, mergedIntoBranch: integrationBranch, mergedAt: Date.now() } } : {})
+          })
         }
         if (!allOk) break
       }

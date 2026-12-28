@@ -5,6 +5,7 @@ import path from 'node:path'
 import type { GitApplyDeliveryData, GitApplyDeliveryInput, GitUiResult } from '../../shared/git-ui'
 import { detectConflict, type RepoContext } from './guard'
 import { deliverySourceForApply, type IntegrationDeps } from './integration'
+import { MANUAL_DELIVERY_REASON } from '../delivery-handoff'
 import { safePath } from './safe-path'
 import { DIFF, OID, message, git, oid, temporary, deliverySnapshot, evidence, type Plan, readWorkspace, sameBytes, planFiles } from './delivery'
 
@@ -68,8 +69,12 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
     }
     const source = await deliverySourceForApply(deps, root, input)
     if (!source.ok) return source
-    const { inspection, locked } = source.data
+    const { inspection, locked, relatedTaskIds, deliveryTaskIds } = source.data
     const snapshot = await deliverySnapshot(inspection.sourceSha, inspection.worktreePath)
+    if (deliveryTaskIds.some(id => {
+      const h = deps.store.get(id)?.deliveryHandoff
+      return !h?.sourceHead || h.sourceHead !== inspection.sourceSha || h.sourceHead !== snapshot
+    })) return { ok: false, code: 'stale-ref', error: '转接交付的源提交或工作树已变化，请重新核对' }
     if (inspection.baseSha !== input.expectedBaseSha || snapshot !== input.expectedSnapshotSha) {
       return { ok: false, code: 'stale-ref', error: '交付基线或内容已变化，请刷新后重试' }
     }
@@ -96,22 +101,57 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
       }
     }
     if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
-    for (const plan of plans) {
-      const name = plan.file.path
+    let operation: ReturnType<NonNullable<IntegrationDeps['store']['claimGitOperation']>> | undefined
+    if (writes.length && deliveryTaskIds.length) {
+      if (!deps.store.claimGitOperation || !deps.store.releaseGitOperation || !deps.store.transaction) {
+        return { ok: false, code: 'locked-by-task', error: '无法保护转接交付的应用过程' }
+      }
+      const tasks = relatedTaskIds.map(id => deps.store.get(id)).filter((task): task is NonNullable<typeof task> => !!task)
+      operation = deps.store.claimGitOperation(tasks.map(task => ({ id: task.id, expected: {
+        status: task.status, runId: task.runId, executionOwner: task.executionOwner,
+        deliveryTransferToTaskId: task.deliveryTransferToTaskId,
+        ...(task.deliveryHandoff ? { delegateOwnerRunId: task.deliveryHandoff.ownerRunId, deliveryVersion: task.deliveryHandoff.childVersion } : {})
+      } })))
+      if (!operation) return { ok: false, code: 'locked-by-task', error: '交付归属已变化或正在进行其他操作' }
       try {
-        if (plan.skip || locked()) {
-          data.skipped.push({ path: name, reason: plan.skip || '来源任务已开始运行' })
-          continue
-        }
-        if (plan.file.merge !== 'applied') await writePlan(root, plan)
-        if (plan.file.merge === 'conflict') data.conflictFiles.push(name)
-        else data.applied.push(name)
+        const token = operation.token
+        deps.store.transaction(tx => {
+          for (const id of deliveryTaskIds) {
+            const child = tx.get(id)
+            const h = child?.deliveryHandoff
+            const manual = h?.state === 'quarantined' && h.reason === MANUAL_DELIVERY_REASON
+            if (!child || !h || (!manual && h.state !== 'approved') || h.sourceHead !== snapshot
+              || !tx.update(id, { deliveryHandoff: { ...h, state: 'quarantined', reason: MANUAL_DELIVERY_REASON } },
+                { gitOperationToken: token, runId: h.childRunId, deliveryVersion: h.childVersion, delegateOwnerRunId: h.ownerRunId })) {
+              throw new Error('交付版本或处置权已变化')
+            }
+          }
+        })
       } catch (error) {
-        data.skipped.push({ path: name, reason: message(error) })
+        deps.store.releaseGitOperation(operation)
+        return { ok: false, code: 'stale-ref', error: error instanceof Error ? error.message : String(error) }
       }
     }
-    data.message = `已合入 ${data.applied.length} 个文件，冲突 ${data.conflictFiles.length} 个，跳过 ${data.skipped.length} 个`
-    return { ok: true, data }
+    try {
+      for (const plan of plans) {
+        const name = plan.file.path
+        try {
+          if (plan.skip || locked(operation?.token)) {
+            data.skipped.push({ path: name, reason: plan.skip || '来源任务已开始运行' })
+            continue
+          }
+          if (plan.file.merge !== 'applied') await writePlan(root, plan)
+          if (plan.file.merge === 'conflict') data.conflictFiles.push(name)
+          else data.applied.push(name)
+        } catch (error) {
+          data.skipped.push({ path: name, reason: message(error) })
+        }
+      }
+      data.message = `已合入 ${data.applied.length} 个文件，冲突 ${data.conflictFiles.length} 个，跳过 ${data.skipped.length} 个`
+      return { ok: true, data }
+    } finally {
+      if (operation) deps.store.releaseGitOperation?.(operation)
+    }
   }
   const result = await run().catch((error): GitUiResult<GitApplyDeliveryData> => ({ ok: false, code: 'git-failed', error: message(error) }))
   deps.output.record({

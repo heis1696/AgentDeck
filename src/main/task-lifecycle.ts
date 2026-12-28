@@ -2,6 +2,7 @@
 // 不再各自手写级联范围与字段清理。纯 Node，不依赖 electron。
 import type { Task } from '../shared/types'
 import type { TaskExpectation, TaskStore } from './store'
+import { relayHold } from './relay-gate'
 import { taskIdentity } from './handoff'
 
 /** 任务及其全部后代（按 parentTaskId 逐层展开，防环）。返回顺序沿用传入列表。 */
@@ -41,7 +42,7 @@ const FRESH_RUN_RESET = {
 } satisfies Partial<Task>
 
 export interface RequeueDeps {
-  store: Pick<TaskStore, 'get' | 'updateIf'>
+  store: Pick<TaskStore, 'get' | 'updateIf'> & Partial<Pick<TaskStore, 'list'>>
   runner: {
     closeSession: (taskId: string, expected?: TaskExpectation) => Promise<unknown>
     sealInvestigationTask?: (taskId: string) => void
@@ -64,6 +65,8 @@ export async function requeueForFreshRun(deps: RequeueDeps, taskId: string, mode
   if (task.status === 'queued') return { ok: false, error: '任务已在队列中等待并发槽位' }
   // 建单门禁未释放的单回队后调度器永不可见，手动启动也释放不了门禁
   if (task.dispatchHold === true) return { ok: false, error: '本单建单未完成（磁盘归属未核实），不能重新运行；请删除本单后重新委派' }
+  const held = relayHold(deps.store.list?.() ?? [task], taskId)
+  if (held) return { ok: false, error: held }
   const requeued = deps.store.updateIf(taskId, taskIdentity(task), {
     ...FRESH_RUN_RESET,
     status: 'queued',

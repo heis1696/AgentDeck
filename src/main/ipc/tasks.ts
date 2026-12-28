@@ -1,10 +1,9 @@
-import { BrowserWindow, ipcMain } from 'electron'
+import { ipcMain } from 'electron'
 import { validateMove } from '../../shared/taskflow'
-import { aggregateUsage } from '../usage'
 import { fileDiff, fileDiffFailure } from '../git'
 import { cleanupReportCopies, cleanupTaskRecords, pruneDeletedFamilies, reclaimDeletedWorktrees, resolveReportRoots, resolveTaskFamilies } from '../task-cleanup'
 import { deleteMeetingWithFamilies } from './meetings'
-import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseRelayCommand, parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -36,6 +35,11 @@ export function registerTaskIpc(ctx: IpcContext) {
     ctx.publishIssueUpdate(task)
     send('task:updated', hydrate(task))
   }
+  ipcMain.handle('tasks:relay-command', async (_e, input: unknown) => {
+    const result = await ctx.runner.relayCommand(parseRelayCommand(input))
+    projectTasks()
+    return result
+  })
   ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
     const result = await ctx.runner.answerUserQuestion(parseId(taskId), parseUserQuestionSubmit(input))
     projectTasks()
@@ -222,21 +226,8 @@ export function registerTaskIpc(ctx: IpcContext) {
     projectTasks()
     return { ok: true }
   })
-  ipcMain.handle('tasks:rewind', (_e, id: unknown, toSeq: unknown) => {
-    const taskId = parseId(id)
-    const task = ctx.store.get(taskId)
-    if (!task) return { ok: false, error: '任务不存在' }
-    if (task.status === 'running' || task.status === 'queued') return { ok: false, error: '任务运行中，不能回退' }
-    const captured = taskIdentity(task)
-    // 截断与结果回写都按捕获身份条件提交：期间被替换成新运行就不再回退
-    if (!ctx.store.truncateEvents(taskId, parseNonNegativeInteger(toSeq, 'toSeq'), captured)) return { ok: false, error: '回退失败' }
-    const events = ctx.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER)
-    const finalEvent = [...events].reverse().find((event) => event.kind === 'final' && event.text)
-    if (!ctx.store.updateIf(taskId, captured, { result: finalEvent?.text, usage: aggregateUsage(events, task.backend) })) return { ok: false, error: '回退失败' }
-    ctx.runner.pushTask(taskId)
-    BrowserWindow.getAllWindows().forEach((window) => window.webContents.send('task:events-invalidated', { taskId }))
-    return { ok: true }
-  })
+  // Older renderers cannot confirm a versioned preview. Never truncate the evidence log.
+  ipcMain.handle('tasks:rewind', () => ({ ok: false, error: '请重新打开客户端，通过检查点预览并恢复会话。原记录已保留。' }))
   ipcMain.handle('tasks:rename', (_e, id: unknown, title: unknown) => {
     const taskId = parseId(id)
     const current = ctx.store.get(taskId)

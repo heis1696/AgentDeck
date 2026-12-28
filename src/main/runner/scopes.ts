@@ -24,7 +24,7 @@ export class RunScope {
   meetingTurn = false
   /** 持续施工：本次运行已做过收尾核对，每次运行最多一次 */
   relayRechecked = false
-  /** 持续施工：本次运行的接力请求已被拒绝（重复阶段或达到上限），不再催促接力 */
+  /** 持续施工：本次运行的接力请求已被拒绝（重复阶段或未通过进展核验），不再催促接力 */
   relayRejected = false
 
   constructor(readonly taskId: string, readonly runId: string) {}

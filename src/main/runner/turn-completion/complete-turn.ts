@@ -6,6 +6,8 @@ import type { BackendSession, BackendTurnResult } from '../../backends/types'
 import { parseConsultsMerged, parseDelegates, stripConsults, stripContinue, stripDelegates, stripInvestigates, stripReviews, stripRoundNotes } from '../../delegate'
 import { runCondition, type RunClaim } from '../../execution/identity'
 import { TurnCoordinator, computeMaxFeedbackTurns } from '../../execution/turn-coordinator'
+import { settleRelayPlanFromText } from '../../relay-plan'
+import { deliverBoundaryMail } from '../mail-boundary'
 import { createChannelSteps } from './channel-steps'
 import { recheckContinuousRelay } from './continuous-relay'
 import { canDelegateFor, ensureDelegation } from './delegation-context'
@@ -23,6 +25,14 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
   const isRestrictedHost = isOfficeTask(task) || !!task.council || !!task.consult
   const isMcp = ports.mcpServer.hasRun(taskId, claim.runId)
 
+  if (!isRestrictedHost && !isInvestigation && !task.goalId && task.pendingQuestion?.status !== 'pending') {
+    const next = await deliverBoundaryMail(ports.store, claim, content => ports.sendTurn(taskId, session, content, claim), ports.delegation.pushTask)
+    if (next?.ok) r = next
+    else if (next) {
+      ports.note(taskId, '指导未确认送达，保留原文并暂停相关操作', expected)
+      r = { ok: true, response: '指导待核实，未按旧约束继续。' }
+    }
+  }
   let initialFinalText = r.response
   const initialScanTexts: string[] = [r.delegationText ?? '', r.response]
 
@@ -136,11 +146,14 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
     })
     ports.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', expected)
   } else {
-    const latestTask = ports.store.get(taskId) ?? task
+    // 先登记本轮计划，让同一回复中的交接和收官使用最新版。自主登记的首阶段也使用统一的收尾核对。
+    const beforePlan = ports.store.get(taskId) ?? task
+    finalText = settleRelayPlanFromText({ store: ports.store, note: ports.note }, taskId, beforePlan, scanTexts, finalText, claim, { isMcp })
+    const latestTask = ports.store.get(taskId) ?? beforePlan
     const contResult = ports.handleContinue(taskId, latestTask, scanTexts, finalText, claim, relayRequested)
-    // 阶段接力显式收官（接力优先）：handedOff 时丢弃残留收官申报，否则采集并条件落盘
     finalText = ports.settleRelayConclusion(taskId, latestTask, contResult.handedOff, scanTexts, contResult.text, claim)
-    if (!contResult.handedOff && !contResult.attempted && !coordResult.budgetCapped) {
+    const correcting = ports.store.get(taskId)?.relayGuard?.decision === 'correct'
+    if (!contResult.handedOff && !coordResult.budgetCapped && (correcting || !contResult.attempted)) {
       finalText = await recheckContinuousRelay(ports, frame, finalText, formatFinalText)
       if (!ports.isCurrentRun(claim)) return finalText
     }

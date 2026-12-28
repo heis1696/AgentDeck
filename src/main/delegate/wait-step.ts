@@ -15,6 +15,7 @@ import { commitAllDetailed, gitRangeStat, worktreeChangeDigest } from '../git'
 import { returnSettledChildWorktree } from '../worktree-return'
 import { reviewDeliveredChildren } from './review'
 import { clampIssueCommentBytes } from '../issue-relay'
+import { deliverBoundaryMail, hasBoundaryMail } from '../runner/mail-boundary'
 import { waitForChildTasks } from '../execution/child-wait'
 import { waitTotalCapMs } from '../execution/wait-policy'
 import { countCodepoints } from '../execution/feedback-budget'
@@ -58,7 +59,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       ids: () => [...pendingChildren.keys()],
       get: (id) => store.get(id),
       isSettled: (child) => isChildSettled(child.id),
-      wakeIf: (ids) => ids.some(isSettledFailure),
+      wakeIf: (ids) => ids.some(isSettledFailure) || hasBoundaryMail(store, store.get(taskId) ?? task),
       active,
       onWaiting: (live) => {
         if (live > 0) {
@@ -76,6 +77,18 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       }
     } : undefined)
     if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
+    const leader = store.get(taskId)
+    if (runId && leader?.runId === runId && hasBoundaryMail(store, leader)) {
+      const claim = { taskId, runId, owner: leader.executionOwner }
+      const turn = await deliverBoundaryMail(store, claim, content => runner.sendTurn(taskId, session, content, claim), ctx.pushTask)
+      if (turn?.ok) {
+        rt.scanTexts = [turn.delegationText ?? '', turn.response]
+        rt.finalResponse = turn.response
+        return { handled: true, response: turn.response, delegationText: turn.delegationText ?? '', scanTexts: [...rt.scanTexts] }
+      }
+      if (turn) note('重要消息未确认送达，保留记录并继续等待子单')
+      if (![...pendingChildren.keys()].every(isChildSettled)) return { handled: false, halted: true }
+    }
     if (waitExit === 'capped') {
       note(`⚠ 等待在途派单已超过上限（${Math.round(waitTotalCapMs() / 60_000)} 分钟）：仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
       return { handled: false, halted: true }
@@ -112,7 +125,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
     ctx.onRuntimePhase?.('collecting_reports', `落盘并归档 ${deliverIds.length} 个子单报告`)
     for (const id of deliverIds) {
       const c = store.get(id)
-      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      if (!c?.worktree || !c.workdir || c.deliveryHandoff || (c.status !== 'done' && c.status !== 'failed')) continue
       const landed = await commitAllDetailed(c.workdir, c.id, c.worktree)
       if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (landed.failed) commitLosses.set(id, landed.reason)
@@ -280,7 +293,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       }
       const snapChild = snap.child
       let gitSection: string | null = null
-      if (snapChild.status === 'done' && snapChild.worktree && snapChild.workdir) {
+      if (snapChild.status === 'done' && snapChild.worktree && snapChild.workdir && !snapChild.deliveryHandoff) {
         const digest = await worktreeChangeDigest(snapChild.workdir, snapChild.worktree, {
           diffChars: 1200, statLines: GIT_REPORT_STAT_MAX_LINES, statChars: GIT_REPORT_STAT_MAX_CHARS, untrackedNames: GIT_REPORT_UNTRACKED_MAX
         })
@@ -350,7 +363,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       // MCP 模式逐单计算「可追问」并随报告/回灌条目暴露（childReportEntry 第 5 参数仅此模式传 meta）
       const followMeta = isMcp && ctx.canFollowUpChild
         ? (() => {
-            const gate = ctx.canFollowUpChild!(snapChild)
+            const gate = snapChild.deliveryHandoff ? { ok: false, reason: '原子单未移交执行权' } : ctx.canFollowUpChild!(snapChild)
             return {
               childId: id,
               canFollowUp: gate.ok,
@@ -387,6 +400,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
       const c = reportedChildren.get(id)
+      if (c?.deliveryHandoff) continue
       const returned = await returnSettledChildWorktree({ store, host: runner, active }, c)
       if (returned.state === 'abandoned') { state.abandoned = true; return { handled: false, abandoned: true } }
       if (returned.state === 'busy') note(`⚠ 单 #${seqBase + idx + 1} 的执行状态已变化，跳过提前归池`)

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings, type ChatPalette, type Skin } from '../../../shared/types'
+import type { PredictionMode } from '../../../shared/composer-prediction'
 import {
   DEFAULT_CONSULT_CONFIRM_SECONDS,
   DEFAULT_MAX_CONSULTS_PER_TASK,
@@ -136,6 +137,7 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'general', label: '减少视效', keywords: '动画 极光 流光 性能 effects', target: '减少视效（停用极光流动与运行中流光）' },
   { section: 'general', label: '界面字号', keywords: '字体 大小 font', target: '界面字号' },
   { section: 'general', label: '聊天渲染配色', keywords: '颜色 色彩 palette', target: '聊天渲染配色' },
+  { section: 'general', label: '对话预测', keywords: '输入 追问 本地建议 模型预测 外发 prediction', target: '对话预测' },
   { section: 'general', label: '并发任务数', keywords: '执行 concurrency', target: '并发任务数' },
   { section: 'general', label: '委派队员并发数', keywords: '执行 子任务 worker', target: '委派队员并发数' },
   { section: 'general', label: '权限模式', keywords: '执行 权限 mode', target: '权限模式' },
@@ -147,14 +149,14 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'advanced', label: '看门狗与超时', keywords: '空转 权限 分诊 timeout', target: '看门狗与超时' },
   { section: 'advanced', label: '失败重试', keywords: '次数 退避 429 retry', target: '失败重试' },
   { section: 'advanced', label: '委派预算', keywords: '轮数 层级 分身 会议 借调 咨询', target: '委派预算' },
-  { section: 'advanced', label: '护栏与回收', keywords: 'doom loop 接力 worktree 清理', target: '护栏与回收' },
+  { section: 'advanced', label: '护栏与回收', keywords: 'doom loop worktree 清理', target: '护栏与回收' },
   ...[
     '回合空转看门狗（分钟）', '权限请求自动拒绝（秒）', '分诊师评估超时上限（秒）',
     '自动重试次数上限', '限流（429）退避时长（秒）', '单领队委派轮数上限',
     '全链委派轮数预算', '委派层级上限（层）', '单领队全局专职分身上限',
     '单领队工作区专属分身上限', '单任务脑内会议次数上限', '单场脑内会议分身人数上限',
     '单任务编外借调次数上限', '咨询确认条倒计时（秒）', '单任务咨询次数上限',
-    'doom-loop 审批阈值（次）', '阶段接力链上限（次）', '委派 worktree 回收年龄（天）'
+    'doom-loop 审批阈值（次）', '委派 worktree 回收年龄（天）'
   ].map((label) => ({ section: 'advanced' as const, label, keywords: '调优 执行', target: label })),
   ...['zcode.cjs 路径（留空 = 自动探测）', 'Node 路径（留空 = 使用内置运行时）', 'DeepSeek Harness bin.js 路径（留空 = 自动扫描）']
     .map((label) => ({ section: 'runtime' as const, label, keywords: '运行时 后端 路径', target: label })),
@@ -336,6 +338,17 @@ function GeneralSection() {
       <section className="settings-card">
         <h3><Play size={16} aria-hidden="true" />执行</h3>
         <p className="hint">管理任务并发、权限和完成通知。</p>
+        <MenuField
+          label="对话预测"
+          value={settings.composerPrediction ?? 'local'}
+          items={[
+            { value: 'off', label: '关闭' },
+            { value: 'local', label: '本地建议' },
+            { value: 'model', label: '模型预测' }
+          ]}
+          onChange={(value) => save({ composerPrediction: value as PredictionMode })}
+          hint={<span className="hint">本地建议只分析当前任务状态和可见回复。模型预测的外发权限需在任务输入区按工作区单独开启。</span>}
+        />
         <RangeField
           label="并发任务数"
           min={CONCURRENCY_MIN}
@@ -662,12 +675,6 @@ function AdvancedSection() {
           value={num(settings.doomLoopThreshold, 3)}
           hint="同名同参工具连续调用 N 次触发人工确认"
           onCommit={(v) => save({ doomLoopThreshold: v })}
-        />
-        <TuningNumber
-          label="阶段接力链上限（次）" min={1} max={100}
-          value={num(settings.maxHandoffChain, 8)}
-          hint="同一 Issue 上阶段接力（硬切新会话）的最大次数，防无限自继"
-          onCommit={(v) => save({ maxHandoffChain: v })}
         />
         <TuningNumber
           label="委派 worktree 回收年龄（天）" min={1} max={365}

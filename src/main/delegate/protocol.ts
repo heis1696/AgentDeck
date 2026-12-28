@@ -1,5 +1,6 @@
 // 协作标记的解析与剥离：派单、咨询、调查、接力、评估、审核。纯函数，无状态。
 import { isThinkingLevel, type ThinkingLevel } from '../../shared/types'
+import type { RelayMode } from '../../shared/relay-progress'
 import type { DelegateCall, ConsultCall, InvestigateCall, ContinueCall, RoundNote, ReviewCall } from '../collab-types'
 
 /** thinking 属性解析：大小写不敏感匹配档位表（含超高 xhigh）；空/缺省视为未声明；非法值返回 invalid 原文（容错降级不拒单） */
@@ -45,13 +46,13 @@ export function parseSparseAttr(value: string | undefined): SparseParseResult {
  *  summary=false 判真）；引号值整体一个 token 消费，值内部出现的其他属性名字样
  *  不会被再认出来（单引号 reason 值内的 summary="true" 不误启）。残缺引号按裸词
  *  吸收，不再向后方扩散。 */
-function parseTagAttrs(attrs: string): Array<{ name: string; value: string }> {
-  const out: Array<{ name: string; value: string }> = []
+function parseTagAttrs(attrs: string) {
+  const out: Array<{ name: string; value: string; quoted: boolean }> = []
   // 组号：1=属性名（带=）；2=双引号值；3=单引号值；4=裸词值；5=独立属性名（裸属性）
   const re = /([a-zA-Z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))|([a-zA-Z_][\w:-]*)/g
   let m: RegExpExecArray | null
   while ((m = re.exec(attrs))) {
-    out.push({ name: (m[1] ?? m[5]).toLowerCase(), value: (m[2] ?? m[3] ?? m[4] ?? '').trim() })
+    out.push({ quoted: m[2] !== undefined || m[3] !== undefined, name: (m[1] ?? m[5]).toLowerCase(), value: (m[2] ?? m[3] ?? m[4] ?? '').trim() })
   }
   return out
 }
@@ -291,13 +292,31 @@ function continueStart(attrs: string): { start: 'auto' | 'parked'; explicitAuto:
 }
 
 /**
- * 解析 <continue start="auto|parked">简报</continue>。
+ * mode 属性解析：缺省（未写）不产生 mode 字段 = 阶段接力旧行为；写了就必须是带引号的
+ * phase / context（大小写不敏感）。写了但取值非法、裸词漏引号、空值或重复出现（歧义）
+ * 一律判 invalid：调用方整条作废——绝不静默降级成阶段接力推进阶段（宁可拒绝，也不能把
+ * 同阶段上下文接力误当阶段升级硬切）。属性名计数走 parseTagAttrs（与 start/thinking 同一
+ * 扫描器，reason 值里出现 mode= 字样不会误判），取值与引号都来自同一次扫描。
+ */
+function continueModeAttr(attrs: string): { mode?: RelayMode; invalid: boolean } {
+  const hits = parseTagAttrs(attrs).filter((a) => a.name === 'mode')
+  if (!hits.length) return { invalid: false }
+  if (hits.length > 1) return { invalid: true }
+  const mode = hits[0].value.toLowerCase()
+  if (!hits[0].quoted || (mode !== 'phase' && mode !== 'context')) return { invalid: true }
+  return { mode, invalid: false }
+}
+
+/**
+ * 解析 <continue start="auto|parked" mode="phase|context">简报</continue>。
  * 主通道末尾锚定：标记后只允许空白——协议即"在回复最后一行输出"，正文/示例/复述
  * 文档里出现标记字样不构成接力意图（防止讨论方案或引用本文档时被误切会话）。
  * 锚定起点取末尾闭合标签之前的最后一个开标记：正文先出现开标记、末尾写真实标记时，
  * 简报从真实标记起算，不把中间正文拼进简报。
  * start 属性解析容忍多属性/大小写；只有显式 "auto" 才立即执行，
  * 缺省/非法/无引号一律按 parked 备好待人工启动，防止复述协议时误切会话。
+ * mode 属性可选：缺省不写字段 = 阶段接力旧行为；写了但非法/歧义整条作废，
+ * 绝不静默降级成阶段接力推进阶段（continueModeAttr）。
  * 兜底通道：主通道未命中时取全文最后一个完整闭合标记，仅当**显式** start="auto"
  * 才采纳（显式意图优先于位置规范；复述协议示例不会带真实简报文本）。实测模型常在
  * 标记后补一句客套收尾或整体包进代码围栏，末尾锚定全灭——这正是硬切"看起来失效"
@@ -308,9 +327,11 @@ export function parseContinue(text: string): ContinueCall[] {
   const tail = text.match(CONTINUE_TAIL_RE)
   if (tail) {
     const brief = tail[2].trim()
+    const modeAttr = continueModeAttr(tail[1])
     const thinking = parseThinkingAttr(tagAttr(tail[1], 'thinking'))
-    // 防复述：与协议示例同指纹的简报不构成接力意图（agent 逐字引用协议块收尾时）
-    if (brief && !brief.startsWith(CONTINUE_EXAMPLE_FINGERPRINT)) out.push({ brief, start: continueStart(tail[1]).start, ...(thinking.level ? { thinking: thinking.level } : {}), ...(thinking.invalid ? { invalidThinking: thinking.invalid } : {}) })
+    // 防复述：与协议示例同指纹的简报不构成接力意图（agent 逐字引用协议块收尾时）；
+    // mode 写了但非法/歧义时同样整条作废，不产生任何接力
+    if (brief && !brief.startsWith(CONTINUE_EXAMPLE_FINGERPRINT) && !modeAttr.invalid) out.push({ brief, start: continueStart(tail[1]).start, ...(modeAttr.mode ? { mode: modeAttr.mode } : {}), ...(thinking.level ? { thinking: thinking.level } : {}), ...(thinking.invalid ? { invalidThinking: thinking.invalid } : {}) })
     return out
   }
   let last: RegExpMatchArray | null = null
@@ -321,9 +342,12 @@ export function parseContinue(text: string): ContinueCall[] {
   // 防复述：兜底通道不接受与协议示例同指纹的简报（agent 引用协议全文时示例标记带显式 auto），
   // 也不接受分量不足的简报——真简报按协议必须自包含（目标/成果/约束），讨论里的演示标记通常只有片语
   if (brief.startsWith(CONTINUE_EXAMPLE_FINGERPRINT) || brief.length < 20) return out
+  const modeAttr = continueModeAttr(last[1])
+  // mode 写了但非法/歧义：兜底通道同样整条作废（绝不按显式意图救回后再降级推进阶段）
+  if (modeAttr.invalid) return out
   const { start, explicitAuto } = continueStart(last[1])
   const thinking = parseThinkingAttr(tagAttr(last[1], 'thinking'))
-  if (explicitAuto) out.push({ brief, start: 'auto', loose: true, ...(thinking.level ? { thinking: thinking.level } : {}), ...(thinking.invalid ? { invalidThinking: thinking.invalid } : {}) })
+  if (explicitAuto) out.push({ brief, start: 'auto', loose: true, ...(modeAttr.mode ? { mode: modeAttr.mode } : {}), ...(thinking.level ? { thinking: thinking.level } : {}), ...(thinking.invalid ? { invalidThinking: thinking.invalid } : {}) })
   return out
 }
 

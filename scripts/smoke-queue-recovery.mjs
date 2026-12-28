@@ -19,6 +19,7 @@ process.env.AGENTDECK_TURN_IDLE_MS = '3000'
 
 const root = path.resolve(import.meta.dirname, '..')
 for (const [src, out] of [
+  ['src/main/scheduler.ts', 'out/sqr-scheduler.cjs'],
   ['src/main/runner.ts', 'out/sqr-runner.cjs'],
   ['src/main/store.ts', 'out/sqr-store.cjs'],
   ['src/main/persistence.ts', 'out/sqr-persistence.cjs'],
@@ -27,6 +28,7 @@ for (const [src, out] of [
 ]) {
   await build({ entryPoints: [path.join(root, src)], outfile: path.join(root, out), bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] })
 }
+const { Scheduler } = await import(pathToFileURL(path.join(root, 'out/sqr-scheduler.cjs')).href)
 const { TaskRunner } = await import(pathToFileURL(path.join(root, 'out/sqr-runner.cjs')).href)
 const { TaskStore } = await import(pathToFileURL(path.join(root, 'out/sqr-store.cjs')).href)
 const { probeProcess, processOwnerState, currentProcessIdentity } = await import(pathToFileURL(path.join(root, 'out/sqr-persistence.cjs')).href)
@@ -39,6 +41,26 @@ async function until(fn, ms = 5000) {
   const end = Date.now() + ms
   while (Date.now() < end) { if (fn()) return true; await sleep(50) }
   return fn()
+}
+
+// Exercise the real scheduler with a failed leader and both direct and nested old workers.
+{
+  const tasks = [
+    { id: 'old', status: 'failed', createdAt: 1 },
+    { id: 'old-child', parentTaskId: 'old', status: 'queued', createdAt: 2 },
+    { id: 'old-nested', parentTaskId: 'old-child', status: 'queued', createdAt: 3 },
+    { id: 'new', continuesFrom: 'old', transfer: { fromTaskId: 'old' }, status: 'done', createdAt: 4 },
+    { id: 'new-child', parentTaskId: 'new', status: 'queued', createdAt: 5 },
+    { id: 'other', parentTaskId: 'other-leader', status: 'queued', createdAt: 6 }
+  ]
+  const launched = []
+  const scheduler = new Scheduler(() => tasks, () => ({ concurrency: 1 }), async (id) => {
+    launched.push(id)
+    tasks.find((task) => task.id === id).status = 'done'
+  })
+  scheduler.enqueue()
+  await sleep(50)
+  assert(launched.join(',') === 'new-child,other', `transferred workers never launch or block other work: ${launched}`)
 }
 
 function makeBackend() {
@@ -302,5 +324,38 @@ assert(byTitle('holding有树')?.status === 'cancelled', '具名终态的 holdin
 const second = await reconcileStartupTasks(reconcileDeps())
 assert(second.recovered.length === 0 && second.queued.length === 0 && second.holdingResumed.length === 0 && second.holdingTerminated.length === 0,
   `对账幂等：再次单次调用零收场（recovered=${second.recovered.length}, queued=${second.queued.length}, resumed=${second.holdingResumed.length}, terminated=${second.holdingTerminated.length}）`)
+
+// Restart reconciliation must retain the old team's parked holding records.
+{
+  const old = store.create({ title: 'transfer-old', prompt: 'p', workdir: '', backend: 'fake' })
+  store.update(old.id, { status: 'failed' })
+  const child = store.create({ title: 'transfer-holding', prompt: 'p', workdir: '', backend: 'fake', parentTaskId: old.id, dispatchHold: true, parked: true })
+  const nested = store.create({ title: 'transfer-nested', prompt: 'p', workdir: '', backend: 'fake', parentTaskId: child.id, dispatchHold: true })
+  const next = store.create({ title: 'transfer-new', prompt: 'p', workdir: '', backend: 'fake', continuesFrom: old.id, parked: true })
+  store.update(next.id, { transfer: { fromTaskId: old.id } })
+  await reconcileStartupTasks(reconcileDeps())
+  for (const task of [child, nested]) {
+    const current = store.get(task.id)
+    assert(current.status === 'queued' && current.parked && current.dispatchHold, 'transferred holding worker remains parked after restart')
+  }
+  await reconcileStartupTasks(reconcileDeps())
+  assert(store.get(child.id).parked && store.get(nested.id).parked, 'repeated reconciliation preserves parking')
+}
+
+// Transfer can commit while startup is awaiting worktree ownership verification.
+{
+  const old = store.create({ title: 'transfer-during-bind', prompt: 'p', workdir: '', backend: 'fake' })
+  store.update(old.id, { status: 'failed' })
+  const child = store.create({ title: 'binding-old-worker', prompt: 'p', workdir: '', backend: 'fake', parentTaskId: old.id, dispatchHold: true,
+    worktree: { ownerTaskId: 'previous', repoDir: dir, path: dir, branch: 'test', baseSha: 'test', createdAt: Date.now(), cleanupStatus: 'active' } })
+  const next = store.create({ title: 'binding-new-leader', prompt: 'p', workdir: '', backend: 'fake', continuesFrom: old.id, parked: true })
+  await reconcileStartupTasks({ ...reconcileDeps(), bindWorktreeOwner: async () => {
+    store.update(next.id, { transfer: { fromTaskId: old.id } })
+    store.update(child.id, { parked: true })
+    return true
+  } })
+  const current = store.get(child.id)
+  assert(current.status === 'queued' && current.parked && current.dispatchHold, 'transfer during binding never releases a parked worker')
+}
 
 console.log('\n✅ 队列重启恢复冒烟通过')

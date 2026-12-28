@@ -259,6 +259,7 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
   if (!entry.active || entry.binding.runId !== boundRunId || stateOf(entry) !== boundState || boundState.phase !== 'active') {
     return { isError: true, payload: { ok: false, error: '当前运行已切换或已结束，审核结果未写入新运行' } }
   }
+  if (target.expected?.deliveryVersion) boundState.registry.markDelegateNotReviewable(seq)
   boundState.actions.reviews = boundState.actions.reviews.filter((r) => r.childId !== target.sourceTaskId)
   boundState.actions.reviews.push({ of: `#${seq}`, seq, childId: target.sourceTaskId, verdict, ...(note ? { note } : {}) })
   boundState.mcpMutationSeq++

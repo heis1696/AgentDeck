@@ -1,15 +1,18 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { ArrowUp, AtSign, Check, Clock, Copy, FolderOpen, GitFork, Slash, Zap } from 'lucide-react'
 import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../../../shared/types'
-import type { AgentInfo } from '../../../../shared/contracts'
+import type { RelayMode } from '../../../../shared/relay-progress'
+import type { AgentInfo, SendFollowUpNowInput } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
-import { bridge } from '../../api'
+import type { PredictionMode } from '../../../../shared/composer-prediction'
+import { bridge, useSettings } from '../../api'
 import { taskService } from '../../task-service'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import { shouldPromptTriage } from '../../ui/triage-flow'
 import { textareaWheelDelta } from '../../ui/textareaScroll'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { useComposerFilePicker } from '../../hooks/useComposerFilePicker'
+import { useComposerPrediction } from '../../hooks/useComposerPrediction'
 import { usePromptHistory } from '../../hooks/usePromptHistory'
 import { useTextareaAutosize } from '../../hooks/useTextareaAutosize'
 import { patchTaskDraft, taskDraftSlot, useTaskDraftField } from '../../hooks/taskDrafts'
@@ -25,6 +28,7 @@ import {
 } from './SkillMenu'
 import { PendingFollowUpTray } from './PendingFollowUpTray'
 import { ContextWindowTrigger } from './ContextWindowMonitor'
+import { ComposerPredictionPolicy, useComposerPredictionPolicy } from './ComposerPredictionPolicy'
 
 export interface TaskComposerProps {
   rootId: string
@@ -39,11 +43,19 @@ export interface TaskComposerProps {
   /** 根任务待发送队列（任务隔离的数据面，入队/编辑/移除走 taskService） */
   rootPendingFollowUps: readonly PendingFollowUp[]
   rootHasPendingQuestion: boolean
+  rootHasPendingPermission?: boolean
   rootHasHandoff: boolean
+  rootHandoffMode?: RelayMode
   /** 根任务活跃会话上下文窗口快照（可选：缺省时胶囊显示「等待采样」柔和态） */
   rootContextUsage?: TaskContextUsage
   /** 根任务全会话累计用量（可选：仅用于详单里「会话累计消耗」参考项） */
   rootUsage?: TaskUsage
+  /** 根任务当前 runId：立即发送 / 停止并发送的 expected CAS 寻址（缺省 null，防陈旧草稿误送旧运行） */
+  rootRunId?: string
+  /** 根任务当前用户输入跨度标识：expected CAS 寻址（缺省 null） */
+  rootRequestSpanId?: string
+  /** 顶层需求版本：expected CAS 比对（缺省 1） */
+  relayRequirementVersion?: number
   /** 上下文压缩进行中（宿主状态，禁用按钮并转圈） */
   compacting?: boolean
   onCompactSession?: () => Promise<void> | void
@@ -65,8 +77,14 @@ function resolveComposerContent(raw: string, skills: SkillMeta[]): string {
 
 export const TaskComposer = memo(function TaskComposer(props: TaskComposerProps) {
   // Draft, history and busy live in the task slot. Menus and composition belong to this input session.
+  if (bridge?.composerPrediction && bridge.settings) return <PredictionEnabledComposer key={props.rootId} {...props} />
   return <TaskComposerInput key={props.rootId} {...props} />
 })
+
+function PredictionEnabledComposer(props: TaskComposerProps) {
+  const { settings } = useSettings()
+  return <TaskComposerInput {...props} predictionMode={settings ? settings.composerPrediction ?? 'local' : 'off'} />
+}
 
 function TaskComposerInput({
   rootId,
@@ -78,9 +96,14 @@ function TaskComposerInput({
   rootSessionId,
   rootPendingFollowUps,
   rootHasPendingQuestion,
+  rootHasPendingPermission,
   rootHasHandoff,
+  rootHandoffMode,
   rootContextUsage,
   rootUsage,
+  rootRunId,
+  rootRequestSpanId,
+  relayRequirementVersion,
   compacting = false,
   onCompactSession,
   onRelayFromContext,
@@ -90,15 +113,19 @@ function TaskComposerInput({
   onRefreshEvents,
   onOpenGoalCreate,
   onOpenMeeting,
-  onOpenFork
-}: TaskComposerProps) {
+  onOpenFork,
+  predictionMode = 'off'
+}: TaskComposerProps & { predictionMode?: PredictionMode }) {
   const [prompt, setPrompt] = useTaskDraftField(rootId, 'prompt')
   const [busy, setBusy] = useTaskDraftField(rootId, 'busy')
+  const [promptRevision] = useTaskDraftField(rootId, 'promptRevision')
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const followupRef = useRef<HTMLDivElement>(null)
   const promptHistory = usePromptHistory(rootId)
   const helpId = useId()
+  const predictionId = useId()
   const composing = useRef(false)
+  const [imeActive, setImeActive] = useState(false)
   const fileMenu = useComposerFilePicker(rootWorkdir)
   const [skillMode, setSkillMode] = useState<'text' | 'button' | null>(null)
   const [skillActive, setSkillActive] = useState(0)
@@ -225,7 +252,7 @@ function TaskComposerInput({
         acceptSubmission(raw, revision)
         onSentFollowUp()
         if (res.warning) ui.toast.info(res.warning)
-        else if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
+        else if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动新会话')
         void onRefreshEvents()
       } else if (res.code === 'task_busy') {
         // 点击瞬间任务恰好已被拉起为运行/排队（主进程权威判定）：顺势入队，内容不丢也不重复发送
@@ -265,10 +292,19 @@ function TaskComposerInput({
     if (rootStatus === 'running' || rootStatus === 'queued') {
       return rootHasPendingQuestion ? '等待选项确认，待发送已暂停' : null
     }
-    if (rootHasHandoff) return '已交接下一阶段，待发送已暂停'
+    if (rootHasHandoff) return rootHandoffMode === 'context' ? '已同阶段换会话续做，待发送已暂停' : '已交接下一阶段，待发送已暂停'
     if (rootStatus === 'failed' || rootStatus === 'cancelled') return '任务未正常完成，待发送已暂停，可手动立即发送'
     return '任务已完成，待发送已暂停，可手动补发'
-  }, [rootHasHandoff, rootHasPendingQuestion, rootStatus])
+  }, [rootHandoffMode, rootHasHandoff, rootHasPendingQuestion, rootStatus])
+
+  // 立即发送 / 停止并发送的防陈旧快照：宿主按 expected 做 CAS 比对，运行或需求已换代时拒绝误送
+  // （顶层 Target 口径：runId / requestSpanId 缺省 null；需求版本缺省 1，与 relay-live 契约一致）
+  const relayExpected = useMemo<SendFollowUpNowInput['expected']>(() => ({
+    taskId: rootId,
+    runId: rootRunId ?? null,
+    requestSpanId: rootRequestSpanId ?? null,
+    requirementVersion: relayRequirementVersion ?? 1
+  }), [rootId, rootRequestSpanId, rootRunId, relayRequirementVersion])
 
   /** 运行/排队中：完成后发送（加入待发送队列，完成后由主进程按 FIFO 自动发出） */
   async function enqueuePending(relay = false) {
@@ -327,7 +363,7 @@ function TaskComposerInput({
     try {
       const triage = rootStatus === 'running' ? null : await triageForImmediate(content)
       if (triage === 'cancel') return
-      const res = await taskService.sendFollowUpNow(rootId, { content, ...triage })
+      const res = await taskService.sendFollowUpNow(rootId, { content, ...triage, expected: relayExpected })
       if (res.ok) {
         acceptSubmission(raw, revision)
         onSentFollowUp()
@@ -343,12 +379,12 @@ function TaskComposerInput({
     }
   }
 
-  /** 托盘单条立即发送（含终态暂停条目的手动补发） */
+  /** 托盘单条立即发送（含终态暂停条目的手动补发；同样携带 expected 防陈旧误送） */
   const sendTrayItemNow = useCallback(async (itemId: string) => {
     if (taskDraftSlot(rootId).busy) return
     setBusy(true)
     try {
-      const res = await taskService.sendFollowUpNow(rootId, { itemId })
+      const res = await taskService.sendFollowUpNow(rootId, { itemId, expected: relayExpected })
       if (res.ok) {
         onSentFollowUp()
         if (res.interrupted) ui.toast.success('已中断当前回合，正在发送新追问')
@@ -359,7 +395,7 @@ function TaskComposerInput({
     } finally {
       setBusy(false)
     }
-  }, [rootId, onRefreshEvents, onSentFollowUp, setBusy])
+  }, [rootId, onRefreshEvents, onSentFollowUp, relayExpected, setBusy])
 
   const updateTrayItem = useCallback(async (itemId: string, content: string) => {
     const res = await taskService.updatePendingFollowUp(rootId, itemId, content)
@@ -371,6 +407,22 @@ function TaskComposerInput({
   // 否则「编辑内容放回输入框」的恢复逻辑会随组件一起卸载，编辑内容就此丢失
   const [trayEditing, setTrayEditing] = useState(false)
   const onTrayEditingActive = useCallback((editing: boolean) => setTrayEditing(editing), [])
+  const predictionApi = bridge?.composerPrediction
+  const modelApi = predictionMode === 'model' ? predictionApi : undefined
+  const predictionPolicy = useComposerPredictionPolicy(modelApi, rootId, rootWorkdir, rootRunId)
+  const prediction = useComposerPrediction({
+    api: predictionApi,
+    mode: predictionMode,
+    taskId: rootId,
+    sourceRunId: rootRunId,
+    requestSpanId: rootRequestSpanId,
+    promptRevision,
+    eligible: prompt === '' && rootStatus === 'done' && !rootHasHandoff
+      && !rootHasPendingQuestion && !rootHasPendingPermission && !rootPendingFollowUps.length
+      && !busy && !imeActive && !skillOpen && !fileMenu.open && !trayEditing && !compacting && !predictionPolicy.saving,
+    policyRevision: predictionPolicy.policy?.revision,
+    modelAllowed: Boolean(predictionPolicy.policy?.outbound && predictionPolicy.policy.recipient && !predictionPolicy.policy.unavailable)
+  })
 
   const removeTrayItem = useCallback(async (itemId: string) => {
     const res = await taskService.removePendingFollowUp(rootId, itemId)
@@ -474,6 +526,15 @@ function TaskComposerInput({
       return
     }
 
+    if (!modified && !repeat && (key === 'Tab' || key === 'Escape')) {
+      const text = prediction.take(key)
+      if (text !== null) {
+        event.preventDefault()
+        if (key === 'Tab') applyEdit(text, text.length)
+        return
+      }
+    }
+
     const { selectionStart, selectionEnd } = event.currentTarget
     if (!modified && selectionStart === selectionEnd) {
       const older = key === 'ArrowUp' && selectionStart === 0 && !prompt.includes('\n')
@@ -501,7 +562,7 @@ function TaskComposerInput({
   }
 
   const composerPlaceholder = rootStatus === 'running'
-    ? immediateGate.ok ? '执行中也可输入追问…（Ctrl+Enter 立即发送）' : '执行中也可输入追问…'
+    ? immediateGate.ok ? '执行中也可输入追问…（Ctrl+Enter 停止并发送）' : '执行中也可输入追问…'
     : rootStatus === 'queued'
       ? '排队中也可预先输入追问…'
       : '继续对话，或用 @ 引用工作区文件…'
@@ -549,6 +610,7 @@ function TaskComposerInput({
           />
         )}
         <div className="followup-row">
+          {modelApi && <ComposerPredictionPolicy controls={predictionPolicy} />}
           <textarea
             ref={composerRef}
             rows={2}
@@ -556,7 +618,7 @@ function TaskComposerInput({
             placeholder={composerPlaceholder}
             role="combobox"
             aria-label="追问内容"
-            aria-describedby={helpId}
+            aria-describedby={prediction.suggestion ? `${helpId} ${predictionId}` : helpId}
             aria-haspopup="listbox"
             aria-autocomplete="list"
             aria-expanded={Boolean(activeMenuId)}
@@ -570,16 +632,19 @@ function TaskComposerInput({
             }}
             onCompositionStart={() => {
               composing.current = true
+              setImeActive(true)
               const current = taskDraftSlot(rootId)
               // A reply can resolve before the IME produces its first input event.
               if (current.busy) setPrompt(current.prompt)
             }}
             onCompositionEnd={(event) => {
               composing.current = false
+              setImeActive(false)
               updatePickers(event.currentTarget.value, event.currentTarget.selectionStart)
             }}
             onBlur={(event) => {
               composing.current = false
+              setImeActive(false)
               if (!followupRef.current?.contains(event.relatedTarget)) closePickers()
             }}
             onWheel={(event) => {
@@ -589,6 +654,13 @@ function TaskComposerInput({
             }}
             onKeyDown={onComposerKeyDown}
           />
+          {prediction.suggestion && (
+            <div id={predictionId} className="composer-prediction-suggestion" role="status">
+              <small>{prediction.suggestion.source === 'local' ? '本地建议' : '模型建议'}</small>
+              <span>{prediction.suggestion.text}</span>
+              <small><kbd>Tab</kbd> 采纳　<kbd>Esc</kbd> 忽略</small>
+            </div>
+          )}
           <div className="wb-compose-bar">
             <div className="chat-composer-tools" role="group" aria-label="输入工具">
               <button
@@ -652,7 +724,7 @@ function TaskComposerInput({
                       }
                     >
                       <Zap size={13} aria-hidden="true" />
-                      <span>立即发送</span>
+                      <span>停止并发送</span>
                     </button>
                   )}
                   <button
@@ -696,7 +768,7 @@ function TaskComposerInput({
           {rootStatus === 'running' ? (
             <>
               <span><kbd>Enter</kbd> 完成后发送</span>
-              {immediateGate.ok && <span className="wb-compose-running-tip"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> 立即发送</span>}
+              {immediateGate.ok && <span className="wb-compose-running-tip"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> 停止并发送</span>}
             </>
           ) : (
             <span><kbd>Enter</kbd> {rootStatus === 'queued' ? '加入待发送' : '发送'}</span>

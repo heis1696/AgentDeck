@@ -7,6 +7,11 @@ import type { TaskBorrowMeta } from '../shared/borrow'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
+import { isUnresolvedTransferredDelivery } from './delivery-handoff'
+import { canSwitchContext, contextArchive } from './relay-admission'
+import { relayGuardForAdvance } from './relay-watch'
+import { relayHold } from './relay-gate'
+import { hasPendingRelayInput } from './relay-safety'
 import { collectTaskCascade } from './task-lifecycle'
 import { resolveInheritedIntegrationState } from './git'
 import { assertOrdinaryTaskAgent } from './ordinary-task-agent'
@@ -115,6 +120,8 @@ function cleanIdentityField(value: unknown): string | undefined {
 }
 
 export interface HandoffTaskCreateInput {
+  observed?: Pick<Task, 'runId' | 'executionOwner' | 'requestSpanId' | 'workVersion'> & { requirementVersion?: number }
+  mode?: import('../shared/relay-progress').RelayMode
   sourceTaskId: string
   issueId: string
   brief: string
@@ -249,6 +256,8 @@ export class TaskService {
 
       if (!existing) {
         const parent = input.parentTaskId ? tx.get(input.parentTaskId) : undefined
+        const hold = parent && relayHold(listTasks(), parent.id)
+        if (hold) throw new Error(hold)
         const source = input.continuesFrom ? tx.get(input.continuesFrom) : undefined
         // 办公室会话、会议容器与会议专属会话（含会议下属调查单）一律不盖调度跨度戳
         const exemptFromDispatchIdentity = Boolean(
@@ -417,7 +426,25 @@ export class TaskService {
         }
         return { task: tx.get(existing.id)!, created: false }
       }
-      if (repeatsHandoffPhase(source, brief)) return null
+      // A4：先到的待答/待发输入优先于新接力——无有效后继且源任务仍有未决用户输入时拒绝建后继，
+      // 原任务完成后由待发送队列按原意图派发；已有后继的重放仍走上面的幂等分支，不重复拦截。
+      if (relayHold(tx.list(), source.id) || hasPendingRelayInput(source) || source.deliveryTransferToTaskId || source.relayControl === 'pause' || source.relayControl === 'stop') return null
+      if (source.deliveryIntegrationNeedsReview || tx.list().some(c => c.deliveryHandoff?.ownerTaskId === source.id && isUnresolvedTransferredDelivery(c))) return null
+      const observed = input.observed
+      if (observed && (source.status !== 'running' || source.runId !== observed.runId
+        || !sameExecutionOwner(source.executionOwner, observed.executionOwner)
+        || source.requestSpanId !== observed.requestSpanId || source.workVersion !== observed.workVersion
+        || source.relayProgress?.requirementVersion !== observed.requirementVersion)) return null
+      if (!source.goalId && (source.parked || source.dispatchHold || source.status === 'cancelled' || source.status === 'failed')) return null
+      if (input.mode === 'context') {
+        if (!canSwitchContext(source)) return null
+        const archive = tx.relayArchive?.(source.id) ?? contextArchive(this.store, source, tx.list())
+        if (!archive || archive.gaps.length || relayGuardForAdvance(archive, brief, 'context').decision !== 'continue') return null
+      } else {
+        const entryId = source.relayProgress?.stageTaskId
+        const stagePrompt = entryId && entryId !== source.id ? tx.get(entryId)?.prompt : undefined
+        if ((input.mode !== undefined && input.mode !== 'phase') || repeatsHandoffPhase(source, brief, stagePrompt)) return null
+      }
       const firstLine = brief.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
       // 接力后继与源任务同一 familyId（家族身份沿接力链延续）
       const familyId = resolveFamilyId(source, new Map(tx.list().map((item) => [item.id, item])))
@@ -431,6 +458,7 @@ export class TaskService {
         title: '▶ ' + (firstLine?.slice(0, 40) ?? source.title + ' (next phase)'),
         prompt: brief, workdir: inherited.workdir, agentId: source.agentId, backend: source.backend,
         issueId, continuesFrom: source.id, trigger: 'handoff',
+        ...(input.mode ? { relayMode: input.mode } : {}),
         ...(source.continuousRelay && !source.goalId ? { continuousRelay: true } : {}),
         ...(familyId?.trim() ? { familyId: familyId.trim() } : {}),
         ...(inherited.integration ? { integration: inherited.integration } : {}),
@@ -443,6 +471,7 @@ export class TaskService {
         ...(input.start === 'parked' ? { parked: true } : {}),
         ...(inheritedRequestSpanId ? { requestSpanId: inheritedRequestSpanId } : {})
       })
+      if (source.relayIntent) tx.update(source.id, { relayIntent: undefined })
       if (!exemptFromDispatchIdentity) {
         tx.update(task.id, { segmentId: deriveSegmentId(task.id) })
       }

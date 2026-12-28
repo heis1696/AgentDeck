@@ -1,6 +1,8 @@
 // 工具定义、运行绑定与宿主快照的类型。
+import type { RelayMessage } from '../../shared/relay-live'
 import type { UserQuestionRequest } from '../../shared/user-question'
 import type { FamilyNoteMutationResult, RelayConclusionInput } from '../../shared/family'
+import type { RelayPlanCall } from '../../shared/relay-progress'
 import type { ThinkingLevel } from '../../shared/types'
 import type { CollabProtocol, DispatchFactInput } from '../../shared/dispatch-identity'
 import type { CloneWorkerInput, TuneWorkerInput, WorkerReviewRecord, WorkerReviewSummary } from '../../shared/team-evolution'
@@ -83,6 +85,12 @@ export interface McpContextSnapshot {
   hasInvestigateTool?: boolean
   canAskUser?: boolean
   canHandoff: boolean
+  /** A4：本阶段仍有待答/待发输入且无有效后继——agentdeck_handoff_phase 受理即拒绝（用户输入优先于新接力） */
+  relayBlockedByPendingInput?: boolean
+  relay?: Pick<import('../../shared/relay-progress').RelayProgress,
+    'stage' | 'stageTaskId' | 'sessionIndex' | 'handoffCount' | 'requirementVersion' | 'state'> & {
+    contextAlert: import('../../shared/context-usage').ContextAlertTier
+  }
   /** 接力后继与持续施工首阶段才注册收官申报工具 */
   canConcludeRelay?: boolean
   canReadParentTask?: boolean
@@ -154,7 +162,7 @@ export interface McpRunBinding {
   recordRound(note: RoundNote): void
   /** 可选旁路端口：上报 MCP 层受理前拒绝等调度事实（写入失败不得阻断工具返回） */
   recordDispatchFact?(fact: DispatchFactInput): void
-  /** 校验阶段接力是否允许（防重复阶段或超接力链上限） */
+  /** 校验阶段接力是否允许（重复阶段等准入复核；接力次数只用于展示与诊断，不再设累计上限） */
   validateHandoff(call: ContinueCall): { ok: true } | { ok: false; error: string }
   /** 阶段接力通过校验后的即时留痕钩子（供渲染层输出特殊接力卡片） */
   onHandoff?(call: ContinueCall): void
@@ -165,6 +173,8 @@ export interface McpRunBinding {
   /** 编外借调申请登记后的即时留痕钩子（供渲染层输出借调申请卡片；reusedIssueGrant=true 时免审批复用） */
   onBorrow?(call: BorrowCall, meta?: { reusedIssueGrant?: boolean }): void
   /** 工作区避坑记忆读写端口（全员可读；仅 leader/solo/office 可写删） */
+  readRelayMail?: (ackIds: string[]) => { ok: true; messages: RelayMessage[]; requirementVersion?: number } | { ok: false; error: string }
+  reportRelayProgress?: (input: { id: string; action: 'blocker' | 'finding'; content: string; requirementVersion: number }) => { ok: true; messages: RelayMessage[]; deduped?: boolean } | { ok: false; error: string }
   workspaceMemory?: {
     getIndex(): Promise<WorkspaceMemoryIndexItem[]>
     read(ids: string[]): Promise<{ ok: boolean; error?: string; entries: WorkspaceMemoryEntryView[]; missingIds: string[] }>
@@ -193,6 +203,9 @@ export interface McpRunBinding {
   }
   /** 阶段接力收官申报即时留痕钩子（供渲染层输出收官卡片；接力优先，同回合 handoff 会被 runner 忽略） */
   onConcludeRelay?: (conclusion: RelayConclusionInput) => void
+  /** 施工计划登记端口（受理即 TaskStore.transaction 落盘，主进程与 sidecar 共用 src/main/relay-plan.ts 实现；
+   *  未挂接时工具调用返回具名错误，失败须明确） */
+  registerRelayPlan?: (call: RelayPlanCall) => { ok: true; deduped?: boolean; version: number } | { ok: false; error: string }
   /** 家族临时备注写端口（按 familyNotePermission 动态注册写工具；runner 侧组装 FamilyNoteActor） */
   familyNotes?: {
     add: (content: string) => FamilyNoteMutationResult

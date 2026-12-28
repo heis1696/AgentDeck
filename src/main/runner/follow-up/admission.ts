@@ -1,7 +1,9 @@
 // 续聊准入校验与接力后继复用（同步零 await）。
+import { relayHold } from '../../relay-gate'
 import { findHandoffSuccessor, prepareManualTaskStart } from '../../handoff'
 import { MCP_HANDOFF_CUE, HANDOFF_CUE } from '../../prompts'
 import { formatUserQuestionAnswer, type UserQuestionSubmitInput } from '../../../shared/user-question'
+import type { Task } from '../../../shared/types'
 import type { TaskStore } from '../../store'
 import { requestSpanStamp } from '../request-span'
 import type { AdmissionPorts } from './ports'
@@ -17,6 +19,8 @@ export function admitFollowUp(
   if (ports.shuttingDown) return { settled: { ok: false, error: '运行器正在关闭' } }
   const task = ports.store.get(taskId)
   if (!task) return { settled: { ok: false, error: '任务不存在' } }
+  const held = relayHold(ports.store.list(), taskId)
+  if (held) return { settled: { ok: false, error: held } }
   const message = content.trim()
   if (!message) return { settled: { ok: false, error: '追问不能为空' } }
   if (!ports.enforceMeetingGuard(task)) return { settled: { ok: false, error: '会议已停止或删除，会话不再恢复' } }
@@ -45,7 +49,7 @@ export function admitFollowUp(
       const reuseStamp = reuseSpanId
         ? requestSpanStamp(reuseSpanId, false, ports.isLeaderCapable(task, ports.backends.get(task.backend)))
         : undefined
-      ports.recordUser(taskId, message, {}, reuseStamp)
+      ports.recordUser(taskId, message, {}, reuseStamp, opts?.origin ?? 'system')
       if (task.relayConclusion) {
         ports.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { relayConclusion: undefined })
         ports.pushTask(taskId)
@@ -68,13 +72,14 @@ export function admitFollowUp(
 
 export interface AnswerUserQuestionPorts {
   readonly shuttingDown: boolean
-  readonly store: Pick<TaskStore, 'get' | 'updateIf'>
+  readonly store: Pick<TaskStore, 'get' | 'updateIf' | 'transaction'>
   pushTask(taskId: string): void
+  enqueue(task: Task): void
   note(taskId: string, text: string): void
   followUp(taskId: string, content: string, opts: { wait: false; skipTriage: true }): Promise<{ ok: boolean; error?: string }>
 }
 
-/** 处理 ask_user 选项栏提交并唤醒续聊 */
+/** 处理 ask_user 选项栏提交，包括 transfer 后继排队写入或唤醒续聊 */
 export async function answerUserQuestionFlow(
   ports: AnswerUserQuestionPorts,
   taskId: string,
@@ -87,6 +92,24 @@ export async function answerUserQuestionFlow(
   const pq = task.pendingQuestion
   if (!pq || pq.status !== 'pending' || pq.questionId !== input.questionId) return { ok: false, error: '选项栏不存在或已失效' }
   const expected = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
+  if (task.transfer && task.status === 'queued') {
+    let answer: string
+    try {
+      answer = input.action === 'cancel' ? '用户跳过了待答问题，未授予额外权限。' : formatUserQuestionAnswer(pq, input.answers ?? [])
+    } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
+    const updated = ports.store.transaction(tx => {
+      const current = tx.get(taskId)
+      if (!current || current.pendingQuestion?.status !== 'pending' || current.pendingQuestion.questionId !== pq.questionId) return
+      return tx.update(taskId, {
+        prompt: current.prompt + '\n\n' + answer,
+        pendingQuestion: { ...pq, status: input.action === 'cancel' ? 'cancelled' : 'answered', answeredAt: Date.now(), answers: input.answers }
+      }, expected)
+    })
+    if (!updated) return { ok: false, error: '任务状态已变化' }
+    ports.pushTask(taskId)
+    if (!updated.parked) ports.enqueue(updated)
+    return { ok: true }
+  }
   if (input.action === 'cancel') {
     if (!ports.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'cancelled', answeredAt: Date.now() } })) return { ok: false, error: '任务状态已变化' }
     ports.note(taskId, '已跳过选项栏')

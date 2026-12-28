@@ -2,7 +2,12 @@
 // 覆盖：store 迁移清洗（丢弃/截断/去重/上限）、运行中入队→done 后 FIFO 自动逐条发送、
 // 过渡期与终态 isIdle() 精确、暂停守卫（failed/cancelled/pendingQuestion/<continue> 接力）、
 // 编辑/单删/清空、sendFollowUpNow 正文直发与按 itemId 立即发送（detach 优先于 close）、
-// 前置校验拒绝不误杀、并发锁、恰好已 done 的 dispatched 直发竞态、IPC 校验白名单。
+// 前置校验拒绝不误杀、并发锁、恰好已 done 的 dispatched 直发竞态、IPC 校验白名单、
+// 阶段3 停止并发送安全（expected 核验 runId/requestSpanId/需求版本、无条件守后继/转接/暂停/停止/
+// 未决外部动作/未送达更正、pendingQuestion 阻止强发不误清问卷、摘队前再核与等待后复核问卷/后继/
+// 归属防错投（owner 清空不误拒）、超时或 cancel warning 一律失败回插不投递、仅尝试取走不误报已发出、
+// 暂停只认 relayControl 且显式恢复不受链上旧历史影响、多目标更正任一未送达即拦、
+// 快路径与自动 drain 同守卫）。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -253,6 +258,24 @@ console.log('\n== 3. 暂停守卫：failed / cancelled / pendingQuestion / <cont
   await sleep(400)
   assert(store.get(tSource.id)?.pendingFollowUps?.length === 1, '<continue> 接力守卫生效，队列保留')
   assert(runner.isIdle() === true, '全部守卫场景无在途（isIdle true）')
+
+  // 3e（A4 反向顺序）：有效后继已存在，用户又发到旧目标 → 入队保留 + 明确留痕，不静默滞留
+  const revAdd = await runner.enqueuePendingFollowUp(tSource.id, '后继已存在后的新消息')
+  assert(revAdd.ok === true && revAdd.queued === true, 'A4 反向顺序：后继已存在时新消息仍入队（草稿保护）')
+  assert(store.get(tSource.id)?.pendingFollowUps?.some((e) => e.content === '后继已存在后的新消息'), 'A4 反向顺序：新消息入队原样保留')
+  assert(statusTexts(store, tSource.id).some((t) => t.includes('已有接力后继') && t.includes('不会自动发送')), 'A4 反向顺序：时间线明确提示不会自动发送与手动处置')
+  assert(store.get(tSource.id)?.pendingFollowUps?.some((e) => e.id === 'pfu_h1'), 'A4 反向顺序：既有待发项保留（手工处置权限不收走）')
+  await sleep(300)
+  assert(store.get(tSource.id)?.pendingFollowUps?.length === 2, 'A4 反向顺序：有后继时不自动派发，两条均保留')
+
+  // 3f（A4 直发失败回退）：done 快路径直发失败 → 回插队列带 lastError 留痕，不丢消息
+  const tDirectFail = store.create({ title: '直发失败任务', prompt: 'P', workdir: '', backend: 'b_auto' })
+  store.update(tDirectFail.id, { status: 'done', result: '完成' })
+  const failAdd = await runner.enqueuePendingFollowUp(tDirectFail.id, '直发失败也要保住的消息')
+  assert(failAdd.ok === true && failAdd.queued === true && failAdd.dispatched === undefined, 'A4 直发失败回退：失败后回插队列而非报错丢消息')
+  const failQueue = store.get(tDirectFail.id)?.pendingFollowUps ?? []
+  assert(failQueue.length === 1 && failQueue[0].content === '直发失败也要保住的消息' && (failQueue[0].lastError ?? '').length > 0, 'A4 直发失败回退：条目带 lastError 保留在队列')
+  assert(statusTexts(store, tDirectFail.id).some((t) => t.includes('自动发送失败') && t.includes('已保留在待发送队列')), 'A4 直发失败回退：时间线留痕可恢复处置')
   await runner.shutdown()
   fs.rmSync(dir, { recursive: true, force: true })
 }
@@ -581,6 +604,327 @@ console.log('\n== 8. A1 续聊重评锚点：立即发送 / 队列自动发送 /
     && allUserEvents.every((t) => !t.includes('【领队调度】')),
     'A1-4 时间线用户原文事件不含宿主追加的调度文本'
   )
+
+  await runner.shutdown()
+  fs.rmSync(dir, { recursive: true, force: true })
+}
+
+// =====================================================================
+console.log('\n== 9. 阶段3 停止并发送安全：expected 核验 / 问卷保护 / 归属复核 / 超时 warning / drain 暂停守卫 ==')
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pfu-stage3-'))
+  const store = new TaskStore(dir)
+  const b9a = makeBackend('b_9a', { holdFirstTurn: true })
+  const b9b = makeBackend('b_9b', { holdFirstTurn: true })
+  const b9e = makeBackend('b_9e', { holdFirstTurn: true })
+  const b9e2 = makeBackend('b_9e2', { holdFirstTurn: true })
+  const b9f = makeBackend('b_9f', { holdFirstTurn: true })
+  const b9f2 = makeBackend('b_9f2', { holdFirstTurn: true })
+  const bAuto3 = makeBackend('b_auto3', {})
+  const runner = makeRunner(store, [b9a, b9b, b9e, b9e2, b9f, b9f2, bAuto3])
+  const relayProgressOf = (taskId, version) => ({
+    rootTaskId: taskId, source: 'user', startedAt: Date.now(), reason: 'smoke',
+    stage: 1, stageTaskId: taskId, planVersion: 1, requirementVersion: version, state: 'active'
+  })
+
+  // 9a. expected 全命中：按观察到的 runId + 需求版本停止并发送成功
+  const t9a = store.create({ title: 'expected命中', prompt: 'P', workdir: '', backend: 'b_9a' })
+  store.update(t9a.id, { relayProgress: relayProgressOf(t9a.id, 2) })
+  runner.enqueue(store.get(t9a.id))
+  await waitFor('9a running', () => store.get(t9a.id)?.status === 'running')
+  await waitFor('9a session', () => !!store.get(t9a.id)?.sessionId)
+  await waitFor('9a runId', () => !!store.get(t9a.id)?.runId)
+  const runId9a = store.get(t9a.id).runId
+  const r9a = await runner.sendFollowUpNow(t9a.id, {
+    content: '停止并发送新要求',
+    expected: { taskId: t9a.id, runId: runId9a, requestSpanId: store.get(t9a.id).requestSpanId ?? null, requirementVersion: 2 }
+  })
+  assert(r9a.ok === true && r9a.interrupted === true, '9a expected 全命中：停止并发送成功且标记 interrupted')
+  await waitFor('9a user event', () => userTexts(store, t9a.id)[1] === '停止并发送新要求')
+  await waitFor('9a done', () => store.get(t9a.id)?.status === 'done')
+  await waitFor('9a idle', () => runner.isIdle() === true)
+  b9a.release()
+
+  // 9b. expected.runId 过期：拒绝对旧运行停止并发送，不误杀运行中的任务
+  const t9b = store.create({ title: 'runId过期', prompt: 'P', workdir: '', backend: 'b_9b' })
+  runner.enqueue(store.get(t9b.id))
+  await waitFor('9b running', () => store.get(t9b.id)?.status === 'running')
+  await waitFor('9b session', () => !!store.get(t9b.id)?.sessionId)
+  const runId9b = store.get(t9b.id)?.runId
+  const r9b = await runner.sendFollowUpNow(t9b.id, {
+    content: '对着旧运行发',
+    expected: { taskId: t9b.id, runId: 'run_stale', requestSpanId: null, requirementVersion: 1 }
+  })
+  assert(r9b.ok === false && r9b.error.includes('目标运行已变化'), '9b expected.runId 过期被拒（目标运行已变化）')
+  assert(store.get(t9b.id)?.status === 'running' && store.get(t9b.id)?.runId === runId9b, '9b 拒绝后运行与归属不变（未误杀）')
+  assert(b9b.log.detaches === 0 && b9b.log.closes === 0, '9b 拒绝路径零会话副作用')
+  assert(!userTexts(store, t9b.id).includes('对着旧运行发'), '9b 拒绝后无投递（消息未落 user 事件）')
+  b9b.release()
+  await waitFor('9b done', () => store.get(t9b.id)?.status === 'done')
+
+  // 9c. expected.requirementVersion 过期：done 目标上拒绝旧版本指令；匹配后直接续聊
+  const t9c = store.create({ title: '需求版本核验', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  store.update(t9c.id, { status: 'done', result: '完成', sessionId: 'seed_9c', relayProgress: relayProgressOf(t9c.id, 3) })
+  const r9cBad = await runner.sendFollowUpNow(t9c.id, {
+    content: '基于 v1 的旧指令', expected: { taskId: t9c.id, runId: null, requestSpanId: null, requirementVersion: 1 }
+  })
+  assert(r9cBad.ok === false && r9cBad.error.includes('需求版本已变化'), '9c 需求版本过期被拒')
+  assert(!userTexts(store, t9c.id).includes('基于 v1 的旧指令'), '9c 拒绝后无投递')
+  const r9c = await runner.sendFollowUpNow(t9c.id, {
+    content: '基于 v3 的新指令', expected: { taskId: t9c.id, runId: null, requestSpanId: null, requirementVersion: 3 }
+  })
+  assert(r9c.ok === true && r9c.interrupted === undefined, '9c 需求版本匹配：done 目标直接续聊成功')
+  await waitFor('9c done', () => userTexts(store, t9c.id).includes('基于 v3 的新指令') && store.get(t9c.id)?.status === 'done' && runner.isIdle() === true)
+
+  // 9d. pendingQuestion 未处置：阻止强发且不误清问卷
+  const t9d = store.create({ title: '问卷保护', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  store.update(t9d.id, {
+    status: 'done', result: '完成', sessionId: 'seed_9d',
+    pendingQuestion: {
+      questionId: 'q_9d', status: 'pending', title: '选择', description: '请选择', createdAt: Date.now(),
+      questions: [{ question: '选择', options: [{ label: 'A', recommended: true }], multiSelect: false, allowCustom: true }]
+    },
+    pendingFollowUps: [{ id: 'pfu_9d', content: '问卷期间的立即发送', createdAt: Date.now() }]
+  })
+  const r9d = await runner.sendFollowUpNow(t9d.id, { itemId: 'pfu_9d' })
+  assert(r9d.ok === false && r9d.error.includes('待答问题'), '9d pendingQuestion 未处置时阻止强发')
+  assert(store.get(t9d.id)?.pendingQuestion?.status === 'pending', '9d 待答问卷保持 pending（未被 cancel 分支误清）')
+  assert((store.get(t9d.id)?.pendingFollowUps?.length ?? 0) === 1, '9d 待发送条目原样保留')
+
+  // 9e. 摘队后等待窗口归属被换手：等待后复核失败 → 回插原位、未投递、不误报已发出
+  const t9e = store.create({ title: '归属换手', prompt: 'P', workdir: '', backend: 'b_9e' })
+  runner.enqueue(store.get(t9e.id))
+  await waitFor('9e running', () => store.get(t9e.id)?.status === 'running')
+  await waitFor('9e session', () => !!store.get(t9e.id)?.sessionId)
+  store.update(t9e.id, { pendingFollowUps: [{ id: 'pfu_9e', content: '排队甲9e', createdAt: Date.now() }] })
+  const origCancel9e = runner.cancel.bind(runner)
+  runner.cancel = async (id, note) => {
+    const r = await origCancel9e(id, note)
+    if (r.ok && id === t9e.id) {
+      store.update(id, { runId: 'run_hijacked' })
+      // 模拟旧回合在窗口内完成收尾（本例专测等待后归属复核，不与超时判定耦合）
+      runner.activeRuns.set(id, Promise.resolve())
+      runner.activeTurns.set(id, Promise.resolve())
+    }
+    return r
+  }
+  const r9e = await runner.sendFollowUpNow(t9e.id, { itemId: 'pfu_9e' })
+  runner.cancel = origCancel9e
+  assert(r9e.ok === false && r9e.error.includes('误投'), '9e 等待后归属复核失败：拒绝发送防错投')
+  const q9e = store.get(t9e.id)?.pendingFollowUps ?? []
+  assert(q9e.length === 1 && q9e[0].id === 'pfu_9e' && (q9e[0].lastError ?? '').includes('误投'), '9e 条目回插原队位并带 lastError 留痕')
+  assert(!userTexts(store, t9e.id).includes('排队甲9e'), '9e 换手后消息未投递（无 user 事件）')
+  assert(runner.removePendingFollowUp(t9e.id, 'pfu_9e').ok === true, '9e 仅尝试取走未被误标已发出（可正常删除）')
+  b9e.release()
+
+  // 9e2. 等待窗口内出现待答问卷：等待后复核拦下，不投递
+  const t9e2 = store.create({ title: '窗口问卷', prompt: 'P', workdir: '', backend: 'b_9e2' })
+  runner.enqueue(store.get(t9e2.id))
+  await waitFor('9e2 running', () => store.get(t9e2.id)?.status === 'running')
+  await waitFor('9e2 session', () => !!store.get(t9e2.id)?.sessionId)
+  store.update(t9e2.id, { pendingFollowUps: [{ id: 'pfu_9e2', content: '窗口问卷9e2', createdAt: Date.now() }] })
+  const origCancel9e2 = runner.cancel.bind(runner)
+  runner.cancel = async (id, note) => {
+    const r = await origCancel9e2(id, note)
+    if (r.ok && id === t9e2.id) {
+      store.update(id, {
+        pendingQuestion: {
+          questionId: 'q_9e2', status: 'pending', title: '窗口问卷', description: '请选择', createdAt: Date.now(),
+          questions: [{ question: '选择', options: [{ label: 'A', recommended: true }], multiSelect: false, allowCustom: true }]
+        }
+      })
+      runner.activeRuns.set(id, Promise.resolve())
+      runner.activeTurns.set(id, Promise.resolve())
+    }
+    return r
+  }
+  const r9e2 = await runner.sendFollowUpNow(t9e2.id, { itemId: 'pfu_9e2' })
+  runner.cancel = origCancel9e2
+  assert(r9e2.ok === false && r9e2.error.includes('待答问卷'), '9e2 等待后出现问卷被拦下不投递')
+  assert(!userTexts(store, t9e2.id).includes('窗口问卷9e2'), '9e2 问卷窗口内消息未投递')
+  assert((store.get(t9e2.id)?.pendingFollowUps?.length ?? 0) === 1, '9e2 条目回插保留')
+  b9e2.release()
+
+  // 9f. 旧回合收尾等待超时：结果未知绝不继续投递——itemId 取走的条目回插原位，正文直发直接失败
+  const t9f = store.create({ title: '收尾超时', prompt: 'P', workdir: '', backend: 'b_9f' })
+  runner.enqueue(store.get(t9f.id))
+  await waitFor('9f running', () => store.get(t9f.id)?.status === 'running')
+  await waitFor('9f session', () => !!store.get(t9f.id)?.sessionId)
+  store.update(t9f.id, { pendingFollowUps: [{ id: 'pfu_9f', content: '超时回插9f', createdAt: Date.now() }] })
+  let releaseHold9f
+  const hold9f = new Promise((resolve) => { releaseHold9f = resolve })
+  runner.activeRuns.set(t9f.id, hold9f)
+  const r9f = await runner.sendFollowUpNow(t9f.id, { itemId: 'pfu_9f' })
+  assert(r9f.ok === false && r9f.error.includes('超时'), '9f 旧回合收尾等待超时拒绝继续投递')
+  const q9f = store.get(t9f.id)?.pendingFollowUps ?? []
+  assert(q9f.length === 1 && q9f[0].id === 'pfu_9f' && (q9f[0].lastError ?? '').includes('超时'), '9f 超时后条目回插原队位带 lastError')
+  assert(!userTexts(store, t9f.id).includes('超时回插9f'), '9f 超时后无投递')
+  assert(runner.removePendingFollowUp(t9f.id, 'pfu_9f').ok === true, '9f 回插条目可正常删除（未误报已发出）')
+  releaseHold9f()
+
+  // 9f2. 正文直发遇收尾超时同样失败，不投递
+  const t9f2 = store.create({ title: '收尾超时直发', prompt: 'P', workdir: '', backend: 'b_9f2' })
+  runner.enqueue(store.get(t9f2.id))
+  await waitFor('9f2 running', () => store.get(t9f2.id)?.status === 'running')
+  await waitFor('9f2 session', () => !!store.get(t9f2.id)?.sessionId)
+  let releaseHold9f2
+  const hold9f2 = new Promise((resolve) => { releaseHold9f2 = resolve })
+  runner.activeRuns.set(t9f2.id, hold9f2)
+  const r9f2 = await runner.sendFollowUpNow(t9f2.id, { content: '超时直发也不投递' })
+  assert(r9f2.ok === false && r9f2.error.includes('超时'), '9f2 正文直发遇收尾超时失败')
+  assert(!userTexts(store, t9f2.id).includes('超时直发也不投递'), '9f2 超时直发无投递')
+  releaseHold9f2()
+  b9f.release()
+  b9f2.release()
+
+  // 9g. done 快路径尊重暂停：暂停期间入队不直发、drain 不派发；解除后手动触发 drain 正常派发；
+  //     expected 调用在暂停链上被拒
+  const t9g = store.create({ title: '暂停快路径', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  runner.enqueue(store.get(t9g.id))
+  await waitFor('9g done', () => store.get(t9g.id)?.status === 'done')
+  await waitFor('9g idle', () => runner.isIdle() === true)
+  store.update(t9g.id, { relayControl: 'pause' })
+  const add9g = await runner.enqueuePendingFollowUp(t9g.id, '暂停期间的消息')
+  assert(add9g.ok === true && add9g.queued === true && add9g.dispatched === undefined, '9g 暂停链上 done 快路径不直发，改入队')
+  assert(!userTexts(store, t9g.id).includes('暂停期间的消息'), '9g 暂停期间无投递')
+  assert(statusTexts(store, t9g.id).some((t) => t.includes('施工链已暂停或停止')), '9g 快路径拦下留痕说明原因')
+  const r9gExpected = await runner.sendFollowUpNow(t9g.id, {
+    content: '暂停中停止并发送',
+    expected: { taskId: t9g.id, runId: store.get(t9g.id)?.runId ?? null, requestSpanId: store.get(t9g.id)?.requestSpanId ?? null, requirementVersion: 1 }
+  })
+  assert(r9gExpected.ok === false && r9gExpected.error.includes('暂停或停止'), '9g expected 调用在暂停链上被拒')
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9g.id)
+  await sleep(250)
+  assert((store.get(t9g.id)?.pendingFollowUps?.length ?? 0) === 1, '9g 暂停期间 drain 不派发，队列保留')
+  assert(statusTexts(store, t9g.id).some((t) => t.includes('暂不自动派发')), '9g drain 拦下留痕展示未决项')
+
+  // 9g2. 祖先 pause 拦无自控后继；自身显式 resume 不被链上旧历史暂停影响
+  const t9gc = store.create({ title: '无自控后继', prompt: 'P', workdir: '', backend: 'b_auto3', issueId: 'iss_9gc', continuesFrom: t9g.id })
+  store.update(t9gc.id, { status: 'done', result: '完成', sessionId: 'seed_9gc' })
+  const add9gc = await runner.enqueuePendingFollowUp(t9gc.id, '祖先暂停拦后继快路径')
+  assert(add9gc.ok === true && add9gc.queued === true && add9gc.dispatched === undefined, '9g2 祖先 pause 拦无自控后继的 done 快路径')
+  const t9gd = store.create({ title: '显式恢复后继', prompt: 'P', workdir: '', backend: 'b_auto3', issueId: 'iss_9gd', continuesFrom: t9g.id })
+  store.update(t9gd.id, { status: 'done', result: '完成', sessionId: 'seed_9gd', relayControl: 'resume' })
+  const add9gd = await runner.enqueuePendingFollowUp(t9gd.id, '显式恢复后直发')
+  assert(add9gd.ok === true && add9gd.dispatched === true, '9g2 自身显式 resume 不被祖先旧 pause 拦（快路径直发）')
+  await waitFor('9gd done', () => userTexts(store, t9gd.id).includes('显式恢复后直发') && store.get(t9gd.id)?.status === 'done' && runner.isIdle() === true)
+
+  store.update(t9g.id, { relayControl: undefined })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9g.id)
+  await waitFor('9g drained', () => userTexts(store, t9g.id).includes('暂停期间的消息'))
+  await waitFor('9g done again', () => store.get(t9g.id)?.status === 'done' && runner.isIdle() === true)
+
+  // 9h. drain 尊重未决外部动作与未送达指导；确认/送达后恢复派发
+  const t9hExt = store.create({ title: '外部动作守卫', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  runner.enqueue(store.get(t9hExt.id))
+  await waitFor('9h ext done', () => store.get(t9hExt.id)?.status === 'done')
+  await waitFor('9h ext idle', () => runner.isIdle() === true)
+  store.update(t9hExt.id, {
+    pendingFollowUps: [{ id: 'pfu_9h_ext', content: '外部动作未决期间的排队', createdAt: Date.now() }],
+    relayActions: [{ id: 'act_9h', kind: 'publish', target: 'npm:pkg', scope: 'registry', taskId: t9hExt.id, runId: 'run_9h', at: Date.now(), state: 'inflight' }]
+  })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9hExt.id)
+  await sleep(250)
+  assert((store.get(t9hExt.id)?.pendingFollowUps?.length ?? 0) === 1, '9h 未决外部动作时 drain 不派发')
+  assert(statusTexts(store, t9hExt.id).some((t) => t.includes('未决外部动作')), '9h 外部动作拦下留痕')
+  store.update(t9hExt.id, { relayActions: [{ id: 'act_9h', kind: 'publish', target: 'npm:pkg', scope: 'registry', taskId: t9hExt.id, runId: 'run_9h', at: Date.now(), state: 'confirmed' }] })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9hExt.id)
+  await waitFor('9h ext drained', () => userTexts(store, t9hExt.id).includes('外部动作未决期间的排队'))
+  await waitFor('9h ext done', () => store.get(t9hExt.id)?.status === 'done' && runner.isIdle() === true)
+
+  const t9hGuide = store.create({ title: '指导送达守卫', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  runner.enqueue(store.get(t9hGuide.id))
+  await waitFor('9h guide done', () => store.get(t9hGuide.id)?.status === 'done')
+  await waitFor('9h guide idle', () => runner.isIdle() === true)
+  store.update(t9hGuide.id, {
+    pendingFollowUps: [{ id: 'pfu_9h_guide', content: '指导未送达期间的排队', createdAt: Date.now() }],
+    // 多目标更正：目标甲已送达、目标乙仍在队列——任一未送达都拦（不能单人送达视作全送达）
+    relayMessages: [{
+      id: 'msg_9h', taskId: t9hGuide.id, runId: null, requestSpanId: null, requirementVersion: 1,
+      action: 'guide', content: '先补测试再继续', at: Date.now(),
+      receipts: [
+        { taskId: t9hGuide.id, runId: null, requestSpanId: null, state: 'delivered', at: Date.now() },
+        { taskId: 'task_target_b', runId: null, requestSpanId: null, state: 'queued', at: Date.now() }
+      ]
+    }]
+  })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9hGuide.id)
+  await sleep(250)
+  assert((store.get(t9hGuide.id)?.pendingFollowUps?.length ?? 0) === 1, '9h 多目标更正任一未送达时 drain 不派发')
+  assert(statusTexts(store, t9hGuide.id).some((t) => t.includes('未送达的实时指导')), '9h 指导未送达拦下留痕')
+  store.update(t9hGuide.id, {
+    relayMessages: [{
+      id: 'msg_9h', taskId: t9hGuide.id, runId: null, requestSpanId: null, requirementVersion: 1,
+      action: 'guide', content: '先补测试再继续', at: Date.now(),
+      receipts: [
+        { taskId: t9hGuide.id, runId: null, requestSpanId: null, state: 'delivered', at: Date.now() },
+        { taskId: 'task_target_b', runId: null, requestSpanId: null, state: 'delivered', at: Date.now() }
+      ]
+    }]
+  })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9hGuide.id)
+  await waitFor('9h guide drained', () => userTexts(store, t9hGuide.id).includes('指导未送达期间的排队'))
+  await waitFor('9h guide done', () => store.get(t9hGuide.id)?.status === 'done' && runner.isIdle() === true)
+
+  // 9i. done 快路径尊重未送达指导：入队留痕不直发，送达后恢复
+  const t9i = store.create({ title: '快路径指导守卫', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  runner.enqueue(store.get(t9i.id))
+  await waitFor('9i done', () => store.get(t9i.id)?.status === 'done')
+  await waitFor('9i idle', () => runner.isIdle() === true)
+  store.update(t9i.id, {
+    relayMessages: [{
+      id: 'msg_9i', taskId: t9i.id, runId: null, requestSpanId: null, requirementVersion: 1,
+      action: 'guide', content: '先对齐口径', at: Date.now(),
+      receipts: [{ taskId: t9i.id, runId: null, requestSpanId: null, state: 'queued', at: Date.now() }]
+    }]
+  })
+  const add9i = await runner.enqueuePendingFollowUp(t9i.id, '指导未送达不直发')
+  assert(add9i.ok === true && add9i.queued === true && add9i.dispatched === undefined, '9i 快路径被未送达指导拦下，改入队')
+  assert(!userTexts(store, t9i.id).includes('指导未送达不直发'), '9i 拦下期间无投递')
+  assert(statusTexts(store, t9i.id).some((t) => t.includes('未送达的实时指导')), '9i 快路径拦下留痕')
+  store.update(t9i.id, {
+    relayMessages: [{
+      id: 'msg_9i', taskId: t9i.id, runId: null, requestSpanId: null, requirementVersion: 1,
+      action: 'guide', content: '先对齐口径', at: Date.now(),
+      receipts: [{ taskId: t9i.id, runId: null, requestSpanId: null, state: 'delivered', at: Date.now() }]
+    }]
+  })
+  runner.pendingFollowUps.maybeSchedulePendingFollowUpDrain(t9i.id)
+  await waitFor('9i drained', () => userTexts(store, t9i.id).includes('指导未送达不直发'))
+  await waitFor('9i done', () => store.get(t9i.id)?.status === 'done' && runner.isIdle() === true)
+
+  // 9j. 发送失败保留原队位与 relay：双条队列取尾条失败 → 原位回插、未误标已发出
+  const t9j = store.create({ title: '失败回插队位', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  store.update(t9j.id, { status: 'done', result: '完成' })
+  store.update(t9j.id, {
+    pendingFollowUps: [
+      { id: 'pfu_9j_a', content: '队头不动', createdAt: Date.now() },
+      { id: 'pfu_9j_b', content: '队尾失败回插', createdAt: Date.now() + 1, relay: true }
+    ]
+  })
+  const r9j = await runner.sendFollowUpNow(t9j.id, { itemId: 'pfu_9j_b' })
+  assert(r9j.ok === false && r9j.error === '无会话可恢复', '9j 无会话目标立即发送失败')
+  const q9j = store.get(t9j.id)?.pendingFollowUps ?? []
+  assert(q9j.length === 2 && q9j[0].id === 'pfu_9j_a' && !q9j[0].lastError, '9j 队头条目原样保留')
+  assert(q9j[1].id === 'pfu_9j_b' && q9j[1].relay === true && (q9j[1].lastError ?? '').includes('无会话可恢复'), '9j 失败条目原队位回插，relay 与 lastError 保留')
+  assert(runner.removePendingFollowUp(t9j.id, 'pfu_9j_b').ok === true, '9j 失败回插后可正常删除（未被误报已发出）')
+
+  // 9k. expected.requestSpanId 绑定的运行与当前不一致 → 观察跨度失效被拒
+  const t9k = store.create({ title: '跨度失效', prompt: 'P', workdir: '', backend: 'b_auto3' })
+  store.update(t9k.id, {
+    status: 'done', result: '完成', sessionId: 'seed_9k', runId: 'run_9k_now',
+    relayMessages: [{
+      id: 'msg_9k', taskId: t9k.id, runId: 'run_9k_old', requestSpanId: 'span_9k', requirementVersion: 1,
+      action: 'guide', content: '旧跨度的指导', at: Date.now(),
+      receipts: [{ taskId: t9k.id, runId: 'run_9k_old', requestSpanId: 'span_9k', state: 'delivered', at: Date.now() }]
+    }]
+  })
+  const r9k = await runner.sendFollowUpNow(t9k.id, {
+    content: '旧跨度上的停止并发送',
+    expected: { taskId: t9k.id, runId: 'run_9k_now', requestSpanId: 'span_9k', requirementVersion: 1 }
+  })
+  assert(r9k.ok === false && r9k.error.includes('跨度已失效'), '9k span 绑定的运行与当前不一致被拒')
+  assert(!userTexts(store, t9k.id).includes('旧跨度上的停止并发送'), '9k 拒绝后无投递')
 
   await runner.shutdown()
   fs.rmSync(dir, { recursive: true, force: true })

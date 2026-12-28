@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { prepareManualTaskStart } from './handoff'
 import { requeueForFreshRun } from './task-lifecycle'
 import { atomicWriteJson } from './persistence'
-import { parseCompleteBackgroundWaitOptions, parseFollowUpOptions, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseSendFollowUpNow } from './ipc-validation'
+import { parseCompleteBackgroundWaitOptions, parseFollowUpOptions, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseRelayCommand, parseSendFollowUpNow } from './ipc-validation'
 import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
@@ -260,6 +260,8 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         if (typeof params.id !== 'string' || typeof params.content !== 'string') throw new Error('task id and content are required')
         const followUpOptions = parseFollowUpOptions(params.options === null ? undefined : params.options)
         result = await runtime.runner.followUp(params.id, params.content, { ...followUpOptions, origin: 'user' })
+      } else if (method === 'tasks.relayCommand') {
+        result = await runtime.runner.relayCommand(parseRelayCommand(jsonObject(params.input)))
       } else if (method === 'tasks.followupQueueAdd') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
         const input = parsePendingFollowUpAdd(jsonObject(params.input))

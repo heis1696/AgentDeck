@@ -9,8 +9,10 @@ import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 const root = path.resolve(import.meta.dirname, '..')
-const outfile = path.join(root, 'out', 'smoke-event-log-store.cjs')
-const logOutfile = path.join(root, 'out', 'smoke-event-log.cjs')
+// stage6 also starts this fixture through smoke-event-log-slow-probe.
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-event-log-'))
+const outfile = path.join(tmp, 'smoke-event-log-store.cjs')
+const logOutfile = path.join(tmp, 'smoke-event-log.cjs')
 await build({
   entryPoints: [path.join(root, 'src/main/store.ts')],
   outfile,
@@ -31,7 +33,6 @@ await build({
 const { TaskStore } = await import(pathToFileURL(outfile).href)
 const { EventLog, UnsupportedTaskEventVersionError, migrateTaskEvent } = await import(pathToFileURL(logOutfile).href)
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-event-log-'))
 const store = new TaskStore(tmp)
 const task = store.create({ title: 'event log', prompt: 'test', workdir: '', backend: 'fake' })
 

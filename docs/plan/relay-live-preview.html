@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 运行中指导与施工控制</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:light dark;--bg:#f3f5f9;--panel:#fff;--ink:#202736;--muted:#616e82;--line:#dfe4ee;--accent:#465aca;--tint:#edf0ff;--danger:#b32a34}
+@media(prefers-color-scheme:dark){:root{--bg:#101217;--panel:#171a21;--ink:#e9ebf1;--muted:#a4abba;--line:#323745;--accent:#a0b0ff;--tint:#222842;--danger:#ff949e}}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(730px,95%);margin:36px auto} section{padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:10px 0}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.end{margin-left:auto}small,summary{color:var(--muted);font-size:12px}
+button,select,.tag{background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:7px;font:inherit;padding:3px 9px;cursor:pointer}
+.tag,.primary{background:var(--tint);color:var(--accent);border-color:transparent}.danger{color:var(--danger)}
+details{border-top:1px solid var(--line);margin-top:8px;padding-top:8px}summary{cursor:pointer}p{margin:6px 0}
+textarea{width:100%;background:transparent;font:inherit;color:inherit;border:0;resize:vertical;min-height:56px;margin:8px 0}input{accent-color:var(--accent)}
+</style>
+<main>
+<section><div class="row"><b>第 3 阶段</b><span class="tag">施工中</span><button class="end" id="pause">暂停</button><button>结束施工</button><button class="danger">紧急停止</button></div>
+<details open><summary>消息与回执 · 1 条待送达</summary>
+<p><b>你的指导</b>　保留原来的导出格式。 <button>撤回待送达</button></p>
+<div class="row"><span class="tag">队长 · 已送达</span><small>码手 · 排队中，等待安全执行点</small></div>
+<p><b>队员上报 · 阻塞</b>　缺少样例，已暂停相关验证。</p>
+</details>
+<details open><summary>资源 · 档案 42 KB · 连续 1 阶段无进展</summary>
+<p>模型 A　12 分钟　18,210 Token　<small>无进展消耗 2 分钟 · 1,024 Token</small></p>
+<p>模型 B　3 分钟　用量未知</p>
+<label><input type="checkbox"> 资源预警</label>
+</details>
+<details open><summary class="danger">待核实的外部操作 · 1</summary><p>推送 · 核实远端结果后再继续</p><div class="row"><button>已确认成功</button><button>确认未执行</button></div></details>
+</section>
+<section><div class="row"><label><input type="checkbox" checked> 队长</label><label><input type="checkbox" checked> 码手</label><small>选择指导对象</small></div>
+<textarea aria-label="追加要求">保留原来的导出格式。</textarea>
+<div class="row"><button>排队发送</button><button class="primary">立即指导</button><button class="danger end">停止并发送</button></div>
+<small>指导会在安全执行点送达。停止并发送会中断队长当前运行。</small></section>
+</main>
+<script>const p=document.getElementById('pause');p.onclick=()=>{p.textContent=p.textContent==='暂停'?'恢复施工':'暂停';document.querySelector('.tag').textContent=p.textContent==='暂停'?'施工中':'已暂停'}</script></html>

@@ -87,14 +87,14 @@ export function useRelayActions({
     try {
       const res = await taskService.followUp(
         rootId,
-        '当前会话上下文占用较高，请基于已完成进展生成完整交接简报并接力到下一阶段继续推进。',
+        '当前会话上下文占用较高，请核对本阶段是否已完成；若本阶段尚未完成且已有新进展、上下文确实紧张，可换会话同阶段续做，否则按阶段状态正常推进或收尾。',
         { relay: true, wait: false }
       )
       if (!res.ok) {
         ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
         return
       }
-      ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
+      ui.toast.info('已发起核对接力请求，将由后端判断当前阶段状态后再决定续做或接力')
       onSentFollowUp()
       void refreshEvents()
     } finally {

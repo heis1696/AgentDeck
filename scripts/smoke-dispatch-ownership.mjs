@@ -3926,7 +3926,8 @@ try {
 
       // 9a：首次转接成功 → 源任务票据显式作废
       runner9.dispatchRecovery.state.tickets.set(src9.id, { taskId: src9.id, fromRunId: 'R_src_9', trigger: 'failure', createdAt: Date.now(), state: 'available' })
-      const tr1 = await transferHandler({}, { sourceTaskId: src9.id, targetAgentId: 'L2', startNow: false })
+      const { previewRevision } = await globalThis.__p2Ipc9Handlers.get('issues:transfer-preview')({}, src9.id)
+      const tr1 = await transferHandler({}, { previewRevision, sourceTaskId: src9.id, targetAgentId: 'L2', startNow: false })
       ok(tr1.ok === true && runner9.peekRecoveryTicket(src9.id) === undefined,
         `2F-P3-9a 新建后继转接成功后显式作废源 Task 票据（tr1.ok=${tr1.ok}, ticket=${JSON.stringify(runner9.peekRecoveryTicket(src9.id))}）`)
 

@@ -1,6 +1,9 @@
 // 文件存储：userData/tasks.json（索引）+ userData/tasks/<id>/events.jsonl（日志流）
 import fs from 'node:fs'
 import path from 'node:path'
+import { relayHold } from './relay-gate'
+import { transferredWorkerIds } from './relay-safety'
+import { deliveryVersion, normalizeDeliveryHandoff } from './delivery-handoff'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   MAX_PENDING_FOLLOWUPS,
@@ -30,6 +33,7 @@ import { isTaskBorrowMeta } from '../shared/borrow'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { isWorktreeLockedForDelete, worktreePathKey } from './git'
+import { archiveChanges, normalizeRelayFields, persistRelayArchive, readRelayArchive, type RelayArchive } from './relay-archive'
 import { EventLog } from './event-log'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
 
@@ -56,9 +60,9 @@ const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
-  'roundsUsed', 'handoff', 'continuousRelay', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
+  'roundsUsed', 'handoff', 'continuousRelay', 'relayPlans', 'relayProgress', 'relayMessages', 'relayActions', 'relayGuard', 'relayResources', 'relayControl', 'relayIntent', 'relayRechecked', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'checkpointOrigin', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
+  'deliveryHandoff', 'deliveryReview', 'deliveryTransferToTaskId', 'deliveryIntegrationNeedsReview', 'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 const MAX_BACKGROUND_WAIT_TASKS = 32
@@ -259,6 +263,20 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (out.skipTriage !== true) delete out.skipTriage
   if (!isTaskStatus(out.status)) out.status = 'queued'
   if (typeof out.manualStartConfirmedAt !== 'number' || !Number.isFinite(out.manualStartConfirmedAt) || out.manualStartConfirmedAt <= 0) delete out.manualStartConfirmedAt
+  if (out.deliveryIntegrationNeedsReview !== true) delete out.deliveryIntegrationNeedsReview
+  if (typeof out.deliveryTransferToTaskId !== 'string' || !out.deliveryTransferToTaskId.trim()) delete out.deliveryTransferToTaskId
+  if (out.deliveryHandoff !== undefined) {
+    const normalized = normalizeDeliveryHandoff(out.deliveryHandoff,
+      isJsonObject(out.worktree) && typeof out.worktree.branch === 'string' && !!out.worktree.branch, now)
+    out.deliveryHandoff = normalized.handoff
+    if (normalized.ownerOverride) out.delegateOwnerRunId = normalized.ownerOverride
+  }
+  if (out.deliveryReview !== undefined) {
+    const r = out.deliveryReview
+    if (!isJsonObject(r) || (r.verdict !== 'pass' && r.verdict !== 'fail')
+      || typeof r.childRunId !== 'string' || !r.childRunId || typeof r.reviewerRunId !== 'string' || !r.reviewerRunId
+      || typeof r.at !== 'number' || !Number.isFinite(r.at) || r.at <= 0) delete out.deliveryReview
+  }
   if (typeof out.delegateSourceRunId !== 'string' || !out.delegateSourceRunId) delete out.delegateSourceRunId
   if (typeof out.delegateOwnerRunId === 'string' && out.delegateOwnerRunId.trim()) out.delegateOwnerRunId = out.delegateOwnerRunId.trim()
   else delete out.delegateOwnerRunId
@@ -294,6 +312,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (typeof out.familyId === 'string' && out.familyId.trim()) out.familyId = out.familyId.trim().slice(0, 160)
   else delete out.familyId
   if (out.continuousRelay !== true) delete out.continuousRelay
+  normalizeRelayFields(out)
   // 阶段接力显式收官声明：走 shared/family 的 normalizeRelayConclusion 校验，结构不合法整字段删除
   if (Object.prototype.hasOwnProperty.call(out, 'relayConclusion')) {
     const conclusion = normalizeRelayConclusion(out.relayConclusion)
@@ -310,6 +329,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
       for (const key of ['fromAgentId', 'fromAgentName', 'toAgentId', 'toAgentName', 'reason']) {
         if (typeof value[key] === 'string' && (value[key] as string).trim()) normalized[key] = (value[key] as string).trim().slice(0, 200)
       }
+      if (typeof value.userInstruction === 'string' && value.userInstruction.trim()) normalized.userInstruction = value.userInstruction
       out.transfer = normalized
     }
   }
@@ -456,7 +476,7 @@ export function migrateTaskIndex(raw: unknown, now = Date.now(), options: { reco
 }
 
 export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'backend'> & Partial<Pick<Task,
-  'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'continuousRelay' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
+  'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'continuousRelay' | 'relayMode' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
   'requestSpanId' | 'segmentId' | 'dispatchId' | 'dispatchLedger' |
@@ -485,6 +505,8 @@ export interface TaskExpectation {
   startedAt?: number
   endedAt?: number
   gitOperationToken?: string
+  deliveryTransferToTaskId?: string
+  deliveryVersion?: string
   workdir?: string
   workVersion?: string
 }
@@ -505,6 +527,8 @@ function matchesTask(task: Task, expected: TaskExpectation): boolean {
     } else if (key === 'delegateOwnerRunId') {
       if (expected.delegateOwnerRunId === undefined) continue
       if (effectiveDelegateOwner(task) !== expected.delegateOwnerRunId) return false
+    } else if (key === 'deliveryVersion') {
+      if (expected.deliveryVersion !== undefined && deliveryVersion(task) !== expected.deliveryVersion) return false
     } else if (key === 'executionOwner') {
       if (!sameExecutionOwner(task.executionOwner, expected.executionOwner)) return false
     } else if (key === 'gitOperationToken') {
@@ -515,6 +539,7 @@ function matchesTask(task: Task, expected: TaskExpectation): boolean {
 }
 
 export interface TaskTransaction {
+  relayArchive?(id: string): RelayArchive | undefined
   get(id: string): Task | undefined
   list(): Task[]
   create(input: TaskCreateRecord): Task
@@ -820,6 +845,11 @@ export class TaskStore {
       let changed = false
       const active = () => assertTransactionToken(token)
       const view: TaskTransaction = {
+        relayArchive: (id) => {
+          active()
+          return readRelayArchive(tasks.get(id), tasks, (key, after, limit) => this.eventLog(key).read(after, limit),
+            key => path.join(this.taskDir(key), 'relay.json'))
+        },
         get: (id) => { active(); return tasks.get(id) },
         list: () => { active(); return [...tasks.values()].sort((a, b) => b.createdAt - a.createdAt) },
         create: (input) => {
@@ -835,7 +865,7 @@ export class TaskStore {
             ...(!input.workdir?.trim() ? { privateCwd: true } : {}),
             status: 'queued', createdAt: Date.now(), eventCount: 0
           }
-          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
+          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
             'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger',
@@ -881,7 +911,7 @@ export class TaskStore {
           const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold
           if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined
           const patchKeys = Object.keys(patch) as Array<keyof Task>
-          const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'delegateOwnerRunId')
+          const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'delegateOwnerRunId' || key === 'deliveryHandoff' || key === 'deliveryReview' || key === 'deliveryTransferToTaskId' || key === 'deliveryIntegrationNeedsReview')
           const task = mutableTask(id)!
           Object.assign(task, patch)
           if (!isDispatchMetaOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
@@ -936,6 +966,8 @@ export class TaskStore {
       const result = action(view)
       if (result && typeof (result as { then?: unknown }).then === 'function') throw new Error('Task transactions must be synchronous')
       if (changed) {
+        const snapshots = archiveChanges(tasks, touched, mutableTask, id => path.join(this.taskDir(id), 'relay.json'),
+          (id, after, limit) => this.eventLog(id).read(after, limit))
         document.tasks = [...tasks.values()]
         if (deletedKeys.size) document.deletedDedupeKeys = [...deletedKeys]
         for (const [key, task] of projections) if (!tasks.has(task.id)) projections.delete(key)
@@ -951,6 +983,7 @@ export class TaskStore {
         // cannot lose a failed snapshot write or directory deletion.
         this.retainSnapshotWork(document)
         this.saveIndex(document)
+        for (const [file, archive] of snapshots) persistRelayArchive(file, archive)
         // Snapshots are derived data. A failed snapshot cannot roll back an
         // already committed index, but remains queued for explicit/background retry.
         try { this.flushSnapshotsLocked(document) }
@@ -1175,8 +1208,11 @@ export class TaskStore {
       if (
         !task
         || task.gitOperation !== undefined
-        || task.dispatchHold === true
+        || task.dispatchHold === true || !!task.deliveryTransferToTaskId
         || task.status === 'running'
+        || (task.status === 'queued' && task.transfer && task.pendingQuestion?.status === 'pending')
+        || relayHold(tx.list(), id)
+        || (task.parentTaskId && transferredWorkerIds(tx.list()).has(id))
         || (task.status === 'queued' && task.parked)
         || !matchesTask(task, expected)
         || isWorktreeLockedForDelete(task.workdir)
@@ -1184,7 +1220,21 @@ export class TaskStore {
         || isWorktreeLockedForDelete(patch.workdir)
         || isWorktreeLockedForDelete(patch.worktree?.path)
       ) return undefined
-      return tx.update(id, { ...patch, status: 'running', runId, executionOwner: { ...owner, leaseExpiresAt: Date.now() + 30000 } }, expected)
+      const claimed = tx.update(id, { ...patch, status: 'running', runId, executionOwner: { ...owner, leaseExpiresAt: Date.now() + 30000 } }, expected)
+      if (!claimed) return undefined
+      // Bind disposition in the same transaction as the successor's run claim.
+      for (const child of task.transfer ? tx.list() : []) {
+        const h = child.deliveryHandoff
+        if (!h || h.ownerTaskId !== id || (h.state !== 'pending_review' && h.state !== 'approved')) continue
+        const unchanged = child.status === 'done' && child.runId === h.childRunId && deliveryVersion(child) === h.childVersion && !child.gitOperation
+        const next = unchanged
+          ? { ...h, ownerRunId: runId, state: 'pending_review' as const }
+          : { ...h, ownerRunId: undefined, state: 'quarantined' as const, reason: 'Delivery version or Git operation changed' }
+        if (!tx.update(child.id, { deliveryHandoff: next, delegateOwnerRunId: unchanged ? runId : `transfer:${id}` })) {
+          throw new Error('Could not bind delivery disposition')
+        }
+      }
+      return claimed
     })
   }
 
@@ -1329,6 +1379,14 @@ export class TaskStore {
       this.saveIndex(document)
       this.flushSnapshotsLocked(document)
       return true
+    })
+  }
+
+  relayArchive(id: string) {
+    return withStorageTransaction(this.userDataDir, () => {
+      this.readDocument(id)
+      return readRelayArchive(this.cachedById.get(id), this.cachedById, (key, after, limit) => this.readEvents(key, after, limit),
+        key => path.join(this.taskDir(key), 'relay.json'), true)
     })
   }
 

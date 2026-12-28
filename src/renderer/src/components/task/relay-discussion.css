@@ -1,0 +1,431 @@
+/* ============================================================
+   阶段 6 用户旁路讨论面板（视觉基准 docs/plan/relay-review-preview.html 的「旁路提问」正文）
+   覆盖面：
+   - 正文骨架 .relay-discussion（说明行 / 工作区与外发开关 / 模型行 / 提问输入区）
+   - 预览与回合 .relay-discussion-preview / .relay-discussion-round（紧凑上分隔线）
+   - 精确消息块 .relay-discussion-message、按钮族 .relay-discussion-btn、施工指令编辑区
+   红线：色彩 / 圆角 / 字阶全部引用 tokens.css 变量（或 color-mix 派生），零字面量。
+   ============================================================ */
+
+.relay-discussion {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 2px 0 4px;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.relay-discussion p {
+  margin: 0;
+}
+
+.relay-discussion-note,
+.relay-discussion-gate {
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+}
+
+.relay-discussion-unavailable {
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--status-queued) 38%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+/* ---- 工作区与外发开关 ---- */
+.relay-discussion-scope {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.relay-discussion-workspace {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.relay-discussion-outbound {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.relay-discussion-outbound input:disabled {
+  cursor: not-allowed;
+}
+
+.relay-discussion-hint {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.relay-discussion-gate {
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+}
+
+/* ---- 无模型配置指引 ---- */
+.relay-discussion-models-missing {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+}
+
+.relay-discussion-models-missing p {
+  color: var(--text);
+}
+
+.relay-discussion-models-missing small {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+/* ---- 模型与接收方 ---- */
+.relay-discussion-model-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.relay-discussion-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.relay-discussion-field-label {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.relay-discussion-field select {
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-caption);
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-discussion-field select:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.relay-discussion-field select:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.relay-discussion-billing {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+/* ---- 提问输入 ---- */
+.relay-discussion-compose {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.relay-discussion-input {
+  width: 100%;
+  min-height: 56px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-body);
+  resize: vertical;
+  transition: border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-discussion-input:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.relay-discussion-input:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.relay-discussion-compose-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.relay-discussion-compose-foot .relay-discussion-btn {
+  margin-left: auto;
+}
+
+.relay-discussion-count {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- 出错与提示 ---- */
+.relay-discussion-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--status-failed-fg);
+}
+
+.relay-discussion-notice {
+  color: var(--status-done-fg);
+}
+
+/* ---- 预览与回合：紧凑上分隔线 ---- */
+.relay-discussion-preview,
+.relay-discussion-round {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-2);
+  margin-top: 2px;
+}
+
+.relay-discussion-preview summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  transition: color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-discussion-preview summary:hover {
+  color: var(--text);
+}
+
+.relay-discussion-preview summary::-webkit-details-marker {
+  display: none;
+}
+
+.relay-discussion-preview-recipient {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.relay-discussion-messages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.relay-discussion-message {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.relay-discussion-message-role {
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.relay-discussion-message-role.is-system {
+  background: var(--bg-raised);
+  color: var(--text-faint);
+}
+
+.relay-discussion-message-role.is-assistant {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.relay-discussion-message-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.relay-discussion-empty {
+  color: var(--text-faint);
+}
+
+.relay-discussion-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+/* ---- 回合 ---- */
+.relay-discussion-round-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.relay-discussion-round-model {
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-style: normal;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.relay-discussion-round-head small {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.relay-discussion-round-warning {
+  color: var(--status-queued-fg);
+}
+
+.relay-discussion-round-promoted {
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--status-done) 36%, transparent);
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.relay-discussion-round-question,
+.relay-discussion-round-answer {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.relay-discussion-round-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+/* ---- 转施工指令编辑区 ---- */
+.relay-discussion-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+}
+
+.relay-discussion-edit .relay-discussion-input {
+  min-height: 64px;
+}
+
+/* ---- 按钮族 ---- */
+.relay-discussion-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--text-label);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.relay-discussion-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.relay-discussion-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.relay-discussion-btn.is-small {
+  padding: 1px 7px;
+  font-size: var(--text-micro);
+}
+
+.relay-discussion-btn.is-primary {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.relay-discussion-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent-hover);
+}
+
+/* ---- 小屏（390 宽）：模型行与计数换行，动作区收窄 ---- */
+@container (max-width: 410px) {
+  .relay-discussion-field {
+    flex-basis: 100%;
+  }
+
+  .relay-discussion-compose-foot .relay-discussion-btn {
+    margin-left: 0;
+    flex-basis: 100%;
+    justify-content: center;
+  }
+
+  .relay-discussion-actions .relay-discussion-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}

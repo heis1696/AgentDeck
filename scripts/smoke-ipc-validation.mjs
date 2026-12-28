@@ -56,7 +56,7 @@ for (const value of ['true', 1, null]) expectReject(() => validation.parseSettin
 // 调优参数：合法值放行、越界值拒绝（区间与 ipc-validation 的 settingsIntRanges 对齐）
 const tuning = validation.parseSettingsPatch({
   turnIdleTimeoutMs: 300_000, permissionTimeoutMs: 60_000, maxRetryAttempts: 0, retryBackoffMs: 0,
-  maxHandoffChain: 4, delegateMaxRounds: 2, delegateMaxTotalRounds: 3, delegateMaxDepth: 1,
+  delegateMaxRounds: 2, delegateMaxTotalRounds: 3, delegateMaxDepth: 1,
   doomLoopThreshold: 5, worktreeMaxAgeDays: 7
 })
 if (tuning.turnIdleTimeoutMs !== 300_000 || tuning.maxRetryAttempts !== 0 || tuning.doomLoopThreshold !== 5) throw new Error('valid tuning settings were rejected')
@@ -65,7 +65,7 @@ expectReject(() => validation.parseSettingsPatch({ turnIdleTimeoutMs: 1.5 }), 't
 expectReject(() => validation.parseSettingsPatch({ permissionTimeoutMs: 1000 }), 'permissionTimeout below 5s')
 expectReject(() => validation.parseSettingsPatch({ maxRetryAttempts: 11 }), 'retry attempts above 10')
 expectReject(() => validation.parseSettingsPatch({ retryBackoffMs: -1 }), 'negative retry backoff')
-expectReject(() => validation.parseSettingsPatch({ maxHandoffChain: 0 }), 'handoff chain below 1')
+expectReject(() => validation.parseSettingsPatch({ maxHandoffChain: 8 }), 'retired handoff setting')
 expectReject(() => validation.parseSettingsPatch({ delegateMaxRounds: 51 }), 'delegate rounds above 50')
 expectReject(() => validation.parseSettingsPatch({ delegateMaxTotalRounds: 201 }), 'delegate total rounds above 200')
 expectReject(() => validation.parseSettingsPatch({ delegateMaxDepth: 11 }), 'delegate depth above 10')

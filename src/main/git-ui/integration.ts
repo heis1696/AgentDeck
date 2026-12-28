@@ -42,6 +42,7 @@ import type { IssueStore } from '../issue-store'
 import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
 import { deliverySnapshot, deliveryStatus, inspectDelivery, type InspectDeliveryInput } from './delivery'
+import { MANUAL_DELIVERY_REASON } from '../delivery-handoff'
 import { runGitStream } from './exec'
 import type { GitOutput } from './output'
 
@@ -191,7 +192,7 @@ export async function inspectIntegrationHistory(root: string, target: string, so
 }
 
 export interface IntegrationDeps {
-  store: Pick<TaskStore, 'list' | 'get'> & Partial<Pick<TaskStore, 'update' | 'claimGitOperation' | 'releaseGitOperation'>>
+  store: Pick<TaskStore, 'list' | 'get'> & Partial<Pick<TaskStore, 'update' | 'claimGitOperation' | 'releaseGitOperation' | 'transaction'>>
   issueStore: Pick<IssueStore, 'get'>
   runner: Pick<TaskRunner, 'mergeTaskToBase'> & Partial<Pick<TaskRunner, 'pushTask' | 'releaseWorktreeSessions'>>
   output: GitOutput
@@ -534,23 +535,40 @@ async function verifyTree(source: Source, root: string, commonKey: string) {
 }
 
 export async function deliverySourceForApply(deps: IntegrationDeps, root: string, input: GitApplyDeliveryInput):
-  Promise<GitUiResult<{ inspection: InspectDeliveryInput; locked: () => boolean }>> {
+  Promise<GitUiResult<{ inspection: InspectDeliveryInput; locked: (token?: string) => boolean; relatedTaskIds: string[]; deliveryTaskIds: string[] }>> {
   const { items, commonKey } = await sources(root, deps.store.list())
   const matches = items.filter(s => (s.taskId === input.taskId || s.related.some(t => t.id === input.taskId))
     && (input.branch === undefined || s.branch === input.branch)
     && (!input.worktreePath || (s.worktreePath && worktreePathKey(s.worktreePath) === worktreePathKey(input.worktreePath))))
   if (matches.length !== 1) return { ok: false, code: 'stale-ref', error: '交付来源已变化，请刷新后重试' }
   const source = matches[0]
-  const locked = () => deps.store.list().some(t => busy(t) && (t.id === input.taskId || source.related.some(r => r.id === t.id)
-    || (!!source.worktreePath && t.worktree?.path && worktreePathKey(t.worktree.path) === worktreePathKey(source.worktreePath))
-    || (t.worktree?.repoDir && worktreePathKey(t.worktree.repoDir) === worktreePathKey(root) && taskReferencesBranch(t, source.branch))))
+  const locked = (token?: string) => {
+    const tasks = deps.store.list()
+    const requested = tasks.find(t => t.id === input.taskId)
+    if (requested?.deliveryTransferToTaskId) return true
+    if (source.related.some(r => {
+      const current = tasks.find(t => t.id === r.id)
+      const handoff = current?.deliveryHandoff
+      const manual = handoff?.state === 'quarantined' && handoff.reason === MANUAL_DELIVERY_REASON
+      const owner = handoff && tasks.find(t => t.id === handoff.ownerTaskId)
+      return !!handoff && ((!manual && handoff.state !== 'approved') || handoff.childRunId !== current?.runId
+        || handoff.ownerTaskId !== r.deliveryHandoff?.ownerTaskId || !owner
+        || busy(owner) && !(token && owner.gitOperation?.token === token && !isActiveTask(owner)))
+    })) return true
+    return tasks.some(t => busy(t) && !(token && t.gitOperation?.token === token && !isActiveTask(t)) && (t.id === input.taskId || source.related.some(r => r.id === t.id)
+      || (!!source.worktreePath && t.worktree?.path && worktreePathKey(t.worktree.path) === worktreePathKey(source.worktreePath))
+      || (t.worktree?.repoDir && worktreePathKey(t.worktree.repoDir) === worktreePathKey(root) && taskReferencesBranch(t, source.branch))))
+  }
   if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
   const targetSha = (await gitRead(root, root, ['rev-parse', '--verify', 'HEAD'])).trim()
   await verifyTree(source, root, commonKey)
   const history = await sourceHistory(root, source, targetSha, true).catch(() => undefined)
   if (!history) return { ok: false, code: 'stale-ref', error: '来源基线无法核实，请刷新后重试' }
   const { baseSha } = history
-  return { ok: true, data: { locked, inspection: {
+  const relatedTaskIds = [...new Set([input.taskId, ...source.related.map(t => t.id),
+    ...source.related.flatMap(t => t.deliveryHandoff ? [t.deliveryHandoff.ownerTaskId] : [])])]
+  const deliveryTaskIds = source.related.filter(t => t.deliveryHandoff).map(t => t.id)
+  return { ok: true, data: { locked, relatedTaskIds, deliveryTaskIds, inspection: {
     root, targetSha, baseSha, sourceSha: source.sourceSha, worktreePath: source.worktreePath
   } } }
 }

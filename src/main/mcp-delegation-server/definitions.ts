@@ -32,6 +32,7 @@ import {
   INNER_COUNCIL_TOPIC_MAX_CHARS
 } from '../../shared/inner-council'
 import { BORROW_MODES, BORROW_PROMPT_MAX_CHARS, BORROW_REASON_MAX_CHARS } from '../../shared/borrow'
+import { RELAY_PLAN_MAX_CHARS, RELAY_PLAN_NEXT_STEP_MAX_CHARS, RELAY_PLAN_REASON_MAX_CHARS } from '../relay-plan'
 import { REPORT_INLINE_MAX } from '../prompts/delegation'
 import type { McpToolDefinition, ActiveRunEntry } from './types'
 import { AGENTDECK_MCP_TOOLS } from './tool-names'
@@ -46,6 +47,16 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     }
   ]
+  if ((snap.roleKind === 'worker' || snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.readRelayMail) tools.push({
+    name: AGENTDECK_MCP_TOOLS.readGuidance,
+    description: '读取待处理的用户指导、队员上报和当前需求版本。收到后用 ackIds 确认，优先处理更正，避免轮询。',
+    inputSchema: { type: 'object', properties: { ackIds: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 200 } } }, additionalProperties: false }
+  })
+  if (snap.roleKind === 'worker' && entry.binding.reportRelayProgress) tools.push({
+    name: AGENTDECK_MCP_TOOLS.reportProgress,
+    description: '向当前队长上报阻塞或重要发现，重试请沿用相同编号。',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 200 }, action: { type: 'string', enum: ['blocker', 'finding'] }, content: { type: 'string', minLength: 1, maxLength: 4000 }, requirementVersion: { type: 'integer', minimum: 1, description: 'agentdeck_read_guidance 返回的当前需求版本' } }, required: ['id', 'action', 'content', 'requirementVersion'], additionalProperties: false }
+  })
   if (snap.canReadParentTask === true && entry.binding.readParentTask) tools.push({
     name: AGENTDECK_MCP_TOOLS.readParentTask,
     description: '子单缺少背景时分页查阅上级原文。仅供参考，以【子任务指令】为准。hasMore 为真时沿用 scope，将 nextOffset 传给 offset。',
@@ -256,16 +267,35 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
     })
   }
 
+  // 施工计划登记：可接力的顶层领队（首棒/后继棒皆可）——领队自主分阶段施工的建档入口，受理即落盘
   if (snap.canHandoff) {
     tools.push({
-      name: AGENTDECK_MCP_TOOLS.handoffPhase,
-      description: '仅在当前阶段完成且下一阶段明确时交给新会话。缺用户决策时留在本会话。受理后结束回复，不同时提问或收官。',
+      name: AGENTDECK_MCP_TOOLS.registerRelayPlan,
+      description: '分阶段施工（或持续施工）开工前登记一次施工计划（阶段划分、每阶段任务与验收标准），宿主受理即建档并开启持续施工；计划因用户新要求或实际发现而调整时再次调用即更新（保留历史版本）。用户明确要求仅讨论、暂停或停止时不要调用。',
       inputSchema: {
         type: 'object',
         properties: {
-          start: { type: 'string', enum: ['auto', 'parked'], description: 'auto=下一阶段立即自动启动；parked=停放等待用户手动启动' },
-          brief: { type: 'string', description: '自包含的下一阶段简报（阶段目标、计划文档路径、上一阶段成果与 commit、关键文件:行号、约束与验收标准）' },
-          thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '下一阶段的思考强度' }
+          plan: { type: 'string', minLength: 1, maxLength: RELAY_PLAN_MAX_CHARS, description: `施工计划：阶段划分、每阶段任务与验收标准（多行纯文本，上限 ${RELAY_PLAN_MAX_CHARS} 字，超长拒登；详案落仓库文档后只登记路径与阶段清单）` },
+          reason: { type: 'string', minLength: 1, maxLength: RELAY_PLAN_REASON_MAX_CHARS, description: '本次登记/更新的原因（如：接单时划分阶段 / 用户修改了需求）' },
+          nextStep: { type: 'string', maxLength: RELAY_PLAN_NEXT_STEP_MAX_CHARS, description: '可选：当前下一步' }
+        },
+        required: ['plan', 'reason'],
+        additionalProperties: false
+      }
+    })
+  }
+
+  if (snap.canHandoff) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.handoffPhase,
+      description: '仅当前阶段完成且下一阶段明确时升阶。未完且上下文紧张用 mode:"context" 续做，不计完工。受理后结束回复。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['phase', 'context'], description: '同阶段续做用 context' },
+          start: { type: 'string', enum: ['auto', 'parked'], description: 'auto 自动启动，parked 等用户启动' },
+          brief: { type: 'string', description: '自包含简报，写明目标、计划路径、验证增量、剩余事项、关键文件和约束' },
+          thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '思考强度' }
         },
         required: ['start', 'brief'],
         additionalProperties: false

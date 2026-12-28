@@ -54,7 +54,7 @@
 | `agentdeck_record_round` | 领队 | `{ outcome: "action"\|"no_action"\|"failed", reason }`，立即落时间线评估事件 |
 | `agentdeck_consult_captain` | 非办公室且有可咨询队长 | `to` 为可咨询队长动态 `enum`，校验后入本轮咨询队列，回合末由 `completeConsults` 执行并回灌 |
 | `agentdeck_investigate` | 非办公室领队，或办公室 `meetingTurn === true` 领队 | `to` 为直属队员动态 `enum`，校验后入本轮调查队列，回合末由 `completeInvestigates` 执行并回灌；非会议回合直接从 `tools/list` 隐身 |
-| `agentdeck_handoff_phase` | 非子任务、非办公室、有 `issueId` | `{ start: "auto"\|"parked", brief, thinking? }`，当场校验重复阶段与接力链上限，登记后由 `handleContinue` 落盘 |
+| `agentdeck_handoff_phase` | 非子任务、非办公室、有 `issueId` | `{ start: "auto"\|"parked", brief, mode?, thinking? }`，缺省 phase，context 在本阶段换会话。受理时核对进展和权限，登记后由 `handleContinue` 落盘 |
 
 ### 3.4 与既有编排内核接驳（零状态机复制）
 

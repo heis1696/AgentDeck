@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 检查点与对话预测</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:light dark;--bg:#f3f5f9;--panel:#fff;--ink:#202736;--muted:#616e82;--line:#dfe4ee;--accent:#465aca;--tint:#edf0ff;--warn:#946015}
+@media(prefers-color-scheme:dark){:root{--bg:#101217;--panel:#171a21;--ink:#e9ebf1;--muted:#a4abba;--line:#323745;--accent:#a0b0ff;--tint:#222842;--warn:#f4c27a}}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(690px,94%);margin:32px auto}section{padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:12px 0;overflow-wrap:anywhere}
+header,footer,nav,label{display:flex;gap:8px;flex-wrap:wrap;align-items:center}header b{font-size:15px;margin-right:auto}
+p{margin:7px 0}small,summary,aside{font-size:12px;color:var(--muted)}footer{justify-content:flex-end;margin-top:12px}
+button,select,kbd,textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:4px 9px;max-width:100%}
+button{cursor:pointer}button:hover,.active{color:var(--accent);background:var(--tint);border-color:transparent}button:disabled{opacity:.5;cursor:default}
+aside{padding:9px 0;border-block:1px solid var(--line);margin:10px 0}label{padding:5px 0}strong{color:var(--warn);font-weight:500}kbd{padding:0 5px;border-radius:4px;font-size:11px}
+textarea{width:100%;resize:vertical}nav span{flex:1 1 210px}nav{margin:8px 0}
+</style>
+<main>
+<section><header><b>检查点</b><small>阶段 3 · 会话 5</small><button>收起</button></header>
+<nav><button class="active">回合</button><button>阶段</button><button>队员成果</button>
+<select aria-label="选择检查点"><option>第 4 回合前 · 调整加载提示</option></select></nav>
+<p>将从这一轮开始前的对话继续。保留后续记录和最新要求，不自动执行。</p>
+<aside>上一条回复 · 已核对加载过程，等待确认提示文案。</aside>
+<b>代码恢复预览</b> <small>仅修改勾选的文件</small>
+<label><input type="checkbox">src/view.tsx <small>可恢复 · 1 处编辑</small></label>
+<label><input type="checkbox" disabled>src/state.ts <strong>保留 · 后续有其他修改</strong></label>
+<details><summary>查看差异</summary><pre>− 正在同步
++ 加载中</pre></details>
+<aside><strong>外部操作 · 不撤销、不重放</strong><p>通知已发送 · 已确认</p></aside>
+<footer><button>从检查点分叉</button><button>恢复会话</button><button disabled>恢复选中文件 (0)</button></footer></section>
+<section><header><b>对话预测</b><select aria-label="预测模式"><option>关闭</option><option selected>本地建议</option><option>模型预测</option></select></header>
+<small>本地只分析当前任务状态和可见回复。模型预测需为工作区单独开启。</small></section>
+<section><header><b>模型预测 · 当前工作区</b><button>允许外发</button></header>
+<p>示例项目 → 分诊师 · 示例模型 · api.example.org</p><small>会发送少量可见对话，可能产生费用。未允许时只提供本地建议。</small></section>
+<section><textarea aria-label="追问" placeholder="继续对话…" rows="2"></textarea>
+<nav><small>本地建议</small><span>请列出还需要验证的场景。</span><small><kbd>Tab</kbd> 采纳　<kbd>Esc</kbd> 忽略</small></nav></section>
+</main></html>

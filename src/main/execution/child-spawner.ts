@@ -13,7 +13,10 @@ import type { Task, TaskBorrowMeta, TaskEvent, ThinkingLevel, ThinkingSource, Wo
 import { deriveSegmentId, type DispatchRecordChannel, type DispatchTaskType, type RecoveryHandoffTicket } from '../../shared/dispatch-identity'
 import { normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../../shared/write-scope'
 export type { RecoveryHandoffTicket }
-import { computeDispatchRequestKey } from '../dispatch-ledger'
+import { computeDispatchRequestKey, computePromptDigest } from '../dispatch-ledger'
+import { isUnresolvedTransferredDelivery, listTransferredDeliveries } from '../delivery-handoff'
+import { relayHold } from '../relay-gate'
+import { transferredWorkerIds } from '../relay-safety'
 import { isSystemAgent } from '../../shared/triage'
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt } from '../delegate/protocol'
@@ -571,9 +574,9 @@ export class ChildSpawner {
     // record is the whole condition; a running record this runner never
     // claimed is foreign and is never adopted.
     const expected: TaskExpectation = claim ? runCondition(claim) : { runId: expectedRunId }
-    const active = () => claim
+    const active = () => !relayHold(this.store.list(), taskId) && (claim
       ? this.store.matches(taskId, expected)
-      : this.store.get(taskId)?.status !== 'running' && this.store.get(taskId)?.runId === expectedRunId
+      : this.store.get(taskId)?.status !== 'running' && this.store.get(taskId)?.runId === expectedRunId)
     if (!active()) return null
     collect.requestSpanId = task.requestSpanId?.trim() || undefined
     const guardedNote = (text: string) => this.note(taskId, text, expected)
@@ -610,6 +613,24 @@ export class ChildSpawner {
       this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
       collect.phase = 'guard_rejected'
       collect.guardReason = `to="${call.to}"：${why}`
+      return null
+    }
+    const digest = computePromptDigest(call.prompt)
+    const duplicateDelivery = task.transfer ? listTransferredDeliveries(this.store.list(), taskId).find(child => {
+      if (!isUnresolvedTransferredDelivery(child)) return false
+      const original = child.deliveryHandoff?.promptDigest
+      if (original) return original === digest
+      const originalLeader = child.parentTaskId ? this.store.get(child.parentTaskId) : undefined
+      const candidates = [call.prompt, sanitizeChildPrompt(call.prompt, originalLeader?.workdir ?? ''),
+        sanitizeChildPrompt(call.prompt, child.worktree?.repoDir ?? '')]
+      return candidates.some(candidate => !!candidate.trim() && child.prompt.includes(candidate.trim()))
+    }) : undefined
+    if (duplicateDelivery) {
+      const reason = `同一未决交付 ${duplicateDelivery.id} 已转接，请先审核或核对原成果`
+      guardedNote(`⚠ ${reason}`)
+      this.recordDelegateRejection(taskId, reason, { to: call.to, prompt: call.prompt }, claim ? { runId: claim.runId, expected } : undefined)
+      collect.phase = 'guard_rejected'
+      collect.guardReason = reason
       return null
     }
     // 防环：目标已在祖先链上（或就是自己）→ 拒绝派发；顺带执行层级闸与全链轮数预算闸
@@ -652,6 +673,7 @@ export class ChildSpawner {
       // ② 已翻面/被并发方接手 → 让位：在跑方驱动，绝不重复入队、不回收、不撤销。
       // ③ 在跑/已终态 → 原样返回。
       let record = this.store.get(alreadyCreated.id) ?? alreadyCreated
+      if (transferredWorkerIds(this.store.list()).has(record.id)) return record
       if (record.dispatchHold === true && record.status === 'queued' && !record.parked && record.gitOperation === undefined) {
         collect.phase = 'recovering'
         collect.existingChildId = record.id
@@ -664,9 +686,10 @@ export class ChildSpawner {
           const bound = await setWorktreeOwner(record.worktree.path, record.id, record.worktree)
           if (!bound) bindFailure = 'worktree 归属绑定失败（目录缺失、注册不在案或任务侧世代/归属/分支证据不符）'
         }
+        if (transferredWorkerIds(this.store.list()).has(record.id) || this.store.get(record.id)?.parked) return this.store.get(record.id) ?? record
         if (!bindFailure) {
           // ②登记核实+翻面：条件提交带出生身份与 holding——并发领取/变更一律落空
-          const persisted = this.store.updateIf(record.id, { status: 'queued', runId: record.runId, executionOwner: record.executionOwner, dispatchHold: true }, {
+          const persisted = this.store.updateIf(record.id, { status: 'queued', runId: record.runId, executionOwner: record.executionOwner, parked: record.parked, dispatchHold: true }, {
             ...(record.worktree ? { worktree: { ...record.worktree, ownerTaskId: record.id } } : {}),
             dispatchHold: undefined
           })
@@ -1302,7 +1325,7 @@ export class ChildSpawner {
    *  read-only reviews remain transparent in the board, child list, and mission tree. */
   async spawnInvestigateChild(taskId: string, call: InvestigateCall): Promise<Task | null> {
     const task = this.store.get(taskId)
-    if (!task || task.parentTaskId) return null
+    if (!task || task.parentTaskId || relayHold(this.store.list(), taskId)) return null
     if (!this.enforceMeetingGuard(task)) return null
     // Investigation runs on behalf of one claimed Run; round accounting must not
     // be charged to a run that replaced it (or that this runner never owned).

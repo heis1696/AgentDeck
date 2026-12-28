@@ -1,4 +1,6 @@
 // 绑定当前 Run 的 MCP 宿主端口组合。每组端口只交给对应的处理器文件。
+import { relayHold } from '../../relay-gate'
+import { readRelayMail, reportRelayProgress } from '../../relay-mail'
 import type { CollabProtocol } from '../../../shared/dispatch-identity'
 import type { AgentBackend } from '../../backends/types'
 import type { DelegateLedger } from '../../execution/delegate-ledger'
@@ -52,6 +54,10 @@ export function createMcpRunBinding(
   const sessionCollabProtocol = ports.resolveSessionCollabProtocol(taskId, 'reuse')
   const getLiveContext = createLiveContextReader(groups.liveContext, taskId, backend)
   const ctx: McpBindingContext = { taskId, claim, backend, expected, sessionCollabProtocol, getLiveContext }
+  const guard = () => relayHold(groups.relay.store.list(), taskId)
+  const dispatch = createDispatchHandlers(ctx, groups.dispatch)
+  const followUp = createFollowUpHandlers(ctx, groups.followUp)
+  const review = createReviewHandlers(ctx, groups.review)
   return {
     taskId,
     runId: claim.runId,
@@ -64,10 +70,42 @@ export function createMcpRunBinding(
     describePendingAsyncWork: () => (ports.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
     ...createAskUserHandlers(ctx, groups.askUser),
     ...createContextSnapshotHandlers(ctx, groups.contextSnapshot),
-    ...createDispatchHandlers(ctx, groups.dispatch),
-    ...createFollowUpHandlers(ctx, groups.followUp),
-    ...createReviewHandlers(ctx, groups.review),
+    ...review,
+    dispatchWorker: async call => {
+      const error = guard()
+      return error ? { ok: false, error } : dispatch.dispatchWorker(call)
+    },
+    followupWorker: async call => {
+      const error = guard()
+      return error ? { ok: false, error } : followUp.followupWorker!(call)
+    },
+    submitReview: async call => {
+      const error = guard()
+      return error ? { ok: false, error } : review.submitReview!(call)
+    },
     ...createRelayHandlers(ctx, groups.relay),
+    readRelayMail: (ackIds) => {
+      if (!ports.isCurrentRun(claim)) return { ok: false, error: 'Run is no longer active' }
+      const result = readRelayMail(groups.relay.store, claim, ackIds)
+      if (result.ok && ackIds.length) {
+        let root = groups.relay.store.get(taskId)
+        const seen = new Set<string>()
+        while (root?.parentTaskId && !seen.has(root.id)) { seen.add(root.id); root = groups.relay.store.get(root.parentTaskId) }
+        if (root) groups.askUser.pushTask(root.id)
+      }
+      return result
+    },
+    reportRelayProgress: (input) => {
+      if (!ports.isCurrentRun(claim)) return { ok: false, error: 'Run is no longer active' }
+      const result = reportRelayProgress(groups.relay.store, claim, input)
+      if (result.ok && !result.deduped) {
+        let root = groups.relay.store.get(taskId)
+        const seen = new Set<string>()
+        while (root?.parentTaskId && !seen.has(root.id)) { seen.add(root.id); root = groups.relay.store.get(root.parentTaskId) }
+        if (root) groups.askUser.pushTask(root.id)
+      }
+      return result
+    },
     // 以下几组字段有无取决于对应服务是否已挂接，由各处理器在建绑定时判断
     ...createFamilyNoteHandlers(ctx, groups.familyNotes),
     ...createMemoryHandlers(ctx, groups.memory),

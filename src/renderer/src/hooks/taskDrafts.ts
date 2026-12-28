@@ -60,6 +60,8 @@ export interface TaskDraftSlot {
   prompt: string
   /** Changes on every prompt edit, including edits that restore earlier text. */
   promptRevision: number
+  /** 预测只尝试当前运行的同一轮一次。随任务槽保留，切回任务时也不会重复请求。 */
+  predictionAttempt?: { sourceRunId: string; requestSpanId?: string }
   /** 追问历史（最新在前）：首次建槽时按任务读 localStorage，之后以内存为准并继续写回 localStorage */
   history: string[]
   /** 历史浏览位置：-1 = 不在历史里（当前草稿）；0 = 最新一条 */

@@ -11429,8 +11429,8 @@ try {
           id: 'm6-turn-events-revoke-leaks-monitor',
           entry: 'src/main/execution/turn-events.ts',
           file: 'turn-events.ts',
-          find: "    onRevokeRegister?.(() => {\n      releaseTurnMonitors('superseded')\n      deps.revoke(batcher)\n    })",
-          replacement: '    onRevokeRegister?.(() => {\n      deps.revoke(batcher)\n    })',
+          find: "    onRevokeRegister?.(() => {\n      releaseTurnMonitors('superseded')\n      relayObserver?.dispose()\n      checkpointObserver.dispose()\n      deps.revoke(batcher)\n    })",
+          replacement: '    onRevokeRegister?.(() => {\n      relayObserver?.dispose()\n      checkpointObserver.dispose()\n      deps.revoke(batcher)\n    })',
           expect: 'M6-I13-ZcodeTurnMonitor 违例',
           suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
           run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ TurnEventsMod: mod })

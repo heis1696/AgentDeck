@@ -19,7 +19,7 @@
 >
 > **② 正文有、代码已不存在（0.18.0 移除收件箱）**：§1.3 的 `notifications` / `markNotificationRead` 与 §2.3 的 `Notification` 类型均已删除。
 >
-> **③ 契约形状变化**：`PresetInfo` 增 `protocol?`（anthropic/openai 线协议）；`AppSettings` 增调优字段（turnIdleTimeoutMs / permissionTimeoutMs / maxRetryAttempts / retryBackoffMs / maxHandoffChain / delegateMaxRounds / delegateMaxTotalRounds / delegateMaxDepth / doomLoopThreshold / worktreeMaxAgeDays）与 `updateFeedUrl?`；`Task` 增 `unavailableReason? / worktree? / backgroundRunning? / workVersion? / dedupeKey?`；`WorktreeInfo` 增 `replay?`（子单基线回放元数据 `{commitSha, files, at}`——子分支 tip 即回放提交、digest/集成基线指向它）；`TaskGitSnapshot` 增 `headSha?`（scope=integration 快照采集时点的分支 HEAD，finalizer 跨轮保留的观测依据）；`followUp` opts 增 `collectFinal? / wait?`；Goal 族增 GoalSpecSnapshot / GoalSpecDecision / GoalApprovalSnapshot；新增 Meeting（`src/shared/meeting.ts`）、锻造（`src/shared/forge.ts`）、扩展（`src/shared/extensions.ts`）与热更类型族。
+> **③ 契约形状变化**：`PresetInfo` 增 `protocol?`（anthropic/openai 线协议）；`AppSettings` 增调优字段（turnIdleTimeoutMs / permissionTimeoutMs / maxRetryAttempts / retryBackoffMs / delegateMaxRounds / delegateMaxTotalRounds / delegateMaxDepth / doomLoopThreshold / worktreeMaxAgeDays）与 `updateFeedUrl?`；`Task` 增 `unavailableReason? / worktree? / backgroundRunning? / workVersion? / dedupeKey?`；`WorktreeInfo` 增 `replay?`（子单基线回放元数据 `{commitSha, files, at}`——子分支 tip 即回放提交、digest/集成基线指向它）；`TaskGitSnapshot` 增 `headSha?`（scope=integration 快照采集时点的分支 HEAD，finalizer 跨轮保留的观测依据）；`followUp` opts 增 `collectFinal? / wait?`；Goal 族增 GoalSpecSnapshot / GoalSpecDecision / GoalApprovalSnapshot；新增 Meeting（`src/shared/meeting.ts`）、锻造（`src/shared/forge.ts`）、扩展（`src/shared/extensions.ts`）与热更类型族。
 >
 > 精确签名以 `src/shared/contracts.ts` 与 `src/preload/index.ts` 为准。
 
@@ -50,7 +50,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `delete` | `(id) => Promise<IpcResult>` | 删除任务及日志（连带子任务），回收名下委派 worktree，并连带清理任务与子单在主仓库根 `.agentdeck-reports/` 的报告副本；运行中拒绝 |
 | `retry` | `(id) => Promise<IpcResult>` | 清空结果/会话/attempt 重置为 queued 重跑 |
 | `move` | `(id, status) => Promise<IpcResult>` | 看板拖动的状态流转；`validateMove`（shared/taskflow）校验合法性，→ running 仅限 queued 且解除 parked |
-| `rewind` | `(id, toSeq) => Promise<IpcResult>` | 截断 toSeq 之后的事件（truncateEvents），重算 result/usage，重新入队执行；广播 `task:events-invalidated` |
+| `rewind` | `(id, toSeq) => Promise<IpcResult>` | 兼容旧调用，提示升级并使用检查点，保留事件和用量 |
 | `rename` | `(id, title) => Promise<Task \| null>` | 重命名（≤120 字符） |
 | `pendingPermissions` | `(taskId) => Promise<PermissionRequest[]>` | 只读待审批快照；旧 preload 可无此方法，渲染层能力检测后使用 |
 | `respondPermission` | `(requestId, optionId, decision: 'allow'\|'deny', requestToken?) => Promise<IpcResult>` | 应答确切权限选项；token 防止旧请求回复命中新请求；超时按设置自动 deny |
@@ -64,7 +64,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `onUpdated` | `(task: Task)` | 任何任务状态/字段变更 |
 | `onDeleted` | `(id: string)` | 任务删除 |
 | `onEvent` | `(taskId, event: TaskEvent)` | 实时执行日志推送 |
-| `onEventsInvalidated` | `(taskId: string)` | rewind 等导致本地事件缓存失效，需全量重拉 |
+| `onEventsInvalidated` | `(taskId: string)` | 本地事件缓存失效，需全量重拉 |
 | `onFocusTask` | `(id: string)` | 系统通知点击 → 聚焦该任务 |
 | `onPermission` | `(taskId, req: PermissionRequest)` | 请求及结束通知；`requestedAt` / `expiresAt` 为代理时钟，`requestToken` 标识本次请求，`resolution` 为 answered / expired / cancelled / invalidated 时撤下对应请求 |
 
@@ -96,7 +96,9 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
-| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, startNow?, trigger? }`；按 `startNow` 创建首个 assignment Run。旧客户端传入的 `titleAuto` 会被忽略 |
+| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, continuousRelay?, startNow?, trigger? }`；按 `startNow` 创建首个 assignment Run。旧客户端传入的 `titleAuto` 会被忽略 |
+| `transferPreview` | `(sourceTaskId: string) => Promise<IssueTransferPreview>` | 只读预览。成功时返回 `previewRevision`、运行状态、子单数量和待答标记。若来源过期且最新执行唯一，返回 `ok: false` 和 `latestTaskId`，由用户选择切换并重取预览 |
+| `transfer` | `(input: IssueTransferInput) => Promise<IssueTransferResult>` | 新建转接必须回传预览对应的 `sourceTaskId` 和 `previewRevision`。停止在途执行另需 `stopRunning` 确认。收到 `stalePreview` 时重新预览并清除停止确认。待答问卷和队列随事务转移，先处理问题再启动，手动停放仍需显式启动 |
 | `list` / `get` | | 读取 Issue 工作队列 |
 | `runs` / `comments` | `(issueId) => Promise<Run[] \| Comment[]>` | 读取执行历史与 Issue 时间线 |
 | `update` | `(id, patch: { priority?, labels?, dueDate?, status? }) => Promise<Issue \| null>` | 更新工作流状态、优先级、标签或截止日期 |
@@ -228,6 +230,14 @@ interface Task {
   attempt?: number              // 自动重试计数（仅 retryable 失败 +1，上限 2）
   roundsUsed?: number           // 委派已用轮数（全链共享预算记账）
   handoff?: string              // 交接备注（创建时填写，注入 prompt）
+  continuousRelay?: boolean     // 持续施工开关，独立于 Goal
+  relayProgress?: RelayProgress // 当前施工阶段、计划版本、需求修订和最近证据
+  relayPlans?: RelayPlanEntry[] // 当前执行登记的最近 50 版，原文随事件保存
+  relayControl?: 'pause' | 'stop' | 'enable' | 'resume'
+  relayIntent?: { runId, at, brief, start } // 已受理、尚未建单的接力
+  deliveryHandoff?: DeliveryHandoff // 子单可转移的处置权
+  deliveryTransferToTaskId?: string // 原负责人的处置权已经封存
+  deliveryIntegrationNeedsReview?: boolean // 来源与目标需重新核对
   continuesFrom?: string        // <continue> 接力来源任务（同 Issue 串行链）
   parked?: boolean              // 暂不启动：停在队列外等手动开始
   status: 'queued'|'running'|'done'|'failed'|'cancelled'
@@ -246,6 +256,14 @@ interface Task {
 ```
 
 上面四个调度身份字段不接受外部输入：`tasks:create`、`issues:create` 以及 sidecar 的对应方法带这些字段会被拒绝。`kind: 'user'` 的事件在任务有身份时带 `data.requestSpan = { id, opened?, leaderCapable? }`。IPC 通道与方法没有增减。
+
+#### 持续施工与转接
+
+宿主按同一 Issue 内的 `continuesFrom` 链建档，以根任务区分独立需求。普通追问的 `requestSpanId` 可变化，施工阶段在换队长时保持不变。主进程和 sidecar 复用 TaskStore。用户开启、领队明确登记计划或首次有效阶段接力会建立索引。仅换队长不打开持续施工开关。暂停和停止不授予重启许可。
+
+任务和事件日志是原始记录。`tasks/<rootTaskId>/relay.json` 是由宿主按事件位置增量维护的本地索引，缺失或结构损坏时可重建。`TaskStore.relayArchive(taskId)` 返回当前阶段入口、修订、决策、证据和未决事项。启动时从原文恢复，转接弹窗编辑的摘要不能覆盖用户修订。输入日志的 `data.relayOrigin` 区分首条输入、真实追问与宿主回灌，旧记录来源存疑时标注待核实。转接补充指令单独存入 `transfer.userInstruction`。
+
+交付保留原父单、原始派单与运行标识。转接后仅当前负责人本次领取的运行能审核，已合入成果不会重放。自动直合须核对审核时的源提交、目标分支和提交。若分支漂移、交付内容改变或只应用了部分文件，保留原工作树并要求核对余项。存在未决转接交付时，普通接力不能带走处置权。
 
 ### 2.2 TaskEvent（执行日志，追加写 events.jsonl）
 
@@ -432,7 +450,7 @@ settings.json                    # 设置
 - `create(input)` / `get(id)` / `list()` / `update(id, patch)` / `delete(id)`
 - `appendEvent(id, e): TaskEvent | null` — 分配 seq 并追加落盘，返回完整事件（含 seq）供 UI 推送
 - `readEvents(id, afterSeq=0, limit=5000)` — 增量读
-- `truncateEvents(id, toSeq)` — rewind 用截断（EventLog offset 索引）
+- `truncateEvents(id, toSeq)` — 存储层截断接口，检查点不调用（EventLog offset 索引）
 - `flushEvents(id)` / `flush()` — 结束写流 / 退出前全量落盘
 
 存储布局见 §2.6；底层 `event-log.ts` 持有 seq 与字节偏移索引，重启后从文件尾恢复 seq。
@@ -549,8 +567,13 @@ const scoped = bindTurn(events, turn)
 
 ```
 <round outcome="action|no_action|failed" reason="…"/>   // 每轮收尾自评，截获留痕后剥除（action=有新动作 / no_action=没有新动作 / failed=受阻）
-<continue start="auto|parked">下一阶段简报</continue>   // 阶段边界换新会话，简报自包含、为唯一携带物；须在回复末尾，缺省/写错按 parked
+<continue start="auto|parked" mode="phase">下一阶段简报</continue>
+<continue start="auto|parked" mode="context">同阶段续做简报</continue>
 ```
+
+接力标记放在回复末尾。文本的 start 缺失或写错时停放。MCP 工具 `agentdeck_handoff_phase` 要求明确填写 start。两种协议的 mode 都可省略，缺省按 phase 处理，非法值不建单。context 只适用于当前阶段未完、上下文达到紧张预警且本会话有可核验新进展的情形。后继沿用原阶段，先核对工作区、需求修订、未决交付和回执。
+
+`Task.relayMode` 表示进入当前执行的方式。`relayProgress.stageTaskId` 标识阶段入口，`stage` 是阶段序号。`sessionIndex` 从 1 起，计入转接。`handoffCount` 从 0 起，统计阶段接力和同阶段换会话，仅供展示和诊断。转接只增加会话序号。持续施工首阶段可以直接申报收官，缺失有效交接或收官声明时同阶段最多自动核对一次。
 
 提示词文案、注入顺序与「示例标记不可被复述解析」的约定见 [PROMPTS.md](PROMPTS.md)。
 
@@ -924,6 +947,49 @@ interface PendingConsultBatch {
 - `agentdeck_context` 返回增补 `consult` 块：`{ enabled, peers: [{ name, backend, role }], usedConsults?, maxConsultsPerTask?, remainingConsults?, activeConsults?: [{ consultId, targetName, targetBackend, status, rounds, canContinue }] }`。
 
 ---
+
+### 11.4 用户旁路与阶段审阅
+
+桌面主窗口使用 `bridge.relayReview`。类型见 `src/shared/relay-review.ts`。旧版 preload 未提供该入口时请重启更新后的客户端。每个调用返回 `{ ok: true, value, warning? }` 或 `{ ok: false, error }`。既有领队咨询仍走 `consults:*`。
+
+| 通道（均以 `relay-review:` 开头） | 范围与行为 |
+| --- | --- |
+| `overview` | 由顶层会话任务取得所属施工阶段、当前阶段入口、工作区外发开关、接收方和版本。转接和同阶段换会话保留阶段入口 |
+| `policy` | 提交任务、所见策略版本及外发布尔值，仅修改该工作区的旁路设置，默认关闭。修改后清除进行中的讨论 |
+| `preview` | 指定阶段、模型及版本和问题。可用同一讨论上一条已完成答复的 ID 续问。返回实际文本、接收方和一次性预览 ID，无网络请求 |
+| `ask`、`close` | 仅 `confirmed: true` 且当前权限和版本仍有效才发送预览。关闭未完成的请求会中止它，关闭已完成的讨论清除整条会话。窗口刷新、销毁时释放内存 |
+| `promote` | 仅完成的回答可经用户另行确认，提交编辑后的施工指令。主执行按原运行、请求跨度、需求、工作和计划版本复核。运行时发给当前队长，已完成或排队中的任务使用待发送队列。受理后仍需查看送达回执 |
+| `artifacts` | 任务与阶段入口定位计划和证据，返回版本、原始出处、缺口及当前或过期的批注 |
+| `detail`、`annotate` | 任务、阶段入口、成果 ID 及版本须完全匹配。原文从宿主记录按需读取，截图仅接受工作区内的栅格图片。保存批注另传去重 ID 与正文，旧反馈保留在原版本，不触发审批或发消息 |
+
+工作区策略独立保存在 `userData/relay-discussion-policy/`，按规范化路径区分。批注保存在 `userData/tasks/<rootTaskId>/relay-notes.json`，随根任务目录删除。旁路最多四轮，只使用队长或其显式咨询名单中有权限并绑定 API 预设与模型的纯文本接收方。不会向模型提供工具、工作区浏览能力、主会话 ID 或审批接口。发送前请核对预览中的自由文本与接收方，取消无法收回已发送的请求。
+
+### 11.5 桌面检查点
+
+`bridge.checkpoints` 是可选能力。契约见 `src/shared/checkpoints.ts`。仅允许主窗口主框架向最新的普通 Issue 顶层会话请求，目标路径、原文和文件快照由主进程解析。旧版 `tasks:rewind` 返回错误并保留日志。
+
+| 通道 | 输入及行为 |
+| --- | --- |
+| `checkpoints:list` | `{ taskId }`。列出回合、阶段和队员交付的稳定标识与证据缺口 |
+| `checkpoints:preview` | `{ taskId, checkpointId }`。返回有界对话摘要、文件及冲突、可用的差异、单列外部回执、操作限制和五分钟一次性确认令牌 `revision` |
+| `checkpoints:apply` | 在预览输入上追加 `revision` 与 `mode`。仅 `code` 另需非空且不重复的 `fileIds`。执行前重核任务、版本、交付和文件。部分失败也会报告已恢复的路径 |
+
+`session` 在同一 Issue 建立停放的同阶段会话，保留需求修订、请求跨度和防空转状态，分配独立执行段。`fork` 建立独立停放的 Issue 和家族，只取检查点对话，不拉取原会话的最新内容或后端会话标识。两者均不触发发送、执行或审批。确认成功的外部操作仍有防重放记录，结果未知时先核实。
+
+`code` 只恢复所选且有落盘证明的文件。主会话工具前后观测保存在任务私有目录的 `checkpoint-code` 下，队员交付证明保存在 Git 管理目录的 `agentdeck-checkpoint-deliveries` 下。归属不明、同一文件后来又被编辑、工作树换代或暂存冲突时拒绝覆盖。写入保留暂存区及其他路径，变更工作版本并作废旧 Git 快照。没有远程撤销功能。
+
+### 11.6 桌面对话预测
+
+`bridge.composerPrediction` 的契约见 `src/shared/composer-prediction.ts`。常规设置 `composerPrediction` 取 `off`、`local`（默认）或 `model`。旧 preload 没有此能力时沿用普通输入框。
+
+| 通道 | 输入及行为 |
+| --- | --- |
+| `composer-prediction:request` | 仅 `{ taskId, sourceRunId, requestId }`。主进程验证运行和最近可见回复，返回 `{ text, source: 'local' 或 'model' }` 或 `null` |
+| `composer-prediction:cancel` | 相同三字段精确取消原窗口的在途请求 |
+| `composer-prediction:policy` | `{ taskId }`。显示当前工作区、分诊师模型与接收地址、外发状态和短期版本 |
+| `composer-prediction:set-policy` | `{ taskId, revision, outbound }`。显式启用或撤销，工作区外发同意独立保存在用户数据目录的 `composer-prediction-policy` 下，接收方变更后需重新确认 |
+
+未同意时仅本地处理。模型从四类只读追问中选择。调用只含有限的可见回复与可辨认的用户输入，单段最多 640 字符，模型最多 48 个输出 token，响应上限 16 KiB，超时 2 秒。模型不接入工具和 CLI，不跟随重定向。没有可用候选时留空。Tab 写入可编辑草稿，Esc 忽略。采纳不会触发发送、审批、历史或施工档案写入。撤销同意不能收回已发送的内容，自由文本过滤不能识别所有秘密。
 
 ## 12. 统一监测器结构化事件与等待控制契约（M0–M7）
 

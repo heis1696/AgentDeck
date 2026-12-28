@@ -1258,8 +1258,8 @@ const MUTATIONS = [
     mutations: [
       {
         file: 'src/main/delegate.ts',
-        find: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue",
-        replace: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue"
+        find: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || c.deliveryHandoff || (c.status !== 'done' && c.status !== 'failed')) continue",
+        replace: "    for (const id of deliverIds) {\n      const c = store.get(id)\n      if (!c?.worktree || !c.workdir || c.deliveryHandoff || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue"
       },
       {
         file: 'src/main/delegate.ts',

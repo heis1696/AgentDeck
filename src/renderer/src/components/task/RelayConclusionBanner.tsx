@@ -8,10 +8,17 @@ export type RelayEndState = RelayConclusion['status'] | 'undeclared'
 
 export interface RelayConclusionBannerProps {
   state: RelayEndState
-  /** 当前收官所在棒次（从 1 计） */
+  /** 当前收官所在阶段（从 1 计） */
   stage: number
-  /** 接力链总棒数 */
+  /** 接力链总阶段数 */
   totalStages: number
+  /** 当前会话序（从 1 计，含转接） */
+  sessionIndex?: number
+  /** 总会话数 */
+  totalSessions?: number
+  /** 已接力次数（阶段及上下文接力，不含转接） */
+  handoffCount?: number
+  continuousRelay?: boolean
   conclusion?: RelayConclusion
   /** 家族顶层 Issue 工作流状态（all_done 态用于「标记 Issue 完成」/已归档切换） */
   issueStatus?: IssueStatus
@@ -41,14 +48,26 @@ function buildCopy(
   state: RelayEndState,
   stage: number,
   totalStages: number,
-  conclusion?: RelayConclusion
+  conclusion?: RelayConclusion,
+  sessionIndex?: number,
+  totalSessions?: number,
+  handoffCount?: number
 ): RelayEndCopy {
+  const sessionMeta = [
+    sessionIndex != null ? `会话 ${sessionIndex}` : '',
+    handoffCount != null ? `已接力 ${handoffCount} 次` : ''
+  ].filter(Boolean).join(' · ')
   switch (state) {
     case 'all_done':
       return {
         badge: '全部施工完成',
         title: '接力链全部阶段已收官',
-        meta: `共 ${totalStages} 棒${conclusion?.declaredAt ? ` · ${fmtTime(conclusion.declaredAt)}` : ''}`,
+        meta: [
+          `共 ${totalStages} 阶段`,
+          totalSessions && totalSessions > totalStages ? `${totalSessions} 会话` : '',
+          handoffCount != null ? `已接力 ${handoffCount} 次` : '',
+          conclusion?.declaredAt ? fmtTime(conclusion.declaredAt) : ''
+        ].filter(Boolean).join(' · '),
         summary: conclusion?.summary,
         phaseLabel: '已完成阶段',
         phases: conclusion?.completedPhases,
@@ -58,8 +77,8 @@ function buildCopy(
     case 'paused':
       return {
         badge: '施工暂止',
-        title: `暂止于第 ${stage} 棒 · 等待确认后续`,
-        meta: `${stage} / ${totalStages} 棒`,
+        title: `暂止于第 ${stage} 阶段 · 等待确认后续`,
+        meta: [`${stage} / ${totalStages} 阶段`, sessionMeta].filter(Boolean).join(' · '),
         summary: conclusion?.summary,
         phaseLabel: '剩余阶段',
         phases: conclusion?.remainingPhases,
@@ -69,7 +88,8 @@ function buildCopy(
     case 'blocked':
       return {
         badge: '施工受阻',
-        title: `受阻于第 ${stage} 棒 · 仍有未完成阶段`,
+        title: `受阻于第 ${stage} 阶段 · 仍有未完成阶段`,
+        ...(sessionMeta ? { meta: sessionMeta } : {}),
         summary: conclusion?.summary,
         phaseLabel: '剩余阶段',
         phases: conclusion?.remainingPhases,
@@ -79,7 +99,8 @@ function buildCopy(
     case 'undeclared':
       return {
         badge: '未声明是否完工',
-        title: `第 ${stage} 棒已结束，但未收到整单收官结论`,
+        title: `第 ${stage} 阶段已结束，但未收到整单收官结论`,
+        ...(sessionMeta ? { meta: sessionMeta } : {}),
         summary: UNDECLARED_SUMMARY,
         phaseKind: 'rem'
       }
@@ -95,6 +116,10 @@ export function RelayConclusionBanner({
   state,
   stage,
   totalStages,
+  sessionIndex,
+  totalSessions,
+  handoffCount,
+  continuousRelay: _continuousRelay,
   conclusion,
   issueStatus,
   busy = false,
@@ -103,7 +128,7 @@ export function RelayConclusionBanner({
   onFocusComposer,
   onCheckRemaining
 }: RelayConclusionBannerProps) {
-  const copy = buildCopy(state, stage, totalStages, conclusion)
+  const copy = buildCopy(state, stage, totalStages, conclusion, sessionIndex, totalSessions, handoffCount)
 
   const badgeIcon = state === 'all_done'
     ? <CheckCircle2 size={12} aria-hidden="true" />

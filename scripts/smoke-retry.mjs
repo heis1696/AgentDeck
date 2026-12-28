@@ -124,6 +124,25 @@ await wait(350)
 ok(c4.ok && store.get(t4.id).status === 'cancelled', '退避中的自动重试可取消且保持 cancelled')
 ok(cancellable.getResumes().length === 1, '取消后退避定时器未再次启动 provider')
 
+// A transfer or a manual park during backoff invalidates the scheduled retry.
+for (const mode of ['transfer', 'park']) {
+  const backend = makeBackend('backoff-' + mode, [{ fail: 'Error: 429 Too Many Requests' }, { ok: 'must not run' }])
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
+  const leader = store.create({ title: 'old leader', prompt: 'p', workdir: '', backend: backend.id, parked: true })
+  store.update(leader.id, { status: 'failed' })
+  const child = store.create({ title: 'old worker', prompt: 'p', workdir: '', backend: backend.id, parentTaskId: leader.id })
+  runner.enqueue(child)
+  await waitFor(store, child.id)
+  ok(runner.hasPendingRetry(child.id), mode + ' retry timer pending')
+  if (mode === 'transfer') {
+    const successor = store.create({ title: 'new leader', prompt: 'p', workdir: '', backend: backend.id, continuesFrom: leader.id, parked: true })
+    store.update(successor.id, { transfer: { fromTaskId: leader.id } })
+  } else store.update(child.id, { parked: true })
+  await wait(400)
+  ok(store.get(child.id).status === 'failed' && backend.getResumes().length === 1 && !runner.hasPendingRetry(child.id), mode + ' prevents backoff retry')
+  await runner.shutdown()
+}
+
 await Promise.all([r1.shutdown(), r2.shutdown(), r3.shutdown(), r4.shutdown()])
 
 // 用例 5：已有模型输出进展的瞬态失败在带 sessionId 续跑时只发精简续跑指令，不重复塞完整首轮 prompt

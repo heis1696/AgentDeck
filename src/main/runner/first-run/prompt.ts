@@ -5,6 +5,7 @@ import type { AgentBackend } from '../../backends/types'
 import type { RunClaim } from '../../execution/identity'
 import { runCondition } from '../../execution/identity'
 import { buildForkSnapshotContext } from '../../fork'
+import { relayBrief } from '../../relay-brief'
 import { isContinuousRelayTask } from '../../handoff'
 import { continuousRelayCue, buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildFamilyNotesBlock, buildRelayOriginContextBlock, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE } from '../../prompts'
 import type { TurnHostContext } from '../turn-host'
@@ -96,9 +97,13 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
         ? buildMcpContinueBlock(hostCtx.canConcludeRelay, !!ports.familyNotesPort && hostCtx.familyNotePermission === 'manage')
         : CONTINUE_BLOCK
       assembled = `${assembled}\n\n${protocol}`
-      if (isContinuousRelayTask(task)) assembled = `${assembled}\n\n${continuousRelayCue(hostCtx.transport)}`
+      if (isContinuousRelayTask(task) && task.relayControl !== 'stop' && task.relayControl !== 'pause') assembled = `${assembled}\n\n${continuousRelayCue(hostCtx.transport)}`
     }
-    if (!isWorker && task.continuesFrom) {
+    if (!isWorker && !task.checkpointOrigin && (task.continuesFrom || (task.relayProgress && task.eventCount))) {
+      const archive = ports.store.relayArchive?.(taskId)
+      if (archive) assembled += '\n\n' + relayBrief(archive, true)
+    }
+    if (!isWorker && !task.checkpointOrigin && task.continuesFrom) {
       const receiveCue = hostCtx.transport === 'mcp' ? MCP_HANDOFF_RECEIVE_CUE : HANDOFF_RECEIVE_CUE
       assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : receiveCue}`
       if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
@@ -125,7 +130,7 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
   }
   const sourceTask = task.forkedFromTaskId ? ports.store.get(task.forkedFromTaskId) : undefined
   const sourceLabel = sourceTask?.title || task.forkedFromIssueId || task.forkedFromTaskId || '原任务'
-  const isFreshForkLaunch = !!task.forkedFromTaskId && !task.sessionId
+  const isFreshForkLaunch = !task.checkpointOrigin && !!task.forkedFromTaskId && !task.sessionId
   const wantNativeFork = isFreshForkLaunch && !!task.forkFromSessionId && backend.supportsFork === true
   const buildSnapshotTaskPrompt = () => {
     const sourceEvents = task.forkedFromTaskId ? ports.store.readEvents(task.forkedFromTaskId) : []

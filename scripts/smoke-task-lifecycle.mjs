@@ -31,13 +31,33 @@ try {
   const outfile = path.join(temp, 'bundle.cjs')
   await build({
     stdin: {
-      contents: "export { TaskStore } from './src/main/store'\nexport { registerTaskIpc } from './src/main/ipc/tasks'\nexport { Scheduler } from './src/main/scheduler'\nexport { sweepExpiredIssues } from './src/main/retention'\nexport { registerMeetingIpc } from './src/main/ipc/meetings'\nexport { deleteMeetingTasks } from './src/main/meeting-task-delete'\nexport { TaskService } from './src/main/task-service'\nexport { createWorktree } from './src/main/git'",
+      contents: "export { TaskStore } from './src/main/store'\nexport { registerTaskIpc } from './src/main/ipc/tasks'\nexport { Scheduler } from './src/main/scheduler'\nexport { sweepExpiredIssues } from './src/main/retention'\nexport { registerMeetingIpc } from './src/main/ipc/meetings'\nexport { deleteMeetingTasks } from './src/main/meeting-task-delete'\nexport { TaskService } from './src/main/task-service'\nexport { createWorktree } from './src/main/git'\nexport { hasPendingRelayInput, transferredWorkerIds } from './src/main/relay-safety'",
       resolveDir: root,
       loader: 'ts'
     },
     outfile, bundle: true, platform: 'node', format: 'cjs', plugins: [electronStub], logLevel: 'silent'
   })
-  const { TaskStore, registerTaskIpc, Scheduler, sweepExpiredIssues, registerMeetingIpc, deleteMeetingTasks, TaskService, createWorktree } = createRequire(import.meta.url)(outfile)
+  const { TaskStore, registerTaskIpc, Scheduler, sweepExpiredIssues, registerMeetingIpc, deleteMeetingTasks, TaskService, createWorktree,
+    hasPendingRelayInput, transferredWorkerIds } = createRequire(import.meta.url)(outfile)
+
+  check(hasPendingRelayInput({ pendingQuestion: { status: 'pending' } })
+    && hasPendingRelayInput({ pendingFollowUps: [{ id: 'queued' }] })
+    && !hasPendingRelayInput({ pendingQuestion: { status: 'answered' }, pendingFollowUps: [] }),
+    '待答或待发输入受保护，已答且队列为空时解除保护')
+  const team = [
+    { id: 'grandchild', parentTaskId: 'worker' },
+    { id: 'worker', parentTaskId: 'leader' },
+    { id: 'leader' },
+    { id: 'next', continuesFrom: 'leader' },
+    { id: 'newWorker', parentTaskId: 'next' }
+  ]
+  check(transferredWorkerIds(team).size === 0, '普通接力不作队长转接处理')
+  for (const status of ['queued', 'running', 'failed', 'cancelled']) {
+    const snapshot = team.map(t => t.id === 'next' ? { ...t, status, transfer: { fromTaskId: 'leader' } } : t)
+    const retired = transferredWorkerIds(snapshot)
+    check(retired.size === 2 && retired.has('worker') && retired.has('grandchild'),
+      `换队长后仅旧团队的子孙失去执行权，后继状态 ${status}`)
+  }
 
   const fixture = (hooks = {}) => {
     handlers.clear()

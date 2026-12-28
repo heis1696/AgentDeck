@@ -73,7 +73,7 @@ export async function beginFollowUpRun(
       ports.recordChildDispatchAttempt(claimed, runId, 'followup', { followUpOrigin: opts?.origin })
     }
     failReasonPrefix = '续聊日志持久化失败'
-    ports.recordUser(taskId, message, runCondition(claim), userSpanStamp)
+    ports.recordUser(taskId, message, runCondition(claim), userSpanStamp, opts?.origin ?? 'system')
     failReasonPrefix = '续聊启动失败'
     ports.pushTask(taskId)
     return { claim, runFeedbackState: feedback, reservedTicket }

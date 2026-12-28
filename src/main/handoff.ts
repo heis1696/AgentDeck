@@ -1,3 +1,5 @@
+import { relayHold } from './relay-gate'
+import { transferredWorkerIds } from './relay-safety'
 import type { Task, TaskEvent } from '../shared/types'
 import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
 import type { ProcessProbe } from './persistence'
@@ -23,12 +25,12 @@ export function taskIdentity(task: Task): TaskExpectation {
  * started, moved or was parked in between keeps its newer state and this
  * start reports failure instead of clobbering it.
  */
-export function prepareManualTaskStart(store: Pick<TaskStore, 'get' | 'updateIf'>, taskId: string): Task | null {
+export function prepareManualTaskStart(store: Pick<TaskStore, 'get' | 'updateIf'> & Partial<Pick<TaskStore, 'list'>>, taskId: string): Task | null {
   const task = store.get(taskId)
   if (!task || task.status !== 'queued') return null
   // 建单门禁未释放的子单不可手动启动：这里只清 parked，清不了门禁——放行只会造出
   // 「看似已启动、调度器却永不可见」的假入口，处置提示统一在 IPC 层给
-  if (task.dispatchHold === true) return null
+  if (task.dispatchHold === true || relayHold(store.list?.() ?? [task], taskId)) return null
   const started = store.updateIf(taskId, { ...taskIdentity(task), parked: task.parked }, {
     parked: undefined,
     ...(task.continuesFrom ? { manualStartConfirmedAt: Date.now() } : {})
@@ -48,17 +50,19 @@ export function isContinuousRelayTask(task: Task): boolean {
     && !task.meetingId && !task.council && !task.consult && !task.officeAgentId
 }
 
-export function repeatsHandoffPhase(source: Pick<Task, 'continuesFrom' | 'prompt'>, brief: string): boolean {
-  if (!source.continuesFrom) return false
+export function repeatsHandoffPhase(source: Pick<Task, 'continuesFrom' | 'prompt' | 'goalId'>, brief: string, stagePrompt?: string): boolean {
+  if (source.goalId && !source.continuesFrom) return false
   const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/g, ' ')
-  if (normalize(source.prompt) === normalize(brief)) return true
-  const current = phaseKey(source.prompt)
-  return current !== undefined && current === phaseKey(brief)
+  const target = phaseKey(brief)
+  const repeats = (prompt: string) => normalize(prompt) === normalize(brief)
+    || (target !== undefined && target === phaseKey(prompt))
+  return repeats(source.prompt) || (!!stagePrompt && repeats(stagePrompt))
 }
 
 /** One non-cancelled successor per source, irrespective of wording changes. */
 export function findHandoffSuccessor(tasks: readonly Task[], source: Pick<Task, 'id' | 'issueId'>): Task | undefined {
-  return tasks.find((task) => task.issueId === source.issueId && task.continuesFrom === source.id && task.status !== 'cancelled')
+  return tasks.find((task) => task.issueId === source.issueId && task.continuesFrom === source.id
+    && (task.status !== 'cancelled' || task.relayControl === 'pause' || task.relayControl === 'stop'))
 }
 
 // ---- 启动对账（应用重启后的僵尸运行与遗留排队） ----
@@ -194,6 +198,7 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
   const deferredDispatch: Task[] = []
   for (const stale of store.list().filter((task) => task.status === 'queued' && !task.parked && task.dispatchHold !== true)) {
     const captured: TaskExpectation = { ...taskIdentity(stale), parked: stale.parked }
+    if (relayHold(store.list(), stale.id) && !stale.parentTaskId) continue
     const park = !!(stale.goalId || stale.parentTaskId)
     const committed = store.transaction((tx) => {
       const task = tx.update(stale.id, park ? { parked: true } : {}, captured)
@@ -224,6 +229,13 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
   const holdingResumed: Task[] = []
   const holdingTerminated: Task[] = []
   for (const stale of store.list().filter((task) => task.dispatchHold === true && task.status === 'queued')) {
+    if (transferredWorkerIds(store.list()).has(stale.id)) {
+      if (!stale.parked) {
+        const parked = store.transaction((tx) => tx.update(stale.id, { parked: true }, { ...taskIdentity(stale), parked: stale.parked, dispatchHold: true }))
+        if (parked) notifyTaskChanged(parked)
+      }
+      continue
+    }
     // 单个子单的核实/落盘异常按单捕获，绝不中断整个启动对账（对账跑在窗口/IPC 建立
     // 之前，任何未捕获异常都会打死启动）：核实异常与核实不通过同归具名终态。
     try {
@@ -245,6 +257,7 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
           }
         }
       }
+      if (transferredWorkerIds(store.list()).has(stale.id)) continue
       const committed = store.transaction((tx) => {
         if (unverifiable) {
           const task = tx.update(stale.id, {

@@ -26,7 +26,7 @@ import {
   drainTurnActionInbox
 } from '../execution/feedback-store'
 import { type McpActiveReportEntry, type McpTurnActionSnapshot, type McpRunBinding, type ActiveRunEntry, stateOf } from './types'
-import { AGENTDECK_MCP_SERVER_NAME, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
+import { AGENTDECK_MCP_SERVER_NAME, AGENTDECK_MCP_TOOLS, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
 import { asRecord } from './args'
 import { buildToolDefinitions } from './definitions'
 import { executeToolCall } from './execute'
@@ -63,6 +63,13 @@ export class McpDelegationServer {
   private baseUrl: string | null = null
   private readonly runsByToken = new Map<string, ActiveRunEntry>()
   private readonly tokenByTaskId = new Map<string, string>()
+  private readonly deliveryTools = new WeakMap<ActiveRunEntry, ReturnType<typeof buildToolDefinitions>>()
+
+  private toolsFor(entry: ActiveRunEntry) {
+    const current = buildToolDefinitions(entry)
+    const names = new Set(current.map(tool => tool.name))
+    return [...current, ...(this.deliveryTools.get(entry) ?? []).filter(tool => !names.has(tool.name))]
+  }
 
   /** 惰性启动 loopback HTTP 监听，返回 MCP 端点 URL（http://127.0.0.1:<port>/mcp） */
   async ensureStarted(): Promise<string> {
@@ -113,7 +120,9 @@ export class McpDelegationServer {
     const initialDynamicRoster = (!!binding.teamEvolution || initialSnap.canBorrow === true) && initialSnap.roleKind === 'leader'
     const initialHasInvestigation = (initialSnap.hasInvestigateTool ?? initialSnap.canInvestigate) && initialSubordinates.length > 0
     const initialCanBorrowTool = (initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && initialSnap.canBorrow === true
-    const initialHasFeedbackCapability =
+    const hasTransferredReports = (initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo')
+      && !!binding.feedbackState?.registry.listReviewableDelegates().length
+    const initialHasFeedbackCapability = hasTransferredReports ||
       (initialSnap.roleKind === 'leader' && initialSubordinates.length > 0)
       || initialHasConsultFeedback
       || ((initialSnap.roleKind === 'leader' || initialSnap.roleKind === 'solo') && (
@@ -139,9 +148,17 @@ export class McpDelegationServer {
       active: true,
       fallbackState: createRunFeedbackState(binding.taskId, binding.runId)
     }
+    if (hasTransferredReports && (initialSnap.roleKind !== 'leader' || !initialSubordinates.length)) {
+      // Derive the normal schemas once without granting a synthetic dispatch target.
+      const shadow: ActiveRunEntry = { ...entry, initialHasFeedbackCapability: true,
+        initialSubordinates: [{ id: '__delivery__', name: '__delivery__', backend: '__delivery__' }],
+        binding: { ...binding, getContextSnapshot: () => ({ ...initialSnap, roleKind: 'leader' as const }) } }
+      this.deliveryTools.set(entry, buildToolDefinitions(shadow).filter(tool =>
+        tool.name === AGENTDECK_MCP_TOOLS.submitReview || tool.name === AGENTDECK_MCP_TOOLS.readReport))
+    }
     this.runsByToken.set(token, entry)
     this.tokenByTaskId.set(binding.taskId, token)
-    return { serverName: AGENTDECK_MCP_SERVER_NAME, url, token, toolNames: buildToolDefinitions(entry).map((t) => t.name) }
+    return { serverName: AGENTDECK_MCP_SERVER_NAME, url, token, toolNames: this.toolsFor(entry).map((t) => t.name) }
   }
 
   /**
@@ -155,7 +172,7 @@ export class McpDelegationServer {
       existing.binding = binding
       existing.active = true
       existing.fallbackState = createRunFeedbackState(binding.taskId, binding.runId)
-      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: buildToolDefinitions(existing).map((t) => t.name) }
+      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: this.toolsFor(existing).map((t) => t.name) }
     }
     return this.registerRun(binding)
   }
@@ -423,7 +440,7 @@ export class McpDelegationServer {
         return { jsonrpc: '2.0', id, result: {} }
 
       case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: buildToolDefinitions(entry) } }
+        return { jsonrpc: '2.0', id, result: { tools: this.toolsFor(entry) } }
 
       case 'resources/list':
         return { jsonrpc: '2.0', id, result: { resources: [] } }

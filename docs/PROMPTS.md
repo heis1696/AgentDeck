@@ -32,7 +32,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 1. 普通正文使用 `【任务】` 标头。仅当有 `parentTaskId` 且正文以 `【只读协作约定】` 或 `【子任务指令】` 加换行开头时，沿用已有标头，不再套 `【任务】`。原生系统提示后端直接发送正文，fallback + MCP 前置 `buildFallbackMcpBrief`，fallback + Prompt 通过 `buildAgentPrompt` 注入身份。`buildUserRulesSection` 按角色注入用户定义的全局与工作区开发规则。
 2. `handoffNoteBlock`：有指派交接备注时
 3. 具备领队资格且有可用队员时，MCP 使用 `buildMcpDelegationBlock`，文本协议使用 `buildDelegationBlock`。
-4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。开启持续施工的任务再追加 `continuousRelayCue(transport)`，首阶段也可申报收官。
+4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。两种通道均支持可选接力类型 `mode`（缺省不写字段 = 旧 phase 行为：当前阶段完成且下一阶段明确才交接；`context` = 本阶段未完且上下文确实紧张时同阶段换会话续做，不计完工——宿主判断「上下文紧张」沿用现有 `contextAlertTier` critical 档，不新增阈值）。非法/歧义 `mode` 两个通道都明确拒绝，绝不静默降级推进阶段。开启持续施工的任务再追加 `continuousRelayCue(transport)`，首阶段也可申报收官。
 5. 后继任务按通道追加 `MCP_HANDOFF_RECEIVE_CUE` 或 `HANDOFF_RECEIVE_CUE`，用户手动确认时追加 `HANDOFF_START_CONFIRMED_CUE`。转交任务保留自己的接收提示。
 6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）、`resolveConsultMode`（兼容旧 `consultEnabled`）与 `explicitConsultantsOnly`（新版 `ConsultService` 挂载时仅认显式 `Agent.consultants`）过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
@@ -55,6 +55,12 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 **家族临时备注**：顶层负责人可管理，委派子单（含有下属的子单）、办公室、脑内会议和 1v1 专项咨询子单只读，未挂端口时不提供工具。子单仍接收备注，需共享的发现写入交付报告。队长默认不写、常规推进不写；分阶段/接力任务初期定好施工步骤与阶段边界后，可按需锚定完整施工路线和关键施工细节，防止各棒偏离主线，阶段推进后可更新；也可在回灌中按需提炼跨阶段或跨派单必须遵守的新约定、关键契约或接口发现。常规及预算收尾的 `buildMcpReportFeedback` 只对具有管理权限且已挂端口的会话在自评步骤提示此选项，严禁写执行流水账。单条上限由 `FAMILY_NOTE_MAX_CHARS`（2000 字）同源声明在 Host Framing、`MCP_CONTINUE_BLOCK` 与 MCP 工具 schema（含 `maxLength`），写入口超长直接硬拒写（返回 `invalid-input` 与实际/上限字数，绝不静默截断），引导详尽长方案落仓库文档或在备注按阶段拆条；首条注入块与运行中增量块共用 `FAMILY_NOTES_INJECT_MAX_CHARS`（8000 字）总预算。
 
+#### 施工档案与接手
+
+`prompts/handoff.ts` 和 `prompts/host.ts` 声明计划登记协议。MCP 工具 `agentdeck_register_relay_plan` 接收 `plan`、`reason` 和可选的 `nextStep`。文本通道使用独立行的 `<relay-plan reason="…" nextStep="…">计划与验收</relay-plan>`。两者通过 `relay-plan.ts` 复核运行归属、待处理输入与用户控制后登记。文本通道在同轮接力和收官前处理计划。仅登记不会额外发起一次模型调用。
+
+`runner/first-run/prompt.ts` 在接力、转接和有记录的重启时注入 `relayBrief`。用户明确修订优先，首棒原文补足未变约束。接手者先核实未验证的改动和交付归属。历史模型输出只提供线索，原审批不产生新授权。超长摘要通过任务 ID、事件号或阶段入口定位原文。转接首轮直接读取本阶段入口，避免对上一任摘要反复压缩。
+
 ### 2.2 后续回合（`sendTurn` / `followUp`）
 
 | 时机 | 文案 |
@@ -74,8 +80,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `roomSpeechPrompt`（以 `meetingPriority` 开头；用户议题、关注点、担心点与材料路径放 `【用户要求】` 段，历史发言与共用文档经 `meetingData` 引用包裹；用户插话、用户改动、本人没生效的操作各有独立段；见 §3.1） |
 | 用户普通续聊（领队且有队员） | `buildFollowUpDispatchAnchor`：`【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。` 追加在用户消息尾部（历史派单恢复提示、迟到调查、家族备注增量之后），不进 system prompt；时间线用户原文与待发送队列正文不含该文本。详见下方「续聊重评锚点」。 |
-| 持续施工阶段结束时既没接力也没收官 | `continuousRelayCheckCue(transport)`，每次运行最多一次。此时委派收尾已完成，只受理接力、收官和提问；已有后继、已收官、等待用户选择、已有待发送追问、接力被拒或达到回灌上限时不发。 |
-| 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
+| 持续施工阶段结束时既没接力也没收官 | `continuousRelayCheckCue(transport)`，每个阶段最多一次，同阶段换会话、转接及重启保留核对标记。此时委派收尾已完成，只受理接力、收官和提问；已有后继、已收官、等待用户选择、已有待发送追问、接力被拒或达到回灌上限时不发。核对给出三选一：阶段接力（缺省 mode）/ 同阶段上下文接力（mode="context"，本阶段未完且上下文确实紧张）/ 收官申报。 |
+| 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice`。人工入口同样先判断：当前阶段验收通过才走缺省阶段接力，本阶段未完且上下文确实紧张才改 context 同阶段换会话；不能借接力跳过验收、等待或审批。 |
 | MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
 
 **续聊重评锚点（A1）与领队分工原则（A2）**
@@ -161,7 +167,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `<review of="#单号" verdict="pass\|fail" note="…"/>` | `parseReviews` | 单号只在本条汇报内有效；verdict 只认 pass/fail |
 | `<consult to="队长名" …>问题</consult>` | `parseConsults` | 兼容 Prompt 协议标记（无 `ConsultService` 时沿用旧版非直属非 dsh 队长判据，办公室会话深度 ≥1 不再转咨询）；新版 Consult 2.0 挂接 `ConsultService` 时经 `resolveConsultTargets(..., { explicitOnly: true })` 严格只认 `Agent.consultants` 显式配置（不限队长头衔、允许与 `subordinates` 重叠、支持领队与单兵发起，排除自身与系统内置 Agent）。MCP 通道工具名保持 `agentdeck_consult_captain`，入参 `{ to, prompt, reason?, consultId?, thinking? }`，由 `agentdeck_context.consult` 暴露 `peers`、预算与 `activeConsults`（含 `canContinue`） |
 | `<investigate to="队员名" …>指令</investigate>` | `parseInvestigates` | 只在会议发言里教，且只对名下有队员的发言人教；**运行时只在 `meetingTurn` 回合受理**（见 §2.3） |
-| `<continue start="auto\|parked">简报</continue>` | `parseContinue` | 末尾锚定为主（起点取末尾闭合标签之前的**最后一个**开标记，标记后只允许空白）；缺省/写错按 parked；与示例指纹同源的简报视为复述。「什么时候用」列表以**收尾前主动性检查**开头：每完成一个阶段、收尾之前先主动检查有无后续阶段（原文分阶段描述、提到的计划文档、简报阶段号），有明确后续阶段才在收尾回复末行交接并写明阶段号，没有或原文未分阶段就正常收尾——判断必须主动做，结论仍保守（拿不准不接力，主动检查不等于鼓励接力） |
+| `<continue start="auto\|parked" mode="phase\|context">简报</continue>` | `parseContinue` | 末尾锚定为主（起点取末尾闭合标签之前的**最后一个**开标记，标记后只允许空白）；缺省/写错按 parked；`mode` 可选：缺省不写字段保持旧 phase 行为（阶段接力，升级进入下一阶段），`mode="context"`=同阶段上下文接力（本阶段未完且上下文确实紧张时同一阶段换会话续做，不计完工，简报须写明剩余事项）；`mode` 写了但取值非法、漏引号或重复出现（歧义）→ **整条标记作废**，绝不静默降级成阶段接力（MCP 通道同规则，`agentdeck_handoff_phase` 具名回执拒绝）。两种 mode 都不能绕过空转说明、等待用户、审批、暂停或手动停放。与示例指纹同源的简报视为复述。「什么时候用」列表以**收尾前主动性检查**开头：每完成一个阶段、收尾之前先主动检查有无后续阶段（原文分阶段描述、提到的计划文档、简报阶段号），有明确后续阶段才在收尾回复末行交接并写明阶段号，没有或原文未分阶段就正常收尾——判断必须主动做，结论仍保守（拿不准不接力，主动检查不等于鼓励接力） |
 | 会议发言数据块 `<meeting-data>{…}</meeting-data>`（长文放 `<meeting-report title="…">`） | 拆分 `splitMeetingSpeech`（`shared/meeting-room.ts`，界面与主进程共用）+ 解析 `parseSpeechData` / 校验 `applyMemberOps`（`meeting-room-doc.ts`） | 只认全文最后一块且其后无内容。缺失或坏 JSON：正文照发、操作不生效、记一条说明并在下次告诉他（提问段缺数据取正文第一句作问题）。骨架 `MEETING_DATA_SKELETON` / `QUESTION_DATA_SKELETON` 为合法空实例，示例不用 `\|` 占位符 |
 | checkpoint JSON（`GOAL_BLOCK`） | `parseCheckpoint` | 围栏块**从后往前**尝试；停止条件按原文子串识别 |
 
@@ -194,7 +200,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 回灌界 | 结果原文整段进回灌正文的上限（`REPORT_INLINE_MAX` = 2000 字） |
 | 拒单 | 派单没有建成子任务；回灌里以「没有被执行」具名说明 |
 | 推进 | 目标模式的一次执行（第 N 次推进） |
-| 接力 | 阶段边界用 `<continue>` 把工作交给新会话 |
+| 接力 | 阶段边界用 `<continue>` 把工作交给新会话（本阶段未完且上下文确实紧张时带 `mode="context"` 同阶段换会话续做，不计完工） |
 | 办公室会话 | 队长的长期会话，只用于会议发言与咨询应答 |
 
 ## 5. 措辞约定
@@ -213,6 +219,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 - 委派：`【系统】队员执行结果汇报：`、`没有被执行`、`不存在「在途」`、`— 全文入口 —`、`Issue 评论「队员报告全文`、`以下是队员总结（非全文）`、`预算收尾`、`不要再输出派发标记`、`审核结论`、`<review of=`、`派单拒绝`、`可咨询的队长`、`<consult`、`只读协作约定`、`不要修改、创建或删除文件`、`原文超回灌界不进正文`、`总结轮未产出`、`总结仍超长`、`交接备注`、`咨询回复`、机制说明的固定子串（`不是你的子例程`、`单向一次性`、`回灌有界`、`另一个 agent`、`同一份上下文里的临时代劳`）；稀疏建树的固定子串（协议小节标题 `【稀疏建树（可选）】` 与属性示意 `sparse="目录1/子目录,目录2"`——红线：全文只许语法行一张完整 `<delegate>`，小节里不得出现第二个标记字样或带尖括号的完整标签；失败回灌 `本单稀疏检出范围：`）；提前失败回报的固定子串（消息头 `【系统】部分派单提前失败回报（其余派单尚未全部结束）：`——smoke-delegate / smoke-mcp-delegation 的假领队据此识别提前回报回合；在途单通知标题 `【尚未汇总的其它派单（共`、防误解句 `切勿误以为本轮已全部结束`、防提前总结句 `请勿现在输出最终任务总结`、无需重派句 `并未丢失、也无需重派`）；runner/delegate 里的拒因原文（`不在你的队员名单里`、`防环拒单`、`委派层级已达上限`、`全链委派轮数预算已耗尽`、`worktree 建立失败，请稍后重派`、`标记残缺`、`按字面独立受理` 等）
 - 接力：`【阶段接力` 标题前缀（smoke-runner 据此切分首条消息）、示例指纹 `阶段2：按 docs/plan.md §3 实现模型选择 UI；阶段1 已完成数据管道（commit 09a47a4`（与 `delegate.ts` 的 `CONTINUE_EXAMPLE_FINGERPRINT` 逐字联动）、`【系统·接力接收】`、`【系统·手动启动确认】`、收尾前主动性检查子串 `先主动检查是否还有后续阶段`（smoke 钉住它在保守默认句 `阶段进行中、拿不准要不要切会话` 之前）与两种处置子串 `有明确后续阶段，就在收尾回复的最后一行交接` / `没有后续阶段、或任务原文根本没提分阶段，就正常收尾，不输出任何标记`
+- 接力 mode（`scripts/smoke-relay-mode.mjs`）：CONTINUE_BLOCK 写法行 `mode 属性可选` 与拒绝语义 `整条标记作废、不产生任何接力，绝不会按阶段接力处理`、接收指令核对子串 `开工前先核对工作区实际状态`、同阶段后继子串 `不要当作新阶段重开`、MCP 块 `mode: "context"`、MCP 工具成功反馈区分 `同阶段上下文接力已登记` 与 `阶段接力已登记`、工具 schema `enum: ['phase', 'context']`；全块仍只有带指纹示例一处 `<continue` 开标记
 - 会议：`会议优先`、`【系统·会议·点子会·…】`/`【系统·会议·评审会·…】` 段标题（假后端据此识别段）、`【用户要求】`、`【此前的发言】`/`【上次之后的新发言】`、`【用户刚说的话（先回应）】`、`【用户改了什么】`、`【你上次没生效的操作】`、`只读调查`、`调查结果`、`表态标记`
 - 目标：`自动续轮`
 - 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`默认不写`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`

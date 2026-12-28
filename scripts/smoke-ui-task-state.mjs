@@ -271,7 +271,7 @@ const pendingTray = () => byQuery('.wb-pending-tray')
 const trayItems = () => [...container.querySelectorAll('.wb-pending-item')]
 const trayStatus = () => byQuery('.wb-pending-status')?.textContent ?? ''
 const sendLaterBtn = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.includes('完成后发送'))
-const sendNowBtn = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.includes('立即发送'))
+const sendNowBtn = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.includes('停止并发送'))
 const traySendButtons = () => [...container.querySelectorAll('.wb-pending-send-now')]
 const trayEditBtn = () => [...container.querySelectorAll('.wb-pending-icon-btn')].find((node) => node.getAttribute('aria-label') === '编辑待发送内容')
 const trayRemoveBtn = () => [...container.querySelectorAll('.wb-pending-icon-btn')].find((node) => node.getAttribute('aria-label') === '移除这条待发送')
@@ -285,7 +285,7 @@ section('待发送托盘：运行中 Enter 入队、Ctrl+Enter 立即发送、�
   await typeInto(followBox(), '等待本轮结束后的追问')
   ok(sendingHint()?.textContent?.trim() === '执行中', '运行中 .followup-hint .is-live 仍精确显示「执行中」（快捷键提示不污染该节点）')
   ok(!!byQuery('.wb-compose-running-tip'), '运行中快捷键提示挂在 .is-live 的兄弟 span 上')
-  ok((followBox().placeholder ?? '').includes('执行中也可输入追问') && (followBox().placeholder ?? '').includes('Ctrl+Enter 立即发送'), '运行中 placeholder 声明双发送入口')
+  ok((followBox().placeholder ?? '').includes('执行中也可输入追问') && (followBox().placeholder ?? '').includes('Ctrl+Enter 停止并发送'), '运行中 placeholder 声明双发送入口')
   ok(sendLaterBtn()?.disabled === false, '运行中「完成后发送」可用（旧契约的禁用已放开）')
   ok(sendNowBtn()?.disabled === false, '有 sessionId 时运行中「立即发送」可用')
   const states = byQuery('.wb-topo-stats')?.title ?? ''
@@ -380,7 +380,7 @@ section('待发送托盘：排队中只入队不打断，终态 failed 显示暂
 /* ------------- 10. 回退门禁 / 托盘编辑防丢字 / 收官横幅防连点（本轮修复的回归） ------------- */
 
 const rewindButtons = () => [...container.querySelectorAll('.turn-rewind-inline, .turn-process-round-rewind')]
-const confirmRollbackButton = () => [...(byQuery('.confirm-dialog')?.querySelectorAll('button') ?? [])].find((node) => node.textContent.includes('确认回滚')) ?? null
+const checkpointButton = label => [...container.querySelectorAll('.checkpoints-panel button')].find(btn => btn.textContent.trim() === label)
 const taskNow = () => bridge.store.tasks.find((task) => task.id === 'taskA')
 const TWO_TURNS = [
   { seq: 1, ts: 1_700_000_000_000, kind: 'user', text: '第一问' },
@@ -404,23 +404,37 @@ section('回退门禁：运行中/排队中回退按钮禁用并说明原因；�
   ok(rewindButtons().every((btn) => (btn.title ?? '').includes('排队')), '排队中按钮 title 说明排队原因')
   await unmount()
 
-  await mount('done', [], () => bridge.setEvents('taskA', TWO_TURNS))
-  await openTask('taskA')
-  await click(rewindButtons()[0])
-  ok(!!byQuery('.confirm-dialog'), '终态点击回退弹出确认框')
+  const applied = []
+  const points = [0, 2].map(throughSeq => ({ id: 'turn-' + throughSeq, kind: 'turn', label: '回合前 ' + throughSeq,
+    throughSeq, sourceTaskId: 'taskA', stage: 1, stageTaskId: 'taskA', sessionIndex: 1 }))
+  window.agentdeck.checkpoints = {
+    list: async () => ({ points, gaps: [] }),
+    preview: async ({ checkpointId }) => ({ point: points.find(p => p.id === checkpointId), revision: 'reviewed',
+      conversation: '第一问', files: [], actions: [], gaps: [], sessionBlocked: taskNow().status === 'running' ? '停止后再回退' : undefined }),
+    apply: async input => { applied.push(input); return { ok: true } }
+  }
+  const begin = async () => {
+    await mount('done', [], () => bridge.setEvents('taskA', TWO_TURNS))
+    await openTask('taskA')
+    await click(rewindButtons()[0])
+    await act(async () => { await sleep(10) })
+    ok(!!checkpointButton('恢复会话') && !applied.length, '终态点击先定位检查点，尚未执行')
+    await click(checkpointButton('恢复会话'))
+    ok(!!checkpointButton('确认恢复会话'), '恢复会话需要独立确认')
+  }
+  await begin()
+  const oldButton = checkpointButton('确认恢复会话')
   await act(async () => { bridge.pushTask({ ...taskNow(), status: 'running' }); await sleep(10) })
-  await click(confirmRollbackButton())
-  ok(bridge.calls.rewind.length === 0, '确认期间任务恰好开跑：回退被最新快照拦截，不发 rewind（修复前会照发）')
-  ok(container.textContent.includes('停止后再回退'), '拦截时给出「停止后再回退」提示')
+  await click(oldButton)
+  ok(!checkpointButton('确认恢复会话') && !applied.length && !bridge.calls.rewind.length, '任务开跑后旧确认作废，不可恢复或截断事件')
+  ok(container.textContent.includes('停止后再回退'), '运行中展示阻止原因')
   await unmount()
-
-  await mount('done', [], () => bridge.setEvents('taskA', TWO_TURNS))
-  await openTask('taskA')
-  await click(rewindButtons()[0])
-  await click(confirmRollbackButton())
-  await act(async () => { await sleep(10) })
-  ok(bridge.calls.rewind.length === 1 && bridge.calls.rewind[0].toSeq === 2, '回退到第 2 轮之前：只保留到上一轮最后一条（seq 2），不留下第 2 轮的提问')
+  await begin()
+  await click(checkpointButton('确认恢复会话'))
+  ok(applied.length === 1 && applied[0].mode === 'session' && applied[0].checkpointId === 'turn-2'
+     && applied[0].revision === 'reviewed' && !bridge.calls.rewind.length, '第二回合精确定位到 seq 2 的预览版本，全程不调用旧截断入口')
   await unmount()
+  delete window.agentdeck.checkpoints
 }
 
 section('托盘编辑防丢字：条目被自动发出后编辑内容放回输入框；用户清空不回填；移除已发出条目有明确提示')
@@ -488,6 +502,7 @@ section('收官横幅防连点：接力与核对剩余共用同步 ref 锁，在
   await mount('done', [], () => {
     const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
     const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    origin.issueId = relayed.issueId
     relayed.continuesFrom = origin.id
     relayed.trigger = 'handoff'
     relayed.relayConclusion = { status: 'paused', summary: '暂止等确认', phases: [], concludedAt: Date.now() }
@@ -509,6 +524,7 @@ section('收官横幅防连点：接力与核对剩余共用同步 ref 锁，在
   await mount('done', [], () => {
     const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
     const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    origin.issueId = relayed.issueId
     relayed.continuesFrom = origin.id
     relayed.trigger = 'handoff'
   })
@@ -536,6 +552,52 @@ section('持续施工首阶段：单棒也显示阶段胶囊与收官横幅')
   ok(byQuery('.wb-relay-pill')?.textContent.includes('持续施工 · 第 1 阶段'), '首阶段显示持续施工胶囊')
   ok(byQuery('.relay-end-banner-host')?.textContent.includes('核对剩余阶段并收尾'), '首阶段未声明完工时给出人工入口')
   await unmount()
+}
+
+section('旁路讨论与阶段成果独立于主输入框和其他 Issue')
+{
+  await mount('done', [], () => {
+    const other = bridge.seedTask({ id: 'otherIssue', title: '另一需求', prompt: '独立任务' })
+    const current = bridge.store.tasks.find(t => t.id === 'taskA')
+    current.continuesFrom = other.id
+    current.trigger = 'handoff'
+  })
+  await openTask('taskA')
+  ok(!byQuery('.relay-end-banner-host'), '跨 Issue 引用不能拼成同一接力链')
+  await unmount()
+  const previous = window.agentdeck.relayReview
+  const stage = { stageTaskId: 'taskA', stage: 1, title: '报表', sessions: [1] }
+  window.agentdeck.relayReview = {
+    overview: async taskId => ({ ok: true, value: { taskId, currentStageTaskId: 'taskA', stages: [stage],
+      workspace: 'test', outbound: true, models: [{ agentId: 'mock', label: '模拟', model: 'mock', origin: 'local' }] } }),
+    artifacts: async () => ({ ok: true, value: { items: [], gaps: [], notes: [] } })
+  }
+  try {
+    await mount('done', [], () => {
+      bridge.store.tasks.find(t => t.id === 'taskA').relayProgress = { ...stage, rootTaskId: 'taskA',
+        state: 'active', planVersion: 1, requirementVersion: 1, sessionIndex: 1 }
+    })
+    await openTask('taskA')
+    await typeInto(followBox(), '保留主会话草稿')
+    const view = selector => window.document.querySelector('.relay-review-dialog ' + selector)
+    const review = async label => {
+      await click([...container.querySelectorAll('.relay-review-links button')].find(n => n.textContent === label))
+      await act(async () => { await sleep(10) })
+    }
+    await review('旁路提问')
+    const question = view('textarea')
+    ok(!!question, '真实详情页可以打开独立提问')
+    await typeInto(question, '仅讨论')
+    await keyOn(question, 'Enter', { ctrlKey: true })
+    await click(view('button[aria-label="关闭"]'))
+    await review('阶段成果')
+    ok(!!view('.relay-artifacts'), '真实详情页可打开阶段成果')
+    await click(view('button[aria-label="关闭"]'))
+    ok(followBox().value === '保留主会话草稿' && !bridge.calls.followUp.length, '旁路输入和关闭不发送、不覆盖主草稿')
+  } finally {
+    window.agentdeck.relayReview = previous
+    await unmount()
+  }
 }
 
 section('Follow-up guards and complete worker-result access')
@@ -799,6 +861,7 @@ section('执行拓扑左树：队长转接后不再自动展开；手动开合�
   const seedTransfer = () => {
     const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
     const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    origin.issueId = relayed.issueId
     relayed.continuesFrom = origin.id
     relayed.trigger = 'handoff'
   }

@@ -60,7 +60,7 @@ const recordingBackends = {
 
 const SHARED_OPTION_KEYS = [
   'autoMergeToBase', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
-  'maxHandoffChain', 'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'turnIdleTimeoutMs', 'workerConcurrency'
+  'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'turnIdleTimeoutMs', 'workerConcurrency'
 ]
 const PORT_FIELDS = {
   attachTeam: 'getTeam',
@@ -84,6 +84,31 @@ const PORT_FIELDS = {
 
 try {
   const mod = await bundle('real')
+  await scenario('旧接力上限不进入任一宿主和回写配置，独立重试及委派预算保留', async () => {
+    const dir = tmp('settings-migration')
+    const file = path.join(dir, 'settings.json')
+    const outfile = path.join(dir, 'settings.cjs')
+    await build({ entryPoints: [path.join(root, 'src/main/settings.ts')], outfile, bundle: true, platform: 'node',
+      plugins: [{ name: 'isolated-user-data', setup(b) {
+        b.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'fake' }))
+        b.onLoad({ filter: /.*/, namespace: 'fake' }, () => ({ contents: 'export const app = { getPath: () => ' + JSON.stringify(dir) + ' }' }))
+      } }] })
+    const { loadSettings, saveSettings } = require(outfile)
+    assert.equal('maxHandoffChain' in mod.DEFAULT_SETTINGS, false)
+    for (const maxHandoffChain of [undefined, 1, 8, 100]) {
+      fs.writeFileSync(file, JSON.stringify({ maxHandoffChain, maxRetryAttempts: 4, delegateMaxRounds: 5 }))
+      const runtime = new mod.SidecarRuntime(dir)
+      try {
+        const current = loadSettings()
+        const saved = saveSettings({ ...current, maxHandoffChain })
+        for (const options of [current, saved, JSON.parse(fs.readFileSync(file, 'utf8')), runtime.settings, runtime.runner.opts()]) {
+          assert.equal('maxHandoffChain' in options, false)
+          assert.equal(options.maxRetryAttempts, 4)
+          assert.equal(options.delegateMaxRounds, 5)
+        }
+      } finally { await runtime.close() }
+    }
+  })
   const attachMethods = () => Object.getOwnPropertyNames(mod.TaskRunner.prototype).filter((name) => name.startsWith('attach'))
   const canonical = (name) => mod.HOST_WIRING_ALIASES[name] ?? name
 
