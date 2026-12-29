@@ -505,10 +505,10 @@ function TaskComposerInput({
       && !rootHasBackgroundWait && !rootHasGitOperation
       && !busy && !imeActive && !skillOpen && !fileMenu.open && !trayEditing && !compacting && !predictionPolicy.saving,
     policyMode: activePolicy?.mode,
-    policyRevision: activePolicy?.revision,
+    policyRevision: activePolicy?.scopeId ?? activePolicy?.revision,
     policyRecipient: activePolicy?.recipient,
     primaryAllowed,
-    fallbackRevision: fallbackPolicy?.revision,
+    fallbackRevision: fallbackPolicy?.scopeId ?? fallbackPolicy?.revision,
     fallbackRecipient: fallbackPolicy?.recipient,
     fallbackAllowed
   })
@@ -699,7 +699,7 @@ function TaskComposerInput({
           />
         )}
         <div className={`followup-row${rootStatus === 'running' ? ' fx-running' : ''}`}>
-          {policyApi && remotePolicyMode && <ComposerPredictionPolicy controls={predictionPolicy} mode={remotePolicyMode} />}
+          {policyApi && remotePolicyMode && <ComposerPredictionPolicy controls={predictionPolicy} mode={remotePolicyMode} pending={prediction.pending} />}
           <textarea
             ref={composerRef}
             rows={2}

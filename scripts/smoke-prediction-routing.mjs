@@ -167,6 +167,18 @@ try {
     assert.equal((await request(t))?.source, expected)
   }
   assert.equal(calls.length, 2, 'no second request after empty, unsafe or failed native suggestion')
+  const late = await run(create('codex'))
+  await grant(late, true, false)
+  codexReply = { status: 'unavailable' }
+  assert.equal((await request(late)).source, 'local')
+  assert.match((await policy(late)).nativeNotice, /Codex/)
+  assert.equal(calls.length, 2, 'native consent alone cannot authorize a model request')
+  const probes = predictions.length
+  await grant(late, true)
+  assert.equal((await request(late)).source, 'model')
+  assert.equal(await request(late), null)
+  assert.equal(predictions.length, probes, 'same turn fallback reuses the unavailable result')
+  assert.equal(calls.length, 3)
   const unsupported = await run(create('pi'))
   assert.equal((await request(unsupported)).source, 'model')
   settings.composerPrediction = 'model'

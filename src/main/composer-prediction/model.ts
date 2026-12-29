@@ -64,7 +64,12 @@ export async function askPredictionModel(preset: ApiPreset, endpoint: NonNullabl
       return typeof message?.content === 'string' && !message.tool_calls && !message.function_call && !message.refusal &&
         (choice.finish_reason === undefined || choice.finish_reason === 'stop') ? message.content : null
     }
-    const part = data?.content?.length === 1 ? data.content[0] : undefined
+    // Extended thinking can precede the one visible text block. Never include
+    // reasoning or accept any tool invocation as part of a suggestion.
+    if (!Array.isArray(data?.content)) return null
+    const parts = data.content.filter((item: { type?: string } | null) =>
+      item?.type !== 'thinking' && item?.type !== 'redacted_thinking')
+    const part = parts.length === 1 ? parts[0] : undefined
     return part?.type === 'text' && typeof part.text === 'string' &&
       (data.stop_reason === undefined || data.stop_reason === 'end_turn') ? part.text : null
   } finally {

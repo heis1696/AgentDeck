@@ -13,6 +13,7 @@ import { pendingGuidance } from '../relay-gate'
 import type { IpcContext } from './context'
 
 const PREVIEW_MS = 5 * 60_000
+const MODEL_TIMEOUT_MS = 15_000
 const EVENT_LIMIT = 128
 const failure: PredictionPolicy = { workspace: '', revision: '', outbound: false, unavailable: '预测设置不可用' }
 
@@ -38,7 +39,10 @@ function eligible(task: Task) {
     task.relayControl !== 'pause' && task.relayControl !== 'stop' && task.relayGuard?.decision !== 'pause' && !pendingGuidance(task)
 }
 
-type WindowState = { previews: Map<string, { revision: string; signature: string; expires: number }> }
+type WindowState = {
+  previews: Map<string, { revision: string; scopeId: string; signature: string; expires: number }>
+  notices: Map<string, { runId: string; mode: string; message: string }>
+}
 type Flight = { sender: WebContents; input: PredictionRequest; workspace: string; controller: AbortController }
 type Policy = ReturnType<typeof observePredictionPolicy>
 
@@ -59,7 +63,7 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
   function forWindow(sender: WebContents) {
     const existing = windows.get(sender)
     if (existing) return existing
-    const state: WindowState = { previews: new Map() }
+    const state: WindowState = { previews: new Map(), notices: new Map() }
     windows.set(sender, state)
     function clear() {
       windows.delete(sender)
@@ -125,11 +129,12 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
     const previous = state.previews.get(key)
     const now = Date.now()
     const revision = previous?.signature === policy.signature && previous.expires > now ? previous.revision : randomUUID()
+    const scopeId = previous?.signature === policy.signature ? previous.scopeId : revision
     if (previous?.revision !== revision) {
       if (!previous && state.previews.size >= 128) state.previews.delete(state.previews.keys().next().value!)
-      state.previews.set(key, { revision, signature: policy.signature, expires: now + PREVIEW_MS })
+      state.previews.set(key, { revision, scopeId, signature: policy.signature, expires: now + PREVIEW_MS })
     }
-    return { ...policy.view, revision, ...(unavailable ? { unavailable } : {}) }
+    return { ...policy.view, revision, scopeId, ...(unavailable ? { unavailable } : {}) }
   }
 
   function policyRequest(state: WindowState, input: unknown, change: boolean) {
@@ -141,14 +146,16 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
     if (secondary && (mode !== 'native' || raw.target !== 'fallback')) return failure
     const show = (warning?: string) => {
       const result = present(state, id, observe(id, mode), !secondary ? warning : undefined)
+      const task = taskFor(id)
+      const notice = state.notices.get(id)
+      if (notice && notice.mode === mode && notice.runId === task?.runId) result.notice = notice.message
       if (mode === 'native') {
-        const task = taskFor(id)
         if (task?.runId && unavailableRuns.get(id) === task.runId) {
           result.nativeNotice = task.backend === 'codex' ? '当前 Codex 版本未提供可用的原生预测接口' : '当前 Claude 版本不支持原生预测'
         }
         const extra = present(state, id + ':fallback', observe(id, 'fallback'), secondary ? warning : undefined)
-        const { recipient, outbound, unavailable, revision } = extra
-        result.fallback = { recipient, outbound, unavailable, revision }
+        const { recipient, outbound, unavailable, revision, scopeId } = extra
+        result.fallback = { recipient, outbound, unavailable, revision, scopeId }
       }
       return result
     }
@@ -163,6 +170,7 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
     const scope = policy.scope
     if (!scope || (raw.outbound && !scope.target)) return show(policy.view.unavailable)
     state.previews.delete(key)
+    state.notices.delete(id)
     abortWhere(flight => flight.workspace === scope.key)
     if (mode === 'native' && !secondary) inbox.clear(scope.key)
     try {
@@ -178,7 +186,9 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
     if (!task || task.runId !== input.sourceRunId || task.status !== 'done' || !eligible(task)) return
     const events = ctx.store.readEvents(task.id, Math.max(0, task.eventCount - EVENT_LIMIT), EVENT_LIMIT + 1)
     if (events.length > EVENT_LIMIT) return
-    const tail = events.at(-1)
+    // A trailing bookkeeping event does not change the conversation. The quote
+    // check below still rejects any subsequent user, tool or assistant activity.
+    const tail = events.slice().reverse().find(event => event.kind !== 'status')
     const signature = predictionDigest([task.id, task.runId, task.issueId, task.workVersion, task.requestSpanId, task.status,
       task.privateCwd, task.workdir, task.worktree?.repoDir, task.worktree?.generationId, task.sessionId, task.agentId,
       task.backend, task.predictionRunModel, tail?.seq, tail?.ts, tail?.execution])
@@ -196,15 +206,21 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
   async function predict(sender: WebContents, state: WindowState, input: PredictionRequest): Promise<PredictionSuggestion | null> {
     const mode = ctx.settings.composerPrediction ?? 'local'
     if (mode === 'off') return null
+    const key = input.taskId + ':' + input.sourceRunId
+    if (flights.has(key)) return null
+    state.notices.delete(input.taskId)
+    const note = (message: string) => {
+      if (mode === 'local') return
+      if (state.notices.size >= 128) state.notices.delete(state.notices.keys().next().value!)
+      state.notices.set(input.taskId, { runId: input.sourceRunId, mode, message })
+    }
     const source = snapshot(input)
-    if (!source) return null
+    if (!source) { note('当前回合暂不满足预测条件'); return null }
     const { task, events } = source
     const secrets = ctx.presets.map(preset => preset.apiKey)
     const content = predictionContent(task, events, secrets)
-    if (!content) return null
+    if (!content) { note('本轮没有可安全用于预测的回复'); return null }
     const quoteRevision = predictionDigest(content)
-    const key = input.taskId + ':' + input.sourceRunId
-    if (flights.has(key)) return null
     const valid = () => {
       if (shuttingDown || windows.get(sender) !== state || sender !== ctx.getWindow()?.webContents ||
         (ctx.settings.composerPrediction ?? 'local') !== mode) return false
@@ -239,15 +255,18 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
       clearTimeout(timer)
       timer = setTimeout(() => controller.abort('timeout'), ms)
     }
+    let provider = target?.kind === 'native' ? '原生预测' : mode === 'issue' ? '主模型' : '预测师'
     const accept = (text: string | null, source: PredictionSuggestion['source']): PredictionSuggestion | null => {
       const safe = acceptPrediction(text, content, secrets)
-      return safe && !signal.aborted && live() ? { source, text: safe } : null
+      if (signal.aborted || !live()) return null
+      if (!safe) note(provider + (text ? '的建议未通过安全检查' : '未返回可用建议'))
+      return safe ? { source, text: safe } : null
     }
     try {
       if (!live()) return null
       if (target?.kind === 'native') {
         const final = events.find(event => event.seq === content.seq)
-        if (!task.sessionId || !final?.text) return local()
+        if (!task.sessionId || !final?.text) { note('无法核对原生会话'); return local() }
         if (attempted(key + ':native', content.seq)) {
           if (unavailableRuns.get(task.id) !== task.runId) return null
         } else {
@@ -257,7 +276,7 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
             : codex({ threadId: task.sessionId, finalText: final.text, workdir: task.workdir, signal, isCurrent: live })])
           if (!live() || signal.aborted) return null
           if (result.status === 'completed') return accept(result.text, 'native')
-          if (result.status !== 'unavailable') return local()
+          if (result.status !== 'unavailable') { note('原生预测请求失败或无法核对会话'); return local() }
           if (unavailableRuns.size >= 256) unavailableRuns.delete(unavailableRuns.keys().next().value!)
           unavailableRuns.set(task.id, task.runId!)
         }
@@ -268,12 +287,15 @@ export function registerComposerPredictionIpc(ctx: IpcContext, codex = requestCo
       if (attempted(key + ':' + kind, content.seq)) return null
       const style = kind === 'model' ? predictionStyle(api.agent.systemPrompt, secrets) : undefined
       const prompt = buildPredictionPrompt(content, style)
-      limit(2000)
+      provider = kind === 'model' ? '预测师' : '主模型'
+      limit(MODEL_TIMEOUT_MS)
       const answer = await Promise.race([cancelled, askPredictionModel(api.preset, api.endpoint,
         api.model, prompt, signal, undefined, kind === 'model' ? api.agent.thinking : undefined)])
       return accept(answer, kind)
     } catch {
-      return (!signal.aborted || signal.reason === 'timeout') && live() ? local() : null
+      if ((signal.aborted && signal.reason !== 'timeout') || !live()) return null
+      note(provider + (signal.reason === 'timeout' ? '请求超时' : '请求失败，请检查连接和模型配置'))
+      return local()
     } finally {
       clearTimeout(timer)
       clearInterval(guard)

@@ -146,17 +146,23 @@ function summarizePolicyState(
   loadError: boolean,
   mode: RemotePredictionMode
 ): string {
-  if (!policy) return loadError ? '策略不可用 · 仅本地建议' : '核对策略中'
-  if (policy.mode !== mode) return '模式未匹配 · 仅本地建议'
+  if (!policy) return loadError ? '策略不可用 · 预测暂停' : '核对策略中'
+  if (policy.mode !== mode) return '模式未匹配 · 预测暂停'
   const fallbackReady = mode === 'native' && Boolean(policy.fallback?.outbound && policy.fallback.recipient && !policy.fallback.unavailable)
+  if (policy.notice && (policy.outbound || fallbackReady)) return policy.notice
+  if (mode === 'model' && policy.unavailable) return policy.unavailable
   if (policy.unavailable || (mode === 'native' && policy.nativeNotice)) {
+    if (mode === 'native' && policy.fallback?.unavailable) return '原生不可用 · ' + policy.fallback.unavailable
+    if (mode === 'native' && !fallbackReady && policy.fallback?.recipient && !policy.fallback.unavailable) {
+      return '原生不可用 · 展开允许预测师兜底'
+    }
     return fallbackReady ? '原生不可用 · 已降级为预测师兜底' : '已降级 · 仅本地建议'
   }
   if (policy.outbound) {
-    if (mode === 'native' && policy.fallback?.unavailable) return '已允许（兜底不可用）'
+    if (mode === 'native' && policy.fallback?.unavailable) return '原生已允许 · 兜底不可用，展开查看'
     return '已允许外发'
   }
-  return fallbackReady ? '主来源未允许 · 兜底已允许' : '未允许 · 仅本地建议'
+  return fallbackReady ? '主来源未允许 · 兜底已允许' : '未允许 · 仅本地建议 · 展开授权'
 }
 
 function primaryHintText(mode: RemotePredictionMode): string {
@@ -176,17 +182,21 @@ function primaryActionLabel(mode: RemotePredictionMode, outbound: boolean): stri
 
 export function ComposerPredictionPolicy({
   controls,
-  mode
+  mode,
+  pending
 }: {
   controls: ReturnType<typeof useComposerPredictionPolicy>
   mode: RemotePredictionMode
+  pending: boolean
 }) {
   const { policy, loadError, message, saving, refresh, setOutbound } = controls
   const matched = Boolean(policy && policy.mode === mode)
   const fallback = mode === 'native' && matched ? policy?.fallback : undefined
   const fallbackReady = Boolean(fallback?.outbound && fallback.recipient && !fallback.unavailable)
   const modeLabel = MODE_LABELS[mode]
-  const stateLabel = summarizePolicyState(policy, loadError, mode)
+  const stateLabel = pending ? '正在预测…' : summarizePolicyState(policy, loadError, mode)
+  const probing = Boolean(pending && mode === 'native' && policy?.outbound && !policy.unavailable &&
+    fallback?.recipient && !fallback.unavailable && !fallback.outbound)
 
   return (
     <details className="composer-prediction-policy" onToggle={(event) => {
@@ -203,7 +213,7 @@ export function ComposerPredictionPolicy({
       <small>{primaryHintText(mode)}</small>
       {policy && policy.mode !== mode && (
         <div className="composer-prediction-notice" role="status">
-          {policy.unavailable || '工作区策略模式与当前设置不一致，已禁止外发并降级为本地建议。'}
+          {policy.unavailable || '工作区策略模式与当前设置不一致，已暂停预测。'}
         </div>
       )}
       {matched && mode === 'native' && policy?.nativeNotice && (
@@ -219,7 +229,7 @@ export function ComposerPredictionPolicy({
       )}
       {!policy && loadError && (
         <div className="composer-prediction-notice" role="status">
-          无法核对当前工作区外发策略，已禁止外发（仅提供本地建议）。
+          无法核对当前工作区外发策略，已暂停预测。
         </div>
       )}
       {(() => {
@@ -270,10 +280,10 @@ export function ComposerPredictionPolicy({
               <button
                 type="button"
                 className="btn ghost"
-                disabled={saving || (!fallback.outbound && (!fallback.recipient || Boolean(fallback.unavailable)))}
+                disabled={saving || probing || (!fallback.outbound && (!fallback.recipient || Boolean(fallback.unavailable)))}
                 onClick={() => { void setOutbound(!fallback.outbound, 'fallback') }}
               >
-                {fallback.outbound ? '关闭预测师兜底' : '允许预测师兜底'}
+                {fallback.outbound ? '关闭预测师兜底' : probing ? '正在等待原生预测…' : '允许预测师兜底'}
               </button>
             </div>
           )}

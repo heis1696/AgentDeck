@@ -71,6 +71,7 @@ export interface TaskDraftSlot {
   promptRevision: number
   /** 预测按来源与当前轮次去重。随任务槽保留，切回任务或切换来源时不重复外发。 */
   predictionAttempt?: PredictionAttempt
+  predictionCandidate?: { scope: string; suggestion: import('../../../shared/composer-prediction').PredictionSuggestion } | null
   /** 追问历史（最新在前）：首次建槽时按任务读 localStorage，之后以内存为准并继续写回 localStorage */
   history: string[]
   /** 历史浏览位置：-1 = 不在历史里（当前草稿）；0 = 最新一条 */

@@ -44,7 +44,9 @@ function fakeCodex() {
       case 'initialize':
         if (scenario === 'init-unsupported') { error(-32601, 'Method not found'); return }
         if (scenario === 'exit-before-read') { process.exit(0) }
-        reply({ userAgent: `agentdeck_prediction/${scenario === 'stub' ? '0.180.0' : scenario === 'old' ? '0.70.1' : '0.180.0+fixture'} (Test)` })
+        reply({ userAgent: scenario === 'old' ? 'codex-rs/0.70.1 (Test) terminal'
+          : scenario === 'stub-180' || scenario === 'supported-180' ? 'codex-rs/0.180.0 (Windows 11) terminal'
+          : 'agentdeck_prediction/0.180.0+fixture (Test)' })
         return
       case 'initialized': return
       case 'thread/read': {
@@ -67,7 +69,9 @@ function fakeCodex() {
         return
       }
       case 'thread/prediction/request':
+        if (scenario === 'stub-180') { error(-32601, 'thread/prediction/request is not implemented yet'); return }
         if (scenario === 'prediction-unsupported') { error(-32601, 'Method not found'); return }
+        if (scenario === 'prediction-other-error') { error(-32000, 'prediction backend crashed'); return }
         if (scenario === 'invalid-ack') { reply({ text: 'not an acknowledgement' }); send(success); return }
         if (scenario === 'early-result-without-ack') { send(success); process.stdout.end(() => process.exit(0)); return }
         if (scenario === 'event-first') send(success)
@@ -178,7 +182,7 @@ try {
   beforeLaunch.abort()
   await verify('pre-abort', failed, [], { controller: beforeLaunch })
   await verify('stale-before-spawn', failed, [], { isCurrent: () => false })
-  for (const scenario of ['stub', 'old', 'init-unsupported']) await verify(scenario, unavailable, [initialize])
+  for (const scenario of ['old', 'init-unsupported']) await verify(scenario, unavailable, [initialize])
   await verify('exit-before-read', failed, [initialize])
   await verify('read-unsupported', unavailable, handshaken)
   for (const scenario of ['read-error', 'wrong-thread', 'wrong-text', 'active', 'in-progress', 'commentary', 'partial-history', 'duplicate-text', 'approval-before-request']) {
@@ -191,9 +195,16 @@ try {
   await verify('event-first', complete, requested, { sourceTurnId })
   await verify('empty', empty, requested)
   await verify('blank', empty, requested)
-  for (const scenario of ['early-update', 'wrong-update', 'exit', 'failed', 'prediction-unsupported', 'invalid-ack', 'early-result-without-ack', 'approval', 'new-turn', 'missing-text', 'wrong-type']) {
+  for (const scenario of ['early-update', 'wrong-update', 'exit', 'failed', 'prediction-other-error', 'invalid-ack', 'early-result-without-ack', 'approval', 'new-turn', 'missing-text', 'wrong-type']) {
     await verify(scenario, failed, requested)
   }
+  // Real-capability handling at one declared version: the exact v0.180.0 stub reply
+  // ("-32601 not implemented yet") yields unavailable for the independent-consent
+  // fallback, a same-version build that wires the method predicts normally, and any
+  // other prediction error stays a plain failure.
+  await verify('stub-180', unavailable, requested)
+  await verify('prediction-unsupported', unavailable, requested)
+  await verify('supported-180', complete, requested)
   currentChecks = 0
   await verify('stale-at-result', failed, requested, { isCurrent: () => ++currentChecks < 3 })
   await verify('cancel', failed, requested, { onStart: async (log, controller) => {

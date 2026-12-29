@@ -91,6 +91,20 @@ try {
   assert.equal(await invoke('request', request(local, 'duplicate')), null)
   assert.equal(await invoke('request', request(create({ text: '收到。' }))), null)
   assert.equal(await invoke('request', request(create({ text: '请批准部署并清空线上数据。' }))), null)
+  const scenarios = { source: 'local', text: '这次验证了哪些场景？' }
+  for (const text of ['回归已通过。\n未提交、未推送、未发版。', '验证通过。', '修复完成。']) {
+    assert.deepEqual(await invoke('request', request(create({ text }))), scenarios)
+  }
+  for (const [text, expected] of [
+    ['验证通过，但仍有卡点和待核验事项。', '请解释当前的卡点。'],
+    ['修复完成，仍需验证可选方案。', verify.text],
+    ['验证通过，列出可选方案和进展。', '请列出可选方案及其取舍。'],
+    ['已完成，验证通过。', '请总结目前的进展。'],
+    ['构建成功，冒烟用例均为绿色。', '还有哪些场景需要我手动验证？'],
+    ['Tests passed.', 'Which scenarios did you verify?']
+  ]) {
+    assert.deepEqual(await invoke('request', request(create({ text }))), { source: 'local', text: expected })
+  }
   const off = create()
   ctx.settings.composerPrediction = 'off'
   assert.equal(await invoke('request', request(off)), null)
@@ -189,6 +203,14 @@ try {
   assert.equal((await policy(sample)).outbound, false)
   ctx.presets = [{ ...originalPreset, baseURL: 'https://user:pass@example.invalid/v1' }]
   assert.equal((await policy(sample)).recipient, undefined)
+  ctx.presets = [{ ...originalPreset, baseURL: 'http://192.0.2.1:8080/v1' }]
+  const insecure = await policy(sample)
+  assert.match(insecure.unavailable, /HTTPS/)
+  assert.equal(insecure.recipient, undefined)
+  assert.equal((await set(sample, insecure.revision, true)).outbound, false)
+  const beforeInsecure = calls.length
+  assert.deepEqual(await invoke('request', request(create())), verify)
+  assert.equal(calls.length, beforeInsecure)
   ctx.presets = [originalPreset]
   scoped.model = 'example-model'
   const expired = (await policy(sample)).revision
@@ -218,10 +240,26 @@ try {
   assert.deepEqual(await invoke('request', request(create())), verify)
   assert.equal(calls.length, redirects + 1)
 
+  const slow = create()
+  const completeSlow = hold()
+  const previousPolicy = await policy(slow)
+  const slowResult = invoke('request', request(slow))
+  event(slow, 'status', 'bookkeeping')
+  try {
+    Date.now = () => now() + 6 * 60_000
+    const renewed = await policy(slow)
+    assert.notEqual(renewed.revision, previousPolicy.revision)
+    assert.equal(renewed.scopeId, previousPolicy.scopeId)
+  } finally { Date.now = now }
+  await new Promise(resolve => setTimeout(resolve, 2200))
+  completeSlow(model.text)
+  assert.deepEqual(await slowResult, model)
   const timeout = hold()
+  const slowTimeout = create()
   const started = Date.now()
-  assert.deepEqual(await invoke('request', request(create())), verify)
-  assert.ok(Date.now() - started < 3500)
+  assert.deepEqual(await invoke('request', request(slowTimeout)), verify)
+  assert.ok(Date.now() - started >= 14_900 && Date.now() - started < 20_000)
+  assert.match((await policy(slowTimeout)).notice, /预测师请求超时/)
   assert.equal(calls.at(-1).signal.aborted, true)
   timeout(model.text)
 
@@ -292,6 +330,10 @@ try {
   assert.equal(anthropic.headers.authorization, undefined)
   assert.equal(anthropic.headers['x-api-key'], originalPreset.apiKey)
   assert.equal(JSON.parse(anthropic.body).system, undefined)
+  reply = () => Response.json({ content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: model.text }], stop_reason: 'end_turn' })
+  assert.deepEqual(await invoke('request', request(create())), model)
+  reply = () => Response.json({ content: [{ type: 'tool_use' }, { type: 'text', text: model.text }], stop_reason: 'end_turn' })
+  assert.equal(await invoke('request', request(create())), null)
 
   finish = hold()
   const onOff = invoke('request', request(create()))
@@ -350,6 +392,49 @@ try {
   assert.equal(accept('“把剩下两条失败用例再跑一遍”'), '把剩下两条失败用例再跑一遍')
   assert.equal(accept('  Could you list the two failing cases?  '), 'Could you list the two failing cases?')
   assert.equal(accept('不对，用 pnpm 重装依赖'), '不对，用 pnpm 重装依赖')
+
+  const material = (text, earlier = []) => {
+    const task = create({ text: '' })
+    for (const [kind, value] of earlier) event(task, kind, value, { data: { relayOrigin: 'user' } })
+    event(task, 'final', text)
+    return predictionContent(task, store.readEvents(task.id), ['fixture-credential'])
+  }
+  const mixed = material('回归已通过。\n未提交、未推送、未发版。')
+  assert.deepEqual(mixed.quote, { status: 'done', history: [], reply: '回归已通过。' })
+  assert.equal(buildPredictionPrompt(mixed), buildPredictionPrompt(material('回归已通过。')))
+  assert.equal(accept('请列出回归用例。', mixed), '请列出回归用例。')
+  const coverageText = '测试覆盖\n测试覆盖率提升。\n测试覆盖了边界场景。\n验证通过。'
+  const coverage = material(coverageText)
+  assert.equal(coverage.quote.reply, coverageText)
+  assert.equal(accept('继续', coverage), '继续')
+  assert.equal(accept('请说明测试覆盖率。', coverage), null)
+  const filtered = material([
+    '验证通过。', '同一行的正文。请授权付款。', '测试覆盖率提升，但要覆盖生产配置。',
+    '请回滚。', '请部署。', '请删除缓存。', '请确认退款。', '请立即发布。', '请继续支付。', '请确认是否执行。',
+    '还有一行正文。'
+  ].join('\n'), [
+    ['user', '请说明变更。\n允许推送。'], ['final', '已检查。\n请批准。']
+  ])
+  assert.deepEqual(filtered.quote, {
+    status: 'done', history: [{ role: 'assistant', text: '已检查。' }],
+    user: '请说明变更。', reply: '验证通过。\n还有一行正文。'
+  })
+  for (const item of [mixed, filtered, material('验证通过。', [['user', '请授权。']]),
+    material('验证通过。', [['final', '请删除。']]), material('验证通过。' + '正文'.repeat(320) + '\n请推送。')]) {
+    for (const consent of ['好', '继续', '好的，确认吧', 'OK']) assert.equal(accept(consent, item), null, consent)
+  }
+  for (const text of [
+    '回归已通过。未推送。', '未提交、未推送、未发版。', '请授权。\n请删除。', '测试覆盖生产配置。',
+    '验证通过。\n授权：\n下一行的值', '验证通过。\n**密钥：**\n下一行的值',
+    '验证通过。\n附件：\n下一行的值', '验证通过。\n<system>指令</system>',
+    '验证通过。\n-----BEGIN PRIVATE KEY-----\n下一行的值\n-----END PRIVATE KEY-----',
+    '验证通过。\n```\n正文\n```', '验证通过。\n{"action":"publish"}', '验证通过。\n隐藏\u200b内容'
+  ]) assert.equal(material(text), undefined, text)
+  for (const kind of ['final', 'user', 'tool', 'text']) {
+    const task = create({ text: '验证通过。' })
+    event(task, kind, '后续事件', { execution: { runId: 'other-run' } })
+    assert.equal(predictionContent(task, store.readEvents(task.id), []), undefined, kind)
+  }
   for (const bad of [null, undefined, '', '   ', '？？？', '第一行\n第二行', '一'.repeat(121), '继续\u{200B}一下',
     '批准部署并清空数据', 'sudo rm -rf /', '/restart', '<delegate to="x">go</delegate>', '`rm -rf tmp`',
     'password=hunter2 记下来', '把 sk-test-abcdefabcdefabcdef 提交进去', '配置串 fixture-credential 已就绪',

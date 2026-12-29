@@ -337,8 +337,21 @@ try {
   await click(button('允许外发', policyPanel()))
   assert.deepEqual(policyWrites.at(-1), { taskId: 'task-a', revision: 'preset-1', outbound: true })
   assert.equal(requests.length, countBeforeConsent + 1, 'first explicit consent on the turn triggers a request')
+  const pendingModel = requests.at(-1)
+  policiesByMode.model.scopeId = 'preset-1'
+  policiesByMode.model.revision = 'renewed'
+  await focusWindow()
+  assert.notDeepEqual(cancels.at(-1), pendingModel.input)
+  assert.equal(requests.at(-1), pendingModel)
   await resolve(model)
   assert.match(candidate().textContent, /预测师建议.*失败的用例/)
+  await draw(null)
+  await render({ rootRunId: 'unconsented-model-run' })
+  assert.match(candidate().textContent, /预测师建议.*失败的用例/)
+  assert.equal(requests.at(-1), pendingModel)
+  policiesByMode.model.revision = 'preset-1'
+  delete policiesByMode.model.scopeId
+  await focusWindow()
 
   // Turning off and back on, or switching mode away and back on same turn avoids duplicate outbound
   await click(button('关闭外发', policyPanel()))
@@ -420,12 +433,16 @@ try {
   assert.deepEqual(policyWrites.at(-1), { taskId: 'task-a', revision: 'native-1', outbound: true })
   assert.equal(policiesByMode.native.fallback.outbound, false, 'no implicit fallback consent')
   assert.equal(requests.length, beforeNativeAllow + 1, 'first explicit native consent triggers request')
+  assert.equal(button('正在等待原生预测…', policyPanel()).disabled, true)
   await resolve(native)
   assert.match(candidate().textContent, /原生建议.*截个图我看看/)
 
   // Fallback model suggestion is still rejected while fallback.outbound is false
   await render({ rootRunId: 'native-turn-2' })
+  policiesByMode.native.nativeNotice = '当前 Codex 版本未提供可用的原生预测接口'
   await resolve(model)
+  assert.match(policyPanel().querySelector('summary').textContent, /原生不可用.*展开允许预测师兜底/)
+  delete policiesByMode.native.nativeNotice
   assert.equal(candidate(), null, 'fallback model suggestion rejected until fallback is explicitly consented')
 
   // Enable fallback via target: 'fallback' and fallback.revision; consumes returned full policy
@@ -492,6 +509,11 @@ try {
   await render({ rootRunId: 'native-primary-only' })
   await resolve(native)
   assert.match(candidate().textContent, /原生建议/)
+
+  policiesByMode.native.nativeNotice = '当前 Codex 版本未提供可用的原生预测接口'
+  policiesByMode.native.fallback.unavailable = '预测师仅允许本机回环地址使用 HTTP，请改用 HTTPS 预设'
+  await focusWindow()
+  assert.match(policyPanel().querySelector('summary').textContent, /原生不可用.*HTTPS/)
 
   // When policy.fallback is absent, fallback switch MUST NOT be rendered
   policiesByMode.native = {

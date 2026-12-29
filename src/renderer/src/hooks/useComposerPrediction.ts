@@ -2,7 +2,7 @@ import { useLayoutEffect, useState, useSyncExternalStore } from 'react'
 import type { ComposerPredictionApi, PredictionMode, PredictionPolicy, PredictionRequest, PredictionSuggestion } from '../../../shared/composer-prediction'
 import { ui } from '../ui/interaction-center'
 import { interactionLayers } from '../ui/interaction-layer'
-import { patchTaskDraft, taskDraftSlot } from './taskDrafts'
+import { patchTaskDraft, taskDraftSlot, useTaskDraftField } from './taskDrafts'
 import { useInteractionSelector } from './useInteraction'
 
 const hasPendingInteraction = () => {
@@ -101,7 +101,8 @@ export function useComposerPrediction({
     policyMode, policyRevision, policyRecipient, primaryAllowed,
     fallbackRevision, fallbackRecipient, fallbackAllowed
   ])
-  const [candidate, setCandidate] = useState<{ scope: string; suggestion: PredictionSuggestion } | null>(null)
+  const [candidate, setCandidate] = useTaskDraftField(taskId, 'predictionCandidate')
+  const [pendingScope, setPendingScope] = useState<string>()
 
   function canUseDraft() {
     const draft = taskDraftSlot(taskId)
@@ -136,9 +137,10 @@ export function useComposerPrediction({
       })
       const request = { taskId, sourceRunId, requestId: crypto.randomUUID() }
       pending = request
+      setPendingScope(scope)
       try {
         const next = await api.request(request)
-        if (!cancelled && mode === 'native' && next?.source !== 'native') void refreshPolicy?.()
+        if (!cancelled && isRemoteMode && (!next || next.source === 'local' || mode === 'native')) void refreshPolicy?.()
         if (!cancelled && canUseDraft() && isSuggestionAllowed(next, mode, policyMatches, primaryAllowed, fallbackAllowed)) {
           setCandidate({ scope, suggestion: next })
         }
@@ -146,25 +148,33 @@ export function useComposerPrediction({
         // A failed or unavailable prediction leaves the composer usable with no suggestion.
       } finally {
         pending = undefined
+        if (!cancelled) setPendingScope(undefined)
       }
     })
     return () => {
       cancelled = true
-      if (pending) void api.cancel(pending).catch(() => {})
+      if (pending) {
+        setPendingScope(undefined)
+        void api.cancel(pending).catch(() => {})
+      }
     }
   }, [
     api, canPredict, refreshPolicy, fallbackAllowed, fallbackRecipient, mode, policyMatches,
     policyRecipient, primaryAllowed, promptRevision, requestSpanId, scope, sourceRunId, taskId
   ])
 
-  // Discard an earlier result even if a later settings change restores its exact scope.
-  useLayoutEffect(() => { setCandidate(null) }, [scope])
+  // Keep an accepted result in this task's memory slot across remounts. Do not
+  // discard it during the initial settings/policy read, or replay it after edits.
+  useLayoutEffect(() => {
+    if (candidate && candidate.scope !== scope && policyMatches && mode !== 'off') setCandidate(null)
+  }, [candidate, mode, policyMatches, scope, setCandidate])
 
   const suggestion = canPredict && candidate?.scope === scope
     && isSuggestionAllowed(candidate.suggestion, mode, policyMatches, primaryAllowed, fallbackAllowed)
     ? candidate.suggestion
     : null
   return {
+    pending: canPredict && pendingScope === scope,
     suggestion,
     take(key: 'Tab' | 'Escape') {
       if (!suggestion || !canUseDraft()) return null

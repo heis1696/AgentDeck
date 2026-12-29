@@ -995,12 +995,12 @@ interface PendingConsultBatch {
 | --- | --- |
 | `composer-prediction:request` | 仅 `{ taskId, sourceRunId, requestId }`。返回单条 `{ text, source }` 或 `null`。来源为 local、native、model 或 issue |
 | `composer-prediction:cancel` | 相同三字段，精确取消原窗口的请求。不会终止主任务 |
-| `composer-prediction:policy` | `{ taskId }`。返回工作区、模式、接收方、授权和短期确认版本。原生模式可另含 `fallback` 及本轮 `nativeNotice` |
+| `composer-prediction:policy` | `{ taskId }`。返回工作区、模式、接收方、授权和短期确认版本。短期确认版本刷新时，scopeId 用于识别同一份策略，notice 可说明本轮未产生建议的原因。原生模式可另含 `fallback` 及本轮 `nativeNotice` |
 | `composer-prediction:set-policy` | `{ taskId, revision, outbound }`。仅原生模式可追加 `target: 'fallback'`，须使用兜底自己的版本。返回完整策略 |
 
 主窗口主框架才可调用。工作区同意保存在用户数据目录的 `composer-prediction-policy`，区分原生、独立预测师、兜底和 Issue 主模型。预设、模型、接收地址或风格补充变化后重新核对。CLI 原生预测可使用其自身的会话上下文，可能产生额外费用。Claude 必须在启动进程前允许，回合结束后可等待迟到推送。Codex 仅在核实最新已结束回合后请求预测，官方 0.180.0 未实现该方法，按不可用处理。无候选、取消、请求失败或建议校验不通过均不会触发另一个模型。
 
-自定义模型以最近 128 条任务事件为读取上限，只选清洗过的可见文本。四条历史各最多 240 字符，最近用户输入最多 240 字符，最终回复最多 640 字符。请求独立、无工具、禁止重定向、响应上限 16 KiB、超时 2 秒。思考关闭时输出预算 48 token；显式思考时按协议使用额外预算。自由文本过滤不能保证识别所有秘密。撤销不能收回已经发出的内容。
+自定义模型的 API 预设需使用 HTTPS，仅本机回环地址允许 HTTP。以最近 128 条任务事件为读取上限，只选清洗过的可见文本。四条历史各最多 240 字符，最近用户输入最多 240 字符，最终回复最多 640 字符。请求独立、无工具、禁止重定向、响应上限 16 KiB、超时 15 秒。思考关闭时输出预算 48 token，显式思考时按协议使用额外预算。自由文本过滤不能保证识别所有秘密。撤销不能收回已经发出的内容。
 
 建议不写入对话和施工档案。输入、运行切换、菜单、输入法组合及待处理交互有优先权。Tab 写入可编辑草稿，Esc 忽略，不会自动发送或审批。实现与兼容边界见[设计记录](plan/composer-prediction.md)。
 

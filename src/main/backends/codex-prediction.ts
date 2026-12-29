@@ -50,10 +50,11 @@ function verifiedSourceTurn(result: JsonObject, input: CodexPredictionInput): st
 }
 
 function upstreamLacksPrediction(userAgent: string): boolean {
-  // The upstream v0.180.0 schema declares the endpoint, but the dispatcher is a stub.
-  // A prerelease or vendor build may advertise different behavior under its own version.
+  // Releases predating the endpoint degrade fast. Everything else is decided by the
+  // real thread/prediction/request reply: builds of the same version may or may not
+  // wire the declared method, so a version string alone cannot decide capability.
   const match = /^[^/\s]+\/0\.(\d+)\.(\d+)(?:\s|$)/.exec(userAgent)
-  return !!match && (Number(match[1]) < 180 || (Number(match[1]) === 180 && Number(match[2]) === 0))
+  return !!match && Number(match[1]) < 180
 }
 
 function readPrediction(result: unknown): NativePredictionResult {
@@ -138,8 +139,9 @@ export async function requestCodexPrediction(input: CodexPredictionInput): Promi
       }
       if (pendingId === undefined || frame.id !== pendingId) return
       if (Object.hasOwn(frame, 'error') || !isJsonObject(frame.result)) {
-        // A negative prediction RPC reply cannot authorize a second provider call.
-        if (pendingId < 3 && jsonObject(frame.error).code === -32601) finish({ status: 'unavailable' })
+        // Only method-not-found (including the 0.180.0 stub) proves the
+        // capability is unavailable and permits a separately authorized fallback.
+        if (jsonObject(frame.error).code === -32601) finish({ status: 'unavailable' })
         else fail()
         return
       }

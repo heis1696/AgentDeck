@@ -6,7 +6,9 @@ const choices = [
   { zh: '请总结目前的进展。', en: 'Please summarize the current progress.' },
   { zh: '请说明还有哪些事项待核验。', en: 'Please explain what still needs verification.' },
   { zh: '请解释当前的卡点。', en: 'Please explain the current blocker.' },
-  { zh: '请列出可选方案及其取舍。', en: 'Please outline the options and their trade-offs.' }
+  { zh: '请列出可选方案及其取舍。', en: 'Please outline the options and their trade-offs.' },
+  { zh: '这次验证了哪些场景？', en: 'Which scenarios did you verify?' },
+  { zh: '还有哪些场景需要我手动验证？', en: 'Which scenarios still need manual testing?' }
 ] as const
 
 // Drop whole lines containing attachment syntax, logs or suspicious material.
@@ -16,14 +18,24 @@ const sensitive = /\b(?:api[ _-]?key|access[ _-]?token|auth[ _-]?token|client[ _
 const attachmentOrLog = /!?\[[^\]]*\]\s*[[(:]|attachment|附件|截图|^\s*(?:\$\s|PS\s|at\s+\S+\s*\(|(?:\[?(?:INFO|WARN|ERROR|DEBUG|TRACE|STDOUT|STDERR)\]?)(?:\s|:)|\d{4}-\d\d-\d\d[T ])/i
 const restricted = /批准|授权|放行|跳过确认|免审|删除|清空|覆盖|推送|发布|发版|付款|密钥|危险|\b(?:approv\w*|authoriz\w*|bypass\w*|permit|consent|delet\w*|destruct\w*|push|publish\w*|deploy\w*|release|payment|sudo|force[- ]push)\b/iu
 
-function clean(text: string, secrets: readonly string[]) {
-  if (text.length > 8192) return ''
-  const normalized = text.normalize('NFKC')
-  if (structured.test(normalized) || restricted.test(normalized) || /\p{Cf}/u.test(normalized)) return ''
+// Only input may describe test coverage. Output still uses the original restricted pattern.
+const testCoverage = /测试覆盖(?=率|范围|(?:了|到)?(?:[各全新旧主要核心关键边界异常正常成败]*(?:用例|场景)|\d+\s*(?:个|条|项)|\s*[,。;:!?、]|\s*$))/gmu
+const authorization = /同意执行|确认执行|请确认是否|是否同意|是否允许|是否继续执行|\b(?:permission|allow|confirm execution)\b/iu
+
+function riskyInput(text: string) {
+  return highRisk.test(text) || authorization.test(text) || restricted.test(text.replace(testCoverage, '测试'))
+}
+
+function clean(normalized: string, secrets: readonly string[]) {
+  if (normalized.length > 8192) return ''
+  if (structured.test(normalized) || /\p{Cf}/u.test(normalized)) return ''
   const lines = normalized.split(/\r?\n/)
-  // A heading can introduce a secret or attachment on the following line.
-  if (lines.some(line => /[:=]\s*$/.test(line) && (sensitive.test(line) || attachmentOrLog.test(line)))) return ''
+  // A heading can introduce a sensitive value on the following line.
+  if (/-----BEGIN [^\n]*PRIVATE KEY-----/i.test(normalized)) return ''
+  if (lines.some(line => /[:=][\s*_~`]*$/.test(line) &&
+    (sensitive.test(line) || attachmentOrLog.test(line) || riskyInput(line)))) return ''
   return lines.flatMap(line => {
+    if (riskyInput(line)) return []
     if (sensitive.test(line) || attachmentOrLog.test(line) || /^\s{4}|^\t|\p{Cc}/u.test(line)) return []
     if (secrets.some(secret => secret && line.includes(secret.normalize('NFKC')))) return []
     const value = reviewText(line, [], 8192)
@@ -61,7 +73,15 @@ export function predictionContent(task: Task, events: readonly TaskEvent[], secr
   const latest = current.slice().reverse()
   const final = latest.find(event => event.kind === 'final')
   if (!final || recent.some(event => event.seq > final.seq && ['final', 'text', 'user', 'tool'].includes(event.kind))) return
-  const reply = clean(final.text ?? '', secrets)
+  // Track risk before dropping lines, clipping or deduplicating visible messages.
+  let risky = false
+  const read = (event: TaskEvent) => {
+    const raw = event.text ?? ''
+    const normalized = raw.normalize('NFKC')
+    if (riskyInput(normalized)) risky = true
+    return raw.length > 8192 ? '' : clean(normalized, secrets)
+  }
+  const reply = read(final)
   if (!reply) return
 
   // Only provably visible prose is quoted: user messages must come from the user (no system
@@ -73,10 +93,10 @@ export function predictionContent(task: Task, events: readonly TaskEvent[], secr
     if (event.kind === 'user') {
       const origin = (event.data as { relayOrigin?: unknown } | undefined)?.relayOrigin
       if (origin !== 'user' || event.type === 'agentdeck.system-input') continue
-      const text = clip(clean(event.text ?? '', secrets), HISTORY_MESSAGE_LIMIT)
+      const text = clip(read(event), HISTORY_MESSAGE_LIMIT)
       if (text) visible.push({ role: 'user', text })
     } else if (event.kind === 'final' && event.execution?.runId === task.runId) {
-      const text = clip(clean(event.text ?? '', secrets), HISTORY_MESSAGE_LIMIT)
+      const text = clip(read(event), HISTORY_MESSAGE_LIMIT)
       if (text) visible.push({ role: 'assistant', text })
     }
   }
@@ -93,8 +113,12 @@ export function predictionContent(task: Task, events: readonly TaskEvent[], secr
   const local = /(?:卡点|受阻|阻塞|\bblock(?:ed|er|ers)\b)/i.test(reply) ? candidates[2]
     : /(?:待核验|待验证|尚未验证|仍需验证|\b(?:unverified|still needs? verification)\b)/i.test(reply) ? candidates[1]
     : /(?:取舍|可选方案|\b(?:trade-offs?|options)\b)/i.test(reply) ? candidates[3]
-    : /(?:进展|已完成|\b(?:progress|completed)\b)/i.test(reply) ? candidates[0] : null
-  return { seq: final.seq, local, quote: { status: task.status, history, ...(message ? { user: message } : {}), reply } }
+    : /(?:进展|已完成|\b(?:progress|completed)\b)/i.test(reply) ? candidates[0]
+    : /(?:回归|验证|测试|检查|核验|验收)\s*(?:已|全部|均)?\s*通过|修复\s*完成/i.test(reply) ||
+      /\b(?:tests?|checks?|verification|regression)\s+(?:have\s+)?passed\b|\bfix\s+complete\b/i.test(reply) ? candidates[4]
+    : /验证|回归|测试|冒烟|构建|\b(?:smoke|typecheck|unit tests?)\b/i.test(reply) ? candidates[5] : null
+  return { seq: final.seq, local, ...(risky ? { risky } : {}),
+    quote: { status: task.status, history, ...(message ? { user: message } : {}), reply } }
 }
 
 /** Free-text prediction prompt for the dedicated prediction agent. The quote is already
@@ -130,7 +154,7 @@ export function acceptPrediction(text: string | null | undefined,
   if (secrets.some(secret => secret && normalized.includes(secret.normalize('NFKC')))) return null
   const quote = content.quote
   const visible = [...(quote.user ? [quote.user] : []), quote.reply, ...quote.history.map(item => item.text)]
-  if (highRisk.test([quote.status, ...visible].join('\n')) &&
+  if ((content.risky || highRisk.test([quote.status, ...visible].join('\n'))) &&
     (affirmation.test(normalized) || consentResidue.test(normalized.replace(/[\p{P}\p{Z}\s]+/gu, '')))) return null
   if (visible.some(text => text.normalize('NFKC').toLowerCase() === normalized.toLowerCase())) return null
   return value

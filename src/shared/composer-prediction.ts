@@ -29,12 +29,16 @@ export interface PredictionPolicy {
   workspace: string
   recipient?: string
   revision: string
+  /** Opaque identity of this policy, stable across renewals of the confirmation deadline. */
+  scopeId?: string
+  /** Explanation for the last attempt, without response text or credentials. */
+  notice?: string
   outbound: boolean
   unavailable?: string
   nativeNotice?: string
   mode?: 'native' | 'model' | 'issue'
   /** Only present in native mode. Opt in independently of the primary source. */
-  fallback?: Pick<PredictionPolicy, 'recipient' | 'revision' | 'outbound' | 'unavailable'>
+  fallback?: Pick<PredictionPolicy, 'recipient' | 'revision' | 'scopeId' | 'outbound' | 'unavailable'>
 }
 export interface ComposerPredictionApi {
   request(input: PredictionRequest): Promise<PredictionSuggestion | null>

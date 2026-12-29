@@ -33,6 +33,17 @@ function localDirectory(dir: string) {
 
 export type PolicyMode = 'native' | 'model' | 'issue' | 'fallback'
 
+function predictionSetupProblem(host: Host): string {
+  const agent = host.agents.find(isPredictionAgent)
+  const preset = host.presets.find(p => p.id === agent?.presetId)
+  if (!agent?.model?.trim() || !preset || !preset.apiKey) return '请在系统引擎中为预测师配置 API 预设和模型'
+  if (!predictionEndpoint(preset)) {
+    if (/^http:\/\//i.test(preset.baseURL)) return '预测师仅允许本机回环地址使用 HTTP，请改用 HTTPS 预设'
+    return '预测师 API 地址不可用，请检查协议、路径及地址中是否包含凭据或查询参数'
+  }
+  return '预测师模型名称、API 地址路径或密钥格式无效，请检查预设'
+}
+
 function recipientFor(host: Host, task: Task, mode: PolicyMode) {
   const dedicated = mode === 'model' || mode === 'fallback'
   const agent = dedicated ? host.agents.find(isPredictionAgent) : host.agents.find(a => a.id === task.agentId)
@@ -120,7 +131,7 @@ export function observePredictionPolicy(host: Host, dir: string, task: Task | un
   const target = accessible && allowed ? recipient : undefined
   const reason = !accessible ? '工作区无法访问' : mode === 'native' ? '该后端无法提供可核实的原生预测'
     : mode === 'issue' ? '本轮没有可核验的主模型 API 连接，或模型配置已变更'
-    : recipient ? '预测师在此工作区不可用' : '请在系统引擎中为预测师配置 API 预设和模型'
+    : recipient ? '预测师在此工作区不可用' : predictionSetupProblem(host)
   const view: Omit<PredictionPolicy, 'revision'> = {
     ...base, outbound: !!saved?.binding && !!target && saved.binding === binding(saved.id),
     ...(!target ? { unavailable: reason } : {})
