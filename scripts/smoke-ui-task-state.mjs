@@ -485,14 +485,14 @@ section('托盘编辑防丢字：条目被自动发出后编辑内容放回输�
   ok(followBox().value === '先放着', '用户主动清空：编辑内容不放回输入框')
   ok(!pendingTray(), '清空后托盘消失')
 
-  // 场景 4：移除一条刚被自动发出的消息 → 明确说「已自动发出」，不再说「移除失败」
+  // 场景 4：移除已受理消息时提示取消对应任务，避免误报移除失败
   await typeInto(followBox(), '会被自动发出的一条')
   await keyOn(followBox(), 'Enter')
   const lastItemId = taskNow()?.pendingFollowUps?.[0]?.id
   ok(Boolean(lastItemId), '场景 4 的待发送条目就位')
   bridge.markPendingFollowUpSent(lastItemId)
   await click(trayRemoveBtn())
-  ok(container.textContent.includes('该消息已自动发出，无法移除'), '移除已自动发出的消息给出明确提示（修复前是「移除失败」）')
+  ok(container.textContent.includes('消息已受理。如需停止执行，请取消对应任务。'), '移除已受理消息时说明状态和取消途径')
   ok(!container.textContent.includes('移除失败'), '不再出现误导性的「移除失败」')
   await unmount()
 }

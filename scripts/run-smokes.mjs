@@ -22,7 +22,8 @@ const JOB_TIMEOUT_MS = 30 * 60_000;
 
 // 断言依赖真实耗时（如 smoke-delegate 要求锁文件 5 秒内算新鲜），抢机器会误报：等并发池清空后逐个单独跑
 const EXCLUSIVE = new Set([
-  'smoke-event-log.mjs', // Windows owner probes compete with the live writer lock deadline.
+  'smoke-event-log.mjs', 'smoke-event-log-slow-probe.mjs', // Both exercise the same lock and flush deadlines.
+  'smoke-meeting-runner.mjs', // Includes a 3s bound on session startup during detach recovery.
   'smoke-delegate.mjs', 'smoke-delegate-scenarios.mjs', 'smoke-delegate-followup.mjs', 'smoke-dispatch-ownership.mjs',
   'smoke-delegate-mutation.mjs', 'smoke-auto-merge.mjs', 'smoke-sparse-worktree.mjs', 'smoke-monitor-invariants.mjs', 'smoke-long-running-timeout.mjs',
   'smoke-renderer-data.mjs', 'smoke-renderer-events.mjs', 'smoke-store-performance.mjs', 'smoke-issue-performance.mjs',

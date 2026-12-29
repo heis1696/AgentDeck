@@ -283,7 +283,7 @@ const api = {
       if (!task) return settle({ ok: false, error: '任务不存在（烟测桥）' })
       // 与主进程契约一致：刚被自动发出的条目带错误码拒绝（渲染层据此把「移除失败」换成明确提示）
       if (itemId && sentPendingFollowUpIds.has(itemId)) {
-        return settle({ ok: false, code: 'pending_followup_already_sent', error: '该消息已自动发出' })
+        return settle({ ok: false, withdrawal: 'accepted', code: 'pending_followup_already_sent', error: '该消息已自动发出' })
       }
       mutateTask(taskId, (target) => {
         target.pendingFollowUps = itemId ? (target.pendingFollowUps ?? []).filter((entry) => entry.id !== itemId) : []
