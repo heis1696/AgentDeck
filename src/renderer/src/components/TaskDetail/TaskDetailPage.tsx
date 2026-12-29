@@ -315,7 +315,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     () => focusedConsults.filter((item) => item.status === 'running' || item.status === 'pending_confirm'),
     [focusedConsults]
   )
-  const focusedAgentName = agents.find((agent) => agent.id === focusedTask.agentId)?.name
+  // 顶栏驾驶舱信息带：当前执行队长（色点/名/模型）与分支/改动胶囊上下文
+  const focusedAgent = agents.find((agent) => agent.id === focusedTask.agentId)
+  const focusedAgentName = focusedAgent?.name
+  const agentName = focusedAgentName || focusedTask.backend
+  const agentColor = focusedAgent?.color
+  const agentModel = [
+    focusedAgent?.model || (focusedAgentName ? focusedTask.backend : ''),
+    focusedTask.thinking ? `思考:${focusedTask.thinking}` : ''
+  ].filter(Boolean).join(' · ')
+  const branchName = currentIntegration?.branch || focusedTask.worktree?.branch || undefined
+  const workspacePath = previewDirectory(focusedTask) || rootTask.workdir
+  const workspaceLabel = workspacePath ? workspacePath.split(/[\\/]/).filter(Boolean).pop() : undefined
+  const onOpenProps = useCallback(() => openDrawer('props', 'meta'), [openDrawer])
+  // Task 类型上无 issueIdentifier 字段（契约里 rootTask.issueIdentifier 不存在），编号唯一来源是 issue 投影
+  const issueIdentifier = issue?.identifier || undefined
 
   return (
     <ChatResources taskId={focusedTask.id} dockRootId={dockRootId} workdir={previewDirectory(focusedTask) || rootTask.workdir} revision={focusedTask.status} reclaimedDir={worktreeReclaimed(focusedTask) ? focusedTask.worktree?.path : undefined}>
@@ -347,7 +361,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       />
 
       <div className="wb-stage">
-        <header className="wb-stage-head">
+        <header className={`wb-stage-head is-${statusTone}`}>
           <StageCrumbBar
             treeCollapsed={treeCollapsed} hasTopology={hasTopology} treeNodes={treeNodes}
             handleToggleTree={handleToggleTree} focusedNodeId={focusedNodeId} rootId={rootId}
@@ -359,8 +373,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             relayConclusion={relayConclusion} handleRelayPillClick={handleRelayPillClick}
             relayStage={relayStage} totalStages={totalStages} sessionIndex={relaySessionIndex}
             totalSessions={totalSessions} handoffCount={relayHandoffCount}
-            relays={relays} showTaskContext={showTaskContext} statusTone={statusTone}
+            relays={relays} statusTone={statusTone}
             statusLabel={statusLabel}
+            issueIdentifier={issueIdentifier}
           />
 
           <StageActions
@@ -377,6 +392,15 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             copyResultText={copyResultText}
             moreActions={moreActions}
             moreMenuTriggerRef={moreMenuTriggerRef}
+            showTaskContext={showTaskContext}
+            agentName={agentName}
+            agentColor={agentColor}
+            agentModel={agentModel}
+            branchName={branchName}
+            workspaceLabel={workspaceLabel}
+            diffTotal={diffTotal}
+            onOpenFiles={onOpenFilesDrawer}
+            onOpenProps={onOpenProps}
           />
         </header>
 

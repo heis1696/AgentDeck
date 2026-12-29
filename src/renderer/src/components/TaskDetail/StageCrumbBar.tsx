@@ -1,10 +1,9 @@
-// 顶栏左半：左树开关、面包屑或标题重命名、接力胶囊与状态胶囊。
-import type { RefObject } from 'react'
-import { ArrowLeft, BrainCircuit, ChevronRight, PanelLeft, PanelLeftClose, Search, Target, Zap } from 'lucide-react'
+// 顶栏左半：左树开关、Issue 编号胶囊、面包屑或标题重命名、接力胶囊与状态胶囊。
+import { useEffect, useRef, useState, type RefObject } from 'react'
+import { ArrowLeft, BrainCircuit, Check, ChevronRight, PanelLeft, PanelLeftClose, Search, Target, Zap } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
 import { suspendedDetailLabel } from '../../labels'
-import { isComposingKey } from '../../ui/interaction-center'
-import { previewDirectory } from '../../ui/openWorkspacePreview'
+import { isComposingKey, ui } from '../../ui/interaction-center'
 import type { findBreadcrumb, MissionTreeNode } from '../task/missionTreeModel'
 
 interface StageCrumbBarProps {
@@ -37,13 +36,13 @@ interface StageCrumbBarProps {
   totalSessions?: number
   handoffCount?: number
   relays: { length: number }
-  showTaskContext: boolean
   statusTone: string
   statusLabel: string
+  issueIdentifier?: string
 }
 
 export function StageCrumbBar({
-  treeCollapsed, hasTopology, treeNodes, handleToggleTree, focusedNodeId, rootId, handleFocusNode, isMemberView, isChildView, focusedTask, renaming, renameInputRef, renameDraft, setRenameDraft, commitRename, cancelRename, renameTriggerRef, startRename, rootTask, breadcrumb, showRelayPill, relayConclusion, handleRelayPillClick, relayStage, totalStages, sessionIndex, totalSessions, handoffCount, relays, showTaskContext, statusTone, statusLabel
+  treeCollapsed, hasTopology, treeNodes, handleToggleTree, focusedNodeId, rootId, handleFocusNode, isMemberView, isChildView, focusedTask, renaming, renameInputRef, renameDraft, setRenameDraft, commitRename, cancelRename, renameTriggerRef, startRename, rootTask, breadcrumb, showRelayPill, relayConclusion, handleRelayPillClick, relayStage, totalStages, sessionIndex, totalSessions, handoffCount, relays, statusTone, statusLabel, issueIdentifier
 }: StageCrumbBarProps) {
   const stageTotal = totalStages ?? Math.max(relayStage, relays.length)
   const sessionTotal = totalSessions ?? relays.length
@@ -67,6 +66,21 @@ export function StageCrumbBar({
   const relayPillShort = shortConclusion
     ? `阶段 ${relayStage} · ${shortConclusion}`
     : !rootTask.continuousRelay && stageTotal > 1 ? `阶段 ${relayStage}/${stageTotal}` : `阶段 ${relayStage}`
+  // Issue 编号胶囊：点击复制并短暂切换 ✓ 态；切编号或卸载时清定时器，防止跨任务闪态或泄漏
+  const [issueIdCopied, setIssueIdCopied] = useState(false)
+  const issueIdCopyTimerRef = useRef<number | null>(null)
+  useEffect(() => {
+    setIssueIdCopied(false)
+    return () => { window.clearTimeout(issueIdCopyTimerRef.current ?? undefined) }
+  }, [issueIdentifier])
+  const handleCopyIssueIdentifier = () => {
+    if (!issueIdentifier) return
+    void navigator.clipboard?.writeText(issueIdentifier)
+    ui.toast.success(`已复制编号 ${issueIdentifier}`)
+    window.clearTimeout(issueIdCopyTimerRef.current ?? undefined)
+    setIssueIdCopied(true)
+    issueIdCopyTimerRef.current = window.setTimeout(() => setIssueIdCopied(false), 1400)
+  }
   return (
     <div className="wb-stage-crumb-bar">
       <button
@@ -92,31 +106,45 @@ export function StageCrumbBar({
       ) : null}
 
       {focusedNodeId === rootId ? (
-        renaming ? (
-          <input
-            ref={renameInputRef}
-            autoFocus
-            className="title-edit-input"
-            value={renameDraft}
-            onChange={(e) => setRenameDraft(e.target.value)}
-            onBlur={() => { void commitRename(false) }}
-            onKeyDown={(e) => {
-              if (isComposingKey(e.nativeEvent)) return
-              if (e.key === 'Enter') { e.preventDefault(); void commitRename(true) }
-              else if (e.key === 'Escape') { e.preventDefault(); cancelRename() }
-            }}
-          />
-        ) : (
-          <button
-            ref={renameTriggerRef}
-            type="button"
-            className="title-edit wb-stage-title"
-            onClick={startRename}
-            title="点击重命名"
-          >
-            <span className="task-title-text">{rootTask.title}</span>
-          </button>
-        )
+        <>
+          {issueIdentifier && (
+            <button
+              type="button"
+              className={`wb-issue-id-chip${issueIdCopied ? ' is-copied' : ''}`}
+              onClick={handleCopyIssueIdentifier}
+              title={`点击复制编号 ${issueIdentifier}`}
+              aria-label={`复制 Issue 编号 ${issueIdentifier}`}
+            >
+              {issueIdCopied && <Check size={10} aria-hidden="true" />}
+              <span>{issueIdentifier}</span>
+            </button>
+          )}
+          {renaming ? (
+            <input
+              ref={renameInputRef}
+              autoFocus
+              className="title-edit-input"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => { void commitRename(false) }}
+              onKeyDown={(e) => {
+                if (isComposingKey(e.nativeEvent)) return
+                if (e.key === 'Enter') { e.preventDefault(); void commitRename(true) }
+                else if (e.key === 'Escape') { e.preventDefault(); cancelRename() }
+              }}
+            />
+          ) : (
+            <button
+              ref={renameTriggerRef}
+              type="button"
+              className="title-edit wb-stage-title"
+              onClick={startRename}
+              title="点击重命名"
+            >
+              <span className="task-title-text">{rootTask.title}</span>
+            </button>
+          )}
+        </>
       ) : (
         <nav className="wb-breadcrumb" aria-label="执行路径">
           {focusedNodeId === 'goal' ? (
@@ -156,12 +184,6 @@ export function StageCrumbBar({
           <span className="wb-relay-text-short" aria-hidden="true">{relayPillShort}</span>
           <span className="wb-relay-text-mini" aria-hidden="true">阶段 {relayStage}</span>
         </button>
-      )}
-
-      {showTaskContext && (
-        <span className="wb-meta-inline mono" title={`执行后端 ${focusedTask.backend}`}>
-          {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}{!(previewDirectory(focusedTask) || rootTask.workdir) ? ' · 无工作区' : ''}
-        </span>
       )}
 
       <span className={`wb-status-pill is-${statusTone}`} title={suspendedDetailLabel(focusedTask) || undefined}>

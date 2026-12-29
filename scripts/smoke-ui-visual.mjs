@@ -448,10 +448,14 @@ if (process.argv.includes('--serve')) {
         const runInner = document.querySelector('.wb-run-rail-inner')
         const turn = document.querySelector('.wb-stage-body .log.chat > .turn')
         const composer = document.querySelector('.wb-stage-compose .followup')
+        const cockpit = document.querySelector('.wb-cockpit-meta')
         const rect = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 } }
         return {
           headOverflow: head ? head.scrollWidth - head.clientWidth : 99,
+          headWidth: head ? Math.round(head.getBoundingClientRect().width) : 0,
           headHeight: head ? Math.round(head.getBoundingClientRect().height) : 99,
+          headRunning: Boolean(head?.classList.contains('is-running')),
+          cockpitVisible: Boolean(cockpit && getComputedStyle(cockpit).display !== 'none' && cockpit.getBoundingClientRect().width > 0),
           titleWidth: title ? Math.round(title.getBoundingClientRect().width) : 0,
           railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0,
           visibleRailLabels: railLabels.filter((el) => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0).length,
@@ -461,6 +465,12 @@ if (process.argv.includes('--serve')) {
         }
       })
       check(laneMetrics.headOverflow <= 1 && laneMetrics.headHeight <= 52, `${width}: stage header stays single-line with zero horizontal overflow`, laneMetrics)
+      check(laneMetrics.headRunning, `${width}: running task applies is-running shimmer class on stage header`, laneMetrics)
+      if (laneMetrics.headWidth >= 860) {
+        check(laneMetrics.cockpitVisible, `${width}: wide stage header (${laneMetrics.headWidth}px) displays cockpit context chips`, laneMetrics)
+      } else {
+        check(!laneMetrics.cockpitVisible, `${width}: narrow stage header (${laneMetrics.headWidth}px) hides cockpit context chips to preserve title space`, laneMetrics)
+      }
       check(laneMetrics.titleWidth >= 96, `${width}: stage title preserves legible width >= 96px`, laneMetrics)
       check(laneMetrics.railWidth === 44 && laneMetrics.visibleRailLabels >= 4, `${width}: 44px InspectorRail keeps visible 2-char labels`, laneMetrics)
       check(Boolean(laneMetrics.runInner && laneMetrics.turn && laneMetrics.composer), `${width}: RunRail, chat turn, and composer all mounted for lane alignment check`, laneMetrics)

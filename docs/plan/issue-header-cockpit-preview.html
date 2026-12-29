@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AgentDeck — Issue 顶栏驾驶舱信息带与氛围质感视觉基准</title>
+<style>
+  :root {
+    --edge: #ffffff;
+    --app-shell: #0a0b0f;
+    --bg: #101217;
+    --bg-raised: #171a21;
+    --bg-hover: #20242d;
+    --bg-inset: #0c0e12;
+    --bg-overlay: #1c2029;
+    --border: color-mix(in srgb, var(--edge) 10%, transparent);
+    --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+    --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+    --text: #f1f3f8;
+    --text-dim: #a4abba;
+    --text-faint: #808899;
+    --accent: #7f97ff;
+    --accent-2: #3ad6c3;
+    --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+    --nav-active-border: color-mix(in srgb, var(--accent) 28%, transparent);
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --status-suspended: #a78bfa;
+    --status-suspended-bg: rgba(167, 139, 250, 0.14);
+    --status-suspended-fg: #c4b5fd;
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-pill: 999px;
+    --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+    --text-title-sm: 14px;
+    --text-caption: 12px;
+    --text-micro: 11px;
+  }
+
+  html.light {
+    --edge: #0f172a;
+    --app-shell: #eef1f6;
+    --bg: #f6f8fb;
+    --bg-raised: #ffffff;
+    --bg-hover: #edf1f8;
+    --bg-inset: #e8ecf3;
+    --bg-overlay: #ffffff;
+    --border: color-mix(in srgb, var(--edge) 11%, transparent);
+    --border-strong: color-mix(in srgb, var(--edge) 22%, transparent);
+    --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #6b7280;
+    --accent: #4c61e6;
+    --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
+    --nav-active-border: color-mix(in srgb, var(--accent) 26%, transparent);
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.11);
+    --status-running-fg: #0f766e;
+    --status-done: #059669;
+    --status-done-bg: rgba(5, 150, 105, 0.11);
+    --status-done-fg: #047857;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.11);
+    --status-failed-fg: #b91c1c;
+    --status-suspended: #7c3aed;
+    --status-suspended-bg: rgba(124, 58, 237, 0.11);
+    --status-suspended-fg: #6d28d9;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 24px 40px;
+    background: var(--app-shell);
+    color: var(--text);
+    font-family: var(--font-ui);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    font-size: 12px;
+  }
+  .toolbar strong { margin-right: 6px; font-size: 13px; }
+  .toolbar button {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .toolbar button.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .demo-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .demo-caption {
+    font-size: 12px;
+    color: var(--text-faint);
+    font-family: var(--mono);
+  }
+
+  .stage-frame {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    overflow: hidden;
+    transition: width 180ms ease;
+    max-width: 100%;
+  }
+
+  /* ======== 核心生产目标样式：驾驶舱顶栏 (.wb-stage-head) ======== */
+  @keyframes wb-head-shimmer {
+    0% { background-position: -45% 0; }
+    100% { background-position: 145% 0; }
+  }
+
+  .wb-stage-head {
+    position: relative;
+    z-index: 26;
+    container: stage-head / inline-size;
+    min-height: 46px;
+    padding: 6px 16px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--bg-raised) 56%, var(--bg)) 0%,
+      var(--bg) 100%
+    );
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
+  }
+
+  .wb-stage-head.is-running {
+    background:
+      radial-gradient(ellipse 46% 120% at 14% 0%, color-mix(in srgb, var(--status-running) 8%, transparent), transparent 72%),
+      linear-gradient(180deg, color-mix(in srgb, var(--bg-raised) 56%, var(--bg)) 0%, var(--bg) 100%);
+  }
+
+  .wb-stage-head.is-running::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    pointer-events: none;
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--status-running) 26%, transparent) 22%,
+      var(--status-running) 50%,
+      color-mix(in srgb, var(--accent) 42%, var(--status-running)) 64%,
+      transparent 100%
+    );
+    background-size: 44% 100%;
+    background-repeat: no-repeat;
+    animation: wb-head-shimmer 2.8s ease-in-out infinite;
+  }
+
+  .wb-stage-head.is-suspended::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 1px;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--status-suspended) 52%, transparent) 50%,
+      transparent 100%
+    );
+  }
+
+  .wb-stage-crumb-bar {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .icon-btn:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border); }
+
+  /* 1. Issue 编号胶囊（点击复制） */
+  .wb-issue-id-chip {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-size: var(--text-micro);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+  }
+  .wb-issue-id-chip:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .wb-issue-id-chip.is-copied {
+    border-color: color-mix(in srgb, var(--status-done) 42%, var(--border));
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+  }
+
+  .wb-stage-title {
+    flex: 0 1 auto;
+    min-width: 96px;
+    max-width: 100%;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: var(--text-title-sm);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: text;
+    text-align: left;
+  }
+  .wb-stage-title:hover { background: var(--bg-hover); border-color: var(--border-subtle); }
+
+  .wb-relay-pill {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--nav-active-border);
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-micro);
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .wb-relay-text-short, .wb-relay-text-mini { display: none; }
+
+  .wb-status-pill {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-micro);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .wb-status-pill.is-running {
+    background: var(--status-running-bg);
+    border: 1px solid color-mix(in srgb, var(--status-running) 30%, transparent);
+    color: var(--status-running-fg);
+  }
+  .wb-status-pill.is-done {
+    background: var(--status-done-bg);
+    border: 1px solid color-mix(in srgb, var(--status-done) 28%, transparent);
+    color: var(--status-done-fg);
+  }
+  .wb-status-pill.is-suspended {
+    background: var(--status-suspended-bg);
+    border: 1px solid color-mix(in srgb, var(--status-suspended) 34%, transparent);
+    color: var(--status-suspended-fg);
+  }
+  .wb-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  /* 右半：驾驶舱信息带 + 细分割线 + 主动作 + 更多 */
+  .wb-stage-actions {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .wb-cockpit-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  /* 2. 当前执行队长徽章（色点 + 名字 + 模型/思考） */
+  .wb-captain-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .wb-captain-chip:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .wb-captain-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg-raised) 80%, transparent);
+  }
+  .wb-captain-name {
+    color: var(--text);
+    font-weight: 600;
+    max-width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wb-captain-sep {
+    color: var(--text-faint);
+    opacity: 0.6;
+  }
+  .wb-captain-model {
+    font-family: var(--mono);
+    color: var(--text-faint);
+    max-width: 148px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 3. 分支 / 改动数微胶囊（点击直达文件抽屉） */
+  .wb-branch-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .wb-branch-chip:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .wb-branch-chip.has-diff {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  }
+  .wb-branch-name {
+    font-family: var(--mono);
+    max-width: 132px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wb-branch-diff {
+    display: inline-flex;
+    align-items: center;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: var(--text-micro);
+    font-weight: 700;
+  }
+
+  /* 精致竖发丝分割线 */
+  .wb-head-divider {
+    width: 1px;
+    height: 16px;
+    margin-inline: 2px;
+    background: var(--border-strong);
+    flex: 0 0 auto;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn.danger {
+    border-color: color-mix(in srgb, var(--status-failed) 42%, transparent);
+    background: var(--status-failed-bg);
+    color: var(--status-failed-fg);
+  }
+  .btn.more { width: 28px; padding: 0; color: var(--text-dim); }
+
+  /* ======== 4 档容器断点渐进退让 ======== */
+  @container stage-head (max-width: 1039px) {
+    .wb-stage-head .wb-captain-sep,
+    .wb-stage-head .wb-captain-model { display: none; }
+    .wb-stage-head .wb-branch-name { max-width: 96px; }
+  }
+
+  @container stage-head (max-width: 859px) {
+    .wb-stage-head .wb-cockpit-meta,
+    .wb-stage-head .wb-head-divider { display: none; }
+    .wb-stage-head .wb-relay-text-full { display: none; }
+    .wb-stage-head .wb-relay-text-short { display: inline; }
+  }
+
+  @container stage-head (max-width: 679px) {
+    .wb-stage-head .wb-issue-id-chip { display: none; }
+  }
+
+  @container stage-head (max-width: 599px) {
+    .wb-stage-head .wb-stage-crumb-bar { gap: 6px; }
+    .wb-stage-head .wb-relay-text-short { display: none; }
+    .wb-stage-head .wb-relay-text-mini { display: inline; }
+    .wb-stage-head .wb-primary-act { width: 28px; min-width: 28px; padding: 0; }
+    .wb-stage-head .wb-primary-act-label { display: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .wb-stage-head.is-running::after {
+      animation: none;
+      background-size: 100% 100%;
+      opacity: 0.45;
+    }
+  }
+
+  .stage-body-mock {
+    padding: 20px 40px;
+    color: var(--text-faint);
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <strong>顶栏驾驶舱信息带 + 氛围质感 · 视觉基准</strong>
+    <button class="active" data-w="1340">1440 无抽屉 (stage 1340px)</button>
+    <button data-w="940">1440 单抽屉 (stage 940px)</button>
+    <button data-w="780">1280 抽屉+自动收树 (stage 780px)</button>
+    <button data-w="616">980 左树展开 (stage 616px)</button>
+    <button data-w="516">极窄双栏 (stage 516px)</button>
+    <button id="toggleTheme">切换浅色 / 暗色</button>
+  </div>
+
+  <!-- 1. 运行态（含底缘流光细线 + 满配驾驶舱） -->
+  <div class="demo-section">
+    <div class="demo-caption">状态 1：运行中（is-running 底缘流光细线 + 顶部微光 + Issue 编号 + 队长徽章 + 分支/改动胶囊）</div>
+    <div class="stage-frame" style="width: 1340px">
+      <header class="wb-stage-head is-running">
+        <div class="wb-stage-crumb-bar">
+          <button class="icon-btn" title="展开执行拓扑">◧</button>
+          <button class="wb-issue-id-chip" onclick="copyChip(this)" title="点击复制编号 AD-42">AD-42</button>
+          <button class="wb-stage-title">重构 Issue 详情页顶栏信息架构与统一阅读列中轴</button>
+          <button class="wb-relay-pill">
+            <span class="wb-relay-text-full">持续施工 · 第 2 阶段</span>
+            <span class="wb-relay-text-short">阶段 2</span>
+            <span class="wb-relay-text-mini">阶段 2</span>
+          </button>
+          <span class="wb-status-pill is-running"><i class="wb-dot"></i>执行中</span>
+        </div>
+        <div class="wb-stage-actions">
+          <div class="wb-cockpit-meta">
+            <button class="wb-captain-chip" title="当前执行队长：N基米 · gemini-4-neon · 思考:high（点击打开属性抽屉）">
+              <span class="wb-captain-dot" style="background: #8b5cf6"></span>
+              <span class="wb-captain-name">N基米</span>
+              <span class="wb-captain-sep">·</span>
+              <span class="wb-captain-model">gemini-4-neon · high</span>
+            </button>
+            <button class="wb-branch-chip has-diff" title="当前分支 main · 4 个文件有改动（点击打开文件抽屉）">
+              <span>⎇</span>
+              <span class="wb-branch-name">main</span>
+              <span class="wb-branch-diff">4</span>
+            </button>
+          </div>
+          <span class="wb-head-divider" aria-hidden="true"></span>
+          <button class="btn danger wb-primary-act"><span>■</span><span class="wb-primary-act-label">停止</span></button>
+          <button class="btn more" title="更多操作">⋯</button>
+        </div>
+      </header>
+      <div class="stage-body-mock">
+        <span>← 聊天阅读区起点对齐（820px）</span>
+        <span>右侧接 44px 垂直检视轨 →</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. 挂起态（沉静紫罗兰底缘细线） -->
+  <div class="demo-section">
+    <div class="demo-caption">状态 2：挂起中（is-suspended 沉静紫罗兰底缘细线，等待队员回报）</div>
+    <div class="stage-frame" style="width: 1340px">
+      <header class="wb-stage-head is-suspended">
+        <div class="wb-stage-crumb-bar">
+          <button class="icon-btn">◧</button>
+          <button class="wb-issue-id-chip" onclick="copyChip(this)">AD-42</button>
+          <button class="wb-stage-title">并行派发三路 UI 重构子单并等待核验</button>
+          <span class="wb-status-pill is-suspended"><i class="wb-dot"></i>等待队员</span>
+        </div>
+        <div class="wb-stage-actions">
+          <div class="wb-cockpit-meta">
+            <button class="wb-captain-chip">
+              <span class="wb-captain-dot" style="background: #3b82f6"></span>
+              <span class="wb-captain-name">ZCode-flash</span>
+              <span class="wb-captain-sep">·</span>
+              <span class="wb-captain-model">GLM-5.4</span>
+            </button>
+            <button class="wb-branch-chip">
+              <span>⎇</span>
+              <span class="wb-branch-name">agentdeck/feat-header</span>
+            </button>
+          </div>
+          <span class="wb-head-divider" aria-hidden="true"></span>
+          <button class="btn danger wb-primary-act"><span>■</span><span class="wb-primary-act-label">停止</span></button>
+          <button class="btn more">⋯</button>
+        </div>
+      </header>
+    </div>
+  </div>
+
+  <!-- 3. 完成态（干净无流光，主动作复制结果） -->
+  <div class="demo-section">
+    <div class="demo-caption">状态 3：已完成（安静表面层次 + Issue 编号 + 队长徽章 + 分支改动 + 复制结果）</div>
+    <div class="stage-frame" style="width: 1340px">
+      <header class="wb-stage-head is-done">
+        <div class="wb-stage-crumb-bar">
+          <button class="icon-btn">◧</button>
+          <button class="wb-issue-id-chip" onclick="copyChip(this)">AD-42</button>
+          <button class="wb-stage-title">重构 Issue 详情页顶栏信息架构与统一阅读列中轴</button>
+          <span class="wb-status-pill is-done"><i class="wb-dot"></i>已完成</span>
+        </div>
+        <div class="wb-stage-actions">
+          <div class="wb-cockpit-meta">
+            <button class="wb-captain-chip">
+              <span class="wb-captain-dot" style="background: #8b5cf6"></span>
+              <span class="wb-captain-name">N基米</span>
+              <span class="wb-captain-sep">·</span>
+              <span class="wb-captain-model">agy</span>
+            </button>
+            <button class="wb-branch-chip has-diff">
+              <span>⎇</span>
+              <span class="wb-branch-name">agentdeck</span>
+              <span class="wb-branch-diff">12</span>
+            </button>
+          </div>
+          <span class="wb-head-divider" aria-hidden="true"></span>
+          <button class="btn wb-primary-act"><span>⧉</span><span class="wb-primary-act-label">复制结果</span></button>
+          <button class="btn more">⋯</button>
+        </div>
+      </header>
+    </div>
+  </div>
+
+  <script>
+    document.querySelectorAll('.toolbar button[data-w]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.toolbar button[data-w]').forEach((b) => b.classList.remove('active'))
+        btn.classList.add('active')
+        const w = btn.dataset.w + 'px'
+        document.querySelectorAll('.stage-frame').forEach((f) => { f.style.width = w })
+      })
+    })
+    document.getElementById('toggleTheme').addEventListener('click', () => {
+      document.documentElement.classList.toggle('light')
+    })
+    function copyChip(el) {
+      const orig = el.dataset.orig || el.textContent
+      el.dataset.orig = orig
+      el.classList.add('is-copied')
+      el.textContent = '✓ ' + orig
+      setTimeout(() => { el.classList.remove('is-copied'); el.textContent = orig }, 1200)
+    }
+  </script>
+</body>
+</html>

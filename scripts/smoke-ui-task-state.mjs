@@ -669,12 +669,34 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     await click(byQuery('button[aria-label="关闭检查点"]'))
     await unmount()
 
-    // 1b) 互斥主动作：运行中（含旧结果）顶栏只展示「停止」，「复制最终结果」自动退入更多菜单
+    // 1b) 互斥主动作 + 驾驶舱信息带：运行态顶栏带 is-running、Issue 编号点击复制、队长徽章开属性抽屉、分支/改动胶囊开文件抽屉
     await mount('running', [], () => {
       const t = bridge.store.tasks.find((item) => item.id === 'taskA')
+      t.runId = 'run-cockpit-1'
       t.result = '上一轮的阶段成果'
+      t.worktree = { branch: 'feat/header-cockpit', path: 'D:/agentdeck', repoDir: 'D:/agentdeck' }
+      t.gitStat = ' 3 files changed, 40 insertions(+)'
+      t.gitDiff = 'diff --git a/a b/a'
+      t.gitSnapshot = { state: 'available', scope: 'worktree', runId: 'run-cockpit-1', capturedAt: Date.now() }
     })
     await openTask('taskA')
+    await act(async () => { await sleep(20) })
+    ok(!!byQuery('.wb-stage-head.is-running'), '运行态顶栏挂载 is-running 流光修饰类')
+    const idChip = byQuery('.wb-issue-id-chip')
+    ok(!!idChip && idChip.textContent.trim().length > 0, '根视图顶栏渲染 Issue 编号胶囊')
+    await click(idChip)
+    ok(idChip.classList.contains('is-copied'), '点击 Issue 编号胶囊进入短暂已复制态')
+    const captainChip = byQuery('.wb-captain-chip')
+    ok(!!captainChip && !!captainChip.querySelector('.wb-captain-dot'), '顶栏渲染当前执行队长徽章与专属色点')
+    await click(captainChip)
+    ok(byQuery('#wb-drawer-tab-props')?.getAttribute('aria-selected') === 'true', '点击队长徽章直达右侧「属性」抽屉')
+    await click(byQuery('.wb-drawer-close'))
+    const branchChip = byQuery('.wb-branch-chip')
+    ok(!!branchChip && branchChip.textContent.includes('feat/header-cockpit') && branchChip.querySelector('.wb-branch-diff')?.textContent.trim() === '3',
+      '顶栏渲染分支与改动文件数微胶囊')
+    await click(branchChip)
+    ok(byQuery('#wb-drawer-tab-files')?.getAttribute('aria-selected') === 'true', '点击分支/改动胶囊直达右侧「文件」抽屉')
+    await click(byQuery('.wb-drawer-close'))
     const primaryButtons = [...container.querySelectorAll('.wb-stage-actions .wb-primary-act')]
     ok(primaryButtons.length === 1 && primaryButtons[0].textContent.includes('停止'), '运行态顶栏右半仅渲染唯一主动作「停止」')
     await click(byQuery('.wb-stage-actions .action-menu-trigger'))

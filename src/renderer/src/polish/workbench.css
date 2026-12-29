@@ -1619,6 +1619,13 @@ html:root .agent-picker-menu {
   }
 }
 
+/* 顶栏驾驶舱氛围质感（视觉基准：docs/plan/issue-header-cockpit-preview.html）
+   红线：严禁给 .wb-stage-head 加 overflow: hidden（会裁切「更多 …」下拉 .action-menu-panel）。 */
+@keyframes wb-head-shimmer {
+  0% { background-position: -45% 0; }
+  100% { background-position: 145% 0; }
+}
+
 .wb-stage-head {
   position: relative;
   z-index: 26;
@@ -1631,7 +1638,69 @@ html:root .agent-picker-menu {
   align-items: center;
   gap: 10px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-raised) 56%, var(--bg)) 0%,
+    var(--bg) 100%
+  );
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
+}
+
+/* 运行态：左上极克制微光晕 + 底缘 2px 流光细线（仅动 background-position，不产生横向溢出） */
+.wb-stage-head.is-running {
+  background:
+    radial-gradient(ellipse 46% 120% at 14% 0%, color-mix(in srgb, var(--status-running) 8%, transparent), transparent 72%),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--bg-raised) 56%, var(--bg)) 0%,
+      var(--bg) 100%
+    );
+}
+
+.wb-stage-head.is-running::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  pointer-events: none;
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--status-running) 26%, transparent) 22%,
+    var(--status-running) 50%,
+    color-mix(in srgb, var(--accent) 42%, var(--status-running)) 64%,
+    transparent 100%
+  );
+  background-size: 44% 100%;
+  background-repeat: no-repeat;
+  animation: wb-head-shimmer calc(var(--duration-pulse) * 1.75) var(--ease-in-out) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-stage-head.is-running::after {
+    animation: none;
+    background-size: 100% 100%;
+    opacity: 0.45;
+  }
+}
+
+/* 挂起态：静态紫罗兰细线（挂起态无动效约定） */
+.wb-stage-head.is-suspended::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--status-suspended) 52%, transparent) 50%,
+    transparent 100%
+  );
 }
 
 .wb-stage-crumb-bar {
@@ -1688,17 +1757,40 @@ html:root .agent-picker-menu {
   font-variant-numeric: tabular-nums;
 }
 
-.wb-meta-inline {
+/* Issue 编号胶囊：点击复制编号，✓ 态短暂高亮 */
+.wb-issue-id-chip {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
-  color: var(--text-faint);
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-dim);
   font-family: var(--mono);
   font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
   white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-issue-id-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-issue-id-chip.is-copied {
+  border-color: color-mix(in srgb, var(--status-done) 42%, var(--border));
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
 }
 
 .wb-stage-title,
@@ -1900,6 +1992,132 @@ html:root .agent-picker-menu {
   min-height: 30px;
   min-width: 30px;
   padding: 0 8px;
+}
+
+/* ---- 驾驶舱信息带：队长徽章 + 分支/改动胶囊 + 发丝分割线 ---- */
+.wb-cockpit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-captain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-captain-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-captain-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg-raised) 80%, transparent);
+}
+
+.wb-captain-name {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-captain-sep {
+  color: var(--text-faint);
+  opacity: 0.6;
+}
+
+.wb-captain-model {
+  font-family: var(--mono);
+  color: var(--text-faint);
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-branch-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-branch-chip.has-diff {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+}
+
+.wb-branch-chip svg {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.wb-branch-name {
+  font-family: var(--mono);
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-branch-diff {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-head-divider {
+  width: 1px;
+  height: 16px;
+  margin-inline: 2px;
+  background: var(--border-strong);
+  flex: 0 0 auto;
 }
 
 .wb-cp-trigger.is-active {
@@ -3399,9 +3617,21 @@ html:root .agent-picker-menu {
   }
 }
 
-/* 顶栏三档容器响应式压缩（按舞台宽度判断，永不折行、标题永不被压成 0） */
+/* 顶栏 4 档容器响应式渐进退让（按舞台宽度判断，永不折行、标题永不被压成 0）
+   基准：docs/plan/issue-header-cockpit-preview.html */
+@container stage-head (max-width: 1039px) {
+  .wb-stage-head .wb-captain-sep,
+  .wb-stage-head .wb-captain-model {
+    display: none;
+  }
+  .wb-stage-head .wb-branch-name {
+    max-width: 96px;
+  }
+}
+
 @container stage-head (max-width: 859px) {
-  .wb-stage-head .wb-meta-inline {
+  .wb-stage-head .wb-cockpit-meta,
+  .wb-stage-head .wb-head-divider {
     display: none;
   }
   .wb-stage-head .wb-relay-text-full {
@@ -3409,6 +3639,12 @@ html:root .agent-picker-menu {
   }
   .wb-stage-head .wb-relay-text-short {
     display: inline;
+  }
+}
+
+@container stage-head (max-width: 679px) {
+  .wb-stage-head .wb-issue-id-chip {
+    display: none;
   }
 }
 
