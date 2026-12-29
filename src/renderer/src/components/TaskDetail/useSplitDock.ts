@@ -11,13 +11,16 @@ interface SplitDockOptions {
   dockRootId: string
   consults: ConsultRecord[]
   viewportWidth: number
+  /** 右抽屉当前是否停在「分屏对照」页：关闭或切到别的页签时分屏内容不可见 */
+  splitDrawerOpen: boolean
   setDrawerTab: (next: DrawerTab | null) => void
   setNarrowTreeCollapsed: (next: boolean) => void
 }
 
-export function useSplitDock({ rootId, dockRootId, consults, viewportWidth, setDrawerTab, setNarrowTreeCollapsed }: SplitDockOptions) {
+export function useSplitDock({ rootId, dockRootId, consults, viewportWidth, splitDrawerOpen, setDrawerTab, setNarrowTreeCollapsed }: SplitDockOptions) {
   const dockBucket = useInteractionSelector((state) => state.docks[dockRootId])
-  const pinnedSplitId = dockBucket?.activeId ?? dockBucket?.items[0]?.id ?? null
+  // 「分屏中」只认右栏真的在显示分屏：抽屉收起后 dock 桶里的分页只是保留，不算正在对照
+  const pinnedSplitId = splitDrawerOpen ? (dockBucket?.activeId ?? dockBucket?.items[0]?.id ?? null) : null
   const dockCount = dockBucket?.items.length ?? 0
   // 打开令牌也进签名：同 id 重开（token 递增）同样是一次新的展开请求
   const dockMaxToken = dockBucket?.items.reduce((max, item) => Math.max(max, item.token), 0) ?? 0

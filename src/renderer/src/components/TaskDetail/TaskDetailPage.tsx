@@ -159,7 +159,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, issueRefreshKey)
 
   const { pinnedSplitId, dockCount, handlePinSplit, pinWorkerSplit, pinConsultSplit } = useSplitDock({
-    rootId, dockRootId, consults, viewportWidth, setDrawerTab, setNarrowTreeCollapsed
+    rootId, dockRootId, consults, viewportWidth, splitDrawerOpen: drawerTab === 'split', setDrawerTab, setNarrowTreeCollapsed
   })
   const { openDrawer, switchDrawerFromInside, onOpenFilesDrawer } = useDrawerControls({
     viewportWidth, showRelayTab, setDrawerTab, setNarrowTreeCollapsed, setPropsFocus, setDrawerFocusSeq,

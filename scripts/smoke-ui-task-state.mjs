@@ -912,10 +912,15 @@ section('分屏抽屉：收起后切窗口/切视图不自动重开，新一次�
   await openTask('taskA')
   const splitBtn = () => container.querySelector('.wb-topo-split-btn')
   const splitDrawer = () => byQuery('#wb-right-drawer')
+  const topoRows = () => [...container.querySelectorAll('.wb-mission-tree .wb-topo-row')]
+  const rootRow = () => topoRows()[0]
+  ok(rootRow()?.textContent.includes('任务A') && !rootRow()?.querySelector('.wb-topo-split-btn') && !rootRow()?.getAttribute('title')?.includes('分屏'), '根节点（队长单）不带「分屏」按钮与提示')
   await clickIfPresent(splitBtn(), 'A 的执行树有「分屏」按钮')
-  ok(!!splitDrawer(), '主动分屏：右侧抽屉自动展开')
+  ok(!!splitDrawer(), '右侧抽屉自动展开')
+  ok(topoRows().some((row) => row.classList.contains('is-pinned')) && container.textContent.includes('分屏中'), '分屏显示中：对应执行树行标「分屏中」')
   await clickIfPresent(byQuery('.wb-drawer-close'), '右侧抽屉有收起按钮')
   ok(!splitDrawer(), '收起右侧分屏抽屉')
+  ok(!topoRows().some((row) => row.classList.contains('is-pinned')) && !container.textContent.includes('分屏中'), '收起后不再标「分屏中」（修复前仍显示）')
 
   await openTask('taskB')
   await openTask('taskA')
