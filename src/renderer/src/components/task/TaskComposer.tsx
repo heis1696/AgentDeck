@@ -658,7 +658,7 @@ function TaskComposerInput({
   const activeMenuId = skillOpen ? SKILL_MENU_LISTBOX_ID : fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined
 
   return (
-    <footer className="wb-stage-compose chat-composer">
+    <footer className={`wb-stage-compose chat-composer${rootStatus === 'running' ? ' is-running' : ''}`}>
       <div className="followup" ref={followupRef}>
         {skillOpen && (
           <SkillMenu
@@ -698,7 +698,7 @@ function TaskComposerInput({
             onEditingActive={onTrayEditingActive}
           />
         )}
-        <div className="followup-row">
+        <div className={`followup-row${rootStatus === 'running' ? ' fx-running' : ''}`}>
           {policyApi && remotePolicyMode && <ComposerPredictionPolicy controls={predictionPolicy} mode={remotePolicyMode} />}
           <textarea
             ref={composerRef}

@@ -1260,6 +1260,52 @@ html:root .agent-picker-menu {
 .wb-topo-icon.status-done { color: var(--status-done); }
 .wb-topo-icon.status-failed { color: var(--status-failed); }
 
+/* 运行态活体雷达：::before 已被树连接线占用，竖向激光条走 ::after */
+.wb-topo-row:has(.wb-topo-icon.status-running):not(.is-active) {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 11%, transparent), transparent 78%);
+}
+
+.wb-topo-row:has(.wb-topo-icon.status-running):not(.is-active):not(.is-pinned) {
+  border-color: color-mix(in srgb, var(--status-running) 24%, transparent);
+}
+
+.wb-topo-row:has(.wb-topo-icon.status-running)::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+  background: linear-gradient(180deg, var(--accent), var(--status-running), var(--accent));
+  background-size: 100% 220%;
+  animation: wb-topo-laser 1.8s linear infinite;
+}
+
+/* 220% 高的背景负向平移一个完整周期对应 -183.333%，与聊天激光轨同向向下流动且循环无跳帧 */
+@keyframes wb-topo-laser {
+  from { background-position: 0 0; }
+  to { background-position: 0 -183.333%; }
+}
+
+/* 扩散环取代原有的整点闪烁 */
+.wb-topo-icon.status-running .dot-running {
+  position: relative;
+  animation: none;
+}
+
+.wb-topo-icon.status-running .dot-running::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--status-running);
+  pointer-events: none;
+  animation: wb-pulse-ring var(--duration-pulse) var(--ease-out) infinite;
+}
+
 .wb-topo-main {
   flex: 1 1 0;
   min-width: 0;
@@ -1622,8 +1668,13 @@ html:root .agent-picker-menu {
 /* 顶栏驾驶舱氛围质感（视觉基准：docs/plan/issue-header-cockpit-preview.html）
    红线：严禁给 .wb-stage-head 加 overflow: hidden（会裁切「更多 …」下拉 .action-menu-panel）。 */
 @keyframes wb-head-shimmer {
-  0% { background-position: -45% 0; }
-  100% { background-position: 145% 0; }
+  0% { background-position: -55% 0; }
+  100% { background-position: 155% 0; }
+}
+
+@keyframes wb-aurora-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
 }
 
 .wb-stage-head {
@@ -1646,15 +1697,22 @@ html:root .agent-picker-menu {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
 }
 
-/* 运行态：左上极克制微光晕 + 底缘 2px 流光细线（仅动 background-position，不产生横向溢出） */
-.wb-stage-head.is-running {
+/* 运行态：顶缘双侧呼吸光晕 + 底缘 2px 电弧流光（仅动 opacity / background-position，不产生横向溢出） */
+.wb-stage-head.is-running::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
   background:
-    radial-gradient(ellipse 46% 120% at 14% 0%, color-mix(in srgb, var(--status-running) 8%, transparent), transparent 72%),
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--bg-raised) 56%, var(--bg)) 0%,
-      var(--bg) 100%
-    );
+    radial-gradient(ellipse 42% 140% at 16% 0%, color-mix(in srgb, var(--status-running) 14%, transparent), transparent 72%),
+    radial-gradient(ellipse 36% 140% at 84% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 74%);
+  animation: wb-aurora-breathe 3.6s ease-in-out infinite;
+}
+
+/* 内容叠在光晕之上；不设 z-index，避免给「更多」下拉另起层叠上下文 */
+.wb-stage-head .wb-stage-crumb-bar,
+.wb-stage-head .wb-stage-actions {
+  position: relative;
 }
 
 .wb-stage-head.is-running::after {
@@ -1668,22 +1726,16 @@ html:root .agent-picker-menu {
   background-image: linear-gradient(
     90deg,
     transparent 0%,
-    color-mix(in srgb, var(--status-running) 26%, transparent) 22%,
-    var(--status-running) 50%,
-    color-mix(in srgb, var(--accent) 42%, var(--status-running)) 64%,
+    color-mix(in srgb, var(--accent) 45%, transparent) 16%,
+    var(--status-running) 48%,
+    color-mix(in srgb, var(--edge) 68%, var(--status-running)) 54%,
+    var(--accent) 76%,
     transparent 100%
   );
-  background-size: 44% 100%;
+  background-size: 48% 100%;
   background-repeat: no-repeat;
-  animation: wb-head-shimmer calc(var(--duration-pulse) * 1.75) var(--ease-in-out) infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .wb-stage-head.is-running::after {
-    animation: none;
-    background-size: 100% 100%;
-    opacity: 0.45;
-  }
+  filter: drop-shadow(0 0 6px var(--status-running-glow));
+  animation: wb-head-shimmer 2.1s var(--ease-in-out) infinite;
 }
 
 /* 挂起态：静态紫罗兰细线（挂起态无动效约定） */
@@ -1921,6 +1973,29 @@ html:root .agent-picker-menu {
   color: var(--status-running-fg);
 }
 
+.wb-status-pill.is-running {
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--status-running) 22%, transparent);
+}
+
+.wb-status-pill.is-running::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 42%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 28%, transparent), transparent);
+  animation: wb-pill-sheen 3.2s ease-in-out infinite;
+}
+
+@keyframes wb-pill-sheen {
+  0% { transform: translateX(-140%) skewX(-18deg); }
+  45%, 100% { transform: translateX(260%) skewX(-18deg); }
+}
+
 .wb-status-pill.is-done {
   background: var(--status-done-bg);
   border-color: color-mix(in srgb, var(--status-done) 28%, transparent);
@@ -2028,6 +2103,7 @@ html:root .agent-picker-menu {
 }
 
 .wb-captain-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -2096,6 +2172,51 @@ html:root .agent-picker-menu {
   max-width: 132px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ---- 运行态队长徽章：描边高亮 + 圆点扩散脉冲环 ---- */
+.wb-stage-head.is-running .wb-captain-chip {
+  border-color: color-mix(in srgb, var(--status-running) 26%, var(--border));
+}
+
+.wb-stage-head.is-running .wb-captain-chip:hover {
+  border-color: color-mix(in srgb, var(--status-running) 48%, var(--border-strong));
+}
+
+.wb-stage-head.is-running .wb-captain-dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1.5px solid var(--status-running);
+  pointer-events: none;
+  animation: wb-pulse-ring 2s var(--ease-out) infinite;
+}
+
+/* ---- 顶栏胶囊弹性反馈（.wb-stage-head 前缀用于压过 family-relay.css 的 transition） ---- */
+.wb-stage-head :is(.wb-issue-id-chip, .wb-captain-chip, .wb-branch-chip, .wb-relay-pill) {
+  transition:
+    transform var(--duration-base) var(--ease-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-stage-head :is(.wb-issue-id-chip, .wb-captain-chip, .wb-branch-chip, .wb-relay-pill):hover {
+  transform: translateY(-1px);
+}
+
+.wb-stage-head :is(.wb-issue-id-chip, .wb-captain-chip, .wb-branch-chip, .wb-relay-pill):active {
+  transform: scale(0.96);
+}
+
+.wb-stage-head .wb-issue-id-chip.is-copied {
+  animation: wb-chip-pop var(--duration-slow) var(--ease-out);
+}
+
+@keyframes wb-chip-pop {
+  50% { transform: scale(1.1); }
 }
 
 .wb-branch-diff {
@@ -3066,6 +3187,12 @@ html:root .agent-picker-menu {
   border-left: 1px solid var(--border);
   background: var(--bg-raised);
   z-index: 29;
+  /* backwards：结束后不残留 transform，避免劫持内部 fixed 全屏面板的包含块 */
+  animation: wb-drawer-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes wb-drawer-in {
+  from { opacity: 0; transform: translateX(14px); }
 }
 
 .wb-drawer-splitter {
@@ -3189,9 +3316,18 @@ html:root .agent-picker-menu {
   cursor: pointer;
   box-shadow: none;
   transition:
+    transform var(--duration-base) var(--ease-out),
     background var(--duration-quick) var(--ease-in-out),
     color var(--duration-quick) var(--ease-in-out),
     border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-inspector-rail .wb-rail-tab:active {
+  transform: scale(0.95);
+}
+
+.wb-inspector-rail .wb-rail-tab:hover .wb-rail-tab-icon {
+  transform: translateY(-1px) scale(1.08);
 }
 
 .wb-inspector-rail .wb-rail-tab:hover {
@@ -3216,6 +3352,12 @@ html:root .agent-picker-menu {
   width: 2px;
   border-radius: var(--radius-pill);
   background: var(--accent);
+  box-shadow: var(--nav-pill-glow);
+  animation: wb-rail-indicator-in var(--duration-slow) cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes wb-rail-indicator-in {
+  from { transform: scaleY(0.3); }
 }
 
 .wb-inspector-rail .wb-rail-tab:focus-visible {
@@ -3228,6 +3370,7 @@ html:root .agent-picker-menu {
   align-items: center;
   justify-content: center;
   line-height: 1;
+  transition: transform var(--duration-base) var(--ease-out);
 }
 
 .wb-rail-tab-label {
@@ -3280,6 +3423,17 @@ html:root .agent-picker-menu {
   position: absolute;
   top: 5px;
   right: 5px;
+}
+
+.wb-rail-dot.is-live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--status-running);
+  pointer-events: none;
+  animation: wb-pulse-ring var(--duration-pulse) var(--ease-out) infinite;
 }
 
 .wb-drawer-tabs {
@@ -4036,4 +4190,38 @@ html:root .agent-picker-menu {
     animation: none;
     transition: none;
   }
+}
+
+/* ---- 活体动效静息门禁（减少视效 / 系统减少动态）：须置于文件末尾 ---- */
+html[data-effects='calm'] .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
+html[data-effects='calm'] .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
+html[data-effects='calm'] .wb-status-pill.is-running::before,
+html[data-effects='calm'] .wb-stage-head.is-running .wb-captain-dot::after,
+html[data-effects='calm'] .wb-topo-icon.status-running .dot-running::after,
+html[data-effects='calm'] .wb-rail-dot.is-live::after { display: none; }
+html[data-effects='calm'] .wb-topo-row:has(.wb-topo-icon.status-running)::after { animation: none; }
+html[data-effects='calm'] .wb-stage-head .wb-issue-id-chip.is-copied,
+html[data-effects='calm'] .wb-inspector-rail .wb-rail-tab.is-active::before,
+html[data-effects='calm'] .wb-right-drawer,
+html[data-effects='calm'] .checkpoints-overlay,
+html[data-effects='calm'] .checkpoints-dialog { animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
+  .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
+  .wb-status-pill.is-running::before,
+  .wb-stage-head.is-running .wb-captain-dot::after,
+  .wb-topo-icon.status-running .dot-running::after,
+  .wb-rail-dot.is-live::after { display: none; }
+  .wb-topo-row:has(.wb-topo-icon.status-running)::after { animation: none; }
+  .wb-stage-head .wb-issue-id-chip.is-copied,
+  .wb-inspector-rail .wb-rail-tab.is-active::before,
+  .wb-right-drawer,
+  .checkpoints-overlay,
+  .checkpoints-dialog { animation: none; }
+  .wb-stage-head :is(.wb-issue-id-chip, .wb-captain-chip, .wb-branch-chip, .wb-relay-pill),
+  .wb-rail-tab-icon { transition: none; }
+  .wb-stage-head :is(.wb-issue-id-chip, .wb-captain-chip, .wb-branch-chip, .wb-relay-pill):is(:hover, :active),
+  .wb-inspector-rail .wb-rail-tab:active,
+  .wb-inspector-rail .wb-rail-tab:hover .wb-rail-tab-icon { transform: none; }
 }

@@ -642,6 +642,7 @@
   background: var(--status-failed-bg);
   color: var(--status-failed-fg);
   padding: 5px var(--lane-gutter, 40px);
+  animation: relay-strip-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .wb-relay-alert-strip.is-warn {
@@ -668,6 +669,10 @@
 
 .wb-relay-alert-icon {
   flex: 0 0 auto;
+}
+
+.wb-relay-alert-strip.is-err .wb-relay-alert-icon {
+  animation: relay-alert-breathe 2.2s var(--ease-in-out) infinite;
 }
 
 .wb-relay-alert-text {
@@ -726,6 +731,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  transform-origin: top right;
+  animation: relay-pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .wb-quick-guide-head {
@@ -813,4 +820,43 @@
 .wb-quick-guide-hint {
   color: var(--text-faint);
   font-size: var(--text-micro);
+}
+
+@keyframes relay-strip-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes relay-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+
+@keyframes relay-alert-breathe {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(1.08);
+  }
+}
+
+html[data-effects='calm'] .wb-relay-alert-strip,
+html[data-effects='calm'] .wb-relay-alert-strip.is-err .wb-relay-alert-icon,
+html[data-effects='calm'] .wb-quick-guide-popover {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-relay-alert-strip,
+  .wb-relay-alert-strip.is-err .wb-relay-alert-icon,
+  .wb-quick-guide-popover {
+    animation: none;
+  }
 }

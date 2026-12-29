@@ -669,7 +669,7 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     await click(byQuery('button[aria-label="关闭检查点"]'))
     await unmount()
 
-    // 1b) 互斥主动作 + 驾驶舱信息带：运行态顶栏带 is-running、Issue 编号点击复制、队长徽章开属性抽屉、分支/改动胶囊开文件抽屉
+    // 1b) 互斥主动作 + 驾驶舱信息带 + 活体动效运行态挂点：顶栏 is-running、RunRail 3条音律波形、流式回合与工作轨激光、输入框 fx-running
     await mount('running', [], () => {
       const t = bridge.store.tasks.find((item) => item.id === 'taskA')
       t.runId = 'run-cockpit-1'
@@ -678,10 +678,17 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
       t.gitStat = ' 3 files changed, 40 insertions(+)'
       t.gitDiff = 'diff --git a/a b/a'
       t.gitSnapshot = { state: 'available', scope: 'worktree', runId: 'run-cockpit-1', capturedAt: Date.now() }
+      bridge.setEvents('taskA', [
+        { seq: 1, ts: Date.now() - 4000, kind: 'user', text: '排查运行态动效' },
+        { seq: 2, ts: Date.now() - 2000, kind: 'tool', text: 'Read', data: { phase: 'started', toolId: 't-live-1', args: 'src/renderer/src/polish/workbench.css' } }
+      ])
     })
     await openTask('taskA')
     await act(async () => { await sleep(20) })
     ok(!!byQuery('.wb-stage-head.is-running'), '运行态顶栏挂载 is-running 流光修饰类')
+    ok(container.querySelectorAll('.wb-run-rail.is-live .run-rail-pulse.is-wave i').length === 3, '运行态 RunRail 渲染 3 条音律波形指示器')
+    ok(!!byQuery('.wb-stage-compose.is-running .followup-row.fx-running'), '运行态输入框挂载 is-running 与 .fx-running 环绕流光描边')
+    ok(!!byQuery('.turn.is-streaming .chat-stream-identity.is-streaming') && !!byQuery('.turn.is-streaming .worklog.is-live'), '运行态流式回合挂载 is-streaming 与活跃工作轨 is-live')
     const idChip = byQuery('.wb-issue-id-chip')
     ok(!!idChip && idChip.textContent.trim().length > 0, '根视图顶栏渲染 Issue 编号胶囊')
     await click(idChip)

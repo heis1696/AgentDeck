@@ -223,15 +223,16 @@ export function RunRail({
   )
 
   const effectiveSilence = suspended ? 'normal' : silence.state
-  const railToneCls = suspended
-    ? ' is-suspended'
+  const tone: 'live' | 'suspended' | 'stalled' | 'quiet' | 'queued' = suspended
+    ? 'suspended'
     : effectiveSilence === 'stalled'
-      ? ' is-stalled'
+      ? 'stalled'
       : effectiveSilence === 'quiet'
-        ? ' is-quiet'
+        ? 'quiet'
         : focusedTask.status === 'running'
-          ? ' is-live'
-          : ''
+          ? 'live'
+          : 'queued'
+  const railToneCls = tone === 'queued' ? '' : ` is-${tone}`
 
   const phaseText = suspended
     ? (resolvedStage.fromRuntimeStatus ? `${statusLabel} · ${resolvedStage.label}` : statusLabel)
@@ -269,7 +270,15 @@ export function RunRail({
               setDiagOpen((open) => !open)
             }}
           >
-            <span className="run-rail-pulse" aria-hidden="true" />
+            <span className={`run-rail-pulse${tone === 'live' ? ' is-wave' : ''}`} aria-hidden="true">
+              {tone === 'live' && (
+                <>
+                  <i />
+                  <i />
+                  <i />
+                </>
+              )}
+            </span>
             <span className="run-rail-phase-chip run-rail-state" role="status" aria-live="polite">{phaseText}</span>
             {resolvedStage.afterReply && (
               <span className="run-rail-after-reply-tag">回复已出</span>

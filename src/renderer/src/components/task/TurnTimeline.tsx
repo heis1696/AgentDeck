@@ -526,7 +526,7 @@ const LogLine = memo(LogLineComponent)
  *  完成后自动收起（details 本身）；「显示全部」是用户的否决权，点开后不再折叠。 */
 const WORKLOG_HEAD = 12
 const WORKLOG_TAIL = 40
-const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, searchFocus }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean; activeRetry?: TaskEvent; searchFocus?: SearchFocus }) {
+const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, searchFocus, live }: { work: TaskEvent[]; monitors?: MonitorTimelineGroup[]; autoOpen: boolean; activeRetry?: TaskEvent; searchFocus?: SearchFocus; live?: boolean }) {
   const [showAll, setShowAll] = useState(false)
   const [open, setOpen] = useState(autoOpen)
   const manuallyToggled = useRef(false)
@@ -556,7 +556,7 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, s
     entry.kind === 'event'
       ? <LogLine key={`e:${entry.event.seq}:${globalIdx}`} event={entry.event} retryActive={entry.event === activeRetry} />
       : <MonitorGroupRow key={`m:${entry.group.monitorId}:${entry.group.firstSeq}`} group={entry.group} compact />
-  return <details className="worklog" open={open}>
+  return <details className={`worklog${live ? ' is-live' : ''}`} open={open}>
     <summary onClick={(event) => { event.preventDefault(); manuallyToggled.current = true; setOpen((value) => !value) }}>
       <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
       <span className="worklog-title">工作过程</span>
@@ -1036,8 +1036,10 @@ const TurnRow = memo(function TurnRow({
     if (item.type === 'work') lastWorkIndex = itemIndex
     else if (item.type === 'text' || item.type === 'final') lastBubbleIndex = itemIndex
   })
+  // 只有尚未收口的活跃回合才挂运行态动效（如 backend_settling 已出最终回复时 turn.done=true，不再误亮激光轨）
+  const isTurnLive = streaming && !turn.done
   return (
-    <section className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
+    <section className={`turn${isTurnLive ? ' is-streaming' : ''}${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
       <div className="turn-head">
         <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `回合 ${String(index + 1).padStart(2, '0')}`}</span>
         {startedAt > 0 && <time className="turn-time" title={fmtFullTime(startedAt) || fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
@@ -1052,9 +1054,9 @@ const TurnRow = memo(function TurnRow({
       {!streaming && activeRetry?.kind === 'status' && (
         <div className="sys-strip"><div className="sys-note"><Zap size={11} aria-hidden="true" /> {activeRetry.text}</div></div>
       )}
-      {(items.length > 0 || streaming || pending) && <div className="chat-stream-identity"><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
+      {(items.length > 0 || streaming || pending) && <div className={`chat-stream-identity${isTurnLive ? ' is-streaming' : ''}`}><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
       {items.map((item, itemIndex) => {
-        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} activeRetry={activeRetry} autoOpen={streaming && itemIndex === lastWorkIndex} searchFocus={workFocus} />
+        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} monitors={item.monitors} activeRetry={activeRetry} autoOpen={streaming && itemIndex === lastWorkIndex} live={isTurnLive && itemIndex === lastWorkIndex && lastWorkIndex > lastBubbleIndex} searchFocus={workFocus} />
         if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
         if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} parseProtocolTags={parseProtocolTags} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
         return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} parseProtocolTags={parseProtocolTags} /> : <pre className="streaming">{renderStreamingMarkers(item.text, parseProtocolTags)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>

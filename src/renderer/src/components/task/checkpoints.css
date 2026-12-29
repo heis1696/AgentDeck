@@ -562,6 +562,7 @@
   justify-content: center;
   padding: 20px;
   background: var(--scrim);
+  animation: checkpoints-fade-in var(--duration-base) var(--ease-out) backwards;
 }
 
 .checkpoints-dialog {
@@ -574,6 +575,16 @@
   background: var(--bg-overlay);
   box-shadow: var(--shadow-pop);
   overflow: hidden;
+  animation: checkpoints-pop-in var(--duration-slow) cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* 只写 from：终点取自然态（专项冒烟也要求规则块前缀，多段关键帧会被判违规） */
+@keyframes checkpoints-fade-in {
+  from { opacity: 0; }
+}
+
+@keyframes checkpoints-pop-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.975); }
 }
 
 .checkpoints-dialog .checkpoints-head {
@@ -658,5 +669,12 @@
 
   .checkpoints-body {
     padding: 6px 16px 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .checkpoints-overlay,
+  .checkpoints-dialog {
+    animation: none;
   }
 }

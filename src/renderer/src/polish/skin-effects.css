@@ -35,9 +35,16 @@ html[data-skin='aurora'] .main > :is(.page-surface, .psh-page, .tasks-column, .s
   padding: 1.5px;
   border-radius: inherit;
   pointer-events: none;
-  background: conic-gradient(from var(--fx-angle), transparent 0 56%, var(--status-running) 82%, var(--accent) 94%, transparent);
+  background: conic-gradient(
+    from var(--fx-angle),
+    transparent 0 48%,
+    color-mix(in srgb, var(--status-running) 55%, transparent) 64%,
+    var(--status-running) 76%,
+    var(--accent) 92%,
+    transparent
+  );
   mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
-  animation: fx-orbit 4.5s linear infinite;
+  animation: fx-orbit 3s linear infinite;
 }
 @keyframes fx-orbit { to { --fx-angle: 360deg; } }
 
@@ -61,7 +68,8 @@ html[data-effects='calm'] .fx-running::after {
 }
 html[data-effects='calm'] main.main::before { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  html:root .fx-running::after { background: var(--status-running); }
+  html:root .fx-running::after { background: var(--status-running); animation: none; }
+  html[data-skin='aurora'] main.main::before { animation: none; }
 }
 
 /* ---- 设置页主题选择卡：卡片自带 data-skin，直接渲染该主题的真实令牌 ---- */

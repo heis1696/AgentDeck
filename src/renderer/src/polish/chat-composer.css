@@ -348,3 +348,30 @@
 .issue-review-reminder-close {
   color: var(--text-dim);
 }
+
+/* ---- 运行态输入框：底光配合 skin-effects.css 的 .fx-running 环绕描边；聚焦时让位给焦点环 ---- */
+.wb-stage-compose.is-running .followup .followup-row:not(:focus-within) {
+  border-color: color-mix(in srgb, var(--status-running) 34%, var(--composer-border));
+  box-shadow: var(--composer-shadow), 0 0 16px color-mix(in srgb, var(--status-running) 16%, transparent);
+}
+/* 甲板主题的底部信号条避开圆角 */
+html[data-skin='deck'] .chat-composer .followup-row.fx-running::after { inset: auto var(--radius-bubble) 0; }
+/* 不设 display：窄容器下 .is-live 需保持可隐藏 */
+.wb-stage-compose.is-running .followup-hint .is-live::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: var(--space-1);
+  border-radius: 50%;
+  background: var(--status-running);
+  vertical-align: middle;
+  animation: composer-live-pulse 1.6s ease-in-out infinite;
+}
+@keyframes composer-live-pulse {
+  50% { opacity: 0.4; transform: scale(0.75); }
+}
+html[data-effects='calm'] .wb-stage-compose.is-running .followup-hint .is-live::before { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .wb-stage-compose.is-running .followup-hint .is-live::before { animation: none; }
+}

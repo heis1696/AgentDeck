@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AgentDeck — Living Cockpit 活体运行动效体系视觉基准</title>
+<style>
+  :root {
+    --edge: #ffffff;
+    --app-shell: #0a0b0f;
+    --bg: #101217;
+    --bg-raised: #171a21;
+    --bg-hover: #20242d;
+    --bg-inset: #0c0e12;
+    --bg-overlay: #1c2029;
+    --border: color-mix(in srgb, var(--edge) 10%, transparent);
+    --border-strong: color-mix(in srgb, var(--edge) 19%, transparent);
+    --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+    --text: #f1f3f8;
+    --text-dim: #a4abba;
+    --text-faint: #808899;
+    --accent: #7f97ff;
+    --accent-2: #3ad6c3;
+    --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+    --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
+    --nav-pill-glow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-glow: rgba(45, 212, 191, 0.34);
+    --status-running-fg: #5eead4;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-suspended: #a78bfa;
+    --status-suspended-bg: rgba(167, 139, 250, 0.14);
+    --status-suspended-fg: #c4b5fd;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --consult-soft: rgba(56, 189, 248, 0.14);
+    --consult-border: rgba(56, 189, 248, 0.32);
+    --consult-fg: #7dd3fc;
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+
+  html.light {
+    --edge: #0f172a;
+    --app-shell: #eef1f6;
+    --bg: #f6f8fb;
+    --bg-raised: #ffffff;
+    --bg-hover: #edf1f8;
+    --bg-inset: #e8ecf3;
+    --bg-overlay: #ffffff;
+    --border: color-mix(in srgb, var(--edge) 11%, transparent);
+    --border-strong: color-mix(in srgb, var(--edge) 22%, transparent);
+    --border-subtle: color-mix(in srgb, var(--edge) 6%, transparent);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #6b7280;
+    --accent: #4c61e6;
+    --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
+    --accent-glow: color-mix(in srgb, var(--accent) 24%, transparent);
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.12);
+    --status-running-glow: rgba(13, 148, 136, 0.28);
+    --status-running-fg: #0f766e;
+    --status-done: #059669;
+    --status-done-bg: rgba(5, 150, 105, 0.11);
+    --status-done-fg: #047857;
+    --status-suspended: #7c3aed;
+    --status-suspended-bg: rgba(124, 58, 237, 0.11);
+    --status-suspended-fg: #6d28d9;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px 22px 36px;
+    background: var(--app-shell);
+    color: var(--text);
+    font-family: var(--font-ui);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    font-size: 12px;
+  }
+  .bar button {
+    height: 28px;
+    padding: 0 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .bar button.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr) 44px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--bg);
+    overflow: hidden;
+    min-height: 540px;
+  }
+
+  /* ===================== ZONE 1: MISSION TREE LIVE RADAR ===================== */
+  .tree {
+    border-right: 1px solid var(--border);
+    background: var(--bg-raised);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tree-title { font-size: 11px; color: var(--text-faint); font-weight: 600; padding: 0 4px 4px; }
+  .topo-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    overflow: hidden;
+  }
+  .topo-row.is-running {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 11%, transparent) 0%, transparent 78%);
+    border-color: color-mix(in srgb, var(--status-running) 24%, transparent);
+  }
+  .topo-row.is-running::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 4px;
+    bottom: 4px;
+    width: 2.5px;
+    border-radius: var(--radius-pill);
+    background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
+    background-size: 100% 220%;
+    animation: wb-laser-flow 1.8s linear infinite;
+  }
+  .dot-run {
+    position: relative;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-running);
+    flex: none;
+  }
+  .dot-run::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 2px solid var(--status-running);
+    animation: wb-pulse-ring 1.6s ease-out infinite;
+  }
+  .dot-done { width: 7px; height: 7px; border-radius: 50%; background: var(--status-done); flex: none; }
+
+  /* ===================== ZONE 2: STAGE HEADER + RUN RAIL + CHAT ===================== */
+  .stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  /* Running Header Dual-Layer Plasma Arc + Breathing Aurora */
+  @keyframes wb-head-shimmer {
+    0% { background-position: -55% 0; }
+    100% { background-position: 155% 0; }
+  }
+  @keyframes wb-aurora-breathe {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+  }
+  @keyframes wb-pill-sheen {
+    0% { transform: translateX(-140%) skewX(-18deg); }
+    45%, 100% { transform: translateX(260%) skewX(-18deg); }
+  }
+  @keyframes wb-pulse-ring {
+    0% { transform: scale(1); opacity: 0.85; }
+    78% { transform: scale(2.6); opacity: 0; }
+    100% { transform: scale(2.6); opacity: 0; }
+  }
+  @keyframes wb-laser-flow {
+    0% { background-position: 0% 0%; }
+    100% { background-position: 0% 220%; }
+  }
+  @keyframes wb-wave-bar {
+    0%, 100% { transform: scaleY(0.32); opacity: 0.65; }
+    50% { transform: scaleY(1); opacity: 1; }
+  }
+  @keyframes wb-emblem-breathe {
+    0%, 100% { box-shadow: 0 0 0 0 var(--status-running-glow), 0 0 10px color-mix(in srgb, var(--accent) 28%, transparent); }
+    50% { box-shadow: 0 0 0 5px transparent, 0 0 18px var(--status-running-glow); }
+  }
+  @property --fx-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+  @keyframes fx-orbit { to { --fx-angle: 360deg; } }
+
+  .stage-head {
+    position: relative;
+    z-index: 10;
+    min-height: 46px;
+    padding: 6px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, color-mix(in srgb, var(--bg-raised) 60%, var(--bg)) 0%, var(--bg) 100%);
+  }
+  .stage-head.is-running::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 42% 140% at 16% 0%, color-mix(in srgb, var(--status-running) 14%, transparent), transparent 72%),
+      radial-gradient(ellipse 36% 140% at 84% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 74%);
+    animation: wb-aurora-breathe 3.6s ease-in-out infinite;
+  }
+  .stage-head.is-running::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    pointer-events: none;
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 45%, transparent) 16%,
+      var(--status-running) 48%,
+      color-mix(in srgb, var(--edge) 68%, var(--status-running)) 54%,
+      var(--accent) 76%,
+      transparent 100%
+    );
+    background-size: 48% 100%;
+    background-repeat: no-repeat;
+    filter: drop-shadow(0 0 6px var(--status-running-glow));
+    animation: wb-head-shimmer 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .head-left, .head-right { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .id-chip {
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font: 600 11px var(--mono);
+  }
+  .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status-pill {
+    position: relative;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--status-running-bg);
+    border: 1px solid color-mix(in srgb, var(--status-running) 38%, transparent);
+    color: var(--status-running-fg);
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: 0 0 12px color-mix(in srgb, var(--status-running) 22%, transparent);
+  }
+  .status-pill::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 42%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 28%, transparent), transparent);
+    animation: wb-pill-sheen 3.2s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .captain-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid color-mix(in srgb, var(--status-running) 26%, var(--border));
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .captain-dot {
+    position: relative;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #8b5cf6;
+  }
+  .stage-head.is-running .captain-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 1.5px solid var(--status-running);
+    animation: wb-pulse-ring 2s ease-out infinite;
+  }
+
+  /* RunRail with 3-Bar Kinetic Waveform + Luminous Sweep */
+  .run-rail {
+    position: relative;
+    padding: 0 36px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .run-rail-inner {
+    max-width: 820px;
+    margin: 0 auto;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+  }
+  .wave {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+    width: 12px;
+  }
+  .wave i {
+    display: block;
+    width: 2.5px;
+    height: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--status-running);
+    transform-origin: bottom center;
+    animation: wb-wave-bar 0.95s ease-in-out infinite;
+  }
+  .wave i:nth-child(2) { animation-delay: 0.16s; background: color-mix(in srgb, var(--status-running) 65%, var(--accent)); }
+  .wave i:nth-child(3) { animation-delay: 0.32s; }
+  .rail-beam {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    overflow: hidden;
+  }
+  .rail-beam i {
+    display: block;
+    width: 42%;
+    height: 100%;
+    background: linear-gradient(90deg, transparent, var(--status-running) 50%, var(--accent) 74%, transparent);
+    box-shadow: 0 0 10px var(--status-running-glow);
+    animation: wb-beam-slide 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes wb-beam-slide {
+    0% { transform: translateX(-115%); }
+    100% { transform: translateX(340%); }
+  }
+  .squad-pill {
+    position: relative;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--consult-border);
+    background: var(--consult-soft);
+    color: var(--consult-fg);
+    font-size: 11px;
+    font-weight: 600;
+    margin-left: auto;
+  }
+  .squad-pill::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 45%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 24%, transparent), transparent);
+    animation: wb-pill-sheen 2.8s ease-in-out infinite;
+  }
+
+  /* Chat Timeline: Pulsing Emblem + Vertical Flowing Laser Worklog + Live Composer */
+  .chat-body {
+    flex: 1;
+    padding: 20px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 892px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .identity {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12px;
+  }
+  .mark {
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm);
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, var(--accent), var(--status-running));
+    color: var(--bg);
+    font-weight: 700;
+    animation: wb-emblem-breathe 2.2s ease-in-out infinite;
+  }
+  .worklog-live {
+    position: relative;
+    margin-left: 34px;
+    padding: 10px 14px;
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 7%, transparent) 0%, transparent 65%);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .worklog-live::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 2.5px;
+    border-radius: var(--radius-pill);
+    background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
+    background-size: 100% 220%;
+    box-shadow: 0 0 8px var(--status-running-glow);
+    animation: wb-laser-flow 1.6s linear infinite;
+  }
+
+  /* Composer Living Orbiting Accent */
+  .composer-wrap { padding: 8px 36px 18px; }
+  .composer-box {
+    position: relative;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: var(--bg-raised);
+    border: 1px solid color-mix(in srgb, var(--status-running) 30%, var(--border));
+    font-size: 13px;
+    color: var(--text-faint);
+  }
+  .composer-box.fx-running::after {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    padding: 1.5px;
+    border-radius: inherit;
+    pointer-events: none;
+    background: conic-gradient(from var(--fx-angle), transparent 0 58%, var(--status-running) 82%, var(--accent) 94%, transparent);
+    mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
+    animation: fx-orbit 3.2s linear infinite;
+  }
+
+  /* ===================== ZONE 3: INSPECTOR RAIL ===================== */
+  .rail {
+    border-left: 1px solid var(--border);
+    background: var(--bg);
+    padding: 8px 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .rail-tab {
+    position: relative;
+    width: 36px;
+    height: 42px;
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: transform 160ms var(--ease-spring), background 140ms ease, color 140ms ease;
+  }
+  .rail-tab:hover { background: var(--bg-hover); color: var(--text); transform: translateY(-1px); }
+  .rail-tab.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .rail-tab.active::before {
+    content: '';
+    position: absolute;
+    right: -4px;
+    top: 9px;
+    bottom: 9px;
+    width: 2.5px;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    box-shadow: var(--nav-pill-glow);
+  }
+  .rail-live {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-running);
+  }
+  .rail-live::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 2px solid var(--status-running);
+    animation: wb-pulse-ring 1.6s ease-out infinite;
+  }
+
+  /* ===================== CALM / REDUCED-MOTION GATE ===================== */
+  html[data-effects='calm'] *,
+  html[data-effects='calm'] *::before,
+  html[data-effects='calm'] *::after {
+    animation: none !important;
+  }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <strong>AgentDeck Living Cockpit 活体运行动效基准</strong>
+    <button id="toggleRun" class="active">运行中 (Running)</button>
+    <button id="toggleCalm">减少视效 (data-effects=calm)</button>
+    <button id="toggleTheme">切换浅色 / 暗色</button>
+  </div>
+
+  <div class="shell">
+    <aside class="tree">
+      <div class="tree-title">执行拓扑 · 实时活体雷达</div>
+      <div class="topo-row is-running"><span class="dot-run"></span><span>N基米（领队）· 执行中</span></div>
+      <div class="topo-row is-running"><span class="dot-run"></span><span>#1 ZCode-flash · 编写样式</span></div>
+      <div class="topo-row is-running"><span class="dot-run"></span><span>#2 H基米 · 运行檐波形</span></div>
+      <div class="topo-row"><span class="dot-done"></span><span>#3 Claude三小姐 · 已完成</span></div>
+    </aside>
+
+    <section class="stage">
+      <header class="stage-head is-running" id="stageHead">
+        <div class="head-left">
+          <span class="id-chip">AD-101</span>
+          <span class="title">全站活体运行态动效与驾驶舱视觉升级</span>
+          <span class="status-pill"><span class="dot-run"></span>执行中</span>
+        </div>
+        <div class="head-right">
+          <span class="captain-chip"><span class="captain-dot"></span><strong>N基米</strong> · gemini-4-neon</span>
+        </div>
+      </header>
+
+      <div class="run-rail">
+        <div class="run-rail-inner">
+          <span class="wave" aria-hidden="true"><i></i><i></i><i></i></span>
+          <strong style="color: var(--status-running-fg)">工具执行中</strong>
+          <span style="color: var(--text-dim)">正在更新 workbench.css 与 runtime-status.css</span>
+          <span class="squad-pill">3 队员并行中 · 咨询 Astra大人</span>
+        </div>
+        <div class="rail-beam"><i></i></div>
+      </div>
+
+      <div class="chat-body">
+        <div class="identity">
+          <span class="mark">✦</span>
+          <strong>N基米</strong>
+          <span style="color: var(--status-running-fg); font-weight: 600;">回复中</span>
+        </div>
+        <div class="worklog-live">
+          <strong>工作过程 · 4 次调用（流动激光左轨）</strong>
+          <div style="margin-top: 6px; font-family: var(--mono); font-size: 11px;">
+            ▸ edit_file src/renderer/src/polish/workbench.css<br/>
+            ▸ edit_file src/renderer/src/polish/runtime-status.css
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer-box fx-running" id="composerBox">
+          执行中也可输入追问…（运行态环绕电弧流光边框 · 完成后自动静息）
+        </div>
+      </div>
+    </section>
+
+    <aside class="rail">
+      <div class="rail-tab"><span>📄</span><span>文件</span></div>
+      <div class="rail-tab"><span>◫</span><span>分屏</span></div>
+      <div class="rail-tab active"><span class="rail-live"></span><span>⚡</span><span>施工</span></div>
+      <div class="rail-tab"><span>ⓘ</span><span>属性</span></div>
+      <div class="rail-tab"><span>📝</span><span>备注</span></div>
+    </aside>
+  </div>
+
+  <script>
+    const head = document.getElementById('stageHead')
+    const box = document.getElementById('composerBox')
+    document.getElementById('toggleRun').addEventListener('click', (e) => {
+      const active = e.target.classList.toggle('active')
+      head.classList.toggle('is-running', active)
+      box.classList.toggle('fx-running', active)
+      e.target.textContent = active ? '运行中 (Running)' : '已完成 (Idle)'
+    })
+    document.getElementById('toggleCalm').addEventListener('click', (e) => {
+      const calm = e.target.classList.toggle('active')
+      document.documentElement.dataset.effects = calm ? 'calm' : 'full'
+    })
+    document.getElementById('toggleTheme').addEventListener('click', () => {
+      document.documentElement.classList.toggle('light')
+    })
+  </script>
+</body>
+</html>

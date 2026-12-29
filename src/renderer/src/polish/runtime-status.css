@@ -79,6 +79,53 @@
   animation: rt-pulse 1.5s infinite;
 }
 
+.wb-run-rail.is-live .run-rail-pulse.is-wave {
+  width: 12px;
+  height: 12px;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+  animation: none;
+}
+
+.wb-run-rail.is-live .run-rail-pulse.is-wave i {
+  display: block;
+  flex: none;
+  width: 2.5px;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--status-running);
+  transform-origin: bottom center;
+  animation: rt-wave 0.95s var(--ease-in-out) infinite;
+}
+
+.wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(1) {
+  animation-delay: 0s;
+}
+
+.wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(2) {
+  animation-delay: 0.16s;
+  background: color-mix(in srgb, var(--status-running) 62%, var(--accent));
+}
+
+.wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes rt-wave {
+  0%, 100% {
+    transform: scaleY(0.32);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
 .wb-run-rail.is-suspended .run-rail-pulse {
   background: transparent;
   border: 1.5px solid var(--status-suspended);
@@ -220,6 +267,44 @@
   white-space: nowrap;
 }
 
+.wb-run-rail .run-rail-item.is-squad,
+.wb-run-rail .run-consult-chip.is-running {
+  position: relative;
+  overflow: hidden;
+}
+
+.wb-run-rail button.run-rail-item.is-squad {
+  transition:
+    filter var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+
+.wb-run-rail .run-rail-item.is-squad::before,
+.wb-run-rail .run-consult-chip.is-running::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, currentColor 20%, transparent) 50%, transparent 100%);
+  transform: translateX(-140%) skewX(-18deg);
+  animation: rt-chip-sheen 3s var(--ease-in-out) infinite;
+}
+
+.wb-run-rail button.run-rail-item.is-squad:hover,
+.wb-run-rail .run-consult-chip.is-running:hover {
+  transform: translateY(-1px);
+}
+
+@keyframes rt-chip-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-18deg);
+  }
+  45%, 100% {
+    transform: translateX(260%) skewX(-18deg);
+  }
+}
+
 /* 并入 RunRail 的活跃咨询芯片与独立中止按钮 */
 .run-consult-group {
   display: inline-flex;
@@ -251,7 +336,8 @@
   transition:
     border-color var(--duration-quick) var(--ease-in-out),
     background var(--duration-quick) var(--ease-in-out),
-    color var(--duration-quick) var(--ease-in-out);
+    color var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
 }
 
 .run-consult-chip:hover,
@@ -333,6 +419,7 @@
 
 .wb-run-rail .consult-pulse-dot,
 .rt-consult-popover .consult-pulse-dot {
+  position: relative;
   display: inline-block;
   width: 7px;
   height: 7px;
@@ -340,7 +427,16 @@
   background: var(--status-running);
   box-shadow: 0 0 8px var(--status-running-glow);
   flex: none;
-  animation: rt-pulse var(--duration-pulse) var(--ease-in-out) infinite;
+  animation: rt-consult-dot var(--duration-pulse) var(--ease-in-out) infinite;
+}
+
+@keyframes rt-consult-dot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.82;
+  }
 }
 
 .run-rail-guide-btn {
@@ -382,8 +478,10 @@
   left: 0;
   right: 0;
   bottom: 0;
-  height: 1.5px;
-  overflow: hidden;
+  height: 2px;
+  overflow-x: clip;
+  overflow-y: visible;
+  pointer-events: none;
   background: transparent;
 }
 
@@ -396,7 +494,10 @@
 }
 
 .wb-run-rail.is-live .run-rail-bar i {
-  background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, transparent 100%);
+  width: 42%;
+  background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, var(--accent) 74%, transparent 100%);
+  box-shadow: 0 0 10px var(--status-running-glow);
+  animation: rt-slide 1.5s var(--ease-in-out) infinite;
 }
 
 .wb-run-rail.is-quiet .run-rail-bar i {
@@ -417,10 +518,10 @@
 
 @keyframes rt-slide {
   0% {
-    transform: translateX(-110%);
+    transform: translateX(-115%);
   }
   100% {
-    transform: translateX(310%);
+    transform: translateX(340%);
   }
 }
 
@@ -443,6 +544,8 @@
   flex-direction: column;
   gap: 12px;
   color: var(--text);
+  transform-origin: top left;
+  animation: rt-pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* ------------------------------------------------------------------ 2b. 多条活跃咨询展开浮层 */
@@ -464,6 +567,15 @@
   flex-direction: column;
   gap: 8px;
   color: var(--text);
+  transform-origin: top right;
+  animation: rt-pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes rt-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
 }
 
 .rt-consult-popover-head {
@@ -1184,20 +1296,109 @@
   }
 }
 
+html[data-effects='calm'] .wb-run-rail .run-rail-pulse,
+html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i,
+html[data-effects='calm'] .wb-run-rail .run-rail-bar i,
+html[data-effects='calm'] .wb-run-rail.is-live .run-rail-bar i,
+html[data-effects='calm'] .wb-run-rail .run-rail-item.is-squad::before,
+html[data-effects='calm'] .wb-run-rail .run-consult-chip.is-running::before,
+html[data-effects='calm'] .wb-run-rail .consult-pulse-dot,
+html[data-effects='calm'] .wb-run-rail .consult-pulse-dot::after,
+html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot,
+html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot::after,
+html[data-effects='calm'] .rt-diag-popover,
+html[data-effects='calm'] .rt-consult-popover,
+html[data-effects='calm'] .rt-spin {
+  animation: none;
+}
+
+html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(1) {
+  transform: scaleY(0.48);
+  opacity: 0.78;
+}
+
+html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(2) {
+  transform: scaleY(0.94);
+  opacity: 1;
+}
+
+html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(3) {
+  transform: scaleY(0.66);
+  opacity: 0.86;
+}
+
+html[data-effects='calm'] .wb-run-rail:not(.is-stalled):not(.is-suspended) .run-rail-bar i {
+  width: 100%;
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+html[data-effects='calm'] .wb-run-rail .run-rail-item.is-squad::before,
+html[data-effects='calm'] .wb-run-rail .run-consult-chip.is-running::before,
+html[data-effects='calm'] .wb-run-rail .consult-pulse-dot::after,
+html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot::after {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wb-run-rail .run-rail-pulse,
+  .wb-run-rail.is-live .run-rail-pulse.is-wave i,
   .wb-run-rail .run-rail-bar i,
+  .wb-run-rail.is-live .run-rail-bar i,
+  .wb-run-rail .run-rail-item.is-squad::before,
+  .wb-run-rail .run-consult-chip.is-running::before,
   .wb-run-rail .consult-pulse-dot,
+  .wb-run-rail .consult-pulse-dot::after,
   .rt-consult-popover .consult-pulse-dot,
+  .rt-consult-popover .consult-pulse-dot::after,
+  .rt-diag-popover,
+  .rt-consult-popover,
   .rt-spin {
     animation: none;
   }
+
+  .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(1) {
+    transform: scaleY(0.48);
+    opacity: 0.78;
+  }
+
+  .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(2) {
+    transform: scaleY(0.94);
+    opacity: 1;
+  }
+
+  .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(3) {
+    transform: scaleY(0.66);
+    opacity: 0.86;
+  }
+
+  .wb-run-rail:not(.is-stalled):not(.is-suspended) .run-rail-bar i {
+    width: 100%;
+    opacity: 0.45;
+    box-shadow: none;
+  }
+
+  .wb-run-rail .run-rail-item.is-squad::before,
+  .wb-run-rail .run-consult-chip.is-running::before,
+  .wb-run-rail .consult-pulse-dot::after,
+  .rt-consult-popover .consult-pulse-dot::after {
+    display: none;
+  }
+
   .run-rail-trigger,
   .run-rail-chevron,
+  .wb-run-rail button.run-rail-item.is-squad,
   .run-consult-chip,
   .run-consult-chevron,
   .run-consult-stop,
+  .run-rail-guide-btn,
+  .rt-consult-popover-close,
   .rt-consult-popover-item {
     transition: none;
+  }
+
+  .wb-run-rail button.run-rail-item.is-squad:hover,
+  .wb-run-rail .run-consult-chip.is-running:hover {
+    transform: none;
   }
 }
