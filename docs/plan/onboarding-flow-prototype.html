@@ -1,0 +1,3838 @@
+<!doctype html>
+<html lang="zh-CN" data-skin="obsidian" data-chat-palette="prism" data-effects="full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck · 新用户首次启动引导原型 v3</title>
+  <link rel="stylesheet" href="../../src/renderer/src/tokens.css" />
+  <link rel="stylesheet" href="../../src/renderer/src/skins.css" />
+  <link rel="stylesheet" href="../../src/renderer/src/polish/skin-effects.css" />
+  <link rel="stylesheet" href="../../src/renderer/src/polish/chat-render.css" />
+  <link rel="stylesheet" href="../../src/renderer/src/polish/refine.css" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--app-shell);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: var(--text-label);
+      line-height: var(--leading-normal);
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    textarea, input { user-select: text; }
+
+    :focus-visible {
+      outline: var(--focus-ring-width) solid var(--focus-ring-color);
+      outline-offset: var(--focus-ring-offset);
+    }
+
+    .mono, kbd, code {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      padding: 1px 6px;
+      min-width: 20px;
+      border: 1px solid var(--border-strong);
+      border-bottom-width: 2px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-inset);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      line-height: 1.3;
+    }
+
+    svg.ico {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.85;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    svg.ico-sm { width: 13px; height: 13px; }
+    svg.ico-lg { width: 18px; height: 18px; }
+
+    /* ---- 通用按钮系统（严格遵循 refine.css 与 tokens.css） ---- */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: var(--control-md);
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text);
+      font-size: var(--text-label);
+      font-weight: var(--weight-medium);
+      box-shadow: var(--btn-shadow);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+    .btn:disabled {
+      opacity: var(--disabled-opacity);
+      cursor: not-allowed;
+    }
+    .btn.primary {
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      border-color: var(--cta-border);
+      box-shadow: var(--cta-shadow);
+      font-weight: var(--weight-semibold);
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--cta-hover);
+      border-color: var(--cta-border);
+    }
+    .btn.primary kbd {
+      background: color-mix(in srgb, var(--cta-ink) 16%, transparent);
+      border-color: color-mix(in srgb, var(--cta-ink) 26%, transparent);
+      color: var(--cta-ink);
+    }
+    .btn.ghost {
+      background: transparent;
+      border-color: transparent;
+      box-shadow: none;
+      color: var(--text-dim);
+    }
+    .btn.ghost:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--edge) 6%, transparent);
+      border-color: transparent;
+      color: var(--text);
+    }
+    .btn.subtle {
+      background: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+      border-color: var(--border);
+      box-shadow: none;
+    }
+    .btn.sm {
+      min-height: var(--control-sm);
+      padding: 0 10px;
+      font-size: var(--text-caption);
+    }
+    .btn.xs {
+      min-height: 25px;
+      padding: 0 8px;
+      font-size: var(--text-micro);
+      border-radius: var(--radius-xs);
+    }
+    .btn.lg {
+      min-height: var(--control-lg);
+      padding: 0 20px;
+      font-size: var(--text-body);
+      border-radius: var(--radius-md);
+    }
+    .icon-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-raised) 75%, transparent);
+      color: var(--text-dim);
+      cursor: pointer;
+    }
+    .icon-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    /* ---- 根视口 ---- */
+    .viewport-root {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--app-shell);
+      overflow: hidden;
+    }
+
+    /* ---- 品牌真实徽标（圆环信标 + 中心核 + 5 构件支座，还原 build/icon.png 与 splash.mp4） ---- */
+    .ad-mark-tile {
+      display: inline-grid;
+      place-items: center;
+      width: 26px;
+      height: 26px;
+      border-radius: var(--radius-sm);
+      background: linear-gradient(160deg, color-mix(in srgb, var(--bg-raised) 88%, var(--edge)) 0%, var(--bg-inset) 100%);
+      border: 1px solid color-mix(in srgb, var(--edge) 18%, transparent);
+      box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 16%, transparent), 0 2px 8px color-mix(in srgb, var(--accent) 20%, transparent);
+      flex-shrink: 0;
+    }
+
+    /* ============================================================
+       全视口沉浸式引导外壳（Linear / Raycast / Cursor 建筑级双舱台）
+       ============================================================ */
+    .ob-backdrop {
+      position: absolute;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      background: var(--app-shell);
+      isolation: isolate;
+      overflow: hidden;
+    }
+    .ob-backdrop[hidden] { display: none; }
+
+    /* 环境聚光与精密坐标微网格 */
+    .ob-backdrop::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: -2;
+      pointer-events: none;
+      background:
+        radial-gradient(ellipse 64% 44% at 50% -6%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%),
+        radial-gradient(ellipse 40% 34% at 84% 16%, color-mix(in srgb, var(--accent-2) 10%, transparent), transparent 74%),
+        radial-gradient(ellipse 50% 36% at 16% 88%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 75%);
+    }
+    .ob-backdrop::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      background-image:
+        linear-gradient(color-mix(in srgb, var(--edge) 3.2%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--edge) 3.2%, transparent) 1px, transparent 1px);
+      background-size: 36px 36px;
+      mask-image: radial-gradient(ellipse 76% 66% at 50% 42%, var(--edge) 12%, transparent 80%);
+      -webkit-mask-image: radial-gradient(ellipse 76% 66% at 50% 42%, var(--edge) 12%, transparent 80%);
+    }
+    html[data-skin='aurora'] .ob-backdrop::before {
+      background:
+        radial-gradient(ellipse 48% 48% at 22% 20%, var(--ambient-1), transparent 72%),
+        radial-gradient(ellipse 44% 44% at 78% 26%, var(--ambient-2), transparent 72%),
+        radial-gradient(ellipse 50% 40% at 52% 86%, var(--ambient-3), transparent 72%);
+    }
+    html[data-skin='ink'] .ob-backdrop::before,
+    html[data-skin='ink'] .ob-backdrop::after { display: none; }
+
+    /* 顶部导航檐 */
+    .ob-chrome-top {
+      height: 54px;
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding: 0 28px;
+    }
+    .ob-brand-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .ob-brand-name {
+      font-weight: var(--weight-bold);
+      font-size: var(--text-body);
+      letter-spacing: -0.02em;
+    }
+    .ob-brand-tag {
+      padding: 2px 7px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-raised) 65%, transparent);
+      color: var(--text-faint);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      letter-spacing: 0.04em;
+    }
+
+    /* 顶部建筑感步进轨 */
+    .ob-stepper {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
+    }
+    .ob-step-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 12px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-pill);
+      background: transparent;
+      color: var(--text-faint);
+      font-size: var(--text-caption);
+      font-weight: var(--weight-medium);
+      cursor: pointer;
+      transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+    }
+    .ob-step-pill:hover {
+      color: var(--text-dim);
+      background: color-mix(in srgb, var(--edge) 4%, transparent);
+    }
+    .ob-step-pill.is-active {
+      background: var(--bg-raised);
+      border-color: var(--border);
+      color: var(--text);
+      font-weight: var(--weight-semibold);
+      box-shadow: var(--seg-active-shadow);
+    }
+    .ob-step-pill.is-done {
+      color: var(--text-dim);
+    }
+    .ob-step-num {
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+    }
+    .ob-step-pill.is-active .ob-step-num { color: var(--accent); font-weight: var(--weight-bold); }
+    .ob-step-pill.is-done .ob-step-check { color: var(--status-done-fg); display: inline-flex; }
+
+    .ob-chrome-actions {
+      justify-self: end;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* 主体居中承载区 */
+    .ob-center-wrap {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 6px 28px 22px;
+    }
+
+    /* 核心双舱建筑单块（Monolith Studio Frame） */
+    .ob-monolith {
+      width: min(1200px, 100%);
+      height: min(668px, 100%);
+      min-height: 540px;
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      box-shadow:
+        var(--shadow-pop),
+        inset 0 1px 0 color-mix(in srgb, var(--edge) 10%, transparent);
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* 顶部微弱高光棱线 */
+    .ob-monolith::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 12%;
+      right: 12%;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 52%, transparent), transparent);
+      pointer-events: none;
+      z-index: 3;
+    }
+    html[data-skin='ink'] .ob-monolith::before { display: none; }
+
+    .ob-chamber-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 432px minmax(0, 1fr);
+      overflow: hidden;
+      animation: chamber-fade 0.22s var(--ease-out);
+    }
+    .ob-chamber-grid.is-hero {
+      grid-template-columns: 480px minmax(0, 1fr);
+    }
+    @keyframes chamber-fade {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    html[data-effects='calm'] .ob-chamber-grid { animation: none; }
+
+    /* 左舱：叙事与精密控制区 */
+    .ob-pane-left {
+      padding: 26px 28px;
+      border-right: 1px solid var(--border);
+      background: linear-gradient(180deg, color-mix(in srgb, var(--bg-raised) 48%, var(--bg)) 0%, var(--bg) 100%);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      min-height: 0;
+    }
+
+    /* 右舱：高保真实时画布舞台 */
+    .ob-pane-right {
+      position: relative;
+      padding: 22px 26px;
+      background-color: var(--bg-inset);
+      background-image:
+        radial-gradient(ellipse 75% 65% at 55% 20%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%),
+        var(--canvas-image);
+      background-size: auto, var(--canvas-size);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      overflow-y: auto;
+      min-height: 0;
+      isolation: isolate;
+    }
+    html[data-skin='aurora'] .ob-pane-right::before {
+      content: '';
+      position: absolute;
+      inset: -15%;
+      z-index: -1;
+      pointer-events: none;
+      background:
+        radial-gradient(ellipse 42% 44% at 24% 24%, var(--ambient-1), transparent 70%),
+        radial-gradient(ellipse 38% 42% at 80% 34%, var(--ambient-2), transparent 70%);
+    }
+
+    /* 固定坐标底部动作坞（5 步按钮零跳动，符合费茨定律） */
+    .ob-action-dock {
+      height: 58px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 0 24px;
+      border-top: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-raised) 76%, var(--bg));
+    }
+    .ob-telemetry-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .ob-tele-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      white-space: nowrap;
+    }
+    .ob-tele-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .ob-dock-buttons {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    /* ---- 排版原子 ---- */
+    .step-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--accent);
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+    }
+    .step-eyebrow-line {
+      width: 16px;
+      height: 1.5px;
+      border-radius: var(--radius-pill);
+      background: var(--accent);
+    }
+    .step-heading {
+      margin: 0 0 8px;
+      font-size: clamp(21px, 2vw, 25px);
+      font-weight: var(--weight-bold);
+      letter-spacing: -0.028em;
+      line-height: 1.24;
+      color: var(--text);
+    }
+    .step-lead {
+      margin: 0 0 18px;
+      color: var(--text-dim);
+      font-size: var(--text-label);
+      line-height: var(--leading-normal);
+    }
+    .ctrl-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: var(--text-micro);
+      font-weight: var(--weight-semibold);
+      color: var(--text-dim);
+      letter-spacing: 0.02em;
+      margin-bottom: 7px;
+    }
+
+    /* ============================================================
+       STAGE 0 (01 · 欢迎到达)：雕塑感宣言 + 右舱多轨并行蓝图雕塑
+       ============================================================ */
+    .hero-medallion {
+      width: 60px;
+      height: 60px;
+      border-radius: var(--radius-lg);
+      background:
+        radial-gradient(circle at 30% 22%, color-mix(in srgb, var(--accent) 28%, transparent), transparent 64%),
+        linear-gradient(155deg, color-mix(in srgb, var(--bg-raised) 92%, var(--edge)) 0%, var(--bg-inset) 100%);
+      border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border-strong));
+      box-shadow:
+        inset 0 1px 0 color-mix(in srgb, var(--edge) 22%, transparent),
+        var(--medallion-glow);
+      display: grid;
+      place-items: center;
+      margin-bottom: 20px;
+    }
+    .hero-display-title {
+      margin: 0 0 12px;
+      font-size: clamp(26px, 2.5vw, 32px);
+      font-weight: var(--weight-bold);
+      letter-spacing: -0.032em;
+      line-height: 1.2;
+      color: var(--text);
+    }
+    .hero-display-accent {
+      background: var(--accent-gradient-text);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    html[data-skin='ink'] .hero-display-accent {
+      background: none;
+      color: var(--text);
+    }
+    .hero-lead {
+      margin: 0 0 22px;
+      color: var(--text-dim);
+      font-size: var(--text-body);
+      line-height: var(--leading-relaxed);
+    }
+    .hero-roadmap {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: auto;
+      padding-top: 16px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .hero-roadmap-row {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 9px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--bg-raised) 56%, transparent);
+    }
+    .hero-roadmap-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .hero-roadmap-text strong {
+      display: block;
+      font-size: var(--text-label);
+      font-weight: var(--weight-semibold);
+    }
+    .hero-roadmap-text small {
+      display: block;
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+    }
+
+    /* Stage 0 右舱：建筑级指挥甲板立体编排图 */
+    .blueprint-sculpture {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      max-width: 640px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .bp-issue-card {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: var(--hero-card-bg);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .bp-trace-svg {
+      width: 100%;
+      height: 46px;
+      display: block;
+    }
+    .bp-trace-base {
+      fill: none;
+      stroke: var(--border-strong);
+      stroke-width: 1.5;
+    }
+    .bp-trace-pulse {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 1.8;
+      stroke-dasharray: 22 96;
+      animation: trace-stream 2.6s linear infinite;
+    }
+    html[data-effects='calm'] .bp-trace-pulse { animation: none; stroke-dasharray: none; opacity: 0.45; }
+    @keyframes trace-stream {
+      from { stroke-dashoffset: 118; }
+      to { stroke-dashoffset: 0; }
+    }
+    .bp-lanes-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .bp-worker-card {
+      padding: 12px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .bp-merge-gate {
+      padding: 11px 15px;
+      border-radius: var(--radius-md);
+      border: 1px solid color-mix(in srgb, var(--status-done) 34%, var(--border));
+      background: linear-gradient(90deg, var(--status-done-bg) 0%, color-mix(in srgb, var(--bg-raised) 90%, transparent) 65%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .bp-trust-pills {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      margin-top: 14px;
+      color: var(--text-faint);
+      font-size: var(--text-micro);
+      flex-wrap: wrap;
+    }
+    .bp-trust-pills span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* ============================================================
+       STAGE 1 (02 · 界面气质)：5 套真实微缩皮肤卡 + 博物馆级实时工作台
+       ============================================================ */
+    .mode-seg-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      padding: 3px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      gap: 3px;
+      margin-bottom: 15px;
+    }
+    .mode-seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 30px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-dim);
+      font-size: var(--text-caption);
+      cursor: pointer;
+    }
+    .mode-seg-btn:hover { color: var(--text); }
+    .mode-seg-btn.is-active {
+      background: var(--bg-raised);
+      border-color: var(--border);
+      color: var(--text);
+      font-weight: var(--weight-semibold);
+      box-shadow: var(--seg-active-shadow);
+    }
+
+    /* 5 套主题微缩桌面画廊（直接带 data-skin 驱动真实令牌） */
+    .ob-skin-gallery {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 7px;
+      margin-bottom: 7px;
+    }
+    .ob-skin-tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      text-align: center;
+    }
+    .ob-skin-thumb {
+      width: 100%;
+      height: 48px;
+      display: grid;
+      grid-template-columns: 12px 1fr;
+      border-radius: var(--radius-sm);
+      border: 1px solid color-mix(in srgb, var(--edge) 20%, transparent);
+      background: var(--bg);
+      overflow: hidden;
+      transition: box-shadow var(--duration-quick) var(--ease-in-out), transform var(--duration-quick) var(--ease-out);
+    }
+    .ob-skin-thumb > i {
+      background: var(--app-shell);
+      border-right: 1px solid color-mix(in srgb, var(--edge) 12%, transparent);
+    }
+    .ob-skin-thumb > span {
+      padding: 5px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background:
+        radial-gradient(ellipse at 85% 0%, var(--ambient-2), transparent 72%),
+        radial-gradient(ellipse at 10% 0%, var(--ambient-1), transparent 72%);
+    }
+    .ob-skin-thumb b {
+      display: block;
+      height: 16px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-raised);
+      border: 1px solid color-mix(in srgb, var(--edge) 14%, transparent);
+      position: relative;
+    }
+    .ob-skin-thumb b::after {
+      content: '';
+      position: absolute;
+      left: 4px;
+      top: 5px;
+      width: 55%;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--text);
+    }
+    .ob-skin-thumb em {
+      align-self: flex-end;
+      width: 18px;
+      height: 7px;
+      border-radius: var(--radius-xs);
+      background: var(--cta-bg);
+    }
+    .ob-skin-tile:hover .ob-skin-thumb {
+      transform: translateY(-1px);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .ob-skin-tile.is-active .ob-skin-thumb {
+      box-shadow: 0 0 0 2px var(--accent), 0 4px 12px var(--accent-glow);
+    }
+    .ob-skin-name {
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+      font-weight: var(--weight-medium);
+      white-space: nowrap;
+    }
+    .ob-skin-tile.is-active .ob-skin-name {
+      color: var(--text);
+      font-weight: var(--weight-bold);
+    }
+    .ob-skin-caption {
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      background: color-mix(in srgb, var(--bg-inset) 70%, transparent);
+      border: 1px solid var(--border-subtle);
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    /* 紧凑 2×2 聊天色板选择卡（直接复用 --swatch-* 令牌） */
+    .ob-palette-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      margin-bottom: 14px;
+    }
+    .ob-palette-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      cursor: pointer;
+      text-align: left;
+    }
+    .ob-palette-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .ob-palette-btn.is-active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .ob-palette-btn strong {
+      display: block;
+      font-size: var(--text-caption);
+      font-weight: var(--weight-semibold);
+    }
+    .ob-palette-btn small {
+      display: block;
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+    }
+    .ob-palette-btn .chat-palette-swatches { margin-top: 0; gap: 3px; }
+    .ob-palette-btn .chat-palette-swatches i { width: 8px; height: 8px; }
+
+    /* 字号与减少视效底栏 */
+    .ob-tweak-bar {
+      margin-top: auto;
+      padding: 9px 11px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .font-stepper {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+    }
+    .font-step-btn {
+      width: 26px;
+      height: 22px;
+      border: 0;
+      border-radius: var(--radius-xs);
+      background: transparent;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .font-step-btn.is-active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: var(--weight-bold);
+    }
+    .switch-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+      cursor: pointer;
+    }
+    .switch-track {
+      width: 32px;
+      height: 18px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-strong);
+      position: relative;
+      transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+    }
+    .switch-track::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--text-dim);
+      transition: transform var(--duration-quick) var(--ease-out), background var(--duration-quick) var(--ease-in-out);
+    }
+    .switch-toggle.is-on .switch-track {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .switch-toggle.is-on .switch-track::after {
+      transform: translateX(14px);
+      background: var(--accent-ink);
+    }
+
+    /* Stage 1 右舱：高保真微缩 AgentDeck 真实工作台 */
+    .mini-workbench {
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-strong);
+      background: var(--app-shell);
+      box-shadow: var(--shadow-panel);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      max-height: 516px;
+    }
+    .mw-titlebar {
+      height: 32px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--app-shell);
+      display: grid;
+      grid-template-columns: 120px 1fr 120px;
+      align-items: center;
+    }
+    .mw-search-pill {
+      justify-self: center;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 21px;
+      padding: 0 10px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text-faint);
+      font-size: var(--text-micro);
+    }
+    .mw-win-dots {
+      justify-self: end;
+      display: inline-flex;
+      gap: 5px;
+    }
+    .mw-win-dots i {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: color-mix(in srgb, var(--edge) 16%, transparent);
+    }
+    .mw-shell-body {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) 178px;
+    }
+    .mw-rail {
+      border-right: 1px solid var(--border);
+      background: var(--app-shell);
+      padding: 9px 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+    }
+    .mw-rail-plus {
+      width: 26px;
+      height: 26px;
+      border-radius: var(--radius-sm);
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      display: grid;
+      place-items: center;
+      margin-bottom: 2px;
+    }
+    .mw-rail-ico {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      display: grid;
+      place-items: center;
+      color: var(--text-faint);
+    }
+    .mw-rail-ico.is-active {
+      background: var(--nav-active-bg);
+      border: 1px solid var(--nav-active-border);
+      color: var(--accent);
+    }
+    .mw-rail-ico.is-active::before {
+      content: '';
+      position: absolute;
+      left: -8px;
+      top: 6px;
+      bottom: 6px;
+      width: 2.5px;
+      border-radius: var(--radius-pill);
+      background: var(--accent);
+    }
+    .mw-stream {
+      padding: 13px 16px;
+      background-color: var(--bg);
+      background-image: var(--canvas-image);
+      background-size: var(--canvas-size);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .mw-issue-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .mw-user-bubble {
+      align-self: flex-end;
+      max-width: 88%;
+      padding: 7px 11px;
+      border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble-tail) var(--radius-bubble);
+      background: var(--chat-user-bg);
+      border: 1px solid var(--chat-user-border);
+      box-shadow: var(--chat-user-shadow);
+      font-size: var(--text-caption);
+      line-height: 1.45;
+    }
+    .mw-worklog {
+      padding-left: 10px;
+      border-left: 2px solid transparent;
+      border-image: var(--chat-worklog-rail) 1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .mw-tool-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: var(--radius-xs);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+    }
+    .mw-tool-tag.read { background: var(--chat-tool-read-bg); color: var(--chat-tool-read-fg); }
+    .mw-tool-tag.edit { background: var(--chat-tool-edit-bg); color: var(--chat-tool-edit-fg); }
+    .mw-tool-tag.cmd { background: var(--chat-tool-cmd-bg); color: var(--chat-tool-cmd-fg); }
+    .mw-md-card {
+      font-size: var(--text-caption);
+      line-height: 1.5;
+    }
+    .mw-md-card.md h2 {
+      margin: 2px 0 6px;
+      font-size: var(--text-label);
+    }
+    .mw-md-card .inline-code {
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+      background: var(--chat-inline-code-bg);
+      border: 1px solid var(--chat-inline-code-border);
+      color: var(--chat-inline-code-fg);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+    }
+    .mw-diff-box {
+      margin-top: 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--chat-code-border);
+      background: var(--chat-code-bg);
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+    }
+    .mw-diff-bar {
+      padding: 3px 9px;
+      background: var(--chat-code-bar-bg);
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-faint);
+      display: flex;
+      justify-content: space-between;
+    }
+    .mw-diff-del {
+      padding: 2px 9px;
+      background: var(--tok-diff-del-bg);
+      color: var(--tok-diff-del-fg);
+    }
+    .mw-diff-add {
+      padding: 2px 9px;
+      background: var(--tok-diff-add-bg);
+      color: var(--tok-diff-add-fg);
+    }
+    .mw-composer {
+      margin-top: auto;
+      padding: 7px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--composer-border);
+      background: var(--composer-bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--text-faint);
+      font-size: var(--text-micro);
+    }
+    .mw-send-dot {
+      width: 20px;
+      height: 20px;
+      border-radius: var(--radius-xs);
+      background: var(--send-btn-bg);
+      color: var(--send-btn-ink);
+      display: grid;
+      place-items: center;
+    }
+    .mw-dock {
+      border-left: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-raised) 55%, var(--bg));
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .mw-tree-card {
+      padding: 8px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      font-size: var(--text-micro);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    /* ============================================================
+       STAGE 2 (03 · 核心协同)：章节切换 + 拓扑 / 四模式 / 机械键帽
+       ============================================================ */
+    .chapter-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .chapter-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      padding: 12px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--bg-raised) 44%, transparent);
+      text-align: left;
+      cursor: pointer;
+      transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+    }
+    .chapter-item:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-raised);
+    }
+    .chapter-item.is-active {
+      border-color: var(--accent);
+      background: var(--bg-selected);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .chapter-idx {
+      padding: 2px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+      margin-top: 1px;
+    }
+    .chapter-item.is-active .chapter-idx {
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+      color: var(--accent);
+      font-weight: var(--weight-bold);
+    }
+    .chapter-item strong {
+      display: block;
+      font-size: var(--text-label);
+      margin-bottom: 2px;
+    }
+    .chapter-item small {
+      display: block;
+      color: var(--text-dim);
+      font-size: var(--text-caption);
+      line-height: 1.4;
+    }
+
+    .workflow-stage-panel {
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      box-shadow: var(--shadow-panel);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      height: 100%;
+      max-height: 516px;
+    }
+    .topo-node-btn {
+      width: 100%;
+      padding: 10px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      text-align: left;
+      cursor: pointer;
+      transition: border-color var(--duration-quick) var(--ease-in-out), transform var(--duration-quick) var(--ease-out);
+    }
+    .topo-node-btn:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .topo-node-btn.is-active {
+      border-color: var(--accent);
+      background: var(--bg-selected);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
+    }
+    .topo-explain-bar {
+      margin-top: auto;
+      padding: 11px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+      background: var(--hero-card-bg);
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: var(--text-caption);
+    }
+
+    /* 四种模式切换卡 */
+    .mode-tab-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+      padding: 4px;
+      border-radius: var(--radius-md);
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+    }
+    .mode-tab-btn {
+      height: 30px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-dim);
+      font-size: var(--text-caption);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+    }
+    .mode-tab-btn.is-active {
+      background: var(--bg-raised);
+      border-color: var(--border);
+      color: var(--accent);
+      font-weight: var(--weight-semibold);
+      box-shadow: var(--seg-active-shadow);
+    }
+    .mode-sim-card {
+      flex: 1;
+      padding: 16px 18px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    /* 立体精加工机械键帽 */
+    .machined-key-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .machined-key-card {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .machined-key-card:hover { border-color: var(--border-strong); }
+    .machined-key-card.is-pressed {
+      border-color: var(--accent);
+      background: var(--bg-selected);
+    }
+    .keycap-cluster {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .keycap-cap {
+      display: inline-grid;
+      place-items: center;
+      min-width: 30px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      border-bottom-width: 3px;
+      background: linear-gradient(180deg, var(--bg-raised) 0%, var(--bg-inset) 100%);
+      box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 12%, transparent), 0 2px 4px color-mix(in srgb, var(--app-shell) 50%, transparent);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      font-weight: var(--weight-semibold);
+      color: var(--text);
+    }
+    .machined-key-card:active .keycap-cap,
+    .machined-key-card.is-pressed .keycap-cap {
+      border-bottom-width: 1px;
+      transform: translateY(1px);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .asset-dual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: auto;
+    }
+    .asset-mini-card {
+      padding: 11px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      font-size: var(--text-caption);
+    }
+
+    /* ============================================================
+       STAGE 3 (04 · 执行引擎)：左舱智能诊断与 API 预设 + 右舱 8 引擎矩阵
+       ============================================================ */
+    .readiness-box {
+      padding: 13px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--hero-card-bg);
+      margin-bottom: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .readiness-box.is-warn {
+      border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+    }
+    .readiness-box.is-empty {
+      border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+      background: var(--status-queued-bg);
+    }
+    .api-gateway-box {
+      margin-top: auto;
+      padding: 13px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .gateway-form {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    .gateway-form input,
+    .gateway-form select {
+      width: 100%;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      font-size: var(--text-micro);
+      outline: none;
+    }
+    .gateway-form input:focus,
+    .gateway-form select:focus {
+      border-color: var(--accent);
+    }
+
+    .engine-matrix-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 11px;
+    }
+    .engine-matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+    }
+    .eng-tile {
+      padding: 11px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      box-shadow: var(--card-shadow);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: border-color var(--duration-quick) var(--ease-in-out), transform var(--duration-quick) var(--ease-out);
+    }
+    .eng-tile:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .eng-tile.is-offline {
+      background: color-mix(in srgb, var(--bg) 72%, var(--bg-inset));
+      box-shadow: none;
+      border-color: var(--border-subtle);
+    }
+    .eng-tile.is-offline:hover { border-color: var(--border); }
+    .eng-tile.is-leader {
+      border-color: var(--accent);
+      background: var(--leader-card-bg);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent), var(--card-shadow);
+    }
+    .eng-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: var(--radius-sm);
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-size: var(--text-caption);
+      font-weight: var(--weight-bold);
+      color: var(--avatar-ink);
+      letter-spacing: -0.03em;
+      flex-shrink: 0;
+    }
+    .eng-tile.is-offline .eng-avatar {
+      opacity: 0.55;
+      filter: saturate(0.65);
+    }
+    .eng-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .eng-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .eng-name-row strong {
+      font-size: var(--text-label);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .eng-role-pill {
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: color-mix(in srgb, var(--edge) 7%, transparent);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      white-space: nowrap;
+    }
+    .eng-status-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 3px;
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+    }
+    .eng-status-row.is-online { color: var(--status-done-fg); }
+    .eng-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-faint);
+    }
+    .eng-status-row.is-online .eng-dot { background: var(--status-done); }
+
+    /* ============================================================
+       STAGE 4 (05 · 首单启航)：左舱仓库与起飞模板 + 右舱真实感发射台
+       ============================================================ */
+    .ws-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-bottom: 14px;
+    }
+    .ws-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-raised) 58%, transparent);
+      text-align: left;
+      cursor: pointer;
+    }
+    .ws-card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-raised);
+    }
+    .ws-card.is-active {
+      border-color: var(--accent);
+      background: var(--bg-selected);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .ws-card-meta { min-width: 0; flex: 1; }
+    .ws-card-meta strong {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--text-label);
+    }
+    .ws-card-path {
+      display: block;
+      margin-top: 2px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tpl-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .tpl-btn {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+      color: var(--text-dim);
+      font-size: var(--text-caption);
+      text-align: left;
+      cursor: pointer;
+    }
+    .tpl-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+      background: var(--bg-raised);
+    }
+    .tpl-btn.is-active {
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+      background: var(--accent-soft);
+      color: var(--text);
+      font-weight: var(--weight-medium);
+    }
+    .tpl-tag {
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: color-mix(in srgb, var(--edge) 7%, transparent);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    /* 右舱真实感 TaskComposer 驾驶舱 */
+    .composer-cockpit {
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--composer-border);
+      background: var(--composer-bg);
+      box-shadow: var(--composer-shadow);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .cockpit-mode-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-bottom: 11px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .cockpit-modes {
+      display: inline-flex;
+      gap: 4px;
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+    }
+    .cockpit-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 25px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      border: 0;
+      background: transparent;
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .cockpit-mode-pill.is-active {
+      background: var(--bg-raised);
+      color: var(--accent);
+      font-weight: var(--weight-semibold);
+      box-shadow: var(--seg-active-shadow);
+    }
+    .cockpit-textarea {
+      width: 100%;
+      min-height: 124px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text);
+      font-size: var(--text-body);
+      line-height: var(--leading-relaxed);
+      resize: none;
+      outline: none;
+    }
+    .cockpit-textarea:focus {
+      border-color: var(--accent);
+      box-shadow: var(--focus-halo);
+    }
+    .mention-chip-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .mention-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 23px;
+      padding: 0 8px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .mention-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .cockpit-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+    .safety-note {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 12px;
+      padding: 9px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--bg) 72%, transparent);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+    }
+
+    /* ============================================================
+       引导完成后进入的真实应用工作台（还原真实图标侧轨 + 紧凑进度胶囊 + 5 列看板）
+       ============================================================ */
+    .app-workbench {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--app-shell);
+    }
+    .app-top-titlebar {
+      height: var(--titlebar-h);
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: grid;
+      grid-template-columns: 200px 1fr 200px;
+      align-items: center;
+      background: var(--app-shell);
+    }
+    .app-cmd-trigger {
+      justify-self: center;
+      width: min(380px, 100%);
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+    .app-cmd-trigger:hover { border-color: var(--border-strong); color: var(--text); }
+    .app-cmd-trigger span { flex: 1; text-align: left; }
+
+    .app-body-layout {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .app-icon-rail {
+      width: 56px;
+      border-right: 1px solid var(--border);
+      background: var(--app-shell);
+      padding: 10px 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .rail-plus-cta {
+      width: 34px;
+      height: 34px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--cta-border);
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      box-shadow: var(--cta-shadow);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      margin-bottom: 6px;
+    }
+    .rail-icon-item {
+      position: relative;
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-faint);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .rail-icon-item:hover {
+      color: var(--text);
+      background: color-mix(in srgb, var(--edge) 5%, transparent);
+    }
+    .rail-icon-item.is-active {
+      background: var(--nav-active-bg);
+      border-color: var(--nav-active-border);
+      color: var(--accent);
+    }
+    .rail-icon-item.is-active::before {
+      content: '';
+      position: absolute;
+      left: -10px;
+      top: 8px;
+      bottom: 8px;
+      width: 3px;
+      border-radius: var(--radius-pill);
+      background: var(--accent);
+      box-shadow: var(--nav-pill-glow);
+    }
+    .app-main-canvas {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 20px 26px;
+      background-color: var(--bg);
+      background-image: var(--canvas-image);
+      background-size: var(--canvas-size);
+    }
+
+    /* 空看板顶部单行新手进度胶囊条 */
+    .onboard-capsule-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 15px;
+      margin-bottom: 18px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: var(--hero-card-bg);
+      box-shadow: var(--card-shadow);
+      flex-wrap: wrap;
+    }
+    .capsule-progress-track {
+      width: 68px;
+      height: 5px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-inset);
+      overflow: hidden;
+    }
+    .capsule-progress-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: var(--accent-line-gradient);
+    }
+    .capsule-step-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .capsule-step-btn:hover { border-color: var(--border-strong); color: var(--text); }
+    .capsule-step-btn.is-done {
+      border-color: color-mix(in srgb, var(--status-done) 34%, var(--border));
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+    }
+
+    .board-lanes-5 {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(176px, 1fr));
+      gap: 12px;
+    }
+    .board-lane-col {
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--lane-bg);
+      padding: 11px;
+      min-height: 360px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .board-lane-header {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: var(--text-caption);
+      font-weight: var(--weight-semibold);
+      color: var(--text-dim);
+    }
+    .lane-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+    .board-empty-drop {
+      flex: 1;
+      border-radius: var(--radius-sm);
+      border: 1px dashed var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      color: var(--text-faint);
+      font-size: var(--text-micro);
+      padding: 16px;
+      text-align: center;
+    }
+
+    /* ---- 折叠式原型评审抽屉（避开左侧 56px 导航栏底部图标） ---- */
+    .proto-inspector {
+      position: fixed;
+      bottom: 12px;
+      left: 68px;
+      z-index: 96;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: color-mix(in srgb, var(--bg-overlay) 90%, transparent);
+      box-shadow: var(--menu-shadow);
+      font-size: var(--text-micro);
+      color: var(--text-dim);
+    }
+    .proto-inspector-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px;
+      border: 0;
+      border-radius: var(--radius-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: var(--weight-semibold);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+    .proto-inspector-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .proto-inspector-controls[hidden] { display: none; }
+    .proto-env-select {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--bg-inset);
+      color: var(--text);
+      font-size: var(--text-micro);
+    }
+
+    /* ---- 真实 splash.mp4 开屏过渡层 + 命令面板 + Toast ---- */
+    .splash-stage {
+      position: fixed;
+      inset: 0;
+      z-index: 99;
+      background: var(--app-shell);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      transition: opacity 0.55s var(--ease-out);
+      cursor: pointer;
+    }
+    .splash-stage.is-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .splash-video {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .splash-skip-hint {
+      position: relative;
+      z-index: 2;
+      margin-top: auto;
+      margin-bottom: 32px;
+      padding: 5px 14px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: color-mix(in srgb, var(--bg-overlay) 80%, transparent);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+    }
+
+    .cmd-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 92;
+      background: var(--scrim);
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 84px;
+    }
+    .cmd-backdrop[hidden] { display: none; }
+    .cmd-dialog {
+      width: min(520px, 92vw);
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-pop);
+      overflow: hidden;
+    }
+    .cmd-input-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-raised);
+    }
+    .cmd-input-row input {
+      flex: 1;
+      height: 44px;
+      border: 0;
+      background: transparent;
+      outline: none;
+      font-size: var(--text-body);
+    }
+    .cmd-list {
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .cmd-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+    }
+    .cmd-option:hover { background: var(--bg-hover); }
+
+    .toast-region {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 98;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .toast-card {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-overlay);
+      box-shadow: var(--menu-shadow);
+      font-size: var(--text-caption);
+      animation: refine-toast var(--duration-slow) var(--ease-out);
+    }
+
+    /* ---- 响应式适配（窄窗退化为上下双舱） ---- */
+    @media (max-width: 1020px) {
+      .ob-monolith {
+        height: calc(100vh - 82px);
+      }
+      .ob-chamber-grid,
+      .ob-chamber-grid.is-hero {
+        grid-template-columns: 1fr;
+        overflow-y: auto;
+      }
+      .ob-pane-left {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+        overflow-y: visible;
+      }
+      .ob-pane-right {
+        overflow-y: visible;
+      }
+      .mw-shell-body {
+        grid-template-columns: 42px minmax(0, 1fr);
+      }
+      .mw-dock { display: none; }
+      .board-lanes-5 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .ob-telemetry-strip { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="viewport-root">
+    <!-- 引导完成/跳过后落入的真实感 AgentDeck 主工作台 -->
+    <div class="app-workbench" id="app-workbench">
+      <header class="app-top-titlebar">
+        <div class="ob-brand-group">
+          <span class="ad-mark-tile" id="shell-brand-mark"></span>
+          <span class="ob-brand-name">AgentDeck</span>
+        </div>
+        <button type="button" class="app-cmd-trigger" id="shell-cmd-btn">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>搜索任务、Issue 或命令…</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+        <div></div>
+      </header>
+      <div class="app-body-layout">
+        <aside class="app-icon-rail" aria-label="主导航">
+          <button type="button" class="rail-plus-cta" id="rail-create-btn" title="新建 Issue (Ctrl+N)" aria-label="新建 Issue">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button type="button" class="rail-icon-item" data-nav="issues" title="工作台 Issues" aria-label="工作台">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          </button>
+          <button type="button" class="rail-icon-item is-active" data-nav="board" title="看板 Board" aria-label="看板">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/></svg>
+          </button>
+          <button type="button" class="rail-icon-item" data-nav="workspaces" title="工作区 Workspaces" aria-label="工作区">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <button type="button" class="rail-icon-item" data-nav="git" title="Git 工作台" aria-label="Git 工作台">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+          </button>
+          <button type="button" class="rail-icon-item" data-nav="agents" title="Agent 团队编制" aria-label="Agent 团队编制">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          </button>
+          <div style="margin-top:auto;display:flex;flex-direction:column;align-items:center;gap:8px;">
+            <button type="button" class="rail-icon-item" id="rail-theme-btn" title="切换深浅主题" aria-label="切换深浅主题">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            </button>
+            <span style="width:7px;height:7px;border-radius:50%;background:var(--status-done);" title="本地服务就绪"></span>
+          </div>
+        </aside>
+        <main class="app-main-canvas" id="app-main-canvas"></main>
+      </div>
+    </div>
+
+    <!-- 全视口建筑级新手引导舞台 -->
+    <section class="ob-backdrop" id="ob-backdrop" role="dialog" aria-modal="true" aria-label="AgentDeck 首次启动向导">
+      <header class="ob-chrome-top">
+        <div class="ob-brand-group">
+          <span class="ad-mark-tile" id="ob-brand-mark"></span>
+          <span class="ob-brand-name">AgentDeck</span>
+          <span class="ob-brand-tag">SETUP</span>
+        </div>
+
+        <nav class="ob-stepper" id="ob-stepper" aria-label="初始化步骤"></nav>
+
+        <div class="ob-chrome-actions">
+          <button type="button" class="icon-btn" id="ob-quick-theme" title="快捷切换深色 / 浅色预览" aria-label="快捷切换深色与浅色">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button type="button" class="btn ghost sm" id="ob-skip-btn">
+            <span>跳过引导</span>
+            <kbd>Esc</kbd>
+          </button>
+        </div>
+      </header>
+
+      <div class="ob-center-wrap">
+        <div class="ob-monolith">
+          <div class="ob-chamber-grid" id="ob-chamber-grid"></div>
+          <footer class="ob-action-dock" id="ob-action-dock"></footer>
+        </div>
+      </div>
+    </section>
+
+    <!-- 真实 3D 开屏视频衔接层 -->
+    <div class="splash-stage is-hidden" id="splash-stage" aria-hidden="true">
+      <video class="splash-video" id="splash-video" src="../../src/renderer/public/splash.mp4" muted playsinline></video>
+      <div class="hero-medallion" id="splash-fallback-mark" style="position:relative;z-index:2;width:76px;height:76px;"></div>
+      <span class="splash-skip-hint">3D 开屏片头播完平滑衔接引导（点击任意处立即进入）</span>
+    </div>
+
+    <!-- 全局命令面板 Ctrl+K -->
+    <div class="cmd-backdrop" id="cmd-backdrop" hidden>
+      <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="全局命令面板">
+        <div class="cmd-input-row">
+          <svg class="ico" style="color:var(--text-faint)" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="cmd-input" placeholder="输入命令…（如：打开新手引导、切换皮肤、新建 Issue）" aria-label="搜索命令" />
+          <kbd>Esc</kbd>
+        </div>
+        <div class="cmd-list" id="cmd-list"></div>
+      </div>
+    </div>
+
+    <!-- 折叠式原型评审胶囊（默认收起，保证首屏纯粹） -->
+    <div class="proto-inspector" role="region" aria-label="原型环境模拟器">
+      <button type="button" class="proto-inspector-toggle" id="proto-toggle-btn" aria-expanded="false">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2v7.31l-4.89 8.15A2 2 0 0 0 6.83 20.5h10.34a2 2 0 0 0 1.72-3.04L14 9.31V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></svg>
+        <span>原型调试</span>
+      </button>
+      <div class="proto-inspector-controls" id="proto-controls" hidden>
+        <select id="sim-env-select" class="proto-env-select" aria-label="模拟本机 CLI 在线状态">
+          <option value="partial" selected>环境：Claude/Agy 在线 · ZetCode 离线</option>
+          <option value="all-online">环境：8/8 引擎全量在线</option>
+          <option value="all-offline">环境：0 CLI 纯裸机</option>
+        </select>
+        <button type="button" class="btn xs subtle" id="proto-replay-splash">重播 3D 开屏衔接</button>
+        <button type="button" class="btn xs subtle" id="proto-toggle-wizard">切换看板 / 引导</button>
+        <button type="button" class="btn xs ghost" id="proto-open-cmd">Ctrl+K</button>
+      </div>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  </div>
+
+  <script>
+    /* ---- 安全 HTML 转义（彻底杜绝 Windows 反斜杠吞字与注入瑕疵） ---- */
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+
+    /* ---- 真实 AgentDeck 品牌矢量徽标（还原 build/icon.png & splash.mp4：顶部光环信标 + 中心核 + 5 瓷白支座） ---- */
+    function brandSvg(size = 18) {
+      return `
+        <svg width="${size}" height="${size}" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <circle cx="18" cy="13" r="6.8" stroke="var(--accent)" stroke-width="3.2" />
+          <circle cx="18" cy="13" r="1.9" fill="var(--text)" />
+          <path d="M16.3 18.8H19.7V30H16.3V18.8Z" fill="var(--text)" />
+          <path d="M16.8 19.6L8.2 26.5V28.6H10.5L18 22.4L25.5 28.6H27.8V26.5L19.2 19.6H16.8Z" fill="var(--text)" />
+          <rect x="8.2" y="29.3" width="19.6" height="2.7" rx="0.9" fill="var(--text)" />
+        </svg>
+      `
+    }
+
+    /* ---- Lucide 线性图标库（零表情符号、零粗糙字符替代） ---- */
+    const ICONS = {
+      check: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+      arrowRight: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
+      arrowLeft: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>',
+      arrowUpRight: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>',
+      sparkles: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 5.8L20 10.7l-6.1 1.9L12 18.4l-1.9-5.8L4 10.7l6.1-1.9z"/></svg>',
+      palette: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.04-.23-.29-.38-.63-.38-1.02 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-8.94z"/></svg>',
+      gitBranch: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+      cpu: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>',
+      shield: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>',
+      moon: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+      sun: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+      monitor: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+      refresh: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+      copy: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      folder: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+      zap: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+      key: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>',
+      target: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>',
+      users: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+      infinity: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z"/></svg>',
+      close: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+      circle: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>',
+      msg: '<svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
+    }
+
+    const BACKENDS = [
+      { id: 'claude', code: 'CL', name: 'Claude', role: '领队 / 全栈', resumable: true, color: 'var(--backend-hue-3)', installMode: 'command', installCmd: 'npm install -g @anthropic-ai/claude-code' },
+      { id: 'codex', code: 'CX', name: 'Codex', role: '领队 / 极速', resumable: true, color: 'var(--backend-hue-7)', installMode: 'command', installCmd: 'npm install -g @openai/codex' },
+      { id: 'agy', code: 'AG', name: 'Antigravity', role: '领队 / 全栈', resumable: true, color: 'var(--backend-hue-2)', installMode: 'command', installCmd: 'irm https://antigravity.google/cli/install.ps1 | iex' },
+      { id: 'zcode', code: 'ZC', name: 'ZetCode', role: '预置首位领队', resumable: true, color: 'var(--backend-hue-1)', installMode: 'manual', installCmd: '官网下载桌面客户端或绑定 API 预设' },
+      { id: 'opencode', code: 'OC', name: 'OpenCode', role: '领队 / 工程', resumable: true, color: 'var(--backend-hue-4)', installMode: 'command', installCmd: 'npm install -g opencode-ai@1' },
+      { id: 'pi', code: 'PI', name: 'Pi', role: '领队 / 扩展', resumable: true, color: 'var(--backend-hue-6)', installMode: 'command', installCmd: 'irm https://pi.dev/install.ps1 | iex' },
+      { id: 'workbuddy', code: 'WB', name: 'WorkBuddy', role: '领队 / 研发', resumable: true, color: 'var(--backend-hue-1)', installMode: 'command', installCmd: 'npm install -g @tencent-ai/codebuddy-code' },
+      { id: 'dsh', code: 'DS', name: 'DeepSeek', role: '单轮 / 审码', resumable: false, color: 'var(--backend-hue-5)', installMode: 'command', installCmd: 'npm install -g @deepseek-ai/dsh' }
+    ]
+
+    const SKINS = [
+      { id: 'obsidian', short: '曜石', full: '曜石 Obsidian', note: '冷灰四层表面 · 钴蓝电弧主色' },
+      { id: 'deck', short: '甲板', full: '指挥甲板 Deck', note: '石墨蓝绿 · 琥珀信号格与硬朗小圆角' },
+      { id: 'aurora', short: '极光', full: '极光玻璃 Aurora', note: '流光星云环境光 · 通透毛玻璃大圆角' },
+      { id: 'ink', short: '墨纸', full: '墨纸 Ink', note: '纯粹黑白排版感 · 零环境光干扰' },
+      { id: 'ember', short: '余烬', full: '余烬 Ember', note: '深梅暖调夜舱 · 珊瑚高对比焦点' }
+    ]
+
+    const PALETTES = [
+      { id: 'prism', name: '棱镜 Prism', desc: '宝石分层 · 默认' },
+      { id: 'neon', name: '霓虹 Neon', desc: '赛博高饱和撞色' },
+      { id: 'pastel', name: '柔彩 Pastel', desc: 'Catppuccin 温和' },
+      { id: 'minimal', name: '极简 Minimal', desc: '单色纯文本阅读' }
+    ]
+
+    const STEPS = [
+      { id: 'welcome', num: '01', label: '欢迎' },
+      { id: 'atmosphere', num: '02', label: '气质' },
+      { id: 'workflow', num: '03', label: '协同' },
+      { id: 'engines', num: '04', label: '引擎' },
+      { id: 'launchpad', num: '05', label: '启航' }
+    ]
+
+    const WORKSPACES = [
+      { path: 'D:\\projects\\acme-web', name: 'acme-web', branch: 'main', meta: '2 处未暂存 · Worktree 隔离就绪', isGit: true, files: ['@package.json', '@src/app/router.ts', '@src/api/client.ts'] },
+      { path: 'D:\\agentdeck', name: 'agentdeck', branch: 'main', meta: '已载入 2 条项目规则 · 20 条避坑记忆', isGit: true, files: ['@AGENTS.md', '@src/main/runner.ts', '@src/renderer/src/tokens.css'] },
+      { path: '', name: '暂不绑定目录（纯对话 / 方案推演）', branch: '', meta: '适合技术选型对比、架构设计或文档起草', isGit: false, files: [] }
+    ]
+
+    const state = {
+      wizardOpen: true,
+      step: 0,
+      visited: new Set([0]),
+      theme: 'dark',
+      skin: 'obsidian',
+      palette: 'prism',
+      fontSize: 14,
+      calmEffects: false,
+      chapter: 'delegate',
+      topoNode: 1,
+      modeTab: 'relay',
+      pressedKey: '',
+      envPreset: 'partial',
+      probing: false,
+      installingId: null,
+      copiedId: null,
+      gatewayOpen: false,
+      gatewaySaved: null,
+      statuses: {},
+      preferredLeaderId: 'claude',
+      workspaces: [...WORKSPACES],
+      workspacePath: 'D:\\projects\\acme-web',
+      launchMode: 'task',
+      thinking: '高',
+      starterIdx: 0,
+      starterPrompt: '梳理当前仓库的目录结构与核心入口模块，识别 3 个最值得优先收敛的架构改进点并给出依据。',
+      goalCriteria: '输出模块依赖分层表 + 3 条可核验的最小重构切口（不直接改动源码）',
+      checklistDismissed: false,
+      activeAppView: 'board',
+      createdIssue: null
+    }
+
+    function syncEnvStatuses(preset) {
+      if (preset === 'all-online') {
+        state.statuses = Object.fromEntries(BACKENDS.map((b, i) => [b.id, { ok: true, ver: `v${1 + (i % 3)}.${4 + i}.0` }]))
+        state.preferredLeaderId = 'zcode'
+      } else if (preset === 'all-offline') {
+        state.statuses = Object.fromEntries(BACKENDS.map((b) => [b.id, { ok: false, ver: '' }]))
+        state.preferredLeaderId = ''
+      } else {
+        state.statuses = {
+          claude: { ok: true, ver: 'v2.1.4' },
+          codex: { ok: false, ver: '' },
+          agy: { ok: true, ver: 'v1.16.2' },
+          zcode: { ok: false, ver: '' },
+          opencode: { ok: false, ver: '' },
+          pi: { ok: false, ver: '' },
+          workbuddy: { ok: false, ver: '' },
+          dsh: { ok: false, ver: '' }
+        }
+        state.preferredLeaderId = 'claude'
+      }
+      if (state.gatewaySaved) {
+        state.statuses[state.gatewaySaved.target] = { ok: true, ver: 'API 网关' }
+        if (!state.preferredLeaderId) state.preferredLeaderId = state.gatewaySaved.target
+      }
+    }
+    syncEnvStatuses(state.envPreset)
+
+    function notify(msg) {
+      const region = document.getElementById('toast-region')
+      const el = document.createElement('div')
+      el.className = 'toast-card'
+      el.innerHTML = `<span style="color:var(--accent);display:inline-flex;">${ICONS.sparkles}</span><span>${esc(msg)}</span>`
+      region.appendChild(el)
+      setTimeout(() => el.remove(), 2900)
+    }
+
+    function applyVisualTokens(withTransition = false) {
+      const run = () => {
+        const root = document.documentElement
+        const isLight = state.theme === 'light' || (state.theme === 'system' && window.matchMedia('(prefers-color-scheme: light)').matches)
+        root.classList.toggle('light', isLight)
+        root.dataset.skin = state.skin
+        root.dataset.chatPalette = state.palette
+        root.dataset.effects = state.calmEffects ? 'calm' : 'full'
+        root.style.setProperty('--ui-font-size', `${state.fontSize}px`)
+      }
+      if (withTransition && document.startViewTransition && !state.calmEffects) {
+        document.startViewTransition(run)
+      } else {
+        run()
+      }
+    }
+
+    const getOnlineBackends = () => BACKENDS.filter((b) => state.statuses[b.id]?.ok)
+    const getOnlineLeaders = () => BACKENDS.filter((b) => b.resumable && state.statuses[b.id]?.ok)
+    const getCurrentWorkspace = () => state.workspaces.find((w) => w.path === state.workspacePath) || state.workspaces[0]
+
+    /* ---- 顶部步进器渲染 ---- */
+    function renderStepper() {
+      const nav = document.getElementById('ob-stepper')
+      nav.innerHTML = STEPS.map((s, idx) => {
+        const active = idx === state.step
+        const done = !active && state.visited.has(idx) && idx < state.step
+        const cls = active ? 'is-active' : done ? 'is-done' : ''
+        return `
+          <button type="button" class="ob-step-pill ${cls}" data-step-jump="${idx}" aria-current="${active ? 'step' : 'false'}">
+            ${done ? `<span class="ob-step-check">${ICONS.check}</span>` : `<span class="ob-step-num">${s.num}</span>`}
+            <span>${esc(s.label)}</span>
+          </button>
+        `
+      }).join('')
+      nav.querySelectorAll('[data-step-jump]').forEach((btn) => {
+        btn.onclick = () => goStep(Number(btn.dataset.stepJump))
+      })
+    }
+
+    /* ---- 幕 01：欢迎到达（雕塑感宣言 + 右舱多轨并行蓝图） ---- */
+    function buildStageWelcome() {
+      const online = getOnlineBackends().length
+      return `
+        <div class="ob-pane-left">
+          <div class="hero-medallion">${brandSvg(34)}</div>
+          <div class="step-eyebrow"><span class="step-eyebrow-line"></span><span>LOCAL MULTI-AGENT COMMAND DECK</span></div>
+          <h1 class="hero-display-title">
+            把复杂工程交给<br /><span class="hero-display-accent">你的本地 AI 协作战队</span>
+          </h1>
+          <p class="hero-lead">
+            以 <strong>Issue</strong> 统领开发全周期——由技术领队拆解架构边界，驱动本机多个 CLI 引擎在隔离的 <code class="mono" style="font-size:var(--text-caption);color:var(--accent);">git worktree</code> 中并行写码，审核 Diff 后干净回写你的主工作区。
+          </p>
+
+          <div class="hero-roadmap">
+            <div class="hero-roadmap-row">
+              <span class="hero-roadmap-icon">${ICONS.palette}</span>
+              <div class="hero-roadmap-text">
+                <strong>01 · 定制工作台皮肤与对话色板</strong>
+                <small>5 套工业级主题 × 4 套语义彩绘，所点即所得</small>
+              </div>
+            </div>
+            <div class="hero-roadmap-row">
+              <span class="hero-roadmap-icon">${ICONS.cpu}</span>
+              <div class="hero-roadmap-text">
+                <strong>02 · 自动连接本机引擎与默认领队</strong>
+                <small>后台已探测到 ${online}/8 个可用引擎，自动避让离线后端</small>
+              </div>
+            </div>
+            <div class="hero-roadmap-row">
+              <span class="hero-roadmap-icon">${ICONS.gitBranch}</span>
+              <div class="hero-roadmap-text">
+                <strong>03 · 绑定本地仓库并发出首个 Issue</strong>
+                <small>支持任务、∞ 持续施工、目标护栏与团队会议</small>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ob-pane-right">
+          <div class="blueprint-sculpture" aria-label="AgentDeck 领队拆单与隔离工作树并行示意">
+            <div class="bp-issue-card">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                <span class="mono" style="padding:2px 7px;border-radius:var(--radius-xs);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);font-weight:var(--weight-bold);">YOU-142</span>
+                <div style="min-width:0;">
+                  <strong style="display:block;font-size:var(--text-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">重构 Git 同步安全预检与冲突恢复抽屉</strong>
+                  <small style="color:var(--text-dim);font-size:var(--text-micro);">领队 Claude 已拆解公共契约 · 派发 3 路并行子单</small>
+                </div>
+              </div>
+              <span class="mono" style="padding:3px 8px;border-radius:var(--radius-pill);background:var(--tint-indigo-bg);color:var(--tint-indigo-fg);font-size:var(--text-micro);white-space:nowrap;">∞ 持续施工 2/3</span>
+            </div>
+
+            <svg class="bp-trace-svg" viewBox="0 0 600 46" preserveAspectRatio="none" aria-hidden="true">
+              <path class="bp-trace-base" d="M300,0 L300,18 L100,18 L100,46 M300,18 L300,46 M300,18 L500,18 L500,46" />
+              <path class="bp-trace-pulse" d="M300,0 L300,18 L100,18 L100,46" />
+              <path class="bp-trace-pulse" d="M300,0 L300,46" />
+              <path class="bp-trace-pulse" d="M300,0 L300,18 L500,18 L500,46" />
+              <circle cx="300" cy="18" r="3" fill="var(--accent)" />
+              <circle cx="100" cy="43" r="2.6" fill="var(--accent)" />
+              <circle cx="300" cy="43" r="2.6" fill="var(--accent)" />
+              <circle cx="500" cy="43" r="2.6" fill="var(--accent)" />
+            </svg>
+
+            <div class="bp-lanes-grid">
+              <div class="bp-worker-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <strong style="font-size:var(--text-caption);">Codex · 疾风码手</strong>
+                  <span class="mono" style="font-size:var(--text-micro);color:var(--status-done-fg);">已过审</span>
+                </div>
+                <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">worktree/wt-main-1</span>
+                <div style="padding:4px 7px;border-radius:var(--radius-xs);background:var(--chat-tool-edit-bg);color:var(--chat-tool-edit-fg);font-family:var(--font-mono);font-size:var(--text-micro);">sync-safety.ts +86 -14</div>
+              </div>
+
+              <div class="bp-worker-card fx-running">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <strong style="font-size:var(--text-caption);">Antigravity · 工程师</strong>
+                  <span class="mono" style="font-size:var(--text-micro);color:var(--status-running-fg);">运行中</span>
+                </div>
+                <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">worktree/wt-ui-2</span>
+                <div style="padding:4px 7px;border-radius:var(--radius-xs);background:var(--chat-tool-cmd-bg);color:var(--chat-tool-cmd-fg);font-family:var(--font-mono);font-size:var(--text-micro);">smoke:changed 验证中</div>
+              </div>
+
+              <div class="bp-worker-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <strong style="font-size:var(--text-caption);">DeepSeek · 审码官</strong>
+                  <span class="mono" style="font-size:var(--text-micro);color:var(--consult-fg);">只读共享</span>
+                </div>
+                <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">0 文件写入 · 独立复核</span>
+                <div style="padding:4px 7px;border-radius:var(--radius-xs);background:var(--chat-tool-read-bg);color:var(--chat-tool-read-fg);font-family:var(--font-mono);font-size:var(--text-micro);">扫描引用覆盖 0 漏项</div>
+              </div>
+            </div>
+
+            <svg class="bp-trace-svg" viewBox="0 0 600 36" preserveAspectRatio="none" aria-hidden="true" style="height:36px;">
+              <path class="bp-trace-base" d="M100,0 L100,18 L300,18 L300,36 M300,0 L300,36 M500,0 L500,18 L300,18" />
+              <path class="bp-trace-pulse" d="M100,0 L100,18 L300,18 L300,36" />
+            </svg>
+
+            <div class="bp-merge-gate">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span style="color:var(--status-done-fg);display:inline-flex;">${ICONS.shield}</span>
+                <div>
+                  <strong style="font-size:var(--text-caption);display:block;">领队审核门禁 · 安全回写当前工作分支</strong>
+                  <small style="color:var(--text-dim);font-size:var(--text-micro);">改动保持未暂存状态交由你亲手检视，未经授权绝不自动 commit 或 push</small>
+                </div>
+              </div>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--status-done-fg);white-space:nowrap;">+184 -32 就绪</span>
+            </div>
+
+            <div class="bp-trust-pills">
+              <span>${ICONS.cpu} 8 大本地 CLI 可插拔</span>
+              <span>${ICONS.gitBranch} Worktree 零冲突并发</span>
+              <span>${ICONS.shield} 代码与会话本地落盘</span>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
+    /* ---- 幕 02：界面气质（5 套真实微缩桌面 + 博物馆级实时工作台预览） ---- */
+    function buildStageAtmosphere() {
+      const activeSkin = SKINS.find((s) => s.id === state.skin) || SKINS[0]
+      const activePalette = PALETTES.find((p) => p.id === state.palette) || PALETTES[0]
+      const leader = BACKENDS.find((b) => b.id === state.preferredLeaderId) || BACKENDS[0]
+
+      return `
+        <div class="ob-pane-left">
+          <div class="step-eyebrow"><span class="step-eyebrow-line"></span><span>STEP 02 · APPEARANCE &amp; TOKENS</span></div>
+          <h2 class="step-heading">挑一套顺眼的工作台气质</h2>
+          <p class="step-lead">每套皮肤均独立调校了表面层级、圆角几何与运行态光效，点击左侧任意项即可在右侧实时感受真机质感。</p>
+
+          <div class="ctrl-label"><span>明暗基调</span><span class="mono" style="color:var(--text-faint)">Theme</span></div>
+          <div class="mode-seg-bar" role="radiogroup" aria-label="明暗模式">
+            <button type="button" class="mode-seg-btn ${state.theme === 'dark' ? 'is-active' : ''}" data-pick-theme="dark">${ICONS.moon}<span>深色 Studio</span></button>
+            <button type="button" class="mode-seg-btn ${state.theme === 'light' ? 'is-active' : ''}" data-pick-theme="light">${ICONS.sun}<span>浅色 Porcelain</span></button>
+            <button type="button" class="mode-seg-btn ${state.theme === 'system' ? 'is-active' : ''}" data-pick-theme="system">${ICONS.monitor}<span>跟随系统</span></button>
+          </div>
+
+          <div class="ctrl-label"><span>界面主题（5 套真令牌微缩预览）</span><span class="mono" style="color:var(--accent)">${esc(activeSkin.id)}</span></div>
+          <div class="ob-skin-gallery" role="radiogroup" aria-label="界面皮肤">
+            ${SKINS.map((sk) => `
+              <button type="button" role="radio" aria-checked="${state.skin === sk.id}" class="ob-skin-tile ${state.skin === sk.id ? 'is-active' : ''}" data-pick-skin="${sk.id}">
+                <span class="ob-skin-thumb" data-skin="${sk.id}" aria-hidden="true"><i></i><span><b></b><em></em></span></span>
+                <span class="ob-skin-name">${esc(sk.short)}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="ob-skin-caption">
+            <strong>${esc(activeSkin.full)}</strong>
+            <span>${esc(activeSkin.note)}</span>
+          </div>
+
+          <div class="ctrl-label"><span>对话与代码渲染色板</span><span class="mono" style="color:var(--text-faint)">${esc(activePalette.name)}</span></div>
+          <div class="ob-palette-grid" role="radiogroup" aria-label="聊天渲染配色">
+            ${PALETTES.map((p) => `
+              <button type="button" role="radio" aria-checked="${state.palette === p.id}" class="ob-palette-btn chat-palette-card ${state.palette === p.id ? 'is-active' : ''}" data-palette="${p.id}" data-pick-palette="${p.id}" style="min-height:0;flex-direction:row;">
+                <div>
+                  <strong>${esc(p.name)}</strong>
+                  <small>${esc(p.desc)}</small>
+                </div>
+                <div class="chat-palette-swatches" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+              </button>
+            `).join('')}
+          </div>
+
+          <div class="ob-tweak-bar">
+            <div style="display:inline-flex;align-items:center;gap:7px;">
+              <span style="font-size:var(--text-caption);color:var(--text-dim);">界面字号</span>
+              <div class="font-stepper" role="radiogroup" aria-label="界面字号">
+                ${[12, 13, 14, 15, 16].map((sz) => `
+                  <button type="button" class="font-step-btn ${state.fontSize === sz ? 'is-active' : ''}" data-pick-font="${sz}">${sz}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <button type="button" role="switch" aria-checked="${state.calmEffects}" class="switch-toggle ${state.calmEffects ? 'is-on' : ''}" id="toggle-calm-btn" style="border:0;background:transparent;padding:0;">
+              <span>减少视效</span>
+              <span class="switch-track"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="ob-pane-right">
+          <div class="mini-workbench" aria-label="AgentDeck 工作台实时主题预览">
+            <div class="mw-titlebar">
+              <div style="display:inline-flex;align-items:center;gap:6px;font-size:var(--text-micro);font-weight:var(--weight-bold);">
+                ${brandSvg(14)}
+                <span>AgentDeck</span>
+              </div>
+              <div class="mw-search-pill">
+                <span>搜索任务或命令…</span>
+                <span class="mono">Ctrl+K</span>
+              </div>
+              <div class="mw-win-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            </div>
+
+            <div class="mw-shell-body">
+              <div class="mw-rail" aria-hidden="true">
+                <div class="mw-rail-plus">${ICONS.zap}</div>
+                <div class="mw-rail-ico is-active">${ICONS.msg}</div>
+                <div class="mw-rail-ico">${ICONS.gitBranch}</div>
+                <div class="mw-rail-ico">${ICONS.users}</div>
+                <div class="mw-rail-ico">${ICONS.cpu}</div>
+              </div>
+
+              <div class="mw-stream">
+                <div class="mw-issue-top">
+                  <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                    <span class="mono" style="padding:1px 6px;border-radius:var(--radius-xs);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);font-weight:var(--weight-semibold);">AD-104</span>
+                    <strong style="font-size:var(--text-label);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">重构并发调度内核与回合事件排空</strong>
+                  </div>
+                  <span class="mono" style="padding:2px 7px;border-radius:var(--radius-pill);background:var(--status-running-bg);color:var(--status-running-fg);font-size:var(--text-micro);white-space:nowrap;">运行中</span>
+                </div>
+
+                <div class="mw-user-bubble">
+                  拆分调度内核重构，修复一次性 CLI 退出期的事件排空竞态，并保持既有 IPC 契约兼容。
+                </div>
+
+                <div class="mw-worklog">
+                  <span class="mw-tool-tag read">read · execution-kernel.ts</span>
+                  <span class="mw-tool-tag edit">edit · turn-events.ts +48 -12</span>
+                  <span class="mw-tool-tag cmd">cmd · smoke:changed 1.4s</span>
+                </div>
+
+                <div class="mw-md-card md">
+                  <h2>调度队列收敛与竞态修复</h2>
+                  <p style="margin:0;color:var(--text-dim);">
+                    已在 <span class="inline-code">ExecutionKernel</span> 撤回句柄前先行等待 <span class="inline-code">drainEventPump()</span>，并将回归冒烟派发至隔离工作树并行核验：
+                  </p>
+                  <div class="mw-diff-box">
+                    <div class="mw-diff-bar"><span>src/main/execution/execution-kernel.ts</span><span>+2 -1</span></div>
+                    <div class="mw-diff-del">-   this.finishTurnFlow(taskId)</div>
+                    <div class="mw-diff-add">+   await this.eventPump.drain()</div>
+                    <div class="mw-diff-add">+   this.finishTurnFlow(taskId)</div>
+                  </div>
+                </div>
+
+                <div class="mw-composer">
+                  <span>继续追问，或输入 @ 引用仓库文件…</span>
+                  <span class="mw-send-dot">${ICONS.arrowUpRight}</span>
+                </div>
+              </div>
+
+              <aside class="mw-dock" aria-label="执行树侧栏预览">
+                <div style="font-size:var(--text-micro);font-weight:var(--weight-semibold);color:var(--text-dim);display:flex;justify-content:space-between;">
+                  <span>执行拓扑</span>
+                  <span class="mono">3 节点</span>
+                </div>
+                <div class="mw-tree-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>${esc(leader.name)}</strong>
+                    <span class="mono" style="color:var(--accent);">领队</span>
+                  </div>
+                  <span style="color:var(--text-dim);">统筹接口与集成验收</span>
+                </div>
+                <div class="mw-tree-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>Codex · #1</strong>
+                    <span class="mono" style="color:var(--status-done-fg);">已合入</span>
+                  </div>
+                  <span class="mono" style="color:var(--text-faint);">wt-1 · +48 -12</span>
+                </div>
+                <div class="mw-tree-card fx-running">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>Antigravity · #2</strong>
+                    <span class="mono" style="color:var(--status-running-fg);">运行中</span>
+                  </div>
+                  <span class="mono" style="color:var(--text-faint);">wt-2 · 补充回归测试</span>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
+    /* ---- 幕 03：核心协同（3 大交互章节：拓扑 / 四种模式 / 机械键帽 + 工作区记忆） ---- */
+    function buildStageWorkflow() {
+      const topoDescriptions = [
+        { title: '1 · Issue 需求入口', text: '只需用自然语言描述目标与边界（支持 @ 精确引用文件），无需手工把任务切成零碎的单步提示词。' },
+        { title: '2 · 技术领队拆解调度', text: '具备多轮续聊能力的领队会先规划公共契约与写入范围，再将互不重叠的子任务并行派发给擅长该领域的队员。' },
+        { title: '3 · Git Worktree 物理隔离', text: '每位写代码的队员都在独立工作树中改码与跑 smoke:changed，你当前打开的主工作区在此期间完全不受干扰。' },
+        { title: '4 · 领队审核与受控回写', text: '子单交付后经领队审核通过才回写至当前工作分支，且始终保持「未暂存、未提交」，最终提交权 100% 在你手中。' }
+      ]
+
+      const modeSpecs = {
+        relay: {
+          title: '∞ 持续施工（多阶段自动接力）',
+          tag: '阶段 2 / 3 自动推进中',
+          desc: '面对跨模块长线工程，领队开工前先登记阶段计划与验收门；每完成一阶段自动沉淀交接简报并切全新上下文续跑下一棒，彻底告别上下文膨胀失忆。',
+          rows: [
+            { badge: '已完成', cls: 'var(--status-done-fg)', bg: 'var(--status-done-bg)', text: '阶段 1：共享类型契约与 settings 持久化归一化' },
+            { badge: '进行中', cls: 'var(--status-running-fg)', bg: 'var(--status-running-bg)', text: '阶段 2：五幕引导舞台组件接线与皮肤令牌对齐' },
+            { badge: '待接力', cls: 'var(--text-faint)', bg: 'var(--bg-raised)', text: '阶段 3：浏览器多主题回归冒烟与收官总结' }
+          ]
+        },
+        goal: {
+          title: '目标模式（完成条件自评与护栏）',
+          tag: '第 3 / 8 轮 · 达标即停',
+          desc: '预先设定可客观核验的「完成条件」与「异常停止条件」；Agent 每轮结束后对照清单逐条自检，全部达标或触碰红线即刻停机汇报。',
+          rows: [
+            { badge: '已达标', cls: 'var(--status-done-fg)', bg: 'var(--status-done-bg)', text: 'npm run check:architecture 跨进程边界零违规' },
+            { badge: '已达标', cls: 'var(--status-done-fg)', bg: 'var(--status-done-bg)', text: 'npm run check:design -- --check-baseline 零新增豁免' },
+            { badge: '核验中', cls: 'var(--status-running-fg)', bg: 'var(--status-running-bg)', text: '补齐离线引擎自动避让单元测试用例' }
+          ]
+        },
+        meeting: {
+          title: '团队会议（多模型同台辩论定案）',
+          tag: '3 位不同模型聚焦分歧',
+          desc: '遇到架构取舍或疑难杂症时，拉 Claude、Codex、DeepSeek 同席开会——规则强制「只议分歧、不车轱辘附和」，收敛出清晰的拍板选项。',
+          rows: [
+            { badge: 'Claude', cls: 'var(--tint-amber-fg)', bg: 'var(--tint-amber-bg)', text: '主张将 preferredLeaderId 存入 settings.onboarding，与队伍解耦' },
+            { badge: 'Codex', cls: 'var(--consult-fg)', bg: 'var(--consult-soft)', text: '补充老用户升级门控：须同时满足 tasks 与 issues 双空才弹引导' },
+            { badge: 'DeepSeek', cls: 'var(--tint-violet-fg)', bg: 'var(--tint-violet-bg)', text: '核实首屏时序：须等 splash 退场与快照就绪后再挂载' }
+          ]
+        },
+        task: {
+          title: '普通任务（敏捷单兵 / 按需派单）',
+          tag: '日常高频主力',
+          desc: '适合边界清晰的功能开发、Bug 修复与代码审查。单点小改领队直接快速闭环，多模块改动自动唤醒队员并行协同。',
+          rows: [
+            { badge: '直连', cls: 'var(--tint-indigo-fg)', bg: 'var(--tint-indigo-bg)', text: '支持中途随时发送补充指导（Guidance）动态纠偏' },
+            { badge: '分屏', cls: 'var(--status-done-fg)', bg: 'var(--status-done-bg)', text: '右侧抽屉实时跟进任意子单的终端输出与代码 Diff' },
+            { badge: '续聊', cls: 'var(--consult-fg)', bg: 'var(--consult-soft)', text: '任务完成后随时原会话追问或一键转入 Git 工作台提交' }
+          ]
+        }
+      }
+
+      let rightPanel = ''
+      if (state.chapter === 'delegate') {
+        const cur = topoDescriptions[state.topoNode]
+        rightPanel = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div>
+              <strong style="font-size:var(--text-title-sm);">领队拆解 · Worktree 隔离交付流水线</strong>
+              <div style="font-size:var(--text-micro);color:var(--text-dim);">点击图中任意环节查看安全边界与职责分工</div>
+            </div>
+            <span class="mono" style="padding:3px 8px;border-radius:var(--radius-pill);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);">节点 ${state.topoNode + 1} / 4</span>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button type="button" class="topo-node-btn ${state.topoNode === 0 ? 'is-active' : ''}" data-pick-topo="0">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+                <span class="mono" style="font-size:var(--text-micro);color:var(--accent);">01 · ISSUE 入口</span>
+                ${ICONS.msg}
+              </div>
+              <strong style="font-size:var(--text-label);">自然语言目标 + @ 文件上下文</strong>
+              <small style="display:block;color:var(--text-dim);font-size:var(--text-micro);margin-top:2px;">支持任务 / 持续施工 / 目标 / 会议</small>
+            </button>
+            <button type="button" class="topo-node-btn ${state.topoNode === 1 ? 'is-active' : ''}" data-pick-topo="1">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+                <span class="mono" style="font-size:var(--text-micro);color:var(--status-running-fg);">02 · 领队统筹</span>
+                ${ICONS.zap}
+              </div>
+              <strong style="font-size:var(--text-label);">定公共接口 · 划无重叠写入边界</strong>
+              <small style="display:block;color:var(--text-dim);font-size:var(--text-micro);margin-top:2px;">多轮会话跟踪与失败自动分诊</small>
+            </button>
+          </div>
+
+          <svg viewBox="0 0 600 22" style="width:100%;height:20px;display:block;" preserveAspectRatio="none" aria-hidden="true">
+            <path class="bp-trace-base" d="M150,0 L150,11 L450,11 L450,0 M300,11 L300,22" />
+            <circle cx="300" cy="11" r="2.6" fill="var(--accent)" />
+          </svg>
+
+          <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px dashed var(--border-strong);background:var(--bg-inset);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <span class="mono" style="font-size:var(--text-micro);color:var(--text-dim);">03 · 隔离工作树并行层（点击查看）</span>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--status-running-fg);">主分支零污染</span>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">
+              <button type="button" class="topo-node-btn ${state.topoNode === 2 ? 'is-active' : ''}" data-pick-topo="2" style="padding:9px 10px;">
+                <span class="mono" style="font-size:var(--text-micro);color:var(--status-done-fg);display:block;">worktree-1</span>
+                <strong style="font-size:var(--text-caption);">Codex 改后端</strong>
+              </button>
+              <button type="button" class="topo-node-btn fx-running ${state.topoNode === 2 ? 'is-active' : ''}" data-pick-topo="2" style="padding:9px 10px;">
+                <span class="mono" style="font-size:var(--text-micro);color:var(--status-running-fg);display:block;">worktree-2</span>
+                <strong style="font-size:var(--text-caption);">ZetCode 改界面</strong>
+              </button>
+              <button type="button" class="topo-node-btn ${state.topoNode === 2 ? 'is-active' : ''}" data-pick-topo="2" style="padding:9px 10px;">
+                <span class="mono" style="font-size:var(--text-micro);color:var(--consult-fg);display:block;">readonly 共享</span>
+                <strong style="font-size:var(--text-caption);">DeepSeek 审码</strong>
+              </button>
+            </div>
+          </div>
+
+          <svg viewBox="0 0 600 18" style="width:100%;height:16px;display:block;" preserveAspectRatio="none" aria-hidden="true">
+            <path class="bp-trace-base" d="M300,0 L300,18" />
+            <circle cx="300" cy="14" r="2.6" fill="var(--status-done)" />
+          </svg>
+
+          <button type="button" class="topo-node-btn ${state.topoNode === 3 ? 'is-active' : ''}" data-pick-topo="3" style="display:flex;align-items:center;justify-content:space-between;">
+            <div>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--status-done-fg);display:block;">04 · 审核门禁与回写</span>
+              <strong style="font-size:var(--text-label);">领队核验 Diff 通过 → 应用至主工作区（保持未暂存，不自动提交）</strong>
+            </div>
+            <span style="color:var(--status-done-fg);">${ICONS.shield}</span>
+          </button>
+
+          <div class="topo-explain-bar">
+            <span style="color:var(--accent);margin-top:2px;">${ICONS.sparkles}</span>
+            <div>
+              <strong style="display:block;margin-bottom:2px;">${esc(cur.title)}</strong>
+              <span style="color:var(--text-dim);">${esc(cur.text)}</span>
+            </div>
+          </div>
+        `
+      } else if (state.chapter === 'modes') {
+        const spec = modeSpecs[state.modeTab]
+        rightPanel = `
+          <div>
+            <strong style="font-size:var(--text-title-sm);">按工程跨度自由切换 4 种执行形态</strong>
+            <div style="font-size:var(--text-micro);color:var(--text-dim);margin-top:2px;">新建 Issue 时一键选择，同一看板统一纳管</div>
+          </div>
+
+          <div class="mode-tab-strip" role="tablist" aria-label="协作模式演示">
+            <button type="button" class="mode-tab-btn ${state.modeTab === 'relay' ? 'is-active' : ''}" data-pick-modetab="relay">${ICONS.infinity}<span>持续施工</span></button>
+            <button type="button" class="mode-tab-btn ${state.modeTab === 'goal' ? 'is-active' : ''}" data-pick-modetab="goal">${ICONS.target}<span>目标模式</span></button>
+            <button type="button" class="mode-tab-btn ${state.modeTab === 'meeting' ? 'is-active' : ''}" data-pick-modetab="meeting">${ICONS.users}<span>团队会议</span></button>
+            <button type="button" class="mode-tab-btn ${state.modeTab === 'task' ? 'is-active' : ''}" data-pick-modetab="task">${ICONS.zap}<span>普通任务</span></button>
+          </div>
+
+          <div class="mode-sim-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:var(--text-body);">${esc(spec.title)}</strong>
+              <span class="mono" style="padding:2px 9px;border-radius:var(--radius-pill);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);">${esc(spec.tag)}</span>
+            </div>
+            <p style="margin:0;color:var(--text-dim);font-size:var(--text-caption);line-height:1.55;">${esc(spec.desc)}</p>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+              ${spec.rows.map((r) => `
+                <div style="display:flex;align-items:center;gap:9px;padding:9px 12px;border-radius:var(--radius-sm);background:var(--bg-raised);border:1px solid var(--border-subtle);font-size:var(--text-caption);">
+                  <span class="mono" style="padding:1px 7px;border-radius:var(--radius-xs);background:${r.bg};color:${r.cls};font-size:var(--text-micro);white-space:nowrap;">${esc(r.badge)}</span>
+                  <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.text)}</span>
+                </div>
+              `).join('')}
+            </div>
+            <div style="margin-top:auto;padding:9px 12px;border-radius:var(--radius-sm);border:1px dashed var(--border);background:color-mix(in srgb, var(--bg-raised) 55%, transparent);display:flex;align-items:center;justify-content:space-between;font-size:var(--text-micro);color:var(--text-dim);">
+              <span>新建任务时可在输入栏顶部随时切换模式，执行日志与工件统一归档于看板卡片</span>
+              <span class="mono" style="color:var(--accent);">Ctrl+N 直达</span>
+            </div>
+          </div>
+        `
+      } else {
+        rightPanel = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div>
+              <strong style="font-size:var(--text-title-sm);">全键盘极速操控 &amp; 工作区记忆沉淀</strong>
+              <div style="font-size:var(--text-micro);color:var(--text-dim);">点击键帽体验响应（macOS 自动映射 ⌘ Command）</div>
+            </div>
+            <button type="button" class="btn xs subtle" id="workflow-open-cmd">试呼出 Ctrl+K</button>
+          </div>
+
+          <div class="machined-key-grid">
+            ${[
+              { id: 'k-new', title: '全局新建 Issue', sub: '任意视图秒开创建框', keys: ['Ctrl', 'N'] },
+              { id: 'k-cmd', title: '召唤命令面板', sub: '搜任务 / 切皮肤 / 重开引导', keys: ['Ctrl', 'K'] },
+              { id: 'k-at', title: '精确引用仓库文件', sub: '输入框内实时模糊检索路径', keys: ['@'] },
+              { id: 'k-send', title: '发送指令 / 换行', sub: 'Shift+Enter 插入多行', keys: ['Enter'] }
+            ].map((k) => `
+              <button type="button" class="machined-key-card ${state.pressedKey === k.id ? 'is-pressed' : ''}" data-press-key="${k.id}">
+                <div>
+                  <strong style="display:block;font-size:var(--text-label);">${esc(k.title)}</strong>
+                  <small style="color:var(--text-dim);font-size:var(--text-micro);">${esc(k.sub)}</small>
+                </div>
+                <span class="keycap-cluster">
+                  ${k.keys.map((cap) => `<span class="keycap-cap">${esc(cap)}</span>`).join('')}
+                </span>
+              </button>
+            `).join('')}
+          </div>
+
+          <div style="padding:10px 13px;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg-inset);display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;font-size:var(--text-caption);">
+              <span class="mono" style="padding:2px 6px;border-radius:var(--radius-xs);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);">@ 检索示例</span>
+              <span class="mono" style="color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">输入 @run 自动匹配 → src/main/runner.ts · src/renderer/RuntimeView.tsx</span>
+            </div>
+            <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);white-space:nowrap;">Tab 补全</span>
+          </div>
+
+          <div class="asset-dual-grid">
+            <div class="asset-mini-card">
+              <div style="display:flex;align-items:center;gap:6px;color:var(--accent);font-weight:var(--weight-semibold);margin-bottom:4px;">
+                ${ICONS.shield}<span>项目开发规则（硬约束）</span>
+              </div>
+              <div style="color:var(--text-dim);font-size:var(--text-micro);line-height:1.5;">
+                支持全局与单仓库级开发红线设定，每次派单自动置顶注入给领队与所有队员。
+              </div>
+            </div>
+            <div class="asset-mini-card">
+              <div style="display:flex;align-items:center;gap:6px;color:var(--status-running-fg);font-weight:var(--weight-semibold);margin-bottom:4px;">
+                ${ICONS.sparkles}<span>跨会话避坑记忆（自动保鲜）</span>
+              </div>
+              <div style="color:var(--text-dim);font-size:var(--text-micro);line-height:1.5;">
+                自动锚定关联源码路径检测代码漂移（fresh / drifted），越用越懂你的代码库。
+              </div>
+            </div>
+          </div>
+        `
+      }
+
+      return `
+        <div class="ob-pane-left">
+          <div class="step-eyebrow"><span class="step-eyebrow-line"></span><span>STEP 03 · ORCHESTRATION MODEL</span></div>
+          <h2 class="step-heading">15 秒掌握多 Agent 协同心智</h2>
+          <p class="step-lead">把散乱的单线聊天窗口，升级为有领队统筹、有隔离分支、有验收护栏的本地工程流水线。</p>
+
+          <div class="chapter-stack" role="tablist" aria-label="核心协同章节">
+            <button type="button" class="chapter-item ${state.chapter === 'delegate' ? 'is-active' : ''}" data-pick-chapter="delegate">
+              <span class="chapter-idx">01</span>
+              <div>
+                <strong>领队派单与 Worktree 隔离</strong>
+                <small>多位队员并行改代码不撞车，主分支始终干净可控</small>
+              </div>
+            </button>
+            <button type="button" class="chapter-item ${state.chapter === 'modes' ? 'is-active' : ''}" data-pick-chapter="modes">
+              <span class="chapter-idx">02</span>
+              <div>
+                <strong>4 种执行形态 · ∞ 持续施工</strong>
+                <small>普通任务、跨阶段自动接力、目标自评与多模型会议</small>
+              </div>
+            </button>
+            <button type="button" class="chapter-item ${state.chapter === 'shortcuts' ? 'is-active' : ''}" data-pick-chapter="shortcuts">
+              <span class="chapter-idx">03</span>
+              <div>
+                <strong>键盘优先与工作区规则记忆</strong>
+                <small>Ctrl+N / Ctrl+K / @ 文件直引，经验跨任务持久继承</small>
+              </div>
+            </button>
+          </div>
+
+          <div style="margin-top:auto;padding:10px 12px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-subtle);font-size:var(--text-micro);color:var(--text-dim);">
+            提示：进入应用后随时可按 <kbd>Ctrl+K</kbd> 搜索「打开新手引导」回顾本页内容。
+          </div>
+        </div>
+
+        <div class="ob-pane-right">
+          <div class="workflow-stage-panel">${rightPanel}</div>
+        </div>
+      `
+    }
+
+    /* ---- 幕 04：执行引擎（左舱智能领队诊断 + API 预设网关 / 右舱 8 引擎分层矩阵） ---- */
+    function buildStageEngines() {
+      const online = getOnlineBackends()
+      const leaders = getOnlineLeaders()
+      const zcodeOnline = Boolean(state.statuses.zcode?.ok)
+      const curLeader = BACKENDS.find((b) => b.id === state.preferredLeaderId)
+
+      let diagCls = ''
+      let diagTitle = ''
+      let diagDesc = ''
+      let diagAction = ''
+
+      if (online.length === 0) {
+        diagCls = 'is-empty'
+        diagTitle = '尚未检测到已就绪的本地 CLI'
+        diagDesc = '可在右侧一键安装常用 CLI，或在下方填入 API 预设直连 Claude / ZetCode；也可先跳过稍后再配。'
+      } else if (!zcodeOnline && leaders.length > 0) {
+        const rec = leaders[0]
+        diagCls = 'is-warn'
+        diagTitle = `智能避让已生效 · 推荐「${rec.name}」任领队`
+        diagDesc = `预置首位的 ZetCode 当前未安装，已自动为您切至在线且支持多轮调度的 ${curLeader ? curLeader.name : rec.name}，避免首单冷启动报错。`
+        if (state.preferredLeaderId !== rec.id) {
+          diagAction = `<button type="button" class="btn xs primary" id="eng-apply-rec">切回推荐：${esc(rec.name)}</button>`
+        }
+      } else {
+        diagTitle = `${online.length} / 8 个引擎已就绪`
+        diagDesc = `当前默认领队为「${curLeader ? curLeader.name : 'ZetCode'}」，可随时在右侧切换任意支持续聊的在线引擎。`
+      }
+
+      /* 在线引擎优先排列，视觉主次立判 */
+      const sortedBackends = [...BACKENDS].sort((a, b) => {
+        const ao = state.statuses[a.id]?.ok ? 1 : 0
+        const bo = state.statuses[b.id]?.ok ? 1 : 0
+        return bo - ao
+      })
+
+      return `
+        <div class="ob-pane-left">
+          <div class="step-eyebrow"><span class="step-eyebrow-line"></span><span>STEP 04 · LOCAL RUNTIMES &amp; LEADER</span></div>
+          <h2 class="step-heading">连接本机引擎与默认领队</h2>
+          <p class="step-lead">进入向导时已在后台并发完成 CLI 健康自检。选定一位支持多轮续聊的在线引擎作为你的默认首单领队。</p>
+
+          <div class="readiness-box ${diagCls}" role="status">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:var(--text-label);display:inline-flex;align-items:center;gap:6px;">
+                <span style="color:var(--accent);display:inline-flex;">${ICONS.shield}</span>
+                <span>${esc(diagTitle)}</span>
+              </strong>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--status-done-fg);">${online.length}/8 ONLINE</span>
+            </div>
+            <div style="font-size:var(--text-caption);color:var(--text-dim);line-height:1.5;">${esc(diagDesc)}</div>
+            ${diagAction ? `<div>${diagAction}</div>` : ''}
+          </div>
+
+          ${!state.gatewayOpen ? `
+            <div style="padding:11px 13px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:color-mix(in srgb, var(--bg-raised) 50%, transparent);display:flex;flex-direction:column;gap:7px;margin-bottom:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:var(--text-micro);color:var(--text-dim);">
+                <span style="font-weight:var(--weight-semibold);">当前自动编组预览</span>
+                <span class="mono">${online.length ? `已就绪 ${online.length} 席` : '待连接'}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="ob-tele-chip" style="border-color:color-mix(in srgb, var(--accent) 36%, var(--border));">
+                  <span class="ob-tele-dot"></span>
+                  <span>默认领队：<strong>${curLeader && state.statuses[curLeader.id]?.ok ? esc(curLeader.name) : '未选定'}</strong></span>
+                </span>
+                ${online.filter((b) => b.id !== state.preferredLeaderId).map((w) => `
+                  <span class="ob-tele-chip">
+                    <span class="ob-tele-dot" style="background:var(--status-done)"></span>
+                    <span>协同队员：${esc(w.name)}</span>
+                  </span>
+                `).join('') || `<span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">更多在线引擎将自动加入可派单池</span>`}
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="api-gateway-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <strong style="font-size:var(--text-caption);display:inline-flex;align-items:center;gap:6px;">
+                  ${ICONS.key}
+                  <span>API 预设网关直连（免改全局配置）</span>
+                </strong>
+                <small style="display:block;color:var(--text-dim);font-size:var(--text-micro);margin-top:2px;">
+                  按会话内存注入 Base URL 与 Key，支持激活 Claude 或 ZetCode
+                </small>
+              </div>
+              <button type="button" class="btn xs subtle" id="eng-toggle-gateway">
+                ${state.gatewayOpen ? '收起' : (state.gatewaySaved ? `已绑定: ${esc(state.gatewaySaved.name)}` : '快速接入')}
+              </button>
+            </div>
+
+            ${state.gatewayOpen ? `
+              <div class="gateway-form">
+                <input id="gw-name" value="团队 API 网关" placeholder="预设名称" aria-label="预设名称" />
+                <select id="gw-target" aria-label="目标引擎">
+                  <option value="claude">注入至 Claude Code</option>
+                  <option value="zcode">注入至 ZetCode</option>
+                </select>
+                <input id="gw-url" value="https://api.anthropic.com" placeholder="Base URL" aria-label="Base URL" />
+                <input id="gw-key" type="password" value="sk-ant-demo-key" placeholder="API Key" aria-label="API Key" />
+              </div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button type="button" class="btn xs primary" id="eng-save-gateway">验证连通并设为领队</button>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+
+        <div class="ob-pane-right">
+          <div class="engine-matrix-head">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong style="font-size:var(--text-label);">8 大可插拔执行后端</strong>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">在线优先排序 · DeepSeek 仅作单轮分析</span>
+            </div>
+            <button type="button" class="btn xs subtle" id="eng-reprobe-btn" ${state.probing ? 'disabled' : ''}>
+              ${ICONS.refresh}
+              <span>${state.probing ? '探测中…' : '重新探测'}</span>
+            </button>
+          </div>
+
+          <div class="engine-matrix-grid">
+            ${sortedBackends.map((b) => {
+              const st = state.statuses[b.id] || { ok: false, ver: '' }
+              const isLeader = state.preferredLeaderId === b.id && st.ok
+              const installing = state.installingId === b.id
+              const copied = state.copiedId === b.id
+              return `
+                <article class="eng-tile ${st.ok ? 'is-online' : 'is-offline'} ${isLeader ? 'is-leader' : ''}">
+                  <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                    <span class="eng-avatar" style="background:${b.color}">${esc(b.code)}</span>
+                    <div class="eng-info">
+                      <div class="eng-name-row">
+                        <strong>${esc(b.name)}</strong>
+                        <span class="eng-role-pill">${esc(b.role)}</span>
+                      </div>
+                      <div class="eng-status-row ${st.ok ? 'is-online' : ''}">
+                        <span class="eng-dot"></span>
+                        <span>${st.ok ? `已就绪 · ${esc(st.ver)}` : '未检测到本地 CLI'}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
+                    ${st.ok ? (
+                      b.resumable
+                        ? `<button type="button" class="btn xs ${isLeader ? 'primary' : 'subtle'}" data-pick-leader="${b.id}">${isLeader ? `${ICONS.check}<span>默认领队</span>` : '<span>设为领队</span>'}</button>`
+                        : `<span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);padding:0 4px;">队员专属</span>`
+                    ) : (
+                      b.installMode === 'command'
+                        ? `
+                          <button type="button" class="btn xs subtle" data-install-cli="${b.id}" ${installing ? 'disabled' : ''}>${installing ? '安装中…' : '一键安装'}</button>
+                          <button type="button" class="icon-btn" style="width:25px;height:25px;" data-copy-cli="${b.id}" title="复制安装命令：${esc(b.installCmd)}" aria-label="复制安装命令">
+                            ${copied ? ICONS.check : ICONS.copy}
+                          </button>
+                        `
+                        : `<button type="button" class="btn xs subtle" data-open-gw="zcode">配 API 预设</button>`
+                    )}
+                  </div>
+                </article>
+              `
+            }).join('')}
+          </div>
+        </div>
+      `
+    }
+
+    /* ---- 幕 05：首单启航（左舱无转义瑕疵仓库列表 + 起飞模板 / 右舱真实 TaskComposer 驾驶舱） ---- */
+    function buildStageLaunchpad() {
+      const ws = getCurrentWorkspace()
+      const hasWs = Boolean(ws.path)
+      const templates = hasWs ? [
+        { tag: '只读体检', mode: 'task', label: '梳理仓库目录架构与 3 个优先改进切口', prompt: '梳理当前仓库的目录结构与核心入口模块，识别 3 个最值得优先收敛的架构改进点并给出依据。' },
+        { tag: '目标护栏', mode: 'goal', label: '补齐或刷新项目快速上手架构文档', prompt: '基于当前仓库真实源码结构，生成或更新一份面向新成员的架构导览与本地启动验证清单。' },
+        { tag: '风险审计', mode: 'meeting', label: '拉多位模型会诊近期改动的边界与竞态风险', prompt: '请各位围绕当前工作区近期核心改动，从并发安全、错误处理与跨平台路径兼容三个视角指出潜在隐患。' }
+      ] : [
+        { tag: '方案推演', mode: 'meeting', label: '拉多模型对比两种技术架构选型的取舍', prompt: '对比本地 SQLite 与 JSONL 事件日志在桌面端多进程场景下的读写吞吐、崩溃恢复与迁移成本。' },
+        { tag: '施工拆解', mode: 'task', label: '将复杂产品需求拆解为带验收门的阶段清单', prompt: '帮我把一项跨前后端的新特性拆解为 3 个可独立验证、写入边界互不重叠的施工阶段。' }
+      ]
+
+      const leader = BACKENDS.find((b) => b.id === state.preferredLeaderId)
+      const leaderReady = Boolean(leader && state.statuses[leader.id]?.ok)
+
+      return `
+        <div class="ob-pane-left">
+          <div class="step-eyebrow"><span class="step-eyebrow-line"></span><span>STEP 05 · WORKSPACE &amp; FIRST ISSUE</span></div>
+          <h2 class="step-heading">绑定项目，发出第 1 个 Issue</h2>
+          <p class="step-lead">关联本地 Git 仓库即可解锁分支状态卡、隔离 Worktree 派单与项目记忆；也可先以纯对话模式启航。</p>
+
+          <div class="ctrl-label">
+            <span>选择工作区</span>
+            <button type="button" class="btn xs ghost" id="ws-browse-btn" style="min-height:20px;padding:0 6px;">${ICONS.folder}<span>浏览本地目录…</span></button>
+          </div>
+
+          <div class="ws-list" role="radiogroup" aria-label="选择工作区目录">
+            ${state.workspaces.map((item) => {
+              const active = item.path === state.workspacePath
+              return `
+                <button type="button" role="radio" aria-checked="${active}" class="ws-card ${active ? 'is-active' : ''}" data-pick-ws="${esc(item.path)}">
+                  <div class="ws-card-meta">
+                    <strong>
+                      <span>${item.isGit ? ICONS.gitBranch : ICONS.msg}</span>
+                      <span>${esc(item.name)}</span>
+                    </strong>
+                    <span class="ws-card-path">${item.path ? `${esc(item.path)} · ${esc(item.meta)}` : esc(item.meta)}</span>
+                  </div>
+                  ${item.branch ? `<span class="mono" style="padding:2px 7px;border-radius:var(--radius-xs);background:var(--accent-soft);color:var(--accent);font-size:var(--text-micro);flex-shrink:0;">${esc(item.branch)}</span>` : ''}
+                </button>
+              `
+            }).join('')}
+          </div>
+
+          <div class="ctrl-label"><span>一键填入首单试飞模板</span><span class="mono" style="color:var(--text-faint)">Starter</span></div>
+          <div class="tpl-stack">
+            ${templates.map((t, idx) => `
+              <button type="button" class="tpl-btn ${state.starterIdx === idx ? 'is-active' : ''}" data-pick-tpl="${idx}">
+                <span class="tpl-tag">${esc(t.tag)}</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.label)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="ob-pane-right">
+          <div class="composer-cockpit" aria-label="首单任务发射台">
+            <div class="cockpit-mode-bar">
+              <div class="cockpit-modes" role="radiogroup" aria-label="首单执行模式">
+                ${[
+                  ['task', ICONS.zap, '任务'],
+                  ['relay', ICONS.infinity, '持续施工'],
+                  ['goal', ICONS.target, '目标模式'],
+                  ['meeting', ICONS.users, '团队会议']
+                ].map(([m, ico, lbl]) => `
+                  <button type="button" class="cockpit-mode-pill ${state.launchMode === m ? 'is-active' : ''}" data-pick-launchmode="${m}">
+                    ${ico}<span>${lbl}</span>
+                  </button>
+                `).join('')}
+              </div>
+              <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">
+                ${hasWs ? esc(ws.path) : '纯对话（无文件写入）'}
+              </span>
+            </div>
+
+            ${state.launchMode === 'goal' ? `
+              <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:var(--radius-sm);background:var(--tint-indigo-bg);color:var(--tint-indigo-fg);font-size:var(--text-micro);">
+                ${ICONS.target}
+                <span><strong>验收护栏：</strong>${esc(state.goalCriteria)}</span>
+              </div>
+            ` : ''}
+
+            ${state.launchMode === 'meeting' ? `
+              <div style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:var(--radius-sm);background:var(--consult-soft);color:var(--consult-fg);font-size:var(--text-micro);">
+                ${ICONS.users}
+                <span><strong>参会席位：</strong>${leaderReady ? esc(leader.name) : '待选主持人'} + 在线协作成员同席研讨分歧</span>
+              </div>
+            ` : ''}
+
+            <textarea class="cockpit-textarea" id="launchpad-textarea" aria-label="首个 Issue 描述" placeholder="描述你想交给团队完成的目标、范围或待排查问题…">${esc(state.starterPrompt)}</textarea>
+
+            ${ws.files.length ? `
+              <div class="mention-chip-bar">
+                <span style="font-size:var(--text-micro);color:var(--text-faint);">点击插入文件引用：</span>
+                ${ws.files.map((f) => `<button type="button" class="mention-chip" data-insert-file="${esc(f)}">${esc(f)}</button>`).join('')}
+              </div>
+            ` : ''}
+
+            <div class="cockpit-footer">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="ob-tele-chip" style="border-color:${leaderReady ? 'color-mix(in srgb, var(--accent) 40%, var(--border))' : 'var(--status-failed)'};">
+                  <span class="ob-tele-dot" style="background:${leaderReady ? 'var(--status-done)' : 'var(--status-failed)'};"></span>
+                  <span>领队：<strong>${leaderReady ? esc(leader.name) : '未就绪（请回上一步配置）'}</strong></span>
+                </span>
+                <button type="button" class="ob-tele-chip" id="cycle-thinking-btn" style="cursor:pointer;" title="点击切换思考强度">
+                  <span>思考强度：<strong>${esc(state.thinking)}</strong></span>
+                </button>
+              </div>
+
+              <button type="button" class="btn ghost sm" id="launchpad-enter-board">先进入空看板浏览</button>
+            </div>
+          </div>
+
+          <div class="safety-note">
+            <span style="color:var(--status-done-fg);display:inline-flex;">${ICONS.shield}</span>
+            <span>安全承诺：写代码子单默认运行于隔离 Git worktree，未经你明确指示绝不自动执行 <code class="mono">git commit</code> 或 <code class="mono">git push</code>。</span>
+          </div>
+        </div>
+      `
+    }
+
+    /* ---- 底部固定坐标动作坞渲染 ---- */
+    function renderActionDock() {
+      const dock = document.getElementById('ob-action-dock')
+      const skinObj = SKINS.find((s) => s.id === state.skin) || SKINS[0]
+      const palObj = PALETTES.find((p) => p.id === state.palette) || PALETTES[0]
+      const leader = BACKENDS.find((b) => b.id === state.preferredLeaderId)
+      const leaderReady = Boolean(leader && state.statuses[leader.id]?.ok)
+      const ws = getCurrentWorkspace()
+      const canLaunch = Boolean(leaderReady && state.starterPrompt.trim())
+
+      const nextLabels = [
+        '开始 45 秒初始化',
+        '下一步：协同机制',
+        '下一步：连接引擎',
+        '下一步：首单启航'
+      ]
+
+      const rightBtns = state.step === 0
+        ? `
+          <button type="button" class="btn ghost" id="dock-skip-welcome">直接进入工作台</button>
+          <button type="button" class="btn primary lg" id="dock-next-btn">
+            <span>${nextLabels[0]}</span>
+            <kbd>Enter</kbd>
+          </button>
+        `
+        : state.step < 4
+        ? `
+          <button type="button" class="btn subtle" id="dock-prev-btn">${ICONS.arrowLeft}<span>上一步</span></button>
+          <button type="button" class="btn primary" id="dock-next-btn" style="min-width:168px;">
+            <span>${nextLabels[state.step]}</span>
+            ${ICONS.arrowRight}
+          </button>
+        `
+        : `
+          <button type="button" class="btn subtle" id="dock-prev-btn">${ICONS.arrowLeft}<span>上一步</span></button>
+          <button type="button" class="btn primary lg" id="dock-launch-btn" ${canLaunch ? '' : 'disabled'}>
+            <span>创建首个 Issue 并出发</span>
+            ${ICONS.arrowUpRight}
+          </button>
+        `
+
+      dock.innerHTML = `
+        <div class="ob-telemetry-strip" aria-label="当前配置摘要">
+          <span class="ob-tele-chip">
+            <span class="ob-tele-dot"></span>
+            <span>${esc(skinObj.short)} · ${state.theme === 'light' ? '浅色' : state.theme === 'system' ? '跟随系统' : '深色'} · ${esc(palObj.name.split(' ')[0])}</span>
+          </span>
+          <span class="ob-tele-chip">
+            <span class="ob-tele-dot" style="background:${leaderReady ? 'var(--status-done)' : 'var(--status-queued)'}"></span>
+            <span>领队：${leaderReady ? esc(leader.name) : '待配置'}（${getOnlineBackends().length}/8 在线）</span>
+          </span>
+          ${ws.path ? `<span class="ob-tele-chip mono">${ICONS.gitBranch}<span>${esc(ws.name)}</span></span>` : ''}
+        </div>
+        <div class="ob-dock-buttons">${rightBtns}</div>
+      `
+    }
+
+    function goStep(idx) {
+      state.step = Math.max(0, Math.min(STEPS.length - 1, idx))
+      state.visited.add(state.step)
+      renderWizard()
+    }
+
+    function renderWizard() {
+      const backdrop = document.getElementById('ob-backdrop')
+      backdrop.hidden = !state.wizardOpen
+      if (!state.wizardOpen) return
+
+      renderStepper()
+      const grid = document.getElementById('ob-chamber-grid')
+      grid.classList.toggle('is-hero', state.step === 0)
+      if (state.step === 0) grid.innerHTML = buildStageWelcome()
+      else if (state.step === 1) grid.innerHTML = buildStageAtmosphere()
+      else if (state.step === 2) grid.innerHTML = buildStageWorkflow()
+      else if (state.step === 3) grid.innerHTML = buildStageEngines()
+      else grid.innerHTML = buildStageLaunchpad()
+
+      renderActionDock()
+      bindStageInteractions()
+    }
+
+    function bindStageInteractions() {
+      const prevBtn = document.getElementById('dock-prev-btn')
+      if (prevBtn) prevBtn.onclick = () => goStep(state.step - 1)
+      const nextBtn = document.getElementById('dock-next-btn')
+      if (nextBtn) nextBtn.onclick = () => goStep(state.step + 1)
+      const skipWelcome = document.getElementById('dock-skip-welcome')
+      if (skipWelcome) skipWelcome.onclick = () => exitToWorkbench('已跳过引导，空看板顶部保留新手进度胶囊')
+
+      /* Stage 1 */
+      document.querySelectorAll('[data-pick-theme]').forEach((btn) => {
+        btn.onclick = () => { state.theme = btn.dataset.pickTheme; applyVisualTokens(true); renderWizard() }
+      })
+      document.querySelectorAll('[data-pick-skin]').forEach((btn) => {
+        btn.onclick = () => { state.skin = btn.dataset.pickSkin; applyVisualTokens(true); renderWizard() }
+      })
+      document.querySelectorAll('[data-pick-palette]').forEach((btn) => {
+        btn.onclick = () => { state.palette = btn.dataset.pickPalette; applyVisualTokens(false); renderWizard() }
+      })
+      document.querySelectorAll('[data-pick-font]').forEach((btn) => {
+        btn.onclick = () => { state.fontSize = Number(btn.dataset.pickFont); applyVisualTokens(false); renderWizard() }
+      })
+      const calmBtn = document.getElementById('toggle-calm-btn')
+      if (calmBtn) calmBtn.onclick = () => { state.calmEffects = !state.calmEffects; applyVisualTokens(false); renderWizard() }
+
+      /* Stage 2 */
+      document.querySelectorAll('[data-pick-chapter]').forEach((btn) => {
+        btn.onclick = () => { state.chapter = btn.dataset.pickChapter; renderWizard() }
+      })
+      document.querySelectorAll('[data-pick-topo]').forEach((btn) => {
+        btn.onclick = () => { state.topoNode = Number(btn.dataset.pickTopo); renderWizard() }
+      })
+      document.querySelectorAll('[data-pick-modetab]').forEach((btn) => {
+        btn.onclick = () => { state.modeTab = btn.dataset.pickModetab; renderWizard() }
+      })
+      document.querySelectorAll('[data-press-key]').forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.dataset.pressKey
+          state.pressedKey = id
+          renderWizard()
+          if (id === 'k-cmd') openCommandPalette()
+          else notify('快捷键已响应：正式环境中全局生效')
+          setTimeout(() => { if (state.pressedKey === id) { state.pressedKey = ''; renderWizard() } }, 420)
+        }
+      })
+      const wfCmd = document.getElementById('workflow-open-cmd')
+      if (wfCmd) wfCmd.onclick = openCommandPalette
+
+      /* Stage 3 */
+      const reprobe = document.getElementById('eng-reprobe-btn')
+      if (reprobe) reprobe.onclick = () => {
+        state.probing = true
+        renderWizard()
+        setTimeout(() => {
+          state.probing = false
+          notify(`CLI 健康扫描完成：${getOnlineBackends().length}/8 个引擎在线`)
+          renderWizard()
+        }, 520)
+      }
+      const applyRec = document.getElementById('eng-apply-rec')
+      if (applyRec) applyRec.onclick = () => {
+        const rec = getOnlineLeaders()[0]
+        if (rec) { state.preferredLeaderId = rec.id; renderWizard(); notify(`已将默认领队设为 ${rec.name}`) }
+      }
+      document.querySelectorAll('[data-pick-leader]').forEach((btn) => {
+        btn.onclick = () => {
+          state.preferredLeaderId = btn.dataset.pickLeader
+          const b = BACKENDS.find((x) => x.id === state.preferredLeaderId)
+          renderWizard()
+          notify(`默认首单领队已切换为 ${b?.name || ''}`)
+        }
+      })
+      document.querySelectorAll('[data-install-cli]').forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.dataset.installCli
+          state.installingId = id
+          renderWizard()
+          setTimeout(() => {
+            state.installingId = null
+            state.statuses[id] = { ok: true, ver: 'v1.0.0' }
+            const meta = BACKENDS.find((x) => x.id === id)
+            if (!state.preferredLeaderId && meta?.resumable) state.preferredLeaderId = id
+            notify(`${meta?.name || id} 安装完成并已上线`)
+            renderWizard()
+          }, 680)
+        }
+      })
+      document.querySelectorAll('[data-copy-cli]').forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.dataset.copyCli
+          const meta = BACKENDS.find((x) => x.id === id)
+          state.copiedId = id
+          navigator.clipboard?.writeText(meta?.installCmd || '').catch(() => {})
+          renderWizard()
+          notify(`已复制命令：${meta?.installCmd || ''}`)
+          setTimeout(() => { if (state.copiedId === id) { state.copiedId = null; renderWizard() } }, 1400)
+        }
+      })
+      document.querySelectorAll('[data-open-gw]').forEach((btn) => {
+        btn.onclick = () => { state.gatewayOpen = true; renderWizard() }
+      })
+      const toggleGw = document.getElementById('eng-toggle-gateway')
+      if (toggleGw) toggleGw.onclick = () => { state.gatewayOpen = !state.gatewayOpen; renderWizard() }
+      const saveGw = document.getElementById('eng-save-gateway')
+      if (saveGw) saveGw.onclick = () => {
+        const name = document.getElementById('gw-name').value.trim() || '团队 API 网关'
+        const target = document.getElementById('gw-target').value
+        state.gatewaySaved = { name, target }
+        state.statuses[target] = { ok: true, ver: 'API 网关' }
+        state.preferredLeaderId = target
+        state.gatewayOpen = false
+        notify(`API 预设「${name}」连通成功，已设为默认领队`)
+        renderWizard()
+      }
+
+      /* Stage 4 */
+      const browseBtn = document.getElementById('ws-browse-btn')
+      if (browseBtn) browseBtn.onclick = () => {
+        const customPath = 'D:\\projects\\nebula-service'
+        if (!state.workspaces.some((w) => w.path === customPath)) {
+          state.workspaces.unshift({
+            path: customPath,
+            name: 'nebula-service',
+            branch: 'feat/auth',
+            meta: '干净工作树 · 刚从本地目录选择器添加',
+            isGit: true,
+            files: ['@Cargo.toml', '@src/auth/mod.rs', '@README.md']
+          })
+        }
+        state.workspacePath = customPath
+        state.starterIdx = 0
+        renderWizard()
+        notify(`已绑定本地 Git 仓库：${customPath}`)
+      }
+      document.querySelectorAll('[data-pick-ws]').forEach((btn) => {
+        btn.onclick = () => {
+          state.workspacePath = btn.dataset.pickWs
+          state.starterIdx = 0
+          state.starterPrompt = state.workspacePath
+            ? '梳理当前仓库的目录结构与核心入口模块，识别 3 个最值得优先收敛的架构改进点并给出依据。'
+            : '对比本地 SQLite 与 JSONL 事件日志在桌面端多进程场景下的读写吞吐、崩溃恢复与迁移成本。'
+          renderWizard()
+        }
+      })
+      document.querySelectorAll('[data-pick-tpl]').forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.pickTpl)
+          state.starterIdx = idx
+          const list = state.workspacePath
+            ? [
+                { mode: 'task', prompt: '梳理当前仓库的目录结构与核心入口模块，识别 3 个最值得优先收敛的架构改进点并给出依据。' },
+                { mode: 'goal', prompt: '基于当前仓库真实源码结构，生成或更新一份面向新成员的架构导览与本地启动验证清单。' },
+                { mode: 'meeting', prompt: '请各位围绕当前工作区近期核心改动，从并发安全、错误处理与跨平台路径兼容三个视角指出潜在隐患。' }
+              ]
+            : [
+                { mode: 'meeting', prompt: '对比本地 SQLite 与 JSONL 事件日志在桌面端多进程场景下的读写吞吐、崩溃恢复与迁移成本。' },
+                { mode: 'task', prompt: '帮我把一项跨前后端的新特性拆解为 3 个可独立验证、写入边界互不重叠的施工阶段。' }
+              ]
+          if (list[idx]) {
+            state.starterPrompt = list[idx].prompt
+            state.launchMode = list[idx].mode
+          }
+          renderWizard()
+        }
+      })
+      document.querySelectorAll('[data-pick-launchmode]').forEach((btn) => {
+        btn.onclick = () => { state.launchMode = btn.dataset.pickLaunchmode; renderWizard() }
+      })
+      document.querySelectorAll('[data-insert-file]').forEach((btn) => {
+        btn.onclick = () => {
+          const token = btn.dataset.insertFile
+          if (!state.starterPrompt.includes(token)) {
+            state.starterPrompt = `${state.starterPrompt.trim()} （重点参考 ${token}）`
+          }
+          renderWizard()
+        }
+      })
+      const cycleThink = document.getElementById('cycle-thinking-btn')
+      if (cycleThink) cycleThink.onclick = () => {
+        const levels = ['标准', '高', '极高']
+        state.thinking = levels[(levels.indexOf(state.thinking) + 1) % levels.length]
+        renderWizard()
+      }
+      const ta = document.getElementById('launchpad-textarea')
+      if (ta) ta.oninput = () => {
+        state.starterPrompt = ta.value
+        const launchBtn = document.getElementById('dock-launch-btn')
+        const leader = BACKENDS.find((b) => b.id === state.preferredLeaderId)
+        if (launchBtn) launchBtn.disabled = !(leader && state.statuses[leader.id]?.ok && state.starterPrompt.trim())
+      }
+      const enterBoard = document.getElementById('launchpad-enter-board')
+      if (enterBoard) enterBoard.onclick = () => exitToWorkbench('配置已落盘，可随时从看板新建 Issue')
+      const launchBtn = document.getElementById('dock-launch-btn')
+      if (launchBtn) launchBtn.onclick = launchFirstIssue
+    }
+
+    function exitToWorkbench(msg) {
+      state.wizardOpen = false
+      renderAll()
+      if (msg) notify(msg)
+    }
+
+    function launchFirstIssue() {
+      const leader = BACKENDS.find((b) => b.id === state.preferredLeaderId) || BACKENDS[0]
+      const ws = getCurrentWorkspace()
+      const raw = state.starterPrompt.trim()
+      const cleanTitle = raw.length > 26 ? `${raw.slice(0, 26)}…` : raw
+      state.createdIssue = {
+        id: 'AD-1',
+        title: cleanTitle,
+        prompt: raw,
+        leader: leader.name,
+        backend: leader.id,
+        mode: state.launchMode,
+        workdir: ws.path || '纯对话（未绑定目录）',
+        branch: ws.branch || ''
+      }
+      state.wizardOpen = false
+      state.activeAppView = 'detail'
+      renderAll()
+      notify(`首单 AD-1 已创建，正在唤醒领队 ${leader.name}`)
+    }
+
+    /* ---- 真实应用壳层渲染（空看板紧凑胶囊清单 + 首单实时流） ---- */
+    function renderWorkbenchCanvas() {
+      const canvas = document.getElementById('app-main-canvas')
+
+      if (state.activeAppView === 'detail' && state.createdIssue) {
+        const iss = state.createdIssue
+        const modeLabel = { task: '任务', relay: '∞ 持续施工', goal: '目标模式', meeting: '团队会议' }[iss.mode] || '任务'
+        canvas.innerHTML = `
+          <div style="max-width:880px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span class="mono" style="padding:3px 8px;border-radius:var(--radius-xs);background:var(--accent-soft);color:var(--accent);font-weight:var(--weight-bold);">${esc(iss.id)}</span>
+                <h1 style="margin:0;font-size:var(--text-page-title);">${esc(iss.title)}</h1>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="btn sm subtle" id="detail-back-board">${ICONS.arrowLeft}<span>返回看板</span></button>
+                <button type="button" class="btn sm subtle" id="detail-reopen-ob">重开引导</button>
+              </div>
+            </div>
+
+            <div style="padding:18px 20px;border-radius:var(--radius-lg);border:1px solid var(--border);background:var(--card-bg);box-shadow:var(--card-shadow);display:flex;flex-direction:column;gap:14px;" class="fx-running">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:var(--text-micro);color:var(--text-dim);">
+                <div style="display:inline-flex;align-items:center;gap:8px;">
+                  <span class="ob-tele-chip">${ICONS.zap}<span>${esc(modeLabel)}</span></span>
+                  <span class="ob-tele-chip mono">${ICONS.folder}<span>${esc(iss.workdir)}</span></span>
+                  ${iss.branch ? `<span class="ob-tele-chip mono">${ICONS.gitBranch}<span>${esc(iss.branch)}</span></span>` : ''}
+                </div>
+                <span class="mono" style="color:var(--status-running-fg);">运行中 · 首单闭环已激活</span>
+              </div>
+
+              <div class="mw-user-bubble" style="font-size:var(--text-body);max-width:92%;">${esc(iss.prompt)}</div>
+
+              <div class="mw-worklog">
+                <span class="mw-tool-tag read">read · 扫描工作区拓扑</span>
+                <span class="mw-tool-tag cmd">context · 载入项目规则与避坑记忆</span>
+              </div>
+
+              <div style="display:flex;align-items:center;gap:8px;font-size:var(--text-label);color:var(--status-running-fg);font-weight:var(--weight-semibold);">
+                ${ICONS.sparkles}
+                <span>${esc(iss.leader)}（${esc(iss.backend)}）正在分析模块入口并规划执行步骤…</span>
+              </div>
+
+              <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding-top:6px;border-top:1px solid var(--border-subtle);font-size:var(--text-micro);">
+                <div style="padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-inset);border:1px solid var(--border-subtle);">
+                  <span class="mono" style="color:var(--status-done-fg);display:block;">STEP 1 · 已完成</span>
+                  <strong>读取工作区拓扑与规则</strong>
+                </div>
+                <div style="padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-inset);border:1px solid color-mix(in srgb, var(--status-running) 35%, var(--border));">
+                  <span class="mono" style="color:var(--status-running-fg);display:block;">STEP 2 · 进行中</span>
+                  <strong>识别核心模块与改进切口</strong>
+                </div>
+                <div style="padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-inset);border:1px solid var(--border-subtle);color:var(--text-dim);">
+                  <span class="mono" style="color:var(--text-faint);display:block;">STEP 3 · 待执行</span>
+                  <strong>汇总结构化交付报告</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="mw-composer" style="padding:11px 14px;font-size:var(--text-caption);">
+              <span>随时发送补充指导（Guidance）动态纠偏，或输入 @ 引用更多文件…</span>
+              <span class="mw-send-dot" style="width:24px;height:24px;">${ICONS.arrowUpRight}</span>
+            </div>
+          </div>
+        `
+        document.getElementById('detail-back-board').onclick = () => { state.activeAppView = 'board'; renderWorkbenchCanvas() }
+        document.getElementById('detail-reopen-ob').onclick = () => { state.step = 0; state.wizardOpen = true; renderWizard() }
+        return
+      }
+
+      const checks = [
+        { done: true, label: '定制界面气质', step: 1 },
+        { done: getOnlineBackends().length > 0, label: '连接执行引擎', step: 3 },
+        { done: Boolean(state.workspacePath), label: '绑定本地工作区', step: 4 },
+        { done: Boolean(state.createdIssue), label: '发出第 1 个 Issue', step: 4 }
+      ]
+      const doneCount = checks.filter((c) => c.done).length
+      const pct = Math.round((doneCount / checks.length) * 100)
+
+      const capsule = !state.checklistDismissed && !state.createdIssue ? `
+        <section class="onboard-capsule-bar" aria-label="新手快速上手进度">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div style="display:inline-flex;align-items:center;gap:8px;">
+              <span class="mono" style="font-size:var(--text-caption);font-weight:var(--weight-bold);color:var(--accent);">上手进度 ${doneCount}/4</span>
+              <div class="capsule-progress-track"><div class="capsule-progress-fill" style="width:${pct}%"></div></div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${checks.map((c) => `
+                <button type="button" class="capsule-step-btn ${c.done ? 'is-done' : ''}" data-capsule-step="${c.step}">
+                  ${c.done ? ICONS.check : ICONS.circle}
+                  <span>${esc(c.label)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:6px;">
+            <button type="button" class="btn xs subtle" id="capsule-reopen-btn">继续引导</button>
+            <button type="button" class="icon-btn" style="width:25px;height:25px;" id="capsule-dismiss-btn" title="收起进度条" aria-label="收起新手进度条">${ICONS.close}</button>
+          </div>
+        </section>
+      ` : ''
+
+      const lanes = [
+        { name: '待规划', color: 'var(--issue-status-backlog)', items: [] },
+        { name: '待办', color: 'var(--issue-status-todo)', items: [] },
+        { name: '进行中', color: 'var(--issue-status-in-progress)', items: state.createdIssue ? [state.createdIssue] : [] },
+        { name: '待验收', color: 'var(--issue-status-in-review)', items: [] },
+        { name: '已完成', color: 'var(--issue-status-done)', items: [] }
+      ]
+
+      canvas.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <h1 style="margin:0;font-size:var(--text-page-title);">看板</h1>
+            <span class="mono" style="font-size:var(--text-micro);color:var(--text-faint);">${state.workspacePath ? esc(state.workspacePath) : '全部工作区'}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button type="button" class="btn sm subtle" id="board-reopen-ob">${ICONS.sparkles}<span>新手引导</span></button>
+            <button type="button" class="btn sm primary" id="board-new-issue">+ 新建 Issue</button>
+          </div>
+        </div>
+        ${capsule}
+        <div class="board-lanes-5">
+          ${lanes.map((ln) => `
+            <section class="board-lane-col">
+              <div class="board-lane-header">
+                <span class="lane-dot dot" style="background:${ln.color}"></span>
+                <span>${esc(ln.name)}</span>
+                <span class="mono" style="margin-left:auto;color:var(--text-faint);">${ln.items.length}</span>
+              </div>
+              ${ln.items.length ? ln.items.map((card) => `
+                <article class="mw-tree-card fx-running" id="board-open-card" style="padding:12px;cursor:pointer;gap:6px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="mono" style="color:var(--accent);font-weight:var(--weight-bold);">${esc(card.id)}</span>
+                    <span class="mono" style="color:var(--status-running-fg);">运行中</span>
+                  </div>
+                  <strong style="font-size:var(--text-label);line-height:1.4;">${esc(card.title)}</strong>
+                  <span style="color:var(--text-dim);">${esc(card.leader)} · ${esc(card.workdir)}</span>
+                </article>
+              `).join('') : `
+                <div class="board-empty-drop">
+                  <span>暂无 Issue</span>
+                </div>
+              `}
+            </section>
+          `).join('')}
+        </div>
+      `
+
+      document.querySelectorAll('[data-capsule-step]').forEach((btn) => {
+        btn.onclick = () => { state.wizardOpen = true; goStep(Number(btn.dataset.capsuleStep)) }
+      })
+      const capReopen = document.getElementById('capsule-reopen-btn')
+      if (capReopen) capReopen.onclick = () => { state.wizardOpen = true; goStep(0) }
+      const capDismiss = document.getElementById('capsule-dismiss-btn')
+      if (capDismiss) capDismiss.onclick = () => { state.checklistDismissed = true; renderWorkbenchCanvas(); notify('已收起，可通过 Ctrl+K 随时重开新手引导') }
+      document.getElementById('board-reopen-ob').onclick = () => { state.wizardOpen = true; goStep(0) }
+      document.getElementById('board-new-issue').onclick = () => { state.wizardOpen = true; goStep(4) }
+      const openCard = document.getElementById('board-open-card')
+      if (openCard) openCard.onclick = () => { state.activeAppView = 'detail'; renderWorkbenchCanvas() }
+    }
+
+    /* ---- 命令面板 Ctrl+K ---- */
+    function openCommandPalette() {
+      const bd = document.getElementById('cmd-backdrop')
+      const inp = document.getElementById('cmd-input')
+      bd.hidden = false
+      inp.value = ''
+      renderCommandList('')
+      inp.focus()
+    }
+
+    function renderCommandList(query) {
+      const commands = [
+        { label: '打开新手引导', hint: '重新开启 5 幕初始化舞台', run: () => { state.wizardOpen = true; goStep(0) } },
+        { label: '跳至：外观与皮肤定制', hint: 'Step 02 · 5 套主题实时预览', run: () => { state.wizardOpen = true; goStep(1) } },
+        { label: '跳至：执行引擎健康自检', hint: 'Step 04 · CLI 探测与 API 预设', run: () => { state.wizardOpen = true; goStep(3) } },
+        { label: '切换深色 / 浅色模式', hint: 'Studio Dark / Porcelain Light', run: () => { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyVisualTokens(true); renderAll() } },
+        { label: '轮换界面主题皮肤', hint: '曜石 → 甲板 → 极光 → 墨纸 → 余烬', run: () => { const i = SKINS.findIndex((s) => s.id === state.skin); state.skin = SKINS[(i + 1) % SKINS.length].id; applyVisualTokens(true); renderAll() } }
+      ].filter((c) => !query || (c.label + c.hint).toLowerCase().includes(query.toLowerCase()))
+
+      const list = document.getElementById('cmd-list')
+      list.innerHTML = commands.map((c, i) => `
+        <button type="button" class="cmd-option" data-cmd-idx="${i}">
+          <span style="font-weight:var(--weight-medium);">${esc(c.label)}</span>
+          <small class="mono" style="color:var(--text-faint);font-size:var(--text-micro);">${esc(c.hint)}</small>
+        </button>
+      `).join('')
+      list.querySelectorAll('[data-cmd-idx]').forEach((btn) => {
+        btn.onclick = () => {
+          document.getElementById('cmd-backdrop').hidden = true
+          commands[Number(btn.dataset.cmdIdx)].run()
+        }
+      })
+    }
+
+    function renderAll() {
+      applyVisualTokens(false)
+      renderWorkbenchCanvas()
+      renderWizard()
+    }
+
+    /* ---- 初始化静态品牌徽标与全局事件 ---- */
+    document.getElementById('ob-brand-mark').innerHTML = brandSvg(16)
+    document.getElementById('shell-brand-mark').innerHTML = brandSvg(16)
+    document.getElementById('splash-fallback-mark').innerHTML = brandSvg(40)
+
+    document.getElementById('ob-quick-theme').onclick = () => {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark'
+      applyVisualTokens(true)
+      renderAll()
+    }
+    document.getElementById('rail-theme-btn').onclick = () => {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark'
+      applyVisualTokens(true)
+      renderAll()
+    }
+    document.getElementById('ob-skip-btn').onclick = () => exitToWorkbench('已跳过引导，可按 Ctrl+K 随时重开')
+    document.getElementById('rail-create-btn').onclick = () => { state.wizardOpen = true; goStep(4) }
+    document.getElementById('shell-cmd-btn').onclick = openCommandPalette
+
+    /* 折叠式原型调试胶囊 */
+    const protoToggle = document.getElementById('proto-toggle-btn')
+    const protoControls = document.getElementById('proto-controls')
+    protoToggle.onclick = () => {
+      const open = protoControls.hidden
+      protoControls.hidden = !open
+      protoToggle.setAttribute('aria-expanded', String(open))
+    }
+    document.getElementById('sim-env-select').onchange = (e) => {
+      state.envPreset = e.target.value
+      state.gatewaySaved = null
+      syncEnvStatuses(state.envPreset)
+      renderAll()
+      notify('已切换模拟本机 CLI 环境')
+    }
+    document.getElementById('proto-toggle-wizard').onclick = () => {
+      state.wizardOpen = !state.wizardOpen
+      renderAll()
+    }
+    document.getElementById('proto-open-cmd').onclick = openCommandPalette
+    document.getElementById('proto-replay-splash').onclick = () => {
+      const sp = document.getElementById('splash-stage')
+      const vid = document.getElementById('splash-video')
+      state.wizardOpen = false
+      renderWizard()
+      sp.classList.remove('is-hidden')
+      vid.currentTime = 0
+      vid.play().catch(() => {})
+      const finish = () => {
+        clearTimeout(timer)
+        vid.pause()
+        sp.classList.add('is-hidden')
+        setTimeout(() => { state.wizardOpen = true; goStep(0) }, 140)
+      }
+      const timer = setTimeout(finish, 2600)
+      sp.onclick = finish
+    }
+
+    document.getElementById('cmd-input').oninput = (e) => renderCommandList(e.target.value)
+    document.getElementById('cmd-backdrop').onclick = (e) => {
+      if (e.target.id === 'cmd-backdrop') e.target.hidden = true
+    }
+
+    /* 支持 URL 参数直跳任意步/主题/皮肤（方便自动化多视口截图核验） */
+    const params = new URLSearchParams(location.search)
+    if (params.has('step')) {
+      const s = Number(params.get('step'))
+      if (!Number.isNaN(s)) {
+        state.step = Math.max(0, Math.min(4, s))
+        for (let i = 0; i <= state.step; i++) state.visited.add(i)
+      }
+    }
+    if (params.get('skin') && SKINS.some((x) => x.id === params.get('skin'))) state.skin = params.get('skin')
+    if (params.get('theme') && ['dark', 'light', 'system'].includes(params.get('theme'))) state.theme = params.get('theme')
+    if (params.get('palette') && PALETTES.some((x) => x.id === params.get('palette'))) state.palette = params.get('palette')
+    if (params.get('board') === '1') state.wizardOpen = false
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        const bd = document.getElementById('cmd-backdrop')
+        if (bd.hidden) openCommandPalette()
+        else bd.hidden = true
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        state.wizardOpen = true
+        goStep(4)
+        return
+      }
+      const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '')
+      if (e.key === 'Escape') {
+        const bd = document.getElementById('cmd-backdrop')
+        if (!bd.hidden) { bd.hidden = true; return }
+        if (state.wizardOpen) exitToWorkbench('已按 Esc 跳过引导')
+        return
+      }
+      if (!state.wizardOpen || inInput) return
+      if (e.key === 'Enter' && state.step < 4) {
+        e.preventDefault()
+        goStep(state.step + 1)
+      } else if (e.key === 'ArrowRight' && state.step < 4) {
+        e.preventDefault()
+        goStep(state.step + 1)
+      } else if (e.key === 'ArrowLeft' && state.step > 0) {
+        e.preventDefault()
+        goStep(state.step - 1)
+      }
+    })
+
+    renderAll()
+  </script>
+</body>
+</html>
