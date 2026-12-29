@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 完善第三批（操作日志与撤销）视觉基准</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button,select,input{font:inherit;color:var(--text)}
+button{background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer}
+button.primary{background:var(--cta-bg);color:var(--cta-ink);border-color:var(--cta-border);font-weight:600}
+button.ghost{background:transparent;border-color:transparent}button.danger{color:var(--status-failed-fg)}
+button:disabled{opacity:.5;cursor:default}
+h2{font-size:13px;margin:0 0 8px;color:var(--text-dim);font-weight:600}
+section{margin:16px 18px}.panel{border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.end{margin-left:auto}.dim{color:var(--text-dim)}.faint{color:var(--text-faint)}
+.mono,code,pre{font:12px/1.6 Consolas,"Cascadia Mono",monospace}
+.stage{background:color-mix(in srgb,var(--bg-inset) 70%,var(--bg));padding:28px;display:flex;gap:36px;align-items:flex-start;flex-wrap:wrap}
+.good{color:var(--status-done-fg)}.bad{color:var(--status-failed-fg)}.sha{color:var(--text-dim)}.sha.b{color:var(--accent);font-weight:600}
+.tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;background:var(--accent-soft);color:var(--accent);font-size:11px;vertical-align:1px}
+.pill{display:inline-block;padding:0 6px;border-radius:999px;background:var(--bg-inset);color:var(--text-faint);font-size:11px;line-height:18px;white-space:nowrap}
+.pill.undo{color:var(--accent);background:var(--accent-soft)}
+.btn-sm{padding:2px 9px;font-size:12px;border-radius:5px}
+/* ---------- Output 抽屉（与 .gw-output / .gw-output-bar 同规格：bg-raised、上边框 border-strong、caption 字号） ---------- */
+.out{width:760px;border:1px solid var(--border-strong);border-top:3px solid transparent;background:var(--bg-raised);font-size:12px;color:var(--text-dim)}
+.out-bar{display:flex;align-items:center;gap:8px;padding:5px 14px;border-bottom:1px solid var(--border-strong);cursor:pointer}
+.out-bar .clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.out-scroll{max-height:420px;overflow:auto}
+.ophead{display:flex;align-items:center;gap:8px;padding:6px 14px;background:var(--bg-inset);color:var(--text-dim);border-bottom:1px solid var(--border)}
+.ophead b{color:var(--text);font-weight:600}.ophead label{margin-left:auto;display:flex;gap:5px;align-items:center;font-size:12px}.ophead input{accent-color:var(--accent)}
+/* 操作记录行：时间 · 摘要 · 引用变化 · 撤销 */
+.op{display:grid;grid-template-columns:58px minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--border)}
+.op:hover{background:var(--bg-hover)}
+.op time{white-space:nowrap;color:var(--text-faint)}
+.op .sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.op .sum .faint{color:var(--text-faint)}
+.op .refs{grid-column:2;display:flex;gap:10px;align-items:center;min-width:0;overflow:hidden;white-space:nowrap;color:var(--text-dim)}
+.op .refs .arrow{color:var(--text-faint)}
+.op.failed .sum{color:var(--status-failed-fg)}
+.op.undone{opacity:.62}.op.undone .sum{text-decoration:line-through;color:var(--text-faint)}
+.op .act{grid-row:1/3;grid-column:3}
+.opdetails{grid-column:1/-1;padding:2px 0 4px 68px;color:var(--text-dim)}
+.opdetails table{border-collapse:collapse}.opdetails td{padding:1px 14px 1px 0;vertical-align:top}
+.opdetails tr.bad td{color:var(--status-failed-fg)}
+.cmdhead{padding:6px 14px;background:var(--bg-inset);border-bottom:1px solid var(--border);color:var(--text-dim)}
+.cmd{display:flex;align-items:center;gap:6px;padding:6px 14px;border-bottom:1px solid var(--border)}.cmd code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+/* ---------- 撤销确认框（与 gw-dialog 同规格：宽 440、圆角 10、内边距 14/16） ---------- */
+.dlg{width:440px;border:1px solid var(--border);border-radius:10px;background:var(--bg-raised);padding:14px 16px;box-shadow:var(--shadow-pop);position:relative}
+.dlg-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}.dlg-head b{font-size:14px}.dlg-head .x{margin-left:auto}
+.dlg-head svg{color:var(--accent)}.dlg-head.warn svg{color:var(--status-failed-fg)}
+.dlg-sub{color:var(--text-dim);margin:0 0 12px}
+.dlg-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.tbl{border:1px solid var(--border);border-radius:8px;overflow:hidden}.tbl table{width:100%;border-collapse:collapse}
+.tbl th{font-size:12px;font-weight:600;color:var(--text-faint);text-align:left;padding:6px 10px;background:var(--bg-inset);border-bottom:1px solid var(--border)}
+.tbl td{padding:5px 10px;border-bottom:1px solid var(--border);vertical-align:middle}.tbl tr:last-child td{border-bottom:0}
+.tbl td:first-child{color:var(--text)}.tbl td.now{color:var(--text-faint)}
+.tbl tr.conflict td{background:color-mix(in srgb,var(--status-failed-fg) 8%,transparent)}
+.tbl tr.conflict td:first-child{box-shadow:inset 3px 0 0 var(--status-failed-fg)}
+.warn{display:flex;gap:8px;align-items:flex-start;margin:10px 0 0;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--text-dim);
+  background:color-mix(in srgb,var(--status-failed-fg) 8%,transparent);box-shadow:inset 3px 0 0 color-mix(in srgb,var(--status-failed-fg) 55%,transparent)}
+.warn i{color:var(--status-failed-fg);font-style:normal;flex:none}
+.note{display:flex;gap:8px;align-items:flex-start;margin:10px 0 0;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--text-dim);background:var(--bg-inset)}
+.note i{color:var(--accent);font-style:normal;flex:none}
+/* ---------- Toast（ui.toast） ---------- */
+.toast{display:inline-flex;gap:8px;align-items:center;padding:8px 14px;border-radius:8px;background:var(--bg-raised);border:1px solid var(--border);box-shadow:0 8px 24px rgba(0,0,0,.28);font-size:12px}
+.legend{display:flex;gap:14px;padding:6px 12px;font-size:12px;color:var(--text-dim);flex-wrap:wrap}
+</style>
+
+<h2 style="margin:16px 18px 0">A · Output 抽屉展开态：命令日志之上新增「操作记录」区（可撤销操作 + 撤销入口）</h2>
+<section class="panel">
+  <div class="stage" style="flex-direction:column;gap:18px">
+    <div class="out" role="region" aria-label="命令日志">
+      <div class="out-bar" aria-expanded="true">
+        <span class="good">✓</span><code class="clip mono">git commit -m "fix: 登录超时"</code><span>· 12 ms</span><span class="faint">⌄</span>
+        <span class="end"></span><button class="btn-sm">复制日志</button><button class="btn-sm">打开备份补丁目录</button>
+      </div>
+      <div class="out-scroll">
+        <!-- 操作记录区：仅列经工作台执行的写操作，最新在前；不可撤销的也列出但置灰并说明原因 -->
+        <div class="ophead"><b>操作记录</b><span>可撤销 3</span><span class="faint">· 最多保留 200 条</span>
+          <label><input type="checkbox"> 只看可撤销</label></div>
+        <div class="op" role="listitem">
+          <time>14:32:05</time>
+          <span class="sum">提交 · <span class="mono">main</span></span>
+          <span class="act"><button class="btn-sm">撤销</button></span>
+          <span class="refs"><span class="mono">heads/main</span><span class="mono sha">a1b2c3d</span><span class="arrow">→</span><span class="mono sha b">e4f5a6</span></span>
+        </div>
+        <div class="op" role="listitem">
+          <time>14:30:12</time>
+          <span class="sum">删除分支 · <span class="mono">feat/login</span></span>
+          <span class="act"><button class="btn-sm">撤销</button></span>
+          <span class="refs"><span class="mono">heads/feat/login</span><span class="mono sha">9c8d7e6</span><span class="arrow">→</span><span class="bad">已删除</span><span class="pill">快照 9c8d7e6</span></span>
+        </div>
+        <div class="op" role="listitem">
+          <time>14:28:40</time>
+          <span class="sum">交互式变基 · <span class="mono">main</span> <span class="faint">· 3 个提交重写到 3f2e1d</span></span>
+          <span class="act"><button class="btn-sm">撤销</button></span>
+          <span class="refs"><span class="mono">heads/main</span><span class="mono sha">0aa11bb</span><span class="arrow">→</span><span class="mono sha b">a0f1e2</span><span class="pill">+2 个引用</span><span class="pill">快照 0aa11bb</span></span>
+          <!-- 点击行展开全部引用变化 -->
+          <div class="opdetails"><table aria-label="引用变化">
+            <tr><td class="mono">refs/heads/main</td><td class="mono sha">0aa11bb</td><td class="faint">→</td><td class="mono sha b">a0f1e2</td></tr>
+            <tr><td class="mono">refs/heads/fix/retry</td><td class="mono sha">c2b3a4</td><td class="faint">→</td><td class="mono sha b">d3c4b5</td></tr>
+            <tr><td class="mono">refs/heads/feat/login</td><td class="mono sha">e4f5a6</td><td class="faint">→</td><td class="mono sha b">f5a6b7</td></tr>
+          </table></div>
+        </div>
+        <div class="op undone" role="listitem">
+          <time>14:25:02</time>
+          <span class="sum">重置分支 · <span class="mono">main</span> → <span class="mono">3f2e1d</span> <span class="faint">(hard)</span></span>
+          <span class="act"><span class="pill undo">已撤销 14:26:30</span></span>
+          <span class="refs"><span class="mono">heads/main</span><span class="mono sha">b1a2f3</span><span class="arrow">→</span><span class="mono sha">3f2e1d</span></span>
+        </div>
+        <div class="op failed" role="listitem">
+          <time>14:22:48</time>
+          <span class="sum">推送 · <span class="mono">main</span> <span class="bad">失败</span></span>
+          <span class="act"></span>
+          <span class="refs"><span class="faint">操作未成功，无需撤销</span></span>
+        </div>
+        <div class="op" role="listitem" aria-disabled="true">
+          <time>14:20:11</time>
+          <span class="sum">暂存 · 2 个文件</span>
+          <span class="act"></span>
+          <span class="refs"><span class="faint">没有引用变化，不可撤销（可在工作区取消暂存）</span></span>
+        </div>
+        <div class="op" role="listitem" aria-disabled="true">
+          <time>14:18:03</time>
+          <span class="sum">贮藏 · <span class="mono">stash@{0}</span></span>
+          <span class="act"></span>
+          <span class="refs"><span class="faint">旧提交已不可访问，无法撤销</span></span>
+        </div>
+        <!-- 既有命令日志列表保持不变，位于操作记录之下 -->
+        <div class="cmdhead">命令日志</div>
+        <div class="cmd"><time class="faint">14:32:05</time><span class="good">✓</span><code class="mono">git commit -m "fix: 登录超时"</code><span class="end faint">12 ms</span></div>
+        <div class="cmd"><time class="faint">14:30:12</time><span class="good">✓</span><code class="mono">git branch -D feat/login</code><span class="end faint">9 ms</span></div>
+        <div class="cmd"><time class="faint">14:30:12</time><span class="good">✓</span><code class="mono">git update-ref refs/agentdeck/oplog/o_7f3e 9c8d7e6</code><span class="end faint">6 ms</span></div>
+      </div>
+    </div>
+    <div class="legend">折叠态（抽屉未展开）顶栏仍只显示最新一条命令；「操作记录」仅在展开后出现。每行：<b>时间</b> · <b>summary</b> · 引用变化（before → after，短 SHA 取 7 位）· 行尾「撤销」。已撤销的行置灰加删除线并换成「已撤销」胶囊；不可撤销的行用浅色说明原因、不出按钮。<b>snapshotRef</b> 存在时显示「快照」胶囊，提示旧提交一定找得回。</div>
+  </div>
+</section>
+
+<h2>B · 撤销确认框（点击「撤销」后弹出；列出将恢复的引用与旧值校验规则）</h2>
+<section class="panel"><div class="stage">
+  <!-- B1 工作区干净：引用 + 文件一并恢复 -->
+  <div class="dlg" role="dialog" aria-labelledby="u1">
+    <div class="dlg-head"><b id="u1">撤销：删除分支 · feat/login</b><button class="ghost x" aria-label="关闭">✕</button></div>
+    <p class="dlg-sub">把下面 1 个引用恢复到这次操作之前的值。每个引用都带旧值校验：只要有一个已被改动，就整体放弃，不会强制覆盖。</p>
+    <div class="tbl"><table aria-label="将恢复的引用">
+      <thead><tr><th>引用</th><th>现在</th><th>恢复为</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">refs/heads/feat/login</td><td class="mono now">已删除</td><td class="mono sha b">9c8d7e6 <span class="good">✓ 可访问</span></td></tr>
+      </tbody></table></div>
+    <div class="note"><i>✓</i><span>工作区干净：引用恢复后，当前分支的文件内容也会一并回到操作前的状态。</span></div>
+    <div class="dlg-foot"><button>取消</button><button class="primary">撤销此操作</button></div>
+  </div>
+
+  <div style="display:flex;flex-direction:column;gap:14px;max-width:440px">
+    <!-- B2 工作区不干净：只恢复引用，文件不动 -->
+    <div class="dlg" role="dialog" aria-labelledby="u2">
+      <div class="dlg-head warn"><b id="u2">撤销：交互式变基 · main</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub">把下面 3 个引用恢复到这次操作之前的值。</p>
+      <div class="tbl"><table aria-label="将恢复的引用">
+        <thead><tr><th>引用</th><th>现在</th><th>恢复为</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">HEAD</td><td class="mono sha">a0f1e2</td><td class="mono sha b">0aa11bb</td></tr>
+          <tr><td class="mono">refs/heads/main</td><td class="mono sha">a0f1e2</td><td class="mono sha b">0aa11bb</td></tr>
+          <tr><td class="mono">refs/heads/fix/retry</td><td class="mono sha">d3c4b5</td><td class="mono sha b">c2b3a4</td></tr>
+          <tr><td class="mono">refs/heads/feat/login</td><td class="mono sha">f5a6b7</td><td class="mono sha b">e4f5a6</td></tr>
+        </tbody></table></div>
+      <div class="warn"><i>⚠</i><span>工作区有 2 个未提交改动：撤销只恢复引用，不会改动任何文件。需要同步内容时，请在撤销后手动「重置 / 检出」。</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">仅恢复引用</button></div>
+    </div>
+
+    <!-- B3 旧值校验失败（stale-ref + undoConflicts）：整体拒绝，列出冲突引用，只能关闭 -->
+    <div class="dlg" role="alertdialog" aria-labelledby="u3">
+      <div class="dlg-head warn"><b id="u3">无法撤销：重置分支 · main</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub">有引用在这之后被改动过，恢复会覆盖新的提交。已整体放弃，没有任何引用被改动。</p>
+      <div class="tbl"><table aria-label="冲突的引用">
+        <thead><tr><th>引用</th><th>记录的值</th><th>当前值</th></tr></thead>
+        <tbody>
+          <tr class="conflict"><td class="mono">refs/heads/main</td><td class="mono sha">3f2e1d</td><td class="mono bad">c9d0e1 ≠</td></tr>
+        </tbody></table></div>
+      <div class="dlg-foot"><button>关闭</button></div>
+    </div>
+
+    <!-- B4 成功反馈：toast，不弹框；对应行变为「已撤销」 -->
+    <div class="toast" role="status"><span class="good">✓</span>已撤销：删除分支 · feat/login · 1 个引用已恢复</div>
+    <div class="toast" role="status"><span class="good">✓</span>已撤销：交互式变基 · main · 3 个引用已恢复，文件未改动</div>
+  </div>
+</div>
+<div class="legend">确认框宽 440，标题带操作 summary。表格三列：引用 · 现在 · 恢复为。<b>干净</b> → 蓝色提示「文件一并恢复」+ 主按钮「撤销此操作」；<b>不干净</b> → 红色警示「只恢复引用」+ 主按钮改文案「仅恢复引用」；<b>旧值不符</b> → 红色警示 + 冲突行左侧红条 + 只留「关闭」。成功后只弹 toast，行内置灰胶囊「已撤销 时间」，撤销本身作为一条新记录出现在列表顶部（reason=op-undo，可再次撤销 = 重做）。</div>
+</section>

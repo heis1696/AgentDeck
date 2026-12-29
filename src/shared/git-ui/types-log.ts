@@ -1,5 +1,6 @@
 // 提交日志与引用的接口类型：log 请求/数据、提交详情、分支/标签/stash 及其操作入参。
 
+import type { GitBaseBranch } from './types-restack'
 import type { GitConflictKind, GitBranchSummary, GitUiDiffData } from './types-status'
 
 /* ============================================================
@@ -38,13 +39,26 @@ export interface GitLogRequest {
   scope?: 'all' | 'primary' | 'current' | string
   /** 首屏返回的提交 tip SHA 快照，用于翻页期间固定拓扑序列不漂移 */
   snapshotTips?: string[]
-  /** 按提交信息 / Hash / 作者 / Ref 关键词筛选 */
+  /** 搜索词（下沉到 git）：message 模式按提交说明 ∪ 作者匹配（--grep / --author，字面量、默认忽略大小写）；content 模式按改动内容匹配（-S：增删了该字符串的提交）。query 为 7–64 位十六进制时始终按 Hash 前缀精确匹配 */
   query?: string
+  /** 搜索模式，默认 'message'；见 query */
+  searchMode?: GitLogSearchMode
+  /** query 按扩展正则解释：message → --grep -E；content → --pickaxe-regex */
+  regex?: boolean
+  /** 大小写敏感（默认忽略大小写）；content 模式下无效（-S 不支持忽略大小写） */
+  caseSensitive?: boolean
+  /** 提交日期下界（ISO：YYYY-MM-DD 或完整时间戳，含）→ --since */
+  since?: string
+  /** 提交日期上界（ISO，不含）→ --until */
+  until?: string
   author?: string
+  /** 按提交者名称/邮箱匹配（字面量、忽略大小写）→ --committer */
+  committer?: string
   path?: string
   /** 配合 path 使用：是否启用 --follow 追踪文件重命名历史（传入 path 时默认 true） */
   follow?: boolean
 }
+export type GitLogSearchMode = 'message' | 'content'
 export interface GitLogData {
   commits: GitLogCommit[]
   hasMore: boolean
@@ -98,6 +112,8 @@ export interface GitRefsData {
   remoteBranches: GitRemoteBranchSummary[]
   tags: GitTagSummary[]
   stashes: GitStashEntry[]
+  /** 仓库默认/基础分支探测结果（孤儿分支判定与 Restack 的默认目标）；探测不到时省略 */
+  baseBranch?: GitBaseBranch
 }
 export type GitBranchOpInput =
   | { dir: string; op: 'create'; name: string; startPoint?: string; checkout?: boolean; expectedHeadSha?: string; expectedBranch?: string }

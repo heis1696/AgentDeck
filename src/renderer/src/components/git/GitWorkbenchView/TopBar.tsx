@@ -1,6 +1,6 @@
 // 顶栏：仓库与分支切换、远端同步、分支与贮藏、仓库工具按钮。
 import type { MouseEvent } from 'react'
-import { Archive, ArrowDownToLine, ArrowDownUp, ArrowUpFromLine, ChevronDown, FolderPlus, GitBranch, GitBranchPlus, GitMerge, KeyRound, LayoutGrid, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, SquareTerminal } from 'lucide-react'
+import { Archive, ArrowDownToLine, ArrowDownUp, ArrowUpFromLine, ChevronDown, FolderGit2, FolderPlus, GitBranch, GitBranchPlus, GitMerge, KeyRound, LayoutGrid, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, SquareTerminal } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitOutputEntry, GitPullMode, GitRepoSummaryItem, GitSyncInput, GitWorkbenchStatus } from '../../../../../shared/git-ui'
 import type { useRepoRefs } from '../GitRepoSidebar'
 import { GitToolButton } from '../GitToolButton'
@@ -8,7 +8,7 @@ import { GitTooltip } from '../GitTooltip'
 import type { useRepoCommands } from '../useRepoCommands'
 import { PULL_STRATEGY_LABEL } from './model'
 
-export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos, status, openBranchQuickMenu, pullMode, autoResolveConflict, disabled, sync, openSyncMenu, mergeDisabled, openMerge, commands, refs, openStashMenu, pending, showDeliveries, multiRepoOpen, setMultiRepoOpen, addRepo, setVaultOpen, refreshAll, output, toggle, entries }: {
+export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos, status, openBranchQuickMenu, pullMode, autoResolveConflict, disabled, sync, openSyncMenu, mergeDisabled, openMerge, commands, refs, openStashMenu, openWorktrees, worktreeCount, pending, showDeliveries, multiRepoOpen, setMultiRepoOpen, addRepo, setVaultOpen, refreshAll, output, toggle, entries }: {
   showNavigation: boolean
   busy: boolean
   toggleSidebar: () => void
@@ -27,6 +27,8 @@ export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos
   commands: Pick<ReturnType<typeof useRepoCommands>, 'createBranch'>
   refs: Pick<ReturnType<typeof useRepoRefs>, 'stashes'>
   openStashMenu: (event: MouseEvent) => void
+  openWorktrees?: () => void
+  worktreeCount?: number
   pending: GitIntegrationWorktreeItem[]
   showDeliveries: () => void
   multiRepoOpen: boolean
@@ -84,6 +86,9 @@ export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos
       <GitToolButton icon={GitBranchPlus} label="新建分支" tone="branch" collapsible tip="新建分支" desc="基于当前提交创建一个新的本地分支" disabled={disabled} onClick={() => commands.createBranch()} />
       <GitToolButton icon={Archive} label="贮藏" tone="stash" collapsible menu tip="贮藏 (Stash)" desc="把当前未提交的改动临时存起来，切分支或拉代码后再恢复"
         count={refs.stashes.length || undefined} disabled={disabled} onClick={openStashMenu} />
+      {openWorktrees && <GitToolButton icon={FolderGit2} label="工作树" tone="branch" collapsible tip="工作树 (Worktree)"
+        desc="查看、添加、移除同一仓库的多个检出目录，并快速跳转" count={worktreeCount && worktreeCount > 1 ? worktreeCount : undefined}
+        disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={openWorktrees} />}
     </div>
     {!!pending.length && <>
       <div className="gw-sep" />

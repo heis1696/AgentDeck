@@ -122,6 +122,33 @@ export type {
   GitMergePreviewOutcome,
   GitMergePreviewData,
 } from './git-ui/types-log'
+export type {
+  GitOpLogRefChange,
+  GitOpLogEntry,
+  GitOpLogData,
+  GitOpUndoInput,
+  GitOpUndoData,
+  GitOpUndoConflict,
+} from './git-ui/types-oplog'
+export type { GitLogSearchMode } from './git-ui/types-log'
+export type {
+  GitBaseBranch,
+  GitBaseBranchSource,
+  GitRestackPlanRequest,
+  GitRestackPlanCommit,
+  GitRestackPlanData,
+  GitRestackInput,
+  GitRestackData,
+} from './git-ui/types-restack'
+export type {
+  GitWorktreeKind,
+  GitWorktreeItem,
+  GitWorktreeListData,
+  GitWorktreeOpInput,
+  GitWorktreeOpData,
+} from './git-ui/types-worktree'
+export { GIT_UI_ERROR_CODES, GIT_UI_ERROR_META, describeGitUiError, classifyGitStderr } from './git-ui/errors'
+export type { GitUiErrorKind, GitUiErrorMeta, GitStderrClassification } from './git-ui/errors'
 export { parseGitBlamePorcelain } from './git-ui/blame'
 export type { GitBlameRequest, GitBlameLine, GitBlameData } from './git-ui/blame'
 export {

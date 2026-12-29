@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Archive, ArchiveRestore, ChevronRight, CircleCheck, CircleX, Copy, ExternalLink, Eye, GitBranch, GitBranchPlus, GitCompareArrows, GitMerge, GitPullRequestArrow, Globe, Layers, Lock, type LucideIcon, PackageOpen, PencilLine, Tag, Trash2 } from 'lucide-react'
-import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import type { GitIntegrationWorktreeItem, GitMergePreviewData, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { ui } from '../../ui/interaction-center'
 import { expectedRevision, showError, type GitActions } from './controls'
 import {
   canCleanupDeliveryTarget,
@@ -14,7 +15,9 @@ import {
   type DeliveryGroup
 } from './deliveryReview'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
+import { formatFileConfirmBody } from './gitFileActions'
 import { GitTooltip } from './GitTooltip'
+import { describeBaseBranchSource, setBaseBranchOverride, useBaseBranch } from './GitRestackDialog'
 import { useBatchClean } from './useBatchClean'
 import type { useRepoCommands } from './useRepoCommands'
 
@@ -36,7 +39,8 @@ export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus, revis
   }, [api, repoDir, revision])
   return {
     localBranches: refs?.localBranches ?? status?.branches ?? [], remoteBranches: refs?.remoteBranches ?? [],
-    tags: refs?.tags ?? [], stashes: refs?.stashes ?? []
+    tags: refs?.tags ?? [], stashes: refs?.stashes ?? [],
+    ...(refs?.baseBranch ? { baseBranch: refs.baseBranch } : {})
   }
 }
 
@@ -63,6 +67,7 @@ interface Props {
   onRequestDismiss?: (item: GitIntegrationWorktreeItem, defaultCleanup?: boolean) => void
   onBatchCleaned?: (cleanedKeys: string[]) => void
   onCompareWithCurrent?: (targetRef: string) => void
+  onRestack?: (branch: string, chooseOnto?: boolean) => void
   actions: GitActions
   commands: ReturnType<typeof useRepoCommands>
   refs: GitRefsData
@@ -70,17 +75,38 @@ interface Props {
 }
 
 export function GitRepoSidebar({
-  status, items, active, reviewing, onReview, onRequestDismiss, onBatchCleaned, onCompareWithCurrent,
+  status, items, active, reviewing, onReview, onRequestDismiss, onBatchCleaned, onCompareWithCurrent, onRestack,
   actions, refs, commands, width
 }: Props) {
   const { open, menu } = useGitMenu(actions.busy)
   const { api, run, confirm } = actions
   const disabled = actions.busy || status?.ownership !== 'writable-main'
+  const repoDir = status?.repoDir || status?.dir || ''
   const head = { dir: status?.dir || '', ...expectedRevision(status) }
+  const { detectedBase, effectiveBase, isOverridden } = useBaseBranch(repoDir, refs)
+  const restackSupported = typeof api.restackPlan === 'function'
   const [query, setQuery] = useState('')
+  const [healthFilter, setHealthFilter] = useState<'merged' | 'gone' | null>(null)
+  useEffect(() => { setHealthFilter(null) }, [repoDir])
   const keyword = query.trim().toLowerCase()
   const matches = (value: string) => value.toLowerCase().includes(keyword)
-  const localBranches = refs.localBranches.filter(branch => matches(branch.name))
+  const mergedBranches = refs.localBranches.filter(branch => Boolean(branch.mergedInto))
+  const goneBranches = refs.localBranches.filter(branch => Boolean(branch.upstreamGone))
+  const behindBranches = refs.localBranches.filter(branch => !branch.mergedInto && typeof branch.behindBase === 'number' && branch.behindBase > 0)
+  const mergedCount = mergedBranches.length
+  const goneCount = goneBranches.length
+  const activeHealthFilter = healthFilter === 'merged' && mergedCount > 0
+    ? 'merged'
+    : healthFilter === 'gone' && goneCount > 0
+      ? 'gone'
+      : null
+  const showHealthBar = mergedCount > 0 || goneCount > 0 || behindBranches.length > 0 || isOverridden
+  const keywordLocalBranches = refs.localBranches.filter(branch => matches(branch.name))
+  const localBranches = activeHealthFilter === 'merged'
+    ? keywordLocalBranches.filter(branch => Boolean(branch.mergedInto))
+    : activeHealthFilter === 'gone'
+      ? keywordLocalBranches.filter(branch => Boolean(branch.upstreamGone))
+      : keywordLocalBranches
   const remoteBranches = refs.remoteBranches.filter(branch => matches(branch.name))
   const tags = refs.tags.filter(tag => matches(tag.name))
   const stashes = refs.stashes.filter(stash => matches(`${stash.ref} ${stash.message}`))
@@ -106,11 +132,71 @@ export function GitRepoSidebar({
     await run(() => api.branchOp({ ...head, op: 'checkout', name, createLocal }), { label: `正在切换到分支 ${createLocal || name}…` })
   }
 
+  async function checkoutAndRestack(name: string) {
+    if (disabled || !status || !effectiveBase) return
+    if (!await actions.confirmIfActive('切换并 Restack？', `先切换到分支 ${name}，然后打开 Restack 确认框（目标基底：${effectiveBase.name}）。`, '切换')) return
+    const result = await run(() => api.branchOp({ ...head, op: 'checkout', name }), { label: `正在切换到分支 ${name}…` })
+    if (result) onRestack?.(name)
+  }
+
+  function basePickerMenu(): GitMenuItem[] {
+    const autoSource = detectedBase ? describeBaseBranchSource(detectedBase.source) : '无'
+    const menuItems: GitMenuItem[] = [
+      { heading: '选择基础分支（用于 Restack）' },
+      ...refs.localBranches.map(branch => ({
+        icon: GitBranch,
+        label: branch.name,
+        checked: effectiveBase?.name === branch.name,
+        meta: branch.sha ? branch.sha.slice(0, 7) : undefined,
+        title: detectedBase?.name === branch.name ? `自动探测（${autoSource}）` : undefined,
+        action: () => setBaseBranchOverride(repoDir, branch.name)
+      }))
+    ]
+    if (isOverridden && detectedBase) {
+      menuItems.push(
+        { divider: true },
+        {
+          label: `恢复自动探测（${detectedBase.name}）`,
+          title: `探测来源：${autoSource}`,
+          action: () => setBaseBranchOverride(repoDir, null)
+        }
+      )
+    }
+    return menuItems
+  }
+
   async function integrate(op: 'merge' | 'rebase', name: string, refKind: 'local' | 'remote') {
+    if (disabled || !status) return
     const label = op === 'merge' ? '合并' : '变基'
-    if (!await confirm(`${label}分支？`, op === 'merge' ? `将 ${name} 合并到 ${status?.branch}。` : `将 ${status?.branch} 变基到 ${name}，将重写提交历史。`, label)) return
     const expectedSourceSha = (refKind === 'local' ? refs.localBranches : refs.remoteBranches).find(branch => branch.name === name)?.sha
-    await run(() => api.branchOp({ ...head, op, name, refKind, ...(op === 'merge' ? { expectedSourceSha } : {}) }), { label: `正在${label}分支 ${name}…` })
+    let preview: GitMergePreviewData | undefined
+    let unknownReason: string | undefined
+    if (typeof api.mergePreview === 'function') {
+      try {
+        const result = await api.mergePreview({ dir: head.dir, source: name, refKind, mode: op })
+        if (!result.ok) unknownReason = result.error || '无法获取预检结果'
+        else if ((head.expectedHeadSha && result.data.headSha !== head.expectedHeadSha) ||
+          (expectedSourceSha && result.data.sourceSha !== expectedSourceSha)) unknownReason = '提交已变化，无法确认预检结果'
+        else preview = result.data
+      } catch { unknownReason = '无法获取预检结果' }
+    }
+    if (preview?.outcome === 'merged') { ui.toast.info('来源已合入当前分支'); return }
+    if (preview?.outcome === 'up-to-date') { ui.toast.info('当前分支已包含来源，无需变基'); return }
+
+    let body = op === 'merge' ? `将 ${name} 合并到 ${status.branch}。` : `将 ${status.branch} 变基到 ${name}，将重写提交历史。`
+    if (preview?.outcome === 'conflict') {
+      const description = op === 'rebase' ? '预检：按分支净变更近似，变基可能产生冲突' : '预检：合并会产生冲突'
+      body += `\n${formatFileConfirmBody(description, preview.conflictFiles, preview.conflictFiles.length)}\n仍要${label}的话，冲突可以手工解决，也可以在冲突区派 Agent 处理。`
+    } else if (preview?.outcome === 'clean') {
+      body += op === 'merge' ? '\n预检：可以干净合并' : '\n预检：按分支净变更近似，未发现冲突'
+    } else if (preview?.outcome === 'unknown' || unknownReason) {
+      body += `\n预检：${preview?.reason || unknownReason || '无法可靠模拟'}`
+    }
+    if (!await confirm(`${label}分支？`, body, preview?.outcome === 'conflict' ? `仍然${label}` : label)) return
+    const sourceRevision = op === 'merge' || typeof api.mergePreview === 'function'
+      ? { expectedSourceSha: expectedSourceSha ?? preview?.sourceSha }
+      : {}
+    await run(() => api.branchOp({ ...head, op, name, refKind, ...sourceRevision }), { label: `正在${label}分支 ${name}…` })
   }
 
   async function removeIntegrationBranch(item: GitIntegrationWorktreeItem) {
@@ -216,32 +302,130 @@ export function GitRepoSidebar({
     </button>
   }
 
-  function localBranchMenu(name: string, current: boolean, checkedOutWorktree?: string): GitMenuItem[] {
+  function localBranchMenu(branch: GitRefsData['localBranches'][number], current: boolean): GitMenuItem[] {
+    const { name, checkedOutWorktree, mergedInto, behindBase } = branch
     const occupiedHint = checkedOutWorktree ? `正被其他工作树占用 (${checkedOutWorktree})，暂不可切换或删除` : undefined
+    const baseName = effectiveBase?.name
+    const hasBase = Boolean(baseName && effectiveBase?.source !== 'none')
+    const behindCount = !mergedInto && typeof behindBase === 'number' && behindBase > 0 ? behindBase : 0
+    const sameBaseNoRemote = baseName === name && (!effectiveBase?.upstreamSha || effectiveBase.upstreamSha === effectiveBase.sha)
+    const restackItems: GitMenuItem[] = restackSupported && hasBase
+      ? (current
+        ? [
+          {
+            icon: GitPullRequestArrow,
+            label: `Restack 到最新 ${baseName}…`,
+            meta: behindCount > 0 ? `↓${behindCount}` : undefined,
+            title: sameBaseNoRemote ? `当前已是基础分支 ${baseName}` : `将当前分支重放到最新 ${baseName} 之上`,
+            disabled: disabled || !!status?.conflictKind || status?.unborn || sameBaseNoRemote,
+            action: () => onRestack?.(name)
+          },
+          {
+            icon: GitPullRequestArrow,
+            label: 'Restack 到…',
+            meta: '选择基底',
+            title: '选择其他本地或远端分支作为新基底',
+            disabled: disabled || !!status?.conflictKind || status?.unborn,
+            action: () => onRestack?.(name, true)
+          }
+        ]
+        : [
+          {
+            icon: GitPullRequestArrow,
+            label: `切换并 Restack 到最新 ${baseName}…`,
+            meta: behindCount > 0 ? `↓${behindCount}` : undefined,
+            title: occupiedHint || `先切换到 ${name}，再将其提交重放到最新 ${baseName} 之上`,
+            disabled: disabled || !!checkedOutWorktree || !!status?.conflictKind || sameBaseNoRemote,
+            action: () => void checkoutAndRestack(name)
+          }
+        ])
+      : []
+
     return [
       { icon: GitBranch, label: `切换到 ${name}`, title: occupiedHint || '检出并切换到此本地分支 (Checkout)', disabled: disabled || current || !!checkedOutWorktree, action: () => void checkout(name) },
       { icon: GitBranchPlus, label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
       ...(onCompareWithCurrent ? [{ icon: GitCompareArrows, label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
-      ...integrations(name, 'local', current), { divider: true },
+      ...integrations(name, 'local', current),
+      ...restackItems,
+      { divider: true },
       { icon: PencilLine, label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
       { icon: Trash2, label: `删除分支 ${name}`, title: occupiedHint, disabled: disabled || current || !!checkedOutWorktree, danger: true, action: () => void removeBranch(name) }
     ]
   }
 
-  function renderLocalBranch({ name, ahead, behind, checkedOutWorktree }: GitRefsData['localBranches'][number]) {
+  function renderLocalBranch(branch: GitRefsData['localBranches'][number]) {
+    const { name, ahead, behind, checkedOutWorktree, mergedInto, upstreamGone, behindBase } = branch
     const current = !status?.detached && status?.branch === name
-    const itemsMenu = () => localBranchMenu(name, current, checkedOutWorktree)
-    return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current}
+    const itemsMenu = () => localBranchMenu(branch, current)
+    const isMerged = Boolean(mergedInto)
+    const isGone = Boolean(upstreamGone)
+    const behindCount = !isMerged && typeof behindBase === 'number' && behindBase > 0 ? behindBase : 0
+    const showRestackBtn = current && behindCount > 0 && restackSupported && Boolean(effectiveBase?.name) && effectiveBase?.name !== name
+    const showDeleteBtn = !current && isMerged
+
+    const mergedTitle = isOverridden && effectiveBase
+      ? `已完整并入 ${mergedInto}（主进程基于 ${detectedBase?.name || mergedInto} 探测，已改选为 ${effectiveBase.name} 时未重算），可安全删除`
+      : `已完整并入 ${mergedInto}，可安全删除`
+    const goneTitle = branch.upstream
+      ? `上游 ${branch.upstream} 已在远端删除（fetch --prune 后）`
+      : '上游跟踪分支已在远端删除（fetch --prune 后）'
+    const behindTitle = isOverridden && effectiveBase
+      ? `相对主进程探测的基础分支 ${detectedBase?.name || '原基础分支'} 落后 ${behindCount} 个提交（已改选基础分支为 ${effectiveBase.name}，落后数未重算）`
+      : current && effectiveBase?.name
+        ? `相对基础分支 ${effectiveBase.name} 落后 ${behindCount} 个提交：可 Restack 接到最新 ${effectiveBase.name}`
+        : `相对基础分支 ${effectiveBase?.name || detectedBase?.name || ''} 落后 ${behindCount} 个提交`
+
+    return <div
+      key={name}
+      role="button"
+      tabIndex={0}
+      className={`gw-tree-item gw-branch-row${current ? ' active' : ''}`}
+      aria-current={current || undefined}
       title={checkedOutWorktree ? `${name}（正被其他工作树占用：${checkedOutWorktree}）` : `${name}（单击打开操作菜单，双击快速切换）`}
       onClick={event => open(event, itemsMenu(), { describe: true })}
       onDoubleClick={() => !current && !disabled && !checkedOutWorktree && void checkout(name)}
-      onContextMenu={event => open(event, itemsMenu(), { describe: true })}>
+      onContextMenu={event => open(event, itemsMenu(), { describe: true })}
+      onKeyDown={event => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          event.currentTarget.click()
+        }
+      }}
+    >
       {checkedOutWorktree ? <Lock className="gw-tree-item-icon" size={13} aria-hidden="true" /> : <GitBranch className="gw-tree-item-icon" size={13} aria-hidden="true" />}
       <span className="gw-clip">{name}</span>
+      {isMerged && <span className="gw-pill gw-pill-ok gw-branch-flag" title={mergedTitle}>已并入</span>}
+      {isGone && <span className="gw-pill gw-pill-warn gw-branch-flag" title={goneTitle}>上游已删</span>}
+      {behindCount > 0 && <span className="gw-pill gw-pill-accent gw-branch-flag" title={behindTitle}>{`落后 ↓${behindCount}`}</span>}
+      {showRestackBtn && (
+        <button
+          type="button"
+          className="gw-btn gw-btn-sm gw-branch-restack"
+          disabled={disabled || !!status?.conflictKind || status?.unborn}
+          title={`Restack：把本分支的提交重放到最新 ${effectiveBase!.name} 之上`}
+          onClick={event => { event.stopPropagation(); onRestack?.(name) }}
+          onDoubleClick={event => event.stopPropagation()}
+        >
+          Restack
+        </button>
+      )}
+      {showDeleteBtn && (
+        <button
+          type="button"
+          className="gw-btn gw-btn-sm gw-btn-ghost gw-branch-del"
+          disabled={disabled || !!checkedOutWorktree}
+          title={checkedOutWorktree ? `正被其他工作树占用 (${checkedOutWorktree})，暂不可删除` : '删除分支'}
+          onClick={event => { event.stopPropagation(); void removeBranch(name) }}
+          onDoubleClick={event => event.stopPropagation()}
+        >
+          删除
+        </button>
+      )}
       {current && <span className="gw-tree-current">当前</span>}
-      {!current && !checkedOutWorktree && <span className="gw-tree-switch-hint" aria-hidden="true">操作</span>}
+      {!current && !checkedOutWorktree && !showDeleteBtn && <span className="gw-tree-switch-hint" aria-hidden="true">操作</span>}
       {(ahead > 0 || behind > 0) && <span className="meta">{ahead > 0 ? `↑${ahead}` : ''}{ahead > 0 && behind > 0 ? ' ' : ''}{behind > 0 ? `↓${behind}` : ''}</span>}
-    </button>
+    </div>
   }
 
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
@@ -313,10 +497,60 @@ export function GitRepoSidebar({
         </div>
       )}
     </Group>
-    <Group title="本地分支" desc="本机已有的分支，单击打开操作菜单，双击快速切换" count={localBranches.length} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支" defaultOpen>
+    <Group title="本地分支" desc="本机已有的分支，单击打开操作菜单，双击快速切换" count={localBranches.length} hasContent={localBranches.length > 0 || showHealthBar} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支" defaultOpen>
+      {showHealthBar && (() => {
+        const mergedLabel = mergedBranches[0]?.mergedInto || detectedBase?.name || effectiveBase?.name || '基础分支'
+        const autoSourceLabel = detectedBase ? describeBaseBranchSource(detectedBase.source) : '无'
+        const baseTitle = isOverridden
+          ? `基础分支探测来源：手动指定（点击改选；自动探测：${autoSourceLabel}）`
+          : `基础分支探测来源：${autoSourceLabel}（点击改选基础分支）`
+        return (
+          <div className="gw-tree-health" role="group" aria-label="分支体检">
+            {mergedCount > 0 && (
+              <button
+                type="button"
+                className={`gw-pill gw-pill-ok${activeHealthFilter === 'merged' ? ' is-active' : ''}`}
+                aria-pressed={activeHealthFilter === 'merged'}
+                title={activeHealthFilter === 'merged'
+                  ? '点击取消筛选，显示全部分支'
+                  : isOverridden && effectiveBase && mergedLabel !== effectiveBase.name
+                    ? `点击只看已并入 ${mergedLabel} 的分支（主进程基于 ${mergedLabel} 探测）`
+                    : `点击只看已并入 ${mergedLabel} 的分支`}
+                onClick={() => setHealthFilter(cur => (cur === 'merged' ? null : 'merged'))}
+              >
+                {`已并入 ${mergedLabel} · ${mergedCount}`}
+              </button>
+            )}
+            {goneCount > 0 && (
+              <button
+                type="button"
+                className={`gw-pill gw-pill-warn${activeHealthFilter === 'gone' ? ' is-active' : ''}`}
+                aria-pressed={activeHealthFilter === 'gone'}
+                title={activeHealthFilter === 'gone' ? '点击取消筛选，显示全部分支' : '点击只看上游已删除的分支'}
+                onClick={() => setHealthFilter(cur => (cur === 'gone' ? null : 'gone'))}
+              >
+                {`上游已删 · ${goneCount}`}
+              </button>
+            )}
+            {effectiveBase && (
+              <button
+                type="button"
+                className="gw-pill gw-pill-muted"
+                title={baseTitle}
+                onClick={event => open(event, basePickerMenu(), { describe: true })}
+              >
+                {`基础分支 ${effectiveBase.name}`}
+              </button>
+            )}
+          </div>
+        )
+      })()}
+      {localBranches.length === 0 && showHealthBar && (
+        <div className="gw-tree-empty">{keyword || activeHealthFilter ? '无匹配分支' : '暂无本地分支'}</div>
+      )}
       {regularBranches.map(renderLocalBranch)}
       {autoBranches.length > 0 && (
-        <details className="gw-sub-tree">
+        <details className="gw-sub-tree" open={Boolean(activeHealthFilter) || undefined}>
           <summary className="gw-sub-tree-head" title="由 AgentDeck 任务自动创建的隔离/交付分支，默认折叠以免干扰常用分支">
             <ChevronRight className="gw-tree-chev" size={11} aria-hidden="true" />
             <span>Agent 自动分支</span>

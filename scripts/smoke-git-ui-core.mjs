@@ -148,7 +148,8 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 40)
+  // 钉住门面表面规模：新增 git-ui 通道时同步 +1（下一行的 deepEqual 负责逐条穷举）
+  assert.equal(invokes.length, 48)
   assert.ok(invokes.includes('git-ui:apply-delivery') && invokes.includes('git-ui:conflict-versions'))
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')

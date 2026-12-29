@@ -7,6 +7,7 @@ import { expectedRevision, showError, type GitActions } from '../controls'
 import { summarizeGitMessage } from '../gitFileActions'
 import type { useRepoCommands } from '../useRepoCommands'
 import { PULL_STRATEGY_LABEL } from './model'
+import { describePullPrecheck, runPullPrecheck } from './pullPrecheck'
 import { buildSyncInput, confirmForcePush, confirmPush, PUSH_BEHIND_PATTERN, shouldOpenAuthPrompt, type AuthPromptState, type SyncAuthOptions } from './syncModel'
 
 export function createGitSync({ api, dir, status, latestStatus, mounted, run, commands, pullMode, autoResolveConflict, setAuthPrompt, workingTree, choice, onOpenTask, dismiss }: {
@@ -45,8 +46,23 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
     }
   ): Promise<'ok' | 'failed' | 'pending'> {
     const strategy = options?.retry?.pullMode ?? pullMode
-    if (!options?.retry && !options?.skipConfirm && !await commands.confirmIfActive('拉取远端改动？', `拉取（${PULL_STRATEGY_LABEL[strategy]}）将更新当前分支和工作区。`, '拉取')) {
-      return 'failed'
+    const baseLine = `拉取（${PULL_STRATEGY_LABEL[strategy]}）将更新当前分支和工作区。`
+    if (!options?.retry && !options?.skipConfirm) {
+      // 预检基于本地已获取的远端记录，只在已知有新提交时发请求；预检失败不影响拉取，退回普通确认
+      let precheck: ReturnType<typeof describePullPrecheck> | undefined
+      try {
+        const basis = options?.expectedStatus ?? latestStatus.current
+        precheck = describePullPrecheck(await runPullPrecheck(api, {
+          dir, upstream: basis?.upstream, pullMode: strategy,
+          expectedHeadSha: basis?.headSha, ahead: basis?.ahead, behind: basis?.behind
+        }), { pullMode: strategy, ahead: basis?.ahead ?? 0, behind: basis?.behind ?? 0 })
+      } catch { /* 预检只是辅助，拿不到结果就按原样确认 */ }
+      if (precheck && !mounted.current) return 'failed'
+      // 预检判定会冲突（或仅快进遇到分叉）时必须让用户看到：confirmIfActive 在没有活动任务时直接放行不弹框
+      const ask = precheck?.confirmLabel === '仍然拉取' ? commands.confirm : commands.confirmIfActive
+      if (!await ask(precheck?.title ?? '拉取远端改动？', [baseLine, ...(precheck?.lines ?? [])].join('\n'), precheck?.confirmLabel ?? '拉取')) {
+        return 'failed'
+      }
     }
     const opId = crypto.randomUUID()
     const snapshot = options?.expectedStatus ?? latestStatus.current
@@ -202,7 +218,7 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
     const input = buildSyncInput(baseInput, options)
     const opLabel = prune ? '正在检查并清理远端分支…' : force ? '正在带保护强制推送…' : op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
     let pushRejectedBehind = false
-    let leaseRejected = false
+    let leaseRejection: string | undefined
     const result = await run(() => api.sync(input), {
       readOnly: op === 'fetch', refreshScope: 'full',
       label: opLabel,
@@ -218,9 +234,10 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
             authProviderHint: failed.authProviderHint,
             authError: failed.error
           })
-        } else if (force && failed.code === 'stale-ref') {
-          leaseRejected = true
-        } else if (op === 'push' && allowAutoPull && failed.code === 'git-failed' && PUSH_BEHIND_PATTERN.test(failed.error)) {
+        } else if (op === 'push' && (failed.syncReason === 'lease-rejected' || (force && failed.code === 'stale-ref'))) {
+          leaseRejection = failed.error
+        } else if (op === 'push' && allowAutoPull && failed.code === 'git-failed'
+          && (failed.syncReason === 'remote-ahead' || (failed.syncReason === undefined && PUSH_BEHIND_PATTERN.test(failed.error)))) {
           pushRejectedBehind = true
         } else if ((force || prune) && failed.code !== 'cancelled' && failed.code !== 'stale-ref') {
           ui.toast.error(failed.error)
@@ -231,7 +248,7 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
       notifySyncSuccess('同步完成', result)
       return
     }
-    if (leaseRejected && mounted.current) ui.toast.error('远端分支已被他人更新，已拒绝覆盖；请先拉取')
+    if (leaseRejection && mounted.current) ui.toast.error(leaseRejection)
     // 推送被远端拒绝（non-fast-forward / fetch first）时，自动拉取合并并重试推送一次
     if (pushRejectedBehind && mounted.current) {
       dismiss()

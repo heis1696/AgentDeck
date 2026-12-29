@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -369,7 +370,7 @@ try {
     assert.equal(deleted.ok, false)
     assert.match(deleted.error, /重新设置上游/)
 
-    // 7c. 没有 fetch 映射：只抓取配置的 mergeRef 再用 FETCH_HEAD
+    // 7c. 没有 fetch 映射：外部 fetch 覆写 FETCH_HEAD 后仍合入本轮私有引用
     const repo2 = path.join(temp, 'sync-norefs')
     execFileSync('git', ['clone', '-q', bare, repo2], { stdio: 'pipe' })
     g(repo2, 'config', 'user.name', 'L'); g(repo2, 'config', 'user.email', 'l@example.invalid')
@@ -380,21 +381,45 @@ try {
     g(repo2, 'config', 'branch.main.merge', 'refs/heads/main')
     put(repo2, 'g.txt', 'new\n'); g(repo2, 'add', 'g.txt'); g(repo2, 'commit', '-qm', 'new')
     g(repo2, 'push', '-q', 'origin', 'main')
+    const distractor = g(repo2, 'rev-parse', 'HEAD')
+    g(peer, 'fetch', '-q', 'origin', 'main'); g(peer, 'reset', '-q', '--hard', 'FETCH_HEAD')
+    g(peer, 'commit', '--allow-empty', '-qm', 'private fetch target')
+    const fetchedSha = g(peer, 'rev-parse', 'HEAD')
+    g(peer, 'push', '-q', 'origin', 'main')
+    g(peer, 'reset', '-q', '--hard', distractor)
     const gitDir2 = g(repo2, 'rev-parse', '--absolute-git-dir')
     const fetchArgs = []
     const spyCtx = {
       gitDir: gitDir2,
       conflictKind: () => detectConflict(gitDir2),
       git: async (args, opts) => {
-        if (args.includes('fetch')) fetchArgs.push([...args])
-        return runGitStream(repo2, args, { ...opts, repoDir: repo2 })
+        const result = await runGitStream(repo2, args, { ...opts, repoDir: repo2 })
+        if (args.includes('fetch')) {
+          fetchArgs.push([...args])
+          g(repo2, 'fetch', '-q', '--', peer, 'refs/heads/main')
+          assert.equal(g(repo2, 'rev-parse', 'FETCH_HEAD'), distractor)
+        }
+        return result
       }
     }
     const okPull = await sync(spyCtx, { dir: repo2, op: 'pull', pullMode: 'ff-only' })
     assert.equal(okPull.ok, true, okPull.error)
     const fetchCmd = fetchArgs.find((args) => args.includes('fetch'))
     assert.ok(fetchCmd, '应执行 fetch')
-    assert.ok(fetchCmd.includes('refs/heads/main'), '无 fetch 映射时应只抓取配置的 mergeRef')
+    assert.ok(fetchCmd.includes('--no-write-fetch-head') && fetchCmd.includes('--no-tags'))
+    const fetchHash = createHash('sha256').update(gitDir2 + 'origin' + 'refs/heads/main').digest('hex').slice(0, 16)
+    assert.equal(fetchCmd.at(-1), `refs/heads/main:refs/agentdeck/fetch/${fetchHash}`)
+    assert.equal(g(repo2, 'rev-parse', 'HEAD'), fetchedSha)
+    assert.equal(g(repo2, 'rev-parse', 'FETCH_HEAD'), distractor)
+    assert.equal(g(repo2, 'for-each-ref', 'refs/agentdeck/fetch'), '', '拉取后必须清理私有引用')
+    const failedPull = await sync({
+      ...spyCtx,
+      git: (args, opts) => args[0] === 'rev-parse' && args.at(-1).startsWith('refs/agentdeck/fetch/')
+        ? Promise.resolve({ ok: false, code: 128, stdout: '', stderr: 'cannot resolve test ref' })
+        : spyCtx.git(args, opts)
+    }, { dir: repo2, op: 'pull', pullMode: 'ff-only' })
+    assert.equal(failedPull.ok, false)
+    assert.equal(g(repo2, 'for-each-ref', 'refs/agentdeck/fetch'), '', '解析失败也必须清理私有引用')
     console.log('✓ 7. 拉取来源核验 + 自动贮藏恢复冲突 + 推送未合并拒绝（拉取部分）通过')
 
     // 7d. 推送入口遇到未合并索引一律拒绝

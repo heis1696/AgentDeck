@@ -1,0 +1,89 @@
+/* 阶段 4：工作树管理对话框（列表、添加表单、移除确认）。只用 tokens.css 令牌，禁止字面量颜色。 */
+.gw-dialog.gw-wt-dialog {
+  width: min(600px, calc(100vw - var(--space-8)));
+  max-height: min(86vh, calc(100vh - var(--space-8)));
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-4);
+  border-color: var(--border);
+  color: var(--text);
+  font-size: var(--text-label);
+}
+
+.gw-wt-dialog .gw-dialog-head .gw-dialog-sub {
+  margin: 0;
+  flex: 1;
+  font-size: var(--text-caption);
+}
+
+.gw-wt-list {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--space-2);
+}
+
+.gw-wt-row {
+  display: grid;
+  grid-template-columns: var(--space-4) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-faint);
+}
+
+.gw-wt-row + .gw-wt-row { border-top: 1px solid var(--border); }
+.gw-wt-row:hover, .gw-wt-row:focus-within { background: var(--bg-hover); }
+.gw-wt-row[data-current=true] { background: var(--accent-soft); color: var(--accent); }
+.gw-wt-row[data-missing=true] { color: var(--text-faint); }
+
+.gw-wt-name, .gw-wt-badges, .gw-wt-actions, .gw-wt-prune {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.gw-wt-name > :first-child { color: var(--text); }
+.gw-wt-row[data-missing=true] .gw-wt-name > :first-child { color: var(--text-faint); }
+.gw-wt-name > :last-child { font-size: var(--text-caption); color: var(--text-faint); }
+.gw-wt-badges {
+  grid-column: 2;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+}
+.gw-wt-badges .gw-clip { max-width: 100%; }
+.gw-wt-badges code { font-family: var(--font-mono); }
+
+.gw-wt-actions {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  gap: var(--space-1);
+  opacity: 0;
+}
+.gw-wt-row:hover .gw-wt-actions,
+.gw-wt-row:focus-within .gw-wt-actions,
+.gw-wt-row[data-current=true] .gw-wt-actions { opacity: 1; }
+
+.gw-wt-prune, .gw-wt-add {
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-inset);
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.gw-wt-prune { font-size: var(--text-caption); }
+.gw-wt-prune .gw-btn { flex: none; margin-left: auto; }
+.gw-wt-add { margin-top: var(--space-2); flex: none; }
+.gw-wt-fields {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+}
+.gw-wt-fields .gw-segmented { justify-self: start; }
+.gw-wt-fields .gw-input, .gw-wt-fields .gw-select { min-width: 0; height: var(--control-sm); }
+.gw-wt-fields .gw-input { cursor: text; }
+
+@media (hover: none) {
+  .gw-wt-actions { opacity: 1; }
+}

@@ -6,10 +6,10 @@ import type {
   GitApplyDeliveryInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitOpInput,
   GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitCredentialSystemLoginInput,
   GitFetchAllInput, GitIgnoreInput,
-  GitLogRequest, GitMergePreviewRequest, GitRebasePlanRequest, GitRebaseStep, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
+  GitLogRequest, GitMergePreviewRequest, GitOpUndoInput, GitRebasePlanRequest, GitRebaseStep, GitRevealFileInput, GitRestackInput, GitRestackPlanRequest, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput, GitConflictVersionsRequest,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
-  GitSyncInput, GitUiDiffRequest, GitUiResult
+  GitSyncInput, GitUiDiffRequest, GitUiResult, GitWorktreeOpInput
 } from '../../shared/git-ui'
 import { assertKeys, record } from '../ipc-validation'
 import type { IpcContext } from './context'
@@ -199,6 +199,13 @@ function line(value: unknown): string {
   return parsed
 }
 
+/** 提交日期上下界：ISO 日期或完整时间戳（git --since / --until 接受的形式，不含相对时间） */
+function isoDate(value: unknown): string {
+  const parsed = text(value, 64)
+  if (!/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(parsed)) invalid()
+  return parsed
+}
+
 function credentialHost(value: unknown): string {
   const parsed = text(value, 2048)
   const normalized = normalizeGitCredentialHost(parsed)
@@ -307,6 +314,29 @@ function dismissIntegrationInput(value: unknown): GitDismissIntegrationInput {
   return input
 }
 
+/** 工作树管理：add 时 newBranch（新建）与 branch（检出已有）互斥；reveal / open 不带写入校验字段 */
+function worktreeOpInput(value: unknown): GitWorktreeOpInput {
+  const op = record(value, 'Git 操作').op
+  if (typeof op !== 'string' || !['add', 'remove', 'prune', 'reveal', 'open'].includes(op)) invalid()
+  const dir = directory
+  if (op === 'add') {
+    const input = object<Extract<GitWorktreeOpInput, { op: 'add' }>>(value, {
+      dir, op: oneOf(['add'] as const), path: directory, newBranch: optional(ref), branch: optional(ref), startPoint: optional(ref), expectedHeadSha: optional(headSha)
+    })
+    if (input.newBranch !== undefined && input.branch !== undefined) invalid()
+    return input
+  }
+  if (op === 'remove') return object<Extract<GitWorktreeOpInput, { op: 'remove' }>>(value, {
+    dir, op: oneOf(['remove'] as const), path: directory, force: optional(boolean), expectedHeadSha: optional(headSha)
+  })
+  if (op === 'prune') return object<Extract<GitWorktreeOpInput, { op: 'prune' }>>(value, {
+    dir, op: oneOf(['prune'] as const), expectedHeadSha: optional(headSha)
+  })
+  return object<Extract<GitWorktreeOpInput, { op: 'reveal' | 'open' }>>(value, {
+    dir, op: oneOf([op] as ['reveal']), path: directory
+  } as Fields<Extract<GitWorktreeOpInput, { op: 'reveal' | 'open' }>>)
+}
+
 export function registerGitUiIpc(ctx: IpcContext): void {
   function handle<T>(channel: string, validate: Validator<T>, call: (service: Workbench, input: T) => Promise<GitUiResult<unknown>>): void {
     ipcMain.handle(channel, async (_event, ...args: unknown[]) => {
@@ -406,7 +436,9 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:log', value => object<GitLogRequest>(value, {
     dir: directory, limit: optional(integer(1, 500)), skip: optional(integer(0)),
     scope: optional(ref), snapshotTips: optional(items => list(items, sha, 500, true)),
-    author: optional(line), query: optional(line), path: optional(file), follow: optional(boolean)
+    author: optional(line), query: optional(line), path: optional(file), follow: optional(boolean),
+    searchMode: optional(oneOf(['message', 'content'] as const)), regex: optional(boolean), caseSensitive: optional(boolean),
+    since: optional(isoDate), until: optional(isoDate), committer: optional(line)
   }), (service, input) => service.log(input))
   handle('git-ui:commit-detail', value => object<GitCommitDetailRequest>(value, {
     dir: directory, commitSha: shortSha
@@ -448,6 +480,28 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:merge-preview', value => object<GitMergePreviewRequest>(value, {
     dir: directory, source: sourceRef, refKind: optional(branchRefKind), mode: optional(previewMode)
   }), (service, input) => service.mergePreview(input))
+  handle('git-ui:op-log', directory, (service, input) => service.opLog
+    ? service.opLog(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '操作日志服务不可用' }))
+  handle('git-ui:op-undo', value => object<GitOpUndoInput>(value, { dir: directory, id }),
+    (service, input) => service.opUndo
+      ? service.opUndo(input)
+      : Promise.resolve({ ok: false, code: 'unsupported', error: '操作撤销服务不可用' }))
+  handle('git-ui:restack-plan', value => object<GitRestackPlanRequest>(value, { dir: directory, onto: sha, from: optional(sha) }),
+    (service, input) => service.restackPlan
+      ? service.restackPlan(input)
+      : Promise.resolve({ ok: false, code: 'unsupported', error: 'Restack 规划服务不可用' }))
+  handle('git-ui:restack', value => object<GitRestackInput>(value, {
+    dir: directory, onto: sha, from: optional(sha), updateRefs: optional(boolean), expectedHeadSha: sha, expectedBranch: optional(branchOrEmpty)
+  }), (service, input) => service.restack
+    ? service.restack(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: 'Restack 服务不可用' }))
+  handle('git-ui:worktrees', directory, (service, input) => service.worktrees
+    ? service.worktrees(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '工作树列表服务不可用' }))
+  handle('git-ui:worktree-op', worktreeOpInput, (service, input) => service.worktreeOp
+    ? service.worktreeOp(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '工作树管理服务不可用' }))
   handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
   handle('git-ui:apply-lines', applyLinesInput, (service, input) => service.applyLines
     ? service.applyLines(input)

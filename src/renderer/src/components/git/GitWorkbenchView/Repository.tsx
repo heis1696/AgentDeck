@@ -1,6 +1,6 @@
 // 单个仓库的工作台：按固定顺序组装各 hook（顺序决定 effect 执行次序），再排布界面区域。
 import { useState } from 'react'
-import type { GitOpenTarget, GitRepoSummaryItem, GitUiBridge } from '../../../../../shared/git-ui'
+import type { GitOpLogEntry, GitOpenTarget, GitRepoSummaryItem, GitUiBridge } from '../../../../../shared/git-ui'
 import type { Task } from '../../../../../shared/types'
 import { sharedPathKey } from '../../../../../shared/path-key'
 import { ui } from '../../../ui/interaction-center'
@@ -11,6 +11,9 @@ import { useGitMenu } from '../GitContextMenu'
 import { GitDismissDialog } from '../GitDismissDialog'
 import { GitMultiRepoPane } from '../GitMultiRepoPane'
 import { GitOutputDrawer } from '../GitOutputDrawer'
+import { GitRestackDialog, useBaseBranch } from '../GitRestackDialog'
+import { GitUndoDialog } from '../GitUndoDialog'
+import { GitWorktreeDialog } from '../GitWorktreeDialog'
 import { GitRepoSidebar, useRepoRefs } from '../GitRepoSidebar'
 import type { GitErrorNotice } from '../useGitFeedback'
 import { useRepoCommands } from '../useRepoCommands'
@@ -28,6 +31,7 @@ import { UpperPane } from './UpperPane'
 import { useBranchActions } from './useBranchActions'
 import { useMaintenanceActions } from './useMaintenanceActions'
 import { useOperationProgress, useOperationState, useOutput } from './useOperation'
+import { useOpLog } from './useOpLog'
 import { usePanelLayout } from './usePanelLayout'
 import { usePullPreferences } from './usePullPreferences'
 import { useRefreshSignals } from './useRefreshSignals'
@@ -76,8 +80,15 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
   const [output, setOutput] = useState(false)
   const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null)
   const [vaultOpen, setVaultOpen] = useState(false)
+  const [undoTarget, setUndoTarget] = useState<GitOpLogEntry | null>(null)
+  const [restackTarget, setRestackTarget] = useState<{ branch: string; chooseOnto?: boolean } | null>(null)
+  const [worktreesOpen, setWorktreesOpen] = useState(false)
+  const [worktreeCount, setWorktreeCount] = useState<number | null>()
+  const supportsWorktrees = typeof api.worktrees === 'function' && typeof api.worktreeOp === 'function' && worktreeCount !== null
   const repoDir = status?.repoDir || dir
+  const baseBranch = useBaseBranch(repoDir, refs).effectiveBase
   const entries = useOutput(api, status?.repoDir ?? '')
+  const opLog = useOpLog(api, status?.repoDir ?? '')
   useOperationProgress(api, activeOp, setActiveOp)
 
   const { refresh, queueRefresh, refreshAll } = useRepositoryRefresh({
@@ -107,8 +118,9 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
   const { dismissTarget, setDismissTarget, openBackups, handleDismissConfirm, handleClearStaleLock } = useMaintenanceActions({
     api, run, latestStatus, repoDir, reviewId, setReviewId, setReviewFile, refreshRepos, dismiss
   })
+  const openRestack = (branch: string, chooseOnto?: boolean) => setRestackTarget({ branch, ...(chooseOnto ? { chooseOnto } : {}) })
   const { mergeTarget, setMergeTarget, mergeDisabled, openMerge, openBranchQuickMenu } = useBranchActions({
-    api, run, open, refs, commands, status, busy, disabled, openCompare
+    api, run, open, refs, commands, status, busy, disabled, openCompare, onRestack: openRestack
   })
   const { openSyncMenu, openStashMenu } = createToolbarMenus({
     open, refs, commands, status, busy, disabled, pullMode, autoResolveConflict, smartSyncAll, sync, updatePullMode, updateAutoResolve
@@ -116,6 +128,7 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
 
   return <div ref={shell} className="gw gw-shell" aria-label="Git 工作台" data-compact={compact}>
     <TopBar showNavigation={showNavigation} busy={busy} toggleSidebar={toggleSidebar} dir={dir} onRepo={onRepo} repos={repos} status={status}
+      {...(supportsWorktrees && { openWorktrees: () => setWorktreesOpen(true), worktreeCount: worktreeCount ?? undefined })}
       openBranchQuickMenu={openBranchQuickMenu} pullMode={pullMode} autoResolveConflict={autoResolveConflict} disabled={disabled} sync={sync}
       openSyncMenu={openSyncMenu} mergeDisabled={mergeDisabled} openMerge={openMerge} commands={commands} refs={refs} openStashMenu={openStashMenu}
       pending={pending} showDeliveries={showDeliveries} multiRepoOpen={multiRepoOpen} setMultiRepoOpen={setMultiRepoOpen} addRepo={addRepo}
@@ -130,6 +143,7 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
           onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
           onBatchCleaned={dropCleanedReviews}
           onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
+          onRestack={openRestack}
           actions={actions} commands={commands} refs={refs} />
         <div {...sidebar.splitter} />
       </>}
@@ -183,9 +197,18 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
         </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'} {error && <button onClick={() => void refresh()}>重试</button>}</div>}
       </main>
     </div>
-    <GitOutputDrawer entries={entries} open={output} onToggle={toggle} onBackups={() => void openBackups()} />
+    <GitOutputDrawer entries={entries} ops={opLog.entries} onUndo={setUndoTarget} undoingId={opLog.undoingId} undoDisabled={disabled} open={output} onToggle={toggle} onBackups={() => void openBackups()} />
     <CredentialDialogs authPrompt={authPrompt} setAuthPrompt={setAuthPrompt} sync={sync} api={api} vaultOpen={vaultOpen}
       setVaultOpen={setVaultOpen} status={status} dir={dir} />
+    {supportsWorktrees && worktreesOpen && status && <GitWorktreeDialog key={status.repoDir} status={status} refs={refs}
+      actions={actions} items={items} onRepo={onRepo} refreshRepos={refreshRepos} onCount={setWorktreeCount}
+      onClose={() => setWorktreesOpen(false)} />}
+    {undoTarget && <GitUndoDialog
+      entry={undoTarget}
+      status={status}
+      onClose={() => setUndoTarget(null)}
+      onConfirm={entry => opLog.undo(entry)}
+    />}
     {dismissTarget && <GitDismissDialog
       item={dismissTarget.item}
       status={status}
@@ -195,5 +218,7 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
     />}
     {menu}{commands.dialog}
     <MergeDialog mergeTarget={mergeTarget} setMergeTarget={setMergeTarget} run={run} api={api} />
+    {restackTarget && status && <GitRestackDialog status={status} refs={refs} baseBranch={baseBranch} actions={actions}
+      chooseOnto={restackTarget.chooseOnto} onClose={() => setRestackTarget(null)} onDone={() => setRestackTarget(null)} />}
   </div>
 }

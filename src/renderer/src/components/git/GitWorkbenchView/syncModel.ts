@@ -40,7 +40,7 @@ export function shouldOpenAuthPrompt(failed: GitFailure, allowInteractiveAuth?: 
   )
 }
 
-export const PUSH_BEHIND_PATTERN = /non-fast-forward|fetch first|contains work that you do not have locally|tip of your current branch is behind|\[rejected\]/i
+export const PUSH_BEHIND_PATTERN = /non-fast-forward|fetch first|contains work that you do not have locally|tip of your current branch is behind/i
 
 export function confirmForcePush() {
   return ui.confirm({

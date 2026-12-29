@@ -1,0 +1,337 @@
+/* 阶段 4：分支体检徽标（已并入 / 上游已删 / 落后基础分支）与 Restack 确认框。只用 tokens.css 令牌，禁止字面量颜色。 */
+
+/* ---------- 侧栏本地分支：体检摘要行与分支行徽标/操作 ---------- */
+.gw-tree-health {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  padding: 5px 8px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-inset);
+  border-radius: var(--radius-xs);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.gw-tree-health .gw-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.gw-tree-health .gw-pill.gw-pill-ok:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-done) 22%, transparent);
+  color: var(--status-done-fg);
+}
+
+.gw-tree-health .gw-pill.gw-pill-warn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-queued) 22%, transparent);
+  color: var(--status-queued-fg);
+}
+
+.gw-tree-health .gw-pill.gw-pill-muted:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.gw-tree-health .gw-pill.gw-pill-ok[aria-pressed='true'] {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  border-color: currentColor;
+}
+
+.gw-tree-health .gw-pill.gw-pill-warn[aria-pressed='true'] {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  border-color: currentColor;
+}
+
+.gw-tree-item.gw-branch-row:focus-visible {
+  outline: var(--focus-ring-width) solid var(--border-focus);
+  outline-offset: var(--focus-ring-inset);
+}
+
+.gw-tree-item.gw-branch-row .gw-clip {
+  flex: 1;
+}
+
+.gw-branch-flag {
+  white-space: nowrap;
+}
+
+.gw-branch-restack,
+.gw-branch-del {
+  flex: none;
+  height: 20px;
+  min-height: 20px;
+  padding: 0 7px;
+  font-size: var(--text-micro);
+}
+
+.gw-branch-del {
+  visibility: hidden;
+}
+
+.gw-tree-item.gw-branch-row:hover .gw-branch-del,
+.gw-tree-item.gw-branch-row:focus-within .gw-branch-del,
+.gw-branch-del:focus-visible {
+  visibility: visible;
+}
+
+/* ---------- Restack 确认框（复用 .gw-dialog 体系） ---------- */
+.gw-dialog.gw-restack-dialog {
+  width: min(440px, calc(100vw - var(--space-8)));
+  max-height: min(86vh, calc(100vh - var(--space-8)));
+  padding: 14px var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-label);
+}
+
+.gw-restack-dialog .gw-dialog-head.is-warn svg {
+  color: var(--status-failed-fg);
+}
+
+.gw-restack-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.gw-restack-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.gw-restack-onto {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.gw-restack-onto-label {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  white-space: nowrap;
+}
+
+.gw-restack-onto-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+
+.gw-restack-onto-opt input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.gw-restack-onto-opt code {
+  font-family: var(--font-mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-restack-sha {
+  flex: none;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.gw-restack-select {
+  grid-column: 2 / -1;
+  min-width: 0;
+  height: 28px;
+}
+
+.gw-restack-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-5) var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.gw-restack-table {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  flex: none;
+}
+
+.gw-restack-table table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.gw-restack-table th {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text-faint);
+  text-align: left;
+  padding: 6px 10px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.gw-restack-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  font-size: var(--text-caption);
+}
+
+.gw-restack-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.gw-restack-subject-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gw-restack-subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.gw-restack-author {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-restack-more {
+  padding: 5px 10px;
+  background: var(--bg-inset);
+  border-top: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+}
+
+.gw-restack-note {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  color: var(--text-dim);
+  background: var(--bg-inset);
+  overflow-wrap: anywhere;
+}
+
+.gw-restack-note svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-dim);
+}
+
+.gw-restack-note.is-ok {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.gw-restack-note.is-ok svg {
+  color: var(--status-done-fg);
+}
+
+.gw-restack-note.is-warn {
+  background: color-mix(in srgb, var(--status-queued-fg) 10%, transparent);
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--status-queued-fg) 55%, transparent);
+  color: var(--text);
+}
+
+.gw-restack-note.is-warn svg {
+  color: var(--status-queued-fg);
+}
+
+.gw-restack-note.is-muted {
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
+}
+
+.gw-restack-note.is-muted svg {
+  color: var(--status-cancelled-fg);
+}
+
+.gw-restack-note-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gw-restack-files {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.gw-restack-files li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-restack-check {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.gw-restack-check input {
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--accent);
+}

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { AlertTriangle, Bot, Check, CircleX } from 'lucide-react'
 import type { GitConflictMarker, GitConflictVersionsData, GitUiDiffData, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
@@ -16,6 +16,14 @@ interface Props {
 
 const CONFLICT_LABELS = { merge: '合并', rebase: '变基', 'cherry-pick': '拣选', revert: '撤销' } as const
 
+function splitCommitLabel(label: string): { sha?: string; subject: string } {
+  const trimmed = label.trim()
+  if (!trimmed) return { subject: '' }
+  const match = /^([0-9a-f]{6,16})(?:\s+([\s\S]*))?$/i.exec(trimmed)
+  if (match) return { sha: match[1], subject: match[2] ?? '' }
+  return { subject: trimmed }
+}
+
 interface MarkerRequest {
   files: GitConflictMarker[]
   proceedLabel: string
@@ -26,11 +34,24 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
   const { conflictKind: kind, conflictFiles: files, markerFiles, dir } = status
   const { api, choice, run, confirm, dispatch } = actions
   const [markerRequest, setMarkerRequest] = useState<MarkerRequest>()
+  const rebaseProgress = kind === 'rebase' && status.conflictProgress && status.conflictProgress.total > 0
+    ? status.conflictProgress
+    : undefined
+  const progressKey = rebaseProgress ? `${dir}\0${status.headSha}\0${rebaseProgress.step}\0${rebaseProgress.total}` : ''
+  const progressKeyRef = useRef(progressKey)
+  progressKeyRef.current = progressKey
+  const [replayLabel, setReplayLabel] = useState<{ key: string; text: string }>()
   // api.conflictVersions 必须是稳定引用（useCallback），否则 Resolver 的预取 effect 每次渲染都会重新拉取。
   const fetchVersions = useCallback((file: string): Promise<GitConflictVersionsData | undefined> => {
     if (typeof api.conflictVersions !== 'function') return Promise.resolve(undefined)
-    return api.conflictVersions({ dir, file }).then(result => result.ok ? result.data : undefined)
-      .catch(() => undefined)
+    return api.conflictVersions({ dir, file }).then(result => {
+      if (!result.ok) return undefined
+      const key = progressKeyRef.current
+      if (key && result.data.theirsLabel) {
+        setReplayLabel(prev => (prev?.key === key && prev.text === result.data.theirsLabel ? prev : { key, text: result.data.theirsLabel }))
+      }
+      return result.data
+    }).catch(() => undefined)
   }, [api, dir])
   const fetchWorkingDiff = useCallback((file: string): Promise<GitUiDiffData | undefined> => {
     return api.diff({ dir, file, scope: 'unstaged' }).then(result => result.ok ? result.data : undefined)
@@ -115,9 +136,29 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
         : '这可能是恢复贮藏留下的冲突。选一方的版本，或改好后点「标记已解决」，然后直接在工作区提交。'
       : `所有冲突已处理完毕，点击「完成${kindLabel}」继续。`
 
+  const activeReplayLabel = replayLabel && replayLabel.key === progressKey ? replayLabel.text : ''
+  const parsedReplay = activeReplayLabel ? splitCommitLabel(activeReplayLabel) : undefined
+  const clampedStep = rebaseProgress ? Math.min(rebaseProgress.total, Math.max(1, rebaseProgress.step)) : 0
+  const progressPct = rebaseProgress ? Math.round((clampedStep / rebaseProgress.total) * 100) : 0
+
   return <section className="gw-conflict" aria-label="冲突处理">
     {(kind || !!files.length) && <><div className="gw-row gw-wrap">
-      <strong className="gw-conflict-title"><AlertTriangle size={15} aria-hidden="true" />{headline}</strong>
+      <strong className="gw-conflict-title">
+        <AlertTriangle size={15} aria-hidden="true" />
+        {rebaseProgress ? (
+          <span>
+            变基停在第 {rebaseProgress.step} / {rebaseProgress.total} 个提交
+            {parsedReplay && (parsedReplay.sha || parsedReplay.subject) && (
+              <>
+                ：
+                {parsedReplay.sha && <span className="gw-mono">{parsedReplay.sha}</span>}
+                {parsedReplay.sha && parsedReplay.subject ? ' ' : ''}
+                {parsedReplay.subject}
+              </>
+            )}
+          </span>
+        ) : headline}
+      </strong>
       {!!files.length && <>
         <AgentSelect choice={choice} disabled={disabled} />
         <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled} title="派发 Agent 结合上下文解决所有冲突文件"
@@ -132,6 +173,29 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
         title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}><Check size={13} aria-hidden="true" />完成{kindLabel}</button>}
       {kind && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled} title="中止并恢复到冲突前的状态" onClick={() => void finish(true)}><CircleX size={13} aria-hidden="true" />放弃{kindLabel}</button>}
     </div>
+    {rebaseProgress && <>
+      <div
+        className="gw-rebase-prog"
+        role="progressbar"
+        aria-valuemin={1}
+        aria-valuemax={rebaseProgress.total}
+        aria-valuenow={clampedStep}
+        aria-label={`变基进度第 ${rebaseProgress.step} / ${rebaseProgress.total} 个提交`}
+      >
+        <div className="gw-rebase-bar"><span style={{ width: `${progressPct}%` }} /></div>
+        <span className="gw-dim gw-mono">{rebaseProgress.step} / {rebaseProgress.total}</span>
+      </div>
+      {rebaseProgress.total > 1 && rebaseProgress.total <= 12 && (
+        <div className="gw-rebase-steps" aria-hidden="true">
+          {Array.from({ length: rebaseProgress.total }, (_, idx) => {
+            const stepNum = idx + 1
+            const stateClass = stepNum < rebaseProgress.step ? 'is-done' : stepNum === rebaseProgress.step ? 'is-now' : undefined
+            const text = stepNum === rebaseProgress.step && activeReplayLabel ? activeReplayLabel : `第 ${stepNum} 步`
+            return <b key={stepNum} className={stateClass} title={text}>{text}</b>
+          })}
+        </div>
+      )}
+    </>}
     <div className="gw-conflict-steps">{stepGuide}</div></>}
     {markerFiles?.length ? <div className="gw-marker-note" role="status">
       <span>{markerFiles.length} 个文件仍残留冲突标记：</span>

@@ -1269,6 +1269,34 @@
 .gw-input-dialog .gw-input, .gw-input-dialog .gw-select { width: 100%; height: 32px; }
 .gw-input-dialog .gw-input { cursor: text; }
 .gw-input-dialog-warning { color: var(--status-failed-fg); }
+.gw-merge-preview {
+  --preview-edge: var(--border-strong);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--radius-md);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  box-shadow: inset calc(var(--space-1) * .75) 0 0 var(--preview-edge);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+.gw-merge-preview.is-clean, .gw-merge-preview.is-conflict {
+  background: color-mix(in srgb, var(--preview-edge) 9%, transparent);
+  color: var(--text);
+}
+.gw-merge-preview.is-clean { --preview-edge: var(--status-done-fg); }
+.gw-merge-preview.is-conflict { --preview-edge: var(--status-failed-fg); }
+.gw-merge-preview > svg { flex: none; }
+.gw-merge-preview.is-clean > svg, .gw-merge-preview.is-conflict > svg { color: var(--preview-edge); }
+.gw-merge-preview-content { min-width: 0; overflow-wrap: anywhere; }
+.gw-merge-preview ul {
+  margin: var(--space-1) 0;
+  padding-inline-start: var(--space-4);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+}
+.gw-merge-preview li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container (max-width: 1180px) {
   .gw-tool { min-width: 46px; padding-inline: 5px; }
 }
@@ -2079,4 +2107,222 @@
 @container (max-width: 680px) {
   .gw-overview-row { flex-wrap: wrap; gap: 2px; }
   .gw-overview-main { flex-basis: 100%; }
+}
+
+/* ============================================================
+   阶段 3：操作记录区（Output 抽屉）与撤销确认框（GitUndoDialog）
+   视觉基准：docs/preview/git-upgrade-stage3.html
+   ============================================================ */
+.gw-oplog-sec { border-bottom: 1px solid var(--border); }
+.gw-oplog-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 14px;
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--border);
+}
+.gw-oplog-head b { color: var(--text); font-weight: var(--weight-semibold); }
+.gw-oplog-filter {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.gw-oplog-filter input { accent-color: var(--accent); }
+.gw-oplog-cmdhead {
+  padding: 6px 14px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.gw-oplog-empty {
+  padding: var(--space-3) 14px;
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+}
+.gw-oplog-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  align-items: center;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.gw-oplog-row:hover { background: var(--bg-hover); }
+.gw-oplog-row.is-failed .gw-oplog-sum { color: var(--status-failed-fg); }
+.gw-oplog-row.is-undone { opacity: 0.62; }
+.gw-oplog-row.is-undone .gw-oplog-sum { text-decoration: line-through; color: var(--text-faint); }
+.gw-output .gw-oplog-main {
+  grid-column: 1;
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 2px 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+.gw-output button.gw-oplog-main { cursor: pointer; }
+.gw-output button.gw-oplog-main:hover { background: transparent; color: inherit; }
+.gw-oplog-main time {
+  grid-column: 1;
+  grid-row: 1;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.gw-oplog-sum {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.gw-oplog-refs {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+.gw-oplog-act { grid-column: 2; display: inline-flex; align-items: center; flex: none; }
+.gw-oplog-sha { color: var(--text-dim); }
+.gw-oplog-sha.is-after,
+.gw-oplog-sha.is-target { color: var(--accent); font-weight: var(--weight-semibold); }
+.gw-oplog-arrow { color: var(--text-faint); }
+.gw-oplog-bad { color: var(--status-failed-fg); }
+.gw-oplog-pill {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  line-height: 18px;
+  white-space: nowrap;
+}
+.gw-oplog-pill.is-undo { color: var(--accent); background: var(--accent-soft); }
+.gw-oplog-details { grid-column: 1 / -1; padding: var(--space-1) 0 var(--space-1) 72px; color: var(--text-dim); }
+.gw-oplog-details table { border-collapse: collapse; }
+.gw-oplog-details td { padding: 1px 14px 1px 0; vertical-align: top; }
+.gw-oplog-details tr.is-bad td { color: var(--status-failed-fg); }
+
+.dialog.gw-oplog-dialog {
+  width: min(440px, calc(100vw - var(--space-8)));
+  max-height: min(86vh, calc(100vh - var(--space-8)));
+  padding: 14px var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-label);
+}
+.gw-oplog-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  flex: none;
+}
+.gw-oplog-dialog .gw-oplog-dialog-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gw-oplog-dialog-head svg { color: var(--accent); flex: none; }
+.gw-oplog-dialog-head.is-warn svg { color: var(--status-failed-fg); }
+.gw-oplog-dialog-sub {
+  margin: 0 0 var(--space-3);
+  color: var(--text-dim);
+  font-size: var(--text-label);
+  line-height: var(--leading-normal);
+  flex: none;
+}
+.gw-oplog-dialog-form { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; }
+.gw-oplog-dialog-body { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow-y: auto; }
+.gw-oplog-tbl { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; flex: none; }
+.gw-oplog-tbl table { width: 100%; border-collapse: collapse; }
+.gw-oplog-tbl th {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text-faint);
+  text-align: left;
+  padding: 6px 10px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+}
+.gw-oplog-tbl td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.gw-oplog-tbl tr:last-child td { border-bottom: 0; }
+.gw-oplog-tbl td:first-child { color: var(--text); }
+.gw-oplog-tbl td.gw-oplog-now { color: var(--text-faint); }
+.gw-oplog-tbl tr.is-conflict td { background: color-mix(in srgb, var(--status-failed-fg) 8%, transparent); }
+.gw-oplog-tbl tr.is-conflict td:first-child { box-shadow: inset 3px 0 0 var(--status-failed-fg); }
+.gw-oplog-note {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  margin: 10px 0 0;
+  padding: var(--space-2) 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  color: var(--text-dim);
+  background: var(--bg-inset);
+}
+.gw-oplog-note svg { color: var(--accent); flex: none; margin-top: 2px; }
+.gw-oplog-warn {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  margin: 10px 0 0;
+  padding: var(--space-2) 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--status-failed-fg) 8%, transparent);
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--status-failed-fg) 55%, transparent);
+}
+.gw-oplog-warn svg { color: var(--status-failed-fg); flex: none; margin-top: 2px; }
+.gw-oplog-err { margin-top: var(--space-2); }
+.gw-oplog-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: 14px;
+  flex: none;
 }

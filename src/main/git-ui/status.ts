@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { parsePorcelainV2Z, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitActiveTaskBadge,
@@ -199,6 +200,23 @@ async function readPendingMerge(ctx: ReadContext, parsed: ParsedPorcelainV2): Pr
   return { headSha, message: `Merge ${source} into ${parsed.branch || 'HEAD'}` }
 }
 
+/** 变基进行中的进度（读 rebase-merge 的 msgnum 与 end）；文件缺失或非数字则不输出该字段 */
+async function readConflictProgress(ctx: ReadContext): Promise<GitWorkbenchStatus['conflictProgress']> {
+  if (ctx.conflictKind !== 'rebase' || !ctx.gitDir) return undefined
+  try {
+    const [msgnum, end] = await Promise.all([
+      readFile(path.join(ctx.gitDir, 'rebase-merge', 'msgnum'), 'utf8'),
+      readFile(path.join(ctx.gitDir, 'rebase-merge', 'end'), 'utf8')
+    ])
+    const step = Number.parseInt(msgnum.trim(), 10)
+    const total = Number.parseInt(end.trim(), 10)
+    if (!Number.isSafeInteger(step) || !Number.isSafeInteger(total) || step < 1 || total < 1) return undefined
+    return { step, total }
+  } catch {
+    return undefined
+  }
+}
+
 export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
   try {
     if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
@@ -215,7 +233,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const { parsed } = status.data
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
     const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
-    const [commitResult, remoteOrigin, pendingMerge, indexLock, , , markerFiles, stagedToken] = await Promise.all([
+    const [commitResult, remoteOrigin, pendingMerge, indexLock, , , markerFiles, stagedToken, conflictProgress] = await Promise.all([
       parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
       remoteRequest,
       readPendingMerge(ctx, parsed),
@@ -223,7 +241,8 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
       numstat && fillNumstat(ctx, parsed.unstaged, false),
       numstat && fillNumstat(ctx, parsed.staged, true),
       computeMarkerFiles(ctx, parsed),
-      parsed.staged.length ? computeStagedToken((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 })) : Promise.resolve(undefined)
+      parsed.staged.length ? computeStagedToken((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 })) : Promise.resolve(undefined),
+      readConflictProgress(ctx)
     ])
     if (commitResult && (!commitResult.ok || commitResult.truncated)) return { ok: false, code: 'git-failed', error: gitError(commitResult) }
     const commitFields = commitResult?.stdout.replace(/\r?\n$/, '').split('\0')
@@ -245,6 +264,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
         ...(remoteOrigin ? { remoteOrigin } : {}),
         truncated: parsed.truncated || branchResult.truncated,
         ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
+        ...(conflictProgress ? { conflictProgress } : {}),
         ...(markerFiles ? { markerFiles: markerFiles.map(item => item.path) } : {}),
         ...(stagedToken ? { stagedToken } : {}),
         ...(indexLock ? { indexLock } : {}),

@@ -122,6 +122,12 @@ export interface GitBranchSummary {
   isIntegration: boolean
   /** 若该分支正被同一仓库的其它 worktree 检出，记录其目录路径，供 UI 禁用会必败的切换/删除操作 */
   checkedOutWorktree?: string
+  /** 上游已不存在（fetch --prune 后远端分支被删除，%(upstream:track)=gone）：孤儿分支信号之一 */
+  upstreamGone?: boolean
+  /** 已完整并入基础分支（基础分支探测见 GitRefsData.baseBranch）：值为基础分支名，可安全删除 */
+  mergedInto?: string
+  /** 相对基础分支落后的提交数（base 有而该分支没有）；已并入、无基础分支或超过统计上限时省略 */
+  behindBase?: number
 }
 export interface GitRepoSummaryItem {
   repoDir: string

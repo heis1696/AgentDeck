@@ -1,5 +1,6 @@
-import { useEffect, useId, useState, type FormEvent } from 'react'
-import { Archive, GitBranchPlus, GitMerge, PencilLine, RotateCcw, Tag } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { Archive, CircleCheck, CircleHelp, GitBranchPlus, GitMerge, PencilLine, RotateCcw, Tag, TriangleAlert } from 'lucide-react'
+import type { GitMergePreviewData, GitUiBridge } from '../../../../shared/git-ui'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 export interface GitInputValue {
@@ -14,6 +15,8 @@ export interface GitInputDialogProps {
   kind: 'branch' | 'rename' | 'tag' | 'stash' | 'reset' | 'merge'
   sources?: string[]
   destination?: string
+  dir?: string
+  mergePreview?: GitUiBridge['mergePreview']
   initial?: string
   defaultIncludeUntracked?: boolean
   untrackedCount?: number
@@ -54,7 +57,29 @@ function OptionCards({ legend, name, value, options, onChange, autoFocus }: {
   </fieldset>
 }
 
-export function GitInputDialog({ kind, sources, destination, initial = '', defaultIncludeUntracked = false, untrackedCount = 0, onClose, onSubmit }: GitInputDialogProps) {
+type PreviewNotice = Pick<GitMergePreviewData, 'outcome' | 'conflictFiles' | 'reason'>
+
+function MergePreviewNotice({ result }: { result?: PreviewNotice }) {
+  const { outcome, conflictFiles, reason } = result ?? { outcome: 'unknown', conflictFiles: [], reason: undefined }
+  const tone = outcome === 'clean' || outcome === 'conflict' ? outcome : 'unknown'
+  const Icon = tone === 'clean' ? CircleCheck : tone === 'conflict' ? TriangleAlert : CircleHelp
+
+  return <div className={`gw-merge-preview is-${tone}`} role="status" aria-busy={!result}>
+    <Icon size={14} aria-hidden="true" />
+    <div className="gw-merge-preview-content">
+      {!result ? '正在预检…' : outcome === 'clean' ? '预检：可以干净合并'
+        : outcome === 'merged' ? '来源已合入当前分支'
+        : outcome === 'conflict' ? <>
+          预检：合并会在 {conflictFiles.length} 个文件产生冲突
+          <ul>{conflictFiles.slice(0, 5).map(file => <li key={file} title={file}>{file}</li>)}</ul>
+          {conflictFiles.length > 5 && <div>还有 {conflictFiles.length - 5} 个</div>}
+          <div>仍要合并的话，冲突可以手工解决，也可以在冲突区派 Agent 处理。</div>
+        </> : `预检：${reason || '无法可靠模拟合并'}`}
+    </div>
+  </div>
+}
+
+export function GitInputDialog({ kind, sources, destination, dir, mergePreview, initial = '', defaultIncludeUntracked = false, untrackedCount = 0, onClose, onSubmit }: GitInputDialogProps) {
   const [name, setName] = useState(kind === 'stash' ? '' : initial)
   const [message, setMessage] = useState(kind === 'stash' ? initial : '')
   const [includeUntracked, setIncludeUntracked] = useState(kind === 'stash' && defaultIncludeUntracked)
@@ -65,6 +90,11 @@ export function GitInputDialog({ kind, sources, destination, initial = '', defau
   const layerRef = useInteractionLayer<HTMLDivElement>({ open: true, onClose, kind: 'modal', name: 'git-input', trap: true })
   const needsName = kind === 'branch' || kind === 'rename' || kind === 'tag'
   const valid = kind === 'merge' ? sources?.includes(name) : !needsName || name.trim().length > 0
+  const previewSource = kind === 'merge' && valid && dir && typeof mergePreview === 'function' ? name : undefined
+  const previewSequence = useRef(0)
+  const [preview, setPreview] = useState<{ dir: string; source: string; result: PreviewNotice }>()
+  const previewResult = previewSource && preview?.dir === dir && preview?.source === previewSource ? preview.result : undefined
+  const canSubmit = valid && previewResult?.outcome !== 'merged'
 
   useEffect(() => {
     setName(kind === 'stash' ? '' : initial)
@@ -74,9 +104,25 @@ export function GitInputDialog({ kind, sources, destination, initial = '', defau
     setCheckout(false)
   }, [kind, initial, defaultIncludeUntracked])
 
+  useEffect(() => {
+    if (!previewSource || !dir || typeof mergePreview !== 'function') return
+    const sequence = ++previewSequence.current
+    async function load(source: string, dir: string, request: NonNullable<GitUiBridge['mergePreview']>) {
+      let notice: PreviewNotice = { outcome: 'unknown', conflictFiles: [], reason: '无法获取预检结果' }
+      try {
+        const result = await request({ dir, source: source.replace(/^refs\/(heads|remotes)\//, ''),
+          refKind: source.startsWith('refs/heads/') ? 'local' : 'remote', mode: 'merge' })
+        notice = result.ok ? result.data : { ...notice, reason: result.error }
+      } catch { /* The fallback notice keeps the merge available. */ }
+      if (previewSequence.current === sequence) setPreview({ dir, source, result: notice })
+    }
+    void load(previewSource, dir, mergePreview)
+    return () => { previewSequence.current++ }
+  }, [dir, mergePreview, previewSource])
+
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!valid) return
+    if (!canSubmit) return
     onSubmit({ name: name.trim(), message: message.trim(), includeUntracked, resetMode, checkout })
   }
 
@@ -86,12 +132,17 @@ export function GitInputDialog({ kind, sources, destination, initial = '', defau
       <form onSubmit={submit}>
         {kind === 'merge' && <>
           <label className="field"><span>合并到当前分支 {destination}</span>
-            <select className="gw-select" value={name} onChange={event => setName(event.target.value)} autoFocus required>
+            <select className="gw-select" value={name} onChange={event => {
+              previewSequence.current++
+              setPreview(undefined)
+              setName(event.target.value)
+            }} autoFocus required>
               <option value="">{sources?.length ? '请选择来源分支' : '没有可合并的分支'}</option>
               {sources?.map(source => <option key={source} value={source}>{source.replace('refs/heads/', '本地 · ').replace('refs/remotes/', '远端 · ')}</option>)}
             </select>
           </label>
           <OptionCards legend="合并方式" name={`${titleId}-merge`} value={message} options={mergeOptions} onChange={setMessage} />
+          {previewSource && <MergePreviewNotice result={previewResult} />}
           <p className="hint">将更新当前分支和工作区，保留来源历史。远端分支使用本地跟踪记录。不会自动推送。</p>
         </>}
         {needsName && <label className="field">
@@ -123,7 +174,7 @@ export function GitInputDialog({ kind, sources, destination, initial = '', defau
         </>}
         <div className="dialog-footer">
           <button className="btn gw-btn" type="button" onClick={onClose}>取消</button>
-          <button className={`btn gw-btn ${kind === 'reset' && resetMode === 'hard' ? 'danger gw-btn-danger' : 'primary gw-btn-primary'}`} type="submit" disabled={!valid}>{submitLabels[kind]}</button>
+          <button className={`btn gw-btn ${kind === 'reset' && resetMode === 'hard' ? 'danger gw-btn-danger' : 'primary gw-btn-primary'}`} type="submit" disabled={!canSubmit}>{previewResult?.outcome === 'conflict' ? '仍然合并' : submitLabels[kind]}</button>
         </div>
       </form>
     </div>

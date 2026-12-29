@@ -6,6 +6,8 @@ import { sanitizeGitOutput } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
 import type { GitBranchOpData, GitBranchOpInput, GitConflictKind, GitIgnoreData, GitIgnoreInput, GitRefsData, GitRevealFileData, GitRevealFileInput, GitStashOpData, GitStashOpInput, GitTagOpData, GitTagOpInput, GitUiResult } from '../../shared/git-ui'
 import { validateFiles, type WriteContext } from './commit'
+import { applyBranchHealth } from './branch-health'
+import { classifyFailure } from './git-errors'
 import type { RepoContext } from './guard'
 import { GIT_PROGRESS_POLICIES } from './progress'
 import { RefError, safePath } from './safe-path'
@@ -30,10 +32,9 @@ function check(result: Result, action: string): void {
   const extra = result as Result & { cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean; outputId?: string }
   if (extra.cancelled) throw new RefError(`${action}已取消`, 'cancelled', extra.outputId, extra.interruptedWrite, extra.staleLockDetected)
   if (!result.ok || result.truncated) {
-    const timedOut = extra.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
     throw new RefError(
       `${action}失败：${result.truncated ? '输出超出限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`,
-      timedOut ? 'timeout' : 'git-failed',
+      classifyFailure(extra),
       extra.outputId,
       extra.interruptedWrite,
       extra.staleLockDetected
@@ -71,8 +72,7 @@ async function conflict(git: Git, result: Result, kind?: GitConflictKind): Promi
   const extra = result as Result & { outputId?: string; cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean }
   if (extra.cancelled) return fail(new RefError('操作已取消', 'cancelled', extra.outputId, extra.interruptedWrite, extra.staleLockDetected))
   if (conflictFiles.length) return { ok: false, code: 'conflict', error: sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || '操作产生冲突').slice(0, 2000), conflictFiles, ...(kind ? { conflictKind: kind } : {}), ...(extra.outputId ? { outputId: extra.outputId } : {}) }
-  const timedOut = extra.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
-  return fail(new RefError(result.stderr.trim() || result.stdout.trim() || 'Git 命令失败', timedOut ? 'timeout' : 'git-failed', extra.outputId, extra.interruptedWrite, extra.staleLockDetected))
+  return fail(new RefError(result.stderr.trim() || result.stdout.trim() || 'Git 命令失败', classifyFailure(extra), extra.outputId, extra.interruptedWrite, extra.staleLockDetected))
 }
 
 function parseWorktreeBranches(raw: string, currentDir: string): Map<string, string> {
@@ -132,7 +132,9 @@ export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData
       const parts = /^(?:WIP on|On) (.+?): (.*)$/.exec(subject)
       return [{ index: Number(match[1]), ref, message: parts ? parts[2] : subject, ...(parts ? { branch: parts[1] } : {}), ...(date ? { date } : {}), sha }]
     })
-    return { ok: true, data: { localBranches, remoteBranches, tags: tagList, stashes: stashList } }
+    // 阶段 4 分支体检：基础分支探测 + 孤儿分支信号（探针失败只省略体检字段，不影响 refs 主体）
+    const baseBranch = await applyBranchHealth(ctx.git, branches.stdout, localBranches).catch(() => undefined)
+    return { ok: true, data: { localBranches, remoteBranches, tags: tagList, stashes: stashList, ...(baseBranch ? { baseBranch } : {}) } }
   } catch (error) { return fail(error) }
 }
 

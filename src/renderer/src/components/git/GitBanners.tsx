@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronRight, CircleX, Clock, KeyRound, LoaderCircle, Lock, X } from 'lucide-react'
-import type { GitAuthFailureHint, GitIndexLockInfo, GitOpenTarget, GitOpProgress, GitSyncInput, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import type { GitIndexLockInfo, GitOpenTarget, GitOpProgress, GitSyncInput, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
+import { authBannerHint, gitErrorHint, gitErrorTitle, isWarnGitError } from './gitErrorText'
 import { copyGitText, summarizeGitMessage } from './gitFileActions'
 import type { GitErrorNotice } from './useGitFeedback'
 
@@ -126,23 +127,6 @@ export function IndexLockBanner({ lock, canClear, busy, onClear, onRefresh }: {
   </div>
 }
 
-function authBannerHint(authHint?: GitAuthFailureHint): string {
-  switch (authHint) {
-    case 'two-factor-required':
-      return '远端已开启双重验证（2FA）或禁用密码登录 — 请点击「凭据登录」，使用「访问令牌 (PAT)」或「浏览器 / 系统登录」'
-    case 'gcm-oauth-unconfigured':
-      return '企业自建服务器未配置系统 GCM OAuth 应用 — 请点击「凭据登录」，改用「访问令牌 (PAT)」登录并加密保存'
-    case 'token-scope':
-      return '访问令牌已过期或权限不足 — 请点击「凭据登录」重新生成令牌（GitLab 需勾选 read_repository 与 write_repository）'
-    case 'gcm-unavailable':
-      return '本机未检测到可用系统凭据管理器（GCM） — 请点击「凭据登录」，使用「访问令牌 (PAT)」完成认证'
-    case 'interactive-cancelled':
-      return '上次浏览器 / 系统登录已取消 — 可点击「凭据登录」重新发起或改用「访问令牌 (PAT)」'
-    default:
-      return '凭据缺失或已失效 — 可点击「凭据登录」，使用「访问令牌 (PAT)」、「浏览器 / 系统登录」或账号密码完成认证'
-  }
-}
-
 export function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh, onStashUntracked }: {
   failure: GitErrorNotice
   dismiss: () => void
@@ -162,10 +146,13 @@ export function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh
   const canExpand = lines.length > 1 || error.length > 100 || (auth && !!failure.authHint) || !!interruptedWrite || !!staleLockDetected || !!interruptedPullDiagnosis || !!proxyDiagnosis || code === 'timeout'
   const summary = useMemo(() => summarizeGitMessage(error, 120), [error])
   const diffPreview = interruptedPullDiagnosis?.differentFiles?.slice(0, 5) ?? []
+  const pillTitle = gitErrorTitle(code, operation, failure)
+  const pillWarn = isWarnGitError(code, failure)
+  const hint = gitErrorHint(failure)
 
   return <div className="gw-error-banner" role="alert">
     <div className="gw-error-banner-head">
-      <span className="gw-error-pill"><PillIcon size={13} aria-hidden="true" />{interruptedWrite ? `${operation}写入中断` : staleLockDetected ? `${operation}遇死锁` : code === 'timeout' ? `${operation}超时` : `${operation}失败`}</span>
+      <span className={`gw-error-pill${pillWarn ? ' is-warn' : ''}`}><PillIcon size={13} aria-hidden="true" />{pillTitle}</span>
       <span className="gw-error-banner-summary" title={summary}>{summary}</span>
       <div className="gw-error-banner-acts">
         {isUntrackedOverwrite && onStashUntracked && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={onStashUntracked}>贮藏全部（含未跟踪）</button>}
@@ -179,6 +166,7 @@ export function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin, onRefresh
         <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭错误" onClick={dismiss}><X size={14} aria-hidden="true" /></button>
       </div>
     </div>
+    {hint && <div className="gw-error-hint" role="note"><b>处置建议</b><span title={hint}>{hint}</span><code className="gw-error-code">{code}</code></div>}
     {interruptedWrite && <div className="gw-error-write-hint" role="note">
       本次中断发生在写入工作区或 .git/index 阶段，可能遗留 <code>.git/index.lock</code> 锁文件或半写入文件，建议先刷新并核对工作区状态后再重试。
     </div>}

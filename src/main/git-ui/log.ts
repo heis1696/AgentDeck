@@ -8,11 +8,15 @@ import type {
   GitLogCommit, GitLogData, GitLogRequest, GitUiErrorCode, GitUiResult
 } from '../../shared/git-ui'
 import { overwriteListToken, type RepoContext } from './guard'
+import { classifyFailure } from './git-errors'
 import { validateFiles, type WriteContext } from './commit'
 import { GIT_PROGRESS_POLICIES } from './progress'
+import { rebaseInteractive } from './rebase-plan'
 import { safePath } from './safe-path'
 
 type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; timedOut?: boolean; interruptedWrite?: boolean; staleLockDetected?: boolean; outputId?: string; stdoutBuffer?: Buffer }
+/** 碰撞检测只读 ok / code / stdout / stderr / truncated：RepoContext.git 与 WriteContext.git（后者多一个 cancelled）的公共子集 */
+type OverwriteProbeGit = (args: string[], opts?: { maxBytes?: number }) => Promise<Pick<GitResult, 'ok' | 'code' | 'stdout' | 'stderr' | 'truncated'>>
 type GitRunner = Pick<RepoContext, 'git'>
 const MAX_OUTPUT = 64 * 1024 * 1024
 const BLAME_MAX_BYTES = 4 * 1024 * 1024
@@ -50,9 +54,8 @@ function fail(error: unknown): GitUiResult<never> {
 function checked(result: GitResult, action: string): string {
   if (result.cancelled) throw new LogError('cancelled', `${action}已取消`, result.outputId, result.interruptedWrite, result.staleLockDetected)
   if (!result.ok || result.truncated) {
-    const timedOut = result.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
     throw new LogError(
-      timedOut ? 'timeout' : 'git-failed',
+      classifyFailure(result),
       `${action}失败：${result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`,
       result.outputId,
       result.interruptedWrite,
@@ -165,10 +168,78 @@ function parseDiffFileChanges(statusesRaw: string, statsRaw: string): GitCommitF
   return files
 }
 
+/** query 按 Hash 前缀精确匹配的形式（7–64 位十六进制） */
+const HASH_PREFIX_QUERY = /^[0-9a-f]{7,64}$/i
+
+type LogSearchPlan = {
+  /** 主 walk 的 git 侧过滤参数（--grep / --author / --committer / -S / 日期），须置于 rev 参数之前 */
+  filters: string[]
+  /** message 模式「提交说明 ∪ 作者」并集的 --author=<query> 维度 walk；null = 单命令路径 */
+  unionFilters: string[] | null
+  /** 非 null 时 query 走 Hash 前缀路径：从 0 分批扫描 + Node 侧前缀匹配 */
+  hashPrefix: string | null
+  /** regex 模式开启：git 可能因非法搜索表达式退出 128 */
+  regexActive: boolean
+}
+
+/**
+ * 把搜索条件下沉为 git 原生过滤参数。query 为空时不产生 query 相关过滤（--grep / -S / Hash 前缀都不加）；
+ * 7–64 位十六进制的 query 按 Hash 前缀处理，git 侧仅叠加 author/committer/日期。
+ * git 的头部模式跨类别（--grep × --author × --committer）只取「与」（git 文档 Commit Limiting，2.49 实测一致）：
+ * 「提交说明 ∪ 作者」的并集在无显式 author 过滤时拆成 --grep=<query> 与 --author=<query> 两条 walk 在 Node 合并；
+ * 有显式 author 过滤时 query 只搜提交说明（--grep=<query> --author=<author> 跨类别「与」）。
+ * content 模式 = -S，与头部过滤天然取「与」。regex/caseSensitive 仅由下沉 git 的 message query 驱动，
+ * content 模式对 -S 无意义，author/committer 始终字面量 + 忽略大小写。
+ */
+function buildSearchPlan(input: GitLogRequest, query: string): LogSearchPlan {
+  const rangeFilters: string[] = []
+  if (input.since) rangeFilters.push(`--since=${input.since}`)
+  if (input.until) rangeFilters.push(`--until=${input.until}`)
+  const hashPrefix = query && HASH_PREFIX_QUERY.test(query) ? query.toLowerCase() : null
+  const messageQuery = !!query && !hashPrefix && input.searchMode !== 'content'
+  const contentQuery = !!query && !hashPrefix && input.searchMode === 'content'
+  const regexActive = (messageQuery || contentQuery) && input.regex === true
+  const headerFlags = [
+    messageQuery && input.regex === true ? '-E' : '--fixed-strings',
+    ...(messageQuery && input.caseSensitive !== true ? ['--regexp-ignore-case'] : [])
+  ]
+  const identity: string[] = []
+  if (input.author) identity.push(`--author=${input.author}`)
+  if (input.committer) identity.push(`--committer=${input.committer}`)
+  const filters = [...rangeFilters]
+  // 旗标须随 --grep 一同下发（否则默认 BRE 且大小写敏感）；仅 content 模式且无身份过滤时才不需要
+  if (messageQuery || identity.length) filters.push(...headerFlags)
+  if (messageQuery) filters.push(`--grep=${query}`)
+  if (contentQuery) filters.push(`-S${query}`, ...(input.regex === true ? ['--pickaxe-regex'] : []))
+  filters.push(...identity)
+  if (messageQuery && !input.author) {
+    return {
+      filters,
+      unionFilters: [...headerFlags, `--author=${query}`, ...identity, ...rangeFilters],
+      hashPrefix: null,
+      regexActive
+    }
+  }
+  return { filters, unionFilters: null, hashPrefix, regexActive }
+}
+
+/** 执行 log 命令；regex 模式下 git 因非法搜索表达式退出 128 时转 bad-request（stderr 首行脱敏后随错误返回） */
+async function runLogCommand(ctx: GitRunner, args: string[], regexActive: boolean): Promise<string> {
+  const result: GitResult = await ctx.git(args, { maxBytes: MAX_OUTPUT })
+  if (regexActive && !result.ok && !result.cancelled && !result.truncated && result.code === 128) {
+    const line = result.stderr.split(/\r?\n/).find(part => part.trim()) ?? ''
+    throw new LogError('bad-request', `搜索表达式无效：${sanitizeGitOutput(line).trim() || 'Git 拒绝了该搜索表达式'}`, result.outputId)
+  }
+  return checked(result, '读取提交历史')
+}
+
 export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<GitUiResult<GitLogData>> {
   try {
     if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1) || input.skip !== undefined && (!Number.isSafeInteger(input.skip) || input.skip < 0)) throw new LogError('bad-request', '无效的分页参数')
     if (input.query !== undefined && typeof input.query !== 'string' || input.author !== undefined && (typeof input.author !== 'string' || /[\x00\r\n]/.test(input.author))) throw new LogError('bad-request', '无效的搜索参数')
+    if (input.searchMode !== undefined && input.searchMode !== 'message' && input.searchMode !== 'content' || input.regex !== undefined && typeof input.regex !== 'boolean' || input.caseSensitive !== undefined && typeof input.caseSensitive !== 'boolean' ||
+      input.since !== undefined && (typeof input.since !== 'string' || /[\x00\r\n]/.test(input.since)) || input.until !== undefined && (typeof input.until !== 'string' || /[\x00\r\n]/.test(input.until)) ||
+      input.committer !== undefined && (typeof input.committer !== 'string' || /[\x00\r\n]/.test(input.committer))) throw new LogError('bad-request', '无效的搜索参数')
     const scope = input.scope ?? 'current'
     const wide = scope === 'all' || scope === 'primary'
     if (!wide && scope !== 'current' && !validRef(scope)) throw new LogError('bad-request', '无效的引用')
@@ -198,51 +269,100 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (!snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
     const limit = Math.min(input.limit ?? 200, 500)
     const skip = input.skip ?? 0
-    const query = (input.query ?? '').toLowerCase()
+    const query = input.query ?? ''
     const trackFile = !!input.path
     const followRenames = trackFile && input.follow !== false
+    const search = buildSearchPlan(input, query)
+    const parseCommits = (raw: string): Array<{ commit: GitLogCommit; commitDate: string }> => {
+      if (trackFile) return parseFileLogBatch(raw).map(({ commit, body }) => ({ commit, commitDate: body }))
+      const records = raw.split('\0')
+      const count = (records.length - 1) / 2
+      if (!Number.isInteger(count)) throw new LogError('git-failed', '提交历史格式无效')
+      const items: Array<{ commit: GitLogCommit; commitDate: string }> = []
+      for (let index = 0; index < count; index++) {
+        const commit = parseGitLogOutput(records[2 * index])[0]
+        if (!commit) throw new LogError('git-failed', '提交历史格式无效')
+        items.push({ commit, commitDate: records[2 * index + 1] ?? '' })
+      }
+      return items
+    }
+    if (search.unionFilters) {
+      // message 模式「提交说明 ∪ 作者」并集：--grep 与 --author 各走一条 walk（fetch 到 skip+limit+1 即可保证
+      // 合并排序后的页面前缀稳定），按提交日期降序合并去重后切片分页
+      const fetchSize = skip + limit + 1
+      const seen = new Set<string>()
+      const merged: Array<{ commit: GitLogCommit; commitDate: string }> = []
+      for (const filters of [search.filters, search.unionFilters]) {
+        const args = [
+          '-c', 'core.quotePath=false',
+          'log', '--date-order', '--decorate=full', // 按提交时间排序（各分支按时间交错），同时保证子先于父
+          ...(followRenames ? ['--follow'] : []),
+          ...(trackFile ? ['--name-status', '-z'] : []),
+          `--format=${FORMAT}%x00%cI%x00`,
+          `--max-count=${fetchSize}`,
+          ...filters,
+          ...snapshotTips,
+          ...(input.path ? ['--', `:(top,literal)${input.path}`] : [])
+        ]
+        for (const { commit, commitDate } of parseCommits(await runLogCommand(ctx, args, search.regexActive))) {
+          if (seen.has(commit.hash)) continue
+          seen.add(commit.hash)
+          merged.push({ commit, commitDate })
+        }
+      }
+      merged.sort((x, y) => {
+        const delta = (Date.parse(y.commitDate) || 0) - (Date.parse(x.commitDate) || 0)
+        return delta !== 0 ? delta : x.commit.hash < y.commit.hash ? -1 : 1
+      })
+      const page = merged.slice(skip, skip + limit).map(({ commit }) => commit)
+      return { ok: true, data: { commits: page, hasMore: merged.length > skip + limit, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
+    }
+    if (!search.hashPrefix) {
+      // query 已下沉 git（无 query 或 content 模式）：一次命令完成服务端分页，多取 1 条判断 hasMore
+      const args = [
+        '-c', 'core.quotePath=false',
+        'log', '--date-order', '--decorate=full', // 按提交时间排序（各分支按时间交错），同时保证子先于父
+        ...(followRenames ? ['--follow'] : []),
+        ...(trackFile ? ['--name-status', '-z'] : []),
+        `--format=${FORMAT}%x00%x00`,
+        `--skip=${skip}`,
+        `--max-count=${limit + 1}`,
+        ...search.filters,
+        ...snapshotTips,
+        ...(input.path ? ['--', `:(top,literal)${input.path}`] : [])
+      ]
+      const commits = (await parseCommits(await runLogCommand(ctx, args, search.regexActive))).map(({ commit }) => commit)
+      const hasMore = commits.length > limit
+      const page = commits.slice(0, limit)
+      return { ok: true, data: { commits: page, hasMore, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
+    }
+    // Hash 前缀：git 无法按前缀过滤，保留从 0 分批扫描 + Node 侧前缀匹配（author/committer/日期等 git 侧参数照传）
+    const q = search.hashPrefix
     const matches: GitLogCommit[] = []
-    let offset = query ? 0 : skip
-    let matched = offset
-    const batchSize = query ? 500 : limit + 1
+    let offset = 0
+    let matched = 0
+    const batchSize = 500
     while (matches.length <= limit) {
       const args = [
         '-c', 'core.quotePath=false',
         'log', '--date-order', '--decorate=full', // 按提交时间排序（各分支按时间交错），同时保证子先于父
         ...(followRenames ? ['--follow'] : []),
         ...(trackFile ? ['--name-status', '-z'] : []),
-        `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`,
+        `--format=${FORMAT}%x00%x00`,
+        ...search.filters,
         `--skip=${offset}`,
-        `--max-count=${batchSize}`
+        `--max-count=${batchSize}`,
+        ...snapshotTips,
+        ...(input.path ? ['--', `:(top,literal)${input.path}`] : [])
       ]
-      if (input.author) args.push('--fixed-strings', '--regexp-ignore-case', `--author=${input.author}`)
-      args.push(...snapshotTips)
-      if (input.path) args.push('--', `:(top,literal)${input.path}`)
-      const raw = checked(await ctx.git(args, { maxBytes: MAX_OUTPUT }), '读取提交历史')
-      let count = 0
-      if (trackFile) {
-        const batch = parseFileLogBatch(raw)
-        count = batch.length
-        for (const { commit, body } of batch) {
-          if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, commit.filePath || '', commit.fileOrigPath || '', ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
-          if (matched++ >= skip) matches.push(commit)
-          if (matches.length > limit) break
-        }
-      } else {
-        const records = raw.split('\0')
-        count = (records.length - 1) / 2
-        if (!Number.isInteger(count)) throw new LogError('git-failed', '提交历史格式无效')
-        for (let index = 0; index < count; index++) {
-          const body = records[2 * index + 1]
-          const commit = parseGitLogOutput(records[2 * index])[0]
-          if (!commit) throw new LogError('git-failed', '提交历史格式无效')
-          if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
-          if (matched++ >= skip) matches.push(commit)
-          if (matches.length > limit) break
-        }
+      const batch = parseCommits(await runLogCommand(ctx, args, search.regexActive))
+      for (const { commit } of batch) {
+        if (!commit.hash.toLowerCase().startsWith(q) && !commit.shortHash.toLowerCase().startsWith(q)) continue
+        if (matched++ >= skip) matches.push(commit)
+        if (matches.length > limit) break
       }
-      if (count < batchSize || matches.length > limit) break
-      offset += count
+      if (batch.length < batchSize || matches.length > limit) break
+      offset += batch.length
     }
     const hasMore = matches.length > limit
     const commits = matches.slice(0, limit)
@@ -467,8 +587,20 @@ export async function getBlame(ctx: RepoContext, input: GitBlameRequest): Promis
   } catch (error) { return fail(error) }
 }
 
-/** 硬重置会覆盖的未跟踪文件（含忽略文件、文件与目录互相遮挡）。只查目标有而索引没有的路径 */
-async function findHardResetOverwrites(write: WriteContext, sha: string): Promise<string[]> {
+/** 提交身份校验（沿用 commit.ts 的做法）：缺 user.name / user.email 时给 no-git-identity 提示 */
+async function requireGitIdentity(git: WriteContext['git']): Promise<void> {
+  for (const key of ['user.name', 'user.email']) {
+    const value = await git(['config', '--get', key])
+    if (value.cancelled || value.truncated || (!value.ok && value.code !== 1)) checked(value, '检查 Git 身份')
+    if (!value.ok || !value.stdout.trim()) throw new LogError('no-git-identity', '请先在本机 Git 配置 user.name 和 user.email', value.outputId)
+  }
+}
+
+/**
+ * 硬重置会覆盖的未跟踪文件（含忽略文件、文件与目录互相遮挡）。只查目标有而索引没有的路径。
+ * 阶段 3 撤销的文件同步（op-log.ts）复用同一检测，因此导出且只依赖 write.git。
+ */
+export async function findHardResetOverwrites(write: { git: OverwriteProbeGit }, sha: string): Promise<string[]> {
   const root = checked(await write.git(['rev-parse', '--show-toplevel']), '获取仓库根目录').replace(/\r?\n$/, '')
   const incoming = checked(await write.git(['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=D', '-z', sha], { maxBytes: MAX_OUTPUT }), '比较重置目标').split('\0').filter(Boolean)
   const kinds = new Map<string, Promise<'none' | 'dir' | 'file'>>()
@@ -503,10 +635,7 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
   try {
     if (!['checkout', 'checkout-file', 'cherry-pick', 'revert', 'reset', 'fixup', 'rebase-interactive'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
     if (input.op === 'reset' && !['soft', 'mixed', 'hard'].includes(input.resetMode)) throw new LogError('bad-request', '无效的重置模式')
-    if (input.op === 'fixup' || input.op === 'rebase-interactive') {
-      // 占位：阶段 2 由 rebase-plan.ts 实现（fixup = commit --fixup；交互式变基 = 注入 todo）
-      throw new LogError('unsupported', '交互式变基尚未可用')
-    }
+    if (input.op === 'rebase-interactive') return rebaseInteractive(write, input)
     const sha = await resolveCommit(write, input.commitSha)
     if (input.expectedHeadSha !== undefined && (await headSha(write)) !== input.expectedHeadSha.toLowerCase()) throw new LogError('stale-ref', 'HEAD 已变化，请刷新后重试')
     let args: string[]
@@ -527,6 +656,21 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
       }
       args = ['checkout', sha, '--', literal]
     } else if (input.op === 'reset') args = ['reset', `--${input.resetMode}`, sha]
+    else if (input.op === 'fixup') {
+      // 修补提交：目标必须是 HEAD 祖先且非合并提交；暂存区为空时拒绝；不在冲突中间态执行
+      const kind = await write.conflictKind()
+      if (kind) throw new LogError('bad-request', '请先完成或中止当前的冲突操作再记修补提交')
+      const ancestor = await write.git(['merge-base', '--is-ancestor', sha, 'HEAD'])
+      if (ancestor.cancelled || ancestor.truncated || (!ancestor.ok && ancestor.code !== 1)) checked(ancestor, '校验修补目标')
+      if (!ancestor.ok) throw new LogError('bad-request', '修补目标不在当前分支历史中')
+      const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
+      if (parents.length > 2) throw new LogError('bad-request', '合并提交不能记为修补提交')
+      const staged = await write.git(['diff', '--cached', '--quiet'])
+      if (staged.cancelled || staged.truncated || (!staged.ok && staged.code !== 1)) checked(staged, '检查暂存区')
+      if (staged.ok) throw new LogError('bad-request', '没有已暂存的改动可记为修补提交')
+      await requireGitIdentity(write.git)
+      args = ['commit', `--fixup=${sha}`]
+    }
     else {
       const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
       const parentCount = parents.length - 1

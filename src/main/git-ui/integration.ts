@@ -1,9 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdtemp, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import os from 'node:os'
-import { promisify } from 'node:util'
+import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
   parsePorcelainV2Z,
@@ -44,6 +41,7 @@ import type { TaskStore } from '../store'
 import { deliverySnapshot, deliveryStatus, inspectDelivery, type InspectDeliveryInput } from './delivery'
 import { MANUAL_DELIVERY_REASON } from '../delivery-handoff'
 import { runGitStream } from './exec'
+import { simulateMergeTree } from './merge-preview'
 import type { GitOutput } from './output'
 
 type Preflight = Pick<GitIntegrationWorktreeItem, 'preflight' | 'preflightReason' | 'preflightConflicts' | 'mergeBaseSha'>
@@ -54,7 +52,6 @@ const SQUASH_MAX_BYTES = 2 * 1024 * 1024
 const SQUASH_MAX_COMMITS = 50
 const CHERRY_LINE_PATTERN = /^([-+]) ([0-9a-f]{40}|[0-9a-f]{64})$/i
 const PATCH_ID_LINE_PATTERN = /^([0-9a-f]{40}|[0-9a-f]{64}) /i
-const preflightExec = promisify(execFile)
 
 async function hasNoMergesInRange(root: string, target: string, source: string): Promise<boolean> {
   const merges = await runGitStream(root, ['rev-list', '--merges', '--count', `${target}..${source}`], {
@@ -137,58 +134,19 @@ export async function inspectIntegrationHistory(root: string, target: string, so
   const trees = await Promise.all([target, source].map(ref => runGitStream(root, ['rev-parse', `${ref}^{tree}`], options)))
   if (trees.some(result => !result.ok || result.truncated || !PREFLIGHT_OID.test(result.stdout.trim()))) return { ...unknown, mergeBaseSha }
   if (trees[0].stdout.trim() === trees[1].stdout.trim()) return { preflight: 'identical', mergeBaseSha, preflightReason: '源与目标树相同，但提交历史尚未合入' }
-  // Attributes can select custom merge drivers or change merge semantics. Do not simulate them.
-  const files = await Promise.all([target, source, mergeBaseSha].map(ref => runGitStream(root, ['ls-tree', '-r', '--name-only', '-z', ref], options)))
-  if (files.some(result => !result.ok || result.truncated || result.stdout.split('\0').some(name => name === '.gitattributes' || name.endsWith('/.gitattributes')))) return { ...unknown, mergeBaseSha, preflightReason: '仓库包含合并属性，无法安全模拟' }
-  const config = await runGitStream(root, ['config', '--get-regexp', '^(merge\\.|core\\.attributesfile$)'], options)
-  if (config.ok || config.code !== 1 || config.truncated) return { ...unknown, mergeBaseSha, preflightReason: '合并配置需人工核对，无法可靠模拟' }
-  const common = await runGitStream(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'], options)
-  if (!common.ok || common.truncated || !path.isAbsolute(common.stdout.trim())) return { ...unknown, mergeBaseSha }
-  const commonDir = common.stdout.trim()
-  if (await stat(path.join(commonDir, 'info', 'attributes')).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return { ...unknown, mergeBaseSha, preflightReason: '仓库包含本地合并属性，无法安全模拟' }
-  let temporary = ''
-  try {
-    temporary = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-preflight-'))
-    const emptyConfig = path.join(temporary, 'empty-config')
-    await writeFile(emptyConfig, '')
-    const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
-    Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' })
-    const run = (args: string[]) => preflightExec('git', args, { cwd: temporary, env, timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true })
-    const format = target.length === 64 ? ['--object-format=sha256'] : []
-    await run(['init', '--bare', ...format, '.'])
-    await mkdir(path.join(temporary, 'objects', 'info'), { recursive: true })
-    await writeFile(path.join(temporary, 'objects', 'info', 'alternates'), path.join(commonDir, 'objects') + '\n')
-    try {
-      const result = await run(['-c', `core.attributesFile=${emptyConfig}`, 'merge-tree', '--write-tree', '-z', target, source])
-      const tree = result.stdout.split('\0')[0].trim()
-      if (!PREFLIGHT_OID.test(tree)) return { ...unknown, mergeBaseSha }
-      return tree === trees[0].stdout.trim()
-        ? { preflight: 'identical', mergeBaseSha, preflightReason: '模拟合并结果与目标树相同，但提交历史尚未合入' }
-        : { preflight: 'clean', mergeBaseSha }
-    } catch (error) {
-      const failure = error as { code?: number | string; stdout?: string; killed?: boolean }
-      // merge-tree -z prints tree, then conflict stage records, then an empty field.
-      if (failure.code !== 1 || failure.killed || typeof failure.stdout !== 'string') return { ...unknown, mergeBaseSha }
-      const fields = failure.stdout.split('\0')
-      if (!PREFLIGHT_OID.test(fields[0] || '')) return { ...unknown, mergeBaseSha }
-      const conflicts = new Set<string>()
-      for (const field of fields.slice(1)) {
-        if (!field) break
-        const match = /^[0-7]+ [0-9a-f]+ [123]\t([\s\S]+)$/i.exec(field)
-        if (!match) return { ...unknown, mergeBaseSha }
-        conflicts.add(match[1])
-      }
-      if (!conflicts.size) return { ...unknown, mergeBaseSha }
-      if (await checkSquashEquivalent(root, target, source, mergeBaseSha)) {
-        return { preflight: 'equivalent', mergeBaseSha, preflightReason: '分支累计变更已通过等价提交同步到目标分支' }
-      }
-      return { preflight: 'conflict', mergeBaseSha, preflightConflicts: [...conflicts] }
-    }
-  } catch {
-    return { ...unknown, mergeBaseSha }
-  } finally {
-    if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => {})
+  const simulation = await simulateMergeTree(args => runGitStream(root, args, options), target, source, mergeBaseSha)
+  if (simulation.outcome === 'unknown') {
+    return { ...unknown, mergeBaseSha, ...(simulation.reason ? { preflightReason: simulation.reason } : {}) }
   }
+  if (simulation.outcome === 'clean') {
+    return simulation.treeSha === trees[0].stdout.trim()
+      ? { preflight: 'identical', mergeBaseSha, preflightReason: '模拟合并结果与目标树相同，但提交历史尚未合入' }
+      : { preflight: 'clean', mergeBaseSha }
+  }
+  if (await checkSquashEquivalent(root, target, source, mergeBaseSha)) {
+    return { preflight: 'equivalent', mergeBaseSha, preflightReason: '分支累计变更已通过等价提交同步到目标分支' }
+  }
+  return { preflight: 'conflict', mergeBaseSha, preflightConflicts: simulation.conflictFiles }
 }
 
 export interface IntegrationDeps {

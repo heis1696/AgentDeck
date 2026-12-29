@@ -1,0 +1,40 @@
+/* 阶段 4：错误横幅的分类标题与处置建议行。只用 tokens.css 令牌，禁止字面量颜色。 */
+.gw-error-pill.is-warn {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.gw-error-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-inset);
+  border-top: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+}
+
+.gw-error-hint b {
+  color: var(--text);
+  font-weight: 600;
+  flex: none;
+}
+
+.gw-error-hint span {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.gw-error-hint .gw-error-code {
+  margin-left: auto;
+  flex: none;
+  background: transparent;
+  color: var(--text-faint);
+}

@@ -1,14 +1,15 @@
 // 分支快捷菜单、切换本地分支与合并分支弹窗的目标。
 import { useState } from 'react'
-import { Bot, Copy, GitBranch, GitBranchPlus, GitCompareArrows, GitMerge, Lock, PencilLine } from 'lucide-react'
+import { Bot, Copy, GitBranch, GitBranchPlus, GitCompareArrows, GitMerge, GitPullRequestArrow, Lock, PencilLine } from 'lucide-react'
 import type { GitUiBridge, GitWorkbenchStatus } from '../../../../../shared/git-ui'
 import { expectedRevision, type GitActions } from '../controls'
 import { copyGitText } from '../gitFileActions'
 import type { useGitMenu, GitMenuItem } from '../GitContextMenu'
+import { useBaseBranch } from '../GitRestackDialog'
 import type { useRepoRefs } from '../GitRepoSidebar'
 import type { useRepoCommands } from '../useRepoCommands'
 
-export function useBranchActions({ api, run, open, refs, commands, status, busy, disabled, openCompare }: {
+export function useBranchActions({ api, run, open, refs, commands, status, busy, disabled, openCompare, onRestack }: {
   api: GitUiBridge
   run: GitActions['run']
   open: ReturnType<typeof useGitMenu>['open']
@@ -18,8 +19,11 @@ export function useBranchActions({ api, run, open, refs, commands, status, busy,
   busy: boolean
   disabled: boolean
   openCompare: () => void
+  onRestack?: (branch: string, chooseOnto?: boolean) => void
 }) {
   const [mergeTarget, setMergeTarget] = useState<{ status: GitWorkbenchStatus; sources: Map<string, string | undefined> }>()
+  const repoDir = status?.repoDir || status?.dir || ''
+  const { effectiveBase } = useBaseBranch(repoDir, refs)
 
   async function checkoutLocalBranch(name: string) {
     if (disabled || !status) return
@@ -34,6 +38,36 @@ export function useBranchActions({ api, run, open, refs, commands, status, busy,
     const regular = refs.localBranches.filter(branch => !branch.name.startsWith('agentdeck/'))
     const autoCount = refs.localBranches.length - regular.length
     const list = regular.length ? regular : refs.localBranches.slice(0, 12)
+    const currentSummary = !status.detached && status.branch
+      ? refs.localBranches.find(branch => branch.name === status.branch)
+      : undefined
+    const behindCount = currentSummary && !currentSummary.mergedInto && typeof currentSummary.behindBase === 'number' && currentSummary.behindBase > 0
+      ? currentSummary.behindBase
+      : 0
+    const baseName = effectiveBase?.name
+    const hasBase = typeof api.restackPlan === 'function' && Boolean(baseName && effectiveBase?.source !== 'none')
+    const restackDisabled = disabled || status.detached || !status.branch || status.unborn || !!status.conflictKind
+    const sameBaseNoRemote = baseName === status.branch && (!effectiveBase?.upstreamSha || effectiveBase.upstreamSha === effectiveBase.sha)
+    const restackItems: GitMenuItem[] = hasBase
+      ? [
+        {
+          label: `Restack 到最新 ${baseName}…`,
+          icon: GitPullRequestArrow,
+          meta: behindCount > 0 ? `↓${behindCount}` : undefined,
+          title: sameBaseNoRemote ? `当前已是基础分支 ${baseName}` : `把当前分支的提交重放到最新 ${baseName} 之上`,
+          disabled: restackDisabled || sameBaseNoRemote,
+          action: () => onRestack?.(status.branch)
+        },
+        {
+          label: 'Restack 到…',
+          icon: GitPullRequestArrow,
+          meta: '选择基底',
+          title: '选择其他本地或远端分支作为新基底',
+          disabled: restackDisabled,
+          action: () => onRestack?.(status.branch, true)
+        }
+      ]
+      : []
     const branchItems: GitMenuItem[] = list.map(branch => {
       const current = !status.detached && status.branch === branch.name
       const occupied = !!branch.checkedOutWorktree
@@ -55,6 +89,7 @@ export function useBranchActions({ api, run, open, refs, commands, status, busy,
       { heading: '当前分支' },
       { label: '新建分支…', title: '从当前提交创建，可选择是否立即切换', icon: GitBranchPlus, disabled, action: () => commands.createBranch() },
       { label: '合并其他分支…', title: '把另一个本地或远端分支合并进来', icon: GitMerge, disabled: mergeDisabled, action: openMerge },
+      ...restackItems,
       { label: '重命名当前分支…', title: '只改本地名称，远端分支不受影响', icon: PencilLine, disabled: disabled || status.detached || !status.branch, action: () => commands.open('rename', status.branch) },
       { label: '与其他分支对比', title: '查看两个分支之间的全部文件差异', icon: GitCompareArrows, disabled: busy || status.unborn, action: () => openCompare() },
       { label: '复制分支名', icon: Copy, disabled: !status.branch, action: () => void copyGitText(status.branch, '分支名') }

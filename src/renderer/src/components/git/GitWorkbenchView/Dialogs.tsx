@@ -51,7 +51,7 @@ export function MergeDialog({ mergeTarget, setMergeTarget, run, api }: Pick<Retu
   run: GitActions['run']
   api: GitUiBridge
 }) {
-  return mergeTarget && <GitInputDialog kind="merge" destination={mergeTarget.status.branch} sources={[...mergeTarget.sources.keys()]} onClose={() => setMergeTarget(undefined)} onSubmit={({ name: source, message }) => {
+  return mergeTarget && <GitInputDialog kind="merge" dir={mergeTarget.status.dir} mergePreview={api.mergePreview} destination={mergeTarget.status.branch} sources={[...mergeTarget.sources.keys()]} onClose={() => setMergeTarget(undefined)} onSubmit={({ name: source, message }) => {
     setMergeTarget(undefined)
     const refKind = source.startsWith('refs/heads/') ? 'local' : 'remote'
     const name = source.replace(/^refs\/(heads|remotes)\//, '')

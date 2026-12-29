@@ -655,8 +655,9 @@ try {
   assert.deepEqual(hashesOf(qMerge.commits), [mergeSha])
   const qHash = await expectQuery(c3.slice(0, 10))
   assert.deepEqual(hashesOf(qHash.commits), [c3], '按 Hash 前缀检索')
+  // 阶段 4：query 已下沉到 git（提交说明 ∪ 作者），不再按 Ref 名匹配；'topic' 只命中说明含该词的合并提交
   const qRef = data(await service.log({ dir: repo, scope: 'all', query: 'topic' }))
-  assert.ok(hashesOf(qRef.commits).includes(t2), '按 Ref 关键词应命中 topic 分支头')
+  assert.deepEqual(hashesOf(qRef.commits), [mergeSha], 'query 不再按分支名命中，只命中提交说明含 topic 的合并提交')
   const qNone = await expectQuery('no-such-keyword-xyz')
   assert.deepEqual(qNone.commits, [])
   assert.equal(qNone.hasMore, false)

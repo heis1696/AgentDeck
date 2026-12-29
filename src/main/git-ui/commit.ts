@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitStreamOptions, GitStreamResult } from './exec'
+import { classifyFailure, resolveErrorCode } from './git-errors'
 import { scanIndexMarkers, scanWorktreeMarkers } from './conflict'
 import { computeStagedToken } from './status'
 import type {
@@ -64,10 +65,9 @@ function failure(error: unknown): GitFailure {
 function requireGit(result: GitResult, action: string): void {
   if (result.cancelled) throw new OperationError(`${action}已取消`, 'cancelled', result.outputId, result.interruptedWrite, result.staleLockDetected)
   if (!result.ok || result.truncated) {
-    const timedOut = result.timedOut === true || /\btimed?\s*out\b|\btimeout\b/i.test(result.stderr)
     throw new OperationError(
       `${action}失败：${result.truncated ? 'Git 输出超出安全限制' : (result.stderr.trim() || result.stdout.trim() || 'Git 命令失败')}`,
-      timedOut ? 'timeout' : 'git-failed',
+      classifyFailure(result),
       result.outputId,
       result.interruptedWrite,
       result.staleLockDetected
@@ -470,7 +470,7 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
           }
           if (preservedPaths.length) {
             const baseMsg = error instanceof Error ? error.message : String(error)
-            const code = error instanceof OperationError ? error.code : 'git-failed'
+            const code = resolveErrorCode(error)
             const suffix = preservedPaths.length === 1
               ? `（原文件已安全保留在隔离目录：${preservedPaths[0]}）`
               : `（${preservedPaths.length} 个原文件已安全保留在隔离目录：${preservedPaths[0]} 等）`
@@ -611,7 +611,7 @@ export async function conflictResolveSide(ctx: WriteContext, input: GitConflictR
     requireGit(result, '选用冲突侧')
     if (input.markResolved) {
       const added = await ctx.git(['add', '--', literalPath(file)], { readOnly: false })
-      if (!added.ok || added.cancelled || added.truncated) throw new OperationError(`冲突侧已写入，但暂存失败：${added.stderr.trim() || added.stdout.trim() || 'Git 命令失败'}`, added.cancelled ? 'cancelled' : 'git-failed', added.outputId)
+      if (!added.ok || added.cancelled || added.truncated) throw new OperationError(`冲突侧已写入，但暂存失败：${added.stderr.trim() || added.stdout.trim() || 'Git 命令失败'}`, added.cancelled ? 'cancelled' : classifyFailure(added), added.outputId)
       return { ok: true, data: { file, side: input.side, staged: true, ...(backupPath ? { backupPath } : {}) }, ...(added.outputId ? { outputId: added.outputId } : {}) }
     }
     return { ok: true, data: { file, side: input.side, staged: false, ...(backupPath ? { backupPath } : {}) }, ...(result.outputId ? { outputId: result.outputId } : {}) }
@@ -673,7 +673,7 @@ async function conflictAction(ctx: WriteContext, input: GitConflictActionInput, 
         : action === 'continue' && details.conflictFiles?.length
         ? `仍有 ${details.conflictFiles.length} 个文件未标记已解决，请先处理并点击「标记已解决」后再继续。\n${rawMsg}`
         : rawMsg
-      return { ok: false, code: details.conflictKind || details.conflictFiles?.length ? 'conflict' : 'git-failed', error: friendly, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
+      return { ok: false, code: details.conflictKind || details.conflictFiles?.length ? 'conflict' : classifyFailure(result), error: friendly, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
     }
     return { ok: true, data: { kind: input.kind, completed: true, message: action === 'abort' ? '已中止并清除冲突状态' : '已继续并完成操作' }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) {

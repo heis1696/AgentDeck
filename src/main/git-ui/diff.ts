@@ -6,6 +6,7 @@ import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitUiDiffData, GitUiDiffRequest, GitUiResult } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
 import type { ReadContext } from './status'
+import { classifyFailure, resolveErrorCode } from './git-errors'
 import { hashRawHunk, HUNK_DIFF_OPTIONS, parseRawDiffPatch } from './patch'
 
 const DIFF_MAX_BYTES = 256 * 1024
@@ -22,7 +23,7 @@ function failure(code: Failure['code'], error: string): Failure {
 }
 
 function gitFailure(result: GitReadResult): Failure {
-  return failure('git-failed', result.stderr.trim() || result.stdout.trim() || 'Git 命令执行失败')
+  return failure(classifyFailure(result), result.stderr.trim() || result.stdout.trim() || 'Git 命令执行失败')
 }
 
 function normalizeFile(file: unknown): string | null {
@@ -490,6 +491,6 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       }
     }
   } catch (error) {
-    return failure('git-failed', error instanceof Error ? error.message : String(error))
+    return failure(resolveErrorCode(error), error instanceof Error ? error.message : String(error))
   }
 }

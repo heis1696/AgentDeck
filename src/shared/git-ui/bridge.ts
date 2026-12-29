@@ -79,6 +79,9 @@ import type {
   GitMergePreviewRequest,
   GitMergePreviewData,
 } from './types-log'
+import type { GitOpLogData, GitOpUndoData, GitOpUndoInput } from './types-oplog'
+import type { GitRestackPlanRequest, GitRestackPlanData, GitRestackInput, GitRestackData } from './types-restack'
+import type { GitWorktreeListData, GitWorktreeOpInput, GitWorktreeOpData } from './types-worktree'
 import type { GitBlameRequest, GitBlameData } from './blame'
 
 export interface GitUiBridge {
@@ -118,6 +121,18 @@ export interface GitUiBridge {
   rebasePlan?: (input: GitRebasePlanRequest) => Promise<GitUiResult<GitRebasePlanData>>
   /** 合并 / 变基前的只读冲突预检（一次性对象库 merge-tree） */
   mergePreview?: (input: GitMergePreviewRequest) => Promise<GitUiResult<GitMergePreviewData>>
+  /** 操作日志：当前仓库经工作台执行的写操作，最新在前，上限 200 条（含不可撤销的） */
+  opLog?: (repoDir: string) => Promise<GitUiResult<GitOpLogData>>
+  /** 撤销一条可撤销的操作：带旧值校验的 update-ref，任一引用已变化则整体拒绝（stale-ref + undoConflicts） */
+  opUndo?: (input: GitOpUndoInput) => Promise<GitUiResult<GitOpUndoData>>
+  /** Restack 只读计划：把当前分支接到新基底 onto 上要重放的提交与冲突预检（onto 不要求是 HEAD 祖先） */
+  restackPlan?: (input: GitRestackPlanRequest) => Promise<GitUiResult<GitRestackPlanData>>
+  /** Restack：非交互 rebase，把当前分支的本地提交重放到 onto 之上（冲突时停在变基现场，沿用冲突处理流程） */
+  restack?: (input: GitRestackInput) => Promise<GitUiResult<GitRestackData>>
+  /** 列出本仓库全部工作树（主工作树 / 用户自建 / 托管） */
+  worktrees?: (dir: string) => Promise<GitUiResult<GitWorktreeListData>>
+  /** 工作树管理：add / remove / prune（写，经仓库锁与操作日志）；reveal / open（定位与打开目录） */
+  worktreeOp?: (input: GitWorktreeOpInput) => Promise<GitUiResult<GitWorktreeOpData>>
   fetchAll?: (input: GitFetchAllInput) => Promise<GitUiResult<GitFetchAllData>>
   ignoreFile: (input: GitIgnoreInput) => Promise<GitUiResult<GitIgnoreData>>
   revealFile: (input: GitRevealFileInput) => Promise<GitUiResult<GitRevealFileData>>

@@ -3,8 +3,20 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { GitCompareMode, GitOpenTarget, GitUiDiffRequest } from '../../../../../shared/git-ui'
 import type { DeliveryDiffMode } from '../deliveryReview'
 import type { WorkingFile } from '../WorkingTreePane'
+import { sharedPathKey } from '../../../../../shared/path-key'
+import { defaultSearch, type HistorySearch } from '../GitHistorySearchOptions'
 
+const repoSearch = new Map<string, HistorySearch>()
 const repoModes = new Map<string, NonNullable<GitOpenTarget['mode']>>()
+export function useHistorySearch(dir: string) {
+  const dirKey = sharedPathKey(dir)
+  const [state, setState] = useState(() => ({ dirKey, value: repoSearch.get(dirKey) ?? defaultSearch }))
+  const value = state.dirKey === dirKey ? state.value : repoSearch.get(dirKey) ?? defaultSearch
+  return [value, (next: HistorySearch) => {
+    repoSearch.set(dirKey, next)
+    setState({ dirKey, value: next })
+  }] as const
+}
 
 export function useViewState({ active, location, dirKey, multiRepoOpen }: {
   active: boolean

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type CSSProperties } from 'react'
-import { Cherry, Copy, ExternalLink, FileText, FolderSearch, GitBranchPlus, GitCommitHorizontal, GitCompareArrows, History, RotateCcw, ScanSearch, Sparkles, Tag, Undo2, X } from 'lucide-react'
+import { Cherry, Copy, ExternalLink, FileText, FolderSearch, GitBranchPlus, GitCommitHorizontal, GitCompareArrows, History, ListOrdered, RotateCcw, ScanSearch, Sparkles, Tag, Undo2, Wrench, X } from 'lucide-react'
 import { computeCommitLanes, traceCommitLineage } from '../../../../shared/git-ui'
 import type {
   CommitLaneEdge, CommitLaneRow, CommitLineage, GitBranchSummary, GitCommitDetail, GitCommitRef,
@@ -9,7 +9,10 @@ import { ui } from '../../ui/interaction-center'
 import { expectedRevision, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitFileList } from './GitFileList'
+import { defaultOptions, GitHistorySearchOptions, type HistorySearch } from './GitHistorySearchOptions'
+import { useHistorySearch } from './GitWorkbenchView/useViewState'
 import { GitTooltip } from './GitTooltip'
+import { RebasePlanDialog } from './RebasePlanDialog'
 import { absoluteGitFilePath, copyGitText, formatFileConfirmBody, gitFileName, revealGitFile } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 
@@ -25,6 +28,7 @@ interface Props {
   onCompareRefs?: (baseRef: string, targetRef: string) => void
   onOpenBlame?: (file: string, ref?: string) => void
   onOpenWorkingTree?: () => void
+  onRebaseInteractive?: (commit: GitLogCommit) => void
   focusCommitSha?: string
   pathFilter?: string
   onClearPathFilter?: () => void
@@ -174,13 +178,27 @@ function UncommittedGraph({ width, hasCommits, active, hasLineage }: {
   </svg>
 }
 
+function SearchChip({ children, onRemove }: { children: string; onRemove: () => void }) {
+  return <span className="gw-filter-chip gw-search-chip neutral" title={children}>
+    <span>{children}</span>
+    <button type="button" aria-label="移除" onClick={onRemove}>×</button>
+  </span>
+}
+
 export function LogGraphPane({
-  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, onOpenWorkingTree, focusCommitSha, pathFilter, onClearPathFilter
+  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, onOpenWorkingTree, onRebaseInteractive, focusCommitSha, pathFilter, onClearPathFilter
 }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
   const { open, menu } = useGitMenu(actions.busy)
   const [query, setQuery] = useState('')
+  const [search, setSearch] = useHistorySearch(status.dir)
+  const [draft, setDraft] = useState<typeof defaultOptions>()
+  const filterButton = useRef<HTMLButtonElement>(null)
+  const { searchMode, regex, since, until, committer } = search
+  const content = searchMode === 'content'
+  const caseSensitive = !content && search.caseSensitive
+  const filterCount = [regex, caseSensitive, since, until, committer].filter(Boolean).length
   const [scope, setScope] = useState(readScope)
   const [revision, setRevision] = useState(0)
   const [log, setLog] = useState<LogState>({ commits: [], nextSkip: 0, hasMore: false, loading: true })
@@ -191,6 +209,7 @@ export function LogGraphPane({
   const [detailError, setDetailError] = useState('')
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(0)
+  const [localRebaseCommit, setLocalRebaseCommit] = useState<GitLogCommit | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const previewRef = useRef(onPreview)
   const selectedRef = useRef(selected)
@@ -205,9 +224,21 @@ export function LogGraphPane({
   previewRef.current = onPreview
   selectedRef.current = selected
 
-  const searchKey = JSON.stringify([status.dir, scope, query.trim(), pathFilter || ''])
+  const searchKey = JSON.stringify([status.dir, scope, query.trim(), pathFilter || '', searchMode,
+    regex, caseSensitive, since || '', until || '', committer || ''])
+  const logRequest = {
+    dir: status.dir, scope, limit: PAGE_SIZE, query: query.trim() || undefined,
+    ...(pathFilter ? { path: pathFilter, follow: true } : {}),
+    ...(content ? { searchMode } : {}),
+    ...(regex ? { regex } : {}),
+    ...(caseSensitive ? { caseSensitive } : {}),
+    ...(since ? { since } : {}),
+    ...(until ? { until } : {}),
+    ...(committer ? { committer } : {})
+  }
   currentSearchKey.current = searchKey
   const disabled = actions.busy || status.ownership !== 'writable-main'
+  const hasConflict = Boolean(status.conflictKind || status.conflictFiles.length)
 
   function selectCommit(hash: string) {
     if (selectedRef.current === hash) return
@@ -310,11 +341,24 @@ export function LogGraphPane({
   useEffect(() => {
     if (knownDirRef.current === status.dir) return
     knownDirRef.current = status.dir
+    setDraft(undefined)
     setHovered('')
     setComparePick([])
+    setLocalRebaseCommit(null)
     previewRef.current(undefined)
     if (pathFilter && onClearPathFilter) onClearPathFilter()
   }, [status.dir, pathFilter, onClearPathFilter])
+
+  function changeSearch(changes: Partial<HistorySearch>) {
+    setDraft(undefined)
+    if (draft) filterButton.current?.focus()
+    const next = { ...search, ...changes }
+    next.committer = next.committer.trim()
+    if (searchMode === next.searchMode && regex === next.regex && search.caseSensitive === next.caseSensitive &&
+      since === next.since && until === next.until && committer === next.committer) return
+    invalidateSearch()
+    setSearch(next)
+  }
 
   function invalidateSearch() {
     onSelect()
@@ -365,7 +409,7 @@ export function LogGraphPane({
     const load = async () => {
       try {
         if (typeof api.log !== 'function') throw new Error('当前版本不支持查看提交历史')
-        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter, follow: true } : {}) })
+        const result = await api.log({ ...logRequest, skip: 0 })
         if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         if (!result.ok) {
           // 旧主进程不认识 primary，会当成分支名查找
@@ -417,13 +461,13 @@ export function LogGraphPane({
   }, [api, status.dir, selected])
 
   async function loadMore() {
-    if (loadingRef.current || !log.hasMore) return
+    if (loadingRef.current || !log.hasMore || typeof api.log !== 'function') return
     loadingRef.current = true
     const sequence = logSequence.current
     const skip = log.nextSkip
     setLog(previous => ({ ...previous, loading: true, error: undefined }))
     try {
-      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter, follow: true } : {}) })
+      const result = await api.log({ ...logRequest, skip, snapshotTips: log.snapshotTips })
       if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
       if (!result.ok) {
         setLog(previous => ({ ...previous, loading: false, error: result.error }))
@@ -453,6 +497,29 @@ export function LogGraphPane({
   }
 
   const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
+  const headAncestors = useMemo(() => {
+    const set = new Set<string>()
+    if (!status.headSha || status.unborn || !log.commits.length) return set
+    if (scope === 'current' || (!status.detached && status.branch && scope === `refs/heads/${status.branch}`)) {
+      for (const item of log.commits) set.add(item.hash)
+      return set
+    }
+    const byHash = new Map(log.commits.map(item => [item.hash, item]))
+    if (!byHash.has(status.headSha)) return set
+    const queue = [status.headSha]
+    while (queue.length) {
+      const sha = queue.pop()!
+      if (set.has(sha)) continue
+      set.add(sha)
+      const item = byHash.get(sha)
+      if (item) {
+        for (const parent of item.parents) {
+          if (!set.has(parent)) queue.push(parent)
+        }
+      }
+    }
+    return set
+  }, [log.commits, status.headSha, status.unborn, status.detached, status.branch, scope])
   const activeHighlightSha = useMemo(() => {
     if (hovered && log.commits.some(commit => commit.hash === hovered)) return hovered
     if (selected && log.commits.some(commit => commit.hash === selected)) return selected
@@ -495,6 +562,20 @@ export function LogGraphPane({
     void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash })
   }
 
+  async function createFixup(commit: GitLogCommit) {
+    if (disabled || stagedCount === 0 || !headAncestors.has(commit.hash)) return
+    const shortHash = commit.shortHash || commit.hash.slice(0, 7)
+    if (!await actions.confirm(
+      '创建修补提交？',
+      `将当前已暂存的 ${stagedCount} 个文件改动记为 fixup! 提交（目标 ${shortHash} · ${commit.subject}），变基时会自动并入该提交。`,
+      '创建修补提交'
+    )) return
+    const result = await actions.run(() => api.commitOp({
+      dir: status.dir, op: 'fixup', commitSha: commit.hash, ...expectedRevision(status)
+    }), { label: `正在为 ${shortHash} 创建修补提交…` })
+    if (result) ui.toast.success(result.summary)
+  }
+
   async function checkoutFile(commitSha: string, file: string) {
     if (disabled) return
     if (!await actions.confirm('还原此文件到此提交版本？', formatFileConfirmBody(`将使用 ${commitSha.slice(0, 7)} 中的版本覆盖工作区和暂存区文件，当前改动可能丢失：`, [file]), '还原文件')) return
@@ -506,6 +587,9 @@ export function LogGraphPane({
 
   function commitMenu(commit: GitLogCommit): GitMenuItem[] {
     const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
+    const onCurrentBranch = headAncestors.has(commit.hash)
+    const rebaseDisabled = disabled || !onCurrentBranch || status.detached || status.unborn || hasConflict
+    const fixupDisabled = disabled || stagedCount === 0 || !onCurrentBranch
     const hasTwoPicked = comparePick.length === 2 && comparePick.includes(commit.hash)
     const compareItems: GitMenuItem[] = onCompareRefs ? [
       ...(hasTwoPicked ? [{
@@ -525,6 +609,24 @@ export function LogGraphPane({
       { icon: GitCommitHorizontal, label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)}`, title: '检出此提交到工作区（分离 HEAD 状态，Checkout）', disabled, action: () => void commitOp('checkout', commit) },
       { icon: GitBranchPlus, label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
       { icon: Tag, label: '在此提交打标签…', title: '为此提交创建版本标签 (Tag)', disabled, action: () => actions.createTag(commit.hash) },
+      { divider: true },
+      {
+        icon: ListOrdered,
+        label: '从此提交开始交互式变基…',
+        title: '重排、合并、改写这之后的提交（Rebase -i）',
+        disabled: rebaseDisabled,
+        action: () => {
+          if (onRebaseInteractive) onRebaseInteractive(commit)
+          else setLocalRebaseCommit(commit)
+        }
+      },
+      {
+        icon: Wrench,
+        label: '为此提交创建修补提交',
+        title: '把当前暂存的改动记为 fixup! 提交，变基时自动并进去',
+        disabled: fixupDisabled,
+        action: () => void createFixup(commit)
+      },
       { divider: true },
       { icon: Cherry, label: '拣选到当前分支', title: mergeHint || '把此提交的改动复制到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, action: () => void commitOp('cherry-pick', commit) },
       { icon: Undo2, label: '撤销此提交（新建还原提交）', title: mergeHint || '生成一条反向提交来抵消此提交改动 (Revert)', disabled: disabled || !!mergeHint, action: () => void commitOp('revert', commit) },
@@ -559,14 +661,25 @@ export function LogGraphPane({
 
   return <div className="gw-log-wrap" id="viewLog">
     <div className="gw-log-left">
-      <div className="gw-log-filter">
+      <div className="gw-log-filter" role="search" aria-label="提交历史筛选">
         {pathFilter && <button type="button" className="gw-filter-chip" title={`${pathFilter}（已开启 --follow 追踪重命名）`} aria-label={`清除文件筛选 ${pathFilter}`}
           disabled={!onClearPathFilter} onClick={() => { invalidateSearch(); onClearPathFilter?.() }}><FileText size={13} aria-hidden="true" /><span>{pathFilter}</span><X size={12} aria-hidden="true" /></button>}
         {pathFilter && onOpenBlame && <GitTooltip title="追溯此文件 (Blame)" desc="打开此文件的逐行修改追溯视图">
           <button type="button" className="gw-btn gw-btn-sm" onClick={() => onOpenBlame(pathFilter)}>追溯</button>
         </GitTooltip>}
-        <input type="search" aria-label="搜索提交" placeholder="搜索提交信息 / Hash / 作者 / 分支名…"
+        <input type="search" aria-label={content ? '搜索改动内容' : '搜索提交'}
+          placeholder={content ? '搜索增删了该内容的提交…' : '搜索提交信息 / 作者 / Hash…'}
           value={query} onChange={event => { invalidateSearch(); setQuery(event.target.value) }} />
+        <div className="gw-seg gw-search-modes" role="radiogroup" aria-label="搜索模式">
+          <button type="button" aria-pressed={!content} onClick={() => changeSearch({ searchMode: 'message' })}>提交信息</button>
+          <button type="button" aria-pressed={content} onClick={() => changeSearch({ searchMode: 'content' })}>改动内容</button>
+        </div>
+        <button ref={filterButton} type="button" aria-expanded={Boolean(draft)} aria-haspopup="dialog"
+          className={`gw-btn gw-btn-sm${filterCount ? ' gw-btn-primary' : ''}`}
+          onClick={() => setDraft(draft ? undefined : search)}>筛选{filterCount ? ` · ${filterCount}` : ''}</button>
+        {draft && <GitHistorySearchOptions value={draft} mode={searchMode} trigger={filterButton}
+          onChange={setDraft} onApply={() => changeSearch(draft)} onReset={() => changeSearch(defaultOptions)}
+          onClose={() => setDraft(undefined)} />}
         <select className="gw-select" aria-label="提交范围" value={scope}
           onChange={event => { invalidateSearch(); chooseScope(event.target.value) }}>
           <option value="primary">常用分支</option>
@@ -574,6 +687,13 @@ export function LogGraphPane({
           <option value="current">仅当前分支{status.branch ? ` (${status.branch})` : ''}</option>
           {branches.map(branch => <option key={branch.name} value={`refs/heads/${branch.name}`}>{branch.name}</option>)}
         </select>
+        {regex && <SearchChip onRemove={() => changeSearch({ regex: false })}>正则</SearchChip>}
+        {caseSensitive && <SearchChip onRemove={() => changeSearch({ caseSensitive: false })}>区分大小写</SearchChip>}
+        {(since || until) && <SearchChip onRemove={() => changeSearch({ since: '', until: '' })}>
+          {since && until ? `${since} → ${until}` : since || until}
+        </SearchChip>}
+        {committer && <SearchChip onRemove={() => changeSearch({ committer: '' })}>{`提交者: ${committer}`}</SearchChip>}
+        {/^[0-9a-f]{7,64}$/i.test(query.trim()) && <span className="gw-search-hint">按 Hash 前缀精确匹配</span>}
         {onCompareRefs && <span className="gw-log-hint">Ctrl 选择两条对比</span>}
       </div>
       {comparePick.length === 2 && onCompareRefs && <div className="gw-compare-pick-bar" role="status">
@@ -709,5 +829,8 @@ export function LogGraphPane({
       </div>}
     </div>
     {menu}
+    {!onRebaseInteractive && localRebaseCommit && (
+      <RebasePlanDialog status={status} ontoCommit={localRebaseCommit} actions={actions} onClose={() => setLocalRebaseCommit(null)} />
+    )}
   </div>
 }

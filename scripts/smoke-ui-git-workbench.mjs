@@ -319,6 +319,9 @@ let pendingStashPreview
 let applyDeliveryImpl
 let dismissIntegrationImpl
 let reads = 0
+let opLogEntries = []
+let opLogImpl
+let opUndoImpl
 let savedCredentials = []
 let systemHelperAvailable = true
 let systemHelperName = 'manager'
@@ -460,6 +463,42 @@ const api = window.agentdeck.gitUi = {
   conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
   clearStaleLock: command('clearStaleLock', { cleared: true, path: '/repo/.git/index.lock', ageMs: 45_000, size: 0, summary: '已安全清除陈旧锁文件 .git/index.lock（残留 45 秒）' }),
   outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
+  opLog: async repo => {
+    remember('opLog', repo)
+    if (opLogImpl) return opLogImpl(repo)
+    return ok({ entries: opLogEntries })
+  },
+  opUndo: async request => {
+    remember('opUndo', request)
+    if (opUndoImpl) return opUndoImpl(request)
+    const target = opLogEntries.find(item => item.id === request.id)
+    if (!target) return { ok: false, code: 'not-found', error: '操作记录不存在' }
+    const undoneAt = Date.now()
+    const updated = { ...target, undoable: false, undone: undoneAt }
+    const undoEntry = {
+      id: `undo_${target.id}`,
+      ts: undoneAt,
+      repoDir: target.repoDir,
+      reason: 'op-undo',
+      summary: `撤销 · ${target.summary}`,
+      ok: true,
+      branch: target.branch,
+      headBefore: target.headAfter,
+      headAfter: target.headBefore,
+      headRefBefore: target.headRefAfter,
+      headRefAfter: target.headRefBefore,
+      refs: target.refs.map(change => ({ ref: change.ref, before: change.after, after: change.before })),
+      undoable: true,
+      undoes: target.id
+    }
+    opLogEntries = [undoEntry, ...opLogEntries.map(item => item.id === target.id ? updated : item)]
+    return ok({
+      entry: updated,
+      undoEntry,
+      restored: target.refs.map(change => change.ref),
+      filesSynced: status.staged.length === 0 && status.unstaged.length === 0
+    })
+  },
   credentialList: async () => {
     remember('credentialList', undefined)
     return ok({
@@ -1183,7 +1222,8 @@ for (const ownership of ['locked-by-task', 'readonly-managed']) {
   await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
   assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
   await click(tab(/提交历史/))
-  await waitFor(() => !!query('.gw-commit-row'), `${ownership} 日志`)
+  // 脏工作区时 is-pseudo「未提交改动」行会先于真实提交行同步渲染；只等真实提交行，避免下一行偶发找不到「合并提交」
+  await waitFor(() => !!query('.gw-commit-row:not(.is-pseudo)'), `${ownership} 日志`)
   await context(commitRow(/合并提交/))
   await click(menuItem(/Agent.*解释/))
   assert.equal(last('dispatch').action, 'explain-commit')
@@ -1252,7 +1292,7 @@ const splitCases = [
 ]
 async function prepareSplit(test) {
   await open({ dir, mode: test.mode })
-  await waitFor(() => test.mode === 'log' ? !!query('.gw-commit-row') : !!query('.gw-wt-commit'), `${test.name} 布局`)
+  await waitFor(() => test.mode === 'log' ? !!query('.gw-commit-row:not(.is-pseudo)') : !!query('.gw-wt-commit'), `${test.name} 布局`)
   if (test.output) await click(button(/命令日志/, query('.gw-topbar')))
   const node = query(test.selector)
   assert.ok(node, `缺少分割条：${test.name}`)
@@ -1769,7 +1809,7 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.doesNotMatch(query('.gw-auth-hint', errorBanner)?.textContent || '', /SmartGit/)
   assert.equal(errorText?.textContent, sanitizeGitOutput(authError), '显示完整脱敏错误')
   assert.equal(window.getComputedStyle(errorText).userSelect, 'text', '错误正文样式应允许用户选中')
-  assert.match(errorBanner.textContent, /获取失败/, '错误横幅应展示中文失败操作')
+  assert.match(errorBanner.textContent, /获取 · 凭据失效/, '错误横幅胶囊展示分类标题（阶段 4：操作名 · 错误分类短语）')
   const selection = window.getSelection()
   const textRange = document.createRange()
   textRange.selectNodeContents(errorText)
@@ -3261,6 +3301,319 @@ assert.deepEqual(added, ['/picked-repo'])
       await waitFor(() => !query('.gw-error-banner[role=alert]'), '可关闭超时错误横幅')
     } finally {
       api.sync = originalSync
+      status = dirty
+    }
+  }
+
+  // ===== 阶段 3 · 子单 B：Output 抽屉「操作记录」与撤销确认框（GitUndoDialog） =====
+  {
+    const originalEntries = opLogEntries
+    const originalOpLogImpl = opLogImpl
+    const originalOpUndoImpl = opUndoImpl
+    const originalSyncMode = syncMode
+    try {
+      const shaDel = '9c8d7e6543210000000000000000000000000000'
+      const shaMain0 = '0aa11bb000000000000000000000000000000000'
+      const shaMain1 = 'a0f1e2d000000000000000000000000000000000'
+      const shaFix0 = 'c2b3a4d000000000000000000000000000000000'
+      const shaFix1 = 'd3c4b5e000000000000000000000000000000000'
+      const shaNew = '11223344556677889900aabbccddeeff00112233'
+      const shaConflictActual = 'c9d0e1f000000000000000000000000000000000'
+      const now = Date.now()
+      opLogEntries = [
+        {
+          id: 'op_del',
+          ts: now - 10_000,
+          repoDir: dir,
+          reason: 'branch-op',
+          summary: '删除分支 · feat/login',
+          ok: true,
+          branch: 'main',
+          headBefore: head,
+          headAfter: head,
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [{ ref: 'refs/heads/feat/login', before: shaDel, after: '' }],
+          snapshotRef: 'refs/agentdeck/oplog/op_del',
+          undoable: true
+        },
+        {
+          id: 'op_rebase',
+          ts: now - 20_000,
+          repoDir: dir,
+          reason: 'commit-op',
+          summary: '交互式变基 · main',
+          ok: true,
+          branch: 'main',
+          headBefore: shaMain0,
+          headAfter: shaMain1,
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [
+            { ref: 'refs/heads/main', before: shaMain0, after: shaMain1 },
+            { ref: 'refs/heads/fix/retry', before: shaFix0, after: shaFix1 },
+            { ref: 'refs/heads/feat/login', before: 'e4f5a60000000000000000000000000000000000', after: 'f5a6b70000000000000000000000000000000000' }
+          ],
+          snapshotRef: 'refs/agentdeck/oplog/op_rebase',
+          undoable: true
+        },
+        {
+          id: 'op_create',
+          ts: now - 30_000,
+          repoDir: dir,
+          reason: 'branch-op',
+          summary: '新建分支 · feat/new',
+          ok: true,
+          branch: 'main',
+          headBefore: head,
+          headAfter: head,
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [{ ref: 'refs/heads/feat/new', before: '', after: shaNew }],
+          undoable: true
+        },
+        {
+          id: 'op_undone',
+          ts: now - 40_000,
+          repoDir: dir,
+          reason: 'commit-op',
+          summary: '重置分支 · main',
+          ok: true,
+          branch: 'main',
+          headBefore: 'b1a2f30000000000000000000000000000000000',
+          headAfter: '3f2e1d0000000000000000000000000000000000',
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [{ ref: 'refs/heads/main', before: 'b1a2f30000000000000000000000000000000000', after: '3f2e1d0000000000000000000000000000000000' }],
+          undoable: false,
+          undone: now - 35_000
+        },
+        {
+          id: 'op_failed',
+          ts: now - 50_000,
+          repoDir: dir,
+          reason: 'push',
+          summary: '推送 · main',
+          ok: false,
+          branch: 'main',
+          headBefore: head,
+          headAfter: head,
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [],
+          undoable: false,
+          undoBlocked: '操作未成功，无需撤销'
+        },
+        {
+          id: 'op_blocked',
+          ts: now - 60_000,
+          repoDir: dir,
+          reason: 'stage',
+          summary: '暂存 · 2 个文件',
+          ok: true,
+          branch: 'main',
+          headBefore: head,
+          headAfter: head,
+          headRefBefore: 'refs/heads/main',
+          headRefAfter: 'refs/heads/main',
+          refs: [],
+          undoable: false,
+          undoBlocked: '没有引用变化，不可撤销'
+        }
+      ]
+      // 仅 untracked 不算工作区不干净
+      status = { ...clean, untracked: [{ path: 'only-untracked.txt', untracked: true }], totalEntries: 1 }
+      await open({ dir, mode: 'working-tree' })
+      if (!query('.gw-output .gw-scroll')) await click(button(/命令日志/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-oplog-sec'), '展开抽屉应渲染操作记录区')
+
+      // (a) 列表内容、可撤销计数、按钮可见性、展开多引用明细、只看可撤销过滤
+      const oplogSec = query('.gw-oplog-sec')
+      assert.match(query('.gw-oplog-head', oplogSec).textContent, /操作记录.*可撤销 3.*最多保留 200 条/)
+      const opRows = () => all('.gw-oplog-row', oplogSec)
+      assert.equal(opRows().length, 6)
+      const findOpRow = pattern => opRows().find(node => pattern.test(query('.gw-oplog-sum', node)?.textContent || ''))
+      const delRow = findOpRow(/^删除分支 · feat\/login$/)
+      assert.match(delRow.textContent, /heads\/feat\/login/)
+      assert.match(delRow.textContent, /9c8d7e6/)
+      assert.match(delRow.textContent, /已删除/)
+      assert.match(delRow.textContent, /快照 9c8d7e6/)
+      assert.ok(button(/^撤销$/, delRow), '可撤销行应显示撤销按钮')
+
+      const rebaseRow = findOpRow(/^交互式变基 · main$/)
+      assert.match(rebaseRow.textContent, /\+2 个引用/)
+      await click(query('.gw-oplog-main', rebaseRow))
+      assert.ok(query('.gw-oplog-details table', rebaseRow), '点击行应展开全部引用变化')
+      assert.equal(all('.gw-oplog-details tr', rebaseRow).length, 3)
+
+      const createRow = findOpRow(/^新建分支 · feat\/new$/)
+      assert.match(createRow.textContent, /1122334/)
+
+      const undoneRow = findOpRow(/^重置分支 · main$/)
+      assert.ok(undoneRow.classList.contains('is-undone'), '已撤销行应带置灰与删除线类')
+      assert.match(undoneRow.textContent, /已撤销 \d{2}:\d{2}:\d{2}/)
+      assert.equal(all('button.gw-oplog-undo', undoneRow).length, 0, '已撤销行不得出现撤销按钮')
+
+      const failedRow = findOpRow(/推送 · main/)
+      assert.ok(failedRow.classList.contains('is-failed'), '失败操作应标记失败样式')
+      assert.match(failedRow.textContent, /操作未成功，无需撤销/)
+      assert.equal(all('button.gw-oplog-undo', failedRow).length, 0, '失败操作不得出现撤销按钮')
+
+      const blockedRow = findOpRow(/暂存 · 2 个文件/)
+      assert.match(blockedRow.textContent, /没有引用变化，不可撤销/)
+      assert.equal(all('button.gw-oplog-undo', blockedRow).length, 0, '不可撤销行不得出现撤销按钮')
+
+      await click(query('.gw-oplog-filter input[type=checkbox]', oplogSec))
+      assert.equal(opRows().length, 3, '勾选只看可撤销后仅保留可撤销项')
+      await click(query('.gw-oplog-filter input[type=checkbox]', oplogSec))
+      assert.equal(opRows().length, 6, '取消勾选恢复全部记录')
+
+      // (b) 点「撤销」弹确认框，列出引用短 SHA，主按钮聚焦，ESC 与遮罩可关闭
+      await click(button(/^撤销$/, delRow))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '点击撤销应弹出确认框')
+      let dialog = query('.gw-oplog-dialog[role=dialog]', document)
+      assert.match(query('.gw-oplog-dialog-title', dialog).textContent, /撤销：删除分支 · feat\/login/)
+      assert.match(query('.gw-oplog-tbl', dialog).textContent, /refs\/heads\/feat\/login.*已删除.*9c8d7e6/)
+      assert.match(query('.gw-oplog-note', dialog).textContent, /工作区干净：引用恢复后，当前分支的文件内容也会一并回到操作前的状态/)
+      const primaryBtn = button(/^撤销此操作$/, dialog)
+      assert.equal(document.activeElement, primaryBtn, '打开撤销确认框后焦点应落到主按钮')
+      await key(dialog, 'Escape')
+      await waitFor(() => !query('.gw-oplog-dialog', document), 'ESC 应关闭确认框')
+
+      // 验证遮罩点击可关闭确认框，以及 other failure（bad-request）显示内联错误且保留关闭
+      await click(button(/^撤销$/, findOpRow(/^删除分支 · feat\/login$/)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '重新打开确认框测遮罩与失败分支')
+      await click(query('.gw-oplog-dialog', document).parentElement)
+      await waitFor(() => !query('.gw-oplog-dialog', document), '点击遮罩应关闭确认框')
+
+      opUndoImpl = async () => ({ ok: false, code: 'bad-request', error: '该操作已不可撤销' })
+      await click(button(/^撤销$/, findOpRow(/^删除分支 · feat\/login$/)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '打开确认框测 bad-request')
+      await act(async () => { ui.toast.clear() })
+      await click(button(/^撤销此操作$/, query('.gw-oplog-dialog', document)))
+      await waitFor(() => !!query('.gw-oplog-dialog .gw-inline-err', document), '其他失败应显示内联错误')
+      assert.match(query('.gw-oplog-dialog .gw-inline-err', document).textContent, /该操作已不可撤销/)
+      assert.equal(ui.getState().toasts.length, 0, '其他失败由 failure 横幅承接，确认框不得重复 toast')
+      await click(button(/^关闭$/, query('.gw-oplog-dialog .gw-oplog-dialog-foot', document)))
+      await waitFor(() => !query('.gw-oplog-dialog', document), '失败后可点击关闭收起确认框')
+      await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
+      opUndoImpl = undefined
+
+      // (c) 确认撤销 -> pending 时显示「撤销中…」、opUndo({ dir, id }) 调用一次、成功 toast、行变已撤销
+      let releaseUndo
+      opUndoImpl = () => new Promise(resolve => { releaseUndo = resolve })
+      await click(button(/^撤销$/, findOpRow(/^删除分支 · feat\/login$/)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '重新打开撤销确认框')
+      dialog = query('.gw-oplog-dialog[role=dialog]', document)
+      await act(async () => { ui.toast.clear() })
+      const undoBeforeOk = count('opUndo')
+      await click(button(/^撤销此操作$/, dialog))
+      await waitFor(() => !!button(/^撤销中…$/, dialog) && !!button(/^撤销中…$/, findOpRow(/^删除分支 · feat\/login$/)), '撤销进行中确认框与列表行应显示禁用撤销中')
+      assert.equal(button(/^撤销中…$/, findOpRow(/^删除分支 · feat\/login$/)).disabled, true)
+      opUndoImpl = undefined
+      const delEntry = opLogEntries.find(item => item.id === 'op_del')
+      const undoneAtOk = Date.now()
+      const updatedDel = { ...delEntry, undoable: false, undone: undoneAtOk }
+      const undoEntryOk = {
+        id: 'undo_op_del',
+        ts: undoneAtOk,
+        repoDir: dir,
+        reason: 'op-undo',
+        summary: `撤销 · ${delEntry.summary}`,
+        ok: true,
+        branch: delEntry.branch,
+        headBefore: delEntry.headAfter,
+        headAfter: delEntry.headBefore,
+        headRefBefore: delEntry.headRefAfter,
+        headRefAfter: delEntry.headRefBefore,
+        refs: delEntry.refs.map(change => ({ ref: change.ref, before: change.after, after: change.before })),
+        undoable: true,
+        undoes: delEntry.id
+      }
+      opLogEntries = [undoEntryOk, ...opLogEntries.map(item => item.id === 'op_del' ? updatedDel : item)]
+      await act(async () => {
+        releaseUndo(ok({ entry: updatedDel, undoEntry: undoEntryOk, restored: ['refs/heads/feat/login'], filesSynced: true }))
+      })
+      await waitFor(() => count('opUndo') === undoBeforeOk + 1 && !query('.gw-oplog-dialog', document), '确认后调用 opUndo 并关闭确认框')
+      assert.deepEqual(last('opUndo'), { dir, id: 'op_del' })
+      assert.ok(ui.getState().toasts.some(t => t.kind === 'success' && /已撤销：删除分支 · feat\/login · 1 个引用已恢复/.test(t.text)), '撤销成功应弹出 toast')
+      await waitFor(() => findOpRow(/^删除分支 · feat\/login$/)?.classList.contains('is-undone'), '撤销成功后该行应变为已撤销')
+      assert.ok(findOpRow(/^撤销 · 删除分支 · feat\/login$/), '撤销后应出现新的 op-undo 记录')
+
+      // onChanged 防抖：连发多次变更应在 ~150ms 后合并重拉一次 opLog
+      const opLogBeforeBurst = count('opLog')
+      await act(async () => {
+        emit('changed', { repoDir: dir, reason: 'burst-1', ts: Date.now() })
+        emit('changed', { repoDir: dir, reason: 'burst-2', ts: Date.now() })
+        emit('changed', { repoDir: dir, reason: 'burst-3', ts: Date.now() })
+      })
+      assert.equal(count('opLog'), opLogBeforeBurst, 'onChanged 防抖窗口内不应立即重拉 opLog')
+      await waitFor(() => count('opLog') === opLogBeforeBurst + 1, 'onChanged 防抖后合并重拉一次 opLog')
+
+      // (d) opUndo 返回 stale-ref + undoConflicts -> 冲突态只留「关闭」、无重复 toast、failure 横幅可见
+      opUndoImpl = async () => ({
+        ok: false,
+        code: 'stale-ref',
+        error: 'refs/heads/main 当前值与记录不一致',
+        undoConflicts: [{ ref: 'refs/heads/main', expected: shaMain1, actual: shaConflictActual }]
+      })
+      await click(button(/^撤销$/, findOpRow(/^交互式变基 · main$/)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '打开变基撤销确认框')
+      await act(async () => { ui.toast.clear() })
+      await click(button(/^撤销此操作$/, query('.gw-oplog-dialog', document)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=alertdialog]', document), 'stale-ref 应切换为 alertdialog 冲突态')
+      const conflictDlg = query('.gw-oplog-dialog[role=alertdialog]', document)
+      assert.match(query('.gw-oplog-dialog-title', conflictDlg).textContent, /无法撤销：交互式变基 · main/)
+      assert.ok(query('.gw-oplog-tbl tr.is-conflict', conflictDlg), '冲突行应标记冲突样式')
+      assert.match(query('.gw-oplog-tbl', conflictDlg).textContent, /refs\/heads\/main.*a0f1e2d.*c9d0e1f ≠/)
+      const conflictFootBtns = all('.gw-oplog-dialog-foot button', conflictDlg)
+      assert.deepEqual(conflictFootBtns.map(node => node.textContent.trim()), ['关闭'], '冲突态底部只能保留关闭按钮')
+      assert.ok(query('.gw-error-banner[role=alert]'), 'failure 横幅应显示撤销失败')
+      assert.equal(ui.getState().toasts.length, 0, '确认框处理 stale-ref 时不得重复 toast')
+      await click(conflictFootBtns[0])
+      await waitFor(() => !query('.gw-oplog-dialog', document), '点击关闭收起冲突确认框')
+      await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
+
+      // (f) 工作区不干净时主按钮文案为「仅恢复引用」，before 空显示「删除」，成功后 toast 提示文件未改动
+      opUndoImpl = undefined
+      status = dirty
+      await refresh()
+      await waitFor(() => !!button(/提交全部改动|提交/, query('.gw-wt-commit')), '同步脏工作区状态')
+      await click(button(/^撤销$/, findOpRow(/^新建分支 · feat\/new$/)))
+      await waitFor(() => !!query('.gw-oplog-dialog[role=dialog]', document), '脏工作区打开撤销确认框')
+      const dirtyDlg = query('.gw-oplog-dialog[role=dialog]', document)
+      assert.match(query('.gw-oplog-tbl', dirtyDlg).textContent, /refs\/heads\/feat\/new.*1122334.*删除/)
+      assert.match(query('.gw-oplog-warn', dirtyDlg).textContent, /工作区有 5 个未提交改动：撤销只恢复引用/)
+      const onlyRefsBtn = button(/^仅恢复引用$/, dirtyDlg)
+      await act(async () => { ui.toast.clear() })
+      await click(onlyRefsBtn)
+      await waitFor(() => !query('.gw-oplog-dialog', document), '仅恢复引用成功后关闭确认框')
+      assert.ok(ui.getState().toasts.some(t => t.kind === 'success' && /已撤销：新建分支 · feat\/new · 1 个引用已恢复，文件未改动/.test(t.text)), 'filesSynced=false 应提示文件未改动')
+
+      // busy 时禁用撤销按钮
+      syncMode = 'pending'
+      await click(button(/^拉取/, query('.gw-topbar')))
+      await waitFor(() => !!query('.gw-progress-bar'), '拉取开始进入 busy 态')
+      const busyUndoBtns = all('button.gw-oplog-undo', oplogSec)
+      assert.ok(busyUndoBtns.length > 0 && busyUndoBtns.every(node => node.disabled), 'busy 时必须禁用操作记录撤销按钮')
+      await act(async () => { releaseSync(ok({ op: 'pull', summary: '完成' })) })
+      syncMode = 'success'
+      await waitFor(() => !query('.gw-progress-bar'), '拉取结束退出 busy 态')
+
+      // (e) opLog 返回 unsupported -> 不渲染「操作记录」区且不报错、不弹横幅
+      await act(async () => { ui.toast.clear() })
+      opLogImpl = async () => ({ ok: false, code: 'unsupported', error: '操作日志服务不可用' })
+      await open({ dir, mode: 'working-tree' })
+      if (!query('.gw-output .gw-scroll')) await click(button(/命令日志/, query('.gw-topbar')))
+      await waitFor(() => count('opLog') > opLogBeforeBurst + 1 && !!query('.gw-output .gw-scroll'), 'unsupported 场景完成 opLog 探测')
+      assert.equal(query('.gw-oplog-sec'), null, 'opLog 返回 unsupported 时不得渲染操作记录区')
+      assert.equal(query('.gw-error-banner[role=alert]'), null, 'opLog 返回 unsupported 时不得弹错误横幅')
+      assert.equal(ui.getState().toasts.some(t => t.kind === 'error'), false, 'opLog 返回 unsupported 时不得弹错误 toast')
+    } finally {
+      opLogEntries = originalEntries
+      opLogImpl = originalOpLogImpl
+      opUndoImpl = originalOpUndoImpl
+      syncMode = originalSyncMode
       status = dirty
     }
   }

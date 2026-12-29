@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 完善第四批（分支体检与 Restack / 历史搜索 / 工作树 / 错误分类）视觉基准</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button,select,input{font:inherit;color:var(--text)}
+button{background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer}
+button.primary{background:var(--cta-bg);color:var(--cta-ink);border-color:var(--cta-border);font-weight:600}
+button.ghost{background:transparent;border-color:transparent}button.danger{color:var(--status-failed-fg)}
+button:disabled{opacity:.5;cursor:default}
+h2{font-size:13px;margin:0 0 8px;color:var(--text-dim);font-weight:600}
+section{margin:16px 18px}.panel{border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.end{margin-left:auto}.dim{color:var(--text-dim)}.faint{color:var(--text-faint)}
+.mono,code,pre{font:12px/1.6 Consolas,"Cascadia Mono",monospace}
+.stage{background:color-mix(in srgb,var(--bg-inset) 70%,var(--bg));padding:28px;display:flex;gap:36px;align-items:flex-start;flex-wrap:wrap}
+.good{color:var(--status-done-fg)}.bad{color:var(--status-failed-fg)}.warn{color:var(--status-queued-fg)}.sha{color:var(--text-dim)}.sha.b{color:var(--accent);font-weight:600}
+.btn-sm{padding:2px 9px;font-size:12px;border-radius:5px}
+.legend{display:flex;gap:14px;padding:6px 12px;font-size:12px;color:var(--text-dim);flex-wrap:wrap}
+/* 既有胶囊体系：.gw-pill.gw-pill-{ok,warn,muted,accent}（status-*-bg/fg 令牌），本批新增变体见下 */
+.pill{display:inline-flex;align-items:center;padding:1px 5px;border-radius:var(--radius-xs);font-size:var(--text-micro);font-weight:600;flex:none;white-space:nowrap}
+.pill.ok{background:var(--status-done-bg);color:var(--status-done-fg)}
+.pill.warn{background:var(--status-queued-bg);color:var(--status-queued-fg)}
+.pill.muted{background:var(--status-cancelled-bg);color:var(--status-cancelled-fg)}
+.pill.accent{background:var(--accent-soft);color:var(--accent)}
+.pill.run{background:var(--status-running-bg);color:var(--status-running-fg)}
+.pill.violet{background:var(--violet-soft);color:var(--tint-violet-fg)}
+/* ---------- A 侧栏本地分支（与 .gw-sidebar / .gw-tree-item 同规格） ---------- */
+.side{width:300px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);font-size:12px}
+.side-head{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border);color:var(--text-dim)}
+.side-head b{color:var(--text);font-weight:600}.side-head .cnt{margin-left:auto;color:var(--text-faint)}
+.health{display:flex;gap:6px;align-items:center;padding:5px 10px;border-bottom:1px solid var(--border);background:var(--bg-inset);font-size:var(--text-caption);color:var(--text-dim)}
+.health .pill{cursor:pointer}
+.tree{display:flex;flex-direction:column;padding:4px 0}
+.item{display:flex;align-items:center;gap:6px;padding:4px 10px;min-width:0;border:0;background:transparent;border-radius:0;text-align:left;font-size:12px}
+.item:hover{background:var(--bg-hover)}.item.active{background:var(--accent-soft)}
+.item .clip{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item .cur{padding:1px 4px;border-radius:var(--radius-xs);background:var(--bg-raised);color:var(--accent);font-size:var(--text-micro);font-weight:600}
+.item .icon{color:var(--text-faint);flex:none}
+.item .meta{color:var(--text-faint);font-family:var(--font-mono);font-size:var(--text-micro);flex:none}
+.item .rbtn{visibility:hidden}.item:hover .rbtn{visibility:visible}
+.sub{margin:4px 0 4px 22px;font-size:var(--text-caption);color:var(--text-faint)}
+/* 右键菜单（与 .gw-menu 同规格） */
+.menu{width:260px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);box-shadow:var(--shadow-pop);padding:4px;font-size:12px}
+.menu .mi{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:5px}.menu .mi:hover{background:var(--bg-hover)}
+.menu .mi.off{opacity:.45}.menu .mi.danger{color:var(--status-failed-fg)}.menu .sep{height:1px;margin:4px 2px;background:var(--border)}
+.menu .mi small{margin-left:auto;color:var(--text-faint);font-family:var(--font-mono)}
+/* ---------- 对话框（与 .gw-dialog 同规格：圆角 10、内边距 14/16、shadow-pop） ---------- */
+.dlg{width:440px;border:1px solid var(--border);border-radius:10px;background:var(--bg-raised);padding:14px 16px;box-shadow:var(--shadow-pop)}
+.dlg.wide{width:600px}
+.dlg-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}.dlg-head b{font-size:14px}.dlg-head .x{margin-left:auto}
+.dlg-head svg{color:var(--accent)}.dlg-head.warn svg{color:var(--status-failed-fg)}
+.dlg-sub{color:var(--text-dim);margin:0 0 12px}
+.dlg-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.tbl{border:1px solid var(--border);border-radius:8px;overflow:hidden}.tbl table{width:100%;border-collapse:collapse}
+.tbl th{font-size:12px;font-weight:600;color:var(--text-faint);text-align:left;padding:6px 10px;background:var(--bg-inset);border-bottom:1px solid var(--border)}
+.tbl td{padding:5px 10px;border-bottom:1px solid var(--border);vertical-align:middle}.tbl tr:last-child td{border-bottom:0}
+.tbl tr.conflict td{background:color-mix(in srgb,var(--status-failed-fg) 8%,transparent)}
+.tbl tr.conflict td:first-child{box-shadow:inset 3px 0 0 var(--status-failed-fg)}
+.note{display:flex;gap:8px;align-items:flex-start;margin:10px 0 0;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--text-dim);background:var(--bg-inset)}
+.note i{color:var(--accent);font-style:normal;flex:none}
+.note.warn{background:color-mix(in srgb,var(--status-queued-fg) 8%,transparent);box-shadow:inset 3px 0 0 color-mix(in srgb,var(--status-queued-fg) 55%,transparent)}
+.note.warn i{color:var(--status-queued-fg)}
+.note.bad{background:color-mix(in srgb,var(--status-failed-fg) 8%,transparent);box-shadow:inset 3px 0 0 color-mix(in srgb,var(--status-failed-fg) 55%,transparent)}
+.note.bad i{color:var(--status-failed-fg)}
+.note.ok{background:var(--status-done-bg);color:var(--status-done-fg)}
+.note.ok i{color:var(--status-done-fg)}
+.onto{display:grid;grid-template-columns:auto 1fr auto;gap:6px 10px;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:10px}
+.onto .opt{display:flex;gap:6px;align-items:center}.onto label{display:flex;gap:6px;align-items:center;font-size:12px}
+label.chk{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--text-dim);margin-top:8px}.onto input,.onto select{accent-color:var(--accent)}
+.form{display:grid;grid-template-columns:88px 1fr;gap:8px 10px;align-items:center;margin-top:6px}
+.form label{color:var(--text-dim);font-size:12px}.form input,.form select{height:26px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);min-width:0}
+.form .full{grid-column:1/-1}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;background:var(--bg-raised)}
+.seg button{border:0;border-radius:0;padding:2px 10px;font-size:12px;background:transparent;color:var(--text-dim)}
+.seg button.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+/* ---------- C 提交历史筛选栏（与 .gw-log-filter 同规格：高 26 输入、gw-select、gw-filter-chip） ---------- */
+.filter{display:flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);width:820px;flex-wrap:wrap}
+.filter .search{flex:1;min-width:200px;height:26px;padding:0 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg-raised);color:var(--text)}
+.select{height:26px;padding:0 6px;border:1px solid var(--border);border-radius:6px;background:var(--bg-raised)}
+.chip{display:inline-flex;align-items:center;gap:6px;max-width:45%;padding:3px 8px;border:1px solid var(--nav-active-border);border-radius:var(--radius-pill);background:var(--accent-soft);color:var(--accent);font-family:var(--font-mono);font-size:var(--text-micro);white-space:nowrap}
+.chip button{border:0;background:transparent;padding:0;line-height:1;color:inherit}
+.chip.neutral{background:var(--bg-inset);color:var(--text-dim);border-color:var(--border)}
+.hint{font-size:var(--text-micro);color:var(--text-faint)}
+.pop{width:280px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);box-shadow:var(--shadow-pop);padding:10px 12px;font-size:12px}
+.pop .fh{display:flex;align-items:center;margin-bottom:8px}.pop .fh b{font-weight:600}.pop .fh span{margin-left:auto;color:var(--text-faint);font-size:var(--text-micro)}
+.pop .fr{display:grid;grid-template-columns:64px 1fr;gap:6px 8px;align-items:center;margin-top:8px}
+.pop .fr input{height:24px;padding:0 6px;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--text);font-family:var(--font-mono);font-size:12px}
+.pop .fchks{display:flex;gap:14px;margin-top:8px}
+/* ---------- D 工作树对话框 ---------- */
+.wt{display:flex;flex-direction:column;gap:0;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.wt-r{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:2px 8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border)}
+.wt-r:last-child{border-bottom:0}.wt-r:hover{background:var(--bg-hover)}.wt-r.cur{background:var(--accent-soft)}
+.wt-r .ic{color:var(--text-faint)}.wt-r.cur .ic{color:var(--accent)}
+.wt-r .p{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wt-r .p small{margin-left:8px;color:var(--text-faint)}
+.wt-r .sub{grid-column:2;display:flex;gap:6px;align-items:center;margin:0;font-size:var(--text-caption);color:var(--text-dim)}
+.wt-r .acts{grid-row:1/3;grid-column:3;display:flex;gap:4px;visibility:hidden}.wt-r:hover .acts{visibility:visible}
+.wt-r.cur .acts{visibility:visible}
+.wt-bar{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--bg-inset);border-bottom:1px solid var(--border);color:var(--text-dim);font-size:12px}
+.wt-add{padding:8px 10px;border-top:1px solid var(--border);background:var(--bg-inset)}
+/* ---------- E 错误横幅（与 .gw-error-banner 同规格） ---------- */
+.banner{width:760px;border:1px solid var(--border);border-left:3px solid var(--status-failed-fg);border-radius:8px;background:var(--bg-raised);font-size:12px;overflow:hidden}
+.b-head{display:flex;align-items:center;gap:8px;padding:6px 12px}
+.b-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:var(--radius-pill);background:var(--status-failed-bg);color:var(--status-failed-fg);font-weight:600;white-space:nowrap}
+.b-pill.warn{background:var(--status-queued-bg);color:var(--status-queued-fg)}
+.b-sum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.b-acts{display:flex;gap:4px}
+.b-hint{display:flex;gap:8px;align-items:flex-start;padding:5px 12px;background:var(--bg-inset);border-top:1px solid var(--border);color:var(--text-dim);font-size:var(--text-caption)}
+.b-hint b{color:var(--text);font-weight:600;flex:none}.b-hint .code{margin-left:auto;font-family:var(--font-mono);color:var(--text-faint)}
+</style>
+
+<h2 style="margin:16px 18px 0">A · 侧栏「本地分支」：分支体检徽标 + Restack 入口（契约：GitBranchSummary.upstreamGone / mergedInto / behindBase，GitRefsData.baseBranch）</h2>
+<section class="panel"><div class="stage">
+  <div class="side" role="navigation" aria-label="本地分支">
+    <div class="side-head"><b>本地分支</b><span class="cnt">6</span></div>
+    <!-- 体检摘要行：点击胶囊即筛选；无可体检分支时整行不渲染 -->
+    <div class="health" role="status" aria-label="分支体检">
+      <span class="pill ok" title="点击只看已并入 main 的分支">已并入 main · 2</span>
+      <span class="pill warn" title="点击只看上游已删除的分支">上游已删 · 1</span>
+      <span class="pill muted" title="基础分支探测来源：refs/remotes/origin/HEAD">基础分支 main</span>
+    </div>
+    <div class="tree">
+      <div class="item active" aria-current="true"><span class="icon">⎇</span><span class="clip">feat/login</span>
+        <span class="pill accent" title="相对基础分支 main 落后 3 个提交：可 Restack 接到最新 main">落后 ↓3</span>
+        <button class="btn-sm" title="Restack：把本分支的提交重放到最新 main 之上">Restack</button>
+        <span class="cur">当前</span></div>
+      <div class="item"><span class="icon">⎇</span><span class="clip">feat/search</span><span class="pill ok" title="已完整并入 main，可安全删除">已并入</span>
+        <button class="btn-sm ghost rbtn" title="删除分支">删除</button></div>
+      <div class="item"><span class="icon">⎇</span><span class="clip">fix/retry</span><span class="pill warn" title="上游 origin/fix/retry 已在远端删除（fetch --prune 后）">上游已删</span><span class="meta">↑2</span></div>
+      <div class="item"><span class="icon">⎇</span><span class="clip">main</span><span class="meta">↑0 ↓0</span></div>
+      <div class="item"><span class="icon">⎇</span><span class="clip">chore/deps</span><span class="pill accent" title="相对基础分支 main 落后 12 个提交">落后 ↓12</span></div>
+      <div class="item"><span class="icon">⎇</span><span class="clip">release/1.0</span></div>
+    </div>
+  </div>
+  <!-- 右键菜单：非当前分支 →「切换并 Restack」；当前分支 →「Restack…」；已并入 →「删除分支」保持 -->
+  <div class="menu" role="menu" aria-label="feat/login 分支菜单" style="width:280px">
+    <div class="mi off">切换到 feat/login</div>
+    <div class="mi">基于 feat/login 新建分支…</div>
+    <div class="mi">与当前分支对比</div>
+    <div class="mi">将 feat/login 合并到当前分支</div><div class="mi off">将当前分支变基到 feat/login</div>
+    <div class="mi" style="font-weight:600;color:var(--accent)">Restack 到最新 main…<small>↓3</small></div>
+    <div class="mi">Restack 到…<small>选择基底</small></div>
+    <div class="sep"></div>
+    <div class="mi">重命名分支…</div>
+    <div class="mi danger">删除分支 feat/login</div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:12px;max-width:520px">
+    <!-- 顶栏分支胶囊旁不加入口；分支快速菜单（useBranchActions）在「当前分支」组里加同样两项 -->
+    <div class="menu" role="menu" aria-label="分支快速菜单（节选）" style="width:280px">
+      <div class="mi" style="color:var(--text-faint);font-size:var(--text-micro)">当前分支</div>
+      <div class="mi">新建分支…</div><div class="mi">合并其他分支…</div>
+      <div class="mi" style="font-weight:600;color:var(--accent)">Restack 到最新 main…<small>↓3</small></div>
+      <div class="mi">Restack 到…<small>选择基底</small></div>
+      <div class="mi">与其他分支对比</div>
+    </div>
+    <div class="legend">徽标规则（同一分支可叠加，顺序：已并入 &gt; 上游已删 &gt; 落后）：<b>已并入</b> = mergedInto（pill ok，提示可删除）；<b>上游已删</b> = upstreamGone（pill warn）；<b>落后 ↓N</b> = behindBase &gt; 0 且未并入（pill accent）。当前分支行常显「Restack」小按钮；非当前分支 hover 才显。「基础分支」胶囊点击可改选（本地分支任选，按仓库记到 localStorage），title 显示探测来源。up-to-date 的分支不出徽标。</div>
+  </div>
+</div></section>
+
+<h2>B · Restack 确认框（契约：git-ui:restack-plan 只读 → git-ui:restack 执行；与 RebasePlanDialog 同规格，宽 440）</h2>
+<section class="panel"><div class="stage">
+  <!-- B1 正常态：基底 + 重放清单 + 冲突预检 + update-refs -->
+  <div class="dlg" role="dialog" aria-labelledby="r1">
+    <div class="dlg-head"><b id="r1">Restack：feat/login</b><button class="ghost x" aria-label="关闭">✕</button></div>
+    <p class="dlg-sub">把本分支的提交重放到新基底之上。提交内容不变，但 SHA 会改写；已推送的分支之后需要强推（工作台推送时会要求确认租约）。</p>
+    <div class="onto">
+      <span class="dim">新基底</span>
+      <div class="opt"><label><input type="radio" name="onto" checked> 本地 <code>main</code> <span class="sha">a1b2c3d</span></label></div>
+      <span class="pill ok" title="远端 origin/main 比本地 main 多 2 个提交">远端领先 2</span>
+      <span></span>
+      <div class="opt"><label><input type="radio" name="onto"> 远端 <code>origin/main</code> <span class="sha">e4f5a6b</span></label></div>
+      <button class="btn-sm">拉取后再选</button>
+    </div>
+    <div class="tbl"><table aria-label="待重放提交">
+      <thead><tr><th>提交</th><th>说明</th><th>作者</th></tr></thead>
+      <tbody>
+        <tr><td class="mono sha">9c8d7e6</td><td>feat: 登录页接入验证码</td><td class="dim">小明</td></tr>
+        <tr><td class="mono sha">0aa11bb</td><td>fix: 验证码过期提示</td><td class="dim">小明</td></tr>
+        <tr><td class="mono sha">c2b3a4d</td><td>fixup! fix: 验证码过期提示 <span class="pill muted">并入上一条</span></td><td class="dim">小明</td></tr>
+      </tbody></table></div>
+    <div class="note ok"><i>✓</i><span>冲突预检（按净变更近似）：未发现冲突</span></div>
+    <label class="chk"><input type="checkbox"> 同步移动范围内指向这些提交的分支（--update-refs）：无</label>
+    <div class="dlg-foot"><button>取消</button><button class="primary">Restack 3 个提交</button></div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:14px;max-width:440px">
+    <!-- B2 预检有冲突：黄色警示，主按钮改文案 -->
+    <div class="dlg" role="dialog" aria-labelledby="r2">
+      <div class="dlg-head warn"><b id="r2">Restack：feat/login</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub">新基底 <code>main</code> <span class="sha">e4f5a6b</span> · 重放 3 个提交</p>
+      <div class="note warn"><i>⚠</i><span>预检：可能产生冲突（2 个文件）：<code>src/login.tsx</code>、<code>src/api/auth.ts</code>。冲突时变基会停在现场，可在冲突区手工解决或派 Agent 处理，也可随时中止回到原状。</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">仍然 Restack</button></div>
+    </div>
+    <!-- B3 无需操作（up-to-date）/ 被阻断（blocked）：只给关闭 -->
+    <div class="dlg" role="dialog" aria-labelledby="r3">
+      <div class="dlg-head"><b id="r3">Restack：feat/login</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <div class="note ok"><i>✓</i><span>已在 <code>main</code> 最新提交之上，无需 Restack。</span></div>
+      <div class="dlg-foot"><button class="primary">关闭</button></div>
+    </div>
+    <div class="dlg" role="alertdialog" aria-labelledby="r4">
+      <div class="dlg-head warn"><b id="r4">无法 Restack</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <div class="note bad"><i>⚠</i><span>工作区有 2 个未提交改动。请先提交或贮藏后再 Restack。</span></div>
+      <div class="dlg-foot"><button class="primary">关闭</button></div>
+    </div>
+    <!-- B4 成功：toast；失败走错误横幅（见 E） -->
+    <div class="legend" style="padding:0">成功反馈（toast，不弹框）：<b>✓ 已 Restack：feat/login · 3 个提交重放到 e4f5a6b 之上 · 1 个空提交被跳过</b>；HEAD 变化后提交图自动刷新。失败且 code=conflict 时沿用既有冲突横幅（继续 / 中止），不另弹框。</div>
+  </div>
+</div>
+<div class="legend">确认框标题带分支名；基底单选默认选「本地基础分支」，远端跟踪分支领先时显示绿色胶囊「远端领先 N」并可选远端 tip（onto=远端 SHA）。重放清单最多展示 8 条，超出显示「… 共 N 个提交」。主按钮文案 = 「Restack N 个提交」/ 预检冲突 → 「仍然 Restack」；up-to-date 与 blocked 只有「关闭」。</div>
+</section>
+
+<h2>C · 提交历史筛选栏：搜索模式下沉到 git（契约：GitLogRequest.searchMode / regex / caseSensitive / since / until / committer）</h2>
+<section class="panel"><div class="stage" style="flex-direction:column;gap:12px">
+  <div class="row" style="gap:24px;align-items:flex-start">
+    <!-- C1 默认：提交信息模式，无筛选 -->
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <div class="filter" role="search" aria-label="提交历史筛选">
+        <input class="search" type="search" aria-label="搜索提交" placeholder="搜索提交信息 / 作者 / Hash…" value="">
+        <div class="seg" role="radiogroup" aria-label="搜索模式"><button class="on" aria-pressed="true">提交信息</button><button aria-pressed="false">改动内容</button></div>
+        <button class="btn-sm" aria-expanded="false">筛选</button>
+        <select class="select" aria-label="提交范围"><option>常用分支</option></select>
+      </div>
+      <div class="legend" style="padding:0">C1 默认态</div>
+    </div>
+    <!-- C2 内容模式 + 筛选弹层展开 -->
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <div class="filter" role="search" aria-label="提交历史筛选">
+        <input class="search" type="search" aria-label="搜索改动内容" placeholder="搜索增删了该内容的提交…" value="useState">
+        <div class="seg" role="radiogroup" aria-label="搜索模式"><button aria-pressed="false">提交信息</button><button class="on" aria-pressed="true">改动内容</button></div>
+        <button class="btn-sm primary" aria-expanded="true">筛选 · 2</button>
+        <select class="select" aria-label="提交范围"><option>常用分支</option></select>
+        <span class="chip neutral" aria-label="移除日期筛选">2026-10-01 → 2026-12-29<button aria-label="移除">×</button></span>
+        <span class="chip neutral">提交者: 小明<button aria-label="移除">×</button></span>
+      </div>
+      <!-- 筛选弹层：锚定在「筛选」按钮下方，宽 280 -->
+      <div class="pop" role="dialog" aria-label="搜索选项">
+        <div class="fh"><b>搜索选项</b><span>下沉到 git 执行</span></div>
+        <div class="fchks">
+          <label class="chk" style="margin:0"><input type="checkbox"> 正则表达式</label>
+          <label class="chk" style="margin:0"><input type="checkbox"> 区分大小写</label>
+        </div>
+        <div class="fr">
+          <label class="dim" for="s">起始日期</label><input id="s" type="date" value="2026-10-01">
+          <label class="dim" for="u">结束日期</label><input id="u" type="date" value="2026-12-29">
+          <label class="dim" for="c">提交者</label><input id="c" type="text" placeholder="名称或邮箱" value="小明">
+        </div>
+        <div class="hint" style="margin-top:8px">改动内容模式按字面量匹配（-S）；勾选「正则」后按扩展正则解释，且不区分大小写不可用。</div>
+        <div class="dlg-foot" style="margin-top:10px"><button>重置</button><button class="primary">应用</button></div>
+      </div>
+    </div>
+  </div>
+  <!-- C3 Hash 前缀搜索提示 -->
+  <div class="filter" role="search" aria-label="提交历史筛选" style="width:620px">
+    <input class="search" type="search" aria-label="搜索提交" placeholder="搜索提交信息 / 作者 / Hash…" value="9c8d7e6">
+    <div class="seg" role="radiogroup" aria-label="搜索模式"><button class="on" aria-pressed="true">提交信息</button><button aria-pressed="false">改动内容</button></div>
+    <span class="hint">按 Hash 前缀精确匹配</span>
+  </div>
+  <div class="legend">搜索框占位随模式变化；模式分段用 aria-pressed 标识；「筛选」按钮在有生效条件时显示「筛选 · N」并高亮（gw-btn-primary）。生效条件以 neutral 芯片列在筛选栏尾部（可单个移除）。弹层宽 280，两行勾选 + 三行字段，底部「重置 / 应用」。Hex 前缀（7–64 位）输入时在栏内显示浅色提示「按 Hash 前缀精确匹配」。搜索状态写入 useViewState，随仓库切换保留；路径筛选芯片（既有）保持不变。</div>
+</div></section>
+
+<h2>D · 工作树管理对话框（契约：git-ui:worktrees / git-ui:worktree-op；入口：顶栏「分支与贮藏」组末尾新增「工作树」按钮，带数量角标）</h2>
+<section class="panel"><div class="stage">
+  <!-- D1 列表态（宽 600） -->
+  <div class="dlg wide" role="dialog" aria-labelledby="w1">
+    <div class="dlg-head"><b id="w1">工作树</b><span class="pill muted">agentdeck · 4</span><span class="dim" style="font-size:12px;margin-left:6px">同一仓库的多个检出目录，各自占用不同分支</span><button class="ghost x" aria-label="关闭">✕</button></div>
+    <div class="wt" role="list" aria-label="工作树列表">
+      <div class="wt-r cur" role="listitem">
+        <span class="ic">▣</span>
+        <span class="p" title="D:\dev\agentdeck">D:\dev\agentdeck<small>main</small></span>
+        <span class="acts"><button class="btn-sm" disabled title="当前所在工作树">跳转</button><button class="btn-sm" title="在资源管理器中定位">资源管理器</button></span>
+        <span class="sub"><span class="pill accent">主工作树</span><span class="pill accent">当前</span><span class="pill warn">有改动 · 12</span><span class="mono sha">a1b2c3d</span></span>
+      </div>
+      <div class="wt-r" role="listitem">
+        <span class="ic">▤</span>
+        <span class="p" title="D:\dev\agentdeck-login">D:\dev\agentdeck-login<small>feat/login</small></span>
+        <span class="acts"><button class="btn-sm primary" title="在工作台中切换检视此工作树（只读）">跳转</button><button class="btn-sm">资源管理器</button><button class="btn-sm danger" title="移除工作树（不删除分支）">移除…</button></span>
+        <span class="sub"><span class="pill muted">自建</span><span class="mono sha">9c8d7e6</span><span class="faint">已干净</span></span>
+      </div>
+      <div class="wt-r" role="listitem">
+        <span class="ic">▤</span>
+        <span class="p" title="D:\dev\agentdeck-hotfix">D:\dev\agentdeck-hotfix<small>（游离 HEAD）</small></span>
+        <span class="acts"><button class="btn-sm primary">跳转</button><button class="btn-sm">资源管理器</button><button class="btn-sm danger">移除…</button></span>
+        <span class="sub"><span class="pill muted">自建</span><span class="pill warn" title="git worktree lock：locked">已锁定 · 正在排查</span><span class="mono sha">0aa11bb</span></span>
+      </div>
+      <div class="wt-r" role="listitem" style="opacity:.7">
+        <span class="ic">⚙</span>
+        <span class="p" title="D:\dev\agentdeck\.agentdeck-worktrees\t_5f2_c1">.agentdeck-worktrees\t_5f2_c1<small>agentdeck/task-5f2</small></span>
+        <span class="acts"><button class="btn-sm" disabled title="托管工作树由任务系统管理，请从任务页打开">跳转</button><button class="btn-sm">资源管理器</button><button class="btn-sm" disabled title="托管工作树请在「待合入」或任务页清理">移除…</button></span>
+        <span class="sub"><span class="pill violet">托管 · 任务 #128 登录超时修复</span><span class="pill run">运行中</span></span>
+      </div>
+      <div class="wt-r" role="listitem" style="opacity:.7">
+        <span class="ic">⊘</span>
+        <span class="p" title="D:\dev\agentdeck-old（目录已丢失）">D:\dev\agentdeck-old<small>chore/old</small></span>
+        <span class="acts"><button class="btn-sm" disabled title="目录已丢失">跳转</button><button class="btn-sm" disabled>资源管理器</button></span>
+        <span class="sub"><span class="pill warn">目录已丢失 · 可清理登记</span></span>
+      </div>
+    </div>
+    <div class="wt-bar"><span>清理失效登记（prune）将移除 1 条目录已丢失的工作树记录，不影响任何分支与提交。</span><button class="btn-sm end">清理失效登记 · 1</button></div>
+    <!-- 添加表单（折叠在对话框底部，点「添加工作树」展开） -->
+    <div class="wt-add">
+      <div class="form">
+        <label for="wp">目录</label><input id="wp" type="text" value="D:\dev\agentdeck-search" aria-label="新工作树目录">
+        <label>分支</label>
+        <div class="seg" role="radiogroup" aria-label="分支方式"><button class="on" aria-pressed="true">新建分支</button><button aria-pressed="false">检出已有</button><button aria-pressed="false">游离检出</button></div>
+        <label for="wn">新分支名</label><input id="wn" type="text" value="feat/search" aria-label="新分支名">
+        <label for="ws">起点</label><select id="ws" class="select" aria-label="起点"><option>main · a1b2c3d</option><option>HEAD · a1b2c3d</option><option>origin/main · e4f5a6b</option></select>
+      </div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">添加工作树</button></div>
+    </div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:14px;max-width:440px">
+    <!-- D2 移除确认：工作区不干净 → 红色警示 + 「仍然移除」 -->
+    <div class="dlg" role="alertdialog" aria-labelledby="w2">
+      <div class="dlg-head warn"><b id="w2">移除工作树</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub"><code>D:\dev\agentdeck-login</code> · 分支 <code>feat/login</code></p>
+      <div class="note bad"><i>⚠</i><span>该工作树有 3 个未提交改动，移除会一并丢弃（目录删除，不可恢复）。</span></div>
+      <div class="note"><i>ℹ</i><span>分支 <code>feat/login</code> 及其提交会保留，不受影响。</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="danger">仍然移除</button></div>
+    </div>
+    <div class="legend" style="padding:0">干净工作树：绿色提示「工作区干净，移除后分支保留」+ 主按钮「移除」。锁定（locked）的工作树不出「移除」，title 提示先 <code>git worktree unlock</code>。托管工作树「跳转 / 移除」禁用并说明原因；目录丢失的行置灰，只参与「清理失效登记」。</div>
+  </div>
+</div>
+<div class="legend">顶栏入口：<b>GitToolButton icon=FolderGit2 label=工作树 tone=branch collapsible</b>，count = 工作树数（含主树，>1 时显示），tip「工作树 (Worktree)」desc「查看、添加、移除同一仓库的多个检出目录，并快速跳转」。「跳转」= 调用 onRepo(path) 切换检视目录（非主工作树为只读视图，顶部出现既有「托管工作树 · 只读」提示中的「关联工作树 · 只读」文案）。</div>
+</section>
+
+<h2>E · 错误横幅：统一分类标题 + 处置建议行（契约：GIT_UI_ERROR_META / describeGitUiError；渲染层 gitErrorText.ts）</h2>
+<section class="panel"><div class="stage" style="flex-direction:column;gap:12px">
+  <!-- E1 stale-ref：标题改为「合并分支 · 已被改动」，新增处置建议行，代码芯片移到建议行右侧 -->
+  <div class="banner" role="alert">
+    <div class="b-head">
+      <span class="b-pill warn">✕ 合并分支 · 已被改动</span>
+      <span class="b-sum" title="合并来源已变化，请刷新后重新选择">合并来源已变化，请刷新后重新选择</span>
+      <div class="b-acts"><button class="btn-sm">复制报错</button><button class="btn-sm">命令日志</button><button class="btn-sm ghost" aria-label="关闭错误">✕</button></div>
+    </div>
+    <div class="b-hint"><b>处置建议</b><span>分支或提交在你确认之后被改动（其他终端、任务或远端）。刷新后重新选择目标再执行；原操作未做任何改动。</span><span class="code">stale-ref</span></div>
+  </div>
+  <!-- E2 dirty-worktree -->
+  <div class="banner" role="alert">
+    <div class="b-head">
+      <span class="b-pill warn">✕ 切换分支 · 工作区有改动</span>
+      <span class="b-sum">error: Your local changes to the following files would be overwritten by checkout</span>
+      <div class="b-acts"><button class="btn-sm primary">贮藏全部（含未跟踪）</button><button class="btn-sm">复制报错</button><button class="btn-sm">命令日志</button><button class="btn-sm ghost" aria-label="关闭错误">✕</button></div>
+    </div>
+    <div class="b-hint"><b>处置建议</b><span>工作区有未提交改动，与目标冲突。先提交或贮藏（点击右侧按钮可一键贮藏含未跟踪文件），完成后再切换。</span><span class="code">dirty-worktree</span></div>
+  </div>
+  <!-- E3 既有专项面板保留：timeout / interruptedWrite / 代理诊断等仍走原面板，只在无专项面板时显示通用建议行 -->
+  <div class="banner" role="alert">
+    <div class="b-head">
+      <span class="b-pill">◷ 拉取 · 超时</span>
+      <span class="b-sum">操作超时：请检查网络连接、VPN/代理配置或远端服务状态后重试</span>
+      <div class="b-acts"><button class="btn-sm">展开详情 (3 行)</button><button class="btn-sm">复制报错</button><button class="btn-sm ghost" aria-label="关闭错误">✕</button></div>
+    </div>
+    <div class="b-hint"><i class="dim" style="font-style:normal">既有</i><span>操作超时：请检查网络连接、VPN/代理配置或远端服务状态后重试；大仓拉取已下载的 Git 对象会保存在本地，重新拉取无需从头下载。</span><span class="code">timeout</span></div>
+  </div>
+  <div class="legend">胶囊文案 = <b>{操作名} · {meta.title}</b>（原「{操作名}失败」仅在 git-failed / 无 meta 时保留；timeout / 写入中断 / 死锁文案不变）。处置建议行 = <b>处置建议</b> + meta.hint（按 code、可选按 operation 细化），右侧淡色代码芯片；仅一行、可换行到两行，超过省略并用 title 显示全文。auth-required 继续用既有「凭据登录」按钮 + 专项提示；有专项面板（写入中断 / 死锁 / 代理 / 超时 / 拉取诊断）时建议行显示该专项文案，不再叠加通用建议。copy 报错内容保持「code\\nerror」。</div>
+</div></section>

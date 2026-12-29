@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { sanitizeGitOutput, type GitApplyHunkData, type GitApplyHunkInput, type GitApplyLinesData, type GitApplyLinesInput, type GitHunkAction, type GitUiResult } from '../../shared/git-ui'
 import { inspectSelection, validateFiles, type WriteContext } from './commit'
+import { classifyFailure } from './git-errors'
 
 export const HUNK_DIFF_OPTIONS = ['--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-U3'] as const
 
@@ -280,14 +281,14 @@ export async function applyHunk(ctx: WriteContext, input: GitApplyHunkInput): Pr
     const { entries } = await inspectSelection(ctx, [file])
     if (entries.get(file)?.some(entry => entry.stage !== 0)) return { ok: false, code: 'conflict', error: '文件存在冲突', conflictFiles: [file], conflictKind: await ctx.conflictKind() }
     const diff = await ctx.git(['-c', 'diff.suppressBlankEmpty=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', ...HUNK_DIFF_OPTIONS, ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
-    if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: 'git-failed', error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
+    if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: classifyFailure(diff), error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
     const parsed = parseRawDiffPatch(diff.stdoutBuffer)
     if (parsed.binary) return { ok: false, code: 'unsupported', error: '二进制文件不支持分块操作' }
     if (!parsed.hunks[input.hunkIndex] || (input.expectedHunkHeader !== undefined && parsed.hunks[input.hunkIndex].header !== input.expectedHunkHeader)) return { ok: false, code: 'stale-ref', error: '补丁块已变化，请刷新后重试' }
     if (hashRawHunk(parsed.hunks[input.hunkIndex].bytes) !== input.expectedHunkHash.toLowerCase()) return { ok: false, code: 'stale-ref', error: '该改动块内容已变化，请刷新后重试' }
     const patch = selectHunk(parsed, input.hunkIndex)
     const result = await ctx.git(['apply', ...(input.action === 'discard' ? [] : ['--cached']), ...(input.action === 'stage' ? [] : ['-R']), '--unidiff-zero', '--whitespace=nowarn', '-'], { input: patch, readOnly: false })
-    if (!result.ok || result.truncated || result.cancelled) return { ok: false, code: result.cancelled ? 'cancelled' : 'git-failed', error: sanitizeGitOutput(result.stderr || '无法应用补丁块'), ...(result.outputId ? { outputId: result.outputId } : {}) }
+    if (!result.ok || result.truncated || result.cancelled) return { ok: false, code: result.cancelled ? 'cancelled' : classifyFailure(result), error: sanitizeGitOutput(result.stderr || '无法应用补丁块'), ...(result.outputId ? { outputId: result.outputId } : {}) }
     return { ok: true, data: { file, action: input.action, hunkIndex: input.hunkIndex }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) {
     return { ok: false, code: 'bad-request', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
@@ -312,7 +313,7 @@ export async function applyLines(ctx: WriteContext, input: GitApplyLinesInput): 
       ...HUNK_DIFF_OPTIONS, ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`
     ], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
     if (!diff.ok || diff.truncated || !diff.stdoutBuffer) {
-      return { ok: false, code: 'git-failed', error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
+      return { ok: false, code: classifyFailure(diff), error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
     }
     const parsed = parseRawDiffPatch(diff.stdoutBuffer)
     if (parsed.binary) return { ok: false, code: 'unsupported', error: '二进制文件不支持行级操作' }
@@ -336,7 +337,7 @@ export async function applyLines(ctx: WriteContext, input: GitApplyLinesInput): 
     if (!result.ok || result.truncated || result.cancelled) {
       return {
         ok: false,
-        code: result.cancelled ? 'cancelled' : 'git-failed',
+        code: result.cancelled ? 'cancelled' : classifyFailure(result),
         error: sanitizeGitOutput(result.stderr || '无法应用行级补丁'),
         ...(result.outputId ? { outputId: result.outputId } : {})
       }

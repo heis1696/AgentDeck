@@ -9,7 +9,8 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
   const scope = useMemo(() => {
     let generation = 0
     const reads = new Map<string, number>()
-    async function observe<T>(operation: string, call: () => Promise<GitUiResult<T>>, background = false, sync?: GitSyncInput): Promise<GitUiResult<T>> {
+    // silent：失败不弹横幅，由调用方自行决定如何呈现（如操作日志区在服务不可用时直接不渲染）
+    async function observe<T>(operation: string, call: () => Promise<GitUiResult<T>>, background = false, sync?: GitSyncInput, silent = false): Promise<GitUiResult<T>> {
       const started = generation
       const request = (reads.get(operation) ?? 0) + 1
       if (background) reads.set(operation, request)
@@ -20,6 +21,7 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       }
       if (!result.ok) result = { ...result, error: sanitizeGitOutput(result.error) }
       if (started !== generation || (background && reads.get(operation) !== request)) return result
+      if (silent) return result
       if (result.ok) {
         setFailure(previous => !background || previous?.operation === operation ? undefined : previous)
       } else if (result.markerFiles?.length || result.emptyStep || result.overwriteFiles?.length) {
@@ -59,6 +61,12 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       commitOp: input => observe({ checkout: '检出提交', 'checkout-file': '还原历史文件', 'cherry-pick': '拣选提交', revert: '撤销提交', reset: '重置分支', fixup: '创建修补提交', 'rebase-interactive': '交互式变基' }[input.op] || '提交操作', () => bridge.commitOp(input)),
       rebasePlan: input => observe('读取变基计划', () => bridge.rebasePlan!(input), true),
       mergePreview: input => observe('检查合并冲突', () => bridge.mergePreview!(input), true),
+      opLog: path => observe('读取操作日志', () => bridge.opLog!(path), true, undefined, true),
+      opUndo: input => observe('撤销操作', () => bridge.opUndo!(input)),
+      restackPlan: input => observe('检查 Restack', () => bridge.restackPlan!(input), true),
+      restack: input => observe('Restack', () => bridge.restack!(input)),
+      worktrees: path => observe('读取工作树', () => bridge.worktrees!(path), true, undefined, true),
+      worktreeOp: input => observe({ add: '添加工作树', remove: '移除工作树', prune: '清理工作树', reveal: '定位工作树', open: '打开工作树' }[input.op], () => bridge.worktreeOp!(input)),
       applyHunk: input => observe('应用差异块', () => bridge.applyHunk(input)),
       applyLines: input => observe('应用选中行', () => bridge.applyLines!(input)),
       compareRefs: input => observe('对比分支或提交', () => bridge.compareRefs!(input), true),

@@ -9,6 +9,7 @@ import type {
   GitConflictKind,
 } from './types-status'
 import type { GitCredentialProvider, GitAuthFailureHint } from './types-sync'
+import type { GitOpUndoConflict } from './types-oplog'
 
 // Git 工作台（Git Workbench）跨进程共享契约与纯解析函数。
 // 零 Node / Electron 依赖：主进程、preload、渲染层与 smoke 脚本共同消费。
@@ -73,4 +74,6 @@ export type GitUiResult<T> =
     syncReason?: 'remote-ahead' | 'lease-rejected'
     /** 自动贮藏恢复失败时保留的贮藏条目，供界面引导手动恢复 */
     pendingStash?: { sha: string; ref: string }
+    /** 撤销被拒（code='stale-ref'）：当前值与日志记录的操作后值不符的引用，整体拒绝、不恢复任何引用 */
+    undoConflicts?: GitOpUndoConflict[]
   }

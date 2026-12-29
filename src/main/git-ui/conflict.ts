@@ -11,6 +11,7 @@ import type {
   GitUiResult
 } from '../../shared/git-ui'
 import type { ReadContext } from './status'
+import { classifyFailure, resolveErrorCode } from './git-errors'
 
 /** 单侧冲突版本的最大读取字节数，超过则截断并标记 truncated */
 const MAX_STAGE_BYTES = 1024 * 1024
@@ -28,8 +29,8 @@ class ConflictError extends Error {
 }
 
 function fail(error: unknown): GitUiResult<never> {
-  const issue = error instanceof ConflictError ? error : new ConflictError(error instanceof Error ? error.message : String(error))
-  return { ok: false, code: issue.code, error: sanitizeGitOutput(issue.message).slice(0, 2000) }
+  const code = resolveErrorCode(error)
+  return { ok: false, code, error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000) }
 }
 
 function validateRelPath(file: unknown): string {
@@ -137,7 +138,7 @@ export async function scanIndexMarkers(git: MarkerScanGit, chunks: string[][]): 
   const markers: GitConflictMarker[] = []
   for (const chunk of chunks) {
     const found = await git(['grep', '--cached', '--full-name', '-I', '-l', '-z', '-e', '^<<<<<<<', '--', ...chunk.map(file => `:(top,literal)${file}`)], { maxBytes: 4 * 1024 * 1024 })
-    if (found.truncated || (!found.ok && found.code !== 1)) throw new ConflictError(`检查冲突标记失败：${found.stderr.trim() || 'Git 命令失败'}`)
+    if (found.truncated || (!found.ok && found.code !== 1)) throw new ConflictError(`检查冲突标记失败：${found.stderr.trim() || 'Git 命令失败'}`, classifyFailure(found))
     for (const file of found.stdout.split('\0').filter(Boolean)) {
       const blob = await git(['cat-file', 'blob', `:0:${file}`], { maxBytes: 64 * 1024 * 1024 })
       const hit = blob.ok ? detectConflictMarkers(blob.stdout) : undefined
@@ -219,7 +220,7 @@ async function resolveLabels(ctx: ReadContext): Promise<{ oursLabel: string; the
 async function readStageBlob(ctx: ReadContext, oid: string): Promise<GitConflictVersion> {
   const res = await ctx.git(['cat-file', 'blob', oid], { maxBytes: MAX_STAGE_BYTES, captureBuffer: true })
   // 截断也算存在：误报「不存在」会让界面给出「接受删除」
-  if (!res.ok && !res.truncated) throw new ConflictError('读取冲突版本失败')
+  if (!res.ok && !res.truncated) throw new ConflictError('读取冲突版本失败', classifyFailure(res))
   const buf = res.stdoutBuffer ?? Buffer.from(res.stdout, 'utf8')
   const binary = buf.includes(0)
   return {
@@ -235,7 +236,7 @@ export async function getConflictVersions(ctx: ReadContext, input: GitConflictVe
     const file = validateRelPath(input?.file)
     const entriesRes = await ctx.git(['ls-files', '--stage', '--unmerged', '-z', '--', `:(top,literal)${file}`], { maxBytes: 256 * 1024 })
     if (!entriesRes.ok || entriesRes.truncated) {
-      return { ok: false, code: 'git-failed', error: sanitizeGitOutput(entriesRes.stderr.trim() || '读取冲突索引失败').slice(0, 2000) }
+      return { ok: false, code: classifyFailure(entriesRes), error: sanitizeGitOutput(entriesRes.stderr.trim() || '读取冲突索引失败').slice(0, 2000) }
     }
     const stages: Record<1 | 2 | 3, string | undefined> = { 1: undefined, 2: undefined, 3: undefined }
     for (const record of entriesRes.stdout.split('\0').filter(Boolean)) {

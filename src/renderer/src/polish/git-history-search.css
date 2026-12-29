@@ -1,0 +1,116 @@
+/* 阶段 4：提交历史搜索模式切换、搜索选项弹层与生效中的筛选胶囊。只用 tokens.css 令牌，禁止字面量颜色。 */
+.gw-log-left .gw-log-filter {
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: calc(var(--space-3) / 2);
+}
+
+.gw-log-filter input[type="search"] {
+  flex: 1 1 calc(var(--space-5) * 10);
+}
+
+.gw-search-modes {
+  display: inline-flex;
+  flex: none;
+  overflow: hidden;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+}
+
+.gw-search-modes button,
+.gw-search-chip button {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.gw-search-modes button {
+  height: var(--space-6);
+  padding: 0 var(--space-2);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.gw-search-modes button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.gw-search-chip.neutral {
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  border-color: var(--border);
+}
+
+.gw-search-chip button {
+  padding: 0;
+  line-height: 1;
+}
+
+.gw-search-chip button:hover {
+  color: var(--text);
+}
+
+.gw-search-hint {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.gw-search-panel {
+  position: fixed;
+  z-index: 999;
+  display: grid;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  width: min(calc(var(--space-5) * 14), 100vw);
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--space-2);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  font-size: var(--text-caption);
+}
+
+.gw-search-heading,
+.gw-search-checks,
+.gw-search-checks label,
+.gw-search-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.gw-search-heading { justify-content: space-between; }
+.gw-search-checks { gap: var(--space-3); }
+.gw-search-checks input { margin: 0; accent-color: var(--accent); }
+.gw-search-checks label:has(:disabled) { color: var(--text-faint); cursor: not-allowed; }
+.gw-search-actions { justify-content: flex-end; }
+
+.gw-search-fields {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.gw-search-fields label {
+  display: grid;
+  grid-template-columns: calc(var(--space-8) * 2) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-dim);
+}
+
+.gw-search-fields .gw-input {
+  height: var(--space-6);
+  min-width: 0;
+  padding: 0 var(--space-1);
+  background: var(--bg);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  cursor: text;
+}

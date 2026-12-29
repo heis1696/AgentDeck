@@ -8,9 +8,9 @@ import type {
   GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput,
   GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
-  GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitMergePreviewData, GitMergePreviewRequest, GitOutputEntry,
-  GitRebasePlanData, GitRebasePlanRequest, GitRevealFileInput,
-  GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
+  GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitMergePreviewData, GitMergePreviewRequest, GitOpLogData, GitOpLogEntry, GitOpUndoData, GitOpUndoInput, GitOutputEntry,
+  GitRebasePlanData, GitRebasePlanRequest, GitRestackData, GitRestackInput, GitRestackPlanData, GitRestackPlanRequest, GitRevealFileInput,
+  GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult, GitWorktreeListData, GitWorktreeOpData, GitWorktreeOpInput
 } from '../../shared/git-ui'
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
 import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
@@ -24,11 +24,15 @@ import { clearStaleIndexLock, detectConflict, guardDirectory, GuardError, requir
 import { dismissIntegration, getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
 import { getLog, getCommitDetail, commitOp, compareRefs, getBlame } from './log'
+import { GitOpLog, newOpLogId, opDetail, runUndoEntry, type GitOpLogMeta } from './op-log'
 import { GitOutput } from './output'
 import { applyHunk, applyLines } from './patch'
 import { getRefs, branchOp, tagOp, stashOp, ignoreFiles, revealFile } from './refs'
+import { planRebase } from './rebase-plan'
+import { planRestack, restack } from './restack'
 import { getStatus, listRepos, readPorcelain } from './status'
 import { sync, resolveRemoteTarget } from './sync'
+import { listWorktrees, worktreeOp, worktreeReveal, type WorktreeDeps } from './worktrees'
 
 export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   userData: string
@@ -53,6 +57,7 @@ interface TrackedOperation {
 export class GitWorkbenchService implements GitUiBridge {
   private readonly ports: IntegrationDeps
   private readonly credentials: GitCredentialVault
+  private readonly opLogStore: GitOpLog
   private readonly operations = new Map<string, TrackedOperation>()
   private readonly activeWrites = new Set<Promise<void>>()
   private readonly pendingReads = new Map<string, Promise<RepoContext>>()
@@ -64,6 +69,7 @@ export class GitWorkbenchService implements GitUiBridge {
   constructor(private readonly deps: GitWorkbenchDeps) {
     this.ports = { store: deps.store, issueStore: deps.issueStore, runner: deps.runner, output: new GitOutput(deps.userData) }
     this.credentials = new GitCredentialVault(deps.userData, deps.credentialCrypto)
+    this.opLogStore = new GitOpLog(deps.userData)
   }
 
   hasActiveWriteOperations(): boolean {
@@ -121,15 +127,16 @@ export class GitWorkbenchService implements GitUiBridge {
       ...writingOps.map((item) => item.op.settled),
       ...this.activeWrites
     ]
-    const finalize = () => {
+    const finalize = async () => {
       this.operations.clear()
       this.changed.clear()
       this.fetchAllProgress.clear()
       this.ports.output.dispose()
+      // 操作日志余量落盘后再结束 dispose，保证下一次服务能从盘上读到全部条目
+      await this.opLogStore.dispose()
     }
     if (!pendingWrites.length) {
-      finalize()
-      this.disposePromise = Promise.resolve()
+      this.disposePromise = finalize()
       return this.disposePromise
     }
     const waitMs = Math.max(0, Number.isFinite(graceMs) ? graceMs : DEFAULT_DISPOSE_WRITE_GRACE_MS)
@@ -165,7 +172,7 @@ export class GitWorkbenchService implements GitUiBridge {
           }
         }
       }
-      finalize()
+      await finalize()
     })()
     return this.disposePromise
   }
@@ -300,8 +307,8 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   private write<T>(input: { dir: string; expectedHeadSha?: string; expectedBranch?: string }, reason: string,
-    action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>,
-    options?: { trackWrite?: boolean }) {
+    action: (write: WriteContext, ctx: RepoContext, logId: string) => Promise<GitUiResult<T>>,
+    options?: { trackWrite?: boolean; opLog?: GitOpLogMeta }) {
     return this.run(async () => {
       const initial = await this.context(input.dir)
       if (reason !== 'fetch') requireWritable(initial)
@@ -356,14 +363,43 @@ export class GitWorkbenchService implements GitUiBridge {
           conflictKind: () => detectConflict(ctx.gitDir),
           output: this.ports.output
         }
+        // 阶段 3 操作日志漏斗：before 快照 → action → after 快照 → 差分落盘；
+        // 快照 / 落盘 / onEntry 的任何异常只 warn，绝不影响写操作本身
+        const logMeta = options?.opLog
+        const logDetail = logMeta?.detail ?? opDetail(reason, input)
+        const logId = newOpLogId()
+        const capture = await this.opLogStore.capture(ctx.git, logId, reason, input)
+        const finishLog = async (ok: boolean) => {
+          try {
+            const entry = await this.opLogStore.finish(ctx.git, logId, ctx.repoDir, reason, ok, capture, logMeta, logDetail)
+            if (entry && logMeta?.onEntry) await logMeta.onEntry(entry)
+          } catch (error) { console.warn('[git-oplog] 记录失败（不影响本次写操作）:', error instanceof Error ? error.message : String(error)) }
+        }
         if (!trackWrite) {
-          try { return await action(write, ctx) } finally { this.notifyRepoChanged(ctx.repoDir, reason) }
+          try {
+            const result = await action(write, ctx, logId)
+            await finishLog(result.ok)
+            return result
+          } catch (error) {
+            await finishLog(false)
+            throw error
+          } finally {
+            this.notifyRepoChanged(ctx.repoDir, reason)
+          }
         }
         let resolveWrite!: () => void
         const writeDone = new Promise<void>((resolve) => { resolveWrite = resolve })
         this.activeWrites.add(writeDone)
         try {
-          return await action(write, ctx)
+          let result: GitUiResult<T>
+          try {
+            result = await action(write, ctx, logId)
+          } catch (error) {
+            await finishLog(false)
+            throw error
+          }
+          await finishLog(result.ok)
+          return result
         } finally {
           this.activeWrites.delete(writeDone)
           resolveWrite()
@@ -440,17 +476,50 @@ export class GitWorkbenchService implements GitUiBridge {
     return this.write(input, 'stash-op', write => stashOp(write, input))
   }
   commitOp(input: GitCommitOpInput) { return this.write(input, 'commit-op', write => commitOp(write, input)) }
-  // 占位：阶段 2 由 rebase-plan.ts 实现（只读：捕获 git 自动生成的 todo 后立即中止，不留变基现场）
+  // 只读规划：捕获 git 自动生成的 todo 后立即中止，不留变基现场
   rebasePlan(input: GitRebasePlanRequest): Promise<GitUiResult<GitRebasePlanData>> {
-    return this.run(async () => ({ ok: false, code: 'unsupported', error: '交互式变基规划服务不可用' }))
+    return this.run(async () => planRebase(await this.context(input.dir), input))
   }
   applyHunk(input: GitApplyHunkInput) { return this.write(input, 'apply-hunk', write => applyHunk(write, input)) }
   applyLines(input: GitApplyLinesInput) { return this.write(input, 'apply-lines', write => applyLines(write, input)) }
   compareRefs(input: GitCompareRefsRequest) { return this.run(async () => compareRefs(await this.context(input.dir), input)) }
   blame(input: GitBlameRequest) { return this.run(async () => getBlame(await this.context(input.dir), input)) }
-  // 占位：阶段 2 由 merge-preview.ts 实现（只读：一次性对象库 merge-tree，不触碰工作区与索引）
   mergePreview(input: GitMergePreviewRequest): Promise<GitUiResult<GitMergePreviewData>> {
-    return this.run(async () => ({ ok: false, code: 'unsupported', error: '冲突预检服务不可用' }))
+    return this.run(async () => {
+      const { mergePreview } = await import('./merge-preview')
+      return mergePreview(await this.context(input.dir), input)
+    })
+  }
+  opLog(repoDir: string): Promise<GitUiResult<GitOpLogData>> {
+    return this.run(async () => ({ ok: true, data: { entries: await this.opLogStore.list((await this.readContext(repoDir)).repoDir) } }))
+  }
+
+  opUndo(input: GitOpUndoInput): Promise<GitUiResult<GitOpUndoData>> {
+    return this.run(async () => {
+      // 预读仅为拼撤销摘要（write() 第 4 参在锁外构造）；权威校验与执行全部在 write() 的仓库锁内完成
+      const preview = await this.opLogStore.get((await this.readContext(input.dir)).repoDir, input.id).catch(() => undefined)
+      let undoEntryRef: GitOpLogEntry | undefined
+      let markedRef: GitOpLogEntry | undefined
+      const result = await this.write<{ restored: string[]; filesSynced: boolean; note?: string }>(input, 'op-undo', async (undoWrite, ctx) => {
+        const entry = await this.opLogStore.get(ctx.repoDir, input.id)
+        const run = await runUndoEntry(ctx.git, undoWrite.git, entry, ctx.repoDir)
+        if (!run.ok) return { ok: false, code: run.code, error: run.error, ...(run.undoConflicts ? { undoConflicts: run.undoConflicts } : {}) }
+        return { ok: true, data: { restored: run.restored, filesSynced: run.filesSynced, ...(run.note ? { note: run.note } : {}) } }
+      }, {
+        opLog: {
+          ...(preview ? { detail: preview.summary } : {}),
+          undoes: input.id,
+          onEntry: async (undoLog) => {
+            undoEntryRef = undoLog
+            // 撤销条目已落盘后才标记原条目；重复撤销会被预检（引用已恢复）整体拒绝
+            if (undoLog.ok) markedRef = await this.opLogStore.markUndone(input.id, undoLog.ts, undoLog.id)
+          }
+        }
+      })
+      if (!result.ok) return result
+      if (!undoEntryRef || !markedRef) return { ok: false, code: 'git-failed', error: '撤销已执行但操作日志记录失败，请刷新后查看' }
+      return { ok: true, data: { entry: markedRef, undoEntry: undoEntryRef, ...result.data } }
+    })
   }
   fetchAll(input: GitFetchAllInput): Promise<GitUiResult<GitFetchAllData>> {
     const opId = input.opId ?? randomUUID()
@@ -578,6 +647,25 @@ export class GitWorkbenchService implements GitUiBridge {
   ignoreFile(input: GitIgnoreInput) { return this.write(input, 'ignore-file', write => ignoreFiles(write, input)) }
   revealFile(input: GitRevealFileInput) {
     return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder, this.deps.openPath))
+  }
+  // 阶段 4：Restack（只读规划 + 非交互 rebase，经 write() 漏斗；改写历史 → 操作日志先给 HEAD 建快照）
+  restackPlan(input: GitRestackPlanRequest): Promise<GitUiResult<GitRestackPlanData>> {
+    return this.run(async () => planRestack(await this.context(input.dir), input))
+  }
+  restack(input: GitRestackInput): Promise<GitUiResult<GitRestackData>> {
+    return this.write(input, 'restack', write => restack(write, input), { opLog: { detail: `onto ${input.onto.slice(0, 7)}` } })
+  }
+  // 阶段 4：工作树管理（add / remove / prune 经 write() 漏斗；reveal / open 不写仓库）
+  worktrees(dir: string): Promise<GitUiResult<GitWorktreeListData>> {
+    return this.run(async () => listWorktrees(await this.readContext(dir)))
+  }
+  worktreeOp(input: GitWorktreeOpInput): Promise<GitUiResult<GitWorktreeOpData>> {
+    const deps: WorktreeDeps = { showItemInFolder: this.deps.showItemInFolder, openPath: this.deps.openPath }
+    if (input.op === 'reveal' || input.op === 'open') {
+      return this.run(async () => worktreeReveal(await this.context(input.dir), input, deps))
+    }
+    const detail = 'path' in input && input.path ? path.basename(input.path) : undefined
+    return this.write(input, 'worktree-op', (write, ctx) => worktreeOp(write, ctx, input, deps), detail ? { opLog: { detail } } : undefined)
   }
   credentialList(): Promise<GitUiResult<GitCredentialListData>> {
     return this.run(() => this.credentials.list())
