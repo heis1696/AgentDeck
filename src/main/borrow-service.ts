@@ -7,7 +7,7 @@
 import path from 'node:path'
 import type { Task, ThinkingLevel, ThinkingSource } from '../shared/types'
 import { buildTaskLookup, resolveFamilyId } from '../shared/family'
-import { isSubordinateActiveForLeader } from '../shared/team-evolution'
+import { resolveActiveSubordinates } from '../shared/team-evolution'
 import { isSystemAgent } from '../shared/triage'
 import {
   BORROW_NOTE_MAX_CHARS,
@@ -91,15 +91,8 @@ export function resolveBorrowableAgents(
   team: ReadonlyArray<AgentLike>,
   opts: { workspaceKey?: string; availableBackends?: ReadonlySet<string>; issueMembers?: ReadonlyArray<IssueBorrowedMember> } = {}
 ): BorrowableAgentInfo[] {
-  const activeSubIds = new Set<string>()
-  if (me?.subordinates?.length) {
-    for (const id of me.subordinates) {
-      const sub = team.find((a) => a.id === id)
-      if (sub && isSubordinateActiveForLeader(me, sub, opts.workspaceKey)) {
-        activeSubIds.add(sub.id)
-      }
-    }
-  }
+  // 直属队员（显式 + 公共队员）直接走派单/调查，不进可借调编外名单
+  const activeSubIds = new Set(resolveActiveSubordinates(me, team, opts.workspaceKey).map((sub) => sub.id))
   const issueMemberById = new Map((opts.issueMembers ?? []).map((m) => [m.targetAgentId, m]))
   const consultantIds = new Set(me?.consultants ?? [])
   const out: BorrowableAgentInfo[] = []

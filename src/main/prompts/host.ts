@@ -1,7 +1,7 @@
 // AgentDeck 平台认知层（Host Framing）、MCP 模式瘦身协议文案与防自动压缩状态锚点。
 // 全部为纯字符串/纯函数（不 import electron、不放解析器与业务逻辑）。
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
-import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { resolveActiveSubordinates } from '../../shared/team-evolution'
 import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { FAMILY_NOTES_INJECT_MAX_CHARS, FAMILY_NOTE_MAX_CHARS, type FamilyNote } from '../../shared/family'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN, type WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
@@ -64,11 +64,7 @@ function resolveSubordinates(
   workspaceKey?: string,
   extraSubordinates?: AgentLike[]
 ): AgentLike[] {
-  const base = (!agent?.subordinates?.length || !team?.length)
-    ? []
-    : agent.subordinates
-      .map((id) => team.find((candidate) => candidate.id === id))
-      .filter((candidate): candidate is AgentLike => !!candidate && isSubordinateActiveForLeader(agent, candidate, workspaceKey))
+  const base = team?.length ? resolveActiveSubordinates(agent, team, workspaceKey) : []
   if (!extraSubordinates?.length) return base
   const seen = new Set(base.map((s) => s.id))
   const out = [...base]

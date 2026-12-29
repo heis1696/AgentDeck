@@ -8,6 +8,8 @@ export interface RelationPickerProps {
   allAgents: AgentInfo[]
   subordinates: string[]
   consultants: string[]
+  /** 公共·自动并入的队员 id（已排除显式 subordinates；仅队长草稿非空），芯片与候选行据此展示 */
+  autoSubordinateIds?: string[]
   onChangeSubordinates: (next: string[]) => void
   onChangeConsultants: (next: string[]) => void
 }
@@ -17,6 +19,7 @@ export function RelationPicker({
   allAgents,
   subordinates,
   consultants,
+  autoSubordinateIds = [],
   onChangeSubordinates,
   onChangeConsultants
 }: RelationPickerProps) {
@@ -58,6 +61,7 @@ export function RelationPicker({
   }
 
   const pickedSubAgents = subordinates.map((id) => byId.get(id)).filter((a): a is AgentInfo => Boolean(a))
+  const autoSubAgents = autoSubordinateIds.map((id) => byId.get(id)).filter((a): a is AgentInfo => Boolean(a))
   const pickedConAgents = consultants.map((id) => byId.get(id)).filter((a): a is AgentInfo => Boolean(a))
 
   return (
@@ -66,27 +70,37 @@ export function RelationPicker({
       <div className="as-rel-panel">
         <div className="as-rel-panel-head">
           <span className="as-rel-panel-title is-sub"><Zap size={12} aria-hidden="true" />可驱使的队员</span>
-          <span className="as-rel-count">{pickedSubAgents.length}</span>
+          <span className="as-rel-count">{pickedSubAgents.length + autoSubAgents.length}</span>
         </div>
         <p className="as-rel-panel-desc">
           对话中可派发子任务、创建隔离 worktree 实际改代码并提交审核合入（领队→子领队→队员最多 3 层）。
         </p>
 
         <div className="as-picked-chips">
-          {pickedSubAgents.length > 0 ? (
-            pickedSubAgents.map((a) => (
-              <span key={a.id} className="as-picked-chip">
-                <span className="tm-rel-dot" style={{ background: a.color }} />
-                {a.name}
-                <button
-                  type="button"
-                  aria-label={`移除队员 ${a.name}`}
-                  onClick={() => toggleSub(a.id)}
-                >
-                  <X size={11} aria-hidden="true" />
-                </button>
-              </span>
-            ))
+          {pickedSubAgents.length + autoSubAgents.length > 0 ? (
+            <>
+              {pickedSubAgents.map((a) => (
+                <span key={a.id} className="as-picked-chip">
+                  <span className="tm-rel-dot" style={{ background: a.color }} />
+                  {a.name}
+                  <button
+                    type="button"
+                    aria-label={`移除队员 ${a.name}`}
+                    onClick={() => toggleSub(a.id)}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+              {/* 公共·自动成员：虚拟并入不落盘，芯片不提供移除按钮（要移除请到它自己的工作台关闭公共） */}
+              {autoSubAgents.map((a) => (
+                <span key={a.id} className="as-picked-chip is-public">
+                  <span className="tm-rel-dot" style={{ background: a.color }} />
+                  {a.name}
+                  <span className="as-public-tag">公共·自动</span>
+                </span>
+              ))}
+            </>
           ) : (
             <span className="tm-rel-empty">暂未勾选队员（勾选后成为领队）</span>
           )}
@@ -122,22 +136,26 @@ export function RelationPicker({
           ) : (
             subCandidates.map((a) => {
               const picked = subordinates.includes(a.id)
+              const auto = autoSubordinateIds.includes(a.id)
               const alsoCon = consultants.includes(a.id)
               return (
                 <button
                   key={a.id}
                   type="button"
-                  className={`as-cand-item ${picked ? 'is-picked-sub' : ''}`}
-                  aria-pressed={picked}
-                  onClick={() => toggleSub(a.id)}
+                  className={`as-cand-item ${auto ? 'is-auto' : picked ? 'is-picked-sub' : ''}`}
+                  aria-pressed={auto || picked}
+                  aria-disabled={auto || undefined}
+                  title={auto ? '公共队员自动进入所有队长清单，无需勾选；要移除请到它自己的设计工作台关闭「公共队员」' : undefined}
+                  onClick={auto ? undefined : () => toggleSub(a.id)}
                 >
-                  <span className="as-check-box">{picked ? <Check size={11} /> : null}</span>
+                  <span className="as-check-box">{(auto || picked) && <Check size={11} />}</span>
                   <span className="as-avatar-sm" style={{ background: a.color }}>
                     {a.name.slice(0, 1)}
                   </span>
                   <span className="as-cand-info">
                     <span className="as-cand-name">
                       <span className="as-cand-name-text">{a.name}</span>
+                      {a.isPublic && <span className="as-public-tag">公共</span>}
                       {alsoCon && <span className="as-overlap-tag">同为专员</span>}
                       {a.disabled && <span className="as-overlap-tag">已停用</span>}
                     </span>
@@ -212,7 +230,8 @@ export function RelationPicker({
           ) : (
             conCandidates.map((a) => {
               const picked = consultants.includes(a.id)
-              const alsoSub = subordinates.includes(a.id)
+              // 同为队员含公共·自动并入的成员：显式名单与公共名单任一命中即标注
+              const alsoSub = subordinates.includes(a.id) || autoSubordinateIds.includes(a.id)
               return (
                 <button
                   key={a.id}
@@ -231,6 +250,7 @@ export function RelationPicker({
                       {alsoSub && <span className="as-overlap-tag">同为队员</span>}
                       {a.disabled && <span className="as-overlap-tag">已停用</span>}
                       {a.sharedWorkspace && <span className="as-readonly-tag">只读</span>}
+                      {a.isPublic && <span className="as-public-tag">公共</span>}
                     </span>
                     <span className="as-cand-meta">
                       {a.backend}{a.role ? ` · ${a.role}` : a.model ? ` · ${a.model}` : ''}

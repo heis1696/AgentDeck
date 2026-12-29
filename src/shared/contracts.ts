@@ -201,6 +201,8 @@ export interface AgentInfo {
   attachedMcpServers?: string[]
   /** 所属自定义分组 ID（仅执行 Agent 可选；未设或指向已删分组时自动归入「未分组」） */
   groupId?: string
+  /** 公共队员标记：true 时自动进入每位队长的有效队员清单（显式队员 ∪ 公共队员去重合并，不写进各队长 subordinates）；系统 Agent 强制剥离 */
+  isPublic?: boolean
 }
 
 /** Agent 自定义分组（文件夹式单选）：执行 Agent 可选归属 1 组，未指定归入「未分组」；系统内置引擎不参与 */

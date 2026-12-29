@@ -10,7 +10,7 @@ import { FORGE_AGENT_ID } from '../shared/forge'
 import { GIT_AGENT_ID } from '../shared/git-ui'
 import { isPredictionAgent, PREDICTION_AGENT_ID } from '../shared/composer-prediction'
 import { sharedPathKey } from '../shared/path-key'
-import { hasGlobalReplacement } from '../shared/team-evolution'
+import { hasGlobalReplacement, resolveSubordinateIds } from '../shared/team-evolution'
 import { isSystemAgent, TRIAGE_AGENT_ID } from '../shared/triage'
 import { LEAD_PERSONA, CLAUDE_PERSONA, CODEX_PERSONA, OPENCODE_PERSONA, DSH_PERSONA, AGY_PERSONA, PI_PERSONA, WORKBUDDY_PERSONA } from './prompts/personas'
 
@@ -57,6 +57,8 @@ export interface Agent {
   attachedMcpServers?: string[]
   /** 所属自定义分组 ID（仅执行 Agent 可选；未设或指向已删分组时自动归入「未分组」；系统 Agent 强制剥离） */
   groupId?: string
+  /** 公共队员标记：true 时自动进入每位队长的有效队员清单（虚拟合并、去重，不写进各队长 subordinates）；系统 Agent 强制剥离 */
+  isPublic?: boolean
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -143,7 +145,8 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(raw.disabled === true ? { disabled: true } : {}),
     ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
     ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
-    ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim().slice(0, 64) } : {})
+    ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim().slice(0, 64) } : {}),
+    ...(raw.isPublic === true ? { isPublic: true } : {})
   }
 }
 
@@ -194,8 +197,11 @@ export function normalizeAgents(values: unknown): Agent[] {
     else delete next.derivedFrom
     if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId
     else delete next.ownerLeaderId
-    // 系统内置引擎不参与自定义分组：groupId 一律剥离
-    if (isSystemAgent(agent)) delete next.groupId
+    // 系统内置引擎不参与自定义分组与公共编制：groupId / isPublic 一律剥离
+    if (isSystemAgent(agent)) {
+      delete next.groupId
+      delete next.isPublic
+    }
     if (!derivedFrom) {
       delete next.workspaceKeys
       delete next.locked
@@ -203,11 +209,11 @@ export function normalizeAgents(values: unknown): Agent[] {
     return next
   })
 
-  // 自动恢复不变量：停用的通用原型必须仍属于该领队下属，且领队名下至少存在 1 个全局替代者；
+  // 自动恢复不变量：停用的通用原型必须仍在该领队的有效名单中，且领队名下至少存在 1 个全局替代者；
   // 否则自动取消停用，防止领队删除最后一个全局替代者后失去底座。
   return normalized.map((agent) => {
     if (!agent.mutedPrototypes?.length) return agent
-    const subSet = new Set(agent.subordinates ?? [])
+    const subSet = new Set(resolveSubordinateIds(agent, normalized))
     const validMuted = agent.mutedPrototypes.filter(
       (protoId) =>
         subSet.has(protoId)

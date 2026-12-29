@@ -6,6 +6,7 @@ import { stripProtocolTags } from './protocol-tags'
 import type { AgentThinking } from './types'
 import type { ReviewActionMeta } from './dispatch-identity'
 import { sharedPathKey } from './path-key'
+import { isSystemAgent } from './triage'
 
 export const DEFAULT_MAX_GLOBAL_CLONES = 6
 export const DEFAULT_MAX_WORKSPACE_CLONES = 4
@@ -145,6 +146,58 @@ export function isSubordinateActiveForLeader(
     return sub.workspaceKeys.includes(workspaceKey)
   }
   return true
+}
+
+/** 解析队员名单所需的最小 Agent 形状（main / renderer 共用） */
+export interface RosterAgentLike {
+  id: string
+  role?: string
+  subordinates?: ReadonlyArray<string>
+  mutedPrototypes?: ReadonlyArray<string>
+  /** 公共队员标记：true 时自动进入每位队长的有效队员清单（去重），无需逐个队长添加 */
+  isPublic?: boolean
+}
+
+/**
+ * 队长判据（咨询名单、咨询受理、会议主持、公共队员并入共用这一处）：
+ * 定位含队长/领队字样，或名下已有队员。
+ */
+export function isLeaderLikeAgent(agent: { role?: string; subordinates?: ReadonlyArray<string> } | undefined): boolean {
+  return (!!agent?.role && /队长|领队|captain|leader/i.test(agent.role)) || (agent?.subordinates?.length ?? 0) > 0
+}
+
+/**
+ * 解析 agent 的有效队员 id 名单：显式 subordinates ∪ 公共队员（isPublic=true），按 Set 去重，显式在前、公共按名册顺序追加。
+ * - 仅队长（isLeaderLikeAgent）才并入公共队员；普通单兵/专员保持显式名单，不会因为有人标了公共就凭空变成队长。
+ * - 追加公共队员时跳过领队自身和系统内置 Agent；显式名单中的这两类条目由上游 normalizeAgents 剔除。
+ * - 停用（disabled）成员照常留在名单里，由 isSubordinateActiveForLeader 统一过滤，与显式队员行为一致。
+ * - 公共名单是虚拟合并、不落盘：取消标记仅移除虚拟关系，显式添加的成员仍保留。
+ */
+export function resolveSubordinateIds(leader: RosterAgentLike | undefined, team: ReadonlyArray<RosterAgentLike>): string[] {
+  const explicit = leader?.subordinates ?? []
+  if (!leader || !isLeaderLikeAgent(leader)) return [...explicit]
+  const ids = new Set<string>(explicit)
+  for (const member of team) {
+    if (member.id === leader.id || member.isPublic !== true || isSystemAgent(member)) continue
+    ids.add(member.id)
+  }
+  return [...ids]
+}
+
+/**
+ * 解析队长当前活跃可派的队员对象列表（各运行期读取点的统一入口）：
+ * resolveSubordinateIds → 按名册找到对象 → isSubordinateActiveForLeader（停用/停用原型/工作区作用域过滤）。
+ * excludeSystemAgents 只影响显式名单中的系统 Agent，公共追加阶段已跳过系统 Agent。
+ */
+export function resolveActiveSubordinates<T extends RosterAgentLike>(
+  leader: T | undefined,
+  team: ReadonlyArray<T>,
+  workspaceKey?: string,
+  opts?: { excludeSystemAgents?: boolean }
+): T[] {
+  return resolveSubordinateIds(leader, team)
+    .map((id) => team.find((a) => a.id === id))
+    .filter((a): a is T => !!a && !(opts?.excludeSystemAgents && isSystemAgent(a)) && isSubordinateActiveForLeader(leader, a, workspaceKey))
 }
 
 /**

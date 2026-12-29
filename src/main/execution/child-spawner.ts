@@ -22,7 +22,7 @@ import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt } from '../delegate/protocol'
 import { MAX_DEPTH, MAX_TOTAL_ROUNDS } from '../delegate/limits'
 import type { AgentLike, DelegateCall, InvestigateCall } from '../collab-types'
-import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { buildChildPrompt, investigationTaskPrompt } from '../prompts'
 import { isForeignWorktree, probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
 import { runCondition, runIdentity, type RunClaim } from './identity'
@@ -583,9 +583,7 @@ export class ChildSpawner {
     const team = this.getTeam?.() ?? []
     const me = team.find((a) => a.id === task.agentId)
     const workspaceKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-    const subs = (me?.subordinates ?? [])
-      .map((id) => team.find((a) => a.id === id))
-      .filter((a): a is AgentLike => !!a && !isSystemAgent(a) && isSubordinateActiveForLeader(me, a, workspaceKey))
+    const subs = resolveActiveSubordinates(me, team, workspaceKey, { excludeSystemAgents: true })
     const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
     if (extraSubs.length) subs.push(...extraSubs)
     let target =
@@ -1335,9 +1333,7 @@ export class ChildSpawner {
     if (!this.store.matches(taskId, expected)) return null
     const team = this.getTeam?.() ?? []
     const me = team.find((agent) => agent.id === task.agentId)
-    const subs = (me?.subordinates ?? [])
-      .map((id) => team.find((agent) => agent.id === id))
-      .filter((agent): agent is AgentLike => !!agent && !isSystemAgent(agent) && isSubordinateActiveForLeader(me, agent, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
+    const subs = resolveActiveSubordinates(me, team, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir), { excludeSystemAgents: true })
     const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
     if (extraSubs.length) subs.push(...extraSubs)
     const target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())

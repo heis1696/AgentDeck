@@ -2,6 +2,7 @@ import type { AgentGroup, AgentInfo, ApiPresetInfo } from '../../api'
 import { ArrowLeft, MessageCircle, Plug, Zap } from 'lucide-react'
 import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import { isSystemAgent } from '../../../../shared/triage'
+import { resolveSubordinateIds } from '../../../../shared/team-evolution'
 import { THINKING_LABELS } from './constants'
 
 export interface AgentTopologyRailProps {
@@ -16,7 +17,8 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
   const thinkLabel = draft.thinking ? (THINKING_LABELS[draft.thinking] ?? draft.thinking) : '默认'
   const byId = new Map(allAgents.map((a) => [a.id, a]))
 
-  const outboundSubs = (draft.subordinates ?? [])
+  // 我可驱使按有效名单（显式 ∪ 公共，去重）；「谁驱使我」在显式队长之外为公共草稿补「所有队长」节点
+  const outboundSubs = resolveSubordinateIds(draft, allAgents)
     .map((id) => byId.get(id))
     .filter((a): a is AgentInfo => Boolean(a))
   const outboundCons = (draft.consultants ?? [])
@@ -72,6 +74,12 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
               <span className="tm-eng-chip is-readonly">共享只读</span>
             </>
           )}
+          {!isSys && draft.isPublic && (
+            <>
+              <span className="tm-eng-sep">·</span>
+              <span className="tm-eng-chip is-public">公共</span>
+            </>
+          )}
           {!isSys && (draft.attachedMcpServers?.length ?? 0) > 0 && (
             <>
               <span className="tm-eng-sep">·</span>
@@ -100,9 +108,10 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
               <div className="as-topo-nodes">
                 {outboundSubs.length > 0 ? (
                   outboundSubs.map((a) => (
-                    <span key={a.id} className="as-topo-node">
+                    <span key={a.id} className={`as-topo-node ${a.isPublic ? 'is-public' : ''}`}>
                       <span className="tm-rel-dot" style={{ background: a.color }} />
                       {a.name}
+                      {a.isPublic && <span className="as-public-tag">公共</span>}
                     </span>
                   ))
                 ) : (
@@ -130,13 +139,20 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
             <div className="as-topo-row">
               <span className="as-topo-dir"><ArrowLeft size={11} aria-hidden="true" />谁驱使我</span>
               <div className="as-topo-nodes">
-                {inboundLeaders.length > 0 ? (
-                  inboundLeaders.map((a) => (
-                    <span key={a.id} className="as-topo-node">
-                      <span className="tm-rel-dot" style={{ background: a.color }} />
-                      {a.name}
-                    </span>
-                  ))
+                {inboundLeaders.length > 0 || draft.isPublic ? (
+                  <>
+                    {inboundLeaders.map((a) => (
+                      <span key={a.id} className="as-topo-node">
+                        <span className="tm-rel-dot" style={{ background: a.color }} />
+                        {a.name}
+                      </span>
+                    ))}
+                    {draft.isPublic && (
+                      <span className="as-topo-node is-public" title="公共队员：所有队长都可驱使它">
+                        所有队长 <span className="as-public-tag">公共</span>
+                      </span>
+                    )}
+                  </>
                 ) : (
                   <span className="tm-rel-empty">暂无</span>
                 )}

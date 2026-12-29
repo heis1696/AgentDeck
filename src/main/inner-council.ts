@@ -6,6 +6,7 @@ import { backendHas } from '../shared/backend-capabilities'
 import path from 'node:path'
 import { isThinkingLevel, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
+import { resolveSubordinateIds } from '../shared/team-evolution'
 import {
   clampMaxCouncilMembers,
   DEFAULT_MAX_COUNCILS_PER_TASK,
@@ -382,7 +383,7 @@ export class InnerCouncilService {
     const team = this.ports.getAgents()
     const leader = parent.agentId ? team.find((a) => a.id === parent.agentId) : undefined
     const leaderName = leader?.name || parent.backend
-    const isHostLeader = !!leader?.subordinates?.length && backendHas(parent.backend, 'resumable')
+    const isHostLeader = resolveSubordinateIds(leader, team).length > 0 && backendHas(parent.backend, 'resumable')
     const availableBackends = this.ports.listBackends().filter((b) => backendHas(b, 'resumable'))
     const leaderBackend = leader?.backend || parent.backend
     if (!backendHas(leaderBackend, 'resumable') || !availableBackends.includes(leaderBackend)) {
@@ -688,7 +689,7 @@ export class InnerCouncilService {
     const team = this.ports.getAgents()
     const parentTask = this.ports.taskStore.get(record.parentTaskId)
     const leaderAgent = record.leaderAgentId ? team.find((a) => a.id === record.leaderAgentId) : undefined
-    const canDispatchWorker = !!leaderAgent?.subordinates?.length && backendHas(parentTask?.backend, 'resumable')
+    const canDispatchWorker = resolveSubordinateIds(leaderAgent, team).length > 0 && backendHas(parentTask?.backend, 'resumable')
     return innerCouncilFeedback({
       councilId: record.id,
       topic: record.topic,

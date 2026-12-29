@@ -9,6 +9,7 @@ import {
   type IssueTransferResult
 } from '../api'
 import { isSystemAgent } from '../../../shared/triage'
+import { resolveSubordinateIds } from '../../../shared/team-evolution'
 import { THINKING_LEVELS, type Issue, type Task, type ThinkingLevel } from '../../../shared/types'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { isComposingKey, ui } from '../ui/interaction-center'
@@ -160,7 +161,9 @@ function TransferDialog({ open, sourceTask, sourceIssue, onClose, onTransferred 
   const formatAgentOption = (agent: AgentInfo) => {
     const parts = [agent.name, agent.backend]
     if (agent.model) parts.push(agent.model)
-    if (agent.subordinates?.length) parts.push(`${agent.subordinates.length} 队员`)
+    // 队员数按有效名单（显式 ∪ 公共，去重）计，与主进程派单口径一致
+    const subCount = resolveSubordinateIds(agent, agents).length
+    if (subCount) parts.push(`${subCount} 队员`)
     const suffix = agent.id === currentAgent ? '（当前）' : ''
     return `${parts.join(' · ')}${suffix}`
   }

@@ -6,7 +6,7 @@ import { readTurnEndReason, type BackendSession } from '../backends/types'
 import type { PendingChildSummary } from '../prompts'
 import { branchHead, currentBranch, isGitRepo, sameWorktreePath } from '../git'
 import { escapeProtocolLiterals } from '../execution/feedback-budget'
-import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import type { DelegateCall, AgentLike } from '../collab-types'
 import { stripDelegates, parseRoundNotes, stripRoundNotes, stripReviews } from './protocol'
@@ -62,9 +62,7 @@ export async function createDelegationSession(
     && child.worktree.ownerTaskId === child.id
     && sameWorktreePath(child.worktree.path, child.workdir)
   const me = team.find((a) => a.id === task.agentId)
-  const subs = (me?.subordinates ?? [])
-    .map((id) => team.find((a) => a.id === id))
-    .filter((a): a is AgentLike => !!a && !isSystemAgent(a) && isSubordinateActiveForLeader(me, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
+  const subs = resolveActiveSubordinates(me, team, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir), { excludeSystemAgents: true })
   const extraSubs = ctx.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
   if (extraSubs.length) subs.push(...extraSubs)
 

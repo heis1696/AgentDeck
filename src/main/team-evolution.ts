@@ -8,7 +8,6 @@ import { randomBytes } from 'node:crypto'
 import { AGENT_THINKING_VALUES, type AgentThinking } from '../shared/types'
 import { isSystemAgent } from '../shared/triage'
 import { isDispatchTaskType, type ReviewActionMeta } from '../shared/dispatch-identity'
-import { isAgentDisabled } from '../shared/team-evolution'
 import {
   AGENT_REVISION_RING_CAP,
   DEFAULT_MAX_GLOBAL_CLONES,
@@ -22,6 +21,9 @@ import {
   HIGH_FAIL_WINDOW,
   WORKER_REVIEW_RING_CAP,
   hasGlobalReplacement,
+  isAgentDisabled,
+  isSubordinateActiveForLeader,
+  resolveSubordinateIds,
   sanitizeEvolutionText,
   type AgentRevisionRecord,
   type AgentRevisionSnapshot,
@@ -402,9 +404,17 @@ export class TeamEvolutionService {
   private findLeaderSub(leader: Agent, team: Agent[], query: string): Agent | undefined {
     const q = query.trim().toLowerCase()
     if (!q) return undefined
-    const subSet = new Set(leader.subordinates ?? [])
+    const subSet = new Set(resolveSubordinateIds(leader, team))
     const subs = team.filter((a) => subSet.has(a.id) && !isAgentDisabled(a))
     return subs.find((a) => a.id.toLowerCase() === q) ?? subs.find((a) => a.name.toLowerCase() === q)
+  }
+
+  private workerOwnershipError(leader: Agent, target: Agent, action: '修改' | '退役'): string | undefined {
+    if (target.ownerLeaderId === leader.id) return undefined
+    if (!leader.subordinates?.includes(target.id)) {
+      return `「${target.name}」是公共队员且不属于当前领队派生，无权修改；请用 agentdeck_clone_worker 从它 Copy 派生自己的专职队员`
+    }
+    if (target.ownerLeaderId) return `「${target.name}」不属于当前领队派生，无权${action}`
   }
 
   getReviews(leaderId: string, workerQuery?: string, workspaceKey?: string): {
@@ -415,7 +425,7 @@ export class TeamEvolutionService {
     const team = this.opts.getAgents()
     const leader = team.find((a) => a.id === leaderId)
     if (!leader) return { ok: false, error: '当前领队不存在于名册中' }
-    const subIds = new Set(leader.subordinates ?? [])
+    const subIds = new Set(resolveSubordinateIds(leader, team))
     let targets = team.filter((a) => subIds.has(a.id) && !isSystemAgent(a) && !isAgentDisabled(a))
     if (workerQuery?.trim()) {
       const hit = this.findLeaderSub(leader, team, workerQuery)
@@ -448,6 +458,9 @@ export class TeamEvolutionService {
       const source = this.findLeaderSub(leader, team, input.from)
       if (!source || isSystemAgent(source)) {
         return { ok: false, error: `源队员 "${input.from}" 不在你的可驱使名单里，不能跨队克隆` }
+      }
+      if (!isSubordinateActiveForLeader(leader, source, ctx.workspaceKey)) {
+        return { ok: false, error: `源队员 "${input.from}" 在当前工作区不可用，不能作为克隆来源` }
       }
       const name = sanitizeEvolutionText(input.name, EVOLUTION_NAME_MAX_CHARS)
       const systemPrompt = sanitizeEvolutionText(input.systemPrompt, EVOLUTION_PROMPT_MAX_CHARS)
@@ -535,9 +548,8 @@ export class TeamEvolutionService {
           error: `「${target.name}」是用户指派的通用原型队员，领队不可直接修改；请改用 agentdeck_clone_worker 从它 Copy 派生一个专职队员后再调优`
         }
       }
-      if (target.ownerLeaderId && target.ownerLeaderId !== leader.id) {
-        return { ok: false, error: `「${target.name}」不属于当前领队派生，无权修改` }
-      }
+      const ownershipError = this.workerOwnershipError(leader, target, '修改')
+      if (ownershipError) return { ok: false, error: ownershipError }
       if (target.locked) {
         return { ok: false, error: `「${target.name}」已被用户锁定（locked），不可通过 MCP 修改` }
       }
@@ -597,9 +609,8 @@ export class TeamEvolutionService {
           error: `「${target.name}」是通用原型队员，不能被退役删除；若已拥有全局专职替代者，请改用 agentdeck_toggle_prototype 停用`
         }
       }
-      if (target.ownerLeaderId && target.ownerLeaderId !== leader.id) {
-        return { ok: false, error: `「${target.name}」不属于当前领队派生，无权退役` }
-      }
+      const ownershipError = this.workerOwnershipError(leader, target, '退役')
+      if (ownershipError) return { ok: false, error: ownershipError }
       if (target.locked) {
         return { ok: false, error: `「${target.name}」已被用户锁定（locked），不可退役` }
       }
@@ -674,11 +685,17 @@ export class TeamEvolutionService {
         return copy
       })
       const committed = this.opts.commitAgents(nextTeam)
+      const committedLeader = committed.find((agent) => agent.id === leader.id)
+      if (!committedLeader) return { ok: false, error: '保存后找不到当前领队，无法确认原型状态' }
+      const savedActive = !committedLeader.mutedPrototypes?.includes(proto.id)
+      if (savedActive !== active) {
+        return { ok: false, error: `保存后通用原型「${proto.name}」仍处于${savedActive ? '启用' : '停用'}状态` }
+      }
       return {
         ok: true,
         prototypeId: proto.id,
         prototypeName: proto.name,
-        active,
+        active: savedActive,
         agents: committed
       }
     })

@@ -1,4 +1,5 @@
 import { backendHas } from '../shared/backend-capabilities'
+import { resolveSubordinateIds } from '../shared/team-evolution'
 import type { RunTrigger, Task, TaskEvent } from '../shared/types'
 import type { AgentLike } from './collab-types'
 import { formatCapLabel } from './collab-record-store'
@@ -420,9 +421,9 @@ export class AgentSessionRegistry {
     const needle = ref.trim().toLowerCase()
     if (!needle) return null
     const agents = this.getAgents()
-    // 发起人的直属队员不可被咨询（与 delegation.ts 的 subordinateIds 同一条规则）
+    // 发起人的直属队员（显式 + 公共队员）不可被咨询（与 delegation.ts 的 subordinateIds 同一条规则）
     const subordinateIds = new Set(
-      (excludeAgentId ? agents.find((agent) => agent.id === excludeAgentId)?.subordinates ?? [] : [])
+      excludeAgentId ? resolveSubordinateIds(agents.find((agent) => agent.id === excludeAgentId), agents) : []
     )
     return agents.find((agent) => {
       if (agent.id === excludeAgentId || subordinateIds.has(agent.id) || agent.disabled === true) return false

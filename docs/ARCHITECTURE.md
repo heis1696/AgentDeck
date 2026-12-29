@@ -64,7 +64,7 @@ Issue（目标、状态、负责人、评论时间线）
 `{ id, name, backend, model?, presetId?, role?, systemPrompt?, subordinates?, note?, color }`
 
 - **身份**：定位 + 系统提示词，注入该队员的每个任务（`buildAgentPrompt`）
-- **能力**：`subordinates` 非空即领队——任务提示自动附加委派协议，对话中可派工
+- **能力**：`subordinates` 非空即领队——任务提示自动附加委派协议，对话中可派工；`isPublic` 公共队员自动并入每位队长的有效队员名单（显式 `subordinates` ∪ 公共成员，`resolveSubordinateIds` 去重、不落盘，见 `src/shared/team-evolution.ts`）
 - **模型/连接**：可钉死模型（`model`）或绑定 API 预设（`presetId`——预设是全局连接档案，不绑定平台；baseURL/apiKey 按会话内存注入，不写全局配置，注入执行目前仅 zcode / claude 支持）；平台模型目录经 `agents:models` 拉取
 - **动态思考强度（`thinking: 'auto'`）与内置分诊师（`ag_triage`）**：系统内置两名系统 Agent（`ag_forge` 锻造师、`ag_triage` 分诊师，由 `src/shared/triage.ts` 的 `isSystemAgent` 统一过滤，不进任务/委派/会议/目标/自动化执行名单）。配置 `thinking: 'auto'` 的 Agent 在用户发起任务或追问（`claude`/`codex`/`zcode`/`agy` 支持回合级热切，`dsh` 仅启动前分诊，`opencode` 不支持）时，由前端两道严格串行、零偷跑的 2s 悬浮确认条（`src/renderer/src/ui/triage-flow.ts` + `TriageBar.tsx`）先确认是否跳过分诊、再展示分诊建议供 2s 确认或改档；分诊引擎（`src/main/thinking-triage.ts`）优先走绑预设 HTTP 直连，未绑预设回退 CLI 单回合（默认 5 分钟兜底上限，可在「设置 → 调优」调整），超时/畸形回复 Fail-open 降级 `medium`，追问启用 1 档降档迟滞保 Prompt Cache。后台无人值守任务经 `FlowEngine` 的 `RouteThinkingNode` 静默分诊；领队 `<delegate>`/`<investigate>`/`<continue>` 的 `thinking` 属性无条件覆写目标队员配置并跳过分诊；隐藏辅助回合强制降档（重命名 `off` / 子单总结 `low`），瞬态二次重试、Goal 停滞与 Doom Loop 放行具备确定性自动升档安全网。
 - 同一平台可建多个队员（如"Claude 审查员"），身份互不相同
@@ -269,7 +269,7 @@ create → queued → pump 取队 → running
 Worktree 代际约定：每棵成功创建的托管 worktree 都在其 common Git dir 注册 admin 目录写入唯一 `agentdeck-generation`，并把同一 `generationId` 持久化到 owner metadata；池化复用保留该代际，不能因路径/分支同名而继承旧 owner。自动回收必须同时核验仓库、托管路径、完整注册（含有效 `HEAD`）和代际标记；旧代 metadata 缺代际、标记缺失或不匹配、注册不完整时只报告并保留，不能清目录或分支。普通无 owner metadata 的目录/注册仍只报告不回收；唯一例外是 `.agentdeck-merge-*` 施工脚手架，其可在无 JSON sidecar 时凭有效注册与代际标记回收，且集成分支仍受保护。嵌套 worktree 的注册盘点始终从真实 common Git dir 读取，注册-only 残留在重启清扫报告中可见。
 
 ```
-delegate 标记 → 目标解析（限 subordinates，名字/平台 id 忽略大小写）
+delegate 标记 → 目标解析（限有效队员名单：显式 subordinates ∪ 公共队员 isPublic，名字/平台 id 忽略大小写）
   → sanitizeChildPrompt（绝对路径→相对，防改错目录）
   → createWorktree（.agentdeck-worktrees/<taskId>_cN，记录 owner/base SHA/branch/cleanup metadata）
   → 子单基线回放（领队未提交增量 → 私有 index add -A → write-tree → commit-tree（parent=子

@@ -45,7 +45,7 @@ const ok = (cond, label) => {
 try {
   const { serializeAgentBundle, parseAgentBundle, mergeAgentBundle } = await load('src/main/agent-bundle.ts', 'bundle.cjs')
   const { registerCatalogIpc } = await load('src/main/ipc/catalog.ts', 'catalog.cjs')
-  const { loadAgents, defaultAgents } = await load('src/main/agents.ts', 'agents.cjs')
+  const { loadAgents, defaultAgents, normalizeAgent, normalizeAgents } = await load('src/main/agents.ts', 'agents.cjs')
 
   const groups = [{ id: 'grp_a', name: '前端组', color: '#112233', description: '界面', order: 0, createdAt: 1 }]
   const presets = [
@@ -188,6 +188,28 @@ try {
   assert.ok(reset.ok)
   assert.deepEqual(predictionFrom(reset.agents), { ...updatedPrediction, thinking: 'off' })
   ok(true, '满额旧名册无损补齐，预测师可独立保存，按 ID 隔离团队关系与导出')
+
+  console.log('[6] 公共队员')
+  const publicWorker = { id: 'ag_public', name: '公共队员', backend: 'codex', color: '#112233', isPublic: true }
+  ok(normalizeAgent(publicWorker)?.isPublic === true, 'normalizeAgent 保留 isPublic: true')
+  for (const isPublic of [false, 'yes', 1]) {
+    ok(!Object.hasOwn(normalizeAgent({ ...publicWorker, isPublic }), 'isPublic'), `normalizeAgent 省略 isPublic: ${JSON.stringify(isPublic)}`)
+  }
+  const systemIds = ['ag_forge', 'ag_triage', 'ag_git', 'ag_prediction']
+  const normalizedRoster = normalizeAgents([
+    ...defaultAgents().filter((agent) => systemIds.includes(agent.id)).map((agent) => ({ ...agent, isPublic: true })),
+    publicWorker
+  ])
+  for (const id of systemIds) {
+    const system = normalizedRoster.find((agent) => agent.id === id)
+    ok(system && !Object.hasOwn(system, 'isPublic'), `normalizeAgents 剥离 ${id} 的公共标记`)
+  }
+  ok(normalizedRoster.find((agent) => agent.id === publicWorker.id)?.isPublic === true, 'normalizeAgents 保留普通队员的公共标记')
+
+  const savedPublicRoster = call('agents:save', [publicWorker])
+  ok(savedPublicRoster.find((agent) => agent.id === publicWorker.id)?.isPublic === true, 'agents:save 经 parseAgents 透传 isPublic: true')
+  assert.throws(() => call('agents:save', [{ ...publicWorker, isPublic: 'x' }]), /isPublic 必须是布尔值/)
+  ok(true, 'agents:save 经 parseAgents 拒绝字符串 isPublic')
 
   console.log('\nAGENT BUNDLE SMOKE PASSED')
 } finally {

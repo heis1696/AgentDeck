@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 const root = path.resolve(import.meta.dirname, '..')
 const bundleDir = path.join(root, 'out', 'smoke-team-evolution')
 fs.mkdirSync(bundleDir, { recursive: true })
-const bundle = async (source, name) => {
+const bundle = async (source, name, plugins = []) => {
   const outfile = path.join(bundleDir, name)
   await build({
     entryPoints: [path.join(root, source)],
@@ -19,15 +19,27 @@ const bundle = async (source, name) => {
     format: 'cjs',
     target: 'node18',
     external: ['electron'],
+    plugins,
     logLevel: 'silent'
   })
   return import(pathToFileURL(outfile).href)
 }
 
+const agentStorageStub = {
+  name: 'agent-storage-electron-stub',
+  setup(builder) {
+    builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
+    builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+      loader: 'js',
+      contents: 'exports.app = { getPath: () => globalThis.__teamEvolutionUserData }'
+    }))
+  }
+}
+
 const [evoMod, sharedEvoMod, agentsMod, { TaskStore }, { TaskRunner }] = await Promise.all([
   bundle('src/main/team-evolution.ts', 'team-evolution.cjs'),
   bundle('src/shared/team-evolution.ts', 'shared-team-evolution.cjs'),
-  bundle('src/main/agents.ts', 'agents.cjs'),
+  bundle('src/main/agents.ts', 'agents.cjs', [agentStorageStub]),
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs')
 ])
@@ -83,6 +95,153 @@ try {
   const keyA = sharedEvoMod.deriveWorkspaceKeySync(wsA)
   const keyAWt = sharedEvoMod.deriveWorkspaceKeySync(wsAWt)
   const keyB = sharedEvoMod.deriveWorkspaceKeySync(wsB)
+
+  console.log('公共队员')
+  {
+    const { isLeaderLikeAgent, resolveSubordinateIds, resolveActiveSubordinates } = sharedEvoMod
+    const explicit = { id: 'ag_explicit', name: '直属队员', backend: 'codex', role: '工程师' }
+    const publicWorker = { id: 'ag_public', name: '公共队员', backend: 'codex', isPublic: true }
+    const secondPublic = { id: 'ag_second_public', name: '另一位公共队员', backend: 'codex', isPublic: true }
+    const leader = { id: 'ag_public_lead', name: '公共编制领队', backend: 'claude', subordinates: [explicit.id] }
+    const roleLeader = { ...leader, role: '领队', subordinates: [] }
+    const systemAgent = { id: 'ag_forge', name: '锻造师', backend: 'codex', isPublic: true }
+    const team = [publicWorker, explicit, leader]
+
+    check(isLeaderLikeAgent(leader) === true, '有显式队员即认定为队长')
+    check(isLeaderLikeAgent({ role: '领队' }) === true, '仅领队定位也认定为队长')
+    check(isLeaderLikeAgent({ role: 'captain' }) === true && isLeaderLikeAgent({ role: 'LEADER' }) === true, '英文队长定位匹配不区分大小写')
+    check(isLeaderLikeAgent(explicit) === false, '无队员的工程师属于单兵')
+    check(isLeaderLikeAgent(undefined) === false, '缺少 Agent 时队长判据返回 false')
+
+    const checkIds = (agent, roster, expected, label) => {
+      check(JSON.stringify(resolveSubordinateIds(agent, roster)) === JSON.stringify(expected), label)
+    }
+    checkIds(leader, team, [explicit.id, publicWorker.id], '公共队员追加在显式队员之后')
+    checkIds({ ...leader, subordinates: [publicWorker.id, explicit.id] }, team, [publicWorker.id, explicit.id], '显式公共队员去重并保留显式位置')
+    checkIds(explicit, team, [], '无显式队员的工程师保持空名单')
+    checkIds(roleLeader, [publicWorker, explicit, roleLeader], [publicWorker.id], '仅靠角色判定的领队也并入公共队员')
+    const publicLeader = { ...leader, isPublic: true }
+    checkIds(publicLeader, [publicLeader, explicit, publicWorker], [explicit.id, publicWorker.id], '公共领队的名单排除自己')
+    checkIds(leader, [...team, systemAgent], [explicit.id, publicWorker.id], '虚拟合并忽略强制标为公共的系统 Agent')
+    checkIds(undefined, team, [], '缺少队长时解析为空名单')
+    checkIds(leader, [secondPublic, ...team], [explicit.id, secondPublic.id, publicWorker.id], '多个公共队员按名册顺序追加')
+    checkIds(leader, [{ ...publicWorker, isPublic: false }, explicit, leader], [explicit.id], '取消公共标记后自动移出有效名单')
+    check(leader.subordinates.length === 1 && leader.subordinates[0] === explicit.id, '虚拟合并保持原始显式名单')
+
+    const disabledPublic = { ...publicWorker, disabled: true }
+    checkIds(leader, [disabledPublic, explicit, leader], [explicit.id, publicWorker.id], 'ID 名单保留停用的公共队员')
+    check(!resolveActiveSubordinates(leader, [disabledPublic, explicit, leader]).some((agent) => agent.id === publicWorker.id), '活跃名单过滤停用的公共队员')
+    const mutedLeader = { ...leader, mutedPrototypes: [publicWorker.id] }
+    check(!resolveActiveSubordinates(mutedLeader, [publicWorker, explicit, mutedLeader]).some((agent) => agent.id === publicWorker.id), '活跃名单过滤领队停用的公共原型')
+    const scopedTeam = [{ ...publicWorker, workspaceKeys: ['ws1'] }, explicit, leader]
+    check(resolveActiveSubordinates(leader, scopedTeam, 'ws1').some((agent) => agent.id === publicWorker.id), '活跃名单保留工作区匹配的公共队员')
+    check(['ws2', undefined].every((key) => !resolveActiveSubordinates(leader, scopedTeam, key).some((agent) => agent.id === publicWorker.id)), '活跃名单过滤工作区不匹配或未指定时的公共队员')
+    const systemLeader = { ...leader, subordinates: [explicit.id, systemAgent.id] }
+    const systemTeam = [publicWorker, explicit, systemAgent, systemLeader]
+    check(resolveActiveSubordinates(systemLeader, systemTeam).some((agent) => agent.id === systemAgent.id), '活跃名单默认保留显式系统 Agent')
+    check(!resolveActiveSubordinates(systemLeader, systemTeam, undefined, { excludeSystemAgents: true }).some((agent) => agent.id === systemAgent.id), '活跃名单按选项剔除显式系统 Agent')
+
+    const service = new evoMod.TeamEvolutionService({
+      getAgents: () => team,
+      commitAgents: () => team,
+      reviewStore: new evoMod.WorkerReviewStore(path.join(tmpDir, 'public-reviews')),
+      revisionStore: new evoMod.AgentRevisionStore(path.join(tmpDir, 'public-revisions'))
+    })
+    const allReviews = service.getReviews(leader.id)
+    check(allReviews.ok && allReviews.workers.some((worker) => worker.id === publicWorker.id), 'getReviews 汇总包含公共队员')
+    const workerReviews = service.getReviews(leader.id, publicWorker.name)
+    check(workerReviews.ok && workerReviews.workers.length === 1 && workerReviews.workers[0].id === publicWorker.id, 'getReviews 按名称命中公共队员')
+  }
+
+  {
+    const userData = path.join(tmpDir, 'public-agent-storage')
+    fs.mkdirSync(userData)
+    globalThis.__teamEvolutionUserData = userData
+    try {
+      const { saveAgents, loadAgents } = agentsMod
+      const { resolveActiveSubordinates } = sharedEvoMod
+      const rosterFile = path.join(userData, 'agents.json')
+      const savedRoster = () => fs.readFileSync(rosterFile, 'utf8')
+      const publicLeader = { id: 'ag_public_lead', name: '公共编制领队', backend: 'claude', color: '#4f8cff', role: '领队', subordinates: ['ag_global_replacement'] }
+      const otherLeader = { ...publicLeader, id: 'ag_other_lead', name: '另一位领队', subordinates: [] }
+      const prototype = { id: 'ag_public_proto', name: '公共原型', backend: 'codex', color: '#8b95a5', isPublic: true }
+      const replacement = { ...prototype, id: 'ag_global_replacement', name: '全局替代者', isPublic: false, derivedFrom: prototype.id, ownerLeaderId: publicLeader.id }
+      const scopedWorker = {
+        ...prototype, id: 'ag_scoped_public', name: '工作区公共分身', derivedFrom: prototype.id,
+        ownerLeaderId: otherLeader.id, workspaceKeys: ['ws-a'], model: 'scoped-model', presetId: 'scoped-preset'
+      }
+      const legacyWorker = { ...prototype, id: 'ag_legacy_public', name: '存量公共分身', derivedFrom: prototype.id }
+      const baseTeam = [publicLeader, otherLeader, prototype, replacement, scopedWorker]
+      saveAgents(baseTeam)
+      const options = {
+        getAgents: loadAgents,
+        commitAgents: saveAgents,
+        reviewStore: new evoMod.WorkerReviewStore(userData),
+        revisionStore: new evoMod.AgentRevisionStore(userData)
+      }
+      const service = new evoMod.TeamEvolutionService(options)
+      const hasActivePrototype = (leader, roster) => resolveActiveSubordinates(leader, roster).some((agent) => agent.id === prototype.id)
+
+      const muted = await service.togglePrototype(publicLeader.id, prototype.name, false)
+      const mutedRoster = loadAgents()
+      const mutedLeader = mutedRoster.find((agent) => agent.id === publicLeader.id)
+      check(muted.ok && muted.active === false && mutedLeader?.mutedPrototypes?.includes(prototype.id)
+        && !mutedLeader.subordinates.includes(prototype.id) && !hasActivePrototype(mutedLeader, mutedRoster)
+        && hasActivePrototype(mutedRoster.find((agent) => agent.id === otherLeader.id), mutedRoster),
+      '保存回读：仅虚拟加入的公共原型在本队停用，另一队仍可派')
+      const mutedClone = await service.cloneWorker(publicLeader.id, { from: prototype.name, name: '停用来源试克隆', systemPrompt: '执行核查', scope: 'global' }, {})
+      check(!mutedClone.ok && mutedClone.error.includes('不能作为克隆来源'), '克隆来源：领队停用的公共原型不可克隆')
+      const restored = await service.togglePrototype(publicLeader.id, prototype.name, true)
+      const restoredRoster = loadAgents()
+      const restoredLeader = restoredRoster.find((agent) => agent.id === publicLeader.id)
+      check(restored.ok && restored.active === true && !restoredLeader?.mutedPrototypes?.includes(prototype.id)
+        && hasActivePrototype(restoredLeader, restoredRoster), '保存回读：重新启用公共原型后恢复派发')
+
+      const cloneInput = { from: scopedWorker.name, name: '核查分身', systemPrompt: '执行核查', scope: 'workspace' }
+      const beforeClone = savedRoster()
+      for (const workspaceKey of ['ws-b', undefined]) {
+        const cloned = await service.cloneWorker(publicLeader.id, cloneInput, { workspaceKey })
+        check(!cloned.ok && cloned.error === `源队员 "${scopedWorker.name}" 在当前工作区不可用，不能作为克隆来源`
+          && savedRoster() === beforeClone, `克隆来源：${workspaceKey ?? '缺省工作区'}拒绝且名册不变`)
+      }
+      const scopedClone = await service.cloneWorker(publicLeader.id, cloneInput, { workspaceKey: 'ws-a' })
+      check(scopedClone.ok && scopedClone.worker.workspaceKeys?.includes('ws-a') && scopedClone.worker.model === scopedWorker.model
+        && scopedClone.worker.presetId === scopedWorker.presetId && loadAgents().some((agent) => agent.id === scopedClone.worker.id),
+      '克隆来源：ws-a 允许克隆并保存继承的 model 与 presetId')
+
+      for (const [explicit, ownerLeaderId, label, allowed, expectedError] of [
+        [false, undefined, '仅虚拟且无归属', false, /是公共队员且不属于当前领队派生.*agentdeck_clone_worker/],
+        [false, otherLeader.id, '仅虚拟且归属其他领队', false, /是公共队员且不属于当前领队派生/],
+        [true, otherLeader.id, '显式加入但归属其他领队', false, /不属于当前领队派生，无权(?:修改|退役)$/],
+        [true, undefined, '显式加入且无归属', true],
+        [false, publicLeader.id, '仅虚拟且归属当前领队', true]
+      ]) {
+        const leader = explicit ? { ...publicLeader, subordinates: [...publicLeader.subordinates, legacyWorker.id] } : publicLeader
+        saveAgents([leader, ...baseTeam.slice(1), { ...legacyWorker, ownerLeaderId }])
+        const before = savedRoster()
+        const tuned = await service.tuneWorker(leader.id, { worker: legacyWorker.name, systemPrompt: '更新核查要求' }, {})
+        const retired = await service.retireWorker(leader.id, legacyWorker.name, {})
+        if (allowed) {
+          check(tuned.ok && tuned.worker.systemPrompt === '更新核查要求' && retired.ok && retired.retiredId === legacyWorker.id
+            && !loadAgents().some((agent) => agent.id === legacyWorker.id), `调优与退役：${label}均成功`)
+        } else {
+          check(!tuned.ok && expectedError.test(tuned.error) && !retired.ok && expectedError.test(retired.error)
+            && savedRoster() === before, `调优与退役：${label}均被拒绝且名册不变`)
+        }
+      }
+
+      const normalizeWithoutReplacement = new evoMod.TeamEvolutionService({
+        ...options,
+        commitAgents: (team) => saveAgents(team.filter((agent) => agent.id !== replacement.id))
+      })
+      const rejectedMute = await normalizeWithoutReplacement.togglePrototype(publicLeader.id, prototype.name, false)
+      check(!rejectedMute.ok && rejectedMute.error.includes('保存后') && rejectedMute.error.includes('启用')
+        && hasActivePrototype(loadAgents().find((agent) => agent.id === publicLeader.id), loadAgents()),
+      '保存状态校验：提交时失去全局替代者，停用返回失败并报告原型仍启用')
+    } finally {
+      delete globalThis.__teamEvolutionUserData
+    }
+  }
 
   console.log('1. WorkerReviewStore 环形上限、分工作区聚合与高退回预警：')
   {

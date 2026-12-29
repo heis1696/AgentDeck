@@ -5,7 +5,7 @@ import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../../shared/consult'
 import { buildTaskLookup, resolveFamilyId, type FamilyMeetingLike } from '../../shared/family'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../../shared/inner-council'
-import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import type { Task } from '../../shared/types'
 import { ruleMatchesRole } from '../../shared/workspace-rules'
@@ -93,9 +93,7 @@ export class HostContext {
     const workspaceKey = this.ports.peekTaskScope(task.id)?.workspaceKey ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
     const baseSubs = (isCouncil || isConsult || isBorrowReadonly)
       ? []
-      : (me?.subordinates ?? [])
-        .map((id) => team.find((a) => a.id === id))
-        .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
+      : resolveActiveSubordinates(me, team, workspaceKey)
     const canUseIssueBorrows = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && !isBorrowReadonly && task.backend !== 'dsh'
     const issueMembers = canUseIssueBorrows
       ? this.ports.borrowService()!.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, me?.id)

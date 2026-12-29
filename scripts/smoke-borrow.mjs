@@ -89,6 +89,7 @@ try {
       { id: 'ag_judge', name: '审码判官', backend: 'codex', sharedWorkspace: true },
       { id: 'ag_kernel', name: '内核工程师', backend: 'codex', workspaceKeys: ['ws_a'] },
       { id: 'ag_astra', name: 'Astra大人', backend: 'codex' },
+      { id: 'ag_public', name: '公共队员', backend: 'codex', isPublic: true },
       { id: 'ag_forge', name: '锻造师', backend: 'codex', role: '锻造' }
     ]
     const listA = borrowMod.resolveBorrowableAgents(team[0], team, { workspaceKey: 'ws_a', availableBackends: new Set(['agy', 'zcode', 'codex']) })
@@ -102,6 +103,11 @@ try {
 
     const listB = borrowMod.resolveBorrowableAgents(team[0], team, { workspaceKey: 'ws_b', availableBackends: new Set(['agy', 'zcode', 'codex']) })
     check(!listB.some((x) => x.agent.id === 'ag_kernel'), '跨工作区专属分身不会暴露到其他工作区的可借调名单')
+
+    const leader = team[0]
+    const engineer = { ...team[1], role: '工程师' }
+    check(!borrowMod.resolveBorrowableAgents(leader, team).some((x) => x.agent.id === 'ag_public'), '领队借调名单排除已是活跃直属队员的公共成员')
+    check(borrowMod.resolveBorrowableAgents(engineer, team).some((x) => x.agent.id === 'ag_public'), '单兵借调名单包含公共成员')
   }
 
   console.log('\n2. 无 UI 客户端 fail-closed 拒批 + sharedWorkspace 禁 edit 护栏：')

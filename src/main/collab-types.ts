@@ -111,6 +111,8 @@ export interface AgentLike {
   mutedPrototypes?: string[]
   /** 按需会话级挂载的外部 MCP 服务器名称清单 */
   attachedMcpServers?: string[]
+  /** 公共队员标记：true 时自动进入每位队长的有效队员清单（见 shared/team-evolution.ts resolveSubordinateIds） */
+  isPublic?: boolean
 }
 
 /** 领队每轮评估标记（对齐 Multica squad activity：每轮回灌后留痕，outcome 三值） */

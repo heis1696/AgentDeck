@@ -13,6 +13,7 @@ import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
 import { useTextareaAutosize } from '../hooks/useTextareaAutosize'
 import type { Task } from '../../../shared/types'
 import { isSystemAgent } from '../../../shared/triage'
+import { resolveSubordinateIds } from '../../../shared/team-evolution'
 import { shouldPromptTriage } from '../ui/triage-flow'
 import { MeetingCreate } from './meeting/MeetingCreate'
 import { takeMeetingReviewRequest } from './meeting/meetingCreateDraft'
@@ -364,7 +365,9 @@ export function WorkspaceView({
   const promptKind = kind === 'meeting' ? 'task' : kind
   const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[promptKind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
-  const isLeader = !!selectedAgent?.subordinates?.length && backendHas(selectedAgent.backend, 'resumable')
+  // 队员数按有效名单（显式 ∪ 公共，去重）计，与主进程派单口径一致
+  const subCount = resolveSubordinateIds(selectedAgent, availableAgents).length
+  const isLeader = !!selectedAgent && subCount > 0 && backendHas(selectedAgent.backend, 'resumable')
 
   const agentFieldBlock = (
     agentsLoading ? (
@@ -605,7 +608,7 @@ export function WorkspaceView({
               <Zap size={12} aria-hidden="true" />
               <span>
                 将唤醒 <b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
-                {isLeader ? ` · 可派工 ${selectedAgent.subordinates?.length} 名队员` : ''}
+                {isLeader ? ` · 可派工 ${subCount} 名队员` : ''}
                 {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
                 {!hasWorkdir ? ' · 不分配工作区' : ''}
                 {handoff.trim() ? ' · 含交接备注' : ''}）
@@ -751,7 +754,7 @@ export function WorkspaceView({
         {selectedAgent && (
           <p className="trigger-preview" title="触发预览">
             <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
-            {isLeader ? ` · 领队，可自行派工给 ${selectedAgent.subordinates?.length} 名队员` : ''}
+            {isLeader ? ` · 领队，可自行派工给 ${subCount} 名队员` : ''}
             {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
             {!hasWorkdir ? ' · 不分配工作区' : ''}
             {handoff.trim() ? ' · 含交接备注' : ''}）

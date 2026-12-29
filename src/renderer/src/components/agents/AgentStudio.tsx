@@ -35,6 +35,7 @@ import { AGENT_SWATCH_COLORS, isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
 import { THINKING_PROTOCOLS, parseThinkingLadder } from '../../../../shared/thinking'
+import { resolveSubordinateIds } from '../../../../shared/team-evolution'
 import {
   BACKEND_META,
   CONNECTION_BACKENDS,
@@ -216,6 +217,8 @@ export function AgentStudio({
                   : '选「动态」时由分诊师在发送前自动定档；留空则跟随平台默认'
 
   const byId = new Map(allAgents.map((a) => [a.id, a]))
+  // 公共·自动成员：有效名单（显式 ∪ 公共）里去掉显式勾选的部分，选人器据此展示「公共·自动」芯片
+  const autoSubordinateIds = resolveSubordinateIds(draft, allAgents).filter((id) => !(draft.subordinates ?? []).includes(id))
   const attachedMcp = draft.attachedMcpServers ?? []
   const knownMcpNames = new Set(mcpServers.map((m) => m.name))
   const missingAttachedMcp = attachedMcp.filter((name) => !knownMcpNames.has(name))
@@ -834,11 +837,31 @@ export function AgentStudio({
                   </div>
                 </div>
 
+                {/* 公共队员开关：开启后自动并入每位队长的有效队员清单（显式 ∪ 公共，去重），取消即全部移除 */}
+                <div className="as-toggle-row is-featured">
+                  <div className="as-toggle-copy">
+                    <div className="as-toggle-title">公共队员（自动加入所有队长的队员清单）</div>
+                    <div className="as-toggle-desc">
+                      开启后无需逐个队长添加：每位队长的可驱使名单都会自动包含它（已显式添加的队长不会重复出现）。取消公共即从所有队长名单移除；停用成员仍对所有队长不可见。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(draft.isPublic)}
+                    aria-label="切换公共队员"
+                    className={`as-switch ${draft.isPublic ? 'is-on' : ''}`}
+                    disabled={!canWriteAgents}
+                    onClick={() => onChange({ isPublic: draft.isPublic ? undefined : true })}
+                  />
+                </div>
+
                 <RelationPicker
                   selfId={draft.id}
                   allAgents={allAgents}
                   subordinates={draft.subordinates ?? []}
                   consultants={draft.consultants ?? []}
+                  autoSubordinateIds={autoSubordinateIds}
                   onChangeSubordinates={(next) => onChange({ subordinates: next })}
                   onChangeConsultants={(next) => onChange({ consultants: next })}
                 />

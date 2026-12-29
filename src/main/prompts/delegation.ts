@@ -4,7 +4,7 @@
 // 措辞约定（术语表、单一发射点、规则放在决策处）与注入地图见 docs/PROMPTS.md。
 import { backendHas } from '../../shared/backend-capabilities'
 import type { AgentLike } from '../collab-types'
-import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { isLeaderLikeAgent, resolveActiveSubordinates, resolveSubordinateIds } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 
 /** 回灌界：队员结果原文 ≤ 此界才整段进回灌正文。派发协议的 summary 规则与回灌组装（delegate.ts）共用这一处定义。
@@ -44,7 +44,7 @@ export function handoffNoteBlock(note: string): string {
 /** 队长判据（咨询名单与咨询受理共用这一处）：定位含队长/领队字样，或名下有队员。
  *  两处各写一份判据时，`role="captain"` 这种非中文定位会在展示名单里被列出、却被受理层拒绝。 */
 export function isCaptainLike(agent: AgentLike): boolean {
-  return (!!agent.role && /队长|领队|captain|leader/i.test(agent.role)) || (agent.subordinates?.length ?? 0) > 0
+  return isLeaderLikeAgent(agent)
 }
 
 /** 领队的委派能力说明（拼在身份之后）：队员名单 + 派发协议 +（有可咨询队长时）咨询协议 */
@@ -71,7 +71,7 @@ export function resolveConsultTargets(
     return out
   }
   if (opts?.explicitOnly) return []
-  const subordinateIds = new Set([...(agent.subordinates ?? []), ...(opts?.subs ?? []).map((a) => a.id)])
+  const subordinateIds = new Set([...resolveSubordinateIds(agent, team), ...(opts?.subs ?? []).map((a) => a.id)])
   return team.filter((a) => {
     if (a.id === agent.id || a.disabled === true || !backendHas(a.backend, 'resumable') || subordinateIds.has(a.id) || isSystemAgent(a)) return false
     return isCaptainLike(a)
@@ -83,9 +83,7 @@ export function buildDelegationBlock(
   team: AgentLike[],
   opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; extraSubordinates?: AgentLike[] } = {}
 ): string {
-  const subs = (agent.subordinates ?? [])
-    .map((id) => team.find((a) => a.id === id))
-    .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(agent, a, opts.workspaceKey))
+  const subs = resolveActiveSubordinates(agent, team, opts.workspaceKey)
   if (opts.extraSubordinates?.length) {
     const seen = new Set(subs.map((a) => a.id))
     for (const extra of opts.extraSubordinates) {

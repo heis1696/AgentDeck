@@ -2,7 +2,9 @@
 // 覆盖：分段 Tab / KPI / 角色筛选、全页工作台 4 卡、sharedWorkspace 显式开关、
 //       subordinates & consultants 双栏并行配置与重叠提示、右侧实时名片/双向拓扑、
 //       内嵌锻造师打磨回填与修订历史回滚、系统内置角色视图裁剪、删除级联清理引用、
-//       预置队员页签（角标 / 添加 / 整队重置 / 旧 preload 兼容）。
+//       预置队员页签（角标 / 添加 / 整队重置 / 旧 preload 兼容）、
+//       公共队员 isPublic（开关 / 公共·自动芯片 / 名片与拓扑标签 / 副本不继承）、
+//       仅头衔队长的领队口径一致（徽标 / KPI / 筛选按有效名单；右栏「同为队员」含公共·自动）。
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -773,6 +775,147 @@ try {
   assert(![...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('预置队员')), '旧 preload 无 defaults 时不渲染「预置队员」页签')
   assert.equal(host.querySelector('.tm-builtin-section'), null, '旧 preload 下不渲染预置队员面板')
   assert([...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('团队编制')), '旧 preload 下其余页签照旧')
+
+  // 12. 公共队员 isPublic：名片标签 / 可驱使有效名单 / 开关 / 选人器公共·自动 / 拓扑「所有队长」/ 副本不继承
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  currentAgents = seedAgents().map((a) => (a.id === 'ag_advisor' ? { ...a, isPublic: true } : a))
+  currentGroups = []
+  localStorage.removeItem('agentdeck:agent-list-preferences:v1')
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+
+  // 名片：公共 Agent 名字行带「公共」标签；队长卡「可驱使」按有效名单（显式 ∪ 公共）展示公共成员药丸
+  const teamCards12 = () => [...host.querySelectorAll('.tm-section:first-of-type .tm-card')]
+  const pubNameCard = teamCards12().find((c) => c.querySelector('.tm-name')?.textContent === '审码判官')
+  assert(pubNameCard.querySelector('.tm-public-tag'), '公共 Agent 名字行展示「公共」标签')
+  const leadCard12 = teamCards12().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  const pubPill = [...leadCard12.querySelectorAll('.tm-rel-pill.is-public')].find((p) => p.textContent.includes('审码判官'))
+  assert(pubPill && pubPill.textContent.includes('公共'), '队长卡片可驱使含公共成员药丸（is-public + 公共小标）')
+
+  // 选人器（队长草稿，公共成员不在显式 subordinates）：公共·自动芯片、计数含它、候选行 is-auto 点击无效
+  await click(leadCard12)
+  const leadPubSwitch = host.querySelector('button[aria-label="切换公共队员"]')
+  assert(leadPubSwitch, '工作台 04 卡显式渲染公共队员开关')
+  assert.equal(leadPubSwitch.getAttribute('aria-checked'), 'false', '开关初始 isPublic 为空')
+  const leadSubPanel = host.querySelector('.as-rel-panel:not(.is-consult)')
+  const autoChip = leadSubPanel.querySelector('.as-picked-chip.is-public')
+  assert(autoChip && autoChip.textContent.includes('审码判官') && autoChip.textContent.includes('公共·自动'), '已选芯片区出现「公共·自动」芯片')
+  assert.equal(autoChip.querySelector('button'), null, '公共·自动芯片没有移除按钮')
+  assert.equal(leadSubPanel.querySelector('.as-rel-count').textContent, '2', '计数 = 显式 ∪ 公共（去重后）')
+  const autoCand = [...leadSubPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(autoCand.classList.contains('is-auto'), '公共成员候选行带 is-auto')
+  assert.equal(autoCand.getAttribute('aria-pressed'), 'true', 'is-auto 候选行呈已勾选态')
+  assert.equal(autoCand.getAttribute('aria-disabled'), 'true', 'is-auto 候选行不可点击')
+  assert(autoCand.textContent.includes('公共'), 'is-auto 候选行带「公共」标签')
+  const leadConPanel = host.querySelector('.as-rel-panel.is-consult')
+  const leadConCand = [...leadConPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(leadConCand.textContent.includes('公共') && !leadConCand.classList.contains('is-auto'), '右栏公共专员保持普通候选并带「公共」标签')
+
+  // 开关：点击后草稿 isPublic=true 且亮脏标；再点回到 undefined 且脏标消失
+  await click(leadPubSwitch)
+  assert.equal(leadPubSwitch.getAttribute('aria-checked'), 'true', '点击后草稿 isPublic === true')
+  assert(host.querySelector('.as-dirty-dot'), '切换公共队员后亮出未保存状态')
+  await click(leadPubSwitch)
+  assert.equal(leadPubSwitch.getAttribute('aria-checked'), 'false', '再点后草稿 isPublic 回到 undefined')
+  assert.equal(host.querySelector('.as-dirty-dot'), null, '回到原值后脏标消失')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 选人器（非队长草稿）：公共成员是普通可勾选候选，显式勾选后按普通芯片展示
+  const workerCard12 = teamCards12().find((c) => c.querySelector('.tm-name')?.textContent === 'Codex')
+  await click(workerCard12)
+  const workerSubPanel = host.querySelector('.as-rel-panel:not(.is-consult)')
+  const workerCand = [...workerSubPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(!workerCand.classList.contains('is-auto'), '非队长草稿下公共成员不是 is-auto')
+  assert(workerCand.textContent.includes('公共'), '非队长草稿下公共成员仍带「公共」标签')
+  assert.equal(workerCand.getAttribute('aria-disabled'), null, '非队长草稿下公共成员可勾选')
+  await click(workerCand)
+  assert(workerCand.classList.contains('is-picked-sub'), '点击后公共成员按普通队员勾选')
+  const chipAfterPick = [...workerSubPanel.querySelectorAll('.as-picked-chip')].find((c) => c.textContent.includes('审码判官'))
+  assert(chipAfterPick && !chipAfterPick.classList.contains('is-public'), '显式勾选的公共成员按普通芯片展示（带移除按钮）')
+  await click(host.querySelector('.as-crumb button'))
+  assert(host.querySelector('.confirm-dialog'), '未保存修改返回时弹出放弃确认')
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+
+  // 拓扑：公共 Agent 的「谁驱使我」出现「所有队长」，关闭公共后即时消失，预览条同步「公共」芯片
+  const advisorCard12 = teamCards12().find((c) => c.querySelector('.tm-name')?.textContent === '审码判官')
+  await click(advisorCard12)
+  const advisorPubSwitch = host.querySelector('button[aria-label="切换公共队员"]')
+  assert.equal(advisorPubSwitch.getAttribute('aria-checked'), 'true', '公共 Agent 打开工作台时开关呈开启态')
+  assert(host.querySelector('.as-preview-strip .tm-eng-chip.is-public'), '名片实时预览条同步「公共」芯片')
+  const whoDrivesNodes = () => [...host.querySelectorAll('.as-topo-row')].find((row) => row.textContent.includes('谁驱使我'))?.querySelectorAll('.as-topo-node') ?? []
+  const allLeadersNode = [...whoDrivesNodes()].find((n) => n.textContent.includes('所有队长'))
+  assert(allLeadersNode && allLeadersNode.classList.contains('is-public'), '公共 Agent 的「谁驱使我」出现「所有队长」节点')
+  await click(advisorPubSwitch)
+  assert(![...whoDrivesNodes()].some((n) => n.textContent.includes('所有队长')), '关闭公共后「所有队长」节点即时消失')
+  await click(advisorPubSwitch)
+  assert([...whoDrivesNodes()].some((n) => n.textContent.includes('所有队长')), '恢复公共后「所有队长」节点回来')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 副本不继承公共标记（副本默认非公共）
+  const advisorCardFresh = teamCards12().find((c) => c.querySelector('.tm-name')?.textContent === '审码判官')
+  await click(advisorCardFresh.querySelector('[aria-label="创建副本"]'))
+  assert.equal(host.querySelector('button[aria-label="切换公共队员"]').getAttribute('aria-checked'), 'false', '副本不继承公共标记')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 13. 仅头衔队长靠公共成员获得派单能力：领队徽标 / KPI / 筛选同口径；右栏「同为队员」含公共·自动
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  // Antigravity 只留「开发领队」头衔（无显式队员、无咨询），审码判官标公共 → 虚拟并入其有效名单
+  currentAgents = seedAgents().map((a) => {
+    if (a.id === 'ag_lead') return { ...a, subordinates: [], consultants: [] }
+    return a.id === 'ag_advisor' ? { ...a, isPublic: true } : a
+  })
+  currentGroups = []
+  localStorage.removeItem('agentdeck:agent-list-preferences:v1')
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+
+  const teamCards13 = () => [...host.querySelectorAll('.tm-section:first-of-type .tm-card')]
+  const leadCard13 = teamCards13().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  assert(leadCard13.classList.contains('is-leader'), '仅头衔队长靠公共成员获得名片领队徽标（is-leader）')
+  const leadTag13 = leadCard13.querySelector('.tm-role-tag.is-lead')
+  assert(leadTag13 && leadTag13.textContent.includes('领队'), '名片角色标签为领队（is-lead）')
+  const workerCard13 = teamCards13().find((c) => c.querySelector('.tm-name')?.textContent === 'Codex')
+  assert(workerCard13 && !workerCard13.classList.contains('is-leader'), '无显式队员且无公共成员的普通 Agent 仍非领队')
+  assert.equal([...host.querySelectorAll('.tm-kpi-val')][0].textContent, '1', '领队 KPI 计数包含仅靠公共成员的队长')
+  const leaderPill13 = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('领队'))
+  assert(leaderPill13.textContent.includes('(1)'), '领队筛选药丸计数为 1')
+  await click(leaderPill13)
+  const filteredCards13 = teamCards13()
+  assert.equal(filteredCards13.length, 1, '领队筛选能筛到仅靠公共成员的队长')
+  assert(filteredCards13[0].textContent.includes('Antigravity'), '领队筛选结果是 Antigravity')
+  await click([...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.startsWith('全部')))
+
+  // 选人器：右栏把公共·自动成员勾为专员后出现「同为队员」
+  const leadCardFresh13 = teamCards13().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  await click(leadCardFresh13)
+  const leadSubPanel13 = host.querySelector('.as-rel-panel:not(.is-consult)')
+  const autoCand13 = [...leadSubPanel13.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(autoCand13.classList.contains('is-auto'), '公共成员在左栏仍是公共·自动候选')
+  const leadConPanel13 = host.querySelector('.as-rel-panel.is-consult')
+  const conCand13 = [...leadConPanel13.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(conCand13.textContent.includes('同为队员'), '公共·自动成员在右栏即标「同为队员」（同左栏「同为专员」语义）')
+  const conWorker13 = [...leadConPanel13.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('Codex'))
+  assert(conWorker13 && !conWorker13.textContent.includes('同为队员'), '不在有效名单的候选右栏不标「同为队员」')
+  await click(conCand13)
+  assert(conCand13.classList.contains('is-picked-con'), '公共·自动成员成功勾为可咨询专员')
+  assert(conCand13.textContent.includes('同为队员'), '勾为专员后右栏保持「同为队员」')
+  await click(host.querySelector('.as-crumb button'))
+  assert(host.querySelector('.confirm-dialog'), '未保存修改返回时弹出放弃确认')
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+
+  // 去掉公共标记后同口径回落：徽标消失、KPI 与筛选回到 0
+  currentAgents = currentAgents.map((a) => {
+    if (a.id !== 'ag_advisor') return a
+    const { isPublic: _drop, ...rest } = a
+    return rest
+  })
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+  const leadCardOff = teamCards13().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  assert(!leadCardOff.classList.contains('is-leader'), '去掉公共标记后名片失去领队徽标')
+  assert.equal(leadCardOff.querySelector('.tm-role-tag.is-lead'), null, '去掉公共标记后角色标签不再是领队')
+  const leaderPillOff = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('领队'))
+  assert(leaderPillOff.textContent.includes('(0)'), '去掉公共标记后领队计数回落到 0')
+  await click(leaderPillOff)
+  assert.equal(teamCards13().length, 0, '去掉公共标记后领队筛选筛不到它')
 
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {

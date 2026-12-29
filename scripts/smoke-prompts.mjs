@@ -474,13 +474,25 @@ console.log('办公室身份：')
   fs.rmSync(dir2, { recursive: true, force: true })
 
   // 咨询受理边界：发起人的直属队员即便顶着队长头衔也不可被咨询（与 buildDelegationBlock 同一名单）
+  const engineer = { id: 'ag_engineer', name: 'Engineer', backend: 'codex', role: '工程师' }
+  const publicCaptain = { id: 'ag_public_cap', name: 'PublicCap', backend: 'zcode', subordinates: [engineer.id], isPublic: true }
   const captains = [
     { id: 'ag_lead', name: 'Lead', backend: 'zcode', role: '领队', subordinates: ['ag_sub'] },
     { id: 'ag_sub', name: 'SubCap', backend: 'zcode', role: '队长', subordinates: [] },
     { id: 'ag_peer', name: 'Peer', backend: 'claude', role: '队长', subordinates: [] },
     // 非中文定位的队长：曾同时出现在展示名单里、却被受理层拒绝（判据两处各写一份的漂移）
-    { id: 'ag_cap', name: 'Cap', backend: 'claude', role: 'captain', subordinates: [] }
+    { id: 'ag_cap', name: 'Cap', backend: 'claude', role: 'captain', subordinates: [] },
+    publicCaptain,
+    engineer
   ]
+  const initiator = captains[0]
+  const publicRosterLines = (agent) => p.buildDelegationBlock(agent, captains)
+    .split('\n').filter((line) => line.startsWith(`- ${publicCaptain.name}（`))
+  check(publicRosterLines(initiator).length === 1, '派发协议：队员名单包含公共队员')
+  check(publicRosterLines({ ...initiator, subordinates: [...initiator.subordinates, publicCaptain.id] }).length === 1, '派发协议：显式公共队员在名单中只列一次')
+  check(p.buildDelegationBlock(engineer, captains) === '', '派发协议：单兵遇到公共队员仍返回空串')
+  const consultTargets = p.resolveConsultTargets(initiator, captains).map((agent) => agent.id)
+  check(consultTargets.includes('ag_peer') && !consultTargets.includes(publicCaptain.id), '旧式咨询名单排除公共队长，保留非直属队长')
   const consultRegistry = new registryBundles.AgentSessionRegistry({
     store, taskService: service, getAgents: () => captains,
     runner: { enqueue: (task) => { store.update(task.id, { status: 'done' }) }, followUp: async () => ({ ok: true, finalText: '' }) }
@@ -488,6 +500,7 @@ console.log('办公室身份：')
   check(consultRegistry.resolve('Peer', 'ag_lead')?.id === 'ag_peer', '咨询受理：非直属的队长可被咨询')
   check(consultRegistry.resolve('Cap', 'ag_lead')?.id === 'ag_cap', '咨询受理：非中文定位的队长（captain）同样可被咨询')
   check(consultRegistry.resolve('SubCap', 'ag_lead') === null, '咨询受理：直属队员顶着队长头衔也不可被咨询')
+  check(consultRegistry.resolve(publicCaptain.name, initiator.id) === null, '咨询受理：公共队员顶着队长头衔也不可被咨询')
   check(consultRegistry.resolve('Lead', 'ag_lead') === null, '咨询受理：发起人本人不可被咨询')
   check(consultRegistry.resolve('', 'ag_lead') === null, '咨询受理：空引用不误命中第一个队长')
   // 受理名单与展示名单必须同源：提示词里列出的可咨询队长，受理层一个都不能拒

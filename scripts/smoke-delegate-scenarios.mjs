@@ -1676,5 +1676,83 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
 if (prevIdleMs === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
 else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
 
-console.log('\n✅ DELEGATION SCENARIOS SMOKE PASSED (F–U)')
+// ================= 场景 V：公共队员按有效名单接受派单与只读调查 =================
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-public-'))
+  try {
+    execSync('git init -q -b main && git -c user.email=t@t -c user.name=t commit -qm init --allow-empty', { cwd: repo })
+    const leader = { id: 'LV', name: 'BossV', backend: 'leadV', role: '领队', subordinates: ['WV'] }
+    const explicit = { id: 'WV', name: 'ExplicitWorker', backend: 'workerV' }
+    const worker = { id: 'PV', name: 'SharedWorker', backend: 'workerV' }
+    const membershipRejection = /不是你的队员|不在你的队员名单里/
+
+    for (const [tag, isPublic, label] of [
+      ['delegate', true, '公共派单'],
+      ['delegate', false, '非公共派单'],
+      ['investigate', true, '公共调查'],
+      ['investigate', false, '非公共调查']
+    ]) {
+      const action = `<${tag} to="${worker.name}">核对任务要求</${tag}>`
+      const leadBackend = {
+        id: leader.backend, label: leader.backend,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ events: rawEvents, turn }) {
+          const scoped = scopedCallbacks(rawEvents, turn)
+          const events = scoped.events
+          const finish = (text) => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text })
+            events.onTurnEnd({ response: text, ok: true })
+          }
+          setTimeout(() => finish(action), 30)
+          return {
+            sessionId: 's_leadV', turnScoped: true,
+            async send(_content, nextTurn) {
+              scoped.setTurn(nextTurn)
+              finish('已汇总本轮结果。')
+            },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const workerBackend = {
+        id: worker.backend, label: worker.backend,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ events }) {
+          setTimeout(() => events.onTurnEnd({ response: '已核对任务要求。', ok: true }), 30)
+          return { sessionId: 's_workerV', async send() {}, async stop() {}, async close() {} }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([[leader.backend, leadBackend], [worker.backend, workerBackend]]),
+        () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
+      try {
+        runner.attachTeam(() => [leader, explicit, { ...worker, isPublic }])
+        runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 10 }))
+        const parent = store.create({ title: label, prompt: '核对任务要求', workdir: repo, backend: leader.backend, agentId: leader.id })
+        runner.enqueue(parent)
+        const deadline = Date.now() + 30_000
+        while (!['done', 'failed'].includes(store.get(parent.id).status) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+        const finished = store.get(parent.id)
+        const timeline = store.readEvents(parent.id).map((event) => event.text ?? '').join('\n')
+        const children = store.list().filter((task) => task.parentTaskId === parent.id)
+        assert(finished.status === 'done', `场景 V ${label}：领队 done（${finished.status} ${finished.error ?? ''}）`)
+        if (isPublic) {
+          assert(children.length === 1 && children[0].agentId === worker.id && children[0].status === 'done'
+            && Boolean(children[0].investigation) === (tag === 'investigate'), `场景 V ${label}：唯一子单由公共队员完成，类型正确`)
+          assert(!membershipRejection.test(timeline) && !timeline.includes('未找到可调查队员'), `场景 V ${label}：时间线无队员资格拒绝记录`)
+        } else {
+          const rejected = tag === 'delegate' ? membershipRejection.test(timeline) : timeline.includes('未找到可调查队员')
+          assert(children.length === 0 && rejected && timeline.includes(worker.name), `场景 V ${label}：具名拒绝且未建子单`)
+        }
+      } finally {
+        await runner.shutdown()
+      }
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true })
+  }
+}
+
+console.log('\n✅ DELEGATION SCENARIOS SMOKE PASSED (F–V)')
 process.exit(0)

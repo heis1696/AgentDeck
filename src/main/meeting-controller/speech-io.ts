@@ -10,7 +10,7 @@ import type { AgentSessionRegistry } from '../agent-sessions'
 import type { MeetingStore } from '../meeting-store'
 import { isSessionInvalidError } from '../session-errors'
 import type { AgentLike } from '../collab-types'
-import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { resolveActiveSubordinates } from '../../shared/team-evolution'
 import type { MeetingParticipant } from '../../shared/meeting'
 import {
   DeferredDispatch,
@@ -59,10 +59,7 @@ export function priorDeliveredTurnIds(
 export function investigatorNames(getAgents: () => AgentLike[], agentId: string): string[] {
   const agents = getAgents()
   const me = agents.find((agent) => agent.id === agentId)
-  return (me?.subordinates ?? [])
-    .map((id) => agents.find((agent) => agent.id === id))
-    .filter((sub): sub is typeof sub & { name: string } => !!sub && isSubordinateActiveForLeader(me, sub))
-    .map((sub) => sub.name)
+  return resolveActiveSubordinates(me, agents).map((sub) => sub.name)
 }
 
 export function transportFor(

@@ -81,12 +81,13 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `presets.newId` | `() => Promise<string>` | 生成预设 id |
 | `presets.models` | `(presetId) => Promise<AgentModelCatalog>` | 经预设连通探测拉模型目录 |
 
-`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, sharedWorkspace?, note?, color, role?, systemPrompt?, subordinates?: string[], consultants?: string[], derivedFrom?, ownerLeaderId?, workspaceKeys?: string[], locked?: boolean, mutedPrototypes?: string[] }`
+`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, sharedWorkspace?, note?, color, role?, systemPrompt?, subordinates?: string[], consultants?: string[], derivedFrom?, ownerLeaderId?, workspaceKeys?: string[], locked?: boolean, mutedPrototypes?: string[], isPublic?: boolean }`
 
 - `backend ∈ { zcode, claude, codex, opencode, dsh, agy }`
 - `subordinates` 非空 → 领队（获得委派能力）；`model` 钉死模型覆盖；`presetId` 绑定 API 预设连接
 - `consultants` 可咨询的专员 id 列表（1v1 专项讨论、共享只读查码获取设计建议）：不再依赖 `isCaptainLike` 隐式推断，任意非系统 Agent 均可配置；允许与 `subordinates` 重叠；保存时经 `normalizeAgents` 去重并剔除自引用、系统内置 Agent 与已删除 id（详见 §11）
 - `sharedWorkspace` 只读共享工作区标记：`true` 时派发不建隔离 worktree，直接在当前工作区只读检查与汇报（常用于专职审码/调查队员）
+- `isPublic` 公共队员标记：`true` 时自动进入每位队长（定位含队长/领队字样或名下已有队员，`isLeaderLikeAgent`）的有效队员名单——显式 `subordinates` ∪ 公共成员，由 `resolveSubordinateIds` 去重合并、**不写进各队长数组**，取消标记即从所有队长名单移除；普通单兵/专员不因此变成队长；停用成员与工作区作用域仍由 `isSubordinateActiveForLeader` 过滤；系统内置 Agent 强制剥离该标记（`src/shared/team-evolution.ts`）
 - `thinking` 思考强度档位（`auto | off | low | medium | high | xhigh | max`，空 = 平台默认）；`auto` 由系统内置分诊师（`ag_triage`）按任务难度动态定档（`opencode` 暂不支持，走其配置文件 variants）
 - `thinkingProtocol` 思考协议（该模型/CLI 的思考档位词表，见 `src/shared/thinking.ts` 协议表）：空/`'auto'` = 按后端与模型名自动判断（CLI/注册表公布的档位 > 协议表模型名推断）；协议表 id（`glm-5.4` / `glm-5.2` / `glm-legacy` / `openai-gpt6` / `openai-gpt5` / `claude-effort` / `gemini` / `agy-effort` / `deepseek` / `kimi` / `openai-compatible`）；或 `'custom:low,high'` 自定义档位列表（逗号/斜杠/竖线分隔或 JSON 数组，从低到高）。档位下发前经通用换算器就近换算（只降不升；请求关而协议无关闭档时落到最低思考档）
 - `bridge.triage`：动态思考强度评估域，含 `triage.assess(input: TriageAssessInput) => Promise<TriageAssessResult>` 与 `triage.cancel(requestId: string) => Promise<{ ok: boolean }>`（前端两道 2s 悬浮确认条在阶段 1 到期或点击「立即评估」后显式调用，阶段 1 严禁偷跑）
@@ -597,7 +598,7 @@ const scoped = bindTurn(events, turn)
 ```
 首回合结束 → 解析 delegate 标记
   ├─ 无标记 → 结束（领队自己干完了）
-  ├─ 有标记 → 逐个：解析队员（名字/平台 id，忽略大小写，限 subordinates 内）
+  ├─ 有标记 → 逐个：解析队员（名字/平台 id，忽略大小写，限有效队员名单内：显式 subordinates ∪ 公共队员 isPublic）
   │           sanitizeChildPrompt → 建 worktree（仓库时；建树重试 3 次仍失败即具名拒单
   │             走既有回灌通道——文案含首次 git 错误与「worktree 建立失败，请稍后
   │             重派」，不降级共享工作区；仅 workdir 非 git 仓库时保留环境性共享降级）
@@ -938,7 +939,7 @@ interface PendingConsultBatch {
 - `ProtocolActionData`（`kind: 'consult'`）：扩展字段 `consultId?`、`childTaskId?`、`targetAgentId?`、`continueConsultId?`、`round?`，供时间线 `ConsultCard` 直接绑定 `ConsultRecord` 与历史静态回落。
 - `resolveConsultMode({ consultMode?, consultEnabled? })`：统一解析有效咨询模式——显式合法 `consultMode` 优先；否则 `consultEnabled === false → 'off'`、`true → 'confirm'`；均缺省返回 `'confirm'`。
 - `settings:set` 校验：`consultMode ∈ {'off','confirm','auto'}`、`consultConfirmSeconds ∈ [2, 30]`、`maxConsultsPerTask ∈ [0, 10]`（0 = 禁用），并继续接受弃用字段 `consultEnabled: boolean`。
-- `agents:save` 校验：`agent[i]` 白名单包含 `consultants?: string[]` 与 `sharedWorkspace?: boolean`；落盘前规范化剔除自引用、系统 Agent 与已删除 ID，系统 Agent 自身不保留 `consultants`。
+- `agents:save` 校验：`agent[i]` 白名单包含 `consultants?: string[]`、`sharedWorkspace?: boolean` 与 `isPublic?: boolean`（仅 `true` 透传）；落盘前规范化剔除自引用、系统 Agent 与已删除 ID，系统 Agent 自身不保留 `consultants` 与 `isPublic`。
 - `agents:export-all` / `agents:import-all-preview` / `agents:import-all-apply(token)`：全量配置包（`src/shared/agent-bundle.ts`，JSON，`kind: 'agentdeck-agents'`）。导出 Agent 与分组全字段，API 预设只带被引用项的名称，不含 Key 与 baseURL。导入先预览再凭一次性 `token` 确认，落盘前把当前配置备份到 `userData/agent-backups/`；同 ID 覆盖、新 ID 追加、本机独有的保留。预设先按 ID、再按唯一同名关联，找不到则清空并在预览里列出。
 
 ### 11.3 MCP 工具契约（`agentdeck_consult_captain` / `agentdeck_context`）

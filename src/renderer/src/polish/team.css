@@ -524,6 +524,26 @@
   color: var(--tint-violet-fg);
 }
 
+/* 公共队员标签：取 tint-teal（与领队 indigo、专员 consult 青、重叠 amber 区分） */
+.tm-public-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--tint-teal-bg);
+  color: var(--tint-teal-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  flex: none;
+}
+
+/* 「可驱使」药丸里内嵌的公共小标：去掉自身内边距（与原型 padding:0 一致） */
+.tm-rel-pill .tm-public-tag {
+  padding: 0;
+}
+
 .tm-lock-flag {
   display: inline-flex;
   align-items: center;
@@ -678,6 +698,12 @@
   background: var(--consult-soft);
   border-color: var(--consult-border);
   color: var(--consult-fg);
+}
+
+/* 公共成员药丸：浅青底表示「自动并入、非显式勾选」 */
+.tm-rel-pill.is-public {
+  background: var(--tint-teal-bg);
+  border-color: transparent;
 }
 
 .tm-rel-more {

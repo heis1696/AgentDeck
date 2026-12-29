@@ -1,5 +1,5 @@
 // 本回合委派会话：按角色判定能否派单，并组装 createDelegationSession 所需的 DelegationContext。
-import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../../shared/team-evolution'
+import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../../shared/team-evolution'
 import { mergeChildToBase } from '../../auto-merge'
 import { mergeIssueBorrowedSubordinates } from '../../borrow-service'
 import { decideChildReview } from '../../child-review'
@@ -19,9 +19,7 @@ export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, 
   if (task.transfer && transferableReviewEntries(ports.store.list(), taskId, frame.claim.runId).length) return true
   const liveTeam = ports.team()
   const liveMe = liveTeam.find((a) => a.id === task.agentId)
-  const liveSubs = (liveMe?.subordinates ?? [])
-    .map((id) => liveTeam.find((a) => a.id === id))
-    .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(liveMe, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
+  const liveSubs = resolveActiveSubordinates(liveMe, liveTeam, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir))
   const hasIssueTempSubs = !!ports.borrowService() && !task.parentTaskId
     && ports.borrowService()!.listIssueMembers(ports.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
   if (liveSubs.length > 0 || hasIssueTempSubs || ports.delegateLedger.seenKeyCount(taskId) > 0 || ports.delegateLedger.hasPendingSpawns(taskId)) return true
@@ -125,9 +123,7 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
       const curTeam = ports.team()
       const curMe = curTeam.find((a) => a.id === latestTask.agentId)
       const liveWsKey = ports.taskScopes.peek(taskId)?.workspaceKey ?? deriveWorkspaceKeySync(latestTask.workdir, latestTask.worktree?.repoDir)
-      const liveSubs = (curMe?.subordinates ?? [])
-        .map((id) => curTeam.find((a) => a.id === id))
-        .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(curMe, a, liveWsKey))
+      const liveSubs = resolveActiveSubordinates(curMe, curTeam, liveWsKey)
       return buildTurnAnchor({
         agentName: curMe?.name ?? liveMe?.name,
         roleLabel: curMe?.role || liveMe?.role || '领队',

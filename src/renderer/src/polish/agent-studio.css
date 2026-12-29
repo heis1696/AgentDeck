@@ -698,6 +698,13 @@
   border-color: var(--consult-border);
 }
 
+/* 公共·自动芯片：透明底 + 虚线青边，无移除按钮（要移除请到它自己的工作台关闭公共） */
+.as-picked-chip.is-public {
+  background: transparent;
+  color: var(--text);
+  border: 1px dashed var(--tint-teal-fg);
+}
+
 .as-picked-chip button {
   display: inline-flex;
   align-items: center;
@@ -788,6 +795,18 @@
   background: var(--consult-soft);
 }
 
+/* 公共·自动候选行：已勾选态、点击无效（置后覆盖 ：hover 样式） */
+.as-cand-item.is-auto {
+  border-color: var(--tint-teal-fg);
+  background: var(--tint-teal-bg);
+  cursor: default;
+}
+
+.as-cand-item.is-auto .as-check-box {
+  background: var(--tint-teal-fg);
+  border-color: var(--tint-teal-fg);
+}
+
 .as-check-box {
   width: 16px;
   height: 16px;
@@ -872,6 +891,31 @@
   background: var(--consult-soft);
   color: var(--consult-fg);
   font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+/* 公共队员标签：取 tint-teal（与领队 indigo、专员 consult 青、重叠 amber 区分） */
+.as-public-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--tint-teal-bg);
+  color: var(--tint-teal-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+/* 拓扑节点内嵌的公共小标：去掉自身内边距（与原型 padding:0 一致） */
+.as-topo-node .as-public-tag {
+  padding: 0;
+}
+
+/* 名片实时预览条上的「公共」芯片（与「共享只读」并列） */
+.tm-eng-chip.is-public {
+  color: var(--tint-teal-fg);
   font-weight: var(--weight-semibold);
 }
 
@@ -1037,6 +1081,12 @@
   border-color: var(--consult-border);
   background: var(--consult-soft);
   color: var(--consult-fg);
+}
+
+/* 公共成员节点（我可驱使 / 所有队长） */
+.as-topo-node.is-public {
+  background: var(--tint-teal-bg);
+  border-color: transparent;
 }
 
 /* ---- 右侧内嵌辅助三合一 Tabs（ForgeAssistRail） ---- */

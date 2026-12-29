@@ -18,6 +18,7 @@ import { isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
 import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
+import { resolveSubordinateIds } from '../../../../shared/team-evolution'
 import { AgentGroupMoveMenu } from './AgentGroupMoveMenu'
 import { THINKING_LABELS, type StudioRailTab } from './constants'
 
@@ -115,12 +116,14 @@ export function AgentCard({
   shouldSuppressClick
 }: AgentCardProps) {
   const isSys = isSystemAgent(agent)
-  const isLead = !isSys && (agent.subordinates?.length ?? 0) > 0
+  // 领队判据与可驱使同口径：按有效名单（显式 ∪ 公共，去重）——只靠公共成员获得派单能力的队长也带领队徽标
+  const isLead = !isSys && resolveSubordinateIds(agent, allAgents).length > 0
   const proto = agent.derivedFrom ? allAgents.find((x) => x.id === agent.derivedFrom) : undefined
   const thinkLabel = agent.thinking ? (THINKING_LABELS[agent.thinking] ?? agent.thinking) : '默认'
 
   const byId = (id: string) => allAgents.find((x) => x.id === id)
-  const subAgents = (agent.subordinates ?? []).map(byId).filter((x): x is AgentInfo => Boolean(x))
+  // 可驱使按有效名单（显式 ∪ 公共，去重）展示；公共成员药丸带浅青底与「公共」小标，区别于显式勾选
+  const subAgents = resolveSubordinateIds(agent, allAgents).map(byId).filter((x): x is AgentInfo => Boolean(x))
   const conAgents = (agent.consultants ?? []).map(byId).filter((x): x is AgentInfo => Boolean(x))
 
   const handleOpen = () => {
@@ -244,6 +247,9 @@ export function AgentCard({
               {isLead && <Zap size={11} aria-hidden="true" />}
               {roleTag.text}
             </span>
+            {agent.isPublic && (
+              <span className="tm-public-tag" title="公共队员：自动进入每位队长的队员清单">公共</span>
+            )}
             {showGroupBadge && group && (
               <span className="tm-group-badge" title={`分组：${group.name}`}>
                 <span className="tm-group-dot" style={{ background: group.color }} aria-hidden="true" />
@@ -395,9 +401,14 @@ export function AgentCard({
           {subAgents.length > 0 ? (
             <>
               {subAgents.slice(0, MAX_REL_PILLS).map((sub) => (
-                <span key={sub.id} className="tm-rel-pill">
+                <span
+                  key={sub.id}
+                  className={`tm-rel-pill ${sub.isPublic ? 'is-public' : ''}`}
+                  title={sub.isPublic ? '公共队员：自动加入所有队长清单' : undefined}
+                >
                   <span className="tm-rel-dot" style={{ background: sub.color }} />
                   {sub.name}
+                  {sub.isPublic && <span className="tm-public-tag">公共</span>}
                 </span>
               ))}
               {subAgents.length > MAX_REL_PILLS && (

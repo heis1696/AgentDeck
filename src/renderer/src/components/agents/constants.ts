@@ -95,6 +95,7 @@ export function isAgentDirty(draft: AgentInfo, original: AgentInfo | null): bool
     (draft.thinkingProtocol ?? '') !== (original.thinkingProtocol ?? '') ||
       draft.maxConcurrentTasks !== original.maxConcurrentTasks ||
     Boolean(draft.sharedWorkspace) !== Boolean(original.sharedWorkspace) ||
+    Boolean(draft.isPublic) !== Boolean(original.isPublic) ||
     (draft.systemPrompt ?? '') !== (original.systemPrompt ?? '') ||
     (draft.groupId ?? '') !== (original.groupId ?? '') ||
     !sameList(draft.subordinates, original.subordinates) ||
