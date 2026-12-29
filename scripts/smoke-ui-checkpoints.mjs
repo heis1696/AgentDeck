@@ -784,6 +784,10 @@ try {
     assert.ok(cssText.includes(`var(${token})`), `CSS 引用主题令牌 ${token} 以适配暗浅色主题`)
   }
   const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, '').replace(/@(?:container|media)[^{]*\{/g, '')
+  const dialogBodyBlock = stripped.match(/\.checkpoints-dialog\s+\.checkpoints-body\s*\{([^}]*)\}/)?.[1] ?? ''
+  assert.ok(dialogBodyBlock, 'CSS 须定义 .checkpoints-dialog .checkpoints-body 规则')
+  assert.equal(/\bflex\s*:\s*[^;]*\s0(?:px|%)?\b|\bflex-basis\s*:\s*0(?:px|%)?\b/.test(dialogBodyBlock), false, '无固定高度的 .checkpoints-dialog .checkpoints-body 严禁 flex-basis: 0（会把弹窗正文压扁）')
+  assert.ok(/\bmin-height\s*:\s*0\b/.test(dialogBodyBlock), '.checkpoints-dialog .checkpoints-body 须设 min-height: 0 以在触及 max-height 时正常内滚')
   for (const match of stripped.matchAll(/(^|\})\s*([^{}@]+)\{/g)) {
     const selectorList = match[2].trim()
     if (!selectorList) continue
