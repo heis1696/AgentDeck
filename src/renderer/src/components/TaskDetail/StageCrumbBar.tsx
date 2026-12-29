@@ -47,10 +47,13 @@ export function StageCrumbBar({
 }: StageCrumbBarProps) {
   const stageTotal = totalStages ?? Math.max(relayStage, relays.length)
   const sessionTotal = totalSessions ?? relays.length
+  const conclusion = relayConclusion?.status
+  const conclusionText = conclusion === 'all_done' ? '全部完工' : conclusion === 'paused' ? '已暂止' : conclusion === 'blocked' ? '受阻' : ''
   const relayPillTitle = [
     `第 ${relayStage} 阶段`,
     sessionIndex != null ? `会话 ${sessionIndex}` : '',
     handoffCount != null ? `已接力 ${handoffCount} 次` : '',
+    conclusionText,
     '点击展开执行拓扑查看接力谱系'
   ].filter(Boolean).join(' · ')
   const relayPillText = rootTask.continuousRelay
@@ -60,6 +63,10 @@ export function StageCrumbBar({
       : stageTotal > 1
         ? `接力 ${relayStage}/${stageTotal}`
         : `第 ${relayStage} 阶段`
+  const shortConclusion = conclusion === 'all_done' ? '完工' : conclusion === 'paused' ? '暂止' : conclusion === 'blocked' ? '受阻' : ''
+  const relayPillShort = shortConclusion
+    ? `阶段 ${relayStage} · ${shortConclusion}`
+    : !rootTask.continuousRelay && stageTotal > 1 ? `阶段 ${relayStage}/${stageTotal}` : `阶段 ${relayStage}`
   return (
     <div className="wb-stage-crumb-bar">
       <button
@@ -74,8 +81,8 @@ export function StageCrumbBar({
       </button>
 
       {focusedNodeId !== rootId && (
-        <button type="button" className="wb-return-root" onClick={() => handleFocusNode(rootId)}>
-          <ArrowLeft size={14} aria-hidden="true" /> 返回母单
+        <button type="button" className="wb-return-root" onClick={() => handleFocusNode(rootId)} aria-label="返回母单" title="返回母单">
+          <ArrowLeft size={14} aria-hidden="true" /> <span className="wb-return-root-label">返回母单</span>
         </button>
       )}
       {isMemberView ? (
@@ -145,10 +152,9 @@ export function StageCrumbBar({
           title={relayPillTitle}
         >
           <span className="wb-relay-dot" aria-hidden="true" />
-          <span>
-            {relayPillText}
-            {relayConclusion?.status === 'all_done' ? ' · 全部完工' : relayConclusion?.status === 'paused' ? ' · 已暂止' : relayConclusion?.status === 'blocked' ? ' · 受阻' : ''}
-          </span>
+          <span className="wb-relay-text-full">{relayPillText}{conclusionText ? ` · ${conclusionText}` : ''}</span>
+          <span className="wb-relay-text-short" aria-hidden="true">{relayPillShort}</span>
+          <span className="wb-relay-text-mini" aria-hidden="true">阶段 {relayStage}</span>
         </button>
       )}
 

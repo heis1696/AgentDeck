@@ -59,14 +59,15 @@
 /* ---- 链尾对称收官横幅（最后一棒已完成时展示在对话流下方、输入框上方）---- */
 .relay-end-banner-host {
   width: 100%;
-  max-width: var(--chat-reading-max);
-  margin: 0 auto;
-  padding: 0 24px 8px;
+  padding: 0 var(--lane-gutter, 40px) var(--space-2);
   display: flex;
   flex-direction: column;
 }
 
 .relay-end-banner {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin-inline: auto;
   border: 1px solid var(--border);
   border-left-width: 3px;
   border-radius: var(--radius-md);

@@ -11,7 +11,7 @@
 
 .wb-run-rail {
   position: relative;
-  padding: 0 32px 0 46px;
+  padding-inline: var(--lane-gutter, 40px);
   background: var(--bg-raised);
   border-bottom: 1px solid var(--border-subtle);
   overflow: hidden;
@@ -206,10 +206,10 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 240px;
-  overflow: hidden;
+  max-width: 100%;
+  overflow: visible;
 }
 
 .run-rail-squads .run-rail-item {
@@ -218,6 +218,129 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 并入 RunRail 的活跃咨询芯片与独立中止按钮 */
+.run-consult-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.run-consult-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 210px;
+  max-width: 220px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font: inherit;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.run-consult-chip:hover,
+.run-consult-chip.is-open {
+  border-color: var(--chat-proto-consult-accent);
+  background: color-mix(in srgb, var(--chat-proto-consult-accent) 22%, transparent);
+}
+
+.run-consult-chip.is-pending {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.run-consult-chip.is-pinned {
+  box-shadow: 0 0 0 1px var(--chat-proto-consult-accent);
+}
+
+.run-consult-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.run-consult-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-consult-chip-flag {
+  flex: none;
+  font-weight: var(--weight-semibold);
+  text-decoration: underline;
+  opacity: 0.88;
+}
+
+.run-consult-chevron {
+  flex: none;
+  transition: transform var(--duration-base) var(--ease-in-out);
+}
+
+.run-consult-chip.is-open .run-consult-chevron {
+  transform: rotate(180deg);
+}
+
+.run-consult-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--status-failed) 35%, var(--border));
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.run-consult-stop:hover:not(:disabled) {
+  border-color: var(--status-failed);
+  background: color-mix(in srgb, var(--status-failed) 24%, transparent);
+}
+
+.run-consult-stop:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+.run-consult-stop:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.wb-run-rail .consult-pulse-dot,
+.rt-consult-popover .consult-pulse-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-running);
+  box-shadow: 0 0 8px var(--status-running-glow);
+  flex: none;
+  animation: rt-pulse var(--duration-pulse) var(--ease-in-out) infinite;
 }
 
 .run-rail-guide-btn {
@@ -306,8 +429,8 @@
 .rt-diag-popover {
   position: absolute;
   top: calc(100% + 6px);
-  left: max(24px, calc(50% - 440px));
-  width: min(468px, calc(100% - 48px));
+  left: max(var(--lane-gutter, 40px), calc(50% - var(--chat-reading-max, 820px) / 2));
+  width: min(468px, calc(100% - var(--lane-gutter, 40px) * 2));
   max-height: min(560px, calc(100vh - 140px));
   overflow-y: auto;
   z-index: 40;
@@ -320,6 +443,162 @@
   flex-direction: column;
   gap: 12px;
   color: var(--text);
+}
+
+/* ------------------------------------------------------------------ 2b. 多条活跃咨询展开浮层 */
+
+.rt-consult-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: max(var(--lane-gutter, 40px), calc(50% - var(--chat-reading-max, 820px) / 2));
+  width: min(360px, calc(100% - var(--lane-gutter, 40px) * 2));
+  max-height: min(320px, calc(100vh - 140px));
+  overflow-y: auto;
+  z-index: 41;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-pop);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text);
+}
+
+.rt-consult-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rt-consult-popover-title {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.rt-consult-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.rt-consult-popover-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.rt-consult-popover-close:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.rt-consult-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rt-consult-popover-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rt-consult-popover-item {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.rt-consult-popover-item:hover {
+  border-color: var(--consult-border);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.rt-consult-popover-item.is-running {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+}
+
+.rt-consult-popover-item.is-pending {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.rt-consult-popover-item.is-pinned {
+  box-shadow: 0 0 0 1px var(--chat-proto-consult-accent);
+}
+
+.rt-consult-popover-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.rt-consult-popover-item-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+}
+
+.rt-consult-popover-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rt-consult-popover-item-meta {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.rt-consult-popover-item.is-running .rt-consult-popover-item-meta {
+  color: var(--text-dim);
+}
+
+.rt-consult-popover-stop {
+  width: 24px;
+  height: 24px;
 }
 
 .rt-diag-head {
@@ -865,11 +1144,29 @@
   color: var(--status-suspended-fg);
 }
 
-@media (max-width: 1040px) {
-  .wb-run-rail {
-    padding-left: 24px;
-    padding-right: 20px;
+/* 按舞台容器宽度分层压缩次要信息，保证窄舞台下咨询入口与独立停止按钮永不被裁切（P1 #6） */
+@container stage (max-width: 720px) {
+  .wb-run-rail .run-rail-trigger {
+    min-width: 0;
   }
+  .wb-run-rail .run-rail-detail {
+    display: none;
+  }
+  .wb-run-rail .run-consult-chip {
+    max-width: 170px;
+  }
+}
+
+@container stage (max-width: 580px) {
+  .wb-run-rail .run-rail-meta {
+    display: none;
+  }
+  .wb-run-rail .run-consult-chip {
+    max-width: 148px;
+  }
+}
+
+@media (max-width: 1040px) {
   .run-rail-detail {
     max-width: 180px;
   }
@@ -882,27 +1179,25 @@
 }
 
 @media (max-width: 700px) {
-  .wb-run-rail {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
   .run-rail-detail {
     display: none;
-  }
-  .rt-diag-popover {
-    left: 14px;
-    width: calc(100% - 28px);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .wb-run-rail .run-rail-pulse,
   .wb-run-rail .run-rail-bar i,
+  .wb-run-rail .consult-pulse-dot,
+  .rt-consult-popover .consult-pulse-dot,
   .rt-spin {
     animation: none;
   }
   .run-rail-trigger,
-  .run-rail-chevron {
+  .run-rail-chevron,
+  .run-consult-chip,
+  .run-consult-chevron,
+  .run-consult-stop,
+  .rt-consult-popover-item {
     transition: none;
   }
 }

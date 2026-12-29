@@ -44,13 +44,20 @@
 /* ---- 顶部活跃/历史咨询芯片条（TaskDetail 阶段头下方） ---- */
 .wb-consult-strip {
   flex: 0 0 auto;
+  padding: 6px var(--lane-gutter, 40px);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.wb-consult-strip-inner {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin-inline: auto;
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
-  padding: 6px 18px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-raised);
+  min-width: 0;
 }
 
 .wb-consult-strip-label {

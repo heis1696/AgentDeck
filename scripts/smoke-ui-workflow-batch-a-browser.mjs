@@ -212,14 +212,16 @@ try {
     const dotRect = dot.getBoundingClientRect()
     const ringStyle = getComputedStyle(dot, '::after')
 
-    const pills = [...document.querySelectorAll('.wb-drawer-pill')].map((pill) => {
+    const pills = [...document.querySelectorAll('.wb-inspector-rail .wb-drawer-pill')].map((pill) => {
       const svg = pill.querySelector('svg')?.getBoundingClientRect()
-      const label = pill.querySelector('span:not(.wb-pill-badge)')?.getBoundingClientRect()
+      const label = pill.querySelector('.wb-rail-tab-label')?.getBoundingClientRect()
       const pillRect = pill.getBoundingClientRect()
+      const btnCenterX = pillRect.left + pillRect.width / 2
       return {
         text: pill.textContent?.trim(),
-        svgOffset: svg && label ? Math.abs((svg.top + svg.height / 2) - (label.top + label.height / 2)) : 99,
-        btnOffset: svg ? Math.abs((svg.top + svg.height / 2) - (pillRect.top + pillRect.height / 2)) : 99
+        svgCenterOffsetX: svg ? Math.abs((svg.left + svg.width / 2) - btnCenterX) : 99,
+        labelCenterOffsetX: label ? Math.abs((label.left + label.width / 2) - btnCenterX) : 99,
+        stackedVertically: Boolean(svg && label && label.top >= svg.bottom - 1)
       }
     })
     const moreBtn = document.querySelector('.wb-stage-actions .action-menu-trigger')
@@ -262,8 +264,9 @@ try {
 
   assert.ok(Math.round(stageCheck.dot.w) === 8 && Math.round(stageCheck.dot.h) === 8, `rail-live-dot is even 8x8: ${JSON.stringify(stageCheck.dot)}`)
   assert.deepEqual(stageCheck.ring, { top: '0px', left: '0px', right: '0px', bottom: '0px', boxSizing: 'border-box' }, `rail-live-dot::after is concentric: ${JSON.stringify(stageCheck.ring)}`)
+  assert.ok(stageCheck.pills.length >= 4, `inspector rail renders >= 4 tabs: ${stageCheck.pills.length}`)
   for (const pill of stageCheck.pills) {
-    assert.ok(pill.svgOffset <= 1.5 && pill.btnOffset <= 1.5, `drawer pill ${pill.text} icon centered: ${JSON.stringify(pill)}`)
+    assert.ok(pill.svgCenterOffsetX <= 1.5 && pill.labelCenterOffsetX <= 1.5 && pill.stackedVertically, `inspector rail tab ${pill.text} icon & label horizontally centered and stacked: ${JSON.stringify(pill)}`)
   }
   assert.ok(stageCheck.moreOffset <= 1.5, `action-menu-trigger icon centered: ${stageCheck.moreOffset}`)
   assert.strictEqual(stageCheck.composer.overflow, 'hidden', 'followup-row clips corners with overflow:hidden')

@@ -291,14 +291,15 @@
 /* ---- Issue 待审查提醒浮层：对话流与输入框之间，非阻塞、不抢焦点 ---- */
 .issue-review-reminder-host {
   width: 100%;
-  max-width: var(--chat-reading-max);
-  margin: 0 auto;
-  padding: 0 var(--space-3) var(--space-2);
+  padding: 0 var(--lane-gutter, 40px) var(--space-2);
   display: flex;
   flex-direction: column;
 }
 
 .issue-review-reminder {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin-inline: auto;
   border: 1px solid var(--border);
   border-left-width: 3px;
   border-left-color: var(--status-queued);

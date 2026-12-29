@@ -56,14 +56,6 @@ html:root .palette .palette-input:focus-visible { outline: none; box-shadow: non
 /* ---- 工作区 Git 状态卡：图标与文字同行居中 ---- */
 .workspace-git-card :is(.wg-branch, .wg-sync) { display: inline-flex; align-items: center; gap: 4px; }
 
-/* ---- 任务详情窄窗：抽屉按钮只留图标（title 仍给出名称），把宽度让给任务标题 ---- */
-@media (max-width: 1040px) {
-  .wb-drawer-triggers .wb-drawer-pill > span:not(.wb-pill-badge) { display: none; }
-  /* 任务树展开时再收一档：后端标签让位，「复制结果」只留图标（按钮自带 title） */
-  .wb-mission-tree:not(.is-collapsed) ~ .wb-stage .wb-meta-inline { display: none; }
-  .wb-mission-tree:not(.is-collapsed) ~ .wb-stage .wb-stage-actions > .btn[title^='复制最终结果'] { gap: 0; font-size: 0; }
-}
-
 /* ---- 甲板主题：状态点换成信号灯条，与小圆角语言一致 ---- */
 html[data-skin='deck'] :is(.dot, .wb-dot, .board-toggle-dot) { border-radius: var(--radius-xs); }
 

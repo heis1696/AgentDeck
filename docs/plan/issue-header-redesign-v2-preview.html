@@ -1,0 +1,989 @@
+<!doctype html>
+<html lang="zh-CN" data-skin="obsidian">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgentDeck · Issue 顶栏彻底重设计 &amp; 右侧 44px 检视轨 &amp; 统一阅读列中轴原型 (v2)</title>
+  <style>
+    /* =====================================================================
+       严格复用 src/renderer/src/tokens.css 暗色（obsidian）与浅色（daylight）令牌
+       ===================================================================== */
+    :root, [data-skin='obsidian'] {
+      color-scheme: dark;
+      --app-shell: #0a0b0f;
+      --bg: #101217;
+      --bg-raised: #171a21;
+      --bg-hover: #20242d;
+      --bg-inset: #0c0e12;
+      --bg-overlay: #1c2029;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.19);
+      --border-subtle: rgba(255, 255, 255, 0.06);
+      --text: #f1f3f8;
+      --text-dim: #a4abba;
+      --text-faint: #808899;
+      --accent: #7f97ff;
+      --accent-hover: #98abff;
+      --accent-soft: rgba(127, 151, 255, 0.15);
+      --nav-active-border: rgba(127, 151, 255, 0.28);
+      --status-running: #2dd4bf;
+      --status-running-bg: rgba(45, 212, 191, 0.14);
+      --status-running-fg: #5eead4;
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+      --status-suspended: #a78bfa;
+      --status-suspended-bg: rgba(167, 139, 250, 0.14);
+      --status-suspended-fg: #c4b5fd;
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --violet-line: rgba(167, 139, 250, 0.36);
+      --tint-violet-fg: #c4b5fd;
+      --consult-soft: rgba(56, 189, 248, 0.14);
+      --consult-border: rgba(56, 189, 248, 0.32);
+      --consult-fg: #7dd3fc;
+      --scrim: rgba(4, 6, 14, 0.64);
+      --shadow-pop: 0 28px 68px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.38);
+      --menu-shadow: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.34);
+      --composer-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --bubble-user-bg: rgba(255, 255, 255, 0.055);
+      --bubble-user-border: rgba(255, 255, 255, 0.09);
+      --radius-xs: 5px;
+      --radius-sm: 7px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --text-micro: 11px;
+      --text-caption: 12px;
+      --text-label: 13px;
+      --text-body: 14px;
+      --text-title-sm: 16px;
+      --scrollbar-size: 10px;
+      --chat-reading-max: 820px;
+      --inspector-rail-w: 44px;
+      --font-ui: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --font-mono: 'Cascadia Code', Consolas, monospace;
+    }
+
+    [data-skin='daylight'] {
+      color-scheme: light;
+      --app-shell: #eef1f6;
+      --bg: #f8f9fc;
+      --bg-raised: #ffffff;
+      --bg-hover: #edf0f7;
+      --bg-inset: #f1f3f8;
+      --bg-overlay: #ffffff;
+      --border: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.20);
+      --border-subtle: rgba(15, 23, 42, 0.06);
+      --text: #111827;
+      --text-dim: #4b5563;
+      --text-faint: #6b7280;
+      --accent: #4f66e0;
+      --accent-hover: #3f54cc;
+      --accent-soft: rgba(79, 102, 224, 0.12);
+      --nav-active-border: rgba(79, 102, 224, 0.28);
+      --status-running: #0d9488;
+      --status-running-bg: rgba(13, 148, 136, 0.12);
+      --status-running-fg: #0f766e;
+      --status-queued: #d97706;
+      --status-queued-bg: rgba(217, 119, 6, 0.12);
+      --status-queued-fg: #b45309;
+      --status-done: #059669;
+      --status-done-bg: rgba(5, 150, 105, 0.12);
+      --status-done-fg: #047857;
+      --status-failed: #dc2626;
+      --status-failed-bg: rgba(220, 38, 38, 0.11);
+      --status-failed-fg: #b91c1c;
+      --status-suspended: #7c3aed;
+      --status-suspended-bg: rgba(124, 58, 237, 0.12);
+      --status-suspended-fg: #6d28d9;
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.11);
+      --violet-line: rgba(124, 58, 237, 0.30);
+      --tint-violet-fg: #6d28d9;
+      --consult-soft: rgba(2, 132, 199, 0.11);
+      --consult-border: rgba(2, 132, 199, 0.30);
+      --consult-fg: #0369a1;
+      --scrim: rgba(15, 23, 42, 0.38);
+      --shadow-pop: 0 24px 60px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.10);
+      --menu-shadow: 0 18px 42px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08);
+      --composer-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+      --bubble-user-bg: rgba(15, 23, 42, 0.045);
+      --bubble-user-border: rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--app-shell);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: var(--text-body);
+      line-height: 1.55;
+    }
+
+    /* 演示控制栏（非产品 UI） */
+    .proto-bar {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 8px 14px;
+      background: var(--bg-inset);
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-caption); color: var(--text-dim);
+    }
+    .proto-bar b { color: var(--text); }
+    .proto-bar .spacer { flex: 1; }
+    .proto-btn {
+      padding: 4px 9px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border); background: var(--bg-raised);
+      color: var(--text-dim); font: inherit; font-size: var(--text-caption);
+      cursor: pointer;
+    }
+    .proto-btn.is-on {
+      border-color: var(--nav-active-border);
+      background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    }
+    .proto-metrics {
+      font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint);
+    }
+
+    .proto-wrap {
+      height: calc(100vh - 45px);
+      display: flex; justify-content: center;
+      padding: 10px;
+      overflow: hidden;
+    }
+
+    .app-frame {
+      width: 1440px;
+      max-width: 100%;
+      height: 100%;
+      display: flex;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      background: var(--bg);
+      box-shadow: var(--shadow-pop);
+      position: relative;
+      transition: width 180ms ease;
+    }
+
+    /* 左侧全局图标轨 (56px) */
+    .left-rail {
+      width: 56px; flex: 0 0 56px;
+      background: var(--app-shell);
+      border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; align-items: center;
+      padding: 12px 0; gap: 8px;
+    }
+    .left-rail-icon {
+      width: 36px; height: 36px; border-radius: var(--radius-md);
+      background: var(--bg-raised); border: 1px solid var(--border-subtle);
+      display: grid; place-items: center; color: var(--text-dim); font-size: 14px;
+    }
+    .left-rail-icon.is-active {
+      background: var(--accent-soft); border-color: var(--nav-active-border); color: var(--accent);
+    }
+
+    /* =====================================================================
+       三区工作台 + 44px 右侧轻量检视轨：
+       [MissionTree] [wb-stage] [RightDrawer] [wb-inspector-rail (44px)]
+       ===================================================================== */
+    .wb-shell {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* 左树 MissionTree (264px) */
+    .wb-mission-tree {
+      width: 264px; flex: 0 0 264px;
+      border-right: 1px solid var(--border);
+      background: var(--bg-raised);
+      display: flex; flex-direction: column;
+      padding: 12px; gap: 8px;
+      font-size: var(--text-caption);
+    }
+    .wb-mission-tree.is-collapsed { display: none; }
+    .tree-title { font-size: var(--text-micro); color: var(--text-faint); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    .tree-row {
+      padding: 6px 8px; border-radius: var(--radius-sm);
+      display: flex; align-items: center; gap: 7px; color: var(--text-dim);
+    }
+    .tree-row.is-active { background: var(--accent-soft); color: var(--text); font-weight: 600; }
+    .tree-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-running); flex: none; }
+
+    /* =====================================================================
+       中区主舞台 .wb-stage：命名容器 stage / inline-size
+       所有子横条、聊天流、收官条、输入框共用同一套 --lane-gutter！
+       ===================================================================== */
+    .wb-stage {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      container: stage / inline-size;
+    }
+
+    .wb-stage > * {
+      --lane-gutter: 40px;
+    }
+    @container stage (max-width: 680px) {
+      .wb-stage > * { --lane-gutter: 24px; }
+    }
+    @container stage (max-width: 500px) {
+      .wb-stage > * { --lane-gutter: 14px; }
+    }
+
+    /* 共享阅读列中轴（横条背景全宽，内容全部严丝合缝对齐 820px 中轴） */
+    .wb-lane {
+      padding-inline: var(--lane-gutter);
+    }
+    .wb-lane-inner {
+      width: 100%;
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      min-width: 0;
+    }
+
+    /* 演示辅助中轴线（点击顶部按钮开关） */
+    .wb-stage.show-guides .wb-lane-inner,
+    .wb-stage.show-guides .chat-col,
+    .wb-stage.show-guides .composer-box {
+      outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+      outline-offset: -1px;
+    }
+
+    /* =====================================================================
+       1. 极简三段式主顶栏 .wb-stage-head（属于窗口框架，全宽 16px 边距）
+       只回答三件事：这是什么 · 什么状态 · 此刻能做什么（唯一主动作 + 分组更多）
+       ===================================================================== */
+    .wb-stage-head {
+      position: relative;
+      z-index: 26;
+      flex: 0 0 48px;
+      min-height: 48px;
+      padding: 6px 16px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      container: stage-head / inline-size;
+    }
+
+    .wb-stage-crumb-bar {
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .wb-stage-title {
+      flex: 1 1 112px;
+      min-width: 112px;
+      padding: 3px 6px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      font-size: var(--text-title-sm);
+      font-weight: 600;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: text;
+    }
+    .wb-stage-title:hover { background: var(--bg-hover); border-color: var(--border-subtle); }
+
+    .wb-relay-pill {
+      flex: 0 0 auto;
+      display: inline-flex; align-items: center; gap: 5px;
+      height: 22px; padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--violet-line);
+      background: var(--violet-soft);
+      color: var(--tint-violet-fg);
+      font-size: var(--text-micro); font-weight: 500;
+      white-space: nowrap; cursor: pointer;
+    }
+    .wb-relay-text-short, .wb-relay-text-mini { display: none; }
+
+    /* 宽屏弱文字模型/思考（去掉重边框胶囊，更轻更干净） */
+    .wb-meta-inline {
+      flex: 0 0 auto;
+      color: var(--text-faint);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      white-space: nowrap;
+    }
+
+    .wb-status-pill {
+      flex: 0 0 auto;
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid rgba(45, 212, 191, 0.30);
+      background: var(--status-running-bg);
+      color: var(--status-running-fg);
+      font-size: var(--text-micro); font-weight: 600;
+      white-space: nowrap;
+    }
+    .wb-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+
+    .wb-stage-actions {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 30px; padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-raised); color: var(--text);
+      font: inherit; font-size: var(--text-caption); font-weight: 500;
+      white-space: nowrap; cursor: pointer;
+    }
+    .btn:hover { background: var(--bg-hover); }
+    .btn.ghost { border-color: transparent; background: transparent; color: var(--text-dim); }
+    .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+    .btn.danger {
+      color: var(--status-failed-fg);
+      border-color: rgba(248, 113, 113, 0.34);
+      background: var(--status-failed-bg);
+    }
+    .btn.icon-only { width: 30px; padding: 0; }
+
+    /* 顶栏按中心舞台容器宽度三档自适应（零换行、零堆叠！） */
+    @container stage-head (max-width: 859px) {
+      .wb-meta-inline { display: none; }
+      .wb-relay-text-full { display: none; }
+      .wb-relay-text-short { display: inline; }
+    }
+    @container stage-head (max-width: 599px) {
+      .wb-relay-text-short { display: none; }
+      .wb-relay-text-mini { display: inline; }
+      .wb-primary-act-label { display: none; }
+      .wb-primary-act { width: 30px; padding: 0; }
+    }
+
+    /* 分组后的「更多 ...」菜单 */
+    .action-menu-root { position: relative; }
+    .action-menu-panel {
+      position: absolute; top: calc(100% + 6px); right: 0; z-index: 60;
+      min-width: 224px; padding: 5px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      background: var(--bg-overlay);
+      box-shadow: var(--menu-shadow);
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .action-menu-group-label {
+      padding: 5px 8px 3px;
+      font-size: var(--text-micro);
+      font-weight: 600;
+      color: var(--text-faint);
+    }
+    .action-menu-divider {
+      height: 1px; margin: 4px 4px; background: var(--border-subtle);
+    }
+    .action-menu-item {
+      display: flex; align-items: center; gap: 8px;
+      width: 100%; padding: 6px 8px; border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent; color: var(--text);
+      font: inherit; font-size: var(--text-caption);
+      text-align: left; cursor: pointer;
+    }
+    .action-menu-item:hover { background: var(--bg-hover); }
+    .action-menu-item.is-danger { color: var(--status-failed-fg); }
+    .action-menu-hint { margin-left: auto; color: var(--text-faint); font-size: var(--text-micro); }
+
+    /* =====================================================================
+       2. 统一轨道子横条：全部共用 .wb-lane + .wb-lane-inner（严丝合缝居中对齐）
+       ===================================================================== */
+    .wb-run-rail-host { position: relative; flex: 0 0 auto; z-index: 24; }
+    .wb-run-rail {
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .wb-run-rail-inner {
+      min-height: 36px;
+      display: flex; align-items: center; gap: 8px;
+      font-size: var(--text-caption); color: var(--text-dim);
+      min-width: 0;
+    }
+    .run-phase {
+      display: inline-flex; align-items: center; gap: 6px;
+      color: var(--status-running-fg); font-weight: 600; white-space: nowrap;
+    }
+    .run-pulse {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--status-running);
+      box-shadow: 0 0 0 3px var(--status-running-bg);
+    }
+    .run-detail {
+      flex: 1 1 100px; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .run-meta {
+      font-family: var(--font-mono); font-size: var(--text-micro);
+      color: var(--text-faint); white-space: nowrap;
+    }
+    /* 并入 RunRail 的咨询芯片（带独立中止按钮，不再另起左对齐整行！） */
+    .run-consult-group {
+      display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+    }
+    .run-consult-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      height: 22px; padding: 0 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--consult-border);
+      background: var(--consult-soft); color: var(--consult-fg);
+      font: inherit; font-size: var(--text-micro); font-weight: 600;
+      white-space: nowrap; cursor: pointer;
+    }
+    .run-consult-stop {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; border-radius: var(--radius-pill);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      background: var(--status-failed-bg); color: var(--status-failed-fg);
+      font-size: 9px; cursor: pointer;
+    }
+    .run-guide-btn {
+      display: inline-flex; align-items: center; gap: 4px;
+      height: 24px; padding: 0 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--nav-active-border);
+      background: var(--accent-soft); color: var(--accent);
+      font: inherit; font-size: var(--text-micro); font-weight: 600;
+      white-space: nowrap; cursor: pointer; flex: 0 0 auto;
+    }
+
+    /* 独立 ConsultStrip（仅无 RunRail 时出现）：也走同一套 .wb-lane + .wb-lane-inner，彻底告别贴左跳动！ */
+    .wb-consult-strip {
+      flex: 0 0 auto;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-block: 6px;
+    }
+    .wb-consult-strip-inner {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+
+    /* 紧急施工提示条：同一套 .wb-lane + .wb-lane-inner */
+    .wb-relay-alert-strip {
+      flex: 0 0 auto;
+      background: var(--status-failed-bg);
+      color: var(--status-failed-fg);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-block: 5px;
+    }
+    .wb-relay-alert-inner {
+      display: flex; align-items: center; gap: 8px;
+      font-size: var(--text-caption); min-height: 24px;
+    }
+    .wb-relay-alert-text {
+      flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-weight: 500;
+    }
+
+    /* =====================================================================
+       3. 聊天流 .chat-stream（scrollbar-gutter: stable 扣减 10px 滚动条，与横条中轴误差 ≤ 1px！）
+       ===================================================================== */
+    .wb-stage-body {
+      flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .chat-log {
+      flex: 1 1 0; min-height: 0; overflow-y: auto;
+      scrollbar-gutter: stable;
+      padding-top: 20px; padding-bottom: 24px;
+      padding-left: var(--lane-gutter);
+      padding-right: calc(var(--lane-gutter) - var(--scrollbar-size));
+    }
+    .chat-col {
+      width: 100%;
+      max-width: var(--chat-reading-max);
+      margin-inline: auto;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+    .msg-user {
+      align-self: flex-end; max-width: 82%;
+      padding: 10px 14px; border-radius: 16px 16px 6px 16px;
+      background: var(--bubble-user-bg); border: 1px solid var(--bubble-user-border);
+    }
+    .msg-agent {
+      padding-top: 8px; border-top: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .msg-agent b { font-size: var(--text-caption); }
+
+    /* 4. 底部输入框：同样用 .wb-lane + .wb-lane-inner */
+    .wb-stage-compose {
+      flex: 0 0 auto;
+      padding-top: 6px; padding-bottom: 14px;
+    }
+    .composer-box {
+      width: 100%; max-width: var(--chat-reading-max); margin-inline: auto;
+      border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+      background: var(--bg-raised); box-shadow: var(--composer-shadow);
+      padding: 10px 12px 8px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .composer-ph { color: var(--text-faint); font-size: var(--text-body); }
+    .composer-row { display: flex; justify-content: space-between; font-size: var(--text-caption); color: var(--text-dim); }
+
+    /* =====================================================================
+       5. 右侧抽屉（去掉重复的 5 个横页签！只留当前面板标题 + 子页签 + ×）
+       ===================================================================== */
+    .wb-right-drawer {
+      width: 380px; flex: 0 0 380px;
+      border-left: 1px solid var(--border);
+      background: var(--bg-raised);
+      display: flex; flex-direction: column; overflow: hidden;
+      z-index: 24;
+    }
+    .wb-right-drawer.is-overlay {
+      position: absolute; top: 0; right: var(--inspector-rail-w); bottom: 0;
+      box-shadow: var(--shadow-pop);
+    }
+    .wb-drawer-head {
+      flex: 0 0 48px; min-height: 48px;
+      padding: 0 12px 0 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .wb-drawer-title {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: var(--text-label); font-weight: 600; color: var(--text);
+      min-width: 0;
+    }
+    .wb-drawer-subbar {
+      padding: 8px 12px; border-bottom: 1px solid var(--border-subtle);
+      display: flex; gap: 4px;
+    }
+    .sub-pill {
+      padding: 3px 9px; border-radius: var(--radius-sm);
+      border: 1px solid transparent; background: transparent;
+      color: var(--text-dim); font-size: var(--text-caption); cursor: pointer;
+    }
+    .sub-pill.is-active {
+      background: var(--bg); border-color: var(--border); color: var(--text); font-weight: 600;
+    }
+    .wb-drawer-body {
+      flex: 1 1 0; overflow-y: auto; padding: 14px;
+      font-size: var(--text-caption); color: var(--text-dim);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .wb-overlay-scrim {
+      position: absolute; inset: 0; z-index: 22;
+      background: var(--scrim);
+    }
+
+    /* =====================================================================
+       6. 右侧 44px 轻量检视轨 .wb-inspector-rail（对称左 56px 导航轨，更克制！）
+       ===================================================================== */
+    .wb-inspector-rail {
+      position: relative;
+      z-index: 25;
+      width: var(--inspector-rail-w);
+      flex: 0 0 var(--inspector-rail-w);
+      border-left: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 8px 3px;
+    }
+    .wb-inspector-rail .wb-drawer-triggers {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+    .wb-rail-tab {
+      position: relative;
+      width: 38px;
+      padding: 6px 2px 5px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-dim);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .wb-rail-tab:hover { background: var(--bg-hover); color: var(--text); }
+    .wb-rail-tab.is-active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .wb-rail-tab.is-active::before {
+      content: '';
+      position: absolute;
+      left: -3px; top: 8px; bottom: 8px;
+      width: 2.5px; border-radius: var(--radius-pill);
+      background: var(--accent);
+    }
+    .wb-rail-tab-icon { font-size: 14px; line-height: 1; }
+    .wb-rail-tab-label {
+      font-size: 10px;
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
+    .wb-rail-badge {
+      position: absolute;
+      top: 2px; right: 2px;
+      min-width: 14px; height: 14px; padding: 0 3px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: 9px; font-weight: 700;
+      display: inline-flex; align-items: center; justify-content: center;
+      line-height: 1;
+    }
+    .wb-rail-badge.is-err {
+      background: var(--status-failed); border-color: transparent; color: #ffffff;
+    }
+    .wb-rail-badge.is-warn {
+      background: var(--status-queued); border-color: transparent; color: #111827;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="proto-bar">
+    <b>v2 视觉基准 · 极简顶栏 + 44px 右侧检视轨 + 统一中轴</b>
+    <button class="proto-btn is-on" data-w="1440" onclick="setW(1440)">1440px (双开舒适)</button>
+    <button class="proto-btn" data-w="1280" onclick="setW(1280)">1280px (开抽屉自动暂收左树)</button>
+    <button class="proto-btn" data-w="1120" onclick="setW(1120)">1120px (抽屉浮层停在右轨左)</button>
+    <button class="proto-btn" data-w="980" onclick="setW(980)">980px (最小窗口)</button>
+    <button class="proto-btn" id="btn-guides" onclick="toggleGuides()">显示中轴对齐线</button>
+    <button class="proto-btn" id="btn-consult-mode" onclick="toggleConsultStandalone()">切换：运行态融合咨询 / 独立咨询条</button>
+    <button class="proto-btn" onclick="toggleSkin()">暗/浅皮肤</button>
+    <span class="spacer"></span>
+    <span class="proto-metrics" id="metrics"></span>
+  </div>
+
+  <div class="proto-wrap">
+    <div class="app-frame" id="frame">
+      <aside class="left-rail" aria-hidden="true">
+        <div class="left-rail-icon">＋</div>
+        <div class="left-rail-icon is-active">▤</div>
+        <div class="left-rail-icon">☷</div>
+        <div class="left-rail-icon">⚙</div>
+      </aside>
+
+      <div class="wb-shell">
+        <!-- 左树 MissionTree -->
+        <aside class="wb-mission-tree" id="tree">
+          <div class="tree-title">执行拓扑 (4)</div>
+          <div class="tree-row is-active"><span class="tree-dot"></span> N基米 · 顶栏重构</div>
+          <div class="tree-row"><span class="tree-dot" style="background:var(--status-done)"></span> ZCode · 检视轨</div>
+          <div class="tree-row"><span class="tree-dot" style="background:var(--status-done)"></span> Claude三小姐 · 顶栏</div>
+          <div class="tree-row"><span class="tree-dot" style="background:var(--consult-fg)"></span> 咨询 · Astra大人</div>
+        </aside>
+
+        <!-- 中区主舞台 -->
+        <div class="wb-stage" id="stage">
+          <!-- 1. 极简主顶栏：永不换行、永不挤压标题 -->
+          <header class="wb-stage-head">
+            <div class="wb-stage-crumb-bar">
+              <button type="button" class="btn ghost icon-only" onclick="toggleTree()" title="展开/收起执行拓扑">☰</button>
+              <button type="button" class="wb-stage-title" title="点击重命名">
+                Issue 聊天界面顶栏彻底重构：双侧栏与小窗信息密度优化
+              </button>
+              <button type="button" class="wb-relay-pill" title="持续施工 · 第 2 阶段 · 会话 3">
+                <span class="wb-dot"></span>
+                <span class="wb-relay-text-full">持续施工 · 第 2 阶段</span>
+                <span class="wb-relay-text-short">阶段 2 · 施工</span>
+                <span class="wb-relay-text-mini">阶段 2</span>
+              </button>
+              <span class="wb-meta-inline">agy · 思考:high</span>
+              <span class="wb-status-pill">
+                <span class="wb-dot"></span>
+                <span>运行中</span>
+              </span>
+            </div>
+
+            <div class="wb-stage-actions">
+              <button type="button" class="btn danger wb-primary-act" aria-label="停止" title="停止当前运行">
+                <span>■</span>
+                <span class="wb-primary-act-label">停止</span>
+              </button>
+              <div class="action-menu-root">
+                <button type="button" class="btn ghost icon-only" onclick="toggleMore()" aria-label="更多操作" title="更多操作">⋯</button>
+                <div class="action-menu-panel hidden" id="more-menu" role="menu">
+                  <div class="action-menu-group-label">执行与恢复</div>
+                  <button type="button" class="action-menu-item" role="menuitem">↺ 检查点… <span class="action-menu-hint">回退 / 分叉</span></button>
+                  <button type="button" class="action-menu-item" role="menuitem">⇄ 转接指定队长… <span class="action-menu-hint">换队长续跑</span></button>
+                  <button type="button" class="action-menu-item" role="menuitem">📑 阶段成果…</button>
+                  <button type="button" class="action-menu-item" role="menuitem">💬 旁路提问…</button>
+                  <div class="action-menu-divider"></div>
+                  <div class="action-menu-group-label">协作扩展</div>
+                  <button type="button" class="action-menu-item" role="menuitem">⑂ Fork 新 Issue… <span class="action-menu-hint">横向派生</span></button>
+                  <button type="button" class="action-menu-item" role="menuitem">◎ 开启目标模式… <span class="action-menu-hint">/goal</span></button>
+                  <button type="button" class="action-menu-item" role="menuitem">👥 召集团队会议… <span class="action-menu-hint">/meeting</span></button>
+                  <div class="action-menu-divider"></div>
+                  <div class="action-menu-group-label">复制与打开</div>
+                  <button type="button" class="action-menu-item" role="menuitem">⎘ 复制 PR 说明</button>
+                  <button type="button" class="action-menu-item" role="menuitem">⎘ 复制任务提示词</button>
+                  <button type="button" class="action-menu-item" role="menuitem">📁 在文件管理器打开目录</button>
+                  <div class="action-menu-divider"></div>
+                  <div class="action-menu-group-label">危险操作</div>
+                  <button type="button" class="action-menu-item is-danger" role="menuitem">🗑 删除此 Issue</button>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <!-- 2a. 运行檐（走统一 .wb-lane + .wb-lane-inner，并入活跃咨询芯片与独立停止按钮） -->
+          <div class="wb-run-rail-host" id="run-rail">
+            <div class="wb-run-rail wb-lane">
+              <div class="wb-run-rail-inner wb-lane-inner">
+                <span class="run-phase"><span class="run-pulse"></span>工具执行中</span>
+                <span class="run-detail">编辑 TaskDetailPage.tsx 与 InspectorRail.tsx ▾</span>
+                <span class="run-meta">本步 14s · 3 回合</span>
+                <span class="run-consult-group">
+                  <button type="button" class="run-consult-chip" title="点击分屏查看咨询实况">💬 咨询 Astra大人 · 18s</button>
+                  <button type="button" class="run-consult-stop" title="中止此咨询（不停止主任务）">■</button>
+                </span>
+                <button type="button" class="run-guide-btn">⚡ 追加指导</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2b. 独立咨询条（仅当无 RunRail 且有活跃/待确认咨询时出现）：同样走 .wb-lane 中轴对齐！ -->
+          <div class="wb-consult-strip wb-lane hidden" id="standalone-consult">
+            <div class="wb-consult-strip-inner wb-lane-inner">
+              <span style="font-size:11px;font-weight:600;color:var(--text-faint)">专项咨询</span>
+              <span class="run-consult-group">
+                <button type="button" class="run-consult-chip">💬 正在咨询 Astra大人 · 18s</button>
+                <button type="button" class="run-consult-stop" title="中止咨询">■</button>
+              </span>
+            </div>
+          </div>
+
+          <!-- 2c. 紧急单行施工提示条：同样走 .wb-lane 中轴对齐！ -->
+          <div class="wb-relay-alert-strip wb-lane">
+            <div class="wb-relay-alert-inner wb-lane-inner">
+              <span>⚠</span>
+              <span class="wb-relay-alert-text">有 1 项外部操作结果未知（prod webhook），请核实远端后确认</span>
+              <button type="button" class="btn" style="height:22px;padding:0 8px;font-size:11px" onclick="openDrawer('relay')">前往核实</button>
+            </div>
+          </div>
+
+          <!-- 3. 聊天正文流：与上方所有横条及下方输入框严丝合缝对齐！ -->
+          <div class="wb-stage-body">
+            <div class="chat-log">
+              <div class="chat-col">
+                <div class="msg-user">
+                  顶栏这块要彻底的全部重新设计一版，两边侧栏打开和小窗时按钮挤成一坨；另外挂起状态条居中但咨询条靠左排列不统一。
+                </div>
+                <div class="msg-agent">
+                  <b>N基米 · 首席架构师</b>
+                  <div>
+                    点击顶部 <b>「显示中轴对齐线」</b> 可直观核验：运行条、独立咨询条、紧急提示条、聊天正文、底部输入框的左右边界完全贴合在同一条 <code>820px</code> 阅读列中轴上（含 10px 滚动条补偿），再也没有左→中→左的视觉跳动。
+                  </div>
+                </div>
+                <div class="msg-agent">
+                  <b>双侧栏与小窗实测</b>
+                  <div style="color:var(--text-dim)">
+                    切到 <b>1280px</b> 后打开右侧抽屉，左树会自动临时收起（不改偏好）把舞台从 516px 释放到 ~780px；关闭抽屉后左树立刻自动恢复！切到 <b>1120px / 980px</b>，抽屉转为浮层停靠在 44px 右轨左侧，随时可原地切换页签。
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. 底部输入框：同样走 .wb-lane -->
+          <footer class="wb-stage-compose wb-lane">
+            <div class="composer-box">
+              <div class="composer-ph">继续追问、补充要求，或输入 @ 引用文件 / 调用技能…</div>
+              <div class="composer-row">
+                <span>@ 文件　/ 技能</span>
+                <span>上下文 38%　Fork　[发送 ↑]</span>
+              </div>
+            </div>
+          </footer>
+        </div>
+
+        <!-- 窄视口浮层遮罩（停在右轨下方 z-index:22，不挡右轨 z-index:25！） -->
+        <div class="wb-overlay-scrim hidden" id="scrim" onclick="closeDrawer()"></div>
+
+        <!-- 右侧抽屉（已去掉重复的 5 个横页签！只留当前面板标题 + 子页签 + ×） -->
+        <aside class="wb-right-drawer hidden" id="drawer" aria-label="右侧检视抽屉">
+          <header class="wb-drawer-head">
+            <div class="wb-drawer-title" id="drawer-title">📄 文件与改动</div>
+            <button type="button" class="btn ghost icon-only" onclick="closeDrawer()" aria-label="收起右侧抽屉">✕</button>
+          </header>
+          <div class="wb-drawer-subbar" id="drawer-subbar">
+            <button type="button" class="sub-pill is-active">Git 改动</button>
+            <button type="button" class="sub-pill">工作区文件</button>
+          </div>
+          <div class="wb-drawer-body" id="drawer-body">
+            <div>抽屉顶部不再重复画一遍 5 个横向页签，切页直接点最右侧 44px 轻量检视轨（或按 Ctrl+1..6 / ↑↓），鼠标原地不跳位，垂直内容区更宽敞。</div>
+          </div>
+        </aside>
+
+        <!-- 最右侧 44px 轻量检视轨：图标 + 两字短标签 + 角标 -->
+        <aside class="wb-inspector-rail" aria-label="右侧检视轨">
+          <div class="wb-drawer-triggers" role="tablist" aria-orientation="vertical" aria-label="右侧检视页签">
+            <button type="button" role="tab" class="wb-rail-tab" data-tab="files" onclick="toggleTab('files')" title="文件与改动 (Ctrl+1)">
+              <span class="wb-rail-tab-icon">📄</span>
+              <span class="wb-rail-tab-label">文件</span>
+              <span class="wb-rail-badge">6</span>
+            </button>
+            <button type="button" role="tab" class="wb-rail-tab" data-tab="split" onclick="toggleTab('split')" title="分屏对照 (Ctrl+2)">
+              <span class="wb-rail-tab-icon">◫</span>
+              <span class="wb-rail-tab-label">分屏</span>
+              <span class="wb-rail-badge">2</span>
+            </button>
+            <button type="button" role="tab" class="wb-rail-tab" data-tab="relay" onclick="toggleTab('relay')" title="施工控制与资源 (Ctrl+6)">
+              <span class="wb-rail-tab-icon">⚡</span>
+              <span class="wb-rail-tab-label">施工</span>
+              <span class="wb-rail-badge is-err">1</span>
+            </button>
+            <button type="button" role="tab" class="wb-rail-tab" data-tab="props" onclick="toggleTab('props')" title="属性与动态 (Ctrl+3)">
+              <span class="wb-rail-tab-icon">ⓘ</span>
+              <span class="wb-rail-tab-label">属性</span>
+            </button>
+            <button type="button" role="tab" class="wb-rail-tab" data-tab="notes" onclick="toggleTab('notes')" title="家族临时备注 (Ctrl+5)">
+              <span class="wb-rail-tab-icon">📝</span>
+              <span class="wb-rail-tab-label">备注</span>
+              <span class="wb-rail-badge">2</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let frameW = 1440;
+    let userTreeOpen = true;
+    let autoTreeCollapsed = false;
+    let activeTab = null;
+    let standaloneConsult = false;
+
+    const TITLES = {
+      files: ['📄 文件与改动', true],
+      split: ['◫ 分屏对照 (2)', false],
+      relay: ['⚡ 施工控制与审阅', false],
+      props: ['ⓘ 属性与动态', true],
+      notes: ['📝 家族临时备注 (2)', false]
+    };
+
+    function syncLayout() {
+      const frame = document.getElementById('frame');
+      frame.style.width = frameW + 'px';
+      const overlay = frameW <= 1160;
+      const drawer = document.getElementById('drawer');
+      const scrim = document.getElementById('scrim');
+      const tree = document.getElementById('tree');
+
+      // 空间不足自动临时收起左树，关闭抽屉后自动恢复（不改动 userTreeOpen）
+      const sideBySideStageWithBoth = frameW - 56 - 44 - 264 - 380;
+      autoTreeCollapsed = Boolean(activeTab && !overlay && userTreeOpen && sideBySideStageWithBoth < 560);
+      const treeShown = userTreeOpen && !autoTreeCollapsed && !(overlay && activeTab && frameW <= 960);
+      tree.classList.toggle('is-collapsed', !treeShown);
+
+      drawer.classList.toggle('hidden', !activeTab);
+      drawer.classList.toggle('is-overlay', Boolean(activeTab && overlay));
+      scrim.classList.toggle('hidden', !(activeTab && overlay));
+
+      document.querySelectorAll('.wb-rail-tab').forEach(btn => {
+        const on = btn.dataset.tab === activeTab;
+        btn.classList.toggle('is-active', on);
+        btn.setAttribute('aria-selected', String(on));
+      });
+      if (activeTab) {
+        const [title, hasSub] = TITLES[activeTab];
+        document.getElementById('drawer-title').textContent = title;
+        document.getElementById('drawer-subbar').classList.toggle('hidden', !hasSub);
+      }
+
+      requestAnimationFrame(() => {
+        const stageW = Math.round(document.getElementById('stage').getBoundingClientRect().width);
+        document.getElementById('metrics').textContent =
+          `窗宽 ${frameW}px · 舞台 ${stageW}px · 左树 ${treeShown ? '展开' : (autoTreeCollapsed ? '自动暂收' : '收起')} · 抽屉 ${activeTab ? (overlay ? '浮层' : '并排') : '关闭'}`;
+      });
+    }
+
+    function setW(w) {
+      frameW = w;
+      document.querySelectorAll('[data-w]').forEach(b => b.classList.toggle('is-on', Number(b.dataset.w) === w));
+      syncLayout();
+    }
+    function toggleTree() {
+      if (autoTreeCollapsed) {
+        autoTreeCollapsed = false;
+        activeTab = null;
+      } else {
+        userTreeOpen = !userTreeOpen;
+      }
+      syncLayout();
+    }
+    function toggleTab(tab) {
+      activeTab = activeTab === tab ? null : tab;
+      syncLayout();
+    }
+    function openDrawer(tab) {
+      activeTab = tab;
+      syncLayout();
+    }
+    function closeDrawer() {
+      activeTab = null;
+      syncLayout();
+    }
+    function toggleMore() {
+      document.getElementById('more-menu').classList.toggle('hidden');
+    }
+    function toggleGuides() {
+      const on = document.getElementById('stage').classList.toggle('show-guides');
+      document.getElementById('btn-guides').classList.toggle('is-on', on);
+    }
+    function toggleConsultStandalone() {
+      standaloneConsult = !standaloneConsult;
+      document.getElementById('run-rail').classList.toggle('hidden', standaloneConsult);
+      document.getElementById('standalone-consult').classList.toggle('hidden', !standaloneConsult);
+      document.getElementById('btn-consult-mode').classList.toggle('is-on', standaloneConsult);
+    }
+    function toggleSkin() {
+      const h = document.documentElement;
+      h.setAttribute('data-skin', h.getAttribute('data-skin') === 'obsidian' ? 'daylight' : 'obsidian');
+    }
+
+    syncLayout();
+  </script>
+</body>
+</html>

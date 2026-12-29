@@ -848,6 +848,14 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
 
   ok(!container.querySelector('#wb-right-drawer'), '右侧抽屉默认关闭，主舞台优先展示对话')
 
+  // P2 #1：关闭态下方向键移动焦点时 roving tabIndex 必须同步推进且不擅自展开抽屉
+  await act(async () => { tabEl('files').focus() })
+  await key('ArrowDown', tabEl('files'))
+  ok(!container.querySelector('#wb-right-drawer') && active() === tabEl('split') && tabEl('split').tabIndex === 0 && tabEl('files').tabIndex === -1,
+    '关闭态 ↓ 移动焦点并同步 roving tabIndex 到「分屏」，不展开抽屉')
+  await key('ArrowUp', tabEl('split'))
+  ok(active() === tabEl('files') && tabEl('files').tabIndex === 0, '关闭态 ↑ 退回「文件」并同步 roving tabIndex')
+
   await ctrl('5')
   ok(at('notes'), 'Ctrl+5 直达「家族临时备注」抽屉页签并聚焦')
   await ctrl('4')
@@ -863,9 +871,20 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
   await ctrl('9')
   ok(at('files'), 'Ctrl+9 越界不生效（停在原处且不报错）')
 
-  ok(order.every((key) => !!tabEl(key)), '右侧抽屉渲染出四个受检视页签')
+  ok(order.every((key) => !!tabEl(key)), '右侧检视轨渲染出四个受检视页签')
+  ok(container.querySelector('.wb-inspector-rail [role="tablist"]')?.getAttribute('aria-orientation') === 'vertical', '右侧检视轨声明 aria-orientation=vertical')
+  ok(!!container.querySelector('#wb-right-drawer .wb-drawer-title') && !container.querySelector('#wb-right-drawer .wb-drawer-tabs'), '抽屉头部去重：仅留单一面板标题栏，不重复渲染横页签')
   ok(selected() === 'files' && tabEl('files').tabIndex === 0 && order.slice(1).every((key) => tabEl(key).tabIndex === -1),
     'roving tabindex：只有激活页签在 Tab 序列里')
+
+  await key('ArrowDown', tabEl('files'))
+  ok(at('split'), '↓ 竖排下移到「分屏对照」')
+  await key('ArrowUp', tabEl('split'))
+  ok(at('files'), '↑ 竖排退回「文件与改动」')
+  await key('ArrowUp', tabEl('files'))
+  ok(at('notes'), '↑ 从首条环绕到末条「备注」')
+  await key('ArrowDown', tabEl('notes'))
+  ok(at('files'), '↓ 从末条环绕回首条「文件与改动」')
 
   await key('ArrowLeft', tabEl('files'))
   ok(at('notes'), `← 从首条环绕到末条「备注」（实测焦点 ${nameOf(active())}）`)
@@ -897,6 +916,17 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
 
   await key('Escape', tabEl('files'))
   ok(!container.querySelector('#wb-right-drawer'), '再按 Escape 才关闭右侧抽屉')
+
+  // P1 #5：点击「文件」打开 → ↓ 切到「分屏」→ 聚焦抽屉内控件 → Esc 归焦到当前激活页签「分屏」（而非最初打开的「文件」）
+  await act(async () => { tabEl('files').focus(); tabEl('files').click() })
+  await key('ArrowDown', tabEl('files'))
+  ok(at('split'), '打开「文件」后 ↓ 切到「分屏」')
+  const closeBtn = container.querySelector('.wb-drawer-close')
+  await act(async () => { closeBtn?.focus() })
+  ok(active() === closeBtn, '焦点进入抽屉内关闭按钮')
+  await key('Escape', closeBtn)
+  ok(!container.querySelector('#wb-right-drawer') && active() === tabEl('split'),
+    `检视轨切页后从抽屉内按 Esc 归焦到当前激活页签「分屏」（实测 ${nameOf(active())}）`)
   await unmount()
 }
 

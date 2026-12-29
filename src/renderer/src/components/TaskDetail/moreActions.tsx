@@ -10,6 +10,9 @@ import type { RelayReviewView } from '../task/RelayReview'
 
 interface MoreActionsOptions {
   canTransferRoot: boolean
+  copyResultText?: () => void
+  /** 主动作不是「复制结果」但存在结果时置 true */
+  showCopyResult?: boolean
   activeGoal: Goal | null
   rootTask: Task
   rootId: string
@@ -33,25 +36,30 @@ export function buildMoreActions({
   canTransferRoot, activeGoal, rootTask, rootId, focusedTask,
   canOpenCheckpoints, onOpenCheckpoints, hasRelayReview, onOpenRelayReview,
   conclusionDismissed, onRestoreConclusion,
-  setForkOpen, setTransferOpen, setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
+  setForkOpen, setTransferOpen, setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect,
+  copyResultText, showCopyResult
 }: MoreActionsOptions) {
   const moreActions: ActionMenuItem[] = [
     ...(canOpenCheckpoints && onOpenCheckpoints ? [{
       key: 'checkpoints',
+      group: '执行与恢复',
       label: '检查点…',
       icon: <History size={13} aria-hidden="true" />,
       hint: '回退 / 分叉',
       run: onOpenCheckpoints
     }] : []),
+    ...(canTransferRoot ? [{ key: 'transfer', group: '执行与恢复', label: '转接指定队长…', icon: <ArrowRightLeft size={13} aria-hidden="true" />, hint: '换队长续跑', run: () => setTransferOpen(true) }] : []),
     ...(hasRelayReview && onOpenRelayReview ? [
       {
         key: 'relay-artifacts',
+        group: '执行与恢复',
         label: '阶段成果…',
         icon: <Files size={13} aria-hidden="true" />,
         run: () => onOpenRelayReview('阶段成果')
       },
       {
         key: 'relay-discussion',
+        group: '执行与恢复',
         label: '旁路提问…',
         icon: <MessagesSquare size={13} aria-hidden="true" />,
         run: () => onOpenRelayReview('旁路提问')
@@ -59,20 +67,22 @@ export function buildMoreActions({
     ] : []),
     ...(conclusionDismissed && onRestoreConclusion ? [{
       key: 'restore-conclusion',
+      group: '执行与恢复',
       label: '显示收官汇报',
       icon: <RotateCcw size={13} aria-hidden="true" />,
       run: onRestoreConclusion
     }] : []),
     {
       key: 'fork',
+      group: '协作扩展',
       label: 'Fork 新 Issue…',
       icon: <GitFork size={13} aria-hidden="true" />,
       hint: '横向派生',
       run: () => setForkOpen(true)
     },
-    ...(canTransferRoot ? [{ key: 'transfer', label: '转接指定队长…', icon: <ArrowRightLeft size={13} aria-hidden="true" />, hint: '换队长续跑', run: () => setTransferOpen(true) }] : []),
     {
       key: 'goal',
+      group: '协作扩展',
       label: activeGoal ? '查看目标模式' : '开启目标模式…',
       icon: <Target size={13} aria-hidden="true" />,
       hint: '/goal',
@@ -80,19 +90,29 @@ export function buildMoreActions({
     },
     {
       key: 'meeting',
+      group: '协作扩展',
       label: '召集团队会议…',
       icon: <MessagesSquare size={13} aria-hidden="true" />,
       hint: '/meeting',
       run: () => setMeetingOpen(true)
     },
+    ...(showCopyResult && copyResultText ? [{
+      key: 'copy-result',
+      group: '复制与打开',
+      label: '复制最终结果',
+      icon: <Copy size={13} aria-hidden="true" />,
+      run: copyResultText
+    }] : []),
     {
       key: 'pr',
+      group: '复制与打开',
       label: '复制 PR 说明',
       icon: <Copy size={13} aria-hidden="true" />,
       run: copyPrText
     },
     {
       key: 'copy-prompt',
+      group: '复制与打开',
       label: '复制任务提示词',
       icon: <Copy size={13} aria-hidden="true" />,
       run: () => {
@@ -102,6 +122,7 @@ export function buildMoreActions({
     },
     {
       key: 'duplicate',
+      group: '复制与打开',
       label: '复制为新任务',
       icon: <Copy size={13} aria-hidden="true" />,
       run: async () => {
@@ -116,12 +137,14 @@ export function buildMoreActions({
     },
     ...((previewDirectory(focusedTask) || rootTask.workdir) ? [{
       key: 'open-workdir',
+      group: '复制与打开',
       label: '在文件管理器打开目录',
       icon: <FolderOpen size={13} aria-hidden="true" />,
       run: () => { void bridge.openPath(previewDirectory(focusedTask) || rootTask.workdir) }
     }] : []),
     {
       key: 'delete',
+      group: '危险操作',
       label: '删除此 Issue',
       icon: <Trash2 size={13} aria-hidden="true" />,
       danger: true,

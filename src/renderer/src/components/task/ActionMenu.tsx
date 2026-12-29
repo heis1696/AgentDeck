@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type ReactNode, type RefObject } from 'react'
 import { MoreHorizontal } from 'lucide-react'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isComposingKey } from '../../ui/interaction-center'
@@ -11,6 +11,8 @@ export interface ActionMenuItem {
   hint?: string
   danger?: boolean
   disabled?: boolean
+  /** 分组名；相邻项分组变化时插入分隔线与小标题（同组项须连续排列） */
+  group?: string
   run: () => void
 }
 
@@ -22,15 +24,21 @@ export interface ActionMenuItem {
  * 浮层语义走统一交互层——最上层 Escape 关闭、外点关闭、关闭后焦点归还触发器；
  * 打开时首焦点落在第一个可用动作，↑↓/Home/End 在动作间移动，Enter/Space 触发。
  */
-export function ActionMenu({ items, label = '更多操作', triggerLabel, align = 'right' }: {
+export function ActionMenu({ items, label = '更多操作', triggerLabel, align = 'right', triggerRef: externalTriggerRef }: {
   items: ActionMenuItem[]
   label?: string
   triggerLabel?: string
   align?: 'left' | 'right'
+  /** 同步拿到触发按钮，供宿主在菜单拉起的弹窗关闭后归还焦点 */
+  triggerRef?: RefObject<HTMLButtonElement>
 }) {
   const [open, setOpen] = useState(false)
   const boxRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const setTrigger = useCallback((node: HTMLButtonElement | null) => {
+    triggerRef.current = node
+    if (externalTriggerRef) (externalTriggerRef as MutableRefObject<HTMLButtonElement | null>).current = node
+  }, [externalTriggerRef])
   const firstRef = useRef<HTMLButtonElement | null>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
   useInteractionLayer<HTMLDivElement>({
@@ -72,7 +80,7 @@ export function ActionMenu({ items, label = '更多操作', triggerLabel, align 
   return (
     <div className="action-menu-root" ref={boxRef}>
       <button
-        ref={triggerRef}
+        ref={setTrigger}
         type="button"
         className={`btn detail-btn-ghost action-menu-trigger${open ? ' is-open' : ''}`}
         aria-haspopup="menu"
@@ -85,21 +93,27 @@ export function ActionMenu({ items, label = '更多操作', triggerLabel, align 
       </button>
       {open && (
         <div className={`action-menu-panel${align === 'left' ? ' align-left' : ''}`} role="menu" aria-label={label} onKeyDown={onPanelKeyDown}>
-          {items.map((item, index) => (
-            <button
-              key={item.key}
-              ref={(node) => { itemRefs.current[index] = node; if (index === firstEnabled) firstRef.current = node }}
-              type="button"
-              role="menuitem"
-              className={`action-menu-item${item.danger ? ' is-danger' : ''}`}
-              disabled={item.disabled}
-              onClick={() => { setOpen(false); item.run() }}
-            >
-              <span className="action-menu-icon" aria-hidden="true">{item.icon}</span>
-              <span className="action-menu-label">{item.label}</span>
-              {item.hint && <span className="action-menu-hint">{item.hint}</span>}
-            </button>
-          ))}
+          {items.map((item, index) => {
+            const startsGroup = !!item.group && item.group !== items[index - 1]?.group
+            return (
+              <Fragment key={item.key}>
+                {startsGroup && index > 0 && <div className="action-menu-divider" role="separator" />}
+                {startsGroup && <div className="action-menu-group-label" role="presentation">{item.group}</div>}
+                <button
+                  ref={(node) => { itemRefs.current[index] = node; if (index === firstEnabled) firstRef.current = node }}
+                  type="button"
+                  role="menuitem"
+                  className={`action-menu-item${item.danger ? ' is-danger' : ''}`}
+                  disabled={item.disabled}
+                  onClick={() => { setOpen(false); item.run() }}
+                >
+                  <span className="action-menu-icon" aria-hidden="true">{item.icon}</span>
+                  <span className="action-menu-label">{item.label}</span>
+                  {item.hint && <span className="action-menu-hint">{item.hint}</span>}
+                </button>
+              </Fragment>
+            )
+          })}
         </div>
       )}
     </div>

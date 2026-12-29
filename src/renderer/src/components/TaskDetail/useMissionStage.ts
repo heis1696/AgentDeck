@@ -54,11 +54,11 @@ export function useTreeCollapse({
     }
     return undefined
   }, [relays, rootId, treeOpenByRoot])
-  const treeCollapsed = (viewportWidth <= 960 && narrowTreeCollapsed)
+  const baseTreeCollapsed = (viewportWidth <= 960 && narrowTreeCollapsed)
     ? true
     : !(storedTreeOpen !== undefined ? storedTreeOpen : shouldAutoExpandTree)
 
-  return { hasTopology, treeCollapsed }
+  return { hasTopology, baseTreeCollapsed, treeCollapsed: baseTreeCollapsed }
 }
 
 interface StageFocusOptions {

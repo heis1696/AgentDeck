@@ -885,7 +885,9 @@ html.light .tab.active {
   top: calc(100% + 6px);
   right: 0;
   z-index: 41;
-  min-width: 212px;
+  min-width: 224px;
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
   padding: 4px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -894,6 +896,19 @@ html.light .tab.active {
   animation: bubble-in var(--duration-quick) var(--ease-out) both;
 }
 .action-menu-panel.align-left { left: 0; right: auto; }
+.action-menu-group-label {
+  padding: var(--space-1) 9px;
+  color: var(--text-faint);
+  font: var(--weight-semibold) var(--text-micro) var(--font-ui);
+}
+.action-menu-divider {
+  height: 1px;
+  margin: var(--space-1);
+  background: var(--border-subtle);
+}
+/* 接力胶囊的中/窄屏文案默认隐藏，由顶栏 @container 断点切换 */
+.wb-relay-text-short,
+.wb-relay-text-mini { display: none; }
 .action-menu-item {
   display: flex;
   align-items: center;

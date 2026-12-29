@@ -16,7 +16,9 @@ import { RelayLivePanel } from '../task/RelayLivePanel'
 import { RelayQuickGuidePopover } from '../task/RelayQuickGuidePopover'
 import { deriveRelayLiveSignals } from '../task/relayLiveModel'
 import { ui } from '../../ui/interaction-center'
-import { RightDrawer } from '../task/RightDrawer'
+import { isParkedQueued } from '../../labels'
+import { InspectorRail } from '../task/InspectorRail'
+import { RightDrawer, readSavedDrawerWidth } from '../task/RightDrawer'
 import { TaskComposer } from '../task/TaskComposer'
 import { UserQuestionCard } from '../task/UserQuestionCard'
 import { ConsultStrip } from './ConsultStrip'
@@ -77,11 +79,12 @@ function writeDismissedConclusions(keys: readonly string[]) {
 export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[]; onSelect: (id: string) => void }) {
   const { rootTask, rootId, issueId, dockRootId, familyId, familyKey } = useTaskFamily(task, tasks)
   const {
-    narrowTreeCollapsed, setNarrowTreeCollapsed, lineageOpenSeq, setLineageOpenSeq,
-    drawerTab, setDrawerTab, propsFocus, setPropsFocus, drawerFocusSeq, setDrawerFocusSeq,
-    checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
+    narrowTreeCollapsed, setNarrowTreeCollapsed, autoTreeOverridden, setAutoTreeOverridden,
+    lineageOpenSeq, setLineageOpenSeq, drawerTab, setDrawerTab, propsFocus, setPropsFocus,
+    drawerFocusSeq, setDrawerFocusSeq, checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
+    treeWidth, setTreeWidth, liveTreeWidth, setLiveTreeWidth, drawerWidth, setDrawerWidth,
     filesTriggerRef, splitTriggerRef, relayTriggerRef, notesTriggerRef, propsTriggerRef,
-    checkpointsTriggerRef, quickGuideTriggerRef, lastDrawerTriggerRef, viewportWidth
+    moreMenuTriggerRef, quickGuideTriggerRef, lastDrawerTriggerRef, viewportWidth
   } = useWorkbenchPanels()
   const [relayReviewView, setRelayReviewView] = useState<RelayReviewView | undefined>(undefined)
   const [relayFocusSection, setRelayFocusSection] = useState<{ target: RelayAlertTargetSection; seq: number } | undefined>(undefined)
@@ -101,6 +104,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   } = useTaskDialogs()
   useRootSwitchReset({
     rootId, familyId, renaming, setRenaming, narrowTreeCollapsed, setNarrowTreeCollapsed,
+    autoTreeOverridden, setAutoTreeOverridden,
     drawerTab, setDrawerTab, checkpointsOpen, setCheckpointsOpen, quickGuideOpen, setQuickGuideOpen,
     reportedMeetingRef
   })
@@ -113,7 +117,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const { agents, skills } = useAgentRoster()
   const { relays, handoffSuccessor, forkParent, forkedChildren, relayStage, totalStages, relaySessionIndex, relayHandoffCount, totalSessions, isLastRelay } = useTaskLineage(rootTask, rootId, tasks, onSelect)
   const { tree, treeNodes } = useMissionTree(rootTask, tasks, councils, attachedMeetings, consults)
-  const { hasTopology, treeCollapsed } = useTreeCollapse({
+  const { hasTopology, baseTreeCollapsed } = useTreeCollapse({
     rootId, tree, relays, forkParent, forkedChildren, activeGoal, viewportWidth, narrowTreeCollapsed
   })
   const {
@@ -128,6 +132,42 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const relaySignals = useMemo(() => deriveRelayLiveSignals(rootTask, rootId, tasks), [rootId, rootTask, tasks])
   const showRelayTab = focusedNodeId === rootId && relaySignals.showRelayLive
   const relayBadgeTone: 'err' | 'warn' | 'live' | null = relaySignals.urgentTone ?? (relaySignals.executionLive ? 'live' : null)
+  const effectiveDrawerTab = drawerTab === 'relay' && !showRelayTab ? null : drawerTab
+  if (drawerTab === 'relay' && !showRelayTab) setDrawerTab(null)
+  // 抽屉关闭时把预算宽复位回持久化偏好，避免上一次宽屏缩放残留的临时宽导致下次挂载先收起再展开（P2 #3）
+  if (effectiveDrawerTab === null) {
+    if (autoTreeOverridden) setAutoTreeOverridden(false)
+    const saved = readSavedDrawerWidth()
+    if (drawerWidth !== saved) setDrawerWidth(saved)
+  }
+  const drawerBudgetWidth = effectiveDrawerTab === null ? readSavedDrawerWidth() : drawerWidth
+  // 双侧栏空间协调：并排态（>1160px）展开右抽屉后若舞台 < 560px，临时收起左树、关抽屉自动恢复（不篡改用户偏好）
+  const autoTreeCollapsed = effectiveDrawerTab !== null
+    && viewportWidth > 1160
+    && !baseTreeCollapsed
+    && !autoTreeOverridden
+    && (viewportWidth - 56 - 44 - treeWidth - drawerBudgetWidth) < 560
+  const treeCollapsed = baseTreeCollapsed || autoTreeCollapsed
+  const handleOverrideAutoTreeCollapse = useCallback(() => {
+    setAutoTreeOverridden(true)
+  }, [setAutoTreeOverridden])
+  const handleTreeWidthChange = useCallback((nextWidth: number, dragging: boolean) => {
+    setLiveTreeWidth(nextWidth)
+    if (!dragging) setTreeWidth(nextWidth)
+  }, [setLiveTreeWidth, setTreeWidth])
+  // 保持 lastDrawerTriggerRef 始终指向当前激活检视轨页签，保证任意途径（分屏/箭头切换/快捷键）打开抽屉后 Esc 精准归焦（P1 #5）
+  if (effectiveDrawerTab !== null) {
+    const activeTrigger = effectiveDrawerTab === 'files'
+      ? filesTriggerRef.current
+      : effectiveDrawerTab === 'split'
+        ? splitTriggerRef.current
+        : effectiveDrawerTab === 'relay'
+          ? relayTriggerRef.current
+          : effectiveDrawerTab === 'notes'
+            ? notesTriggerRef.current
+            : propsTriggerRef.current
+    if (activeTrigger) lastDrawerTriggerRef.current = activeTrigger
+  }
   const canOpenCheckpoints = focusedNodeId === rootId && Boolean(issueId) && !rootTask.goalId && !rootTask.parentTaskId && !rootTask.suppressIssue
     && !rootTask.meetingId && !rootTask.officeAgentId && !rootTask.automationId && !handoffSuccessor && hasCheckpointCapability()
   const conclusionKey = showRelayEndBanner
@@ -166,7 +206,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     filesTriggerRef, splitTriggerRef, relayTriggerRef, notesTriggerRef, propsTriggerRef, lastDrawerTriggerRef
   })
   const { handleToggleTree, handleFocusNode, handleRelayPillClick: baseRelayPillClick, handleMeetingReport } = useStageNavigation({
-    rootId, relays, treeCollapsed, viewportWidth, setDrawerTab, setNarrowTreeCollapsed,
+    rootId, relays, treeCollapsed, baseTreeCollapsed, autoTreeCollapsed,
+    onOverrideAutoTreeCollapse: handleOverrideAutoTreeCollapse,
+    viewportWidth, setDrawerTab, setNarrowTreeCollapsed,
     setLineageOpenSeq, setMeetingOpen, meetingOpenRef, reportedMeetingRef
   })
   const handleRelayPillClick = useCallback(() => {
@@ -210,7 +252,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [lastDrawerTriggerRef, relayTriggerRef, setDrawerFocusSeq, setDrawerTab, setNarrowTreeCollapsed, viewportWidth])
 
-  // 失去挂载资格时主动清理对应浮层/抽屉打开状态，防止条件恢复时旧弹层自行重开
+  // 失去挂载资格时主动清理对应浮层打开状态，防止条件恢复时旧弹层自行重开
   const canQuickGuide = showRelayTab && relaySignals.guideTargets.length > 0
   if (!canQuickGuide && quickGuideOpen) setQuickGuideOpen(false)
   if (!canOpenCheckpoints && checkpointsOpen) {
@@ -218,8 +260,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     clearOpenAt()
   }
   if ((!progress || focusedNodeId !== rootId) && relayReviewView !== undefined) setRelayReviewView(undefined)
-  if (drawerTab === 'relay' && !showRelayTab) setDrawerTab(null)
-  const effectiveDrawerTab = drawerTab === 'relay' && !showRelayTab ? null : drawerTab
   const {
     bannerBusy, handleMarkIssueDone, recheckReviewState, handleRelayNext, handleCheckRemaining,
     handleRelayFromContext, handleFocusComposer
@@ -245,12 +285,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     focusedNode, focusedNodeId, focusedTask, rootTask, rootId, activeCouncil, activeConsult, activeMeeting,
     handoffSuccessor, currentIntegration, turns
   })
+  const primaryIsCopyResult = !(focusedNodeId === 'goal' || activeCouncil || activeConsult || activeMeeting)
+    && !isParkedQueued(focusedTask)
+    && focusedTask.status !== 'running'
+    && focusedTask.status !== 'failed'
+    && focusedTask.status !== 'cancelled'
+    && Boolean(focusedTask.result)
   const moreActions = buildMoreActions({
     canTransferRoot, activeGoal, rootTask, rootId, focusedTask,
     canOpenCheckpoints, onOpenCheckpoints: handleOpenCheckpoints,
     hasRelayReview: Boolean(progress) && focusedNodeId === rootId,
     onOpenRelayReview: handleOpenRelayReview,
     conclusionDismissed, onRestoreConclusion: handleRestoreConclusion,
+    copyResultText, showCopyResult: Boolean(focusedTask.result) && !primaryIsCopyResult,
     setForkOpen, setTransferOpen, setGoalCreateOpen, setMeetingOpen, handleFocusNode, copyPrText, onSelect
   })
   const { statusLabel, statusTone } = deriveStageStatus({
@@ -295,6 +342,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         onOpenFiles={onOpenFilesDrawer}
         onOpenMeeting={onOpenMeetingModal}
         onOpenFork={onOpenForkModal}
+        drawerVisibleWidth={effectiveDrawerTab !== null && viewportWidth > 1160 ? drawerBudgetWidth : 0}
+        onWidthChange={handleTreeWidthChange}
       />
 
       <div className="wb-stage">
@@ -315,18 +364,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           />
 
           <StageActions
-            canTransferRoot={canTransferRoot} setTransferOpen={setTransferOpen} focusedNodeId={focusedNodeId}
-            activeCouncil={activeCouncil} activeConsult={activeConsult} activeMeeting={activeMeeting}
-            focusedTask={focusedTask} handleStartTask={handleStartTask} interruptBusy={interruptBusy}
-            setInterruptOpen={setInterruptOpen} stopRootTask={stopRootTask} handleRetryTask={handleRetryTask}
-            copyResultText={copyResultText} canOpenCheckpoints={canOpenCheckpoints}
-            checkpointsOpen={checkpointsOpen} checkpointsTriggerRef={checkpointsTriggerRef}
-            onOpenCheckpoints={handleOpenCheckpoints} showRelayTab={showRelayTab}
-            relayTriggerRef={relayTriggerRef} relayBadgeCount={relaySignals.urgentCount}
-            relayBadgeTone={relayBadgeTone} filesTriggerRef={filesTriggerRef} drawerTab={effectiveDrawerTab}
-            openDrawer={openDrawer} diffTotal={diffTotal} splitTriggerRef={splitTriggerRef}
-            dockCount={dockCount} propsTriggerRef={propsTriggerRef} notesTriggerRef={notesTriggerRef}
-            familyNotes={familyNotes} moreActions={moreActions}
+            focusedNodeId={focusedNodeId}
+            activeCouncil={activeCouncil}
+            activeConsult={activeConsult}
+            activeMeeting={activeMeeting}
+            focusedTask={focusedTask}
+            handleStartTask={handleStartTask}
+            interruptBusy={interruptBusy}
+            setInterruptOpen={setInterruptOpen}
+            stopRootTask={stopRootTask}
+            handleRetryTask={handleRetryTask}
+            copyResultText={copyResultText}
+            moreActions={moreActions}
+            moreMenuTriggerRef={moreMenuTriggerRef}
           />
         </header>
 
@@ -345,6 +395,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             handleFocusNode={handleFocusNode}
             focusedConsults={focusedConsults}
             runningConsult={runningConsult}
+            activeConsults={activeConsults}
+            pinnedSplitId={pinnedSplitId}
+            cancellingConsultIds={cancellingConsultIds}
+            onCancelConsult={handleCancelConsult}
             pinConsultSplit={pinConsultSplit}
             agentName={focusedAgentName}
             bgWait={bgWait}
@@ -379,7 +433,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           />
         )}
 
-        {showTaskContext && activeConsults.length > 0 && (
+        {showTaskContext && activeConsults.length > 0 && !showRunRail && (
           <ConsultStrip
             focusedConsults={activeConsults} pinnedSplitId={pinnedSplitId} pinConsultSplit={pinConsultSplit}
             cancellingConsultIds={cancellingConsultIds} handleCancelConsult={handleCancelConsult}
@@ -542,6 +596,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           showRelayTab={showRelayTab}
           relayBadgeCount={relaySignals.urgentCount}
           relayBadgeTone={relayBadgeTone}
+          hideTabs
+          treeVisibleWidth={treeCollapsed ? 0 : liveTreeWidth}
+          onWidthChange={setDrawerWidth}
           relayContent={showRelayTab ? (
             <RelayLivePanel
               variant="drawer"
@@ -559,13 +616,31 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         />
       )}
 
+      <InspectorRail
+        drawerTab={effectiveDrawerTab}
+        showRelayTab={showRelayTab}
+        diffTotal={diffTotal}
+        dockCount={dockCount}
+        relayBadgeCount={relaySignals.urgentCount}
+        relayBadgeTone={relayBadgeTone}
+        familyNotesCount={familyNotes.length}
+        focusTabSeq={drawerFocusSeq}
+        filesTriggerRef={filesTriggerRef}
+        splitTriggerRef={splitTriggerRef}
+        relayTriggerRef={relayTriggerRef}
+        propsTriggerRef={propsTriggerRef}
+        notesTriggerRef={notesTriggerRef}
+        onToggleDrawer={openDrawer}
+        onSwitchDrawer={switchDrawerFromInside}
+      />
+
       {canOpenCheckpoints && (
         <CheckpointsPanel
           key={JSON.stringify([rootId, rootTask.runId, rootTask.status])}
           variant="dialog"
           open={checkpointsOpen}
           onClose={handleCloseCheckpoints}
-          restoreFocusRef={checkpointsTriggerRef}
+          restoreFocusRef={moreMenuTriggerRef}
           taskId={rootId}
           onSelect={onSelect}
           onRefresh={refreshEvents}

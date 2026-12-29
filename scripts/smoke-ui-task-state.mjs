@@ -116,7 +116,7 @@ async function mount(status = 'done', workers = [], beforeRender) {
   await act(async () => { await sleep(30) })
 }
 async function unmount() {
-  await act(async () => { reactRoot.unmount(); reactRoot = null })
+  if (reactRoot) await act(async () => { reactRoot.unmount(); reactRoot = null })
   ui.reset()
 }
 async function openTask(id) {
@@ -614,7 +614,7 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
 {
   const prevCheckpoints = window.agentdeck.checkpoints
   const prevRelayCmd = window.agentdeck.tasks.relayCommand
-  const prevConsultList = window.agentdeck.consult?.list
+  const prevConsults = window.agentdeck.consults
   const relayCommands = []
   const cpPoint = { id: 'cp-1', kind: 'turn', label: '第 2 轮前', throughSeq: 2, sourceTaskId: 'taskA', stage: 1, stageTaskId: 'taskA', sessionIndex: 1 }
   window.agentdeck.checkpoints = {
@@ -629,16 +629,24 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     { seq: 5, ts: 5, kind: 'user', text: 'Q3' }, { seq: 6, ts: 6, kind: 'text', text: 'A3' }
   ]
   try {
-    // 1) 普通多轮对话：无交接摘要、无内联检查点、无施工控制条，点顶栏检查点弹出居中 Dialog
+    // 1) 普通多轮对话：无交接摘要、无内联检查点、无施工控制条，经分组「更多」菜单打开检查点居中弹窗且关闭归还焦点
     await mount('done', [], () => bridge.setEvents('taskA', FOUR_TURNS))
     await openTask('taskA')
     ok(!byQuery('.wb-handoff-brief'), '普通多轮对话（>2 轮）不再在顶部常驻「交接摘要」条')
     ok(!byQuery('.checkpoints-panel'), '检查点未打开时零 DOM 占高')
     ok(!byQuery('.wb-stage > .relay-live'), '主舞台顶部无常驻 RelayLivePanel')
     ok(!byQuery('.wb-relay-alert-strip'), '常态下无紧急提示条')
-    await click(byQuery('.wb-cp-trigger'))
+    ok(!byQuery('.wb-cp-trigger'), '顶栏不再平铺独立「检查点」按钮（已收进分组更多菜单）')
+    ok(!!byQuery('.wb-inspector-rail [role="tablist"][aria-orientation="vertical"]'), '右侧 44px 垂直检视轨挂载到位')
+    const moreBtn = byQuery('.wb-stage-actions .action-menu-trigger')
+    await focus(moreBtn)
+    await click(moreBtn)
+    const groupLabels = [...container.querySelectorAll('.action-menu-group-label')].map((el) => el.textContent.trim())
+    ok(groupLabels.includes('执行与恢复') && groupLabels.includes('协作扩展') && groupLabels.includes('复制与打开') && groupLabels.includes('危险操作'),
+      `更多菜单按 4 个分组渲染（实测 ${groupLabels.join(' / ')}）`)
+    await click([...container.querySelectorAll('.action-menu-item')].find((el) => el.textContent.includes('检查点')))
     await act(async () => { await sleep(15) })
-    ok(!!byQuery('.checkpoints-overlay .checkpoints-dialog[role="dialog"]'), '点击顶栏「检查点」打开独立居中弹窗')
+    ok(!!byQuery('.checkpoints-overlay .checkpoints-dialog[role="dialog"]'), '经更多菜单「检查点…」打开独立居中弹窗')
     // P1 #2：模态打开期间 Ctrl+1..6 不得在模态上方偷开背景抽屉
     await act(async () => {
       window.dispatchEvent(new window.KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true }))
@@ -648,6 +656,7 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     ok(!byQuery('#wb-right-drawer'), '检查点模态打开时 Ctrl+1/6 不得在模态上方打开抽屉')
     await click(byQuery('button[aria-label="关闭检查点"]'))
     ok(!byQuery('.checkpoints-dialog'), '关闭检查点弹窗后彻底卸载')
+    ok(active() === moreBtn, '关闭检查点弹窗后焦点归还顶栏「更多」菜单触发器')
     // P1 #1：回合回退 → 关闭 → 再次回合回退必须正常重新打开
     await click(rewindButtons()[0])
     await act(async () => { await sleep(15) })
@@ -658,6 +667,19 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     await act(async () => { await sleep(15) })
     ok(!!byQuery('.checkpoints-dialog'), '关闭后第二次点击回合回退仍能正常打开检查点弹窗')
     await click(byQuery('button[aria-label="关闭检查点"]'))
+    await unmount()
+
+    // 1b) 互斥主动作：运行中（含旧结果）顶栏只展示「停止」，「复制最终结果」自动退入更多菜单
+    await mount('running', [], () => {
+      const t = bridge.store.tasks.find((item) => item.id === 'taskA')
+      t.result = '上一轮的阶段成果'
+    })
+    await openTask('taskA')
+    const primaryButtons = [...container.querySelectorAll('.wb-stage-actions .wb-primary-act')]
+    ok(primaryButtons.length === 1 && primaryButtons[0].textContent.includes('停止'), '运行态顶栏右半仅渲染唯一主动作「停止」')
+    await click(byQuery('.wb-stage-actions .action-menu-trigger'))
+    ok([...container.querySelectorAll('.action-menu-item')].some((el) => el.textContent.includes('复制最终结果')),
+      '主动作非复制结果但存在结果时，更多菜单自动提供「复制最终结果」')
     await unmount()
 
     // P0：已结束普通 Issue 仅二级后代队员存在未核实外部操作，必须保留告警条与「施工」核实入口
@@ -723,12 +745,31 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     ok(!!byQuery('#wb-right-drawer .relay-live.is-drawer') && byQuery('#wb-right-drawer').textContent.includes('分阶段施工'), '施工抽屉内合并展示了原施工简报与控制面')
     await unmount()
 
-    // 3) 专项咨询条：已结束不占行，运行中仍展示
-    if (window.agentdeck.consult) {
-      let consultState = 'done'
-      window.agentdeck.consult.list = async () => [{
+    // 3) 专项咨询去重融合：已结束不占行；运行态合并进 RunRail（去重、≥2 条浮层互斥/Esc归焦/选分屏自动收起、真实触发停止、同挂载 2→1→0）；非运行态独立 ConsultStrip
+    const cancelledConsultIds = []
+    let consultItems = []
+    const consultUpdateListeners = new Set()
+    const consultDeleteListeners = new Set()
+    const pushConsultUpdate = (item) => act(async () => {
+      for (const fn of consultUpdateListeners) fn(item)
+      await sleep(15)
+    })
+    window.agentdeck.consults = {
+      list: async () => consultItems,
+      get: async (id) => consultItems.find((item) => item.id === id) ?? null,
+      cancel: async (id) => { cancelledConsultIds.push(id); return { ok: true } },
+      onUpdated: (fn) => { consultUpdateListeners.add(fn); return () => consultUpdateListeners.delete(fn) },
+      onDeleted: (fn) => { consultDeleteListeners.add(fn); return () => consultDeleteListeners.delete(fn) },
+      onConfirmRequest: () => () => {},
+      onConfirmClosed: () => () => {},
+      listPending: async () => [],
+      resolveConfirm: async () => ({ ok: true }),
+      pauseConfirm: async () => ({ ok: true })
+    }
+    try {
+      consultItems = [{
         id: 'cns-1', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人',
-        status: consultState, reason: '设计复核', rounds: [{ round: 1, prompt: '问', answer: '答', createdAt: 1 }], createdAt: 1
+        status: 'done', reason: '设计复核', rounds: [{ round: 1, prompt: '问', answer: '答', createdAt: 1 }], createdAt: 1
       }]
       await mount('done')
       await openTask('taskA')
@@ -736,12 +777,63 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
       ok(!byQuery('.wb-consult-strip'), '已结束的专项咨询不再在顶部常驻整行条')
       await unmount()
 
-      consultState = 'running'
+      // 同一次挂载验证：重复 ID 去重 + 2 条咨询展开浮层 + 诊断互斥 + 从浮层内部 Esc 精准归焦触发器（P1 #4）+ 点选分屏自动关闭咨询浮层（P1 #3）+ 触发独立停止 + 同挂载 2→1→0 实时演化
+      consultItems = [
+        { id: 'cns-1', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人', status: 'running', reason: '方案 A', rounds: [], createdAt: 1 },
+        { id: 'cns-1', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人', status: 'running', reason: '重复记录', rounds: [], createdAt: 1 },
+        { id: 'cns-2', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a2', targetAgentName: 'Claude大小姐', status: 'pending_confirm', reason: '方案 B', rounds: [], createdAt: 2 }
+      ]
       await mount('running')
       await openTask('taskA')
       await act(async () => { await sleep(15) })
-      ok(!!byQuery('.wb-consult-strip'), '进行中的专项咨询保留顶部轻量提示条以便随时中止')
+      const multiBtn = byQuery('.wb-run-rail .run-consult-chip.is-summary')
+      ok(!!multiBtn && multiBtn.textContent.includes('2 项咨询') && !byQuery('.wb-consult-strip'), '重复 ID 去重后按 2 条活跃咨询折叠为「2 项咨询」入口且无重复 ConsultStrip')
+      // 先聚焦追问框再打开咨询浮层并进入列表项按 Esc：必须归焦到「2 项咨询」按钮而非追问框（P1 #4）
+      await focus(followBox())
+      await click(multiBtn)
+      ok(!!byQuery('.rt-consult-popover') && container.querySelectorAll('.rt-consult-popover .run-consult-stop').length === 2, '展开多条咨询浮层且列出 2 条独立中止按钮')
+      // 与诊断浮层互斥：打开诊断自动关闭咨询浮层
+      await click(byQuery('.run-rail-trigger'))
+      ok(!!byQuery('.rt-diag-popover') && !byQuery('.rt-consult-popover'), '打开诊断浮层时自动收起咨询列表浮层')
+      await click(multiBtn)
+      ok(!!byQuery('.rt-consult-popover') && !byQuery('.rt-diag-popover'), '重新打开咨询浮层时自动收起诊断浮层')
+      const firstConsultItem = byQuery('.rt-consult-popover-item')
+      await focus(firstConsultItem)
+      await keyOn(firstConsultItem, 'Escape')
+      ok(!byQuery('.rt-consult-popover') && active() === multiBtn, '从咨询浮层内部按 Esc 关闭并精准归焦到触发按钮（不跳回输入框）')
+      // 点选列表项分屏：自动收起咨询浮层并展开分屏抽屉（P1 #3）
+      await click(multiBtn)
+      await click(byQuery('.rt-consult-popover-item'))
+      ok(!byQuery('.rt-consult-popover') && !!byQuery('#wb-right-drawer') && byQuery('#wb-drawer-tab-split')?.getAttribute('aria-selected') === 'true',
+        '点选多条咨询进入分屏时同步收起咨询列表并打开分屏抽屉')
+      await click(byQuery('.wb-drawer-close'))
+      // 点击咨询列表中的独立停止按钮
+      await click(multiBtn)
+      await click(byQuery('.rt-consult-popover .run-consult-stop[aria-label="停止咨询 Astra大人"]'))
+      ok(cancelledConsultIds.includes('cns-1'), '点击咨询独立中止按钮真实触发 consults.cancel(cns-1)')
+      // 同挂载 2 → 1：cns-1 结束后多条浮层自动收起、转为单条内联芯片 + 独立停止
+      await pushConsultUpdate({ id: 'cns-1', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人', status: 'cancelled', reason: '方案 A', rounds: [], createdAt: 1 })
+      ok(!byQuery('.rt-consult-popover') && !byQuery('.wb-consult-strip') && !!byQuery('.wb-run-rail .run-consult-chip') && !!byQuery('.wb-run-rail .run-consult-stop[aria-label="停止咨询 Claude大小姐"]'),
+        '同挂载 2→1 实时演化：多条浮层自动收起并切回单条内联咨询芯片与独立停止按钮')
+      await click(byQuery('.wb-run-rail .run-consult-stop[aria-label="停止咨询 Claude大小姐"]'))
+      ok(cancelledConsultIds.includes('cns-2'), '单条内联咨询独立停止按钮真实触发 consults.cancel(cns-2)')
+      // 同挂载 1 → 0：cns-2 结束后咨询芯片彻底消失
+      await pushConsultUpdate({ id: 'cns-2', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a2', targetAgentName: 'Claude大小姐', status: 'cancelled', reason: '方案 B', rounds: [], createdAt: 2 })
+      ok(!byQuery('.wb-run-rail .run-consult-chip') && !byQuery('.wb-consult-strip'), '同挂载 1→0 实时演化：全部咨询结束后不再占用 RunRail 或独立横条')
       await unmount()
+
+      consultItems = [{
+        id: 'cns-3', parentTaskId: 'taskA', familyKey: 'taskA', targetAgentId: 'a1', targetAgentName: 'Astra大人',
+        status: 'running', reason: '收尾复核', rounds: [], createdAt: 3
+      }]
+      await mount('done')
+      await openTask('taskA')
+      await act(async () => { await sleep(15) })
+      ok(!!byQuery('.wb-consult-strip .wb-consult-strip-inner'), '无 RunRail 时独立 ConsultStrip 保留渲染并包在对齐轨道内')
+      await unmount()
+    } finally {
+      if (prevConsults === undefined) delete window.agentdeck.consults
+      else window.agentdeck.consults = prevConsults
     }
 
     // 4) 多阶段收官汇报：支持单行折叠、× 彻底隐藏（含宿主留白）及点击顶栏接力胶囊恢复
@@ -763,7 +855,8 @@ section('顶栏减负：零常驻叠层、检查点居中弹窗、悬浮追加�
     else window.agentdeck.checkpoints = prevCheckpoints
     if (prevRelayCmd === undefined) delete window.agentdeck.tasks.relayCommand
     else window.agentdeck.tasks.relayCommand = prevRelayCmd
-    if (window.agentdeck.consult && prevConsultList) window.agentdeck.consult.list = prevConsultList
+    if (prevConsults === undefined) delete window.agentdeck.consults
+    else window.agentdeck.consults = prevConsults
     await unmount()
   }
 }
@@ -878,7 +971,7 @@ section('右侧抽屉：二次点击同一触发器关闭、Escape 关闭并把�
   await focus(trigger())
   await click(trigger())
   ok(!!propsDrawer(), '第一次点击打开右侧抽屉')
-  ok(trigger()?.getAttribute('aria-expanded') === 'true' && trigger()?.getAttribute('aria-controls') === 'wb-right-drawer', '打开时 aria-expanded=true 且 aria-controls 指向抽屉本体')
+  ok(trigger()?.getAttribute('aria-expanded') === 'true' && trigger()?.getAttribute('aria-controls') === 'wb-drawer-tabpanel', '打开时 aria-expanded=true 且 aria-controls 指向抽屉内容面板')
 
   await click(trigger())
   ok(!propsDrawer(), '第二次点击同一个触发器关闭抽屉')

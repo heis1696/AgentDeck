@@ -224,13 +224,15 @@ const failedRootTask = {
   eventCount: 0
 }
 await act(async () => reactRoot.render(h(TaskDetail, { task: failedRootTask, tasks: [failedRootTask], onSelect() {} })))
-assert.ok(button('转接队长'), 'TaskDetail header must render 转接队长 button')
+assert.ok(!button('转接队长'), 'TaskDetail header must no longer clutter the top bar with a standalone 转接队长 button')
+assert.ok(button('重试'), 'failed TaskDetail header keeps single primary CTA 重试')
 assert.ok(button('转接其他队长…'), 'TaskDetail error banner must render 转接其他队长… button')
 assert.ok(app.textContent.includes('队长转接'), 'TaskDetail handoff brief must show 队长转接 tag')
 assert.ok(app.textContent.includes('交接上下文包'), 'TaskDetail handoff brief must render 交接上下文包 section')
 assert.ok(app.textContent.includes('自动打包内容段'), 'TaskDetail handoff brief must render handoff packet content')
-// Open ActionMenu and verify 转接指定队长… menuitem exists
+// Open grouped ActionMenu and verify 转接指定队长… menuitem exists under 执行与恢复
 await click(app.querySelector('.action-menu-trigger'))
+assert.ok([...app.querySelectorAll('.action-menu-group-label')].some((g) => g.textContent?.includes('执行与恢复')), 'grouped ActionMenu must render 执行与恢复 section')
 assert.ok([...app.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes('转接指定队长…')), 'TaskDetail ActionMenu must include 转接指定队长…')
 // Clicking error-banner button opens TransferIssueModal
 await click(button('转接其他队长…'))
@@ -257,7 +259,9 @@ const setViewport = async (width) => {
   })
 }
 const treeCollapsed = () => app.querySelector('.wb-mission-tree')?.getAttribute('aria-hidden') === 'true'
-const activeDrawerTab = () => app.querySelector('#wb-right-drawer [role="tab"][aria-selected="true"]')?.id
+const activeDrawerTab = () => (app.querySelector('#wb-right-drawer')
+  ? app.querySelector('.wb-inspector-rail [role="tab"][aria-selected="true"]')?.id
+  : undefined)
 const assertRelayPreferences = (open) => {
   for (const relay of [relayFirst, relaySecond, relayThird, relayFourth]) {
     assert.equal(ui.getState().treeOpenByRoot[relay.id], open, `${relay.id} tree preference must be ${open}`)
@@ -285,7 +289,7 @@ await renderRelay(unrelatedTask)
 assert.equal(activeDrawerTab(), undefined, 'switching to another Issue family must close the drawer')
 assert.equal(treeCollapsed(), false, 'switching families must reset the temporary narrow collapse')
 
-await setViewport(1280)
+await setViewport(1440)
 await renderRelay(relayThird)
 await act(async () => {
   ui.setTreeOpen(relayFirst.id, true)
@@ -332,6 +336,57 @@ await renderRelay(unrelatedTask)
 await click(app.querySelector('.wb-tree-toggle'))
 assert.equal(ui.getState().treeOpenByRoot[unrelatedTask.id], false, 'single-stage toggle should keep its original behavior')
 assertRelayPreferences(true)
+
+// 5. Dual-sidebar auto-coordination at 1280px: opening drawer temporarily collapses tree without mutating saved preference, closing drawer restores it
+await setViewport(1280)
+await act(async () => { ui.setTreeOpen(relayFirst.id, true) })
+await renderRelay(relayFirst)
+assert.equal(treeCollapsed(), false, '1280px with drawer closed: MissionTree stays open')
+await click(app.querySelector('.wb-inspector-rail [title="属性与动态 (Ctrl+3)"]'))
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', '1280px: InspectorRail opens props drawer')
+assert.equal(treeCollapsed(), true, '1280px: opening drawer auto-collapses MissionTree when remaining stage < 560px')
+assert.equal(ui.getState().treeOpenByRoot[relayFirst.id], true, 'auto-collapse must not overwrite saved treeOpenByRoot preference')
+await click(app.querySelector('.wb-tree-toggle'))
+assert.equal(treeCollapsed(), false, '1280px: manual tree toggle temporarily overrides auto-collapse while drawer stays open')
+assert.equal(ui.getState().treeOpenByRoot[relayFirst.id], true, 'manual override of auto-collapse keeps saved preference intact')
+await click(app.querySelector('.wb-drawer-close'))
+assert.equal(activeDrawerTab(), undefined, '1280px: closing drawer succeeds')
+assert.equal(treeCollapsed(), false, '1280px: closing drawer restores MissionTree')
+await click(app.querySelector('.wb-inspector-rail [title="属性与动态 (Ctrl+3)"]'))
+assert.equal(treeCollapsed(), true, '1280px: reopening drawer re-applies auto-collapse after override cleared on close')
+await click(app.querySelector('.wb-drawer-close'))
+assert.equal(treeCollapsed(), false, '1280px: closing drawer again automatically restores MissionTree')
+
+// 6. P1 #1 & #2: co-clamping when dragging tree wide at 1280px, and overlay drawer width preservation at 980px
+await act(async () => {
+  localStorage.setItem('agentdeck:drawer-width', '460')
+  localStorage.setItem('agentdeck:mission-tree-width', '500')
+})
+await setViewport(1280)
+await act(async () => { ui.setTreeOpen(relayFirst.id, true) })
+await renderRelay(unrelatedTask)
+await renderRelay(relayFirst)
+await click(app.querySelector('.wb-inspector-rail [title="属性与动态 (Ctrl+3)"]'))
+await click(app.querySelector('.wb-tree-toggle'))
+const treeEl = app.querySelector('.wb-mission-tree')
+const drawerEl = app.querySelector('#wb-right-drawer')
+const treeW = parseInt(treeEl?.style.width || '0', 10)
+const drawerW = parseInt(drawerEl?.style.width || '0', 10)
+assert.ok(1280 - 56 - 44 - treeW - drawerW >= 420, `1280px dual-sidebar co-clamp keeps stage >= 420px (tree=${treeW}, drawer=${drawerW})`)
+await click(app.querySelector('.wb-drawer-close'))
+
+// Overlay mode (980px): opening drawer uses overlay cap (560px), not desktop side-by-side cap (320px), and never overwrites saved preference
+await setViewport(980)
+await renderRelay(relayFirst)
+await click(app.querySelector('.wb-inspector-rail [title="属性与动态 (Ctrl+3)"]'))
+const overlayW = parseInt(app.querySelector('#wb-right-drawer')?.style.width || '0', 10)
+assert.equal(overlayW, 460, `980px overlay drawer preserves preferred 460px instead of shrinking to 320px (got ${overlayW})`)
+assert.equal(localStorage.getItem('agentdeck:drawer-width'), '460', 'overlay clamp must not corrupt saved drawer width preference')
+await click(app.querySelector('.wb-drawer-close'))
+await act(async () => {
+  localStorage.removeItem('agentdeck:drawer-width')
+  localStorage.removeItem('agentdeck:mission-tree-width')
+})
 
 await act(async () => { reactRoot.render(null); ui.reset() })
 const autoFirst = { ...relayFirst, id: 'auto-1', issueId: 'iss_auto', title: '自动接力第一棒' }

@@ -41,6 +41,14 @@ export function useDrawerControls({
   }, [viewportWidth])
 
   const switchDrawerFromInside = useCallback((next: DrawerTab) => {
+    const triggerMap: Record<DrawerTab, HTMLButtonElement | null> = {
+      files: filesTriggerRef.current,
+      split: splitTriggerRef.current,
+      relay: relayTriggerRef.current,
+      notes: notesTriggerRef.current,
+      props: propsTriggerRef.current
+    }
+    if (triggerMap[next]) lastDrawerTriggerRef.current = triggerMap[next]
     setDrawerTab(next)
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [viewportWidth])

@@ -27,6 +27,10 @@ export interface MissionTreeProps {
   onOpenFiles?: () => void
   onOpenMeeting?: () => void
   onOpenFork?: () => void
+  /** 并排桌面态当前右侧抽屉宽度（0 表示未开或浮层态），用于防止左树拖宽把中央舞台压碎 */
+  drawerVisibleWidth?: number
+  /** 初始挂载、窗口缩放或拖拽变化时通知当前左树宽度与是否正在拖拽 */
+  onWidthChange?: (width: number, dragging: boolean) => void
 }
 
 function nodeStatusDot(status: string): string {
@@ -40,8 +44,15 @@ function nodeStatusDot(status: string): string {
 const TREE_WIDTH_KEY = 'agentdeck:mission-tree-width'
 const MIN_WIDTH = 210
 const DEFAULT_WIDTH = 264
-const maxTreeWidth = () => Math.max(240, Math.min(540, Math.floor(window.innerWidth * 0.42)))
-const clampTreeWidth = (value: number) => Math.max(MIN_WIDTH, Math.min(maxTreeWidth(), value))
+const maxTreeWidth = (drawerVisibleWidth = 0) => {
+  const base = Math.max(240, Math.min(540, Math.floor(window.innerWidth * 0.42)))
+  if (drawerVisibleWidth > 0 && window.innerWidth > 1160) {
+    // 并排态双侧栏共存时预留左轨 56 + 右轨 44 + 右抽屉最小宽 320 + 舞台最小宽 420
+    return Math.max(MIN_WIDTH, Math.min(base, window.innerWidth - 56 - 44 - Math.min(drawerVisibleWidth, 320) - 420))
+  }
+  return base
+}
+const clampTreeWidth = (value: number, drawerVisibleWidth = 0) => Math.max(MIN_WIDTH, Math.min(maxTreeWidth(drawerVisibleWidth), value))
 function saveTreeWidth(value: number) {
   try { localStorage.setItem(TREE_WIDTH_KEY, String(value)) } catch { /* storage may be unavailable */ }
 }
@@ -67,7 +78,9 @@ export const MissionTree = memo(function MissionTree({
   onOpenGoalCreate,
   onOpenFiles,
   onOpenMeeting,
-  onOpenFork
+  onOpenFork,
+  drawerVisibleWidth = 0,
+  onWidthChange
 }: MissionTreeProps) {
   // 谱系默认折叠，避免窄左树常态占用过多纵向空间；外部点击顶栏接力胶囊时自动展开
   const [lineageOpen, setLineageOpen] = useState(false)
@@ -84,8 +97,19 @@ export const MissionTree = memo(function MissionTree({
   })
   const [resizing, setResizing] = useState(false)
   const drag = useRef<{ pointerId: number; startX: number; startWidth: number; nextWidth: number; frame: number | null } | null>(null)
+  const drawerVisibleWidthRef = useRef(drawerVisibleWidth)
+  drawerVisibleWidthRef.current = drawerVisibleWidth
+  const onWidthChangeRef = useRef(onWidthChange)
+  onWidthChangeRef.current = onWidthChange
   useEffect(() => {
-    const onResize = () => setWidth((value) => clampTreeWidth(value))
+    onWidthChangeRef.current?.(width, resizing)
+  }, [resizing, width])
+  // 并排态右抽屉展开或窗口变窄时，若左树超出剩余预算则临时钳制（不覆写用户持久化偏好）
+  useEffect(() => {
+    setWidth((value) => clampTreeWidth(value, drawerVisibleWidth))
+  }, [drawerVisibleWidth])
+  useEffect(() => {
+    const onResize = () => setWidth((value) => clampTreeWidth(value, drawerVisibleWidthRef.current))
     window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('resize', onResize)
@@ -473,7 +497,7 @@ export const MissionTree = memo(function MissionTree({
       ) : null}
       {!collapsed && <div className="wb-tree-splitter" role="separator" tabIndex={0}
         aria-orientation="vertical" aria-label="拖动调整执行拓扑宽度"
-        aria-valuemin={MIN_WIDTH} aria-valuemax={maxTreeWidth()} aria-valuenow={width}
+        aria-valuemin={MIN_WIDTH} aria-valuemax={maxTreeWidth(drawerVisibleWidth)} aria-valuenow={width}
         onPointerDown={(event) => {
           if (event.button !== 0) return
           event.currentTarget.setPointerCapture(event.pointerId)
@@ -483,7 +507,7 @@ export const MissionTree = memo(function MissionTree({
         onPointerMove={(event) => {
           const current = drag.current
           if (!current || current.pointerId !== event.pointerId) return
-          current.nextWidth = clampTreeWidth(current.startWidth + event.clientX - current.startX)
+          current.nextWidth = clampTreeWidth(current.startWidth + event.clientX - current.startX, drawerVisibleWidthRef.current)
           if (current.frame === null) current.frame = requestAnimationFrame(() => {
             current.frame = null
             setWidth(current.nextWidth)
@@ -506,10 +530,10 @@ export const MissionTree = memo(function MissionTree({
         onKeyDown={(event) => {
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
           event.preventDefault()
-          const next = clampTreeWidth(width + (event.key === 'ArrowLeft' ? -10 : 10))
+          const next = clampTreeWidth(width + (event.key === 'ArrowLeft' ? -10 : 10), drawerVisibleWidthRef.current)
           setWidth(next); saveTreeWidth(next)
         }}
-        onDoubleClick={() => { const next = clampTreeWidth(DEFAULT_WIDTH); setWidth(next); saveTreeWidth(next) }}
+        onDoubleClick={() => { const next = clampTreeWidth(DEFAULT_WIDTH, drawerVisibleWidthRef.current); setWidth(next); saveTreeWidth(next) }}
       />}
     </aside>
   )

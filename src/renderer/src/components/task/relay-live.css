@@ -641,7 +641,7 @@
   border-bottom: 1px solid var(--border-subtle);
   background: var(--status-failed-bg);
   color: var(--status-failed-fg);
-  padding: 5px 32px 5px 46px;
+  padding: 5px var(--lane-gutter, 40px);
 }
 
 .wb-relay-alert-strip.is-warn {
@@ -655,6 +655,7 @@
 }
 
 .wb-relay-alert-inner {
+  width: 100%;
   max-width: var(--chat-reading-max);
   margin-inline: auto;
   display: flex;
@@ -713,8 +714,8 @@
 .wb-quick-guide-popover {
   position: absolute;
   top: calc(100% + 6px);
-  right: max(20px, calc(50% - 440px));
-  width: min(440px, calc(100% - 32px));
+  right: max(var(--lane-gutter, 40px), calc(50% - var(--chat-reading-max, 820px) / 2));
+  width: min(440px, calc(100% - var(--lane-gutter, 40px) * 2));
   z-index: 42;
   padding: var(--space-3) 14px;
   border: 1px solid var(--border-strong);
@@ -812,23 +813,4 @@
 .wb-quick-guide-hint {
   color: var(--text-faint);
   font-size: var(--text-micro);
-}
-
-@media (max-width: 1040px) {
-  .wb-relay-alert-strip {
-    padding-left: var(--space-6);
-    padding-right: var(--space-5);
-  }
-}
-
-@media (max-width: 700px) {
-  .wb-relay-alert-strip {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-
-  .wb-quick-guide-popover {
-    right: 14px;
-    width: calc(100% - 28px);
-  }
 }

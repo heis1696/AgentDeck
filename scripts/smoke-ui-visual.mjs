@@ -188,7 +188,12 @@ if (process.argv.includes('--serve')) {
         await page.evaluate(() => { for (let i = 0; i < 8; i++) window.__visual.ui.dock.close(`overflow-${i}`, { rootId: 'visual-0' }) })
         await page.evaluate(() => window.__visual.ui.dock.close('preview-file', { rootId: 'visual-0' }))
         await closeDrawer()
-        check(await page.locator('.wb-stage').evaluate((el) => Math.abs(el.getBoundingClientRect().right - el.closest('.wb-shell').getBoundingClientRect().right) < 1), `${width}/${theme}: closing the drawer restores the full stage width`)
+        check(await page.locator('.wb-stage').evaluate((el) => {
+          const rail = el.closest('.wb-shell').querySelector('.wb-inspector-rail')
+          const stageRight = el.getBoundingClientRect().right
+          const railRect = rail.getBoundingClientRect()
+          return Math.abs(stageRight - railRect.left) < 1 && Math.abs(railRect.width - 44) < 1
+        }), `${width}/${theme}: closing the drawer restores stage width flush to 44px InspectorRail`)
       }
     }
     await page.setViewportSize({ width: 1440, height: 900 })
@@ -421,6 +426,90 @@ if (process.argv.includes('--serve')) {
     const promptAfter = await page.locator('.wb-stage-body .bubble.user').evaluate((bubble) => bubble.getBoundingClientRect().top)
     check(Math.abs(promptBefore - promptAfter - 180) <= 2, 'Scrolling long responses moves the user bubble by the full scroll distance', { promptBefore, promptAfter })
     await page.screenshot({ path: path.join(shots, '980-dark-user-bubble-scroll.png') })
+
+    // —— 顶栏重设计与统一阅读轨道几何校验（1440 / 1280 / 1160 / 980） ——
+    await page.evaluate(() => {
+      const { mock, ui } = window.__visual
+      const root = mock.store.tasks.find((task) => task.id === 'visual-0')
+      root.status = 'running'
+      root.continuousRelay = true
+      root.relayConclusion = { status: 'all_done', summary: '多阶段施工已全部完工', completedPhases: ['阶段 1', '阶段 2'], declaredAt: Date.now() }
+      mock.fireTaskUpdated('visual-0')
+      ui.setTreeOpen('visual-0', true)
+    })
+    for (const width of [1440, 1280, 1160, 980]) {
+      await page.setViewportSize({ width, height: width >= 1280 ? 900 : 620 })
+      await page.waitForTimeout(120)
+      const laneMetrics = await page.evaluate(() => {
+        const head = document.querySelector('.wb-stage-head')
+        const title = document.querySelector('.wb-stage-title')
+        const rail = document.querySelector('.wb-inspector-rail')
+        const railLabels = [...document.querySelectorAll('.wb-inspector-rail .wb-rail-tab-label')]
+        const runInner = document.querySelector('.wb-run-rail-inner')
+        const turn = document.querySelector('.wb-stage-body .log.chat > .turn')
+        const composer = document.querySelector('.wb-stage-compose .followup')
+        const rect = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 } }
+        return {
+          headOverflow: head ? head.scrollWidth - head.clientWidth : 99,
+          headHeight: head ? Math.round(head.getBoundingClientRect().height) : 99,
+          titleWidth: title ? Math.round(title.getBoundingClientRect().width) : 0,
+          railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0,
+          visibleRailLabels: railLabels.filter((el) => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0).length,
+          runInner: rect(runInner),
+          turn: rect(turn),
+          composer: rect(composer)
+        }
+      })
+      check(laneMetrics.headOverflow <= 1 && laneMetrics.headHeight <= 52, `${width}: stage header stays single-line with zero horizontal overflow`, laneMetrics)
+      check(laneMetrics.titleWidth >= 96, `${width}: stage title preserves legible width >= 96px`, laneMetrics)
+      check(laneMetrics.railWidth === 44 && laneMetrics.visibleRailLabels >= 4, `${width}: 44px InspectorRail keeps visible 2-char labels`, laneMetrics)
+      check(Boolean(laneMetrics.runInner && laneMetrics.turn && laneMetrics.composer), `${width}: RunRail, chat turn, and composer all mounted for lane alignment check`, laneMetrics)
+      if (laneMetrics.runInner && laneMetrics.turn && laneMetrics.composer) {
+        const leftSpread = Math.max(laneMetrics.runInner.left, laneMetrics.turn.left, laneMetrics.composer.left) - Math.min(laneMetrics.runInner.left, laneMetrics.turn.left, laneMetrics.composer.left)
+        const rightSpread = Math.max(laneMetrics.runInner.right, laneMetrics.turn.right, laneMetrics.composer.right) - Math.min(laneMetrics.runInner.right, laneMetrics.turn.right, laneMetrics.composer.right)
+        check(leftSpread <= 2 && rightSpread <= 2, `${width}: RunRail, chat turns, and composer align on the unified reading lane (<=2px)`, { leftSpread, rightSpread, ...laneMetrics })
+      }
+    }
+    // 1280px 双侧栏协调实测：展开右抽屉自动临时收起左树、关闭抽屉自动还原
+    await page.setViewportSize({ width: 1280, height: 820 })
+    await page.waitForTimeout(120)
+    await page.evaluate(() => window.__visual.ui.setTreeOpen('visual-0', true))
+    await page.waitForTimeout(120)
+    await openPropsDrawer()
+    await page.waitForTimeout(120)
+    const coord1280 = await page.evaluate(() => ({
+      treeHidden: document.querySelector('.wb-mission-tree')?.getAttribute('aria-hidden') === 'true',
+      stageWidth: Math.round(document.querySelector('.wb-stage')?.getBoundingClientRect().width ?? 0),
+      hasDrawerTitle: Boolean(document.querySelector('#wb-right-drawer .wb-drawer-title')),
+      hasDuplicateTabs: Boolean(document.querySelector('#wb-right-drawer .wb-drawer-tabs'))
+    }))
+    check(coord1280.treeHidden && coord1280.stageWidth >= 680 && coord1280.hasDrawerTitle && !coord1280.hasDuplicateTabs, '1280px: opening drawer auto-collapses MissionTree and uses deduplicated drawer title bar', coord1280)
+    await page.screenshot({ path: path.join(shots, '1280-dark-auto-tree-collapse.png') })
+    await closeDrawer()
+    await page.waitForTimeout(120)
+    const restored1280 = await page.evaluate(() => {
+      const tree = document.querySelector('.wb-mission-tree')
+      return {
+        ariaHidden: tree?.getAttribute('aria-hidden') ?? null,
+        width: Math.round(tree?.getBoundingClientRect().width ?? 0)
+      }
+    })
+    check(restored1280.ariaHidden !== 'true' && restored1280.width >= 200, '1280px: closing drawer automatically restores MissionTree', restored1280)
+    // 1160px 浮层态：抽屉贴靠 44px 右轨左侧且右轨不被遮罩覆盖
+    await page.setViewportSize({ width: 1160, height: 820 })
+    await page.waitForTimeout(120)
+    await openPropsDrawer()
+    await page.waitForTimeout(120)
+    const overlay1160 = await page.evaluate(() => {
+      const drawer = document.querySelector('#wb-right-drawer').getBoundingClientRect()
+      const rail = document.querySelector('.wb-inspector-rail').getBoundingClientRect()
+      const filesBtn = document.querySelector('#wb-drawer-tab-files')
+      const br = filesBtn.getBoundingClientRect()
+      const hitRail = filesBtn.contains(document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2))
+      return { gap: Math.abs(drawer.right - rail.left), hitRail }
+    })
+    check(overlay1160.gap <= 1 && overlay1160.hitRail, '1160px overlay: drawer docks flush left of InspectorRail and rail stays clickable above scrim', overlay1160)
+    await closeDrawer()
 
     // —— 五套主题 × 深浅：看板与设置页确认 skin 生效、无横向溢出、无页面错误 ——
     await page.setViewportSize({ width: 1440, height: 900 })
