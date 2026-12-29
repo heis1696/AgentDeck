@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 完善第二批（交互式变基 / 冲突预检 / 变基进度）视觉基准</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button,select,input{font:inherit;color:var(--text)}
+button{background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+button.ghost{background:transparent;border-color:transparent}button.danger{color:var(--status-failed-fg)}
+button:disabled{opacity:.5;cursor:default}
+h2{font-size:13px;margin:0 0 8px;color:var(--text-dim);font-weight:600}
+section{margin:16px 18px}.panel{border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.end{margin-left:auto}.dim{color:var(--text-dim)}.faint{color:var(--text-faint)}
+.mono,code,pre{font:12px/1.6 Consolas,"Cascadia Mono",monospace}
+.stage{background:color-mix(in srgb,var(--bg-inset) 70%,var(--bg));padding:28px;display:flex;gap:36px;align-items:flex-start;flex-wrap:wrap}
+/* ---------- 弹窗骨架（与 gw-dialog 同规格：宽 560、圆角 10、内边距 14/16） ---------- */
+.dlg{width:560px;border:1px solid var(--border);border-radius:10px;background:var(--bg-raised);padding:14px 16px;box-shadow:0 14px 40px rgba(0,0,0,.28);position:relative}
+.dlg.narrow{width:440px}
+.dlg-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}.dlg-head b{font-size:14px}.dlg-head .x{margin-left:auto}
+.dlg-sub{color:var(--text-dim);margin:0 0 12px}.dlg-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.field{display:grid;grid-template-columns:72px 1fr;gap:6px 10px;align-items:center;margin:6px 0}
+select,input[type=text]{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;min-width:0}
+/* ---------- 交互式变基计划表 ---------- */
+.onto{display:grid;grid-template-columns:88px 1fr;gap:10px;align-items:start;margin:0 0 12px}
+.onto-box{display:flex;align-items:center;gap:8px;padding:6px 10px;border:1px dashed var(--border);border-radius:6px;background:var(--bg)}
+.sha{color:var(--text-dim)}.sha.b{color:var(--accent);font-weight:600}
+.plan{border:1px solid var(--border);border-radius:8px;overflow:hidden}.plan table{width:100%;border-collapse:collapse}
+.plan th{font-size:12px;font-weight:600;color:var(--text-faint);text-align:left;padding:6px 10px;background:var(--bg-inset);border-bottom:1px solid var(--border)}
+.plan td{padding:5px 10px;border-bottom:1px solid var(--border);vertical-align:middle;height:36px}.plan tr:last-child td{border-bottom:0}
+.plan tr[data-action=drop] .subject{text-decoration:line-through;color:var(--text-faint)}
+.plan tr.fixup-target td{box-shadow:inset 3px 0 0 color-mix(in srgb,var(--accent) 35%,transparent)}
+.act{appearance:none;border:1px solid var(--border);border-radius:6px;background:var(--bg-raised);padding:2px 22px 2px 8px;font-size:12px;cursor:pointer;
+  background-image:linear-gradient(45deg,transparent 50%,var(--text-faint) 50%),linear-gradient(135deg,var(--text-faint) 50%,transparent 50%);
+  background-position:calc(100% - 12px) 55%,calc(100% - 8px) 55%;background-size:4px 4px;background-repeat:no-repeat}
+.act[data-value=pick]{color:var(--text)}
+.act[data-value=squash]{color:var(--accent);border-color:var(--accent)}
+.act[data-value=fixup]{color:var(--accent);background-color:var(--accent-soft);border-color:transparent}
+.act[data-value=reword]{color:var(--status-warning-fg,var(--status-pending-fg,var(--accent)));border-color:currentColor}
+.act[data-value=drop]{color:var(--status-failed-fg);border-color:color-mix(in srgb,var(--status-failed-fg) 45%,transparent)}
+.subject{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.subject .msg{color:var(--text-faint)}
+.reword-box{width:100%;min-height:52px;resize:vertical;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px 8px}
+.updown{display:inline-flex;gap:2px}.updown button{padding:1px 6px;border-radius:4px;line-height:1}
+.check{display:flex;gap:8px;align-items:flex-start;margin:10px 0 0;padding:8px 10px;border-radius:6px;background:var(--bg)}
+.check input{margin-top:3px;accent-color:var(--accent)}.check small{display:block;color:var(--text-faint)}
+.warn{display:flex;gap:8px;align-items:flex-start;margin:10px 0 0;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--text-dim);
+  background:color-mix(in srgb,var(--status-failed-fg) 8%,transparent);box-shadow:inset 3px 0 0 color-mix(in srgb,var(--status-failed-fg) 55%,transparent)}
+.warn i{color:var(--status-failed-fg);font-style:normal;flex:none}
+.tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;background:var(--accent-soft);color:var(--accent);font-size:11px;vertical-align:1px}
+/* ---------- 合并 / 变基前冲突预检 ---------- */
+.pre{margin:10px 0 0;padding:8px 10px;border-radius:6px;font-size:12px;display:flex;gap:8px;align-items:flex-start}
+.pre.conflict{background:color-mix(in srgb,var(--status-failed-fg) 9%,transparent);box-shadow:inset 3px 0 0 var(--status-failed-fg)}
+.pre.clean{background:color-mix(in srgb,var(--status-success-fg,var(--tok-diff-add-fg)) 9%,transparent);box-shadow:inset 3px 0 0 var(--status-success-fg,var(--tok-diff-add-fg))}
+.pre.unknown{background:var(--bg-inset);box-shadow:inset 3px 0 0 var(--border-strong)}
+.pre i{font-style:normal;flex:none}.pre.conflict i{color:var(--status-failed-fg)}.pre.clean i{color:var(--status-success-fg,var(--tok-diff-add-fg))}
+.pre ul{margin:4px 0 0;padding-left:18px;color:var(--text-dim)}.pre ul li{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.opt{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.opt label{display:flex;gap:6px;align-items:center;padding:5px 8px;border:1px solid var(--border);border-radius:6px;cursor:pointer}
+.opt label:has(input:checked){border-color:var(--accent);background:var(--bg-selected)}.opt input{accent-color:var(--accent)}
+/* ---------- 提交图右键菜单 ---------- */
+.menu{width:340px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.mi{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:6px;padding:5px 10px}.mi:hover{background:var(--bg-hover)}
+.mi small{display:block;color:var(--text-faint)}.mi.new{box-shadow:inset 2px 0 0 var(--accent)}.mi.dangerous{color:var(--status-failed-fg)}.mi.dangerous small{color:var(--text-faint)}
+.hr{height:1px;margin:4px 6px;background:var(--border)}
+/* ---------- 冲突横幅 · 变基进度 ---------- */
+.banner{border:1px solid var(--border);border-left:3px solid var(--status-failed-fg);border-radius:8px;background:var(--bg-raised);padding:10px 14px}
+.banner.clean{border-left-color:var(--accent)}
+.banner h3{margin:0 0 6px;font-size:13px;display:flex;gap:8px;align-items:center}.banner h3 i{color:var(--status-failed-fg);font-style:normal}
+.prog{display:flex;align-items:center;gap:10px;margin:4px 0 8px}.bar{flex:1;height:6px;border-radius:3px;background:var(--bg-inset);overflow:hidden}
+.bar span{display:block;height:100%;width:43%;background:var(--accent);border-radius:3px}
+.steps{display:flex;gap:4px}.steps b{flex:1;text-align:center;font-weight:500;font-size:11px;padding:2px 0;border-radius:3px;background:var(--bg-inset);color:var(--text-faint)}
+.steps b.done{background:var(--accent-soft);color:var(--accent)}.steps b.now{background:color-mix(in srgb,var(--status-failed-fg) 18%,transparent);color:var(--status-failed-fg);font-weight:600}
+.legend{display:flex;gap:14px;padding:6px 12px;font-size:12px;color:var(--text-dim)}
+</style>
+
+<h2 style="margin:16px 18px 0">A · 交互式变基计划弹窗（RebasePlanDialog，宽 560）</h2>
+<section class="panel"><div class="stage">
+  <div class="dlg" role="dialog" aria-labelledby="rb-title">
+    <div class="dlg-head"><b id="rb-title">交互式变基</b><span class="tag">新</span><button class="ghost x" aria-label="关闭">✕</button></div>
+    <p class="dlg-sub">把 <b class="mono">main</b> 上「<span class="sha mono">a1b2c3d</span> 之后」的 5 个提交重放到下面的提交上。历史会被改写。</p>
+    <div class="onto">
+      <span class="faint" style="padding-top:7px">重放到</span>
+      <div class="onto-box"><span class="sha b mono">3f2e1d</span><span>修复登录超时</span><span class="faint">· origin/main</span></div>
+    </div>
+    <div class="plan" role="table" aria-label="待重排的提交">
+      <table>
+        <thead><tr><th style="width:96px">动作</th><th>提交（从新到旧）</th><th style="width:52px">顺序</th></tr></thead>
+        <tbody>
+          <tr data-action="pick"><td><select class="act" data-value="pick" aria-label="提交 e4f5a6 的动作"><option>pick</option><option>squash</option><option>fixup</option><option>reword</option><option>drop</option></select></td>
+            <td><span class="sha mono">e4f5a6</span> <span class="subject">调整超时为 180s</span></td>
+            <td><span class="updown"><button disabled aria-label="上移">▲</button><button aria-label="下移">▼</button></span></td></tr>
+          <tr data-action="fixup" class="fixup-target"><td><select class="act" data-value="fixup" aria-label="提交 d3c4b5 的动作"><option>pick</option><option>squash</option><option selected>fixup</option><option>reword</option><option>drop</option></select></td>
+            <td><span class="sha mono">d3c4b5</span> <span class="subject"><span class="msg">fixup! </span>调整超时为 180s</span></td>
+            <td><span class="updown"><button aria-label="上移">▲</button><button aria-label="下移">▼</button></span></td></tr>
+          <tr data-action="reword"><td><select class="act" data-value="reword" aria-label="提交 c2b3a4 的动作"><option>pick</option><option>squash</option><option>fixup</option><option selected>reword</option><option>drop</option></select></td>
+            <td><span class="sha mono">c2b3a4</span> <span class="subject">wip</span><textarea class="reword-box mono" aria-label="新的提交说明">修正重试计数：仅在超时后累加
+
+并在日志里带上上一次的等待时长。</textarea></td>
+            <td><span class="updown"><button aria-label="上移">▲</button><button aria-label="下移">▼</button></span></td></tr>
+          <tr data-action="drop"><td><select class="act" data-value="drop" aria-label="提交 b1a2f3 的动作"><option>pick</option><option>squash</option><option>fixup</option><option>reword</option><option selected>drop</option></select></td>
+            <td><span class="sha mono">b1a2f3</span> <span class="subject">临时调试日志</span></td>
+            <td><span class="updown"><button aria-label="上移">▲</button><button aria-label="下移">▼</button></span></td></tr>
+          <tr data-action="squash"><td><select class="act" data-value="squash" aria-label="提交 a0f1e2 的动作"><option>pick</option><option selected>squash</option><option>fixup</option><option>reword</option><option>drop</option></select></td>
+            <td><span class="sha mono">a0f1e2</span> <span class="subject">添加重试</span></td>
+            <td><span class="updown"><button aria-label="上移">▲</button><button disabled aria-label="下移">▼</button></span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <label class="check"><input type="checkbox" checked> <span>同步移动下游分支<small>变基后把指向这些提交的本地分支一起移过去（--update-refs）：feat/login、fix/retry</small></span></label>
+    <div class="warn"><i>⚠</i><span>1 个合并提交会被展平为普通提交。历史改写后，普通推送会被拒绝，需要用「同步 → 强制推送（带保护）」。</span></div>
+    <div class="dlg-foot"><span class="faint end">共 5 个提交，重写后 3 个</span><button>取消</button><button class="primary">开始变基</button></div>
+  </div>
+
+  <div style="max-width:420px">
+    <h2>提交图右键菜单新增两项</h2>
+    <div class="menu" role="menu">
+      <button class="mi new">从此提交开始交互式变基…<small>重排、合并、改写这之后的提交（Rebase -i）</small></button>
+      <button class="mi new">为此提交创建修补提交<small>把当前暂存的改动记为 fixup! 提交，变基时自动并进去</small></button>
+      <div class="hr"></div>
+      <button class="mi">拣选到当前分支</button>
+      <button class="mi">撤销此提交（新建还原提交）</button>
+      <button class="mi dangerous">重置当前分支到此提交…</button>
+    </div>
+    <p class="faint" style="margin-top:8px">「从此提交开始交互式变基」仅在提交位于当前分支、且 HEAD 与工作区干净时可用；对话框里的提交清单来自主进程 <code class="mono">rebasePlan</code>（git 自动生成的 todo，含 fixup!/squash! 的自动排序）。</p>
+  </div>
+</div></section>
+
+<h2>变基进行中的冲突横幅（ConflictBanner · 第 i / n 个）</h2>
+<section class="panel">
+  <div class="stage" style="flex-direction:column;gap:16px">
+    <div class="banner" style="width:640px" role="region" aria-label="冲突处理">
+      <h3><i>⚠</i>变基停在第 3 / 5 个提交：<span class="mono">c2b3a4</span> wip</h3>
+      <div class="prog"><div class="bar"><span></span></div><span class="dim mono">3 / 5</span></div>
+      <div class="steps"><b class="done">a0f1e2 添加重试</b><b class="done">b1a2f3 已丢弃</b><b class="now">c2b3a4 wip</b><b>e4f5a6</b><b>d3c4b5 fixup</b></div>
+      <div class="row" style="margin-top:10px"><span class="dim">重放到 <span class="sha mono">3f2e1d</span> · 2 个文件冲突</span><span class="end"></span>
+        <button class="ghost">派 Agent 解决</button><button>解决后继续</button><button class="danger">放弃变基</button></div>
+    </div>
+    <div class="banner clean" style="width:640px">
+      <h3>✓ 变基进行中<span class="tag">常规进度</span></h3>
+      <div class="prog"><div class="bar"><span style="width:80%"></span></div><span class="dim mono">4 / 5</span></div>
+      <div class="dim" style="font-size:12px">顶栏操作进度条同步显示「正在重放第 4 / 5 个提交」；变基无冲突时横幅不出现，只在进度标签里体现。</div>
+    </div>
+  </div>
+</section>
+
+<h2>B · 合并 / 变基 / 拉取前的冲突预检（merge-preview 只读通道）</h2>
+<section class="panel"><div class="stage">
+  <div class="dlg narrow" role="dialog" aria-labelledby="mg-title">
+    <div class="dlg-head"><b id="mg-title">合并分支</b><button class="ghost x" aria-label="关闭">✕</button></div>
+    <div class="field"><span class="faint">来源</span><select style="width:100%"><option>feat/login</option><option>origin/feat/retry</option></select></div>
+    <div class="field"><span class="faint">合并到</span><span class="mono">main</span></div>
+    <div class="field"><span class="faint">合并方式</span><span class="opt">
+      <label><input type="radio" name="mm" checked>普通合并</label><label><input type="radio" name="mm">不快进</label><label><input type="radio" name="mm">仅快进</label></span></div>
+    <div class="pre conflict" role="status"><i>⚠</i><span>预检：合并会在 2 个文件产生冲突
+      <ul><li class="mono">src/main/git-ui/sync.ts</li><li class="mono">src/shared/git-ui.ts</li></ul>
+      仍要合并的话，冲突可以手工解决，也可以在冲突区派 Agent 处理。</span></div>
+    <div class="dlg-foot"><button>取消</button><button class="primary">仍然合并</button></div>
+  </div>
+
+  <div style="display:flex;flex-direction:column;gap:14px;max-width:440px">
+    <div class="dlg narrow">
+      <div class="dlg-head"><b>变基分支</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub" style="margin-bottom:4px">将 <span class="mono">main</span> 变基到 <span class="mono">origin/main</span>，将重写提交历史。</p>
+      <div class="pre conflict"><i>⚠</i><span>预检：变基过程中可能在 1 个文件产生冲突<ul><li class="mono">src/main/index.ts</li></ul>逐个提交重放时才会知道确切位置。</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">仍然变基</button></div>
+    </div>
+    <div class="dlg narrow">
+      <div class="dlg-head"><b>拉取远端更新</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <p class="dlg-sub" style="margin-bottom:4px">本地与远端分叉：本地领先 2、落后 3。</p>
+      <div class="pre clean"><i>✓</i><span>预检：可以干净合并，预计新增 3 个提交</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">拉取</button></div>
+    </div>
+    <div class="dlg narrow">
+      <div class="dlg-head"><b>合并分支</b><button class="ghost x" aria-label="关闭">✕</button></div>
+      <div class="pre unknown"><i>?</i><span>预检：无法可靠模拟（仓库包含合并属性 .gitattributes）。将直接执行合并，出现冲突时再处理。</span></div>
+      <div class="dlg-foot"><button>取消</button><button class="primary">合并</button></div>
+    </div>
+  </div>
+</div>
+<div class="legend">outcome 取值：<b>clean</b> 绿条 · <b>conflict</b> 红条并列出文件 · <b>unknown</b> 灰条给原因 · <b>merged</b>（来源已合入，直接提示无需合并）· <b>up-to-date</b>（仅变基模式：当前分支已包含来源，无需变基）</div>
+</section>

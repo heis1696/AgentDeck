@@ -399,13 +399,13 @@ const branchApi = { branchOp: async request => { remember('branchOp', request); 
   await respond(true)
   await waitFor(() => count('branchOp') === 1, '确认后创建分支')
 
-  // 硬重置：主进程返回 overwriteFiles → 列出文件确认 → allowOverwriteUntracked 放行
+  // 硬重置：主进程返回 overwriteFiles + overwriteToken → 列出文件确认 → 带 token 重试放行
   calls.length = 0
   let resetCalls = 0
   const resetApi = { commitOp: async request => {
     remember('commitOp', request)
     resetCalls++
-    if (resetCalls === 1) return { ok: false, code: 'conflict', error: '将覆盖未跟踪文件', overwriteFiles: ['build/out.js', 'tmp/cache.bin'] }
+    if (resetCalls === 1) return { ok: false, code: 'git-failed', error: '将覆盖未跟踪文件', overwriteFiles: ['build/out.js', 'tmp/cache.bin'], overwriteToken: 'a'.repeat(64) }
     return ok({ op: 'reset', summary: '完成' })
   } }
   await render(Harness, { status: cleanStatus, api: resetApi, run: actions.run })
@@ -418,7 +418,34 @@ const branchApi = { branchOp: async request => { remember('branchOp', request); 
   await waitFor(() => !!ui.getState().confirm, 'overwriteFiles 再次确认')
   const overwriteRequest = await respond(true)
   assert.match(`${overwriteRequest.title}${overwriteRequest.body}`, /build\/out\.js/)
-  await waitFor(() => resetCalls === 2 && !!last('commitOp').allowOverwriteUntracked, '确认后带 allowOverwriteUntracked 重试')
+  await waitFor(() => resetCalls === 2, '确认后重试')
+  assert.equal(last('commitOp').allowOverwriteUntracked, true, '重试带 allowOverwriteUntracked')
+  assert.equal(last('commitOp').overwriteToken, 'a'.repeat(64), '重试回传首次返回的清单标识')
+
+  // 清单变化：重试被主进程拒绝并返回新清单 → 重新确认一次 → 带新标识重试成功（最多再确认一次，防死循环）
+  calls.length = 0
+  let reconfirmCalls = 0
+  const reconfirmApi = { commitOp: async request => {
+    remember('commitOp', request)
+    reconfirmCalls++
+    if (reconfirmCalls === 1) return { ok: false, code: 'git-failed', error: '将覆盖未跟踪文件', overwriteFiles: ['old.txt'], overwriteToken: '1'.repeat(64) }
+    if (reconfirmCalls === 2) return { ok: false, code: 'git-failed', error: '待覆盖文件清单已变化，请重新确认', overwriteFiles: ['new.txt'], overwriteToken: '2'.repeat(64) }
+    return ok({ op: 'reset', summary: '完成' })
+  } }
+  await render(Harness, { status: cleanStatus, api: reconfirmApi, run: actions.run })
+  await click(query('#mk-reset'))
+  await waitFor(() => !!query('.gw-input-dialog'), '再开重置弹窗')
+  await click(query('.gw-input-dialog input[type=radio][value=hard]'))
+  await click(button(/^重置$/, query('.gw-input-dialog')))
+  await respond(true)
+  await waitFor(() => !!ui.getState().confirm, '首次覆盖清单确认')
+  const firstList = await respond(true)
+  assert.match(`${firstList.title}${firstList.body}`, /old\.txt/)
+  await waitFor(() => reconfirmCalls === 2 && !!ui.getState().confirm, '清单变化后重新确认')
+  const secondList = await respond(true)
+  assert.match(secondList.title, /清单已变化/, '重新确认提示清单变化')
+  assert.match(`${secondList.title}${secondList.body}`, /new\.txt/)
+  await waitFor(() => reconfirmCalls === 3 && last('commitOp').overwriteToken === '2'.repeat(64), '带新标识重试成功')
 }
 
 // ===== 9) GitFileList：>300 项窗口化渲染，保留多选、方向键与读屏标签 =====

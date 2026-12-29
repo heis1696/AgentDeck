@@ -74,6 +74,10 @@ import type {
   GitStashOpData,
   GitCommitOpInput,
   GitCommitOpData,
+  GitRebasePlanRequest,
+  GitRebasePlanData,
+  GitMergePreviewRequest,
+  GitMergePreviewData,
 } from './types-log'
 import type { GitBlameRequest, GitBlameData } from './blame'
 
@@ -110,6 +114,10 @@ export interface GitUiBridge {
   applyLines?: (input: GitApplyLinesInput) => Promise<GitUiResult<GitApplyLinesData>>
   compareRefs?: (input: GitCompareRefsRequest) => Promise<GitUiResult<GitCompareRefsData>>
   blame?: (input: GitBlameRequest) => Promise<GitUiResult<GitBlameData>>
+  /** 交互式变基计划：git 自动生成的 todo（含 fixup!/squash! 排序），只读 */
+  rebasePlan?: (input: GitRebasePlanRequest) => Promise<GitUiResult<GitRebasePlanData>>
+  /** 合并 / 变基前的只读冲突预检（一次性对象库 merge-tree） */
+  mergePreview?: (input: GitMergePreviewRequest) => Promise<GitUiResult<GitMergePreviewData>>
   fetchAll?: (input: GitFetchAllInput) => Promise<GitUiResult<GitFetchAllData>>
   ignoreFile: (input: GitIgnoreInput) => Promise<GitUiResult<GitIgnoreData>>
   revealFile: (input: GitRevealFileInput) => Promise<GitUiResult<GitRevealFileData>>

@@ -8,7 +8,8 @@ import type {
   GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput,
   GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
-  GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput,
+  GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitMergePreviewData, GitMergePreviewRequest, GitOutputEntry,
+  GitRebasePlanData, GitRebasePlanRequest, GitRevealFileInput,
   GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
@@ -323,9 +324,34 @@ export class GitWorkbenchService implements GitUiBridge {
             throw new GuardError('stale-ref', '当前分支已切换，请刷新后重试')
           }
         }
+        // 写入边界复核：业务预检离真正写入太远，外部 Git 可在其后切换分支或提交；
+        // 在本次操作首个写调用（readOnly: false）前再读一次 HEAD 与分支，之后不重复，只读调用不触发
+        let boundaryChecked = false
         const write: WriteContext = {
           gitDir: ctx.gitDir,
-          git: (args, opts) => runGitStream(ctx.dir, args, { output: this.ports.output, ...opts, repoDir: ctx.repoDir }),
+          git: (args, opts) => {
+            const passthrough = () => runGitStream(ctx.dir, args, { output: this.ports.output, ...opts, repoDir: ctx.repoDir })
+            if (opts?.readOnly !== false || boundaryChecked) return passthrough()
+            boundaryChecked = true
+            if (input.expectedHeadSha === undefined && input.expectedBranch === undefined) return passthrough()
+            return (async () => {
+              const [head, branch] = await Promise.all([
+                input.expectedHeadSha !== undefined ? ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD']) : undefined,
+                input.expectedBranch !== undefined ? ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD']) : undefined
+              ])
+              if (head && input.expectedHeadSha !== undefined) {
+                if ((!head.ok && head.code !== 1) || head.stdout.trim() !== input.expectedHeadSha.toLowerCase()) {
+                  throw new GuardError('stale-ref', 'HEAD 已变化，请刷新后重试')
+                }
+              }
+              if (branch) {
+                if (branch.truncated || (!branch.ok && branch.code !== 1) || (branch.ok ? branch.stdout.trim() : '') !== input.expectedBranch) {
+                  throw new GuardError('stale-ref', '当前分支已切换，请刷新后重试')
+                }
+              }
+              return passthrough()
+            })()
+          },
           trashFile: this.deps.trashItem,
           conflictKind: () => detectConflict(ctx.gitDir),
           output: this.ports.output
@@ -414,10 +440,18 @@ export class GitWorkbenchService implements GitUiBridge {
     return this.write(input, 'stash-op', write => stashOp(write, input))
   }
   commitOp(input: GitCommitOpInput) { return this.write(input, 'commit-op', write => commitOp(write, input)) }
+  // 占位：阶段 2 由 rebase-plan.ts 实现（只读：捕获 git 自动生成的 todo 后立即中止，不留变基现场）
+  rebasePlan(input: GitRebasePlanRequest): Promise<GitUiResult<GitRebasePlanData>> {
+    return this.run(async () => ({ ok: false, code: 'unsupported', error: '交互式变基规划服务不可用' }))
+  }
   applyHunk(input: GitApplyHunkInput) { return this.write(input, 'apply-hunk', write => applyHunk(write, input)) }
   applyLines(input: GitApplyLinesInput) { return this.write(input, 'apply-lines', write => applyLines(write, input)) }
   compareRefs(input: GitCompareRefsRequest) { return this.run(async () => compareRefs(await this.context(input.dir), input)) }
   blame(input: GitBlameRequest) { return this.run(async () => getBlame(await this.context(input.dir), input)) }
+  // 占位：阶段 2 由 merge-preview.ts 实现（只读：一次性对象库 merge-tree，不触碰工作区与索引）
+  mergePreview(input: GitMergePreviewRequest): Promise<GitUiResult<GitMergePreviewData>> {
+    return this.run(async () => ({ ok: false, code: 'unsupported', error: '冲突预检服务不可用' }))
+  }
   fetchAll(input: GitFetchAllInput): Promise<GitUiResult<GitFetchAllData>> {
     const opId = input.opId ?? randomUUID()
     return this.operation(opId, async (signal) => {
@@ -483,7 +517,7 @@ export class GitWorkbenchService implements GitUiBridge {
               trashFile: this.deps.trashItem,
               conflictKind: () => detectConflict(ctx.gitDir)
             }
-            const fetched = await sync(write, { dir: ctx.dir, op: 'fetch' }, signal, ctx.ownership, this.credentials)
+            const fetched = await sync(write, { dir: ctx.dir, op: 'fetch', prune: input.prune }, signal, ctx.ownership, this.credentials)
             if (fetched.ok) {
               const refreshed = await listRepos([ctx]).catch(() => null)
               const repo = refreshed?.ok ? refreshed.data[0] : undefined
@@ -493,6 +527,7 @@ export class GitWorkbenchService implements GitUiBridge {
                 name,
                 ok: true,
                 summary: fetched.data.summary,
+                ...(fetched.data.pruned ? { pruned: fetched.data.pruned } : {}),
                 durationMs: Date.now() - startedAt,
                 ...(repo ? { repo } : {})
               }

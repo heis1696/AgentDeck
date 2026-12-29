@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type CSSProperties } from 'react'
 import { Cherry, Copy, ExternalLink, FileText, FolderSearch, GitBranchPlus, GitCommitHorizontal, GitCompareArrows, History, RotateCcw, ScanSearch, Sparkles, Tag, Undo2, X } from 'lucide-react'
-import { computeCommitLanes } from '../../../../shared/git-ui'
+import { computeCommitLanes, traceCommitLineage } from '../../../../shared/git-ui'
 import type {
-  CommitLaneEdge, CommitLaneRow, GitBranchSummary, GitCommitDetail, GitCommitRef,
+  CommitLaneEdge, CommitLaneRow, CommitLineage, GitBranchSummary, GitCommitDetail, GitCommitRef,
   GitLogCommit, GitUiDiffRequest, GitWorkbenchStatus
 } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
@@ -24,6 +24,7 @@ interface Props {
   onFileHistory?: (path: string) => void
   onCompareRefs?: (baseRef: string, targetRef: string) => void
   onOpenBlame?: (file: string, ref?: string) => void
+  onOpenWorkingTree?: () => void
   focusCommitSha?: string
   pathFilter?: string
   onClearPathFilter?: () => void
@@ -98,33 +99,83 @@ function AuthorMark({ author }: { author: string }) {
   return <i className="gw-author-mark" style={{ '--gw-author': authorTone(author) } as CSSProperties} aria-hidden="true">{[...author.trim()][0]?.toUpperCase() || '?'}</i>
 }
 
-function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean }) {
+function edgeVisualState(highlighted: boolean, hasLineage: boolean) {
+  if (!hasLineage) return { className: undefined, strokeWidth: 2, opacity: undefined }
+  if (highlighted) return { className: 'gw-lane-hi', strokeWidth: 2.5, opacity: undefined }
+  return { className: 'gw-lane-dm', strokeWidth: 2, opacity: 0.26 }
+}
+
+function LaneEdge({ edge, incoming, highlighted, hasLineage }: {
+  edge: CommitLaneEdge
+  incoming: boolean
+  highlighted: boolean
+  hasLineage: boolean
+}) {
   const fromX = laneX(edge.fromCol)
   const toX = laneX(edge.toCol)
   const fromY = incoming ? 0 : ROW_HEIGHT / 2
   const toY = incoming ? ROW_HEIGHT / 2 : ROW_HEIGHT
   const folded = edge.fromCol >= MAX_LANES - 1 && edge.toCol >= MAX_LANES - 1
   const stroke = folded ? 'var(--border-strong)' : `var(--git-lane-${edge.colorIndex})`
-  if (fromX === toX) return <line x1={fromX} y1={fromY} x2={toX} y2={toY} stroke={stroke} strokeWidth="2" />
+  const { className, strokeWidth, opacity } = edgeVisualState(highlighted, hasLineage)
+  if (fromX === toX) {
+    return <line className={className} x1={fromX} y1={fromY} x2={toX} y2={toY}
+      stroke={stroke} strokeWidth={strokeWidth} opacity={opacity} />
+  }
   const middleY = (fromY + toY) / 2
-  return <path d={`M ${fromX} ${fromY} C ${fromX} ${middleY}, ${toX} ${middleY}, ${toX} ${toY}`}
-    fill="none" stroke={stroke} strokeWidth="2" />
+  return <path className={className} d={`M ${fromX} ${fromY} C ${fromX} ${middleY}, ${toX} ${middleY}, ${toX} ${toY}`}
+    fill="none" stroke={stroke} strokeWidth={strokeWidth} opacity={opacity} />
 }
 
-function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number; head: boolean }) {
+function CommitGraph({ lane, rowIndex, width, head, lineage, topUncommitted }: {
+  lane: CommitLaneRow
+  rowIndex: number
+  width: number
+  head: boolean
+  lineage?: CommitLineage
+  topUncommitted?: boolean
+}) {
   const cx = laneX(lane.col)
+  const hasLineage = Boolean(lineage)
+  const nodeActive = !hasLineage || lineage!.rows.has(rowIndex)
+  const inHighlight = lineage?.incoming.get(rowIndex)
+  const outHighlight = lineage?.outgoing.get(rowIndex)
+  const topState = edgeVisualState(nodeActive, hasLineage)
   return <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} aria-hidden="true">
-    {lane.incoming.map((edge, index) => <LaneEdge key={`in-${index}`} edge={edge} incoming />)}
-    {lane.outgoing.map((edge, index) => <LaneEdge key={`out-${index}`} edge={edge} incoming={false} />)}
-    {head && <circle className="gw-head-ring" cx={cx} cy={ROW_HEIGHT / 2} r={7.5}
-      fill="none" stroke={`var(--git-lane-${lane.colorIndex})`} strokeWidth="1.5" opacity="0.45" />}
-    <circle cx={cx} cy={ROW_HEIGHT / 2} r={head ? 4.5 : 4}
-      fill={`var(--git-lane-${lane.colorIndex})`} stroke="var(--bg)" strokeWidth="1.5" />
+    {topUncommitted && <line className={topState.className} x1={laneX(0)} y1={0} x2={laneX(0)} y2={ROW_HEIGHT / 2}
+      stroke="var(--git-lane-0)" strokeWidth={topState.strokeWidth} strokeDasharray="3 3" opacity={topState.opacity} />}
+    {lane.incoming.map((edge, index) => (
+      <LaneEdge key={`in-${index}`} edge={edge} incoming hasLineage={hasLineage} highlighted={Boolean(inHighlight?.has(index))} />
+    ))}
+    {lane.outgoing.map((edge, index) => (
+      <LaneEdge key={`out-${index}`} edge={edge} incoming={false} hasLineage={hasLineage} highlighted={Boolean(outHighlight?.has(index))} />
+    ))}
+    {head && <circle className={nodeActive ? 'gw-head-ring' : 'gw-head-ring gw-lane-dm'} cx={cx} cy={ROW_HEIGHT / 2} r={7.5}
+      fill="none" stroke={`var(--git-lane-${lane.colorIndex})`} strokeWidth="1.5" opacity={nodeActive ? 0.45 : 0.12} />}
+    <circle className={nodeActive ? undefined : 'gw-lane-dm'} cx={cx} cy={ROW_HEIGHT / 2} r={head ? 4.5 : 4}
+      fill={`var(--git-lane-${lane.colorIndex})`} stroke="var(--bg)" strokeWidth="1.5" opacity={nodeActive ? undefined : 0.26} />
+  </svg>
+}
+
+function UncommittedGraph({ width, hasCommits, active, hasLineage }: {
+  width: number
+  hasCommits: boolean
+  active: boolean
+  hasLineage: boolean
+}) {
+  const cx = laneX(0)
+  const edgeState = edgeVisualState(active, hasLineage)
+  return <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} aria-hidden="true">
+    {hasCommits && <line className={edgeState.className} x1={cx} y1={ROW_HEIGHT / 2 + 4.5} x2={cx} y2={ROW_HEIGHT}
+      stroke="var(--git-lane-0)" strokeWidth={edgeState.strokeWidth} strokeDasharray="3 3" opacity={edgeState.opacity} />}
+    <circle className={!hasLineage || active ? undefined : 'gw-lane-dm'} cx={cx} cy={ROW_HEIGHT / 2} r={4.5}
+      fill="var(--bg)" stroke="var(--git-lane-0)" strokeWidth="1.5" strokeDasharray="2.5 2"
+      opacity={!hasLineage || active ? undefined : 0.26} />
   </svg>
 }
 
 export function LogGraphPane({
-  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
+  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, onOpenWorkingTree, focusCommitSha, pathFilter, onClearPathFilter
 }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
@@ -134,6 +185,7 @@ export function LogGraphPane({
   const [revision, setRevision] = useState(0)
   const [log, setLog] = useState<LogState>({ commits: [], nextSkip: 0, hasMore: false, loading: true })
   const [selected, setSelected] = useState('')
+  const [hovered, setHovered] = useState('')
   const [comparePick, setComparePick] = useState<string[]>([])
   const [detail, setDetail] = useState<GitCommitDetail>()
   const [detailError, setDetailError] = useState('')
@@ -188,10 +240,15 @@ export function LogGraphPane({
     }
   }
 
+  const stagedCount = status.staged?.length ?? 0
+  const unstagedCount = (status.unstaged?.length ?? 0) + (status.untracked?.length ?? 0)
+  const showUncommitted = !pathFilter && (stagedCount > 0 || unstagedCount > 0)
+  const pseudoOffset = showUncommitted ? 1 : 0
+
   function scrollCommitIntoView(index: number) {
     const element = listRef.current
     if (!element) return
-    const top = index * ROW_HEIGHT
+    const top = (index + pseudoOffset) * ROW_HEIGHT
     if (top < element.scrollTop) element.scrollTop = top
     else if (top + ROW_HEIGHT > element.scrollTop + element.clientHeight) element.scrollTop = top + ROW_HEIGHT - element.clientHeight
   }
@@ -245,14 +302,15 @@ export function LogGraphPane({
     const idx = log.commits.findIndex(item => item.hash === focusCommitSha)
     if (idx < 0) return
     focusScrollPending.current = false
-    if (listRef.current) listRef.current.scrollTop = Math.max(0, idx * ROW_HEIGHT - ROW_HEIGHT * 3)
-  }, [focusCommitSha, log.commits])
+    if (listRef.current) listRef.current.scrollTop = Math.max(0, (idx + pseudoOffset) * ROW_HEIGHT - ROW_HEIGHT * 3)
+  }, [focusCommitSha, log.commits, pseudoOffset])
 
   // 切换仓库后，旧仓库的预览请求、双提交对比选择与文件筛选都已过期，立即清理，
   // 防止旧 diff 预览残留到新仓库视图上（logFile 由父组件持有，只能经 onPreview 清除）。
   useEffect(() => {
     if (knownDirRef.current === status.dir) return
     knownDirRef.current = status.dir
+    setHovered('')
     setComparePick([])
     previewRef.current(undefined)
     if (pathFilter && onClearPathFilter) onClearPathFilter()
@@ -262,6 +320,7 @@ export function LogGraphPane({
     onSelect()
     logSequence.current++
     loadingRef.current = true
+    setHovered('')
     selectCommit('')
     setLog({ commits: [], nextSkip: 0, hasMore: false, loading: true })
   }
@@ -394,8 +453,20 @@ export function LogGraphPane({
   }
 
   const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
-  const end = Math.min(log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
+  const activeHighlightSha = useMemo(() => {
+    if (hovered && log.commits.some(commit => commit.hash === hovered)) return hovered
+    if (selected && log.commits.some(commit => commit.hash === selected)) return selected
+    return ''
+  }, [hovered, selected, log.commits])
+  const lineage = useMemo(
+    () => (activeHighlightSha ? traceCommitLineage(lanes, activeHighlightSha) : undefined),
+    [lanes, activeHighlightSha]
+  )
+  const vStart = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+  const vEnd = Math.min(pseudoOffset + log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
+  const start = Math.max(0, vStart - pseudoOffset)
+  const end = Math.max(0, vEnd - pseudoOffset)
+  const pseudoGraphWidth = laneX(0) + LANE_START + 4
 
   const copy = copyGitText
 
@@ -511,14 +582,46 @@ export function LogGraphPane({
         <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={() => onCompareRefs(comparePick[0], comparePick[1])}>对比这两次提交</button>
         <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => setComparePick([])}>取消</button>
       </div>}
-      <div className="gw-graph-list" ref={listRef} tabIndex={-1} onKeyDown={handleListKeyDown} onScroll={event => {
+      <div className="gw-graph-list" ref={listRef} tabIndex={-1} onKeyDown={handleListKeyDown} onMouseLeave={() => setHovered('')} onScroll={event => {
         const element = event.currentTarget
         setScrollTop(element.scrollTop)
         if (element.clientHeight > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= ROW_HEIGHT * OVERSCAN) void loadMore()
       }}>
-        <div aria-hidden="true" style={{ height: start * ROW_HEIGHT }} />
+        <div aria-hidden="true" style={{ height: vStart * ROW_HEIGHT }} />
+        {showUncommitted && vStart === 0 && vEnd > 0 && (
+          <div
+            className="gw-commit-row is-pseudo"
+            role="button"
+            tabIndex={0}
+            title="点击切到工作区变更"
+            style={{ height: ROW_HEIGHT, gridTemplateColumns: `${pseudoGraphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
+            onClick={() => onOpenWorkingTree?.()}
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                onOpenWorkingTree?.()
+              }
+            }}
+          >
+            <UncommittedGraph
+              width={pseudoGraphWidth - 4}
+              hasCommits={log.commits.length > 0}
+              active={!lineage || (lanes.length > 0 && lineage.rows.has(0))}
+              hasLineage={Boolean(lineage)}
+            />
+            <div className="gw-commit-msg">
+              {stagedCount > 0 && <span className="gw-ref-chip gw-chip-staged">已暂存 {stagedCount}</span>}
+              {unstagedCount > 0 && <span className="gw-ref-chip gw-chip-unstaged">未暂存 {unstagedCount}</span>}
+              <span className="gw-clip" title="未提交改动">未提交改动</span>
+            </div>
+            <span className="gw-faint gw-clip">工作区</span>
+            <span className="gw-mono gw-faint">—</span>
+            <span className="gw-faint">现在</span>
+          </div>
+        )}
         {log.commits.slice(start, end).map((commit, offset) => {
-          const lane = lanes[start + offset]
+          const rowIndex = start + offset
+          const lane = lanes[rowIndex]
           // 每行只占自己需要的宽度，提交说明紧跟在分支线后面
           const graphWidth = laneX(lane.laneCount - 1) + LANE_START + 4
           const isSelected = commit.hash === selected
@@ -527,13 +630,15 @@ export function LogGraphPane({
           return <div key={commit.hash} data-sha={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}`}
             role="button" tabIndex={0} aria-pressed={isSelected || isComparePicked}
             style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
+            onMouseEnter={() => setHovered(commit.hash)}
+            onMouseLeave={() => setHovered(current => (current === commit.hash ? '' : current))}
             onClick={event => chooseCommit(commit.hash, event.ctrlKey || event.metaKey)} onKeyDown={event => {
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash, event.ctrlKey || event.metaKey) }
             }} onContextMenu={event => {
               if (!isComparePicked) chooseCommit(commit.hash)
               open(event, commitMenu(commit), { describe: true })
             }}>
-            <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
+            <CommitGraph lane={lane} rowIndex={rowIndex} width={graphWidth - 4} head={isHead} lineage={lineage} topUncommitted={showUncommitted && rowIndex === 0} />
             <div className="gw-commit-msg">
               {commit.refs.slice(0, MAX_REFS).map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
               {commit.refs.length > MAX_REFS && <span className="gw-ref-chip gw-ref-remote" title={commit.refs.slice(MAX_REFS).map(refLabel).join('\n')}>+{commit.refs.length - MAX_REFS}</span>}

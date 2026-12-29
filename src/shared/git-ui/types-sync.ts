@@ -42,6 +42,10 @@ export interface GitSyncInput {
   ephemeralCredential?: GitSyncEphemeralCredential
   /** 为 true 时：仅本次同步认证真正成功后才把 ephemeralCredential 加密写入密码库（失败不污染密码库） */
   saveCredentialOnSuccess?: boolean
+  /** 仅 op='push'：改写过历史的分支用 --force-with-lease 覆盖远端。租约取本次预检（pushToken）绑定的远端提交，远端已被他人推进时拒绝 */
+  forceWithLease?: boolean
+  /** 仅 op='fetch'：同时清理远端已删除的跟踪分支（--prune）；不会删除任何本地分支或标签 */
+  prune?: boolean
 }
 export interface GitSyncData {
   mergePending?: boolean
@@ -57,12 +61,18 @@ export interface GitSyncData {
   credentialSaved?: boolean
   /** 本次交互式系统登录成功后是否已将该服务器切换为系统凭据管理器托管 */
   systemCredentialAdopted?: boolean
+  /** 本次推送使用了带保护的强制覆盖 */
+  forceWithLease?: boolean
+  /** 本次获取清理掉的远端跟踪分支名（不含 refs/remotes/ 前缀） */
+  pruned?: string[]
 }
 export interface GitFetchAllInput {
   dirs: string[]
   /** 并发上限（默认 3，范围 1..5） */
   concurrency?: number
   opId?: string
+  /** 同时清理各仓库远端已删除的跟踪分支（--prune） */
+  prune?: boolean
 }
 export interface GitFetchAllItemResult {
   repoDir: string
@@ -76,6 +86,8 @@ export interface GitFetchAllItemResult {
   cancelled?: boolean
   durationMs: number
   repo?: GitRepoSummaryItem
+  /** 该仓库本次清理掉的远端跟踪分支名 */
+  pruned?: string[]
 }
 export interface GitFetchAllData {
   total: number

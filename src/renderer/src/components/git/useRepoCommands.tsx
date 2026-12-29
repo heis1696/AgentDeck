@@ -52,19 +52,28 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
       const consequence = resetMode === 'hard' ? '将丢弃暂存区和工作区中已跟踪文件的改动，无法撤销！'
         : resetMode === 'mixed' ? '将重置暂存区，保留工作区改动。' : '保留暂存区和工作区改动。'
       if (!await confirm(`${modeNames[resetMode]}（--${resetMode}）？`, `将当前分支重置到 ${target}。${consequence}`, `确认${modeNames[resetMode]}`)) return
-      const doReset = (allowOverwrite: boolean) => {
+      const doReset = (overwriteToken?: string) => {
         let failure: GitFailure | undefined
-        return run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode, ...(allowOverwrite ? { allowOverwriteUntracked: true } : {}) }), {
+        return run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode,
+          ...(overwriteToken !== undefined ? { allowOverwriteUntracked: true, overwriteToken } : {}) }), {
           label: `正在${modeNames[resetMode]}到 ${target.slice(0, 7)}…`,
           onFailure: failed => { failure = failed }
         }).then(result => ({ result, failure }))
       }
-      const first = await doReset(false)
-      // 硬重置会覆盖未跟踪文件时，列出文件再次确认后放行
-      if (!first.result && first.failure?.overwriteFiles?.length) {
-        if (!await confirm('重置会覆盖未跟踪文件？', formatFileConfirmBody('以下未跟踪文件会被重置覆盖，内容将丢失：', first.failure.overwriteFiles), '仍然重置')) return
-        await doReset(true)
+      const first = await doReset()
+      // 硬重置会覆盖未跟踪文件时，列出文件再次确认后放行；主进程重试时复扫，清单已变会再次返回清单要求重新确认，
+      // 最多再确认一次后停止，避免确认与复扫竞出死循环
+      const firstFiles = (!first.result && first.failure?.overwriteFiles) || undefined
+      let pending: { files: string[]; token?: string } | undefined
+      if (firstFiles?.length) pending = { files: firstFiles, token: first.failure?.overwriteToken }
+      for (let confirmations = 0; pending && confirmations < 2; confirmations++) {
+        const title = confirmations ? '待覆盖文件清单已变化？' : '重置会覆盖未跟踪文件？'
+        if (!await confirm(title, formatFileConfirmBody('以下未跟踪文件会被重置覆盖，内容将丢失：', pending.files), '仍然重置')) return
+        const next = await doReset(pending.token)
+        const nextFiles = (!next.result && next.failure?.overwriteFiles) || undefined
+        pending = nextFiles?.length ? { files: nextFiles, token: next.failure?.overwriteToken } : undefined
       }
+      if (pending) { ui.toast.error('待覆盖文件清单持续变化，已停止重置，请刷新后重试') }
     }
   }
   async function stash(op: 'show-diff' | 'apply' | 'pop' | 'drop', ref: string, expectedSha: string) {

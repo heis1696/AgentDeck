@@ -116,6 +116,7 @@ export function GitMultiRepoPane({
   const [liveRepos, setLiveRepos] = useState<Record<string, LiveRepoEntry>>({})
   const [summary, setSummary] = useState<BatchSummary | null>(null)
   const [batchError, setBatchError] = useState('')
+  const [prune, setPrune] = useState(false)
   const activeOpRef = useRef('')
   const cancellingOpRef = useRef('')
   const mountedRef = useRef(true)
@@ -214,7 +215,7 @@ export function GitMultiRepoPane({
     setItemStates({})
     setProgress({ completed: 0, total: dirs.length })
     try {
-      const result = await api.fetchAll({ dirs, concurrency: 3, opId })
+      const result = await api.fetchAll({ dirs, concurrency: 3, opId, prune })
       if (!mountedRef.current || activeOpRef.current !== opId) return
       if (result.ok) {
         const nextStates: Record<string, RepoFetchState> = {}
@@ -424,6 +425,10 @@ export function GitMultiRepoPane({
               添加仓库
             </button>
           </GitTooltip>
+          <label className="gw-repos-prune">
+            <input type="checkbox" checked={prune} disabled={!canFetchAll} onChange={event => setPrune(event.target.checked)} />
+            同时清理已删除的远端分支
+          </label>
           <GitTooltip
             title="一键全部检查更新（批量 Fetch）"
             desc={typeof api.fetchAll === 'function'

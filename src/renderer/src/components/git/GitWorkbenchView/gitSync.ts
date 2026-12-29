@@ -7,7 +7,7 @@ import { expectedRevision, showError, type GitActions } from '../controls'
 import { summarizeGitMessage } from '../gitFileActions'
 import type { useRepoCommands } from '../useRepoCommands'
 import { PULL_STRATEGY_LABEL } from './model'
-import { buildSyncInput, confirmPush, PUSH_BEHIND_PATTERN, shouldOpenAuthPrompt, type AuthPromptState, type SyncAuthOptions } from './syncModel'
+import { buildSyncInput, confirmForcePush, confirmPush, PUSH_BEHIND_PATTERN, shouldOpenAuthPrompt, type AuthPromptState, type SyncAuthOptions } from './syncModel'
 
 export function createGitSync({ api, dir, status, latestStatus, mounted, run, commands, pullMode, autoResolveConflict, setAuthPrompt, workingTree, choice, onOpenTask, dismiss }: {
   api: GitUiBridge
@@ -131,7 +131,7 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
   async function sync(
     op: GitSyncInput['op'],
     retry?: GitSyncInput,
-    options?: SyncAuthOptions & { allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus }
+    options?: SyncAuthOptions & { allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus; prune?: boolean; forceWithLease?: boolean }
   ) {
     if (retry && op !== 'fetch' && (retry.expectedHeadSha !== latestStatus.current?.headSha ||
       retry.expectedBranch !== expectedRevision(latestStatus.current).expectedBranch)) {
@@ -150,12 +150,15 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
       })
       return
     }
-    let allowAutoPull = options?.allowAutoPull !== false && !retry
+    const force = op === 'push' && (retry?.forceWithLease ?? options?.forceWithLease) === true
+    const prune = op === 'fetch' && (retry?.prune ?? options?.prune) === true
+    let allowAutoPull = !force && options?.allowAutoPull !== false && !retry
     const snapshot = options?.expectedStatus ?? latestStatus.current
     let pushToken = retry?.pushToken
     if (op === 'push' && !pushToken) {
       if (!snapshot) return
       try {
+        if (force && !await confirmForcePush()) return
         const preview = await api.sync({ dir, op, previewPush: true, ...expectedRevision(snapshot) })
         if (!preview.ok) return ui.toast.error(preview.error)
         if (!mounted.current || !preview.data.pushToken) return
@@ -194,9 +197,12 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
         ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {})
       }
     if (pushToken) baseInput.pushToken = pushToken
+    if (force) baseInput.forceWithLease = true
+    if (prune) baseInput.prune = true
     const input = buildSyncInput(baseInput, options)
-    const opLabel = op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
+    const opLabel = prune ? '正在检查并清理远端分支…' : force ? '正在带保护强制推送…' : op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
     let pushRejectedBehind = false
+    let leaseRejected = false
     const result = await run(() => api.sync(input), {
       readOnly: op === 'fetch', refreshScope: 'full',
       label: opLabel,
@@ -212,8 +218,12 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
             authProviderHint: failed.authProviderHint,
             authError: failed.error
           })
+        } else if (force && failed.code === 'stale-ref') {
+          leaseRejected = true
         } else if (op === 'push' && allowAutoPull && failed.code === 'git-failed' && PUSH_BEHIND_PATTERN.test(failed.error)) {
           pushRejectedBehind = true
+        } else if ((force || prune) && failed.code !== 'cancelled' && failed.code !== 'stale-ref') {
+          ui.toast.error(failed.error)
         }
       }
     })
@@ -221,6 +231,7 @@ export function createGitSync({ api, dir, status, latestStatus, mounted, run, co
       notifySyncSuccess('同步完成', result)
       return
     }
+    if (leaseRejected && mounted.current) ui.toast.error('远端分支已被他人更新，已拒绝覆盖；请先拉取')
     // 推送被远端拒绝（non-fast-forward / fetch first）时，自动拉取合并并重试推送一次
     if (pushRejectedBehind && mounted.current) {
       dismiss()

@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
-import type { GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { GitDiffViewOptions, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { expectedRevision, type GitActions } from './controls'
 import { GitDiffViewer } from './GitDiffViewer'
+
+// 差异选项不持久化：GitPreview 卸载（切回概览 / 追溯 / 贮藏预览）即恢复默认，
+// 保证块级与行级暂存按钮默认可用；切换文件或范围时组件不卸载，选项保留。
+const DEFAULT_DIFF_OPTIONS: GitDiffViewOptions = { contextLines: 3, ignoreWhitespace: false, detectRenames: false }
 
 export function GitPreview({ actions, request, revision, onOpenBlame }: {
   actions: GitActions
@@ -10,9 +14,20 @@ export function GitPreview({ actions, request, revision, onOpenBlame }: {
   onOpenBlame?: (file: string, refSha?: string, refLabel?: string) => void
 }) {
   const { api } = actions
+  const [diffOptions, setDiffOptions] = useState<GitDiffViewOptions>(DEFAULT_DIFF_OPTIONS)
   const [result, setResult] = useState<{ key: string; revision?: GitWorkbenchStatus; data?: GitUiDiffData; hint?: string }>()
   const sequence = useRef(0)
-  const key = JSON.stringify(request || null)
+  // 展示选项并入差异请求；只在非默认时携带字段，默认请求与历史形状保持一致，
+  // 选项变化改变请求键并触发重新读取
+  const fullRequest = useMemo(() => {
+    if (!request) return undefined
+    const extra: Partial<GitDiffViewOptions> = {}
+    if (diffOptions.contextLines !== DEFAULT_DIFF_OPTIONS.contextLines) extra.contextLines = diffOptions.contextLines
+    if (diffOptions.ignoreWhitespace) extra.ignoreWhitespace = true
+    if (diffOptions.detectRenames) extra.detectRenames = true
+    return { ...request, ...extra }
+  }, [request, diffOptions])
+  const key = JSON.stringify(fullRequest || null)
   useEffect(() => {
     const id = ++sequence.current
     const input: GitUiDiffRequest | null = JSON.parse(key)
@@ -35,6 +50,7 @@ export function GitPreview({ actions, request, revision, onOpenBlame }: {
   return <GitDiffViewer data={current?.data} hint={current?.hint || (request && !current ? '正在读取差异…' : undefined)}
     canApplyHunk={canApplyHunk} canApplyLines={canApplyLines}
     hunkBusy={actions.busy || current?.revision !== revision}
+    options={diffOptions} onOptionsChange={setDiffOptions}
     canBlame={canBlame}
     onOpenBlame={canBlame ? () => {
       if (!request) return

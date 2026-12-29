@@ -7,6 +7,7 @@ import path from 'node:path'
 import { gitAuthHintMessage, isGcmBuiltinProvider } from './credentials'
 import type { CredentialSession, GitCredentialVault } from './credentials'
 import { GIT_PROGRESS_POLICIES } from './progress'
+import { checkPruneMappings, forceWithLeaseArg, isLeaseRejected, LEASE_REJECTED_MESSAGE, readLeaseSha, readTrackingRefs } from './sync-safety'
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
@@ -591,6 +592,8 @@ export async function resolveRemoteOrigin(
 
 interface PushPlan {
   args: string[]
+  leaseSha?: string
+  advertisedSha?: string
   remote: string
   target: string
   summary: string
@@ -672,10 +675,11 @@ async function pushArgs(ctx: WriteContext, signal?: AbortSignal): Promise<PushPl
     ? `待推送记录中包含 ${workers.size} 条 AgentDeck Worker 提交，可能泄露内部信息，建议取消并检查历史。`
     : `本地历史中有 ${workers.size} 条 AgentDeck Worker 提交，可能已在远端。请先检查是否会发布内部信息。`
   const summary = `${branchName} → ${destination}。${scope}${warning}`
-  const pushToken = createHash('sha256').update(JSON.stringify([pushTargetKey, pushWorkerKey, head.stdout, remoteSha, canAutoPull, configuredName, merge.stdout, summary])).digest('hex')
+  const leaseSha = sameEndpoint ? await readLeaseSha(ctx.git, remote, target, signal) : undefined
+  const pushToken = createHash('sha256').update(JSON.stringify([pushTargetKey, pushWorkerKey, head.stdout, remoteSha, leaseSha, canAutoPull, configuredName, merge.stdout, summary])).digest('hex')
   const setUpstream = !merge.stdout.trim() && (!configuredName || configuredName === remote)
   const args = ['push', '--progress', '--no-follow-tags', '--recurse-submodules=no', '--', remote, `${head.stdout.trim()}:${target}`]
-  return { args, remote, target, summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull, url: urls.stdout.trim(), branchName, destination, setUpstream }
+  return { args, leaseSha, advertisedSha: remoteRef === target ? remoteSha : undefined, remote, target, summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull, url: urls.stdout.trim(), branchName, destination, setUpstream }
 }
 
 async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitConflictKind; conflictFiles?: string[] }> {
@@ -825,6 +829,9 @@ export async function sync(
   try {
     if (signal?.aborted) return cancelled()
     if (!input || !['fetch', 'pull', 'push'].includes(input.op)) return { ok: false, code: 'bad-request', error: '无效的同步操作' }
+    const force = input.op === 'push' && input.forceWithLease === true
+    const prune = input.op === 'fetch' && input.prune === true
+    if (force && !input.pushToken) return { ok: false, code: 'bad-request', error: '强制推送前必须确认推送目标和提交记录' }
     if (input.pullMode && !['ff-only', 'merge', 'manual-merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
     const opId = hooks?.opId ?? input.opId
     let args: string[] | undefined
@@ -834,6 +841,7 @@ export async function sync(
 
     if (input.op === 'fetch') {
       args = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--no-write-fetch-head', '--no-recurse-submodules', '--progress']
+      if (prune) args.push('--prune', '--no-prune-tags', '--no-tags')
       if (ownership !== 'writable-main') {
         const config = await ctx.git(['config', '--get-regexp', '^remote\\..+\\.fetch$'], { signal })
         if (config.cancelled || signal?.aborted) return cancelled(config.outputId)
@@ -861,7 +869,7 @@ export async function sync(
           : byRemote.size === 1 ? [...byRemote.keys()][0] : ''
         if (!remote) return { ok: false, code: ownership, error: '受保护仓库存在多个远端，无法确定安全 fetch 目标' }
         preferredRemote = remote
-        args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
+        args.push(...(prune ? [] : ['--no-tags', '--no-prune-tags']), '--', remote, ...byRemote.get(remote)!)
       }
     } else if (input.op === 'pull') {
       if (input.pullMode === 'manual-merge') {
@@ -893,12 +901,18 @@ export async function sync(
     } else {
       const result = await pushArgs(ctx, signal)
       if ('ok' in result) return result
+      if ((!input.previewPush || force) && input.pushToken !== result.pushToken) return { ok: false, code: 'stale-ref', error: force ? LEASE_REJECTED_MESSAGE : '请重新确认推送目标和提交记录' }
       if (input.previewPush) {
         const { summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull } = result
         return { ok: true, data: { op: 'push', summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull } }
       }
-      if (input.pushToken !== result.pushToken) return { ok: false, code: 'stale-ref', error: '请重新确认推送目标和提交记录' }
       args = result.args
+      if (force) {
+        const lease = forceWithLeaseArg(result.target, result.leaseSha)
+        if (!lease) return { ok: false, code: 'bad-request', error: '缺少可验证的远端跟踪提交，请先检查远端更新' }
+        if (result.advertisedSha && result.advertisedSha !== result.leaseSha) return { ok: false, code: 'stale-ref', error: LEASE_REJECTED_MESSAGE }
+        args.splice(args.indexOf('--'), 0, lease)
+      }
       push = result
       preferredRemote = result.remote
     }
@@ -1160,6 +1174,11 @@ export async function sync(
     }
 
     // ===== fetch / push 路径（接入 G2 网络分档进度超时） =====
+    const pruneCheck = prune ? await checkPruneMappings(ctx.git, signal) : undefined
+    if (pruneCheck?.config.cancelled || signal?.aborted) return cancelled(pruneCheck?.config.outputId)
+    if (pruneCheck && !pruneCheck.safe) return { ok: false, code: 'bad-request', error: '无法安全清理，请检查 fetch 映射是否只更新远端跟踪引用' }
+    const before = prune ? await readTrackingRefs(ctx.git, signal) : undefined
+    if (before && (!before.result.ok || before.result.truncated || before.result.cancelled)) return commandFailure(before.result, signal)
     hooks?.onPhaseChange?.('network')
     const result = await ctx.git(args!, {
       readOnly: false,
@@ -1174,6 +1193,9 @@ export async function sync(
       cancellable: true
     })
     if (result.ok && !result.cancelled) {
+      const after = before ? await readTrackingRefs(ctx.git, signal) : undefined
+      if (after && (!after.result.ok || after.result.truncated || after.result.cancelled)) return commandFailure(after.result, signal)
+      const remaining = after && new Set(after.refs)
       let upstreamWarning = ''
       if (input.op === 'push' && push?.setUpstream) {
         const existing = await ctx.git(['config', '--get', `branch.${push.branchName}.merge`])
@@ -1187,7 +1209,9 @@ export async function sync(
         ok: true,
         data: {
           op: input.op,
-          summary: formatSyncSummary(input.op, result.stdout, result.stderr) + upstreamWarning,
+          summary: (force && !/everything up-to-date/i.test(result.stderr) ? '已带保护覆盖远端分支，远端没有他人的新提交。' : formatSyncSummary(input.op, result.stdout, result.stderr)) + upstreamWarning,
+          ...(force ? { forceWithLease: true } : {}),
+          ...(before && remaining ? { pruned: before.refs.filter(ref => !remaining.has(ref)) } : {}),
           ...(credentialSaved ? { credentialSaved } : {}),
           ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
         },
@@ -1203,6 +1227,7 @@ export async function sync(
       }
     }
     if (failed.code === 'auth-required') return failed
+    if (force && isLeaseRejected(result.stderr)) return { ...failed, code: 'stale-ref', error: LEASE_REJECTED_MESSAGE }
     const diagnosed = await maybeAttachProxyDiagnosis(ctx, failed, remoteOrigin, remoteUrl, signal)
     const details = await conflictDetails(ctx)
     return details.conflictKind ? { ...diagnosed, code: 'conflict', ...details } : diagnosed

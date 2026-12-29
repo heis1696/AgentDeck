@@ -169,7 +169,15 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
         const source = await commitRef(git, targetRef)
         if (source !== input.expectedSourceSha) throw new RefError('合并来源已变化，请刷新后重新选择', 'stale-ref')
         args = ['-c', `branch.${current.stdout.trim()}.mergeOptions=`, 'merge', '--progress', '--no-edit', '--commit', input.ffOnly ? '--ff-only' : input.noFf ? '--no-ff' : '--ff', '--', source]
-      } else args = ['rebase', '--', targetRef]
+      } else {
+        // 变基来源固定为提交 SHA：分支名可被外部 Git 移动，解析成 SHA 后再复核用户看到的提交，
+        // 变基始终作用于该提交而不随分支改道
+        const source = await commitRef(git, targetRef)
+        if (input.expectedSourceSha !== undefined && source.toLowerCase() !== input.expectedSourceSha.toLowerCase()) {
+          throw new RefError('变基来源已变化，请刷新后重新选择', 'stale-ref')
+        }
+        args = ['rebase', '--', source]
+      }
     }
     const isWorktreeWrite = input.op === 'checkout' || (input.op === 'create' && !!input.checkout) || input.op === 'merge' || input.op === 'rebase'
     const result = await git(args, {

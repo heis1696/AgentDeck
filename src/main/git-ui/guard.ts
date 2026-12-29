@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { lstat, readFile, realpath, unlink } from 'node:fs/promises'
 import path from 'node:path'
@@ -43,6 +44,12 @@ export async function detectConflict(gitDir: string): Promise<GitConflictKind | 
 }
 
 export type RepoContext = ReadContext & { gitDir: string }
+
+/** 硬重置覆盖清单的标识：去重排序后取 sha256，与返回顺序无关，供确认与重试之间比对清单是否变化 */
+export function overwriteListToken(files: readonly string[]): string {
+  const merged = [...new Set(files)].sort().join('\n')
+  return createHash('sha256').update(merged, 'utf8').digest('hex')
+}
 
 export function validDirectoryPath(dir: string): boolean {
   return typeof dir === 'string' && path.isAbsolute(dir) && !/[\x00-\x1f\x7f]/.test(dir)

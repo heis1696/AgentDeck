@@ -63,10 +63,11 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const load = createRequire(import.meta.url)
-  const { GitWorkbenchService, parseGitLogOutput, computeCommitLanes, parsePorcelainV2Z, parseGitBlamePorcelain } = load(outfile)
+  const { GitWorkbenchService, parseGitLogOutput, computeCommitLanes, traceCommitLineage, parsePorcelainV2Z, parseGitBlamePorcelain } = load(outfile)
   assert.equal(typeof GitWorkbenchService, 'function')
   assert.equal(typeof parseGitLogOutput, 'function')
   assert.equal(typeof computeCommitLanes, 'function')
+  assert.equal(typeof traceCommitLineage, 'function')
 
   /* ============================ 纯函数：parseGitLogOutput ============================ */
   console.log('[1] parseGitLogOutput 纯解析')
@@ -190,6 +191,218 @@ try {
   const dupRows = computeCommitLanes([{ hash: 'd', parents: ['p', 'p'] }])
   assert.equal(dupRows[0].outgoing.length, 1)
   checkLaneInvariants(dupRows, 'dup-parent')
+
+  /* ============================ ASCII 布局快照与按分支配色 / 路径高亮 ============================ */
+  console.log('[2b] ASCII 布局快照、按分支配色与路径高亮')
+  const renderCommitLanesAscii = (rows, lineage = null) => {
+    if (!rows.length) return ''
+    const cols = Math.max(...rows.map(row => row.laneCount))
+    const cellWidth = lineage ? 3 : 2
+    const padCell = value => value.padEnd(cellWidth, ' ')
+    const lines = []
+    for (const [rowIdx, row] of rows.entries()) {
+      const nodeHit = !lineage || lineage.rows.has(rowIdx)
+      const inHighlights = lineage?.incoming.get(rowIdx)
+      const outHighlights = lineage?.outgoing.get(rowIdx)
+      const passIn = new Map(
+        row.incoming
+          .map((edge, eIdx) => [edge.toCol, { edge, eIdx }])
+          .filter(([, item]) => item.edge.toCol !== row.col)
+      )
+      const nodeCells = Array.from({ length: cols }, (_, c) => {
+        if (c === row.col) {
+          const mark = lineage ? (nodeHit ? '@' : 'o') : '*'
+          return padCell(`${mark}${row.colorIndex}`)
+        }
+        const pass = passIn.get(c)
+        if (pass) {
+          const hi = !lineage || Boolean(inHighlights?.has(pass.eIdx))
+          const suffix = lineage ? (hi ? '+' : '-') : ''
+          return padCell(`|${pass.edge.colorIndex}${suffix}`)
+        }
+        return padCell('.')
+      })
+      lines.push(`${nodeCells.join(' ')}  ${row.hash}`)
+      if (row.outgoing.length > 0) {
+        const edgeCells = Array.from({ length: cols }, () => '')
+        const placeEdge = (col, token) => {
+          edgeCells[col] = edgeCells[col] ? `${edgeCells[col]},${token}` : token
+        }
+        for (const [eIdx, edge] of row.outgoing.entries()) {
+          if (edge.fromCol !== edge.toCol) continue
+          const hi = !lineage || Boolean(outHighlights?.has(eIdx))
+          const suffix = lineage ? (hi ? '+' : '-') : ''
+          placeEdge(edge.fromCol, `|${edge.colorIndex}${suffix}`)
+        }
+        for (const [eIdx, edge] of row.outgoing.entries()) {
+          if (edge.fromCol === edge.toCol) continue
+          const hi = !lineage || Boolean(outHighlights?.has(eIdx))
+          const suffix = lineage ? (hi ? '+' : '-') : ''
+          const sym = edge.toCol > edge.fromCol ? '\\' : '/'
+          const target = edge.kind === 'branch-out'
+            ? (!edgeCells[edge.toCol] ? edge.toCol : !edgeCells[edge.fromCol] ? edge.fromCol : edge.toCol)
+            : (!edgeCells[edge.fromCol] ? edge.fromCol : !edgeCells[edge.toCol] ? edge.toCol : edge.fromCol)
+          placeEdge(target, `${sym}${edge.colorIndex}${suffix}`)
+        }
+        lines.push(edgeCells.map(cell => padCell(cell || '.')).join(' ').trimEnd())
+      }
+    }
+    return lines.join('\n')
+  }
+
+  // 1) 线性链
+  assert.equal(renderCommitLanesAscii(linRows), [
+    '*0  c3',
+    '|0',
+    '*0  c2',
+    '|0',
+    '*0  c1'
+  ].join('\n'))
+
+  // 2) 分叉后合并
+  assert.equal(renderCommitLanesAscii(dRows), [
+    '*0 .   M',
+    '|0 \\1',
+    '*0 |1  a',
+    '|0 |1',
+    '|0 *1  b',
+    '|0 /1',
+    '*0 .   x'
+  ].join('\n'))
+
+  // 3) 三分叉
+  assert.equal(renderCommitLanesAscii(oRows), [
+    '*0 .  .   O',
+    '|0 \\1 \\2',
+    '*0 |1 |2  p1',
+    '|0 |1 |2',
+    '|0 *1 |2  p2',
+    '|0 /1 |2',
+    '|0 .  *2  p3',
+    '|0 .  /2',
+    '*0 .  .   r'
+  ].join('\n'))
+
+  // 4) 共享父提交收敛
+  const sharedParentRows = computeCommitLanes([
+    { hash: 't1', parents: ['x'] },
+    { hash: 't2', parents: ['x'] },
+    { hash: 't3', parents: ['x'] },
+    { hash: 'x', parents: ['r'] },
+    { hash: 'r', parents: [] }
+  ])
+  checkLaneInvariants(sharedParentRows, 'shared-parent')
+  assert.equal(renderCommitLanesAscii(sharedParentRows), [
+    '*0 .   t1',
+    '|0 .',
+    '|0 *1  t2',
+    '|0 /1',
+    '|0 *2  t3',
+    '|0 /2',
+    '*0 .   x',
+    '|0 .',
+    '*0 .   r'
+  ].join('\n'))
+
+  // 5) 按分支配色（非 HEAD 本地分支 / 集成分支按名称取稳定哈希 % 8）
+  const branchColorCommits = [
+    { hash: 'f1', parents: ['f0'], refs: [{ name: 'feature/lock', kind: 'branch' }] },
+    { hash: 't1', parents: ['t0'], refs: [{ name: 'topic', kind: 'branch' }] },
+    { hash: 'i1', parents: ['base'], refs: [{ name: 'agentdeck/task-1', kind: 'integration' }] },
+    { hash: 'f0', parents: ['base'], refs: [] },
+    { hash: 't0', parents: ['base'], refs: [] },
+    { hash: 'base', parents: [], refs: [] }
+  ]
+  const branchColorRows = computeCommitLanes(branchColorCommits)
+  checkLaneInvariants(branchColorRows, 'branch-color')
+  assert.equal(renderCommitLanesAscii(branchColorRows), [
+    '*1 .  .   f1',
+    '|1 .  .',
+    '|1 *4 .   t1',
+    '|1 |4 .',
+    '|1 |4 *3  i1',
+    '|1 |4 |3',
+    '*1 |4 |3  f0',
+    '\\1 |4 |3',
+    '.  *4 |3  t0',
+    '.  \\4 |3',
+    '.  .  *3  base'
+  ].join('\n'))
+
+  // 6) 当前分支固定 0 号色（即使 HEAD 指向非首行或哈希非 0 的分支名，依然固定 0 号色）
+  const headColorRows = computeCommitLanes([
+    { hash: 'f1', parents: ['base'], refs: [{ name: 'feature/lock', kind: 'branch' }] },
+    { hash: 'h1', parents: ['h0'], refs: [{ name: 'topic', kind: 'head', isHead: true }] },
+    { hash: 'h0', parents: ['base'], refs: [] },
+    { hash: 'base', parents: [], refs: [] }
+  ])
+  checkLaneInvariants(headColorRows, 'head-color')
+  assert.equal(renderCommitLanesAscii(headColorRows), [
+    '*1 .   f1',
+    '|1 .',
+    '|1 *0  h1',
+    '|1 |0',
+    '|1 *0  h0',
+    '|1 /0',
+    '*1 .   base'
+  ].join('\n'))
+
+  // 7) 路径高亮（选中/悬停提交沿贯通、分叉、汇入双向追踪，无关泳道标为淡化）
+  const lineageCommits = [
+    { hash: 'M', parents: ['m1', 'f1'], refs: [{ name: 'main', kind: 'head', isHead: true }] },
+    { hash: 'u1', parents: ['u0'], refs: [{ name: 'agentdeck/task-1', kind: 'integration' }] },
+    { hash: 'm1', parents: ['base'], refs: [] },
+    { hash: 'f1', parents: ['base'], refs: [{ name: 'feature/lock', kind: 'branch' }] },
+    { hash: 'u0', parents: [], refs: [] },
+    { hash: 'base', parents: ['root'], refs: [] },
+    { hash: 'root', parents: [], refs: [] }
+  ]
+  const lineageRows = computeCommitLanes(lineageCommits)
+  checkLaneInvariants(lineageRows, 'lineage')
+  const f1Lineage = traceCommitLineage(lineageRows, 'f1')
+  assert.deepEqual([...f1Lineage.hashes].sort(), ['M', 'base', 'f1', 'root'])
+  assert.equal(renderCommitLanesAscii(lineageRows, f1Lineage), [
+    '@0  .   .    M',
+    '|0- \\1+ .',
+    '|0- |1+ o3   u1',
+    '|0- |1+ |3-',
+    'o0  |1+ |3-  m1',
+    '|0- |1+ |3-',
+    '|0- @1  |3-  f1',
+    '|0- /1+ |3-',
+    '|0+ .   o3   u0',
+    '|0+ .   .',
+    '@0  .   .    base',
+    '|0+ .   .',
+    '@0  .   .    root'
+  ].join('\n'))
+  assert.deepEqual([...traceCommitLineage(lineageRows, 'M').hashes].sort(), ['M', 'base', 'f1', 'm1', 'root'])
+  assert.deepEqual([...traceCommitLineage(lineageRows, 'u1').hashes].sort(), ['u0', 'u1'])
+  assert.equal(traceCommitLineage(lineageRows, '').hashes.size, 0)
+  assert.equal(traceCommitLineage(lineageRows, 'missing').hashes.size, 0)
+  assert.equal(traceCommitLineage([], 'f1').hashes.size, 0)
+
+  // 8) 同一组提交换两次分支命名，同名分支的色号一致
+  const withNames = (headName, branchA, branchB, intName) => computeCommitLanes([
+    { hash: 'c-head', parents: ['c-m1', 'c-a'], refs: [{ name: headName, kind: 'head', isHead: true }] },
+    { hash: 'c-b', parents: ['c-base'], refs: [{ name: branchB, kind: 'branch' }] },
+    { hash: 'c-int', parents: ['c-base'], refs: [{ name: intName, kind: 'integration' }] },
+    { hash: 'c-m1', parents: ['c-base'], refs: [] },
+    { hash: 'c-a', parents: ['c-base'], refs: [{ name: branchA, kind: 'branch' }] },
+    { hash: 'c-base', parents: [], refs: [] }
+  ])
+  const colorOf = (rows, hash) => rows.find(row => row.hash === hash).colorIndex
+  const round1 = withNames('main', 'feat/alpha', 'fix/beta', 'agentdeck/task-9')
+  const round2 = withNames('main', 'temp/rename-one', 'temp/rename-two', 'agentdeck/task-999')
+  const round3Swapped = withNames('release', 'fix/beta', 'feat/alpha', 'agentdeck/task-9')
+  const round4Restored = withNames('main', 'feat/alpha', 'fix/beta', 'agentdeck/task-9')
+  assert.equal(colorOf(round1, 'c-head'), 0)
+  assert.equal(colorOf(round2, 'c-head'), 0)
+  assert.equal(colorOf(round3Swapped, 'c-head'), 0, 'HEAD 无论分支名如何固定 0 号色')
+  assert.equal(colorOf(round1, 'c-a'), colorOf(round3Swapped, 'c-b'), '换位后同名 feat/alpha 色号必须一致')
+  assert.equal(colorOf(round1, 'c-b'), colorOf(round3Swapped, 'c-a'), '换位后同名 fix/beta 色号必须一致')
+  assert.equal(colorOf(round1, 'c-int'), colorOf(round3Swapped, 'c-int'), '同名集成分支色号必须一致')
+  assert.deepEqual(round4Restored, round1, '换两次分支命名恢复原名后泳道布局与色号完全一致')
 
   /* ============================ git fixture 搭建与自检 ============================ */
   console.log('[3] git fixture 搭建与自检')

@@ -43,8 +43,28 @@
   font-weight: var(--weight-semibold);
 }
 
-/* ---------- 图谱：HEAD 节点光环 ---------- */
+/* ---------- 图谱：HEAD 节点光环、路径高亮与未提交改动虚拟行 ---------- */
 .gw-head-ring { pointer-events: none; }
+.gw-commit-row svg { display: block; }
+.gw-lane-hi { stroke-width: 2.5; }
+.gw-lane-dm { opacity: 0.26; }
+.gw-commit-row svg line,
+.gw-commit-row svg path,
+.gw-commit-row svg circle { transition: opacity var(--duration-quick) ease, stroke-width var(--duration-quick) ease; }
+@media (prefers-reduced-motion: reduce) {
+  .gw-commit-row svg line,
+  .gw-commit-row svg path,
+  .gw-commit-row svg circle { transition: none; }
+}
+.gw-commit-row.is-pseudo .gw-commit-msg { color: var(--text-dim); }
+.gw-commit-row .gw-chip-staged {
+  background: var(--tok-diff-add-bg);
+  color: var(--tok-diff-add-fg);
+}
+.gw-commit-row .gw-chip-unstaged {
+  background: var(--tok-diff-del-bg);
+  color: var(--tok-diff-del-fg);
+}
 
 /* ---------- 状态块：加载 / 空态 / 错误重试（提交历史与对比面板共用） ---------- */
 .gw-log-state {

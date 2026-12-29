@@ -421,6 +421,7 @@ try {
   {
     const repo = initRepo('reset-repo')
     put(repo, 'foo.txt', 'tracked\n'); g(repo, 'add', 'foo.txt'); g(repo, 'commit', '-qm', 'base')
+    put(repo, 'bar.txt', 'tracked-bar\n'); g(repo, 'add', 'bar.txt'); g(repo, 'commit', '-qm', 'two')
     const svc = makeService([repo])
 
     // 直接覆盖：目标跟踪的路径上存在未跟踪（且被忽略）文件
@@ -430,8 +431,18 @@ try {
     const denied = await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard' })
     code(denied, 'git-failed')
     assert.ok(denied.overwriteFiles.includes('foo.txt'), `应列出 foo.txt：${JSON.stringify(denied.overwriteFiles)}`)
+    assert.ok(/^[0-9a-f]{64}$/.test(denied.overwriteToken), `首次返回应附 sha256 清单标识：${denied.overwriteToken}`)
     assert.equal(fs.readFileSync(path.join(repo, 'foo.txt'), 'utf8'), 'my-precious\n', '拒绝时不得覆盖')
-    data(await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true }))
+    // 确认期间目标树另一个跟踪路径也变成未跟踪：旧 token 重试必须被拒，返回含新文件的清单与新标识
+    g(repo, 'rm', '-q', '--cached', 'bar.txt')
+    const changed = await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true, overwriteToken: denied.overwriteToken })
+    code(changed, 'git-failed')
+    assert.equal(changed.error, '待覆盖文件清单已变化，请重新确认')
+    assert.ok(changed.overwriteFiles.includes('bar.txt'), `新清单应含确认期间新增的文件：${JSON.stringify(changed.overwriteFiles)}`)
+    assert.notEqual(changed.overwriteToken, denied.overwriteToken, '清单变化后标识必须变化')
+    assert.equal(fs.readFileSync(path.join(repo, 'foo.txt'), 'utf8'), 'my-precious\n', '清单变化时不得覆盖')
+    // 重试回传最新返回的标识且清单未变则放行
+    data(await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true, overwriteToken: changed.overwriteToken }))
     assert.equal(fs.readFileSync(path.join(repo, 'foo.txt'), 'utf8'), 'tracked\n')
 
     // 普通未跟踪文件（未被忽略）同样要拦截，无关的未跟踪文件不拦
@@ -441,7 +452,9 @@ try {
     put(repo, 'plain.txt', 'mine\n'); put(repo, 'unrelated.txt', 'keep\n')
     const plain = await svc.commitOp({ dir: repo, op: 'reset', commitSha: plainSha, resetMode: 'hard' })
     assert.deepEqual(plain.overwriteFiles, ['plain.txt'])
+    assert.ok(/^[0-9a-f]{64}$/.test(plain.overwriteToken), '拦截时必须返回清单标识')
     fs.unlinkSync(path.join(repo, 'plain.txt'))
+    // 清单复扫为空则直接放行（无需 token）
     data(await svc.commitOp({ dir: repo, op: 'reset', commitSha: plainSha, resetMode: 'hard' }))
     assert.equal(fs.readFileSync(path.join(repo, 'unrelated.txt'), 'utf8'), 'keep\n')
 
@@ -454,7 +467,11 @@ try {
     const obstructed = await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard' })
     code(obstructed, 'git-failed')
     assert.ok(obstructed.overwriteFiles.some((f) => f === 'foo2.txt/bar.txt'), `应列出被遮挡的文件：${JSON.stringify(obstructed.overwriteFiles)}`)
-    data(await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true }))
+    // 重试不带标识不得放行（防止确认期间清单被换）
+    const noToken = await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true })
+    code(noToken, 'git-failed')
+    assert.equal(noToken.error, '待覆盖文件清单已变化，请重新确认')
+    data(await svc.commitOp({ dir: repo, op: 'reset', commitSha: g(repo, 'rev-parse', 'HEAD'), resetMode: 'hard', allowOverwriteUntracked: true, overwriteToken: obstructed.overwriteToken }))
     assert.equal(fs.existsSync(path.join(repo, 'foo2.txt/bar.txt')), false)
     await svc.dispose(0)
     console.log('✓ 8. 硬重置覆盖未跟踪文件（忽略 / 目录遮挡）通过')

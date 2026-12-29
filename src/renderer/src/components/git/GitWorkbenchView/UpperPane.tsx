@@ -53,6 +53,7 @@ export function UpperPane({ overview, upper, compareState, status, refs, actions
         onCompareRefs={(base, target) => openCompare(base, target)}
         onOpenBlame={(filePath, refSha) => openBlame(filePath, refSha, refSha ? refSha.slice(0, 7) : undefined)}
         onClearPathFilter={() => { invalidateStash(); setPathFilter(undefined) }}
+        onOpenWorkingTree={workingTree}
         reload={reload} onSelect={() => { invalidateStash(); setBlameTarget(null) }}
         onPreview={next => { setBlameTarget(null); setLogFile(next) }} />}
       <div className="gw-working" hidden={mode !== 'working-tree'}>

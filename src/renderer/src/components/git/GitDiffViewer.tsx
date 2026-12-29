@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Columns2, Copy, History, Minus, Plus, RotateCcw, Rows2, Search, WrapText } from 'lucide-react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Columns2, Copy, History, Minus, Plus, RotateCcw, Rows2, Search, SlidersHorizontal, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
-import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
+import { buildSideBySideDiff, computeUnifiedWordDiff, splitDiffLines, type GitDiffViewOptions, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind, type WordDiffSegment } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
 import { ui } from '../../ui/interaction-center'
 import { GitTooltip } from './GitTooltip'
@@ -15,15 +15,20 @@ type Cell = {
   newNo?: number
   hunkIndex?: number
   lineIndex?: number
+  /** 词级变化片段（偏移相对去掉 +/- 前缀后的 cell.text） */
+  words?: WordDiffSegment[]
 }
 type Row = { cells: Cell[]; hunk?: boolean; hunkIndex?: number }
 
-function diffRows(diff: string, split: boolean): Row[] {
+/** 「展开上下文」的行数升级阶梯（与差异选项菜单的分段一致） */
+const CONTEXT_LADDER = [3, 10, 30, 100000]
+
+function diffRows(diff: string, split: boolean, unifiedWords?: Map<number, WordDiffSegment[]>): Row[] {
   if (split) return buildSideBySideDiff(diff).map(row => row.kind === 'hunk'
     ? { hunk: true, hunkIndex: row.hunkIndex, cells: [{ kind: 'meta', text: row.hunkText ?? '' }] }
     : { cells: [
-      { number: row.oldNo, kind: row.oldKind, text: row.oldText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.oldLineIndex },
-      { number: row.newNo, kind: row.newKind, text: row.newText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.newLineIndex }
+      { number: row.oldNo, kind: row.oldKind, text: row.oldText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.oldLineIndex, ...(row.oldWords?.length ? { words: row.oldWords } : {}) },
+      { number: row.newNo, kind: row.newKind, text: row.newText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.newLineIndex, ...(row.newWords?.length ? { words: row.newWords } : {}) }
     ] })
   let inHunk = false
   let hunkIndex = 0
@@ -32,7 +37,7 @@ function diffRows(diff: string, split: boolean): Row[] {
   let oldNo = 0
   let newNo = 0
   const lines = splitDiffLines(diff)
-  return lines.map(text => {
+  return lines.map((text, rawIndex) => {
     const hunk = text.startsWith('@@')
     const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
     const indexedHunk = !!range
@@ -60,13 +65,17 @@ function diffRows(diff: string, split: boolean): Row[] {
     }
     const numbered = currentHunk >= 0 && kind !== 'meta'
     const numbers = numbered ? { oldNo: kind === 'add' ? undefined : oldNo++, newNo: kind === 'del' ? undefined : newNo++ } : {}
+    const words = unifiedWords?.get(rawIndex)
     return {
       hunk,
       hunkIndex: indexedHunk ? hunkIndex++ : undefined,
-      cells: [{ kind, text, ...numbers, ...(lineIndex !== undefined ? { hunkIndex: currentHunk, lineIndex } : {}) }]
+      cells: [{ kind, text, ...numbers, ...(lineIndex !== undefined ? { hunkIndex: currentHunk, lineIndex } : {}), ...(words?.length ? { words } : {}) }]
     }
   })
 }
+
+/** 每片着色的行数：片间让出主线程，长 diff 先出纯文本再渐进上色 */
+const HIGHLIGHT_CHUNK = 200
 
 function useHighlight(rows: Row[], file: string, split: boolean) {
   const [colors, setColors] = useState(new Map<Cell, ThemedToken[]>())
@@ -74,6 +83,7 @@ function useHighlight(rows: Row[], file: string, split: boolean) {
     const language = fileShikiLanguage(file)
     if (!rows.length || language === 'plaintext') return
     let stale = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     void getSharedHighlighter().then(async highlighter => {
       await ensureShikiLanguage(highlighter, language)
       if (stale) return
@@ -81,14 +91,23 @@ function useHighlight(rows: Row[], file: string, split: boolean) {
       for (const column of split ? [0, 1] : [0]) {
         const cells = rows.map(row => row.cells[column]).filter(cell => cell && cell.kind !== 'meta' && cell.kind !== 'empty' && cell.text.length <= 10000)
         if (!cells.length) continue
-        const code = cells.map(cell => split ? cell.text : cell.text.slice(1)).join('\n')
-        highlighter.codeToTokens(code, {
-          lang: language, themes: { light: 'github-light', dark: 'github-dark' }, defaultColor: false
-        }).tokens.forEach((line, index) => tokens.set(cells[index], line))
+        // 分片着色：卸载或 rows 变化时经由 stale 取消未完成的片
+        for (let start = 0; start < cells.length; start += HIGHLIGHT_CHUNK) {
+          const slice = cells.slice(start, start + HIGHLIGHT_CHUNK)
+          const code = slice.map(cell => split ? cell.text : cell.text.slice(1)).join('\n')
+          highlighter.codeToTokens(code, {
+            lang: language, themes: { light: 'github-light', dark: 'github-dark' }, defaultColor: false
+          }).tokens.forEach((line, index) => tokens.set(slice[index], line))
+          if (start + HIGHLIGHT_CHUNK < cells.length) {
+            setColors(new Map(tokens))
+            await new Promise<void>(resolve => { timer = setTimeout(resolve, 0) })
+            if (stale) return
+          }
+        }
       }
-      setColors(tokens)
+      if (!stale) setColors(tokens)
     }).catch(() => { /* 语法包不可用时保留纯文本 */ })
-    return () => { stale = true }
+    return () => { stale = true; if (timer !== undefined) clearTimeout(timer) }
   }, [rows, file, split])
   return colors
 }
@@ -100,7 +119,7 @@ function readPreferSplit() {
 
 export function GitDiffViewer({
   data, hint, initialSplit, canApplyHunk = false, canApplyLines = false, hunkBusy = false,
-  onApplyHunk, onApplyLines, canBlame = false, onOpenBlame
+  options, onOptionsChange, onApplyHunk, onApplyLines, canBlame = false, onOpenBlame
 }: {
   data?: GitUiDiffData
   hint?: string
@@ -108,6 +127,9 @@ export function GitDiffViewer({
   canApplyHunk?: boolean
   canApplyLines?: boolean
   hunkBusy?: boolean
+  /** 差异展示选项（由 GitPreview 持有并并入 GitUiDiffRequest）；缺省时全部按默认值对待 */
+  options?: GitDiffViewOptions
+  onOptionsChange?: (options: GitDiffViewOptions) => void
   onApplyHunk?: (action: GitHunkAction, hunkIndex: number, hunkHeader: string, hunkHash?: string) => void
   onApplyLines?: (action: GitHunkAction, hunkIndex: number, lineIndices: number[], hunkHeader: string, hunkHash?: string) => void
   canBlame?: boolean
@@ -123,18 +145,67 @@ export function GitDiffViewer({
   const [hit, setHit] = useState(0)
   const [block, setBlock] = useState(-1)
   const [selectedByHunk, setSelectedByHunk] = useState<Record<number, number[]>>({})
+  const [optionsOpen, setOptionsOpen] = useState(false)
   const lastClicked = useRef<{ hunkIndex: number; lineIndex: number } | null>(null)
   const pane = useRef<HTMLElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
+  const optionsPanel = useRef<HTMLDivElement>(null)
   const diff = data?.diff || ''
   const combined = /^@@@/m.test(diff)
   const split = preferSplit && !combined
-  const showHunkActions = canApplyHunk && data && !data.binary && !data.empty && !data.truncated && !combined &&
+  // 差异选项菜单弹出时，点击面板与开关按钮之外的区域或按 Esc 关闭
+  useEffect(() => {
+    if (!optionsOpen) return
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Element | null
+      if (target?.closest('[data-diff-options-toggle]')) return
+      if (!optionsPanel.current?.contains(target as Node)) setOptionsOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        setOptionsOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [optionsOpen])
+  // 非默认选项（忽略空白 / 识别重命名 / 非默认上下文行数）时主进程不返回 hunkHashes，
+  // 块级与行级暂存按钮随之整体隐藏，避免与补丁引擎的固定选项错位
+  const optionsNonDefault = !!options && (options.contextLines !== 3 || options.ignoreWhitespace || options.detectRenames)
+  const showHunkActions = canApplyHunk && data && !data.binary && !data.empty && !data.truncated && !combined && !optionsNonDefault &&
     (data.scope === 'unstaged' || data.scope === 'staged')
   const showLineSelect = !!showHunkActions && canApplyLines && typeof onApplyLines === 'function'
   const showBlameButton = canBlame && typeof onOpenBlame === 'function' && !!data && !data.binary && data.scope !== 'untracked'
-  const rows = useMemo(() => diff && !data?.binary ? diffRows(diff, split) : [], [diff, data?.binary, split])
+  const unifiedWords = useMemo(() => !split && diff && !data?.binary ? computeUnifiedWordDiff(diff) : undefined, [diff, data?.binary, split])
+  const rows = useMemo(() => diff && !data?.binary ? diffRows(diff, split, unifiedWords) : [], [diff, data?.binary, split, unifiedWords])
+  // 「展开上下文」：相邻两个 @@ 头的新侧行号差判断中间是否有未显示的行
+  const expandAt = useMemo(() => {
+    const map = new Map<number, number>()
+    if (!onOptionsChange || !options || !rows.length) return map
+    if (options.contextLines >= 100000) return map
+    const heads: Array<{ row: number; start: number; count: number }> = []
+    rows.forEach((row, index) => {
+      if (!row.hunk) return
+      const head = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(row.cells[0].text)
+      if (head) heads.push({ row: index, start: Number(head[1]), count: head[2] === undefined ? 1 : Number(head[2]) })
+    })
+    for (let i = 1; i < heads.length; i++) {
+      const hidden = heads[i].start - (heads[i - 1].start + heads[i - 1].count)
+      if (hidden > 0) map.set(heads[i].row, hidden)
+    }
+    return map
+  }, [rows, options, onOptionsChange])
+  function expandContext() {
+    if (!options || !onOptionsChange) return
+    const next = CONTEXT_LADDER.find(value => value > options.contextLines)
+    onOptionsChange({ ...options, contextLines: next ?? 100000 })
+  }
   const hunks = useMemo(() => rows.flatMap((row, index) => row.hunk ? [index] : []), [rows])
   const changeIndicesByHunk = useMemo(() => {
     const map = new Map<number, number[]>()
@@ -279,8 +350,53 @@ export function GitDiffViewer({
     const match = selected && query ? cell.text.toLowerCase().indexOf(query.toLowerCase()) : -1
     if (match !== -1) return <>{cell.text.slice(0, match)}<mark>{cell.text.slice(match, match + query.length)}</mark>{cell.text.slice(match + query.length)}</>
     const tokens = colors.get(cell)
-    if (!tokens) return cell.text
-    return <>{!split && cell.text[0]}{tokens.map((token, index) => <span className="code-token" style={token.htmlStyle as CSSProperties} key={index}>{token.content}</span>)}</>
+    const words = cell.words
+    // 统一视图的首字符是 +/- 前缀，词级片段偏移基于去掉前缀后的内容
+    const prefixLength = split ? 0 : 1
+    if (!words?.length) {
+      if (!tokens) return cell.text
+      return <>{!split && cell.text[0]}{tokens.map((token, index) => <span className="code-token" style={token.htmlStyle as CSSProperties} key={index}>{token.content}</span>)}</>
+    }
+    const text = cell.text
+    const body = text.slice(prefixLength)
+    const pieces: Array<{ start: number; end: number; changed: boolean }> = []
+    let cursor = 0
+    for (const segment of words) {
+      if (segment.start > cursor) pieces.push({ start: cursor, end: segment.start, changed: false })
+      if (segment.end > cursor) {
+        pieces.push({ start: segment.start, end: segment.end, changed: true })
+        cursor = segment.end
+      }
+    }
+    if (cursor < body.length) pieces.push({ start: cursor, end: body.length, changed: false })
+    // 语法 token 平铺成字符区间；与文本不等长时放弃着色，优先保住词级高亮
+    const tokenSpans: Array<{ start: number; end: number; token: ThemedToken }> = []
+    if (tokens) {
+      let offset = 0
+      for (const token of tokens) {
+        tokenSpans.push({ start: offset, end: offset + token.content.length, token })
+        offset += token.content.length
+      }
+      if (offset !== body.length) tokenSpans.length = 0
+    }
+    const wordClass = cell.kind === 'add' ? 'gw-word-add' : 'gw-word-del'
+    const renderPiece = (piece: { start: number; end: number; changed: boolean }, key: number): ReactNode => {
+      const inner: ReactNode[] = []
+      let cursor = piece.start
+      for (const span of tokenSpans) {
+        if (span.end <= cursor) continue
+        if (span.start >= piece.end) break
+        const from = Math.max(span.start, cursor)
+        const to = Math.min(span.end, piece.end)
+        if (from > cursor) inner.push(body.slice(cursor, from))
+        inner.push(<span className="code-token" style={span.token.htmlStyle as CSSProperties} key={inner.length}>{body.slice(from, to)}</span>)
+        cursor = to
+        if (cursor >= piece.end) break
+      }
+      if (cursor < piece.end) inner.push(body.slice(cursor, piece.end))
+      return piece.changed ? <span className={wordClass} key={key}>{inner}</span> : <span key={key}>{inner}</span>
+    }
+    return <>{!split && text[0]}{pieces.map((piece, index) => renderPiece(piece, index))}</>
   }
 
   const path = data?.file || ''
@@ -294,6 +410,7 @@ export function GitDiffViewer({
         <div className="gw-changes-diff-path">
           <strong className="gw-clip gw-mono" title={data?.file}>{name || '差异对比'}</strong>
           {directory && <span className="gw-clip" title={directory}>{directory}</span>}
+          {data?.renamedFrom && <span className="gw-clip gw-diff-renamed" title={`重命名自 ${data.renamedFrom}`}>重命名自 {data.renamedFrom}</span>}
         </div>
         {data && <span className="gw-stat-mini" aria-label={`新增 ${data.additions} 行，删除 ${data.deletions} 行`}><span className="add">+{data.additions}</span><span className="del">−{data.deletions}</span></span>}
       </div>
@@ -330,6 +447,32 @@ export function GitDiffViewer({
           {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">
             <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} /><span className="gw-diff-label">追溯</span></button>
           </GitTooltip>}
+          {onOptionsChange && options && <>
+            <GitTooltip title="差异选项" desc="忽略空白、识别重命名与上下文行数">
+              <button type="button" className={`gw-btn gw-btn-sm gw-btn-ghost${optionsNonDefault ? ' gw-options-active' : ''}`}
+                aria-haspopup="menu" aria-expanded={optionsOpen} data-diff-options-toggle
+                onClick={() => setOptionsOpen(open => !open)}>
+                <SlidersHorizontal size={14} /><span className="gw-diff-label">差异选项</span>
+              </button>
+            </GitTooltip>
+            {optionsOpen && <div ref={optionsPanel} className="gw-diff-options" role="menu" aria-label="差异选项">
+              <label className="gw-diff-option">
+                <input type="checkbox" checked={options.ignoreWhitespace} onChange={event => onOptionsChange({ ...options, ignoreWhitespace: event.target.checked })} />
+                <span>忽略空白<small>行尾空格、缩进和换行符差异不再算作改动</small></span>
+              </label>
+              <label className="gw-diff-option">
+                <input type="checkbox" checked={options.detectRenames} onChange={event => onOptionsChange({ ...options, detectRenames: event.target.checked })} />
+                <span>识别重命名<small>改过名的文件按同一文件显示，只看内容变化</small></span>
+              </label>
+              <div className="gw-diff-option-cap">上下文行数</div>
+              <div className="gw-row gw-segmented" role="group" aria-label="上下文行数">
+                {CONTEXT_LADDER.map(value => <button type="button" key={value} className="gw-btn gw-btn-sm"
+                  aria-pressed={options.contextLines === value}
+                  onClick={() => onOptionsChange({ ...options, contextLines: value })}>{value === 100000 ? '全文' : value}</button>)}
+              </div>
+              <div className="gw-diff-option-note">改动块上下各显示多少行未变更代码。{optionsNonDefault ? '当前为非默认选项，块级与行级暂存按钮已暂时隐藏。' : ''}</div>
+            </div>}
+          </>}
         </div>
       </div>
     </div>
@@ -342,7 +485,15 @@ export function GitDiffViewer({
             : '没有可显示的改动')}
       </div>
         : <table className="gw-diff-table" data-layout={split ? 'split' : 'unified'}><tbody>
-          {visible.map((row, index) => <tr key={index} data-line={index} data-current={index === anchor} data-hunk-index={row.hunkIndex}>
+          {visible.map((row, index) => <Fragment key={index}>
+            {expandAt.get(index) !== undefined && <tr className="gw-diff-expand">
+              <td colSpan={split ? 2 : 1}>
+                <button type="button" className="gw-diff-expand-btn"
+                  aria-label={`展开上下文，中间还有 ${expandAt.get(index)} 行未显示`}
+                  onClick={expandContext}>展开上下文 · 中间还有 {expandAt.get(index)} 行未显示</button>
+              </td>
+            </tr>}
+            <tr data-line={index} data-current={index === anchor} data-hunk-index={row.hunkIndex}>
             {row.cells.map((cell, column) => {
               const selectable = showLineSelect && (cell.kind === 'add' || cell.kind === 'del') && cell.hunkIndex !== undefined && cell.lineIndex !== undefined
               const lineChecked = selectable && !!(selectedByHunk[cell.hunkIndex!]?.includes(cell.lineIndex!))
@@ -385,7 +536,8 @@ export function GitDiffViewer({
                 </>}
               </td>
             })}
-          </tr>)}
+          </tr>
+          </Fragment>)}
         </tbody></table>}
       {rows.length > limit && <button type="button" className="gw-btn gw-btn-ghost gw-changes-diff-more" onClick={() => setLimit(previous => previous + 800)}>显示更多（剩余 {rows.length - limit} 行）</button>}
     </div>

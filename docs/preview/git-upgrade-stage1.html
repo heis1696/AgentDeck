@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Git 工作台 · 完善第一批（差异选项 / 提交图 / 同步安全）视觉基准</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+button{font:inherit;color:var(--text);background:var(--bg-raised);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+button.ghost{background:transparent;border-color:transparent}button.danger{color:var(--status-failed-fg);border-color:color-mix(in srgb,var(--status-failed-fg) 40%,transparent)}
+button:disabled{opacity:.5}
+h2{font-size:13px;margin:0 0 8px;color:var(--text-dim);font-weight:600}
+section{margin:16px 18px}.panel{border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.end{margin-left:auto}.dim{color:var(--text-dim)}.faint{color:var(--text-faint)}
+.bar{padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-raised)}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}.seg button{border:0;border-radius:0;background:transparent;padding:3px 10px}
+.seg button[aria-pressed=true]{background:var(--bg-selected);color:var(--accent);font-weight:600}
+.mono,code,pre{font:12px/1.6 Consolas,"Cascadia Mono",monospace}
+table{width:100%;border-collapse:collapse}td{padding:0 10px;white-space:pre;vertical-align:top;height:24px}
+td.old,td.new{width:50%}td.ctx{background:var(--bg)}td del,td ins{text-decoration:none}
+td[data-kind=del]{background:var(--tok-diff-del-bg)}td[data-kind=add]{background:var(--tok-diff-add-bg)}
+.ln{display:inline-block;min-width:30px;color:var(--text-faint);user-select:none}
+/* 词级高亮：只描真正变化的片段，底色由现有 diff 前景令牌派生，深浅主题自动适配 */
+.w-del{background:color-mix(in srgb,var(--tok-diff-del-fg) 42%,transparent);border-radius:2px}
+.w-add{background:color-mix(in srgb,var(--tok-diff-add-fg) 42%,transparent);border-radius:2px}
+.expand{display:block;width:100%;text-align:center;background:var(--bg-inset);color:var(--text-dim);border:0;border-top:1px dashed var(--border);border-bottom:1px dashed var(--border);padding:2px;font-size:12px}
+.expand:hover{color:var(--accent)}
+.pop{display:inline-block;vertical-align:top;width:290px;margin:8px 0 0 8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.pop label{display:flex;gap:8px;align-items:flex-start;padding:4px 2px}.pop label small{display:block;color:var(--text-faint)}
+.pop .cap{font-size:12px;color:var(--text-faint);margin-top:6px}.pop .seg button{padding:2px 9px}
+.note{padding:6px 2px;color:var(--text-faint);font-size:12px}
+/* 提交图：行高 30、泳道起点 16、间距 14，与 LogGraphPane 现值一致 */
+.commit{display:grid;grid-template-columns:96px minmax(0,1fr) 110px 60px 60px;align-items:center;height:30px;padding-right:10px}
+.commit.sel{background:var(--bg-selected);box-shadow:inset 3px 0 0 var(--accent)}.commit.sel .msg{font-weight:600}
+.commit svg{display:block}.hi{stroke-width:2.5}.dm{opacity:.26}
+.pseudo .msg{color:var(--text-dim)}
+.chip{display:inline-block;margin-right:4px;padding:0 6px;border-radius:4px;font-size:12px;line-height:18px;border:1px solid var(--border)}
+.chip.head{color:var(--accent);border-color:var(--accent)}.chip.remote{color:var(--text-dim)}.chip.staged{background:var(--tok-diff-add-bg);color:var(--tok-diff-add-fg);border-color:transparent}
+.chip.unstaged{background:var(--tok-diff-del-bg);color:var(--tok-diff-del-fg);border-color:transparent}
+.legend{display:flex;gap:14px;padding:6px 12px;font-size:12px;color:var(--text-dim)}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+/* 同步菜单与确认框 */
+.menu{width:340px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.menu h4{margin:6px 8px 2px;font-size:12px;color:var(--text-faint);font-weight:600}
+.mi{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:6px;padding:5px 10px}.mi:hover{background:var(--bg-hover)}
+.mi small{display:block;color:var(--text-faint)}.mi.new{box-shadow:inset 2px 0 0 var(--accent)}.mi.dangerous{color:var(--status-failed-fg)}.mi.dangerous small{color:var(--text-faint)}
+.dlg{width:430px;border:1px solid var(--border);border-radius:10px;background:var(--bg-raised);padding:14px 16px;box-shadow:0 14px 40px rgba(0,0,0,.28)}
+.dlg b{font-size:14px}.dlg pre{white-space:pre-wrap;color:var(--text-dim);margin:8px 0 12px}
+.tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;background:var(--accent-soft);color:var(--accent);font-size:11px;vertical-align:1px}
+</style>
+
+<h2 style="margin:16px 18px 0">A · 差异查看器：差异选项、词级高亮、展开上下文</h2>
+<section class="panel" style="margin-top:8px">
+  <div class="bar">
+    <div class="row">
+      <strong class="mono">sync.ts</strong><span class="faint">src/main/git-ui/</span>
+      <span class="faint"><b style="color:var(--tok-diff-add-fg)">+4</b> <b style="color:var(--tok-diff-del-fg)">−3</b></span>
+      <span class="end"></span>
+      <span class="seg" aria-label="差异展示模式"><button aria-pressed="true">左右分栏</button><button aria-pressed="false">统一内联</button></span>
+      <input placeholder="查找差异 /" style="width:150px" class="mono">
+      <button class="ghost" aria-label="上一改动">↑</button><button class="ghost" aria-label="下一改动">↓</button>
+      <button class="ghost primary" aria-haspopup="menu" aria-expanded="true">差异选项 ▾<span class="tag">新</span></button>
+    </div>
+    <div class="pop" role="menu">
+      <label><input type="checkbox"> <span>忽略空白<small>行尾空格、缩进和换行符差异不再算作改动</small></span></label>
+      <label><input type="checkbox" checked> <span>识别重命名<small>改过名的文件按同一文件显示，只看内容变化</small></span></label>
+      <div class="cap">上下文行数</div>
+      <span class="seg"><button>3</button><button>10</button><button aria-pressed="true">30</button><button>全文</button></span>
+      <div class="note">改动块上下各显示多少行未变更代码。开启忽略空白或调整行数后，块级暂存按钮会暂时隐藏。</div>
+    </div>
+  </div>
+  <table class="mono" aria-label="差异内容">
+    <tr><td class="old ctx"><span class="ln">118</span>function plan(input: GitSyncInput) {</td><td class="new ctx"><span class="ln">118</span>function plan(input: GitSyncInput) {</td></tr>
+    <tr><td class="old ctx"><span class="ln">119</span>  const base = DEFAULT_TIMEOUT_MS</td><td class="new ctx"><span class="ln">119</span>  const base = DEFAULT_TIMEOUT_MS</td></tr>
+    <tr><td class="old" data-kind="del"><span class="ln">120</span>  const timeout = <span class="w-del">120</span>_000</td><td class="new" data-kind="add"><span class="ln">120</span>  const timeout = <span class="w-add">180</span>_000</td></tr>
+    <tr><td class="old" data-kind="del"><span class="ln">121</span>  return runGitStream(cwd, args, { timeoutMs })</td>
+        <td class="new" data-kind="add"><span class="ln">121</span>  return runGitStream(cwd, args, { timeoutMs<span class="w-add">, signal</span> })</td></tr>
+    <tr><td class="old" data-kind="del"><span class="ln">122</span>}</td><td class="new" data-kind="add"><span class="ln">122</span>}</td></tr>
+    <tr><td class="old ctx"><span class="ln">123</span></td><td class="new ctx"><span class="ln">123</span></td></tr>
+    <tr><td colspan="2" style="padding:0"><button class="expand">⌃ 展开上下文 · 中间还有 42 行未显示</button></td></tr>
+    <tr><td class="old ctx"><span class="ln">166</span>export async function fetchAll(input) {</td><td class="new ctx"><span class="ln">166</span>export async function fetchAll(input) {</td></tr>
+  </table>
+  <div class="note" style="padding:8px 12px">词级高亮只描真正变化的片段（如 <code>120</code>→<code>180</code>、新增的 <code>, signal</code>），不是整行染色。左右两行按内容相似度配对：相似的对放同一行，多出来的一侧留空。</div>
+</section>
+
+<h2>B · 提交图：按分支配色、选中高亮上下游、未提交改动置顶</h2>
+<section class="panel" style="margin-top:8px">
+  <div class="bar row"><input placeholder="搜索提交信息 / Hash / 作者 / 分支名…" style="width:260px">
+    <select><option>常用分支</option></select><span class="faint">选中 <code>a1b2c3d</code> 时，与它相连的整条路径高亮，无关泳道变淡</span></div>
+  <!-- 每行一个 SVG，泳道 x：0列=16、1列=30、3列=58；hi=高亮 dm=变淡 -->
+  <div class="commit pseudo" role="button" title="点击切到工作区变更">
+    <svg width="96" height="30"><line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <line class="hi" x1="16" y1="20" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" stroke-dasharray="3 3"/>
+      <circle cx="16" cy="15" r="4.5" fill="var(--bg)" stroke="var(--git-lane-0)" stroke-width="1.5" stroke-dasharray="2.5 2"/></svg>
+    <span class="msg"><span class="chip staged">已暂存 1</span><span class="chip unstaged">未暂存 2</span>未提交改动</span>
+    <span class="faint">工作区</span><span class="faint mono">—</span><span class="faint">现在</span></div>
+  <div class="commit sel">
+    <svg width="96" height="30"><line class="hi" x1="16" y1="0" x2="16" y2="15" stroke="var(--git-lane-0)" stroke-width="2" stroke-dasharray="3 3"/>
+      <line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <line class="hi" x1="16" y1="15" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2"/>
+      <path class="hi" d="M16 15 C16 22.5, 30 22.5, 30 30" fill="none" stroke="var(--git-lane-1)" stroke-width="2"/>
+      <circle cx="16" cy="15" r="7.5" fill="none" stroke="var(--git-lane-0)" stroke-width="1.5" opacity=".45"/>
+      <circle cx="16" cy="15" r="4.5" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5"/></svg>
+    <span class="msg"><span class="chip head">HEAD → main</span><span class="chip remote">origin/main</span>合并分支 feature/lock</span>
+    <span class="dim">噶啦玛</span><span class="faint mono">a1b2c3d</span><span class="faint">2 小时前</span></div>
+  <div class="commit">
+    <svg width="96" height="30"><line class="hi" x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2"/>
+      <line class="hi" x1="30" y1="0" x2="30" y2="30" stroke="var(--git-lane-1)" stroke-width="2"/>
+      <line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <circle cx="30" cy="15" r="4" fill="var(--git-lane-1)" stroke="var(--bg)" stroke-width="1.5"/>
+      <circle class="dm" cx="58" cy="15" r="4" fill="var(--git-lane-4)" stroke="var(--bg)" stroke-width="1.5"/></svg>
+    <span class="msg"><span class="chip" style="color:var(--git-lane-1);border-color:var(--git-lane-1)">feature/lock</span>修复陈旧锁清理</span>
+    <span class="dim">噶啦玛</span><span class="faint mono">9e0f1a2</span><span class="faint">3 小时前</span></div>
+  <div class="commit">
+    <svg width="96" height="30"><line class="hi" x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2"/>
+      <line class="hi" x1="30" y1="0" x2="30" y2="30" stroke="var(--git-lane-1)" stroke-width="2"/>
+      <line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <circle cx="16" cy="15" r="4" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5"/></svg>
+    <span class="msg">拉取拆成获取与本地应用两段</span><span class="dim">疾风码手</span><span class="faint mono">77c31e0</span><span class="faint">昨天</span></div>
+  <div class="commit">
+    <svg width="96" height="30"><line class="hi" x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2"/>
+      <path class="hi" d="M30 0 C30 7.5, 16 7.5, 16 15" fill="none" stroke="var(--git-lane-1)" stroke-width="2"/>
+      <line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <circle cx="16" cy="15" r="4" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5"/></svg>
+    <span class="msg">调整大仓超时预算</span><span class="dim">噶啦玛</span><span class="faint mono">5b6d7e8</span><span class="faint">昨天</span></div>
+  <div class="commit">
+    <svg width="96" height="30"><line class="hi" x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2"/>
+      <line class="dm" x1="58" y1="0" x2="58" y2="30" stroke="var(--git-lane-4)" stroke-width="2"/>
+      <circle cx="16" cy="15" r="4" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5"/></svg>
+    <span class="msg">内置一站式 Git 工作台</span><span class="dim">ZCode-flash编程</span><span class="faint mono">c0d1e2f</span><span class="faint">前天</span></div>
+  <div class="legend"><span><i style="background:var(--git-lane-0)"></i>main 及其祖线（固定 0 号色）</span><span><i style="background:var(--git-lane-1)"></i>feature/lock（按分支名取稳定色）</span><span><i style="background:var(--git-lane-4)"></i>agentdeck/task-y（与所选提交无关，变淡）</span></div>
+  <div class="note" style="padding:0 12px 8px">「未提交改动」行只在有改动时出现，点击切到工作区变更；没有改动时不占位。悬停某提交时同样预览高亮，移开恢复。</div>
+</section>
+
+<h2>C · 同步菜单：带保护的强制推送、清理已删除的远端分支</h2>
+<section class="row" style="align-items:flex-start">
+  <div class="menu" role="menu">
+    <h4>同步</h4>
+    <button class="mi">一键同步<small>先拉取远端更新，再推送本地提交</small></button>
+    <button class="mi">仅检查远端更新<small>只刷新领先和落后的数量，不改动本地文件</small></button>
+    <button class="mi new">检查更新并清理已删除的远端分支<span class="tag">新</span><small>远端已经删掉的分支会从本地列表移除，本地分支不受影响</small></button>
+    <h4>拉取方式</h4>
+    <button class="mi">☑ 智能合并　☐ 手动合并　☐ 变基更新　☐ 仅快进</button>
+    <h4>遇到冲突</h4>
+    <button class="mi">遇冲突时自动派 Agent 智能解决</button>
+    <h4>推送</h4>
+    <button class="mi dangerous new">强制推送（带保护）…<span class="tag">新</span><small>用于改写过历史的分支。只在远端仍是本机上次看到的提交时才覆盖，远端有别人的新提交会直接拒绝</small></button>
+  </div>
+  <div class="dlg" role="dialog" aria-labelledby="ft">
+    <b id="ft">强制推送到 origin/main？<span class="tag">点「强制推送」后弹出</span></b>
+    <pre>这个分支的历史被改写过（提交做过修补或变基），普通推送会被拒绝。
+
+只有当远端 main 仍停在 9e0f1a2（本机上次看到的提交）时才会覆盖。
+如果别人在这期间推送了新提交，会直接拒绝，不会丢任何提交。</pre>
+    <div class="row"><button>取消</button><button class="danger end">仍然强制推送</button></div>
+  </div>
+</section>
+<div class="note" style="margin:0 18px 16px">实现约定：尺寸与间距沿用现有组件，不新造视觉语言；颜色只用令牌，词级高亮底色用 color-mix 从 --tok-diff-*-fg 派生；文案用简短自然的中文，不加表情符号；深浅主题与窄窗都要成立。</div>
+</html>

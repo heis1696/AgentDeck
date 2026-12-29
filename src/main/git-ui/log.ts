@@ -7,7 +7,7 @@ import type {
   GitCommitOpData, GitCommitOpInput, GitCompareMode, GitCompareRefsData, GitCompareRefsRequest,
   GitLogCommit, GitLogData, GitLogRequest, GitUiErrorCode, GitUiResult
 } from '../../shared/git-ui'
-import type { RepoContext } from './guard'
+import { overwriteListToken, type RepoContext } from './guard'
 import { validateFiles, type WriteContext } from './commit'
 import { GIT_PROGRESS_POLICIES } from './progress'
 import { safePath } from './safe-path'
@@ -501,8 +501,12 @@ async function findHardResetOverwrites(write: WriteContext, sha: string): Promis
 
 export async function commitOp(write: WriteContext, input: GitCommitOpInput): Promise<GitUiResult<GitCommitOpData>> {
   try {
-    if (!['checkout', 'checkout-file', 'cherry-pick', 'revert', 'reset'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
+    if (!['checkout', 'checkout-file', 'cherry-pick', 'revert', 'reset', 'fixup', 'rebase-interactive'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
     if (input.op === 'reset' && !['soft', 'mixed', 'hard'].includes(input.resetMode)) throw new LogError('bad-request', '无效的重置模式')
+    if (input.op === 'fixup' || input.op === 'rebase-interactive') {
+      // 占位：阶段 2 由 rebase-plan.ts 实现（fixup = commit --fixup；交互式变基 = 注入 todo）
+      throw new LogError('unsupported', '交互式变基尚未可用')
+    }
     const sha = await resolveCommit(write, input.commitSha)
     if (input.expectedHeadSha !== undefined && (await headSha(write)) !== input.expectedHeadSha.toLowerCase()) throw new LogError('stale-ref', 'HEAD 已变化，请刷新后重试')
     let args: string[]
@@ -530,11 +534,19 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
       if (parentCount <= 1 && input.mainline !== undefined) throw new LogError('bad-request', '非合并提交不能指定主线父提交编号')
       args = [input.op, ...(input.op === 'revert' ? ['--no-edit'] : []), ...(input.mainline !== undefined ? ['-m', String(input.mainline)] : []), sha]
     }
-    // 硬重置：执行前找出会被覆盖的未跟踪文件（含忽略文件、目录与文件互相遮挡），未显式授权则拒绝
-    if (input.op === 'reset' && input.resetMode === 'hard' && input.allowOverwriteUntracked !== true) {
+    // 硬重置：执行前找出会被覆盖的未跟踪文件（含忽略文件、目录与文件互相遮挡）。
+    // 首次与授权重试都复扫，并以清单标识（overwriteToken）绑定用户确认过的内容：
+    // 确认期间清单变化（新增/删除文件）则拒绝并返回新清单，避免放行用户没有确认过的文件。
+    if (input.op === 'reset' && input.resetMode === 'hard') {
       const overwriteFiles = await findHardResetOverwrites(write, sha)
       if (overwriteFiles.length) {
-        throw new LogError('git-failed', `硬重置会覆盖 ${overwriteFiles.length} 个未跟踪文件（含忽略文件），请确认后再执行`, undefined, undefined, undefined, overwriteFiles)
+        const overwriteToken = overwriteListToken(overwriteFiles)
+        if (input.allowOverwriteUntracked !== true) {
+          return { ok: false, code: 'git-failed', error: `硬重置会覆盖 ${overwriteFiles.length} 个未跟踪文件（含忽略文件），请确认后再执行`, overwriteFiles, overwriteToken }
+        }
+        if (input.overwriteToken !== overwriteToken) {
+          return { ok: false, code: 'git-failed', error: '待覆盖文件清单已变化，请重新确认', overwriteFiles, overwriteToken }
+        }
       }
     }
     const isLargeWrite = input.op === 'checkout' || input.op === 'reset' || input.op === 'cherry-pick' || input.op === 'revert'

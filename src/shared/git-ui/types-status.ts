@@ -159,6 +159,8 @@ export interface GitWorkbenchStatus {
   behind: number
   conflictKind?: GitConflictKind
   conflictFiles: string[]
+  /** 变基进行中：当前停在第几步 / 共几步（读 rebase-merge 的 msgnum 与 end） */
+  conflictProgress?: { step: number; total: number }
   /** 不在 conflictFiles 中、但内容里仍有冲突标记的已改动文件 */
   markerFiles?: string[]
   /** 暂存区内容标识；提交时回传，用于确认提交的就是用户看到的内容 */
@@ -195,6 +197,12 @@ export interface GitUiDiffRequest {
   targetRef?: string
   /** scope='range' 时可选：'three-dot'（默认，共同祖先）| 'two-dot'（两端直接差异） */
   compareMode?: GitCompareMode
+  /** 上下文行数，默认 3（取值 0..100000，「全文」传 100000）；「展开上下文」时带新值重新请求 */
+  contextLines?: number
+  /** 忽略空白差异（-w）。开启后不返回 hunkHashes，块级/行级暂存按钮随之隐藏 */
+  ignoreWhitespace?: boolean
+  /** 识别重命名；默认关闭，与补丁引擎的 --no-renames 保持一致。只影响展示 */
+  detectRenames?: boolean
 }
 export interface GitUiDiffData {
   file: string
@@ -208,6 +216,10 @@ export interface GitUiDiffData {
   note?: string
   /** 非截断 unstaged/staged diff 中各 Hunk 原始字节的 SHA-256 摘要，用于块级写入防内容漂移 */
   hunkHashes?: string[]
+  /** 本次差异实际使用的上下文行数（请求未指定时为 3） */
+  contextLines?: number
+  /** detectRenames=true 且 git 判定为重命名时的原路径 */
+  renamedFrom?: string
 }
 export interface GitChangedFileSummary {
   status: string

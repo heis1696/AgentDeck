@@ -42,6 +42,15 @@ export function shouldOpenAuthPrompt(failed: GitFailure, allowInteractiveAuth?: 
 
 export const PUSH_BEHIND_PATTERN = /non-fast-forward|fetch first|contains work that you do not have locally|tip of your current branch is behind|\[rejected\]/i
 
+export function confirmForcePush() {
+  return ui.confirm({
+    title: '强制推送到远端分支？',
+    body: '这个分支的历史被改写过（提交做过修补或变基），普通推送会被拒绝。\n\n只有当远端分支仍停在本机上次看到的提交时才会覆盖。\n如果别人在这期间推送了新提交，会直接拒绝，不会丢任何提交。',
+    confirmText: '仍然强制推送',
+    danger: true
+  })
+}
+
 export async function confirmPush(preview: GitSyncData, snapshot: GitWorkbenchStatus, current: () => GitWorkbenchStatus | undefined) {
   const key = preview.pushTargetKey && `agentdeck:git-workbench:push:${preview.pushTargetKey}`
   let previous: string | null = null

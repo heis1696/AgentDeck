@@ -105,7 +105,7 @@ export type GitBranchOpInput =
   | { dir: string; op: 'rename'; name: string; newName: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'delete'; name: string; force?: boolean; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'merge'; name: string; refKind?: 'local' | 'remote'; noFf?: boolean; ffOnly?: boolean; expectedSourceSha?: string; expectedHeadSha?: string; expectedBranch?: string }
-  | { dir: string; op: 'rebase'; name: string; refKind?: 'local' | 'remote'; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'rebase'; name: string; refKind?: 'local' | 'remote'; /** 用户选定来源时看到的提交；主进程把来源解析成 SHA 后必须与之相符，并始终变基到该 SHA */ expectedSourceSha?: string; expectedHeadSha?: string; expectedBranch?: string }
 export interface GitBranchOpData {
   op: GitBranchOpInput['op']
   branch: string
@@ -140,11 +140,86 @@ export type GitCommitOpInput =
   | { dir: string; op: 'checkout-file'; commitSha: string; file: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'cherry-pick'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'revert'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
-  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; allowOverwriteUntracked?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; allowOverwriteUntracked?: boolean; /** 首次返回的 overwriteToken：复扫清单一致才执行，否则再次返回清单 */ overwriteToken?: string; expectedHeadSha?: string; expectedBranch?: string }
+  /** 把当前暂存内容记为 fixup! 提交；之后带 --autosquash 变基时并入目标提交 */
+  | { dir: string; op: 'fixup'; commitSha: string; expectedHeadSha?: string; expectedBranch?: string }
+  | {
+    dir: string; op: 'rebase-interactive'
+    /** 变基起点（基点提交）的完整 SHA */
+    onto: string
+    /** 用户确认后的待重排清单，按重放顺序（从旧到新，与 git todo 同序）；每个 sha 必须在 onto..HEAD 内 */
+    steps: GitRebaseStep[]
+    /** 同步移动范围内指向这些提交的本地分支（--update-refs，需 git >= 2.38） */
+    updateRefs?: boolean
+    /** 用户在计划对话框看到的 HEAD，主进程必须复核后才执行 */
+    expectedHeadSha: string
+    expectedBranch?: string
+  }
 export interface GitCommitOpData {
   op: GitCommitOpInput['op']
   summary: string
   headSha?: string
   conflictFiles?: string[]
   conflictKind?: GitConflictKind
+}
+/* ============================================================
+   阶段 2 增量契约（交互式变基计划 / 冲突预检）
+   ============================================================ */
+
+export type GitRebaseStepAction = 'pick' | 'squash' | 'fixup' | 'reword' | 'drop'
+export interface GitRebaseStep {
+  /** 完整提交 SHA */
+  sha: string
+  action: GitRebaseStepAction
+  /** 仅 action='reword'：新的提交说明（必填） */
+  message?: string
+}
+export interface GitRebasePlanRequest {
+  dir: string
+  /** 变基起点的完整 SHA */
+  onto: string
+}
+export interface GitRebasePlanCommit {
+  sha: string
+  shortHash: string
+  subject: string
+  author: string
+  authorDate: string
+  parents: string[]
+  /** fixup! / squash! 提交的目标提交 SHA（git 自动排序时排到它后面） */
+  fixupTarget?: string
+}
+export interface GitRebasePlanData {
+  onto: string
+  headSha: string
+  branch: string
+  /** 待重排的提交，从旧到新（重放顺序）；合并提交不在其中 */
+  commits: GitRebasePlanCommit[]
+  /** 范围内会被展平的合并提交数 */
+  mergeCount: number
+  /** git >= 2.38 支持 --update-refs */
+  updateRefsSupported: boolean
+  /** 范围内指向这些提交、开启 updateRefs 后会一起移动的本地分支 */
+  movableBranches: string[]
+  /** 无法规划时的原因（工作区有未提交改动、游离 HEAD、已有变基进行中等），此时 commits 为空 */
+  blocked?: string
+}
+export interface GitMergePreviewRequest {
+  dir: string
+  /** 来源：分支名（配合 refKind）或完整提交 SHA */
+  source: string
+  refKind?: 'local' | 'remote'
+  /** 'merge'（默认）：模拟把来源合入当前分支；'rebase'：模拟把当前分支变基到来源（按净变更近似） */
+  mode?: 'merge' | 'rebase'
+}
+/** clean=无冲突；conflict=存在冲突；unknown=无法可靠模拟（见 reason）；merged=来源已包含在当前分支；up-to-date=当前分支已包含来源（变基无需进行） */
+export type GitMergePreviewOutcome = 'clean' | 'conflict' | 'unknown' | 'merged' | 'up-to-date'
+export interface GitMergePreviewData {
+  outcome: GitMergePreviewOutcome
+  sourceSha: string
+  headSha: string
+  mergeBaseSha?: string
+  conflictFiles: string[]
+  /** outcome='unknown' 时说明无法可靠模拟的原因 */
+  reason?: string
 }

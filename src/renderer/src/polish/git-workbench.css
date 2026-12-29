@@ -2033,6 +2033,15 @@
 .gw-option-card small { color: var(--text-dim); font-size: var(--text-caption); line-height: var(--leading-tight); }
 .gw-option-card.is-danger:has(input:checked) { border-color: var(--status-failed); background: var(--status-failed-bg); }
 .gw-option-card.is-danger input { accent-color: var(--status-failed); }
+
+.gw-repos-prune {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-dim);
+}
+
+.gw-repos-prune input { accent-color: var(--accent); }
 .gw-option-card.is-danger b { color: var(--status-failed-fg); }
 
 /* ============================================================

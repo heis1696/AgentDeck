@@ -10,7 +10,9 @@ import { hashRawHunk, HUNK_DIFF_OPTIONS, parseRawDiffPatch } from './patch'
 
 const DIFF_MAX_BYTES = 256 * 1024
 const METADATA_MAX_BYTES = 128 * 1024
-const DIFF_OPTIONS = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames']
+// 展示层基础选项；--no-renames 只在未开启 detectRenames 时追加（默认与补丁引擎 patch.ts 的固定选项一致）
+const DIFF_OPTIONS = ['--no-ext-diff', '--no-textconv', '--no-color']
+const DEFAULT_CONTEXT_LINES = 3
 
 type GitReadResult = Awaited<ReturnType<ReadContext['git']>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
@@ -124,9 +126,11 @@ interface Numstat {
   deletions: number
   binary: boolean
   entries: number
+  /** -z numstat 重命名记录的源路径（旧路径原始字节，未加引号） */
+  renamedFrom?: string
 }
 
-function parseNumstat(raw: string, file: string, noIndex: boolean): GitUiResult<Numstat> {
+function parseNumstat(raw: string, file: string, noIndex: boolean, detectRenames = false): GitUiResult<Numstat> {
   const records = raw.split('\0')
   const data: Numstat = { additions: 0, deletions: 0, binary: false, entries: 0 }
   for (let index = 0; index < records.length; index++) {
@@ -135,12 +139,22 @@ function parseNumstat(raw: string, file: string, noIndex: boolean): GitUiResult<
     const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record)
     if (!match) return failure('git-failed', '无法解析 Git 差异统计')
     let reportedFile = match[3]
+    let renameSource: string | undefined
     if (!reportedFile) {
       const oldFile = records[++index]
       reportedFile = records[++index]
-      if (!noIndex || oldFile !== '/dev/null' || !reportedFile) return failure('bad-request', '差异不是单文件')
+      // -z numstat 对新建文件（/dev/null）与重命名记录都拆成额外 NUL 字段
+      const renamePair = detectRenames && oldFile && oldFile !== '/dev/null' && !!reportedFile
+      const nullNew = noIndex && oldFile === '/dev/null'
+      if (!renamePair && !nullNew) return failure('bad-request', '差异不是单文件')
+      if (renamePair) renameSource = oldFile
     }
-    if (reportedFile !== file) return failure('bad-request', '差异包含其他文件或目录')
+    if (reportedFile !== file) {
+      // detectRenames 下相似度低于阈值时旧路径按独立删除展示：跳过它，只统计目标文件
+      if (!detectRenames) return failure('bad-request', '差异包含其他文件或目录')
+      continue
+    }
+    if (renameSource) data.renamedFrom = renameSource
     data.entries++
     if (match[1] === '-' || match[2] === '-') data.binary = true
     else {
@@ -356,6 +370,19 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       return await readUntrackedDiff(root, file, filePath, inspected.data.identity)
     }
 
+    // 展示选项归一化（IPC 校验器已约束取值，这里对直连调用再做防御性钳制）
+    const contextLines = typeof input.contextLines === 'number' && Number.isFinite(input.contextLines)
+      ? Math.min(100000, Math.max(0, Math.floor(input.contextLines))) : DEFAULT_CONTEXT_LINES
+    const ignoreWhitespace = input.ignoreWhitespace === true
+    const detectRenames = input.detectRenames === true
+    // 硬规则：非默认选项时不产出 hunkHashes——补丁引擎 patch.ts 按固定选项（-U3、--no-renames）
+    // 重读 diff 生成补丁，展示选项一变 hunk 序号与行序号就对不上；前端据此隐藏块级/行级暂存按钮。
+    const nonDefaultOptions = contextLines !== DEFAULT_CONTEXT_LINES || ignoreWhitespace || detectRenames
+    // 上下文行数：默认沿用 HUNK_DIFF_OPTIONS 的 -U3；显式指定时替换同位置的 -U 值
+    const hunkOptions = contextLines === DEFAULT_CONTEXT_LINES
+      ? HUNK_DIFF_OPTIONS
+      : HUNK_DIFF_OPTIONS.map(option => option === '-U3' ? `-U${contextLines}` : option)
+
     const prefix = ['-C', root, '-c', 'diff.suppressBlankEmpty=false']
     if (input.scope === 'commit') prefix.push('diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '-r')
     else {
@@ -363,13 +390,37 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       if (input.scope === 'staged') prefix.push('--cached')
     }
     prefix.push(...DIFF_OPTIONS)
-    const tail = [...revisions, '--', literal]
+    // detectRenames：显式 --find-renames（diff-tree 是 plumbing，不读 diff.renames 默认值；
+    // porcelain 传显式旗标也免受用户 diff.renames=false 配置影响）。默认路径保持 --no-renames 与补丁引擎一致。
+    prefix.push(detectRenames ? '--find-renames' : '--no-renames')
+    // detectRenames：git 的重命名探测要求 pathspec 同时匹配新旧两个路径，单路径过滤会在树差
+    // 阶段剪掉旧路径导致探测失效；先用同参数的 name-status 全量扫描找到源路径（截断则放弃）。
+    let renameSource: string | undefined
+    if (detectRenames) {
+      const scan = await ctx.git([...prefix, '--name-status', '-z', ...revisions], { maxBytes: METADATA_MAX_BYTES })
+      if (scan.ok && !scan.truncated) {
+        const fields = scan.stdout.split('\0')
+        for (let index = 0; index < fields.length; index++) {
+          const status = fields[index]
+          if (!status) continue
+          // R（重命名）/ C（复制）记录带两个路径字段，其余状态一个
+          const paired = status[0] === 'R' || status[0] === 'C'
+          const source = fields[++index] ?? ''
+          const target = paired ? fields[++index] ?? '' : source
+          if (target === file) {
+            if (paired) renameSource = source
+            break
+          }
+        }
+      }
+    }
+    const tail = [...revisions, '--', ...(renameSource ? [renameSource, file] : [file]).map(path => `:(top,literal)${path}`)]
     // 工作区单文件只遍历一次。-z --patch 用双 NUL 分隔统计和原始补丁，
     // 字节切分可保留非 UTF-8 行的 hunk 校验值。冲突合并输出等特殊格式走原路径。
     let statsText: string | undefined
     let combined: GitReadResult | undefined
     if (actionable) {
-      const both = await ctx.git([...prefix, '--numstat', '-z', '--patch', ...HUNK_DIFF_OPTIONS, ...tail],
+      const both = await ctx.git([...prefix, '--numstat', '-z', '--patch', ...hunkOptions, ...(ignoreWhitespace ? ['-w'] : []), ...tail],
         { maxBytes: METADATA_MAX_BYTES + DIFF_MAX_BYTES, captureBuffer: true })
       if (!both.ok && !both.truncated) return gitFailure(both)
       const bytes = both.stdoutBuffer
@@ -381,11 +432,11 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       } else if (!both.truncated && !both.stdout) statsText = ''
     }
     if (statsText === undefined) {
-      const stats = await ctx.git([...prefix, '--numstat', '-z', ...tail], { maxBytes: METADATA_MAX_BYTES })
+      const stats = await ctx.git([...prefix, '--numstat', '-z', ...(ignoreWhitespace ? ['-w'] : []), ...tail], { maxBytes: METADATA_MAX_BYTES })
       if (stats.truncated || !stats.ok) return gitFailure(stats)
       statsText = stats.stdout
     }
-    const counts = parseNumstat(statsText, file, false)
+    const counts = parseNumstat(statsText, file, false, detectRenames)
     if (!counts.ok) return counts
     const checked = await inspectFile(root, file)
     if (!checked.ok) return checked
@@ -402,13 +453,18 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
           binary: counts.data.binary,
           truncated: false,
           empty: !counts.data.entries,
+          contextLines,
+          ...(counts.data.renamedFrom ? { renamedFrom: counts.data.renamedFrom } : {}),
           ...(note ? { note } : {})
         }
       }
     }
     const options = { maxBytes: DIFF_MAX_BYTES, captureBuffer: actionable }
     const patch = combined ?? await ctx.git([
-      ...prefix, '--patch', ...(actionable ? HUNK_DIFF_OPTIONS : []), ...tail
+      ...prefix, '--patch',
+      ...(actionable ? hunkOptions : contextLines !== DEFAULT_CONTEXT_LINES ? [`-U${contextLines}`] : []),
+      ...(ignoreWhitespace ? ['-w'] : []),
+      ...tail
     ], options)
     if (!patch.ok && !patch.truncated) return gitFailure(patch)
     const finalCheck = await inspectFile(root, file)
@@ -426,7 +482,9 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         binary: false,
         truncated: bounded.truncated,
         empty: false,
-        ...(actionable && !bounded.truncated && patch.stdoutBuffer
+        contextLines,
+        ...(counts.data.renamedFrom ? { renamedFrom: counts.data.renamedFrom } : {}),
+        ...(actionable && !nonDefaultOptions && !bounded.truncated && patch.stdoutBuffer
           ? { hunkHashes: parseRawDiffPatch(patch.stdoutBuffer).hunks.map(hunk => hashRawHunk(hunk.bytes)) } : {}),
         ...(note ? { note } : {})
       }

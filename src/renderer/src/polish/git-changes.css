@@ -149,6 +149,77 @@
 .gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary) { background: transparent; border-color: transparent; }
 .gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary):hover { background: var(--bg-hover); }
 .gw-changes-diff .gw-changes-diff-more { margin: var(--space-2); }
+
+/* 词级高亮：只描真正变化的片段，底色由 diff 前景令牌派生（视觉基准 docs/preview/git-upgrade-stage1.html §A） */
+.gw-changes-diff .gw-word-del {
+  background: color-mix(in srgb, var(--tok-diff-del-fg) 42%, transparent);
+  border-radius: 2px;
+}
+.gw-changes-diff .gw-word-add {
+  background: color-mix(in srgb, var(--tok-diff-add-fg) 42%, transparent);
+  border-radius: 2px;
+}
+
+/* 「展开上下文」通栏行 */
+.gw-changes-diff .gw-diff-expand > td { padding: 0; }
+.gw-changes-diff .gw-diff-expand-btn {
+  display: block;
+  inline-size: 100%;
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  border: 0;
+  border-block-start: 1px dashed var(--border);
+  border-block-end: 1px dashed var(--border);
+  padding: var(--space-1);
+  font-size: var(--text-caption);
+  text-align: center;
+  cursor: pointer;
+}
+.gw-changes-diff .gw-diff-expand-btn:hover { color: var(--accent); }
+
+/* 差异选项弹层（忽略空白 / 识别重命名 / 上下文行数） */
+.gw-changes-diff .gw-changes-diff-actions { position: relative; }
+.gw-changes-diff .gw-diff-options {
+  position: absolute;
+  inset-block-start: calc(100% + var(--space-1));
+  inset-inline-end: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  inline-size: max-content;
+  max-inline-size: min(18rem, calc(100cqi - var(--space-6)));
+  padding: var(--space-2);
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--menu-shadow);
+}
+.gw-changes-diff .gw-diff-options .gw-segmented { align-self: flex-start; }
+.gw-changes-diff .gw-diff-option {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  padding: var(--space-1) 0;
+  cursor: pointer;
+}
+.gw-changes-diff .gw-diff-option input { flex: none; margin-block-start: 2px; }
+.gw-changes-diff .gw-diff-option small {
+  display: block;
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+}
+.gw-changes-diff .gw-diff-option-cap,
+.gw-changes-diff .gw-diff-option-note {
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+}
+.gw-changes-diff .gw-diff-option-cap { margin-block-start: var(--space-1); }
+.gw-changes-diff .gw-options-active { color: var(--accent); }
+.gw-changes-diff .gw-diff-renamed {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
 @container gw-changes-diff (max-width: 52rem) {
   .gw-changes-diff .gw-diff-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .gw-changes-diff .gw-changes-diff-path strong { flex-shrink: 0; max-width: 100%; }

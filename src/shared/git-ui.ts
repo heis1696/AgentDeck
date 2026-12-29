@@ -113,6 +113,14 @@ export type {
   GitStashOpData,
   GitCommitOpInput,
   GitCommitOpData,
+  GitRebaseStepAction,
+  GitRebaseStep,
+  GitRebasePlanRequest,
+  GitRebasePlanCommit,
+  GitRebasePlanData,
+  GitMergePreviewRequest,
+  GitMergePreviewOutcome,
+  GitMergePreviewData,
 } from './git-ui/types-log'
 export { parseGitBlamePorcelain } from './git-ui/blame'
 export type { GitBlameRequest, GitBlameLine, GitBlameData } from './git-ui/blame'
@@ -127,7 +135,7 @@ export {
 export type { GitUiBridge } from './git-ui/bridge'
 export { parsePorcelainV2Z, sanitizeGitOutput } from './git-ui/status-parse'
 export type { ParsedPorcelainV2 } from './git-ui/status-parse'
-export { splitDiffLines, buildSideBySideDiff } from './git-ui/diff-view'
-export type { SideBySideCellKind, SideBySideRow } from './git-ui/diff-view'
-export { parseGitLogOutput, computeCommitLanes } from './git-ui/log-parse'
-export type { CommitLaneEdge, CommitLaneRow } from './git-ui/log-parse'
+export { splitDiffLines, buildSideBySideDiff, computeWordDiff, computeUnifiedWordDiff } from './git-ui/diff-view'
+export type { SideBySideCellKind, SideBySideRow, WordDiffSegment, WordDiffResult, GitDiffViewOptions } from './git-ui/diff-view'
+export { parseGitLogOutput, computeCommitLanes, traceCommitLineage } from './git-ui/log-parse'
+export type { CommitLaneEdge, CommitLaneRow, CommitLineage } from './git-ui/log-parse'

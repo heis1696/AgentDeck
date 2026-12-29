@@ -97,16 +97,50 @@ export interface CommitLaneRow {
   /** 本行所需最大泳道列数 */
   laneCount: number
 }
+export interface CommitLineage {
+  /** 属于目标提交上下游路径的提交哈希集合（含目标提交本身） */
+  hashes: Set<string>
+  /** 属于目标提交上下游路径的行索引集合 */
+  rows: Set<number>
+  /** 按行索引记录高亮入边下标集合（对应 CommitLaneRow.incoming） */
+  incoming: Map<number, Set<number>>
+  /** 按行索引记录高亮出边下标集合（对应 CommitLaneRow.outgoing） */
+  outgoing: Map<number, Set<number>>
+}
 const LANE_COLOR_COUNT = 8
+type LaneCommitInput = Pick<GitLogCommit, 'hash' | 'parents'> & Partial<Pick<GitLogCommit, 'refs'>>
+
+function hashBranchName(name: string): number {
+  let hash = 2166136261
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0) % LANE_COLOR_COUNT
+}
+
+function resolveBranchLaneColor(refs: readonly GitCommitRef[] | undefined): number | undefined {
+  if (!refs || refs.length === 0) return undefined
+  if (refs.some((ref) => ref.kind === 'head' || ref.isHead)) return 0
+  const branchRef =
+    refs.find((ref) => ref.kind === 'branch') ??
+    refs.find((ref) => ref.kind === 'integration')
+  return branchRef ? hashBranchName(branchRef.name) : undefined
+}
+
 /**
  * 单趟拓扑泳道布局算法：
  * - 为每个提交分配稳定列号与 0..7 语义色槽；
+ * - 新开泳道按本地分支名取稳定哈希配色，HEAD 所在泳道固定 0 号色，其余回退循环配色；
  * - 同一父提交被多条分支共享时在当前行即收敛回收空槽，避免泳道无限右扩；
  * - 保证每一行 outgoing 边的目标列与下一行 incoming 边的起始列严格首尾相接。
  */
-export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' | 'parents'>[]): CommitLaneRow[] {
+export function computeCommitLanes(commits: readonly LaneCommitInput[]): CommitLaneRow[] {
   const lanes: Array<{ hash: string; colorIndex: number } | null> = []
-  let nextColor = 0
+  const hasHead = commits.some((commit) => commit.refs?.some((ref) => ref.kind === 'head' || ref.isHead))
+  let nextColor = hasHead ? 1 : 0
+  const commitByHash = new Map<string, LaneCommitInput>()
+  for (const commit of commits) commitByHash.set(commit.hash, commit)
   const rows: CommitLaneRow[] = []
 
   const allocSlot = (): number => {
@@ -114,6 +148,15 @@ export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' |
     if (empty !== -1) return empty
     lanes.push(null)
     return lanes.length - 1
+  }
+
+  const pickLaneColor = (refs: readonly GitCommitRef[] | undefined): number => {
+    const branchColor = resolveBranchLaneColor(refs)
+    if (branchColor !== undefined) {
+      if (nextColor % LANE_COLOR_COUNT === branchColor) nextColor++
+      return branchColor
+    }
+    return nextColor++ % LANE_COLOR_COUNT
   }
 
   for (const commit of commits) {
@@ -129,7 +172,7 @@ export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' |
       colorIndex = lanes[col]!.colorIndex
     } else {
       col = allocSlot()
-      colorIndex = nextColor++ % LANE_COLOR_COUNT
+      colorIndex = pickLaneColor(commit.refs)
     }
 
     const incoming: CommitLaneEdge[] = []
@@ -189,7 +232,7 @@ export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' |
         })
       } else {
         const slot = allocSlot()
-        const branchColor = nextColor++ % LANE_COLOR_COUNT
+        const branchColor = pickLaneColor(commitByHash.get(parent)?.refs)
         lanes[slot] = { hash: parent, colorIndex: branchColor }
         outgoing.push({
           fromCol: col,
@@ -223,4 +266,102 @@ export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' |
   }
 
   return rows
+}
+
+function addEdgeIndex(map: Map<number, Set<number>>, rowIdx: number, edgeIdx: number): void {
+  let set = map.get(rowIdx)
+  if (!set) {
+    set = new Set<number>()
+    map.set(rowIdx, set)
+  }
+  set.add(edgeIdx)
+}
+
+/**
+ * 沿泳道拓扑双向追踪目标提交的血缘路径（向下找祖先、向上找后代），
+ * 覆盖贯通泳道、分叉边与合并汇入边，供渲染层高亮路径并淡化无关泳道。
+ */
+export function traceCommitLineage(rows: readonly CommitLaneRow[], hash: string): CommitLineage {
+  const hashes = new Set<string>()
+  const hitRows = new Set<number>()
+  const incoming = new Map<number, Set<number>>()
+  const outgoing = new Map<number, Set<number>>()
+  if (!hash || rows.length === 0) return { hashes, rows: hitRows, incoming, outgoing }
+
+  const targetIdx = rows.findIndex((row) => row.hash === hash)
+  if (targetIdx === -1) return { hashes, rows: hitRows, incoming, outgoing }
+
+  const targetRow = rows[targetIdx]
+  hashes.add(targetRow.hash)
+  hitRows.add(targetIdx)
+
+  // 向下追踪祖先（更旧提交方向）
+  let downCols = new Set<number>()
+  for (let eIdx = 0; eIdx < targetRow.outgoing.length; eIdx++) {
+    const edge = targetRow.outgoing[eIdx]
+    if (edge.fromCol === targetRow.col) {
+      addEdgeIndex(outgoing, targetIdx, eIdx)
+      downCols.add(edge.toCol)
+    }
+  }
+  for (let i = targetIdx + 1; i < rows.length && downCols.size > 0; i++) {
+    const row = rows[i]
+    let reachesNode = false
+    for (let eIdx = 0; eIdx < row.incoming.length; eIdx++) {
+      const edge = row.incoming[eIdx]
+      if (!downCols.has(edge.fromCol)) continue
+      addEdgeIndex(incoming, i, eIdx)
+      if (edge.toCol === row.col) reachesNode = true
+    }
+    if (reachesNode) {
+      hashes.add(row.hash)
+      hitRows.add(i)
+    }
+    const nextDownCols = new Set<number>()
+    for (let eIdx = 0; eIdx < row.outgoing.length; eIdx++) {
+      const edge = row.outgoing[eIdx]
+      const active = edge.fromCol === row.col ? reachesNode : downCols.has(edge.fromCol)
+      if (!active) continue
+      addEdgeIndex(outgoing, i, eIdx)
+      nextDownCols.add(edge.toCol)
+    }
+    downCols = nextDownCols
+  }
+
+  // 向上追踪后代（更新提交方向）
+  let upCols = new Set<number>()
+  for (let eIdx = 0; eIdx < targetRow.incoming.length; eIdx++) {
+    const edge = targetRow.incoming[eIdx]
+    if (edge.toCol === targetRow.col) {
+      addEdgeIndex(incoming, targetIdx, eIdx)
+      upCols.add(edge.fromCol)
+    }
+  }
+  for (let i = targetIdx - 1; i >= 0 && upCols.size > 0; i--) {
+    const row = rows[i]
+    let reachesNode = false
+    const passCols = new Set<number>()
+    for (let eIdx = 0; eIdx < row.outgoing.length; eIdx++) {
+      const edge = row.outgoing[eIdx]
+      if (!upCols.has(edge.toCol)) continue
+      addEdgeIndex(outgoing, i, eIdx)
+      if (edge.fromCol === row.col) reachesNode = true
+      else passCols.add(edge.fromCol)
+    }
+    if (reachesNode) {
+      hashes.add(row.hash)
+      hitRows.add(i)
+    }
+    const nextUpCols = new Set<number>()
+    for (let eIdx = 0; eIdx < row.incoming.length; eIdx++) {
+      const edge = row.incoming[eIdx]
+      if ((reachesNode && edge.toCol === row.col) || passCols.has(edge.toCol)) {
+        addEdgeIndex(incoming, i, eIdx)
+        nextUpCols.add(edge.fromCol)
+      }
+    }
+    upCols = nextUpCols
+  }
+
+  return { hashes, rows: hitRows, incoming, outgoing }
 }

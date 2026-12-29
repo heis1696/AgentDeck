@@ -6,7 +6,7 @@ import type {
   GitApplyDeliveryInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitClearStaleLockInput, GitCommitDetailRequest, GitCommitOpInput,
   GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitCredentialSystemLoginInput,
   GitFetchAllInput, GitIgnoreInput,
-  GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
+  GitLogRequest, GitMergePreviewRequest, GitRebasePlanRequest, GitRebaseStep, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput, GitConflictVersionsRequest,
   GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
   GitSyncInput, GitUiDiffRequest, GitUiResult
@@ -140,6 +140,19 @@ function content(max: number, allowEmpty = false): Validator<string> {
 const conflictKind = oneOf(['merge', 'rebase', 'cherry-pick', 'revert'] as const)
 const branchRefKind = oneOf(['local', 'remote'] as const)
 const compareMode = oneOf(['three-dot', 'two-dot'] as const)
+const previewMode = oneOf(['merge', 'rebase'] as const)
+/** 冲突预检的来源：完整提交 SHA 或分支名 */
+function sourceRef(value: unknown): string {
+  return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) ? sha(value) : ref(value)
+}
+function rebaseStep(value: unknown): GitRebaseStep {
+  const step = object<GitRebaseStep>(value, {
+    sha, action: oneOf(['pick', 'squash', 'fixup', 'reword', 'drop'] as const), message: optional(content(16 * 1024))
+  })
+  // 改写说明只在 reword 时出现，且不能为空
+  if (step.action === 'reword' ? !step.message?.trim() : step.message !== undefined) invalid()
+  return step
+}
 const credentialMode = oneOf(['pat', 'password', 'system'] as const)
 const credentialSecretMode = oneOf(['pat', 'password'] as const)
 const credentialProvider = oneOf(['gitlab', 'github', 'gitea', 'gitee', 'bitbucket', 'azure', 'generic'] as const)
@@ -161,7 +174,8 @@ function diff(value: unknown): GitUiDiffRequest {
     dir: directory, file,
     scope: oneOf(['unstaged', 'staged', 'untracked', 'commit', 'range'] as const),
     baseRef: optional(ref), targetRef: optional(ref),
-    compareMode: optional(compareMode)
+    compareMode: optional(compareMode),
+    contextLines: optional(integer(0, 100000)), ignoreWhitespace: optional(boolean), detectRenames: optional(boolean)
   })
   if (input.scope === 'commit') {
     if (input.baseRef === undefined || input.targetRef !== undefined || input.compareMode !== undefined) invalid()
@@ -351,7 +365,9 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     resetSystemCredential: optional(boolean),
     authProviderHint: optional(credentialProvider),
     ephemeralCredential: optional(ephemeralCredential),
-    saveCredentialOnSuccess: optional(boolean)
+    saveCredentialOnSuccess: optional(boolean),
+    forceWithLease: optional(boolean),
+    prune: optional(boolean)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
     let opId: string
@@ -402,7 +418,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     rename: { ...branchFields, newName: ref },
     delete: { ...branchFields, force: optional(boolean) },
     merge: { ...branchFields, refKind: optional(branchRefKind), noFf: optional(boolean), ffOnly: optional(boolean), expectedSourceSha: sha },
-    rebase: { ...branchFields, refKind: optional(branchRefKind) }
+    rebase: { ...branchFields, refKind: optional(branchRefKind), expectedSourceSha: optional(sha) }
   }), (service, input) => service.branchOp(input))
   handle('git-ui:tag-op', variants<GitTagOpInput>({
     create: { ...branchFields, target: optional(ref), message: optional(content(16 * 1024)) },
@@ -420,8 +436,18 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     'checkout-file': { ...commitFields, file },
     'cherry-pick': { ...commitFields, mainline: optional(integer(1, 32)) },
     revert: { ...commitFields, mainline: optional(integer(1, 32)) },
-    reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const), allowOverwriteUntracked: optional(boolean) }
+    reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const), allowOverwriteUntracked: optional(boolean), overwriteToken: optional(sha256) },
+    fixup: commitFields,
+    'rebase-interactive': {
+      dir: directory, onto: sha, steps: items => list(items, rebaseStep, MAX_FILES, false),
+      updateRefs: optional(boolean), expectedHeadSha: sha, expectedBranch: optional(branchOrEmpty)
+    }
   }), (service, input) => service.commitOp(input))
+  handle('git-ui:rebase-plan', value => object<GitRebasePlanRequest>(value, { dir: directory, onto: sha }),
+    (service, input) => service.rebasePlan(input))
+  handle('git-ui:merge-preview', value => object<GitMergePreviewRequest>(value, {
+    dir: directory, source: sourceRef, refKind: optional(branchRefKind), mode: optional(previewMode)
+  }), (service, input) => service.mergePreview(input))
   handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
   handle('git-ui:apply-lines', applyLinesInput, (service, input) => service.applyLines
     ? service.applyLines(input)
@@ -439,7 +465,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:fetch-all', value => object<GitFetchAllInput>(value, {
     dirs: items => list(items, directory, 200, true),
     concurrency: optional(integer(1, 5)),
-    opId: optional(id)
+    opId: optional(id),
+    prune: optional(boolean)
   }), (service, input) => service.fetchAll
     ? service.fetchAll(input)
     : Promise.resolve({ ok: false, code: 'unsupported', error: '批量更新服务不可用' }))

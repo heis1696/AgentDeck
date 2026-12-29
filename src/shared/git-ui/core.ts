@@ -51,6 +51,8 @@ export type GitUiResult<T> =
     emptyStep?: { sha: string; subject: string }
     /** 硬重置会覆盖的未跟踪文件，需用户确认后带 allowOverwriteUntracked 重试 */
     overwriteFiles?: string[]
+    /** 与 overwriteFiles 一同返回的清单标识；重试时原样回传，主进程复扫后清单已变则再次返回清单要求重新确认 */
+    overwriteToken?: string
     authRequired?: boolean
     authHost?: string
     authHint?: GitAuthFailureHint
@@ -67,4 +69,8 @@ export type GitUiResult<T> =
     interruptedPullDiagnosis?: GitInterruptedPullDiagnosis
     /** 网络同步超时或连接失败时的内网代理冲突只读诊断 */
     proxyDiagnosis?: GitProxyDiagnosis
+    /** 同步被拒的结构化原因：remote-ahead=远端有本地没有的提交（non-fast-forward / fetch first）；lease-rejected=带保护强推的租约失效 */
+    syncReason?: 'remote-ahead' | 'lease-rejected'
+    /** 自动贮藏恢复失败时保留的贮藏条目，供界面引导手动恢复 */
+    pendingStash?: { sha: string; ref: string }
   }
