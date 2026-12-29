@@ -1,12 +1,14 @@
 // 独立桌面悬浮订阅配额小窗（QuotaWidget）主进程控制器：
-// - 单个无边框紧凑窗：关闭只隐藏（下次秒开），置顶可选（默认 pinned，'floating' 层级不抢焦点）；
+// - 单个无边框紧凑窗：关闭只隐藏（下次秒开），置顶可选（默认 pinned；Windows 用 screen-saver 层级
+//   避开 Electron MoveBehindTaskBarIfNeeded 任务栏锚定丢置顶坑，macOS/Linux 用 floating；不抢焦点，
+//   并在置顶切换与失焦/显示/恢复/显示器和电源事件中校验自愈）；
 // - 几何持久化 quota-widget.json（atomicWriteJson），恢复时按显示器 workArea 钳制（clampWidgetBounds）；
 // - 全局快捷键 Alt+Shift+Q：占用/失败降级为不注册（shortcutRegistered=false），绝不崩溃；
 // - 窗口/快捷键/定时器/广播全部依赖注入（端口投影），离线 smoke 用假窗全覆盖；
 //   Electron 落地只在 createElectronQuotaWidget（show/focus 延迟到 ready-to-show，避免白屏闪烁）。
 import fs from 'node:fs'
 import path from 'node:path'
-import { BrowserWindow, globalShortcut, screen } from 'electron'
+import { BrowserWindow, globalShortcut, powerMonitor, screen } from 'electron'
 import { DEFAULT_SETTINGS, SKIN_CHROME, type AppSettings, type Skin } from '../shared/types'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetBounds, type QuotaWidgetState } from '../shared/subscriptions'
 import { atomicWriteJson } from './persistence'
@@ -21,7 +23,19 @@ const MIN_VISIBLE_OVERLAP = 48
 
 const PERSIST_FILE = 'quota-widget.json'
 const SAVE_DEBOUNCE_MS = 300
+const TOP_CHECK_DELAY_MS = 120
+const MAX_AUTO_RECOVER_ATTEMPTS = 2
 const WIDGET_STATE_CHANNEL = 'quota-widget:state'
+
+export type QuotaWidgetAlwaysOnTopLevel = 'floating' | 'screen-saver'
+
+/** 置顶层级：Windows 上 'floating' 会触发 Electron 的 MoveBehindTaskBarIfNeeded()，
+ *  当主屏存在全屏窗口或任务栏短暂失去 WS_EX_TOPMOST 时，SetWindowPos(hwnd, Shell_TrayWnd)
+ *  会把小窗一并剥离置顶并沉到所有普通窗口之下；Windows 改用 'screen-saver' 避开任务栏锚定。
+ *  macOS / Linux 无此问题，继续使用 'floating'（不遮挡 Dock / 菜单栏）。 */
+export function widgetAlwaysOnTopLevel(platform: NodeJS.Platform = process.platform): QuotaWidgetAlwaysOnTopLevel {
+  return platform === 'win32' ? 'screen-saver' : 'floating'
+}
 
 /** 小窗背景色：随「主题 × 深浅」取 SKIN_CHROME（'system' 由调用方解析后再传入 applyTheme） */
 export function widgetThemeColor(theme: AppSettings['theme'] | undefined, skin: Skin = DEFAULT_SETTINGS.skin): string {
@@ -77,11 +91,14 @@ export interface QuotaWidgetWindow {
   restore(): void
   isMinimized(): boolean
   isDestroyed(): boolean
+  isVisible?(): boolean
+  isAlwaysOnTop?(): boolean | undefined
+  moveTop?(): void
   destroy(): void
   getBounds(): QuotaWidgetBounds
   setAlwaysOnTop(on: boolean, level?: string): void
   setBackgroundColor?(color: string): void
-  on(event: string, handler: (event?: { preventDefault?: () => void }) => void): void
+  on(event: string, handler: (event?: { preventDefault?: () => void }, ...args: unknown[]) => void): void
 }
 
 /** 首次 open 建窗参数：几何/置顶/背景色全部由 controller 决定（主题经 applyTheme 流入） */
@@ -101,6 +118,8 @@ export interface QuotaWidgetDeps {
   storageDir: string
   /** 全局快捷键（缺省 Alt+Shift+Q；空串禁用注册） */
   shortcut?: string
+  /** 置顶层级（缺省按平台自动选择：win32 用 screen-saver，其余用 floating） */
+  alwaysOnTopLevel?: QuotaWidgetAlwaysOnTopLevel
   /** 首次 open 时创建并装载窗口（工厂里延迟到 ready-to-show 再 show） */
   createWindow: (init: QuotaWidgetWindowInit) => QuotaWidgetWindow
   /** 持久化 bounds 恢复（缺省无显示器信息 → 兜底 100/100） */
@@ -111,6 +130,8 @@ export interface QuotaWidgetDeps {
   broadcast?: (state: QuotaWidgetState) => void
   /** 「查看完整用量」：跳主窗口用量页（index.ts 注入导航逻辑） */
   onOpenUsage?: () => void
+  /** 销毁时的宿主清理钩子（如注销 screen / powerMonitor 监听） */
+  onDispose?: () => void
   /** move/resize 防抖定时器（缺省 setTimeout；smoke 注入手动走钟） */
   timers?: QuotaWidgetTimers
 }
@@ -140,14 +161,19 @@ export class QuotaWidgetController {
   private theme: AppSettings['theme'] | undefined
   private skin: Skin | undefined
   private readonly shortcut: string
+  private readonly alwaysOnTopLevel: QuotaWidgetAlwaysOnTopLevel
   private shortcutRegistered = false
   private disposing = false
   private saveHandle: unknown = null
+  private topCheckHandle: unknown = null
+  private syncingAlwaysOnTop = false
+  private autoRecoverAttempts = 0
   private readonly timers: QuotaWidgetTimers
   private readonly persistFile: string
 
   constructor(private readonly deps: QuotaWidgetDeps) {
     this.shortcut = deps.shortcut ?? DEFAULT_QUOTA_WIDGET_SHORTCUT
+    this.alwaysOnTopLevel = deps.alwaysOnTopLevel ?? widgetAlwaysOnTopLevel()
     this.timers = deps.timers ?? {
       start: (fn, ms) => setTimeout(fn, ms),
       clear: (handle) => clearTimeout(handle as NodeJS.Timeout)
@@ -178,6 +204,8 @@ export class QuotaWidgetController {
 
   open(): QuotaWidgetState {
     if (this.disposing) return this.getState()
+    this.cancelTopCheck()
+    this.autoRecoverAttempts = 0
     if (!this.window || this.window.isDestroyed()) {
       this.window = this.deps.createWindow({
         bounds: (this.deps.resolveBounds ?? defaultResolveBounds)(this.savedBounds),
@@ -189,16 +217,22 @@ export class QuotaWidgetController {
     } else {
       if (this.window.isMinimized()) this.window.restore()
     }
+    this.visible = true
     this.window.show()
     this.window.focus()
-    this.syncAlwaysOnTop()
-    this.visible = true
+    this.syncAlwaysOnTop({ raise: true })
     this.broadcast()
     return this.getState()
   }
 
+  private cancelTopCheck(): void {
+    if (this.topCheckHandle !== null) this.timers.clear(this.topCheckHandle)
+    this.topCheckHandle = null
+  }
+
   close(): QuotaWidgetState {
     if (this.disposing) return this.getState()
+    this.cancelTopCheck()
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide() // hide 事件同步落盘当前 bounds（见 wireWindow）
     }
@@ -212,8 +246,10 @@ export class QuotaWidgetController {
   setPinned(pinned: boolean): QuotaWidgetState {
     if (this.disposing) return this.getState()
     this.pinned = pinned
+    this.autoRecoverAttempts = 0
+    this.cancelTopCheck()
     this.persist()
-    this.syncAlwaysOnTop()
+    this.syncAlwaysOnTop({ raise: this.visible })
     this.broadcast()
     return this.getState()
   }
@@ -234,14 +270,65 @@ export class QuotaWidgetController {
     return this.visible
   }
 
-  /** 幂等清理：防抖定时器、全局快捷键、窗口（dispose 后 close 拦截直通，窗口直接销毁） */
+  /** 将窗口原生置顶态收敛到 this.pinned：
+   *  - 置顶开启时：写入平台对应层级；若 Electron/Win32 静默拒置（isAlwaysOnTop 仍为 false，
+   *    多见于他进程前景态下跨窗切换焦点后），先 setAlwaysOnTop(false) 复位 Z 序槽位再重设；
+   *    raise=true 且窗口可见时补一次 moveTop() 压过同级置顶窗（不抢焦点）。
+   *  - 置顶关闭时：仅传 false（不带 level），若仍残留置顶则做一次对称复位。
+   *  - 若复位后原生状态仍与期望不一致，在解除同步保护后安排一次有界延迟复检。 */
+  syncAlwaysOnTop(opts?: { raise?: boolean }): void {
+    if (this.disposing || !this.window || this.window.isDestroyed()) return
+    const win = this.window
+    let stillMismatched = false
+    this.syncingAlwaysOnTop = true
+    try {
+      if (this.pinned) {
+        win.setAlwaysOnTop(true, this.alwaysOnTopLevel)
+        if (win.isAlwaysOnTop?.() === false) {
+          win.setAlwaysOnTop(false)
+          win.setAlwaysOnTop(true, this.alwaysOnTopLevel)
+        }
+        const actual = win.isAlwaysOnTop?.()
+        if (actual === true) this.autoRecoverAttempts = 0
+        else if (actual === false) stillMismatched = true
+        if (opts?.raise && this.visible && !stillMismatched && (win.isVisible?.() ?? true)) {
+          win.moveTop?.()
+        }
+      } else {
+        win.setAlwaysOnTop(false)
+        if (win.isAlwaysOnTop?.() === true) {
+          win.setAlwaysOnTop(true, this.alwaysOnTopLevel)
+          win.setAlwaysOnTop(false)
+        }
+        const actual = win.isAlwaysOnTop?.()
+        if (actual === false) this.autoRecoverAttempts = 0
+        else if (actual === true) stillMismatched = true
+      }
+    } catch { /* ignore */ } finally {
+      this.syncingAlwaysOnTop = false
+    }
+    if (stillMismatched) this.scheduleTopCheck(win)
+  }
+
+  /** 供系统级事件（显示器/DPI 变更、锁屏解锁、休眠唤醒）触发：仅在打开且置顶态下巩固置顶，
+   *  并安排一次延迟校验兜住 Windows DWM 在系统事件回调结束后才剥离 WS_EX_TOPMOST 的时序 */
+  reassertAlwaysOnTop(): void {
+    if (this.disposing || !this.visible || !this.pinned || !this.window || this.window.isDestroyed()) return
+    this.autoRecoverAttempts = 0
+    this.syncAlwaysOnTop({ raise: true })
+    this.scheduleTopCheck(this.window)
+  }
+
+  /** 幂等清理：防抖定时器、全局快捷键、宿主监听、窗口（dispose 后 close 拦截直通，窗口直接销毁） */
   dispose(): void {
     if (this.disposing) return
     this.disposing = true
+    this.cancelTopCheck()
     if (this.saveHandle !== null) {
       this.timers.clear(this.saveHandle)
       this.saveHandle = null
     }
+    try { this.deps.onDispose?.() } catch { /* ignore */ }
     if (this.deps.unregisterShortcut && this.shortcut) {
       try { this.deps.unregisterShortcut(this.shortcut) } catch { /* ignore */ }
     }
@@ -251,9 +338,30 @@ export class QuotaWidgetController {
     this.visible = false
   }
 
-  private syncAlwaysOnTop(): void {
-    if (!this.window || this.window.isDestroyed()) return
-    try { this.window.setAlwaysOnTop(this.pinned, 'floating') } catch { /* ignore */ }
+  private healAlwaysOnTopIfDrifted(window: QuotaWidgetWindow): void {
+    if (this.disposing || this.window !== window || window.isDestroyed() || this.syncingAlwaysOnTop) return
+    if (this.pinned && !this.visible) return
+    let actual: boolean | undefined
+    try { actual = window.isAlwaysOnTop?.() } catch { return }
+    if (actual === undefined) return
+    if (actual === this.pinned) {
+      this.autoRecoverAttempts = 0
+      return
+    }
+    if (this.autoRecoverAttempts >= MAX_AUTO_RECOVER_ATTEMPTS) return
+    this.autoRecoverAttempts += 1
+    this.syncAlwaysOnTop({ raise: this.pinned && this.visible })
+  }
+
+  private scheduleTopCheck(window: QuotaWidgetWindow): void {
+    if (this.disposing || this.window !== window || window.isDestroyed()) return
+    if (this.pinned && !this.visible) return
+    if (this.autoRecoverAttempts >= MAX_AUTO_RECOVER_ATTEMPTS) return
+    this.cancelTopCheck()
+    this.topCheckHandle = this.timers.start(() => {
+      this.topCheckHandle = null
+      this.healAlwaysOnTopIfDrifted(window)
+    }, TOP_CHECK_DELAY_MS)
   }
 
   private broadcast(): void {
@@ -266,16 +374,38 @@ export class QuotaWidgetController {
     window.on('close', (event) => {
       if (this.disposing) return
       event?.preventDefault?.()
-      window.hide()
-      if (this.visible) {
-        this.visible = false
-        this.broadcast()
-      }
+      this.close()
     })
     // hide/close 事件的统一保存点（hide 在 hide() 调用内同步发出）
     window.on('hide', () => {
       if (this.disposing || window.isDestroyed()) return
+      this.cancelTopCheck()
       this.saveBoundsNow(window)
+    })
+    // 运行期置顶漂移自愈（Windows 切全屏/任务栏/他窗切换偶发剥离 WS_EX_TOPMOST）：
+    // 正常仍置顶时只做一次只读 isAlwaysOnTop() 判断，零闪烁、不抢焦点；仅实测跌落时补置顶
+    window.on('blur', () => {
+      if (this.disposing || this.window !== window || window.isDestroyed() || !this.visible || !this.pinned || this.syncingAlwaysOnTop) return
+      this.healAlwaysOnTopIfDrifted(window)
+      this.scheduleTopCheck(window)
+    })
+    const onActive = () => {
+      if (this.disposing || this.window !== window || window.isDestroyed() || !this.visible || !this.pinned || this.syncingAlwaysOnTop) return
+      this.autoRecoverAttempts = 0
+      this.healAlwaysOnTopIfDrifted(window)
+    }
+    window.on('focus', onActive)
+    window.on('show', onActive)
+    window.on('restore', onActive)
+    window.on('always-on-top-changed', (_event, isAlwaysOnTop) => {
+      if (this.disposing || this.window !== window || window.isDestroyed() || !this.visible || !this.pinned || this.syncingAlwaysOnTop) return
+      if (isAlwaysOnTop === true) {
+        this.autoRecoverAttempts = 0
+        return
+      }
+      if (isAlwaysOnTop === false || window.isAlwaysOnTop?.() === false) {
+        this.scheduleTopCheck(window)
+      }
     })
     // move/resize 防抖 300ms 落盘；hide 时立即保存（防抖来不及）
     const scheduleSave = () => {
@@ -309,6 +439,7 @@ export class QuotaWidgetController {
 
 export interface ElectronQuotaWidgetOptions {
   storageDir: string
+  timers?: QuotaWidgetTimers
   iconPath?: string
   preloadPath?: string
   shortcut?: string
@@ -335,8 +466,23 @@ export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): Quo
       try { win.webContents.send(WIDGET_STATE_CHANNEL, state) } catch { /* 单窗失败不阻断 */ }
     }
   }
+  const hostCleanups: Array<() => void> = []
+  const listenHost = (
+    emitter: { on?: (event: string, listener: () => void) => unknown; removeListener?: (event: string, listener: () => void) => unknown } | undefined,
+    event: string,
+    listener: () => void
+  ): void => {
+    if (typeof emitter?.on !== 'function') return
+    try {
+      emitter.on(event, listener)
+      hostCleanups.push(() => {
+        try { emitter.removeListener?.(event, listener) } catch { /* ignore */ }
+      })
+    } catch { /* ignore */ }
+  }
   const controller = new QuotaWidgetController({
     storageDir: opts.storageDir,
+    timers: opts.timers,
     ...(opts.shortcut !== undefined ? { shortcut: opts.shortcut } : {}),
     resolveBounds: (saved) => {
       const areas = workAreas()
@@ -346,6 +492,9 @@ export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): Quo
     unregisterShortcut: (accelerator) => { globalShortcut.unregister(accelerator) },
     broadcast: broadcastState,
     ...(opts.onOpenUsage ? { onOpenUsage: opts.onOpenUsage } : {}),
+    onDispose: () => {
+      for (const off of hostCleanups.splice(0)) off()
+    },
     createWindow: (init) => {
       const win = new BrowserWindow({
         x: init.bounds.x,
@@ -381,15 +530,25 @@ export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): Quo
         void win.loadFile(target.htmlPath, { query: { window: 'quota-widget' } }).catch(() => {})
       }
       // ready-to-show 状态收敛：就绪前 show/focus/置顶一律空操作（不排队——open→close→open
-      // 绝不重放过期 hide），hide/背景色就绪前即安全可执行；就绪那一刻按实时 controller
-      // 状态（pinned + isOpen）一次性收敛出正确的可见性
+      // 绝不重放过期 hide），hide/背景色就绪前即安全可执行；就绪那一刻按实时 pinned 收敛顺序：
+      // - 未置顶（如加载期被 setPinned(false)）：先清除残留原生置顶再 show，避免首显闪现旧置顶态；
+      // - 置顶：先在 ready=false 下呈现（避免同步 show 事件重复写置顶），再开启 ready 并一次收敛置顶态。
       let ready = false
       win.once('ready-to-show', () => {
-        ready = true
-        try { win.setAlwaysOnTop(controller.getState().pinned, 'floating') } catch { /* ignore */ }
-        if (controller.isOpen()) {
+        if (win.isDestroyed()) return
+        const showIfOpen = () => {
+          if (!controller.isOpen()) return
           try { win.show() } catch { /* ignore */ }
           try { win.focus() } catch { /* ignore */ }
+        }
+        if (!controller.getState().pinned) {
+          ready = true
+          controller.syncAlwaysOnTop({ raise: false })
+          showIfOpen()
+        } else {
+          showIfOpen()
+          ready = true
+          controller.syncAlwaysOnTop({ raise: controller.isOpen() })
         }
       })
       return {
@@ -399,13 +558,29 @@ export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): Quo
         restore: () => { try { win.restore() } catch { /* ignore */ } },
         isMinimized: () => { try { return win.isMinimized() } catch { return false } },
         isDestroyed: () => { try { return win.isDestroyed() } catch { return true } },
+        isVisible: () => { if (!ready) return false; try { return win.isVisible() } catch { return false } },
+        isAlwaysOnTop: () => { if (!ready) return undefined; try { return win.isAlwaysOnTop() } catch { return undefined } },
+        moveTop: () => { if (ready) { try { win.moveTop() } catch { /* ignore */ } } },
         destroy: () => { try { win.destroy() } catch { /* ignore */ } },
         getBounds: () => win.getBounds(),
-        setAlwaysOnTop: (on, level) => { if (ready) { try { win.setAlwaysOnTop(on, (level ?? 'floating') as Parameters<typeof win.setAlwaysOnTop>[1]) } catch { /* ignore */ } } },
+        setAlwaysOnTop: (on, level) => {
+          if (!ready) return
+          try {
+            if (on) win.setAlwaysOnTop(true, (level ?? widgetAlwaysOnTopLevel()) as Parameters<typeof win.setAlwaysOnTop>[1])
+            else win.setAlwaysOnTop(false)
+          } catch { /* ignore */ }
+        },
         setBackgroundColor: (color) => { try { win.setBackgroundColor(color) } catch { /* ignore */ } },
-        on: (event, handler) => win.on(event as 'close', (ev?: Electron.Event) => handler(ev))
+        on: (event, handler) => win.on(event as 'close', (ev?: Electron.Event, ...args: unknown[]) => handler(ev, ...args))
       }
     }
   })
+  // 显示器/DPI 变更、锁屏解锁、休眠唤醒后 Windows DWM 可能丢失无边框小窗置顶，收到系统事件时补一次巩固
+  const reassert = () => { controller.reassertAlwaysOnTop() }
+  listenHost(screen as unknown as { on?: (e: string, fn: () => void) => unknown; removeListener?: (e: string, fn: () => void) => unknown }, 'display-metrics-changed', reassert)
+  listenHost(screen as unknown as { on?: (e: string, fn: () => void) => unknown; removeListener?: (e: string, fn: () => void) => unknown }, 'display-added', reassert)
+  listenHost(screen as unknown as { on?: (e: string, fn: () => void) => unknown; removeListener?: (e: string, fn: () => void) => unknown }, 'display-removed', reassert)
+  listenHost(powerMonitor as unknown as { on?: (e: string, fn: () => void) => unknown; removeListener?: (e: string, fn: () => void) => unknown }, 'unlock-screen', reassert)
+  listenHost(powerMonitor as unknown as { on?: (e: string, fn: () => void) => unknown; removeListener?: (e: string, fn: () => void) => unknown }, 'resume', reassert)
   return controller
 }

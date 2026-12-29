@@ -79,7 +79,24 @@ export function QuotaWidgetApp() {
   openRef.current = widgetState.open
   const mountedRef = useRef(true)
   const listSeqRef = useRef(0)
-  useEffect(() => () => { mountedRef.current = false }, [])
+  const widgetStateSeqRef = useRef(0)
+  const desiredPinnedRef = useRef(widgetState.pinned)
+  const pinReqSeqRef = useRef(0)
+  const pinSettledSeqRef = useRef(0)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const applyWidgetState = useCallback((next: QuotaWidgetState) => {
+    widgetStateSeqRef.current += 1
+    if (pinReqSeqRef.current === pinSettledSeqRef.current) {
+      desiredPinnedRef.current = next.pinned
+      setWidgetState(next)
+    } else {
+      setWidgetState((prev) => ({ ...next, pinned: prev.pinned }))
+    }
+  }, [])
 
   /* ------------------------------------------------------------ 数据装载与广播同步 */
 
@@ -112,8 +129,42 @@ export function QuotaWidgetApp() {
   }, [api, loadAccounts])
 
   useEffect(() => {
-    void quotaWidgetGetState().then(setWidgetState).catch(() => {})
-    return subscribeQuotaWidgetState(setWidgetState)
+    let cancelled = false
+    const seqAtMount = widgetStateSeqRef.current
+    void quotaWidgetGetState().then((state) => {
+      if (cancelled || widgetStateSeqRef.current !== seqAtMount) return
+      desiredPinnedRef.current = state.pinned
+      setWidgetState(state)
+    }).catch(() => {})
+    const unsubscribe = subscribeQuotaWidgetState(applyWidgetState)
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [applyWidgetState])
+
+  const togglePinned = useCallback(() => {
+    const nextPinned = !desiredPinnedRef.current
+    desiredPinnedRef.current = nextPinned
+    const reqSeq = ++pinReqSeqRef.current
+    widgetStateSeqRef.current += 1
+    setWidgetState((prev) => ({ ...prev, pinned: nextPinned }))
+    void quotaWidgetSetPinned(nextPinned).then((next) => {
+      if (reqSeq > pinSettledSeqRef.current) pinSettledSeqRef.current = reqSeq
+      if (!mountedRef.current || reqSeq !== pinReqSeqRef.current) return
+      desiredPinnedRef.current = next.pinned
+      widgetStateSeqRef.current += 1
+      setWidgetState(next)
+    }).catch(() => {
+      if (reqSeq > pinSettledSeqRef.current) pinSettledSeqRef.current = reqSeq
+      if (!mountedRef.current || reqSeq !== pinReqSeqRef.current) return
+      void quotaWidgetGetState().then((state) => {
+        if (!mountedRef.current || pinReqSeqRef.current !== reqSeq) return
+        desiredPinnedRef.current = state.pinned
+        widgetStateSeqRef.current += 1
+        setWidgetState(state)
+      }).catch(() => {})
+    })
   }, [])
 
   useEffect(() => {
@@ -611,7 +662,7 @@ export function QuotaWidgetApp() {
             aria-label={widgetState.pinned ? '取消置顶' : '始终置顶'}
             aria-pressed={widgetState.pinned}
             title={widgetState.pinned ? '取消置顶' : '始终置顶'}
-            onClick={() => void quotaWidgetSetPinned(!widgetState.pinned)}
+            onClick={togglePinned}
           >
             {widgetState.pinned ? <Pin size={13} aria-hidden="true" /> : <PinOff size={13} aria-hidden="true" />}
           </button>

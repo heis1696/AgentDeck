@@ -50,7 +50,9 @@ globalThis.__quotaWidgetSmoke = {
   sends: [],
   displays: [],
   shortcutHandlers: new Map(),
-  shortcutConflict: false
+  shortcutConflict: false,
+  screenListeners: new Map(),
+  powerListeners: new Map()
 }
 
 // electron 垫片：ipcMain.handle 收进 map，BrowserWindow 是可实例化的假类（记录调用/监听器），
@@ -64,12 +66,22 @@ const electronShim = {
       contents: `
         import os from 'node:os'
         const S = () => globalThis.__quotaWidgetSmoke
+        const addMapListener = (map, event, fn) => {
+          if (!map.has(event)) map.set(event, new Set())
+          map.get(event).add(fn)
+        }
+        const removeMapListener = (map, event, fn) => {
+          map.get(event)?.delete(fn)
+        }
         export const ipcMain = { handle: (channel, handler) => { S().ipcHandlers.set(channel, handler) } }
         export class BrowserWindow {
           static getAllWindows() { return S().browserWindows.filter((w) => !w.__destroyed) }
           constructor(opts) {
             this.opts = opts
             this.__destroyed = false
+            this.__visible = Boolean(opts.show)
+            this.__alwaysOnTop = Boolean(opts.alwaysOnTop)
+            this.__rejectNextPin = false
             this.calls = []
             this.listeners = new Map()
             this.onceListeners = new Map()
@@ -84,19 +96,37 @@ const electronShim = {
           loadFile(file, options) { this.loadedFile = { file, query: options?.query }; return Promise.resolve() }
           loadURL(url) { this.loadedUrl = url; return Promise.resolve() }
           getBounds() { return { x: this.opts.x, y: this.opts.y, width: this.opts.width, height: this.opts.height } }
-          show() { this.calls.push('show') }
+          show() { this.__visible = true; this.calls.push('show'); this.emit('show') }
           focus() { this.calls.push('focus') }
-          hide() { this.calls.push('hide'); this.emit('hide') }
+          hide() { this.__visible = false; this.calls.push('hide'); this.emit('hide') }
           restore() { this.calls.push('restore') }
           isMinimized() { return false }
+          isVisible() { return this.__visible }
           isDestroyed() { return this.__destroyed }
+          isAlwaysOnTop() { return this.__alwaysOnTop }
+          moveTop() { this.calls.push('moveTop') }
           destroy() { this.__destroyed = true }
-          setAlwaysOnTop(on, level) { this.calls.push(['alwaysOnTop', on, level]) }
+          setAlwaysOnTop(on, level) {
+            this.calls.push(['alwaysOnTop', on, level])
+            if (on && this.__rejectNextPin) {
+              this.__rejectNextPin = false
+              this.__alwaysOnTop = false
+              this.emit('always-on-top-changed', {}, false)
+              return
+            }
+            this.__alwaysOnTop = Boolean(on)
+          }
           setBackgroundColor(color) { this.calls.push(['bg', color]) }
         }
         export const screen = {
           getAllDisplays: () => S().displays,
-          getPrimaryDisplay: () => S().displays[0]
+          getPrimaryDisplay: () => S().displays[0],
+          on: (event, fn) => addMapListener(S().screenListeners, event, fn),
+          removeListener: (event, fn) => removeMapListener(S().screenListeners, event, fn)
+        }
+        export const powerMonitor = {
+          on: (event, fn) => addMapListener(S().powerListeners, event, fn),
+          removeListener: (event, fn) => removeMapListener(S().powerListeners, event, fn)
         }
         export const globalShortcut = {
           register: (accel, handler) => {
@@ -131,9 +161,11 @@ const {
   clampWidgetBounds,
   buildWidgetUrl,
   widgetThemeColor,
+  widgetAlwaysOnTopLevel,
   QuotaWidgetController,
   createElectronQuotaWidget
 } = await import(pathToFileURL(path.join(outdir, 'widget.cjs')).href)
+const EXPECTED_TOP_LEVEL = widgetAlwaysOnTopLevel()
 const { registerSubscriptionsIpc } = await import(pathToFileURL(path.join(outdir, 'ipc.cjs')).href)
 
 // —— 假基建 ——
@@ -168,20 +200,42 @@ function makeFakeWindow(init) {
     focused: false,
     destroyed: false,
     minimized: false,
+    actualAlwaysOnTop: init.alwaysOnTop,
+    rejectPinCalls: 0,
+    rejectUnpinCalls: 0,
     alwaysOnTop: [],
+    moveTopCalls: 0,
     backgroundColors: [],
     show() { win.shown = true },
     focus() { win.focused = true },
     hide() { win.shown = false; handlers.get('hide')?.() },
     restore() { win.minimized = false },
     isMinimized() { return win.minimized },
+    isVisible() { return win.shown },
     isDestroyed() { return win.destroyed },
+    isAlwaysOnTop() { return win.actualAlwaysOnTop },
+    moveTop() { win.moveTopCalls += 1 },
     destroy() { win.destroyed = true },
     getBounds() { return { ...win.bounds } },
-    setAlwaysOnTop(on, level) { win.alwaysOnTop.push({ on, level }) },
+    setAlwaysOnTop(on, level) {
+      win.alwaysOnTop.push({ on, level })
+      if (on && win.rejectPinCalls > 0) {
+        win.rejectPinCalls -= 1
+        win.actualAlwaysOnTop = false
+        handlers.get('always-on-top-changed')?.({}, false)
+        return
+      }
+      if (!on && win.rejectUnpinCalls > 0) {
+        win.rejectUnpinCalls -= 1
+        win.actualAlwaysOnTop = true
+        handlers.get('always-on-top-changed')?.({}, true)
+        return
+      }
+      win.actualAlwaysOnTop = Boolean(on)
+    },
     setBackgroundColor(color) { win.backgroundColors.push(color) },
     on(event, handler) { handlers.set(event, handler) },
-    emit(event, ev) { handlers.get(event)?.(ev) }
+    emit(event, ...args) { handlers.get(event)?.(...args) }
   }
   return win
 }
@@ -220,19 +274,26 @@ function makeHarness({ conflict = false, persisted = null, resolveBounds } = {})
 /** 工厂测试台：走 electron 垫片的假 BrowserWindow/screen/globalShortcut */
 function makeFactoryHarness({ target, conflict = false } = {}) {
   const g = globalThis.__quotaWidgetSmoke
+  const clock = makeTimers()
   g.browserWindows.length = 0
   g.sends.length = 0
   g.displays = [{ id: 1, workArea: PRIMARY_WA }, { id: 2, workArea: SECOND_WA }]
   g.shortcutHandlers.clear()
   g.shortcutConflict = conflict
+  g.screenListeners.clear()
+  g.powerListeners.clear()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-quota-widget-fac-'))
   const controller = createElectronQuotaWidget({
     storageDir: dir,
+    timers: clock.timers,
     resolveTarget: () => target,
     onOpenUsage: () => {}
   })
   return {
-    controller, dir, windows: () => g.browserWindows, sends: () => g.sends, shortcuts: g.shortcutHandlers,
+    controller, clock, dir, windows: () => g.browserWindows, sends: () => g.sends, shortcuts: g.shortcutHandlers,
+    screenListeners: g.screenListeners, powerListeners: g.powerListeners,
+    emitScreen: (ev) => { for (const fn of g.screenListeners.get(ev) ?? []) fn() },
+    emitPower: (ev) => { for (const fn of g.powerListeners.get(ev) ?? []) fn() },
     cleanup: () => fs.rmSync(dir, { recursive: true, force: true })
   }
 }
@@ -308,15 +369,113 @@ try {
 
     const reopened = h.controller.toggle()
     ok(reopened.open === true && h.created.length === 1, 'toggle() 复用既有窗口秒开（不重建）')
-    ok(h.created[0].focused === true && h.created[0].alwaysOnTop.at(-1)?.on === true, '复用路径 show+focus+同步置顶 floating')
+    ok(h.created[0].focused === true && h.created[0].alwaysOnTop.at(-1)?.on === true && h.created[0].alwaysOnTop.at(-1)?.level === EXPECTED_TOP_LEVEL, `复用路径 show+focus+同步置顶 ${EXPECTED_TOP_LEVEL}`)
+    ok(h.created[0].moveTopCalls >= 1, '打开且置顶时调用 moveTop 压过同级置顶窗')
+    ok(widgetAlwaysOnTopLevel('win32') === 'screen-saver' && widgetAlwaysOnTopLevel('darwin') === 'floating' && widgetAlwaysOnTopLevel('linux') === 'floating', 'widgetAlwaysOnTopLevel：win32 用 screen-saver，macOS/Linux 用 floating')
 
     const pinnedOff = h.controller.setPinned(false)
     ok(pinnedOff.pinned === false && h.broadcasts.at(-1)?.pinned === false, 'setPinned(false) 更新并广播')
+    ok(h.created[0].alwaysOnTop.at(-1)?.on === false && h.created[0].alwaysOnTop.at(-1)?.level === undefined, '取消置顶仅传 false，不带 level')
     ok(h.persistedJson().pinned === false, 'setPinned 持久化 pinned:false')
     ok(h.controller.toggle().open === false, '再次 toggle 关闭')
 
     h.controller.setPinned(true)
     ok(h.controller.getState().pinned === true && h.persistedJson().pinned === true, 'setPinned(true) 恢复置顶')
+    h.cleanup()
+  }
+
+  // === 3b. Controller：置顶拒置复位自愈 + 失焦/系统剥离自愈 + 重试上限防护 ===
+  console.log('Controller 置顶校验与漂移自愈：')
+  {
+    const h = makeHarness({ resolveBounds: (saved) => clampWidgetBounds(saved, DISPLAYS, PRIMARY_WA) })
+    h.controller.open()
+    const win = h.created[0]
+
+    // 模拟 Electron 33 / Windows 跨窗切换焦点后 setAlwaysOnTop(true) 静默拒置（isAlwaysOnTop 仍 false，且发 always-on-top-changed(false)）
+    h.controller.setPinned(false)
+    win.alwaysOnTop.length = 0
+    win.moveTopCalls = 0
+    win.rejectPinCalls = 1
+    h.controller.setPinned(true)
+    ok(win.actualAlwaysOnTop === true, '置顶静默拒置后自动 false→true 复位成功')
+    ok(win.alwaysOnTop.length === 3 && win.alwaysOnTop[0].on === true && win.alwaysOnTop[1].on === false && win.alwaysOnTop[2].on === true && win.alwaysOnTop[2].level === EXPECTED_TOP_LEVEL, '复位顺序精确为 true → false → true(level)')
+    ok(win.moveTopCalls === 1, '复位成功后补一次 moveTop')
+
+    // 对称复位：取消置顶被静默拒绝时自动 true→false 复位
+    win.alwaysOnTop.length = 0
+    win.rejectUnpinCalls = 1
+    h.controller.setPinned(false)
+    ok(win.actualAlwaysOnTop === false && win.alwaysOnTop.length === 3 && win.alwaysOnTop[0].on === false && win.alwaysOnTop[1].on === true && win.alwaysOnTop[2].on === false, '取消置顶拒置时对称 true → false 复位')
+
+    // 连续拒置（复位后仍未生效）：解除同步保护后自动安排有界 120ms 复检，复检命中即恢复
+    win.alwaysOnTop.length = 0
+    win.rejectPinCalls = 2
+    h.controller.setPinned(true)
+    ok(win.actualAlwaysOnTop === false && h.timers.fire(120), '置顶 true→false→true 仍失败 → 安排 120ms 延迟复检')
+    ok(win.actualAlwaysOnTop === true && win.alwaysOnTop.at(-1)?.on === true, '延迟复检补置顶成功')
+
+    // 取消置顶连续拒置（false→true→false 仍残留 true）→ 同样安排有界延迟复检并收敛到 false
+    win.alwaysOnTop.length = 0
+    win.rejectUnpinCalls = 2
+    h.controller.setPinned(false)
+    ok(win.actualAlwaysOnTop === true && h.timers.fire(120), '取消置顶 false→true→false 仍残留 → 安排 120ms 延迟复检')
+    ok(win.actualAlwaysOnTop === false && win.alwaysOnTop.at(-1)?.on === false, '取消置顶延迟复检收敛到 false')
+
+    // 恢复置顶后，正常失焦（OS 未剥离置顶）→ 零多余 setAlwaysOnTop 调用
+    h.controller.setPinned(true)
+    win.alwaysOnTop.length = 0
+    win.emit('blur')
+    ok(win.alwaysOnTop.length === 0, '正常失焦且仍置顶：立即校验不触发冗余 setAlwaysOnTop')
+    ok(h.timers.fire(120), '失焦安排 120ms 延迟复检')
+    ok(win.alwaysOnTop.length === 0, '延迟复检仍置顶：零闪烁、零多余调用')
+
+    // 失焦后延迟被 OS 剥离 WS_EX_TOPMOST → 120ms 复检自动拉回置顶
+    win.alwaysOnTop.length = 0
+    win.emit('blur')
+    win.actualAlwaysOnTop = false
+    ok(h.timers.fire(120), '触发失焦 120ms 延迟复检')
+    ok(win.actualAlwaysOnTop === true && win.alwaysOnTop.at(-1)?.on === true, '失焦后延迟掉置顶 → 延迟复检自动拉回')
+
+    // 外部直接发 always-on-top-changed(false)（未走 setPinned）→ 延迟复检自动拉回
+    win.alwaysOnTop.length = 0
+    win.actualAlwaysOnTop = false
+    win.emit('always-on-top-changed', {}, false)
+    ok(win.alwaysOnTop.length === 0, 'always-on-top-changed 延迟拉回（不构成同步重入）')
+    ok(h.timers.fire(120), 'always-on-top-changed 触发 120ms 延迟复检')
+    ok(win.actualAlwaysOnTop === true && win.alwaysOnTop.at(-1)?.on === true, '外部剥离触发 always-on-top-changed 后自动自愈')
+
+    // show / restore / focus 时若原生置顶丢失立即补齐
+    for (const ev of ['show', 'restore', 'focus']) {
+      win.alwaysOnTop.length = 0
+      win.actualAlwaysOnTop = false
+      win.emit(ev)
+      ok(win.actualAlwaysOnTop === true && win.alwaysOnTop.at(-1)?.on === true, `${ev} 事件发现置顶丢失 → 立即自愈`)
+    }
+
+    // 持续拒置（如提权窗口/OS 限制）→ 有界自愈（最多 2 次自动恢复，不死循环）
+    win.alwaysOnTop.length = 0
+    win.actualAlwaysOnTop = false
+    win.rejectPinCalls = 99
+    win.emit('blur')
+    h.timers.fire(120)
+    const callsAtCap = win.alwaysOnTop.length
+    win.emit('blur')
+    ok(win.alwaysOnTop.length === callsAtCap && !h.timers.fire(120), '持续拒置达到自动恢复上限后停止重试（防死循环）')
+
+    // 用户取消置顶 / 隐藏窗口 → 挂起的延迟复检取消且不再自愈
+    win.rejectPinCalls = 0
+    h.controller.setPinned(true)
+    win.emit('blur')
+    h.controller.setPinned(false)
+    ok(!h.timers.fire(120), 'setPinned(false) 取消挂起的延迟复检')
+    win.alwaysOnTop.length = 0
+    win.emit('blur')
+    ok(win.alwaysOnTop.length === 0 && !h.timers.fire(120), '未置顶态失焦不触发任何自愈')
+
+    h.controller.setPinned(true)
+    win.emit('blur')
+    h.controller.close()
+    ok(!h.timers.fire(120), 'close/hide 取消挂起的延迟复检')
     h.cleanup()
   }
 
@@ -446,21 +605,47 @@ try {
     ok(h.sends().some((send) => send.channel === 'quota-widget:state' && send.payload.open === true), 'open 即广播 quota-widget:state')
 
     win.emitOnce('ready-to-show')
+    const showIdx = win.calls.indexOf('show')
+    const aotCallsOnReady = win.calls.filter((call) => Array.isArray(call) && call[0] === 'alwaysOnTop')
+    const aotIdx = win.calls.findIndex((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === true && call[2] === EXPECTED_TOP_LEVEL)
     ok(win.calls.includes('show') && win.calls.includes('focus'), 'ready-to-show 按实时状态收敛 show+focus')
-    ok(win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === true && call[2] === 'floating'), 'ready-to-show 同步置顶 floating')
+    ok(aotIdx > showIdx && showIdx >= 0 && aotCallsOnReady.length === 1, `ready-to-show 先 show 再单次同步置顶 ${EXPECTED_TOP_LEVEL}（同步 show 事件不引发重复写）`)
+    ok(win.calls.includes('moveTop'), 'ready-to-show 打开且置顶时补一次 moveTop')
+
+    // 系统级事件（显示器/DPI 变更、锁屏解锁、休眠唤醒）巩固置顶 + 延迟复检兜底 + dispose 注销监听
+    win.calls.length = 0
+    win.__alwaysOnTop = false
+    h.emitScreen('display-metrics-changed')
+    ok(win.__alwaysOnTop === true && win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === true && call[2] === EXPECTED_TOP_LEVEL), 'display-metrics-changed 自动巩固置顶')
+    // 模拟系统事件回调结束后 Windows DWM 延迟剥离 WS_EX_TOPMOST → 120ms 复检拉回
+    win.calls.length = 0
+    win.__alwaysOnTop = false
+    ok(h.clock.fire(120) && win.__alwaysOnTop === true && win.calls.includes('moveTop'), 'display-metrics-changed 安排 120ms 延迟复检并拉回迟到掉置顶')
+    win.calls.length = 0
+    win.__alwaysOnTop = false
+    h.emitPower('unlock-screen')
+    ok(win.__alwaysOnTop === true && win.calls.includes('moveTop'), 'unlock-screen 自动巩固置顶并 moveTop')
+    h.clock.fire(120)
+
+    // 工厂层静默拒置恢复验证
+    win.calls.length = 0
+    win.__rejectNextPin = true
+    h.controller.setPinned(true)
+    ok(win.__alwaysOnTop === true && win.calls.filter((call) => Array.isArray(call) && call[0] === 'alwaysOnTop').length === 3, 'Electron 工厂层 setAlwaysOnTop(true) 静默拒置自动 false→true 恢复')
 
     const factoryPrevented = []
     win.emit('close', { preventDefault: () => factoryPrevented.push(1) })
     ok(factoryPrevented.length === 1, '工厂 on 封装透传 Electron 事件对象（preventDefault 到达 close 拦截）')
 
     h.controller.setPinned(false)
-    ok(win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false), 'setPinned 实时更新置顶')
+    ok(win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false && call[2] === undefined), 'setPinned(false) 实时取消置顶（不带 level）')
 
     h.controller.open()
     h.controller.openUsageView()
     h.controller.dispose()
     ok(win.__destroyed === true, 'dispose 销毁工厂窗')
     ok(h.shortcuts.size === 0, 'dispose 注销工厂注册的快捷键')
+    ok([...h.screenListeners.values()].every((set) => set.size === 0) && [...h.powerListeners.values()].every((set) => set.size === 0), 'dispose 注销全部 screen / powerMonitor 监听')
     fs.rmSync(h.dir, { recursive: true, force: true })
 
     const race = makeFactoryHarness({ target: { htmlPath: 'D:/hot/0.31.0/out/renderer/index.html' } })
@@ -488,7 +673,9 @@ try {
     convWin.emitOnce('ready-to-show')
     ok(convWin.calls.filter((call) => call === 'show').length === 1 && convWin.calls.filter((call) => call === 'focus').length === 1, '就绪只执行一次 show+focus')
     ok(convWin.calls.filter((call) => call === 'hide').length === 1, '过期 hide 不重放（仅 close 当时立即执行的一次）')
-    ok(convWin.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false && call[2] === 'floating'), '就绪用最新 pinned=false 同步置顶 floating')
+    const convUnpinIdx = convWin.calls.findIndex((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false && call[2] === undefined)
+    const convShowIdx = convWin.calls.indexOf('show')
+    ok(convUnpinIdx >= 0 && convShowIdx > convUnpinIdx, '就绪时 pinned=false 先清除残留置顶再 show（首显不闪现旧置顶态）')
     conv.controller.dispose()
     fs.rmSync(conv.dir, { recursive: true, force: true })
 

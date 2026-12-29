@@ -146,6 +146,9 @@ const widgetCalls: string[] = []
 let openUsageCalls = 0
 // getState 门控：模拟真实主进程 IPC 往返延迟（openRef 初始竞态回归用）
 let getStateGate: { release: (state: QuotaWidgetState) => void } | null = null
+// setPinned 挂起队列：模拟异步 IPC 往返，覆盖快速双击置顶按钮时序
+let holdSetPinnedFlag = false
+const pendingSetPinned: Array<{ pinned: boolean; resolve: (state: QuotaWidgetState) => void }> = []
 
 api.quotaWidget = {
   getState: async () => {
@@ -157,7 +160,17 @@ api.quotaWidget = {
   open: async () => { widgetCalls.push('open'); widgetState = { ...widgetState, open: true }; widgetStateListener?.(widgetState); return widgetState },
   close: async () => { widgetCalls.push('close'); widgetState = { ...widgetState, open: false }; widgetStateListener?.(widgetState); return widgetState },
   toggle: async () => (widgetState.open ? api.quotaWidget!.close() : api.quotaWidget!.open()),
-  setPinned: async (pinned) => { widgetCalls.push(`setPinned:${pinned}`); widgetState = { ...widgetState, pinned }; widgetStateListener?.(widgetState); return widgetState },
+  setPinned: async (pinned) => {
+    widgetCalls.push(`setPinned:${pinned}`)
+    if (holdSetPinnedFlag) {
+      return new Promise<QuotaWidgetState>((resolve) => {
+        pendingSetPinned.push({ pinned, resolve })
+      })
+    }
+    widgetState = { ...widgetState, pinned }
+    widgetStateListener?.(widgetState)
+    return widgetState
+  },
   openUsageView: async () => { openUsageCalls++; widgetCalls.push('openUsageView') },
   onState: (cb) => { widgetStateListener = cb; return () => { widgetStateListener = null } }
 }
@@ -215,12 +228,25 @@ export function getQuotaWidgetBridge() {
     broadcastWidgetState(patch: Partial<QuotaWidgetState>) { widgetState = { ...widgetState, ...patch }; widgetStateListener?.(widgetState) },
     /** 挂起 getState：小窗装载后 IPC 迟迟不返回（openRef 初始竞态回归） */
     holdGetState() { getStateGate = { release: () => {} } },
-    /** 放行被挂起的 getState（以当前 widgetState 兜底返回） */
-    releaseGetState() {
+    /** 放行被挂起的 getState（可注入旧快照验证迟到响应不覆盖新态，缺省以当前 widgetState 兜底） */
+    releaseGetState(snapshot?: QuotaWidgetState) {
       const gate = getStateGate
       getStateGate = null
-      gate?.release(widgetState)
+      gate?.release(snapshot ?? widgetState)
     },
+    /** 挂起 setPinned：每次调用入队等待手动按序放行（快速双击回归） */
+    holdSetPinned(on = true) { holdSetPinnedFlag = on },
+    /** 放行队首挂起的 setPinned（模拟主进程先广播再返回） */
+    releaseNextSetPinned() {
+      const next = pendingSetPinned.shift()
+      if (!next) return false
+      widgetState = { ...widgetState, pinned: next.pinned }
+      widgetStateListener?.(widgetState)
+      next.resolve(widgetState)
+      return true
+    },
+    /** 预设 widgetState（不广播；用于模拟持久化 pinned=false 冷启动） */
+    seedWidgetState(patch: Partial<QuotaWidgetState>) { widgetState = { ...widgetState, ...patch } },
     /** 模拟主进程 app:navigate 广播（小窗「查看完整用量」） */
     emitAppNavigate(view: string) { appNavigateListener?.(view) },
     calls: {
@@ -252,6 +278,8 @@ export function getQuotaWidgetBridge() {
       widgetCalls.length = 0
       openPathCalls.length = 0
       getStateGate = null
+      holdSetPinnedFlag = false
+      pendingSetPinned.length = 0
       agyStatusValue = { installed: true, email: 'primary@antigravity.dev' }
       widgetState = { open: true, pinned: true, shortcut: 'Alt+Shift+Q', shortcutRegistered: true }
       settingsValue = { ...DEFAULT_SETTINGS, theme: 'dark', uiFontSize: 14 }

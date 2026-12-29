@@ -54,7 +54,7 @@ await build({
   stdin: {
     contents: [
       "import './scripts/fixtures/ui-quota-widget-bridge'",
-      "export { act, createElement } from 'react'",
+      "export { StrictMode, act, createElement } from 'react'",
       "export { createRoot } from 'react-dom/client'",
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { QuotaWidgetApp } from './src/renderer/src/components/usage/QuotaWidgetApp'",
@@ -73,7 +73,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, createRoot, ui, QuotaWidgetApp, App, getQuotaWidgetBridge, makeAccount, makeWindow } = await import(pathToFileURL(outfile).href)
+const { StrictMode, act, createElement, createRoot, ui, QuotaWidgetApp, App, getQuotaWidgetBridge, makeAccount, makeWindow } = await import(pathToFileURL(outfile).href)
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -323,6 +323,50 @@ try {
   const usageToggleCalls = bridge.calls.widgetCalls.filter((call) => call === 'openUsageView').length
   await click(byLabel('打开订阅管理页'), '一键跳完整用量页')
   assert.equal(bridge.calls.widgetCalls.filter((call) => call === 'openUsageView').length, usageToggleCalls + 1, 'openUsageView 恰好 +1')
+  await unmount()
+
+  // 初始 getState 迟到竞态：挂载后 getState 尚未返回就点击取消置顶，旧 getState 快照迟到不得把置顶按钮翻回 true
+  bridge.reset()
+  bridge.seedAccounts(accountsFixture())
+  bridge.holdGetState()
+  await mount(QuotaWidgetApp)
+  await click(byLabel('取消置顶'), 'getState 返回前取消置顶')
+  assert.ok(byLabel('始终置顶'), '点击后已切换为未置顶态')
+  await act(async () => bridge.releaseGetState({ open: true, pinned: true, shortcut: 'Alt+Shift+Q', shortcutRegistered: true }))
+  await settle()
+  assert.ok(byLabel('始终置顶'), '迟到的旧 getState 快照不覆盖已生效的取消置顶态')
+  await unmount()
+
+  // 快速双击置顶按钮（两次点击都发生在首个 setPinned IPC 返回之前）：先后发送 false 与 true，不被旧响应翻回
+  bridge.reset()
+  bridge.seedAccounts(accountsFixture())
+  await mount(QuotaWidgetApp)
+  await settle()
+  bridge.holdSetPinned(true)
+  const pinEl = byLabel('取消置顶')
+  await act(async () => {
+    pinEl.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    pinEl.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+  })
+  assert.deepEqual(bridge.calls.widgetCalls.filter((c) => c.startsWith('setPinned:')), ['setPinned:false', 'setPinned:true'], '快速双击先后发出 setPinned(false) 与 setPinned(true)，不吞掉第二次切换')
+  await act(async () => { bridge.releaseNextSetPinned() })
+  await settle()
+  assert.ok(byLabel('取消置顶'), '首包 setPinned(false) 回流不把按钮翻回未置顶')
+  await act(async () => { bridge.releaseNextSetPinned() })
+  await settle()
+  assert.ok(byLabel('取消置顶'), '尾包 setPinned(true) 结算后稳定为置顶态')
+  await unmount()
+
+  // StrictMode 双挂载回归（对齐 main.tsx 真实入口）：持久化 pinned=false 时初始 getState 不得因 cleanup 丢弃
+  bridge.reset()
+  bridge.seedAccounts(accountsFixture())
+  bridge.seedWidgetState({ open: true, pinned: false })
+  await act(async () => {
+    reactRoot = createRoot(host)
+    reactRoot.render(createElement(StrictMode, null, createElement(QuotaWidgetApp)))
+  })
+  await settle()
+  assert.ok(byLabel('始终置顶'), 'StrictMode 下持久化 pinned=false 的初始 getState 正常水合，不被默认 true 掩盖')
   await unmount()
   console.log('PASS 置顶开关与用量页跳转')
 

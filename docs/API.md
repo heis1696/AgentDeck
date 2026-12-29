@@ -805,7 +805,7 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 | `quota-widget:open` | — | `QuotaWidgetState` | 首次调用建窗并装载 `?window=quota-widget`（show/focus 延迟到 `ready-to-show`，杜绝白屏与指令重放）；已开则仅前置 |
 | `quota-widget:close` | — | `QuotaWidgetState` | **只隐藏不销毁**（下次秒开）；`Alt+F4` 经 `preventDefault` 转发改走同一路径 |
 | `quota-widget:toggle` | — | `QuotaWidgetState` | 托盘菜单与全局快捷键共用的开关 |
-| `quota-widget:set-pinned` | `pinned: boolean` | `QuotaWidgetState` | 非布尔值抛错；置顶用 `floating` 层级，不抢焦点 |
+| `quota-widget:set-pinned` | `pinned: boolean` | `QuotaWidgetState` | 非布尔值抛错；Windows 用 `screen-saver`、macOS/Linux 用 `floating` 层级置顶（不抢焦点），带原生置顶态校验、失败复位重试与失焦/显示/系统事件自愈 |
 | `quota-widget:open-usage` | — | `void` | 「查看完整用量」：聚焦主窗口（未建窗则先建、在 `did-finish-load` 后补发）并广播 `app:navigate('subscriptions')`，见 §10.2 |
 
 - preload 域：`bridge.quotaWidget.{getState,open,close,toggle,setPinned,openUsageView,onState}`；在 `AgentDeckApi` 里是**可选域**（热更期间旧桥无此字段时渲染层须安全降级）。
