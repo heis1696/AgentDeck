@@ -1,5 +1,6 @@
 // 持续施工的收尾核对：阶段结束时既没接力也没收官，补问一次。
 // 此时委派收尾和交付合入已经做完，核对回合只受理接力、收官和向用户提问，不再派单或发起其他协作。
+import { effectiveDelegateOwner } from '../../../shared/dispatch-identity'
 import { relayHold } from '../../relay-gate'
 import { turnErrorWithReason } from '../../backends/types'
 import { stripDelegates } from '../../delegate'
@@ -26,6 +27,13 @@ export async function recheckContinuousRelay(ports: CompleteTurnPorts, frame: Tu
       && (!scope.relayRejected || correcting) && !findHandoffSuccessor(ports.store.list(), current)
   }
   if (scope.relayRechecked || !needed()) return stageText
+  // 等待触顶等情况会带着在途派单收尾。此时阶段结论还不成立，核对只会让领队误报，还会用掉仅有的一次核对
+  const live = ports.store.list().filter(t => t.parentTaskId === taskId && effectiveDelegateOwner(t) === claim.runId
+    && (t.status === 'queued' || t.status === 'running' || (t.status === 'failed' && ports.relayBusy?.(t.id))))
+  if (live.length) {
+    ports.note(taskId, `⚠ 仍有 ${live.length} 个派单未完成，本次不做阶段核对，也不自动推进。派单完成后请继续追问，届时会对账结果`, expected)
+    return stageText
+  }
   scope.relayRechecked = true
   ports.suspendDelegateSpawns(taskId)
   ports.note(taskId, correcting ? guard.reason : '本阶段没有接力也没有收官申报，正在核对剩余阶段', expected)

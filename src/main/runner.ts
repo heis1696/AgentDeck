@@ -1440,8 +1440,8 @@ export class TaskRunner {
   }
 
   /** facade：运行认领解析已迁内核 */
-  private claimForRun(taskId: string, runId?: string): RunClaim | undefined {
-    return this.kernel.claimForRun(taskId, runId)
+  private claimForRun(taskId: string, expected?: string | RunClaim): RunClaim | undefined {
+    return this.kernel.claimForRun(taskId, expected)
   }
 
   /** facade：当前运行判定已迁内核（持久层 matches 经端口） */
@@ -2770,7 +2770,7 @@ export class TaskRunner {
     if (this.shuttingDown) {
       return { ok: false, response: '', error: '运行器正在关闭' }
     }
-    const claim = typeof expected === 'object' && expected !== null ? expected : this.claimForRun(taskId, expected)
+    const claim = this.claimForRun(taskId, expected)
     const installed = this.kernel.sessionOf(taskId)
     if (!claim || !this.store.matches(taskId, runCondition(claim)) || !installed) {
       return { ok: false, response: '', error: 'Task execution is no longer active' }

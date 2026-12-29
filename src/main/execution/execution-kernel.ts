@@ -253,10 +253,14 @@ export class ExecutionKernel {
   // ---------------------------------------------------------------- 身份签发
 
   /** Resolve a caller-supplied run id to the claim this kernel committed.
-   *  A run id this runner never claimed cannot authorize turns or writes. */
-  claimForRun(taskId: string, runId?: string): RunClaim | undefined {
+   *  A run id this runner never claimed cannot authorize turns or writes.
+   *  传入凭证对象时按运行号与归属比对，返回登记的那一份：回合事件按登记对象准入，
+   *  拿内容相同的副本开回合，回复会被全部丢弃，直到空转超时。 */
+  claimForRun(taskId: string, expected?: string | RunClaim): RunClaim | undefined {
     const claim = this.claims.get(taskId)
-    return claim && (runId === undefined || claim.runId === runId) ? claim : undefined
+    if (!claim || expected === undefined) return claim
+    if (typeof expected === 'string') return claim.runId === expected ? claim : undefined
+    return expected.taskId === taskId && claim.runId === expected.runId && sameExecutionOwner(claim.owner, expected.owner) ? claim : undefined
   }
 
   /** True while the exact claimed Run is still the committed running one. */

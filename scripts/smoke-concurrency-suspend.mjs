@@ -30,6 +30,7 @@ await Promise.all([
   build({ entryPoints: [path.join(root, 'src/main/agents.ts')], outfile: out('agents'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
   build({ entryPoints: [path.join(root, 'src/main/agent-bundle.ts')], outfile: out('agent-bundle'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
   build({ entryPoints: [path.join(root, 'src/main/execution/child-wait.ts')], outfile: out('child-wait'), bundle: true, platform: 'node', format: 'cjs', target: 'node18' }),
+  build({ entryPoints: [path.join(root, 'src/main/relay-mail.ts')], outfile: out('relay-mail'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] }),
   build({ entryPoints: [path.join(root, 'src/main/settings.ts')], outfile: out('settings'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] })
 ])
 
@@ -41,6 +42,7 @@ const settingsModule = await import(pathToFileURL(out('settings')).href)
 const agentsModule = await import(pathToFileURL(out('agents')).href)
 const bundleModule = await import(pathToFileURL(out('agent-bundle')).href)
 const childWait = await import(pathToFileURL(out('child-wait')).href)
+const relayMail = await import(pathToFileURL(out('relay-mail')).href)
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const waitFor = async (predicate, label, timeoutMs = 8000) => {
@@ -671,6 +673,115 @@ async function testLeaderSuspendsAndYieldsSlot() {
   await runner.shutdown()
 }
 
+// 队员在领队等待期间上报：领队收信后必须继续挂起，直到全部子单回灌。
+// mode: ok=正常送达；fail=投递回合失败；capped=等待触顶后带着在途派单收尾
+async function testMailWhileWaiting(mode) {
+  const store = makeTempStore()
+  const gates = new Map()
+  const sends = []
+  const backend = makeFakeBackend((prompt, finish) => {
+    if (prompt.includes('根队长-收信')) {
+      return {
+        response: '派两个队员',
+        delegationText: '<delegate to="Alpha">慢工-alpha</delegate>\n<delegate to="Beta">慢工-beta</delegate>',
+        onSend: (content) => {
+          sends.push(content)
+          if (content.includes('【队员上报')) {
+            if (mode === 'fail') throw new Error('mail turn rejected')
+            return { response: '已核实上报，原派单继续' }
+          }
+          return { response: '两单都已回灌，汇总收尾' }
+        }
+      }
+    }
+    for (const key of ['alpha', 'beta']) {
+      if (!prompt.includes(`慢工-${key}`)) continue
+      gates.set(key, () => finish({ response: `${key} 完成` }))
+      return { hold: true }
+    }
+    return { response: '完成' }
+  })
+  const opts = makeOpts({ concurrency: 1, workerConcurrency: 4 })
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => opts, undefined, { send: () => {}, notify: () => {} })
+  runner.attachTeam(() => [
+    { id: 'L1', name: 'Boss', backend: 'fake', role: '领队', subordinates: ['W1', 'W2'] },
+    { id: 'W1', name: 'Alpha', backend: 'fake', role: '工程师' },
+    { id: 'W2', name: 'Beta', backend: 'fake', role: '工程师' }
+  ])
+  const previousCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+  if (mode === 'capped') process.env.AGENTDECK_BG_WAIT_CAP_MS = '1500'
+  try {
+    const leader = store.create({ title: '收信队长', prompt: '根队长-收信', workdir: '', backend: 'fake', agentId: 'L1', issueId: `iss_mail_${mode}`, continuousRelay: true })
+    runner.enqueue(leader)
+    const notes = () => store.readEvents(leader.id).map((event) => event.text ?? '')
+    const checks = () => sends.filter((text) => text.includes('【系统·阶段状态核对】')).length
+    await waitFor(() => gates.size === 2 && store.get(leader.id)?.suspended?.waitingCount === 2, '领队挂起等待两单')
+    if (mode === 'capped') {
+      await waitFor(() => store.get(leader.id)?.status === 'done', '等待触顶后领队收尾')
+      assert.equal(checks(), 0, '仍有在途派单时不做阶段核对')
+      assert.ok(!store.get(leader.id).relayRechecked, '不消耗仅有的一次阶段核对')
+      assert.ok(notes().some((text) => text.includes('仍有 2 个派单未完成')), '时间线说明仍有在途派单')
+      for (const gate of gates.values()) gate()
+      await waitFor(() => store.list().every((task) => task.status === 'done'), '队员收尾')
+      return
+    }
+    const child = store.list().find((task) => task.parentTaskId === leader.id && task.prompt.includes('慢工-alpha'))
+    const version = store.get(leader.id).relayProgress?.requirementVersion ?? 1
+    const report = relayMail.reportRelayProgress(store, { taskId: child.id, runId: child.runId, owner: child.executionOwner },
+      { id: 'mail-1', action: 'finding', content: '发现一处时序问题', requirementVersion: version })
+    assert.equal(report.ok, true, JSON.stringify(report))
+    const receipt = () => store.get(leader.id).relayMessages.find((message) => message.id === 'mail-1').receipts[0].state
+    const settled = mode === 'ok' ? 'delivered' : 'failed'
+    await waitFor(() => receipt() === settled, `上报回执应为 ${settled}`)
+    await waitFor(() => store.get(leader.id)?.suspended?.waitingCount === 2, '收信后领队重新挂起')
+    await wait(700)
+    assert.equal(store.get(leader.id).status, 'running', '子单在途时领队不得收尾')
+    assert.equal(sends.filter((text) => text.includes('【队员上报')).length, 1, '上报只投递一次')
+    assert.equal(checks(), 0, '等待期间不做阶段核对')
+    gates.get('alpha')()
+    gates.get('beta')()
+    await waitFor(() => store.get(leader.id)?.status === 'done', '全部子单回灌后领队收尾')
+    assert.ok(sends.some((text) => text.includes('alpha 完成') && text.includes('beta 完成')), '两单结果都回灌给领队')
+    const children = store.list().filter((task) => task.parentTaskId === leader.id)
+    assert.ok(children.every((task) => task.delegateDeliveredAt), '两单均确认送达')
+    assert.equal(checks(), 1, '派单全部完成后照常核对一次')
+  } finally {
+    if (previousCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+    else process.env.AGENTDECK_BG_WAIT_CAP_MS = previousCap
+    await runner.shutdown()
+  }
+}
+
+// 回合身份：内容相同的凭证副本也要按登记对象开回合；运行号或归属不符则拒绝
+async function testTurnClaimResolution() {
+  const store = makeTempStore()
+  const gates = []
+  const backend = makeFakeBackend((prompt, finish) => {
+    if (!prompt.includes('凭证队长')) { gates.push(() => finish({ response: '完成' })); return { hold: true } }
+    return { response: '派单', delegationText: '<delegate to="Alpha">慢工</delegate>', onSend: () => ({ response: '收到' }) }
+  })
+  const opts = makeOpts({ concurrency: 1, workerConcurrency: 1 })
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => opts, undefined, { send: () => {}, notify: () => {} })
+  runner.attachTeam(() => [
+    { id: 'L1', name: 'Boss', backend: 'fake', role: '领队', subordinates: ['W1'] },
+    { id: 'W1', name: 'Alpha', backend: 'fake', role: '工程师' }
+  ])
+  try {
+    const leader = store.create({ title: '凭证', prompt: '凭证队长', workdir: '', backend: 'fake', agentId: 'L1' })
+    runner.enqueue(leader)
+    await waitFor(() => gates.length === 1 && store.get(leader.id)?.suspended, '领队挂起')
+    const current = store.get(leader.id)
+    const session = runner.kernel.sessionOf(leader.id)
+    const send = (claim) => Promise.race([runner.sendTurn(leader.id, session, '核对', claim), wait(3000).then(() => 'timeout')])
+    const copy = { taskId: leader.id, runId: current.runId, owner: { ...current.executionOwner } }
+    assert.equal((await send(copy)).response, '收到', '凭证副本的回合必须收到回复')
+    assert.equal((await send({ ...copy, runId: 'stale' })).ok, false, '旧运行号被拒绝')
+    assert.equal((await send({ ...copy, owner: { ...copy.owner, token: 'other' } })).ok, false, '归属不符被拒绝')
+    gates[0]()
+    await waitFor(() => store.get(leader.id)?.status === 'done', '领队收尾')
+  } finally { await runner.shutdown() }
+}
+
 async function testTwoLevelDelegationNoDeadlock() {
   const store = makeTempStore()
   const opts = makeOpts({ concurrency: 1, workerConcurrency: 1 })
@@ -901,6 +1012,10 @@ const cases = [
   ['TaskRunner 取消等待恢复的任务', () => testRunnerReclaimWait('cancel')],
   ['TaskRunner 恢复等待期间跨实例换代', () => testRunnerReclaimWait('replace')],
   ['TaskRunner 队长挂起/让槽/刷新/唤醒', testLeaderSuspendsAndYieldsSlot],
+  ['等待期间收到队员上报：送达后继续等待并回灌', () => testMailWhileWaiting('ok')],
+  ['等待期间上报投递失败：继续等待并回灌', () => testMailWhileWaiting('fail')],
+  ['等待触顶带在途派单收尾：不做阶段核对', () => testMailWhileWaiting('capped')],
+  ['回合凭证按登记身份解析', testTurnClaimResolution],
   ['TaskRunner 二层委派防死锁', testTwoLevelDelegationNoDeadlock],
   ['TaskRunner 并发调大即时唤醒', testSettingsConcurrencyPump],
   ['TaskRunner 取消挂起队长不泄漏槽位', testCancelSuspendedLeader],

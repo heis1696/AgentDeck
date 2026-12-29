@@ -53,7 +53,7 @@ export interface ChannelTurnResult {
   response?: string
   delegationText?: string
   scanTexts?: string[]
-  /** 已有派单成果时非派单通道回灌失败：已记录告警并同步审核，终止闭环进入唯一一次 Git 集成收尾 */
+  /** 已有派单成果时非派单通道回灌失败：已记录告警并同步审核，仍有在途派单则转去等派单，否则终止闭环进入唯一一次 Git 集成收尾 */
   softFailed?: boolean
   /** 本步未产生新领队回复，但已入队新的子任务（如审批通过的 edit 借调），需回到循环顶部收编并等待 */
   recheck?: boolean
@@ -136,6 +136,8 @@ export class TurnCoordinator {
     let iterations = 0
     let delegationActive = false
     let delegationHalted = false
+    // 其他通道回灌失败但派单仍在途：先停这些通道去等派单，派单回灌成功后再恢复
+    let channelsPaused = false
 
     const maxFeedbackTurns = Math.max(1, Math.floor(ports.maxFeedbackTurns))
     const maxLoopIterations = Math.max(64, maxFeedbackTurns * 4)
@@ -219,10 +221,10 @@ export class TurnCoordinator {
         }
 
         const wantRejectFeedback = delegationActive && !delegationHalted && !adoptedNewThisTurn && hasRejections && !!ports.deliverDelegationRejections
-        const wantInvestigate = Boolean(ports.hasPendingInvestigate?.())
-        const wantBorrow = Boolean(ports.hasPendingBorrow?.())
-        const wantConsult = Boolean(ports.hasPendingConsult?.())
-        const wantCouncil = Boolean(ports.hasPendingCouncil?.())
+        const wantInvestigate = !channelsPaused && Boolean(ports.hasPendingInvestigate?.())
+        const wantBorrow = !channelsPaused && Boolean(ports.hasPendingBorrow?.())
+        const wantConsult = !channelsPaused && Boolean(ports.hasPendingConsult?.())
+        const wantCouncil = !channelsPaused && Boolean(ports.hasPendingCouncil?.())
         const wantDelegateWait = Boolean(delegationActive && !delegationHalted && ports.hasPendingDelegationChildren?.() && ports.runDelegationWaitStep)
 
         if (!wantRejectFeedback && !wantInvestigate && !wantBorrow && !wantConsult && !wantCouncil && !wantDelegateWait) {
@@ -268,7 +270,10 @@ export class TurnCoordinator {
             delegationHalted = true
             return true
           }
-          if (dlgRes.handled) applyTurn(dlgRes)
+          if (dlgRes.handled) {
+            channelsPaused = false
+            applyTurn(dlgRes)
+          }
           return dlgRes.handled
         }
         if (wantDelegateWait && ports.hasSettledDelegationFailure?.()) {
@@ -281,7 +286,11 @@ export class TurnCoordinator {
             abandoned = true
             break
           }
-          if (invRes.softFailed) break
+          if (invRes.softFailed) {
+            if (!wantDelegateWait) break
+            channelsPaused = true
+            continue
+          }
           if (invRes.handled) {
             applyTurn(invRes)
             continue
@@ -298,7 +307,11 @@ export class TurnCoordinator {
             abandoned = true
             break
           }
-          if (brwRes.softFailed) break
+          if (brwRes.softFailed) {
+            if (!wantDelegateWait) break
+            channelsPaused = true
+            continue
+          }
           if (brwRes.handled) {
             applyTurn(brwRes)
             continue
@@ -315,7 +328,11 @@ export class TurnCoordinator {
             abandoned = true
             break
           }
-          if (cnsRes.softFailed) break
+          if (cnsRes.softFailed) {
+            if (!wantDelegateWait) break
+            channelsPaused = true
+            continue
+          }
           if (cnsRes.handled) {
             applyTurn(cnsRes)
             continue
@@ -329,7 +346,11 @@ export class TurnCoordinator {
             abandoned = true
             break
           }
-          if (cclRes.softFailed) break
+          if (cclRes.softFailed) {
+            if (!wantDelegateWait) break
+            channelsPaused = true
+            continue
+          }
           if (cclRes.handled) {
             applyTurn(cclRes)
             continue
@@ -347,6 +368,7 @@ export class TurnCoordinator {
             break
           }
           if (dlgRes.handled) {
+            channelsPaused = false
             applyTurn(dlgRes)
             continue
           }

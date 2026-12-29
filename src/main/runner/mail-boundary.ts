@@ -3,24 +3,13 @@ import type { BackendTurnResult } from '../backends/types'
 import type { RunClaim } from '../execution/identity'
 import type { TaskStore } from '../store'
 import { matchesTarget, relayTarget } from '../relay-gate'
-import { readRelayMail } from '../relay-mail'
+import { readRelayMail, relayMailbox } from '../relay-mail'
 
 type Store = Pick<TaskStore, 'transaction' | 'get'>
 
 export function hasBoundaryMail(store: Pick<Store, 'get'>, actor: Task) {
-  let root = actor
-  const visited = new Set<string>()
-  while (root.parentTaskId) {
-    const parent = store.get(root.parentTaskId)
-    if (!parent || visited.has(parent.id)) return false
-    visited.add(parent.id)
-    root = parent
-  }
-  if (root.relayControl === 'pause' || root.relayControl === 'stop' || root.deliveryTransferToTaskId) return false
-  return root.relayMessages?.some(m => (m.action === 'guide' ? matchesTarget(root, m)
-    : (m.action === 'blocker' || m.action === 'finding') && store.get(m.taskId)?.runId === m.runId)
-    && m.requirementVersion === (root.relayProgress?.requirementVersion ?? 1)
-    && m.receipts.some(r => r.state === 'queued' && matchesTarget(actor, r))) ?? false
+  const mailbox = relayMailbox(id => store.get(id), actor)
+  return mailbox?.root.relayMessages?.some(mailbox.eligible) ?? false
 }
 
 /** A provider without in-flight steering gets a normal turn only after the

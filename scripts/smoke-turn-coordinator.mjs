@@ -263,6 +263,41 @@ try {
     assert(result.abandoned === false, 'abandoned 应为 false', result.abandoned)
   }
 
+  // F. 其他通道回灌失败：派单在途就转去等派单，没有在途派单才收尾
+  for (const live of [true, false]) {
+    scenario = `F 通道回灌失败（${live ? '有' : '无'}在途派单）`
+    console.log(`\n[F] ${scenario}`)
+    const order = []
+    let childrenPending = live
+    let investigatePending = true
+    await runCoordinator({
+      runState: createRunFeedbackState('t_coord_f', 'run_f'),
+      transport: 'mcp',
+      maxFeedbackTurns: 8,
+      isActive: () => true,
+      isPendingQuestion: () => false,
+      note: () => {},
+      syncTurnFeedback: () => {},
+      ensureDelegation: async () => true,
+      hasPendingDelegationChildren: () => childrenPending,
+      hasPendingInvestigate: () => investigatePending,
+      runInvestigateStep: async () => {
+        order.push('investigate')
+        if (order.length === 1) return { handled: false, softFailed: true }
+        investigatePending = false
+        return { handled: true, response: '调查结果' }
+      },
+      runDelegationWaitStep: async () => {
+        order.push('delegate')
+        childrenPending = false
+        return { handled: true, response: '子单汇报回灌' }
+      },
+      finalizeDelegation: async () => { order.push('finalize'); return undefined }
+    })
+    const want = live ? 'investigate,delegate,investigate,finalize' : 'investigate,finalize'
+    assert(order.join(',') === want, `order 应为 ${want}`, order)
+  }
+
   console.log('\n✅ TURN COORDINATOR SMOKE PASSED')
 } catch (err) {
   console.error(`\n❌ TURN COORDINATOR SMOKE FAILED: ${err?.message ?? err}`)

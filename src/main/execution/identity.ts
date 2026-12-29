@@ -14,6 +14,10 @@ import type { EventGateToken } from '../turn-lifecycle'
  * no matter which process it came from. The owner is absent only for legacy or
  * hand-authored records whose identity is unknown; such a record only matches
  * other owner-less records, so an unknown owner is never silently adopted.
+ *
+ * The event gate admits callbacks by comparing the registered claim object, so
+ * a turn must be opened with that object. Entry points that take a claim from
+ * a caller resolve it through `ExecutionKernel.claimForRun` first.
  */
 interface RunClaim {
   taskId: string
