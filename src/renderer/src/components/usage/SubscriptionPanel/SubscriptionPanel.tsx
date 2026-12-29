@@ -1,6 +1,7 @@
 // 订阅账号配额与 API 预设管理主面板组件。
 
 import { QuotaMatrix, usesQuotaMatrix } from '../QuotaMatrix'
+import { QuotaTrendHint } from '../QuotaTrendHint'
 import { SubscriptionOverview } from '../SubscriptionOverview'
 import { useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
@@ -8,8 +9,8 @@ import { AlertTriangle, ArrowLeftRight, CheckCircle2, ChevronDown, ChevronsDownU
 import { fmtTime } from '../../../api'
 import { QUOTA_ALERT_LEVELS } from '../../../../../shared/subscriptions'
 import type { SubscriptionProvider } from '../../../../../shared/subscriptions'
-import { API_KEY_PROVIDERS, PROVIDER_META, PROVIDER_ORDER, SOURCE_LABELS, formatAccountHeading, formatAgyStatusLine, formatQuotaPercentText, groupAccountsByProvider, loadCollapsedProviders, maskSecret, saveCollapsedProviders, summarizeProviderGroup } from '../subscriptionMeta'
-import { ProviderIconBadge, ResetText, computeQuotaWindowView, resolveAccountStatusView } from '../subscriptionVisuals'
+import { API_KEY_PROVIDERS, PROVIDER_META, PROVIDER_ORDER, SOURCE_LABELS, formatAccountHeading, formatAgyStatusLine, formatQuotaPercentText, groupAccountsByProvider, hasValidResetTimestamp, loadCollapsedProviders, maskSecret, saveCollapsedProviders, summarizeProviderGroup } from '../subscriptionMeta'
+import { ProviderIconBadge, ResetText, computeQuotaWindowView, resolveAccountStatusView, useQuotaClockNow } from '../subscriptionVisuals'
 import type { SubscriptionMonitorState } from './useSubscriptionMonitor'
 import { TIER_NAMES, TIER_TAGS, AlertTiersControl } from './AlertTiersControl'
 
@@ -17,6 +18,8 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
   const [collapsedProviders, setCollapsedProviders] = useState<Set<SubscriptionProvider>>(() => loadCollapsedProviders())
   const { tab, setTab, accounts, presets, probes } = state
   const groups = useMemo(() => groupAccountsByProvider(accounts), [accounts])
+  const hasResetDeadline = useMemo(() => hasValidResetTimestamp(accounts), [accounts])
+  const now = useQuotaClockNow(state.available && tab === 'quotas' && hasResetDeadline, accounts)
   const listRef = useRef<HTMLDivElement>(null)
 
   if (!state.available) return null
@@ -246,7 +249,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
         ) : (
           <>
           {groups.length >= 2 ? (
-            <SubscriptionOverview accounts={accounts} groups={groups} alertTiers={state.alertTiers} onSelect={revealProvider} />
+            <SubscriptionOverview accounts={accounts} groups={groups} alertTiers={state.alertTiers} onSelect={revealProvider} now={now} />
           ) : null}
           <div className="us-pg-list" ref={listRef}>
             {groups.map(({ provider, accounts: groupAccounts }) => {
@@ -377,12 +380,12 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                               </header>
 
                               {acc.provider === 'antigravity' && acc.quota && usesQuotaMatrix(acc.quota.windows) ? (
-                                <QuotaMatrix windows={acc.quota.windows} alertTiers={state.alertTiers} />
+                                <QuotaMatrix windows={acc.quota.windows} alertTiers={state.alertTiers} now={now} />
                               ) : null}
                               {acc.quota && (acc.quota.credits || !(acc.provider === 'antigravity' && usesQuotaMatrix(acc.quota.windows))) ? (
                                 <div className="us-sub-windows">
                                   {(acc.provider === 'antigravity' && usesQuotaMatrix(acc.quota.windows) ? [] : acc.quota.windows).map((w) => {
-                                    const win = computeQuotaWindowView(w, state.alertTiers)
+                                    const win = computeQuotaWindowView(w, state.alertTiers, now)
                                     const toneClass = win.tone || 'is-unknown'
                                     return (
                                       <div className="us-sub-win" key={w.id}>
@@ -440,6 +443,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                             {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
                                           </span>
                                         </div>
+                                        <QuotaTrendHint window={w} now={now} />
                                       </div>
                                     )
                                   })}

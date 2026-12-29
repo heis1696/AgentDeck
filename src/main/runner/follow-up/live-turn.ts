@@ -1,9 +1,9 @@
-// 内存会话健在时直接续聊；连接已死且无副作用时转入重建。
+// 内存会话健在时直接续聊；确认断链、请求未受理且无副作用时转入重建。
 import { isSessionInvalidError } from '../../session-errors'
 import { readTurnEndReason, turnErrorWithReason, type BackendSession, type BackendTurnResult } from '../../backends/types'
-import { runIdentity, TURN_ISOLATION_REQUIRED } from '../../execution/identity'
+import { runIdentity } from '../../execution/identity'
 import type { ThinkingLevel } from '../../../shared/types'
-import { isBackgroundWaitEnd, SESSION_DEAD_RE } from '../session-end'
+import { canRecoverDisconnect } from '../session-end'
 import type { LateDelivery } from './late-delivery'
 import type { LiveTurnPorts } from './ports'
 import type { AbortIfInactive, ClaimedFollowUp, FailFollowUp, FollowUpTurnResult } from './state'
@@ -18,6 +18,7 @@ export async function runLiveTurn(
   const { taskId, task, opts, backend, hostCtx, wantsHandoff, claim } = follow
   const { abortIfInactive, late, failFollowUp } = turn
   let liveSession: BackendSession | undefined = installed
+  let recover = false
   let initialTurnResult: BackendTurnResult | null = null
   try {
     // 同 runTurn 开头：归属与会议守卫拆开裁决（会议中途被停止必须显式收口）
@@ -34,7 +35,7 @@ export async function runLiveTurn(
     }
     // P-2 #2：同 claim 重绑后若已提交收编，确保尚未被委派循环取走的收编单在台账内
     ports.dispatchRecovery.rehydrateAdoptedSpawnsForRun(taskId, claim)
-    // 收窄 SESSION_DEAD_RE 捕获边界：仅覆盖首条用户追问投递（且要求零副作用才允许降级 resume 重建）；
+    // 收窄 SESSION_DEAD_RE 捕获边界：仅覆盖首条用户追问投递（必须同时取得未受理凭证）；
     // B4：把同步复验/领证/组包延迟到 sendTurnInternal 真正调用后端前零 await 执行。
     const r = await ports.sendTurnInternal(taskId, liveSession, () => late.prepareLateDeliveryAndOutbound(), claim, {
       ...(turn.thinking ? { thinking: turn.thinking } : {}),
@@ -46,13 +47,8 @@ export async function runLiveTurn(
       return { ok: false, error: '回合已失效' }
     }
     if (!r.ok) {
-      late.release()
-      const msg = r.error || '续聊回合失败'
-      if (r.hadSideEffects) {
-        await failFollowUp(msg, r.endReason)
-        return { ok: false, error: msg }
-      }
-      throw turnErrorWithReason(msg, r.endReason)
+      recover = canRecoverDisconnect(r)
+      throw turnErrorWithReason(r.error || '续聊回合失败', r.endReason)
     }
     initialTurnResult = r
   } catch (e) {
@@ -60,7 +56,7 @@ export async function runLiveTurn(
     const msg = e instanceof Error ? e.message : String(e)
     if (ports.shuttingDown || !ports.isCurrentRun(claim)) return { ok: false, error: msg }
     const endReason = readTurnEndReason(e)
-    if (isBackgroundWaitEnd(endReason) || (!SESSION_DEAD_RE.test(msg) && msg !== TURN_ISOLATION_REQUIRED)) {
+    if (!recover) {
       const sessionKept = await failFollowUp(msg, endReason)
       return { ok: false, error: msg, ...(!sessionKept && isSessionInvalidError(msg) ? { sessionInvalid: true } : {}) }
     }

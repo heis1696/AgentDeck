@@ -17,7 +17,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -461,6 +461,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
       input[key] = input[key].trim()
     }
   }
+  if (input.codexControlled !== undefined && typeof input.codexControlled !== 'boolean') throw new Error('codexControlled 必须是布尔值')
   if (input.notifyOnDone !== undefined && typeof input.notifyOnDone !== 'boolean') throw new Error('notifyOnDone 必须是布尔值')
   if (input.autoMergeToBase !== undefined && typeof input.autoMergeToBase !== 'boolean') throw new Error('autoMergeToBase 必须是布尔值')
   if (input.consultMode !== undefined && !(CONSULT_MODES as readonly string[]).includes(String(input.consultMode))) throw new Error('consultMode 无效')
@@ -814,10 +815,7 @@ export function parseTriageAssess(value: unknown): import('../shared/triage').Tr
   }
 }
 
-export function parsePermissionDecision(value: unknown): 'allow' | 'deny' {
-  if (value !== 'allow' && value !== 'deny') throw new Error('decision 无效')
-  return value
-}
+export { parsePermissionDecision, parsePermissionReply } from './permission-validation'
 
 export function parseNonNegativeInteger(value: unknown, label: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) throw new Error(`${label} 必须是非负整数`)

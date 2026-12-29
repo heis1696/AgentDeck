@@ -3,6 +3,7 @@ import { CornerDownRight, Pause, Plus, RotateCw, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
 import { describeTaskRuntimeStage, evaluateRuntimeSilence } from '../../../shared/runtime-status'
 import { PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, isParkedQueued, isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
+import { useRuntimeTask } from '../hooks/useRuntimeStatus'
 import { isComposingKey } from '../ui/interaction-center'
 
 /**
@@ -110,65 +111,19 @@ export function TabBar({
         }
       }}
     >
-      {visible.map((task, index) => {
-        const isActive = task.id === activeId
-        const suspended = isSuspendedRunning(task)
-        const state = taskDisplayStatusLabel(task)
-        const stageSummary = describeTaskRuntimeStage(task)
-        const silence = task.runtimeStatus ? evaluateRuntimeSilence(task.runtimeStatus) : null
-        const stageSubTone = suspended
-          ? 'is-suspended'
-          : silence?.state === 'stalled'
-            ? 'is-stalled'
-            : silence?.state === 'quiet'
-              ? 'is-quiet'
-              : stageSummary?.afterReply
-                ? 'is-after-reply'
-                : ''
-        const stageHover = stageSummary
-          ? `${task.title}${task.parentTaskId ? '（子任务）' : ''} — ${stageSummary.label}${stageSummary.detail ? `：${stageSummary.detail}` : ''}`
-          : `${task.title}${task.parentTaskId ? '（子任务）' : ''}`
-        return (
-          <div
-            key={task.id}
-            ref={(node) => { if (node) tabRefs.current.set(task.id, node); else tabRefs.current.delete(task.id) }}
-            className={`tab${isActive ? ' active' : ''} status-${task.status}${suspended ? ' is-suspended' : ''}${task.status === 'running' && !suspended ? ' is-busy' : ''}`}
-            data-tab-id={task.id}
-            data-status={task.status}
-            onClick={() => onSelect(task.id)}
-            onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onClose(task.id) } }}
-            role="tab"
-            aria-selected={isActive}
-            aria-label={`${task.title}（${suspended ? `${SUSPENDED_RUNNING_LABEL}${stageSummary ? ` · ${stageSummary.shortLabel}` : ''}` : (stageSummary && task.runtimeStatus ? stageSummary.shortLabel : state)}）${index + 1}/${visible.length}`}
-            tabIndex={isActive ? 0 : -1}
-            title={`${stageHover}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
-          >
-            <span className={`dot dot-${suspended ? 'suspended' : task.status}`} aria-hidden="true" />
-            <span className="tab-title">{task.parentTaskId ? <><CornerDownRight size={11} aria-hidden="true" /> </> : ''}{task.title}</span>
-            {!suspended && task.runtimeStatus && stageSummary && (
-              <span className={`tab-stage-sub${stageSubTone ? ` ${stageSubTone}` : ''}`} aria-hidden="true">
-                {stageSummary.shortLabel}
-              </span>
-            )}
-            {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}><RotateCw size={11} aria-hidden="true" />{task.attempt}</span>}
-            {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? <Pause size={11} aria-hidden="true" /> : '…'}</span>}
-            {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}
-            {task.status === 'running' && !suspended && <span className="tab-progress" aria-hidden="true" />}
-            <button
-              className="tab-close"
-              title="关闭（Ctrl+W）"
-              aria-label={`关闭任务 ${task.title}`}
-              tabIndex={-1}
-              onClick={(event) => {
-                event.stopPropagation()
-                closeAt(index)
-              }}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          </div>
-        )
-      })}
+      {visible.map((task, index) => (
+        <TaskTab
+          key={task.id}
+          item={task}
+          index={index}
+          count={visible.length}
+          activeId={activeId}
+          tabRefs={tabRefs}
+          onSelect={onSelect}
+          onClose={onClose}
+          closeAt={closeAt}
+        />
+      ))}
       {onCreate && (
         <button
           type="button"
@@ -181,6 +136,75 @@ export function TabBar({
           <span>新建</span>
         </button>
       )}
+    </div>
+  )
+}
+
+function TaskTab({ item, index, count, activeId, tabRefs, onSelect, onClose, closeAt }: {
+  item: Task
+  index: number
+  count: number
+  activeId: string | null
+  tabRefs: { current: Map<string, HTMLDivElement> }
+  onSelect: (id: string) => void
+  onClose: (id: string) => void
+  closeAt: (index: number) => void
+}) {
+  const task = useRuntimeTask(item)
+  const isActive = task.id === activeId
+  const suspended = isSuspendedRunning(task)
+  const state = taskDisplayStatusLabel(task)
+  const stageSummary = describeTaskRuntimeStage(task)
+  const silence = task.runtimeStatus ? evaluateRuntimeSilence(task.runtimeStatus) : null
+  const stageSubTone = suspended
+    ? 'is-suspended'
+    : silence?.state === 'stalled'
+      ? 'is-stalled'
+      : silence?.state === 'quiet'
+        ? 'is-quiet'
+        : stageSummary?.afterReply
+          ? 'is-after-reply'
+          : ''
+  const stageHover = stageSummary
+    ? `${task.title}${task.parentTaskId ? '（子任务）' : ''} — ${stageSummary.label}${stageSummary.detail ? `：${stageSummary.detail}` : ''}`
+    : `${task.title}${task.parentTaskId ? '（子任务）' : ''}`
+  return (
+    <div
+      ref={(node) => { if (node) tabRefs.current.set(task.id, node); else tabRefs.current.delete(task.id) }}
+      className={`tab${isActive ? ' active' : ''} status-${task.status}${suspended ? ' is-suspended' : ''}${task.status === 'running' && !suspended ? ' is-busy' : ''}`}
+      data-tab-id={task.id}
+      data-status={task.status}
+      onClick={() => onSelect(task.id)}
+      onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onClose(task.id) } }}
+      role="tab"
+      aria-selected={isActive}
+      aria-label={`${task.title}（${suspended ? `${SUSPENDED_RUNNING_LABEL}${stageSummary ? ` · ${stageSummary.shortLabel}` : ''}` : (stageSummary && task.runtimeStatus ? stageSummary.shortLabel : state)}）${index + 1}/${count}`}
+      tabIndex={isActive ? 0 : -1}
+      title={`${stageHover}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
+    >
+      <span className={`dot dot-${suspended ? 'suspended' : task.status}`} aria-hidden="true" />
+      <span className="tab-title">{task.parentTaskId ? <><CornerDownRight size={11} aria-hidden="true" /> </> : ''}{task.title}</span>
+      {!suspended && task.runtimeStatus && stageSummary && (
+        <span className={`tab-stage-sub${stageSubTone ? ` ${stageSubTone}` : ''}`} aria-hidden="true">
+          {stageSummary.shortLabel}
+        </span>
+      )}
+      {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}><RotateCw size={11} aria-hidden="true" />{task.attempt}</span>}
+      {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? <Pause size={11} aria-hidden="true" /> : '…'}</span>}
+      {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}
+      {task.status === 'running' && !suspended && <span className="tab-progress" aria-hidden="true" />}
+      <button
+        className="tab-close"
+        title="关闭（Ctrl+W）"
+        aria-label={`关闭任务 ${task.title}`}
+        tabIndex={-1}
+        onClick={(event) => {
+          event.stopPropagation()
+          closeAt(index)
+        }}
+      >
+        <X size={12} aria-hidden="true" />
+      </button>
     </div>
   )
 }

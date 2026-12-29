@@ -2,6 +2,7 @@
 
 import type { RunTrigger } from '../types'
 import { normalizeWriteScopeEntry } from '../write-scope'
+import { archiveDispatchDelivery, normalizeArchivedDispatchDelivery, normalizeDispatchDeliveryId, readDispatchDeliveryIdentity } from './delivery'
 import type {
   DispatchAttemptKind,
   DispatchRejectCode,
@@ -101,11 +102,13 @@ export function pruneDispatchLedger(
   const maxSpans = limits.maxSpans ?? DISPATCH_LEDGER_MAX_SPANS
   const maxRecords = limits.maxRecords ?? DISPATCH_LEDGER_MAX_RECORDS
   const maxBytes = limits.maxBytes ?? DISPATCH_LEDGER_MAX_BYTES
+  // The size budget applies to the span projection. Delivery receipts must survive its pruning.
+  const { archivedDeliveries, ...projection } = ledger
 
   if (
     ledger.spans.length <= maxSpans
     && ledger.records.length <= maxRecords
-    && utf8ByteLength(JSON.stringify(ledger)) <= maxBytes
+    && utf8ByteLength(JSON.stringify(projection)) <= maxBytes
   ) {
     return ledger
   }
@@ -115,6 +118,11 @@ export function pruneDispatchLedger(
   const clonedSpanIds = new Set<string>()
   let newlyPrunedSpans = 0
   let newlyPrunedRecords = 0
+  const archived = [...(archivedDeliveries ?? [])]
+  const archive = (record: DispatchRecord) => {
+    const receipt = archiveDispatchDelivery(record)
+    if (receipt) archived.push(receipt)
+  }
 
   const getSpanIndexMap = () => {
     const map = new Map<string, { span: RequestSpanRecord; idx: number }>()
@@ -224,6 +232,7 @@ export function pruneDispatchLedger(
 
   const pruneRecordAt = (recordIdx: number) => {
     const [removed] = records.splice(recordIdx, 1)
+    archive(removed)
     newlyPrunedRecords += 1
     incrementSpanRecordsPruned(removed.requestSpanId, 1)
   }
@@ -236,6 +245,7 @@ export function pruneDispatchLedger(
     let removedRecs = 0
     records = records.filter((rec) => {
       if (rec.requestSpanId === removedSpan.id) {
+        archive(rec)
         removedRecs += 1
         return false
       }
@@ -266,7 +276,7 @@ export function pruneDispatchLedger(
   }
 
   // 阶段 4：整账 UTF-8 字节数仍超 64 KiB 时，按相同次序继续裁剪直至合规或无可裁项
-  let candidate = buildLedgerWithPruned(ledger, spans, records, newlyPrunedSpans, newlyPrunedRecords)
+  let candidate = buildLedgerWithPruned(projection, spans, records, newlyPrunedSpans, newlyPrunedRecords)
   while (utf8ByteLength(JSON.stringify(candidate)) > maxBytes) {
     const closedRecIdx = findNextClosedSettledRecordIndex()
     if (closedRecIdx >= 0) {
@@ -284,11 +294,11 @@ export function pruneDispatchLedger(
         }
       }
     }
-    candidate = buildLedgerWithPruned(ledger, spans, records, newlyPrunedSpans, newlyPrunedRecords)
+    candidate = buildLedgerWithPruned(projection, spans, records, newlyPrunedSpans, newlyPrunedRecords)
   }
 
   if (newlyPrunedSpans === 0 && newlyPrunedRecords === 0) return ledger
-  return candidate
+  return archived.length ? { ...candidate, archivedDeliveries: archived } : candidate
 }
 // ---- 迁移清洗 ----
 
@@ -478,6 +488,14 @@ function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanit
     acceptedAt: raw.acceptedAt,
     state: raw.state
   }
+  const delivery = readDispatchDeliveryIdentity(raw)
+  if (delivery) Object.assign(record, delivery)
+  else if (raw.deliveryId !== undefined || raw.payloadFingerprint !== undefined || raw.attemptId !== undefined) {
+    record.deliveryId = normalizeDispatchDeliveryId(raw.deliveryId)
+    recoveryFieldCorrupted = true
+    sanitized = true
+  }
+  if (record.deliveryId && raw.deliveryExplicit === true) record.deliveryExplicit = true
 
   if (raw.originTurnId !== undefined) {
     const v = nonEmptyString(raw.originTurnId)
@@ -771,6 +789,12 @@ export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefine
     }
   }
 
+  const archivedDeliveries = Array.isArray(raw.archivedDeliveries)
+    ? raw.archivedDeliveries.flatMap((entry) => normalizeArchivedDispatchDelivery(entry) ?? [])
+    : []
+  if (raw.archivedDeliveries !== undefined && (!Array.isArray(raw.archivedDeliveries)
+    || raw.archivedDeliveries.length !== archivedDeliveries.length)) degradeAllSpans = true
+
   if (degradeAllSpans) {
     for (const span of spans) span.degraded = true
   } else if (degradedSpanIds.size > 0) {
@@ -783,6 +807,7 @@ export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefine
     v: DISPATCH_LEDGER_VERSION,
     spans,
     records,
-    ...(pruned ? { pruned } : {})
+    ...(pruned ? { pruned } : {}),
+    ...(archivedDeliveries.length ? { archivedDeliveries } : {})
   }
 }

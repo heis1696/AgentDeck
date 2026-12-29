@@ -302,8 +302,8 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push(`- 初始队员有${rosterBrief}。${maxRounds ? `委派上限 ${maxRounds} 轮。` : ''}名单变化后查 \`agentdeck_context\`。`)
       toolLines.push(
         isMcpB1
-          ? '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，其余在途单继续执行。'
-          : '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。'
+          ? '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 表示仍在处理，accepted=true 才是已受理，accepted=false 正在核对，均勿重复派发。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，其余在途单继续执行。'
+          : '- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 表示仍在处理，accepted=true 才是已受理，accepted=false 正在核对，均勿重复派发。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。'
       )
       if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
@@ -339,7 +339,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 名下队员缺少所需专长时，可调用 `agentdeck_borrow_worker` 申请借用编外团队成员（可借调名单与剩余次数查 `agentdeck_context.borrow`）；支持 `readonly`（只读审码/调研）与 `edit`（隔离 worktree 改代码），首次申请须用户人工审批放行，批准后在整个本 Issue（含阶段接力）内均成为你的临时队员，后续可直接派单或调查而无需重复审批。')
     }
     if (roleKind === 'leader' && hasTeamEvolution) {
-      toolLines.push('- 用 `agentdeck_worker_reviews` 复盘，`agentdeck_clone_worker` 派生专职队员。仅可用 `agentdeck_tune_worker` / `agentdeck_retire_worker` 调整或退役未锁定分身。通用原型须有全局替代者才可用 `agentdeck_toggle_prototype` 停用。')
+      toolLines.push('- 用 `agentdeck_worker_reviews` 复盘，`agentdeck_clone_worker` 派生专职队员。用 `agentdeck_tune_worker` 为未锁定分身提交调优提案，告知用户提案编号并请其在 Agent 管理核对差异、确认保存，保存后才生效。用 `agentdeck_retire_worker` 退役未锁定分身。通用原型须有全局替代者才可用 `agentdeck_toggle_prototype` 停用。')
     }
     sections.push(toolLines.join('\n'))
   }
@@ -405,8 +405,8 @@ export function buildMcpDelegationBlock(
   const investigation = opts.hasInvestigation === false ? '' : '\n- 只读核查或代码审查当前工作区及未提交改动用 `agentdeck_investigate`。调查结果不审核，调查单不可追问。'
 
   const afterDispatchLine = opts.collabProtocol === 'b1'
-    ? '- 执行中无法中途打断补话。pending 已受理，勿重复派发。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
-    : '- 执行中无法中途打断补话。pending 已受理，勿重复派发。本批派完结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
+    ? '- 执行中无法中途打断补话。pending 表示仍在处理，accepted=true 才是已受理，accepted=false 正在核对，均勿重复派发。派完后可继续做不产生写入的只读工作（如核对实现、准备验收），做完结束回复即汇合，不轮询；本批若还发起了追问、调查、借调、咨询或会议，按它们的要求直接结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
+    : '- 执行中无法中途打断补话。pending 表示仍在处理，accepted=true 才是已受理，accepted=false 正在核对，均勿重复派发。本批派完结束回复。失败单会先行回灌，只处理失败单，其余任务全部完成后统一回灌。'
 
   return `【你可驱使的队员】
 ${roster}

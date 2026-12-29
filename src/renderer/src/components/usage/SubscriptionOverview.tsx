@@ -1,18 +1,22 @@
-import type { CSSProperties } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 import type { QuotaAlertTiers, SubscriptionAccountView, SubscriptionProvider } from '../../../../shared/subscriptions'
 import { quotaWindowShortLabel } from './QuotaMatrix'
-import { PROVIDER_META, findTightestWindow, formatAccountHeading, summarizeProviderGroup, type ProviderAccountGroup } from './subscriptionMeta'
-import { ProviderIconBadge, computeQuotaWindowView } from './subscriptionVisuals'
+import { PROVIDER_META, findTightestWindow, formatAccountHeading, hasValidResetTimestamp, summarizeProviderGroup, type ProviderAccountGroup } from './subscriptionMeta'
+import { ProviderIconBadge, computeQuotaWindowView, useQuotaClockNow } from './subscriptionVisuals'
 
 /** 订阅总览：左侧是全部账号里最紧张的一项额度，右侧逐家列出最低剩余，点击跳到对应分组 */
-export function SubscriptionOverview({ accounts, groups, alertTiers, onSelect }: {
+export function SubscriptionOverview({ accounts, groups, alertTiers, onSelect, now: nowProp }: {
   accounts: readonly SubscriptionAccountView[]
   groups: readonly ProviderAccountGroup[]
   alertTiers: QuotaAlertTiers
   onSelect: (provider: SubscriptionProvider) => void
+  now?: number
 }) {
+  const hasResetDeadline = useMemo(() => hasValidResetTimestamp(accounts), [accounts])
+  const localNow = useQuotaClockNow(nowProp === undefined && hasResetDeadline, accounts)
+  const now = nowProp ?? localNow
   const tightest = findTightestWindow(accounts)
-  const view = tightest ? computeQuotaWindowView(tightest.window, alertTiers) : null
+  const view = tightest ? computeQuotaWindowView(tightest.window, alertTiers, now) : null
   const meta = tightest ? PROVIDER_META[tightest.account.provider] : null
   const accountName = tightest && meta
     ? formatAccountHeading(tightest.account, meta.label) || tightest.account.email || tightest.account.label

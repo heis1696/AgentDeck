@@ -800,6 +800,7 @@ try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-store-'))
     const quotaCalls = []
     let agyMode = 'healthy'
+    let clock = now
     const agyIdentityOnly = {
       groups: [
         {
@@ -856,7 +857,7 @@ try {
       throw new Error(`unexpected URL ${u}`)
     }
     try {
-      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, now: () => now, fetchFn: agyFetch })
+      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, now: () => clock, fetchFn: agyFetch })
       const accA = mgr.addManualToken({ provider: 'antigravity', label: 'AGY A', token: 'mock-agy-token-a' }).account
       const accB = mgr.addManualToken({ provider: 'antigravity', label: 'AGY B', token: 'mock-agy-token-b' }).account
 
@@ -893,31 +894,39 @@ try {
       viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
       assert.equal(quotaCalls.length, 1, '限流不重试')
       assert.equal(viewA.status, 'error')
+      assert.equal(viewA.staleReason, 'rate-limited')
+      assert.equal(viewA.retryAt, now + 60_000)
+      clock = viewA.retryAt
 
       agyMode = 'mixed'; quotaCalls.length = 0
       viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
       assert.equal(viewA.status, 'ok')
+      assert.equal(viewA.quota.quality, 'partial')
       assert.equal(quotaCalls.length, 1, '有实际窗口时不额外补查')
       const mixedById = new Map(viewA.quota.windows.map((w) => [w.id, w]))
       assert.equal(mixedById.get('gemini-5h')?.remainingPercent, 30)
-      assert.equal(mixedById.get('gemini-weekly')?.remainingPercent, null)
-      assert.ok(mixedById.get('gemini-weekly')?.resetLabel)
+      assert.equal(mixedById.get('gemini-weekly')?.remainingPercent, 10)
+      assert.equal(mixedById.get('gemini-weekly')?.staleReason, 'partial')
+      assert.equal(mixedById.get('gemini-weekly')?.observedAt, now)
 
-      // 仅返回缺比例桶：保留桶身份（null 比例）为最新快照，状态 ok
+      // 全部桶缺比例时继续找可用端点，保留上次读数及其观测时间。
       agyMode = 'no-fraction'; quotaCalls.length = 0
       viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
-      assert.equal(viewA.status, 'ok')
-      assert.deepEqual(viewA.quota.windows.map((w) => [w.id, w.remainingPercent]), [['gemini-5h', null], ['gemini-weekly', null]])
-      assert.equal(quotaCalls.length, 1, '保留未知读数，不额外补查')
+      assert.equal(viewA.status, 'error')
+      assert.equal(viewA.quota.quality, 'empty')
+      assert.deepEqual(viewA.quota.windows.map((w) => [w.id, w.remainingPercent]), [['gemini-5h', 30], ['gemini-weekly', 10]])
+      assert.equal(quotaCalls.length, 3)
 
       // 全端点 200 空响应：报错并保留旧有效配额（不清空监控、也不静默把旧值当最新 ok）
       const beforeError = viewA.quota
       agyMode = 'all-empty'; quotaCalls.length = 0
+      clock += 1000
       viewA = (await mgr.refreshQuota(accA.id)).find((a) => a.id === accA.id)
       assert.equal(viewA.status, 'error')
       assert.match(viewA.error, /空数据/)
-      assert.deepEqual(viewA.quota.windows, beforeError.windows, '错误时保留旧有效配额')
-      assert.equal(viewA.lastCheckedAt, now, 'lastCheckedAt 已更新为本次检查时间')
+      assert.equal(viewA.quota.observedAt, beforeError.observedAt, '错误时保留旧观测时间')
+      assert.equal(viewA.lastCheckedAt, clock, 'lastCheckedAt 已更新为本次检查时间')
+      assert.ok(viewA.quota.windows.every(window => window.lastAttemptAt === clock && window.staleReason === 'empty'))
 
       // 恢复健康源后自愈
       agyMode = 'healthy'; quotaCalls.length = 0

@@ -5,10 +5,12 @@ import type {
   BackendSessionEvents,
   BackendTurnEndReason,
   BackendTurnResult,
+  BackgroundTaskQueryResult,
   BackgroundWaitController
 } from '../types'
 import type { CliJsonlRunner, JsonObject } from '../cli-common'
 import type { BackgroundTaskRecord } from '../background-tasks'
+import type { ClaudePidRegistryOptions, ClaudeProcessEvidence } from './pid-registry'
 import type {
   MonitorEventLiveness,
   MonitorEventProgress,
@@ -17,6 +19,10 @@ import type {
   ThinkingLevel,
   ToolEditMeta
 } from '../../../shared/types'
+
+export interface ClaudeBackendOptions {
+  pidRegistry?: ClaudePidRegistryOptions
+}
 
 export interface ClaudeTurnConfig {
   prompt: string
@@ -32,6 +38,7 @@ export interface ClaudeTurnConfig {
   idleTimeoutMs?: number
   thinkingProtocol?: string
   extraMcpServers?: readonly BackendExtraMcpServer[]
+  pidRegistry?: ClaudePidRegistryOptions
 }
 
 export interface ClaudeUsageState {
@@ -63,6 +70,8 @@ export interface ClaudeSettlementState {
   /** 主会话（非子代理）发言与各段 result 回复：跨回调回合累加，保住 <delegate> 标记 */
   readonly delegationSegments: string[]
   runner: CliJsonlRunner | undefined
+  /** 当前 Claude CLI 子进程 PID（进程退出或脱离时立即清零，禁止复用旧 PID） */
+  processPid: number | undefined
   onBeforeFinish?: (waitOutcome: 'settled' | 'manual-complete' | 'released') => void
   emit: (e: Omit<TaskEvent, 'seq' | 'ts'>) => void
   pushDelegation: (text: string) => void
@@ -102,6 +111,9 @@ export interface ClaudeBgState {
   readonly bgTerminalEmitted: Set<string>
   /** 最后已知原始 status（changed/task_started/task_notification 均刷新）：静默对账移除时定性用 */
   readonly bgStatusById: Map<string, string>
+  /** 最近一次 sessions/<pid>.json 关联校验结果与已证实的实例标识（仅验证通过时填充） */
+  lastPidEvidence: ClaudeProcessEvidence | undefined
+  lastVerifiedPidInstanceId: string | undefined
   clearDrainTimer: () => void
   clearBgTimers: (
     outcome?: 'settled' | 'manual-complete' | 'released',
@@ -129,6 +141,7 @@ export interface ClaudeBgState {
     rec: BackgroundTaskRecord,
     extra: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
   ) => void
+  queryPidRegistryTask: (taskId: string, signal?: AbortSignal) => Promise<BackgroundTaskQueryResult | null>
   attachBgWaitController: () => void
   enterBgWait: () => void
   armDrainGrace: (customMs?: number) => void

@@ -47,9 +47,18 @@ export function createTeamEvolutionHandlers(ctx: McpBindingContext, ports: TeamE
           const live = getLiveContext()
           const leaderId = live?.host.me?.id
           if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队' }
-          const res = await ports.teamEvolution!.tuneWorker(leaderId, input, { taskId })
+          const workspaceKey = live?.host.workspaceKey || undefined
+          const res = await ports.teamEvolution!.proposeWorkerTune(leaderId, input, {
+            taskId,
+            workspaceKey,
+            isCurrentRun: () => {
+              if (!ports.isCurrentRun(claim)) return false
+              const host = getLiveContext()?.host
+              return host?.me?.id === leaderId && host.roleKind === 'leader' && (host.workspaceKey || undefined) === workspaceKey
+            }
+          })
           if (res.ok) {
-            ports.note(taskId, `🛠️ 调优派生队员：${res.worker.name}${input.reason ? `（${input.reason}）` : ''}`, expected)
+            ports.note(taskId, `🛠️ 已提交「${res.workerName}」调优提案 ${res.proposalId}，尚未生效，待用户在 Agent 管理中确认保存。`, expected)
           }
           return res
         },

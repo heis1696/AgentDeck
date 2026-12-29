@@ -19,7 +19,9 @@ import { GitSummary } from './GitSummary'
 import { FilesPane } from './FilesPane'
 import { FamilyNotesPane } from './FamilyNotesPane'
 import { ActivityTimeline } from './ActivityTimeline'
+import { DispatchTimeline } from './DispatchTimeline'
 import { ContextWindowCard } from './ContextWindowMonitor'
+import { ContextHistory } from './ContextHistory'
 import { buildRelayChain, resolveRelayMetrics, type MissionTreeNode } from './missionTreeModel'
 
 export type DrawerTab = 'files' | 'split' | 'relay' | 'notes' | 'props'
@@ -829,6 +831,7 @@ export function RightDrawer({
                         onCompact={onCompactSession}
                       />
                     )}
+                    <ContextHistory key={focusedTask.id} task={focusedTask} />
                     {focusedTask.usage && (() => {
                       const u = focusedTask.usage
                       const io = (u.inputTokens || 0) + (u.outputTokens || 0)
@@ -872,6 +875,16 @@ export function RightDrawer({
               )}
 
               {propsSubTab === 'activity' && (
+                <>
+                {/* 派单泳道（最近一次执行）：无派单不占位；仅展开单行才懒读事件 */}
+                <DispatchTimeline
+                  key={focusedTask.id}
+                  runs={runs}
+                  rootTask={rootTask}
+                  task={focusedTask}
+                  tasks={tasks}
+                  onOpenTask={onOpenTask}
+                />
                 <ActivityTimeline
                   task={focusedTask}
                   tasks={tasks}
@@ -883,6 +896,7 @@ export function RightDrawer({
                   onRetry={onRefreshIssue}
                   onShowLog={() => onClose()}
                 />
+                </>
               )}
 
                 {propsSubTab === 'result' && (

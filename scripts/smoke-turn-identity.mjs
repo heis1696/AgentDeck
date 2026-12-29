@@ -155,7 +155,7 @@ console.log('\n[A] 旧回合迟到回调不影响 follow-up')
   session.sessionIdAs(stale, 'hijacked-session')
   session.heartbeatAs(stale)
   session.endAs({ seq: 999, id: 'turn_unknown_999' }, { ok: true, response: 'UNKNOWN-STAMP' })
-  void session.permissionAs(stale, permission('perm_stale'))
+  const stalePermission = session.permissionAs(stale, permission('perm_stale'))
   await wait(40)
 
   const during = store.get(task.id)
@@ -163,16 +163,46 @@ console.log('\n[A] 旧回合迟到回调不影响 follow-up')
   assert(during.sessionId !== 'hijacked-session', `旧回合迟到 sessionId 不覆盖会话 (got ${during.sessionId})`)
   const events = store.readEvents(task.id).map((e) => e.text ?? '').join('\n')
   assert(!events.includes('LATE-'), '旧回合迟到事件不落盘')
-  assert(!runner.pendingPermissions(task.id).some((p) => p.requestId === 'perm_stale'), '旧回合迟到权限请求不进 broker')
+  assert(!runner.pendingPermissions(task.id).length && (await stalePermission).decision === 'deny', '旧回合迟到权限请求不进 broker')
 
   // ---- 正对照：当前回合的权限请求照常到达并可裁决
   const currentPermission = session.permissionAs(current, permission('perm_current'))
-  await until(() => runner.pendingPermissions(task.id).some((p) => p.requestId === 'perm_current'), '当前回合权限请求到达')
-  runner.resolvePermission('perm_current', 'allow', 'allow')
-  await currentPermission
+  await until(() => runner.pendingPermissions(task.id).length === 1, '当前回合权限请求到达')
+  const approve = ({ brokerId, requestToken }) => runner.resolvePermission({
+    brokerId, requestToken, decision: { decision: 'allow', optionId: 'allow' }
+  })
+  const pending = runner.pendingPermissions(task.id)[0]
+  assert(!('requestId' in pending) && approve(pending).ok && (await currentPermission).decision === 'allow', '当前回合仅凭审批身份放行')
+
+  const action = {
+    ...permission('relay'), toolName: 'send_message', input: { channel: 'demo', text: 'fixture' },
+    options: [
+      { optionId: 'ask', name: 'ask', response: { decision: 'answer' }, capability: { decision: 'answer', questions: [{ id: 'q', prompt: 'q' }] } },
+      { optionId: 'leave', name: 'leave', response: { decision: 'leave' }, capability: { decision: 'leave', handler: 'native' } },
+      { optionId: 'always', name: 'always', response: { decision: 'always' }, capability: { decision: 'always', scope: 'project' } }
+    ]
+  }
+  for (const decision of [
+    { decision: 'answer', optionId: 'ask', answers: { q: 'ok' } },
+    { decision: 'leave', optionId: 'leave' },
+    { decision: 'always', optionId: 'always', scope: 'project' }
+  ]) {
+    const result = session.permissionAs(current, action)
+    const { brokerId, requestToken } = runner.pendingPermissions(task.id)[0]
+    assert(runner.resolvePermission({ brokerId, requestToken, decision }).ok && (await result).decision === decision.decision, '原生决策完整返回')
+    const actions = store.get(task.id).relayActions ?? []
+    assert(actions.length === (decision.decision === 'always' ? 1 : 0), '只有授权执行的决策预留 relay 动作')
+  }
+  assert((await session.permissionAs(current, action)).decision === 'deny', '长期授权也不能绕开 relay 去重')
+  const closing = session.permissionAs(current, permission('perm_current'))
+  const late = runner.pendingPermissions(task.id)[0]
+  const racing = session.permissionAs(current, permission('perm_racing'))
+  assert(approve(runner.pendingPermissions(task.id)[1]).ok, '回合终止前已收到答复')
 
   // ---- 只有新回合自己的终态能收尾
   session.endAs(current, { ok: true, response: 'SECOND-ANSWER' })
+  assert(!runner.pendingPermissions(task.id).length && !approve(late).ok, '回合退出同步撤卡并拒绝晚答')
+  assert((await closing).decision === 'deny' && (await racing).decision === 'deny', '回合退出拒绝待答及尚未返回的已批准请求')
   await until(() => store.get(task.id)?.status === 'done', '新回合正常收尾')
   assert(store.get(task.id).result === 'SECOND-ANSWER', `新回合结果 (got ${store.get(task.id).result})`)
   await runner.shutdown()

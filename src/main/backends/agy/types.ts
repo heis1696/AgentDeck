@@ -78,7 +78,7 @@ export interface AgySettlementState {
   readonly done: Promise<{ sessionId: string } & BackendTurnResult>
   runner: CliJsonlRunner | undefined
   onSettling?: (ok: boolean) => void
-  noteSessionId: (candidate: string) => void
+  noteSessionId: (...candidates: string[]) => boolean
   emit: (e: Omit<TaskEvent, 'seq' | 'ts'>) => void
   finish: (
     ok: boolean,

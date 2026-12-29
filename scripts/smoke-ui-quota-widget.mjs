@@ -58,6 +58,11 @@ await build({
       "export { createRoot } from 'react-dom/client'",
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { QuotaWidgetApp } from './src/renderer/src/components/usage/QuotaWidgetApp'",
+      "export { SubscriptionsView } from './src/renderer/src/components/SubscriptionsView'",
+      "export { SubscriptionOverview } from './src/renderer/src/components/usage/SubscriptionOverview'",
+      "export { computeQuotaWindowView } from './src/renderer/src/components/usage/subscriptionVisuals'",
+      "export { groupAccountsByProvider } from './src/renderer/src/components/usage/subscriptionMeta'",
+      "export { cloneDefaultQuotaAlertTiers } from './src/shared/subscriptions'",
       "export { App } from './src/renderer/src/App'",
       "export { getQuotaWidgetBridge, makeAccount, makeWindow } from './scripts/fixtures/ui-quota-widget-bridge'"
     ].join('\n'),
@@ -73,7 +78,23 @@ await build({
   logLevel: 'silent'
 })
 
-const { StrictMode, act, createElement, createRoot, ui, QuotaWidgetApp, App, getQuotaWidgetBridge, makeAccount, makeWindow } = await import(pathToFileURL(outfile).href)
+const {
+  StrictMode,
+  act,
+  createElement,
+  createRoot,
+  ui,
+  QuotaWidgetApp,
+  SubscriptionsView,
+  SubscriptionOverview,
+  computeQuotaWindowView,
+  groupAccountsByProvider,
+  cloneDefaultQuotaAlertTiers,
+  App,
+  getQuotaWidgetBridge,
+  makeAccount,
+  makeWindow
+} = await import(pathToFileURL(outfile).href)
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -189,7 +210,9 @@ try {
   const claude5hWin = claude5hBar.closest('.qw-win')
   assert.ok(claude5hWin.textContent.includes('剩余 15%'), '同侧双标：剩余 15%')
   assert.ok(claude5hWin.textContent.includes('已用 85%'), '同侧双标：已用 85%')
-  assert.ok(claude5hWin.textContent.includes('2h 30m 后重置'), '顶行右侧重置倒计时')
+  assert.ok(claude5hWin.textContent.includes('2h 0m 后重置'), '有效 resetAt 优先按当前时间计算倒计时')
+  assert.equal(claude5hWin.textContent.includes('2h 30m 后重置'), false, '有效 resetAt 覆盖冲突的旧 resetLabel')
+  assert.ok(agyMatrixCard.textContent.includes('1h 30m 后重置'), '缺少 resetAt 时回退 resetLabel 文案')
   // 三档微刻度线：默认 50 / 25 / 5 全启用
   const marks = claude5hBar.querySelectorAll('.qw-bar-mark')
   assert.equal(marks.length, 3, '渲染三档阈值微刻度线')
@@ -369,6 +392,24 @@ try {
   assert.ok(byLabel('始终置顶'), 'StrictMode 下持久化 pinned=false 的初始 getState 正常水合，不被默认 true 掩盖')
   await unmount()
   console.log('PASS 置顶开关与用量页跳转')
+
+  // Hold the cold-start list until a newer broadcast has reached the actual DOM.
+  bridge.reset()
+  const coldStartList = api.subscriptions.list
+  let releaseList
+  api.subscriptions.list = () => new Promise(resolve => { releaseList = resolve })
+  try {
+    await mount(QuotaWidgetApp)
+    bridge.seedAccounts([accountsFixture()[1]])
+    await act(async () => bridge.broadcastSubscriptions())
+    assert.ok(host.textContent.includes('alex@example.com'))
+    await act(async () => releaseList([]))
+    await settle()
+    assert.ok(host.textContent.includes('alex@example.com'), 'late cold-start list cannot undo a broadcast')
+  } finally {
+    api.subscriptions.list = coldStartList
+    await unmount()
+  }
 
   /* ---------------------------------------- 5. 广播同步：状态 / 订阅 / agy / 设置 */
   console.log('[5] QuotaWidgetApp：四路广播同步与隐藏时防孤儿取消')
@@ -762,6 +803,324 @@ try {
   assert.match(qwCss, /@media\s*\(max-width:\s*335px\)/, 'quota-widget.css 包含极窄窗底栏换行断点')
   assert.match(qwCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'quota-widget.css 包含减少动效支持')
   console.log('PASS 视觉升级回归：加载/错误态、未知不显示0、长名称与状态标识、Enter 切号与 CSS 契约')
+
+  /* ---------------------------------------- 12. 可控时间回归：冲突标签 / 过期 / 失效 / 跨分钟 / 隐藏暂停与恢复可见 / 共享视图 */
+  console.log('[12] 配额倒计时可控时间回归：computeQuotaWindowView、小窗可见计时与共享视图无冻结/无重复计时')
+  const tiers = cloneDefaultQuotaAlertTiers()
+  const baseClock = 1_800_000_000_000
+  const conflictView = computeQuotaWindowView(
+    makeWindow({ id: 'v_conflict', label: '5 小时限额', usedPercent: 40, remainingPercent: 60, resetAt: baseClock + 2 * hour, resetLabel: '9h 9m 后重置' }),
+    tiers,
+    baseClock
+  )
+  assert.equal(conflictView.resetExpired, false, '未过期有效 resetAt 不标 resetExpired')
+  assert.equal(conflictView.resetText, '2h 0m 后重置', '有效 resetAt 优先于冲突 resetLabel')
+
+  const imminentView = computeQuotaWindowView(
+    makeWindow({ id: 'v_imminent', label: '5 小时限额', usedPercent: 40, remainingPercent: 60, resetAt: baseClock + 20_000, resetLabel: '9h 9m 后重置' }),
+    tiers,
+    baseClock
+  )
+  assert.equal(imminentView.resetExpired, false, '临近但未过期不标 resetExpired')
+  assert.equal(imminentView.resetText, '即将重置', '剩余不足 30s 且未过期时显示即将重置，不回退旧 resetLabel')
+
+  for (const expiredAt of [baseClock, baseClock - 60_000]) {
+    const expiredView = computeQuotaWindowView(
+      makeWindow({ id: 'v_expired', label: '5 小时限额', usedPercent: 40, remainingPercent: 60, resetAt: expiredAt, resetLabel: '9h 9m 后重置' }),
+      tiers,
+      baseClock
+    )
+    assert.equal(expiredView.resetExpired, true, `resetAt=${expiredAt} 已到期应标 resetExpired`)
+    assert.equal(expiredView.resetText, '已到重置窗口', '过期时显示已到重置窗口，忽略旧 resetLabel')
+  }
+
+  const missingView = computeQuotaWindowView(
+    makeWindow({ id: 'v_missing', label: '周限额', usedPercent: 20, remainingPercent: 80, resetLabel: '每周重置' }),
+    tiers,
+    baseClock
+  )
+  assert.equal(missingView.resetExpired, false)
+  assert.equal(missingView.resetText, '每周重置', '缺失 resetAt 回退 resetLabel')
+
+  for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1000, 1e20, 'bad']) {
+    const invalidView = computeQuotaWindowView(
+      makeWindow({ id: 'v_invalid', label: '周限额', usedPercent: 20, remainingPercent: 80, resetAt: badTs, resetLabel: '兜底标签' }),
+      tiers,
+      baseClock
+    )
+    assert.equal(invalidView.resetExpired, false, `无效 resetAt(${String(badTs)}) 不误标过期`)
+    assert.equal(invalidView.resetText, '兜底标签', `无效 resetAt(${String(badTs)}) 回退 resetLabel`)
+    const invalidNoLabel = computeQuotaWindowView(
+      makeWindow({ id: 'v_invalid_none', label: '周限额', usedPercent: 20, remainingPercent: 80, resetAt: badTs }),
+      tiers,
+      baseClock
+    )
+    assert.equal(invalidNoLabel.resetExpired, false)
+    assert.equal(invalidNoLabel.resetText, null, `无效 resetAt(${String(badTs)}) 且无 resetLabel 返回 null`)
+  }
+
+  const createControlledClock = (initialNow) => {
+    let fakeNow = initialNow
+    let nextTimerId = 10_000
+    const intervals = new Map()
+    const origDateNow = Date.now
+    const origWindowDateNow = window.Date.now
+    const origSetInterval = globalThis.setInterval
+    const origClearInterval = globalThis.clearInterval
+    const origWindowSetInterval = window.setInterval
+    const origWindowClearInterval = window.clearInterval
+    const origVisibilityDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    let visibility = 'visible'
+
+    const registerInterval = (fn, ms, ...args) => {
+      if (ms === 60_000 && typeof fn === 'function') {
+        const id = nextTimerId++
+        intervals.set(id, { fn: () => fn(...args), ms })
+        return id
+      }
+      return origSetInterval(fn, ms, ...args)
+    }
+    const removeInterval = (id) => {
+      if (intervals.delete(id)) return
+      origClearInterval(id)
+    }
+
+    Date.now = () => fakeNow
+    window.Date.now = () => fakeNow
+    globalThis.setInterval = registerInterval
+    globalThis.clearInterval = removeInterval
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms === 60_000 && typeof fn === 'function') return registerInterval(fn, ms, ...args)
+      return origWindowSetInterval(fn, ms, ...args)
+    }
+    window.clearInterval = (id) => {
+      if (intervals.delete(id)) return
+      origWindowClearInterval(id)
+    }
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility
+    })
+
+    return {
+      now: () => fakeNow,
+      setNow(t) { fakeNow = t },
+      minuteIntervalCount: () => intervals.size,
+      async tickMinute(minutes = 1) {
+        for (let i = 0; i < minutes; i++) {
+          fakeNow += 60_000
+          for (const entry of [...intervals.values()]) {
+            await act(async () => { entry.fn() })
+          }
+        }
+      },
+      async setVisibility(nextState) {
+        visibility = nextState
+        await act(async () => {
+          document.dispatchEvent(new window.Event('visibilitychange'))
+        })
+      },
+      restore() {
+        Date.now = origDateNow
+        window.Date.now = origWindowDateNow
+        globalThis.setInterval = origSetInterval
+        globalThis.clearInterval = origClearInterval
+        window.setInterval = origWindowSetInterval
+        window.clearInterval = origWindowClearInterval
+        if (origVisibilityDesc) Object.defineProperty(document, 'visibilityState', origVisibilityDesc)
+        else delete document.visibilityState
+        intervals.clear()
+      }
+    }
+  }
+
+  const clock = createControlledClock(baseClock)
+  try {
+    bridge.reset()
+    localStorage.removeItem('agentdeck:subscription-collapsed-providers')
+    const minuteMs = 60_000
+    const buildControlledAccounts = (t0) => [
+      makeAccount({
+        id: 'acc_ctrl_claude', provider: 'claude', source: 'oauth', label: 'Claude (claude-clock@example.com)', email: 'claude-clock@example.com',
+        quota: {
+          checkedAt: t0 - 15_000,
+          windows: [
+            makeWindow({ id: 'w_conflict', label: '5 小时限额', usedPercent: 30, remainingPercent: 70, resetAt: t0 + 3 * minuteMs, resetLabel: '9h 9m 后重置' }),
+            makeWindow({ id: 'w_expired', label: '周限额', usedPercent: 50, remainingPercent: 50, resetAt: t0 - minuteMs, resetLabel: '1h 10m 后重置' }),
+            makeWindow({ id: 'w_invalid', label: '失效窗口', usedPercent: 20, remainingPercent: 80, resetAt: Number.NaN, resetLabel: '每周一重置' }),
+            makeWindow({ id: 'w_missing', label: '无时间戳窗口', usedPercent: 10, remainingPercent: 90, resetLabel: '2h 15m 后重置' })
+          ]
+        }
+      }),
+      makeAccount({
+        id: 'acc_ctrl_codex', provider: 'codex', source: 'local-cli', label: 'Codex (codex-clock@example.com)', email: 'codex-clock@example.com',
+        quota: {
+          checkedAt: t0 - 15_000,
+          windows: [
+            makeWindow({ id: 'w_codex_5h', label: '5 小时限额', usedPercent: 25, remainingPercent: 75, resetAt: t0 + 2 * minuteMs, resetLabel: '7h 7m 后重置' })
+          ]
+        }
+      }),
+      makeAccount({
+        id: 'acc_ctrl_agy', provider: 'antigravity', source: 'oauth', label: 'Antigravity (clock@antigravity.dev)', email: 'clock@antigravity.dev',
+        quota: {
+          checkedAt: t0 - 15_000,
+          windows: [
+            makeWindow({ id: 'gemini-5h', label: 'Gemini Models · Five Hour Limit Remaining', usedPercent: 40, remainingPercent: 60, resetAt: t0 + 5 * minuteMs, resetLabel: '8h 0m 后重置' }),
+            makeWindow({ id: 'gemini-weekly', label: 'Gemini Models · Weekly Limit Remaining', usedPercent: 15, remainingPercent: 85, resetLabel: '周日重置' })
+          ]
+        }
+      })
+    ]
+
+    bridge.seedAccounts(buildControlledAccounts(clock.now()))
+    await mount(QuotaWidgetApp)
+    await settle()
+
+    const findQwCard = (text) => [...host.querySelectorAll('.qw-card')].find((c) => c.textContent.includes(text))
+    const findQwWin = (labelText, scope = host) => [...scope.querySelectorAll('.qw-win')].find((w) => w.querySelector('.qw-win-label')?.textContent === labelText)
+
+    assert.equal(clock.minuteIntervalCount(), 1, '小窗只注册 1 个分钟级计时器（不逐行/逐卡注册）')
+    assert.equal(bridge.calls.refreshCalls.length, 0, '小窗倒计时初始化不触发配额刷新拉取')
+
+    const claudeCtrlCard = findQwCard('claude-clock@example.com')
+    const wConflict = findQwWin('5 小时限额', claudeCtrlCard)
+    assert.ok(wConflict.textContent.includes('3m 后重置') && !wConflict.textContent.includes('9h 9m 后重置'), '小窗优先按 resetAt 算而非冲突 resetLabel')
+    const wExpired = findQwWin('周限额', claudeCtrlCard)
+    assert.ok(wExpired.querySelector('.qw-win-reset.is-expired')?.textContent.includes('已到重置窗口'), '过期窗口显示已到重置窗口并标 is-expired')
+    assert.equal(wExpired.textContent.includes('1h 10m 后重置'), false, '过期窗口忽略旧 resetLabel')
+    const wInvalid = findQwWin('失效窗口', claudeCtrlCard)
+    assert.ok(wInvalid.textContent.includes('每周一重置') && !wInvalid.querySelector('.qw-win-reset.is-expired'), '无效 resetAt 回退 resetLabel 且不标过期')
+    assert.ok(findQwWin('无时间戳窗口', claudeCtrlCard).textContent.includes('2h 15m 后重置'), '无 resetAt 回退 resetLabel')
+    const agyCtrlCard = findQwCard('clock@antigravity.dev')
+    assert.ok(agyCtrlCard.textContent.includes('5m 后重置') && !agyCtrlCard.textContent.includes('8h 0m 后重置'), 'QuotaMatrix 同样优先按 resetAt 算')
+    assert.ok(agyCtrlCard.textContent.includes('周日重置'), 'QuotaMatrix 无 resetAt 保留 resetLabel 回退')
+
+    // 跨分钟自动刷新（可见期间每分钟更新一次，不触发额外 IPC）
+    await clock.tickMinute(1)
+    assert.ok(findQwWin('5 小时限额', findQwCard('claude-clock@example.com')).textContent.includes('2m 后重置'), '跨 1 分钟后冲突窗口减至 2m 后重置')
+    assert.ok(findQwCard('clock@antigravity.dev').textContent.includes('4m 后重置'), '跨 1 分钟后 QuotaMatrix 减至 4m 后重置')
+    assert.ok(findQwCard('codex-clock@example.com').textContent.includes('1m 后重置'), '跨 1 分钟后 Codex 减至 1m 后重置')
+
+    await clock.tickMinute(1)
+    assert.ok(findQwWin('5 小时限额', findQwCard('claude-clock@example.com')).textContent.includes('1m 后重置'), '跨 2 分钟后减至 1m 后重置')
+    assert.ok(findQwCard('codex-clock@example.com').querySelector('.qw-win-reset.is-expired')?.textContent.includes('已到重置窗口'), '跨 2 分钟到期后切换为已到重置窗口')
+
+    await clock.tickMinute(1)
+    assert.ok(findQwWin('5 小时限额', findQwCard('claude-clock@example.com')).querySelector('.qw-win-reset.is-expired')?.textContent.includes('已到重置窗口'), '跨 3 分钟到期后切换为已到重置窗口')
+    assert.equal(bridge.calls.refreshCalls.length, 0, '跨分钟更新不触发额外主进程拉取')
+
+    // 隐藏暂停（open=false）与恢复可见立即补算
+    await act(async () => bridge.broadcastWidgetState({ open: false }))
+    assert.equal(clock.minuteIntervalCount(), 0, '小窗隐藏（open=false）后暂停分钟计时器')
+    await clock.tickMinute(2)
+    assert.equal(clock.minuteIntervalCount(), 0, '隐藏期间计时器保持暂停')
+    await act(async () => bridge.broadcastWidgetState({ open: true }))
+    assert.ok(findQwCard('clock@antigravity.dev').textContent.includes('已到重置窗口'), '恢复可见后立即按当前时间补算过期态')
+    assert.equal(clock.minuteIntervalCount(), 1, '恢复可见后重启单个分钟计时器')
+    assert.equal(bridge.calls.refreshCalls.length, 0, '隐藏与恢复可见不触发额外主进程拉取')
+
+    // 页面可见性隐藏暂停与恢复补算
+    bridge.seedAccounts([
+      makeAccount({
+        id: 'acc_vis', provider: 'claude', source: 'oauth', label: 'Claude (vis@example.com)', email: 'vis@example.com',
+        quota: {
+          checkedAt: clock.now(),
+          windows: [makeWindow({ id: 'w_vis', label: '5 小时限额', usedPercent: 10, remainingPercent: 90, resetAt: clock.now() + 5 * minuteMs, resetLabel: '99h 后重置' })]
+        }
+      })
+    ])
+    await act(async () => bridge.broadcastSubscriptions())
+    assert.ok(findQwWin('5 小时限额').textContent.includes('5m 后重置'), '广播新账号后按当前时间展示 5m 后重置')
+    await clock.setVisibility('hidden')
+    assert.equal(clock.minuteIntervalCount(), 0, 'document.visibilityState=hidden 时暂停计时器')
+    await clock.tickMinute(3)
+    await clock.setVisibility('visible')
+    assert.ok(findQwWin('5 小时限额').textContent.includes('2m 后重置'), 'document 恢复可见后立即补算至 2m 后重置')
+    assert.equal(clock.minuteIntervalCount(), 1, 'document 恢复可见后重启单个计时器')
+    assert.equal(bridge.calls.refreshCalls.length, 0, '页面可见性恢复不触发额外主进程拉取')
+
+    await unmount()
+    assert.equal(clock.minuteIntervalCount(), 0, '小窗卸载时清理分钟计时器')
+
+    // 共享视图 SubscriptionPanel + SubscriptionOverview：不冻结、不重复计时
+    const sharedAccounts = [
+      makeAccount({
+        id: 'acc_sp_claude', provider: 'claude', source: 'oauth', label: 'Claude (shared@example.com)', email: 'shared@example.com',
+        quota: {
+          checkedAt: clock.now(),
+          windows: [makeWindow({ id: 'sp_c_5h', label: '5 小时限额', usedPercent: 80, remainingPercent: 20, resetAt: clock.now() + 4 * minuteMs, resetLabel: '10h 后重置' })]
+        }
+      }),
+      makeAccount({
+        id: 'acc_sp_agy', provider: 'antigravity', source: 'oauth', label: 'Antigravity (shared@antigravity.dev)', email: 'shared@antigravity.dev',
+        quota: {
+          checkedAt: clock.now(),
+          windows: [
+            makeWindow({ id: 'gemini-5h', label: 'Gemini Models · Five Hour Limit Remaining', usedPercent: 35, remainingPercent: 65, resetAt: clock.now() + 6 * minuteMs, resetLabel: '20h 后重置' }),
+            makeWindow({ id: 'gemini-weekly', label: 'Gemini Models · Weekly Limit Remaining', usedPercent: 10, remainingPercent: 90, resetAt: Number.NaN, resetLabel: '手动刷新' })
+          ]
+        }
+      })
+    ]
+    bridge.seedAccounts(sharedAccounts)
+    await mount(SubscriptionsView)
+    await settle()
+
+    assert.equal(clock.minuteIntervalCount(), 1, 'SubscriptionPanel 与 SubscriptionOverview 共用 1 个计时器（无重复计时）')
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('4m 后重置'), 'SubscriptionOverview 优先按 resetAt 算而非冲突 resetLabel')
+    assert.ok(host.querySelector('.us-sub-win-reset').textContent.includes('4m 后重置'), 'SubscriptionPanel 窗口优先按 resetAt 算')
+    assert.ok(host.querySelector('.quota-matrix-cell').textContent.includes('6m 后重置'), 'SubscriptionPanel 内 QuotaMatrix 按 resetAt 算')
+
+    await clock.tickMinute(1)
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('3m 后重置'), 'SubscriptionOverview 跨分钟不冻结')
+    assert.ok(host.querySelector('.us-sub-win-reset').textContent.includes('3m 后重置'), 'SubscriptionPanel 窗口跨分钟不冻结')
+    assert.ok(host.querySelector('.quota-matrix-cell').textContent.includes('5m 后重置'), 'SubscriptionPanel 内 QuotaMatrix 跨分钟同步更新')
+
+    // 切离订阅账号页签暂停，切回立即补算
+    await click(buttonOf('API 预设', host.querySelector('[role="tablist"]')), '切换到 API 预设页签')
+    assert.equal(clock.minuteIntervalCount(), 0, '切离订阅账号页签暂停计时器')
+    clock.setNow(clock.now() + 2 * minuteMs)
+    await click(buttonOf('订阅账号', host.querySelector('[role="tablist"]')), '切回订阅账号页签')
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('1m 后重置'), '切回订阅账号页签后 SubscriptionOverview 立即补算')
+    assert.ok(host.querySelector('.us-sub-win-reset').textContent.includes('1m 后重置'), '切回订阅账号页签后 SubscriptionPanel 立即补算')
+    assert.equal(clock.minuteIntervalCount(), 1, '切回订阅账号页签恢复单个计时器')
+
+    await clock.tickMinute(1)
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('已到重置窗口'), 'SubscriptionOverview 到期显示已到重置窗口')
+    assert.ok(host.querySelector('.us-sub-win-reset.is-expired')?.textContent.includes('已到重置窗口'), 'SubscriptionPanel 到期显示已到重置窗口并标 is-expired')
+    assert.equal(bridge.calls.refreshCalls.length, 0, '共享视图跨分钟与切签不触发额外主进程拉取')
+
+    await unmount()
+    assert.equal(clock.minuteIntervalCount(), 0, 'SubscriptionPanel 卸载时清理计时器')
+
+    // 独立挂载 SubscriptionOverview（未传 now prop）也不冻结且卸载清理
+    const standaloneAccounts = [
+      makeAccount({
+        id: 'acc_ov_only', provider: 'claude', source: 'oauth', label: 'Claude (ov@example.com)', email: 'ov@example.com',
+        quota: {
+          checkedAt: clock.now(),
+          windows: [makeWindow({ id: 'ov_5h', label: '5 小时限额', usedPercent: 60, remainingPercent: 40, resetAt: clock.now() + 4 * minuteMs, resetLabel: '8h 后重置' })]
+        }
+      })
+    ]
+    const StandaloneOverview = () => createElement(SubscriptionOverview, {
+      accounts: standaloneAccounts,
+      groups: groupAccountsByProvider(standaloneAccounts),
+      alertTiers: tiers,
+      onSelect: () => {}
+    })
+    await mount(StandaloneOverview)
+    assert.equal(clock.minuteIntervalCount(), 1, '独立挂载 SubscriptionOverview 注册 1 个计时器')
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('4m 后重置'))
+    await clock.tickMinute(1)
+    assert.ok(host.querySelector('.us-ov-reset').textContent.includes('3m 后重置'), '独立挂载 SubscriptionOverview 跨分钟不冻结')
+    await unmount()
+    assert.equal(clock.minuteIntervalCount(), 0, '独立挂载 SubscriptionOverview 卸载时清理计时器')
+  } finally {
+    clock.restore()
+  }
+  console.log('PASS 可控时间回归：冲突标签 / 过期 / 失效 / 跨分钟 / 隐藏暂停与恢复可见 / 共享视图')
 } finally {
   if (host.hasChildNodes()) await act(async () => { reactRoot.render(null) })
   process.off('unhandledRejection', onUnhandled)
@@ -772,3 +1131,4 @@ assert.deepEqual(networkCalls, [], '用例不得触发任何真实网络调用')
 assert.deepEqual(unhandled, [], '没有任何未处理的 Promise rejection')
 assert.deepEqual(notifications, [], '小窗冒烟全程零桌面通知（bridge.notify 不被小窗调用）')
 console.log('UI QUOTA WIDGET SMOKE PASSED')
+if (!process.exitCode) process.exit(0)

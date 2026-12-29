@@ -5,6 +5,7 @@ import { turnErrorWithReason, type BackendSession, type BackendTurnEndReason } f
 import type { ConsultCall } from '../../collab-types'
 import { buildConsultFeedbackPlan, type ConsultFeedbackEntry } from '../../execution/feedback-pipeline'
 import type { FeedbackReport } from '../../execution/feedback-store'
+import { feedbackDigest } from '../../execution/feedback-journal'
 import type { RunClaim } from '../../execution/identity'
 import type { ConsultTurnPorts } from './ports'
 
@@ -28,8 +29,9 @@ export class ConsultTurn {
       copyAbsPath?: string
       copyLocation?: 'repo' | 'userdata'
     }>,
-    claim: RunClaim
-  ): Promise<{ ok: boolean; response: string; delegationText: string; error?: string; endReason?: BackendTurnEndReason }> {
+    claim: RunClaim,
+    requestKey: string
+  ): Promise<{ ok: boolean; response: string; delegationText: string; noTurn?: boolean; error?: string; endReason?: BackendTurnEndReason }> {
     const runState = this.ports.ensureRunFeedbackState(claim)
     const transport: 'mcp' | 'prompt' = this.ports.mcpServer.hasRun(taskId, claim.runId) ? 'mcp' : 'prompt'
     const entries: ConsultFeedbackEntry[] = []
@@ -77,15 +79,17 @@ export class ConsultTurn {
     })
     const result = await pipeline.deliver({
       channel: 'consult',
+      requestKey,
       boundaryText: '咨询回复已回灌，等待继续',
       reports: registeredReports,
       ...plan,
-      onAcknowledge: () => { runState.budget.consultRounds++ }
+      onCommitted: () => { runState.budget.consultRounds++ }
     })
     return {
       ok: result.ok,
       response: result.response ?? '',
       delegationText: result.delegationText ?? '',
+      noTurn: result.deduplicated || result.recovered,
       ...(result.error ? { error: result.error } : {}),
       ...(result.endReason ? { endReason: result.endReason } : {})
     }
@@ -203,9 +207,11 @@ export class ConsultTurn {
       }
     }
     if (!answers.length) return { handled: false, response: '', delegationText: '' }
-    const delivered = await this.deliverConsultFeedback(taskId, session, answers, claim)
+    const requestKey = feedbackDigest(calls.map(call => [call.to, call.consultId, call.prompt]))
+    const delivered = await this.deliverConsultFeedback(taskId, session, answers, claim, requestKey)
     if (!this.ports.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
     if (!delivered.ok) throw turnErrorWithReason(delivered.error || '咨询回灌回合失败', delivered.endReason)
+    if (delivered.noTurn) return { handled: false, response: '', delegationText: '' }
     return {
       handled: true,
       response: delivered.response,

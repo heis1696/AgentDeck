@@ -398,8 +398,14 @@ console.log('\n生产调查处理器：')
     : content.includes('调查未完成') ? 'leader got notice only'
       : content.includes('调查结果') ? 'leader used the report'
         : content.includes('MIX') ? '<investigate to="Beta">x</investigate><investigate to="Delta">y</investigate>' : '<investigate to="Beta">x</investigate><investigate to="Gamma">y</investigate>', noticeSent)
-  const { runner: noticeRunner, runnerStore: noticeStore, runnerService: noticeService } = await makeRunner(noticeBackend, noticeDir, () => async ({ call }) => call.to === 'Beta' ? { kind: 'failed', text: '调查未能接单：Beta' }
-    : call.to === 'Gamma' ? { kind: 'pending', childId: 'nope', text: '子单 nope 仍在运行、未被取消。' } : { kind: 'report', childId: 'delta-child', text: 'DELTA REPORT' })
+  const { runner: noticeRunner, runnerStore: noticeStore, runnerService: noticeService } = await makeRunner(noticeBackend, noticeDir, () => async ({ call, sourceTaskId }) => {
+    if (call.to === 'Beta') return { kind: 'failed', text: '调查未能接单：Beta' }
+    if (call.to === 'Gamma') return { kind: 'pending', childId: 'nope', text: '子单 nope 仍在运行、未被取消。' }
+    const delta = noticeStore.create({ title: 'Delta', prompt: 'y', workdir: '', backend: noticeBackend.id,
+      agentId: 'delta', parentTaskId: sourceTaskId, suppressIssue: true, trigger: 'meeting', investigation: true })
+    noticeStore.update(delta.id, { status: 'done', endedAt: Date.now(), result: 'DELTA REPORT' })
+    return { kind: 'report', childId: delta.id, text: 'DELTA REPORT' }
+  })
   const noticeLeader = noticeService.create({ title: 'notice leader', prompt: 'notice only', workdir: '', backend: noticeBackend.id, agentId: 'alpha' })
   noticeRunner.enqueue(noticeLeader)
   await runToEnd(noticeStore, noticeLeader.id)
@@ -412,6 +418,7 @@ console.log('\n生产调查处理器：')
   noticeRunner.enqueue(mixedLeader)
   await runToEnd(noticeStore, mixedLeader.id)
   const mixedPrompt = noticeSent.at(-1) ?? ''
+  check(!!noticeStore.list().find(child => child.parentTaskId === mixedLeader.id && child.agentId === 'delta')?.delegateDeliveredAt, 'mixed round confirms the actual child report')
   check(noticeStore.get(mixedLeader.id)?.result === 'leader got report and notice', `a round mixing a report and a failure delivers both (${noticeStore.get(mixedLeader.id)?.result})`)
   check(mixedPrompt.includes('【系统·调查结果】') && mixedPrompt.includes('DELTA REPORT') && mixedPrompt.includes('【系统·调查未完成】'), 'mixed round carries the result and the notice as separate sections')
   check(statusesOfTask(noticeStore, mixedLeader.id).includes('调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'), 'the timeline of a mixed round is explicit about both parts')

@@ -7,6 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { setTimeout as delay } from 'node:timers/promises'
 import { build } from 'esbuild'
+import { assertGitUiContract } from './lib/contract-goldens.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const parent = fs.realpathSync(os.tmpdir())
@@ -50,16 +51,23 @@ try {
       export { TaskStore } from './src/main/store'
       export { createExecutionOwner } from './src/main/persistence'
       export { mergeTaskIntegrationToBase } from './src/main/auto-merge'
-      export { handlers } from 'electron'`, resolveDir: root },
+      export { handlers, registrations } from 'electron'`, resolveDir: root },
     plugins: [{ name: 'ipc-stub', setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
       builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-        contents: `export const handlers = new Map(); export const ipcMain = { handle: (name, fn) => handlers.set(name, fn) }`
+        contents: `
+          export const handlers = new Map()
+          export const registrations = []
+          export const ipcMain = { handle(name, fn) {
+            registrations.push(name)
+            handlers.set(name, fn)
+          } }
+        `
       }))
     } }],
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
-  const { GitWorkbenchService, GitOutput, GitCredentialVault, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
+  const { GitWorkbenchService, GitOutput, GitCredentialVault, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers, registrations } = createRequire(import.meta.url)(outfile)
   const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost, detectGitCredentialProvider, defaultGitPatUsername, buildGitPatCreateUrl, looksLikeGitPat, classifyGitAuthFailure, detectSystemHelper, parseSystemHelperValues, isArchivedIntegrationItem } = createRequire(import.meta.url)(outfile)
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
@@ -146,12 +154,8 @@ try {
   })
   service.onChanged(event => events.push(event))
   registerGitUiIpc({ gitWorkbench: service })
-  const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
-  const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  // 钉住门面表面规模：新增 git-ui 通道时同步 +1（下一行的 deepEqual 负责逐条穷举）
-  assert.equal(invokes.length, 48)
-  assert.ok(invokes.includes('git-ui:apply-delivery') && invokes.includes('git-ui:conflict-versions'))
-  assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
+  await assertGitUiContract(registrations)
+  assert.ok(handlers.has('git-ui:apply-delivery') && handlers.has('git-ui:conflict-versions'))
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'invalid' }), 'bad-request')
   code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'summary', extra: true }), 'bad-request')

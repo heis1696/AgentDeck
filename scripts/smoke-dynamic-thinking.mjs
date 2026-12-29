@@ -487,7 +487,7 @@ try {
     dRunner.enqueue(dTask)
     ok(await until(() => permRequests.length === 1, 5000), 'Doom Loop 触发人工审批请求')
     const req = permRequests[0].request
-    dRunner.resolvePermission(req.requestId, 'allow', 'allow', req.requestToken)
+    dRunner.resolvePermission({ brokerId: req.brokerId, requestToken: req.requestToken, decision: { decision: 'allow', optionId: 'allow' } })
     ok(await until(() => dStore.get(dTask.id)?.thinking === 'medium', 3000), 'Doom Loop 人工放行后任务自动升档 low→medium')
     ok(dStore.get(dTask.id)?.thinkingSource === 'escalation', 'Doom Loop 升档落盘 thinkingSource="escalation"')
     finishFirstTurn()

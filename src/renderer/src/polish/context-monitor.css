@@ -561,6 +561,77 @@
   font-size: var(--text-micro);
 }
 
+.ctx-history {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ctx-history .ctx-drawer-top,
+.ctx-history-axis {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.ctx-history-count {
+  color: var(--accent);
+}
+
+.ctx-history-chart {
+  display: flex;
+  gap: 2px;
+  height: calc(var(--space-8) + var(--space-6));
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.ctx-history-column {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: flex-end;
+}
+
+.ctx-history-bar {
+  width: 100%;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--status-running);
+}
+
+.ctx-history-bar.is-warn {
+  background: var(--status-queued);
+}
+
+.ctx-history-bar.is-critical {
+  background: var(--status-failed);
+}
+
+.ctx-history-bar.is-unknown {
+  height: 0;
+  margin-bottom: var(--space-1);
+  border-top: 1px dashed var(--text-dim);
+}
+
+.ctx-history-details {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.ctx-history-details summary {
+  cursor: pointer;
+}
+
+.ctx-history-details summary:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.ctx-history-details ol {
+  margin: var(--space-2) 0 0;
+  padding-inline-start: var(--space-6);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ------------------------------------------------------------------ WorkerPane 紧凑徽章 */
 
 .ctx-worker-badge {

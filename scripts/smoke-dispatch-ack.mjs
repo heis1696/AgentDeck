@@ -19,6 +19,20 @@ import { pathToFileURL } from 'node:url'
 const root = path.resolve(import.meta.dirname, '..')
 const bundleDir = path.join(root, 'out', 'smoke-dispatch-ack')
 fs.mkdirSync(bundleDir, { recursive: true })
+const slowRepositoryProbe = {
+  name: 'slow-dispatch-probe',
+  setup(builder) {
+    builder.onLoad({ filter: /git-probe-cache\.ts$/ }, ({ path: file }) => {
+      const source = fs.readFileSync(file, 'utf8')
+      const anchor = 'export async function gitRepositoryProbe(dir: string): Promise<GitRepositoryProbeResult> {'
+      if (!source.includes(anchor)) throw new Error('missing repository probe injection point')
+      return {
+        loader: 'ts',
+        contents: source.replace(anchor, `${anchor}\n  const override = await (globalThis as any).__dispatchAckProbe?.(dir)\n  if (override) return override`)
+      }
+    })
+  }
+}
 const bundle = async (source, name) => {
   const outfile = path.join(bundleDir, name)
   await build({
@@ -29,6 +43,7 @@ const bundle = async (source, name) => {
     format: 'cjs',
     target: 'node18',
     external: ['electron'],
+    plugins: [slowRepositoryProbe],
     logLevel: 'silent'
   })
   return import(pathToFileURL(outfile).href)
@@ -181,7 +196,7 @@ const buildLeaderBackend = (captured) => ({
   }
 })
 
-async function runSlowDispatch(label, patchSpawn) {
+async function runSlowDispatch(label, afterAcceptance) {
   setDispatchAckWindowForTest(ACK_MS)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-dispatch-ack-'))
   const store = new TaskStore(tmpDir)
@@ -192,31 +207,37 @@ async function runSlowDispatch(label, patchSpawn) {
     () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, delegateMaxRounds: 2 })
   )
   runner.attachTeam(buildTeam)
-  patchSpawn(runner)
-  const leaderTask = store.create({ title: label, prompt: '完成模块', workdir: '', backend: 'mcpfake', agentId: 'ag_lead', issueId: `iss_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` })
-  runner.enqueue(leaderTask)
-  const finished = await waitForStatus(store, leaderTask.id, ['done', 'failed'])
-  const children = store.list().filter((task) => task.parentTaskId === leaderTask.id)
-  const events = store.readEvents(leaderTask.id)
-  await runner.shutdown()
-  fs.rmSync(tmpDir, { recursive: true, force: true })
-  return { captured, finished, children, events }
+  globalThis.__dispatchAckProbe = async (dir) => {
+    if (dir !== tmpDir) return
+    await afterAcceptance()
+    return { status: 'not-repo' }
+  }
+  try {
+    const leaderTask = store.create({ title: label, prompt: '完成模块', workdir: tmpDir, backend: 'mcpfake', agentId: 'ag_lead', issueId: `iss_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` })
+    runner.enqueue(leaderTask)
+    const finished = await waitForStatus(store, leaderTask.id, ['done', 'failed'])
+    const children = store.list().filter((task) => task.parentTaskId === leaderTask.id)
+    const events = store.readEvents(leaderTask.id)
+    return { captured, finished, children, events }
+  } finally {
+    delete globalThis.__dispatchAckProbe
+    await runner.shutdown()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 }
 
 console.log('3. 端到端：慢建单先回「已受理」，领队结束回合后子单仍被建出、等终态并回灌：')
 {
-  const realSpawnOf = (runner) => runner.spawnDelegateChild.bind(runner)
-  const { captured, finished, children, events } = await runSlowDispatch('大仓慢派单', (runner) => {
-    const realSpawn = realSpawnOf(runner)
-    // 模拟大仓冷建树：建单本身慢于快答窗口，但最终成功
-    runner.spawnDelegateChild = async (...args) => { await wait(SLOW_MS); return realSpawn(...args) }
-  })
+  const { captured, finished, children, events } = await runSlowDispatch('大仓慢派单', () => wait(SLOW_MS))
   const first = captured.first?.payload ?? {}
   check(!captured.first?.isError && first.accepted === true && first.pending === true && first.status === 'preparing' && !('childTaskId' in first),
     '慢建单：按快答窗口先回 accepted + pending（已受理·建单中），不带 childTaskId')
   check(captured.firstMs >= ACK_MS - 50 && captured.firstMs < SLOW_MS, `回包耗时落在快答窗口内（${captured.firstMs}ms < ${SLOW_MS}ms），不等建单完成`)
   check(String(first.nextStep).includes('不要重复派发'), '回包明确告知：已受理、勿重复派发、结果照常回灌')
   check(captured.dup?.payload?.accepted === true && captured.dup?.payload?.pending === true, '同键重复调用同样先回受理（不会误报失败诱发再派）')
+  check(first.deliveryId?.startsWith('dlv_') && first.attemptId?.startsWith('att_') && first.payloadFingerprint?.length === 64
+    && captured.dup?.payload?.deliveryId === first.deliveryId && captured.dup?.payload?.attemptId === first.attemptId
+    && captured.dup?.payload?.dispatchId === first.dispatchId, '两次快答携带同一组已落盘凭证')
   check(finished.status === 'done', `领队任务正常完成（status=${finished.status}, error=${finished.error ?? ''}）`)
   check(children.length === 1 && children[0].status === 'done', `领队回合已结束，子单仍被建出并执行到终态；重复调用未建出第二张单（实建 ${children.length} 张）`)
   check(captured.feedbacks.length === 1 && captured.feedbacks[0].includes('慢建单的子单报告'), '回合末收编等到了在途建单：子单报告照常回灌给领队（不丢单、无空转回合）')
@@ -228,8 +249,9 @@ console.log('3. 端到端：慢建单先回「已受理」，领队结束回合�
 
 console.log('4. 端到端：慢建单超窗后异常 → 具名拒单在回合末回灌，不静默丢单：')
 {
-  const { captured, finished, children } = await runSlowDispatch('大仓建单异常', (runner) => {
-    runner.spawnDelegateChild = async () => { await wait(SLOW_MS); throw new Error('disk full') }
+  const { captured, finished, children } = await runSlowDispatch('大仓建单异常', async () => {
+    await wait(SLOW_MS)
+    throw new Error('disk full')
   })
   check(captured.first?.payload?.pending === true, '异常发生在快答窗口之后：领队先拿到受理')
   check(finished.status === 'done', `领队任务正常完成（status=${finished.status}）`)
@@ -320,6 +342,9 @@ console.log('5. P-1 断言 15：受理记录先于子 Task 与 pending 快答，
     check(finished.status === 'done', `P1-15 领队任务正常完成（status=${finished.status}）`)
     check(sawPendingBeforeChild, 'P1-15 pending 快答返回时子 Task 尚未创建')
     check(sawAcceptedBeforeChild && pendingAcceptedId.startsWith('dsp_'), `P1-15 pending 快答返回前账里已有 accepted 记录且无 childTaskId（dispatchId=${pendingAcceptedId || '无'}）`)
+    check(pendingAckPayload?.deliveryId === finalRec?.deliveryId && pendingAckPayload?.attemptId === finalRec?.attemptId
+      && pendingAckPayload?.payloadFingerprint === finalRec?.payloadFingerprint && !!finalRec?.deliveryId,
+    'P1-15 快答凭证与持久账中的投递、尝试、指纹一致')
     check(
       children.length === 1
       && !!childInputSeen?.dispatchId && childInputSeen.dispatchId === pendingAcceptedId
@@ -338,7 +363,7 @@ console.log('5. P-1 断言 15：受理记录先于子 Task 与 pending 快答，
       && finalRec?.state === 'linked'
       && finalRec?.childTaskId === children[0]?.id
       && typeof finalRec?.linkedAt === 'number',
-      `P1-15 建单完成后受理记录转 linked 并关联子单（state=${finalRec?.state ?? '无'}, childTaskId=${finalRec?.childTaskId ?? '无'}）`
+      `P1-15 建单完成后受理记录转 linked 并关联子单（state=${finalRec?.state ?? '无'}, childTaskId=${finalRec?.childTaskId ?? '无'}, reason=${finalRec?.failReason ?? '无'}）`
     )
     await runner.shutdown()
   } finally {

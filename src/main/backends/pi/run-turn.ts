@@ -19,9 +19,9 @@ export function createPiExecuteTurn(ctx: PiSessionContext): PiExecuteTurn {
   return async (content: string, turnStamp?: BackendTurnStamp, turnOpts?: BackendTurnOptions, isFollowUp = false): Promise<BackendTurnResult> => {
     const runTask = async (): Promise<BackendTurnResult> => {
       if (!isFollowUp) ctx.scope.firstTurnStarted = true
-      if (ctx.scope.closed) throw new Error('Pi 会话已关闭')
+      if (ctx.scope.closed) throw Object.assign(new Error('Pi 会话已关闭'), { delivery: 'not_sent' })
       if (ctx.scope.stopRequestedBeforeTurn) throw new Error('Pi 回合已中止')
-      if (!ctx.conn.isAlive) throw new Error('Pi 进程已退出')
+      if (!ctx.conn.isAlive) throw Object.assign(new Error('Pi 进程已退出'), { delivery: 'not_sent' })
 
       const turnEvents = bindTurn(ctx.rawEvents, turnStamp)
       ctx.scope.lastTurnEvents = turnEvents

@@ -1,10 +1,11 @@
 // 首跑：认领、流程节点（分诊→启动→回合→收尾）与流级收尾。
-import { readTurnEndReason, type BackendSession, type BackendTurnEndReason, type BackendTurnResult } from '../../backends/types'
+import { canReplayTurn, readTurnEndReason, type BackendSession, type BackendTurnEndReason, type BackendTurnResult } from '../../backends/types'
 import { runIdentity } from '../../execution/identity'
 import { SessionTurnRouter } from '../../execution/session-turn-router'
 import { RouteThinkingNode, StartNode, RunningNode, FinalizeNode, type ExecutionPorts } from '../../pipeline/nodes'
 import { buildWorkspaceMemoryIndexBlock } from '../../prompts'
 import { getWorkspaceMemoryIndex } from '../../workspace-memory'
+import { SESSION_DEAD_RE } from '../session-end'
 import { claimFirstRun, openFirstRun } from './claim'
 import { startFirstRun } from './launch'
 import type { FirstRunPorts } from './ports'
@@ -20,10 +21,18 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
   const launchPorts = ports.launch.runtimeStatus ? ports.launch : { ...ports.launch, runtimeStatus: ports.runtimeStatus }
   const { task, backend, runId, claim } = claimedRun
   const progress = new FirstRunProgress()
+  // 首轮已受理或回灌期间出错时，不能从任务级重试绕回去重跑原始指令。
+  let blockRetry = false
+  const observeFailure = (value: unknown, message?: string) => {
+    const explicit = (value as { delivery?: unknown } | null)?.delivery !== undefined
+    if ((explicit || SESSION_DEAD_RE.test(message ?? '')) && !canReplayTurn(value)) blockRetry = true
+  }
   const failRun = async (error: string | undefined, endReason: BackendTurnEndReason | undefined) => {
     const { failed, sessionKept } = await ports.failTurn(claim, error || '回合失败', endReason)
     if (!failed) return
-    if (!sessionKept) ports.maybeAutoRetry(taskId, claim)
+    if (!blockRetry) {
+      if (!sessionKept) ports.maybeAutoRetry(taskId, claim)
+    }
     ports.notifyFailure(taskId, task, error || '')
   }
   // 认领成功起至 flowEngine.run 之前，任一步抛错都走 failLaunch
@@ -34,6 +43,8 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
   const localRouter = new SessionTurnRouter()
   progress.router = localRouter
   const channel = ports.sessionChannel(localRouter)
+  // 传输已写出但 start 仍挂起时，宿主超时可能先于后端的 uncertain 终态到达。
+  channel.onInitialPromptWrite = () => { blockRetry = true }
 
   // 首回合完成信号（封装为可重建工厂：原生 Fork 失败自动回退快照时可安全切换为全新回合身份）
   const openFirstTurn = () => {
@@ -109,11 +120,13 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
       const session = progress.state.session as BackendSession
       const r = progress.state.result as BackendTurnResult
       if (r.ok) {
+        blockRetry = true
         // 领队：进入委派循环（截获 <delegate> 标记 → 并行子任务 → 回灌 → 继续）
         // 0.7.0 起 worker 也可以是子领队（带 subordinates 即生效；delegate 内有防环与层级/预算闸）
         const finalText = await ports.completeTurn(taskId, session, r, claim)
         if (ports.store.matches(taskId, runIdentity(claim, { status: 'done' })) && ports.opts().notify) ports.notify(task, '完成', finalText)
       } else {
+        observeFailure(r, r.error)
         await failRun(r.error, r.endReason)
       }
     }
@@ -133,7 +146,10 @@ export async function runFirstTurn(ports: FirstRunPorts, taskId: string): Promis
   }
   const flow = await ports.flowEngine.run<RunState>(taskId, progress.flowNodes, progress.state, {
     onFlowEnd: async (_ctx, error) => {
-      if (error !== undefined) progress.state.errorEndReason = readTurnEndReason(error)
+      if (error !== undefined) {
+        observeFailure(error, error instanceof Error ? error.message : String(error))
+        progress.state.errorEndReason = readTurnEndReason(error)
+      }
       progress.sentinel.cancel()
       if (ports.isCurrentRun(claim)) {
         ports.runtimeStatus?.setPhase(taskId, 'flushing_events', { runId, detail: '排空事件日志与结束本轮会话' })

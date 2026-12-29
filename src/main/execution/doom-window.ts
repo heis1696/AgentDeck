@@ -6,6 +6,8 @@
 // 终止四个清扫位同经 purgeTaskWorkflowState 单点）。
 import type { Task, TaskEvent } from '../../shared/types'
 import type { TaskExpectation } from '../store'
+import type { PermissionDecision } from '../../shared/permission-protocol'
+import type { PermissionScope } from '../permission-broker'
 import type { PermissionRequest } from '../backends/types'
 import { runCondition, type RunClaim } from './identity'
 
@@ -24,7 +26,7 @@ export interface DoomWindowPorts {
   appendEvent(taskId: string, event: Omit<TaskEvent, 'seq'>, expected: TaskExpectation): TaskEvent | null
   pushEvent(taskId: string, event: TaskEvent): void
   /** 一次性人工审批（runner：askPermission——workVersion 绑定由 broker 面收口，I6.1） */
-  askPermission(taskId: string, request: PermissionRequest): Promise<{ optionId?: string; decision: 'allow' | 'deny' }>
+  askPermission(taskId: string, request: PermissionRequest, scope: PermissionScope): Promise<PermissionDecision>
   /** I6.2：应答回调必须核对 claim——新 Run 的窗不被旧应答清除或写入 */
   isCurrentRun(claim: RunClaim | undefined): claim is RunClaim
   /** 拒绝后停当前回合（runner：kernel.sessionOf(taskId)?.stop()） */
@@ -44,7 +46,7 @@ export class DoomWindow {
   }
 
   /** Convert backend tool events into an auditable, one-shot doom-loop approval. */
-  observeToolCall(taskId: string, event: Omit<TaskEvent, 'seq'>, claim: RunClaim) {
+  observeToolCall(taskId: string, event: Omit<TaskEvent, 'seq'>, claim: RunClaim, scope: PermissionScope) {
     // Doom-loop is a Goal-mode guard. Ordinary Tasks retain their existing
     // permission behavior and must not be paused by Goal policy.
     if (!this.ports.taskOf(taskId)?.goalId) return
@@ -82,11 +84,11 @@ export class DoomWindow {
         { optionId: 'deny', name: '停止回合', response: { decision: 'deny' } }
       ]
     }
-    void this.ports.askPermission(taskId, request).then((decision) => {
+    void this.ports.askPermission(taskId, request, { ...scope, source: 'doom' }).then((decision) => {
       // The answer belongs to the Run that asked for it. While the prompt was
       // pending a newer Run may have installed its own doom-loop window; a
       // stale answer must neither clear that window nor write into it.
-      if (!this.ports.isCurrentRun(claim)) return
+      if (scope.signal?.aborted || !this.ports.isCurrentRun(claim)) return
       if (decision.decision === 'allow') {
         this.windows.delete(taskId)
         const allowed = this.ports.appendEvent(taskId, { ts: Date.now(), kind: 'status', text: 'doom-loop: 人工审批通过，继续执行', data: { stopReason: 'doom_loop_approved' } }, runCondition(claim))

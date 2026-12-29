@@ -397,7 +397,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
       const entryIdx = roundRenderSpecs.length
-      roundRenderSpecs.push({ seq, childId: id, workerLabel, title: snapChild.title, status: snapChild.status, bodyInput, followMeta })
+      roundRenderSpecs.push({ seq, childId: id, workerLabel, title: snapChild.title, status: snapChild.status, expected: snap.expected, bodyInput, followMeta })
       roundEntryIndex.set(id, { entryIdx, mcpIdx, workerLabel, seq })
     }
     // ---- 归池时机前移（大仓根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
@@ -444,6 +444,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       remainingRounds: Math.max(0, budget - round),
       activeReportSeqs: isEarlyFailureReturn ? [] : roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
     }) ?? ''
+    let delivered = false
     try {
       ctx.onRuntimePhase?.('delivering_feedback', resultNote)
       const turn = await sendBudgetedDelegateFeedback(rt, {
@@ -452,17 +453,27 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
         specs: roundRenderSpecs,
         anchor: buildRoundAnchor,
         revalidateBeforeSend: revalidateRoundBeforeSend,
+        receipts: deliverExpectations,
+        onAcknowledge: () => {
+          acknowledgeRejections(rideAlongRejects.length)
+          // 兼容无事务的旧宿主。正常路径的子单送达戳已绑定总确认事务。
+          if (typeof store.transaction !== 'function') {
+            runner.acknowledgeDelegateReceipts?.(taskId, runId, [...deliverExpectations.keys()], deliverExpectations)
+          }
+        },
         assemble: createRoundAssembler(ctx, { isMcp, isEarlyFailureReturn, rejectNotice, remainingPending, budgetExhausted })
       })
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason) : undefined
       if (!checkActive(structuredTurnErr)) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason)
-      acknowledgeRejections(rideAlongRejects.length)
-      // 仅确认本批已终局且按组装快照版本核验通过的子单送达，绝不误标仍在途或发送期间换代单的 delegateDeliveredAt
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...deliverExpectations.keys()], deliverExpectations)
+      delivered = true
       for (const [cid, exp] of deliverExpectations) {
-        if (store.matches(cid, exp)) deliveredChildExpectations.set(cid, exp)
+        if (store.matches(cid, exp) && (typeof store.transaction !== 'function' || store.get(cid)?.delegateDeliveredAt)) {
+          deliveredChildExpectations.set(cid, exp)
+        }
       }
+      // 重启补签没有新的模型回复，保留本轮原始回复，避免重复解析派单或审核动作。
+      if (turn.recovered || turn.deduplicated) return { handled: false }
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
       for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
@@ -487,6 +498,13 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       const endReason = readTurnEndReason(e)
       if (!checkActive(endReason ? e : undefined)) { state.abandoned = true; return { handled: false, abandoned: true } }
       safeNote(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      // 重试保留原批次。结构化退场或已进入审核时沿用原收尾路径，避免二次读盘覆盖退场原因。
+      if (!delivered && !endReason) {
+        for (const [id, call] of deliverCalls) {
+          if (!pendingChildren.has(id)) pendingChildren.set(id, call)
+        }
+        notifyPendingChildren()
+      }
       postUndeliveredReportExcerpt(rt)
       if (pendingChildren.size) safeNote(`仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
       // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止回退旧回复进而 finalizeDone 伪造整单成功

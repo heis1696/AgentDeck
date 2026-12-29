@@ -1,0 +1,93 @@
+{
+  "account": {
+    "id": "local",
+    "provider": "codex",
+    "source": "manual",
+    "label": "test account",
+    "accessToken": "fixture-only",
+    "refreshToken": "fixture-refresh"
+  },
+  "window": {"id": "hourly", "label": "3h", "durationMs": 10800000, "resetAt": 10800000},
+  "cases": [
+    {
+      "name": "two samples predict exhaustion before reset",
+      "attempts": [
+        {"at": 3600000, "remainingPercent": 60},
+        {"at": 5400000, "remainingPercent": 30}
+      ],
+      "now": 5400000,
+      "quality": "valid",
+      "remaining": 30,
+      "trend": {"observedAt": 5400000, "validUntil": 9000000, "sampleCount": 2, "budgetPerHour": 20, "exhaustionAt": 7200000},
+      "budget": "每小时可用 20%",
+      "exhaustion": true
+    },
+    {
+      "name": "single sample only gives a budget",
+      "attempts": [{"at": 3600000, "usedPercent": 50}],
+      "now": 3600000,
+      "quality": "valid",
+      "remaining": 50,
+      "trend": {"observedAt": 3600000, "validUntil": 7200000, "sampleCount": 1, "budgetPerHour": 25},
+      "budget": "每小时可用 25%",
+      "exhaustion": false
+    },
+    {
+      "name": "missing history despite a current reading",
+      "attempts": [{"at": 3600000, "remainingPercent": 50}],
+      "discardHistory": true,
+      "now": 3600000,
+      "quality": "valid",
+      "remaining": 50,
+      "trend": null,
+      "budget": null,
+      "exhaustion": false
+    },
+    {
+      "name": "unknown percentage",
+      "attempts": [{"at": 3600000}],
+      "now": 3600000,
+      "quality": "empty",
+      "error": "ChatGPT / Codex 配额接口返回空数据（HTTP 200 无有效额度）",
+      "remaining": null,
+      "trend": null,
+      "budget": null,
+      "exhaustion": false
+    },
+    {
+      "name": "zero balance hides the budget",
+      "attempts": [{"at": 3600000, "remainingPercent": 0}],
+      "now": 3600000,
+      "quality": "valid",
+      "remaining": 0,
+      "trend": {"observedAt": 3600000, "validUntil": 7200000, "sampleCount": 1, "budgetPerHour": 0},
+      "budget": null,
+      "exhaustion": false
+    },
+    {
+      "name": "failed refresh preserves the reading and redacts credentials",
+      "attempts": [
+        {"at": 3600000, "remainingPercent": 50},
+        {"at": 5400000, "error": "failed fixture-only fixture-refresh", "reason": "error"}
+      ],
+      "now": 5400000,
+      "quality": "unavailable",
+      "remaining": 50,
+      "error": "failed [已隐藏] [已隐藏]",
+      "trend": null,
+      "budget": null,
+      "exhaustion": false
+    },
+    {
+      "name": "cached view expires at validUntil",
+      "attempts": [{"at": 3600000, "remainingPercent": 50}],
+      "now": 3600000,
+      "renderAt": 7200000,
+      "quality": "valid",
+      "remaining": 50,
+      "trend": {"observedAt": 3600000, "validUntil": 7200000, "sampleCount": 1, "budgetPerHour": 25},
+      "budget": null,
+      "exhaustion": false
+    }
+  ]
+}

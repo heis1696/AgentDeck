@@ -1,0 +1,449 @@
+/* ============================================================
+   派单泳道（DispatchTimeline，teardown §7.1；视觉基准 out/you1477-p8.html 派单泳道卡）
+   红线：色彩 / 圆角 / 字阶全部引用 tokens.css 变量（或 color-mix 派生），零字面量；
+         全部选择器使用 .dtl-* 局部前缀，不污染全局样式；
+         320px 窄抽屉经容器查询降级（收中点刻度、收角色芯片、允许换行），不挤坏旧内容。
+   ============================================================ */
+
+.dtl {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  container-type: inline-size;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-inset) 52%, transparent);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.dtl *,
+.dtl *::before,
+.dtl *::after {
+  box-sizing: border-box;
+}
+
+.dtl-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.dtl-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.dtl-sub {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.dtl-legend,
+.dtl-durations,
+.dtl-events {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+  margin: 0;
+}
+
+.dtl-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.dtl-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: 0 0 auto;
+}
+
+.dtl-dot--queue {
+  background: var(--status-queued);
+}
+
+.dtl-dot--run {
+  background: var(--status-running);
+}
+
+.dtl-dot--wait {
+  background: var(--bg-hover);
+  border: 1px dashed var(--status-cancelled);
+}
+
+/* 统一时间基准：相对偏移刻度（00:00 · 中点 · 总时长） */
+.dtl-axis {
+  padding-inline: var(--space-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.dtl-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.dtl-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-raised) 62%, transparent);
+}
+
+/* 只缩进标题，各行时间轴保持相同起点和宽度。 */
+.dtl-row.is-nested .dtl-row-head {
+  margin-left: var(--space-3);
+}
+
+.dtl-row[data-depth='2'] .dtl-row-head,
+.dtl-row[data-depth='3'] .dtl-row-head,
+.dtl-row[data-depth='4'] .dtl-row-head {
+  margin-left: calc(var(--space-3) * 2);
+}
+
+.dtl-row-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.dtl-open {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 0;
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dtl-open:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.dtl-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dtl-open.is-static {
+  cursor: default;
+}
+
+.dtl-open.is-static:hover {
+  background: transparent;
+}
+
+.dtl-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.dtl-role {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+
+.dtl-role--root {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.dtl-role--child {
+  background: color-mix(in srgb, var(--status-running) 14%, transparent);
+  color: var(--status-running-fg);
+}
+
+.dtl-usage {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.dtl-usage.is-unknown {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+.dtl-state {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.dtl-state--pending {
+  background: color-mix(in srgb, var(--status-queued) 14%, transparent);
+  color: var(--status-queued-fg);
+}
+
+.dtl-state--active {
+  background: var(--status-running-bg);
+  color: var(--status-running-fg);
+}
+
+.dtl-state--awaiting {
+  background: color-mix(in srgb, var(--status-cancelled) 16%, transparent);
+  color: var(--status-cancelled-fg);
+}
+
+.dtl-state--done {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.dtl-state--failed {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.dtl-state--cancelled {
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
+}
+
+.dtl-state--inconsistent {
+  background: color-mix(in srgb, var(--text-faint) 14%, transparent);
+  color: var(--text-faint);
+}
+
+.dtl-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.dtl-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.dtl-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 泳道条：折叠时也始终显示；统一时间基准下用百分比定位段 */
+.dtl-track {
+  position: relative;
+  height: 8px;
+  min-width: 0;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--bg-inset) 82%, transparent);
+  overflow: hidden;
+}
+
+.dtl-row.is-failed .dtl-track,
+.dtl-row.is-cancelled .dtl-track {
+  opacity: 0.72;
+}
+
+.dtl-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+}
+
+.dtl-seg--queue {
+  background: var(--status-queued);
+}
+
+.dtl-seg--run {
+  background: var(--status-running);
+}
+
+.dtl-row.is-failed .dtl-seg--run {
+  background: var(--status-failed);
+}
+
+.dtl-row.is-cancelled .dtl-seg--run {
+  background: var(--status-cancelled);
+}
+
+.dtl-seg--wait {
+  background: color-mix(in srgb, var(--bg-hover) 72%, transparent);
+  border: 1px dashed var(--status-cancelled);
+}
+
+.dtl-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: 2px 2px var(--space-1);
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.dtl-detail[hidden] {
+  display: none;
+}
+
+.dtl-duration {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dtl-duration--queue {
+  color: var(--status-queued-fg);
+}
+
+.dtl-duration--run {
+  color: var(--status-running-fg);
+}
+
+.dtl-duration--wait {
+  color: var(--status-cancelled-fg);
+}
+
+.dtl-duration.is-warn {
+  color: var(--text-faint);
+}
+
+.dtl-events {
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.dtl-events.is-loading {
+  color: var(--text-faint);
+}
+
+.dtl-events.is-empty {
+  color: var(--text-faint);
+}
+
+.dtl-events.is-error {
+  color: var(--status-failed-fg);
+  justify-content: space-between;
+}
+
+.dtl-events-error-text {
+  min-width: 0;
+}
+
+.dtl-event.is-err {
+  color: var(--status-failed-fg);
+}
+
+.dtl-event.is-truncated {
+  color: var(--text-faint);
+}
+
+.dtl-retry {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.dtl-retry:hover {
+  background: var(--bg-hover);
+}
+
+.dtl-retry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dtl-note {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+/* 320px 窄抽屉：收中点刻度、放行换行，不挤坏同区旧内容 */
+@container (max-width: 360px) {
+  .dtl-axis {
+    gap: var(--space-2);
+  }
+
+  .dtl-axis-tick:nth-child(2) {
+    display: none;
+  }
+
+  .dtl-row-head {
+    row-gap: 2px;
+  }
+
+  .dtl-open {
+    flex-basis: 100%;
+  }
+
+  .dtl-role {
+    padding: 0;
+    background: transparent;
+    color: var(--text-faint);
+  }
+
+  .dtl-state {
+    margin-left: auto;
+  }
+
+  .dtl-events.is-error {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

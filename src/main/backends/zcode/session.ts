@@ -55,6 +55,8 @@ export function createZcodeSession(ctx: ZcodeTurnContext, sessionId: string): Ba
       // steer 丢弃（实测两次），所以 stop-再发是唯一不被吞的路径
       if (turn.turnActive) {
         turn.swallowingStaleTurnEnd = true
+        // 切回合撤卡：被放弃旧回合的在途审批立即撤销（迟到决策不再回包，不误答已废弃回合）
+        ctx.revokeOpenPermissions?.('turn superseded by new send')
         try {
           // 等待者必须先于 stop 请求注册：被停回合的终态（如回调回合被中断）与 stop 的
           // ack 可能背靠背到达，晚注册会被 flushTurnEndWaiters 空放、白等满 15 秒
@@ -108,6 +110,8 @@ export function createZcodeSession(ctx: ZcodeTurnContext, sessionId: string): Ba
       if (!continuingBgWait) turn.delegationScanAccum = ''
       turn.turnActive = true
       turn.turnInFlight = true
+      turn.liveTurnId = ''
+      turn.permissionsStopped = false
       turn.logicalOpen = true
       const capMs = turnSettleCapMs()
       let rejectSettle: (error: Error) => void = () => {}
@@ -206,6 +210,9 @@ export function createZcodeSession(ctx: ZcodeTurnContext, sessionId: string): Ba
       }
     },
     async stop() {
+      // 用户停止撤卡：本回合在途审批全部撤销（进程还活着，连接闸门不受影响）
+      turn.permissionsStopped = true
+      ctx.revokeOpenPermissions?.('session stopped')
       try {
         await conn.request('session/stop', { sessionId })
       } catch {}

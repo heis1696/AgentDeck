@@ -2,8 +2,7 @@
 
 import crypto from 'node:crypto'
 import { QUOTA_ALERT_LEVELS } from '../../shared/subscriptions'
-import type { QuotaAlertLevel } from '../../shared/subscriptions'
-import type { SubscriptionAccountView } from '../../shared/subscriptions'
+import type { QuotaAlertLevel, QuotaObservation, QuotaTrend, QuotaWindow, SubscriptionAccountView, SubscriptionQuota } from '../../shared/subscriptions'
 import type { StoredAccount } from './types'
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -23,8 +22,8 @@ export const pctNum = (v: unknown): number | null => {
   const n = num(v)
   if (n !== undefined) return Math.min(100, Math.max(0, Math.round(n * 10) / 10))
   if (typeof v === 'string' && v.trim().endsWith('%')) {
-    const parsed = Number(v.trim().slice(0, -1))
-    if (Number.isFinite(parsed)) return Math.min(100, Math.max(0, Math.round(parsed * 10) / 10))
+    const parsed = num(v.trim().slice(0, -1))
+    if (parsed !== undefined) return clampPercent(parsed)
   }
   return null
 }
@@ -100,6 +99,10 @@ export function stableId(seed: string): string {
   return `sub_${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 12)}`
 }
 
+export function digest(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex')
+}
+
 export function clampPercent(v: number): number {
   return Math.min(100, Math.max(0, Math.round(v * 10) / 10))
 }
@@ -117,21 +120,83 @@ export function escapeHtml(text: string): string {
 // SubscriptionManager：持久化 + OAuth PKCE + 配额刷新 + 预设探测
 // ============================================================
 
-export function toPublicView(account: StoredAccount): SubscriptionAccountView {
+export function redactSecrets(secrets: Iterable<string>): (value: string) => string {
+  const variants = new Set<string>()
+  for (const secret of secrets) {
+    if (!secret) continue
+    variants.add(secret)
+    variants.add(new URLSearchParams({ value: secret }).toString().slice('value='.length))
+    try { variants.add(encodeURIComponent(secret)) } catch { /* 非法 Unicode 只按原文和表单编码匹配 */ }
+  }
+  const ordered = [...variants].sort((left, right) => right.length - left.length)
+  return (value) => ordered.reduce((text, secret) => text.split(secret).join('[已隐藏]'), value)
+}
+
+export function observationFields(observation: QuotaObservation): QuotaObservation {
+  const { observedAt, lastAttemptAt, retryAt, staleReason, source } = observation
   return {
+    ...(observedAt !== undefined ? { observedAt } : {}),
+    ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
+    ...(retryAt !== undefined ? { retryAt } : {}),
+    ...(staleReason ? { staleReason } : {}),
+    ...(source ? { source } : {})
+  }
+}
+
+export function safeQuota(quota: SubscriptionQuota, redact: (value: string) => string): SubscriptionQuota {
+  const windows: QuotaWindow[] = quota.windows.map((window) => {
+    const { id, label, durationMs, usedPercent, remainingPercent, used, limit, unit, resetAt, resetLabel } = window
+    const validDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0 ? durationMs : undefined
+    return {
+      ...observationFields(window), id: redact(id), label: redact(label),
+      ...(validDuration !== undefined ? { durationMs: validDuration } : {}),
+      usedPercent, remainingPercent,
+      ...(used !== undefined ? { used } : {}), ...(limit !== undefined ? { limit } : {}),
+      ...(unit !== undefined ? { unit: redact(unit) } : {}), ...(resetAt !== undefined ? { resetAt } : {}),
+      ...(resetLabel !== undefined ? { resetLabel: redact(resetLabel) } : {})
+    }
+  })
+  const { quality, checkedAt, plan, email, credits, rawSummary } = quota
+  return {
+    ...observationFields(quota), checkedAt, windows,
+    ...(quality ? { quality } : {}), ...(plan ? { plan: redact(plan) } : {}), ...(email ? { email: redact(email) } : {}),
+    ...(credits ? { credits: {
+      label: redact(credits.label),
+      ...(credits.remaining !== undefined ? { remaining: redact(credits.remaining) } : {}),
+      ...(credits.detail !== undefined ? { detail: redact(credits.detail) } : {}),
+      ...(credits.unlimited !== undefined ? { unlimited: credits.unlimited } : {})
+    } } : {}),
+    ...(rawSummary !== undefined ? { rawSummary: redact(rawSummary) } : {})
+  }
+}
+
+export function toPublicView(
+  account: StoredAccount,
+  projectTrend?: (window: QuotaWindow, account: StoredAccount) => QuotaTrend | undefined
+): SubscriptionAccountView {
+  const redact = redactSecrets([account.accessToken, account.refreshToken ?? ''])
+  const quota = account.quota ? safeQuota(account.quota, redact) : undefined
+  if (quota && projectTrend) {
+    quota.windows = quota.windows.map((window) => {
+      const trend = projectTrend(window, account)
+      return trend ? { ...window, trend } : window
+    })
+  }
+  return {
+    ...observationFields(account),
     id: account.id,
     provider: account.provider,
     source: account.source,
-    ...(account.sourcePath ? { sourcePath: account.sourcePath } : {}),
-    label: account.label,
-    ...(account.email ? { email: account.email } : {}),
-    ...(account.plan ? { plan: account.plan } : {}),
-    ...(account.accountId ? { accountId: account.accountId } : {}),
+    ...(account.sourcePath ? { sourcePath: redact(account.sourcePath) } : {}),
+    label: redact(account.label),
+    ...(account.email ? { email: redact(account.email) } : {}),
+    ...(account.plan ? { plan: redact(account.plan) } : {}),
+    ...(account.accountId ? { accountId: redact(account.accountId) } : {}),
     status: account.status ?? (account.error ? 'error' : account.quota ? 'ok' : 'idle'),
     ...(account.expiresAt ? { expiresAt: account.expiresAt } : {}),
-    ...(account.lastCheckedAt ? { lastCheckedAt: account.lastCheckedAt } : {}),
-    ...(account.quota ? { quota: account.quota } : {}),
-    ...(account.error ? { error: account.error } : {}),
+    ...(account.lastCheckedAt !== undefined ? { lastCheckedAt: account.lastCheckedAt } : {}),
+    ...(quota ? { quota } : {}),
+    ...(account.error ? { error: redact(account.error) } : {}),
     canRefreshToken: !!account.refreshToken
   }
 }

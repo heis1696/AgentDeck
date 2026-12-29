@@ -1703,3 +1703,119 @@ html[data-effects='calm'] .ad-p-node.st-run .ad-p-glyph {
     display: none;
   }
 }
+
+/* ==========================================================================
+   8. 自动化草稿预演（本地只读 · 仅检查配置 · 不触引擎 / 不发 IPC）
+   ========================================================================== */
+.ad-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.ad-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ad-preview-head h3 {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ad-preview-head em {
+  font-style: normal;
+  font-size: var(--text-caption);
+  color: var(--accent);
+}
+
+.ad-preview-lines {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ad-preview-line {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+}
+
+.ad-preview-line dt {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  white-space: nowrap;
+}
+
+.ad-preview-line dd {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ad-preview-line dd.is-missing {
+  color: var(--status-failed-fg);
+}
+
+.ad-preview-attention,
+.ad-preview-missing {
+  margin: 0;
+  padding: 8px 10px 8px 26px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ad-preview-attention {
+  border: 1px dashed var(--border-strong);
+  color: var(--text-dim);
+}
+
+.ad-preview-missing {
+  border: 1px solid color-mix(in srgb, var(--status-failed) 34%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.ad-preview-note {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  line-height: var(--leading-normal);
+}
+
+.ad-preview-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .ad-preview-line {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}

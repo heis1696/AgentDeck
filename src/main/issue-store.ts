@@ -882,6 +882,20 @@ export class IssueStore {
     return this.getReadIndexes().runsByTask.get(taskId)
   }
 
+  // 评论可原地修订报告内容；不能只比较数量或最后一条的时间。
+  // 读索引随落盘或外部替换重建，按桶惰性缓存，只计算被推送的 Issue。
+  private readonly commentVersions = new WeakMap<Comment[], string>()
+  commentsVersion(issueId: string): string {
+    const bucket = this.getReadIndexes().commentsByIssue.get(issueId)
+    if (!bucket?.length) return '0'
+    let version = this.commentVersions.get(bucket)
+    if (!version) {
+      version = createHash('sha256').update(JSON.stringify(bucket)).digest('base64url')
+      this.commentVersions.set(bucket, version)
+    }
+    return version
+  }
+
   comments(issueId: string) {
     return (this.getReadIndexes().commentsByIssue.get(issueId) ?? []).slice()
   }

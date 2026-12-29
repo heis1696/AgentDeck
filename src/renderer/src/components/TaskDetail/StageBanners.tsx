@@ -7,6 +7,7 @@ import { taskDisplayStatusLabel } from '../../labels'
 import { ui } from '../../ui/interaction-center'
 import { previewDirectory } from '../../ui/openWorkspacePreview'
 import { BackgroundWaitBanner } from '../task/BackgroundWaitBanner'
+import { permissionKey } from '../../../../shared/permission'
 import { PermissionPrompt } from '../task/PermissionPrompt'
 
 type TaskEventsState = ReturnType<typeof useTaskEvents>
@@ -51,7 +52,7 @@ export function StageBanners({
 
       {permission && (
         <div className="wb-approval-strip">
-          <PermissionPrompt permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
+          <PermissionPrompt key={permissionKey(permission)} permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
           {permissionCount > 1 && <div className="wb-approval-msg">还有 {permissionCount - 1} 条待审批</div>}
           {permissionError && <div className="wb-approval-msg is-err">{permissionError}</div>}
           {permissionNotice && <div className="wb-approval-msg">{permissionNotice}</div>}

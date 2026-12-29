@@ -21,6 +21,7 @@ import {
   isPlaybook,
   outputModeFromSelectValue,
   outputPairFromMode,
+  normalizePlaybookVariables,
   runStatusMeta,
   selectValueFromOutput,
   toPlaybookItem,
@@ -319,31 +320,7 @@ export function AutomationView(props: {
         ? { mode: 'interval', minutes: scheduleMinutes }
         : { mode: draft.scheduleMode, hour: draft.scheduleHour, minute: draft.scheduleMinute })
       : undefined
-    const cleanedVars = draft.kind === 'playbook'
-      ? (() => {
-        const seen = new Set<string>()
-        const out: NonNullable<Automation['variables']> = []
-        for (const v of draft.variables) {
-          const key = v.key.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)
-          if (!key || seen.has(key)) continue
-          seen.add(key)
-          const label = v.label.trim() || key
-          const defaultValue = v.defaultValue?.trim()
-          const placeholder = v.placeholder?.trim()
-          const options = v.options?.map((s) => s.trim()).filter(Boolean)
-          out.push({
-            key,
-            label,
-            ...(defaultValue ? { defaultValue } : {}),
-            ...(placeholder ? { placeholder } : {}),
-            ...(options?.length ? { options } : {}),
-            ...(v.required === true ? { required: true } : {})
-          })
-          if (out.length >= 20) break
-        }
-        return out
-      })()
-      : undefined
+    const cleanedVars = draft.kind === 'playbook' ? normalizePlaybookVariables(draft.variables) : undefined
 
     let succeeded = false
     try {

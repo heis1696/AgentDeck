@@ -1,6 +1,7 @@
 import type {
   AgentThinking,
   Automation,
+  AutomationKind,
   AutomationDryRunResult,
   AutomationOutputMode,
   AutomationRunRecord,
@@ -10,6 +11,53 @@ import type {
   PlaybookVariable
 } from '../../../../shared/types'
 import type { AgentInfo } from '../../api'
+
+export interface AutomationFormDraft {
+  editingId: string | null
+  kind: AutomationKind
+  name: string
+  description: string
+  prompt: string
+  workdir: string
+  agentId: string
+  thinking: AgentThinking | ''
+  scheduleMode: PatrolSchedule['mode']
+  scheduleMinutes: number
+  scheduleHour: number
+  scheduleMinute: number
+  missedPolicy: 'skip' | 'run_once'
+  changeGate: PatrolChangeGate
+  quotaGuard: 'off' | 'tier2' | 'tier3'
+  outputSelect: 'issue' | 'issue_on_alert' | 'run_only'
+  pinned: boolean
+  variables: PlaybookVariable[]
+  enabled: boolean
+}
+
+/** The preview and the submit payload must agree on normalized keys and the 20-variable cap. */
+export function normalizePlaybookVariables(variables: PlaybookVariable[]): PlaybookVariable[] {
+  const seen = new Set<string>()
+  const out: NonNullable<Automation['variables']> = []
+  for (const v of variables) {
+    const key = v.key.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    const label = v.label.trim() || key
+    const defaultValue = v.defaultValue?.trim()
+    const placeholder = v.placeholder?.trim()
+    const options = v.options?.map((s) => s.trim()).filter(Boolean)
+    out.push({
+      key,
+      label,
+      ...(defaultValue ? { defaultValue } : {}),
+      ...(placeholder ? { placeholder } : {}),
+      ...(options?.length ? { options } : {}),
+      ...(v.required === true ? { required: true } : {})
+    })
+    if (out.length >= 20) break
+  }
+  return out
+}
 
 export type SentencePart =
   | { kind: 'text'; text: string }

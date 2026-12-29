@@ -9,6 +9,7 @@ import type { DelegateCall } from '../../collab-types'
 import { waitForChildTasks } from '../../execution/child-wait'
 import { buildBorrowFeedbackPlan } from '../../execution/feedback-pipeline'
 import type { FeedbackReport } from '../../execution/feedback-store'
+import { feedbackDigest } from '../../execution/feedback-journal'
 import { runCondition, type RunClaim } from '../../execution/identity'
 import { waitTotalCapMs } from '../../execution/wait-policy'
 import { commitAllDetailed } from '../../git'
@@ -325,15 +326,17 @@ export class BorrowTurn {
     })
     const delivered = await pipeline.deliver({
       channel: 'borrow',
+      requestKey: feedbackDigest(rawCalls.map(call => [call.to, call.mode, call.prompt, call.reason])),
       boundaryText,
       reports: registeredReports,
       ...plan,
-      onAcknowledge: () => {
+      onCommitted: () => {
         runState.budget.borrowCount += freshApprovalCount
       }
     })
     if (!this.ports.isCurrentRun(claim)) return { handled: false, abandoned: true }
     if (!delivered.ok) throw turnErrorWithReason(delivered.error || '编外借调回灌回合失败', delivered.endReason)
+    if (delivered.deduplicated || delivered.recovered) return { handled: false }
     return {
       handled: true,
       response: delivered.response ?? '',

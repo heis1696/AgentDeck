@@ -37,6 +37,14 @@ import { runCondition, runIdentity, type RunClaim } from './identity'
 import type { MonitorManager } from './monitor'
 import { buildMonitorTaskEvent, MonitorEventThrottle, type MonitorEventProjectionInput } from './monitor-events'
 
+/** 可选 Claude 宿主进程注册表探针窄返回（仅表达主进程身份与存活证据，绝不代表子任务完成或进展） */
+export interface ClaudeHostProcessObservation {
+  trusted: boolean
+  hostLiveness: MonitorEventLiveness
+  providerInstanceId?: string
+  reason?: string
+}
+
 /**
  * 观察协调器端口：每个端口都是单个动作，不暴露任何 Map（窄端口注入，非「Context 袋」）。
  * emitHostMonitorEvent 是独立宿主写入口——绝不经过 onEvent、不续命看门狗、不触委派嗅探、不计工具。
@@ -54,6 +62,14 @@ export interface BackgroundObserverPorts {
   /** M6：进入 post-turn 后台等待时冻结回合看门狗（把唯一裁决权让给 background-task 监测器，彻底替代心跳续命），退出时恢复 */
   pauseWatchdog?(taskId: string, reason?: string): void
   resumeWatchdog?(taskId: string, reason?: string, runId?: string): void
+  /** 可选 Claude 宿主进程注册表（sessions/<pid>.json）探针（供宿主接线或测试注入；缺省仅消费适配器请求） */
+  claudeProcessProbe?: (ctx: {
+    taskId: string
+    runId: string
+    providerSessionId?: string
+    workdir?: string
+    signal?: AbortSignal
+  }) => Promise<ClaudeHostProcessObservation | null>
   /** 时钟注入（缺省 Date.now）；changeThrottleMs 覆盖 'changed' 相节流窗（缺省 5s） */
   now?: () => number
   changeThrottleMs?: number
@@ -73,6 +89,7 @@ interface ActiveBackgroundEntry {
   status?: string
   toolCallId?: string
   providerSessionId?: string
+  providerInstanceId?: string
   /** 首次登记所属回合 ID：后续 updated/terminal 仅在回合未切换时附带该 turnId，防 ZCode send() 切回合后错贴新回合 ID */
   registeredTurnId?: string
   liveness: MonitorEventLiveness
@@ -96,6 +113,7 @@ function entryFromObservation(
     ...(observation.status ? { status: observation.status } : {}),
     ...(observation.toolCallId ? { toolCallId: observation.toolCallId } : {}),
     ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
+    ...(observation.providerInstanceId ? { providerInstanceId: observation.providerInstanceId } : {}),
     ...(registeredTurnId ? { registeredTurnId } : {}),
     liveness: 'alive'
   }
@@ -447,6 +465,11 @@ export class BackgroundTaskObserver {
       ...(observation.cancellable !== undefined ? { cancellable: observation.cancellable } : {}),
       ...(observation.status ? { status: observation.status } : {}),
       ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
+      ...(observation.providerInstanceId
+        ? { providerInstanceId: observation.providerInstanceId }
+        : previous?.providerInstanceId
+          ? { providerInstanceId: previous.providerInstanceId }
+          : {}),
       liveness: 'alive'
     }
     table.set(observation.providerTaskId, entry)
@@ -670,7 +693,11 @@ export class BackgroundTaskObserver {
           ? `后台任务持续无新输出（停滞提醒，未自动取消）：${label}`
           : update.progress === 'quiet'
             ? `后台任务静默运行中（未自动取消）：${label}`
-            : `后台任务恢复进展：${label}`
+            : taskLiveness === 'unknown'
+              ? `后台任务进程证据不足（存活未知，未自动取消）：${label}`
+              : update.evidenceKind === 'target-query'
+                ? `后台任务宿主进程已关联（存活已核验，未自动取消）：${label}`
+                : `后台任务恢复进展：${label}`
         const turnId = resolveAttributedTurnId(item.taskId)
         this.emitMonitor(taskId, claim, {
           monitorId,
@@ -840,8 +867,33 @@ export class BackgroundTaskObserver {
     // 仅 enforce 模式（或无宿主模式开关的独立测试）向正式事件日志写裁决/阶段跃迁事件；
     // shadow/off 严禁向正式事件日志写入监测器裁决事件（§9）
     const emitFormalDecisions = !this.ports.monitorManager || this.ports.monitorManager.modeFor('background-task') === 'enforce'
+    const claudeProbe = this.backendOf(taskId) === 'claude' && !request.queryTask ? this.ports.claudeProcessProbe : undefined
+    const effectiveRequest: BackgroundWaitMonitorRequest = claudeProbe
+      ? {
+          ...request,
+          queryTask: async (providerTaskId, signal) => {
+            if (!this.ports.isCurrentRun(claim)) return null
+            const mem = this.active.get(taskId)?.get(runId)?.get(providerTaskId)
+            const task = this.ports.taskOf(taskId)
+            const obs = await claudeProbe({
+              taskId,
+              runId,
+              providerSessionId: mem?.providerSessionId ?? task?.sessionId,
+              workdir: task?.workdir,
+              signal
+            }).catch(() => null)
+            if (!this.ports.isCurrentRun(claim)) return null
+            if (obs && obs.trusted && obs.hostLiveness === 'alive') {
+              if (mem && obs.providerInstanceId) mem.providerInstanceId = obs.providerInstanceId
+              return { kind: 'output', status: 'started' }
+            }
+            if (mem) mem.providerInstanceId = undefined
+            return { kind: 'output', status: 'unknown' }
+          }
+        }
+      : request
     let wrappedController!: BackgroundWaitController
-    const rawController = openBackgroundWaitMonitor(request, {
+    const rawController = openBackgroundWaitMonitor(effectiveRequest, {
       manager: this.ports.monitorManager,
       identity: { taskId, runId, turnId: stamp.id },
       targetId: 'bg-wait',

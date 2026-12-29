@@ -1,31 +1,78 @@
 import { randomUUID } from 'node:crypto'
 import type { PermissionRequest } from '../shared/contracts'
-import { permissionDecision } from '../shared/permission'
+import { matchesPermissionDecision, type PermissionDecision, type PermissionReply, type PublishedPermission } from '../shared/permission-protocol'
+import { parsePermissionReply, permissionFingerprint, publishOption } from './permission-validation'
 
-type Decision = { optionId?: string; decision: 'allow' | 'deny' }
 export type WorkVersion = string | number
-type Pending = { taskId: string; workVersion: WorkVersion; request: PermissionRequest; resolve: (decision: Decision) => void; timer: NodeJS.Timeout; original: PermissionRequest; fingerprint: string }
+export interface PermissionScope {
+  runId: string
+  turnId: string
+  source: 'provider' | 'doom' | 'internal'
+  signal?: AbortSignal
+}
+
+type Pending = {
+  taskId: string
+  identity: string
+  workVersion: WorkVersion
+  request: PublishedPermission
+  original: PermissionRequest
+  fingerprint: string
+  scopeSignal?: AbortSignal
+  connectionSignal?: AbortSignal
+  cleanup(): void
+  resolve(decision: PermissionDecision): void
+  timer: NodeJS.Timeout
+}
 
 export class PermissionBroker {
   private pending = new Map<string, Pending>()
+  private identities = new Map<string, string>
+  // 同一连接同步替换同号请求时，适配器会在 ask 之前先撤销旧卡。仅保留本次调用栈内的提醒归属。
+  private readonly justRevoked = new Set<string>()
   private taskVersions = new Map<string, WorkVersion>()
   private closed = false
 
   constructor(
-    private readonly onRequest: (taskId: string, request: PermissionRequest) => void,
+    private readonly onRequest: (taskId: string, request: PublishedPermission) => void,
     /** 固定毫秒数或实时读取设置的取值函数（每次 ask 时取当前值，改设置无需重启） */
     private readonly timeoutMs: number | (() => number) = 5 * 60 * 1000,
     private readonly getWorkVersion?: (taskId: string) => WorkVersion | undefined,
-    private readonly requireToken = false,
-    private readonly onAnswer?: (id: string, request: PermissionRequest, decision: 'allow' | 'deny') => void
+    private readonly onAnswer?: (id: string, request: PermissionRequest, decision: PermissionDecision['decision']) => void,
+    private readonly onFirstPending?: (taskId: string) => void
   ) {}
 
   private timeout(): number {
     return typeof this.timeoutMs === 'function' ? this.timeoutMs() : this.timeoutMs
   }
 
-  pendingFor(taskId: string): PermissionRequest[] {
+  pendingFor(taskId: string): PublishedPermission[] {
     return [...this.pending.values()].filter((pending) => pending.taskId === taskId).map((pending) => structuredClone(pending.request))
+  }
+
+  pendingAll(): Array<{ taskId: string; request: PublishedPermission }> {
+    const snapshot: Array<{ taskId: string; request: PublishedPermission }> = []
+    const now = Date.now()
+    for (const [key, pending] of this.pending) {
+      if (pending.request.expiresAt <= now) {
+        this.settle(key, pending, { decision: 'deny' }, 'expired')
+      } else if (pending.scopeSignal?.aborted || pending.connectionSignal?.aborted) {
+        this.settle(key, pending, { decision: 'deny' }, 'cancelled')
+      } else if (!this.isCurrent(pending)) {
+        this.settle(key, pending, { decision: 'deny' }, 'invalidated')
+      } else if (this.pending.get(key) === pending) {
+        snapshot.push({ taskId: pending.taskId, request: structuredClone(pending.request) })
+      }
+    }
+    return snapshot
+  }
+
+  private isCurrent(pending: Pending): boolean {
+    try {
+      const current = this.getWorkVersion ? this.getWorkVersion(pending.taskId) : this.taskVersions.get(pending.taskId)
+      return current === pending.workVersion && pending.original.connectionSignal === pending.connectionSignal &&
+        !pending.connectionSignal?.aborted && !pending.scopeSignal?.aborted && permissionFingerprint(pending.original) === pending.fingerprint
+    } catch { return false }
   }
 
   /** Refresh only tasks with pending requests; never traverse tasks when idle. */
@@ -37,17 +84,20 @@ export class PermissionBroker {
     }
   }
 
-  private publish(taskId: string, request: PermissionRequest) {
+  private publish(taskId: string, request: PublishedPermission) {
     try { this.onRequest(taskId, request) }
     catch { /* A missing renderer can recover pending requests through the snapshot API. */ }
   }
 
-  private settle(key: string, pending: Pending, decision: Decision, resolution: NonNullable<PermissionRequest['resolution']>) {
+  private settle(key: string, pending: Pending, decision: PermissionDecision, resolution: NonNullable<PublishedPermission['resolution']>) {
+    if (this.pending.get(key) !== pending) return
+    this.pending.delete(key)
+    this.identities.delete(pending.identity)
     clearTimeout(pending.timer)
-    if (this.pending.get(key) === pending) this.pending.delete(key)
+    pending.cleanup()
     pending.resolve(decision)
     // Finish replacement/cancellation before observers can reenter the broker.
-    queueMicrotask(() => this.publish(pending.taskId, { ...pending.request, resolution }))
+    queueMicrotask(() => this.publish(pending.taskId, structuredClone({ ...pending.request, resolution })))
   }
 
   /** Update the current content version and invalidate older pending requests. */
@@ -75,68 +125,94 @@ export class PermissionBroker {
     }
   }
 
-  ask(taskId: string, request: PermissionRequest, workVersion?: WorkVersion): Promise<Decision> {
-    if (this.closed) return Promise.resolve({ decision: 'deny' })
-    const key = String(request.requestId)
+  ask(taskId: string, request: PermissionRequest, workVersion?: WorkVersion,
+    scope: PermissionScope = { runId: '', turnId: '', source: 'internal' }): Promise<PermissionDecision> {
+    const deny = (): Promise<PermissionDecision> => Promise.resolve({ decision: 'deny' })
+    const { requestId, connectionId, connectionSignal, toolName, reason, riskLevel, input } = request
+    if (this.closed || scope.signal?.aborted || connectionSignal?.aborted) return deny()
+    if (connectionSignal !== undefined && !(connectionSignal instanceof AbortSignal)) return deny()
+    if (!(typeof requestId === 'string' || Number.isFinite(requestId)) ||
+      (connectionId !== undefined && (typeof connectionId !== 'string' || !connectionId.trim()))) return deny()
+    // JSON tuples preserve numeric IDs and delimiters. Internal approvals have their own namespace.
+    const identity = JSON.stringify([taskId, scope.runId, scope.turnId, scope.source, connectionId, requestId])
     const snapshot = workVersion ?? request.workVersion ?? this.getWorkVersion?.(taskId) ?? this.taskVersions.get(taskId) ?? '0'
     this.setWorkVersion(taskId, snapshot)
-    const previous = this.pending.get(key)
-    if (previous) {
-      // Request ids are provider-scoped in practice. Reusing one across tasks
-      // is ambiguous to the legacy IPC response (which carries only the id),
-      // so fail closed instead of allowing a stale response to authorize the
-      // other task. Same-task replacements retain the historical behavior.
-      if (previous.taskId !== taskId) {
-        this.settle(key, previous, { decision: 'deny' }, 'invalidated')
-        return Promise.resolve({ decision: 'deny' })
-      }
-      this.settle(key, previous, { decision: 'deny' }, 'invalidated')
-    }
+    const firstPending = this.onFirstPending && !this.justRevoked.has(identity) && ![...this.pending.values()].some(entry => entry.taskId === taskId)
+    const previousId = this.identities.get(identity)
+    const previous = previousId && this.pending.get(previousId)
+    if (previous) this.settle(previous.request.brokerId, previous, { decision: 'deny' }, 'invalidated')
+
     let fingerprint: string
-    let copy: PermissionRequest
-    try { fingerprint = JSON.stringify(request); copy = structuredClone(request) }
-    catch { return Promise.resolve({ decision: 'deny' }) }
-    return new Promise((resolve) => {
+    let published: PublishedPermission
+    const timeout = this.timeout()
+    try {
+      if (![toolName, reason, riskLevel].every(field => typeof field === 'string')) return deny()
+      fingerprint = permissionFingerprint(request)
+      if (new Set(request.options.map(option => option.optionId)).size !== request.options.length) return deny()
+      const options = request.options.map(publishOption).filter(option => option !== undefined)
+      if (request.options.length && !options.length) return deny()
       const requestedAt = Date.now()
-      const timeout = this.timeout()
-      const published = { ...copy, workVersion: snapshot, requestedAt, expiresAt: requestedAt + timeout, requestToken: randomUUID(), resolution: undefined }
-      const timer = setTimeout(() => {
-        const pending = this.pending.get(key)
-        if (pending?.request === published) this.settle(key, pending, { decision: 'deny' }, 'expired')
-      }, timeout)
-      this.pending.set(key, { taskId, workVersion: snapshot, request: published, original: request, fingerprint, resolve, timer })
+      published = {
+        brokerId: randomUUID(), requestToken: randomUUID(), requestedAt, expiresAt: requestedAt + timeout,
+        toolName, reason, riskLevel, ...(input !== undefined ? { input: structuredClone(input) } : {}), options
+      }
+    } catch { return deny() }
+
+    return new Promise(resolve => {
+      const key = published.brokerId
+      const cancel = () => {
+        if (connectionSignal?.aborted) {
+          this.justRevoked.add(identity)
+          queueMicrotask(() => this.justRevoked.delete(identity))
+        }
+        this.settle(key, pending, { decision: 'deny' }, 'cancelled')
+      }
+      const signals = new Set([scope.signal, connectionSignal])
+      const pending: Pending = {
+        taskId, identity, workVersion: snapshot, request: published, original: request, fingerprint,
+        scopeSignal: scope.signal, connectionSignal, resolve,
+        timer: setTimeout(() => this.settle(key, pending, { decision: 'deny' }, 'expired'), timeout),
+        cleanup: () => { for (const signal of signals) signal?.removeEventListener('abort', cancel) }
+      }
+      this.pending.set(key, pending)
+      this.identities.set(identity, key)
+      for (const signal of signals) {
+        if (signal?.aborted) return cancel()
+        signal?.addEventListener('abort', cancel, { once: true })
+      }
       this.publish(taskId, structuredClone(published))
+      if (firstPending && this.pending.get(key) === pending) {
+        try { this.onFirstPending?.(taskId) } catch { /* 通知不可用时仍可在任务详情审批 */ }
+      }
     })
   }
 
-  resolve(requestId: string | number, optionId: string, decision: 'allow' | 'deny', workVersion?: WorkVersion, requestToken?: string) {
-    const key = String(requestId)
-    const pending = this.pending.get(key)
-    if (!pending) return { ok: false, error: '请求不存在或已超时' }
-    if (this.requireToken && decision === 'allow' && !requestToken) {
-      this.settle(key, pending, { decision: 'deny' }, 'invalidated')
-      return { ok: false, error: '权限请求已更新，请重新选择' }
-    }
-    if (requestToken !== undefined && requestToken !== pending.request.requestToken) return { ok: false, error: '权限请求已更新，请重新选择' }
-    if (pending.request.expiresAt! <= Date.now()) {
-      this.settle(key, pending, { decision: 'deny' }, 'expired')
+  resolve(reply: PermissionReply) {
+    const invalid = { ok: false, error: '权限响应无效' }
+    if (arguments.length !== 1) return invalid
+    let parsed: PermissionReply
+    try { parsed = parsePermissionReply(reply) } catch { return invalid }
+    const { brokerId, requestToken, decision } = parsed
+    const pending = this.pending.get(brokerId)
+    if (!pending || requestToken !== pending.request.requestToken) return invalid
+    if (pending.request.expiresAt <= Date.now()) {
+      this.settle(brokerId, pending, { decision: 'deny' }, 'expired')
       return { ok: false, error: '权限请求已超时并拒绝' }
     }
-    let unchanged = false
-    try { unchanged = JSON.stringify(pending.original) === pending.fingerprint } catch { /* reject */ }
-    if (!unchanged) {
-      this.settle(key, pending, { decision: 'deny' }, 'invalidated')
-      return { ok: false, error: '权限请求内容已更改，请重新选择' }
+    if (!this.isCurrent(pending)) {
+      this.settle(brokerId, pending, { decision: 'deny' }, 'invalidated')
+      return { ok: false, error: '权限请求已失效，请重新选择' }
     }
-    const current = this.getWorkVersion?.(pending.taskId) ?? this.taskVersions.get(pending.taskId) ?? pending.workVersion
-    if ((workVersion !== undefined && workVersion !== pending.workVersion) || current !== pending.workVersion) {
-      this.settle(key, pending, { decision: 'deny' }, 'invalidated')
-      return { ok: false, error: '权限请求已因任务内容变化失效' }
+    try {
+      if (!matchesPermissionDecision(pending.original.options, decision) ||
+        !matchesPermissionDecision(pending.request.options, decision)) return invalid
+    } catch {
+      this.settle(brokerId, pending, { decision: 'deny' }, 'invalidated')
+      return invalid
     }
-    const option = pending.request.options.find((item) => item.optionId === optionId && permissionDecision(item.response.decision) === decision)
-    if (decision === 'allow' && !option) return { ok: false, error: '授权选项无效，请重新选择' }
-    this.settle(key, pending, { ...(option ? { optionId } : {}), decision }, 'answered')
-    this.onAnswer?.(pending.taskId, pending.request, decision)
+    if (this.pending.get(brokerId) !== pending) return invalid
+    this.settle(brokerId, pending, decision, 'answered')
+    this.onAnswer?.(pending.taskId, pending.original, decision.decision)
     return { ok: true }
   }
 

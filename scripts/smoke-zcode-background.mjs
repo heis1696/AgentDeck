@@ -67,6 +67,8 @@ const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zbg-'))
 //                          回调晚于窗口（+1120ms > 窗口 800ms）→ 窗口到点先转正式等待态再接回调
 //   bg-late-window-expire: 首回合段同上 → telemetry 终态后窗口内无任何登记也无回调 → 到点按原结果收尾
 //   bg-fail-no-window    : 首回合段同上 → telemetry turn.terminal failed → 不开窗立即收口
+fs.mkdirSync(path.join(workdir, 'provider'), { recursive: true })
+fs.copyFileSync(path.join(path.dirname(fixture), 'provider', 'zcode-builtin.json'), path.join(workdir, 'provider', 'zcode-builtin.json'))
 const lateRegFixture = path.join(workdir, 'fake-zcode-late-reg.mjs')
 fs.writeFileSync(lateRegFixture, `
 import readline from 'node:readline'

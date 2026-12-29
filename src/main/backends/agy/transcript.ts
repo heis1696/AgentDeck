@@ -78,6 +78,7 @@ export function createAgyTranscriptState(
 
       let sawNewProgress = false
       for (const r of fresh) {
+        if (settlement.settled) return
         state.transcriptCursorStep = Math.max(state.transcriptCursorStep, r.stepIndex)
 
         if (r.type === 'GENERIC' && r.status === 'RUNNING') {

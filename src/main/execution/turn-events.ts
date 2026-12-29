@@ -15,16 +15,18 @@
 // - I2.5 接受即恢复边界：STAGED_BATCH_ID_PREFIX 暂存批身份，合并判定放行暂存身份。
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import type { BackendRuntimeHint } from '../../shared/runtime-status'
-import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation, TaskStore } from '../store'
 import { classifyRelayTool, createRelayToolObserver, findRelayAction, reserveRelayAction, verifyRelayAction } from '../relay-actions'
 import { openPredictionReceiver } from '../composer-prediction/inbox'
 import { createCheckpointEditObserver } from '../checkpoint-code-observer'
 import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest, TurnMonitorController, TurnMonitorRequest } from '../backends/types'
+import type { PermissionDecision } from '../../shared/permission-protocol'
+import type { PermissionScope } from '../permission-broker'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
 import { isAgentDeckMcpToolName } from '../mcp-delegation-server/tool-names'
 import { runCondition, type RunClaim } from './identity'
+import { contextUsageUpdate } from './context-history'
 import type { RuntimeStatusTracker } from './runtime-status'
 import type { SessionTurnRouter } from './session-turn-router'
 import type { TurnEventsRequest } from './execution-kernel'
@@ -104,11 +106,11 @@ export interface TurnEventsPorts {
   onTurnMonitorStart?(taskId: string, request: TurnMonitorRequest, claim: RunClaim, stamp: BackendTurnStamp): TurnMonitorController | undefined
   // ── runner 编排回调（业务裁决留在 runner，经端口回调）
   sniffDelegates(taskId: string, delta?: string): void
-  observeToolCall(taskId: string, event: RunnerEvent, claim: RunClaim): void
+  observeToolCall(taskId: string, event: RunnerEvent, claim: RunClaim, scope: PermissionScope): void
   pushEvent(taskId: string, e: TaskEvent): void
   onTaskEvent?(taskId: string, event: RunnerEvent): void
   pushTask(taskId: string): void
-  askPermission(taskId: string, req: PermissionRequest): Promise<{ optionId?: string; decision: 'allow' | 'deny' }>
+  askPermission(taskId: string, req: PermissionRequest, scope: PermissionScope): Promise<PermissionDecision>
   // ── M3 可见性窄端口（缺省时保留原有默认行为，直接消费本工厂的旧 smoke 零回归）：
   //    结构化监测信号交后台任务观察协调器；后台等待快照与回合终态清扫可被接管。
   //    onMonitorSignal 绝不续命看门狗、不触委派嗅探、不计工具（I05 硬红线）。
@@ -161,6 +163,9 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     }
     let eventSequence = 0
     let terminalStarted = false
+    const permissions = new AbortController()
+    const scope: PermissionScope = { runId: claim.runId, turnId: stamp.id, source: 'provider', signal: permissions.signal }
+    onRevokeRegister?.(() => permissions.abort())
     let persistenceProblem = ''
     /** 本回合已触发的后台等待结构化退场原因：即使紧随其后的事件落盘/批提交失败也必须独立保留，防止 runner 走 closeSession 树杀后台子进程或自动重试 */
     let bgWaitEndReason: BackendTurnEndReason | undefined
@@ -257,7 +262,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           try {
             deps.touchWatchdog(taskId)
             if (event.kind === 'text') deps.sniffDelegates(taskId, event.text)
-            if (event.kind === 'tool') deps.observeToolCall(taskId, event, claim)
+            if (event.kind === 'tool' && !permissions.signal.aborted) deps.observeToolCall(taskId, event, claim, scope)
             deps.onTaskEvent?.(taskId, event)
             deps.pushEvent(taskId, full[index])
           } catch (error) {
@@ -339,6 +344,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // is flushed synchronously by onTurnEnd below.
         if (!batcher.add(e) && !deps.isShuttingDown() && !terminalStarted && durableActive(e.kind)) {
           terminalStarted = true
+          permissions.abort()
           relayObserver?.dispose()
           checkpointObserver.dispose()
           deps.revoke(batcher)
@@ -385,6 +391,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       onTurnEnd: (r: BackendTurnResult) => {
         if (terminalStarted) return
         terminalStarted = true
+        permissions.abort()
         relayObserver?.dispose()
         checkpointObserver.dispose()
         releaseTurnMonitors('disposed')
@@ -499,12 +506,11 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           }
         : undefined,
       onContextUsage: (patch: ContextUsagePatch) => {
-        if (!active()) return
+        if (!active() || permissions.signal.aborted) return
         const task = deps.taskOf(taskId)
         if (!task) return
-        const next = mergeContextUsage(task.contextUsage, patch, { backend: task.backend })
-        if (sameContextUsage(task.contextUsage, next)) return
-        if (!deps.updateIf(taskId, runCondition(claim), { contextUsage: next })) return
+        const update = contextUsageUpdate(task, claim.runId, stamp.id, patch)
+        if (!update || !deps.updateIf(taskId, runCondition(claim), update)) return
         deps.pushTask(taskId)
       },
       onRuntimeHint: (hint: BackendRuntimeHint) => {
@@ -513,7 +519,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         deps.runtimeStatus?.noteBackendHint(taskId, hint, claim.runId)
       },
       onPermission: async (req: PermissionRequest) => {
-        if (!durableActive()) return { decision: 'deny' as const }
+        if (permissions.signal.aborted || req.connectionSignal?.aborted || !durableActive()) return { decision: 'deny' as const }
         const relayKey = deps.relayStore ? classifyRelayTool(req.toolName, req.input) : undefined
         let relayWorkVersion: string | null | undefined
         if (relayKey && deps.relayStore) {
@@ -535,13 +541,14 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           })
         }
         try {
-          const choice = await deps.askPermission(taskId, req)
-          if (choice.decision !== 'allow' || !relayKey || !deps.relayStore) return choice
-          if (!durableActive()) return { decision: 'deny' as const }
+          const choice = await deps.askPermission(taskId, req, scope)
+          if (choice.decision === 'deny') return choice
+          if (permissions.signal.aborted || req.connectionSignal?.aborted || !durableActive()) return { decision: 'deny' as const }
+          if (choice.decision === 'answer' || choice.decision === 'leave' || !relayKey || !deps.relayStore) return choice
           try {
             const reserved = reserveRelayAction(deps.relayStore, claim, relayKey, relayWorkVersion)
             if (!reserved.ok) return { decision: 'deny' as const }
-            if (!durableActive()) {
+            if (permissions.signal.aborted || req.connectionSignal?.aborted || !durableActive()) {
               verifyRelayAction(deps.relayStore, taskId, reserved.action.id, { outcome: 'not_executed' })
               return { decision: 'deny' as const }
             }

@@ -1,13 +1,19 @@
 // 单次续聊的数据类型。
 import type { RecoveryHandoffTicket } from '../../../shared/dispatch-identity'
-import type { Task, ThinkingLevel, ThinkingSource } from '../../../shared/types'
+import type { ExecutionOwner, PendingFollowUp, Task, TaskEvent, ThinkingLevel, ThinkingSource } from '../../../shared/types'
 import type { IpcResultCode } from '../../../shared/contracts'
 import type { AgentBackend, BackendTurnEndReason } from '../../backends/types'
 import type { RunFeedbackState } from '../../execution/feedback-store'
 import type { RunClaim } from '../../execution/identity'
 import type { TurnHostContext } from '../turn-host'
 
-export type FollowUpOptions = { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }
+export interface PendingAttempt {
+  taskId: string
+  item: PendingFollowUp & { attemptId: string; fingerprint: string; owner: ExecutionOwner }
+  guard(task: Task, list: Task[]): boolean
+}
+
+export type FollowUpOptions = { pendingAttempt?: PendingAttempt; relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }
 
 export type FollowUpInternalOptions = { supersededPreviousRun?: boolean }
 
@@ -30,6 +36,7 @@ export interface AdmittedFollowUp {
 /** 认领成功后定型 */
 export interface ClaimedFollowUp extends AdmittedFollowUp {
   readonly claim: RunClaim
+  readonly userEvent?: TaskEvent | null
   readonly runFeedbackState: RunFeedbackState
   readonly reservedTicket: RecoveryHandoffTicket | null
 }

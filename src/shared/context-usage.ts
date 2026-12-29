@@ -58,6 +58,8 @@ export type ContextUsagePatch = Partial<Omit<TaskContextUsage, 'updatedAt'>> & {
   updatedAt?: number
   /** 显式标记本条上报对应一次上下文压缩事件（触发 compactions + 1 与 lastCompactedAt 更新） */
   compactEvent?: boolean
+  /** A result total may backfill the live gauge but is not a per-request measurement. */
+  aggregateFallback?: boolean
 }
 
 /** 主动触发会话原生压缩的统一回执 */

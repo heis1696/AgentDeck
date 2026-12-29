@@ -1,0 +1,60 @@
+[
+  {
+    "name": "Claude model usage counts each token once",
+    "backend": "claude",
+    "samples": [{
+      "claudeVersion": "2.1.277",
+      "costUsd": 1.25,
+      "modelUsage": {
+        "model-a": {"inputTokens": 50, "cacheReadInputTokens": 30, "cacheCreationInputTokens": 20, "outputTokens": 40, "thinkingTokens": 10, "costUsd": 1.25}
+      }
+    }],
+    "totals": {"totalTokens": 140, "freshInput": 50, "cacheRead": 30, "cacheWrite": 20, "visibleOutput": 30, "reasoning": 10, "cacheInputTokens": 100, "tasksWithCost": 1, "costUsd": 1.25},
+    "legend": ["50", "30", "20", "30", "10"],
+    "cost": "$1.25",
+    "cache": "30.0%",
+    "model": "model-a"
+  },
+  {
+    "name": "Codex cumulative snapshots include read and reasoning",
+    "backend": "codex",
+    "samples": [
+      {"inputTokens": 50, "cached_input_tokens": 10, "outputTokens": 20, "reasoningTokens": 5},
+      {"inputTokens": 100, "cached_input_tokens": 25, "outputTokens": 40, "reasoningTokens": 15}
+    ],
+    "totals": {"totalTokens": 140, "freshInput": 75, "cacheRead": 25, "visibleOutput": 25, "reasoning": 15, "cacheInputTokens": 100, "tasksWithCost": 0, "costUsd": 0},
+    "absent": ["cacheWrite"],
+    "legend": ["75", "25", "25", "15"],
+    "cost": "未知",
+    "cache": "25.0%"
+  },
+  {
+    "name": "OpenCode reports separate reasoning and real zero cost",
+    "backend": "opencode",
+    "samples": [{"inputTokens": 20, "cacheReadTokens": 0, "outputTokens": 9, "reasoningTokens": 4, "costUsd": 0}],
+    "totals": {"totalTokens": 33, "freshInput": 20, "cacheRead": 0, "visibleOutput": 9, "reasoning": 4, "cacheInputTokens": 20, "tasksWithCost": 1, "costUsd": 0},
+    "legend": ["20", "9", "4"],
+    "cost": "$0.00",
+    "cache": "0.0%"
+  },
+  {
+    "name": "legacy total without breakdown",
+    "backend": "codex",
+    "samples": [{"totalTokens": 90}],
+    "totals": {"totalTokens": 90, "tasksWithCost": 0},
+    "absent": ["freshInput", "cacheRead", "cacheWrite", "visibleOutput", "reasoning", "cacheInputTokens"],
+    "legend": [],
+    "cost": "未知",
+    "cache": null
+  },
+  {
+    "name": "invalid counters and negative cost",
+    "backend": "codex",
+    "samples": [{"inputTokens": -1, "outputTokens": "3", "costUsd": -1}],
+    "totals": {"totalTokens": 0, "tasksWithCost": 0, "tasksWithTokens": 0},
+    "absent": ["freshInput", "visibleOutput", "cacheInputTokens"],
+    "legend": [],
+    "cost": "未知",
+    "cache": null
+  }
+]

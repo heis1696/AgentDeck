@@ -21,13 +21,16 @@
 //   node scripts/architecture-check.mjs --baseline       # 生成/刷新基线快照（过渡台账）
 //   node scripts/architecture-check.mjs --check-baseline # 只报「基线之外的新增」（过渡门禁）
 //   node scripts/architecture-check.mjs --json           # 机器可读输出
+//   node scripts/architecture-check.mjs --base <ref>     # 对比指定本地提交的结构台账（默认 main）
 //
 // 基线不是永久豁免：存量越界按批次还清后重跑 --baseline 收缩；约定见 docs/ARCHITECTURE.md §14。
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { comparePlatformBaseline, isPlatformTest, PLATFORM_BASELINE, scanPlatformBoundaries } from './lib/platform-boundaries.mjs';
 import { lineOfAt, lineStarts, maskTs, parseJsonc } from './lib/source-mask.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -175,8 +178,13 @@ function typeOnlyIndexes(masked) {
   return (index) => spans.some(([from, to]) => index >= from && index < to);
 }
 
-function scanModule(file, ctx, list) {
+function scanModule(file, ctx, list, platform) {
   const raw = readFileSync(abs(file), 'utf8');
+  // Old Vite builds left ignored bundles under the renderer root. They are
+  // generated copies of modules already scanned and carry machine-local paths.
+  if (!file.startsWith('src/renderer/out/renderer/assets/')) {
+    for (const hit of scanPlatformBoundaries(file, raw)) platform.push(hit);
+  }
   const lines = raw.split(/\r?\n/);
   const { masked, inString } = maskTs(raw);
   const starts = lineStarts(masked);
@@ -273,26 +281,136 @@ function findCycles(graph) {
   return cycles;
 }
 
-function checkStructure(ctx, list) {
-  let baseline;
-  try {
-    baseline = JSON.parse(readFileSync(abs(STRUCTURE_FILE), 'utf8'));
-  } catch (err) {
-    console.error(`✗ 结构基线读取失败（${STRUCTURE_FILE}）：${err.message}`);
-    process.exit(1);
-  }
-  const { defaultMaxLines, maxLines, runtimeCycleFiles } = baseline;
+function checkRuntimeCycles(graph, runtimeCycleFiles, list) {
   const known = new Set(runtimeCycleFiles);
-  for (const members of findCycles(ctx.graph)) {
+  for (const members of findCycles(graph)) {
     for (const file of members.filter((f) => !known.has(f))) {
       list.push({ rule: 'runtime-cycle', file, line: 1, spec: 'cycle', note: `环成员：${members.join('、')}`, text: '' });
     }
   }
-  for (const [file, count] of ctx.lines) {
-    if (file.startsWith(`${SCAN_ROOT}/renderer/out/`)) continue; // 构建产物
-    const limit = maxLines[file] ?? defaultMaxLines;
-    if (count > limit) list.push({ rule: 'file-growth', file, line: count, spec: 'lines', note: `${count} 行，上限 ${limit}`, text: '' });
+}
+
+// Keep this policy with the CLI so standalone copies of the architecture checker use the same gate.
+function parseStructure(raw) {
+  const baseline = JSON.parse(raw);
+  const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isLimit = (value) => Number.isSafeInteger(value) && value > 0;
+  if (!isLimit(baseline?.defaultMaxLines)) throw new Error('defaultMaxLines 必须是正整数');
+  if (!isRecord(baseline.maxLines)) throw new Error('maxLines 必须是对象');
+  for (const [file, limit] of Object.entries(baseline.maxLines)) {
+    if (!isLimit(limit)) throw new Error(`maxLines[${JSON.stringify(file)}] 必须是正整数`);
   }
+  if (baseline.runtimeCycleFiles !== undefined && !Array.isArray(baseline.runtimeCycleFiles)) {
+    throw new Error('runtimeCycleFiles 必须是数组');
+  }
+  return baseline;
+}
+
+function readStructureBase(baseRef) {
+  const ref = baseRef ?? 'refs/heads/main';
+  if (!existsSync(abs('.git'))) {
+    if (baseRef !== undefined) throw new Error('当前目录没有 Git 工作树');
+    return { status: 'unavailable', reason: 'no-git-worktree' };
+  }
+
+  const git = (...args) => {
+    const result = spawnSync('git', args, {
+      cwd: root, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
+    });
+    if (result.error) throw result.error;
+    if (result.status === null) throw new Error(`Git ${args[0]} 已中断`);
+    return result;
+  };
+  const output = (result, message) => {
+    if (result.status !== 0) throw new Error(`${message}${result.stderr.trim() ? `：${result.stderr.trim()}` : ''}`);
+    return result.stdout.trim();
+  };
+
+  if (baseRef === undefined) {
+    const result = git('show-ref', '--verify', '--quiet', ref);
+    if (result.status === 1 && !result.stderr.trim()) return { status: 'unavailable', reason: 'missing-local-main' };
+    output(result, '无法检查本地 main');
+  }
+  const revision = output(git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`), '无法解析基准提交');
+  const raw = output(git('cat-file', 'blob', `${revision}:${STRUCTURE_FILE}`), `基准提交无法读取 ${STRUCTURE_FILE}`);
+  return { status: 'compared', baseline: parseStructure(raw) };
+}
+
+function fileGrowthHit(file, spec, note, line = 1) {
+  return { rule: 'file-growth', file, line, spec, note, text: '' };
+}
+
+function compareMaxLines(current, base, list) {
+  const report = (spec, note) => list.push(fileGrowthHit(STRUCTURE_FILE, spec, note));
+  if (current.defaultMaxLines > base.defaultMaxLines) {
+    report('defaultMaxLines', `默认上限从 ${base.defaultMaxLines} 提高到 ${current.defaultMaxLines}，请恢复至 ${base.defaultMaxLines} 或更低`);
+  }
+  for (const [file, limit] of Object.entries(current.maxLines)) {
+    if (!Object.hasOwn(base.maxLines, file)) report(file, `新增逐文件上限 ${limit}，请移除条目`);
+    else if (limit > base.maxLines[file]) report(file, `上限从 ${base.maxLines[file]} 提高到 ${limit}，请恢复至 ${base.maxLines[file]} 或更低`);
+  }
+  for (const [file, limit] of Object.entries(base.maxLines)) {
+    if (!Object.hasOwn(current.maxLines, file) && current.defaultMaxLines > limit) {
+      report(file, `移除条目会使上限从 ${limit} 提高到 ${current.defaultMaxLines}，请保留条目或将默认上限降至 ${limit} 或更低`);
+    }
+  }
+}
+
+const isGrowthArtifact = (file) => file.startsWith(`${SCAN_ROOT}/renderer/out/`);
+
+function checkFileGrowth(lines, baseline, base, list) {
+  const { defaultMaxLines, maxLines } = baseline;
+  for (const [file, count] of lines) {
+    if (isGrowthArtifact(file)) continue;
+    const limit = Object.hasOwn(maxLines, file) ? maxLines[file] : defaultMaxLines;
+    if (count > limit) list.push(fileGrowthHit(file, 'lines', `${count} 行，上限 ${limit}`, count));
+  }
+
+  const suggestions = [];
+  for (const [file, currentLimit] of Object.entries(maxLines).sort(([a], [b]) => a.localeCompare(b))) {
+    if (isGrowthArtifact(file)) continue;
+    const currentLines = lines.get(file) ?? null;
+    const baseLimit = base ? (Object.hasOwn(base.maxLines, file) ? base.maxLines[file] : base.defaultMaxLines) : currentLimit;
+    const removeWhenDefaultAtMost = Math.min(currentLimit, baseLimit);
+    const canRemove = defaultMaxLines <= removeWhenDefaultAtMost;
+    if (canRemove && (currentLines === null || currentLines <= defaultMaxLines)) {
+      const reason = currentLines === null ? 'file-deleted' : 'within-default';
+      suggestions.push({ file, action: 'remove', reason, currentLines, currentLimit, suggestedLimit: null });
+    } else if (currentLines === null) {
+      suggestions.push({ file, action: 'retain', reason: 'file-deleted', currentLines, currentLimit, removeWhenDefaultAtMost });
+    } else if (currentLines < currentLimit && currentLines <= baseLimit) {
+      suggestions.push({ file, action: 'lower', reason: 'below-limit', currentLines, currentLimit, suggestedLimit: currentLines });
+    }
+  }
+  return suggestions;
+}
+
+function checkStructure(ctx, list, baseRef) {
+  const ref = baseRef ?? 'main';
+  const report = { file: STRUCTURE_FILE, comparison: { ref }, suggestions: [] };
+  let base;
+  try {
+    const { baseline, ...comparison } = readStructureBase(baseRef);
+    base = baseline;
+    Object.assign(report.comparison, comparison);
+  } catch (error) {
+    report.comparison.status = 'error';
+    list.push(fileGrowthHit(STRUCTURE_FILE, 'base', `结构基准 ${ref} 读取失败：${error.message}`));
+  }
+
+  let current;
+  try {
+    current = parseStructure(readFileSync(abs(STRUCTURE_FILE), 'utf8'));
+  } catch (error) {
+    list.push(fileGrowthHit(STRUCTURE_FILE, 'structure-baseline', `结构基线读取失败：${error.message}`));
+    return report;
+  }
+  checkRuntimeCycles(ctx.graph, current.runtimeCycleFiles, list);
+  if (base) compareMaxLines(current, base, list);
+  report.defaultMaxLines = current.defaultMaxLines;
+  report.suggestions = checkFileGrowth(ctx.lines, current, base, list);
+  return report;
 }
 
 /** vite 配了 alias 却不在 tsconfig 建模 → 依赖检查有盲区，必须显式失败 */
@@ -342,14 +460,7 @@ function readBaseline() {
   }
 }
 
-function writeBaseline(hits, stats, previous) {
-  // 配置级盲区（别名没建模）不得进基线：基线是「存量代码债」台账，不是「检查器暂时看不见」的遮羞布
-  const configBlindSpots = hits.filter((h) => h.rule === 'alias-not-modeled');
-  if (configBlindSpots.length) {
-    console.error('✗ 拒绝写入基线：alias-not-modeled 属检查器配置盲区，必须先同步别名建模，不能记进台账当豁免');
-    for (const h of configBlindSpots) console.error(`  ${h.file}:${h.line}  ${h.note}`);
-    process.exit(1);
-  }
+function writeBaseline(hits, stats, previous, quiet) {
   const byRule = {};
   for (const hit of hits) byRule[hit.rule] = (byRule[hit.rule] || 0) + 1;
   const entries = hits.map((h) => ({ key: h.key, rule: h.rule, file: h.file, line: h.line, spec: h.spec, note: h.note, text: h.text }));
@@ -365,6 +476,7 @@ function writeBaseline(hits, stats, previous) {
   };
   mkdirSync(dirname(abs(BASELINE_FILE)), { recursive: true });
   writeFileSync(abs(BASELINE_FILE), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  if (quiet) return;
   const before = previous ? previous.entries.length : null;
   const delta = before === null ? '（首次生成）' : `（上一版 ${before} 条 → ${before - entries.length >= 0 ? '还清' : '新增'} ${Math.abs(before - entries.length)} 条）`;
   console.log(`✓ 基线已写入 ${BASELINE_FILE}：${entries.length} 条${delta}`);
@@ -380,13 +492,19 @@ function fail(message) {
 
 function parseArgs(argv) {
   const opts = { mode: 'check', json: false, help: false };
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--baseline') {
       if (opts.mode === 'check-baseline') return fail(`${arg} 与 --check-baseline 互斥`);
       opts.mode = 'baseline';
     } else if (arg === '--check-baseline') {
       if (opts.mode === 'baseline') return fail(`${arg} 与 --baseline 互斥`);
       opts.mode = 'check-baseline';
+    } else if (arg === '--base') {
+      const ref = argv[++i];
+      if (!ref || ref.startsWith('-')) return fail('--base 需要一个本地 Git 引用');
+      if (opts.base !== undefined) return fail('--base 只能指定一次');
+      opts.base = ref;
     } else if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else return fail(`未知参数：${arg}`);
@@ -397,7 +515,7 @@ function parseArgs(argv) {
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log('用法：node scripts/architecture-check.mjs [--baseline | --check-baseline] [--json]');
+    console.log('用法：node scripts/architecture-check.mjs [--baseline | --check-baseline] [--base <ref>] [--json]');
     return;
   }
 
@@ -420,36 +538,91 @@ function main() {
   const ctx = { aliases, hasPaths, packages: declaredDependencies(), graph: new Map(), lines: new Map() };
 
   const raw = [];
+  const platform = [];
   let edges = 0;
-  for (const file of modules) edges += scanModule(file, ctx, raw);
+  for (const file of modules) edges += scanModule(file, ctx, raw, platform);
   checkViteAlias(ctx, raw);
-  checkStructure(ctx, raw);
+  const fileGrowthBaseline = checkStructure(ctx, raw, opts.base);
 
-  const hits = withKeys(sortHits(raw));
+  let boundaries;
+  try {
+    const testFiles = ['scripts', 'test', 'tests']
+      .filter((dir) => existsSync(abs(dir))).flatMap((dir) => walk(abs(dir)).map(rel_))
+      .filter(isPlatformTest).sort();
+    for (const file of testFiles) {
+      for (const hit of scanPlatformBoundaries(file, readFileSync(abs(file), 'utf8'))) platform.push(hit);
+    }
+    boundaries = comparePlatformBaseline(sortHits(platform), JSON.parse(readFileSync(abs(PLATFORM_BASELINE), 'utf8')));
+  } catch (error) {
+    console.error(`✗ 平台边界检查失败（${PLATFORM_BASELINE}）\n${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  const hits = withKeys(sortHits([...raw, ...boundaries.fresh]));
   const stats = { modules: modules.length, edges };
 
+  const show = (h) => `✗ [${h.rule}] ${h.file}:${h.line}  ${h.spec}  ·  ${h.note}`;
+  const platformRepaid = boundaries.repaid.length ? { platformBaselineRepaid: boundaries.repaid } : {};
+  const showPlatformRepaid = () => {
+    const count = boundaries.repaid.reduce((total, entry) => total + entry.count, 0);
+    if (count) console.log(`ℹ 平台边界已还清 ${count} 处。用 --json 查看待收缩条目，并调减 ${PLATFORM_BASELINE} 中的次数。`);
+  };
+  const showFileGrowthBaseline = () => {
+    const { comparison, suggestions } = fileGrowthBaseline;
+    if (comparison.status === 'unavailable') {
+      const reason = comparison.reason === 'no-git-worktree' ? '当前目录没有 Git 工作树' : '本地 main 不存在';
+      console.log(`ℹ 文件上限未与基准对比（${reason}），已检查当前台账及文件行数。`);
+    }
+    if (suggestions.length) {
+      const deleted = suggestions.filter(({ action, reason }) => action === 'remove' && reason === 'file-deleted').length;
+      const covered = suggestions.filter(({ reason }) => reason === 'within-default').length;
+      const lower = suggestions.filter(({ action }) => action === 'lower').length;
+      const retained = suggestions.length - deleted - covered - lower;
+      console.log(`ℹ 文件上限台账（已删文件可移除 ${deleted}，默认上限已覆盖 ${covered}，可调低 ${lower}，已删文件需保留严格上限 ${retained}）。用 --json 查看 fileGrowthBaseline.suggestions 中的 ${STRUCTURE_FILE} 更新建议。`);
+    }
+  };
   if (opts.mode === 'baseline') {
-    writeBaseline(hits, stats, readBaseline());
+    const blocked = hits.filter((h) => h.fingerprint || h.rule === 'file-growth' || h.rule === 'alias-not-modeled');
+    if (opts.json) {
+      if (!blocked.length) writeBaseline(hits, stats, readBaseline(), true);
+      console.log(JSON.stringify({ mode: 'baseline', ...stats, violations: hits, ...platformRepaid, fileGrowthBaseline }, null, 2));
+    } else {
+      showFileGrowthBaseline();
+      if (blocked.length) {
+        if (blocked.some((h) => h.rule === 'alias-not-modeled')) {
+          console.error('✗ 拒绝写入基线：alias-not-modeled 属检查器配置盲区，必须先同步别名建模，不能记进台账当豁免');
+        }
+        for (const hit of blocked) console.error(show(hit));
+      } else {
+        showPlatformRepaid();
+        writeBaseline(hits, stats, readBaseline(), false);
+      }
+    }
+    if (blocked.length) process.exitCode = 1;
     return;
   }
 
   const byRule = {};
   for (const hit of hits) byRule[hit.rule] = (byRule[hit.rule] || 0) + 1;
-  const show = (h) => `✗ [${h.rule}] ${h.file}:${h.line}  ${h.spec}  ·  ${h.note}`;
 
   if (opts.mode === 'check-baseline') {
     const baseline = readBaseline();
     if (!baseline) {
       console.error(`✗ 基线不存在（${BASELINE_FILE}）——先跑 node scripts/architecture-check.mjs --baseline`);
       process.exitCode = 1;
-      return;
+      if (!opts.json) {
+        for (const hit of hits.filter((h) => h.rule === 'file-growth')) console.error(show(hit));
+        showFileGrowthBaseline();
+        return;
+      }
     }
-    const known = new Set(baseline.entries.map((e) => e.key));
-    const fresh = hits.filter((h) => !known.has(h.key));
+    const entries = baseline?.entries ?? [];
+    const known = new Set(entries.map((e) => e.key));
+    const fresh = hits.filter((h) => h.fingerprint || h.rule === 'file-growth' || !known.has(h.key));
     const current = new Set(hits.map((h) => h.key));
-    const repaid = baseline.entries.filter((e) => !current.has(e.key));
+    const repaid = entries.filter((e) => !current.has(e.key));
     if (opts.json) {
-      console.log(JSON.stringify({ mode: 'check-baseline', modules: modules.length, baseline: baseline.entries.length, newViolations: fresh, repaid }, null, 2));
+      console.log(JSON.stringify({ mode: 'check-baseline', modules: modules.length, baseline: baseline ? entries.length : null, newViolations: fresh, repaid, ...platformRepaid, fileGrowthBaseline }, null, 2));
     } else {
       console.log(`架构边界检查（--check-baseline）：扫描 ${modules.length} 个模块，基线 ${baseline.entries.length} 条`);
       for (const h of fresh) console.log(show(h));
@@ -457,12 +630,16 @@ function main() {
       else console.log(`✓ 无新增越界（现存 ${hits.length} 条，全部在基线台账内）`);
       if (repaid.length) console.log(`ℹ 已还清 ${repaid.length} 条，基线可收缩：重跑 node scripts/architecture-check.mjs --baseline`);
     }
+    if (!opts.json) {
+      showPlatformRepaid();
+      showFileGrowthBaseline();
+    }
     if (fresh.length) process.exitCode = 1;
     return;
   }
 
   if (opts.json) {
-    console.log(JSON.stringify({ mode: 'check', ...stats, byDomain, byRule, violations: hits }, null, 2));
+    console.log(JSON.stringify({ mode: 'check', ...stats, byDomain, byRule, violations: hits, ...platformRepaid, fileGrowthBaseline }, null, 2));
   } else {
     const domainText = DOMAINS.map((d) => `${d} ${byDomain[d]}`).join(' / ');
     console.log(`架构边界检查：扫描 ${SCAN_ROOT}/ ${modules.length} 个模块（${domainText}），解析 ${edges} 条依赖（别名表 ${aliases.length} 条）`);
@@ -470,10 +647,16 @@ function main() {
     if (hits.length) {
       const detail = Object.entries(byRule).map(([r, n]) => `${r} ${n}`).join(' / ');
       console.log(`\n✗ ${hits.length} 处越界（${detail}）`);
-      console.log('  过渡期可用 --baseline 记台账、--check-baseline 只报新增；基线只许缩小，约定见 docs/ARCHITECTURE.md §14。');
+      if (hits.some((h) => h.rule !== 'file-growth')) {
+        console.log('  过渡期可用 --baseline 记台账、--check-baseline 只报新增；基线只许缩小，约定见 docs/ARCHITECTURE.md §14。');
+      }
     } else {
       console.log('✓ 无越界：renderer/preload/main 依赖方向与 electron 引入面全部合规；运行时环与超大文件未超出结构基线。');
     }
+  }
+  if (!opts.json) {
+    showPlatformRepaid();
+    showFileGrowthBaseline();
   }
   if (hits.length) process.exitCode = 1;
 }

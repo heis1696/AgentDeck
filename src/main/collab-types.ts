@@ -1,11 +1,17 @@
 // 协作协议的公共类型：队员身份与各类协作调用。只放类型，不依赖任何主进程模块，
 // 供委派、咨询、会议、提示词、MCP 各层共用而不形成环。
-import type { DispatchDecision, DispatchRecoveryMode, DispatchTaskType } from '../shared/dispatch-identity'
+import type { DispatchAttachmentRef, DispatchDecision, DispatchRecoveryMode, DispatchTaskType } from '../shared/dispatch-identity'
 import type { AgentThinking, ThinkingLevel } from '../shared/types'
 
 export interface DelegateCall {
   to: string
   prompt: string
+  /** 幂等键，作用域为当前领队任务。缺省由平台分配。 */
+  deliveryId?: string
+  /** 指令引用的附件身份与版本，仅传元数据。 */
+  attachments?: readonly DispatchAttachmentRef[]
+  /** MCP 预算已关闭时，只允许查询已存在的显式投递。 */
+  replayOnly?: true
   background?: string
   /** 派工理由（领队自述，留痕展示用） */
   reason?: string

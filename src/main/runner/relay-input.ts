@@ -7,10 +7,11 @@ import { relayControl, relayEligible } from '../relay-archive'
 /** Hosts also record reminders in user-shaped bubbles. Classify at the call
  * site while the sender is known, including prompts generated for successors. */
 export function recordRelayInput(store: TaskStore, push: (id: string, event: TaskEvent) => void,
-  id: string, text: string, expected: TaskExpectation = {}, requestSpan?: RequestSpanStamp, origin: RelayInputOrigin = 'initial') {
+  id: string, text: string, expected: TaskExpectation = {}, requestSpan?: RequestSpanStamp, origin: RelayInputOrigin = 'initial', eventId?: string) {
   const task = store.get(id)
   const relayOrigin = !task || !relayEligible(task) || (origin === 'initial' && task.continuesFrom) ? 'system' : origin
   const event: Omit<TaskEvent, 'seq'> = { ts: Date.now(), kind: 'user', text,
+    ...(eventId ? { eventId } : {}),
     ...(expected.runId ? { execution: { runId: expected.runId } } : {}),
     ...(requestSpan || relayOrigin === 'user' || task?.relayProgress
       ? { data: { relayOrigin, ...(requestSpan ? { requestSpan } : {}) } }
@@ -27,4 +28,5 @@ export function recordRelayInput(store: TaskStore, push: (id: string, event: Tas
     })
     : store.appendEvent(id, event, expected)
   if (full) push(id, full)
+  return full
 }

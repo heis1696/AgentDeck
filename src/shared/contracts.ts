@@ -142,19 +142,20 @@ export interface GoalEvolveInput {
   approvalSnapshot?: GoalApprovalSnapshot
 }
 
+import type { PermissionReply, PublishedPermission } from './permission-protocol'
+export type { PermissionDecision, PermissionReply, PublishedPermission } from './permission-protocol'
+
 export interface PermissionRequest {
+  connectionId?: string
+  connectionSignal?: AbortSignal
   requestId: string | number
-  requestedAt?: number
-  expiresAt?: number
-  requestToken?: string
-  resolution?: 'answered' | 'expired' | 'cancelled' | 'invalidated'
   /** Snapshot of the task content this approval was issued for. */
   workVersion?: string | number
   toolName: string
   reason: string
   riskLevel: string
   input?: unknown
-  options: Array<{ optionId: string; name: string; description?: string; response: { decision: string } }>
+  options: import('./permission-protocol').PermissionOption[]
 }
 
 /** 后台等待操作（tasks:complete-bg-wait）的乐观身份守卫，防旧横幅误触新运行的跳过/取消 */
@@ -412,6 +413,12 @@ export interface IpcResult {
   warning?: string
 }
 
+/** 仅未认领且已从队列移除时可报告撤回成功。未提供状态表示旧客户端或请求未进入撤回流程。 */
+export type WithdrawalState = 'removed' | 'accepted' | 'uncertain'
+export interface WithdrawalResult extends IpcResult {
+  withdrawal?: WithdrawalState
+}
+
 export interface PendingFollowUpAddInput {
   content: string
   relay?: boolean
@@ -619,6 +626,17 @@ export interface RuntimeInstallResult {
   snapshot?: RuntimeSnapshot
 }
 
+export interface IssueUpdate {
+  taskId: string
+  issueId: string
+  issue: Issue | null
+  run: Run | null
+  /** 同一主进程内递增，旧 preload 可缺省。 */
+  revision?: number
+  /** 仅用来判断相等，空评论为 "0"。 */
+  commentsVersion?: string
+}
+
 export interface AgentDeckApi {
   worktrees: {
     prune: (options?: WorktreePruneOptions) => Promise<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }>
@@ -644,7 +662,7 @@ export interface AgentDeckApi {
     /** 修改待发送队列中指定条目的正文。可选字段兼容旧 preload。 */
     updatePendingFollowUp?: (id: string, itemId: string, content: string) => Promise<IpcResult>
     /** 移除待发送队列中指定条目（不传 itemId 表示清空该任务全部待发送）。可选字段兼容旧 preload。 */
-    removePendingFollowUp?: (id: string, itemId?: string) => Promise<IpcResult>
+    removePendingFollowUp?: (id: string, itemId?: string) => Promise<WithdrawalResult>
     /** 立即发送追问：任务执行中先安全中断当前回合（保留会话上下文）再立即续聊；支持正文直发或指定待发送条目。 */
     sendFollowUpNow?: (id: string, input: SendFollowUpNowInput) => Promise<SendFollowUpNowResult>
     delete: (id: string) => Promise<IpcResult>
@@ -660,14 +678,15 @@ export interface AgentDeckApi {
     /** 按需拉取当前任务深度运行态与卡点诊断快照（热更兼容旧 preload 设为可选）。 */
     runtimeDiagnostics?: (id: string) => Promise<TaskRuntimeDiagnostics | null>
     onEventsInvalidated: (cb: (taskId: string) => void) => () => void
+    onRuntimeStatus?: (cb: (payload: import('./runtime-status').TaskRuntimeUpdate) => void) => () => void
     onUpdated: (cb: (task: Task) => void) => () => void
     onDeleted: (cb: (id: string) => void) => () => void
     onFocusTask: (cb: (id: string) => void) => () => void
     onEvent: (cb: (taskId: string, event: TaskEvent) => void) => () => void
-    onPermission: (cb: (taskId: string, request: PermissionRequest) => void) => () => void
+    onPermission: (cb: (taskId: string, request: PublishedPermission) => void) => () => void
     /** Optional for compatibility with an older preload during renderer hot updates. */
-    pendingPermissions?: (taskId: string) => Promise<PermissionRequest[]>
-    respondPermission: (requestId: string | number, optionId: string, decision: 'allow' | 'deny', requestToken?: string) => Promise<IpcResult>
+    pendingPermissions?: (taskId: string) => Promise<PublishedPermission[]>
+    respondPermission: (reply: PermissionReply) => Promise<IpcResult>
   }
   issues: {
     list: () => Promise<Issue[]>
@@ -686,7 +705,7 @@ export interface AgentDeckApi {
     setLastOpen?: (record: LastOpenIssueInput) => Promise<LastOpenIssueRecord | null>
     /** 清除已失效的上次打开记录（Optional 兼容旧 preload） */
     clearLastOpen?: () => Promise<{ ok: boolean }>
-    onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => () => void
+    onUpdated: (cb: (payload: IssueUpdate) => void) => () => void
   }
   goals: {
     list: () => Promise<Goal[]>
@@ -786,7 +805,8 @@ export interface AgentDeckApi {
   /** 选一个文件，返回绝对路径；取消返回空串 */
   pickFile: () => Promise<string>
   openPath: (target: string) => Promise<void>
-  openWebPreview: (url: string) => Promise<void>
+  openWebPreview: (url: string, rootId?: string) => Promise<void>
+  onWebPreviewMaterial?: (cb: (material: import('./preview').WebPreviewMaterial) => void) => () => void
   workspace: {
     /** 目录 git 概览（分支/领先落后/未提交计数/最近提交）；非仓库返回 ok:false code:'not-a-repo' */
     gitSummary: (dir: string) => Promise<WorkspaceGitSummary>
@@ -865,6 +885,11 @@ export interface AgentDeckApi {
     onUpdated?: (cb: (agents: AgentInfo[]) => void) => () => void
     /** 查询队员审核战绩汇总与明细 */
     reviews?: (opts?: { workerId?: string; workspaceDir?: string }) => Promise<{ ok: boolean; summaries: Record<string, WorkerReviewSummary>; records?: WorkerReviewRecord[]; error?: string }>
+    /** 调优提案只存在主进程内存，保存时仅回传标识和预览时的基准版本。 */
+    listTuneProposals?: () => Promise<import('./worker-tune').WorkerTuneListResult>
+    saveTuneProposal?: (id: string, baseVersion: string) => Promise<import('./worker-tune').WorkerTuneSaveResult>
+    discardTuneProposal?: (id: string) => Promise<import('./worker-tune').WorkerTuneDiscardResult>
+    onTuneProposalsChanged?: (cb: () => void) => () => void
     /** 查询指定队员的修订历史快照 */
     revisions?: (agentId: string) => Promise<{ ok: boolean; revisions: AgentRevisionRecord[]; error?: string }>
     /** 回滚指定队员到某个历史修订快照 */
@@ -1016,6 +1041,8 @@ export interface AgentDeckApi {
     onUpdated: (cb: (snapshot: FamilyNotesSnapshot) => void) => () => void
     onDeleted: (cb: (familyId: string) => void) => () => void
   }
+  /** Optional during hot updates with an older preload. */
+  attention?: import('./attention').AttentionBridge
   /** 独立桌面悬浮订阅配额小窗（无边框紧凑窗 + 全局快捷键）。
    *  Optional for compatibility with an older preload during renderer hot updates. */
   quotaWidget?: {

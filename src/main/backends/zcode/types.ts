@@ -93,6 +93,7 @@ export interface ZcodeTurnState {
   /** 服务端上有回合在跑：我们发的 start/send，或服务端自己起的回调回合 */
   turnInFlight: boolean
   /** 逻辑回合开口：start/send 到本逻辑回合收尾（final + onTurnEnd）为止；回调回合同属一个逻辑回合 */
+  permissionsStopped?: boolean
   logicalOpen: boolean
   /** 委派扫描文本跨回合段累加（原回合 + 各回调回合），逻辑回合收尾时放进 delegationText */
   delegationScanAccum: string
@@ -195,4 +196,9 @@ export interface ZcodeTurnContext {
   attachBgWaitController: () => void
   queryZcodeBackgroundTask: (taskId: string, signal?: AbortSignal) => Promise<BackgroundTaskQueryResult | null>
   detachDegraded: (reason?: string) => void
+  /**
+   * 撤销本连接全部在途权限请求（events.ts 装配真实实现，之前是零开销空操作）：
+   * 回合段收尾/切回合/用户停止时调用，撤销只是 abort 撤销信号并停发回包，不伪造协议帧。
+   */
+  revokeOpenPermissions: (reason?: unknown) => void
 }

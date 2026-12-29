@@ -132,7 +132,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 | 需求 | 工具与标识 | 处理结果 |
 |---|---|---|
-| 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
+| 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 表示仍在处理，`accepted=true` 已受理，`accepted=false` 仍在核对，均勿重复派发。提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
 | 查验/审查当前现场 | `agentdeck_investigate` 共享只读工作区 | 适合代码审查、只读核查与现场查证；调查单不审核、不可追问。办公室仅会议发言回合可用。 |
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读；非派单报告（会议/咨询/调查/借调）在同任务跨 Run 保持可读且单调编号防碰撞，跨任务与派单 `#seq` 严格隔离；确实读不到时错误文案与返回体附带磁盘副本路径/目录。 |
@@ -226,6 +226,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`默认不写`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
 - 工作区开发规则：`【项目开发规则（用户定义 · 最高优先级硬约束）】`、`userRules`
 - 团队自进化：`agentdeck_worker_reviews`、`agentdeck_clone_worker`、`agentdeck_tune_worker`、`agentdeck_retire_worker`、`agentdeck_toggle_prototype`
+  - `agentdeck_tune_worker` 只提交待确认调优提案。收到 `pending: true` 后在「Agent 管理 → 团队编制」查看差异，用户确认保存后才生效。不得把提案编号当成修订号，也不得要求领队通过工具更改安全字段。
 - 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`（收紧为仅自身分身，拒绝 `from`/`backend` 并引导改用 `agentdeck_borrow_worker`）
 - 编外借调：`【系统·编外借调结果】`、`【系统·编外借调未批准】`、`【系统·团队编制已更新】`、`agentdeck_borrow_worker`、`brw_1`、`共享只读协作工作区`
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）

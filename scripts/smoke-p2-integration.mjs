@@ -301,14 +301,16 @@ try {
     )
     await runner.shutdown()
 
-    // 22d: 账写失败时 pending 真实 MCP 回执不带 dispatchId
+    // 22d: 持久受理失败时不能建树、建单或回复 pending
     const dirNoId = mkTempDir('p2-int-22-noid-')
     const storeNoId = new TaskStore(dirNoId)
     const serviceNoId = new TaskService({ store: storeNoId })
     setDispatchAckWindowForTest(25)
+    let attemptedBuild = false
     let relNoId = null
     const noIdGate = new Promise((r) => { relNoId = r })
     globalThis.__p2IntCreateWorktreeHook = async () => {
+      attemptedBuild = true
       await noIdGate
       return null
     }
@@ -344,8 +346,9 @@ try {
     globalThis.__p2IntCreateWorktreeHook = undefined
     setDispatchAckWindowForTest(8_000)
     ok(
-      !pendNoId?.isError && pendNoId?.payload?.pending === true && !('dispatchId' in (pendNoId?.payload ?? {})),
-      '22d 受理账写失败时 pending 真实 MCP 回执省略 dispatchId'
+      pendNoId?.isError && pendNoId.payload.accepted === false && !pendNoId.payload.pending && !pendNoId.payload.dispatchId &&
+      !attemptedBuild && !storeNoId.list().some(child => child.parentTaskId === tNoId.id),
+      '22d 受理账写失败回复拒单，未建树、建单或发放受理凭证'
     )
     await runnerNoId.shutdown()
   }

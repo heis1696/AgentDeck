@@ -382,7 +382,7 @@ rl.on('line', (line) => {
         recordedStarts.push({ taskId, prompt, forkFromSessionId, resumeSessionId })
         if (forkFromSessionId && failNextNativeFork) {
           events.onTurnEnd({ response: '', ok: false, error: 'upstream session file missing' }, turn)
-          throw new Error('upstream session file missing')
+          throw Object.assign(new Error('upstream session file missing'), { delivery: failNextNativeFork })
         }
         const sid = forkFromSessionId ? `forked_${taskId}` : (resumeSessionId ?? `root_${taskId}`)
         events.onSessionId?.(sid, turn)
@@ -438,7 +438,7 @@ rl.on('line', (line) => {
     assert.equal(followCall?.resumeSessionId, `forked_${forkOkTask.id}`, '后续追问走自己的新 sessionId，不再触发 Fork')
 
     // 4b. 原生 Fork 异常失败 → 自动留痕并无缝回退到上下文快照模式完成执行
-    failNextNativeFork = true
+    failNextNativeFork = 'not_sent'
     const forkFallbackTask = service.createTask({
       title: '回退测试',
       prompt: '修复 refresh 竞态',
@@ -459,6 +459,15 @@ rl.on('line', (line) => {
     const fbSecondStart = recordedStarts.filter((c) => c.taskId === forkFallbackTask.id).pop()
     assert.ok(!fbSecondStart?.forkFromSessionId && fbSecondStart?.prompt.includes('【参考上下文'), '回退第二次启动以快照引用上下文重新发起')
 
+    failNextNativeFork = 'uncertain'
+    const uncertain = service.createTask({
+      title: '分叉写出后断链', prompt: '不可重复执行', workdir: tmpDir, backend: 'claude',
+      forkedFromTaskId: doneSrc.id, forkedFromIssueId: doneSrc.issueId, forkFromSessionId: doneSrc.sessionId, forkMode: 'native'
+    })
+    runner.enqueue(uncertain)
+    const failed = await waitForStatus(store, uncertain.id, ['failed'])
+    assert.equal(failed.forkMode, 'native')
+    assert.equal(recordedStarts.filter(c => c.taskId === uncertain.id).length, 1, '原生分叉结果不明禁止重发快照')
     await runner.shutdown()
     console.log('  OK TaskRunner 原生 Fork、源会话零污染与失败自动回退快照')
   }

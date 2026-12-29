@@ -342,12 +342,15 @@ export function WorkspacePreview({
           ? loaded.meta?.url
           : undefined
 
+  // 独立窗确认后的资料回填归属原任务根 id（打开预览时捕获，与 TaskComposer 的草稿槽一致）；
+  // 无任务上下文时保持一参调用，主进程走手动复制兜底
+  const popoutRootId = taskId ? ui.rootTaskId(taskId) : ''
   const popout = useCallback(() => {
     if (!popoutUrl) return
     const host = (window as unknown as { agentdeck?: AgentDeckApi }).agentdeck
     if (!host?.openWebPreview) { ui.toast.error('独立窗口暂不可用'); return }
-    void host.openWebPreview(popoutUrl).catch(() => ui.toast.error('弹出独立窗口失败'))
-  }, [popoutUrl])
+    void (popoutRootId ? host.openWebPreview(popoutUrl, popoutRootId) : host.openWebPreview(popoutUrl)).catch(() => ui.toast.error('弹出独立窗口失败'))
+  }, [popoutUrl, popoutRootId])
 
   const ext = loaded.meta?.ext ?? extOfPath(activePath)
   const category = loaded.category

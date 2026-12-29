@@ -1,14 +1,16 @@
 // 渲染层 API 封装：window.agentdeck 的类型 + 常用 hooks
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
-import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo, PermissionRequest } from '../../shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo } from '../../shared/contracts'
 import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger } from '../../shared/types'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetState } from '../../shared/subscriptions'
+import { connectRuntimeStatus, finishRuntimeRead, hydrateRuntimeStatus, removeRuntimeStatus } from './runtime-status-store'
 import { createDeltaList } from './data-store'
 import type { DeltaList } from './data-store'
 import { useDeltaCatalog, type DeltaCatalogLifecycle, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
 
 /** 队员（agent 身份）——与主进程 agents.ts 的 Agent 对齐 */
 export type { AgentGroup, AgentInfo, AgentModelCatalog, InnerCouncilRecord }
+export type { PermissionDecision, PermissionReply, PublishedPermission } from '../../shared/contracts'
 
 /** 锻造师（agent 生成器）草稿契约——与 src/shared/forge.ts 对齐 */
 export type { AgentDraft, DraftResult, ImproveOutcome, ImproveResult, ImportResult, ExportResult, EvaluateVerdict, EvaluateOutcome, EvaluateResult } from '../../shared/forge'
@@ -477,12 +479,14 @@ export function useTasks() {
     try {
       const list = await storeRef.current!.read(() => bridge.tasks.list())
       if (list) {
+        finishRuntimeRead(list)
         readySeenRef.current = true
         setReady(true)
         setError(null)
       }
       return list
     } catch (cause) {
+      finishRuntimeRead()
       setError(cause instanceof Error ? cause.message : String(cause))
       return null
     }
@@ -514,11 +518,14 @@ export function useTasks() {
       setSnapshot({ items, version: latestVersionRef.current })
       if (missingTaskIds.size) reconcile()
     })
+    const offRuntime = connectRuntimeStatus(bridge.tasks.onRuntimeStatus, () => store.reading)
     const off1 = bridge.tasks.onUpdated((task) => {
+      hydrateRuntimeStatus(task, store.reading)
       store.upsert(task)
       if (!readySeenRef.current) reconcile(true)
     })
     const off2 = bridge.tasks.onDeleted((id) => {
+      removeRuntimeStatus(id, store.reading)
       store.remove(id)
       if (!readySeenRef.current) reconcile(true)
     })
@@ -535,6 +542,7 @@ export function useTasks() {
       off1()
       off2()
       offIssues()
+      offRuntime?.()
       // 卸载/StrictMode 清理：作废在途读，旧装载的响应整份返回 null，修改不了（新）状态
       store.invalidateReads()
     }
@@ -743,7 +751,7 @@ export function updateTaskPendingFollowUp(taskId: string, itemId: string, conten
   const fn = bridge?.tasks?.updatePendingFollowUp
   return typeof fn === 'function' ? fn(taskId, itemId, content) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
 }
-export function removeTaskPendingFollowUp(taskId: string, itemId?: string): Promise<import('../../shared/contracts').IpcResult> {
+export function removeTaskPendingFollowUp(taskId: string, itemId?: string): Promise<import('../../shared/contracts').WithdrawalResult> {
   const fn = bridge?.tasks?.removePendingFollowUp
   return typeof fn === 'function' ? fn(taskId, itemId) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
 }

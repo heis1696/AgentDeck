@@ -11,6 +11,7 @@ import { parseDelegates } from '../delegate/protocol'
 import { DELEGATE_REJECT_EXCERPT_MARK } from '../prompts'
 import type { DelegateCall } from '../collab-types'
 import type { RunClaim } from './identity'
+import { dispatchRejectionKey } from './child-delivery'
 
 /**
  * 委派台账端口：每个端口都是单个动作，不暴露任何 Map（窄端口注入，非「Context 袋」，§4.2）。
@@ -26,7 +27,7 @@ export interface DelegateLedgerPorts {
   /** 时间线留痕（runner：note——状态事件落盘 + 推 UI） */
   note(taskId: string, text: string): void
   /** 失败回合撤销提前接单的子单（runner：cancel） */
-  cancelTask(taskId: string): void
+  cancelTask(taskId: string): Promise<{ ok: boolean; error?: string; warning?: string }> | void
   /** 建单后的看板推送（runner：pushTask） */
   pushTask(taskId: string): void
   /** 流式提前建单（批次 4b 起经 runner facade 委托 execution/child-spawner——互斥键与护栏在 spawner） */
@@ -101,13 +102,14 @@ export class DelegateLedger {
       this.earlySpawns.set(taskId, state)
     }
     const key = `${call.to}\n${call.prompt}`
-    // 注意：ChildSpawner.spawnDelegateChildExclusive 在返回 child 前已调用 rememberSeenKey，
-    // 因此不能用 seenKeys.has(key) 判首次重复，必须以 externalChildIds / spawned.childId 判定。
+    // 结构化通道按子单身份登记。同样指令可以对应多张独立交付。
     const already = state.externalChildIds.has(childId) || state.recoveredChildIds.has(childId) || state.spawned.get(key)?.childId === childId
-    state.seenKeys.add(key)
     state.externalChildIds.add(childId)
-    if (!already && !state.spawned.has(key)) {
-      state.spawned.set(key, { call, childId })
+    if (state.sniffText) state.seenKeys.add(key)
+    if (!already) {
+      const childKey = `external:${childId}`
+      state.seenKeys.add(childKey)
+      state.spawned.set(childKey, { call, childId })
     }
     return already
   }
@@ -268,8 +270,20 @@ export class DelegateLedger {
             this.ports.note(taskId, `回合失败：保留受保护的 MCP 子单「${child.title}」待恢复收编`)
             continue
           }
-          this.ports.cancelTask(childId)
-          this.ports.note(taskId, `回合失败：撤销提前接单的「${child.title}」`)
+          // 已落库子单只走取消协议。撤回请求发出并不代表后台已停止。
+          const label = '回合失败：提前接单的「' + child.title + '」'
+          const uncertain = () => this.ports.note(taskId, label + '取消结果待核对，保留记录')
+          try {
+            const result = this.ports.cancelTask(childId)
+            void Promise.resolve(result).then(reply => {
+              const current = this.ports.taskOf(childId)
+              if (!reply?.ok || reply.warning || current?.status !== 'cancelled' || current.runId !== child.runId) {
+                uncertain()
+                return
+              }
+              this.ports.note(taskId, label + '已通过任务取消协议取消')
+            }, uncertain).catch(() => {})
+          } catch { uncertain() }
         }
       }
     }
@@ -326,7 +340,7 @@ export class DelegateLedger {
     dispatch?: { to: string; prompt: string },
     origin?: { runId?: string; expected?: TaskExpectation }
   ) {
-    const key = dispatch ? `${dispatch.to}\n${dispatch.prompt}` : undefined
+    const key = dispatch ? dispatchRejectionKey(dispatch) : undefined
     const storedReason = dispatch
       ? `${reason}${DELEGATE_REJECT_EXCERPT_MARK}${dispatch.prompt.replace(/\s+/g, ' ').trim().slice(0, 60)}）`
       : reason

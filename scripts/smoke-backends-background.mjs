@@ -525,6 +525,112 @@ try {
     await session.close()
   }
 
+  // —— 场景 4b：Claude sessions/<pid>.json 可选进程证据（合法维持 alive 但不替代 stalled/capped；缺失收敛 unknown） ——
+  {
+    const pidRegHome = path.join(tmpRoot, 'claude-pid-home')
+    const pidRegSessions = path.join(pidRegHome, 'sessions')
+    fs.mkdirSync(pidRegSessions, { recursive: true })
+    const nowSec = Math.floor(Date.now() / 1000)
+    const formatCtime = (sec) => {
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+      const d = new Date(sec * 1000)
+      return `${days[d.getUTCDay()]} ${months[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, ' ')} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')} ${d.getUTCFullYear()}`
+    }
+
+    const savedEnv = {
+      AGENTDECK_BG_QUIET_MS: process.env.AGENTDECK_BG_QUIET_MS,
+      AGENTDECK_BG_STALE_CAP_MS: process.env.AGENTDECK_BG_STALE_CAP_MS,
+      AGENTDECK_BG_WAIT_CAP_MS: process.env.AGENTDECK_BG_WAIT_CAP_MS,
+      AGENTDECK_BG_QUERY_POLL_MS: process.env.AGENTDECK_BG_QUERY_POLL_MS,
+      AGENTDECK_SMOKE_PID_FILE: process.env.AGENTDECK_SMOKE_PID_FILE
+    }
+    const pidFile = path.join(tmpRoot, 'claude-4b.pid')
+    process.env.AGENTDECK_BG_QUIET_MS = '70'
+    process.env.AGENTDECK_BG_STALE_CAP_MS = '150'
+    process.env.AGENTDECK_BG_WAIT_CAP_MS = '320'
+    process.env.AGENTDECK_BG_QUERY_POLL_MS = '35'
+    process.env.AGENTDECK_SMOKE_PID_FILE = pidFile
+    let pidObserved = 0
+    try {
+      let regWritten = false
+      const verifiedBackend = createClaudeBackend({
+        pidRegistry: {
+          configHomes: [pidRegHome],
+          processProbe: async (pid) => ({ state: 'alive', startedAtSec: nowSec })
+        }
+      })
+      const waits = []
+      const turnEnds = []
+      let cappedErr = null
+      const startP = withTimeout(verifiedBackend.start({
+        prompt: 'BG_STALE',
+        workdir: tmpRoot,
+        mode: 'yolo',
+        events: {
+          onEvent: () => {},
+          onBackgroundWait: (w) => {
+            waits.push(w)
+            if (w && !regWritten && fs.existsSync(pidFile)) {
+              const p = Number(fs.readFileSync(pidFile, 'utf8').trim())
+              if (Number.isInteger(p) && p > 0) {
+                pidObserved = p
+                regWritten = true
+                fs.writeFileSync(path.join(pidRegSessions, `${p}.json`), JSON.stringify({
+                  pid: p,
+                  sessionId: 'ses_bg_stale_reply',
+                  pidDomain: process.platform,
+                  procStart: formatCtime(nowSec),
+                  cwd: tmpRoot,
+                  status: 'busy'
+                }), 'utf8')
+              }
+            }
+          },
+          onTurnEnd: (r) => turnEnds.push(r)
+        }
+      }), 8000, '场景 4b-verified')
+      try { await startP } catch (err) { cappedErr = err }
+      ok(Boolean(cappedErr) && turnEnds.length === 1 && turnEnds[0].ok === false, '场景 4b：合法注册文件不阻止 capped(ok=false)')
+      ok(waits.some((w) => w && w.progress === 'stalled' && w.tasks[0]?.liveness === 'alive'), '场景 4b：合法注册文件维持 liveness=alive 且不掩盖 stalled 提醒')
+      if (pidObserved > 0) { try { process.kill(pidObserved, 'SIGKILL') } catch {} }
+
+      // 无注册文件 → liveness 收敛为 unknown
+      const emptyRegHome = path.join(tmpRoot, 'claude-pid-empty')
+      fs.mkdirSync(emptyRegHome, { recursive: true })
+      const missingBackend = createClaudeBackend({
+        pidRegistry: {
+          configHomes: [emptyRegHome],
+          processProbe: async () => ({ state: 'alive', startedAtSec: nowSec })
+        }
+      })
+      const waitsMissing = []
+      let pidMissing = 0
+      const pidFile2 = path.join(tmpRoot, 'claude-4b-missing.pid')
+      process.env.AGENTDECK_SMOKE_PID_FILE = pidFile2
+      try {
+        await withTimeout(missingBackend.start({
+          prompt: 'BG_STALE',
+          workdir: tmpRoot,
+          mode: 'yolo',
+          events: {
+            onEvent: () => {},
+            onBackgroundWait: (w) => waitsMissing.push(w),
+            onTurnEnd: () => {}
+          }
+        }), 8000, '场景 4b-missing')
+      } catch {}
+      try { pidMissing = Number(fs.readFileSync(pidFile2, 'utf8').trim()) } catch {}
+      if (pidMissing > 0) { try { process.kill(pidMissing, 'SIGKILL') } catch {} }
+      ok(waitsMissing.some((w) => w && w.tasks[0]?.liveness === 'unknown'), '场景 4b：无 sessions/<pid>.json 证据时 liveness 降级为 unknown')
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  }
+
   // ============================================================
   console.log('场景 5：Agy 后台子代理 + schedule + 异步 run_command + 逃生舱')
   // ============================================================

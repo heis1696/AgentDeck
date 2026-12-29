@@ -4,6 +4,7 @@ import type { Issue, Task } from '../../../../shared/types'
 import { describeTaskRuntimeStage, evaluateRuntimeSilence, formatRuntimeAge } from '../../../../shared/runtime-status'
 import { currentGitChanges } from '../../../../shared/git-snapshot'
 import { canTransitionIssue, validateIssueMove } from '../../../../shared/taskflow'
+import { useRuntimeTask } from '../../hooks/useRuntimeStatus'
 import { useMeetings } from '../../hooks/useMeetings'
 import { meetingPresentation } from '../meeting/meetingViewState'
 import { ui } from '../../ui/interaction-center'
@@ -144,46 +145,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           {task.investigation && <span className="badge badge-meta" title="共享工作区只读调查，不改文件">只读调查</span>}
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked"><Pause size={10} aria-hidden="true" /> {PARKED_QUEUED_LABEL}</span>}
-          {!meeting && task.status === 'running' && (() => {
-            if (task.runtimeStatus) {
-              const stageSummary = describeTaskRuntimeStage(task)
-              const silence = evaluateRuntimeSilence(task.runtimeStatus, now)
-              const ageText = silence.stageElapsedMs >= 1000 ? formatRuntimeAge(silence.stageElapsedMs) : ''
-              const shortLabel = stageSummary?.shortLabel ?? task.runtimeStatus.label
-              const stageText = ageText ? `${shortLabel} · ${ageText}` : shortLabel
-              const fullTip = `${stageSummary?.label ?? task.runtimeStatus.label}${stageSummary?.detail ? `：${stageSummary.detail}` : ''}${stageSummary?.afterReply ? '（回复已出）' : ''}`
-              if (suspended) {
-                return (
-                  <span
-                    className="badge badge-suspended board-stage-pill is-suspended"
-                    title={`${suspendedDetailLabel(task)} · ${fullTip}`}
-                  >
-                    <span className="board-stage-dot" aria-hidden="true" />
-                    {SUSPENDED_RUNNING_LABEL} · {shortLabel}
-                  </span>
-                )
-              }
-              const pillTone = silence.state === 'stalled'
-                ? 'is-stalled'
-                : silence.state === 'quiet'
-                  ? 'is-quiet'
-                  : stageSummary?.afterReply
-                    ? 'is-after-reply'
-                    : ''
-              return (
-                <span
-                  className={`board-running-label board-stage-pill${pillTone ? ` ${pillTone}` : ''}`}
-                  title={fullTip}
-                >
-                  <span className="board-stage-dot" aria-hidden="true" />
-                  {stageText}
-                </span>
-              )
-            }
-            return suspended
-              ? <span className="badge badge-suspended" title={suspendedDetailLabel(task)}>{SUSPENDED_RUNNING_LABEL}</span>
-              : <span className="board-running-label">运行中</span>
-          })()}
+          {!meeting && task.status === 'running' && <RunningBadge task={task} suspended={suspended} now={now} />}
           {workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
           {!navigationOnly && task.integration?.mode !== 'dismissed' && !!task.integration?.pendingBranches?.length && <span className="badge badge-parked" title={task.integration.note || '重叠的文件提交或还原后会自动重试'}>待合入 {task.integration.pendingBranches.length}</span>}
           {!navigationOnly && !!task.integration?.heldBranches?.length && <span className="badge badge-meta" title="执行失败或审核退回的分支，需在 Git 任务交付中决定合入或清理">待处理分支 {task.integration.heldBranches.length}</span>}
@@ -352,4 +314,46 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
       />
     </div>
   )
+}
+
+function RunningBadge({ task: item, suspended, now }: { task: Task; suspended: boolean; now: number }) {
+  const task = useRuntimeTask(item)
+  if (task.runtimeStatus) {
+    const stageSummary = describeTaskRuntimeStage(task)
+    const silence = evaluateRuntimeSilence(task.runtimeStatus, now)
+    const ageText = silence.stageElapsedMs >= 1000 ? formatRuntimeAge(silence.stageElapsedMs) : ''
+    const shortLabel = stageSummary?.shortLabel ?? task.runtimeStatus.label
+    const stageText = ageText ? `${shortLabel} · ${ageText}` : shortLabel
+    const fullTip = `${stageSummary?.label ?? task.runtimeStatus.label}${stageSummary?.detail ? `：${stageSummary.detail}` : ''}${stageSummary?.afterReply ? '（回复已出）' : ''}`
+    if (suspended) {
+      return (
+        <span
+          className="badge badge-suspended board-stage-pill is-suspended"
+          title={`${suspendedDetailLabel(task)} · ${fullTip}`}
+        >
+          <span className="board-stage-dot" aria-hidden="true" />
+          {SUSPENDED_RUNNING_LABEL} · {shortLabel}
+        </span>
+      )
+    }
+    const pillTone = silence.state === 'stalled'
+      ? 'is-stalled'
+      : silence.state === 'quiet'
+        ? 'is-quiet'
+        : stageSummary?.afterReply
+          ? 'is-after-reply'
+          : ''
+    return (
+      <span
+        className={`board-running-label board-stage-pill${pillTone ? ` ${pillTone}` : ''}`}
+        title={fullTip}
+      >
+        <span className="board-stage-dot" aria-hidden="true" />
+        {stageText}
+      </span>
+    )
+  }
+  return suspended
+    ? <span className="badge badge-suspended" title={suspendedDetailLabel(task)}>{SUSPENDED_RUNNING_LABEL}</span>
+    : <span className="board-running-label">运行中</span>
 }

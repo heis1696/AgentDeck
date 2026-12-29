@@ -1,4 +1,4 @@
-import { ipcMain, dialog, app } from 'electron'
+import { ipcMain, dialog, app, type IpcMainInvokeEvent } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -21,6 +21,7 @@ import { fetchPresetModels, newPresetId, savePresets } from '../presets'
 import { parseAgentGroups, parseAgents, parseAutomationCreate, parseAutomationUpdate, parseBackendId, parseId, parsePresets, parseTriageAssess } from '../ipc-validation'
 import type { AgentThinking } from '../../shared/types'
 import type { IpcContext } from './context'
+import type { WorkerTuneDiscardResult, WorkerTuneListResult, WorkerTuneSaveResult } from '../../shared/worker-tune'
 
 type PlaybookRunInput = { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }
 
@@ -88,7 +89,42 @@ function settleAfterSave(label: string, action: () => void): void {
   }
 }
 
+function registerTuneIpc(ctx: IpcContext): void {
+  const service = ctx.teamEvolution
+  const authorized = (event: IpcMainInvokeEvent) => {
+    const sender = ctx.getWindow()?.webContents
+    return sender && event.sender === sender && event.senderFrame && event.senderFrame === sender.mainFrame
+  }
+  const denied = { ok: false, error: '调优提案仅供主窗口主框架操作' } as const
+  const invalid = { ok: false, error: '调优提案参数无效' } as const
+  service?.onTuneChanged(() => {
+    const sender = ctx.getWindow()?.webContents
+    if (sender && !sender.isDestroyed()) sender.send('agents:tune-changed')
+  })
+  ipcMain.handle('agents:tune-list', (event, ...args: unknown[]): WorkerTuneListResult => {
+    if (!authorized(event) || !service) return denied
+    return args.length === 0 ? service.listTuneProposals() : invalid
+  })
+  ipcMain.handle('agents:tune-save', async (event, ...args: unknown[]): Promise<WorkerTuneSaveResult> => {
+    if (!authorized(event) || !service) return denied
+    const [id, baseVersion] = args
+    if (args.length !== 2 || typeof id !== 'string' || !id || typeof baseVersion !== 'string' || !baseVersion) return invalid
+    try {
+      return await service.saveTuneProposal(id, baseVersion)
+    } catch (err) {
+      console.error('[Catalog IPC] 调优保存失败', err)
+      return { ok: false, error: '调优保存失败，请核对当前名册' }
+    }
+  })
+  ipcMain.handle('agents:tune-discard', (event, ...args: unknown[]): WorkerTuneDiscardResult | Promise<WorkerTuneDiscardResult> => {
+    if (!authorized(event) || !service) return denied
+    const [id] = args
+    return args.length === 1 && typeof id === 'string' && id ? service.discardTuneProposal(id) : invalid
+  })
+}
+
 export function registerCatalogIpc(ctx: IpcContext) {
+  registerTuneIpc(ctx)
   /** 用户侧覆盖既有 Agent 前留一份修订快照，供历史回滚 */
   const recordUserRevisions = (nextAgents: readonly Agent[], reason: string) => {
     if (!ctx.agentRevisionStore) return

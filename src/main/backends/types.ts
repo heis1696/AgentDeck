@@ -1,7 +1,7 @@
 // AgentBackend：执行后端适配器接口。
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
 import type { BackgroundTaskKind, BackendRuntimeHint, ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
-import type { PermissionRequest } from '../../shared/contracts'
+import type { PermissionDecision, PermissionRequest } from '../../shared/contracts'
 import type { McpTransport } from '../../shared/extensions'
 export type { PermissionRequest } from '../../shared/contracts'
 
@@ -142,6 +142,8 @@ export interface TurnMonitorController {
 }
 
 export interface BackendSessionEvents {
+  /** 首次 prompt 即将写入。供宿主看门狗先于 start 返回时阻止整单重放。 */
+  onInitialPromptWrite?: () => void
   /** Captured at launch. No sink means native suggestions are disabled for this turn. */
   openPromptPrediction?: (turn?: BackendTurnStamp) => import('./prompt-prediction').NativePredictionSink | undefined
   onEvent: (e: Omit<TaskEvent, 'seq'>, turn?: BackendTurnStamp) => void
@@ -159,8 +161,8 @@ export interface BackendSessionEvents {
   onTurnMonitorStart?: (request: TurnMonitorRequest, turn?: BackendTurnStamp) => TurnMonitorController | undefined
   /** 回合结束（一轮 prompt → 完整回复） */
   onTurnEnd: (result: BackendTurnResult, turn?: BackendTurnStamp) => void
-  /** 权限确认；返回所选 optionId；未提供时自动放行 */
-  onPermission?: (req: PermissionRequest, turn?: BackendTurnStamp) => Promise<{ optionId?: string; decision: 'allow' | 'deny' }>
+  /** 阻塞审批由适配器按原生选项及作用域处理，不支持的扩展决策不能转为普通放行。 */
+  onPermission?: (req: PermissionRequest, turn?: BackendTurnStamp) => Promise<PermissionDecision>
   /** 进程/会话启动即回调（一次性 CLI 在 start resolve 前就要能被取消）；属于会话，不属于某个回合 */
   onLaunch?: (handle: {
     stop: () => void | Promise<unknown>
@@ -190,6 +192,7 @@ export interface BackendSessionEvents {
 export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp): BackendSessionEvents {
   if (!turn) return events
   return {
+    onInitialPromptWrite: events.onInitialPromptWrite,
     openPromptPrediction: events.openPromptPrediction ? () => events.openPromptPrediction?.(turn) : undefined,
     onEvent: (e) => events.onEvent(e, turn),
     onHeartbeat: events.onHeartbeat ? () => events.onHeartbeat?.(turn) : undefined,
@@ -226,8 +229,23 @@ export function readTurnEndReason(value: unknown): BackendTurnEndReason | undefi
   return reason === 'background-wait-capped' || reason === 'background-wait-degraded' ? reason : undefined
 }
 
+/** 当前 prompt 的传输证据。rejected 仅限明确未受理，写出后失联按 uncertain 处理。 */
+export type TurnDelivery = 'not_sent' | 'rejected' | 'accepted' | 'uncertain'
+
+/** send 抛错与 onTurnEnd 共享同一字段，旧适配器缺少证据时禁止自动重放。 */
+export function readTurnDelivery(value: unknown): TurnDelivery {
+  const delivery = (value as { delivery?: unknown } | null)?.delivery
+  return delivery === 'not_sent' || delivery === 'rejected' || delivery === 'accepted' ? delivery : 'uncertain'
+}
+
+export function canReplayTurn(value: unknown): boolean {
+  const delivery = readTurnDelivery(value)
+  return delivery === 'not_sent' || delivery === 'rejected'
+}
+
 /** One complete model turn. delegationText may contain assistant messages emitted before the final one. */
 export interface BackendTurnResult {
+  delivery?: TurnDelivery
   response: string
   ok: boolean
   error?: string
@@ -325,6 +343,8 @@ export interface AgentBackend {
     idleTimeoutMs?: number
     workdir: string
     mode: string
+    /** 只有显式启用并经平台能力核验的 Codex 会话才用受控审批。失败不得回落到跳过审批的 exec。 */
+    codexControlled?: boolean
     /** agent 钉死的模型覆盖（形如 glm-5.2 或 providerId/modelId）；空 = 平台默认 */
     model?: string
     /** 思考强度档位（空 = 平台默认）：zcode 选 variant/预设档，claude 注入 effort+预算 env，codex 拼 model_reasoning_effort，dsh 走 ACP env；opencode 不支持 */

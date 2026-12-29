@@ -20,6 +20,13 @@ export function clearTurnTimers(state: ActiveTurnState | null): void {
   }
 }
 
+/** 撤销全部在途 extension_ui 提问卡：回包槽 abort → 审批卡按 cancelled 收场，迟到回复停发 */
+export function withdrawPiDialogs(ctx: PiSessionContext): void {
+  if (ctx.scope.pendingDialogs.size === 0) return
+  for (const id of ctx.scope.pendingDialogs.keys()) ctx.scope.permission.revoke(id)
+  ctx.scope.pendingDialogs.clear()
+}
+
 export function emitTurn(state: ActiveTurnState, e: Omit<TaskEvent, 'seq' | 'ts'>): void {
   state.turnEvents.onEvent({ ...e, ts: Date.now() })
 }
@@ -86,6 +93,8 @@ export async function settleTurnNow(
   if (state.settled) return
   state.settled = true
   if (ctx.scope.activeTurn === state) ctx.scope.activeTurn = null
+  // 回合收口即撤卡：在途提问卡随回合作废，迟到决定绝不写给下一回合
+  withdrawPiDialogs(ctx)
 
   const durationMs = Math.max(0, Date.now() - state.startedAt)
   const response = opts?.emptySuccess ? '' : state.lastAssistantText
@@ -132,6 +141,8 @@ export async function settleTurnNow(
 export async function stopActiveOrProcess(ctx: PiSessionContext): Promise<void> {
   const turnState = ctx.scope.activeTurn
   if (turnState) turnState.stopRequested = true
+  // 停止即撤卡：在途提问卡先撤，再走 abort/kill
+  withdrawPiDialogs(ctx)
   if (!ctx.conn.isAlive) return
   if (!ctx.conn.hasWritableStdin) {
     await ctx.conn.kill()
@@ -167,9 +178,11 @@ export async function stopActiveOrProcess(ctx: PiSessionContext): Promise<void> 
   }
 }
 
-/** 进程退出兜底：清临时文件，未结算的回合按 sawAgentEnd/超时/中止/退出码结算（原 start 闭包提升） */
+/** 进程退出兜底：撤提问卡并关许可闸门，清临时文件，未结算的回合按 sawAgentEnd/超时/中止/退出码结算（原 start 闭包提升） */
 export function attachPiExitHandler(ctx: PiSessionContext): void {
   void ctx.conn.exited.then((exitInfo) => {
+    withdrawPiDialogs(ctx)
+    ctx.scope.permission.close('Pi 进程已退出')
     cleanupFiles(ctx.tempFiles)
     const state = ctx.scope.activeTurn
     if (state && !state.settled && !state.settling) {

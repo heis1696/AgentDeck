@@ -6,6 +6,7 @@ import type {
   BackendTurnResult,
   BackendTurnStamp
 } from '../types'
+import type { PermissionConnectionBinding, PermissionReplySlot } from '../permission-connection'
 import type { PiConnectionPreset } from './extension'
 import type { PiRpcConnection } from './rpc'
 
@@ -79,6 +80,10 @@ export interface PiSessionScope {
   supportsAgentSettled: boolean
   activeTurn: ActiveTurnState | null
   turnChain: Promise<void>
+  /** 连接级许可闸门：extension_ui 提问的唯一回包通道（connectionId 稳定、真实关闭即 abort） */
+  readonly permission: PermissionConnectionBinding
+  /** 在途 extension_ui 提问：原生请求 id → 回包槽（同号替换覆盖；回合结算/停止时全量撤销） */
+  readonly pendingDialogs: Map<string | number, PermissionReplySlot>
 }
 
 /** 一个存活会话的完整执行上下文：start 入参 + 原始事件 + RPC 连接 + 临时文件 + 会话级状态 */

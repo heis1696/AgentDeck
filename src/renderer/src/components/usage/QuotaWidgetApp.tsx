@@ -30,14 +30,16 @@ import {
   formatQuotaPercentText,
   formatAccountHeading,
   formatAgyStatusLine,
-  formatAlertTiersBrief
+  formatAlertTiersBrief,
+  hasValidResetTimestamp
 } from './subscriptionMeta'
 import {
   ProviderIconBadge,
   ResetText,
   computeQuotaWindowView,
   formatLatestCheckTime,
-  resolveAccountStatusView
+  resolveAccountStatusView,
+  useQuotaClockNow
 } from './subscriptionVisuals'
 
 export function QuotaWidgetApp() {
@@ -117,15 +119,29 @@ export function QuotaWidgetApp() {
 
   useEffect(() => {
     if (!api) return
-    void loadAccounts()
-    void api.getAlertTiers?.().then((tiers) => setAlertTiersState(normalizeQuotaAlertTiers(tiers))).catch(() => {})
-    // subscriptions:updated 广播同步（alerts 的桌面通知由主窗负责，这里只更新本地状态）
-    return api.onUpdated?.(({ accounts: next, alertTiers: tiers }) => {
+    let active = true
+    let tiersPushed = false
+    // Listen before loading. A push supersedes any older list response, including errors.
+    const unsubscribe = api.onUpdated?.(({ accounts: next, alertTiers: tiers }) => {
+      if (!active) return
+      listSeqRef.current++
       setAccounts(next)
       setAccountsLoaded(true)
       setAccountsError(null)
-      if (tiers) setAlertTiersState(normalizeQuotaAlertTiers(tiers))
+      if (tiers) {
+        tiersPushed = true
+        setAlertTiersState(normalizeQuotaAlertTiers(tiers))
+      }
     })
+    void loadAccounts()
+    void api.getAlertTiers?.().then((tiers) => {
+      if (active && !tiersPushed) setAlertTiersState(normalizeQuotaAlertTiers(tiers))
+    }).catch(() => {})
+    return () => {
+      active = false
+      listSeqRef.current++
+      unsubscribe?.()
+    }
   }, [api, loadAccounts])
 
   useEffect(() => {
@@ -377,6 +393,8 @@ export function QuotaWidgetApp() {
   const agyDotTone = !agyStatus ? 'is-pending' : agyOnline ? 'is-on' : 'is-off'
   const agySwitching = agyBusy || agySessionActive(agySession)
   const freshnessText = useMemo(() => formatLatestCheckTime(accounts, fmtTime), [accounts])
+  const hasResetDeadline = useMemo(() => hasValidResetTimestamp(accounts), [accounts])
+  const now = useQuotaClockNow(widgetState.open !== false && hasResetDeadline, accounts)
 
   // 筛选失效自动复位：远端移除某厂商最后一个账号后（或只剩一个厂商、筛选条整个隐藏），
   // 若仍停在该厂商筛选，列表会永久空窗——自动回落到「全部」。
@@ -548,12 +566,12 @@ export function QuotaWidgetApp() {
         </div>
 
         {matrix && account.quota ? (
-          <QuotaMatrix windows={account.quota.windows} alertTiers={alertTiers} />
+          <QuotaMatrix windows={account.quota.windows} alertTiers={alertTiers} now={now} />
         ) : null}
         {account.quota && (account.quota.credits || (!matrix && account.quota.windows.length)) ? (
           <div className="qw-windows">
             {(matrix ? [] : account.quota.windows).map((w) => {
-              const win = computeQuotaWindowView(w, alertTiers)
+              const win = computeQuotaWindowView(w, alertTiers, now)
               const toneClass = win.tone || 'is-unknown'
               return (
                 <div className="qw-win" key={w.id}>

@@ -108,7 +108,12 @@ function removeEmptyDirectory(dir: string) {
 function releaseOwner(dir: string, ownerFile: string) {
   try { fs.unlinkSync(path.join(dir, ownerFile)) }
   catch (error) { if (errorCode(error) !== 'ENOENT') throw error }
-  removeEmptyDirectory(dir)
+  // 唯一的 owner 文件已移除，锁已释放。Windows 下另一进程可能仍打开该目录，
+  // 或后继已占用它。空目录由下次获取锁时回收，避免把已提交的写入误报为失败。
+  try { removeEmptyDirectory(dir) }
+  catch (error) {
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(errorCode(error) ?? '')) throw error
+  }
 }
 
 export interface FileLockOptions {

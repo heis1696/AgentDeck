@@ -2,6 +2,7 @@
 import type { FeedbackBoundaryChannel, Task } from '../../shared/types'
 import { effectiveDelegateOwner } from '../../shared/dispatch-identity'
 import { deliveryVersion } from '../delivery-handoff'
+import { taskReportVersion } from '../execution/feedback-journal'
 import { RunBaseMergeTracker } from '../auto-merge'
 import type { TaskExpectation } from '../store'
 import type { BackendSession } from '../backends/types'
@@ -16,6 +17,7 @@ export interface DelegateRenderSpec {
   workerLabel: string
   title: string
   status: string
+  expected?: TaskExpectation
   bodyInput: ChildReportBodyInput
   overrideBody?: string
   followMeta?: { childId?: string; canFollowUp?: boolean; followUpUnavailableReason?: string; followUpTurn?: number }
@@ -29,6 +31,7 @@ export const childVersionExpectation = (c: Task): TaskExpectation => {
     executionOwner: c.executionOwner,
     attempt: c.attempt,
     endedAt: c.endedAt,
+    reportVersionDigest: taskReportVersion(c),
     ...(owner ? { delegateOwnerRunId: owner } : {}),
     ...(c.deliveryHandoff ? { deliveryVersion: deliveryVersion(c) } : {})
   }
@@ -42,6 +45,7 @@ export const sameChildVersion = (a: TaskExpectation, b: TaskExpectation): boolea
   && a.endedAt === b.endedAt
   && a.delegateOwnerRunId === b.delegateOwnerRunId
   && a.deliveryVersion === b.deliveryVersion
+  && a.reportVersionDigest === b.reportVersionDigest
 
 export interface DelegationSessionRuntime {
   readonly taskId: string

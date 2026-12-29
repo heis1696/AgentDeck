@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import { Compass, Cpu, Layers, Sparkles, Terminal, Zap } from 'lucide-react'
 import {
@@ -11,6 +12,7 @@ import {
 } from '../../../../shared/subscriptions'
 import {
   formatResetCountdown,
+  isValidResetTimestamp,
   quotaBarTone,
   quotaWindowRemaining,
   quotaWindowUsed,
@@ -60,13 +62,61 @@ export function ResetText({ text }: { text: string }) {
   return <>{match[1]}<span className="quota-reset-suffix">{match[2]}</span></>
 }
 
+const MINUTE_MS = 60_000
+
+/**
+ * 在订阅配额视图可见且存在有效重置时间时，以单一分钟级定时器驱动重算；
+ * 不可见（小窗隐藏、页面不可见或切离页签）时暂停计时，恢复可见或账号数据更新时立即按当前时间补算，卸载清理。
+ */
+export function useQuotaClockNow(enabled: boolean, syncDeps?: unknown): number {
+  const [documentVisible, setDocumentVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  )
+  const [now, setNow] = useState<number>(() => Date.now())
+  const active = enabled && documentVisible
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const prevSyncRef = useRef(syncDeps)
+
+  useEffect(() => {
+    if (!enabled || typeof document === 'undefined') return undefined
+    setDocumentVisible(document.visibilityState !== 'hidden')
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState !== 'hidden'
+      setDocumentVisible(visible)
+      if (visible) setNow(Date.now())
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [enabled])
+
+  useEffect(() => {
+    if (!active) return undefined
+    setNow(Date.now())
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      setNow(Date.now())
+    }, MINUTE_MS)
+    return () => clearInterval(timer)
+  }, [active])
+
+  useEffect(() => {
+    if (prevSyncRef.current === syncDeps) return
+    prevSyncRef.current = syncDeps
+    if (activeRef.current) setNow(Date.now())
+  }, [syncDeps])
+
+  return now
+}
+
 /** 格式化重置时刻（用于悬浮提示或辅助展示）：当日内显示 HH:MM，跨日显示 M/D HH:MM */
-export function formatResetClock(resetAt: number | undefined): string | null {
-  if (!resetAt || !Number.isFinite(resetAt)) return null
+export function formatResetClock(resetAt: number | undefined, now = Date.now()): string | null {
+  if (!isValidResetTimestamp(resetAt)) return null
+  const safeNow = Number.isFinite(now) ? now : Date.now()
   const target = new Date(resetAt)
   if (Number.isNaN(target.getTime())) return null
   const clock = `${pad2(target.getHours())}:${pad2(target.getMinutes())}`
-  const diffMs = resetAt - Date.now()
+  const diffMs = resetAt - safeNow
   if (diffMs >= -60_000 && diffMs <= 24 * 3_600_000) return clock
   return `${target.getMonth() + 1}/${target.getDate()} ${clock}`
 }
@@ -90,7 +140,12 @@ export interface QuotaWindowViewModel {
 }
 
 /** 统一计算单个配额窗口的剩余/已用方向比例、预警段位与重置时间展示口径 */
-export function computeQuotaWindowView(window: QuotaWindow, alertTiers: QuotaAlertTiers): QuotaWindowViewModel {
+export function computeQuotaWindowView(
+  window: QuotaWindow,
+  alertTiers: QuotaAlertTiers,
+  now = Date.now()
+): QuotaWindowViewModel {
+  const safeNow = Number.isFinite(now) ? now : Date.now()
   const rem = quotaWindowRemaining(window)
   const used = quotaWindowUsed(window)
   const tone = quotaBarTone(window, alertTiers)
@@ -103,10 +158,14 @@ export function computeQuotaWindowView(window: QuotaWindow, alertTiers: QuotaAle
   const usedWidth = usedPct > 0 ? Math.max(3, usedPct) : 0
   const hasBoth = remPct > 0 && usedPct > 0
 
-  const countdown = window.resetLabel ?? formatResetCountdown(window.resetAt)
-  const resetClock = formatResetClock(window.resetAt)
-  const resetExpired = !countdown && window.resetAt !== undefined && Number.isFinite(window.resetAt) && window.resetAt <= Date.now()
-  const resetText = countdown ?? (resetExpired ? '已到重置窗口' : null)
+  const validResetAt = isValidResetTimestamp(window.resetAt)
+  const fallbackLabel = typeof window.resetLabel === 'string' && window.resetLabel.trim() ? window.resetLabel.trim() : null
+  const resetExpired = validResetAt && window.resetAt! <= safeNow
+  const countdown = validResetAt
+    ? (resetExpired ? null : formatResetCountdown(window.resetAt, safeNow))
+    : fallbackLabel
+  const resetClock = validResetAt ? formatResetClock(window.resetAt, safeNow) : null
+  const resetText = resetExpired ? '已到重置窗口' : countdown
   const resetTooltip = resetClock
     ? (resetText && !resetText.includes(resetClock) ? `${resetText}（${resetClock}）` : `${resetClock} 重置`)
     : resetText

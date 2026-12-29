@@ -1,0 +1,96 @@
+{
+  "gitUi": {
+    "aiCommitMsg": "git-ui:ai-commit-msg",
+    "applyDelivery": "git-ui:apply-delivery",
+    "applyHunk": "git-ui:apply-hunk",
+    "applyLines": "git-ui:apply-lines",
+    "blame": "git-ui:blame",
+    "branchOp": "git-ui:branch-op",
+    "cancelOp": "git-ui:cancel-op",
+    "clearStaleLock": "git-ui:clear-stale-lock",
+    "commit": "git-ui:commit",
+    "commitDetail": "git-ui:commit-detail",
+    "commitOp": "git-ui:commit-op",
+    "compareRefs": "git-ui:compare-refs",
+    "conflictAbort": "git-ui:conflict-abort",
+    "conflictContinue": "git-ui:conflict-continue",
+    "conflictResolveSide": "git-ui:conflict-resolve-side",
+    "conflictVersions": "git-ui:conflict-versions",
+    "credentialDelete": "git-ui:credential-delete",
+    "credentialList": "git-ui:credential-list",
+    "credentialSave": "git-ui:credential-save",
+    "credentialSystemLogin": "git-ui:credential-system-login",
+    "diff": "git-ui:diff",
+    "discard": "git-ui:discard",
+    "dismissIntegration": "git-ui:dismiss-integration",
+    "dispatchAgent": "git-ui:dispatch-agent",
+    "fetchAll": "git-ui:fetch-all",
+    "ignoreFile": "git-ui:ignore-file",
+    "integrations": "git-ui:integrations",
+    "log": "git-ui:log",
+    "mergeIntegration": "git-ui:merge-integration",
+    "mergePreview": "git-ui:merge-preview",
+    "opLog": "git-ui:op-log",
+    "opUndo": "git-ui:op-undo",
+    "openBackupsDir": "git-ui:open-backups-dir",
+    "outputList": "git-ui:output-list",
+    "rebasePlan": "git-ui:rebase-plan",
+    "refs": "git-ui:refs",
+    "repos": "git-ui:repos",
+    "restack": "git-ui:restack",
+    "restackPlan": "git-ui:restack-plan",
+    "revealFile": "git-ui:reveal-file",
+    "stage": "git-ui:stage",
+    "stashOp": "git-ui:stash-op",
+    "status": "git-ui:status",
+    "sync": "git-ui:sync",
+    "tagOp": "git-ui:tag-op",
+    "unstage": "git-ui:unstage",
+    "worktreeOp": "git-ui:worktree-op",
+    "worktrees": "git-ui:worktrees"
+  },
+  "events": {
+    "onChanged": "git-ui:changed",
+    "onFetchAllProgress": "git-ui:fetch-all-progress",
+    "onOutput": "git-ui:output"
+  },
+  "calls": [
+    {
+      "method": "integrations",
+      "args": ["C:/fixtures/repo", "summary"],
+      "wire": [{"repoDir": "C:/fixtures/repo", "mode": "summary"}],
+      "serviceArgs": ["C:/fixtures/repo", "summary"]
+    },
+    {
+      "method": "integrations",
+      "args": ["C:/fixtures/repo"],
+      "wire": ["C:/fixtures/repo"],
+      "serviceArgs": ["C:/fixtures/repo", null]
+    },
+    {
+      "method": "credentialList",
+      "args": [],
+      "wire": [],
+      "serviceArgs": []
+    },
+    {
+      "method": "conflictVersions",
+      "args": [{"dir": "C:/fixtures/repo", "file": "src/a.ts"}],
+      "wire": [{"dir": "C:/fixtures/repo", "file": "src/a.ts"}],
+      "serviceArgs": [{"dir": "C:/fixtures/repo", "file": "src/a.ts"}]
+    },
+    {
+      "method": "stage",
+      "args": [{"dir": "C:/fixtures/repo", "files": ["../outside"]}],
+      "wire": [{"dir": "C:/fixtures/repo", "files": ["../outside"]}],
+      "code": "bad-request"
+    },
+    {
+      "method": "status",
+      "args": ["C:/fixtures/repo"],
+      "wire": ["C:/fixtures/repo"],
+      "serviceArgs": ["C:/fixtures/repo"],
+      "code": "git-failed"
+    }
+  ]
+}

@@ -7,11 +7,14 @@ import { WebPreviewPane } from './WebPreviewPane'
 export function EmbeddedWebPane({
   url,
   title,
+  rootId,
   fullscreen,
   onToggleFullscreen
 }: {
   url: string
   title?: string
+  /** 独立窗资料回填的原任务根 id（SideDock 按页签 payload.taskId 解析）；缺省时主进程走手动复制兜底 */
+  rootId?: string
   fullscreen?: boolean
   onToggleFullscreen?: () => void
 }) {
@@ -23,7 +26,7 @@ export function EmbeddedWebPane({
       ui.toast.error('网页独立窗口暂不可用，请重启 AgentDeck 后再试')
       return
     }
-    void host.openWebPreview(url).catch(() => ui.toast.error('无法打开独立网页窗口'))
+    void (rootId ? host.openWebPreview(url, rootId) : host.openWebPreview(url)).catch(() => ui.toast.error('无法打开独立网页窗口'))
   }
 
   const openExternal = () => {

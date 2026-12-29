@@ -1,0 +1,162 @@
+html.is-edge-bar body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+.edge-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--bg-raised);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.edge-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  min-height: 38px;
+  padding-inline: var(--space-2);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+/* Windows can enforce a taller native minimum than the requested compact height. */
+.edge-header:only-child { flex-grow: 1; }
+
+.edge-quota {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+}
+
+.edge-quota > span,
+.edge-row strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edge-running, .edge-toggle {
+  margin-inline-start: var(--space-2);
+  padding-inline-start: var(--space-2);
+  border-inline-start: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.edge-toggle, .edge-row {
+  appearance: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.edge-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  border-block: 0;
+  border-inline-end: 0;
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+  -webkit-app-region: no-drag;
+}
+
+.edge-toggle:disabled {
+  cursor: default;
+  opacity: var(--disabled-opacity);
+}
+
+.edge-toggle:hover:not(:disabled), .edge-row:hover { background: var(--bg-hover); }
+.edge-toggle:focus-visible, .edge-row:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+}
+
+.edge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--status-failed);
+}
+
+.edge-quota .tier1 { color: var(--accent); }
+.edge-quota .tier2 { color: var(--status-queued); }
+.edge-quota .tier3, .edge-failure { color: var(--status-failed); }
+
+.edge-scroll {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-block-start: 1px solid var(--border);
+}
+
+.edge-item + .edge-item { border-block-start: 1px solid var(--border-subtle); }
+
+.edge-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  text-align: start;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+}
+
+.edge-row > span { flex: none; }
+.edge-row[aria-expanded="true"] {
+  border-inline-start: 3px solid var(--accent);
+  background: var(--accent-soft);
+}
+
+.edge-card, .edge-message { padding: var(--space-2) var(--space-3); }
+.edge-card {
+  display: grid;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.edge-card-links, .edge-card .permission-actions, .edge-card .uq-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.edge-card :is(.permission-banner, .uq-card) {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2);
+  max-height: none;
+  overflow: visible;
+}
+
+.edge-card :is(.permission-head, .permission-actions) { flex-wrap: wrap; }
+.edge-card .permission-id { display: none; }
+.edge-card .permission-pick button { margin: var(--space-1); }
+.edge-card .permission-pick button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.edge-card p, .edge-message {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.edge-card [role="alert"]:not(.permission-banner), .edge-message[role="alert"] { color: var(--status-failed); }

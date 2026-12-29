@@ -261,6 +261,28 @@ async function main() {
     const storeA = new TaskStore(dir, { recoverRunning: false })
     const storeB = new TaskStore(dir, { recoverRunning: false })
     const prompts = []
+    // Exercise the real notification click path without a desktop or permission dialog.
+    const electronStub = path.join(bundleDir, 'notification-stub.mjs')
+    fs.writeFileSync(electronStub, `
+      import { EventEmitter } from 'node:events'
+      export class Notification extends EventEmitter {
+        static isSupported() { return true }
+        constructor(options) { super(); this.options = options }
+        show() { Notification.shown.push(this) }
+        static shown = []
+      }
+    `)
+    const notifierFile = path.join(bundleDir, 'notifier.cjs')
+    await build({
+      stdin: { contents: "export { createRunnerTaskNotifier } from './src/main/index/system-notifications'; export { Notification } from 'electron'", resolveDir: root },
+      alias: { electron: electronStub }, outfile: notifierFile, bundle: true, platform: 'node', format: 'cjs'
+    })
+    const { createRunnerTaskNotifier, Notification } = await import(pathToFileURL(notifierFile).href)
+    const focused = []
+    const notify = createRunnerTaskNotifier({ getMainWindow: () => ({
+      show: () => focused.push('show'), focus: () => focused.push('focus'),
+      webContents: { send: (channel, id) => focused.push(channel, id) }
+    }) })
     let starts = 0
     let latestEvents = null
     const signature = { text: 'Bash', args: '{"cmd":"ls"}' }
@@ -282,44 +304,53 @@ async function main() {
     const runnerA = new TaskRunner(
       storeA,
       new Map([[backend.id, backend]]),
-      opts({ concurrency: 2, doomLoopThreshold: 3 }),
+      opts({ concurrency: 2, doomLoopThreshold: 3, notify: true }),
       undefined,
       // Only fresh requests matter; the broker republishes settled ones with a
       // resolution through the same channel.
-      { send: (channel, payload) => { if (channel === 'task:permission' && !payload.request?.resolution) prompts.push(payload.request) } }
+      { notify, send: (channel, payload) => { if (channel === 'task:permission' && !payload.request?.resolution) prompts.push(payload.request) } }
     )
     const task = storeA.create({ title: 'perm', prompt: 'go', workdir: '', backend: backend.id, goalId: 'goal_perm' })
     runnerA.enqueue(task)
     check(await until(() => prompts.length === 1), 'run 1 trips the doom-loop guard')
+    const reminders = () => Notification.shown.filter(n => n.options.title.includes('等待权限审批'))
+    check(reminders().length === 1 && !JSON.stringify(reminders()[0].options).includes('cmd'), 'pending approval shows a single reminder without tool input')
+    reminders()[0].emit('click')
+    check(focused.join(',') === ['show', 'focus', 'task:focus', task.id].join(','), 'clicking the reminder opens the requesting task')
     // End the observed run and let the same runner claim the replacement, so the
     // stale answer and the replacement guard window live in one runner instance.
     check(!!releaseRun(storeB, task.id), 'the run is replaced while the approval is pending')
     runnerA.enqueue(storeB.get(task.id))
     check(await until(() => starts === 2), 'the replacement run starts in the same runner')
 
+    const approve = ({ brokerId, requestToken }) => runnerA.resolvePermission({
+      brokerId, requestToken, decision: { decision: 'allow', optionId: 'allow' }
+    })
     const stale = prompts[0]
-    const resolved = runnerA.resolvePermission(stale.requestId, 'allow', 'allow', stale.requestToken)
+    const resolved = approve(stale)
     check(resolved.ok === false, `the stale approval is rejected (got ${JSON.stringify(resolved)})`)
     await sleep(150)
     latestEvents.onEvent(toolEvent())
     check(await until(() => prompts.length === 2), `the replacement run still trips the guard (prompts ${prompts.length})`)
     check(!storeA.readEvents(task.id).some((event) => (event.text ?? '').includes('人工审批通过')), 'the stale approval wrote no event into the replacement run')
     const fresh = prompts[1]
-    const freshResult = runnerA.resolvePermission(fresh.requestId, 'allow', 'allow', fresh.requestToken)
+    const freshResult = approve(fresh)
     check(freshResult.ok === true, `the current run approval remains answerable (got ${JSON.stringify(freshResult)})`)
+    await Promise.resolve()
+    check(reminders().length === 2, 'a new run can notify again and settlement does not notify')
     const child = storeA.create({ title: 'read-only', prompt: 'inspect', workdir: '', backend: backend.id, parentTaskId: task.id, investigation: true })
     const permission = (requestId, toolName) => ({ requestId, toolName, reason: 'test', riskLevel: 'low', input: { path: 'a' }, options: [{ optionId: 'allow', name: 'allow', response: { decision: 'allow' } }] })
     check((await runnerA.askPermission(child.id, permission('write-denied', 'Write'))).decision === 'deny', 'readonly worker refuses write approval')
     const reading = runnerA.askPermission(child.id, permission('read-allowed', 'Read'))
     const readPending = runnerA.pendingPermissions(child.id)[0]
-    check(!!readPending && runnerA.resolvePermission(readPending.requestId, 'allow', 'allow', readPending.requestToken).ok, 'readonly worker can approve a known read tool')
+    check(!!readPending && approve(readPending).ok, 'readonly worker can approve a known read tool')
     check((await reading).decision === 'allow', 'readonly read reaches the provider')
     const beforePause = runnerA.askPermission(child.id, permission('parent-pause', 'Read'))
-    const oldToken = runnerA.pendingPermissions(child.id)[0].requestToken
+    const oldPending = runnerA.pendingPermissions(child.id)[0]
     storeA.update(task.id, { relayControl: 'pause' })
     runnerA.pushTask(task.id)
     check((await beforePause).decision === 'deny', 'parent push invalidates a child pending approval')
-    check(!runnerA.resolvePermission('parent-pause', 'allow', 'allow', oldToken).ok, 'child token cannot be replayed after parent pause')
+    check(!approve(oldPending).ok, 'child token cannot be replayed after parent pause')
 
     await runnerA.shutdown()
   }

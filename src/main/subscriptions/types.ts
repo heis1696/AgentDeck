@@ -1,10 +1,23 @@
 // 订阅监控内部状态类型与 SubscriptionManager 初始化配置接口。
 
 import http from 'node:http'
-import type { QuotaAlertLevel, QuotaAlertTiers } from '../../shared/subscriptions'
+import type { QuotaAlertLevel, QuotaAlertTiers, QuotaObservation } from '../../shared/subscriptions'
 import type { SubscriptionAccountView, SubscriptionProvider, SubscriptionQuota, SubscriptionSource } from '../../shared/subscriptions'
 
-export interface StoredAccount {
+export interface QuotaCooldown {
+  endpoint: string
+  retryAt: number
+}
+
+export interface AccountQuotaState extends QuotaObservation {
+  lastCheckedAt?: number
+  quota?: SubscriptionQuota
+  error?: string
+  status?: SubscriptionAccountView['status']
+  cooldown?: QuotaCooldown
+}
+
+export interface StoredAccount extends AccountQuotaState {
   id: string
   provider: SubscriptionProvider
   source: SubscriptionSource
@@ -18,11 +31,33 @@ export interface StoredAccount {
   expiresAt?: number
   projectId?: string
   region?: 'cn' | 'intl'
-  lastCheckedAt?: number
-  quota?: SubscriptionQuota
-  error?: string
-  status?: 'ok' | 'expired' | 'error' | 'idle'
 }
+
+export interface DiscoveredAccount extends StoredAccount {
+  fingerprint: string
+}
+
+export interface AccountGeneration {
+  account: StoredAccount
+  fingerprint?: string
+  batch?: Promise<SubscriptionAccountView[]>
+}
+
+export interface QuotaSamplePoint {
+  at: number
+  rem: number
+}
+
+export interface QuotaWindowSamples {
+  identityHash: string
+  durationMs: number
+  resetAt: number
+  plan?: string
+  updatedAt: number
+  points: QuotaSamplePoint[]
+}
+
+export type QuotaSamplesMap = Record<string, Record<string, QuotaWindowSamples>>
 
 export interface PersistedState {
   accounts: StoredAccount[]
@@ -35,7 +70,9 @@ export interface PersistedState {
   /** 用户主动移除的外部发现条目 ID，避免每次 list() 又自动冒出来；scanLocal 会清空重扫 */
   dismissedExternalIds: string[]
   /** 仅缓存外部发现账号最近一次配额快照与报错，不复制其 token */
-  externalSnapshots: Record<string, { lastCheckedAt?: number; quota?: SubscriptionQuota; error?: string; status?: StoredAccount['status'] }>
+  externalSnapshots: Record<string, AccountQuotaState & { fingerprint?: string }>
+  /** 轻量有界窗口采样历史（按 accountId -> windowId 隔离，仅存时间戳、剩余百分比与非敏感身份摘要） */
+  quotaSamples: QuotaSamplesMap
 }
 
 export interface OAuthSession {

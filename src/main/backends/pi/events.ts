@@ -1,6 +1,7 @@
 import { isJsonObject, jsonNumber, jsonObject, jsonString, toolEvent } from '../cli-common'
 import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
 import type { ContextUsagePatch } from '../../../shared/types'
+import { handlePiExtensionUi } from './extension-ui'
 import { emitTurn, parseCompactionAfterTokens, recordAssistantFailure, settleTurnNow, touchTurn } from './settlement'
 import type { PiSessionContext } from './types'
 
@@ -42,11 +43,8 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
     const eventType = jsonString(j.type)
 
     if (eventType === 'extension_ui_request') {
-      const id = typeof j.id === 'string' || typeof j.id === 'number' ? j.id : ''
-      const method = jsonString(j.method)
-      if (id !== '' && (method === 'select' || method === 'confirm' || method === 'input' || method === 'editor')) {
-        ctx.conn.write({ type: 'extension_ui_response', id, cancelled: true })
-      }
+      // select/confirm/input 进提问卡，editor/未知对话自动取消，notify 族免应答（详见 extension-ui.ts）
+      handlePiExtensionUi(ctx, j)
       return
     }
 

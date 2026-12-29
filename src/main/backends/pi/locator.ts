@@ -1,24 +1,20 @@
 import { execFile } from 'node:child_process'
-import fs from 'node:fs'
+import { realFile, scoopSidecar, isRegularFile } from '../windows-shim'
 import os from 'node:os'
 import path from 'node:path'
-import { sameExecutablePath } from '../cli-common'
-import { findOnPath, findSystemNode, resolveCli, type ResolvedCli } from '../cli-locator'
+import { cliExecutionEnv } from '../cli-common'
+import { findSystemNode, inspectCliPath, resolveCli, type ResolvedCli } from '../cli-locator'
 
+/** Electron fallback 环境统一走 cli-common 公共实现（平台路径大小写处理一致）；保留原公开签名 */
 export function piExecEnv(command: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = extra ? { ...process.env, ...extra } : { ...process.env }
-  if (process.versions.electron && sameExecutablePath(command, process.execPath)) {
-    env.ELECTRON_RUN_AS_NODE = '1'
-  }
-  return env
+  return cliExecutionEnv(command, extra)
 }
 
 function resolvePiNode(): string {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
   const piNode = path.join(localAppData, 'pi-node', 'current', 'node.exe')
-  try {
-    if (fs.existsSync(piNode)) return piNode
-  } catch {}
+  const real = realFile(piNode)
+  if (real && path.basename(real).toLowerCase() === 'node.exe' && !isRegularFile(scoopSidecar(piNode)) && !isRegularFile(scoopSidecar(real))) return piNode
   return findSystemNode() ?? process.execPath
 }
 
@@ -26,37 +22,30 @@ function resolvePiNode(): string {
  * 解析 pi 可执行文件：
  * 1) 优先 PATH（标准 exe / posix 脚本 / npm .cmd）；
  * 2) Windows 官方 install.ps1 生成的 pi.cmd 调用同目录 pi-launcher.js（无 node_modules 布局）；
- * 3) 未禁用兜底时检查平台默认落点。
+ *    仅在垫片实际执行行校验通过（同目录 launcher + %* 原样转发）时采用；
+ * 3) 未禁用兜底时检查平台默认落点（普通文件才有效，目录伪装不算）。
  */
 export function resolvePi(options?: { disableFallback?: boolean }): ResolvedCli | null {
   const direct = resolveCli('pi')
-  if (direct) return direct
-
-  const found = findOnPath('pi')
-  if (found && found.toLowerCase().endsWith('.cmd')) {
-    const launcherJs = path.join(path.dirname(found), 'pi-launcher.js')
-    try {
-      if (fs.existsSync(launcherJs)) {
-        return { command: resolvePiNode(), prefixArgs: [launcherJs], origin: found }
-      }
-    } catch {}
+  if (direct) {
+    if (process.platform === 'win32' && path.basename(direct.origin).toLowerCase() === 'pi.cmd' &&
+        direct.prefixArgs[0]?.toLowerCase() === path.join(path.dirname(direct.origin), 'pi-launcher.js').toLowerCase()) {
+      return { ...direct, command: resolvePiNode() }
+    }
+    return direct
   }
 
   if (!options?.disableFallback && process.env.AGENTDECK_PI_DISABLE_FALLBACK !== '1') {
     if (process.platform === 'win32') {
       const launcherJs = path.join(os.homedir(), '.pi', 'agent', 'bin', 'pi-launcher.js')
-      try {
-        if (fs.existsSync(launcherJs)) {
-          return { command: resolvePiNode(), prefixArgs: [launcherJs], origin: launcherJs }
-        }
-      } catch {}
+      if (inspectCliPath(launcherJs).kind === 'node') {
+        return { command: resolvePiNode(), prefixArgs: [launcherJs], origin: launcherJs }
+      }
     } else {
       const bin = path.join(os.homedir(), '.pi', 'agent', 'bin', 'pi')
-      try {
-        if (fs.existsSync(bin)) {
-          return { command: bin, prefixArgs: [], origin: bin }
-        }
-      } catch {}
+      if (isRegularFile(bin)) {
+        return { command: bin, prefixArgs: [], origin: bin }
+      }
     }
   }
 

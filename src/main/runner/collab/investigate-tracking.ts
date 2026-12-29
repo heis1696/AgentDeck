@@ -3,6 +3,7 @@ import type { Task } from '../../../shared/types'
 import { isOfficeTask } from '../../agent-sessions'
 import { effectiveDelegateOwner } from '../../../shared/dispatch-identity'
 import type { TaskExpectation } from '../../store'
+import { hasFeedbackReceipt, taskReportVersion } from '../../execution/feedback-journal'
 import type { InvestigationTrackingPorts } from './ports'
 
 export class InvestigationTracking {
@@ -73,6 +74,7 @@ export class InvestigationTracking {
       executionOwner: snap.executionOwner,
       attempt: snap.attempt,
       endedAt: snap.endedAt,
+      reportVersionDigest: taskReportVersion(snap),
       ...(owner ? { delegateOwnerRunId: owner } : {})
     }
   }
@@ -95,7 +97,8 @@ export class InvestigationTracking {
     if (!this.supportsLateInvestigationDelivery(task)) return []
     return this.ports.store.list().filter((child) => child.investigation === true && child.parentTaskId === task.id
       && !child.delegateDeliveredAt
-      && this.isInvestigationSettled(child))
+      && this.isInvestigationSettled(child)
+      && !hasFeedbackReceipt(task, child))
   }
 
   /** 迟到调查回灌的单篇原始正文（不做硬截断，由统一预算管线与无损副本承载全文） */

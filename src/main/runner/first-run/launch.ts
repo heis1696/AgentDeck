@@ -1,5 +1,5 @@
 // 首跑的启动节点：集成基线、续跑提示、后端启动与原生分叉失败回退、会话绑定。
-import type { BackendSession, BackendSessionEvents } from '../../backends/types'
+import { canReplayTurn, type BackendSession, type BackendSessionEvents } from '../../backends/types'
 import type { TurnRecord } from '../../execution/identity'
 import { runCondition } from '../../execution/identity'
 import { getResumableIntegrationBranch, isIntegrationBranch } from '../../git'
@@ -101,7 +101,12 @@ export async function startFirstRun(
     ports.runtimeStatus?.setPhase(taskId, 'starting', { runId: claim.runId, detail: `启动 ${backend.id} 会话` })
     session = await startSession(launchPrompt, usedNativeFork ? task.forkFromSessionId : undefined, progress.firstTurnState.turnRecord, attemptEvents)
   } catch (err) {
-    if (!usedNativeFork || nativeProducedOutput || !ports.isCurrentRun(claim)) throw err
+    if (!usedNativeFork || !ports.isCurrentRun(claim)) throw err
+    if (nativeProducedOutput || !canReplayTurn(err)) {
+      throw Object.assign(new Error(err instanceof Error ? err.message : String(err), { cause: err }), {
+        delivery: nativeProducedOutput ? 'accepted' : 'uncertain'
+      })
+    }
     usedNativeFork = false
     const reason = err instanceof Error ? err.message : String(err)
     ports.note(taskId, `⚠ 原生会话 Fork 失败（${reason.slice(0, 160)}），已自动回退为上下文快照模式启动`, runCondition(claim))

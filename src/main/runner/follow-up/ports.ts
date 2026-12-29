@@ -2,7 +2,7 @@
 // attach* 注入的服务与处理器晚于构造才赋值，一律做成 getter 或函数，使用时读取。
 import type { CollabProtocol, RecoveryHandoffTicket, RequestSpanStamp } from '../../../shared/dispatch-identity'
 import type { TriageAssessInput, TriageAssessResult } from '../../../shared/triage'
-import type { Task, ThinkingLevel } from '../../../shared/types'
+import type { Task, TaskEvent, ThinkingLevel } from '../../../shared/types'
 import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult } from '../../backends/types'
 import type { AgentLike } from '../../collab-types'
 import type { DoomWindow } from '../../execution/doom-window'
@@ -47,14 +47,14 @@ export interface AdmissionPorts {
 /** 认领与认领后的准备 */
 export interface FollowUpClaimPorts {
   readonly shuttingDown: boolean
-  readonly store: Pick<TaskStore, 'claimRun'>
+  readonly store: Pick<TaskStore, 'claimRun' | 'transaction'>
   readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'beginRun' | 'setPhase'>
   readonly doomWindows: Pick<DoomWindow, 'forget'>
   readonly requestSpans: Pick<RequestSpans, 'stampFollowUp'>
   sealInvestigationTask(taskId: string): void
   openClaimedRun(claim: RunClaim, backend: AgentBackend, session: 'reuse'): { collabProtocol: CollabProtocol; reservedTicket: RecoveryHandoffTicket | null; feedback: RunFeedbackState }
   recordChildDispatchAttempt(claimed: Task, runId: string, kind: 'followup', opts: { followUpOrigin?: 'user' }): void
-  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp, origin?: 'user' | 'system'): void
+  recordUser(taskId: string, text: string, expected?: TaskExpectation, requestSpan?: RequestSpanStamp, origin?: 'user' | 'system', eventId?: string): TaskEvent | null
   pushTask(taskId: string): void
   failLaunch(claim: RunClaim, error: string, opts?: { closeSession?: boolean }): Promise<boolean>
 }

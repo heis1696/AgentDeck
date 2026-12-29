@@ -146,10 +146,12 @@ export class CouncilTurn {
       boundaryText: host?.roleKind === 'leader' ? '脑内会议纪要已回灌，等待领队继续' : '脑内会议纪要已回灌，等待继续',
       reports: allRegisteredReports,
       ...plan,
-      onAcknowledge: () => { runState.budget.councilCount += settledCouncils.length }
+      requestKey: councilIds.join('\n'),
+      onCommitted: () => { runState.budget.councilCount += settledCouncils.length }
     })
     if (!this.ports.isCurrentRun(claim)) return { handled: false }
     if (!delivered.ok) throw turnErrorWithReason(delivered.error || '脑内会议纪要回灌回合失败', delivered.endReason)
+    if (delivered.deduplicated || delivered.recovered) return { handled: false }
     return {
       handled: true,
       response: delivered.response ?? '',

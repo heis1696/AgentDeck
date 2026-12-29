@@ -41,7 +41,7 @@
 |---|---|---|
 | [INSTALLER-FREE-HOT-UPDATE.md](archive/INSTALLER-FREE-HOT-UPDATE.md) | 免安装热更方案讨论稿（三层模型、rename dance、分发形态对比） | B · 被 HOT-UPDATE-IMPL-DESIGN.md 取代并实施；§5 仍被 `src/main/hot/shell.ts` 注释引为设计依据 |
 
-### 外部项目拆解（`teardown/`，2026-09-09/10，均为 B 档调研快照）
+### 外部项目拆解（`teardown/`，均为 B 档调研快照）
 
 | 文档 | 拆解对象 |
 |---|---|
@@ -52,11 +52,13 @@
 | [OPENCODE-TEARDOWN.md](archive/teardown/OPENCODE-TEARDOWN.md) | opencode（agentdeck 上游协议；server 适配已落地 API.md §6） |
 | [OUROBOROS-TEARDOWN.md](archive/teardown/OUROBOROS-TEARDOWN.md) | ouroboros（Loop 4 自我改进样本） |
 | [MULTI-AGENT-MEETING-TEARDOWN.md](archive/teardown/MULTI-AGENT-MEETING-TEARDOWN.md) | 多 agent 会议/圆桌系统专项轮（会议模式外部参照） |
+| [AGENT-HUD-TEARDOWN.md](archive/teardown/AGENT-HUD-TEARDOWN.md) | jazzenchen/agent-hud-open（2026-12-29 v2 联合深化版，源码拆解 + Astra/Claude 双轨对标 + P0–P2 优化路线） |
 
 ### 报告（`reports/`，均为 B 档一次性产物）
 
 | 文档 | 一句话 | 状态 |
 |---|---|---|
+| [YOU-1477-HUD.md](archive/reports/YOU-1477-HUD.md) | Agent HUD 对标实施记录，四批 20 项、离线验收与待实测范围 | B · 交付记录 |
 | [AGENTDECK-ANALYSIS.md](archive/reports/AGENTDECK-ANALYSIS.md) | v0.3.0 封板 demo 的全量源码分析（健康基线 + 问题清单） | B · 对象已落后 30+ 个版本 |
 | [ARCHITECTURE-AUDIT-2026-12.md](archive/reports/ARCHITECTURE-AUDIT-2026-12.md) | 2026-12-27 三轮架构审查合并档案（结构、耦合与重复、流程未统一），含待修清单与实施顺序 | B · 基线 v0.58.0，所列问题待排期 |
 | [ARCHITECTURE-REVIEW.md](archive/reports/ARCHITECTURE-REVIEW.md) | 2026-09-09 执行管线全局体检 | B · 多数发现已修复 |

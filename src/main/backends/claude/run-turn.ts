@@ -13,7 +13,7 @@ import { createClaudeSettlementState } from './settlement'
 import { createClaudeBgState } from './background'
 import { createClaudeLineHandler } from './events'
 import { createClaudePrediction, emitClaudePrediction, probeClaudePrediction } from './prediction'
-import type { ClaudeTurnConfig, ClaudeTurnContext } from './types'
+import type { ClaudeBackendOptions, ClaudeTurnConfig, ClaudeTurnContext } from './types'
 
 /** 跑一次（新会话或 resume）；resolve 于回合终态（最终 result 或进程退出） */
 export async function runClaudeTurn(
@@ -31,7 +31,8 @@ export async function runClaudeTurn(
   forkSession?: boolean,
   idleTimeoutMs?: number,
   thinkingProtocol?: string,
-  extraMcpServers?: readonly BackendExtraMcpServer[]
+  extraMcpServers?: readonly BackendExtraMcpServer[],
+  options?: ClaudeBackendOptions
 ): Promise<{ sessionId: string } & BackendTurnResult> {
   const sink = events.openPromptPrediction?.()
   const config: ClaudeTurnConfig = {
@@ -47,7 +48,8 @@ export async function runClaudeTurn(
     forkSession,
     idleTimeoutMs,
     thinkingProtocol,
-    extraMcpServers
+    extraMcpServers,
+    ...(options?.pidRegistry ? { pidRegistry: options.pidRegistry } : {})
   }
   const resolved = resolveCli('claude')
   if (!resolved) throw new Error('PATH 上找不到 claude')
@@ -139,7 +141,7 @@ export async function runClaudeTurn(
   ]
   const usage = createClaudeUsageState(model)
   const settlement = createClaudeSettlementState(config, usage)
-  const bg = createClaudeBgState(events, usage, settlement)
+  const bg = createClaudeBgState(events, usage, settlement, config)
   settlement.onBeforeFinish = (waitOutcome) => {
     if (waitOutcome === 'manual-complete') prediction?.cancel()
     bg.exitBgWait(waitOutcome)
@@ -181,12 +183,16 @@ export async function runClaudeTurn(
     }
   })
   settlement.runner = runner
+  if (typeof runner.child.pid === 'number' && Number.isSafeInteger(runner.child.pid) && runner.child.pid > 0) {
+    settlement.processPid = runner.child.pid
+  }
   activeRunner = runner
   detachDegraded = settlement.detachDegraded
   completeBackgroundWait = bg.completeBackgroundWait
   if (!sink) registerLaunch()
 
   void runner.exited.then((exitInfo) => {
+    settlement.processPid = undefined
     cleanupTempFiles()
     // In background turns the exit itself can decide the true final result.
     // Let finishMain run first, even when the last suggestion arrived in the pipe drain.

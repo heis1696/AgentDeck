@@ -242,6 +242,8 @@ if (gitAvailable) {
 }
 
 // ---- 配额熔断 ----
+const quotaNow = Date.UTC(2026, 0, 1, 12)
+const quotaHour = 60 * 60_000
 {
   const lowAccount = {
     id: 'acc_claude',
@@ -249,16 +251,71 @@ if (gitAvailable) {
     source: 'oauth',
     label: 'Claude Main',
     status: 'ok',
-    quota: { checkedAt: 1, windows: [{ id: '5h', label: '5h 窗口', usedPercent: 90, remainingPercent: 10 }] }
+    quota: { checkedAt: quotaNow, windows: [{ id: '5h', label: '5h 窗口', usedPercent: 90, remainingPercent: 10 }] }
   }
-  const abnormal = { id: 'acc_bad', provider: 'claude', source: 'oauth', label: 'Bad', status: 'error', error: 'token expired' }
-  ok(checkQuotaGuard('claude', 'off', [lowAccount], undefined).blocked === false, 'quota guard off never blocks')
-  ok(checkQuotaGuard('opencode', 'tier3', [lowAccount], undefined).blocked === false, 'unknown backend has no provider account and passes')
-  ok(checkQuotaGuard('claude', 'tier2', [lowAccount], undefined).blocked === true, 'quota tier2 blocks at 10% remaining')
-  ok(checkQuotaGuard('claude', 'tier3', [lowAccount], undefined).blocked === false, 'quota tier3 passes at 10% remaining')
-  const tier3Acc = { ...lowAccount, id: 'acc_low3', quota: { checkedAt: 1, windows: [{ id: '5h', label: '5h', usedPercent: 97, remainingPercent: 3 }] } }
-  ok(checkQuotaGuard('claude', 'tier3', [tier3Acc], undefined).blocked === true, 'quota tier3 blocks at 3% remaining')
-  ok(checkQuotaGuard('claude', 'tier3', [abnormal], undefined).blocked === true, 'quota guard blocks abnormal account status')
+  const abnormal = { id: 'acc_bad', provider: 'claude', source: 'oauth', label: 'Bad', status: 'error', error: 'token expired', lastCheckedAt: quotaNow }
+  const guard = (accounts, tier = 'tier2', tiers) => checkQuotaGuard('claude', tier, accounts, tiers, quotaNow)
+  ok(guard([lowAccount], 'off').blocked === false, 'quota guard off never blocks')
+  ok(checkQuotaGuard('opencode', 'tier3', [lowAccount], undefined, quotaNow).blocked === false, 'unknown backend has no provider account and passes')
+  ok(guard([lowAccount]).blocked === true, 'quota tier2 blocks at 10% remaining')
+  ok(guard([lowAccount], 'tier3').blocked === false, 'quota tier3 passes at 10% remaining')
+  const tier3Acc = { ...lowAccount, id: 'acc_low3', quota: { checkedAt: quotaNow, windows: [{ id: '5h', label: '5h', usedPercent: 97, remainingPercent: 3 }] } }
+  ok(guard([tier3Acc], 'tier3').blocked === true, 'quota tier3 blocks at 3% remaining')
+  ok(guard([abnormal], 'tier3').blocked === true, 'quota guard blocks abnormal account status')
+  ok(guard([lowAccount], 'tier3', { tier3: { remainingPercent: 10 } }).blocked, 'custom threshold includes equality')
+  ok(!guard([lowAccount], 'tier2', { tier2: { remainingPercent: 9 } }).blocked, 'custom threshold below remaining passes')
+
+  const window = lowAccount.quota.windows[0]
+  const healthy = { ...window, usedPercent: 50, remainingPercent: 50 }
+  const local = { ...lowAccount, id: 'local', source: 'local-cli', quota: { checkedAt: quotaNow, windows: [healthy] } }
+  const expired = { ...abnormal, status: 'expired', error: 'private failure detail' }
+  ok(!guard([expired, local]).blocked && guard([local, expired]).quotaNote.includes('50%'), 'unique local login ignores unrelated expired account')
+  ok(guard([local, lowAccount]).quotaNote.includes('50%'), 'local login wins over lower remote quota')
+  ok(guard([abnormal, { ...lowAccount, source: 'local-cli' }]).blocked, 'low local quota still blocks')
+  for (const accounts of [[expired, lowAccount], [local, { ...expired, source: 'local-cli' }]]) {
+    const result = guard(accounts)
+    ok(!result.blocked && result.quotaNote.includes('无法确定'), 'ambiguous same-provider accounts pass with explanation')
+  }
+  ok(guard([expired]).blocked && !guard([expired]).quotaNote.includes(expired.error), 'recent expiry blocks without raw error')
+  ok(!guard([{ ...expired, lastCheckedAt: quotaNow - quotaHour - 1 }]).blocked, 'old expiry passes')
+  ok(!guard([{ ...expired, lastCheckedAt: undefined }]).blocked, 'untimed expiry passes')
+  ok(!guard([{ ...abnormal, lastCheckedAt: quotaNow + 1 }]).blocked, 'future account failure passes')
+  ok(!guard([{ ...abnormal, lastCheckedAt: undefined }]).blocked, 'untimed account failure passes')
+
+  const withQuota = patch => ({ ...lowAccount, quota: { ...lowAccount.quota, ...patch } })
+  const old = quotaNow - quotaHour - 1
+  for (const [label, account] of [
+    ['missing time', withQuota({ checkedAt: undefined })],
+    ['legacy time too old', withQuota({ checkedAt: old })],
+    ['future observation', withQuota({ observedAt: quotaNow + 1 })],
+    ['old window overrides fresh quota', withQuota({ windows: [{ ...window, observedAt: old }] })],
+    ['window reset', withQuota({ windows: [{ ...window, resetAt: quotaNow }] })],
+    ['failed refresh', { ...lowAccount, status: 'error', lastAttemptAt: quotaNow, staleReason: 'error' }],
+    ['later failed attempt', withQuota({ observedAt: quotaNow - 1, lastAttemptAt: quotaNow })],
+    ['retained window', withQuota({ windows: [{ ...window, staleReason: 'error' }] })],
+    ['rate limit', { ...abnormal, staleReason: 'rate-limited', retryAt: quotaNow + 1 }],
+    ['legacy HTTP 429', { ...abnormal, error: 'HTTP 429' }],
+    ['quota retry pending', withQuota({ retryAt: quotaNow + 1 })],
+    ['window rate limit', withQuota({ windows: [{ ...window, staleReason: 'rate-limited' }] })],
+    ['empty quota', withQuota({ quality: 'empty' })],
+    ['unavailable quota', withQuota({ quality: 'unavailable' })],
+    ['no windows', withQuota({ windows: [] })],
+    ['invalid percentage', withQuota({ windows: [{ ...window, remainingPercent: -1 }] })],
+    ['no percentages', withQuota({ windows: [{ ...window, usedPercent: null, remainingPercent: null }] })]
+  ]) {
+    const result = guard([account])
+    ok(!result.blocked && !result.quotaNote.includes('正常') && result.quotaNote.includes('放行'), `${label} passes without claiming normal quota`)
+  }
+  ok(guard([withQuota({ checkedAt: quotaNow - quotaHour })]).blocked, 'two refresh intervals remain valid at the boundary')
+  ok(guard([withQuota({ checkedAt: old, windows: [{ ...window, observedAt: quotaNow }] })]).blocked, 'window observation takes priority over legacy time')
+  ok(guard([{ ...lowAccount, staleReason: 'expired', lastAttemptAt: quotaNow }]).blocked, 'fresh identity expiry takes priority over retained quota')
+  const mixed = windows => ({ ...withQuota({ quality: 'partial', staleReason: 'partial', windows }), staleReason: 'partial', lastAttemptAt: quotaNow })
+  const retained = { ...window, staleReason: 'partial', observedAt: quotaNow - 1000 }
+  ok(guard([mixed([retained, { ...window, observedAt: quotaNow }])]).blocked, 'manager partial metadata keeps fresh low windows eligible')
+  ok(!guard([mixed([retained, { ...healthy, observedAt: quotaNow }])]).blocked, 'retained low window alone cannot block')
+  const partial = withQuota({ quality: 'partial', windows: [{ ...window, resetAt: quotaNow }, healthy] })
+  ok(!guard([partial]).blocked && guard([partial]).quotaNote.includes('50%'), 'partial quota ignores reset window')
+  ok(guard([withQuota({ quality: 'partial', windows: [healthy, { ...window, remainingPercent: null }] })]).blocked, 'partial quota still protects valid used-percent window')
 
   const autoStore = new AutomationStore(tmp('agentdeck-auto-quota-'))
   const dir = tempDirWithFile()
@@ -274,14 +331,39 @@ if (gitAvailable) {
     agentId: 'agent_claude',
     outputMode: 'always_issue'
   })
+  const calls = []
+  let now = quotaNow
+  let presetAccount = lowAccount
   const h = makeHarness(autoStore, {
+    now: () => now,
     getAgent: (id) => id === 'agent_claude' ? { id: 'agent_claude', name: 'Claude 队员', backend: 'claude' } : undefined,
-    getSubscriptionAccounts: () => [lowAccount]
+    getSubscriptionAccounts: agentId => {
+      calls.push(agentId)
+      return agentId === 'agent_claude' ? [presetAccount] : [local, expired]
+    }
   })
+  const dry = h.engine.dryRun(automation.id)
+  ok(calls.length === 1 && calls[0] === automation.agentId, 'dry-run uses the assigned agent for preset selection')
   const res = h.engine.runPatrol(automation.id, 'schedule')
+  ok(calls.length === 2 && calls.every(id => id === automation.agentId), 'dry-run and patrol resolve preset accounts by actual agent id')
+  ok(dry.stopAt === 'quota_guard' && dry.quotaNote === res.run?.quotaNote, 'dry-run and scheduled patrol agree on target quota')
   ok(res.ok && res.run?.status === 'skipped_quota_low' && h.created.length === 0, 'quota guard skips run with zero task creation')
   ok(typeof res.run?.quotaNote === 'string' && res.run.quotaNote.includes('熔断'), 'quota skip records clear quotaNote')
-  ok(autoStore.get(automation.id).nextRunAt > Date.now(), 'quota skip advances nextRunAt')
+  ok(autoStore.get(automation.id).nextRunAt > now, 'quota skip advances nextRunAt')
+  now += quotaHour
+  presetAccount = { ...expired, lastAttemptAt: now }
+  ok(h.engine.dryRun(automation.id).stopAt === 'quota_guard' && h.engine.tick() === 1 && h.created.length === 0, 'scheduler protects recently expired preset')
+  const expiredRun = autoStore.listRuns(automation.id, 1)[0]
+  ok(expiredRun.status === 'skipped_quota_low' && !JSON.stringify(expiredRun).includes(expired.error), 'expired run history omits raw failure details')
+  now += quotaHour
+  presetAccount = { ...lowAccount, status: 'error', lastAttemptAt: now, staleReason: 'error' }
+  ok(h.engine.dryRun(automation.id).wouldRun, 'failed refresh with retained quota allows dry-run')
+  presetAccount = { ...lowAccount, quota: { ...lowAccount.quota, checkedAt: now - quotaHour - 1 } }
+  ok(h.engine.dryRun(automation.id).wouldRun, 'dry-run uses the injected clock to age legacy quota')
+  presetAccount = { ...lowAccount, observedAt: now, lastAttemptAt: now, quota: { checkedAt: now, windows: [healthy] } }
+  const recovered = h.engine.dryRun(automation.id)
+  ok(recovered.wouldRun && h.engine.tick() === 1 && h.enqueued.length === 1, 'recovered preset resumes scheduled task creation')
+  ok(autoStore.listRuns(automation.id, 1)[0].quotaNote === recovered.quotaNote && calls.every(id => id === automation.agentId), 'recovered scheduler uses same target and note as dry-run')
 }
 
 // ---- 工作目录校验 ----
@@ -307,13 +389,14 @@ if (gitAvailable) {
 {
   const autoStore = new AutomationStore(tmp('agentdeck-auto-dry-'))
   const dir = tempDirWithFile()
-  const lowAccount = { id: 'acc_claude', provider: 'claude', source: 'oauth', label: 'Claude Main', status: 'ok', quota: { checkedAt: 1, windows: [{ id: '5h', label: '5h', usedPercent: 90, remainingPercent: 10 }] } }
+  const lowAccount = { id: 'acc_claude', provider: 'claude', source: 'oauth', label: 'Claude Main', status: 'ok', quota: { checkedAt: quotaNow, windows: [{ id: '5h', label: '5h', usedPercent: 90, remainingPercent: 10 }] } }
   const good = autoStore.create({ name: 'Good dry', prompt: 'inspect', workdir: dir, scheduleMinutes: 30, output: 'issue', kind: 'patrol', changeGate: 'always', quotaGuard: 'off', outputMode: 'always_issue' })
   const quotaBlocked = autoStore.create({ name: 'Quota dry', prompt: 'inspect', workdir: dir, scheduleMinutes: 30, output: 'issue', kind: 'patrol', changeGate: 'always', quotaGuard: 'tier2', agentId: 'agent_claude', outputMode: 'always_issue' })
   const badWorkdir = autoStore.create({ name: 'Bad dir dry', prompt: 'inspect', workdir: '', scheduleMinutes: 30, output: 'issue', kind: 'patrol', outputMode: 'always_issue' })
   const gitGate = autoStore.create({ name: 'Git gate dry', prompt: 'inspect', workdir: repoDir, scheduleMinutes: 30, output: 'issue', kind: 'patrol', changeGate: 'git_new_commit', outputMode: 'issue_on_alert' })
   if (gitAvailable) autoStore.update(gitGate.id, { lastGitFingerprint: computeGitFingerprint(repoDir, 'git_new_commit').fingerprint })
   const h = makeHarness(autoStore, {
+    now: () => quotaNow,
     getAgent: (id) => id === 'agent_claude' ? { id: 'agent_claude', name: 'Claude 队员', backend: 'claude' } : undefined,
     getSubscriptionAccounts: () => [lowAccount]
   })

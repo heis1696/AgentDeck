@@ -552,6 +552,10 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 **别名解析**（ZCode 的 architecture-check 教训：漏别名的依赖检查有盲区）：解析表 = `tsconfig.json` 的 `compilerOptions.paths`（当前仓库为空，一旦有人加就自动纳入）+ 内建约定 `shared/*`、`@shared/*`、`@/*`。解析不到**绝不静默跳过**——`import-unresolved` 直接失败；vite 里新配了别名却没同步进 tsconfig 时 `alias-not-modeled` 同样失败。
 
+`file-growth` 将工作区的 `scripts/baselines/architecture-structure.baseline.json` 与本地 `refs/heads/main` 比较，或用 `npm run check:architecture -- --base <ref> --json` 明确指定本地提交。上调默认值、提高单文件上限、新增例外、删除较低上限造成的变相放宽和无效数值都会失败。`--baseline` 也不能把违规记为豁免。当前分支就是 main 时默认对照本地已提交的 main，审查已提交的改动请显式传入变更前的基准。
+
+`fileGrowthBaseline.comparison` 记录比对状态，`suggestions` 列出已删文件、可回到默认上限的文件和可下调的具体行数。检查器只给出建议，不改台账。无 Git 的源码副本或本地缺 main 时报告不可比，仍检查现行上限。显式基准缺失、无法读取或损坏则失败。
+
 ### 14.4 护栏：不许空扫描通过
 
 继承 `scripts/graph-index.mjs` 的既有教训（空图静默 exit 0）：两个脚本都设扫描下限与结构断言，任一不满足即非零退出——design 要求命中 ≥60 文件、`polish/*.css` ≥8 个且 `tokens.css` / `styles.css` 存在；architecture 要求 `src/` ≥150 模块且 main / preload / renderer / shared 四域都非空。
@@ -570,7 +574,17 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 - `check:architecture` **已还清至零**（2026-10-03）：唯一存量 `src/main/pet/packs.ts` import 渲染层 `pet.json` 已修复——清单移至 `src/shared/pet-assets/default/pet.json`（主进程与渲染层共同指向单一来源，帧 PNG 仍走渲染层资产管线），`scripts/baselines/architecture.baseline.json` 已删除，验证门改为全量 `npm run check:architecture`。
 - `check:design` **已还清至零**（2026-12-15）：初始 39 条存量已分批全部还清——最后 2 条存量（`AgentsView.tsx` 主题色常量）随 AgentStudio 重构迁入 `src/shared/forge.ts`（`DEFAULT_AGENT_COLOR` / `AGENT_SWATCH_COLORS`），`scripts/baselines/design-tokens.baseline.json` 已收缩为 **0 条**（`entries: []`），全量 `npm run check:design` 与 `npm run check:design -- --check-baseline` 均 0 违例通过。
 
-### 14.7 不在本版范围
+### 14.7 平台边界与双端契约
+
+`check:architecture` 通过 TypeScript AST 检查平台层以外的 Windows 命令、固定路径，以及协议解析模块直接调用操作系统的情况。Windows 命令和路径处理应放在 `src/main/platform/`，协议解析器由调用方注入数据。既有跨进程导入检查仍全量执行。旧 Vite 输出 `src/renderer/out/renderer/assets/` 不重复参与平台检查。
+
+测试须使用临时目录。验证绝对路径拒绝等确需固定路径时，在相应语句上一行写 `// platform-boundary-allow test-unix-absolute-path -- 具体理由`。检测到真实主目录写入时使用规则名 `test-home-write`，应先确认测试已隔离主目录。每条标注只覆盖一处，不能授予真实写入权限。`smoke:changed` 在仅修改脚本或测试时也会运行门禁。
+
+独立台账 `scripts/baselines/platform-boundaries.baseline.json` 只记录规则、相对路径、语法指纹和出现次数。复制或替换命中点会触发新违规。修复存量后用 `npm run check:architecture -- --json` 查看 `platformBaselineRepaid` 并同步收缩台账。`smoke:platform-boundaries` 覆盖正反例和标注范围。
+
+`scripts/fixtures/contract-goldens/` 的 quota、usage、permission、delivery、ipc 五份 JSON 分别通过真实主进程与渲染组件或 API 验证。调整 Git 工作台接口时，同步维护 `ipc.json` 的方法、invoke 通道和订阅映射，运行 `smoke:contract-goldens` 与 `smoke:git-ui-core`。缺项、额外通道、重复和等量替换都会失败。
+
+### 14.8 不在本版范围
 
 `src/shared` 反向纯净性（shared 不得反向依赖三域）、类型环检测、IPC channel 清单与 `docs/API.md` 的一致性——留待后续批次，起步版不一次吞太多规则。
 

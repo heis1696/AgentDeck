@@ -1266,7 +1266,7 @@ try {
         async start({ mcpEndpoint, events, turn }) {
           const b = getBinding(runner, mcpEndpoint)
           dispatchRes = await b.dispatchWorker({ to: 'Alpha', prompt: `D1-${mode}` })
-          await wStartedP
+          if (dispatchRes.ok) await wStartedP
           queueMicrotask(() => events.onTurnEnd(
             useCloseSessionFirst
               ? { ok: false, response: '', error: 'fatal crash' }
@@ -1300,7 +1300,7 @@ try {
       runner.enqueue(t)
       await waitTerminal(store, t.id)
       await sleep(80)
-      const child = store.get(dispatchRes?.childId)
+      const child = store.get(dispatchRes?.childId) ?? store.list().find(c => c.parentTaskId === t.id)
       const rec = store.get(t.id)?.dispatchLedger?.records?.[0]
       const ticket = runner.peekRecoveryTicket(t.id)
       await runner.shutdown()
@@ -1308,8 +1308,8 @@ try {
     }
 
     const always18 = await runCase18('always', false)
-    ok(always18.dispatchRes?.ok === true && always18.dispatchRes.dispatchId === undefined, '18a 持续写失败：派单回执不含 dispatchId')
-    ok(always18.child?.status === 'cancelled' && always18.ticket === undefined, `18a 持续写失败：abandonEarlySpawns 照旧撤销子单且不签票（status=${always18.child?.status}）`)
+    ok(always18.dispatchRes?.ok === false && !always18.dispatchRes.dispatchId && !!always18.dispatchRes.error, '18a 持续写失败：回执拒绝受理，不发放 dispatchId')
+    ok(!always18.child && !always18.rec && always18.ticket === undefined, '18a 持续写失败：不产生子单、受理记录或恢复票据')
 
     const once18 = await runCase18('once', false)
     ok(once18.dispatchRes?.ok === true && typeof once18.dispatchRes.dispatchId === 'string' && once18.rec?.dispatchId === once18.dispatchRes.dispatchId && once18.rec?.state === 'linked',
@@ -2573,7 +2573,7 @@ try {
               ok(!ctxRes.isError && runner.peekRecoveryTicket(taskId)?.state === 'consumed' && effectiveDelegateOwner(store.get(dispatchedChildId)) === run2IdNow,
                 `2F-P1-2 前置：live 首轮只读 MCP 调用成功并触发收编（ticket=${runner.peekRecoveryTicket(taskId)?.state}, childOwner=${effectiveDelegateOwner(store.get(dispatchedChildId))}, run2=${run2IdNow}）`)
               // 随后断线抛出 SESSION_DEAD_RE（零副作用回落 closeSession → resume）
-              throw new Error('EPIPE session closed')
+              throw Object.assign(new Error('EPIPE session closed'), { delivery: 'not_sent' })
             },
             async stop() {},
             async close() {}

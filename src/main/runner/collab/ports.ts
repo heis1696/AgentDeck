@@ -79,7 +79,7 @@ export interface InvestigateBatchPorts extends WaitPorts, RunPorts {
 export interface InvestigateTurnPorts extends FeedbackPorts {
   readonly runtimeStatus?: Pick<RuntimeStatusTracker, 'setPhase'>
   isCurrentRun(claim: RunClaim | undefined): boolean
-  readonly store: Pick<TaskStore, 'get' | 'matches'>
+  readonly store: Pick<TaskStore, 'get' | 'matches'> & Partial<Pick<TaskStore, 'transaction'>>
   readonly taskScopes: Pick<TaskScopes, 'peek'>
   readonly monitorManager: MonitorManager
   readonly mcpServer: Pick<McpDelegationServer, 'hasRun'>

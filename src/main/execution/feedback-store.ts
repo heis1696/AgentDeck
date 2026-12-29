@@ -7,7 +7,7 @@ import type { DispatchRecoveryMode } from '../../shared/dispatch-identity'
 import type { BorrowCall } from '../../shared/borrow'
 import type { RelayConclusionInput } from '../../shared/family'
 import type { TaskExpectation } from '../store'
-import type { BackendTurnEndReason } from '../backends/types'
+import type { BackendTurnEndReason, TurnDelivery } from '../backends/types'
 import type { ConsultCall, ContinueCall, InvestigateCall, ReviewCall, RoundNote } from '../collab-types'
 import type { McpActiveReportEntry } from '../mcp-delegation-server'
 
@@ -96,6 +96,11 @@ export interface FeedbackDeliveryResult {
   readonly batchCount: number
   readonly deliveredReportIds: string[]
   readonly deduplicated?: boolean
+  /** 所有批次均已有回执，本次只补总确认，原回合响应不落账。 */
+  readonly recovered?: boolean
+  /** 已收到原回合回复，但报告在发送期间换代，不能以该回复确认当前版本。 */
+  readonly stale?: boolean
+  readonly delivery?: TurnDelivery
   readonly skippedEmpty?: boolean
   readonly response?: string
   readonly delegationText?: string
@@ -170,6 +175,7 @@ export interface RegisterCouncilReportInput {
 }
 
 export interface RegisterInvestigateReportInput {
+  expected?: TaskExpectation
   sourceTaskId: string
   sourceRunId?: string
   title: string
@@ -208,13 +214,14 @@ interface ReportCopyFields {
   copyLocation?: ReportCopyLocation
 }
 
-function pickCopyFields(input: ReportCopyFields, existing?: FeedbackReport): ReportCopyFields {
+function pickCopyFields(input: ReportCopyFields & { fullText: string }, existing?: FeedbackReport): ReportCopyFields {
   const canInherit = Boolean(
     existing
     && (existing.copyPath || existing.copyAbsPath || existing.copyLocation)
   )
   const copyPath = input.copyPath ?? (canInherit ? existing?.copyPath : undefined)
-  const copyAbsPath = input.copyAbsPath ?? (canInherit ? existing?.copyAbsPath : undefined)
+  // 同源报告正文发生变化时保留路径线索，并让管线重新落盘新版全文。
+  const copyAbsPath = input.copyAbsPath ?? (existing?.fullText === input.fullText ? existing.copyAbsPath : undefined)
   const copyLocation = input.copyLocation ?? (canInherit ? existing?.copyLocation : undefined)
   return {
     ...(copyPath ? { copyPath } : {}),
@@ -296,6 +303,7 @@ function buildInvestigateReportRecord(
   return {
     reportId,
     kind: 'investigate',
+    ...(input.expected ? { expected: input.expected } : {}),
     sourceTaskId: input.sourceTaskId,
     ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
     title: input.title,
@@ -874,7 +882,7 @@ export interface RunFeedbackState {
   readonly actions: TurnActionInbox
   readonly budget: RunFeedbackBudget
   readonly controller: AbortController
-  /** 本 Run 已确认送达的 feedbackId 幂等集合 */
+  /** 本 Run 已完成总确认的 feedbackId，跨 Run 重试以任务的 feedbackDelivery 为准。 */
   readonly deliveredFeedbackIds: Set<string>
   /** 本 Run 仍在途（尚未最终汇报）的委派子单 ID 集合（供 ask_user 受理期互斥查询） */
   readonly pendingDelegateChildIds: Set<string>

@@ -337,6 +337,50 @@
 }
 .us-foot { padding: 8px 2px 4px; text-align: right; color: var(--text-faint); font-size: var(--text-micro); }
 
+/* ---- API 等价估算与看板内回本倍数 ---- */
+.ub-est-note {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: var(--text-micro); color: var(--text-faint);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+
+/* ---- 任务结束活跃度热力图（AGENT-HUD ⑱ §7.2 第四批） ----
+   周一~周日 × 24 小时，单位为任务结束次数；与消耗趋势图完全分开。
+   色阶全部由 accent 与背景令牌 color-mix 派生，亮暗主题各自成立。 */
+.us-ea { margin-bottom: 14px; }
+.us-ea-grid {
+  display: grid;
+  grid-template-columns: 36px repeat(24, minmax(0, 1fr));
+  gap: 3px; align-items: center;
+  margin: 4px 0 6px;
+  animation: us-fade-up 0.4s var(--ease-out) both;
+}
+.us-ea-corner { width: 100%; }
+.us-ea-hlabel {
+  font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint);
+  text-align: center; white-space: nowrap; min-width: 0;
+}
+.us-ea-day {
+  font-size: var(--text-micro); color: var(--text-dim); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; padding-right: 2px;
+}
+.us-ea-cell {
+  display: block; height: 13px; min-width: 0; border-radius: 3px;
+  background: var(--bg-hover);
+}
+.us-ea-cell[data-ea-level='1'] { background: color-mix(in srgb, var(--accent) 22%, var(--bg-hover)); }
+.us-ea-cell[data-ea-level='2'] { background: color-mix(in srgb, var(--accent) 45%, var(--bg-hover)); }
+.us-ea-cell[data-ea-level='3'] { background: color-mix(in srgb, var(--accent) 68%, var(--bg-hover)); }
+.us-ea-cell[data-ea-level='4'] { background: var(--accent); }
+.us-ea-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; }
+.us-ea-note, .us-ea-legend { font-size: var(--text-micro); color: var(--text-faint); min-width: 0; }
+.us-ea-legend { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.us-ea-legend i { display: inline-block; width: 13px; height: 10px; border-radius: 3px; background: var(--bg-hover); }
+.us-ea-legend i[data-ea-level='1'] { background: color-mix(in srgb, var(--accent) 22%, var(--bg-hover)); }
+.us-ea-legend i[data-ea-level='2'] { background: color-mix(in srgb, var(--accent) 45%, var(--bg-hover)); }
+.us-ea-legend i[data-ea-level='3'] { background: color-mix(in srgb, var(--accent) 68%, var(--bg-hover)); }
+.us-ea-legend i[data-ea-level='4'] { background: var(--accent); }
+
 /* ---- 动效 ---- */
 @keyframes us-reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
 @keyframes us-grow { from { transform: scaleX(0); opacity: 0.3; } }
@@ -359,11 +403,13 @@
 @container page (max-width: 560px) {
   .us-stats { grid-template-columns: 1fr; }
   .us-stat-ring { grid-column: auto; }
+  .us-ea-grid { grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 2px; }
+  .us-ea-cell { height: 11px; border-radius: 2px; }
 }
 
 /* ---- 降低动画强度 ---- */
 @media (prefers-reduced-motion: reduce) {
-  .us-chart-plot, .us-area, .us-mix-track i, .us-back-track i, .us-panel, .us-stat, .us-mix-row, .us-back-row, .us-table tbody tr { animation: none; }
+  .us-chart-plot, .us-area, .us-mix-track i, .us-back-track i, .us-panel, .us-stat, .us-mix-row, .us-back-row, .us-table tbody tr, .us-ea-grid { animation: none; }
 }
 
 @container page (max-width: 760px) {

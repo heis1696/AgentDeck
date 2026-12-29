@@ -3,8 +3,7 @@
 // request_permission→onPermission 桥接、session/cancel 取消、close 杀进程、
 // 启动期失败抛 AcpBootError（供 headless 回退）、思考强度→AGENTDECK_DSH_* env 参数化
 // （档位映射守在 dsh llm-deepseek 的 schema 内：thinking enabled|disabled、effort off|high|max）、
-// 首回合连接层失败（握手成功后桥被销毁 / prompt 被丢弃）同样按启动失败降级 headless，
-// 而模型层失败、已产出文本、用户停手、续聊回合一律不降级；
+// 首回合降级需要未写入 prompt 或明确的协议拒绝，写入后的失联和回合活动禁止重放；
 // 凭证代差桥接（~/.dsh 凭证被 0.2.x 迁成 version-1 结构时同步老格式投影）：文档判定、
 // 投影同步幂等、ACP 组合与 headless --patch 改指、key 不进子进程环境。
 import { build } from 'esbuild'
@@ -33,12 +32,12 @@ fs.writeFileSync(fakeServer, `
 import fs from 'node:fs'
 let sessionCount = 0
 let turnCount = 0
-const permissionLog = []
 let permissionWaiter = null
 let pendingPrompt = null
 let buf = ''
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
-const update = (sid, text) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
+const notifyUpdate = (sid, update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } })
+const update = (sid, text) => notifyUpdate(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
 const finishPrompt = (msg, text) => {
   turnCount++
   // 一条回复分多个 agent_message_chunk：夹带片间空白（前片尾/后片头空格），钉住 join 保留空白 + trim 只修两端
@@ -64,13 +63,79 @@ process.stdin.on('data', (c) => {
     else if (msg.method === 'session/new') { sessionCount++; send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fake-sess-' + sessionCount } }) }
     else if (msg.method === 'session/prompt') {
       const text = (msg.params.prompt ?? []).map((b) => b.text).join('')
+      fs.appendFileSync(process.argv[3] + '.promptlog', JSON.stringify(text) + '\\n')
       if (text.includes('HANG')) { pendingPrompt = msg; return } // 挂住等 cancel
-      // 首回合故障注入（复刻真 dsh 的连接层症状与模型层失败，零输出/有输出分开）
+      if (text.includes('EXIT_AFTER_PROMPT')) process.exit(4)
+      if (text === 'EXIT_WITH_TAIL') {
+        update(msg.params.sessionId, '退出前')
+        update(msg.params.sessionId, '的尾帧🌍')
+        const tail = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        process.stdout.write(tail, () => process.exit(0))
+        return
+      }
+      // 用与内部错误相同的 message 验证适配器只信 matched JSON-RPC code。
       const disposed = { code: -32603, message: 'Internal error: the ACP bridge has been disposed' }
+      const reject = () => send({ jsonrpc: '2.0', id: msg.id, error: { ...disposed, code: -32602 } })
+      if (text.includes('REJECT')) {
+        if (text.includes('TOOL')) notifyUpdate(msg.params.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'tool' })
+        if (text.includes('BODY')) update(msg.params.sessionId, '正文')
+        if (text.includes('PERMISSION')) {
+          send({ jsonrpc: '2.0', id: 'reject-permission', method: 'session/request_permission', params: { sessionId: msg.params.sessionId } })
+          permissionWaiter = reject
+          return
+        }
+        reject()
+        return
+      }
       if (text.includes('DISPOSE') && !text.includes('PARTIAL')) { send({ jsonrpc: '2.0', id: msg.id, error: disposed }); return }
       if (text.includes('DISCARD')) { send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'cancelled' } }); return }
       if (text.includes('MODEL_FAIL')) { send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Internal error: turn failed: 401 Unauthorized' } }); return }
       if (text.includes('PARTIAL_DISPOSE')) { update(msg.params.sessionId, '做了一半'); send({ jsonrpc: '2.0', id: msg.id, error: disposed }); return }
+      if (text.includes('PERMISSION_TWICE')) {
+        // Wait for the first handler. Two writes may share one pipe read and invalidate
+        // the first slot before its microtask even starts.
+        pendingPrompt = msg
+        const permissionOptions = [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }]
+        send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-1' }, options: permissionOptions } })
+        const until = Date.now() + 8000
+        const replace = setInterval(() => {
+          if (Date.now() > until) throw new Error('first permission handler never entered')
+          if (!fs.existsSync(process.argv[3] + '.permlog.entered')) return
+          clearInterval(replace)
+          send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-2' }, options: permissionOptions } })
+        }, 5)
+        permissionWaiter = () => finishPrompt(msg, text)
+        return
+      }
+      if (text.includes('PERMISSION_LATE')) {
+        // 闭连迟到：权限请求挂住等连接被杀，迟到的决策不得再回包
+        pendingPrompt = msg
+        send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-1' }, options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }] } })
+        return
+      }
+      if (text.includes('PERMISSION_NO_HANDLER')) {
+        // 无处理器矩阵：缺 onPermission 时适配器必须安全失败——有拒绝选项落到 reject_once
+        // （绝不升级 reject_always、绝不放行），只有放行选项时回 cancelled
+        pendingPrompt = msg
+        const options = text.includes('CANCEL')
+          ? [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }]
+          : [
+              { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+              { optionId: 'reject-always', name: 'Reject always', kind: 'reject_always' }
+            ]
+        send({ jsonrpc: '2.0', id: 9002, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-nh' }, options } })
+        permissionWaiter = () => finishPrompt(msg, text)
+        return
+      }
+      if (text.includes('PERMISSION_STAMP')) {
+        // 回合归属：首回合直接完成；后续回合发权限请求，决策必须挂在 arrive 时的回合通道上
+        if (turnCount === 0) { finishPrompt(msg, text); return }
+        pendingPrompt = msg
+        send({ jsonrpc: '2.0', id: 9003, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-stamp' }, options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }] } })
+        permissionWaiter = () => finishPrompt(msg, text)
+        return
+      }
       if (text.includes('PERMISSION')) {
         pendingPrompt = msg
         send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-1' }, options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }] } })
@@ -82,7 +147,12 @@ process.stdin.on('data', (c) => {
     else if (msg.method === 'session/cancel') {
       if (pendingPrompt) { const p = pendingPrompt; pendingPrompt = null; send({ jsonrpc: '2.0', id: p.id, result: { stopReason: 'cancelled' } }) }
     }
-    else if (msg.id === 9001 && !msg.method) { permissionLog.push(msg.result); try { fs.writeFileSync(process.argv[3] + '.permlog', JSON.stringify(permissionLog)) } catch {} const w = permissionWaiter; permissionWaiter = null; w?.() }
+    else if (msg.id === 9001 && !msg.method) { try { fs.appendFileSync(process.argv[3] + '.permlog', JSON.stringify(msg.result) + '\\n') } catch {} const w = permissionWaiter; permissionWaiter = null; w?.() }
+    else if ((msg.id === 9002 || msg.id === 9003 || msg.id === 'reject-permission') && !msg.method) {
+      // 权限回包统一落盘（含生产 PERMISSION_REJECT 的 cancelled），归属矩阵按日志断言
+      try { fs.appendFileSync(process.argv[3] + '.permlog', JSON.stringify(msg.result) + '\\n') } catch {}
+      const w = permissionWaiter; permissionWaiter = null; w?.()
+    }
   }
 })
 // 权限选择日志：收到即写（taskkill /F 强杀不跑 exit 钩子）
@@ -128,7 +198,7 @@ assert(launchHandle && typeof launchHandle.stop === 'function', '启动即注册
 const texts1 = events.filter((e) => e.kind === 'text').map((e) => e.text)
 assert(JSON.stringify(texts1) === JSON.stringify(['第一段 ', ' chunk2-1', ' tail']), `agent_message_chunk 逐条转 text 事件 (${texts1.join('|')})`)
 assert(events.some((e) => e.kind === 'final' && e.text === '第一段  chunk2-1 tail'), 'final 事件 = 全部分片按原顺序 join 后 trim（片间空白保留）')
-assert(turnEnds.at(-1)?.ok && turnEnds.at(-1)?.response === '第一段  chunk2-1 tail', '首回合 onTurnEnd response 携带完整拼接正文')
+assert(turnEnds.at(-1)?.ok && turnEnds.at(-1)?.delivery === 'accepted' && turnEnds.at(-1)?.response === '第一段  chunk2-1 tail', '首回合终态携带受理证据和完整拼接正文')
 assert(heartbeats.n >= 2, '每条协议通知都触发心跳（看门狗续命）')
 
 // ---- 2) 续聊：同 session 第二回合 ----
@@ -145,21 +215,163 @@ assert(permissions.length === 1, 'session/request_permission 路由到 onPermiss
 assert(permissions[0].options.length === 2 && permissions[0].options[0].optionId === 'allow-once', '权限选项映射（allow-once/reject-once）')
 const permResult = await permTurn
 assert(permResult === 'resolved', `权限回合在放行后正常完成 (${permResult})`)
+assert(permissions[0].requestId === 9001 && typeof permissions[0].requestId === 'number', `原始 id 值与类型保留（9001 number，无 dsh_acp_ 前缀）`)
+assert(typeof permissions[0].connectionId === 'string' && permissions[0].connectionId.length > 0, 'connectionId 随请求下发（本连接稳定身份）')
+assert(permissions[0].connectionSignal instanceof AbortSignal && !permissions[0].connectionSignal.aborted, '在途期间撤销信号存活')
+
+// ---- 3.5) 同号替换单回包与闭连迟到 ----
+{
+  const twiceReqs = []
+  let resolveFirst
+  const firstDecision = new Promise(resolve => { resolveFirst = resolve })
+  const twiceRecorder = {
+    onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: () => {}, onSessionId: () => {},
+    onPermission: (req) => {
+      twiceReqs.push(req)
+      if (twiceReqs.length === 1) {
+        fs.writeFileSync(permissionLogPath + '.entered', '')
+        return firstDecision
+      }
+      return Promise.resolve({ decision: 'allow', optionId: 'allow-once' })
+    }
+  }
+  const twiceSession = await startDshAcpSession({
+    prompt: 'PERMISSION_TWICE', workdir: tmp, mode: 'yolo', events: twiceRecorder,
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+  })
+  assert(twiceReqs.length === 2, '同号替换场景两个同号请求都路由到 onPermission')
+  assert(twiceReqs[0].requestId === twiceReqs[1].requestId && typeof twiceReqs[0].requestId === 'number', '同号请求的原始 id 值与类型一致')
+  assert(twiceReqs[0].connectionSignal.aborted, '同号替换立即作废旧请求的撤销信号')
+  resolveFirst({ decision: 'deny', optionId: 'reject-once' })
+  await wait(200)
+  const permlogAfterTwice = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  assert(permlogAfterTwice.length === 2, `同号替换后回包恰一次（连接存活期间首个迟到决策也被拦）: got ${permlogAfterTwice.length}`)
+  assert(JSON.stringify(permlogAfterTwice[1]) === JSON.stringify({ outcome: { outcome: 'selected', optionId: 'allow-once' } }), '接管回包权的第二请求按 ACP outcome 正常回传')
+  await twiceSession.close()
+}
+{
+  const lateReqs = []
+  let handle = null
+  let startError = null
+  let releaseLate = () => {}
+  const lateGate = new Promise((resolve) => { releaseLate = resolve })
+  const pending = startDshAcpSession({
+    prompt: 'PERMISSION_LATE', workdir: tmp, mode: 'yolo',
+    events: {
+      onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: () => {}, onSessionId: () => {}, onLaunch: (h) => { handle = h },
+      onPermission: (req) => { lateReqs.push(req); return lateGate.then(() => ({ decision: 'allow', optionId: 'allow-once' })) }
+    },
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+  }).catch((e) => { startError = e })
+  for (let attempt = 0; attempt < 100 && !lateReqs.length; attempt++) await wait(20)
+  assert(lateReqs.length === 1, '闭连迟到场景已收到权限请求')
+  assert(!lateReqs[0].connectionSignal.aborted, '闭连前在途撤销信号存活')
+  const permlogBeforeLate = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').length
+  await handle.stop()
+  await pending
+  assert(startError, '连接被杀后挂住的首回合以失败收场')
+  assert(lateReqs[0].connectionSignal.aborted, '连接真实关闭后撤销信号立即 abort')
+  releaseLate()
+  await wait(150)
+  const permlogAfterLate = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').length
+  assert(permlogAfterLate === permlogBeforeLate, '连接关闭后迟到的放行决策不再回包（安全失败）')
+}
+
+// ---- 3.6) 缺 onPermission 严禁放行：无处理器 ≠ 同意（与显式 yolo 区分——yolo 时 dsh 侧
+// approval policy=never 根本不发请求；这里用 workspace-write 模式验证有请求但没人能答） ----
+{
+  const bootNoHandler = async (prompt) => {
+    const ended = new Promise((resolve) => {
+      let done = false
+      startDshAcpSession({
+        prompt, workdir: tmp, mode: 'workspace-write',
+        events: { onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: (r) => { if (!done) { done = true; resolve(r) } } },
+        acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+      }).then(
+        (s) => { s.close().catch(() => {}) },
+        (e) => { if (!done) { done = true; resolve({ ok: false, error: String(e) }) } }
+      )
+    })
+    return Promise.race([ended, wait(3000).then(() => ({ ok: false, error: 'timeout' }))])
+  }
+  const permlogLines = () => fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').length
+  const before = permlogLines()
+  const r = await bootNoHandler('PERMISSION_NO_HANDLER')
+  assert(r.ok, '无处理器会话的回合仍正常收场（安全失败不炸回合）')
+  const log = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  assert(log.length === before + 1, '无处理器请求恰好回包一次')
+  assert(JSON.stringify(log.at(-1)) === JSON.stringify({ outcome: { outcome: 'selected', optionId: 'reject-once' } }), `拒绝落到原生一次性 reject（绝不升级 reject_always、绝不放行）: got ${JSON.stringify(log.at(-1))}`)
+  const r2 = await bootNoHandler('PERMISSION_NO_HANDLER_CANCEL')
+  assert(r2.ok, '只有放行选项且无处理器时回合仍收场')
+  const log2 = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  assert(log2.length === before + 2 && JSON.stringify(log2.at(-1)) === JSON.stringify({ outcome: { outcome: 'cancelled' } }), `无拒绝选项时安全取消（绝不选 allow）: got ${JSON.stringify(log2.at(-1))}`)
+}
+
+// ---- 3.7) 停机撤卡：session.stop() 撤销在途审批，迟到决策不再回包 ----
+{
+  const stopReqs = []
+  let releaseStop = () => {}
+  const stopGate = new Promise((resolve) => { releaseStop = resolve })
+  const s = await startDshAcpSession({
+    prompt: '你好', workdir: tmp, mode: 'workspace-write',
+    events: {
+      onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: () => {}, onSessionId: () => {},
+      onPermission: (req) => { stopReqs.push(req); return stopGate.then(() => ({ decision: 'allow', optionId: 'allow-once' })) }
+    },
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+  })
+  const hung = s.send('PERMISSION 场景').then(() => 'resolved', (e) => e)
+  for (let attempt = 0; attempt < 100 && !stopReqs.length; attempt++) await wait(20)
+  assert(stopReqs.length === 1 && !stopReqs[0].connectionSignal.aborted, 'stop 前在途审批存活')
+  const before = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').length
+  await s.stop()
+  assert(stopReqs[0].connectionSignal.aborted, 'session.stop() 撤卡：在途撤销信号立即 abort')
+  releaseStop()
+  const stopResult = await hung
+  assert(stopResult !== 'resolved' && stopResult.delivery === 'accepted', `中止回合的 send 以受理证据失败收场（got ${JSON.stringify(stopResult?.delivery ?? stopResult)}）`)
+  await wait(150)
+  assert(fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').length === before, '撤卡后迟到的放行决策不再回包（不误答已中止回合）')
+  await s.close()
+}
+
+// ---- 3.8) 权限归属回合通道：决策挂在到达时的回合身份上 ----
+{
+  const stampTurns = []
+  const ownTurn1 = { seq: 1, id: 'dsh-own-turn-1' }
+  const ownTurn2 = { seq: 2, id: 'dsh-own-turn-2' }
+  const ended = new Promise((resolve) => {
+    let done = false
+    startDshAcpSession({
+      prompt: 'PERMISSION_STAMP', workdir: tmp, mode: 'workspace-write', turn: ownTurn1,
+      events: {
+        onEvent: () => {}, onHeartbeat: () => {}, onSessionId: () => {},
+        onTurnEnd: (r) => { if (!done) { done = true; resolve(r) } },
+        onPermission: (req, turn) => { stampTurns.push(turn?.id ?? null); return Promise.resolve({ decision: 'allow', optionId: 'allow-once' }) }
+      },
+      acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+    }).then((s) => {
+      void s.send('PERMISSION_STAMP', ownTurn2).then(() => s.close(), () => s.close())
+    }).catch((e) => { if (!done) { done = true; resolve({ ok: false, error: String(e) }) } })
+  })
+  await Promise.race([ended, wait(3000)])
+  await wait(200)
+  assert(stampTurns.length === 1 && stampTurns[0] === ownTurn2.id, `权限决策归属到达时的回合通道（${stampTurns[0]}）`)
+}
 
 // ---- 4) stop：session/cancel → cancelled 终态 ----
-const hangTurn = session.send('HANG 场景').then(() => 'resolved').catch((e) => 'rejected:' + e.message)
+const hangTurn = session.send('HANG 场景').catch((e) => e)
 await wait(200)
 await session.stop()
 const hangResult = await hangTurn
-assert(hangResult.startsWith('rejected'), `挂起回合被取消后按失败收场 (${hangResult})`)
-assert((turnEnds.at(-1)?.error ?? '').includes('取消'), '取消回合 onTurnEnd 带取消语义')
+assert(hangResult.delivery === 'accepted', '送出 prompt 后取消，send 抛错携带 accepted')
+assert(turnEnds.at(-1)?.delivery === 'accepted' && turnEnds.at(-1)?.error.includes('取消'), '取消回合终态带取消语义与受理证据')
 
 // ---- 5) close：进程被杀 ----
 await session.close()
 await wait(300)
 // 进程树已杀：再 send 立即以进程退出收场（不再永悬）
-const afterClose = await session.send('不应到达').then(() => 'resolved').catch((e) => 'rejected:' + String(e.message).slice(0, 40))
-assert(afterClose.startsWith('rejected'), `会话关闭后 send 立即失败 (${afterClose})`)
+const afterClose = await session.send('不应到达').catch((e) => e)
+assert(afterClose.delivery === 'not_sent' && turnEnds.at(-1)?.delivery === 'not_sent', '会话关闭后 send 立即失败，错误和终态均携带 not_sent')
 
 // ---- 6) 启动期失败 → AcpBootError（headless 回退依据） ----
 const crashServer = path.join(tmp, 'crash-acp.mjs')
@@ -172,11 +384,13 @@ try {
     acp: { node: process.execPath, bin: crashServer, repoRoot: tmp }
   })
 } catch (e) { bootError = e }
-assert(bootError instanceof AcpBootError && /code=3/.test(bootError.message), `进程早退抛 AcpBootError (${bootError?.message?.slice(0, 60)})`)
+assert(bootError instanceof AcpBootError && bootError.delivery === 'not_sent' && /code=3/.test(bootError.message), `握手前早退携带 not_sent (${bootError?.message?.slice(0, 60)})`)
 
 // ---- 7) 服务端收到的权限选择 ----
-const permLog = JSON.parse(fs.readFileSync(permissionLogPath, 'utf8'))
-assert(JSON.stringify(permLog) === JSON.stringify([{ outcome: { outcome: 'selected', optionId: 'allow-once' } }]), '权限选择按 ACP outcome 格式回传服务端')
+// permlog 为 NDJSON 追加写（跨进程累计）：首条必须是 section 3 主线流程的 ACP outcome；
+// 追加条目（同号替换/闭连迟到）由 3.5 节各自断言
+const permLog = fs.readFileSync(permissionLogPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+assert(JSON.stringify(permLog[0]) === JSON.stringify({ outcome: { outcome: 'selected', optionId: 'allow-once' } }), '权限选择按 ACP outcome 格式回传服务端')
 
 // ---- 7.5) 组合模板参数化：llm-deepseek 思考档位经 !!js 读 AGENTDECK_DSH_* env ----
 const composition = fs.readFileSync(compositionPath, 'utf8')
@@ -217,55 +431,26 @@ for (const level of ['off', 'low', 'medium', 'high', 'max']) {
     && (seen.AGENTDECK_DSH_THINKING !== 'disabled' || seen.AGENTDECK_DSH_EFFORT === 'off'), `映射表 ${level} → ${JSON.stringify(seen)} 在 dsh schema 内`)
 }
 
-// ---- 7.7) 首回合连接层失败 → AcpBootError 且不向回合层报终态（这张单留给 headless 重跑） ----
-// 真实现场：session/new 已成功，首个 prompt 才报 "the ACP bridge has been disposed"。过去按普通回合失败
-// 抛出，整单直接失败；现在与握手/建会话失败同等对待，dsh.ts 据此降级 headless。
-const bootFirst = async (prompt) => {
-  const turns = []
-  const texts = []
-  let handle = null
-  let error = null
-  let session = null
-  try {
-    session = await startDshAcpSession({
-      prompt, workdir: tmp, mode: 'yolo',
-      events: {
-        onEvent: (e) => { if (e.kind === 'text') texts.push(e.text) },
-        onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r), onLaunch: (h) => { handle = h }
-      },
-      acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
-    })
-  } catch (e) { error = e }
-  await session?.close().catch(() => {})
-  return { turns, texts, handle, error, session }
-}
-const dropped = await bootFirst('DISPOSE 首回合')
-assert(dropped.error instanceof AcpBootError && /bridge has been disposed/.test(dropped.error.message), `首回合报桥被销毁：抛 AcpBootError（${dropped.error?.message?.slice(0, 70)}）`)
-assert(dropped.turns.length === 0 && dropped.texts.length === 0, '按启动失败静默收场：不向回合层报失败终态（否则降级后 headless 的终态成了同回合第二次收场）')
-const discarded = await bootFirst('DISCARD 首回合')
-assert(discarded.error instanceof AcpBootError && discarded.turns.length === 0, '首回合被 admission 丢弃（非用户取消的 cancelled，零输出）：同样按启动失败降级')
-const modelFail = await bootFirst('MODEL_FAIL 首回合')
-assert(!(modelFail.error instanceof AcpBootError) && /turn failed: 401/.test(modelFail.error?.message ?? ''), '模型层失败（401）：不是启动问题，原样抛')
-assert(modelFail.turns.length === 1 && modelFail.turns[0].ok === false, '模型层失败照常向回合层报失败终态')
-const partial = await bootFirst('PARTIAL_DISPOSE 首回合')
-assert(!(partial.error instanceof AcpBootError) && partial.texts.length === 1 && partial.turns.length === 1, '已产出文本后桥才断：模型被驱动过（重跑会重复副作用），按普通回合失败上报')
-// 首回合进行中经启动句柄硬杀（取消/看门狗）：停手不是启动失败，不得降级重跑
+// ---- 7.7) 启动句柄硬杀与续聊传输证据 ----
 {
   const turns = []
   let handle = null
   let error = null
   const pending = startDshAcpSession({
-    prompt: 'HANG 首回合', workdir: tmp, mode: 'yolo',
+    prompt: 'HANG_FIRST', workdir: tmp, mode: 'yolo',
     events: { onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r), onLaunch: (h) => { handle = h } },
     acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
   }).catch((e) => { error = e; return null })
-  await wait(300)
+  const promptLog = compositionPath + '.promptlog'
+  for (let attempt = 0; attempt < 100 && !fs.readFileSync(promptLog, 'utf8').includes('HANG_FIRST'); attempt++) {
+    await wait(20)
+  }
+  assert(fs.readFileSync(promptLog, 'utf8').includes('HANG_FIRST'), '硬杀前确认 ACP 已收到 prompt')
   await handle.stop()
   await pending
-  assert(!(error instanceof AcpBootError), `启动句柄硬杀：不按启动失败处理（${String(error?.message).slice(0, 40)}）`)
-  assert(turns.length === 1 && turns[0].ok === false, '硬杀照常向回合层报失败终态')
+  assert(error?.delivery === 'uncertain', '送出后由启动句柄硬杀，传输证据为 uncertain')
+  assert(turns.length === 1 && turns[0].delivery === 'uncertain' && !turns[0].ok, '硬杀上报一次失败终态')
 }
-// 降级判定只认首回合：续聊回合桥断了按普通回合失败收场
 {
   const turns = []
   const s = await startDshAcpSession({
@@ -273,9 +458,12 @@ assert(!(partial.error instanceof AcpBootError) && partial.texts.length === 1 &&
     events: { onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r) },
     acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
   })
-  const later = await s.send('DISPOSE 续聊回合').then(() => 'resolved').catch((e) => e)
-  assert(!(later instanceof AcpBootError) && /bridge has been disposed/.test(later?.message ?? ''), '续聊回合桥被销毁：抛普通错误，不触发降级')
-  assert(turns.length === 2 && turns[1].ok === false, '续聊回合失败照常报终态')
+  for (const [prompt, delivery] of [['DISPOSE', 'uncertain'], ['REJECT', 'rejected'], ['TOOL_REJECT', 'accepted']]) {
+    const later = await s.send(prompt).catch((e) => e)
+    assert(later?.delivery === delivery && !(later instanceof AcpBootError), `续聊 ${prompt} 的 send 错误携带 ${delivery}`)
+    assert(turns.at(-1)?.delivery === delivery && !turns.at(-1).ok, `续聊 ${prompt} 的失败终态携带相同证据`)
+  }
+  assert(turns.length === 4, '首回合和三个续聊回合各上报一次终态')
   await s.close()
 }
 
@@ -387,7 +575,7 @@ assert(!auto.text.includes('dsh-credentials.yaml'), '缺省判定：$DSH_HOME �
 // ---- 9.4) headless 回退：桥接 → --patch 覆盖层进 argv；不桥接 → argv 与桥接前逐项一致 ----
 // 假仓库只带一个启动即退的 ACP 组件：dshPath 派生根最先匹配，任何机器上都确定走 headless 回退。
 // 假 CLI 把 argv 打成一行合法 JSON——顺带钉住「回复恰是合法 JSON 行不得被 JSONL 解析吞掉」
-const headlessRepo = path.join(tmp, 'deepseek-harness')
+const headlessRepo = path.join(tmp, 'headless', 'deepseek-harness')
 fs.mkdirSync(path.join(headlessRepo, 'packages', 'examples', 'acp-demo', 'lib'), { recursive: true })
 fs.copyFileSync(crashServer, path.join(headlessRepo, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js'))
 const fakeCli = path.join(headlessRepo, 'apps', 'cli', 'lib', 'bin.js')
@@ -401,25 +589,81 @@ const headlessArgv = async (resolveCredentials) => {
   })
   await s.close()
   assert(ends.at(-1)?.ok, 'headless 回退回合正常收场')
+  assert(!fs.existsSync(path.join(headlessRepo, 'examples', 'acp-agent', 'agentdeck.cordis.yml.promptlog')), '握手前退出，ACP 从未收到 prompt')
   return JSON.parse(ends.at(-1).response)
 }
 assert(JSON.stringify(await headlessArgv(() => resolved)) === JSON.stringify(['--profile', 'headless', '--patch', resolved.patchPath, 'PROMPT']), 'headless 桥接：--patch 覆盖层插在 profile 与任务文本之间')
 assert(JSON.stringify(await headlessArgv(() => null)) === JSON.stringify(['--profile', 'headless', 'PROMPT']), 'headless 不桥接：argv 与桥接前逐项一致')
 
-// ---- 9.5) 生产路径降级：ACP 握手成功但首回合桥被销毁 → 整单改由 headless 跑完 ----
-// 假仓库换回「会话建得起来、首个 prompt 报 disposed」的 ACP 组件；CLI 仍是打印 argv 的假件。
+// ---- 9.5) 生产路径的首回合降级与防重 ----
 fs.copyFileSync(fakeServer, path.join(headlessRepo, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js'))
-{
+const productionPromptLog = path.join(headlessRepo, 'examples', 'acp-agent', 'agentdeck.cordis.yml.promptlog')
+const startProduction = async (prompt, startGuard) => {
   const ends = []
   const notes = []
-  const session = await createDshBackend(() => ({ dshPath: fakeCli }), () => null).start({
-    prompt: 'PROMPT-DISPOSE', workdir: tmp, mode: 'yolo',
-    events: { onEvent: (e) => { if (e.kind === 'status') notes.push(e.text) }, onHeartbeat: () => {}, onTurnEnd: (r) => ends.push(r) }
-  })
-  assert(ends.length === 1 && ends[0].ok, `首回合桥被销毁后降级 headless：整单跑完，回合只收场一次（收场 ${ends.length} 次，ok=${ends[0]?.ok}）`)
-  assert(JSON.stringify(JSON.parse(ends[0].response)) === JSON.stringify(['--profile', 'headless', 'PROMPT-DISPOSE']), '降级后任务文本原样交给 headless')
-  assert(notes.some((text) => text.includes('降级 headless') && text.includes('bridge has been disposed')), '时间线留痕降级原因（dsh ACP 启动失败，降级 headless：…disposed）')
-  await session.close()
+  const output = []
+  let launches = 0
+  let writes = 0
+  let permissions = 0
+  let error
+  const s = await createDshBackend(() => ({ dshPath: fakeCli }), () => null).start({
+    prompt, workdir: tmp, mode: 'yolo',
+    events: {
+      onEvent: (e) => {
+        if (e.kind === 'status') notes.push(e.text)
+        if (e.kind === 'text' || e.kind === 'final') output.push([e.kind, e.text])
+      },
+      onHeartbeat: () => {},
+      onTurnEnd: (r) => ends.push(r),
+      onInitialPromptWrite: () => { writes++ },
+      onLaunch: (handle) => { launches++; startGuard?.(handle) },
+      onPermission: async () => { permissions++; return { decision: 'deny' } }
+    }
+  }).catch((e) => { error = e })
+  await s?.close()
+  return { ends, notes, output, launches, writes, permissions, error }
 }
+const beforeSendStop = await startProduction('START_GUARD', (handle) => { void handle.stop() })
+assert(beforeSendStop.error && beforeSendStop.launches === 1 && beforeSendStop.writes === 0 && !fs.existsSync(productionPromptLog), '启动窗口硬杀时既无 ACP prompt，也不降级 headless')
+
+const exitedWithTail = await startProduction('EXIT_WITH_TAIL')
+const tailText = '退出前的尾帧🌍'
+assert(JSON.stringify(exitedWithTail.output) === JSON.stringify([['text', '退出前'], ['text', '的尾帧🌍'], ['final', tailText]]), 'ACP 退出尾帧保留流式分片及完整 final 正文')
+assert(!exitedWithTail.error && exitedWithTail.ends.length === 1 && exitedWithTail.ends[0].ok && exitedWithTail.ends[0].response === tailText && exitedWithTail.ends[0].delivery === 'accepted', '无换行的 prompt 尾响应恰好结算一次成功终态')
+assert(exitedWithTail.launches === 1 && exitedWithTail.writes === 1, '退出尾帧成功时首回合只写入一次且不降级')
+
+const rejected = await startProduction('REJECT')
+assert(rejected.launches === 2 && rejected.ends.length === 1 && rejected.ends[0].ok, '明确协议拒绝后启动 headless，整单只收场一次')
+assert(JSON.stringify(JSON.parse(rejected.ends[0].response)) === JSON.stringify(['--profile', 'headless', 'REJECT']), '降级后任务文本原样交给 headless')
+assert(rejected.notes.some((text) => text.includes('降级 headless')), '时间线记录降级')
+
+const productionFailures = [
+  ['DISPOSE', 'uncertain'], ['EXIT_AFTER_PROMPT', 'uncertain'], ['MODEL_FAIL', 'uncertain'],
+  ['DISCARD', 'accepted'], ['PARTIAL_DISPOSE', 'accepted'], ['BODY_REJECT', 'accepted'],
+  ['TOOL_REJECT', 'accepted'], ['PERMISSION_REJECT', 'accepted'], ['HANG_TIMEOUT', 'uncertain']
+]
+for (const [prompt, delivery] of productionFailures) {
+  const originalSetTimeout = globalThis.setTimeout
+  let result
+  try {
+    if (prompt === 'HANG_TIMEOUT') {
+      // 只缩短 prompt 超时，握手/取消/上下文计时器保持原样。
+      globalThis.setTimeout = (callback, ms, ...args) => originalSetTimeout(callback, ms === 86_400_000 ? 500 : ms, ...args)
+    }
+    result = await startProduction(prompt)
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+  }
+  const { launches, ends, error, permissions } = result
+  assert(result.writes === 1, prompt + ' 首轮仅登记一次写出边界')
+  assert(launches === 1 && ends.length === 1 && !ends[0].ok, `生产路径 ${prompt} 只启动 ACP，并上报一次失败`)
+  assert(error?.delivery === delivery && ends[0].delivery === delivery, `生产路径 ${prompt} 的错误和终态均携带 ${delivery}`)
+  if (prompt === 'PERMISSION_REJECT') assert(permissions === 1, '明确拒绝前已请求权限，禁止重放')
+  if (prompt === 'HANG_TIMEOUT') assert(error.message.includes('超时'), '已送出的 prompt 无响应并走到超时')
+}
+const seenPrompts = fs.readFileSync(productionPromptLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+assert(JSON.stringify(seenPrompts) === JSON.stringify(['EXIT_WITH_TAIL', 'REJECT', ...productionFailures.map(([prompt]) => prompt)]), '假 ACP 进程确认每个测试 prompt 只收到一次')
 
 console.log('\n✅ DSH ACP SMOKE PASSED')
+// 显式退出：任何泄漏的子进程句柄都不许把已通过的冒烟挂成永不退出
+process.exit(0)

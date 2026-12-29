@@ -14,13 +14,17 @@ import os from 'node:os'
 import path from 'node:path'
 import type { TaskEvent, ThinkingLevel } from '../../shared/types'
 import { explicitThinkingLadder, normalizeAtom, resolveThinkingLevel } from '../../shared/thinking'
+import type { PermissionDecision, PermissionOption } from '../../shared/permission-protocol'
 import type { PermissionRequest } from '../../shared/contracts'
-import type { BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
-import { bindTurn } from './types'
+import type { BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp, TurnDelivery } from './types'
+import { canReplayTurn } from './types'
+import { selectPublishedOption } from './permission-connection'
+import { createDshPermissionOwnership, createDshTurnChannels, DSH_UNHANDLED_PERMISSION_DECISION } from './dsh-ownership'
 import { killProcessTree, resolveBackendCwd } from './cli-common'
 import { findSystemNode } from './cli-locator'
 import { dshCredentialsRedirectYaml, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
 import { readDshContextUsageAsync } from './dsh-session-reader'
+import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 
 /** 凭证代差桥接的落点：~/.dsh 凭证是 0.1.x 读不了的结构时，替换成把 path 指向老格式投影的 config */
 const CREDENTIALS_CONFIG_MARKER = '__AGENTDECK_DSH_CREDENTIALS_CONFIG__'
@@ -172,16 +176,9 @@ export function dshThinkingEnv(thinking?: ThinkingLevel, thinkingProtocol?: stri
   return { AGENTDECK_DSH_THINKING: 'enabled', AGENTDECK_DSH_EFFORT: effort }
 }
 
-/**
- * 首回合「连接层没跑起来」的失败特征：桥被销毁 / 我方请求被拒 / 进程早退 / prompt 没入队 /
- * 被丢弃（非用户取消的 cancelled）。这些状态下模型没被驱动过，整单交 headless 重跑是安全的；
- * 模型层的 turn failed 不在其列（重跑会把做了一半的工具副作用再做一遍）。
- */
-const BRIDGE_DEAD = /bridge has been disposed|ACP server 已关闭|ACP server 进程退出|prompt was not queued|^回合已取消$/
-
-/** 启动期失败（握手/建会话/进程早退/首回合连接层失败）：dsh.ts 捕获后回退 headless */
+/** 首回合可降级的失败，调用方同时检查 prompt 的传输证据。 */
 export class AcpBootError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly delivery: 'not_sent' | 'rejected' = 'not_sent') {
     super(message)
     this.name = 'AcpBootError'
   }
@@ -208,31 +205,95 @@ function ensureWin32PwshLink(repoRoot: string) {
   }
 }
 
+/** ACP 原生权限选项的可信映射：kind 是唯一可信依据（ACP schema 只认 allow_once /
+ *  allow_always / reject_once / reject_always 四种；禁止 optionId/decision 模糊匹配，
+ *  未知 kind 一律不发布）。 */
+interface AcpPermissionMapping {
+  published: PermissionOption[]
+  kinds: Map<string, 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always'>
+}
+
+function mapAcpPermissionOptions(raw: unknown): AcpPermissionMapping {
+  const mapping: AcpPermissionMapping = { published: [], kinds: new Map() }
+  if (!Array.isArray(raw)) return mapping
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const record = item as Record<string, unknown>
+    const optionId = typeof record.optionId === 'string' ? record.optionId : ''
+    const kind = typeof record.kind === 'string' ? record.kind : ''
+    if (!optionId.trim()) continue
+    if (mapping.kinds.has(optionId)) return { published: [], kinds: new Map() }
+    if (kind !== 'allow_once' && kind !== 'allow_always' && kind !== 'reject_once' && kind !== 'reject_always') continue
+    const name = typeof record.name === 'string' && record.name ? record.name : optionId
+    const description = typeof record.description === 'string' ? record.description : undefined
+    const base = { optionId, name, ...(description ? { description } : {}) }
+    if (kind === 'allow_once') {
+      mapping.published.push({ ...base, response: { decision: 'allow' } })
+    } else if (kind === 'allow_always') {
+      // always 必须显式挂 capability（scope 取 ACP 的持久语义），普通 allow 选不到
+      mapping.published.push({ ...base, response: { decision: 'always', scope: 'always' }, capability: { decision: 'always', scope: 'always' } })
+    } else {
+      mapping.published.push({ ...base, response: { decision: 'deny' } })
+    }
+    mapping.kinds.set(optionId, kind)
+  }
+  return mapping
+}
+
+/** 决策 → ACP RequestPermissionOutcome：命中可信选项回 selected，无合法选项 /
+ *  拒绝 / 无处理器 / 能力错配一律安全失败（cancelled 或原生一次性 reject）。 */
+function resolveAcpPermissionOutcome(mapping: AcpPermissionMapping, choice: PermissionDecision): Record<string, unknown> {
+  const chosen = selectPublishedOption(mapping.published, choice)
+  if (chosen) return { outcome: 'selected', optionId: chosen.optionId }
+  if (choice.decision === 'deny') {
+    // 无 optionId 的拒绝落到原生一次性 reject（绝不升级 reject_always）；两者皆无才 cancelled
+    const rejectOnce = [...mapping.kinds.entries()].find(([, kind]) => kind === 'reject_once')?.[0]
+    if (rejectOnce) return { outcome: 'selected', optionId: rejectOnce }
+  }
+  return { outcome: 'cancelled' }
+}
+
 interface AcpTurn {
   texts: string[]
-  resolve: (r: { ok: boolean; response: string; error?: string }) => void
+  delivery: TurnDelivery
+  resolve: (r: BackendTurnResult) => void
 }
 
 interface JsonRpcMessage {
   jsonrpc?: string
-  id?: number
+  id?: number | string
   method?: string
   params?: unknown
   result?: unknown
   error?: { code?: number; message: string }
 }
 
+interface AcpReply {
+  result?: unknown
+  error?: JsonRpcMessage['error']
+  rejected?: boolean
+}
+
+interface AcpExit {
+  code: number | null
+  stderrTail: string
+  drainTimedOut: boolean
+}
+
 /** NDJSON JSON-RPC 双向路由：响应按 id 分发、通知回调、服务端请求可应答 */
 class AcpConnection {
   private child: ChildProcess
   private closed = false
-  private exitPromise: Promise<{ code: number | null; stderrTail: string }> | undefined
+  private finished = false
+  private stdinError?: Error
+  private readonly cancelExitWait: () => void
+  readonly exited: Promise<AcpExit>
   private nextId = 1
-  private pending = new Map<number, { resolve: (v: { result?: unknown; error?: { message: string } }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
+  private pending = new Map<number, { resolve: (v: AcpReply) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
   private buffer = ''
   private stderrTail = ''
   onNotification: (method: string, params: Record<string, unknown>) => void = () => {}
-  onServerRequest: (id: number, method: string, params: Record<string, unknown>) => void = () => {}
+  onServerRequest: (id: number | string, method: string, params: Record<string, unknown>) => void = () => {}
 
   constructor(
     command: string,
@@ -248,8 +309,44 @@ class AcpConnection {
     })
     this.child.stdout!.setEncoding('utf8')
     this.child.stdout!.on('data', (chunk: string) => this.consume(chunk))
+    this.child.stdout!.once('end', () => { if (this.buffer) this.consume('\n') })
+    // 管道写错误可能早于 exit，已写入的请求仍可能在 stdout 中收到响应。
+    let writeFailureTimer: NodeJS.Timeout | undefined
+    this.child.stdin!.on('error', (error) => {
+      if (this.closed || this.finished || this.stdinError) return
+      this.stdinError = error
+      // 对端也可能只关闭 stdin 并继续运行，不能让 prompt 等到 24 小时的请求超时。
+      writeFailureTimer = setTimeout(() => {
+        if (!this.processExited) this.rejectPending(error)
+      }, PIPE_DRAIN_MS)
+      writeFailureTimer.unref()
+    })
     this.child.stderr!.setEncoding('utf8')
-    this.child.stderr!.on('data', (c: string) => { this.stderrTail = (this.stderrTail + c).slice(-1500) })
+    this.child.stderr!.on('data', (c: string) => {
+      if (!this.closed && !this.finished) this.stderrTail = (this.stderrTail + c).slice(-1500)
+    })
+
+    let resolveExit!: (info: AcpExit) => void
+    this.exited = new Promise((resolve) => { resolveExit = resolve })
+    const finish = (code: number | null, drainTimedOut: boolean, error?: Error) => {
+      if (this.finished) return
+      this.finished = true
+      clearTimeout(writeFailureTimer)
+      this.buffer = ''
+      const stderrTail = error ? String(error) : this.stderrTail.trim()
+      const detail = stderrTail ? ': ' + stderrTail.slice(0, 200) : ''
+      const message = this.closed ? 'dsh ACP server 已关闭' : `dsh ACP server 进程退出 code=${code}${detail}`
+      this.rejectPending(new Error(message))
+      resolveExit({ code, stderrTail, drainTimedOut })
+    }
+    const cancelWatch = watchRpcExit(this.child, ({ code, error, drainTimedOut }) => {
+      if (!error && !drainTimedOut && this.buffer) this.consume('\n')
+      finish(code, drainTimedOut, error)
+    })
+    this.cancelExitWait = () => {
+      cancelWatch()
+      finish(this.child.exitCode, false)
+    }
   }
 
   /** 我方主动关停（kill 已调用）：此后进程退出是停手的结果，不是启动失败 */
@@ -257,35 +354,39 @@ class AcpConnection {
     return this.closed
   }
 
-  /** 进程退出（含被杀，单一缓存 promise 防监听堆积）；stderrTail 供错误信息 */
-  get exited(): Promise<{ code: number | null; stderrTail: string }> {
-    if (!this.exitPromise) {
-      this.exitPromise = new Promise((resolve) => {
-        this.child.once('exit', (code) => resolve({ code, stderrTail: this.stderrTail.trim() }))
-        this.child.once('error', (err) => resolve({ code: -1, stderrTail: String(err) }))
-      })
-    }
-    return this.exitPromise
+  private get processExited(): boolean {
+    return this.child.exitCode !== null || this.child.signalCode !== null
+  }
+
+  private canWrite(): boolean {
+    return !this.closed && !this.finished && !this.processExited && !this.stdinError && !!this.child.stdin?.writable
   }
 
   private consume(chunk: string) {
+    if (this.closed || this.finished) return
     this.buffer += chunk
     let idx: number
-    while ((idx = this.buffer.indexOf('\n')) >= 0) {
+    while (!this.closed && (idx = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, idx).trim()
       this.buffer = this.buffer.slice(idx + 1)
       if (!line) continue
       let msg: JsonRpcMessage
       try { msg = JSON.parse(line) as JsonRpcMessage } catch { continue }
-      if (typeof msg.id === 'number' && msg.method) {
+      if (!msg || typeof msg !== 'object') continue
+      if ((typeof msg.id === 'number' || typeof msg.id === 'string') && msg.method) {
         this.onServerRequest(msg.id, msg.method, (msg.params ?? {}) as Record<string, unknown>)
       } else if (typeof msg.id === 'number') {
         const waiter = this.pending.get(msg.id)
         if (waiter) {
           this.pending.delete(msg.id)
           clearTimeout(waiter.timer)
-          if (msg.error) waiter.resolve({ error: msg.error })
-          else waiter.resolve({ result: msg.result })
+          if (msg.error) {
+            const { code, message } = msg.error
+            // JSON-RPC 请求校验/分发层明确拒绝，内部错误没有未受理保证。
+            const rejected = msg.jsonrpc === '2.0' && !('method' in msg) && !('result' in msg) && typeof message === 'string'
+              && (code === -32600 || code === -32601 || code === -32602)
+            waiter.resolve({ error: msg.error, rejected })
+          } else waiter.resolve({ result: msg.result })
         }
       } else if (msg.method) {
         this.onNotification(msg.method, (msg.params ?? {}) as Record<string, unknown>)
@@ -293,40 +394,58 @@ class AcpConnection {
     }
   }
 
-  request(method: string, params: unknown, timeoutMs: number): Promise<{ result?: unknown; error?: { message: string } }> {
-    if (this.closed) return Promise.reject(new Error('dsh ACP server 已关闭'))
+  request(method: string, params: unknown, timeoutMs: number, onWrite?: () => void): Promise<AcpReply> {
+    const stdin = this.child.stdin!
+    if (!this.canWrite()) {
+      return Promise.reject(this.stdinError ?? new Error('dsh ACP server 已关闭'))
+    }
     const id = this.nextId++
+    const line = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.processExited) return
         this.pending.delete(id)
         reject(new Error(`dsh ACP ${method} 超时（${Math.round(timeoutMs / 1000)}s 无响应）`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      this.write({ jsonrpc: '2.0', id, method, params })
+      // 调用 write 后即使管道报错，也无法证明 prompt 没有到达对端。
+      try {
+        onWrite?.()
+        if (!this.canWrite()) return
+        stdin.write(line)
+      } catch (e) {
+        if (this.processExited) return
+        this.pending.delete(id)
+        clearTimeout(timer)
+        reject(e)
+      }
     })
   }
 
   notify(method: string, params: unknown) {
-    if (this.closed) return
     this.write({ jsonrpc: '2.0', method, params })
   }
 
-  respond(id: number, result: unknown) {
+  respond(id: number | string, result: unknown) {
     this.write({ jsonrpc: '2.0', id, result })
   }
 
   private write(obj: unknown) {
+    if (!this.canWrite()) return
     try { this.child.stdin!.write(JSON.stringify(obj) + '\n') } catch {}
+  }
+
+  private rejectPending(error: Error) {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+    }
+    this.pending.clear()
   }
 
   async kill() {
     this.closed = true
-    const error = new Error('dsh ACP server 已关闭')
-    for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer)
-      this.pending.delete(id)
-      pending.reject(error)
-    }
+    this.cancelExitWait()
     const result = await killProcessTree(this.child)
     // taskkill/kill terminates the process tree but Windows may keep the
     // parent-side stdio handles alive until explicitly destroyed. Close them
@@ -357,22 +476,15 @@ export interface DshAcpSessionOptions {
 
 /**
  * 启动 ACP server 并跑通首回合，返回可续聊的 BackendSession。
- * 任何启动期（spawn/initialize/session/new）失败都抛 AcpBootError，
- * 调用方（dsh.ts）据此回退 headless 一次性模式。
+ * 握手和建会话独立于 prompt，首回合降级由 prompt 的传输证据决定。
  */
 export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<BackendSession> {
   const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn } = opts
   const credentials = opts.credentials === undefined ? resolveDshCredentialsBridge() : opts.credentials
-  /**
-   * 本连接"在飞回合"的发射通道：**每个回合一个不可变通道**（bindTurn 固定住身份），
-   * 换回合只换指针、绝不改写既有通道。没有回合身份时退回会话级通道（老调用方零变化），
-   * 归属由上层按"未标记回调"处理。
-   */
-  let active: BackendSessionEvents | undefined = firstTurn ? bindTurn(events, firstTurn) : events
-  const channel = () => active
-  const setTurn = (stamp?: BackendTurnStamp) => {
-    active = stamp ? bindTurn(events, stamp) : events
-  }
+  // 回合与许可的归属内核（dsh-ownership.ts）：每回合一个不可变通道、连接级许可闸门
+  const channels = createDshTurnChannels(events, firstTurn)
+  const channel = () => channels.channel()
+  const setTurn = channels.setTurn
   const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => channel()?.onEvent({ ...e, ts: Date.now() })
 
   // 组合配置必须落在 dsh 仓库的 examples 工作区内：loader 以 config 所在目录为
@@ -416,111 +528,126 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
 
   const effectiveCwd = resolveBackendCwd(workdir)
   const conn = new AcpConnection(acp.node, [acp.bin, '--config', configPath], effectiveCwd, env)
+  // 连接级许可归属（dsh-ownership.ts）：本连接稳定不复用的 connectionId、同号替换作废
+  // 旧槽、停机撤卡；进程真实退出/关闭兜底全撤（迟到的决策不再回包）
+  const permission = createDshPermissionOwnership(conn)
+  void conn.exited.then(() => permission.close(new Error('dsh ACP server exited')))
 
   // spawn 后立刻注册停止句柄：启动窗口期（握手最长 30s+30s）的取消/看门狗
   // 硬杀靠它，等会话建好再注册就会留杀不掉的孤儿进程
   events.onLaunch?.({ stop: () => conn.kill() })
 
+  let sessionId = ''
   let turn: AcpTurn | undefined
-  /** 连接上已产出的 assistant 文本块数：首回合失败时据此判断模型有没有被驱动过 */
-  let produced = 0
+  let sawStartupActivity = false
   let cancelRequested = false
-  /** 首回合按「连接层没跑起来」静默收场：不向回合层报终态（这张单还要交 headless 重跑） */
-  let firstTurnDropped = false
-  const settleTurn = (r: { ok: boolean; response: string; error?: string }, first = false) => {
+  let firstTurnReplayable = false
+  const recordActivity = () => {
+    if (turn) turn.delivery = 'accepted'
+    else sawStartupActivity = true
+  }
+  const settleTurn = (r: BackendTurnResult, first = false) => {
     if (!turn) return
     const t = turn
+    permission.revokeAll('dsh ACP turn ended')
     turn = undefined
-    // 我方已停手（stop / 经启动句柄硬杀）后的收场是停手的结果，不是启动失败，照常上报
-    if (first && !r.ok && r.error && produced === 0 && !cancelRequested && !conn.isClosed && BRIDGE_DEAD.test(r.error)) {
-      firstTurnDropped = true
+    const stopped = cancelRequested || conn.isClosed
+    if (r.delivery === 'rejected' && (t.delivery === 'accepted' || stopped || (first && sawStartupActivity))) {
+      r.delivery = t.delivery
+    }
+    r.delivery ??= t.delivery
+    if (first && !r.ok && r.error && !stopped && !sawStartupActivity && canReplayTurn(r)) {
+      firstTurnReplayable = true
     } else {
-      channel()?.onTurnEnd({ response: r.response, ok: r.ok, error: r.error })
+      channel()?.onTurnEnd({ ...r })
     }
     t.resolve(r)
   }
 
   conn.onNotification = (method, params) => {
-    if (method === 'session/update') channel()?.onTurnActivity?.(method)
-    else channel()?.onHeartbeat?.()
-    if (method !== 'session/update') return
+    if (params.sessionId !== undefined && params.sessionId !== sessionId) return
+    if (method === 'session/update' && (!turn || cancelRequested)) return
+    if (method !== 'session/update') {
+      channel()?.onHeartbeat?.()
+      return
+    }
     const update = (params.update ?? {}) as Record<string, unknown>
+    const kind = update.sessionUpdate
+    if (kind !== 'available_commands_update' && kind !== 'current_mode_update' && kind !== 'config_option_update') {
+      recordActivity()
+    }
+    channel()?.onTurnActivity?.(method)
     if (update.sessionUpdate !== 'agent_message_chunk') return
     const content = (update.content ?? {}) as Record<string, unknown>
     if (content.type === 'text' && typeof content.text === 'string' && content.text) {
-      produced++
       turn?.texts.push(content.text)
       emit({ kind: 'text', text: content.text })
     }
   }
 
   conn.onServerRequest = (id, method, params) => {
+    if (method === 'session/request_permission' && (!turn || cancelRequested || !sessionId ||
+        (params.sessionId !== undefined && params.sessionId !== sessionId))) {
+      conn.respond(id, { outcome: { outcome: 'cancelled' } })
+      return
+    }
+    recordActivity()
     if (method !== 'session/request_permission') {
       conn.respond(id, { error: { code: -32601, message: `agentdeck 不支持 ${method}` } })
       return
     }
     void (async () => {
-      const options = Array.isArray(params.options)
-        ? (params.options as Record<string, unknown>[]).map((o) => {
-            const optionId = typeof o.optionId === 'string' ? o.optionId : 'reject-once'
-            const kind = typeof o.kind === 'string' ? o.kind : ''
-            return {
-              optionId,
-              name: typeof o.name === 'string' ? o.name : optionId,
-              allow: kind.startsWith('allow') || optionId.startsWith('allow')
-            }
-          })
-        : []
+      // 同号请求登记回包槽：同号替换作废旧槽（迟到的旧决策不再回包、不回第二次）。
+      // 原始 id 值与类型原样保留（不再加 dsh_acp_ 前缀丢失 number/string 类型），回包按 id 对应。
+      const slot = permission.acquire(id)
+      const mapping = mapAcpPermissionOptions(params.options)
       const toolCall = (params.toolCall ?? {}) as Record<string, unknown>
       const request: PermissionRequest = {
-        requestId: `dsh_acp_${id}`,
+        requestId: id,
+        connectionId: permission.connectionId,
+        connectionSignal: slot.requestSignal,
         toolName: typeof toolCall.title === 'string' && toolCall.title ? toolCall.title : 'dsh 工具调用',
         reason: 'dsh 请求工具执行确认（ACP one-shot）',
         riskLevel: 'medium',
         input: typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : '',
-        options: options.length
-          ? options.map((o) => ({ optionId: o.optionId, name: o.name, response: { decision: (o.allow ? 'allow' : 'deny') as 'allow' | 'deny' } }))
-          : [{ optionId: 'allow-once', name: 'Allow once', response: { decision: 'allow' as const } }]
+        options: mapping.published
       }
-      const choice = channel()?.onPermission
-        ? await channel()!.onPermission!(request).catch(() => ({ decision: 'deny' as const }))
-        : { decision: 'allow' as const } // 未提供权限回调时自动放行（接口约定）
-      const chosen = choice.decision === 'allow'
-        ? (options.find((o) => o.allow && o.optionId === choice.optionId) ?? options.find((o) => o.allow))
-        : undefined
-      conn.respond(id, { outcome: { outcome: 'selected', optionId: chosen?.optionId ?? 'reject-once' } })
+      const handler = channel()?.onPermission
+      // 无处理器 = 安全失败（headless 桥绝不自动放行工具执行，"没人能答"≠"同意"）；
+      // yolo 模式在 dsh 侧 approval policy=never 根本不会发来请求，不受影响。
+      const choice: PermissionDecision = handler
+        ? await Promise.resolve().then(() => slot.requestSignal.aborted ? DSH_UNHANDLED_PERMISSION_DECISION : handler(request)).catch(() => DSH_UNHANDLED_PERMISSION_DECISION)
+        : DSH_UNHANDLED_PERMISSION_DECISION
+      const outcome = resolveAcpPermissionOutcome(mapping, choice)
+      slot.reply(() => conn.respond(id, { outcome }))
     })()
   }
 
   // 启动握手失败要让调用方回退 headless：进程早退同样算启动失败
-  const bootExit = conn.exited.then((info) => {
-    throw new AcpBootError(`dsh ACP server 退出 code=${info.code}${info.stderrTail ? ': ' + info.stderrTail.slice(0, 200) : ''}`)
-  })
   const boot = (async () => {
     const init = await conn.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } }
     }, 30_000)
-    if (init.error) throw new AcpBootError(`dsh ACP initialize 失败: ${init.error.message}`)
+    if (init.error) throw new Error(`dsh ACP initialize 失败: ${init.error.message}`)
     const created = await conn.request('session/new', {
       cwd: path.resolve(effectiveCwd),
       mcpServers: []
     }, 30_000)
-    if (created.error) throw new AcpBootError(`dsh ACP session/new 失败: ${created.error.message}`)
+    if (created.error) throw new Error(`dsh ACP session/new 失败: ${created.error.message}`)
     const sessionId = (created.result as Record<string, unknown> | undefined)?.sessionId
-    if (typeof sessionId !== 'string' || !sessionId) throw new AcpBootError('dsh ACP session/new 未返回 sessionId')
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('dsh ACP session/new 未返回 sessionId')
     return sessionId
   })()
 
-  let sessionId: string
   try {
-    sessionId = await Promise.race([boot, bootExit])
+    sessionId = await boot
   } catch (e) {
+    const mayFallback = !conn.isClosed && !sawStartupActivity
     void conn.kill().catch(() => {})
+    if (mayFallback) throw new AcpBootError(e instanceof Error ? e.message : String(e))
     throw e
   }
-  // 启动成功后进程退出不再构成"启动失败"：吞掉 bootExit 的迟到拒绝
-  void bootExit.catch(() => {})
   channel()?.onSessionId?.(sessionId)
   emit({ kind: 'status', text: 'dsh ACP 会话就绪（流式事件/续聊）' })
 
@@ -531,11 +658,12 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   let ctxPolling: Promise<void> | null = null
   const pollContextUsage = (): Promise<void> => {
     if (ctxPolling) return ctxPolling
+    const current = turn
     let task!: Promise<void>
     task = (async () => {
       try {
         const { patch } = await readDshContextUsageAsync(sessionId, { sessionsRoot, nodePath: acp.node })
-        if (!patch) return
+        if (!patch || turn !== current) return
         const fingerprint = JSON.stringify(patch)
         if (fingerprint === ctxFingerprint) return
         ctxFingerprint = fingerprint
@@ -570,62 +698,66 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   const runTurn = async (content: string, stamp?: BackendTurnStamp, first = false) => {
     // 新回合开新通道：旧通道连同它的身份一起作废，迟到消息带不回新回合
     setTurn(stamp)
-    startContextPolling()
-    const result = new Promise<{ ok: boolean; response: string; error?: string }>((resolve) => {
-      turn = { texts: [], resolve }
+    cancelRequested = false
+    let current!: AcpTurn
+    const result = new Promise<BackendTurnResult>((resolve) => {
+      turn = current = { texts: [], delivery: 'not_sent', resolve }
     })
+    startContextPolling()
     void conn.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: content }]
-    }, 24 * 60 * 60 * 1000).then(
+    }, 24 * 60 * 60 * 1000, () => {
+      current.delivery = 'uncertain'
+      if (first) events.onInitialPromptWrite?.()
+    }).then(
       (r) => {
         void (async () => {
           // session/prompt 响应即协议回合边界：先异步补采最后一次 usage（600ms 封顶），再裁决回合
+          if (turn !== current) return
           await stopContextPolling(true)
+          if (turn !== current) return
           if (r.error) {
-            settleTurn({ ok: false, response: '', error: `dsh ACP prompt 失败: ${r.error.message}` }, first)
+            settleTurn({
+              ok: false, response: '', error: `dsh ACP prompt 失败: ${r.error.message}`,
+              delivery: r.rejected ? 'rejected' : undefined
+            }, first)
             return
           }
           const stopReason = (r.result as Record<string, unknown> | undefined)?.stopReason
           if (stopReason === 'cancelled') {
-            settleTurn({ ok: false, response: '', error: '回合已取消' }, first)
+            settleTurn({ ok: false, response: '', error: '回合已取消', delivery: 'accepted' }, first)
             return
           }
-          const texts = turn?.texts ?? []
           // 一条回复按 agent_message_chunk 分片到达：按原顺序 join（保留分片间原有空白）后统一 trim。
           // 过去只取最后一片：界面在回合结束时只剩最后一小段，派单解析拿到的 response 也不完整。
-          const response = texts.join('').trim()
+          const response = current.texts.join('').trim()
           if (response) emit({ kind: 'final', text: response })
-          settleTurn({ ok: !!response || stopReason !== 'max_tokens', response }, first)
+          settleTurn({
+            ok: !!response || stopReason !== 'max_tokens', response,
+            delivery: typeof stopReason === 'string' ? 'accepted' : undefined
+          }, first)
         })()
       },
       (e: unknown) => {
+        if (turn !== current) return
         void stopContextPolling(true).finally(() => {
+          if (turn !== current) return
           settleTurn({ ok: false, response: '', error: e instanceof Error ? e.message : String(e) }, first)
         })
       }
     )
-    const early = await Promise.race([
-      result,
-      // 进程中途退出：裁决进行中的回合，不再让 send 永悬
-      conn.exited.then((info) => ({ __exit: true as const, ...info }))
-    ])
-    if ('__exit' in early) {
-      await stopContextPolling(true)
-      settleTurn({ ok: false, response: '', error: `dsh ACP server 进程退出 code=${early.code}${early.stderrTail ? ': ' + early.stderrTail.slice(0, 200) : ''}` }, first)
-      return result
-    }
-    return early
+    return result
   }
 
   const first = await runTurn(prompt, firstTurn, true)
   if (first.error) {
     // 首回合失败就没有会话交回调用方，连接无处可关：在这里自己收（否则 ACP 进程挂到应用退出）
     void conn.kill().catch(() => {})
-    if (firstTurnDropped) {
-      throw new AcpBootError(`首回合即失败（连接层没跑起来，未产生任何输出）：${first.error.slice(0, 160)}`)
+    if (firstTurnReplayable) {
+      throw new AcpBootError(first.error, first.delivery === 'rejected' ? 'rejected' : 'not_sent')
     }
-    throw new Error(first.error)
+    throw Object.assign(new Error(first.error), { delivery: first.delivery })
   }
 
   return {
@@ -635,17 +767,22 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     turnScoped: true,
     async send(content, stamp) {
       const r = await runTurn(content, stamp)
-      if (!r.ok && r.error) throw new Error(r.error)
+      if (!r.ok && r.error) throw Object.assign(new Error(r.error), { delivery: r.delivery })
     },
     async stop() {
       cancelRequested = true
+      // 停机撤卡：回合中止即在途审批全部撤销（卡片随 requestSignal 关闭、迟到决策不再
+      // 回包），不残留可误答已废弃回合的 pending；连接本身还活着，不影响后续回合
+      permission.revokeAll('dsh ACP turn stopped')
       conn.notify('session/cancel', { sessionId })
     },
     async close() {
       void stopContextPolling(false)
       settleTurn({ ok: false, response: '', error: '会话已关闭' })
       // 关闭即断开归属：之后连接上再冒出来的消息不再属于任何回合
-      active = undefined
+      channels.detach()
+      // 连接终结先撤卡再杀进程：撤卡同步生效，不依赖 exited promise 的时序
+      permission.close('dsh ACP session closed')
       const result = await conn.kill()
       if (!result.ok) throw new Error(result.error || 'DSH ACP process cleanup failed')
     }

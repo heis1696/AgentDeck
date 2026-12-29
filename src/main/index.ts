@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeTheme, net, screen } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, net, screen } from 'electron'
 import { GitWorkbenchService } from './git-ui'
 import { isTerminalTaskStatus } from '../shared/taskflow'
 import fs from 'node:fs'
@@ -8,6 +8,7 @@ import { TaskStore } from './store'
 import { BackgroundTaskStore } from './background-task-store'
 import { TaskRunner } from './runner'
 import { IssueStore } from './issue-store'
+import { issueUpdateMeta } from './issue-update'
 import { GoalStore } from './goal-store'
 import { GoalController } from './goal-controller'
 import { AgentSessionRegistry } from './agent-sessions'
@@ -60,7 +61,8 @@ import { createElectronSubscriptionManager } from './ipc/subscriptions'
 import { registerElectronNetFetch } from './net-fetch'
 import type { SubscriptionManager } from './subscriptions'
 import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
-import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
+import { createAttentionHost } from './index/attention'
+import { widgetTarget } from './index/widget-target'
 import { PreviewStaticServer } from './preview-server'
 import { DevServerManager } from './dev-server-manager'
 import { createAutomationNotifier, createRunnerTaskNotifier } from './index/system-notifications'
@@ -72,7 +74,7 @@ import { createKnownWorkspaces } from './index/known-workspaces'
 import { createGitWorkbenchService } from './index/git-workbench'
 
 let mainWindow: BrowserWindow | null = null
-let tray: Tray | null = null
+let attention: ReturnType<typeof createAttentionHost> | undefined
 /** 真正退出进行中（托盘退出/热更 relaunch/app.quit 收尾）：close 不再拦截为隐藏到托盘 */
 let quitting = false
 let trayHintShown = false
@@ -179,6 +181,7 @@ if (hasInstanceLock) {
 /** Sync the durable projection and notify issue/run consumers for one task. */
 function publishIssueUpdate(task: Task | null) {
   if (!task || !issueStore || !store) return
+  attention?.queue.update(task)
   const parent = task.parentTaskId ? store.get(task.parentTaskId) : undefined
   issueStore.syncTaskEventually(task, parent)
   const issueId = task.issueId ?? `iss_${task.id}`
@@ -191,6 +194,7 @@ function publishIssueUpdate(task: Task | null) {
     try { return issueStore.runForTask(task.id) } catch { return undefined }
   })()
   mainWindow?.webContents.send('issues:updated', {
+    ...issueUpdateMeta(issueStore, issue.id ?? issueId),
     taskId: task.id,
     issueId: issue.id ?? issueId,
     issue,
@@ -363,6 +367,7 @@ function createWindow() {
     if (quitting) return
     event.preventDefault()
     mainWindow?.hide()
+    const tray = attention?.tray
     if (tray && !trayHintShown) {
       trayHintShown = true
       try {
@@ -433,36 +438,9 @@ function fallbackFromHotRenderer(reason: string): void {
   hotUpdater?.notifyRendererFallback(reason)
 }
 
-/** 托盘：普通关闭后应用的唯一可见入口；「退出」是唯一真正结束进程的用户路径 */
-function createTray() {
-  try {
-    tray = new Tray(path.join(__dirname, '../../build/icon.png'))
-    tray.setToolTip('AgentDeck')
-    const show = () => {
-      if (!mainWindow) {
-        createWindow()
-        return
-      }
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
-    }
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: '显示主窗口', click: show },
-      { label: `订阅配额小窗（${DEFAULT_QUOTA_WIDGET_SHORTCUT}）`, click: () => quotaWidget?.toggle() },
-      { type: 'separator' },
-      {
-        label: '退出（结束后台任务）',
-        click: () => {
-          quitting = true
-          app.quit()
-        }
-      }
-    ]))
-    tray.on('click', show)
-  } catch {
-    tray = null
-  }
+function taskDeleted(id: string) {
+  attention?.queue.remove(id)
+  mainWindow?.webContents.send('task:deleted', id)
 }
 
 /** 主进程初始化（原 whenReady 体；单实例锁重试环拿锁晚于 ready 时可直接调用） */
@@ -493,20 +471,26 @@ const initMain = async (): Promise<void> => {
   nativeTheme.on('updated', () => {
     if (settings?.theme === 'system') applyWindowChrome(mainWindow, 'system')
     quotaWidget?.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
+    attention?.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   })
   // 订阅配额小窗：settings 就绪后、托盘/IPC 注册之前初始化——托盘菜单与 quota-widget:* IPC 都要用
   //（全局快捷键占用时降级为不注册；窗口建在首次 open，主题/导航经回调注入）
   quotaWidget = createElectronQuotaWidget({
     storageDir: app.getPath('userData'),
     iconPath: path.join(__dirname, '../../build/icon.png'),
-    resolveTarget: () => {
-      const rendererTarget = resolveRendererHtml()
-      return { url: rendererTarget.devUrl, htmlPath: rendererTarget.htmlPath }
-    },
+    resolveTarget: () => widgetTarget(resolveRendererHtml()),
     onOpenUsage: () => openUsageView()
   })
   quotaWidget.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
-  createTray()
+  attention = createAttentionHost({
+    iconPath: path.join(__dirname, '../../build/icon.png'),
+    resolveTarget: () => widgetTarget(resolveRendererHtml()),
+    main: () => mainWindow, focusMain: focusMainWindow,
+    toggleQuota: () => quotaWidget?.toggle(),
+    pendingAll: () => runner?.pendingAllPermissions() ?? [],
+    quit: () => { quitting = true; app.quit() }
+  })
+  attention.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   const fallbackReportsDir = path.join(app.getPath('userData'), FALLBACK_REPORTS_SUBDIR)
   // 各服务稍后才创建，用 getter 取当前值；家族备注的删除广播由 familyNoteStore 订阅负责
   const cleanupDeps: TaskCleanupDeps = {
@@ -583,6 +567,7 @@ const initMain = async (): Promise<void> => {
       monitorManager,
       backgroundTaskStore,
       send: (channel, payload) => {
+        if (channel === 'task:permission') attention?.queue.permissionsChanged()
         mainWindow?.webContents.send(channel, payload)
         if (channel === 'task:updated') {
           const task = payload as Task
@@ -596,6 +581,7 @@ const initMain = async (): Promise<void> => {
       },
       notify: createRunnerTaskNotifier({ getMainWindow: () => mainWindow })
     })
+    attention.queue.reset(store.list())
     const broadcastAgents = (list: Agent[]) => {
       mainWindow?.webContents.send('agents:updated', list)
     }
@@ -774,7 +760,7 @@ const initMain = async (): Promise<void> => {
       releaseSession: (taskId) => runner.detachTaskSession(taskId),
       deleteTaskData: async (meeting, tasks) => {
         const result = await deleteMeetingTasks({ ...cleanupDeps, store, runner, taskService }, meeting, tasks)
-        if (result.ok) for (const taskId of result.deleted) mainWindow?.webContents.send('task:deleted', taskId)
+        if (result.ok) for (const taskId of result.deleted) taskDeleted(taskId)
         return result
       },
       deleteMeetingComments: (meetingId) => issueStore.deleteMeetingComments(meetingId),
@@ -909,7 +895,7 @@ const initMain = async (): Promise<void> => {
       createTask,
       getAgent: (agentId) => agents.find((agent) => agent.id === agentId),
       getAgents: () => agents,
-      getSubscriptionAccounts: () => subscriptionManager?.list() ?? [],
+      getSubscriptionAccounts: (agentId?: string) => subscriptionManager?.accountsForAutomation(agents.find(a => a.id === agentId), presets) ?? [],
       getAlertTiers: () => subscriptionManager?.getAlertTiers?.(),
       notify: createAutomationNotifier({ getMainWindow: () => mainWindow }),
       notifyTaskChanged: (task) => notifyTaskChanged(task)
@@ -990,6 +976,9 @@ const initMain = async (): Promise<void> => {
       }
     })
     registerIpcHandlers({
+      userDataDir: app.getPath('userData'),
+      checkAttentionSender: attention.checkSender,
+      onTaskDeleted: taskDeleted,
       gitWorkbench,
       previewServer,
       devServerManager,
@@ -1000,6 +989,7 @@ const initMain = async (): Promise<void> => {
         settings = saveSettings(next)
         applyWindowChrome(mainWindow, settings.theme)
         quotaWidget?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)
+        attention?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)
       },
       get sharedDir() { return resolveSharedDir() },
       store,
@@ -1052,7 +1042,7 @@ const initMain = async (): Promise<void> => {
     forget: (id) => runner.forget(id),
     cleanup: cleanupDeps,
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
-    onTaskDeleted: (id) => mainWindow?.webContents.send('task:deleted', id)
+    onTaskDeleted: taskDeleted
   })
   app.once('before-quit', stopRetention)
 
@@ -1090,6 +1080,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (quitInProgress) return
   quitInProgress = true
+  try { attention?.dispose() } catch {}
   const workbenchDispose = gitWorkbench?.dispose()
   if (automationTimer) clearInterval(automationTimer)
   if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
@@ -1136,8 +1127,8 @@ app.on('window-all-closed', () => {
 
 app.on('will-quit', () => {
   // 托盘图标随进程销毁，否则 Windows 上会残留幽灵图标直到鼠标划过
-  try { tray?.destroy() } catch {}
-  tray = null
+  try { attention?.dispose() } catch {}
+  attention = undefined
   // 配额小窗兜底清理（before-quit 已 dispose 则幂等空跑；注销全局快捷键不留系统级残留）
   try { quotaWidget?.dispose() } catch {}
   quotaWidget = null

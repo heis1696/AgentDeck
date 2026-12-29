@@ -31,7 +31,9 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileLink, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
+import type { TaskRuntimeUpdate } from '../shared/runtime-status'
+import type { IssueUpdate } from '../shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionReply, PresetInfo, PublishedPermission, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileLink, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { LastOpenIssueInput, LastOpenIssueRecord } from '../shared/last-open-issue'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
@@ -137,6 +139,11 @@ const api: AgentDeckApi = {
       ipcRenderer.on('task:events-invalidated', h)
       return () => ipcRenderer.removeListener('task:events-invalidated', h)
     },
+    onRuntimeStatus: (cb: (payload: TaskRuntimeUpdate) => void) => {
+      const h = (_e: unknown, payload: TaskRuntimeUpdate) => cb(payload)
+      ipcRenderer.on('task:runtime-status', h)
+      return () => ipcRenderer.removeListener('task:runtime-status', h)
+    },
     onUpdated: (cb: (t: Task) => void) => {
       const h = (_e: unknown, t: Task) => cb(t)
       ipcRenderer.on('task:updated', h)
@@ -157,14 +164,14 @@ const api: AgentDeckApi = {
       ipcRenderer.on('task:event', h)
       return () => ipcRenderer.removeListener('task:event', h)
     },
-    onPermission: (cb: (taskId: string, req: PermissionRequest) => void) => {
-      const h = (_e: unknown, payload: { taskId: string; request: PermissionRequest }) => cb(payload.taskId, payload.request)
+    onPermission: (cb: (taskId: string, req: PublishedPermission) => void) => {
+      const h = (_e: unknown, payload: { taskId: string; request: PublishedPermission }) => cb(payload.taskId, payload.request)
       ipcRenderer.on('task:permission', h)
       return () => ipcRenderer.removeListener('task:permission', h)
     },
-    pendingPermissions: (taskId: string): Promise<PermissionRequest[]> => invoke('tasks:permission-pending', taskId),
-    respondPermission: (requestId: string | number, optionId: string, decision: 'allow' | 'deny', requestToken?: string) =>
-      invoke('tasks:permission-respond', String(requestId), optionId, decision, requestToken) as Promise<{ ok: boolean; error?: string }>
+    pendingPermissions: (taskId: string): Promise<PublishedPermission[]> => invoke('tasks:permission-pending', taskId),
+    respondPermission: (reply: PermissionReply): Promise<IpcResult> =>
+      invoke('tasks:permission-respond', reply)
   },
   issues: {
     list: (): Promise<Issue[]> => invoke('issues:list'),
@@ -180,8 +187,8 @@ const api: AgentDeckApi = {
     getLastOpen: (): Promise<LastOpenIssueRecord | null> => invoke('issues:last-open-get'),
     setLastOpen: (record: LastOpenIssueInput): Promise<LastOpenIssueRecord | null> => invoke('issues:last-open-set', record),
     clearLastOpen: (): Promise<{ ok: boolean }> => invoke('issues:last-open-clear'),
-    onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => {
-      const h = (_e: unknown, payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => cb(payload)
+    onUpdated: (cb: (payload: IssueUpdate) => void) => {
+      const h = (_e: unknown, payload: IssueUpdate) => cb(payload)
       ipcRenderer.on('issues:updated', h)
       return () => ipcRenderer.removeListener('issues:updated', h)
     }
@@ -358,7 +365,12 @@ const api: AgentDeckApi = {
   pickDir: (): Promise<string> => invoke('dialog:pick-dir'),
   pickFile: (): Promise<string> => invoke('dialog:pick-file'),
   openPath: (target: string): Promise<void> => invoke('shell:open', target),
-  openWebPreview: (url: string): Promise<void> => invoke('web-preview:open', url),
+  openWebPreview: (url, rootId) => invoke('web-preview:open', url, rootId),
+  onWebPreviewMaterial: (cb) => {
+    const listener = (_event: unknown, material: import('../shared/preview').WebPreviewMaterial) => cb(material)
+    ipcRenderer.on('web-preview:material', listener)
+    return () => ipcRenderer.removeListener('web-preview:material', listener)
+  },
   workspace: {
     gitSummary: (dir: string): Promise<WorkspaceGitSummary> => invoke('workspace:gitSummary', dir),
     listEntries: (dir: string, subdir: string): Promise<WorkspaceEntriesResult> => invoke('workspace:listEntries', dir, subdir),
@@ -424,6 +436,14 @@ const api: AgentDeckApi = {
     },
     reviews: (opts?: { workerId?: string; workspaceDir?: string }): Promise<{ ok: boolean; summaries: Record<string, WorkerReviewSummary>; records?: WorkerReviewRecord[]; error?: string }> =>
       invoke('agents:reviews', opts),
+    listTuneProposals: () => invoke('agents:tune-list'),
+    saveTuneProposal: (id, baseVersion) => invoke('agents:tune-save', id, baseVersion),
+    discardTuneProposal: (id) => invoke('agents:tune-discard', id),
+    onTuneProposalsChanged: (cb) => {
+      const listener = () => cb()
+      ipcRenderer.on('agents:tune-changed', listener)
+      return () => ipcRenderer.removeListener('agents:tune-changed', listener)
+    },
     revisions: (agentId: string): Promise<{ ok: boolean; revisions: AgentRevisionRecord[]; error?: string }> =>
       invoke('agents:revisions', agentId),
     rollback: (agentId: string, revisionId: string): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
@@ -608,6 +628,17 @@ const api: AgentDeckApi = {
     importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath),
     scanLocal: (): Promise<CliScanResult> => invoke('extensions:scan-local'),
     importLocal: (items: CliImportItemInput[]): Promise<CliImportResult> => invoke('extensions:import-local', items)
+  },
+  attention: {
+    snapshot: () => invoke('attention:snapshot'),
+    setExpanded: (expanded) => invoke('attention:set-expanded', expanded),
+    openTask: (taskId) => invoke('attention:open-task', taskId),
+    markSeen: (key) => invoke('attention:mark-seen', key),
+    onSnapshot: (cb) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: import('../shared/attention').AttentionSnapshot) => cb(state)
+      ipcRenderer.on('attention:updated', handler)
+      return () => ipcRenderer.removeListener('attention:updated', handler)
+    }
   },
   quotaWidget: {
     getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),

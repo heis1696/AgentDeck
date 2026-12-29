@@ -9,6 +9,7 @@
 // 调度身份共享契约的类型层：常量、枚举、类型守卫与核心持久化数据结构。
 
 import type { RunTrigger } from '../types'
+import type { ArchivedDispatchDelivery, DispatchDeliveryIdentity } from './delivery'
 import { WRITE_SCOPE_MAX_ITEMS } from '../write-scope'
 
 // ---- 版本与裁剪上限常量 ----
@@ -160,6 +161,7 @@ export interface DispatchLedger {
   spans: RequestSpanRecord[]
   records: DispatchRecord[]
   pruned?: { spans: number; records: number }
+  archivedDeliveries?: ArchivedDispatchDelivery[]
 }
 export interface RequestSpanRejectionLast {
   code: DispatchRejectCode
@@ -248,8 +250,10 @@ export interface RecoveryHandoffTicket {
   state: RecoveryHandoffTicketState
   reservedByRunId?: string
 }
-export interface DispatchRecord {
+export interface DispatchRecord extends Partial<DispatchDeliveryIdentity> {
   dispatchId: string
+  /** Omitted for IDs allocated by the platform and for records predating delivery receipts. */
+  deliveryExplicit?: true
   requestSpanId: string
   batchId: string
   originRunId: string

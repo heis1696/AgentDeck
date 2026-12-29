@@ -18,8 +18,10 @@ import type { AgentMainTab, AgentRoleFilter, PresetProbeStatus, StudioRailTab } 
 import { PresetsPanel } from '../agents/PresetsPanel'
 import { AgentsHeaderActions } from './AgentsHeaderActions'
 import type { ListLoadState } from './listHelpers'
+import { WorkerTuneProposals, type useWorkerTuneProposals } from './WorkerTuneProposals'
 
 export interface AgentsHomeContentProps {
+  tune: ReturnType<typeof useWorkerTuneProposals>
   scrollBodyRef: RefObject<HTMLDivElement>
   agents: Agent[]
   groups: AgentGroup[]
@@ -100,6 +102,7 @@ export interface AgentsHomeContentProps {
 }
 
 export function AgentsHomeContent({
+  tune,
   scrollBodyRef,
   agents,
   groups,
@@ -203,6 +206,9 @@ export function AgentsHomeContent({
         }
       />
       <div className="psh-body" ref={scrollBodyRef}>
+        {activeTab === 'team' && (
+          <WorkerTuneProposals tune={tune} canWriteAgents={canWriteAgents && !bundleBusy} />
+        )}
         <AgentListPanel
           activeTab={activeTab}
           onTabChange={onTabChange}

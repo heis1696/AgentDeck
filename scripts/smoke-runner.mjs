@@ -506,7 +506,7 @@ await runner4.shutdown()
             log.sends.push({ content, sessionId })
             if (hooks.onSend) {
               const action = await hooks.onSend({ content, sessionId, mcpEndpoint: currentEndpoint, sendIndex: log.sends.length })
-              if (action?.throwError) throw new Error(action.throwError)
+              if (action?.throwError) throw Object.assign(new Error(action.throwError), { delivery: action.delivery })
               if (action?.fail) {
                 queueMicrotask(() => {
                   events.onTurnEnd({ ok: false, response: '', error: action.error || 'send failed' }, nextTurn)
@@ -616,7 +616,7 @@ await runner4.shutdown()
   mcpB.hooks.onSend = async () => {
     if (failOnceDisconnect) {
       failOnceDisconnect = false
-      return { throwError: 'EPIPE disconnected' }
+      return { throwError: 'EPIPE disconnected', delivery: 'not_sent' }
     }
     return null
   }
@@ -938,6 +938,11 @@ await runner4.shutdown()
     async start({ prompt, events, turn }) {
       retryLog.starts.push(prompt)
       retryCalls++
+      if (prompt.includes('ACP_PENDING')) {
+        events.onInitialPromptWrite()
+        throw new Error('timeout while waiting for ACP')
+      }
+      if (prompt.includes('ACP_UNCERTAIN')) throw Object.assign(new Error('429 rate limit exceeded'), { delivery: 'uncertain' })
       queueMicrotask(() => {
         if (retryCalls === 1) {
           events.onTurnEnd({ ok: false, response: '', error: '429 rate limit exceeded' }, turn)
@@ -1018,6 +1023,20 @@ await runner4.shutdown()
     && retryLog.starts.every((p) => !p.includes('【领队调度】')),
     'A1-12 自动失败重试不产生额外【领队调度】提醒'
   )
+
+  const ambiguous = a1Store.create({ title: '已写出', prompt: 'ACP_UNCERTAIN', workdir: '', backend: 'a1_retry', agentId: 'ag_retry_lead' })
+  a1RetryRunner.enqueue(ambiguous)
+  for (let i = 0; i < 350 && a1Store.get(ambiguous.id)?.status !== 'failed'; i++) await wait(15)
+  await wait(80)
+  assert(a1Store.get(ambiguous.id)?.status === 'failed' && !a1RetryRunner.hasPendingRetry(ambiguous.id) && retryCalls === 3,
+    '首轮明确 uncertain 不能由外层瞬态失败策略再次重放')
+
+  const written = a1Store.create({ title: '宿主先超时', prompt: 'ACP_PENDING', workdir: '', backend: 'a1_retry', agentId: 'ag_retry_lead' })
+  a1RetryRunner.enqueue(written)
+  for (let i = 0; i < 350 && a1Store.get(written.id)?.status !== 'failed'; i++) await wait(15)
+  await wait(80)
+  assert(a1Store.get(written.id)?.status === 'failed' && !a1RetryRunner.hasPendingRetry(written.id) && retryCalls === 4,
+    '首轮写出后宿主先超时，即使没有终态凭证也不重发')
 
   const fbLeadTask = a1Store.create({ title: '自动回灌锚点测试', prompt: '首轮', workdir: '', backend: 'a1_fb', agentId: 'ag_fb_lead' })
   a1RetryRunner.enqueue(fbLeadTask)

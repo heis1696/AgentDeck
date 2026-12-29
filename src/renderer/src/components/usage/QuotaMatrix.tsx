@@ -1,6 +1,7 @@
 import type { QuotaAlertTiers, QuotaWindow } from '../../../../shared/subscriptions'
 import { formatQuotaPercentText } from './subscriptionMeta'
 import { ResetText, computeQuotaWindowView } from './subscriptionVisuals'
+import { QuotaTrendHint } from './QuotaTrendHint'
 
 type Slot = 'gemini-5h' | 'gemini-weekly' | '3p-5h' | '3p-weekly'
 
@@ -32,7 +33,7 @@ export function usesQuotaMatrix(windows: QuotaWindow[]) {
   return !windows.length || windows.some(w => slotFor(w) !== null)
 }
 
-export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; alertTiers: QuotaAlertTiers }) {
+export function QuotaMatrix({ windows, alertTiers, now }: { windows: QuotaWindow[]; alertTiers: QuotaAlertTiers; now?: number }) {
   const slots = new Map<Slot, QuotaWindow>()
   const extras: QuotaWindow[] = []
   for (const w of windows) {
@@ -42,7 +43,7 @@ export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; a
   }
   const cell = (window: QuotaWindow | undefined, key: string) => {
     if (!window) return null
-    const view = computeQuotaWindowView(window, alertTiers)
+    const view = computeQuotaWindowView(window, alertTiers, now)
     const description = [window.label, formatQuotaPercentText(window), view.alertTag, view.resetTooltip].filter(Boolean).join(' · ')
     return (
       <div className="quota-matrix-cell" key={key} title={description} aria-label={description}>
@@ -57,6 +58,7 @@ export function QuotaMatrix({ windows, alertTiers }: { windows: QuotaWindow[]; a
         {window.used !== undefined && window.limit !== undefined && (
           <small>{window.used}/{window.limit}{window.unit ? ' ' + window.unit : ''}</small>
         )}
+        <QuotaTrendHint window={window} now={now} />
       </div>
     )
   }

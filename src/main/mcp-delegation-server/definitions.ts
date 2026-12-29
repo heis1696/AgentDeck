@@ -6,12 +6,16 @@ import {
   RELAY_CONCLUSION_SUMMARY_MAX_CHARS
 } from '../../shared/family'
 import { AGENT_THINKING_VALUES, THINKING_LEVELS } from '../../shared/types'
-import { DISPATCH_DECISION_REASON_MAX_CHARS, DISPATCH_DECISIONS, DISPATCH_TASK_TYPES } from '../../shared/dispatch-identity'
+import {
+  DISPATCH_ATTACHMENT_MAX_ITEMS, DISPATCH_DECISION_REASON_MAX_CHARS, DISPATCH_DECISIONS,
+  DISPATCH_DELIVERY_ID_MAX_LENGTH, DISPATCH_TASK_TYPES
+} from '../../shared/dispatch-identity'
 import { WRITE_SCOPE_MAX_ITEMS } from '../../shared/write-scope'
 import {
   EVOLUTION_NAME_MAX_CHARS,
   EVOLUTION_NOTE_MAX_CHARS,
   EVOLUTION_PROMPT_MAX_CHARS,
+  EVOLUTION_REASON_MAX_CHARS,
   EVOLUTION_ROLE_MAX_CHARS
 } from '../../shared/team-evolution'
 import {
@@ -35,6 +39,7 @@ import { BORROW_MODES, BORROW_PROMPT_MAX_CHARS, BORROW_REASON_MAX_CHARS } from '
 import { RELAY_PLAN_MAX_CHARS, RELAY_PLAN_NEXT_STEP_MAX_CHARS, RELAY_PLAN_REASON_MAX_CHARS } from '../relay-plan'
 import { REPORT_INLINE_MAX } from '../prompts/delegation'
 import type { McpToolDefinition, ActiveRunEntry } from './types'
+import { TUNE_WORKER_QUERY_MAX_CHARS } from '../worker-tune'
 import { AGENTDECK_MCP_TOOLS } from './tool-names'
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
 
@@ -100,33 +105,45 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       : '本批派完结束回复，不轮询。'
     tools.push({
       name: AGENTDECK_MCP_TOOLS.dispatchWorker,
-      description: `异步派发独立交付，可向同一队员并行派发不同子单。各单写入范围避免重叠。${hasInvestigation ? '只读核查优先用 agentdeck_investigate。' : ''}${dynamicRoster ? '初始名单（变更后查 agentdeck_context）' : '可派队员'}有${rosterDesc}。pending 表示已受理建单中，切勿当作失败重复派发。${dispatchAfterClause}失败单可能先回灌，其余仍在执行。`,
+      description: `异步派单，同一队员可并行接收不同子单。各单写入范围避免重叠。${hasInvestigation ? '只读核查优先用 agentdeck_investigate。' : ''}${dynamicRoster ? '初始名单（变更后查 agentdeck_context）' : '可派队员'}有${rosterDesc}。pending：accepted=true 已受理，false 待核对，切勿当作失败重复派发。${dispatchAfterClause}失败单可能先回灌，其余仍在执行。`,
       inputSchema: {
         type: 'object',
         properties: {
           to: workerTarget,
+          deliveryId: {
+            type: 'string', minLength: 1, maxLength: DISPATCH_DELIVERY_ID_MAX_LENGTH,
+            description: '重试沿用原编号和参数'
+          },
           prompt: {
             type: 'string',
-            description: '写自包含指令，列目标、可改范围、约束和验收。文件用仓库相对路径。系统不再自动附带上级原文。'
+            description: '写目标、可改范围、约束和验收。用仓库相对路径。不再自动附带上级原文。'
           },
-          background: { type: 'string', description: '只补充必要背景，执行要求写入 prompt' },
+          background: { type: 'string', description: '补充必要背景' },
+          attachments: {
+            type: 'array', maxItems: DISPATCH_ATTACHMENT_MAX_ITEMS,
+            description: '附件身份和版本',
+            items: { type: 'object', properties: {
+              id: { type: 'string' },
+              version: { type: 'string' }
+            }, required: ['id', 'version'] }
+          },
           reason: {
             type: 'string',
-            description: '可选：一句话说明为何派给该队员（展示在任务时间线，便于人理解调度）'
+            description: '派单理由，显示在时间线'
           },
           summary: {
             type: 'boolean',
-            description: `预计报告超过 ${REPORT_INLINE_MAX} 字且需要压缩结论时设为 true`
+            description: `报告超 ${REPORT_INLINE_MAX}字需总结时设 true。`
           },
           sparse: {
             type: 'array',
             items: { type: 'string' },
-            description: '可选：大仓稀疏检出目录前缀列表（仅目录粒度、不含通配符，如 ["src/main", "docs"]）；拿不准时省略走全量'
+            description: '稀疏检出目录前缀。省略走全量。'
           },
           thinking: {
             type: 'string',
             enum: [...THINKING_LEVELS],
-            description: '仅覆盖本次子任务的思考强度'
+            description: '本单思考档位'
           },
           taskType: {
             type: 'string',
@@ -137,13 +154,13 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
             type: 'array',
             items: { type: 'string', maxLength: WRITE_SCOPE_ITEM_MAX_LENGTH },
             maxItems: WRITE_SCOPE_MAX_ITEMS,
-            description: '可选：本单改动相对路径或尾 / 目录前缀（仅预警）'
+            description: '本单相对路径或尾/目录前缀（仅预警）'
           },
           leaderWriteScope: {
             type: 'array',
             items: { type: 'string', maxLength: WRITE_SCOPE_ITEM_MAX_LENGTH },
             maxItems: WRITE_SCOPE_MAX_ITEMS,
-            description: '可选：领队本批改动范围（同上格式，仅预警）'
+            description: '领队本批改动范围（格式同上）'
           }
         },
         required: ['to', 'prompt'],
@@ -474,18 +491,17 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
     })
     tools.push({
       name: AGENTDECK_MCP_TOOLS.tuneWorker,
-      description: '更新自己名下未锁定的派生队员，仅传需要调整的字段。改前保存历史快照。通用原型需先派生。',
+      description: '为名下未锁定的派生队员提交调优提案，用户在 Agent 管理确认保存后生效。',
       inputSchema: {
         type: 'object',
         properties: {
-          worker: { type: 'string', description: '要调优的派生队员名称或 id' },
-          name: { type: 'string', maxLength: EVOLUTION_NAME_MAX_CHARS, description: '新名称' },
+          worker: { type: 'string', minLength: 1, maxLength: TUNE_WORKER_QUERY_MAX_CHARS, description: '要调优的派生队员名称或 id' },
+          name: { type: 'string', minLength: 1, maxLength: EVOLUTION_NAME_MAX_CHARS, description: '新名称' },
           role: { type: 'string', maxLength: EVOLUTION_ROLE_MAX_CHARS, description: '新专长或岗位' },
-          systemPrompt: { type: 'string', maxLength: EVOLUTION_PROMPT_MAX_CHARS, description: '修订后的完整系统提示词' },
+          systemPrompt: { type: 'string', minLength: 1, maxLength: EVOLUTION_PROMPT_MAX_CHARS, description: '修订后的完整系统提示词' },
           note: { type: 'string', maxLength: EVOLUTION_NOTE_MAX_CHARS, description: '修订后的选人备注' },
-          sharedWorkspace: { type: 'boolean', description: '可选：是否改为只读共享工作区' },
           thinking: { type: 'string', enum: [...AGENT_THINKING_VALUES], description: '可选：调整默认思考强度' },
-          reason: { type: 'string', description: '可选：一句话说明本次调优依据（如针对近期审核退回问题）' }
+          reason: { type: 'string', maxLength: EVOLUTION_REASON_MAX_CHARS, description: '可选：一句话说明本次调优依据（如针对近期审核退回问题）' }
         },
         required: ['worker'],
         additionalProperties: false

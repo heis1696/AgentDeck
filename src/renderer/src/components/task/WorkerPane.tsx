@@ -22,6 +22,7 @@ import { useTurnTimeline } from '../../hooks/turnModel'
 import { scrollElementTo } from '../../ui/motion'
 import { FOLLOW_EPSILON, TurnTimeline } from './TurnTimeline'
 import { BackgroundWaitBanner } from './BackgroundWaitBanner'
+import { permissionKey } from '../../../../shared/permission'
 import { PermissionPrompt } from './PermissionPrompt'
 import { InterruptDialog } from './InterruptDialog'
 import { ContextWindowBadge } from './ContextWindowMonitor'
@@ -212,7 +213,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     </header>
     {error && <div className="worker-pane-error" role="status">{error}</div>}
     {bgWait && <BackgroundWaitBanner compact wait={bgWait} busy={bgCompleteBusy} onCompleteNow={() => void handleCompleteBgWait()} />}
-    {!readOnly && permission && <PermissionPrompt key={permission.requestToken ?? permission.requestId} permission={permission} busy={permissionBusy} onAnswer={(choice) => void answerPermission(choice)} />}
+    {!readOnly && permission && <PermissionPrompt key={permissionKey(permission)} permission={permission} busy={permissionBusy} onAnswer={(decision) => void answerPermission(decision)} />}
     {!readOnly && permission && permissionCount > 1 && <div className="data-state-banner" role="status">还有 {permissionCount - 1} 条待审批</div>}
     {!readOnly && permissionError && <div className="data-state-banner" role="alert"><span>{permissionError}</span><button type="button" className="btn" onClick={() => void refreshPermissions()}><RefreshCw size={13} /> 刷新审批</button></div>}
     {!readOnly && permissionNotice && <div className="data-state-banner" role="status">{permissionNotice}</div>}

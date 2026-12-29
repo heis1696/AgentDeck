@@ -1,6 +1,7 @@
 import type { BackendSession, BackendSessionEvents, BackendTurnResult } from '../types'
 import { resolveBackendCwd } from '../cli-common'
 import { bindTurn } from '../types'
+import { bindPermissionConnection } from '../permission-connection'
 import { resolvePi } from './locator'
 import { piThinkingLevel } from './thinking'
 import { PiRpcConnection } from './rpc'
@@ -65,7 +66,10 @@ export async function startPiSession(rawEvents: BackendSessionEvents, workdir: s
     compactObserver: undefined,
     supportsAgentSettled: false,
     activeTurn: null,
-    turnChain: Promise.resolve()
+    turnChain: Promise.resolve(),
+    // 连接级许可闸门：extension_ui 提问卡的唯一回包通道（按 conn 弱引用绑定，connectionId 会话内稳定）
+    permission: bindPermissionConnection(conn),
+    pendingDialogs: new Map()
   }
   const ctx = { input, rawEvents, conn, tempFiles, scope }
 

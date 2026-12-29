@@ -1,9 +1,11 @@
 // Agent 管理页主协调组件：串联数据加载、分组筛选、拖拽排序、工作台草稿、锻造向导与预设管理。
 
+import { useState } from 'react'
 import { AgentStudio } from '../agents/AgentStudio'
 import { AgentDragGhost } from './AgentDragGhost'
 import { AgentsHomeContent } from './AgentsHomeContent'
 import { AgentsModals } from './AgentsModals'
+import { useWorkerTuneProposals } from './WorkerTuneProposals'
 import { useAgentGroupsAndFilters } from './useAgentGroupsAndFilters'
 import { useAgentPointerDrag } from './useAgentPointerDrag'
 import { useAgentsData } from './useAgentsData'
@@ -19,18 +21,20 @@ export function AgentsView() {
     onAgentDeleted: (id) => studio.clearEditingIfDeleted(id)
   })
 
+  const [tuneBusy, setTuneBusy] = useState(false)
+  const canWriteAgents = data.canWriteAgents && !tuneBusy
   const filters = useAgentGroupsAndFilters({
     agents: data.agents,
     groups: data.groups,
-    canWriteAgents: data.canWriteAgents,
+    canWriteAgents,
     agentsSnapshotRef: data.agentsSnapshotRef,
     saveAgents_: data.saveAgents_
   })
 
   const studio = useAgentStudioDraft({
     agents: data.agents,
-    agentsSaving: data.agentsSaving,
-    canWriteAgents: data.canWriteAgents,
+    agentsSaving: data.agentsSaving || tuneBusy,
+    canWriteAgents,
     saveAgents_: data.saveAgents_,
     applyAgentsSnapshot: data.applyAgentsSnapshot,
     loadMcpServers: data.loadMcpServers
@@ -46,17 +50,23 @@ export function AgentsView() {
   })
 
   const wizard = useDraftWizardAndBundle({
-    canWriteAgents: data.canWriteAgents,
+    canWriteAgents,
     onApplyDraftToStudio: studio.openDraftInStudio,
     onReloadAfterImport: async () => {
       await Promise.all([data.loadAgents(), data.loadGroups()])
     }
   })
 
+  const tune = useWorkerTuneProposals({
+    canReview: data.canWriteAgents && !studio.editing && filters.activeTab === 'team' && !wizard.bundleBusy,
+    setBusy: setTuneBusy,
+    reloadAgents: data.loadAgents
+  })
+
   const presetsMgr = usePresetsManager({
     agents: data.agents,
     presets: data.presets,
-    canWriteAgents: data.canWriteAgents,
+    canWriteAgents,
     canWritePresets: data.canWritePresets,
     saveAgents_: data.saveAgents_,
     savePresets_: data.savePresets_
@@ -77,9 +87,9 @@ export function AgentsView() {
           fetchingCatalog={studio.fetching}
           review={data.reviewSummaries[studio.editing.id]}
           activeWorkspaceDir={studio.activeWorkspaceDir}
-          canWriteAgents={data.canWriteAgents}
-          canManageGroups={data.canManageGroups}
-          saving={data.agentsSaving}
+          canWriteAgents={canWriteAgents}
+          canManageGroups={data.canManageGroups && !tuneBusy}
+          saving={data.agentsSaving || tuneBusy}
           railTab={studio.studioRailTab}
           revisionsVersion={studio.revisionsVersion}
           onRailTabChange={studio.setStudioRailTab}
@@ -99,6 +109,7 @@ export function AgentsView() {
         />
       ) : (
         <AgentsHomeContent
+          tune={tune}
           scrollBodyRef={drag.scrollBodyRef}
           agents={data.agents}
           groups={data.groups}
@@ -117,8 +128,8 @@ export function AgentsView() {
           builtinError={data.builtinError}
           builtinSupported={data.builtinSupported}
           builtinPendingCount={data.builtinPendingCount}
-          canWriteAgents={data.canWriteAgents}
-          canManageGroups={data.canManageGroups}
+          canWriteAgents={canWriteAgents}
+          canManageGroups={data.canManageGroups && !tuneBusy}
           canWritePresets={data.canWritePresets}
           deletingAgentIds={data.deletingAgentIds}
           draggingAgentId={drag.pointerDrag?.agent.id ?? null}
@@ -194,8 +205,8 @@ export function AgentsView() {
         onManageMembers={filters.openMembersFromManager}
         membersModalGroup={filters.membersModalGroup}
         agents={data.agents}
-        agentsSaving={data.agentsSaving}
-        canWriteAgents={data.canWriteAgents}
+        agentsSaving={data.agentsSaving || tuneBusy}
+        canWriteAgents={canWriteAgents}
         onCloseMembersModal={filters.closeGroupMembers}
         onSaveGroupMembers={filters.handleSaveGroupMembers}
         editingPreset={presetsMgr.editingPreset}

@@ -54,7 +54,8 @@ await build({
       "export { useRunRailInfo } from './src/renderer/src/components/TaskDetail/useRunRailInfo'",
       "export { BoardView } from './src/renderer/src/components/BoardView'",
       "export { TabBar } from './src/renderer/src/components/TabBar'",
-      "export { taskRuntimeDiagnostics } from './src/renderer/src/api'",
+      "export { useTasks, taskRuntimeDiagnostics } from './src/renderer/src/api'",
+      "export { useRuntimeTask } from './src/renderer/src/hooks/useRuntimeStatus'",
       "export { ui } from './src/renderer/src/ui/interaction-center'"
     ].join('\n'),
     resolveDir: root,
@@ -71,7 +72,7 @@ await build({
 
 const {
   act, createElement, createRoot,
-  RunRail, useRunRailInfo, BoardView, TabBar, taskRuntimeDiagnostics, ui
+  RunRail, useRunRailInfo, BoardView, TabBar, useTasks, useRuntimeTask, taskRuntimeDiagnostics, ui
 } = await import(pathToFileURL(outfile).href)
 
 const api = window.agentdeck
@@ -648,6 +649,202 @@ try {
   })
   assert.deepEqual(selectedTabs, ['board-plain'], 'ArrowRight 键盘导航正常切换到下一页签')
   await unmount()
+  console.log('[6] 任务目录与阶段推送')
+  let listReads = 0
+  let catalogRenders = 0
+  let catalog
+  const listeners = new Map()
+  const listen = (name) => (cb) => {
+    if (name === 'runtime') assert.ok(!listeners.has(name))
+    const group = listeners.get(name) ?? new Set()
+    group.add(cb)
+    listeners.set(name, group)
+    return () => {
+      group.delete(cb)
+      if (!group.size) listeners.delete(name)
+    }
+  }
+  api.tasks.onUpdated = listen('full')
+  api.tasks.onDeleted = listen('delete')
+  api.tasks.onRuntimeStatus = listen('runtime')
+  api.issues.onUpdated = listen('issue')
+  const send = (name, payload) => listeners.get(name).forEach((cb) => cb(payload))
+  const initial = { ...boardSettlingTask, runtimeStatus: { ...settlingStatus, revision: 1 } }
+  let resolveList
+  api.tasks.list = () => {
+    listReads++
+    return new Promise((resolve) => { resolveList = resolve })
+  }
+  const push = (task, revision, overrides = {}) => send('runtime', {
+    taskId: task.id, status: task.status,
+    runtimeStatus: { ...settlingStatus, revision, label: '阶段' + revision, ...overrides }
+  })
+  const tab = () => host.querySelector('.tab[data-tab-id]')
+  const title = () => tab()?.getAttribute('title')
+  const renders = new Map()
+  function StatusProbe({ task }) {
+    const current = useRuntimeTask(task)
+    renders.set(task.id, (renders.get(task.id) ?? 0) + 1)
+    return createElement('output', null, current.runtimeStatus?.label)
+  }
+  let selected = initial.id
+  function CatalogProbe({ children }) {
+    catalog = useTasks()
+    catalogRenders++
+    const task = catalog.tasks.find((item) => item.id === selected)
+    return createElement('main', null,
+      createElement(TabBar, {
+        tabs: [selected], tasks: catalog.tasks, activeId: selected,
+        onSelect: () => {}, onClose: () => {}
+      }),
+      task && createElement(StatusProbe, { task }), children)
+  }
+  await render(createElement(CatalogProbe))
+  const hidden = { ...boardPlainTask, runtimeStatus: { ...settlingStatus, revision: 1 } }
+  const emit = (fn) => act(async () => { fn() })
+  await emit(() => {
+    push(initial, 1, { label: '首载阶段' })
+    push(initial, 0)
+    resolveList([{ ...initial, runtimeStatus: { ...settlingStatus, revision: 0 } }, hidden])
+  })
+  assert.match(title(), /首载阶段/)
+  assert.equal(catalog.tasks[0].runtimeStatus.revision, 0)
+  const firstSnapshot = catalog.tasks
+  const before = catalogRenders
+  const version = catalog.version
+  let bytes = 0
+  for (let revision = 2; revision <= 101; revision++) {
+    const runtimeStatus = { ...settlingStatus, revision, label: '阶段' + revision }
+    const payload = { taskId: initial.id, status: initial.status, runtimeStatus }
+    bytes += Buffer.byteLength(JSON.stringify(payload))
+    await emit(() => send('runtime', payload))
+  }
+  console.log({ bytes, listReads, renders: catalogRenders - before, commits: catalog.version - version })
+  assert.equal(renders.get(initial.id), 101)
+  assert.equal(catalogRenders, before)
+  assert.equal(catalog.version, version)
+  assert.equal(catalog.tasks, firstSnapshot)
+  assert.equal(listReads, 1)
+  assert.match(title(), /阶段101/)
+  const firstRenders = renders.get(initial.id)
+  await emit(() => {
+    push(initial, 100)
+    push(initial, 101, { label: '重复' })
+    push(initial, 102, { runId: 'wrong-run' })
+    push(hidden, 103)
+  })
+  assert.equal(renders.get(initial.id), firstRenders)
+  assert.match(title(), /阶段101/)
+  selected = hidden.id
+  await render(createElement(CatalogProbe))
+  assert.match(title(), /阶段103/)
+  const hiddenRenders = renders.get(hidden.id)
+  await emit(() => push(initial, 104))
+  assert.equal(renders.get(hidden.id), hiddenRenders)
+  assert.equal(renders.get(initial.id), firstRenders)
+  selected = initial.id
+  await render(createElement(CatalogProbe))
+  assert.match(title(), /阶段104/)
+
+  console.log('[7] 看板、运行檐与诊断浮层同步窄推送')
+  api.issues.list = async () => [
+    { id: 'iss-bs', identifier: 'AD-11', title: initial.title, description: '', status: 'in_progress', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: NOW, updatedAt: NOW, taskId: initial.id }
+  ]
+  let reads = 0
+  api.tasks.runtimeDiagnostics = async () => {
+    reads++
+    return {
+      ...diagSnapshot, taskId: initial.id,
+      activeChildren: [{ id: hidden.id, title: hidden.title, status: hidden.status, kind: 'worker', phaseLabel: '旧子单阶段' }]
+    }
+  }
+  let detailRenders = 0
+  function DetailProbe() {
+    detailRenders++
+    const info = useRunRailInfo({
+      events: [], tasks: [initial, { ...hidden, parentTaskId: initial.id }],
+      rootId: initial.id, councils: [], consults: [], focusedTask: initial
+    })
+    return createElement(RunRail, {
+      ...info, focusedTask: initial, statusLabel: '执行中', turns: [],
+      handleFocusNode: () => {}, pinConsultSplit: () => {}
+    })
+  }
+  const surfaces = createElement(CatalogProbe, null,
+    createElement(BoardView, { tasks: firstSnapshot, onOpen: () => {} }),
+    createElement(DetailProbe))
+  await render(surfaces)
+  await settle(40)
+  await click(host.querySelector('.run-rail-trigger'))
+  assert.equal(reads, 1)
+  const detailBefore = detailRenders
+  const catalogBefore = catalogRenders
+  await emit(() => {
+    push(initial, 105, { phase: 'tool', label: '新工具阶段', history: [], afterReply: false })
+    push(hidden, 106, { label: '新子单阶段' })
+  })
+  assert.equal(detailRenders, detailBefore)
+  assert.equal(catalogRenders, catalogBefore)
+  assert.equal(reads, 1)
+  assert.match(title(), /新工具阶段/)
+  assert.match(host.querySelector('.board-stage-pill').title, /新工具阶段/)
+  assert.equal(host.querySelector('.run-rail-phase-chip').textContent, '新工具阶段')
+  assert.match(host.querySelector('.rt-history').textContent, /新工具阶段/)
+  assert.match(host.querySelector('.rt-tech-child-meta').textContent, /新子单阶段/)
+  await click(buttonByText('复制诊断摘要'))
+  assert.match(copiedTexts.at(-1), /新工具阶段/)
+  assert.match(copiedTexts.at(-1), /新子单阶段/)
+  await unmount()
+  assert.equal(listeners.size, 0)
+  api.issues.list = fixtureIssuesList
+  await render(createElement(CatalogProbe))
+  await emit(() => resolveList([initial, hidden]))
+  assert.match(title(), /等待后端进程收口/)
+
+  console.log('[8] 旧列表、整单、终态、删除和新 run')
+  await emit(() => { void catalog.refresh() })
+  await emit(() => {
+    push(initial, 105)
+    resolveList([initial, hidden])
+  })
+  assert.match(title(), /阶段105/)
+  await emit(() => send('full', { ...initial, runtimeStatus: { ...settlingStatus, revision: 104 } }))
+  assert.match(title(), /阶段105/)
+  const restarted = { ...initial, runId: 'new-run', runtimeStatus: { ...settlingStatus, runId: 'new-run', revision: 106 } }
+  await emit(() => send('full', restarted))
+  await emit(() => push(initial, 107))
+  assert.match(title(), /等待后端进程收口/)
+  await emit(() => push(restarted, 108, { runId: undefined }))
+  assert.match(title(), /阶段108/)
+  await emit(() => send('full', { ...restarted, status: 'done', runtimeStatus: undefined }))
+  await emit(() => push(restarted, 109, { runId: restarted.runId }))
+  assert.equal(tab().querySelector('.tab-stage-sub'), null)
+  selected = hidden.id
+  await render(createElement(CatalogProbe))
+  await emit(() => { void catalog.refresh() })
+  await emit(() => {
+    send('delete', hidden.id)
+    push(hidden, 110)
+    resolveList([hidden])
+  })
+  assert.equal(tab(), null)
+  assert.deepEqual(catalog.tasks.map((task) => task.id), [])
+  assert.equal(listReads, 4)
+  const [latePush] = listeners.get('runtime')
+  await unmount()
+  assert.equal(listeners.size, 0)
+  latePush({ taskId: hidden.id, status: hidden.status, runtimeStatus: { ...settlingStatus, revision: 111 } })
+
+  console.log('[9] 旧 preload 仅整单更新')
+  delete api.tasks.onRuntimeStatus
+  selected = initial.id
+  await render(createElement(CatalogProbe))
+  await emit(() => resolveList([initial]))
+  assert.match(title(), /等待后端进程收口/)
+  await emit(() => send('full', { ...initial, runtimeStatus: { ...settlingStatus, label: '整单阶段' } }))
+  assert.match(title(), /整单阶段/)
+  await unmount()
+  assert.equal(listeners.size, 0)
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot.render(null))
   process.off('unhandledRejection', onUnhandled)
@@ -656,3 +853,4 @@ try {
 
 assert.deepEqual(unhandled, [], '没有任何未处理的 Promise rejection')
 console.log('\n✅ RUNTIME STATUS UI SMOKE PASSED')
+process.exit(0)

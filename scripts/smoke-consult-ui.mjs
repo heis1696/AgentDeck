@@ -302,9 +302,9 @@ try {
     center.setTasks([])
     ok(center.dock.state('root1').items.length === 0, '主任务删除后自动剪枝 consult dock 项')
 
-    const rootTask = { id: 'root1', title: '主任务', prompt: 'p', workdir: '/repo', backend: 'agy', status: 'running', createdAt: 1, eventCount: 0 }
+    const rootTask = { id: 'root1', title: '主任务', prompt: 'p', workdir: tmpDir, backend: 'agy', status: 'running', createdAt: 1, eventCount: 0 }
     const consultChildTask = {
-      id: 'c_task_1', title: '咨询 · Codex', prompt: 'p', workdir: '/repo', backend: 'codex', status: 'running',
+      id: 'c_task_1', title: '咨询 · Codex', prompt: 'p', workdir: tmpDir, backend: 'codex', status: 'running',
       parentTaskId: 'root1', createdAt: 2, eventCount: 0,
       consult: { consultId: 'cns_1', targetAgentId: 'ag_codex', targetName: 'Codex', reason: '并发锁审查' }
     }

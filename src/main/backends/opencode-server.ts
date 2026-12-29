@@ -1,7 +1,10 @@
 import type { PermissionRequest } from '../../shared/contracts'
+import { permissionRequest } from './opencode-permission'
+import type { PermissionDecision } from '../../shared/permission-protocol'
 import type { TaskEvent } from '../../shared/types'
 import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp, TurnMonitorController } from './types'
 import { bindTurn } from './types'
+import { bindPermissionConnection, selectPublishedOption } from './permission-connection'
 import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
 import { jsonObject, resolveBackendCwd } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
@@ -291,13 +294,13 @@ export class OpencodeServerClient {
       await this.json(this.query(`${base}/compact`, directory), 'POST', body)
     }
   }
-  async permissionReply(requestId: string | number, decision: 'allow' | 'deny', directory = this.directory || process.cwd(), replyOverride?: 'once' | 'always' | 'reject'): Promise<void> {
+  async permissionReply(requestId: string | number, decision: 'allow' | 'deny', directory = this.directory || process.cwd(), replyOverride?: 'once' | 'always' | 'reject', reason?: string): Promise<void> {
     const id = encodeURIComponent(String(requestId))
     const reply = decision === 'deny' ? 'reject' : replyOverride ?? 'once'
     try {
-      await this.json(this.query(`/permission/${id}/reply`, directory), 'POST', { reply, message: decision === 'allow' ? 'Allowed by AgentDeck' : 'Denied by AgentDeck' })
+      await this.json(this.query(`/permission/${id}/reply`, directory), 'POST', { reply, message: decision === 'allow' ? 'Allowed by AgentDeck' : reason ?? 'Denied by AgentDeck' })
     } catch (error) {
-      if (!String(error).includes('HTTP 404')) throw error
+      if (reply === 'always' || !String(error).includes('HTTP 404')) throw error
       await this.json(this.query(`/permission/${id}`, directory), 'POST', { response: decision })
     }
   }
@@ -347,19 +350,6 @@ export class OpencodeServerClient {
   }
 }
 
-function permissionRequest(payload: RecordValue): PermissionRequest | null {
-  const requestId = payload.id ?? payload.requestID ?? payload.requestId
-  if (typeof requestId !== 'string' && typeof requestId !== 'number') return null
-  const metadata = jsonObject(payload.metadata)
-  const options = Array.isArray(payload.options) ? payload.options.map((item, index) => {
-    const option = jsonObject(item)
-    const optionId = stringValue(option.optionId ?? option.id, index === 0 ? 'allow' : 'deny')
-    const decision = stringValue(jsonObject(option.response).decision ?? option.decision, optionId === 'allow' ? 'allow' : 'deny')
-    return { optionId, name: stringValue(option.name ?? option.label, optionId), ...(stringValue(option.description) ? { description: stringValue(option.description) } : {}), response: { decision } }
-  }) : []
-  if (!options.length) options.push({ optionId: 'allow', name: 'Allow', response: { decision: 'allow' } }, { optionId: 'deny', name: 'Deny', response: { decision: 'deny' } })
-  return { requestId, toolName: stringValue(payload.toolName ?? payload.permission ?? payload.tool ?? metadata.tool, 'opencode'), reason: stringValue(payload.reason ?? payload.description ?? metadata.description, 'OpenCode requested permission'), riskLevel: stringValue(payload.riskLevel ?? payload.risk ?? payload.permission, 'unknown'), input: payload.input ?? metadata, options }
-}
 function usageData(payload: RecordValue): { total?: number; data: RecordValue } {
   const tokens = jsonObject(payload.tokens)
   const cache = jsonObject(tokens.cache)
@@ -492,6 +482,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       const isResumedSession = !!resumeSessionId || !!forkFromSessionId
       const sessionId = resumeSessionId || (forkFromSessionId ? await client.forkSession(forkFromSessionId, directory) : await client.createSession(directory, model))
       const { key: guardKey, guard } = getOrCreateRemoteSessionGuard(options.baseUrl, sessionId)
+      // 连接级许可身份：本次本地会话上下文稳定不复用的 connectionId + 单回包闸门。
+      // connectionSignal 只在真实断开/关闭时 abort——可重连的临时 SSE 断开在 stream 循环里
+      // 自愈重连，不算最终退出。
+      const permission = bindPermissionConnection({ opencodeServerSession: sessionId })
       // 跨实例恢复门禁：若原实例在同一远端会话上发生未确认 /abort（超时/失败/拒认），重建新适配器不得绕过毒化继续发 prompt
       if (guard.abortPoisonError) {
         throw new Error(guard.abortPoisonError)
@@ -735,16 +729,35 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         }
         if (active) turnMonitor?.noteActivity('attributed-message', type)
         turnEvents?.onTurnActivity?.(type)
+        if (type === 'permission.replied') {
+          const id = payload.requestID ?? payload.requestId ?? payload.id
+          if (typeof id === 'string' || typeof id === 'number') permission.revoke(id)
+          return
+        }
         if (type === 'permission.asked' || type === 'permission.ask') {
-          const request = permissionRequest(payload); if (!request) return
-          const choice = mode === 'yolo'
-            ? { decision: 'allow' as const }
-            : await turnEvents?.onPermission?.(request) ?? { decision: 'deny' as const }
-          const selected = request.options.find((option) => ['allow', 'once', 'always'].includes(option.response.decision)
-            && (choice.optionId === undefined || option.optionId === choice.optionId))
-          const allow = choice.decision === 'allow' && (mode === 'yolo' || !!selected)
-          const selectedReply = allow ? selected?.response.decision === 'always' ? 'always' : 'once' : 'reject'
-          try { await client.permissionReply(request.requestId, allow ? 'allow' : 'deny', directory, selectedReply) } catch (error) { emit({ kind: 'error', type: 'permission.error', durability: 'durable', durable: true, text: error instanceof Error ? error.message : String(error) }) }
+          const owner = active
+          const request = permissionRequest(payload)
+          if (!owner || !request) return
+          // 同号权限请求登记回包槽：至多回包一次，闭连/被替换后迟到的决策静默丢弃
+          const slot = permission.acquire(request.requestId)
+          const bound: PermissionRequest = { ...request, connectionId: permission.connectionId, connectionSignal: slot.requestSignal }
+          // Keep the SSE reader available for revocation, replacement, or session termination.
+          const respond = (choice: PermissionDecision) => {
+            if (closed || owner !== active || owner.ended) return
+            const selected = selectPublishedOption(bound.options, choice)
+            const reply = choice.decision === 'allow' && (mode === 'yolo' || selected) ? 'once'
+              : choice.decision === 'always' && selected ? 'always' : 'reject'
+            slot.reply(() => {
+              const reason = choice.decision === 'deny' ? choice.reason : undefined
+              void client.permissionReply(request.requestId, reply === 'reject' ? 'deny' : 'allow', directory, reply, reason)
+                .catch((error: unknown) => {
+                  if (owner === active) emit({ kind: 'error', type: 'permission.error', durability: 'durable', durable: true, text: error instanceof Error ? error.message : String(error) })
+                })
+            })
+          }
+          if (mode === 'yolo') respond({ decision: 'allow' })
+          else if (turnEvents.onPermission) void turnEvents.onPermission(bound).then(respond, () => respond({ decision: 'deny' }))
+          else respond({ decision: 'deny' })
           return
         }
         if (type === 'message.part.delta') {
@@ -956,7 +969,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         return undefined
       }
       const runTurn = async (content: string, stamp?: BackendTurnStamp, turnIdleTimeoutMs = idleTimeoutMs) => {
-        if (closed) throw new Error('OpenCode session is closed')
+        if (closed) throw Object.assign(new Error('OpenCode session is closed'), { delivery: 'not_sent' })
         if (guard.abortPoisonError) return { ok: false, response: '', error: guard.abortPoisonError }
         if (active && !active.ended) finish(false, 'OpenCode turn superseded')
         // 新回合先占代次并隔离事件归属（turnEvents = undefined, active = undefined），
@@ -1028,12 +1041,13 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         }
       })
       const first = await runTurn(prompt, turn)
-      if (!first.ok) { closed = true; abort.abort(); throw new Error(first.error || 'OpenCode server turn failed') }
+      if (!first.ok) { closed = true; permission.close(new Error('OpenCode session failed')); abort.abort(); throw new Error(first.error || 'OpenCode server turn failed') }
       let deleted = false
       const disconnect = async () => {
         if (closed) return
         if (active) finish(false, 'OpenCode session disconnected')
         closed = true
+        permission.close(new Error('OpenCode session disconnected'))
         abort.abort()
         await Promise.race([Promise.allSettled([stream, poll]), new Promise((resolve) => setTimeout(resolve, 1000))])
       }

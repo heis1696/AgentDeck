@@ -169,6 +169,24 @@ function seedTask(dataDir, TaskStore, TaskService, input = {}) {
 let loaded
 try {
   loaded = await loadBundles()
+  if (process.platform === 'win32') {
+    const { withFileLock } = await import(pathToFileURL(path.join(bundleDir, 'persistence.cjs')).href)
+    const dir = path.join(makeDir('lock-release'), '.storage.lock')
+    const rmdir = fs.rmdirSync
+    let interrupted = false
+    try {
+      fs.rmdirSync = function (filename, ...args) {
+        if (filename === dir && !interrupted) {
+          interrupted = true
+          throw Object.assign(new Error('injected busy directory'), { code: 'EPERM' })
+        }
+        return rmdir.call(this, filename, ...args)
+      }
+      check(withFileLock(dir, () => 'committed') === 'committed' && interrupted &&
+        fs.readdirSync(dir).length === 0, 'Windows release keeps the committed receipt on rmdir contention')
+    } finally { fs.rmdirSync = rmdir }
+    check(withFileLock(dir, () => true) && !fs.existsSync(dir), 'the next transaction reclaims the empty directory')
+  }
 
   console.log('\n[scenario] two TaskStore instances preserve independent creates')
   {

@@ -13,9 +13,12 @@ import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
+import { spawnSync } from 'node:child_process'
+import { isDeepStrictEqual } from 'node:util'
 
 const root = path.resolve(import.meta.dirname, '..')
-for (const [src, out] of [
+const crashChild = process.argv[2] === '--pending-crash'
+if (!crashChild) for (const [src, out] of [
   ['src/main/runner.ts', 'out/pfu-runner.cjs'],
   ['src/main/store.ts', 'out/pfu-store.cjs'],
   ['src/main/ipc-validation.ts', 'out/pfu-validation.cjs']
@@ -90,13 +93,44 @@ function makeBackend(tag, opts = {}) {
   return { backend, log, release: () => release() }
 }
 
-function makeRunner(store, backends) {
+function makeRunner(store, backends, onTaskChanged = () => {}) {
   return new TaskRunner(store, new Map(backends.map((b) => [b.backend.id, b.backend])),
-    () => ({ concurrency: 3, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), () => {})
+    () => ({ concurrency: 3, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), onTaskChanged)
 }
 
 const userTexts = (store, id) => store.readEvents(id, 0).filter((e) => e.kind === 'user').map((e) => e.text)
 const statusTexts = (store, id) => store.readEvents(id, 0).filter((e) => e.kind === 'status').map((e) => e.text)
+
+// 子进程在真实索引或 JSONL 写入后退出，绕过 shutdown 和所有 finally。
+if (crashChild) {
+  const [, , , dir, point, mode] = process.argv
+  const store = new TaskStore(dir)
+  const backend = makeBackend('crash')
+  const runner = makeRunner(store, [backend])
+  const task = store.create({ title: '崩溃窗口', prompt: 'P', workdir: '', backend: 'crash' })
+  store.update(task.id, { status: 'done', sessionId: 'seed' })
+  if (mode !== 'direct') {
+    store.update(task.id, { pendingFollowUps: [{ id: 'same', content: '追问', createdAt: Date.now() }] })
+  }
+  const transaction = store.transaction.bind(store)
+  store.transaction = action => {
+    const result = transaction(action)
+    const item = store.get(task.id)?.pendingFollowUps?.[0]
+    if (item && (point === 'bound' ? item.state === 'sending' && item.runId : item.state === point)) process.exit(73)
+    return result
+  }
+  const trackMap = runner.trackMap.bind(runner)
+  runner.trackMap = (...args) => {
+    if (point === 'event') process.exit(73)
+    const tracked = trackMap(...args)
+    if (point === 'tracked') process.exit(73)
+    return tracked
+  }
+  if (mode === 'direct') await runner.enqueuePendingFollowUp(task.id, '追问')
+  else if (mode === 'manual') await runner.sendFollowUpNow(task.id, { itemId: 'same' })
+  else runner.maybeSchedulePendingFollowUpDrain(task.id)
+  await waitFor('crash point', () => false, 5000)
+}
 
 // =====================================================================
 console.log('\n== 1. store 迁移清洗与持久化 ==')
@@ -174,9 +208,9 @@ console.log('\n== 2. 运行中入队 → done 后 FIFO 自动逐条发送，isId
   await waitFor('final idle', () => store.get(task.id)?.status === 'done' && runner.isIdle() === true)
   assert(store.get(task.id)?.pendingFollowUps === undefined, '清空后队列字段移除')
 
-  // 回归（错误码区分「已发出」与「不存在」）：自动发出后再删除，返回可判读的 already_sent 码
+  // 回归（错误码区分「已发出」与「不存在」）：自动发出后再删除，返回可判读的 already_sent 码与 accepted 撤回态
   const removeSent = runner.removePendingFollowUp(task.id, add1.item.id)
-  assert(removeSent.ok === false && removeSent.code === 'pending_followup_already_sent' && removeSent.error === '该消息已自动发出', '删除已自动发出的条目带 pending_followup_already_sent 码')
+  assert(removeSent.ok === false && removeSent.withdrawal === 'accepted' && removeSent.code === 'pending_followup_already_sent' && removeSent.error === '该消息已自动发出', '删除已自动发出的条目带 pending_followup_already_sent 码与 accepted')
 
   // 2a. 过渡期精确性：done 落库后、旧回合 finally 收尾前，管线在途账保活 isIdle() === false。
   // 注入一个永不收尾的旧 activeRun 模拟「旧回合尚未 finally」——drain 必须等待而非摘队头。
@@ -303,14 +337,18 @@ console.log('\n== 4. 运行中编辑 / 单条删除 / 清空 ==')
   assert(queue[1].content === '丙改' && queue[1].updatedAt > 0 && !queue[1].lastError, '编辑写 content/updatedAt 并清除 lastError')
 
   const delMissing = runner.removePendingFollowUp(task.id, 'pfu_nope')
-  assert(delMissing.ok === false, '删除不存在条目报错')
+  assert(delMissing.ok === false && delMissing.withdrawal === 'uncertain', '删除不存在条目保守返回待核对')
   assert(delMissing.code === 'pending_followup_not_found', '删除不存在条目带 pending_followup_not_found 码（与已发出区分）')
   const busyFollowUp = await runner.followUp(task.id, '运行中直发试试')
   assert(busyFollowUp.ok === false && busyFollowUp.code === 'task_busy' && busyFollowUp.error.includes('任务正在运行'), '运行中 followUp 被拒并带 task_busy 码（渲染层据此兜底入队）')
-  assert(runner.removePendingFollowUp(task.id, a.item.id).ok === true, '单条删除成功')
+  const rmSingle = runner.removePendingFollowUp(task.id, a.item.id)
+  assert(rmSingle.ok === true && rmSingle.withdrawal === 'removed', '单条删除成功且返回 removed')
   queue = store.get(task.id)?.pendingFollowUps ?? []
   assert(queue.length === 1 && queue[0].content === '丙改', '删除后队列仅剩编辑后条目')
-  assert(runner.removePendingFollowUp(task.id).ok === true, '清空整条队列成功')
+  const rmAll = runner.removePendingFollowUp(task.id)
+  assert(rmAll.ok === true && rmAll.withdrawal === 'removed', '清空整条队列成功且返回 removed')
+  const rmEmpty = runner.removePendingFollowUp(task.id)
+  assert(rmEmpty.ok === true && rmEmpty.withdrawal === 'removed', '空队列整队清空幂等成功且返回 removed')
   assert((store.get(task.id)?.pendingFollowUps?.length ?? 0) === 0, '清空后队列空')
   b.release()
   await waitFor('edit task done', () => store.get(task.id)?.status === 'done')
@@ -337,7 +375,7 @@ console.log('\n== 5. sendFollowUpNow：按 itemId 立即发送（中断 + detach
   const res = await runner.sendFollowUpNow(task.id, { itemId: a.item.id })
   assert(res.ok === true && res.interrupted === true, 'itemId 立即发送：中断当前回合')
   const removeNowSent = runner.removePendingFollowUp(task.id, a.item.id)
-  assert(removeNowSent.ok === false && removeNowSent.code === 'pending_followup_already_sent', '立即发送取走的条目同样标记为已发出')
+  assert(removeNowSent.ok === false && removeNowSent.withdrawal === 'accepted' && removeNowSent.code === 'pending_followup_already_sent', '立即发送取走的条目同样标记为已发出与 accepted')
   assert(b.log.detaches === 1 && b.log.closes === 0, 'detach() 优先于 close()（服务端可恢复会话不被销毁）')
   let queue = store.get(task.id)?.pendingFollowUps ?? []
   assert(queue.length === 1 && queue[0].content === '留在队列的乙', '队列其余条目保持不动')
@@ -926,6 +964,162 @@ console.log('\n== 9. 阶段3 停止并发送安全：expected 核验 / 问卷保
   assert(r9k.ok === false && r9k.error.includes('跨度已失效'), '9k span 绑定的运行与当前不一致被拒')
   assert(!userTexts(store, t9k.id).includes('旧跨度上的停止并发送'), '9k 拒绝后无投递')
 
+  await runner.shutdown()
+  fs.rmSync(dir, { recursive: true, force: true })
+}
+
+console.log('\n== 10. 真实落盘崩溃点与重启对账 ==')
+for (const [point, mode, expected, mutation] of [
+  ['queued', 'direct', 'queued'],
+  ['claimed', 'manual', 'queued'],
+  ['sending', 'drain', 'queued'],
+  ['bound', 'direct', 'uncertain'],
+  ['event', 'manual', 'uncertain'],
+  ['tracked', 'drain', 'uncertain'],
+  ['accepted', 'direct', 'removed'],
+  ['accepted', 'manual', 'uncertain', { content: '同 ID 异正文' }],
+  ['accepted', 'drain', 'uncertain', { relay: true }],
+  ['accepted', 'drain', 'uncertain', { runId: 'different-run' }],
+  ['accepted', 'direct', 'uncertain', { attemptId: 'different-attempt' }],
+  ['accepted', 'manual', 'uncertain', { owner: { token: 'different-owner' } }]
+]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pfu-restart-'))
+  const child = spawnSync(process.execPath, [import.meta.filename, '--pending-crash', dir, point, mode], {
+    encoding: 'utf8', timeout: 15000
+  })
+  assert(child.status === 73, `${mode}/${point} 真实落盘后退出 ${child.stderr}`)
+  const store = new TaskStore(dir, { recoverRunning: true })
+  const task = store.list()[0]
+  const item = task.pendingFollowUps[0]
+  const users = store.readEvents(task.id).filter(event => event.kind === 'user')
+  const recorded = ['event', 'tracked', 'accepted'].includes(point)
+  assert(users.length === Number(recorded) && (!recorded || users[0].execution.runId === item.runId),
+    `${point} 用户事件与真实 Run 对应`)
+  if (point === 'accepted') {
+    assert(item.receipt?.eventId === users[0].eventId && item.receipt?.runId === item.runId &&
+      item.receipt?.eventSeq === users[0].seq, '受理凭证绑定落盘用户事件')
+  }
+  if (mutation) {
+    const changed = { ...item, ...mutation }
+    if (mutation.owner) changed.owner = { ...item.owner, ...mutation.owner }
+    store.update(task.id, { pendingFollowUps: [changed] })
+  }
+  // 暂停自动派发，先观察恢复后的持久状态。
+  store.update(task.id, { relayControl: 'pause' })
+  const backend = makeBackend('crash')
+  let initialized = false
+  let notified = false
+  const runner = makeRunner(store, [backend], () => {
+    if (!initialized) throw new Error('宿主初始化尚未完成，不可同步回调')
+    notified = true
+  })
+  initialized = true
+  // 第一次对账必须由生产构造路径完成，手动调用只验证幂等。
+  const queue = store.get(task.id).pendingFollowUps
+  const restored = queue?.[0]
+  assert((restored?.state ?? 'removed') === expected && (expected !== 'uncertain' || restored.lastError),
+    `${mode}/${point} ${JSON.stringify(mutation ?? {})} 对账为 ${expected}`)
+  await Promise.resolve()
+  if (item.state !== 'queued' && item.state !== 'uncertain') assert(notified, '初始化完成后通知宿主同步恢复结果')
+  runner.pendingFollowUps.reconcileAfterRestart()
+  const reopened = new TaskStore(dir)
+  assert(isDeepStrictEqual(reopened.get(task.id).pendingFollowUps, queue), '重复对账幂等')
+  store.update(task.id, { status: 'done', relayControl: undefined })
+  runner.maybeSchedulePendingFollowUpDrain(task.id)
+  if (expected === 'queued') {
+    await waitFor('recovered sent', () => runner.isIdle() && !store.get(task.id).pendingFollowUps)
+    assert(userTexts(store, task.id).length === 1, '可靠未发条目只恢复发送一次')
+  } else {
+    assert(runner.isIdle() && userTexts(store, task.id).length === users.length, '已受理或结果未知时禁止自动重发')
+    if (expected === 'removed') {
+      const rmAccepted = runner.removePendingFollowUp(task.id, item.id)
+      assert(rmAccepted.ok === false && rmAccepted.withdrawal === 'accepted' && rmAccepted.code === 'pending_followup_already_sent', '重启确认已受理条目撤回返回 accepted')
+    }
+    if (expected === 'uncertain') {
+      const rmUncertain = runner.removePendingFollowUp(task.id, item.id)
+      assert(rmUncertain.ok === false && rmUncertain.withdrawal === 'uncertain' && store.get(task.id).pendingFollowUps?.some(e => e.id === item.id), '结果未知条目不可删除且保留记录')
+      const clrUncertain = runner.removePendingFollowUp(task.id)
+      assert(clrUncertain.ok === false && clrUncertain.withdrawal === 'uncertain' && store.get(task.id).pendingFollowUps?.some(e => e.id === item.id), '结果未知条目不可整队清空绕开限制')
+      assert(!runner.updatePendingFollowUp(task.id, item.id, '企图编辑未知条目').ok, '结果未知条目不可编辑绕开限制')
+      assert(!restored.lastError.includes('或删除'), '不明记录提示不再建议用户通过删除处置')
+      if (point === 'event') {
+        const retry = await runner.sendFollowUpNow(task.id, { itemId: item.id })
+        assert(retry.ok && !store.get(task.id).pendingFollowUps, '明确手动重试使用新尝试并受理')
+        await waitFor('manual retry done', () => runner.isIdle())
+      }
+    }
+  }
+  await runner.shutdown()
+  fs.rmSync(dir, { recursive: true, force: true })
+}
+
+console.log('\n== 11. 活实例、迟到回调和同 ID 竞态 ==')
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pfu-race-'))
+  const store = new TaskStore(dir)
+  const backend = makeBackend('race')
+  const runner = makeRunner(store, [backend])
+  const second = makeRunner(new TaskStore(dir), [backend])
+  const original = runner.followUp.bind(runner)
+  for (const change of ['content', 'relay', 'attemptId', 'owner', 'runId']) {
+    const task = store.create({ title: change, prompt: 'P', workdir: '', backend: 'race' })
+    store.update(task.id, { status: 'done', sessionId: 'seed' })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    runner.followUp = async (id, content, opts) => {
+      const result = await original(id, content, opts)
+      await gate
+      return result
+    }
+    const send = runner.enqueuePendingFollowUp(task.id, '竞态')
+    const item = await waitFor('accepted', () => {
+      const entry = store.get(task.id).pendingFollowUps?.[0]
+      return entry?.state === 'accepted' && entry
+    })
+    second.pendingFollowUps.reconcileAfterRestart()
+    const rmLiveSingle = second.removePendingFollowUp(task.id, item.id)
+    const rmLiveAll = second.removePendingFollowUp(task.id)
+    assert(!second.updatePendingFollowUp(task.id, item.id, '改写').ok &&
+      !rmLiveSingle.ok && rmLiveSingle.withdrawal === 'accepted' && rmLiveSingle.code === 'pending_followup_already_sent' &&
+      !rmLiveAll.ok && rmLiveAll.withdrawal === 'accepted' &&
+      !(await second.sendFollowUpNow(task.id, { itemId: item.id })).ok, '活实例受理期间禁止编辑和清空且撤回返回 accepted')
+    const changed = change === 'content' ? { content: '新正文' }
+      : change === 'relay' ? { relay: true }
+      : change === 'attemptId' ? { attemptId: 'new-attempt' }
+      : change === 'owner' ? { owner: { ...item.owner, token: 'new-owner' } }
+      : { runId: 'new-run' }
+    const replacement = { ...item, ...changed }
+    store.update(task.id, { pendingFollowUps: [replacement] })
+    release()
+    const result = await send
+    assert(!result.dispatched && store.get(task.id).pendingFollowUps?.[0][change] === replacement[change],
+      `迟到回调不能删除已变化的 ${change}`)
+    await waitFor('race idle', () => runner.isIdle())
+  }
+  const task = store.create({ title: '受理凭证缺失', prompt: 'P', workdir: '', backend: 'race' })
+  store.update(task.id, { status: 'done', sessionId: 'seed' })
+  runner.followUp = async () => ({ ok: true })
+  const result = await runner.enqueuePendingFollowUp(task.id, '无凭证成功')
+  assert(result.queued && result.item.state === 'uncertain' && result.item.lastError && !result.item.lastError.includes('或删除'), '单独的 ok:true 不能证明宿主已受理')
+  const rmNoReceipt = runner.removePendingFollowUp(task.id, result.item.id)
+  assert(rmNoReceipt.ok === false && rmNoReceipt.withdrawal === 'uncertain' && store.get(task.id).pendingFollowUps?.length === 1, '无凭证转 uncertain 后撤回保留记录且返回 uncertain')
+  runner.followUp = original
+  runner.maybeSchedulePendingFollowUpDrain(task.id)
+  assert(runner.isIdle() && !userTexts(store, task.id).length, '缺凭证时禁止自动重发')
+  store.update(task.id, { sessionId: undefined })
+  const retry = await runner.sendFollowUpNow(task.id, { itemId: result.item.id })
+  assert(!retry.ok && store.get(task.id).pendingFollowUps[0].state === 'uncertain', '明确重试被准入拒绝后仍禁止自动重发')
+
+  const race = store.create({ title: '双实例争抢', prompt: 'P', workdir: '', backend: 'race' })
+  store.update(race.id, { status: 'done', sessionId: 'seed', pendingFollowUps: [
+    { id: 'head', content: '只发一次', createdAt: Date.now() }
+  ] })
+  runner.maybeSchedulePendingFollowUpDrain(race.id)
+  second.maybeSchedulePendingFollowUpDrain(race.id)
+  await waitFor('competing drains', () => runner.isIdle() && second.isIdle())
+  assert(userTexts(store, race.id).length === 1 && !store.get(race.id).pendingFollowUps, '两个实例同时 drain 只受理一次')
+
+  await second.shutdown()
   await runner.shutdown()
   fs.rmSync(dir, { recursive: true, force: true })
 }

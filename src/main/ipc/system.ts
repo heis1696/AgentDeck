@@ -1,10 +1,10 @@
-import { BrowserWindow, dialog, ipcMain, Notification } from 'electron'
+import * as electron from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createBillingReconciler } from '../billing'
 import { openWebPreview } from '../web-preview'
 import { buildAnalytics } from '../analytics'
-import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
+import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseId, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes, installRuntimeBackend, RUNTIME_INSTALL_SPECS } from '../runtime'
 import { createRuntimeUpdateService } from '../runtime-updates'
 import { zcodeDefaultPaths } from '../backends/zcode-config'
@@ -13,6 +13,8 @@ import { cleanRepoWorktrees } from '../worktree-maintenance'
 import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
 import type { RuntimeSnapshot } from '../../shared/types'
 import type { IpcContext } from './context'
+
+const { BrowserWindow, dialog, ipcMain, Notification } = electron
 
 function collectWorktreeRepoDirs(ctx: IpcContext): string[] {
   const candidates: Array<string | undefined> = ctx.store.list().map((task) => task.worktree?.repoDir || task.workdir)
@@ -153,7 +155,7 @@ export function registerSystemIpc(ctx: IpcContext) {
     try { return await installRuntimeBackend(backend, ctx.backends.values(), ctx.store.list()) }
     finally { runtimeGeneration++; runtimeSnapshotCache = null; runtimeSnapshotInFlight = null }
   })
-  const reconcileUsage = createBillingReconciler(ctx.store)
+  const reconcileUsage = createBillingReconciler(ctx.store, undefined, ctx.userDataDir ?? electron.app?.getPath?.('userData'))
   ipcMain.handle('analytics:summary', async (_e, input: unknown) => {
     const range = parseAnalyticsRange(input)
     await reconcileUsage()
@@ -185,10 +187,19 @@ export function registerSystemIpc(ctx: IpcContext) {
     const result = await dialog.showOpenDialog(window, { properties: ['openFile'] })
     return result.canceled ? '' : result.filePaths[0] ?? ''
   })
-  ipcMain.handle('web-preview:open', async (event, url: unknown) => {
+  ipcMain.handle('web-preview:open', async (event, url: unknown, rawRootId?: unknown) => {
     const window = ctx.getWindow()
-    if (!window || window.isDestroyed() || event.sender !== window.webContents) throw new Error('主窗口不可用')
-    await openWebPreview(window, url)
+    const frame = event.senderFrame
+    if (!window || window.isDestroyed() || event.sender !== window.webContents || !frame || frame !== event.sender.mainFrame) {
+      throw new Error('主窗口不可用')
+    }
+    const rootId = rawRootId === undefined ? undefined : parseId(rawRootId, 'rootId')
+    if (rootId !== undefined && !ctx.store.get(rootId)) throw new Error('任务不存在')
+    await openWebPreview(window, url, rootId === undefined ? undefined : {
+      rootId,
+      isValid: () => ctx.getWindow() === window && !window.isDestroyed() && window.webContents.mainFrame === frame
+        && !!ctx.store.get(rootId)
+    })
   })
   ipcMain.handle('shell:open', async (_e, target: unknown) => {
     const value = parseContent(target, 'target')

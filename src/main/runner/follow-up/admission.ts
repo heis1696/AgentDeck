@@ -28,6 +28,9 @@ export function admitFollowUp(
   if (ports.taskScopes.peek(taskId)?.compacting) return { settled: { ok: false, error: '当前会话正在压缩上下文，请稍候片刻再发送' } }
   // cancelled 也放行：目标模式停止/用户取消后的任务仍可追问续聊，别把 Issue 卡死在"任务尚未完成"
   if (task.status !== 'done' && task.status !== 'failed' && task.status !== 'cancelled') return { settled: { ok: false, code: 'task_busy', error: '任务尚未完成' } }
+  if (opts?.pendingAttempt && (opts.wait !== false || !opts.pendingAttempt.guard(task, ports.store.list()))) {
+    return { settled: { ok: false, error: '待发送追问的目标或发送条件已变化' } }
+  }
   if (task.pendingQuestion?.status === 'pending') {
     ports.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
     ports.pushTask(taskId)
@@ -37,6 +40,7 @@ export function admitFollowUp(
   const wantsHandoff = !task.parentTaskId && opts?.relay === true
   if (wantsHandoff) {
     const existing = findHandoffSuccessor(ports.store.list(), task)
+    if (existing && opts?.pendingAttempt) return { settled: { ok: false, error: '本阶段已有接力后继' } }
     if (existing) {
       try {
         if (ports.onContinue && !ports.onContinue({ sourceTaskId: taskId, issueId: task.issueId!, brief: existing.prompt, start: 'parked' })) {

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { jsonObject, jsonString, sameExecutablePath, type JsonObject } from '../cli-common'
+import { cliExecutionEnv, jsonObject, jsonString, type JsonObject } from '../cli-common'
 import type { ResolvedCli } from '../cli-locator'
 import type { NativePredictionResult, NativePredictionSink } from '../prompt-prediction'
 
@@ -27,15 +27,13 @@ export function probeClaudePrediction(cli: ResolvedCli): Promise<PredictionCapab
 
   // The probe never receives print mode, model arguments or the user's prompt.
   const result = new Promise<PredictionCapability>((resolve) => {
-    const env = { ...process.env }
-    if (process.versions.electron && sameExecutablePath(cli.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
     try {
       const child = execFile(cli.command, [...cli.prefixArgs, '--help'], {
         timeout: HELP_TIMEOUT_MS,
         killSignal: 'SIGKILL',
         maxBuffer: 256 * 1024,
         windowsHide: true,
-        env
+        env: cliExecutionEnv(cli.command)
       }, (error, stdout, stderr) => {
         if (error) { resolve('failed'); return }
         const help = `${stdout}\n${stderr}`

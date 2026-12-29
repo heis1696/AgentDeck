@@ -22,6 +22,7 @@ const JOB_TIMEOUT_MS = 30 * 60_000;
 
 // 断言依赖真实耗时（如 smoke-delegate 要求锁文件 5 秒内算新鲜），抢机器会误报：等并发池清空后逐个单独跑
 const EXCLUSIVE = new Set([
+  'smoke-event-log.mjs', // Windows owner probes compete with the live writer lock deadline.
   'smoke-delegate.mjs', 'smoke-delegate-scenarios.mjs', 'smoke-delegate-followup.mjs', 'smoke-dispatch-ownership.mjs',
   'smoke-delegate-mutation.mjs', 'smoke-auto-merge.mjs', 'smoke-sparse-worktree.mjs', 'smoke-monitor-invariants.mjs', 'smoke-long-running-timeout.mjs',
   'smoke-renderer-data.mjs', 'smoke-renderer-events.mjs', 'smoke-store-performance.mjs', 'smoke-issue-performance.mjs',
@@ -88,7 +89,9 @@ async function selectChanged(opts) {
   const jobs = new Map();
   const addSuite = (name) => { for (const [key, job] of expand(name)) jobs.set(key, job); };
   const src = changed.filter((f) => f.startsWith('src/'));
-  if (src.length) { addSuite('typecheck'); addSuite('check:architecture'); }
+  if (src.length) addSuite('typecheck');
+  // The platform guard also scans tests, even when a change has no production code.
+  if (changed.some((file) => /^(src|scripts|tests?)\//.test(file))) addSuite('check:architecture');
   if (src.some((f) => f.startsWith('src/renderer/'))) {
     const command = 'node scripts/check-design-tokens.mjs --check-baseline';
     jobs.set(command, { id: 'check-design', command });

@@ -18,6 +18,18 @@ const tasks = [
 const summary = buildAnalytics(tasks, [{ id: 'ag_z', name: 'Zed', backend: 'zcode', color: '#fff' }], 50, 300)
 ok(summary.totals.runs === 2 && summary.totals.completed === 1 && summary.totals.failed === 1, 'date-filtered usage totals')
 ok(summary.totals.inputTokens === 10 && summary.errors[0]?.code === 'rate_limit', 'usage and failure aggregates')
+const end = new Date(2026, 11, 28, 1, 30).getTime()
+const span = { ...tasks[0], createdAt: end - 86400000, startedAt: end - 7200000, endedAt: end }
+const activity = buildAnalytics([
+  span, { ...span, id: 'cancel', status: 'cancelled' }, { ...span, id: 'fail', status: 'failed' },
+  { ...span, id: 'open', status: 'running', endedAt: undefined, startedAt: end },
+  { ...span, id: 'missing', endedAt: undefined, startedAt: end },
+  { ...span, id: 'meeting', meetingTaskRole: 'container' }, { ...span, id: 'before', endedAt: end - 1 },
+  { ...span, id: 'after', endedAt: end + 1 }
+], [], end, end)
+ok(activity.endedByHour.length === 1 && activity.endedByHour[0].weekday === 1 &&
+  activity.endedByHour[0].hour === 1 && activity.endedByHour[0].runs === 3 && activity.totals.runs === 5,
+  'local end-time heatmap excludes fallback timestamps, containers and out-of-range tasks')
 const backends = [
   { id: 'ok', label: 'Healthy', probe: async () => ({ ok: true, detail: 'cli v1.2.3' }) },
   { id: 'bad', label: 'Missing', probe: async () => ({ ok: false, detail: 'not installed' }) }

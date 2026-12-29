@@ -30,12 +30,15 @@ try {
   const fetch=async(input)=>{
     const url=new URL(input)
     if(url.pathname==='/session/s1/prompt_async'){submissions++;started=Date.now();return new Response(null,{status:204})}
-    if(url.pathname==='/event'){await new Promise(r=>setTimeout(r,10));return new Response(`data: ${JSON.stringify({id:'wire:1',type:'message.part.updated',properties:{sessionID:sid,part:step}})}\n\n`)}
-    if(url.pathname==='/session/s1/message'){await new Promise(r=>setTimeout(r,60));return Response.json([{info:{id:'m',role:'assistant',time:{created:started,completed:Date.now()}},parts:[step,{id:'txt',type:'text',text:'done'}]}])}
+    if(url.pathname==='/event'){while (!submissions) await new Promise(r=>setTimeout(r,10));return new Response(`data: ${JSON.stringify({id:'wire:1',type:'message.part.updated',properties:{sessionID:sid,part:step}})}\n\n`)}
+    if(url.pathname==='/session/s1/message'){
+      // A resumed session takes a history snapshot before sending the prompt.
+      if (!submissions) return Response.json([])
+      await new Promise(r=>setTimeout(r,60));return Response.json([{info:{id:'m',role:'assistant',time:{created:started,completed:Date.now()}},parts:[step,{id:'txt',type:'text',text:'done'}]}])}
     throw Error('Unexpected request: '+url.pathname)
   }
   const server=createOpencodeServerBackend({baseUrl:'http://fixture',skipVersionProbe:true,fetch})
-  const session=await server.start({prompt:'hello',workdir:dir,mode:'build',resumeSessionId:sid,events:{onEvent:e=>events.push(e),onTurnEnd(){}}})
+  const session=await server.start({prompt:'hello',workdir:dir,mode:'build',resumeSessionId:sid,idleTimeoutMs:5000,events:{onEvent:e=>events.push(e),onTurnEnd(){}}})
   await session.detach()
   const steps=aggregateUsage(events,'opencode');assert.deepEqual([submissions,steps.turns,steps.totalTokens,steps.inputTokens,steps.costUsd],[1,1,20,15,.25])
 

@@ -284,11 +284,11 @@ if (process.argv.includes('--serve')) {
       mock.fireTaskUpdated(child.id)
       ui.setTasks(mock.store.tasks)
       window.agentdeck.tasks.pendingPermissions = async (id) => [{
-        requestId: `approval-${id}`, requestToken: id, requestedAt: Date.now() - 30000, expiresAt: Date.now() + 300000,
+        brokerId: `broker-${id}`, requestToken: `token-${id}`, requestedAt: Date.now() - 30000, expiresAt: Date.now() + 300000,
         toolName: '读取当前工作区中的配置文件', riskLevel: 'medium', reason: '本次调用将读取指定文件。',
         options: [
           { optionId: 'once', name: '仅允许本次调用', response: { decision: 'allow' } },
-          { optionId: 'always', name: '允许此会话中的后续同类调用', response: { decision: 'always' } },
+          { optionId: 'always', name: '允许此会话中的后续同类调用', response: { decision: 'always', scope: 'session' }, capability: { decision: 'always', scope: 'session' } },
           { optionId: 'deny', name: '拒绝', response: { decision: 'deny' } }
         ]
       }]

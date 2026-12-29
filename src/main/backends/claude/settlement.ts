@@ -25,6 +25,7 @@ export function createClaudeSettlementState(
     done,
     delegationSegments: [],
     runner: undefined,
+    processPid: undefined,
     emit: (e: Omit<TaskEvent, 'seq' | 'ts'>) => config.events.onEvent({ ...e, ts: Date.now() }),
     pushDelegation: (text: string) => {
       const trimmed = text.trim()
@@ -39,6 +40,7 @@ export function createClaudeSettlementState(
     ) => {
       if (state.settled) return
       state.settled = true
+      state.processPid = undefined
       state.onBeforeFinish?.(opts?.waitOutcome ?? (ok ? 'settled' : 'released'))
       if (usage.usagePending) state.emitUsageAndFinal(opts?.suppressFinal)
       const delegationText = state.delegationSegments.map((s) => s.trim()).filter(Boolean).join('\n')
@@ -71,6 +73,7 @@ export function createClaudeSettlementState(
     },
     detachDegraded: (reason?: string) => {
       if (state.settled) return
+      state.processPid = undefined
       const msg = reason || '回合监测已降级释放，后台任务结果尚未确认（未取消后台进程）'
       try {
         state.emit({ kind: 'status', text: `⚠ ${msg}` })

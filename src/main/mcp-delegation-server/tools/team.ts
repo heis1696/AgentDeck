@@ -64,41 +64,20 @@ export async function cloneWorker(ctx: ToolCallContext): Promise<McpToolCallOutc
 }
 
 export async function tuneWorker(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
-  const { entry, runState, snap, args } = ctx
+  const { entry, runState, snap, rawArgs } = ctx
   if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
-    return { isError: true, payload: { ok: false, error: '仅领队任务可调优派生队员。' } }
+    return { isError: true, payload: { ok: false, error: '仅领队任务可提交调优提案。' } }
   }
-  const worker = typeof args.worker === 'string' ? args.worker.trim() : ''
-  if (!worker) return { isError: true, payload: { ok: false, error: 'worker 参数不能为空。' } }
-  const thinking = typeof args.thinking === 'string' && (AGENT_THINKING_VALUES as readonly string[]).includes(args.thinking)
-    ? (args.thinking as AgentThinking)
-    : undefined
-  if (args.thinking !== undefined && !thinking) {
-    return { isError: true, payload: { ok: false, error: `thinking 无效：${String(args.thinking)}` } }
-  }
-  const res = await entry.binding.teamEvolution.tuneWorker({
-    worker,
-    ...(typeof args.name === 'string' ? { name: args.name } : {}),
-    ...(typeof args.role === 'string' ? { role: args.role } : {}),
-    ...(typeof args.systemPrompt === 'string' ? { systemPrompt: args.systemPrompt } : {}),
-    ...(typeof args.note === 'string' ? { note: args.note } : {}),
-    ...(typeof args.sharedWorkspace === 'boolean' ? { sharedWorkspace: args.sharedWorkspace } : {}),
-    ...(thinking ? { thinking } : {}),
-    ...(typeof args.reason === 'string' ? { reason: args.reason } : {})
-  })
+  const res = await entry.binding.teamEvolution.tuneWorker(rawArgs)
   if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
   runState.mcpMutationSeq++
   return {
     isError: false,
     payload: {
       ok: true,
-      revisionId: res.revisionId,
-      worker: {
-        id: res.worker.id,
-        name: res.worker.name,
-        role: res.worker.role ?? '',
-        sharedWorkspace: !!res.worker.sharedWorkspace
-      }
+      pending: true,
+      proposalId: res.proposalId,
+      note: `「${res.workerName}」的调优提案尚未生效。请用户到 Agent 管理查看差异并确认保存。`
     }
   }
 }

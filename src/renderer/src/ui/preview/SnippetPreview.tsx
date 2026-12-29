@@ -16,6 +16,7 @@ export function SnippetPreview({
   code,
   lang,
   workdir,
+  rootId,
   fullscreen,
   onToggleFullscreen
 }: {
@@ -23,6 +24,8 @@ export function SnippetPreview({
   code: string
   lang?: string
   workdir?: string
+  /** 独立窗资料回填的原任务根 id（SideDock 按页签 payload.taskId 解析）；缺省时主进程走手动复制兜底 */
+  rootId?: string
   fullscreen?: boolean
   onToggleFullscreen?: () => void
 }) {
@@ -53,7 +56,7 @@ export function SnippetPreview({
     if (!sandbox.url) return
     const host = (window as unknown as { agentdeck?: AgentDeckApi }).agentdeck
     if (!host?.openWebPreview) { ui.toast.error('独立窗口暂不可用'); return }
-    void host.openWebPreview(sandbox.url).catch(() => ui.toast.error('无法弹出独立预览窗口'))
+    void (rootId ? host.openWebPreview(sandbox.url, rootId) : host.openWebPreview(sandbox.url)).catch(() => ui.toast.error('无法弹出独立预览窗口'))
   }
 
   const badge = kind === 'code' ? (lang || 'CODE').toUpperCase() : kind.toUpperCase()

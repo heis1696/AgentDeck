@@ -18,6 +18,8 @@ import {
   type TaskConsultMeta
 } from './consult'
 export type { ConsultMode, TaskConsultMeta } from './consult'
+import type { UsageBreakdown } from './usage-breakdown'
+import type { UsagePricing } from './usage-pricing'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayTaskFields } from './relay-progress'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
@@ -525,24 +527,9 @@ export interface Automation {
   lastSummary?: string
 }
 
-/** Runtime health snapshot exposed by the main process. A runtime maps to one
- * registered backend/CLI provider and is intentionally independent from an
- * agent, so several agents can share the same runtime. */
-export type RuntimeHealth = 'online' | 'offline' | 'degraded' | 'unknown'
+export type { RuntimeHealth, RuntimeSnapshot } from './platform-support'
 
-export interface RuntimeSnapshot {
-  id: string
-  label: string
-  backend: string
-  kind: 'local' | 'cloud'
-  health: RuntimeHealth
-  detail: string
-  version?: string
-  activeTaskCount: number
-  checkedAt: number
-}
-
-export interface UsageAggregate {
+export interface UsageAggregate extends UsageBreakdown {
   tasksWithTokens?: number
   tasksWithCost?: number
   runs: number
@@ -569,6 +556,9 @@ export interface AnalyticsSummary {
   until: number
   generatedAt: number
   totals: UsageAggregate
+  pricing?: UsagePricing
+  /** Local weekday (Sunday = 0) and hour. Only terminal tasks with a known end time. */
+  endedByHour?: Array<{ weekday: number; hour: number; runs: number }>
   byBackend: Array<UsageAggregate & { key: string; label: string }>
   byAgent: Array<UsageAggregate & { key: string; label: string }>
   errors: ErrorAggregate[]
@@ -641,9 +631,11 @@ export interface WorktreeInfo {
 }
 
 /** 任务累计用量（finalize 时从 events 聚合） */
-export interface TaskUsage {
+export interface TaskUsage extends UsageBreakdown {
   /** Explicit presence: a missing provider estimate is different from a reported $0. */
   costReported?: boolean
+  /** Exact sum of reported USD amounts in pico, when available. */
+  reportedCostPicoUsd?: string
   tokensReported?: boolean
   cacheReadTokens?: number
   cacheWriteTokens?: number
@@ -707,16 +699,21 @@ export interface TaskTransferMeta {
 export const MAX_PENDING_FOLLOWUPS = 20
 export const MAX_PENDING_FOLLOWUP_CONTENT = 50_000
 
-/** 单条待发送追问：任务执行/排队期间入队，完成后按 FIFO 自动发送；也可随时立即发送、编辑或移除 */
+/** 待发送追问按 FIFO 自动发送。旧条目缺省为 queued，宿主受理后写入凭证。 */
 export interface PendingFollowUp {
   id: string
+  state?: 'queued' | 'claimed' | 'sending' | 'accepted' | 'uncertain'
+  attemptId?: string
+  fingerprint?: string
+  owner?: ExecutionOwner
+  runId?: string
+  receipt?: { runId: string; eventId: string; eventSeq: number }
+  retryUncertain?: boolean
   content: string
-  /** 是否以「接力下一阶段」模式发送 */
-  relay?: boolean
+  relay?: boolean // 接力下一阶段
   createdAt: number
   updatedAt?: number
-  /** 自动发送失败或受阻时记录的简短原因，供待发送托盘提示用户 */
-  lastError?: string
+  lastError?: string // 待发送托盘展示的失败或受阻原因
 }
 
 export interface Task extends RelayTaskFields {
@@ -860,8 +857,8 @@ export interface Task extends RelayTaskFields {
   segmentId?: string
   /** 委派子单回指领队派单账受理记录的逻辑交付标识（dsp_ 前缀；仅子单写入） */
   dispatchId?: string
-  /** 领队任务的持久化旁路派单账（按 requestSpanId 记录跨度与受理事实，不替代运行语义） */
   dispatchLedger?: DispatchLedger
+  feedbackDelivery?: import('./feedback-delivery').FeedbackDelivery
   /** 完成时抓取的 git 改动 */
   gitDiff?: string
   gitStat?: string
@@ -870,6 +867,8 @@ export interface Task extends RelayTaskFields {
   usage?: TaskUsage
   /** 实时会话上下文窗口占用快照（最新单步输入+缓存+输出与模型窗口上限；区别于累计计费 usage） */
   contextUsage?: TaskContextUsage
+  /** Latest measured request per sampled turn in the current run, up to 24 turns. */
+  contextHistory?: { runId: string; samples: Array<{ turnId: string; usedTokens: number; maxTokens?: number }> }
   /** 事件条数（详情按需加载） */
   eventCount: number
   pendingQuestion?: PendingUserQuestion
@@ -1417,6 +1416,7 @@ export interface AppSettings {
   nodePath: string // 用来跑 zcode.cjs 的 node；空 = process.execPath 或 PATH 上的 node
   concurrency: number
   notifyOnDone: boolean
+  codexControlled?: boolean
   mode: 'yolo' | 'build' | 'edit' | 'plan'
   workerConcurrency: number
   sharedDir: string // 共享目录（技能库）；空串 = 默认 ~/.agentdeck，实际路径解析集中在主进程

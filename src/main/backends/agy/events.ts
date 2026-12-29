@@ -6,7 +6,6 @@ import type { AgyTurnContext } from './types'
 function handleInitEvent(ctx: AgyTurnContext, j: JsonObject): void {
   const { settlement, usage } = ctx
   const init = jsonObject(j.init)
-  settlement.noteSessionId(jsonString(j.conversation_id) || jsonString(init.conversation_id))
   const initModel = jsonString(init.model).trim()
   if (initModel) usage.activeModel = initModel
   settlement.emit({ kind: 'status', text: initModel ? `agy ${initModel}` : `agy ${settlement.sessionId.slice(0, 8)}…` })
@@ -15,7 +14,6 @@ function handleInitEvent(ctx: AgyTurnContext, j: JsonObject): void {
 function handleResultEvent(ctx: AgyTurnContext, j: JsonObject): void {
   const { config, settlement, steps, usage } = ctx
   const res = isJsonObject(j.result) ? j.result : j
-  settlement.noteSessionId(jsonString(res.conversation_id) || jsonString(j.conversation_id))
   const status = jsonString(res.status).toUpperCase()
   const ok = status === 'SUCCESS' || status === 'OK'
   const streamed = steps.streamedSteps()
@@ -31,6 +29,7 @@ function handleResultEvent(ctx: AgyTurnContext, j: JsonObject): void {
       settlement.emit({ kind: 'usage', data: { ...fallback, durationMs } })
     }
   }
+  if (settlement.settled) return
   // 整轮没有任何 step 上报上下文占用（如老版本/窄输出）时用 result.usage 兜底补发一次
   if (usage.stepUsages.size === 0 && isJsonObject(res.usage)) {
     const fallback = extractStepUsage(res.usage)
@@ -39,6 +38,7 @@ function handleResultEvent(ctx: AgyTurnContext, j: JsonObject): void {
       const usedTokens = totalInput + fallback.outputTokens
       if (usedTokens > 0) {
         config.events.onContextUsage?.({
+          aggregateFallback: true,
           usedTokens,
           inputTokens: totalInput,
           cacheReadTokens: fallback.cacheReadTokens,
@@ -57,11 +57,14 @@ function handleResultEvent(ctx: AgyTurnContext, j: JsonObject): void {
 
 export function createAgyLineHandler(ctx: AgyTurnContext): (obj: unknown) => void {
   return (obj: unknown) => {
-    if (!isJsonObject(obj)) return
+    if (ctx.settlement.settled || !isJsonObject(obj)) return
     const j = obj
-    ctx.config.events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
-    if (ctx.steps.openToolSteps.size > 0 && !ctx.transcript.holActive) ctx.transcript.scheduleHolProbe()
     const eventType = jsonString(j.event)
+    const body = jsonObject(j[eventType])
+    if (!ctx.settlement.noteSessionId(jsonString(j.conversation_id), jsonString(body.conversation_id))) return
+    ctx.config.events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
+    if (ctx.settlement.settled) return
+    if (ctx.steps.openToolSteps.size > 0 && !ctx.transcript.holActive) ctx.transcript.scheduleHolProbe()
 
     if (eventType === 'init') {
       handleInitEvent(ctx, j)

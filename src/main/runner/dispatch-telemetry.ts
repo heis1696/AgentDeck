@@ -6,6 +6,7 @@ import {
   makePromptExcerpt,
   markSpanDegraded,
   openRequestSpan,
+  readDispatchDeliveryIdentity,
   recordDispatchAbandoned,
   recordDispatchAccepted,
   recordDispatchAttempt,
@@ -21,7 +22,8 @@ import { normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../../shared/write-s
 import { isOfficeTask } from '../agent-sessions'
 import type { AgentBackend } from '../backends/types'
 import { computeDispatchRequestKey, computePromptDigest } from '../dispatch-ledger'
-import type { DispatchTelemetryPort } from '../execution/child-spawner'
+import { findDispatchDelivery, issueDispatchDelivery, type DispatchDeliveryMatch } from '../dispatch-delivery'
+import { readChildDispatchVersion, type DispatchAcceptInput, type DispatchAcceptedIdentity, type DispatchDeliveryAdmission, type DispatchTelemetryPort } from '../execution/child-delivery'
 import type { DispatchLedgerMutationResult, TaskExpectation, TaskStore } from '../store'
 import type { RecoveryState } from './recovery-state'
 import type { RunScope, TaskScope } from './scopes'
@@ -90,6 +92,14 @@ export class DispatchTelemetry {
         if (ledger.spans.some((s) => s.id === sid && s.degraded === true)) pending.delete(sid)
       }
     }
+    const publishCommit = (result: DispatchLedgerMutationResult) => {
+      clearAppliedDegraded(result.ledger)
+      if (result.changed && result.task && opts.notify !== false) {
+        try { this.ports.emitTaskUpdated(result.task) } catch (error) {
+          console.error('[DispatchTelemetry] Failed to publish committed dispatch ledger', taskId, error)
+        }
+      }
+    }
 
     const res = this.ports.store.tryMutateDispatchLedger(
       taskId,
@@ -97,10 +107,7 @@ export class DispatchTelemetry {
       opts.expected
     )
     if (res.ok) {
-      clearAppliedDegraded(res.ledger)
-      if (res.changed && res.task && opts.notify !== false) {
-        this.ports.emitTaskUpdated(res.task)
-      }
+      publishCommit(res)
       return res
     }
 
@@ -117,13 +124,7 @@ export class DispatchTelemetry {
         (current, task) => applyPendingDegraded(reducer(current, task)),
         opts.expected
       )
-      if (retry.ok) {
-        clearAppliedDegraded(retry.ledger)
-        if (retry.changed && retry.task && opts.notify !== false) {
-          this.ports.emitTaskUpdated(retry.task)
-        }
-        return retry
-      }
+      if (retry.ok) publishCommit(retry)
       return retry
     }
     if (degradedSpanId) {
@@ -135,12 +136,7 @@ export class DispatchTelemetry {
         })
         return applyPendingDegraded(base)
       })
-      if (fallback.ok) {
-        clearAppliedDegraded(fallback.ledger)
-        if (fallback.changed && fallback.task && opts.notify !== false) {
-          this.ports.emitTaskUpdated(fallback.task)
-        }
-      }
+      if (fallback.ok) publishCommit(fallback)
     }
     return res
   }
@@ -153,77 +149,97 @@ export class DispatchTelemetry {
     return { batchId: run.dispatchBatch.batchId, ...(turnId ? { originTurnId: turnId } : {}) }
   }
 
-  /** 构造注入给 ChildSpawner 的旁路派单账窄端口 */
+  private persistAcceptance(
+    input: DispatchAcceptInput,
+    delivery?: DispatchDeliveryMatch & { leaderVersion: string; expected: TaskExpectation }
+  ): { identity?: DispatchAcceptedIdentity; admission: DispatchDeliveryAdmission } {
+    const unavailable = { admission: { kind: 'unavailable' as const } }
+    const leader = this.ports.store.get(input.taskId)
+    if (!leader || this.ports.isDispatchIdentityExempt(leader)) return unavailable
+    const spanId = leader.requestSpanId?.trim()
+    if (!spanId) return unavailable
+    const segmentId = leader.segmentId?.trim() || deriveSegmentId(leader.id)
+    const leaderCapable = this.ports.isLeaderCapable(leader, this.ports.backendOf(leader.backend))
+    const { batchId, originTurnId } = this.resolveBatchForAccept(input.taskId, input.originRunId)
+    const retryOfRunId = this.ports.peekRunScope(input.originRunId)?.retryOfRunId
+    const dispatchId = createDispatchId()
+    const deliveryIdentity = delivery && issueDispatchDelivery(delivery.deliveryId, delivery.payloadFingerprint)
+    const normalizedWriteScope = input.writeScope?.length
+      ? normalizeWriteScope(input.writeScope, { platform: process.platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
+      : []
+    const promptDigest = computePromptDigest(input.prompt)
+    const promptExcerpt = makePromptExcerpt(input.prompt)
+    const now = Date.now()
+    let resolvedSegmentId = segmentId
+    const deliveryCheck = { current: false }
+    const res = this.mutateDispatchLedgerBestEffort(
+      input.taskId,
+      spanId,
+      (ledger, latestTask) => {
+        if (isOfficeTask(latestTask) || latestTask.meetingId) return ledger
+        const liveSpanId = latestTask.requestSpanId?.trim()
+        if (!liveSpanId) return ledger
+        if (delivery) {
+          if (readChildDispatchVersion(latestTask, (id) => this.ports.store.get(id)) !== delivery.leaderVersion) return ledger
+          deliveryCheck.current = true
+          if (findDispatchDelivery(ledger, delivery, input.originRunId, true).kind !== 'new') return ledger
+        }
+        const liveSegmentId = latestTask.segmentId?.trim() || deriveSegmentId(latestTask.id)
+        resolvedSegmentId = liveSegmentId
+        const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, liveSpanId, {
+          runId: input.originRunId,
+          leaderCapable,
+          exempt: false
+        })
+        const requestKey = computeDispatchRequestKey({
+          leaderTaskId: input.taskId,
+          requestSpanId: liveSpanId,
+          segmentId: liveSegmentId,
+          agentId: input.requestKeyAgentId,
+          prompt: input.prompt
+        })
+        return recordDispatchAccepted(base, {
+          dispatchId,
+          ...deliveryIdentity,
+          ...(delivery?.deliveryId ? { deliveryExplicit: true } : {}),
+          requestSpanId: liveSpanId,
+          batchId,
+          originRunId: input.originRunId,
+          ...(originTurnId ? { originTurnId } : {}),
+          ...(retryOfRunId ? { retryOfRunId } : {}),
+          requestKey,
+          channel: input.channel,
+          ...(input.channel === 'mcp' ? { protectable: true } : {}),
+          ...(normalizedWriteScope.length ? { writeScope: normalizedWriteScope } : {}),
+          ...(input.borrowId ? { borrowId: input.borrowId } : {}),
+          to: input.to,
+          ...(input.agentId ? { agentId: input.agentId } : {}),
+          promptDigest,
+          promptExcerpt,
+          ...(input.taskType ? { taskType: input.taskType } : {}),
+          acceptedAt: now
+        })
+      },
+      { leaderCapable, exempt: false, runId: input.originRunId, retryOriginalOnFailure: true, expected: delivery?.expected }
+    )
+    if (!res.ok) return unavailable
+    const committed = res.ledger?.records.find((r) => r.dispatchId === dispatchId)
+    if (!committed) {
+      const existing = delivery && deliveryCheck.current && findDispatchDelivery(res.ledger, delivery, input.originRunId, true)
+      return existing && existing.kind !== 'new' ? { admission: existing } : unavailable
+    }
+    const identity = { dispatchId, requestSpanId: committed.requestSpanId, segmentId: resolvedSegmentId, batchId: committed.batchId }
+    const persistedDelivery = readDispatchDeliveryIdentity(committed)
+    if (!persistedDelivery) return delivery ? unavailable : { identity, ...unavailable }
+    const receipt = { ...identity, ...persistedDelivery }
+    return { identity: receipt, admission: { kind: 'accepted', identity: receipt } }
+  }
+
+  /** 兼容采集与持久受理共用一次事务归约。 */
   createDispatchTelemetryPort(): DispatchTelemetryPort {
     return {
-      recordAccepted: (input) => {
-        const leader = this.ports.store.get(input.taskId)
-        if (!leader || this.ports.isDispatchIdentityExempt(leader)) return null
-        const spanId = leader.requestSpanId?.trim()
-        if (!spanId) return null
-        const segmentId = leader.segmentId?.trim() || deriveSegmentId(leader.id)
-        const leaderCapable = this.ports.isLeaderCapable(leader, this.ports.backendOf(leader.backend))
-        const { batchId, originTurnId } = this.resolveBatchForAccept(input.taskId, input.originRunId)
-        const retryOfRunId = this.ports.peekRunScope(input.originRunId)?.retryOfRunId
-        const dispatchId = createDispatchId()
-        const normalizedWriteScope = input.writeScope?.length
-          ? normalizeWriteScope(input.writeScope, { platform: process.platform, maxItems: WRITE_SCOPE_MAX_ITEMS }).entries
-          : []
-        const promptDigest = computePromptDigest(input.prompt)
-        const promptExcerpt = makePromptExcerpt(input.prompt)
-        const now = Date.now()
-        let resolvedSegmentId = segmentId
-        const res = this.mutateDispatchLedgerBestEffort(
-          input.taskId,
-          spanId,
-          (ledger, latestTask) => {
-            if (isOfficeTask(latestTask) || latestTask.meetingId) return ledger
-            const liveSpanId = latestTask.requestSpanId?.trim()
-            if (!liveSpanId) return ledger
-            const liveSegmentId = latestTask.segmentId?.trim() || deriveSegmentId(latestTask.id)
-            resolvedSegmentId = liveSegmentId
-            const base = this.ensureSpanProjectionIfCurrent(ledger, latestTask, liveSpanId, {
-              runId: input.originRunId,
-              leaderCapable,
-              exempt: false
-            })
-            const requestKey = computeDispatchRequestKey({
-              leaderTaskId: input.taskId,
-              requestSpanId: liveSpanId,
-              segmentId: liveSegmentId,
-              agentId: input.requestKeyAgentId,
-              prompt: input.prompt
-            })
-            return recordDispatchAccepted(base, {
-              dispatchId,
-              requestSpanId: liveSpanId,
-              batchId,
-              originRunId: input.originRunId,
-              ...(originTurnId ? { originTurnId } : {}),
-              ...(retryOfRunId ? { retryOfRunId } : {}),
-              requestKey,
-              channel: input.channel,
-              ...(input.channel === 'mcp' ? { protectable: true } : {}),
-              ...(normalizedWriteScope.length ? { writeScope: normalizedWriteScope } : {}),
-              ...(input.borrowId ? { borrowId: input.borrowId } : {}),
-              to: input.to,
-              ...(input.agentId ? { agentId: input.agentId } : {}),
-              promptDigest,
-              promptExcerpt,
-              ...(input.taskType ? { taskType: input.taskType } : {}),
-              acceptedAt: now
-            })
-          },
-          { leaderCapable, exempt: false, runId: input.originRunId, retryOriginalOnFailure: true }
-        )
-        // D1 受理口径：以最终提交的账内确有该 dispatchId 记录为成功，否则返回 null（按旧语义处置）
-        const committed = res.ok
-          ? res.ledger?.records.find((r) => r.dispatchId === dispatchId)
-          : undefined
-        return committed
-          ? { dispatchId: committed.dispatchId, requestSpanId: committed.requestSpanId, segmentId: resolvedSegmentId, batchId: committed.batchId }
-          : null
-      },
+      recordAccepted: (input) => this.persistAcceptance(input).identity ?? null,
+      acceptDelivery: (input, delivery) => this.persistAcceptance(input, delivery).admission,
       recordLinked: (taskId, requestSpanId, dispatchId, childTaskId, linkedAt) => {
         this.mutateDispatchLedgerBestEffort(taskId, requestSpanId, (ledger) =>
           recordDispatchLinked(ledger, { dispatchId, childTaskId, linkedAt })

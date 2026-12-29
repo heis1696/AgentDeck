@@ -1,25 +1,64 @@
 // 续聊认领与认领后的同步准备。
 import type { RecoveryHandoffTicket } from '../../../shared/dispatch-identity'
 import { createExecutionOwner } from '../../persistence'
+import { followUpEventId, followUpFingerprint, matchesFollowUpEvent } from '../../pending-follow-up'
+import { sameExecutionOwner } from '../../store'
+import type { PendingFollowUp, Task } from '../../../shared/types'
 import type { RunFeedbackState } from '../../execution/feedback-store'
 import type { RunClaim } from '../../execution/identity'
 import { runCondition } from '../../execution/identity'
 import type { FollowUpClaimPorts } from './ports'
-import type { AdmittedFollowUp, FollowUpInternalOptions } from './state'
+import type { AdmittedFollowUp, ClaimedFollowUp, FollowUpInternalOptions, PendingAttempt } from './state'
+
+export function matchesAttempt(taskId: string, item: PendingFollowUp, attempt: PendingAttempt): boolean {
+  const original = attempt.item
+  return taskId === attempt.taskId && item.id === original.id && item.attemptId === original.attemptId &&
+    item.createdAt === original.createdAt && item.updatedAt === original.updatedAt &&
+    item.retryUncertain === original.retryUncertain && sameExecutionOwner(item.owner, original.owner) &&
+    item.fingerprint === original.fingerprint && item.fingerprint === followUpFingerprint(taskId, item)
+}
+
+function bindPendingRun(task: Task, attempt: PendingAttempt, runId: string): PendingFollowUp[] | undefined {
+  const queue = task.pendingFollowUps ?? []
+  const item = queue.find(entry => entry.id === attempt.item.id)
+  if (!item || item.state !== 'sending' || item.runId || item.receipt || !matchesAttempt(task.id, item, attempt)) return
+  return queue.map(entry => entry === item ? { ...item, runId } : entry)
+}
+
+export function acceptPendingRun(ports: FollowUpClaimPorts, follow: ClaimedFollowUp): boolean {
+  const { claim, userEvent, opts } = follow
+  const attempt = opts?.pendingAttempt
+  if (!attempt || !userEvent) return false
+  return ports.store.transaction(tx => {
+    const task = tx.get(claim.taskId)
+    if (!task || task.deliveryTransferToTaskId) return false
+    const queue = task.pendingFollowUps ?? []
+    const item = queue.find(entry => entry.id === attempt.item.id)
+    if (!item || item.state !== 'sending' || item.receipt || item.runId !== claim.runId ||
+      !matchesAttempt(task.id, item, attempt) || !matchesFollowUpEvent(item, userEvent)) return false
+    const accepted: PendingFollowUp = {
+      ...item, state: 'accepted',
+      receipt: { runId: claim.runId, eventId: userEvent.eventId!, eventSeq: userEvent.seq }
+    }
+    return !!tx.update(task.id, { pendingFollowUps: queue.map(entry => entry === item ? accepted : entry) }, runCondition(claim))
+  })
+}
 
 export async function beginFollowUpRun(
   ports: FollowUpClaimPorts,
   follow: AdmittedFollowUp,
   runId: string,
   internalOpts?: FollowUpInternalOptions
-): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState; reservedTicket: RecoveryHandoffTicket | null } | null> {
+): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState; reservedTicket: RecoveryHandoffTicket | null; userEvent?: ClaimedFollowUp['userEvent'] } | null> {
   const { taskId, task, message, opts, backend, hostCtx, wantsHandoff } = follow
   if (ports.shuttingDown) return null
   ports.doomWindows.forget(taskId)
   // Claim exactly the record this follow-up was built from. Only a
   // committed claim may start the backend; a Task that already moved on
   // (another instance, an explicit cancel, a newer Run) is left untouched.
-  const owner = createExecutionOwner()
+  const pending = opts?.pendingAttempt
+  if (pending && pending.item.fingerprint !== followUpFingerprint(taskId, { content: message, relay: opts?.relay })) return null
+  const owner = pending?.item.owner ?? createExecutionOwner()
   const claimed = ports.store.claimRun(taskId, {
     status: task.status,
     runId: task.runId,
@@ -53,7 +92,7 @@ export async function beginFollowUpRun(
     ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
     // 防御性清残留挂起态（正常收尾 / 异常退出都不得带入新回合）
     ...(task.suspended ? { suspended: undefined } : {})
-  })
+  }, pending ? (tx, current) => pending.guard(current, tx.list()) ? bindPendingRun(current, pending, runId) : undefined : undefined)
   if (!claimed) return null
   const claim: RunClaim = { taskId, runId, owner }
   let failReasonPrefix = '续聊启动失败'
@@ -74,10 +113,12 @@ export async function beginFollowUpRun(
       ports.recordChildDispatchAttempt(claimed, runId, 'followup', { followUpOrigin: opts?.origin })
     }
     failReasonPrefix = '续聊日志持久化失败'
-    ports.recordUser(taskId, message, runCondition(claim), userSpanStamp, opts?.origin ?? 'system')
+    const userEvent = ports.recordUser(taskId, message, runCondition(claim), userSpanStamp, opts?.origin ?? 'system',
+      pending ? followUpEventId(pending.item, runId) : undefined)
+    if (pending && !matchesFollowUpEvent({ ...pending.item, runId }, userEvent)) throw new Error('待发送追问的用户事件未落盘')
     failReasonPrefix = '续聊启动失败'
     ports.pushTask(taskId)
-    return { claim, runFeedbackState: feedback, reservedTicket }
+    return { claim, runFeedbackState: feedback, reservedTicket, userEvent }
   } catch (error) {
     const failure = error instanceof Error ? error.message : String(error)
     await ports.failLaunch(claim, `${failReasonPrefix}：${failure}`, { closeSession: true })

@@ -5,8 +5,9 @@ import { resolveBackendCwd, type CliJsonlRunner } from '../cli-common'
 import { probeCli } from '../cli-locator'
 import { runClaudeTurn } from './run-turn'
 import { runClaudeCompact } from './compact'
+import type { ClaudeBackendOptions } from './types'
 
-export function createClaudeBackend(): AgentBackend {
+export function createClaudeBackend(options?: ClaudeBackendOptions): AgentBackend {
   return {
     id: 'claude',
     label: 'Claude Code',
@@ -40,7 +41,7 @@ export function createClaudeBackend(): AgentBackend {
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runClaudeTurn(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
+        runClaudeTurn(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, options)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')

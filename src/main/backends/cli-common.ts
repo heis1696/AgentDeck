@@ -9,6 +9,7 @@ import type { TaskEvent, ToolEditMeta } from '../../shared/types'
 import { openTurnSettleMonitor, type TurnSettleController } from '../execution/turn-settle-monitor'
 import type { MonitorClock, MonitorIdentity, MonitorManager } from '../execution/monitor'
 import type { TurnMonitorController, TurnMonitorRequest } from './types'
+import { watchRpcExit } from './rpc-drain'
 
 export type JsonPrimitive = string | number | boolean | null
 /** Parsed JSON is intentionally unknown at the transport boundary; adapters validate fields. */
@@ -128,9 +129,12 @@ export interface CliJsonlRunner {
     signal?: NodeJS.Signals | null
     stderrTail: string
     timedOut?: boolean
+    drainTimedOut?: boolean
     stdoutBytes: number
     lineCount: number
     parseErrors: number
+    callbackErrors: number
+    callbackErrorTail?: string
   }>
   kill: () => Promise<KillProcessResult>
   /** M4 I06/I07：解除本回合对子进程的观察与空闲看门狗且绝不杀进程树（后台等待触顶或监测降级时保留在跑后台子进程） */
@@ -154,6 +158,12 @@ export function sameExecutablePath(left: string, right: string): boolean {
   return process.platform === 'win32' ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase() : resolvedLeft === resolvedRight
 }
 
+export function cliExecutionEnv(command: string, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...process.env, ...extra }
+  if (process.versions.electron && sameExecutablePath(command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
+  return env
+}
+
 export function runCliJsonl(opts: {
   command: string
   prefixArgs: string[]
@@ -164,6 +174,7 @@ export function runCliJsonl(opts: {
   onSideChannel?: (obj: unknown, stopped: boolean) => boolean
   onRaw?: (line: string) => void
   onStderr?: (chunk: string) => void
+  onCallbackError?: (source: 'sideChannel' | 'line' | 'raw' | 'stderr', error: unknown) => void
   /** 无输出超时（默认 10 分钟） */
   idleTimeoutMs?: number
   /** 总输出上限（默认 5MB，防退化循环） */
@@ -183,10 +194,7 @@ export function runCliJsonl(opts: {
 }): CliJsonlRunner {
   // 兜底场景 command = process.execPath（electron 充当 node，见 cli-locator）：
   // 不带 ELECTRON_RUN_AS_NODE 打包版会忽略脚本参数把自己再启动一遍
-  const env: NodeJS.ProcessEnv = opts.env ? { ...process.env, ...opts.env } : { ...process.env }
-  if (process.versions.electron && sameExecutablePath(opts.command, process.execPath)) {
-    env.ELECTRON_RUN_AS_NODE = '1'
-  }
+  const env = cliExecutionEnv(opts.command, opts.env)
   let child: ChildProcess
   try {
     child = spawn(opts.command, [...opts.prefixArgs, ...opts.args], {
@@ -207,7 +215,7 @@ export function runCliJsonl(opts: {
     }) as unknown as ChildProcess
     return {
       child: stub,
-      exited: Promise.resolve({ code: -1, signal: null, stderrTail: message, stdoutBytes: 0, lineCount: 0, parseErrors: 0 }),
+      exited: Promise.resolve({ code: -1, signal: null, stderrTail: message, stdoutBytes: 0, lineCount: 0, parseErrors: 0, callbackErrors: 0 }),
       kill: () => Promise.resolve({ ok: true, code: -1 }),
       detach: () => {},
       isDetached: () => false,
@@ -226,10 +234,24 @@ export function runCliJsonl(opts: {
   let buffer = ''
   let killed = false
   let detached = false
+  let settledExit = false
   let timedOut = false
   let lastStderrHeartbeat = 0
   let lineCount = 0
   let parseErrors = 0
+  let callbackErrors = 0
+  let callbackErrorTail = ''
+  const recordCallbackError = (source: 'sideChannel' | 'line' | 'raw' | 'stderr', error: unknown) => {
+    callbackErrors++
+    const detail = error instanceof Error ? (error.stack || error.message) : String(error)
+    callbackErrorTail = `${callbackErrorTail ? callbackErrorTail + '\n' : ''}[${source}] ${detail}`.slice(-1500)
+    console.error(`[cli-common] ${source} callback failed`, error)
+    try {
+      opts.onCallbackError?.(source, error)
+    } catch (hookError) {
+      console.error('[cli-common] onCallbackError hook failed', hookError)
+    }
+  }
   let killPromise: Promise<KillProcessResult> | undefined
   let idleMonitor: TurnSettleController | TurnMonitorController | undefined
   let monitorClosed = false
@@ -278,107 +300,112 @@ export function runCliJsonl(opts: {
   if (!monitorClosed && !detached && !killed) idleMonitor = openedMonitor
 
   const dispatchLine = (line: string, trackActivity = false) => {
-    let counted = false
+    let parsed: unknown
     try {
-      const parsed: unknown = JSON.parse(line)
-      if (opts.onSideChannel?.(parsed, killed)) return
-      lineCount++
-      counted = true
-      if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
-      opts.onLine(parsed, line)
+      parsed = JSON.parse(line)
     } catch {
-      if (!counted) {
-        lineCount++
-        if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
-      }
+      lineCount++
+      if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
       parseErrors++
-      opts.onRaw?.(line)
+      try {
+        opts.onRaw?.(line)
+      } catch (err) {
+        recordCallbackError('raw', err)
+      }
+      return
+    }
+    if (opts.onSideChannel) {
+      try {
+        if (opts.onSideChannel(parsed, killed)) return
+      } catch (err) {
+        // sideChannel 异常不得伪装成 JSON 解析错误，也不得二次投递给 onLine/onRaw 或续命看门狗
+        recordCallbackError('sideChannel', err)
+        return
+      }
+    }
+    lineCount++
+    if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
+    try {
+      opts.onLine(parsed, line)
+    } catch (err) {
+      recordCallbackError('line', err)
     }
   }
+  child.stdout!.on('error', () => {})
   child.stdout!.setEncoding('utf8')
   child.stdout!.on('data', (chunk: string) => {
-    if (detached) return
+    if (detached || settledExit) return
     if (killed) finishIdleMonitor('released', 'disposed')
     else if (!opts.onSideChannel) idleMonitor?.noteActivity('attributed-message')
-    total += chunk.length
+    total += Buffer.byteLength(chunk)
     if (total > (opts.maxTotalBytes ?? 5 * 1024 * 1024)) {
       void killTree('disposed')
       return
     }
     buffer += chunk
     let idx: number
-    while ((idx = buffer.indexOf('\n')) >= 0) {
+    while (!detached && !settledExit && (idx = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, idx).trim()
       buffer = buffer.slice(idx + 1)
       if (!line) continue
       dispatchLine(line, !!opts.onSideChannel)
     }
   })
-  child.stderr!.on('data', (c: Buffer) => {
-    if (detached) return
+  child.stdout!.once('end', () => {
+    if (detached || settledExit) return
+    const trailing = buffer.trim()
+    buffer = ''
+    if (trailing) dispatchLine(trailing, !!opts.onSideChannel)
+  })
+  child.stderr!.on('error', () => {})
+  child.stderr!.setEncoding('utf8')
+  child.stderr!.on('data', (chunk: string) => {
+    if (detached || settledExit) return
     if (!killed) idleMonitor?.noteActivity('attributed-message')
-    const chunk = c.toString()
     stderrTail = (stderrTail + chunk).slice(-1500)
     const now = Date.now()
     const heartbeatInterval = Math.min(1000, idleTimeoutMs / 10)
     if (now - lastStderrHeartbeat >= heartbeatInterval) {
       lastStderrHeartbeat = now
-      opts.onStderr?.(chunk)
+      try {
+        opts.onStderr?.(chunk)
+      } catch (err) {
+        recordCallbackError('stderr', err)
+      }
     }
   })
 
   const exited = new Promise<CliJsonlRunner['exited'] extends Promise<infer T> ? T : never>((resolve) => {
-    let settledExit = false
-    let exitCode: number | null = null
-    let exitSignal: NodeJS.Signals | null = null
-    let drainTimer: ReturnType<typeof setTimeout> | undefined
-    const clearDrainTimer = () => {
-      if (drainTimer) {
-        clearTimeout(drainTimer)
-        drainTimer = undefined
-      }
-    }
-    const settle = (code: number | null, signal: NodeJS.Signals | null, errText?: string) => {
+    const settle = (code: number | null, signal: NodeJS.Signals | null, drainTimedOut: boolean, errText?: string) => {
       if (settledExit) return
       settledExit = true
-      clearDrainTimer()
       finishIdleMonitor(errText ? 'released' : 'settled')
-      const trailing = detached || errText ? '' : buffer.trim()
-      if (trailing) {
-        buffer = ''
-        dispatchLine(trailing)
-      }
+      const trailing = detached || errText || (drainTimedOut && !child.stdout?.readableEnded) ? '' : buffer.trim()
+      buffer = ''
+      if (trailing) dispatchLine(trailing)
       resolve({
         code,
         signal,
         stderrTail: errText ?? (timedOut ? `CLI idle timeout (${idleTimeoutMs}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim()),
         ...(errText ? {} : { timedOut }),
+        drainTimedOut,
         stdoutBytes: total,
         lineCount,
-        parseErrors
+        parseErrors,
+        callbackErrors,
+        ...(callbackErrorTail ? { callbackErrorTail: callbackErrorTail.trim() } : {})
       })
     }
-    // Windows 命名管道下 'exit' 可能早于最后一批 stdout chunk 到达：等 'close' 确认 stdio
-    // 排空后再兑现 exited，避免提前判定无文本输出；同时以有界排空兜底，防止继承了 stdio
-    // 句柄的孤儿孙进程导致 exited 永不兑现。
-    child.on('exit', (code, signal) => {
-      exitCode = code
-      exitSignal = signal
+    const cancelDrain = watchRpcExit(child, ({ code, signal, drainTimedOut, error }) => {
+      settle(code, signal, drainTimedOut, error && String(error))
+    })
+    // exit 即停空转监测，允许最后一批管道数据在 close 前进入解析器。
+    child.once('exit', (code, signal) => {
       finishIdleMonitor('settled')
       if (detached) {
-        settle(code, signal)
-        return
+        cancelDrain()
+        settle(code, signal, false)
       }
-      if (!settledExit && !drainTimer) {
-        drainTimer = setTimeout(() => settle(exitCode, exitSignal), 1000)
-        drainTimer.unref?.()
-      }
-    })
-    child.on('close', (code, signal) => {
-      settle(code ?? exitCode, signal ?? exitSignal)
-    })
-    child.on('error', (err) => {
-      settle(-1, null, String(err))
     })
   })
 

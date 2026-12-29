@@ -1,7 +1,11 @@
 import { isAgentDeckMcpToolName } from '../../mcp-delegation-server'
+import type { PermissionRequest } from '../../../shared/contracts'
 import { isJsonObject } from '../cli-common'
+import { bindPermissionConnection } from '../permission-connection'
 import { runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from '../zcode-protocol'
 import { handleZcodeSessionEvent } from './events-session'
+import { createZcodeOpenPermissions } from './open-permissions'
+import { mapZcodePermissionOptions, resolveZcodePermissionReply, zcodeAutoAllowResponse } from './turn'
 import { parseZcodeContextUsage } from './usage'
 import type { ZcodeTurnContext } from './types'
 
@@ -11,11 +15,19 @@ const asString = zcodeString
 export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
   const { bg, config, context, monitor, turn } = ctx
   const { conn } = config
+  // 连接级许可身份：本 app-server 连接稳定不复用的 connectionId + 真实关闭即 abort 的撤销信号，
+  // 以及同号原生请求的单回包闸门（替换作废旧槽、闭连后迟到回复静默丢弃）
+  const permission = bindPermissionConnection(conn)
+  // 回合维度的在途卡追踪：回合段收尾/切回合/用户停止时撤卡（abort 信号 + 停发回包，不伪造协议帧）
+  const openPermissions = createZcodeOpenPermissions(permission)
+  ctx.revokeOpenPermissions = (reason?: unknown) => openPermissions.revokeAll(reason)
 
   return conn.onMessage((m) => {
     // 连接层合成的进程退出通知：回合仍在途时以错误收尾（lastTurnEnd 已置则本就无人在等）
     if (m.method === 'zcode.exit') {
       const exitError = `zcode app-server 进程退出${zcodeRecord(m.params).code != null ? ` (code ${zcodeRecord(m.params).code})` : ''}${zcodeRecord(m.params).stderr ? `：${String(zcodeRecord(m.params).stderr).slice(0, 300)}` : ''}`
+      // 连接已真实终结：在途权限请求立即撤销（requestSignal abort），迟到回复停发
+      permission.close(exitError)
       // 等待手动压缩终态的调用方不能永远挂着：进程退出即失败收场
       context.wakeCompactWaiter({ ok: false, error: exitError })
       if (turn.lastTurnEnd && turn.logicalOpen) {
@@ -28,6 +40,18 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       }
       return
     }
+    const envelope = zcodeRecord(m.params)
+    const owner = turn.sessionIdHolder.value
+    const asksPermission = m.method === 'interaction/requestPermission'
+    const requestTurn = asString(envelope.turnId)
+    // 旧版事件不带 sessionId。显式给出的会话或回合必须与当前连接一致。
+    const foreign = envelope.sessionId !== undefined && envelope.sessionId !== owner
+    if (foreign || (asksPermission && (!owner || turn.permissionsStopped || !turn.logicalOpen ||
+        turn.swallowingStaleTurnEnd || turn.isClosedTurn(requestTurn) ||
+        (requestTurn && turn.liveTurnId && requestTurn !== turn.liveTurnId)))) {
+      if (asksPermission && m.id !== undefined) conn.respond(m.id, { decision: 'deny' })
+      return
+    }
     // 服务端 → 客户端 请求（有归属的协议控制帧）
     if (m.method === 'session/requestRuntimePreferences' && m.id !== undefined) {
       monitor.noteTurnActivity('attributed-message', m.method)
@@ -35,7 +59,7 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       conn.respond(m.id, runtimePreferences())
       return
     }
-    if (m.method && m.id !== undefined && String(m.id).startsWith('server-')) {
+    if (!asksPermission && m.method && m.id !== undefined && String(m.id).startsWith('server-')) {
       // 通用未知 server-* 控制请求仅作协议应答，不视为有归属回合进展证据（I03/I05）
       conn.respond(m.id, {})
       return
@@ -116,49 +140,62 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       monitor.noteTurnActivity('attributed-message', 'interaction/requestPermission')
       turn.channel()?.onTurnActivity?.('interaction/requestPermission')
       const p = zcodeRecord(m.params)
-      const options: Array<{ optionId: string; name: string; description?: string; response: { decision: string } }> =
-        (isJsonObject(p) && Array.isArray(p.options) ? p.options : []).filter(isJsonObject).map((o) => ({
-          optionId: String(o.optionId ?? ''),
-          name: String(o.name ?? o.kind ?? ''),
-          description: typeof o.description === 'string' ? o.description : undefined,
-          response: zcodeRecord(o.response) as { decision: string }
-        }))
-      const req = {
-        requestId: m.id,
+      // 只按原生 response.decision/scope 的确定形态构建可信发布选项；同号请求登记回包槽，
+      // 原始 id 值与类型原样保留（回包按 id 对应），连接身份与撤销信号随请求下发
+      const reqId = m.id
+      const mapped = mapZcodePermissionOptions(isJsonObject(p) && Array.isArray(p.options) ? p.options : [])
+      const slot = permission.acquire(reqId)
+      openPermissions.track(reqId)
+      const settled = () => openPermissions.settle(reqId)
+      const req: PermissionRequest = {
+        requestId: reqId,
+        connectionId: permission.connectionId,
+        connectionSignal: slot.requestSignal,
         toolName: String(p.toolName ?? ''),
         reason: String(p.reason ?? ''),
         riskLevel: String(p.riskLevel ?? ''),
         input: p.input,
-        options
+        options: mapped.published
       }
-      const reqId = m.id
       if (isAgentDeckMcpToolName(req.toolName)) {
         // AgentDeck 内部协作 MCP 工具自动放行，避免非 yolo 模式下领队派单/审核触发人工权限确认
-        conn.respond(m.id, options.find((o) => o.response.decision === 'allow')?.response ?? { decision: 'allow' })
+        // （只落到一次性 allow 选项，绝不升级 always）
+        slot.reply(() => {
+          settled()
+          conn.respond(reqId, zcodeAutoAllowResponse(mapped))
+        })
         turn.emit({ kind: 'status', text: `permission:auto-allowed: ${req.toolName} (AgentDeck)` })
         return
       }
-      if (turn.channel()?.onPermission) {
+      const handler = turn.channel()?.onPermission
+      if (handler) {
         turn.emit({
           kind: 'status',
           text: `权限请求: ${req.toolName} (${req.riskLevel})`
         })
-        turn.channel()!
-          .onPermission!(req)
+        Promise.resolve().then(() => handler(req))
           .then((choice) => {
-            // An option id must never override a denial, including broker timeouts.
-            const chosen = options.find((option) => option.response.decision === choice.decision
-              && (choice.optionId === undefined || option.optionId === choice.optionId))
-            const response = chosen?.response ?? { decision: 'deny' }
-            conn.respond(reqId, response)
-            turn.emit({ kind: 'status', text: `权限已${response.decision === 'deny' ? '拒绝' : '放行'}: ${req.toolName}` })
+            // 能力二次核对后回包：always 需显式决策且作用域精准命中，普通 allow 绝不选中
+            // always 选项；命中则按协议原样回传原生 response 对象，未命中安全拒绝。
+            const { response, matched } = resolveZcodePermissionReply(mapped, choice)
+            if (!slot.reply(() => { settled(); conn.respond(reqId, response) })) return
+            // 放行决策未命中任何可信选项（错 ID/作用域错配/普通 allow 指向 always）时按拒绝收场并说明原因
+            const unmatchedAllow = response.decision === 'deny' && !matched && choice.decision !== 'deny'
+            turn.emit({ kind: 'status', text: `权限已${response.decision === 'deny' || response.decision === 'reject' ? '拒绝' : '放行'}${unmatchedAllow ? '（决策未命中任何可放行选项）' : ''}: ${req.toolName}` })
           })
           .catch(() => {
-            conn.respond(reqId, { decision: 'deny' })
+            slot.reply(() => { settled(); conn.respond(reqId, { decision: 'deny' }) })
           })
       } else {
-        // 无处理器（yolo 语义）自动放行
-        conn.respond(m.id, options.find((o) => o.response.decision === 'allow')?.response ?? { decision: 'allow' })
+        if (config.mode !== 'yolo') {
+          slot.reply(() => { settled(); conn.respond(reqId, { decision: 'deny' }) })
+          return
+        }
+        // 仅显式 yolo 可使用一次性放行选项。
+        slot.reply(() => {
+          settled()
+          conn.respond(reqId, zcodeAutoAllowResponse(mapped))
+        })
         turn.emit({ kind: 'status', text: `permission:auto-allowed: ${req.toolName}` })
       }
       return

@@ -1,7 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
+import { fmtDuration, fmtTime, fmtTokens } from '../api'
+import { useUsageSummary, type UsageRange as Range } from '../hooks/useUsageSummary'
+import { UsageBreakdown } from './usage/UsageBreakdown'
+import { EndActivity } from './usage/EndActivity'
 import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users } from 'lucide-react'
 import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
 
@@ -16,16 +19,8 @@ const BACKEND_HUES = [
   'var(--backend-hue-7)'
 ]
 
-type Range = 'today' | '7d' | '30d' | 'all'
-
 const RANGE_ITEMS: ReadonlyArray<Readonly<[Range, string]>> = [['today', '今天'], ['7d', '近 7 天'], ['30d', '近 30 天'], ['all', '全部']]
 const RANGE_LABEL: Record<Range, string> = { today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部' }
-
-/** 一份成功快照连同它自己的范围——范围是快照的属性，不是页面的当前选择 */
-interface UsageSnapshot {
-  range: Range
-  summary: AnalyticsSummary
-}
 
 interface TrendBucket {
   key: string
@@ -233,7 +228,7 @@ const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendB
   return <div className="us-chart" onMouseLeave={() => setHoveredIdx(null)}>
     <div className="us-chart-head">
       <div className="us-chart-title">
-        <span className="us-chart-name">消耗趋势</span>
+        <span className="us-chart-name" title="趋势按整任务用量归属到结束时刻（缺结束时间按开始 / 创建时间）">消耗趋势</span>
         <span className="us-legend">
           <i className="us-dot us-dot-total" />总消耗
           {hasOutputSeries ? <><i className="us-dot us-dot-out" />输出</> : null}
@@ -320,45 +315,7 @@ export function UsageView() {
   const [range, setRange] = useState<Range>('today')
   // 数值与图表一律从这份快照读，范围也随它一起存：切范围时旧快照仍按旧范围展示，
   // 不会被当前选中的范围重新贴标签或重新分桶。
-  const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const requestSeq = useRef(0)
-  const refresh = useCallback(async (opts?: { silent?: boolean }) => {
-    const request = ++requestSeq.current
-    const requested = range
-    const now = new Date()
-    const since = range === 'all'
-      ? undefined
-      : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (range === 'today' ? 0 : range === '7d' ? 6 : 29)).getTime()
-    if (!opts?.silent) setLoading(true)
-    try {
-      const next = await bridge.analytics.summary({ since })
-      if (request !== requestSeq.current) return
-      setSnapshot({ range: requested, summary: next })
-      setError(null)
-    } catch (cause) {
-      if (request === requestSeq.current) setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      if (request === requestSeq.current && !opts?.silent) setLoading(false)
-    }
-  }, [range])
-  useEffect(() => {
-    void refresh()
-    let debounceTimer: ReturnType<typeof setTimeout> | undefined
-    const scheduleSilentRefresh = () => {
-      if (debounceTimer) clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(() => { void refresh({ silent: true }) }, 400)
-    }
-    const offUpdated = bridge.tasks.onUpdated(scheduleSilentRefresh)
-    const offDeleted = bridge.tasks.onDeleted?.(scheduleSilentRefresh)
-    return () => {
-      requestSeq.current++
-      if (debounceTimer) clearTimeout(debounceTimer)
-      offUpdated()
-      offDeleted?.()
-    }
-  }, [refresh])
+  const { snapshot, loading, error, refresh } = useUsageSummary(range)
 
   // 图表桶用快照自己的范围与 until（不是当前选中范围、也不是渲染时刻）：
   // 它必须在早退分支之前求值——React 要求每次渲染的 hooks 数量一致
@@ -493,6 +450,12 @@ export function UsageView() {
           ? <TrendChart buckets={trend} peak={trendPeak} />
           : <div className="us-trend-empty">「{RANGE_LABEL[scope]}」没有消耗记录{scope === 'all' ? '。' : '，切到更大范围看看。'}</div>}
       </section>
+
+      {/* 消耗构成（⑭⑰）：费用实报覆盖率 / API 等价估算 / 缓存命中率 / 五类互斥分项 / 按模型堆叠；无明细或旧快照时整段缺省 */}
+      <UsageBreakdown totals={total} pricing={summary.pricing} />
+
+      {/* 任务结束活跃度（⑱）：周一~周日 × 24 小时热力图，只读 endedByHour，与上方 Token 趋势分开；空数据 / 旧快照整段缺省 */}
+      <EndActivity endedByHour={summary.endedByHour} />
 
       <div className="us-grid">
         <section className="us-panel">

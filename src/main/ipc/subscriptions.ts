@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
 import fs from 'node:fs'
-import type { QuotaAlertTiers, SubscriptionProvider } from '../../shared/subscriptions'
+import type { QuotaAlert, QuotaAlertTiers, SubscriptionProvider } from '../../shared/subscriptions'
 import { cloneDefaultQuotaAlertTiers, isValidQuotaAlertTiers } from '../../shared/subscriptions'
 import { assertKeys, parseId, record } from '../ipc-validation'
 import { SubscriptionManager } from '../subscriptions'
@@ -56,20 +56,22 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
   const manager = ctx.subscriptions ?? createElectronSubscriptionManager()
 
   let timer: NodeJS.Timeout | undefined
-  const syncTimer = () => {
-    if (manager.list().length && !timer) {
+  const syncTimer = (count: number) => {
+    if (count && !timer) {
       timer = setInterval(() => { void manager.refreshQuota().catch(() => {}) }, AUTO_REFRESH_INTERVAL_MS)
       timer.unref()
-    } else if (!manager.list().length && timer) { clearInterval(timer); timer = undefined }
+    } else if (!count && timer) { clearInterval(timer); timer = undefined }
   }
-  manager.setObserver((alerts) => {
-    syncTimer()
+  // 批量刷新直接复用管理器的最终视图，配置变动也仅发现一次本机账户。
+  const publish = (alerts: QuotaAlert[], accounts = manager.list()) => {
+    syncTimer(accounts.length)
+    const snapshot = { accounts, threshold: manager.getQuotaThreshold(), alertTiers: manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers(), alerts }
     for (const window of BrowserWindow.getAllWindows()) {
-      if (window.isDestroyed()) continue
-      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alertTiers: manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers(), alerts })
+      if (!window.isDestroyed() && !window.webContents.isDestroyed?.()) window.webContents.send('subscriptions:updated', snapshot)
     }
-  })
-  syncTimer()
+  }
+  manager.setObserver(publish)
+  syncTimer(manager.list().length)
   ipcMain.handle('subscriptions:threshold-get', () => manager.getQuotaThreshold())
   ipcMain.handle('subscriptions:threshold-set', (_e, value: unknown) => manager.setQuotaThreshold(value as number))
   ipcMain.handle('subscriptions:alert-tiers-get', () => manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers())
@@ -78,7 +80,7 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
     return manager.setAlertTiers?.(value as QuotaAlertTiers) ?? cloneDefaultQuotaAlertTiers()
   })
   ipcMain.handle('subscriptions:list', () => manager.list())
-  ipcMain.handle('subscriptions:scan-local', () => { const result = manager.scanLocal(); syncTimer(); return result })
+  ipcMain.handle('subscriptions:scan-local', () => { const result = manager.scanLocal(); publish([], result.accounts); return result })
   ipcMain.handle('subscriptions:refresh-quota', (_e, accountId?: unknown) => {
     const id = accountId === undefined ? undefined : parseId(accountId, 'accountId')
     return manager.refreshQuota(id)
@@ -133,11 +135,7 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
   })
   ipcMain.handle('subscriptions:remove', (_e, accountId: unknown) => {
     const result = manager.remove(parseId(accountId, 'accountId'))
-    syncTimer()
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (window.isDestroyed()) continue
-      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alertTiers: manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers(), alerts: [] })
-    }
+    publish([])
     return result
   })
   ipcMain.handle('subscriptions:probe-preset', (_e, presetId: unknown) => {

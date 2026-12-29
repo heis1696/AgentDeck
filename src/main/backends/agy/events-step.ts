@@ -28,6 +28,7 @@ function handleAgentResponseStep(ctx: AgyTurnContext, su: JsonObject, stepIndex:
     steps.agentStepTexts.set(key, (steps.agentStepTexts.get(key) ?? '') + delta)
     settlement.emit({ kind: 'text', text: delta })
   }
+  if (settlement.settled) return
   if (state === 'DONE' && isJsonObject(su.usage)) {
     const stepUsage = extractStepUsage(su.usage)
     if (stepUsage) {
@@ -66,6 +67,7 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
     const edit = parseEditMeta(name, rawArgs)
     if (stepIndex !== undefined) steps.startedTools.set(stepIndex, { name, edit })
     settlement.emit(toolEvent('started', name, { args: rawArgs.slice(0, 200), toolId: stepIndex === undefined ? '' : String(stepIndex) }, edit))
+    if (settlement.settled) return
   }
 
   if (!isTerminal && stepIndex !== undefined && !steps.completedTools.has(stepIndex)) {
@@ -101,6 +103,7 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
       { ok, preview, toolId: stepIndex === undefined ? '' : String(stepIndex), ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}) },
       edit
     ))
+    if (settlement.settled) return
     // 后台启动信号登记（agy 对这些工具会在进程内等回调完成才发 result）：
     // invoke_subagent 子代理 / schedule 定时器 / run_workflow 工作流 /
     // run_command 异步后台命令（若流式协议直接返回后台提示文案亦兼容登记）
@@ -125,7 +128,6 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
 
 export function handleAgyStepUpdate(ctx: AgyTurnContext, j: JsonObject): void {
   const su = jsonObject(j.step_update)
-  if (!ctx.settlement.sessionId) ctx.settlement.noteSessionId(jsonString(su.conversation_id))
   const stepIndex = jsonNumber(su.step_index)
   const stepType = jsonString(su.step_type)
   const state = jsonString(su.state).toUpperCase()

@@ -3,7 +3,9 @@ import { createHash } from 'node:crypto'
 import type { TaskStore } from '../store'
 import type { Task } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
-import type { PermissionBroker } from '../permission-broker'
+import type { PermissionBroker, PermissionScope } from '../permission-broker'
+import { permissionAction, type PermissionDecision } from '../../shared/permission-protocol'
+import { permissionFingerprint } from '../permission-validation'
 
 const identity = (owner: Task['executionOwner']) => owner && [owner.pid, owner.instance, owner.token]
 
@@ -30,11 +32,11 @@ export function permissionWorkVersion(task: Task, host: PolicyContext, claim: un
 }
 
 /** Last synchronous gate before returning the answer to the provider callback. */
-export function permissionFinalDecision<T extends { decision: 'allow' | 'deny' }>(
-  result: T, expected: string, current: () => string, request: unknown, snapshot: string
+export function permissionFinalDecision<T extends PermissionDecision>(
+  result: T, expected: string, current: () => string, request: PermissionRequest, snapshot: string
 ): T | { decision: 'deny' } {
   try {
-    if (result.decision === 'allow' && (current() !== expected || JSON.stringify(request) !== snapshot)) return { decision: 'deny' }
+    if (result.decision !== 'deny' && (current() !== expected || permissionFingerprint(request) !== snapshot)) return { decision: 'deny' }
     return result
   } catch { return { decision: 'deny' } }
 }
@@ -42,7 +44,7 @@ export function permissionFinalDecision<T extends { decision: 'allow' | 'deny' }
 export interface PermissionPorts {
   getTask(id: string): Task | undefined
   host(task: Task): PolicyContext | undefined
-  claim(id: string): unknown
+  claim(id: string): { runId: string } | undefined
   options(): unknown
   broker: PermissionBroker
   begin(id: string, req: PermissionRequest): void
@@ -90,16 +92,28 @@ export function isReadOnlyPermission(req: PermissionRequest): boolean {
   return ['Read', 'Glob', 'Grep', 'read_file', 'list_directory', 'search_files'].includes(req.toolName)
 }
 
-export function askExternalPermission(id: string, req: PermissionRequest, ports: PermissionPorts): Promise<{ optionId?: string; decision: 'allow' | 'deny' }> {
+export function automaticPermission(req: PermissionRequest): PermissionDecision {
+  const option = req.options.find(item => permissionAction(item) === 'allow')
+  if (option) return { decision: 'allow', optionId: option.optionId }
+  return req.options.length ? { decision: 'deny' } : { decision: 'allow' }
+}
+
+export function askExternalPermission(id: string, req: PermissionRequest, ports: PermissionPorts,
+  scope?: PermissionScope): Promise<PermissionDecision> {
   const policy = permissionPolicy(id, ports)
   // DSH exposes a free-form ACP title, not an authoritative tool identity.
   if (policy.version === 'denied' || (policy.readOnly && (ports.getTask(id)?.backend === 'dsh' || !isReadOnlyPermission(req)))) return Promise.resolve({ decision: 'deny' })
+  const runId = ports.claim(id)?.runId ?? ports.getTask(id)?.runId ?? ''
+  if (scope && scope.runId !== runId) return Promise.resolve({ decision: 'deny' })
+  const connectionSignal = req.connectionSignal
   let snapshot: string
-  try { snapshot = JSON.stringify(req) } catch { return Promise.resolve({ decision: 'deny' }) }
+  try { snapshot = permissionFingerprint(req) } catch { return Promise.resolve({ decision: 'deny' }) }
   ports.begin(id, req)
-  return ports.broker.ask(id, { ...req, workVersion: policy.version }, policy.version)
-    .then((result) => permissionFinalDecision(result, policy.version, () => permissionPolicy(id, ports).version, req, snapshot))
+  return ports.broker.ask(id, req, policy.version, scope ?? { runId, turnId: '', source: 'internal' })
     .finally(() => ports.end(id, req))
+    .then((result) => permissionFinalDecision(result, policy.version, () =>
+      scope?.signal?.aborted || connectionSignal?.aborted || req.connectionSignal !== connectionSignal
+        ? 'denied' : permissionPolicy(id, ports).version, req, snapshot))
 }
 
 /** A task push only refreshes permissions for that task and its descendants. */
@@ -118,7 +132,8 @@ export function permissionDependsOn(id: string, changed: string, getTask: (id: s
 /** Only a user's actual answer counts. Replacement, expiry and stale tokens
  * are not denials. Never store approval arguments in the relay record. */
 export function recordRelayPermission(store: TaskStore, id: string, req: PermissionRequest,
-  decision: 'allow' | 'deny', push: (id: string) => void) {
+  decision: PermissionDecision['decision'], push: (id: string) => void) {
+  if (decision === 'answer' || decision === 'leave') return
   const actor = store.get(id)
   if (!actor || actor.status !== 'running' || actor.goalId || (!actor.relayProgress && !actor.parentTaskId)) return
   const changed = store.transaction(tx => {
@@ -137,8 +152,8 @@ export function recordRelayPermission(store: TaskStore, id: string, req: Permiss
       root.relayProgress.requirementVersion, actor.workdir, req.toolName, req.input
     ])).digest('hex')
     const repeated = root.relayGuard?.fingerprint === fingerprint
-    if (decision === 'allow' && !repeated) return
-    const relayGuard: Task['relayGuard'] = decision === 'allow' ? undefined : {
+    if (decision !== 'deny' && !repeated) return
+    const relayGuard: Task['relayGuard'] = decision !== 'deny' ? undefined : {
       fingerprint, decision: repeated ? 'pause' : 'continue',
       reason: repeated ? '同一操作再次被拒绝，已暂停施工。请调整方案或重新确认权限。' : '用户拒绝了该操作，不能用新会话绕过审批。'
     }

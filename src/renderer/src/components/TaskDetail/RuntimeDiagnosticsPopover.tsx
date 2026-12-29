@@ -18,6 +18,7 @@ import type { InnerCouncilRecord } from '../../../../shared/inner-council'
 import { taskRuntimeDiagnostics } from '../../api'
 import { isParkedQueued, isSuspendedRunning, suspendedDetailLabel } from '../../labels'
 import { ui } from '../../ui/interaction-center'
+import { useRuntimeChildren } from '../../hooks/useRuntimeStatus'
 import type { ResolvedRunRailStage, RunRailActivity } from './useRunRailInfo'
 
 const POLL_INTERVAL_MS = 3000
@@ -73,7 +74,7 @@ export function RuntimeDiagnosticsPopover({
   now,
   agentName,
   currentActivity,
-  activeChildren,
+  activeChildren: children,
   focusedCouncils = [],
   runningCouncil,
   focusedConsults = [],
@@ -87,6 +88,7 @@ export function RuntimeDiagnosticsPopover({
   pinConsultSplit,
   onClose
 }: RuntimeDiagnosticsPopoverProps) {
+  const activeChildren = useRuntimeChildren(children)
   const [diagnostics, setDiagnostics] = useState<TaskRuntimeDiagnostics | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const seqRef = useRef(0)
@@ -315,8 +317,26 @@ export function RuntimeDiagnosticsPopover({
     && onCompleteBgWait
   )
 
+  const diagChildren = matchedDiag?.activeChildren?.length
+    ? matchedDiag.activeChildren.map((child) => {
+      const rt = activeChildren.find((item) => item.id === child.id)?.runtimeStatus
+      return rt ? { ...child, phaseLabel: rt.label, phaseSince: rt.since } : child
+    })
+    : activeChildren.map((child) => ({
+      id: child.id,
+      title: child.title,
+      status: child.status,
+      kind: 'worker' as const,
+      ...(child.runtimeStatus?.label ? { phaseLabel: child.runtimeStatus.label } : {}),
+      ...(child.runtimeStatus?.since ? { phaseSince: child.runtimeStatus.since } : {})
+    }))
+
   const handleCopyDiagnostics = async () => {
-    const effectiveDiag: TaskRuntimeDiagnostics = matchedDiag ?? {
+    const effectiveDiag: TaskRuntimeDiagnostics = matchedDiag ? {
+      ...matchedDiag,
+      ...(focusedTask.runtimeStatus ? { runtimeStatus: focusedTask.runtimeStatus } : {}),
+      activeChildren: matchedDiag.activeChildren.length ? diagChildren : []
+    } : {
       taskId: focusedTask.id,
       status: focusedTask.status,
       ...(focusedTask.runId ? { runId: focusedTask.runId } : {}),
@@ -369,17 +389,6 @@ export function RuntimeDiagnosticsPopover({
       ...(activeDetail ? { detail: activeDetail } : {}),
       startedAt: effectiveRt?.since ?? stage.since
     }]
-
-  const diagChildren = matchedDiag?.activeChildren?.length
-    ? matchedDiag.activeChildren
-    : activeChildren.map((child) => ({
-      id: child.id,
-      title: child.title,
-      status: child.status,
-      kind: 'worker' as const,
-      ...(child.runtimeStatus?.label ? { phaseLabel: child.runtimeStatus.label } : {}),
-      ...(child.runtimeStatus?.since ? { phaseSince: child.runtimeStatus.since } : {})
-    }))
 
   const watchdogMetric = (() => {
     if (matchedDiag?.watchdog) {

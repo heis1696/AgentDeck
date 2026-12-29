@@ -1,0 +1,48 @@
+{
+  "taskId": "task-golden",
+  "privateFields": {
+    "requestId": "provider-only",
+    "connectionId": "connection-only",
+    "workVersion": "version-only"
+  },
+  "offer": {"toolName": "read", "reason": "review", "riskLevel": "low", "input": {"path": "notes.txt"}},
+  "cases": [
+    {
+      "name": "allow once strips provider metadata",
+      "options": [{"optionId": "one", "name": "Read", "response": {"decision": "allow", "extra": "private"}, "native": "private"}],
+      "published": [{"optionId": "one", "name": "Read", "response": {"decision": "allow"}}],
+      "click": "one",
+      "decision": {"decision": "allow", "optionId": "one"}
+    },
+    {
+      "name": "plan approval carries the exact digest and version",
+      "options": [{"optionId": "plan", "name": "Approve", "response": {"decision": "approve_plan"}, "capability": {"decision": "approve_plan", "digest": "plan-a", "version": "7", "summary": "review only"}}],
+      "published": [{"optionId": "plan", "name": "Approve", "response": {"decision": "approve_plan"}, "capability": {"decision": "approve_plan", "digest": "plan-a", "version": "7", "summary": "review only"}}],
+      "click": "plan",
+      "decision": {"decision": "approve_plan", "optionId": "plan", "digest": "plan-a", "version": "7"}
+    },
+    {
+      "name": "missing options gives the renderer a deny fallback",
+      "options": [],
+      "published": [],
+      "click": "__agentdeck_deny__",
+      "decision": {"decision": "deny", "optionId": "__agentdeck_deny__"}
+    },
+    {
+      "name": "invalidated work ignores a late reply",
+      "options": [{"optionId": "one", "name": "Read", "response": {"decision": "allow"}}],
+      "published": [{"optionId": "one", "name": "Read", "response": {"decision": "allow"}}],
+      "invalidate": true,
+      "decision": {"decision": "deny"}
+    },
+    {
+      "name": "duplicate options are denied before publication",
+      "options": [
+        {"optionId": "one", "name": "Read", "response": {"decision": "allow"}},
+        {"optionId": "one", "name": "Deny", "response": {"decision": "deny"}}
+      ],
+      "published": null,
+      "decision": {"decision": "deny"}
+    }
+  ]
+}

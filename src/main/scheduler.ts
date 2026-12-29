@@ -1,3 +1,5 @@
+import { agyParallel } from '../shared/platform-support'
+import { agySchedulingVersion } from './backends/agy/locator'
 import type { Task } from '../shared/types'
 import { relayHold } from './relay-gate'
 import { transferredWorkerIds } from './relay-safety'
@@ -96,7 +98,7 @@ export class Scheduler {
       const workers = queued.filter((task) => !!task.parentTaskId)
       const launchAvailable = (queue: Task[], worker: boolean, limit: number) => {
         while ((worker ? this.runningWorkers : this.runningNormal) < Math.max(1, limit)) {
-          const index = queue.findIndex((task) => this.canLaunchTask(task) && this.canRunAgent(task.agentId))
+          const index = queue.findIndex((task) => this.canLaunchTask(task, tasks) && this.canRunAgent(task.agentId))
           if (index < 0) break
           this.launch(queue.splice(index, 1)[0], worker)
         }
@@ -131,7 +133,18 @@ export class Scheduler {
     })
   }
 
-  private canLaunchTask(task: Task): boolean {
+  private canLaunchTask(task: Task, tasks: Task[]): boolean {
+    // 旧版/未知版本轮流使用同一目录，避免并发进程争抢会话。让槽领队仍可派发队员。
+    if (task.backend === 'agy') {
+      let parallel: boolean | undefined
+      for (const slot of this.allSlots) {
+        if (slot.yielded || slot.taskId === task.id) continue
+        const other = tasks.find(t => t.id === slot.taskId)
+        if (other?.backend !== 'agy') continue
+        parallel ??= agyParallel(process.platform, agySchedulingVersion())
+        if (!parallel || (task.sessionId && other.sessionId === task.sessionId)) return false
+      }
+    }
     const entry = this.activeSlots.get(task.id)
     // A durable requeue after a different claimed run is a replacement, not
     // another launch of the same queued record. Agent capacity still counts

@@ -3,7 +3,7 @@ import { validateMove } from '../../shared/taskflow'
 import { fileDiff, fileDiffFailure } from '../git'
 import { cleanupReportCopies, cleanupTaskRecords, pruneDeletedFamilies, reclaimDeletedWorktrees, resolveReportRoots, resolveTaskFamilies } from '../task-cleanup'
 import { deleteMeetingWithFamilies } from './meetings'
-import { parseRelayCommand, parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseRelayCommand, parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionReply, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -41,6 +41,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     return result
   })
   ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
+    ctx.checkAttentionSender?.(_e)
     const result = await ctx.runner.answerUserQuestion(parseId(taskId), parseUserQuestionSubmit(input))
     projectTasks()
     return result
@@ -161,8 +162,15 @@ export function registerTaskIpc(ctx: IpcContext) {
     projectTasks()
     return result
   })
-  ipcMain.handle('tasks:permission-respond', (_e, requestId: unknown, optionId: unknown, decision: unknown, requestToken: unknown) => ctx.runner.resolvePermission(parseId(requestId, 'requestId'), parseContent(optionId, 'optionId'), parsePermissionDecision(decision), requestToken === undefined ? undefined : parseId(requestToken, 'requestToken')))
-  ipcMain.handle('tasks:permission-pending', (_e, taskId: unknown) => ctx.runner.pendingPermissions(parseId(taskId)))
+  ipcMain.handle('tasks:permission-respond', (_e, ...args: unknown[]) => {
+    if (args.length !== 1) throw new Error('权限响应参数无效')
+    ctx.checkAttentionSender?.(_e)
+    return ctx.runner.resolvePermission(parsePermissionReply(args[0]))
+  })
+  ipcMain.handle('tasks:permission-pending', (_e, taskId: unknown) => {
+    ctx.checkAttentionSender?.(_e)
+    return ctx.runner.pendingPermissions(parseId(taskId))
+  })
   ipcMain.handle('tasks:delete', async (_e, id: unknown) => {
     const taskId = parseId(id)
     const meeting = meetingForTask(taskId)
@@ -210,7 +218,10 @@ export function registerTaskIpc(ctx: IpcContext) {
     void reclaimDeletedWorktrees(ctx, observed)
     projectTasks()
     pruneDeletedFamilies(ctx, families)
-    for (const childId of deleted) send('task:deleted', childId)
+    for (const childId of deleted) {
+      if (ctx.onTaskDeleted) ctx.onTaskDeleted(childId)
+      else send('task:deleted', childId)
+    }
     return { ok: true }
   })
   ipcMain.handle('tasks:retry', async (_e, id: unknown) => {

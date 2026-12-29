@@ -4,8 +4,9 @@ import type { UserQuestionRequest } from '../../shared/user-question'
 import type { FamilyNoteMutationResult, RelayConclusionInput } from '../../shared/family'
 import type { RelayPlanCall } from '../../shared/relay-progress'
 import type { ThinkingLevel } from '../../shared/types'
-import type { CollabProtocol, DispatchFactInput } from '../../shared/dispatch-identity'
-import type { CloneWorkerInput, TuneWorkerInput, WorkerReviewRecord, WorkerReviewSummary } from '../../shared/team-evolution'
+import type { CollabProtocol, DispatchDeliveryIdentity, DispatchFactInput } from '../../shared/dispatch-identity'
+import type { DispatchDeliveryFailure } from '../execution/child-delivery'
+import type { CloneWorkerInput, WorkerReviewRecord, WorkerReviewSummary } from '../../shared/team-evolution'
 import type {
   MemoryCategory,
   WorkspaceMemoryEntryView,
@@ -22,6 +23,21 @@ import type { LargeRepoHint } from '../git'
 import type { HostRoleKind, HostWorkspaceKind } from '../prompts/host'
 import type { ReportCopyHint, RunFeedbackState } from '../execution/feedback-store'
 import { readTextPage } from './args'
+
+export interface DispatchWorkerReceipt extends Partial<DispatchDeliveryIdentity> {
+  dispatchId?: string
+  requestSpanId?: string
+  adopted?: true
+  deduplicated?: boolean
+  warnings?: string[]
+  deliveryGuaranteed?: false
+}
+
+export type DispatchWorkerResult = DispatchWorkerReceipt & (
+  | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean }
+  | { ok: true; pending: true; accepted?: false; worker: string; status: 'preparing'; isolatedWorktree: boolean }
+  | { ok: false; error: string; accepted?: true; deliveryState?: DispatchDeliveryFailure }
+)
 
 export interface McpToolDefinition {
   name: string
@@ -134,11 +150,7 @@ export interface McpRunBinding {
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因；建单超过快答窗口
    *  （大仓冷建树）则返回 pending（已受理·建单中），建单在后台继续并照常回灌 */
   askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
-  dispatchWorker(call: DelegateCall): Promise<
-    | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean; dispatchId?: string; warnings?: string[]; adopted?: true }
-    | { ok: true; pending: true; worker: string; status: 'preparing'; isolatedWorktree: boolean; dispatchId?: string; warnings?: string[]; adopted?: true }
-    | { ok: false; error: string }
-  >
+  dispatchWorker(call: DelegateCall): Promise<DispatchWorkerResult>
   /** 追问既有子单（同单返工/追问/复审）：与 dispatchWorker 同构的同步快答——校验+异步入队，
    *  快答窗口内回启动结果，超窗回 pending（已受理·准备中），绝不阻塞撞客户端超时 */
   followupWorker?(call: { childTaskId: string; prompt: string; reason?: string; summary?: boolean; thinking?: ThinkingLevel; invalidThinking?: string }): Promise<
@@ -190,7 +202,7 @@ export interface McpRunBinding {
       workers?: Array<{ id: string; name: string; isPrototype: boolean; scope: 'prototype' | 'global' | 'workspace'; locked: boolean; summary: WorkerReviewSummary; recentRecords: WorkerReviewRecord[] }>
     }
     cloneWorker(input: CloneWorkerInput): Promise<{ ok: true; worker: AgentLike } | { ok: false; error: string }>
-    tuneWorker(input: TuneWorkerInput): Promise<{ ok: true; worker: AgentLike; revisionId: string } | { ok: false; error: string }>
+    tuneWorker(input: unknown): Promise<{ ok: true; proposalId: string; workerName: string } | { ok: false; error: string }>
     retireWorker(workerQuery: string, reason?: string): Promise<{ ok: true; retiredId: string; retiredName: string; restoredPrototypes: string[] } | { ok: false; error: string }>
     togglePrototype(prototypeQuery: string, active: boolean): Promise<{ ok: true; prototypeId: string; prototypeName: string; active: boolean } | { ok: false; error: string }>
   }

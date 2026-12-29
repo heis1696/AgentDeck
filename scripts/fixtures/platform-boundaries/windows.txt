@@ -1,0 +1,27 @@
+import * as children from 'node:child_process';
+import { win32 as windowsPath } from 'node:path';
+const { spawn: start } = children;
+const binary = `power${'shell'}.exe`;
+const options = { shell: process.env['ComSpec'] };
+start(binary, ['-NoProfile']);
+start('generic-command', [], options);
+children.exec('echo ok && pwsh -Version');
+const signalProcess = children['execFileSync'];
+signalProcess('task' + 'kill', []);
+const directory = String.raw`X:\\Fixtures\\state`;
+const joined = windowsPath.join('X:', 'Fixtures');
+const share = '\\\\fake-server\\share';
+const record = { command: 'cmd.exe /c echo smoke' };
+
+// A reference to cmd.exe, PowerShell and a drive in a comment.
+const prose = 'Run PowerShell if needed. Example: C:\\Fixtures';
+const url = 'https://example.invalid/tools/pwsh';
+const cdn = '//example.invalid/files/asset.js';
+const receivedToolNames = ['powershell', 'pwsh'];
+children.exec('echo "value && taskkill"');
+function exec(binary) { return binary; }
+exec('taskkill');
+
+import { promisify } from 'node:util';
+const launchAsync = promisify(children.execFile);
+await launchAsync('pwsh', []);

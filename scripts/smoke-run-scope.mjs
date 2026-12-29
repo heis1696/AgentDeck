@@ -233,7 +233,7 @@ try {
       return session(`s${prompts.length}`, {
         async send() {
           runner.runScopes.of(taskId, store.get(taskId).runId).memoryCreates = 2
-          throw new Error('write EPIPE')
+          throw Object.assign(new Error('write EPIPE'), { delivery: 'not_sent' })
         }
       })
     })

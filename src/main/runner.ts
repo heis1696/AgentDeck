@@ -17,9 +17,9 @@ import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessRe
 import { type BorrowCall } from '../shared/borrow'
 import { resolveConsultMode, type ConsultMode } from '../shared/consult'
 import { type FamilyMeetingLike, type FamilyNoteRunnerPort } from '../shared/family'
-import { recordRelayPermission, askExternalPermission, permissionPolicy, permissionDependsOn, type PermissionPorts } from './runner/permission-work-version'
+import { recordRelayPermission, automaticPermission, askExternalPermission, permissionPolicy, permissionDependsOn, type PermissionPorts } from './runner/permission-work-version'
 import { type DispatchLedgerMutationResult, type TaskExpectation, type TaskStore } from './store'
-import { readTurnEndReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
+import { readTurnDelivery, readTurnEndReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { ancestorBudget, type IssueCommentLike } from './delegate'
 import type { AgentLike, DelegateCall, ConsultCall, InvestigateCall } from './collab-types'
 import { buildFollowUpDispatchAnchor, buildOpenDeliveriesNotice, buildFamilyNotesDeltaBlock } from './prompts'
@@ -60,6 +60,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup, strictCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs, type WatchdogReleaseCause } from './execution/execution-kernel'
+import { runtimePublisher, stampRuntime } from './execution/runtime-push'
 import { RuntimeStatusTracker, collectTaskRuntimeDiagnostics, hydrateTaskWithRuntimeStatus, syncSuspendedWaitPhase, type TaskRuntimeDiagnostics } from './execution/runtime-status'
 import { MonitorManager, createSystemMonitorClock, type MonitorSignalPort } from './execution/monitor'
 import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
@@ -95,7 +96,7 @@ import type { FirstRunPorts } from './runner/first-run/ports'
 import { runFollowUp } from './runner/follow-up/follow-up'
 import type { FollowUpPorts } from './runner/follow-up/ports'
 import { ensureTaskIntegrationBaseline as runEnsureTaskIntegrationBaseline } from './runner/integration-baseline'
-import { isBackgroundWaitEnd, SESSION_DEAD_RE } from './runner/session-end'
+import { canRecoverDisconnect, isBackgroundWaitEnd } from './runner/session-end'
 import { resolveStaticThinking, THINKING_LABEL } from './runner/thinking'
 import type { SessionLaunch } from './runner/turn-host'
 
@@ -133,7 +134,8 @@ export const MAX_CONSULT_ROUNDS = 2
 import { classifyFailure } from './failure'
 import { canTransition } from '../shared/taskflow'
 import { Scheduler } from './scheduler'
-import { PermissionBroker } from './permission-broker'
+import { PermissionBroker, type PermissionScope } from './permission-broker'
+import type { PermissionDecision, PermissionReply, PublishedPermission } from '../shared/permission-protocol'
 import { TaskFinalizer } from './task-finalizer'
 import { Executor } from './executor'
 import { IssuePipeline, type CancelDisposition } from './pipeline/issue-pipeline'
@@ -179,7 +181,7 @@ export class TaskRunner {
   private store: TaskStore
   private backends: Map<string, AgentBackend>
   private opts: () => {
-    concurrency: number; mode: string; notify: boolean; workerConcurrency?: number
+    concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean
     turnIdleTimeoutMs?: number; permissionTimeoutMs?: number
     maxRetryAttempts?: number; retryBackoffMs?: number
     delegateMaxRounds?: number; delegateMaxTotalRounds?: number; delegateMaxDepth?: number
@@ -277,7 +279,7 @@ export class TaskRunner {
   constructor(
     store: TaskStore,
     backends: Map<string, AgentBackend>,
-    opts: () => { concurrency: number; mode: string; notify: boolean; workerConcurrency?: number },
+    opts: () => { concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean },
     onTaskChanged?: (task: Task) => void,
     ports: Partial<RunnerPorts> = {}
   ) {
@@ -289,12 +291,11 @@ export class TaskRunner {
       // 纯内存 O(1) 归属守卫（严禁在流式热路径访问 store.matches）：
       // 运行态认领由 kernel.claims 实时维护，延迟自动重试由 retryTimers 维护
       isRunActive: (id, runId) => this.kernel.claimOf(id)?.runId === runId || this.hasPendingRetry(id),
-      onChanged: (id) => queueMicrotask(() => {
-        if (!this.shuttingDown && this.runtimeStatus.get(id)) {
-          const t = this.store.get(id)
-          if (t && (t.status === 'running' || t.status === 'queued')) this.emitTaskUpdated(t)
-        }
-      })
+      onChanged: runtimePublisher((id) => {
+        if (this.shuttingDown || !this.runtimeStatus.get(id)) return
+        const task = this.store.get(id)
+        return task && this.hydrateTask(task)
+      }, (payload) => this.ports.send('task:runtime-status', payload))
     })
     const send = ports.send ?? (() => {})
     const notify = ports.notify ?? (() => {})
@@ -330,7 +331,7 @@ export class TaskRunner {
       updateIf: (taskId, expected, patch) => this.store.updateIf(taskId, expected, patch),
       claimOf: (taskId) => this.kernel.claimOf(taskId),
       note: (taskId, text) => this.note(taskId, text),
-      cancelTask: (childId) => { void this.cancel(childId) },
+      cancelTask: (childId) => this.cancel(childId),
       pushTask: (taskId) => this.pushTask(taskId),
       spawnDelegateChild: (taskId, call) => this.spawnDelegateChild(taskId, call),
       listChildTasks: (parentTaskId) => this.store.list().filter((task) => task.parentTaskId === parentTaskId),
@@ -345,7 +346,7 @@ export class TaskRunner {
       doomLoopThreshold: () => this.opts().doomLoopThreshold,
       appendEvent: (taskId, event, expected) => this.store.appendEvent(taskId, event, expected),
       pushEvent: (taskId, event) => this.pushEvent(taskId, event),
-      askPermission: (taskId, request) => this.askPermission(taskId, request),
+      askPermission: (taskId, request, scope) => this.askPermission(taskId, request, scope),
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       stopSession: (taskId) => this.kernel.sessionOf(taskId)?.stop(),
       onDoomApproved: (taskId, claim) => {
@@ -451,11 +452,11 @@ export class TaskRunner {
       },
       // runner 编排回调（业务裁决留在 runner）
       sniffDelegates: (taskId, delta) => this.delegateLedger.sniffDelegates(taskId, delta),
-      observeToolCall: (taskId, event, claim) => this.doomWindows.observeToolCall(taskId, event, claim),
+      observeToolCall: (taskId, event, claim, scope) => this.doomWindows.observeToolCall(taskId, event, claim, scope),
       pushEvent: (taskId, e) => this.pushEvent(taskId, e),
       onTaskEvent: (taskId, event) => this.ports.onTaskEvent?.(taskId, event),
       pushTask: (taskId) => this.pushTask(taskId),
-      askPermission: (taskId, req) => this.askPermission(taskId, req),
+      askPermission: (taskId, req, scope) => this.askPermission(taskId, req, scope),
       // M3/M4 可见性与后台静默裁决：观测信号、三相等待投影、唯一 MonitorManager 裁决与回合清扫统一经 BackgroundTaskObserver 收口
       onMonitorSignal: (taskId, signal, claim, stamp) => this.backgroundObserver.onMonitorSignal(taskId, signal, claim, stamp),
       onBackgroundWait: (taskId, wait, claim, stamp) => this.backgroundObserver.onAdapterBackgroundWait(taskId, wait, claim, stamp),
@@ -674,8 +675,12 @@ export class TaskRunner {
     })
     this.permissionBroker = new PermissionBroker((taskId, request) => {
       send('task:permission', { taskId, request })
-    }, () => this.opts().permissionTimeoutMs ?? 5 * 60 * 1000, (taskId) => this.workVersion(taskId), true,
-      (id, req, decision) => recordRelayPermission(store, id, req, decision, key => this.pushTask(key)))
+    }, () => this.opts().permissionTimeoutMs ?? 5 * 60 * 1000, (taskId) => this.workVersion(taskId),
+      (id, req, decision) => recordRelayPermission(store, id, req, decision, key => this.pushTask(key)),
+      (taskId) => {
+        const task = store.get(taskId)
+        if (task) this.notify(task, '等待权限审批', '请打开任务查看请求并选择允许或拒绝。')
+      })
     this.finalizer = new TaskFinalizer(store, (taskId) => this.pushTask(taskId), undefined, (taskId, outcome) => {
       void this.pipeline.settle(taskId, outcome, { actor: 'runner' })
     }, (taskId, phase, expected) => {
@@ -941,6 +946,7 @@ export class TaskRunner {
       beginClosingRunFeedbackState: (taskId, claim) => this.beginClosingRunFeedbackState(taskId, claim),
       finalizeDone: (taskId, directResult, claim) => this.finalizeDone(taskId, directResult, claim)
     }
+    this.pendingFollowUps.reconcileAfterRestart()
   }
 
   // 冻结面（§3 第 3 条）：smoke 直读的「私有」字段——smoke-lifecycle.mjs:272/316/321/360/363
@@ -999,7 +1005,7 @@ export class TaskRunner {
     this.ports.send('task:updated', this.hydrateTask(task))
   }
   hydrateTask(task: Task): Task {
-    return hydrateTaskWithRuntimeStatus(task, this.runtimeStatus, { hasPendingRetry: (id) => this.hasPendingRetry(id) })
+    return stampRuntime(hydrateTaskWithRuntimeStatus(task, this.runtimeStatus, { hasPendingRetry: (id) => this.hasPendingRetry(id) }))
   }
   getRuntimeDiagnostics(taskId: string): TaskRuntimeDiagnostics | null {
     return collectTaskRuntimeDiagnostics({
@@ -1212,12 +1218,9 @@ export class TaskRunner {
   }
 
   /** 权限确认：推给 UI，5 分钟无响应自动拒绝（领队/worker 共用）；AgentDeck 内部协作 MCP 工具自动放行 */
-  askPermission(taskId: string, req: PermissionRequest): Promise<{ optionId?: string; decision: 'allow' | 'deny' }> {
-    if (isAgentDeckMcpToolName(req.toolName)) {
-      const allowOpt = req.options.find((o) => o.response.decision === 'allow')
-      return Promise.resolve({ ...(allowOpt ? { optionId: allowOpt.optionId } : {}), decision: 'allow' })
-    }
-    return askExternalPermission(taskId, req, this.permissionPorts())
+  askPermission(taskId: string, req: PermissionRequest, scope?: PermissionScope): Promise<PermissionDecision> {
+    if (scope?.source !== 'doom' && isAgentDeckMcpToolName(req.toolName)) return Promise.resolve(automaticPermission(req))
+    return askExternalPermission(taskId, req, this.permissionPorts(), scope)
   }
   private permissionPorts(): PermissionPorts {
     return {
@@ -1232,11 +1235,13 @@ export class TaskRunner {
     return permissionPolicy(taskId, this.permissionPorts()).version
   }
   /** UI 应答权限请求 */
-  resolvePermission(requestId: string, optionId: string, decision: 'allow' | 'deny', requestToken?: string) {
-    return this.permissionBroker.resolve(requestId, optionId, decision, undefined, requestToken)
+  resolvePermission(reply: PermissionReply) {
+    if (arguments.length !== 1) return { ok: false, error: '权限响应参数无效' }
+    return this.permissionBroker.resolve(reply)
   }
 
-  pendingPermissions(taskId: string): PermissionRequest[] {
+  pendingAllPermissions() { return this.permissionBroker.pendingAll() }
+  pendingPermissions(taskId: string): PublishedPermission[] {
     return this.permissionBroker.pendingFor(taskId)
   }
 
@@ -2197,6 +2202,8 @@ export class TaskRunner {
     const transport: 'mcp' | 'prompt' = this.mcpServer.hasRun(taskId, claim.runId) ? 'mcp' : 'prompt'
     const expected = runCondition(claim)
     return new FeedbackPipeline({
+      store: this.store,
+      expected,
       runState,
       transport,
       workdir: task?.workdir,
@@ -2588,7 +2595,6 @@ export class TaskRunner {
       this.store.updateIf(claim.taskId, runCondition(claim), { suspended: undefined })
     }
   }
-
   /** 启动前要刷新的工作区规则与大仓提示。返回待等待的步骤，没有就是空表：调用方不会因此多让出一次 */
   private contextRefreshes(task: Task): Array<() => Promise<void>> {
     const steps: Array<() => Promise<void>> = []
@@ -2621,6 +2627,7 @@ export class TaskRunner {
         prompt: launch.prompt,
         workdir: this.store.backendCwd(launch.cwdTask, backend.resumeRequiresSameCwd),
         mode: this.opts().mode,
+        ...(backend.id === 'codex' && this.opts().codexControlled ? { codexControlled: true } : {}),
         model,
         thinking: launch.thinking,
         thinkingProtocol: me?.thinkingProtocol,
@@ -2777,7 +2784,7 @@ export class TaskRunner {
     }
     session = installed
     const router = this.kernel.routerOf(session)
-    if (!router) return { ok: false, response: '', error: TURN_ISOLATION_REQUIRED }
+    if (!router) return { ok: false, response: '', error: TURN_ISOLATION_REQUIRED, delivery: 'not_sent' }
     // A task owns at most one provider turn. This also prevents a delayed
     // orchestration callback from replacing the waiter for a live turn.
     const life = this.lifecycle(taskId)
@@ -2855,16 +2862,19 @@ export class TaskRunner {
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
       this.predictionRunModels.beginSend(session, claim, turn.stamp, effectiveTurnOpts?.thinking)
-      void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
+      const onSendFailure = (e: unknown) => {
         // 只有这一回合自己的失败才作废它；迟到的 reject 不得连累后继回合
         router.abandonTurn(turn.stamp.id)
         const endReason = readTurnEndReason(e)
         settleTurn(
           idleFired !== undefined
             ? turnTimeoutError(idleFired)
-            : { ok: false, response: '', error: e instanceof Error ? e.message : String(e), ...(endReason ? { endReason } : {}) }
+            : { ok: false, response: '', delivery: readTurnDelivery(e), error: e instanceof Error ? e.message : String(e), ...(endReason ? { endReason } : {}) }
         )
-      })
+      }
+      try {
+        void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch(onSendFailure)
+      } catch (e) { onSendFailure(e) }
       const result = await Promise.race([settled, timeout])
       primaryResult = result ?? { ok: false, response: '', error: '回合已失效' }
     } finally {
@@ -2887,17 +2897,15 @@ export class TaskRunner {
 
     const hadSideEffects = observedOutputOrTool
       || (!!runState && runState.runId === claim.runId && runState.mcpMutationSeq > mcpMutBefore)
-    const errText = primaryResult.error ?? ''
-    const preserveBgEnd = isBackgroundWaitEnd(primaryResult.endReason)
-    const isDisconnect = idleFired === undefined && !preserveBgEnd && (SESSION_DEAD_RE.test(errText) || errText === TURN_ISOLATION_REQUIRED)
-    const allowRecovery = effectiveTurnOpts?.allowDisconnectRecovery !== false
-    if (allowRecovery && isDisconnect && !hadSideEffects && this.isCurrentRun(claim) && !relayHold(this.store.list(), taskId)) {
+    const recover = idleFired === undefined && effectiveTurnOpts?.allowDisconnectRecovery !== false
+      && canRecoverDisconnect({ ...primaryResult, hadSideEffects })
+    if (recover && this.isCurrentRun(claim) && !relayHold(this.store.list(), taskId)) {
       const latestTask = this.store.get(taskId)
       const backend = latestTask ? this.backends.get(latestTask.backend) : undefined
       const resumeSessionId = latestTask?.sessionId || session.sessionId
       if (backend?.supportsResume && resumeSessionId) {
         // 安全单次断链自动恢复：同 Run 复用 RunFeedbackState（不重发 agentdeck.feedback 边界事件、不切重复回合）
-        this.note(taskId, '⟳ 会话连接中断（本回合无输出/工具副作用），自动重建隔离会话重试一次…', runCondition(claim))
+        this.note(taskId, '⟳ 会话连接中断（已确认本次请求未受理），自动重建隔离会话重试一次…', runCondition(claim))
         const recovered = await this.startIsolatedTurn(taskId, contentWithFamilyDelta, claim, effectiveTurnOpts)
         if (recovered.ok && familyDelta !== null) this.commitFamilyNotesVersion(taskId, familyDelta.version)
         return recovered
@@ -2912,6 +2920,7 @@ export class TaskRunner {
     return {
       ok: res.ok,
       response: res.response,
+      ...(res.delivery !== undefined ? { delivery: res.delivery } : {}),
       ...(res.delegationText !== undefined ? { delegationText: res.delegationText } : {}),
       ...(res.error !== undefined ? { error: res.error } : {}),
       ...(res.endReason !== undefined ? { endReason: res.endReason } : {})
@@ -3425,7 +3434,7 @@ export class TaskRunner {
     return this.pendingFollowUps.updatePendingFollowUp(taskId, itemId, content)
   }
 
-  removePendingFollowUp(taskId: string, itemId?: string): { ok: boolean; error?: string; code?: import('../shared/contracts').IpcResultCode } {
+  removePendingFollowUp(taskId: string, itemId?: string): import('../shared/contracts').WithdrawalResult {
     return this.pendingFollowUps.removePendingFollowUp(taskId, itemId)
   }
 

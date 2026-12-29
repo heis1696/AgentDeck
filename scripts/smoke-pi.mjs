@@ -4,7 +4,8 @@
 // 长驻双向 RPC 会话（同一进程多轮复用 / get_state / turnScoped / BackendTurnStamp 隔离）、
 // 严格 LF JSONL（U+2028/U+2029 不分帧 / CRLF 剥离）、tool_execution + edit-meta、
 // message_end 用量与实时 onContextUsage、delegationText、agent_settled + get_session_stats 兜底、
-// 旧版 agent_end 2000ms 收口、disposition:'handled'、extension_ui_request 自动取消、
+// 旧版 agent_end 2000ms 收口、disposition:'handled'、extension_ui_request 自动取消（缺回调防卡死）、
+// extension_ui select/confirm/input → 阶段5 提问卡（answer 能力、choices/原始ID/回合约束、非法与未知对话取消、notify 免应答）、
 // --append-system-prompt / --extension 隔离注入与 close() 零残留、--fork 原生分叉、
 // 存活 compact() 与离线 compactSession()、stop() 发送 abort 中止与缺失二进制降级。
 import fs from 'node:fs'
@@ -396,6 +397,58 @@ async function main() {
           continue
         }
 
+        if (text === 'UI_DIALOGS') {
+          send({ type: 'agent_start' })
+          const echoes = []
+          let dialogFinished = false
+          const finishDialogs = () => {
+            if (dialogFinished) return
+            dialogFinished = true
+            send({ type: 'message_start' })
+            send({
+              type: 'message_end',
+              message: {
+                role: 'assistant',
+                model: 'gpt-5.4',
+                content: [{ type: 'text', text: echoes.join('|') }],
+                usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0 } },
+                stopReason: 'stop'
+              }
+            })
+            send({ type: 'agent_end', willRetry: false })
+            send({ type: 'agent_settled' })
+          }
+          const dialogSteps = [
+            { req: { type: 'extension_ui_request', id: 'dg-sel', method: 'select', title: '选择下一步', options: ['写测试', '跳过'] },
+              label: (r) => 'sel:' + (r.cancelled ? 'cancelled' : String(r.value)) },
+            { req: { type: 'extension_ui_request', id: 'dg-ill', method: 'select', title: '坏选项', options: '写测试,跳过' },
+              label: (r) => 'ill:' + (r.cancelled ? 'cancelled' : 'value:' + String(r.value)) },
+            { req: { type: 'extension_ui_request', id: 'dg-cfm', method: 'confirm', title: '确认清理', message: '将删除临时文件' },
+              label: (r) => 'cfm:' + (r.cancelled ? 'cancelled' : String(r.confirmed)) },
+            { req: { type: 'extension_ui_request', id: 'dg-inp', method: 'input', title: '输入备注', placeholder: '一句话备注' },
+              label: (r) => 'inp:' + (r.cancelled ? 'cancelled' : String(r.value)) },
+            { req: { type: 'extension_ui_request', id: 'dg-unk', method: 'wizard', title: '未知对话框' },
+              label: (r) => 'unk:' + (r.cancelled ? 'cancelled' : 'other') },
+            { req: { type: 'extension_ui_request', id: 'dg-ed', method: 'editor', title: '编辑器' },
+              label: (r) => 'ed:' + (r.cancelled ? 'cancelled' : 'other') }
+          ]
+          let dialogIdx = 0
+          const nextDialog = () => {
+            const step = dialogSteps[dialogIdx++]
+            if (!step) {
+              // notify 免应答：不等待回包，等一小拍确认没有 extension_ui_response 再收尾（错误回包会触发 tripwire）
+              uiPending = (r) => { if (!dialogFinished) { echoes.push('ntf:UNEXPECTED'); finishDialogs() } }
+              send({ type: 'extension_ui_request', id: 'dg-ntf', method: 'notify', message: '仅提示' })
+              setTimeout(() => { echoes.push('ntf:none'); finishDialogs() }, 150)
+              return
+            }
+            uiPending = (r) => { echoes.push(step.label(r)); nextDialog() }
+            send(step.req)
+          }
+          nextDialog()
+          continue
+        }
+
         if (text === 'LEGACY_NO_SETTLED') {
           send({ type: 'agent_start' })
           send({ type: 'message_start' })
@@ -733,6 +786,96 @@ try {
 
   await session.send('HANDLED_CMD', { seq: 4, id: 'turn-4' })
   ok(turnEnds[3]?.r.ok === true && turnEnds[3]?.r.response === '', 'prompt disposition=handled 直接按成功空响应收口')
+
+  // === 6b. extension_ui 提问卡接线：select/confirm/input → onPermission answer，非法/未知/editor 自动取消，notify 免应答 ===
+  console.log('extension_ui 提问卡接线（阶段5 onPermission + permission-connection）：')
+  const dialogRequests = []
+  const dialogEvents = []
+  const dialogTurnEnds = []
+  const dialogSession = await backend.start({
+    prompt: 'ui-boot',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    turn: { seq: 101, id: 'turn-ui-boot' },
+    events: {
+      onEvent: (e, t) => dialogEvents.push({ e, t }),
+      onTurnEnd: (r, t) => dialogTurnEnds.push({ r, t }),
+      onPermission: async (req, t) => {
+        dialogRequests.push({ req, t })
+        if (req.toolName === 'pi:extension_ui:select') {
+          return { decision: 'answer', optionId: req.options[0].optionId, answers: { value: '写测试' } }
+        }
+        if (req.toolName === 'pi:extension_ui:confirm') {
+          return { decision: 'answer', optionId: req.options[0].optionId, answers: { confirmed: '确认' } }
+        }
+        if (req.toolName === 'pi:extension_ui:input') {
+          return { decision: 'answer', optionId: req.options[0].optionId, answers: { value: '自定义答案' } }
+        }
+        return { decision: 'deny' }
+      }
+    }
+  })
+  ok(
+    dialogSession.sessionId === 'pi-sess-001' && dialogTurnEnds[0]?.t?.id === 'turn-ui-boot',
+    '提问会话独立启动且首回合正常收口'
+  )
+  await dialogSession.send('UI_DIALOGS', { seq: 102, id: 'turn-ui-2' })
+  const dialogFinal = dialogTurnEnds.find(({ t }) => t?.id === 'turn-ui-2')?.r.response
+  ok(
+    dialogFinal === 'sel:写测试|ill:cancelled|cfm:true|inp:自定义答案|unk:cancelled|ed:cancelled|ntf:none',
+    `六类对话框按序回包且 notify 免应答 (${dialogFinal})`
+  )
+  ok(
+    dialogRequests.length === 3
+      && dialogRequests.every(({ req, t }) => req.connectionId
+        && req.options.length === 1
+        && req.options[0].response.decision === 'answer'
+        && req.options[0].capability?.decision === 'answer'
+        && req.riskLevel === 'low'
+        && t?.id === 'turn-ui-2'),
+    '仅 select/confirm/input 进提问卡：answer 能力单选项、connectionId 非空、绑定 turn-ui-2'
+  )
+  const selReq = dialogRequests.find(({ req }) => req.toolName === 'pi:extension_ui:select')?.req
+  const cfmReq = dialogRequests.find(({ req }) => req.toolName === 'pi:extension_ui:confirm')?.req
+  const inpReq = dialogRequests.find(({ req }) => req.toolName === 'pi:extension_ui:input')?.req
+  ok(
+    selReq?.requestId === 'dg-sel'
+      && JSON.stringify(selReq?.options[0].capability?.questions) === JSON.stringify([
+        { id: 'value', prompt: '选择下一步', choices: ['写测试', '跳过'] }
+      ]),
+    'select 提问卡逐字保留原始 id 与 choices，题号固定为 value'
+  )
+  ok(
+    cfmReq?.requestId === 'dg-cfm'
+      && cfmReq?.options[0].capability?.questions[0]?.id === 'confirmed'
+      && JSON.stringify(cfmReq?.options[0].capability?.questions[0]?.choices) === JSON.stringify(['确认', '取消'])
+      && String(cfmReq?.reason).includes('确认清理') && String(cfmReq?.reason).includes('将删除临时文件'),
+    'confirm 提问卡题号为 confirmed、choices 为 确认/取消，标题与正文进入 reason'
+  )
+  ok(
+    inpReq?.requestId === 'dg-inp'
+      && inpReq?.options[0].capability?.questions[0]?.id === 'value'
+      && inpReq?.options[0].capability?.questions[0]?.choices === undefined
+      && inpReq?.input?.placeholder === '一句话备注',
+    'input 提问卡为自由作答题（无 choices）且 placeholder 进入 input'
+  )
+  const dialogResponses = readLogs().filter((l) => l.kind === 'rpc_in' && l.msg.type === 'extension_ui_response')
+  const replyOf = (id) => dialogResponses.filter((l) => l.msg.id === id).map((l) => l.msg)
+  ok(
+    replyOf('dg-sel').length === 1 && replyOf('dg-sel')[0].value === '写测试' && replyOf('dg-sel')[0].cancelled === undefined
+      && replyOf('dg-ill').length === 1 && replyOf('dg-ill')[0].cancelled === true
+      && replyOf('dg-cfm').length === 1 && replyOf('dg-cfm')[0].confirmed === true
+      && replyOf('dg-inp').length === 1 && replyOf('dg-inp')[0].value === '自定义答案'
+      && replyOf('dg-unk').length === 1 && replyOf('dg-unk')[0].cancelled === true
+      && replyOf('dg-ed').length === 1 && replyOf('dg-ed')[0].cancelled === true
+      && replyOf('dg-ntf').length === 0,
+    '线面回包逐字核对：value/confirmed 原文、非法/未知/editor cancelled:true、notify 零回包'
+  )
+  ok(
+    dialogEvents.some(({ e, t }) => t?.id === 'turn-ui-2' && e.kind === 'status' && String(e.text).includes('Pi 提问')),
+    '提问卡发出轻量 status 提示'
+  )
+  await dialogSession.close()
 
   // 同一 Pi 回合可先后多次发生 503，恢复时工具消息可能先于 auto_retry_end。
   let seq = 4

@@ -1,0 +1,60 @@
+{
+  "feedback": [
+    {
+      "name": "confirmed batch deduplicates",
+      "turn": {"ok": true, "response": "done", "delivery": "accepted"},
+      "first": "accepted", "retryOk": true, "sends": 1
+    },
+    {
+      "name": "not sent can retry",
+      "turn": {"ok": false, "response": "", "delivery": "not_sent"},
+      "first": "not_sent", "retryOk": true, "sends": 2
+    },
+    {
+      "name": "explicit rejection can retry",
+      "turn": {"ok": false, "response": "", "delivery": "rejected"},
+      "first": "rejected", "retryOk": true, "sends": 2
+    },
+    {
+      "name": "no evidence requires review",
+      "turn": {"ok": false, "response": ""},
+      "first": "uncertain", "retryOk": false, "sends": 1
+    },
+    {
+      "name": "side effect prevents replay despite rejection",
+      "turn": {"ok": false, "response": "", "delivery": "rejected", "hadSideEffects": true},
+      "first": "uncertain", "retryOk": false, "sends": 1
+    },
+    {
+      "name": "accepted failure requires review",
+      "turn": {"ok": false, "response": "", "delivery": "accepted"},
+      "first": "uncertain", "retryOk": false, "sends": 1
+    }
+  ],
+  "queue": [
+    {
+      "name": "explicit error leaves a removable queued item",
+      "content": "retry after rejection",
+      "result": {"ok": false, "error": "rejected"},
+      "state": "queued",
+      "message": "rejected",
+      "withdrawal": "removed"
+    },
+    {
+      "name": "missing receipt stops automatic resend",
+      "content": "check the receipt",
+      "result": {"ok": true},
+      "state": "uncertain",
+      "message": "发送结果未知，请核实状态后手动重试",
+      "withdrawal": "uncertain"
+    },
+    {
+      "name": "lost connection keeps the item for review",
+      "content": "check before retry",
+      "throw": "connection lost",
+      "state": "uncertain",
+      "message": "connection lost",
+      "withdrawal": "uncertain"
+    }
+  ]
+}

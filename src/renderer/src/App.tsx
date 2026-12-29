@@ -47,6 +47,7 @@ import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
 import { clearTaskDraft } from './hooks/taskDrafts'
+import { useWebPreviewMaterial } from './hooks/useWebPreviewMaterial'
 import { CHAT_PALETTES, SKINS, type Issue, type Task } from '../../shared/types'
 import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
@@ -316,6 +317,8 @@ export function App() {
   }, [tasks])
   useEffect(() => bridge.tasks.onDeleted((id) => { clearTaskDraft(id); ui.closeTab(id) }), [])
   useEffect(() => bridge.tasks.onFocusTask((id) => ui.openTask(id)), [])
+  // 独立网页窗口确认后的资料回填：单订阅，追加到原任务根 id 的未发送草稿（hooks/useWebPreviewMaterial）
+  useWebPreviewMaterial()
   const postUpdateToastKey = useRef<string | null>(null)
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateInfo | null>(null)
   const [dismissedUpdate, setDismissedUpdate] = useState<DismissedUpdateRecord | null>(null)

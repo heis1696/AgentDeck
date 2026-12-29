@@ -34,7 +34,8 @@ const [
   { createAgyBackend },
   { createCodexBackend },
   { TaskStore },
-  { TaskRunner }
+  { TaskRunner },
+  sharedTypes
 ] = await Promise.all([
   bundle('src/main/backends/mcp-injection.ts', 'mcp-injection.cjs'),
   bundle('src/main/mcp-store.ts', 'mcp-store.cjs'),
@@ -42,7 +43,8 @@ const [
   bundle('src/main/backends/agy.ts', 'agy.cjs'),
   bundle('src/main/backends/codex.ts', 'codex.cjs'),
   bundle('src/main/store.ts', 'store.cjs'),
-  bundle('src/main/runner.ts', 'runner.cjs')
+  bundle('src/main/runner.ts', 'runner.cjs'),
+  bundle('src/shared/types.ts', 'shared-types.cjs')
 ])
 
 let failures = 0
@@ -275,6 +277,7 @@ process.stdin.on('end', () => {
 installShim('agy', `#!/usr/bin/env node
 const fs = require('node:fs')
 const args = process.argv.slice(2)
+if (args.includes('--version')) { console.log('agy 1.5.24'); process.exit(0) }
 let stdinText = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (c) => { stdinText += c })
@@ -487,8 +490,8 @@ console.log('3. TaskRunner 端到端闭环：')
         sessionId: 'sess_ok_1',
         turnScoped: true,
         async send() {
-          // 模拟传输层断线，触发 followUp 走 resume 重建分支（backend.start 第二次）
-          throw new Error('EPIPE: disconnected')
+          // 模拟发送前传输层可靠断线（not_sent），触发 followUp 走 resume 重建分支（backend.start 第二次）
+          throw Object.assign(new Error('EPIPE: disconnected'), { delivery: 'not_sent' })
         },
         async stop() {},
         async close() {}
@@ -628,6 +631,196 @@ console.log('3. TaskRunner 端到端闭环：')
   ok(!('extraMcpServers' in plainCall), '未配置 attachedMcpServers 时不附加 extraMcpServers 键')
 
   await runner.shutdown()
+}
+
+// 3e. 用户首条追问断线防重矩阵（仅 not_sent/rejected + 断链 + 无副作用可单次重建；严禁重放 uncertain/缺失证据/accepted/有工具）
+console.log('3e. followUp 用户首条追问断线防重矩阵（delivery 证据与副作用门禁）：')
+{
+  const guardStoreDir = path.join(tmpRoot, 'runner-guard-store')
+  const guardStore = new TaskStore(guardStoreDir)
+  const taskStats = new Map()
+  const statsOf = (taskId) => {
+    let s = taskStats.get(taskId)
+    if (!s) {
+      s = { starts: 0, resumeStarts: 0, sends: 0, startOpts: [] }
+      taskStats.set(taskId, s)
+    }
+    return s
+  }
+  const caseConfigs = new Map()
+
+  const guardBackend = {
+    id: 'sessmcp_guard',
+    label: 'SessMcpGuard',
+    supportsResume: true,
+    supportsSessionMcp: true,
+    async probe() { return { ok: true, detail: 'ok' } },
+    async start(opts) {
+      const st = statsOf(opts.taskId)
+      st.starts++
+      if (opts.resumeSessionId) st.resumeStarts++
+      st.startOpts.push(opts)
+      queueMicrotask(() => {
+        const text = opts.resumeSessionId ? 'resumed-ok' : 'first-ok'
+        opts.events.onEvent({ ts: Date.now(), kind: 'final', text }, opts.turn)
+        opts.events.onTurnEnd({ ok: true, response: text }, opts.turn)
+      })
+      return {
+        sessionId: `sess_guard_${opts.taskId}_${st.starts}`,
+        turnScoped: true,
+        async send(_content, nextTurn) {
+          st.sends++
+          const cfg = caseConfigs.get(opts.taskId)
+          if (cfg?.emitTool) {
+            opts.events.onEvent({ ts: Date.now(), kind: 'tool', text: 'write_file', data: { name: 'write_file' } }, nextTurn)
+          }
+          if (cfg?.via === 'throw') {
+            const err = new Error(cfg.error)
+            if (cfg.delivery !== undefined) err.delivery = cfg.delivery
+            throw err
+          }
+          if (cfg?.via === 'turnEnd') {
+            queueMicrotask(() => {
+              opts.events.onTurnEnd({
+                ok: false,
+                response: '',
+                error: cfg.error,
+                ...(cfg.delivery !== undefined ? { delivery: cfg.delivery } : {})
+              }, nextTurn)
+            })
+            return
+          }
+          queueMicrotask(() => {
+            opts.events.onEvent({ ts: Date.now(), kind: 'final', text: 'live-ok' }, nextTurn)
+            opts.events.onTurnEnd({ ok: true, response: 'live-ok' }, nextTurn)
+          })
+        },
+        async stop() {},
+        async close() {}
+      }
+    }
+  }
+
+  const guardTeam = [
+    {
+      id: 'ag_guard',
+      name: 'GuardMcpAgent',
+      backend: 'sessmcp_guard',
+      attachedMcpServers: ['github', 'docs']
+    }
+  ]
+
+  const guardRunner = new TaskRunner(
+    guardStore,
+    new Map([['sessmcp_guard', guardBackend]]),
+    () => ({ concurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 })
+  )
+  guardRunner.attachTeam(() => guardTeam)
+  guardRunner.attachSharedDir(() => sharedDir)
+
+  const guardCases = [
+    {
+      id: 'not_sent_throw',
+      label: 'not_sent + 断链 + 无副作用（send 抛错）允许单次重建',
+      cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: disconnected before send', emitTool: false },
+      expectRebuild: true
+    },
+    {
+      id: 'rejected_turn_end',
+      label: 'rejected + 断链 + 无副作用（BackendTurnResult）允许单次重建',
+      cfg: { via: 'turnEnd', delivery: 'rejected', error: 'EPIPE: rejected before execution', emitTool: false },
+      expectRebuild: true
+    },
+    {
+      id: 'uncertain_written_throw',
+      label: '已写出无响应（delivery=uncertain，send 抛错）禁止重发',
+      cfg: { via: 'throw', delivery: 'uncertain', error: 'EPIPE: written out without response', emitTool: false },
+      expectRebuild: false
+    },
+    {
+      id: 'missing_delivery_throw',
+      label: '缺失证据（无 delivery，send 抛错）禁止重发',
+      cfg: { via: 'throw', delivery: undefined, error: 'EPIPE: disconnected without delivery', emitTool: false },
+      expectRebuild: false
+    },
+    {
+      id: 'missing_delivery_turn_end',
+      label: '缺失证据（无 delivery，BackendTurnResult）禁止重发',
+      cfg: { via: 'turnEnd', delivery: undefined, error: 'EPIPE: disconnected without delivery', emitTool: false },
+      expectRebuild: false
+    },
+    {
+      id: 'accepted_disconnect_turn_end',
+      label: 'accepted 后断链（BackendTurnResult）禁止重发',
+      cfg: { via: 'turnEnd', delivery: 'accepted', error: 'EPIPE: disconnected after accept', emitTool: false },
+      expectRebuild: false
+    },
+    {
+      id: 'accepted_disconnect_throw',
+      label: 'accepted 后断链（send 抛错）禁止重发',
+      cfg: { via: 'throw', delivery: 'accepted', error: 'EPIPE: disconnected after accept', emitTool: false },
+      expectRebuild: false
+    },
+    {
+      id: 'not_sent_with_tool_throw',
+      label: '即使标 not_sent 有工具副作用（send 抛错）也不重发',
+      cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: disconnected after tool', emitTool: true },
+      expectRebuild: false
+    },
+    {
+      id: 'not_sent_with_tool_turn_end',
+      label: '即使标 not_sent 有工具副作用（BackendTurnResult）也不重发',
+      cfg: { via: 'turnEnd', delivery: 'not_sent', error: 'EPIPE: disconnected after tool', emitTool: true },
+      expectRebuild: false
+    },
+    {
+      id: 'not_sent_non_disconnect',
+      label: '非断链错误即使标 not_sent 也不重建',
+      cfg: { via: 'throw', delivery: 'not_sent', error: 'HTTP 400 Bad Request', emitTool: false },
+      expectRebuild: false
+    }
+  ]
+
+  for (const item of guardCases) {
+    const task = guardStore.create({
+      title: `guard_${item.id}`,
+      prompt: `首轮_${item.id}`,
+      workdir: '',
+      backend: 'sessmcp_guard',
+      agentId: 'ag_guard'
+    })
+    caseConfigs.set(task.id, item.cfg)
+    guardRunner.enqueue(task)
+    await waitForStatus(guardStore, task.id, ['done', 'failed'])
+
+    const fuRes = await guardRunner.followUp(task.id, `用户首条追问_${item.id}`, { origin: 'user', collectFinal: true })
+    const st = statsOf(task.id)
+    const finalTask = guardStore.get(task.id)
+    const events = guardStore.readEvents(task.id)
+    const userEvents = events.filter((e) => e.kind === 'user')
+    const fbEvents = events.filter((e) => sharedTypes.isFeedbackBoundaryEvent(e))
+
+    if (item.expectRebuild) {
+      ok(
+        fuRes.ok === true
+          && finalTask?.status === 'done'
+          && st.starts === 2 && st.sends === 1 && st.resumeStarts === 1
+          && st.startOpts[1]?.extraMcpServers?.length === 2
+          && userEvents.length === 2 && fbEvents.length === 0,
+        `${item.label}（starts=${st.starts}, sends=${st.sends}, resumes=${st.resumeStarts}, users=${userEvents.length}, fb=${fbEvents.length}）`
+      )
+    } else {
+      ok(
+        fuRes.ok === false
+          && finalTask?.status === 'failed'
+          && st.starts === 1 && st.sends === 1 && st.resumeStarts === 0
+          && userEvents.length === 2 && fbEvents.length === 0,
+        `${item.label}（ok=${fuRes.ok}, status=${finalTask?.status}, starts=${st.starts}, sends=${st.sends}, resumes=${st.resumeStarts}, users=${userEvents.length}, fb=${fbEvents.length}）`
+      )
+    }
+  }
+
+  await guardRunner.shutdown()
 }
 
 fs.rmSync(tmpRoot, { recursive: true, force: true })

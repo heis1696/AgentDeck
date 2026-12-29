@@ -86,11 +86,23 @@ export function quotaWindowRemaining(window: QuotaWindow): number | null {
   return quotaWindowRemainingPercent(window)
 }
 
-/** resetAt 相对当前时刻的倒计时文案（resetLabel 缺省时的兜底），已过期返回 null */
-export function formatResetCountdown(resetAt: number | undefined): string | null {
-  if (!resetAt || !Number.isFinite(resetAt)) return null
-  const totalMinutes = Math.round((resetAt - Date.now()) / 60_000)
-  if (totalMinutes <= 0) return null
+/** 判断重置时间戳是否有效（排除缺失、NaN、Infinity、非正数及超出 Date 可表示范围的值） */
+export function isValidResetTimestamp(resetAt: unknown): resetAt is number {
+  return typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > 0 && Math.abs(resetAt) <= 8.64e15
+}
+
+/** 账号列表中是否至少存在一个带有效重置时间戳的配额窗口 */
+export function hasValidResetTimestamp(accounts: readonly SubscriptionAccountView[]): boolean {
+  return accounts.some((acc) => acc.quota?.windows.some((w) => isValidResetTimestamp(w.resetAt)))
+}
+
+/** resetAt 相对当前时刻的倒计时文案（有效未来时间按实时差值计算；已过期或无效返回 null） */
+export function formatResetCountdown(resetAt: number | undefined, now = Date.now()): string | null {
+  if (!isValidResetTimestamp(resetAt) || !Number.isFinite(now)) return null
+  const diffMs = resetAt - now
+  if (diffMs <= 0) return null
+  const totalMinutes = Math.round(diffMs / 60_000)
+  if (totalMinutes <= 0) return '即将重置'
   const days = Math.floor(totalMinutes / 1440)
   const hours = Math.floor((totalMinutes % 1440) / 60)
   const minutes = totalMinutes % 60

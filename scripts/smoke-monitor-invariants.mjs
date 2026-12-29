@@ -1089,9 +1089,9 @@ try {
         async start({ prompt, resumeSessionId, events: raw, turn }) {
           let active = turn
           if (resumeSessionId) sent.push(prompt)
-          const fire = (text, ok = true, error) => {
+          const fire = (text, ok = true, error, delivery) => {
             if (ok) raw.onEvent({ ts: Date.now(), kind: 'final', text }, active)
-            raw.onTurnEnd(ok ? { ok: true, response: text } : { ok: false, response: '', error: error ?? 'turn-failed' }, active)
+            raw.onTurnEnd(ok ? { ok: true, response: text } : { ok: false, response: '', error: error ?? 'turn-failed', delivery }, active)
           }
           setTimeout(() => onTurn({ kind: resumeSessionId ? 'send' : 'start', prompt, fire, sent }), 5)
           return {
@@ -1118,7 +1118,7 @@ try {
       const env = await makeEnv(({ kind, prompt, fire }) => {
         if (kind === 'start' && prompt.includes('只读调查')) { fire('E2E_REPORT_BODY'); return }
         if (kind === 'start') { fire('<investigate to="Sub">inspect</investigate>'); return }
-        if (failFirstFeedback && prompt.includes('E2E_REPORT_BODY')) { failFirstFeedback = false; fire('', false, 'injected-send-failure'); return }
+        if (failFirstFeedback && prompt.includes('E2E_REPORT_BODY')) { failFirstFeedback = false; fire('', false, 'injected-send-failure', 'rejected'); return }
         fire('LEADER_ACK_OK')
       })
       env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
@@ -1145,6 +1145,25 @@ try {
       assert.equal(env.sent.at(-1).includes('E2E_REPORT_BODY'), true, '释放凭据后下次追问成功补送')
       assert.equal(typeof env.store.get(child.id)?.delegateDeliveredAt, 'number', '补送成功后盖送达戳')
       assert.equal(env.runner.monitorManager.get(mon.monitorId)?.delivered, true)
+      await env.runner.shutdown()
+    }
+    // 无明确拒绝时，即使会话没有返回正文，下一轮也不能自动补送。
+    {
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start') return fire(prompt.includes('只读调查') ? 'UNCERTAIN_ON_WIRE' : '<investigate to="Sub">inspect</investigate>')
+        if (prompt.includes('UNCERTAIN_ON_WIRE')) return fire('', false, 'lost-reply')
+        fire('FOLLOW_UP_ACK')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'uncertain-feedback', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('lost reply leaves unconfirmed receipt', () => env.store.get(lead.id)?.status === 'failed')
+      const child = env.store.list().find(t => t.parentTaskId === lead.id)
+      assert.ok(child)
+      assert.equal(env.store.get(lead.id).feedbackDelivery.entries[0].batches[0].state, 'uncertain')
+      assert.equal((await env.runner.followUp(lead.id, 'continue')).ok, true)
+      assert.equal(env.sent.filter(text => text.includes('UNCERTAIN_ON_WIRE')).length, 1)
+      assert.equal(env.store.get(child.id).delegateDeliveredAt, undefined)
       await env.runner.shutdown()
     }
     // 2) B1 目标换代/消失：回灌发送期间子单 runId 变化或记录被删 → confirmDelivery 拒签、绝不把旧报告盖到新运行上
@@ -1524,7 +1543,8 @@ try {
         runner.sealInvestigationTask(invChild.id)
         runner.enqueue(requeued)
         await waitUntil('manual restart child done', () => store.get(invChild.id)?.status === 'done')
-        await waitUntil('leader done', () => store.get(lead.id)?.status === 'done')
+        await waitUntil('leader done', () => store.get(lead.id)?.status === 'done', 6000,
+          () => JSON.stringify([via, store.get(lead.id)?.status, store.get(lead.id)?.error, store.readEvents(lead.id).map(e => e.text).slice(-5)]))
         assert.equal(runner.monitorManager.get(mon.monitorId).target.runId, undefined, `${via}: 人工重跑绝不得绑定到旧调查监测`)
         await runner.shutdown()
       }

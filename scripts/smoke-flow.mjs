@@ -137,7 +137,9 @@ permissionRunner.enqueue(prepareManualTaskStart(store, permissionTask.id))
 for (let i = 0; i < 100 && !permissionRunner.pendingPermissions(permissionTask.id).length; i++) await wait(20)
 const pendingPermission = permissionRunner.pendingPermissions(permissionTask.id)[0]
 ok(!!pendingPermission && permissionResult === undefined, '手动启动后工具权限仍等待独立决定')
-if (pendingPermission) permissionRunner.resolvePermission(pendingPermission.requestId, 'deny', 'deny', pendingPermission.requestToken)
+if (pendingPermission) permissionRunner.resolvePermission({
+  brokerId: pendingPermission.brokerId, requestToken: pendingPermission.requestToken, decision: { decision: 'deny', optionId: 'deny' }
+})
 await waitDone(permissionTask.id)
 ok(permissionResult?.decision === 'deny', '独立拒绝工具权限仍然生效')
 await permissionRunner.shutdown()

@@ -93,7 +93,7 @@ function makeFakeCli({ signedInEmail = null } = {}) {
 }
 
 /** 假交互式登录进程：启动后打印授权 URL；授权码落 stdin 后可脚本化换登录态/退出码 */
-function makeSpawner({ printUrl = true, onStdin } = {}) {
+function makeSpawner({ printUrl = true, onStdin, exitOnKill = true } = {}) {
   const processes = []
   return {
     processes,
@@ -111,7 +111,7 @@ function makeSpawner({ printUrl = true, onStdin } = {}) {
         },
         kill() {
           this.killed = true
-          if (!this.exited) {
+          if (exitOnKill && !this.exited) {
             this.exited = true
             handlers.onExit(this.killCode)
           }
@@ -368,6 +368,76 @@ try {
     ok(spawner.processes.length === 2 && spawner.processes[0].killed, '新的开始前先取消旧的（旧进程被 kill）')
     ok(second.state === 'awaiting_code' && second.targetEmail === 'c@x.com', '新会话正常进入 awaiting_code')
     manager.cancel(second.sessionId)
+  }
+
+  // === 8b. 切换独占跨管理器生效，终态与进程退出分别推进 ===
+  console.log('跨管理器目录独占与进程退出：')
+  {
+    const cli = makeFakeCli()
+    const spawner = makeSpawner({ exitOnKill: false })
+    const { manager } = makeManager(cli, spawner, makeTimers())
+    await manager.startSwitch('a@x.com')
+    const replacing = manager.startSwitch('b@x.com')
+    ok(spawner.processes[0].killed && cli.commands.length === 1, '同一管理器替换时先取消旧登录，等待其实际退出')
+    spawner.processes[0].handlers.onExit(-1)
+    const next = await replacing
+    ok(next.state === 'awaiting_code' && spawner.processes.length === 2, '旧登录退出后自动启动替换会话')
+    const cancelled = manager.startSwitch('c@x.com')
+    manager.dispose()
+    ok((await cancelled).state === 'cancelled', '等待旧登录退出时 dispose 立即撤销新会话')
+    spawner.processes[1].handlers.onExit(-1)
+    ok((await manager.status()).installed && spawner.processes.length === 2, '释放后不会补启动已撤销的替换会话')
+  }
+  {
+    const cli = makeFakeCli({ signedInEmail: 'a@x.com' })
+    const spawner = makeSpawner({ exitOnKill: false })
+    const timers = makeTimers()
+    const { manager } = makeManager(cli, spawner, timers)
+    const otherCli = makeFakeCli({ signedInEmail: 'other@x.com' })
+    const other = makeManager(otherCli, makeSpawner(), makeTimers()).manager
+    const view = await manager.startSwitch('b@x.com')
+    const blocked = await other.startSwitch('c@x.com')
+    await other.status()
+    ok(blocked.state === 'failed' && /使用中/.test(blocked.error) && !otherCli.commands.length, '其他管理器在授权期跳过 status 并拒绝切号')
+    const pending = manager.submitCode(view.sessionId, 'CODE')
+    timers.fire(60_000)
+    const failed = await pending
+    const proc = spawner.processes[0]
+    ok(failed.state === 'failed' && proc.killed && cli.commands.length === 2, '交换超时先失败，登录进程尚在退出时不复查 status')
+    ok((await other.startSwitch('c@x.com')).state === 'failed' && !otherCli.commands.length, '收到 kill 请求后仍保留独占')
+    proc.handlers.onExit(-1)
+    const next = await other.startSwitch('c@x.com')
+    proc.handlers.onExit(-1)
+    ok(next.state === 'awaiting_code' && (await manager.startSwitch('d@x.com')).state === 'failed', '真实退出后可切换，重复的退出回调不会释放新会话')
+    other.cancel(next.sessionId)
+  }
+  {
+    const cli = makeFakeCli({ signedInEmail: 'a@x.com' })
+    const spawner = makeSpawner()
+    const timers = makeTimers()
+    let finishStatus
+    const status = new Promise((resolve) => { finishStatus = resolve })
+    const { manager } = makeManager({ ...cli, runCommand: () => status }, spawner, timers)
+    const pending = manager.startSwitch('b@x.com')
+    manager.dispose()
+    const other = makeManager(cli, makeSpawner(), makeTimers()).manager
+    ok((await other.startSwitch('b@x.com')).state === 'failed' && !cli.commands.length, '准备阶段被取消后仍等待在途 status 退出')
+    finishStatus({ code: 0, stdout: 'Signed in as a@x.com (Google OAuth).', stderr: '' })
+    ok((await pending).state === 'cancelled' && !spawner.processes.length && !cli.commands.length, '取消后迟到的 status 不触发 logout 或 login')
+    ok((await other.status()).email === 'a@x.com', '准备阶段的进程退出后释放占用')
+  }
+  {
+    const cli = makeFakeCli()
+    const timers = makeTimers()
+    const failedSpawn = { spawnLogin: () => { throw new Error('fake spawn failed') } }
+    const { manager } = makeManager(cli, failedSpawn, timers)
+    const failed = await manager.startSwitch('b@x.com')
+    ok(failed.state === 'failed' && /fake spawn failed/.test(failed.error) && timers.pending.every((timer) => timer.cleared), '登录启动抛错后清空定时器并释放独占')
+    const spawner = makeSpawner()
+    const other = makeManager(cli, spawner, makeTimers()).manager
+    const view = await other.startSwitch('b@x.com')
+    spawner.processes[0].handlers.onExit(1)
+    ok(view.state === 'awaiting_code' && !other.cancel(view.sessionId).ok && (await manager.status()).installed, '等授权码时进程提前退出立即收尾并释放')
   }
 
   // === 9. IPC 层：注册、参数校验、运行中任务守卫、代开授权页、状态广播 ===

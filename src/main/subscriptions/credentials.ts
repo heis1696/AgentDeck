@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { SubscriptionProvider, SubscriptionSource } from '../../shared/subscriptions'
-import type { StoredAccount } from './types'
+import type { DiscoveredAccount, StoredAccount } from './types'
 import { PROVIDER_DEFAULT_LABELS } from './constants'
-import { isRecord, str, parseTimestampMs, decodeJwtPayload, stableId } from './utils'
+import { digest, isRecord, str, parseTimestampMs, decodeJwtPayload, stableId } from './utils'
 import { normalizeClaudePlan } from './quota-parsers'
 
 // ============================================================
@@ -38,7 +38,8 @@ export function parseAuthJsonContent(
   rawText: string,
   hintProvider?: SubscriptionProvider,
   sourcePath?: string,
-  source: SubscriptionSource = 'local-cli'
+  source: SubscriptionSource = 'local-cli',
+  now = Date.now()
 ): StoredAccount | null {
   let parsed: unknown
   try {
@@ -67,7 +68,7 @@ export function parseAuthJsonContent(
       accessToken,
       ...(refreshToken ? { refreshToken } : {}),
       ...(expiresAt ? { expiresAt } : {}),
-      status: expiresAt && expiresAt < Date.now() && !refreshToken ? 'expired' : 'idle'
+      status: expiresAt && expiresAt < now && !refreshToken ? 'expired' : 'idle'
     }
   }
 
@@ -77,6 +78,7 @@ export function parseAuthJsonContent(
     const accessToken = str(tokens.access_token ?? tokens.accessToken)
     if (!accessToken) return null
     const refreshToken = str(tokens.refresh_token ?? tokens.refreshToken)
+    const expiresAt = parseTimestampMs(tokens.expires_at ?? tokens.expiresAt)
     const idPayload = decodeJwtPayload(tokens.id_token)
     const authClaim = isRecord(idPayload?.['https://api.openai.com/auth']) ? idPayload['https://api.openai.com/auth'] : null
     const email = str(idPayload?.email)
@@ -94,7 +96,8 @@ export function parseAuthJsonContent(
       ...(accountId ? { accountId } : {}),
       accessToken,
       ...(refreshToken ? { refreshToken } : {}),
-      status: 'idle'
+      ...(expiresAt ? { expiresAt } : {}),
+      status: expiresAt && expiresAt < now && !refreshToken ? 'expired' : 'idle'
     }
   }
 
@@ -127,35 +130,37 @@ export function parseAuthJsonContent(
     accessToken,
     ...(refreshToken ? { refreshToken } : {}),
     ...(expiresAt ? { expiresAt } : {}),
-    status: expiresAt && expiresAt < Date.now() && !refreshToken ? 'expired' : 'idle'
+    status: expiresAt && expiresAt < now && !refreshToken ? 'expired' : 'idle'
   }
 }
 
-export function discoverLocalCredentials(homedir = os.homedir()): StoredAccount[] {
-  const discovered: StoredAccount[] = []
-  const seenIds = new Set<string>()
-  const push = (acc: StoredAccount | null) => {
-    if (!acc || seenIds.has(acc.id)) return
-    seenIds.add(acc.id)
-    discovered.push(acc)
-  }
+function fileRevision(stat: fs.Stats): string {
+  return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.birthtimeMs}`
+}
 
-  const readSafe = (filePath: string): string | null => {
+export function discoverLocalCredentials(homedir = os.homedir(), now = Date.now()): DiscoveredAccount[] {
+  const discovered: DiscoveredAccount[] = []
+  const seenIds = new Set<string>()
+  const read = (filePath: string, provider: SubscriptionProvider | undefined, source: SubscriptionSource) => {
     try {
-      if (!fs.existsSync(filePath)) return null
-      return fs.readFileSync(filePath, 'utf8')
-    } catch {
-      return null
-    }
+      const before = fs.statSync(filePath, { throwIfNoEntry: false })
+      if (!before?.isFile()) return
+      const raw = fs.readFileSync(filePath, 'utf8')
+      const revision = fileRevision(before)
+      if (revision !== fileRevision(fs.statSync(filePath))) return
+      const account = parseAuthJsonContent(raw, provider, filePath, source, now)
+      if (!account || seenIds.has(account.id)) return
+      seenIds.add(account.id)
+      // 重写原路径也结束旧代际，即使在两次发现中间切回了相同内容。
+      discovered.push({ ...account, fingerprint: digest(JSON.stringify([account.provider, source, revision, raw])) })
+    } catch { /* 外部凭据可能正在被替换，下一轮重新发现 */ }
   }
 
   const claudeCredPath = path.join(homedir, '.claude', '.credentials.json')
-  const claudeRaw = readSafe(claudeCredPath)
-  if (claudeRaw) push(parseAuthJsonContent(claudeRaw, 'claude', claudeCredPath, 'local-cli'))
+  read(claudeCredPath, 'claude', 'local-cli')
 
   const codexAuthPath = path.join(homedir, '.codex', 'auth.json')
-  const codexRaw = readSafe(codexAuthPath)
-  if (codexRaw) push(parseAuthJsonContent(codexRaw, 'codex', codexAuthPath, 'local-cli'))
+  read(codexAuthPath, 'codex', 'local-cli')
 
   const cpaDir = path.join(homedir, '.cli-proxy-api')
   try {
@@ -163,8 +168,7 @@ export function discoverLocalCredentials(homedir = os.homedir()): StoredAccount[
       const entries = fs.readdirSync(cpaDir).filter((name) => name.endsWith('.json')).sort().slice(0, 64)
       for (const name of entries) {
         const full = path.join(cpaDir, name)
-        const raw = readSafe(full)
-        if (raw) push(parseAuthJsonContent(raw, undefined, full, 'cliproxy'))
+        read(full, undefined, 'cliproxy')
       }
     }
   } catch { /* 外部目录不可读时静默跳过 */ }

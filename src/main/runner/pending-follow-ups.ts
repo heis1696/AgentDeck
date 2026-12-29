@@ -1,10 +1,15 @@
 // 待发送队列（执行完成后自动发送）与立即发送（安全中断 + 保留会话续聊）。
 // 阶段 3 安全性：停止并发送无条件守后继/转接/暂停/停止/未决外部动作/未送达更正（旧调用同守），
 // expected 调用另核 runId/requestSpanId/需求版本；pendingQuestion 未处置阻止强发；中断等待必须
-// 确认收尾（超时或 cancel warning 一律失败回插原位，绝不带未知继续投递），等待后复核问卷/后继/
+// 确认收尾（超时或 cancel warning 一律失败保留原位，绝不带未知继续投递），等待后复核问卷/后继/
 // 归属防错投（owner 清空视为正常停止不误拒）；暂停/停止只认 relayControl，显式恢复不受链上旧
-// 历史影响；「已发出」仅在发送受理成功后标记，失败回插原位。
-import { randomBytes } from 'node:crypto'
+// 历史影响；「已发出」仅在发送受理成功后标记，失败保留原位。
+import { randomBytes, randomUUID } from 'node:crypto'
+import { createExecutionOwner, processOwnerState } from '../persistence'
+import { followUpFingerprint, isUnclaimedPendingFollowUp } from '../pending-follow-up'
+import { matchesAttempt } from './follow-up/claim'
+import type { PendingAttempt } from './follow-up/state'
+import { hasVerifiedFollowUpReceipt, withdrawPendingFollowUp } from './follow-up/withdrawal'
 import { MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, type PendingFollowUp, type Task, type ThinkingLevel, type ThinkingSource } from '../../shared/types'
 import { isOfficeTask } from '../agent-sessions'
 import type { AgentBackend } from '../backends/types'
@@ -40,6 +45,7 @@ function relayPauseStopBlocked(list: readonly Task[], start: Task): boolean {
 }
 
 interface FollowUpOptions {
+  pendingAttempt?: PendingAttempt
   relay?: boolean
   origin?: 'user'
   wait?: boolean
@@ -50,7 +56,7 @@ interface FollowUpOptions {
 }
 
 export interface PendingFollowUpPorts {
-  readonly store: Pick<TaskStore, 'get' | 'list' | 'transaction'>
+  readonly store: Pick<TaskStore, 'get' | 'list' | 'transaction' | 'readEvents'>
   readonly taskScopes: Pick<TaskScopes, 'of' | 'peek'>
   readonly pipeline: Pick<IssuePipeline<Task>, 'begin' | 'end' | 'has'>
   isShuttingDown(): boolean
@@ -70,10 +76,28 @@ export interface PendingFollowUpPorts {
   ): Promise<{ ok: boolean; error?: string; warning?: string }>
 }
 
+function isQueued(item: PendingFollowUp): boolean {
+  return item.state === undefined || item.state === 'queued'
+}
+
+function canSend(task: Task, list: Task[]): boolean {
+  return !task.deliveryTransferToTaskId && task.pendingQuestion?.status !== 'pending' &&
+    !findHandoffSuccessor(list, task) && !relayPauseStopBlocked(list, task) &&
+    !awaitingVerification(list, task.id) && !hasUndeliveredGuidance(task)
+}
+
+function resetQueued(item: PendingFollowUp, lastError: string): PendingFollowUp {
+  const { id, content, createdAt, updatedAt, relay } = item
+  return {
+    id, content, createdAt, state: 'queued', lastError: lastError.slice(0, 240),
+    ...(updatedAt ? { updatedAt } : {}), ...(relay ? { relay } : {})
+  }
+}
+
 export class PendingFollowUps {
   constructor(private readonly ports: PendingFollowUpPorts) {}
 
-  /** 已被取走派发的待发送条目 id（FIFO 有界）：移除时据此区分「已自动发出」与「不存在」 */
+  /** 已受理条目 id（FIFO 有界），用于区分「已自动发出」与「不存在」。 */
   private readonly dispatchedPendingFollowUpIds = new Set<string>()
   private readonly dispatchedPendingFollowUpOrder: string[] = []
 
@@ -85,19 +109,150 @@ export class PendingFollowUps {
     return null
   }
 
-  /** 待发送条目恢复（发送失败/中断失败时回插队头原位，绝不丢用户消息）。幂等：条目已被
-   *  用户并发改动（含重新入队同 id）时不覆盖。 */
-  private restorePendingFollowUp(taskId: string, item: PendingFollowUp, index: number, lastError: string) {
-    this.ports.store.transaction((tx) => {
-      const current = tx.get(taskId)
-      if (!current) return
-      const list = current.pendingFollowUps ?? []
-      if (list.some((entry) => entry.id === item.id)) return
-      const next = list.slice()
-      next.splice(Math.min(Math.max(index, 0), next.length), 0, { ...item, lastError: lastError.slice(0, 240) })
-      tx.update(taskId, { pendingFollowUps: next })
+  private claim(task: Task, snapshot: PendingFollowUp, automatic: boolean, relay = snapshot.relay): PendingAttempt | undefined {
+    const item = {
+      ...snapshot, relay, state: 'claimed' as const, lastError: undefined,
+      attemptId: randomUUID(), owner: createExecutionOwner(), runId: undefined, receipt: undefined,
+      retryUncertain: (snapshot.state === 'uncertain' || !isUnclaimedPendingFollowUp(snapshot)) || undefined,
+      fingerprint: followUpFingerprint(task.id, { content: snapshot.content, relay })
+    }
+    const guard = (current: Task, list: Task[]) => current.runId === task.runId &&
+      (sameExecutionOwner(current.executionOwner, task.executionOwner) || (!automatic && !current.executionOwner)) &&
+      current.requestSpanId === task.requestSpanId && currentRequirementVersion(current) === currentRequirementVersion(task) &&
+      (!automatic || (current.status === 'done' && current.pendingFollowUps?.[0]?.id === snapshot.id)) && canSend(current, list)
+    const claimed = this.ports.store.transaction(tx => {
+      const current = tx.get(task.id)
+      if (!current || !guard(current, tx.list())) return false
+      const queue = current.pendingFollowUps ?? []
+      const entry = queue.find(value => value.id === snapshot.id)
+      if (!entry || (automatic && (queue[0] !== entry || !isUnclaimedPendingFollowUp(entry))) ||
+        (!automatic && !isUnclaimedPendingFollowUp(entry) && entry.state !== 'uncertain' && !isQueued(entry))) return false
+      if (entry.createdAt !== snapshot.createdAt || entry.updatedAt !== snapshot.updatedAt ||
+        entry.attemptId !== snapshot.attemptId || entry.state !== snapshot.state ||
+        followUpFingerprint(task.id, entry) !== followUpFingerprint(task.id, snapshot)) return false
+      if (queue.some(value => !isQueued(value) && value.state !== 'uncertain')) return false
+      return !!tx.update(task.id, { pendingFollowUps: queue.map(value => value === entry ? item : value) })
     })
+    if (!claimed) return
+    return { taskId: task.id, item, guard }
+  }
+
+  private startSending(attempt: PendingAttempt): boolean {
+    return this.ports.store.transaction(tx => {
+      const task = tx.get(attempt.taskId)
+      if (!task || task.status === 'running' || task.status === 'queued' || !attempt.guard(task, tx.list())) return false
+      const queue = task.pendingFollowUps ?? []
+      const item = queue.find(entry => entry.id === attempt.item.id)
+      if (!item || item.state !== 'claimed' || item.runId || item.receipt || !matchesAttempt(task.id, item, attempt)) return false
+      return !!tx.update(task.id, { pendingFollowUps: queue.map(entry => entry === item ? { ...item, state: 'sending' } : entry) })
+    })
+  }
+
+  private hasReceipt(taskId: string, item: PendingFollowUp): boolean {
+    return hasVerifiedFollowUpReceipt(this.ports.store, taskId, item)
+  }
+
+  private finish(attempt: PendingAttempt, error?: string, uncertain = false): boolean {
+    const { taskId } = attempt
+    const sent = this.ports.store.transaction(tx => {
+      const task = tx.get(taskId)
+      if (!task) return false
+      const queue = task.pendingFollowUps ?? []
+      const item = queue.find(entry => entry.id === attempt.item.id)
+      if (!item || !matchesAttempt(taskId, item, attempt)) return false
+      if (item.state === 'accepted') {
+        if (task.runId !== item.runId || !sameExecutionOwner(task.executionOwner, item.owner) ||
+          task.deliveryTransferToTaskId || !this.hasReceipt(taskId, item)) return false
+        const next = queue.filter(entry => entry !== item)
+        return !!tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
+      }
+      if (item.state !== 'claimed' && item.state !== 'sending') return false
+      const reason = error || '发送结果未知，请核实状态后手动重试'
+      const next: PendingFollowUp = item.runId || item.receipt || item.retryUncertain || uncertain || !error
+        ? { ...item, state: 'uncertain', lastError: reason.slice(0, 240) }
+        : resetQueued(item, reason)
+      tx.update(taskId, { pendingFollowUps: queue.map(entry => entry === item ? next : entry) })
+      return false
+    })
+    if (sent) this.markPendingFollowUpDispatched(attempt.item.id)
     this.ports.pushTask(taskId)
+    return sent
+  }
+
+  /** 只处理已确认退出的进程。认领与绑定 Run 同事务，未绑定时可安全恢复。 */
+  reconcileAfterRestart(): void {
+    const dispatchedAfterRestart: string[] = []
+    const recovered = this.ports.store.transaction(tx => {
+      const tasks: string[] = []
+      const list = tx.list()
+      for (const task of list) {
+        const queue = task.pendingFollowUps
+        if (!queue?.length || (task.executionOwner && processOwnerState(task.executionOwner) !== 'dead')) continue
+        const next: PendingFollowUp[] = []
+        const taskDispatched: string[] = []
+        let changed = false
+        for (const item of queue) {
+          if (isUnclaimedPendingFollowUp(item) || item.state === 'uncertain') {
+            next.push(item)
+            continue
+          }
+          const ownerState = item.owner === undefined && isQueued(item) ? 'dead' : processOwnerState(item.owner)
+          if (ownerState !== 'dead') {
+            next.push(item)
+            continue
+          }
+          changed = true
+          if (this.hasReceipt(task.id, item)) {
+            taskDispatched.push(item.id)
+            continue
+          }
+          if ((item.state === 'claimed' || item.state === 'sending') && !item.runId && !item.receipt &&
+            !item.retryUncertain && item.attemptId && item.fingerprint === followUpFingerprint(task.id, item)) {
+            next.push(resetQueued(item, '上次发送在认领运行前中断，已恢复排队'))
+          } else {
+            next.push({ ...item, state: 'uncertain', lastError: '上次发送结果未知，请核实状态后手动重试' })
+          }
+        }
+        if (changed && !tx.update(task.id, { pendingFollowUps: next.length ? next : undefined })) continue
+        dispatchedAfterRestart.push(...taskDispatched)
+        const headAfter = changed ? next[0] : queue[0]
+        if (changed || (task.status === 'done' && headAfter && isUnclaimedPendingFollowUp(headAfter) && canSend(task, list))) tasks.push(task.id)
+      }
+      return tasks
+    })
+    for (const id of dispatchedAfterRestart) this.markPendingFollowUpDispatched(id)
+    // 构造期间宿主尚未挂接 GoalController 等回调依赖，落盘同步完成，通知延后。
+    if (recovered.length) queueMicrotask(() => {
+      if (this.ports.isShuttingDown()) return
+      for (const taskId of recovered) {
+        this.ports.pushTask(taskId)
+        if (this.ports.store.get(taskId)?.status === 'done') this.maybeSchedulePendingFollowUpDrain(taskId)
+      }
+    })
+  }
+
+  private async dispatch(attempt: PendingAttempt, send: (opts: FollowUpOptions) => Promise<{ ok: boolean; error?: string }>) {
+    if (!this.startSending(attempt)) {
+      const error = '待发送消息或发送条件已变化，请刷新后重试'
+      this.finish(attempt, error)
+      return { ok: false, error }
+    }
+    let result: { ok: boolean; error?: string }
+    let threw = false
+    try {
+      result = await send({ wait: false, origin: 'user', relay: attempt.item.relay, pendingAttempt: attempt })
+    } catch (error) {
+      threw = true
+      result = { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (this.finish(attempt, result.ok ? undefined : result.error || '自动发送失败', threw)) return { ok: true }
+    return { ok: false, error: result.error || '未能确认追问受理，已停止自动重发' }
+  }
+
+  private async sendQueued(task: Task, item: PendingFollowUp) {
+    const attempt = this.claim(task, item, true)
+    if (!attempt) return { ok: false, error: '待发送消息或发送条件已变化' }
+    return this.dispatch(attempt, opts => this.ports.followUp(task.id, item.content, opts))
   }
 
   /** 将追问加入待发送队列。执行/排队中（或 failed/cancelled 等暂不自动发送的态）一律排队；
@@ -113,7 +268,7 @@ export class PendingFollowUps {
     if (task.consult) return { ok: false, error: '专项咨询会话不支持待发送追问' }
     if (!this.ports.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
     const text = content.trim()
-    // done 快路径：点击瞬间任务恰好已完成（队列空、无待答选项栏、无接力后继）→ 不排队，直接续聊；
+    // done 快路径：点击瞬间任务恰好已完成（队列空、无待答选项栏、无接力后继）→ 先落盘，直接续聊；
     // 但同样尊重暂停/停止、未决外部动作与未送达指导——受阻时不直发，入队原样保留并留痕
     let directDispatch = false
     const held: { note?: string } = {}
@@ -132,8 +287,7 @@ export class PendingFollowUps {
         } else if (hasUndeliveredGuidance(current)) {
           held.note = '存在未送达的实时指导，消息已入待发送队列暂不自动发送'
         } else {
-          directDispatch = true
-          return null
+          directDispatch = !current.deliveryTransferToTaskId
         }
       }
       const list = current.pendingFollowUps ?? []
@@ -141,55 +295,28 @@ export class PendingFollowUps {
       const item: PendingFollowUp = {
         id: `pfu_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
         content: text,
+        state: 'queued',
         createdAt: Date.now(),
         ...(opts?.relay === true ? { relay: true } : {})
       }
-      tx.update(taskId, { pendingFollowUps: [...list, item] })
-      return { full: false as const, item, blockedBySuccessor: successorExists }
+      if (!tx.update(taskId, { pendingFollowUps: [...list, item] })) return null
+      return { full: false as const, item, target: current, blockedBySuccessor: successorExists }
     })
-    if (directDispatch) {
-      let res: { ok: boolean; error?: string }
-      try { res = await this.ports.followUp(taskId, text, { wait: false, relay: opts?.relay, origin: 'user' }) }
-      catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
-      if (!res.ok) {
-        // TOCTOU 兜底：事务判定 done 到 followUp 认领之间，若任务恰好已被其他通道拉起为 running/queued，
-        // 顺势改入待发送队列而不把用户刚提交的消息打回报错。A4：直发失败且仍处终态（done/failed/cancelled）
-        // 时同样回插待发送队列保护草稿——绝不静默丢弃用户消息；带 lastError 留痕可手动处置，
-        // done 后按既有 drain 规则自动重试。
-        const fallback = this.ports.store.transaction((tx) => {
-          const current = tx.get(taskId)
-          if (!current) return null
-          const racing = current.status === 'running' || current.status === 'queued'
-          const terminal = current.status === 'done' || current.status === 'failed' || current.status === 'cancelled'
-          if (!racing && !terminal) return null
-          const list = current.pendingFollowUps ?? []
-          if (list.length >= MAX_PENDING_FOLLOWUPS) return { full: true as const }
-          const item: PendingFollowUp = {
-            id: `pfu_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
-            content: text,
-            createdAt: Date.now(),
-            ...(terminal ? { lastError: (res.error || '自动发送失败').slice(0, 240) } : {}),
-            ...(opts?.relay === true ? { relay: true } : {})
-          }
-          tx.update(taskId, { pendingFollowUps: [...list, item] })
-          return { full: false as const, item, terminal, blockedBySuccessor: findHandoffSuccessor(tx.list(), current) !== undefined }
-        })
-        if (fallback && !fallback.full) {
-          if (fallback.terminal) {
-            this.ports.note(taskId, `⚠ 追问自动发送失败：${res.error || '未知错误'}（已保留在待发送队列，可手动立即发送/编辑/删除）`)
-          }
-          if (fallback.blockedBySuccessor) {
-            this.ports.note(taskId, '⚠ 本阶段已有接力后继，新入队的消息不会自动发送；可编辑/删除，或到后继任务继续')
-          }
-          this.ports.pushTask(taskId)
-          return { ok: true, item: fallback.item, queued: true }
-        }
-        if (fallback?.full) return { ok: false, error: `待发送队列已满（最多 ${MAX_PENDING_FOLLOWUPS} 条）` }
-      }
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), dispatched: res.ok }
-    }
     if (!queued) return { ok: false, error: '任务不存在' }
     if (queued.full) return { ok: false, error: `待发送队列已满（最多 ${MAX_PENDING_FOLLOWUPS} 条）` }
+    if (directDispatch) {
+      const res = await this.sendQueued(queued.target, queued.item)
+      if (res.ok) return { ok: true, dispatched: true }
+      const current = this.ports.store.get(taskId)
+      const item = current?.pendingFollowUps?.find(entry => entry.id === queued.item.id)
+      if (!item) return { ok: false, error: res.error }
+      if (current?.status !== 'running' && current?.status !== 'queued') {
+        this.ports.note(taskId, isUnclaimedPendingFollowUp(item)
+          ? `⚠ 追问自动发送失败：${res.error}（已保留在待发送队列，可手动立即发送/编辑/删除）`
+          : `⚠ 追问发送结果未知：${item.lastError ?? res.error ?? '请核实状态'}（已保留在待发送队列，请核实状态后手动重试）`)
+      }
+      return { ok: true, item, queued: true }
+    }
     // done 快路径被暂停/外部动作/未送达指导拦下时留痕：说明为何入队而不直发（后继拦截见下方 A4）
     if (held.note) this.ports.note(taskId, `⚠ ${held.note}`)
     // A4 反向顺序：有效后继已存在，新消息发到旧目标不会自动派发（drain 暂停）——
@@ -201,29 +328,36 @@ export class PendingFollowUps {
     return { ok: true, item: queued.item, queued: true }
   }
 
-  /** 修改待发送队列中指定条目的正文（清除 lastError，保留队位） */
+  /** 修改待发送队列中指定条目的正文（清除 lastError，保留队位；仅未认领干净排队条目可改） */
   updatePendingFollowUp(taskId: string, itemId: string, content: string): { ok: boolean; error?: string } {
     const contentError = this.validateFollowUpContent(content)
     if (contentError) return { ok: false, error: contentError }
-    if (!this.ports.store.get(taskId)) return { ok: false, error: '任务不存在' }
     const text = content.trim()
-    let found = false
-    this.ports.store.transaction((tx) => {
+    const outcome = this.ports.store.transaction<{ ok: boolean; error?: string }>((tx) => {
       const current = tx.get(taskId)
-      const list = current?.pendingFollowUps ?? []
+      if (!current) return { ok: false, error: '任务不存在' }
+      const list = current.pendingFollowUps ?? []
       const index = list.findIndex((entry) => entry.id === itemId)
-      if (index < 0) return
+      if (index < 0) return { ok: false, error: '待发送消息不存在或已被发送' }
+      if (!isUnclaimedPendingFollowUp(list[index])) {
+        return {
+          ok: false,
+          error: list[index].state === 'accepted'
+            ? '该消息已由宿主受理，不可编辑'
+            : '该消息正在发送或结果不明，核实前不可编辑'
+        }
+      }
       const next = list.slice()
       next[index] = { ...next[index], content: text, updatedAt: Date.now(), lastError: undefined }
-      tx.update(taskId, { pendingFollowUps: next })
-      found = true
+      if (!tx.update(taskId, { pendingFollowUps: next })) return { ok: false, error: '更新待发送消息失败' }
+      return { ok: true }
     })
-    if (!found) return { ok: false, error: '待发送消息不存在或已被发送' }
+    if (!outcome.ok) return outcome
     this.ports.pushTask(taskId)
     return { ok: true }
   }
 
-  /** 标记一条待发送已被取走派发（自动 drain 或立即发送） */
+  /** 仅宿主受理且成功移出后记录已发出。 */
   private markPendingFollowUpDispatched(id: string) {
     if (this.dispatchedPendingFollowUpIds.has(id)) return
     this.dispatchedPendingFollowUpIds.add(id)
@@ -234,41 +368,18 @@ export class PendingFollowUps {
     }
   }
 
-  /** 移除待发送条目；省略 itemId = 清空该任务全部待发送 */
-  removePendingFollowUp(taskId: string, itemId?: string): { ok: boolean; error?: string; code?: import('../../shared/contracts').IpcResultCode } {
-    if (!this.ports.store.get(taskId)) return { ok: false, error: '任务不存在' }
-    let ok = true
-    this.ports.store.transaction((tx) => {
-      const current = tx.get(taskId)
-      if (!current) { ok = false; return }
-      if (itemId === undefined) {
-        // 清空整条队列：幂等成功（本就为空时无需写盘）
-        if (!current.pendingFollowUps?.length) return
-        tx.update(taskId, { pendingFollowUps: undefined })
-        return
-      }
-      const list = current.pendingFollowUps ?? []
-      const index = list.findIndex((entry) => entry.id === itemId)
-      if (index < 0) { ok = false; return }
-      const next = list.slice()
-      next.splice(index, 1)
-      tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
-    })
-    if (!ok) {
-      const alreadySent = itemId !== undefined && this.dispatchedPendingFollowUpIds.has(itemId)
-      return {
-        ok: false,
-        code: alreadySent ? 'pending_followup_already_sent' : 'pending_followup_not_found',
-        error: alreadySent ? '该消息已自动发出' : '待发送消息不存在或已被发送'
-      }
-    }
-    this.ports.pushTask(taskId)
-    return { ok: true }
+  /** 追问队列三态撤回（单条或清空整队）：仅事务确认未认领已删除返回 ok:true/removed */
+  removePendingFollowUp(taskId: string, itemId?: string): import('../../shared/contracts').WithdrawalResult {
+    const { result, changed } = withdrawPendingFollowUp({
+      store: this.ports.store,
+      isDispatched: (id) => this.dispatchedPendingFollowUpIds.has(id)
+    }, taskId, itemId)
+    if (changed) this.ports.pushTask(taskId)
+    return result
   }
 
-  /** 停止并发送安全中止：失败提示并回插原队位（仅尝试取走绝不误报已发出），不再继续投递 */
-  private abortSend(item: PendingFollowUp | undefined, index: number, taskId: string, reason: string): import('../../shared/contracts').SendFollowUpNowResult {
-    if (item) this.restorePendingFollowUp(taskId, item, index, reason)
+  private abortSend(attempt: PendingAttempt | undefined, reason: string): import('../../shared/contracts').SendFollowUpNowResult {
+    if (attempt) this.finish(attempt, reason)
     return { ok: false, error: reason }
   }
 
@@ -311,7 +422,7 @@ export class PendingFollowUps {
     if (relayPauseStopBlocked(this.ports.store.list(), task)) return { ok: false, error: '施工链已暂停或停止，请先恢复后再停止并发送' }
     if (awaitingVerification(this.ports.store.list(), task.id)) return { ok: false, error: '存在未决外部动作（等待回执确认），确认结果前暂不能停止并发送' }
     if (hasUndeliveredGuidance(task)) return { ok: false, error: '存在未送达的更正指导，送达前不能停止并发送（避免依赖旧约束）' }
-    /** 摘队/发送前再核：runId 与执行归属绑定本次观察，归属已换手绝不投递；expected 调用另核需求版本。
+    /** 认领/发送前再核：runId 与执行归属绑定本次观察，归属已换手绝不投递；expected 调用另核需求版本。
      *  归属清空视为旧执行已正常停止（重跑/恢复路径会连 runId 一起换新，由 runId 核验拦新执行），不误拒绝。 */
     const targetMismatch = (current: Task): string | null => {
       if ((current.runId ?? null) !== observedRunId) return '目标运行已变化，为避免误投已取消本次发送（请刷新后重试）'
@@ -325,16 +436,16 @@ export class PendingFollowUps {
       return null
     }
     // 解析待发正文与 relay：itemId 从队列取，content 直接取输入。
-    // itemId 同步记录条目快照，摘队事务里核对该条目未被并发编辑（正文/版本变了就拒绝取走）
+    // itemId 同步记录条目快照，在认领事务中复核正文、接力模式和版本。
     let targetContent = ''
     let targetRelay = input.relay === true
-    let itemSnapshot: { content: string; updatedAt?: number } | undefined
+    let itemSnapshot: PendingFollowUp | undefined
     if (input.itemId !== undefined) {
       const item = (task.pendingFollowUps ?? []).find((entry) => entry.id === input.itemId)
       if (!item) return { ok: false, error: '待发送消息不存在或已被发送' }
       targetContent = item.content
       if (input.relay === undefined) targetRelay = item.relay === true
-      itemSnapshot = { content: item.content, updatedAt: item.updatedAt }
+      itemSnapshot = item
     } else {
       const contentError = this.validateFollowUpContent(input.content ?? '')
       if (contentError) return { ok: false, error: contentError }
@@ -353,37 +464,10 @@ export class PendingFollowUps {
     scope.sendingNow = true
     const pipelineKey = `${taskId}:immediate-followup`
     this.ports.pipeline.begin(pipelineKey)
+    let attempt: PendingAttempt | undefined
     try {
-      let removedItem: PendingFollowUp | undefined
-      let removedIndex = -1
-      if (input.itemId !== undefined) {
-        const dequeue: { blocked?: string } = {}
-        this.ports.store.transaction((tx) => {
-          const current = tx.get(taskId)
-          if (!current) return
-          const list = current.pendingFollowUps ?? []
-          const index = list.findIndex((entry) => entry.id === input.itemId)
-          if (index < 0) return
-          // 摘队前再核：归属/需求已变化，或条目正文/版本已被编辑（用户意图可能已变），都不取走条目
-          const blocked = targetMismatch(current)
-            ?? (current.pendingQuestion?.status === 'pending' || current.deliveryTransferToTaskId || findHandoffSuccessor(tx.list(), current)
-              || relayPauseStopBlocked(tx.list(), current) || hasUndeliveredGuidance(current) || awaitingVerification(tx.list(), current.id)
-              ? '发送条件已变化，请刷新重试' : null)
-            ?? (itemSnapshot && (list[index].content !== itemSnapshot.content || list[index].updatedAt !== itemSnapshot.updatedAt)
-              ? '待发送消息在发送前已被编辑，已取消本次发送，请重新确认后再试'
-              : null)
-          if (blocked) { dequeue.blocked = blocked; return }
-          removedItem = list[index]
-          removedIndex = index
-          const next = list.slice()
-          next.splice(index, 1)
-          tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
-        })
-        if (dequeue.blocked) return { ok: false, error: dequeue.blocked }
-        if (!removedItem) return { ok: false, error: '待发送消息不存在或已被发送' }
-        // 此处不标记「已发出」：摘队只是尝试取走，发送受理成功后才算送达（失败回插原位时绝不误报已发出）
-        this.ports.pushTask(taskId)
-      }
+      attempt = itemSnapshot && this.claim(task, itemSnapshot, false, targetRelay)
+      if (itemSnapshot && !attempt) return { ok: false, error: '待发送消息或发送条件已变化，请刷新后重试' }
       let interrupted = false
       if (this.ports.store.get(taskId)?.status === 'running') {
         // 捕获旧在途执行，等 cancel 与旧回合 finally 收尾完毕再开新回合，
@@ -400,26 +484,25 @@ export class PendingFollowUps {
           interrupted = true
           if (cancelled.warning) {
             // cancel 带收尾警告（如事件落盘失败）：中断结果未知，绝不带着未知继续投递
-            return this.abortSend(removedItem, removedIndex, taskId, `中断未完全确认，已取消本次发送：${cancelled.warning}`)
+            return this.abortSend(attempt, `中断未完全确认，已取消本次发送：${cancelled.warning}`)
           }
         } else {
           // TOCTOU 竞态兜底：前置检查到 cancel 之间原回合恰好自然结束（done/failed/cancelled）时
           // 无需报错，直接落入下方等待+复核；仍处于不可续聊态才回滚条目并报错
           const afterStatus = this.ports.store.get(taskId)?.status
           if (afterStatus !== 'done' && afterStatus !== 'failed' && afterStatus !== 'cancelled') {
-            if (removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, cancelled.error || '中断失败')
-            return { ok: false, error: cancelled.error }
+            return this.abortSend(attempt, cancelled.error || '中断失败')
           }
         }
         // 旧执行结束等待必须确认：2s 上限内未确认收尾则结果未知——绝不继续投递（防新旧回合交错）
         const oldWorkSettled = await Promise.race([Promise.allSettled(activeWork).then(() => true), sleep(2_000).then(() => false)])
         if (!oldWorkSettled) {
-          return this.abortSend(removedItem, removedIndex, taskId, '旧回合收尾等待超时（2s 上限），收尾结果未知，为避免交错已取消本次发送')
+          return this.abortSend(attempt, '旧回合收尾等待超时（2s 上限），收尾结果未知，为避免交错已取消本次发送')
         }
         // 等待后再次复核最新现场：运行/归属/需求换手、问卷、后继、暂停/停止、未决外部动作、
         // 未送达更正任一出现都不投递（防错投/防依赖旧约束）；归属清空视为旧执行已正常停止不误拒绝
         const afterWait = this.ports.store.get(taskId)
-        if (!afterWait || afterWait.status === 'running' || afterWait.status === 'queued' || afterWait.deliveryTransferToTaskId) return this.abortSend(removedItem, removedIndex, taskId, '旧运行未停止或执行权已转移')
+        if (!afterWait || afterWait.status === 'running' || afterWait.status === 'queued' || afterWait.deliveryTransferToTaskId) return this.abortSend(attempt, '旧运行未停止或执行权已转移')
         if (afterWait) {
           const blocked = targetMismatch(afterWait)
             ?? (afterWait.pendingQuestion?.status === 'pending' ? '等待期间出现待答问卷，已取消本次发送，请先处置问卷' : null)
@@ -427,31 +510,24 @@ export class PendingFollowUps {
             ?? (relayPauseStopBlocked(this.ports.store.list(), afterWait) ? '等待期间施工链被暂停或停止，已取消本次发送' : null)
             ?? (awaitingVerification(this.ports.store.list(), afterWait.id) ? '等待期间出现未决外部动作，已取消本次发送' : null)
             ?? (hasUndeliveredGuidance(afterWait) ? '等待期间出现未送达的更正指导，已取消本次发送' : null)
-          if (blocked) return this.abortSend(removedItem, removedIndex, taskId, blocked)
+          if (blocked) return this.abortSend(attempt, blocked)
         }
       }
-      let res: { ok: boolean; error?: string }
-      try {
-        res = await this.ports.followUpInternal(taskId, targetContent, {
-          wait: false,
-          relay: targetRelay,
-          origin: 'user',
-          ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
-          ...(input.thinkingSource !== undefined ? { thinkingSource: input.thinkingSource } : {}),
-          ...(input.thinkingReason !== undefined ? { thinkingReason: input.thinkingReason } : {}),
-          ...(input.skipTriage !== undefined ? { skipTriage: input.skipTriage } : {})
-        }, { supersededPreviousRun: interrupted })
-      } catch (error) {
-        res = { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-      if (!res.ok && removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, res.error || '立即发送失败')
-      // 发送受理成功才标记「已发出」：失败已回插原位，后续删除按正常条目处理，绝不把仅尝试取走误报已送达
-      if (res.ok && removedItem) this.markPendingFollowUpDispatched(removedItem.id)
+      const send = (opts: FollowUpOptions) => this.ports.followUpInternal(taskId, targetContent, {
+        ...opts,
+        ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource !== undefined ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason !== undefined ? { thinkingReason: input.thinkingReason } : {}),
+        ...(input.skipTriage !== undefined ? { skipTriage: input.skipTriage } : {})
+      }, { supersededPreviousRun: interrupted })
+      const res = attempt ? await this.dispatch(attempt, send) : await send({ wait: false, origin: 'user', relay: targetRelay })
       return {
         ok: res.ok,
         ...(res.error ? { error: res.error } : {}),
         ...(interrupted ? { interrupted: true } : {})
       }
+    } catch (error) {
+      return this.abortSend(attempt, error instanceof Error ? error.message : String(error))
     } finally {
       this.ports.pipeline.end(pipelineKey)
       scope.sendingNow = false
@@ -465,7 +541,8 @@ export class PendingFollowUps {
     const scope = this.ports.taskScopes.of(taskId)
     if (this.ports.isShuttingDown() || scope.drainingFollowUps || scope.sendingNow) return
     const latest = this.ports.store.get(taskId)
-    if (!latest?.pendingFollowUps?.length) return
+    const head = latest?.pendingFollowUps?.[0]
+    if (!latest || !head || !isUnclaimedPendingFollowUp(head)) return
     if (latest.pendingQuestion?.status === 'pending') return
     if (findHandoffSuccessor(this.ports.store.list(), latest)) return
     if (latest.parentTaskId || isOfficeTask(latest) || latest.council || latest.consult) return
@@ -487,52 +564,17 @@ export class PendingFollowUps {
     scope.drainingFollowUps = true
     const pipelineKey = `${taskId}:pending-followup`
     this.ports.pipeline.begin(pipelineKey)
-    const expected = { status: 'done' as const, runId: latest.runId, executionOwner: latest.executionOwner }
     const activeWork = [this.ports.activeRunOf(taskId), this.ports.activeTurnOf(taskId)].filter(Boolean)
     void (async () => {
       try {
-        // 等旧 run()/executeTurn() 的 onFlowEnd 与 .finally() 全部收尾，再原子摘队头派发
+        // 等旧 run()/executeTurn() 的 onFlowEnd 与 .finally() 全部收尾，再认领队头派发
         await Promise.allSettled(activeWork)
         await new Promise<void>((resolve) => queueMicrotask(resolve))
         if (this.ports.isShuttingDown()) return
-        let head: PendingFollowUp
-        const popped = this.ports.store.transaction((tx) => {
-          const current = tx.get(taskId)
-          if (!current) return null
-          if (current.status !== expected.status || current.runId !== expected.runId || !sameExecutionOwner(current.executionOwner, expected.executionOwner)) return null
-          if (current.pendingQuestion?.status === 'pending') return null
-          if (findHandoffSuccessor(tx.list(), current)) return null
-          // 摘队前再核：调度与摘队之间现场若变化（暂停/外部动作/未送达指导），不摘队头
-          if (relayPauseStopBlocked(tx.list(), current)) return null
-          if (awaitingVerification(tx.list(), current.id)) return null
-          if (hasUndeliveredGuidance(current)) return null
-          const list = current.pendingFollowUps ?? []
-          if (!list.length) return null
-          const [first, ...rest] = list
-          tx.update(taskId, { pendingFollowUps: rest.length ? rest : undefined })
-          return first
-        })
-        if (!popped) return
-        head = popped
-        this.ports.pushTask(taskId)
-        let res: { ok: boolean; error?: string }
-        try { res = await this.ports.followUp(taskId, head.content, { wait: false, relay: head.relay, origin: 'user' }) }
-        catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
-        if (!res.ok) {
-          // 放回队头并留时间线提示：自动发送失败 ≠ 丢弃，用户可立即发送/编辑/删除
-          this.ports.store.transaction((tx) => {
-            const current = tx.get(taskId)
-            if (!current) return
-            const list = current.pendingFollowUps ?? []
-            if (list.some((entry) => entry.id === head.id)) return
-            tx.update(taskId, { pendingFollowUps: [{ ...head, lastError: (res.error || '自动发送失败').slice(0, 240) }, ...list] })
-          })
-          this.ports.note(taskId, `⚠ 待发送追问未能自动发出：${res.error || '未知错误'}（已暂停保留在待发送队列）`)
-          this.ports.pushTask(taskId)
-        } else {
-          // 受理成功才标记「已发出」：失败已回插队头，删除按正常条目处理，绝不把仅尝试取走误报已送达
-          this.markPendingFollowUpDispatched(head.id)
-        }
+        const result = await this.sendQueued(latest, head)
+        if (!result.ok) this.ports.note(taskId, `⚠ 待发送追问未能自动发出：${result.error}（已暂停保留在待发送队列）`)
+      } catch (error) {
+        this.ports.note(taskId, `⚠ 待发送追问处理失败：${String(error)}`)
       } finally {
         scope.drainingFollowUps = false
         this.ports.pipeline.end(pipelineKey)

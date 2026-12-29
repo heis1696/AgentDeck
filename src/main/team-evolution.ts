@@ -36,6 +36,8 @@ import {
 } from '../shared/team-evolution'
 import { atomicWriteJson } from './persistence'
 import type { Agent } from './agents'
+import type { WorkerTuneDiscardResult, WorkerTuneListResult, WorkerTuneProposal, WorkerTuneSaveResult } from '../shared/worker-tune'
+import { parseTuneProposal, tuneBaseVersion, tuneChanges, tuneNameConflict, TUNE_PROPOSAL_CAP } from './worker-tune'
 
 const THINKING_SET = new Set<string>(AGENT_THINKING_VALUES)
 const WORKER_REVIEW_ACTIONS_CAP = 8
@@ -350,7 +352,8 @@ export class AgentRevisionStore {
   record(
     agent: Agent,
     actor: { kind: 'user' | 'agent'; label: string; taskId?: string },
-    reason?: string
+    reason?: string,
+    commit?: () => void
   ): AgentRevisionRecord {
     const entry: AgentRevisionRecord = {
       id: `snap_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`,
@@ -360,9 +363,19 @@ export class AgentRevisionStore {
       ...(reason ? { reason: sanitizeEvolutionText(reason, EVOLUTION_REASON_MAX_CHARS) } : {}),
       before: snapshotOfAgent(agent)
     }
-    const current = this.byAgent[agent.id] ?? []
-    this.byAgent[agent.id] = [...current, entry].slice(-AGENT_REVISION_RING_CAP)
-    this.persist()
+    const previous = this.byAgent
+    const current = previous[agent.id] ?? []
+    this.byAgent = { ...previous, [agent.id]: [...current, entry].slice(-AGENT_REVISION_RING_CAP) }
+    let persisted = false
+    try {
+      this.persist()
+      persisted = true
+      commit?.()
+    } catch (err) {
+      this.byAgent = previous
+      if (persisted) this.persist()
+      throw err
+    }
     return entry
   }
 
@@ -389,6 +402,8 @@ export interface TeamEvolutionServiceOptions {
 
 export class TeamEvolutionService {
   private readonly opts: TeamEvolutionServiceOptions
+  private readonly tuneProposals = new Map<string, { proposal: WorkerTuneProposal; workspaceKey?: string }>()
+  private readonly tuneListeners = new Set<() => void>()
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(opts: TeamEvolutionServiceOptions) {
@@ -531,6 +546,115 @@ export class TeamEvolutionService {
     })
   }
 
+  private tuneTarget(team: Agent[], leaderId: string, worker: string): EvolutionResult<{ leader: Agent; target: Agent }> {
+    const leader = team.find((a) => a.id === leaderId)
+    if (!leader || isAgentDisabled(leader) || isSystemAgent(leader)) return { ok: false, error: '当前领队不可用' }
+    const target = this.findLeaderSub(leader, team, worker)
+    if (!target || target.id === leader.id || isSystemAgent(target)) {
+      return { ok: false, error: `未在你名下找到可调优的队员 "${worker}"` }
+    }
+    if (!target.derivedFrom) {
+      return { ok: false, error: `「${target.name}」是通用原型队员，请先用 agentdeck_clone_worker 派生专职队员` }
+    }
+    const ownershipError = this.workerOwnershipError(leader, target, '修改')
+    if (ownershipError) return { ok: false, error: ownershipError }
+    if (target.locked) return { ok: false, error: `「${target.name}」已被用户锁定（locked），不可调优` }
+    return { ok: true, leader, target }
+  }
+
+  onTuneChanged(listener: () => void): () => void {
+    this.tuneListeners.add(listener)
+    return () => this.tuneListeners.delete(listener)
+  }
+
+  private notifyTuneChanged(): void {
+    for (const listener of this.tuneListeners) {
+      try {
+        listener()
+      } catch (err) {
+        console.warn('[team-evolution] 调优提案通知失败', err)
+      }
+    }
+  }
+
+  listTuneProposals(): WorkerTuneListResult {
+    return { ok: true, proposals: Array.from(this.tuneProposals.values(), ({ proposal }) => structuredClone(proposal)) }
+  }
+
+  proposeWorkerTune(
+    leaderId: string,
+    raw: unknown,
+    ctx: { taskId?: string; workspaceKey?: string; isCurrentRun: () => boolean }
+  ): Promise<EvolutionResult<{ proposalId: string; workerName: string }>> {
+    const { input, errors } = parseTuneProposal(raw)
+    const { taskId, workspaceKey, isCurrentRun } = ctx
+    return this.serialize(() => {
+      if (!isCurrentRun()) return { ok: false, error: '当前运行已失效' }
+      const team = this.opts.getAgents()
+      const found = input.worker ? this.tuneTarget(team, leaderId, input.worker) : undefined
+      if (!found) return { ok: false, error: errors.join('；') }
+      if (!found.ok) return { ok: false, error: [...errors, found.error].join('；') }
+      const { leader, target } = found
+      if (!isSubordinateActiveForLeader(leader, target, workspaceKey)) errors.push('worker 在当前工作区不可用')
+      if (input.name && tuneNameConflict(team, target, input.name)) errors.push('name 与其他 Agent 名称或 id 冲突')
+      const changes = tuneChanges(target, input)
+      if (!changes.length) errors.push('没有可调优的差异')
+      if (errors.length) return { ok: false, error: errors.join('；') }
+      if (this.tuneProposals.size >= TUNE_PROPOSAL_CAP) {
+        return { ok: false, error: '待确认提案已满，请在 Agent 管理中先处理已有提案' }
+      }
+      const id = `tune_${randomBytes(16).toString('hex')}`
+      const proposal: WorkerTuneProposal = {
+        id, baseVersion: tuneBaseVersion(target), createdAt: Date.now(),
+        leaderId, leaderName: leader.name, workerId: target.id, workerName: target.name,
+        ...(taskId ? { taskId } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        changes
+      }
+      this.tuneProposals.set(id, { proposal, workspaceKey })
+      this.notifyTuneChanged()
+      return { ok: true, proposalId: id, workerName: target.name }
+    })
+  }
+
+  discardTuneProposal(id: string): Promise<WorkerTuneDiscardResult> {
+    return this.serialize(() => {
+      if (!this.tuneProposals.delete(id)) return { ok: false, error: '提案不存在或已处理' }
+      this.notifyTuneChanged()
+      return { ok: true }
+    })
+  }
+
+  saveTuneProposal(id: string, baseVersion: string): Promise<WorkerTuneSaveResult> {
+    return this.serialize(() => {
+      const stale = { ok: false, stale: true, error: '提案已处理或队员配置已变化，请重新核对' } as const
+      const pending = this.tuneProposals.get(id)
+      if (!pending || pending.proposal.baseVersion !== baseVersion) return stale
+      const { proposal, workspaceKey } = pending
+      const team = this.opts.getAgents()
+      const found = this.tuneTarget(team, proposal.leaderId, proposal.workerId)
+      if (!found.ok) return { ok: false, stale: true, error: found.error }
+      const { leader, target } = found
+      if (target.id !== proposal.workerId || tuneBaseVersion(target) !== baseVersion ||
+        !isSubordinateActiveForLeader(leader, target, workspaceKey)) return stale
+      const input: TuneWorkerInput = { worker: target.id, reason: proposal.reason }
+      for (const { field, after } of proposal.changes) {
+        if (field === 'thinking') input.thinking = after as AgentThinking
+        else input[field] = after
+      }
+      if (input.name && tuneNameConflict(team, target, input.name)) {
+        return { ok: false, stale: true, error: 'name 与其他 Agent 名称或 id 冲突' }
+      }
+      const result = this.applyTune(team, target, input, {
+        kind: 'user', label: '用户', ...(proposal.taskId ? { taskId: proposal.taskId } : {})
+      })
+      if (!result.ok) return result
+      this.tuneProposals.delete(id)
+      this.notifyTuneChanged()
+      return { ok: true, revisionId: result.revisionId }
+    })
+  }
+
   async tuneWorker(
     leaderId: string,
     input: TuneWorkerInput,
@@ -538,58 +662,52 @@ export class TeamEvolutionService {
   ): Promise<EvolutionResult<{ worker: Agent; revisionId: string }>> {
     return this.serialize(() => {
       const team = this.opts.getAgents()
-      const leader = team.find((a) => a.id === leaderId)
-      if (!leader) return { ok: false, error: '当前领队不存在于名册中' }
-      const target = this.findLeaderSub(leader, team, input.worker)
-      if (!target) return { ok: false, error: `未在你名下找到队员 "${input.worker}"` }
-      if (!target.derivedFrom) {
-        return {
-          ok: false,
-          error: `「${target.name}」是用户指派的通用原型队员，领队不可直接修改；请改用 agentdeck_clone_worker 从它 Copy 派生一个专职队员后再调优`
-        }
-      }
-      const ownershipError = this.workerOwnershipError(leader, target, '修改')
-      if (ownershipError) return { ok: false, error: ownershipError }
-      if (target.locked) {
-        return { ok: false, error: `「${target.name}」已被用户锁定（locked），不可通过 MCP 修改` }
-      }
-
-      const nextName = input.name !== undefined ? sanitizeEvolutionText(input.name, EVOLUTION_NAME_MAX_CHARS) : target.name
-      if (!nextName) return { ok: false, error: '队员名称不能为空' }
-      const nextPrompt = input.systemPrompt !== undefined ? sanitizeEvolutionText(input.systemPrompt, EVOLUTION_PROMPT_MAX_CHARS) : target.systemPrompt
-      if (input.systemPrompt !== undefined && !nextPrompt) return { ok: false, error: 'systemPrompt 不能为空' }
-      const nextRole = input.role !== undefined ? sanitizeEvolutionText(input.role, EVOLUTION_ROLE_MAX_CHARS) : target.role
-      const nextNote = input.note !== undefined ? sanitizeEvolutionText(input.note, EVOLUTION_NOTE_MAX_CHARS) : target.note
-      let nextThinking: AgentThinking | undefined = target.thinking
-      if (input.thinking !== undefined) {
-        if (!THINKING_SET.has(input.thinking)) return { ok: false, error: `thinking 档位无效：${String(input.thinking)}` }
-        nextThinking = input.thinking
-      }
-      const nextShared = input.sharedWorkspace !== undefined ? input.sharedWorkspace : target.sharedWorkspace
-
-      const rev = this.opts.revisionStore.record(
-        target,
-        { kind: 'agent', label: leader.name, ...(ctx.taskId ? { taskId: ctx.taskId } : {}) },
-        input.reason
-      )
-
-      const updated: Agent = {
-        ...target,
-        name: nextName,
-        ...(nextRole ? { role: nextRole } : {}),
-        ...(nextPrompt ? { systemPrompt: nextPrompt } : {}),
-        ...(nextNote ? { note: nextNote } : {}),
-        ...(nextThinking ? { thinking: nextThinking } : {}),
-        ...(nextShared ? { sharedWorkspace: true } : {})
-      }
-      if (!nextRole) delete updated.role
-      if (!nextNote) delete updated.note
-      if (!nextShared) delete updated.sharedWorkspace
-
-      const committed = this.opts.commitAgents(team.map((a) => (a.id === target.id ? updated : a)))
-      const finalWorker = committed.find((a) => a.id === target.id) ?? updated
-      return { ok: true, worker: finalWorker, revisionId: rev.id }
+      const found = this.tuneTarget(team, leaderId, input.worker)
+      if (!found.ok) return found
+      return this.applyTune(team, found.target, input, {
+        kind: 'agent', label: found.leader.name, ...(ctx.taskId ? { taskId: ctx.taskId } : {})
+      })
     })
+  }
+
+  private applyTune(
+    team: Agent[],
+    target: Agent,
+    input: TuneWorkerInput,
+    actor: AgentRevisionRecord['actor']
+  ): EvolutionResult<{ worker: Agent; revisionId: string }> {
+    const nextName = input.name !== undefined ? sanitizeEvolutionText(input.name, EVOLUTION_NAME_MAX_CHARS) : target.name
+    if (!nextName) return { ok: false, error: '队员名称不能为空' }
+    const nextPrompt = input.systemPrompt !== undefined ? sanitizeEvolutionText(input.systemPrompt, EVOLUTION_PROMPT_MAX_CHARS) : target.systemPrompt
+    if (input.systemPrompt !== undefined && !nextPrompt) return { ok: false, error: 'systemPrompt 不能为空' }
+    const nextRole = input.role !== undefined ? sanitizeEvolutionText(input.role, EVOLUTION_ROLE_MAX_CHARS) : target.role
+    const nextNote = input.note !== undefined ? sanitizeEvolutionText(input.note, EVOLUTION_NOTE_MAX_CHARS) : target.note
+    let nextThinking: AgentThinking | undefined = target.thinking
+    if (input.thinking !== undefined) {
+      if (!THINKING_SET.has(input.thinking)) return { ok: false, error: `thinking 档位无效：${String(input.thinking)}` }
+      nextThinking = input.thinking
+    }
+    const nextShared = input.sharedWorkspace !== undefined ? input.sharedWorkspace : target.sharedWorkspace
+
+    const updated: Agent = {
+      ...target,
+      name: nextName,
+      ...(nextRole ? { role: nextRole } : {}),
+      ...(nextPrompt ? { systemPrompt: nextPrompt } : {}),
+      ...(nextNote ? { note: nextNote } : {}),
+      ...(nextThinking ? { thinking: nextThinking } : {}),
+      ...(nextShared ? { sharedWorkspace: true } : {})
+    }
+    if (!nextRole) delete updated.role
+    if (!nextNote) delete updated.note
+    if (!nextShared) delete updated.sharedWorkspace
+
+    let finalWorker = updated
+    const rev = this.opts.revisionStore.record(target, actor, input.reason, () => {
+      const committed = this.opts.commitAgents(team.map((a) => (a.id === target.id ? updated : a)))
+      finalWorker = committed.find((a) => a.id === target.id) ?? updated
+    })
+    return { ok: true, worker: finalWorker, revisionId: rev.id }
   }
 
   async retireWorker(

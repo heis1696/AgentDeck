@@ -59,7 +59,7 @@ const recordingBackends = {
 }
 
 const SHARED_OPTION_KEYS = [
-  'autoMergeToBase', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
+  'autoMergeToBase', 'codexControlled', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
   'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'turnIdleTimeoutMs', 'workerConcurrency'
 ]
 const PORT_FIELDS = {

@@ -52,8 +52,8 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `move` | `(id, status) => Promise<IpcResult>` | 看板拖动的状态流转；`validateMove`（shared/taskflow）校验合法性，→ running 仅限 queued 且解除 parked |
 | `rewind` | `(id, toSeq) => Promise<IpcResult>` | 兼容旧调用，提示升级并使用检查点，保留事件和用量 |
 | `rename` | `(id, title) => Promise<Task \| null>` | 重命名（≤120 字符） |
-| `pendingPermissions` | `(taskId) => Promise<PermissionRequest[]>` | 只读待审批快照；旧 preload 可无此方法，渲染层能力检测后使用 |
-| `respondPermission` | `(requestId, optionId, decision: 'allow'\|'deny', requestToken?) => Promise<IpcResult>` | 应答确切权限选项；token 防止旧请求回复命中新请求；超时按设置自动 deny |
+| `pendingPermissions` | `(taskId) => Promise<PublishedPermission[]>` | 只读待审批快照；旧 preload 可无此方法，渲染层能力检测后使用 |
+| `respondPermission` | `(reply: PermissionReply) => Promise<IpcResult>` | 仅接受单一对象，必须同时匹配 `brokerId`、`requestToken` 和原始选项能力。超时自动拒绝 |
 
 > 待发送追问队列与立即发送（`enqueueFollowUp` / `updatePendingFollowUp` / `removePendingFollowUp` / `sendFollowUpNow`）、一键跳过后台等待（`completeBackgroundWait`），以及 `bridge.familyNotes` / `bridge.quotaWidget` / `bridge.onNavigate` 三个新增域，通道与语义详见 §10。
 
@@ -61,14 +61,15 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 
 | 方法 | 回调参数 | 触发时机 |
 |---|---|---|
-| `onUpdated` | `(task: Task)` | 任何任务状态/字段变更 |
+| `onUpdated` | `(task: Task)` | 任务目录与生命周期变更。全量快照携带当前运行阶段 |
+| `onRuntimeStatus?` | `({ taskId, status, runtimeStatus })` | `task:runtime-status` 仅更新运行中或排队任务的阶段。按任务与 run 归属校验，用 `runtimeStatus.revision` 比较主进程内的投递顺序，终态和删除清除缓存 |
 | `onDeleted` | `(id: string)` | 任务删除 |
 | `onEvent` | `(taskId, event: TaskEvent)` | 实时执行日志推送 |
 | `onEventsInvalidated` | `(taskId: string)` | 本地事件缓存失效，需全量重拉 |
 | `onFocusTask` | `(id: string)` | 系统通知点击 → 聚焦该任务 |
-| `onPermission` | `(taskId, req: PermissionRequest)` | 请求及结束通知；`requestedAt` / `expiresAt` 为代理时钟，`requestToken` 标识本次请求，`resolution` 为 answered / expired / cancelled / invalidated 时撤下对应请求 |
+| `onPermission` | `(taskId, req: PublishedPermission)` | 请求及结束通知；`requestedAt` / `expiresAt` 为代理时钟，`requestToken` 标识本次请求，`resolution` 为 answered / expired / cancelled / invalidated 时撤下对应请求 |
 
-权限选项按后端提供的标识、文案及范围展示。无拒绝选项时仍可明确拒绝；未知或矛盾的允许选项不能获得授权。渲染层保留提交失败的请求、恢复重新打开任务后的待审批快照，并在子任务侧栏提供相同的审批入口。时间、token、resolution 均为兼容旧协议的可选字段。
+权限选项按后端提供的标识、文案及范围展示。无拒绝选项时仍可明确拒绝；未知或矛盾的允许选项不能获得授权。渲染层保留提交失败的请求、恢复重新打开任务后的待审批快照，并在子任务侧栏提供相同的审批入口。每次发布都包含主进程生成的 `brokerId`、独立的 `requestToken` 和时间戳。界面以两者共同匹配快照与结束通知，原始请求号只在主进程内使用。
 
 ### 1.2 队伍 `bridge.agents` 与预设 `bridge.presets`
 
@@ -76,10 +77,18 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 |---|---|---|
 | `agents.list` | `() => Promise<AgentInfo[]>` | 全部队员 |
 | `agents.save` | `(list: AgentInfo[]) => Promise<AgentInfo[]>` | 整表保存（校验 name 与 backend），落 `userData/agents.json` |
+| `agents.listTuneProposals()` | `agents:tune-list` | 读取内存提案和各字段的前后值，类型见 `src/shared/worker-tune.ts` |
+| `agents.onTuneProposalsChanged(cb)` | `agents:tune-changed` | 只通知主窗重新读取，无正文。返回取消订阅函数 |
+| `agents.saveTuneProposal(id, baseVersion)` | `agents:tune-save` | 人工确认后按预览版本保存，成功返回修订号。过期返回 `stale: true` |
+| `agents.discardTuneProposal(id)` | `agents:tune-discard` | 放弃提案，不写入名册或修订 |
 | `agents.models` | `(backend) => Promise<AgentModelCatalog>` | 平台模型目录：`{ backend, source: 'catalog'\|'freeform', default?, models[] }` |
 | `presets.list / save` | `PresetInfo[]` 读写 | API 预设（`{ id, name, baseURL, apiKey, note? }`，全局连接档案、不绑定平台），落 `userData/api-presets.json` |
 | `presets.newId` | `() => Promise<string>` | 生成预设 id |
 | `presets.models` | `(presetId) => Promise<AgentModelCatalog>` | 经预设连通探测拉模型目录 |
+
+**队员调优**　领队通过 `agentdeck_tune_worker` 为自己名下未锁定、在当前工作区可用的派生队员提议修改。只接收 `worker`、`reason` 及五个可调字段 `name / role / systemPrompt / note / thinking`。未知键和安全键一律拒绝，包括 `sharedWorkspace: false`。参数校验一次列出错误，任一错误都不产生提案。成功回执含 `pending: true`，主进程内存最多保留 64 条，重启后清空。
+
+用户在「Agent 管理 → 团队编制」查看差异，再确认保存。三个请求只接受主窗口主框架。保存时主进程在串行操作内复核提案、基准、当前配置、归属、权限及重名情况，只应用已预览的字段差异。冲突后放弃旧提案并重新提议。已保存的修订可以通过工作台原有历史回滚。
 
 `AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, sharedWorkspace?, note?, color, role?, systemPrompt?, subordinates?: string[], consultants?: string[], derivedFrom?, ownerLeaderId?, workspaceKeys?: string[], locked?: boolean, mutedPrototypes?: string[], isPublic?: boolean }`
 
@@ -106,7 +115,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `addComment` | `(id, content) => Promise<Comment \| null>` | 留下评论；内容中的 `@agent` 会在同一 Issue 上创建 mention Run |
 | `notifications` | `(unreadOnly = false) => Promise<Notification[]>` | 收件箱读取 |
 | `markNotificationRead` | `(id) => Promise<{ ok }>` | 标记已读 |
-| `onUpdated` 订阅 | `({ taskId, issueId, issue, run })` | Task → Issue 投影变更（每次任务字段更新都同步） |
+| `onUpdated` 订阅 | `({ taskId, issueId, issue, run, revision?, commentsVersion? })` | `issues:updated` 直接提供 Issue 和本次 Run。按 `revision` 丢弃旧推送，按 Run ID 合并历史。`commentsVersion` 仅供判等，空评论为 `"0"`，版本变化时单独读评论 |
 
 ### 1.4 目标模式 Goal mode（`bridge.goals`）
 
@@ -170,6 +179,20 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 | `runtimes.snapshot()` | `RuntimeSnapshot[]`：每个注册后端的健康快照（`online/offline/degraded/unknown`、版本、activeTaskCount、checkedAt）；运行时与 agent 解耦，多个 agent 可共享一个运行时 |
 | `analytics.summary(input?: { since?, until? })` | `AnalyticsSummary`：总量/按后端/按队员的 token、成本、时长、成败计数，以及失败分类聚合 |
 
+用量明细遵循 `src/shared/usage-breakdown.ts`。`TaskUsage` 和各级汇总可携带互斥的 `freshInput / cacheRead / cacheWrite / visibleOutput / reasoning`。Codex 的输入已含缓存读，DSH 原始输入需要加回缓存读，OpenCode 的推理独立于输出。只报总量的记录不推算分项。全局缓存命中率按 `cacheRead / cacheInputTokens` 计算，分母只计有缓存读遥测的输入。费用覆盖率按 `tasksWithCost / runs` 计算，实报零美元也计入覆盖。分母不足时展示未知。Claude 先按模型和会话计算增量，`totals.modelUsage` 仅汇总可归属的模型明细。
+
+价格投影见 `src/shared/usage-pricing.ts`。每美元等于 10¹² pico。支持的十进制费用可在事件聚合时用 `bigint` 差分、相加，落盘的 `TaskUsage.reportedCostPicoUsd` 和 IPC 中的 `pico` 都是非负十进制整数字符串。旧版 `costUsd` 保持兼容。来源若已转成浮点数，只能保留读到的数值精度，无法还原原始账单丢失的末位。无法精确表示时省略精确字段。
+
+- `pricing.reportedCost` 只计客户端实报。`estimatedApiEquivalent` 只计模型、用量和单价均能核对的任务，另带 `pricingVersion`。两者各有 `currency: 'USD'`、`pico` 和 `coverage: { covered, total }`。未知省略，实报零保留。用量页分别展示，不相加。
+- `boardReturnHundredths` 是主进程将看板内估算总额除以套餐价、乘 100 后向下取整的字符串。例如 `"624"` 显示「仅 AgentDeck 内，至少 6.24 倍」。要求完整匹配的账期、单账号、明确归属、完整定价覆盖和同币种正套餐价。零下限不展示。目录与归属只能由可信调用方提供给 `buildAnalytics`，现有生产 IPC 只接收时间范围，未接入价格目录或套餐，也不会触发切号。
+- `endedByHour` 是任务结束活跃度，按本地周日 0 到周六 6、小时 0 到 23 返回非空桶。只统计有 `endedAt` 的成功、失败或取消任务，排除会议容器。`byDay/byHour` 仍把整份任务用量归入结束时间，缺失时依次取开始和创建时间。
+
+主进程调用独立 Node 进程读取原生记录。Codex 与 Claude 的 JSONL 断点写入 `userData/billing-checkpoints/`，按任务、运行、回合、会话、来源和时间窗隔离。校验来源身份、解析版本、首段摘要、大小、修改时间及上个完整记录边界，只在换行处推进字节偏移。截断、替换或校验失败会重读。源文件只读，断点不保存消息正文。共享会话与重试任务使用事件兜底，异步对账提交前复核归属。
+
+任务属性中的逐轮上下文仅保留当前运行最近 24 个有采样的回合，同轮取最后有效请求，未知上限只给 token 数。元数据更新、累计费用用量和标为 `aggregateFallback` 的整轮回填不生成采样点。从头重跑清空历史。
+
+自动化表单的「草稿预演」仅从内存草稿生成配置摘要，不运行已保存任务的 `dryRun`，也不探测实时配额、目录或 Git。预演不能改写权限或熔断策略。草稿或工作区变更使预演失效，确认时复用原表单保存路径。
+
 ### 1.8 设置与工具
 
 | 方法 | 说明 |
@@ -187,9 +210,16 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 | `bridge.workspace.revealFile(dir, path)` / `openExternalFile(dir, path)` | 经 realpath 锁定在 `dir` 内，在系统文件管理器中定位或用系统默认应用打开（`openExternalFile` 拦截 `.exe`/`.bat`/`.cmd`/`.ps1`/`.sh` 等可执行程序与脚本）。 |
 | `bridge.workspace.previewWatch(dir, path)` / `previewUnwatch(watchId)` / `onFileChanged(cb)` | 轻量监听预览中文件的磁盘修改（防抖 250ms 推送 `workspace:file-changed`，窗口销毁自动回收）。 |
 | `bridge.workspace.devServerDetect(dir)` / `devServerStatus(dir)` / `devServerStart(dir, script)` / `devServerStop(dir)` / `onDevServerUpdated(cb)` | 探测工作区 `package.json` 的前端开发脚本（Vite / Next / Nuxt / Astro / CRA / Webpack 等），经用户显式确认后启动受管子进程，实时嗅探本地 `http://localhost:<port>` 地址与日志，停止或应用退出时按整棵进程树清理。 |
-| `bridge.openWebPreview(url)` | 通过 `web-preview:open` 在应用内独立窗口打开 HTTP(S) 网页。仅主窗口可调用。首次加载失败时 Promise 拒绝，窗口保留重试入口。 |
+| `bridge.openWebPreview(url, rootId?)` | 主窗口主框架通过 `web-preview:open` 在独立窗口打开 HTTP(S) 网页。可绑定原任务的草稿槽。首次加载失败时 Promise 拒绝，窗口保留重试入口。 |
+| `bridge.onWebPreviewMaterial(cb)` | 监听 `web-preview:material`，仅确认后发送 `{ rootId, prompt }`，返回取消订阅函数。用户切换任务不改变接收草稿。 |
 | `bridge.openPath(target)` | 只放行 http(s) URL 与本地已存在路径 |
 | `bridge.notify(title, body)` | 主进程系统通知（点击聚焦窗口并广播 `task:focus`） |
+
+#### 网页选区材料
+
+独立网页窗口的「选取元素」支持点选、拖框、方向键与 Enter，Esc 可取消。主进程在隔离世界移除遮罩，等待两帧，再从独立视图截图。选区包含敏感字段、嵌入内容或无法核查的控件时会拒绝截图。用户在本地工具栏预览裁剪结果、选择器、精简 HTML、可见文本和样式，可重选或补充说明。**图片和画布中的私人信息仍须人工检查**。
+
+只有确认后才通过会议材料的图片写入函数在系统临时目录创建独立截图。网页资料和图片路径置于带随机标识的不可信边界内。绑定任务时追加到原任务未发送草稿，浏览历史时追加到浏览前的草稿。未绑定任务时由用户明确选择复制提示词。不会自动提交，预览静态服务器保持只读。
 
 ---
 
@@ -247,6 +277,7 @@ interface Task {
   error?: string
   sessionId?: string            // 续聊用
   gitDiff?: string; gitStat?: string
+  contextHistory?: { runId: string; samples: Array<{ turnId: string; usedTokens: number; maxTokens?: number }> }
   usage?: TaskUsage             // { inputTokens, outputTokens, totalTokens, costUsd, durationMs, turns }
   requestSpanId?: string        // 当前用户输入跨度（rsp_ 前缀）；用户普通输入新建，其余继承；只由服务端写入
   segmentId?: string            // 当前阶段（seg_<本阶段顶层任务 id>）；子单继承父单
@@ -393,6 +424,8 @@ interface RuntimeSnapshot {
 interface AnalyticsSummary {
   since?; until; generatedAt
   totals: UsageAggregate        // runs/completed/failed/cancelled + tokens/costUsd/durationMs
+  pricing?: UsagePricing
+  endedByHour?: Array<{ weekday: number; hour: number; runs: number }>
   byBackend: Array<UsageAggregate & { key, label }>
   byAgent:   Array<UsageAggregate & { key, label }>
   errors: Array<{ code, title, count, retryable, lastSeenAt? }>
@@ -423,7 +456,9 @@ type SyncState = 'in-sync' | 'outdated' | 'missing'
 interface SkillTarget { id; label; dir; hint }
 ```
 
-`PermissionRequest`（`shared/contracts.ts`）：`{ requestId, toolName, reason, riskLevel, input?, options: [{ optionId, name, description?, response: { decision } }] }`。
+后端的 `PermissionRequest` 携带原始请求号、连接身份及可选撤销信号。主进程绑定任务、运行和回合，按连接区分同号请求。连接断开、回合结束、任务变更或同一身份的请求被替换时，旧卡片失效。
+
+`PermissionReply` 包含 `{ brokerId, requestToken, decision }`。`decision` 为 `shared/permission-protocol.ts` 中的判别联合，普通允许必须匹配一次性选项，拒绝可附理由。`always` 必须匹配后端明确建议的选项和作用域，`answer` 必须按问题 ID 逐项回答，`approve_plan` 校验计划摘要与版本，`leave` 仅在存在原生接管方时可用。后端必须显式提供相应能力。异步 `agentdeck_ask_user` 沿用独立流程。
 
 存储布局（`userData/`）：
 
@@ -489,6 +524,7 @@ interface AgentBackend {
   start(opts): Promise<BackendSession>
   // opts: {
   //   prompt, workdir, mode,
+  //   codexControlled?: boolean   // 仅 Codex 受控任务显式启用
   //   model?: string              // agent 钉死的模型覆盖；空 = 平台默认
   //   connection?: { name, baseURL, apiKey }   // API 预设覆盖，按会话内存注入
   //   resumeSessionId?: string    // 提供时走 session/resume
@@ -513,7 +549,7 @@ interface BackendSessionEvents {
   onHeartbeat?(turn?)                                          // 连接上有任何消息即回调：
                                                                // 供空转看门狗续命，长思考/后台子代理不误判超时
   onTurnEnd(r: { response, ok, error?, tokenCount?, durationMs?, delegationText? }, turn?)
-  onPermission?(req, turn?): Promise<{ optionId?, decision }>   // 可选；缺省自动放行
+  onPermission?(req, turn?): Promise<PermissionDecision>   // 按适配器的原生能力应答
   onLaunch?(handle: { stop() })                                 // 可选；进程拉起即注册取消句柄（属于会话）
   onSessionId?(sessionId: string, turn?)                        // 可选；首轮失败前也立即持久化，供 retry resume
 }
@@ -537,11 +573,45 @@ const scoped = bindTurn(events, turn)
 
 公共基建：`cli-common.ts`（JSONL 行解析、10 分钟空闲超时、5MB 输出上限看门狗）；`cli-locator.ts`（Windows npm `.cmd` 垫片解析到原生 exe / node 脚本，绕开 EINVAL）。dsh ACP 的组合配置内嵌于 `dsh-acp.ts`，启动时写入 dsh 仓库 `examples/acp-agent/agentdeck.cordis.yml`（loader 以 config 目录为锚解析插件），会话落盘 `~/.agentdeck/dsh-sessions`。
 
+### 后端能力与执行边界
+
+`src/shared/platform-support.ts` 按系统、后端、版本、动作和当前连接的证据裁决。`RuntimeSnapshot.platform` 提供主进程所在系统，旧快照可缺省。设置页的在线状态只代表探测成功。只有本次动作通过核验才显示相应证据，其他动作不会继承该结论。
+
+| 后端 | 执行约束 |
+|---|---|
+| Codex | 默认保留 `exec`、`resume`、`fork`。在设置中显式启用 `codexControlled` 后，新建或重新连接的任务通过 app-server 核验稳定版号、`on-request` 与只读沙箱，再发送正文。既有存活连接保持原模式。受控路径不支持分叉和 API 预设连接，核验失败不会退回跳过审批的 exec。命令、文件、权限和提问按连接、线程、回合及请求号隔离，`serverRequest/resolved` 和回合关闭会撤卡。模型列表和原生配额复用有界 RPC。仅匹配本机凭据快照与账户的外部订阅尝试原生读取，托管账户独立采集。 |
+| Claude Code | 后台观测校验注册文件、PID 域、进程启动时间和会话归属。宿主存活不能单独证明后台任务完成或仍在运行。 |
+| DSH | ACP 写出后未确认不得自动降级重发。仅明确未发或被拒且无副作用时允许安全回退。回调缺失拒绝授权，停止或结算撤回未决审批。 |
+| ZCode | 保持常驻连接和 MCP 重挂。恢复及分叉重挂若返回其他会话 ID，发送正文前终止。丢弃串会话事件，连接关闭、停止及回合更替撤卡。 |
+| Pi | 受控 RPC 将 `select`、`confirm`、`input` 映射到 `answer`。只发送原生 `value` 或 `confirmed`。不支持的对话、无回调或无效答案返回 `cancelled: true`，仅通知类无需应答。 |
+| agy | 未知版、预发行版及 1.5.24 之前的普通 CLI 按数据目录串行。达到版本条件后仍须持有进程内目录租约，仅不同会话可并行。同 ID 互斥，探测避让，真实登录态并发仍待实测。 |
+
+Windows 的 CLI 启动须先解析到原生程序或 Node 脚本。仅发现垫片或解析被拒绝时禁止执行。
+
 ---
 
 ## 5. 委派协议（`src/main/delegate.ts`）
 
-领队任务提示末尾自动附加能力说明；运行时截获标记驱动多 agent 协同。
+领队任务提示末尾自动附加能力说明，运行时截获标记驱动多 agent 协同。
+
+### 派单泳道
+
+「属性 → 动态」的泳道按父子任务展示**最近一次执行**。创建到启动为排队，启动到结束为执行，子单结束到 `delegateDeliveredAt` 为等待交付。用量按任务累计，缺报显示未知。追问会覆盖开始时间并清除结束与送达时间。派单账仅保留最近四次尝试和首条记录，缺少逐次结束时间。通过已有运行记录或尝试计数识别到追问或重试时隐藏排队段，旧记录可能无法精确还原。
+
+面板不遍读事件。仅展开单行时按该任务事件游标读取，取最近 240 条中的本次执行里程碑。切换或重试会隔离旧响应。
+
+### 投递、重试和逐批送达
+
+普通 MCP 派单在创建子单及工作树前先持久化受理凭证。`agentdeck_dispatch_worker` 可传 `deliveryId`（1–128 字符）与 `attachments: Array<{ id, version }>`（最多 32 个版本引用）。附件引用参与指纹计算，不传输文件。缺省由平台生成投递号。凭证含 `deliveryId`、`payloadFingerprint`、`attemptId` 和 `dispatchId`，其中 `requestKey` 仍用于语义匹配。重试必须保留投递号与原始有效参数。相同投递号和指纹返回已有凭证，参数或需求版本改变则拒绝复用。历史兼容路径可能返回 `deliveryGuaranteed: false`。
+
+| 回执 | 调用方行为 |
+|---|---|
+| `pending: true, accepted: true` | 已受理，建单尚在进行。结束当前回复等回灌，勿重派。 |
+| `pending: true, accepted: false` | 仍在核对原单归属。没有受理结论，勿重派。 |
+| `ok: false, accepted: true` | 按原凭证核对 `deliveryState`，不要换号重发。 |
+| `ok: false, accepted: false` 且无 pending | 本次未受理。检查错误及投递号冲突，保留已有派单。 |
+
+`Task.feedbackDelivery` 按 `feedbackId`、`batchIndex`、`reportVersionDigest` 预写并确认每批。重启跳过已确认批次，只有明确未发送或明确拒收且无副作用时才允许重试。送达不明、报告换代、部分确认后分组不一致时停止自动补发并保留核对证据。全部批次确认后才提交子单送达戳与总确认，再推进家族备注和回灌预算。
 
 ### 5.1 标记语法
 
@@ -687,7 +757,7 @@ server 会话映射如下：
 | `send` | `POST /session/:id/prompt_async` | 同一会话续聊 |
 | `stop` | `POST /session/:id/abort` | 兼容旧 `/interrupt` |
 | `close` | `DELETE /session/:id` | 关闭会话并终止 SSE |
-| permission | `POST /permission/:id/reply` | `allow` 映射 `once`，`deny` 映射 `reject` |
+| permission | `POST /permission/:id/reply` | `allow` 映射 `once`，`deny` 映射 `reject`，仅精确匹配持续授权选项时回复 `always` |
 
 事件通过 `GET /event?directory=...&after=<seq>` SSE 读取；断线后使用最近游标重连并按
 provider event id 去重。`text.delta`、`reasoning.delta`、`tool.input.delta`、
@@ -772,6 +842,12 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 
 ## 订阅配额三档余量预警
 
+窗口可带 `durationMs`。主进程只对成功刷新且身份代际仍有效的窗口采样，按账户、套餐、窗口与重置周期隔离。最多保留 64 个账户，每个账户 32 个窗口，每窗 48 个样本。原始历史留在主进程，公开视图可带 `trend { observedAt, validUntil, sampleCount, budgetPerHour, exhaustionAt? }`。每小时预算为剩余百分点除以距重置的小时数。样本跨度充分且余量下降时才按近期耗速估算耗尽时刻，只展示重置前的未来时刻。无有效窗口、刷新失败或读数过期时不预测，预测不触发告警或自动化。
+
+- `subscriptions:refresh-quota` 与定时刷新合并同账户、同凭据代际的并发请求。每批完成后统一广播最终账户列表和新增告警。429 后立即停止该账户的端点尝试，手动刷新也遵守 `retryAt`，最长一小时。无有效 Retry-After 时等待 60 秒。
+- 账户、配额和窗口可带 `observedAt`（成功观测时间）、`lastAttemptAt`、`retryAt`（均为毫秒时间戳）、`source` 与 `staleReason`。配额 `quality` 取 `valid`、`partial`、`empty` 或 `unavailable`。采集失败时保留旧读数及原观测时间。外部凭据被替换后不继承上个代际的快照和告警记录。
+- 自动化与预演共用目标账户判断。预设按实际凭据匹配，默认连接优先唯一的本地 CLI 账户。候选不明确时放行并记录原因。配额阈值只使用最近 60 分钟内观测且尚未重置的有效窗口，局部失效的窗口单独排除。
+
 - `subscriptions:alert-tiers-get` 返回当前三档剩余百分比预警配置 `{ tier1, tier2, tier3 }`（默认剩余 `50% / 25% / 5%` 全开）；`subscriptions:alert-tiers-set(tiers)` 保存三档开关与 1–99 严格递减整数阈值（`tier1 > tier2 > tier3`），同时对已知快照高于新阈值的窗口自动 re-arm。遗留 `subscriptions:threshold-get` / `subscriptions:threshold-set(number)`（50–100 整数，默认 80）保留兼容。
 - `subscriptions:updated` 广播 `{ accounts, threshold, alertTiers, alerts }`；账号视图和告警不包含凭证。每条 `QuotaAlert` 携带 `level`（`tier1 | tier2 | tier3`）与 `thresholdRemainingPercent`；每次成功刷新按窗口去重并跨档合并（单次仅发最严重的新跨越档位），配额重置回升后自动重新武装（re-arm），配置与记账持久化。配置账号后主进程每 30 分钟刷新。
 - `subscriptions:add-manual` 支持 `provider: 'glm' | 'deepseek'`（API Key）；GLM 可带 `region: 'cn' | 'intl'`（默认 `cn`）。DeepSeek 走 `GET https://api.deepseek.com/user/balance` 只读余额（Bearer Key；响应 `is_available` + `balance_infos[{ currency, total_balance, granted_balance, topped_up_balance }]`，金额为字符串，CNY/USD），投影为账号卡「账户余额」（总额 + 充值/赠金明细，`is_available:false` 时标注余额不足）；无滚动窗口、不参与危险线告警。`subscriptions:oauth-start` 支持 `antigravity`；`subscriptions:probe-preset` 对 `api.deepseek.com` 预设额外回填余额。
@@ -812,6 +888,20 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 - 推送事件 `quota-widget:state`：payload 同 `QuotaWidgetState`，开关/置顶/快捷键注册结果变化时由主进程向所有未销毁窗口广播（订阅侧 `onState` 返回取消函数）。
 - 主进程控制器 `src/main/quota-widget.ts`：几何持久化 `userData/quota-widget.json`，恢复按显示器 workArea 钳制（可见重叠 <48px 视为离屏，落主屏右下角并留 16px 边距）；全局快捷键默认 `Alt+Shift+Q`，被占用时降级为不注册（`shortcutRegistered: false`），绝不崩溃。`ctx.quotaWidget` 缺省（测试/旧装配）时本组 handler 不注册。
 
+### 10.1.1 全局待处理队列与独立边缘条
+
+托盘显示待处理、运行及未读失败数量。点击计数定位首个待处理任务，无待处理时定位未读失败。用户从托盘单独打开屏幕边缘条，收起请求 304×40 DIP，展开请求 400×420 DIP，实际尺寸受系统窗口下限与显示器工作区约束，使用 `showInactive()`。显示器增删与工作区变化按 200 ms 防抖钳制两类小窗，隐藏时不主动显示。边缘条只读已有订阅快照，保留三档可配置色标，忽略已失效的配额。
+
+| 可选桥 `bridge.attention` | IPC | 约束 |
+|---|---|---|
+| `snapshot()` | `attention:snapshot` | 主窗和边缘窗主框架可读，返回 `AttentionSnapshot` |
+| `onSnapshot(cb)` | `attention:updated` | 向边缘条推送，返回取消函数。订阅后读取初始快照，忽略旧 `revision` |
+| `setExpanded(boolean)` | `attention:set-expanded` | 仅边缘窗主框架可切换 |
+| `openTask(taskId)` | `attention:open-task` | 仅定位仍在当前队列中的任务，需输入文字时回主窗 |
+| `markSeen(key)` | `attention:mark-seen` | 用户明确已读后清除对应失败，旧标识不能清除新失败 |
+
+`pending` 按权限、提问、计划排序，未读失败单列。`featuredKey` 在候选稳定 2 秒且距上次切换至少 6 秒后切换，30 秒内切换 4 次后间隔延长至 12 秒。过期、撤销和裁决立即移除请求。异步提问用 `tasks:answer-question` 和 `questionId`。阻塞审批只用 `tasks:permission-respond` 传 `PermissionReply`，包括提供方提问和计划。主进程核对工作版本、运行、回合与连接，跨窗口竞争只接受首个有效回复。
+
 ### 10.2 主进程→渲染层视图导航广播 `app:navigate`
 
 | 通道 | payload | 方向 | 说明 |
@@ -846,7 +936,7 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 |---|---|---|---|
 | `tasks:followup-queue-add` | `id, input: PendingFollowUpAddInput` = `{ content, relay? }` | `PendingFollowUpAddResult` | `{ ok, item?, queued?, dispatched? }`；队列满返回 `ok:false` 带「队列已满」；`done` 快路径（队列空 + 无待答选项栏 + 无接力后继）不入队，直接续聊并返回 `dispatched:true` |
 | `tasks:followup-queue-update` | `id, itemId, content` | `IpcResult` | 改正文、清该条 `lastError`、保留队位；条目已被发送返回 `ok:false` |
-| `tasks:followup-queue-remove` | `id, itemId?` | `IpcResult` | 移除单条；**省略 `itemId` = 清空整条队列**（本就为空时幂等成功） |
+| `tasks:followup-queue-remove` | `id, itemId?` | `WithdrawalResult` | `withdrawal` 为 `removed` 时已移除未认领项，`accepted` 需走取消协议，`uncertain` 保留并待核对。省略 `itemId` 时原子清空，遇已受理或不明项整队保留，空队列幂等成功。 |
 
 - preload：`bridge.tasks.{enqueueFollowUp,updatePendingFollowUp,removePendingFollowUp}`。
 - 拒因：会议任务一律拒绝（提示改用会议插话）；子单、办公室会话、脑内会议成员不支持待发送追问（请在领队任务上操作）。

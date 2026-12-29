@@ -166,6 +166,26 @@ function trackOpenToolsAndReply(events: ReturnType<typeof useTaskEvents>['events
   return { currentActivity, streamingSince, replyEmittedAt }
 }
 
+// 详情页计算事件兜底，运行檐单独订阅阶段变化并复用这里的投影。
+export function runtimeRailStage(focusedTask: Task, lastEventAt: number, replyEmittedAt = 0): ResolvedRunRailStage | null {
+  const rt: TaskRuntimeStatus | undefined = focusedTask.runtimeStatus
+  if (!rt) return null
+  const meta = getRuntimeStageMeta(rt.phase)
+  const fallbackSince = rt.since || focusedTask.startedAt || focusedTask.createdAt || Date.now()
+  return {
+    phase: rt.phase,
+    group: rt.group || meta.group,
+    label: rt.label || meta.label,
+    shortLabel: meta.shortLabel,
+    ...(rt.detail ? { detail: rt.detail } : {}),
+    since: fallbackSince,
+    lastActivityAt: rt.lastActivityAt || lastEventAt || fallbackSince,
+    ...(rt.replyEmittedAt ? { replyEmittedAt: rt.replyEmittedAt } : replyEmittedAt > 0 ? { replyEmittedAt } : {}),
+    afterReply: Boolean(rt.afterReply || meta.afterReply),
+    fromRuntimeStatus: true
+  }
+}
+
 export function useRunRailInfo({ events, tasks, rootId, councils, consults, focusedTask }: RunRailInfoOptions) {
   const { currentActivity, streamingSince, replyEmittedAt } = useMemo(
     () => trackOpenToolsAndReply(events),
@@ -212,23 +232,8 @@ export function useRunRailInfo({ events, tasks, rootId, councils, consults, focu
 
   const stage = useMemo<ResolvedRunRailStage | null>(() => {
     if (focusedTask.status !== 'running' && focusedTask.status !== 'queued') return null
-    const rt: TaskRuntimeStatus | undefined = focusedTask.runtimeStatus
-    if (rt) {
-      const meta = getRuntimeStageMeta(rt.phase)
-      const fallbackSince = rt.since || focusedTask.startedAt || focusedTask.createdAt || Date.now()
-      return {
-        phase: rt.phase,
-        group: rt.group || meta.group,
-        label: rt.label || meta.label,
-        shortLabel: meta.shortLabel,
-        ...(rt.detail ? { detail: rt.detail } : {}),
-        since: fallbackSince,
-        lastActivityAt: rt.lastActivityAt || lastEventAt || fallbackSince,
-        ...(rt.replyEmittedAt ? { replyEmittedAt: rt.replyEmittedAt } : replyEmittedAt > 0 ? { replyEmittedAt } : {}),
-        afterReply: Boolean(rt.afterReply || meta.afterReply),
-        fromRuntimeStatus: true
-      }
-    }
+    const live = runtimeRailStage(focusedTask, lastEventAt, replyEmittedAt)
+    if (live) return live
 
     const described = describeTaskRuntimeStage(focusedTask)
     if (described && described.phase) {

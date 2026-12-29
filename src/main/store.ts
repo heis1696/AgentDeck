@@ -6,8 +6,6 @@ import { transferredWorkerIds } from './relay-safety'
 import { deliveryVersion, normalizeDeliveryHandoff } from './delivery-handoff'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  MAX_PENDING_FOLLOWUPS,
-  MAX_PENDING_FOLLOWUP_CONTENT,
   isBackgroundTaskKind,
   isMonitorEventLiveness,
   isTaskEventDurable,
@@ -35,6 +33,9 @@ import { executionRecordFromTask } from '../shared/taskflow'
 import { isWorktreeLockedForDelete, worktreePathKey } from './git'
 import { archiveChanges, normalizeRelayFields, persistRelayArchive, readRelayArchive, type RelayArchive } from './relay-archive'
 import { EventLog } from './event-log'
+import { normalizePendingFollowUps } from './pending-follow-up'
+import { normalizeFeedbackDelivery } from '../shared/feedback-delivery'
+import { taskReportVersion } from './execution/feedback-journal'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
 
 /** Version of the task index envelope, independent from per-task snapshots. */
@@ -62,7 +63,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
   'roundsUsed', 'handoff', 'continuousRelay', 'relayPlans', 'relayProgress', 'relayMessages', 'relayActions', 'relayGuard', 'relayResources', 'relayControl', 'relayIntent', 'relayRechecked', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'predictionRunModel', 'checkpointOrigin', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'deliveryHandoff', 'deliveryReview', 'deliveryTransferToTaskId', 'deliveryIntegrationNeedsReview', 'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
+  'deliveryHandoff', 'deliveryReview', 'deliveryTransferToTaskId', 'deliveryIntegrationNeedsReview', 'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'feedbackDelivery', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 const MAX_BACKGROUND_WAIT_TASKS = 32
@@ -307,6 +308,8 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
     else delete out.dispatchLedger
   }
 
+  if (out.feedbackDelivery !== undefined) out.feedbackDelivery = normalizeFeedbackDelivery(out.feedbackDelivery)
+
   // 统一家族 ID：只保留合法非空字符串（trim 后仍非空、钳制 160 字符），无效一律删除，
   // 不让伪造/损坏值成为隐式 schema。
   if (typeof out.familyId === 'string' && out.familyId.trim()) out.familyId = out.familyId.trim().slice(0, 160)
@@ -349,34 +352,10 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   }
   // 待发送追问队列清洗：非法元素整条丢弃（必填三项：非空 id / 非空 content / 正有限
   // createdAt），可选字段（relay/updatedAt/lastError）只清洗自身不否决整条；按 id 去重
-  // （先到先得），上限 MAX_PENDING_FOLLOWUPS（保队头 FIFO 序）。清空或本就非数组一律
-  // 删除字段，不给索引留下空数组/半形隐式 schema。
   if (Object.prototype.hasOwnProperty.call(out, 'pendingFollowUps')) {
-    const rawQueue = out.pendingFollowUps
-    if (Array.isArray(rawQueue)) {
-      const seenIds = new Set<string>()
-      const cleaned: PendingFollowUp[] = []
-      for (const entry of rawQueue) {
-        if (cleaned.length >= MAX_PENDING_FOLLOWUPS) break
-        if (!isJsonObject(entry)) continue
-        const id = typeof entry.id === 'string' ? entry.id.trim() : ''
-        const content = typeof entry.content === 'string' ? entry.content.trim().slice(0, MAX_PENDING_FOLLOWUP_CONTENT) : ''
-        const createdAt = entry.createdAt
-        if (!id || !content || typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) continue
-        if (seenIds.has(id)) continue
-        seenIds.add(id)
-        cleaned.push({
-          id,
-          content,
-          createdAt,
-          ...(entry.relay === true ? { relay: true } : {}),
-          ...(typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) && entry.updatedAt > 0 ? { updatedAt: entry.updatedAt } : {}),
-          ...(typeof entry.lastError === 'string' && entry.lastError.trim() ? { lastError: entry.lastError.trim().slice(0, 240) } : {})
-        })
-      }
-      if (cleaned.length) out.pendingFollowUps = cleaned
-      else delete out.pendingFollowUps
-    } else delete out.pendingFollowUps
+    const queue = normalizePendingFollowUps(out.pendingFollowUps)
+    if (queue) out.pendingFollowUps = queue
+    else delete out.pendingFollowUps
   }
 
   // 办公室会话标记迁移（一次性）：officeAgentId 是本仓库新增字段，旧办公室单没有它。
@@ -507,6 +486,7 @@ export interface TaskExpectation {
   gitOperationToken?: string
   deliveryTransferToTaskId?: string
   deliveryVersion?: string
+  reportVersionDigest?: string
   workdir?: string
   workVersion?: string
 }
@@ -529,6 +509,8 @@ function matchesTask(task: Task, expected: TaskExpectation): boolean {
       if (effectiveDelegateOwner(task) !== expected.delegateOwnerRunId) return false
     } else if (key === 'deliveryVersion') {
       if (expected.deliveryVersion !== undefined && deliveryVersion(task) !== expected.deliveryVersion) return false
+    } else if (key === 'reportVersionDigest') {
+      if (expected.reportVersionDigest !== undefined && taskReportVersion(task) !== expected.reportVersionDigest) return false
     } else if (key === 'executionOwner') {
       if (!sameExecutionOwner(task.executionOwner, expected.executionOwner)) return false
     } else if (key === 'gitOperationToken') {
@@ -910,8 +892,9 @@ export class TaskStore {
           const nextStatus = hasKey('status') ? patch.status : current.status
           const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold
           if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined
+          if (Object.prototype.hasOwnProperty.call(patch, 'feedbackDelivery')) patch = { ...patch, feedbackDelivery: normalizeFeedbackDelivery(patch.feedbackDelivery) }
           const patchKeys = Object.keys(patch) as Array<keyof Task>
-          const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'delegateOwnerRunId' || key === 'deliveryHandoff' || key === 'deliveryReview' || key === 'deliveryTransferToTaskId' || key === 'deliveryIntegrationNeedsReview')
+          const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'feedbackDelivery' || key === 'delegateDeliveredAt' || key === 'delegateOwnerRunId' || key === 'deliveryHandoff' || key === 'deliveryReview' || key === 'deliveryTransferToTaskId' || key === 'deliveryIntegrationNeedsReview')
           const task = mutableTask(id)!
           Object.assign(task, patch)
           if (!isDispatchMetaOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
@@ -1199,7 +1182,8 @@ export class TaskStore {
     })
   }
 
-  claimRun(id: string, expected: TaskExpectation, runId: string, owner: ExecutionOwner, patch: Partial<Task> = {}): Task | undefined {
+  claimRun(id: string, expected: TaskExpectation, runId: string, owner: ExecutionOwner, patch: Partial<Task> = {},
+    bindPending?: (tx: TaskTransaction, task: Task) => PendingFollowUp[] | undefined): Task | undefined {
     if (!owner.token || owner.pid !== process.pid || processOwnerState(owner) !== 'live') throw new Error('Invalid execution owner')
     return this.transaction((tx) => {
       const task = tx.get(id)
@@ -1220,6 +1204,11 @@ export class TaskStore {
         || isWorktreeLockedForDelete(patch.workdir)
         || isWorktreeLockedForDelete(patch.worktree?.path)
       ) return undefined
+      if (bindPending) {
+        const pendingFollowUps = bindPending(tx, task)
+        if (!pendingFollowUps) return undefined
+        patch = { ...patch, pendingFollowUps }
+      }
       const claimed = tx.update(id, { ...patch, status: 'running', runId, executionOwner: { ...owner, leaseExpiresAt: Date.now() + 30000 } }, expected)
       if (!claimed) return undefined
       // Bind disposition in the same transaction as the successor's run claim.

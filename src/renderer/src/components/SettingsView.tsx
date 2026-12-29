@@ -387,8 +387,13 @@ function GeneralSection() {
             { value: 'plan', label: 'plan', hint: '只读规划*' }
           ]}
           onChange={(v) => save({ mode: v as AppSettings['mode'] })}
-          hint={<span className="hint">* 当前版本确认请求也会自动放行，交互式确认在路线图上</span>}
+          hint={<span className="hint">具体权限取决于后端。Codex 默认使用跳过审批的 exec 模式。</span>}
         />
+        <label className="field row-field toggle-field">
+          <input type="checkbox" checked={settings.codexControlled === true} onChange={(e) => save({ codexControlled: e.target.checked })} />
+          <span>新建和恢复的 Codex 任务使用受控审批（实验性）</span>
+        </label>
+        <p className="hint">保留当前会话的原模式。受控模式要求 app-server 确认只读沙箱与逐次审批，无法核验时停止启动。暂不支持分叉或 API 预设。</p>
         <label className="field row-field toggle-field">
           <input type="checkbox" checked={settings.notifyOnDone} onChange={(e) => save({ notifyOnDone: e.target.checked })} />
           <span>任务完成/失败时弹系统通知</span>

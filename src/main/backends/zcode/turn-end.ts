@@ -18,6 +18,8 @@ export function finalizeLogicalTurn(
   turn.turnInFlight = false
   turn.turnActive = false
   turn.delegationScanAccum = ''
+  // 逻辑回合收尾即撤卡（含 detachDegraded 直入本出口的路径）：在途审批不再可答
+  ctx.revokeOpenPermissions?.('logical turn finalized')
   // 先清 UI 等待栏，再发终态（onTurnEnd）
   turn.channel()?.onBackgroundWait?.(null)
   if (turn.swallowingStaleTurnEnd) return
@@ -49,6 +51,9 @@ export function handleTurnEnd(
   const ended = { ...r, response, delegationText: turn.delegationScanAccum || undefined }
   turn.lastTurnEnd = ended
   turn.turnActive = false
+  // 回合段收尾即在途审批撤卡：权限挂着时回合不可能正常完成，收尾时刻还开着的卡
+  // 只可能是孤儿（CLI 已放弃等待），撤销后迟到决策不再回包、UI 卡片随信号关闭
+  ctx.revokeOpenPermissions?.('turn segment ended')
   if (turn.turnResolver) {
     const res = turn.turnResolver
     turn.turnResolver = null

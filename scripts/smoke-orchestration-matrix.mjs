@@ -412,7 +412,7 @@ async function scenarioEpipeFollowUpRunIdentity() {
       return Promise.resolve({
         sessionId: resumed ? 'epipe-resumed' : 'epipe-live',
         async send() {
-          if (!resumed) throw new Error('write EPIPE')
+          if (!resumed) throw Object.assign(new Error('write EPIPE'), { delivery: 'not_sent' })
         },
         async stop() {},
         async close() {}

@@ -24,7 +24,9 @@ try { Object.defineProperty(globalThis, 'navigator', { value: window.navigator, 
 const bridgeState = {
   events: [],
   permissions: [{
-    requestId: 'permission-1',
+    brokerId: 'permission-1',
+    requestedAt: Date.now(),
+    expiresAt: Date.now() + 300_000,
     requestToken: 'permission-token',
     toolName: 'Shell',
     reason: 'Allow the command?',

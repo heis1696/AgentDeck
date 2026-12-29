@@ -52,6 +52,8 @@ export interface IpcContext {
   readonly agyAccounts?: AgyAccountManager
   /** Optional desktop quota widget controller (quota-widget:* IPC; tests may inject a fake). */
   readonly quotaWidget?: QuotaWidgetController
+  readonly checkAttentionSender?: (event: Electron.IpcMainInvokeEvent) => void
+  readonly onTaskDeleted?: (id: string) => void
   /** Optional team-evolution stores & service (worker reviews, agent revisions, clone/tune/rollback). */
   readonly workerReviewStore?: WorkerReviewStore
   readonly agentRevisionStore?: AgentRevisionStore

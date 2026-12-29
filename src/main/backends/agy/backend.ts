@@ -1,12 +1,11 @@
-import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import type { AgentBackend, BackendSession, BackendTurnResult, BackendTurnStamp } from '../types'
 import { bindTurn, turnErrorWithReason } from '../types'
 import type { ThinkingLevel } from '../../../shared/types'
-import { resolveBackendCwd, type CliJsonlRunner } from '../cli-common'
+import { resolveBackendCwd } from '../cli-common'
 import { resolveAgyOverlayDir } from './overlay'
-import { resolveAgy } from './locator'
-import { runAgyTurn } from './run-turn'
+import { probeAgy } from './locator'
+import { runAgyTurn, type AgyTurnHandle } from './run-turn'
 
 export function createAgyBackend(): AgentBackend {
   return {
@@ -18,77 +17,80 @@ export function createAgyBackend(): AgentBackend {
     supportsSessionMcp: true,
     // resumeSessionId 走 `agy --resume <conversationId>`：每回合独立进程按 provider 落盘会话恢复
     supportsResume: true,
-    async probe() {
-      const resolved = resolveAgy()
-      if (!resolved) return { ok: false, detail: 'PATH 或默认安装路径上找不到 agy' }
-      return new Promise((resolve) => {
-        execFile(resolved.command, [...resolved.prefixArgs, '--version'], { timeout: 15_000, windowsHide: true }, (err, stdout) => {
-          if (err) return resolve({ ok: false, detail: String(err.message).slice(0, 120) })
-          const ver = stdout.trim().split('\n')[0]?.slice(0, 60) ?? ''
-          resolve({ ok: true, detail: ver ? `agy ${ver}` : 'agy' })
-        })
-      })
-    },
+    probe: probeAgy,
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
       const dir = resolveBackendCwd(workdir)
       const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint || (extraMcpServers?.length ?? 0) > 0
-      let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
+      let overlayDir: string | undefined
+      const getOverlayDir = () => {
+        if (hasOverlay) overlayDir ??= resolveAgyOverlayDir(taskId || resumeSessionId)
+        return overlayDir
+      }
       const cleanupOverlay = () => {
         if (!overlayDir) return
         const target = overlayDir
         overlayDir = undefined
         try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
       }
-      let own: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'> | null = null
-      // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
-      let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
-      // 当前回合的监测降级无损释放入口（续聊回合已安装会话时直连 runner.detach()，绝不树杀）
-      let ownDetach: ((reason?: string) => void) | null = null
+      // 已结算的进程可能仍在退出，续聊等待期间也要保留本会话的清理句柄。
+      const own = new Set<AgyTurnHandle>()
+      const currentTurn = () => [...own].at(-1)
+      const stopAll = () => Promise.all([...own].map((handle) => handle.stop()))
+      const cleanupAfterExit = () => {
+        const pending = [...own].flatMap(({ runner }) => runner ? [runner.exited] : [])
+        if (pending.length) void Promise.all(pending).then(cleanupOverlay)
+        else cleanupOverlay()
+      }
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runAgyTurn(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
+      const runTurn = async (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) => {
+        let current: AgyTurnHandle | undefined
+        try {
+          return await runAgyTurn(
+            turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking,
+            (handle) => { current = handle; own.add(handle) },
+            systemPrompt, mcpEndpoint, getOverlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers
+          )
+        } finally {
+          const handle = current
+          if (handle?.runner) void handle.runner.exited.then(() => own.delete(handle))
+          else if (handle) own.delete(handle)
+        }
+      }
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)
       } catch (err) {
-        cleanupOverlay()
+        cleanupAfterExit()
         throw err
       }
-      if (!r.ok && r.error) {
-        const preserveDetached = r.endReason === 'background-wait-capped' || r.endReason === 'background-wait-degraded'
-        const activeOwn = own as Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'> | null
-        if (preserveDetached && activeOwn) void activeOwn.exited.then(cleanupOverlay)
-        else cleanupOverlay()
-        throw turnErrorWithReason(r.error, r.endReason)
+      if (!r.ok) {
+        cleanupAfterExit()
+        throw turnErrorWithReason(r.error || '回合失败', r.endReason)
       }
       const sid = r.sessionId
       const session: BackendSession = {
         sessionId: sid,
         turnScoped: true,
         // 后台任务等待逃生舱（首回合等待期会话尚不存在，走 onLaunch 句柄；续聊回合走这里）
-        completeBackgroundWait: () => (bgEscape ? bgEscape() : Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })),
+        completeBackgroundWait: () => currentTurn()?.completeBackgroundWait() ?? Promise.resolve({ ok: false, error: '当前不在后台任务等待中' }),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, opts?.idleTimeoutMs)
           if (!res.ok) throw turnErrorWithReason(res.error || '回合失败', res.endReason)
         },
         async stop() {
-          if (own?.isDetached()) return
-          await Promise.resolve(own?.kill())
+          await stopAll()
         },
         detachDegradedTurn(reason?: string) {
-          ownDetach?.(reason)
+          currentTurn()?.detach(reason)
         },
         async close() {
-          if (own?.isDetached()) {
-            void own.exited.then(cleanupOverlay)
-            return
-          }
           try {
-            const result = await own?.kill()
-            if (result && !result.ok) throw new Error(result.error || 'Antigravity process cleanup failed')
+            const results = await stopAll()
+            const failure = results.find((result) => !result.ok)
+            if (failure) throw new Error(failure.error || 'Antigravity process cleanup failed')
           } finally {
-            cleanupOverlay()
+            cleanupAfterExit()
           }
         }
       }

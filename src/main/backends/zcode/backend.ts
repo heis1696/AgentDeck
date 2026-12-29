@@ -115,7 +115,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         startCallbackTurn: () => startCallbackTurn(ctx),
         attachBgWaitController: () => attachBgWaitController(ctx),
         queryZcodeBackgroundTask: (taskId, signal) => queryZcodeBackgroundTask(conn, turnState.sessionIdHolder, ctx.bg, taskId, signal),
-        detachDegraded: (reason) => detachDegraded(ctx, reason)
+        detachDegraded: (reason) => detachDegraded(ctx, reason),
+        // 真实实现由 attachZcodeMessageHandler 装配（连接级许可闸门在那里创建）
+        revokeOpenPermissions: () => {}
       }
       const bg = createZcodeBgState(conn, turnState, monitor, {
         finalizeLogicalTurn: ctx.finalizeLogicalTurn,
@@ -142,7 +144,13 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             alwaysLoad: true
           }]
         : undefined
+      const resumedId = (result: JsonObject, expected: string) => {
+        const ids = [zcodeRecord(result.session).sessionId, result.sessionId]
+        if (ids.some(id => id !== undefined && id !== expected)) throw new Error('ZCode 恢复返回的会话 ID 不匹配')
+        return expected
+      }
       let sessionId = ''
+      let sending = false
       try {
         if (resumeSessionId) {
           const resumed = await conn.request<JsonObject>('session/resume', {
@@ -150,12 +158,13 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             workspace: { workspaceKey: cwd, workspacePath: cwd },
             ...(mcpServers ? { mcpServers } : {})
           })
-          sessionId = String(zcodeRecord(resumed.session).sessionId ?? resumeSessionId)
+          sessionId = resumedId(resumed, resumeSessionId)
         } else if (forkFromSessionId) {
-          await conn.request<JsonObject>('session/resume', {
+          const source = await conn.request<JsonObject>('session/resume', {
             sessionId: forkFromSessionId,
             workspace: { workspaceKey: cwd, workspacePath: cwd }
           })
+          resumedId(source, forkFromSessionId)
           const forked = await conn.request<JsonObject>('session/fork', {
             sessionId: forkFromSessionId
           })
@@ -171,14 +180,14 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             workspace: { workspaceKey: cwd, workspacePath: cwd },
             ...(mcpServers ? { mcpServers } : {})
           })
-          sessionId = String(zcodeRecord(mounted.session).sessionId ?? forkedId)
+          sessionId = resumedId(mounted, forkedId)
         } else {
           const created = await conn.request<JsonObject>('session/create', {
             workspace: { workspaceKey: cwd, workspacePath: cwd },
             mode: mode || 'yolo',
             ...(mcpServers ? { mcpServers } : {})
           })
-          sessionId = String(zcodeRecord(created.session).sessionId ?? '')
+          sessionId = asString(zcodeRecord(created.session).sessionId)
         }
         // 新协议：模型一律经 session/setModel 设置（create 的 model 参数执行期带不住
         // options，reasoning 模型会报 "Reasoning level is required"；setModel 是
@@ -213,9 +222,11 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         turnState.delegationScanAccum = ''
         bg.bgLedger.clear()
         turnState.openingResumed = false
+        sending = true
         await conn.request('session/send', { sessionId, content: prompt })
       } catch (error) {
         await conn.kill().catch(() => {})
+        if (!sending && error instanceof Error) throw Object.assign(error, { delivery: 'not_sent' })
         throw error
       }
 

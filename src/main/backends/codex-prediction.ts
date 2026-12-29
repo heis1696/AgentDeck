@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { isJsonObject, jsonObject, killProcessTree, sameExecutablePath, type JsonObject } from './cli-common'
+import { cliExecutionEnv, isJsonObject, jsonObject, killProcessTree, type JsonObject } from './cli-common'
 import { resolveCli } from './cli-locator'
 import type { CodexPredictionInput, NativePredictionResult } from './prompt-prediction'
 
@@ -91,11 +91,9 @@ export async function requestCodexPrediction(input: CodexPredictionInput): Promi
 
   let child: ChildProcessWithoutNullStreams
   try {
-    const env = { ...process.env }
-    if (process.versions.electron && sameExecutablePath(cli.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
     child = spawn(cli.command, [
       ...cli.prefixArgs, 'app-server', '-c', 'features.prediction_preserve_parent_tools=false'
-    ], { cwd: input.workdir, env, windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe' })
+    ], { cwd: input.workdir, env: cliExecutionEnv(cli.command), windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe' })
   } catch {
     return { status: 'failed' }
   }

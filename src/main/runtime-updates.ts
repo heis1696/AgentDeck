@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { resolveCli } from './backends/cli-locator'
+import { cliExecutionEnv } from './backends/cli-common'
 import { RUNTIME_INSTALL_SPECS, probeRuntimes, acquireRuntimeMutation } from './runtime'
 import type { BackendId, RuntimeSnapshot, Task } from '../shared/types'
 import type { AgentBackend } from './backends/types'
@@ -61,7 +62,7 @@ type UpdateDeps = {
 }
 
 function exec(command: string, args: string[], timeout: number): Promise<string> {
-  return new Promise((resolve, reject) => execFile(command, args, { timeout, windowsHide: true, maxBuffer: 1024 * 1024, env: { ...process.env, ...(command === process.execPath && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } }, (error, stdout) => error ? reject(error) : resolve(stdout.trim())))
+  return new Promise((resolve, reject) => execFile(command, args, { timeout, windowsHide: true, maxBuffer: 1024 * 1024, env: cliExecutionEnv(command) }, (error, stdout) => error ? reject(error) : resolve(stdout.trim())))
 }
 
 function isWithin(root: string, child: string): boolean {

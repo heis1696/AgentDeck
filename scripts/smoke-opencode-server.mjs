@@ -65,7 +65,10 @@ const session = await backend.start({
   prompt: 'hello', workdir: unicodeDir, mode: 'build',
   events: {
     onEvent: (event) => events.push(event),
-    onPermission: async () => ({ decision: 'allow' }),
+    onPermission: async request => {
+      if (request.options.map(o => o.response.decision).join(',') !== 'once,reject') throw new Error('default permission must offer once and reject only')
+      return { decision: 'allow', optionId: 'once' }
+    },
     onTurnEnd: (result) => { ended = result }
   }
 })
@@ -105,20 +108,53 @@ for (const [choice, expected] of [
   [{ optionId: 'reject', decision: 'allow' }, 'reject'],
   [{ optionId: 'missing', decision: 'allow' }, 'reject'],
   [{ decision: 'allow' }, 'once'],
-  [{ optionId: 'always', decision: 'allow' }, 'always'],
+  [{ optionId: 'always', decision: 'always', scope: 'always' }, 'always'],
+  [{ optionId: 'always', decision: 'always', scope: 'session' }, 'reject'],
+  [{ optionId: 'always', decision: 'allow' }, 'reject'],
   [{ optionId: 'once', decision: 'allow' }, 'once']
 ]) {
   const before = calls.length
+  let captured = null
   const permissionSession = await createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch }).start({
     prompt: 'permission regression', workdir: 'D:/smoke', mode: 'build',
-    events: { onEvent() {}, onTurnEnd() {}, onPermission: async () => choice }
+    events: { onEvent() {}, onTurnEnd() {}, onPermission: async (request) => { captured = request; return choice } }
   })
   try {
+    if (!captured || typeof captured.connectionId !== 'string' || !captured.connectionId) throw new Error('permission request lacked connectionId')
+    if (!(captured.connectionSignal instanceof AbortSignal) || captured.connectionSignal.aborted) throw new Error('permission request lacked a live connection signal')
+    if (captured.requestId !== 'per-smoke') throw new Error(`permission request id was rewritten: ${String(captured.requestId)}`)
     const response = calls.slice(before).find((call) => call.path.endsWith('/reply'))
     if (response?.body.reply !== expected) throw new Error(`permission ${JSON.stringify(choice)} returned ${response?.body.reply}, expected ${expected}`)
   } finally { await permissionSession.close() }
 }
-console.log('PASS OpenCode denial overrides conflicting ids; explicit once/always options retain scope')
+console.log('PASS OpenCode denial overrides conflicting ids; plain allow never upgrades to always; typed always requires precise scope')
+
+// Withdraw an outstanding approval while the SSE reader is still receiving events.
+{
+  const before = calls.length
+  let withdrawn
+  let late
+  wireEvents.splice(1, 0, { id: 'withdraw', type: 'permission.replied', properties: { sessionID: 'ses-smoke', requestID: 'per-smoke' } })
+  const instance = await createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch }).start({
+    prompt: 'withdraw', workdir: 'D:/smoke', mode: 'build',
+    events: {
+      onEvent() {}, onTurnEnd() {},
+      onPermission: request => {
+        withdrawn = request.connectionSignal
+        return new Promise(resolve => { late = resolve })
+      }
+    }
+  })
+  try {
+    assert.equal(withdrawn?.aborted, true, 'withdrawal reaches the pending approval before the session closes')
+    late({ decision: 'allow', optionId: 'once' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert(!calls.slice(before).some(c => c.path.endsWith('/reply')), 'withdrawn approval cannot be sent')
+  } finally {
+    wireEvents.splice(1, 1)
+    await instance.close()
+  }
+}
 
 let serverStarts = 0
 let serverStops = 0
@@ -196,3 +232,39 @@ await Promise.all([wrappedRetry.close(), wrappedRetry.close()])
 assert.equal(wrappedCloseAttempts, 2)
 assert.equal(wrappedServerStops, 1)
 console.log('PASS production wrapper retains failed-close leases and coalesces successful retries')
+
+// 闭连迟到：连接真实关闭后（可重连的临时 SSE 断开不算）才返回的放行决策经回包槽作废，绝不发出 /reply
+wireEvents.length = 0
+wireEvents.push({ id: 'late-perm', type: 'permission.asked', properties: { sessionID: 'ses-smoke', id: 'per-late', permission: 'file.read', options: [{ optionId: 'once', response: { decision: 'allow' } }, { optionId: 'always', response: { decision: 'always' } }, { optionId: 'deny', response: { decision: 'deny' } }] } })
+{
+  let releaseLate = () => {}
+  const gate = new Promise((resolve) => { releaseLate = resolve })
+  let lateRequest = null
+  let launchHandle = null
+  const repliesBefore = calls.filter((call) => call.path.endsWith('/reply')).length
+  // start 要等首回合收场才返回：权限挂住期间经 onLaunch 句柄中止，
+  // 首回合失败路径同样会关闭许可闸门（connectionSignal abort、回包槽作废）
+  const startSettled = createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch }).start({
+    prompt: 'late permission', workdir: 'D:/smoke', mode: 'build',
+    events: {
+      onEvent() {}, onTurnEnd() {}, onLaunch: (handle) => { launchHandle = handle },
+      onPermission: (request) => {
+        if (request.requestId !== 'per-late') return { decision: 'deny' }
+        lateRequest = request
+        return gate.then(() => ({ decision: 'always', optionId: 'always', scope: 'always' }))
+      }
+    }
+  }).then(() => null, (error) => error)
+  for (let attempt = 0; attempt < 100 && !lateRequest; attempt++) await new Promise((resolve) => setTimeout(resolve, 20))
+  if (!lateRequest) throw new Error('late permission request never reached onPermission')
+  if (typeof lateRequest.connectionId !== 'string' || !lateRequest.connectionId) throw new Error('OpenCode permission request lacked connectionId')
+  if (!(lateRequest.connectionSignal instanceof AbortSignal) || lateRequest.connectionSignal.aborted) throw new Error('OpenCode permission request lacked a live connection signal')
+  await launchHandle.stop()
+  const startError = await startSettled
+  if (!startError) throw new Error('interrupted late-permission session should fail its first turn')
+  if (!lateRequest.connectionSignal.aborted) throw new Error('connection signal did not abort once the session closed')
+  releaseLate()
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  if (calls.filter((call) => call.path.endsWith('/reply')).length !== repliesBefore) throw new Error('a decision returned after close must not POST /reply')
+  console.log('PASS OpenCode late decision after close is dropped by the reply gate')
+}

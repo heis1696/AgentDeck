@@ -318,7 +318,7 @@ console.log('4. TaskFeedbackArchive 跨 Run 读取、防碰撞、防旧版与有
   })
   run1.registry.updateCopyInfo(r1Ccl.reportId, {
     copyPath: '.agentdeck-reports/t_ccl_1_m1.md',
-    copyAbsPath: '/repo/.agentdeck-reports/t_ccl_1_m1.md',
+    copyAbsPath: path.join(os.tmpdir(), 'agentdeck-fb-archive', '.agentdeck-reports', 't_ccl_1_m1.md'),
     copyLocation: 'repo'
   })
   run1.registry.registerConsultReport({

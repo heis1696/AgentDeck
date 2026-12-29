@@ -1,6 +1,6 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
-import { App } from './App'
+import { EdgeBarApp } from './components/attention/EdgeBarApp'
 import { QuotaWidgetApp } from './components/usage/QuotaWidgetApp'
 import { bridge } from './api'
 import { dismissSplash } from './splash'
@@ -60,16 +60,23 @@ setSharedPathKeyPlatform(bridge?.platform)
 // 订阅配额悬浮小窗（?window=quota-widget）：独立渲染树，绝不挂载主应用 <App />——
 // 避免拉任务目录、订阅桌面告警通知（桌面通知由主窗统一发）。index.html 的同步内联
 // 脚本已先行摘除开机动画层（小窗永不播放开机视频），这里 dismissSplash 兜底幂等。
-const isQuotaWidget = new URLSearchParams(window.location.search).get('window') === 'quota-widget'
+const windowKind = new URLSearchParams(window.location.search).get('window')
 const host = document.getElementById('root')!
-if (isQuotaWidget) {
+if (windowKind === 'edge-bar') {
+  dismissSplash()
+  createRoot(host).render(<React.StrictMode><EdgeBarApp /></React.StrictMode>)
+} else if (windowKind === 'quota-widget') {
   dismissSplash()
   createRoot(host).render(
     <React.StrictMode>
       <QuotaWidgetApp />
     </React.StrictMode>
   )
-} else {
+}
+
+// Keep the main App import synchronous. Older shells can still open widgets via index.html.
+export function mountDesktop(App: React.ComponentType) {
+  if (windowKind === 'edge-bar' || windowKind === 'quota-widget') return
   createRoot(host).render(
     <React.StrictMode>
       <App />

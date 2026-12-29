@@ -517,8 +517,8 @@ function TaskComposerInput({
     const res = await taskService.removePendingFollowUp(rootId, itemId)
     if (!res.ok) {
       // 主进程错误码区分「已自动发出」与「不存在」：前者不是失败，别让用户以为丢了消息
-      ui.toast.error(res.code === 'pending_followup_already_sent'
-        ? '该消息已自动发出，无法移除'
+      ui.toast.error(res.withdrawal === 'accepted' || res.code === 'pending_followup_already_sent'
+        ? '消息已受理。如需停止执行，请取消对应任务。'
         : `移除失败：${res.error ?? '未知错误'}`)
     }
   }, [rootId])

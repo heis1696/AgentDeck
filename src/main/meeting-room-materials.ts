@@ -133,7 +133,7 @@ async function collectChanges(workdir: string, source: Extract<MeetingSource, { 
   return { diff }
 }
 
-function writeImage(scratchDir: string, index: number, source: Extract<MeetingSource, { type: 'image' }>): string {
+export function writeImage(scratchDir: string, index: number, source: Extract<MeetingSource, { type: 'image' }>): string {
   let bytes: Buffer
   let extension: string | undefined
   if (source.dataUrl) {

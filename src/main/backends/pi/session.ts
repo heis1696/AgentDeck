@@ -1,6 +1,7 @@
 import type { ContextUsagePatch } from '../../../shared/types'
 import { jsonNumber, jsonObject, jsonString } from '../cli-common'
 import type { BackendSession, BackendTurnOptions, BackendTurnStamp } from '../types'
+import { withdrawPiDialogs } from './settlement'
 import { CLOSE_GRACE_MS } from './rpc'
 import { COMPACT_TIMEOUT_MS } from './compact'
 import { cleanupFiles } from './temp-files'
@@ -15,6 +16,9 @@ export async function closePiSession(ctx: PiSessionContext): Promise<void> {
     return
   }
   ctx.scope.closed = true
+  // 连接终结：在途提问卡全量撤销并关许可闸门（迟到回复停发），再结算在途回合
+  withdrawPiDialogs(ctx)
+  ctx.scope.permission.close('Pi 会话已关闭')
   const state = ctx.scope.activeTurn
   if (state && !state.settled && !state.settling) {
     await settleTurnNow(ctx, state, { forceOk: false, forceError: 'Pi 会话已关闭', queryStats: false })

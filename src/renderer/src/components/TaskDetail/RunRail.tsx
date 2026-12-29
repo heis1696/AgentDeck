@@ -13,7 +13,8 @@ import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isParkedQueued, isSuspendedRunning, suspendedDetailLabel } from '../../labels'
 import { ElapsedTime } from '../../ui/ElapsedTime'
 import { RuntimeDiagnosticsPopover } from './RuntimeDiagnosticsPopover'
-import type { ResolvedRunRailStage, useRunRailInfo } from './useRunRailInfo'
+import { useRuntimeTask } from '../../hooks/useRuntimeStatus'
+import { runtimeRailStage, type ResolvedRunRailStage, type useRunRailInfo } from './useRunRailInfo'
 
 type RunRailInfo = ReturnType<typeof useRunRailInfo>
 
@@ -52,7 +53,7 @@ interface RunRailProps {
 }
 
 export function RunRail({
-  focusedTask,
+  focusedTask: task,
   statusLabel,
   currentActivity,
   stage: providedStage,
@@ -83,6 +84,7 @@ export function RunRail({
   onCloseQuickGuide,
   quickGuidePopover
 }: RunRailProps) {
+  const focusedTask = useRuntimeTask(task)
   const [diagOpen, setDiagOpen] = useState(false)
   const [consultListOpen, setConsultListOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -190,6 +192,10 @@ export function RunRail({
 
   // 允许单测或调用方不显式传 stage 时自行从 focusedTask / currentActivity 兜底合成
   const resolvedStage = useMemo<ResolvedRunRailStage>(() => {
+    if (focusedTask !== task) {
+      const live = runtimeRailStage(focusedTask, lastEventAt, providedStage?.replyEmittedAt)
+      if (live) return live
+    }
     if (providedStage) return providedStage
     const described = describeTaskRuntimeStage(focusedTask)
     const phase = described?.phase ?? (currentActivity ? 'tool' : 'thinking')
@@ -207,7 +213,7 @@ export function RunRail({
       afterReply: Boolean(described?.afterReply),
       fromRuntimeStatus: Boolean(focusedTask.runtimeStatus)
     }
-  }, [currentActivity, focusedTask, lastEventAt, now, providedStage])
+  }, [currentActivity, focusedTask, lastEventAt, now, providedStage, task])
 
   const suspended = isSuspendedRunning(focusedTask)
   const silence = useMemo(

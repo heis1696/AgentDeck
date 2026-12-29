@@ -1,9 +1,9 @@
+import { useEffect, useState } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import {
   AGENT_THINKING_VALUES,
   BACKEND_IDS,
   type AgentThinking,
-  type AutomationKind,
   type PatrolChangeGate,
   type PatrolSchedule,
   type PlaybookVariable
@@ -12,32 +12,14 @@ import { isSystemAgent } from '../../../../shared/triage'
 import { bridge, type AgentInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import {
+  type AutomationFormDraft,
   ACTIVE_WORKSPACE_TOKEN,
   basenameOfPath,
   extractPromptVariableKeys
 } from './automationModel'
+import { AutomationDraftPreview, deriveAutomationDraftPlan, serializeDraftSnapshot } from './AutomationDraftPreview'
 
-export interface AutomationFormDraft {
-  editingId: string | null
-  kind: AutomationKind
-  name: string
-  description: string
-  prompt: string
-  workdir: string
-  agentId: string
-  thinking: AgentThinking | ''
-  scheduleMode: PatrolSchedule['mode']
-  scheduleMinutes: number
-  scheduleHour: number
-  scheduleMinute: number
-  missedPolicy: 'skip' | 'run_once'
-  changeGate: PatrolChangeGate
-  quotaGuard: 'off' | 'tier2' | 'tier3'
-  outputSelect: 'issue' | 'issue_on_alert' | 'run_only'
-  pinned: boolean
-  variables: PlaybookVariable[]
-  enabled: boolean
-}
+export type { AutomationFormDraft } from './automationModel'
 
 export const DEFAULT_FORM_DRAFT: AutomationFormDraft = {
   editingId: null,
@@ -96,12 +78,28 @@ export function AutomationDialog({
     trap: true
   })
 
+  const [previewKey, setPreviewKey] = useState<string | null>(null)
+  const previewMode = open && previewKey !== null && previewKey === serializeDraftSnapshot(draft, activeWorkspace)
+  useEffect(() => {
+    if (!previewMode) setPreviewKey(null)
+  }, [previewMode])
+
+  const enterPreview = () => setPreviewKey(serializeDraftSnapshot(draft, activeWorkspace))
+  const exitPreview = () => setPreviewKey(null)
+
   if (!open) return null
 
   const isEdit = Boolean(draft.editingId)
   const patch = (partial: Partial<AutomationFormDraft>) => {
     onChange((prev) => ({ ...prev, ...partial }))
   }
+
+  // 预演确认保存与原表单保存按钮完全同口径：同一禁用条件、同一 onSubmit、同一文案规则
+  const plan = previewMode ? deriveAutomationDraftPlan(draft, agents, activeWorkspace) : null
+  const confirmDisabled = !draft.name.trim() || !draft.prompt.trim() || submitting
+  const previewConfirmLabel = isCurrentSubmitting
+    ? (isEdit ? '保存中…' : '创建中…')
+    : (isEdit ? '确认保存' : '确认创建')
 
   const pickWorkdir = async () => {
     const dir = await bridge.pickDir()
@@ -156,28 +154,41 @@ export function AutomationDialog({
       >
         <div className="ad-dialog-head">
           <h2>{isEdit ? '编辑自动化' : '新建自动化'}</h2>
-          <div className="ad-kind-switch" role="tablist" aria-label="自动化类型">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={draft.kind === 'patrol'}
-              className={`ad-kind-btn ${draft.kind === 'patrol' ? 'active' : ''}`}
-              onClick={() => patch({ kind: 'patrol' })}
-            >
-              智能值班 Patrol
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={draft.kind === 'playbook'}
-              className={`ad-kind-btn ${draft.kind === 'playbook' ? 'active' : ''}`}
-              onClick={() => patch({ kind: 'playbook' })}
-            >
-              工程剧本 Playbook
-            </button>
-          </div>
+          {/* 预演模式下收起类型切换：预演是只读检查，不提供任何会改动草稿的控件 */}
+          {!previewMode && (
+            <div className="ad-kind-switch" role="tablist" aria-label="自动化类型">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={draft.kind === 'patrol'}
+                className={`ad-kind-btn ${draft.kind === 'patrol' ? 'active' : ''}`}
+                onClick={() => patch({ kind: 'patrol' })}
+              >
+                智能值班 Patrol
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={draft.kind === 'playbook'}
+                className={`ad-kind-btn ${draft.kind === 'playbook' ? 'active' : ''}`}
+                onClick={() => patch({ kind: 'playbook' })}
+              >
+                工程剧本 Playbook
+              </button>
+            </div>
+          )}
         </div>
 
+        {previewMode && plan ? (
+          <AutomationDraftPreview
+            plan={plan}
+            confirmLabel={previewConfirmLabel}
+            confirmDisabled={confirmDisabled}
+            onBack={exitPreview}
+            onConfirm={() => { exitPreview(); onSubmit() }}
+          />
+        ) : (
+          <>
         <label className="field">
           <span>名称</span>
           <input
@@ -494,6 +505,15 @@ export function AutomationDialog({
           </button>
           <button
             type="button"
+            className="btn ghost"
+            data-automation-draft-enter
+            disabled={submitting}
+            onClick={enterPreview}
+          >
+            草稿预演
+          </button>
+          <button
+            type="button"
             className="btn primary"
             disabled={!draft.name.trim() || !draft.prompt.trim() || submitting}
             onClick={onSubmit}
@@ -501,6 +521,8 @@ export function AutomationDialog({
             {isCurrentSubmitting ? (isEdit ? '保存中…' : '创建中…') : (isEdit ? '保存' : '创建')}
           </button>
         </div>
+          </>
+        )}
       </div>
     </div>
   )

@@ -122,6 +122,45 @@ if (followUpOptions.relay !== true || followUpOptions.collectFinal !== true) thr
 expectReject(() => validation.parseFollowUpOptions({ collectFinal: 'yes' }), 'invalid collectFinal flag')
 expectReject(() => validation.parseFollowUpOptions({ unknown: true }), 'unknown follow-up option')
 expectReject(() => validation.parsePermissionDecision('later'), 'invalid permission decision')
+const permissionIdentity = { brokerId: 'broker', requestToken: 'token' }
+const decisions = [
+  { decision: 'allow', optionId: 'once' },
+  { decision: 'deny' },
+  { decision: 'deny', optionId: 'reject', reason: 'declined' },
+  { decision: 'always', optionId: 'remember', scope: 'project' },
+  { decision: 'answer', optionId: 'ask', answers: { q1: 'yes', q2: 'free text' } },
+  { decision: 'approve_plan', optionId: 'plan', digest: 'hash', version: 'v1' },
+  { decision: 'leave', optionId: 'native' }
+]
+for (const decision of decisions) {
+  const reply = { ...permissionIdentity, decision }
+  assert.deepEqual(validation.parsePermissionReply(reply), reply)
+  assert.deepEqual(validation.parsePermissionDecision(decision), decision)
+  assert.throws(() => validation.parsePermissionReply({ ...reply, requestId: 'raw' }))
+  assert.throws(() => validation.parsePermissionDecision({ ...decision, extra: true }))
+}
+for (const value of [
+  null, [], 'allow', { decision: 'allow' }, { decision: 'allow', optionId: '' },
+  { decision: 'allow', optionId: 1 }, { decision: 'deny', reason: ' '.repeat(3) },
+  { decision: 'deny', reason: 'x'.repeat(2049) }, { decision: 'deny', optionId: undefined },
+  { decision: 'always', optionId: 'a' }, { decision: 'always', optionId: 'a', scope: 7 },
+  { decision: 'approve_plan', optionId: 'p', digest: 'd' },
+  { decision: 'approve_plan', optionId: 'p', digest: 'd', version: 1 },
+  { decision: 'leave', optionId: 'a', handler: 'native' }, { decision: 'leave' },
+  { decision: 'allow', optionId: 'x'.repeat(513) }, { decision: 'other', optionId: 'o' },
+  Object.create(decisions[0]), { ...decisions[0], [Symbol('extra')]: 1 },
+  Object.defineProperty({ decision: 'allow' }, 'optionId', { get: () => 'x', enumerable: true })
+]) assert.throws(() => validation.parsePermissionDecision(value))
+for (const answers of [
+  {}, [], { q: 1 }, { q: '  ' }, { q: 'x'.repeat(16385) }, { constructor: 'x' },
+  JSON.parse('{"__proto__":"x"}'), Object.create({ q: 'yes' }),
+  Object.fromEntries(Array.from({ length: 65 }, (_, i) => [i, 'yes']))
+]) assert.throws(() => validation.parsePermissionDecision({ decision: 'answer', optionId: 'ask', answers }))
+const validReply = { ...permissionIdentity, decision: decisions[0] }
+for (const value of [
+  { ...validReply, brokerId: 1 }, { ...validReply, requestToken: '' }, { ...validReply, brokerId: 'x'.repeat(129) },
+  { decision: decisions[0], brokerId: 'broker' }, Object.create(validReply), { ...validReply, decision: 'allow' }
+]) assert.throws(() => validation.parsePermissionReply(value))
 expectReject(() => validation.parseAnalyticsRange({ since: 20, until: 10 }), 'reversed analytics range')
 expectReject(() => validation.parseNotification({ title: '', body: 'x' }), 'empty notification title')
 

@@ -1,7 +1,8 @@
 import type { BackendBackgroundObservation, BackendSessionEvents, BackgroundWaitMonitorRequest } from '../types'
 import { jsonString, type JsonObject } from '../cli-common'
 import { attachBackgroundWaitMonitor, bgDrainGraceMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from '../background-tasks'
-import type { ClaudeBgState, ClaudeSettlementState, ClaudeUsageState } from './types'
+import { createClaudePidObserver } from './pid-registry'
+import type { ClaudeBgState, ClaudeSettlementState, ClaudeTurnConfig, ClaudeUsageState } from './types'
 
 /** 显式终态通知的 outcome 映射：仅对明确终态状态定性，缺失或未识别状态返回 undefined（保持 unknown，绝不捏造成功/失败） */
 const CLAUDE_SUCCESS_STATUSES = new Set(['completed', 'succeeded', 'ok'])
@@ -14,8 +15,15 @@ const CLAUDE_FAILED_STATUSES = new Set([
 export function createClaudeBgState(
   events: BackendSessionEvents,
   usage: ClaudeUsageState,
-  settlement: ClaudeSettlementState
+  settlement: ClaudeSettlementState,
+  config?: Pick<ClaudeTurnConfig, 'workdir' | 'pidRegistry'>
 ): ClaudeBgState {
+  const pidObserver = createClaudePidObserver({
+    getPid: () => settlement.processPid,
+    getSessionId: () => settlement.sessionId,
+    workdir: config?.workdir ?? '',
+    isActive: () => !settlement.settled && state.bgWaiting && !settlement.runner?.isDetached()
+  }, config?.pidRegistry)
   // ---- 后台任务台账与等待态（以 background_tasks_changed 为权威全量同步源） ----
   const state: ClaudeBgState = {
     bgTasks: new Map<string, BackgroundTaskRecord>(),
@@ -35,6 +43,8 @@ export function createClaudeBgState(
     // ---- M3 观测信号（只增发可选 onMonitorSignal；调用方未提供时零开销，不改任何静默/上限裁决）----
     bgTerminalEmitted: new Set<string>(),
     bgStatusById: new Map<string, string>(),
+    lastPidEvidence: undefined,
+    lastVerifiedPidInstanceId: undefined,
     clearDrainTimer: () => {
       state.drainGen++
       if (state.drainTimer) { clearTimeout(state.drainTimer); state.drainTimer = undefined }
@@ -49,6 +59,9 @@ export function createClaudeBgState(
       state.bgWaitRemainingBudgetMs = undefined
       state.bgWaitDrainStartedMono = undefined
       state.bgWaitDrainClock = undefined
+      state.lastPidEvidence = undefined
+      state.lastVerifiedPidInstanceId = undefined
+      pidObserver.clear()
       const ctrl = state.bgWaitController
       state.bgWaitController = undefined
       ctrl?.finish(outcome, releaseReason)
@@ -99,6 +112,12 @@ export function createClaudeBgState(
       event,
       providerTaskId: rec.taskId,
       providerSessionId: settlement.sessionId || undefined,
+      ...(state.lastVerifiedPidInstanceId
+        && settlement.processPid !== undefined
+        && state.lastPidEvidence?.pid === settlement.processPid
+        && state.lastPidEvidence?.sessionId === settlement.sessionId
+        ? { providerInstanceId: state.lastVerifiedPidInstanceId }
+        : {}),
       kind: rec.kind ?? 'other',
       label: rec.label,
       ...(rec.toolName ? { toolName: rec.toolName } : {}),
@@ -126,6 +145,23 @@ export function createClaudeBgState(
       if (state.bgTerminalEmitted.has(rec.taskId)) return
       state.bgTerminalEmitted.add(rec.taskId)
       state.emitBgSignal(rec, 'terminal', extra)
+    },
+    /** 按需关联校验当前会话 Claude 主进程的 sessions/<pid>.json（仅作进程身份/存活补证，绝不推进进展或伪造终态） */
+    queryPidRegistryTask: async (taskId: string, signal?: AbortSignal) => {
+      if (settlement.settled || !state.bgWaiting || settlement.runner?.isDetached() || !state.bgTasks.has(taskId)) {
+        return null
+      }
+      const evidence = await pidObserver.probe(taskId, signal)
+      if (settlement.settled || !state.bgWaiting || settlement.runner?.isDetached() || !state.bgTasks.has(taskId)) {
+        return null
+      }
+      state.lastPidEvidence = evidence
+      if (evidence.verdict === 'verified' && evidence.trusted && evidence.hostLiveness === 'alive') {
+        state.lastVerifiedPidInstanceId = evidence.providerInstanceId
+        return { kind: 'output', status: 'started' }
+      }
+      state.lastVerifiedPidInstanceId = undefined
+      return { kind: 'output', status: 'unknown' }
     },
     /** 挂载唯一后台等待监测句柄（首次进入等待或排水窗重现后台任务时复用，重入严格按单调剩余总预算扣减，§8） */
     attachBgWaitController: () => {
@@ -157,6 +193,7 @@ export function createClaudeBgState(
           outputBytes: t.outputBytes,
           outputSignature: t.outputSignature
         })),
+        queryTask: (taskId, signal) => state.queryPidRegistryTask(taskId, signal),
         onStateChange: (update) => {
           if (settlement.settled || !state.bgWaiting || state.bgTasks.size === 0) return
           const prevProgress = state.bgWaitProgress

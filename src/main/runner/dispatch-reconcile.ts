@@ -2,6 +2,7 @@
 import { effectiveDelegateOwner, effectiveDispatchRecordOwner, type DispatchRecord } from '../../shared/dispatch-identity'
 import type { Task } from '../../shared/types'
 import type { DelegateCall } from '../collab-types'
+import { dispatchDigest, type DispatchDeliveryMatch } from '../dispatch-delivery'
 import type { OwnershipDispatchReconcileResult } from '../execution/child-spawner'
 import { runCondition, type RunClaim } from '../execution/identity'
 import { WORKTREE_ADD_MAX_TIMEOUT_MS } from '../git'
@@ -84,6 +85,7 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
   runId: string
   requestSpanId: string
   requestKey: string
+  delivery?: DispatchDeliveryMatch
   call: DelegateCall
   isActive: () => boolean
 }): Promise<OwnershipDispatchReconcileResult> {
@@ -94,7 +96,27 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
 
   // P-2 #1：本 Run 意在开新跨度时，即使 requestSpanId 指针写失败，也绝不把旧跨度记录当重试复用
   if (state.newSpanIntentRuns.has(input.runId)) {
-    return { kind: 'proceed_new' }
+    const currentSpan = ports.store.get(input.taskId)?.dispatchLedger?.spans.find((span) => span.id === input.requestSpanId)
+    return { kind: 'proceed_new', ...(currentSpan?.openedRunId !== input.runId ? { unpersistedRequirement: true } : {}) }
+  }
+
+  const matches = (rec: DispatchRecord): boolean => {
+    if (rec.requestSpanId !== input.requestSpanId || state.isObserveOnly(input.taskId, rec)) return false
+    if (input.delivery?.deliveryId !== undefined) {
+      return rec.deliveryId === input.delivery.deliveryId && rec.payloadFingerprint === input.delivery.payloadFingerprint
+    }
+    if (rec.deliveryId !== undefined) {
+      const fingerprint = input.delivery?.payloadFingerprint
+      if (rec.deliveryExplicit || !fingerprint) return false
+      // 跨度指针写入失败时按首派 Run 隔离新需求。仅当前恢复域内的同需求可核对该凭证。
+      return rec.payloadFingerprint === fingerprint ||
+        rec.payloadFingerprint === dispatchDigest([fingerprint, rec.originRunId])
+    }
+    // Old records contain only the semantic key and a subset of the effective parameters.
+    const call = input.call
+    return rec.requestKey === input.requestKey && rec.taskType === call.taskType
+      && !call.background && !call.thinking && !call.summary && !call.sparse && !call.attachments?.length
+      && !call.leaderWriteScope?.length && !call.writeScope?.length && !rec.writeScope?.length
   }
 
   const findAdoptedLinkedMatch = (): OwnershipDispatchReconcileResult | null => {
@@ -103,8 +125,7 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
     for (let i = records.length - 1; i >= 0; i--) {
       const rec = records[i]
       if (rec.channel !== 'mcp' || rec.protectable !== true) continue
-      if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
-      if (state.isObserveOnly(input.taskId, rec)) continue
+      if (!matches(rec) || state.taintOf(input.taskId, rec.dispatchId)) continue
       if (rec.isolated !== undefined) continue
       if (effectiveDispatchRecordOwner(rec) !== input.runId) continue
       if (rec.originRunId === input.runId && !(rec.adoptions?.length)) continue
@@ -129,6 +150,11 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
 
   const leader = ports.store.get(input.taskId)
   const records = leader?.dispatchLedger?.records ?? []
+  const currentTaint = records.find((rec) => matches(rec) && effectiveDispatchRecordOwner(rec) === input.runId
+    && state.taintOf(input.taskId, rec.dispatchId))
+  if (currentTaint) {
+    return { kind: 'reject', reason: `旧派单 ${currentTaint.dispatchId} 的执行证据待核对，拒绝重复建单` }
+  }
   const handoff = state.handoffs.get(input.taskId)
   const activeHandoff = handoff && handoff.runId === input.runId ? handoff : undefined
 
@@ -139,8 +165,7 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i]
     if (rec.channel !== 'mcp' || rec.protectable !== true) continue
-    if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
-    if (state.isObserveOnly(input.taskId, rec)) continue
+    if (!matches(rec)) continue
     if (rec.isolated === undefined) continue
     const owner = effectiveDispatchRecordOwner(rec) ?? ''
     if (activeHandoff && (activeHandoff.sourceRunIds.includes(owner) || owner === input.runId)) {
@@ -178,8 +203,7 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i]
     if (rec.channel !== 'mcp' || rec.protectable !== true) continue
-    if (rec.requestSpanId !== input.requestSpanId || rec.requestKey !== input.requestKey) continue
-    if (state.isObserveOnly(input.taskId, rec)) continue
+    if (!matches(rec)) continue
     if (rec.state !== 'linked') continue
     if (!activeHandoff.sourceRunIds.includes(effectiveDispatchRecordOwner(rec) ?? '')) continue
 
@@ -215,9 +239,7 @@ export async function reconcileOwnershipDispatch(recovery: ReconcileContext, inp
   const unsettled = latestRecords.find((rec) =>
     rec.channel === 'mcp'
     && rec.protectable === true
-    && rec.requestSpanId === input.requestSpanId
-    && rec.requestKey === input.requestKey
-    && !state.isObserveOnly(input.taskId, rec)
+    && matches(rec)
     && rec.state === 'accepted'
     && activeHandoff.sourceRunIds.includes(effectiveDispatchRecordOwner(rec) ?? '')
   )

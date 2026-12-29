@@ -1,12 +1,26 @@
 // Windows 兼容的 CLI 查找：npm 全局装的是 .cmd 垫片，Node 18+ 禁止直接 spawn .cmd
 // 解析垫片找到真实目标：原生 .exe 直接用；node 脚本用 node 跑
+import { platformSupport } from '../../shared/platform-support'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { cliExecutionEnv } from './cli-common'
+import { inspectWindowsCli, isRegularFile, realFile, scoopSidecar } from './windows-shim'
 
-/** 在 PATH 里找可执行文件；找不到返回 null */
-export function findOnPath(name: string): string | null {
-  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
+export type CliResolution =
+  | ({ kind: 'native' | 'node' } & ResolvedCli)
+  | { kind: 'discovered' | 'rejected'; origin: string; reason: string }
+
+export interface ResolvedCli {
+  /** 可直接 spawn 的命令 */
+  command: string
+  /** 前置参数（如 node 跑脚本时的脚本路径） */
+  prefixArgs: string[]
+  /** 原始找到的路径 */
+  origin: string
+}
+
+function* searchDirectories(): Generator<string> {
   const dirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':')
   const home = process.env.USERPROFILE || process.env.HOME
   const fallback = process.platform === 'win32'
@@ -18,12 +32,20 @@ export function findOnPath(name: string): string | null {
     const key = process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir)
     if (seen.has(key)) continue
     seen.add(key)
-    if (!dir) continue
-    for (const ext of exts) {
-      const full = path.join(dir, name + ext)
-      try {
-        if (fs.existsSync(full)) return full
-      } catch {}
+    yield dir
+  }
+}
+
+/** 在 PATH 里找可执行文件；找不到返回 null */
+export function findOnPath(name: string): string | null {
+  const windows = process.platform === 'win32'
+  const extensions = windows && !/\.(exe|cmd|bat|ps1|js|cjs|mjs)$/i.test(name)
+    ? ['.exe', '.cmd', '.bat', '', '.ps1', '.js', '.cjs', '.mjs']
+    : ['']
+  for (const dir of searchDirectories()) {
+    for (const ext of extensions) {
+      const file = path.join(dir, name + ext)
+      if (windows ? isRegularFile(file) : fs.existsSync(file)) return file
     }
   }
   return null
@@ -36,82 +58,54 @@ export function findOnPath(name: string): string | null {
  * 优先用系统 node，找不到才回退 process.execPath
  */
 export function findSystemNode(): string | null {
-  const onPath = findOnPath('node')
-  if (onPath && onPath.endsWith('.exe')) return onPath
-  const roots = [process.env.ProgramFiles ?? 'C:\\Program Files', process.env['ProgramFiles(x86)']].filter(Boolean) as string[]
-  for (const root of roots) {
-    const full = path.join(root, 'nodejs', 'node.exe')
-    if (fs.existsSync(full)) return full
+  if (process.platform !== 'win32') return null
+  const roots = [process.env.ProgramFiles ?? 'C:\\Program Files', process.env['ProgramFiles(x86)']]
+  const installs = roots.flatMap(root => root ? [path.join(root, 'nodejs')] : [])
+  for (const dir of [...(process.env.PATH ?? '').split(';'), ...installs]) {
+    if (!dir || !path.isAbsolute(dir)) continue
+    const file = path.join(dir, 'node.exe')
+    const real = realFile(file)
+    if (real && path.basename(real).toLowerCase() === 'node.exe' &&
+        !fs.existsSync(scoopSidecar(file)) && !fs.existsSync(scoopSidecar(real))) return file
   }
   return null
 }
 
-export interface ResolvedCli {
-  /** 可直接 spawn 的命令 */
-  command: string
-  /** 前置参数（如 node 跑脚本时的脚本路径） */
-  prefixArgs: string[]
-  /** 原始找到的路径 */
-  origin: string
+export function inspectCliPath(origin: string, args: readonly string[] = []): CliResolution {
+  if (process.platform === 'win32') {
+    const resolved = inspectWindowsCli(origin, args, findSystemNode)
+    const verdict = platformSupport({ backend: 'cli', os: process.platform, action: 'shim', shim: resolved.kind })
+    if (verdict.status !== 'verified' && 'command' in resolved) return { kind: 'rejected', origin, reason: verdict.reason }
+    return resolved
+  }
+  if (!isRegularFile(origin)) return { kind: 'rejected', origin, reason: 'CLI 路径不是普通文件' }
+  return { kind: 'native', command: origin, prefixArgs: [], origin }
 }
 
-/**
- * 解析 CLI 为可直接 spawn 的形态。
- * - 原生 exe → {command: exe路径}
- * - npm .cmd 垫片 → 读垫片内容找 node_modules 里的目标 js，用 node 跑；
- *   包内若带平台 exe（如 claude/codex 的原生二进制）优先用 exe
- */
+export function inspectCli(name: string, args: readonly string[] = []): CliResolution | null {
+  const origin = findOnPath(name)
+  return origin ? inspectCliPath(origin, args) : null
+}
+
 export function resolveCli(name: string): ResolvedCli | null {
-  const found = findOnPath(name)
-  if (!found) return null
-  if (found.endsWith('.exe') || (!found.endsWith('.cmd') && !found.endsWith('.bat'))) {
-    return { command: found, prefixArgs: [], origin: found }
-  }
-  // .cmd 垫片：npm 布局 <dir>/<name>.cmd + <dir>/node_modules/<pkg>/...
-  // 垫片最后一行是 "%dp0%\node_modules\<pkg>\<target>" %* —— 原样提取
-  const dir = path.dirname(found)
-  let pkgAndTarget: { pkg: string; target: string } | null = null
-  try {
-    const content = fs.readFileSync(found, 'utf8')
-    // 从后往前找最后一个 node_modules 引用（执行行在垫片末尾）：
-    // 形如 "%dp0%\node_modules\<pkg>\<target>" %*
-    const all = [...content.matchAll(/node_modules\\(@[^\\]+\\[^\\]+|[^\\]+)\\([^\s"%]+)/g)]
-    if (all.length) pkgAndTarget = { pkg: all[all.length - 1][1], target: all[all.length - 1][2] }
-  } catch {}
-  const candidates: Array<{ file: string; isJs: boolean }> = []
-  if (pkgAndTarget) {
-    const target = path.join(dir, 'node_modules', pkgAndTarget.pkg, pkgAndTarget.target)
-    if (fs.existsSync(target)) {
-      if (target.endsWith('.exe')) return { command: target, prefixArgs: [], origin: found }
-      const isJs = /\.(js|cjs|mjs)$/.test(target)
-      // 无扩展名脚本：看首行 shebang 判断是否 node 脚本
-      let js = isJs
-      if (!isJs) {
-        try {
-          const head = fs.readFileSync(target, 'utf8').slice(0, 200)
-          js = head.startsWith('#!')
-        } catch {}
-      }
-      candidates.push({ file: target, isJs: js })
-    }
-  }
-  for (const c of candidates) {
-    // node 脚本必须用真 node 跑：打包版 exe 收到 .js 参数会忽略并启动自己，
-    // dev 下 electron.exe 恰好把 .js 当单文件入口执行才掩盖了这个 bug
-    if (c.isJs) return { command: findSystemNode() ?? process.execPath, prefixArgs: [c.file], origin: found }
-    return { command: c.file, prefixArgs: [], origin: found }
-  }
-  return null
+  const result = inspectCli(name)
+  if (!result || !('command' in result)) return null
+  const { command, prefixArgs, origin } = result
+  return { command, prefixArgs, origin }
 }
 
 /** 探测 CLI 版本（存在性 + 版本号） */
 export function probeCli(name: string, args = ['--version']): Promise<{ ok: boolean; version?: string; path?: string; error?: string }> {
   return new Promise((resolve) => {
-    const resolved = resolveCli(name)
-    if (!resolved) return resolve({ ok: false, error: `PATH 上找不到 ${name}` })
-    execFile(resolved.command, [...resolved.prefixArgs, ...args], { timeout: 15000, windowsHide: true }, (err, stdout) => {
-      if (err) return resolve({ ok: false, path: resolved.origin, error: String(err.message).slice(0, 120) })
-      resolve({ ok: true, path: resolved.origin, version: stdout.trim().split('\n')[0].slice(0, 60) })
+    const result = inspectCli(name, args)
+    if (!result) return resolve({ ok: false, error: `PATH 上找不到 ${name}` })
+    if ('reason' in result) return resolve({ ok: false, path: result.origin, error: result.reason })
+    const { command, prefixArgs, origin } = result
+    execFile(command, [...prefixArgs, ...args], {
+      timeout: 15000, windowsHide: true, env: cliExecutionEnv(command)
+    }, (err, stdout) => {
+      if (err) return resolve({ ok: false, path: origin, error: String(err.message).slice(0, 120) })
+      resolve({ ok: true, path: origin, version: stdout.trim().split('\n')[0].slice(0, 60) })
     })
   })
 }

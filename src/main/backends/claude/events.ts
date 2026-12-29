@@ -105,7 +105,7 @@ function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
   if (!usage.sawAssistantUsage) {
     const fallbackUsage = anthropicContextUsage(rawUsage)
     if (fallbackUsage) {
-      config.events.onContextUsage?.({ ...fallbackUsage, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
+      config.events.onContextUsage?.({ ...fallbackUsage, aggregateFallback: true, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
     }
   }
   if (!bg.sawBackgroundTask && bg.bgTasks.size === 0) {

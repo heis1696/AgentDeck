@@ -1,5 +1,15 @@
 // 门面：实现按职责拆分到 ./dispatch-identity/，导出面与拆分前完全一致（scripts/check-split.mjs 核对）。
 export {
+  DISPATCH_DELIVERY_ID_MAX_LENGTH,
+  DISPATCH_ATTACHMENT_MAX_ITEMS,
+  normalizeDispatchDeliveryId,
+  normalizeDispatchAttachments,
+  readDispatchDeliveryIdentity,
+  type DispatchAttachmentRef,
+  type DispatchDeliveryIdentity,
+  type ArchivedDispatchDelivery
+} from './dispatch-identity/delivery'
+export {
   DISPATCH_LEDGER_VERSION,
   DISPATCH_LEDGER_MAX_SPANS,
   DISPATCH_LEDGER_MAX_RECORDS,

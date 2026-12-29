@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { findOnPath, resolveCli } from './backends/cli-locator'
+import { resolveCli } from './backends/cli-locator'
+import { cliExecutionEnv } from './backends/cli-common'
 import type { BackendId } from '../shared/types'
 import type { RuntimeInstallResult, RuntimeInstallSpecInfo } from '../shared/contracts'
 import type { AgentBackend } from './backends/types'
@@ -27,9 +28,9 @@ export async function probeRuntimes(backends: Iterable<AgentBackend>, tasks: Tas
     try {
       const result = await withTimeout(backend.probe(), timeoutMs)
       const version = result.detail.match(/\b(?:v|version\s*)?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][\w.-]+)?)\b/i)?.[1]
-      return { id: backend.id, label: backend.label, backend: backend.id, kind: 'local', health: result.ok ? 'online' : 'offline', detail: result.detail, ...(version ? { version } : {}), activeTaskCount: active.get(backend.id) ?? 0, checkedAt }
+      return { platform: process.platform, id: backend.id, label: backend.label, backend: backend.id, kind: 'local', health: result.ok ? 'online' : 'offline', detail: result.detail, ...(version ? { version } : {}), activeTaskCount: active.get(backend.id) ?? 0, checkedAt }
     } catch (error) {
-      return { id: backend.id, label: backend.label, backend: backend.id, kind: 'local', health: 'offline', detail: error instanceof Error ? error.message : String(error), activeTaskCount: active.get(backend.id) ?? 0, checkedAt }
+      return { platform: process.platform, id: backend.id, label: backend.label, backend: backend.id, kind: 'local', health: 'offline', detail: error instanceof Error ? error.message : String(error), activeTaskCount: active.get(backend.id) ?? 0, checkedAt }
     }
   }))
 }
@@ -68,12 +69,12 @@ export function acquireRuntimeMutation(backend: BackendId, mode: 'install' | 'up
   return () => { mutations.delete(backend) }
 }
 
-function runInstaller(command: string, args: string[], windowsVerbatimArguments = false): Promise<{ output: string; error?: string }> {
+function runInstaller(command: string, args: string[]): Promise<{ output: string; error?: string }> {
   return new Promise((resolve) => {
     let output = ''
     let timedOut = false
     let finished = false
-    const child = spawn(command, args, { windowsHide: true, windowsVerbatimArguments, detached: process.platform !== 'win32', env: { ...process.env, ...(command === process.execPath && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
+    const child = spawn(command, args, { windowsHide: true, detached: process.platform !== 'win32', env: cliExecutionEnv(command) })
     const append = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-4000) }
     child.stdout?.on('data', append)
     child.stderr?.on('data', append)
@@ -113,7 +114,6 @@ export function installRuntimeBackend(backendId: BackendId, backends: Iterable<A
     if (spec.mode === 'manual') return { ...base, ok: false, error: spec.note }
     let command: string
     let args: string[]
-    let verbatim = false
     if (backendId === 'agy') {
       command = process.platform === 'win32' ? 'powershell.exe' : 'sh'
       args = process.platform === 'win32' ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex'] : ['-lc', 'curl -fsSL https://antigravity.google/cli/install.sh | bash']
@@ -121,13 +121,14 @@ export function installRuntimeBackend(backendId: BackendId, backends: Iterable<A
       command = process.platform === 'win32' ? 'powershell.exe' : 'sh'
       args = process.platform === 'win32' ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://pi.dev/install.ps1 | iex'] : ['-lc', 'curl -fsSL https://pi.dev/install.sh | sh']
     } else {
+      // 只信四态解析结果：resolveCli 解不开的未知 npm 垫片绝不经 cmd.exe /c 代跑安装，
+      // 解析失败时安全报告并终止（用户可按 spec.command 在终端手动安装）
       const npm = resolveCli('npm')
-      const npmShim = process.platform === 'win32' ? findOnPath('npm') : null
-      if (!npm && !npmShim) return { ...base, ok: false, error: '未检测到 npm，请先安装 Node.js 18+' }
-      if (npm) { command = npm.command; args = [...npm.prefixArgs, 'install', '-g', npmPackages[backendId]!] }
-      else { verbatim = true; command = process.env.ComSpec || 'cmd.exe'; args = ['/d', '/s', '/c', `""${npmShim}" install -g ${npmPackages[backendId]}"`] }
+      if (!npm) return { ...base, ok: false, error: '未检测到 npm，或 npm 垫片无法安全解析；请先安装 Node.js 18+，或按上方命令在终端手动安装' }
+      command = npm.command
+      args = [...npm.prefixArgs, 'install', '-g', npmPackages[backendId]!]
     }
-    const result = await runInstaller(command, args, verbatim)
+    const result = await runInstaller(command, args)
     const backend = backendList.find((item) => item.id === backendId)
     const snapshot = backend ? (await probeRuntimes([backend], tasks))[0] : undefined
     const error = result.error || (!snapshot ? '安装完成，但未找到对应后端进行检测' : snapshot.health !== 'online' ? `安装完成，但检测仍未通过：${snapshot.detail}` : undefined)

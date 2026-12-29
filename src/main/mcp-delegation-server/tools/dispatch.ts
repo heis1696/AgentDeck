@@ -1,12 +1,15 @@
 // 派单、追问与审核。
 import {
+  DISPATCH_DELIVERY_ID_MAX_LENGTH,
   DISPATCH_TASK_TYPES,
   isDispatchTaskType,
+  normalizeDispatchAttachments,
+  normalizeDispatchDeliveryId,
   type DispatchFactInput,
   type DispatchTaskType
 } from '../../../shared/dispatch-identity'
 import type { DelegateCall } from '../../collab-types'
-import { type McpToolCallOutcome, type McpRunBinding, stateOf } from '../types'
+import { type DispatchWorkerReceipt, type McpToolCallOutcome, type McpRunBinding, stateOf } from '../types'
 import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings } from '../args'
 import { type ToolCallContext, awaitingUserQuestionError } from '../context'
 
@@ -27,7 +30,13 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
     reportDispatchRejected('no_roster')
     return { isError: true, payload: { ok: false, accepted: false, error: '当前任务角色没有可驱使的队员，不能派发子任务。' } }
   }
-  if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
+  const deliveryId = normalizeDispatchDeliveryId(args.deliveryId)
+  if (args.deliveryId !== undefined && !deliveryId) {
+    reportDispatchRejected('invalid_args')
+    return { isError: true, payload: { ok: false, accepted: false, error: `deliveryId 必须是非空且不含控制字符的字符串（最多 ${DISPATCH_DELIVERY_ID_MAX_LENGTH} 字符）。` } }
+  }
+  const replayOnly = snap.spawnsSuspended || snap.remainingRounds <= 0
+  if (replayOnly && !deliveryId) {
     reportDispatchRejected('budget')
     return { isError: true, payload: { ok: false, accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理新派单；请直接完成或输出最终总结。' } }
   }
@@ -63,9 +72,17 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
   const parsedWriteScope = parseWriteScopeArg(args.writeScope, 'writeScope')
   const parsedLeaderWriteScope = parseWriteScopeArg(args.leaderWriteScope, 'leaderWriteScope')
   parseWarnings.push(...parsedWriteScope.warnings, ...parsedLeaderWriteScope.warnings)
+  const attachments = normalizeDispatchAttachments(args.attachments === undefined ? [] : args.attachments)
+  if (!attachments) {
+    reportDispatchRejected('invalid_args')
+    return { isError: true, payload: { ok: false, accepted: false, error: 'attachments 必须提供有效的附件身份和版本。' } }
+  }
   const call: DelegateCall = {
     to,
     prompt,
+    ...(deliveryId ? { deliveryId } : {}),
+    ...(replayOnly ? { replayOnly: true } : {}),
+    ...(attachments.length ? { attachments } : {}),
     ...(typeof args.background === 'string' && args.background.trim() ? { background: args.background.trim() } : {}),
     ...(reason ? { reason } : {}),
     ...(summary ? { summary: true } : {}),
@@ -88,14 +105,19 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
       isError: true,
       payload: {
         ok: false,
-        accepted: false,
+        accepted: res.accepted === true,
+        ...receiptFields(res),
+        ...(res.deliveryState ? { deliveryState: res.deliveryState } : {}),
         error: res.error,
         validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, role: s.role ?? '', sharedWorkspace: !!s.sharedWorkspace })),
-        hint: '本单未建单（队员未收到任何指令）。请按错误原因在本回合直接改派、调整参数或自行处理。'
+        hint: res.accepted
+          ? '原投递已受理。请按原凭证核对建单状态。'
+          : '请按错误原因核对投递或调整参数。'
       }
     }
   }
-  runState.mcpMutationSeq++
+  const accepted = !('pending' in res) || res.accepted !== false
+  if (accepted) runState.mcpMutationSeq++
   const warnings = mergeReceiptWarnings(parseWarnings, res.warnings)
   const isB1 = entry.collabProtocol === 'b1'
   if (res.ok && 'pending' in res) {
@@ -105,16 +127,17 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
       isError: false,
       payload: {
         ok: true,
-        accepted: true,
+        accepted,
         pending: true,
-        ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
-        ...(res.adopted === true ? { adopted: true } : {}),
+        ...receiptFields(res),
         worker: res.worker,
         status: res.status,
         isolatedWorktree: res.isolatedWorktree,
         ...(taskTypeIgnored ? { taskTypeIgnored: true } : {}),
         ...(warnings ? { warnings } : {}),
-        nextStep: isB1
+        nextStep: !accepted
+          ? '正在核对派单状态，尚未确认受理。请保留原参数及投递编号，勿重复派发。'
+          : isB1
           ? '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，不轮询等待；可继续提交本批其余派单，或做不产生写入的只读工作，完成后结束当前回复，结果自动回灌。'
           : '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
       }
@@ -125,9 +148,7 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
     payload: {
       ok: true,
       accepted: true,
-      ...(res.deduplicated ? { deduplicated: true } : {}),
-      ...(typeof res.dispatchId === 'string' && res.dispatchId ? { dispatchId: res.dispatchId } : {}),
-      ...(res.adopted === true ? { adopted: true } : {}),
+      ...receiptFields(res),
       childTaskId: res.childId,
       worker: res.worker,
       status: res.status,
@@ -142,6 +163,18 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
           ? '已异步派单并在后台执行。可继续提交本批其余派单（如有），或做不产生写入的只读工作，完成后结束当前回复，不轮询，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
           : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。')
     }
+  }
+}
+
+function receiptFields(res: DispatchWorkerReceipt) {
+  const { dispatchId, requestSpanId, deliveryId, attemptId, payloadFingerprint, deliveryGuaranteed, adopted, deduplicated } = res
+  return {
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(requestSpanId ? { requestSpanId } : {}),
+    ...(deliveryId ? { deliveryId, attemptId, payloadFingerprint } : {}),
+    ...(deliveryGuaranteed === false ? { deliveryGuaranteed } : {}),
+    ...(adopted === true ? { adopted } : {}),
+    ...(deduplicated ? { deduplicated } : {})
   }
 }
 

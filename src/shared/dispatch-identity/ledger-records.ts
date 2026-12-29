@@ -1,6 +1,7 @@
 // 派单台账写入操作：open/close span、record* 归约与 markSpanDegraded（纯函数）。
 
 import type { RunTrigger } from '../types'
+import { readDispatchDeliveryIdentity, type DispatchDeliveryIdentity } from './delivery'
 import { normalizeWriteScopeEntry } from '../write-scope'
 import type {
   DispatchAttemptKind,
@@ -116,8 +117,9 @@ export function closeRequestSpan(
   spans[idx] = updatedSpan
   return pruneDispatchLedger({ ...ledger, spans })
 }
-export interface RecordDispatchAcceptedInput {
+export interface RecordDispatchAcceptedInput extends Partial<DispatchDeliveryIdentity> {
   dispatchId: string
+  deliveryExplicit?: true
   requestSpanId: string
   batchId: string
   originRunId: string
@@ -169,7 +171,11 @@ export function recordDispatchAccepted(
     return ledger
   }
   if (!ledger.spans.some((span) => span.id === requestSpanId)) return ledger
-  if (ledger.records.some((record) => record.dispatchId === dispatchId)) return ledger
+  const delivery = readDispatchDeliveryIdentity(input)
+  if (input.deliveryId !== undefined && !delivery) return ledger
+  if (ledger.records.some((record) => record.dispatchId === dispatchId
+    || (delivery && record.deliveryId === delivery.deliveryId))) return ledger
+  if (delivery && ledger.archivedDeliveries?.some((receipt) => receipt.deliveryId === delivery.deliveryId)) return ledger
 
   let shadowOf = nonEmptyString(input.shadowOf)
   let shadowStateAtAccept = nonEmptyString(input.shadowStateAtAccept)
@@ -204,6 +210,8 @@ export function recordDispatchAccepted(
 
   const record: DispatchRecord = {
     dispatchId,
+    ...delivery,
+    ...(delivery && input.deliveryExplicit ? { deliveryExplicit: true } : {}),
     requestSpanId,
     batchId,
     originRunId,

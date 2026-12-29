@@ -75,7 +75,7 @@ try {
             sends.push({ model, connection, content })
             if (behavior.disconnect) {
               behavior.disconnect = false
-              throw new Error('EPIPE')
+              throw Object.assign(new Error('EPIPE'), { delivery: 'not_sent' })
             }
             finish(stamp)
           },

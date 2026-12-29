@@ -267,7 +267,10 @@ console.log('3. 端到端 MCP 委派闭环：')
       // 重复派完全相同单子：幂等去重
       const dupDispatch = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', {
         to: 'Worker1',
-        prompt: '实现核心模块并写长报告'
+        prompt: '实现核心模块并写长报告',
+        background: '精简背景一\n精简背景二',
+        reason: '后端专长',
+        thinking: 'high'
       }, 5)
       check(!dupDispatch.isError && dupDispatch.payload.deduplicated === true && dupDispatch.payload.childTaskId === okDispatch.payload.childTaskId,
         '同回合重复派同单：幂等复用并标注 deduplicated=true')
@@ -916,6 +919,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     // P-4 ask_user 自定义补充缺省开启：allowCustom 描述由「允许用户填写自定义答案，默认关闭」(48B) 改为
     // 「默认开启自定义补充，传 false 关闭」(46B)，inputSchema 精确 -2B；仅影响带 ask_user 的画像（leader-* / solo），两态同增量
     const P4_ASK_USER_SCHEMA_DELTA_BYTES = -2
+    // tune_worker 移除 sharedWorkspace，增加 worker、name、systemPrompt、reason 长度约束。
+    const TUNE_PROPOSAL_SCHEMA_DELTA_BYTES = -22
 
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
@@ -1128,13 +1133,13 @@ console.log('3. 端到端 MCP 委派闭环：')
       '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
-    // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B = 16037B（26 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES
+    // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B = 16015B（26 个工具）
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 26 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      `9：leader-full 全部 26 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) + 调优提案(${TUNE_PROPOSAL_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {

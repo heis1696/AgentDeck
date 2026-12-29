@@ -8,7 +8,7 @@ import type { BackendTurnResult } from '../backends/types'
 import type { PendingChildSummary } from '../prompts'
 import type { ChildReviewInput, ChildReviewResult } from '../child-review'
 import type { MonitorManager } from '../execution/monitor'
-import type { PersistedReportCopyInfo } from '../execution/feedback-store'
+import type { PersistedReportCopyInfo, RunFeedbackState } from '../execution/feedback-store'
 import type { McpActiveReportEntry } from '../mcp-delegation-server'
 import type { DelegateCall, AgentLike, RoundNote, ReviewCall } from '../collab-types'
 
@@ -89,6 +89,8 @@ export interface DelegationContext {
   peekFamilyNotesDelta?: () => { version: number; deltaText: string } | null
   /** 仅在回灌 sendTurn 全部批次成功后提交家族备注已见版本 */
   commitFamilyNotesVersion?: (version: number) => void
+  /** 与其他回灌通道共享当前 Run 的存活状态和 MCP 副作用序号。 */
+  feedbackState?: RunFeedbackState
   /** 预算单写模式：由外层 RunFeedbackState 单点写入 Task.roundsUsed 时置 true，finalize 不再直接覆写 roundsUsed */
   manageRoundsExternally?: boolean
   /** 通知外层本次委派会话完成了 N 次回灌回合（计入全局 RunFeedbackBudget.feedbackTurns 保险上限） */

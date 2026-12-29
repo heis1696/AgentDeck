@@ -1,0 +1,16 @@
+import { homedir } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+// platform-boundary-allow test-unix-absolute-path -- Exercises a literal POSIX root in the parser.
+const paths = ['/repo/approved', '/repo/still-requires-review'];
+const ignoredRule = /* platform-boundary-allow test-home-write -- Wrong rule for this occurrence. */ '/repo/needs-review';
+const inline = /* platform-boundary-allow test-unix-absolute-path -- Tests a POSIX transcript path. */ '/repo/inline';
+const empty = /* platform-boundary-allow test-unix-absolute-path -- */ '/repo/empty';
+// platform-boundary-allow test-unix-absolute-path -- Too far from the source.
+
+const distant = '/repo/distant';
+const notAComment = `marker /* platform-boundary-allow test-unix-absolute-path -- Text inside a template. */`;
+const independent = '/repo/independent';
+// platform-boundary-allow test-home-write -- Fixture must verify compatibility with the legacy home location.
+writeFileSync(join(homedir(), 'synthetic.json'), '{}');
+writeFileSync(join(homedir(), 'other.json'), '{}');

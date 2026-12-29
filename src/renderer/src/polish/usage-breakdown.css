@@ -1,0 +1,85 @@
+/* ============================================================
+   用量构成与配额趋势提示（AGENT-HUD ⑭ §7.2 第三批）
+   - 消耗构成面板（UsageBreakdown）：费用实报覆盖率 / 缓存命中率 /
+     五类互斥 Token 堆叠条与图例 / 按模型分色堆叠
+   - 配额窗口趋势轻提示（QuotaTrendHint）：匀速预算 + 可选耗尽预测
+   全部颜色与字阶取自 tokens.css；由 UsageBreakdown.tsx 与
+   QuotaTrendHint.tsx 自行导入（与 meeting 组件同模式）。
+   ============================================================ */
+
+/* ---- 消耗构成面板 ---- */
+.ub-panel .ub-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px; margin-bottom: 12px;
+}
+.ub-metric {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+.ub-metric-label { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-caption); color: var(--text-dim); }
+.ub-metric-figure {
+  font-size: var(--text-title); font-weight: 600; color: var(--text); line-height: 1.3;
+  font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ub-metric-figure.is-unknown { color: var(--text-faint); }
+.ub-metric-sub {
+  font-size: var(--text-micro); color: var(--text-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+}
+
+/* ---- 五类互斥堆叠条 + 图例（与 us-io-bar 同构的圆角端盖约定） ---- */
+.ub-bar {
+  display: flex; gap: 2px; height: 8px;
+  border-radius: var(--radius-pill); background: var(--bg-hover); overflow: hidden;
+  margin: 2px 0 8px;
+}
+.ub-bar i { display: block; height: 100%; min-width: 2px; }
+.ub-bar i:first-child { border-radius: var(--radius-pill) 0 0 var(--radius-pill); }
+.ub-bar i:last-child { border-radius: 0 var(--radius-pill) var(--radius-pill) 0; }
+.ub-bar i:only-child { border-radius: var(--radius-pill); }
+.ub-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--text-micro); color: var(--text-dim); }
+.ub-legend span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.ub-legend i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.ub-legend b { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* 五类互斥语义色：新输入(靛) / 缓存读取(青) / 缓存写入(紫) / 可见输出(琥珀) / 推理(玫红) */
+.ub-cat-fresh { background: var(--accent); }
+.ub-cat-cache-read { background: var(--accent-2); }
+.ub-cat-cache-write { background: var(--violet); }
+.ub-cat-output { background: var(--warn); }
+.ub-cat-reasoning { background: var(--backend-hue-5); }
+.ub-cat-none { background: var(--bg-hover); }
+
+/* ---- 按模型分色堆叠 ---- */
+.ub-models { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ub-models-head { display: flex; align-items: baseline; gap: 8px; }
+.ub-models-head b { font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+.ub-models-head small { font-size: var(--text-micro); color: var(--text-faint); }
+.ub-model-row {
+  display: grid; grid-template-columns: minmax(64px, 9em) minmax(0, 1fr) auto;
+  align-items: center; gap: 10px; min-width: 0;
+}
+.ub-model-name {
+  font-size: var(--text-caption); color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ub-model-track { display: block; height: 8px; min-width: 0; }
+.ub-model-fill { display: flex; gap: 2px; height: 100%; border-radius: var(--radius-pill); overflow: hidden; }
+.ub-model-fill i { display: block; height: 100%; min-width: 2px; }
+.ub-model-total {
+  font-family: var(--font-mono); font-size: var(--text-caption); font-weight: 600;
+  color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.ub-model-cost { font-family: var(--font-mono); font-size: var(--text-micro); font-weight: 400; color: var(--text-faint); }
+.ub-models-note { font-size: var(--text-micro); color: var(--text-faint); }
+
+/* ---- 配额窗口趋势轻提示（估算参考，非告警：中性灰、无告警色） ---- */
+.quota-trend-hint {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+  margin-top: 6px; min-width: 0;
+  font-size: var(--text-micro); color: var(--text-faint);
+}
+.quota-trend-hint svg { flex: none; opacity: 0.8; }
+.quota-trend-exhaustion { color: var(--text-dim); }

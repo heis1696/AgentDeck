@@ -85,7 +85,7 @@ check(firstRelay.includes('agentdeck_handoff_phase') && !firstRelay.includes('ag
 check(p.buildMcpContinueBlock(true, false).includes('agentdeck_conclude_relay') && p.MCP_HANDOFF_RECEIVE_CUE.includes('历史记录') && !p.MCP_HANDOFF_RECEIVE_CUE.includes('relay-conclusion'), 'MCP 后继棒保留历史边界，接收提示不混入文本收官协议')
 check(['88.4 GiB', '47.4 GiB', '29 MiB', 'agentdeck_investigate', 'sparse'].every((part) => largeFraming.includes(part)), 'Host Framing：大仓提示含体量与纯只读审查零建树引导')
 const mcpDelegation = p.buildMcpDelegationBlock(leader, team)
-check(mcpDelegation.includes('pending 已受理') && mcpDelegation.includes('调查单不可追问') && p.buildMcpReportFeedback('报告', '').includes('canFollowUp=true'), 'MCP 派单、回灌区分已受理状态和追问资格')
+check(mcpDelegation.includes('pending 表示仍在处理') && mcpDelegation.includes('accepted=false 正在核对') && mcpDelegation.includes('调查单不可追问') && p.buildMcpReportFeedback('报告', '').includes('canFollowUp=true'), 'MCP 派单、回灌区分已受理状态和追问资格')
 check(['不再自动附带', 'background', 'agentdeck_read_parent_task', '自包含'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：自包含指令、精简背景与按需查询')
 const workerFraming = p.buildHostFraming({ ...hostInput, roleKind: 'worker', canReadParentTask: true, familyNotePermission: 'readonly' })
 check(workerFraming.includes('agentdeck_read_parent_task') && workerFraming.includes('以【子任务指令】为准') && !hostFraming.includes('agentdeck_read_parent_task'), 'MCP 上级任务查询按能力注入')
@@ -735,7 +735,7 @@ console.log('A2 宿主原则与 A1 锚点：')
 
   // #1 Host Framing MCP 段
   check(
-    b1McpHostFraming.includes('pending 已受理')
+    b1McpHostFraming.includes('pending 表示仍在处理') && b1McpHostFraming.includes('accepted=false 正在核对')
     && b1McpHostFraming.includes('不轮询')
     && b1McpHostFraming.includes('失败单会先行回灌')
     && b1McpHostFraming.includes('不产生写入')
@@ -747,7 +747,7 @@ console.log('A2 宿主原则与 A1 锚点：')
   )
   // #2 buildMcpDelegationBlock
   check(
-    b1McpDelegation.includes('pending 已受理')
+    b1McpDelegation.includes('pending 表示仍在处理') && b1McpDelegation.includes('accepted=false 正在核对')
     && b1McpDelegation.includes('勿重复派发')
     && b1McpDelegation.includes('不轮询')
     && b1McpDelegation.includes('失败单会先行回灌')

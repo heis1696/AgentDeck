@@ -56,7 +56,7 @@ globalThis.__quotaWidgetSmoke = {
 }
 
 // electron 垫片：ipcMain.handle 收进 map，BrowserWindow 是可实例化的假类（记录调用/监听器），
-// screen/globalShortcut 可脚本化（多屏布局与占用冲突）
+// screen/globalShortcut/powerMonitor 可脚本化（多屏布局、占用冲突、显示/解锁系统事件）
 const electronShim = {
   name: 'fixture-electron',
   setup(plugin) {
@@ -86,17 +86,26 @@ const electronShim = {
             this.listeners = new Map()
             this.onceListeners = new Map()
             const g = S()
-            this.webContents = { send: (channel, payload) => g.sends.push({ channel, payload }) }
+            this.webContents = {
+              send: (channel, payload) => g.sends.push({ channel, payload }),
+              once: (event, handler) => this.once(event, handler)
+            }
             g.browserWindows.push(this)
           }
           on(event, handler) { this.listeners.set(event, handler) }
           once(event, handler) { this.onceListeners.set(event, handler) }
           emit(event, ...args) { const h = this.listeners.get(event); if (h) h(...args) }
-          emitOnce(event, ...args) { const h = this.onceListeners.get(event); if (h) h(...args) }
-          loadFile(file, options) { this.loadedFile = { file, query: options?.query }; return Promise.resolve() }
-          loadURL(url) { this.loadedUrl = url; return Promise.resolve() }
+          emitOnce(event, ...args) { const h = this.onceListeners.get(event); this.onceListeners.delete(event); if (h) h(...args) }
+          loadFile(file, options) { this.loadedFile = { file, query: options?.query }; return S().load() }
+          loadURL(url) { this.loadedUrl = url; return S().load() }
           getBounds() { return { x: this.opts.x, y: this.opts.y, width: this.opts.width, height: this.opts.height } }
+          setBounds(bounds) {
+            this.calls.push(['bounds', bounds])
+            Object.assign(this.opts, bounds)
+            this.emit('move')
+          }
           show() { this.__visible = true; this.calls.push('show'); this.emit('show') }
+          showInactive() { this.__visible = true; this.calls.push('showInactive'); this.emit('show') }
           focus() { this.calls.push('focus') }
           hide() { this.__visible = false; this.calls.push('hide'); this.emit('hide') }
           restore() { this.calls.push('restore') }
@@ -272,8 +281,9 @@ function makeHarness({ conflict = false, persisted = null, resolveBounds } = {})
 }
 
 /** 工厂测试台：走 electron 垫片的假 BrowserWindow/screen/globalShortcut */
-function makeFactoryHarness({ target, conflict = false } = {}) {
+function makeFactoryHarness({ target, conflict = false, load = () => Promise.resolve() } = {}) {
   const g = globalThis.__quotaWidgetSmoke
+  g.load = load
   const clock = makeTimers()
   g.browserWindows.length = 0
   g.sends.length = 0
@@ -456,10 +466,10 @@ try {
     win.alwaysOnTop.length = 0
     win.actualAlwaysOnTop = false
     win.rejectPinCalls = 99
-    win.emit('blur')
-    h.timers.fire(120)
+    win.emit('blur') // 立即尝试 1（失败）+ 挂 120ms
+    h.timers.fire(120) // 尝试 2（失败）
     const callsAtCap = win.alwaysOnTop.length
-    win.emit('blur')
+    win.emit('blur') // 已达上限，不再重试也不挂定时器
     ok(win.alwaysOnTop.length === callsAtCap && !h.timers.fire(120), '持续拒置达到自动恢复上限后停止重试（防死循环）')
 
     // 用户取消置顶 / 隐藏窗口 → 挂起的延迟复检取消且不再自愈
@@ -682,6 +692,90 @@ try {
     const conflicted = makeFactoryHarness({ target: { url: 'http://127.0.0.1:5173/' }, conflict: true })
     ok(conflicted.controller.getState().shortcutRegistered === false, '工厂：快捷键占用降级')
     conflicted.cleanup()
+  }
+
+  // 屏幕变更单独防抖，取消置顶也要重新钳制。
+  {
+    const h = makeFactoryHarness({ target: { htmlPath: 'widget.html' } })
+    const g = globalThis.__quotaWidgetSmoke
+    h.controller.open()
+    const win = h.windows()[0]
+    win.emitOnce('ready-to-show')
+    h.controller.setPinned(false)
+    win.opts.x = 2200
+    g.displays.pop()
+    for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) h.emitScreen(event)
+    ok(win.opts.x === 2200 && h.clock.fire(200) && !h.clock.fire(200), '显示器事件合并为一次几何校正')
+    ok(win.opts.x === 1920 - 356 - WIDGET_MARGIN && win.calls.filter(c => c[0] === 'bounds').length === 1, '移除副屏后落回主屏')
+    const area = { x: -1200, y: -600, width: 1200, height: 600 }
+    g.displays = [{ id: 2, workArea: area, scaleFactor: 1.5 }]
+    h.emitScreen('display-added')
+    h.controller.close()
+    h.emitScreen('display-removed')
+    h.emitPower('resume')
+    ok(!h.clock.fire(200) && !win.isVisible(), '隐藏取消待执行校正且不再调度')
+    h.controller.open()
+    ok(win.opts.x === -356 - WIDGET_MARGIN && win.opts.y === -500 - WIDGET_MARGIN, '重新打开时按负坐标工作区校正')
+    area.width = 900
+    h.emitScreen('display-metrics-changed')
+    ok(h.clock.fire(200) && win.opts.x === -300 - 356, '工作区缩小后按 DIP 钳制')
+    h.emitScreen('display-removed')
+    h.controller.dispose()
+    ok(!h.clock.fire(200) && h.clock.pending.every(t => t.cleared), '销毁清理几何和落盘定时器')
+    h.cleanup()
+  }
+
+  // 同一实例的崩溃和迟到的加载拒绝只能触发一次重建。
+  {
+    let rejectOld
+    const h = makeFactoryHarness({
+      target: { url: 'http://localhost:5173/' },
+      load: () => rejectOld ? Promise.resolve() : new Promise((_, reject) => { rejectOld = reject })
+    })
+    h.controller.open()
+    const first = h.windows()[0]
+    h.controller.setPinned(false)
+    first.opts.x = 480
+    first.emitOnce('render-process-gone')
+    ok(first.isDestroyed() && h.controller.isOpen() && h.clock.fire(500), '崩溃立即销毁，保留打开意图并退避重建')
+    const next = h.windows()[1]
+    rejectOld(new Error('old load aborted'))
+    await new Promise(resolve => setImmediate(resolve))
+    first.emitOnce('ready-to-show')
+    first.emit('close')
+    next.emitOnce('ready-to-show')
+    ok(!first.calls.includes('show') && !next.isDestroyed() && next.opts.x === 480 && next.opts.alwaysOnTop === false, '忽略旧回调，恢复位置和置顶')
+    ok(next.calls.includes('showInactive') && !next.calls.includes('focus'), '自动恢复不抢焦点')
+    next.emitOnce('render-process-gone')
+    h.controller.toggle()
+    ok(!h.controller.isOpen() && !h.clock.fire(1500), '退避时用户切换关闭取消重建')
+    h.controller.open()
+    h.controller.close()
+    h.windows()[2].emitOnce('render-process-gone')
+    ok(h.windows()[2].isDestroyed() && !h.clock.fire(500), '隐藏时崩溃不弹窗')
+    h.controller.open()
+    h.windows()[3].emitOnce('render-process-gone')
+    h.controller.dispose()
+    ok(!h.clock.fire(500) && h.windows().length === 4, '退出取消恢复计时器')
+    h.cleanup()
+  }
+  for (const target of [{ url: 'http://localhost:5173/' }, { htmlPath: 'widget.html' }]) {
+    let fail = true
+    const h = makeFactoryHarness({ target, load: async () => { if (fail) throw new Error('load failed') } })
+    h.controller.open()
+    for (const delay of [500, 1500, 5000]) {
+      await new Promise(resolve => setImmediate(resolve))
+      ok(h.windows().at(-1).isDestroyed() && h.clock.fire(delay), '加载失败销毁空窗并退避 ' + delay)
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    ok(h.windows().length === 4 && !h.controller.isOpen() && h.clock.pending.every(t => t.cleared), '达到上限关闭并停止重试')
+    fail = false
+    h.controller.toggle()
+    const fresh = h.windows().at(-1)
+    fresh.emitOnce('ready-to-show')
+    ok(fresh.calls.includes('focus') && h.windows().length === 5, '用户手动重新打开会再次加载')
+    h.controller.dispose()
+    h.cleanup()
   }
 
   // === 7. IPC 层：quota-widget:* 六个 handler + set-pinned 校验 ===

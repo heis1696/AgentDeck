@@ -16,14 +16,11 @@ import type {
   Task,
   ThinkingLevel
 } from '../shared/types'
-import {
-  DEFAULT_QUOTA_ALERT_TIERS,
-  quotaWindowRemainingPercent,
-  type QuotaAlertTiers,
-  type SubscriptionAccountView,
-  type SubscriptionProvider
-} from '../shared/subscriptions'
+import type { QuotaAlertTiers, SubscriptionAccountView } from '../shared/subscriptions'
+import { checkQuotaGuard, type QuotaGuardResult } from './automation-quota'
 import type { CreateTaskInput } from './task-service'
+
+export { checkQuotaGuard, resolveQuotaProvider, type QuotaGuardResult } from './automation-quota'
 
 export interface AutomationStoreLike {
   get(id: string): Automation | undefined
@@ -87,7 +84,7 @@ export interface AutomationEngineOptions {
   createTask: (input: CreateTaskInput, trigger?: RunTrigger) => Task
   getAgent?: (agentId: string) => AgentRef | undefined
   getAgents?: () => AgentRef[]
-  getSubscriptionAccounts?: () => SubscriptionAccountView[] | undefined
+  getSubscriptionAccounts?: (agentId?: string) => SubscriptionAccountView[] | undefined
   subscriptionAccounts?: SubscriptionAccountView[]
   getAlertTiers?: () => QuotaAlertTiers | undefined
   alertTiers?: QuotaAlertTiers
@@ -107,11 +104,6 @@ export interface GitFingerprintResult {
   isGitRepo?: boolean
 }
 
-export interface QuotaGuardResult {
-  blocked: boolean
-  quotaNote: string
-}
-
 export interface PlaybookPromptResult {
   ok: boolean
   prompt: string
@@ -127,17 +119,6 @@ export interface PatrolVerdictResult {
 }
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
-
-const BACKEND_PROVIDER: Record<string, SubscriptionProvider> = {
-  claude: 'claude',
-  codex: 'codex',
-  agy: 'antigravity',
-  antigravity: 'antigravity',
-  dsh: 'deepseek',
-  deepseek: 'deepseek',
-  kimi: 'kimi',
-  glm: 'glm'
-}
 
 // ---------------------------------------------------------------------------
 // 调度计算
@@ -265,62 +246,6 @@ function runGit(args: string[]): { ok: boolean; out: string; err: string } {
 // 订阅配额熔断
 // ---------------------------------------------------------------------------
 
-export function resolveQuotaProvider(agentBackend: string | undefined): SubscriptionProvider | undefined {
-  const key = (agentBackend ?? '').trim().toLowerCase()
-  if (!key) return undefined
-  if (key in BACKEND_PROVIDER) return BACKEND_PROVIDER[key]
-  if (['claude', 'codex', 'antigravity', 'kimi', 'glm', 'deepseek'].includes(key)) return key as SubscriptionProvider
-  return undefined
-}
-
-export function checkQuotaGuard(
-  agentBackend: string | undefined,
-  quotaGuard: Automation['quotaGuard'],
-  subscriptionAccounts: SubscriptionAccountView[] | undefined,
-  alertTiers: QuotaAlertTiers | undefined
-): QuotaGuardResult {
-  if (!quotaGuard || quotaGuard === 'off') return { blocked: false, quotaNote: '配额熔断已关闭' }
-  const provider = resolveQuotaProvider(agentBackend)
-  if (!provider) {
-    return { blocked: false, quotaNote: `后端 ${agentBackend || '默认'} 无对应订阅配额账户，放行` }
-  }
-  const accounts = (subscriptionAccounts ?? []).filter((account) => account && account.provider === provider)
-  if (accounts.length === 0) return { blocked: false, quotaNote: `未找到 ${provider} 订阅账号，放行` }
-  const tiers = alertTiers ?? DEFAULT_QUOTA_ALERT_TIERS
-  const threshold = quotaGuard === 'tier3'
-    ? (tiers.tier3?.remainingPercent ?? DEFAULT_QUOTA_ALERT_TIERS.tier3.remainingPercent)
-    : (tiers.tier2?.remainingPercent ?? DEFAULT_QUOTA_ALERT_TIERS.tier2.remainingPercent)
-  const guardLabel = quotaGuard === 'tier3' ? 'tier3' : 'tier2'
-  const abnormal: string[] = []
-  let lowest = Number.POSITIVE_INFINITY
-  let lowestAccount = ''
-  let lowestWindow = ''
-  for (const account of accounts) {
-    const label = account.label || account.email || account.id || account.provider
-    if (account.status === 'error' || account.status === 'expired') {
-      abnormal.push(`${label}（${account.status}${account.error ? `：${account.error}` : ''}）`)
-    }
-    for (const window of account.quota?.windows ?? []) {
-      const remaining = quotaWindowRemainingPercent(window)
-      if (remaining === null || !Number.isFinite(remaining)) continue
-      if (remaining < lowest) {
-        lowest = remaining
-        lowestAccount = label
-        lowestWindow = window.label || window.id || ''
-      }
-    }
-  }
-  if (abnormal.length > 0) {
-    return { blocked: true, quotaNote: `账号异常熔断：${abnormal.join('；')}` }
-  }
-  if (lowest !== Number.POSITIVE_INFINITY && lowest <= threshold) {
-    const where = `${lowestAccount}${lowestWindow ? ` · ${lowestWindow}` : ''}`
-    return { blocked: true, quotaNote: `${provider} 最低剩余 ${lowest}% ≤ ${guardLabel} 阈值 ${threshold}%（${where}），熔断跳过` }
-  }
-  const lowText = lowest === Number.POSITIVE_INFINITY ? '暂无配额窗口数据' : `最低剩余 ${lowest}% > 阈值 ${threshold}%`
-  return { blocked: false, quotaNote: `${provider} 配额正常（${lowText}）` }
-}
-
 // ---------------------------------------------------------------------------
 // PATROL_VERDICT 协议
 // ---------------------------------------------------------------------------
@@ -409,8 +334,8 @@ export class AutomationEngine {
     return THINKING_LEVELS.includes(thinking as ThinkingLevel) ? (thinking as ThinkingLevel) : undefined
   }
 
-  private subscriptionAccounts(): SubscriptionAccountView[] {
-    const fromFn = this.options.getSubscriptionAccounts?.()
+  private subscriptionAccounts(agentId?: string): SubscriptionAccountView[] {
+    const fromFn = this.options.getSubscriptionAccounts?.(agentId)
     if (Array.isArray(fromFn)) return fromFn
     return this.options.subscriptionAccounts ?? []
   }
@@ -423,7 +348,7 @@ export class AutomationEngine {
     const agent = this.resolveAgent(automation.agentId)
     const backend = agent?.backend
     const check = this.options.quotaCheck ?? checkQuotaGuard
-    return check(backend, automation.quotaGuard, this.subscriptionAccounts(), this.alertTiers())
+    return check(backend, automation.quotaGuard, this.subscriptionAccounts(automation.agentId), this.alertTiers(), this.now())
   }
 
   private gitFingerprintFor(workdir: string, gate: PatrolChangeGate): GitFingerprintResult {

@@ -38,7 +38,8 @@ const FRESH_RUN_RESET = {
   relayConclusion: undefined,
   backgroundWait: undefined,
   suspended: undefined,
-  contextUsage: undefined
+  contextUsage: undefined,
+  contextHistory: undefined
 } satisfies Partial<Task>
 
 export interface RequeueDeps {

@@ -353,9 +353,9 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false, 
           : active.kind === 'preview'
             ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} reclaimed={Boolean(active.payload.sourceDir) || (owner && worktreeReclaimed(owner))} dockRootId={rootId} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
             : active.kind === 'web'
-              ? <EmbeddedWebPane key={`${active.id}:${active.token}`} url={active.payload.url} title={active.title} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
+              ? <EmbeddedWebPane key={`${active.id}:${active.token}`} url={active.payload.url} title={active.title} rootId={ui.rootTaskId(active.payload.taskId)} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
               : active.kind === 'snippet'
-                ? <SnippetPreview key={`${active.id}:${active.token}`} file={active.payload.file} code={active.payload.code} lang={active.payload.lang} workdir={active.payload.workdir} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
+                ? <SnippetPreview key={`${active.id}:${active.token}`} file={active.payload.file} code={active.payload.code} lang={active.payload.lang} workdir={active.payload.workdir} rootId={ui.rootTaskId(active.payload.taskId)} fullscreen={fullscreen} onToggleFullscreen={toggleFullscreen} />
                 : active.kind === 'files'
                   ? <FilesPane key={`${active.id}:${active.payload.workdir}`} taskId={active.payload.taskId} workdir={active.payload.workdir} dockRootId={rootId} />
                   : active.kind === 'council'

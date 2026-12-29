@@ -266,7 +266,7 @@ try {
         sessionId: 'reconnect-provider-session', turnScoped: true,
         async send(content, stamp) {
           backendTurns.push({ turnId: stamp.id, resume: false })
-          if (failNextSend) { failNextSend = false; throw new Error('EPIPE: broken pipe') }
+          if (failNextSend) { failNextSend = false; throw Object.assign(new Error('EPIPE: broken pipe'), { delivery: 'not_sent' }) }
           respond(content, stamp)
         }, async stop() {}, async close() {}
       }

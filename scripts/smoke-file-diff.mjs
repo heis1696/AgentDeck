@@ -151,6 +151,7 @@ await failDiff(dir, 'no-such-file.txt', 'file-missing', 'missing file')
 await failDiff('', 'mod.txt', 'no-workdir', 'empty workdir')
 await failDiff(path.join(dir, 'no-such-dir'), 'mod.txt', 'no-workdir', 'missing workdir')
 await failDiff(dir, '../outside.txt', 'bad-request', 'parent escape')
+// platform-boundary-allow test-unix-absolute-path -- 验证拒绝 POSIX 绝对路径，不应读取文件。
 await failDiff(dir, '/etc/passwd', 'bad-request', 'absolute path')
 await failDiff(dir, 'C:/Windows/system32/drivers/etc/hosts', 'bad-request', 'drive letter path')
 await failDiff(dir, 'sub/../../outside.txt', 'bad-request', 'nested escape')

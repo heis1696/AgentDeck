@@ -8,13 +8,15 @@ interface Props {
   question: PendingUserQuestion
   disabled?: boolean
   onSubmitted?: () => void
+  onOpenTask?: () => void
+  onRespond?: typeof taskService.answerQuestion
 }
 
 export function UserQuestionCard(props: Props) {
   return <QuestionForm key={`${props.taskId}:${props.question.questionId}`} {...props} />
 }
 
-function QuestionForm({ taskId, question, disabled = false, onSubmitted }: Props) {
+function QuestionForm({ taskId, question, disabled = false, onSubmitted, onOpenTask, onRespond = taskService.answerQuestion }: Props) {
   const [answers, setAnswers] = useState<UserQuestionAnswerItem[]>(() => question.questions.map(() => ({ selected: [] })))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -32,9 +34,9 @@ function QuestionForm({ taskId, question, disabled = false, onSubmitted }: Props
       const input = action === 'cancel'
         ? { questionId: question.questionId, action } as const
         : { questionId: question.questionId, action, answers: answers.map((answer) => ({ selected: answer.selected, ...(answer.custom?.trim() ? { custom: answer.custom.trim() } : {}) })) } as const
-      const result = await taskService.answerQuestion(taskId, input)
+      const result = await onRespond(taskId, input)
       if (!result.ok) { setError(result.error || '提交失败，请重试'); return }
-      if (action === 'submit') ui.toast.success('已提交选择，Agent 将继续执行')
+      if (action === 'submit' && !onOpenTask) ui.toast.success('已提交选择，Agent 将继续执行')
       onSubmitted?.()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -63,7 +65,10 @@ function QuestionForm({ taskId, question, disabled = false, onSubmitted }: Props
           </button>
         })}
       </div>
-      {item.allowCustom && <label className="uq-custom">其他 / 自定义补充说明
+      {onOpenTask && (item.allowCustom || !item.options.length) && (
+        <button type="button" className="btn ghost" onClick={onOpenTask}>在主窗填写回答 ↗</button>
+      )}
+      {item.allowCustom && !onOpenTask && <label className="uq-custom">其他 / 自定义补充说明
         <textarea value={answers[index].custom ?? ''} maxLength={USER_QUESTION_MAX_CUSTOM_LENGTH} onChange={(event) => update(index, { custom: event.target.value })} rows={2} />
       </label>}
     </fieldset>)}

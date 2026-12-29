@@ -1,7 +1,7 @@
 // 续聊串接：准入、认领、迟到回灌状态、回合执行与统一清账。
 import { readTurnEndReason, type BackendTurnEndReason } from '../../backends/types'
 import { admitFollowUp } from './admission'
-import { beginFollowUpRun } from './claim'
+import { acceptPendingRun, beginFollowUpRun } from './claim'
 import { LateDelivery } from './late-delivery'
 import type { FollowUpPorts } from './ports'
 import type { ClaimedFollowUp, FollowUpInternalOptions, FollowUpOptions, FollowUpResult, FollowUpTurnResult } from './state'
@@ -45,9 +45,11 @@ export async function runFollowUp(
   // UI 追问传 wait:false：回合在后台跑、IPC 在 beginRun 后即返回——渲染层 busy 不
   // 锁整轮，否则「停止」会禁用到回合结束。默认（goal/meeting/sidecar 等自动化
   // 调用方）仍等整轮结束以拿 finalText。
+  let accepted = !opts?.pendingAttempt
   const executeTurn = async (): Promise<FollowUpTurnResult> => {
     let releaseAgentSlot: (() => void) | undefined
     try {
+      if (!accepted) throw new Error('待发送追问的宿主受理凭证未提交')
       if (task.agentId) {
         if (!ports.isCurrentRun(claim)) return { ok: false, error: '任务等待名额时已取消或执行归属已变更' }
         ports.runtimeStatus?.setPhase(taskId, 'preparing', {
@@ -76,11 +78,17 @@ export async function runFollowUp(
   }
   if (opts?.wait === false) {
     // 后台回合自身失败已走 failTask→pushTask 广播显错；这里只兜意外抛出，防静默挂 running
-    void ports.trackTurn(taskId, executeTurn()).catch((e) => {
+    // 先登记后台回合，再提交受理凭证。队列回合等到下一微任务才允许进入后端。
+    const turn = opts?.pendingAttempt ? Promise.resolve().then(executeTurn) : executeTurn()
+    void ports.trackTurn(taskId, turn).catch((e) => {
       const msg = e instanceof Error ? e.message : String(e)
       ports.failTask(taskId, msg, claim)
       ports.pushTask(taskId)
     })
+    if (opts?.pendingAttempt) {
+      accepted = acceptPendingRun(claimPorts, follow)
+      if (!accepted) return { ok: false, error: '待发送追问的执行归属或消息已变化' }
+    }
     return { ok: true }
   }
   return ports.trackTurn(taskId, executeTurn())

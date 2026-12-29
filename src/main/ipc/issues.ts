@@ -1,4 +1,5 @@
 import * as electron from 'electron'
+import { issueUpdateMeta } from '../issue-update'
 const { ipcMain } = electron
 import { isSystemAgent } from '../../shared/triage'
 import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
@@ -15,7 +16,7 @@ import { assertOrdinaryTaskAgent, ordinaryTaskAgentError } from '../ordinary-tas
 import type { IpcContext } from './context'
 
 export function registerIssueIpc(ctx: IpcContext) {
-  const sendUpdate = (taskId: string, issueId: string, issue: unknown, run: unknown) => ctx.getWindow()?.webContents.send('issues:updated', { taskId, issueId, issue, run })
+  const sendUpdate = (taskId: string, issueId: string, issue: unknown, run: unknown) => ctx.getWindow()?.webContents.send('issues:updated', { taskId, issueId, issue, run, ...issueUpdateMeta(ctx.issueStore, issueId) })
 
   ipcMain.handle('issues:list', () => ctx.issueStore.list())
   ipcMain.handle('issues:get', (_e, id: unknown) => ctx.issueStore.get(parseId(id, 'issueId')) ?? null)
@@ -319,7 +320,11 @@ export function registerIssueIpc(ctx: IpcContext) {
         ctx.runner.enqueue(executionTask)
       }
     }
-    if (issue && comment) sendUpdate(executionTask?.id ?? issue.taskId, issue.id, issue, executionTask ? ctx.issueStore.runForTask(executionTask.id) ?? null : ctx.issueStore.runForTask(issue.taskId) ?? null)
+    if (issue && comment) {
+      // 评论与 @派单均可能更新投影，不能用写入前的 Issue 覆盖刚发布的新状态。
+      const taskId = executionTask?.id ?? issue.taskId
+      sendUpdate(taskId, issue.id, ctx.issueStore.get(issue.id) ?? issue, ctx.issueStore.runForTask(taskId) ?? null)
+    }
     return comment
   })
   const lastOpenDir = () => ctx.userDataDir ?? electron.app.getPath('userData')

@@ -147,8 +147,17 @@ export interface RuntimeStageHistoryEntry {
   endedAt?: number
 }
 
-/** 运行期内存态实时阶段快照（附着在 Task.runtimeStatus 上推送，绝不落盘 tasks/index.json） */
+/** 阶段变动单独派发。全量任务仍携带同序列的初值，便于首次挂载和重载。 */
+export interface TaskRuntimeUpdate {
+  taskId: string
+  status: 'running' | 'queued'
+  runtimeStatus: TaskRuntimeStatus
+}
+
+/** 运行期内存态实时阶段快照，绝不落盘 tasks/index.json。 */
 export interface TaskRuntimeStatus {
+  /** 主进程投递顺序，同一毫秒内的切换也可区分。 */
+  revision?: number
   runId?: string
   phase: RuntimeStageId
   group: RuntimeStageGroup

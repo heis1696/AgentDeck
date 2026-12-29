@@ -81,6 +81,7 @@ export function hostRunnerOptions(settings: AppSettings) {
   return {
     concurrency: settings.concurrency,
     mode: settings.mode,
+    codexControlled: settings.codexControlled === true,
     notify: settings.notifyOnDone,
     workerConcurrency: settings.workerConcurrency,
     turnIdleTimeoutMs: settings.turnIdleTimeoutMs,

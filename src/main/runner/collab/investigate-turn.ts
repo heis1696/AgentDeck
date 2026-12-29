@@ -4,6 +4,7 @@ import type { InvestigateCall } from '../../collab-types'
 import { escapeProtocolLiterals } from '../../execution/feedback-budget'
 import { buildInvestigateFeedbackPlan, type FeedbackPipeline } from '../../execution/feedback-pipeline'
 import type { FeedbackReport } from '../../execution/feedback-store'
+import { FeedbackJournalError, feedbackDigest, taskReportVersion } from '../../execution/feedback-journal'
 import { runCondition, type RunClaim } from '../../execution/identity'
 import type { MonitorDeliveryReceipt } from '../../execution/monitor'
 import { investigationNoticeFeedback } from '../../prompts'
@@ -75,15 +76,21 @@ export class InvestigateTurn {
       if (item.pending) return true
       if (!item.childId) return true
       const latest = this.ports.store.get(item.childId)
+      if (!latest || latest.parentTaskId !== taskId || !this.ports.isChildTerminalSettled(latest) || latest.delegateDeliveredAt) return false
       if (item.expected) {
-        if (!latest || !this.ports.isChildTerminalSettled(latest) || !this.ports.store.matches(item.childId, item.expected)) return false
-      } else if (item.runId !== undefined) {
-        if (!latest || !this.ports.isChildTerminalSettled(latest) || latest.runId !== item.runId) return false
-      } else if (latest && !this.ports.isChildTerminalSettled(latest)) {
-        return false
+        return this.ports.store.matches(item.childId, item.expected)
       }
-      if (latest?.delegateDeliveredAt) return false
-      return true
+      return item.runId === undefined || latest.runId === item.runId
+    }
+    for (const item of [...reports, ...notices]) {
+      if (!item.childId || ('pending' in item && item.pending)) continue
+      const source = this.ports.store.get(item.childId)
+      if (source && !item.expected) {
+        item.expected = {
+          status: source.status, runId: item.runId ?? source.runId, executionOwner: source.executionOwner,
+          attempt: source.attempt, endedAt: source.endedAt, reportVersionDigest: taskReportVersion(source)
+        }
+      }
     }
     const eligibleReports = reports.filter(canAdmitSnapshot)
     const eligibleNotices = notices.filter(canAdmitSnapshot)
@@ -93,6 +100,7 @@ export class InvestigateTurn {
     const registeredReports: FeedbackReport[] = eligibleReports.map((r) => {
       const reg = runState.registry.registerInvestigateReport({
         sourceTaskId: r.childId ?? '',
+        expected: r.expected,
         ...(r.runId ? { sourceRunId: r.runId } : {}),
         title: `只读调查 · ${r.to}`,
         worker: r.to,
@@ -102,37 +110,32 @@ export class InvestigateTurn {
       reportMetaById.set(reg.reportId, r)
       return reg
     })
-    type ClaimedReport = RawReportItem & { receipt?: MonitorDeliveryReceipt }
-    type ClaimedNotice = RawNoticeItem & { receipt?: MonitorDeliveryReceipt }
-    const claimedByBatch = new Map<number, MonitorDeliveryReceipt[]>()
-    const deliverableReportsByBatch = new Map<number, ClaimedReport[]>()
-    const deliverableNoticesByBatch = new Map<number, ClaimedNotice[]>()
-    const releaseBatchClaimed = (batchIndex: number) => {
-      const list = claimedByBatch.get(batchIndex)
-      if (list) {
-        for (const receipt of list) this.ports.monitorManager.releaseDelivery(receipt)
-        claimedByBatch.delete(batchIndex)
-      }
-      deliverableReportsByBatch.delete(batchIndex)
-      deliverableNoticesByBatch.delete(batchIndex)
-    }
+    type Item = RawReportItem | RawNoticeItem
+    const items: Item[] = [...eligibleReports, ...eligibleNotices]
+    const claimed = new Map<Item, MonitorDeliveryReceipt>()
     const releaseAllClaimed = () => {
-      for (const batchIndex of [...claimedByBatch.keys()]) releaseBatchClaimed(batchIndex)
+      for (const receipt of claimed.values()) this.ports.monitorManager.releaseDelivery(receipt)
+      claimed.clear()
     }
-    const claimForBatch = (batchIndex: number, item: { childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; pending?: boolean }): { allowed: boolean; receipt?: MonitorDeliveryReceipt } => {
-      if (!canAdmitSnapshot(item)) return { allowed: false }
-      if (item.pending || !item.monitorId) return { allowed: true }
-      const receipt = this.ports.monitorManager.claimDelivery(item.monitorId, item.runId)
-      if (!receipt) return { allowed: false }
-      const bucket = claimedByBatch.get(batchIndex) ?? []
-      bucket.push(receipt)
-      claimedByBatch.set(batchIndex, bucket)
-      return { allowed: true, receipt }
+    const claimItems = (batch: Item[]): boolean => {
+      for (const item of batch) {
+        if (!canAdmitSnapshot(item)) return false
+        if (!item.monitorId || ('pending' in item && item.pending) || claimed.has(item)) continue
+        const receipt = this.ports.monitorManager.claimDelivery(item.monitorId, item.runId)
+        if (!receipt) return false
+        claimed.set(item, receipt)
+      }
+      return true
     }
     const hasPending = eligibleNotices.some((notice) => notice.pending)
     const noticeBlock = eligibleNotices.length
       ? investigationNoticeFeedback(eligibleNotices, { lateDelivery: !!this.ports.store.get(taskId) && this.ports.supportsLateInvestigationDelivery(this.ports.store.get(taskId)!) })
       : ''
+    const channel = registeredReports.length ? 'investigate' : 'investigate_notice'
+    const boundaryText = registeredReports.length && !eligibleNotices.length ? '调查结果已回灌，等待继续'
+      : registeredReports.length ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
+        : hasPending ? '调查尚未完成：子单仍在运行，已如实告知领队'
+          : '调查未产出结果，原因已告知领队'
     const pipeline = this.ports.createFeedbackPipeline(taskId, session, claim)
     const plan = buildInvestigateFeedbackPlan({ reports: registeredReports, noticeBlock, transport })
     this.ports.runtimeStatus?.setPhase(taskId, 'delivering_feedback', {
@@ -143,110 +146,63 @@ export class InvestigateTurn {
     let delivered: Awaited<ReturnType<FeedbackPipeline['deliver']>>
     try {
       delivered = await pipeline.deliver({
-        channel: registeredReports.length ? 'investigate' : 'investigate_notice',
-        boundaryText: registeredReports.length && !eligibleNotices.length ? '调查结果已回灌，等待继续'
-          : registeredReports.length ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
-            : hasPending ? '调查尚未完成：子单仍在运行，已如实告知领队'
-              : '调查未产出结果，原因已告知领队',
+        channel, boundaryText,
         deferBoundary: true,
         reports: registeredReports,
         ...plan,
+        requestKey: feedbackDigest(calls.map(call => [call.to, call.prompt])),
+        noticesCurrent: () => eligibleNotices.every(canAdmitSnapshot),
+        noticeVersions: eligibleNotices.flatMap(n => n.expected?.reportVersionDigest ? [n.expected.reportVersionDigest] : []),
         wrapBatchPrompt: (batch) => () => {
-          releaseBatchClaimed(batch.batchIndex)
-          const batchReports: ClaimedReport[] = []
-          for (const reportId of batch.reportIds) {
-            const meta = reportMetaById.get(reportId)
-            if (!meta) continue
-            const admitted = claimForBatch(batch.batchIndex, meta)
-            if (admitted.allowed) batchReports.push({ ...meta, receipt: admitted.receipt })
-          }
-          const batchNotices: ClaimedNotice[] = []
-          const isLastBatch = batch.batchIndex === batch.batchCount - 1
-          if (isLastBatch) {
-            for (const n of eligibleNotices) {
-              const admitted = claimForBatch(batch.batchIndex, n)
-              if (admitted.allowed) batchNotices.push({ ...n, receipt: admitted.receipt })
-            }
-          }
-          if (!batchReports.length && !batchNotices.length) {
-            releaseBatchClaimed(batch.batchIndex)
-            return null
-          }
-          deliverableReportsByBatch.set(batch.batchIndex, batchReports)
-          deliverableNoticesByBatch.set(batch.batchIndex, batchNotices)
-          return batch.prompt
+          const batchItems: Item[] = batch.reportIds.map(id => reportMetaById.get(id)!)
+          if (batch.batchIndex === batch.batchCount - 1) batchItems.push(...eligibleNotices)
+          // 批内拒领时整批跳过，避免把未领证的原文夹带在其他报告中。
+          return batchItems.length && claimItems(batchItems) ? batch.prompt : null
         },
-        onAcknowledge: (_deliveredReportIds, feedbackId) => {
-          if (runState.budget.investigationCount === invCountBefore) {
-            runState.budget.investigationCount += calls.length
+        onAcknowledge: () => {
+          // 已确认批次在重启或重试时跳过发包，仍须为其重新核验并领取本轮监测凭据。
+          if (!claimItems(items)) return false
+          for (const [item, receipt] of claimed) {
+            const currentTargetRunId = 'retryQueuedCancel' in item && item.retryQueuedCancel
+              ? item.runId : item.childId ? this.ports.store.get(item.childId)?.runId : undefined
+            if (!this.ports.monitorManager.confirmDelivery(receipt, { currentTargetRunId })) return false
           }
-          let confirmedReports = 0
-          let confirmedTerminalNotices = 0
-          let pendingNotices = 0
-          for (const list of deliverableReportsByBatch.values()) {
-            for (const item of list) {
-              const latestRunId = item.childId ? this.ports.store.get(item.childId)?.runId : undefined
-              const stillSameTarget = !item.childId || !item.expected || this.ports.store.matches(item.childId, item.expected)
-              if (item.receipt) {
-                if (stillSameTarget && this.ports.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: latestRunId })) {
-                  confirmedReports++
-                  if (item.childId) this.ports.markChildReportDelivered(item.childId, item.runId, item.expected)
-                } else {
-                  this.ports.monitorManager.releaseDelivery(item.receipt)
-                }
-              } else if (stillSameTarget) {
-                confirmedReports++
-                if (item.childId) this.ports.markChildReportDelivered(item.childId, item.runId, item.expected)
-              }
+          if (!this.ports.store.transaction) {
+            for (const item of items) {
+              if (!item.childId || ('pending' in item && item.pending)) continue
+              const runId = 'retryQueuedCancel' in item && item.retryQueuedCancel ? undefined : item.runId
+              if (this.ports.markChildReportDelivered(item.childId, runId, item.expected) === false) return false
             }
           }
-          for (const list of deliverableNoticesByBatch.values()) {
-            for (const item of list) {
-              if (item.pending) {
-                pendingNotices++
-                continue
-              }
-              const latestRunId = item.childId ? this.ports.store.get(item.childId)?.runId : undefined
-              const stillSameTarget = !item.childId || !item.expected || this.ports.store.matches(item.childId, item.expected)
-              if (item.receipt) {
-                const confirmRunId = item.retryQueuedCancel ? item.runId : latestRunId
-                if (stillSameTarget && this.ports.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: confirmRunId })) {
-                  confirmedTerminalNotices++
-                  if (item.childId) this.ports.taskScopes.peek(item.childId)?.cancelledRetries.delete(item.receipt.monitorId)
-                  if (item.childId) this.ports.markChildReportDelivered(item.childId, item.retryQueuedCancel ? undefined : item.runId, item.expected)
-                } else {
-                  this.ports.monitorManager.releaseDelivery(item.receipt)
-                }
-              } else if (stillSameTarget) {
-                confirmedTerminalNotices++
-                if (item.childId) this.ports.markChildReportDelivered(item.childId, item.runId, item.expected)
-              }
+          return true
+        },
+        commit: tx => {
+          for (const item of items) {
+            if (!item.childId || ('pending' in item && item.pending)) continue
+            const child = tx.get(item.childId)
+            if (!child || child.parentTaskId !== taskId || child.delegateDeliveredAt || !item.expected
+              || !this.ports.isChildTerminalSettled(child)
+              || !tx.update(child.id, { delegateDeliveredAt: Date.now() }, item.expected)) {
+              throw new FeedbackJournalError('调查子单已换代或送达条件写失败')
             }
           }
-          claimedByBatch.clear()
-          deliverableReportsByBatch.clear()
-          deliverableNoticesByBatch.clear()
-          const hasNotice = confirmedTerminalNotices > 0 || pendingNotices > 0
-          if (confirmedReports > 0 || hasNotice) {
-            const finalBoundaryText = confirmedReports > 0 && !hasNotice ? '调查结果已回灌，等待继续'
-              : confirmedReports > 0 ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
-                : pendingNotices > 0 ? '调查尚未完成：子单仍在运行，已如实告知领队'
-                  : '调查未产出结果，原因已告知领队'
-            this.ports.emitFeedbackBoundary(
-              taskId,
-              confirmedReports > 0 ? 'investigate' : 'investigate_notice',
-              finalBoundaryText,
-              expected,
-              feedbackId
-            )
+        },
+        onCommitted: feedbackId => {
+          if (runState.budget.investigationCount === invCountBefore) runState.budget.investigationCount += calls.length
+          for (const item of items) {
+            if (!item.childId || ('pending' in item && item.pending)) continue
+            const retryCancelled = 'retryQueuedCancel' in item && item.retryQueuedCancel
+            if (retryCancelled && item.monitorId) this.ports.taskScopes.peek(item.childId)?.cancelledRetries.delete(item.monitorId)
           }
+          claimed.clear()
+          this.ports.emitFeedbackBoundary(taskId, channel, boundaryText, expected, feedbackId)
         }
       })
     } catch (error) {
       releaseAllClaimed()
       throw error
     }
-    if (delivered.skippedEmpty) {
+    if (delivered.skippedEmpty || delivered.recovered || delivered.deduplicated) {
       releaseAllClaimed()
       return { handled: false, finalText: '', scanTexts: [] }
     }
@@ -256,7 +212,7 @@ export class InvestigateTurn {
     }
     if (!delivered.ok) {
       releaseAllClaimed()
-      throw turnErrorWithReason(delivered.error || '调查结果回灌回合失败', delivered.endReason)
+      if (!delivered.stale) throw turnErrorWithReason(delivered.error || '调查结果回灌回合失败', delivered.endReason)
     }
     const responseText = delivered.response ?? ''
     return { handled: true, finalText: responseText, scanTexts: [delivered.delegationText ?? '', responseText] }

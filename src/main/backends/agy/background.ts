@@ -60,6 +60,7 @@ export function createAgyBgState(
       opts?: { taskId?: string; startedAt?: number; logPath?: string }
     ) => {
       const id = opts?.taskId?.trim() || `agy_bg_${stepIndex ?? ++state.anonymousBgSeq}`
+      if (settlement.settled) return id
       const now = Date.now()
       const prev = state.bgTasks.get(id)
       const logStat = opts?.logPath ? statAgyBackgroundLog(opts.logPath) : null
@@ -155,6 +156,7 @@ export function createAgyBgState(
       settlement.finish(true, response, undefined, streamed.length ? streamed.join('\n') : undefined, totalTokens)
     },
     enterBgWait: () => {
+      if (settlement.settled) return
       if (state.bgWaiting) {
         state.bgWaitController?.noteProgress(`agy:reenter:${[...state.bgTasks.keys()].sort().join(',')}:${Date.now()}`, 'target-status')
         events.onBackgroundWait?.(state.bgSnapshot())
@@ -166,7 +168,9 @@ export function createAgyBgState(
       state.bgWaitProgress = undefined
       state.bgWaitTaskLiveness = undefined
       settlement.emit({ kind: 'status', text: `⏳ Antigravity 后台任务/子代理运行中（${state.bgTasks.size} 个：${[...state.bgTasks.values()].map((t) => t.label).join('、')}），跑完会自动继续` })
+      if (!state.bgWaiting || settlement.settled) return
       events.onBackgroundWait?.(state.bgSnapshot())
+      if (!state.bgWaiting || settlement.settled) return
       // M6（I05 / §2.2）：进入 post-turn 后台等待时冻结 CLI 进程空转监测（宿主同步冻结回合看门狗），
       // 撤除 bgHeartbeat 伪造心跳定时器，由 background-task 监测器唯一裁决。
       settlement.runner?.pauseIdle()
@@ -237,7 +241,11 @@ export function createAgyBgState(
       const nextCtrl = events.onBackgroundWaitStart
         ? events.onBackgroundWaitStart(monitorReq)
         : attachBackgroundWaitMonitor(monitorReq)
-      if (state.bgWaiting && !settlement.settled && state.bgWaitGen === myWaitGen) state.bgWaitController = nextCtrl
+      if (!state.bgWaiting || settlement.settled || state.bgWaitGen !== myWaitGen) {
+        nextCtrl?.finish('released', 'disposed')
+        return
+      }
+      state.bgWaitController = nextCtrl
       if (transcriptRef.current?.holActive || state.bgLogPaths.size > 0) transcriptRef.current?.startHolPolling()
     },
     refreshBgLogActivity: (): boolean => {

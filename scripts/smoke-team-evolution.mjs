@@ -433,6 +433,12 @@ try {
         }, 2)
         obs.cloneOk = !cloneRes.isError && cloneRes.payload.worker?.name === 'Codex·架构'
 
+        obs.dirtyTune = await mcpCall(mcpEndpoint, 'agentdeck_tune_worker', {
+          worker: 'Codex·架构', note: '不应生效', sharedWorkspace: false, locked: false
+        }, 4)
+        obs.tune = await mcpCall(mcpEndpoint, 'agentdeck_tune_worker', {
+          worker: 'Codex·架构', note: '待用户确认的备注'
+        }, 5)
         const dispatchRes = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', {
           to: 'Codex·架构',
           prompt: '检查状态机边界'
@@ -516,6 +522,16 @@ try {
     check(
       ['agentdeck_worker_reviews', 'agentdeck_clone_worker', 'agentdeck_tune_worker', 'agentdeck_retire_worker', 'agentdeck_toggle_prototype'].every((n) => obs.tools1.includes(n)),
       '领队 tools/list 暴露全部 5 个建队调优工具'
+    )
+    const tunedWorker = team.find((a) => a.name === 'Codex·架构')
+    const pending = svc.listTuneProposals().proposals
+    check(
+      obs.dirtyTune?.isError && obs.dirtyTune.payload.error.includes('sharedWorkspace') && obs.dirtyTune.payload.error.includes('locked')
+      && !obs.tune?.isError && obs.tune?.payload.pending && !('revisionId' in obs.tune.payload)
+      && pending.length === 1 && pending[0].id === obs.tune.payload.proposalId && pending[0].taskId === task.id
+      && !tunedWorker?.note && revStore.list(tunedWorker.id).length === 0
+      && obs.systemPrompt.includes('确认保存'),
+      'MCP 调优拒绝混合安全字段，合法调用仅提交待人工确认提案'
     )
     check(obs.cloneOk && obs.dispatchOk, '同回合内先 Copy 派生新专职队员紧接着即派单成功')
     check(obs.tools2Same, '派生新队员后 tools/list 跨回合保持逐字节一致（不破坏 Prompt Cache）')

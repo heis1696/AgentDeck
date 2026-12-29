@@ -52,6 +52,7 @@ const [
   { TaskRunner },
   consultMod,
   councilMod,
+  { FamilyNoteStore },
   budgetMod,
   fbStoreMod,
   sharedTypes
@@ -61,6 +62,7 @@ const [
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/consult-service.ts', 'consult-service.cjs'),
   bundle('src/main/inner-council.ts', 'inner-council.cjs'),
+  bundle('src/main/family-notes.ts', 'family-notes.cjs'),
   bundle('src/main/execution/feedback-budget.ts', 'feedback-budget.cjs'),
   bundle('src/main/execution/feedback-store.ts', 'feedback-store.cjs'),
   bundle('src/shared/types.ts', 'shared-types.cjs')
@@ -677,7 +679,8 @@ try {
       isolatedRecoveryStarts: 0,
       readCnsAfterRecoveryOk: false,
       sideEffectRecoveryStarts: 0,
-      doubleFailStarts: 0
+      doubleFailStarts: 0,
+      sendCounts: { sess_4a: 0, sess_4b: 0, sess_4c: 0 }
     }
 
     const backend4 = {
@@ -717,7 +720,7 @@ try {
         // C: 单次恢复仍失败时绝不二次重试，也绝不重跑用户追问
         if (resumeSessionId === 'sess_4c') {
           recObs.doubleFailStarts++
-          queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: 'EPIPE: 连接已关闭（二次）' }, turn))
+          queueMicrotask(() => events.onTurnEnd({ ok: false, response: '', error: 'EPIPE: 连接已关闭（二次）', delivery: 'not_sent' }, turn))
           return { sessionId: 'sess_4c', turnScoped: true, async send() {}, async stop() {}, async close() {} }
         }
         // 首回合
@@ -751,16 +754,17 @@ try {
               return
             }
             if (content.includes('ASTRA_REPLY_FOR_RECOVERY_TEST')) {
+              recObs.sendCounts[sid]++
               if (sid === 'sess_4a') {
-                throw new Error('EPIPE: 连接已关闭')
+                throw Object.assign(new Error('EPIPE: 连接已关闭'), { delivery: 'not_sent' })
               }
               if (sid === 'sess_4b') {
-                // 先产出工具副作用事件，再断链 → 严禁自动重试！
+                // 先产出工具副作用事件，再断链（即使标 not_sent）→ 严禁自动重试！
                 events.onEvent({ ts: Date.now(), kind: 'tool', text: 'write_file', data: { name: 'write_file' } }, nextTurn)
-                throw new Error('EPIPE: 连接已关闭')
+                throw Object.assign(new Error('EPIPE: 连接已关闭'), { delivery: 'not_sent' })
               }
               if (sid === 'sess_4c') {
-                throw new Error('EPIPE: 连接已关闭')
+                throw Object.assign(new Error('EPIPE: 连接已关闭'), { delivery: 'not_sent' })
               }
             }
           },
@@ -786,28 +790,198 @@ try {
     const fb4a = store.readEvents(t4a.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'consult')
     check(fu4a.ok && fu4a.finalText === 'RECOVERED_CLEAN_OK',
       `4A 咨询回灌中途无副作用断链：单次 startIsolatedTurn 自动恢复成功（ok=${fu4a.ok}, text=${fu4a.finalText}, err=${fu4a.error ?? ''}）`)
-    check(recObs.userFollowUpCalls === 1 && recObs.isolatedRecoveryStarts === 1,
-      `4A 仅重发回灌回合 1 次，绝不误重跑用户原始追问（userCalls=${recObs.userFollowUpCalls}, recoveries=${recObs.isolatedRecoveryStarts}）`)
+    check(recObs.userFollowUpCalls === 1 && recObs.isolatedRecoveryStarts === 1 && recObs.sendCounts.sess_4a === 1,
+      `4A 仅重发回灌回合 1 次，绝不误重跑用户原始追问（userCalls=${recObs.userFollowUpCalls}, liveFbSends=${recObs.sendCounts.sess_4a}, recoveries=${recObs.isolatedRecoveryStarts}）`)
     check(recObs.readCnsAfterRecoveryOk, '4A 断链恢复后同 Run RunFeedbackState 完整保留，新连接可无损读取 cns_1_r1')
     check(fb4a.length === 1, `4A 断链恢复不重复发射 agentdeck.feedback 边界事件（实际 ${fb4a.length} 条）`)
 
-    // 4B: 已有工具副作用断链绝不自动重试
+    // 4B: 已有工具副作用断链（即使标 not_sent）绝不自动重试
     const t4b = service.create({ title: '4B', prompt: 'CASE_4B', workdir: '', backend: 'mock4', agentId: 'solo' })
     runner.enqueue(t4b)
     await waitForStatus(store, t4b.id, ['done'])
     const fu4b = await runner.followUp(t4b.id, 'USER_FOLLOWUP_4B')
-    check(!fu4b.ok && recObs.sideEffectRecoveryStarts === 0 && store.get(t4b.id)?.status === 'failed',
-      `4B 已有工具副作用后断链禁止自动重试，诚实落败（ok=${fu4b.ok}, recoveries=${recObs.sideEffectRecoveryStarts}）`)
+    const fb4b = store.readEvents(t4b.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'consult')
+    check(!fu4b.ok && recObs.sideEffectRecoveryStarts === 0 && recObs.sendCounts.sess_4b === 1 && fb4b.length === 1 && store.get(t4b.id)?.status === 'failed',
+      `4B 已有工具副作用后断链（即使标 not_sent）禁止自动重试，诚实落败且无重复边界（ok=${fu4b.ok}, liveFbSends=${recObs.sendCounts.sess_4b}, recoveries=${recObs.sideEffectRecoveryStarts}, fb=${fb4b.length}）`)
 
     // 4C: 单次恢复再断链不死循环，也不回退重跑用户原始追问
     const t4c = service.create({ title: '4C', prompt: 'CASE_4C', workdir: '', backend: 'mock4', agentId: 'solo' })
     runner.enqueue(t4c)
     await waitForStatus(store, t4c.id, ['done'])
     const fu4c = await runner.followUp(t4c.id, 'USER_FOLLOWUP_4C')
-    check(!fu4c.ok && recObs.doubleFailStarts === 1 && store.get(t4c.id)?.status === 'failed',
-      `4C 恢复通道再次断链严格最多重试 1 次且不触发外层 followUp 重跑（recoveries=${recObs.doubleFailStarts}）`)
+    const fb4c = store.readEvents(t4c.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'consult')
+    check(!fu4c.ok && recObs.doubleFailStarts === 1 && recObs.sendCounts.sess_4c === 1 && fb4c.length === 1 && store.get(t4c.id)?.status === 'failed',
+      `4C 恢复通道再次断链严格最多重试 1 次且不触发外层 followUp 重跑（liveFbSends=${recObs.sendCounts.sess_4c}, recoveries=${recObs.doubleFailStarts}, fb=${fb4c.length}）`)
 
     await runner.shutdown()
+
+    // 4D–4H: 单批回灌 delivery 证据矩阵（rejected 重建 + uncertain/缺失证据/accepted/not_sent+tool 禁重发）
+    const d4DataDir = path.join(tmpDir, 's4-delivery-data')
+    fs.mkdirSync(d4DataDir, { recursive: true })
+    const d4Store = new TaskStore(d4DataDir)
+    const d4Team = team.map((a) => ({ ...a, backend: 'mock4d' }))
+    const d4Service = new TaskService({ store: d4Store, defaultBackend: 'mock4d', getAgent: (id) => d4Team.find((a) => a.id === id) })
+    const d4Cases = new Map()
+    const d4Stats = new Map()
+    const d4StatOf = (taskId) => {
+      let s = d4Stats.get(taskId)
+      if (!s) {
+        s = { starts: 0, userSends: 0, fbSends: 0, recoveryStarts: 0, readCnsOk: false }
+        d4Stats.set(taskId, s)
+      }
+      return s
+    }
+
+    const backend4d = {
+      id: 'mock4d',
+      label: 'MockFeedbackDelivery',
+      supportsResume: true,
+      delegationTransport: 'mcp',
+      systemPromptMode: 'native',
+      async probe() { return { ok: true } },
+      async start({ taskId, prompt, events, turn, mcpEndpoint, resumeSessionId }) {
+        const rec = d4Store.get(taskId)
+        if (rec?.consult) {
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'ASTRA_4D_CONSULT_REPLY' }, turn)
+            events.onTurnEnd({ ok: true, response: 'ASTRA_4D_CONSULT_REPLY' }, turn)
+          })
+          return { sessionId: `cns4d_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        const st = d4StatOf(taskId)
+        st.starts++
+        if (resumeSessionId) {
+          st.recoveryStarts++
+          setTimeout(async () => {
+            const rd = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 410)
+            st.readCnsOk = !rd.isError && String(rd.payload?.content ?? '').includes('ASTRA_4D_CONSULT_REPLY')
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'FB_4D_RECOVERED' }, turn)
+            events.onTurnEnd({ ok: true, response: 'FB_4D_RECOVERED' }, turn)
+          }, 5)
+          return { sessionId: resumeSessionId, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'INIT_4D' }, turn)
+          events.onTurnEnd({ ok: true, response: 'INIT_4D' }, turn)
+        })
+        const activeEndpoint = mcpEndpoint
+        return {
+          sessionId: `sess_4d_${taskId}`,
+          turnScoped: true,
+          async send(content, nextTurn) {
+            if (content.includes('TRIGGER_4D_CONSULT')) {
+              st.userSends++
+              await mcpCall(activeEndpoint, 'agentdeck_consult_captain', { to: 'Astra', prompt: 'CONSULT_4D' }, 411)
+              events.onEvent({ ts: Date.now(), kind: 'final', text: '已发起咨询' }, nextTurn)
+              events.onTurnEnd({ ok: true, response: '已发起咨询' }, nextTurn)
+              return
+            }
+            if (content.includes('ASTRA_4D_CONSULT_REPLY')) {
+              st.fbSends++
+              const cfg = d4Cases.get(taskId)
+              if (cfg?.emitTool) {
+                events.onEvent({ ts: Date.now(), kind: 'tool', text: 'edit_file', data: { name: 'edit_file' } }, nextTurn)
+              }
+              if (cfg?.via === 'throw') {
+                const err = new Error(cfg.error)
+                if (cfg.delivery !== undefined) err.delivery = cfg.delivery
+                throw err
+              }
+              queueMicrotask(() => {
+                events.onTurnEnd({
+                  ok: false,
+                  response: '',
+                  error: cfg.error,
+                  ...(cfg.delivery !== undefined ? { delivery: cfg.delivery } : {})
+                }, nextTurn)
+              })
+            }
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+
+    const d4Runner = new TaskRunner(d4Store, new Map([['mock4d', backend4d]]), () => ({
+      concurrency: 4, workerConcurrency: 4, mode: 'yolo', notify: false,
+      consultMode: 'auto', consultConfirmSeconds: 0, maxConsultsPerTask: 3, maxRetryAttempts: 0
+    }))
+    d4Runner.attachTeam(() => d4Team)
+    d4Runner.attachTaskService(d4Service)
+    d4Runner.attachConsultService(makeConsultService({ dataDir: d4DataDir, store: d4Store, taskService: d4Service, runner: d4Runner, team: d4Team }))
+
+    const d4Matrix = [
+      {
+        id: '4D_rejected_turnEnd',
+        label: '4D 单批回灌 rejected + 断链 + 无副作用（BackendTurnResult）允许单次重建',
+        cfg: { via: 'turnEnd', delivery: 'rejected', error: 'EPIPE: server rejected feedback', emitTool: false },
+        expectRecover: true
+      },
+      {
+        id: '4E_uncertain_written_throw',
+        label: '4E 单批回灌已写出无响应（delivery=uncertain，send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: 'uncertain', error: 'EPIPE: written out without response', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '4F_missing_delivery_throw',
+        label: '4F-1 单批回灌缺失证据（无 delivery，send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: undefined, error: 'EPIPE: 连接已关闭（缺失证据）', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '4F_missing_delivery_turnEnd',
+        label: '4F-2 单批回灌缺失证据（无 delivery，BackendTurnResult）禁止重发',
+        cfg: { via: 'turnEnd', delivery: undefined, error: 'EPIPE: 连接已关闭（缺失证据）', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '4G_accepted_turnEnd',
+        label: '4G-1 单批回灌 accepted 后断链（BackendTurnResult）禁止重发',
+        cfg: { via: 'turnEnd', delivery: 'accepted', error: 'EPIPE: accepted 后连接已关闭', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '4G_accepted_throw',
+        label: '4G-2 单批回灌 accepted 后断链（send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: 'accepted', error: 'EPIPE: accepted 后连接已关闭', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '4H_not_sent_tool_turnEnd',
+        label: '4H 单批回灌即使标 not_sent 有工具（BackendTurnResult）也不重发',
+        cfg: { via: 'turnEnd', delivery: 'not_sent', error: 'EPIPE: 连接已关闭', emitTool: true },
+        expectRecover: false
+      }
+    ]
+
+    for (const item of d4Matrix) {
+      const t = d4Service.create({ title: item.id, prompt: `INIT_${item.id}`, workdir: '', backend: 'mock4d', agentId: 'solo' })
+      d4Cases.set(t.id, item.cfg)
+      d4Runner.enqueue(t)
+      await waitForStatus(d4Store, t.id, ['done', 'failed'])
+      const fu = await d4Runner.followUp(t.id, 'TRIGGER_4D_CONSULT', { collectFinal: true })
+      const st = d4StatOf(t.id)
+      const finalRec = d4Store.get(t.id)
+      const fbEvents = d4Store.readEvents(t.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'consult')
+      if (item.expectRecover) {
+        check(
+          fu.ok === true && fu.finalText === 'FB_4D_RECOVERED' && finalRec?.status === 'done'
+            && st.starts === 2 && st.userSends === 1 && st.fbSends === 1 && st.recoveryStarts === 1
+            && st.readCnsOk && fbEvents.length === 1,
+          `${item.label}（starts=${st.starts}, userSends=${st.userSends}, fbSends=${st.fbSends}, recoveries=${st.recoveryStarts}, fb=${fbEvents.length}）`
+        )
+      } else {
+        check(
+          fu.ok === false && finalRec?.status === 'failed'
+            && st.starts === 1 && st.userSends === 1 && st.fbSends === 1 && st.recoveryStarts === 0
+            && fbEvents.length === 1,
+          `${item.label}（ok=${fu.ok}, status=${finalRec?.status}, starts=${st.starts}, fbSends=${st.fbSends}, recoveries=${st.recoveryStarts}, fb=${fbEvents.length}）`
+        )
+      }
+    }
+    await d4Runner.shutdown()
   }
 
   // =========================================================================
@@ -1189,6 +1363,553 @@ try {
       `7B 后续咨询回灌异常时仍兜底完成唯一一次 Git 集成，保留前序派单成果（branch=${ib7b}）`)
 
     await runner.shutdown()
+  }
+
+  // =========================================================================
+  // 场景 8：用户首条追问（origin=user）断线防重矩阵
+  //         （not_sent/rejected 重建 + uncertain/缺失证据/accepted/not_sent+tool 禁重发 + 家族备注原子提交）
+  // =========================================================================
+  console.log('8. 用户首条追问（origin=user）断线防重矩阵与执行数/边界断言：')
+  {
+    const dataDir = path.join(tmpDir, 's8-data')
+    fs.mkdirSync(dataDir, { recursive: true })
+    const store = new TaskStore(dataDir)
+    const familyNoteStore = new FamilyNoteStore(dataDir)
+    const team = [
+      { id: 'solo8', name: 'Solo8', backend: 'mock8', role: '工程师', subordinates: [] }
+    ]
+    const service = new TaskService({ store, defaultBackend: 'mock8', getAgent: (id) => team.find((a) => a.id === id) })
+    const s8Cases = new Map()
+    const s8Stats = new Map()
+    const s8StatOf = (taskId) => {
+      let s = s8Stats.get(taskId)
+      if (!s) {
+        s = { starts: 0, liveSends: 0, resumeStarts: 0 }
+        s8Stats.set(taskId, s)
+      }
+      return s
+    }
+
+    const backend8 = {
+      id: 'mock8',
+      label: 'MockUserFollowUpGuard',
+      supportsResume: true,
+      delegationTransport: 'mcp',
+      systemPromptMode: 'native',
+      async probe() { return { ok: true } },
+      async start({ taskId, events, turn, resumeSessionId }) {
+        const st = s8StatOf(taskId)
+        st.starts++
+        if (resumeSessionId) {
+          st.resumeStarts++
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'USER_FU_RESUMED_OK' }, turn)
+            events.onTurnEnd({ ok: true, response: 'USER_FU_RESUMED_OK' }, turn)
+          })
+          return { sessionId: `sess8_${taskId}_${st.starts}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'USER_INIT_OK' }, turn)
+          events.onTurnEnd({ ok: true, response: 'USER_INIT_OK' }, turn)
+        })
+        return {
+          sessionId: `sess8_${taskId}_1`,
+          turnScoped: true,
+          async send(_content, nextTurn) {
+            st.liveSends++
+            const cfg = s8Cases.get(taskId)
+            if (cfg?.emitTool) {
+              events.onEvent({ ts: Date.now(), kind: 'tool', text: 'write_file', data: { name: 'write_file' } }, nextTurn)
+            }
+            if (cfg?.via === 'throw') {
+              const err = new Error(cfg.error)
+              if (cfg.delivery !== undefined) err.delivery = cfg.delivery
+              throw err
+            }
+            queueMicrotask(() => {
+              events.onTurnEnd({
+                ok: false,
+                response: '',
+                error: cfg.error,
+                ...(cfg.delivery !== undefined ? { delivery: cfg.delivery } : {})
+              }, nextTurn)
+            })
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+
+    const runner = new TaskRunner(store, new Map([['mock8', backend8]]), () => ({
+      concurrency: 4, workerConcurrency: 4, mode: 'yolo', notify: false, maxRetryAttempts: 0
+    }))
+    runner.attachTeam(() => team)
+    runner.attachTaskService(service)
+    runner.attachFamilyNotes(familyNoteStore)
+
+    const userCases = [
+      {
+        id: '8A_not_sent_throw',
+        label: '8A 用户首条追问 not_sent + 断链 + 无副作用（send 抛错）允许单次重建',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 连接已关闭', emitTool: false },
+        expectRebuild: true
+      },
+      {
+        id: '8B_rejected_turnEnd',
+        label: '8B 用户首条追问 rejected + 断链 + 无副作用（BackendTurnResult）允许单次重建',
+        cfg: { via: 'turnEnd', delivery: 'rejected', error: 'EPIPE: rejected before run', emitTool: false },
+        expectRebuild: true
+      },
+      {
+        id: '8C_uncertain_throw',
+        label: '8C-1 用户首条追问已写出无响应（delivery=uncertain，send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: 'uncertain', error: 'EPIPE: 已写出后无响应', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8C_uncertain_turnEnd',
+        label: '8C-2 用户首条追问已写出无响应（delivery=uncertain，BackendTurnResult）禁止重发',
+        cfg: { via: 'turnEnd', delivery: 'uncertain', error: 'EPIPE: 已写出后无响应', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8D_missing_throw',
+        label: '8D-1 用户首条追问缺失证据（无 delivery，send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: undefined, error: 'EPIPE: 连接已关闭', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8D_missing_turnEnd',
+        label: '8D-2 用户首条追问缺失证据（无 delivery，BackendTurnResult）禁止重发',
+        cfg: { via: 'turnEnd', delivery: undefined, error: 'EPIPE: 连接已关闭', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8E_accepted_throw',
+        label: '8E-1 用户首条追问 accepted 后断链（send 抛错）禁止重发',
+        cfg: { via: 'throw', delivery: 'accepted', error: 'EPIPE: accepted 后连接断开', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8E_accepted_turnEnd',
+        label: '8E-2 用户首条追问 accepted 后断链（BackendTurnResult）禁止重发',
+        cfg: { via: 'turnEnd', delivery: 'accepted', error: 'EPIPE: accepted 后连接断开', emitTool: false },
+        expectRebuild: false
+      },
+      {
+        id: '8F_not_sent_tool_throw',
+        label: '8F 用户首条追问即使标 not_sent 有工具也不重发',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 连接已关闭', emitTool: true },
+        expectRebuild: false
+      }
+    ]
+
+    for (const item of userCases) {
+      const famId = `fam_${item.id}`
+      const t = service.create({ title: item.id, prompt: `首轮_${item.id}`, workdir: '', backend: 'mock8', agentId: 'solo8', familyId: famId })
+      s8Cases.set(t.id, item.cfg)
+      runner.enqueue(t)
+      await waitForStatus(store, t.id, ['done', 'failed'])
+      familyNoteStore.add(famId, `家族约束_${item.id}`, { actor: { type: 'user', name: '用户' } })
+
+      const fu = await runner.followUp(t.id, `用户首条追问_${item.id}`, { origin: 'user', collectFinal: true })
+      const st = s8StatOf(t.id)
+      const finalRec = store.get(t.id)
+      const events = store.readEvents(t.id)
+      const userEvents = events.filter((e) => e.kind === 'user')
+      const fbEvents = events.filter((e) => sharedTypes.isFeedbackBoundaryEvent(e))
+
+      const famVer = runner.taskScopes.peek(t.id)?.familyNoteVersion
+      if (item.expectRebuild) {
+        check(
+          fu.ok === true && fu.finalText === 'USER_FU_RESUMED_OK' && finalRec?.status === 'done'
+            && st.starts === 2 && st.liveSends === 1 && st.resumeStarts === 1
+            && userEvents.length === 2 && fbEvents.length === 0
+            && famVer === 1,
+          `${item.label}（starts=${st.starts}, liveSends=${st.liveSends}, resumes=${st.resumeStarts}, users=${userEvents.length}, fb=${fbEvents.length}, famVer=${famVer}）`
+        )
+      } else {
+        check(
+          fu.ok === false && finalRec?.status === 'failed'
+            && st.starts === 1 && st.liveSends === 1 && st.resumeStarts === 0
+            && userEvents.length === 2 && fbEvents.length === 0
+            && famVer === undefined,
+          `${item.label}（ok=${fu.ok}, status=${finalRec?.status}, starts=${st.starts}, liveSends=${st.liveSends}, resumes=${st.resumeStarts}, users=${userEvents.length}, fb=${fbEvents.length}, famVer=${famVer}）`
+        )
+      }
+    }
+    await runner.shutdown()
+  }
+
+  // =========================================================================
+  // 场景 9：多批回灌中途断链防重（第 1 批成功 + 第 2 批断链）
+  //         覆盖 FeedbackPipeline（9A 2 批咨询 + 家族备注）与 sendBudgetedDelegateFeedback（9B 2 批派单 summary）
+  // =========================================================================
+  console.log('9. 多批回灌中途断链防重（FeedbackPipeline 2 批咨询 + sendBudgetedDelegateFeedback 2 批派单）：')
+  {
+    // 9A: FeedbackPipeline 2 批咨询（14 条长名咨询 → 自动拆 2 批：第 1/2 批成功、第 2/2 批断链）
+    const dataDir9a = path.join(tmpDir, 's9a-data')
+    fs.mkdirSync(dataDir9a, { recursive: true })
+    const store9a = new TaskStore(dataDir9a)
+    const familyNotes9a = new FamilyNoteStore(dataDir9a)
+    const longConsultantName = 'AstraBatch_' + '架构评审'.repeat(115)
+    const team9a = [
+      { id: 'lead9a', name: 'Lead9A', backend: 'mock9a', role: '领队', canDelegate: true, subordinates: [], consultants: ['astra9a'] },
+      { id: 'astra9a', name: longConsultantName, backend: 'mock9a', role: '架构师', isCaptain: true, subordinates: [] }
+    ]
+    const service9a = new TaskService({ store: store9a, defaultBackend: 'mock9a', getAgent: (id) => team9a.find((a) => a.id === id) })
+    const cases9a = new Map()
+    const stats9a = new Map()
+    const stat9aOf = (taskId) => {
+      let s = stats9a.get(taskId)
+      if (!s) {
+        s = { starts: 0, batch1Sends: 0, batch2Sends: 0, recoveryStarts: 0, recoveryGotBatch2Only: false, recoveryReadOk: false }
+        stats9a.set(taskId, s)
+      }
+      return s
+    }
+
+    const backend9a = {
+      id: 'mock9a',
+      label: 'MockMultiBatchConsult',
+      supportsResume: true,
+      delegationTransport: 'mcp',
+      systemPromptMode: 'native',
+      async probe() { return { ok: true } },
+      async start({ taskId, prompt, events, turn, mcpEndpoint, resumeSessionId }) {
+        const rec = store9a.get(taskId)
+        if (rec?.consult) {
+          const match = /BATCH_Q_(\d+)/.exec(prompt)
+          const idx = match ? match[1] : '0'
+          const reply = `ASTRA_MB_REPLY_${idx}`
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: reply }, turn)
+            events.onTurnEnd({ ok: true, response: reply }, turn)
+          })
+          return { sessionId: `cns9a_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        const st = stat9aOf(taskId)
+        st.starts++
+        if (resumeSessionId) {
+          st.recoveryStarts++
+          st.recoveryGotBatch2Only = prompt.includes('第 2/2 批') && !prompt.includes('第 1/2 批')
+          setTimeout(async () => {
+            const rd1 = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_1_r1' }, 901)
+            const rd14 = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { reportId: 'cns_14_r1' }, 902)
+            st.recoveryReadOk = !rd1.isError && !rd14.isError
+              && String(rd1.payload?.content ?? '').includes('ASTRA_MB_REPLY_1')
+              && String(rd14.payload?.content ?? '').includes('ASTRA_MB_REPLY_14')
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'MB_CONSULT_RECOVERED_OK' }, turn)
+            events.onTurnEnd({ ok: true, response: 'MB_CONSULT_RECOVERED_OK' }, turn)
+          }, 5)
+          return { sessionId: resumeSessionId, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        setTimeout(async () => {
+          for (let i = 1; i <= 14; i++) {
+            await mcpCall(mcpEndpoint, 'agentdeck_consult_captain', { to: longConsultantName, prompt: `BATCH_Q_${i}` }, 910 + i)
+          }
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '已发起14项咨询' }, turn)
+          events.onTurnEnd({ ok: true, response: '已发起14项咨询' }, turn)
+        }, 5)
+        return {
+          sessionId: `sess9a_${taskId}`,
+          turnScoped: true,
+          async send(content, nextTurn) {
+            if (content.includes('第 1/2 批')) {
+              st.batch1Sends++
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'MB_BATCH_1_ACK' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'MB_BATCH_1_ACK' }, nextTurn)
+              })
+              return
+            }
+            if (content.includes('第 2/2 批')) {
+              st.batch2Sends++
+              const cfg = cases9a.get(taskId)
+              if (cfg?.emitTool) {
+                events.onEvent({ ts: Date.now(), kind: 'tool', text: 'write_file', data: { name: 'write_file' } }, nextTurn)
+              }
+              if (cfg?.via === 'throw') {
+                const err = new Error(cfg.error)
+                if (cfg.delivery !== undefined) err.delivery = cfg.delivery
+                throw err
+              }
+              queueMicrotask(() => {
+                events.onTurnEnd({
+                  ok: false,
+                  response: '',
+                  error: cfg.error,
+                  ...(cfg.delivery !== undefined ? { delivery: cfg.delivery } : {})
+                }, nextTurn)
+              })
+            }
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+
+    const runner9a = new TaskRunner(store9a, new Map([['mock9a', backend9a]]), () => ({
+      concurrency: 4, workerConcurrency: 16, mode: 'yolo', notify: false,
+      consultMode: 'auto', consultConfirmSeconds: 0, maxConsultsPerTask: 20, maxFeedbackTurns: 10, maxRetryAttempts: 0
+    }))
+    runner9a.attachTeam(() => team9a)
+    runner9a.attachTaskService(service9a)
+    runner9a.attachFamilyNotes(familyNotes9a)
+    runner9a.attachConsultService(makeConsultService({ dataDir: dataDir9a, store: store9a, taskService: service9a, runner: runner9a, team: team9a }))
+
+    const mbCases9a = [
+      {
+        id: '9A_not_sent_throw',
+        label: '9A-1 多批咨询回灌第 2 批 not_sent 断链：第 1 批不重发、第 2 批单次重建、无重复边界',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 第2批发送前断链', emitTool: false },
+        expectRecover: true
+      },
+      {
+        id: '9A_rejected_turnEnd',
+        label: '9A-2 多批咨询回灌第 2 批 rejected 断链（BackendTurnResult）：第 1 批不重发、第 2 批单次重建',
+        cfg: { via: 'turnEnd', delivery: 'rejected', error: 'EPIPE: 第2批对端拒收', emitTool: false },
+        expectRecover: true
+      },
+      {
+        id: '9A_uncertain_throw',
+        label: '9A-3 多批咨询回灌第 2 批已写出无响应（uncertain）禁止重发且不提交家族备注版本',
+        cfg: { via: 'throw', delivery: 'uncertain', error: 'EPIPE: 第2批已写出无响应', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9A_missing_turnEnd',
+        label: '9A-4 多批咨询回灌第 2 批缺失证据（无 delivery）禁止重发',
+        cfg: { via: 'turnEnd', delivery: undefined, error: 'EPIPE: 第2批连接中断', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9A_accepted_throw',
+        label: '9A-5 多批咨询回灌第 2 批 accepted 后断链禁止重发',
+        cfg: { via: 'throw', delivery: 'accepted', error: 'EPIPE: 第2批已受理后断链', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9A_not_sent_tool_throw',
+        label: '9A-6 多批咨询回灌第 2 批即使标 not_sent 有工具也不重发',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 第2批有工具后断链', emitTool: true },
+        expectRecover: false
+      }
+    ]
+
+    for (const item of mbCases9a) {
+      const famId = `fam_${item.id}`
+      familyNotes9a.add(famId, `多批家族约束_${item.id}`, { actor: { type: 'user', name: '用户' } })
+      const t = service9a.create({ title: item.id, prompt: `RUN_${item.id}`, workdir: '', backend: 'mock9a', agentId: 'lead9a', familyId: famId })
+      cases9a.set(t.id, item.cfg)
+      runner9a.enqueue(t)
+      const done = await waitForStatus(store9a, t.id, ['done', 'failed'])
+      const st = stat9aOf(t.id)
+      const fbEvents = store9a.readEvents(t.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'consult')
+      const noDupBoundary = fbEvents.length === 2
+        && (fbEvents[0].text ?? '').includes('第 1/2 批')
+        && (fbEvents[1].text ?? '').includes('第 2/2 批')
+
+      const famVer9a = runner9a.taskScopes.peek(t.id)?.familyNoteVersion
+      if (item.expectRecover) {
+        check(
+          done.status === 'done' && done.result === 'MB_CONSULT_RECOVERED_OK'
+            && st.starts === 2 && st.batch1Sends === 1 && st.batch2Sends === 1 && st.recoveryStarts === 1
+            && st.recoveryGotBatch2Only && st.recoveryReadOk && noDupBoundary
+            && famVer9a === 1,
+          `${item.label}（starts=${st.starts}, b1=${st.batch1Sends}, b2=${st.batch2Sends}, rec=${st.recoveryStarts}, fb=${fbEvents.length}, famVer=${famVer9a}）`
+        )
+      } else {
+        check(
+          done.status === 'failed'
+            && st.starts === 1 && st.batch1Sends === 1 && st.batch2Sends === 1 && st.recoveryStarts === 0
+            && noDupBoundary
+            && famVer9a === undefined,
+          `${item.label}（status=${done.status}, starts=${st.starts}, b1=${st.batch1Sends}, b2=${st.batch2Sends}, rec=${st.recoveryStarts}, fb=${fbEvents.length}, famVer=${famVer9a}）`
+        )
+      }
+    }
+    await runner9a.shutdown()
+
+    // 9B: sendBudgetedDelegateFeedback 2 批派单（5 个 summary 子单 → 第 1 批 4 单成功 + 第 2 批 1 单中途断链）
+    const dataDir9b = path.join(tmpDir, 's9b-data')
+    fs.mkdirSync(dataDir9b, { recursive: true })
+    const store9b = new TaskStore(dataDir9b)
+    const team9b = [
+      { id: 'lead9b', name: 'Lead9B', backend: 'mock9b', role: '领队', canDelegate: true, subordinates: ['w9b'] },
+      { id: 'w9b', name: 'BatchWorker', backend: 'mock9b', role: '队员' }
+    ]
+    const service9b = new TaskService({ store: store9b, defaultBackend: 'mock9b', getAgent: (id) => team9b.find((a) => a.id === id) })
+    const cases9b = new Map()
+    const stats9b = new Map()
+    const stat9bOf = (taskId) => {
+      let s = stats9b.get(taskId)
+      if (!s) {
+        s = { starts: 0, batch1Sends: 0, batch2Sends: 0, recoveryStarts: 0, recoveryGotBatch2Only: false }
+        stats9b.set(taskId, s)
+      }
+      return s
+    }
+
+    const backend9b = {
+      id: 'mock9b',
+      label: 'MockMultiBatchDelegate',
+      supportsResume: true,
+      delegationTransport: 'mcp',
+      systemPromptMode: 'native',
+      async probe() { return { ok: true } },
+      async start({ taskId, prompt, events, turn, mcpEndpoint, resumeSessionId }) {
+        const rec = store9b.get(taskId)
+        if (rec?.parentTaskId) {
+          const match = /MB_DLG_W(\d+)/.exec(prompt)
+          const idx = match ? match[1] : '0'
+          const fullText = `WORKER_FULL_${idx}_` + '详细实现说明与校验细节。'.repeat(200)
+          const summaryText = `WORKER_SUM_${idx}_` + '摘要结论。'.repeat(340)
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: fullText }, turn)
+            events.onTurnEnd({ ok: true, response: fullText }, turn)
+          })
+          return {
+            sessionId: `w9b_${taskId}`,
+            turnScoped: true,
+            async send(_c, nextTurn) {
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: summaryText }, nextTurn)
+                events.onTurnEnd({ ok: true, response: summaryText }, nextTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+        const st = stat9bOf(taskId)
+        st.starts++
+        if (resumeSessionId) {
+          st.recoveryStarts++
+          st.recoveryGotBatch2Only = prompt.includes('WORKER_SUM_5_') && !prompt.includes('第 1/2 批') && !prompt.includes('WORKER_SUM_1_')
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'MB_DLG_RECOVERED_OK' }, turn)
+            events.onTurnEnd({ ok: true, response: 'MB_DLG_RECOVERED_OK' }, turn)
+          })
+          return { sessionId: resumeSessionId, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        setTimeout(async () => {
+          for (let i = 1; i <= 5; i++) {
+            await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'BatchWorker', prompt: `MB_DLG_W${i}`, summary: true }, 950 + i)
+          }
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '已派发5个summary单' }, turn)
+          events.onTurnEnd({ ok: true, response: '已派发5个summary单' }, turn)
+        }, 5)
+        return {
+          sessionId: `sess9b_${taskId}`,
+          turnScoped: true,
+          async send(content, nextTurn) {
+            if (content.includes('第 1/2 批')) {
+              st.batch1Sends++
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'MB_DLG_B1_ACK' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'MB_DLG_B1_ACK' }, nextTurn)
+              })
+              return
+            }
+            if (content.includes('WORKER_SUM_5_') && !content.includes('第 1/2 批')) {
+              st.batch2Sends++
+              const cfg = cases9b.get(taskId)
+              if (cfg?.emitTool) {
+                events.onEvent({ ts: Date.now(), kind: 'tool', text: 'write_file', data: { name: 'write_file' } }, nextTurn)
+              }
+              if (cfg?.via === 'throw') {
+                const err = new Error(cfg.error)
+                if (cfg.delivery !== undefined) err.delivery = cfg.delivery
+                throw err
+              }
+              queueMicrotask(() => {
+                events.onTurnEnd({
+                  ok: false,
+                  response: '',
+                  error: cfg.error,
+                  ...(cfg.delivery !== undefined ? { delivery: cfg.delivery } : {})
+                }, nextTurn)
+              })
+            }
+          },
+          async stop() {},
+          async close() {}
+        }
+      }
+    }
+
+    const runner9b = new TaskRunner(store9b, new Map([['mock9b', backend9b]]), () => ({
+      concurrency: 4, workerConcurrency: 6, mode: 'yolo', notify: false, maxFeedbackTurns: 10, maxRetryAttempts: 0
+    }))
+    runner9b.attachTeam(() => team9b)
+    runner9b.attachTaskService(service9b)
+
+    const mbCases9b = [
+      {
+        id: '9B_not_sent_throw',
+        label: '9B-1 多批派单回灌第 2 批 not_sent 断链：第 1 批不重发、第 2 批单次重建、无重复边界',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 派单第2批发送前断链', emitTool: false },
+        expectRecover: true
+      },
+      {
+        id: '9B_uncertain_throw',
+        label: '9B-2 多批派单回灌第 2 批已写出无响应（uncertain）禁止重发且不标送达戳',
+        cfg: { via: 'throw', delivery: 'uncertain', error: 'EPIPE: 派单第2批已写出无响应', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9B_missing_throw',
+        label: '9B-3 多批派单回灌第 2 批缺失证据（无 delivery）禁止重发',
+        cfg: { via: 'throw', delivery: undefined, error: 'EPIPE: 派单第2批连接中断', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9B_accepted_turnEnd',
+        label: '9B-4 多批派单回灌第 2 批 accepted 后断链禁止重发',
+        cfg: { via: 'turnEnd', delivery: 'accepted', error: 'EPIPE: 派单第2批已受理后断链', emitTool: false },
+        expectRecover: false
+      },
+      {
+        id: '9B_not_sent_tool_throw',
+        label: '9B-5 多批派单回灌第 2 批即使标 not_sent 有工具也不重发',
+        cfg: { via: 'throw', delivery: 'not_sent', error: 'EPIPE: 派单第2批有工具后断链', emitTool: true },
+        expectRecover: false
+      }
+    ]
+
+    for (const item of mbCases9b) {
+      const t = service9b.create({ title: item.id, prompt: `RUN_${item.id}`, workdir: '', backend: 'mock9b', agentId: 'lead9b' })
+      cases9b.set(t.id, item.cfg)
+      runner9b.enqueue(t)
+      const done = await waitForStatus(store9b, t.id, ['done', 'failed'])
+      const st = stat9bOf(t.id)
+      const children = store9b.list().filter((c) => c.parentTaskId === t.id)
+      const fbEvents = store9b.readEvents(t.id).filter((e) => sharedTypes.isFeedbackBoundaryEvent(e) && e.data?.channel === 'delegate')
+      const noDupBoundary = fbEvents.length === 2
+        && (fbEvents[0].text ?? '').includes('第 1/2 批')
+        && (fbEvents[1].text ?? '').includes('第 2/2 批')
+
+      if (item.expectRecover) {
+        check(
+          done.status === 'done'
+            && st.starts === 2 && st.batch1Sends === 1 && st.batch2Sends === 1 && st.recoveryStarts === 1
+            && st.recoveryGotBatch2Only && noDupBoundary
+            && children.length === 5 && children.every((c) => Boolean(c.delegateDeliveredAt)),
+          `${item.label}（starts=${st.starts}, b1=${st.batch1Sends}, b2=${st.batch2Sends}, rec=${st.recoveryStarts}, fb=${fbEvents.length}, delivered=${children.filter((c) => c.delegateDeliveredAt).length}/5）`
+        )
+      } else {
+        check(
+          st.starts === 1 && st.batch1Sends === 1 && st.batch2Sends === 1 && st.recoveryStarts === 0
+            && noDupBoundary
+            && children.length === 5 && children.every((c) => !c.delegateDeliveredAt),
+          `${item.label}（status=${done.status}, starts=${st.starts}, b1=${st.batch1Sends}, b2=${st.batch2Sends}, rec=${st.recoveryStarts}, fb=${fbEvents.length}, delivered=${children.filter((c) => c.delegateDeliveredAt).length}/5）`
+        )
+      }
+    }
+    await runner9b.shutdown()
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })

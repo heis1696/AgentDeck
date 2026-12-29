@@ -1,13 +1,16 @@
 // 统一回灌投递管线（prepare → publish → send → acknowledge）：
 // 严格纯 Node 模块（零运行时 npm 依赖，严禁反向 import runner/delegate/git/electron）。
 // 职责：
-// - 以 feedbackId 幂等键执行四步投递：无损落盘 + 预算规划/转义/备注增量/锚点 → 登记可读索引 → 发射结构化边界并投递 → 仅发送成功后推进备注版本与送达回执；
+// - 原始报告先落盘并登记可读索引，再按业务版本逐批投递，全部确认后推进备注与预算；
 // - 提供 consult / council / investigate / late-investigate 统一渲染与预算装配，消除各通道自写硬截断。
 import { randomBytes } from 'node:crypto'
 import type { FeedbackBoundaryChannel } from '../../shared/types'
 import type { InnerCouncilRoundEntry } from '../../shared/inner-council'
 import { summarizeCouncilCompletion } from '../../shared/inner-council'
-import type { BackendTurnEndReason } from '../backends/types'
+import type { BackendTurnResult } from '../backends/types'
+import type { TaskExpectation, TaskStore, TaskTransaction } from '../store'
+import { deliverFeedbackBatches, reportIdentity, type ReportIdentity } from './feedback-delivery'
+import { feedbackDigest, feedbackRequestDigest, taskReportVersion, type FeedbackOwner } from './feedback-journal'
 import {
   FEEDBACK_BATCH_BODY_MAX_CP,
   FEEDBACK_FAMILY_NOTES_MAX_CP,
@@ -38,6 +41,8 @@ export function newFeedbackId(): string {
 
 export interface FeedbackPipelinePorts {
   readonly runState: RunFeedbackState
+  readonly store?: FeedbackOwner['store'] & Partial<Pick<TaskStore, 'matches'>>
+  readonly expected?: TaskExpectation
   readonly transport: 'mcp' | 'prompt'
   readonly workdir?: string
   readonly readOnlyWorkspace?: boolean
@@ -59,17 +64,15 @@ export interface FeedbackPipelinePorts {
     batchIndex: number
     batchCount: number
   }) => void
-  readonly sendTurn: (prompt: string | (() => string | null)) => Promise<{
-    ok: boolean
-    response: string
-    delegationText?: string
-    error?: string
-    endReason?: BackendTurnEndReason
-  }>
+  readonly sendTurn: (prompt: string | (() => string | null)) => Promise<BackendTurnResult>
 }
 
 export interface DeliverFeedbackSpec {
   readonly feedbackId?: string
+  /** 仅通知或无来源任务的回灌可补充稳定的业务请求标识。 */
+  readonly requestKey?: string
+  /** 随末批发送的终态通知也参与送达版本核验。 */
+  readonly noticeVersions?: readonly string[]
   readonly channel: FeedbackBoundaryChannel
   readonly boundaryText: string
   /** 本次要随回灌登记/落盘的报告列表（允许为空，例如纯 notice / 拒单回灌） */
@@ -96,10 +99,16 @@ export interface DeliverFeedbackSpec {
   readonly entrySeparator?: string
   /** 延迟边界事件落盘至 onAcknowledge（由调用方在 confirmDelivery 核验通过后再写入，避免发送失败或拒签留下假「已回灌」留痕） */
   readonly deferBoundary?: boolean
+  /** 没有注册为正文报告的调查失败回执也必须绑定子单版本。 */
+  readonly noticesCurrent?: () => boolean
   /** 可选同步发送前复验门控（零 await，供 H2 送达凭据在真正发包前同步验身/领证并按需重写或跳过发送） */
   readonly wrapBatchPrompt?: (batch: PlannedFeedbackBatch) => string | (() => string | null)
   /** 仅在全部批次 send 成功且仍归属本 Run 时执行的送达确认钩子 */
-  readonly onAcknowledge?: (deliveredReportIds: string[], feedbackId: string) => void
+  readonly onAcknowledge?: (deliveredReportIds: string[], feedbackId: string) => void | boolean
+  /** 与总确认同事务的条件写，禁止在回调内另开存储事务。 */
+  readonly commit?: (tx: TaskTransaction) => void
+  /** 仅在总确认事务成功后更新本 Run 的内存预算与边界事件。 */
+  readonly onCommitted?: (feedbackId: string) => void
 }
 
 export class FeedbackPipeline {
@@ -109,47 +118,40 @@ export class FeedbackPipeline {
     this.ports = ports
   }
 
-  /**
-   * 统一四步投递：prepare → publish → send → acknowledge
-   * - 幂等：同一 Run 内已确认送达的 feedbackId 直接短路返回 deduplicated；
-   * - 原子推进：家族备注已见版本与 onAcknowledge 仅在全部批次发送成功后才提交。
-   */
   async deliver(spec: DeliverFeedbackSpec): Promise<FeedbackDeliveryResult> {
-    const feedbackId = spec.feedbackId?.trim() || newFeedbackId()
-    const { runState } = this.ports
+    const { runState, store, expected } = this.ports
+    const feedbackId = spec.feedbackId?.trim() || 'fb_' + feedbackDigest([runState.taskId, spec.channel, spec.requestKey])
+    const requestDigest = feedbackRequestDigest(runState.taskId, store?.get(runState.taskId))
+    const isStillActive = () => runState.phase === 'active' && this.ports.isStillActive()
+    const stale = (): FeedbackDeliveryResult => ({
+      ok: false, feedbackId, batchCount: 0, deliveredReportIds: [], error: 'Task execution is no longer active'
+    })
+    if (!isStillActive()) return stale()
 
-    if (runState.deliveredFeedbackIds.has(feedbackId)) {
-      return {
-        ok: true,
-        feedbackId,
-        batchCount: 0,
-        deliveredReportIds: [],
-        deduplicated: true
-      }
-    }
-
-    if (!this.ports.isStillActive() || runState.phase !== 'active') {
-      return {
-        ok: false,
-        feedbackId,
-        batchCount: 0,
-        deliveredReportIds: [],
-        error: 'Task execution is no longer active'
-      }
-    }
+    const snapshots = spec.reports.map(report => {
+      const registered = runState.registry.getByReportId(report.reportId)
+      const source = report.sourceTaskId && store?.get(report.sourceTaskId)
+      // 脑内会议保留历史轮次原文，R1 与当前 R2 有独立的报告版本。
+      const sourceVersion = source && (!report.sourceRunId || source.runId === report.sourceRunId)
+        ? taskReportVersion(source) : undefined
+      const staleSource = source && report.sourceRunId && source.runId !== report.sourceRunId && report.kind !== 'council'
+      return { report, registered, staleSource, sourceVersion, identity: reportIdentity(report) }
+    })
+    const isCurrent = () => snapshots.every(({ report, registered, staleSource, sourceVersion, identity }) => {
+      const live = runState.registry.getByReportId(report.reportId)
+      if (staleSource || reportIdentity(report).digest !== identity.digest || (registered && !live)
+        || (live && reportIdentity(live).digest !== identity.digest)) return false
+      if (report.expected && store?.matches && !store.matches(report.sourceTaskId, report.expected)) return false
+      if (!sourceVersion) return true
+      const source = store?.get(report.sourceTaskId)
+      return !!source && taskReportVersion(source) === sourceVersion
+    })
+    if (!isCurrent()) return stale()
 
     // ---- 1. prepare：无损落盘 + 家族备注增量快照（不提前推进版本）+ 防压缩锚点 + 预算规划 ----
     const preparedReports: FeedbackReport[] = []
     for (const report of spec.reports) {
-      if (!this.ports.isStillActive()) {
-        return {
-          ok: false,
-          feedbackId,
-          batchCount: 0,
-          deliveredReportIds: [],
-          error: 'Task execution is no longer active'
-        }
-      }
+      if (!isStillActive()) return stale()
       if (!report.copyAbsPath && report.sourceTaskId && report.fullText.trim() && this.ports.persistReportCopy) {
         const markdown = spec.buildCopyMarkdown
           ? spec.buildCopyMarkdown(report)
@@ -174,15 +176,7 @@ export class FeedbackPipeline {
           markdown,
           turnSuffix: formatReportTurnSuffix(report.sourceRound)
         })
-        if (!this.ports.isStillActive()) {
-          return {
-            ok: false,
-            feedbackId,
-            batchCount: 0,
-            deliveredReportIds: [],
-            error: 'Task execution is no longer active'
-          }
-        }
+        if (!isStillActive() || !isCurrent()) return stale()
         if (persisted) {
           preparedReports.push({
             ...report,
@@ -228,95 +222,45 @@ export class FeedbackPipeline {
       entrySeparator: spec.entrySeparator ?? '\n\n'
     })
 
-    // ---- 3. send：逐批发射结构化边界事件并投递至父会话 ----
-    let lastResponse = ''
-    const delegationTexts: string[] = []
-    const deliveredIds: string[] = []
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i]
-      if (!this.ports.isStillActive() || runState.phase !== 'active') {
-        return {
-          ok: false,
-          feedbackId,
-          batchCount: i,
-          deliveredReportIds: deliveredIds,
-          error: 'Task execution is no longer active'
-        }
-      }
-      const boundaryLine = batches.length > 1
-        ? `${spec.boundaryText}（第 ${i + 1}/${batches.length} 批）`
-        : spec.boundaryText
-      if (!spec.deferBoundary) {
-        this.ports.emitBoundary({
-          feedbackId,
-          channel: spec.channel,
-          text: boundaryLine,
-          batchIndex: i,
-          batchCount: batches.length
-        })
-      }
-      const promptOrFactory = spec.wrapBatchPrompt ? spec.wrapBatchPrompt(batch) : batch.prompt
-      let skippedThisBatch = false
-      const guardedPrompt: string | (() => string | null) = typeof promptOrFactory === 'function'
-        ? () => {
-            const resolved = promptOrFactory()
-            if (resolved === null) skippedThisBatch = true
-            return resolved
-          }
-        : promptOrFactory
-      const turn = await this.ports.sendTurn(guardedPrompt)
-      if (skippedThisBatch) {
-        return {
-          ok: true,
-          feedbackId,
-          batchCount: i,
-          deliveredReportIds: deliveredIds,
-          skippedEmpty: true
-        }
-      }
-      if (!this.ports.isStillActive()) {
-        return {
-          ok: false,
-          feedbackId,
-          batchCount: i + 1,
-          deliveredReportIds: deliveredIds,
-          error: 'Task execution is no longer active',
-          ...(turn.endReason ? { endReason: turn.endReason } : {})
-        }
-      }
-      if (!turn.ok) {
-        return {
-          ok: false,
-          feedbackId,
-          batchCount: i + 1,
-          deliveredReportIds: deliveredIds,
-          error: turn.error || '回灌回合失败',
-          ...(turn.endReason ? { endReason: turn.endReason } : {})
-        }
-      }
-      lastResponse = turn.response
-      if (turn.delegationText) delegationTexts.push(turn.delegationText)
-      for (const id of batch.reportIds) {
-        if (!deliveredIds.includes(id)) deliveredIds.push(id)
-      }
+    const byId = new Map(snapshots.map(({ report, identity, sourceVersion }) =>
+      [report.reportId, { ...identity, sourceVersion: identity.sourceVersion ?? sourceVersion }] as const))
+    const versions = new Map<string, ReportIdentity>()
+    for (const item of budgetItems) {
+      const report = byId.get(item.reportId)
+      versions.set(item.reportId, {
+        digest: feedbackDigest([report?.digest, report?.sourceVersion, item.kind, item.worker, item.title, item.status, item.rawText, item.summaryText]),
+        sourceVersion: report?.sourceVersion
+      })
     }
-
-    // ---- 4. acknowledge：全部批次发送成功后才提交幂等标记、备注已见版本与送达回执 ----
-    runState.deliveredFeedbackIds.add(feedbackId)
-    runState.budget.feedbackTurns += batches.length
-    if (familyDeltaSnap !== null) {
-      this.ports.commitFamilyNotesVersion?.(familyDeltaSnap.version)
-    }
-    spec.onAcknowledge?.(deliveredIds, feedbackId)
-
-    return {
-      ok: true,
-      feedbackId,
-      batchCount: batches.length,
-      deliveredReportIds: deliveredIds,
-      response: lastResponse,
-      delegationText: delegationTexts.join('\n')
-    }
+    const contextDigest = feedbackDigest([spec.requestKey, spec.assemblePrompt({
+      bodyText: '', batchIndex: 0, batchCount: 1, itemModes: [], familyNotesDelta: '', anchor: ''
+    })])
+    return deliverFeedbackBatches({
+      owner: { taskId: runState.taskId, runId: runState.runId, expected, store, requestDigest, memory: runState },
+      channel: spec.channel, feedbackId: spec.feedbackId, contextDigest, batches,
+      versions: batch => [
+        ...batch.reportIds.map(id => versions.get(id)!),
+        ...(batch.batchIndex === batch.batchCount - 1
+          ? (spec.noticeVersions ?? []).map(version => ({ digest: version, sourceVersion: version })) : [])
+      ],
+      familyNotesVersion: familyDeltaSnap?.version,
+      isStillActive, isCurrent: () => isCurrent() && spec.noticesCurrent?.() !== false,
+      mutationSeq: () => runState.mcpMutationSeq,
+      sendTurn: this.ports.sendTurn,
+      wrapBatchPrompt: spec.wrapBatchPrompt,
+      emitBoundary: spec.deferBoundary ? undefined : (batch, id) => this.ports.emitBoundary({
+        feedbackId: id, channel: spec.channel, batchIndex: batch.batchIndex, batchCount: batch.batchCount,
+        text: batch.batchCount > 1 ? `${spec.boundaryText}（第 ${batch.batchIndex + 1}/${batch.batchCount} 批）` : spec.boundaryText
+      }),
+      onAcknowledge: spec.onAcknowledge,
+      commit: spec.commit,
+      onCommitted: (count, version, id) => {
+        runState.deliveredFeedbackIds.add(id)
+        runState.budget.feedbackTurns += count
+        if (version !== undefined) this.ports.commitFamilyNotesVersion?.(version)
+        spec.onCommitted?.(id)
+      }
+    })
   }
 }
 

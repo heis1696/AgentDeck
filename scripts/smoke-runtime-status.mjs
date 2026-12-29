@@ -165,6 +165,11 @@ try {
 
     const runner = new TaskRunner(store, backends, () => ({ concurrency: 2, mode: 'prompt', notify: false }), undefined, {
       send: (ch, payload) => {
+        if (ch === 'task:runtime-status') {
+          assert.deepEqual(Object.keys(payload).sort(), ['runtimeStatus', 'status', 'taskId'])
+          assert.ok(payload.runtimeStatus.revision > 0)
+          observed.push({ id: payload.taskId, status: payload.status, phase: payload.runtimeStatus.phase, narrow: true })
+        }
         if (ch === 'task:updated' && payload) {
           observed.push({ id: payload.id, status: payload.status, phase: payload.runtimeStatus?.phase, detail: payload.runtimeStatus?.detail, replyEmittedAt: payload.runtimeStatus?.replyEmittedAt })
         }
@@ -241,6 +246,7 @@ try {
     assert.equal(runner.hydrateTask(doneTask).runtimeStatus, undefined, 'done task hydrated has no runtimeStatus')
 
     // 检查阶段出现完整链条
+    assert.ok(observed.some(o => o.id === parent.id && o.phase === 'tool' && o.narrow), 'tool activity uses the runtime channel')
     const parentPhases = observed.filter((o) => o.id === parent.id).map((o) => o.phase).filter(Boolean)
     for (const expectedPhase of ['preparing', 'starting', 'thinking', 'tool', 'streaming', 'backend_settling', 'flushing_events', 'finalizing_snapshot']) {
       assert.ok(parentPhases.includes(expectedPhase), `expected phase "${expectedPhase}" in observed transitions: ${JSON.stringify(parentPhases)}`)

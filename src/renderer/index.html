@@ -15,12 +15,19 @@
   </head>
   <body>
     <div id="splash" aria-hidden="true">
-      <video src="splash.mp4" data-intro="2.8" autoplay muted playsinline></video>
+      <video data-src="splash.mp4" data-intro="2.8" autoplay muted playsinline></video>
     </div>
     <script>
       // 片头（0 → data-intro）只播一次，之后循环待机段；系统要求减少动态效果时直接停在成形的标志上
       (function () {
+        var kind = new URLSearchParams(location.search).get('window')
+        if (kind === 'quota-widget' || kind === 'edge-bar') {
+          document.getElementById('splash').remove()
+          document.documentElement.classList.add('is-' + kind)
+          return
+        }
         var video = document.querySelector('#splash video'), intro = Number(video.dataset.intro)
+        video.src = video.dataset.src
         if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
           video.autoplay = false
           video.currentTime = intro
@@ -29,8 +36,7 @@
         video.addEventListener('ended', function () { video.currentTime = intro; video.play().catch(function () {}) })
       })()
     </script>
-    <script>if (location.search.indexOf('window=quota-widget') !== -1) { var s = document.getElementById('splash'); if (s) s.remove(); document.documentElement.classList.add('is-quota-widget'); }</script>
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script type="module" src="/src/desktop.tsx"></script>
   </body>
 </html>

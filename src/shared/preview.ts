@@ -3,6 +3,12 @@
  * main / preload / renderer 共享同一套分类语义与 IPC 类型。
  */
 
+/** Confirmed by the user in a separate preview. Append to this task's unsent draft only. */
+export interface WebPreviewMaterial {
+  rootId: string
+  prompt: string
+}
+
 export type PreviewCategory =
   | 'html'
   | 'jsx'

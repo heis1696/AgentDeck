@@ -1,0 +1,20 @@
+import { readFileSync as load } from 'node:fs';
+import type { Stats } from 'node:fs';
+import * as system from 'node:os';
+import { join } from 'node:path';
+import { env as variables } from 'node:process';
+const { homedir: locate } = system;
+const data = load(join(locate(), 'mock.txt'));
+const mode = variables.HOME;
+const lazy = await import('node:fs/promises');
+const { stat: inspect } = lazy;
+await inspect('relative-fixture');
+const worker = require('node:child_process');
+worker.execFile('mock-binary', []);
+fetch('https://example.invalid/protocol');
+
+export function parse(process: { env: string }, input: string): Stats | null {
+  JSON.parse(input);
+  const mode = process.env;
+  return mode ? null : null;
+}

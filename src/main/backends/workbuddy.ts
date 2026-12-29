@@ -15,9 +15,9 @@ import { bindTurn } from './types'
 import { buildClaudeMcpConfig } from './mcp-injection'
 import type { ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, sameExecutablePath, toolEvent, type CliJsonlRunner } from './cli-common'
+import { cliExecutionEnv, isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
-import { resolveCli, type ResolvedCli } from './cli-locator'
+import { inspectCliPath, resolveCli, type ResolvedCli } from './cli-locator'
 
 /** WorkBuddy Code CLI 原生 --effort 支持的 6 档（@tencent-ai/codebuddy-code 2.191.3 实测） */
 const WORKBUDDY_EFFORT_VALUES: readonly string[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -68,9 +68,8 @@ export function resolveWorkbuddy(options?: { disableFallback?: boolean }): Resol
         path.join(os.homedir(), '.codebuddy', 'bin', 'codebuddy')
       ]
   for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate)) return { command: candidate, prefixArgs: [], origin: candidate }
-    } catch {}
+    const result = inspectCliPath(candidate)
+    if ('command' in result) return { command: result.command, prefixArgs: result.prefixArgs, origin: candidate }
   }
   return null
 }
@@ -128,9 +127,7 @@ function findWorkbuddyProductJson(resolved: ResolvedCli): string | null {
 /** 运行 `<cli> --help` 取 stdout（10s 超时；失败返回空串由调用方静默跳过） */
 function captureWorkbuddyHelp(resolved: ResolvedCli): Promise<string> {
   return new Promise((resolve) => {
-    const env: NodeJS.ProcessEnv = { ...process.env }
-    if (process.versions.electron && sameExecutablePath(resolved.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
-    execFile(resolved.command, [...resolved.prefixArgs, '--help'], { timeout: 10_000, windowsHide: true, env }, (err, stdout) => {
+    execFile(resolved.command, [...resolved.prefixArgs, '--help'], { timeout: 10_000, windowsHide: true, env: cliExecutionEnv(resolved.command) }, (err, stdout) => {
       if (err) return resolve('')
       resolve(typeof stdout === 'string' ? stdout : '')
     })
@@ -434,7 +431,7 @@ export function createWorkbuddyBackend(): AgentBackend {
           if (!sawAssistantUsage) {
             const fallbackUsage = anthropicContextUsage(rawUsage)
             if (fallbackUsage) {
-              events.onContextUsage?.({ ...fallbackUsage, ...(activeModel ? { model: activeModel } : {}) })
+              events.onContextUsage?.({ ...fallbackUsage, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
             }
           }
           emit({
@@ -591,9 +588,7 @@ export function createWorkbuddyBackend(): AgentBackend {
       const resolved = resolveWorkbuddy()
       if (!resolved) return { ok: false, detail: 'PATH 或默认安装路径上找不到 workbuddy' }
       return new Promise((resolve) => {
-        const env: NodeJS.ProcessEnv = { ...process.env }
-        if (process.versions.electron && sameExecutablePath(resolved.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
-        execFile(resolved.command, [...resolved.prefixArgs, '--version'], { timeout: 15_000, windowsHide: true, env }, (err, stdout) => {
+        execFile(resolved.command, [...resolved.prefixArgs, '--version'], { timeout: 15_000, windowsHide: true, env: cliExecutionEnv(resolved.command) }, (err, stdout) => {
           if (err) return resolve({ ok: false, detail: String(err.message).slice(0, 120) })
           const ver = stdout.trim().split('\n')[0]?.slice(0, 60) ?? ''
           resolve({ ok: true, detail: ver ? `workbuddy ${ver}` : 'workbuddy' })

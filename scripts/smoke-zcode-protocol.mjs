@@ -36,11 +36,41 @@ const assert = (cond, msg) => {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
+// ---- 离线门禁环境（严禁真机）：假 CLI 与假 ~/.zcode 布局，真实登录态存在时绝不触碰 ----
+// fixture 落到带 provider/zcode-builtin.json 的临时目录（ensureZcodeCliProviderConfig 的
+// <bundleDir>/provider/ 布局），~/.zcode/cli/config.json 缺失时把 HOME 族指向只含假配置的
+// 临时目录——假配置只含 127.0.0.1:9 假端点，全程零网络、零真实凭据。
+const offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zoffline-'))
+fs.copyFileSync(fixture, path.join(offlineDir, 'fake-zcode-app-server.mjs'))
+fs.mkdirSync(path.join(offlineDir, 'provider'), { recursive: true })
+fs.writeFileSync(path.join(offlineDir, 'provider', 'zcode-builtin.json'), '{"revision":1}')
+fs.mkdirSync(path.join(workdir, 'provider'), { recursive: true })
+fs.writeFileSync(path.join(workdir, 'provider', 'zcode-builtin.json'), '{"revision":1}')
+const fixtureCopy = path.join(offlineDir, 'fake-zcode-app-server.mjs')
+const offlineHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zhome-'))
+fs.mkdirSync(path.join(offlineHome, '.zcode', 'cli'), { recursive: true })
+fs.writeFileSync(path.join(offlineHome, '.zcode', 'cli', 'config.json'), JSON.stringify({
+  provider: { 'smoke-fake': { kind: 'anthropic', name: 'smoke-fake', options: { apiKeyRequired: true, baseURL: 'http://127.0.0.1:9', apiKey: 'offline-smoke' }, models: { 'glm-fake': { name: 'glm-fake' } } } },
+  model: { main: 'smoke-fake/glm-fake', lite: 'smoke-fake/glm-fake' }
+}, null, 2))
+{
+  let realLogin = false
+  try {
+    const current = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.zcode', 'cli', 'config.json'), 'utf8'))
+    realLogin = !!(current && current.model && current.model.main)
+  } catch {}
+  if (!realLogin) {
+    // 隔离/未登录环境：HOME 族指向假配置目录（os.homedir() 每次读 USERPROFILE）
+    process.env.USERPROFILE = offlineHome
+    process.env.HOME = offlineHome
+  }
+}
+
 // ---- [1] 新终态形状 ----
 console.log('[1] turn.terminal 事实形状（0.16.x，无 response/usage 字段）...')
 {
   process.env.FAKE_SCENARIO = 'terminal-new-shape'
-  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixtureCopy }))
   const events = []
   const turnStamps = []
   const t1 = { seq: 1, id: 'zcode-turn-1' }
@@ -76,7 +106,7 @@ console.log('[1] turn.terminal 事实形状（0.16.x，无 response/usage 字段
 console.log('[2] send 请求 ack 丢失（响应帧丢失）...')
 {
   process.env.FAKE_SCENARIO = 'send-ack-hang'
-  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixtureCopy }))
   let session
   const turnEnd = new Promise((resolve) => {
     let done = false
@@ -113,7 +143,7 @@ console.log('[2] send 请求 ack 丢失（响应帧丢失）...')
 console.log('[3] 持续吐事件的长回合不被回合上限掐断...')
 {
   process.env.FAKE_SCENARIO = 'long-active-turn'
-  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixtureCopy }))
   let session
   const turnEnds = []
   const turnEnd = new Promise((resolve) => {
@@ -286,4 +316,286 @@ console.log('[7] 旧 turnId 的后台任务台账更新仍生效，回调回合�
   await run.session.close()
 }
 
+// ---- [8] 权限请求的真实归属矩阵（connectionId / 回合通道 / 撤卡 / 单回包 / 不误答） ----
+// 内联假 CLI：权限请求（选项经 env 注入）挂住回合，适配器全部回包原样落盘供断言；
+// session/stop 时被停回合以 interrupted 终态收场（切回合撤卡路径）。
+const permFixture = path.join(workdir, 'fake-zcode-perm.mjs')
+fs.writeFileSync(permFixture, `
+import { appendFileSync } from 'node:fs'
+import readline from 'node:readline'
+const scenario = process.env.FAKE_SCENARIO ?? 'perm'
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const event = (turnId, type, payload) => write({ method: 'session/event', params: { turnId, type, payload } })
+const delta = (turnId, text) => event(turnId, 'model.streaming', { kind: 'text_delta', delta: text })
+const terminal = (turnId, status = 'success') => event(turnId, 'turn.completed', { kind: 'turn.terminal', status, resultType: status === 'success' ? 'finish' : status, durationMs: 5, tokenCount: 3, toolCallCount: 0 })
+let turnN = 0
+let held = null
+let heldTurnId = ''
+let pendingPermId = null
+const options = () => JSON.parse(process.env.FAKE_PERMISSION_OPTIONS ?? '[]')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  if (msg.id !== undefined && msg.method && process.env.FAKE_METHOD_LOG) {
+    appendFileSync(process.env.FAKE_METHOD_LOG, JSON.stringify({ method: msg.method, sessionId: msg.params?.sessionId, hasMcp: Array.isArray(msg.params?.mcpServers) }) + '\\n')
+  }
+  if (msg.id !== undefined && !msg.method) {
+    if (process.env.FAKE_REPLY_LOG) appendFileSync(process.env.FAKE_REPLY_LOG, JSON.stringify({ id: msg.id, result: msg.result ?? null, error: msg.error ?? null }) + '\\n')
+    // 权限回包到达：恢复被挂住的回合（被撤卡时适配器不回包，held 保持挂起）
+    if (held && pendingPermId !== null && String(msg.id) === String(pendingPermId)) {
+      const h = held
+      held = null
+      pendingPermId = null
+      h()
+    }
+    return
+  }
+  if (msg.id === undefined || !msg.method) return
+  switch (msg.method) {
+    case 'session/create': return write({ id: msg.id, result: { session: { sessionId: 'sess_perm' } } })
+    case 'session/resume': {
+      const sessionId = String(msg.params?.sessionId ?? 'sess_perm')
+      const mismatch = scenario === 'wrong-resume' || (scenario === 'wrong-remount' && sessionId.endsWith('-forked'))
+      return write({ id: msg.id, result: { session: { sessionId: mismatch ? 'different' : sessionId } } })
+    }
+    case 'session/fork': return write({ id: msg.id, result: { forkedSessionId: String(msg.params?.sessionId ?? 'sess_perm') + '-forked' } })
+    case 'session/subscribe':
+    case 'session/setModel':
+    case 'session/close':
+      return write({ id: msg.id, result: {} })
+    case 'session/stop': {
+      write({ id: msg.id, result: {} })
+      if (heldTurnId) { terminal(heldTurnId, 'interrupted'); heldTurnId = ''; held = null }
+      return
+    }
+    case 'session/send': {
+      turnN++
+      const turnId = 'turn_' + turnN
+      write({ id: msg.id, result: {} })
+      if (scenario === 'perm-twice' && turnN === 1) {
+        // 同号替换：两个同号请求背靠背，适配器必须只回包一次（接管回包权的第二个）
+        heldTurnId = turnId
+        write({ id: 7001, method: 'interaction/requestPermission', params: { toolName: 'First', reason: 'r1', riskLevel: 'low', options: options() } })
+        write({ id: 7001, method: 'interaction/requestPermission', params: { toolName: 'Second', reason: 'r2', riskLevel: 'low', options: options() } })
+        pendingPermId = 7001
+        held = () => { delta(turnId, 'done-twice'); terminal(turnId) }
+        return
+      }
+      if ((scenario === 'perm-hold' || scenario === 'perm') && turnN === 1) {
+        // 权限挂住等撤卡（切回合/闭连由门禁各自驱动）；回包到达后回合才继续
+        heldTurnId = turnId
+        const permId = scenario === 'perm-hold' ? 7002 : 7003
+        write({ id: permId, method: 'interaction/requestPermission', params: { toolName: 'Ask', reason: 'ask', riskLevel: 'medium', options: options() } })
+        pendingPermId = permId
+        held = () => { delta(turnId, 'done-ask'); terminal(turnId) }
+        return
+      }
+      setTimeout(() => { delta(turnId, 'ok-' + turnId); terminal(turnId) }, 20)
+    }
+  }
+})
+`)
+// 读取假 CLI 的回包日志（按原生请求 id 过滤出权限回包）
+const readReplies = (log, id) => fs.existsSync(log)
+  ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => String(r.id) === String(id)).map((r) => r.result)
+  : []
+const ONCE_ALLOW = [
+  { optionId: 'a-once', name: 'Allow once', response: { decision: 'allow', scope: 'once' } },
+  { optionId: 'a-always', name: 'Allow always', response: { decision: 'allow', scope: 'always' } },
+  { optionId: 'deny', name: 'Deny', response: { decision: 'deny' } }
+]
+const startPermSession = async (scenario, permissionOptions, onPermission) => {
+  process.env.FAKE_SCENARIO = scenario
+  process.env.FAKE_PERMISSION_OPTIONS = JSON.stringify(permissionOptions)
+  process.env.AGENTDECK_TURN_CAP_MS = '5000'
+  const replyLog = path.join(workdir, `replies-${scenario}-${Date.now()}-${Math.random().toString(36).slice(2)}.ndjson`)
+  process.env.FAKE_REPLY_LOG = replyLog
+  const permission = []
+  const ends = []
+  const session = await createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: permFixture })).start({
+    prompt: 'p', workdir, mode: 'workspace-write',
+    events: {
+      onEvent: () => {},
+      onTurnEnd: (r) => ends.push(r),
+      onPermission: async (req) => { permission.push(req); return onPermission(req) }
+    }
+  })
+  return { session, replyLog, permission, ends }
+}
+const untilEnd = async (run, n = 1) => {
+  const deadline = Date.now() + 5000
+  while (run.ends.length < n && Date.now() < deadline) await wait(10)
+}
+
+console.log('[8] 权限请求归属矩阵...')
+{
+  // 8.1 命中一次性 allow：按协议原样回传原生 response 对象
+  const run = await startPermSession('perm', ONCE_ALLOW, async () => ({ decision: 'allow', optionId: 'a-once' }))
+  await untilEnd(run)
+  assert(run.ends.length === 1 && run.ends[0].ok, '权限放行后回合正常收尾')
+  const req = run.permission[0]
+  assert(typeof req.connectionId === 'string' && req.connectionId.length > 0, 'connectionId 随请求下发')
+  assert(req.connectionSignal instanceof AbortSignal && !req.connectionSignal.aborted, '在途撤销信号存活')
+  assert(req.requestId === 7003, '原生请求 id 原样保留（number 7003）')
+  assert(Array.isArray(req.options) && req.options.length === 3 && req.options[1].capability && !req.options[0].capability, 'always 选项显式挂 capability，一次性 allow 不挂')
+  const replies = readReplies(run.replyLog, 7003)
+  assert(replies.length === 1 && JSON.stringify(replies[0]) === JSON.stringify({ decision: 'allow', scope: 'once' }), `命中选项按协议原样回传原生 response: ${JSON.stringify(replies)}`)
+  await run.session.close()
+}
+{
+  // 8.2 决策 ID 不符：安全拒绝（原生 deny），绝不放行
+  const run = await startPermSession('perm', ONCE_ALLOW, async () => ({ decision: 'allow', optionId: 'a-wrong-id' }))
+  await untilEnd(run)
+  const replies = readReplies(run.replyLog, 7003)
+  assert(replies.length === 1 && JSON.stringify(replies[0]) === JSON.stringify({ decision: 'deny' }), `错 ID 决策安全拒绝: ${JSON.stringify(replies)}`)
+  await run.session.close()
+}
+{
+  // 8.3 无 optionId 的普通 allow 在只有 always+deny 选项时绝不升级放行
+  const onlyAlways = [ONCE_ALLOW[1], ONCE_ALLOW[2]]
+  const run = await startPermSession('perm', onlyAlways, async () => ({ decision: 'allow' }))
+  await untilEnd(run)
+  const replies = readReplies(run.replyLog, 7003)
+  assert(replies.length === 1 && JSON.stringify(replies[0]) === JSON.stringify({ decision: 'deny' }), `普通 allow 不命中 always（安全拒绝）: ${JSON.stringify(replies)}`)
+  await run.session.close()
+}
+{
+  // 8.4 显式 always 决策精准命中才回原生 allow+always 形态
+  const run = await startPermSession('perm', ONCE_ALLOW, async () => ({ decision: 'always', optionId: 'a-always', scope: 'always' }))
+  await untilEnd(run)
+  const replies = readReplies(run.replyLog, 7003)
+  assert(replies.length === 1 && JSON.stringify(replies[0]) === JSON.stringify({ decision: 'allow', scope: 'always' }), `显式 always 精准命中回原生形态: ${JSON.stringify(replies)}`)
+  await run.session.close()
+}
+{
+  // 8.5 同号替换：两个同号请求只回包一次，接管者生效、旧请求撤销信号立即 abort
+  const seen = []
+  const run = await startPermSession('perm-twice', ONCE_ALLOW, async (req) => {
+    seen.push(req)
+    if (seen.length === 1) return wait(200).then(() => ({ decision: 'allow', optionId: 'a-once' }))
+    return { decision: 'allow', optionId: 'a-once' }
+  })
+  await untilEnd(run)
+  assert(seen.length === 2 && seen[0].requestId === seen[1].requestId, '同号两请求都路由到 onPermission')
+  assert(seen[0].connectionSignal.aborted, '同号替换立即作废旧请求撤销信号')
+  assert(!seen[1].connectionSignal.aborted, '接管请求撤销信号存活')
+  const replies = readReplies(run.replyLog, 7001)
+  assert(replies.length === 1, `同号替换后恰回包一次: got ${replies.length}`)
+  await run.session.close()
+}
+{
+  // 8.6 切回合撤卡：send supersedes 挂住权限的旧回合，迟到决策不再回包、不误答
+  let release = () => {}
+  const gate = new Promise((resolve) => { release = resolve })
+  const run = await startPermSession('perm-hold', ONCE_ALLOW, () => gate.then(() => ({ decision: 'allow', optionId: 'a-once' })))
+  await wait(200)
+  assert(run.ends.length === 0, '旧回合因权限挂住未收尾')
+  const supersede = run.session.send('B').then(() => 'ok', (e) => String(e.message))
+  await untilEnd(run)
+  assert(run.ends.length === 1 && run.ends[0].ok && (run.ends[0].response ?? '').includes('ok-turn_2'), `新回合正常收尾 (got ${JSON.stringify(run.ends.map((e) => [e.ok, e.response]))})`)
+  release()
+  assert(await supersede === 'ok', 'superseding send 成功收场')
+  await wait(200)
+  assert(readReplies(run.replyLog, 7002).length === 0, '被放弃回合的迟到决策不回包（切回合撤卡生效）')
+  await run.session.close()
+}
+{
+  // 8.7 会话关闭撤卡：闭连后在途审批的迟到决策静默丢弃
+  let release = () => {}
+  const gate = new Promise((resolve) => { release = resolve })
+  const run = await startPermSession('perm-hold', ONCE_ALLOW, () => gate.then(() => ({ decision: 'allow', optionId: 'a-once' })))
+  await wait(200)
+  assert(run.ends.length === 0, '关闭前回合仍因权限挂住')
+  await run.session.close()
+  release()
+  await wait(200)
+  assert(readReplies(run.replyLog, 7002).length === 0, '闭连后迟到的决策不再回包（撤卡生效）')
+}
+{
+  // 8.8 连接身份不复用：两个会话的 connectionId 必然不同
+  const ids = []
+  for (let i = 0; i < 2; i++) {
+    const run = await startPermSession('perm', ONCE_ALLOW, async () => ({ decision: 'deny' }))
+    await untilEnd(run)
+    ids.push(run.permission[0]?.connectionId)
+    await run.session.close()
+  }
+  assert(typeof ids[0] === 'string' && typeof ids[1] === 'string' && ids[0] !== ids[1], `connectionId 逐连接生成不复用: ${String(ids[0]).slice(0, 8)}… vs ${String(ids[1]).slice(0, 8)}…`)
+}
+
+// 错误的恢复、分叉来源或重挂 ID，均必须在发送正文前停止。
+for (const [scenario, input] of [
+  ['wrong-resume', { resumeSessionId: 'expected' }],
+  ['wrong-resume', { forkFromSessionId: 'source' }],
+  ['wrong-remount', { forkFromSessionId: 'source' }]
+]) {
+  const log = path.join(workdir, 'mismatch-' + scenario + '-' + Object.keys(input)[0] + '.ndjson')
+  process.env.FAKE_METHOD_LOG = log
+  process.env.FAKE_SCENARIO = scenario
+  let error
+  let announced = false
+  try {
+    const session = await createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: permFixture })).start({
+      prompt: 'must not send', workdir, mode: 'edit', ...input,
+      events: { onEvent() {}, onTurnEnd() {}, onSessionId() { announced = true } }
+    })
+    await session.close()
+  } catch (cause) { error = cause }
+  finally { delete process.env.FAKE_METHOD_LOG }
+  assert(error?.delivery === 'not_sent' && error.message.includes('会话 ID 不匹配'), scenario + ' 拒绝错误会话')
+  assert(!announced && !fs.readFileSync(log, 'utf8').includes('session/send'), scenario + ' 不挂接会话或投递正文')
+}
+
+// ---- [9] fork/resume 的 MCP 重挂序列 ----
+{
+  const methodLog = path.join(workdir, `methods-fork-${Date.now()}.ndjson`)
+  process.env.FAKE_METHOD_LOG = methodLog
+  process.env.FAKE_SCENARIO = 'perm'
+  process.env.FAKE_PERMISSION_OPTIONS = JSON.stringify(ONCE_ALLOW)
+  const mcp = { serverName: 'agentdeck', url: 'http://127.0.0.1:9/mcp', token: 't', toolNames: ['agentdeck_ask_user'] }
+  let session
+  try {
+    session = await createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: permFixture })).start({
+      prompt: 'p', workdir, mode: 'yolo', forkFromSessionId: 'sess_src',
+      mcpEndpoint: mcp,
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    })
+    await wait(150)
+    const methods = fs.readFileSync(methodLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    const flow = methods.filter((m) => ['session/resume', 'session/fork', 'session/close'].includes(m.method))
+    assert(JSON.stringify(flow.map((m) => m.method)) === JSON.stringify(['session/resume', 'session/fork', 'session/close', 'session/close', 'session/resume']), `fork 序列: resume → fork → close×2 → resume 重挂: ${JSON.stringify(flow.map((m) => m.method))}`)
+    assert(flow[0].sessionId === 'sess_src' && !flow[0].hasMcp, '首次 resume 源会话（fork 运行时不带 mcpServers）')
+    assert(flow.at(-1).sessionId === 'sess_src-forked' && flow.at(-1).hasMcp, '最终 resume 落在新 fork 会话并重挂 mcpServers')
+    assert(session.sessionId === 'sess_src-forked', 'fork 产出的新 sessionId 原样返回')
+  } finally {
+    delete process.env.FAKE_METHOD_LOG
+    await session?.close().catch(() => {})
+  }
+}
+{
+  // 直接 resume 也要重挂 mcpServers
+  const methodLog = path.join(workdir, `methods-resume-${Date.now()}.ndjson`)
+  process.env.FAKE_METHOD_LOG = methodLog
+  process.env.FAKE_SCENARIO = 'perm'
+  const mcp = { serverName: 'agentdeck', url: 'http://127.0.0.1:9/mcp', token: 't' }
+  let session
+  try {
+    session = await createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: permFixture })).start({
+      prompt: 'p', workdir, mode: 'yolo', resumeSessionId: 'sess_res',
+      mcpEndpoint: mcp,
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    })
+    await wait(150)
+    const methods = fs.readFileSync(methodLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    const resume = methods.find((m) => m.method === 'session/resume')
+    assert(!!resume && resume.sessionId === 'sess_res' && resume.hasMcp, 'resume 直接重挂 mcpServers')
+    assert(session.sessionId === 'sess_res', 'resume 的 sessionId 保持原会话')
+  } finally {
+    delete process.env.FAKE_METHOD_LOG
+    await session?.close().catch(() => {})
+  }
+}
+
 console.log('✅ SMOKE PASSED')
+// 显式退出：断言失败走 assert 的 process.exit(1)，这里兜住成功路径不被残留句柄挂住
+process.exit(0)

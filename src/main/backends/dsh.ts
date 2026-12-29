@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import type { AgentBackend, BackendSession, BackendSessionEvents } from './types'
-import { bindTurn } from './types'
+import { bindTurn, canReplayTurn } from './types'
 import { resolveBackendCwd, runCliJsonl, type CliJsonlRunner } from './cli-common'
 import { resolveCli, findOnPath, findSystemNode } from './cli-locator'
 import { findDshAcpBin, startDshAcpSession, AcpBootError } from './dsh-acp'
@@ -40,19 +40,28 @@ function dshRootCandidates(): string[] {
   return roots.map((r) => path.join(r, 'deepseek-harness'))
 }
 
+/** 普通文件才算候选：目录伪装不当作可执行文件 */
+function isExecutableFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
+
 export function findDshBin(custom?: string): { node: string; bin: string } | null {
   // node 优先用系统安装的：process.execPath（electron）充当 node 需要
   // ELECTRON_RUN_AS_NODE 标记，且其内置 Node 版本可能解析不了 dsh 的依赖
   const node = findSystemNode() ?? process.execPath
   // 1. 设置页指定
-  if (custom && fs.existsSync(custom)) return { node, bin: custom }
+  if (custom && isExecutableFile(custom)) return { node, bin: custom }
   // 2. PATH 上的 dsh（解析 npm 垫片到 bin.js）
   const onPath = findOnPath('dsh')
   if (onPath) {
     const resolved = resolveCli('dsh')
     if (resolved) {
       const target = resolved.prefixArgs[0]
-      if (target && fs.existsSync(target)) {
+      if (target && isExecutableFile(target)) {
         return { node: resolved.command === process.execPath ? node : resolved.command, bin: target }
       }
     }
@@ -60,7 +69,7 @@ export function findDshBin(custom?: string): { node: string; bin: string } | nul
   // 3. 常见目录扫描
   for (const root of dshRootCandidates()) {
     const bin = path.join(root, DSH_BIN)
-    if (fs.existsSync(bin)) return { node, bin }
+    if (isExecutableFile(bin)) return { node, bin }
   }
   return null
 }
@@ -189,10 +198,9 @@ export function createDshBackend(
           // would force every later turn back onto the first turn's stamp.
           return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials })
         } catch (e) {
-          if (!(e instanceof AcpBootError)) throw e
+          if (!(e instanceof AcpBootError) || !canReplayTurn(e)) throw e
           const events = bindTurn(rawEvents, turn)
-          // 启动期失败（握手/建会话/进程早退）：降级 headless，任务仍能跑
-          events.onEvent({ kind: 'status', ts: Date.now(), text: `dsh ACP 启动失败，降级 headless：${e.message.slice(0, 160)}` })
+          events.onEvent({ kind: 'status', ts: Date.now(), text: `dsh ACP 首回合未受理，降级 headless：${e.message.slice(0, 160)}` })
         }
       }
       // Headless is one process per turn, so one fixed channel is sufficient.
@@ -204,7 +212,7 @@ export function createDshBackend(
         sessionId: `dsh_${Date.now().toString(36)}`,
         turnScoped: true,
         async send() {
-          throw new Error('dsh 无头模式不支持续聊（请新建任务）')
+          throw Object.assign(new Error('dsh 无头模式不支持续聊（请新建任务）'), { delivery: 'not_sent' as const })
         },
         async stop() {
           await Promise.resolve(own?.kill())

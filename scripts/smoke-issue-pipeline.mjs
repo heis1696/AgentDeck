@@ -181,7 +181,7 @@ function makeHarness(options = {}) {
       const gate = cfg.startGates[index] ?? cfg.startGate
       if (gate) await gate.promise
       if (cfg.failStarts > 0) { cfg.failStarts--; throw new Error(cfg.startError) }
-      if (forkFromSessionId && cfg.failForks > 0) { cfg.failForks--; throw new Error('upstream session file missing') }
+      if (forkFromSessionId && cfg.failForks > 0) { cfg.failForks--; throw Object.assign(new Error('upstream session file missing'), { delivery: 'not_sent' }) }
       if (cfg.autoTurnEnd) {
         const turnError = cfg.failedTurnErrors[index]
         setTimeout(() => {

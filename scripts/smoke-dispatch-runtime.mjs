@@ -697,7 +697,7 @@ try {
   }
 
   // =========================================================================
-  // 断言 20：运行语义不变的直接证明（跨 Run 重发新建+shadowOf、同 Run 去重+dedupHits、dedupeKey 逐字节一致、跨 Run 追问拒、历史恢复仅摘要）
+  // 断言 20：跨 Run 重发新建+shadowOf、同 Run 去重+dedupHits、投递身份落账、跨 Run 追问拒、历史恢复仅摘要
   // =========================================================================
   console.log('断言 20：运行语义不变的直接证明：')
   {
@@ -775,9 +775,9 @@ try {
     // 同 Run 首次派单
     const child1 = await runner.spawnDelegateChild(parent.id, call, run1)
     await waitTerminal(store, child1.id)
-    // 独立用改动前公式计算 dedupeKey 并逐字节比对
-    const legacyDedupeKey = `delegate:${createHash('sha256').update(JSON.stringify([parent.id, run1, call.to, call.prompt])).digest('hex')}`
-    ok(child1.dedupeKey === legacyDedupeKey, '20a dedupeKey 字符串与改动前公式逐字节一致')
+    const receipt20 = store.get(parent.id).dispatchLedger.records.find((r) => r.dispatchId === child1.dispatchId)
+    const expectedDedupeKey = `delegate:${createHash('sha256').update(JSON.stringify([parent.id, receipt20?.deliveryId])).digest('hex')}`
+    ok(!!receipt20?.deliveryId && child1.dedupeKey === expectedDedupeKey, '20a 子单持久去重键绑定原投递身份')
 
     // 同 Run 重发 → 仍去重（返回同一子单 + 记录 dedupHits）
     const child1Dup = await runner.spawnDelegateChild(parent.id, call, run1)
@@ -826,10 +826,10 @@ try {
   }
 
   // =========================================================================
-  // 断言 21：账写入失败（一次性失败 → D1 重试成功 + 标 degraded；持续失败 → 派单照常成功）
+  // 断言 21：账写入失败（一次性失败 → D1 重试成功；持续失败 → 持久通道拒单，Prompt 旁路照常）
   // §5.5.0 21b：按事件判定注入（领队首个跨度建立后的第一次受理写），失败时打印完整诊断
   // =========================================================================
-  console.log('断言 21：派单账写入失败降级不阻断主流程：')
+  console.log('断言 21：持续写入失败仅兼容通道旁路：')
   {
     const runFailureCase = async (mode) => {
       setDispatchAckWindowForTest(50)
@@ -845,14 +845,17 @@ try {
       console.warn = (...args) => { stderrLines.push(`[warn] ${args.map(String).join(' ')}`) }
       try {
         const leaderBackend = {
-          id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+          id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: mode === 'legacy' ? 'prompt' : 'mcp',
           async probe() { return { ok: true, detail: 'ok' } },
           async start({ mcpEndpoint, events, turn }) {
-            const res = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: `写失败测试-${mode}` }, 210)
-            ackPayload = res.payload
+            if (mode !== 'legacy') {
+              const res = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Alpha', prompt: `写失败测试-${mode}` }, 210)
+              ackPayload = res.payload
+            }
+            const output = mode === 'legacy' ? '<delegate to="Alpha">写失败测试-legacy</delegate>' : '已派单'
             queueMicrotask(() => {
-              events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单' }, turn)
-              events.onTurnEnd({ ok: true, response: '已派单' }, turn)
+              events.onEvent({ ts: Date.now(), kind: 'final', text: output }, turn)
+              events.onTurnEnd({ ok: true, response: output }, turn)
             })
             return {
               sessionId: `sess_21_${mode}`,
@@ -890,7 +893,7 @@ try {
               injectedCount++
               throw new Error('injected one-time ledger failure')
             }
-            if (mode === 'always') {
+            if (mode !== 'once') {
               injectedCount++
               throw new Error('injected continuous ledger failure')
             }
@@ -935,13 +938,19 @@ try {
     ok(ok21a4, '21a D1 首写失败幂等重试成功：子单落账并关联同一 dispatchId')
 
     const alwaysRes = await runFailureCase('always')
-    const ok21b1 = alwaysRes.fin?.status === 'done' && alwaysRes.children.length === 1 && alwaysRes.children[0].status === 'done'
-    const ok21b2 = alwaysRes.ackPayload?.accepted === true && alwaysRes.feedbacks.length === 1 && alwaysRes.injectedCount >= 2
-    const ok21b3 = alwaysRes.children[0]?.dispatchId === undefined
+    const ok21b1 = alwaysRes.fin?.status === 'done' && alwaysRes.children.length === 0
+    const ok21b2 = alwaysRes.ackPayload?.accepted === false && alwaysRes.feedbacks.length === 0 && alwaysRes.injectedCount >= 2
+    const ok21b3 = !alwaysRes.ackPayload?.deliveryId && !alwaysRes.ackPayload?.dispatchId
     if (!ok21b1 || !ok21b2 || !ok21b3) dump21Diag('21b-always', alwaysRes)
-    ok(ok21b1, '21b 持续账写失败：派单照常成功且子单跑完')
-    ok(ok21b2, '21b 持续账写失败：不把受理变成拒单、不新增等待、不重复回灌')
-    ok(ok21b3, '21b 持续账写失败：子单无 dispatchId（按旧语义处置）')
+    ok(ok21b1, '21b 持续账写失败：领队照常结束，未创建子单')
+    ok(ok21b2, '21b 持续账写失败：不误报受理、不新增等待、不重复回灌')
+    ok(ok21b3, '21b 持续账写失败：不发放投递和派单凭证')
+    const legacyRes = await runFailureCase('legacy')
+    const legacyOk = legacyRes.fin?.status === 'done' && legacyRes.children.length === 1
+      && legacyRes.children[0].status === 'done' && !legacyRes.children[0].dispatchId
+      && legacyRes.feedbacks.length === 1 && legacyRes.injectedCount >= 2
+    if (!legacyOk) dump21Diag('21c-legacy', legacyRes)
+    ok(legacyOk, '21c 持续账写失败：Prompt 兼容旁路照常执行和回灌一次，子单无派单身份')
     setDispatchAckWindowForTest(8_000)
   }
 
@@ -1286,6 +1295,8 @@ try {
     const child = await runner.spawnDelegateChild(legacyLeader.id, { to: 'Alpha', prompt: '旧领队派单' }, 'run_legacy_26')
     await waitTerminal(store, child.id)
     ok(!!child && store.get(child.id)?.status === 'done', '26 旧任务领队建单与执行照常成功')
+    const oldDedupeKey = `delegate:${createHash('sha256').update(JSON.stringify([legacyLeader.id, 'run_legacy_26', 'Alpha', '旧领队派单'])).digest('hex')}`
+    ok(child.dedupeKey === oldDedupeKey, '26 兼容旁路去重键与旧公式逐字节一致')
     ok(child.dispatchId === undefined && child.requestSpanId === undefined, '26 子单无 dispatchId 且无 requestSpanId')
     ok(store.get(legacyLeader.id)?.dispatchLedger === undefined, '26 旧领队 Task 不生成 dispatchLedger')
     await runner.shutdown()

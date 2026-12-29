@@ -100,7 +100,9 @@ function openWeb(resource: Extract<ChatResource, { kind: 'web' }>, scope: Scope 
   }
   if (opts.popout || !scope) {
     if (!host?.openWebPreview) { ui.toast.error('网页预览暂不可用，请重启 AgentDeck 后再试'); return }
-    void host.openWebPreview(resource.url).catch(() => ui.toast.error('网页打开失败，请检查地址或网络连接'))
+    // 独立窗确认后的资料回填归属原任务根 id（与 TaskComposer 的草稿槽一致）；无任务上下文时主进程走手动复制兜底
+    const rootId = scope ? ui.rootTaskId(scope.taskId) : ''
+    void (rootId ? host.openWebPreview(resource.url, rootId) : host.openWebPreview(resource.url)).catch(() => ui.toast.error('网页打开失败，请检查地址或网络连接'))
     return
   }
   openWebInDock({ taskId: scope.taskId, url: resource.url, dockRootId: scope.dockRootId })

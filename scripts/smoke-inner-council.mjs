@@ -401,6 +401,9 @@ try {
       unavailableReason: req.unavailableReason,
       worktree: req.worktree,
       dispatchHold: req.dispatchHold,
+      dispatchId: req.dispatchId,
+      requestSpanId: req.requestSpanId,
+      segmentId: req.segmentId,
       suppressIssue: req.suppressIssue,
       trigger: req.trigger
     }))

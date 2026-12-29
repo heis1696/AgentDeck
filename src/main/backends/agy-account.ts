@@ -7,7 +7,9 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { AgyAccountStatus, AgySwitchSessionView, AgySwitchState } from '../../shared/subscriptions'
-import { resolveAgy } from './agy'
+import { resolveAgy } from './agy/locator'
+import { agyProvider, type AgyLease } from './agy/coordination'
+import { cliExecutionEnv } from './cli-common'
 import type { ResolvedCli } from './cli-locator'
 
 /** 等授权 URL 上限：agy 打印 URL 只在启动网络请求之后，给足 15s */
@@ -119,6 +121,9 @@ interface AgySwitchSession {
   authUrl: string | null
   email: string | null
   error: string | null
+  lease: AgyLease
+  /** status、logout 和交互登录按顺序执行。取消可以先返回，进程未退出时仍保留占用。 */
+  inFlight: boolean
   child: AgyLoginHandle | null
   /** stdout/stderr 合并累计（只保留末尾 OUTPUT_KEEP_CHARS） */
   output: string
@@ -144,6 +149,7 @@ export class AgyAccountManager {
   private readonly timers: AgyTimers
   private readonly onChange?: (status: AgyAccountStatus) => void
   private active: AgySwitchSession | null = null
+  private replacing?: AbortController
   private lastStatus: AgyAccountStatus = { installed: false, email: null }
 
   constructor(options: AgyAccountManagerOptions = {}) {
@@ -155,25 +161,30 @@ export class AgyAccountManager {
     this.onChange = options.onChange
   }
 
-  /** 默认一次性命令执行器：execFile + windowsHide + 15s 超时；ENOENT 归一为 spawnFailed */
+  /** 默认一次性命令执行器：execFile + windowsHide + 15s 超时 + Electron fallback 环境；ENOENT 归一为 spawnFailed */
   private static defaultRunCommand(resolveCli: () => ResolvedCli | null): AgyCommandRunner {
     return (args) => new Promise((resolve) => {
       const resolved = resolveCli()
       if (!resolved) return resolve({ code: -1, stdout: '', stderr: 'agy 未安装', spawnFailed: true })
-      execFile(resolved.command, [...resolved.prefixArgs, ...args], { timeout: 15_000, windowsHide: true, encoding: 'utf8' }, (err, stdout, stderr) => {
+      let result: AgyCommandResult
+      const child = execFile(resolved.command, [...resolved.prefixArgs, ...args], { timeout: 15_000, windowsHide: true, encoding: 'utf8', env: cliExecutionEnv(resolved.command) }, (err, stdout, stderr) => {
         if (err && err.code === 'ENOENT') {
-          return resolve({ code: -1, stdout: '', stderr: String(err.message), spawnFailed: true })
+          result = { code: -1, stdout: '', stderr: String(err.message), spawnFailed: true }
+          return
         }
-        resolve({
+        result = {
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? '')
-        })
+        }
       })
+      child.once('close', () => resolve(result))
+      child.stdin?.on('error', () => {})
+      child.stdin?.end()
     })
   }
 
-  /** 默认交互式登录进程：spawn + stdin 管道保持打开；stdout/stderr 合并转发，close/error 归一 onExit */
+  /** 默认交互式登录进程：stdin 保持打开，stdout/stderr 合并转发，close 确认退出；带 Electron fallback 环境。 */
   private static defaultSpawnLogin(resolveCli: () => ResolvedCli | null): AgyLoginSpawner {
     return (args, handlers) => {
       const resolved = resolveCli()
@@ -183,11 +194,13 @@ export class AgyAccountManager {
         queueMicrotask(() => handlers.onExit(-1))
         return handle
       }
-      const child = spawn(resolved.command, [...resolved.prefixArgs, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      const child = spawn(resolved.command, [...resolved.prefixArgs, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: cliExecutionEnv(resolved.command) })
       child.stdout?.on('data', (chunk) => handlers.onData(String(chunk)))
       child.stderr?.on('data', (chunk) => handlers.onData(String(chunk)))
-      child.on('error', () => handlers.onExit(-1))
-      child.on('close', (code) => handlers.onExit(typeof code === 'number' ? code : -1))
+      // spawn 失败也会收到 close。kill 失败产生的 error 不能当成已退出。
+      child.on('error', () => {})
+      child.stdin?.on('error', () => {})
+      child.once('close', (code) => handlers.onExit(typeof code === 'number' ? code : -1))
       return {
         writeStdin: (chunk) => { child.stdin?.write(chunk) },
         kill: () => { try { child.kill() } catch {} }
@@ -202,11 +215,37 @@ export class AgyAccountManager {
       this.lastStatus = { installed: false, email: null }
       return this.lastStatus
     }
-    const result = await this.runCommand(['login', '--status'])
+    const lease = agyProvider().tryAcquire()
+    if (!lease) return { installed: true, email: this.lastStatus.email }
+    try {
+      this.lastStatus = await this.readStatus()
+      return this.lastStatus
+    } finally {
+      lease.release()
+    }
+  }
+
+  /** 切换事务内复用持有的目录占用，避免 status 在自身的独占区间再次申请。 */
+  private async readStatus(session?: AgySwitchSession): Promise<AgyAccountStatus> {
+    const args = ['login', '--status']
+    const result = session ? await this.switchCommand(session, args) : await this.runCommand(args)
     const parsed = parseAgyLoginStatus(`${result.stdout}\n${result.stderr}`)
     const signedIn = result.code === 0 && parsed.signedIn
-    this.lastStatus = { installed: true, email: signedIn ? parsed.email : null }
-    return this.lastStatus
+    return { installed: !result.spawnFailed, email: signedIn ? parsed.email : null }
+  }
+
+  private async switchCommand(session: AgySwitchSession, args: string[]): Promise<AgyCommandResult> {
+    session.inFlight = true
+    try {
+      return await this.runCommand(args)
+    } finally {
+      this.processExited(session)
+    }
+  }
+
+  private processExited(session: AgySwitchSession): void {
+    session.inFlight = false
+    if (this.active !== session) session.lease.release()
   }
 
   /**
@@ -216,25 +255,35 @@ export class AgyAccountManager {
    */
   async startSwitch(targetEmail?: string): Promise<AgySwitchSessionView> {
     const target = targetEmail?.trim() ? targetEmail.trim() : null
-    if (this.active) this.cancel(this.active.id)
+    this.replacing?.abort()
+    const previous = this.active
+    if (previous) this.cancel(previous.id)
 
-    const status = await this.status()
-    if (!status.installed) {
+    if (!this.resolveCli()) {
+      this.lastStatus = { installed: false, email: null }
       return { sessionId: '', state: 'failed', targetEmail: target, authUrl: null, email: null, error: '未找到 agy CLI，请先安装 Antigravity CLI' }
     }
-    if (status.email && target && status.email.toLowerCase() === target.toLowerCase()) {
-      // 已是目标账号：不 logout，直接 done（避免无谓打断登录态）
-      this.lastStatus = { installed: true, email: status.email }
-      this.emitChange()
-      return { sessionId: '', state: 'done', targetEmail: target, authUrl: null, email: status.email, error: null }
+    const provider = agyProvider()
+    let lease = provider.tryAcquire()
+    // 同一管理器替换旧会话时给刚发出的 kill 留出退出窗口，其他冲突直接返回忙。
+    if (!lease && previous?.inFlight) {
+      const waiting = new AbortController()
+      this.replacing = waiting
+      try {
+        await provider.waitForRelease(waiting.signal, performance.now() + 2_000)
+        waiting.signal.throwIfAborted()
+        lease = provider.tryAcquire()
+      } catch {
+        if (waiting.signal.aborted) {
+          return { sessionId: '', state: 'cancelled', targetEmail: target, authUrl: null, email: null, error: null }
+        }
+      } finally {
+        if (this.replacing === waiting) this.replacing = undefined
+      }
     }
-
-    if (status.email) {
-      // 官方路线第一步：logout。个别残留态下 logout 可能非零退出，继续走登录流程，成败以登录后 status 复查为准
-      await this.runCommand(['logout'])
-      this.lastStatus = { installed: true, email: null }
+    if (!lease) {
+      return { sessionId: '', state: 'failed', targetEmail: target, authUrl: null, email: null, error: 'agy 数据目录使用中，请在当前操作结束后重试切换账号' }
     }
-
     const session: AgySwitchSession = {
       id: randomUUID(),
       targetEmail: target,
@@ -242,6 +291,8 @@ export class AgyAccountManager {
       authUrl: null,
       email: null,
       error: null,
+      lease,
+      inFlight: false,
       child: null,
       output: '',
       onData: null,
@@ -249,10 +300,30 @@ export class AgyAccountManager {
       idleTimer: null,
       lastActivityAt: this.now()
     }
-    // status 期间可能有并发 startSwitch 抢注：注册前再取消一次，保证同一时间只有一个会话
-    if (this.active) this.cancel(this.active.id)
     this.active = session
+    try {
+      const status = await this.readStatus(session)
+      if (this.active !== session) return this.viewOf(session)
+      this.lastStatus = status
+      if (!status.installed) {
+        return { ...this.finish(session, 'failed', { error: '未找到 agy CLI，请先安装 Antigravity CLI' }), sessionId: '' }
+      }
+      if (status.email && target && status.email.toLowerCase() === target.toLowerCase()) {
+        return { ...this.finish(session, 'done', { email: status.email }), sessionId: '' }
+      }
+      if (status.email) {
+        // logout 偶有非零退出，沿用登录后 status 复查裁决。
+        await this.switchCommand(session, ['logout'])
+        if (this.active !== session) return this.viewOf(session)
+        this.lastStatus = { installed: true, email: null }
+      }
+      return await this.waitForAuthUrl(session)
+    } catch (err) {
+      return this.finish(session, 'failed', { error: outputTail(String(err)) })
+    }
+  }
 
+  private async waitForAuthUrl(session: AgySwitchSession): Promise<AgySwitchSessionView> {
     // 等授权 URL：onData 累计输出并扫描；onExit（超时 kill / 进程早退）→ 失败
     const url = await new Promise<string | null>((resolveWait) => {
       let settled = false
@@ -272,10 +343,26 @@ export class AgyAccountManager {
         if (found) finish(found)
       }
       session.onExit = () => finish(null)
-      session.child = this.spawnLogin(['login', '--no-browser'], {
-        onData: (text) => session.onData?.(text),
-        onExit: (code) => session.onExit?.(code)
-      })
+      session.inFlight = true
+      let exited = false
+      try {
+        session.child = this.spawnLogin(['login', '--no-browser'], {
+          onData: (text) => session.onData?.(text),
+          onExit: (code) => {
+            if (exited) return
+            exited = true
+            this.processExited(session)
+            if (this.active === session && session.state === 'awaiting_code') {
+              this.finish(session, 'failed', { error: outputTail(session.output) || 'agy 登录进程提前退出' })
+            } else {
+              session.onExit?.(code)
+            }
+          }
+        })
+      } catch (err) {
+        this.processExited(session)
+        throw err
+      }
     })
 
     // 等待期间被 cancel：会话已不在册，如实回报 cancelled 快照
@@ -283,7 +370,7 @@ export class AgyAccountManager {
       return this.viewOf(session)
     }
 
-    if (!url) {
+    if (!url || !session.inFlight) {
       return this.finish(session, 'failed', { error: outputTail(session.output) || '15 秒内未拿到 agy 授权链接' })
     }
 
@@ -308,7 +395,8 @@ export class AgyAccountManager {
     session.lastActivityAt = this.now()
     this.emitChange()
 
-    // 先接线退出等待，写完 stdin 再 await：进程秒退也不丢退出事件（60s 上限，超时 kill 视为失败退出）
+    if (this.active !== session) return this.viewOf(session)
+    // 先接线退出等待，写完 stdin 再 await。超时直接失败，等真实退出后才允许其他命令启动。
     const exited = new Promise<void>((resolveWait) => {
       let settled = false
       let timer: { handle: unknown; active: boolean } | null = null
@@ -319,22 +407,22 @@ export class AgyAccountManager {
         resolveWait()
       }
       timer = this.track(() => {
-        session.child?.kill()
-        finish()
+        this.finish(session, 'failed', { error: '等待 agy 登录进程退出超时，请重试' })
       }, EXCHANGE_TIMEOUT_MS)
       session.onExit = () => finish()
     })
-    session.child?.writeStdin(`${trimmed}\n`)
-    await exited
-
-    if (this.active !== session) return this.viewOf(session)
-
-    const status = await this.status()
-    if (status.email) {
+    try {
+      session.child?.writeStdin(`${trimmed}\n`)
+      await exited
+      if (this.active !== session) return this.viewOf(session)
+      const status = await this.readStatus(session)
+      if (this.active !== session) return this.viewOf(session)
       this.lastStatus = status
-      return this.finish(session, 'done', { email: status.email })
+      if (status.email) return this.finish(session, 'done', { email: status.email })
+      return this.finish(session, 'failed', { error: outputTail(session.output) || 'agy 登录未完成，请重试' })
+    } catch (err) {
+      return this.finish(session, 'failed', { error: outputTail(String(err)) })
     }
-    return this.finish(session, 'failed', { error: outputTail(session.output) || 'agy 登录未完成，请重试' })
   }
 
   /** 手动取消：kill 进程、清会话；会话不存在返回 { ok:false } */
@@ -347,6 +435,7 @@ export class AgyAccountManager {
 
   /** 应用退出前清理：kill 残留登录进程与定时器 */
   dispose(): void {
+    this.replacing?.abort()
     if (this.active) this.cancel(this.active.id)
   }
 
@@ -383,20 +472,23 @@ export class AgyAccountManager {
 
   /** 终态收尾：kill 残留进程、清定时器、摘除会话、广播状态；在等退出/授权 URL 的等待方由 pendingExit 立即唤醒 */
   private finish(session: AgySwitchSession, state: AgySwitchState, patch?: { error?: string; email?: string }): AgySwitchSessionView {
+    if (this.active !== session) return this.viewOf(session)
     this.disarmIdle(session)
-    // 先摘钩子再 kill：真实退出事件不再转发（不会重复触发 finish）；等待方改由 pendingExit(-1) 立即唤醒
+    // 先摘钩子再 kill：真实退出只归还占用，等待方改由 pendingExit(-1) 立即唤醒
     // （-1 沿用「无真实退出码」哨兵，两个等待闭包都不读该参数），取消/失败绝不等 15s/60s 超时定时器。
     // 已 settle 的等待闭包自带幂等守卫，重复调用无副作用。
     const pendingExit = session.onExit
     session.onExit = null
     session.onData = null
-    session.child?.kill()
+    const child = session.child
     session.child = null
     session.state = state
     if (patch?.error) session.error = patch.error
     if (patch?.email) session.email = patch.email
-    if (this.active === session) this.active = null
+    this.active = null
+    try { child?.kill() } catch {}
     pendingExit?.(-1)
+    if (!session.inFlight) session.lease.release()
     this.emitChange()
     return this.viewOf(session)
   }

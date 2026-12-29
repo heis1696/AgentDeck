@@ -2,9 +2,31 @@ export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'kimi' |
 
 export type SubscriptionSource = 'oauth' | 'local-cli' | 'cliproxy' | 'manual'
 
-export interface QuotaWindow {
+export type QuotaStaleReason = 'rate-limited' | 'expired' | 'error' | 'empty' | 'partial'
+
+/** 成功观测与最近尝试分开记录，失败沿用旧值时不能延长其有效期。 */
+export interface QuotaObservation {
+  observedAt?: number
+  lastAttemptAt?: number
+  retryAt?: number
+  staleReason?: QuotaStaleReason
+  source?: SubscriptionSource
+}
+
+/** Computed for the public view only. Rates use percentage points per hour. */
+export interface QuotaTrend {
+  observedAt: number
+  validUntil: number
+  sampleCount: number
+  budgetPerHour: number
+  exhaustionAt?: number
+}
+
+export interface QuotaWindow extends QuotaObservation {
   id: string
   label: string
+  durationMs?: number
+  trend?: QuotaTrend
   usedPercent: number | null
   remainingPercent: number | null
   used?: number
@@ -14,7 +36,8 @@ export interface QuotaWindow {
   resetLabel?: string
 }
 
-export interface SubscriptionQuota {
+export interface SubscriptionQuota extends QuotaObservation {
+  quality?: 'valid' | 'partial' | 'empty' | 'unavailable'
   checkedAt: number
   plan?: string
   email?: string
@@ -29,7 +52,7 @@ export interface SubscriptionQuota {
 }
 
 /** 渲染层安全视图：严禁携带任何 accessToken / refreshToken / apiKey 原文 */
-export interface SubscriptionAccountView {
+export interface SubscriptionAccountView extends QuotaObservation {
   id: string
   provider: SubscriptionProvider
   source: SubscriptionSource
