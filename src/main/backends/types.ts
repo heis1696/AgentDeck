@@ -142,6 +142,8 @@ export interface TurnMonitorController {
 }
 
 export interface BackendSessionEvents {
+  /** Captured at launch. No sink means native suggestions are disabled for this turn. */
+  openPromptPrediction?: (turn?: BackendTurnStamp) => import('./prompt-prediction').NativePredictionSink | undefined
   onEvent: (e: Omit<TaskEvent, 'seq'>, turn?: BackendTurnStamp) => void
   /**
    * 平台/传输级心跳信号（如 process/resourceSample）：只计心跳次数，受 I03/I05 硬约束，
@@ -188,6 +190,7 @@ export interface BackendSessionEvents {
 export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp): BackendSessionEvents {
   if (!turn) return events
   return {
+    openPromptPrediction: events.openPromptPrediction ? () => events.openPromptPrediction?.(turn) : undefined,
     onEvent: (e) => events.onEvent(e, turn),
     onHeartbeat: events.onHeartbeat ? () => events.onHeartbeat?.(turn) : undefined,
     onTurnActivity: events.onTurnActivity ? (detail) => events.onTurnActivity?.(detail, turn) : undefined,
@@ -267,6 +270,7 @@ export interface BackendTurnOptions {
 }
 
 export interface AgentBackend {
+  readonly promptPrediction?: 'push' | 'request'
   id: string
   label: string
   /** 动态思考强度切换能力（缺省按 'none' 保守处理，兼容旧测试桩） */

@@ -3,6 +3,7 @@
 import { normalizeAgent, normalizeAgents, type Agent } from './agents'
 import { MAX_AGENT_GROUPS, normalizeAgentGroups, type AgentGroup } from './agent-groups'
 import { AGENT_BUNDLE_KIND, AGENT_BUNDLE_VERSION, type AgentBundlePreview } from '../shared/agent-bundle'
+import { isPredictionAgent, PREDICTION_AGENT_ID } from '../shared/composer-prediction'
 
 /** 与 parseAgents 的 IPC 上限一致：超出后界面将无法再保存 */
 const MAX_AGENTS = 100
@@ -31,14 +32,15 @@ export function serializeAgentBundle(
   appVersion: string,
   now = Date.now()
 ): string {
-  const used = new Set(agents.map((agent) => agent.presetId).filter(Boolean))
+  const portableAgents = normalizeAgents([...agents]).filter((agent) => !isPredictionAgent(agent))
+  const used = new Set(portableAgents.map((agent) => agent.presetId).filter(Boolean))
   const presetNames = Object.fromEntries(presets.filter((preset) => used.has(preset.id)).map((preset) => [preset.id, preset.name]))
   return `${JSON.stringify({
     kind: AGENT_BUNDLE_KIND,
     version: AGENT_BUNDLE_VERSION,
     appVersion,
     exportedAt: now,
-    agents: normalizeAgents([...agents]),
+    agents: portableAgents,
     groups: normalizeAgentGroups([...groups]),
     presetNames
   }, null, 2)}\n`
@@ -61,7 +63,7 @@ export function parseAgentBundle(raw: string): { ok: true; bundle: AgentBundle }
   const ids = new Set<string>()
   for (const value of data.agents) {
     const agent = normalizeAgent(value)
-    if (!agent || ids.has(agent.id)) continue
+    if (!agent || isPredictionAgent(agent) || ids.has(agent.id)) continue
     ids.add(agent.id)
     agents.push(agent)
   }
@@ -133,7 +135,7 @@ export function mergeAgentBundle(
   let unchanged = 0
   let skipped = bundle.skipped
   for (const source of bundle.agents) {
-    if (!supportsBackend(source.backend)) {
+    if (isPredictionAgent(source) || !supportsBackend(source.backend)) {
       skipped++
       continue
     }
@@ -159,7 +161,9 @@ export function mergeAgentBundle(
     } else updated.push(agent.name)
     merged.set(agent.id, agent)
   }
-  if (merged.size > MAX_AGENTS) return { ok: false, error: `导入后 Agent 超过 ${MAX_AGENTS} 个，请先清理` }
+  if (merged.size - Number(merged.has(PREDICTION_AGENT_ID)) > MAX_AGENTS) {
+    return { ok: false, error: `导入后 Agent 超过 ${MAX_AGENTS} 个，请先清理` }
+  }
   return {
     ok: true,
     merge: {

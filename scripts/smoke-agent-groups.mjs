@@ -163,10 +163,11 @@ try {
     { id: 'ag_w1', name: '甲队员', backend: 'zcode', color: '#112233', groupId: '  grp_long  ' },
     { id: 'ag_forge', name: '锻造师', backend: 'zcode', color: '#f59e0b', groupId: 'grp_a' },
     { id: 'ag_triage', name: '分诊师', backend: 'zcode', color: '#06b6d4', groupId: 'grp_b' },
-    { id: 'ag_git', name: 'Git 助手', backend: 'zcode', color: '#10b981', groupId: 'grp_c' }
+    { id: 'ag_git', name: 'Git 助手', backend: 'zcode', color: '#10b981', groupId: 'grp_c' },
+    { id: 'ag_prediction', name: '预测师', backend: 'zcode', color: '#8b5cf6', groupId: 'grp_c' }
   ])
   check(normalized.find((a) => a.id === 'ag_w1')?.groupId === 'grp_long', '普通执行 Agent 保留 trim 后的 groupId')
-  check(normalized.filter((a) => ['ag_forge', 'ag_triage', 'ag_git'].includes(a.id)).every((a) => !('groupId' in a)), '系统 Agent（锻造师/分诊师/Git 助手）强制剥离 groupId')
+  check(normalized.filter((a) => a.id !== 'ag_w1').every((a) => !('groupId' in a)), '系统 Agent 强制剥离 groupId')
 
   // ---- 8. registerCatalogIpc 端到端：删组级联清理 + 广播 ----
   console.log('[6] registerCatalogIpc 端到端（删组级联）')
@@ -237,8 +238,8 @@ try {
   check(claudeSlot.length === 1 && claudeSlot[0].backend === 'dsh' && claudeSlot[0].name === '大D老师', '预置队员改过平台后保留用户改动，不按原平台补回默认 Claude')
   check(!loaded.some((a) => a.backend === 'claude'), '原平台（claude）不被重新补入')
   check(['ag_codex', 'ag_opencode', 'ag_dsh', 'ag_workbuddy'].every((id) => !loadedIds.includes(id)), '不在名单中的平台预置队员一律不自动补入（删除即真实消失）')
-  check(['ag_forge', 'ag_triage', 'ag_git'].every((id) => loadedIds.includes(id)), '系统 Agent 仍按 id 补缺（功能引擎始终存在）')
-  check(loaded.length === 6, '仅补回 3 个系统 Agent，名单不增不减')
+  check(['ag_forge', 'ag_triage', 'ag_git', 'ag_prediction'].every((id) => loadedIds.includes(id)), '系统 Agent 仍按 id 补缺（功能引擎始终存在）')
+  check(loaded.length === 7, '仅补回 4 个系统 Agent，保留 3 个旧成员')
 
   // ---- 10. 预置库影子存档 + 整队重置：只读默认队伍；重置前自动备份（独占创建防同秒覆盖），
   // 名单快照校验，备份失败则名单不动，收尾动作抛错不影响结果 ----
@@ -330,7 +331,7 @@ try {
   // ---- 11. 合法空名单：用户删光了就是删光了，重启只恢复系统引擎，不补回平台预置队员 ----
   console.log('[9] loadAgents 空名单与损坏存档')
   agentsMod.saveAgents([])
-  check(idsOf(agentsMod.loadAgents()).join() === 'ag_forge,ag_git,ag_triage', '空数组合法存档：只补回 3 个系统引擎，不补回平台预置队员')
+  check(idsOf(agentsMod.loadAgents()).join() === 'ag_forge,ag_git,ag_prediction,ag_triage', '空数组合法存档：只补回 4 个系统引擎')
   fs.writeFileSync(path.join(fixtureDir, 'agents.json'), JSON.stringify([{ id: 'x', name: '坏条目', backend: 'no-such-backend' }]))
   const corruptLoaded = agentsMod.loadAgents()
   check(corruptLoaded.length === agentsMod.defaultAgents().length && corruptLoaded.some((a) => a.id === 'ag_claude'), '条目全部无效的存档按损坏处理，回退完整默认队伍')

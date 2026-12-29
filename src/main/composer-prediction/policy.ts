@@ -4,14 +4,15 @@ import path from 'node:path'
 import type { PredictionPolicy } from '../../shared/composer-prediction'
 import { sharedPathKey } from '../../shared/path-key'
 import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
-import { isTriageAgent } from '../../shared/triage'
+import { isPredictionAgent } from '../../shared/composer-prediction'
+import { predictionBinding } from './binding'
 import type { Task } from '../../shared/types'
 import type { IpcContext } from '../ipc/context'
 import { atomicWriteJson } from '../persistence'
 import { relayEligible } from '../relay-archive'
 import { predictionEndpoint } from './model'
 
-type Host = Pick<IpcContext, 'agents' | 'presets'>
+type Host = Pick<IpcContext, 'agents' | 'presets' | 'backends'>
 type Grant = { id: string; binding?: string }
 
 export function predictionDigest(value: unknown): string {
@@ -30,15 +31,39 @@ function localDirectory(dir: string) {
   } catch { return }
 }
 
-function modelRecipient(host: Host) {
-  const agent = host.agents.find(isTriageAgent)
+export type PolicyMode = 'native' | 'model' | 'issue' | 'fallback'
+
+function recipientFor(host: Host, task: Task, mode: PolicyMode) {
+  const dedicated = mode === 'model' || mode === 'fallback'
+  const agent = dedicated ? host.agents.find(isPredictionAgent) : host.agents.find(a => a.id === task.agentId)
+  const preset = host.presets.find(p => p.id === agent?.presetId)
   const model = agent?.model?.trim()
-  const preset = host.presets.find(value => value.id === agent?.presetId)
-  if (!agent || !model || !/^[\w./:+-]{1,160}$/.test(model) || !preset || !/^[\x21-\x7e]{1,2048}$/.test(preset.apiKey)) return
+  const containsKey = (text: string) => host.presets.some(({ apiKey: key }) =>
+    key && (text === key || (key.length >= 4 && text.includes(key))))
+  const validName = (text: string) => /^[\w./:+-]{1,160}$/.test(text) && !text.includes('://') && !containsKey(text)
+  if (mode === 'native') {
+    const capability = host.backends?.get(task.backend)?.promptPrediction
+    if ((task.backend === 'claude' && capability === 'push') || (task.backend === 'codex' && capability === 'request')) {
+      if (task.agentId && (!agent || agent.backend !== task.backend)) return
+      if (model && !validName(model)) return
+      const override = task.backend === 'claude' && model && agent?.presetId
+      const endpoint = override && preset ? predictionEndpoint(preset) : undefined
+      if (override && (!endpoint || containsKey(endpoint.url))) return
+      const label = [task.backend === 'claude' ? 'Claude Code' : 'Codex', endpoint?.base.origin ?? '当前 CLI 会话', model].filter(Boolean).join(' · ')
+      return { kind: 'native' as const, agent, label, capability, preset: override ? preset : undefined, model }
+    }
+    return
+  }
+  if (!agent || !model || !validName(model) || !preset || !/^[\x21-\x7e]{1,2048}$/.test(preset.apiKey)) return
   const endpoint = predictionEndpoint(preset)
-  if (!endpoint || !/^\/(?:[a-z][\w.-]{0,23}\/?)*$/i.test(endpoint.base.pathname) ||
-    host.presets.some(({ apiKey: key }) => key && [model, endpoint.url].some(value => value === key || (key.length >= 4 && value.includes(key))))) return
-  return { agent, model, preset, endpoint, label: `分诊师 · ${endpoint.url} · ${model}` }
+  if (!endpoint || containsKey(endpoint.url) || endpoint.base.pathname.split('/').some(part => part && !/^[a-z][\w.-]{0,23}$/i.test(part))) return
+  const record = task.predictionRunModel
+  if (!dedicated && (!record || !task.runId || record.runId !== task.runId ||
+    record.agentId !== task.agentId || record.backend !== task.backend || record.backend !== agent.backend ||
+    record.presetId !== preset.id || record.binding !== predictionBinding(agent, preset) || !validName(record.model))) return
+  const actual = dedicated ? model : record!.model
+  return { kind: 'api' as const, agent, preset, model: actual, endpoint,
+    label: (dedicated ? '预测师' : 'Issue 主模型') + ' · ' + endpoint.url + ' · ' + actual }
 }
 
 function readGrant(file: string): Grant | undefined {
@@ -54,12 +79,13 @@ function readGrant(file: string): Grant | undefined {
   }
 }
 
-export function observePredictionPolicy(host: Host, dir: string, task?: Task) {
+export function observePredictionPolicy(host: Host, dir: string, task: Task | undefined, mode: PolicyMode) {
   const workspace = task?.worktree?.repoDir || task?.workdir || ''
-  const recipient = modelRecipient(host)
-  const base = { workspace, ...(recipient ? { recipient: recipient.label } : {}), outbound: false }
+  const recipient = task && recipientFor(host, task, mode)
+  const base: Omit<PredictionPolicy, 'revision'> = { workspace, mode: mode === 'fallback' ? 'model' : mode,
+    ...(recipient ? { recipient: recipient.label } : {}), outbound: false }
   const unavailable = (reason: string) => ({
-    view: { ...base, unavailable: reason }, signature: predictionDigest([base, reason, task?.runId]), scope: undefined
+    view: { ...base, unavailable: reason }, signature: predictionDigest([mode, base, reason, task?.runId]), scope: undefined
   })
   if (!task) return unavailable('任务已不可用')
   if (task.privateCwd) return unavailable('私有工作区禁止发送对话')
@@ -73,26 +99,32 @@ export function observePredictionPolicy(host: Host, dir: string, task?: Task) {
     worktree.ownerTaskId === task.id && !!worktree.generationId && ['active', 'retained'].includes(worktree.cleanupStatus) &&
     executionDirectory.key === sharedPathKey(worktree.path)
   ))
-  const allowed = recipient && isSubordinateActiveForLeader(undefined, recipient.agent, key)
-  const file = path.join(dir, 'composer-prediction-policy', predictionDigest(key) + '.json')
+  const allowed = recipient && (!recipient.agent || isSubordinateActiveForLeader(undefined, recipient.agent, key))
+  const dedicated = mode === 'model' || mode === 'fallback'
+  const fileKey = predictionDigest(['prediction-v2', key, mode, ...(!dedicated ? [task.backend, task.agentId] : [])])
+  const file = path.join(dir, 'composer-prediction-policy', fileKey + '.json')
   let saved: Grant | undefined
   try { saved = readGrant(file) } catch { return unavailable('无法核对本地工作区同意记录') }
-  const context = allowed && physical ? [physical, recipient.agent.id, recipient.agent.workspaceKeys,
-    recipient.preset, recipient.model, recipient.endpoint.url, recipient.endpoint.protocol] : undefined
+  const context = allowed && physical ? [fileKey, physical, recipient.agent?.id, recipient.agent?.backend,
+    recipient.agent?.workspaceKeys, recipient.preset, recipient.model, recipient.label, recipient.agent?.presetId,
+    dedicated && recipient.agent?.systemPrompt, dedicated && recipient.agent?.thinking] : undefined
   const binding = (id: string) => context ? predictionDigest([id, context]) : undefined
-
-  // An observed change invalidates the old grant even if the configuration is restored later.
-  if (saved?.binding && saved.binding !== binding(saved.id)) {
+  // A running Issue has no successful model binding yet. Lack of evidence cannot authorize
+  // a request and must not erase another task's valid consent just by opening its panel.
+  if (saved?.binding && saved.binding !== binding(saved.id) && !(mode === 'issue' && !task.predictionRunModel && physical)) {
     try {
       saved = { id: randomUUID() }
       atomicWriteJson(file, saved)
     } catch { return unavailable('无法核对本地工作区同意记录') }
   }
   const target = accessible && allowed ? recipient : undefined
+  const reason = !accessible ? '工作区无法访问' : mode === 'native' ? '该后端无法提供可核实的原生预测'
+    : mode === 'issue' ? '本轮没有可核验的主模型 API 连接，或模型配置已变更'
+    : recipient ? '预测师在此工作区不可用' : '请在系统引擎中为预测师配置 API 预设和模型'
   const view: Omit<PredictionPolicy, 'revision'> = {
-    ...base, outbound: !!saved?.binding && !!target,
-    ...(!target ? { unavailable: !accessible ? '工作区无法访问' : recipient ? '分诊师在此工作区不可用' : '分诊师尚无可用的 API 预设和模型' } : {})
+    ...base, outbound: !!saved?.binding && !!target && saved.binding === binding(saved.id),
+    ...(!target ? { unavailable: reason } : {})
   }
-  return { view, signature: predictionDigest([task.id, task.runId, task.workVersion, workspace, executionDirectory, accessible, context, saved]),
-    scope: { file, key, target, binding } }
+  return { view, signature: predictionDigest([mode, task.id, task.runId, task.workVersion, workspace, executionDirectory, accessible, context, saved]),
+    scope: { file, key, target, binding, grant: saved?.binding } }
 }

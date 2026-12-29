@@ -17,7 +17,7 @@ export function loadSettings(): AppSettings {
     const legacy = raw.squadMaxWorkers
     delete raw.squadMaxWorkers
     Reflect.deleteProperty(raw, 'maxHandoffChain')
-    if (!['off', 'local', 'model'].includes(raw.composerPrediction ?? '')) delete raw.composerPrediction
+    if (!['off', 'local', 'native', 'model', 'issue'].includes(raw.composerPrediction ?? '')) delete raw.composerPrediction
     const merged = { ...DEFAULT_SETTINGS, ...raw, ...(legacy != null && raw.workerConcurrency == null ? { workerConcurrency: legacy } : {}) }
     // 设置文件可能被手改或由旧版本写入：界面字号读取时归一化到 [12,16] 整数，非法值回默认
     // （IPC 写入侧已校验，这里兜读取侧——越界值会直接生成 1000px 之类的字号撑爆布局）

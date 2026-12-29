@@ -15,6 +15,12 @@ const rejects = async (promise, pattern) => {
 }
 
 try {
+  {
+    const state = fixture()
+    state.agents.push({ id: 'ag_prediction', name: '预测师', backend: 'fake' })
+    const participants = ['ag_a', 'ag_b', 'ag_prediction'].map((agentId) => ({ agentId }))
+    check(await rejects(state.create({ participants }), /系统内置 Agent 不能参加会议/), '预测师不可加入会议')
+  }
   section('[S1] 点子会：没有工作区也能从新建走到导出方案')
   {
     const state = fixture()

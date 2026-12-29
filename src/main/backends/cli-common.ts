@@ -160,6 +160,8 @@ export function runCliJsonl(opts: {
   args: string[]
   cwd: string
   onLine: (obj: unknown, raw: string) => void
+  /** Consume side-channel frames before the ordinary line handler and idle monitor. */
+  onSideChannel?: (obj: unknown, stopped: boolean) => boolean
   onRaw?: (line: string) => void
   onStderr?: (chunk: string) => void
   /** 无输出超时（默认 10 分钟） */
@@ -275,11 +277,29 @@ export function runCliJsonl(opts: {
   })
   if (!monitorClosed && !detached && !killed) idleMonitor = openedMonitor
 
+  const dispatchLine = (line: string, trackActivity = false) => {
+    let counted = false
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (opts.onSideChannel?.(parsed, killed)) return
+      lineCount++
+      counted = true
+      if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
+      opts.onLine(parsed, line)
+    } catch {
+      if (!counted) {
+        lineCount++
+        if (trackActivity && !killed) idleMonitor?.noteActivity('attributed-message')
+      }
+      parseErrors++
+      opts.onRaw?.(line)
+    }
+  }
   child.stdout!.setEncoding('utf8')
   child.stdout!.on('data', (chunk: string) => {
     if (detached) return
     if (killed) finishIdleMonitor('released', 'disposed')
-    else idleMonitor?.noteActivity('attributed-message')
+    else if (!opts.onSideChannel) idleMonitor?.noteActivity('attributed-message')
     total += chunk.length
     if (total > (opts.maxTotalBytes ?? 5 * 1024 * 1024)) {
       void killTree('disposed')
@@ -291,13 +311,7 @@ export function runCliJsonl(opts: {
       const line = buffer.slice(0, idx).trim()
       buffer = buffer.slice(idx + 1)
       if (!line) continue
-      lineCount++
-      try {
-        opts.onLine(JSON.parse(line), line)
-      } catch {
-        parseErrors++
-        opts.onRaw?.(line)
-      }
+      dispatchLine(line, !!opts.onSideChannel)
     }
   })
   child.stderr!.on('data', (c: Buffer) => {
@@ -332,13 +346,7 @@ export function runCliJsonl(opts: {
       const trailing = detached || errText ? '' : buffer.trim()
       if (trailing) {
         buffer = ''
-        lineCount++
-        try {
-          opts.onLine(JSON.parse(trailing), trailing)
-        } catch {
-          parseErrors++
-          opts.onRaw?.(trailing)
-        }
+        dispatchLine(trailing)
       }
       resolve({
         code,

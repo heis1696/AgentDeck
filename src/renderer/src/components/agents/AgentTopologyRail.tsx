@@ -1,5 +1,6 @@
 import type { AgentGroup, AgentInfo, ApiPresetInfo } from '../../api'
 import { ArrowLeft, MessageCircle, Plug, Zap } from 'lucide-react'
+import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import { isSystemAgent } from '../../../../shared/triage'
 import { THINKING_LABELS } from './constants'
 
@@ -56,7 +57,7 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
         <div className="tm-engine-strip as-preview-strip">
           <span className="tm-eng-chip"><strong>{draft.backend}</strong></span>
           <span className="tm-eng-sep">·</span>
-          <span className="tm-eng-chip tm-mono">{draft.model?.trim() || '平台默认'}</span>
+          <span className="tm-eng-chip tm-mono">{draft.model?.trim() || (isPredictionAgent(draft) ? '模型未配置' : '平台默认')}</span>
           <span className="tm-eng-sep">·</span>
           <span className="tm-eng-chip">思考 <strong>{thinkLabel}</strong></span>
           {preset && (

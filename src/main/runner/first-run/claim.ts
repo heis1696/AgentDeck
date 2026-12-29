@@ -31,6 +31,7 @@ export function claimFirstRun(ports: FirstRunClaimPorts, taskId: string): Claime
     executionOwner: task.executionOwner
   }, runId, owner, {
     startedAt: Date.now(),
+    ...(task.predictionRunModel ? { predictionRunModel: undefined } : {}),
     endedAt: undefined,
     error: undefined,
     failure: undefined,

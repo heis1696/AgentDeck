@@ -10,6 +10,7 @@ export function createClaudeBackend(): AgentBackend {
   return {
     id: 'claude',
     label: 'Claude Code',
+    promptPrediction: 'push',
     thinkingSwitchMode: 'per-turn',
     systemPromptMode: 'native',
     delegationTransport: 'mcp',

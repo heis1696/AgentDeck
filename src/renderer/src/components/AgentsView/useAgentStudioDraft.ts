@@ -13,6 +13,7 @@ import {
 } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { DEFAULT_AGENT_COLOR } from '../../../../shared/forge'
+import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import { isSystemAgent } from '../../../../shared/triage'
 import { isAgentDirty, type StudioRailTab } from '../agents/constants'
 import { containsCopyCredential } from './listHelpers'
@@ -57,17 +58,18 @@ export function useAgentStudioDraft({
   }
 
   useEffect(() => {
-    if (!editing) {
+    if (!editing || isPredictionAgent(editing)) {
       ++modelRequestRef.current
       catalogBusyRef.current = false
       setCatalog(null)
+      setFetching(false)
       return
     }
     refreshCatalog(editing.backend, editing.presetId)
-  }, [editing?.backend, editing?.presetId])
+  }, [editing?.id, editing?.backend, editing?.presetId])
 
   const refetchCatalog = () => {
-    if (!editing || catalogBusyRef.current) return
+    if (!editing || isPredictionAgent(editing) || catalogBusyRef.current) return
     const request = ++modelRequestRef.current
     catalogBusyRef.current = true
     setFetching(true)
@@ -117,7 +119,7 @@ export function useAgentStudioDraft({
     setEditing({ ...agent })
     setEditingOriginal({ ...agent })
     setStudioRailTab(initialTab)
-    void loadMcpServers()
+    if (!isPredictionAgent(agent)) void loadMcpServers()
   }
 
   const duplicateAgent = (source: Agent) => {

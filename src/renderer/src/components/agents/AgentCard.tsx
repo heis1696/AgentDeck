@@ -16,6 +16,7 @@ import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '
 import { isComposingKey } from '../../ui/interaction-center'
 import { isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
+import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
 import { AgentGroupMoveMenu } from './AgentGroupMoveMenu'
 import { THINKING_LABELS, type StudioRailTab } from './constants'
@@ -54,6 +55,13 @@ export interface AgentCardProps {
 const MAX_REL_PILLS = 4
 
 function systemSummary(agent: AgentInfo): { subtitle: string; badgeClass: string; footHint: string } {
+  if (isPredictionAgent(agent)) {
+    return {
+      subtitle: agent.note || '用于「独立预测 Agent」，每次生成一条可编辑建议。',
+      badgeClass: 'is-proto',
+      footHint: '对话预测 · API 预设直连'
+    }
+  }
   if (isForgeAgent(agent)) {
     return {
       subtitle: agent.note || '从描述生成 Agent、改进提示词与路由评测引擎',
@@ -163,7 +171,7 @@ export function AgentCard({
         <div className="tm-engine-strip">
           <span className="tm-eng-chip">平台 <strong>{agent.backend}</strong></span>
           <span className="tm-eng-sep">·</span>
-          <span className="tm-eng-chip tm-mono">{agent.model || '平台默认'}</span>
+          <span className="tm-eng-chip tm-mono">{agent.model || (isPredictionAgent(agent) ? '模型未配置' : '平台默认')}</span>
           <span className="tm-eng-sep">·</span>
           <span className="tm-eng-chip">思考 <strong>{thinkLabel}</strong></span>
           {preset && (

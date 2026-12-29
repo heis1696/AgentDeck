@@ -15,6 +15,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、团队会议 v3 成员发言提示（`roomSpeechPrompt`：点子会 / 评审会各段）、空数据骨架、会议数据包裹、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`meeting-context.ts`、`agent-sessions.ts`、`runner.ts` |
 | `forge.ts` | 锻造师技能 `agent-crafter`（v7，保留 v1–v6 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
+| `composer-prediction.ts` | 预测师与 Issue 主模型的单条用户输入预测。只读 JSON 材料与风格补充分离，无法判断时留空。原生预测由 CLI 自行生成 | `composer-prediction/content.ts`、`ipc/composer-prediction.ts` |
 | `triage.ts` | 分诊师技能 `thinking-triage`（v3，保留 v1–v2 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council，自身多视角分身会诊）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
 | `git.ts` | Git 助手起草提交信息（`buildGitCommitMessages`）与工作台交给执行 Agent 的五类任务（`buildGitTaskPrompt`，涵盖解冲突、审查改动、解释提交、拆提交、总结对比） | `git-ui/ai.ts` |

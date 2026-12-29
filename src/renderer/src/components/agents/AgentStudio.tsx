@@ -29,6 +29,7 @@ import type {
   WorkerReviewSummary
 } from '../../api'
 import { BACKEND_IDS, CONCURRENCY_MAX } from '../../../../shared/types'
+import { isPredictionAgent } from '../../../../shared/composer-prediction'
 import type { McpMeta } from '../../../../shared/extensions'
 import { AGENT_SWATCH_COLORS, isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
@@ -79,6 +80,65 @@ export interface AgentStudioProps {
   onRollbackRevision: (agentId: string, revisionId: string) => Promise<boolean>
 }
 
+function PredictionAgentSettings({ draft, presets, onChange }: Pick<AgentStudioProps, 'draft' | 'presets' | 'onChange'>) {
+  return (
+    <div className="as-main">
+      <section className="as-card">
+        <div className="as-card-head">
+          <div className="as-card-title">
+            <h2>对话预测</h2>
+            <span>用于「独立预测 Agent」。每次通过 API 预设请求一条可编辑建议，不能调用工具。</span>
+          </div>
+        </div>
+        <div className="as-form-grid-2">
+          <label className="as-field">
+            <span className="as-field-label">后端</span>
+            <select className="as-select" value={draft.backend} onChange={(e) => onChange({ backend: e.target.value })}>
+              {BACKEND_IDS.map((id) => <option key={id} value={id}>{BACKEND_META[id]?.label ?? id}</option>)}
+            </select>
+          </label>
+          <label className="as-field">
+            <span className="as-field-label">API 预设</span>
+            <select className="as-select" value={draft.presetId ?? ''} onChange={(e) => onChange({ presetId: e.target.value })}>
+              <option value="">未配置</option>
+              {draft.presetId && !presets.some((preset) => preset.id === draft.presetId) && (
+                <option value={draft.presetId} disabled>预设已不存在</option>
+              )}
+              {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}（{preset.baseURL}）</option>)}
+            </select>
+          </label>
+          <label className="as-field">
+            <span className="as-field-label">模型</span>
+            <input className="as-input as-mono" value={draft.model ?? ''} onChange={(e) => onChange({ model: e.target.value })} />
+          </label>
+          <label className="as-field">
+            <span className="as-field-label">思考强度</span>
+            <select className="as-select" value={draft.thinking ?? 'off'} onChange={(e) => onChange({ thinking: e.target.value as AgentInfo['thinking'] })}>
+              {THINKING_OPTIONS.filter((option) => option.value && option.value !== 'auto').map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <label className="as-field">
+          <span className="as-field-label">预测提示词补充</span>
+          <textarea
+            className="as-textarea"
+            rows={2}
+            value={draft.systemPrompt ?? ''}
+            onChange={(e) => onChange({ systemPrompt: e.target.value })}
+            placeholder="例如，保留我常用的中英文混排，优先简短口语。"
+            aria-describedby="prediction-style-hint"
+          />
+        </label>
+        <span className="as-field-hint" id="prediction-style-hint">
+          此补充仅用于表达风格，经工作区同意后随预测请求发送。请勿填写敏感信息。
+        </span>
+      </section>
+    </div>
+  )
+}
+
 export function AgentStudio({
   draft,
   original,
@@ -125,6 +185,7 @@ export function AgentStudio({
   }
 
   const isSys = isSystemAgent(draft)
+  const isPrediction = isPredictionAgent(draft)
   const dirty = isAgentDirty(draft, original)
   const selectedPreset = draft.presetId ? presets.find((p) => p.id === draft.presetId) : undefined
   const sortedGroups = [...groups].sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
@@ -217,8 +278,9 @@ export function AgentStudio({
       {/* 双栏宽屏工作台内容区 */}
       <div className="as-body">
         <div className="as-layout">
+          {isPrediction && <PredictionAgentSettings draft={draft} presets={presets} onChange={onChange} />}
           {/* 左侧：4 张结构化设计卡 */}
-          <div className="as-main">
+          {!isPrediction && <div className="as-main">
             {/* 01 身份与外观 */}
             <section className="as-card">
               <div className="as-card-head">
@@ -801,7 +863,7 @@ export function AgentStudio({
                 )}
               </section>
             )}
-          </div>
+          </div>}
 
           {/* 右侧：368px 常驻预览 & AI 辅助栏 */}
           <aside className="as-rail">

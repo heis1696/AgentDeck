@@ -54,14 +54,23 @@ const HISTORY_LIMIT = 50
 
 const historyKey = (taskId: string) => `agentdeck:followup-history:${taskId}`
 
+export interface PredictionAttempt {
+  sourceRunId: string
+  requestSpanId?: string
+  /** Whether any request (local/unconsented) has already been attempted for this turn. */
+  attempted?: boolean
+  /** Authorized remote grant keys already requested for this turn. */
+  sources?: string[]
+}
+
 /** 追问状态槽：按 task.id 分槽，A→B→A 各自取回自己的草稿与历史 */
 export interface TaskDraftSlot {
   /** 未发送的追问草稿。只活在当前会话内存里（不新增持久化），但重挂载也不会丢 */
   prompt: string
   /** Changes on every prompt edit, including edits that restore earlier text. */
   promptRevision: number
-  /** 预测只尝试当前运行的同一轮一次。随任务槽保留，切回任务时也不会重复请求。 */
-  predictionAttempt?: { sourceRunId: string; requestSpanId?: string }
+  /** 预测按来源与当前轮次去重。随任务槽保留，切回任务或切换来源时不重复外发。 */
+  predictionAttempt?: PredictionAttempt
   /** 追问历史（最新在前）：首次建槽时按任务读 localStorage，之后以内存为准并继续写回 localStorage */
   history: string[]
   /** 历史浏览位置：-1 = 不在历史里（当前草稿）；0 = 最新一条 */

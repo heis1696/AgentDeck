@@ -5,17 +5,18 @@ import { randomBytes } from 'node:crypto'
 import type { BackendExtraMcpServer, BackendMcpEndpoint, BackendSessionEvents, BackendTurnResult } from '../types'
 import { buildClaudeMcpConfig } from '../mcp-injection'
 import type { ThinkingLevel, ToolEditMeta } from '../../../shared/types'
-import { runCliJsonl, type CliJsonlRunner } from '../cli-common'
+import { isJsonObject, runCliJsonl, type CliJsonlRunner } from '../cli-common'
 import { resolveCli } from '../cli-locator'
 import { claudeThinkingEnv } from './thinking'
 import { createClaudeUsageState } from './usage'
 import { createClaudeSettlementState } from './settlement'
 import { createClaudeBgState } from './background'
 import { createClaudeLineHandler } from './events'
+import { createClaudePrediction, emitClaudePrediction, probeClaudePrediction } from './prediction'
 import type { ClaudeTurnConfig, ClaudeTurnContext } from './types'
 
 /** 跑一次（新会话或 resume）；resolve 于回合终态（最终 result 或进程退出） */
-export function runClaudeTurn(
+export async function runClaudeTurn(
   prompt: string,
   workdir: string,
   resumeSessionId: string | undefined,
@@ -32,6 +33,7 @@ export function runClaudeTurn(
   thinkingProtocol?: string,
   extraMcpServers?: readonly BackendExtraMcpServer[]
 ): Promise<{ sessionId: string } & BackendTurnResult> {
+  const sink = events.openPromptPrediction?.()
   const config: ClaudeTurnConfig = {
     prompt,
     workdir,
@@ -48,7 +50,55 @@ export function runClaudeTurn(
     extraMcpServers
   }
   const resolved = resolveCli('claude')
-  if (!resolved) return Promise.reject(new Error('PATH 上找不到 claude'))
+  if (!resolved) throw new Error('PATH 上找不到 claude')
+
+  let activeRunner: CliJsonlRunner | undefined
+  let prediction: ReturnType<typeof createClaudePrediction> | undefined
+  let cancelProbe: (() => void) | undefined
+  let cancelled = false
+  let detachDegraded: ((reason?: string) => void) | undefined
+  let completeBackgroundWait: (() => Promise<{ ok: boolean; error?: string }>) | undefined
+  const isDetached = () => activeRunner?.isDetached() ?? false
+  const cancelTurnPrediction = () => {
+    cancelled = true
+    prediction?.cancel()
+    cancelProbe?.()
+  }
+  const handle = {
+    stop: () => {
+      cancelTurnPrediction()
+      return !isDetached() && activeRunner ? activeRunner.kill() : Promise.resolve({ ok: true })
+    },
+    detach: (reason?: string) => {
+      cancelTurnPrediction()
+      detachDegraded?.(reason)
+    },
+    completeBackgroundWait: () => completeBackgroundWait?.() ?? Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })
+  }
+  const registerLaunch = () => {
+    onSpawn?.({ kill: handle.stop, isDetached }, handle.completeBackgroundWait, handle.detach)
+    events.onLaunch?.(handle)
+  }
+
+  let predictionArgs: string[] = []
+  let probeFailed = false
+  if (sink) {
+    // Register the cancellable launch before waiting for a cold capability probe.
+    const stopped = new Promise<'failed'>((resolve) => { cancelProbe = () => resolve('failed') })
+    registerLaunch()
+    if (cancelled) throw new Error('Claude 回合已取消')
+    const capability = await Promise.race([probeClaudePrediction(resolved), stopped])
+    cancelProbe = undefined
+    if (cancelled) throw new Error('Claude 回合已取消')
+    if (sink.isAllowed && !sink.isAllowed(model, connection)) probeFailed = true
+    else if (capability === 'unavailable') emitClaudePrediction(sink, '', { status: 'unavailable' })
+    else if (capability === 'failed') probeFailed = true
+    else {
+      predictionArgs = capability
+      prediction = createClaudePrediction(sink, resumeSessionId, forkSession)
+    }
+    if (cancelled) throw new Error('Claude 回合已取消')
+  }
   // 宿主系统提示与会话级 MCP 配置均经临时文件传入（规避 Windows CreateProcess 32767 字符上限与引号转义，
   // 且不加 --strict-mcp-config 以完整保留用户自身 MCP 服务器）；回合退出后立即清理临时文件。
   const tempFiles: string[] = []
@@ -73,7 +123,7 @@ export function runClaudeTurn(
     }
   } catch (err) {
     cleanupTempFiles()
-    return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    throw err instanceof Error ? err : new Error(String(err))
   }
   const args = [
     '-p',
@@ -81,6 +131,7 @@ export function runClaudeTurn(
     '--verbose',
     '--dangerously-skip-permissions',
     '--max-turns', '80',
+    ...predictionArgs,
     ...(sysPromptFile ? ['--append-system-prompt-file', sysPromptFile] : []),
     ...(mcpConfigFile ? ['--mcp-config', mcpConfigFile] : []),
     ...(model ? ['--model', model] : []),
@@ -89,7 +140,10 @@ export function runClaudeTurn(
   const usage = createClaudeUsageState(model)
   const settlement = createClaudeSettlementState(config, usage)
   const bg = createClaudeBgState(events, usage, settlement)
-  settlement.onBeforeFinish = (waitOutcome) => bg.exitBgWait(waitOutcome)
+  settlement.onBeforeFinish = (waitOutcome) => {
+    if (waitOutcome === 'manual-complete') prediction?.cancel()
+    bg.exitBgWait(waitOutcome)
+  }
   const ctx: ClaudeTurnContext = {
     config,
     usage,
@@ -98,6 +152,7 @@ export function runClaudeTurn(
     pendingEdits: new Map<string, ToolEditMeta>()
   }
 
+  const handleMainLine = createClaudeLineHandler(ctx)
   const runner = runCliJsonl({
     idleTimeoutMs,
     onTurnMonitorStart: events.onTurnMonitorStart,
@@ -109,26 +164,33 @@ export function runClaudeTurn(
     stdin: prompt,
     // API 预设连接覆盖：与 cc-switch 同机制（env 快照），但不写全局 settings.json；
     // 思考强度走同一 env 对象注入（effort 档 + 兼容老模型的预算），互不覆盖
-    ...(connection || thinking
-      ? {
-          env: {
-            ...(connection ? { ANTHROPIC_BASE_URL: connection.baseURL, ANTHROPIC_AUTH_TOKEN: connection.apiKey } : {}),
-            ...(thinking ? claudeThinkingEnv(thinking, thinkingProtocol, model) : {})
-          }
-        }
-      : {}),
-    onLine: createClaudeLineHandler(ctx)
+    env: {
+      ...(connection ? { ANTHROPIC_BASE_URL: connection.baseURL, ANTHROPIC_AUTH_TOKEN: connection.apiKey } : {}),
+      ...(thinking ? claudeThinkingEnv(thinking, thinkingProtocol, model) : {}),
+      ...(prediction ? {} : { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' })
+    },
+    onSideChannel: (obj, stopped) => {
+      if (!isJsonObject(obj) || obj.type !== 'prompt_suggestion') return false
+      if (!stopped) prediction?.read(obj)
+      return true
+    },
+    onLine: (obj) => {
+      const wasSettled = settlement.settled
+      handleMainLine(obj)
+      if (prediction && !wasSettled && isJsonObject(obj)) prediction.observeMain(obj, bg.bgTasks.size > 0)
+    }
   })
   settlement.runner = runner
-  onSpawn?.(runner, bg.completeBackgroundWait, settlement.detachDegraded)
-  events.onLaunch?.({
-    stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()),
-    detach: settlement.detachDegraded,
-    completeBackgroundWait: bg.completeBackgroundWait
-  })
+  activeRunner = runner
+  detachDegraded = settlement.detachDegraded
+  completeBackgroundWait = bg.completeBackgroundWait
+  if (!sink) registerLaunch()
 
   void runner.exited.then((exitInfo) => {
     cleanupTempFiles()
+    // In background turns the exit itself can decide the true final result.
+    // Let finishMain run first, even when the last suggestion arrived in the pipe drain.
+    if (prediction) void settlement.done.then(() => prediction?.exit())
     if (!settlement.settled) {
       if (bg.bgTasks.size > 0) {
         // I06/I07：仍有未决后台任务时进程提前退出，绝不复用首段 result 伪造 ok:true 或发 final（保留用量）
@@ -153,5 +215,9 @@ export function runClaudeTurn(
   })
   // init 30 秒没到也给个占位（后续 resume 用真实 id 或退化为新会话；fork 失败时留空不占位）
   setTimeout(() => settlement.sessionIdResolve(settlement.sessionId || (forkSession ? '' : `unknown_${Date.now()}`)), 30000).unref?.()
-  return settlement.done.then(async (r) => ({ ...r, sessionId: r.ok ? ((await settlement.sessionIdReady) || r.sessionId) : '' }))
+  const r = await settlement.done
+  if (runner.isDetached()) prediction?.cancel()
+  prediction?.finishMain(r.ok, r.sessionId)
+  if (probeFailed && !cancelled && sink && r.sessionId) emitClaudePrediction(sink, r.sessionId, { status: 'failed' })
+  return { ...r, sessionId: r.ok ? ((await settlement.sessionIdReady) || r.sessionId) : '' }
 }

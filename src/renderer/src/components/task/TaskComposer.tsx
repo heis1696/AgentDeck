@@ -4,7 +4,7 @@ import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../.
 import type { RelayMode } from '../../../../shared/relay-progress'
 import type { AgentInfo, SendFollowUpNowInput } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
-import type { PredictionMode } from '../../../../shared/composer-prediction'
+import { isPredictionAgent, type ComposerPredictionApi, type PredictionMode, type PredictionRunModel, type PredictionSuggestion } from '../../../../shared/composer-prediction'
 import { bridge, useSettings } from '../../api'
 import { taskService } from '../../task-service'
 import { isComposingKey, ui } from '../../ui/interaction-center'
@@ -28,7 +28,7 @@ import {
 } from './SkillMenu'
 import { PendingFollowUpTray } from './PendingFollowUpTray'
 import { ContextWindowTrigger } from './ContextWindowMonitor'
-import { ComposerPredictionPolicy, useComposerPredictionPolicy } from './ComposerPredictionPolicy'
+import { ComposerPredictionPolicy, useComposerPredictionPolicy, type RemotePredictionMode } from './ComposerPredictionPolicy'
 
 export interface TaskComposerProps {
   rootId: string
@@ -54,6 +54,12 @@ export interface TaskComposerProps {
   rootRunId?: string
   /** 根任务当前用户输入跨度标识：expected CAS 寻址（缺省 null） */
   rootRequestSpanId?: string
+  /** 本轮可验证的预测绑定（可选，供模型绑定变化时重核策略） */
+  rootPredictionRunModel?: PredictionRunModel
+  /** 根任务当前是否有后台等待任务（可选，存在时不出现预测建议） */
+  rootHasBackgroundWait?: boolean
+  /** 根任务当前是否有在途 Git 操作（可选，存在时不出现预测建议） */
+  rootHasGitOperation?: boolean
   /** 顶层需求版本：expected CAS 比对（缺省 1） */
   relayRequirementVersion?: number
   /** 上下文压缩进行中（宿主状态，禁用按钮并转圈） */
@@ -75,15 +81,43 @@ function resolveComposerContent(raw: string, skills: SkillMeta[]): string {
   return parsed ? wrapSkillDirective(parsed.skill, parsed.rest) : raw
 }
 
+const VALID_PREDICTION_MODES = new Set<PredictionMode>(['off', 'local', 'native', 'model', 'issue'])
+
+function normalizePredictionMode(value: unknown): PredictionMode {
+  return typeof value === 'string' && VALID_PREDICTION_MODES.has(value as PredictionMode)
+    ? (value as PredictionMode)
+    : 'local'
+}
+
+function hasPredictionApi(api: unknown): api is ComposerPredictionApi {
+  if (!api || typeof api !== 'object') return false
+  const candidate = api as Partial<ComposerPredictionApi>
+  return typeof candidate.request === 'function'
+    && typeof candidate.cancel === 'function'
+    && typeof candidate.policy === 'function'
+    && typeof candidate.setPolicy === 'function'
+}
+
+function predictionSourceLabel(source: PredictionSuggestion['source']): string {
+  switch (source) {
+    case 'local': return '本地建议'
+    case 'native': return '原生建议'
+    case 'model': return '预测师建议'
+    case 'issue': return '主模型建议'
+  }
+}
+
 export const TaskComposer = memo(function TaskComposer(props: TaskComposerProps) {
   // Draft, history and busy live in the task slot. Menus and composition belong to this input session.
-  if (bridge?.composerPrediction && bridge.settings) return <PredictionEnabledComposer key={props.rootId} {...props} />
+  if (hasPredictionApi(bridge?.composerPrediction) && typeof bridge?.settings?.get === 'function' && typeof bridge?.settings?.onUpdated === 'function') {
+    return <PredictionEnabledComposer key={props.rootId} {...props} />
+  }
   return <TaskComposerInput key={props.rootId} {...props} />
 })
 
 function PredictionEnabledComposer(props: TaskComposerProps) {
   const { settings } = useSettings()
-  return <TaskComposerInput {...props} predictionMode={settings ? settings.composerPrediction ?? 'local' : 'off'} />
+  return <TaskComposerInput {...props} predictionMode={settings ? normalizePredictionMode(settings.composerPrediction) : 'off'} />
 }
 
 function TaskComposerInput({
@@ -103,6 +137,9 @@ function TaskComposerInput({
   rootUsage,
   rootRunId,
   rootRequestSpanId,
+  rootPredictionRunModel,
+  rootHasBackgroundWait = false,
+  rootHasGitOperation = false,
   relayRequirementVersion,
   compacting = false,
   onCompactSession,
@@ -407,11 +444,57 @@ function TaskComposerInput({
   // 否则「编辑内容放回输入框」的恢复逻辑会随组件一起卸载，编辑内容就此丢失
   const [trayEditing, setTrayEditing] = useState(false)
   const onTrayEditingActive = useCallback((editing: boolean) => setTrayEditing(editing), [])
-  const predictionApi = bridge?.composerPrediction
-  const modelApi = predictionMode === 'model' ? predictionApi : undefined
-  const predictionPolicy = useComposerPredictionPolicy(modelApi, rootId, rootWorkdir, rootRunId)
+  const predictionApi = hasPredictionApi(bridge?.composerPrediction) ? bridge.composerPrediction : undefined
+  const remotePolicyMode: RemotePredictionMode | undefined =
+    predictionMode === 'native' || predictionMode === 'model' || predictionMode === 'issue'
+      ? predictionMode
+      : undefined
+  const policyApi = remotePolicyMode ? predictionApi : undefined
+  const predictionAgent = agents.find(isPredictionAgent)
+  const issueAgent = rootAgentId ? agents.find((agent) => agent.id === rootAgentId) : undefined
+  const policySourceKey = useMemo(() => JSON.stringify([
+    rootRunId ?? '',
+    rootRequestSpanId ?? '',
+    rootAgentId ?? '',
+    rootBackend ?? '',
+    rootSessionId ?? '',
+    predictionAgent ? [
+      predictionAgent.id,
+      predictionAgent.backend,
+      predictionAgent.model,
+      predictionAgent.presetId,
+      predictionAgent.thinking,
+      predictionAgent.disabled,
+      predictionAgent.workspaceKeys
+    ] : null,
+    issueAgent ? [
+      issueAgent.id,
+      issueAgent.backend,
+      issueAgent.model,
+      issueAgent.presetId,
+      issueAgent.thinking,
+      issueAgent.disabled,
+      issueAgent.workspaceKeys
+    ] : null,
+    rootPredictionRunModel ? [
+      rootPredictionRunModel.runId,
+      rootPredictionRunModel.agentId,
+      rootPredictionRunModel.backend,
+      rootPredictionRunModel.model,
+      rootPredictionRunModel.presetId,
+      rootPredictionRunModel.binding
+    ] : null
+  ]), [rootRunId, rootRequestSpanId, rootAgentId, rootBackend, rootSessionId, predictionAgent, issueAgent, rootPredictionRunModel])
+  const predictionPolicy = useComposerPredictionPolicy(policyApi, remotePolicyMode, rootId, rootWorkdir, policySourceKey)
+  const activePolicy = remotePolicyMode && predictionPolicy.policy?.mode === remotePolicyMode
+    ? predictionPolicy.policy
+    : undefined
+  const primaryAllowed = Boolean(activePolicy?.outbound && activePolicy.recipient && !activePolicy.unavailable)
+  const fallbackPolicy = remotePolicyMode === 'native' ? activePolicy?.fallback : undefined
+  const fallbackAllowed = Boolean(fallbackPolicy?.outbound && fallbackPolicy.recipient && !fallbackPolicy.unavailable)
   const prediction = useComposerPrediction({
     api: predictionApi,
+    refreshPolicy: predictionPolicy.refresh,
     mode: predictionMode,
     taskId: rootId,
     sourceRunId: rootRunId,
@@ -419,9 +502,15 @@ function TaskComposerInput({
     promptRevision,
     eligible: prompt === '' && rootStatus === 'done' && !rootHasHandoff
       && !rootHasPendingQuestion && !rootHasPendingPermission && !rootPendingFollowUps.length
+      && !rootHasBackgroundWait && !rootHasGitOperation
       && !busy && !imeActive && !skillOpen && !fileMenu.open && !trayEditing && !compacting && !predictionPolicy.saving,
-    policyRevision: predictionPolicy.policy?.revision,
-    modelAllowed: Boolean(predictionPolicy.policy?.outbound && predictionPolicy.policy.recipient && !predictionPolicy.policy.unavailable)
+    policyMode: activePolicy?.mode,
+    policyRevision: activePolicy?.revision,
+    policyRecipient: activePolicy?.recipient,
+    primaryAllowed,
+    fallbackRevision: fallbackPolicy?.revision,
+    fallbackRecipient: fallbackPolicy?.recipient,
+    fallbackAllowed
   })
 
   const removeTrayItem = useCallback(async (itemId: string) => {
@@ -610,7 +699,7 @@ function TaskComposerInput({
           />
         )}
         <div className="followup-row">
-          {modelApi && <ComposerPredictionPolicy controls={predictionPolicy} />}
+          {policyApi && remotePolicyMode && <ComposerPredictionPolicy controls={predictionPolicy} mode={remotePolicyMode} />}
           <textarea
             ref={composerRef}
             rows={2}
@@ -656,7 +745,7 @@ function TaskComposerInput({
           />
           {prediction.suggestion && (
             <div id={predictionId} className="composer-prediction-suggestion" role="status">
-              <small>{prediction.suggestion.source === 'local' ? '本地建议' : '模型建议'}</small>
+              <small>{predictionSourceLabel(prediction.suggestion.source)}</small>
               <span>{prediction.suggestion.text}</span>
               <small><kbd>Tab</kbd> 采纳　<kbd>Esc</kbd> 忽略</small>
             </div>

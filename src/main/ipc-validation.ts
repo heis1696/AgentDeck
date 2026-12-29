@@ -5,6 +5,7 @@ import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { LAST_OPEN_ISSUE_MAX_ID_CHARS, LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS, LAST_OPEN_ISSUE_MAX_TITLE_CHARS, LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS, type LastOpenIssueInput, type LastOpenIssueKind } from '../shared/last-open-issue'
+import { PREDICTION_AGENT_ID } from '../shared/composer-prediction'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -442,7 +443,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   for (const key of Object.keys(input)) if (!settingsKeys.has(key as keyof AppSettings)) throw new Error(`未知设置项: ${key}`)
   if (input.theme !== undefined && !['dark', 'light', 'system'].includes(String(input.theme))) throw new Error('theme 无效')
   if (input.mode !== undefined && !['yolo', 'build', 'edit', 'plan'].includes(String(input.mode))) throw new Error('mode 无效')
-  if (input.composerPrediction !== undefined && !['off', 'local', 'model'].includes(input.composerPrediction as string)) throw new Error('composerPrediction 无效')
+  if (input.composerPrediction !== undefined && !['off', 'local', 'native', 'model', 'issue'].includes(input.composerPrediction as string)) throw new Error('composerPrediction 无效')
   if (input.chatPalette !== undefined && !(CHAT_PALETTES as readonly string[]).includes(input.chatPalette as string)) throw new Error('chatPalette 无效')
   if (input.skin !== undefined && !(SKINS as readonly string[]).includes(input.skin as string)) throw new Error('skin 无效')
   if (input.calmEffects !== undefined && typeof input.calmEffects !== 'boolean') throw new Error('calmEffects 必须是布尔值')
@@ -568,9 +569,10 @@ export function parseAutomationUpdate(value: unknown): AutomationUpdateInput {
 }
 
 export function parseAgents(value: unknown): Agent[] {
-  if (!Array.isArray(value) || value.length > 100) throw new Error('agents 必须是最多 100 项的数组')
+  const limitError = 'agents 必须是最多 100 项的数组（另可包含内置预测师）'
+  if (!Array.isArray(value) || value.length > 101) throw new Error(limitError)
   const ids = new Set<string>()
-  return value.map((item, index) => {
+  const agents = value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
     assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'maxConcurrentTasks', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'disabled', 'mutedPrototypes', 'attachedMcpServers', 'groupId'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
@@ -619,6 +621,8 @@ export function parseAgents(value: unknown): Agent[] {
       ...(groupId ? { groupId } : {})
     }
   })
+  if (agents.length > 100 && !ids.has(PREDICTION_AGENT_ID)) throw new Error(limitError)
+  return agents
 }
 
 /** agents:groups-save 的分组白名单校验（IPC 边界抛错版；手改文件的宽容清洗归 agent-groups.normalizeAgentGroups） */

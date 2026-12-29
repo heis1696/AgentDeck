@@ -384,6 +384,7 @@ export class ExecutionKernel {
   sessionChannel(router: SessionTurnRouter): BackendSessionEvents {
     const pick = (stamp?: BackendTurnStamp) => router.resolve(stamp)
     return {
+      openPromptPrediction: stamp => stamp ? pick(stamp)?.events.openPromptPrediction?.() : undefined,
       onEvent: (e, stamp) => { pick(stamp)?.events.onEvent(e) },
       onHeartbeat: (stamp) => { pick(stamp)?.events.onHeartbeat?.() },
       onTurnActivity: (detail, stamp) => { pick(stamp)?.events.onTurnActivity?.(detail) },

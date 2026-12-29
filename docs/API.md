@@ -980,16 +980,28 @@ interface PendingConsultBatch {
 
 ### 11.6 桌面对话预测
 
-`bridge.composerPrediction` 的契约见 `src/shared/composer-prediction.ts`。常规设置 `composerPrediction` 取 `off`、`local`（默认）或 `model`。旧 preload 没有此能力时沿用普通输入框。
+`bridge.composerPrediction` 为可选能力，契约见 `src/shared/composer-prediction.ts`。设置 → 常规 → 执行 → 对话预测。旧版 `model` 选择映射为独立预测师，旧分诊师外发授权不迁移。
+
+| 设置 | 实际来源 |
+| --- | --- |
+| `off` | 关闭，输入框不请求预测 |
+| `local` | 默认，仅由本地规则建议追问 |
+| `native` | Claude Code 使用启动时的输出流推送，Codex 使用单独的 App Server 请求。只有确认不支持且已单独允许兜底时才请求预测师 |
+| `model` | 系统引擎中的预测师 `ag_prediction`，通过独立 API 预设请求。支持固定思考档位和可选的风格补充 |
+| `issue` | 主任务本次运行记录的模型和可验证的 API 连接。无法确认的运行仅使用本地建议 |
 
 | 通道 | 输入及行为 |
 | --- | --- |
-| `composer-prediction:request` | 仅 `{ taskId, sourceRunId, requestId }`。主进程验证运行和最近可见回复，返回 `{ text, source: 'local' 或 'model' }` 或 `null` |
-| `composer-prediction:cancel` | 相同三字段精确取消原窗口的在途请求 |
-| `composer-prediction:policy` | `{ taskId }`。显示当前工作区、分诊师模型与接收地址、外发状态和短期版本 |
-| `composer-prediction:set-policy` | `{ taskId, revision, outbound }`。显式启用或撤销，工作区外发同意独立保存在用户数据目录的 `composer-prediction-policy` 下，接收方变更后需重新确认 |
+| `composer-prediction:request` | 仅 `{ taskId, sourceRunId, requestId }`。返回单条 `{ text, source }` 或 `null`。来源为 local、native、model 或 issue |
+| `composer-prediction:cancel` | 相同三字段，精确取消原窗口的请求。不会终止主任务 |
+| `composer-prediction:policy` | `{ taskId }`。返回工作区、模式、接收方、授权和短期确认版本。原生模式可另含 `fallback` 及本轮 `nativeNotice` |
+| `composer-prediction:set-policy` | `{ taskId, revision, outbound }`。仅原生模式可追加 `target: 'fallback'`，须使用兜底自己的版本。返回完整策略 |
 
-未同意时仅本地处理。模型从四类只读追问中选择。调用只含有限的可见回复与可辨认的用户输入，单段最多 640 字符，模型最多 48 个输出 token，响应上限 16 KiB，超时 2 秒。模型不接入工具和 CLI，不跟随重定向。没有可用候选时留空。Tab 写入可编辑草稿，Esc 忽略。采纳不会触发发送、审批、历史或施工档案写入。撤销同意不能收回已发送的内容，自由文本过滤不能识别所有秘密。
+主窗口主框架才可调用。工作区同意保存在用户数据目录的 `composer-prediction-policy`，区分原生、独立预测师、兜底和 Issue 主模型。预设、模型、接收地址或风格补充变化后重新核对。CLI 原生预测可使用其自身的会话上下文，可能产生额外费用。Claude 必须在启动进程前允许，回合结束后可等待迟到推送。Codex 仅在核实最新已结束回合后请求预测，官方 0.180.0 未实现该方法，按不可用处理。无候选、取消、请求失败或建议校验不通过均不会触发另一个模型。
+
+自定义模型以最近 128 条任务事件为读取上限，只选清洗过的可见文本。四条历史各最多 240 字符，最近用户输入最多 240 字符，最终回复最多 640 字符。请求独立、无工具、禁止重定向、响应上限 16 KiB、超时 2 秒。思考关闭时输出预算 48 token；显式思考时按协议使用额外预算。自由文本过滤不能保证识别所有秘密。撤销不能收回已经发出的内容。
+
+建议不写入对话和施工档案。输入、运行切换、菜单、输入法组合及待处理交互有优先权。Tab 写入可编辑草稿，Esc 忽略，不会自动发送或审批。实现与兼容边界见[设计记录](plan/composer-prediction.md)。
 
 ## 12. 统一监测器结构化事件与等待控制契约（M0–M7）
 

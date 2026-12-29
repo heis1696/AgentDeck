@@ -8,6 +8,7 @@ import { AGENT_THINKING_VALUES, BACKEND_IDS, CONCURRENCY_MAX, type AgentThinking
 import { isThinkingProtocolId } from '../shared/thinking'
 import { FORGE_AGENT_ID } from '../shared/forge'
 import { GIT_AGENT_ID } from '../shared/git-ui'
+import { isPredictionAgent, PREDICTION_AGENT_ID } from '../shared/composer-prediction'
 import { sharedPathKey } from '../shared/path-key'
 import { hasGlobalReplacement } from '../shared/team-evolution'
 import { isSystemAgent, TRIAGE_AGENT_ID } from '../shared/triage'
@@ -21,7 +22,7 @@ export interface Agent {
   backend: string
   /** 定位/头衔，如 领队、前端工程师 */
   role?: string
-  /** 系统提示词：人设、专长、做事方式 */
+  /** 执行 Agent 的人设，或预测师可选的预测风格补充。 */
   systemPrompt?: string
   /** 可驱使的队员（agent id 列表）——领队运行时可自行派发子任务 */
   subordinates?: string[]
@@ -60,6 +61,15 @@ export interface Agent {
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
 const THINKING_SET = new Set<string>(AGENT_THINKING_VALUES)
+const DEFAULT_PREDICTION_AGENT = {
+  id: PREDICTION_AGENT_ID,
+  name: '预测师',
+  backend: 'zcode',
+  thinking: 'off',
+  color: '#8b5cf6',
+  role: '对话预测',
+  note: '用于「独立预测 Agent」。每次生成一条可编辑建议，使用 API 预设单次请求，不能调用工具。'
+} satisfies Agent
 
 /** agent 思考协议设置合法性：'auto'、协议表 id、'custom:…' 自定义（内容宽松收，UI 侧用 parseThinkingLadder 校验） */
 function isThinkingProtocolValue(v: unknown): v is string {
@@ -79,6 +89,16 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
   const name = typeof raw.name === 'string' ? raw.name.trim() : ''
   const backend = typeof raw.backend === 'string' ? raw.backend.trim().toLowerCase() : ''
   if (!id || !name || !BACKEND_SET.has(backend)) return fallback ?? null
+  if (isPredictionAgent({ id })) {
+    return {
+      ...DEFAULT_PREDICTION_AGENT,
+      backend,
+      ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
+      ...(typeof raw.presetId === 'string' && raw.presetId.trim() ? { presetId: raw.presetId.trim() } : {}),
+      ...(typeof raw.systemPrompt === 'string' && raw.systemPrompt.trim() ? { systemPrompt: raw.systemPrompt.trim() } : {}),
+      thinking: raw.thinking && raw.thinking !== 'auto' && THINKING_SET.has(raw.thinking) ? raw.thinking : 'off'
+    }
+  }
   const subordinates = Array.isArray(raw.subordinates)
     ? [...new Set(raw.subordinates.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
     : undefined
@@ -174,7 +194,7 @@ export function normalizeAgents(values: unknown): Agent[] {
     else delete next.derivedFrom
     if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId
     else delete next.ownerLeaderId
-    // 系统内置引擎（锻造师/分诊师/Git 助手）不参与自定义分组： groupId 一律剥离
+    // 系统内置引擎不参与自定义分组：groupId 一律剥离
     if (isSystemAgent(agent)) delete next.groupId
     if (!derivedFrom) {
       delete next.workspaceKeys
@@ -221,7 +241,8 @@ export function defaultAgents(): Agent[] {
     // 分诊师：动态思考强度（auto）的难度评估引擎；规则由 thinking-triage 技能提供（thinking-triage.ts）
     { id: TRIAGE_AGENT_ID, name: '分诊师', backend: 'zcode', thinking: 'off', color: '#06b6d4', role: '分诊', note: '专职评估任务难度并分配思考强度——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；无需系统提示词（由 thinking-triage 技能提供）' },
     // Git 助手：内置 Git 工作台 AI Commit Message 等轻量推理引擎（git-ui/ai.ts）
-    { id: GIT_AGENT_ID, name: 'Git 助手', backend: 'zcode', thinking: 'off', color: '#10b981', role: 'Git 助手', note: '专职为内置 Git 工作台起草 Commit Message 等轻量推理——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；改我的平台/预设/模型即换 Git 助手引擎' }
+    { id: GIT_AGENT_ID, name: 'Git 助手', backend: 'zcode', thinking: 'off', color: '#10b981', role: 'Git 助手', note: '专职为内置 Git 工作台起草 Commit Message 等轻量推理——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；改我的平台/预设/模型即换 Git 助手引擎' },
+    { ...DEFAULT_PREDICTION_AGENT }
   ]
 }
 
@@ -243,7 +264,7 @@ export function loadAgents(): Agent[] {
   // 预置队员的默认配置由 defaultAgents() 充当影子存档（代码内置、不落盘、随版本更新）。
   // 这里不再启动时自动补缺：用户删除预置队员即真实消失，需要时从预置库按需添加或整队重置
   // （agents:defaults / agents:reset-defaults）；按 backend 补缺曾把改过平台的预置队员再补成同 id 两条。
-  // 系统 Agent（锻造师/分诊师/Git 助手）是功能引擎，按 id 补缺保持始终存在
+  // 系统 Agent 是功能引擎，按 id 补缺保持始终存在
   const haveIds = new Set(saved.map((a) => a.id))
   const missing = defaultAgents().filter((d) => isSystemAgent(d) && !haveIds.has(d.id))
   const merged = missing.length ? dedupeAgentNames([...saved, ...missing]) : dedupeAgentNames(saved)
@@ -257,6 +278,7 @@ export function loadAgents(): Agent[] {
 export function dedupeAgentNames(agents: Agent[]): Agent[] {
   const seen = new Map<string, number>()
   return agents.map((a) => {
+    if (isPredictionAgent(a)) return a
     const key = a.name.toLowerCase()
     const n = (seen.get(key) ?? 0) + 1
     seen.set(key, n)

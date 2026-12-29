@@ -2,6 +2,7 @@
 // from Electron. The same service is used by user, delegate, Goal and handoff
 // paths; the checks below focus on metadata, projection and replay behavior.
 import fs from 'node:fs'
+import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
 import { build } from 'esbuild'
@@ -49,6 +50,7 @@ try {
     const service = new TaskService({ store, issueStore })
 
     const user = service.create({ title: ' user ', prompt: ' work ', workdir: '' })
+    assert.throws(() => service.create({ title: 'predict', prompt: 'work', workdir: '', agentId: ' ag_prediction ' }), /系统内置 Agent/)
     check(user.issueId === `iss_${user.id}`, 'user creation assigns a stable Issue id')
     check(issueStore.get(user.issueId)?.taskId === user.id, 'user creation immediately projects an Issue')
     const runOnly = service.create({ title: 'run only', prompt: 'background', workdir: '', suppressIssue: true })
@@ -60,13 +62,16 @@ try {
     check(!runOnly.issueId && !issueStore.get(`iss_${runOnly.id}`), 'suppressIssue stays out of the Issue projection')
 
     const team = [
-      { id: 'lead', name: 'Lead', backend: 'fake', subordinates: ['worker'] },
-      { id: 'worker', name: 'Worker', backend: 'fake' }
+      { id: 'lead', name: 'Lead', backend: 'fake', subordinates: ['worker', 'ag_prediction'] },
+      { id: 'worker', name: 'Worker', backend: 'fake' },
+      { id: 'ag_prediction', name: '预测师', backend: 'fake' }
     ]
     const runner = new TaskRunner(store, new Map(), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }), () => {}, { send: () => {} })
     runner.attachTeam(() => team)
     runner.attachTaskService((input) => service.create(input, 'assignment'))
     const leader = service.create({ title: 'leader', prompt: 'delegate', workdir: '', backend: 'fake', agentId: 'lead' })
+    check(await runner.spawnDelegateChild(leader.id, { to: '预测师', prompt: 'inspect file' }) === null,
+      'the prediction agent cannot be dispatched even when a stale subordinate list references it')
     const child = await runner.spawnDelegateChild(leader.id, { to: 'Worker', prompt: 'inspect file', reason: 'parallel' })
     check(!!child?.issueId && issueStore.get(child.issueId)?.createdBy === 'agent', 'delegate child uses the service and receives an Issue projection')
     await runner.shutdown()

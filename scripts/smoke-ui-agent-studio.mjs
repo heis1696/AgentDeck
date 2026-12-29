@@ -133,7 +133,8 @@ const seedAgents = () => [
     model: 'sonnet-4.6',
     thinking: 'medium',
     color: '#8b5cf6'
-  }
+  },
+  { id: 'ag_prediction', name: '预测师', role: '对话预测', backend: 'zcode', thinking: 'off', color: '#8b5cf6' }
 ]
 
 let currentAgents = seedAgents()
@@ -162,7 +163,11 @@ api.agents.groupsSave = async (list) => {
   })
   return currentGroups.map((g) => ({ ...g }))
 }
-api.agents.models = async () => ({ source: 'catalog', default: 'gemini-2.5-pro', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] })
+let modelCatalogCalls = 0
+api.agents.models = async () => {
+  modelCatalogCalls++
+  return { source: 'catalog', default: 'gemini-2.5-pro', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] }
+}
 api.agents.reviews = async () => ({
   ok: true,
   summaries: {
@@ -211,8 +216,11 @@ api.agents.rollback = async (agentId, revId) => {
   return { ok: true, agents: currentAgents }
 }
 api.presets.list = async () => [{ id: 'p1', name: '智谱官方', baseURL: 'https://api.z.ai', apiKey: 'sk-test-9999', protocol: 'anthropic', createdAt: 1 }]
-api.presets.models = async () => ({ source: 'catalog', models: ['glm-5', 'glm-4.5-air'] })
-// —— 预置队员影子存档 mock：内置默认队伍只读，每次调用返回新对象（4 平台预置 + 3 系统引擎）——
+api.presets.models = async () => {
+  modelCatalogCalls++
+  return { source: 'catalog', models: ['glm-5', 'glm-4.5-air'] }
+}
+// —— 预置队员影子存档 mock：内置默认队伍只读，每次调用返回新对象（4 平台预置 + 4 系统引擎）——
 const defaultTeam = () => [
   { id: 'ag_zcode', name: 'ZetCode', backend: 'zcode', color: '#4f8cff', role: '领队', subordinates: ['ag_worker'] },
   { id: 'ag_claude', name: 'Claude', backend: 'claude', color: '#d97757', role: '工程师' },
@@ -220,7 +228,8 @@ const defaultTeam = () => [
   { id: 'ag_worker', name: 'Codex 预置', backend: 'dsh', color: '#0ea5e9', role: '全栈开发' },
   { id: 'ag_forge', name: '锻造师', backend: 'zcode', color: '#f59e0b', role: '锻造' },
   { id: 'ag_triage', name: '分诊师', backend: 'zcode', color: '#06b6d4', role: '分诊' },
-  { id: 'ag_git', name: 'Git 助手', backend: 'zcode', color: '#10b981', role: 'Git 助手' }
+  { id: 'ag_git', name: 'Git 助手', backend: 'zcode', color: '#10b981', role: 'Git 助手' },
+  { id: 'ag_prediction', name: '预测师', backend: 'zcode', color: '#8b5cf6', role: '对话预测', thinking: 'off' }
 ]
 let defaultsCalls = 0
 let resetDefaultsCalls = 0
@@ -411,6 +420,29 @@ try {
   assert.equal(host.querySelector('.as-mcp-section'), null, '系统引擎隐藏会话级 MCP 装配区')
   assert.equal(host.querySelector('.as-rel-columns'), null, '系统引擎隐藏协作关系配置')
   assert(host.querySelector('.as-system-callout'), '系统引擎展示专属技能说明卡')
+  await click(host.querySelector('.as-crumb button'))
+
+  const predictionCard = () => [...host.querySelectorAll('.tm-system-section .tm-card')]
+    .find((card) => card.querySelector('.tm-name').textContent === '预测师')
+  const getField = (name) => [...host.querySelectorAll('.as-main .as-field')]
+    .find((field) => field.querySelector('.as-field-label').textContent === name)?.querySelector('select, input, textarea')
+  const beforePrediction = modelCatalogCalls
+  await click(predictionCard().querySelector('.tm-acts button'))
+  assert.equal(host.querySelectorAll('.as-main .as-card').length, 1, '预测师使用专用设置卡')
+  assert.match(host.querySelector('#prediction-style-hint').textContent, /随预测请求发送。请勿填写敏感信息/)
+  assert.equal(host.querySelector('.as-mcp-section, .as-rel-columns, .as-card-tools'), null)
+  assert.equal(getField('思考强度').querySelector('option[value="auto"]'), null)
+  assert(!host.querySelector('.as-topbar-actions').textContent.includes('导出'))
+  await select(getField('后端'), 'opencode')
+  await select(getField('API 预设'), 'p1')
+  await fill(getField('模型'), 'example-fast')
+  await select(getField('思考强度'), 'low')
+  await fill(getField('预测提示词补充'), '保留中英文混排')
+  await click(host.querySelector('.as-topbar-actions .primary'))
+  await click(predictionCard().querySelector('.tm-acts button'))
+  assert.deepEqual(['后端', 'API 预设', '模型', '思考强度', '预测提示词补充'].map((name) => getField(name).value),
+    ['opencode', 'p1', 'example-fast', 'low', '保留中英文混排'], '预测师配置保存后可重新打开')
+  assert.equal(modelCatalogCalls, beforePrediction, '预测师配置不主动请求模型目录')
   await click(host.querySelector('.as-crumb button'))
 
   // 6. 删除 Agent 级联清理其他 Agent 的 subordinates 与 consultants 引用
@@ -674,7 +706,7 @@ try {
   assert(resetDialog, '重置弹出现有危险确认框')
   assert.equal(resetDialog.getAttribute('aria-label'), '重置为默认队伍？', '确认框标题为「重置为默认队伍？」')
   assert.equal(resetDialog.querySelector('.btn.danger')?.textContent.trim(), '重置', '确认按钮文字为「重置」')
-  assert(resetDialog.textContent.includes('名单将整体换回内置默认队伍（7 个），以下 1 个队员会被移除：'), '确认框正文列出 N=7 与 M=1')
+  assert(resetDialog.textContent.includes('名单将整体换回内置默认队伍（8 个），以下 1 个队员会被移除：'), '确认框正文列出 N=8 与 M=1')
   assert(resetDialog.textContent.includes('Codex 副本'), '确认框列出将被移除的队员名字')
   assert(resetDialog.textContent.includes('agent-backups'), '确认框提示自动备份到 agent-backups')
   // 确认框打开期间重置入口被保存锁挡住：再点一次不会叠加第二个确认框
@@ -707,7 +739,7 @@ try {
   assert.deepEqual([...resetDefaultsArgs.at(-1)].sort(), rosterIdsAtConfirm, '确认后把名单 id 快照随请求发给主进程')
   assert.deepEqual(
     [...currentAgents.map((a) => a.id)].sort(),
-    ['ag_claude', 'ag_forge', 'ag_git', 'ag_lead', 'ag_triage', 'ag_worker', 'ag_zcode'],
+    ['ag_claude', 'ag_forge', 'ag_git', 'ag_lead', 'ag_prediction', 'ag_triage', 'ag_worker', 'ag_zcode'],
     '重置成功后名单整体换回默认队伍'
   )
   assert(
@@ -729,7 +761,7 @@ try {
   await click(resetDialog.querySelector('.btn.danger'))
   assert.equal(resetDefaultsCalls, 4, 'M = 0 失败演练同样发出请求')
   assert.deepEqual(rosterNames(), rosterAfterReset, 'M = 0 失败演练后界面上的名单不变')
-  assert.equal(currentAgents.length, 7, 'M = 0 失败演练后名单仍为默认队伍')
+  assert.equal(currentAgents.length, 8, 'M = 0 失败演练后名单仍为默认队伍')
   resetDefaultsResult = null
   assert.equal(defaultsCalls, defaultsCallsBaseline, '添加与重置全程不重复请求默认队伍（仅挂载时加载）')
 

@@ -25,7 +25,7 @@ export class TaskFinalizer {
    * the storage transaction. A stale finalizer therefore cannot finish, or
    * even relabel, a newer Run on the same compatibility Task.
    */
-  async finalizeDone(taskId: string, directResult?: string, expected?: TaskExpectation) {
+  async finalizeDone(taskId: string, directResult?: string, expected?: TaskExpectation, prediction?: (task: Task) => Task['predictionRunModel']) {
     const task = this.store.get(taskId)
     if (!task || task.status !== 'running') return
     const running: TaskExpectation = expected ?? {
@@ -101,7 +101,10 @@ export class TaskFinalizer {
       }
       return
     }
-    this.store.updateIf(taskId, running, { status: 'done', endedAt: Date.now(), ...derived })
+    this.store.updateIf(taskId, running, {
+      status: 'done', endedAt: Date.now(), ...derived,
+      ...(prediction ? { predictionRunModel: prediction(current) } : {})
+    })
     this.pushTask(taskId)
     await this.onTerminal?.(taskId, 'done')
   }

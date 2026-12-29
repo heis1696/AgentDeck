@@ -585,8 +585,8 @@ export class ChildSpawner {
     const workspaceKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
     const subs = (me?.subordinates ?? [])
       .map((id) => team.find((a) => a.id === id))
-      .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
-    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs) ?? []
+      .filter((a): a is AgentLike => !!a && !isSystemAgent(a) && isSubordinateActiveForLeader(me, a, workspaceKey))
+    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
     if (extraSubs.length) subs.push(...extraSubs)
     let target =
       subs.find((a) => a.name.toLowerCase() === call.to.toLowerCase()) ??
@@ -1337,10 +1337,10 @@ export class ChildSpawner {
     const me = team.find((agent) => agent.id === task.agentId)
     const subs = (me?.subordinates ?? [])
       .map((id) => team.find((agent) => agent.id === id))
-      .filter((agent): agent is AgentLike => !!agent && isSubordinateActiveForLeader(me, agent, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
-    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs) ?? []
+      .filter((agent): agent is AgentLike => !!agent && !isSystemAgent(agent) && isSubordinateActiveForLeader(me, agent, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
+    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
     if (extraSubs.length) subs.push(...extraSubs)
-    let target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())
+    const target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())
       ?? subs.find((agent) => agent.backend.toLowerCase() === call.to.toLowerCase())
     if (!target) { this.note(taskId, `⚠ 未找到可调查队员 "${call.to}"，跳过`, expected); return null }
     const { inherited } = this.ports.ancestorBudget(taskId)

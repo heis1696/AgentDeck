@@ -38,6 +38,8 @@ import type { InnerCouncilService } from './inner-council'
 import type { ConsultService } from './consult-service'
 import { mergeIssueBorrowedSubordinates, type BorrowService } from './borrow-service'
 import { isOfficeTask } from './agent-sessions'
+import { PredictionRunModels } from './composer-prediction/run-model'
+import type { ApiPreset } from './presets'
 import { findHandoffSuccessor } from './handoff'
 import type { ChildReviewPorts } from './child-review'
 import { inspectLargeRepoHint, reportCopyRelPath, resolveRepositoryRoot, writeReportCopy, type GitRepositoryProbeResult } from './git'
@@ -111,15 +113,6 @@ export type { GitRepositoryProbeCacheEvent } from './execution/git-probe-cache'
 
 export { RECONCILE_OLD_SPAWN_TIMEOUT_MS, setReconcileOldSpawnTimeoutForTest } from './runner/dispatch-reconcile'
 export { resolveStaticThinking } from './runner/thinking'
-
-/** API 预设（主进程 presets.ts 的 ApiPreset 的运行时子集，避免环依赖） */
-interface PresetLike {
-  id: string
-  name: string
-  baseURL: string
-  apiKey: string
-  protocol?: 'anthropic' | 'openai'
-}
 
 /** 阶段接力处理器：主进程接 createTask（同 issue 新 run、新会话硬切） */
 export type ContinueHandler = (input: import('./task-service').HandoffTaskCreateInput) => unknown
@@ -1383,7 +1376,8 @@ export class TaskRunner {
 
   /** 回合成功后的收尾：取最终结果 + git 快照 + 用量聚合 + 状态落盘 */
   private async finalizeDone(taskId: string, directResult: string | undefined, claim: RunClaim) {
-    await this.finalizer.finalizeDone(taskId, directResult, runCondition(claim))
+    await this.finalizer.finalizeDone(taskId, directResult, runCondition(claim),
+      task => this.predictionRunModels.forCompletion(task, this.kernel.sessionOf(taskId), claim))
   }
 
   /** 失败落库：原始错误 + 分类解读（P1）。
@@ -1693,9 +1687,10 @@ export class TaskRunner {
     )
   }
 
-  private getPresets: (() => PresetLike[]) | null = null
+  private readonly predictionRunModels = new PredictionRunModels()
+  private getPresets: (() => ApiPreset[]) | null = null
   /** API 预设提供者（agent 引用的连接覆盖） */
-  attachPresets(getPresets: () => PresetLike[]) {
+  attachPresets(getPresets: () => ApiPreset[]) {
     this.getPresets = getPresets
   }
 
@@ -2004,13 +1999,11 @@ export class TaskRunner {
 
   /** agent 引用的 API 预设 → 会话连接覆盖（预设 + 模型须同时具备） */
   private resolveConnection(agentId?: string, override?: { model?: string; presetId?: string }) {
-    if (override?.model && override?.presetId) {
-      const preset = this.getPresets?.().find((p) => p.id === override.presetId)
-      return preset ? { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey, protocol: preset.protocol } : undefined
-    }
-    const me = (this.getTeam?.() ?? []).find((a) => a.id === agentId)
-    const preset = me?.presetId ? this.getPresets?.().find((p) => p.id === me.presetId) : undefined
-    return me?.model && preset ? { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey, protocol: preset.protocol } : undefined
+    const overrideId = override?.model ? override.presetId : undefined
+    const me = overrideId ? undefined : this.getTeam?.().find((a) => a.id === agentId)
+    const presetId = overrideId || (me?.model ? me.presetId : undefined)
+    const preset = presetId ? this.getPresets?.().find((p) => p.id === presetId) : undefined
+    return preset ? { preset, connection: { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey, protocol: preset.protocol } } : undefined
   }
 
   private newRunId(taskId: string) {
@@ -2618,16 +2611,20 @@ export class TaskRunner {
       const expired = await timeout
       throw new Error(expired.error || '回合超时')
     }
-    return this.executor.start(
-      () => backend.start({
+    let observation: ReturnType<PredictionRunModels['observe']>
+    const session = await this.executor.start(() => {
+      const model = task.council?.model ?? me?.model
+      const resolved = this.resolveConnection(task.agentId, task.council)
+      observation = this.predictionRunModels.observe(task, me, backend.id, model, resolved?.preset, launch.thinking, claim, turn.stamp, launch.events)
+      return backend.start({
         idleTimeoutMs: this.backendIdleBudgetMs(taskId),
         prompt: launch.prompt,
         workdir: this.store.backendCwd(launch.cwdTask, backend.resumeRequiresSameCwd),
         mode: this.opts().mode,
-        model: task.council?.model ?? me?.model,
+        model,
         thinking: launch.thinking,
         thinkingProtocol: me?.thinkingProtocol,
-        connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
+        connection: resolved?.connection,
         ...(launch.systemPrompt ? { systemPrompt: launch.systemPrompt } : {}),
         ...(launch.mcpEndpoint ? { mcpEndpoint: launch.mcpEndpoint } : {}),
         ...(launch.extraMcpServers ? { extraMcpServers: launch.extraMcpServers } : {}),
@@ -2635,13 +2632,16 @@ export class TaskRunner {
         resumeSessionId: launch.resumeSessionId,
         ...(launch.forkFromSessionId ? { forkFromSessionId: launch.forkFromSessionId } : {}),
         turn: turn.stamp,
-        events: launch.events
-      }),
+        events: observation?.events ?? launch.events
+      })
+    },
       timeout,
       () => !this.shuttingDown && this.isCurrentRun(claim)
         && this.lifecycle(taskId).accepts(turn.token) && this.meetingGuardAllows(task),
       `${taskId}:${claim.runId}`
     )
+    observation?.remember(session)
+    return session
   }
 
   /** 会话先持久绑定到本运行，成功后才装入内存；绑定不上就关掉它并返回 false */
@@ -2854,6 +2854,7 @@ export class TaskRunner {
       }
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
+      this.predictionRunModels.beginSend(session, claim, turn.stamp, effectiveTurnOpts?.thinking)
       void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
         // 只有这一回合自己的失败才作废它；迟到的 reject 不得连累后继回合
         router.abandonTurn(turn.stamp.id)
@@ -3568,10 +3569,7 @@ export class TaskRunner {
       this.note(taskId, '🗜 正在压缩会话上下文…', captured)
       const me = this.resolveHostContext(task, backend).me
       const model = task.council?.model ?? me?.model
-      const connection = this.resolveConnection(
-        task.agentId,
-        task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined
-      )
+      const connection = this.resolveConnection(task.agentId, task.council)?.connection
       let res: { ok: boolean; error?: string; contextUsage?: ContextUsagePatch }
       if (canLiveCompact && liveSession?.compact) {
         try {

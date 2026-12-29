@@ -14,9 +14,20 @@ export function predictionEndpoint(preset: ApiPreset) {
 }
 
 export async function askPredictionModel(preset: ApiPreset, endpoint: NonNullable<ReturnType<typeof predictionEndpoint>>,
-  model: string, content: string, signal: AbortSignal, transport?: typeof fetch): Promise<string | null> {
+  model: string, content: string, signal: AbortSignal, transport?: typeof fetch, thinking?: import('../../shared/types').AgentThinking): Promise<string | null> {
   const draft = buildChatRequest({ ...preset, baseURL: endpoint.base.href }, [{ role: 'user', content }], model, 48)
   const body = { ...JSON.parse(draft.body), max_tokens: 48, stream: false }
+  if (thinking && thinking !== 'off' && thinking !== 'auto') {
+    const effort = thinking === 'low' || thinking === 'medium' ? thinking : 'high'
+    if (draft.protocol === 'openai') {
+      body.reasoning_effort = effort
+      delete body.max_tokens
+      body.max_completion_tokens = 512
+    } else {
+      body.thinking = { type: 'enabled', budget_tokens: 1024 }
+      body.max_tokens = 1152
+    }
+  }
   if (draft.protocol === 'openai') delete draft.headers['x-api-key']
   else delete draft.headers.authorization
   const { hostname } = endpoint.base

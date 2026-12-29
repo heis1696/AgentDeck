@@ -27,6 +27,7 @@ export async function beginFollowUpRun(
     phaseIndex: task.phaseIndex
   }, runId, owner, {
     startedAt: Date.now(),
+    ...(task.predictionRunModel ? { predictionRunModel: undefined } : {}),
     ...(!task.delegationTransport ? { delegationTransport: hostCtx.transport } : {}),
     // A follow-up on the same compatibility Task is still a new Goal
     // phase. Advance the phase index so maxRuns/runCount account for

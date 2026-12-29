@@ -137,7 +137,7 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'general', label: '减少视效', keywords: '动画 极光 流光 性能 effects', target: '减少视效（停用极光流动与运行中流光）' },
   { section: 'general', label: '界面字号', keywords: '字体 大小 font', target: '界面字号' },
   { section: 'general', label: '聊天渲染配色', keywords: '颜色 色彩 palette', target: '聊天渲染配色' },
-  { section: 'general', label: '对话预测', keywords: '输入 追问 本地建议 模型预测 外发 prediction', target: '对话预测' },
+  { section: 'general', label: '对话预测', keywords: '输入 追问 关闭 本地建议 默认 原生预测 推荐 独立预测 Agent 预测师 Issue 主模型 模型预测 外发 prediction', target: '对话预测' },
   { section: 'general', label: '并发任务数', keywords: '执行 concurrency', target: '并发任务数' },
   { section: 'general', label: '委派队员并发数', keywords: '执行 子任务 worker', target: '委派队员并发数' },
   { section: 'general', label: '权限模式', keywords: '执行 权限 mode', target: '权限模式' },
@@ -259,6 +259,16 @@ function GeneralSection() {
   }
   if (!settings && error) return <SettingsState loading={false} error={error} onRetry={() => { void refresh() }} />
   if (!settings) return <EmptyState title="设置加载中" />
+  const predictionMode: PredictionMode = (['off', 'local', 'native', 'model', 'issue'].includes(settings.composerPrediction ?? '')
+    ? settings.composerPrediction
+    : 'local') as PredictionMode
+  const predictionHint: Record<PredictionMode, string> = {
+    off: '已关闭对话预测，不会生成本地建议或发起外部请求。',
+    local: '本地建议只分析当前任务状态和可见回复。每个工作区需单独同意外发，切换为远程来源后可开启外发。',
+    native: '使用 Claude Code 或 Codex 原生建议。没有合适的建议时留空。每个工作区需单独同意外发。模型不可用时只提供本地建议。',
+    model: '使用系统内置「预测师」独立预测 Agent 生成单条可编辑建议（不调用工具）。每个工作区需单独同意外发。模型不可用时只提供本地建议。',
+    issue: '使用当前 Issue 主模型本轮可验证的实际绑定生成建议（不调用工具）。每个工作区需单独同意外发。模型不可用时只提供本地建议。'
+  }
   return (
     <div className="settings-stack">
       <section className="settings-card">
@@ -340,14 +350,16 @@ function GeneralSection() {
         <p className="hint">管理任务并发、权限和完成通知。</p>
         <MenuField
           label="对话预测"
-          value={settings.composerPrediction ?? 'local'}
+          value={predictionMode}
           items={[
             { value: 'off', label: '关闭' },
-            { value: 'local', label: '本地建议' },
-            { value: 'model', label: '模型预测' }
+            { value: 'local', label: '本地建议', hint: '默认' },
+            { value: 'native', label: '原生预测', hint: '推荐' },
+            { value: 'model', label: '独立预测 Agent' },
+            { value: 'issue', label: 'Issue 主模型' }
           ]}
           onChange={(value) => save({ composerPrediction: value as PredictionMode })}
-          hint={<span className="hint">本地建议只分析当前任务状态和可见回复。模型预测的外发权限需在任务输入区按工作区单独开启。</span>}
+          hint={<span className="hint">{predictionHint[predictionMode]}</span>}
         />
         <RangeField
           label="并发任务数"

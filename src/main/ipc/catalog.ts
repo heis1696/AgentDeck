@@ -12,6 +12,7 @@ import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
 import { mergeAgentBundle, parseAgentBundle, serializeAgentBundle, type AgentBundle } from '../agent-bundle'
 import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from '../../shared/agent-bundle'
+import { isPredictionAgent } from '../../shared/composer-prediction'
 import type { AgentDraft } from '../../shared/forge'
 import { deriveWorkspaceKeySync } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
@@ -147,6 +148,8 @@ export function registerCatalogIpc(ctx: IpcContext) {
   ipcMain.handle('agents:list', () => ctx.agents)
   ipcMain.handle('agents:save', (_e, list: unknown) => {
     let parsed = parseAgents(list).filter((agent) => ctx.backends.has(agent.backend))
+    const prediction = ctx.agents.find(isPredictionAgent)
+    if (prediction && !parsed.some(isPredictionAgent)) parsed.push(prediction)
     // 分组能力启用时清理指向已删分组的 groupId（引用一致性；纯 groupId 变动不计入修订记录——changed 判断不含 groupId）
     if (ctx.agentGroups !== undefined) {
       const validGroupIds = new Set(ctx.agentGroups.map((group) => group.id))
@@ -307,12 +310,12 @@ export function registerCatalogIpc(ctx: IpcContext) {
       return { ok: false, error: `读取失败：${err instanceof Error ? err.message : String(err)}` }
     }
   })
-  // subagent Markdown 导出：另存对话框 → 写盘（系统内置 Agent 无人设，不参与导出）
+  // subagent Markdown 导出：另存对话框 → 写盘（系统内置 Agent 不参与导出）
   ipcMain.handle('agents:export-md', async (_e, agentId: unknown) => {
     const id = typeof agentId === 'string' ? agentId.trim() : ''
     const agent = ctx.agents.find((a) => a.id === id)
     if (!agent) return { ok: false, error: '目标 Agent 不存在' }
-    if (isSystemAgent(agent)) return { ok: false, error: '系统内置 Agent（锻造师/分诊师）无人设，无可导出' }
+    if (isSystemAgent(agent)) return { ok: false, error: '系统内置 Agent 不支持导出为 Markdown' }
     const safeName = agent.name.replace(/[\\/:*?"<>|]/g, '_')
     const picked = await dialog.showSaveDialog({ defaultPath: `${safeName}.md`, filters: [{ name: 'Markdown', extensions: ['md'] }] })
     if (picked.canceled || !picked.filePath) return { ok: false, error: '已取消导出' }
@@ -340,7 +343,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
     if (picked.canceled || !picked.filePath) return { ok: false, error: '已取消导出', cancelled: true }
     try {
       fs.writeFileSync(picked.filePath, bundleText(), 'utf8')
-      return { ok: true, path: picked.filePath, agentCount: ctx.agents.length, groupCount: ctx.agentGroups?.length ?? 0 }
+      return { ok: true, path: picked.filePath, agentCount: ctx.agents.filter((agent) => !isPredictionAgent(agent)).length, groupCount: ctx.agentGroups?.length ?? 0 }
     } catch (err) {
       return { ok: false, error: `写入失败：${err instanceof Error ? err.message : String(err)}` }
     }
@@ -404,8 +407,10 @@ export function registerCatalogIpc(ctx: IpcContext) {
     let backupPath: string
     try {
       backupPath = writeBackupExclusive(path.join(app.getPath('userData'), 'agent-backups'), 'before-reset', bundleText())
-      recordUserRevisions(defaultAgents(), '重置为默认队伍')
-      ctx.agents = saveAgents(defaultAgents())
+      const prediction = ctx.agents.find(isPredictionAgent)
+      const defaults = defaultAgents().map((agent) => prediction && isPredictionAgent(agent) ? prediction : agent)
+      recordUserRevisions(defaults, '重置为默认队伍')
+      ctx.agents = saveAgents(defaults)
     } catch (err) {
       return { ok: false, error: `重置失败：${err instanceof Error ? err.message : String(err)}` }
     }

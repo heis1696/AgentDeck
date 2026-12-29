@@ -18,6 +18,7 @@ import type { BackendRuntimeHint } from '../../shared/runtime-status'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation, TaskStore } from '../store'
 import { classifyRelayTool, createRelayToolObserver, findRelayAction, reserveRelayAction, verifyRelayAction } from '../relay-actions'
+import { openPredictionReceiver } from '../composer-prediction/inbox'
 import { createCheckpointEditObserver } from '../checkpoint-code-observer'
 import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest, TurnMonitorController, TurnMonitorRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
@@ -278,6 +279,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       deps.revoke(batcher)
     })
     return {
+      openPromptPrediction: () => durableActive() && !terminalStarted
+        ? openPredictionReceiver(deps.relayStore, deps.taskOf(taskId), stamp.id) : undefined,
       onEvent: (incoming: RunnerEvent) => {
         // Legacy zcode, dsh ACP, and OpenCode CLI fallback text events are
         // durable by contract. Explicit provider live markers stay live, but

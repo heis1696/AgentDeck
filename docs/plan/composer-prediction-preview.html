@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 对话预测</title>
+<style>
+*{box-sizing:border-box}:root{color-scheme:light dark;--bg:#f3f5f9;--panel:#fff;--ink:#202736;--dim:#616e82;--line:#dfe4ee;--accent:#465aca;--tint:#edf0ff}
+@media(prefers-color-scheme:dark){:root{--bg:#101217;--panel:#171a21;--ink:#e9ebf1;--dim:#a4abba;--line:#323745;--accent:#a0b0ff;--tint:#222842}}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(674px,94%);margin:26px auto}section{padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:14px 0;overflow-wrap:anywhere}
+header,footer,nav,label{display:flex;gap:8px;flex-wrap:wrap;align-items:center}header b{font-size:15px;margin-right:auto}p{margin:7px 0}small,summary{font-size:12px;color:var(--dim)}
+button,select,kbd,textarea,input{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:4px 9px;max-width:100%}
+button,summary{cursor:pointer}button:hover,.active{color:var(--accent);background:var(--tint);border-color:transparent}label{padding:6px 0}label span{flex:0 0 90px}label select,label input{flex:1;min-width:120px}
+kbd{padding:0 5px;border-radius:4px;font-size:11px}textarea{width:100%;resize:vertical;padding:8px}footer{justify-content:flex-end}
+nav span{flex:1 1 180px;color:var(--dim)}nav{margin:6px 0;padding:7px;background:var(--tint);border-radius:7px}
+details{padding:9px;border:1px solid var(--line);border-radius:7px;margin-bottom:8px}
+</style>
+<main>
+<small>设置 / 常规 / 执行</small>
+<section><header><b>对话预测</b><select aria-label="预测来源"><option>关闭</option><option>本地建议</option><option selected>原生预测</option><option>独立预测 Agent</option><option>Issue 主模型</option></select></header>
+<p>使用 Claude Code 或 Codex 原生建议。没有合适的建议时留空。</p><small>每个工作区需单独同意外发。模型不可用时只提供本地建议。</small></section>
+<small>Agent / 系统内置</small>
+<section><header><b>预测师</b><small>对话预测</small></header>
+<p>用于「独立预测 Agent」。每次只生成一条可编辑建议，不能调用工具。</p>
+<label><span>后端</span><select><option>沿用现有后端选择</option></select></label>
+<label><span>API 预设</span><select><option>示例预设</option></select></label>
+<label><span>模型</span><input value="example-fast"></label>
+<label><span>思考强度</span><select><option>关</option><option>低</option></select></label>
+<label>预测提示词补充</label><textarea rows="2" placeholder="例如，保留我常用的中英文混排，优先简短口语。"></textarea>
+<small>仅向已同意的预测模型发送此补充。请勿填写敏感信息。</small></section>
+<small>Issue / 追问输入框</small>
+<section><details open><summary>原生预测 · 当前工作区</summary><p>示例项目 → Claude Code · 当前 CLI 会话</p><small>CLI 可使用自身会话上下文，可能产生额外费用。允许后从下次适用的回合起生效。</small><footer><button>允许原生预测</button></footer><p>原生能力不可用时</p><small>独立预测师 · example-fast · api.example.org，将发送少量可见对话，可能产生费用。</small><footer><button>允许预测师兜底</button></footer></details>
+<textarea aria-label="追问" rows="2" placeholder="继续对话…"></textarea>
+<nav><small>原生建议</small><span>截个图我看看</span><small><kbd>Tab</kbd> 采纳　<kbd>Esc</kbd> 忽略</small></nav>
+</section></main></html>

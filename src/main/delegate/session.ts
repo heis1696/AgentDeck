@@ -7,6 +7,7 @@ import type { PendingChildSummary } from '../prompts'
 import { branchHead, currentBranch, isGitRepo, sameWorktreePath } from '../git'
 import { escapeProtocolLiterals } from '../execution/feedback-budget'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import { isSystemAgent } from '../../shared/triage'
 import type { DelegateCall, AgentLike } from '../collab-types'
 import { stripDelegates, parseRoundNotes, stripRoundNotes, stripReviews } from './protocol'
 import { MAX_TOTAL_ROUNDS, MAX_DEPTH } from './limits'
@@ -63,8 +64,8 @@ export async function createDelegationSession(
   const me = team.find((a) => a.id === task.agentId)
   const subs = (me?.subordinates ?? [])
     .map((id) => team.find((a) => a.id === id))
-    .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
-  const extraSubs = ctx.getExtraSubordinates?.(task, me, subs) ?? []
+    .filter((a): a is AgentLike => !!a && !isSystemAgent(a) && isSubordinateActiveForLeader(me, a, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)))
+  const extraSubs = ctx.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
   if (extraSubs.length) subs.push(...extraSubs)
 
   const note = (text: string) => {

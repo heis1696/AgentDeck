@@ -353,6 +353,7 @@ export function createCodexBackend(): AgentBackend {
   return {
     id: 'codex',
     label: 'Codex',
+    promptPrediction: 'request',
     thinkingSwitchMode: 'per-turn',
     systemPromptMode: 'native',
     delegationTransport: 'mcp',

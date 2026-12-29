@@ -35,12 +35,20 @@
 .chat-composer .composer-prediction-policy {
   border: 1px solid var(--border);
   color: var(--text-dim);
+  margin-block-end: var(--space-2);
 }
 
 .chat-composer .composer-prediction-policy summary {
   cursor: pointer;
   color: var(--text);
   font-weight: var(--weight-medium);
+}
+
+.chat-composer .composer-prediction-summary-state {
+  display: inline;
+  margin-inline-start: var(--space-2);
+  color: var(--text-faint);
+  font-weight: var(--weight-regular);
 }
 
 .chat-composer .composer-prediction-recipient,
@@ -52,11 +60,47 @@
   display: block;
 }
 
+.chat-composer .composer-prediction-policy summary .composer-prediction-summary-state {
+  display: inline;
+}
+
+.chat-composer .composer-prediction-notice {
+  margin-block-start: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.chat-composer .composer-prediction-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-block-start: var(--space-1);
+}
+
+.chat-composer .composer-prediction-fallback {
+  margin-block-start: var(--space-2);
+  padding-block-start: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.chat-composer .composer-prediction-fallback-title {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.chat-composer .composer-prediction-status {
+  margin-block-start: var(--space-1);
+  color: var(--status-failed-fg);
+}
+
 .chat-composer .composer-prediction-suggestion {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-1) var(--space-2);
+  margin-block-start: var(--space-1);
   background: var(--bg-hover);
   color: var(--text-dim);
 }
@@ -64,7 +108,7 @@
 .chat-composer .composer-prediction-suggestion > span {
   flex: 1 1 calc(var(--space-8) * 4);
   min-width: 0;
-  color: var(--text);
+  color: var(--text-dim);
 }
 
 .chat-composer .composer-prediction-suggestion kbd {

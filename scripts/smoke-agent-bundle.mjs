@@ -45,6 +45,7 @@ const ok = (cond, label) => {
 try {
   const { serializeAgentBundle, parseAgentBundle, mergeAgentBundle } = await load('src/main/agent-bundle.ts', 'bundle.cjs')
   const { registerCatalogIpc } = await load('src/main/ipc/catalog.ts', 'catalog.cjs')
+  const { loadAgents, defaultAgents } = await load('src/main/agents.ts', 'agents.cjs')
 
   const groups = [{ id: 'grp_a', name: '前端组', color: '#112233', description: '界面', order: 0, createdAt: 1 }]
   const presets = [
@@ -141,6 +142,52 @@ try {
   assert.deepEqual(events, ['groups', 'agents'])
   assert.deepEqual(revisions, ['ag_dev'])
   ok(!call('agents:import-all-apply', preview.token).ok, 'token 只能用一次')
+
+  console.log('[5] 预测师独立配置与旧名册迁移')
+  const predictionId = 'ag_prediction'
+  const predictionFrom = (list) => list.find((agent) => agent.id === predictionId)
+  const defaultPrediction = predictionFrom(defaultAgents())
+  const triage = { id: 'ag_triage', name: '分诊师', backend: 'codex', model: 'triage', presetId: 'pre_1', color: '#06b6d4' }
+  const legacyRoster = [...defaultAgents().filter((agent) => agent.id === 'ag_forge' || agent.id === 'ag_git'), triage,
+    ...Array.from({ length: 97 }, (_, i) => ({ id: `ag_legacy_${i}`, name: i ? `旧队员 ${i}` : '预测师', backend: 'codex', color: '#001122' }))]
+  const legacyText = JSON.stringify(legacyRoster)
+  const rosterFile = path.join(dir, 'agents.json')
+  fs.writeFileSync(rosterFile, legacyText, 'utf8')
+  ctx.agents = loadAgents()
+  assert.deepEqual(ctx.agents.slice(0, -1), legacyRoster)
+  assert.equal(fs.readFileSync(rosterFile, 'utf8'), legacyText)
+  assert.deepEqual(predictionFrom(ctx.agents), defaultPrediction)
+  assert(!defaultPrediction.presetId && !defaultPrediction.model && !defaultPrediction.systemPrompt)
+  assert.throws(() => call('agents:save', [...legacyRoster, { ...legacyRoster.at(-1), id: 'ag_over_limit' }]), /最多 100 项/)
+
+  const workerId = legacyRoster.at(-1).id
+  const style = '保留中英文混排'
+  const updatedPrediction = { ...defaultPrediction, backend: 'pi', presetId: 'pre_2', model: 'example-fast', thinking: 'low', systemPrompt: style }
+  const saved = call('agents:save', ctx.agents.map((agent) => {
+    if (agent.id === predictionId) return { ...updatedPrediction, derivedFrom: workerId, groupId: 'grp_a', subordinates: [workerId], attachedMcpServers: ['fs'] }
+    if (agent.id === workerId) return { ...agent, derivedFrom: predictionId, subordinates: [predictionId], consultants: [predictionId] }
+    return agent
+  }))
+  assert.deepEqual(predictionFrom(saved), updatedPrediction)
+  assert.deepEqual(saved.find((agent) => agent.id === workerId), legacyRoster.at(-1))
+  assert.deepEqual(saved.find((agent) => agent.id === triage.id), triage)
+  assert.deepEqual(predictionFrom(loadAgents()), updatedPrediction)
+  assert.deepEqual(predictionFrom(call('agents:save', saved.filter((agent) => agent.id !== predictionId))), updatedPrediction)
+  const invalidThinking = call('agents:save', ctx.agents.map((agent) => agent.id === predictionId ? { ...agent, thinking: 'auto' } : agent))
+  assert.equal(predictionFrom(invalidThinking).thinking, 'off')
+
+  assert.equal((await call('agents:export-md', predictionId)).ok, false)
+  const rosterExport = await call('agents:export-all')
+  assert.equal(rosterExport.agentCount, 100)
+  const rosterExportText = fs.readFileSync(env.savePath, 'utf8')
+  assert(!rosterExportText.includes(predictionId) && !rosterExportText.includes(style) && !rosterExportText.includes('pre_2'))
+  const injection = parseAgentBundle(JSON.stringify({ ...JSON.parse(rosterExportText), agents: [updatedPrediction, triage] }))
+  assert.ok(injection.ok)
+  assert.deepEqual(injection.bundle.agents, [triage])
+  const reset = call('agents:reset-defaults', ctx.agents.map((agent) => agent.id))
+  assert.ok(reset.ok)
+  assert.deepEqual(predictionFrom(reset.agents), { ...updatedPrediction, thinking: 'off' })
+  ok(true, '满额旧名册无损补齐，预测师可独立保存，按 ID 隔离团队关系与导出')
 
   console.log('\nAGENT BUNDLE SMOKE PASSED')
 } finally {

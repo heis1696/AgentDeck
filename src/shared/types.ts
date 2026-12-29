@@ -801,6 +801,7 @@ export interface Task extends RelayTaskFields {
   forkedFromTaskId?: string
   forkedFromIssueId?: string
   /** 首回合原生会话 Fork 源会话 ID（仅在尚无自身 sessionId 时消费一次，之后按普通 sessionId 续聊） */
+  predictionRunModel?: import('./composer-prediction').PredictionRunModel
   checkpointOrigin?: { taskId: string; checkpointId: string; mode: 'session' | 'fork' }
   forkFromSessionId?: string
   forkMode?: TaskForkMode
