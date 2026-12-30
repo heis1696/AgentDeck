@@ -332,12 +332,38 @@ let turnN = 0
 let held = null
 let heldTurnId = ''
 let pendingPermId = null
+let handshake
+let handshakeN = 0
 const options = () => JSON.parse(process.env.FAKE_PERMISSION_OPTIONS ?? '[]')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   let msg
   try { msg = JSON.parse(line) } catch { return }
   if (msg.id !== undefined && msg.method && process.env.FAKE_METHOD_LOG) {
     appendFileSync(process.env.FAKE_METHOD_LOG, JSON.stringify({ method: msg.method, sessionId: msg.params?.sessionId, hasMcp: Array.isArray(msg.params?.mcpServers) }) + '\\n')
+  }
+  if (scenario === 'bootstrap' && ['session/create', 'session/resume'].includes(msg.method)) {
+    const sessionId = msg.params.sessionId || 'created-id'
+    const id = 'server-prefs-' + ++handshakeN
+    // The server cannot return the session id until the client answers its own request.
+    const timer = setTimeout(() => write({ id: msg.id, error: {
+      code: -32000, message: 'Client request timed out: session/requestRuntimePreferences'
+    } }), 2000)
+    handshake = { id, timer, sessionId, requestId: msg.id }
+    write({ id: 'prebind-permission', method: 'interaction/requestPermission', params: { sessionId } })
+    write({ id: 0, method: 'session/readReplyLanguage', params: { sessionId } })
+    write({ id, method: 'session/requestRuntimePreferences', params: { sessionId, scope: 'runtime-materialization' } })
+    return
+  }
+  if (scenario === 'bootstrap' && handshake && !msg.method && msg.id === handshake.id) {
+    const { timer, sessionId, requestId } = handshake
+    clearTimeout(timer)
+    handshake = null
+    const prefs = msg.result
+    if (prefs?.nativeSearchEnhancementsEnabled !== true || prefs?.memoryEnabled !== false ||
+        prefs?.askUserQuestionAutoResolutionEnabled !== true || prefs?.modelContextBudgetStrategy !== 'preflight-v1') {
+      return write({ id: requestId, error: { code: -32000, message: 'invalid preferences' } })
+    }
+    return write({ id: requestId, result: { session: { sessionId } } })
   }
   if (msg.id !== undefined && !msg.method) {
     if (process.env.FAKE_REPLY_LOG) appendFileSync(process.env.FAKE_REPLY_LOG, JSON.stringify({ id: msg.id, result: msg.result ?? null, error: msg.error ?? null }) + '\\n')
@@ -360,6 +386,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'session/fork': return write({ id: msg.id, result: { forkedSessionId: String(msg.params?.sessionId ?? 'sess_perm') + '-forked' } })
     case 'session/subscribe':
+      if (scenario === 'bootstrap') {
+        write({ id: 'server-foreign', method: 'session/requestRuntimePreferences', params: { sessionId: 'other' } })
+        write({ id: 'server-foreign-lang', method: 'session/readReplyLanguage', params: { sessionId: 'other' } })
+      }
+      return write({ id: msg.id, result: {} })
     case 'session/setModel':
     case 'session/close':
       return write({ id: msg.id, result: {} })
@@ -428,6 +459,37 @@ const untilEnd = async (run, n = 1) => {
 }
 
 console.log('[8] 权限请求归属矩阵...')
+for (const [input, expected] of [
+  [{}, 'created-id'],
+  [{ resumeSessionId: 'resume-id' }, 'resume-id'],
+  [{ forkFromSessionId: 'source-id' }, 'source-id-forked']
+]) {
+  process.env.FAKE_SCENARIO = 'bootstrap'
+  const log = path.join(workdir, 'handshake-' + expected + '.ndjson')
+  process.env.FAKE_REPLY_LOG = log
+  const ends = []
+  const announced = []
+  const session = await createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: permFixture })).start({
+    prompt: 'triage', workdir, mode: 'workspace-write', ...input,
+    events: { onEvent() {}, onTurnEnd: result => ends.push(result), onSessionId: id => announced.push(id) }
+  })
+  try {
+    await untilEnd({ ends })
+    assert(announced.length === 1 && announced[0] === expected && session.sessionId === expected,
+      '握手不抢占 sessionId，正式响应后才绑定 ' + expected)
+    assert(ends.length === 1 && ends[0].ok, '带 sessionId 的偏好请求先应答，回合完成 ' + expected)
+    const count = input.forkFromSessionId ? 2 : 1
+    const denied = readReplies(log, 'prebind-permission')
+    const languages = readReplies(log, 0)
+    assert(denied.length === count && denied.every(reply => reply.decision === 'deny'), '握手阶段仍拒绝权限请求')
+    assert(languages.length === count && languages.every(reply => reply.language === null), '应答语言查询并保留数字零 ID')
+    assert(!readReplies(log, 'server-foreign').length && !readReplies(log, 'server-foreign-lang').length,
+      '绑定后继续丢弃其他会话的控制请求')
+  } finally {
+    delete process.env.FAKE_REPLY_LOG
+    await session.close()
+  }
+}
 {
   // 8.1 命中一次性 allow：按协议原样回传原生 response 对象
   const run = await startPermSession('perm', ONCE_ALLOW, async () => ({ decision: 'allow', optionId: 'a-once' }))

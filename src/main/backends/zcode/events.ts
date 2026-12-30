@@ -42,10 +42,22 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
     }
     const envelope = zcodeRecord(m.params)
     const owner = turn.sessionIdHolder.value
+    const foreign = envelope.sessionId !== undefined && envelope.sessionId !== owner
+    // create / resume 在返回正式会话 ID 前会反向查询偏好，参数可带待创建的 ID。
+    // 这里只返回连接级静态配置，不能提前认领会话、授权或刷新回合活动时间。
+    if (m.id !== undefined && (!owner || !foreign)) {
+      if (m.method === 'session/readReplyLanguage') {
+        conn.respond(m.id, { language: null })
+        return
+      }
+      if (!owner && m.method === 'session/requestRuntimePreferences') {
+        conn.respond(m.id, runtimePreferences())
+        return
+      }
+    }
     const asksPermission = m.method === 'interaction/requestPermission'
     const requestTurn = asString(envelope.turnId)
     // 旧版事件不带 sessionId。显式给出的会话或回合必须与当前连接一致。
-    const foreign = envelope.sessionId !== undefined && envelope.sessionId !== owner
     if (foreign || (asksPermission && (!owner || turn.permissionsStopped || !turn.logicalOpen ||
         turn.swallowingStaleTurnEnd || turn.isClosedTurn(requestTurn) ||
         (requestTurn && turn.liveTurnId && requestTurn !== turn.liveTurnId)))) {
