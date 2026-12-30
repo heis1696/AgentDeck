@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>AgentDeck — Living Cockpit 活体运行动效体系视觉基准</title>
+<title>AgentDeck — Living Cockpit 活体动效 v2（分区一主效 · 全页零重复）</title>
 <style>
   :root {
     --edge: #ffffff;
@@ -88,7 +88,7 @@
     font-family: var(--font-ui);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
   }
 
   .bar {
@@ -119,6 +119,29 @@
     font-weight: 600;
   }
 
+  .matrix {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+  }
+  .matrix-card {
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-dim);
+  }
+  .matrix-card strong {
+    display: block;
+    color: var(--text);
+    font-size: 12px;
+    margin-bottom: 2px;
+  }
+  .matrix-card .keep { color: var(--status-running-fg); font-weight: 600; }
+  .matrix-card .cut { color: var(--text-faint); }
+
   .shell {
     display: grid;
     grid-template-columns: 248px minmax(0, 1fr) 44px;
@@ -129,7 +152,32 @@
     min-height: 540px;
   }
 
-  /* ===================== ZONE 1: MISSION TREE LIVE RADAR ===================== */
+  /* ===================== 关键帧：每区唯一主效，全页零同款重复 ===================== */
+  /* 1. 顶栏唯一主效：底缘 2px 横向电弧扫光 */
+  @keyframes wb-head-shimmer {
+    0% { background-position: -55% 0; }
+    100% { background-position: 155% 0; }
+  }
+  /* 2. 运行檐唯一主效：3 条音律波形 */
+  @keyframes rt-wave {
+    0%, 100% { transform: scaleY(0.32); opacity: 0.65; }
+    50% { transform: scaleY(1); opacity: 1; }
+  }
+  /* 3. 左栏拓扑树唯一主效：运行节点单点微光呼吸（零扩散圈、零竖向激光） */
+  @keyframes wb-topo-dot-breathe {
+    0%, 100% { opacity: 1; box-shadow: 0 0 6px var(--status-running-glow); }
+    50% { opacity: 0.52; box-shadow: 0 0 2px transparent; }
+  }
+  /* 4. 对话流唯一流光：活跃工作过程竖向激光轨（全页唯一竖向流光） */
+  @keyframes chat-laser-flow {
+    from { background-position: 0 0; }
+    to { background-position: 0 -183.333%; }
+  }
+  /* 5. 底部输入框唯一主效：360° 环绕流光描边 */
+  @property --fx-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+  @keyframes fx-orbit { to { --fx-angle: 360deg; } }
+
+  /* ===================== ZONE 1: MISSION TREE（静边 + 单点微呼吸） ===================== */
   .tree {
     border-right: 1px solid var(--border);
     background: var(--bg-raised);
@@ -151,79 +199,44 @@
     overflow: hidden;
   }
   .topo-row.is-running {
-    background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 11%, transparent) 0%, transparent 78%);
-    border-color: color-mix(in srgb, var(--status-running) 24%, transparent);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 10%, transparent) 0%, transparent 78%);
+    border-color: color-mix(in srgb, var(--status-running) 22%, transparent);
   }
-  .topo-row.is-running::before {
+  /* 静态 2px 强调竖边：不再做竖向激光动画，把竖向流光唯一留给对话流 WorkLog */
+  .topo-row.is-running::after {
     content: '';
     position: absolute;
     left: 0;
     top: 4px;
     bottom: 4px;
-    width: 2.5px;
+    width: 2px;
     border-radius: var(--radius-pill);
-    background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
-    background-size: 100% 220%;
-    animation: wb-laser-flow 1.8s linear infinite;
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--accent) 72%, transparent),
+      var(--status-running),
+      color-mix(in srgb, var(--accent) 55%, transparent)
+    );
+    opacity: 0.85;
   }
-  .dot-run {
-    position: relative;
+  /* 克制单点微呼吸：不再套 2.4x 雷达扩散圈，多队员并行也清爽 */
+  .dot-topo-run {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--status-running);
     flex: none;
-  }
-  .dot-run::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    border: 2px solid var(--status-running);
-    animation: wb-pulse-ring 1.6s ease-out infinite;
+    animation: wb-topo-dot-breathe 2.4s ease-in-out infinite;
   }
   .dot-done { width: 7px; height: 7px; border-radius: 50%; background: var(--status-done); flex: none; }
 
-  /* ===================== ZONE 2: STAGE HEADER + RUN RAIL + CHAT ===================== */
+  /* ===================== ZONE 2: STAGE HEADER（仅底缘横扫光） ===================== */
   .stage {
     position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
   }
-
-  /* Running Header Dual-Layer Plasma Arc + Breathing Aurora */
-  @keyframes wb-head-shimmer {
-    0% { background-position: -55% 0; }
-    100% { background-position: 155% 0; }
-  }
-  @keyframes wb-aurora-breathe {
-    0%, 100% { opacity: 0.55; }
-    50% { opacity: 1; }
-  }
-  @keyframes wb-pill-sheen {
-    0% { transform: translateX(-140%) skewX(-18deg); }
-    45%, 100% { transform: translateX(260%) skewX(-18deg); }
-  }
-  @keyframes wb-pulse-ring {
-    0% { transform: scale(1); opacity: 0.85; }
-    78% { transform: scale(2.6); opacity: 0; }
-    100% { transform: scale(2.6); opacity: 0; }
-  }
-  @keyframes wb-laser-flow {
-    0% { background-position: 0% 0%; }
-    100% { background-position: 0% 220%; }
-  }
-  @keyframes wb-wave-bar {
-    0%, 100% { transform: scaleY(0.32); opacity: 0.65; }
-    50% { transform: scaleY(1); opacity: 1; }
-  }
-  @keyframes wb-emblem-breathe {
-    0%, 100% { box-shadow: 0 0 0 0 var(--status-running-glow), 0 0 10px color-mix(in srgb, var(--accent) 28%, transparent); }
-    50% { box-shadow: 0 0 0 5px transparent, 0 0 18px var(--status-running-glow); }
-  }
-  @property --fx-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
-  @keyframes fx-orbit { to { --fx-angle: 360deg; } }
 
   .stage-head {
     position: relative;
@@ -237,16 +250,18 @@
     border-bottom: 1px solid var(--border);
     background: linear-gradient(180deg, color-mix(in srgb, var(--bg-raised) 60%, var(--bg)) 0%, var(--bg) 100%);
   }
+  /* 静态柔和极光底晕（不再做呼吸动画） */
   .stage-head.is-running::before {
     content: '';
     position: absolute;
     inset: 0;
     pointer-events: none;
+    opacity: 0.72;
     background:
-      radial-gradient(ellipse 42% 140% at 16% 0%, color-mix(in srgb, var(--status-running) 14%, transparent), transparent 72%),
-      radial-gradient(ellipse 36% 140% at 84% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 74%);
-    animation: wb-aurora-breathe 3.6s ease-in-out infinite;
+      radial-gradient(ellipse 42% 140% at 16% 0%, color-mix(in srgb, var(--status-running) 13%, transparent), transparent 72%),
+      radial-gradient(ellipse 36% 140% at 84% 0%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 74%);
   }
+  /* 全页唯一横向电弧扫光条 */
   .stage-head.is-running::after {
     content: '';
     position: absolute;
@@ -280,30 +295,28 @@
     font: 600 11px var(--mono);
   }
   .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 状态胶囊：清零斜扫光、清零扩散环，保留克制静态柔光与实心圆点 */
   .status-pill {
-    position: relative;
-    overflow: hidden;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 2px 10px;
     border-radius: var(--radius-pill);
     background: var(--status-running-bg);
-    border: 1px solid color-mix(in srgb, var(--status-running) 38%, transparent);
+    border: 1px solid color-mix(in srgb, var(--status-running) 34%, transparent);
     color: var(--status-running-fg);
     font-size: 11px;
     font-weight: 600;
-    box-shadow: 0 0 12px color-mix(in srgb, var(--status-running) 22%, transparent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--status-running) 18%, transparent);
   }
-  .status-pill::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    width: 42%;
-    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 28%, transparent), transparent);
-    animation: wb-pill-sheen 3.2s ease-in-out infinite;
-    pointer-events: none;
+  .dot-solid {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-running);
+    flex: none;
   }
+  /* 队长徽章：清零圆点扩散环，保留静态运行态高亮边框 */
   .captain-chip {
     display: inline-flex;
     align-items: center;
@@ -317,22 +330,13 @@
     color: var(--text-dim);
   }
   .captain-dot {
-    position: relative;
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: #8b5cf6;
   }
-  .stage-head.is-running .captain-dot::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    border: 1.5px solid var(--status-running);
-    animation: wb-pulse-ring 2s ease-out infinite;
-  }
 
-  /* RunRail with 3-Bar Kinetic Waveform + Luminous Sweep */
+  /* ===================== ZONE 3: RUN RAIL（仅 3 条音律波形，底缘静态细线） ===================== */
   .run-rail {
     position: relative;
     padding: 0 36px;
@@ -362,38 +366,33 @@
     border-radius: var(--radius-pill);
     background: var(--status-running);
     transform-origin: bottom center;
-    animation: wb-wave-bar 0.95s ease-in-out infinite;
+    animation: rt-wave 0.95s ease-in-out infinite;
   }
   .wave i:nth-child(2) { animation-delay: 0.16s; background: color-mix(in srgb, var(--status-running) 65%, var(--accent)); }
   .wave i:nth-child(3) { animation-delay: 0.32s; }
-  .rail-beam {
+  /* 运行檐底缘：改为静态微亮细线，不再与正上方 36px 的顶栏扫光平行竞跑 */
+  .rail-hairline {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    height: 2px;
-    overflow: hidden;
+    height: 1.5px;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--status-running) 48%, transparent) 46%,
+      color-mix(in srgb, var(--accent) 28%, transparent) 72%,
+      transparent 100%
+    );
   }
-  .rail-beam i {
-    display: block;
-    width: 42%;
-    height: 100%;
-    background: linear-gradient(90deg, transparent, var(--status-running) 50%, var(--accent) 74%, transparent);
-    box-shadow: 0 0 10px var(--status-running-glow);
-    animation: wb-beam-slide 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-  @keyframes wb-beam-slide {
-    0% { transform: translateX(-115%); }
-    100% { transform: translateX(340%); }
-  }
+  /* 队员/咨询胶囊：清零斜向扫光与圆点扩散环，保留清晰静态语义 */
   .squad-pill {
-    position: relative;
-    overflow: hidden;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     height: 22px;
-    padding: 0 8px;
+    padding: 0 9px;
     border-radius: var(--radius-pill);
     border: 1px solid var(--consult-border);
     background: var(--consult-soft);
@@ -402,16 +401,15 @@
     font-weight: 600;
     margin-left: auto;
   }
-  .squad-pill::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    width: 45%;
-    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 24%, transparent), transparent);
-    animation: wb-pill-sheen 2.8s ease-in-out infinite;
+  .consult-dot-static {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-running);
+    box-shadow: 0 0 6px var(--status-running-glow);
   }
 
-  /* Chat Timeline: Pulsing Emblem + Vertical Flowing Laser Worklog + Live Composer */
+  /* ===================== ZONE 4: CHAT STREAM（唯一竖向工作轨激光） ===================== */
   .chat-body {
     flex: 1;
     padding: 20px 36px;
@@ -422,22 +420,41 @@
     width: 100%;
     margin: 0 auto;
   }
+  .turn-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .turn-state-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--status-running-fg);
+    font-weight: 500;
+  }
+  .turn-rule {
+    flex: 1;
+    height: 1px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 42%, transparent) 0%, color-mix(in srgb, var(--accent) 18%, transparent) 45%, transparent 100%);
+  }
   .identity {
     display: flex;
     align-items: center;
     gap: 9px;
     font-size: 12px;
   }
+  /* ✦ 徽标：保留活跃渐变底色，清零呼吸阴影动画 */
   .mark {
-    width: 26px;
-    height: 26px;
+    width: 25px;
+    height: 25px;
     border-radius: var(--radius-sm);
     display: grid;
     place-items: center;
     background: linear-gradient(135deg, var(--accent), var(--status-running));
     color: var(--bg);
     font-weight: 700;
-    animation: wb-emblem-breathe 2.2s ease-in-out infinite;
   }
   .worklog-live {
     position: relative;
@@ -448,6 +465,7 @@
     font-size: 12px;
     color: var(--text-dim);
   }
+  /* 全页唯一竖向流动激光条 */
   .worklog-live::before {
     content: '';
     position: absolute;
@@ -459,19 +477,19 @@
     background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
     background-size: 100% 220%;
     box-shadow: 0 0 8px var(--status-running-glow);
-    animation: wb-laser-flow 1.6s linear infinite;
+    animation: chat-laser-flow 1.6s linear infinite;
   }
 
-  /* Composer Living Orbiting Accent */
+  /* ===================== ZONE 5: COMPOSER（保留 360° 环绕描边，提示行去闪点） ===================== */
   .composer-wrap { padding: 8px 36px 18px; }
+  .composer-inner { max-width: 820px; margin: 0 auto; }
   .composer-box {
     position: relative;
-    max-width: 820px;
-    margin: 0 auto;
     padding: 12px 14px;
     border-radius: 14px;
     background: var(--bg-raised);
-    border: 1px solid color-mix(in srgb, var(--status-running) 30%, var(--border));
+    border: 1px solid color-mix(in srgb, var(--status-running) 34%, var(--border));
+    box-shadow: 0 0 16px color-mix(in srgb, var(--status-running) 14%, transparent);
     font-size: 13px;
     color: var(--text-faint);
   }
@@ -482,12 +500,35 @@
     padding: 1.5px;
     border-radius: inherit;
     pointer-events: none;
-    background: conic-gradient(from var(--fx-angle), transparent 0 58%, var(--status-running) 82%, var(--accent) 94%, transparent);
+    background: conic-gradient(
+      from var(--fx-angle),
+      transparent 0 48%,
+      color-mix(in srgb, var(--status-running) 55%, transparent) 64%,
+      var(--status-running) 76%,
+      var(--accent) 92%,
+      transparent
+    );
     mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
-    animation: fx-orbit 3.2s linear infinite;
+    animation: fx-orbit 3s linear infinite;
+  }
+  .composer-hint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 0 6px;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .composer-hint .is-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--status-running-fg);
+    font-weight: 500;
   }
 
-  /* ===================== ZONE 3: INSPECTOR RAIL ===================== */
+  /* ===================== ZONE 6: INSPECTOR RAIL（静态微光绿点，无扩散环） ===================== */
   .rail {
     border-left: 1px solid var(--border);
     background: var(--bg);
@@ -529,6 +570,7 @@
     background: var(--accent);
     box-shadow: var(--nav-pill-glow);
   }
+  /* 静态微光圆点：彻底清零扩散环 */
   .rail-live {
     position: absolute;
     top: 5px;
@@ -537,47 +579,90 @@
     height: 6px;
     border-radius: 50%;
     background: var(--status-running);
-  }
-  .rail-live::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    border: 2px solid var(--status-running);
-    animation: wb-pulse-ring 1.6s ease-out infinite;
+    box-shadow: 0 0 6px var(--status-running-glow);
   }
 
+  /* ===================== 静息 / IDLE 态 ===================== */
+  .is-idle .stage-head::before,
+  .is-idle .stage-head::after,
+  .is-idle .rail-hairline,
+  .is-idle .worklog-live::before,
+  .is-idle .composer-box::after { display: none; }
+  .is-idle .dot-topo-run,
+  .is-idle .wave i { animation: none; }
+
   /* ===================== CALM / REDUCED-MOTION GATE ===================== */
-  html[data-effects='calm'] *,
-  html[data-effects='calm'] *::before,
-  html[data-effects='calm'] *::after {
-    animation: none !important;
+  html[data-effects='calm'] .stage-head.is-running::after {
+    animation: none;
+    background-size: 100% 100%;
+    filter: none;
+    opacity: 0.45;
+  }
+  html[data-effects='calm'] .wave i,
+  html[data-effects='calm'] .dot-topo-run,
+  html[data-effects='calm'] .worklog-live::before {
+    animation: none;
+  }
+  html[data-effects='calm'] .wave i:nth-child(1) { transform: scaleY(0.48); opacity: 0.78; }
+  html[data-effects='calm'] .wave i:nth-child(2) { transform: scaleY(0.94); opacity: 1; }
+  html[data-effects='calm'] .wave i:nth-child(3) { transform: scaleY(0.66); opacity: 0.86; }
+  html[data-effects='calm'] .composer-box.fx-running::after {
+    background: var(--status-running);
+    animation: none;
   }
 </style>
 </head>
 <body>
   <div class="bar">
-    <strong>AgentDeck Living Cockpit 活体运行动效基准</strong>
+    <strong>AgentDeck Living Cockpit 动效体系 v2 · 分区一主效、全页零重复</strong>
     <button id="toggleRun" class="active">运行中 (Running)</button>
     <button id="toggleCalm">减少视效 (data-effects=calm)</button>
     <button id="toggleTheme">切换浅色 / 暗色</button>
   </div>
 
-  <div class="shell">
+  <div class="matrix">
+    <div class="matrix-card">
+      <strong>1. 顶栏 Header</strong>
+      <span class="keep">留：底缘 2px 横扫流光</span><br/>
+      <span class="cut">去：极光呼吸 / 胶囊斜扫 / 状态与队长扩散环</span>
+    </div>
+    <div class="matrix-card">
+      <strong>2. 运行檐 RunRail</strong>
+      <span class="keep">留：左侧 3 条音律波形</span><br/>
+      <span class="cut">去：底缘横扫光（改静细线）/ 胶囊斜扫 / 咨询扩散环</span>
+    </div>
+    <div class="matrix-card">
+      <strong>3. 左栏拓扑 MissionTree</strong>
+      <span class="keep">留：单点柔和微呼吸</span><br/>
+      <span class="cut">去：竖向流动激光（改静态竖边）/ 2.4x 扩散环</span>
+    </div>
+    <div class="matrix-card">
+      <strong>4. 对话流 Chat Stream</strong>
+      <span class="keep">留：WorkLog 唯一竖向激光 + 吐字光标/三点</span><br/>
+      <span class="cut">去：✦ 徽标呼吸 / 回合头闪点与文字发光</span>
+    </div>
+    <div class="matrix-card">
+      <strong>5. 输入框 &amp; 6. 右侧检视轨</strong>
+      <span class="keep">留：输入框 360° 环绕流光</span><br/>
+      <span class="cut">去：提示行闪点 / 右轨「施工」扩散环 / 分屏闪烁条</span>
+    </div>
+  </div>
+
+  <div class="shell" id="shell">
     <aside class="tree">
-      <div class="tree-title">执行拓扑 · 实时活体雷达</div>
-      <div class="topo-row is-running"><span class="dot-run"></span><span>N基米（领队）· 执行中</span></div>
-      <div class="topo-row is-running"><span class="dot-run"></span><span>#1 ZCode-flash · 编写样式</span></div>
-      <div class="topo-row is-running"><span class="dot-run"></span><span>#2 H基米 · 运行檐波形</span></div>
-      <div class="topo-row"><span class="dot-done"></span><span>#3 Claude三小姐 · 已完成</span></div>
+      <div class="tree-title">执行拓扑 · 静边 + 单点微呼吸</div>
+      <div class="topo-row is-running"><span class="dot-topo-run"></span><span>N基米（领队）· 执行中</span></div>
+      <div class="topo-row is-running"><span class="dot-topo-run"></span><span>#1 ZCode-flash · 顶栏与拓扑去重</span></div>
+      <div class="topo-row is-running"><span class="dot-topo-run"></span><span>#2 H基米 · 运行檐与对话流收敛</span></div>
+      <div class="topo-row"><span class="dot-done"></span><span>#3 审码判官 · 已完成</span></div>
     </aside>
 
     <section class="stage">
       <header class="stage-head is-running" id="stageHead">
         <div class="head-left">
-          <span class="id-chip">AD-101</span>
-          <span class="title">全站活体运行态动效与驾驶舱视觉升级</span>
-          <span class="status-pill"><span class="dot-run"></span>执行中</span>
+          <span class="id-chip">AD-102</span>
+          <span class="title">Issue 内部动效去重：分区一主效，全页零撞车</span>
+          <span class="status-pill"><span class="dot-solid"></span>执行中</span>
         </div>
         <div class="head-right">
           <span class="captain-chip"><span class="captain-dot"></span><strong>N基米</strong> · gemini-4-neon</span>
@@ -588,20 +673,26 @@
         <div class="run-rail-inner">
           <span class="wave" aria-hidden="true"><i></i><i></i><i></i></span>
           <strong style="color: var(--status-running-fg)">工具执行中</strong>
-          <span style="color: var(--text-dim)">正在更新 workbench.css 与 runtime-status.css</span>
-          <span class="squad-pill">3 队员并行中 · 咨询 Astra大人</span>
+          <span style="color: var(--text-dim)">底缘改静态细线，不再与顶栏底缘双线竞跑</span>
+          <span class="squad-pill"><span class="consult-dot-static"></span>2 队员并行中 · 咨询 Astra大人</span>
         </div>
-        <div class="rail-beam"><i></i></div>
+        <div class="rail-hairline" aria-hidden="true"></div>
       </div>
 
       <div class="chat-body">
+        <div class="turn-head">
+          <span>回合 01</span>
+          <span>15:02</span>
+          <span class="turn-state-live"><span class="dot-solid"></span>回复中</span>
+          <span class="turn-rule"></span>
+        </div>
         <div class="identity">
           <span class="mark">✦</span>
           <strong>N基米</strong>
-          <span style="color: var(--status-running-fg); font-weight: 600;">回复中</span>
+          <span style="color: var(--text-faint);">静态渐变徽标，不再叠加呼吸阴影</span>
         </div>
         <div class="worklog-live">
-          <strong>工作过程 · 4 次调用（流动激光左轨）</strong>
+          <strong>工作过程 · 3 次调用（全页唯一竖向流动激光轨）</strong>
           <div style="margin-top: 6px; font-family: var(--mono); font-size: 11px;">
             ▸ edit_file src/renderer/src/polish/workbench.css<br/>
             ▸ edit_file src/renderer/src/polish/runtime-status.css
@@ -610,8 +701,14 @@
       </div>
 
       <div class="composer-wrap">
-        <div class="composer-box fx-running" id="composerBox">
-          执行中也可输入追问…（运行态环绕电弧流光边框 · 完成后自动静息）
+        <div class="composer-inner">
+          <div class="composer-box fx-running" id="composerBox">
+            执行中也可输入追问…（保留底部唯一的 360° 环绕流光描边）
+          </div>
+          <div class="composer-hint">
+            <span class="is-live"><span class="dot-solid"></span>执行中</span>
+            <span>Enter 发送 · Shift+Enter 换行（静态圆点，不再重复闪烁）</span>
+          </div>
         </div>
       </div>
     </section>
@@ -626,10 +723,12 @@
   </div>
 
   <script>
+    const shell = document.getElementById('shell')
     const head = document.getElementById('stageHead')
     const box = document.getElementById('composerBox')
     document.getElementById('toggleRun').addEventListener('click', (e) => {
       const active = e.target.classList.toggle('active')
+      shell.classList.toggle('is-idle', !active)
       head.classList.toggle('is-running', active)
       box.classList.toggle('fx-running', active)
       e.target.textContent = active ? '运行中 (Running)' : '已完成 (Idle)'

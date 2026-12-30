@@ -279,30 +279,9 @@
     transform var(--duration-quick) var(--ease-out);
 }
 
-.wb-run-rail .run-rail-item.is-squad::before,
-.wb-run-rail .run-consult-chip.is-running::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 45%;
-  pointer-events: none;
-  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, currentColor 20%, transparent) 50%, transparent 100%);
-  transform: translateX(-140%) skewX(-18deg);
-  animation: rt-chip-sheen 3s var(--ease-in-out) infinite;
-}
-
 .wb-run-rail button.run-rail-item.is-squad:hover,
 .wb-run-rail .run-consult-chip.is-running:hover {
   transform: translateY(-1px);
-}
-
-@keyframes rt-chip-sheen {
-  0% {
-    transform: translateX(-140%) skewX(-18deg);
-  }
-  45%, 100% {
-    transform: translateX(260%) skewX(-18deg);
-  }
 }
 
 /* 并入 RunRail 的活跃咨询芯片与独立中止按钮 */
@@ -417,7 +396,18 @@
   box-shadow: var(--focus-halo);
 }
 
-.wb-run-rail .consult-pulse-dot,
+.wb-run-rail .consult-pulse-dot {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-running);
+  box-shadow: 0 0 6px var(--status-running-glow);
+  flex: none;
+  animation: none;
+}
+
 .rt-consult-popover .consult-pulse-dot {
   position: relative;
   display: inline-block;
@@ -427,16 +417,7 @@
   background: var(--status-running);
   box-shadow: 0 0 8px var(--status-running-glow);
   flex: none;
-  animation: rt-consult-dot var(--duration-pulse) var(--ease-in-out) infinite;
-}
-
-@keyframes rt-consult-dot {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.82;
-  }
+  animation: consult-pulse var(--duration-pulse) var(--ease-in-out) infinite;
 }
 
 .run-rail-guide-btn {
@@ -478,7 +459,7 @@
   left: 0;
   right: 0;
   bottom: 0;
-  height: 2px;
+  height: 1.5px;
   overflow-x: clip;
   overflow-y: visible;
   pointer-events: none;
@@ -487,42 +468,28 @@
 
 .wb-run-rail .run-rail-bar i {
   display: block;
-  width: 32%;
+  width: 100%;
   height: 100%;
-  background: linear-gradient(90deg, transparent 0%, var(--status-queued) 50%, transparent 100%);
-  animation: rt-slide 1.8s var(--ease-in-out) infinite;
+  opacity: 1;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-queued) 48%, transparent) 50%, transparent 100%);
+  box-shadow: none;
+  animation: none;
 }
 
 .wb-run-rail.is-live .run-rail-bar i {
-  width: 42%;
-  background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, var(--accent) 74%, transparent 100%);
-  box-shadow: 0 0 10px var(--status-running-glow);
-  animation: rt-slide 1.5s var(--ease-in-out) infinite;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-running) 52%, transparent) 46%, color-mix(in srgb, var(--accent) 30%, transparent) 72%, transparent 100%);
 }
 
 .wb-run-rail.is-quiet .run-rail-bar i {
-  background: linear-gradient(90deg, transparent 0%, var(--status-queued) 50%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-queued) 52%, transparent) 50%, transparent 100%);
 }
 
 .wb-run-rail.is-stalled .run-rail-bar i {
-  width: 100%;
-  animation: none;
-  background: linear-gradient(90deg, transparent 0%, var(--status-failed) 50%, transparent 100%);
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-failed) 65%, transparent) 50%, transparent 100%);
 }
 
 .wb-run-rail.is-suspended .run-rail-bar i {
-  width: 100%;
-  animation: none;
   background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-suspended) 52%, transparent) 50%, transparent 100%);
-}
-
-@keyframes rt-slide {
-  0% {
-    transform: translateX(-115%);
-  }
-  100% {
-    transform: translateX(340%);
-  }
 }
 
 /* ------------------------------------------------------------------ 2. 展开式实时诊断浮层 */
@@ -1298,14 +1265,7 @@
 
 html[data-effects='calm'] .wb-run-rail .run-rail-pulse,
 html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i,
-html[data-effects='calm'] .wb-run-rail .run-rail-bar i,
-html[data-effects='calm'] .wb-run-rail.is-live .run-rail-bar i,
-html[data-effects='calm'] .wb-run-rail .run-rail-item.is-squad::before,
-html[data-effects='calm'] .wb-run-rail .run-consult-chip.is-running::before,
-html[data-effects='calm'] .wb-run-rail .consult-pulse-dot,
-html[data-effects='calm'] .wb-run-rail .consult-pulse-dot::after,
 html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot,
-html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot::after,
 html[data-effects='calm'] .rt-diag-popover,
 html[data-effects='calm'] .rt-consult-popover,
 html[data-effects='calm'] .rt-spin {
@@ -1327,30 +1287,10 @@ html[data-effects='calm'] .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-chi
   opacity: 0.86;
 }
 
-html[data-effects='calm'] .wb-run-rail:not(.is-stalled):not(.is-suspended) .run-rail-bar i {
-  width: 100%;
-  opacity: 0.45;
-  box-shadow: none;
-}
-
-html[data-effects='calm'] .wb-run-rail .run-rail-item.is-squad::before,
-html[data-effects='calm'] .wb-run-rail .run-consult-chip.is-running::before,
-html[data-effects='calm'] .wb-run-rail .consult-pulse-dot::after,
-html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot::after {
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .wb-run-rail .run-rail-pulse,
   .wb-run-rail.is-live .run-rail-pulse.is-wave i,
-  .wb-run-rail .run-rail-bar i,
-  .wb-run-rail.is-live .run-rail-bar i,
-  .wb-run-rail .run-rail-item.is-squad::before,
-  .wb-run-rail .run-consult-chip.is-running::before,
-  .wb-run-rail .consult-pulse-dot,
-  .wb-run-rail .consult-pulse-dot::after,
   .rt-consult-popover .consult-pulse-dot,
-  .rt-consult-popover .consult-pulse-dot::after,
   .rt-diag-popover,
   .rt-consult-popover,
   .rt-spin {
@@ -1370,19 +1310,6 @@ html[data-effects='calm'] .rt-consult-popover .consult-pulse-dot::after {
   .wb-run-rail.is-live .run-rail-pulse.is-wave i:nth-child(3) {
     transform: scaleY(0.66);
     opacity: 0.86;
-  }
-
-  .wb-run-rail:not(.is-stalled):not(.is-suspended) .run-rail-bar i {
-    width: 100%;
-    opacity: 0.45;
-    box-shadow: none;
-  }
-
-  .wb-run-rail .run-rail-item.is-squad::before,
-  .wb-run-rail .run-consult-chip.is-running::before,
-  .wb-run-rail .consult-pulse-dot::after,
-  .rt-consult-popover .consult-pulse-dot::after {
-    display: none;
   }
 
   .run-rail-trigger,

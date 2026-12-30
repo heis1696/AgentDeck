@@ -283,8 +283,8 @@
   box-shadow: 0 0 0 2px var(--app-shell);
 }
 
-.rail-live-dot::after,
-.wb-status-pill.is-running .wb-dot::after {
+/* 全页唯一保留的雷达扩散环：最左主应用导航栏 live 点（smoke-ui-workflow-batch-a-browser 锚定其盒模型） */
+.rail-live-dot::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -1260,7 +1260,7 @@ html:root .agent-picker-menu {
 .wb-topo-icon.status-done { color: var(--status-done); }
 .wb-topo-icon.status-failed { color: var(--status-failed); }
 
-/* 运行态活体雷达：::before 已被树连接线占用，竖向激光条走 ::after */
+/* 运行态强调：::before 已被树连接线占用，::after 走静态 2px 渐隐竖边（不与对话流 WorkLog 激光轨撞车） */
 .wb-topo-row:has(.wb-topo-icon.status-running):not(.is-active) {
   background-image: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 11%, transparent), transparent 78%);
 }
@@ -1275,35 +1275,33 @@ html:root .agent-picker-menu {
   left: 0;
   top: 4px;
   bottom: 4px;
-  width: 2.5px;
+  width: 2px;
   border-radius: var(--radius-pill);
   pointer-events: none;
-  background: linear-gradient(180deg, var(--accent), var(--status-running), var(--accent));
-  background-size: 100% 220%;
-  animation: wb-topo-laser 1.8s linear infinite;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 72%, transparent),
+    var(--status-running),
+    color-mix(in srgb, var(--accent) 55%, transparent)
+  );
+  opacity: 0.85;
 }
 
-/* 220% 高的背景负向平移一个完整周期对应 -183.333%，与聊天激光轨同向向下流动且循环无跳帧 */
-@keyframes wb-topo-laser {
-  from { background-position: 0 0; }
-  to { background-position: 0 -183.333%; }
-}
-
-/* 扩散环取代原有的整点闪烁 */
+/* 静边 + 单点微光呼吸：覆盖 styles.css 默认 pulse，零扩散环 */
 .wb-topo-icon.status-running .dot-running {
   position: relative;
-  animation: none;
+  animation: wb-topo-dot-breathe 2.4s var(--ease-in-out) infinite;
 }
 
-.wb-topo-icon.status-running .dot-running::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 2px solid var(--status-running);
-  pointer-events: none;
-  animation: wb-pulse-ring var(--duration-pulse) var(--ease-out) infinite;
+@keyframes wb-topo-dot-breathe {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 6px var(--status-running-glow);
+  }
+  50% {
+    opacity: 0.52;
+    box-shadow: 0 0 2px transparent;
+  }
 }
 
 .wb-topo-main {
@@ -1672,11 +1670,6 @@ html:root .agent-picker-menu {
   100% { background-position: 155% 0; }
 }
 
-@keyframes wb-aurora-breathe {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 1; }
-}
-
 .wb-stage-head {
   position: relative;
   z-index: 26;
@@ -1697,7 +1690,7 @@ html:root .agent-picker-menu {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
 }
 
-/* 运行态：顶缘双侧呼吸光晕 + 底缘 2px 电弧流光（仅动 opacity / background-position，不产生横向溢出） */
+/* 运行态：静态柔和极光底晕 + 底缘 2px 电弧流光（顶栏唯一循环主效，也是全页唯一横向扫光条） */
 .wb-stage-head.is-running::before {
   content: '';
   position: absolute;
@@ -1706,7 +1699,7 @@ html:root .agent-picker-menu {
   background:
     radial-gradient(ellipse 42% 140% at 16% 0%, color-mix(in srgb, var(--status-running) 14%, transparent), transparent 72%),
     radial-gradient(ellipse 36% 140% at 84% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 74%);
-  animation: wb-aurora-breathe 3.6s ease-in-out infinite;
+  opacity: 0.72;
 }
 
 /* 内容叠在光晕之上；不设 z-index，避免给「更多」下拉另起层叠上下文 */
@@ -1967,33 +1960,12 @@ html:root .agent-picker-menu {
   color: var(--text-dim);
 }
 
+/* 运行态：静态柔和光晕（全页胶囊清零斜向反光扫光 sheen） */
 .wb-status-pill.is-running {
   background: var(--status-running-bg);
   border-color: color-mix(in srgb, var(--status-running) 30%, transparent);
   color: var(--status-running-fg);
-}
-
-.wb-status-pill.is-running {
-  position: relative;
-  overflow: hidden;
-  box-shadow: 0 0 12px color-mix(in srgb, var(--status-running) 22%, transparent);
-}
-
-.wb-status-pill.is-running::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 42%;
-  pointer-events: none;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--edge) 28%, transparent), transparent);
-  animation: wb-pill-sheen 3.2s ease-in-out infinite;
-}
-
-@keyframes wb-pill-sheen {
-  0% { transform: translateX(-140%) skewX(-18deg); }
-  45%, 100% { transform: translateX(260%) skewX(-18deg); }
+  box-shadow: 0 0 10px color-mix(in srgb, var(--status-running) 18%, transparent);
 }
 
 .wb-status-pill.is-done {
@@ -2174,24 +2146,13 @@ html:root .agent-picker-menu {
   text-overflow: ellipsis;
 }
 
-/* ---- 运行态队长徽章：描边高亮 + 圆点扩散脉冲环 ---- */
+/* ---- 运行态队长徽章：描边高亮（运行态无扩散环，一次性微交互见下方胶囊弹性反馈） ---- */
 .wb-stage-head.is-running .wb-captain-chip {
   border-color: color-mix(in srgb, var(--status-running) 26%, var(--border));
 }
 
 .wb-stage-head.is-running .wb-captain-chip:hover {
   border-color: color-mix(in srgb, var(--status-running) 48%, var(--border-strong));
-}
-
-.wb-stage-head.is-running .wb-captain-dot::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 1.5px solid var(--status-running);
-  pointer-events: none;
-  animation: wb-pulse-ring 2s var(--ease-out) infinite;
 }
 
 /* ---- 顶栏胶囊弹性反馈（.wb-stage-head 前缀用于压过 family-relay.css 的 transition） ---- */
@@ -3425,15 +3386,9 @@ html:root .agent-picker-menu {
   right: 5px;
 }
 
-.wb-rail-dot.is-live::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 2px solid var(--status-running);
-  pointer-events: none;
-  animation: wb-pulse-ring var(--duration-pulse) var(--ease-out) infinite;
+/* 静态微光实心点：清晰运行信号，零扩散环 */
+.wb-rail-dot.is-live {
+  box-shadow: 0 0 6px var(--status-running-glow);
 }
 
 .wb-drawer-tabs {
@@ -3906,9 +3861,7 @@ html:root .agent-picker-menu {
 
 @media (prefers-reduced-motion: reduce) {
   .rail-live-dot,
-  .rail-live-dot::after,
-  .wb-status-pill.is-running .wb-dot,
-  .wb-status-pill.is-running .wb-dot::after {
+  .rail-live-dot::after {
     animation: none;
   }
   .qc-dialog {
@@ -4195,11 +4148,7 @@ html:root .agent-picker-menu {
 /* ---- 活体动效静息门禁（减少视效 / 系统减少动态）：须置于文件末尾 ---- */
 html[data-effects='calm'] .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
 html[data-effects='calm'] .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
-html[data-effects='calm'] .wb-status-pill.is-running::before,
-html[data-effects='calm'] .wb-stage-head.is-running .wb-captain-dot::after,
-html[data-effects='calm'] .wb-topo-icon.status-running .dot-running::after,
-html[data-effects='calm'] .wb-rail-dot.is-live::after { display: none; }
-html[data-effects='calm'] .wb-topo-row:has(.wb-topo-icon.status-running)::after { animation: none; }
+html[data-effects='calm'] .wb-topo-icon.status-running .dot-running { animation: none; box-shadow: none; }
 html[data-effects='calm'] .wb-stage-head .wb-issue-id-chip.is-copied,
 html[data-effects='calm'] .wb-inspector-rail .wb-rail-tab.is-active::before,
 html[data-effects='calm'] .wb-right-drawer,
@@ -4209,11 +4158,7 @@ html[data-effects='calm'] .checkpoints-dialog { animation: none; }
 @media (prefers-reduced-motion: reduce) {
   .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
   .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
-  .wb-status-pill.is-running::before,
-  .wb-stage-head.is-running .wb-captain-dot::after,
-  .wb-topo-icon.status-running .dot-running::after,
-  .wb-rail-dot.is-live::after { display: none; }
-  .wb-topo-row:has(.wb-topo-icon.status-running)::after { animation: none; }
+  .wb-topo-icon.status-running .dot-running { animation: none; box-shadow: none; }
   .wb-stage-head .wb-issue-id-chip.is-copied,
   .wb-inspector-rail .wb-rail-tab.is-active::before,
   .wb-right-drawer,

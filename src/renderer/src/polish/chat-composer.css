@@ -366,12 +366,4 @@ html[data-skin='deck'] .chat-composer .followup-row.fx-running::after { inset: a
   border-radius: 50%;
   background: var(--status-running);
   vertical-align: middle;
-  animation: composer-live-pulse 1.6s ease-in-out infinite;
-}
-@keyframes composer-live-pulse {
-  50% { opacity: 0.4; transform: scale(0.75); }
-}
-html[data-effects='calm'] .wb-stage-compose.is-running .followup-hint .is-live::before { animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  .wb-stage-compose.is-running .followup-hint .is-live::before { animation: none; }
 }

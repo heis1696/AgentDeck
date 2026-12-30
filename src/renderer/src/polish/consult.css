@@ -17,36 +17,9 @@
   animation: consult-pulse var(--duration-pulse) var(--ease-in-out) infinite;
 }
 
-.consult-pulse-dot::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 1.5px solid var(--status-running);
-  transform-origin: center center;
-  pointer-events: none;
-  animation: consult-pulse-ring var(--duration-pulse) var(--ease-out) infinite;
-}
-
 @keyframes consult-pulse {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.82; }
-}
-
-@keyframes consult-pulse-ring {
-  0% {
-    transform: scale(1);
-    opacity: 0.8;
-  }
-  78% {
-    transform: scale(2.25);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(2.25);
-    opacity: 0;
-  }
+  50% { opacity: 0.48; }
 }
 
 .consult-avatar {
@@ -137,26 +110,6 @@
 
 .wb-consult-chip.is-running:hover {
   transform: translateY(-1px);
-}
-
-.wb-consult-chip.is-running::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 45%;
-  pointer-events: none;
-  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, currentColor 20%, transparent) 50%, transparent 100%);
-  transform: translateX(-140%) skewX(-18deg);
-  animation: consult-chip-sheen 3s var(--ease-in-out) infinite;
-}
-
-@keyframes consult-chip-sheen {
-  0% {
-    transform: translateX(-140%) skewX(-18deg);
-  }
-  45%, 100% {
-    transform: translateX(260%) skewX(-18deg);
-  }
 }
 
 .wb-consult-chip.is-pending {
@@ -891,27 +844,13 @@
   }
 }
 
-html[data-effects='calm'] .consult-pulse-dot,
-html[data-effects='calm'] .consult-pulse-dot::after,
-html[data-effects='calm'] .wb-consult-chip.is-running::before {
+html[data-effects='calm'] .consult-pulse-dot {
   animation: none;
 }
 
-html[data-effects='calm'] .consult-pulse-dot::after,
-html[data-effects='calm'] .wb-consult-chip.is-running::before {
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .consult-pulse-dot,
-  .consult-pulse-dot::after,
-  .wb-consult-chip.is-running::before {
+  .consult-pulse-dot {
     animation: none;
-  }
-
-  .consult-pulse-dot::after,
-  .wb-consult-chip.is-running::before {
-    display: none;
   }
 
   .wb-consult-chip {

@@ -354,7 +354,8 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane-meta .status-chip.status-failed { background: var(--status-failed-bg); border-color: color-mix(in srgb, var(--status-failed) 34%, transparent); color: var(--status-failed-fg); }
 .worker-pane-meta .status-chip.status-cancelled { background: var(--status-cancelled-bg); border-color: color-mix(in srgb, var(--status-cancelled) 34%, transparent); color: var(--status-cancelled-fg); }
 .worker-pane-item { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); white-space: nowrap; }
-.worker-pane-progress { display: block; height: 2px; margin: 9px -12px -10px; background: var(--status-running); opacity: 0.5; animation: pulse 1.2s infinite; }
+/* 运行进度：静态渐隐青绿细线（分屏抽屉内不做闪烁横条，避免叠加频闪） */
+.worker-pane-progress { display: block; height: 1.5px; margin: 9px -12px -10px; background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-running) 58%, transparent) 50%, transparent 100%); opacity: 0.78; }
 
 /* 打断队员单（唯一运行操作）：标题行危险停止按钮——危险配色由全局 .btn.danger 提供，
  * 这里只管嵌进标题行的排布（压过 .worker-pane-title button 的 grid 排布与中性悬停） */
@@ -384,7 +385,6 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 
 @media (prefers-reduced-motion: reduce) {
   .code-line.is-jump { animation: none; background: var(--status-queued-bg); }
-  .worker-pane-progress { animation: none; }
 }
 
 /* ---------- 工作区文件树（files 页签）：懒加载树 + 行内状态 ---------- */

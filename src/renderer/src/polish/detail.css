@@ -982,16 +982,10 @@ html.light .tab.active {
 button.run-rail-item.is-squad { cursor: pointer; font-family: inherit; }
 button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
 .run-rail-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px; overflow: hidden; background: transparent; }
-.run-rail-bar i { display: block; width: 32%; height: 100%; background: linear-gradient(90deg, transparent 0%, var(--status-queued) 50%, transparent 100%); animation: run-rail-slide 1.8s var(--ease-in-out) infinite; }
+.run-rail-bar i { display: block; width: 100%; height: 100%; opacity: 0.55; background: linear-gradient(90deg, transparent 0%, var(--status-queued) 50%, transparent 100%); animation: none; }
 .run-rail.is-live .run-rail-bar i { background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, transparent 100%); }
 .run-rail.is-suspended .run-rail-bar i {
-  width: 100%;
   background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-suspended) 52%, transparent) 50%, transparent 100%);
-  animation: none;
-}
-@keyframes run-rail-slide {
-  0% { transform: translateX(-110%); }
-  100% { transform: translateX(310%); }
 }
 
 /* ---------- C. 视图页签：计数徽标 + 焦点/滚动 ---------- */
@@ -1175,7 +1169,6 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
   height: 5px;
   border-radius: 50%;
   background: var(--status-running);
-  animation: pulse 1.2s infinite;
 }
 .turn-state.is-done {
   color: var(--text-faint);
@@ -1551,10 +1544,8 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .run-rail-bar i { animation: none; width: 100%; opacity: 0.45; }
   .worker-progress { animation: none; }
-  .detail .detail-meta .active-duration::before,
-  .turn-state.is-live::before { animation: none; }
+  .detail .detail-meta .active-duration::before { animation: none; }
   .chat-latest, .action-menu-panel, .skill-menu { animation: none; }
   .detail-page .tab-bar .tab .tab-progress,
   .app-titlebar .tab-bar .tab .tab-progress { animation: none; }

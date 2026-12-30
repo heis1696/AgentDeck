@@ -141,10 +141,9 @@
   border-radius: var(--radius-sm);
 }
 
-/* ---- 运行态：呼吸徽标、流动激光工作轨。只挂在 is-streaming / is-live 上，正文不做动画 ---- */
+/* ---- 运行态：静态徽标、流动激光工作轨。只挂在 is-streaming / is-live 上，正文不做动画 ---- */
 .chat-stream .chat-stream-identity.is-streaming .chat-stream-mark {
   background: linear-gradient(135deg, var(--accent), var(--status-running));
-  animation: chat-emblem-breathe 2.2s ease-in-out infinite;
 }
 .chat-stream .log.chat .worklog.is-live {
   position: relative;
@@ -166,30 +165,15 @@
   pointer-events: none;
   animation: chat-laser-flow 1.6s linear infinite;
 }
-.chat-stream .turn.is-streaming .turn-state.is-live { animation: chat-live-glow 2.2s ease-in-out infinite; }
 .chat-stream .turn.is-streaming .turn-rule {
   background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 42%, transparent) 0%, color-mix(in srgb, var(--accent) 18%, transparent) 45%, transparent 100%);
-}
-@keyframes chat-emblem-breathe {
-  0%, 100% { box-shadow: 0 0 0 0 var(--status-running-glow), 0 0 10px color-mix(in srgb, var(--accent) 28%, transparent); }
-  50% { box-shadow: 0 0 0 5px transparent, 0 0 18px var(--status-running-glow); }
 }
 /* 位移恰好一个贴图周期（220% 高度），向下且无接缝 */
 @keyframes chat-laser-flow {
   from { background-position: 0 0; }
   to { background-position: 0 -183.333%; }
 }
-@keyframes chat-live-glow {
-  0%, 100% { text-shadow: 0 0 0 transparent; }
-  50% { text-shadow: 0 0 8px var(--status-running-glow), 0 0 3px var(--status-running-glow); }
-}
-html[data-effects='calm'] .chat-stream .chat-stream-identity.is-streaming .chat-stream-mark,
-html[data-effects='calm'] .chat-stream .log.chat .worklog.is-live::before,
-html[data-effects='calm'] .chat-stream .turn.is-streaming .turn-state.is-live,
-html[data-effects='calm'] .chat-stream .turn.is-streaming .turn-state.is-live::before { animation: none; }
+html[data-effects='calm'] .chat-stream .log.chat .worklog.is-live::before { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .chat-stream .chat-stream-identity.is-streaming .chat-stream-mark,
-  .chat-stream .log.chat .worklog.is-live::before,
-  .chat-stream .turn.is-streaming .turn-state.is-live,
-  .chat-stream .turn.is-streaming .turn-state.is-live::before { animation: none; }
+  .chat-stream .log.chat .worklog.is-live::before { animation: none; }
 }
