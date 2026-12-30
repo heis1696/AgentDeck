@@ -167,7 +167,7 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
     // 未产生报告前或单号无效时由 executeToolCall 返回明确 isError 说明。
     tools.push({
       name: AGENTDECK_MCP_TOOLS.submitReview,
-      description: '审核本批 activeReports 中 reviewable=true 的委派单。pass 可能触发即时合入，检查返回的 merge.status。同单按顺序审核，fail 不能撤销已合入的改动。调查和咨询无需审核。',
+      description: '审核本批 activeReports 中 reviewable=true 的委派单。只记录结论，收尾时合入。fail 不能撤销已合入的改动。调查和咨询无需审核。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -178,6 +178,11 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
         required: ['seq', 'verdict'],
         additionalProperties: false
       }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.mergeReviewed,
+      description: '立即合入已审核通过的交付并逐份返回结果。仅在需要基于合入后的代码验证或继续派单时调用，否则收尾时自动合入。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     })
 
     // followup_worker 与 submit_review/read_report 同规：schema 不含动态单号/队员名/id，

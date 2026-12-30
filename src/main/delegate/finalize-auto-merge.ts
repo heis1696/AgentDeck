@@ -4,10 +4,9 @@ import { effectiveDelegateOwner } from '../../shared/dispatch-identity'
 import {
   RunBaseMergeTracker,
   buildAutoMergeIntegrationInfo,
-  carryPendingIntegration,
-  mergeChildToBase,
-  retryPendingIntegrationBranchToBase
+  carryPendingIntegration
 } from '../auto-merge'
+import { mergeDeliveries, type DeliveryToMerge } from '../delivery-merge'
 import { branchExists, branchDiffSummary, isIntegrationBranch, snapshotGitAfter } from '../git'
 import type { DelegationSessionRuntime } from './runtime'
 
@@ -39,6 +38,7 @@ export async function autoMergeOnFinalize(rt: DelegationSessionRuntime, mergeTra
   let idx = 0
   let skippedFailCount = 0
   let skippedFailedCount = 0
+  const items: DeliveryToMerge[] = []
   const heldBranches: NonNullable<IntegrationInfo['heldBranches']> = []
   for (const cid of new Set(allChildren)) {
     idx++
@@ -63,33 +63,16 @@ export async function autoMergeOnFinalize(rt: DelegationSessionRuntime, mergeTra
       note(`单 #${idx} 状态为 ${c.status}，不自动合入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
       continue
     }
-    ctx.onRuntimePhase?.('integrating_git', `合入单 #${idx} 到目标分支 ${baseBranch}`)
     // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单
-    const deliveredExpected = deliveredChildExpectations.get(cid)
+    const deliveredExpected = mergeTracker.approved.get(cid)?.expected ?? deliveredChildExpectations.get(cid)
     if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {
       note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)
       continue
     }
-    await mergeChildToBase(autoMergePorts, mergeTracker, {
-      leaderTaskId: taskId,
-      childId: cid,
-      seq: idx,
-      expectedLeader: expected,
-      expectedChild: deliveredExpected,
-      trigger: 'loop_end',
-      isActive: active
-    })
-    if (!active()) return null
+    items.push({ childId: cid, seq: idx, expectedChild: deliveredExpected })
   }
-  // 若此前有子单因主工作区脏降级进集成分支，收尾时再检测一次：若主工作区已干净则自动合回
-  if (mergeTracker.pendingBranches.has(`agentdeck/task-${taskId}`)) {
-    await retryPendingIntegrationBranchToBase(autoMergePorts, mergeTracker, {
-      leaderTaskId: taskId,
-      expectedLeader: expected,
-      isActive: active
-    })
-    if (!active()) return null
-  }
+  await mergeDeliveries(autoMergePorts, mergeTracker, { leaderTaskId: taskId, expectedLeader: expected, isActive: active, items })
+  if (!active()) return null
   const replayedFiles = [...reportedChildren.values()]
     .reduce((total, child) => total + (child.worktree?.replay?.files ?? 0), 0)
   integrationRecord = buildAutoMergeIntegrationInfo(mergeTracker, { skippedFailCount, skippedFailedCount, replayedFiles })
@@ -115,25 +98,16 @@ export async function autoMergeOnFinalize(rt: DelegationSessionRuntime, mergeTra
       gitSnapshot = dirty.snapshot
     }
     if (!integrationRecord) {
-      const existingPending = (task.integration?.pendingBranches ?? []).filter(Boolean)
-      const existingFallbackMode = task.integration?.mode === 'fallback_dirty'
-        || task.integration?.mode === 'fallback_conflict'
-        || task.integration?.mode === 'failed'
-      if (existingPending.length > 0 && existingFallbackMode && task.integration) {
-        // 保留既有未处置的降级待合入列表，避免本轮无改动覆盖丢失其他待处理分支
-        integrationRecord = { ...task.integration }
-      } else {
-        const isInteg = isIntegrationBranch(baseBranch)
-        const preservedTarget = isInteg && task.integration?.targetBranch && !isIntegrationBranch(task.integration.targetBranch)
-          ? task.integration.targetBranch
-          : baseBranch
-        integrationRecord = {
-          branch: baseBranch,
-          targetBranch: preservedTarget,
-          mode: isInteg ? 'integration_branch' : 'merged_to_base',
-          ...(runId ? { runId } : {}),
-          note: skippedFailCount || skippedFailedCount ? `无合格子任务改动需合入 ${baseBranch}${skippedFailCount ? `（${skippedFailCount} 个 fail 废弃单未合入）` : ''}${skippedFailedCount ? `（${skippedFailedCount} 个失败子单未合入）` : ''}` : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
-        }
+      const isInteg = isIntegrationBranch(baseBranch)
+      const preservedTarget = isInteg && task.integration?.targetBranch && !isIntegrationBranch(task.integration.targetBranch)
+        ? task.integration.targetBranch
+        : baseBranch
+      integrationRecord = {
+        branch: baseBranch,
+        targetBranch: preservedTarget,
+        mode: isInteg ? 'integration_branch' : 'merged_to_base',
+        ...(runId ? { runId } : {}),
+        note: skippedFailCount || skippedFailedCount ? `无合格子任务改动需合入 ${baseBranch}${skippedFailCount ? `（${skippedFailCount} 个 fail 废弃单未合入）` : ''}${skippedFailedCount ? `（${skippedFailedCount} 个失败子单未合入）` : ''}` : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
       }
     }
   }

@@ -7,6 +7,7 @@ import { findUnmatchedDelegateOpens, unmatchedDelegateOpenReason, parseDelegates
 import type { DelegationAdoptResult } from './types'
 import type { DelegationSessionRuntime } from './runtime'
 import { collectBudgetTail } from './budget-tail'
+import { forgetReview } from '../delivery-merge'
 
 async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: readonly string[], sourceResponse: string): Promise<DelegationAdoptResult> {
   const { taskId, session, ctx, runId, task, isMcp, state, active, checkActive, note, safeNote, safeAddIssueComment, feedbackNote, syncMcpRoundReviews, pendingRejections, acknowledgeRejections } = rt
@@ -243,6 +244,8 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
   for (const [id, rc] of roundChildren) {
     if (rc.followUpChildId) {
       state.reviewVerdicts.delete(id)
+      const followed = store.get(id)
+      if (rt.mergeTracker && followed) forgetReview(rt.mergeTracker, taskId, followed)
       state.observeOnlyChildIds.delete(id)
     } else if (rc.recoveryMode === 'observe') {
       state.observeOnlyChildIds.add(id)

@@ -299,14 +299,8 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
   const highFailureHint = verdict === 'fail' && res.workerReview?.highFailureAlert
     ? `队员「${target.worker}」近期退回率偏高（总计 ${res.workerReview.total} 单，退回 ${res.workerReview.failed} 单）：可调用 agentdeck_worker_reviews 查看历史退回明细，并考虑用 agentdeck_clone_worker / agentdeck_tune_worker 专职化或调优该队员。`
     : undefined
-  const mergeHint = verdict === 'pass' && res.merge
-    ? res.merge.status === 'fallback_conflict'
-      ? `${res.merge.message}。可调用 agentdeck_followup_worker 让队员在隔离工作树处理冲突后重新提交审核。`
-      : res.merge.status === 'fallback_dirty'
-        ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有与本次交付重叠的未提交改动，来源已保存在 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；重叠的文件提交或还原后系统会自动重试，总结时请列出这份待合入交付。`
-        : res.merge.status === 'merged'
-          ? `改动已应用到 ${res.merge.targetBranch ?? '当前分支'} 工作区，未暂存、未提交。可直接验证或继续派单。`
-          : undefined
+  const mergeHint = res.pendingMerge
+    ? '已通过，改动尚未合入，收尾时自动合入。需要在合入后的代码上验证，或后续派单依赖这些改动时，先调用 agentdeck_merge_reviewed。'
     : undefined
   const hint = highFailureHint ?? mergeHint
   return {
@@ -319,8 +313,24 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
       verdict,
       ...(note ? { note } : {}),
       ...(res.workerReview ? { workerReview: res.workerReview } : {}),
-      ...(res.merge ? { merge: res.merge } : {}),
+      ...(res.pendingMerge ? { pendingMerge: true } : {}),
       ...(hint ? { hint } : {})
     }
   }
+}
+
+export async function mergeReviewed({ entry }: ToolCallContext): Promise<McpToolCallOutcome> {
+  if (!entry.binding.mergeReviewed) return { isError: true, payload: { ok: false, error: '当前任务没有可合入的交付。' } }
+  const res = await entry.binding.mergeReviewed()
+  if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+  const { results, remaining } = res
+  const has = (status: string) => results.some((item) => item.status === status)
+  const hints = [
+    !results.length ? '没有已通过且待合入的交付。' : '',
+    has('merged') ? '标为 merged 的改动已在工作区，未暂存、未提交，可以直接验证或继续派单。' : '',
+    has('fallback_conflict') ? '有冲突的可用 agentdeck_followup_worker 让原队员处理，回灌后重新审核。' : '',
+    has('fallback_dirty') ? '与工作区未提交改动重叠的已保留来源，重叠解除后自动重试。' : '',
+    remaining > 0 ? `还有 ${remaining} 份未合入，收尾时会再试，总结里请列出仍未合入的。` : ''
+  ].filter(Boolean)
+  return { isError: false, payload: { ok: true, results, remaining, ...(hints.length ? { hint: hints.join('') } : {}) } }
 }

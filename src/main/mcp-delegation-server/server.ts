@@ -154,7 +154,7 @@ export class McpDelegationServer {
         initialSubordinates: [{ id: '__delivery__', name: '__delivery__', backend: '__delivery__' }],
         binding: { ...binding, getContextSnapshot: () => ({ ...initialSnap, roleKind: 'leader' as const }) } }
       this.deliveryTools.set(entry, buildToolDefinitions(shadow).filter(tool =>
-        tool.name === AGENTDECK_MCP_TOOLS.submitReview || tool.name === AGENTDECK_MCP_TOOLS.readReport))
+        tool.name === AGENTDECK_MCP_TOOLS.submitReview || tool.name === AGENTDECK_MCP_TOOLS.mergeReviewed || tool.name === AGENTDECK_MCP_TOOLS.readReport))
     }
     this.runsByToken.set(token, entry)
     this.tokenByTaskId.set(binding.taskId, token)

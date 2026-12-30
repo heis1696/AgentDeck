@@ -311,8 +311,8 @@ const assert = (cond, msg) => { if (!cond) { console.error('❌', msg); process.
   const summaryRequests9 = []
   // 行为断言载体：假后端收到总结请求的「当场」，全文副本必须已落盘（先落盘后总结）
   let copyOnDiskAtSummaryRequest9 = false
-  // 长结果：>2000 码点（触发 C），但远小于评论 64KB 通道（全文双落不触钳制）
-  const longResult9 = '总结轮全文标记：' + '详尽说明'.repeat(600)
+  // 长结果：>4000 码点（触发 C），但远小于评论 64KB 通道（全文双落不触钳制）
+  const longResult9 = '总结轮全文标记：' + '详尽说明'.repeat(1100)
   const summaryText9 = '队员总结：h.txt 已升级 v2，单文件改动，无风险。'
   const leader9 = {
     id: 'lead9', label: 'lead9',
@@ -414,7 +414,7 @@ const assert = (cond, msg) => { if (!cond) { console.error('❌', msg); process.
   ]
   const sentToLeader10 = []
   const summaryRequests10 = []
-  const longResult10 = '总结轮失败标记：' + '冗长输出'.repeat(700)
+  const longResult10 = '总结轮失败标记：' + '冗长输出'.repeat(1100)
   const leader10 = {
     id: 'lead10', label: 'lead10',
     async probe() { return { ok: true, detail: '' } },
@@ -495,8 +495,8 @@ const assert = (cond, msg) => { if (!cond) { console.error('❌', msg); process.
   ]
   const sentToLeaderJ = []
   const summaryRequestsJ = []
-  const longResultJ = '总结轮超长标记：' + '详尽铺陈'.repeat(600)
-  const overlongSummaryJ = '超长总结标记：' + '结论要点'.repeat(700)
+  const longResultJ = '总结轮超长标记：' + '详尽铺陈'.repeat(1100)
+  const overlongSummaryJ = '超长总结标记：' + '结论要点'.repeat(1100)
   const leaderJ = {
     id: 'leadJ', label: 'leadJ',
     async probe() { return { ok: true, detail: '' } },

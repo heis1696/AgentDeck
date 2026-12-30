@@ -1,5 +1,5 @@
 // 统一回灌预算算法（feedback-budget.ts）纯函数边界单测：
-// 覆盖码点切片（代理对安全）、协议字面量幂等转义、四类差异化 inlineMax、
+// 覆盖码点切片（代理对安全）、协议字面量幂等转义、差异化 inlineMax（delegate 与 REPORT_INLINE_MAX 同源 4000）、
 // 600 码点自然段前后预览、派单永不切原文、三步升级公平性（防首条独占）、
 // primary 优先于 secondary、转义+锚点+家族备注 4k 封顶后 8k/12k 硬顶复核、
 // 超界自动拆批零吞条目与备注不重复注入。
@@ -23,6 +23,19 @@ await build({
   logLevel: 'silent'
 })
 const mod = await import(pathToFileURL(outfile).href)
+
+// 单一来源核对面：同构打包 prompts/delegation，核对 delegate 档与 REPORT_INLINE_MAX 同源
+const promptsOutfile = path.join(bundleDir, 'prompts-delegation.cjs')
+await build({
+  entryPoints: [path.join(root, 'src/main/prompts/delegation.ts')],
+  outfile: promptsOutfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18',
+  logLevel: 'silent'
+})
+const promptsMod = await import(pathToFileURL(promptsOutfile).href)
 
 const modeOf = (batch, reportId) => batch.itemModes.find((entry) => entry.reportId === reportId)?.mode
 
@@ -59,7 +72,7 @@ console.log('1. 码点计数、代理对安全切片与幂等协议转义：')
 console.log('2. 差异化 inlineMax 常量与 600 码点前后自然段预览：')
 {
   check(
-    mod.FEEDBACK_INLINE_MAX_CP.delegate === 2000
+    mod.FEEDBACK_INLINE_MAX_CP.delegate === 4000
     && mod.FEEDBACK_INLINE_MAX_CP.consult === 4000
     && mod.FEEDBACK_INLINE_MAX_CP.investigate === 3500
     && mod.FEEDBACK_INLINE_MAX_CP.council === 2000
@@ -67,6 +80,10 @@ console.log('2. 差异化 inlineMax 常量与 600 码点前后自然段预览：
     && mod.FEEDBACK_TOTAL_INJECT_MAX_CP === 12000
     && mod.FEEDBACK_FAMILY_NOTES_MAX_CP === 4000,
     '四类 inlineMax 与 8k/12k/4k 硬预算常数与计划书完全一致'
+  )
+  check(
+    mod.FEEDBACK_INLINE_MAX_CP.delegate === promptsMod.REPORT_INLINE_MAX && promptsMod.REPORT_INLINE_MAX === 4000,
+    '单一来源：delegate 档 inlineMax 即 prompts/delegation 的 REPORT_INLINE_MAX（4000），预算表不另设数'
   )
 
   const para1 = '第一段核心结论：建议保留 runFeedbackState 作为 Run 级唯一真相源，并把 McpDelegationServer 收敛为纯 RPC 门面。'.repeat(4)
@@ -233,7 +250,7 @@ console.log('4. 三步升级公平性、派单永不切原文、primary 优先�
     'primary（第 2 轮）优先于 secondary（第 1 轮）升级为全文'
   )
 
-  // 4c. 派单报告超 2,000 码点绝不切原文（allowPreview: false → omitted + Git 摘录 + read_report({ seq })）
+  // 4c. 派单报告超回灌界绝不切原文（不传 inlineMaxCp 走表默认 = REPORT_INLINE_MAX；allowPreview: false → omitted + Git 摘录 + read_report({ seq })）
   const delegateBatches = mod.planFeedbackBatches({
     items: [{
       reportId: 'dlg_1',
@@ -241,12 +258,11 @@ console.log('4. 三步升级公平性、派单永不切原文、primary 优先�
       worker: 'Coder',
       title: '重构任务',
       status: 'done',
-      rawText: 'DELEGATE_HEAD_' + '码'.repeat(2600) + '_DELEGATE_TAIL',
-      inlineMaxCp: 2000,
+      rawText: 'DELEGATE_HEAD_' + '码'.repeat(4600) + '_DELEGATE_TAIL',
       allowPreview: false,
       renderEntry: ({ mode, body }) => mode === 'full'
         ? `### 队员 Coder 的结果（done，单号 #1）\n${body}`
-        : `### 队员 Coder 的结果（done，单号 #1）\n（报告超过 2000 字已省略原文，请调 agentdeck_read_report({ seq: 1 })）\n[Git 改动摘录]`
+        : `### 队员 Coder 的结果（done，单号 #1）\n（报告超过 4000 字已省略原文，请调 agentdeck_read_report({ seq: 1 })）\n[Git 改动摘录]`
     }],
     assemblePrompt: ({ bodyText }) => `【系统·委派报告】\n\n${bodyText}`
   })
@@ -387,6 +403,99 @@ console.log('6. 元信息超界自动拆批与防吞条目：')
   check(
     batches.every((b) => mod.countCodepoints(b.bodyText) <= 1200 && mod.countCodepoints(b.prompt) <= 2400),
     '拆批后每批正文与总长均严守硬顶'
+  )
+}
+
+// ================= 7. 派单回灌界 4000：2001–4000 整段、恰 4000 整段、4001 不放原文、同批硬顶 =================
+console.log('7. 派单回灌界提升至 4000（delegate 条目不传 inlineMaxCp，走 FEEDBACK_INLINE_MAX_CP.delegate 表默认）：')
+{
+  const delegateItem = (seq, bodyCp) => ({
+    reportId: `dlg_${seq}`,
+    kind: 'delegate',
+    seq,
+    worker: `W${seq}`,
+    title: `任务 ${seq}`,
+    status: 'done',
+    rawText: `HEAD_${seq}_` + '文'.repeat(bodyCp) + `_TAIL_${seq}_`,
+    allowPreview: false,
+    renderEntry: ({ mode, body }) => mode === 'full'
+      ? `### 队员 W${seq} 的结果（done，单号 #${seq}）\n${body}`
+      : `### 队员 W${seq} 的结果（done，单号 #${seq}）\n（报告超过回灌界已省略原文，请调 agentdeck_read_report({ seq: ${seq} })）\n[Git 改动摘录]\n— 全文入口 —`
+  })
+
+  // 7a. 2001–4000 区间（旧界之上）整段回灌
+  const midBatches = mod.planFeedbackBatches({
+    items: [delegateItem(1, 2600)],
+    assemblePrompt: ({ bodyText }) => `【系统·委派报告】\n\n${bodyText}`
+  })
+  check(
+    midBatches.length === 1 && modeOf(midBatches[0], 'dlg_1') === 'full'
+    && midBatches[0].prompt.includes('HEAD_1_') && midBatches[0].prompt.includes('_TAIL_1_'),
+    '2615 码点派单报告（2001–4000 区间）整段回灌，首尾完整'
+  )
+
+  // 7b. 恰好 4000 码点整段回灌（码点级边界含界）
+  const exactRaw = `HEAD_2_` + '文'.repeat(3985) + `_TAIL_2_`
+  check(mod.countCodepoints(exactRaw) === 4000, `前置：恰界样本 ${mod.countCodepoints(exactRaw)} = 4000 码点`)
+  const exactBatches = mod.planFeedbackBatches({
+    items: [delegateItem(2, 3985)],
+    assemblePrompt: ({ bodyText }) => `【系统·委派报告】\n\n${bodyText}`
+  })
+  check(
+    exactBatches.length === 1 && modeOf(exactBatches[0], 'dlg_2') === 'full'
+    && exactBatches[0].prompt.includes('HEAD_2_') && exactBatches[0].prompt.includes('_TAIL_2_'),
+    '恰好 4000 码点整段回灌（码点级边界含界）'
+  )
+
+  // 7c. 4001 码点：不放原文、不切片，仍给 git 改动清单与全文入口
+  const overRaw = `HEAD_3_` + '文'.repeat(3986) + `_TAIL_3_`
+  check(mod.countCodepoints(overRaw) === 4001, `前置：超界样本 ${mod.countCodepoints(overRaw)} = 4001 码点`)
+  const overBatches = mod.planFeedbackBatches({
+    items: [delegateItem(3, 3986)],
+    assemblePrompt: ({ bodyText }) => `【系统·委派报告】\n\n${bodyText}`
+  })
+  check(
+    overBatches.length === 1 && modeOf(overBatches[0], 'dlg_3') === 'omitted'
+    && !overBatches[0].prompt.includes('HEAD_3_') && !overBatches[0].prompt.includes('_TAIL_3_')
+    && !overBatches[0].prompt.includes('文'.repeat(50)),
+    '4001 码点整段省略且绝不切片（首尾标记与任何 ≥50 码点片段都不进正文）'
+  )
+  check(
+    overBatches[0].prompt.includes('[Git 改动摘录]') && overBatches[0].prompt.includes('— 全文入口 —'),
+    '4001 码点仍给 git 改动清单与全文入口'
+  )
+
+  // 7d. 三份 3000–4000 报告同批：8k/12k 硬顶不破、一条不丢、放不下的给全文入口
+  const mixedBatches = mod.planFeedbackBatches({
+    items: [delegateItem(11, 3400), delegateItem(12, 3600), delegateItem(13, 3800)],
+    assemblePrompt: ({ bodyText }) => `【系统·委派报告】\n\n${bodyText}`
+  })
+  const mixedIds = mixedBatches.flatMap((b) => b.reportIds)
+  check(
+    mixedIds.length === 3 && new Set(mixedIds).size === 3,
+    `三份大报告条目一条不丢（${mixedBatches.length} 批承载 3 条）`
+  )
+  check(
+    mixedBatches.every((b) => mod.countCodepoints(b.bodyText) <= mod.FEEDBACK_BATCH_BODY_MAX_CP),
+    `同批正文 ≤ 8,000 码点（最大 ${Math.max(...mixedBatches.map((b) => mod.countCodepoints(b.bodyText)))}）`
+  )
+  check(
+    mixedBatches.every((b) => mod.countCodepoints(b.prompt) <= mod.FEEDBACK_TOTAL_INJECT_MAX_CP),
+    `同批拼装总长 ≤ 12,000 码点（最大 ${Math.max(...mixedBatches.map((b) => mod.countCodepoints(b.prompt)))}）`
+  )
+  check(
+    mixedBatches.every((b) => b.itemModes.every((m) => m.mode === 'full' || m.mode === 'omitted')),
+    '派单条目绝不降级为切片预览（只有整段全文或超界省略）'
+  )
+  check(
+    modeOf(mixedBatches[0], 'dlg_11') === 'full' && modeOf(mixedBatches[0], 'dlg_12') === 'full',
+    '预算内较短的两份整段回灌'
+  )
+  check(
+    modeOf(mixedBatches[0], 'dlg_13') === 'omitted'
+    && mixedBatches[0].prompt.includes('[Git 改动摘录]') && mixedBatches[0].prompt.includes('— 全文入口 —')
+    && !mixedBatches[0].prompt.includes('HEAD_13_'),
+    '放不下的一份给 git 改动清单 + 全文入口，原文不进正文'
   )
 }
 

@@ -8,10 +8,11 @@ import {
   type DispatchLedger
 } from '../../../shared/dispatch-identity'
 import type { ProtocolActionData, Task } from '../../../shared/types'
-import { mergeChildToBase, type AutoMergeHostPorts, type ReviewMergeOutcome, type RunBaseMergeTracker } from '../../auto-merge'
+import type { AutoMergeHostPorts, RunBaseMergeTracker } from '../../auto-merge'
 import type { AgentBackend } from '../../backends/types'
 import { decideChildReview, type ChildReviewPorts } from '../../child-review'
 import { deliverySourceUnchanged } from '../../delivery-handoff'
+import { countUnmergedApprovals, mergeApprovedDeliveries, readReviewSources, trackReview } from '../../delivery-merge'
 import type { RunClaim } from '../../execution/identity'
 import type { McpRunBinding } from '../../mcp-delegation-server'
 import type { DispatchLedgerMutationResult, TaskExpectation, TaskStore } from '../../store'
@@ -22,7 +23,7 @@ import { resolveTaskReportCopyHint, type ReportCopyHintPorts } from './report-co
 
 export interface ReviewPorts extends ReportCopyHintPorts {
   readonly store: Pick<TaskStore, 'get' | 'list' | 'matches'>
-  readonly dispatchRecovery: Pick<DispatchRecovery, 'ensureRecoveryAdoptedForRun' | 'recordProtectedBarrier'>
+  readonly dispatchRecovery: Pick<DispatchRecovery, 'ensureRecoveryAdoptedForRun'>
   isCurrentRun(claim: RunClaim): boolean
   opts(): { autoMergeToBase?: boolean }
   readonly teamEvolution: TeamEvolutionService | null
@@ -49,17 +50,23 @@ export interface ReviewPorts extends ReportCopyHintPorts {
 export function createReviewHandlers(
   ctx: McpBindingContext,
   ports: ReviewPorts
-): Pick<McpRunBinding, 'submitReview' | 'matchesChildVersion' | 'resolveReportCopyHint' | 'recordRound' | 'recordDispatchFact'> {
+): Pick<McpRunBinding, 'submitReview' | 'mergeReviewed' | 'matchesChildVersion' | 'resolveReportCopyHint' | 'recordRound' | 'recordDispatchFact'> {
   const { taskId, claim, backend, expected, getLiveContext } = ctx
   return {
     submitReview: async ({ childId, seq, verdict, note, expected: rawChildExpected }) => {
       if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
       ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
+      const tracker = ports.opts().autoMergeToBase === true ? ports.getOrCreateMergeTracker(taskId, claim.runId) : undefined
+      const before = ports.store.get(childId)?.deliveryReview?.at
+      const read = tracker && verdict === 'pass' ? await readReviewSources(ports.store, tracker, { leaderTaskId: taskId, childId, seq }) : undefined
+      const latest = ports.store.get(childId)?.deliveryReview
+      if (read && latest?.verdict === 'fail' && latest.at !== before) return { ok: false, error: `子单 #${seq} 刚被另一次审核退回，本次通过未记录` }
       const decided = decideChildReview(ports.childReviewPorts(taskId, claim.runId, expected), {
-        childId, seq, verdict, ...(note ? { note } : {}), ...(rawChildExpected ? { expected: rawChildExpected } : {})
+        childId, seq, verdict, ...(note ? { note } : {}), ...(rawChildExpected ? { expected: rawChildExpected } : {}),
+        ...(read ? { sources: read.sources, targetBranch: read.targetBranch } : {})
       })
       if (!decided.ok) return decided
-      const { child, expected: childExpected, childRunId: expectedChildRunId } = decided
+      const { child, expected: childExpected } = decided
       let workerReview: { total: number; failed: number; highFailureAlert: boolean } | undefined
       if (verdict === 'fail' && ports.teamEvolution && child.agentId) {
         const live = getLiveContext()
@@ -76,25 +83,24 @@ export function createReviewHandlers(
           }
         }
       }
-      let merge: ReviewMergeOutcome | undefined
-      if (verdict === 'pass' && ports.opts().autoMergeToBase === true) {
-        if (childExpected && !ports.store.matches(childId, childExpected)) {
-          return { ok: false, error: `子单 #${seq} 在审核合入前已进入新运行或归属已变化，取消自动合入` }
-        }
-        // P-2 正向恢复屏障：在即时合入之前写入 integration_started（共享合入函数内亦双保险覆盖）
-        ports.dispatchRecovery.recordProtectedBarrier(taskId, ports.store.get(childId) ?? child, 'integration_started', expectedChildRunId)
-        const tracker = ports.getOrCreateMergeTracker(taskId, claim.runId)
-        merge = await mergeChildToBase(ports.autoMergePorts(), tracker, {
-          leaderTaskId: taskId,
-          childId,
-          seq,
-          expectedLeader: expected,
-          ...(childExpected ? { expectedChild: childExpected } : {}),
-          trigger: 'review_pass',
-          isActive: () => ports.isCurrentRun(claim)
-        })
+      // 只登记结论，合入由 mergeReviewed 或收尾执行
+      const pendingMerge = !!tracker && trackReview(ports.store, tracker, {
+        leaderTaskId: taskId, childId, seq, verdict, ...(childExpected ? { expected: childExpected } : {}), ...(read ? { read } : {})
+      })
+      return { ok: true, ...(workerReview ? { workerReview } : {}), ...(pendingMerge ? { pendingMerge } : {}) }
+    },
+    mergeReviewed: async () => {
+      if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+      if (ports.opts().autoMergeToBase !== true) {
+        return { ok: false, error: '用户已关闭自动合入，已通过的交付会在收尾时保存到集成分支' }
       }
-      return { ok: true, ...(workerReview ? { workerReview } : {}), ...(merge ? { merge } : {}) }
+      ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
+      const tracker = ports.getOrCreateMergeTracker(taskId, claim.runId)
+      const results = await mergeApprovedDeliveries(ports.autoMergePorts(), tracker, {
+        leaderTaskId: taskId, expectedLeader: expected, isActive: () => ports.isCurrentRun(claim)
+      })
+      if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效，未完成的合入会在任务结束后重试' }
+      return { ok: true, results: results.map(({ seq, outcome }) => ({ seq, ...outcome })), remaining: countUnmergedApprovals(ports.autoMergePorts().store, tracker) }
     },
     matchesChildVersion: (childId, childExpected) => {
       if (!ports.store.matches(childId, childExpected)) return false

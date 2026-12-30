@@ -616,7 +616,7 @@ try {
     const staleTracker = new RunBaseMergeTracker(leader.id, run1Id)
     const staleMerge = await mergeChildToBase(runner.autoMergePorts(), staleTracker, {
       leaderTaskId: leader.id, childId: mcpChildId, seq: 1,
-      expectedLeader: { runId: run1Id }, trigger: 'loop_end', isActive: () => true
+      expectedLeader: { runId: run1Id }, isActive: () => true
     })
     ok(staleMerge.status === 'failed' && String(staleMerge.message ?? '').includes('归属已转移'),
       `11 旧 Run 合入回调因有效 owner 转移而落空（status=${staleMerge.status}, msg=${staleMerge.message}）`)
@@ -1059,8 +1059,8 @@ try {
       recordIntegrationBarrier: () => { throw new Error('injected barrier boom on non-protected') }
     }
     const tracker50 = new RunBaseMergeTracker(leader50.id, 'run50_1')
-    const mPrompt = await mergeChildToBase(throwingPorts50, tracker50, { leaderTaskId: leader50.id, childId: promptChild50.id, seq: 1, expectedLeader: { runId: 'run50_1' }, trigger: 'loop_end', isActive: () => true })
-    const mBorrow = await mergeChildToBase(throwingPorts50, tracker50, { leaderTaskId: leader50.id, childId: borrowChild50.id, seq: 2, expectedLeader: { runId: 'run50_1' }, trigger: 'loop_end', isActive: () => true })
+    const mPrompt = await mergeChildToBase(throwingPorts50, tracker50, { leaderTaskId: leader50.id, childId: promptChild50.id, seq: 1, expectedLeader: { runId: 'run50_1' }, isActive: () => true })
+    const mBorrow = await mergeChildToBase(throwingPorts50, tracker50, { leaderTaskId: leader50.id, childId: borrowChild50.id, seq: 2, expectedLeader: { runId: 'run50_1' }, isActive: () => true })
     ok(mPrompt.status === 'merged' && fs.existsSync(path.join(repo50, 'prompt50.txt')), `50 Prompt/无 dispatchId 子单在屏障异常时照常合入（status=${mPrompt.status}）`)
     ok(mBorrow.status === 'merged' && fs.existsSync(path.join(repo50, 'borrow50.txt')), `50 借调子单在屏障异常时照常合入（status=${mBorrow.status}）`)
     await runner50.shutdown()
@@ -3779,7 +3779,7 @@ try {
         recordIntegrationBarrier: (input) => barrierCalls8a.push({ leaderTaskId: input.leaderTaskId, childId: input.child.id, childRunId: input.childRunId })
       },
       tracker8a,
-      { leaderTaskId: topLeader.id, childId: subLeader.id, seq: 1, trigger: 'review_pass', expectedLeader: { status: 'running', runId: 'R_top_8a' }, isActive: () => true }
+      { leaderTaskId: topLeader.id, childId: subLeader.id, seq: 1, expectedLeader: { status: 'running', runId: 'R_top_8a' }, isActive: () => true }
     )
     ok(res8a.status === 'merged', `2F-P2-8a 含 inherited 来源合入成功（status=${res8a.status}）`)
     ok(barrierCalls8a.some((b) => b.leaderTaskId === topLeader.id && b.childId === subLeader.id && b.childRunId === 'R_sub_8a'),

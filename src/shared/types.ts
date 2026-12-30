@@ -842,7 +842,12 @@ export interface Task extends RelayTaskFields {
   deliveryTransferToTaskId?: string
   /** Inherited pending branches require a fresh source/target review. */
   deliveryIntegrationNeedsReview?: boolean
-  deliveryReview?: { verdict: 'pass' | 'fail'; childRunId: string; reviewerRunId: string; at: number }
+  deliveryReview?: {
+    verdict: 'pass' | 'fail'; childRunId: string; reviewerRunId: string; at: number
+    /** 通过时有改动的来源及其提交。领队收尾后清掉；还留着说明领队在合入前中断，由待合入队列接手 */
+    sources?: Record<string, string>
+    targetBranch?: string
+  }
   delegateSourceRunId?: string
   /** 委派子单当前有效 owner Run（P-2 经恢复交接收编后写入；缺省等于 delegateSourceRunId，外部建单不可注入） */
   delegateOwnerRunId?: string

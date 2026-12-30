@@ -22,7 +22,7 @@ import type {
 import type { DelegationSessionRuntime } from './runtime'
 import { ancestorBudget } from './budget'
 import { adoptDelegationTurn } from './adopt'
-import { listTransferredDeliveries, transferableReviewEntries } from '../delivery-handoff'
+import { listTransferredDeliveries, approvedTransfers, transferableReviewEntries } from '../delivery-handoff'
 import { feedbackRejections } from './rejections'
 import { runDelegationWaitStep } from './wait-step'
 import { finalizeDelegationSession } from './finalize'
@@ -108,7 +108,9 @@ export async function createDelegationSession(
   }
 
   const transferred = task.transfer && runId ? transferableReviewEntries(store.list(), taskId, runId) : []
-  const hasRepo = (subs.length > 0 || transferred.length > 0) && task.workdir ? await isGitRepo(task.workdir) : false
+  // 首回合就审核通过的转接交付不再回灌，但收尾仍要合入
+  const approved = task.transfer && runId && ctx.opts().autoMergeToBase === true ? approvedTransfers(store.list(), taskId, runId) : []
+  const hasRepo = (subs.length > 0 || transferred.length > 0 || approved.length > 0) && task.workdir ? await isGitRepo(task.workdir) : false
   if (!active()) return null
   const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
   if (!active()) return null
@@ -155,6 +157,7 @@ export async function createDelegationSession(
     observeOnlyChildIds: new Set<string>()
   }
 
+  state.allChildren.push(...approved.map(child => child.id))
   // Deliver through the existing report/review path, without starting old workers.
   for (const entry of transferred) {
     const child = store.get(entry.childId)

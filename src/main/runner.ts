@@ -143,6 +143,7 @@ import { FlowEngine, type FlowState } from './pipeline/flow'
 import { StartNode, RunningNode, type ExecutionPorts } from './pipeline/nodes'
 import { decideRetry } from './retry-policy'
 import { runRelayCommand } from './runner/relay-command'
+import { landedTarget } from './delivery-merge'
 import { relayHold, stopManagedByCommand } from './relay-gate'
 import { transferredWorkerIds } from './relay-safety'
 import { DSH_TURN_BUDGET_MS } from './backends/dsh'
@@ -2223,10 +2224,7 @@ export class TaskRunner {
       store: this.store,
       runId,
       leaderTaskId: taskId,
-      mergedBranch: (childId) => {
-        const tracker = this.runScopes.peek(runId)?.mergeTracker
-        return tracker?.mergedChildIds.has(childId) ? tracker.baseBranch : undefined
-      },
+      mergedBranch: (childId) => landedTarget(this.runScopes.peek(runId)?.mergeTracker, taskId, this.store.get(childId)),
       recordBarrier: (child, childRunId) => this.dispatchRecovery.recordProtectedBarrier(taskId, child, 'review_started', childRunId),
       applyReview: (childId, verdict, note, childExpected) => this.applyChildReview(childId, verdict, note, childExpected),
       emitAction: (action, text) => this.emitProtocolAction(taskId, action, text, expected)

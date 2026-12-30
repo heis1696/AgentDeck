@@ -921,6 +921,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     const P4_ASK_USER_SCHEMA_DELTA_BYTES = -2
     // tune_worker 移除 sharedWorkspace，增加 worker、name、systemPrompt、reason 长度约束。
     const TUNE_PROPOSAL_SCHEMA_DELTA_BYTES = -22
+    // P-5 审核与合入分开：领队画像各 +1 工具 agentdeck_merge_reviewed（无参数，inputSchema +62B），submit_review 描述同步缩短
+    const P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES = 62
 
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
@@ -939,11 +941,11 @@ console.log('3. 端到端 MCP 委派闭环：')
     //   json +982 / schema +579 / desc +330）：leader-full 实测 22577->23559 / 15460->16039 / 5437->5767，预算按实测定稿；
     //   solo 实测 12018->13000 / 8034->8613 / 3044->3374，预算按实测定稿
     const PROFILE_BUDGETS = {
-      'leader-basic': { toolsCount: 6, maxToolsJsonBytes: 6250, maxInputSchemasJsonBytes: 4160, maxTopLevelDescriptionBytes: 1675 },
-      'leader-full': { toolsCount: 26, maxToolsJsonBytes: 23559, maxInputSchemasJsonBytes: 16039, maxTopLevelDescriptionBytes: 5767 },
-      'leader-roster-1': { toolsCount: 7, maxToolsJsonBytes: 7000, maxInputSchemasJsonBytes: 4660, maxTopLevelDescriptionBytes: 1880 },
-      'leader-roster-5': { toolsCount: 7, maxToolsJsonBytes: 7350, maxInputSchemasJsonBytes: 4750, maxTopLevelDescriptionBytes: 2120 },
-      'leader-roster-20': { toolsCount: 7, maxToolsJsonBytes: 8650, maxInputSchemasJsonBytes: 5100, maxTopLevelDescriptionBytes: 3060 },
+      'leader-basic': { toolsCount: 7, maxToolsJsonBytes: 6400, maxInputSchemasJsonBytes: 4200, maxTopLevelDescriptionBytes: 1780 },
+      'leader-full': { toolsCount: 27, maxToolsJsonBytes: 23800, maxInputSchemasJsonBytes: 16100, maxTopLevelDescriptionBytes: 5880 },
+      'leader-roster-1': { toolsCount: 8, maxToolsJsonBytes: 7150, maxInputSchemasJsonBytes: 4700, maxTopLevelDescriptionBytes: 1980 },
+      'leader-roster-5': { toolsCount: 8, maxToolsJsonBytes: 7500, maxInputSchemasJsonBytes: 4800, maxTopLevelDescriptionBytes: 2220 },
+      'leader-roster-20': { toolsCount: 8, maxToolsJsonBytes: 8800, maxInputSchemasJsonBytes: 5150, maxTopLevelDescriptionBytes: 3150 },
       worker: { toolsCount: 4, maxToolsJsonBytes: 1980, maxInputSchemasJsonBytes: 1070, maxTopLevelDescriptionBytes: 630 },
       solo: { toolsCount: 15, maxToolsJsonBytes: 13000, maxInputSchemasJsonBytes: 8613, maxTopLevelDescriptionBytes: 3374 },
       office: { toolsCount: 7, maxToolsJsonBytes: 5000, maxInputSchemasJsonBytes: 3050, maxTopLevelDescriptionBytes: 1470 },
@@ -1120,7 +1122,8 @@ console.log('3. 端到端 MCP 委派闭环：')
 
     // ================= 9. 暴露条件与 inputSchema 不变断言（验收 20） =================
     console.log('9. 工具暴露条件与 inputSchema 逐字节不变断言：')
-    const borrowSchemaJson = JSON.stringify(borrowTool.inputSchema)
+    // 借调 summary 说明引用派单回灌界，该界由 2000 调到 4000；换回旧值后须与压缩前逐字节一致
+    const borrowSchemaJson = JSON.stringify(borrowTool.inputSchema).replace(`超过 ${promptsMod.REPORT_INLINE_MAX} 字`, '超过 2000 字')
     const councilSchemaJson = JSON.stringify(councilTool.inputSchema)
     check(
       utf8Bytes(borrowSchemaJson) === PRE_COMPRESSION_BASELINE.borrowSchemaBytes
@@ -1133,13 +1136,13 @@ console.log('3. 端到端 MCP 委派闭环：')
       '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
-    // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B = 16015B（26 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES
+    // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B、P-5 主动合入 +62B = 16077B（27 个工具）
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 26 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) + 调优提案(${TUNE_PROPOSAL_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      `9：leader-full 全部 27 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) + 调优提案(${TUNE_PROPOSAL_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {

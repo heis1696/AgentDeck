@@ -277,6 +277,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
     if (!isJsonObject(r) || (r.verdict !== 'pass' && r.verdict !== 'fail')
       || typeof r.childRunId !== 'string' || !r.childRunId || typeof r.reviewerRunId !== 'string' || !r.reviewerRunId
       || typeof r.at !== 'number' || !Number.isFinite(r.at) || r.at <= 0) delete out.deliveryReview
+    else if (r.sources !== undefined && (!isJsonObject(r.sources) || Object.values(r.sources).some((sha) => typeof sha !== 'string'))) delete r.sources
   }
   if (typeof out.delegateSourceRunId !== 'string' || !out.delegateSourceRunId) delete out.delegateSourceRunId
   if (typeof out.delegateOwnerRunId === 'string' && out.delegateOwnerRunId.trim()) out.delegateOwnerRunId = out.delegateOwnerRunId.trim()

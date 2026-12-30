@@ -6441,8 +6441,8 @@ try {
             const store = new TaskStore(path.join(dir, 'h1b'))
             const parent = store.create({ title: 'h1b-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
             store.update(parent.id, { status: 'running', runId: 'run_h1b_p' })
-            const longA1 = 'A_V1_LONG_BODY_'.repeat(220)
-            const longB1 = 'B_V1_LONG_BODY_'.repeat(220)
+            const longA1 = 'A_V1_LONG_BODY_'.repeat(300)
+            const longB1 = 'B_V1_LONG_BODY_'.repeat(300)
             const childA = store.create({ title: 'child-A', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
             const childB = store.create({ title: 'child-B', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
             store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: longA1, endedAt: 1000 })
@@ -7144,7 +7144,7 @@ try {
                 pushEvent: () => {},
                 setMcpActiveReports: (reports) => { latestMcpReports = reports.map((r) => ({ ...r })) },
                 applyReview: ({ childId, verdict }) => { appliedReviews.push({ cid: childId, verdict }); return { ok: true, child: store.get(childId) } },
-                onReviewPassMerge: async (cid) => { mergedChildren.push(cid); return undefined }
+                trackReview: ({ childId }) => { mergedChildren.push(childId) }
               }
             )
             assert.equal(sentPrompt.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 旧正文必须被同步替换，绝不得发给领队')
@@ -7650,7 +7650,6 @@ try {
               seq: 1,
               expectedLeader: { status: 'running', runId: 'run_r3q_lead' },
               expectedChild: v1Expected,
-              trigger: 'review_pass',
               isActive: () => true
             })
             await flushMicrotasks()
@@ -7669,14 +7668,13 @@ try {
               seq: 2,
               expectedLeader: { status: 'running', runId: 'run_r3q_lead' },
               expectedChild: c2Expected,
-              trigger: 'review_pass',
               isActive: () => true
             })
             assert.equal(okOutcome.status, 'merged', '版本一致的正对照组子单必须正常合入 main')
             assert.equal(existsSync(path.join(repoDir, 'ok_match.txt')), true, '正对照组改动必须真实落到 main')
           }
 
-          // R3-2：真实 TaskRunner MCP submitReview 排队期间换代——expectedChild 必须透传进 mergeChildToBase，排队中换代绝不合入 v2
+          // R3-2：真实 TaskRunner 审核通过后主动合入，排队期间换代——审核时的版本必须带进合入，绝不合入 v2
           {
             const repoDir = await mkdtemp(path.join(dir, 'repo-mcp-'))
             await initRepo(repoDir, [
@@ -7707,14 +7705,16 @@ try {
             const gateSignal = new Promise((r) => { releaseGate = r })
             const gateP = tracker.enqueue(() => gateSignal)
             const binding = runner.buildMcpRunBinding(leader.id, claim, mockBackend)
-            const reviewP = binding.submitReview({ childId: c1.id, seq: 1, verdict: 'pass', expected: v1Expected })
+            const reviewRes = await binding.submitReview({ childId: c1.id, seq: 1, verdict: 'pass', expected: v1Expected })
+            assert.equal(reviewRes.ok && reviewRes.pendingMerge, true, '合入队列被占用时审核仍须立即返回')
+            const mergeP = binding.mergeReviewed()
             await flushMicrotasks()
-            // submitReview 已将合入排进 tracker 队列；排队期间子单换代并以 v2 完成
+            // 合入已排进 tracker 队列；排队期间子单换代并以 v2 完成
             store.update(c1.id, { status: 'done', runId: 'run_m1_v2', attempt: 2, endedAt: 4002, result: 'V2_MCP_UNREVIEWED' })
             releaseGate()
             await gateP
-            const reviewRes = await reviewP
-            assert.equal(reviewRes.merge?.status, 'failed', 'M5-R3-Runner-ReviewQueuedDrift 违例：MCP submitReview 必须把 expectedChild 透传进 mergeChildToBase，排队期间换代不得合入 v2')
+            const mergeRes = await mergeP
+            assert.equal(mergeRes.results?.[0]?.status, 'failed', 'M5-R3-Runner-ReviewQueuedDrift 违例：主动合入必须带上审核时的子单版本，排队期间换代不得合入 v2')
             assert.equal(existsSync(path.join(repoDir, 'v2_mcp_unreviewed.txt')), false, 'M5-R3-Runner-ReviewQueuedDrift 违例：MCP 审核排队期间换代产生的 v2 提交绝不得合入 main')
             await runner.shutdown()
           }
@@ -8199,9 +8199,9 @@ try {
         {
           id: 'm5-r3-runner-review-drops-expected',
           entry: 'src/main/runner.ts',
-          file: 'runner.ts',
-          find: "          ...(childExpected ? { expectedChild: childExpected } : {}),\n          trigger: 'review_pass',",
-          replacement: "          trigger: 'review_pass',",
+          file: 'delivery-merge.ts',
+          find: 'seq: item.seq, expectedChild: item.expected }',
+          replacement: 'seq: item.seq }',
           expect: 'M5-R3-Runner-ReviewQueuedDrift 违例',
           suite: 'm5-redteam-r3-closure',
           run: (mod) => runM5RedteamR3Closure({ RunnerCtor: mod.TaskRunner })
@@ -8210,8 +8210,8 @@ try {
           id: 'm5-r3-loopend-skips-delivered-check',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: '    // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n    const deliveredExpected = deliveredChildExpectations.get(cid)\n    if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n      note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n      continue\n    }\n    await mergeChildToBase(autoMergePorts, mergeTracker, {\n      leaderTaskId: taskId,\n      childId: cid,\n      seq: idx,\n      expectedLeader: expected,\n      expectedChild: deliveredExpected,\n      trigger: \'loop_end\',\n      isActive: active\n    })',
-          replacement: '    await mergeChildToBase(autoMergePorts, mergeTracker, {\n      leaderTaskId: taskId,\n      childId: cid,\n      seq: idx,\n      expectedLeader: expected,\n      trigger: \'loop_end\',\n      isActive: active\n    })',
+          find: "    // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n    const deliveredExpected = mergeTracker.approved.get(cid)?.expected ?? deliveredChildExpectations.get(cid)\n    if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n      note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n      continue\n    }\n    items.push({ childId: cid, seq: idx, expectedChild: deliveredExpected })",
+          replacement: '    items.push({ childId: cid, seq: idx })',
           expect: 'M5-R3-AutoMerge-LoopEndDrift 违例',
           suite: 'm5-redteam-r3-closure',
           run: (mod) => runM5RedteamR3Closure({ DelegateMod: mod })

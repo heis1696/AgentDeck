@@ -87,6 +87,7 @@ try {
       contents: [
         `export * as git from './src/main/git'`,
         `export * as merge from './src/main/auto-merge'`,
+        `export * as delivery from './src/main/delivery-merge'`,
         `export * as lock from './src/main/git-ui/lock'`,
         `export { GitWorkbenchService } from './src/main/git-ui'`,
         `export { TaskRunner } from './src/main/runner'`
@@ -99,7 +100,7 @@ try {
   })
   const loaded = await import(pathToFileURL(outfile).href)
   api = loaded.git
-  const { merge, lock, TaskRunner, GitWorkbenchService } = loaded
+  const { merge, delivery, lock, TaskRunner, GitWorkbenchService } = loaded
 
   {
     const dir = initRepo('mixed-fallback')
@@ -198,12 +199,12 @@ try {
     const input = { leaderTaskId: task.id, childId: child.id, seq: 1, expectedLeader: {}, isActive: () => true }
     write(dir, 'file.txt', 'local edit\n')
     write(dir, 'feature.txt', 'user draft\n')
-    const deferred = await merge.mergeChildToBase(ports, tracker, { ...input, trigger: 'review_pass' })
+    const deferred = await merge.mergeChildToBase(ports, tracker, { ...input, })
     assert.equal(deferred.status, 'fallback_dirty', deferred.message)
     assert.ok(tracker.pendingBranches.has(branch))
     assert.equal(read(dir, 'feature.txt'), 'user draft\n')
     fs.rmSync(path.join(dir, 'feature.txt'))
-    const retried = await merge.mergeChildToBase(ports, tracker, { ...input, trigger: 'loop_end' })
+    const retried = await merge.mergeChildToBase(ports, tracker, input)
     assert.equal(retried.status, 'merged', retried.message)
     assert.equal(read(dir, 'feature.txt'), 'child edit\n')
     assert.equal(read(dir, 'file.txt'), 'local edit\n')
@@ -294,13 +295,13 @@ try {
     store.list = () => [task, child]
     store.get = id => store.list().find(item => item.id === id)
     const tracker = new merge.RunBaseMergeTracker(task.id, 'run')
-    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, expectedLeader: {}, isActive: () => true, trigger: 'review_pass' }
+    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, expectedLeader: {}, isActive: () => true }
     const first = await watchGit(() => merge.mergeChildToBase(ports, tracker, input), args => args.includes('merge-tree'))
     assert.equal(first.result.status, 'failed', first.result.message)
-    assert.match(first.result.message, /计算合并结果.*不要重复提交审核/)
+    assert.match(first.result.message, /计算合并结果.*无需重复操作/)
     const repeat = await watchGit(() => merge.mergeChildToBase(ports, tracker, input))
     assert.equal(repeat.result.message, first.result.message)
-    assert.equal(repeat.calls.some(args => args.includes('merge-tree')), false, '重复审核不重跑合入')
+    assert.equal(repeat.calls.some(args => args.includes('merge-tree')), false, '重复合入不重跑')
     const info = merge.buildAutoMergeIntegrationInfo(tracker)
     assert.deepEqual([info.pendingBranches, info.retryHeads], [[branch], { [branch]: source }], '留给待合入队列重试')
     assert.equal(read(dir, 'file.txt'), 'base\n')
@@ -308,15 +309,18 @@ try {
     const queued = new merge.RunBaseMergeTracker(task.id, 'run-2')
     const hold = gate()
     const blocker = lock.withRepoWriteLock(dir, () => hold.promise)
-    const answer = await merge.mergeChildToBase(ports, queued, { ...input, limitMs: 150 })
+    store.matches = () => true
+    const [{ outcome: answer }] = await delivery.mergeDeliveries(ports, queued, { leaderTaskId: task.id, expectedLeader: {}, isActive: () => true, items: [{ childId: child.id, seq: 1 }], totalLimitMs: 150 })
     assert.equal(answer.status, 'failed')
     assert.match(answer.message, /仓库正被其他 Git 操作占用/)
+    assert.match(task.integration.note, /仓库正被其他 Git 操作占用/, '没合入的原因写进任务记录')
+    assert.deepEqual(task.integration.retryHeads, { [branch]: source })
     hold.open()
     await blocker
     await queued.enqueue(async () => {})
     assert.equal(read(dir, 'file.txt'), 'base\n', '答复之后不得再改工作区')
     assert.ok(queued.pendingBranches.has(branch))
-    console.log('OK 只核对涉及的文件，超时与出错如实说明，重复审核不重跑')
+    console.log('OK 只核对涉及的文件，超时与出错如实说明，重复合入不重跑')
   }
 
   for (const mode of ['merge', 'realign']) {
@@ -665,7 +669,7 @@ try {
     store.get = id => id === task.id ? task : child
     let claims = 0
     store.claimGitOperation = () => { claims++; return undefined }
-    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, trigger: 'review_pass', expectedLeader: {}, isActive: () => true }
+    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, expectedLeader: {}, isActive: () => true }
     let queued
     await lock.withRepoWriteLock(dir, async () => {
       queued = retry ? merge.retryPendingIntegrationBranchToBase(ports, tracker, input) : merge.mergeChildToBase(ports, tracker, input)

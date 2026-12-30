@@ -487,7 +487,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       const reviews = isMcp ? [] : parseReviews(turn.response)
       const settledReviews = await reviewDeliveredChildren({
         store, note, active, observeOnlyChildIds: state.observeOnlyChildIds, reviewVerdicts: state.reviewVerdicts,
-        applyReview: ctx.applyReview, ...(autoMergeToBase ? { mergeOnPass: ctx.onReviewPassMerge } : {})
+        applyReview: ctx.applyReview, ...(autoMergeToBase ? { readReviewSources: ctx.readReviewSources, trackReview: ctx.trackReview, mergeApproved: ctx.mergeApproved } : {})
       }, deliverIds.map((childId) => ({ childId, seq: childSeqMap.get(childId) ?? 0, call: deliverCalls.get(childId) })), deliverExpectations, reviews, mcpReviewedIds)
       if (!settledReviews) { state.abandoned = true; return { handled: false, abandoned: true } }
       rt.scanTexts = [turn.delegationText ?? '', turn.response]

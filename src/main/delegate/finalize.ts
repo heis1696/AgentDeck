@@ -4,6 +4,7 @@ import { leftoverRejectsComment } from '../prompts'
 import { stripDelegates, stripRoundNotes, stripReviews } from './protocol'
 import type { DelegationOutcome } from './types'
 import type { DelegationSessionRuntime } from './runtime'
+import { clearReviewSources } from '../delivery-merge'
 import { autoMergeOnFinalize } from './finalize-auto-merge'
 import { mergeIntoIntegrationBranch } from './finalize-branch'
 
@@ -89,7 +90,10 @@ export async function finalizeDelegationSession(
   }
   if (Object.keys(patch).length > 0) {
     const updated = store.updateIf(taskId, expected, patch)
-    if (updated) pushTask(taskId)
+    if (updated) {
+      if (integrationRecord) clearReviewSources(store, allChildren)
+      pushTask(taskId)
+    }
   }
 
   const rawFinal = finalResponse || scanTexts[0] || scanTexts[1] || ''

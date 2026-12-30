@@ -136,7 +136,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 查验/审查当前现场 | `agentdeck_investigate` 共享只读工作区 | 适合代码审查、只读核查与现场查证；调查单不审核、不可追问。办公室仅会议发言回合可用。 |
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读；非派单报告（会议/咨询/调查/借调）在同任务跨 Run 保持可读且单调编号防碰撞，跨任务与派单 `#seq` 严格隔离；确实读不到时错误文案与返回体附带磁盘副本路径/目录。 |
-| 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
+| 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 只记录结论并立即返回。`pendingMerge=true` 表示改动等待合入，收尾时自动执行。 |
+| 提前合入 | `agentdeck_merge_reviewed`，无参数 | 把已通过的交付合入当前工作区，`results` 逐份给出 `status` 与原因，`remaining` 为仍未合入的份数。仅在需要基于合入后的代码验证或继续派单时调用。 |
 | 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；工具定义（描述、`to` 形态、是否暴露）取会话注册时的快照，会话内不变；注册时具备编外借调能力的会话 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用，注册时没有任何顾问的会话则要到下一次会话才出现该工具。同一咨询的追问合并提交。 |
 | 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
@@ -198,7 +199,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 派单 | 一个 `<delegate>` 标记；系统为它建一个子任务 |
 | 单号 | 回灌汇报给每个子任务编的 `#n`，只在该条汇报内有效 |
 | 回灌 | 系统把结果/拒单作为一条新消息发回会话 |
-| 回灌界 | 结果原文整段进回灌正文的上限（`REPORT_INLINE_MAX` = 2000 字） |
+| 回灌界 | 结果原文整段进回灌正文的上限（`REPORT_INLINE_MAX` = 4000 字） |
 | 拒单 | 派单没有建成子任务；回灌里以「没有被执行」具名说明 |
 | 推进 | 目标模式的一次执行（第 N 次推进） |
 | 接力 | 阶段边界用 `<continue>` 把工作交给新会话（本阶段未完且上下文确实紧张时带 `mode="context"` 同阶段换会话续做，不计完工） |

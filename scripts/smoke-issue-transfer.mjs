@@ -1053,7 +1053,7 @@ try {
       const leaderExpected = { status: 'running', runId: 'new-git-run', executionOwner: claimed.executionOwner }
       const childExpected = { status: 'done', runId: 'child-git-run', delegateOwnerRunId: 'new-git-run' }
       const tracker = new auto.RunBaseMergeTracker(xfer.task.id, 'new-git-run')
-      const input = { leaderTaskId: xfer.task.id, childId: child.id, seq: 1, expectedLeader: leaderExpected, expectedChild: childExpected, trigger: 'review_pass', isActive: () => tStore.matches(xfer.task.id, leaderExpected) }
+      const input = { leaderTaskId: xfer.task.id, childId: child.id, seq: 1, expectedLeader: leaderExpected, expectedChild: childExpected, isActive: () => tStore.matches(xfer.task.id, leaderExpected) }
       fs.writeFileSync(path.join(tree5, 'late-untracked.txt'), 'preserve\n')
       const dirtyReview = decideChildReview({ store: tStore, leaderTaskId: xfer.task.id, runId: 'new-git-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
         { childId: dirty.id, seq: 5, verdict: 'pass', expected: { status: 'done', runId: 'child-dirty-run', delegateOwnerRunId: 'new-git-run' } })

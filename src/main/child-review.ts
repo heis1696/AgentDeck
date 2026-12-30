@@ -11,6 +11,9 @@ export interface ChildReviewInput {
   note?: string
   /** 审核所针对的报告版本；子单换代后旧结论不得写入 */
   expected?: TaskExpectation
+  /** 通过时有改动的来源提交，与结论一起落盘 */
+  sources?: Record<string, string>
+  targetBranch?: string
   /** 结论取自回复正文的 <review>，界面据此不重复画卡片 */
   fromText?: true
 }
@@ -51,6 +54,9 @@ export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInp
   if (expected && !ports.store.matches(childId, expected)) {
     return { ok: false, error: `子单 #${seq} 在报告发出后已进入新运行或归属已变化，禁止把基于旧报告的审核结论写入新版子单` }
   }
+  if (verdict === 'fail' && child.gitOperation) {
+    return { ok: false, error: `子单 #${seq} 正在合入或处理 Git 操作，请等它结束后再审核` }
+  }
   const mergedBranch = child.worktree?.mergedIntoBranch || ports.mergedBranch(childId)
   if (verdict === 'fail' && mergedBranch) {
     return { ok: false, error: `子单 #${seq} 改动已合入 ${mergedBranch}，无法再改判为 fail 排除合入；如需修正请改派新单或直接修复提交` }
@@ -76,12 +82,14 @@ export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInp
       if (handoff && (!live || live.ownerTaskId !== ports.leaderTaskId || live.ownerRunId !== ports.runId
         || live.childRunId !== childRunId || live.state !== 'pending_review')) return false
       if (!handoff && live) return false
-      if (verdict === 'fail' && (current.worktree?.mergedIntoBranch || current.worktree?.mergedAt)) return false
+      if (verdict === 'fail' && (current.gitOperation || current.worktree?.mergedIntoBranch || current.worktree?.mergedAt)) return false
       const knownNonGit = !current.workdir?.trim() || /not a Git worktree|共享工作区（只读协作）/i.test(current.unavailableReason ?? '')
       const reportOnly = knownNonGit && !current.worktree?.branch && !current.integration?.branch && !current.integration?.pendingBranches?.length
         && !(current.gitDiff ?? '').trim() && !(current.gitStat ?? '').trim()
       return !!tx.update(childId, {
-        deliveryReview: { verdict, childRunId, reviewerRunId: ports.runId, at: Date.now() },
+        deliveryReview: { verdict, childRunId, reviewerRunId: ports.runId, at: Date.now(),
+          ...(verdict === 'pass' && !live && input.sources && Object.keys(input.sources).length
+            ? { sources: input.sources, ...(input.targetBranch ? { targetBranch: input.targetBranch } : {}) } : {}) },
         ...(live ? { deliveryHandoff: { ...live, ...target, state: verdict === 'fail' ? 'rejected' : reportOnly ? 'accepted' : 'approved' } } : {})
       }, expected)
     })

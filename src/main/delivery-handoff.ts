@@ -90,6 +90,12 @@ export function isUnresolvedTransferredDelivery(task: Task): boolean {
     && !task.worktree?.mergedIntoBranch && !task.worktree?.mergedAt
 }
 
+/** 本次运行已审核通过、还没合入的转接交付，收尾时要一并处理 */
+export function approvedTransfers(tasks: readonly Task[], ownerTaskId: string, runId: string): Task[] {
+  return listTransferredDeliveries(tasks, ownerTaskId)
+    .filter(child => child.deliveryHandoff?.ownerRunId === runId && child.deliveryHandoff.state === 'approved' && !child.worktree?.mergedIntoBranch)
+}
+
 export function transferableReviewEntries(tasks: readonly Task[], ownerTaskId: string, runId: string): DelegateBatchEntryInput[] {
   return listTransferredDeliveries(tasks, ownerTaskId)
     .filter(child => child.deliveryHandoff?.ownerRunId === runId && child.deliveryHandoff.state === 'pending_review'

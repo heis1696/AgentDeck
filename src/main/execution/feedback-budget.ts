@@ -1,10 +1,14 @@
 // 统一回灌预算与防截断纯函数模块（纯 Node，零运行时 npm 依赖，严禁反向 import runner/delegate/service）：
 // - 码点口径计数与安全切片（代理对算 1 码点，绝不切碎代理对）；
 // - 协议字面量破坏转义（与 delegate.ts 同源，幂等）；
-// - 差异化单条 inlineMax（delegate 2000 / consult 4000 / investigate 3500 / council 2000）；
+// - 差异化单条 inlineMax（delegate=REPORT_INLINE_MAX，与 prompts/delegation 同源单一来源 / consult 4000 / investigate 3500 / council 2000 / borrow 3500）；
 // - 非派单 600 码点前后节选预览（前 400 + 后 200，优先自然段）+「节选，非全文」与 read_report 入口；
 // - 派单超界绝不切片原文；
 // - 三步整批预算分配（① 预留元信息与协议 → ② 非派单公平分预览 → ③ 剩余额度短优先升级全文）+ 自动拆批 + 组装后 8k/12k 硬顶复核。
+
+// 跨层引用说明：prompts/delegation 是纯字符串/常量模块（无 electron、零运行时 npm 依赖），
+// 派单回灌界 REPORT_INLINE_MAX 以它为单一来源，本表只引用不另设数；除此之外本模块仍严禁 import runner/delegate/service。
+import { REPORT_INLINE_MAX } from '../prompts/delegation'
 
 export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate' | 'borrow'
 export type BudgetItemRenderMode = 'full' | 'preview' | 'omitted' | 'summary'
@@ -22,7 +26,7 @@ export const FEEDBACK_PREVIEW_TAIL_CP = 200
 
 /** 四类通道差异化单条全文内联上限（码点） */
 export const FEEDBACK_INLINE_MAX_CP: Readonly<Record<FeedbackReportKind, number>> = {
-  delegate: 2_000,
+  delegate: REPORT_INLINE_MAX,
   consult: 4_000,
   investigate: 3_500,
   council: 2_000,

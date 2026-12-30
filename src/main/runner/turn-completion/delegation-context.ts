@@ -1,22 +1,22 @@
 // 本回合委派会话：按角色判定能否派单，并组装 createDelegationSession 所需的 DelegationContext。
 import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../../shared/team-evolution'
-import { mergeChildToBase } from '../../auto-merge'
 import { mergeIssueBorrowedSubordinates } from '../../borrow-service'
 import { decideChildReview } from '../../child-review'
-import { transferableReviewEntries } from '../../delivery-handoff'
+import { approvedTransfers, transferableReviewEntries } from '../../delivery-handoff'
+import { mergeApprovedDeliveries, readReviewSources, trackReview } from '../../delivery-merge'
 import type { AgentLike } from '../../collab-types'
 import { createDelegationSession, parseDelegates } from '../../delegate'
 import type { DelegationContext } from '../../delegate/types'
 import { isOfficeTask } from '../../agent-sessions'
 import { buildTurnAnchor } from '../../prompts'
-import type { TaskExpectation } from '../../store'
 import type { DelegationContextPorts } from './ports'
 import type { TurnFrame, TurnState } from './turn-state'
 
 export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, scanTexts: readonly string[]): boolean {
   const { taskId, task, isInvestigation, isRestrictedHost, isMcp } = frame
   if (isRestrictedHost || isInvestigation || task.backend === 'dsh') return false
-  if (task.transfer && transferableReviewEntries(ports.store.list(), taskId, frame.claim.runId).length) return true
+  if (task.transfer && (transferableReviewEntries(ports.store.list(), taskId, frame.claim.runId).length
+    || (ports.opts().autoMergeToBase === true && approvedTransfers(ports.store.list(), taskId, frame.claim.runId).length))) return true
   const liveTeam = ports.team()
   const liveMe = liveTeam.find((a) => a.id === task.agentId)
   const liveSubs = resolveActiveSubordinates(liveMe, liveTeam, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir))
@@ -59,18 +59,11 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
     }),
     ...(ports.opts().autoMergeToBase === true ? {
       mergeTracker: ports.getOrCreateMergeTracker(taskId, claim.runId),
-      onReviewPassMerge: (childId: string, seq: number, expectedChild?: TaskExpectation) => {
-        const tracker = ports.getOrCreateMergeTracker(taskId, claim.runId)
-        return mergeChildToBase(ports.autoMergePorts(), tracker, {
-          leaderTaskId: taskId,
-          childId,
-          seq,
-          expectedLeader: expected,
-          ...(expectedChild ? { expectedChild } : {}),
-          trigger: 'review_pass',
-          isActive: () => ports.isCurrentRun(claim)
-        })
-      }
+      readReviewSources: (input) => readReviewSources(ports.store, ports.getOrCreateMergeTracker(taskId, claim.runId), { leaderTaskId: taskId, ...input }),
+      trackReview: (input) => trackReview(ports.store, ports.getOrCreateMergeTracker(taskId, claim.runId), { leaderTaskId: taskId, ...input }),
+      mergeApproved: () => mergeApprovedDeliveries(ports.autoMergePorts(), ports.getOrCreateMergeTracker(taskId, claim.runId), {
+        leaderTaskId: taskId, expectedLeader: expected, isActive: () => ports.isCurrentRun(claim)
+      })
     } : {}),
     pushTask: (id) => ports.pushTask(id),
     pushEvent: (id, e) => ports.pushEvent(id, e),

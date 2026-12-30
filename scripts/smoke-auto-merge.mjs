@@ -1,4 +1,4 @@
-// 审核 pass 即时合入当前分支（autoMergeToBase）端到端专项冒烟（纯本地，不调外部模型 API）。
+// 审核与合入分开（autoMergeToBase）：审核只记结论，合入由领队主动触发或收尾统一执行。端到端专项冒烟（纯本地，不调外部模型 API）。
 // 覆盖 8 个核心场景：
 //  1. 审核 pass 即时合入 main：Round 1 pass 后 main 当场含子单1改动，Round 2 子单2自动基于含子单1的新 main 工作，最终两单全进 main
 //  2. 同回合并发调两次 agentdeck_submit_review(pass)：串行队列互斥、零 gitOperation 竞态、两单依次干净合入 main
@@ -33,14 +33,15 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, autoMergeMod] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, autoMergeMod, { MergeQueue }] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/git.ts', 'git.cjs'),
   bundle('src/shared/types.ts', 'types.cjs'),
   bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs'),
   bundle('src/main/inner-council.ts', 'inner-council.cjs'),
-  bundle('src/main/auto-merge.ts', 'auto-merge.cjs')
+  bundle('src/main/auto-merge.ts', 'auto-merge.cjs'),
+  bundle('src/main/merge-queue.ts', 'merge-queue.cjs')
 ])
 
 let failures = 0
@@ -253,6 +254,16 @@ function makeEnv({ workers, leaderScripts, autoMergeToBase = true, initFiles = {
 }
 
 const callTool = (cap, name, args) => mcpCall(cap.endpoint, name, args, ++cap.nextId)
+/** 审核只记结论：返回里没有合入结果，有改动时标明待合入 */
+const recordedOnly = (rev) => !rev.isError && rev.payload.ok === true && !('merge' in rev.payload) && rev.payload.pendingMerge === true
+/** 主动合入，按单号取结果 */
+async function mergeNow(cap) {
+  const res = await callTool(cap, 'agentdeck_merge_reviewed', {})
+  return { ...res, of: (seq) => res.payload.results?.find((item) => item.seq === seq) }
+}
+
+/** 跑一遍任务结束后的待合入队列 */
+const runQueue = (env) => new MergeQueue({ store: env.store, enabled: () => true, merge: (id, options) => env.runner.mergeTaskToBase(id, options) }).run()
 
 async function runLeader(env, title = '测试自动合入') {
   const leader = env.store.create({ title, prompt: '完成任务并审核交付', workdir: env.repo, backend: env.leaderBackendId, agentId: 'ag_leader' })
@@ -273,7 +284,7 @@ try {
   check(badThrew, 'parseSettingsPatch 拒绝非布尔 autoMergeToBase')
 
   // 1. 审核 pass 即时合入 main + Round 2 自动看到 Round 1 改动
-  console.log('\n场景 1：审核 pass 即时合入 main，队长当场可见且第 2 轮队员自动基于新 main 开工：')
+  console.log('\n场景 1：审核只记结论，主动合入后当场可见，第 2 轮队员基于新 main 开工，末轮由收尾合入：')
   {
     let worker2SawFeatureA = false
     const env = makeEnv({
@@ -306,8 +317,13 @@ try {
           check(kids.length === 1, 'R1 收到 WorkerA 报告')
           check(!fs.existsSync(path.join(cap.repo, 'feature-a.txt')), '审核 pass 前 main 尚未包含 feature-a.txt')
           const rev = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass', note: '功能 A 合格' })
-          check(!rev.isError && rev.payload.merge?.status === 'merged' && rev.payload.merge?.targetBranch === 'main', `submit_review(pass) 即时合入 main（status=${rev.payload.merge?.status}）`)
-          check(fs.existsSync(path.join(cap.repo, 'feature-a.txt')) && fs.readFileSync(path.join(cap.repo, 'feature-a.txt'), 'utf8').includes('Feature A v1'), '审核 pass 返回瞬间，主工作区 main 已直接包含 feature-a.txt')
+          check(recordedOnly(rev), `submit_review(pass) 只记结论（${JSON.stringify(rev.payload)}）`)
+          check(!fs.existsSync(path.join(cap.repo, 'feature-a.txt')), '审核返回时主工作区尚未改动')
+          const merged = await mergeNow(cap)
+          check(!merged.isError && merged.of(kids[0].seq)?.status === 'merged' && merged.of(kids[0].seq)?.targetBranch === 'main' && merged.payload.remaining === 0, `merge_reviewed 逐份返回结果（${JSON.stringify(merged.payload)}）`)
+          check(fs.existsSync(path.join(cap.repo, 'feature-a.txt')) && fs.readFileSync(path.join(cap.repo, 'feature-a.txt'), 'utf8').includes('Feature A v1'), '主动合入返回后，主工作区已包含 feature-a.txt')
+          const again = await mergeNow(cap)
+          check(!again.isError && again.payload.results.length === 0, '重复调用不重跑已合入的交付')
           // 验证已合入子单不再允许对已归档分支追问（场景 8 部分）
           const fu = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.childA, prompt: '补点东西' })
           check(fu.isError && String(fu.payload.error ?? '').includes('已合入'), `已合入子单拒绝原分支追问（${fu.payload.error ?? ''}）`)
@@ -318,7 +334,7 @@ try {
         async (cap, content) => {
           const kids = parseReportChildren(content)
           const rev = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass', note: '功能 B 合格' })
-          check(!rev.isError && rev.payload.merge?.status === 'merged', 'R2 submit_review(pass) 即时合入 feature-b.txt')
+          check(recordedOnly(rev), 'R2 只审核不主动合入，留给收尾')
           return '全部完成。'
         }
       ]
@@ -347,7 +363,7 @@ try {
   }
 
   // 2. 同回合并发调两次 submit_review(pass)：串行队列无竞态
-  console.log('\n场景 2：同回合并发两次 submit_review(pass) 串行互斥零竞态：')
+  console.log('\n场景 2：同回合并发两次 submit_review(pass) 都立即返回，收尾一次合入：')
   {
     const env = makeEnv({
       workers: [
@@ -373,8 +389,8 @@ try {
             callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass' }),
             callTool(cap, 'agentdeck_submit_review', { seq: kids[1].seq, verdict: 'pass' })
           ])
-          check(!rev1.isError && rev1.payload.merge?.status === 'merged', `并发 submit_review #1 干净合入（${rev1.payload.merge?.status}）`)
-          check(!rev2.isError && rev2.payload.merge?.status === 'merged', `并发 submit_review #2 干净合入（${rev2.payload.merge?.status}）`)
+          check(recordedOnly(rev1) && recordedOnly(rev2), '两次并发审核都只记结论')
+          check(!fs.existsSync(path.join(cap.repo, 'p1.txt')) && !fs.existsSync(path.join(cap.repo, 'p2.txt')), '收尾前主工作区未改动')
           return '两单均已并行验收并合入。'
         }
       ]
@@ -383,6 +399,9 @@ try {
     const leader = await runLeader(env, '并发连审')
     check(leader.status === 'done', '领队 done')
     check(fs.existsSync(path.join(env.repo, 'p1.txt')) && fs.existsSync(path.join(env.repo, 'p2.txt')), 'main 同时包含 p1.txt 与 p2.txt')
+    const applied = env.store.readEvents(leader.id, 0, 1e6).filter((e) => /已应用到 main 工作区/.test(e.text ?? ''))
+    check(applied.length === 2, `时间线每份交付只记一次合入（${applied.length}）`)
+    check(leader.integration?.mode === 'merged_to_base' && !leader.integration?.pendingBranches && !leader.integration?.retryHeads, `合入后待合入清单清空（${JSON.stringify(leader.integration)}）`)
     await env.runner.shutdown()
   }
 
@@ -423,10 +442,10 @@ try {
           for (const k of kids) {
             if (k.childTaskId === cap.badId && k.status === 'done') {
               const r = await callTool(cap, 'agentdeck_submit_review', { seq: k.seq, verdict: 'fail', note: '废弃' })
-              check(!r.isError && !r.payload.merge, 'fail 审核不触发合并')
+              check(!r.isError && !r.payload.pendingMerge, 'fail 审核不列入待合入')
             } else if (k.childTaskId === cap.goodId && k.status === 'done') {
               const r = await callTool(cap, 'agentdeck_submit_review', { seq: k.seq, verdict: 'pass', note: '通过' })
-              check(!r.isError && r.payload.merge?.status === 'merged', 'pass 单即时合入 main')
+              check(recordedOnly(r), 'pass 单只记结论')
             }
           }
           return '处理完毕。'
@@ -436,10 +455,10 @@ try {
           for (const k of kids) {
             if (k.childTaskId === cap.badId && k.status === 'done') {
               const r = await callTool(cap, 'agentdeck_submit_review', { seq: k.seq, verdict: 'fail', note: '废弃' })
-              check(!r.isError && !r.payload.merge, 'fail 审核不触发合并')
+              check(!r.isError && !r.payload.pendingMerge, 'fail 审核不列入待合入')
             } else if (k.childTaskId === cap.goodId && k.status === 'done') {
               const r = await callTool(cap, 'agentdeck_submit_review', { seq: k.seq, verdict: 'pass', note: '通过' })
-              check(!r.isError && r.payload.merge?.status === 'merged', 'pass 单即时合入 main')
+              check(recordedOnly(r), 'pass 单只记结论')
             }
           }
           return '全部收尾。'
@@ -505,8 +524,14 @@ try {
           fs.writeFileSync(path.join(cap.repo, 'from-worker.txt'), 'user draft\n')
           const kids = parseReportChildren(content)
           const rev = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass' })
-          check(!rev.isError && rev.payload.merge?.status === 'fallback_dirty', `主工作区脏时降级 fallback_dirty（实际 ${rev.payload.merge?.status}）`)
-          check(Boolean(rev.payload.merge?.fallbackBranch?.startsWith('agentdeck/task-')), `降级到集成分支（${rev.payload.merge?.fallbackBranch}）`)
+          check(recordedOnly(rev), '工作区有重叠改动时审核照常返回')
+          const merged = await mergeNow(cap)
+          const item = merged.of(kids[0].seq)
+          check(item?.status === 'fallback_dirty', `主工作区脏时降级 fallback_dirty（实际 ${item?.status}）`)
+          check(Boolean(item?.fallbackBranch?.startsWith('agentdeck/task-')), `降级到集成分支（${item?.fallbackBranch}）`)
+          check(merged.payload.remaining === 1, '未合入的份数如实返回')
+          const flip = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'fail', note: '反悔' })
+          check(flip.isError === true && /集成分支/.test(flip.payload?.error ?? ''), `已存入集成分支的交付拒绝改判退回（${flip.payload?.error ?? ''}）`)
           return '已审过，等待用户清理主工作区后合入。'
         }
       ]
@@ -577,10 +602,14 @@ try {
           const k1 = kids.find((k) => k.childTaskId === cap.c1)
           const k2 = kids.find((k) => k.childTaskId === cap.c2)
           const rev1 = await callTool(cap, 'agentdeck_submit_review', { seq: k1.seq, verdict: 'pass' })
-          check(!rev1.isError && rev1.payload.merge?.status === 'merged', 'Coder1 先审先合入 main')
+          check(recordedOnly(rev1), 'Coder1 审核通过')
           const rev2 = await callTool(cap, 'agentdeck_submit_review', { seq: k2.seq, verdict: 'pass' })
-          check(!rev2.isError && rev2.payload.merge?.status === 'fallback_conflict', `Coder2 冲突触发 fallback_conflict（实际 ${rev2.payload.merge?.status}）`)
-          check(Array.isArray(rev2.payload.merge?.conflictFiles) && rev2.payload.merge.conflictFiles.includes('shared.txt'), `返回冲突文件清单含 shared.txt（${JSON.stringify(rev2.payload.merge?.conflictFiles)}）`)
+          check(recordedOnly(rev2), 'Coder2 审核通过')
+          const merged = await mergeNow(cap)
+          check(merged.of(k1.seq)?.status === 'merged', 'Coder1 先审先合入 main')
+          const clash = merged.of(k2.seq)
+          check(clash?.status === 'fallback_conflict', `Coder2 冲突触发 fallback_conflict（实际 ${clash?.status}）`)
+          check(Array.isArray(clash?.conflictFiles) && clash.conflictFiles.includes('shared.txt'), `返回冲突文件清单含 shared.txt（${JSON.stringify(clash?.conflictFiles)}）`)
           check(fs.readFileSync(path.join(cap.repo, 'shared.txt'), 'utf8').trim() === 'line1=from-coder1' && !gitRun(['diff', '--cached', '--name-only'], cap.repo), '冲突不改变先前交付与暂存区')
           // 追问 Coder2 解决冲突
           const fu = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.c2, prompt: '与 main 发生冲突，请解决冲突保留两方改动' })
@@ -590,7 +619,9 @@ try {
         async (cap, content) => {
           const kids = parseReportChildren(content)
           const rev2 = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass', note: '冲突已解决' })
-          check(!rev2.isError && rev2.payload.merge?.status === 'merged', `追问解冲突后二次 pass 成功合入 main（status=${rev2.payload.merge?.status}）`)
+          check(recordedOnly(rev2), '返工后可重新审核')
+          const merged = await mergeNow(cap)
+          check(merged.of(kids[0].seq)?.status === 'merged', `追问解冲突后二次 pass 成功合入 main（${JSON.stringify(merged.payload)}）`)
           return '冲突已融合并全部合入 main。'
         }
       ]
@@ -620,7 +651,9 @@ try {
         async (cap, content) => {
           const kids = parseReportChildren(content)
           const rev = await callTool(cap, 'agentdeck_submit_review', { seq: kids[0].seq, verdict: 'pass' })
-          check(!rev.isError && !rev.payload.merge, '关闭开关时 submit_review 不自动合并到 main')
+          check(!rev.isError && !rev.payload.pendingMerge, '关闭开关时审核不列入待合入')
+          const merged = await mergeNow(cap)
+          check(merged.isError === true && /已关闭自动合入/.test(merged.payload?.error ?? ''), '关闭开关时主动合入明确拒绝')
           return '已完成。'
         }
       ]
@@ -723,8 +756,8 @@ try {
     await env.runner.shutdown()
   }
 
-  // 10. 已即时合入的 pass 子单禁止再提交矛盾 verdict=fail
-  console.log('\n场景 10：已即时合入的 pass 子单拒绝后续 verdict=fail：')
+  // 10. 已合入的 pass 子单禁止再提交矛盾 verdict=fail
+  console.log('\n场景 10：已合入的 pass 子单拒绝后续 verdict=fail：')
   {
     const env = makeEnv({
       autoMergeToBase: true,
@@ -742,7 +775,7 @@ try {
         },
         async (cap) => {
           const passRes = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
-          check(!passRes.isError && passRes.payload?.merge?.status === 'merged', '首次 pass 即时合入 main')
+          check(recordedOnly(passRes) && (await mergeNow(cap)).of(1)?.status === 'merged', 'pass 后主动合入 main')
           const failRes = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '反悔' })
           check(failRes.isError === true && String(failRes.payload?.error ?? '').includes('已合入'), `已合入子单再提交 fail 被拒绝（error=${failRes.payload?.error ?? ''}）`)
           return '完成。'
@@ -753,6 +786,154 @@ try {
     const leader = await runLeader(env, '已合入防矛盾 fail')
     check(leader.status === 'done', '领队 done')
     check(fs.existsSync(path.join(env.repo, 'merged-locked.txt')), '已合入文件保持在 main 中')
+    await env.runner.shutdown()
+  }
+
+  // 10b. 合入前改判退回：不合入，来源列为审核退回
+  console.log('\n场景 10b：合入前改判退回，改动不进 main 且分支保留：')
+  {
+    const env = makeEnv({
+      workers: [{ id: 'fl1', agentId: 'ag_fl1', name: 'FlipWorker',
+        onWork: async ({ workdir }) => { fs.writeFileSync(path.join(workdir, 'flip.txt'), 'flip\n'); return '已完成' } }],
+      leaderScripts: [
+        async (cap) => {
+          cap.child = (await callTool(cap, 'agentdeck_dispatch_worker', { to: 'FlipWorker', prompt: '写 flip.txt' })).payload.childTaskId
+          return '已派发。'
+        },
+        async (cap) => {
+          check(recordedOnly(await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })), '先审核通过')
+          const flip = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '复查不合格' })
+          check(!flip.isError, '合入前可以改判退回')
+          const merged = await mergeNow(cap)
+          check(!merged.isError && merged.payload.results.length === 0, '退回后没有待合入的交付')
+          return '完成。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '合入前改判')
+    const branch = env.store.get(env.captured.child)?.worktree?.branch
+    check(leader.status === 'done' && !fs.existsSync(path.join(env.repo, 'flip.txt')), '改判退回的改动没有进入 main')
+    check(!leader.integration?.pendingBranches?.length && !leader.integration?.retryHeads, '退回的来源不留在自动重试清单')
+    check(leader.integration?.heldBranches?.some((item) => item.branch === branch && item.reason === 'rejected'), `退回的来源可查且注明原因（${JSON.stringify(leader.integration)}）`)
+    check(gitRun(['branch', '--list', branch], env.repo) !== '', '退回的分支保留')
+    await env.runner.shutdown()
+  }
+
+  // 10c. 合入队列被占用：审核不等合入；领队在合入前中断，已通过的来源由待合入队列接着合入
+  console.log('\n场景 10c：合入队列被占用时审核立即返回，合入前中断不丢已通过的交付：')
+  {
+    const env = makeEnv({
+      workers: [{ id: 'in1', agentId: 'ag_in1', name: 'InterruptWorker',
+        onWork: async ({ workdir }) => { fs.writeFileSync(path.join(workdir, 'interrupted.txt'), 'kept\n'); return '已完成' } }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'InterruptWorker', prompt: '写 interrupted.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          let release
+          const held = new Promise((resolve) => { release = resolve })
+          const blocker = cap.env.runner.getOrCreateMergeTracker(cap.leaderId, cap.env.store.get(cap.leaderId).runId).enqueue(() => held)
+          const rev = await Promise.race([
+            callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }),
+            wait(10_000).then(() => null)
+          ])
+          check(rev && recordedOnly(rev), '合入队列被占用时审核仍立即返回')
+          release()
+          await blocker
+          const child = cap.env.store.list().find((t) => t.parentTaskId === cap.leaderId)
+          check(Object.keys(child.deliveryReview?.sources ?? {}).length === 1 && child.deliveryReview.targetBranch === 'main', `审核结论里记下来源提交与目标（${JSON.stringify(child.deliveryReview)}）`)
+          check(!cap.env.store.get(cap.leaderId).integration?.pendingBranches, '运行中不提前写待合入清单')
+          void cap.env.runner.cancel(cap.leaderId)
+          await waitForStore(cap.env.store, cap.leaderId, (t) => t.status === 'cancelled', '取消领队')
+          return '不会送达。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = env.store.create({ title: '合入前中断', prompt: '完成任务并审核交付', workdir: env.repo, backend: env.leaderBackendId, agentId: 'ag_leader' })
+    env.captured.leaderId = leader.id
+    env.runner.enqueue(leader)
+    await waitForStore(env.store, leader.id, (t) => t.status === 'cancelled', '合入前中断')
+    await wait(500)
+    check(!fs.existsSync(path.join(env.repo, 'interrupted.txt')), '中断时没有合入')
+    await runQueue(env)
+    check(fs.existsSync(path.join(env.repo, 'interrupted.txt')) && fs.readFileSync(path.join(env.repo, 'interrupted.txt'), 'utf8') === 'kept\n', `待合入队列接着合入（${JSON.stringify(env.store.get(leader.id).integration)}）`)
+    check(env.store.get(leader.id).integration?.mode === 'merged_to_base', '合入后清单转为已合入')
+    check(!env.store.list().find((t) => t.parentTaskId === leader.id).deliveryReview.sources, '接手后清掉中断标记')
+    await env.runner.shutdown()
+  }
+
+  // 10d. 通过后又要求返工，返工期间中断：旧改动不得被后台合入
+  console.log('\n场景 10d：通过后追问返工，期间中断，旧改动不被后台合入：')
+  {
+    let turns = 0
+    let releaseWork
+    const working = new Promise((resolve) => { releaseWork = resolve })
+    const env = makeEnv({
+      workers: [{ id: 'rw1', agentId: 'ag_rw1', name: 'ReworkWorker',
+        onWork: async ({ workdir }) => {
+          if (++turns > 1) { await working; return '返工中断' }
+          fs.writeFileSync(path.join(workdir, 'old.txt'), 'old\n'); return '已完成'
+        } }],
+      leaderScripts: [
+        async (cap) => {
+          cap.child = (await callTool(cap, 'agentdeck_dispatch_worker', { to: 'ReworkWorker', prompt: '写 old.txt' })).payload.childTaskId
+          return '已派发。'
+        },
+        async (cap) => {
+          check(recordedOnly(await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })), '先审核通过')
+          const fu = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.child, prompt: '重做' })
+          check(!fu.isError, `追问已受理（${JSON.stringify(fu.payload)}）`)
+          check(!cap.env.store.get(cap.child).deliveryReview?.sources, '追问受理即撤回旧的待合入来源')
+          void cap.env.runner.cancel(cap.leaderId)
+          await waitForStore(cap.env.store, cap.leaderId, (t) => t.status === 'cancelled', '取消领队')
+          return '不会送达。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = env.store.create({ title: '返工中断', prompt: '完成任务并审核交付', workdir: env.repo, backend: env.leaderBackendId, agentId: 'ag_leader' })
+    env.captured.leaderId = leader.id
+    env.runner.enqueue(leader)
+    await waitForStore(env.store, leader.id, (t) => t.status === 'cancelled', '返工中断')
+    releaseWork()
+    await wait(500)
+    await runQueue(env)
+    check(!fs.existsSync(path.join(env.repo, 'old.txt')), '返工前的旧改动没有被后台合入')
+    await env.runner.shutdown()
+  }
+
+  // 10e. 合入排队期间退回：轮到它时不合入，且不进待合入清单
+  console.log('\n场景 10e：主动合入排队期间改判退回，不得越过退回：')
+  {
+    const env = makeEnv({
+      workers: [{ id: 'rc1', agentId: 'ag_rc1', name: 'RaceWorker',
+        onWork: async ({ workdir }) => { fs.writeFileSync(path.join(workdir, 'race.txt'), 'race\n'); return '已完成' } }],
+      leaderScripts: [
+        async (cap) => { await callTool(cap, 'agentdeck_dispatch_worker', { to: 'RaceWorker', prompt: '写 race.txt' }); return '已派发。' },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          const leader = cap.env.store.list().find((t) => !t.parentTaskId)
+          let release
+          const held = new Promise((resolve) => { release = resolve })
+          void cap.env.runner.getOrCreateMergeTracker(leader.id, leader.runId).enqueue(() => held)
+          const merging = mergeNow(cap)
+          await wait(200)
+          const flip = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '撤回' })
+          check(!flip.isError, '排队期间可以退回')
+          release()
+          const merged = await merging
+          check(merged.of(1)?.status === 'no_changes', `轮到时发现已退回，不合入（${JSON.stringify(merged.payload)}）`)
+          return '完成。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '排队期间退回')
+    check(!fs.existsSync(path.join(env.repo, 'race.txt')), '退回的改动没有进入 main')
+    check(!leader.integration?.pendingBranches?.length && leader.integration?.heldBranches?.[0]?.reason === 'rejected', `列为审核退回（${JSON.stringify(leader.integration)}）`)
     await env.runner.shutdown()
   }
 

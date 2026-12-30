@@ -532,7 +532,7 @@ try {
             activeTurn = t2
             if (content.includes('【系统】队员执行结果汇报')) {
               const rev = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass', note: '借调改代码验收通过' }, 2)
-              reviewedPass = !rev.isError && rev.payload?.ok === true && rev.payload?.merge?.status === 'merged'
+              reviewedPass = !rev.isError && rev.payload?.ok === true && rev.payload?.pendingMerge === true
               queueMicrotask(() => {
                 events.onEvent({ ts: Date.now(), kind: 'final', text: '借调代码已审核合入。' }, activeTurn)
                 events.onTurnEnd({ ok: true, response: '借调代码已审核合入。' }, activeTurn)

@@ -2,7 +2,7 @@
 import { DEFAULT_MAX_BORROWS_PER_TASK, type BorrowCall } from '../../../shared/borrow'
 import type { Task } from '../../../shared/types'
 import { deriveWorkspaceKeySync } from '../../../shared/team-evolution'
-import { mergeChildToBase } from '../../auto-merge'
+import { mergeDeliveries } from '../../delivery-merge'
 import { turnErrorWithReason, type BackendSession } from '../../backends/types'
 import type { BorrowService } from '../../borrow-service'
 import type { DelegateCall } from '../../collab-types'
@@ -223,14 +223,13 @@ export class BorrowTurn {
           if (landed.failed) {
             mergeNote = `\n\n> 隔离工作树落盘失败，已保留现场。${landed.reason}`
           } else if (tracker) {
-            const mergeRes = await mergeChildToBase(this.ports.autoMergePorts(), tracker, {
+            const [merged] = await mergeDeliveries(this.ports.autoMergePorts(), tracker, {
               leaderTaskId: taskId,
-              childId: latest.id,
-              seq: 0,
               expectedLeader: expected,
-              trigger: 'loop_end',
-              isActive: () => this.ports.isCurrentRun(claim)
-            }).catch(() => null)
+              isActive: () => this.ports.isCurrentRun(claim),
+              items: [{ childId: latest.id, seq: 0 }]
+            })
+            const mergeRes = merged?.outcome
             if (mergeRes?.status === 'merged') {
               mergeNote = `\n\n> 改动已应用到 ${mergeRes.targetBranch ?? ''} 工作区，未提交。`
             } else if (!mergeRes || mergeRes.status === 'failed') {

@@ -143,6 +143,31 @@ try {
   }
 
   {
+    const { repo, store, queue, branch, task } = fixture()
+    const old = 'agentdeck/old-target', fresh = 'agentdeck/new-target', back = 'agentdeck/rejected'
+    const oldHead = branch(old, { 'a.txt': 'for release\n' })
+    const freshHead = branch(fresh, { 'b.txt': 'for main\n' })
+    const backHead = branch(back, { 'c.txt': 'rejected\n' })
+    const id = task('leader', { mode: 'failed', branch: old, targetBranch: 'release', pendingBranches: [old], retryHeads: { [old]: oldHead } })
+    const leader = store.get(id)
+    const child = (name, sources, verdict) => {
+      const made = store.create({ title: name, prompt: 'p', workdir: repo, backend: 'x', parentTaskId: id })
+      store.update(made.id, { status: 'done', runId: name, delegateOwnerRunId: 'lead-run',
+        deliveryReview: { verdict, childRunId: name, reviewerRunId: 'lead-run', at: 1, sources, targetBranch: 'main' } })
+      return made.id
+    }
+    child('fresh', { [fresh]: freshHead }, 'pass')
+    child('back', { [back]: backHead }, 'fail')
+    await queue.run()
+    const record = store.get(leader.id).integration
+    assert.equal(record.targetBranch, 'release', '旧来源的目标不被改写')
+    assert.deepEqual(record.pendingBranches, [old, fresh])
+    assert.deepEqual(record.retryHeads, { [old]: oldHead }, '目标不同的来源只列出，不自动合入')
+    for (const file of ['a.txt', 'b.txt', 'c.txt']) assert.equal(read(repo, file), 'base\n')
+    console.log('OK 中断接手不改投旧来源的目标分支，退回的来源不接手')
+  }
+
+  {
     const tracker = new api.RunBaseMergeTracker('t', 'r')
     tracker.settledBranches.add('agentdeck/done')
     const result = api.carryPendingIntegration(

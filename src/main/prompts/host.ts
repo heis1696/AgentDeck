@@ -93,7 +93,7 @@ function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false,
       return '你运行在共享只读协作工作区中：只做代码检索、审阅与汇报，不要修改、创建或删除文件，也不要执行会改变工作区或 Git 状态的操作。'
     case 'main-workspace':
       return autoMergeToBase
-        ? '队员在隔离 worktree 开发。审核 pass 或收尾兜底未标 fail 的 done 子单时，改动应用到当前工作分支的工作区，保持未暂存、未提交。存在其他改动或冲突时保留隔离成果。未经用户明确授权，不要提交或推送。'
+        ? '队员在隔离 worktree 开发。审核只记录结论，收尾时把未标 fail 的 done 子单应用到当前工作分支的工作区，保持未暂存、未提交。存在其他改动或冲突时保留隔离成果。未经用户明确授权，不要提交或推送。'
         : '队员在隔离 worktree 开发，全部完成后保存到本地集成分支。未经用户明确授权，不要提交或推送。'
     case 'non-git':
       return '当前工作目录不是 Git 仓库，任务直接在指定目录中执行。'
@@ -308,6 +308,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
       toolLines.push('- 按需用 `agentdeck_read_report` 读全文，再用 `agentdeck_submit_review` 审核本批可审核的 done 子单。可选用 `agentdeck_record_round` 记录评估。')
+      if (autoMergeToBase) toolLines.push('- 审核通过的改动在收尾时自动合入。要在合入后的代码上编译验证，或后续派单依赖这些改动时，先调用 `agentdeck_merge_reviewed`，按返回结果逐份核对。新派单看不到尚未合入的改动。')
     }
     if (peers.length > 0) {
       toolLines.push(`- 需要 1v1 专业意见或复核时调用 \`agentdeck_consult_captain\`，对象有${peers.map((peer) => peer.name).join('、')}。续聊须核对 consultId 和对象。受理后结束回复等回灌。`)

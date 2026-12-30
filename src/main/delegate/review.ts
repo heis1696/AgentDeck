@@ -1,8 +1,9 @@
-// 回灌回合的正文审核：把 <review> 对应到已送达的子单，逐单裁决并按配置合入。
+// 回灌回合的正文审核：把 <review> 对应到已送达的子单，逐单裁决，最后把通过的一次合入。
 import type { Task } from '../../shared/types'
 import type { TaskExpectation, TaskStore } from '../store'
 import type { DelegateCall, ReviewCall } from '../collab-types'
 import type { ChildReviewInput, ChildReviewResult } from '../child-review'
+import type { DelegationContext } from './types'
 
 export interface DeliveredReviewDeps {
   store: Pick<TaskStore, 'get' | 'matches'>
@@ -11,8 +12,10 @@ export interface DeliveredReviewDeps {
   note: (text: string) => void
   active: () => boolean
   applyReview?: (input: ChildReviewInput) => ChildReviewResult
-  /** 仅自动合入开启时提供 */
-  mergeOnPass?: (childId: string, seq: number, expected?: TaskExpectation) => Promise<unknown>
+  /** 以下几项仅自动合入开启时提供 */
+  readReviewSources?: DelegationContext['readReviewSources']
+  trackReview?: DelegationContext['trackReview']
+  mergeApproved?: DelegationContext['mergeApproved']
 }
 
 const matchReview = (reviews: readonly ReviewCall[], seq: number, child: Task, call?: DelegateCall): ReviewCall | undefined =>
@@ -30,6 +33,7 @@ export async function reviewDeliveredChildren(
   alreadyReviewed: ReadonlySet<string>
 ): Promise<boolean> {
   const { store, note } = deps
+  let passed = false
   for (const { childId, seq, call } of delivered) {
     if (call?.recoveryMode === 'observe' || (deps.observeOnlyChildIds.has(childId) && !call?.followUpChildId)) continue
     const sentExpected = expectations.get(childId)
@@ -42,16 +46,17 @@ export async function reviewDeliveredChildren(
       note(`单 #${seq} 未出审核结论，保留人工审核`)
       continue
     }
-    const decided = deps.applyReview?.({ childId, seq, verdict: review.verdict, ...(review.note ? { note: review.note } : {}), expected: sentExpected, fromText: true })
+    const read = review.verdict === 'pass' ? await deps.readReviewSources?.({ childId, seq }) : undefined
+    if (!deps.active()) return false
+    const decided = deps.applyReview?.({ ...(read ? { sources: read.sources, targetBranch: read.targetBranch } : {}), childId, seq, verdict: review.verdict, ...(review.note ? { note: review.note } : {}), expected: sentExpected, fromText: true })
     if (decided && !decided.ok) {
       note(`⚠ 单 #${seq} 的审核结论未采纳：${decided.error}`)
       continue
     }
     deps.reviewVerdicts.set(childId, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
-    if (review.verdict !== 'pass' || !deps.mergeOnPass) continue
-    if (!store.matches(childId, sentExpected)) continue
-    await deps.mergeOnPass(childId, seq, sentExpected)
-    if (!deps.active()) return false
+    deps.trackReview?.({ childId, seq, verdict: review.verdict, expected: decided?.ok && decided.expected ? decided.expected : sentExpected, ...(read ? { read } : {}) })
+    if (review.verdict === 'pass') passed = true
   }
-  return true
+  if (passed) await deps.mergeApproved?.()
+  return deps.active()
 }

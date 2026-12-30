@@ -1,7 +1,8 @@
 // 委派会话的对外类型。
 import type { Task, TaskEvent } from '../../shared/types'
 import type { CollabProtocol } from '../../shared/dispatch-identity'
-import { RunBaseMergeTracker, type ReviewMergeOutcome } from '../auto-merge'
+import type { RunBaseMergeTracker } from '../auto-merge'
+import type { ReviewSources } from '../delivery-merge'
 import type { TaskExpectation, TaskStore } from '../store'
 import type { TaskRunner } from '../runner'
 import type { BackendTurnResult } from '../backends/types'
@@ -28,7 +29,7 @@ export interface DelegationContext {
     mode: string; notify: boolean; maxParallel: number
     /** 委派预算（缺省回落到模块常量）：单领队轮数 / 全链轮数 / 层级上限 */
     maxRounds?: number; maxTotalRounds?: number; maxDepth?: number
-    /** 审核 pass 即时合入当前工作分支，收尾兜底未标 fail 的 done 子单 */
+    /** 收尾时把未标 fail 的 done 子单合入当前工作分支 */
     autoMergeToBase?: boolean
   }
   pushTask: (taskId: string) => void
@@ -59,10 +60,13 @@ export interface DelegationContext {
   resolvePendingConsults?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 本轮领队未发起新派单但存在只读调查请求时：执行调查并回灌报告后继续委派循环 */
   resolvePendingInvestigates?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
-  /** 自动合入模式：与 MCP submit_review 共享的本轮合并状态追踪器 */
+  /** 自动合入模式：审核登记、主动合入与收尾共用的状态 */
   mergeTracker?: RunBaseMergeTracker
-  /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发；透传已送达子单版本期望） */
-  onReviewPassMerge?: (childId: string, seq: number, expectedChild?: TaskExpectation) => Promise<ReviewMergeOutcome | undefined>
+  /** 正文审核：通过前读来源提交，结论落盘后同步合入状态（MCP 审核在工具内完成这两步） */
+  readReviewSources?: (input: { childId: string; seq: number }) => Promise<ReviewSources>
+  trackReview?: (input: { childId: string; seq: number; verdict: 'pass' | 'fail'; expected?: TaskExpectation; read?: ReviewSources }) => unknown
+  /** 正文审核没有合入工具可调，回合结束后把已通过的一次合入 */
+  mergeApproved?: () => Promise<unknown>
   /** 领队等待委派子单终态开始/刷新：让出调度槽并同步 Task.suspended（纯状态字段，不发时间线事件） */
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number; targetId?: string }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */

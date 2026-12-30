@@ -2,7 +2,7 @@
 // 覆盖 docs/plan/unified-feedback-pipeline.md §5 全部闭环场景：
 // 1. 跨通道连续闭环（先调查 → 再咨询 → 再派单 → 再脑内会议 → 跨会议回合 submit_review(fail) + 再派单 → pass）
 //    零孤儿单、单写 roundsUsed 不互相覆盖、全通道 reportId 同 Run 持续可读 + Solo 跨通道（consult → council → consult）；
-// 2. 混合 fail + pass 审核跨咨询回合同步（autoMergeToBase 即时合入跳过 fail、合入 pass、拒绝已合入翻盘为 fail）；
+// 2. 混合 fail + pass 审核跨咨询回合同步（autoMergeToBase 合入跳过 fail、合入 pass、拒绝已合入翻盘为 fail）；
 // 3. ask_user 受理期双向互斥（已有在途协作拒 ask_user；已 ask_user 拒 dispatch/investigate/consult/council/handoff）；
 // 4. sendTurn 断链单次安全自动恢复（无副作用断链走 startIsolatedTurn 同 Run 保留 RunFeedbackState、不重发边界事件、
 //    不误重跑 followUp 原始追问；有工具/输出副作用时禁止重试；单次恢复再败不死循环）；
@@ -519,6 +519,7 @@ try {
             if (content.includes('ASTRA_VERDICT')) {
               await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '不要 bad.txt' }, 4)
               await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 2, verdict: 'pass', note: '合入 good.txt' }, 5)
+              await mcpCall(mcpEndpoint, 'agentdeck_merge_reviewed', {}, 7)
               const flip = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 2, verdict: 'fail', note: '试图反悔' }, 6)
               flipRejected = flip.isError === true
               events.onEvent({ ts: Date.now(), kind: 'final', text: 'MIXED_REVIEW_DONE' }, nextTurn)
@@ -548,7 +549,7 @@ try {
     check(done.status === 'done' && done.result === 'MIXED_REVIEW_DONE', `自动合入模式跨咨询回合完成（status=${done.status}, err=${done.error ?? ''}）`)
     check(fs.existsSync(path.join(repoDir, 'good.txt')) && !fs.existsSync(path.join(repoDir, 'bad.txt')),
       `主分支准确合入 pass 单 good.txt、跳过 fail 单 bad.txt`)
-    check(flipRejected, '已即时合入主分支的子单拒绝再改判为 fail')
+    check(flipRejected, '已合入主分支的子单拒绝再改判为 fail')
     await runner.shutdown()
   }
 
@@ -1765,7 +1766,7 @@ try {
         if (rec?.parentTaskId) {
           const match = /MB_DLG_W(\d+)/.exec(prompt)
           const idx = match ? match[1] : '0'
-          const fullText = `WORKER_FULL_${idx}_` + '详细实现说明与校验细节。'.repeat(200)
+          const fullText = `WORKER_FULL_${idx}_` + '详细实现说明与校验细节。'.repeat(420)
           const summaryText = `WORKER_SUM_${idx}_` + '摘要结论。'.repeat(340)
           queueMicrotask(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: fullText }, turn)

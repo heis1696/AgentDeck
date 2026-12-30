@@ -1,4 +1,5 @@
 // 预算收尾：收编流式提前建单的子任务并回灌最后一轮结果。
+import { forgetReview } from '../delivery-merge'
 import type { TaskExpectation } from '../store'
 import { readTurnEndReason, turnErrorWithReason } from '../backends/types'
 import {
@@ -48,6 +49,8 @@ export async function collectBudgetTail(rt: DelegationSessionRuntime): Promise<b
       tailChildren.set(entry.childId, entry.call)
       if (entry.call.followUpChildId) {
         state.reviewVerdicts.delete(entry.childId)
+        const followed = store.get(entry.childId)
+        if (rt.mergeTracker && followed) forgetReview(rt.mergeTracker, taskId, followed)
         state.observeOnlyChildIds.delete(entry.childId)
       } else if (entry.call.recoveryMode === 'observe') {
         state.observeOnlyChildIds.add(entry.childId)
@@ -320,7 +323,7 @@ export async function collectBudgetTail(rt: DelegationSessionRuntime): Promise<b
     const reviews = isMcp ? [] : parseReviews(turn.response)
     const settledReviews = await reviewDeliveredChildren({
       store, note, active, observeOnlyChildIds: state.observeOnlyChildIds, reviewVerdicts: state.reviewVerdicts,
-      applyReview: ctx.applyReview, ...(autoMergeToBase ? { mergeOnPass: ctx.onReviewPassMerge } : {})
+      applyReview: ctx.applyReview, ...(autoMergeToBase ? { readReviewSources: ctx.readReviewSources, trackReview: ctx.trackReview, mergeApproved: ctx.mergeApproved } : {})
     }, [...tailSeq].map(([childId, seq]) => ({ childId, seq, call: tailChildren.get(childId) })), tailExpectations, reviews, mcpReviewedIds)
     if (!settledReviews) return false
     const tailTexts = [turn.delegationText ?? '', turn.response]

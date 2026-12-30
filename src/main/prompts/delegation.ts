@@ -10,7 +10,7 @@ import { isSystemAgent } from '../../shared/triage'
 /** 回灌界：队员结果原文 ≤ 此界才整段进回灌正文。派发协议的 summary 规则与回灌组装（delegate.ts）共用这一处定义。
  *  计量口径：按**码点**算（delegate.ts 的 countCodepoints，与面向人的「字数」在 emoji/代理对上有差异）。
  *  提示词侧一律说「字」，不展开口径——模型估不准边界时按「写短一点」处理，见派发协议的 summary 段。 */
-export const REPORT_INLINE_MAX = 2000
+export const REPORT_INLINE_MAX = 4000
 
 /** 拒单原因里被拒指令摘录的起始标记：runner 组装原因时追加，拒因分类与护栏判定前按它剥掉摘录 */
 export const DELEGATE_REJECT_EXCERPT_MARK = '（被拒指令：'

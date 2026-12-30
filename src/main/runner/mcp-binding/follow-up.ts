@@ -13,6 +13,7 @@ import type { McpRunBinding } from '../../mcp-delegation-server'
 import { buildChildFollowUpPrompt } from '../../prompts'
 import type { TaskExpectation, TaskStore } from '../../store'
 import { reclaimWithAudit, returnWorktree, type WorktreeSessionHost } from '../../worktree-return'
+import { clearReviewSources } from '../../delivery-merge'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { McpBindingContext, McpHostContext } from './context'
 
@@ -108,6 +109,8 @@ export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPo
         workdir: childNow.workdir, workVersion: childNow.workVersion,
         delegateOwnerRunId: claim.runId
       }
+      // 要求返工即撤回原先的通过，中断后不再自动合入旧改动
+      clearReviewSources(ports.store, [child.id])
       const followupRejectKey = `${workerName}\n${call.prompt}`
       // 异步启动（重开工作树 + followUp）：与 dispatchWorker 同款快答窗口，防大仓检出撞 MCP 超时
       const started: Promise<

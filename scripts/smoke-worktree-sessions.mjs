@@ -242,7 +242,7 @@ try {
     async start({ workdir, events, turn }) {
       workerDirectory = workdir
       fs.writeFileSync(path.join(workdir, 'delivery.txt'), 'delivery\n')
-      setTimeout(() => events.onTurnEnd({ ok: true, response: 'long report '.repeat(300) }, turn), 10)
+      setTimeout(() => events.onTurnEnd({ ok: true, response: 'long report '.repeat(400) }, turn), 10)
       return {
         sessionId: 'worker', turnScoped: true, async stop() {}, async close() {},
         async send(content, stamp) {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import type { Task } from '../shared/types'
 import type { TaskMergeToBaseExtendedResult, TaskMergeToBaseOptions } from './auto-merge'
+import { adoptInterruptedApprovals } from './delivery-merge'
 import { resolveRepositoryRoot, runGit, worktreePathKey } from './git'
 import { reconcileIntegrationRecords } from './git-ui/integration'
 import type { TaskStore } from './store'
@@ -78,6 +79,7 @@ export class MergeQueue {
   }
 
   private async pass(): Promise<void> {
+    adoptInterruptedApprovals(this.deps.store)
     const repos = new Map<string, { root: string; tasks: Task[] }>()
     for (const task of this.deps.store.list()) {
       if (!TERMINAL.has(task.status) || task.gitOperation || task.deliveryTransferToTaskId || task.deliveryIntegrationNeedsReview || !hasOpenDelivery(task)) continue

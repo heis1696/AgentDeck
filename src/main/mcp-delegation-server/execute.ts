@@ -4,7 +4,7 @@ import { AGENTDECK_MCP_TOOLS, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
 import { asRecord } from './args'
 import type { ToolCallContext } from './context'
 import { askUser, context, readParentTask, recordRound } from './tools/session'
-import { dispatchWorker, followupWorker, submitReview } from './tools/dispatch'
+import { dispatchWorker, followupWorker, mergeReviewed, submitReview } from './tools/dispatch'
 import { readReport } from './tools/reports'
 import { consultCaptain, investigate, conveneCouncil } from './tools/collab'
 import { borrowWorker } from './tools/borrow'
@@ -25,6 +25,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.dispatchWorker, dispatchWorker],
   [AGENTDECK_MCP_TOOLS.followupWorker, followupWorker],
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],
+  [AGENTDECK_MCP_TOOLS.mergeReviewed, mergeReviewed],
   [AGENTDECK_MCP_TOOLS.readParentTask, readParentTask],
   [AGENTDECK_MCP_TOOLS.readReport, readReport],
   [AGENTDECK_MCP_TOOLS.recordRound, recordRound],

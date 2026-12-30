@@ -158,14 +158,16 @@ export interface McpRunBinding {
     | { ok: true; pending: true; childId: string; worker: string; status: 'preparing'; isolatedWorktree: boolean }
     | { ok: false; error: string }
   >
-  /** 审核已完成子单：立刻落看板状态；开启自动合入且 verdict=pass 时同步合入当前分支并返回合并结果 */
+  /** 审核已完成子单：只记录结论，不等合入。pendingMerge 表示有改动等待合入 */
   submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string; expected?: TaskExpectation }):
     | Promise<
-        | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
+        | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; pendingMerge?: boolean }
         | { ok: false; error: string }
       >
-    | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
+    | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; pendingMerge?: boolean }
     | { ok: false; error: string }
+  /** 把已审核通过的交付立刻合入当前工作区，逐份返回结果；remaining 为仍未合入的份数 */
+  mergeReviewed?(): Promise<{ ok: true; results: Array<{ seq: number } & ReviewMergeOutcome>; remaining: number } | { ok: false; error: string }>
   /** 实时核验子单是否仍匹配报告发出时的版本快照（防止发中换代后读旧全文或跨代审核） */
   matchesChildVersion?(childId: string, expected: TaskExpectation): boolean
   /** 未命中内存报告时查询所属任务磁盘副本路径线索（只查当前 taskId，绝不跨任务泄露） */
