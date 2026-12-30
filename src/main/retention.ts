@@ -66,7 +66,8 @@ const hasUndeliveredChildReport = (task: Task): boolean =>
 const hasUnresolvedTaskState = (task: Task, allTasks: readonly Task[]): boolean =>
   hasPendingRelayInput(task)
   || task.relayActions?.some(a => a.state === 'unknown' || a.state === 'inflight')
-  || task.relayMessages?.some(m => (!task.deliveryTransferToTaskId || m.action !== 'guide')
+  // 旧版队员上报不再投递，停在排队的回执不能一直挡住清理
+  || task.relayMessages?.some(m => m.action !== 'blocker' && m.action !== 'finding' && (!task.deliveryTransferToTaskId || m.action !== 'guide')
     && m.receipts.some(r => ['queued', 'sending', 'stopping', 'failed', 'stale'].includes(r.state)))
   || task.gitOperation !== undefined
   || isUnresolvedTransferredDelivery(task)

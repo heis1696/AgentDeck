@@ -25,6 +25,7 @@ import {
   worktreeInPool,
   worktreeOwnerTaskId
 } from './git'
+import { answerWithinLimit, REVIEW_MERGE_LIMIT_MS, slowMergeNote } from './merge-limit'
 import { isWorktreeTransferred, returnWorktree, withCleanupResult } from './worktree-return'
 
 /** 单次审核 pass / 收尾兜底自动合入的结果（既回传 MCP submit_review，也用于时间线与最终汇总） */
@@ -61,6 +62,8 @@ export class RunBaseMergeTracker {
   readonly settledBranches = new Set<string>()
   /** 因工作区重叠或冲突暂缓的来源及其审核时的提交，供待合入队列重试 */
   readonly retryHeads = new Map<string, string>()
+  /** 本次 Run 里没跑完的合入。同一来源再次审核直接返回上次结果，留给任务结束后的待合入队列重试 */
+  readonly incomplete = new Map<string, { sourceSha: string; outcome: ReviewMergeOutcome }>()
   /** 各冲突分支对应的冲突文件清单 */
   readonly conflictByBranch = new Map<string, string[]>()
   /** 冲突发生时的双端 HEAD（用于收尾阶段跳过毫无变化的重复冲突重试，避免重复刷时间线） */
@@ -299,15 +302,23 @@ export function mergeChildToBase(
     expectedChild?: TaskExpectation
     trigger: 'review_pass' | 'loop_end'
     isActive: () => boolean
+    limitMs?: number
   }
 ): Promise<ReviewMergeOutcome> {
-  return tracker.enqueue(async () => {
+  const limitMs = input.limitMs ?? REVIEW_MERGE_LIMIT_MS
+  return answerWithinLimit<ReviewMergeOutcome>(limitMs, (markStarted, deadline) => tracker.enqueue(async () => {
     const leader = ports.store.get(input.leaderTaskId)
     if (!leader?.workdir || !(await resolveRepositoryRoot(leader.workdir))) {
       return { status: 'no_changes', message: '领队无 Git 工作目录，跳过合并' }
     }
-    return withRepoWriteLock(leader.workdir, () => mergeChildToBaseExclusive(ports, tracker, input, leader.workdir))
-  })
+    return withRepoWriteLock(leader.workdir, () => {
+      markStarted()
+      return mergeChildToBaseExclusive(ports, tracker, input, leader.workdir, deadline)
+    })
+  }), () => ({
+    status: 'failed',
+    message: `单 #${input.seq} 未应用：仓库正被其他 Git 操作占用，等待超过 ${Math.round(limitMs / 1000)} 秒。工作区未改动，任务结束后会自动重试，不要重复提交审核`
+  }))
 }
 
 async function mergeChildToBaseExclusive(
@@ -322,7 +333,8 @@ async function mergeChildToBaseExclusive(
     trigger: 'review_pass' | 'loop_end'
     isActive: () => boolean
   },
-  lockedDir: string
+  lockedDir: string,
+  deadline: number
 ): Promise<ReviewMergeOutcome> {
   const { store, pushTask, note } = ports
   const { leaderTaskId, childId, seq, expectedLeader, expectedChild, trigger } = input
@@ -463,6 +475,7 @@ async function mergeChildToBaseExclusive(
     }
 
     let advanced = false
+    let slowNote = ''
     let lastHeadSha = await branchHead(leader.workdir, baseBranch)
     const mergedBranches = new Map<string, string>()
     let fallbackDirtyTriggered = false
@@ -531,6 +544,11 @@ async function mergeChildToBaseExclusive(
           })
         } catch {}
       }
+      const unfinished = tracker.incomplete.get(branch)
+      if (unfinished?.sourceSha === reviewedSha) {
+        failedOutcome = unfinished.outcome
+        break
+      }
       const replayBaseSha = branch === ownBranch ? child.worktree?.replay?.commitSha : nestedOwner?.worktree?.replay?.commitSha
       const res = await mergeBranchIntoWorkdir(leader.workdir, branch, {
         expectedBranch: baseBranch,
@@ -538,13 +556,15 @@ async function mergeChildToBaseExclusive(
         ...(handoff ? { expectedTargetSha: handoff.targetHead } : {}),
         taskId: leader.issueId || leaderTaskId,
         managedTarget: isIntegrationBranch(baseBranch) ? leader.worktree : undefined,
-        replayBaseSha
+        replayBaseSha,
+        deadline
       })
       if (!isActive()) return { status: 'failed', message: '领队运行已失效，合并中断' }
 
       if (res.ok) {
         if (res.deliverySha) tracker.deliverySha = res.deliverySha
         if (res.advanced) advanced = true
+        slowNote ||= slowMergeNote(res)
         if (res.headSha) lastHeadSha = res.headSha
         mergedBranches.set(branch, reviewedSha)
         tracker.settledBranches.add(branch)
@@ -553,6 +573,18 @@ async function mergeChildToBaseExclusive(
         tracker.conflictByBranch.delete(branch)
         tracker.conflictHeads.delete(branch)
         continue
+      }
+
+      if (res.incomplete) {
+        for (const pending of candidateBranches.slice(candidateBranches.indexOf(branch))) tracker.pendingBranches.add(pending)
+        tracker.deferredHeads.set(branch, reviewedSha)
+        tracker.retryHeads.set(branch, reviewedSha)
+        const msg = `单 #${seq} 未应用：${res.message}。改动保留在 ${branch}，任务结束后会自动重试，不要重复提交审核`
+        tracker.errors.push(msg)
+        note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
+        failedOutcome = { status: 'failed', targetBranch: baseBranch, fallbackBranch: branch, sourceBranch: branch, message: msg }
+        tracker.incomplete.set(branch, { sourceSha: reviewedSha, outcome: failedOutcome })
+        break
       }
 
       if (res.stale || ((replayBaseSha || isIntegrationBranch(baseBranch)) && !res.conflict)) {
@@ -714,7 +746,7 @@ async function mergeChildToBaseExclusive(
         if (advanced) {
           note(
             leaderTaskId,
-            `✅ 单 #${seq} 已应用到 ${baseBranch} 工作区，未提交`,
+            `✅ 单 #${seq} 已应用到 ${baseBranch} 工作区，未提交${slowNote}`,
             expectedLeader
           )
         }
@@ -804,7 +836,8 @@ export async function retryPendingIntegrationBranchToBase(
         const res = await mergeBranchIntoWorkdir(leader.workdir, integrationBranch, {
           expectedBranch: tracker.baseBranch,
           expectedSourceSha: reviewedSha,
-          taskId: leader.issueId || leaderTaskId
+          taskId: leader.issueId || leaderTaskId,
+          deadline: Date.now() + REVIEW_MERGE_LIMIT_MS
         })
         if (!res.ok) return false
         if (res.deliverySha) tracker.deliverySha = res.deliverySha
@@ -1140,7 +1173,7 @@ async function mergeTaskIntegrationToBaseLocked(
         failKeptConflict = failKeptConflict || res.keptConflict === true
         failureReasons.push(`${src}：${res.message}`)
         // 只与本来源重叠的本地改动不影响其余来源，整体状态不允许应用时才停止整批
-        if (failStale || failAbortFailed || (res.dirty && !res.overlapFiles?.length) || res.keptConflict) {
+        if (failStale || failAbortFailed || res.incomplete || (res.dirty && !res.overlapFiles?.length) || res.keptConflict) {
           // stale / abortFailed / 目标工作区脏 / 冲突内容已写入现场（keep-conflict-for-agent）：
           // 立即停止整批——要么审查信息已过期必须刷新，要么目标工作区状态会阻断或污染后续所有分支的合入
           remaining.push(...sourceBranches.slice(i), ...deferredSources)

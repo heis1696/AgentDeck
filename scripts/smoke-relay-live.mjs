@@ -16,7 +16,7 @@ try {
     external: ['electron'], bundle: true, outfile: bundle, platform: 'node', format: 'cjs'
   })
   const { TaskStore, TaskService, TaskRunner, recordRelayPermission, classifyFailure, resolveTransferTask, relayHold, runRelayCommand, deliverBoundaryMail,
-    readRelayMail, reportRelayProgress, relayTarget, parseRelayCommand, parseSendFollowUpNow, checkRelayAdvance,
+    readRelayMail, relayTarget, parseRelayCommand, parseSendFollowUpNow, checkRelayAdvance,
     createExecutionOwner, decideRetry } = createRequire(import.meta.url)(bundle)
   const store = new TaskStore(tmp)
   const service = new TaskService({ store })
@@ -67,21 +67,17 @@ try {
   assert.ok(relayHold(store.list(), child.id))
   assert.equal(readRelayMail(store, { taskId: child.id, runId: 'stale' }, [guide.id]).ok, false)
   let sends = 0
+  const announced = []
   await deliverBoundaryMail(store, claim(child), async produce => {
     assert.match(produce(), /撤销 PDF/)
     sends++
     return { ok: true, response: '已更新' }
-  }, () => {})
+  }, () => {}, text => announced.push(text))
   assert.equal(sends, 1)
+  assert.equal(announced.length, 1)
+  assert.match(announced[0], /运行中指导.*撤销 PDF/)
   assert.equal(receipts()[1].state, 'delivered')
   assert.equal(relayHold(store.list(), root.id), undefined)
-  const report = { id: 'block', action: 'blocker', content: '缺少数据', requirementVersion: 2 }
-  assert.equal(reportRelayProgress(store, claim(child), report).ok, true)
-  await deliverBoundaryMail(store, claim(root), async produce => {
-    assert.match(produce(), /队员上报/)
-    return { ok: true, response: '已知悉' }
-  }, () => {})
-  assert.equal(receipts()[0].state, 'delivered')
   assert.equal(parent().relayProgress.requirementVersion, 2)
   const question = { id: 'qa', status: 'pending', title: '确认范围', createdAt: Date.now(), options: [{ id: '1', label: 'A' }] }
   const queue = [{ id: 'queued', content: '保留原队列', relay: true, createdAt: Date.now() }]

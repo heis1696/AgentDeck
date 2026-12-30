@@ -186,7 +186,6 @@ export interface McpRunBinding {
   onBorrow?(call: BorrowCall, meta?: { reusedIssueGrant?: boolean }): void
   /** 工作区避坑记忆读写端口（全员可读；仅 leader/solo/office 可写删） */
   readRelayMail?: (ackIds: string[]) => { ok: true; messages: RelayMessage[]; requirementVersion?: number } | { ok: false; error: string }
-  reportRelayProgress?: (input: { id: string; action: 'blocker' | 'finding'; content: string; requirementVersion: number }) => { ok: true; messages: RelayMessage[]; deduped?: boolean } | { ok: false; error: string }
   workspaceMemory?: {
     getIndex(): Promise<WorkspaceMemoryIndexItem[]>
     read(ids: string[]): Promise<{ ok: boolean; error?: string; entries: WorkspaceMemoryEntryView[]; missingIds: string[] }>

@@ -7,7 +7,6 @@ export const AGENTDECK_MCP_TOOLS = {
   askUser: 'agentdeck_ask_user',
   context: 'agentdeck_context',
   readGuidance: 'agentdeck_read_guidance',
-  reportProgress: 'agentdeck_report_progress',
   dispatchWorker: 'agentdeck_dispatch_worker',
   followupWorker: 'agentdeck_followup_worker',
   submitReview: 'agentdeck_submit_review',

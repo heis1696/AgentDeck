@@ -30,7 +30,6 @@ await Promise.all([
   build({ entryPoints: [path.join(root, 'src/main/agents.ts')], outfile: out('agents'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
   build({ entryPoints: [path.join(root, 'src/main/agent-bundle.ts')], outfile: out('agent-bundle'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] }),
   build({ entryPoints: [path.join(root, 'src/main/execution/child-wait.ts')], outfile: out('child-wait'), bundle: true, platform: 'node', format: 'cjs', target: 'node18' }),
-  build({ entryPoints: [path.join(root, 'src/main/relay-mail.ts')], outfile: out('relay-mail'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] }),
   build({ entryPoints: [path.join(root, 'src/main/settings.ts')], outfile: out('settings'), bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStubPlugin] })
 ])
 
@@ -42,7 +41,6 @@ const settingsModule = await import(pathToFileURL(out('settings')).href)
 const agentsModule = await import(pathToFileURL(out('agents')).href)
 const bundleModule = await import(pathToFileURL(out('agent-bundle')).href)
 const childWait = await import(pathToFileURL(out('child-wait')).href)
-const relayMail = await import(pathToFileURL(out('relay-mail')).href)
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const waitFor = async (predicate, label, timeoutMs = 8000) => {
@@ -673,7 +671,7 @@ async function testLeaderSuspendsAndYieldsSlot() {
   await runner.shutdown()
 }
 
-// 队员在领队等待期间上报：领队收信后必须继续挂起，直到全部子单回灌。
+// 用户在领队等待期间发来指导：领队收到后必须继续挂起，直到全部子单回灌。
 // mode: ok=正常送达；fail=投递回合失败；capped=等待触顶后带着在途派单收尾
 async function testMailWhileWaiting(mode) {
   const store = makeTempStore()
@@ -686,9 +684,9 @@ async function testMailWhileWaiting(mode) {
         delegationText: '<delegate to="Alpha">慢工-alpha</delegate>\n<delegate to="Beta">慢工-beta</delegate>',
         onSend: (content) => {
           sends.push(content)
-          if (content.includes('【队员上报')) {
+          if (content.includes('【用户运行中指导】')) {
             if (mode === 'fail') throw new Error('mail turn rejected')
-            return { response: '已核实上报，原派单继续' }
+            return { response: '已按指导调整，原派单继续' }
           }
           return { response: '两单都已回灌，汇总收尾' }
         }
@@ -726,17 +724,24 @@ async function testMailWhileWaiting(mode) {
       return
     }
     const child = store.list().find((task) => task.parentTaskId === leader.id && task.prompt.includes('慢工-alpha'))
-    const version = store.get(leader.id).relayProgress?.requirementVersion ?? 1
-    const report = relayMail.reportRelayProgress(store, { taskId: child.id, runId: child.runId, owner: child.executionOwner },
-      { id: 'mail-1', action: 'finding', content: '发现一处时序问题', requirementVersion: version })
-    assert.equal(report.ok, true, JSON.stringify(report))
+    const live = store.get(leader.id)
+    const address = (task) => ({ taskId: task.id, runId: task.runId, requestSpanId: task.requestSpanId ?? null })
+    const requirementVersion = live.relayProgress?.requirementVersion ?? 1
+    // 旧版留下的上报排在前面，不得叫醒领队
+    const old = { ...address(child), id: 'old-1', action: 'finding', content: '旧版上报', requirementVersion, at: 1, receipts: [{ ...address(live), state: 'queued', at: 1 }] }
+    assert.ok(store.update(leader.id, { relayMessages: [old] }))
+    await wait(900)
+    assert.equal(sends.length, 0, '队员上报不再触发领队回合')
+    const guide = { ...address(live), id: 'mail-1', action: 'guide', content: '保留旧接口', requirementVersion, at: 2, receipts: [{ ...address(live), state: 'queued', at: 2 }] }
+    assert.ok(store.update(leader.id, { relayMessages: [old, guide] }))
     const receipt = () => store.get(leader.id).relayMessages.find((message) => message.id === 'mail-1').receipts[0].state
     const settled = mode === 'ok' ? 'delivered' : 'failed'
-    await waitFor(() => receipt() === settled, `上报回执应为 ${settled}`)
-    await waitFor(() => store.get(leader.id)?.suspended?.waitingCount === 2, '收信后领队重新挂起')
+    await waitFor(() => receipt() === settled, `指导回执应为 ${settled}`)
+    await waitFor(() => store.get(leader.id)?.suspended?.waitingCount === 2, '收到指导后领队重新挂起')
     await wait(700)
     assert.equal(store.get(leader.id).status, 'running', '子单在途时领队不得收尾')
-    assert.equal(sends.filter((text) => text.includes('【队员上报')).length, 1, '上报只投递一次')
+    assert.equal(sends.filter((text) => text.includes('【用户运行中指导】')).length, 1, '指导只投递一次')
+    assert.equal(notes().filter((text) => text.includes('已送达你的运行中指导：保留旧接口')).length, 1, '时间线说明这一轮由指导触发')
     assert.equal(checks(), 0, '等待期间不做阶段核对')
     gates.get('alpha')()
     gates.get('beta')()
@@ -744,7 +749,8 @@ async function testMailWhileWaiting(mode) {
     assert.ok(sends.some((text) => text.includes('alpha 完成') && text.includes('beta 完成')), '两单结果都回灌给领队')
     const children = store.list().filter((task) => task.parentTaskId === leader.id)
     assert.ok(children.every((task) => task.delegateDeliveredAt), '两单均确认送达')
-    assert.equal(checks(), 1, '派单全部完成后照常核对一次')
+    // 指导未确认送达时接力保持暂停，不做阶段核对
+    assert.equal(checks(), mode === 'ok' ? 1 : 0, '派单全部完成后的阶段核对次数')
   } finally {
     if (previousCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
     else process.env.AGENTDECK_BG_WAIT_CAP_MS = previousCap
@@ -1012,8 +1018,8 @@ const cases = [
   ['TaskRunner 取消等待恢复的任务', () => testRunnerReclaimWait('cancel')],
   ['TaskRunner 恢复等待期间跨实例换代', () => testRunnerReclaimWait('replace')],
   ['TaskRunner 队长挂起/让槽/刷新/唤醒', testLeaderSuspendsAndYieldsSlot],
-  ['等待期间收到队员上报：送达后继续等待并回灌', () => testMailWhileWaiting('ok')],
-  ['等待期间上报投递失败：继续等待并回灌', () => testMailWhileWaiting('fail')],
+  ['等待期间收到用户指导：送达后继续等待并回灌', () => testMailWhileWaiting('ok')],
+  ['等待期间指导投递失败：继续等待并回灌', () => testMailWhileWaiting('fail')],
   ['等待触顶带在途派单收尾：不做阶段核对', () => testMailWhileWaiting('capped')],
   ['回合凭证按登记身份解析', testTurnClaimResolution],
   ['TaskRunner 二层委派防死锁', testTwoLevelDelegationNoDeadlock],

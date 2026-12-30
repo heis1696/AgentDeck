@@ -54,13 +54,8 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
   ]
   if ((snap.roleKind === 'worker' || snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.readRelayMail) tools.push({
     name: AGENTDECK_MCP_TOOLS.readGuidance,
-    description: '读取待处理的用户指导、队员上报和当前需求版本。收到后用 ackIds 确认，优先处理更正，避免轮询。',
+    description: '读取待处理的用户指导和当前需求版本。收到后用 ackIds 确认，优先处理更正，避免轮询。',
     inputSchema: { type: 'object', properties: { ackIds: { type: 'array', maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 200 } } }, additionalProperties: false }
-  })
-  if (snap.roleKind === 'worker' && entry.binding.reportRelayProgress) tools.push({
-    name: AGENTDECK_MCP_TOOLS.reportProgress,
-    description: '向当前队长上报阻塞或重要发现，重试请沿用相同编号。',
-    inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 200 }, action: { type: 'string', enum: ['blocker', 'finding'] }, content: { type: 'string', minLength: 1, maxLength: 4000 }, requirementVersion: { type: 'integer', minimum: 1, description: 'agentdeck_read_guidance 返回的当前需求版本' } }, required: ['id', 'action', 'content', 'requirementVersion'], additionalProperties: false }
   })
   if (snap.canReadParentTask === true && entry.binding.readParentTask) tools.push({
     name: AGENTDECK_MCP_TOOLS.readParentTask,

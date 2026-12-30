@@ -1,6 +1,6 @@
 // 绑定当前 Run 的 MCP 宿主端口组合。每组端口只交给对应的处理器文件。
 import { relayHold } from '../../relay-gate'
-import { readRelayMail, reportRelayProgress } from '../../relay-mail'
+import { readRelayMail } from '../../relay-mail'
 import type { CollabProtocol } from '../../../shared/dispatch-identity'
 import type { AgentBackend } from '../../backends/types'
 import type { DelegateLedger } from '../../execution/delegate-ledger'
@@ -88,17 +88,6 @@ export function createMcpRunBinding(
       if (!ports.isCurrentRun(claim)) return { ok: false, error: 'Run is no longer active' }
       const result = readRelayMail(groups.relay.store, claim, ackIds)
       if (result.ok && ackIds.length) {
-        let root = groups.relay.store.get(taskId)
-        const seen = new Set<string>()
-        while (root?.parentTaskId && !seen.has(root.id)) { seen.add(root.id); root = groups.relay.store.get(root.parentTaskId) }
-        if (root) groups.askUser.pushTask(root.id)
-      }
-      return result
-    },
-    reportRelayProgress: (input) => {
-      if (!ports.isCurrentRun(claim)) return { ok: false, error: 'Run is no longer active' }
-      const result = reportRelayProgress(groups.relay.store, claim, input)
-      if (result.ok && !result.deduped) {
         let root = groups.relay.store.get(taskId)
         const seen = new Set<string>()
         while (root?.parentTaskId && !seen.has(root.id)) { seen.add(root.id); root = groups.relay.store.get(root.parentTaskId) }

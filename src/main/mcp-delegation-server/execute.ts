@@ -20,11 +20,6 @@ const HANDLERS = new Map<string, ToolHandler>([
     const result = entry.binding.readRelayMail((args.ackIds ?? []) as string[])
     return { isError: !result.ok, payload: { ...result } }
   }],
-  [AGENTDECK_MCP_TOOLS.reportProgress, ({ entry, snap, args }) => {
-    if (snap.roleKind !== 'worker' || !entry.binding.reportRelayProgress || typeof args.id !== 'string' || typeof args.content !== 'string' || !Number.isInteger(args.requirementVersion) || (args.action !== 'blocker' && args.action !== 'finding')) return { isError: true, payload: { ok: false, error: 'Not permitted or invalid report' } }
-    const result = entry.binding.reportRelayProgress({ id: args.id, action: args.action, content: args.content, requirementVersion: args.requirementVersion as number })
-    return { isError: !result.ok, payload: { ...result } }
-  }],
   [AGENTDECK_MCP_TOOLS.askUser, askUser],
   [AGENTDECK_MCP_TOOLS.context, context],
   [AGENTDECK_MCP_TOOLS.dispatchWorker, dispatchWorker],

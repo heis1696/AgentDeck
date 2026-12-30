@@ -26,7 +26,8 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
   const isMcp = ports.mcpServer.hasRun(taskId, claim.runId)
 
   if (!isRestrictedHost && !isInvestigation && !task.goalId && task.pendingQuestion?.status !== 'pending') {
-    const next = await deliverBoundaryMail(ports.store, claim, content => ports.sendTurn(taskId, session, content, claim), ports.delegation.pushTask)
+    const next = await deliverBoundaryMail(ports.store, claim, content => ports.sendTurn(taskId, session, content, claim), ports.delegation.pushTask,
+      text => ports.note(taskId, text, expected))
     if (next?.ok) r = next
     else if (next) {
       ports.note(taskId, '指导未确认送达，保留原文并暂停相关操作', expected)

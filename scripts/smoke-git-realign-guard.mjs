@@ -213,6 +213,112 @@ try {
     console.log('OK nested replay retry delivers child edit without baseline or business commit')
   }
 
+  // 应用交付只核对涉及的文件，出错或超时不冒充「有未提交改动」
+  const watchGit = async (fn, fail) => {
+    const original = childProcess.spawn
+    const calls = []
+    childProcess.spawn = function (command, args, options) {
+      if (command === 'git') {
+        calls.push(args)
+        if (fail?.(args)) args = ['-C', args[1], 'not-a-git-command']
+      }
+      return original.call(this, command, args, options)
+    }
+    try { return { result: await fn(), calls } } finally { childProcess.spawn = original }
+  }
+  {
+    const dir = initRepo('scoped-apply')
+    commitFile(dir, 'gone.txt', 'kept\n', 'gone')
+    commitFile(dir, 'other.txt', 'other\n', 'other')
+    git(dir, 'checkout', '-b', 'worker')
+    commitFile(dir, 'file.txt', 'worker\n', 'edit')
+    commitFile(dir, 'new[1].txt', 'new\n', 'add')
+    git(dir, 'checkout', 'main')
+    write(dir, 'other.txt', 'user edit\n')
+    const failed = await watchGit(() => api.mergeBranchIntoWorkdir(dir, 'worker'), args => args.includes('merge-tree'))
+    assert.equal(failed.result.ok, false)
+    assert.equal(failed.result.incomplete, true)
+    assert.equal(failed.result.dirty, false)
+    assert.match(failed.result.message, /计算合并结果时 Git 出错/)
+    const late = await api.mergeBranchIntoWorkdir(dir, 'worker', { deadline: Date.now() - 1 })
+    assert.equal(late.incomplete, true)
+    assert.match(late.message, /超过时限.*工作区未改动/)
+    assert.equal(read(dir, 'file.txt'), 'base\n')
+    const { result, calls } = await watchGit(() => api.mergeBranchIntoWorkdir(dir, 'worker', { taskId: 'scoped', deadline: Date.now() + 60000 }))
+    assert.equal(result.ok, true, result.message)
+    assert.ok(result.elapsedMs >= 0 && result.slowestStep)
+    assert.equal(calls.some(args => args.includes('--others') || (args.includes('update-index') && args.includes('-q')) || args.includes('ls-tree')), false, '不得扫描全仓库')
+    assert.deepEqual([read(dir, 'file.txt'), read(dir, 'new[1].txt'), read(dir, 'other.txt')], ['worker\n', 'new\n', 'user edit\n'])
+
+    // 交付文件整体还原后以 HEAD 重新开始，其他文件的改动不影响
+    git(dir, 'restore', 'file.txt')
+    fs.rmSync(path.join(dir, 'new[1].txt'))
+    const again = await api.mergeBranchIntoWorkdir(dir, 'worker', { taskId: 'scoped' })
+    assert.equal(again.ok, true, again.message)
+    assert.equal(again.advanced, true)
+    assert.equal(read(dir, 'file.txt'), 'worker\n')
+
+    git(dir, 'checkout', '-q', '-b', 'edits-gone', 'main')
+    commitFile(dir, 'gone.txt', 'worker\n', 'edit gone')
+    git(dir, 'checkout', '-q', 'main')
+    fs.rmSync(path.join(dir, 'gone.txt'))
+    const deleted = await api.mergeBranchIntoWorkdir(dir, 'edits-gone', { taskId: 'deleted' })
+    assert.equal(deleted.dirty, true)
+    assert.deepEqual(deleted.overlapFiles, ['gone.txt'])
+    assert.equal(fs.existsSync(path.join(dir, 'gone.txt')), false)
+  }
+  {
+    const dir = initRepo('managed-ignored')
+    commitFile(dir, '.gitignore', 'secret\n', 'ignore')
+    git(dir, 'branch', 'agentdeck/task-ign')
+    git(dir, 'checkout', '-b', 'worker')
+    write(dir, 'secret', 'tracked\n')
+    git(dir, 'add', '-f', 'secret')
+    git(dir, 'commit', '-m', 'track secret')
+    git(dir, 'checkout', 'main')
+    const wt = await api.createWorktreeAtBranch(dir, 'task-ign-integrated', 'agentdeck/task-ign', 'ign')
+    write(wt.path, 'secret', 'local\n')
+    const result = await api.mergeBranchIntoWorkdir(wt.path, 'worker', { managedTarget: wt.metadata })
+    assert.equal(result.dirty, true)
+    assert.equal(read(wt.path, 'secret'), 'local\n')
+  }
+  {
+    // 没跑完的合入：重复审核直接返回上次结果；排队过久也先答复
+    const dir = initRepo('review-limit')
+    const branch = 'agentdeck/slow-child'
+    git(dir, 'checkout', '-b', branch)
+    const source = commitFile(dir, 'file.txt', 'child\n', 'child')
+    git(dir, 'checkout', 'main')
+    const { ports, task, store } = makePorts(dir)
+    const child = { id: 'child', parentTaskId: task.id, status: 'done', worktree: { branch, ownerTaskId: 'child' } }
+    store.list = () => [task, child]
+    store.get = id => store.list().find(item => item.id === id)
+    const tracker = new merge.RunBaseMergeTracker(task.id, 'run')
+    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, expectedLeader: {}, isActive: () => true, trigger: 'review_pass' }
+    const first = await watchGit(() => merge.mergeChildToBase(ports, tracker, input), args => args.includes('merge-tree'))
+    assert.equal(first.result.status, 'failed', first.result.message)
+    assert.match(first.result.message, /计算合并结果.*不要重复提交审核/)
+    const repeat = await watchGit(() => merge.mergeChildToBase(ports, tracker, input))
+    assert.equal(repeat.result.message, first.result.message)
+    assert.equal(repeat.calls.some(args => args.includes('merge-tree')), false, '重复审核不重跑合入')
+    const info = merge.buildAutoMergeIntegrationInfo(tracker)
+    assert.deepEqual([info.pendingBranches, info.retryHeads], [[branch], { [branch]: source }], '留给待合入队列重试')
+    assert.equal(read(dir, 'file.txt'), 'base\n')
+
+    const queued = new merge.RunBaseMergeTracker(task.id, 'run-2')
+    const hold = gate()
+    const blocker = lock.withRepoWriteLock(dir, () => hold.promise)
+    const answer = await merge.mergeChildToBase(ports, queued, { ...input, limitMs: 150 })
+    assert.equal(answer.status, 'failed')
+    assert.match(answer.message, /仓库正被其他 Git 操作占用/)
+    hold.open()
+    await blocker
+    await queued.enqueue(async () => {})
+    assert.equal(read(dir, 'file.txt'), 'base\n', '答复之后不得再改工作区')
+    assert.ok(queued.pendingBranches.has(branch))
+    console.log('OK 只核对涉及的文件，超时与出错如实说明，重复审核不重跑')
+  }
+
   for (const mode of ['merge', 'realign']) {
     for (const shape of ['same', 'local-parent', 'local-child']) {
       const dir = initRepo(['ignored', mode, shape].join('-'))

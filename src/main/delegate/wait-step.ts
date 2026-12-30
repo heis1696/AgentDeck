@@ -53,7 +53,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
     // 唤醒条件：① 全部终态 → 完整回灌；② 任一单 failed 且仍有在途 → 只把失败单提前回灌；
     // ③ 等待触顶 → 不回灌未终态单，留痕后收场（它们仍带来源运行与未送达标记，领队下次被唤起时进恢复对账）；
     // ④ 运行已不再归属本循环 → abandoned 早退；
-    // ⑤ 领队有待收信件 → 就地送一回合。送达后交回协调器续跑，未送达则继续等，绝不因信件退出等待。
+    // ⑤ 用户给领队发了运行中指导 → 就地送一回合。送达后交回协调器续跑，未送达则继续等，绝不因此退出等待。
     let deliverIds: string[] = []
     let isEarlyFailureReturn = false
     let mailWake = true
@@ -85,15 +85,15 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
       const leader = store.get(taskId)
       if (mailWake && runId && leader?.runId === runId && hasBoundaryMail(store, leader)) {
         const turn = await deliverBoundaryMail(store, { taskId, runId, owner: leader.executionOwner },
-          content => runner.sendTurn(taskId, session, content, runId), ctx.pushTask)
+          content => runner.sendTurn(taskId, session, content, runId), ctx.pushTask, note)
         if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
         if (turn?.ok) {
           rt.scanTexts = [turn.delegationText ?? '', turn.response]
           rt.finalResponse = turn.response
           return { handled: true, response: turn.response, delegationText: turn.delegationText ?? '', scanTexts: [...rt.scanTexts] }
         }
-        // 没发出去的信仍在排队，本次等待不再为它唤醒，避免空转；发出但未确认的已标失败，不会重投
-        if (turn) note('重要消息未确认送达，保留记录并继续等待子单')
+        // 没发出去的指导仍在排队，本次等待不再为它唤醒，避免空转；发出但未确认的已标失败，不会重投
+        if (turn) note('运行中指导未确认送达，保留记录并继续等待子单')
         else mailWake = false
       }
       const ids = [...pendingChildren.keys()]
