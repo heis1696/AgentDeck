@@ -5490,30 +5490,67 @@ try {
       const councilOut = path.join(temp, 'm5-inner-council.cjs')
       const sessionsOut = path.join(temp, 'm5-agent-sessions.cjs')
       const ledgerOut = path.join(temp, 'm5-delegate-ledger.cjs')
-      const delegateOut = path.join(temp, 'm5-delegate.cjs')
       const childWaitOut = path.join(temp, 'm5-child-wait.cjs')
-      const mcpServerOut = path.join(temp, 'm5-mcp-server.cjs')
       const autoMergeOut = path.join(temp, 'm5-auto-merge.cjs')
       await Promise.all([
         build({ entryPoints: [path.resolve('src/main/consult-service.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: consultOut, logLevel: 'silent' }),
         build({ entryPoints: [path.resolve('src/main/inner-council.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: councilOut, logLevel: 'silent' }),
         build({ entryPoints: [path.resolve('src/main/agent-sessions.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: sessionsOut, logLevel: 'silent' }),
         build({ entryPoints: [path.resolve('src/main/execution/delegate-ledger.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: ledgerOut, logLevel: 'silent' }),
-        build({ entryPoints: [path.resolve('src/main/delegate.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: delegateOut, logLevel: 'silent' }),
         build({ entryPoints: [path.resolve('src/main/execution/child-wait.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: childWaitOut, logLevel: 'silent' }),
-        build({ entryPoints: [path.resolve('src/main/mcp-delegation-server.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: mcpServerOut, logLevel: 'silent' }),
         build({ entryPoints: [path.resolve('src/main/auto-merge.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: autoMergeOut, logLevel: 'silent' })
       ])
       const consultMod = (await import(pathToFileURL(consultOut).href)).default
       const councilMod = (await import(pathToFileURL(councilOut).href)).default
       const sessionsMod = (await import(pathToFileURL(sessionsOut).href)).default
       const ledgerMod = (await import(pathToFileURL(ledgerOut).href)).default
-      const delegateMod = (await import(pathToFileURL(delegateOut).href)).default
       const childWaitMod = (await import(pathToFileURL(childWaitOut).href)).default
-      const mcpServerMod = (await import(pathToFileURL(mcpServerOut).href)).default
       const autoMergeMod = (await import(pathToFileURL(autoMergeOut).href)).default
       const flushMicrotasks = async (n = 12) => {
         for (let i = 0; i < n; i++) await Promise.resolve()
+      }
+      // 正式委派流程（真实 TaskRunner）的公共驱动件：等待终态 + mock 后端会话工厂。
+      // 预建子单在领队首回合结束前经 runner.delegateLedger.recordExternalSpawn 登记（sniffer 已武装），
+      // 子单 delegateSourceRunId 回填领队本次 runId，供送达戳/审核归属按 effectiveDelegateOwner 判定。
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      const waitTaskTerminal = async (store, taskId, label, ms = 20000) => {
+        const t0 = Date.now()
+        for (;;) {
+          const task = store.get(taskId)
+          if (task && ['done', 'failed', 'cancelled'].includes(task.status)) return task
+          if (Date.now() - t0 > ms) throw new Error(`${label} 等待任务终态超时（status=${task?.status} error=${task?.error ?? ''}）`)
+          await sleep(10)
+        }
+      }
+      const makeDelegationBackend = ({ onLeaderStart, onFeedbackSend, firstResponse = 'ROUND1', feedbackResponse = 'DONE', mcp = false }) => ({
+        id: 'mock', label: 'Mock', supportsResume: true, ...(mcp ? { delegationTransport: 'mcp', systemPromptMode: 'native' } : {}),
+        async probe() { return { ok: true, detail: 'ok' } },
+        async start(opts) {
+          onLeaderStart?.(opts)
+          const events = opts.events
+          const turn = opts.turn
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: firstResponse }, turn)
+            events.onTurnEnd({ ok: true, response: firstResponse }, turn)
+          })
+          return {
+            sessionId: `sess_${Math.random().toString(36).slice(2, 8)}`, turnScoped: true,
+            async send(content, nextTurn) {
+              await onFeedbackSend?.(content, nextTurn, events)
+              events.onEvent({ ts: Date.now(), kind: 'final', text: feedbackResponse }, nextTurn)
+              events.onTurnEnd({ ok: true, response: feedbackResponse }, nextTurn)
+            },
+            async stop() {}, async close() {}
+          }
+        }
+      })
+      const registerLeaderChildren = (runner, store, parent, children) => {
+        const runId = store.get(parent.id)?.runId ?? ''
+        for (const { childId, call } of children) {
+          store.update(childId, { delegateSourceRunId: runId })
+          runner.delegateLedger.recordExternalSpawn(parent.id, call, childId)
+        }
+        return runId
       }
 
       // M5-1：咨询（ConsultService）统一等待出口——撤除 10 分钟硬截止、触顶零取消零假成功 + kind:'monitor'、调用方失活/续轮触顶/关机闭环
@@ -6375,7 +6412,6 @@ try {
       // M5-6：红队闭环（ccl_mxq5k1j5_d74f62 全部 High + Medium 发现端到端回归）
       const runM5RedteamClosure = async ({
         RunnerCtor = TaskRunner,
-        DelegateMod = delegateMod,
         ConsultMod = consultMod,
         CouncilMod = councilMod,
         SessionsMod = sessionsMod,
@@ -6436,89 +6472,65 @@ try {
             await runner.shutdown()
           }
 
-          // RT-H1b：委派循环总结/全文跨代污染——子单 A 产出 v1 总结后、等待 B 总结期间被重跑至 v2，绝不得发 v1 摘要或给 v2 盖送达戳
+          // RT-H1b：委派循环总结/全文跨代污染——子单 A 产出 v1 总结后、等待 B 总结期间被重跑至 v2，绝不得发 v1 摘要或给 v2 盖送达戳。
+          // 正式流程：真实 TaskRunner（MCP 传输）驱动 createDelegationSession，MCP 活动报告经 runner.mcpServer.setActiveReports 捕获。
           {
             const store = new TaskStore(path.join(dir, 'h1b'))
-            const parent = store.create({ title: 'h1b-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
-            store.update(parent.id, { status: 'running', runId: 'run_h1b_p' })
             const longA1 = 'A_V1_LONG_BODY_'.repeat(300)
             const longB1 = 'B_V1_LONG_BODY_'.repeat(300)
-            const childA = store.create({ title: 'child-A', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
-            const childB = store.create({ title: 'child-B', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
+            const sentFeedbacks = []
+            const mcpReportSnapshots = []
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
+              { id: 'w1', name: 'W1', backend: 'mock', role: '队员' }
+            ]
+            const mockBackend = makeDelegationBackend({
+              mcp: true,
+              firstResponse: 'ROUND1',
+              feedbackResponse: 'ALL_DONE',
+              onLeaderStart: (opts) => {
+                if (opts.mcpEndpoint) mcpEndpoints.push(opts.mcpEndpoint)
+                registerLeaderChildren(runner, store, parent, [
+                  { childId: childA.id, call: { to: 'W1', prompt: 'do A', summary: true } },
+                  { childId: childB.id, call: { to: 'W1', prompt: 'do B', summary: true } }
+                ])
+              },
+              onFeedbackSend: async (content) => { sentFeedbacks.push(content ?? '') }
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 2, delegateMaxTotalRounds: 4, delegateMaxDepth: 2 }))
+            runner.attachTeam(() => team)
+            const mcpEndpoints = []
+            const parent = store.create({ title: 'h1b-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            const childA = store.create({ title: 'child-A', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            const childB = store.create({ title: 'child-B', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
             store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: longA1, endedAt: 1000 })
             store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: longB1, endedAt: 1001 })
-            const ledger = new ledgerMod.DelegateLedger({
-              taskOf: (id) => store.get(id),
-              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
-              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_h1b_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
-              note: () => {},
-              cancelTask: () => {},
-              pushTask: () => {},
-              spawnDelegateChild: async () => null,
-              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
-            })
-            const sentFeedbacks = []
-            let capturedMcpReports = []
-            const initialResponse = '<delegate to="W1" summary="true">do A</delegate>\n<delegate to="W1" summary="true">do B</delegate>'
-            let earlyTaken = false
-            const fakeRunner = {
-              async takeEarlySpawns() {
-                if (earlyTaken) return { entries: [], seenKeys: new Set(['W1\ndo A', 'W1\ndo B']) }
-                earlyTaken = true
-                return {
-                  entries: [
-                    { childId: childA.id, call: { to: 'W1', prompt: 'do A', summary: true } },
-                    { childId: childB.id, call: { to: 'W1', prompt: 'do B', summary: true } }
-                  ],
-                  seenKeys: new Set(['W1\ndo A', 'W1\ndo B'])
-                }
-              },
-              async spawnDelegateChild() { return null },
-              recordDelegateRejection() {},
-              peekDelegateRejections() { return [] },
-              acknowledgeDelegateRejections() {},
-              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
-                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
-              },
-              async sendTurn(_tid, _sess, prompt) {
-                const resolved = typeof prompt === 'function' ? prompt() : prompt
-                sentFeedbacks.push(resolved ?? '')
-                return { ok: true, response: 'ALL_DONE' }
-              }
+            // 总结轮：覆盖 runner 实例的 sendChildSummaryTurn（completeTurnPorts 闭包读 this，实例覆盖有效）
+            runner.sendChildSummaryTurn = async (cid) => {
+              if (cid === childA.id) return { ok: true, response: 'STALE_V1_SUMMARY_FOR_A' }
+              // 在 B 做总结期间，A 被重跑并完成了 v2！
+              store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'FRESH_V2_ANSWER_FOR_A', endedAt: 2000, delegateDeliveredAt: undefined })
+              return { ok: true, response: 'VALID_V1_SUMMARY_FOR_B' }
             }
-            const res = await DelegateMod.runDelegationLoop(
-              parent.id,
-              { sessionId: 's_p', send: async () => {}, stop: async () => {}, close: async () => {} },
-              { ok: true, response: initialResponse },
-              { status: 'running', runId: 'run_h1b_p' },
-              {
-                store,
-                runner: fakeRunner,
-                getTeam: () => [
-                  { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
-                  { id: 'w1', name: 'W1', backend: 'mock', role: '队员' }
-                ],
-                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2 }),
-                pushTask: () => {},
-                pushEvent: () => {},
-                setMcpActiveReports: (reports) => { capturedMcpReports = reports },
-                sendChildSummaryTurn: async (cid) => {
-                  if (cid === childA.id) return { ok: true, response: 'STALE_V1_SUMMARY_FOR_A' }
-                  // 在 B 做总结期间，A 被重跑并完成了 v2！
-                  store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'FRESH_V2_ANSWER_FOR_A', endedAt: 2000, delegateDeliveredAt: undefined })
-                  return { ok: true, response: 'VALID_V1_SUMMARY_FOR_B' }
-                }
-              }
-            )
-            assert.equal(res.finalText, 'ALL_DONE')
+            const origSetActiveReports = runner.mcpServer.setActiveReports.bind(runner.mcpServer)
+            runner.mcpServer.setActiveReports = (taskId, runId, reports) => {
+              mcpReportSnapshots.push(reports.map((r) => ({ ...r })))
+              return origSetActiveReports(taskId, runId, reports)
+            }
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'RT-H1b leader')
+            assert.equal(finished.status, 'done', `RT-H1b 领队应正常完成（error=${finished.error ?? ''}）`)
+            assert.equal(store.get(parent.id)?.result, 'ALL_DONE', '回灌后的领队最终文本应是本轮 ALL_DONE（原 res.finalText 断言的正式流程等价物）')
             const fb = sentFeedbacks[0] ?? ''
             assert.equal(fb.includes('STALE_V1_SUMMARY_FOR_A'), false, 'M5-RT-H1b-StaleSummary 违例：子单 A 换代至 v2 后绝不得在回灌正文里发送 v1 摘要')
             assert.equal(fb.includes('VALID_V1_SUMMARY_FOR_B'), true, '未换代的子单 B 摘要应正常回灌')
-            const mcpA = capturedMcpReports.find((r) => r.childId === childA.id)
+            const mcpA = (mcpReportSnapshots.at(-1) ?? []).find((r) => r.childId === childA.id)
             assert.equal(mcpA?.reviewable, false, 'M5-RT-H1b-StaleSummary 违例：跨代子单 A 在 MCP 报告中不得可审')
             assert.equal(mcpA?.fullText?.includes('A_V1_LONG_BODY_'), false, 'M5-RT-H1b-StaleSummary 违例：跨代子单 A 的 MCP 全文绝不得残留 v1 正文')
             assert.equal(store.get(childA.id)?.delegateDeliveredAt, undefined, 'M5-RT-H1b-StaleSummary 违例：绝不得把 v1 摘要/报告盖戳到 A 的 v2 运行上')
             assert.equal(typeof store.get(childB.id)?.delegateDeliveredAt, 'number', '未换代的子单 B 必须正常盖送达戳')
+            assert.equal(mcpEndpoints.length > 0, true, 'RT-H1b 应以 MCP 传输运行（MCP 活动报告断言依赖该通道）')
+            await runner.shutdown()
           }
 
           // RT-H2：脑内会议单一终结者（慢取消不覆写纪要、删除不复活、取消覆盖退避成员、R2 异常不假 done、R1 抛错收口、并发 awaitCouncil 无冲突、外层触顶反馈）
@@ -7067,8 +7079,7 @@ try {
 
       // M5-7：红队二审闭环（ccl_mxq7hlq7_957839 全部 High + Medium 发现端到端回归）
       const runM5RedteamR2Closure = async ({
-        DelegateMod = delegateMod,
-        McpServerMod = mcpServerMod,
+        RunnerCtor = TaskRunner,
         ConsultMod = consultMod,
         CouncilMod = councilMod,
         SessionsMod = sessionsMod
@@ -7080,239 +7091,286 @@ try {
             { id: 'w1', name: 'W1', backend: 'mock', role: '队员' },
             { id: 'spec', name: 'Spec', backend: 'mock', role: '顾问', sharedWorkspace: true }
           ]
-          // R2-H1b-1：普通轮发前换代（模拟归池/startIsolatedTurn 异步清理建连期间子单换代）——同步替换正文与 MCP 全文，禁止旧正文发出与旧审核落新单
+          // R2-H1b-1（prompt 通道）：普通轮发前换代（模拟归池/startIsolatedTurn 异步清理建连期间子单换代）——同步替换正文，禁止旧正文发出与旧审核落新单。
+          // 正式流程两者互斥：正文 <review> 只在 prompt 通道解析，MCP 活动报告只在 MCP 通道登记，故拆成两次运行（下方 MCP 运行续核验报告面）。
           {
             const store = new TaskStore(path.join(dir, 'r2-presend'))
-            const parent = store.create({ title: 'r2-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
-            store.update(parent.id, { status: 'running', runId: 'run_r2_p' })
-            const childA = store.create({ title: 'A-presend', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_r2_p' })
-            const childB = store.create({ title: 'B-midsend', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_r2_p' })
-            store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: 'V1_PRESEND_BODY_SHOULD_VANISH', endedAt: 1001 })
-            store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: 'V1_MIDSEND_BODY_VALID_AT_SEND', endedAt: 1002 })
-            const ledger = new ledgerMod.DelegateLedger({
-              taskOf: (id) => store.get(id),
-              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
-              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_r2_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
-              note: () => {}, cancelTask: () => {}, pushTask: () => {},
-              spawnDelegateChild: async () => null,
-              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
-            })
-            let taken = false
-            let sentPrompt = ''
-            let latestMcpReports = []
-            const appliedReviews = []
-            const mergedChildren = []
-            const fakeRunner = {
-              async takeEarlySpawns() {
-                if (taken) return { entries: [], seenKeys: new Set(['W1\ndo A', 'W1\ndo B']) }
-                taken = true
-                return {
-                  entries: [
-                    { childId: childA.id, call: { to: 'W1', prompt: 'do A' } },
-                    { childId: childB.id, call: { to: 'W1', prompt: 'do B' } }
-                  ],
-                  seenKeys: new Set(['W1\ndo A', 'W1\ndo B'])
-                }
+            const sentOutbounds = []
+            let leaderRunId = ''
+            let feedbackSends = 0
+            const mockBackend = makeDelegationBackend({
+              firstResponse: '<delegate to="W1">do A</delegate>\n<delegate to="W1">do B</delegate>',
+              feedbackResponse: '<review of="#1" verdict="pass" note="ok"/><review of="#2" verdict="pass" note="ok"/>\nDONE',
+              onLeaderStart: () => {
+                leaderRunId = registerLeaderChildren(runner, store, parent, [
+                  { childId: childA.id, call: { to: 'W1', prompt: 'do A' } },
+                  { childId: childB.id, call: { to: 'W1', prompt: 'do B' } }
+                ])
               },
-              async spawnDelegateChild() { return null },
-              recordDelegateRejection() {},
-              peekDelegateRejections() { return [] },
-              acknowledgeDelegateRejections() {},
-              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
-                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
-              },
-              async sendTurn(_tid, _sess, prompt) {
-                // 模拟 startIsolatedTurn 异步停旧连/建 MCP 期间 A 换代成 v2（发生在调用 prompt() 之前）
-                store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'V2_FRESH_A', endedAt: 2001, delegateDeliveredAt: undefined })
-                sentPrompt = typeof prompt === 'function' ? (prompt() ?? '') : prompt
+              onFeedbackSend: async (content) => {
+                sentOutbounds.push(content ?? '')
                 // 模拟发包之后、领队回合执行期间 B 换代成 v2（发中换代）
                 store.update(childB.id, { status: 'done', runId: 'r_b_v2', result: 'V2_FRESH_B', endedAt: 2002, delegateDeliveredAt: undefined })
-                return { ok: true, response: '<review of="#1" verdict="pass" note="ok"/><review of="#2" verdict="pass" note="ok"/>\nDONE' }
               }
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 2, delegateMaxTotalRounds: 4, delegateMaxDepth: 2, autoMergeToBase: true }))
+            runner.attachTeam(() => team)
+            const parent = store.create({ title: 'r2-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            const childA = store.create({ title: 'A-presend', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            const childB = store.create({ title: 'B-midsend', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: 'V1_PRESEND_BODY_SHOULD_VANISH', endedAt: 1001 })
+            store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: 'V1_MIDSEND_BODY_VALID_AT_SEND', endedAt: 1002 })
+            // 发送前换代：在 runner 实例上包一层 sendTurn，先改 store 再调原方法（首轮报告回灌正文组装前 A 换代成 v2）
+            const origSendTurn = runner.sendTurn.bind(runner)
+            runner.sendTurn = async (taskId, session, content, expected, turnOpts) => {
+              if (typeof content === 'function' && taskId === parent.id) {
+                feedbackSends++
+                if (feedbackSends === 1) {
+                  store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'V2_FRESH_A', endedAt: 2001, delegateDeliveredAt: undefined })
+                }
+              }
+              return origSendTurn(taskId, session, content, expected, turnOpts)
             }
-            await DelegateMod.runDelegationLoop(
-              parent.id,
-              { sessionId: 's_r2', send: async () => {}, stop: async () => {}, close: async () => {} },
-              { ok: true, response: '<delegate to="W1">do A</delegate>\n<delegate to="W1">do B</delegate>' },
-              { status: 'running', runId: 'run_r2_p' },
-              {
-                store,
-                runner: fakeRunner,
-                getTeam: () => team,
-                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2, autoMergeToBase: true }),
-                pushTask: () => {},
-                pushEvent: () => {},
-                setMcpActiveReports: (reports) => { latestMcpReports = reports.map((r) => ({ ...r })) },
-                applyReview: ({ childId, verdict }) => { appliedReviews.push({ cid: childId, verdict }); return { ok: true, child: store.get(childId) } },
-                trackReview: ({ childId }) => { mergedChildren.push(childId) }
-              }
-            )
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'R2-H1b-1 prompt leader')
+            assert.equal(finished.status, 'done', `R2-H1b-1 prompt 领队应正常完成（error=${finished.error ?? ''}）`)
+            const sentPrompt = sentOutbounds[0] ?? ''
             assert.equal(sentPrompt.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 旧正文必须被同步替换，绝不得发给领队')
-            const mcpA = latestMcpReports.find((r) => r.childId === childA.id)
-            assert.equal(mcpA?.reviewable, false)
-            assert.equal(mcpA?.fullText?.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 在 MCP 全文表中也必须同步替换')
-            assert.equal(appliedReviews.length, 0, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得被写入基于旧报告的文本审核结论')
-            assert.equal(mergedChildren.length, 0, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得触发基于旧报告的自动合入')
+            assert.equal(sentPrompt.includes('V2_FRESH_A'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 也不得把未送达的新版正文当作本轮报告')
+            // 真实 decideChildReview 按 expected 再拦一次发送中换代：发前换代的 A 连 expected 都被剔除，
+            // 所以变异删除 reviewDeliveredChildren 的版本闸后只能靠 A（expected 缺失）才测得出——断言必须覆盖 A 的 deliveryReview
+            assert.equal(store.get(childA.id)?.deliveryReview, undefined, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得被写入基于旧报告的文本审核结论')
+            assert.equal(store.get(childB.id)?.deliveryReview, undefined, 'M5-R2-H1b-MidSendReview 违例：发中换代的子单绝不得被写入基于旧报告的文本审核结论')
+            const tracker = runner.getOrCreateMergeTracker(parent.id, leaderRunId)
+            assert.equal(tracker.mergedChildIds.size, 0, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得触发基于旧报告的自动合入')
             assert.equal(store.get(childA.id)?.delegateDeliveredAt, undefined)
             assert.equal(store.get(childB.id)?.delegateDeliveredAt, undefined)
-
-            // 真实 MCP Server readReport + submitReview 核验：B 发中换代至 v2 后，MCP readReport 绝不吐旧全文、submitReview 绝不给 v2 落审
-            const mcpServer = new McpServerMod.McpDelegationServer()
-            let mcpSubmitted = 0
-            try {
-              const ep = await mcpServer.registerRun({
-                taskId: parent.id,
-                runId: 'run_r2_p',
-                isActive: () => true,
-                getInstructions: () => '',
-                getContextSnapshot: () => ({
-                  taskId: parent.id, title: parent.title, roleKind: 'leader', workspaceKind: 'main', workdir: '',
-                  subordinates: [team[1]], consultPeers: [], remainingRounds: 1, currentDepth: 0, maxDepth: 2,
-                  spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false
-                }),
-                dispatchWorker: async () => ({ ok: false, error: 'no' }),
-                submitReview: () => { mcpSubmitted++; return { ok: true } },
-                matchesChildVersion: (cid, exp) => store.matches(cid, exp),
-                recordRound: () => {},
-                validateHandoff: () => ({ ok: false, error: 'no' })
-              })
-              mcpServer.setActiveReports(parent.id, 'run_r2_p', latestMcpReports)
-              const rpc = async (name, args, id) => {
-                const resp = await fetch(ep.url, {
-                  method: 'POST',
-                  headers: { Authorization: `Bearer ${ep.token}`, 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
-                })
-                const json = await resp.json()
-                return json.result
-              }
-              const readB = await rpc('agentdeck_read_report', { seq: 2 }, 1)
-              assert.equal(readB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP readReport 必须拒绝吐出旧版全文')
-              assert.equal(JSON.stringify(readB).includes('已作废'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 必须因版本换代作废拒绝而非漏注册')
-              assert.equal(JSON.stringify(readB).includes('V1_MIDSEND_BODY_VALID_AT_SEND'), false, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 绝不得返回已作废的旧版全文')
-              const revB = await rpc('agentdeck_submit_review', { seq: 2, verdict: 'pass', note: 'stale' }, 2)
-              assert.equal(revB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP submitReview 必须拒绝审核')
-              assert.equal(JSON.stringify(revB).includes('已失效'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP submitReview 必须因旧报告失效拒绝审核')
-              assert.equal(mcpSubmitted, 0)
-            } finally {
-              await mcpServer.close()
-            }
+            await runner.shutdown()
           }
 
-          // R2-H1b-2：预算收尾（collectBudgetTail）发前换代——同样替换旧正文/MCP 全文、禁审禁盖戳
+          // R2-H1b-1（MCP 通道）：真实 MCP Server readReport + submitReview 核验——B 发中换代至 v2 后，MCP readReport 绝不吐旧全文、submitReview 绝不给 v2 落审。
+          // 直接用 backend.start 收到的 MCP 端点在运行活跃期调用工具（run 结束后 deactivateRun 会拒收一切调用）。
+          {
+            const store = new TaskStore(path.join(dir, 'r2-presend-mcp'))
+            const mcpReportSnapshots = []
+            const mcpVerify = {}
+            let leaderRunId = ''
+            let feedbackSends = 0
+            const mockBackend = makeDelegationBackend({
+              mcp: true,
+              firstResponse: 'ROUND1',
+              feedbackResponse: 'DONE',
+              onLeaderStart: (opts) => {
+                leaderRunId = registerLeaderChildren(runner, store, parent, [
+                  { childId: childA.id, call: { to: 'W1', prompt: 'do A' } },
+                  { childId: childB.id, call: { to: 'W1', prompt: 'do B' } }
+                ])
+                mcpVerify.endpoint = opts.mcpEndpoint
+              },
+              onFeedbackSend: async (content, _nextTurn, events) => {
+                // 发中换代：正文发出后、领队回合结束前 B 换代成 v2
+                store.update(childB.id, { status: 'done', runId: 'r_b_v2', result: 'V2_FRESH_B_MCP', endedAt: 2002, delegateDeliveredAt: undefined })
+                const ep = mcpVerify.endpoint
+                try {
+                  const rpc = async (name, args, id) => {
+                    const resp = await fetch(ep.url, {
+                      method: 'POST',
+                      headers: { Authorization: `Bearer ${ep.token}`, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+                    })
+                    return (await resp.json()).result
+                  }
+                  mcpVerify.readB = await rpc('agentdeck_read_report', { seq: 2 }, 1)
+                  mcpVerify.revB = await rpc('agentdeck_submit_review', { seq: 2, verdict: 'pass', note: 'stale' }, 2)
+                } catch (err) {
+                  mcpVerify.error = err
+                }
+                void events
+              }
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 2, delegateMaxTotalRounds: 4, delegateMaxDepth: 2, autoMergeToBase: true }))
+            runner.attachTeam(() => team)
+            const parent = store.create({ title: 'r2-mcp-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            const childA = store.create({ title: 'A-presend-mcp', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            const childB = store.create({ title: 'B-midsend-mcp', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: 'V1_PRESEND_BODY_SHOULD_VANISH', endedAt: 1001 })
+            store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: 'V1_MIDSEND_BODY_VALID_AT_SEND', endedAt: 1002 })
+            const origSendTurn = runner.sendTurn.bind(runner)
+            runner.sendTurn = async (taskId, session, content, expected, turnOpts) => {
+              if (typeof content === 'function' && taskId === parent.id) {
+                feedbackSends++
+                if (feedbackSends === 1) {
+                  store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'V2_FRESH_A_MCP', endedAt: 2001, delegateDeliveredAt: undefined })
+                }
+              }
+              return origSendTurn(taskId, session, content, expected, turnOpts)
+            }
+            const origSetActiveReports = runner.mcpServer.setActiveReports.bind(runner.mcpServer)
+            runner.mcpServer.setActiveReports = (taskId, runId, reports) => {
+              mcpReportSnapshots.push(reports.map((r) => ({ ...r })))
+              return origSetActiveReports(taskId, runId, reports)
+            }
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'R2-H1b-1 mcp leader')
+            assert.equal(finished.status, 'done', `R2-H1b-1 mcp 领队应正常完成（error=${finished.error ?? ''}）`)
+            if (mcpVerify.error) throw mcpVerify.error
+            assert.equal(mcpVerify.endpoint !== undefined, true, 'R2-H1b-1 MCP 运行必须拿到真实 MCP 端点')
+            assert.equal(mcpVerify.readB !== undefined && mcpVerify.revB !== undefined, true, 'R2-H1b-1 必须完成 readReport/submitReview 端点核验')
+            const mcpA = (mcpReportSnapshots.at(-1) ?? []).find((r) => r.childId === childA.id)
+            assert.equal(mcpA?.reviewable, false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 在 MCP 报告中不得可审')
+            assert.equal(mcpA?.fullText?.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 在 MCP 全文表中也必须同步替换')
+            assert.equal(mcpVerify.readB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP readReport 必须拒绝吐出旧版全文')
+            assert.equal(JSON.stringify(mcpVerify.readB).includes('已作废'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 必须因版本换代作废拒绝而非漏注册')
+            assert.equal(JSON.stringify(mcpVerify.readB).includes('V1_MIDSEND_BODY_VALID_AT_SEND'), false, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 绝不得返回已作废的旧版全文')
+            assert.equal(mcpVerify.revB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP submitReview 必须拒绝审核')
+            assert.equal(JSON.stringify(mcpVerify.revB).includes('已失效'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP submitReview 必须因旧报告失效拒绝审核')
+            assert.equal(store.get(childB.id)?.deliveryReview, undefined, 'M5-R2-H1b-McpStaleReport 违例：MCP submitReview 被拒后绝不得给 v2 落审核结论（原 mcpSubmitted 计数的正式流程等价断言）')
+            assert.equal(store.get(childA.id)?.delegateDeliveredAt, undefined)
+            assert.equal(store.get(childB.id)?.delegateDeliveredAt, undefined)
+            await runner.shutdown()
+          }
+
+          // R2-H1b-2（prompt 通道）：预算收尾（collectBudgetTail）发前换代——替换旧正文、禁审禁盖戳。
+          // 正式流程：delegateMaxRounds=1 → 第 2 轮 adoptTurn 进 collectBudgetTail；childT 在首轮反馈发送期间经
+          // recordExternalSpawn 登记（对齐生产流式建单时序），预算收尾 takeEarlySpawns 收编。
           {
             const store = new TaskStore(path.join(dir, 'r2-tail'))
+            const sentOutbounds = []
+            let sendCount = 0
+            let feedbackSends = 0
+            const mockBackend = makeDelegationBackend({
+              firstResponse: '<delegate to="W1">do 1</delegate>',
+              feedbackResponse: '<delegate to="W1">do T</delegate>',
+              onLeaderStart: () => {
+                registerLeaderChildren(runner, store, parent, [
+                  { childId: child1.id, call: { to: 'W1', prompt: 'do 1' } }
+                ])
+              },
+              onFeedbackSend: async (content) => {
+                sendCount++
+                sentOutbounds.push(content ?? '')
+                if (sendCount === 1) {
+                  // 首轮报告回灌期间流式建出 childT（生产等价：sniffDelegates → 台账），回合末预算收尾收编
+                  store.update(childT.id, { delegateSourceRunId: store.get(parent.id)?.runId })
+                  runner.delegateLedger.recordExternalSpawn(parent.id, { to: 'W1', prompt: 'do T' }, childT.id)
+                }
+              }
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 1, delegateMaxTotalRounds: 4, delegateMaxDepth: 2 }))
+            runner.attachTeam(() => team)
             const parent = store.create({ title: 'r2-tail-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
-            store.update(parent.id, { status: 'running', runId: 'run_tail_p' })
-            const child1 = store.create({ title: 'C1', prompt: 'do 1', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_tail_p' })
-            const childT = store.create({ title: 'Tail-T', prompt: 'do T', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_tail_p' })
+            const child1 = store.create({ title: 'C1', prompt: 'do 1', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            const childT = store.create({ title: 'Tail-T', prompt: 'do T', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
             store.update(child1.id, { status: 'done', runId: 'r_c1', result: 'C1_OK', endedAt: 100 })
             store.update(childT.id, { status: 'done', runId: 'r_t_v1', result: 'TAIL_V1_BODY_MUST_NOT_SEND', endedAt: 200 })
-            const ledger = new ledgerMod.DelegateLedger({
-              taskOf: (id) => store.get(id),
-              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
-              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_tail_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
-              note: () => {}, cancelTask: () => {}, pushTask: () => {},
-              spawnDelegateChild: async () => null,
-              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
-            })
-            let takeCount = 0
-            let sendCount = 0
-            let tailPrompt = ''
-            let tailMcp = []
-            const tailReviews = []
-            const fakeRunner = {
-              async takeEarlySpawns() {
-                takeCount++
-                if (takeCount === 1) {
-                  return { entries: [{ childId: child1.id, call: { to: 'W1', prompt: 'do 1' } }], seenKeys: new Set(['W1\ndo 1']) }
+            // 预算收尾发前换代：在 runner 实例上包一层 sendTurn，第 2 次回灌发包前 T 已切到 r_t_v2
+            const origSendTurn = runner.sendTurn.bind(runner)
+            runner.sendTurn = async (taskId, session, content, expected, turnOpts) => {
+              if (typeof content === 'function' && taskId === parent.id) {
+                feedbackSends++
+                if (feedbackSends === 2) {
+                  store.update(childT.id, { status: 'done', runId: 'r_t_v2', result: 'TAIL_V2_FRESH', endedAt: 300, delegateDeliveredAt: undefined })
                 }
-                return { entries: [{ childId: childT.id, call: { to: 'W1', prompt: 'do T' } }], seenKeys: new Set(['W1\ndo 1', 'W1\ndo T']) }
-              },
-              async spawnDelegateChild() { return null },
-              recordDelegateRejection() {},
-              peekDelegateRejections() { return [] },
-              acknowledgeDelegateRejections() {},
-              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
-                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
-              },
-              async sendTurn(_tid, _sess, prompt) {
-                sendCount++
-                if (sendCount === 1) {
-                  if (typeof prompt === 'function') prompt()
-                  return { ok: true, response: '<delegate to="W1">do T</delegate>' }
-                }
-                // 预算收尾发前换代：T 在调用 prompt() 前已切到 r_t_v2
-                store.update(childT.id, { status: 'done', runId: 'r_t_v2', result: 'TAIL_V2_FRESH', endedAt: 300, delegateDeliveredAt: undefined })
-                tailPrompt = typeof prompt === 'function' ? (prompt() ?? '') : prompt
-                return { ok: true, response: '<review of="#2" verdict="pass" note="stale"/>\nTAIL_DONE' }
               }
+              return origSendTurn(taskId, session, content, expected, turnOpts)
             }
-            await DelegateMod.runDelegationLoop(
-              parent.id,
-              { sessionId: 's_tail', send: async () => {}, stop: async () => {}, close: async () => {} },
-              { ok: true, response: '<delegate to="W1">do 1</delegate>' },
-              { status: 'running', runId: 'run_tail_p' },
-              {
-                store,
-                runner: fakeRunner,
-                getTeam: () => team,
-                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 1, maxTotalRounds: 4, maxDepth: 2 }),
-                pushTask: () => {},
-                pushEvent: () => {},
-                setMcpActiveReports: (reports) => { tailMcp = reports.map((r) => ({ ...r })) },
-                applyReview: ({ childId, verdict }) => { tailReviews.push({ cid: childId, v: verdict }); return { ok: true, child: store.get(childId) } }
-              }
-            )
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'R2-H1b-2 prompt leader')
+            assert.equal(finished.status, 'done', `R2-H1b-2 prompt 领队应正常完成（error=${finished.error ?? ''}）`)
             assert.equal(sendCount, 2, '应进入预算收尾第 2 次 sendTurn')
+            const tailPrompt = sentOutbounds[1] ?? ''
             assert.equal(tailPrompt.includes('TAIL_V1_BODY_MUST_NOT_SEND'), false, 'M5-R2-H1b-TailPreSend 违例：预算收尾发前换代必须替换旧正文')
-            assert.equal(tailMcp.find((r) => r.childId === childT.id)?.fullText?.includes('TAIL_V1_BODY_MUST_NOT_SEND'), false)
-            assert.equal(tailReviews.some((r) => r.cid === childT.id), false)
+            assert.equal(store.get(childT.id)?.deliveryReview, undefined, 'M5-R2-H1b-TailPreSend 违例：预算收尾发前换代的子单绝不得被写入基于旧报告的审核结论')
             assert.equal(store.get(childT.id)?.delegateDeliveredAt, undefined)
+            await runner.shutdown()
           }
 
-          // R2-H1b-3：主循环回灌失败兜底摘录（delegate.ts:2002）严格按状态取值，失败/在途单绝不复用旧 result
+          // R2-H1b-2（MCP 通道）：预算收尾发前换代——MCP 全文表同步替换、禁盖戳
+          {
+            const store = new TaskStore(path.join(dir, 'r2-tail-mcp'))
+            const mcpReportSnapshots = []
+            let sendCount = 0
+            let feedbackSends = 0
+            const mockBackend = makeDelegationBackend({
+              mcp: true,
+              firstResponse: 'ROUND1',
+              feedbackResponse: '<delegate to="W1">do T</delegate>',
+              onLeaderStart: () => {
+                registerLeaderChildren(runner, store, parent, [
+                  { childId: child1.id, call: { to: 'W1', prompt: 'do 1' } }
+                ])
+              },
+              onFeedbackSend: async () => {
+                sendCount++
+                if (sendCount === 1) {
+                  store.update(childT.id, { delegateSourceRunId: store.get(parent.id)?.runId })
+                  runner.delegateLedger.recordExternalSpawn(parent.id, { to: 'W1', prompt: 'do T' }, childT.id)
+                }
+              }
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 1, delegateMaxTotalRounds: 4, delegateMaxDepth: 2 }))
+            runner.attachTeam(() => team)
+            const parent = store.create({ title: 'r2-tail-mcp-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            const child1 = store.create({ title: 'C1-mcp', prompt: 'do 1', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            const childT = store.create({ title: 'Tail-T-mcp', prompt: 'do T', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            store.update(child1.id, { status: 'done', runId: 'r_c1', result: 'C1_OK', endedAt: 100 })
+            store.update(childT.id, { status: 'done', runId: 'r_t_v1', result: 'TAIL_V1_BODY_MUST_NOT_SEND', endedAt: 200 })
+            const origSendTurn = runner.sendTurn.bind(runner)
+            runner.sendTurn = async (taskId, session, content, expected, turnOpts) => {
+              if (typeof content === 'function' && taskId === parent.id) {
+                feedbackSends++
+                if (feedbackSends === 2) {
+                  store.update(childT.id, { status: 'done', runId: 'r_t_v2', result: 'TAIL_V2_FRESH', endedAt: 300, delegateDeliveredAt: undefined })
+                }
+              }
+              return origSendTurn(taskId, session, content, expected, turnOpts)
+            }
+            const origSetActiveReports = runner.mcpServer.setActiveReports.bind(runner.mcpServer)
+            runner.mcpServer.setActiveReports = (taskId, runId, reports) => {
+              mcpReportSnapshots.push(reports.map((r) => ({ ...r })))
+              return origSetActiveReports(taskId, runId, reports)
+            }
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'R2-H1b-2 mcp leader')
+            assert.equal(finished.status, 'done', `R2-H1b-2 mcp 领队应正常完成（error=${finished.error ?? ''}）`)
+            assert.equal(sendCount, 2, 'MCP 通道同样应进入预算收尾第 2 次 sendTurn')
+            const tailMcpEntry = (mcpReportSnapshots.at(-1) ?? []).find((r) => r.childId === childT.id)
+            assert.equal(tailMcpEntry?.fullText?.includes('TAIL_V1_BODY_MUST_NOT_SEND'), false, 'M5-R2-H1b-TailPreSend 违例：预算收尾发前换代的子单在 MCP 全文表中也必须同步替换')
+            assert.equal(store.get(childT.id)?.delegateDeliveredAt, undefined)
+            await runner.shutdown()
+          }
+
+          // R2-H1b-3：主循环回灌失败兜底摘录（wait-send.ts postUndeliveredReportExcerpt）严格按状态取值，失败/在途单绝不复用旧 result。
+          // 正式流程：mock 会话 send 直接抛错（非断链特征，不触发隔离重建）→ 回灌失败走兜底摘录 → Issue 评论经 attachIssueOps 捕获。
           {
             const store = new TaskStore(path.join(dir, 'r2-fallback'))
-            const parent = store.create({ title: 'r2-fb-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead', issueId: 'iss_fb_1' })
-            store.update(parent.id, { status: 'running', runId: 'run_fb_p' })
-            const cFail = store.create({ title: 'FB-fail', prompt: 'do fb', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_fb_p' })
-            store.update(cFail.id, { status: 'failed', runId: 'r_fb_2', result: 'STALE_V1_FALLBACK_SHOULD_NOT_LEAK', error: 'REAL_FAIL_EXCERPT_ERR', endedAt: 500 })
-            let taken = false
             const comments = []
-            const fakeRunner = {
-              async takeEarlySpawns() {
-                if (taken) return { entries: [], seenKeys: new Set(['W1\ndo fb']) }
-                taken = true
-                return { entries: [{ childId: cFail.id, call: { to: 'W1', prompt: 'do fb' } }], seenKeys: new Set(['W1\ndo fb']) }
+            const mockBackend = makeDelegationBackend({
+              firstResponse: '<delegate to="W1">do fb</delegate>',
+              feedbackResponse: '',
+              onLeaderStart: () => {
+                registerLeaderChildren(runner, store, parent, [
+                  { childId: cFail.id, call: { to: 'W1', prompt: 'do fb' } }
+                ])
               },
-              async spawnDelegateChild() { return null },
-              recordDelegateRejection() {},
-              peekDelegateRejections() { return [] },
-              acknowledgeDelegateRejections() {},
-              async sendTurn() {
-                return { ok: false, response: '', error: 'session dead' }
+              onFeedbackSend: async () => {
+                throw new Error('mock feedback send failed')
               }
-            }
-            await DelegateMod.runDelegationLoop(
-              parent.id,
-              { sessionId: 's_fb', send: async () => {}, stop: async () => {}, close: async () => {} },
-              { ok: true, response: '<delegate to="W1">do fb</delegate>' },
-              { status: 'running', runId: 'run_fb_p' },
-              {
-                store,
-                runner: fakeRunner,
-                getTeam: () => team,
-                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2 }),
-                pushTask: () => {},
-                pushEvent: () => {},
-                addIssueComment: (_iss, text) => { comments.push(text); return { id: `cm_${comments.length}` } }
-              }
-            )
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 2, delegateMaxTotalRounds: 4, delegateMaxDepth: 2 }))
+            runner.attachTeam(() => team)
+            runner.attachIssueOps({ reviewStatus: () => {}, addIssueComment: (_iss, text) => { comments.push(text); return { id: `cm_${comments.length}` } } })
+            const parent = store.create({ title: 'r2-fb-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead', issueId: 'iss_fb_1' })
+            const cFail = store.create({ title: 'FB-fail', prompt: 'do fb', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id })
+            store.update(cFail.id, { status: 'failed', runId: 'r_fb_2', result: 'STALE_V1_FALLBACK_SHOULD_NOT_LEAK', error: 'REAL_FAIL_EXCERPT_ERR', endedAt: 500 })
+            runner.enqueue(parent)
+            const finished = await waitTaskTerminal(store, parent.id, 'R2-H1b-3 leader')
+            assert.equal(finished.status, 'done', `R2-H1b-3 领队应正常完成（error=${finished.error ?? ''}）`)
             assert.equal(comments.length >= 2, true, '回灌失败应同时落全文评论与未送达兜底摘要评论')
             const fbComment = comments.at(-1) ?? ''
             assert.equal(fbComment.includes('STALE_V1_FALLBACK_SHOULD_NOT_LEAK'), false, 'M5-R2-H1b-FallbackExcerpt 违例：回灌失败兜底摘录绝不得泄露失败子单的旧成功 result')
             assert.equal(fbComment.includes('REAL_FAIL_EXCERPT_ERR'), true, 'M5-R2-H1b-FallbackExcerpt 违例：回灌失败兜底摘录应展示真实失败原因')
+            await runner.shutdown()
           }
 
           // R2-I12：cancelForParent(parentTaskId, parentRunId) 严格相等匹配——同父、异代、无绑定三组隔离（ConsultService + Broker + InnerCouncilService）
@@ -7591,7 +7649,6 @@ try {
       const runM5RedteamR3Closure = async ({
         AutoMergeMod = autoMergeMod,
         RunnerCtor = TaskRunner,
-        DelegateMod = delegateMod,
         SessionsMod = sessionsMod
       } = {}) => {
         const dir = await mkdtemp(path.join(temp, 'm5-r3-'))
@@ -7719,63 +7776,50 @@ try {
             await runner.shutdown()
           }
 
-          // R3-3：真实 Git 仓库 runDelegationLoop（autoMergeToBase: true）发中换代为未送达 v2，循环收尾兜底绝不得按旧快照合入 v2
+          // R3-3：真实 Git 仓库正式委派流程（autoMergeToBase: true）发中换代为未送达 v2，循环收尾兜底绝不得按旧快照合入 v2
           {
             const repoDir = await mkdtemp(path.join(dir, 'repo-le-'))
             await initRepo(repoDir, [
               { name: 'agentdeck/r3le_c1', files: [{ path: 'v1.txt', content: 'v1\n', msg: 'v1' }, { path: 'v2_loopend_unreviewed.txt', content: 'v2\n', msg: 'v2' }] }
             ])
             const store = new TaskStore(path.join(dir, 'store-r3le'))
-            const leader = store.create({ title: 'r3le-lead', prompt: 'p', workdir: repoDir, backend: 'mock', agentId: 'lead' })
-            store.update(leader.id, { status: 'running', runId: 'run_r3le_lead' })
-            const c1 = store.create({
-              title: 'r3le-c1', prompt: 'p', workdir: path.join(dir, 'wt-gone-le1'), backend: 'mock',
-              parentTaskId: leader.id, workerIndex: 1, delegateSourceRunId: 'run_r3le_lead',
-              worktree: { path: path.join(dir, 'wt-gone-le1'), branch: 'agentdeck/r3le_c1', baseBranch: 'main', cleanupStatus: 'removed' }
-            })
-            store.update(c1.id, { status: 'done', runId: 'run_le_v1', attempt: 1, endedAt: 5001, result: 'V1_LE_DONE' })
-            const mergeTracker = new AutoMergeMod.RunBaseMergeTracker(leader.id, 'run_r3le_lead')
-            let took = false
             const events = []
             const team = [
               { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
               { id: 'w1', name: 'Worker', backend: 'mock', role: '队员' }
             ]
-            await DelegateMod.runDelegationLoop(
-              leader.id,
-              'sess_r3le',
-              { ok: true, response: 'round1' },
-              { status: 'running', runId: 'run_r3le_lead' },
-              {
-                store,
-                runner: {
-                  spawnDelegateChild: async () => null,
-                  sendTurn: async (_tid, _sess, promptOrBuilder) => {
-                    if (typeof promptOrBuilder === 'function') promptOrBuilder()
-                    // 发中换代：v1 报告发出后、领队回合返回前，子单换代并以 v2 完成（未送达、未审核）
-                    store.update(c1.id, { status: 'done', runId: 'run_le_v2', attempt: 2, endedAt: 6002, result: 'V2_LE_UNREVIEWED' })
-                    return { ok: true, response: 'no review tags, finishing loop' }
-                  },
-                  takeEarlySpawns: async () => {
-                    if (took) return { entries: [], seenKeys: new Set() }
-                    took = true
-                    return { entries: [{ childId: c1.id, call: { to: 'Worker', prompt: 'work' } }], seenKeys: new Set(['Worker\nwork']) }
-                  },
-                  takeDelegateRejections: () => [],
-                  recordDelegateRejection: () => {},
-                  acknowledgeDelegateReceipts: () => {},
-                  hasPendingRetry: () => false
-                },
-                getTeam: () => team,
-                opts: () => ({ mode: 'auto', notify: 'none', maxParallel: 2, maxRounds: 2, maxTotalRounds: 2, maxDepth: 2, autoMergeToBase: true }),
-                mergeTracker,
-                pushTask: () => {},
-                pushEvent: (_id, ev) => events.push(ev)
+            const mockBackend = makeDelegationBackend({
+              firstResponse: 'round1',
+              feedbackResponse: 'no review tags, finishing loop',
+              onLeaderStart: () => {
+                leaderRunId = registerLeaderChildren(runner, store, leader, [
+                  { childId: c1.id, call: { to: 'Worker', prompt: 'work' } }
+                ])
+              },
+              onFeedbackSend: async () => {
+                // 发中换代：v1 报告发出后、领队回合返回前，子单换代并以 v2 完成（未送达、未审核）
+                store.update(c1.id, { status: 'done', runId: 'run_le_v2', attempt: 2, endedAt: 6002, result: 'V2_LE_UNREVIEWED' })
               }
-            )
+            })
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, delegateMaxRounds: 2, delegateMaxTotalRounds: 2, delegateMaxDepth: 2, autoMergeToBase: true }), undefined, { send: (channel, payload) => { if (channel === 'task:event') events.push(payload.event) } })
+            runner.attachTeam(() => team)
+            const leader = store.create({ title: 'r3le-lead', prompt: 'p', workdir: repoDir, backend: 'mock', agentId: 'lead' })
+            const c1 = store.create({
+              title: 'r3le-c1', prompt: 'p', workdir: path.join(dir, 'wt-gone-le1'), backend: 'mock',
+              parentTaskId: leader.id, workerIndex: 1,
+              worktree: { path: path.join(dir, 'wt-gone-le1'), branch: 'agentdeck/r3le_c1', baseBranch: 'main', cleanupStatus: 'removed' }
+            })
+            store.update(c1.id, { status: 'done', runId: 'run_le_v1', attempt: 1, endedAt: 5001, result: 'V1_LE_DONE' })
+            let leaderRunId = ''
+            runner.enqueue(leader)
+            const finished = await waitTaskTerminal(store, leader.id, 'R3-3 leader')
+            assert.equal(finished.status, 'done', `R3-3 领队应正常完成（error=${finished.error ?? ''}）`)
+            const mergeTracker = runner.getOrCreateMergeTracker(leader.id, leaderRunId)
+            assert.equal(mergeTracker.runId, leaderRunId, '收尾兜底合入必须挂在本运行自己的 mergeTracker 上')
             assert.equal(existsSync(path.join(repoDir, 'v2_loopend_unreviewed.txt')), false, 'M5-R3-AutoMerge-LoopEndDrift 违例：发中换代为未送达 v2 的子单绝不得经循环收尾兜底自动合入 main')
             assert.equal(mergeTracker.mergedChildIds.has(c1.id), false, 'M5-R3-AutoMerge-LoopEndDrift 违例：未送达的换代子单绝不得计入 mergedChildIds')
             assert.equal(events.some((e) => typeof e?.text === 'string' && e.text.includes('跳过收尾自动合入')), true, 'M5-R3-AutoMerge-LoopEndDrift 违例：循环收尾跳过换代子单合入时必须留痕')
+            await runner.shutdown()
           }
 
           // R3-4：AgentSessionRegistry 首读 store.get 抛 EIO 时，finally 仍必须清理 activeWaits 与 AbortSignal 监听
@@ -7991,13 +8035,13 @@ try {
         },
         {
           id: 'm5-rt-delegate-stale-summary',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: '      const snap = initialSnapshots.get(id)\n      const versionAligned = !!snap && isChildSettled(id) && store.matches(id, snap.expected)',
           replacement: '      const snap = { child: c, expected: childVersionExpectation(c) }\n      const versionAligned = isChildSettled(id)',
           expect: 'M5-RT-H1b-StaleSummary 违例',
           suite: 'm5-redteam-closure',
-          run: (mod) => runM5RedteamClosure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamClosure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-rt-council-slow-cancel-overwrite',
@@ -8081,53 +8125,53 @@ try {
         },
         {
           id: 'm5-r2-presend-keeps-old-body',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: `          roundRenderSpecs[idxInfo.entryIdx] = {\n            seq: idxInfo.seq,\n            childId: id,\n            workerLabel: idxInfo.workerLabel,\n            title: liveTitle,\n            status: liveStatus,\n            bodyInput: { status: liveStatus },\n            overrideBody: driftNote\n          }`,
           replacement: '          void liveStatus',
           expect: 'M5-R2-H1b-PreSendBody 违例',
           suite: 'm5-redteam-r2-closure',
-          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamR2Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r2-midsend-review-applies',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: '    const sentExpected = expectations.get(childId)\n    // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论\n    if (!sentExpected || !store.matches(childId, sentExpected)) continue',
           replacement: '    const sentExpected = expectations.get(childId)\n    void sentExpected',
           expect: 'M5-R2-H1b-MidSendReview 违例',
           suite: 'm5-redteam-r2-closure',
-          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamR2Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r2-mcp-readreport-stale',
-          entry: 'src/main/mcp-delegation-server.ts',
+          entry: 'src/main/runner.ts',
           file: 'mcp-delegation-server.ts',
           find: "    if (isCurrentBatch && target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {\n      return {\n        isError: true,\n        payload: {\n          ok: false,\n          error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n        }\n      }\n    }",
           replacement: '    if (false) return { isError: true, payload: { ok: false } }',
           expect: 'M5-R2-H1b-McpStaleReport 违例',
           suite: 'm5-redteam-r2-closure',
-          run: (mod) => runM5RedteamR2Closure({ McpServerMod: mod })
+          run: (mod) => runM5RedteamR2Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r2-tail-presend-old-body',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: `          tailRenderSpecs[idxInfo.entryIdx] = {\n            seq: idxInfo.seq,\n            childId: id,\n            workerLabel: idxInfo.workerLabel,\n            title: liveTitle,\n            status: liveStatus,\n            bodyInput: { status: liveStatus },\n            overrideBody: driftNote\n          }`,
           replacement: '          void liveStatus',
           expect: 'M5-R2-H1b-TailPreSend 违例',
           suite: 'm5-redteam-r2-closure',
-          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamR2Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r2-fallback-excerpt-old-result',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: "        const settled = child ? isChildSettled(id) : false\n        const summary = !child\n          ? '（任务已不存在）'\n          : !settled\n            ? `（${child.status === 'failed' ? '自动重试中' : '运行中'}，尚未终局）`\n            : child.status === 'done'\n              ? ((child.result ?? '').slice(0, 400) || '（无最终输出）')\n              : child.status === 'failed'\n                ? (child.error ? `错误：${child.error.slice(0, 400)}` : '（执行失败）')\n                : (child.error ? `原因：${child.error.slice(0, 400)}` : '（已取消）')",
           replacement: "        const summary = (child?.result ?? '').slice(0, 400) || '（无最终输出）'",
           expect: 'M5-R2-H1b-FallbackExcerpt 违例',
           suite: 'm5-redteam-r2-closure',
-          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamR2Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r2-strict-runid-unbound-consult',
@@ -8208,13 +8252,13 @@ try {
         },
         {
           id: 'm5-r3-loopend-skips-delivered-check',
-          entry: 'src/main/delegate.ts',
+          entry: 'src/main/runner.ts',
           file: 'delegate.ts',
           find: "    // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n    const deliveredExpected = mergeTracker.approved.get(cid)?.expected ?? deliveredChildExpectations.get(cid)\n    if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n      note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n      continue\n    }\n    items.push({ childId: cid, seq: idx, expectedChild: deliveredExpected })",
           replacement: '    items.push({ childId: cid, seq: idx })',
           expect: 'M5-R3-AutoMerge-LoopEndDrift 违例',
           suite: 'm5-redteam-r3-closure',
-          run: (mod) => runM5RedteamR3Closure({ DelegateMod: mod })
+          run: (mod) => runM5RedteamR3Closure({ RunnerCtor: mod.TaskRunner })
         },
         {
           id: 'm5-r3-office-init-read-outside-try',

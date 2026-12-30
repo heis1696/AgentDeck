@@ -18,6 +18,7 @@ import {
   markWorktreeCleanup,
   mergeBranchInto,
   mergeBranchIntoWorkdir,
+  probeBranchExists,
   probeCurrentBranch,
   resolveRepositoryRoot,
   runGit,
@@ -233,8 +234,10 @@ export function carryPendingIntegration(
   const suffix = `另有 ${carried.length} 个此前的来源待合入`
   // 记录只有一个目标分支，目标不同的新来源不自动重试，避免合错分支
   const sameTarget = !previous.targetBranch || !next?.targetBranch || previous.targetBranch === next.targetBranch
+  // 合并记录只有一个目标分支：跨目标接手时剔除带入的 retryHeads，只写回按目标过滤后的结果
+  const { retryHeads: _carriedRetry, ...withoutRetry } = result
   return {
-    ...result,
+    ...withoutRetry,
     branch: unresolved && base.branch ? base.branch : pendingBranches[0],
     targetBranch: previous.targetBranch ?? base.targetBranch,
     mode: unresolved ? base.mode : previous.mode === 'fallback_conflict' || previous.mode === 'failed' ? previous.mode : 'fallback_dirty',
@@ -368,7 +371,9 @@ async function mergeChildToBaseExclusive(
     return { status: 'failed', message: `单 #${seq} 源分支已变化，需重新核对` }
   }
   const subIntegrationCandidate = `agentdeck/task-${childId}`
-  const subIntegration = (await branchExists(leader.workdir, subIntegrationCandidate)) ? subIntegrationCandidate : ''
+  // 探测失败不得当作不存在：按存在处理，交给来源循环按失败保留现场，避免误走「无独立工作分支改动」
+  const subIntegrationProbe = await probeBranchExists(leader.workdir, subIntegrationCandidate)
+  const subIntegration = (subIntegrationProbe.ok ? subIntegrationProbe.exists : true) ? subIntegrationCandidate : ''
   if (!isActive()) return { status: 'failed', message: '领队运行已失效，跳过合并' }
 
   const inherited = (child.integration?.pendingBranches ?? []).filter(branch => branch.startsWith('agentdeck/') && branch !== baseBranch && branch !== ownBranch && branch !== subIntegration)
@@ -468,7 +473,15 @@ async function mergeChildToBaseExclusive(
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `下级来源 ${branch} 需要单独审查` }
         continue
       }
-      if (!(await branchExists(leader.workdir, branch))) {
+      const existsProbe = await probeBranchExists(leader.workdir, branch)
+      if (!existsProbe.ok) {
+        // 探测失败按失败处理：来源留在 pendingBranches 并写下原因，不进入回收和「已处理」路径
+        tracker.pendingBranches.add(branch)
+        tracker.deferReasons.set(branch, `无法确认来源 ${branch} 是否存在：${existsProbe.reason}`)
+        failedOutcome = { status: 'failed', sourceBranch: branch, message: `无法确认来源 ${branch} 是否存在：${existsProbe.reason}` }
+        continue
+      }
+      if (!existsProbe.exists) {
         if (!inherited.includes(branch) && !tracker.deferredHeads.has(branch)) continue
         tracker.pendingBranches.add(branch)
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `待交付来源 ${branch} 不存在` }
@@ -520,6 +533,9 @@ async function mergeChildToBaseExclusive(
         if (res.advanced) advanced = true
         slowNote ||= slowMergeNote(res)
         if (res.headSha && res.headSha !== lastHeadSha) {
+          // 目标基线在上次记录后被外部推进（当前 HEAD 与本次记录不符）时，先清空再登记，
+          // 绝不把外部推进认成自己推进过的目标基线
+          if (tracker.targetHead && tracker.targetHead !== lastHeadSha) tracker.ownTargets.clear()
           tracker.ownTargets.add(lastHeadSha)
           tracker.targetHead = lastHeadSha = res.headSha
         }
@@ -755,6 +771,8 @@ export async function retryPendingIntegrationBranchToBase(
     if (!leader?.workdir) return false
     return withRepoWriteLock(leader.workdir, async () => {
       markStarted()
+      // 转接交付降级后要先人工核对，不自动重试：判断放在取得仓库锁之后、领取租约之前，排队路径同样受约束
+      if (store.get(leaderTaskId)?.deliveryIntegrationNeedsReview) return false
       if (!isActive() || store.get(leaderTaskId)?.workdir !== leader.workdir) return false
       if (!(await branchExists(leader.workdir, integrationBranch))) {
         tracker.deferReasons.set(integrationBranch, `待交付分支 ${integrationBranch} 已变化，请核对后重试`)
@@ -969,6 +987,8 @@ async function mergeTaskIntegrationToBaseLocked(
   const failureReasons: string[] = []
   let finalHead = ''
   let deliverySha = ''
+  /** 人工成功应用领队集成分支时的提交，用于把确认随之落地的隔离转接交付销账 */
+  let appliedIntegrationHead = ''
   let integratedTreeToReset: { path: string; generationId?: string } | null = null
   let earlyFailureResult: TaskMergeToBaseExtendedResult | null = null
 
@@ -1069,6 +1089,7 @@ async function mergeTaskIntegrationToBaseLocked(
       })
       if (res.ok) {
         succeeded.push(src)
+        if (src === `agentdeck/task-${taskId}`) appliedIntegrationHead = reviewedSha
         if (res.deliverySha) deliverySha = res.deliverySha
         if (res.advanced) mergedCount++
         if (options.expectedSourceSha !== undefined) {
@@ -1138,6 +1159,21 @@ async function mergeTaskIntegrationToBaseLocked(
       }
     }
 
+    // 人工成功应用领队集成分支后，把确认随之落地的隔离转接交付销账为 merged，不再挡下一次接力；
+    // sourceHead 无法确认为已应用提交祖先的保持 quarantined，继续人工核对
+    if (appliedIntegrationHead) {
+      for (const child of store.list()) {
+        const handoff = child.deliveryHandoff
+        if (!handoff || handoff.ownerTaskId !== taskId || handoff.state !== 'quarantined' || !handoff.sourceHead || child.gitOperation) continue
+        let confirmed = false
+        try { confirmed = await isBranchAncestor(repoDir, handoff.sourceHead, appliedIntegrationHead) } catch {}
+        if (!confirmed) continue
+        store.updateIf(child.id, { status: child.status, runId: child.runId }, {
+          deliveryHandoff: { ...handoff, state: 'merged', reason: undefined }
+        })
+      }
+    }
+
     const failError = failureReasons.join('；')
     if (remaining.length > 0) {
       if (failStale && !succeeded.length) {
@@ -1153,7 +1189,8 @@ async function mergeTaskIntegrationToBaseLocked(
           targetBranch,
           mode,
           pendingBranches: uniqueRemaining,
-          ...pickRetryHeads(integration.retryHeads, uniqueRemaining),
+          // 目标与原记录不同时旧 retryHeads 不随迁，避免剩余来源在新目标被按旧 SHA 自动重试
+          ...pickRetryHeads(targetBranch === integration.targetBranch ? integration.retryHeads : undefined, uniqueRemaining),
           ...(integration.heldBranches?.length ? { heldBranches: integration.heldBranches } : {}),
           ...(task.runId ? { runId: task.runId } : {}),
           note: noteText
@@ -1202,7 +1239,8 @@ async function mergeTaskIntegrationToBaseLocked(
           targetBranch,
           ...(integration.mode === 'merged_to_base' ? { mode: 'integration_branch' as const } : {}),
           pendingBranches: deferredSources,
-          retryHeads: pickRetryHeads(integration.retryHeads, deferredSources).retryHeads,
+          // 目标与原记录不同时旧 retryHeads 不随迁（同上）
+          retryHeads: pickRetryHeads(targetBranch === integration.targetBranch ? integration.retryHeads : undefined, deferredSources).retryHeads,
           note: doneNote
         } : {
           branch: targetBranch,

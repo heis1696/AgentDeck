@@ -3,7 +3,6 @@
 // 职责：
 // - 原始报告先落盘并登记可读索引，再按业务版本逐批投递，全部确认后推进备注与预算；
 // - 提供 consult / council / investigate / late-investigate 统一渲染与预算装配，消除各通道自写硬截断。
-import { randomBytes } from 'node:crypto'
 import type { FeedbackBoundaryChannel } from '../../shared/types'
 import type { InnerCouncilRoundEntry } from '../../shared/inner-council'
 import { summarizeCouncilCompletion } from '../../shared/inner-council'
@@ -34,10 +33,6 @@ import {
   type PersistedReportCopyInfo,
   type RunFeedbackState
 } from './feedback-store'
-
-export function newFeedbackId(): string {
-  return `fb_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
-}
 
 export interface FeedbackPipelinePorts {
   readonly runState: RunFeedbackState

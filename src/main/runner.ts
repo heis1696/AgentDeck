@@ -1943,11 +1943,6 @@ export class TaskRunner {
     this.delegateLedger.acknowledgeDelegateRejections(taskId, expectedRunId, count)
   }
 
-  /** facade：取走并清空被拒派单原因已迁 ledger（批次 4a；smoke 直连，签名冻结） */
-  takeDelegateRejections(taskId: string, expectedRunId?: string): string[] {
-    return this.delegateLedger.takeDelegateRejections(taskId, expectedRunId)
-  }
-
   /** facade：委派回执确认已迁 ledger（批次 4a；smoke 直连，签名向后兼容扩展） */
   acknowledgeDelegateReceipts(
     taskId: string,
@@ -2342,6 +2337,7 @@ export class TaskRunner {
         backends,
         monitorManager,
         sessionHost: { releaseWorktreeSessions: (workdir) => this.releaseWorktreeSessions(workdir) },
+        mergeTracker: () => runScopes.of(taskId, claim.runId).mergeTracker,
         isCurrentRun,
         note,
         emitProtocolAction,

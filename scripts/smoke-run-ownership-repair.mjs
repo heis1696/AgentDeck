@@ -5,8 +5,12 @@
 //      run -> the session is closed, never installed, and A's scheduler slot is
 //      released without waiting for the turn timeout
 //   2. the same race on the resume path (no live session, task.sessionId set)
-//   3. a delegation loop whose run was replaced before its response is
-//      processed writes no event, no round count and spawns no child
+//   3. delegation through the real flow (TaskRunner.enqueue -> first-run ->
+//      completeTurn -> TurnCoordinator -> createDelegationSession): a run
+//      replaced before its response is processed spawns no child, pushes no
+//      host event, writes no round count and no delegation event; a replaced
+//      leader waiting on a child never refills its session;
+//      createDelegationSession itself refuses a replaced expected
 //   4. a doom-loop permission answered after a replacement must not clear the
 //      replacement run's guard window
 //   5. sidecar events.append authorizes the caller-captured run/owner, not the
@@ -76,7 +80,7 @@ async function loadBundles() {
     TaskStore: store.TaskStore,
     TaskRunner: runner.TaskRunner,
     persistence,
-    runDelegationLoop: delegate.runDelegationLoop,
+    createDelegationSession: delegate.createDelegationSession,
     reconcileStartupTasks: handoff.reconcileStartupTasks,
     startSidecarServer: sidecar.startSidecarServer
   }
@@ -125,7 +129,7 @@ async function deadExecutionOwner(persistence) {
 }
 
 async function main() {
-  const { TaskStore, TaskRunner, persistence, runDelegationLoop, reconcileStartupTasks, startSidecarServer } = await loadBundles()
+  const { TaskStore, TaskRunner, persistence, createDelegationSession, reconcileStartupTasks, startSidecarServer } = await loadBundles()
   const opts = (extra = {}) => () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 1, ...extra })
 
   // ------------------------------------------------ 1. delayed initial start
@@ -210,48 +214,138 @@ async function main() {
     await runnerA.shutdown()
   }
 
-  // ---------------------------------------- 3. delegation waiting for a child
-  section('[3] a delegation loop from a replaced run writes nothing')
+  // ---------------------------------------- 3. delegation through the real flow
+  // 正式流程：TaskRunner.enqueue → runner/first-run/run.ts → completeTurn →
+  // TurnCoordinator → createDelegationSession。三种情形各保护一条归属防线：
+  // a. 首回合进行中被替换：迟到回复不建子单、不推宿主事件、不写轮次/派单事件；
+  // b. 等待子单期间被替换：子单终局后旧运行不向会话回灌，也不写事件/轮次；
+  // c. createDelegationSession 直连拒绝已替换的 expected。
+  section('[3] a replaced run drives no delegation through the real flow')
   {
-    const dir = makeDir('delegate-replaced')
-    const storeA = new TaskStore(dir, { recoverRunning: false })
-    const storeB = new TaskStore(dir, { recoverRunning: false })
-    const leader = storeA.create({ title: 'leader', prompt: 'plan', workdir: '', backend: 'fake', agentId: 'ag_lead' })
-    const owner1 = persistence.createExecutionOwner()
-    check(!!storeA.claimRun(leader.id, { status: 'queued' }, 'run_leader_1', owner1), 'the leader run is claimed')
-    const expected = { status: 'running', runId: 'run_leader_1', executionOwner: owner1 }
-    const owner2 = persistence.createExecutionOwner()
-    check(!!replaceRun(storeB, leader.id, 'run_leader_2', owner2), 'the run is replaced before its response is processed')
-
-    let spawned = 0
-    const pushed = []
-    const ctx = {
-      store: storeA,
-      runner: {
-        async takeEarlySpawns() { return { entries: [], seenKeys: new Set() } },
-        takeDelegateRejections() { return [] },
-        async spawnDelegateChild() { spawned++; return null },
-        async sendTurn() { return { ok: true, response: '' } }
-      },
-      getTeam: () => [
-        { id: 'ag_lead', name: 'Lead', backend: 'fake', subordinates: ['ag_worker'] },
-        { id: 'ag_worker', name: 'Worker', backend: 'fake' }
-      ],
-      opts: () => ({ mode: 'auto', notify: false, maxParallel: 1, maxRounds: 2 }),
-      pushTask: () => {},
-      pushEvent: (_taskId, event) => pushed.push(event)
+    const team = [
+      { id: 'ag_lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['ag_worker'] },
+      { id: 'ag_worker', name: 'Worker', backend: 'fake' }
+    ]
+    // parseDelegates 以标记体为派单指令（prompt= 属性不参与解析），台账登记键必须同源
+    const leaderReply = '<delegate to="Worker" reason="split">do the work</delegate>'
+    const makeLeaderBackend = (sessionId, gate, sent, closed) => ({
+      id: 'fake',
+      label: 'fake',
+      async probe() { return { ok: true, detail: 'fake' } },
+      async start({ events }) {
+        await gate
+        events.onEvent({ ts: Date.now(), kind: 'final', text: leaderReply })
+        events.onTurnEnd({ ok: true, response: '已派单，等待队员汇报。', delegationText: leaderReply })
+        return { sessionId, async send(content) { sent.push(content) }, async stop() {}, async close() { closed.push('close') } }
+      }
+    })
+    const trackHostEvents = () => {
+      const pushed = []
+      return { pushed, ports: { send: (channel, payload) => { if (channel === 'task:event') pushed.push(payload) } } }
     }
-    const session = { sessionId: 'sess_leader', async send() {}, async stop() {}, async close() {} }
-    const first = { ok: true, response: '<delegate to="Worker" prompt="do the work" reason="split">body</delegate>', delegationText: '' }
-    const outcome = await runDelegationLoop(leader.id, session, first, expected, ctx)
+    const waitClaimed = (storeB, taskId) => until(() => { const t = storeB.get(taskId); return t?.status === 'running' && !!t.runId && !!t.executionOwner })
 
-    const after = storeB.get(leader.id)
-    const events = storeA.readEvents(leader.id)
-    check(outcome.rounds === 0 && spawned === 0, `a stale loop does not dispatch from the replaced run (rounds ${outcome.rounds}, spawns ${spawned})`)
-    check(pushed.length === 0, 'a stale loop emits no host-side events')
-    check(after.status === 'running' && after.runId === 'run_leader_2', 'the replacement run keeps ownership')
-    check(after.roundsUsed === undefined, 'no round count is written to the replacement run')
-    check(!events.some((event) => (event.text ?? '').includes('第 1 轮')), 'no delegation event is written to the replacement run')
+    // ------------------------------------------- a. replaced mid first turn
+    {
+      const dir = makeDir('delegate-replaced-first-turn')
+      const storeA = new TaskStore(dir, { recoverRunning: false })
+      const storeB = new TaskStore(dir, { recoverRunning: false })
+      const closed = []
+      const sent = []
+      let releaseTurn
+      const turnGate = new Promise((resolve) => { releaseTurn = resolve })
+      const { pushed, ports } = trackHostEvents()
+      const runnerA = new TaskRunner(storeA, new Map([['fake', makeLeaderBackend('sess_leader_a', turnGate, sent, closed)]]), opts(), undefined, ports)
+      runnerA.attachTeam(() => team)
+      const leader = storeA.create({ title: 'leader', prompt: 'plan', workdir: '', backend: 'fake', agentId: 'ag_lead' })
+      runnerA.enqueue(leader)
+      check(await waitClaimed(storeB, leader.id), 'the leader run is claimed')
+      const owner2 = persistence.createExecutionOwner()
+      check(!!replaceRun(storeB, leader.id, 'run_leader_2', owner2), 'the run is replaced before its response is processed')
+      const pushedAtReplace = pushed.length
+      releaseTurn()
+      check(await until(() => !runnerA.activeRuns.has(leader.id)), 'the stale first turn flow ends without waiting for the turn timeout')
+      check(closed.includes('close'), 'the abandoned launch closes the unbound late session instead of installing it')
+      check(runnerA.sessionCount() === 0, 'the abandoned session is never installed in memory')
+      const after = storeB.get(leader.id)
+      const events = storeA.readEvents(leader.id)
+      check(storeB.list().filter((task) => task.parentTaskId === leader.id).length === 0, 'a stale first turn dispatches nothing from the replaced run (no child spawned)')
+      check(pushed.length === pushedAtReplace, 'a stale first turn emits no host-side events after the replacement')
+      check(after.status === 'running' && after.runId === 'run_leader_2', 'the replacement run keeps ownership')
+      check(after.roundsUsed === undefined, 'no round count is written to the replacement run')
+      check(!events.some((event) => (event.text ?? '').includes('第 1 轮')), 'no delegation event is written to the replacement run')
+      check(sent.length === 0, 'the stale first turn never speaks through the leader session again')
+      await runnerA.shutdown()
+    }
+
+    // -------------------------------------- b. replaced while waiting on a child
+    {
+      const dir = makeDir('delegate-replaced-waiting')
+      const storeA = new TaskStore(dir, { recoverRunning: false })
+      const storeB = new TaskStore(dir, { recoverRunning: false })
+      const closed = []
+      const sent = []
+      let releaseTurn
+      const turnGate = new Promise((resolve) => { releaseTurn = resolve })
+      const { pushed, ports } = trackHostEvents()
+      const runnerA = new TaskRunner(storeA, new Map([['fake', makeLeaderBackend('sess_leader_b', turnGate, sent, closed)]]), opts(), undefined, ports)
+      runnerA.attachTeam(() => team)
+      const leader = storeA.create({ title: 'leader', prompt: 'plan', workdir: '', backend: 'fake', agentId: 'ag_lead' })
+      runnerA.enqueue(leader)
+      check(await waitClaimed(storeB, leader.id), 'the leader run is claimed (waiting case)')
+      // 首回合结束前登记一张预建子单（外部结构化通道同款入口）：首回合结束时由委派会话
+      // 收编进 pendingChildren 并进入等待；dispatchHold 保证调度器绝不见到这张手工子单。
+      const child = storeA.create({
+        title: 'Worker: do the work', prompt: 'do the work', workdir: '', backend: 'fake', agentId: 'ag_worker',
+        parentTaskId: leader.id, delegateSourceRunId: storeA.get(leader.id)?.runId, dispatchHold: true
+      })
+      check(runnerA.delegateLedger.recordExternalSpawn(leader.id, { to: 'Worker', prompt: 'do the work' }, child.id) === false, 'a pre-built child is registered before the first turn ends')
+      releaseTurn()
+      // Task.suspended 只在写入方实例的内存态可见（持久层 canonical 字段表不含该字段），等待观测走 storeA
+      check(await until(() => storeA.get(leader.id)?.suspended?.reason === 'delegating'), 'the leader enters the delegation wait on the pre-built child')
+      const owner2 = persistence.createExecutionOwner()
+      check(!!replaceRun(storeB, leader.id, 'run_leader_2', owner2), 'the run is replaced while the leader waits on the child')
+      const pushedAtReplace = pushed.length
+      const eventsAtReplace = storeA.readEvents(leader.id).length
+      storeB.update(child.id, { status: 'done', result: 'worker finished', endedAt: Date.now(), runId: 'run_child_b', executionOwner: owner2 })
+      check(await until(() => !runnerA.activeRuns.has(leader.id)), 'the settled child wakes the abandoned wait and the flow ends')
+      const after = storeB.get(leader.id)
+      const events = storeA.readEvents(leader.id)
+      check(after.status === 'running' && after.runId === 'run_leader_2', 'the replacement run keeps ownership after the child settled')
+      check(sent.length === 0, 'the stale wait never refills the leader session (sends ' + sent.length + ')')
+      check(events.length === eventsAtReplace, 'the stale wait writes no event after the replacement')
+      check(after.roundsUsed === undefined, 'the stale wait writes no round count to the replacement run')
+      check(pushed.length === pushedAtReplace, 'the stale wait emits no host-side events after the replacement')
+      await runnerA.shutdown()
+    }
+
+    // ------------------------------- c. session creation refuses a replaced expected
+    {
+      const dir = makeDir('delegate-replaced-session-refusal')
+      const storeA = new TaskStore(dir, { recoverRunning: false })
+      const storeB = new TaskStore(dir, { recoverRunning: false })
+      const leader = storeA.create({ title: 'leader', prompt: 'plan', workdir: '', backend: 'fake', agentId: 'ag_lead' })
+      const owner1 = persistence.createExecutionOwner()
+      check(!!storeA.claimRun(leader.id, { status: 'queued' }, 'run_leader_1', owner1), 'the leader run is claimed (session case)')
+      const expected = { status: 'running', runId: 'run_leader_1', executionOwner: owner1 }
+      const owner2 = persistence.createExecutionOwner()
+      check(!!replaceRun(storeB, leader.id, 'run_leader_2', owner2), 'the run is replaced before the delegation session is created')
+      const pushed = []
+      const tasksBefore = storeB.list().length
+      const eventsBefore = storeA.readEvents(leader.id).length
+      const session = await createDelegationSession(leader.id, { sessionId: 'sess_refused', async send() {}, async stop() {}, async close() {} }, expected, {
+        store: storeA,
+        runner: { peekDelegateRejections: () => [], hasPendingRetry: () => false },
+        getTeam: () => team,
+        opts: () => ({ mode: 'yolo', notify: false, maxParallel: 1, maxRounds: 2 }),
+        pushTask: () => {},
+        pushEvent: (_taskId, event) => pushed.push(event)
+      })
+      check(session === null, 'createDelegationSession refuses a replaced expected with null')
+      check(storeB.list().length === tasksBefore, 'the refused session creates no child task')
+      check(pushed.length === 0, 'the refused session emits no host-side events')
+      check(storeA.readEvents(leader.id).length === eventsBefore, 'the refused session writes no event')
+    }
   }
 
   // ------------------------------------ 4. permission answered after a swap

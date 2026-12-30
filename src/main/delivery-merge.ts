@@ -31,8 +31,13 @@ export interface DeliveryMergeResult {
 
 type LeaderInput = { leaderTaskId: string; childId: string; seq: number }
 
-const childSources = (child: Task, leaderTaskId: string, seq: number): string[] =>
-  [resolveChildOwnBranch(child, leaderTaskId, child.workerIndex ?? seq), `agentdeck/task-${child.id}`].filter(Boolean)
+/** 子单的全部待合入来源：自身工作分支、子单集成分支，以及降级聚合时继承的下级来源 */
+export const childSources = (child: Task, leaderTaskId: string, seq: number): string[] =>
+  [...new Set([
+    resolveChildOwnBranch(child, leaderTaskId, child.workerIndex ?? seq),
+    `agentdeck/task-${child.id}`,
+    ...(child.integration?.mode === 'fallback_dirty' ? child.integration.pendingBranches ?? [] : [])
+  ])].filter(Boolean)
 
 export interface ReviewSources {
   /** 审核时各来源分支的提交 */
@@ -47,8 +52,7 @@ export async function readReviewSources(store: Pick<TaskStore, 'get'>, tracker: 
   const child = store.get(input.childId)
   const dir = store.get(input.leaderTaskId)?.workdir
   if (!child || !dir || child.worktree?.mergedIntoBranch) return { heads: {}, sources: {} }
-  const own = childSources(child, input.leaderTaskId, input.seq)
-  const names = [...new Set([...own, ...(child.integration?.mode === 'fallback_dirty' ? child.integration.pendingBranches ?? [] : [])])]
+  const names = childSources(child, input.leaderTaskId, input.seq)
   const refs = await runGit(dir, ['for-each-ref', '--format=%(refname:strip=2) %(objectname)', ...names.map(name => `refs/heads/${name}`)], 15_000)
   const found = refs.stdout.split(/\r?\n/).map(line => line.split(' ')).filter(([name]) => names.includes(name))
   const untouched = child.worktree?.replay?.commitSha ?? child.worktree?.baseSha
@@ -192,8 +196,8 @@ export async function mergeDeliveries(
   const limit = () => deadline === undefined ? {} : { limitMs: Math.max(0, deadline - Date.now()) }
   const results: DeliveryMergeResult[] = []
   let kept = false
-  // 转接交付降级后要先人工核对，不自动重试
-  if (tracker.pendingBranches.has(`agentdeck/task-${leaderTaskId}`) && !ports.store.get(leaderTaskId)?.deliveryIntegrationNeedsReview) {
+  // 转接交付降级后要先人工核对，不自动重试：needsReview 与时限由重试入口在取得仓库锁后统一核对
+  if (tracker.pendingBranches.has(`agentdeck/task-${leaderTaskId}`)) {
     await retryPendingIntegrationBranchToBase(ports, tracker, { leaderTaskId, expectedLeader, isActive, ...limit() })
     kept = true
   }
@@ -241,11 +245,13 @@ async function keepUnmerged(
     const probe = await probeCurrentBranch(dir)
     if (probe.ok && probe.branch && probe.branch !== 'HEAD') tracker.baseBranch = probe.branch
   }
+  // 转接交付的工作分支即使已被删除也要留下原因
+  const transferredBranch = child.deliveryHandoff ? child.worktree?.branch : undefined
   let kept = false
   for (const branch of childSources(child, leaderTaskId, item.seq)) {
     if (tracker.pendingBranches.has(branch) || tracker.settledBranches.has(branch)) continue
     const head = await branchHead(dir, `refs/heads/${branch}`)
-    if (!head || isRejectedDelivery(ports.store.get(child.id))) continue
+    if ((!head && branch !== transferredBranch) || isRejectedDelivery(ports.store.get(child.id))) continue
     tracker.deferReasons.set(branch, `${message}（来源 ${branch}）`)
     kept = true
     // 转接交付须重新核对，不进自动重试

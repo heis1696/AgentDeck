@@ -6,7 +6,6 @@ import type { ReviewSources } from '../delivery-merge'
 import type { TaskExpectation, TaskStore } from '../store'
 import type { TaskRunner } from '../runner'
 import type { BackendTurnResult } from '../backends/types'
-import type { PendingChildSummary } from '../prompts'
 import type { ChildReviewInput, ChildReviewResult } from '../child-review'
 import type { MonitorManager } from '../execution/monitor'
 import type { PersistedReportCopyInfo, RunFeedbackState } from '../execution/feedback-store'
@@ -54,12 +53,6 @@ export interface DelegationContext {
   buildTurnAnchor?: (input: { remainingRounds: number; activeReportSeqs?: number[] }) => string
   /** 轮次推进回调（供 MCP Run 上下文实时反映剩余委派预算） */
   onRoundChange?: (round: number) => void
-  /** 本轮领队未发起新派单但存在脑内会议请求时：等会议完成后回灌纪要并继续下一回合 */
-  resolvePendingCouncils?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
-  /** 本轮领队未发起新派单但存在专项咨询请求时：执行咨询并回灌意见后继续委派循环 */
-  resolvePendingConsults?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
-  /** 本轮领队未发起新派单但存在只读调查请求时：执行调查并回灌报告后继续委派循环 */
-  resolvePendingInvestigates?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 自动合入模式：审核登记、主动合入与收尾共用的状态 */
   mergeTracker?: RunBaseMergeTracker
   /** 正文审核：通过前读来源提交，结论落盘后同步合入状态（MCP 审核在工具内完成这两步） */
@@ -95,8 +88,6 @@ export interface DelegationContext {
   commitFamilyNotesVersion?: (version: number) => void
   /** 与其他回灌通道共享当前 Run 的存活状态和 MCP 副作用序号。 */
   feedbackState?: RunFeedbackState
-  /** 预算单写模式：由外层 RunFeedbackState 单点写入 Task.roundsUsed 时置 true，finalize 不再直接覆写 roundsUsed */
-  manageRoundsExternally?: boolean
   /** 通知外层本次委派会话完成了 N 次回灌回合（计入全局 RunFeedbackBudget.feedbackTurns 保险上限） */
   onFeedbackTurnSent?: (count: number) => void
   /** 同步仍在途待汇报的子单 ID 集合（供 RunFeedbackState.pendingDelegateChildIds 做 ask_user 受理期互斥） */
@@ -115,7 +106,7 @@ export interface DelegationOutcome {
   scanTexts: string[]
 }
 
-/** 单 Run 委派会话跨轮共享状态（由外层 TurnCoordinator 与兼容包装 runDelegationLoop 共同驱动） */
+/** 单 Run 委派会话跨轮共享状态（由外层 TurnCoordinator 驱动） */
 export interface DelegationLoopState {
   readonly taskId: string
   readonly runId?: string
@@ -146,8 +137,6 @@ export interface DelegationAdoptResult {
   bailed: boolean
   budgetTailHandled: boolean
   adoptedCount: number
-  hadDelegateIntent: boolean
-  hasPendingChildren: boolean
   hasRejections: boolean
   turnOutput?: { response: string; delegationText?: string; scanTexts: string[] }
 }
@@ -178,8 +167,6 @@ export interface DelegationSession {
   hasPendingChildren(): boolean
   /** 在途子单里是否已有终局失败的单（供回合协调器让派单等待插队，失败单先行回灌） */
   hasSettledFailure(): boolean
-  /** 返回当前在途子单摘要（转义后供拒单/停靠提示复用） */
-  peekPendingSummaries(): PendingChildSummary[]
   /** 关闭后续流式/MCP 新建派单 */
   suspendSpawns(): void
   /** 将最终展示文本按当前通道规则剥离派单/审核/评估标记 */

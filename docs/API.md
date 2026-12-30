@@ -504,7 +504,7 @@ settings.json                    # 设置
 - `run(taskId)` 状态机：`queued → running → done|failed|cancelled`
   1. 组装提示词：`buildAgentPrompt(agent) (+ buildDelegationBlock(领队))`
   2. `backend.start(...)` → 等 `onTurnEnd`
-  3. 领队且非 dsh → `runDelegationLoop(...)`
+  3. 领队且非 dsh → `completeTurn` 由 `TurnCoordinator` 驱动委派会话，直到没有新派单
   4. `finalizeDone`：最终结果 + `snapshotGitAfter` 工作区 diff + 通知
 - `followUp(id, content, opts?)`：done/failed/cancelled 均可续聊；`relay: true` 触发 handoff 接力
 - `cancel`（级联）/ `resolvePermission` / `attachTeam` / `attachPresets` / `attachIssueOps`（`<review>` 审核回调）/ `attachContinue`（`<continue>` 接力）/ `maybeAutoRetry`（retryable 失败自动重入队，≤2 次）
@@ -661,7 +661,7 @@ Windows 的 CLI 启动须先解析到原生程序或 Node 脚本。仅发现垫�
 | `buildDelegationBlock(agent, team)` | 领队能力说明（名单+协议，含"何时亲自做"三档） |
 | `buildChildPrompt(instruction, opts?)` | `sharedWorkspace` 前置只读约定，`background` 非空时追加逐行引用的参考背景 |
 | `sanitizeChildPrompt(prompt, repoDir)` | 子任务指令绝对路径→相对（防改错目录） |
-| `runDelegationLoop(taskId, session, firstResponse, ctx)` | 委派主循环，返回 `{rounds, children, finalText}` |
+| `createDelegationSession(taskId, session, expected, ctx)` | 建立单次运行的委派会话，由 `TurnCoordinator` 驱动收编、等待回灌与收尾；运行已失效时返回 `null` |
 
 ### 5.3 循环语义
 

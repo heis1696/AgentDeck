@@ -260,7 +260,7 @@ create → queued → pump 取队 → running
   → backend.start（spawn/连接）
       事件流: onEvent → store.appendEvent（seq 分配+落盘）→ IPC 推送 → UI 实时渲染
   → onTurnEnd（首回合）
-  → [领队: runDelegationLoop]
+  → [领队: completeTurn → TurnCoordinator 驱动委派会话]
   → finalizeDone（结果 + snapshotGitAfter + 通知）→ done
 ```
 

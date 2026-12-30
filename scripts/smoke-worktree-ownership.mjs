@@ -66,9 +66,9 @@ const reclaimCountPlugin = {
     }))
   }
 }
-const [{ TaskStore }, { createExecutionOwner, currentProcessIdentity }, git, { runDelegationLoop }, ipcTasks, { registerSystemIpc }] = await Promise.all([
+const [{ TaskStore }, { createExecutionOwner, currentProcessIdentity }, git, { TaskRunner }, ipcTasks, { registerSystemIpc }] = await Promise.all([
   load('src/main/store.ts', 'store'), load('src/main/persistence.ts', 'persistence'),
-  load('src/main/git.ts', 'git'), load('src/main/delegate.ts', 'delegate', [gatePlugin]),
+  load('src/main/git.ts', 'git'), load('src/main/runner.ts', 'runner', [gatePlugin]),
   load('src/main/ipc/tasks.ts', 'ipc-tasks', [electronStub, reclaimCountPlugin]),
   load('src/main/ipc/system.ts', 'ipc-system', [electronStub])
 ])
@@ -101,24 +101,66 @@ async function fixture(name) {
   assert.ok(worktree)
   fs.writeFileSync(path.join(worktree.path, 'result.txt'), 'delivered\n')
   store.update(child.id, { status: 'done', attempt: 1, result: 'delivered', workdir: worktree.path, worktree: worktree.metadata })
-  let delivered = false
   const call = { to: 'Worker', prompt: 'work' }
-  const runner = {
-    async takeEarlySpawns() {
-      const entries = delivered ? [] : [{ call, childId: child.id }]
-      delivered = true
-      return { entries, seenKeys: new Set(['Worker\nwork']) }
-    },
-    takeDelegateRejections: () => [],
-    async sendTurn() { return { ok: true, response: 'finished' } }
+  // 回灌回合结束前的注入钩子：正式流程的回灌走真实 runner.sendTurn → mock 会话 send，
+  // 需要在回灌回合内做子单换代替换的场景（stale-legacy-report）经 setFeedbackHook 挂入，
+  // 时机与旧 mock runner.sendTurn 覆盖完全一致（终态落盘已先行，替换写在集成开始之前）
+  let feedbackHook = null
+  const leaderBackend = {
+    id: 'fake',
+    label: 'Fake',
+    supportsResume: true,
+    async probe() { return { ok: true, detail: 'fake' } },
+    async start({ events, turn }) {
+      // 领队首回合结束前登记预建子单：与 MCP 外部建单同一登记入口（delegateLedger），
+      // 回合末收编（takeEarlySpawns）据此把这张已完成单并入等待、回灌与集成
+      runner.delegateLedger.recordExternalSpawn(parent.id, call, child.id)
+      queueMicrotask(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text: 'dispatched' }, turn)
+        events.onTurnEnd({ ok: true, response: 'dispatched' }, turn)
+      })
+      return {
+        sessionId: 'sess-lead-' + name,
+        turnScoped: true,
+        async send(_content, nextTurn) {
+          if (feedbackHook) await feedbackHook()
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'finished' }, nextTurn)
+            events.onTurnEnd({ ok: true, response: 'finished' }, nextTurn)
+          })
+        },
+        async stop() {},
+        async close() {}
+      }
+    }
   }
-  const execute = () => runDelegationLoop(parent.id, {}, { ok: true, response: '' }, identity(store.get(parent.id)), {
-    store, runner,
-    getTeam: () => [{ id: 'lead', name: 'Lead', backend: 'fake', subordinates: ['worker'] }, { id: 'worker', name: 'Worker', backend: 'fake' }],
-    opts: () => ({ mode: 'yolo', notify: false, maxParallel: 1 }),
-    pushTask() {}, pushEvent() {}
-  })
-  return { store, peer: new TaskStore(data), repo, data, parent, child, worktree, runner, execute }
+  const runner = new TaskRunner(store, new Map([['fake', leaderBackend]]), () => ({
+    concurrency: 1, workerConcurrency: 1, mode: 'yolo', notify: false,
+    // 回合失败立即落失败终态并带出真实原因，绝不让测试挂在自动重试上；
+    // 门闩暂停断言期间空转看门狗不得掐断流程
+    maxRetryAttempts: 0, retryBackoffMs: 0, turnIdleTimeoutMs: 600_000
+  }))
+  runner.attachTeam(() => [
+    { id: 'lead', name: 'Lead', backend: 'fake', subordinates: ['worker'] },
+    { id: 'worker', name: 'Worker', backend: 'fake' }
+  ])
+  const execute = async () => {
+    // 预置运行合法退回 queued（大量不跑 execute 的场景仍依赖预置 running 态，不能在夹具里省掉）
+    const preset = store.get(parent.id)
+    assert.ok(store.updateIf(parent.id, identity(preset), { status: 'queued', runId: undefined, executionOwner: undefined }), 'fixture: the preset run legally returns to queued')
+    runner.enqueue(store.get(parent.id))
+    const deadline = Date.now() + 180_000
+    let live = store.get(parent.id)
+    while (!['done', 'failed', 'cancelled'].includes(live.status)) {
+      if (Date.now() > deadline) throw new Error('fixture execute timed out with parent still ' + live.status)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      live = store.get(parent.id)
+    }
+    try { await runner.shutdown() } catch (error) { console.error('[fixture] runner shutdown failed:', error) }
+    if (live.status !== 'done') throw new Error(`fixture execute ended with ${live.status}: ${live.error ?? '(no error text)'}`)
+    return live
+  }
+  return { store, peer: new TaskStore(data), repo, data, parent, child, worktree, runner, execute, setFeedbackHook: (hook) => { feedbackHook = hook } }
 }
 
 try {
@@ -202,11 +244,12 @@ try {
 
   const f = await fixture('stale-legacy-report')
   const base = runGit(f.worktree.path, 'rev-parse', 'HEAD')
-  f.runner.sendTurn = async () => {
+  // 正式流程下回灌回合经真实 runner.sendTurn 送达 mock 会话 send；换代替换改在回合
+  // 结束前注入（终态落盘已先行完成，替换写发生在回灌回合内、集成开始之前——时机不变）
+  f.setFeedbackHook(() => {
     f.peer.update(f.child.id, { status: 'done', attempt: 2, result: 'replacement' })
     fs.writeFileSync(path.join(f.worktree.path, 'result.txt'), 'replacement in progress\n')
-    return { ok: true, response: 'finished' }
-  }
+  })
   await f.execute()
   // M1 终态即落盘：已交付改动在终态解析时即提交（先于任何替换写），替换写永远不会被收编
   assert.notEqual(runGit(f.worktree.path, 'rev-parse', 'HEAD'), base, 'the terminal delivery is committed at terminal time')

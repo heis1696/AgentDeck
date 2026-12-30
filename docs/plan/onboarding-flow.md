@@ -1,72 +1,72 @@
-# AgentDeck 新用户首次启动引导流程设计方案（v2 · 沉浸式分屏视觉体系）
+# AgentDeck 新用户首次启动引导流程设计方案（v3 · 建筑级双舱交互与真令牌视觉体系）
 
 > 基线版本：`v0.59.0`（`8d415f9`）  
-> 交互原型：[onboarding-flow-prototype.html](./onboarding-flow-prototype.html)  
-> 审美对标：Linear（极简层阶与聚光灯呼吸感）、Raycast（精致光影与键盘优先）、Arc（沉浸全画布叙事）、Conductor（Git worktree 并行调度可视化）  
-> 范围说明：本文为纯设计方案与交互式视觉原型（不修改 `src/` 生产代码，不触碰工作区既有未提交的 `git-ui` 改动）。
+> 可交互原型：[onboarding-flow-prototype.html](./onboarding-flow-prototype.html)  
+> 审美基准：Linear（深邃层阶与精密发丝描边）、Raycast（全键盘节律与精加工键帽质感）、Cursor（双舱建筑级初始化单块与代码实时对照）、Conductor（多轨 Git worktree 并发编排可视化）  
+> 范围说明：本文为纯设计方案与高保真单文件可交互原型（不修改 `src/` 生产代码，不触碰工作区既有未提交改动与其他任务的在途交付）。
 
 ---
 
-## 一、现状诊断与视觉升级方向
+## 一、现状断点与 v2 → v3 审美精修要点
 
-### 1.1 现状首启断点（已核查源码）
+### 1.1 源码级首启断点核查
 
-1. **片头后直接落入空看板，缺乏首次仪式感与指引**：`index.html` `#splash` 播放 2.8s 三维片头后，`splash.ts` `dismissSplash()` 淡出，落在 `interaction-center.ts` 默认 `'board'` 视图；5 列空看板均显示 `<EmptyState compact title="还没有 Issue" />`，而 `BoardEmptyBanner` 因 `!totalCards` 返回 `null`。
-2. **首单默认选中离线引擎的冷启动陷阱**：`defaultAgents()`（`src/main/agents.ts`）将 `ZetCode`（`ag_zcode`）排在首位，`WorkspaceView.tsx` 默认选中 `available[0]`；而 `RUNTIME_INSTALL_SPECS.zcode` 为 `mode: 'manual'`，未装 ZCode 的新用户首单即报错。
-3. **心智门槛与审美预期**：开发者工具的首启绝不应把「设置表单」直接堆在用户脸上，而应通过 **全画布空间感 + 左右分屏实时预览 + 单屏单一核心决策**，让用户在 45 秒内建立信任感与掌控感。
+1. **片头后直落空看板，缺乏首次到达仪式感与行动锚点**：`src/renderer/index.html` `#splash` 播放 2.8s 3D 路径追踪片头（`splash.mp4`）后，`splash.ts` `dismissSplash()` 淡出直落 `'board'` 视图；5 列空看板仅渲染 `<EmptyState compact title="还没有 Issue" />`，新用户无从感知多后端编排能力。
+2. **首单默认离线引擎陷阱**：`defaultAgents()`（`src/main/agents.ts`）将 `ZetCode`（`ag_zcode`）排首位，而 `RUNTIME_INSTALL_SPECS.zcode` 为 `mode: 'manual'`；未安装 ZCode 的新用户若未显式切换 Agent，首单立即触发运行时错误。
+3. **v2 原型的视觉与体验短板（已在 v3 彻底根治）**：
+   - **品牌失真**：v2 使用了通用字母 `A` 替代 AgentDeck 真实品牌图标（`build/icon.png` 与 `scripts/splash/scene.html` 中的**光环信标 + 中心核 + 5 瓷白支座**），且首屏为单调的居中营销落地页模板，大面积黑底空洞。
+   - **空间割裂与按钮跳位**：v2 左右两栏无统一建筑承载面，`下一步` 按钮在左栏与全宽底部之间来回跳位，违反费茨定律（Fitts's Law）。
+   - **令牌表现力闲置**：v2 外观预览未引入 `polish/chat-render.css` 与 `polish/refine.css`，缺失 Markdown 多彩标题、行内代码、语法 Diff 块与工作流竖轨，切换 4 套对话色板几乎看不出变化；且混用了粗糙字符表情符号（违反 `docs/preview/art-refine-v3.html` 线性图标规范）及存在 Windows 反斜杠路径吞字瑕疵。
 
-### 1.2 核心视觉与交互原则（v2 升级）
+### 1.2 v3 核心美学与空间架构（Architectural Dual-Chamber Monolith）
 
-1. **全视口沉浸式舞台（Full-Stage Canvas）**：首次启动接管主窗口全画布（保留自定义极简顶栏），顶部微光聚光灯 + 渐隐技术网格背景，告别「框套框的旧式设置弹窗」。
-2. **一屏一主焦点，左右分屏实时联动**：控制项居左（无多余边框嵌套、留白充沛），右侧以**高保真实时产品画布 / 拓扑动效舞台**作视觉锚点，每一次点击立即产生零延迟因果反馈。
-3. **先迎宾、再定调、后连引擎、最后起飞**：采用 **「0 欢迎仪式 + 4 步轻配置」** 节奏：
-   - **0 · 欢迎到达（Welcome）**：雕塑感金属/玻璃徽章 + 大字阶宣言 + 一键开启（`Enter ↵`）。
-   - **1 · 选择界面气质（Atmosphere）**：明暗模式 + 5 套皮肤 + 聊天配色 + 字号，右侧同步渲染**实时缩放的 AgentDeck 真实工作台预览**。
-   - **2 · 看懂协同机制（Workflow & Shortcuts）**：动态多 Agent `worktree` 并行拓扑图 + 三模式可点对比 + 立体键帽快捷键速览。
-   - **3 · 连接执行引擎（Engines）**：向导开启即后台并行探测 8 大后端，离线 `ZetCode` 自动避让并推荐在线可续聊领队，内置一键安装与 API 预设面板。
-   - **4 · 绑定工作区与首单起飞（Launchpad）**：选定项目目录（实时呈现 Git 分支/状态）或纯对话，点选起飞模板在右侧**实时 Composer 发射台**直接启动首个 Issue。
-4. **严格继承产品令牌与老用户零打扰**：100% 驱动于 `tokens.css` / `skins.css` / `skin-effects.css`；`onboarding` 状态配合 `tasks.length === 0 && issues.length === 0` 门控，存量用户永不被弹窗打断；跳过后以紧凑悬浮胶囊清单驻留空看板，并支持 `Ctrl+K` 与「设置」随时重开。
+1. **还原真实信标徽标与 3D 开屏衔接**：提取 `build/icon.png` 真实几何结构绘制高精度矢量信标，支持与真实 `src/renderer/public/splash.mp4` 无缝交叉淡化衔接。
+2. **居中双舱建筑单块（`1200 × 668` Monolith Studio）+ 固定坐标底部动作坞**：
+   - 外层 `--app-shell` 铺设顶部克制环境聚光与渐隐 36px 技术坐标网格（`ink` 主题自动归零）。
+   - 居中单块顶缘带 `1px` 镜面高光棱线，内部采用 **左舱叙事控制（`432px`）+ 右舱实时交互舞台（`1fr`）** 分舱结构。
+   - **底部固定动作坞（`58px`）**：左侧实时回显当前配置遥测胶囊（`曜石 · 深色 · 棱镜`、`领队：Claude`、`仓库名`），右侧 `上一步` 与主 CTA 在全部 5 幕保持**完全相同的屏幕坐标**，连续点击或按 `Enter` / `←` `→` 零跳动，且 `1440×900` 与 `1280×800` 双视口零内部滚动溢出。
+3. **100% 真实产品样式层直连**：直接挂载 `tokens.css` + `skins.css` + `polish/skin-effects.css` + `polish/chat-render.css` + `polish/refine.css`，全站零表情符号（统一 Lucide `1.85px` 线性 SVG）、零硬编码业务色值，并启用 `document.startViewTransition` 主题交叉淡化。
 
 ---
 
 ## 二、触发条件、状态机与数据契约
 
-### 2.1 四重门控（防老用户误弹）
+### 2.1 四重安全门控（存量老用户零打扰）
 
-同时满足以下条件才自动拉起首次引导：
-1. `dismissSplash()` 完成淡出退场（延迟 ~120ms 挂载，避免与开屏视频抢层）。
-2. `ready && issuesReady` 为真（首屏快照未完成前不提前渲染）。
+仅当以下 4 项条件**同时满足**时才自动挂载引导舞台：
+1. `dismissSplash()` 完成淡出（延后 `~120ms` 挂载，不与开屏视频争抢合成层）。
+2. `ready && issuesReady` 为真（首屏快照就绪前不抢跑判断）。
 3. `!settings.onboarding || settings.onboarding.status === 'pending'`。
-4. `tasks.length === 0 && issues.length === 0`（本地存在历史记录时自动静默写入 `status: 'completed', checklistDismissed: true`）。
+4. `tasks.length === 0 && issues.length === 0`（若本地已有任意历史任务或 Issue，静默写盘 `status: 'completed', checklistDismissed: true`，老用户升级零弹窗）。
 
 ### 2.2 状态流转图
 
 ```mermaid
 stateDiagram-v2
-    [*] --> SplashPlaying: 启动应用
-    SplashPlaying --> EvaluatingFirstRun: dismissSplash() 退场 & 数据 ready
+    [*] --> SplashVideo: 启动应用播放 splash.mp4
+    SplashVideo --> GateCheck: dismissSplash() 退场且快照就绪
 
-    EvaluatingFirstRun --> AppReady: 老用户或已完成引导
-    EvaluatingFirstRun --> Stage0_Welcome: 全新用户（后台同步触发 runtimeSnapshot()）
+    GateCheck --> WorkbenchReady: 已有历史任务或已完成引导
+    GateCheck --> Step01_Welcome: 全新首启（后台并发触发 runtimeSnapshot()）
 
-    Stage0_Welcome --> Stage1_Atmosphere: 开始配置 (Enter)
-    Stage1_Atmosphere --> Stage2_Workflow: 下一步
-    Stage2_Workflow --> Stage3_Engines: 下一步
-    Stage3_Engines --> Stage4_Launchpad: 下一步
+    Step01_Welcome --> Step02_Atmosphere: 开始 45 秒初始化 (Enter)
+    Step02_Atmosphere --> Step03_Workflow: 下一步 (Enter / →)
+    Step03_Workflow --> Step04_Engines: 下一步 (Enter / →)
+    Step04_Engines --> Step05_Launchpad: 下一步 (Enter / →)
 
-    Stage0_Welcome --> BoardWithPill: 跳过
-    Stage1_Atmosphere --> BoardWithPill: 跳过
-    Stage2_Workflow --> BoardWithPill: 跳过
-    Stage3_Engines --> BoardWithPill: 跳过
-    Stage4_Launchpad --> BoardWithPill: 先进入看板看看
-    Stage4_Launchpad --> TaskDetailLive: 创建首个 Issue 并出发
+    Step01_Welcome --> BoardWithCapsule: 直接进入工作台 / Esc
+    Step02_Atmosphere --> BoardWithCapsule: 跳过引导 / Esc
+    Step03_Workflow --> BoardWithCapsule: 跳过引导 / Esc
+    Step04_Engines --> BoardWithCapsule: 跳过引导 / Esc
+    Step05_Launchpad --> BoardWithCapsule: 先进入空看板浏览
+    Step05_Launchpad --> FirstIssueLive: 创建首个 Issue 并出发
 
-    BoardWithPill --> AppReady: 收起胶囊 / 4 项完成
-    TaskDetailLive --> AppReady: 进入实时工作台
-    AppReady --> Stage0_Welcome: Ctrl+K「打开新手引导」/ 设置页重开
+    BoardWithCapsule --> WorkbenchReady: 收起进度条或 4 项全达成
+    FirstIssueLive --> WorkbenchReady: 首单实时执行闭环
+    WorkbenchReady --> Step01_Welcome: Ctrl+K「打开新手引导」或看板/设置重开
 ```
 
-### 2.3 `AppSettings.onboarding` 契约规划（落盘 `userData/settings.json`）
+### 2.3 `AppSettings.onboarding` 数据契约（落盘 `userData/settings.json`）
 
 ```ts
 export type OnboardingStepId = 'welcome' | 'atmosphere' | 'workflow' | 'engines' | 'launchpad'
@@ -74,7 +74,7 @@ export type OnboardingStepId = 'welcome' | 'atmosphere' | 'workflow' | 'engines'
 export interface OnboardingState {
   version: number
   status: 'pending' | 'completed' | 'skipped'
-  /** Step 3 选定的首选默认领队；WorkspaceView / QuickCreateModal 优先默认选中它而非硬编码 available[0] */
+  /** Step 04 选定的默认首单领队后端/Agent ID；新建 Issue 时优先于硬编码 available[0] */
   preferredLeaderId?: string
   completedSteps?: OnboardingStepId[]
   checklistDismissed?: boolean
@@ -84,74 +84,65 @@ export interface OnboardingState {
 
 ---
 
-## 三、五幕沉浸式引导流程详设
+## 三、五幕双舱引导舞台详设
 
-### 3.1 幕 0 · 欢迎到达（Welcome · 仪式感首屏）
+### 3.1 幕 01 · 欢迎到达（Welcome · 品牌宣言与并行蓝图雕塑）
 
-- **视觉结构**：全视口居中排版，顶部微光聚光灯照亮悬浮的 AgentDeck 立体玻璃徽章（带微弱流光环与高光边缘）。
-- **排印层次**：
-  - 眉标：`AGENTDECK · 本地多 AGENT 指挥甲板`（等宽微字距 + 细描边胶囊）
-  - 主标题（`36px`，字重 `700`，紧字距 `-0.03em`）：**把复杂工程交给你的本地 AI 团队**
-  - 副标题（`15px`，`--text-dim`）：一个面向开发者的本地工作台。派发 Issue、调度多后端协同施工、在隔离 `git worktree` 里安全交付。
-  - 三枚极简特性徽记（线性图标 + 短词，无重卡片）：`8 大本地后端` · `Worktree 隔离并行` · `数据本地零上传`
-- **主动作**：`开始配置`（附 `<kbd>Enter</kbd>`）+ 次动作 `跳过，直接进工作台`。
+- **左舱（品牌宣言与 45 秒路线图）**：
+  - 60×60 精加工玻璃徽章承载真实 AgentDeck 信标矢量图，配合大字阶主标题 **「把复杂工程交给你的本地 AI 协作战队」**。
+  - 底部结构化列出 3 步初始化预期（定制皮肤色板 → 自动连接本机引擎（动态显示后台已探测到的在线数）→ 绑定仓库并发出首单）。
+- **右舱（PCB 脉冲分派立体蓝图）**：
+  - 呼应开机动画叙事：顶部 `YOU-142` Issue 卡片经带脉冲光点的正交刻线分派至 3 路并行节点（`Codex · worktree/wt-main-1`、`Antigravity · .fx-running 运行态流光`、`DeepSeek · readonly 0 写入审码`），最终汇入底部 **「领队审核门禁 · 安全回写当前工作分支」**，一眼建立核心产品心智。
 
-### 3.2 幕 1 · 选择界面气质（Atmosphere · 实时大画布预览）
+### 3.2 幕 02 · 界面气质（Atmosphere · 5 套真令牌微缩桌面 + 博物馆级实时工作台）
 
-- **左栏（控制区 · 42% 宽）**：
-  - 主题明暗分段开关：`浅色` / `深色` / `跟随系统`
-  - 5 套皮肤清单卡（单行精简卡片：主题色点 + 皮肤名 + 气质短语 + 圆角指示，不再用廉价小方块）：`曜石 obsidian` / `指挥甲板 deck` / `极光玻璃 aurora` / `墨纸 ink` / `余烬 ember`
-  - 聊天渲染配色 4 选 1（圆点色板条）：`棱镜` / `霓虹` / `柔彩` / `极简` + 字号三档（`13 / 14 / 15 px`）与「减少视效」开关。
-- **右栏（实时预览舞台 · 58% 宽）**：
-  - 渲染一座**真实比例的 AgentDeck 微缩工作台窗口**（含交通灯顶栏、极简图标轨、Issue 标题 `AD-104 重构会话并发调度`、用户消息气泡、带 `.fx-running` 签名流光描边的运行中 Agent 卡片、`edit · +48 -12` 工具芯片与 `worktree` 分支标签）。
-  - 左侧每次点选明暗、皮肤、聊天配色、字号或减少视效，右侧整座应用工作台与当前背景舞台**同帧同步蜕变**。
+- **左舱（精密外观控制台）**：
+  - **明暗基调三段开关**：`深色 Studio` / `浅色 Porcelain` / `跟随系统`。
+  - **5 套主题微缩桌面画廊**：5 枚微缩窗口各自携带独立 `data-skin="obsidian|deck|aurora|ink|ember"` 属性，由 `skins.css` 直接驱动渲染各自的真实侧栏、画布、卡片、主按钮渐变与圆角几何，下方联动展示当前主题的设计注解。
+  - **2×2 对话渲染色板卡**：直接复用 `chat-render.css` 的 `--swatch-*` 五色宝石圆点展示 `棱镜 Prism`、`霓虹 Neon`、`柔彩 Pastel`、`极简 Minimal`。
+  - **排版字号与视效底栏**：对齐 `SettingsView.tsx` 完整 `12–16px` 五档字号步进器 + `减少视效` 胶囊拨杆。
+- **右舱（三栏微缩真机工作台预览）**：
+  - 完整还原真实标题栏、左侧发光选中指示图标轨、主对话流（含用户消息气泡、`--chat-worklog-rail` 彩色工具芯片、`## 调度队列收敛与竞态修复` 多彩 Markdown 标题、行内代码胶囊、`+2 -1` 语法高亮 Diff 代码块、底部输入栏）以及右侧 **执行拓扑侧栏**（含 `.fx-running` 实时流光/甲板行进信号条对比）。左侧任一控件点击均在同帧内触发全量视觉蜕变。
 
-### 3.3 幕 2 · 看懂协同机制（Workflow · 交互式拓扑与快捷键）
+### 3.3 幕 03 · 核心协同（Workflow · 交互式流水线、4 种模式模拟器与精加工键帽）
 
-- **左栏（3 段叙事页签）**：
-  1. **领队拆解 · 隔离并发**：讲清 `Issue → 领队拆单 → 隔离 worktree 并行 → 审核回写工作区`，强调「你的主工作副本不被自动提交或推送」。
-  2. **三种模式 · 持续施工**：可交互切换对比 `任务 / ∞ 持续施工`、`目标模式`（验收条件自评）与 `团队会议`（多模型议分歧）。
-  3. **效率快捷键 · 工作区记忆**：展示 `Ctrl+N` 新建、`Ctrl+K` 命令面板、`@` 文件引用、`Enter` 发送。
-- **右栏（动态可视化舞台）**：
-  - 页签 1 呈现**暗房质感的多 Agent 拓扑图**：用户 Issue 节点通过流动信号虚线分发至 `Claude`（worktree-1）、`Codex`（worktree-2）、`DeepSeek`（只读分析），汇合至「领队审核 & Diff 核验」门禁，点击任意节点即高亮解读该环节。
-  - 页签 2 呈现三模式实时卡片对照（含 Goal 验收进度条、Meeting 多角色发言条、Relay 阶段徽标）。
-  - 页签 3 呈现立体物理键帽卡片与「试呼出 `Ctrl+K` 命令面板」真实验证按钮。
+- **左舱（3 大编号章节切换）**：`01 领队派单与 Worktree 隔离`、`02 4 种执行形态 · ∞ 持续施工`、`03 键盘优先与工作区规则记忆`。
+- **右舱（高密度交互舞台）**：
+  - **章节 01**：带正交连接刻线的 4 层可点击架构图（`01 Issue 入口` → `02 领队统筹` → `03 隔离工作树并行层` → `04 审核门禁与回写`），点击任一节点底部即时切换安全契约详解。
+  - **章节 02**：`持续施工` / `目标模式` / `团队会议` / `普通任务` 四页签实时模拟器，直观呈现跨阶段自动接力清单、目标验收护栏自检与多模型只议分歧的会议纪要形态。
+  - **章节 03**：4 枚带下沉回弹反馈的立体机械键帽（`Ctrl+N`、`Ctrl+K`、`@`、`Enter`）+ `@` 模糊检索路径补全示例条 + **「项目开发规则」与「跨会话避坑记忆（自动漂移检测）」** 双资产卡。
 
-### 3.4 幕 3 · 连接执行引擎（Engines · 自检与默认领队）
+### 3.4 幕 04 · 执行引擎（Engines · 智能领队避让、自动编组预览与 8 引擎分层矩阵）
 
-- **后台静默预热**：进入幕 0 时即在后台并发调用 `runtimeSnapshot()`，到达本幕时秒出结果；顶部保留 `重新检测` 按钮。
-- **智能默认领队推荐条**：
-  - 若 `ZetCode` 在线：绿色低饱和光晕条提示 `默认领队「ZetCode」已就绪`。
-  - 若 `ZetCode` 离线但有其他 `resumable: true` 后端在线（如 `Claude` / `Codex` / `Antigravity`）：琥珀柔和提示条提示**自动避让推荐**，一键设为默认领队（存入 `onboarding.preferredLeaderId`）。
-  - 若 8 个引擎全离线：温和提示可「快捷安装 CLI」或「快速配置 API 预设」，不锁死下一步。
-- **8 引擎精密矩阵**：严格对齐 `BACKEND_IDS` 与 `BACKEND_CAPABILITIES`，明确标注 `dsh`（DeepSeek）为「单轮/分析（不可作领队）」，支持离线卡一键安装 / 复制命令 / 展开「API 预设快速接入」抽屉（`Base URL + API Key` 绑定给 `claude / zcode`）。
+- **左舱（智能诊断、战队编组与 API 预设网关）**：
+  - **智能默认领队诊断卡**：当 `ZetCode` 离线且本机存在其他 `resumable: true` 在线后端（如 `Claude`、`Antigravity`）时，自动完成避让推荐并清晰告知原因；同时展示 **「当前自动编组预览」**（默认领队 + 自动编入可派单池的在线协同队员）。
+  - **API 预设网关直连卡**：支持免改本机全局配置文件，按会话内存注入 `Base URL + API Key` 激活 `Claude` 或 `ZetCode` 并一键设为领队。
+- **右舱（在线优先排序的 8 引擎矩阵）**：
+  - 在线引擎自动置顶高亮，离线引擎采用退后哑光表面避免视觉噪点；采用双字母专属徽标（`CL / CX / AG / ZC / OC / PI / WB / DS`）消除首字母撞车，明确区分 `DeepSeek` 为「单轮 / 审码（队员专属）」，离线项提供一键安装与命令复制反馈。
 
-### 3.5 幕 4 · 绑定工作区与首单起飞（Launchpad）
+### 3.5 幕 05 · 首单启航（Launchpad · 本地 Git 仓库绑定与真实感 TaskComposer 驾驶舱）
 
-- **左栏（工作区与起飞示例）**：
-  - 一键选择本地 Git 目录（`bridge.pickDir()`）或明确选用「不绑定工作区（纯对话 / 方案研讨）」。
-  - 选中仓库即显示内嵌 Git 摘要（当前分支、未提交数、最近提交、已解锁的规则与避坑记忆能力）。
-  - 根据是否绑定目录动态切换 3 个高质量起飞示例芯片（点击填入右侧发射台）。
-- **右栏（真实感任务发射台）**：
-  - 复刻 `TaskComposer` 质感的可编辑输入区：顶部显示 `默认领队` 与 `工作区` 徽章，底部实时预览 `⚡ 将唤醒 <Agent>（<目录或纯对话>）`。
-  - **双出口**：`先进入看板看看`（进空看板 + 轻量悬浮新手胶囊条）或主 CTA **`创建首个 Issue 并出发 ↗`**（直接进入正在运行的 `TaskDetail` 实时流！）。
+- **左舱（工作区选择与试飞模板）**：
+  - 支持从已探测列表一键切换本地 Git 仓库（展示分支徽章、未暂存状态、已载入规则/记忆数）、点击 `浏览本地目录…` 选择新仓库，或选用「纯对话 / 方案推演」模式。
+  - 提供与当前模式联动的 3 组高质量首单试飞模板（`只读体检` / `目标护栏` / `风险审计`）。
+- **右舱（TaskComposer 驾驶舱）**：
+  - 顶部支持实时切换首单执行模式（`任务` / `持续施工` / `目标模式` / `团队会议`，切换至目标或会议时动态展开验收护栏或参会席位预览）。
+  - 中部编辑区下方提供当前仓库高频文件 `@` 引用快捷插入芯片（如 `@package.json`、`@AGENTS.md`），底部集成默认领队状态灯、思考强度循环切换及「未经明确指示绝不自动 `git commit / push`」安全定心丸。
 
 ---
 
-## 四、向导之后的轻量收尾（不挤占空看板）
+## 四、跳出后的空态衔接与重开入口
 
-跳过或选「先进入看板」后，若 `tasks.length === 0`，在看板顶部展示一条**单行紧凑型「新手上手进度胶囊条」**（而非高大笨重的 4 格广告栏）：
-- 左侧：`新手进度 3/4` + 细进度条
-- 中间 4 枚状态胶囊（点击未完成项直达对应步）：`✓ 选定外观` · `✓ 引擎就绪` · `✓ 绑定工作区` · `○ 发出第 1 个 Issue`
-- 右侧：`重开向导` · `× 收起`（写入 `onboarding.checklistDismissed = true`）
+1. **空看板单行紧凑「新手上手进度胶囊条」**：跳过引导或点「先进入空看板浏览」后，在 5 列看板（`待规划 / 待办 / 进行中 / 待验收 / 已完成`）上方渲染单行进度条（`上手进度 3/4` + 渐变进度槽 + 4 枚可点击直达对应步骤的状态胶囊 + `继续引导` + `×` 收起），既不遮挡看板视野，又保留清晰续接路径。
+2. **随时重开入口**：`Ctrl+K` 全局命令面板输入「打开新手引导」、空看板页头「新手引导」按钮、以及「设置 → 常规」页底部重开入口。
 
 ---
 
-## 五、后续正式代码施工切口
+## 五、后续正式代码接入切口与验证门
 
-| 模块 | 拟改动文件 | 关键点 |
+| 模块 | 拟触及文件 | 核心施工要点 |
 |---|---|---|
-| 类型与设置 | `src/shared/types.ts`、`src/main/settings.ts`、`src/main/ipc-validation.ts` | 新增 `OnboardingState`、读盘归一化与 IPC 白名单校验 |
-| 引导界面 | `src/renderer/src/components/OnboardingStage.tsx`（新）、`src/renderer/src/polish/onboarding.css`（新） | 5 幕全画布分屏向导（严格只用 `tokens.css` / `skins.css` 变量，零硬编码色值） |
-| 交互与宿主 | `src/renderer/src/ui/interaction-center.ts`、`src/renderer/src/App.tsx`、`WorkspaceView.tsx`、`BoardView/boardView.tsx`、`SettingsView.tsx` | `dismissSplash` 后四重门控挂载、读取 `preferredLeaderId`、空态进度胶囊、`Ctrl+K` 与设置页重开入口 |
-| 验证门 | `scripts/smoke-ui-onboarding.mjs`（新）+ `typecheck` + `build` + `smoke:stage6` + `smoke:skins` + `check:architecture` + `check:design -- --check-baseline` | 覆盖老用户静默放行、离线 `ZetCode` 自动避让、5 套皮肤切换、跳出与重开持久化 |
+| 契约与持久化 | `src/shared/types.ts`、`src/main/settings.ts`、`src/main/ipc-validation.ts` | 扩展 `AppSettings.onboarding` 字段、读盘归一化默认值与 IPC patch 白名单校验 |
+| 引导舞台组件 | `src/renderer/src/components/OnboardingStage.tsx`（新）、`src/renderer/src/polish/onboarding.css`（新） | 严格迁入原型验证通过的双舱布局与令牌引用（零硬编码色值与字号） |
+| 宿主挂载与联动 | `src/renderer/src/App.tsx`、`src/renderer/src/ui/interaction-center.ts`、`WorkspaceView.tsx`、`QuickCreateModal.tsx`、`BoardView/boardView.tsx`、`SettingsView.tsx` | `dismissSplash` 后四重门控挂载、新建任务默认读取 `preferredLeaderId`、空看板进度胶囊条与 `Ctrl+K` 命令注册 |
+| 自动化验证门 | `scripts/smoke-ui-onboarding.mjs`（新）+ `npm run build` + `npm run smoke:stage6` + `npm run smoke:skins` + `npm run check:architecture` + `npm run check:design -- --check-baseline` | 覆盖老用户历史记录静默放行、离线 `ZetCode` 自动避让、5 皮肤 × 明暗对比度与设计令牌门禁 |

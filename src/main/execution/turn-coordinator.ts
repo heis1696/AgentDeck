@@ -39,8 +39,6 @@ export interface DelegateAdoptionResult {
   bailed: boolean
   budgetTailHandled: boolean
   adoptedCount: number
-  hadDelegateIntent: boolean
-  hasPendingChildren: boolean
   hasRejections: boolean
   /** bail 政策拒单回灌或 collectBudgetTail 收尾回灌产生了新回合输出时携带 */
   turnOutput?: TurnOutputSnapshot

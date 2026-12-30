@@ -85,8 +85,7 @@ export async function finalizeDelegationSession(
     // 也会覆盖；显式省略才能保住上一轮的 gitDiff/gitStat/gitSnapshot（如二轮无净新增）。
     ...(gitDiff ? { gitDiff } : {}),
     ...(gitStat ? { gitStat } : {}),
-    ...(gitSnapshot ? { gitSnapshot: { ...gitSnapshot, runId, phaseIndex: current?.phaseIndex, startedAt: current?.startedAt } } : {}),
-    ...(ctx.manageRoundsExternally ? {} : { roundsUsed: state.rounds })
+    ...(gitSnapshot ? { gitSnapshot: { ...gitSnapshot, runId, phaseIndex: current?.phaseIndex, startedAt: current?.startedAt } } : {})
   }
   if (Object.keys(patch).length > 0) {
     const updated = store.updateIf(taskId, expected, patch)

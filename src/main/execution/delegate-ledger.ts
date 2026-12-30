@@ -438,13 +438,6 @@ export class DelegateLedger {
     if (remaining.length) this.delegateRejections.set(taskId, remaining)
     else this.delegateRejections.delete(taskId)
   }
-  /** 取走并清空本任务被拒派单的原因（委派循环每轮回灌用；不残留到后续轮）。
-   *  expectedRunId 限定只有仍持有该运行的循环才能取走，替换运行不被陈旧循环掏空。 */
-  takeDelegateRejections(taskId: string, expectedRunId?: string): string[] {
-    const list = this.peekDelegateRejections(taskId, expectedRunId)
-    this.acknowledgeDelegateRejections(taskId, expectedRunId, list.length)
-    return list
-  }
   acknowledgeDelegateReceipts(
     taskId: string,
     runId: string | undefined,

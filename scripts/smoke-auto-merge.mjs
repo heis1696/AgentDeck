@@ -937,6 +937,56 @@ try {
     await env.runner.shutdown()
   }
 
+  // 10f. 合入冲突后追问返工，返工没有新提交，领队在复审前中断：冲突解除后也不得按旧结论自动合入
+  console.log('\n场景 10f：冲突后追问返工但没有新提交，复审前中断，旧改动不被后台合入：')
+  {
+    let turns = 0
+    const env = makeEnv({
+      initFiles: { 'shared.txt': 'base\n' },
+      workers: [{ id: 'rk1', agentId: 'ag_rk1', name: 'NoChangeWorker',
+        onWork: async ({ workdir }) => {
+          if (++turns === 1) fs.writeFileSync(path.join(workdir, 'shared.txt'), 'worker\n')
+          return turns === 1 ? '已完成' : '只做了说明，没有新改动'
+        } }],
+      leaderScripts: [
+        async (cap) => {
+          cap.child = (await callTool(cap, 'agentdeck_dispatch_worker', { to: 'NoChangeWorker', prompt: '改 shared.txt' })).payload.childTaskId
+          return '已派发。'
+        },
+        async (cap) => {
+          fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'main\n')
+          gitRun(['commit', '-qam', 'main diverges'], cap.repo)
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          const merged = await mergeNow(cap)
+          check(merged.of(1)?.status === 'fallback_conflict', `提前合入遇到冲突（${JSON.stringify(merged.payload)}）`)
+          check(Object.keys(cap.env.store.get(cap.leaderId).integration?.retryHeads ?? {}).length === 1, '冲突来源已登记自动重试')
+          const fu = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.child, prompt: '说明冲突原因' })
+          check(!fu.isError, `追问已受理（${JSON.stringify(fu.payload)}）`)
+          const record = cap.env.store.get(cap.leaderId).integration
+          check(!Object.keys(record?.retryHeads ?? {}).length && record?.pendingBranches?.length === 1, `追问后不再自动重试，来源仍在清单（${JSON.stringify(record)}）`)
+          return '等待返工。'
+        },
+        async (cap) => {
+          void cap.env.runner.cancel(cap.leaderId)
+          await waitForStore(cap.env.store, cap.leaderId, (t) => t.status === 'cancelled', '取消领队')
+          return '不会送达。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = env.store.create({ title: '返工无改动', prompt: '完成任务并审核交付', workdir: env.repo, backend: env.leaderBackendId, agentId: 'ag_leader' })
+    env.captured.leaderId = leader.id
+    env.runner.enqueue(leader)
+    await waitForStore(env.store, leader.id, (t) => t.status === 'cancelled', '返工无改动')
+    await wait(500)
+    check(env.store.get(env.captured.child).status === 'done', '返工子单已完成')
+    gitRun(['revert', '--no-edit', 'HEAD'], env.repo)
+    await runQueue(env)
+    check(fs.readFileSync(path.join(env.repo, 'shared.txt'), 'utf8') === 'base\n', '冲突解除后，未复审的旧改动没有被自动合入')
+    check(env.store.get(leader.id).integration?.pendingBranches?.length === 1, '来源仍能在待合入清单里找到')
+    await env.runner.shutdown()
+  }
+
   // 11. 脑内会议回灌 sendTurn 抛错时，delegate.ts 安全收口并仍完成既有 done 子单 Git 集成
   console.log('\n场景 11：会议回灌异常中断时仍安全完成既有 done 子单 Git 收尾：')
   {

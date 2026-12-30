@@ -425,7 +425,7 @@ export async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promi
 
     // 拒单随报告捎带：只靠「整轮零新单」兜底送达的话，领队每轮都有新单时永远收不到，
     // 会带着「该单在途」的幻觉继续排计划（iss_t_mu5t2em6_ymbllw 实测：混合轮里一单被拒，
-    // 领队连着多轮评估「仍在途等回灌」，该工作项无人领）。take 即清空，兜底通道不会重复送。
+    // 领队连着多轮评估「仍在途等回灌」，该工作项无人领）。送达后才确认，兜底通道不会重复送。
     const rideAlongRejects = pendingRejections()
     let rejectNotice = ''
     if (rideAlongRejects.length) {

@@ -1138,6 +1138,503 @@ try {
     }
   }
 
+  // 1. Transferred delivery approved in leader's first MCP turn merges at finalize (even with no subordinates).
+  {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-first-turn-repo-'))
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-first-turn-store-'))
+    const tree = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-first-turn-child-'))
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_EMAIL: 'smoke@example.invalid',
+        GIT_COMMITTER_EMAIL: 'smoke@example.invalid',
+        GIT_AUTHOR_NAME: 'Smoke',
+        GIT_COMMITTER_NAME: 'Smoke'
+      }
+    }).trim()
+    let runner
+    try {
+      const [auto, deliveryHelpers] = await Promise.all([
+        load('src/main/auto-merge.ts', 'delivery-s1-auto-merge'),
+        load('src/main/delivery-handoff.ts', 'delivery-s1-handoff')
+      ])
+      git(repo, 'init', '-q', '-b', 'main')
+      git(repo, 'config', 'user.email', 'smoke@example.invalid')
+      git(repo, 'config', 'user.name', 'Smoke')
+      git(repo, 'config', 'core.autocrlf', 'false')
+      fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n')
+      git(repo, 'add', 'base.txt')
+      git(repo, 'commit', '-qm', 'base')
+      const base = git(repo, 'rev-parse', 'HEAD')
+
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/xfer-first-turn', tree)
+      fs.writeFileSync(path.join(tree, 'base.txt'), 'base\nchild-once\n')
+      fs.writeFileSync(path.join(tree, 'once.txt'), 'once\n')
+      git(tree, 'add', 'base.txt', 'once.txt')
+      git(tree, 'commit', '-qm', 'child delivery once')
+
+      const tStore = new TaskStore(dataDir)
+      const service = new TaskService({ store: tStore })
+      const source = tStore.create({ title: 'old leader', prompt: 'work', workdir: repo, backend: 'old', agentId: 'old', issueId: 'iss_delivery_s1' })
+      tStore.update(source.id, { status: 'done', runId: 'old-s1-run', endedAt: Date.now() })
+      const child = tStore.create({ title: 'worker delivery', prompt: 'deliver once', workdir: tree, backend: 'worker', agentId: 'W', parentTaskId: source.id, delegateSourceRunId: 'old-s1-run' })
+      tStore.update(child.id, {
+        status: 'done',
+        runId: 'child-s1-run',
+        result: 'added once.txt and updated base.txt',
+        endedAt: Date.now(),
+        worktree: { ownerTaskId: child.id, repoDir: repo, path: tree, branch: 'agentdeck/xfer-first-turn', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' }
+      })
+
+      const xfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: source.id,
+        issueId: 'iss_delivery_s1',
+        expectedRunId: 'old-s1-run',
+        title: 'successor no subs',
+        prompt: 'review and finish',
+        workdir: repo,
+        agentId: 'L_solo',
+        backend: 'mcpfake',
+        handoff: '',
+        transfer: { fromTaskId: source.id, fromBackend: 'old', toBackend: 'mcpfake', toAgentId: 'L_solo', transferredAt: Date.now() }
+      })
+      assert.equal(xfer.ok, true, JSON.stringify(xfer))
+
+      async function callMcp(endpoint, name, args = {}) {
+        const response = await fetch(endpoint.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+        })
+        const body = await response.json()
+        return { isError: body.result?.isError === true, payload: JSON.parse(body.result.content[0].text) }
+      }
+
+      let reviewedRes
+      const backend = {
+        id: 'mcpfake',
+        label: 'McpFake',
+        supportsResume: true,
+        systemPromptMode: 'native',
+        delegationTransport: 'mcp',
+        async probe() { return { ok: true, detail: 'ok' } },
+        async start({ taskId, mcpEndpoint, events, turn }) {
+          assert.ok(mcpEndpoint.toolNames.includes('agentdeck_submit_review'), 'leader without subordinates still exposes agentdeck_submit_review')
+          assert.equal(mcpEndpoint.toolNames.includes('agentdeck_dispatch_worker'), false, 'leader without subordinates has no dispatch tool')
+          const ctx = await callMcp(mcpEndpoint, 'agentdeck_context')
+          const item = ctx.payload.activeReports.find((r) => r.childTaskId === child.id)
+          assert.ok(item?.reviewable, 'transferred delivery is reviewable on first turn')
+          reviewedRes = await callMcp(mcpEndpoint, 'agentdeck_submit_review', { seq: item.seq, verdict: 'pass', note: 'first turn approved' })
+          assert.equal(reviewedRes.isError, false, JSON.stringify(reviewedRes.payload))
+          assert.equal(fs.existsSync(path.join(repo, 'once.txt')), false, 'submit_review only records verdict before finalize')
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'approved in first turn' }, turn)
+            events.onTurnEnd({ ok: true, response: 'approved in first turn' }, turn)
+          })
+          return {
+            sessionId: `s-${taskId}`,
+            turnScoped: true,
+            async send(_content, nextTurn) {
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'done' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: 'done' }, nextTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+      }
+
+      // Leader has no subordinates (subordinates: []).
+      const team = [{ id: 'L_solo', name: 'SoloLeader', role: '领队', backend: 'mcpfake', subordinates: [] }]
+      runner = new TaskRunner(tStore, new Map([['mcpfake', backend]]), () => ({
+        concurrency: 1,
+        mode: 'yolo',
+        notify: false,
+        maxRetryAttempts: 0,
+        autoMergeToBase: true
+      }))
+      runner.attachTeam(() => team)
+      runner.attachTaskCreator(service)
+      runner.attachIssueOps({ reviewStatus: () => {} })
+      runner.enqueue(xfer.task)
+
+      const until = Date.now() + 15_000
+      while (Date.now() < until && !['done', 'failed', 'cancelled'].includes(tStore.get(xfer.task.id)?.status)) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const doneLeader = tStore.get(xfer.task.id)
+      assert.equal(doneLeader?.status, 'done', doneLeader?.error)
+      assert.equal(reviewedRes?.payload?.pendingMerge, true)
+      assert.equal(fs.readFileSync(path.join(repo, 'once.txt'), 'utf8'), 'once\n', 'transferred delivery applied to main workspace')
+      assert.equal(fs.readFileSync(path.join(repo, 'base.txt'), 'utf8'), 'base\nchild-once\n', 'modified file content applied once')
+      const mergedChild = tStore.get(child.id)
+      assert.equal(mergedChild.deliveryHandoff.state, 'merged', 'child deliveryHandoff.state must be merged')
+      assert.equal(mergedChild.worktree?.mergedIntoBranch, 'main')
+      assert.equal(doneLeader.integration?.mode, 'merged_to_base')
+      assert.equal(doneLeader.integration?.pendingBranches, undefined)
+      assert.equal(deliveryHelpers.isUnresolvedTransferredDelivery(mergedChild), false)
+
+      // Content is applied only once (subsequent mergeTaskIntegrationToBase / transfer cannot reapply).
+      const replayOnce = await auto.mergeTaskIntegrationToBase({ store: tStore, note() {}, pushTask() {} }, xfer.task.id)
+      assert.equal(replayOnce.ok, false)
+      assert.equal(fs.readFileSync(path.join(repo, 'base.txt'), 'utf8'), 'base\nchild-once\n')
+      const secondXfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: doneLeader.id,
+        issueId: 'iss_delivery_s1',
+        expectedRunId: doneLeader.runId,
+        expectedExecutionOwner: doneLeader.executionOwner,
+        title: 'after merged',
+        prompt: 'check',
+        workdir: repo,
+        agentId: 'L_solo',
+        backend: 'mcpfake',
+        handoff: '',
+        transfer: { fromTaskId: doneLeader.id, fromBackend: 'mcpfake', toBackend: 'mcpfake', toAgentId: 'L_solo', transferredAt: Date.now() }
+      })
+      assert.equal(secondXfer.ok, true)
+      assert.equal(tStore.get(child.id).deliveryHandoff.state, 'merged', 'merged transfer stays merged on subsequent transfer')
+    } finally {
+      if (runner) await runner.shutdown()
+      fs.rmSync(tree, { recursive: true, force: true })
+      fs.rmSync(repo, { recursive: true, force: true })
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    }
+  }
+
+  // 2. Managed integration worktree consecutive merges with same RunBaseMergeTracker + external commit rejection.
+  {
+    const [auto, deliveryMerge, { createExecutionOwner }, { decideChildReview }] = await Promise.all([
+      load('src/main/auto-merge.ts', 'delivery-s2-auto-merge'),
+      load('src/main/delivery-merge.ts', 'delivery-s2-delivery-merge'),
+      load('src/main/persistence.ts', 'delivery-s2-persistence'),
+      load('src/main/child-review.ts', 'delivery-s2-child-review')
+    ])
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_EMAIL: 'smoke@example.invalid',
+        GIT_COMMITTER_EMAIL: 'smoke@example.invalid',
+        GIT_AUTHOR_NAME: 'Smoke',
+        GIT_COMMITTER_NAME: 'Smoke'
+      }
+    }).trim()
+
+    const setupManagedFixture = async (suffix) => {
+      const repo = fs.mkdtempSync(path.join(os.tmpdir(), `delivery-managed-repo-${suffix}-`))
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `delivery-managed-store-${suffix}-`))
+      const tree1 = fs.mkdtempSync(path.join(os.tmpdir(), `delivery-managed-c1-${suffix}-`))
+      const tree2 = fs.mkdtempSync(path.join(os.tmpdir(), `delivery-managed-c2-${suffix}-`))
+      const tree3 = fs.mkdtempSync(path.join(os.tmpdir(), `delivery-managed-c3-${suffix}-`))
+      git(repo, 'init', '-q', '-b', 'main')
+      git(repo, 'config', 'user.email', 'smoke@example.invalid')
+      git(repo, 'config', 'user.name', 'Smoke')
+      git(repo, 'config', 'core.autocrlf', 'false')
+      fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n')
+      git(repo, 'add', 'base.txt')
+      git(repo, 'commit', '-qm', 'base')
+      const base = git(repo, 'rev-parse', 'HEAD')
+
+      const tStore = new TaskStore(dataDir)
+      const source = tStore.create({ title: `source-${suffix}`, prompt: 'work', workdir: repo, backend: 'old', issueId: `iss_managed_${suffix}` })
+      const integBranch = `agentdeck/task-${source.id}`
+      git(repo, 'branch', integBranch, 'main')
+      const integWt = await gitMod.createWorktreeAtBranch(repo, `task-${source.id}-integrated`, integBranch, source.id)
+      assert.ok(integWt, 'managed integration worktree created')
+      const repoDir = integWt.metadata.repoDir
+      tStore.update(source.id, {
+        status: 'done',
+        runId: `old-run-${suffix}`,
+        endedAt: Date.now(),
+        workdir: integWt.path,
+        worktree: integWt.metadata,
+        integration: { branch: integBranch, targetBranch: 'main', mode: 'integration_branch', runId: `old-run-${suffix}` }
+      })
+
+      const makeChild = (idx, wtDir, file, content) => {
+        const br = `agentdeck/managed-${suffix}-${idx}`
+        git(repo, 'worktree', 'add', '-q', '-b', br, wtDir, base)
+        fs.writeFileSync(path.join(wtDir, file), content)
+        git(wtDir, 'add', file)
+        git(wtDir, 'commit', '-qm', `commit ${file}`)
+        const c = tStore.create({ title: `child-${idx}`, prompt: `work ${idx}`, workdir: wtDir, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: `old-run-${suffix}` })
+        return tStore.update(c.id, {
+          status: 'done',
+          runId: `child-run-${suffix}-${idx}`,
+          result: `done ${file}`,
+          endedAt: Date.now(),
+          worktree: { ownerTaskId: c.id, repoDir, path: wtDir, branch: br, baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' }
+        })
+      }
+      const c1 = makeChild(1, tree1, 'part1.txt', 'part1\n')
+      const c2 = makeChild(2, tree2, 'part2.txt', 'part2\n')
+      const c3 = makeChild(3, tree3, 'part3.txt', 'part3\n')
+
+      const xfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: source.id,
+        issueId: `iss_managed_${suffix}`,
+        expectedRunId: `old-run-${suffix}`,
+        title: `next-${suffix}`,
+        prompt: 'continue',
+        workdir: integWt.path,
+        agentId: 'new',
+        backend: 'new',
+        handoff: '',
+        transfer: { fromTaskId: source.id, fromBackend: 'old', toBackend: 'new', toAgentId: 'new', transferredAt: Date.now() }
+      })
+      assert.equal(xfer.ok, true, JSON.stringify(xfer))
+      assert.equal(xfer.task.worktree?.branch, integBranch)
+      assert.equal(xfer.task.worktree?.ownerTaskId, source.id)
+      assert.equal(xfer.task.worktree?.generationId, integWt.metadata.generationId)
+
+      const owner = createExecutionOwner()
+      const claimed = tStore.claimRun(xfer.task.id, { status: 'queued' }, `new-run-${suffix}`, owner)
+      assert.ok(claimed)
+      const leaderExpected = { status: 'running', runId: `new-run-${suffix}`, executionOwner: claimed.executionOwner }
+      const isActive = () => tStore.matches(xfer.task.id, leaderExpected)
+      const reviewChild = (child, seq) => {
+        const res = decideChildReview(
+          { store: tStore, leaderTaskId: xfer.task.id, runId: `new-run-${suffix}`, mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+          { childId: child.id, seq, verdict: 'pass', expected: { status: 'done', runId: child.runId, delegateOwnerRunId: `new-run-${suffix}` } }
+        )
+        assert.equal(res.ok, true, JSON.stringify(res))
+        return res
+      }
+      const r1 = reviewChild(c1, 1)
+      const r2 = reviewChild(c2, 2)
+      assert.equal(tStore.get(c1.id).deliveryHandoff.targetBranch, integBranch)
+      assert.equal(tStore.get(c1.id).deliveryHandoff.targetHead, base)
+      assert.equal(tStore.get(c2.id).deliveryHandoff.targetHead, base)
+
+      const tracker = new auto.RunBaseMergeTracker(xfer.task.id, `new-run-${suffix}`)
+      const ports = { store: tStore, note() {}, pushTask() {} }
+      return {
+        repo, dataDir, tree1, tree2, integWt, integBranch, base, tStore, c1, c2, c3, r1, r2, reviewChild, xfer, leaderExpected, isActive, tracker, ports,
+        cleanup() {
+          fs.rmSync(tree3, { recursive: true, force: true })
+          fs.rmSync(tree2, { recursive: true, force: true })
+          fs.rmSync(tree1, { recursive: true, force: true })
+          fs.rmSync(repo, { recursive: true, force: true })
+          fs.rmSync(dataDir, { recursive: true, force: true })
+        }
+      }
+    }
+
+    // 2a. Positive: two deliveries reviewed at the same targetHead merge sequentially via one RunBaseMergeTracker.
+    const pos = await setupManagedFixture('pos')
+    try {
+      const results = await deliveryMerge.mergeDeliveries(pos.ports, pos.tracker, {
+        leaderTaskId: pos.xfer.task.id,
+        expectedLeader: pos.leaderExpected,
+        isActive: pos.isActive,
+        items: [
+          { childId: pos.c1.id, seq: 1, expectedChild: pos.r1.expected },
+          { childId: pos.c2.id, seq: 2, expectedChild: pos.r2.expected }
+        ]
+      })
+      assert.equal(results.length, 2)
+      assert.equal(results[0].outcome.status, 'merged', JSON.stringify(results[0]))
+      assert.equal(results[1].outcome.status, 'merged', JSON.stringify(results[1]))
+      assert.equal(pos.tracker.ownTargets.has(pos.base), true, 'tracker records prior target head in ownTargets')
+      assert.equal(pos.tracker.targetHead, git(pos.integWt.path, 'rev-parse', 'HEAD'), 'tracker targetHead tracks latest managed head')
+      assert.notEqual(git(pos.integWt.path, 'rev-parse', 'HEAD'), pos.base)
+      assert.equal(fs.readFileSync(path.join(pos.integWt.path, 'part1.txt'), 'utf8'), 'part1\n')
+      assert.equal(fs.readFileSync(path.join(pos.integWt.path, 'part2.txt'), 'utf8'), 'part2\n')
+      assert.equal(git(pos.integWt.path, 'show', 'HEAD:part1.txt'), 'part1')
+      assert.equal(git(pos.integWt.path, 'show', 'HEAD:part2.txt'), 'part2')
+      assert.equal(pos.tStore.get(pos.c1.id).deliveryHandoff.state, 'merged')
+      assert.equal(pos.tStore.get(pos.c2.id).deliveryHandoff.state, 'merged')
+    } finally {
+      gitMod.clearWorktreePool()
+      pos.cleanup()
+    }
+
+    // 2b. Counter-example: an external commit on the target branch between the two merges rejects the second delivery.
+    const neg = await setupManagedFixture('neg')
+    try {
+      const first = await deliveryMerge.mergeDeliveries(neg.ports, neg.tracker, {
+        leaderTaskId: neg.xfer.task.id,
+        expectedLeader: neg.leaderExpected,
+        isActive: neg.isActive,
+        items: [{ childId: neg.c1.id, seq: 1, expectedChild: neg.r1.expected }]
+      })
+      assert.equal(first[0].outcome.status, 'merged', JSON.stringify(first[0]))
+      fs.writeFileSync(path.join(neg.integWt.path, 'external.txt'), 'external\n')
+      git(neg.integWt.path, 'add', 'external.txt')
+      git(neg.integWt.path, 'commit', '-qm', 'external commit')
+
+      const second = await deliveryMerge.mergeDeliveries(neg.ports, neg.tracker, {
+        leaderTaskId: neg.xfer.task.id,
+        expectedLeader: neg.leaderExpected,
+        isActive: neg.isActive,
+        items: [{ childId: neg.c2.id, seq: 2, expectedChild: neg.r2.expected }]
+      })
+      assert.equal(second[0].outcome.status, 'failed', JSON.stringify(second[0]))
+      assert.match(second[0].outcome.message, /基线/, 'external target advance must report changed baseline')
+      assert.equal(fs.existsSync(path.join(neg.integWt.path, 'part2.txt')), false, 'rejected delivery must not write to worktree')
+      assert.equal(fs.readFileSync(path.join(neg.integWt.path, 'external.txt'), 'utf8'), 'external\n')
+      assert.equal(neg.tStore.get(neg.c2.id).deliveryHandoff.state, 'approved')
+    } finally {
+      gitMod.clearWorktreePool()
+      neg.cleanup()
+    }
+
+    // 2c. An own merge after an external commit must not vouch for baselines reviewed before that commit.
+    const mixed = await setupManagedFixture('mixed')
+    const mergeOne = (child, seq, expectedChild) => deliveryMerge.mergeDeliveries(mixed.ports, mixed.tracker, {
+      leaderTaskId: mixed.xfer.task.id, expectedLeader: mixed.leaderExpected, isActive: mixed.isActive, items: [{ childId: child.id, seq, expectedChild }]
+    })
+    const gitAt = (...args) => execFileSync('git', ['-C', mixed.integWt.path, '-c', 'user.name=Smoke', '-c', 'user.email=smoke@example.invalid', ...args], { encoding: 'utf8' }).trim()
+    try {
+      assert.equal((await mergeOne(mixed.c1, 1, mixed.r1.expected))[0].outcome.status, 'merged')
+      fs.writeFileSync(path.join(mixed.integWt.path, 'external.txt'), 'external\n')
+      gitAt('add', 'external.txt')
+      gitAt('commit', '-qm', 'external commit')
+      const third = await mergeOne(mixed.c3, 3, mixed.reviewChild(mixed.c3, 3).expected)
+      assert.equal(third[0].outcome.status, 'merged', JSON.stringify(third[0]))
+      const second = await mergeOne(mixed.c2, 2, mixed.r2.expected)
+      assert.equal(second[0].outcome.status, 'failed', 'a baseline from before the external commit stays rejected')
+      assert.match(second[0].outcome.message, /基线/)
+      assert.equal(fs.existsSync(path.join(mixed.integWt.path, 'part2.txt')), false)
+    } finally {
+      gitMod.clearWorktreePool()
+      mixed.cleanup()
+    }
+  }
+
+  // 3. Fallback-dirty transferred delivery stops auto-retry across mergeDeliveries(items: []) and MergeQueue.run().
+  {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-fallback-stop-repo-'))
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-fallback-stop-store-'))
+    const tree = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-fallback-stop-child-'))
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_EMAIL: 'smoke@example.invalid',
+        GIT_COMMITTER_EMAIL: 'smoke@example.invalid',
+        GIT_AUTHOR_NAME: 'Smoke',
+        GIT_COMMITTER_NAME: 'Smoke'
+      }
+    }).trim()
+    try {
+      const [auto, deliveryMerge, { MergeQueue }, { createExecutionOwner }, { decideChildReview }] = await Promise.all([
+        load('src/main/auto-merge.ts', 'delivery-s3-auto-merge'),
+        load('src/main/delivery-merge.ts', 'delivery-s3-delivery-merge'),
+        load('src/main/merge-queue.ts', 'delivery-s3-merge-queue'),
+        load('src/main/persistence.ts', 'delivery-s3-persistence'),
+        load('src/main/child-review.ts', 'delivery-s3-child-review')
+      ])
+      git(repo, 'init', '-q', '-b', 'main')
+      git(repo, 'config', 'user.email', 'smoke@example.invalid')
+      git(repo, 'config', 'user.name', 'Smoke')
+      git(repo, 'config', 'core.autocrlf', 'false')
+      fs.writeFileSync(path.join(repo, 'shared.txt'), 'base\n')
+      git(repo, 'add', 'shared.txt')
+      git(repo, 'commit', '-qm', 'base')
+      const base = git(repo, 'rev-parse', 'HEAD')
+
+      git(repo, 'worktree', 'add', '-q', '-b', 'agentdeck/xfer-dirty', tree)
+      fs.writeFileSync(path.join(tree, 'shared.txt'), 'delivered\n')
+      git(tree, 'add', 'shared.txt')
+      git(tree, 'commit', '-qm', 'child change')
+
+      const tStore = new TaskStore(dataDir)
+      const source = tStore.create({ title: 'source', prompt: 'work', workdir: repo, backend: 'old', issueId: 'iss_delivery_s3' })
+      tStore.update(source.id, { status: 'done', runId: 'old-s3-run', endedAt: Date.now() })
+      const child = tStore.create({ title: 'dirty child', prompt: 'edit shared', workdir: tree, backend: 'worker', parentTaskId: source.id, delegateSourceRunId: 'old-s3-run' })
+      tStore.update(child.id, {
+        status: 'done',
+        runId: 'child-s3-run',
+        result: 'updated shared.txt',
+        endedAt: Date.now(),
+        worktree: { ownerTaskId: child.id, repoDir: repo, path: tree, branch: 'agentdeck/xfer-dirty', baseSha: base, createdAt: Date.now(), cleanupStatus: 'retained' }
+      })
+
+      const xfer = transfer.resolveTransferTask(tStore, {
+        sourceTaskId: source.id,
+        issueId: 'iss_delivery_s3',
+        expectedRunId: 'old-s3-run',
+        title: 'next',
+        prompt: 'continue',
+        workdir: repo,
+        agentId: 'new',
+        backend: 'new',
+        handoff: '',
+        transfer: { fromTaskId: source.id, fromBackend: 'old', toBackend: 'new', toAgentId: 'new', transferredAt: Date.now() }
+      })
+      assert.equal(xfer.ok, true, JSON.stringify(xfer))
+
+      const owner = createExecutionOwner()
+      const claimed = tStore.claimRun(xfer.task.id, { status: 'queued' }, 'new-s3-run', owner)
+      assert.ok(claimed)
+      const leaderExpected = { status: 'running', runId: 'new-s3-run', executionOwner: claimed.executionOwner }
+      const isActive = () => tStore.matches(xfer.task.id, leaderExpected)
+
+      const review = decideChildReview(
+        { store: tStore, leaderTaskId: xfer.task.id, runId: 'new-s3-run', mergedBranch: () => undefined, recordBarrier() {}, applyReview() {}, emitAction() {} },
+        { childId: child.id, seq: 1, verdict: 'pass', expected: { status: 'done', runId: 'child-s3-run', delegateOwnerRunId: 'new-s3-run' } }
+      )
+      assert.equal(review.ok, true, JSON.stringify(review))
+
+      fs.writeFileSync(path.join(repo, 'shared.txt'), 'user uncommitted\n')
+      const tracker = new auto.RunBaseMergeTracker(xfer.task.id, 'new-s3-run')
+      const ports = { store: tStore, note() {}, pushTask() {} }
+      const firstMerge = await deliveryMerge.mergeDeliveries(ports, tracker, {
+        leaderTaskId: xfer.task.id,
+        expectedLeader: leaderExpected,
+        isActive,
+        items: [{ childId: child.id, seq: 1, expectedChild: review.expected }]
+      })
+      assert.equal(firstMerge[0].outcome.status, 'fallback_dirty', JSON.stringify(firstMerge[0]))
+      const integBranch = `agentdeck/task-${xfer.task.id}`
+      const afterFallback = tStore.get(xfer.task.id)
+      assert.equal(afterFallback.deliveryIntegrationNeedsReview, true, 'fallback on transferred delivery sets deliveryIntegrationNeedsReview')
+      assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), 'user uncommitted\n', 'user uncommitted content preserved')
+      assert.equal(afterFallback.integration?.mode, 'fallback_dirty')
+      assert.equal(afterFallback.integration?.pendingBranches?.includes(integBranch), true)
+
+      // Clean main workspace, then call mergeDeliveries(items: []) and run MergeQueue after leader finishes.
+      git(repo, 'restore', 'shared.txt')
+      assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), 'base\n')
+
+      await deliveryMerge.mergeDeliveries(ports, tracker, {
+        leaderTaskId: xfer.task.id,
+        expectedLeader: leaderExpected,
+        isActive,
+        items: []
+      })
+      assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), 'base\n', 'mergeDeliveries(items: []) must not auto-retry fallback integration branch')
+      assert.equal(tStore.get(xfer.task.id).integration?.pendingBranches?.includes(integBranch), true)
+      assert.equal(tStore.get(xfer.task.id).deliveryIntegrationNeedsReview, true)
+
+      tStore.update(xfer.task.id, { status: 'done', endedAt: Date.now() })
+      const mergeCalls = []
+      const queue = new MergeQueue({
+        store: tStore,
+        enabled: () => true,
+        merge: (id, options) => {
+          mergeCalls.push({ id, options })
+          return auto.mergeTaskIntegrationToBase(ports, id, options)
+        }
+      })
+      await queue.run()
+      assert.equal(mergeCalls.length, 0, 'MergeQueue must skip leader with deliveryIntegrationNeedsReview=true')
+      assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), 'base\n', 'MergeQueue must not auto-merge after cleanup')
+      assert.equal(tStore.get(xfer.task.id).deliveryIntegrationNeedsReview, true)
+      assert.equal(tStore.get(xfer.task.id).integration?.pendingBranches?.includes(integBranch), true, 'source remains recorded in integration')
+      assert.equal(tStore.get(child.id).deliveryHandoff.state, 'quarantined')
+      assert.notEqual(git(repo, 'branch', '--list', integBranch), '', 'fallback integration branch remains present')
+    } finally {
+      fs.rmSync(tree, { recursive: true, force: true })
+      fs.rmSync(repo, { recursive: true, force: true })
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    }
+  }
+
   console.log('issue transfer smoke passed')
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })

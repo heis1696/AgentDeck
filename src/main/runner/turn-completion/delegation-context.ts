@@ -89,7 +89,6 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
     peekFamilyNotesDelta: () => ports.peekFamilyNotesDelta(taskId),
     commitFamilyNotesVersion: (version) => ports.commitFamilyNotesVersion(taskId, version),
     feedbackState: runState,
-    manageRoundsExternally: true,
     onRoundChange: (round) => {
       // 仅更新内存预算，待闭环收尾（仍持有当前 Run 时）再单点落库 Task.roundsUsed，
       // 避免被取消/替换的旧 Run 在等待子单前提前发布 roundsUsed。

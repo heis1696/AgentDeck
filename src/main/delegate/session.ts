@@ -31,7 +31,7 @@ const MAX_ROUNDS = 6
 
 /**
  * 创建单 Run 级有状态委派会话（Batch 3 拆分）：
- * 将原 runDelegationLoop 内部的跨轮状态（reportedChildren / deliveredReportSeq / reviewVerdicts /
+ * 将跨轮状态（reportedChildren / deliveredReportSeq / reviewVerdicts /
  * pendingChildren / Git 集成收尾态）显式持有于 DelegationSession，供外层 TurnCoordinator
  * 在「调查 → 咨询 → 脑内会议 → 派单」闭环中多次重入并在真正退出时执行唯一一次 Git 集成收尾。
  */
@@ -166,9 +166,7 @@ export async function createDelegationSession(
     state.pendingChildren.set(child.id, { to: entry.worker, prompt: child.prompt })
   }
 
-  const pendingRejections = () => typeof runner.peekDelegateRejections === 'function'
-    ? runner.peekDelegateRejections(taskId, runId)
-    : runner.takeDelegateRejections(taskId, runId)
+  const pendingRejections = () => runner.peekDelegateRejections(taskId, runId)
   const acknowledgeRejections = (count: number) => {
     if (typeof runner.acknowledgeDelegateRejections === 'function') runner.acknowledgeDelegateRejections(taskId, runId, count)
   }
@@ -284,9 +282,6 @@ export async function createDelegationSession(
     hasSettledFailure() {
       for (const id of state.pendingChildren.keys()) if (isSettledFailure(id)) return true
       return false
-    },
-    peekPendingSummaries() {
-      return buildPendingSummaries()
     },
     suspendSpawns() {
       runner.suspendDelegateSpawns?.(taskId)

@@ -66,7 +66,7 @@ export interface McpActiveReportEntry {
   expected?: TaskExpectation
 }
 
-/** 单个回合内经 MCP 通道收集的结构化动作台账（回合末由 runner / runDelegationLoop 消费） */
+/** 单个回合内经 MCP 通道收集的结构化动作台账（回合末由 runner 与委派会话消费） */
 export interface McpTurnActionSnapshot {
   reviews: Array<ReviewCall & { childId: string; seq: number }>
   roundNotes: RoundNote[]

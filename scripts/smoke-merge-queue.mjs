@@ -12,21 +12,41 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-merge-queue-'))
 const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const write = (dir, file, text) => fs.writeFileSync(path.join(dir, file), text)
 const read = (dir, file) => fs.readFileSync(path.join(dir, file), 'utf8')
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
 try {
   const outfile = path.join(temp, 'bundle.cjs')
+  // 模拟 Git 探测超时：普通查询此时返回空串，看起来像分支不存在
+  const probeGate = {
+    name: 'probe-gate',
+    setup(builder) {
+      const source = path.join(root, 'src/main/git.ts')
+      builder.onResolve({ filter: /^\.\/git$/ }, args => /[\\/]auto-merge\.ts$/.test(args.importer) ? { path: 'git', namespace: 'probe-gate' } : undefined)
+      builder.onResolve({ filter: /.*/, namespace: 'probe-gate' }, () => ({ path: source }))
+      builder.onLoad({ filter: /.*/, namespace: 'probe-gate' }, () => ({ loader: 'js', contents: `
+        import * as real from ${JSON.stringify(source)}
+        export * from ${JSON.stringify(source)}
+        export const branchExists = async (dir, name) => globalThis.__probeDown === name ? false : real.branchExists(dir, name)
+        export const probeBranchExists = async (dir, name) => globalThis.__probeDown === name ? { ok: false, reason: 'probe timed out' } : real.probeBranchExists(dir, name)
+      ` }))
+    }
+  }
   await build({
     stdin: {
       contents: [
         "export { TaskStore } from './src/main/store'",
         "export { MergeQueue } from './src/main/merge-queue'",
         "export { mergeBranchIntoWorkdir } from './src/main/git'",
-        "export { RunBaseMergeTracker, carryPendingIntegration, mergeTaskIntegrationToBase } from './src/main/auto-merge'",
+        "export { RunBaseMergeTracker, carryPendingIntegration, mergeTaskIntegrationToBase, retryPendingIntegrationBranchToBase } from './src/main/auto-merge'",
+        "export { mergeDeliveries, readReviewSources, childSources } from './src/main/delivery-merge'",
+        "export { deliveryVersion } from './src/main/delivery-handoff'",
+        "export { withRepoWriteLock } from './src/main/git-ui/lock'",
+        "export { dismissIntegration } from './src/main/git-ui/integration'",
         "export { buildOpenDeliveriesNotice } from './src/main/prompts/host'"
       ].join('\n'),
       resolveDir: root, loader: 'ts'
     },
-    outfile, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], logLevel: 'silent'
+    outfile, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], logLevel: 'silent', plugins: [probeGate]
   })
   const api = createRequire(import.meta.url)(outfile)
 
@@ -185,6 +205,223 @@ try {
     assert.equal(api.buildOpenDeliveriesNotice([], 0), '')
     console.log('OK 新一轮不覆盖旧清单，队长续聊能看到完整清单')
   }
+
+  // 6. 跨目标接手：目标不同的新来源不得残留 retryHeads（否则待合入队列会把它们按旧目标自动合入）
+  {
+    const tracker = new api.RunBaseMergeTracker('t-cross', 'r-cross')
+    const carried = api.carryPendingIntegration(
+      { mode: 'failed', targetBranch: 'release', branch: 'agentdeck/old', pendingBranches: ['agentdeck/old'] },
+      { mode: 'failed', targetBranch: 'main', branch: 'agentdeck/new', pendingBranches: ['agentdeck/new'], retryHeads: { 'agentdeck/new': 'sha-new' }, note: '本轮未合入' },
+      tracker)
+    assert.equal(carried.targetBranch, 'release', '旧来源的目标不被改写')
+    assert.deepEqual(carried.pendingBranches, ['agentdeck/new', 'agentdeck/old'])
+    assert.equal(carried.retryHeads?.['agentdeck/new'], undefined, '目标不同的新来源不得残留 retryHeads')
+    console.log('OK 跨目标接手剔除新来源的 retryHeads，只写回过滤结果')
+  }
+
+  // 7. 手动合并写回剩余来源：本次目标与原记录不同时，旧 retryHeads 不随迁（remaining 与 deferredSources 两处）
+  {
+    const { repo, store, branch, task } = fixture()
+    const stuckHead = branch('agentdeck/stuck-w2', { 'b.txt': 'stuck\n' })
+    branch('agentdeck/keep-w2', { 'a.txt': 'keep\n' })
+    write(repo, 'b.txt', 'main side\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'main diverge b')
+    const id = task('w2', { branch: 'agentdeck/keep-w2', targetBranch: 'release', mode: 'failed', pendingBranches: ['agentdeck/keep-w2', 'agentdeck/stuck-w2'], retryHeads: { 'agentdeck/stuck-w2': stuckHead } })
+    const res = await api.mergeTaskIntegrationToBase({ store, pushTask() {}, note() {} }, id)
+    assert.equal(res.ok, false, JSON.stringify(res))
+    assert.equal(res.conflict, true, '冲突来源软失败保留')
+    assert.equal(read(repo, 'a.txt'), 'keep\n', '干净来源先行合入')
+    const record = store.get(id).integration
+    assert.deepEqual(record.pendingBranches, ['agentdeck/stuck-w2'])
+    assert.equal(record.targetBranch, 'main')
+    assert.equal(record.retryHeads, undefined, '目标与原记录不同，剩余来源的旧 retryHeads 不随迁')
+    console.log('OK 手动合并写回剩余来源时不随迁旧目标的 retryHeads（remaining）')
+  }
+  {
+    const { repo, store, branch, task } = fixture()
+    const keepHead = branch('agentdeck/keep-w3', { 'a.txt': 'keep\n' })
+    const stuckHead = branch('agentdeck/stuck-w3', { 'b.txt': 'stuck\n' })
+    write(repo, 'b.txt', 'main side\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'main diverge b')
+    const id = task('w3', { branch: 'agentdeck/keep-w3', targetBranch: 'release', mode: 'failed', pendingBranches: ['agentdeck/keep-w3', 'agentdeck/stuck-w3'], retryHeads: { 'agentdeck/stuck-w3': stuckHead } })
+    const res = await api.mergeTaskIntegrationToBase({ store, pushTask() {}, note() {} }, id, { expectedSourceSha: keepHead })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    const record = store.get(id).integration
+    assert.deepEqual(record.pendingBranches, ['agentdeck/stuck-w3'], '审查外的来源列为待应用')
+    assert.equal(record.retryHeads, undefined, '目标与原记录不同，deferred 来源不继承旧 retryHeads')
+    console.log('OK 审查合入写回 deferred 来源时不随迁旧目标的 retryHeads（deferredSources）')
+  }
+
+  // 8. 排队中的集成分支重试不得绕过人工核对：转接交付降级后 needsReview=true 时不自动重试
+  {
+    const { repo, store, branch, task } = fixture()
+    const id = task('hold', {})
+    const name = `agentdeck/task-${id}`
+    const head = branch(name, { 'a.txt': 'queued aggregate\n' })
+    store.update(id, { integration: { branch: name, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [name], retryHeads: { [name]: head } }, deliveryIntegrationNeedsReview: true })
+    const tracker = new api.RunBaseMergeTracker(id, 'run-hold')
+    tracker.baseBranch = 'main'
+    tracker.pendingBranches.add(name)
+    const result = await api.retryPendingIntegrationBranchToBase({ store, pushTask() {}, note() {} }, tracker, { leaderTaskId: id, expectedLeader: {}, isActive: () => true })
+    assert.equal(result, false, '转接交付需人工核对时集成分支不自动重试')
+    assert.equal(read(repo, 'a.txt'), 'base\n', 'needsReview 未解除前集成分支不合入主工作区')
+    console.log('OK 集成分支重试在领取租约前核对 deliveryIntegrationNeedsReview')
+  }
+
+  // 9. 排队等到仓库锁时已超过时限：领取租约前放弃，不再合并
+  {
+    const { repo, store, branch, task } = fixture()
+    const id = task('slow', {})
+    const name = `agentdeck/task-${id}`
+    branch(name, { 'a.txt': 'slow aggregate\n' })
+    store.update(id, { integration: { branch: name, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [name] } })
+    const tracker = new api.RunBaseMergeTracker(id, 'run-slow')
+    tracker.baseBranch = 'main'
+    tracker.pendingBranches.add(name)
+    let locked = false
+    let releaseLock
+    const gate = new Promise((resolve) => { releaseLock = resolve })
+    const holder = api.withRepoWriteLock(repo, async () => { locked = true; await gate })
+    for (let i = 0; i < 100 && !locked; i++) await wait(20)
+    assert.equal(locked, true, '仓库锁已被占住')
+    const result = await api.retryPendingIntegrationBranchToBase({ store, pushTask() {}, note() {} }, tracker, { leaderTaskId: id, expectedLeader: {}, isActive: () => true, limitMs: 400 })
+    assert.equal(result, false, '排队超过时限先答复 false')
+    releaseLock()
+    await holder
+    assert.equal(read(repo, 'a.txt'), 'base\n', '等到锁时已过时限：不再合并，留给收尾')
+    console.log('OK 集成分支重试在锁后核对时限，过时限不再合并')
+  }
+
+  // 10. 转接交付的来源分支已被删除：合入失败也要留下原因，且不进自动重试
+  {
+    const { repo, store } = fixture()
+    const leaderId = store.create({ title: '领队转接', prompt: 'p', workdir: repo, backend: 'x' }).id
+    store.update(leaderId, { status: 'done', endedAt: Date.now() })
+    const childId = store.create({ title: '转接子单', prompt: 'p', workdir: repo, backend: 'x', parentTaskId: leaderId }).id
+    store.update(childId, { status: 'done', runId: 'run-c-f5', worktree: { branch: 'agentdeck/gone-f5', ownerTaskId: childId, path: repo, repoDir: repo, baseSha: '0'.repeat(64) } })
+    const childVersion = api.deliveryVersion(store.get(childId))
+    store.update(childId, { deliveryHandoff: { ownerTaskId: leaderId, fromTaskId: 'elsewhere', childRunId: 'run-c-f5', childVersion, transferredAt: Date.now(), state: 'approved', ownerRunId: 'run-l-f5', sourceHead: 'a'.repeat(40), targetBranch: 'main', targetHead: git(repo, 'rev-parse', 'HEAD') } })
+    const tracker = new api.RunBaseMergeTracker(leaderId, 'run-l-f5')
+    tracker.baseBranch = 'main'
+    tracker.approved.set(childId, { seq: 1, expected: { status: 'done', runId: 'run-c-f5' } })
+    const notes = []
+    const results = await api.mergeDeliveries({ store, pushTask() {}, note: (tid, text) => notes.push(text) }, tracker, {
+      leaderTaskId: leaderId, expectedLeader: {}, isActive: () => true,
+      items: [{ childId, seq: 1, expectedChild: { deliveryVersion: childVersion } }]
+    })
+    assert.equal(results[0].outcome.status, 'failed', `转接交付因源分支已变化而失败（${results[0].outcome.message}）`)
+    assert.match(results[0].outcome.message, /源分支已变化/)
+    const record = store.get(leaderId).integration
+    assert.ok(record, '领队留有集成记录')
+    assert.match(record.note ?? '', /源分支已变化/, `失败原因写入领队集成记录（${record?.note ?? ''}）`)
+    assert.equal(record.pendingBranches, undefined, '来源分支已删，不进自动重试清单')
+    assert.equal(record.retryHeads, undefined, '不写自动重试提交')
+    assert.ok(notes.some(text => text.includes('源分支已变化')), '时间线留原因')
+    console.log('OK 转接交付来源分支被删时合入失败也留原因，不依赖分支存在')
+  }
+
+  // 11. childSources 统一包含降级继承来源：审核登记覆盖它们
+  {
+    const { repo, store, branch, task } = fixture()
+    const id = task('聚合领队', {})
+    const childId = store.create({ title: '聚合子单', prompt: 'p', workdir: repo, backend: 'x', parentTaskId: id }).id
+    const nestedHead = branch('agentdeck/nested-g7', { 'a.txt': 'nested\n' })
+    const ownHead = branch('agentdeck/own-g7', { 'b.txt': 'own\n' })
+    store.update(childId, { status: 'done', runId: 'run-c-g7', worktree: { branch: 'agentdeck/own-g7', ownerTaskId: childId, path: repo, repoDir: repo, baseSha: '0'.repeat(64) }, integration: { branch: 'agentdeck/task-g7', targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: ['agentdeck/nested-g7'] } })
+    const tracker = new api.RunBaseMergeTracker(id, 'run-l-g7')
+    tracker.baseBranch = 'main'
+    const sources = await api.readReviewSources(store, tracker, { leaderTaskId: id, childId, seq: 1 })
+    assert.equal(sources.heads['agentdeck/nested-g7'], nestedHead, '审核来源覆盖降级继承的下级分支')
+    assert.equal(sources.sources['agentdeck/nested-g7'], nestedHead, '继承来源计入待合入')
+    assert.equal(sources.heads['agentdeck/own-g7'], ownHead)
+    assert.equal(sources.targetBranch, 'main')
+    assert.deepEqual(api.childSources(store.get(childId), id, 1).sort(), ['agentdeck/nested-g7', 'agentdeck/own-g7', `agentdeck/task-${childId}`].sort(), 'childSources 统一包含继承来源')
+    console.log('OK childSources 统一包含继承来源，readReviewSources 直接复用')
+  }
+
+  // 12. 弃用或标记已人工同步：清空最后一个待处理来源时同步清除 deliveryIntegrationNeedsReview
+  {
+    const { repo, store, branch, task } = fixture()
+    const deps = { store, issueStore: { get: () => undefined }, runner: { mergeTaskToBase: async () => ({ ok: true }) }, output: { record() {} } }
+    const id = task('弃用核对', {})
+    const name = `agentdeck/task-${id}`
+    const head = branch(name, { 'a.txt': 'dismiss aggregate\n' })
+    store.update(id, { integration: { branch: name, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [name], retryHeads: { [name]: head } }, deliveryIntegrationNeedsReview: true })
+    const res = await api.dismissIntegration(deps, repo, { taskId: id, branch: name })
+    assert.equal(res.ok, true, JSON.stringify(res.error ?? res))
+    assert.equal(store.get(id).integration?.mode, 'dismissed')
+    assert.equal(store.get(id).deliveryIntegrationNeedsReview, undefined, '弃用清空最后来源后同步清除人工核对标记')
+
+    const id2 = task('部分弃用', {})
+    const name2 = `agentdeck/task-${id2}`
+    store.update(id2, { integration: { branch: name2, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [name2, 'agentdeck/other-src'] }, deliveryIntegrationNeedsReview: true })
+    await api.dismissIntegration(deps, repo, { taskId: id2, branch: 'agentdeck/other-src' })
+    assert.equal(store.get(id2).deliveryIntegrationNeedsReview, true, '仍有剩余来源时保留人工核对标记')
+    assert.deepEqual(store.get(id2).integration?.pendingBranches, [name2])
+    console.log('OK 弃用清空最后待处理来源时同步清除 deliveryIntegrationNeedsReview')
+  }
+
+  // 13. 人工成功应用领队集成分支后：sourceHead 确为其提交祖先的隔离转接交付销账为 merged
+  {
+    const { repo, store } = fixture()
+    const leaderId = store.create({ title: '人工合入领队', prompt: 'p', workdir: repo, backend: 'x' }).id
+    store.update(leaderId, { status: 'done', endedAt: Date.now() })
+    const integBr = `agentdeck/task-${leaderId}`
+    git(repo, 'checkout', '-qb', 'agentdeck/child6-src')
+    write(repo, 'c6.txt', 'child6\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'child6 work')
+    const childHead = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'checkout', '-qb', integBr)
+    write(repo, 'agg.txt', 'aggregated\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'aggregate base')
+    git(repo, 'merge', '-q', '--no-ff', '-m', 'aggregate child', 'agentdeck/child6-src')
+    const integHead = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'checkout', '-q', 'main')
+    const makeHandoffChild = (title, sourceHead) => {
+      const made = store.create({ title, prompt: 'p', workdir: repo, backend: 'x', parentTaskId: leaderId })
+      store.update(made.id, { status: 'done', runId: `run-${made.id}` })
+      const childVersion = api.deliveryVersion(store.get(made.id))
+      store.update(made.id, { deliveryHandoff: { ownerTaskId: leaderId, fromTaskId: 'elsewhere', childRunId: `run-${made.id}`, childVersion, transferredAt: Date.now(), state: 'quarantined', sourceHead } })
+      return made.id
+    }
+    const confirmedId = makeHandoffChild('已确认子单', childHead)
+    const uncertainId = makeHandoffChild('存疑子单', 'f'.repeat(40))
+    store.update(leaderId, { integration: { branch: integBr, targetBranch: 'main', mode: 'integration_branch', pendingBranches: [integBr] } })
+    const res = await api.mergeTaskIntegrationToBase({ store, pushTask() {}, note() {} }, leaderId)
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(store.get(confirmedId).deliveryHandoff?.state, 'merged', '确认随集成分支落地的隔离交付销账为 merged')
+    assert.equal(store.get(uncertainId).deliveryHandoff?.state, 'quarantined', '无法确认祖先的保持 quarantined')
+    console.log('OK 人工应用领队集成分支后按提交祖先销账隔离转接交付')
+  }
+
+  // 14. 查询来源分支失败不等于没有改动：来源留在记录里并写明原因，分支不删
+  {
+    const { repo, store, branch, task } = fixture()
+    const id = task('探测失败', { mode: undefined })
+    const source = 'agentdeck/probe-down'
+    branch(source, { 'a.txt': 'probe\n' })
+    const childId = store.create({ title: '子单', prompt: 'p', workdir: repo, backend: 'x', parentTaskId: id }).id
+    store.update(childId, { status: 'done', runId: 'run-probe', worktree: { branch: source, ownerTaskId: childId, path: path.join(repo, 'gone'), repoDir: repo, baseSha: git(repo, 'rev-parse', 'main'), cleanupStatus: 'removed' } })
+    const tracker = new api.RunBaseMergeTracker(id, 'run-l-probe')
+    const merge = () => api.mergeDeliveries({ store, pushTask() {}, note() {} }, tracker, { leaderTaskId: id, expectedLeader: {}, isActive: () => true, items: [{ childId, seq: 1 }] })
+    globalThis.__probeDown = source
+    const [first] = await merge()
+    delete globalThis.__probeDown
+    assert.equal(first.outcome.status, 'failed', JSON.stringify(first))
+    assert.deepEqual(store.get(id).integration?.pendingBranches, [source], '查询失败的来源留在待合入清单')
+    assert.match(store.get(id).integration.note, /probe timed out/)
+    assert.equal(tracker.mergedChildIds.has(childId), false)
+    assert.equal(exists(repo, source), true)
+    const [second] = await merge()
+    assert.equal(second.outcome.status, 'merged', JSON.stringify(second))
+    assert.equal(read(repo, 'a.txt'), 'probe\n')
+    console.log('OK Git 查询失败时保留来源和原因，恢复后可正常合入')
+  }
+
   console.log('MERGE QUEUE SMOKE PASSED')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })

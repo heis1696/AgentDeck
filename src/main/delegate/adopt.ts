@@ -20,7 +20,7 @@ async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: 
   const early = await runner.takeEarlySpawns(taskId, runId)
   if (!active()) {
     state.abandoned = true
-    return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+    return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
   }
   const acceptedKeys = new Set(early.entries.map((entry) => `${entry.call.to}\n${entry.call.prompt}`))
   if (!isMcp) {
@@ -54,7 +54,7 @@ async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: 
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '拒单回灌失败', turn.endReason) : undefined
       if (!checkActive(structuredTurnErr)) {
         state.abandoned = true
-        return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+        return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
       }
       if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '拒单回灌失败', turn.endReason)
       ctx.onFeedbackTurnSent?.(1)
@@ -93,8 +93,6 @@ async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: 
         bailed: true,
         budgetTailHandled: false,
         adoptedCount: 0,
-        hadDelegateIntent: false,
-        hasPendingChildren: false,
         hasRejections: false,
         turnOutput: { response: turn.response, delegationText: turn.delegationText ?? '', scanTexts: [...rt.scanTexts] }
       }
@@ -107,7 +105,7 @@ async function bail(rt: DelegationSessionRuntime, why: string, sourceScanTexts: 
   }
   rt.scanTexts = [...sourceScanTexts]
   rt.finalResponse = sourceResponse
-  return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+  return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
 }
 
 export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentScanTexts: readonly string[], latestResponse: string): Promise<DelegationAdoptResult> {
@@ -118,14 +116,14 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
   rt.finalResponse = latestResponse
   if (!active()) {
     state.abandoned = true
-    return { abandoned: true, bailed: state.bailed, budgetTailHandled: state.budgetTailCollected, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+    return { abandoned: true, bailed: state.bailed, budgetTailHandled: state.budgetTailCollected, adoptedCount: 0, hasRejections: false }
   }
   if (!state.bailed) {
     if (depth >= maxDepth) return bail(rt, `委派层级已达上限（${maxDepth} 层）`, currentScanTexts, latestResponse)
     if (budget <= 0) return bail(rt, '全链委派轮数预算已耗尽', currentScanTexts, latestResponse)
   }
   if (state.bailed) {
-    return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+    return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
   }
   if (state.rounds >= budget) {
     if (!state.budgetTailCollected) {
@@ -133,20 +131,18 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
       const sent = await collectBudgetTail(rt)
       if (!active()) {
         state.abandoned = true
-        return { abandoned: true, bailed: false, budgetTailHandled: true, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+        return { abandoned: true, bailed: false, budgetTailHandled: true, adoptedCount: 0, hasRejections: false }
       }
       return {
         abandoned: false,
         bailed: false,
         budgetTailHandled: true,
         adoptedCount: 0,
-        hadDelegateIntent: false,
-        hasPendingChildren: state.pendingChildren.size > 0,
         hasRejections: false,
         ...(sent ? { turnOutput: { response: rt.finalResponse, delegationText: rt.scanTexts[0] ?? '', scanTexts: [...rt.scanTexts] } } : {})
       }
     }
-    return { abandoned: false, bailed: false, budgetTailHandled: true, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+    return { abandoned: false, bailed: false, budgetTailHandled: true, adoptedCount: 0, hasRejections: false }
   }
 
   const calls = isMcp ? [] : parseDelegatesMerged(...rt.scanTexts)
@@ -154,7 +150,7 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
   const early = await runner.takeEarlySpawns(taskId, runId)
   if (!active()) {
     state.abandoned = true
-    return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+    return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
   }
   const fresh = calls.filter((c) => !early.seenKeys.has(`${c.to}\n${c.prompt}`))
   if (!isMcp) {
@@ -174,8 +170,6 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
       bailed: false,
       budgetTailHandled: false,
       adoptedCount: 0,
-      hadDelegateIntent: false,
-      hasPendingChildren: state.pendingChildren.size > 0,
       hasRejections: pendingRejections().length > 0
     }
   }
@@ -209,7 +203,7 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
       }
       if (!active()) {
         state.abandoned = true
-        return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: true, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+        return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
       }
       if (child) {
         roundChildren.set(child.id, call)
@@ -235,8 +229,6 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
       bailed: false,
       budgetTailHandled: false,
       adoptedCount: 0,
-      hadDelegateIntent: true,
-      hasPendingChildren: state.pendingChildren.size > 0,
       hasRejections: pendingRejections().length > 0
     }
   }
@@ -261,8 +253,6 @@ export async function adoptDelegationTurn(rt: DelegationSessionRuntime, currentS
     bailed: false,
     budgetTailHandled: false,
     adoptedCount: childIds.length,
-    hadDelegateIntent: true,
-    hasPendingChildren: state.pendingChildren.size > 0,
     hasRejections: pendingRejections().length > 0
   }
 }

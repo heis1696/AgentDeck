@@ -2,7 +2,7 @@
 // 严格纯 Node 模块（仅 node:fs / node:path + type-only imports），绝不反向运行时 import runner/delegate/git/electron。
 import fs from 'node:fs'
 import path from 'node:path'
-import type { FeedbackBoundaryChannel, ThinkingLevel } from '../../shared/types'
+import type { ThinkingLevel } from '../../shared/types'
 import type { DispatchRecoveryMode } from '../../shared/dispatch-identity'
 import type { BorrowCall } from '../../shared/borrow'
 import type { RelayConclusionInput } from '../../shared/family'
@@ -75,19 +75,6 @@ export interface FeedbackNotice {
   readonly pending?: boolean
   readonly groupId?: string
   readonly round?: number
-}
-
-export interface FeedbackBatch {
-  readonly feedbackId: string
-  readonly channel: FeedbackBoundaryChannel
-  readonly reports: readonly FeedbackReport[]
-  readonly notices?: readonly FeedbackNotice[]
-  readonly header?: string
-  readonly intro?: string
-  readonly nextStep?: string
-  readonly anchor?: string
-  readonly familyNotesDelta?: string
-  readonly boundaryText: string
 }
 
 export interface FeedbackDeliveryResult {

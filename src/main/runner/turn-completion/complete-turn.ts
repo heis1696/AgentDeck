@@ -98,7 +98,7 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
     absorbPromptActions: (scanTexts, currentFinal) => absorbPromptActions(ports.promptActions, frame, state, scanTexts, currentFinal),
     adoptDelegation: async (scanTexts, latestResponse) => {
       if (!state.delegationSession) {
-        return { abandoned: false, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+        return { abandoned: false, bailed: false, budgetTailHandled: false, adoptedCount: 0, hasRejections: false }
       }
       return state.delegationSession.adoptTurn(scanTexts, latestResponse)
     },

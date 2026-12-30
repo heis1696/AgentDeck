@@ -22,7 +22,6 @@ export const FEEDBACK_FAMILY_NOTES_MAX_CP = 4_000
 /** 非派单超界节选默认总预算（前 400 + 后 200 = 600 码点） */
 export const FEEDBACK_PREVIEW_MAX_CP = 600
 export const FEEDBACK_PREVIEW_HEAD_CP = 400
-export const FEEDBACK_PREVIEW_TAIL_CP = 200
 
 /** 四类通道差异化单条全文内联上限（码点） */
 export const FEEDBACK_INLINE_MAX_CP: Readonly<Record<FeedbackReportKind, number>> = {

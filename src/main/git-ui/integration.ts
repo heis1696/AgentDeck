@@ -950,7 +950,11 @@ export async function dismissIntegration(
       }
     }
     if (deps.store.update) {
-      deps.store.update(task.id, { integration: nextIntegration })
+      // 弃用或标记已人工同步清空最后一个待处理来源时，同步清除转接交付的人工核对标记，不挡下一次接力
+      deps.store.update(task.id, {
+        integration: nextIntegration,
+        ...(nextPending.length === 0 && task.deliveryIntegrationNeedsReview === true ? { deliveryIntegrationNeedsReview: undefined } : {})
+      })
       updatedTaskIds.push(task.id)
     }
     deps.runner.pushTask?.(task.id)

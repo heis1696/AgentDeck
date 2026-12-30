@@ -13,7 +13,8 @@ import type { McpRunBinding } from '../../mcp-delegation-server'
 import { buildChildFollowUpPrompt } from '../../prompts'
 import type { TaskExpectation, TaskStore } from '../../store'
 import { reclaimWithAudit, returnWorktree, type WorktreeSessionHost } from '../../worktree-return'
-import { clearReviewSources } from '../../delivery-merge'
+import { childSources, clearReviewSources, forgetReview } from '../../delivery-merge'
+import type { RunBaseMergeTracker } from '../../merge-tracker'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { McpBindingContext, McpHostContext } from './context'
 
@@ -26,6 +27,8 @@ export interface FollowUpPorts {
   readonly monitorManager: MonitorManager
   /** 回收重开工作树前释放后端会话 */
   readonly sessionHost: WorktreeSessionHost
+  /** 本次运行的合入追踪（尚无则 undefined）：追问撤回旧结论时用它清掉按旧 SHA 自动重试的记录 */
+  readonly mergeTracker?: () => RunBaseMergeTracker | undefined
   isCurrentRun(claim: RunClaim): boolean
   readonly getTeam: (() => AgentLike[]) | null
   note(taskId: string, text: string, expected?: TaskExpectation): void
@@ -50,6 +53,17 @@ export interface FollowUpPorts {
     dispatch?: { to: string; prompt: string },
     origin?: { runId?: string; expected?: TaskExpectation }
   ): void
+}
+
+/** 追问撤回后，去掉领队待合入清单里仍指向该子单来源的旧 SHA（pendingBranches 保留供核对） */
+function dropLeaderRetryHeads(store: FollowUpPorts['store'], leaderTaskId: string, child: Task, expected: TaskExpectation): void {
+  const leader = store.get(leaderTaskId)
+  const retryHeads = leader?.integration?.retryHeads
+  if (!leader?.integration || !retryHeads) return
+  const sources = new Set(childSources(child, leaderTaskId, 0))
+  const kept = Object.entries(retryHeads).filter(([branch]) => !sources.has(branch))
+  if (kept.length === Object.keys(retryHeads).length) return
+  store.updateIf(leaderTaskId, expected, { integration: { ...leader.integration, retryHeads: Object.fromEntries(kept) } })
 }
 
 export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPorts): Pick<McpRunBinding, 'followupWorker'> {
@@ -111,6 +125,13 @@ export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPo
       }
       // 要求返工即撤回原先的通过，中断后不再自动合入旧改动
       clearReviewSources(ports.store, [child.id])
+      // 提前合入留在领队 integration 的 retryHeads 一并撤回（pendingBranches 保留供核对），
+      // 并清本次运行的合入追踪，避免待合入队列同回合按旧 SHA 写回；已聚合进领队集成分支的内容不在此列
+      const tracker = ports.mergeTracker?.()
+      if (!tracker?.aggregatedChildIds.has(child.id)) {
+        dropLeaderRetryHeads(ports.store, taskId, child, expected)
+        if (tracker) forgetReview(tracker, taskId, child)
+      }
       const followupRejectKey = `${workerName}\n${call.prompt}`
       // 异步启动（重开工作树 + followUp）：与 dispatchWorker 同款快答窗口，防大仓检出撞 MCP 超时
       const started: Promise<
