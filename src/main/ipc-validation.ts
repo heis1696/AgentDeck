@@ -4,7 +4,7 @@ import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInp
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
-import { LAST_OPEN_ISSUE_MAX_ID_CHARS, LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS, LAST_OPEN_ISSUE_MAX_TITLE_CHARS, LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS, type LastOpenIssueInput, type LastOpenIssueKind } from '../shared/last-open-issue'
+import { LAST_OPEN_ISSUE_MAX_ID_CHARS, LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS, LAST_OPEN_ISSUE_MAX_TITLE_CHARS, LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS, type LastOpenIssueInput, type LastOpenIssueKind, type LastOpenIssueMutationInput } from '../shared/last-open-issue'
 import { PREDICTION_AGENT_ID } from '../shared/composer-prediction'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
@@ -945,8 +945,15 @@ function boundedLastOpenString(value: unknown, label: string, max: number, requi
   return trimmed
 }
 
-export function parseLastOpenIssueInput(value: unknown): LastOpenIssueInput {
+export function parseLastOpenIssueInput(value: unknown): LastOpenIssueMutationInput {
   const input = record(value, '上次打开的 Issue 参数')
+  // 删除单条分支：只允许 removeTargetId 一个字段，不接受其余记录字段（防止误删+upsert 歧义）
+  if (input.removeTargetId !== undefined) {
+    assertKeys(input, ['removeTargetId'], '上次打开的 Issue 删除参数')
+    const removeTargetId = boundedLastOpenString(input.removeTargetId, 'removeTargetId', LAST_OPEN_ISSUE_MAX_ID_CHARS, true)
+    if (!removeTargetId) throw new Error('removeTargetId 不能为空')
+    return { removeTargetId }
+  }
   assertKeys(input, ['targetId', 'kind', 'taskId', 'issueId', 'issueIdentifier', 'meetingId', 'title', 'workdir', 'openedAt'], '上次打开的 Issue 参数')
   const targetId = boundedLastOpenString(input.targetId, 'targetId', LAST_OPEN_ISSUE_MAX_ID_CHARS, true)
   if (typeof input.kind !== 'string' || !lastOpenIssueKinds.has(input.kind as LastOpenIssueKind)) {

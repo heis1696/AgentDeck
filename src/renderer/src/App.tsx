@@ -32,8 +32,9 @@ import {
   buildLastOpenIssueInput,
   clearLastOpenIssueRecord,
   lastOpenIssueSignature,
-  loadLastOpenIssueRecord,
-  resolveLastOpenIssueCandidate,
+  loadLastOpenIssueRecords,
+  removeLastOpenIssueRecord,
+  resolveLastOpenIssueCandidates,
   saveLastOpenIssueRecord,
   type LastOpenIssueRecord
 } from './components/LastIssueRestoreNotice'
@@ -480,7 +481,7 @@ export function App() {
     openSettings('updates')
   }
 
-  const [savedLastOpen, setSavedLastOpen] = useState<LastOpenIssueRecord | null>(null)
+  const [savedLastOpen, setSavedLastOpen] = useState<LastOpenIssueRecord[] | null>(null)
   const [hasOpenedIssue, setHasOpenedIssue] = useState(false)
   const [restoreDismissed, setRestoreDismissed] = useState(false)
   const openedInSessionRef = useRef(false)
@@ -488,12 +489,17 @@ export function App() {
   const lastPersistedSigRef = useRef<string | null>(null)
   const inFlightPersistSigRef = useRef<string | null>(null)
   const persistSeqRef = useRef(0)
+  /** 恢复浮窗触发的打开尚未被写盘 effect 消费：紧接着的那次激活页切换不关闭浮窗。
+   *  按「标记」而非目标 id 判定——子任务会路由到根页签、接力后继会改写 id，激活页未必等于 openTargetId */
+  const restoreOpenPendingRef = useRef(false)
+  /** 正在摘除的失效记录 targetId：保证同一时刻只有一条删除请求在途 */
+  const removalInFlightRef = useRef<string | null>(null)
 
   useEffect(() => {
     let mounted = true
-    void loadLastOpenIssueRecord(bridge?.issues).then((record) => {
+    void loadLastOpenIssueRecords(bridge?.issues).then((records) => {
       if (!mounted || openedInSessionRef.current) return
-      setSavedLastOpen(record)
+      setSavedLastOpen(records)
     })
     return () => {
       mounted = false
@@ -512,6 +518,10 @@ export function App() {
     setHasOpenedIssue(true)
     if (openSessionRef.current?.activeId !== activeId) {
       openSessionRef.current = { activeId, openedAt: Date.now() }
+      // 切换到新目标即关闭恢复浮窗；由浮窗触发的打开除外，浮窗保留给其余候选继续逐条恢复
+      const viaRestore = restoreOpenPendingRef.current
+      restoreOpenPendingRef.current = false
+      if (!viaRestore) setRestoreDismissed(true)
     }
     const input = buildLastOpenIssueInput(activeId, {
       tasks,
@@ -534,7 +544,7 @@ export function App() {
 
   const lastOpenResolution = useMemo(
     () =>
-      resolveLastOpenIssueCandidate(savedLastOpen, {
+      resolveLastOpenIssueCandidates(savedLastOpen, {
         tasks,
         issues,
         meetings,
@@ -549,24 +559,79 @@ export function App() {
   )
 
   useEffect(() => {
-    if (savedLastOpen !== null && !hasOpenedIssue && lastOpenResolution.status === 'missing') {
+    // 会话中已打开过 Issue 时不清理；以同步 ref 为准，堵住「同一提交里刚手开、state 尚未提交」时误发 clear 的窗口
+    if (savedLastOpen === null || hasOpenedIssue || openedInSessionRef.current) return
+    // 已有单条删除在途（StrictMode 双触发、依赖抖动）时不发任何清理请求，等它落地后由下一次 effect 重新判定：
+    // 否则目录刷新把唯一有效候选也判失效时，clear 会抢在单条删除之前发出
+    if (removalInFlightRef.current) return
+    if (lastOpenResolution.status === 'missing') {
       void clearLastOpenIssueRecord(bridge?.issues)
       setSavedLastOpen(null)
+      return
     }
-  }, [savedLastOpen, hasOpenedIssue, lastOpenResolution.status])
+    if (lastOpenResolution.status !== 'ready') return
+    // 部分记录已失效：每次只摘一条，请求落地、状态更新后本 effect 自然接力下一条（串行、不重发）。
+    // 不采纳 IPC 返回值——删除失败时它可能是 null 或未变的旧列表，会把仍有效的候选一起藏掉；
+    // 本地列表总是剔除该条（幂等），磁盘上的残留留给下次启动再清。
+    const targetId = lastOpenResolution.missingTargets[0]
+    if (!targetId) return
+    removalInFlightRef.current = targetId
+    void removeLastOpenIssueRecord(targetId, bridge?.issues).then(() => {
+      removalInFlightRef.current = null
+      setSavedLastOpen((prev) => (prev ? prev.filter((item) => item.targetId !== targetId) : prev))
+    })
+  }, [savedLastOpen, hasOpenedIssue, lastOpenResolution])
 
-  const showLastIssueRestore = !hasOpenedIssue && !restoreDismissed && lastOpenResolution.status === 'ready'
-  const restoreLastIssue = () => {
+  const lastOpenCandidates = lastOpenResolution.status === 'ready' ? lastOpenResolution.candidates : []
+  const showLastIssueRestore = !restoreDismissed && lastOpenResolution.status === 'ready' && lastOpenCandidates.length > 0
+  /** 接力前驱等来源记录解析到别的目标后已被取代：从磁盘与降级副本摘除，不再占着最近 N 条的名额 */
+  const pruneSupersededRecords = (candidate: { openTargetId: string; sourceTargetIds?: string[] }) => {
+    for (const sourceId of candidate.sourceTargetIds ?? []) {
+      if (sourceId !== candidate.openTargetId) void removeLastOpenIssueRecord(sourceId, bridge?.issues)
+    }
+  }
+  const restoreLastIssue = (targetId?: string) => {
+    if (lastOpenResolution.status !== 'ready') return
+    const target = targetId
+      ? lastOpenResolution.candidates.find((candidate) => candidate.openTargetId === targetId)
+      : lastOpenResolution.candidates[0]
+    if (!target) return
+    pruneSupersededRecords(target)
+    if (lastOpenResolution.candidates.length > 1) {
+      // 多条模式：只从本轮候选里摘掉本行（含解析到同一目标的全部来源记录），浮窗保留给其余候选继续逐条恢复
+      const removed = new Set(target.sourceTargetIds ?? [target.openTargetId])
+      const activeBefore = ui.getState().activeId
+      restoreOpenPendingRef.current = true
+      setSavedLastOpen((prev) => (prev ? prev.filter((item) => !removed.has(item.targetId)) : prev))
+      openTask(target.openTargetId)
+      // 同步导航没有改变激活页（如目标就在当前根页签的 dock 内）时没有可豁免的切换，立即回收标记，
+      // 免得豁免到之后的一次手动打开
+      if (ui.getState().activeId === activeBefore) restoreOpenPendingRef.current = false
+    } else {
+      setRestoreDismissed(true)
+      openTask(target.openTargetId)
+    }
+  }
+  const restoreAllLastIssues = () => {
     if (lastOpenResolution.status !== 'ready') return
     setRestoreDismissed(true)
-    openTask(lastOpenResolution.candidate.openTargetId)
+    // 按打开时间升序（旧→新）依次打开成页签：页签按时间顺序排列，最新一条最后打开并成为激活页——
+    // 落盘 effect 随后只给它盖新时间戳，历史顺序保持不变（降序打开会让最旧一条跳到首位）
+    for (const candidate of [...lastOpenResolution.candidates].reverse()) {
+      pruneSupersededRecords(candidate)
+      try {
+        openTask(candidate.openTargetId)
+      } catch {
+        // 单条导航失败不阻断其余候选
+      }
+    }
   }
   const dismissLastIssueRestore = () => {
     setRestoreDismissed(true)
   }
 
   return <div className="app" data-view={view} data-platform={platform}>
-    <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showLastIssueRestore && lastOpenResolution.status === 'ready' && <LastIssueRestoreNotice candidate={lastOpenResolution.candidate} onRestore={restoreLastIssue} onDismiss={dismissLastIssueRestore} />}{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
+    <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showLastIssueRestore && <LastIssueRestoreNotice candidates={lastOpenCandidates} onRestore={restoreLastIssue} onRestoreAll={restoreAllLastIssues} onDismiss={dismissLastIssueRestore} />}{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <QuickCreateModal
       open={quickCreateOpen}
       onClose={() => ui.quickCreate.close()}

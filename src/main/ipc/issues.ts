@@ -11,7 +11,7 @@ import { findHandoffSuccessor, taskIdentity } from '../handoff'
 import { buildGoalTransferPrompt, buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTask, resolveTransferTitle } from '../transfer'
 import { deriveForkTitle, resolveForkMode } from '../fork'
 import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer, parseLastOpenIssueInput } from '../ipc-validation'
-import { clearLastOpenIssue, loadLastOpenIssue, saveLastOpenIssue } from '../last-open-issue'
+import { clearLastOpenIssue, loadLastOpenIssue, removeLastOpenIssue, saveLastOpenIssue } from '../last-open-issue'
 import { assertOrdinaryTaskAgent, ordinaryTaskAgentError } from '../ordinary-task-agent'
 import type { IpcContext } from './context'
 
@@ -329,6 +329,11 @@ export function registerIssueIpc(ctx: IpcContext) {
   })
   const lastOpenDir = () => ctx.userDataDir ?? electron.app.getPath('userData')
   ipcMain.handle('issues:last-open-get', () => loadLastOpenIssue(lastOpenDir()))
-  ipcMain.handle('issues:last-open-set', (_e, input: unknown) => saveLastOpenIssue(lastOpenDir(), parseLastOpenIssueInput(input)))
+  ipcMain.handle('issues:last-open-set', (_e, input: unknown) => {
+    const parsed = parseLastOpenIssueInput(input)
+    // removeTargetId 分支：按 targetId 摘除单条（渲染层清理已失效记录）；否则单条 upsert 进列表
+    if ('removeTargetId' in parsed) return removeLastOpenIssue(lastOpenDir(), parsed.removeTargetId)
+    return saveLastOpenIssue(lastOpenDir(), parsed)
+  })
   ipcMain.handle('issues:last-open-clear', () => ({ ok: clearLastOpenIssue(lastOpenDir()) }))
 }

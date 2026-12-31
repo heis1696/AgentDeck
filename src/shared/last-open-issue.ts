@@ -32,10 +32,26 @@ export type LastOpenIssueInput = Omit<LastOpenIssueRecord, 'openedAt'> & {
   openedAt?: number
 }
 
+/** 删除单条记录的入参：按 targetId 从列表中摘除（渲染层清理已失效记录用） */
+export interface LastOpenIssueRemoveInput {
+  removeTargetId: string
+}
+
+/** issues:last-open-set 的入参联合：单条 upsert 或按 targetId 删除（两族字段互斥，
+ *  { targetId, kind, title, removeTargetId } 这类混合对象编译期报错，运行时由
+ *  parseLastOpenIssueInput 拒收）。
+ *  never 标记放在删除分支而非记录分支：`'removeTargetId' in x` 窄化要求记录分支
+ *  不声明该键（src/main/ipc/issues.ts 依赖此窄化把 removeTargetId 收窄为 string）。 */
+export type LastOpenIssueMutationInput =
+  | LastOpenIssueInput
+  | (LastOpenIssueRemoveInput & { [K in keyof LastOpenIssueInput]?: never })
+
 export const LAST_OPEN_ISSUE_MAX_ID_CHARS = 200
 export const LAST_OPEN_ISSUE_MAX_TITLE_CHARS = 300
 export const LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS = 1000
 export const LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS = 64
+/** 列表最多保留的最近打开记录数 */
+export const LAST_OPEN_ISSUE_MAX_RECORDS = 5
 
 /** 身份字段严格校验：超长直接拒绝，绝不截断以免与另一目标碰撞 */
 function strictOptionalId(value: unknown, maxLen: number): { ok: true; value?: string } | { ok: false } {
@@ -112,4 +128,46 @@ export function normalizeLastOpenIssueRecord(
     ...(workdir ? { workdir } : {}),
     openedAt
   }
+}
+
+/**
+ * 把反序列化的落盘内容归一成最近打开记录列表（新格式 {version:2,records:[...]}、
+ * 裸数组、或旧版单条记录对象均兼容）；带 version/records 容器字段但非合法 v2 的
+ * 未知版本对象一律返回 null，不回退旧单条解析。逐条走 normalizeLastOpenIssueRecord，
+ * 非法条目丢弃；按 targetId 去重（openedAt 最新获胜、同时戳保留先入者——写入侧把
+ * 新记录放合并序列首位，同毫秒 upsert 时新快照覆盖旧快照）、openedAt 降序、截断至
+ * LAST_OPEN_ISSUE_MAX_RECORDS；全部非法/为空返回 null。
+ */
+export function normalizeLastOpenIssueRecords(
+  raw: unknown,
+  defaultOpenedAt?: number
+): LastOpenIssueRecord[] | null {
+  let items: unknown[]
+  if (Array.isArray(raw)) {
+    items = raw
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    if (obj.version === undefined && obj.records === undefined) {
+      // 不带容器字段的纯对象：旧版单条记录
+      items = [raw]
+    } else if (obj.version === 2 && Array.isArray(obj.records)) {
+      items = obj.records
+    } else {
+      // 带 version/records 容器字段但非合法 v2（未知版本）：拒绝按旧单条解析
+      return null
+    }
+  } else {
+    return null
+  }
+  const byTarget = new Map<string, LastOpenIssueRecord>()
+  for (const item of items) {
+    const record = normalizeLastOpenIssueRecord(item, defaultOpenedAt)
+    if (!record) continue
+    const existing = byTarget.get(record.targetId)
+    if (!existing || record.openedAt > existing.openedAt) byTarget.set(record.targetId, record)
+  }
+  const records = [...byTarget.values()]
+    .sort((a, b) => b.openedAt - a.openedAt)
+    .slice(0, LAST_OPEN_ISSUE_MAX_RECORDS)
+  return records.length > 0 ? records : null
 }

@@ -21,8 +21,8 @@ import type {
 import type { InnerCouncilRecord } from './inner-council'
 import type { ConsultConfirmResolution, ConsultRecord, PendingConsultBatch } from './consult'
 import type { BorrowApprovalResolution, BorrowRecord, PendingBorrowBatch } from './borrow'
-import type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueRecord } from './last-open-issue'
-export type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueRecord } from './last-open-issue'
+import type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueMutationInput, LastOpenIssueRecord } from './last-open-issue'
+export type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueMutationInput, LastOpenIssueRecord } from './last-open-issue'
 import type {
   FamilyNoteAddInput,
   FamilyNoteDeleteInput,
@@ -701,10 +701,10 @@ export interface AgentDeckApi {
     transferPreview?: (sourceTaskId: string) => Promise<IssueTransferPreview>
     transfer?: (input: IssueTransferInput) => Promise<IssueTransferResult>
     addComment: (id: string, content: string) => Promise<Comment | null>
-    /** 读取上次打开的 Issue 持久化记录（userData/last-open-issue.json；Optional 兼容旧 preload） */
-    getLastOpen?: () => Promise<LastOpenIssueRecord | null>
-    /** 立即原子落盘上次打开的 Issue（任意退出/强杀/崩溃后可恢复；Optional 兼容旧 preload） */
-    setLastOpen?: (record: LastOpenIssueInput) => Promise<LastOpenIssueRecord | null>
+    /** 读取上次打开的 Issue 持久化记录列表（openedAt 降序，≤5 条；userData/last-open-issue.json；Optional 兼容旧 preload） */
+    getLastOpen?: () => Promise<LastOpenIssueRecord[] | null>
+    /** 立即原子落盘：单条 upsert 进列表或按 removeTargetId 删除单条（任意退出/强杀/崩溃后可恢复；返回更新后列表；Optional 兼容旧 preload） */
+    setLastOpen?: (record: LastOpenIssueMutationInput) => Promise<LastOpenIssueRecord[] | null>
     /** 清除已失效的上次打开记录（Optional 兼容旧 preload） */
     clearLastOpen?: () => Promise<{ ok: boolean }>
     onUpdated: (cb: (payload: IssueUpdate) => void) => () => void

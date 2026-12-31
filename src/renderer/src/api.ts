@@ -769,12 +769,12 @@ export function gitUiUnsupported<T>(): import('../../shared/git-ui').GitUiResult
 }
 
 /** 上次打开的 Issue（issues:last-open-*）：兼容热更期旧 preload 缺方法场景 */
-export type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueRecord } from '../../shared/contracts'
-export function issueGetLastOpen(): Promise<import('../../shared/contracts').LastOpenIssueRecord | null> {
+export type { LastOpenIssueInput, LastOpenIssueKind, LastOpenIssueMutationInput, LastOpenIssueRecord } from '../../shared/contracts'
+export function issueGetLastOpen(): Promise<import('../../shared/contracts').LastOpenIssueRecord[] | null> {
   const fn = bridge?.issues?.getLastOpen
   return typeof fn === 'function' ? fn() : Promise.resolve(null)
 }
-export function issueSetLastOpen(record: import('../../shared/contracts').LastOpenIssueInput): Promise<import('../../shared/contracts').LastOpenIssueRecord | null> {
+export function issueSetLastOpen(record: import('../../shared/contracts').LastOpenIssueMutationInput): Promise<import('../../shared/contracts').LastOpenIssueRecord[] | null> {
   const fn = bridge?.issues?.setLastOpen
   return typeof fn === 'function' ? fn(record) : Promise.resolve(null)
 }

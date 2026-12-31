@@ -67,6 +67,19 @@
   text-overflow: ellipsis;
 }
 
+.lir-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .lir-head-right {
   display: inline-flex;
   align-items: center;
@@ -179,6 +192,61 @@
   padding-left: 16px;
   font-size: var(--text-micro);
   color: var(--text-dim);
+}
+
+/* 多条候选：逐行可点，整行即「打开该 Issue」 */
+.lir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-height: 42vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.lir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.lir-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.lir-row .lir-dot {
+  margin-top: 0;
+}
+
+.lir-row-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-label);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lir-row .lir-workspace {
+  max-width: 96px;
 }
 
 .lir-id {
@@ -343,7 +411,8 @@
 @media (prefers-reduced-motion: reduce) {
   .last-issue-restore-notice,
   .lir-close,
-  .lir-btn {
+  .lir-btn,
+  .lir-row {
     animation: none;
     transition: none;
   }
@@ -351,7 +420,8 @@
 
 :root[data-effects='calm'] .last-issue-restore-notice,
 :root[data-effects='calm'] .lir-close,
-:root[data-effects='calm'] .lir-btn {
+:root[data-effects='calm'] .lir-btn,
+:root[data-effects='calm'] .lir-row {
   animation: none;
   transition: none;
 }
