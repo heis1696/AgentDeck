@@ -51,13 +51,14 @@ interface RepositoryProps {
   api: GitUiBridge
   location: GitOpenTarget
   repos: GitRepoSummaryItem[]
+  reposLoading?: boolean
   choice: GitActions['choice']
   onRepo: (dir: string, mode?: GitOpenTarget['mode']) => void
   onOpenTask: (id: string) => void
   refreshRepos: () => void
 }
 
-export function Repository({ active, api, location, repos, choice, onRepo, onProbe, tasks, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
+export function Repository({ active, api, location, repos, reposLoading, choice, onRepo, onProbe, tasks, onOpenTask, refreshRepos, addRepo, failure, dismiss }: RepositoryProps) {
   const { dir } = location
   const dirKey = sharedPathKey(dir)
   const repository = useRepositoryState(active)
@@ -127,7 +128,7 @@ export function Repository({ active, api, location, repos, choice, onRepo, onPro
   })
 
   return <div ref={shell} className="gw gw-shell" aria-label="Git 工作台" data-compact={compact}>
-    <TopBar showNavigation={showNavigation} busy={busy} toggleSidebar={toggleSidebar} dir={dir} onRepo={onRepo} repos={repos} status={status}
+    <TopBar showNavigation={showNavigation} busy={busy} toggleSidebar={toggleSidebar} dir={dir} onRepo={onRepo} repos={overviewRepos} reposLoading={reposLoading} status={status}
       {...(supportsWorktrees && { openWorktrees: () => setWorktreesOpen(true), worktreeCount: worktreeCount ?? undefined })}
       openBranchQuickMenu={openBranchQuickMenu} pullMode={pullMode} autoResolveConflict={autoResolveConflict} disabled={disabled} sync={sync}
       openSyncMenu={openSyncMenu} mergeDisabled={mergeDisabled} openMerge={openMerge} commands={commands} refs={refs} openStashMenu={openStashMenu}

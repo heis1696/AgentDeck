@@ -600,6 +600,13 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
   await render(GitWorkbenchView, view)
   assert.equal(order[0], repo, '首次无记忆应优先查询当前目录状态')
   assert.equal(window.localStorage.getItem(key), null, '探测成功前不得写选择记忆')
+  assert.equal(query('.gw-repo-select').dataset.repoDir, repo, '初始化时触发器应绑定当前目录')
+  assert.equal(query('.gw-repo-select .gw-repo-name').textContent, 'fast', '初始化未返回仓库列表前应直接显示工作区名而非完整路径')
+  await click(query('.gw-repo-select'))
+  assert.ok(query('.gw-repo-popover', document), '点击仓库选择器应展开自定义浮层')
+  assert.match(query('.gw-repo-popover', document).textContent, /正在扫描其他本地仓库/, '列表未返回时应在浮层内提示扫描中')
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+  assert.ok(!query('.gw-repo-popover', document), '按 Escape 应关闭仓库浮层')
   await render(GitWorkbenchView, { ...view, active: false })
   await render(GitWorkbenchView, view)
   await click(button(/^刷新$/, query('.gw-topbar')))
@@ -642,7 +649,8 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
   await list.release(await original.repos(['/late', repo]))
   await branches.release(ok(refs))
   assert.ok(!query('.gw-review-link'), '迟到摘要不能覆盖完整审查')
-  assert.equal(query('.gw-repo-select').value, repo, '迟到的列表不能抢当前选择')
+  assert.equal(query('.gw-repo-select').dataset.repoDir, repo, '迟到的列表不能抢当前选择')
+  assert.equal(query('.gw-repo-select .gw-repo-name').textContent, 'fast', '列表返回后仓库展示名与初始化一致、无跳变')
   await act(async () => app.render(null))
 
   // 记忆目录已失效，随后收到旧锁快照。相同矛盾只复核一次，仍报锁时继续保护。
@@ -1261,7 +1269,8 @@ assert.deepEqual(added, ['/picked-repo'])
 await waitFor(() => last('status') === '/picked-repo', '选中新增仓库')
 await waitFor(() => last('repos')?.includes('/picked-repo'), '记住新增仓库')
 assert.ok(last('repos').includes(dir))
-assert.equal(findText('select', /选择仓库/, host).value, '/picked-repo')
+assert.equal(query('.gw-repo-select').dataset.repoDir, '/picked-repo')
+assert.equal(query('.gw-repo-select .gw-repo-name').textContent, 'picked-repo')
 
 status = dirty
 const originalRect = window.HTMLElement.prototype.getBoundingClientRect
@@ -2099,7 +2108,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await waitFor(() => !!query('.gw-progress-bar'), '拉取期间显示操作进度条')
   assert.match(query('.gw-progress-bar').textContent, /正在拉取远端更新/)
   assert.match(query('.gw-progress-bar').textContent, /已锁定/)
-  assert.equal(findText('select', /选择仓库/, host).disabled, true, '拉取中应禁用仓库切换下拉')
+  assert.equal(query('.gw-repo-select').disabled, true, '拉取中应禁用仓库切换下拉')
   assert.equal(button(/^添加仓库$/, query('.gw-topbar')).disabled, true, '拉取中应禁用添加仓库')
   assert.equal(syncMoreBtn().disabled, true, '拉取中应禁用同步选项')
   assert.equal(button(/^拉取$/, query('.gw-topbar')).disabled, true, '拉取中应禁用拉取')
@@ -2311,14 +2320,23 @@ assert.deepEqual(added, ['/picked-repo'])
 
   const windowsRepo = 'C:\\Projects\\agentdeck-repo'
   await open({ dir: windowsRepo, mode: 'working-tree' })
-  await waitFor(() => findText('select', /选择仓库/, host).value === windowsRepo, 'Windows 仓库')
+  await waitFor(() => query('.gw-repo-select')?.dataset.repoDir === windowsRepo, 'Windows 仓库')
+  assert.equal(query('.gw-repo-select .gw-repo-name').textContent, 'agentdeck-repo', 'Windows 仓库应显示工作区名而非完整路径')
+  assert.equal(query('.gw-repo-select .gw-repo-path-hint').textContent, '…\\Projects', 'Windows 仓库应显示极简父路径提示')
   await context(firstFile())
   await click(menuItem(/复制绝对路径/))
   assert.equal(await navigator.clipboard.readText(), `${windowsRepo}\\src\\a.txt`)
 
   const selectedRepoKey = 'agentdeck:git-workbench:selected-repo'
   const addedReposKey = 'agentdeck:git-workbench:added-repos'
-  const selectedRepo = () => findText('select', /选择仓库/, host)
+  const selectedRepoDir = () => query('.gw-repo-select')?.dataset.repoDir
+  const repoPickerOption = targetDir => all('.gw-repo-popover [role=menuitemradio]', document).find(node => node.dataset.repoDir === targetDir)
+  async function chooseRepo(targetDir) {
+    if (!query('.gw-repo-popover', document)) await click(query('.gw-repo-select'))
+    await waitFor(() => !!repoPickerOption(targetDir), `仓库下拉应包含 ${targetDir}`)
+    await click(repoPickerOption(targetDir))
+    assert.ok(!query('.gw-repo-popover', document), '选择仓库后应自动关闭浮层')
+  }
   const storedRepo = () => {
     const value = window.localStorage.getItem(selectedRepoKey)
     try { return JSON.parse(value) } catch { return value }
@@ -2329,7 +2347,7 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(ui.getState().gitTarget?.dir, dir)
   pickedDir = repoB
   await click(button(/添加/))
-  await waitFor(() => selectedRepo().value === repoB && last('status') === repoB, '添加并选中仓库 B')
+  await waitFor(() => selectedRepoDir() === repoB && last('status') === repoB, '添加并选中仓库 B')
   await waitFor(() => storedRepo() === repoB, '持久化所选仓库')
   const storedAddedRepos = JSON.parse(window.localStorage.getItem(addedReposKey) || 'null')
   assert.ok(Array.isArray(storedAddedRepos) && storedAddedRepos.includes(repoB), '持久化添加的仓库列表')
@@ -2337,22 +2355,23 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(ui.getState().gitTarget?.dir, dir, '旧定向目标仍指向仓库 A')
   await click(tab(/提交历史/))
   await remountWorkbench()
-  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交历史/)), '普通重挂载恢复仓库 B 与图谱模式')
+  await waitFor(() => selectedRepoDir() === repoB && selectedTab(tab(/提交历史/)), '普通重挂载恢复仓库 B 与图谱模式')
   assert.equal(storedRepo(), repoB)
   assert.equal(ui.getState().gitTargetSeq, consumedTargetSequence)
   assert.equal(ui.getState().gitTarget?.dir, dir, '旧目标不得抢回仓库 A')
-  await waitFor(() => [...selectedRepo().options].some(option => option.value === dir) && [...selectedRepo().options].some(option => option.value === repoB), '恢复仓库列表')
-  await input(selectedRepo(), dir)
-  await waitFor(() => selectedRepo().value === dir && selectedTab(tab(/工作区变更/)), '仓库 A 的模式缓存')
-  await input(selectedRepo(), repoB)
-  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交历史/)), '仓库 B 的独立模式缓存')
+  await click(query('.gw-repo-select'))
+  await waitFor(() => !!repoPickerOption(dir) && !!repoPickerOption(repoB), '恢复仓库列表')
+  await click(repoPickerOption(dir))
+  await waitFor(() => selectedRepoDir() === dir && selectedTab(tab(/工作区变更/)), '仓库 A 的模式缓存')
+  await chooseRepo(repoB)
+  await waitFor(() => selectedRepoDir() === repoB && selectedTab(tab(/提交历史/)), '仓库 B 的独立模式缓存')
   await open({ dir, mode: 'working-tree' })
-  await waitFor(() => selectedRepo().value === dir && storedRepo() === dir, '新的定向跳转优先于常驻仓库')
-  await input(selectedRepo(), repoB)
-  await waitFor(() => selectedRepo().value === repoB && storedRepo() === repoB, '重新选择仓库 B')
+  await waitFor(() => selectedRepoDir() === dir && storedRepo() === dir, '新的定向跳转优先于常驻仓库')
+  await chooseRepo(repoB)
+  await waitFor(() => selectedRepoDir() === repoB && storedRepo() === repoB, '重新选择仓库 B')
   await click(tab(/工作区变更/))
   await remountWorkbench()
-  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/工作区变更/)), '再次重挂载恢复仓库与模式')
+  await waitFor(() => selectedRepoDir() === repoB && selectedTab(tab(/工作区变更/)), '再次重挂载恢复仓库与模式')
   assert.equal(ui.getState().gitTarget?.dir, dir)
 
   // ===== 阶段 3 UI 交互回归：行级勾选、双提交/分支对比、Blame 视图跳转与多仓总览批量检查 =====
@@ -2434,9 +2453,18 @@ assert.deepEqual(added, ['/picked-repo'])
   await waitFor(() => !!query('.gw-compare-pane') && last('compareRefs')?.targetRef === 'feature/search', '分支右键与当前分支对比')
   await click(button(/关闭对比/, query('.gw-compare-pane')))
 
-  // 4) 多仓总览 & 一键全部检查更新（搜索筛选、单仓成功/失败展示、点击卡片切换、取消批量检查）
+  // 4) 多仓总览 & 一键全部检查更新（搜索筛选、态势快筛、单仓成功/失败展示、点击卡片切换、取消批量检查）
   await click(button(/多仓总览/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-multirepo-pane') && all('.gw-repo-card').length >= 2, '打开多仓库总览面板')
+  const multiPane = () => query('.gw-multirepo-pane')
+  const totalRepoCards = all('.gw-repo-card', multiPane()).length
+  // 态势快筛胶囊：冲突空态 + 一键重置筛选
+  const conflictFilter = button(/^冲突/, query('.gw-repos-filters', multiPane()))
+  await click(conflictFilter)
+  assert.equal(conflictFilter.getAttribute('aria-pressed'), 'true', '点击态势快筛胶囊应激活')
+  assert.equal(all('.gw-repo-card', multiPane()).length, 0, '无冲突仓时按冲突筛选应为空态')
+  await click(button(/重置筛选/, multiPane()))
+  assert.equal(all('.gw-repo-card', multiPane()).length, totalRepoCards, '点击重置筛选应恢复全部仓库')
   const multiSearch = query('.gw-multirepo-search')
   await input(multiSearch, 'persistent-repo-b')
   assert.equal(all('.gw-repo-card').length, 1, '多仓总览应支持按名称筛选')
@@ -2458,7 +2486,7 @@ assert.deepEqual(added, ['/picked-repo'])
   const targetCard = all('.gw-repo-card').find(card => card.getAttribute('data-repo-dir') === dir)
   assert.ok(targetCard, '应存在目标仓库卡片')
   await click(targetCard)
-  await waitFor(() => !query('.gw-multirepo-pane') && selectedRepo().value === dir, '点击多仓卡片立即切换仓库并关闭总览')
+  await waitFor(() => !query('.gw-multirepo-pane') && selectedRepoDir() === dir, '点击多仓卡片立即切换仓库并关闭总览')
 
   // ===== v6 极简直觉与去噪改造回归 =====
   // 1) 一键提交全部改动（未单独暂存时，输入说明后不再置灰锁死，点击自动暂存全部并提交）

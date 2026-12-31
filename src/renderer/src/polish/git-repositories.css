@@ -1,8 +1,9 @@
 /* ============================================================
    Git 工作台 · 多仓库总览（作用域：.gw-multirepo-pane）
-   视觉基准：docs/preview/git-workbench-v6.html（#repos）
+   视觉基准：docs/preview/git-repo-picker-and-multirepo-v1.html（场景 2）
+   Obsidian Studio / Luminous Mist Porcelain 多仓仪表盘 + 自适应三层卡片网格。
    仅在 .gw-multirepo-pane 自身作用域生效，全量使用 tokens.css 令牌，
-   适配亮暗双主题、长路径截断、窄容器、键盘焦点与筛选/异常反馈。
+   适配亮暗双主题、长路径截断、780/680/420 窄容器、键盘焦点与筛选/异常反馈。
    ============================================================ */
 
 .gw-multirepo-pane {
@@ -17,14 +18,15 @@
   container-type: inline-size;
 }
 
-/* ---- 顶栏：标题、筛选、主次操作 ---- */
+/* ---- 页头：宝石徽章 + 标题栈 + 主次操作 ---- */
 .gw-multirepo-pane .gw-repos-header {
   flex: none;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2) var(--space-3);
-  padding: 9px 14px;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-3) var(--space-5);
   background: var(--bg-raised);
   border-bottom: 1px solid var(--border);
   min-width: 0;
@@ -33,19 +35,41 @@
 .gw-multirepo-pane .gw-repos-title-group {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   min-width: 0;
+  flex: 1 1 auto;
+}
+
+.gw-multirepo-pane .gw-repos-medallion {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-md);
+  background: var(--medallion-bg);
+  border: 1px solid var(--medallion-border);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
 }
 
-.gw-multirepo-pane .gw-repos-title-icon {
-  color: var(--accent);
-  flex: none;
+.gw-multirepo-pane .gw-repos-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gw-multirepo-pane .gw-repos-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repos-title {
   margin: 0;
-  font-size: var(--text-label);
+  font-size: var(--text-title-sm);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-tight);
   color: var(--text);
@@ -53,21 +77,192 @@
 }
 
 .gw-multirepo-pane .gw-repos-count {
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  border: 1px solid var(--nav-active-border);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.gw-multirepo-pane .gw-repos-subtitle {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-multirepo-pane .gw-repos-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.gw-multirepo-pane .gw-repos-actions .gw-tip-wrap {
+  display: inline-flex;
+}
+
+/* prune 开关胶囊（真实 checkbox，选中走品牌色） */
+.gw-multirepo-pane .gw-repos-prune {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.gw-multirepo-pane .gw-repos-prune:hover:has(input:not(:disabled)) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.gw-multirepo-pane .gw-repos-prune.is-checked {
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  color: var(--accent);
+}
+
+.gw-multirepo-pane .gw-repos-prune:has(input:disabled) {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+.gw-multirepo-pane .gw-repos-prune:has(input:focus-visible) {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.gw-multirepo-pane .gw-repos-prune input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* ---- 态势快筛与搜索工具栏 ---- */
+.gw-multirepo-pane .gw-repos-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px var(--space-5);
+  background: color-mix(in srgb, var(--bg-raised) 55%, var(--bg));
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.gw-multirepo-pane .gw-repos-filters {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gw-multirepo-pane .gw-repos-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--text-caption);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.gw-multirepo-pane .gw-repos-filter-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.gw-multirepo-pane .gw-repos-filter-chip:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.gw-multirepo-pane .gw-repos-filter-chip.is-active {
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.gw-multirepo-pane .gw-repos-filter-chip.is-idle:not(.is-active) {
+  opacity: 0.62;
+}
+
+.gw-multirepo-pane .gw-filter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.gw-multirepo-pane .gw-filter-dot.is-warn { background: var(--status-queued); }
+.gw-multirepo-pane .gw-filter-dot.is-err { background: var(--status-failed); }
+.gw-multirepo-pane .gw-filter-dot.is-sync { background: var(--accent); }
+
+.gw-multirepo-pane .gw-filter-cnt {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
   font-variant-numeric: tabular-nums;
 }
 
+.gw-multirepo-pane .gw-repos-filter-chip.is-active .gw-filter-cnt {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+
+/* 搜索框：`/` 键帽与清除按钮互斥显示 */
 .gw-multirepo-pane .gw-repos-search-wrap {
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 200px;
-  min-width: 140px;
-  max-width: 320px;
+  flex: none;
+  width: clamp(210px, 24cqi, 310px);
+  min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repos-search-icon {
   position: absolute;
-  left: 9px;
+  left: 10px;
   color: var(--text-faint);
   pointer-events: none;
 }
@@ -75,8 +270,8 @@
 .gw-multirepo-pane .gw-multirepo-search {
   width: 100%;
   min-width: 0;
-  height: 28px;
-  padding: 0 26px 0 28px;
+  height: 30px;
+  padding: 0 28px 0 30px;
   cursor: text;
 }
 
@@ -85,15 +280,28 @@
   appearance: none;
 }
 
+.gw-multirepo-pane .gw-repos-search-kbd {
+  position: absolute;
+  right: 7px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  pointer-events: none;
+}
+
 .gw-multirepo-pane .gw-repos-search-clear {
   position: absolute;
   right: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
-  min-height: 20px;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);
@@ -107,13 +315,9 @@
   color: var(--text);
 }
 
-.gw-multirepo-pane .gw-repos-actions {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
+.gw-multirepo-pane .gw-repos-search-clear:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
 /* ---- 批量检查进度条 ---- */
@@ -254,74 +458,84 @@
   overflow-wrap: anywhere;
 }
 
-/* ---- 行式仓库列表（覆写 git-workbench.css 的旧网格卡片样式） ---- */
+/* ---- 自适应三层卡片网格（覆写 git-workbench.css 旧卡片规则） ---- */
 .gw-multirepo-pane .gw-repo-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 350px), 1fr));
+  gap: 14px;
+  padding: 18px var(--space-5) var(--space-6);
   min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repo-card {
-  display: flex !important;
-  flex-direction: row !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: var(--space-3);
-  padding: 10px 14px !important;
-  border: 0 !important;
-  border-bottom: 1px solid var(--border-subtle) !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  color: var(--text) !important;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  color: var(--text);
   text-align: left;
-  white-space: normal !important;
-  box-shadow: none;
+  white-space: normal;
+  box-shadow: var(--card-shadow);
   cursor: pointer;
   min-width: 0;
-  transition: background var(--duration-quick) var(--ease-out), box-shadow var(--duration-quick) var(--ease-out);
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-out),
+    transform var(--duration-base) var(--ease-out);
 }
 
 .gw-multirepo-pane .gw-repo-card:hover {
-  background: var(--bg-hover) !important;
-  border-color: var(--border-subtle) !important;
+  background: var(--card-bg);
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow-hover);
+  transform: translateY(-1px);
 }
 
 .gw-multirepo-pane .gw-repo-card.active {
-  background: var(--bg-selected) !important;
-  border-color: var(--border-subtle) !important;
-  box-shadow: inset 3px 0 0 var(--accent) !important;
+  background: var(--hero-card-bg);
+  border-color: var(--nav-active-border);
+  box-shadow: var(--card-shadow), inset 0 2px 0 var(--accent);
 }
 
 .gw-multirepo-pane .gw-repo-card.active:hover {
-  background: color-mix(in srgb, var(--bg-selected) 84%, var(--bg-hover)) !important;
-}
-
-.gw-multirepo-pane .gw-repo-card:has(.gw-repo-main:focus-visible) {
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-hover)) !important;
+  background: var(--hero-card-bg);
+  border-color: var(--nav-active-border);
+  box-shadow: var(--card-shadow-hover), inset 0 2px 0 var(--accent);
 }
 
 .gw-multirepo-pane .gw-repo-card.has-conflict:not(.active) {
-  box-shadow: inset 3px 0 0 var(--status-failed) !important;
+  border-color: color-mix(in srgb, var(--status-failed) 38%, var(--border));
+  box-shadow: var(--card-shadow), inset 0 2px 0 var(--status-failed);
 }
 
-/* ---- 行内主选仓按钮（独立于右侧操作按钮，避免交互嵌套） ---- */
+/* 键盘焦点：卡片级光环 + 主按钮内嵌描边双保险 */
+.gw-multirepo-pane .gw-repo-card:has(.gw-repo-main:focus-visible) {
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-halo);
+}
+
+/* 卡片主体选仓按钮（不嵌套其他 button，动作带为兄弟节点） */
 .gw-multirepo-pane .gw-repo-main {
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: flex-start;
-  gap: 4px;
-  padding: 2px 4px;
-  margin: -2px -4px;
-  min-height: 0;
+  gap: 10px;
+  padding: 14px 16px 12px;
   border: 0;
-  border-radius: var(--radius-xs);
+  border-radius: 0;
   background: transparent;
-  color: var(--text);
+  color: inherit;
   text-align: left;
   white-space: normal;
   cursor: pointer;
@@ -329,31 +543,70 @@
 
 .gw-multirepo-pane .gw-repo-main:hover:not(:disabled) {
   background: transparent;
-  color: var(--text);
+  color: inherit;
 }
 
 .gw-multirepo-pane .gw-repo-main:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 2px;
+  outline-offset: var(--focus-ring-inset);
 }
 
-/* ---- 行首：仓库名 + 分支 + 远端同步 + 状态摘要 ---- */
-.gw-multirepo-pane .gw-repo-row-top {
+/* ---- 第一层：身份头（状态着色图标匣 + 标题 + 进入箭头） ---- */
+.gw-multirepo-pane .gw-repo-card-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 10px;
   min-width: 0;
-  width: 100%;
 }
 
-.gw-multirepo-pane .gw-repo-identity {
+.gw-multirepo-pane .gw-repo-card-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
+  justify-content: center;
+  flex: none;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.gw-multirepo-pane .gw-repo-card.active .gw-repo-card-avatar {
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  color: var(--accent);
+}
+
+.gw-multirepo-pane .gw-repo-card.has-conflict .gw-repo-card-avatar {
+  background: var(--status-failed-bg);
+  border-color: color-mix(in srgb, var(--status-failed) 32%, var(--border));
+  color: var(--status-failed-fg);
+}
+
+.gw-multirepo-pane .gw-repo-card.is-clean:not(.active):not(.has-conflict) .gw-repo-card-avatar {
+  background: var(--status-done-bg);
+  border-color: color-mix(in srgb, var(--status-done) 28%, var(--border));
+  color: var(--status-done-fg);
+}
+
+.gw-multirepo-pane .gw-repo-card-title-wrap {
+  flex: 1 1 0;
   min-width: 0;
-  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gw-multirepo-pane .gw-repo-card-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repo-card-title {
@@ -370,7 +623,7 @@
 
 .gw-multirepo-pane .gw-repo-current-tag {
   flex: none;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
   border: 1px solid var(--nav-active-border);
@@ -381,13 +634,39 @@
   white-space: nowrap;
 }
 
+.gw-multirepo-pane .gw-repo-card-enter {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-faint);
+  opacity: 0.45;
+  transition:
+    opacity var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.gw-multirepo-pane .gw-repo-card:hover .gw-repo-card-enter {
+  opacity: 1;
+  color: var(--accent);
+  transform: translateX(2px);
+}
+
+/* ---- 第二层：分支与远端同步行 ---- */
+.gw-multirepo-pane .gw-repo-card-branch-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px var(--space-2);
+  min-width: 0;
+}
+
 .gw-multirepo-pane .gw-repo-branch {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
-  max-width: min(240px, 52cqi);
-  padding: 1px 7px;
+  max-width: 100%;
+  padding: 2px var(--space-2);
   border-radius: var(--radius-xs);
   background: var(--accent-soft);
   color: var(--accent);
@@ -413,7 +692,11 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
   color: var(--text-faint);
   font-family: var(--font-mono);
   font-size: var(--text-micro);
@@ -422,34 +705,34 @@
 }
 
 .gw-multirepo-pane .gw-repo-sync.has-delta {
+  border-color: var(--border);
   color: var(--text-dim);
 }
 
-.gw-multirepo-pane .gw-repo-sync .is-active {
-  color: var(--text);
+.gw-multirepo-pane .gw-repo-sync .gw-sync-up.is-active {
+  color: var(--status-done-fg);
   font-weight: var(--weight-semibold);
 }
 
-/* ---- 行内工作区状态 ---- */
-.gw-multirepo-pane .gw-repo-status-line {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  min-width: 0;
+.gw-multirepo-pane .gw-repo-sync .gw-sync-down.is-active {
+  color: var(--status-queued-fg);
+  font-weight: var(--weight-semibold);
 }
 
-.gw-multirepo-pane .gw-repo-clean {
-  font-size: var(--text-caption);
-  color: var(--status-done-fg);
-  white-space: nowrap;
+/* ---- 第三层：状态芯片行（干净/活跃任务带圆点） ---- */
+.gw-multirepo-pane .gw-repo-status-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repo-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
+  gap: 5px;
+  padding: 2px var(--space-2);
   border-radius: var(--radius-xs);
   font-size: var(--text-micro);
   font-weight: var(--weight-semibold);
@@ -478,19 +761,43 @@
   color: var(--status-running-fg);
 }
 
-/* ---- 次行：路径 + 单仓批量检查结果 ---- */
+.gw-multirepo-pane .gw-repo-clean {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+
+.gw-multirepo-pane .gw-repo-clean::before,
+.gw-multirepo-pane .gw-repo-chip-run::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ---- 卡片底栏：等宽路径 + 单仓检查结果 ---- */
 .gw-multirepo-pane .gw-repo-row-sub {
+  margin-top: auto;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
-  width: 100%;
 }
 
 .gw-multirepo-pane .gw-repo-card-path {
   flex: 1 1 160px;
   min-width: 0;
-  width: auto;
   font-family: var(--font-mono);
   font-size: var(--text-micro);
   line-height: var(--leading-tight);
@@ -536,12 +843,33 @@
   color: var(--status-cancelled-fg);
 }
 
-/* ---- 右侧独立操作区：待合入跳转审查按钮 ---- */
+/* ---- 独立底部待合入动作带（.gw-repo-main 的兄弟节点，柔和琥珀） ---- */
 .gw-multirepo-pane .gw-repo-row-aside {
   flex: none;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  margin-left: auto;
+  justify-content: space-between;
+  gap: 10px;
+  padding: var(--space-2) 14px;
+  background: color-mix(in srgb, var(--status-queued) 8%, var(--bg-inset));
+  border-top: 1px solid color-mix(in srgb, var(--status-queued) 22%, var(--border-subtle));
+  min-width: 0;
+}
+
+.gw-multirepo-pane .gw-repo-aside-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-micro);
+  color: var(--status-queued-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-multirepo-pane .gw-repo-row-aside .gw-tip-wrap {
+  display: inline-flex;
+  flex: none;
+  min-width: 0;
 }
 
 .gw-multirepo-pane .gw-repo-review-btn {
@@ -549,11 +877,11 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
-  min-height: 28px;
+  height: 26px;
+  min-height: 26px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--status-queued) 36%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--status-queued) 38%, var(--border));
   background: var(--status-queued-bg);
   color: var(--status-queued-fg);
   font: inherit;
@@ -581,62 +909,90 @@
   cursor: not-allowed;
 }
 
-/* ---- 窄容器适配 ---- */
-@container (max-width: 680px) {
-  .gw-multirepo-pane .gw-repos-search-wrap {
-    order: 3;
-    flex: 1 1 100%;
-    max-width: none;
+/* ---- 窄容器适配：780 / 680 / 420 ---- */
+@container (max-width: 780px) {
+  .gw-multirepo-pane .gw-repos-header {
+    padding: var(--space-3) 14px;
+  }
+
+  .gw-multirepo-pane .gw-repos-toolbar {
+    padding-inline: 14px;
+  }
+
+  .gw-multirepo-pane .gw-repo-grid {
+    gap: 12px;
+    padding: 16px 14px var(--space-5);
   }
 }
 
-@container (max-width: 560px) {
-  .gw-multirepo-pane .gw-repo-card {
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 10px 12px !important;
+@container (max-width: 680px) {
+  .gw-multirepo-pane .gw-repos-subtitle {
+    display: none;
+  }
+
+  .gw-multirepo-pane .gw-repos-search-wrap {
+    flex: 1 1 100%;
+    width: auto;
+  }
+
+  .gw-multirepo-pane .gw-repo-grid {
+    gap: 10px;
+    padding: 14px;
   }
 
   .gw-multirepo-pane .gw-repo-main {
-    flex: 1 1 100%;
-  }
-
-  .gw-multirepo-pane .gw-repo-row-sub {
-    flex-wrap: wrap;
-    gap: 4px 8px;
-  }
-
-  .gw-multirepo-pane .gw-repo-card-path {
-    flex: 1 1 100%;
-  }
-
-  .gw-multirepo-pane .gw-repo-fetch {
-    max-width: 100%;
+    padding: 12px 14px 10px;
   }
 
   .gw-multirepo-pane .gw-repo-row-aside {
-    margin-left: 0;
-    width: 100%;
-    justify-content: flex-end;
+    padding: var(--space-2) 12px;
   }
 }
 
 @container (max-width: 420px) {
   .gw-multirepo-pane .gw-repos-header,
+  .gw-multirepo-pane .gw-repos-toolbar,
   .gw-multirepo-pane .gw-batch-bar,
   .gw-multirepo-pane .gw-repos-banner {
     padding-inline: 10px;
   }
 
+  .gw-multirepo-pane .gw-repo-grid {
+    padding: 12px 10px 16px;
+  }
+
+  .gw-multirepo-pane .gw-repo-main {
+    gap: 8px;
+    padding: 11px 12px 10px;
+  }
+
   .gw-multirepo-pane .gw-repo-branch {
+    max-width: 100%;
+  }
+
+  .gw-multirepo-pane .gw-repo-fetch {
     max-width: 100%;
   }
 }
 
+/* ---- 减动效：禁用卡片位移与过渡 ---- */
 @media (prefers-reduced-motion: reduce) {
-  .gw-multirepo-pane .gw-batch-fill,
   .gw-multirepo-pane .gw-repo-card,
-  .gw-multirepo-pane .gw-repo-review-btn {
+  .gw-multirepo-pane .gw-repo-card:hover {
+    transform: none;
+    transition: none;
+  }
+
+  .gw-multirepo-pane .gw-repo-card:hover .gw-repo-card-enter {
+    transform: none;
+  }
+
+  .gw-multirepo-pane .gw-batch-fill,
+  .gw-multirepo-pane .gw-repo-review-btn,
+  .gw-multirepo-pane .gw-repos-prune,
+  .gw-multirepo-pane .gw-repos-filter-chip,
+  .gw-multirepo-pane .gw-repo-card-avatar,
+  .gw-multirepo-pane .gw-repo-card-enter {
     transition: none;
   }
 }

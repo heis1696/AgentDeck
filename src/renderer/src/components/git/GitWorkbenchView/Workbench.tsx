@@ -40,6 +40,7 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
   const automatic = useRef(!target)
   const [invalid, setInvalid] = useState<string[]>([])
   const [repos, setRepos] = useState<GitRepoSummaryItem[]>([])
+  const [reposLoading, setReposLoading] = useState(true)
   const candidates = useMemo(() => {
     const dirs = new Map<string, string>()
     for (const dir of [...added, ...recentWorkspaces, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]) {
@@ -102,15 +103,17 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
     }
     const request = listRequest.current
     if (request.applied) return
+    setReposLoading(true)
     let valid = true
     void request.result.then(result => {
       if (!valid) return
+      setReposLoading(false)
       if (!result.ok) { listRequest.current = undefined; setListHint(result.error); return }
       request.applied = true
       const list = result.data.filter(repo => repo.isRepo)
       setRepos(list)
       setListHint('暂无 Git 仓库，请先点击「添加仓库」或在工作区选择项目')
-    }).catch(error => { if (valid) { listRequest.current = undefined; setListHint(String(error)) } })
+    }).catch(error => { if (valid) { listRequest.current = undefined; setReposLoading(false); setListHint(String(error)) } })
     return () => { valid = false }
   }, [active, api, candidatesKey, reload])
   useEffect(() => {
@@ -128,7 +131,7 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
     <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
   </div>
-  return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} refreshRepos={refreshRepos} addRepo={addRepo}
+  return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} reposLoading={reposLoading} refreshRepos={refreshRepos} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
     onProbe={onProbe} tasks={tasks} onRepo={(dir, mode) => choose({ dir, mode })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />

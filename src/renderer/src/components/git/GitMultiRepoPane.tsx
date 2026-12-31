@@ -53,6 +53,24 @@ const CONFLICT_KIND_LABEL: Record<GitConflictKind, string> = {
 
 const PENDING_INTEGRATION_HINT = '任务交付中仍有尚未完整合入当前分支的改动'
 
+type StatusFilter = 'all' | 'dirty' | 'pending' | 'conflict' | 'sync'
+
+const STATUS_FILTERS: Array<{ id: StatusFilter; label: string; dot?: 'warn' | 'err' | 'sync' }> = [
+  { id: 'all', label: '全部' },
+  { id: 'dirty', label: '有改动', dot: 'warn' },
+  { id: 'pending', label: '待合入', dot: 'warn' },
+  { id: 'conflict', label: '冲突', dot: 'err' },
+  { id: 'sync', label: '待同步', dot: 'sync' }
+]
+
+function hasLocalChanges(repo: GitRepoSummaryItem): boolean {
+  return repo.staged + repo.unstaged + repo.untracked + repo.conflicted > 0
+}
+
+function hasPendingIntegration(repo: GitRepoSummaryItem): boolean {
+  return repo.pendingIntegrationCount > 0 || !!repo.pendingIntegrationUnknown
+}
+
 function clampCount(value: number, fallback = 0): number {
   return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
 }
@@ -117,6 +135,7 @@ export function GitMultiRepoPane({
   const [summary, setSummary] = useState<BatchSummary | null>(null)
   const [batchError, setBatchError] = useState('')
   const [prune, setPrune] = useState(false)
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const activeOpRef = useRef('')
   const cancellingOpRef = useRef('')
   const mountedRef = useRef(true)
@@ -176,16 +195,34 @@ export function GitMultiRepoPane({
   }), [repos, liveRepos])
 
   const trimmedQuery = query.trim()
-  const filtered = useMemo(() => {
+  const filterCounts = useMemo(() => {
+    let dirty = 0
+    let pending = 0
+    let conflict = 0
+    let sync = 0
+    for (const repo of mergedRepos) {
+      if (hasLocalChanges(repo)) dirty++
+      if (hasPendingIntegration(repo)) pending++
+      if (repo.conflicted > 0) conflict++
+      if (repo.ahead > 0 || repo.behind > 0) sync++
+    }
+    return { dirty, pending, conflict, sync }
+  }, [mergedRepos])
+
+  const filtered = useMemo(() => mergedRepos.filter(repo => {
+    if (statusFilter === 'dirty' && !hasLocalChanges(repo)) return false
+    if (statusFilter === 'pending' && !hasPendingIntegration(repo)) return false
+    if (statusFilter === 'conflict' && repo.conflicted <= 0) return false
+    if (statusFilter === 'sync' && !(repo.ahead > 0 || repo.behind > 0)) return false
     const needle = trimmedQuery.toLowerCase()
-    if (!needle) return mergedRepos
-    return mergedRepos.filter(repo =>
-      repo.name.toLowerCase().includes(needle)
+    if (!needle) return true
+    return repo.name.toLowerCase().includes(needle)
       || repo.repoDir.toLowerCase().includes(needle)
       || (repo.branch || '').toLowerCase().includes(needle)
       || (repo.detached && '分离 head detached'.includes(needle))
-    )
-  }, [mergedRepos, trimmedQuery])
+  }), [mergedRepos, trimmedQuery, statusFilter])
+
+  const filterActive = trimmedQuery !== '' || statusFilter !== 'all'
 
 
   const batchRunning = !!batchOpId
@@ -199,6 +236,16 @@ export function GitMultiRepoPane({
 
   function clearSearch(focusInput = true) {
     setQuery('')
+    if (focusInput) searchInputRef.current?.focus()
+  }
+
+  function toggleStatusFilter(next: StatusFilter) {
+    setStatusFilter(current => (current === next && next !== 'all' ? 'all' : next))
+  }
+
+  function resetFilters(focusInput = false) {
+    setQuery('')
+    setStatusFilter('all')
     if (focusInput) searchInputRef.current?.focus()
   }
 
@@ -382,38 +429,35 @@ export function GitMultiRepoPane({
     >
       <header className="gw-repos-header">
         <div className="gw-repos-title-group">
-          <FolderGit2 size={16} className="gw-repos-title-icon" aria-hidden="true" />
-          <h2 className="gw-repos-title">多仓库总览</h2>
-          <span className="gw-badge gw-repos-count">
-            {trimmedQuery ? `${filtered.length} / 共 ${repos.length} 个仓库` : `共 ${repos.length} 个仓库`}
+          <span className="gw-repos-medallion" aria-hidden="true">
+            <FolderGit2 size={18} />
           </span>
-        </div>
-
-        <div className="gw-repos-search-wrap">
-          <Search size={13} className="gw-repos-search-icon" aria-hidden="true" />
-          <input
-            ref={searchInputRef}
-            className="gw-input gw-multirepo-search"
-            type="search"
-            aria-label="筛选仓库"
-            placeholder="按仓库名、路径或分支筛选…"
-            value={query}
-            onChange={event => setQuery(event.target.value)}
-            onKeyDown={handleSearchKeyDown}
-          />
-          {query && (
-            <button
-              type="button"
-              className="gw-repos-search-clear"
-              aria-label="清除筛选"
-              onClick={() => clearSearch(true)}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          )}
+          <div className="gw-repos-heading">
+            <div className="gw-repos-title-row">
+              <h2 className="gw-repos-title">多仓库总览</h2>
+              <span className="gw-repos-count">
+                {filterActive ? `${filtered.length} / 共 ${repos.length} 个仓库` : `共 ${repos.length} 个仓库`}
+              </span>
+            </div>
+            <p className="gw-repos-subtitle">集中巡检本地仓库分支、工作区改动与任务交付状态</p>
+          </div>
         </div>
 
         <div className="gw-repos-actions">
+          <GitTooltip
+            title="清理已删远端分支"
+            desc="批量检查更新时对每个仓库追加 --prune，同时清理远端已删除的跟踪分支"
+          >
+            <label className={`gw-repos-prune${prune ? ' is-checked' : ''}`}>
+              <input
+                type="checkbox"
+                checked={prune}
+                disabled={!canFetchAll}
+                onChange={event => setPrune(event.target.checked)}
+              />
+              <span>清理已删远端分支</span>
+            </label>
+          </GitTooltip>
           <GitTooltip title="添加本地仓库" desc="选择本机已有 Git 目录加入多仓总览">
             <button
               type="button"
@@ -425,10 +469,6 @@ export function GitMultiRepoPane({
               添加仓库
             </button>
           </GitTooltip>
-          <label className="gw-repos-prune">
-            <input type="checkbox" checked={prune} disabled={!canFetchAll} onChange={event => setPrune(event.target.checked)} />
-            同时清理已删除的远端分支
-          </label>
           <GitTooltip
             title="一键全部检查更新（批量 Fetch）"
             desc={typeof api.fetchAll === 'function'
@@ -458,6 +498,56 @@ export function GitMultiRepoPane({
           </GitTooltip>
         </div>
       </header>
+
+      <div className="gw-repos-toolbar">
+        <div className="gw-repos-filters" role="group" aria-label="按状态筛选仓库">
+          {STATUS_FILTERS.map(f => {
+            const active = statusFilter === f.id
+            const count = f.id === 'all' ? mergedRepos.length : filterCounts[f.id]
+            const idle = f.id === 'conflict' && filterCounts.conflict === 0
+            return (
+              <button
+                key={f.id}
+                type="button"
+                className={`gw-repos-filter-chip${active ? ' is-active' : ''}${idle ? ' is-idle' : ''}`}
+                aria-pressed={active}
+                title={f.id === 'conflict' && idle ? '当前没有冲突仓库' : undefined}
+                onClick={() => toggleStatusFilter(f.id)}
+              >
+                {f.dot && <span className={`gw-filter-dot is-${f.dot}`} aria-hidden="true" />}
+                {f.label}
+                <span className="gw-filter-cnt">{count}</span>
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="gw-repos-search-wrap">
+          <Search size={13} className="gw-repos-search-icon" aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            className="gw-input gw-multirepo-search"
+            type="search"
+            aria-label="筛选仓库"
+            placeholder="按仓库名、路径或分支筛选…"
+            value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={handleSearchKeyDown}
+          />
+          {query ? (
+            <button
+              type="button"
+              className="gw-repos-search-clear"
+              aria-label="清除筛选"
+              onClick={() => clearSearch(true)}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          ) : (
+            <span className="gw-repos-search-kbd" aria-hidden="true">/</span>
+          )}
+        </div>
+      </div>
 
       {batchRunning && (
         <div className="gw-batch-bar" role="status" aria-live="polite">
@@ -540,25 +630,10 @@ export function GitMultiRepoPane({
 
       <div className="gw-scroll gw-multirepo-scroll">
         {!filtered.length ? (
-          <div className="gw-empty gw-repos-empty" role="status">
-            <FolderGit2 size={24} className="gw-repos-empty-icon" aria-hidden="true" />
-            <p className="gw-repos-empty-title">
-              {trimmedQuery ? '没有符合筛选条件的仓库' : '暂无已知 Git 仓库，请先点击「添加仓库」'}
-            </p>
-            {trimmedQuery ? (
-              <>
-                <p className="gw-repos-empty-desc">
-                  未匹配到包含「{summarizeGitMessage(trimmedQuery, 48)}」的仓库名、路径或分支
-                </p>
-                <button
-                  type="button"
-                  className="gw-btn gw-btn-sm"
-                  onClick={() => clearSearch(true)}
-                >
-                  清除筛选
-                </button>
-              </>
-            ) : (
+          repos.length === 0 ? (
+            <div className="gw-empty gw-repos-empty" role="status">
+              <FolderGit2 size={24} className="gw-repos-empty-icon" aria-hidden="true" />
+              <p className="gw-repos-empty-title">暂无已知 Git 仓库，请先点击「添加仓库」</p>
               <button
                 type="button"
                 className="gw-btn gw-btn-sm gw-btn-primary"
@@ -568,8 +643,25 @@ export function GitMultiRepoPane({
                 <Plus size={13} aria-hidden="true" />
                 添加仓库
               </button>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="gw-empty gw-repos-empty" role="status">
+              <Search size={24} className="gw-repos-empty-icon" aria-hidden="true" />
+              <p className="gw-repos-empty-title">没有符合筛选条件的仓库</p>
+              <p className="gw-repos-empty-desc">
+                {[trimmedQuery ? `关键字「${summarizeGitMessage(trimmedQuery, 48)}」` : '',
+                  statusFilter !== 'all' ? `状态快筛「${STATUS_FILTERS.find(f => f.id === statusFilter)?.label}」` : '']
+                  .filter(Boolean).join(' + ') || '当前筛选'} 未匹配到任何仓库，可调整条件或重置筛选
+              </p>
+              <button
+                type="button"
+                className="gw-btn gw-btn-sm"
+                onClick={() => resetFilters(true)}
+              >
+                重置筛选
+              </button>
+            </div>
+          )
         ) : (
           <div
             ref={listRef}
@@ -597,7 +689,7 @@ export function GitMultiRepoPane({
                 <div
                   key={repo.repoDir}
                   role="listitem"
-                  className={`gw-repo-card${active ? ' active' : ''}${repo.conflicted > 0 ? ' has-conflict' : ''}${fetchFailed ? ' has-error' : ''}`}
+                  className={`gw-repo-card${active ? ' active' : ''}${repo.conflicted > 0 ? ' has-conflict' : ''}${clean ? ' is-clean' : ''}${fetchFailed ? ' has-error' : ''}`}
                   aria-current={active ? 'true' : undefined}
                   data-repo-dir={repo.repoDir}
                   onClick={event => {
@@ -620,45 +712,56 @@ export function GitMultiRepoPane({
                       selectRepo(repo.repoDir)
                     }}
                   >
-                    <div className="gw-repo-row-top">
-                      <span className="gw-repo-identity">
-                        <strong className="gw-repo-card-title" title={repo.name}>{repo.name}</strong>
-                        {active && <span className="gw-repo-current-tag">当前</span>}
-                        <code
-                          className={`gw-repo-branch${repo.detached ? ' is-detached' : ''}`}
-                          title={branchLabel}
-                        >
-                          <GitBranch size={11} aria-hidden="true" />
-                          <span className="gw-repo-branch-name">{branchLabel}</span>
-                        </code>
-                        <span
-                          className={`gw-repo-sync${hasRemoteDelta ? ' has-delta' : ''}`}
-                          title={`本地待推送 ${repo.ahead} 个提交，远端待拉取 ${repo.behind} 个提交`}
-                        >
-                          <span className={`gw-sync-up${repo.ahead > 0 ? ' is-active' : ''}`}>↑{repo.ahead}</span>
-                          <span className={`gw-sync-down${repo.behind > 0 ? ' is-active' : ''}`}>↓{repo.behind}</span>
-                        </span>
+                    <div className="gw-repo-card-head">
+                      <span className="gw-repo-card-avatar" aria-hidden="true">
+                        <FolderGit2 size={16} />
                       </span>
+                      <div className="gw-repo-card-title-wrap">
+                        <div className="gw-repo-card-title-line">
+                          <strong className="gw-repo-card-title" title={repo.name}>{repo.name}</strong>
+                          {active && <span className="gw-repo-current-tag">当前</span>}
+                        </div>
+                      </div>
+                      <span className="gw-repo-card-enter" aria-hidden="true">
+                        <ArrowRight size={15} />
+                      </span>
+                    </div>
 
-                      <span className="gw-repo-status-line">
-                        {repo.conflicted > 0 && (
-                          <span className="gw-repo-chip gw-repo-chip-err" title={conflictTitle}>
-                            冲突 {repo.conflicted}
-                          </span>
-                        )}
-                        {pendingCount > 0 && (
-                          <span className="gw-repo-chip gw-repo-chip-warn">待暂存 {pendingCount}</span>
-                        )}
-                        {repo.staged > 0 && (
-                          <span className="gw-repo-chip gw-repo-chip-ok">已暂存 {repo.staged}</span>
-                        )}
-                        {clean && (
-                          <span className="gw-repo-clean">工作区干净</span>
-                        )}
-                        {repo.activeTaskCount > 0 && (
-                          <span className="gw-repo-chip gw-repo-chip-run">活跃任务 {repo.activeTaskCount}</span>
-                        )}
+                    <div className="gw-repo-card-branch-row">
+                      <code
+                        className={`gw-repo-branch${repo.detached ? ' is-detached' : ''}`}
+                        title={branchLabel}
+                      >
+                        <GitBranch size={11} aria-hidden="true" />
+                        <span className="gw-repo-branch-name">{branchLabel}</span>
+                      </code>
+                      <span
+                        className={`gw-repo-sync${hasRemoteDelta ? ' has-delta' : ''}`}
+                        title={`本地待推送 ${repo.ahead} 个提交，远端待拉取 ${repo.behind} 个提交`}
+                      >
+                        <span className={`gw-sync-up${repo.ahead > 0 ? ' is-active' : ''}`}>↑{repo.ahead}</span>
+                        <span className={`gw-sync-down${repo.behind > 0 ? ' is-active' : ''}`}>↓{repo.behind}</span>
                       </span>
+                    </div>
+
+                    <div className="gw-repo-status-line">
+                      {repo.conflicted > 0 && (
+                        <span className="gw-repo-chip gw-repo-chip-err" title={conflictTitle}>
+                          冲突 {repo.conflicted}
+                        </span>
+                      )}
+                      {pendingCount > 0 && (
+                        <span className="gw-repo-chip gw-repo-chip-warn">待暂存 {pendingCount}</span>
+                      )}
+                      {repo.staged > 0 && (
+                        <span className="gw-repo-chip gw-repo-chip-ok">已暂存 {repo.staged}</span>
+                      )}
+                      {clean && (
+                        <span className="gw-repo-clean">工作区干净</span>
+                      )}
+                      {repo.activeTaskCount > 0 && (
+                        <span className="gw-repo-chip gw-repo-chip-run">活跃任务 {repo.activeTaskCount}</span>
+                      )}
                     </div>
 
                     <div className="gw-repo-row-sub">
@@ -694,6 +797,9 @@ export function GitMultiRepoPane({
 
                   {(repo.pendingIntegrationCount > 0 || repo.pendingIntegrationUnknown) && (
                     <div className="gw-repo-row-aside" data-repo-action="true">
+                      <span className="gw-repo-aside-hint">
+                        {repo.pendingIntegrationUnknown ? '待核对任务交付状态' : '有尚未合入当前分支的任务交付'}
+                      </span>
                       <GitTooltip
                         title={repo.pendingIntegrationUnknown ? '无法统计待合入交付，点击重新核对' : `${repo.pendingIntegrationCount} 份待合入任务交付`}
                         desc={onReviewRepo

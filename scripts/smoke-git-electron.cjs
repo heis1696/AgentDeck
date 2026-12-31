@@ -98,7 +98,7 @@ if (!process.versions.electron) {
     await ready(`document.querySelectorAll('.gw-repo-review-btn').length === 2`)
     await capture('780-light-repositories')
     await click('.gw-repo-card[data-repo-dir="/fixture/tools"] .gw-repo-review-btn')
-    await ready(`document.querySelector('.gw-repo-select').value === '/fixture/tools' && !!document.querySelector('.gw-review')`)
+    await ready(`document.querySelector('.gw-repo-select').dataset.repoDir === '/fixture/tools' && !!document.querySelector('.gw-review')`)
     // 其余页面、菜单和弹窗：逐一截图，并检查横向溢出与顶栏行数
     const clickText = async (selector, text) => {
       const id = await evaluate(`(() => {
@@ -117,7 +117,7 @@ if (!process.versions.electron) {
     }
     const escape = async () => {
       for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'Escape' })
-      await ready(`!document.querySelector('.gw-ctx-menu') && !document.querySelector('.overlay')`)
+      await ready(`!document.querySelector('.gw-ctx-menu') && !document.querySelector('.gw-repo-popover') && !document.querySelector('.overlay')`)
     }
     const load = async (scene, width, theme) => {
       win.setContentSize(width, 810)
@@ -164,6 +164,24 @@ if (!process.versions.electron) {
       await shot(`${width}-${theme}-delivery-check`)
     }
     await load('many', 1320, 'dark')
+    await click('.gw-repo-select')
+    await ready(`!!document.querySelector('.gw-repo-popover')`)
+    await shot('1320-dark-repo-picker')
+    await escape()
+    await click('.gw-utility-tools > :first-child button')
+    await ready(`!!document.querySelector('.gw-multirepo-pane')`)
+    const cardStretch = await evaluate(`(() => {
+      const card = document.querySelector('.gw-repo-card')
+      const head = card?.querySelector('.gw-repo-card-head')
+      const sub = card?.querySelector('.gw-repo-row-sub')
+      if (!card || !head || !sub) return null
+      const cw = card.getBoundingClientRect().width
+      return { cw, hw: head.getBoundingClientRect().width, sw: sub.getBoundingClientRect().width }
+    })()`)
+    assert.ok(cardStretch && cardStretch.hw >= cardStretch.cw - 48 && cardStretch.sw >= cardStretch.cw - 48, `多仓卡片内部未撑满宽度 ${JSON.stringify(cardStretch)}`)
+    await shot('1320-dark-repositories')
+    await click('.gw-utility-tools > :first-child button')
+    await ready(`!document.querySelector('.gw-multirepo-pane')`)
     for (const [text, name] of [['同步', 'sync'], ['贮藏', 'stash']]) {
       await clickText('.gw-tool', text)
       await ready(`!!document.querySelector('.gw-ctx-menu')`)
@@ -184,6 +202,15 @@ if (!process.versions.electron) {
     await ready(`!!document.querySelector('.gw-vault-dialog')`)
     await shot('1320-dark-dialog-vault')
     await load('clean', 1320, 'light')
+    await click('.gw-repo-select')
+    await ready(`!!document.querySelector('.gw-repo-popover')`)
+    await shot('1320-light-repo-picker')
+    await escape()
+    await click('.gw-utility-tools > :first-child button')
+    await ready(`!!document.querySelector('.gw-multirepo-pane')`)
+    await shot('1320-light-repositories')
+    await click('.gw-utility-tools > :first-child button')
+    await ready(`!document.querySelector('.gw-multirepo-pane')`)
     await click('.gw-tabs > :nth-child(1) button')
     await ready(`!!document.querySelector('.gw-commit-row')`)
     await contextMenu('.gw-commit-row:nth-of-type(4)')

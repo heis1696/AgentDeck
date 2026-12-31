@@ -2,19 +2,21 @@
 import type { MouseEvent } from 'react'
 import { Archive, ArrowDownToLine, ArrowDownUp, ArrowUpFromLine, ChevronDown, FolderGit2, FolderPlus, GitBranch, GitBranchPlus, GitMerge, KeyRound, LayoutGrid, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, SquareTerminal } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitOutputEntry, GitPullMode, GitRepoSummaryItem, GitSyncInput, GitWorkbenchStatus } from '../../../../../shared/git-ui'
+import { GitRepoPicker } from '../GitRepoPicker'
 import type { useRepoRefs } from '../GitRepoSidebar'
 import { GitToolButton } from '../GitToolButton'
 import { GitTooltip } from '../GitTooltip'
 import type { useRepoCommands } from '../useRepoCommands'
 import { PULL_STRATEGY_LABEL } from './model'
 
-export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos, status, openBranchQuickMenu, pullMode, autoResolveConflict, disabled, sync, openSyncMenu, mergeDisabled, openMerge, commands, refs, openStashMenu, openWorktrees, worktreeCount, pending, showDeliveries, multiRepoOpen, setMultiRepoOpen, addRepo, setVaultOpen, refreshAll, output, toggle, entries }: {
+export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos, reposLoading, status, openBranchQuickMenu, pullMode, autoResolveConflict, disabled, sync, openSyncMenu, mergeDisabled, openMerge, commands, refs, openStashMenu, openWorktrees, worktreeCount, pending, showDeliveries, multiRepoOpen, setMultiRepoOpen, addRepo, setVaultOpen, refreshAll, output, toggle, entries }: {
   showNavigation: boolean
   busy: boolean
   toggleSidebar: () => void
   dir: string
   onRepo: (dir: string) => void
   repos: GitRepoSummaryItem[]
+  reposLoading?: boolean
   status?: GitWorkbenchStatus
   openBranchQuickMenu: (event: MouseEvent) => void
   pullMode: GitPullMode
@@ -43,24 +45,20 @@ export function TopBar({ showNavigation, busy, toggleSidebar, dir, onRepo, repos
   return <header className="gw-topbar">
     <div className="gw-group gw-repo-tools">
       <GitTooltip title={showNavigation ? '收起仓库侧栏' : '展开仓库侧栏'} desc="隐藏或显示左侧分支、标签与任务联动导航树">
-        <button type="button" className="gw-btn gw-btn-ghost gw-icon-only" aria-label={showNavigation ? '收起仓库侧栏' : '展开仓库侧栏'} aria-expanded={showNavigation} aria-pressed={showNavigation} disabled={busy} onClick={toggleSidebar}>
+        <button type="button" className="gw-sidebar-toggle" aria-label={showNavigation ? '收起仓库侧栏' : '展开仓库侧栏'} aria-expanded={showNavigation} aria-pressed={showNavigation} disabled={busy} onClick={toggleSidebar}>
           {showNavigation ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
         </button>
       </GitTooltip>
-      <GitTooltip title="切换仓库" desc="选择要管理的本地 Git 项目目录">
-        <select className="gw-select gw-repo-select" aria-label="选择仓库" title={dir} disabled={busy} value={dir} onChange={event => onRepo(event.target.value)}>
-          {!repos.some(repo => repo.repoDir === dir) && <option value={dir}>{dir}</option>}
-          {repos.map(repo => <option key={repo.repoDir} value={repo.repoDir} title={repo.repoDir}>{repo.name}{repos.some(other => other !== repo && other.name === repo.name) && ` · ${repo.repoDir}`}</option>)}
-        </select>
-      </GitTooltip>
+      <GitRepoPicker dir={dir} repos={repos} reposLoading={reposLoading} busy={busy} status={status} onRepo={onRepo} onAddRepo={addRepo}
+        onOpenOverview={setMultiRepoOpen ? () => setMultiRepoOpen(() => true) : undefined} />
     </div>
     {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}（点击切换）`} desc={`点击快速切换本地分支或新建分支 · 提交 ${status.headSha.slice(0, 8)} · ↑ 本地待推送 · ↓ 远端待拉取`}>
-      <button type="button" className="gw-branch-pill gw-branch-btn" disabled={busy} onClick={openBranchQuickMenu}>
+      <button type="button" className={`gw-branch-pill gw-branch-btn${status.detached ? ' is-detached' : ''}`} disabled={busy} onClick={openBranchQuickMenu}>
         <GitBranch size={14} />
         <span className="gw-clip">{status.branch || status.headSha.slice(0, 8)}</span>
         <span className="gw-sync-tag">
-          <span className="gw-sync-up">↑{status.ahead}</span>
-          <span className="gw-sync-down">↓{status.behind}</span>
+          <span className={`gw-sync-up${status.ahead > 0 ? ' is-active' : ''}`}>↑{status.ahead}</span>
+          <span className={`gw-sync-down${status.behind > 0 ? ' is-active' : ''}`}>↓{status.behind}</span>
         </span>
         <ChevronDown size={12} aria-hidden="true" />
       </button>
