@@ -119,7 +119,7 @@ expect('workbuddy-effort', 'xhigh', 'xhigh', 'WorkBuddy')
 expect('workbuddy-effort', 'max', 'max', 'WorkBuddy')
 // deepseek [off,high,max]
 expect('deepseek', 'off', 'off', 'DeepSeek')
-expect('deepseek', 'low', 'high', 'DeepSeek')
+expect('deepseek', 'low', 'low', 'DeepSeek')
 expect('deepseek', 'xhigh', 'high', 'DeepSeek')
 expect('deepseek', 'max', 'max', 'DeepSeek')
 // kimi [low,high,max]

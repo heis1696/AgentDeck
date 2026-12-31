@@ -3,205 +3,197 @@
 // UI 全程黑箱、且不支持续聊。ACP server 走 NDJSON JSON-RPC over stdio：
 // committed assistant 消息以 session/update 实时推送（心跳+流式文本）、
 // 同连接多 prompt 即续聊、session/request_permission 桥接权限确认。
-// 协议限制：仅新建会话（无跨进程 resume）、工具活动不上协议（长工具静默期
-// 仍靠 runner 的 dsh 固定回合预算兜底）。
-// 组合配置内嵌为模板（源自 deepseek-harness examples/acp-agent/cordis.yml，
+// 双轨：
+// - profile：官方 `dsh --profile acp`（0.4+，ACP v1）——resume/close、MCP 注入、
+//   set_config_option 切模型与思考强度、工具/思考/usage 事件，系统提示经 --patch 注入；
+// - legacy：0.1.x 源码仓库的 acp-demo——仅新建会话、无工具活动上协议。
+// legacy 组合配置内嵌为模板（源自 deepseek-harness examples/acp-agent/cordis.yml，
 // 改动：凭证行接管 ~/.dsh/.credentials.yaml、Windows 用 pwsh 沙箱行、
 // provider/model/会话落盘根经 AGENTDECK_DSH_* 环境变量参数化）。
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { TaskEvent, ThinkingLevel } from '../../shared/types'
-import { explicitThinkingLadder, normalizeAtom, resolveThinkingLevel } from '../../shared/thinking'
 import type { PermissionDecision, PermissionOption } from '../../shared/permission-protocol'
 import type { PermissionRequest } from '../../shared/contracts'
-import type { BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp, TurnDelivery } from './types'
+import type { BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp, TurnDelivery } from './types'
 import { canReplayTurn } from './types'
 import { selectPublishedOption } from './permission-connection'
 import { createDshPermissionOwnership, createDshTurnChannels, DSH_UNHANDLED_PERMISSION_DECISION } from './dsh-ownership'
-import { killProcessTree, resolveBackendCwd } from './cli-common'
-import { findSystemNode } from './cli-locator'
-import { dshCredentialsRedirectYaml, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
+import { killProcessTree, resolveBackendCwd, toolEvent } from './cli-common'
+import { findOnPath, findSystemNode, inspectCliPath, resolveCli } from './cli-locator'
+import { parseEditMeta, stringifyToolArgs } from './edit-meta'
+import {
+  buildDshAcpMcpServers, dshThinkingEnv, findAcpConfigOption, isDshModelOption, isDshReasoningOption,
+  resolveDshAcpModelOption, resolveDshAcpReasoningEffort, sanitizeDshSystemPrompt, type DshAcpMcpServer
+} from './mcp-injection'
+import { prepareLegacyAcpConfig } from './dsh-acp-legacy'
+import { resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
 import { readDshContextUsageAsync } from './dsh-session-reader'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 
-/** 凭证代差桥接的落点：~/.dsh 凭证是 0.1.x 读不了的结构时，替换成把 path 指向老格式投影的 config */
-const CREDENTIALS_CONFIG_MARKER = '__AGENTDECK_DSH_CREDENTIALS_CONFIG__'
-
-/** ACP 组合 yml（运行期写入临时文件交给 dsh-acp-demo bin --config 加载）。
- *  `!!js` 表达式由 dsh 配置加载器在服务进程内求值，这里只保留字面文本。 */
-const ACP_COMPOSITION = `# AgentDeck 的 dsh ACP 组合：基于 deepseek-harness examples/acp-agent/cordis.yml。
-# stdout 只承载 JSON-RPC，诊断一律走 stderr；无日志行、无 HMR。
-- id: llm-deepseek
-  name: '@deepseek-ai/dsh-llm-deepseek'
-  config:
-    # thinking 只认 enabled|disabled；reasoningEffort 只认 off|high|max，且 disabled 时只允许 off。
-    # 填了 schema 外的值（曾是默认 medium）不会在启动期报错：插件加载失败后桥被静默销毁，
-    # 症状拖到 session/new 或首个 prompt 才炸（"the ACP bridge has been disposed"）。档位映射见 dshThinkingEnv。
-    thinking: !!js "process.env.AGENTDECK_DSH_THINKING ?? 'enabled'"
-    reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'max'"
-    models:
-      - id: deepseek-v4-flash
-      - id: deepseek-v4-pro
-
-# 凭证：托管文档 ~/.dsh/.credentials.yaml 优先，继承环境与 .env 兜底
-# （否则每次启动都要外部注入 DEEPSEEK_API_KEY）。
-- id: credentials
-  name: '@deepseek-ai/dsh-credentials-local'
-${CREDENTIALS_CONFIG_MARKER}
-- id: sandbox
-  name: '@deepseek-ai/dsh-sandbox-local'
-
-- id: sandbox-policy
-  name: '@deepseek-ai/dsh-sandbox-policy'
-  config:
-    mode: !!js "process.env.DSH_PERMISSION_MODE ?? 'workspace-write'"
-    workspaceRoot: !!js process.cwd()
-
-- id: subprocess
-  name: '@deepseek-ai/dsh-subprocess-local'
-
-# shell 沙箱按平台分行（与 dsh-base 一致）：Windows 上 bash-sandbox 走
-# Linux 服务隔离，会以 E_ACCESSDENIED 拒绝执行，必须换 pwsh 行。
-- id: bash
-  name: '@deepseek-ai/dsh-bash-sandbox'
-  disabled: !!js process.platform === 'win32'
-  config:
-    timeoutMs: 60000
-
-- id: pwsh
-  name: '@deepseek-ai/dsh-pwsh-sandbox'
-  disabled: !!js process.platform !== 'win32'
-
-- id: approval
-  name: '@deepseek-ai/dsh-user-approval'
-  config:
-    policy: !!js "(process.env.DSH_PERMISSION_MODE ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"
-
-- id: acp-agent
-  name: '@deepseek-ai/dsh-acp-demo'
-  config:
-    provider: !!js "process.env.AGENTDECK_DSH_PROVIDER ?? 'deepseek-official'"
-    model: !!js "process.env.AGENTDECK_DSH_MODEL ?? 'deepseek-v4-pro'"
-    persistenceRoot: !!js "process.env.AGENTDECK_DSH_SESSIONS_ROOT ?? './.sessions'"
-    persistenceCompression: zstd
-    workspaceContext:
-      maxBytes: 65536
-    persona: |
-      You are a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}. Your bash tool runs under a file sandbox — a \`[sandbox: file access denied …]\` result is policy, not a command bug.
-
-      Verify your work by running the code or tests. Keep answers brief and factual.
-
-- id: token-meter
-  name: '@deepseek-ai/dsh-token-meter'
-
-- id: compaction-basic
-  name: '@deepseek-ai/dsh-compaction-basic'
-  config:
-    thresholdRatio: 0.8
-    retainRatio: 0.08
-    maxTokens: 8192
-    compactionRetries: 1
-
-- id: session-projection
-  name: '@deepseek-ai/dsh-session-projection'
-
-- id: fs-sandbox
-  name: '@deepseek-ai/dsh-fs-sandbox'
-  config:
-    cwd: !!js process.cwd()
-
-- id: fs-observation-policy
-  name: '@deepseek-ai/dsh-fs-observation-policy'
-
-- id: tool-fs
-  name: '@deepseek-ai/dsh-tool-fs'
-
-- id: tool-todo
-  name: '@deepseek-ai/dsh-tool-todo'
-  config:
-    allowParallelInProgress: true
-`
-
 export interface DshAcpBin {
   node: string
-  /** dsh-acp-demo 的 bin.js（<repo>/packages/examples/acp-demo/lib/bin.js） */
+  /** 缺省 = 'legacy' */
+  mode?: 'profile' | 'legacy'
+  /** profile：dsh CLI 的 lib/bin.js；legacy：<repo>/packages/examples/acp-demo/lib/bin.js */
   bin: string
-  /** deepseek-harness 仓库根（组合配置与插件链接的落点） */
-  repoRoot: string
+  /** legacy 必填：deepseek-harness 仓库根（组合配置与插件链接的落点） */
+  repoRoot?: string
 }
 
-/** 定位 ACP server 组件：优先 dshPath 设置指向的仓库，其次常规安装根扫描 */
-export function findDshAcpBin(dshBinPath?: string): DshAcpBin & { repoRoot: string } | null {
-  const roots: string[] = []
-  if (dshBinPath) {
-    // 设置页给的可能是 cli bin.js 或仓库根：向上归一到 deepseek-harness 根
-    let dir = path.dirname(path.resolve(dshBinPath))
-    for (let i = 0; i < 4; i++) {
-      if (path.basename(dir).toLowerCase() === 'deepseek-harness') { roots.push(dir); break }
-      const parent = path.dirname(dir)
-      if (parent === dir) break
-      dir = parent
-    }
-  }
-  for (const base of [process.env.DSH_HOME, 'D:\\Program Files', process.env.ProgramFiles ?? 'C:\\Program Files', path.join(os.homedir(), 'Projects'), os.homedir()]) {
-    if (base) roots.push(path.join(base, 'deepseek-harness'))
-  }
-  const node = findSystemNode() ?? process.execPath
-  for (const repoRoot of roots) {
-    const bin = path.join(repoRoot, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js')
-    if (fs.existsSync(bin)) return { node, bin, repoRoot }
-  }
-  return null
+export interface DshInstallation {
+  node: string
+  /** 可交给 node 执行的 dsh CLI 入口（lib/bin.js），未找到或路径无效为 null */
+  cliBin: string | null
+  /** 同一安装对应的 ACP 入口（profile 优先，其次 legacy acp-demo） */
+  acp: DshAcpBin | null
+  /** 显式传入了 dshPath 但目标无效（不存在或无法解析），调用方不得静默回退到全局安装 */
+  invalidCustomPath?: string
 }
 
-/** dsh ACP 组合的合法档位面（schema 只认这三个 effort 值，填错不在启动期报错而是桥被静默销毁） */
-const DSH_EFFORT_LADDER = ['high', 'max']
+const DSH_CLI_REL = path.join('apps', 'cli', 'lib', 'bin.js')
+const WIN_SHIM_RE = /\.(cmd|bat|ps1)$/i
+
+function isFile(file: string): boolean {
+  try { return fs.statSync(file).isFile() } catch { return false }
+}
+
+function isDir(dir: string): boolean {
+  try { return fs.statSync(dir).isDirectory() } catch { return false }
+}
+
+function realPathOrSelf(file: string): string {
+  try { return fs.realpathSync(file) } catch { return file }
+}
+
+/** 候选源码仓安装根目录 */
+function dshRootCandidates(): string[] {
+  const roots = [
+    process.env.DSH_HOME,
+    'D:\\Program Files',
+    process.env.ProgramFiles ?? 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'],
+    path.join(os.homedir(), 'Projects'),
+    os.homedir()
+  ].filter(Boolean) as string[]
+  return roots.map((r) => path.join(r, 'deepseek-harness'))
+}
+
+/** 该 dsh CLI 是否自带官方 ACP profile（依赖或已安装 @deepseek-ai/dsh-acp-app） */
+export function hasDshAcpProfile(dshCliBin: string): boolean {
+  try {
+    const packageDir = path.resolve(path.dirname(dshCliBin), '..')
+    if (fs.existsSync(path.join(packageDir, 'node_modules', '@deepseek-ai', 'dsh-acp-app'))) return true
+    const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown> }
+    return Boolean(manifest.dependencies?.['@deepseek-ai/dsh-acp-app'])
+  } catch {
+    return false
+  }
+}
+
+/** 仓库根下的完整安装解析（CLI + ACP 同源） */
+function inspectDshRepo(repoRoot: string, node: string): DshInstallation | null {
+  const cli = path.join(repoRoot, DSH_CLI_REL)
+  const hasCli = isFile(cli)
+  if (hasCli && hasDshAcpProfile(cli)) {
+    return { node, cliBin: cli, acp: { mode: 'profile', node, bin: cli } }
+  }
+  const demo = path.join(repoRoot, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js')
+  const acp: DshAcpBin | null = isFile(demo) ? { mode: 'legacy', node, bin: demo, repoRoot } : null
+  if (!hasCli && !acp) return null
+  return { node, cliBin: hasCli ? cli : null, acp }
+}
 
 /**
- * 思考强度 → 组合模板读的两个 env，档位经通用换算器换算。默认梯子 [high,max] + canDisable
- * （off → thinking=disabled + effort=off；low/medium/xhigh 就近落 high；high/max 精确命中），
- * 与旧映射表结果逐档一致。agent 显式设了思考协议/自定义梯子时用它换算，但结果必须钳回
- * dsh schema（off|high|max）——填 schema 外的值桥会被静默销毁。未设 = 不注入，走模板默认 enabled/max。
+ * 统一解析本机 dsh 安装（供 findDshBin / findDshAcpBin / probe / start 共用，杜绝各入口命中不同安装）：
+ * - 显式指定 custom 时只认该路径（支持 bin.js、Windows .cmd 垫片、symlink 与 deepseek-harness 仓库根），
+ *   无效路径绝不越权回退到 PATH 或常见扫描目录；
+ * - 未指定时依次检查 PATH 上的 dsh（支持 Windows 垫片与 macOS/Linux symlink）与常见 deepseek-harness 目录。
  */
-export function dshThinkingEnv(thinking?: ThinkingLevel, thinkingProtocol?: string): Record<string, string> {
-  if (!thinking) return {}
-  const explicit = explicitThinkingLadder(thinkingProtocol)
-  const ladder = explicit?.length ? explicit : DSH_EFFORT_LADDER
-  const value = resolveThinkingLevel(ladder, thinking, { canDisable: true }).value
-  // 关请求落到关闭语义（梯子关闭类原子或 canDisable 的字面 off）→ thinking=disabled 且 effort=off
-  if (thinking === 'off' && normalizeAtom(value) === 'off') return { AGENTDECK_DSH_THINKING: 'disabled', AGENTDECK_DSH_EFFORT: 'off' }
-  const effort = value === 'high' || value === 'max' ? value : 'high'
-  return { AGENTDECK_DSH_THINKING: 'enabled', AGENTDECK_DSH_EFFORT: effort }
+export function resolveDshInstallation(custom?: string): DshInstallation {
+  const node = findSystemNode() ?? process.execPath
+  const raw = custom?.trim()
+  if (raw) {
+    const target = path.resolve(raw)
+    if (isFile(target)) {
+      let resolvedNode = node
+      let script = target
+      if (process.platform === 'win32' && WIN_SHIM_RE.test(target)) {
+        const inspected = inspectCliPath(target)
+        if (!('command' in inspected) || !inspected.prefixArgs[0] || !isFile(inspected.prefixArgs[0])) {
+          return { node, cliBin: null, acp: null, invalidCustomPath: raw }
+        }
+        resolvedNode = inspected.command === process.execPath ? node : inspected.command
+        script = inspected.prefixArgs[0]
+      } else {
+        script = realPathOrSelf(target)
+      }
+      if (hasDshAcpProfile(script)) {
+        return { node: resolvedNode, cliBin: script, acp: { mode: 'profile', node: resolvedNode, bin: script } }
+      }
+      let dir = path.dirname(script)
+      for (let i = 0; i < 4; i++) {
+        if (path.basename(dir).toLowerCase() === 'deepseek-harness') {
+          const repo = inspectDshRepo(dir, resolvedNode)
+          return { node: resolvedNode, cliBin: script, acp: repo?.acp ?? null }
+        }
+        const parent = path.dirname(dir)
+        if (parent === dir) break
+        dir = parent
+      }
+      return { node: resolvedNode, cliBin: script, acp: null }
+    }
+    if (isDir(target)) {
+      const repo = inspectDshRepo(target, node)
+      return repo ?? { node, cliBin: null, acp: null, invalidCustomPath: raw }
+    }
+    // 兼容源码仓旧式默认配置（如 dshPath 指向 <existingRepo>/apps/cli/lib/bin.js 但仅构建了 acp-demo）
+    if (target.toLowerCase().endsWith(path.sep + DSH_CLI_REL.toLowerCase())) {
+      const repoRoot = path.resolve(target, '..', '..', '..', '..')
+      if (isDir(repoRoot) && path.basename(repoRoot).toLowerCase() === 'deepseek-harness') {
+        const repo = inspectDshRepo(repoRoot, node)
+        if (repo) return repo
+      }
+    }
+    return { node, cliBin: null, acp: null, invalidCustomPath: raw }
+  }
+
+  const resolved = resolveCli('dsh')
+  if (resolved) {
+    const rawTarget = resolved.prefixArgs[0] ?? (resolved.command ? realPathOrSelf(resolved.command) : undefined)
+    if (rawTarget && isFile(rawTarget) && !(process.platform === 'win32' && WIN_SHIM_RE.test(rawTarget))) {
+      const resolvedNode = resolved.prefixArgs.length
+        ? (resolved.command === process.execPath ? node : resolved.command)
+        : node
+      const acp: DshAcpBin | null = hasDshAcpProfile(rawTarget)
+        ? { mode: 'profile', node: resolvedNode, bin: rawTarget }
+        : null
+      return { node: resolvedNode, cliBin: rawTarget, acp }
+    }
+  }
+
+  for (const repoRoot of dshRootCandidates()) {
+    const repo = inspectDshRepo(repoRoot, node)
+    if (repo) return repo
+  }
+  return { node, cliBin: null, acp: null }
 }
+
+/** 定位 ACP server 组件（薄包装 resolveDshInstallation，与 findDshBin 共享单一解析源） */
+export function findDshAcpBin(dshBinPath?: string): DshAcpBin | null {
+  return resolveDshInstallation(dshBinPath).acp
+}
+
+export { dshThinkingEnv, resolveDshAcpModelOption, resolveDshAcpReasoningEffort, sanitizeDshSystemPrompt }
 
 /** 首回合可降级的失败，调用方同时检查 prompt 的传输证据。 */
 export class AcpBootError extends Error {
   constructor(message: string, readonly delivery: 'not_sent' | 'rejected' = 'not_sent') {
     super(message)
     this.name = 'AcpBootError'
-  }
-}
-
-/**
- * Windows 沙箱行自愈：组合配置引用 @deepseek-ai/dsh-pwsh-sandbox，但源码仓库的
- * examples 工作区（组合配置的解析锚）未链接它（demo 组合是 Linux 向的）。
- * 按需补一个 junction——与 pnpm 链接 workspace 包的方式一致，pnpm install
- * 会清掉、下次启动重建。失败不致命：boot 会给出缺包错误并回退 headless。
- */
-function ensureWin32PwshLink(repoRoot: string) {
-  if (process.platform !== 'win32') return
-  const scope = path.join(repoRoot, 'examples', 'node_modules', '@deepseek-ai')
-  const link = path.join(scope, 'dsh-pwsh-sandbox')
-  if (fs.existsSync(link)) return
-  const target = path.join(repoRoot, 'packages', 'shell', 'pwsh-sandbox')
-  if (!fs.existsSync(path.join(target, 'package.json'))) return
-  fs.mkdirSync(scope, { recursive: true })
-  try {
-    fs.symlinkSync(target, link, 'junction')
-  } catch {
-    // 无权限或被策略拦截：留给 boot 报缺包错误
   }
 }
 
@@ -256,6 +248,8 @@ function resolveAcpPermissionOutcome(mapping: AcpPermissionMapping, choice: Perm
 interface AcpTurn {
   texts: string[]
   delivery: TurnDelivery
+  first: boolean
+  promptSent: boolean
   resolve: (r: BackendTurnResult) => void
 }
 
@@ -470,8 +464,14 @@ export interface DshAcpSessionOptions {
   acp: DshAcpBin
   /** 首回合身份：本连接会把消息归属到它，并原样回传 */
   turn?: BackendTurnStamp
-  /** 凭证桥接（dsh-credentials.ts）：null = 不桥接；缺省 = 按 ~/.dsh 凭证文档现判现同步 */
+  /** 凭证桥接（dsh-credentials.ts，仅 legacy）：null = 不桥接；缺省 = 按 ~/.dsh 凭证文档现判现同步 */
   credentials?: DshCredentialsBridge | null
+  /** 跨进程恢复的会话 id：恢复不了就失败（delivery=not_sent），绝不改开新会话 */
+  resumeSessionId?: string
+  /** 宿主系统提示：profile 经 --patch 注入；legacy 无系统提示层，拼在首条消息前 */
+  systemPrompt?: string
+  mcpEndpoint?: BackendMcpEndpoint
+  extraMcpServers?: BackendExtraMcpServer[]
 }
 
 /**
@@ -479,55 +479,90 @@ export interface DshAcpSessionOptions {
  * 握手和建会话独立于 prompt，首回合降级由 prompt 的传输证据决定。
  */
 export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<BackendSession> {
-  const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn } = opts
-  const credentials = opts.credentials === undefined ? resolveDshCredentialsBridge() : opts.credentials
+  const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn, resumeSessionId, mcpEndpoint, extraMcpServers } = opts
+  const isProfile = acp.mode === 'profile'
+  const systemPrompt = opts.systemPrompt?.trim() ? opts.systemPrompt : undefined
+  // 恢复请求或携带必需 MCP 端点时，任何启动失败绝不降级 headless（避免静默开新会话或丢失协作工具）
+  const noFallback = Boolean(resumeSessionId || mcpEndpoint)
+  const bootFailure = (message: string) => noFallback
+    ? Object.assign(new Error(message), { delivery: 'not_sent' as const })
+    : new AcpBootError(message)
+  if (mcpEndpoint && !isProfile) {
+    throw Object.assign(new Error('旧版 dsh ACP 兼容模式不支持挂载 AgentDeck MCP 端点（需官方 @deepseek-ai/dsh >= 0.2.2）'), { delivery: 'not_sent' as const })
+  }
   // 回合与许可的归属内核（dsh-ownership.ts）：每回合一个不可变通道、连接级许可闸门
   const channels = createDshTurnChannels(events, firstTurn)
   const channel = () => channels.channel()
   const setTurn = channels.setTurn
   const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => channel()?.onEvent({ ...e, ts: Date.now() })
 
-  // 组合配置必须落在 dsh 仓库的 examples 工作区内：loader 以 config 所在目录为
-  // 锚向上解析 @deepseek-ai/* 插件包（examples/acp-agent 是唯一同时链接
-  // acp-demo 与 llm/credentials 组件的锚点；系统 tmp 或仓库根都解析不到）。
-  const configDir = path.join(acp.repoRoot, 'examples', 'acp-agent')
-  const configPath = path.join(configDir, 'agentdeck.cordis.yml')
-  try {
-    fs.mkdirSync(configDir, { recursive: true })
-    fs.writeFileSync(
-      configPath,
-      ACP_COMPOSITION.replace(CREDENTIALS_CONFIG_MARKER, credentials ? dshCredentialsRedirectYaml('  ', credentials.documentPath) : ''),
-      'utf8'
-    )
-    ensureWin32PwshLink(acp.repoRoot)
-  } catch (e) {
-    throw new AcpBootError(`无法在 dsh 仓库内准备 ACP 组合配置（${configPath}）：${e instanceof Error ? e.message : String(e)}`)
-  }
-  // 会话落盘默认走 ~/.agentdeck（对齐共享目录约定）
-  const sessionsRoot = process.env.AGENTDECK_DSH_SESSIONS_ROOT
-    ?? path.join(os.homedir(), '.agentdeck', 'dsh-sessions')
-  fs.mkdirSync(sessionsRoot, { recursive: true })
-
   const env: Record<string, string> = {
     // electron 充当 node 时必须带此标记，否则按 GUI 应用启动不退出
     ...(acp.node === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
     // yolo 全放行（与 claude --dangerously-skip-permissions 同语义）；其余模式走沙箱+审批
-    DSH_PERMISSION_MODE: mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
-    AGENTDECK_DSH_SESSIONS_ROOT: sessionsRoot
+    DSH_PERMISSION_MODE: mode === 'yolo' ? 'danger-full-access' : 'workspace-write'
   }
-  if (model) {
-    if (model.includes('/')) {
-      env.AGENTDECK_DSH_PROVIDER = model.split('/')[0]
-      env.AGENTDECK_DSH_MODEL = model.split('/')[1]
-    } else {
-      env.AGENTDECK_DSH_MODEL = model
-    }
+  // legacy 会话落盘默认走 ~/.agentdeck（对齐共享目录约定）
+  const sessionsRoot = process.env.AGENTDECK_DSH_SESSIONS_ROOT
+    ?? path.join(os.homedir(), '.agentdeck', 'dsh-sessions')
+  let args: string[]
+  let patchPath: string | undefined
+  let patchOwned = false
+  const removePatch = () => {
+    if (!patchOwned || !patchPath) return
+    patchOwned = false
+    try { fs.rmSync(patchPath, { force: true }) } catch {}
   }
-  // 思考强度：模板经 !!js 读这两个 env（未设 = 模板默认 enabled/max）
-  Object.assign(env, dshThinkingEnv(thinking, thinkingProtocol))
 
-  const effectiveCwd = resolveBackendCwd(workdir)
-  const conn = new AcpConnection(acp.node, [acp.bin, '--config', configPath], effectiveCwd, env)
+  if (isProfile) {
+    args = [acp.bin, '--profile', 'acp']
+    if (systemPrompt) {
+      patchPath = path.join(os.tmpdir(), `agentdeck-dsh-patch-${process.pid}-${randomBytes(6).toString('hex')}.yml`)
+      try {
+        fs.writeFileSync(patchPath, `- id: system-prompt\n  config:\n    personaSuffix: ${JSON.stringify(sanitizeDshSystemPrompt(systemPrompt))}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        patchOwned = true
+      } catch (e) {
+        throw bootFailure(`无法写入 dsh 系统提示补丁（${patchPath}）：${e instanceof Error ? e.message : String(e)}`)
+      }
+      args.push('--patch', patchPath)
+    }
+  } else {
+    const repoRoot = acp.repoRoot
+    if (!repoRoot) throw bootFailure('dsh ACP 兼容模式缺少 deepseek-harness 仓库根')
+    const credentials = opts.credentials === undefined ? resolveDshCredentialsBridge() : opts.credentials
+    let configPath: string
+    try {
+      configPath = prepareLegacyAcpConfig(repoRoot, credentials)
+    } catch (e) {
+      throw bootFailure(`无法在 dsh 仓库内准备 ACP 组合配置：${e instanceof Error ? e.message : String(e)}`)
+    }
+    fs.mkdirSync(sessionsRoot, { recursive: true })
+
+    if (model) {
+      if (model.includes('/')) {
+        env.AGENTDECK_DSH_PROVIDER = model.split('/')[0]
+        env.AGENTDECK_DSH_MODEL = model.split('/')[1]
+      } else {
+        env.AGENTDECK_DSH_MODEL = model
+      }
+    }
+    // 思考强度：模板经 !!js 读这两个 env（未设 = 模板默认 enabled/max）
+    Object.assign(env, dshThinkingEnv(thinking, thinkingProtocol))
+    env.AGENTDECK_DSH_SESSIONS_ROOT = sessionsRoot
+    args = [acp.bin, '--config', configPath]
+  }
+
+  let effectiveCwd: string
+  let conn: AcpConnection
+  try {
+    effectiveCwd = resolveBackendCwd(workdir)
+    conn = new AcpConnection(acp.node, args, effectiveCwd, env)
+  } catch (e) {
+    removePatch()
+    const err = e instanceof Error ? e : new Error(String(e))
+    throw Object.assign(err, { delivery: 'not_sent' as const })
+  }
+  void conn.exited.then(removePatch)
   // 连接级许可归属（dsh-ownership.ts）：本连接稳定不复用的 connectionId、同号替换作废
   // 旧槽、停机撤卡；进程真实退出/关闭兜底全撤（迟到的决策不再回包）
   const permission = createDshPermissionOwnership(conn)
@@ -542,6 +577,11 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   let sawStartupActivity = false
   let cancelRequested = false
   let firstTurnReplayable = false
+  // 服务端公布的会话配置项（session/new|resume 返回，config_option_update / set 响应刷新）
+  let configOptions: unknown
+  let sawProtocolUsage = false
+  let usageFingerprint = ''
+  const toolCalls = new Map<string, { title: string; edit: ReturnType<typeof parseEditMeta> }>()
   const recordActivity = () => {
     if (turn) turn.delivery = 'accepted'
     else sawStartupActivity = true
@@ -551,6 +591,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     const t = turn
     permission.revokeAll('dsh ACP turn ended')
     turn = undefined
+    toolCalls.clear()
     const stopped = cancelRequested || conn.isClosed
     if (r.delivery === 'rejected' && (t.delivery === 'accepted' || stopped || (first && sawStartupActivity))) {
       r.delivery = t.delivery
@@ -566,23 +607,81 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
 
   conn.onNotification = (method, params) => {
     if (params.sessionId !== undefined && params.sessionId !== sessionId) return
+    const update = (params.update ?? {}) as Record<string, unknown>
+    const kind = update.sessionUpdate
+    // 会话级配置与回合无关：空闲期推来的也要收
+    if (method === 'session/update' && kind === 'config_option_update' && Array.isArray(update.configOptions)) {
+      configOptions = update.configOptions
+    }
     if (method === 'session/update' && (!turn || cancelRequested)) return
     if (method !== 'session/update') {
       channel()?.onHeartbeat?.()
       return
     }
-    const update = (params.update ?? {}) as Record<string, unknown>
-    const kind = update.sessionUpdate
     if (kind !== 'available_commands_update' && kind !== 'current_mode_update' && kind !== 'config_option_update') {
       recordActivity()
     }
     channel()?.onTurnActivity?.(method)
-    if (update.sessionUpdate !== 'agent_message_chunk') return
-    const content = (update.content ?? {}) as Record<string, unknown>
-    if (content.type === 'text' && typeof content.text === 'string' && content.text) {
-      turn?.texts.push(content.text)
-      emit({ kind: 'text', text: content.text })
+    if (kind === 'usage_update') {
+      reportUsage(update.used, update.size)
+      return
     }
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      reportTool(kind, update)
+      return
+    }
+    if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk') return
+    const content = (update.content ?? {}) as Record<string, unknown>
+    if (content.type !== 'text' || typeof content.text !== 'string' || !content.text) return
+    if (kind === 'agent_thought_chunk') {
+      // 思考流归入工作过程（status + reasoning.delta），绝不走 kind:'text' 混入正文气泡
+      emit({ kind: 'status', type: 'reasoning.delta', durability: 'live', durable: false, text: content.text, data: { reasoning: true } })
+      return
+    }
+    turn?.texts.push(content.text)
+    emit({ kind: 'text', text: content.text })
+  }
+
+  function reportUsage(used: unknown, size: unknown) {
+    if (typeof used !== 'number' || typeof size !== 'number' || !(size > 0)) return
+    // 协议自带 usage 后，落盘轮询让位；仅上报协议真实给的 used/size（不猜测压缩比率）
+    sawProtocolUsage = true
+    clearInterval(ctxTimer)
+    ctxTimer = undefined
+    const patch = {
+      usedTokens: Math.round(used),
+      maxTokens: Math.round(size),
+      maxTokensSource: 'provider' as const
+    }
+    const fingerprint = JSON.stringify(patch)
+    if (fingerprint === usageFingerprint) return
+    usageFingerprint = fingerprint
+    channel()?.onContextUsage?.(patch)
+  }
+
+  function reportTool(kind: 'tool_call' | 'tool_call_update', update: Record<string, unknown>) {
+    const toolId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
+    if (!toolId) return
+    if (kind === 'tool_call') {
+      const title = typeof update.title === 'string' && update.title ? update.title : 'dsh 工具调用'
+      const args = stringifyToolArgs(update.rawInput)
+      const edit = parseEditMeta(title, args)
+      toolCalls.set(toolId, { title, edit })
+      emit(toolEvent('started', title, { toolId, input: update.rawInput, args: args.slice(0, 200) }, edit))
+      return
+    }
+    if (update.status !== 'completed' && update.status !== 'failed') return
+    const call = toolCalls.get(toolId)
+    toolCalls.delete(toolId)
+    const output = (Array.isArray(update.content) ? update.content : [])
+      .map((item: unknown) => {
+        const block = (item as { content?: { type?: unknown; text?: unknown } } | null)?.content
+        return block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
+      })
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 4000)
+    emit(toolEvent('result', call?.title ?? 'dsh 工具调用', { toolId, ok: update.status !== 'failed', output, preview: output.slice(0, 300) }, call?.edit))
   }
 
   conn.onServerRequest = (id, method, params) => {
@@ -630,26 +729,78 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } }
     }, 30_000)
     if (init.error) throw new Error(`dsh ACP initialize 失败: ${init.error.message}`)
-    const created = await conn.request('session/new', {
+    const caps = (init.result as { agentCapabilities?: { sessionCapabilities?: { resume?: unknown; close?: unknown }; mcpCapabilities?: { http?: unknown } } } | undefined)?.agentCapabilities
+    const supportsResume = Boolean(caps?.sessionCapabilities?.resume)
+    const supportsClose = Boolean(caps?.sessionCapabilities?.close)
+    const supportsHttpMcp = Boolean(caps?.mcpCapabilities?.http)
+    if (resumeSessionId && !supportsResume) throw new Error('当前 dsh ACP server 不支持 session/resume，无法恢复原会话')
+    if (mcpEndpoint && (!isProfile || !supportsHttpMcp)) {
+      throw new Error('当前 dsh ACP server 未声明 Streamable HTTP MCP 能力，无法挂载 AgentDeck 协作端点')
+    }
+
+    let mcpServers: DshAcpMcpServer[] = []
+    if (isProfile && (mcpEndpoint || extraMcpServers?.length)) {
+      const built = buildDshAcpMcpServers(mcpEndpoint, extraMcpServers, findOnPath)
+      mcpServers = built.servers.filter((server) => {
+        if (supportsHttpMcp || !('type' in server)) return true
+        built.skipped.push({ name: server.name, reason: 'dsh ACP server 未声明 http MCP 能力' })
+        return false
+      })
+      if (built.skipped.length) {
+        emit({ kind: 'status', text: `dsh ACP 未挂载 MCP：${built.skipped.map((s) => `${s.name}（${s.reason}）`).join('；')}` })
+      }
+    }
+
+    const method = resumeSessionId ? 'session/resume' : 'session/new'
+    const opened = await conn.request(method, {
+      ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
       cwd: path.resolve(effectiveCwd),
-      mcpServers: []
+      mcpServers
     }, 30_000)
-    if (created.error) throw new Error(`dsh ACP session/new 失败: ${created.error.message}`)
-    const sessionId = (created.result as Record<string, unknown> | undefined)?.sessionId
-    if (typeof sessionId !== 'string' || !sessionId) throw new Error('dsh ACP session/new 未返回 sessionId')
-    return sessionId
+    if (opened.error) throw new Error(`dsh ACP ${method} 失败: ${opened.error.message}`)
+    const result = opened.result as { sessionId?: unknown; configOptions?: unknown } | undefined
+    configOptions = result?.configOptions
+    const id = resumeSessionId ?? result?.sessionId
+    if (typeof id !== 'string' || !id) throw new Error('dsh ACP session/new 未返回 sessionId')
+    return { id, supportsClose }
   })()
 
+  let supportsClose = false
   try {
-    sessionId = await boot
+    ({ id: sessionId, supportsClose } = await boot)
   } catch (e) {
     const mayFallback = !conn.isClosed && !sawStartupActivity
     void conn.kill().catch(() => {})
-    if (mayFallback) throw new AcpBootError(e instanceof Error ? e.message : String(e))
+    removePatch()
+    const message = e instanceof Error ? e.message : String(e)
+    if (noFallback || mayFallback) throw bootFailure(message)
     throw e
   }
   channel()?.onSessionId?.(sessionId)
-  emit({ kind: 'status', text: 'dsh ACP 会话就绪（流式事件/续聊）' })
+  emit({ kind: 'status', text: resumeSessionId ? 'dsh ACP 会话已恢复' : 'dsh ACP 会话就绪（流式事件/续聊）' })
+
+  const setConfigOption = async (option: Record<string, unknown> | undefined, value: string | null) => {
+    if (!option || typeof option.id !== 'string' || value === null || option.currentValue === value) return
+    try {
+      const reply = await conn.request('session/set_config_option', { sessionId, configId: option.id, value }, 30_000)
+      if (reply.error) throw new Error(reply.error.message)
+      const next = (reply.result as { configOptions?: unknown } | undefined)?.configOptions
+      if (Array.isArray(next)) configOptions = next
+    } catch (e) {
+      emit({ kind: 'status', text: `dsh ACP 设置 ${option.id} 失败，沿用当前值：${(e instanceof Error ? e.message : String(e)).slice(0, 160)}` })
+    }
+  }
+  const applyModelOption = async () => {
+    if (!model) return
+    const value = resolveDshAcpModelOption(configOptions, model)
+    if (value === null) {
+      emit({ kind: 'status', text: `dsh 未公布模型 ${model}，沿用当前模型` })
+      return
+    }
+    await setConfigOption(findAcpConfigOption(configOptions, isDshModelOption), value)
+  }
+  const applyThinkingOption = (level: ThinkingLevel, protocol?: string) =>
+    setConfigOption(findAcpConfigOption(configOptions, isDshReasoningOption), resolveDshAcpReasoningEffort(level, configOptions, protocol))
 
   // ── 会话上下文窗口监测：异步轮询 dsh 自己落盘的 session.jsonl.zstd ────────────
   // ACP 协议本身不推 usage，落盘文件才是 token 计量真相源；每回合期间异步单飞轮询，回合结束再补采一次。
@@ -663,7 +814,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     task = (async () => {
       try {
         const { patch } = await readDshContextUsageAsync(sessionId, { sessionsRoot, nodePath: acp.node })
-        if (!patch || turn !== current) return
+        if (!patch || turn !== current || sawProtocolUsage) return
         const fingerprint = JSON.stringify(patch)
         if (fingerprint === ctxFingerprint) return
         ctxFingerprint = fingerprint
@@ -677,8 +828,9 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     ctxPolling = task
     return task
   }
+  // 官方 ACP 的会话落在 dsh 自己的目录且直推 usage_update，无需轮询
   const startContextPolling = () => {
-    if (ctxTimer) return
+    if (ctxTimer || isProfile || sawProtocolUsage) return
     const configured = Number(process.env.AGENTDECK_DSH_CTX_POLL_MS)
     const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : 3000
     void pollContextUsage()
@@ -690,24 +842,35 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       clearInterval(ctxTimer)
       ctxTimer = undefined
     }
-    if (finalSample) {
+    if (finalSample && !isProfile && !sawProtocolUsage) {
       await Promise.race([pollContextUsage(), new Promise<void>((resolve) => setTimeout(resolve, 600))])
     }
   }
 
-  const runTurn = async (content: string, stamp?: BackendTurnStamp, first = false) => {
+  const runTurn = async (content: string, stamp?: BackendTurnStamp, first = false, configure?: () => Promise<void>) => {
     // 新回合开新通道：旧通道连同它的身份一起作废，迟到消息带不回新回合
     setTurn(stamp)
     cancelRequested = false
     let current!: AcpTurn
     const result = new Promise<BackendTurnResult>((resolve) => {
-      turn = current = { texts: [], delivery: 'not_sent', resolve }
+      turn = current = { texts: [], delivery: 'not_sent', first, promptSent: false, resolve }
     })
     startContextPolling()
+    if (configure) {
+      // 配置期间如被 stop/close，result 会立刻结算，不再干等 30s 配置超时
+      await Promise.race([configure(), result])
+      // 配置期间被停止/关闭：丢弃过期配置，绝不再发 prompt
+      if (turn !== current) return result
+      if (cancelRequested) {
+        settleTurn({ ok: false, response: '', error: '回合已取消', delivery: 'not_sent' }, first)
+        return result
+      }
+    }
     void conn.request('session/prompt', {
       sessionId,
       prompt: [{ type: 'text', text: content }]
     }, 24 * 60 * 60 * 1000, () => {
+      current.promptSent = true
       current.delivery = 'uncertain'
       if (first) events.onInitialPromptWrite?.()
     }).then(
@@ -750,11 +913,18 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     return result
   }
 
-  const first = await runTurn(prompt, firstTurn, true)
+  const firstContent = !isProfile && systemPrompt && !resumeSessionId ? `${systemPrompt}\n\n${prompt}` : prompt
+  const configureFirst = Array.isArray(configOptions) && (model || thinking)
+    ? async () => {
+        await applyModelOption()
+        if (thinking) await applyThinkingOption(thinking, thinkingProtocol)
+      }
+    : undefined
+  const first = await runTurn(firstContent, firstTurn, true, configureFirst)
   if (first.error) {
     // 首回合失败就没有会话交回调用方，连接无处可关：在这里自己收（否则 ACP 进程挂到应用退出）
     void conn.kill().catch(() => {})
-    if (firstTurnReplayable) {
+    if (firstTurnReplayable && !noFallback) {
       throw new AcpBootError(first.error, first.delivery === 'rejected' ? 'rejected' : 'not_sent')
     }
     throw Object.assign(new Error(first.error), { delivery: first.delivery })
@@ -765,8 +935,12 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     // ACP's session/prompt response is the protocol turn boundary: the next
     // prompt is not sent until that response has settled all prior updates.
     turnScoped: true,
-    async send(content, stamp) {
-      const r = await runTurn(content, stamp)
+    async send(content, stamp, turnOpts) {
+      const level = turnOpts?.thinking
+      const configure = level && Array.isArray(configOptions)
+        ? () => applyThinkingOption(level, turnOpts.thinkingProtocol ?? thinkingProtocol)
+        : undefined
+      const r = await runTurn(content, stamp, false, configure)
       if (!r.ok && r.error) throw Object.assign(new Error(r.error), { delivery: r.delivery })
     },
     async stop() {
@@ -774,6 +948,11 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       // 停机撤卡：回合中止即在途审批全部撤销（卡片随 requestSignal 关闭、迟到决策不再
       // 回包），不残留可误答已废弃回合的 pending；连接本身还活着，不影响后续回合
       permission.revokeAll('dsh ACP turn stopped')
+      if (turn && !turn.promptSent) {
+        // 仍在 set_config_option 配置窗口（prompt 未写出）：立即以 not_sent 结算，不等配置超时
+        settleTurn({ ok: false, response: '', error: '回合已取消', delivery: 'not_sent' }, turn.first)
+        return
+      }
       conn.notify('session/cancel', { sessionId })
     },
     async close() {
@@ -783,6 +962,9 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       channels.detach()
       // 连接终结先撤卡再杀进程：撤卡同步生效，不依赖 exited promise 的时序
       permission.close('dsh ACP session closed')
+      // 让 dsh 先把会话落盘，紧接着的跨进程 resume 才看得到
+      if (supportsClose && isProfile) await conn.request('session/close', { sessionId }, 1500).catch(() => {})
+      removePatch()
       const result = await conn.kill()
       if (!result.ok) throw new Error(result.error || 'DSH ACP process cleanup failed')
     }

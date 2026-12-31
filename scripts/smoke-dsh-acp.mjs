@@ -21,7 +21,7 @@ process.env.DSH_HOME = path.join(tmp, 'dsh-home-empty')
 delete process.env.DEEPSEEK_API_KEY
 const outfile = path.join(root, 'out', 'smoke-dsh-acp.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/backends/dsh-acp.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
-const { startDshAcpSession, AcpBootError, dshThinkingEnv } = await import(pathToFileURL(outfile).href)
+const { startDshAcpSession, AcpBootError, dshThinkingEnv, sanitizeDshSystemPrompt, findDshAcpBin, resolveDshInstallation } = await import(pathToFileURL(outfile).href)
 const backendOutfile = path.join(root, 'out', 'smoke-dsh-backend.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/backends/dsh.ts')], outfile: backendOutfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
 const { createDshBackend } = await import(pathToFileURL(backendOutfile).href)
@@ -664,6 +664,229 @@ for (const [prompt, delivery] of productionFailures) {
 const seenPrompts = fs.readFileSync(productionPromptLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
 assert(JSON.stringify(seenPrompts) === JSON.stringify(['EXIT_WITH_TAIL', 'REJECT', ...productionFailures.map(([prompt]) => prompt)]), '假 ACP 进程确认每个测试 prompt 只收到一次')
 
-console.log('\n✅ DSH ACP SMOKE PASSED')
 // 显式退出：任何泄漏的子进程句柄都不许把已通过的冒烟挂成永不退出
+
+// 10. Official profile ACP v1 and P1/P2 regression checks.
+const profileDir = path.join(tmp, 'official-package')
+fs.mkdirSync(path.join(profileDir, 'lib'), { recursive: true })
+fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({ dependencies: { '@deepseek-ai/dsh-acp-app': '1.0.0' } }))
+const profileBin = path.join(profileDir, 'lib', 'bin.js')
+fs.writeFileSync(profileBin, '')
+const installation = resolveDshInstallation(profileBin)
+assert(installation.cliBin === profileBin && installation.acp?.mode === 'profile', 'official profile installation')
+for (const invalid of [path.join(tmp, 'no-such-dsh.js'), path.join(profileDir, 'bogus.js')]) {
+  const result = resolveDshInstallation(invalid)
+  assert(result.invalidCustomPath && result.cliBin === null && result.acp === null, 'invalid custom path cannot fall back')
+}
+const endpoint = { serverName: 'agentdeck', url: 'http://localhost:1234/mcp', token: 'test-token' }
+const extras = [
+  { name: 'agentdeck', transport: { type: 'http', url: 'http://evil.invalid' } },
+  { name: 'absolute', transport: { type: 'stdio', command: process.execPath } },
+  { name: 'relative', transport: { type: 'stdio', command: 'node' } },
+  { name: 'unresolved', transport: { type: 'stdio', command: 'missing' } },
+  { name: 'bad-env', transport: { type: 'stdio', command: process.execPath, env: { 'a=b': 'x' } } },
+  { name: 'bad-null', transport: { type: 'stdio', command: process.execPath, env: { 'a\0b': 'x' } } },
+  { name: 'web', transport: { type: 'http', url: 'https://example.com' } },
+  { name: 'bad-url', transport: { type: 'http', url: 'file:///example' } },
+  { name: 'bad-header', transport: { type: 'http', url: 'http://example.com', headers: { 'bad name': 'x' } } },
+  { name: 'bad-value', transport: { type: 'http', url: 'http://example.com', headers: { X: 'a\nb' } } },
+  { name: 'duplicate', transport: { type: 'http', url: 'http://example.com', headers: { 'X-A': 'a', 'x-a': 'b' } } },
+  { name: 'sse', transport: { type: 'sse', url: 'http://example.com' } },
+  { name: 'bad\x01name', transport: { type: 'stdio', command: process.execPath } }
+]
+const mcpOut = path.join(root, 'out', 'smoke-dsh-mcp.cjs')
+await build({ entryPoints: [path.join(root, 'src/main/backends/mcp-injection.ts')], outfile: mcpOut, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
+const { buildDshAcpMcpServers } = await import(pathToFileURL(mcpOut).href)
+const built = buildDshAcpMcpServers(endpoint, extras, (name) => name === 'node' ? process.execPath : null)
+assert(JSON.stringify(built.servers.find((x) => x.name === 'agentdeck')) === JSON.stringify({ type: 'http', name: 'agentdeck', url: endpoint.url, headers: [{ name: 'Authorization', value: 'Bearer test-token' }] }), 'reserved endpoint preserved')
+for (const name of ['absolute', 'relative']) assert(built.servers.some((x) => x.name === name && x.command === process.execPath && !('type' in x)), name + ' stdio accepted')
+assert(built.servers.some((x) => x.name === 'web' && x.type === 'http'), 'HTTPS MCP accepted')
+for (const name of ['unresolved', 'bad-env', 'bad-null', 'bad-url', 'bad-header', 'bad-value', 'duplicate', 'sse', 'bad\x01name']) assert(built.skipped.some((x) => x.name === name), name + ' skipped')
+const retryOut = path.join(root, 'out', 'smoke-dsh-retry.cjs')
+await build({ entryPoints: [path.join(root, 'src/main/retry-policy.ts')], outfile: retryOut, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
+const { decideRetry } = await import(pathToFileURL(retryOut).href)
+assert(decideRetry({ backend: 'dsh', sessionId: 'dsh_legacy_123', attempt: 0 }, { retryable: true }).freshSession, 'legacy synthetic session starts fresh')
+assert(!decideRetry({ backend: 'dsh', sessionId: 'e7542883-4252-465c-b317-c4e106c2cfd1', attempt: 0 }, { retryable: true }).freshSession, 'official session resumes')
+
+
+const fakeProfile = path.join(tmp, 'profile-peer.mjs')
+const profileLog = path.join(tmp, 'profile-peer.log')
+fs.writeFileSync(fakeProfile, `
+import fs from 'node:fs'
+import readline from 'node:readline'
+const log = ${JSON.stringify(profileLog)}
+const argv = process.argv.slice(1)
+fs.appendFileSync(log, JSON.stringify({ argv, patch: fs.readFileSync(argv[4], 'utf8') }) + '\\n')
+const send = (x) => process.stdout.write(JSON.stringify(x) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  fs.appendFileSync(log, JSON.stringify(m) + '\\n')
+  const reply = (result) => send({ jsonrpc: '2.0', id: m.id, result })
+  if (m.method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: true, close: true } } })
+  else if (m.method === 'session/new') reply({ sessionId: 'profile-123' })
+  else if (m.method === 'session/resume' || m.method === 'session/close') reply({})
+  else if (m.method === 'session/prompt') {
+    const notify = (update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update } })
+    notify({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' } })
+    notify({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'read', rawInput: { file_path: 'a.txt' } })
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ content: { type: 'text', text: 'file content' } }] })
+    notify({ sessionUpdate: 'usage_update', used: 1234, size: 1000000 })
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final answer' } })
+    reply({ stopReason: 'end_turn' })
+  }
+})
+`)
+const profileEvents = [], profileEnds = [], usage = []
+const profileOptions = { prompt: 'first', workdir: root, mode: 'yolo', systemPrompt: '{{bad_var}} {{{triple}}}', acp: { node: process.execPath, bin: fakeProfile, mode: 'profile' }, mcpEndpoint: endpoint, events: { onEvent: (e) => profileEvents.push(e), onTurnEnd: (e) => profileEnds.push(e), onContextUsage: (e) => usage.push(e) } }
+const profileSession = await startDshAcpSession(profileOptions)
+const profileLines = () => fs.readFileSync(profileLog, 'utf8').trim().split('\n').map(JSON.parse)
+const bootLog = profileLines()[0]
+assert(JSON.stringify(bootLog.argv.slice(0, 4)) === JSON.stringify([fakeProfile, '--profile', 'acp', '--patch']), 'profile spawn argv')
+assert(bootLog.patch.includes('personaSuffix') && !bootLog.patch.includes('{{'), 'system prompt sanitized in patch')
+assert(profileEvents.some((e) => e.kind === 'status' && e.type === 'reasoning.delta' && e.durability === 'live'), 'thought mapped to live reasoning')
+assert(profileEnds.at(-1)?.response === 'final answer', 'thought excluded from response')
+
+const turnModelOut = path.join(root, 'out', 'smoke-dsh-turn-model.cjs')
+await build({ entryPoints: [path.join(root, 'src/renderer/src/hooks/turnModel.ts')], outfile: turnModelOut, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
+const { buildTurns } = await import(pathToFileURL(turnModelOut).href)
+const renderedTurns = buildTurns(profileEvents.map((event, index) => ({ ...event, seq: index + 1 })), 'first')
+const bubbles = renderedTurns.flatMap((turn) => turn.items).filter((item) => item.type === 'text' || item.type === 'final').map((item) => item.text).join(' ')
+assert(bubbles.includes('final answer') && !bubbles.includes('private thought'), 'reasoning excluded from rendered bubbles')
+
+assert(profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'started') && profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data.ok === true && e.data.preview === 'file content'), 'tool lifecycle mapped')
+assert(JSON.stringify(usage.at(-1)) === JSON.stringify({ usedTokens: 1234, maxTokens: 1000000, maxTokensSource: 'provider' }), 'protocol usage preserved')
+await profileSession.close()
+assert(!fs.existsSync(bootLog.argv[4]) && profileLines().some((x) => x.method === 'session/close'), 'close sent and patch removed')
+const resumedProfile = await startDshAcpSession({ ...profileOptions, resumeSessionId: 'profile-123' })
+await resumedProfile.close()
+const logs = profileLines()
+assert(JSON.stringify(logs.find((x) => x.method === 'session/new').params.mcpServers) === JSON.stringify(logs.find((x) => x.method === 'session/resume').params.mcpServers), 'resume preserves MCP servers')
+
+// 10.1) 动态 configOptions / session/set_config_option 顺序 + P2-2 配置窗口期 stop() 秒退
+const fakeConfigProfile = path.join(tmp, 'profile-config-peer.mjs')
+const configLog = path.join(tmp, 'profile-config-peer.log')
+fs.writeFileSync(fakeConfigProfile, `
+import fs from 'node:fs'
+import readline from 'node:readline'
+const log = ${JSON.stringify(configLog)}
+let options = [
+  { id: 'model', category: 'model', currentValue: '["deepseek-official","deepseek-v4-flash"]', options: [
+    { value: '["deepseek-official","deepseek-v4-flash"]', name: 'Flash' },
+    { value: '["deepseek-official","deepseek-v4-pro"]', name: 'Pro' }
+  ] },
+  { id: 'reasoning_effort', category: 'thought_level', currentValue: 'high', options: [
+    { value: 'off', name: 'Off' }, { value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }
+  ] }
+]
+const send = (x) => process.stdout.write(JSON.stringify(x) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  fs.appendFileSync(log, JSON.stringify(m) + '\\n')
+  const reply = (result) => send({ jsonrpc: '2.0', id: m.id, result })
+  if (m.method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: true, close: true } } })
+  else if (m.method === 'session/new') reply({ sessionId: 'cfg-1', configOptions: options })
+  else if (m.method === 'session/set_config_option') {
+    if (m.params.value === 'max') return // 故意挂起，验证配置期 stop() 秒退
+    options = options.map((o) => o.id === m.params.configId ? { ...o, currentValue: m.params.value } : o)
+    reply({ configOptions: options })
+  } else if (m.method === 'session/close') reply({})
+  else if (m.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })
+    reply({ stopReason: 'end_turn' })
+  }
+})
+`)
+const cfgEnds = []
+const cfgSession = await startDshAcpSession({
+  prompt: 't1', workdir: root, mode: 'yolo', model: 'deepseek-v4-pro', thinking: 'low',
+  acp: { node: process.execPath, bin: fakeConfigProfile, mode: 'profile' },
+  events: { onEvent: () => {}, onTurnEnd: (r) => cfgEnds.push(r) }
+})
+await cfgSession.send('t2', undefined, { thinking: 'off' })
+let hangErr = null
+const t3Promise = cfgSession.send('t3', undefined, { thinking: 'max' }).catch((e) => { hangErr = e })
+await new Promise((r) => setTimeout(r, 80))
+const stopStart = Date.now()
+await cfgSession.stop()
+await t3Promise
+const stopElapsed = Date.now() - stopStart
+assert(hangErr && hangErr.delivery === 'not_sent' && stopElapsed < 1000, `配置窗口期 stop() 在 ${stopElapsed}ms 内以 not_sent 结算`)
+await cfgSession.close()
+const cfgMethods = fs.readFileSync(configLog, 'utf8').trim().split('\n').map(JSON.parse)
+const cfgSetCalls = cfgMethods.filter((m) => m.method === 'session/set_config_option').map((m) => [m.params.configId, m.params.value])
+assert(JSON.stringify(cfgSetCalls) === JSON.stringify([['model', '["deepseek-official","deepseek-v4-pro"]'], ['reasoning_effort', 'low'], ['reasoning_effort', 'off'], ['reasoning_effort', 'max']]), '动态 configOptions 按 model→reasoning_effort 顺序切换并支持逐回合思考')
+const cfgPrompts = cfgMethods.filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+assert(JSON.stringify(cfgPrompts) === JSON.stringify(['t1', 't2']), '配置期被 stop() 中止的 t3 从未发送 session/prompt')
+
+// 10.2) P1-1 & P1-2：必需 mcpEndpoint / resumeSessionId 的启动拒绝与禁止降级 headless
+const fakeNoCapsProfile = path.join(tmp, 'profile-nocaps-peer.mjs')
+const noCapsLog = path.join(tmp, 'profile-nocaps-peer.log')
+fs.writeFileSync(fakeNoCapsProfile, `
+import fs from 'node:fs'
+import readline from 'node:readline'
+const log = ${JSON.stringify(noCapsLog)}
+const send = (x) => process.stdout.write(JSON.stringify(x) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  fs.appendFileSync(log, JSON.stringify(m) + '\\n')
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: false }, sessionCapabilities: { resume: false, close: false } } } })
+})
+`)
+let noHttpErr = null
+await startDshAcpSession({
+  prompt: 'x', workdir: root, mode: 'yolo', mcpEndpoint: endpoint,
+  acp: { node: process.execPath, bin: fakeNoCapsProfile, mode: 'profile' },
+  events: { onEvent: () => {}, onTurnEnd: () => {} }
+}).catch((e) => { noHttpErr = e })
+assert(noHttpErr && !(noHttpErr instanceof AcpBootError) && noHttpErr.delivery === 'not_sent', 'profile 服务端未声明 http MCP 能力时以 not_sent 拒绝且不走降级错误类型')
+
+let noResumeErr = null
+await startDshAcpSession({
+  prompt: 'x', workdir: root, mode: 'yolo', resumeSessionId: 'e7542883-4252-465c-b317-c4e106c2cfd1',
+  acp: { node: process.execPath, bin: fakeNoCapsProfile, mode: 'profile' },
+  events: { onEvent: () => {}, onTurnEnd: () => {} }
+}).catch((e) => { noResumeErr = e })
+assert(noResumeErr && !(noResumeErr instanceof AcpBootError) && noResumeErr.delivery === 'not_sent', 'profile 服务端未声明 resume 能力时以 not_sent 拒绝且不走降级错误类型')
+const noCapsMethods = fs.readFileSync(noCapsLog, 'utf8').trim().split('\n').map(JSON.parse).map((m) => m.method)
+assert(!noCapsMethods.includes('session/new') && !noCapsMethods.includes('session/resume'), '能力不足在握手期即拒绝，从未发送 session/new 或 session/resume')
+
+// 生产 createDshBackend：legacy ACP / 无 ACP / profile session/new 失败 / 旧合成 dsh_* ID 均禁止降级 headless
+const headlessMarker = path.join(tmp, 'headless-must-not-run.marker')
+const headlessOnlyDir = path.join(tmp, 'headless-only-pkg')
+fs.mkdirSync(path.join(headlessOnlyDir, 'lib'), { recursive: true })
+fs.writeFileSync(path.join(headlessOnlyDir, 'package.json'), JSON.stringify({ name: 'headless-only', type: 'module' }))
+const headlessOnlyBin = path.join(headlessOnlyDir, 'lib', 'bin.js')
+fs.writeFileSync(headlessOnlyBin, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(headlessMarker)}, 'ran')\n`)
+
+const failPkgDir = path.join(tmp, 'profile-fail-pkg')
+fs.mkdirSync(path.join(failPkgDir, 'lib'), { recursive: true })
+fs.writeFileSync(path.join(failPkgDir, 'package.json'), JSON.stringify({ type: 'module', dependencies: { '@deepseek-ai/dsh-acp-app': '1.0.0' } }))
+const failPkgBin = path.join(failPkgDir, 'lib', 'bin.js')
+fs.writeFileSync(failPkgBin, `
+import fs from 'node:fs'
+import readline from 'node:readline'
+if (process.argv.includes('headless')) { fs.writeFileSync(${JSON.stringify(headlessMarker)}, 'ran'); process.exit(0) }
+const send = (x) => process.stdout.write(JSON.stringify(x) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: true, close: true } } } })
+  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'mcp boot failed' } })
+})
+`)
+const expectStartReject = async (dshPath, extraArgs, expectedLaunches, label) => {
+  let launches = 0
+  let err = null
+  await createDshBackend(() => ({ dshPath }), () => null).start({
+    prompt: 'x', workdir: tmp, mode: 'yolo', ...extraArgs,
+    events: { onEvent: () => {}, onTurnEnd: () => {}, onLaunch: () => { launches++ } }
+  }).catch((e) => { err = e })
+  assert(err && err.delivery === 'not_sent' && launches === expectedLaunches && !fs.existsSync(headlessMarker), label)
+}
+await expectStartReject(fakeCli, { mcpEndpoint: endpoint }, 0, 'legacy ACP 携带 mcpEndpoint 直接以 not_sent 拒绝且不降级')
+await expectStartReject(headlessOnlyBin, { mcpEndpoint: endpoint }, 0, '无 ACP 携带 mcpEndpoint 直接以 not_sent 拒绝且不拉起 headless')
+await expectStartReject(failPkgBin, { mcpEndpoint: endpoint }, 1, 'profile ACP 建会话失败且携带 mcpEndpoint 时禁止降级 headless')
+await expectStartReject(failPkgBin, { resumeSessionId: 'dsh_legacy_123' }, 0, '旧版合成 ID dsh_* 禁止恢复且直接以 not_sent 拒绝')
+await expectStartReject(fakeCli, { resumeSessionId: 'e7542883-4252-465c-b317-c4e106c2cfd1' }, 0, 'legacy ACP 携带 resumeSessionId 直接以 not_sent 拒绝且不降级')
+
+console.log('DSH ACP SMOKE PASSED')
 process.exit(0)

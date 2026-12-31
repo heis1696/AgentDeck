@@ -5,6 +5,7 @@ import type { RelayMode } from '../../../../shared/relay-progress'
 import type { AgentInfo, SendFollowUpNowInput } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
 import { isPredictionAgent, type ComposerPredictionApi, type PredictionMode, type PredictionRunModel, type PredictionSuggestion } from '../../../../shared/composer-prediction'
+import { backendHas } from '../../../../shared/backend-capabilities'
 import { bridge, useSettings } from '../../api'
 import { taskService } from '../../task-service'
 import { isComposingKey, ui } from '../../ui/interaction-center'
@@ -36,7 +37,7 @@ export interface TaskComposerProps {
   rootStatus: Task['status']
   rootAgentId?: string
   rootThinking: Task['thinking']
-  /** 根任务执行后端：dsh 不支持打断后立即续聊（立即发送门禁用） */
+  /** 根任务执行后端：按能力表判定是否支持打断后立即续聊（立即发送门禁用） */
   rootBackend?: string
   /** 根任务会话 id：未初始化前不允许立即发送 */
   rootSessionId?: string
@@ -314,11 +315,11 @@ function TaskComposerInput({
     }
   }
 
-  // 立即发送门禁：排队中不可打断；运行中 dsh 不支持打断续聊、会话未就绪也不允许；终态托盘暂停条目可手动直发
+  // 立即发送门禁：排队中不可打断；运行中不支持打断续聊的后端与未就绪会话均不允许；终态托盘暂停条目可手动直发
   const immediateGate = useMemo<{ ok: boolean; reason: string }>(() => {
     if (rootStatus === 'queued') return { ok: false, reason: '任务尚未开始执行，请先加入待发送队列' }
     if (rootStatus === 'running') {
-      if (rootBackend === 'dsh') return { ok: false, reason: 'DeepSeek Harness 不支持打断后立即续聊，请加入待发送等待本轮完成' }
+      if (rootBackend && !backendHas(rootBackend, 'resumable')) return { ok: false, reason: '当前后端不支持打断后立即续聊，请加入待发送等待本轮完成' }
       if (!rootSessionId) return { ok: false, reason: '当前会话初始化中，请稍候或先加入待发送' }
     }
     return { ok: true, reason: '' }

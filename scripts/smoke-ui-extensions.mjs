@@ -220,8 +220,8 @@ try {
   assert.equal(cellBtn('skill:alpha-audit', 'dsh').getAttribute('data-cell-state'), 'shared', 'alpha-audit DSH 经 agents 共享位状态为 shared')
 
   assert.equal(cellBtn('mcp:filesystem', 'agy').getAttribute('data-cell-state'), 'session', 'MCP AGY 状态为 session 仅会话注入')
-  assert.equal(cellBtn('mcp:filesystem', 'dsh').getAttribute('data-cell-state'), 'none', 'MCP DSH 状态为 none 不支持')
-  assert.equal(cellBtn('mcp:filesystem', 'dsh').disabled, true, 'MCP DSH 按钮禁用')
+  assert.equal(cellBtn('mcp:filesystem', 'dsh').getAttribute('data-cell-state'), 'session', 'MCP DSH stdio 状态为 session')
+  assert.equal(cellBtn('mcp:filesystem', 'dsh').disabled, false, 'MCP DSH stdio 按钮可用')
   assert.equal(cellBtn('mcp:linear-remote', 'codex').getAttribute('data-cell-state'), 'none', 'http 类型 MCP 在 Codex 状态为 none 不支持')
   assert.equal(cellBtn('mcp:linear-remote', 'opencode').getAttribute('data-cell-state'), 'synced', 'MCP 在 OpenCode 状态为 synced')
 

@@ -108,7 +108,7 @@ check(['agentdeck_memory_read', '当前任务相关', '按需更新或删除', '
 check(staleReadOnlyIndex.includes('当前任务相关') && staleReadOnlyIndex.includes('交付中提醒领队'), '记忆索引：只读角色按需核实并提醒')
 const block = r(p.buildDelegationBlock(leader, team))
 check(block.includes('<consult') && block.includes('可咨询的队长') && block.includes('Captain2'), '派发协议：咨询语法与可咨询队长名单')
-check(!block.slice(block.indexOf('可咨询的队长')).includes('DshCap'), '派发协议：dsh 队长不进咨询名单')
+check(block.slice(block.indexOf('可咨询的队长')).includes('DshCap'), '派发协议：dsh 队长进入咨询名单')
 check(block.slice(block.indexOf('可咨询的队长')).split('\n').slice(1).every((line) => line.startsWith('- ')), '派发协议：咨询名单之后只有名单条目（规则不会被读成名单项）')
 const exampleCalls = delegate.parseDelegates(block)
 check(exampleCalls.length === 1 && exampleCalls[0].to === '队员名', '派发协议：全文只有语法行一张完整示例标记（复述协议不会冒出别的派单）')

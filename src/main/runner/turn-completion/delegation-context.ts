@@ -1,4 +1,5 @@
 // 本回合委派会话：按角色判定能否派单，并组装 createDelegationSession 所需的 DelegationContext。
+import { backendHas } from '../../../shared/backend-capabilities'
 import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../../shared/team-evolution'
 import { mergeIssueBorrowedSubordinates } from '../../borrow-service'
 import { decideChildReview } from '../../child-review'
@@ -14,7 +15,7 @@ import type { TurnFrame, TurnState } from './turn-state'
 
 export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, scanTexts: readonly string[]): boolean {
   const { taskId, task, isInvestigation, isRestrictedHost, isMcp } = frame
-  if (isRestrictedHost || isInvestigation || task.backend === 'dsh') return false
+  if (isRestrictedHost || isInvestigation || !backendHas(task.backend, 'resumable')) return false
   if (task.transfer && (transferableReviewEntries(ports.store.list(), taskId, frame.claim.runId).length
     || (ports.opts().autoMergeToBase === true && approvedTransfers(ports.store.list(), taskId, frame.claim.runId).length))) return true
   const liveTeam = ports.team()

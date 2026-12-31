@@ -1,3 +1,4 @@
+import { backendHas } from '../shared/backend-capabilities'
 import type { FailureInfo, Task } from '../shared/types'
 
 export interface RetryDecision {
@@ -23,7 +24,8 @@ export function decideRetry(task: Pick<Task, 'attempt' | 'sessionId' | 'backend'
   return {
     retry: true,
     attempt: next,
-    freshSession: next >= maxAttempts || !task.sessionId || task.backend === 'dsh',
+    // dsh_* 为旧版 headless 合成 id，不可跨进程恢复
+    freshSession: next >= maxAttempts || !task.sessionId || !backendHas(task.backend, 'resumable') || (task.backend === 'dsh' && task.sessionId.startsWith('dsh_')),
     delayMs: failure.code === 'rate_limit' ? retryBackoffMs(backoffMs) : 0
   }
 }

@@ -145,7 +145,17 @@ export function resolveMcpCell(
     }
   }
   if (backend.id === 'dsh') {
-    return { visualState: 'none', targetId: null, tooltip: 'DSH 暂不支持全局或会话级 MCP 装配' }
+    if (!backend.supportsSessionMcp) {
+      return { visualState: 'none', targetId: null, tooltip: 'DSH 暂不支持全局或会话级 MCP 装配' }
+    }
+    if (server.transport.type === 'sse') {
+      return { visualState: 'none', targetId: null, tooltip: 'DeepSeek Harness 仅支持 stdio 与 http 类型 MCP（暂不支持 sse）' }
+    }
+    return {
+      visualState: 'session',
+      targetId: null,
+      tooltip: `${backend.label} 仅支持会话级零污染注入（点击前往最右列绑定 Agent）`
+    }
   }
   if (!targetsLoaded) {
     return { visualState: 'none', targetId: null, tooltip: 'MCP 目标同步状态未就绪，请重试读取' }

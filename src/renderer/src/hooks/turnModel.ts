@@ -4,6 +4,7 @@ import {
   extractMonitorEventData,
   extractProtocolAction,
   isFeedbackBoundaryEvent,
+  taskEventType,
   type MonitorEventData,
   type ProtocolActionData,
   type Task,
@@ -512,6 +513,8 @@ function buildTurnsIndexed(
     if (retryNotice) {
       turn.pendingRetries ??= []
       turn.pendingRetries.push(event)
+      pushWork(turn, event)
+    } else if (event.kind === 'text' && taskEventType(event) === 'reasoning.delta') {
       pushWork(turn, event)
     } else if (event.kind === 'text') {
       const last = turn.items[turn.items.length - 1]

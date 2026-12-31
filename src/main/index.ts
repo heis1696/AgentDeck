@@ -41,6 +41,7 @@ import { FamilyNoteStore } from './family-notes'
 import { createHostMonitorManager, createStageRelayHandler, hostGoalPorts, hostRunnerOptions, registerHostBackends } from './host-assembly'
 import type { AgentBackend } from './backends/types'
 import { DEFAULT_SETTINGS, SKIN_CHROME, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
+import { backendHas } from '../shared/backend-capabilities'
 import type { AgentGroup } from '../shared/contracts'
 import { ensureSharedDir } from './skills'
 import { setWorktreeOwner } from './git'
@@ -711,7 +712,7 @@ const initMain = async (): Promise<void> => {
     runner.attachConsult(async ({ sourceTaskId, call, depth }) => {
       const source = store.get(sourceTaskId)
       const target = agentSessions.resolve(call.to, source?.agentId)
-      if (!target || target.backend.toLowerCase() === 'dsh') return `未找到可咨询的队长：${call.to}`
+      if (!target || !backendHas(target.backend, 'resumable')) return `未找到可咨询的队长：${call.to}`
       if (depth >= 1) return '咨询深度已达上限；请基于当前信息自行判断。'
       const sourceName = agents.find((agent) => agent.id === source?.agentId)?.name ?? '队长'
       const result = await agentSessions.followUp(target.id,

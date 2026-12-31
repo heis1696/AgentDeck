@@ -59,7 +59,7 @@ const consultBlock = prompts.buildDelegationBlock(
 )
 check(consultBlock.includes('<consult'), 'delegation block teaches <consult> usage')
 check(consultBlock.includes('可咨询的队长') && consultBlock.includes('Beta'), 'consult roster lists captain peers')
-check(!consultBlock.slice(consultBlock.indexOf('可咨询的队长')).includes('DshCap'), 'consult roster excludes dsh captains')
+check(consultBlock.slice(consultBlock.indexOf('可咨询的队长')).includes('DshCap'), 'consult roster includes dsh captains')
 
 const behavior = { starts: [], sends: [], active: 0, maxActive: 0 }
 // 复用门禁（hot.7/hot.8）要求会话声明 turnScoped 且回调带回合戳，否则回灌追问

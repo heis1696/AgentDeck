@@ -206,8 +206,8 @@ export function AgentStudio({
         ? '分诊师自身建议用「关」或「低」档搭配快模型，降低分诊耗时'
         : isGitAgent(draft)
           ? 'Git 助手建议用「关」或「低」档搭配快模型，提高 Commit Message 起草速度'
-          : draft.thinking === 'auto' && draft.backend === 'dsh'
-            ? 'dsh 仅支持任务启动前分诊（不支持中途热切），追问沿用首轮档位'
+          : draft.thinking === 'auto' && !backendHas(draft.backend, 'perTurnThinking')
+            ? '当前后端仅支持任务启动前分诊（不支持中途热切），追问沿用首轮档位'
             : draft.thinking === 'auto'
               ? '动态档：发送前弹出两道 2s 悬浮确认条，由「分诊师」按任务难度自动定档；领队派单 thinking 属性可直接覆写'
               : draft.backend === 'zcode'

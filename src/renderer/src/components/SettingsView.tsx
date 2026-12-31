@@ -846,8 +846,8 @@ function RuntimeSection() {
       <section className="settings-card">
         <h3><Terminal size={16} aria-hidden="true" />执行后端 · ZCode / DeepSeek Harness 路径</h3>
         <p className="hint">
-          执行后端 = 实际执行任务的 CLI 程序（zcode、claude、codex、opencode、dsh、agy、pi、workbuddy）。zcode 与 dsh
-          不是标准 PATH 安装，需要在此指定路径；claude / codex / opencode / agy / pi / workbuddy 装在 PATH 或默认目录即可自动发现，无需配置，未安装也不影响其它后端使用。
+          执行后端 = 实际执行任务的 CLI 程序（zcode、claude、codex、opencode、dsh、agy、pi、workbuddy）。zcode
+          不是标准 PATH 安装，需要在此指定路径；dsh 通过 npm install -g @deepseek-ai/dsh 安装后可自动发现（也支持在此手动指定源码版或自定义 bin.js 路径覆盖）；claude / codex / opencode / agy / pi / workbuddy 装在 PATH 或默认目录即可自动发现，无需配置，未安装也不影响其它后端使用。
         </p>
         <label className="field">
           <span>zcode.cjs 路径（留空 = 自动探测）</span>
@@ -862,7 +862,7 @@ function RuntimeSection() {
           <input
             value={dshPath}
             onChange={(e) => setDshPath(e.target.value)}
-            placeholder="D:\Program files\deepseek-harness\apps\cli\lib\bin.js"
+            placeholder="留空自动发现全局 dsh；源码/自定义覆盖如 D:\Program files\deepseek-harness\apps\cli\lib\bin.js"
           />
         </label>
         <div className="row">

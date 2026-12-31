@@ -1,4 +1,5 @@
 // 一次成功回合的收尾：组装 TurnCoordinator，跑完外层动作闭环后处理接力与终态。
+import { backendHas } from '../../../shared/backend-capabilities'
 import { DEFAULT_MAX_CONSULTS_PER_TASK } from '../../../shared/consult'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../../../shared/inner-council'
 import { isOfficeTask } from '../../agent-sessions'
@@ -51,7 +52,7 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
   }
 
   const canCouncil = isMcp && ports.hasInnerCouncil() && !isRestrictedHost && !task.parentTaskId
-  const canBorrow = isMcp && ports.hasBorrowService() && !isRestrictedHost && !task.parentTaskId && task.backend !== 'dsh'
+  const canBorrow = isMcp && ports.hasBorrowService() && !isRestrictedHost && !task.parentTaskId && backendHas(task.backend, 'resumable')
   const canInvestigate = ports.hasInvestigate() && !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
   const canConsult = ports.hasConsult() && !isRestrictedHost
 

@@ -152,13 +152,13 @@ export const THINKING_PROTOCOLS: readonly ThinkingProtocol[] = [
   {
     id: 'deepseek',
     label: 'DeepSeek',
-    levels: ['off', 'high', 'max'],
+    levels: ['off', 'low', 'high', 'max'],
     canDisable: true,
     match: [/^deepseek/i],
     defaultFor: ['dsh'],
     transport: true,
-    note: 'dsh ACP 组合只认 thinking enabled|disabled + reasoningEffort off|high|max',
-    source: 'deepseek-harness llm-deepseek 插件 schema'
+    note: 'dsh 0.4+ 官方 ACP 的 reasoning_effort 支持 off|low|high|max；旧版 0.1.x 组合模板由 dshThinkingEnv 钳回 off|high|max',
+    source: '@deepseek-ai/dsh 0.4.0-rc.2 `--profile acp` 的 session configOptions（本机实测）'
   },
   {
     id: 'kimi',

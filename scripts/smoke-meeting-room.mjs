@@ -379,7 +379,7 @@ try {
     await state.controller.resume(id)
     check(state.get(id).room.waiting === 'talk' && state.calls.slice(mark).filter((call) => call.agentId === 'ag_a').length === 2, 'resume 补没说成的并接着聊完剩下的圈')
 
-    const bad = await state.controller.act(id, { type: 'replace_member', agentId: 'ag_c', withAgentId: 'ag_dsh' })
+    const bad = await state.controller.act(id, { type: 'replace_member', agentId: 'ag_c', withAgentId: 'ag_missing' })
     check(!bad.ok, '换人沿用参会资格校验')
     mark = state.calls.length
     broken = new Set()
@@ -675,10 +675,14 @@ try {
     check(await rejects(make(['ag_a']), /2 到 4/), '少于 2 人')
     check(await rejects(make(['ag_a', 'ag_b', 'ag_c', 'ag_d', 'ag_e']), /2 到 4/), '多于 4 人')
     check(await rejects(make(['ag_a', 'ag_a']), /重复/), '重复成员')
-    check(await rejects(make(['ag_a', 'ag_dsh']), /Harness/), 'dsh 被拒')
+    check(await rejects(make(['ag_a', 'ag_missing']), /./), 'unregistered member rejected')
     check(await rejects(state.create({ participants: [{ agentId: 'ag_a', focus: 'x'.repeat(501) }, { agentId: 'ag_b' }] }), /500/), '关注点过长')
     check(state.controller.list().length === 0, '校验失败不落任何会议')
     check((await make(['ag_d', 'ag_e'])).participants.length === 2, '不限队长')
+    const dshRoom = await make(['ag_a', 'ag_dsh'])
+    check(dshRoom.participants.some((item) => item.agentId === 'ag_dsh'), 'dsh can join a meeting')
+    await state.controller.start(dshRoom.id)
+    check(state.calls.some((call) => call.agentId === 'ag_dsh'), 'dsh participates in meeting')
   }
   /* ================================ 红队复现（甲：并发与恢复，乙：共识与文档） ================================ */
 
@@ -1453,3 +1457,5 @@ try {
   check(false, `套件异常中止：${error.message}`)
 }
 await kit.finish('meeting room v3')
+
+process.exit(process.exitCode || 0)

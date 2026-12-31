@@ -15,7 +15,7 @@ const RULES: Rule[] = [
     code: 'cli_missing',
     re: /spawn|ENOENT|EINVAL|PATH 上找不到|找不到 zcode|未知后端|可执行文件/i,
     title: 'CLI 未安装或无法启动',
-    hint: '在「设置」页点"检测可用性"；确认 CLI 已装好且在 PATH 上（zcode / dsh 需在设置里指定路径）。',
+    hint: '在「设置」页点"检测可用性"；确认 CLI 已装好且在 PATH 上（zcode 或源码版 dsh 可在设置里指定路径；官方 dsh 可通过 npm install -g @deepseek-ai/dsh 安装）。',
     retryable: false
   },
   {

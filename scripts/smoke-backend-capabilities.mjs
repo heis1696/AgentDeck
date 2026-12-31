@@ -35,7 +35,9 @@ try {
       resumable: backend.supportsResume === true
     }, `${id} 的能力表与适配器声明不一致`)
   }
-  assert.equal(loaded.backendHas('DSH', 'resumable'), false)
+  assert.equal(loaded.backendHas('DSH', 'resumable'), true)
+  assert.equal(loaded.backendHas('DSH', 'sessionMcp'), true)
+  assert.equal(loaded.backendHas('DSH', 'perTurnThinking'), true)
   assert.equal(loaded.backendHas('unknown', 'resumable'), true)
   assert.equal(loaded.backendHas('constructor', 'sessionMcp'), false)
   const imported = loaded.parseAgentMarkdown('---\nname: x\n---\n前<investigate to="a">中</investigate>后')

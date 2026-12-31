@@ -135,12 +135,8 @@ const restartedRegistry = new AgentSessionRegistry({ store: restartedStore, task
 const persisted = restartedRegistry.get('leader')
 check(persisted?.id === first.id, 'office mapping survives registry/store restart')
 
-try {
-  await registry.ensure('dsh')
-  check(false, 'DSH office enrollment is rejected')
-} catch (error) {
-  check(String(error).includes('DeepSeek'), 'DSH office enrollment is rejected')
-}
+const dshOffice = await registry.ensure('dsh')
+check(dshOffice?.agentId === 'dsh', 'DSH office enrollment is accepted')
 
 // ===== 阶段1：会议成员会话隔离 =====
 const workdirOf = (name) => {

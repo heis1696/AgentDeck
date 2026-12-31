@@ -169,8 +169,8 @@ try {
   await key('Enter', { ctrlKey: true })
   await render({ rootStatus: 'queued' })
   await key('Enter', { ctrlKey: true })
-  assert.equal(calls.length, 3)
-  assert.equal(input().value, '门禁草稿')
+  assert.equal(calls.length, 4)
+  assert.equal(input().value, '')
 
   // 回归（点击瞬间任务已被拉起）：直发被主进程以 task_busy 拒绝 → 顺势加入待发送队列，内容不丢不重发
   const toastHost = createRoot(document.body.appendChild(document.createElement('div')))

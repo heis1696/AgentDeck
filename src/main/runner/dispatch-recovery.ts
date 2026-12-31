@@ -12,6 +12,7 @@ import {
   type DispatchRecord,
   type RecoveryHandoffTicket
 } from '../../shared/dispatch-identity'
+import { backendHas } from '../../shared/backend-capabilities'
 import type { Task } from '../../shared/types'
 import type { AgentBackend } from '../backends/types'
 import { runCondition, type RunClaim } from '../execution/identity'
@@ -165,7 +166,7 @@ export class DispatchRecovery {
   private isMcpLeaderEligibleForRecovery(task: Task | undefined, backend?: AgentBackend): boolean {
     if (!task || this.ports.isDispatchIdentityExempt(task)) return false
     if (task.council || task.consult || task.investigation || task.borrow?.mode === 'readonly') return false
-    if (task.backend === 'dsh') return false
+    if (backend?.supportsResume === false || !backendHas(task.backend, 'resumable')) return false
     if (findHandoffSuccessor(this.ports.store.list(), task)) return false
     const leader = this.ports.isMcpLeader(task, backend)
     if (leader !== undefined) return leader
