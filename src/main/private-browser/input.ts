@@ -1,4 +1,7 @@
-import type { PrivateEngineId, PrivateLaunchInput, PrivateProxy } from '../../shared/private-browser'
+import {
+  FINGERPRINT_LANGUAGES, PRIVATE_ENVIRONMENT_NAME_MAX,
+  type FingerprintLanguage, type PrivateEngineId, type PrivateEnvironmentInput, type PrivateLaunchInput, type PrivateManagedEngineId, type PrivateProxy
+} from '../../shared/private-browser'
 
 const ENGINE_IDS: readonly PrivateEngineId[] = ['ungoogled', 'edge', 'chrome', 'brave']
 const PROXY_SCHEMES = ['http:', 'https:', 'socks5:']
@@ -32,4 +35,37 @@ export function parsePrivateLaunchInput(value: unknown): PrivateLaunchInput {
   const input = value as { engineId?: unknown; proxy?: unknown }
   if (!ENGINE_IDS.includes(input.engineId as PrivateEngineId)) throw new Error('未知的浏览器内核')
   return { engineId: input.engineId as PrivateEngineId, proxy: parsePrivateProxy(input.proxy) }
+}
+
+export function parseManagedEngineId(value: unknown): PrivateManagedEngineId {
+  if (value !== 'ungoogled' && value !== 'fingerprint') throw new Error('未知的浏览器内核')
+  return value
+}
+
+function parseTimezone(value: unknown): string | null {
+  if (value === null) return null
+  // 只收地区名：「+08:00」这类偏移写法内核不认，会悄悄退回本机时区
+  if (typeof value === 'string' && value.length <= 64 && /^[A-Za-z][A-Za-z0-9_+/-]*$/.test(value)) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value })
+      return value
+    } catch { /* 落到下面统一报错 */ }
+  }
+  throw new Error('时区无效，请从列表中选择')
+}
+
+/** 界面入参与磁盘上的环境列表共用，返回只含已知字段的新对象 */
+export function parseEnvironmentInput(value: unknown): PrivateEnvironmentInput {
+  if (!value || typeof value !== 'object') throw new Error('环境设置无效')
+  const input = value as Record<string, unknown>
+  const name = typeof input.name === 'string' ? input.name.trim() : ''
+  if (!name) throw new Error('请填写环境名称')
+  if (name.length > PRIVATE_ENVIRONMENT_NAME_MAX || /\p{Cc}/u.test(name)) throw new Error(`环境名称最多 ${PRIVATE_ENVIRONMENT_NAME_MAX} 个字`)
+  if (input.brand !== 'chrome' && input.brand !== 'edge') throw new Error('浏览器品牌无效')
+  if (input.language !== null && !FINGERPRINT_LANGUAGES.includes(input.language as FingerprintLanguage)) throw new Error('语言无效')
+  if (typeof input.keepData !== 'boolean') throw new Error('数据保留设置无效')
+  return {
+    name, brand: input.brand, timezone: parseTimezone(input.timezone),
+    language: input.language as FingerprintLanguage | null, proxy: parsePrivateProxy(input.proxy), keepData: input.keepData
+  }
 }

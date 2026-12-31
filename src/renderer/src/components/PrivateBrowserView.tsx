@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { VenetianMask } from 'lucide-react'
+import { ChevronLeft, Fingerprint } from 'lucide-react'
 import { bridge, fmtTime } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { confirmDialog } from '../ui/Confirm'
@@ -7,7 +7,7 @@ import { EmptyState } from '../ui/EmptyState'
 import { ui } from '../ui/interaction-center'
 import type { PrivateBrowserSnapshot, PrivateEngine, PrivateEngineId, PrivateProxy } from '../../../shared/private-browser'
 import { describeIpcError as describe } from './private-tabs/ipc-error'
-import { getPrivateTabsApi, openPrivateTabsPanel } from './private-tabs/private-tabs-store'
+import { EnvironmentsSection } from './private-tabs/EnvironmentsSection'
 import '../polish/private-browser.css'
 
 const MB = 1024 * 1024
@@ -21,6 +21,7 @@ const SESSION_BADGE: Record<PrivateBrowserSnapshot['sessions'][number]['state'],
   starting: { label: '正在打开', tone: 'busy' },
   running: { label: '使用中', tone: 'run' },
   cleaning: { label: '正在清除', tone: 'busy' },
+  closed: { label: '已关闭', tone: 'clean' },
   clean: { label: '已清除', tone: 'clean' },
   residue: { label: '未清完', tone: 'bad' },
   failed: { label: '启动失败', tone: 'bad' }
@@ -28,7 +29,8 @@ const SESSION_BADGE: Record<PrivateBrowserSnapshot['sessions'][number]['state'],
 
 type PrivateApi = NonNullable<typeof bridge.privateBrowser>
 
-export function PrivateBrowserView() {
+/** 浏览器页里的二级页：指纹环境，以及用独立内核打开的临时窗口 */
+export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
   const api = bridge?.privateBrowser as PrivateApi | undefined
   const [snapshot, setSnapshot] = useState<PrivateBrowserSnapshot | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -101,8 +103,8 @@ export function PrivateBrowserView() {
   const runEngineAction = async (action: 'install' | 'cancel' | 'remove'): Promise<void> => {
     if (!api) return
     try {
-      if (action === 'install') await api.installEngine()
-      else if (action === 'cancel') await api.cancelInstall()
+      if (action === 'install') await api.installEngine('ungoogled')
+      else if (action === 'cancel') await api.cancelInstall('ungoogled')
       else {
         const ok = await confirmDialog({
           title: '删除托管的浏览器内核',
@@ -111,7 +113,7 @@ export function PrivateBrowserView() {
           confirmText: '删除'
         })
         if (!ok) return
-        await api.removeEngine()
+        await api.removeEngine('ungoogled')
       }
     } catch (cause) {
       ui.toast.error(describe(cause))
@@ -165,25 +167,25 @@ export function PrivateBrowserView() {
   const content = () => {
     if (!api) return (
       <EmptyState
-        icon={VenetianMask}
+        icon={Fingerprint}
         title="重启 AgentDeck 后可用"
-        description="无痕浏览器组件还没有随当前窗口加载，重启 AgentDeck 后即可使用。"
+        description="指纹浏览器组件还没有随当前窗口加载，重启 AgentDeck 后即可使用。"
       />
     )
     if (loading && !snapshot && !loadError) {
-      return <div className="pvb-loading" data-pvb-loading role="status">正在读取无痕浏览器状态…</div>
+      return <div className="pvb-loading" data-pvb-loading role="status">正在读取内核状态…</div>
     }
     if (loadError && !snapshot) {
       return (
         <div className="pvb-load-error" data-pvb-load-error role="alert">
-          <p className="pvb-desc">读取无痕浏览器状态失败：{loadError}</p>
+          <p className="pvb-desc">读取内核状态失败：{loadError}</p>
           <button type="button" className="btn" data-pvb-load-retry onClick={() => void load()}>重试</button>
         </div>
       )
     }
     if (!snapshot) return null
     if (!snapshot.supported) {
-      return <EmptyState icon={VenetianMask} title="无痕浏览器目前只支持 Windows" description="当前系统还没有对应的内核与清理方案。" />
+      return <EmptyState icon={Fingerprint} title="指纹浏览器目前只支持 Windows" description="当前系统还没有对应的内核与清理方案。" />
     }
 
     const { recovery } = snapshot
@@ -199,8 +201,11 @@ export function PrivateBrowserView() {
         </div>
       )}
 
+      <EnvironmentsSection api={api} snapshot={snapshot} />
+
       <section className="pvb-section" data-pvb-engines>
-        <h2 className="pvb-title">浏览器内核</h2>
+        <h2 className="pvb-title">临时窗口</h2>
+        <p className="pvb-hint">用本机浏览器或 ungoogled-chromium 打开一次性的无痕窗口，关闭后清除，不改指纹。</p>
         <div className="pvb-engines">
           {managedVisible && managedRow && managed && (
             <EngineRow
@@ -223,7 +228,7 @@ export function PrivateBrowserView() {
       </section>
 
       <section className="pvb-section" data-pvb-network>
-        <h2 className="pvb-title">网络</h2>
+        <h3 className="pvb-subtitle">网络</h3>
         <div className="pvb-row">
           <div className="pvb-seg" role="radiogroup" aria-label="网络方式">
             {PROXY_MODES.map((mode) => (
@@ -263,9 +268,8 @@ export function PrivateBrowserView() {
             disabled={launchBlocked || launching}
             onClick={() => void launch()}
           >
-            {launching ? '正在打开' : '打开无痕窗口'}
+            {launching ? '正在打开' : '打开临时窗口'}
           </button>
-          {getPrivateTabsApi() && <button type="button" className="btn" data-pvb-open-panel onClick={() => void openPrivateTabsPanel()}>在侧栏打开</button>}
           <p className="pvb-hint">
             {!anyAvailable
               ? '还没有可用的内核，请先下载内核。'
@@ -285,7 +289,7 @@ export function PrivateBrowserView() {
       </section>
 
       <section className="pvb-section" data-pvb-sessions>
-        <h2 className="pvb-title">本次运行的窗口</h2>
+        <h3 className="pvb-subtitle">本次运行的临时窗口</h3>
         {snapshot.sessions.length ? <ul className="pvb-list">
           {snapshot.sessions.map((session) => (
             <SessionRow
@@ -302,7 +306,8 @@ export function PrivateBrowserView() {
   }
 
   return <div className="psh-page" data-pvb-page>
-    <PageHeader title="无痕浏览器" icon={<VenetianMask size={16} />} />
+    <PageHeader title="指纹浏览器" icon={<Fingerprint size={16} />}
+      actions={onBack && <button type="button" className="btn" data-pvb-back onClick={onBack}><ChevronLeft size={14} aria-hidden="true" />返回浏览器</button>} />
     <div className="psh-body">
       <div className="pvb-body" data-pvb-body>{content()}</div>
     </div>

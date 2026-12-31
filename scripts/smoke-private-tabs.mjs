@@ -1,4 +1,4 @@
-// 无痕侧栏：真实 Electron + 本地 HTTP 服务。窗口全部放在屏幕外，userData 用临时目录。
+// 浏览器：真实 Electron + 本地 HTTP 服务。窗口全部放在屏幕外，userData 用临时目录。
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -132,7 +132,7 @@ async function run() {
   const box = { x: 500, y: 100, width: 400, height: 500 };
   const js = (view, code) => view.webContents.executeJavaScript(code);
 
-  assert.deepEqual(tabs.snapshot(), { supported: true, revision: 0, host: 'panel', clearing: false, tabs: [] });
+  assert.deepEqual(tabs.snapshot(), { supported: true, revision: 0, host: 'panel', clearing: false, total: 0, pages: 0, tabs: [] });
   const a = tabs.newTab();
   assert.equal(viewsOf(main).length, 0, 'blank tab has no view');
   assert.ok(sent.some(([c]) => c === 'private-tabs:focus-address'));
@@ -356,9 +356,9 @@ async function run() {
   // 弹出与收回：同一个网页进程，不重新加载
   await js(view, 'window.alive=42');
   const before = count('/one');
-  await tabs.setHost('window');
+  await tabs.detachTab(a);
   const win = BrowserWindow.getAllWindows().find(w => w !== main);
-  assert.equal(win.getTitle(), '无痕浏览 · AgentDeck');
+  assert.equal(win.getTitle(), '浏览器 · AgentDeck');
   assert.match(win.webContents.getURL(), /\\?window=private-tabs$/);
   assert.equal(viewsOf(main).length, 0);
   assert.equal(viewsOf(win)[0], view);
@@ -370,22 +370,101 @@ async function run() {
   await win.webContents.executeJavaScript("location.href='https://example.com/'").catch(() => {});
   await sleep(200);
   assert.match(win.webContents.getURL(), /host\\.html/);
-  await tabs.setHost('panel');
+  const navigated = [];
+  const sendBefore = main.webContents.send;
+  main.webContents.send = function (channel, ...args) { if (channel === 'app:navigate') navigated.push(args[0]); return sendBefore.call(this, channel, ...args); };
+  tabs.attachAll(win.webContents);
+  main.webContents.send = sendBefore;
+  assert.deepEqual(navigated, ['private-browser'], '收回后主窗口切到浏览器页');
   assert.ok(win.isDestroyed());
   assert.equal(viewsOf(main)[0], view);
-  assert.ok(!view.getVisible());
-  await tabs.setHost('window');
+  assert.ok(view.getVisible(), 'main window keeps its own bounds');
+  await tabs.detachTab(a);
+  assert.equal(tabs.snapshot().tabs.length, 0);
   const win2 = BrowserWindow.getAllWindows().find(w => w !== main);
   win2.close();
   await wait(() => win2.isDestroyed(), 'window closed');
-  assert.equal(tabs.snapshot().host, 'panel');
-  await tabs.setHost('window');
+  assert.deepEqual(tabs.snapshot().tabs.map(t => t.id), [a]);
+  await tabs.detachTab(a);
   BrowserWindow.getAllWindows().find(w => w !== main).destroy();
-  await wait(() => tabs.snapshot().host === 'panel', 'window destroyed');
+  await wait(() => tabs.snapshot().tabs.length === 1, 'window destroyed');
+  // 拖出：窗口开在鼠标所在屏幕内，标题栏在鼠标下
+  const { screen } = electron;
+  const realPoint = screen.getCursorScreenPoint;
+  const area = screen.getPrimaryDisplay().workArea;
+  let placed;
+  const record = (_e, w) => process.nextTick(() => { placed = w.getBounds(); });
+  for (const [point, check] of [
+    [{ x: area.x + 130, y: area.y + 20 }, r => Math.abs(r.x - area.x - 10) <= 2 && Math.abs(r.y - area.y - 4) <= 2],
+    [{ x: area.x + area.width - 1, y: area.y + area.height - 1 }, r => r.x + r.width <= area.x + area.width + 8 && r.y + r.height <= area.y + area.height + 8]
+  ]) {
+    screen.getCursorScreenPoint = () => point;
+    placed = undefined;
+    app.once('browser-window-created', record);
+    await tabs.detachTab(a, true);
+    assert.ok(placed && check(placed), JSON.stringify({ point, placed, area }));
+    tabs.attachAll(BrowserWindow.getAllWindows().find(w => w !== main).webContents);
+  }
+  screen.getCursorScreenPoint = realPoint;
   tabs.setBounds(main.webContents, box);
   assert.equal(await js(view, 'window.alive'), 42);
   assert.equal(count('/one'), before);
   step('弹出与收回');
+
+  // 只拖出一个标签：各窗口的标签、当前标签和显示区域互不影响
+  {
+    const b = tabs.newTab(), c = tabs.newTab();
+    await go(b, base + '/w-b'); await go(c, base + '/w-c');
+    tabs.select(b);
+    await tabs.detachTab(b);
+    const w = BrowserWindow.getAllWindows().find(x => x !== main);
+    const mine = () => tabs.snapshot(w.webContents);
+    assert.deepEqual(tabs.snapshot().tabs.map(t => t.id), [a, c]);
+    assert.equal(tabs.snapshot().activeId, c, 'neighbor selected');
+    assert.deepEqual([mine().host, mine().tabs.map(t => t.id), mine().activeId, mine().total, mine().pages], ['window', [b], b, 3, 3]);
+    const vb = viewsOf(w)[0], shown = () => viewsOf(main).filter(v => v.getVisible());
+    tabs.setBounds(w.webContents, { x: 0, y: 80, width: 500, height: 300 });
+    assert.ok(vb.getVisible() && shown().length === 1, 'both windows show a page at once');
+    tabs.setBounds(w.webContents, null);
+    assert.ok(!vb.getVisible() && shown().length === 1);
+    await tabs.detachTab(b);
+    assert.equal(BrowserWindow.getAllWindows().length, 2, 'lone tab stays where it is');
+    assert.equal(await js(vb, "document.cookie='multi=1;path=/';document.cookie.includes('multi=1')"), true);
+    // 网页里打开的链接留在自己的窗口；同一会话共享登录状态
+    await vb.webContents.executeJavaScript("window.open('/w-d')", true);
+    await wait(() => mine().tabs.length === 2 && !mine().tabs[1].loading, 'popup stays in its window');
+    const d = mine().tabs[1].id;
+    assert.equal(tabs.snapshot().tabs.length, 2);
+    // 再从独立窗口拖出一个
+    await tabs.detachTab(d);
+    assert.equal(BrowserWindow.getAllWindows().length, 3);
+    const w2 = BrowserWindow.getAllWindows().find(x => x !== main && x !== w);
+    assert.match(await viewsOf(w2)[0].webContents.executeJavaScript('document.cookie'), /multi=1/);
+    // 关掉窗口里最后一个标签，窗口随之关闭，其他窗口不受影响
+    await tabs.closeTab(d);
+    assert.ok(w2.isDestroyed() && !w.isDestroyed());
+    assert.equal(tabs.snapshot().total, 3);
+    // 收回时去掉自动补的空白标签，保留用户自己开的
+    const auto = tabs.newTab(undefined, true), manual = tabs.newTab();
+    await tabs.detachTab(c);
+    const w3 = BrowserWindow.getAllWindows().find(x => x !== main && x !== w);
+    tabs.attachAll(w3.webContents);
+    assert.ok(!tabs.snapshot().tabs.some(t => t.id === auto) && tabs.snapshot().tabs.some(t => t.id === manual));
+    assert.equal(tabs.snapshot().activeId, c);
+    // 已有会话时，不同的代理选择必须报错而不是悄悄沿用
+    await assert.rejects(tabs.navigate({ tabId: manual, address: base + '/leak', proxy: { mode: 'custom', server: 'http://127.0.0.1:1' } }), /另一种代理设置/);
+    assert.equal(count('/leak'), 0);
+    await tabs.closeTab(manual);
+    const blankTab = tabs.newTab(w.webContents);
+    assert.equal(mine().activeId, blankTab);
+    w.close();
+    await wait(() => w.isDestroyed(), 'closed');
+    assert.deepEqual(tabs.snapshot().tabs.map(t => t.id), [a, c, b], 'pages return, blank dropped');
+    assert.equal(tabs.snapshot().activeId, c, 'main keeps its own tab');
+    await tabs.closeTab(b); await tabs.closeTab(c);
+    assert.equal(tabs.snapshot().activeId, a);
+    step('只拖出一个标签');
+  }
 
   // 主窗口：收进托盘、重新加载、关闭、销毁
   const tray = e => e.preventDefault();
@@ -436,8 +515,8 @@ async function run() {
   const u = tabs.newTab();
   await go(u, base + '/unload');
   await activeView().webContents.executeJavaScript('1', true);
-  await tabs.setHost('window');
-  const all = [...viewsOf(BrowserWindow.getAllWindows().find(w => w !== main))].map(v => v.webContents);
+  await tabs.detachTab(u);
+  const all = [...viewsOf(BrowserWindow.getAllWindows().find(w => w !== main)), ...viewsOf(main)].map(v => v.webContents);
   assert.equal(all.length, 2);
   const c1 = tabs.closeAll(), c2 = tabs.closeAll();
   const mid = tabs.snapshot();
@@ -516,7 +595,7 @@ async function run() {
   await go(id, base + '/through', { mode: 'custom', server: 'http://127.0.0.1:' + proxy.address().port });
   assert.equal(tabOf(id).title, 'via proxy');
   assert.ok(proxied.includes(base + '/through'));
-  await go(id, base + '/through2', { mode: 'direct' });
+  await assert.rejects(tabs.navigate({ tabId: id, address: base + '/through2', proxy: { mode: 'direct' } }), /另一种代理设置/);
   assert.equal(count('/through2'), 0, 'proxy is fixed for the session');
   await tabs.closeAll();
   id = tabs.newTab();
@@ -536,8 +615,16 @@ async function run() {
   assert.equal(tabOf(id).title, 'page /after-proxy-error');
   step('代理');
 
+  // 所有窗口只剩空白标签时也要清除
+  await tabs.detachTab(id);
+  tabs.newTab();
+  await tabs.closeTab(id);
+  assert.deepEqual([tabs.snapshot().total, tabs.snapshot().proxyMode, BrowserWindow.getAllWindows().length], [0, undefined, 1]);
+  id = tabs.newTab();
+  await go(id, base + '/again');
+
   // 独立窗口在主窗口不存在时关闭 = 清除
-  await tabs.setHost('window');
+  await tabs.detachTab(id);
   const lone = BrowserWindow.getAllWindows().find(w => w !== main);
   main.destroy();
   lone.close();
@@ -565,7 +652,7 @@ async function run() {
   assert.equal(old.snapshot().supported, false);
   assert.throws(() => old.newTab(), /需要新版安装包/);
   assert.throws(() => old.setBounds(main.webContents, null), /需要新版安装包/);
-  for (const call of [old.navigate({ tabId: 'x', address: 'a.com' }), old.closeAll(), old.capture(), old.setHost('window')]) await assert.rejects(call, /需要新版安装包/);
+  for (const call of [old.navigate({ tabId: 'x', address: 'a.com' }), old.closeAll(), old.capture(), old.detachTab('x')]) await assert.rejects(call, /需要新版安装包/);
   await old.dispose();
   step('dispose 与旧内核');
   await sleep(200);

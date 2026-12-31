@@ -1,4 +1,4 @@
-// 无痕侧栏：网页由 WebContentsView 绘制，叠在主窗口侧栏或独立窗口上。
+// 浏览器：网页由 WebContentsView 绘制，叠在主窗口的浏览器页或独立窗口上。
 // 网址、标题和代理只进快照，不得写日志或落盘。设计见 docs/plan/private-browser.md §7。
 import {
   clipboard, dialog, Menu, session, WebContentsView,
@@ -23,23 +23,37 @@ export interface PrivateTabsOptions {
 }
 
 export interface PrivateTabsService {
-  snapshot(): PrivateTabsSnapshot
-  newTab(): string
+  /** 每个窗口只看到自己的标签；省略 sender = 主窗口 */
+  snapshot(sender?: WebContents): PrivateTabsSnapshot
+  /** auto：界面自动补的空白标签，收回独立窗口时可以去掉 */
+  newTab(sender?: WebContents, auto?: boolean): string
   navigate(input: PrivateTabNavigateInput): Promise<void>
   select(tabId: string): void
   command(tabId: string, command: PrivateTabCommand): void
   closeTab(tabId: string): Promise<void>
   closeAll(): Promise<void>
-  /** sender 不是当前宿主窗口时忽略 */
   setBounds(sender: WebContents, bounds: PrivateViewBounds | null): void
-  capture(): Promise<string | null>
-  setHost(host: PrivateTabsSnapshot['host']): Promise<void>
+  capture(sender?: WebContents): Promise<string | null>
+  /** 把一个标签移到新的独立窗口；atCursor：窗口开在鼠标处 */
+  detachTab(tabId: string, atCursor?: boolean): Promise<void>
+  /** 把 sender 窗口的全部标签收回主窗口 */
+  attachAll(sender: WebContents): void
   /** 调用方是否为主窗口或独立窗口 */
   accepts(sender: WebContents): boolean
   dispose(): Promise<void>
 }
 
+/** 一个显示网页的窗口：主窗口的浏览器页，或一个独立窗口 */
+interface Surface {
+  /** 主窗口为 undefined，用 getMainWindow 取 */
+  window?: BrowserWindow
+  bounds: PrivateViewBounds | null
+  activeId?: string
+}
+
 interface Tab extends PrivateTab {
+  auto?: boolean
+  surface: Surface
   /** 用户原本想去的网址；重试时用，不受重定向影响 */
   wanted: string
   /** 上一次的错误；新导航没有产生页面就停下时要恢复 */
@@ -50,7 +64,7 @@ interface Tab extends PrivateTab {
   parent?: BrowserWindow
 }
 
-interface Current { session: Session; ready: Promise<void> }
+interface Current { session: Session; proxy: PrivateProxy; ready: Promise<void> }
 
 const CLEAR_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 2_500
@@ -82,6 +96,9 @@ function loadError(code: number): string {
             : '网页打不开'
   return `${reason}（错误 ${code}）`
 }
+
+const sameProxy = (a: PrivateProxy, b: PrivateProxy): boolean =>
+  a.mode === b.mode && (a.mode !== 'custom' || b.mode !== 'custom' || a.server === b.server)
 
 /** 正处在「加载失败、警告即将输出」这一小段时间里的网页 */
 const failing = new Set<WebContents>()
@@ -167,17 +184,15 @@ async function wipeSession(target: Session): Promise<void> {
 export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsService {
   const supported = Number.parseInt(process.versions.electron ?? '', 10) >= PRIVATE_TABS_MIN_ELECTRON
   let tabs: Tab[] = []
-  let activeId: string | undefined
   let revision = 0
-  let host: PrivateTabsSnapshot['host'] = 'panel'
-  let bounds: PrivateViewBounds | null = null
+  const home: Surface = { bounds: null }
+  const popped = new Set<Surface>()
   let current: Current | undefined
   let proxyMode: PrivateProxy['mode'] | undefined
   let error: string | undefined
   let clearing: Promise<void> | undefined
   let disposed = false
   let disposing: Promise<void> | undefined
-  let tabWindow: BrowserWindow | undefined
   let broadcastTimer: NodeJS.Timeout | undefined
   /** 还没有确认清除干净的旧会话，下次清除时一并重试 */
   const uncleared = new Set<Session>()
@@ -192,8 +207,13 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     watch(window)
     return window
   }
-  const hostWindow = () => host === 'panel' ? mainWindow() : alive(tabWindow) ? tabWindow : undefined
-  const activeTab = () => tabs.find((tab) => tab.id === activeId)
+  const windowOf = (surface: Surface) => surface === home ? mainWindow() : alive(surface.window) ? surface.window : undefined
+  const surfaces = () => [home, ...popped]
+  const surfaceOf = (sender: WebContents) => surfaces().find((surface) => windowOf(surface)?.webContents === sender)
+  const tabsOf = (surface: Surface) => tabs.filter((tab) => tab.surface === surface)
+  const activeTab = (surface: Surface) => tabs.find((tab) => tab.id === surface.activeId)
+  /** 打开过或正在打开网页，与空白标签相对 */
+  const hasPage = (tab: Tab) => !!tab.view || !!tab.wanted
   const findTab = (id: string): Tab => {
     const tab = tabs.find((item) => item.id === id)
     if (!tab) throw new Error('标签已关闭')
@@ -202,20 +222,22 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
 
   function assertUsable(): void {
     if (!supported) throw new Error('需要新版安装包')
-    if (disposed) throw new Error('无痕侧栏已关闭')
+    if (disposed) throw new Error('浏览器已关闭')
   }
   function assertReady(): void {
     assertUsable()
     if (clearing) throw new Error('正在清除，请稍候')
   }
 
-  function snapshot(): PrivateTabsSnapshot {
+  function snapshot(surface: Surface): PrivateTabsSnapshot {
     return {
-      supported, revision, host, clearing: !!clearing,
-      tabs: tabs.map(({ id, url, title, loading, canGoBack, canGoForward, error: tabError }) => ({
+      supported, revision, host: surface === home ? 'panel' : 'window', clearing: !!clearing,
+      total: tabs.length,
+      pages: tabs.filter((tab) => tab.url).length,
+      tabs: tabsOf(surface).map(({ id, url, title, loading, canGoBack, canGoForward, error: tabError }) => ({
         id, url, title, loading, canGoBack, canGoForward, ...(tabError ? { error: tabError } : {})
       })),
-      ...(activeId ? { activeId } : {}),
+      ...(surface.activeId ? { activeId: surface.activeId } : {}),
       ...(proxyMode ? { proxyMode } : {}),
       ...(error ? { error } : {})
     }
@@ -231,9 +253,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     if (disposed) return
     broadcastTimer ??= setTimeout(() => {
       broadcastTimer = undefined
-      const state = snapshot()
-      send(mainWindow(), 'private-tabs:updated', state)
-      send(tabWindow, 'private-tabs:updated', state)
+      for (const surface of surfaces()) send(windowOf(surface), 'private-tabs:updated', snapshot(surface))
     }, BROADCAST_MS)
   }
 
@@ -244,7 +264,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     tab.parent = undefined
   }
 
-  function viewRect(window: BrowserWindow): Electron.Rectangle | undefined {
+  function viewRect(window: BrowserWindow, bounds: PrivateViewBounds | null): Electron.Rectangle | undefined {
     if (!bounds) return undefined
     const zoom = window.webContents.getZoomFactor()
     const [width, height] = window.getContentSize()
@@ -260,13 +280,13 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   }
 
   function layout(): void {
-    const window = hostWindow()
-    const target = window && !closingWindows.has(window) ? window : undefined
-    const rect = target && viewRect(target)
     for (const tab of tabs) {
-      const view = tab.view
+      const { view, surface } = tab
       if (!view) continue
-      const visible = !!rect && tab.id === activeId && !tab.error
+      const window = windowOf(surface)
+      const target = window && !closingWindows.has(window) ? window : undefined
+      const rect = target && viewRect(target, surface.bounds)
+      const visible = !!rect && tab.id === surface.activeId && !tab.error
       if (!visible) view.setVisible(false)
       if (target && tab.parent !== target) {
         detach(tab)
@@ -280,87 +300,121 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     }
   }
 
-  function hide(): void {
-    bounds = null
+  function hide(surface: Surface): void {
+    surface.bounds = null
     layout()
   }
 
   /** 主窗口与独立窗口共用：界面重载、崩溃时隐藏网页，窗口销毁前移出视图 */
-  function watch(window: BrowserWindow): void {
+  function watch(window: BrowserWindow, surface = home): void {
     if (watched.has(window)) return
     watched.add(window)
-    const isHost = () => (host === 'panel' ? options.getMainWindow() : tabWindow) === window
+    const isHost = () => (surface === home ? options.getMainWindow() : surface.window) === window
     window.webContents.on('did-start-navigation', (details) => {
-      if (details.isMainFrame && !details.isSameDocument && isHost()) hide()
+      if (details.isMainFrame && !details.isSameDocument && isHost()) hide(surface)
     })
-    window.webContents.on('render-process-gone', () => { if (isHost()) hide() })
+    window.webContents.on('render-process-gone', () => { if (isHost()) hide(surface) })
     window.on('close', (event) => {
       // 主窗口的关闭默认只是收进托盘；独立窗口走 onWindowClosing
-      if (event.defaultPrevented || window === tabWindow) return
+      if (event.defaultPrevented || surface !== home) return
       closingWindows.add(window)
       for (const tab of tabs) if (tab.parent === window) { tab.view?.setVisible(false); detach(tab) }
-      if (isHost()) bounds = null
+      if (isHost()) home.bounds = null
     })
     window.on('closed', () => {
       for (const tab of tabs) if (tab.parent === window) tab.parent = undefined
-      if (host === 'panel') bounds = null
+      if (surface === home) home.bounds = null
     })
   }
 
-  function focusAddress(): void {
-    const window = hostWindow()
+  function focusAddress(surface: Surface): void {
+    const window = windowOf(surface)
     if (!window) return
     window.webContents.focus()
     send(window, 'private-tabs:focus-address')
   }
 
   /** 快捷键切换标签后，焦点不能留在已隐藏的网页上 */
-  function focusActive(): void {
-    const tab = activeTab()
+  function focusActive(surface: Surface): void {
+    const tab = activeTab(surface)
     if (tab?.view && !tab.error) tab.view.webContents.focus()
-    else if (tab) focusAddress()
-    else hostWindow()?.webContents.focus()
+    else if (tab) focusAddress(surface)
+    else windowOf(surface)?.webContents.focus()
   }
 
-  function returnToPanel(): BrowserWindow | undefined {
-    const window = releaseTabWindow()
+  /** 标签离开原窗口后，原窗口选中相邻的标签 */
+  function leave(tab: Tab): void {
+    const { surface } = tab
+    if (surface.activeId !== tab.id) return
+    const siblings = tabsOf(surface)
+    const index = siblings.indexOf(tab)
+    surface.activeId = (siblings[index + 1] ?? siblings[index - 1])?.id
+  }
+
+  function move(tab: Tab, target: Surface): void {
+    leave(tab)
+    tab.surface = target
+    tabs = [...tabs.filter((item) => item !== tab), tab]
+    target.activeId ??= tab.id
+  }
+
+  function destroyWindow(surface: Surface): void {
+    popped.delete(surface)
+    if (alive(surface.window)) surface.window.destroy()
+  }
+
+  /** 独立窗口要关了：网页回到主窗口；主窗口已不存在时没有地方可放，只能关掉 */
+  function returnTabs(surface: Surface, keepBlank = false): void {
+    if (!popped.delete(surface)) return
+    const main = mainWindow()
+    for (const tab of tabsOf(surface)) {
+      if (main && (keepBlank || hasPage(tab))) move(tab, home)
+      else {
+        tabs = tabs.filter((item) => item !== tab)
+        destroyView(tab)
+      }
+    }
     layout()
     changed()
-    if (!mainWindow()) void clearAll()
-    return window
+    if (!main) clearIfUnused()
   }
 
-  async function openWindow(): Promise<void> {
-    const { window, loaded } = createTabWindow(options)
-    tabWindow = window
-    host = 'window'
-    bounds = null
-    watch(window)
-    const onWindowClosing = () => { if (tabWindow === window) returnToPanel() }
-    window.on('close', onWindowClosing)
-    window.on('closed', onWindowClosing)
+  async function openWindow(tab: Tab, atCursor: boolean): Promise<void> {
+    const { window, loaded } = createTabWindow(options, atCursor)
+    const surface: Surface = { window, bounds: null }
+    popped.add(surface)
+    watch(window, surface)
+    window.on('close', () => returnTabs(surface))
+    window.on('closed', () => returnTabs(surface))
+    move(tab, surface)
     layout()
     changed()
     try {
       await loaded
     } catch {
       // 加载中被用户关掉或收回，不算失败
-      if (tabWindow !== window) return
-      returnToPanel()
-      if (alive(window)) window.destroy()
+      if (!popped.has(surface)) return
+      returnTabs(surface, true)
+      destroyWindow(surface)
       throw new Error('独立窗口打不开')
     }
   }
 
   // ---- 会话 ----
 
-  function openSession(proxy: PrivateProxy): Current {
-    if (current) return current
+  /** requested 省略时沿用已有会话；与已有会话不同必须报错，不能悄悄改走别的网络 */
+  function openSession(requested?: PrivateProxy): Current {
+    if (current) {
+      if (requested && !sameProxy(requested, current.proxy)) throw new Error('其他窗口已用另一种代理设置打开了网页，关掉所有网页后才能重选')
+      return current
+    }
+    const proxy = requested ?? { mode: 'system' }
     const target = session.fromPartition(`private-tabs-${randomUUID()}`, { cache: false })
     prepareSession(target, downloads)
     const owns = () => current?.session === target
     const opened: Current = {
       session: target,
+      proxy,
       ready: (async () => {
         // 让 current 先赋值；setProxy 同步抛错时才能正确撤销
         await Promise.resolve()
@@ -387,7 +441,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     if (clearing) return clearing
     for (const tab of tabs) destroyView(tab)
     tabs = []
-    activeId = undefined
+    for (const surface of surfaces()) surface.activeId = undefined
     for (const item of downloads) item.cancel()
     downloads.clear()
     if (current) uncleared.add(current.session)
@@ -408,10 +462,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
       clearing = undefined
       proxyMode = undefined
       error = uncleared.size ? CLEAR_FAILED : undefined
-      if (tabWindow) {
-        const window = releaseTabWindow()
-        if (alive(window)) window.destroy()
-      }
+      for (const surface of [...popped]) destroyWindow(surface)
       changed()
     })()
     error = undefined
@@ -419,25 +470,23 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     return clearing
   }
 
-  function releaseTabWindow(): BrowserWindow | undefined {
-    const window = tabWindow
-    tabWindow = undefined
-    host = 'panel'
-    bounds = null
-    return window
+  /** 所有窗口都没有网页了就清除；只剩空白标签也算，否则数据会一直留着 */
+  function clearIfUnused(): Promise<void> | undefined {
+    if (!tabs.length || (current && !tabs.some(hasPage))) return clearAll()
+    return undefined
   }
 
   // ---- 标签 ----
 
-  function addTab(index = tabs.length): Tab {
+  function addTab(surface: Surface, index = tabs.length): Tab {
     if (tabs.length >= PRIVATE_TABS_MAX) throw new Error(`最多打开 ${PRIVATE_TABS_MAX} 个标签`)
-    const tab: Tab = { id: randomUUID(), url: '', wanted: '', title: '', loading: false, canGoBack: false, canGoForward: false }
+    const tab: Tab = { surface, id: randomUUID(), url: '', wanted: '', title: '', loading: false, canGoBack: false, canGoForward: false }
     tabs.splice(index, 0, tab)
     return tab
   }
 
-  function activate(id: string): void {
-    activeId = id
+  function activate(tab: Tab): void {
+    tab.surface.activeId = tab.id
     layout()
     changed()
   }
@@ -454,12 +503,15 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   }
 
   async function removeTab(id: string): Promise<void> {
-    const index = tabs.findIndex((tab) => tab.id === id)
-    if (index < 0) return
-    if (tabs.length === 1) return clearAll()
-    const [tab] = tabs.splice(index, 1)
+    const tab = tabs.find((item) => item.id === id)
+    if (!tab) return
+    const { surface } = tab
+    leave(tab)
+    tabs = tabs.filter((item) => item !== tab)
     destroyView(tab)
-    if (activeId === id) activeId = (tabs[index] ?? tabs[index - 1]).id
+    const cleared = clearIfUnused()
+    if (cleared) return cleared
+    if (surface !== home && !tabsOf(surface).length) destroyWindow(surface)
     layout()
     changed()
   }
@@ -478,12 +530,13 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   function openFromPage(opener: Tab, url: string, background: boolean, loadOptions?: LoadURLOptions): void {
     if (!current || clearing || disposed || !tabs.includes(opener) || !isPageUrl(url)) return
     if (tabs.length >= PRIVATE_TABS_MAX) return
-    const tab = addTab(tabs.indexOf(opener) + 1)
+    const { surface } = opener
+    const tab = addTab(surface, tabs.indexOf(opener) + 1)
     // 后台标签里的网页不能抢走用户正在看的标签
-    const switchTo = !background && activeId === opener.id
-    if (switchTo) activeId = tab.id
+    const switchTo = !background && surface.activeId === opener.id
+    if (switchTo) surface.activeId = tab.id
     load(tab, current.session, url, loadOptions)
-    if (switchTo && hostWindow()?.isFocused()) focusActive()
+    if (switchTo && windowOf(surface)?.isFocused()) focusActive(surface)
   }
 
   function runCommand(tab: Tab, command: PrivateTabCommand): void {
@@ -499,16 +552,17 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     else contents.reload()
   }
 
-  function shortcut(input: Electron.Input): (() => void) | undefined {
+  function shortcut(surface: Surface, input: Electron.Input): (() => void) | undefined {
     const key = input.key.toLowerCase()
-    const tab = activeTab()
+    const tab = activeTab(surface)
     if (input.meta || !tab) return undefined
     const plain = !input.control && !input.alt && !input.shift
     if (input.control && !input.alt && key === 'tab') {
       return () => {
         const step = input.shift ? -1 : 1
-        activate(tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length].id)
-        focusActive()
+        const siblings = tabsOf(surface)
+        activate(siblings[(siblings.indexOf(tab) + step + siblings.length) % siblings.length])
+        focusActive(surface)
       }
     }
     if ((plain && key === 'f5') || (input.control && !input.alt && !input.shift && key === 'r')) return () => runCommand(tab, 'reload')
@@ -517,18 +571,18 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
       if (key === 'arrowright') return () => runCommand(tab, 'forward')
     }
     if (!input.control || input.alt || input.shift) return undefined
-    if (key === 'l') return focusAddress
-    if (key === 't') return () => { if (!clearing && tabs.length < PRIVATE_TABS_MAX) { activate(addTab().id); focusAddress() } }
-    if (key === 'w') return () => { void removeTab(tab.id).then(focusActive) }
+    if (key === 'l') return () => focusAddress(surface)
+    if (key === 't') return () => { if (!clearing && tabs.length < PRIVATE_TABS_MAX) { activate(addTab(surface)); focusAddress(surface) } }
+    if (key === 'w') return () => { void removeTab(tab.id).then(() => focusActive(surface)) }
     return undefined
   }
 
-  async function copyText(text: string): Promise<void> {
+  async function copyText(surface: Surface, text: string): Promise<void> {
     try {
       // Electron 45 起返回 Promise，旧版为同步
       await clipboard.writeText(text)
     } catch {
-      const window = hostWindow()
+      const window = windowOf(surface)
       const message = { type: 'warning' as const, message: '没能复制链接，请重试' }
       await (window ? dialog.showMessageBox(window, message) : dialog.showMessageBox(message)).catch(() => {})
     }
@@ -540,7 +594,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     if (params.linkURL) {
       items.push(
         { label: '在新标签打开', enabled: isPageUrl(params.linkURL) && tabs.length < PRIVATE_TABS_MAX, click: () => openFromPage(tab, params.linkURL, true) },
-        { label: '复制链接', click: () => { void copyText(params.linkURL) } }
+        { label: '复制链接', click: () => { void copyText(tab.surface, params.linkURL) } }
       )
     }
     const edit = (label: string, enabled: boolean, run: () => void): MenuItemConstructorOptions =>
@@ -564,7 +618,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
         { label: '刷新', click: () => runCommand(tab, 'reload') }
       )
     }
-    Menu.buildFromTemplate(items).popup({ window: hostWindow() })
+    Menu.buildFromTemplate(items).popup({ window: windowOf(tab.surface) })
   }
 
   function createView(tab: Tab, target: Session): WebContentsView {
@@ -599,7 +653,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
       tab.loading = false
       update()
       // 网页即将隐藏，焦点交还界面
-      if (tab.id === activeId && contents.isFocused()) hostWindow()?.webContents.focus()
+      if (tab.id === tab.surface.activeId && contents.isFocused()) windowOf(tab.surface)?.webContents.focus()
     }
 
     contents.setWindowOpenHandler((details) => {
@@ -628,7 +682,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     })
     contents.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown' || !owned()) return
-      const run = shortcut(input)
+      const run = shortcut(tab.surface, input)
       if (!run) return
       event.preventDefault()
       // 等按键事件处理完再执行，其中可能销毁当前网页
@@ -695,19 +749,21 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   }
 
   return {
-    snapshot,
-    newTab() {
+    snapshot: (sender) => snapshot((sender && surfaceOf(sender)) ?? home),
+    newTab(sender, auto = false) {
       assertReady()
-      const tab = addTab()
-      activate(tab.id)
-      send(hostWindow(), 'private-tabs:focus-address')
+      const surface = (sender && surfaceOf(sender)) ?? home
+      const tab = addTab(surface)
+      tab.auto = auto
+      activate(tab)
+      send(windowOf(surface), 'private-tabs:focus-address')
       return tab.id
     },
     async navigate(input) {
       assertReady()
       const tab = findTab(input.tabId)
       const url = parseAddress(input.address)
-      const opened = openSession(input.proxy ?? { mode: 'system' })
+      const opened = openSession(input.proxy)
       tab.wanted = url
       if (!tab.view) {
         tab.url = url
@@ -730,7 +786,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     },
     select(tabId) {
       assertUsable()
-      activate(findTab(tabId).id)
+      activate(findTab(tabId))
     },
     command(tabId, command) {
       assertUsable()
@@ -746,44 +802,59 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     },
     setBounds(sender, value) {
       assertUsable()
-      const window = hostWindow()
-      if (!window || window.webContents !== sender) return
+      const surface = surfaceOf(sender)
+      const window = surface && windowOf(surface)
+      if (!surface || !window) return
       closingWindows.delete(window)
-      bounds = value
+      surface.bounds = value
       layout()
     },
-    async capture() {
+    async capture(sender) {
       assertUsable()
-      const tab = activeTab()
+      const surface = (sender && surfaceOf(sender)) ?? home
+      const tab = activeTab(surface)
       const view = tab?.view
-      const window = hostWindow()
+      const window = windowOf(surface)
       if (!view || !window || !view.getVisible() || !window.isVisible() || window.isMinimized() || !view.webContents.getURL()) return null
       // 窗口被完全遮挡时截图可能迟迟不返回
       const image = await within(view.webContents.capturePage().catch(() => undefined), CAPTURE_TIMEOUT_MS)
       return image && !image.isEmpty() && tab.view === view ? image.toDataURL() : null
     },
-    async setHost(next) {
+    async detachTab(tabId, atCursor = false) {
       assertReady()
-      if (next === 'window') {
-        if (host === 'window' && alive(tabWindow)) return tabWindow.show()
-        return openWindow()
-      }
-      if (host === 'panel') return
-      const window = returnToPanel()
-      if (alive(window)) window.destroy()
+      const tab = findTab(tabId)
+      // 独立窗口里唯一的标签已经是单独一个窗口
+      if (tab.surface !== home && tabsOf(tab.surface).length === 1) return
+      await openWindow(tab, atCursor)
+    },
+    attachAll(sender) {
+      assertReady()
+      const surface = surfaceOf(sender)
+      if (!surface || surface === home) return
       const main = mainWindow()
-      if (main && !main.isVisible()) main.show()
+      if (!main) throw new Error('主窗口没有打开，无法收回')
+      const shown = surface.activeId
+      // 自动补的空白标签不留着；用户自己开的可能正在输入网址，要保留
+      tabs = tabs.filter((tab) => tab.surface !== home || !tab.auto || hasPage(tab))
+      returnTabs(surface, true)
+      home.activeId = shown
+      destroyWindow(surface)
+      layout()
+      changed()
+      // 主窗口可能停在别的页面，收回后要让用户看到网页
+      send(main, 'app:navigate', 'private-browser')
+      if (main.isMinimized()) main.restore()
+      main.show()
     },
     accepts(sender) {
-      return [mainWindow(), tabWindow].some((window) => alive(window) && window.webContents === sender)
+      return !!surfaceOf(sender)
     },
     dispose() {
       disposed = true
       disposing ??= (async () => {
         clearTimeout(broadcastTimer)
-        const window = releaseTabWindow()
         const work = clearAll()
-        if (alive(window)) window.destroy()
+        for (const surface of [...popped]) destroyWindow(surface)
         await within(work, DISPOSE_TIMEOUT_MS)
       })()
       return disposing

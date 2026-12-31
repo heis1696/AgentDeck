@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { ChevronLeft, ChevronRight, ExternalLink, PanelRight, PanelRightClose, Plus, RotateCcw, Trash, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, ExternalLink, Fingerprint, PanelTop, Plus, RotateCcw, Trash, X } from 'lucide-react'
 import type { PrivateProxy } from '../../../../shared/private-browser'
 import { PRIVATE_TABS_MAX, type PrivateTab, type PrivateTabCommand, type PrivateTabsSnapshot } from '../../../../shared/private-tabs'
 import { confirmDialog } from '../../ui/Confirm'
@@ -8,7 +8,9 @@ import { describeIpcError } from './ipc-error'
 import {
   closeAllPrivateTabs, getPrivateTabsApi, loadPrivateTabs, newPrivateTab, runPrivateTabs, updatePrivateTabs, usePrivateTabs
 } from './private-tabs-store'
+import { useFloatingInsets } from './useFloatingInsets'
 import { usePrivateWebArea } from './usePrivateWebArea'
+import { useTearOff } from './useTearOff'
 import '../../polish/private-tabs.css'
 
 const PROXY_LABEL: Record<PrivateProxy['mode'], string> = { system: '跟随系统代理', direct: '直连', custom: '指定代理' }
@@ -23,14 +25,11 @@ function IconButton({ label, disabled, onClick, children }: { label: string; dis
   return <button type="button" className="ptb-ico" title={label} aria-label={label} disabled={disabled} onClick={onClick}>{children}</button>
 }
 
-/** 标签条、工具栏和内容区；主窗口侧栏与独立窗口共用 */
-export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserPage }: {
+/** 标签条、工具栏和内容区；主窗口的浏览器页与独立窗口共用 */
+export function PrivateTabsPane({ host, onOpenKernels }: {
   host: PrivateTabsSnapshot['host']
-  /** 正在拖动调宽：网页要让开，否则会吃掉鼠标事件 */
-  resizing?: boolean
-  onHide?: () => void
-  /** 独立窗口没有这个页面，不传 */
-  onOpenBrowserPage?: () => void
+  /** 打开「指纹浏览器」页；独立窗口里没有这个页面，不传 */
+  onOpenKernels?: () => void
 }) {
   const api = getPrivateTabsApi()
   const snapshot = usePrivateTabs((state) => state.snapshot)
@@ -57,7 +56,11 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
   const supported = snapshot?.supported !== false
   const clearing = closing || snapshot?.clearing === true
   const locked = clearing || !snapshot
-  const showWeb = Boolean(supported && !clearing && !resizing && snapshot?.host === host && active?.url && !active.error)
+  const tear = useTearOff(stripRef, !locked && (host === 'panel' || tabs.length > 1),
+    (id) => void runPrivateTabs((target) => target.detachTab(id, true)))
+  const insets = useFloatingInsets(viewRef, host === 'panel')
+  // 拖动时网页要让开，否则会吃掉鼠标事件
+  const showWeb = Boolean(supported && !clearing && tear.state === 'idle' && snapshot?.host === host && active?.url && !active.error)
   const shot = usePrivateWebArea(api, viewRef, activeId, showWeb)
 
   // 换标签时放弃没提交的输入，也作废还没返回的提交
@@ -139,10 +142,10 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
   }
 
   const closeAll = async () => {
-    const pages = tabs.filter((tab) => tab.url).length
+    const pages = snapshot?.pages ?? 0
     if (pages && !await confirmDialog({
       title: '关闭全部并清除',
-      body: `会关闭 ${pages} 个网页，并清除它们的浏览数据。`,
+      body: `会关闭所有窗口里的 ${pages} 个网页，并清除它们的浏览数据。`,
       danger: true,
       confirmText: '关闭并清除'
     })) return
@@ -156,23 +159,24 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
         : <p className="ptb-status" role="status">正在读取…</p>
     }
     if (!supported) {
-      return <Message title="需要新版安装包" text="当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用侧栏。"
-        action={onOpenBrowserPage && <button type="button" className="btn" onClick={onOpenBrowserPage}>改用无痕浏览器页面</button>} />
+      return <Message title="需要新版安装包" text="当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用。"
+        action={onOpenKernels && <button type="button" className="btn" onClick={onOpenKernels}>改用指纹浏览器</button>} />
     }
     if (clearing) return <p className="ptb-status" role="status" data-ptb-clearing>正在清除</p>
     if (!active) return null
+    if (tear.state !== 'idle') return <p className="ptb-status" role="status" data-ptb-tear={tear.state}>{tear.state === 'ready' ? '松开后在独立窗口打开' : '继续往外拖，可在独立窗口打开'}</p>
     if (active.error) {
       return <Message title="网页打不开" text={active.error} action={<button type="button" className="btn" onClick={() => command('reload')}>重试</button>} />
     }
     if (active.url) return shot ? <img className="ptb-shot" src={shot} alt="" decoding="sync" data-ptb-shot /> : null
     return <div className="ptb-start" data-ptb-start>
-      <h2>无痕侧栏</h2>
-      <p className="ptb-hint">网页数据只放在内存里，关闭全部标签后清除。收起侧栏不会清除，下载保存的文件会留在电脑上。</p>
+      <h2>新标签</h2>
+      <p className="ptb-hint">网页数据只放在内存里，关掉所有窗口里的网页后清除。切换到别的页面不会清除，下载保存的文件会留在电脑上。</p>
       <div className="ptb-field">
         <span>网络</span>
         {snapshot.proxyMode ? <>
           <strong data-ptb-proxy-locked>{PROXY_LABEL[snapshot.proxyMode]}</strong>
-          <p className="ptb-hint">关闭全部标签后可以重选。</p>
+          <p className="ptb-hint">关掉所有网页后可以重选。</p>
         </> : <>
           <div className="ptb-seg" role="radiogroup" aria-label="网络方式">
             {PROXY_MODES.map((mode) => <label key={mode} className={proxyMode === mode ? 'is-on' : ''}>
@@ -188,20 +192,22 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
             <p className="ptb-hint">支持 http、https、socks5。代理连不上时网页会打不开，不会改走直连。</p>
             {proxyError && <p className="ptb-hint is-err" role="alert" data-ptb-proxy-error>{proxyError}</p>}
           </>}
-          <p className="ptb-hint">打开第一个网页后不能再改，关闭全部标签后可以重选。</p>
+          <p className="ptb-hint">打开第一个网页后不能再改，关掉所有网页后可以重选。</p>
         </>}
       </div>
-      <p className="ptb-hint">对隐私要求高时，请改用独立的浏览器内核。</p>
-      {onOpenBrowserPage && <button type="button" className="ptb-link" onClick={onOpenBrowserPage}>打开无痕浏览器页面</button>}
+      {onOpenKernels && <div className="ptb-field">
+        <p className="ptb-hint">这里清除数据后，网站仍能凭显卡、画布等特征认出同一台电脑。需要分开身份时，请用指纹浏览器。</p>
+        <button type="button" className="ptb-link" onClick={onOpenKernels}>打开指纹浏览器</button>
+      </div>}
     </div>
   }
 
   const notice = addressError ?? actionError ?? snapshot?.error
-  const full = tabs.length >= PRIVATE_TABS_MAX
+  const full = (snapshot?.total ?? 0) >= PRIVATE_TABS_MAX
   return <>
     {supported && <>
       <div className="ptb-tabs">
-        <div className="ptb-strip" role="tablist" aria-label="网页标签" ref={stripRef}
+        <div className="ptb-strip" role="tablist" aria-label="网页标签" ref={stripRef} onPointerDown={tear.onPointerDown}
           onWheel={(event) => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
           {tabs.map((tab, index) => {
             const on = tab.id === activeId
@@ -215,11 +221,11 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
           })}
         </div>
         <IconButton label={full ? `最多打开 ${PRIVATE_TABS_MAX} 个标签` : '新标签'} disabled={locked || full} onClick={() => void newPrivateTab()}><Plus aria-hidden="true" /></IconButton>
+        {onOpenKernels && <IconButton label="指纹浏览器" onClick={onOpenKernels}><Fingerprint aria-hidden="true" /></IconButton>}
         {host === 'window'
-          ? <IconButton label="收回侧栏" disabled={locked} onClick={() => void runPrivateTabs((target) => target.setHost('panel'))}><PanelRight aria-hidden="true" /></IconButton>
-          : <IconButton label="在独立窗口打开" disabled={locked || !tabs.length} onClick={() => void runPrivateTabs((target) => target.setHost('window'))}><ExternalLink aria-hidden="true" /></IconButton>}
-        <IconButton label="关闭全部并清除" disabled={locked || (!tabs.length && !snapshot?.error)} onClick={() => void closeAll()}><Trash aria-hidden="true" /></IconButton>
-        {onHide && <IconButton label="收起侧栏" onClick={onHide}><PanelRightClose aria-hidden="true" /></IconButton>}
+          ? <IconButton label="收回主窗口" disabled={locked} onClick={() => void runPrivateTabs((target) => target.attachAll())}><PanelTop aria-hidden="true" /></IconButton>
+          : <IconButton label="把当前标签移到独立窗口（也可以把标签拖出来）" disabled={locked || !activeId} onClick={() => { if (activeId) void runPrivateTabs((target) => target.detachTab(activeId)) }}><ExternalLink aria-hidden="true" /></IconButton>}
+        <IconButton label="关闭全部并清除" disabled={locked || (!snapshot?.total && !snapshot?.error)} onClick={() => void closeAll()}><Trash aria-hidden="true" /></IconButton>
       </div>
       <div className="ptb-bar">
         <IconButton label="后退" disabled={locked || !active?.canGoBack} onClick={() => command('back')}><ChevronLeft aria-hidden="true" /></IconButton>
@@ -242,7 +248,7 @@ export function PrivateTabsPane({ host, resizing = false, onHide, onOpenBrowserP
       </div>
       {notice && !clearing && <p className="ptb-note" role="alert" data-ptb-note>{notice}</p>}
     </>}
-    <div className="ptb-view" ref={viewRef} data-ptb-view>{content()}</div>
+    <div className="ptb-view" ref={viewRef} data-ptb-view style={insets.top || insets.bottom ? { marginTop: insets.top, marginBottom: insets.bottom } : undefined}>{content()}</div>
   </>
 }
 

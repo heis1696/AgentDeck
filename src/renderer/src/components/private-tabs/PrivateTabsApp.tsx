@@ -8,9 +8,9 @@ import { getPrivateTabsApi, usePrivateTabsConnection } from './private-tabs-stor
 export function PrivateTabsApp() {
   usePrivateTabsConnection('window')
   useEdgeTheme()
-  useEffect(() => { document.title = '无痕侧栏' }, [])
+  useEffect(() => { document.title = '浏览器' }, [])
   return <>
-    <main className="ptb is-window" aria-label="无痕侧栏">
+    <main className="ptb is-window" aria-label="浏览器">
       {getPrivateTabsApi() ? <PrivateTabsPane host="window" /> : <p className="ptb-status">重启 AgentDeck 后可用</p>}
     </main>
     <ConfirmHost />

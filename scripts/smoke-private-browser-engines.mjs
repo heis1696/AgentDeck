@@ -85,7 +85,7 @@ function setup({ data = good, dir, tag = '1.2.3.4-1.1', onChange, ...deps } = {}
   dir ??= path.join(work, `case-${++caseId}`)
   const states = []
   const manager = mod.createEngineManagerWithDeps({
-    managedDir: dir,
+    managedDir: dir, fingerprintDir: `${dir}-fingerprint`,
     onChange: () => {
       const { state } = manager.managed()
       if (states.at(-1) !== state) { states.push(state); onChange?.(state, manager) }

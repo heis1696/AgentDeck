@@ -370,9 +370,15 @@ const api: AgentDeckApi = {
     launch: (input) => invoke('private-browser:launch', input),
     close: (id) => invoke('private-browser:close', id),
     retryCleanup: (id) => invoke('private-browser:retry-cleanup', id),
-    installEngine: () => invoke('private-browser:install-engine'),
-    cancelInstall: () => invoke('private-browser:cancel-install'),
-    removeEngine: () => invoke('private-browser:remove-engine'),
+    installEngine: (id) => invoke('private-browser:install-engine', id),
+    cancelInstall: (id) => invoke('private-browser:cancel-install', id),
+    removeEngine: (id) => invoke('private-browser:remove-engine', id),
+    createEnvironment: (input) => invoke('private-browser:create-environment', input),
+    updateEnvironment: (id, input) => invoke('private-browser:update-environment', id, input),
+    renewFingerprint: (id) => invoke('private-browser:renew-fingerprint', id),
+    clearEnvironment: (id) => invoke('private-browser:clear-environment', id),
+    removeEnvironment: (id) => invoke('private-browser:remove-environment', id),
+    launchEnvironment: (id) => invoke('private-browser:launch-environment', id),
     onUpdated: (cb) => {
       const listener = (_event: unknown, snapshot: import('../shared/private-browser').PrivateBrowserSnapshot) => cb(snapshot)
       ipcRenderer.on('private-browser:updated', listener)
@@ -381,7 +387,7 @@ const api: AgentDeckApi = {
   },
   privateTabs: {
     getState: () => invoke('private-tabs:get-state'),
-    newTab: () => invoke('private-tabs:new-tab'),
+    newTab: (auto) => invoke('private-tabs:new-tab', auto),
     navigate: (input) => invoke('private-tabs:navigate', input),
     select: (id) => invoke('private-tabs:select', id),
     command: (id, command) => invoke('private-tabs:command', id, command),
@@ -389,7 +395,8 @@ const api: AgentDeckApi = {
     closeAll: () => invoke('private-tabs:close-all'),
     setBounds: (bounds) => invoke('private-tabs:set-bounds', bounds),
     capture: () => invoke('private-tabs:capture'),
-    setHost: (host) => invoke('private-tabs:set-host', host),
+    detachTab: (id, atCursor) => invoke('private-tabs:detach-tab', id, atCursor),
+    attachAll: () => invoke('private-tabs:attach-all'),
     onUpdated: (cb) => {
       const listener = (_event: unknown, snapshot: import('../shared/private-tabs').PrivateTabsSnapshot) => cb(snapshot)
       ipcRenderer.on('private-tabs:updated', listener)

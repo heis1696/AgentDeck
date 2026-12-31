@@ -1,4 +1,4 @@
-// 无痕侧栏的网址解析：纯函数，错误信息不回显输入内容。
+// 浏览器的网址解析：纯函数，错误信息不回显输入内容。
 import { isIPv4, isIPv6 } from 'node:net'
 
 const INCOMPLETE = '请输入完整网址'

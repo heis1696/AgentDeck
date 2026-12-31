@@ -1067,10 +1067,9 @@ body { font-family: var(--font-ui); }
 /* ---- Toast ---- */
 .toast-host {
   position: fixed;
-  /* --ptb-width：无痕侧栏打开时的宽度。网页画在界面之上，通知要让到侧栏左边 */
-  right: calc(16px + var(--ptb-width, 0px)); bottom: 16px;
+  right: 16px; bottom: 16px;
   z-index: 90;
-  max-width: min(420px, calc(100vw - 24px - var(--ptb-width, 0px)));
+  max-width: min(420px, calc(100vw - 24px));
   display: flex; flex-direction: column; gap: 8px;
   pointer-events: none;
 }

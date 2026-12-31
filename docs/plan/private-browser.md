@@ -96,7 +96,7 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 | `src/main/private-browser/sessions.ts` | 会话生命周期、退出收尾、遗留清扫 |
 | `src/main/private-browser/cleanup.ts` | 残留进程核对与安全删除 |
 | `src/main/ipc/private-browser.ts`、`src/main/index/private-browser.ts` | IPC；创建服务并启动清扫 |
-| `src/renderer/src/components/PrivateBrowserView.tsx` | 页面 |
+| `src/renderer/src/components/PrivateBrowserView.tsx` | 「指纹浏览器」二级页 |
 
 全部使用 Node 内置能力，不增加运行时 npm 依赖，也不触及 `bootstrap.ts` 等壳内文件，可走热更。
 
@@ -123,17 +123,17 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 
 1. 只给人用，不开调试端口，不提供 agent 调用。
 2. 本机浏览器与托管 ungoogled-chromium 都支持。
-3. 指纹只做防泄露，不做伪装。
+3. 自带浏览器只做防泄露，不做伪装；需要改指纹时用指纹环境（§8，取代早先「一律不伪装」的决定）。
 
-## 7. 内嵌侧栏（无痕侧栏）
+## 7. 内嵌浏览器
 
-用户决定：先升级 Electron 再做内嵌；侧栏是全局的，任何页面都能打开；可弹成独立窗口再收回。§1 第 2 条针对的是旧内核，升级后内核为 Chromium 156，仍在维护。外部窗口方式保留，对隐私要求高时用它。
+用户决定（取代早先的侧栏方案）：导航里只有一个「浏览器」入口，点进去整页就是浏览器；把一个标签拖出来或点按钮，只有这个标签移到独立窗口，可再收回；地址栏不做搜索。外部窗口方式降为浏览器里的二级页「指纹浏览器」。先升级 Electron 再做内嵌。§1 第 2 条针对的是旧内核，升级后内核为 Chromium 156，仍在维护。外部窗口方式保留，对隐私要求高时用它。
 
 ### 7.1 Electron 升级（33.4.11 → 45.8.3）
 
 - 需要适配的只有三处：剪贴板写入变为异步；`getBitmap` 改用 `toBitmap`；文件对话框不再记住上次目录，由 `src/main/file-dialog.ts` 补上。
 - 全量回归通过；打包版能启动；同一份代码在 Electron 33 旧壳上也能运行。
-- 旧安装包收到热更后，内核仍是旧的，侧栏按 `PRIVATE_TABS_MIN_ELECTRON` 显示“需要新版安装包”。发布时必须带 `--with-shell`。
+- 旧安装包收到热更后，内核仍是旧的，浏览器按 `PRIVATE_TABS_MIN_ELECTRON` 显示“需要新版安装包”。发布时必须带 `--with-shell`。
 
 ### 7.2 实测依据（Electron 45）
 
@@ -143,11 +143,11 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 
 ### 7.3 约束
 
-- 每次会话用全新的内存 partition；关闭最后一个标签时销毁视图并清除，完成前不能打开新网页。
-- 网页视图永远盖在界面之上：有浮层打开时先截图垫底再隐藏视图，通知移到侧栏左边。
+- 每次会话用全新的内存 partition；所有窗口都没有网页时（只剩空白标签也算）销毁视图并清除，完成前不能打开新网页；超过 10 秒会提示没清完并放行，新网页用全新的会话，读不到旧数据，旧会话在下次清除时重试。
+- 网页视图永远盖在界面之上：有浮层打开时先截图垫底再隐藏视图；通知和确认条出现时，网页区上下让开。
 - 全部权限默认拒绝；只允许 http 与 https；下载必须由用户选择保存位置。
-- 收起侧栏不清除；主窗口重新加载时先隐藏视图，界面就绪后恢复。
-- 界面原型：`docs/preview/private-tabs-v1.html`。
+- 切换到别的页面、关闭独立窗口都不清除，网页留在后台，导航图标带圆点；主窗口重新加载时先隐藏视图，界面就绪后恢复。
+- 每个窗口各有自己的标签、当前标签和显示区域，但共用同一个会话（登录状态相通），标签总数合计 12 个。关闭独立窗口时网页回到主窗口；主窗口已不存在时直接关掉。
 
 ### 7.4 验证与已知限制
 
@@ -159,3 +159,39 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 - WebGL 着色器缓存的扫描没有有效对照，不能据此证明这一类没有留痕。
 - 剪贴板写入与普通浏览器一致：只有获得焦点的网页能写，读取一律拒绝。
 - 未验证：真实 GPU 差异、多显示器与高缩放、多个网页同时下载。
+
+## 8. 指纹环境
+
+用户决定：用专用内核做独立环境；登录状态由每个环境自己选，默认保留；内核用 fingerprint-chromium 158，接受它的源码尚未公开。
+
+### 8.1 设计
+
+| 文件 | 职责 |
+|---|---|
+| `src/main/private-browser/environments.ts` | 环境列表 `environments.json`，只存设置和指纹种子 |
+| `src/main/private-browser/launch.ts` | `fingerprintArgs`：种子、品牌、时区、语言 |
+| `src/main/private-browser/sessions.ts` | 固定目录 `environments/<id>/profile`；按 `keepData` 决定关闭后是否删除；`purge` 清空 |
+| `src/main/private-browser/managed-engine.ts` | `FINGERPRINT_RELEASE`；安装在 `fingerprint-engines`，与 ungoogled 分开 |
+| `src/renderer/src/components/private-tabs/EnvironmentsSection.tsx` | 列表与表单 |
+
+- **列表文件损坏，或文件不见了但数据目录还在时，停止修改和清扫。** 否则保留的登录数据会被当成无主目录删掉。恢复办法：放回 `environments.json`；确定不要旧数据时，手动删掉 `environments` 目录和损坏的列表文件。
+- 环境开着时不能修改、清空或删除。切换数据保留方式时（两个方向），先清数据再保存设置；退出时会等清除收尾。
+- 指定的代理地址会写入 `environments.json`（不含账号密码）；网址和标题仍不记录。
+- 平台固定为 Windows。实测伪装成 macOS 时，屏幕缩放 1.25 和 Windows 字体仍会露出来。
+
+### 8.2 实测（158.0.8127.107，Windows，RTX 5080）
+
+| 项目 | 结果 |
+|---|---|
+| 显卡型号、核心数、内存、音频 | 随种子变化，同一种子稳定；Worker 里读到的核心数一致 |
+| 画布 | 「文字 + 图形」的画法随种子变化；**单独的文字或色块不变** |
+| 时区、语言、Accept-Language、品牌、Client Hints | 按参数生效 |
+| 屏幕分辨率、缩放 | **不变** |
+| WebRTC 候选地址 | 空 |
+| Cookie | 正常关闭约 0.3 秒退出并写盘；强制结束会丢失最近约 30 秒的 Cookie |
+
+### 8.3 验证与维护
+
+- 测试：`npm run smoke:private-browser` 含 `smoke-private-environments.mjs`。真实内核用例需要设置 `AGENTDECK_FINGERPRINT_KERNEL`（解压后的内核目录），升级内核时必须跑。
+- 升级内核：改 `FINGERPRINT_RELEASE` 的版本、大小和 SHA-256，并重做 §8.2 的实测。
+- 已知限制：只有 x64；不支持带账号密码的代理；没有用在线检测站验证；不能保证不被识别。

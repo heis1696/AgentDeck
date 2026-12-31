@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { PrivateProxy, PrivateSession } from '../../shared/private-browser'
+import type { PrivateEnvironment, PrivateProxy, PrivateSession } from '../../shared/private-browser'
 import {
   countFiles, inspectRoot, killProcess, listSessionDirs, querySessionProcesses, removeSessionDir, sleep, type SessionProcess
 } from './cleanup'
@@ -15,12 +15,19 @@ export interface PrivateSessionManagerOptions {
   /** 会话专用根目录，每个会话占用 <rootDir>/<uuid> */
   rootDir: string
   onChange: () => void
+  /** 返回 true 的目录不清扫：指纹环境保留的数据 */
+  retain?: (id: string) => boolean
 }
 
 export interface PrivateSessionManager {
   list(): PrivateSession[]
   recovery(): { removed: number; remaining: number } | undefined
-  launch(engine: ResolvedEngine, proxy: PrivateProxy): Promise<PrivateSession>
+  /** 传入 environment 时使用固定目录 <rootDir>/<environment.id>，并按 keepData 决定关闭后是否删除 */
+  launch(engine: ResolvedEngine, proxy: PrivateProxy, environment?: PrivateEnvironment): Promise<PrivateSession>
+  /** 正在打开、使用或收尾 */
+  isActive(id: string): boolean
+  /** 删除指纹环境的数据目录；仍在使用或无法确认时抛错，不会部分删除后当作成功 */
+  purge(id: string): Promise<void>
   close(id: string): Promise<void>
   retryCleanup(id: string): Promise<void>
   /** 清扫上次异常退出的遗留；仍在使用的目录跳过并稍后重试 */
@@ -67,6 +74,7 @@ export interface SessionManagerDeps {
 
 interface SessionRecord {
   session: PrivateSession
+  environment?: PrivateEnvironment
   child?: ChildProcess
   /** 当前浏览器主进程；退出后清空，避免误伤复用的进程号 */
   pid?: number
@@ -79,7 +87,7 @@ interface SessionRecord {
   done: Promise<void>
 }
 
-const isEnded = (record: SessionRecord): boolean => ['clean', 'failed', 'residue'].includes(record.session.state)
+const isEnded = (record: SessionRecord): boolean => ['closed', 'clean', 'failed', 'residue'].includes(record.session.state)
 
 function isAlive(pid: number): boolean {
   try {
@@ -95,7 +103,7 @@ export function createPrivateSessionManager(options: PrivateSessionManagerOption
 }
 
 export function createSessionManager(
-  { rootDir, onChange }: PrivateSessionManagerOptions,
+  { rootDir, onChange, retain }: PrivateSessionManagerOptions,
   deps: Partial<SessionManagerDeps> = {}
 ): PrivateSessionManager {
   const t = { ...TIMINGS, ...deps.timings }
@@ -110,6 +118,7 @@ export function createSessionManager(
   let records: SessionRecord[] = []
   let recovered: { removed: number; remaining: number } | undefined
   let disposing: Promise<void> | undefined
+  const purging = new Set<string>()
   let sweeping: Promise<void> | undefined
   let sweepTimer: NodeJS.Timeout | undefined
   let sweepDelay = t.sweepMs
@@ -146,6 +155,9 @@ export function createSessionManager(
   }
 
   const removeDir = async (record: SessionRecord): Promise<void> => {
+    if (record.environment?.keepData) {
+      return finish(record, record.launchFailed ? { state: 'failed', error: record.launchFailed } : { state: 'closed' })
+    }
     if (!await remove(rootDir, record.session.id, t.removeMs).catch(() => false)) {
       return finishResidue(record, '部分文件仍被占用，未能全部清除，请稍后重试')
     }
@@ -188,8 +200,8 @@ export function createSessionManager(
         update(record, { state: 'cleaning' })
         return removeDir(record)
       }
-      if (result === 'busy') return finishResidue(record, '仍有程序在使用本次会话，暂未清除，请稍后重试')
-      if (result === 'unknown') return finishResidue(record, '无法确认浏览器是否已完全退出，暂未清除，请稍后重试')
+      if (result === 'busy') return finishResidue(record, record.environment?.keepData ? '浏览器还没有完全退出，请稍后重试' : '仍有程序在使用本次会话，暂未清除，请稍后重试')
+      if (result === 'unknown') return finishResidue(record, record.environment?.keepData ? '无法确认浏览器是否已完全退出，请稍后重试' : '无法确认浏览器是否已完全退出，暂未清除，请稍后重试')
       record.launchFailed = undefined
       record.pid = result
       update(record, { state: 'running', endedAt: undefined, leftoverFiles: undefined, error: undefined })
@@ -208,13 +220,28 @@ export function createSessionManager(
   }
 
   const start = async (record: SessionRecord, engine: ResolvedEngine, proxy: PrivateProxy): Promise<void> => {
-    const profileDir = path.join(rootDir, record.session.id, 'profile')
+    const { environment } = record
+    const sessionDir = path.join(rootDir, record.session.id)
+    const profileDir = path.join(sessionDir, 'profile')
     try {
+      // 目录名固定，清扫可能正在处理上次的遗留；记录已登记，之后的清扫会跳过它
+      if (environment) await sweeping
       await fs.promises.mkdir(rootDir, { recursive: true })
       // 此时尚未创建任何内容，直接记失败
       if (await inspectRoot(rootDir) !== 'ok') return finish(record, { state: 'failed', error: '会话根目录异常，已拒绝启动' })
+      if (environment && !environment.keepData && await inspectRoot(sessionDir) !== 'missing') {
+        // 上次异常退出留下的数据不能带进这一次
+        const processes = await query()
+        if (!processes || processes.some((item) => item.sessionId === record.session.id)
+          || !await remove(rootDir, record.session.id, t.removeMs).catch(() => false)) {
+          return finishResidue(record, '上次的数据还没有清完，请稍后重试')
+        }
+      }
       await fs.promises.mkdir(path.join(profileDir, 'Default'), { recursive: true })
-      await fs.promises.writeFile(path.join(profileDir, 'Default', 'Preferences'), initialPreferences())
+      if (environment && await inspectRoot(sessionDir) !== 'ok') return finish(record, { state: 'failed', error: '环境数据目录异常，已拒绝启动' })
+      // 保留数据的环境只在第一次写入，之后以浏览器自己的设置为准
+      await fs.promises.writeFile(path.join(profileDir, 'Default', 'Preferences'), initialPreferences(), { flag: environment?.keepData ? 'wx' : 'w' })
+        .catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw error })
     } catch {
       record.launchFailed = '无法创建会话目录，请检查磁盘空间和权限'
       return removeDir(record)
@@ -225,7 +252,7 @@ export function createSessionManager(
     const startedAt = Date.now()
     const code = await new Promise<number | null | 'error'>((resolve) => {
       try {
-        const child = spawn(engine.exePath, buildArgs(engine.id, profileDir, proxy), {
+        const child = spawn(engine.exePath, buildArgs(engine.id, profileDir, proxy, environment), {
           cwd: path.dirname(engine.exePath), stdio: 'ignore', shell: false
         })
         record.child = child
@@ -324,7 +351,8 @@ export function createSessionManager(
   const sweepOnce = async (): Promise<void> => {
     const root = await inspectRoot(rootDir)
     if (root !== 'ok') return
-    const known = (id: string): boolean => records.some((item) => item.session.id === id.toLowerCase())
+    const known = (id: string): boolean =>
+      records.some((item) => item.session.id === id.toLowerCase()) || purging.has(id.toLowerCase()) || !!retain?.(id.toLowerCase())
     const candidates: string[] = []
     let young = 0
     for (const id of await listSessionDirs(rootDir)) {
@@ -365,13 +393,22 @@ export function createSessionManager(
     list: () => records.map((item) => ({ ...item.session })),
     recovery: () => recovered && { ...recovered },
 
-    async launch(engine, proxy) {
+    async launch(engine, proxy, environment) {
       if (disposing) throw new Error('AgentDeck 正在退出')
+      if (environment) {
+        const { id } = environment
+        if (purging.has(id)) throw new Error('正在清除这个环境的数据，请稍候')
+        const previous = records.find((item) => item.session.id === id)
+        if (previous && !isEnded(previous)) throw new Error('这个环境已经打开')
+        if (previous?.session.state === 'residue') throw new Error('上次关闭还没有收尾，请先点「重试」')
+        records = records.filter((item) => item !== previous)
+      }
       const record: SessionRecord = {
         session: {
-          id: randomUUID(), engineId: engine.id, engineName: engine.name, engineVersion: engine.version,
+          id: environment?.id ?? randomUUID(), engineId: engine.id, engineName: engine.name, engineVersion: engine.version,
           proxyMode: proxy.mode, state: 'starting', startedAt: Date.now()
         },
+        environment,
         closeRequested: false,
         done: Promise.resolve()
       }
@@ -385,11 +422,35 @@ export function createSessionManager(
       return { ...record.session }
     },
 
+    isActive: (id) => purging.has(id) || records.some((item) => item.session.id === id && !isEnded(item)),
+
+    async purge(id) {
+      if (disposing) throw new Error('AgentDeck 正在退出')
+      if (purging.has(id)) throw new Error('正在清除这个环境的数据，请稍候')
+      if (records.some((item) => item.session.id === id && !isEnded(item))) throw new Error('请先关闭这个环境的窗口')
+      purging.add(id)
+      try {
+        await sweeping
+        const root = await inspectRoot(rootDir)
+        if (root === 'unsafe') throw new Error('环境数据目录异常，已拒绝清除')
+        if (root === 'ok' && await inspectRoot(path.join(rootDir, id)) !== 'missing') {
+          const processes = await query()
+          if (!processes || processes.some((item) => item.sessionId === id)) throw new Error('无法确认浏览器是否已完全退出，请稍后重试')
+          if (!await remove(rootDir, id, t.removeMs).catch(() => false)) throw new Error('部分文件仍被占用，没能全部清除，请稍后重试')
+        }
+        records = records.filter((item) => item.session.id !== id)
+      } finally {
+        purging.delete(id)
+        onChange()
+      }
+    },
+
     async close(id) { await closeRecord(find(id)) },
 
     async retryCleanup(id) {
       const record = find(id)
       if (disposing) throw new Error('AgentDeck 正在退出')
+      if (purging.has(id)) throw new Error('正在清除这个环境的数据，请稍候')
       if (record.session.state === 'residue') {
         // 重试时不强关仍在使用的窗口：若主进程还在，会话恢复为运行中
         record.closeRequested = false

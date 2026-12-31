@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * scripts/smoke-ui-private-tabs.mjs — 无痕侧栏 UI 冒烟（jsdom + 真实 App / PrivateTabsApp + 假 privateTabs）
+ * scripts/smoke-ui-private-tabs.mjs — 浏览器 UI 冒烟（jsdom + 真实 App / PrivateTabsApp + 假 privateTabs）
  *
- * 覆盖：四种状态与文案；revision 乱序；StrictMode 只建一个标签；编辑中不被快照覆盖；代理入参与锁定；
- * 浮层先截图后隐藏、迟到截图丢弃、常驻抽屉不算浮层；收起、弹出、收回；清除成功与失败；
- * bounds 去重与隐藏条件；调宽；桥缺失时无入口；localStorage 只有宽度。
+ * 覆盖：导航只有一个入口、整页即浏览器；四种状态与文案；revision 乱序；StrictMode 只建一个标签；
+ * 编辑中不被快照覆盖；代理入参与锁定；浮层先截图后隐藏、迟到截图丢弃、常驻抽屉不算浮层；通知出现时网页让位；
+ * 拖出标签弹成独立窗口、收回；切走不清除；清除成功与失败；bounds 去重与隐藏条件；独立内核二级页；不落盘。
  *
  * 运行：node scripts/smoke-ui-private-tabs.mjs
  */
@@ -35,11 +35,22 @@ globalThis.ResizeObserver = window.ResizeObserver = class {
   disconnect() { observers.delete(this) }
 }
 let viewTop = 120
+/** 右下角通知与右上角确认条的假高度 */
+let toastHeight = 0
+let stackHeight = 0
+const box = (left, top, width, height) => ({ x: left, y: top, left, top, right: left + width, bottom: top + height, width, height, toJSON() {} })
 window.HTMLElement.prototype.getBoundingClientRect = function () {
-  const width = this.classList.contains('ptb-view') ? parseFloat(this.parentElement.style.width) || window.innerWidth : 100
-  const left = window.innerWidth - width
-  const height = 800 - viewTop
-  return { x: left, y: viewTop, left, top: viewTop, right: left + width, bottom: viewTop + height, width, height, toJSON() {} }
+  const has = (name) => this.classList.contains(name)
+  if (has('toast-host')) return box(960, 784 - toastHeight, 420, toastHeight)
+  if (has('floating-confirm-stack')) return box(940, 52, 440, stackHeight)
+  if (has('ptb')) return box(80, 36, 1320, 764)
+  if (has('ptb-strip')) return box(88, 40, 1200, 32)
+  if (has('ptb-bar')) return box(80, viewTop - 44, 1320, 44)
+  if (has('ptb-view')) {
+    const top = viewTop + (parseFloat(this.style.marginTop) || 0)
+    return box(80, top, 1320, 800 - (parseFloat(this.style.marginBottom) || 0) - top)
+  }
+  return box(0, 0, 100, 24)
 }
 
 const outfile = path.join(root, 'out/smoke-ui-private-tabs.cjs')
@@ -78,7 +89,7 @@ const mount = async (Component = App) => {
 const unmount = async () => { await act(async () => reactRoot.unmount()); await act(async () => ui.toast.clear()) }
 const $ = (selector) => host.querySelector(selector)
 const byLabel = (label) => $(`.ptb [aria-label="${label}"]`)
-const rail = () => $('button[aria-label="无痕侧栏"]')
+const rail = () => $('.rail-sidebar button[aria-label="浏览器"]')
 const buttonOf = (text, scope = host) => [...scope.querySelectorAll('button')].find((node) => node.textContent.trim() === text)
 const click = async (node, label, init = {}) => {
   assert(node, `点击目标存在：${label}`)
@@ -102,18 +113,22 @@ const page = (id, patch = {}) => ({ id, url: `https://${id}.test/`, title: `标�
 const blank = (id) => page(id, { url: '', title: '' })
 function makeFake(initial = {}) {
   let snapshot = { supported: true, revision: 1, host: 'panel', tabs: [], clearing: false, ...initial }
+  // 其他窗口里的标签数与网页数
+  let elsewhere = 0
+  const view = () => ({ ...snapshot, total: snapshot.tabs.length + elsewhere, pages: snapshot.tabs.filter((tab) => tab.url).length + elsewhere })
   const updated = new Set()
   const focus = new Set()
-  const calls = { newTab: 0, navigate: [], select: [], command: [], closeTab: [], closeAll: 0, bounds: [], capture: 0, setHost: [] }
+  const calls = { newTab: 0, navigate: [], select: [], command: [], closeTab: [], closeAll: 0, bounds: [], capture: 0, detach: [], attach: 0 }
   const fake = {
     calls,
     log: [],
     listeners: () => updated.size,
-    get snapshot() { return snapshot },
+    get snapshot() { return view() },
+    elsewhere(count) { elsewhere = count; fake.set({}) },
     emit(next) { for (const cb of [...updated]) cb(next) },
-    set(patch) { snapshot = { ...snapshot, ...patch, revision: snapshot.revision + 1 }; fake.emit(snapshot) },
+    set(patch) { snapshot = { ...snapshot, ...patch, revision: snapshot.revision + 1 }; fake.emit(view()) },
     focusAddress() { for (const cb of [...focus]) cb() },
-    getState: async () => snapshot,
+    getState: async () => view(),
     newTab: async () => {
       const id = `n${++calls.newTab}`
       fake.set({ tabs: [...snapshot.tabs, blank(id)], activeId: id })
@@ -133,14 +148,21 @@ function makeFake(initial = {}) {
       else await fake.clear()
     },
     clear: async (error) => {
+      elsewhere = 0
       fake.set({ tabs: [], activeId: undefined, clearing: true })
       await new Promise((resolve) => setTimeout(resolve, 60))
-      fake.set({ clearing: false, proxyMode: undefined, host: 'panel', error })
+      fake.set({ clearing: false, proxyMode: undefined, error })
     },
     closeAll: async () => { calls.closeAll++; await fake.clear() },
     setBounds: async (bounds) => { calls.bounds.push(bounds); fake.log.push(bounds ? 'show' : 'hide') },
     capture: async () => { calls.capture++; fake.log.push('capture'); return 'data:image/png;base64,AAAA' },
-    setHost: async (next) => { calls.setHost.push(next); fake.set({ host: next }) },
+    detachTab: async (id, atCursor) => {
+      calls.detach.push([id, atCursor])
+      const tabs = snapshot.tabs.filter((tab) => tab.id !== id)
+      elsewhere++
+      fake.set({ tabs, activeId: tabs[0]?.id })
+    },
+    attachAll: async () => { calls.attach++ },
     onUpdated: (cb) => { updated.add(cb); return () => updated.delete(cb) },
     onFocusAddress: (cb) => { focus.add(cb); return () => focus.delete(cb) }
   }
@@ -153,34 +175,34 @@ const layer = (name = 'menu', kind = 'popover') => interactionLayers.push({ kind
 const storedKeys = () => Object.keys(localStorage).filter((name) => name.includes('private'))
 
 try {
-  console.log('[1] 桥缺失时没有任何入口')
+  console.log('[1] 桥缺失时给出说明')
   delete api.privateTabs
   await mount()
-  assert(rail() === null, '没有导航栏按钮')
-  await act(async () => { ui.navigate('private-browser') })
-  await settle()
-  gone('[data-pvb-open-panel]', '没有「在侧栏打开」')
-  await act(async () => ui.palette.open())
-  assert(!host.textContent.includes('打开无痕侧栏'), '没有命令')
-  await act(async () => { ui.palette.close(); ui.navigate('issues') })
+  await click(rail(), '导航入口')
+  assert(host.textContent.includes('重启 AgentDeck 后可用'))
+  await act(async () => ui.navigate('issues'))
   await unmount()
 
-  console.log('[2] 打开侧栏：StrictMode 只建一个标签、聚焦地址栏、起始页文案')
+  console.log('[2] 只有一个入口；点进去整页就是浏览器')
   let fake = use()
   await mount()
   assert.equal(fake.listeners(), 1, 'StrictMode 下只留一个订阅')
-  assert.equal(rail().getAttribute('aria-pressed'), 'false')
-  assert(rail() === $('.rail-bottom').firstElementChild, '按钮在底部区最上方')
-  await click(rail(), '导航栏按钮')
+  assert.equal(fake.calls.newTab, 0, '没进浏览器页不建标签')
+  assert.equal([...host.querySelectorAll('.rail-sidebar button')].filter((node) => /浏览|无痕/.test(node.getAttribute('aria-label') ?? '')).length, 1, '导航里只有一个入口')
+  await click(rail(), '导航入口')
   assert.equal(fake.calls.newTab, 1, '只建一个空白标签')
-  assert.equal(rail().getAttribute('aria-pressed'), 'true')
-  assert($('.app-body > main + .ptb'), '侧栏是主区之后的一列')
+  assert.equal(rail().getAttribute('aria-current'), 'page')
+  assert($('.main > .ptb.is-page'), '浏览器占满主区')
+  gone('[data-pvb-page]', '首屏不是内核启动器')
   assert(document.activeElement === byLabel('网址'), '聚焦地址栏')
-  for (const text of ['网页数据只放在内存里，关闭全部标签后清除。收起侧栏不会清除，下载保存的文件会留在电脑上。', '打开第一个网页后不能再改，关闭全部标签后可以重选。', '对隐私要求高时，请改用独立的浏览器内核。', '打开无痕浏览器页面', '新标签']) assert($('.ptb').textContent.includes(text), text)
-  assert(!/绝对|匿名/.test($('.ptb').textContent))
+  for (const text of ['网页数据只放在内存里，关掉所有窗口里的网页后清除。切换到别的页面不会清除，下载保存的文件会留在电脑上。', '打开第一个网页后不能再改，关掉所有网页后可以重选。', '打开指纹浏览器', '新标签']) assert($('.ptb').textContent.includes(text), text)
+  assert(!/绝对|匿名|侧栏/.test($('.ptb').textContent))
   assert.equal(lastBounds(fake), null, '空白标签不显示网页')
-  await click(buttonOf('打开无痕浏览器页面'), '跳到无痕浏览器页面')
-  assert($('[data-pvb-page]') && $('.ptb'), '切换页面后侧栏还在')
+  await click(buttonOf('打开指纹浏览器'), '进入二级页')
+  assert($('[data-pvb-page]') && !$('.ptb'))
+  await click($('[data-pvb-back]'), '返回浏览器')
+  assert($('.ptb') && !$('[data-pvb-page]'))
+  assert.equal(fake.calls.newTab, 1, '往返不重复建标签')
 
   console.log('[3] 代理入参、就地报错与锁定')
   const radios = () => [...host.querySelectorAll('input[name="ptb-proxy"]')]
@@ -241,14 +263,14 @@ try {
   assert.deepEqual(fake.calls.closeTab, ['p1'], '中键关闭')
 
   console.log('[5] 显示区域：去重、尺寸变化与隐藏条件')
-  assert.deepEqual(lastBounds(fake), { x: 920, y: 120, width: 480, height: 680 })
+  assert.deepEqual(lastBounds(fake), { x: 80, y: 120, width: 1320, height: 680 })
   const observe = async () => { await act(async () => { for (const item of observers) item.callback([], item); window.dispatchEvent(new window.Event('resize')) }); await settle() }
   let count = fake.calls.bounds.length
   await observe()
   assert.equal(fake.calls.bounds.length, count, '值没变不重发')
   viewTop = 150
   await observe()
-  assert.deepEqual(lastBounds(fake), { x: 920, y: 150, width: 480, height: 650 }, '工具栏变高后更新')
+  assert.deepEqual(lastBounds(fake), { x: 80, y: 150, width: 1320, height: 650 }, '工具栏变高后更新')
   assert.equal(fake.calls.bounds.length, count + 1, '同一帧合并成一次')
   viewTop = 120
   await push(fake, { tabs: [page('p2', { error: '找不到这个网站，请检查网址。' })] })
@@ -323,72 +345,97 @@ try {
   await act(async () => ui.palette.open())
   await settle()
   assert.equal(lastBounds(fake), null, '命令面板打开时隐藏')
-  assert(buttonOf('收起无痕侧栏'), '命令随开关变化')
   await act(async () => ui.palette.close())
   await settle(200)
 
-  console.log('[7] 调宽')
-  const split = byLabel('调整侧栏宽度')
-  split.setPointerCapture = () => {}
-  const pointer = async (name, clientX) => {
-    await act(async () => { split.dispatchEvent(Object.assign(new window.MouseEvent(name, { bubbles: true, button: 0, clientX }), { pointerId: 1 })) })
+  console.log('[7] 通知和确认条出现时网页让位')
+  toastHeight = 60
+  stackHeight = 100
+  await observe()
+  assert.deepEqual(lastBounds(fake), { x: 80, y: 160, width: 1320, height: 556 }, '上下都让开')
+  toastHeight = stackHeight = 0
+  await observe()
+  assert.deepEqual(lastBounds(fake), { x: 80, y: 120, width: 1320, height: 680 }, '消失后恢复')
+
+  console.log('[8] 拖出标签、收回、切走不清除')
+  const strip = $('.ptb-strip')
+  strip.setPointerCapture = () => {}
+  const pointer = async (name, clientX, clientY, target = window) => {
+    await act(async () => { target.dispatchEvent(Object.assign(new window.MouseEvent(name, { bubbles: true, button: 0, buttons: 1, clientX, clientY }), { pointerId: 1 })) })
     await settle()
   }
-  await pointer('pointerdown', 920)
+  const grab = () => pointer('pointerdown', 120, 56, tabNodes()[0])
+  await grab()
+  await pointer('pointermove', 123, 57)
+  assert(lastBounds(fake), '轻微移动不算拖动')
+  await pointer('pointerup', 123, 57)
+  await grab()
+  await pointer('pointermove', 200, 60)
+  assert.equal($('[data-ptb-tear]').dataset.ptbTear, 'dragging')
   assert.equal(lastBounds(fake), null, '拖动时隐藏网页')
-  await pointer('pointermove', 800)
-  await pointer('pointerup', 800)
-  assert.equal(lastBounds(fake).width, 600)
-  assert.equal(localStorage.getItem('agentdeck:private-tabs-width'), '600')
-  assert.equal(document.documentElement.style.getPropertyValue('--ptb-width'), '600px', '通知让位用的变量')
-  await key(split, 'ArrowRight')
-  assert.equal($('.ptb').style.width, '584px')
-  await key(split, 'ArrowLeft')
-  window.innerWidth = 700
-  await observe()
-  assert.equal($('.ptb').style.width, '489px', '窗口变窄时不超过 70%')
-  window.innerWidth = 1400
-  await observe()
-  assert.equal($('.ptb').style.width, '600px', '变宽后恢复')
-  await act(async () => { split.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true })) })
-  assert.equal($('.ptb').style.width, '480px', '双击复位')
+  await pointer('pointerup', 200, 60)
+  assert(lastBounds(fake), '在标签条内松手只是取消')
+  await grab()
+  await pointer('pointermove', 400, 400)
+  assert.equal($('[data-ptb-tear]').textContent, '松开后在独立窗口打开')
+  await key(document.body, 'Escape')
+  await pointer('pointerup', 400, 400)
+  assert.deepEqual(fake.calls.detach, [], 'Esc 取消')
+  await pointer('pointerdown', 180, 56, $('.ptb-tab .ptb-ico'))
+  await pointer('pointermove', 400, 400)
+  await pointer('pointerup', 400, 400)
+  assert.deepEqual(fake.calls.detach, [], '关闭按钮不能拖')
+  await grab()
+  await pointer('pointermove', 400, 400)
+  await pointer('pointerup', 400, 400)
+  assert.deepEqual(fake.calls.detach, [['p2', true]], '只移走拖的那个标签，窗口开在鼠标处')
+  assert(tabNodes().length === 1 && host.textContent.includes('标题 p3'), '其余标签留在主窗口')
+  assert(lastBounds(fake), '剩下的网页继续显示')
+  await pointer('pointerdown', 900, 56, $('.ptb-strip'))
+  await pointer('pointermove', 900, 400)
+  await pointer('pointerup', 900, 400)
+  assert.equal(fake.calls.detach.length, 1, '标签条空白处不能拖')
+  const before8 = fake.calls.newTab
+  await click(byLabel('把当前标签移到独立窗口（也可以把标签拖出来）'), '按钮移出')
+  assert.equal(fake.calls.detach[1][0], 'p3')
+  await settle(80)
+  assert.equal(fake.calls.newTab, before8 + 1, '移走最后一个标签后补一个空白标签')
+  assert($('[data-ptb-start]') && !toasts().includes('已清除'), '数据没有清除，也不误报')
+  await push(fake, { tabs: [page('z')], activeId: 'z' })
+  await act(async () => fake.elsewhere(12))
+  await push(fake, { tabs: [], activeId: undefined })
+  assert.equal(fake.calls.newTab, before8 + 1, '标签已满时先不补')
+  await act(async () => fake.elsewhere(11))
+  await settle(80)
+  assert.equal(fake.calls.newTab, before8 + 2, '腾出名额后补上')
+  await act(async () => fake.elsewhere(0))
+  await push(fake, { tabs: [page('p2'), page('p3')], activeId: 'p3' })
 
-  console.log('[8] 收起、弹出、收回')
-  await click(byLabel('收起侧栏'), '收起')
-  gone('.ptb', '侧栏收起')
-  assert.equal(lastBounds(fake), null, '收起时隐藏网页')
-  assert.equal(fake.calls.closeAll, 0, '收起不清除')
-  assert(rail().querySelector('.ptb-rail-dot') && rail().title.includes('有 2 个网页在后台'), '圆点与说明')
-  assert(document.activeElement === rail(), '焦点回到导航栏按钮')
-  assert.equal(document.documentElement.style.getPropertyValue('--ptb-width'), '')
   const tabCalls = fake.calls.newTab
-  await click(rail(), '再次展开')
+  await act(async () => ui.navigate('issues'))
+  await settle()
+  gone('.ptb', '切走后浏览器不在')
+  assert.equal(lastBounds(fake), null, '切走时隐藏网页')
+  assert.equal(fake.calls.closeAll, 0, '切走不清除')
+  assert(rail().querySelector('.ptb-rail-dot') && rail().title.includes('2 个网页开着'), '圆点与说明')
+  await click(rail(), '回来')
   assert.equal(fake.calls.newTab, tabCalls, '已有标签时不新建')
-  await click(byLabel('在独立窗口打开'), '弹出')
-  assert.deepEqual(fake.calls.setHost, ['window'])
-  gone('.ptb', '弹出后主窗口侧栏收起')
-  assert(rail().querySelector('.ptb-rail-dot') === null)
-  await click(rail(), '收回')
-  assert.deepEqual(fake.calls.setHost, ['window', 'panel'])
-  assert($('.ptb'), '收回后展开')
-  await push(fake, { host: 'window' })
-  await push(fake, { host: 'panel' })
-  assert($('.ptb'), '在独立窗口里点收回，主窗口也展开')
+  gone('.ptb-rail-dot', '停在页面上没有圆点')
 
   console.log('[9] 清除：确认、成功、失败')
   await click(byLabel('关闭全部并清除'), '清除')
-  assert(host.textContent.includes('会关闭 2 个网页'), '有网页时先确认')
+  assert(host.textContent.includes('会关闭所有窗口里的 2 个网页'), '有网页时先确认')
   await click(buttonOf('取消'), '取消')
   assert.equal(fake.calls.closeAll, 0)
   await click(byLabel('关闭全部并清除'), '清除')
   await click(buttonOf('关闭并清除'), '确认')
   await settle(120)
   assert.equal(fake.calls.closeAll, 1)
-  gone('.ptb', '清除后收起')
-  assert(toasts().includes('无痕侧栏数据已清除'))
+  assert($('[data-ptb-start]'), '清除后留在浏览器页并给出新标签')
+  assert.equal(fake.snapshot.tabs.length, 1, '只补一个标签')
+  assert(toasts().includes('浏览数据已清除'))
   await act(async () => ui.toast.clear())
 
-  await click(rail(), '重新打开')
   assert.equal(radios()[0].checked, true, '清除后网络选择复位')
   await push(fake, { tabs: [page('q1')], activeId: 'q1', proxyMode: 'system' })
   fake.closeAll = async () => { await fake.clear('部分数据没有清除') }
@@ -398,60 +445,52 @@ try {
   assert.equal($('[data-ptb-note]').textContent, '部分数据没有清除', '显示错误')
   assert(!toasts().includes('已清除'), '不提示成功')
 
-  await push(fake, { error: undefined, tabs: [page('q2')], activeId: 'q2', proxyMode: 'system', host: 'window' })
-  gone('.ptb', '在独立窗口')
+  await push(fake, { error: undefined, tabs: [page('q2')], activeId: 'q2', proxyMode: 'system' })
+  await act(async () => ui.navigate('issues'))
+  const before = fake.calls.newTab
   await act(async () => fake.clear())
-  await settle()
-  gone('.ptb', '在独立窗口里清除后，主窗口侧栏保持收起')
-  assert(toasts().includes('无痕侧栏数据已清除'))
+  await settle(100)
+  assert.equal(fake.calls.newTab, before, '不在浏览器页时清除，不补标签')
+  assert(toasts().includes('浏览数据已清除'))
   await act(async () => ui.toast.clear())
 
-  console.log('[10] 旧版安装包、命令数量与「在侧栏打开」')
+  console.log('[10] 旧版安装包')
   await unmount()
   fake = use({ supported: false })
-  api.quotaWidget = { getState: async () => ({ open: false, shortcut: 'Ctrl+Alt+U' }), toggle: async () => {}, onState: () => () => {} }
   await mount()
-  await act(async () => ui.palette.open())
-  const labels = [...host.querySelectorAll('.palette-item')].map((node) => node.textContent)
-  assert(labels.some((text) => text.includes('打开无痕侧栏')) && labels.some((text) => text.includes('订阅配额小窗')), '两条命令都在前 20 项里')
-  await act(async () => { ui.palette.close(); ui.navigate('private-browser') })
-  await settle()
-  await act(async () => ui.navigate('issues'))
   await click(rail(), '旧版打开')
   assert.equal(fake.calls.newTab, 0)
   gone('.ptb-tabs', '旧版页没有标签条')
-  assert($('.ptb').textContent.includes('当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用侧栏。'))
-  await click(buttonOf('改用无痕浏览器页面'), '跳转')
+  assert($('.ptb').textContent.includes('当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用。'))
+  await click(buttonOf('改用指纹浏览器'), '跳转')
   assert($('[data-pvb-page]'))
-  await unmount()
-
-  fake = use()
-  api.privateBrowser = {
-    getState: async () => ({ supported: true, engines: [{ id: 'edge', name: 'Edge', kind: 'local', available: true }], managed: { supported: false, state: 'absent', version: '', downloadBytes: 0 }, sessions: [] }),
-    onUpdated: () => () => {}
-  }
-  await act(async () => ui.navigate('private-browser'))
-  await mount()
-  await click($('[data-pvb-open-panel]'), '在侧栏打开')
-  assert($('.ptb'), '从无痕浏览器页打开侧栏')
+  await act(async () => ui.navigate('issues'))
   await unmount()
 
   console.log('[11] 独立窗口')
   fake = use({ host: 'window', tabs: [page('w1')], activeId: 'w1', proxyMode: 'direct' })
   await mount(PrivateTabsApp)
   assert(lastBounds(fake), '独立窗口上报显示区域')
-  gone('.ptb-split', '独立窗口没有调宽手柄')
-  assert(byLabel('收回侧栏') && !byLabel('收起侧栏') && !byLabel('在独立窗口打开'))
+  assert(byLabel('收回主窗口') && !byLabel('把当前标签移到独立窗口（也可以把标签拖出来）'))
   assert.equal(document.documentElement.classList.contains('light'), true, '主题跟随设置')
   await act(async () => { await api.settings.set({ theme: 'dark' }) })
   assert.equal(document.documentElement.classList.contains('light'), false, '主题实时更新')
-  await click(byLabel('收回侧栏'), '收回')
-  assert.deepEqual(fake.calls.setHost, ['panel'])
-  assert.equal(lastBounds(fake), null, '不是宿主时隐藏')
+  await pointer('pointerdown', 120, 56, tabNodes()[0])
+  await pointer('pointermove', 400, 400)
+  await pointer('pointerup', 400, 400)
+  assert.equal(fake.calls.detach.length, 0, '窗口里唯一的标签不能再拖')
+  await push(fake, { tabs: [page('w1'), page('w2')] })
+  $('.ptb-strip').setPointerCapture = () => {}
+  await pointer('pointerdown', 120, 56, tabNodes()[1])
+  await pointer('pointermove', 400, 400)
+  await pointer('pointerup', 400, 400)
+  assert.deepEqual(fake.calls.detach, [['w2', true]], '有多个标签时可以继续拖出')
+  await click(byLabel('收回主窗口'), '收回')
+  assert.equal(fake.calls.attach, 1)
   await unmount()
 
   console.log('[12] 入口接线与持久化')
-  assert.deepEqual(storedKeys(), ['agentdeck:private-tabs-width'], '只存宽度')
+  assert.deepEqual(storedKeys(), [], '什么都不存')
   assert(!/socks5|\.test|标题 p/.test(JSON.stringify({ ...localStorage, ...window.sessionStorage })), '没有网址、标题和代理地址')
   for (const file of ['index.html', 'widget.html']) {
     const source = fs.readFileSync(path.join(root, 'src/renderer', file), 'utf8')

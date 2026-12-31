@@ -7,7 +7,7 @@ import { interactionLayers } from '../../ui/interaction-layer'
 const CAPTURE_TIMEOUT = 400
 /** 浮层关闭后截图多留一会儿，等网页重新显示，避免闪一下底色 */
 const SHOT_LINGER = 120
-/** 任务详情的右侧抽屉也登记在层栈里，但它停靠在主区内常驻打开，盖不到侧栏 */
+/** 任务详情的右侧抽屉也登记在层栈里，但它停靠在主区内常驻打开，盖不到浏览器 */
 const DOCKED_LAYERS: ReadonlySet<string> = new Set(['right-drawer', 'pin-note-edit'])
 
 const overlayOpen = (): boolean => interactionLayers.hasOpen()

@@ -1,8 +1,8 @@
-// 无痕侧栏的界面状态。只放在内存里：网址、标题、代理地址和打开状态都不得写入持久化存储。
-// 标签与会话以主进程快照为准；开关侧栏是用户动作而不是 effect，StrictMode 重复执行 effect 不会多建标签。
+// 浏览器的界面状态。只放在内存里：网址、标题和代理地址都不得写入持久化存储。
+// 标签与会话以主进程快照为准。
 import { useEffect, useSyncExternalStore } from 'react'
 import type { PrivateProxy } from '../../../../shared/private-browser'
-import type { PrivateTabsApi, PrivateTabsSnapshot } from '../../../../shared/private-tabs'
+import { PRIVATE_TABS_MAX, type PrivateTabsApi, type PrivateTabsSnapshot } from '../../../../shared/private-tabs'
 import { bridge } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { describeIpcError } from './ipc-error'
@@ -10,7 +10,7 @@ import { describeIpcError } from './ipc-error'
 export interface PrivateTabsState {
   snapshot: PrivateTabsSnapshot | null
   loadError: string | null
-  /** 主窗口侧栏是否展开；网页在独立窗口时恒为 false */
+  /** 主窗口正停在浏览器页 */
   open: boolean
   proxyMode: PrivateProxy['mode']
   proxyServer: string
@@ -29,8 +29,10 @@ const INITIAL: PrivateTabsState = {
 
 let state = INITIAL
 const listeners = new Set<() => void>()
-/** 展开后需要一个空白标签，等快照满足条件时兑现一次 */
+/** 浏览器页需要一个空白标签，等快照满足条件时兑现一次 */
 let wantTab = false
+/** 自动建标签的请求还没反映到快照里；StrictMode 重复挂载时靠它不多建 */
+let creating = false
 /** 上次清空以来建立过会话，决定要不要提示「已清除」 */
 let hadSession = false
 let closeRequested = false
@@ -65,20 +67,15 @@ function applySnapshot(next: PrivateTabsSnapshot, role: PrivateTabsSnapshot['hos
   if (next.proxyMode || next.clearing) hadSession = true
 
   if (role === 'panel') {
-    if (next.host === 'window') {
-      patch.open = false
-      wantTab = false
-    } else if (prev?.host === 'window' && next.tabs.length > 0 && !next.clearing) {
-      patch.open = true
-    }
-    const dirty = prev && (prev.clearing || prev.tabs.length > 0 || (prev.error && !next.error))
-    if (dirty && !next.clearing && !next.tabs.length && !next.proxyMode) {
+    // 标签被拖走、关掉或清除后，停在浏览器页就补一个空白标签
+    if (state.open && prev && (prev.clearing || prev.tabs.length > 0) && !next.tabs.length) wantTab = true
+    const dirty = prev && (prev.clearing || prev.proxyMode || prev.total > 0 || (prev.error && !next.error))
+    if (dirty && !next.clearing && !next.total && !next.proxyMode) {
       if (next.error) {
-        // 侧栏开着时错误就地显示；否则（收起或在独立窗口里清除）只能用通知
-        if (!state.open || next.host === 'window') ui.toast.error(next.error)
+        // 停在浏览器页时错误就地显示，否则只能用通知
+        if (!state.open) ui.toast.error(next.error)
       } else {
-        if (!wantTab) patch.open = false
-        if (hadSession || closeRequested) ui.toast.success('无痕侧栏数据已清除')
+        if (hadSession || closeRequested) ui.toast.success('浏览数据已清除')
         Object.assign(patch, { proxyMode: 'system', proxyServer: '', actionError: null })
         hadSession = false
       }
@@ -91,9 +88,15 @@ function applySnapshot(next: PrivateTabsSnapshot, role: PrivateTabsSnapshot['hos
 
 function ensureTab(): void {
   const { snapshot, open } = state
-  if (!wantTab || !open || !snapshot || snapshot.host !== 'panel' || snapshot.clearing) return
+  if (!wantTab || creating || !open || !snapshot || snapshot.host !== 'panel' || snapshot.clearing) return
+  const needed = snapshot.supported && !snapshot.tabs.length
+  // 标签已满：保留请求，等别的窗口关掉标签后再补
+  if (needed && snapshot.total >= PRIVATE_TABS_MAX) return
   wantTab = false
-  if (snapshot.supported && !snapshot.tabs.length) void newPrivateTab()
+  if (!needed) return
+  creating = true
+  // 快照推送有合并延迟，主动取一次，确认新标签已经可见再放行
+  void newPrivateTab(true).then(() => loadPrivateTabs('panel')).finally(() => { creating = false; ensureTab() })
 }
 
 export async function loadPrivateTabs(role: PrivateTabsSnapshot['host']): Promise<void> {
@@ -131,8 +134,6 @@ export function usePrivateTabsConnection(role: PrivateTabsSnapshot['host']): voi
   }, [role])
 }
 
-export const isPanelVisible = (current: PrivateTabsState): boolean => current.open && current.snapshot?.host !== 'window'
-
 /** 执行一次操作；失败说明显示在工具栏下方 */
 export async function runPrivateTabs(action: (api: PrivateTabsApi) => Promise<unknown>): Promise<boolean> {
   const api = getPrivateTabsApi()
@@ -147,8 +148,8 @@ export async function runPrivateTabs(action: (api: PrivateTabsApi) => Promise<un
   }
 }
 
-export async function newPrivateTab(): Promise<void> {
-  if (await runPrivateTabs((api) => api.newTab()) && !state.focus) updatePrivateTabs({ focus: 'soft' })
+export async function newPrivateTab(auto = false): Promise<void> {
+  if (await runPrivateTabs((api) => api.newTab(auto)) && !state.focus) updatePrivateTabs({ focus: 'soft' })
 }
 
 export async function closeAllPrivateTabs(): Promise<void> {
@@ -159,29 +160,16 @@ export async function closeAllPrivateTabs(): Promise<void> {
   updatePrivateTabs({ closing: false })
 }
 
-/** 展开侧栏；网页在独立窗口时先收回 */
-export async function openPrivateTabsPanel(): Promise<void> {
-  const api = getPrivateTabsApi()
-  if (!api) return
-  if (state.snapshot?.host === 'window') {
-    try { await api.setHost('panel') } catch (cause) {
-      ui.toast.error(describeIpcError(cause))
-      return
-    }
-  }
+/** 进入浏览器页：没有标签时补一个空白标签 */
+export function enterBrowserPage(): void {
   wantTab = true
   updatePrivateTabs({ open: true })
   if (!state.snapshot) void loadPrivateTabs('panel')
   ensureTab()
 }
 
-/** 只收起，不清除 */
-export function hidePrivateTabsPanel(): void {
+/** 离开浏览器页：网页留在后台，不清除 */
+export function leaveBrowserPage(): void {
   wantTab = false
   updatePrivateTabs({ open: false, focus: null, actionError: null })
-}
-
-export function togglePrivateTabsPanel(): void {
-  if (isPanelVisible(state)) hidePrivateTabsPanel()
-  else void openPrivateTabsPanel()
 }

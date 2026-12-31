@@ -106,6 +106,8 @@ const makeSnapshot = ({ patch, ...overrides } = {}) => ({
   engines: ENGINES_BASE.map((engine) => ({ ...engine })),
   managed: { supported: true, state: 'absent', version: '159.0.8154.112', downloadBytes: 208 * MB },
   sessions: [],
+  fingerprint: { supported: true, state: 'absent', version: '158.0.8127.107', downloadBytes: 209 * MB },
+  environments: [],
   recovery: undefined,
   ...overrides,
   ...patch
@@ -167,7 +169,7 @@ try {
 
   api.privateBrowser = makePrivateBrowserFake(makeSnapshot({ supported: false, engines: [], managed: { supported: false, state: 'absent', version: '', downloadBytes: 0 } }))
   await mount()
-  assert(host.textContent.includes('无痕浏览器目前只支持 Windows'), 'supported=false 显示平台限制')
+  assert(host.textContent.includes('指纹浏览器目前只支持 Windows'), 'supported=false 显示平台限制')
   await unmount()
 
   const failFake = makePrivateBrowserFake(makeSnapshot())
@@ -192,7 +194,7 @@ try {
   api.privateBrowser = lateFake
   await mount()
   assert(host.querySelector('[data-pvb-loading]'), '加载中显示占位而不是空白')
-  assert(host.textContent.includes('无痕浏览器'), '加载中页头仍在（不闪空白）')
+  assert(host.textContent.includes('指纹浏览器'), '加载中页头仍在（不闪空白）')
   await pushSnap(lateFake, makeSnapshot({ sessions: [sessionOf({ id: 's_push', state: 'running' })] }))
   assert(host.querySelector('[data-pvb-session="s_push"]'), '推送先落地渲染会话')
   resolveLateGet(withManaged('absent'))
@@ -457,6 +459,83 @@ try {
   await pushSnap(recFake, makeSnapshot())
   assert(host.textContent.includes('还没有打开过。这份列表在退出 AgentDeck 后清空。'), '空会话列表提示照抄原型')
   await unmount()
+
+  /* ------------------------------------------------------- 指纹环境 */
+  console.log('[E] 指纹环境：内核下载、新建、编辑、打开、确认与错误')
+  {
+    const calls = []
+    const kernel = (state, extra = {}) => ({ supported: true, state, version: '158.0.8127.107', downloadBytes: 209 * MB, ...extra })
+    const env = (patch = {}) => ({ id: 'e1', name: '店铺甲', brand: 'edge', timezone: 'America/New_York', language: 'en-US', proxy: { mode: 'direct' }, keepData: true, seed: 1, createdAt: now, hasData: true, ...patch })
+    const envFake = makePrivateBrowserFake(makeSnapshot())
+    for (const name of ['createEnvironment', 'updateEnvironment', 'renewFingerprint', 'clearEnvironment', 'removeEnvironment', 'launchEnvironment', 'installEngine', 'cancelInstall', 'removeEngine', 'close', 'retryCleanup']) envFake[name] = async (...args) => { calls.push([name, ...args]) }
+    api.privateBrowser = envFake
+    await mount(); await settle()
+    const section = () => host.querySelector('[data-pvb-environments]')
+    const row = () => host.querySelector('[data-pvb-env="e1"]')
+    const last = () => calls.at(-1)
+    const select = (el, value) => act(async () => { Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(el, value); el.dispatchEvent(new window.Event('change', { bubbles: true })) })
+    const field = (label) => document.getElementById([...section().querySelectorAll('label')].find((node) => node.textContent === label).htmlFor)
+    const submit = async () => { await act(async () => section().querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))); await settle() }
+    assert(section().textContent.includes('源码还没有公开'), '下载前说明内核来源')
+    await click(button('下载内核', section())); await settle()
+    assert.deepEqual(last(), ['installEngine', 'fingerprint'])
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('downloading', { receivedBytes: 50 * MB }) }))
+    assert(section().textContent.includes('50 / 209 MB'))
+    await click(button('取消', section())); await settle()
+    assert.deepEqual(last(), ['cancelInstall', 'fingerprint'])
+
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('ready') }))
+    await click(buttonContains('新建环境', section()))
+    assert(button('保存', section()).disabled, '没填名称不能保存')
+    await setInput(field('名称'), ' 店铺甲 ')
+    await select(field('时区'), 'America/New_York'); await select(field('语言'), 'en-US'); await select(field('网络'), 'custom')
+    assert(button('保存', section()).disabled, '指定代理时必须填地址')
+    await setInput(section().querySelector('[aria-label="代理地址"]'), 'socks5://127.0.0.1:1080')
+    const create = envFake.createEnvironment
+    envFake.createEnvironment = async () => { throw new Error("Error invoking remote method 'x': Error: 代理地址格式不对") }
+    await submit()
+    assert.equal(section().querySelector('[data-pvb-env-form-error]').textContent, '代理地址格式不对')
+    envFake.createEnvironment = create
+    await submit()
+    assert.deepEqual(last(), ['createEnvironment', { name: '店铺甲', brand: 'chrome', timezone: 'America/New_York', language: 'en-US', proxy: { mode: 'custom', server: 'socks5://127.0.0.1:1080' }, keepData: true }])
+    assert(section().querySelector('form') === null, '保存后收起表单')
+    assert(!JSON.stringify({ ...localStorage }).includes('1080'), '代理地址不进 localStorage')
+
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('absent'), environments: [env()] }))
+    assert(button('打开', row()).disabled, '没有内核时不能打开')
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('ready'), environments: [env()] }))
+    for (const text of ['Edge', 'America/New_York', 'en-US', '直连', '保留数据']) assert(row().textContent.includes(text), text)
+    await click(button('打开', row())); await settle()
+    assert.deepEqual(last(), ['launchEnvironment', 'e1'])
+    await click(button('编辑', row()))
+    await click(section().querySelector('input[type="checkbox"]'))
+    await submit()
+    const count = calls.length
+    assert(confirmHostEl.textContent.includes('立即清除'), '改为关闭即清除前先确认')
+    await click(button('取消', confirmHostEl)); await settle()
+    assert.equal(calls.length, count, '取消后不保存')
+    await submit(); await click(button('清除并保存', confirmHostEl)); await settle()
+    assert(last()[0] === 'updateEnvironment' && last()[2].keepData === false && !('seed' in last()[2]))
+    for (const [label, confirmText, method] of [['换指纹', '换指纹', 'renewFingerprint'], ['清空数据', '清空', 'clearEnvironment'], ['删除', '删除', 'removeEnvironment']]) {
+      await click(button(label, row())); await settle()
+      assert(calls.at(-1)[0] !== method, label + ' 先确认')
+      await click(button(confirmText, confirmHostEl)); await settle()
+      assert.deepEqual(last(), [method, 'e1'])
+    }
+    const session = (state, extra = {}) => sessionOf({ id: 'e1', engineId: 'fingerprint', state, ...extra })
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('ready'), environments: [env({ session: session('running') })] }))
+    assert(row().textContent.includes('使用中') && button('编辑', row()).disabled && button('删除', row()).disabled, '使用中不能改')
+    await click(button('关闭', row())); await settle()
+    assert.deepEqual(last(), ['close', 'e1'])
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('ready'), environments: [env({ session: session('residue', { error: '浏览器还没有完全退出' }) })] }))
+    assert(row().textContent.includes('浏览器还没有完全退出'))
+    await click(button('重试', row())); await settle()
+    assert.deepEqual(last(), ['retryCleanup', 'e1'])
+    await pushSnap(envFake, makeSnapshot({ fingerprint: kernel('ready'), environmentsError: '列表读取失败' }))
+    assert(buttonContains('新建环境', section()).disabled && section().textContent.includes('列表读取失败'))
+    assert(!/绝对|100%/.test(section().textContent))
+    await unmount()
+  }
 
   /* ------------------------------------------------------- 10. 卸载退订 */
   console.log('[10] 卸载时退订 onUpdated')

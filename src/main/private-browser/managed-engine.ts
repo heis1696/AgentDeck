@@ -1,5 +1,5 @@
-// 托管内核：下载锁定版本的 ungoogled-chromium，校验后解压安装。
-// 该版本的 chrome.exe 没有数字签名，SHA-256 是唯一的完整性依据，任何路径都不得跳过校验。
+// 托管内核：下载锁定版本的 ungoogled-chromium 或 fingerprint-chromium，校验后解压安装。
+// 两者的 chrome.exe 都没有数字签名，SHA-256 是唯一的完整性依据，任何路径都不得跳过校验。
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs, { promises as fsp } from 'node:fs'
@@ -40,6 +40,21 @@ const RELEASE: EngineRelease = {
   }
 }
 
+const FINGERPRINT_TAG = '158.0.8127.107-1.1'
+
+/** fingerprint-chromium：源码晚一版公开，158 目前只有编译好的程序。只有 x64 包 */
+export const FINGERPRINT_RELEASE: EngineRelease = {
+  version: '158.0.8127.107',
+  tag: FINGERPRINT_TAG,
+  archives: {
+    x64: {
+      url: `https://github.com/adryfish/fingerprint-chromium/releases/download/158.0.8127.107/ungoogled-chromium_${FINGERPRINT_TAG}_windows_x64.zip`,
+      bytes: 219_185_550,
+      sha256: 'c075b5a28cb07cf1729bd3d85768c8839b839b4202d70e50a030ac41b367056f'
+    }
+  }
+}
+
 /** 仅供测试注入；生产代码不传，也不从环境变量读取 */
 export interface ManagedEngineDeps {
   release?: EngineRelease
@@ -74,7 +89,7 @@ class EngineError extends Error {
 
 const MARKER = '.agentdeck-engine.json'
 const EXE = 'chrome.exe'
-/** 本模块在 managedDir 内创建的全部条目：版本目录、.part 下载、.tmp-* 解压目录、.old-* 待删目录 */
+/** 本模块在 managedDir 内创建的全部条目（两种内核各用一个 managedDir，目录名沿用发布包的 ungoogled 前缀）：版本目录、.part 下载、.tmp-* 解压目录、.old-* 待删目录 */
 const OWN_ENTRY = /^ungoogled-\d+(?:\.\d+){3}-\d+(?:\.\d+)*-(?:x64|arm64)(\.part|\.tmp-[0-9a-f]+|\.old-[0-9a-f]+)?$/
 const CHECKSUM_ERROR = '下载的文件校验不通过，已删除'
 const BUSY_ERROR = '内核文件正在使用，请关闭相关窗口后重试'
@@ -149,10 +164,10 @@ async function extract(archiveName: string, target: string, signal: AbortSignal)
 }
 
 export function createManagedEngine(
-  options: { managedDir: string; onChange: () => void },
+  options: { managedDir: string; onChange: () => void; release?: EngineRelease },
   deps: ManagedEngineDeps = {}
 ): ManagedEngine {
-  const release = deps.release ?? RELEASE
+  const release = deps.release ?? options.release ?? RELEASE
   const arch = deps.arch ?? process.arch
   const archive = release.archives[arch]
   const fetchFile = deps.fetch ?? systemFetch

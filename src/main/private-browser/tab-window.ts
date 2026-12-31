@@ -1,12 +1,27 @@
-// 无痕侧栏弹出后的独立窗口：只承载界面，网页视图由 tabs.ts 加入。
-import { BrowserWindow } from 'electron'
+// 浏览器弹出后的独立窗口：只承载界面，网页视图由 tabs.ts 加入。
+import { BrowserWindow, screen, type Rectangle } from 'electron'
 import type { PrivateTabsOptions } from './tabs'
 
-const TITLE = '无痕浏览 · AgentDeck'
+const TITLE = '浏览器 · AgentDeck'
+const WIDTH = 1100
+const HEIGHT = 760
 
-export function createTabWindow(options: Omit<PrivateTabsOptions, 'getMainWindow'>): { window: BrowserWindow; loaded: Promise<void> } {
+/** 标题栏落在鼠标下，并保证整个窗口留在鼠标所在的屏幕内 */
+function boundsAtCursor(): Rectangle {
+  const cursor = screen.getCursorScreenPoint()
+  const area = screen.getDisplayNearestPoint(cursor).workArea
+  const width = Math.min(WIDTH, area.width)
+  const height = Math.min(HEIGHT, area.height)
+  return {
+    x: Math.max(area.x, Math.min(cursor.x - 120, area.x + area.width - width)),
+    y: Math.max(area.y, Math.min(cursor.y - 16, area.y + area.height - height)),
+    width, height
+  }
+}
+
+export function createTabWindow(options: Omit<PrivateTabsOptions, 'getMainWindow'>, atCursor = false): { window: BrowserWindow; loaded: Promise<void> } {
   const window = new BrowserWindow({
-    width: 1100, height: 760, minWidth: 420, minHeight: 320,
+    width: WIDTH, height: HEIGHT, ...(atCursor ? boundsAtCursor() : {}), minWidth: 420, minHeight: 320,
     title: TITLE, show: false, autoHideMenuBar: true, icon: options.iconPath,
     webPreferences: { preload: options.preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: false }
   })

@@ -1,4 +1,4 @@
-// 无痕侧栏 IPC。只接受主窗口和独立窗口顶层页面的调用；错误信息不得回显网址和代理地址。
+// 浏览器 IPC。只接受主窗口和独立窗口顶层页面的调用；错误信息不得回显网址和代理地址。
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import type { PrivateTabCommand, PrivateViewBounds } from '../../shared/private-tabs'
 import { parseId } from '../ipc-validation'
@@ -20,14 +20,14 @@ function parseBounds(value: unknown): PrivateViewBounds | null {
 
 export function registerPrivateTabsIpc(ctx: IpcContext) {
   const service = (event: IpcMainInvokeEvent) => {
-    if (!ctx.privateTabs) throw new Error('无痕侧栏不可用')
+    if (!ctx.privateTabs) throw new Error('浏览器不可用')
     if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !ctx.privateTabs.accepts(event.sender)) {
-      throw new Error('无痕侧栏不接受这个窗口的调用')
+      throw new Error('浏览器不接受这个窗口的调用')
     }
     return ctx.privateTabs
   }
-  ipcMain.handle('private-tabs:get-state', (e) => service(e).snapshot())
-  ipcMain.handle('private-tabs:new-tab', (e) => service(e).newTab())
+  ipcMain.handle('private-tabs:get-state', (e) => service(e).snapshot(e.sender))
+  ipcMain.handle('private-tabs:new-tab', (e, auto: unknown) => service(e).newTab(e.sender, auto === true))
   ipcMain.handle('private-tabs:navigate', (e, value: unknown) => {
     const input = (value ?? {}) as Record<string, unknown>
     if (typeof input.address !== 'string' || input.address.length > 8192) throw new Error('请输入网址')
@@ -45,9 +45,7 @@ export function registerPrivateTabsIpc(ctx: IpcContext) {
   ipcMain.handle('private-tabs:close-tab', (e, id: unknown) => service(e).closeTab(parseId(id, 'tabId')))
   ipcMain.handle('private-tabs:close-all', (e) => service(e).closeAll())
   ipcMain.handle('private-tabs:set-bounds', (e, bounds: unknown) => service(e).setBounds(e.sender, parseBounds(bounds)))
-  ipcMain.handle('private-tabs:capture', (e) => service(e).capture())
-  ipcMain.handle('private-tabs:set-host', (e, host: unknown) => {
-    if (host !== 'panel' && host !== 'window') throw new Error('未知位置')
-    return service(e).setHost(host)
-  })
+  ipcMain.handle('private-tabs:capture', (e) => service(e).capture(e.sender))
+  ipcMain.handle('private-tabs:detach-tab', (e, id: unknown, atCursor: unknown) => service(e).detachTab(parseId(id, 'tabId'), atCursor === true))
+  ipcMain.handle('private-tabs:attach-all', (e) => service(e).attachAll(e.sender))
 }

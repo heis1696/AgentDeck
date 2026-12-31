@@ -1,8 +1,9 @@
-import type { ManagedEngineStatus, PrivateEngine, PrivateEngineId } from '../../shared/private-browser'
+import type { ManagedEngineStatus, PrivateEngine, PrivateEngineId, PrivateManagedEngineId } from '../../shared/private-browser'
 import { createLocalEngineFinder } from './local-engines'
-import { createManagedEngine, type ManagedEngineDeps } from './managed-engine'
+import { createManagedEngine, FINGERPRINT_RELEASE, type ManagedEngine, type ManagedEngineDeps } from './managed-engine'
 
 const MANAGED_NAME = 'ungoogled-chromium'
+const FINGERPRINT_NAME = 'fingerprint-chromium'
 
 /** 可启动的内核；exePath 只在主进程内使用，不下发渲染层 */
 export interface ResolvedEngine {
@@ -15,19 +16,21 @@ export interface ResolvedEngine {
 export interface PrivateEngineManagerOptions {
   /** 托管内核的安装根目录 */
   managedDir: string
+  /** 指纹内核的安装根目录，不能与 managedDir 相同：清扫会删掉另一种内核 */
+  fingerprintDir: string
   onChange: () => void
 }
 
 export interface PrivateEngineManager {
   /** 固定顺序返回全部内核，未安装的 available=false */
   list(): Promise<PrivateEngine[]>
-  managed(): ManagedEngineStatus
+  managed(id?: PrivateManagedEngineId): ManagedEngineStatus
   /** 启动前调用；内核不可用时抛中文错误 */
   resolve(id: PrivateEngineId): Promise<ResolvedEngine>
   /** 受理即返回，下载在后台进行；重复调用不会重复下载 */
-  install(): void
-  cancelInstall(): Promise<void>
-  remove(): Promise<void>
+  install(id?: PrivateManagedEngineId): void
+  cancelInstall(id?: PrivateManagedEngineId): Promise<void>
+  remove(id?: PrivateManagedEngineId): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -41,6 +44,11 @@ export function createEngineManagerWithDeps(
   deps: ManagedEngineDeps & { env?: NodeJS.ProcessEnv } = {}
 ): PrivateEngineManager {
   const managed = createManagedEngine(options, deps)
+  const fingerprint = createManagedEngine(
+    { managedDir: options.fingerprintDir, onChange: options.onChange, release: FINGERPRINT_RELEASE },
+    { ...deps, release: undefined }
+  )
+  const pick = (id?: PrivateManagedEngineId): ManagedEngine => id === 'fingerprint' ? fingerprint : managed
   const local = createLocalEngineFinder(deps.env)
 
   return {
@@ -55,11 +63,12 @@ export function createEngineManagerWithDeps(
         ))
       ]
     },
-    managed: managed.status,
+    managed: (id) => pick(id).status(),
     async resolve(id) {
-      if (id === 'ungoogled') {
-        const exePath = await managed.resolve()
-        return { id, name: MANAGED_NAME, version: managed.status().version, exePath }
+      if (id === 'ungoogled' || id === 'fingerprint') {
+        const engine = pick(id)
+        const exePath = await engine.resolve()
+        return { id, name: id === 'fingerprint' ? FINGERPRINT_NAME : MANAGED_NAME, version: engine.status().version, exePath }
       }
       const { name, version, exePath } = await local.find(id)
       if (!exePath) {
@@ -68,9 +77,9 @@ export function createEngineManagerWithDeps(
       }
       return { id, name, version, exePath }
     },
-    install: managed.install,
-    cancelInstall: managed.cancelInstall,
-    remove: managed.remove,
-    dispose: managed.dispose
+    install: (id) => pick(id).install(),
+    cancelInstall: (id) => pick(id).cancelInstall(),
+    remove: (id) => pick(id).remove(),
+    async dispose() { await Promise.all([managed.dispose(), fingerprint.dispose()]) }
   }
 }

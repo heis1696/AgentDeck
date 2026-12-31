@@ -5,6 +5,7 @@ import { system32 } from './cleanup'
 
 const POLICY_KEYS: Record<PrivateEngineId, string> = {
   ungoogled: 'SOFTWARE\\Policies\\Chromium',
+  fingerprint: 'SOFTWARE\\Policies\\Chromium',
   edge: 'SOFTWARE\\Policies\\Microsoft\\Edge',
   chrome: 'SOFTWARE\\Policies\\Google\\Chrome',
   brave: 'SOFTWARE\\Policies\\BraveSoftware\\Brave'

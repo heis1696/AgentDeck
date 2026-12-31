@@ -296,7 +296,7 @@
     "smoke:ui-usage-breakdown": "node scripts/smoke-ui-usage-breakdown.mjs",
     "smoke:dispatch-timeline": "node scripts/smoke-dispatch-timeline.mjs",
     "smoke:web-pick": "node scripts/smoke-web-pick.mjs",
-    "smoke:private-browser": "node scripts/smoke-private-browser-engines.mjs && node scripts/smoke-ui-private-browser.mjs && node scripts/smoke-private-browser.mjs",
+    "smoke:private-browser": "node scripts/smoke-private-browser-engines.mjs && node scripts/smoke-private-environments.mjs && node scripts/smoke-ui-private-browser.mjs && node scripts/smoke-private-browser.mjs",
     "smoke:private-tabs": "node scripts/smoke-ui-private-tabs.mjs && node scripts/smoke-private-tabs.mjs",
     "smoke:ui-preview-material": "node scripts/smoke-ui-preview-material.mjs",
     "smoke:worker-tune": "node scripts/smoke-worker-tune.mjs",

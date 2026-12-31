@@ -1,9 +1,10 @@
-// 无痕侧栏：网页由主进程的 WebContentsView 绘制，叠在界面留出的空位上。
+// 浏览器：网页由主进程的 WebContentsView 绘制，叠在界面留出的空位上。
 // 网址和标题只用于界面显示，不得写日志或任何持久化存储。设计见 docs/plan/private-browser.md §7。
 import type { PrivateProxy } from './private-browser'
 
 /** 需要的最低 Electron 主版本；旧安装包收到热更后以此判断能否使用 */
 export const PRIVATE_TABS_MIN_ELECTRON = 45
+/** 所有窗口合计 */
 export const PRIVATE_TABS_MAX = 12
 
 export interface PrivateTab {
@@ -23,9 +24,13 @@ export interface PrivateTabsSnapshot {
   supported: boolean
   /** 单调递增，界面只应用更大的值 */
   revision: number
-  /** 网页当前显示在主窗口侧栏还是独立窗口 */
+  /** 这份快照属于哪个窗口：panel = 主窗口的浏览器页；window = 独立窗口 */
   host: 'panel' | 'window'
+  /** 只含本窗口的标签 */
   tabs: PrivateTab[]
+  /** 所有窗口的标签总数与其中打开了网页的数量 */
+  total: number
+  pages: number
   activeId?: string
   /** 会话已建立时的网络方式；undefined = 还能选择 */
   proxyMode?: PrivateProxy['mode']
@@ -50,21 +55,23 @@ export interface PrivateViewBounds { x: number; y: number; width: number; height
 
 export interface PrivateTabsApi {
   getState: () => Promise<PrivateTabsSnapshot>
-  /** 新建空白标签并选中，返回标签 id */
-  newTab: () => Promise<string>
+  /** 新建空白标签并选中，返回标签 id；auto = 界面自动补的占位标签 */
+  newTab: (auto?: boolean) => Promise<string>
   navigate: (input: PrivateTabNavigateInput) => Promise<void>
   select: (tabId: string) => Promise<void>
   command: (tabId: string, command: PrivateTabCommand) => Promise<void>
-  /** 关掉最后一个标签会清除会话 */
+  /** 所有窗口都没有网页后会清除会话 */
   closeTab: (tabId: string) => Promise<void>
-  /** 关闭全部并清除；清除完成后才返回 */
+  /** 关闭所有窗口的标签并清除；清除完成后才返回 */
   closeAll: () => Promise<void>
-  /** 网页该显示的位置；null = 隐藏。只接受当前宿主窗口的调用 */
+  /** 本窗口的网页该显示的位置；null = 隐藏 */
   setBounds: (bounds: PrivateViewBounds | null) => Promise<void>
   /** 当前网页的截图（data URL），供浮层打开时垫底；没有可截的内容时为 null */
   capture: () => Promise<string | null>
-  /** 在侧栏与独立窗口之间移动，网页不重新加载 */
-  setHost: (host: PrivateTabsSnapshot['host']) => Promise<void>
+  /** 把一个标签移到新的独立窗口，网页不重新加载；atCursor = 窗口开在鼠标处（拖出标签时） */
+  detachTab: (tabId: string, atCursor?: boolean) => Promise<void>
+  /** 把本窗口的全部标签收回主窗口，网页不重新加载 */
+  attachAll: () => Promise<void>
   onUpdated: (cb: (snapshot: PrivateTabsSnapshot) => void) => () => void
   /** 用户在网页里按了 Ctrl+L，或新建了空白标签 */
   onFocusAddress: (cb: () => void) => () => void
