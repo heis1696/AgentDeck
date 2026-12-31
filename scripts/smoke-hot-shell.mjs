@@ -180,8 +180,7 @@ const aged = agedEvidence()
 ok(aged.length >= 1, `.old-<ts> 让位文件留证存在（${aged.slice(0, 3).join(', ') || '无'}）`)
 ok(!fs.existsSync(path.join(userData, 'hot-app', 'current.json')), '§6：L1 指针被清（壳自带最新载荷）')
 await sleep(6000)
-// staging 断言：干净环境应收尾器清空；受限环境（杀软/沙箱拦截 finisher）允许仅剩两个已知
-// 被占用数据文件的文档化降级（exe/asar 等关键件必须已就位，上面已断言）
+// staging 必须清空：留下任何一个文件都意味着新旧混装，跨 Electron 大版本会启动即崩
 const stagingLeft = (() => {
   try {
     const dir = fs.readdirSync(tmpBase).find((n) => n.startsWith('app.staging-'))
@@ -200,9 +199,9 @@ const stagingLeft = (() => {
     return []
   }
 })()
-const tolerated = ['icudtl.dat', 'v8_context_snapshot.bin']
-const intolerable = stagingLeft.filter((n) => !tolerated.includes(n))
-ok(stagingLeft.length === 0 || intolerable.length === 0, `staging 收尾（剩 ${stagingLeft.join(',') || '无'}${intolerable.length ? '，含不可容忍项' : '（已知降级：被占用数据文件）'}）`)
+ok(stagingLeft.length === 0, `staging 已清空（剩 ${stagingLeft.join(',') || '无'}）`)
+const helperLog = fs.readFileSync(path.join(userData, 'hot-shell', 'swap-helper.log'), 'utf8')
+ok(/probe status=0/.test(helperLog) && !/restoring/.test(helperLog), '新 exe 试运行通过，没有触发还原')
 
 // —— 清理 ——
 try {

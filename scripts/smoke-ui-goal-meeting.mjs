@@ -3,7 +3,7 @@
  * Batch C component behavior smoke: real GoalPanel/MeetingPanel/MeetingCard/
  * WorkspaceView mounted in React DOM with an isolated bridge fixture.
  *
- * Meeting v3 coverage: 点子会 / 评审会新建表单（两张卡片、2~4 人、系统成员与 dsh 排除、
+ * Meeting v3 coverage: 点子会 / 评审会新建表单（两张卡片、2~4 人、系统成员排除、dsh 可参会、
  * 顺序与提示、草稿按入口保留、创建链路）、浮窗卡片的进度展示、旧版会议只能查看或散会。
  *
  * Run directly with: node scripts/smoke-ui-goal-meeting.mjs
@@ -145,18 +145,18 @@ api.meetings.createRoom = async (input) => {
 const issuesCreate = api.issues.create
 api.issues.create = async (input) => { meetingCalls.issues.push(input); return issuesCreate(input) }
 
-// 参会名册：系统内置（锻造师/分诊师/Git）、dsh 平台都必须被排除；
+// 参会名册：系统内置（锻造师/分诊师/Git）必须被排除；dsh 支持续聊后可以参会；
 // 没有任何队长头衔——资格不再要求队长
 const roster = [
   { id: 'ag_forge', name: '锻造师', backend: 'zcode', color: '#111111' },
   { id: 'ag_triage', name: '分诊师', backend: 'zcode', color: '#222222' },
   { id: 'ag_git', name: 'Git队员', backend: 'zcode', color: '#333333' },
-  { id: 'ag_dsh', name: 'DSH队员', backend: 'dsh', color: '#444444' },
   { id: 'w1', name: '队员一', backend: 'zcode', color: '#555555' },
   { id: 'w2', name: '队员二', backend: 'zcode', color: '#666666' },
   { id: 'w3', name: '队员三', backend: 'zcode', color: '#777777' },
   { id: 'w4', name: '队员四', backend: 'zcode', color: '#888888' },
-  { id: 'w5', name: '队员五', backend: 'zcode', color: '#999999' }
+  { id: 'w5', name: '队员五', backend: 'zcode', color: '#999999' },
+  { id: 'ag_dsh', name: 'DSH队员', backend: 'dsh', color: '#444444' }
 ]
 api.agents.list = async () => roster.map((agent) => ({ ...agent }))
 
@@ -298,7 +298,7 @@ try {
   check(host.querySelectorAll('[role="radio"]').length === 2, 'two meeting kinds are offered')
   check(seats().length === 2, 'meeting form defaults to two members')
   const options = [...host.querySelectorAll('.mc-p.is-add option')].map((node) => node.textContent)
-  check(options.length > 1 && options.every((name) => !['锻造师', '分诊师', 'Git队员', 'DSH队员'].includes(name)), 'picker excludes system built-ins and dsh without captain requirement')
+  check(options.length > 1 && options.every((name) => !['锻造师', '分诊师', 'Git队员'].includes(name)) && options.includes('DSH队员'), 'picker excludes system built-ins and offers dsh without captain requirement')
   const add = () => host.querySelector('.mc-p.is-add select')
   await choose(add(), 'w3')
   await choose(add(), 'w4')

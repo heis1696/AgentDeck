@@ -59,7 +59,7 @@ import { verifyAcceptance } from './acceptance-verifier'
 import { resolveHotState } from './hot/resolve'
 import { clearPointer, readPointer } from './hot/pointer'
 import { HotUpdater } from './hot/updater'
-import { sweepOldShellDirs } from './hot/shell'
+import { sweepShellLeftovers } from './hot/shell-swap'
 import { MergeQueue } from './merge-queue'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
@@ -1068,7 +1068,7 @@ const initMain = async (): Promise<void> => {
     const appDir = path.dirname(process.execPath)
     setTimeout(() => {
       try {
-        sweepOldShellDirs(appDir)
+        sweepShellLeftovers(appDir, app.getPath('userData'))
       } catch { /* 清扫失败无碍，下次再试 */ }
     }, 5_000)
   }

@@ -12,7 +12,8 @@ import { compareSemver, sha256File, verifyManifest, type HotManifestPayload, typ
 import { resolveHotState, type HotResolution } from './resolve'
 import { downloadArtifact, fetchManifest } from './feed'
 import { extractZipStore } from './zip'
-import { placeUnlockedFiles, rollbackShell, spawnSwapHelper, stageShellZip } from './shell'
+import { listAgedFiles, stageShellZip, walkRel } from './shell'
+import { prepareSwapHelper, spawnShellRollback, spawnSwapHelper } from './shell-swap'
 
 export interface UpdaterDeps {
   getWindow: () => BrowserWindow | null
@@ -33,7 +34,7 @@ export interface UpdaterDeps {
    * 完成文件腾挪并负责拉起新壳，主进程此处不得再 relaunch（否则与 helper 双启动竞态）。
    */
   quitForShellUpdate?: () => void
-  /** 壳替换执行器（默认调用 ./shell 的 placeUnlockedFiles + spawnSwapHelper；测试可注入） */
+  /** 壳替换执行器（默认调用 ./shell-swap；测试可注入） */
   performShellSwap?: (params: { appDir: string; stagedDir: string; version: string; userDataDir: string }) => void
 }
 
@@ -52,6 +53,8 @@ type StagedHotChannel = { version: string; manifest: HotManifestPayload }
 type StagedShellState = {
   version: string
   stagedDir: string
+  /** 清单文件数；替换前核对 staging 没有缺文件 */
+  fileCount: number
   pendingPayload?: StagedHotChannel
   pendingRenderer?: StagedHotChannel
 }
@@ -373,11 +376,12 @@ export class HotUpdater {
         const appDir = this.deps.getAppDir()
         if (!appDir) return { ok: false, error: '当前运行模式不支持壳回滚（dev / 非目录式分发）' }
         const userData = this.deps.getUserDataDir()
-        rollbackShell(appDir, () => {
-          clearPointer(userData, 'payload', 'superseded')
-          clearPointer(userData, 'renderer', 'superseded')
-        })
-        this.deps.relaunchForUpdate('rollback-shell')
+        if (!listAgedFiles(appDir).length) return { ok: false, error: '没有可回退的应用版本' }
+        spawnShellRollback(prepareSwapHelper(appDir, userData), appDir, process.pid, userData)
+        clearPointer(userData, 'payload', 'superseded')
+        clearPointer(userData, 'renderer', 'superseded')
+        if (this.deps.quitForShellUpdate) this.deps.quitForShellUpdate()
+        else this.deps.relaunchForUpdate('rollback-shell')
         return { ok: true }
       }
       const userData = this.deps.getUserDataDir()
@@ -747,7 +751,7 @@ export class HotUpdater {
         pendingRenderer = (await this.stageChannelForTarget('renderer', effectiveMain, rendererGate)) ?? undefined
       }
 
-      this.stagedShell = { version: payload.version, stagedDir: staged, pendingPayload, pendingRenderer }
+      this.stagedShell = { version: payload.version, stagedDir: staged, fileCount: payload.files?.length ?? 0, pendingPayload, pendingRenderer }
       this.emit({ phase: 'staged', channel: 'shell', stagedVersion: this.stagedShellDisplayVersion(), error: undefined })
       return true
     } catch (error) {
@@ -777,17 +781,26 @@ export class HotUpdater {
           : '有任务在执行，请在空闲后再确认壳更新'
       }
     }
-    const { version, stagedDir, pendingPayload, pendingRenderer } = this.stagedShell
+    const { version, stagedDir, fileCount, pendingPayload, pendingRenderer } = this.stagedShell
     const finalVersion = pendingRenderer?.version ?? pendingPayload?.version ?? version
     this.emit({ phase: 'applying', channel: 'shell', error: undefined })
     const userData = this.deps.getUserDataDir()
-    // §5.3 两阶段：存活期先放无锁文件；swap helper（分离进程）等本进程退出后完成
-    // 剩余腾挪（.old-<ts> 让位）并拉起新壳——主进程不再 relaunch，避免双启动竞态
+    // §5.3：swap helper（分离进程）等本进程退出后替换全部文件并拉起新壳，失败则整体还原。
+    // 主进程不再 relaunch，避免双启动竞态；存活期也不动应用目录，才能保证可还原
     if (this.deps.performShellSwap) {
       this.deps.performShellSwap({ appDir, stagedDir, version: finalVersion, userDataDir: userData })
     } else {
-      placeUnlockedFiles(appDir, stagedDir)
-      spawnSwapHelper(appDir, stagedDir, process.pid, finalVersion, userData)
+      try {
+        if (walkRel(stagedDir).length !== fileCount) {
+          this.stagedShell = null
+          throw new Error('更新文件不完整，请重新下载')
+        }
+        spawnSwapHelper(prepareSwapHelper(appDir, userData), appDir, stagedDir, process.pid, finalVersion, userData)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.emit({ phase: 'failed', channel: 'shell', error: message })
+        return { ok: false, error: message }
+      }
     }
     // 协调 L1/L2 指针：有预落盘的更高热更则直接翻过去；已有更高于新壳的热更则保留防倒退；否则清指针由新壳内置接管
     const shellGate: ManifestGate = { mainVersion: version, shellVersion: version }

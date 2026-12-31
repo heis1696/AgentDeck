@@ -39,6 +39,8 @@ import crypto from 'node:crypto'
 
 const root = path.resolve(import.meta.dirname, '..')
 const FEED_ROOT = path.join(root, 'dist', 'feed')
+/** 首个能安全跨 Electron 大版本换壳的载荷版本 */
+const SHELL_MIN_MAIN = '0.63.0'
 
 function fail(msg) {
   throw new Error(msg)
@@ -295,7 +297,9 @@ async function buildChannel(channel, ctx) {
     version,
     // 底线 = 首个具备热更链能力的壳（0.18.2，bootstrap 指针加载链诞生版）。
     // 不能写 pkg.version：旧比较器把 0.21.0-hot.4 判低于 0.21.0，会把已装 -hot 载荷的客户端困死。
-    minMainVersion: channel === 'renderer' ? pkg.version : '0.18.2',
+    // 壳通道另有门槛：更早的换壳逻辑换不掉 icudtl.dat 与 V8 快照，跨 Electron 大版本会启动即崩。
+    // 旧客户端先升到带新 helper 的载荷，才会看到壳更新。
+    minMainVersion: channel === 'renderer' ? pkg.version : channel === 'shell' ? SHELL_MIN_MAIN : '0.18.2',
     minShellVersion: '0.18.2',
     releaseDate: new Date().toISOString(),
     keyId,

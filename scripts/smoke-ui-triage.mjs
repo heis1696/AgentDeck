@@ -85,7 +85,7 @@ try {
     ok(shouldPromptTriage({ agent: { backend: 'claude', thinking: 'auto' }, kind: 'followup' }), 'followup + claude + auto → 弹窗')
     ok(shouldPromptTriage({ agent: { backend: 'codex', thinking: 'auto' }, kind: 'followup' }), 'followup + codex + auto → 弹窗')
     ok(shouldPromptTriage({ agent: { backend: 'agy', thinking: 'auto' }, kind: 'followup' }), 'followup + agy + auto → 弹窗')
-    ok(!shouldPromptTriage({ agent: { backend: 'dsh', thinking: 'auto' }, kind: 'followup' }), 'followup + dsh（startup-only）→ 不弹窗')
+    ok(shouldPromptTriage({ agent: { backend: 'dsh', thinking: 'auto' }, kind: 'followup' }), 'followup + dsh + auto（逐回合可调）→ 弹窗')
     ok(!shouldPromptTriage({ agent: { backend: 'opencode', thinking: 'auto' }, kind: 'followup' }), 'followup + opencode → 不弹窗')
   }
 
