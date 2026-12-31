@@ -297,7 +297,7 @@ try {
   bridge.scriptNext({ error: 'analytics unavailable' })
   await mount(clock)
   assert.ok(host.textContent.includes('统计加载失败'), '初载失败进入错误态')
-  assert.equal(host.querySelector('.us-stat-figure'), null, '无成功快照时不渲染 0 用量')
+  assert.ok(host.querySelector('.us-stat-figure') === null, '无成功快照时不渲染 0 用量')
   bridge.scriptNext({ summary: sInit })
   await click(button('重试'), '初载重试')
   await clock.flushMicrotasks()

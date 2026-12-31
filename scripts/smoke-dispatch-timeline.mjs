@@ -417,7 +417,7 @@ try {
   const expandedToggle = inconsistentRow.querySelector('.dtl-toggle')
   assert.equal(expandedToggle.getAttribute('aria-expanded'), 'true', '展开行 aria-expanded=true')
   expandedToggle.focus()
-  assert.equal(document.activeElement, expandedToggle, 'toggle 可聚焦')
+  assert.ok(document.activeElement === expandedToggle, 'toggle 可聚焦')
   await click(expandedToggle, '键盘路径收起')
   assert.equal(expandedToggle.getAttribute('aria-expanded'), 'false', '收起后 aria-expanded=false')
   // 活动行（mx_root 执行中）执行段画到 now：宽 ≥ 排队段且左缘在 0

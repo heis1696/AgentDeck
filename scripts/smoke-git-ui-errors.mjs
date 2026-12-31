@@ -245,7 +245,7 @@ try {
     await renderBanner({ ok: false, code: 'git-failed', error: 'boom', operation: '合并分支' })
     banner = host.querySelector('.gw-error-banner[role=alert]')
     assert.equal(banner.querySelector('.gw-error-pill')?.textContent.trim(), '合并分支失败')
-    assert.equal(banner.querySelector('.gw-error-hint'), null, 'git-failed 不应渲染 .gw-error-hint 行')
+    assert.ok(banner.querySelector('.gw-error-hint') === null, 'git-failed 不应渲染 .gw-error-hint 行')
 
     // unmount
     await act(async () => { app.unmount() })

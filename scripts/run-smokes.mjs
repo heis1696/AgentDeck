@@ -93,6 +93,8 @@ async function selectChanged(opts) {
   if (src.length) addSuite('typecheck');
   // The platform guard also scans tests, even when a change has no production code.
   if (changed.some((file) => /^(src|scripts|tests?)\//.test(file))) addSuite('check:architecture');
+  // DOM 节点直传 assert 的写法检查覆盖全部 smoke，scripts/ 有改动就跑一遍
+  if (changed.some((file) => file.startsWith('scripts/'))) addSuite('check:smoke-asserts');
   if (src.some((f) => f.startsWith('src/renderer/'))) {
     const command = 'node scripts/check-design-tokens.mjs --check-baseline';
     jobs.set(command, { id: 'check-design', command });

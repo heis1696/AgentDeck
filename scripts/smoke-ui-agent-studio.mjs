@@ -338,7 +338,7 @@ try {
   await select(concurrencySelect, '1')
   assert(host.querySelector('.as-dirty-dot'), '仅修改并发上限也显示未保存')
   await select(concurrencySelect, '')
-  assert.equal(host.querySelector('.as-dirty-dot'), null, '恢复缺省可清除修改状态')
+  assert.ok(host.querySelector('.as-dirty-dot') === null, '恢复缺省可清除修改状态')
   await select(concurrencySelect, '1')
 
   // 显式只读共享工作区开关必须直显并可切换
@@ -388,7 +388,7 @@ try {
   // 保存配置并验证落盘数据包含 sharedWorkspace: true 与 consultants: ['ag_advisor', 'ag_worker']
   const saveBtn = host.querySelector('.as-topbar-actions .primary')
   await click(saveBtn)
-  assert.equal(host.querySelector('.as-studio'), null, '保存后返回列表主页')
+  assert.ok(host.querySelector('.as-studio') === null, '保存后返回列表主页')
   const savedLead = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
   assert.equal(savedLead.maxConcurrentTasks, 1, '保存并发上限')
   assert.equal(savedLead.sharedWorkspace, true, '保存透传 sharedWorkspace=true')
@@ -419,9 +419,9 @@ try {
   await click(sysTab)
   const forgeCard = host.querySelector('.tm-system-section .tm-card')
   await click(forgeCard)
-  assert.equal(host.querySelector('button[aria-label="切换只读共享工作区"]'), null, '系统引擎隐藏 sharedWorkspace 开关')
-  assert.equal(host.querySelector('.as-mcp-section'), null, '系统引擎隐藏会话级 MCP 装配区')
-  assert.equal(host.querySelector('.as-rel-columns'), null, '系统引擎隐藏协作关系配置')
+  assert.ok(host.querySelector('button[aria-label="切换只读共享工作区"]') === null, '系统引擎隐藏 sharedWorkspace 开关')
+  assert.ok(host.querySelector('.as-mcp-section') === null, '系统引擎隐藏会话级 MCP 装配区')
+  assert.ok(host.querySelector('.as-rel-columns') === null, '系统引擎隐藏协作关系配置')
   assert(host.querySelector('.as-system-callout'), '系统引擎展示专属技能说明卡')
   await click(host.querySelector('.as-crumb button'))
 
@@ -433,8 +433,8 @@ try {
   await click(predictionCard().querySelector('.tm-acts button'))
   assert.equal(host.querySelectorAll('.as-main .as-card').length, 1, '预测师使用专用设置卡')
   assert.match(host.querySelector('#prediction-style-hint').textContent, /随预测请求发送。请勿填写敏感信息/)
-  assert.equal(host.querySelector('.as-mcp-section, .as-rel-columns, .as-card-tools'), null)
-  assert.equal(getField('思考强度').querySelector('option[value="auto"]'), null)
+  assert.ok(host.querySelector('.as-mcp-section, .as-rel-columns, .as-card-tools') === null, "host.querySelector('.as-mcp-section, .as-rel-columns, .as-card-tools') 应为 null")
+  assert.ok(getField('思考强度').querySelector('option[value="auto"]') === null, `getField('思考强度').querySelector('option[value="auto"]') 应为 null`)
   assert(!host.querySelector('.as-topbar-actions').textContent.includes('导出'))
   await select(getField('后端'), 'opencode')
   await select(getField('API 预设'), 'p1')
@@ -483,7 +483,7 @@ try {
 
   const doneGroupBtn = [...host.querySelectorAll('.agm-dialog .dialog-footer button')].find((b) => b.textContent.trim() === '完成')
   await click(doneGroupBtn)
-  assert.equal(host.querySelector('.agm-dialog'), null, '关闭分组管理弹窗')
+  assert.ok(host.querySelector('.agm-dialog') === null, '关闭分组管理弹窗')
 
   // 有分组后自动展示分组快捷栏与折叠分组区块
   assert(host.querySelector('.tm-group-bar'), '有分组后显示自定义分组快捷栏')
@@ -505,7 +505,7 @@ try {
   // 切换到平铺视图：验证展示分组归属徽标
   const flatBtn = [...host.querySelectorAll('.tm-view-btn')].find((b) => b.textContent.includes('平铺'))
   await click(flatBtn)
-  assert.equal(host.querySelector('.tm-group-stack'), null, '切到平铺视图后隐藏分组折叠区块')
+  assert.ok(host.querySelector('.tm-group-stack') === null, '切到平铺视图后隐藏分组折叠区块')
   const leadCardFlat = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
   assert(leadCardFlat.querySelector('.tm-group-badge')?.textContent.includes('核心研发'), '平铺视图卡片展示所属分组徽标')
 
@@ -554,7 +554,7 @@ try {
   await click(selectAllUngroupedBtn)
   const saveMembersBtn = host.querySelector('.agm-members-dialog .dialog-footer .primary')
   await click(saveMembersBtn)
-  assert.equal(host.querySelector('.agm-members-dialog'), null, '保存后自动关闭成员弹窗')
+  assert.ok(host.querySelector('.agm-members-dialog') === null, '保存后自动关闭成员弹窗')
   assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, coreGroupId, 'Antigravity 已批量加入「核心研发」')
   assert.equal(currentAgents.find((a) => a.id === 'ag_worker')?.groupId, coreGroupId, 'Codex 已批量加入「核心研发」')
 
@@ -601,7 +601,7 @@ try {
       codexCard.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
       await sleep(20)
     })
-    assert.equal(host.querySelector('.as-studio'), null, '拖拽松手后的合成 click 不误打开设计工作台')
+    assert.ok(host.querySelector('.as-studio') === null, '拖拽松手后的合成 click 不误打开设计工作台')
     assert.equal(currentAgents.find((a) => a.id === 'ag_worker')?.groupId, coreGroupId, 'Pointer 拖拽松手成功将 Codex 移入「核心研发」分组')
   } finally {
     document.elementsFromPoint = origElementsFromPoint
@@ -644,8 +644,8 @@ try {
   await click(sysTabForDelete)
   const forgeCardForDelete = host.querySelector('.tm-system-section .tm-card')
   assert(forgeCardForDelete, '系统引擎页签渲染引擎卡片')
-  assert.equal(forgeCardForDelete.querySelector('button[title="删除"]'), null, '系统引擎卡片不再提供删除按钮')
-  assert.equal(forgeCardForDelete.querySelector('.tm-act-danger'), null, '系统引擎卡片无危险操作位')
+  assert.ok(forgeCardForDelete.querySelector('button[title="删除"]') === null, '系统引擎卡片不再提供删除按钮')
+  assert.ok(forgeCardForDelete.querySelector('.tm-act-danger') === null, '系统引擎卡片无危险操作位')
   const teamTabForDelete = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('团队编制'))
   await click(teamTabForDelete)
   assert(host.querySelector('.tm-section:first-of-type .tm-card .tm-act-danger'), '普通队员卡片仍保留删除按钮')
@@ -774,7 +774,7 @@ try {
   api.agents.resetDefaults = undefined
   await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
   assert(![...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('预置队员')), '旧 preload 无 defaults 时不渲染「预置队员」页签')
-  assert.equal(host.querySelector('.tm-builtin-section'), null, '旧 preload 下不渲染预置队员面板')
+  assert.ok(host.querySelector('.tm-builtin-section') === null, '旧 preload 下不渲染预置队员面板')
   assert([...host.querySelectorAll('.tm-seg-tab')].some((b) => b.textContent.includes('团队编制')), '旧 preload 下其余页签照旧')
 
   // 12. 公共队员 isPublic：名片标签 / 可驱使有效名单 / 开关 / 选人器公共·自动 / 拓扑「所有队长」/ 副本不继承
@@ -800,7 +800,7 @@ try {
   const leadSubPanel = host.querySelector('.as-rel-panel:not(.is-consult)')
   const autoChip = leadSubPanel.querySelector('.as-picked-chip.is-public')
   assert(autoChip && autoChip.textContent.includes('审码判官') && autoChip.textContent.includes('公共·自动'), '已选芯片区出现「公共·自动」芯片')
-  assert.equal(autoChip.querySelector('button'), null, '公共·自动芯片没有移除按钮')
+  assert.ok(autoChip.querySelector('button') === null, '公共·自动芯片没有移除按钮')
   assert.equal(leadSubPanel.querySelector('.as-rel-count').textContent, '2', '计数 = 显式 ∪ 公共（去重后）')
   const autoCand = [...leadSubPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
   assert(autoCand.classList.contains('is-auto'), '公共成员候选行带 is-auto')
@@ -817,7 +817,7 @@ try {
   assert(host.querySelector('.as-dirty-dot'), '切换公共队员后亮出未保存状态')
   await click(leadPubSwitch)
   assert.equal(leadPubSwitch.getAttribute('aria-checked'), 'false', '再点后草稿 isPublic 回到 undefined')
-  assert.equal(host.querySelector('.as-dirty-dot'), null, '回到原值后脏标消失')
+  assert.ok(host.querySelector('.as-dirty-dot') === null, '回到原值后脏标消失')
   await click(host.querySelector('.as-crumb button'))
 
   // 选人器（非队长草稿）：公共成员是普通可勾选候选，显式勾选后按普通芯片展示
@@ -912,7 +912,7 @@ try {
   await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
   const leadCardOff = teamCards13().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
   assert(!leadCardOff.classList.contains('is-leader'), '去掉公共标记后名片失去领队徽标')
-  assert.equal(leadCardOff.querySelector('.tm-role-tag.is-lead'), null, '去掉公共标记后角色标签不再是领队')
+  assert.ok(leadCardOff.querySelector('.tm-role-tag.is-lead') === null, '去掉公共标记后角色标签不再是领队')
   const leaderPillOff = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('领队'))
   assert(leaderPillOff.textContent.includes('(0)'), '去掉公共标记后领队计数回落到 0')
   await click(leaderPillOff)

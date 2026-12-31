@@ -173,7 +173,7 @@ try {
   assert.ok(suspendedBadge, '挂起卡渲染 .badge-suspended')
   assert.ok(suspendedBadge.textContent.includes('挂起'), '挂起徽章文案含「挂起」')
   assert.ok(suspendedBadge.getAttribute('title').includes('等待 2 队员回报 · 已让出并发槽'), '挂起徽章 title 带让出并发槽说明')
-  assert.equal(suspendedCard.querySelector('.board-running-label'), null, '挂起卡不再渲染运行中标签')
+  assert.ok(suspendedCard.querySelector('.board-running-label') === null, '挂起卡不再渲染运行中标签')
 
   const runningCard = host.querySelector('article[data-task-id="task-running"]')
   assert.ok(runningCard, '普通运行中任务渲染为看板卡片')
@@ -200,13 +200,13 @@ try {
   assert.ok(suspendedTab.querySelector('.dot-suspended'), '挂起页签状态点为 .dot-suspended')
   const suspendedFlag = suspendedTab.querySelector('.tab-flag.is-suspended')
   assert.ok(suspendedFlag && suspendedFlag.textContent.includes('挂起'), '挂起页签显示挂起标识')
-  assert.equal(suspendedTab.querySelector('.tab-progress'), null, '挂起页签隐藏滑动进度条')
+  assert.ok(suspendedTab.querySelector('.tab-progress') === null, '挂起页签隐藏滑动进度条')
   assert.ok(suspendedTab.getAttribute('title').includes('挂起'), '页签 title 使用统一状态文案')
 
   assert.ok(runningTab.classList.contains('is-busy'), '普通运行中页签保持 is-busy')
   assert.ok(runningTab.querySelector('.dot-running'), '普通运行中页签状态点为 .dot-running')
   assert.ok(runningTab.querySelector('.tab-progress'), '普通运行中页签仍渲染 .tab-progress')
-  assert.equal(runningTab.querySelector('.tab-flag.is-suspended'), null, '普通运行中页签不显示挂起标识')
+  assert.ok(runningTab.querySelector('.tab-flag.is-suspended') === null, '普通运行中页签不显示挂起标识')
   await unmount()
   console.log('PASS TabBar：挂起/运行中页签状态点、标识与进度条区分')
 
@@ -223,7 +223,7 @@ try {
   assert.equal(rail.classList.contains('is-live'), false, '挂起运行檐不挂 is-live（避免青绿脉冲与滑动条）')
   assert.ok(rail.querySelector('.run-rail-state').textContent.includes('挂起'), '运行檐状态文案为「挂起」')
   assert.ok(rail.textContent.includes('等待 2 队员回报 · 已让出并发槽'), '运行檐说明段展示委派等待与让出并发槽')
-  assert.equal(rail.querySelector('.is-activity'), null, '挂起时不再显示活跃工具 currentActivity')
+  assert.ok(rail.querySelector('.is-activity') === null, '挂起时不再显示活跃工具 currentActivity')
   await unmount()
 
   const councilTask = mkTask('task-council', 'iss-council', '多专家会诊', {

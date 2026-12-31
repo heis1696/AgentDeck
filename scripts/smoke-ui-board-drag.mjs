@@ -293,7 +293,7 @@ assert.equal(scopeTab('today').classList.contains('active'), false, 'today tab r
 const resetBtn = query('.board-filter-reset')
 assert.ok(resetBtn?.closest('.board-type-right'), 'reset appears in the row-2 filter cluster')
 const typeRightKids = [...resetBtn.closest('.board-type-right').children]
-assert.equal(typeRightKids[typeRightKids.length - 1], resetBtn, 'reset is the last control of the filter cluster')
+assert.ok(typeRightKids[typeRightKids.length - 1] === resetBtn, 'reset is the last control of the filter cluster')
 assert.ok(daySelect().classList.contains('is-placeholder'), 'a range scope degrades the date select to a placeholder')
 assert.equal(daySelect().value, '', 'a range scope leaves the date select empty')
 assert.equal(dayOptionValues().filter((value) => value === '').length, 1, 'exactly one placeholder option in range mode')
@@ -424,7 +424,7 @@ await act(async () => { advToggle.click(); await sleep(15) })
 assert.ok(advRow(), 're-expand restores the adv row')
 assert.equal(advSelect('workdir').value, 'D:/other', 'selection survives collapse/expand')
 await act(async () => { query('[data-filter-clear]').click(); await sleep(15) })
-assert.equal(advToggle.querySelector('.board-filter-count'), null, 'badge disappears once no condition is active')
+assert.ok(advToggle.querySelector('.board-filter-count') === null, 'badge disappears once no condition is active')
 
 // (6) 多色卡：type → priority → plain 循环；data-card-color 营到列容器；卡片恒带 prio-* 类
 const boardEl = () => query('.issue-board')

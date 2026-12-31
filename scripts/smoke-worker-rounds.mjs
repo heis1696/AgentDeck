@@ -131,8 +131,8 @@ for (const status of ['done', 'failed', 'cancelled']) {
   const page = new JSDOM(renderToStaticMarkup(createElement(GitSummary, { task: stale })))
   const pane = page.window.document.querySelector('.git-pane')
   assert.equal(pane.dataset.snapshotState, 'unavailable', `${status} after a new execution has no current snapshot`)
-  assert.equal(pane.querySelector('.diff-file'), null, `${status} hides the stale diff`)
-  assert.equal(pane.querySelector('.git-copy'), null, `${status} does not offer stale copy actions`)
+  assert.ok(pane.querySelector('.diff-file') === null, `${status} hides the stale diff`)
+  assert.ok(pane.querySelector('.git-copy') === null, `${status} does not offer stale copy actions`)
   page.window.close()
 }
 

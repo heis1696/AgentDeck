@@ -97,7 +97,7 @@ try {
   await mount(AgentsView)
   assert(host.textContent.includes('Agent 加载失败'))
   assert(host.textContent.includes('预设加载失败'))
-  assert.equal(host.querySelector('.view-header-count'), null)
+  assert.ok(host.querySelector('.view-header-count') === null, "host.querySelector('.view-header-count') 应为 null")
   assert([...host.querySelectorAll('.view-header-actions button')].every((button) => button.disabled))
   assert.equal(saves.length, 0)
   api.agents.list = async () => existing
@@ -117,7 +117,7 @@ try {
   assert.equal(saves[0].length, existing.length + 1)
   assert.deepEqual(saves[0].slice(0, existing.length), existing)
   await act(async () => finishSave(saves[0]))
-  assert.equal(host.querySelector('.dialog'), null)
+  assert.ok(host.querySelector('.dialog') === null, "host.querySelector('.dialog') 应为 null")
   api.agents.save = async (list) => { saves.push(list); return list }
   const presetCard = [...host.querySelectorAll('.tm-card')].find((node) => node.querySelector('.tm-name')?.textContent === 'p1')
   await click(presetCard.querySelector('.tm-act-danger'))
@@ -134,7 +134,7 @@ try {
   api.analytics.summary = async () => { throw new Error('usage unavailable') }
   await mount(UsageView)
   assert(host.textContent.includes('统计加载失败'))
-  assert.equal(host.querySelector('.us-stat-figure'), null)
+  assert.ok(host.querySelector('.us-stat-figure') === null, "host.querySelector('.us-stat-figure') 应为 null")
   api.analytics.summary = original.analytics.summary
   await click(retry())
   assert(host.querySelector('.us-stat-figure'))
@@ -205,7 +205,7 @@ try {
   assert(host.querySelector('.workspace-actions .primary').disabled)
   api.agents.list = original.agents.list
   await click(retry())
-  assert.equal(host.querySelector('.workspace-agent-error'), null)
+  assert.ok(host.querySelector('.workspace-agent-error') === null, "host.querySelector('.workspace-agent-error') 应为 null")
   assert.equal(host.querySelector('.workspace-actions .primary').disabled, false)
   await click(host.querySelectorAll('.workspace-types button')[1])
   const completion = host.querySelector('.workspace-mode-fields textarea')

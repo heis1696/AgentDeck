@@ -193,10 +193,10 @@ try {
   assert.equal(partialAgyCard.querySelectorAll('.quota-matrix-cell').length, 1)
   assert.match(partialAgyCard.textContent, /Gemini · 周额度剩余88%/)
   assert.doesNotMatch(partialAgyCard.textContent, /未返回|Claude|5 小时/)
-  assert.equal(host.querySelector('[data-qw-danger]'), null, '顶部常驻告警横幅已彻底移除')
+  assert.ok(host.querySelector('[data-qw-danger]') === null, '顶部常驻告警横幅已彻底移除')
   assert.ok(host.querySelector('.qw-pill.is-ok'), '无告急账号时顶栏绿色状态胶囊')
   assert.ok(host.querySelector('.qw-pill.is-ok').textContent.includes('4 账号'), '绿色胶囊计数正确')
-  assert.equal(host.querySelector('.qw-pill.is-alarm'), null, '仅二档偏低不切告急胶囊')
+  assert.ok(host.querySelector('.qw-pill.is-alarm') === null, '仅二档偏低不切告急胶囊')
 
   const claudeCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('alex@example.com') && card.querySelector('.qw-provider')?.textContent.includes('Claude'))
   assert.ok(claudeCard, 'Claude 卡存在')
@@ -295,7 +295,7 @@ try {
   assert.ok(notice.className.includes('is-error'), '提示条为报错态')
   assert.ok(notice.textContent.includes('quota upstream down'), '提示条带失败原因')
   await click(byLabel('关闭提示'), '关闭提示条')
-  assert.equal(host.querySelector('[data-qw-notice]'), null, '提示条可关闭')
+  assert.ok(host.querySelector('[data-qw-notice]') === null, '提示条可关闭')
 
   await click(byLabel('刷新 Codex (alex@example.com)'), '单号刷新')
   assert.ok(bridge.calls.refreshCalls.includes('acc_codex'), '单号刷新带账号 id')
@@ -427,7 +427,7 @@ try {
   ])
   await act(async () => bridge.broadcastSubscriptions())
   assert.ok([...host.querySelectorAll('.qw-card')].some((card) => card.textContent.includes('ops@example.com')), 'subscriptions:updated 同步账号列表')
-  assert.equal(host.querySelector('[data-qw-danger]'), null, '广播同步后仍无常驻告警横幅')
+  assert.ok(host.querySelector('[data-qw-danger]') === null, '广播同步后仍无常驻告警横幅')
   assert.ok(host.querySelector('.qw-pill.is-ok')?.textContent.includes('1 账号'), '剩余 9%（二档）不切告急胶囊')
   assert.ok(buttonOf('全部 (1)', host.querySelector('.qw-filters')) === undefined, '单一厂商时隐藏筛选条')
 
@@ -443,7 +443,7 @@ try {
   assert.ok(host.querySelector('[data-qw-agy-flow]'), '切号流展开（awaiting_code）')
   await act(async () => bridge.broadcastWidgetState({ open: false }))
   assert.equal(bridge.calls.switchCancelCalls.length, 1, '隐藏小窗立即 switchCancel（防孤儿登录进程）')
-  assert.equal(host.querySelector('[data-qw-agy-flow]'), null, '切号流随之收起')
+  assert.ok(host.querySelector('[data-qw-agy-flow]') === null, '切号流随之收起')
   await act(async () => bridge.broadcastWidgetState({ open: true }))
 
   // settings:updated：浅色主题 + 字号同步
@@ -497,7 +497,7 @@ try {
   assert.deepEqual(bridge.calls.switchSubmitCalls, ['4/0AUTHCODE'], '授权码提交一次')
 
   await click(buttonOf('完成', host.querySelector('[data-qw-agy-flow]')), '关闭 done 流')
-  assert.equal(host.querySelector('[data-qw-agy-flow]'), null, 'done 后流收起')
+  assert.ok(host.querySelector('[data-qw-agy-flow]') === null, 'done 后流收起')
 
   // failed：start reject 转失败视图，重试重新发起
   bridge.scriptSwitchStart([new Error('有 agy 任务正在运行，请先等待其结束')])
@@ -531,13 +531,13 @@ try {
   const cancelsBefore = bridge.calls.switchCancelCalls.length
   await pressEscape()
   assert.equal(bridge.calls.switchCancelCalls.length, cancelsBefore + 1, 'Esc 取消进行中的切号会话（switchCancel 调用 +1）')
-  assert.equal(host.querySelector('[data-qw-agy-flow]'), null, 'Esc 后切号流收起')
+  assert.ok(host.querySelector('[data-qw-agy-flow]') === null, 'Esc 后切号流收起')
   assert.equal(bridge.calls.widgetCalls.filter((call) => call === 'close').length, closeCallsBefore + 1, '第一次 Esc 不隐藏小窗')
 
   await click(buttonOf('切号'), '再开确认条')
   await pressEscape()
   assert.equal(bridge.calls.switchCancelCalls.length, cancelsBefore + 1, '确认条阶段无会话可取消')
-  assert.equal(host.querySelector('[data-qw-agy-flow]'), null, 'Esc 关闭确认条')
+  assert.ok(host.querySelector('[data-qw-agy-flow]') === null, 'Esc 关闭确认条')
   assert.equal(bridge.calls.widgetCalls.filter((call) => call === 'close').length, closeCallsBefore + 1, '仍不隐藏小窗')
   await pressEscape()
   assert.equal(bridge.calls.widgetCalls.filter((call) => call === 'close').length, closeCallsBefore + 2, '流关闭后再 Esc 才隐藏小窗')
@@ -564,7 +564,7 @@ try {
   assert.ok(dsCredits.textContent.includes('账户余额'), '余额标签展示')
   assert.ok(dsCredits.textContent.includes('¥25.00'), '余额数值展示')
   assert.ok(dsCredits.querySelector('small')?.textContent.includes('充值 ¥20.00 · 赠金 ¥5.00'), '充值/赠金明细 small 行')
-  assert.equal(host.querySelector('[data-qw-danger]'), null, '无窗口数据不触发告警条')
+  assert.ok(host.querySelector('[data-qw-danger]') === null, '无窗口数据不触发告警条')
   assert.ok(host.querySelector('.qw-pill.is-ok')?.textContent.includes('1 账号'), '顶栏绿色状态胶囊')
   await unmount()
   console.log('PASS DeepSeek 仅余额账号渲染与零误告警')
@@ -577,7 +577,7 @@ try {
   await mount(QuotaWidgetApp)
   await settle()
   assert.match(host.querySelector('.quota-matrix-wrap').textContent, /暂无额度数据/)
-  assert.equal(host.querySelector('.quota-matrix-track'), null)
+  assert.ok(host.querySelector('.quota-matrix-track') === null, "host.querySelector('.quota-matrix-track') 应为 null")
   assert.doesNotMatch(host.querySelector('.quota-matrix-wrap').textContent, /0%/)
   await unmount()
 
@@ -594,7 +594,7 @@ try {
   assert.equal(host.querySelectorAll('.qw-card').length, 1, '筛选后仅剩 Codex 卡')
   bridge.seedAccounts([claudeOnly()])
   await act(async () => bridge.broadcastSubscriptions())
-  assert.equal(host.querySelector('.qw-filters'), null, '仅剩一家厂商时筛选条隐藏')
+  assert.ok(host.querySelector('.qw-filters') === null, '仅剩一家厂商时筛选条隐藏')
   assert.equal(host.querySelectorAll('.qw-card').length, 1, '筛选自动复位到「全部」，列表不卡死空窗')
   assert.ok([...host.querySelectorAll('.qw-card')].some((card) => card.textContent.includes('Claude')), '复位后展示的是 Claude 卡')
 
@@ -654,8 +654,8 @@ try {
   assert.ok(railBtn, '极窄轨渲染小窗快捷按钮')
   assert.ok(railBtn.className.includes('rail-widget-btn'), '极窄轨按钮样式类')
   assert.equal(railBtn.getAttribute('aria-pressed'), 'false', '初始未开小窗')
-  assert.equal(railBtn.querySelector('.rail-widget-dot'), null, 'fixture 最高只到二档偏低 → 不亮红点')
-  assert.equal(host.querySelector('button[aria-label="订阅"] .rail-badge'), null, '二档偏低不挂「订阅」数字角标')
+  assert.ok(railBtn.querySelector('.rail-widget-dot') === null, 'fixture 最高只到二档偏低 → 不亮红点')
+  assert.ok(host.querySelector('button[aria-label="订阅"] .rail-badge') === null, '二档偏低不挂「订阅」数字角标')
 
   const toggleCallsBefore = bridge.calls.widgetCalls.length
   await click(railBtn, '极窄轨小窗按钮')
@@ -683,7 +683,7 @@ try {
   await act(async () => bridge.emitAppNavigate('usage'))
   await settle()
   assert.ok(host.querySelector('.us-controls'), 'app:navigate(usage) 仍可导航到用量页')
-  assert.equal(host.querySelector('[data-subscription-panel]'), null, '用量页不再内嵌订阅面板')
+  assert.ok(host.querySelector('[data-subscription-panel]') === null, '用量页不再内嵌订阅面板')
   assert.ok([...host.querySelectorAll('.us-controls > button')].every((node) => !node.className.includes('us-widget-btn')), '.us-controls 刷新按钮顺序不受影响')
 
   await act(async () => ui.palette.open())
@@ -706,14 +706,14 @@ try {
   api.subscriptions.list = () => new Promise((resolve, reject) => { resolveList = resolve; rejectList = reject })
   await mount(QuotaWidgetApp)
   assert.ok(host.querySelector('[data-qw-loading]'), '读取未返回前渲染加载态')
-  assert.equal(host.querySelector('[data-qw-empty]'), null, '加载态不得提前伪装空态')
+  assert.ok(host.querySelector('[data-qw-empty]') === null, '加载态不得提前伪装空态')
   assert.ok(host.querySelector('.qw-pill.is-muted')?.textContent.includes('读取中'), '加载态顶栏显示「读取中」而非 0 账号')
 
   await act(async () => rejectList(new Error('accounts storage locked')))
   await settle()
   assert.ok(host.querySelector('[data-qw-error]'), '首读失败进入错误态')
   assert.ok(host.querySelector('[data-qw-error]').textContent.includes('accounts storage locked'), '错误态透出真实原因')
-  assert.equal(host.querySelector('.qw-pill.is-ok'), null, '首读失败不得显示 0 账号')
+  assert.ok(host.querySelector('.qw-pill.is-ok') === null, '首读失败不得显示 0 账号')
 
   api.subscriptions.list = async () => [
     makeAccount({
@@ -753,7 +753,7 @@ try {
   await click(buttonOf('重试', host.querySelector('[data-qw-error]')), '错误态点击重试')
   await settle()
 
-  assert.equal(host.querySelector('[data-qw-error]'), null, '重试成功后错误态收起')
+  assert.ok(host.querySelector('[data-qw-error]') === null, '重试成功后错误态收起')
   assert.equal(host.querySelectorAll('.qw-card').length, 3, '重试后加载 3 张真实账号卡')
   const longCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('主力工作空间'))
   assert.ok(longCard, '长名称账号卡存在')

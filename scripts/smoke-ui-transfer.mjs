@@ -403,7 +403,7 @@ await click(app.querySelector('.title-edit'))
 assert.ok(app.querySelector('.title-edit-input'))
 await renderAutoRelay(autoSecond, [resolvedAutoFirst, autoSecond])
 assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', 'automatic relay must preserve the drawer after family identity resolves')
-assert.equal(app.querySelector('.title-edit-input'), null, 'switching stages must cancel renaming even within a family')
+assert.ok(app.querySelector('.title-edit-input') === null, 'switching stages must cancel renaming even within a family')
 
 // 5. Real BoardView DOM: right-clicking root card shows 转接指定队长…, right-clicking worker sub-card hides it
 const nowTs = Date.now()

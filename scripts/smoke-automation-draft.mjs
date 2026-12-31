@@ -219,7 +219,7 @@ console.log('[2] 预演入口与只读面板：零 IPC、零可写控件、免�
 
   assert.equal(panel.querySelectorAll('input, textarea, select').length, 0, '预演面板零可写控件（无任意 patch 通路）')
   assert.equal(panel.querySelectorAll('button').length, 2, '预演面板只有返回编辑与确认保存两个动作')
-  assert.equal(host.querySelector('.ad-kind-switch'), null, '预演模式收起类型切换')
+  assert.ok(host.querySelector('.ad-kind-switch') === null, '预演模式收起类型切换')
   assert.deepEqual(ipcCalls, [], '预演全程 automations.* 零 IPC（不触引擎 / 不 dryRun / 不读仓库账号）')
 
   await click(host.querySelector('[data-automation-draft-back]'), '返回编辑')

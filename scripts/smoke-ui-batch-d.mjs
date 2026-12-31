@@ -259,7 +259,7 @@ try {
   bridge.setDefaultSummary(sevenDay)
   await mount(SubscriptionsView); await settle()
   // 顶部常驻红横幅已彻底移除
-  assert.equal(host.querySelector('[data-subscription-danger]'), null, '不再渲染顶部常驻红横幅')
+  assert.ok(host.querySelector('[data-subscription-danger]') === null, '不再渲染顶部常驻红横幅')
   assert.equal(host.textContent.includes('危险：'), false, '危险线横幅文案不复存在')
   // 剩余电量条四档色阶 + 同侧双标
   const winByRem = (rem) => [...host.querySelectorAll('.us-sub-win')].find((win) => win.querySelector('.us-sub-rem')?.textContent.includes(`剩余 ${rem}%`))
@@ -328,7 +328,7 @@ try {
   assert.equal(tierInput('第一档剩余阈值').value, '50', '恢复默认后一档 50')
   assert.equal(tierInput('第二档剩余阈值').value, '25', '恢复默认后二档 25')
   assert.equal(tierInput('第三档剩余阈值').value, '5', '恢复默认后三档 5')
-  assert.equal(pop.querySelector('[role="alert"]'), null, '恢复默认后错误提示消失')
+  assert.ok(pop.querySelector('[role="alert"]') === null, '恢复默认后错误提示消失')
   // 每档独立开关：关闭再打开第三档
   await click(pop.querySelector('input[aria-label="启用第三档预警"]'), '关闭第三档')
   assert.ok(pop.querySelector('.us-tier-row.is-off'), '关闭档位的行淡化')
@@ -340,7 +340,7 @@ try {
   assert.equal(saveBtn.disabled, false, '合法修改后保存可用')
   await click(saveBtn, '保存三档配置')
   await settle()
-  assert.equal(host.querySelector('[data-alert-tiers-popover]'), null, '保存后浮层关闭')
+  assert.ok(host.querySelector('[data-alert-tiers-popover]') === null, '保存后浮层关闭')
   assert.equal(alertTiersSaves.length, 1, 'setAlertTiers 恰好调用一次')
   assert.deepEqual(alertTiersSaves[0], { tier1: { enabled: true, remainingPercent: 60 }, tier2: { enabled: true, remainingPercent: 30 }, tier3: { enabled: true, remainingPercent: 10 } }, '保存 60/30/10 三档配置')
   assert.ok(toasts.some((item) => item.kind === 'success' && item.text.includes('余量预警档位已保存')), '保存成功轻提示')
@@ -349,7 +349,7 @@ try {
   await click(host.querySelector('[data-alert-tiers-trigger]'), '再次展开')
   assert.ok(host.querySelector('[data-alert-tiers-popover]'), '浮层再次展开')
   await pressDocumentEscape()
-  assert.equal(host.querySelector('[data-alert-tiers-popover]'), null, 'Esc 关闭配置浮层')
+  assert.ok(host.querySelector('[data-alert-tiers-popover]') === null, 'Esc 关闭配置浮层')
 
   await click(button('OAuth 登录 / 导入'))
   const modal = host.querySelector('[role="dialog"][aria-label="接入订阅账号"]') ?? host.querySelector('.us-sub-oauth-btns')?.closest('[role="dialog"]')
@@ -375,8 +375,8 @@ try {
   const subNav = host.querySelector('button[aria-label="订阅"]')
   const usageNav = host.querySelector('button[aria-label="用量"]')
   assert.ok(subNav, '左侧栏渲染独立「订阅」一级 Tab')
-  assert.equal(subNav?.querySelector('.rail-badge'), null, '仅二档偏低（剩余 15%）不挂红数字角标')
-  assert.equal(usageNav?.querySelector('.rail-badge'), null, '「用量」Tab 不再承载订阅告警角标')
+  assert.ok(subNav?.querySelector('.rail-badge') === null, '仅二档偏低（剩余 15%）不挂红数字角标')
+  assert.ok(usageNav?.querySelector('.rail-badge') === null, '「用量」Tab 不再承载订阅告警角标')
   api.subscriptions.list = async () => subAccounts
   await act(async () => subscriptionUpdated({ accounts: subAccounts, threshold: 80, alerts: [] }))
   assert.equal(subNav?.querySelector('.rail-badge')?.textContent, '1', '剩余 4%（三档告急）账号出现 → 角标显示 1')
@@ -390,7 +390,7 @@ try {
       { accountId: 'a3', accountLabel: 'Codex 工作号', provider: 'codex', level: 'tier3', thresholdRemainingPercent: 5, window: { id: 'w3', label: '5 小时限额', usedPercent: 96, remainingPercent: 4 } }
     ]
   }))
-  assert.equal(subNav?.querySelector('.rail-badge'), null, '账号清空后角标熄灭')
+  assert.ok(subNav?.querySelector('.rail-badge') === null, '账号清空后角标熄灭')
   assert.equal(notifications.length, 3, '三档各发一条桌面通知')
   assert.ok(notifications.some((item) => item.title.includes('订阅余量提醒（≤50%）') && item.body.includes('Kimi 工作号（kimi）5 小时限额 剩余 30%（已用 70%） · 2 小时后重置')), '一档：提醒标题 + 剩余/已用/重置正文')
   assert.ok(notifications.some((item) => item.title.includes('订阅余量偏低（≤25%）') && item.body.includes('剩余 15%（已用 85%）')), '二档：偏低标题 + 正文')

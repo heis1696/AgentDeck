@@ -337,14 +337,14 @@ try {
 
   // Esc 关闭并把焦点归还触发器
   await pressEscape()
-  assert.equal(host.querySelector('[data-runtime-diag-popover]'), null, '按 Esc 关闭诊断浮层')
-  assert.equal(document.activeElement, trigger, 'Esc 关闭后焦点归还运行檐触发器')
+  assert.ok(host.querySelector('[data-runtime-diag-popover]') === null, '按 Esc 关闭诊断浮层')
+  assert.ok(document.activeElement === trigger, 'Esc 关闭后焦点归还运行檐触发器')
 
   // 再次点击打开，外部 mousedown 关闭
   await click(trigger)
   assert.ok(host.querySelector('[data-runtime-diag-popover]'), '再次点击展开浮层')
   await mouseDownOutside()
-  assert.equal(host.querySelector('[data-runtime-diag-popover]'), null, '点击外部关闭浮层')
+  assert.ok(host.querySelector('[data-runtime-diag-popover]') === null, '点击外部关闭浮层')
   await unmount()
 
   /* --------------------------------- 3. 后台等待门禁（post-turn vs in-turn / orphaned） */
@@ -530,7 +530,7 @@ try {
   assert.ok(jumpBtn, '阻塞对象指向子单时显示「查看阻塞子单」按钮')
   await click(jumpBtn)
   assert.deepEqual(focusCalls, ['child-run'], '点击跳转按钮调用 handleFocusNode(targetId)')
-  assert.equal(host.querySelector('[data-runtime-diag-popover]'), null, '点击跳转后自动关闭浮层')
+  assert.ok(host.querySelector('[data-runtime-diag-popover]') === null, '点击跳转后自动关闭浮层')
   api.tasks.runtimeDiagnostics = savedDiagFn
   await unmount()
 
@@ -639,7 +639,7 @@ try {
   const tab2 = host.querySelector('.tab[data-tab-id="board-plain"]')
   assert.ok((tab1.getAttribute('title') ?? '').includes('修复 Worktree 合并并发竞态 — 等待后端进程收口：agy 回复文本已输出'), '页签 title 附带实时阶段与详情')
   assert.equal(tab1.querySelector('.tab-stage-sub')?.textContent, '等后端收口', '有 runtimeStatus 页签渲染紧凑阶段简标')
-  assert.equal(tab2.querySelector('.tab-stage-sub'), null, '无 runtimeStatus 页签不额外插入简标')
+  assert.ok(tab2.querySelector('.tab-stage-sub') === null, '无 runtimeStatus 页签不额外插入简标')
 
   // 键盘导航验证
   await act(async () => {
@@ -818,7 +818,7 @@ try {
   assert.match(title(), /阶段108/)
   await emit(() => send('full', { ...restarted, status: 'done', runtimeStatus: undefined }))
   await emit(() => push(restarted, 109, { runId: restarted.runId }))
-  assert.equal(tab().querySelector('.tab-stage-sub'), null)
+  assert.ok(tab().querySelector('.tab-stage-sub') === null, "tab().querySelector('.tab-stage-sub') 应为 null")
   selected = hidden.id
   await render(createElement(CatalogProbe))
   await emit(() => { void catalog.refresh() })

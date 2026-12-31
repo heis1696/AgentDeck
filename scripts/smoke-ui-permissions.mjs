@@ -283,7 +283,7 @@ try {
   assert.equal(host.querySelector('.permission-id').textContent, 'broker-42', 'Reentry restores authoritative pending request')
   pending.set('A', [])
   await fire('A', { ...first, resolution: 'expired' })
-  assert.equal(host.querySelector('.permission-banner'), null)
+  assert.ok(host.querySelector('.permission-banner') === null, "host.querySelector('.permission-banner') 应为 null")
   assert(host.querySelector('[data-notice]').textContent.includes('超时'), 'Expiration is reported')
 
   // ---- D. answer decision: per-id collection, choice/nonempty validation & cross-approval input reset ----
@@ -371,10 +371,10 @@ try {
   assert.equal(host.querySelector('.permission-id').textContent, 'queue-b', 'Multiple requests advance without dropping the next one')
   response = async () => { pending.set('queue', []); return { ok: true } }
   await click('Allow')
-  assert.equal(host.querySelector('.permission-banner'), null)
+  assert.ok(host.querySelector('.permission-banner') === null, "host.querySelector('.permission-banner') 应为 null")
   // Late unresolved push for already-answered queuedA must not resurrect it
   await fire('queue', queuedA)
-  assert.equal(host.querySelector('.permission-banner'), null, 'Late unresolved push cannot resurrect already-answered approval')
+  assert.ok(host.querySelector('.permission-banner') === null, 'Late unresolved push cannot resurrect already-answered approval')
 
   // Replacement race with same brokerId but new requestToken
   pending.set('replaced', [queuedA])
@@ -387,18 +387,18 @@ try {
   await fire('replaced', newer)
   await act(async () => { settle({ ok: false, error: 'Old generation rejected' }) })
   assert(host.querySelector('.permission-banner'), 'Old same-broker answer cannot clear its replacement')
-  assert.equal(host.querySelector('[data-error]'), null, 'Old same-broker answer does not attach an error to a new request')
+  assert.ok(host.querySelector('[data-error]') === null, 'Old same-broker answer does not attach an error to a new request')
   response = async () => { pending.set('replaced', []); return { ok: false, error: 'Already handled elsewhere' } }
   await click('Allow')
-  assert.equal(host.querySelector('.permission-banner'), null)
-  assert.equal(host.querySelector('[data-error]'), null, 'Authoritative empty snapshot clears a retired reply error')
+  assert.ok(host.querySelector('.permission-banner') === null, "host.querySelector('.permission-banner') 应为 null")
+  assert.ok(host.querySelector('[data-error]') === null, 'Authoritative empty snapshot clears a retired reply error')
 
   // ---- H. Raw-id-only payload rejected + Legacy preload without snapshots ----
   pending.set('raw-only', [{ requestId: 99, requestToken: 'tok-99', toolName: 'Bash', reason: 'bad', riskLevel: 'high', options: [allowOpt()] }])
   await render('raw-only')
-  assert.equal(host.querySelector('.permission-banner'), null, 'Snapshot missing brokerId is ignored')
+  assert.ok(host.querySelector('.permission-banner') === null, 'Snapshot missing brokerId is ignored')
   await fire('raw-only', { requestId: 99, requestToken: 'tok-99', toolName: 'Bash', reason: 'bad', riskLevel: 'high', options: [allowOpt()] })
-  assert.equal(host.querySelector('.permission-banner'), null, 'Live push missing brokerId is ignored')
+  assert.ok(host.querySelector('.permission-banner') === null, 'Live push missing brokerId is ignored')
 
   const snapshotApi = window.agentdeck.tasks.pendingPermissions
   delete window.agentdeck.tasks.pendingPermissions
@@ -407,7 +407,7 @@ try {
   assert(host.querySelector('.permission-banner'), 'Old preload without snapshots still receives live approvals')
   response = async () => ({ ok: true })
   await click('Allow')
-  assert.equal(host.querySelector('.permission-banner'), null, 'Live approvals work without the optional snapshot API')
+  assert.ok(host.querySelector('.permission-banner') === null, 'Live approvals work without the optional snapshot API')
   // Also verify two live concurrent approvals coexist without snapshot API
   await fire('legacy', queuedB)
   const queuedC = request('queue-c', [allowOpt('Allow', 'Allow')])

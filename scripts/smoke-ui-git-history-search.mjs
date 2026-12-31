@@ -116,7 +116,7 @@ try {
   await input(field('提交者'), '小明')
   await act(async () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
   assert.equal(filter().getAttribute('aria-expanded'), 'false')
-  assert.equal(document.querySelector('[role=dialog]'), null)
+  assert.ok(document.querySelector('[role=dialog]') === null, "document.querySelector('[role=dialog]') 应为 null")
   ok('Esc 关闭并丢弃草稿')
 
   const scoped = await requestAfter(() => input(find('select[aria-label="提交范围"]'), 'all'))
@@ -162,7 +162,7 @@ try {
   assert.equal(reset.searchMode, 'content')
   for (const key of ['regex', 'caseSensitive', 'since', 'until', 'committer']) assert.ok(!(key in reset), key)
   assert.equal(filter().textContent, '筛选')
-  assert.equal(document.querySelector('.gw-filter-chip'), null)
+  assert.ok(document.querySelector('.gw-filter-chip') === null, "document.querySelector('.gw-filter-chip') 应为 null")
   ok('切换模式排除大小写，重置全部筛选')
 
   console.log(`Git 历史搜索 UI 冒烟通过 ${passed} 组`)

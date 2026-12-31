@@ -143,7 +143,7 @@ await act(async () => {
   }))
 })
 assert.equal(renderedTurns().length, 30, '切任务后窗口重置回 30')
-assert.equal(logHost.querySelector('.chat-search-bar'), null, 'search closes on task change')
+assert.ok(logHost.querySelector('.chat-search-bar') === null, 'search closes on task change')
 const worklogAfterSwitch = logHost.querySelector('.worklog')
 assert.equal(worklogAfterSwitch.querySelectorAll('.log-line').length, 52, '切任务后 worklog 折叠状态重置（showAll 不跨任务继承）')
 

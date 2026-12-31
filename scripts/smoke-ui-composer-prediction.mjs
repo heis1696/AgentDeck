@@ -266,7 +266,7 @@ try {
   await resolve(local)
   assert.equal(candidate(), null)
   assert.equal(await key('Escape'), true)
-  assert.equal(document.querySelector('.chat-composer [role="listbox"]'), null)
+  assert.ok(document.querySelector('.chat-composer [role="listbox"]') === null, `document.querySelector('.chat-composer [role="listbox"]') 应为 null`)
   await click(button('文件'))
   await render({ rootRunId: 'file-menu-run' })
   assert.equal(requests.length, 5)

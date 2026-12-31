@@ -409,7 +409,7 @@ try {
   await settle()
   assert.ok(calls.close.includes(unmountLateValue.id), '卸载后的迟到预览仍被 close')
   assert.equal(new Set(calls.close).size, calls.close.length, 'close 全程不重复')
-  assert.equal(document.querySelector('.relay-discussion'), null, '面板已卸载')
+  assert.ok(document.querySelector('.relay-discussion') === null, '面板已卸载')
 
   console.log(`smoke-ui-relay-discussion: ${calls.preview.length} previews / ${calls.ask.length} asks / ${calls.promote.length} promotes / ${calls.close.length} closes / policy ${calls.policy.length} — all passed`)
 } catch (error) {

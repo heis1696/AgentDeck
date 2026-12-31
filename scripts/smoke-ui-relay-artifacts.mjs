@@ -398,8 +398,8 @@ try {
   // 4a. 截图卡片：imagePath 绝不直接放进 img/a，只展示为纯文本
   const shotCard = host.querySelector('[data-artifact-id="shot-1"]')
   assert.ok(shotCard.textContent.includes('C:\\secret\\unsafe\\export-dialog.png'), '以纯文本展示 imagePath')
-  assert.equal(shotCard.querySelector('img'), null, '未拉取 detail 前不渲染 img')
-  assert.equal(shotCard.querySelector('a'), null, '绝不生成可点击外链')
+  assert.ok(shotCard.querySelector('img') === null, '未拉取 detail 前不渲染 img')
+  assert.ok(shotCard.querySelector('a') === null, '绝不生成可点击外链')
 
   let detailStage = 'untrusted'
   const slowDetail = deferred()
@@ -431,7 +431,7 @@ try {
   assert.deepEqual(plain(detailCalls.at(-1)), {
     taskId: 'task-root-1', stageTaskId: 'stage-3', artifactId: 'shot-1', version: 'shot1'
   })
-  assert.equal(shotCard.querySelector('img'), null, '不可信 svg+xml data URI 必须被拦截')
+  assert.ok(shotCard.querySelector('img') === null, '不可信 svg+xml data URI 必须被拦截')
   assert.ok(shotCard.textContent.includes('已拦截不可信图片内容'), '提示已拦截不可信图片')
   assert.equal(host.querySelectorAll('script, iframe, a[href]').length, 0, 'detail 文本中的 HTML/外链绝不变成真实 DOM 标签')
   assert.ok(shotCard.querySelector('pre').textContent.includes('<script>alert(1)</script>'), '原始文本原样安全显示')
@@ -627,7 +627,7 @@ try {
   assert.ok(!testCardV2.textContent.includes('已本地保存'), '旧版批注不得冒充当前新版批注')
   const reportCardV2 = host.querySelector('[data-artifact-id="report-1"][data-artifact-version="rep2"]')
   assert.ok(reportCardV2, 'report-1 已更新至 rep2')
-  assert.equal(reportCardV2.querySelector('textarea'), null, 'report-1 旧版未保存草稿不自动套用或展开新版')
+  assert.ok(reportCardV2.querySelector('textarea') === null, 'report-1 旧版未保存草稿不自动套用或展开新版')
   await click(buttonByText('批注', reportCardV2), '打开 report-1 新版批注检查草稿')
   assert.equal(reportCardV2.querySelector('textarea').value, '', 'report-1@rep2 草稿必须为空')
 
@@ -640,8 +640,8 @@ try {
   // 点击「定位当前成果（版本 88ab111）」仅聚焦新卡片，不填充草稿、不发送、不批准
   const locateBtn = buttonByText('定位当前成果（版本 88ab111）', staleSection)
   await click(locateBtn, '从旧版批注定位当前成果')
-  assert.equal(document.activeElement, testCardV2, '定位按钮将焦点移到新版卡片')
-  assert.equal(testCardV2.querySelector('textarea'), null, '定位不自动填写或打开提交')
+  assert.ok(document.activeElement === testCardV2, '定位按钮将焦点移到新版卡片')
+  assert.ok(testCardV2.querySelector('textarea') === null, '定位不自动填写或打开提交')
 
   // ---- 7. 切换 stageTaskId 与卸载后，迟到 artifacts/annotate 回调不可写回 ----
   const slowStage2 = deferred()

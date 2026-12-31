@@ -39,7 +39,7 @@ const render = (task, expected) => {
   const page = new JSDOM(renderToStaticMarkup(createElement(GitSummary, { task })))
   const pane = page.window.document.querySelector('.git-pane')
   assert.equal(pane.dataset.snapshotState, expected)
-  if (expected !== 'available' && expected !== 'historical') assert.equal(pane.querySelector('.diff-file'), null, 'stale/failed snapshots must not render old diff')
+  if (expected !== 'available' && expected !== 'historical') assert.ok(pane.querySelector('.diff-file') === null, 'stale/failed snapshots must not render old diff')
   if (expected !== 'clean' && expected !== 'available') assert(!pane.textContent.includes('无改动'))
   const text = pane.textContent
   page.window.close()

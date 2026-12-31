@@ -201,7 +201,7 @@ try {
   await mount(RuntimeView)
   assert(host.textContent.includes('运行时检测失败'), '首探失败显示错误态')
   assert(host.textContent.includes('probe unavailable'), '错误原因可见')
-  assert.equal(host.querySelector('.runtime-kpi'), null, '没有成功快照时不得出现 0 计数')
+  assert.ok(host.querySelector('.runtime-kpi') === null, '没有成功快照时不得出现 0 计数')
   assert(button('检测可用性') || button('重试'), '错误态带重试入口')
 
   // 后端探测成功、Agent 目录仍失败：两者各自结算，未知计数显示 — 而不是 0
@@ -218,7 +218,7 @@ try {
   api.agents.list = async () => agents
   await click(button('检测可用性'), '刷新')
   assert.deepEqual([...host.querySelectorAll('.runtime-kpi')].map((node) => node.textContent), ['1', '1', String(agents.length)])
-  assert.equal(host.querySelector('.probe-fail'), null, 'Agent 目录恢复后不再提示')
+  assert.ok(host.querySelector('.probe-fail') === null, 'Agent 目录恢复后不再提示')
 
   // 刷新失败：保留上次成功快照，不归零
   api.runtimes.snapshot = async () => { throw new Error('probe flaked') }
@@ -232,7 +232,7 @@ try {
   api.runtimes.snapshot = async () => []
   await click(button('检测可用性'), '空列表')
   assert(host.textContent.includes('没有可检测的后端'), '探测成功但无后端走空态')
-  assert.equal(host.querySelector('.runtime-kpi'), null, '空态不渲染 KPI')
+  assert.ok(host.querySelector('.runtime-kpi') === null, '空态不渲染 KPI')
   await unmount()
   console.log('PASS RuntimeView：首探失败/部分失败/陈旧保留/空态四态分离')
 
@@ -262,7 +262,7 @@ const realSettingsGet = api.settings.get
   assert.deepEqual(settingsEvents.map((event) => event.kind), ['save', 'probe'], '检测必须先保存再探测')
   assert.equal(settingsEvents[0].patch.zcodePath, 'D:\\ZCode\\zcode.cjs', '保存的是当前草稿')
   assert(pathsCard.querySelector('[data-paths-probe]').textContent.includes('可用'), '探测结果可见')
-  assert.equal(pathsCard.querySelector('[data-paths-dirty]'), null, '保存成功后脏值提示消失')
+  assert.ok(pathsCard.querySelector('[data-paths-dirty]') === null, '保存成功后脏值提示消失')
   assert(pathsCard.querySelector('[data-paths-saved]'), '保存成功有确认反馈')
 
   // 保存失败：草稿保留、错误可见、检测被拦下
@@ -283,7 +283,7 @@ const realSettingsGet = api.settings.get
   const before = settingsEvents.filter((event) => event.kind === 'save').length
   await clickTwice(saveBtn, '连点保存')
   assert.equal(settingsEvents.filter((event) => event.kind === 'save').length, before + 1, '连点保存只写一次')
-  assert.equal(pathsCard.querySelector('[data-paths-error]'), null, '重试成功后错误消失')
+  assert.ok(pathsCard.querySelector('[data-paths-error]') === null, '重试成功后错误消失')
 
   // 其它设置写入失败必须被捕获：不能出现未处理 rejection
   api.settings.set = async () => { throw new Error('settings store blocked') }
@@ -333,7 +333,7 @@ const realSettingsGet = api.settings.get
   assert.deepEqual(updateEvents.map((event) => event.kind), ['save', 'check'], '恢复默认源也必须先保存再检查')
   assert.equal(updateEvents[0].patch.updateFeedUrl, '', '空地址保存为默认更新源')
   assert.equal((await realSettingsGet()).updateFeedUrl, '', '默认更新源已保存')
-  assert.equal(card(1).querySelector('[data-feed-error]'), null, '合法更新源不应触发保存错误')
+  assert.ok(card(1).querySelector('[data-feed-error]') === null, '合法更新源不应触发保存错误')
 
   checkedSnapshot = { ...baseState, available: { renderer: '0.23.0' } }
   await click(checkBtn, '检查更新（有新版）')
@@ -437,7 +437,7 @@ const realSettingsGet = api.settings.get
   assert(confirmDialog.textContent.includes('每日摘要'), '确认框指名要删除的对象')
   await click(button('取消', confirmDialog), '取消删除')
   assert.equal(removed.length, 0, '取消删除不发起 IPC')
-  assert.equal(confirmHost.querySelector('.confirm-dialog'), null, '取消后确认框关闭')
+  assert.ok(confirmHost.querySelector('.confirm-dialog') === null, '取消后确认框关闭')
 
   await click(deleteBtn, '再次删除')
   await click(confirmHost.querySelector('.confirm-dialog .btn.danger'), '确认删除')
@@ -502,7 +502,7 @@ const realSettingsGet = api.settings.get
   await click(raceCheck, '检查返回失败快照')
   assert(host.querySelector('[data-update-check-error]').textContent.includes('manifest 验签失败'), '失败快照按错误处理并说明原因')
   assert(host.querySelector('[data-update-error]'), '状态区也标注失败')
-  assert.equal(host.querySelector('[data-update-none]'), null, '失败快照不得渲染成「没有更新」')
+  assert.ok(host.querySelector('[data-update-none]') === null, '失败快照不得渲染成「没有更新」')
   assert.equal(raceApply.disabled, true, '失败快照携带旧 available 时也不得应用')
   assert.equal(lastToast('error').text.includes('检查更新失败'), true, '失败快照产生错误提示')
   assert.equal(toasts.slice(toastMark).some((item) => item.kind === 'success' && item.text.includes('已开始更新')), false, '失败检查不产生假「已开始更新」')
@@ -537,11 +537,11 @@ const realSettingsGet = api.settings.get
   await click(broadcastCheck, 'IPC 拒绝时丢弃旧检查结论')
   assert.equal(broadcastApply.disabled, true, '检查抛错后旧 available 不得继续应用')
   assert(host.querySelector('[data-update-check-error]')?.textContent.includes('update IPC unavailable'), 'IPC 错误在面板中保留')
-  assert.equal(host.querySelector('[data-update-none]'), null, 'IPC 错误不显示无更新结论')
+  assert.ok(host.querySelector('[data-update-none]') === null, 'IPC 错误不显示无更新结论')
   api.updates.check = async () => availableState
   await click(broadcastCheck, '检查恢复')
   assert.equal(broadcastApply.disabled, false, '重新检查成功后可应用')
-  assert.equal(host.querySelector('[data-update-check-error]'), null, '成功检查清除错误')
+  assert.ok(host.querySelector('[data-update-check-error]') === null, '成功检查清除错误')
   await unmount()
   console.log('PASS UpdatePanel：跨窗口保存缓存、检查拒绝后禁用旧结果、恢复后可应用')
 
@@ -585,7 +585,7 @@ const realSettingsGet = api.settings.get
   // 干净路径下连点检测：只发一次探测
   await click(raceSave, '保存到干净状态')
   await settle()
-  assert.equal(racePathsCard.querySelector('[data-paths-dirty]'), null, '保存后回到干净状态')
+  assert.ok(racePathsCard.querySelector('[data-paths-dirty]') === null, '保存后回到干净状态')
   const probesBefore = probes.length
   await clickTwice(raceProbe, '干净路径连点检测')
   await settle()
@@ -803,7 +803,7 @@ const realSettingsGet = api.settings.get
   assert(host.querySelector('[data-pnode="agent"].st-dead'), '回放跳过态执行者节点虚线截断')
   assert(host.querySelector('.ad-pipe-line.is-dead'), '回放跳过态下游连线虚线截断')
   await click(button('返回当前实时态', host.querySelector('[data-replay-banner]')), '退出回放')
-  assert.equal(host.querySelector('[data-replay-banner]'), null, '退出回放后恢复实时态')
+  assert.ok(host.querySelector('[data-replay-banner]') === null, '退出回放后恢复实时态')
 
   await click(host.querySelector('[data-dry-run-btn]'), '点击预演下一次')
   await settle()
@@ -826,7 +826,7 @@ const realSettingsGet = api.settings.get
   await click(host.querySelector('[data-open-runs-drawer]'), '打开运行记录抽屉')
   assert(host.querySelector('.ad-drawer')?.textContent.includes('发现硬编码色值'), '运行记录抽屉展示完整记录')
   await pressEscape()
-  assert.equal(host.querySelector('.ad-drawer'), null, 'Escape 关闭抽屉')
+  assert.ok(host.querySelector('.ad-drawer') === null, 'Escape 关闭抽屉')
 
   await click(host.querySelector('[data-open-all-playbooks]'), '打开全部剧本抽屉')
   assert(host.querySelector('.ad-drawer')?.textContent.includes('重构前 3 视角脑内会诊'), '剧本库抽屉展示全部剧本')

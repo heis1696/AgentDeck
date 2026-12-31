@@ -116,7 +116,7 @@ const head = host.querySelector('.bg-wait-head').textContent
 assert.ok(head.includes('等待后台任务回调'))
 assert.ok(head.includes('2 个在跑'))
 assert.match(host.querySelector('.bg-wait-elapsed').textContent, /已等待 1m\d+s/)
-assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, '活跃等待态不触发静默预警')
+assert.ok(host.querySelector('.bg-wait-banner.is-stale') === null, '活跃等待态不触发静默预警')
 const items = [...host.querySelectorAll('.bg-wait-item')]
 assert.equal(items.length, 2)
 assert.equal(items[0].querySelector('.bg-wait-kind').textContent, 'bash')
@@ -138,7 +138,7 @@ assert.match(staleBanner.querySelector('.bg-wait-stale-note').textContent, /持�
 
 // 3b) staleWarnMs 覆写：8 分钟静默但阈值 10 分钟 → 不预警
 await render(createElement(BackgroundWaitBanner, { wait: wait({ lastActivityAt: NOW - STALE_MS }), staleWarnMs: 10 * 60_000 }))
-assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, 'staleWarnMs 覆写生效')
+assert.ok(host.querySelector('.bg-wait-banner.is-stale') === null, 'staleWarnMs 覆写生效')
 
 // 3c) M4 progress='stalled' 投影：即使 silentMs < staleWarnMs，监测器停滞信号也立即激活 .is-stale 提醒
 await render(createElement(BackgroundWaitBanner, { wait: wait({ progress: 'stalled', lastActivityAt: NOW - 10_000 }), staleWarnMs: 10 * 60_000 }))
@@ -159,7 +159,7 @@ assert.equal(completions, 1, '禁用态点击不触发回调')
 // 5) canCompleteNow: false → 隐藏跳过按钮
 await render(createElement(BackgroundWaitBanner, { wait: wait({ canCompleteNow: false }), onCompleteNow: () => { completions += 1 } }))
 assert.equal(buttonByText('跳过等待并按当前回复完成'), undefined)
-assert.equal(host.querySelector('.bg-wait-actions'), null)
+assert.ok(host.querySelector('.bg-wait-actions') === null, "host.querySelector('.bg-wait-actions') 应为 null")
 
 // 6) 清单最多 5 条，超出折叠「+N 个」
 const manyTasks = Array.from({ length: 7 }, (_, i) => bgTask({ taskId: `bg-${i}`, label: `后台任务 ${i}`, kind: i % 2 ? 'subagent' : 'bash', command: undefined }))
@@ -211,13 +211,13 @@ await render(createElement(BackgroundWaitBanner, {
 }))
 const inTurnBanner = host.querySelector('.bg-wait-banner.is-in-turn')
 assert.ok(inTurnBanner, '态 A 渲染 .is-in-turn')
-assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, '态 A 不触发 .is-stale 静默预警')
+assert.ok(host.querySelector('.bg-wait-banner.is-stale') === null, '态 A 不触发 .is-stale 静默预警')
 assert.ok(inTurnBanner.textContent.includes('工具执行中 · 关联后台任务运行中'), '态 A 标题正确')
 assert.ok(inTurnBanner.textContent.includes('回合结束后可操作跳过'), '态 A 副提示正确')
 assert.match(inTurnBanner.querySelector('.bg-wait-elapsed').textContent, /已观测 42s/)
 assert.equal(inTurnBanner.querySelector('.bg-wait-liveness.is-alive')?.textContent, '存活')
 assert.equal(inTurnBanner.querySelector('.bg-wait-bytes')?.textContent, '12.4 KB')
-assert.equal(host.querySelector('.bg-wait-actions'), null, '态 A 严禁渲染 .bg-wait-actions 跳过按钮')
+assert.ok(host.querySelector('.bg-wait-actions') === null, '态 A 严禁渲染 .bg-wait-actions 跳过按钮')
 assert.equal(inTurnClicks, 0)
 
 // 10) 态 C：phase === 'orphaned', canCompleteNow: false + fileClue（存活未知与文件线索分离 + 人工处置按钮）
@@ -244,7 +244,7 @@ await render(createElement(BackgroundWaitBanner, {
 }))
 const orphanBanner = host.querySelector('.bg-wait-banner.is-orphaned')
 assert.ok(orphanBanner, '态 C 渲染 .is-orphaned')
-assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, '态 C 不触发 .is-stale')
+assert.ok(host.querySelector('.bg-wait-banner.is-stale') === null, '态 C 不触发 .is-stale')
 assert.ok(orphanBanner.textContent.includes('重启后失管 · 后台任务状态未知'))
 assert.ok(orphanBanner.textContent.includes('1 个失管'))
 const unknownPill = orphanBanner.querySelector('.bg-wait-liveness.is-unknown')
@@ -277,7 +277,7 @@ await render(createElement(BackgroundWaitBanner, {
   onCompleteNow: () => {}
 }))
 assert.ok(host.querySelector('.bg-wait-clue').textContent.includes('文件不存在或不可读'), '文件不存在时显示不可读提示')
-assert.equal(host.querySelector('.bg-wait-clue-tail'), null, '文件不存在时不渲染 tailPreview')
+assert.ok(host.querySelector('.bg-wait-clue-tail') === null, '文件不存在时不渲染 tailPreview')
 
 // 11) 非 running（如 status: 'failed'）的 WorkerPane：带 phase: 'orphaned' 展示横幅，带 post-turn 绝不展示横幅
 await unmount()
@@ -313,7 +313,7 @@ const failedPostTurnTask = {
   backgroundWait: wait({ phase: 'post-turn', canCompleteNow: true })
 }
 await render(createElement(WorkerPane, { taskId: failedPostTurnTask.id, tasks: [failedPostTurnTask], onOpen: () => {} }))
-assert.equal(host.querySelector('.worker-pane .bg-wait-banner'), null, '非 running 的 WorkerPane 带普通 post-turn 时绝不展示横幅')
+assert.ok(host.querySelector('.worker-pane .bg-wait-banner') === null, '非 running 的 WorkerPane 带普通 post-turn 时绝不展示横幅')
 
 // 11b) readOnly 会议视图即使任务带 phase: 'orphaned' 也绝不展示横幅
 await unmount()
@@ -324,7 +324,7 @@ await render(createElement(WorkerPane, {
   readOnly: true,
   execution: { runId: 'run-1', turnId: 'turn-1' }
 }))
-assert.equal(host.querySelector('.worker-pane .bg-wait-banner'), null, 'readOnly 会议视图绝不展示后台等待横幅')
+assert.ok(host.querySelector('.worker-pane .bg-wait-banner') === null, 'readOnly 会议视图绝不展示后台等待横幅')
 
 // 12) TurnTimeline 真实 JSX 渲染：回合内折叠 monitor + 回合外 detachedMonitors（含窗口截断隔离与文件线索分离）
 await unmount()
@@ -433,7 +433,7 @@ assert.ok(
   [...host.querySelectorAll('#turn-0 .monitor-group')].every((el) => Boolean(el.closest('.worklog'))),
   '严禁出现游离在 .worklog 之外、排在消息后的回合内 .monitor-group'
 )
-assert.equal(host.querySelector('#turn-1 .monitor-group'), null, '续聊回合 #2 不含迟到或重启对账监测记录')
+assert.ok(host.querySelector('#turn-1 .monitor-group') === null, '续聊回合 #2 不含迟到或重启对账监测记录')
 
 const detachedStrip = host.querySelector('.monitor-detached-strip')
 assert.ok(detachedStrip, '渲染回合外独立区 .monitor-detached-strip')
@@ -588,8 +588,8 @@ await render(createElement(TurnTimeline, {
   logRef: { current: null },
   onScroll: () => {}
 }))
-assert.equal(host.querySelector('.monitor-detached-strip'), null, 'running 异步收尾零误弹 detached-strip')
-assert.equal(host.querySelector('.turn-process-fold'), null, 'running 异步收尾不套外层折叠')
+assert.ok(host.querySelector('.monitor-detached-strip') === null, 'running 异步收尾零误弹 detached-strip')
+assert.ok(host.querySelector('.turn-process-fold') === null, 'running 异步收尾不套外层折叠')
 const liveTailWorklog = host.querySelector('#turn-0 .worklog')
 assert.ok(liveTailWorklog && liveTailWorklog.hasAttribute('open'), 'running 同回合异步收尾 worklog 实时展开')
 assert.ok(liveTailWorklog.querySelector('.tool-chip.is-monitor.is-live')?.textContent.includes('后台任务 1'), '存活监测芯片带 .is-live')
@@ -629,8 +629,8 @@ await render(createElement(TurnTimeline, {
   logRef: { current: null },
   onScroll: () => {}
 }))
-assert.equal(host.querySelector('.monitor-detached-strip'), null, 'done 后零误弹 detached-strip')
-assert.equal(host.querySelector('#turn-0 .turn-process-fold'), null, '仅 1 个 work 块 + 1 条最终回复时不套无意义外层 .turn-process-fold')
+assert.ok(host.querySelector('.monitor-detached-strip') === null, 'done 后零误弹 detached-strip')
+assert.ok(host.querySelector('#turn-0 .turn-process-fold') === null, '仅 1 个 work 块 + 1 条最终回复时不套无意义外层 .turn-process-fold')
 const foldedTailWorklog = host.querySelector('#turn-0 .worklog')
 const foldedTailFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
 assert.ok(foldedTailWorklog && foldedTailFinal, 'done 后直接以单个 .worklog 渲染在最终回复上方')
@@ -703,7 +703,7 @@ await render(createElement(TurnTimeline, {
   logRef: { current: null },
   onScroll: () => {}
 }))
-assert.equal(host.querySelector('.monitor-detached-strip'), null)
+assert.ok(host.querySelector('.monitor-detached-strip') === null, "host.querySelector('.monitor-detached-strip') 应为 null")
 const dualFold = host.querySelector('#turn-0 .turn-process-fold')
 const dualFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
 assert.ok(dualFold && dualFinal, '双 work 块 done 后套外层 .turn-process-fold 位于 final 正上方')
@@ -714,7 +714,7 @@ assert.ok(
   && dualFold.querySelector('summary').textContent.includes('1 次调用')
   && dualFold.querySelector('summary').textContent.includes('建工作树 1')
 )
-assert.equal(host.querySelector('#turn-0 .worklog'), null, '外层折叠态不挂载内层 .worklog')
+assert.ok(host.querySelector('#turn-0 .worklog') === null, '外层折叠态不挂载内层 .worklog')
 await click(dualFold.querySelector('summary'))
 assert.equal(dualFold.hasAttribute('open'), true)
 const dualWorklogs = [...dualFold.querySelectorAll('.turn-process-fold-body > details.worklog')]
@@ -793,7 +793,7 @@ const renderMultiProc = (taskPatch) => render(createElement(TurnTimeline, {
 }))
 
 await renderMultiProc({ status: 'running' })
-assert.equal(host.querySelector('.turn-process-fold'), null, 'running 时单回合多过程无外层 .turn-process-fold，平铺展开')
+assert.ok(host.querySelector('.turn-process-fold') === null, 'running 时单回合多过程无外层 .turn-process-fold，平铺展开')
 assert.ok(host.textContent.includes('中间1：先读取源码定位问题。'))
 assert.ok(host.textContent.includes('中间2：定位完成，开始修改并运行后台验证。'))
 assert.ok(host.querySelector('.turn-action .delegate-card'), 'running 时协作卡直接展开')
@@ -803,7 +803,7 @@ const singleFold = host.querySelector('#turn-0 .turn-process-fold')
 const singleFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
 assert.ok(singleFold && singleFinal, 'done 时单回合多过程收拢为唯一外层 .turn-process-fold')
 assert.equal(singleFold.hasAttribute('open'), false, '外层折叠默认关闭')
-assert.equal(host.querySelector('#turn-0 .turn-process-fold-body'), null, '折叠态不挂载 .turn-process-fold-body')
+assert.ok(host.querySelector('#turn-0 .turn-process-fold-body') === null, '折叠态不挂载 .turn-process-fold-body')
 assert.equal(host.querySelectorAll('#turn-0 .worklog').length, 0, '折叠态主画布零内层 .worklog')
 assert.equal(host.querySelectorAll('#turn-0 .bubble.agent').length, 1, '折叠态主画布仅露最后一条汇报消息')
 assert.equal(host.querySelectorAll('#turn-0 > .bubble.agent').length, 1, '主画布直接子级仅保留最后一条汇报消息')
@@ -843,12 +843,12 @@ await renderMultiProc({
   status: 'done',
   pendingQuestion: { questionId: 'q-1', status: 'pending', questions: [{ question: '选方案', options: ['A', 'B'] }] }
 })
-assert.equal(host.querySelector('.turn-process-fold'), null, 'pendingQuestion=pending 时不提前折叠')
+assert.ok(host.querySelector('.turn-process-fold') === null, 'pendingQuestion=pending 时不提前折叠')
 assert.ok(host.querySelector('.turn-action .delegate-card'), 'pendingQuestion=pending 时保留平铺过程项')
 
 // 守卫：failed 失败态不强制折叠中间过程
 await renderMultiProc({ status: 'failed' })
-assert.equal(host.querySelector('.turn-process-fold'), null, 'failed 失败态不强制折叠中间过程')
+assert.ok(host.querySelector('.turn-process-fold') === null, 'failed 失败态不强制折叠中间过程')
 assert.ok(host.textContent.includes('中间1：先读取源码定位问题。'))
 
 // 守卫：无中间回复且最多 1 段 work + 结构化协议卡片时，不套外层 .turn-process-fold，直接外露协议卡片
@@ -872,7 +872,7 @@ await render(createElement(TurnTimeline, {
   logRef: { current: null },
   onScroll: () => {}
 }))
-assert.equal(host.querySelector('.turn-process-fold'), null, '单 work + action + final 不套外层 .turn-process-fold')
+assert.ok(host.querySelector('.turn-process-fold') === null, '单 work + action + final 不套外层 .turn-process-fold')
 assert.ok(host.querySelector('#turn-0 .worklog'), '保留内层折叠 .worklog')
 assert.ok(host.querySelector('#turn-0 .continue-card')?.textContent.includes('阶段 2 简报'), '外露 .continue-card 供直接阅读')
 
@@ -920,8 +920,8 @@ assert.equal(mrFold.hasAttribute('open'), false, '多轮外层折叠默认收起
 assert.ok(mrFold.querySelector('summary').textContent.includes('共 3 轮'), 'summary 显示共 3 轮')
 assert.ok(mrFinal.textContent.includes('全部重构完成'), '主画布直接展示最后一轮最终汇报')
 assert.ok(mrFinal.querySelector('.bubble-usage')?.textContent.includes('690 tokens'), '多轮组合并统计全部 turn.usage')
-assert.equal(host.querySelector('#turn-1'), null, '未展开时 DOM 中零隐藏子轮 #turn-1（不干扰 activeNav）')
-assert.equal(host.querySelector('#turn-2'), null, '未展开时 DOM 中零隐藏子轮 #turn-2')
+assert.ok(host.querySelector('#turn-1') === null, '未展开时 DOM 中零隐藏子轮 #turn-1（不干扰 activeNav）')
+assert.ok(host.querySelector('#turn-2') === null, '未展开时 DOM 中零隐藏子轮 #turn-2')
 
 // TurnMinimap 点击第 2 轮自动展开并挂载 #turn-1、触发 onNavigate(1)
 const minimapItems = host.querySelectorAll('.chat-minimap-item')
@@ -942,7 +942,7 @@ assert.deepEqual(multiRoundNavCalls, [1], '子轮就位后回调 onNavigate(1)')
 // 手动关闭不被锁定 + 页内搜索 gotoMatch 跳入子轮同样自动展开
 await click(mrFold.querySelector('summary'))
 assert.equal(mrFold.hasAttribute('open'), false, '导航自动展开后仍允许用户手动收起')
-assert.equal(host.querySelector('#turn-1'), null, '手动收起后子轮再次卸载')
+assert.ok(host.querySelector('#turn-1') === null, '手动收起后子轮再次卸载')
 await click(host.querySelector('.chat-search-trigger'))
 const mrSearchInput = host.querySelector('.chat-search-bar input')
 await act(async () => {
@@ -983,7 +983,7 @@ const renderTail = (events, status = 'done', props = {}) => render(createElement
 }))
 for (const status of ['running', 'queued', 'failed', 'cancelled']) {
   await renderTail(tailEvents, status)
-  assert.equal(host.querySelector('.turn-process-fold'), null)
+  assert.ok(host.querySelector('.turn-process-fold') === null, "host.querySelector('.turn-process-fold') 应为 null")
   assert.ok(host.querySelector('#turn-3 .delegate-card'))
 }
 await renderTail(tailEvents)
@@ -1002,14 +1002,14 @@ assert.equal(host.textContent.split('全部重构完成').length, 2, '展开后�
 await click(tailFold.querySelector('summary'))
 const emptyTail = [...tailEvents, { seq: 17, ts: NOW, kind: 'final', text: '  ' }]
 await renderTail(emptyTail)
-assert.equal(host.querySelector('.turn-process-fold'), tailFold)
+assert.ok(host.querySelector('.turn-process-fold') === tailFold, "host.querySelector('.turn-process-fold') 应为 tailFold")
 assert.equal(tailFold.open, false, '手动折叠后空终态不得重开')
 await unmount()
 await renderTail(emptyTail, 'running', { snapshotOnly: true, snapshotStatus: 'done' })
 assert.ok(host.querySelector('.turn-process-fold:not([open]) + .bubble.agent.is-final'))
-assert.equal(host.querySelector('.turn-rewind-inline'), null)
+assert.ok(host.querySelector('.turn-rewind-inline') === null, "host.querySelector('.turn-rewind-inline') 应为 null")
 await renderTail(emptyTail, 'done', { snapshotOnly: true, snapshotStatus: 'running' })
-assert.equal(host.querySelector('.turn-process-fold'), null)
+assert.ok(host.querySelector('.turn-process-fold') === null, "host.querySelector('.turn-process-fold') 应为 null")
 
 const directTail = [
   { seq: 1, ts: NOW, kind: 'user', text: '验证' },
@@ -1018,13 +1018,13 @@ const directTail = [
   { seq: 4, ts: NOW, kind: 'tool', text: '迟到工作' }
 ]
 await renderTail(directTail)
-assert.equal(host.querySelector('.turn-process-fold'), null)
+assert.ok(host.querySelector('.turn-process-fold') === null, "host.querySelector('.turn-process-fold') 应为 null")
 assert.equal(host.querySelectorAll('.worklog').length, 1)
 assert.ok(host.querySelector('#turn-1 .delegate-card'))
 assert.ok(host.querySelector('.worklog:not([open])').compareDocumentPosition(host.querySelector('.is-final')) & window.Node.DOCUMENT_POSITION_FOLLOWING)
 await renderTail([directTail[0], { ...directTail[1], kind: 'text' }, ...directTail.slice(2)])
 assert.ok(host.querySelector('.turn-action + .worklog + .bubble.agent.is-final'))
-assert.equal(host.querySelector('.streaming'), null)
+assert.ok(host.querySelector('.streaming') === null, "host.querySelector('.streaming') 应为 null")
 await renderTail([...directTail, { seq: 5, ts: NOW, kind: 'user', text: '另一个问题' }, { seq: 6, ts: NOW, kind: 'tool', text: '新工作' }])
 assert.equal(host.querySelectorAll('.turn').length, 2)
 assert.match(host.querySelector('#turn-2').textContent, /新工作/)
@@ -1197,7 +1197,7 @@ assert.ok(history && !history.open)
 await click(history.querySelector('summary'))
 assert.ok(history.open && history.textContent.includes('Reconnecting'), '仍能展开查看重连原文')
 await showRetry([...live, cli(5, 'error', 'Reconnecting... 2/5', 'old')])
-assert.equal(host.querySelector('.log-line.error'), null, '旧运行的迟到错误不能点亮当前提示')
+assert.ok(host.querySelector('.log-line.error') === null, '旧运行的迟到错误不能点亮当前提示')
 const second = [...live, cli(5, 'error', 'Reconnecting... 3/5')]
 await showRetry(second)
 assert.match(host.querySelector('.log-line.error').textContent, /3\/5/)
@@ -1216,7 +1216,7 @@ const requeued = [...waiting, { seq: 3, ts: NOW + 3, kind: 'status', text: '⟳ 
 await showRetry(requeued, { status: 'queued', runId: undefined })
 assert.match(host.querySelector('.sys-note').textContent, /⟳ 自动重试/)
 await showRetry([...requeued, cli(4, 'user', 'p', 'new'), cli(5, 'text', '继续', 'new')], { runId: 'new' })
-assert.equal(host.querySelector('.sys-note'), null)
+assert.ok(host.querySelector('.sys-note') === null, "host.querySelector('.sys-note') 应为 null")
 assert.match(host.textContent, /退避/, '退避日志仍可查')
 
 await act(async () => { reactRoot.unmount() })

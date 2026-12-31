@@ -413,11 +413,7 @@ try {
   })
   assert.ok(noticeEl()?.textContent.includes('v0.53.0'), 'has-more 时由全局更新通知展示新目标版本 v0.53.0')
   assert.ok(settingsBadge(), 'has-more 时设置角标点亮')
-  assert.equal(
-    host.querySelector('aside.rail-sidebar button[aria-label="看板"] .rail-badge'),
-    null,
-    '既有看板徽章逻辑不被设置更新标识干扰'
-  )
+  assert.ok(host.querySelector('aside.rail-sidebar button[aria-label="看板"] .rail-badge') === null, '既有看板徽章逻辑不被设置更新标识干扰')
   assert.equal(
     toasts.some((item) => item.text.includes('检测到还有新版本可更新，请前往')),
     false,

@@ -491,7 +491,7 @@ const patch = { file: 'a.txt', scope: 'unstaged', diff: '@@ -1,2 +1,2 @@\n-old\n
   assert.equal(query('.gw-diff-scroll').scrollTop, 0, '切换文件复位滚动')
   // '/' 聚焦查找框保持可用
   await key(window, '/')
-  assert.equal(document.activeElement, query('input[aria-label=查找差异]'))
+  assert.ok(document.activeElement === query('input[aria-label=查找差异]'), "document.activeElement 应为 query('input[aria-label=查找差异]')")
   // Alt+↓ 依次跳到下一处改动
   await key(window, 'ArrowDown', { altKey: true })
   assert.match(query('[data-current=true]').textContent, /@@ -1,2/)

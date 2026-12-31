@@ -26,7 +26,7 @@ async function smoke() {
     try {
       page.window.matchMedia = () => { throw new Error('小窗不应启动 splash 播放逻辑') }
       for (const script of page.window.document.querySelectorAll('script:not([src])')) page.window.eval(script.textContent)
-      assert.equal(page.window.document.querySelector('#splash'), null)
+      assert.ok(page.window.document.querySelector('#splash') === null, "page.window.document.querySelector('#splash') 应为 null")
       assert.ok(page.window.document.documentElement.classList.contains(`is-${mode}`))
     } finally {
       page.window.close()
@@ -126,7 +126,7 @@ async function smoke() {
   const customOnly = question('无选项提问', false, [])
 
   await act(async () => { await import(pathToFileURL(outfile).href) })
-  assert.equal(document.querySelector('#splash'), null)
+  assert.ok(document.querySelector('#splash') === null, "document.querySelector('#splash') 应为 null")
   assert.match(find('.edge-quota').textContent, /配额 —/)
   const bootLists = listCalls
   await act(async () => initial.reject(new Error('snapshot read failed')))

@@ -244,18 +244,18 @@ try {
   assert.ok(host.querySelector('.us-sub-empty.is-loading'), '首读挂起期间显示加载态')
   assert.equal(host.textContent.includes('暂未接入订阅账号'), false, '加载中不得伪装成未接入空态')
   const tabQuotaDuringLoad = host.querySelector('[role="tab"][aria-selected="true"]')
-  assert.equal(tabQuotaDuringLoad?.querySelector('.us-sub-tab-count'), null, '首读完成前 Tab 不得显示 0 计数')
+  assert.ok(tabQuotaDuringLoad?.querySelector('.us-sub-tab-count') === null, '首读完成前 Tab 不得显示 0 计数')
 
   await act(async () => rejectInitialList(new Error('subscription store failed')))
   await settle()
   assert.ok(host.querySelector('.us-sub-empty.is-error'), '首读失败渲染错误态')
   assert.ok(host.querySelector('.us-sub-empty.is-error').textContent.includes('subscription store failed'), '错误态透出失败信息')
-  assert.equal(tabQuotaDuringLoad?.querySelector('.us-sub-tab-count'), null, '首读失败后 Tab 仍不显示 0')
+  assert.ok(tabQuotaDuringLoad?.querySelector('.us-sub-tab-count') === null, '首读失败后 Tab 仍不显示 0')
 
   listMode = 'ok'
   await click(button('重试', host.querySelector('.us-sub-empty.is-error')), '点击首读重试')
   await settle()
-  assert.equal(host.querySelector('.us-sub-empty.is-error'), null, '重试成功后错误态消失')
+  assert.ok(host.querySelector('.us-sub-empty.is-error') === null, '重试成功后错误态消失')
   assert.equal(host.querySelector('[role="tab"][aria-selected="true"] .us-sub-tab-count')?.textContent, '6', '加载成功后 Tab 展示真实账号数 6')
 
   // 已加载后若再次 reload 失败（点击「全部收起」再刷或触发 retryLoad 不适用，这里验证 stale 逻辑通过先设 error 再触发 remove 失败后不适用——直接测试账号更新）
@@ -395,7 +395,7 @@ try {
   await mount(UsageView)
   await settle()
   assert.ok(host.querySelector('.us-hero') && host.querySelector('.us-chart'), 'UsageView Hero 与图表正常渲染')
-  assert.equal(host.querySelector('[data-subscription-panel]'), null, 'UsageView 不被订阅面板入侵')
+  assert.ok(host.querySelector('[data-subscription-panel]') === null, 'UsageView 不被订阅面板入侵')
   await unmount()
 
   const usageCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/usage.css'), 'utf8')

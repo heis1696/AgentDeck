@@ -135,7 +135,7 @@ try {
   assert.deepEqual([...panel().querySelectorAll('.worker-tune-field small')].map((n) => n.textContent),
     ['名称', '岗位', '系统提示词', '备注', '思考强度'])
   assert(panel().textContent.includes(prompt))
-  assert.equal(panel().querySelector('img,b'), null)
+  assert.ok(panel().querySelector('img,b') === null, "panel().querySelector('img,b') 应为 null")
   assert(![...host.querySelectorAll('.tm-name')].some((n) => n.textContent === '新名称'))
   assert.equal(calls.length, 0)
 

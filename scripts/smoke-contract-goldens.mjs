@@ -176,7 +176,7 @@ async function checkPermissions() {
       if (test.invalidate) {
         await act(async () => broker.invalidateTask(taskId))
         assert.equal(published.at(-1).resolution, 'invalidated', test.name)
-        assert.equal(container.querySelector('button'), null, test.name)
+        assert.ok(container.querySelector('button') === null, test.name)
         assert.equal(broker.resolve({ brokerId, requestToken, decision: { decision: 'allow', optionId: 'one' } }).ok, false)
       } else {
         const button = container.querySelector(`[data-option-id="${test.click}"]`)
@@ -189,7 +189,7 @@ async function checkPermissions() {
       }
       assert.deepEqual(await answer, test.decision, test.name)
       assert.deepEqual(broker.pendingFor(taskId), [], test.name)
-      assert.equal(container.querySelector('button'), null, test.name)
+      assert.ok(container.querySelector('button') === null, test.name)
     }
   } finally {
     broker.shutdown()

@@ -338,7 +338,7 @@ try {
   })
   await settle()
   assert.equal(tabs[1].getAttribute('aria-selected'), 'true', 'ArrowRight 切换到阶段')
-  assert.equal(document.activeElement, tabs[1], 'ArrowRight 同步移动焦点')
+  assert.ok(document.activeElement === tabs[1], 'ArrowRight 同步移动焦点')
   assert.equal(calls.preview.at(-1).checkpointId, 'cp-stage-3', '切到阶段后加载阶段检查点预览')
 
   await act(async () => {
@@ -347,7 +347,7 @@ try {
   })
   await settle()
   assert.equal(tabs[2].getAttribute('aria-selected'), 'true', 'End 切换到队员成果')
-  assert.equal(document.activeElement, tabs[2])
+  assert.ok(document.activeElement === tabs[2], 'document.activeElement 应为 tabs[2]')
   assert.equal(calls.preview.at(-1).checkpointId, 'cp-worker-7')
 
   await act(async () => {
@@ -476,7 +476,7 @@ try {
     host.querySelector('.checkpoints-panel').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await sleep(0)
   })
-  assert.equal(host.querySelector('.checkpoints-confirm'), null, 'Escape 关闭确认')
+  assert.ok(host.querySelector('.checkpoints-confirm') === null, 'Escape 关闭确认')
   assert.equal(calls.apply.length, applyBeforeFork, 'Escape 取消不得调用 apply')
 
   await click(buttonByText('从检查点分叉'), '再次点从检查点分叉')

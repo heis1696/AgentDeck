@@ -189,7 +189,7 @@ assert.equal(barBtn().querySelector('.dispatch-fact-tag').textContent, '调度',
 assert.equal(barBtn().querySelector('.dispatch-fact-head').textContent, '已建单 3 · 建单失败 1')
 assert.equal(barBtn().querySelector('.dispatch-fact-sub').textContent, '· 未受理 1', '副句前带「· 」')
 assert.equal(barBtn().querySelector('.dispatch-fact-caret').textContent, '›', '箭头字符')
-assert.equal(host.querySelector('.dispatch-fact-body'), null, '折叠态不挂载 .dispatch-fact-body')
+assert.ok(host.querySelector('.dispatch-fact-body') === null, '折叠态不挂载 .dispatch-fact-body')
 
 await click(barBtn())
 assert.equal(rootEl().classList.contains('is-open'), true, '点击后加 is-open')
@@ -224,7 +224,7 @@ assert.ok(body.textContent.includes('另有 3 条记录已归档'), 'recordsPrun
 await click(barBtn())
 assert.equal(rootEl().classList.contains('is-open'), false)
 assert.equal(barBtn().getAttribute('aria-expanded'), 'false')
-assert.equal(host.querySelector('.dispatch-fact-body'), null)
+assert.ok(host.querySelector('.dispatch-fact-body') === null, "host.querySelector('.dispatch-fact-body') 应为 null")
 
 console.log('1b) 历史交付分节按 counts.created === 0 条件显示（断言 e 端到端 & 断言 f）：')
 // 断言 e 端到端：经 summarizeDispatchSpan 真实聚合出的已建单跨度（带 detail.history）展开后同样不显示「最近一批交付」

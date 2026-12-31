@@ -190,7 +190,7 @@ try {
   await settle()
   assert.equal(matrixRows().length, 4, '重试成功后矩阵列出 2 个技能 + 2 个 MCP')
   assert(host.textContent.includes('C:\\Workspace\\Shared'), '页头显示共享目录快链')
-  assert.equal(host.querySelector('[data-ext-writes-blocked]'), null, '目录已知后不再阻断写入')
+  assert.ok(host.querySelector('[data-ext-writes-blocked]') === null, '目录已知后不再阻断写入')
   assert(host.textContent.includes('1 未纳管') === false && host.textContent.includes('2 未纳管'), '扫描按钮徽标显示 2 项未纳管资产')
 
   /* ------------------------------------------ 2. 陈旧快照横幅保留旧数据 + 重试恢复 */
@@ -207,8 +207,8 @@ try {
   api.mcp.list = async () => ({ servers: mcpList })
   await click(button('重试', host.querySelector('[data-stale="skills"]')), '陈旧横幅重试')
   await settle()
-  assert.equal(host.querySelector('[data-stale="skills"]'), null, '重试后技能陈旧横幅消失')
-  assert.equal(host.querySelector('[data-stale="mcp"]'), null, '重试后 MCP 陈旧横幅消失')
+  assert.ok(host.querySelector('[data-stale="skills"]') === null, '重试后技能陈旧横幅消失')
+  assert.ok(host.querySelector('[data-stale="mcp"]') === null, '重试后 MCP 陈旧横幅消失')
 
   /* ------------------------------------------ 3. 矩阵 6 后端同步切换 + 列头批量重同步 + Agent 按需挂载 */
   console.log('[3] 矩阵状态符号 / 单元格切换 / 列头批量重同步 / Agent 按需挂载')
@@ -364,7 +364,7 @@ try {
   await click(button('一键纳管选中项 (2)', scanDrawer), '提交批量纳管')
   await settle()
   assert.equal(importedLocalPayload?.length, 2, 'importLocal 收到 2 项选中未纳管资产')
-  assert.equal(host.querySelector('[data-scan-drawer]'), null, '纳管全部成功后抽屉关闭')
+  assert.ok(host.querySelector('[data-scan-drawer]') === null, '纳管全部成功后抽屉关闭')
   assert.equal(matrixRows().length, 8, '纳管后矩阵刷新到 8 行')
 
   /* ------------------------------------------ 7. 右侧源码/配置抽屉 + MCP 探测 + JSON 导入 */
@@ -396,7 +396,7 @@ try {
   assert(delConfirm, 'ConfirmHost 弹出危险删除确认')
   await click(delConfirm, '确认删除技能')
   await settle()
-  assert.equal(host.querySelector('[data-inspector-drawer]'), null, '删除后抽屉关闭')
+  assert.ok(host.querySelector('[data-inspector-drawer]') === null, '删除后抽屉关闭')
   assert.equal(matrixRows().length, 7, '删除后矩阵少 1 行')
 
   // MCP 抽屉 + 连通性探测
@@ -423,7 +423,7 @@ try {
   await setInput(jsonModal.querySelector('textarea'), '{"mcpServers":{"sqlite-local":{"command":"uvx","args":["mcp-server-sqlite"]}}}')
   await click(button('解析并导入', jsonModal), '提交 MCP JSON 导入')
   await settle()
-  assert.equal(host.querySelector('[data-mcp-json-modal]'), null, 'JSON 导入成功后关闭弹窗')
+  assert.ok(host.querySelector('[data-mcp-json-modal]') === null, 'JSON 导入成功后关闭弹窗')
   assert.equal(matrixRows().length, 8, 'JSON 导入后矩阵新增 sqlite-local')
 
   /* ------------------------------------------ 8. 扩展源抽屉 */

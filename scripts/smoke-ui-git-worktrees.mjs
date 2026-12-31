@@ -163,7 +163,7 @@ try {
   await click(button('游离检出'))
   assert.equal(button('游离检出').getAttribute('aria-pressed'), 'true')
   await click(button('收起'))
-  assert.equal(host.querySelector('form'), null)
+  assert.ok(host.querySelector('form') === null, "host.querySelector('form') 应为 null")
   check('手动目录、绝对路径校验、分支过滤与折叠')
 
   let finish
@@ -201,7 +201,7 @@ try {
   const unsupported = { ...legacy, worktrees: async () => ({ ok: false, code: 'unsupported', error: 'unsupported' }) }
   await render(h(Repository, { ...repoProps, api: unsupported }))
   await click(button('工作树5'))
-  assert.equal(host.querySelector('.gw-wt-dialog'), null)
+  assert.ok(host.querySelector('.gw-wt-dialog') === null, "host.querySelector('.gw-wt-dialog') 应为 null")
   assert.doesNotMatch(host.querySelector('.gw-topbar').textContent, /工作树/)
   check('仓库入口、加载后计数与服务未就绪降级')
   console.log('工作树 UI 冒烟通过，共 ' + passed + ' 组')

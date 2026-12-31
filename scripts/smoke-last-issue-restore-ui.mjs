@@ -815,7 +815,7 @@ try {
 
   // 点击行 → 打开该 Issue，浮窗保留给剩余候选（降为单条卡片）；被点的行移除后焦点接到剩余卡片的按钮
   await act(async () => rowsG[1].focus())
-  assert.equal(document.activeElement, rowsG[1], '点击前行按钮持有焦点')
+  assert.ok(document.activeElement === rowsG[1], '点击前行按钮持有焦点')
   await click(rowsG[1], '点击 t_g1 行')
   await settle()
   assert.equal(ui.getState().view, 'detail')
