@@ -6,7 +6,7 @@ import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../../shared/consult'
 import { buildTaskLookup, resolveFamilyId, type FamilyMeetingLike } from '../../shared/family'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../../shared/inner-council'
-import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
+import { deriveWorkspaceKeySync, isLeaderLikeAgent, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import type { Task } from '../../shared/types'
 import { ruleMatchesRole } from '../../shared/workspace-rules'
@@ -116,7 +116,7 @@ export class HostContext {
       ? resolveConsultTargets(me, team, { subs, explicitOnly: explicitConsultantsOnly })
       : []
     const isLeader = !isCouncil && !isConsult && !isBorrowReadonly && !office && !isInvestigation && canResume
-      && (subs.length > 0 || (!!task.agentId && (!me || (!!me.role && /队长|领队|captain|leader/i.test(me.role)))))
+      && (subs.length > 0 || (!!task.agentId && (!me || isLeaderLikeAgent(me))))
     const roleKind: HostRoleKind = isCouncil
       ? 'council'
       : isConsult
@@ -165,7 +165,7 @@ export class HostContext {
       : []
     const canBorrow = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && canResume && this.ports.opts().borrowEnabled !== false && (this.ports.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
     const isCaptainSession = !isWorker && !isCouncil && !isConsult && !office && !isInvestigation && !isBorrowReadonly && canResume
-      && (subs.length > 0 || (!!me?.role && /队长|领队|captain|leader/i.test(me.role)))
+      && (subs.length > 0 || isLeaderLikeAgent(me))
     const activeRules = (this.ports.peekTaskScope(task.id)?.workspaceRules ?? []).filter((r) =>
       ruleMatchesRole(r.target, roleKind, { isCaptain: isCaptainSession })
     )

@@ -156,14 +156,16 @@ export interface RosterAgentLike {
   mutedPrototypes?: ReadonlyArray<string>
   /** 公共队员标记：true 时自动进入每位队长的有效队员清单（去重），无需逐个队长添加 */
   isPublic?: boolean
+  /** 显式队长标记：true 时无需分配专属队员或填写队长头衔即认定为队长，自动纳入所有公共队员 */
+  isLeader?: boolean
 }
 
 /**
- * 队长判据（咨询名单、咨询受理、会议主持、公共队员并入共用这一处）：
- * 定位含队长/领队字样，或名下已有队员。
+ * 队长判据（咨询名单、咨询受理、会议主持、公共队员并入、运行期队长识别共用这一处）：
+ * 显式标记为队长（isLeader=true），或定位含队长/领队字样，或名下已有队员。
  */
-export function isLeaderLikeAgent(agent: { role?: string; subordinates?: ReadonlyArray<string> } | undefined): boolean {
-  return (!!agent?.role && /队长|领队|captain|leader/i.test(agent.role)) || (agent?.subordinates?.length ?? 0) > 0
+export function isLeaderLikeAgent(agent: { role?: string; subordinates?: ReadonlyArray<string>; isLeader?: boolean } | undefined): boolean {
+  return agent?.isLeader === true || (!!agent?.role && /队长|领队|captain|leader/i.test(agent.role)) || (agent?.subordinates?.length ?? 0) > 0
 }
 
 /**

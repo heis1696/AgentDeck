@@ -28,7 +28,7 @@ import type { TaskExpectation, TaskStore } from '../store'
 import { sanitizeChildPrompt } from '../delegate/protocol'
 import { MAX_DEPTH, MAX_TOTAL_ROUNDS } from '../delegate/limits'
 import type { AgentLike, DelegateCall, InvestigateCall } from '../collab-types'
-import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
+import { deriveWorkspaceKeySync, isLeaderLikeAgent, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { buildChildPrompt, investigationTaskPrompt } from '../prompts'
 import { isForeignWorktree, probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
 import { runCondition, runIdentity, type RunClaim } from './identity'
@@ -458,7 +458,7 @@ export class ChildSpawner {
         ? (isMcpTask ? '；只能调用 agentdeck_consult_captain 咨询，不能被派活' : '；只能 <consult> 咨询，不能被派活')
         : '，不能被派活'
       const why = elsewhere
-        ? `在团队里但不是你的队员（${(elsewhere.subordinates?.length ?? 0) > 0 ? '它是队长' : '它不归你管'}${consultHint}）`
+        ? `在团队里但不是你的队员（${isLeaderLikeAgent(elsewhere) ? '它是队长' : '它不归你管'}${consultHint}）`
         : '不在你的队员名单里'
       guardedNote(`⚠ 未找到可驱使的队员 "${call.to}"（${why}；你的队员：${rosterText}），跳过`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, call)

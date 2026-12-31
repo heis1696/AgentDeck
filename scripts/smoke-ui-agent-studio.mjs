@@ -4,7 +4,8 @@
 //       内嵌锻造师打磨回填与修订历史回滚、系统内置角色视图裁剪、删除级联清理引用、
 //       预置队员页签（角标 / 添加 / 整队重置 / 旧 preload 兼容）、
 //       公共队员 isPublic（开关 / 公共·自动芯片 / 名片与拓扑标签 / 副本不继承）、
-//       仅头衔队长的领队口径一致（徽标 / KPI / 筛选按有效名单；右栏「同为队员」含公共·自动）。
+//       仅头衔队长的领队口径一致（徽标 / KPI / 筛选按有效名单；右栏「同为队员」含公共·自动）、
+//       显式标记队长 isLeader（04 卡开关实时联动 / 名片与 KPI·筛选同口径 / 左栏空态 / 副本不继承 / 系统引擎不渲染）。
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -916,6 +917,107 @@ try {
   assert(leaderPillOff.textContent.includes('(0)'), '去掉公共标记后领队计数回落到 0')
   await click(leaderPillOff)
   assert.equal(teamCards13().length, 0, '去掉公共标记后领队筛选筛不到它')
+
+  // 14. 显式标记队长 isLeader：工作台开关实时联动 / 名片与 KPI·筛选同口径 / 左栏空态 / 副本不继承 / 系统引擎不渲染
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  currentAgents = seedAgents().map((a) => (a.id === 'ag_advisor' ? { ...a, isPublic: true } : a))
+  currentGroups = []
+  localStorage.removeItem('agentdeck:agent-list-preferences:v1')
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+
+  // 开关实时联动：普通定位且无显式队员的 Codex 开启「标记为队长」后，公共队员立即并入左栏 / 预览条 / 拓扑
+  const teamCards14 = () => [...host.querySelectorAll('.tm-section:first-of-type .tm-card')]
+  const workerCard14 = teamCards14().find((c) => c.querySelector('.tm-name')?.textContent === 'Codex')
+  assert(workerCard14 && !workerCard14.classList.contains('is-leader'), '未显式标记且无有效名单的普通 Agent 名片仍非领队')
+  await click(workerCard14)
+  const leaderSwitch14 = host.querySelector('button[aria-label="切换队长标记"]')
+  assert(leaderSwitch14, '工作台 04 卡顶部渲染「标记为队长」开关')
+  assert.equal(leaderSwitch14.getAttribute('aria-checked'), 'false', '普通 Agent 开关初始为关')
+  const subPanel14 = () => host.querySelector('.as-rel-panel:not(.is-consult)')
+  assert(subPanel14().textContent.includes('暂未勾选队员'), '未标记队长时左栏空态保持原提示')
+  const advisorCandOff14 = [...subPanel14().querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(advisorCandOff14 && !advisorCandOff14.classList.contains('is-auto'), '非队长草稿下公共队员候选行不是 is-auto')
+  await click(leaderSwitch14)
+  assert.equal(leaderSwitch14.getAttribute('aria-checked'), 'true', '点击后草稿 isLeader === true')
+  assert(host.querySelector('.as-dirty-dot'), '切换队长标记后亮出未保存状态')
+  assert(host.querySelector('.as-preview-strip .tm-eng-chip.is-leader'), '名片实时预览条同步「队长」芯片')
+  const autoChip14 = subPanel14().querySelector('.as-picked-chip.is-public')
+  assert(autoChip14 && autoChip14.textContent.includes('审码判官') && autoChip14.textContent.includes('公共·自动'), '左栏立即自动并入公共队员「公共·自动」芯片')
+  const autoCand14 = [...subPanel14().querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('审码判官'))
+  assert(autoCand14 && autoCand14.classList.contains('is-auto'), '公共队员候选行变回 is-auto')
+  const driveNodes14 = () => [...host.querySelectorAll('.as-topo-row')].find((row) => row.textContent.includes('我可驱使'))?.querySelectorAll('.as-topo-node') ?? []
+  assert([...driveNodes14()].some((n) => n.textContent.includes('审码判官')), '拓扑「我可驱使」同步出现审码判官')
+  await click(leaderSwitch14)
+  assert.equal(leaderSwitch14.getAttribute('aria-checked'), 'false', '再点后草稿 isLeader 回到 undefined')
+  assert.strictEqual(Boolean(host.querySelector('.as-dirty-dot')), false, '回到原值后脏标消失')
+  assert.strictEqual(Boolean(subPanel14().querySelector('.as-picked-chip.is-public')), false, '关闭后「公共·自动」芯片消失')
+  assert.strictEqual(Boolean(host.querySelector('.as-preview-strip .tm-eng-chip.is-leader')), false, '关闭后「队长」芯片消失')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 名片列表（有公共队员）：显式 isLeader 的普通定位 Agent → 名片徽标 + KPI / 筛选同口径
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  currentAgents = seedAgents().map((a) => (a.id === 'ag_lead'
+    ? { ...a, role: '工程师', subordinates: [], consultants: [], isLeader: true }
+    : a.id === 'ag_advisor' ? { ...a, isPublic: true } : a))
+  currentGroups = []
+  localStorage.removeItem('agentdeck:agent-list-preferences:v1')
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+  const leaderCardA = teamCards14().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  assert(leaderCardA.classList.contains('is-leader'), '显式 isLeader 且有公共队员时名片带 is-leader 徽标')
+  const leadTagA = leaderCardA.querySelector('.tm-role-tag.is-lead')
+  assert(leadTagA && leadTagA.textContent.includes('领队'), '名片角色标签为领队（is-lead）')
+  assert(leadTagA.getAttribute('title')?.includes('已显式标记为队长'), '显式标记的领队徽标带 title 提示')
+  const pubPillA = [...leaderCardA.querySelectorAll('.tm-rel-pill.is-public')].find((p) => p.textContent.includes('审码判官'))
+  assert(pubPillA, '有公共队员时可驱使按有效名单展示公共成员药丸')
+  assert.equal([...host.querySelectorAll('.tm-kpi-val')][0].textContent, '1', '领队 KPI 计数包含显式标记的队长')
+  const leaderPillA = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('领队'))
+  assert(leaderPillA.textContent.includes('(1)'), '领队筛选药丸计数为 1')
+  await click(leaderPillA)
+  const filteredA = teamCards14()
+  assert.equal(filteredA.length, 1, '领队筛选能筛到显式标记的队长')
+  assert(filteredA[0].textContent.includes('Antigravity'), '领队筛选结果是 Antigravity')
+  await click([...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.startsWith('全部')))
+
+  // 名片列表（无任何公共队员且无显式队员）：徽标与 KPI / 筛选保留，可驱使显示「暂无队员」
+  await act(async () => { reactRoot.unmount(); await sleep(10) })
+  currentAgents = seedAgents().map((a) => (a.id === 'ag_lead' ? { ...a, role: '工程师', subordinates: [], consultants: [], isLeader: true } : a))
+  currentGroups = []
+  localStorage.removeItem('agentdeck:agent-list-preferences:v1')
+  await act(async () => { reactRoot = createRoot(host); reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost))); await sleep(30) })
+  const leaderCardB = teamCards14().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  assert(leaderCardB.classList.contains('is-leader'), '显式 isLeader 无公共队员时名片仍带 is-leader 徽标')
+  assert(leaderCardB.querySelector('.tm-role-tag.is-lead'), '名片角色标签仍为领队')
+  assert(leaderCardB.textContent.includes('暂无队员（开启公共队员或勾选后生效）'), '无公共队员时可驱使显示「暂无队员」')
+  assert.equal([...host.querySelectorAll('.tm-kpi-val')][0].textContent, '1', '无公共队员时领队 KPI 仍计入显式标记的队长')
+  const leaderPillB = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('领队'))
+  assert(leaderPillB.textContent.includes('(1)'), '无公共队员时领队筛选药丸计数仍为 1')
+  await click(leaderPillB)
+  assert.equal(teamCards14().length, 1, '无公共队员时领队筛选仍能筛到它')
+  await click([...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.startsWith('全部')))
+
+  // 工作台左栏空态：已标记为队长，暂未配置队员（不再显示矛盾的「勾选后成为领队」）
+  const leaderCardB2 = teamCards14().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  await click(leaderCardB2)
+  const leadSwitchOpen14 = host.querySelector('button[aria-label="切换队长标记"]')
+  assert.equal(leadSwitchOpen14.getAttribute('aria-checked'), 'true', '显式标记的队长打开工作台时开关呈开启态')
+  const leadPanelB = host.querySelector('.as-rel-panel:not(.is-consult)')
+  assert(leadPanelB.querySelector('.as-picked-chips').textContent.includes('已标记为队长，暂未配置队员（开启公共队员或勾选队员后即可派工）'), '左栏空态显示「已标记为队长，暂未配置队员」')
+  assert(!leadPanelB.textContent.includes('勾选后成为领队'), '已标记队长时不再显示「勾选后成为领队」')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 副本不继承 isLeader
+  const leaderCardB3 = teamCards14().find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  await click(leaderCardB3.querySelector('[aria-label="创建副本"]'))
+  assert.equal(host.querySelector('button[aria-label="切换队长标记"]').getAttribute('aria-checked'), 'false', '副本不继承 isLeader')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 系统内置 Agent 不渲染「标记为队长」开关（系统引擎不渲染 04 卡）
+  const sysTab14 = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('系统引擎'))
+  await click(sysTab14)
+  const forgeCard14 = host.querySelector('.tm-system-section .tm-card')
+  await click(forgeCard14)
+  assert.strictEqual(Boolean(host.querySelector('button[aria-label="切换队长标记"]')), false, '系统内置 Agent 不渲染「标记为队长」开关')
+  await click(host.querySelector('.as-crumb button'))
 
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {

@@ -325,7 +325,9 @@ try {
     const workerAgent = { id: 'ag_w', name: 'Worker', backend: 'nativeMcp', role: '开发' }
     const soloCaptainAgent = { id: 'ag_cap', name: 'SoloCaptain', backend: 'nativeMcp', role: '技术队长' }
     const fallbackAgent = { id: 'ag_fb', name: 'FallbackSolo', backend: 'fallbackMcp', role: '单兵' }
-    const team = [leadAgent, workerAgent, soloCaptainAgent, fallbackAgent]
+    const soloEngineer = { id: 'ag_solo_engineer', name: 'SoloEngineer', backend: 'nativeMcp', role: '工程师', subordinates: [] }
+    const markedCaptain = { ...soloEngineer, id: 'ag_marked_captain', name: 'MarkedCaptain', isLeader: true }
+    const team = [leadAgent, workerAgent, soloCaptainAgent, fallbackAgent, soloEngineer, markedCaptain]
     const captured = {}
 
     const nativeMcp = {
@@ -343,7 +345,7 @@ try {
           ? 'council'
           : task?.parentTaskId
             ? (task.agentId === 'ag_cap' ? 'captainAsWorker' : 'worker')
-            : (task?.agentId === 'ag_cap' ? 'soloCaptain' : 'leader')
+            : (task?.agentId === 'ag_cap' ? 'soloCaptain' : task?.agentId === leadAgent.id ? 'leader' : task?.agentId)
         captured[roleTag] = {
           systemPrompt: systemPrompt ?? '',
           tools1Json: JSON.stringify(list1.json.result.tools),
@@ -398,6 +400,21 @@ try {
     const soloCaptainTask = store.create({ title: '无下属队长规则测试', prompt: '执行', workdir: repoDir, backend: 'nativeMcp', agentId: 'ag_cap' })
     runner.enqueue(soloCaptainTask)
     await waitForStatus(store, soloCaptainTask.id, ['done', 'failed'])
+
+    for (const agent of [markedCaptain, soloEngineer]) {
+      const task = store.create({ title: `${agent.name} 规则测试`, prompt: '执行', workdir: repoDir, backend: agent.backend, agentId: agent.id })
+      runner.enqueue(task)
+      await waitForStatus(store, task.id, ['done', 'failed'])
+      check(store.get(task.id)?.status === 'done', `${agent.name} 顶层会话执行成功`)
+      const result = captured[agent.id]
+      check(result.systemPrompt.includes('全局禁止新增依赖') && result.ctxUserRules.some((r) => r.id === 'global-all'), `${agent.name} 命中通用规则`)
+      for (const [id, title] of [['global-leader-only', '全局仅队长拆解把关'], ['ws-leader', '领队架构把关规则']]) {
+        const expectsLeaderRule = agent.isLeader === true
+        check(result.systemPrompt.includes(title) === expectsLeaderRule
+          && result.ctxUserRules.some((r) => r.id === id) === expectsLeaderRule,
+        `${agent.name} 的 systemPrompt 与 agentdeck_context ${expectsLeaderRule ? '包含' : '排除'} ${id}`)
+      }
+    }
 
     // 同一无下属队长被派为队员子任务（不应命中仅队长注入规则）
     const captainAsWorkerTask = store.create({ title: '队长做子任务规则测试', prompt: '子任务', workdir: repoDir, backend: 'nativeMcp', agentId: 'ag_cap', parentTaskId: leadTask.id })

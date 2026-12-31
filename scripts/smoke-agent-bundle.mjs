@@ -53,7 +53,7 @@ try {
     { id: 'pre_2', name: '没人用', baseURL: 'https://other.example', apiKey: 'sk-SECRET-2', createdAt: 1 }
   ]
   const agents = [
-    { id: 'ag_lead', name: '领队', backend: 'zcode', role: '领队', systemPrompt: '第一行\n第二行 <delegate>', subordinates: ['ag_dev', 'ag_dev2'], consultants: ['ag_dev'], mutedPrototypes: ['ag_dev'], color: '#aabbcc' },
+    { id: 'ag_lead', name: '领队', backend: 'zcode', role: '领队', systemPrompt: '第一行\n第二行 <delegate>', subordinates: ['ag_dev', 'ag_dev2'], consultants: ['ag_dev'], mutedPrototypes: ['ag_dev'], color: '#aabbcc', isLeader: true },
     { id: 'ag_dev', name: '开发', backend: 'codex', model: 'gpt-x', presetId: 'pre_1', thinking: 'high', thinkingProtocol: 'custom:low,high', sharedWorkspace: true, note: '备注', color: '#ddeeff', attachedMcpServers: ['fs'], groupId: 'grp_a' },
     { id: 'ag_dev2', name: '专职开发', backend: 'codex', color: '#ddeeff', derivedFrom: 'ag_dev', ownerLeaderId: 'ag_lead', locked: true }
   ]
@@ -61,8 +61,10 @@ try {
   console.log('[1] 导出')
   const text = serializeAgentBundle(agents, groups, presets, '1.0.0', 42)
   ok(!/SECRET|secret-host|apiKey|baseURL/.test(text), '不含 API Key 与接口地址')
+  ok(JSON.parse(text).agents.find((agent) => agent.id === 'ag_lead')?.isLeader === true, '导出保留显式队长标记')
   const parsed = parseAgentBundle(text)
   assert.ok(parsed.ok)
+  ok(parsed.bundle.agents.find((agent) => agent.id === 'ag_lead')?.isLeader === true, '解析保留显式队长标记')
   assert.deepEqual(parsed.bundle.presetNames, { pre_1: '主力网关' })
   ok(parsed.bundle.exportedAt === 42, '只带被引用预设的名称')
 
@@ -70,6 +72,7 @@ try {
   const restored = mergeAgentBundle(parsed.bundle, { agents: [], groups: [], presets })
   assert.ok(restored.ok)
   assert.deepEqual(restored.merge.agents, agents)
+  ok(restored.merge.agents.find((agent) => agent.id === 'ag_lead')?.isLeader === true, '合并保留显式队长标记')
   assert.deepEqual(restored.merge.groups, groups)
   ok(restored.merge.preview.added.length === 3, '空机恢复后全字段一致')
 
@@ -189,20 +192,26 @@ try {
   assert.deepEqual(predictionFrom(reset.agents), { ...updatedPrediction, thinking: 'off' })
   ok(true, '满额旧名册无损补齐，预测师可独立保存，按 ID 隔离团队关系与导出')
 
-  console.log('[6] 公共队员')
+  console.log('[6] 公共队员与显式队长')
   const publicWorker = { id: 'ag_public', name: '公共队员', backend: 'codex', color: '#112233', isPublic: true }
   ok(normalizeAgent(publicWorker)?.isPublic === true, 'normalizeAgent 保留 isPublic: true')
   for (const isPublic of [false, 'yes', 1]) {
     ok(!Object.hasOwn(normalizeAgent({ ...publicWorker, isPublic }), 'isPublic'), `normalizeAgent 省略 isPublic: ${JSON.stringify(isPublic)}`)
   }
+  const markedLeader = { id: 'ag_marked_leader', name: '显式队长', backend: 'codex', role: '工程师', color: '#112233', isLeader: true }
+  ok(normalizeAgent(markedLeader)?.isLeader === true, 'normalizeAgent 保留 isLeader: true')
+  for (const isLeader of [false, 'yes', 1, null]) {
+    ok(!Object.hasOwn(normalizeAgent({ ...markedLeader, isLeader }), 'isLeader'), `normalizeAgent 省略 isLeader: ${JSON.stringify(isLeader)}`)
+  }
   const systemIds = ['ag_forge', 'ag_triage', 'ag_git', 'ag_prediction']
   const normalizedRoster = normalizeAgents([
-    ...defaultAgents().filter((agent) => systemIds.includes(agent.id)).map((agent) => ({ ...agent, isPublic: true })),
+    ...defaultAgents().filter((agent) => systemIds.includes(agent.id)).map((agent) => ({ ...agent, isPublic: true, isLeader: true })),
     publicWorker
   ])
   for (const id of systemIds) {
     const system = normalizedRoster.find((agent) => agent.id === id)
     ok(system && !Object.hasOwn(system, 'isPublic'), `normalizeAgents 剥离 ${id} 的公共标记`)
+    ok(system && !Object.hasOwn(system, 'isLeader'), `normalizeAgents 剥离 ${id} 的显式队长标记`)
   }
   ok(normalizedRoster.find((agent) => agent.id === publicWorker.id)?.isPublic === true, 'normalizeAgents 保留普通队员的公共标记')
 
@@ -210,6 +219,14 @@ try {
   ok(savedPublicRoster.find((agent) => agent.id === publicWorker.id)?.isPublic === true, 'agents:save 经 parseAgents 透传 isPublic: true')
   assert.throws(() => call('agents:save', [{ ...publicWorker, isPublic: 'x' }]), /isPublic 必须是布尔值/)
   ok(true, 'agents:save 经 parseAgents 拒绝字符串 isPublic')
+
+  const savedLeaderRoster = call('agents:save', [publicWorker, markedLeader])
+  ok(savedLeaderRoster.find((agent) => agent.id === markedLeader.id)?.isLeader === true, 'agents:save 透传 isLeader: true')
+  ok(loadAgents().find((agent) => agent.id === markedLeader.id)?.isLeader === true, '持久化名册保留显式队长标记')
+  const clearedLeader = call('agents:save', [publicWorker, { ...markedLeader, isLeader: false }]).find((agent) => agent.id === markedLeader.id)
+  ok(clearedLeader && !Object.hasOwn(clearedLeader, 'isLeader'), 'agents:save 接受 isLeader: false 并清除标记')
+  assert.throws(() => call('agents:save', [{ ...markedLeader, isLeader: 'x' }]), /agent\[0\]\.isLeader 必须是布尔值/)
+  ok(true, 'agents:save 拒绝字符串 isLeader')
 
   console.log('\nAGENT BUNDLE SMOKE PASSED')
 } finally {

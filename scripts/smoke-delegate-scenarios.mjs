@@ -1686,15 +1686,19 @@ else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
     const worker = { id: 'PV', name: 'SharedWorker', backend: 'workerV' }
     const membershipRejection = /不是你的队员|不在你的队员名单里/
 
-    for (const [tag, isPublic, label] of [
-      ['delegate', true, '公共派单'],
-      ['delegate', false, '非公共派单'],
-      ['investigate', true, '公共调查'],
-      ['investigate', false, '非公共调查']
+    const markedLeader = { ...leader, role: '工程师', subordinates: [], isLeader: true }
+    for (const [captain, tag, isPublic, label] of [
+      [leader, 'delegate', true, '公共派单'],
+      [leader, 'delegate', false, '非公共派单'],
+      [leader, 'investigate', true, '公共调查'],
+      [leader, 'investigate', false, '非公共调查'],
+      [markedLeader, 'delegate', true, '显式队长公共派单']
     ]) {
+      const workerReport = '已核对任务要求。'
+      const feedbacks = []
       const action = `<${tag} to="${worker.name}">核对任务要求</${tag}>`
       const leadBackend = {
-        id: leader.backend, label: leader.backend,
+        id: captain.backend, label: captain.backend,
         async probe() { return { ok: true, detail: '' } },
         async start({ events: rawEvents, turn }) {
           const scoped = scopedCallbacks(rawEvents, turn)
@@ -1706,7 +1710,8 @@ else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
           setTimeout(() => finish(action), 30)
           return {
             sessionId: 's_leadV', turnScoped: true,
-            async send(_content, nextTurn) {
+            async send(content, nextTurn) {
+              feedbacks.push(content)
               scoped.setTurn(nextTurn)
               finish('已汇总本轮结果。')
             },
@@ -1718,16 +1723,16 @@ else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
         id: worker.backend, label: worker.backend,
         async probe() { return { ok: true, detail: '' } },
         async start({ events }) {
-          setTimeout(() => events.onTurnEnd({ response: '已核对任务要求。', ok: true }), 30)
+          setTimeout(() => events.onTurnEnd({ response: workerReport, ok: true }), 30)
           return { sessionId: 's_workerV', async send() {}, async stop() {}, async close() {} }
         }
       }
-      const runner = new TaskRunner(store, new Map([[leader.backend, leadBackend], [worker.backend, workerBackend]]),
+      const runner = new TaskRunner(store, new Map([[captain.backend, leadBackend], [worker.backend, workerBackend]]),
         () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
       try {
-        runner.attachTeam(() => [leader, explicit, { ...worker, isPublic }])
+        runner.attachTeam(() => [captain, explicit, { ...worker, isPublic }])
         runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 10 }))
-        const parent = store.create({ title: label, prompt: '核对任务要求', workdir: repo, backend: leader.backend, agentId: leader.id })
+        const parent = store.create({ title: label, prompt: '核对任务要求', workdir: repo, backend: captain.backend, agentId: captain.id })
         runner.enqueue(parent)
         const deadline = Date.now() + 30_000
         while (!['done', 'failed'].includes(store.get(parent.id).status) && Date.now() < deadline) {
@@ -1741,6 +1746,10 @@ else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
           assert(children.length === 1 && children[0].agentId === worker.id && children[0].status === 'done'
             && Boolean(children[0].investigation) === (tag === 'investigate'), `场景 V ${label}：唯一子单由公共队员完成，类型正确`)
           assert(!membershipRejection.test(timeline) && !timeline.includes('未找到可调查队员'), `场景 V ${label}：时间线无队员资格拒绝记录`)
+          if (tag === 'delegate') {
+            assert(Boolean(children[0].delegateDeliveredAt) && feedbacks.some((content) => content.includes(workerReport)),
+              `场景 V ${label}：队员结果已回灌给队长`)
+          }
         } else {
           const rejected = tag === 'delegate' ? membershipRejection.test(timeline) : timeline.includes('未找到可调查队员')
           assert(children.length === 0 && rejected && timeline.includes(worker.name), `场景 V ${label}：具名拒绝且未建子单`)

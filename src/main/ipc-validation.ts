@@ -575,7 +575,7 @@ export function parseAgents(value: unknown): Agent[] {
   const ids = new Set<string>()
   const agents = value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
-    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'maxConcurrentTasks', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'disabled', 'mutedPrototypes', 'attachedMcpServers', 'groupId', 'isPublic'], `agent[${index}]`)
+    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'maxConcurrentTasks', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'disabled', 'mutedPrototypes', 'attachedMcpServers', 'groupId', 'isPublic', 'isLeader'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
     const backend = stringValue(input.backend, `agent[${index}].backend`)!
     if (ids.has(id)) throw new Error(`agent id 重复: ${id}`)
@@ -591,6 +591,7 @@ export function parseAgents(value: unknown): Agent[] {
     if (input.sharedWorkspace !== undefined && typeof input.sharedWorkspace !== 'boolean') throw new Error(`agent[${index}].sharedWorkspace 必须是布尔值`)
     if (input.disabled !== undefined && typeof input.disabled !== 'boolean') throw new Error(`agent[${index}].disabled 必须是布尔值`)
     if (input.isPublic !== undefined && typeof input.isPublic !== 'boolean') throw new Error(`agent[${index}].isPublic 必须是布尔值`)
+    if (input.isLeader !== undefined && typeof input.isLeader !== 'boolean') throw new Error(`agent[${index}].isLeader 必须是布尔值`)
     // groupId：可选字符串，trim 后 ≤64 字符；非空透传（指向已删分组的清理归 agents:save / groups-save 级联）
     const groupId = optionalString(input.groupId, `agent[${index}].groupId`)
     if (groupId && groupId.length > 64) throw new Error('groupId 过长（最多 64 字符）')
@@ -621,7 +622,8 @@ export function parseAgents(value: unknown): Agent[] {
       ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
       ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
       ...(groupId ? { groupId } : {}),
-      ...(input.isPublic === true ? { isPublic: true } : {})
+      ...(input.isPublic === true ? { isPublic: true } : {}),
+      ...(input.isLeader === true ? { isLeader: true } : {})
     }
   })
   if (agents.length > 100 && !ids.has(PREDICTION_AGENT_ID)) throw new Error(limitError)

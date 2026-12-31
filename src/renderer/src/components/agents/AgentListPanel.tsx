@@ -153,8 +153,9 @@ export function AgentListPanel({
   }, [allExecutionAgents, sortedGroups, groupById])
 
   // KPI 计数
-  // 领队按有效名单（显式 ∪ 公共，去重）计：只靠公共成员获得派单能力的队长也计入；解析用完整名册 agents
-  const leaderCount = allExecutionAgents.filter((a) => resolveSubordinateIds(a, agents).length > 0).length
+  // 领队与 AgentCard 同口径：显式 isLeader，或按有效名单（显式 ∪ 公共，去重）计——只靠公共成员获得派单能力的队长也计入；解析用完整名册 agents
+  const isLeaderCard = (a: AgentInfo) => a.isLeader === true || resolveSubordinateIds(a, agents).length > 0
+  const leaderCount = allExecutionAgents.filter(isLeaderCard).length
   const consultCount = allExecutionAgents.filter((a) => (a.consultants?.length ?? 0) > 0).length
   const readonlyCount = allExecutionAgents.filter((a) => Boolean(a.sharedWorkspace)).length
   const derivedCount = allExecutionAgents.filter((a) => Boolean(a.derivedFrom)).length
@@ -176,7 +177,7 @@ export function AgentListPanel({
 
   const baseFilteredExecutionAgents = allExecutionAgents.filter((a) => {
     if (favoriteOnly && !preferences.favorites.includes(a.id)) return false
-    if (roleFilter === 'leader' && resolveSubordinateIds(a, agents).length === 0) return false
+    if (roleFilter === 'leader' && !isLeaderCard(a)) return false
     if (roleFilter === 'consult' && !(a.consultants?.length)) return false
     if (roleFilter === 'readonly' && !a.sharedWorkspace) return false
     if (roleFilter === 'derived' && !a.derivedFrom) return false

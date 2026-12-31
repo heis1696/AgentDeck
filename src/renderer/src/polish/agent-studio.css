@@ -466,6 +466,16 @@
   background: color-mix(in srgb, var(--consult-soft) 45%, var(--bg-inset));
 }
 
+/* 标记为队长开关行（领队语义取 indigo，与公共队员 consult/teal 区分） */
+.as-toggle-row.is-leader-featured {
+  border-color: color-mix(in srgb, var(--tint-indigo-fg) 38%, transparent);
+  background: color-mix(in srgb, var(--tint-indigo-bg) 55%, var(--bg-inset));
+}
+
+.as-toggle-title.is-leader-title {
+  color: var(--tint-indigo-fg);
+}
+
 .as-concurrency-row {
   flex-wrap: wrap;
 }
@@ -605,6 +615,11 @@
 }
 
 /* ---- 协作关系双栏选择器（RelationPicker） ---- */
+/* 双开关行与下方双栏选人器之间保持清晰间距 */
+.as-toggle-row + .as-rel-columns {
+  margin-top: 14px;
+}
+
 .as-rel-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -916,6 +931,12 @@
 /* 名片实时预览条上的「公共」芯片（与「共享只读」并列） */
 .tm-eng-chip.is-public {
   color: var(--tint-teal-fg);
+  font-weight: var(--weight-semibold);
+}
+
+/* 名片实时预览条上的「队长」芯片（indigo 领队语义，与「公共」teal 并列对称） */
+.tm-eng-chip.is-leader {
+  color: var(--tint-indigo-fg);
   font-weight: var(--weight-semibold);
 }
 

@@ -116,8 +116,8 @@ export function AgentCard({
   shouldSuppressClick
 }: AgentCardProps) {
   const isSys = isSystemAgent(agent)
-  // 领队判据与可驱使同口径：按有效名单（显式 ∪ 公共，去重）——只靠公共成员获得派单能力的队长也带领队徽标
-  const isLead = !isSys && resolveSubordinateIds(agent, allAgents).length > 0
+  // 领队判据与可驱使同口径：显式 isLeader，或按有效名单（显式 ∪ 公共，去重）——只靠公共成员获得派单能力的队长也带领队徽标
+  const isLead = !isSys && (agent.isLeader === true || resolveSubordinateIds(agent, allAgents).length > 0)
   const proto = agent.derivedFrom ? allAgents.find((x) => x.id === agent.derivedFrom) : undefined
   const thinkLabel = agent.thinking ? (THINKING_LABELS[agent.thinking] ?? agent.thinking) : '默认'
 
@@ -196,7 +196,7 @@ export function AgentCard({
   }
 
   const roleTag = isLead
-    ? { cls: 'is-lead', text: '领队' }
+    ? { cls: 'is-lead', text: '领队', ...(agent.isLeader ? { title: '已显式标记为队长（自动纳入所有公共队员）' } : {}) }
     : agent.derivedFrom
       ? {
           cls: 'is-derived',
@@ -415,6 +415,8 @@ export function AgentCard({
                 <span className="tm-rel-more">+{subAgents.length - MAX_REL_PILLS}</span>
               )}
             </>
+          ) : isLead ? (
+            <span className="tm-rel-empty">暂无队员（开启公共队员或勾选后生效）</span>
           ) : (
             <span className="tm-rel-empty">无（单兵/专员）</span>
           )}

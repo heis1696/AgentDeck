@@ -19,7 +19,8 @@ import {
   TriangleAlert,
   Type,
   Unlock,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import type {
   AgentGroup,
@@ -837,6 +838,28 @@ export function AgentStudio({
                   </div>
                 </div>
 
+                {/* 标记为队长开关：显式 isLeader，无需分配队员或头衔即认定为队长并自动纳入公共队员；关闭时沿用默认规则 */}
+                <div className="as-toggle-row is-leader-featured">
+                  <div className="as-toggle-copy">
+                    <div className="as-toggle-title is-leader-title">
+                      <Zap size={13} aria-hidden="true" />
+                      标记为队长（自动纳入所有公共队员）
+                    </div>
+                    <div className="as-toggle-desc">
+                      开启后无需分配专属队员或填写队长头衔，也直接认定为队长并自动纳入所有公共队员；保持关闭时沿用默认规则（已分配队员或定位含队长/领队字样即为队长）。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(draft.isLeader)}
+                    aria-label="切换队长标记"
+                    className={`as-switch ${draft.isLeader ? 'is-on' : ''}`}
+                    disabled={!canWriteAgents}
+                    onClick={() => onChange({ isLeader: draft.isLeader ? undefined : true })}
+                  />
+                </div>
+
                 {/* 公共队员开关：开启后自动并入每位队长的有效队员清单（显式 ∪ 公共，去重），取消即全部移除 */}
                 <div className="as-toggle-row is-featured">
                   <div className="as-toggle-copy">
@@ -862,6 +885,7 @@ export function AgentStudio({
                   subordinates={draft.subordinates ?? []}
                   consultants={draft.consultants ?? []}
                   autoSubordinateIds={autoSubordinateIds}
+                  isMarkedLeader={Boolean(draft.isLeader)}
                   onChangeSubordinates={(next) => onChange({ subordinates: next })}
                   onChangeConsultants={(next) => onChange({ consultants: next })}
                 />

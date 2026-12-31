@@ -10,6 +10,8 @@ export interface RelationPickerProps {
   consultants: string[]
   /** 公共·自动并入的队员 id（已排除显式 subordinates；仅队长草稿非空），芯片与候选行据此展示 */
   autoSubordinateIds?: string[]
+  /** 草稿已显式标记为队长（isLeader）：左栏空态提示改为「已标记为队长，暂未配置队员」 */
+  isMarkedLeader?: boolean
   onChangeSubordinates: (next: string[]) => void
   onChangeConsultants: (next: string[]) => void
 }
@@ -20,6 +22,7 @@ export function RelationPicker({
   subordinates,
   consultants,
   autoSubordinateIds = [],
+  isMarkedLeader = false,
   onChangeSubordinates,
   onChangeConsultants
 }: RelationPickerProps) {
@@ -101,6 +104,8 @@ export function RelationPicker({
                 </span>
               ))}
             </>
+          ) : isMarkedLeader ? (
+            <span className="tm-rel-empty">已标记为队长，暂未配置队员（开启公共队员或勾选队员后即可派工）</span>
           ) : (
             <span className="tm-rel-empty">暂未勾选队员（勾选后成为领队）</span>
           )}

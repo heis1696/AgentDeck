@@ -104,6 +104,7 @@ try {
     const secondPublic = { id: 'ag_second_public', name: '另一位公共队员', backend: 'codex', isPublic: true }
     const leader = { id: 'ag_public_lead', name: '公共编制领队', backend: 'claude', subordinates: [explicit.id] }
     const roleLeader = { ...leader, role: '领队', subordinates: [] }
+    const markedLeader = { ...leader, role: '工程师', subordinates: [], isLeader: true }
     const systemAgent = { id: 'ag_forge', name: '锻造师', backend: 'codex', isPublic: true }
     const team = [publicWorker, explicit, leader]
 
@@ -111,6 +112,9 @@ try {
     check(isLeaderLikeAgent({ role: '领队' }) === true, '仅领队定位也认定为队长')
     check(isLeaderLikeAgent({ role: 'captain' }) === true && isLeaderLikeAgent({ role: 'LEADER' }) === true, '英文队长定位匹配不区分大小写')
     check(isLeaderLikeAgent(explicit) === false, '无队员的工程师属于单兵')
+    check(isLeaderLikeAgent(markedLeader) === true, '普通定位无队员时可显式标记为队长')
+    check(isLeaderLikeAgent({ ...markedLeader, isLeader: false }) === false, 'false 不会把普通单兵认作队长')
+    check(isLeaderLikeAgent({ ...roleLeader, isLeader: false }) === true, 'false 不覆盖默认队长判据')
     check(isLeaderLikeAgent(undefined) === false, '缺少 Agent 时队长判据返回 false')
 
     const checkIds = (agent, roster, expected, label) => {
@@ -120,6 +124,13 @@ try {
     checkIds({ ...leader, subordinates: [publicWorker.id, explicit.id] }, team, [publicWorker.id, explicit.id], '显式公共队员去重并保留显式位置')
     checkIds(explicit, team, [], '无显式队员的工程师保持空名单')
     checkIds(roleLeader, [publicWorker, explicit, roleLeader], [publicWorker.id], '仅靠角色判定的领队也并入公共队员')
+    for (const isPublic of [false, true]) {
+      const marked = { ...markedLeader, isPublic }
+      const roster = [marked, explicit, publicWorker, secondPublic]
+      checkIds(marked, roster, [publicWorker.id, secondPublic.id], `显式队长并入公共队员且排除自身（isPublic=${isPublic}）`)
+      check(JSON.stringify(resolveActiveSubordinates(marked, roster).map((agent) => agent.id))
+        === JSON.stringify([publicWorker.id, secondPublic.id]), `显式队长的活跃名单包含公共队员且排除自身（isPublic=${isPublic}）`)
+    }
     const publicLeader = { ...leader, isPublic: true }
     checkIds(publicLeader, [publicLeader, explicit, publicWorker], [explicit.id, publicWorker.id], '公共领队的名单排除自己')
     checkIds(leader, [...team, systemAgent], [explicit.id, publicWorker.id], '虚拟合并忽略强制标为公共的系统 Agent')

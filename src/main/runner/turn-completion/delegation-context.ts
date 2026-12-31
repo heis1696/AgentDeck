@@ -1,6 +1,6 @@
 // 本回合委派会话：按角色判定能否派单，并组装 createDelegationSession 所需的 DelegationContext。
 import { backendHas } from '../../../shared/backend-capabilities'
-import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../../shared/team-evolution'
+import { deriveWorkspaceKeySync, isLeaderLikeAgent, resolveActiveSubordinates } from '../../../shared/team-evolution'
 import { mergeIssueBorrowedSubordinates } from '../../borrow-service'
 import { decideChildReview } from '../../child-review'
 import { approvedTransfers, transferableReviewEntries } from '../../delivery-handoff'
@@ -24,7 +24,7 @@ export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, 
   const hasIssueTempSubs = !!ports.borrowService() && !task.parentTaskId
     && ports.borrowService()!.listIssueMembers(ports.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
   if (liveSubs.length > 0 || hasIssueTempSubs || ports.delegateLedger.seenKeyCount(taskId) > 0 || ports.delegateLedger.hasPendingSpawns(taskId)) return true
-  if (!isMcp && task.agentId && (!liveMe || (liveMe.role && /队长|领队|captain|leader/i.test(liveMe.role)))
+  if (!isMcp && task.agentId && (!liveMe || isLeaderLikeAgent(liveMe))
     && scanTexts.some((text) => text && parseDelegates(text).length > 0)) {
     return true
   }

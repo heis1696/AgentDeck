@@ -59,6 +59,8 @@ export interface Agent {
   groupId?: string
   /** 公共队员标记：true 时自动进入每位队长的有效队员清单（虚拟合并、去重，不写进各队长 subordinates）；系统 Agent 强制剥离 */
   isPublic?: boolean
+  /** 显式队长标记，true 时可自动纳入公共队员；系统 Agent 强制剥离 */
+  isLeader?: boolean
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -146,7 +148,8 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
     ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
     ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim().slice(0, 64) } : {}),
-    ...(raw.isPublic === true ? { isPublic: true } : {})
+    ...(raw.isPublic === true ? { isPublic: true } : {}),
+    ...(raw.isLeader === true ? { isLeader: true } : {})
   }
 }
 
@@ -197,10 +200,11 @@ export function normalizeAgents(values: unknown): Agent[] {
     else delete next.derivedFrom
     if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId
     else delete next.ownerLeaderId
-    // 系统内置引擎不参与自定义分组与公共编制：groupId / isPublic 一律剥离
+    // 系统内置引擎不参与自定义分组与队伍编制
     if (isSystemAgent(agent)) {
       delete next.groupId
       delete next.isPublic
+      delete next.isLeader
     }
     if (!derivedFrom) {
       delete next.workspaceKeys

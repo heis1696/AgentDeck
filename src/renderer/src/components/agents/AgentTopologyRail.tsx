@@ -74,6 +74,12 @@ export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopo
               <span className="tm-eng-chip is-readonly">共享只读</span>
             </>
           )}
+          {!isSys && draft.isLeader && (
+            <>
+              <span className="tm-eng-sep">·</span>
+              <span className="tm-eng-chip is-leader">队长</span>
+            </>
+          )}
           {!isSys && draft.isPublic && (
             <>
               <span className="tm-eng-sep">·</span>

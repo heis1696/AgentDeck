@@ -204,6 +204,8 @@ export interface AgentInfo {
   groupId?: string
   /** 公共队员标记：true 时自动进入每位队长的有效队员清单（显式队员 ∪ 公共队员去重合并，不写进各队长 subordinates）；系统 Agent 强制剥离 */
   isPublic?: boolean
+  /** 显式队长标记：true 时无需分配专属队员或填写队长头衔即认定为队长，并自动纳入所有公共队员；系统 Agent 强制剥离 */
+  isLeader?: boolean
 }
 
 /** Agent 自定义分组（文件夹式单选）：执行 Agent 可选归属 1 组，未指定归入「未分组」；系统内置引擎不参与 */

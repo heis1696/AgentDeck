@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isLeaderLikeAgent } from '../shared/team-evolution'
 import { isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
 import {
   isTriageAgent,
@@ -44,6 +45,7 @@ export interface TriageAgentLike {
   backend: string
   role?: string
   subordinates?: string[]
+  isLeader?: boolean
   model?: string
   presetId?: string
   thinking?: AgentThinking
@@ -160,7 +162,7 @@ export async function assessTaskThinking(
     targetName: targetAgent?.name,
     targetRole: targetAgent?.role,
     targetBackend: targetAgent?.backend,
-    isLeader: !!(targetAgent?.subordinates?.length || (targetAgent?.role && /队长|领队|captain|leader/i.test(targetAgent.role))),
+    isLeader: isLeaderLikeAgent(targetAgent),
     switchMode: targetBackend?.thinkingSwitchMode,
     currentThinking: input.currentThinking
   }

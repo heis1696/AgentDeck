@@ -61,10 +61,11 @@ Issue（目标、状态、负责人、评论时间线）
 
 ### 2.1 Agent（队员）
 
-`{ id, name, backend, model?, presetId?, role?, systemPrompt?, subordinates?, note?, color }`
+`AgentInfo` 的主要字段为 `{ id, name, backend, model?, presetId?, role?, systemPrompt?, subordinates?, note?, color, isPublic?: boolean, isLeader?: boolean }`。
 
 - **身份**：定位 + 系统提示词，注入该队员的每个任务（`buildAgentPrompt`）
-- **能力**：`subordinates` 非空即领队——任务提示自动附加委派协议，对话中可派工；`isPublic` 公共队员自动并入每位队长的有效队员名单（显式 `subordinates` ∪ 公共成员，`resolveSubordinateIds` 去重、不落盘，见 `src/shared/team-evolution.ts`）
+- **队长判定**沿用已有队员或定位含队长/领队（含 `captain` / `leader`）的默认条件。`isLeader: true` 也能认定队长，即使定位普通且无专属队员。队长可在会话中按委派协议派工。
+- **公共队员**由 `isPublic: true` 标记，自动并入每位队长的有效队员名单，包括显式标记的队长。`resolveSubordinateIds` 合并显式 `subordinates` 与公共成员，去重且不落盘（见 `src/shared/team-evolution.ts`）。系统内置 Agent 强制剥离 `isPublic` 与 `isLeader`。
 - **模型/连接**：可钉死模型（`model`）或绑定 API 预设（`presetId`——预设是全局连接档案，不绑定平台；baseURL/apiKey 按会话内存注入，不写全局配置，注入执行目前仅 zcode / claude 支持）；平台模型目录经 `agents:models` 拉取
 - **动态思考强度（`thinking: 'auto'`）与内置分诊师（`ag_triage`）**：系统内置两名系统 Agent（`ag_forge` 锻造师、`ag_triage` 分诊师，由 `src/shared/triage.ts` 的 `isSystemAgent` 统一过滤，不进任务/委派/会议/目标/自动化执行名单）。配置 `thinking: 'auto'` 的 Agent 在用户发起任务或追问（`claude`/`codex`/`zcode`/`agy` 支持回合级热切，`dsh` 仅启动前分诊，`opencode` 不支持）时，由前端两道严格串行、零偷跑的 2s 悬浮确认条（`src/renderer/src/ui/triage-flow.ts` + `TriageBar.tsx`）先确认是否跳过分诊、再展示分诊建议供 2s 确认或改档；分诊引擎（`src/main/thinking-triage.ts`）优先走绑预设 HTTP 直连，未绑预设回退 CLI 单回合（默认 5 分钟兜底上限，可在「设置 → 调优」调整），超时/畸形回复 Fail-open 降级 `medium`，追问启用 1 档降档迟滞保 Prompt Cache。后台无人值守任务经 `FlowEngine` 的 `RouteThinkingNode` 静默分诊；领队 `<delegate>`/`<investigate>`/`<continue>` 的 `thinking` 属性无条件覆写目标队员配置并跳过分诊；隐藏辅助回合强制降档（重命名 `off` / 子单总结 `low`），瞬态二次重试、Goal 停滞与 Doom Loop 放行具备确定性自动升档安全网。
 - 同一平台可建多个队员（如"Claude 审查员"），身份互不相同
