@@ -16,6 +16,7 @@ import { readCodexContextUsage } from './codex-session-reader'
 import { resolveCodexEffort } from './codex/models'
 import { codexSystemArgs } from './codex/options'
 import { startControlledCodex } from './codex/controlled'
+import { compactCodexSession } from './codex/compact'
 
 export { codexEffortFor, parseCodexModelEfforts, resolveCodexEffort, resolveCodexReasoningEfforts } from './codex/models'
 
@@ -216,6 +217,8 @@ export function createCodexBackend(): AgentBackend {
     supportsResume: true,
     // forkFromSessionId 走 `codex exec fork <id>`：生成全新 thread_id，不改变源会话
     supportsFork: true,
+    supportsCompact: true,
+    compactSession: compactCodexSession,
     async probe() {
       const p = await probeCli('codex')
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
@@ -235,6 +238,8 @@ export function createCodexBackend(): AgentBackend {
       return {
         sessionId: sid,
         turnScoped: true,
+        compact: (instructions) => compactCodexSession({ sessionId: sid, workdir: dir, model, instructions,
+          onContextUsage: rawEvents.onContextUsage }),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, undefined, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')

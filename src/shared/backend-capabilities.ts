@@ -21,7 +21,7 @@ export interface BackendCapabilities {
 export const BACKEND_CAPABILITIES: Readonly<Record<BackendId, BackendCapabilities>> = {
   zcode: { sessionMcp: false, nativeFork: true, nativeCompact: true, perTurnThinking: true, resumable: true },
   claude: { sessionMcp: true, nativeFork: true, nativeCompact: true, perTurnThinking: true, resumable: true },
-  codex: { sessionMcp: true, nativeFork: true, nativeCompact: false, perTurnThinking: true, resumable: true },
+  codex: { sessionMcp: true, nativeFork: true, nativeCompact: true, perTurnThinking: true, resumable: true },
   opencode: { sessionMcp: false, nativeFork: true, nativeCompact: true, perTurnThinking: false, resumable: true },
   dsh: { sessionMcp: true, nativeFork: false, nativeCompact: false, perTurnThinking: true, resumable: true },
   agy: { sessionMcp: true, nativeFork: false, nativeCompact: false, perTurnThinking: true, resumable: true },

@@ -29,6 +29,7 @@ if (args.includes('--version')) {
   let number = 0
   let turn = ''
   let page = 0
+  let compactNumber = 0
   let text = ''
   let replies = new Set()
   const command = 'item/commandExecution/requestApproval'
@@ -38,6 +39,12 @@ if (args.includes('--version')) {
     if (status === 'completed') notice('item/completed', { turnId: turn, item: { id: 'm', type: 'agentMessage', text: '回合 😀 ' + text } })
     notice('turn/completed', { turn: { id: turn, status } })
   }
+  const usage = (params = {}) => notice('thread/tokenUsage/updated', {
+    tokenUsage: {
+      last: { inputTokens: 300, cachedInputTokens: 100, outputTokens: 15, reasoningOutputTokens: 4, totalTokens: 315 },
+      total: { totalTokens: 9_999 }, modelContextWindow: 32_000
+    }, ...params
+  })
   const initialize = frame => {
     if (mode === 'boot-fail') send({ id: frame.id, error: { code: -32601, message: 'unsupported protocol' } })
     else if (mode === 'frame-limit') process.stdout.write(Buffer.alloc(3 * 1024 * 1024, 97))
@@ -97,9 +104,18 @@ if (args.includes('--version')) {
       return
     }
     if (text === 'early') request(101, command, { command: 'fake command early' })
+    if (text === 'context-monitor') {
+      usage({ threadId: 'alien' })
+      usage()
+    }
     send({ id: frame.id, result: { turn: { id: turn } } })
     notice('turn/started', { turn: { id: turn } })
     switch (text) {
+      case 'context-monitor':
+        notice('item/started', { turnId: turn, item: { id: 'auto-compact', type: 'contextCompaction' } })
+        notice('item/completed', { turnId: turn, item: { id: 'auto-compact', type: 'contextCompaction' } })
+        done()
+        return
       case 'early':
         return
       case 'replace':
@@ -136,6 +152,50 @@ if (args.includes('--version')) {
     }
   }
 
+  const compact = frame => {
+    assert.deepEqual(frame.params, { threadId: thread })
+    const count = ++compactNumber
+    if (mode === 'compact-live' && count === 6) {
+      send({ id: frame.id, error: { code: -32601, message: 'compact rejected' } })
+      return
+    }
+    send({ id: frame.id, result: {} })
+    if (mode === 'compact-timeout') return
+    if (mode === 'compact-disconnect') {
+      process.exitCode = 9
+      process.stdin.destroy()
+      return
+    }
+    if (turn) notice('turn/completed', { turn: { id: turn, status: 'completed' } })
+    const turnId = `compact-${count}`
+    const item = { id: turnId, type: 'contextCompaction' }
+    notice('turn/started', { turn: { id: turnId } })
+    const complete = (status, error) => notice('turn/completed', { turn: { id: turnId, status, error } })
+    if (mode === 'compact-live') {
+      if (count === 2) { complete('failed', { message: 'compact failed' }); return }
+      if (count === 3) {
+        notice('error', { turnId, willRetry: true, error: { message: 'retrying compact' } })
+        complete('completed')
+        return
+      }
+      if (count === 5) {
+        notice('error', { turnId, willRetry: false, error: { message: 'compact error' } })
+        return
+      }
+      if (count === 7) { complete('interrupted'); return }
+    }
+    notice('item/started', { turnId, item })
+    setTimeout(() => {
+      notice('item/completed', { turnId, item })
+      usage({ turnId: 'different-turn', tokenUsage: {
+        last: { input_tokens: 120, cached_input_tokens: 40, output_tokens: 8, reasoning_output_tokens: 2 },
+        model_context_window: 32_000
+      } })
+      if (mode === 'compact-live' && count === 8) complete('failed', { message: 'compact turn failed after item' })
+      else if (mode !== 'compact-live' || count !== 4) complete('completed')
+    }, 25)
+  }
+
   const reader = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
   for await (const line of reader) {
     const frame = JSON.parse(line)
@@ -157,6 +217,7 @@ if (args.includes('--version')) {
       case 'account/rateLimits/read': quota(frame); break
       case 'thread/start':
       case 'thread/resume': openThread(frame); break
+      case 'thread/compact/start': compact(frame); break
       case 'turn/start': startTurn(frame); break
       case 'turn/interrupt':
         assert.deepEqual(frame.params, { threadId: thread, turnId: turn })

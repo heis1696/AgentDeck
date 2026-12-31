@@ -51,6 +51,7 @@ const unicodeDir = 'D:/用户/任务 %20'
 const unicodeClient = new OpencodeServerClient({ baseUrl: 'http://fake', directory: unicodeDir, fetch: async (url, init) => {
   assert.equal(decodeURIComponent(init.headers.get('x-opencode-directory')), unicodeDir)
   assert.equal(new URL(url).searchParams.get('directory'), unicodeDir)
+  assert.deepEqual(JSON.parse(init.body), { providerID: 'provider', modelID: 'model' })
   return new Response('true')
 } })
 await unicodeClient.summarize('ses-unicode', unicodeDir, 'provider/model')
@@ -267,4 +268,213 @@ wireEvents.push({ id: 'late-perm', type: 'permission.asked', properties: { sessi
   await new Promise((resolve) => setTimeout(resolve, 150))
   if (calls.filter((call) => call.path.endsWith('/reply')).length !== repliesBefore) throw new Error('a decision returned after close must not POST /reply')
   console.log('PASS OpenCode late decision after close is dropped by the reply gate')
+}
+
+// 1.19.6 summarize 模型拆分 / 反查 / 空会话报错 / 404 回退 / 120s 长超时
+{
+  const reqs = []
+  let messageMode = 'direct'
+  const client = new OpencodeServerClient({
+    baseUrl: 'http://fake',
+    requestTimeoutMs: 40,
+    fetch: async (input, init = {}) => {
+      const url = new URL(input)
+      const dirParam = url.searchParams.get('directory') ?? ''
+      const body = init.body ? JSON.parse(init.body) : undefined
+      reqs.push({ method: init.method ?? 'GET', path: url.pathname, dir: dirParam, body })
+      if (url.pathname.endsWith('/message')) {
+        if (messageMode === 'direct') {
+          return new Response(JSON.stringify([
+            { info: { role: 'user' } },
+            { info: { role: 'assistant', providerID: 'openai', modelID: 'gpt-5.4' } }
+          ]))
+        }
+        if (messageMode === 'dir-nested') {
+          if (!dirParam) return new Response('[]')
+          return new Response(JSON.stringify([
+            { info: { role: 'user', model: { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' } } }
+          ]))
+        }
+        return new Response('[]')
+      }
+      if (url.pathname.endsWith('/summarize')) {
+        if (messageMode === 'fallback404') return new Response('', { status: 404 })
+        if (messageMode === 'slow') await new Promise((r) => setTimeout(r, 90))
+        return new Response('true')
+      }
+      if (url.pathname.endsWith('/compact')) return new Response('true')
+      throw new Error('unexpected ' + url.pathname)
+    }
+  })
+
+  await client.summarize('ses-sum-1', 'D:/smoke')
+  const directPost = reqs.at(-1)
+  assert.equal(directPost.path, '/session/ses-sum-1/summarize')
+  assert.deepEqual(directPost.body, { providerID: 'openai', modelID: 'gpt-5.4' })
+
+  messageMode = 'dir-nested'
+  await client.summarize('ses-sum-2', 'D:/smoke', 'claude-sonnet-4-6')
+  const nestedPost = reqs.at(-1)
+  assert.deepEqual(nestedPost.body, { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' })
+
+  messageMode = 'fallback404'
+  await client.summarize('ses-sum-3', 'D:/smoke', 'openrouter/anthropic/claude-3.7')
+  const fallbackPost = reqs.at(-1)
+  assert.equal(fallbackPost.path, '/session/ses-sum-3/compact')
+  assert.deepEqual(fallbackPost.body, { providerID: 'openrouter', modelID: 'anthropic/claude-3.7' })
+
+  messageMode = 'empty'
+  const beforeEmpty = reqs.length
+  await assert.rejects(() => client.summarize('ses-sum-empty', 'D:/smoke'), /需要明确模型/)
+  assert(!reqs.slice(beforeEmpty).some((r) => r.method === 'POST'), 'empty session must not POST {}')
+
+  messageMode = 'slow'
+  await client.summarize('ses-sum-slow', 'D:/smoke', 'openai/gpt-5.4')
+  console.log('PASS OpenCode summarize top-level {providerID, modelID}, message lookup, empty guard, 404 fallback, and 120s timeout')
+}
+
+// session.compact 与包装器 compactSession 使用 120s 长超时（不受 40ms/15s 普通超时限制）
+{
+  const slowFetch = async (input, init = {}) => {
+    const url = new URL(input)
+    if (url.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.19.6' }))
+    if (url.pathname === '/session' && init.method === 'POST') return new Response(JSON.stringify({ id: 'ses-slow-compact' }))
+    if (url.pathname === '/session/ses-slow-compact/prompt_async') return new Response(null, { status: 204 })
+    if (url.pathname === '/session/ses-slow-compact/message') return new Response('[]')
+    if (url.pathname === '/session/ses-slow-compact/summarize') {
+      assert.deepEqual(JSON.parse(init.body), { providerID: 'openai', modelID: 'gpt-5.4' })
+      await new Promise((r) => setTimeout(r, 90))
+      return new Response('true')
+    }
+    if (url.pathname === '/session/ses-slow-compact' && init.method === 'DELETE') return new Response('true')
+    if (url.pathname === '/event') {
+      const body = [
+        { id: 'sc-t', type: 'message.part.delta', properties: { sessionID: 'ses-slow-compact', field: 'text', delta: 'ok' } },
+        { id: 'sc-i', type: 'session.idle', properties: { sessionID: 'ses-slow-compact' } }
+      ].map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+    }
+    throw new Error('unexpected ' + (init.method ?? 'GET') + ' ' + url.pathname)
+  }
+  const slowSession = await createOpencodeServerBackend({ baseUrl: 'http://fake', requestTimeoutMs: 40, fetch: slowFetch }).start({
+    prompt: 'hi', workdir: 'D:/smoke', mode: 'build', model: 'openai/gpt-5.4',
+    events: { onEvent() {}, onTurnEnd() {} }
+  })
+  const compactRes = await slowSession.compact()
+  assert.equal(compactRes.ok, true)
+  await slowSession.close()
+  console.log('PASS OpenCode session.compact respects 120s summarize timeout despite short requestTimeoutMs')
+}
+
+// part.type === compaction 进行中态解析与 ContextOverflowError 宽限/恢复/过期/空闲回归
+{
+  const runSseScenario = async (chunks, opts = {}) => {
+    const sid = opts.sessionId ?? 'ses-ovf'
+    const evs = []
+    const ctxs = []
+    let turnEnd
+    const sseFetch = async (input, init = {}) => {
+      const url = new URL(input)
+      if (url.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.19.6' }))
+      if (url.pathname === '/session' && init.method === 'POST') return new Response(JSON.stringify({ id: sid }))
+      if (url.pathname === '/session/' + sid + '/prompt_async') return new Response(null, { status: 204 })
+      if (url.pathname === '/session/' + sid + '/message') return new Response('[]')
+      if (url.pathname === '/session/' + sid + '/abort') return new Response('true')
+      if (url.pathname === '/session/' + sid && init.method === 'DELETE') return new Response('true')
+      if (url.pathname === '/event') {
+        const stream = new ReadableStream({
+          async start(controller) {
+            const enc = new TextEncoder()
+            for (const step of chunks) {
+              if (step.delayMs) await new Promise((r) => setTimeout(r, step.delayMs))
+              controller.enqueue(enc.encode('data: ' + JSON.stringify(step.event) + '\n\n'))
+            }
+          }
+        })
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      throw new Error('unexpected ' + url.pathname)
+    }
+    const prevGrace = process.env.AGENTDECK_OPENCODE_OVERFLOW_GRACE_MS
+    if (opts.graceMs !== undefined) process.env.AGENTDECK_OPENCODE_OVERFLOW_GRACE_MS = String(opts.graceMs)
+    const started = Date.now()
+    try {
+      const s = await createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: sseFetch }).start({
+        prompt: 'go', workdir: 'D:/smoke', mode: 'build',
+        events: {
+          onEvent: (e) => evs.push(e),
+          onContextUsage: (u) => ctxs.push(u),
+          onTurnEnd: (r) => { turnEnd = r }
+        }
+      })
+      await s.close()
+      return { ok: true, elapsedMs: Date.now() - started, events: evs, ctxs, turnEnd }
+    } catch (err) {
+      return { ok: false, elapsedMs: Date.now() - started, error: err instanceof Error ? err.message : String(err), events: evs, ctxs, turnEnd }
+    } finally {
+      if (prevGrace === undefined) delete process.env.AGENTDECK_OPENCODE_OVERFLOW_GRACE_MS
+      else process.env.AGENTDECK_OPENCODE_OVERFLOW_GRACE_MS = prevGrace
+    }
+  }
+
+  // 1) part.type === compaction 区分 overflow / auto:false / 默认 auto + partId 去重 + ContextOverflowError 恢复成功
+  const recovered = await runSseScenario([
+    { delayMs: 10, event: { id: 'e1', type: 'session.error', properties: { sessionID: 'ses-ovf-1', messageID: 'm-err', error: { name: 'ContextOverflowError', data: { message: 'prompt is too long' } } } } },
+    { delayMs: 10, event: { id: 'e2', type: 'message.updated', properties: { sessionID: 'ses-ovf-1', info: { id: 'm-err', role: 'assistant', error: { name: 'ContextOverflowError' } } } } },
+    { delayMs: 10, event: { id: 'e3', type: 'message.part.updated', properties: { sessionID: 'ses-ovf-1', part: { id: 'cmp-ovf', type: 'compaction', overflow: true } } } },
+    { delayMs: 5, event: { id: 'e4', type: 'message.part.updated', properties: { sessionID: 'ses-ovf-1', part: { id: 'cmp-ovf', type: 'compaction', overflow: true } } } },
+    { delayMs: 5, event: { id: 'e5', type: 'message.part.updated', properties: { sessionID: 'ses-ovf-1', part: { id: 'cmp-man', type: 'compaction', auto: false } } } },
+    { delayMs: 5, event: { id: 'e6', type: 'message.part.updated', properties: { sessionID: 'ses-ovf-1', part: { id: 'cmp-auto', type: 'compaction' } } } },
+    { delayMs: 10, event: { id: 'e7', type: 'session.compacted', properties: { sessionID: 'ses-ovf-1' } } },
+    { delayMs: 10, event: { id: 'e8', type: 'message.part.delta', properties: { sessionID: 'ses-ovf-1', messageID: 'm-ok', field: 'text', delta: 'OVF_RECOVERED' } } },
+    { delayMs: 5, event: { id: 'e9', type: 'session.idle', properties: { sessionID: 'ses-ovf-1' } } }
+  ], { sessionId: 'ses-ovf-1', graceMs: 250 })
+  assert.equal(recovered.ok, true)
+  assert.equal(recovered.turnEnd?.response, 'OVF_RECOVERED')
+  assert(!recovered.events.some((e) => e.kind === 'error'), 'recovered overflow must not emit error event')
+  const cmpStatuses = recovered.events.filter((e) => e.kind === 'status' && e.type === 'compaction.started')
+  assert.equal(cmpStatuses.length, 3, 'compaction.started dedupes by partId')
+  assert.equal(cmpStatuses[0].text, '✦ OpenCode 上下文溢出，正在自动压缩…')
+  assert.equal(cmpStatuses[1].text, '✦ OpenCode 正在手动压缩会话上下文…')
+  assert.equal(cmpStatuses[2].text, '✦ OpenCode 正在自动压缩会话上下文…')
+  assert(recovered.ctxs.some((u) => u.compactEvent === true), 'session.compacted reports compactEvent')
+
+  // 2) 新非错助手消息 + 文本流同样取消待决 overflow
+  const directRecovered = await runSseScenario([
+    { delayMs: 10, event: { id: 'd1', type: 'session.error', properties: { sessionID: 'ses-ovf-2', error: { name: 'ContextOverflowError', message: 'context overflow' } } } },
+    { delayMs: 15, event: { id: 'd2', type: 'message.updated', properties: { sessionID: 'ses-ovf-2', info: { id: 'm-new', role: 'assistant' } } } },
+    { delayMs: 10, event: { id: 'd3', type: 'message.part.delta', properties: { sessionID: 'ses-ovf-2', messageID: 'm-new', field: 'text', delta: 'DIRECT_RECOVERED' } } },
+    { delayMs: 5, event: { id: 'd4', type: 'session.idle', properties: { sessionID: 'ses-ovf-2' } } }
+  ], { sessionId: 'ses-ovf-2', graceMs: 250 })
+  assert.equal(directRecovered.ok, true)
+  assert.equal(directRecovered.turnEnd?.response, 'DIRECT_RECOVERED')
+  assert(!directRecovered.events.some((e) => e.kind === 'error'))
+
+  // 3) 宽限期满仍无压缩恢复 -> 按原 ContextOverflowError 失败（且 info.error 助手消息不得误取消）
+  const expired = await runSseScenario([
+    { delayMs: 10, event: { id: 'x1', type: 'session.error', properties: { sessionID: 'ses-ovf-3', messageID: 'm-err', error: { name: 'ContextOverflowError', data: { message: 'prompt is too long' } } } } },
+    { delayMs: 10, event: { id: 'x2', type: 'message.updated', properties: { sessionID: 'ses-ovf-3', info: { id: 'm-err', role: 'assistant', error: { name: 'ContextOverflowError' } } } } }
+  ], { sessionId: 'ses-ovf-3', graceMs: 70 })
+  assert.equal(expired.ok, false)
+  assert(expired.error.includes('prompt is too long'))
+  assert(expired.events.some((e) => e.kind === 'error' && e.text.includes('prompt is too long')))
+
+  // 4) 收到 session.idle 且无新文本回复 -> 立即以原 ContextOverflowError 失败（不等 5s 宽限，也不被溢出前旧文本误判成功）
+  const idleAfterOvf = await runSseScenario([
+    { delayMs: 10, event: { id: 'i0', type: 'message.part.delta', properties: { sessionID: 'ses-ovf-4', field: 'text', delta: 'before-overflow' } } },
+    { delayMs: 10, event: { id: 'i1', type: 'session.error', properties: { sessionID: 'ses-ovf-4', error: { name: 'ContextOverflowError', data: { message: 'prompt is too long' } } } } },
+    { delayMs: 10, event: { id: 'i2', type: 'session.idle', properties: { sessionID: 'ses-ovf-4' } } }
+  ], { sessionId: 'ses-ovf-4', graceMs: 5000 })
+  assert.equal(idleAfterOvf.ok, false)
+  assert(idleAfterOvf.error.includes('prompt is too long'))
+  assert(idleAfterOvf.elapsedMs < 1500, 'session.idle should fail pending overflow immediately without waiting 5s grace')
+
+  // 5) 非 ContextOverflowError 的普通 session.error 立即失败，不走宽限
+  const plainErr = await runSseScenario([
+    { delayMs: 10, event: { id: 'p1', type: 'session.error', properties: { sessionID: 'ses-ovf-5', error: { name: 'AuthError', message: 'bad api key' } } } }
+  ], { sessionId: 'ses-ovf-5', graceMs: 5000 })
+  assert.equal(plainErr.ok, false)
+  assert(plainErr.error.includes('bad api key'))
+  assert(plainErr.elapsedMs < 1500, 'non-overflow session.error must fail immediately')
+  console.log('PASS OpenCode compaction.started and ContextOverflowError grace/recovery/expiry/idle')
 }

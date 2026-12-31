@@ -84,6 +84,7 @@ interface CodexScanState {
   model?: string
   patch: ContextUsagePatch | null
   compactions: number
+  pendingLegacyMarker?: 'compacted' | 'context_compacted'
 }
 
 function createScanState(): CodexScanState {
@@ -104,38 +105,56 @@ function applyCodexLine(line: string, state: CodexScanState): void {
   const type = typeof parsed.type === 'string' ? parsed.type : ''
   const payload = isRecord(parsed.payload) ? parsed.payload : {}
 
+  const legacyMarker = type === 'compacted' ? 'compacted' : payload.type === 'context_compacted' ? 'context_compacted' : undefined
+  if (legacyMarker) {
+    // Legacy rollouts can write both forms consecutively for one compaction.
+    if (state.pendingLegacyMarker && state.pendingLegacyMarker !== legacyMarker) {
+      state.pendingLegacyMarker = undefined
+    } else {
+      state.compactions += 1
+      state.pendingLegacyMarker = legacyMarker
+    }
+    return
+  }
+  state.pendingLegacyMarker = undefined
+
   if (type === 'turn_context') {
     if (typeof payload.model === 'string' && payload.model.trim()) state.model = payload.model.trim()
     return
   }
-
-  if (type === 'compacted' || payload.type === 'context_compacted') {
+  const item = parsed.item ?? payload.item ?? payload
+  if ((type === 'item_completed' || payload.type === 'item_completed') && isRecord(item) && item.type === 'contextCompaction') {
     state.compactions += 1
     return
   }
 
-  if (type !== 'event_msg' || payload.type !== 'token_count') return
-  const info = isRecord(payload.info) ? payload.info : null
-  const usage = info && isRecord(info.last_token_usage) ? info.last_token_usage : null
-  if (!usage) return
+  let info: unknown
+  if (type === 'event_msg' && payload.type === 'token_count') info = payload.info
+  else if (type === 'token_usage_record' || payload.type === 'token_usage_record') info = payload.info ?? parsed.info ?? (parsed.payload ?? parsed)
+  if (!isRecord(info)) return
+  const patch = parseCodexTokenUsage(info.last_token_usage, info.model_context_window, state.model)
+  if (patch) state.patch = patch
+}
 
-  const inputTokens = nonNeg(usage.input_tokens)
-  const cacheReadTokens = nonNeg(usage.cached_input_tokens)
-  const cacheWriteTokens = nonNeg(usage.cache_write_input_tokens)
-  const outputTokens = nonNeg(usage.output_tokens)
-  const reasoningTokens = nonNeg(usage.reasoning_output_tokens)
-  const reportedTotal = nonNeg(usage.total_tokens)
+export function parseCodexTokenUsage(usage: unknown, window: unknown, model?: string): ContextUsagePatch | undefined {
+  if (!isRecord(usage)) return
+  const inputTokens = nonNeg(usage.inputTokens) ?? nonNeg(usage.input_tokens)
+  const cacheReadTokens = nonNeg(usage.cachedInputTokens) ?? nonNeg(usage.cached_input_tokens)
+  const cacheWriteTokens = nonNeg(usage.cacheWriteInputTokens) ?? nonNeg(usage.cache_write_input_tokens)
+  const outputTokens = nonNeg(usage.outputTokens) ?? nonNeg(usage.output_tokens)
+  const reasoningTokens = nonNeg(usage.reasoningOutputTokens) ?? nonNeg(usage.reasoning_output_tokens)
+  const reportedTotal = nonNeg(usage.totalTokens) ?? nonNeg(usage.total_tokens)
   const derivedTotal = inputTokens !== undefined || outputTokens !== undefined
     ? (inputTokens ?? 0) + (outputTokens ?? 0)
     : undefined
   const usedTokens = reportedTotal ?? derivedTotal
   if (usedTokens === undefined) return
-  const maxTokens = info ? positive(info.model_context_window) : undefined
+  const maxTokens = positive(window)
 
-  state.patch = {
+  return {
     usedTokens,
     ...(maxTokens !== undefined ? { maxTokens, maxTokensSource: 'provider' as const } : {}),
-    ...(state.model ? { model: state.model } : {}),
+    ...(model ? { model } : {}),
     // Codex 的 input_tokens 已含缓存读，不能与 cacheReadTokens 重复求和
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),

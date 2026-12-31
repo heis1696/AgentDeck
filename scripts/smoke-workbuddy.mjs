@@ -145,12 +145,83 @@ process.stdin.on('end', () => {
   const subUsage = { input_tokens: 900, output_tokens: 90, cache_read_input_tokens: 90, cache_creation_input_tokens: 0 }
 
   if (stdin.startsWith('/compact')) {
+    const compactArg = stdin.slice('/compact'.length).trim()
+    if (compactArg === 'NO_BOUNDARY') {
+      emit({
+        type: 'result', subtype: 'success', is_error: false, result: 'no compact executed',
+        duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+        usage: { input_tokens: 40, output_tokens: 5 },
+        modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+      })
+      process.exit(0)
+    }
+    if (compactArg === 'NONZERO_EXIT') {
+      emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'glm-5.4', content: [{ type: 'text', text: 'partial' }], usage: { input_tokens: 40, output_tokens: 5 } } })
+      emit({
+        type: 'result', subtype: 'success', is_error: false, result: 'ok',
+        duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+        modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+      })
+      process.stderr.write('compact nonzero crash\\n')
+      process.exit(1)
+    }
+    if (compactArg === 'NONZERO_AFTER_BOUNDARY') {
+      emit({ type: 'system', subtype: 'compact_boundary', session_id: resume || 'wb-compact-nz' })
+      emit({
+        type: 'result', subtype: 'success', is_error: false, result: 'ok',
+        duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+        modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+      })
+      process.stderr.write('post-boundary crash\\n')
+      process.exit(2)
+    }
+    if (compactArg === 'STATUS_FAILED') {
+      emit({ type: 'system', subtype: 'status', compact_result: 'failed', compact_error: '上下文过短无法压缩' })
+      emit({
+        type: 'result', subtype: 'success', is_error: false, result: '',
+        duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+        modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+      })
+      process.exit(0)
+    }
+    if (compactArg === 'STATUS_FAILED_NO_MSG') {
+      emit({ type: 'system', subtype: 'status', compact_result: 'failed' })
+      process.exit(0)
+    }
     emit({ type: 'system', subtype: 'compact_boundary', session_id: resume || 'wb-compact-1' })
     emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'glm-5.4', content: [{ type: 'text', text: 'compacted' }], usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: 70, cache_creation_input_tokens: 0 } } })
     emit({
       type: 'result', subtype: 'success', is_error: false, result: 'compacted',
       duration_ms: 12, num_turns: 1, total_cost_usd: 0.001,
       usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: 70, cache_creation_input_tokens: 0 },
+      modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+    })
+    process.exit(0)
+  }
+
+  if (stdin.startsWith('COMPACT_MONITOR_MANUAL')) {
+    emit({ type: 'system', subtype: 'init', session_id: 'wb-mon-manual-1', model: 'glm-5.4' })
+    emit({ type: 'system', subtype: 'status', status: 'compacting' })
+    emit({ type: 'system', subtype: 'status', status: null })
+    emit({ type: 'system', subtype: 'compact_boundary', session_id: 'wb-mon-manual-1', compact_metadata: { trigger: 'manual', pre_tokens: 12000 } })
+    emit({ type: 'system', subtype: 'status', compact_result: 'failed', compact_error: '上下文过短' })
+    emit({ type: 'system', subtype: 'status', compact_result: 'failed' })
+    emit({
+      type: 'result', subtype: 'success', is_error: false, result: 'monitored',
+      duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+      usage: mainUsage,
+      modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+    })
+    process.exit(0)
+  }
+
+  if (stdin.startsWith('COMPACT_MONITOR_AUTO')) {
+    emit({ type: 'system', subtype: 'init', session_id: 'wb-mon-auto-1', model: 'glm-5.4' })
+    emit({ type: 'system', subtype: 'compact_boundary', session_id: 'wb-mon-auto-1', compact_metadata: { trigger: 'auto', pre_tokens: 24000 } })
+    emit({
+      type: 'result', subtype: 'success', is_error: false, result: 'auto-monitored',
+      duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+      usage: mainUsage,
       modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
     })
     process.exit(0)
@@ -546,6 +617,103 @@ try {
       && offlineLog?.resume === 'wb-compact-sess'
       && offlineLog?.model === 'glm-5.4',
     'compactSession() 以 --resume <sessionId> 启动且 stdin 收到 /compact'
+  )
+
+  console.log('压缩监控信号（system/status + compact_metadata.trigger）与严格失败判定：')
+  const manualMonEvents = []
+  const manualMonUsages = []
+  const manualMonSession = await backend.start({
+    prompt: 'COMPACT_MONITOR_MANUAL',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: {
+      onEvent: (e) => manualMonEvents.push(e),
+      onContextUsage: (u) => manualMonUsages.push(u),
+      onTurnEnd: () => {}
+    }
+  })
+  await manualMonSession.close()
+  const manualStatuses = manualMonEvents.filter((e) => e.kind === 'status').map((e) => e.text)
+  ok(
+    manualStatuses.filter((t) => t === '✦ WorkBuddy 正在压缩会话上下文…').length === 1,
+    'system/status(compacting) 发出进行中状态且忽略 status:null'
+  )
+  ok(
+    manualStatuses.includes('✦ WorkBuddy 已手动压缩会话上下文')
+      && !manualStatuses.includes('✦ WorkBuddy 已自动压缩会话上下文'),
+    'compact_boundary(trigger=manual) 发出手动压缩状态且不混发自动压缩'
+  )
+  ok(
+    manualMonUsages.some((u) => u.compactEvent === true),
+    'compact_boundary(trigger=manual) 仍上报 compactEvent:true'
+  )
+  ok(
+    manualStatuses.includes('✦ WorkBuddy 上下文压缩失败：上下文过短')
+      && manualStatuses.includes('✦ WorkBuddy 上下文压缩失败'),
+    'system/status(compact_result=failed) 透传 compact_error 与默认失败文案'
+  )
+
+  const autoMonEvents = []
+  const autoMonSession = await backend.start({
+    prompt: 'COMPACT_MONITOR_AUTO',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: (e) => autoMonEvents.push(e), onTurnEnd: () => {} }
+  })
+  await autoMonSession.close()
+  ok(
+    autoMonEvents.some((e) => e.kind === 'status' && e.text === '✦ WorkBuddy 已自动压缩会话上下文'),
+    'compact_boundary(trigger=auto) 发出自动压缩状态'
+  )
+
+  const noBoundaryRes = await backend.compactSession({
+    sessionId: 'wb-compact-no-boundary',
+    workdir: tmpRoot,
+    instructions: 'NO_BOUNDARY'
+  })
+  ok(
+    noBoundaryRes.ok === false && String(noBoundaryRes.error).includes('未返回压缩边界（compact_boundary）'),
+    '/compact 仅回 result(modelUsage) 无 compact_boundary → 判失败'
+  )
+
+  const nonzeroRes = await backend.compactSession({
+    sessionId: 'wb-compact-nonzero',
+    workdir: tmpRoot,
+    instructions: 'NONZERO_EXIT'
+  })
+  ok(
+    nonzeroRes.ok === false && String(nonzeroRes.error).includes('workbuddy 退出 code=1'),
+    '/compact 非零退出（即使有 assistant usage / modelUsage）→ 判失败'
+  )
+
+  const nonzeroAfterBoundaryRes = await backend.compactSession({
+    sessionId: 'wb-compact-nonzero-boundary',
+    workdir: tmpRoot,
+    instructions: 'NONZERO_AFTER_BOUNDARY'
+  })
+  ok(
+    nonzeroAfterBoundaryRes.ok === false && String(nonzeroAfterBoundaryRes.error).includes('workbuddy 退出 code=2'),
+    '/compact 即使已见 compact_boundary 若进程非零退出仍优先判失败'
+  )
+
+  const statusFailedRes = await backend.compactSession({
+    sessionId: 'wb-compact-status-failed',
+    workdir: tmpRoot,
+    instructions: 'STATUS_FAILED'
+  })
+  ok(
+    statusFailedRes.ok === false && statusFailedRes.error === '上下文过短无法压缩',
+    '/compact 收到 system/status(compact_result=failed) → 返回 ok:false 并透出 compact_error'
+  )
+
+  const statusFailedNoMsgRes = await backend.compactSession({
+    sessionId: 'wb-compact-status-failed-nomsg',
+    workdir: tmpRoot,
+    instructions: 'STATUS_FAILED_NO_MSG'
+  })
+  ok(
+    statusFailedNoMsgRes.ok === false && statusFailedNoMsgRes.error === 'workbuddy 压缩失败',
+    '/compact 收到 system/status(compact_result=failed) 无 compact_error → 返回默认失败原因'
   )
 
   console.log('--fork-session 原生分叉：')

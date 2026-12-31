@@ -5,8 +5,10 @@
 //          离线 backend.compactSession()、provider 目录窗口解析（具体/通配）；
 //   Codex：codex-session-reader 解析 turn_context/last_token_usage/model_context_window/
 //          compacted，增量读取，codex.ts 轮询触发 onContextUsage（回合中也触发）；
-//   DSH：parseDshSessionLines + readDshContextUsage 读真实 zstd 多帧夹具（request/context +
-//          assistant/message + 80% 自动压缩阈值），系统 Node 兜底解压，dsh-acp 轮询上报。
+//   DSH：parseDshSessionLines/parseDshSessionSnapshot 读真实 zstd 多帧夹具（request/context +
+//          assistant/message，legacy 80% 与 0.4.x profileMode 阈值公式，compaction start/end
+//          精确配对计数），系统 Node 兜底解压，dsh-acp 轮询上报；profile 模式 usage_update 后
+//          仍从磁盘捕获压缩生命周期（进行中/完成/失败）并附带 0.4.x 阈值。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import { zstdCompressSync } from 'node:zlib'
@@ -197,16 +199,44 @@ function handle(m) {
       break
     case 'session/compact':
       logOp('session/compact')
-      write({ id: m.id, result: {} })
       compactCount++
       if (scenario === 'offline') {
+        write({ id: m.id, result: {} })
         ctxUpdate(8000, { contextUsage: undefined })
         write({ method: 'state.updated', params: { reason: 'session_compacted', patch: { contextUsage: { used: 8000, size: 1000000 } } } })
+      } else if (scenario === 'offline-failed') {
+        write({ id: m.id, result: {} })
+        write({ method: 'state.updated', params: { reason: 'session_compact_failed', errorMessage: 'offline compact exploded', patch: {} } })
+      } else if (scenario === 'offline-cancelled') {
+        write({ id: m.id, result: {} })
+        write({ method: 'state.updated', params: { reason: 'session_compact_cancelled', patch: { error: 'user cancelled offline' } } })
+      } else if (scenario === 'offline-terminal-tokens') {
+        write({ id: m.id, result: {} })
+        write({ method: 'v4/telemetry/event', params: { kind: 'compaction.terminal', status: 'completed', trigger: 'auto', truePostCompactTokenCount: 45678 } })
+      } else if (scenario === 'offline-already-running') {
+        write({ id: m.id, result: { compact: { state: 'already_running' } } })
       } else if (compactCount === 1) {
+        write({ id: m.id, result: {} })
         write({ method: 'state.updated', params: { reason: 'usage_update', patch: { contextUsage: { used: 12000, size: 1000000 } } } })
         write({ method: 'v4/telemetry/event', params: { kind: 'compaction.terminal', status: 'completed' } })
-      } else {
+      } else if (compactCount === 2) {
+        write({ id: m.id, result: {} })
         write({ method: 'v4/telemetry/event', params: { kind: 'compaction.terminal', status: 'failed', errorMessage: 'mock compact failed' } })
+      } else if (compactCount === 3) {
+        write({ id: m.id, result: {} })
+        // 进行中信号有两种形态（patch.activeTurnKind 与 reason=compact_started）：同一压缩去重只发一次状态行
+        write({ method: 'state.updated', params: { reason: 'usage_update', patch: { activeTurnKind: 'compact' } } })
+        write({ method: 'state.updated', params: { reason: 'compact_started', patch: {} } })
+        write({ method: 'v4/telemetry/event', params: { kind: 'compaction.terminal', status: 'completed', trigger: 'manual', truePostCompactTokenCount: 34567 } })
+      } else if (compactCount === 4) {
+        write({ id: m.id, result: {} })
+        write({ method: 'state.updated', params: { reason: 'session_compact_failed', errorMessage: 'mock compact rejected', patch: {} } })
+      } else if (compactCount === 5) {
+        write({ id: m.id, result: {} })
+        write({ method: 'state.updated', params: { reason: 'session_compact_cancelled', patch: {} } })
+      } else {
+        // 重复触发：服务端立即回报已在压缩中（不带任何终态事件）
+        write({ id: m.id, result: { compact: { state: 'already_running' } } })
       }
       break
     case 'session/close':
@@ -242,6 +272,7 @@ process.stdin.on('data', (chunk) => {
   assert(typeof backend.compactSession === 'function', ' backend 提供离线 compactSession')
 
   const contextEvents = []
+  const statusTexts = []
   const endedTurns = []
   let pendingTurnEnd = null
   const waitTurnEnd = () => new Promise((resolve) => {
@@ -255,7 +286,7 @@ process.stdin.on('data', (chunk) => {
     mode: 'yolo',
     model: 'GLM-5.3',
     events: {
-      onEvent: () => {},
+      onEvent: (e) => { if (e.kind === 'status') statusTexts.push(e.text) },
       onContextUsage: (patch) => contextEvents.push(patch),
       onTurnEnd: (r) => {
         if (pendingTurnEnd) {
@@ -293,6 +324,36 @@ process.stdin.on('data', (chunk) => {
 
   const failedCompact = await session.compact()
   assert(failedCompact.ok === false && /mock compact failed/.test(failedCompact.error || ''), 'compaction.terminal 失败回执透出原因')
+
+  // 压缩进行中信号（activeTurnKind / compact_started）去重状态行 + 终态透传压缩后 token
+  const runningCount = () => statusTexts.filter((t) => t === '✦ ZCode 正在压缩会话上下文…').length
+  const tokenCompactStart = Date.now()
+  const tokenCompact = await session.compact('带 token 的压缩')
+  assert(tokenCompact.ok === true, 'activeTurnKind=compact + compact_started 的压缩成功')
+  assert(tokenCompact.contextUsage?.usedTokens === 34567, 'compaction.terminal 的 truePostCompactTokenCount 随 compactEvent 上报并进入回执')
+  assert(runningCount() === 1, '压缩进行中状态行去重：两个进行中信号只发一次')
+  assert(statusTexts.includes('✦ ZCode 上下文压缩完成（手动）：压缩后 34567 tokens'), 'compaction.terminal 成功按 trigger 发清晰状态行')
+  assert(Date.now() - tokenCompactStart < 20000, '压缩终态立即唤醒（不等 120s 超时）')
+
+  // state.updated 失败/取消：立即收场，不再干等 120s 超时
+  const failStart = Date.now()
+  const stateFailed = await session.compact()
+  assert(stateFailed.ok === false && /mock compact rejected/.test(stateFailed.error || ''), 'state.updated session_compact_failed 立即失败并透出 params.errorMessage')
+  assert(statusTexts.includes('⚠ ZCode 上下文压缩失败：mock compact rejected'), '压缩失败状态行带原因')
+  assert(Date.now() - failStart < 20000, 'session_compact_failed 立即唤醒（不等 120s 超时）')
+
+  const cancelStart = Date.now()
+  const stateCancelled = await session.compact()
+  assert(stateCancelled.ok === false && /已取消/.test(stateCancelled.error || ''), 'state.updated session_compact_cancelled 立即返回取消')
+  assert(statusTexts.includes('⚠ ZCode 上下文压缩已取消'), '压缩取消状态行（无原因时用默认文案）')
+  assert(Date.now() - cancelStart < 20000, 'session_compact_cancelled 立即唤醒（不等 120s 超时）')
+
+  // 重复触发：session/compact 回执 already_running 立即返回
+  const busyStart = Date.now()
+  const busyCompact = await session.compact()
+  assert(busyCompact.ok === false && busyCompact.error === 'ZCode 会话正在压缩上下文，请稍候', 'session/compact already_running 立即返回')
+  assert(runningCount() === 1, 'already_running 不触发进行中状态行')
+  assert(Date.now() - busyStart < 20000, 'already_running 立即唤醒（不等 120s 超时）')
   await session.close()
   const liveOps = fs.readFileSync(opLog, 'utf8').trim().split('\n')
   assert(liveOps.includes('session/compact'), '活会话确实发出 session/compact')
@@ -321,6 +382,41 @@ process.stdin.on('data', (chunk) => {
     '离线压缩按 resume → setModel → subscribe → compact 顺序执行'
   )
   assert(fs.readFileSync(setModelLog, 'utf8').includes('GLM-5.3'), '离线压缩恢复后设置了模型')
+
+  console.log('[3.5] ZCode：离线压缩失败/取消/already_running 立即收场 + 终态 token 透传')
+  const runOfflineCompact = async (scenarioName) => {
+    fs.writeFileSync(opLog, '')
+    process.env.FAKE_ZCODE_CTX_SCENARIO = scenarioName
+    const patches = []
+    const started = Date.now()
+    const result = await backend.compactSession({
+      sessionId: 'zcode-offline-sess',
+      workdir: tmp,
+      model: 'GLM-5.3',
+      onContextUsage: (patch) => patches.push(patch)
+    })
+    return { result, patches, elapsed: Date.now() - started }
+  }
+  {
+    const { result, patches, elapsed } = await runOfflineCompact('offline-terminal-tokens')
+    assert(result.ok === true && result.contextUsage?.usedTokens === 45678, '离线压缩 compaction.terminal 透传压缩后 token（45678）')
+    assert(patches.some((p) => p.compactEvent === true && p.usedTokens === 45678), '离线压缩后 token 随 compactEvent 上报')
+    assert(elapsed < 20000, '离线压缩终态立即收场（不等 120s 超时）')
+  }
+  {
+    const { result, elapsed } = await runOfflineCompact('offline-failed')
+    assert(result.ok === false && /offline compact exploded/.test(result.error || ''), '离线压缩 state.updated session_compact_failed 立即失败透出 params.errorMessage')
+    assert(elapsed < 20000, '离线压缩失败立即收场（不等 120s 超时）')
+  }
+  {
+    const { result } = await runOfflineCompact('offline-cancelled')
+    assert(result.ok === false && /已取消/.test(result.error || '') && /user cancelled offline/.test(result.error || ''), '离线压缩 session_compact_cancelled 透出 patch.error 原因')
+  }
+  {
+    const { result, elapsed } = await runOfflineCompact('offline-already-running')
+    assert(result.ok === false && result.error === 'ZCode 会话正在压缩上下文，请稍候', '离线压缩 session/compact already_running 立即返回')
+    assert(elapsed < 20000, '离线压缩 already_running 立即收场（不等 120s 超时）')
+  }
 
   process.env.USERPROFILE = prevHome.USERPROFILE
   process.env.HOME = prevHome.HOME
@@ -524,6 +620,73 @@ let acpRoot = path.join(tmp, 'dsh-acp-sessions')
   fs.mkdirSync(directDir, { recursive: true })
   fs.writeFileSync(path.join(directDir, 'session.jsonl.zstd'), zstdCompressSync(Buffer.from(text, 'utf8')))
   assert(dshReader.findDshSessionFile(directSid, dshRoot) === path.join(directDir, 'session.jsonl.zstd'), '兼容 <root>/<id>/session.jsonl.zstd 直落布局')
+
+  // ── 0.4.x 官方阈值公式与压缩记录精确配对 ──
+  console.log('[5.5] DSH：0.4.x profileMode 阈值 + compaction start/end 精确配对')
+  assert(dshReader.dshAutoCompactThreshold(131072, true) === 98304, '0.4.x 阈值：128k → 98304（floor(min(W×0.9, W−32768))）')
+  assert(dshReader.dshAutoCompactThreshold(500000, true) === 450000, '0.4.x 阈值：500k → 450000')
+  assert(dshReader.dshAutoCompactThreshold(32768, true) === 0, '0.4.x 阈值：小窗口钳到 0')
+  assert(dshReader.dshAutoCompactThreshold(500000) === 400000 && dshReader.dshAutoCompactThreshold(500000, false) === 400000, 'legacy 阈值保持窗口 × 0.8')
+  const profileParsed = dshReader.parseDshSessionLines(text, { profileMode: true })
+  assert(profileParsed?.autoCompactThresholdTokens === 450000 && profileParsed?.maxTokens === 500000, 'profileMode 解析走 0.4.x 阈值公式')
+
+  const startSnap = dshReader.parseDshSessionSnapshot(text)
+  assert(startSnap.compacting === true && startSnap.patch?.compactions === 1, '未闭合 compaction/start：compacting=true 且计为 1 次（兼容旧夹具）')
+  assert(startSnap.lastCompactionError === null, '无失败记录时 lastCompactionError 为空')
+
+  const recordsText = (records) => `${records.map((r) => JSON.stringify(r)).join('\n')}\n`
+  const pairedSnap = dshReader.parseDshSessionSnapshot(recordsText([
+    { type: 'compaction/start', data: { compactionId: 'c1' } },
+    { type: 'compaction/summary', data: { compactionId: 'c1' } },
+    { type: 'compaction/end', data: { compactionId: 'c1' } }
+  ]))
+  assert(pairedSnap.patch?.compactions === 1 && pairedSnap.compacting === false, 'start+summary+end 三条记录配对计为 1 次而非 3 次')
+
+  const mixedSnap = dshReader.parseDshSessionSnapshot(recordsText([
+    { type: 'compaction/start', data: { compactionId: 'c1' } },
+    { type: 'compaction/summary', data: { compactionId: 'c1' } },
+    { type: 'compaction/end', data: { compactionId: 'c1' } },
+    { type: 'compaction/start', data: { compactionId: 'c2' } }
+  ]))
+  assert(mixedSnap.patch?.compactions === 2 && mixedSnap.compacting === true, '已配对成功 end 不重复计数，末尾孤立 start 计 1 并标进行中')
+
+  const failedSnap = dshReader.parseDshSessionSnapshot(recordsText([
+    { type: 'compaction/start', data: {} },
+    { type: 'compaction/end', data: { error: 'context overflow' } }
+  ]))
+  assert(!failedSnap.patch?.compactions && failedSnap.lastCompactionError === 'context overflow' && failedSnap.compacting === false, 'compaction/end 带 error：记失败不记成功次数')
+
+  const orphanSnap = dshReader.parseDshSessionSnapshot(recordsText([
+    { type: 'compaction/summary', data: {} },
+    { type: 'session.compacted', data: {} }
+  ]))
+  assert(orphanSnap.patch?.compactions === 2 && orphanSnap.compacting === false, '孤立 summary 与旧式含 compact 类型按历史压缩补计')
+
+  // profile 模式缺省根：未传 sessionsRoot、未设 AGENTDECK_DSH_SESSIONS_ROOT 时查 ~/.dsh/sessions
+  const prevDshHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  const prevDshRootEnv = process.env.AGENTDECK_DSH_SESSIONS_ROOT
+  delete process.env.AGENTDECK_DSH_SESSIONS_ROOT
+  const profileHome = path.join(tmp, 'dsh-profile-home')
+  const profileSid = 'dsh-profile-sess-1'
+  const profileProjDir = path.join(profileHome, '.dsh', 'sessions', '--D--proj', profileSid)
+  fs.mkdirSync(profileProjDir, { recursive: true })
+  const profileReaderText = recordsText([
+    { type: 'request/context', data: { model: 'deepseek-v4-pro', contextWindow: 500000 } },
+    { type: 'assistant/message', data: { usage: { inputTokens: 3000, cacheReadTokens: 1000, outputTokens: 200 } } }
+  ])
+  fs.writeFileSync(path.join(profileProjDir, 'session.jsonl.zstd'), zstdCompressSync(Buffer.from(profileReaderText, 'utf8')))
+  process.env.HOME = profileHome
+  process.env.USERPROFILE = profileHome
+  const profileRead = dshReader.readDshContextUsage(profileSid, { profileMode: true })
+  assert(profileRead.patch?.usedTokens === 4200 && profileRead.patch?.autoCompactThresholdTokens === 450000, 'profileMode 缺省根查 ~/.dsh/sessions 且阈值按 0.4.x 公式')
+  const profileSnapshot = dshReader.readDshSessionSnapshot(profileSid, { profileMode: true })
+  assert(profileSnapshot.compacting === false && profileSnapshot.lastCompactionError === null, 'profile 快照压缩字段齐备')
+  if (prevDshRootEnv === undefined) delete process.env.AGENTDECK_DSH_SESSIONS_ROOT
+  else process.env.AGENTDECK_DSH_SESSIONS_ROOT = prevDshRootEnv
+  process.env.HOME = prevDshHome.HOME
+  process.env.USERPROFILE = prevDshHome.USERPROFILE
+  if (prevDshHome.HOME === undefined) delete process.env.HOME
+  if (prevDshHome.USERPROFILE === undefined) delete process.env.USERPROFILE
 }
 
 console.log('[6] DSH ACP：回合期间轮询上报 + 回合结束补采')
@@ -590,6 +753,95 @@ process.stdin.on('data', (chunk) => {
   assert(ctx.some((p) => p.usedTokens === 2300), 'ACP 回合期间轮询上报 dsh 落盘上下文（2300）')
   assert(ctx.some((p) => p.maxTokens === 500000 && p.autoCompactThresholdTokens === 400000), 'ACP 上报带窗口与 80% 阈值')
   await session.close()
+  delete process.env.AGENTDECK_DSH_CTX_POLL_MS
+}
+
+console.log('[7] DSH ACP profile：usage_update 后仍从磁盘捕获压缩生命周期 + 0.4.x 阈值')
+{
+  const fakeProfileAcp = path.join(tmp, 'fake-profile-acp.cjs')
+  fs.writeFileSync(fakeProfileAcp, `
+const fs = require('node:fs')
+const path = require('node:path')
+const zlib = require('node:zlib')
+let buf = ''
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+const writeRecords = (records, append) => {
+  const root = process.env.AGENTDECK_DSH_SESSIONS_ROOT
+  const dir = path.join(root, 'profile-proj', 'acp-profile-1')
+  fs.mkdirSync(dir, { recursive: true })
+  const text = records.map((r) => JSON.stringify(r)).join('\\n') + '\\n'
+  const payload = zlib.zstdCompressSync(Buffer.from(text, 'utf8'))
+  if (append) fs.appendFileSync(path.join(dir, 'session.jsonl.zstd'), payload)
+  else fs.writeFileSync(path.join(dir, 'session.jsonl.zstd'), payload)
+}
+const baseRecords = () => [
+  { type: 'request/context', data: { model: 'deepseek-v4-pro', contextWindow: 500000 } },
+  { type: 'assistant/message', data: { usage: { inputTokens: 900, cacheReadTokens: 100, outputTokens: 50 } } }
+]
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let idx
+  while ((idx = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) continue
+    let m
+    try { m = JSON.parse(line) } catch { continue }
+    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: true, close: true } } } })
+    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'acp-profile-1' } })
+    else if (m.method === 'session/prompt') {
+      const text = (m.params.prompt ?? []).map((b) => b.text).join('')
+      // 协议直推 usage_update（占用主通道）；ACP 不推任何压缩事件，压缩只写落盘
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'usage_update', used: 1234, size: 500000 } } })
+      if (text.includes('FAIL_COMPACT')) {
+        setTimeout(() => writeRecords([
+          { type: 'compaction/start', data: { compactionId: 'c2' } },
+          { type: 'compaction/end', data: { compactionId: 'c2', error: 'mock disk compaction exploded' } }
+        ], true), 150)
+        setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }), 500)
+      } else {
+        writeRecords(baseRecords())
+        setTimeout(() => writeRecords([...baseRecords(), { type: 'compaction/start', data: { compactionId: 'c1' } }]), 250)
+        setTimeout(() => writeRecords([...baseRecords(), { type: 'compaction/start', data: { compactionId: 'c1' } }, { type: 'compaction/summary', data: { compactionId: 'c1' } }, { type: 'compaction/end', data: { compactionId: 'c1' } }]), 600)
+        setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }), 1000)
+      }
+    }
+    else if (m.method === 'session/cancel') send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'cancelled' } })
+    else if (typeof m.id === 'number') send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`)
+  process.env.AGENTDECK_DSH_SESSIONS_ROOT = path.join(tmp, 'dsh-profile-acp-sessions')
+  process.env.AGENTDECK_DSH_CTX_POLL_MS = '80'
+  const profileCtx = []
+  const profileStatuses = []
+  let profileEnd = null
+  const profileSession = await dshAcp.startDshAcpSession({
+    prompt: 'hi profile',
+    workdir: tmp,
+    mode: 'yolo',
+    acp: { node: process.execPath, bin: fakeProfileAcp, mode: 'profile' },
+    events: {
+      onEvent: (e) => { if (e.kind === 'status') profileStatuses.push(e.text) },
+      onContextUsage: (patch) => profileCtx.push(patch),
+      onTurnEnd: (r) => { profileEnd = r }
+    }
+  })
+  assert(profileSession.sessionId === 'acp-profile-1', 'profile fake ACP 会话建立')
+  assert(profileEnd?.ok === true, 'profile 回合正常收尾')
+  assert(profileCtx.some((p) => p.usedTokens === 1234 && p.maxTokens === 500000 && p.maxTokensSource === 'provider' && p.autoCompactThresholdTokens === 450000), 'profile usage_update 附带 0.4.x 自动压缩阈值（450000）')
+  assert(profileStatuses.includes('✦ DSH 正在压缩会话上下文…'), 'usage_update 后磁盘轮询仍捕获压缩进行中状态')
+  assert(profileStatuses.includes('✦ DSH 已压缩会话上下文'), 'usage_update 后磁盘轮询仍捕获压缩完成状态')
+  assert(profileCtx.some((p) => p.compactEvent === true && p.compactions === 1), '压缩完成上报 compactEvent + compactions')
+  assert(profileCtx.every((p) => p.usedTokens === undefined || p.usedTokens === 1234), '磁盘轮询不覆盖协议实时 usedTokens')
+  // 第二回合：失败压缩（end 带 error）→ 失败状态行，且不计成功压缩
+  const failEnd = await profileSession.send('FAIL_COMPACT').then(() => null, (e) => e)
+  assert(failEnd === null, 'profile 第二回合正常收尾')
+  assert(profileStatuses.includes('✦ DSH 上下文压缩失败：mock disk compaction exploded'), '磁盘捕获压缩失败并发状态行')
+  const doneCount = profileStatuses.filter((t) => t === '✦ DSH 已压缩会话上下文').length
+  assert(doneCount === 1, '失败压缩不计入完成状态（仍只播报过 1 次完成）')
+  await profileSession.close()
   delete process.env.AGENTDECK_DSH_CTX_POLL_MS
 }
 

@@ -21,23 +21,14 @@ const providerLimitsCache = new Map<string, { expiresAt: number; limits: Map<str
 /** 解析 `/config/providers`（或回退 `/provider`）里每个 provider 下各 model 的 limit.context，
  *  同时索引 `${providerId}/${modelId}` 与 `${modelId}` 两种小写键，供不同形态的 activeModel 命中 */
 function collectProviderContextLimits(payload: unknown, limits: Map<string, number>): void {
-  const root = jsonObject(payload)
-  const data = jsonObject(root.data)
-  const source = root.providers ?? data.providers ?? payload
+  const root = jsonObject(payload), source = root.providers ?? jsonObject(root.data).providers ?? payload
   const addProvider = (providerId: string, rawModels: unknown) => {
     const pid = providerId.trim().toLowerCase()
     for (const [modelId, rawModel] of Object.entries(jsonObject(rawModels))) {
-      const model = jsonObject(rawModel)
-      const rawLimit = model.limit
-      const context = numberValue(rawLimit)
-        ?? numberValue(jsonObject(rawLimit).context)
-        ?? numberValue(jsonObject(rawLimit).contextWindow)
-        ?? numberValue(jsonObject(rawLimit).maxTokens)
-        ?? numberValue(model.context)
-        ?? numberValue(model.contextWindow)
+      const model = jsonObject(rawModel), rawLimit = model.limit, lim = jsonObject(rawLimit)
+      const context = numberValue(rawLimit) ?? numberValue(lim.context) ?? numberValue(lim.contextWindow) ?? numberValue(lim.maxTokens) ?? numberValue(model.context) ?? numberValue(model.contextWindow)
       if (context === undefined || !Number.isFinite(context) || context <= 0) continue
-      const maxTokens = Math.round(context)
-      const mid = modelId.trim().toLowerCase()
+      const maxTokens = Math.round(context), mid = modelId.trim().toLowerCase()
       if (!mid) continue
       if (pid) limits.set(`${pid}/${mid}`, maxTokens)
       limits.set(mid, maxTokens)
@@ -45,18 +36,30 @@ function collectProviderContextLimits(payload: unknown, limits: Map<string, numb
   }
   if (Array.isArray(source)) {
     for (const entry of source) {
-      const provider = jsonObject(entry)
-      const pid = stringValue(provider.id ?? provider.providerID ?? provider.providerId ?? provider.name)
-      addProvider(pid, provider.models)
+      const p = jsonObject(entry)
+      addProvider(stringValue(p.id ?? p.providerID ?? p.providerId ?? p.name), p.models)
     }
     return
   }
   for (const [providerId, entry] of Object.entries(jsonObject(source))) {
-    const provider = jsonObject(entry)
-    addProvider(providerId, provider.models ?? provider)
+    const p = jsonObject(entry)
+    addProvider(providerId, p.models ?? p)
   }
 }
 
+function splitOpencodeModel(raw?: string): { providerID: string; modelID: string } | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const slash = trimmed.indexOf('/')
+  if (slash <= 0 || slash >= trimmed.length - 1) return undefined
+  const providerID = trimmed.slice(0, slash).trim()
+  const modelID = trimmed.slice(slash + 1).trim()
+  return providerID && modelID ? { providerID, modelID } : undefined
+}
+function extractSessionId(value: RecordValue): string {
+  const data = jsonObject(value.data), session = jsonObject(value.session), result = jsonObject(value.result)
+  return stringValue(value.id ?? value.sessionID ?? value.sessionId ?? data.id ?? data.sessionID ?? data.sessionId ?? session.id ?? session.sessionID ?? session.sessionId ?? result.id ?? result.sessionID ?? result.sessionId)
+}
 function stringValue(value: unknown, fallback = ''): string { return typeof value === 'string' ? value : fallback }
 function numberValue(value: unknown): number | undefined { return typeof value === 'number' && Number.isFinite(value) ? value : undefined }
 function parseJson(text: string): unknown { try { return JSON.parse(text) } catch { return undefined } }
@@ -69,14 +72,8 @@ function responseJson(response: Response, timeoutMs = 15_000): Promise<unknown> 
 function payloadOf(value: RecordValue): RecordValue { return jsonObject(value.properties ?? value.payload ?? value.data ?? value) }
 function eventType(value: RecordValue): string { return stringValue(value.type ?? value.event ?? value.name) }
 function eventSession(value: RecordValue, payload: RecordValue): string {
-  const part = jsonObject(payload.part ?? value.part)
-  const info = jsonObject(payload.info ?? value.info)
-  return stringValue(
-    value.sessionID ?? value.sessionId
-    ?? payload.sessionID ?? payload.sessionId
-    ?? part.sessionID ?? part.sessionId
-    ?? info.sessionID ?? info.sessionId
-  )
+  const part = jsonObject(payload.part ?? value.part), info = jsonObject(payload.info ?? value.info)
+  return stringValue(value.sessionID ?? value.sessionId ?? payload.sessionID ?? payload.sessionId ?? part.sessionID ?? part.sessionId ?? info.sessionID ?? info.sessionId)
 }
 function eventSequence(value: RecordValue, payload: RecordValue): number | undefined { return numberValue(value.seq) ?? numberValue(value.sequence) ?? numberValue(payload.seq) ?? numberValue(payload.sequence) }
 
@@ -115,7 +112,7 @@ export class OpencodeServerClient {
     this.directory = options.directory
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000
   }
-  private async request(path: string, init: RequestInit = {}): Promise<Response> {
+  private async request(path: string, init: RequestInit = {}, timeoutMs = this.requestTimeoutMs): Promise<Response> {
     const headers = new Headers(init.headers)
     if (!headers.has('accept')) headers.set('accept', 'application/json')
     if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
@@ -137,10 +134,7 @@ export class OpencodeServerClient {
     request.catch(() => {})
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<Response>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort()
-        reject(new OpencodeServerUnavailableError(`OpenCode request timed out: ${path}`))
-      }, this.requestTimeoutMs)
+      timer = setTimeout(() => { controller.abort(); reject(new OpencodeServerUnavailableError(`OpenCode request timed out: ${path}`)) }, timeoutMs)
     })
     try { return await Promise.race([request, timeout]) } finally {
       if (timer) clearTimeout(timer)
@@ -166,11 +160,11 @@ export class OpencodeServerClient {
     }
     return { ok: false, error: `OpenCode server version probe failed: ${lastError || 'unknown error'}` }
   }
-  private async json(path: string, method: string, body?: unknown): Promise<unknown> {
+  private async json(path: string, method: string, body?: unknown, timeoutMs = this.requestTimeoutMs): Promise<unknown> {
     let response: Response
-    try { response = await this.request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }) }
+    try { response = await this.request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, timeoutMs) }
     catch (error) { throw new OpencodeServerUnavailableError(error instanceof Error ? error.message : String(error)) }
-    const value = await responseJson(response, this.requestTimeoutMs)
+    const value = await responseJson(response, timeoutMs)
     if (!response.ok) {
       const object = jsonObject(value)
       throw new Error(`OpenCode ${method} ${path} failed: ${stringValue(object.message ?? object.error, `HTTP ${response.status}`)}`)
@@ -187,19 +181,13 @@ export class OpencodeServerClient {
       if (!String(error).includes('HTTP 404')) throw error
       value = jsonObject(await this.json('/session/create', 'POST', { ...body, directory }))
     }
-    const data = jsonObject(value.data)
-    const session = jsonObject(value.session)
-    const result = jsonObject(value.result)
-    const id = stringValue(value.id ?? value.sessionID ?? value.sessionId ?? data.id ?? data.sessionID ?? data.sessionId ?? session.id ?? session.sessionID ?? session.sessionId ?? result.id ?? result.sessionID ?? result.sessionId)
+    const id = extractSessionId(value)
     if (!id) throw new Error('OpenCode server returned no session id')
     return id
   }
   async forkSession(sourceSessionId: string, directory = this.directory || process.cwd()): Promise<string> {
     const value = jsonObject(await this.json(this.query(`/session/${encodeURIComponent(sourceSessionId)}/fork`, directory), 'POST', {}))
-    const data = jsonObject(value.data)
-    const session = jsonObject(value.session)
-    const result = jsonObject(value.result)
-    const id = stringValue(value.id ?? value.sessionID ?? value.sessionId ?? data.id ?? data.sessionID ?? data.sessionId ?? session.id ?? session.sessionID ?? session.sessionId ?? result.id ?? result.sessionID ?? result.sessionId)
+    const id = extractSessionId(value)
     if (!id || id === sourceSessionId) throw new Error('OpenCode server fork returned no new session id')
     return id
   }
@@ -260,38 +248,39 @@ export class OpencodeServerClient {
         const headers = new Headers({ accept: 'application/json' })
         if (this.directory) headers.set('x-opencode-directory', encodeURIComponent(this.directory))
         return await this.fetchFn(new URL(this.query(path, directory), this.baseUrl), { headers, signal: controller.signal })
-      } catch {
-        return null
-      } finally {
-        clearTimeout(timer)
-      }
+      } catch { return null } finally { clearTimeout(timer) }
     }
     try {
       let response = await fetchLimits('/config/providers')
       if (!response || response.status === 404) response = await fetchLimits('/provider')
-      if (response?.ok) {
-        collectProviderContextLimits(await responseJson(response, PROVIDER_LIMITS_TIMEOUT_MS), limits)
-      }
-    } catch {
-      // 静默失败：窗口上限交给推断/目录兜底，不阻断回合
-    }
-    if (limits.size > 0) {
-      providerLimitsCache.set(cacheKey, { expiresAt: Date.now() + PROVIDER_LIMITS_TTL_MS, limits: new Map(limits) })
-    }
+      if (response?.ok) collectProviderContextLimits(await responseJson(response, PROVIDER_LIMITS_TIMEOUT_MS), limits)
+    } catch { /* 静默失败：窗口上限交给推断/目录兜底，不阻断回合 */ }
+    if (limits.size > 0) providerLimitsCache.set(cacheKey, { expiresAt: Date.now() + PROVIDER_LIMITS_TTL_MS, limits: new Map(limits) })
     return limits
   }
   /** 触发一次服务端原生上下文压缩：优先 `POST /session/{id}/summarize`，404 回退 `/compact`。
-   *  model 形如 `providerId/modelId` 时精确指定模型，否则沿用会话当前模型（空 body）。 */
-  async summarize(sessionId: string, directory = this.directory || process.cwd(), model?: string): Promise<void> {
-    const body: RecordValue = {}
-    const parsed = model?.includes('/') ? model.split('/', 2) : undefined
-    if (parsed && parsed[0] && parsed[1]) body.model = { providerID: parsed[0], modelID: parsed[1] }
+   *  OpenCode 1.19.6 要求顶层 `{ providerID, modelID }`；缺省时从最近消息反查，默认超时 120s。 */
+  async summarize(sessionId: string, directory = this.directory || process.cwd(), model?: string, timeoutMs = Math.max(this.requestTimeoutMs, 120_000)): Promise<void> {
+    let resolved = splitOpencodeModel(model)
+    if (!resolved) {
+      let msgs: unknown[] = []
+      try { msgs = await this.messages(sessionId, '') } catch (err) { if (!directory || err instanceof OpencodeServerUnavailableError) throw err }
+      if (!msgs.length && directory) msgs = await this.messages(sessionId, directory)
+      for (let i = msgs.length - 1; i >= 0 && !resolved; i--) {
+        const info = jsonObject(jsonObject(msgs[i]).info ?? msgs[i])
+        const infoModel = jsonObject(info.model)
+        const pid = stringValue(info.providerID ?? info.providerId ?? infoModel.providerID ?? infoModel.providerId).trim()
+        const mid = stringValue(info.modelID ?? info.modelId ?? infoModel.modelID ?? infoModel.modelId).trim()
+        resolved = pid && mid ? { providerID: pid, modelID: mid } : (typeof info.model === 'string' ? splitOpencodeModel(info.model) : undefined)
+      }
+    }
+    if (!resolved) throw new Error('OpenCode 上下文压缩需要明确模型（providerID/modelID），当前会话尚无模型记录')
     const base = `/session/${encodeURIComponent(sessionId)}`
     try {
-      await this.json(this.query(`${base}/summarize`, directory), 'POST', body)
+      await this.json(this.query(`${base}/summarize`, directory), 'POST', resolved, timeoutMs)
     } catch (error) {
       if (!String(error).includes('HTTP 404')) throw error
-      await this.json(this.query(`${base}/compact`, directory), 'POST', body)
+      await this.json(this.query(`${base}/compact`, directory), 'POST', resolved, timeoutMs)
     }
   }
   async permissionReply(requestId: string | number, decision: 'allow' | 'deny', directory = this.directory || process.cwd(), replyOverride?: 'once' | 'always' | 'reject', reason?: string): Promise<void> {
@@ -385,46 +374,24 @@ const remoteSessionGuards = new Map<string, OpencodeRemoteSessionGuard>()
 
 function normalizeServerBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '')
-  try {
-    const parsed = new URL(trimmed)
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`
-  } catch {
-    return trimmed
-  }
+  try { const p = new URL(trimmed); return `${p.protocol}//${p.host}${p.pathname.replace(/\/+$/, '')}` } catch { return trimmed }
 }
 
-function remoteSessionGuardKey(baseUrl: string, sessionId: string): string {
-  return `${normalizeServerBaseUrl(baseUrl)}::${sessionId}`
-}
+function remoteSessionGuardKey(baseUrl: string, sessionId: string): string { return `${normalizeServerBaseUrl(baseUrl)}::${sessionId}` }
 
 function getOrCreateRemoteSessionGuard(baseUrl: string, sessionId: string): { key: string; guard: OpencodeRemoteSessionGuard } {
   const baseUrlKey = normalizeServerBaseUrl(baseUrl)
   const key = `${baseUrlKey}::${sessionId}`
   let guard = remoteSessionGuards.get(key)
   if (!guard) {
-    guard = {
-      baseUrlKey,
-      sessionId,
-      inFlightAborts: new Set(),
-      priorAssistantMessageIds: new Set(),
-      priorPartIds: new Set(),
-      priorPartSignatures: new Map()
-    }
+    guard = { baseUrlKey, sessionId, inFlightAborts: new Set(), priorAssistantMessageIds: new Set(), priorPartIds: new Set(), priorPartSignatures: new Map() }
     remoteSessionGuards.set(key, guard)
     if (remoteSessionGuards.size > MAX_REMOTE_SESSION_GUARDS) {
       let evictKey: string | undefined
-      for (const [candidateKey, candidate] of remoteSessionGuards) {
-        if (candidateKey === key) continue
-        if (candidate.inFlightAborts.size === 0 && !candidate.abortPoisonError) {
-          evictKey = candidateKey
-          break
-        }
+      for (const [k, c] of remoteSessionGuards) {
+        if (k !== key && c.inFlightAborts.size === 0 && !c.abortPoisonError) { evictKey = k; break }
       }
-      if (!evictKey) {
-        for (const candidateKey of remoteSessionGuards.keys()) {
-          if (candidateKey !== key) { evictKey = candidateKey; break }
-        }
-      }
+      if (!evictKey) for (const k of remoteSessionGuards.keys()) if (k !== key) { evictKey = k; break }
       if (evictKey) remoteSessionGuards.delete(evictKey)
     }
   }
@@ -432,27 +399,16 @@ function getOrCreateRemoteSessionGuard(baseUrl: string, sessionId: string): { ke
 }
 
 function clearRemoteSessionGuard(key: string, guard: OpencodeRemoteSessionGuard): void {
-  if (remoteSessionGuards.get(key) === guard && guard.inFlightAborts.size === 0) {
-    remoteSessionGuards.delete(key)
-  }
+  if (remoteSessionGuards.get(key) === guard && guard.inFlightAborts.size === 0) remoteSessionGuards.delete(key)
 }
 
 /** 跨实例查询某远端 sessionId 是否存在未确认或仍在途的 /abort（供 opencode.ts CLI 回退门禁拦截绕过） */
 export function findUnconfirmedOpencodeAbort(sessionId: string | undefined, baseUrl?: string): string | undefined {
   const trimmed = sessionId?.trim()
   if (!trimmed) return undefined
-  if (baseUrl) {
-    const guard = remoteSessionGuards.get(remoteSessionGuardKey(baseUrl, trimmed))
-    if (!guard) return undefined
-    if (guard.abortPoisonError) return guard.abortPoisonError
-    if (guard.inFlightAborts.size > 0) return 'OpenCode session abort still in flight; session cannot be safely reused'
-    return undefined
-  }
-  for (const guard of remoteSessionGuards.values()) {
-    if (guard.sessionId !== trimmed) continue
-    if (guard.abortPoisonError) return guard.abortPoisonError
-    if (guard.inFlightAborts.size > 0) return 'OpenCode session abort still in flight; session cannot be safely reused'
-  }
+  const check = (g?: OpencodeRemoteSessionGuard) => g?.abortPoisonError ?? (g && g.inFlightAborts.size > 0 ? 'OpenCode session abort still in flight; session cannot be safely reused' : undefined)
+  if (baseUrl) return check(remoteSessionGuards.get(remoteSessionGuardKey(baseUrl, trimmed)))
+  for (const g of remoteSessionGuards.values()) if (g.sessionId === trimmed) { const err = check(g); if (err) return err }
   return undefined
 }
 
@@ -617,13 +573,25 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         }
       }
       let cursor = 0
-      type ActiveTurn = { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; messageIds: Set<string>; partIds: Set<string>; promptSent: boolean; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean }
+      type PendingOverflow = { message: string; payload: RecordValue; timer: ReturnType<typeof setTimeout> }
+      type ActiveTurn = { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; messageIds: Set<string>; partIds: Set<string>; promptSent: boolean; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean; errorMessageIds?: Set<string>; pendingOverflow?: PendingOverflow }
       let active: ActiveTurn | undefined
       /** 跨实例共享的历史已结回合消息/分片 ID 集合：防止跨回合或 detach→resume 后轮询或 SSE 重放把旧消息冒充新回合回复 */
       const priorAssistantMessageIds = guard.priorAssistantMessageIds
       const priorPartIds = guard.priorPartIds
       const seen = new Set<string>()
       const accountedSteps = new Set<string>()
+      const compactionParts = new Set<string>()
+      const clearPendingOverflow = (turn: ActiveTurn | undefined) => {
+        if (!turn?.pendingOverflow) return
+        clearTimeout(turn.pendingOverflow.timer)
+        turn.pendingOverflow = undefined
+      }
+      const cancelPendingOverflow = () => {
+        if (!active || active.ended || !active.pendingOverflow) return
+        clearPendingOverflow(active)
+        emit({ kind: 'status', type: 'session.overflow.recovering', durability: 'live', durable: false, text: '✦ OpenCode 上下文溢出，正在自动压缩恢复…' })
+      }
       const emit = (event: Omit<TaskEvent, 'seq' | 'ts'>) => {
         if (event.kind === 'tool' && event.data && typeof event.data === 'object') {
           const data = event.data as Record<string, unknown>
@@ -641,6 +609,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       const finish = (ok: boolean, error?: string, responseOverride?: string) => {
         const turn = active
         if (!turn || turn.ended) return
+        clearPendingOverflow(turn)
         turn.ended = true; active = undefined
         for (const mid of turn.messageIds) priorAssistantMessageIds.add(mid)
         for (const pid of turn.partIds) priorPartIds.add(pid)
@@ -654,6 +623,19 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         // 收口用本回合自己的通道：终态带着本回合身份发出，随后到达的旧回合事件不会被记到新回合
         turnEvents?.onTurnEnd({ ok, response, error, tokenCount: turn.tokens, durationMs, delegationText: allText && allText !== response ? allText : undefined })
         turn.resolve({ ok, response, error, tokenCount: turn.tokens, durationMs })
+      }
+      const failPendingOverflow = (turn: ActiveTurn) => {
+        const pending = turn.pendingOverflow
+        if (!pending) return
+        clearPendingOverflow(turn)
+        if (closed || active !== turn || turn.ended) return
+        emit({ kind: 'error', type: 'session.error', durability: 'durable', durable: true, text: pending.message, data: pending.payload })
+        finish(false, pending.message)
+      }
+      const overflowGraceMs = () => {
+        const raw = process.env.AGENTDECK_OPENCODE_OVERFLOW_GRACE_MS?.trim()
+        const parsed = raw ? Number(raw) : NaN
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 2500
       }
       const handleEvent = async (value: unknown) => {
         const raw = jsonObject(value); const type = eventType(raw); const payload = payloadOf(raw); const sid = eventSession(raw, payload)
@@ -723,8 +705,9 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
             if (allPartsHistorical) return
           }
         }
-        // 非增量压缩事件（如 session.compacted / compaction）：显式标记一次上下文压缩
+        // 非增量压缩事件（如 session.compacted / compaction）：显式标记一次上下文压缩并取消待决 overflow
         if (/(?:compaction|compacted)/i.test(type) && !type.endsWith('delta')) {
+          cancelPendingOverflow()
           turnEvents?.onContextUsage?.({ compactEvent: true })
         }
         if (active) turnMonitor?.noteActivity('attributed-message', type)
@@ -767,6 +750,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           if (deltaPid) active?.partIds.add(deltaPid)
           const field = stringValue(payload.field).toLowerCase(); const delta = stringValue(payload.delta); if (!delta) return
           const mapped = field.includes('reason') ? 'reasoning.delta' : field.includes('compaction') ? 'compaction.delta' : field.includes('input') || field.includes('tool') ? 'tool.input.delta' : 'text.delta'
+          if ((mapped === 'text.delta' || mapped === 'reasoning.delta' || mapped === 'compaction.delta') && (!deltaMid || !active?.errorMessageIds?.has(deltaMid))) cancelPendingOverflow()
           if (mapped === 'text.delta' && active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta)
           emit({ kind: 'text', type: mapped, durability: 'live', durable: false, text: delta, data: payload }); return
         }
@@ -774,8 +758,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           // assistant info 直报 providerID/modelID：更新活跃模型（供窗口上限命中与上报标注）
           const info = jsonObject(payload.info ?? raw.info)
           noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
-          const mid = stringValue(info.id)
-          if (mid && stringValue(info.role) !== 'user') active?.messageIds.add(mid)
+          const mid = stringValue(info.id); const role = stringValue(info.role)
+          if (mid && role !== 'user') active?.messageIds.add(mid)
+          const hasErr = typeof info.error === 'string' ? !!info.error.trim() : Object.keys(jsonObject(info.error)).length > 0
+          if (hasErr && mid && active) (active.errorMessageIds ??= new Set()).add(mid)
+          else if (role === 'assistant' && !hasErr && (!mid || !active?.errorMessageIds?.has(mid))) cancelPendingOverflow()
         }
         if (type === 'message.updated' && Array.isArray(payload.parts)) {
           for (const part of payload.parts) await handleEvent({ id: `part:${stringValue(jsonObject(part).id)}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
@@ -789,6 +776,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           if (partId) active?.partIds.add(partId)
           if (partType === 'text' && typeof part.text === 'string') {
             const id = stringValue(part.id, `text-${active?.text.size ?? 0}`); const previous = active?.text.get(id) ?? ''; active?.text.set(id, part.text)
+            if (part.text && part.text !== previous && (!partMid || !active?.errorMessageIds?.has(partMid))) cancelPendingOverflow()
             if (part.text.length > previous.length && part.text.startsWith(previous)) emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: part.text.slice(previous.length) })
             else if (part.text !== previous) emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: part.text })
           } else if (partType === 'reasoning' && typeof part.text === 'string') {
@@ -796,7 +784,14 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
             const previous = active?.reasoning.get(id) ?? ''
             active?.reasoning.set(id, part.text)
             const delta = part.text.startsWith(previous) ? part.text.slice(previous.length) : part.text
-            if (delta) emit({ kind: 'text', type: 'reasoning.delta', durability: 'live', durable: false, text: delta, data: { reasoning: true } })
+            if (delta) { if (!partMid || !active?.errorMessageIds?.has(partMid)) cancelPendingOverflow(); emit({ kind: 'text', type: 'reasoning.delta', durability: 'live', durable: false, text: delta, data: { reasoning: true } }) }
+          } else if (partType === 'compaction') {
+            cancelPendingOverflow()
+            if (!partId || !compactionParts.has(partId)) {
+              if (partId) compactionParts.add(partId)
+              const label = part.overflow ? '✦ OpenCode 上下文溢出，正在自动压缩…' : part.auto === false ? '✦ OpenCode 正在手动压缩会话上下文…' : '✦ OpenCode 正在自动压缩会话上下文…'
+              emit({ kind: 'status', type: 'compaction.started', durability: 'durable', durable: true, text: label, data: part })
+            }
           }
           else if (partType === 'tool') {
             const state = jsonObject(part.state); const status = stringValue(state.status ?? part.status); const name = stringValue(part.tool ?? part.name, 'tool')
@@ -813,9 +808,9 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           } else if (partType === 'subtask' || partType === 'agent') emit({ kind: 'status', type: 'agent.fork', durability: 'durable', durable: true, text: stringValue(part.agent ?? part.name), data: part })
           return
         }
-        if (type === 'session.next.reasoning.delta') { emit({ kind: 'text', type: 'reasoning.delta', durability: 'live', durable: false, text: stringValue(payload.delta), data: payload }); return }
-        if (type === 'session.next.text.delta') { const delta = stringValue(payload.delta); if (delta) { if (active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta); emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: delta, data: payload }) }; return }
-        if (type === 'session.next.tool.input.delta' || type === 'session.next.compaction.delta') { emit({ kind: 'text', type: type.endsWith('compaction.delta') ? 'compaction.delta' : 'tool.input.delta', durability: 'live', durable: false, text: stringValue(payload.delta ?? payload.text), data: payload }); return }
+        if (type === 'session.next.reasoning.delta') { const delta = stringValue(payload.delta); if (delta) cancelPendingOverflow(); emit({ kind: 'text', type: 'reasoning.delta', durability: 'live', durable: false, text: delta, data: payload }); return }
+        if (type === 'session.next.text.delta') { const delta = stringValue(payload.delta); if (delta) { cancelPendingOverflow(); if (active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta); emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: delta, data: payload }) }; return }
+        if (type === 'session.next.tool.input.delta' || type === 'session.next.compaction.delta') { const delta = stringValue(payload.delta ?? payload.text); if (delta && type.endsWith('compaction.delta')) cancelPendingOverflow(); emit({ kind: 'text', type: type.endsWith('compaction.delta') ? 'compaction.delta' : 'tool.input.delta', durability: 'live', durable: false, text: delta, data: payload }); return }
         if (type === 'session.next.step.ended' || type === 'step-finish' || type === 'step_finish') { const stepId = stringValue(payload.partID ?? payload.partId ?? payload.stepId)
           if (stepId && accountedSteps.has(stepId)) return
           if (stepId) accountedSteps.add(stepId)
@@ -823,13 +818,22 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (type === 'session.error' || type === 'error' || type === 'session.next.step.failed') {
           const errorObject = jsonObject(payload.error); const errorData = jsonObject(errorObject.data)
           const message = stringValue(payload.message ?? errorObject.message ?? errorData.message ?? errorData.error ?? payload.error, 'OpenCode session error')
+          const errMid = stringValue(payload.messageID ?? payload.messageId ?? errorObject.messageID ?? errorObject.messageId)
+          if (errMid && active) (active.errorMessageIds ??= new Set()).add(errMid)
+          if (stringValue(errorObject.name ?? payload.name ?? errorData.name) === 'ContextOverflowError' && active && !active.ended) {
+            const owner = active; clearPendingOverflow(owner)
+            emit({ kind: 'status', type: 'session.overflow', durability: 'live', durable: false, text: '✦ OpenCode 上下文溢出，等待自动压缩恢复…', data: payload })
+            owner.pendingOverflow = { message, payload, timer: setTimeout(() => failPendingOverflow(owner), overflowGraceMs()) }
+            return
+          }
           emit({ kind: 'error', type: 'session.error', durability: 'durable', durable: true, text: message, data: payload }); finish(false, message); return
         }
-        if (type.includes('compaction')) { const delta = stringValue(payload.delta ?? payload.text); if (type.endsWith('.delta')) emit({ kind: 'text', type: 'compaction.delta', durability: 'live', durable: false, text: delta, data: payload }); else emit({ kind: 'status', type, durability: 'durable', durable: true, text: stringValue(payload.reason ?? payload.message), data: payload }); return }
+        if (type.includes('compaction')) { const delta = stringValue(payload.delta ?? payload.text); if (type.endsWith('.delta')) { if (delta) cancelPendingOverflow(); emit({ kind: 'text', type: 'compaction.delta', durability: 'live', durable: false, text: delta, data: payload }) } else { cancelPendingOverflow(); emit({ kind: 'status', type, durability: 'durable', durable: true, text: stringValue(payload.reason ?? payload.message), data: payload }) } return }
         if (type === 'session.created' && (payload.parentID || payload.parentId || jsonObject(payload.info).parentID)) { emit({ kind: 'status', type: 'session.fork', durability: 'durable', durable: true, text: stringValue(payload.id ?? payload.sessionID ?? jsonObject(payload.info).id), data: payload }); return }
         if (type === 'session.fork' || type === 'session.forked' || type === 'fork') { emit({ kind: 'status', type: 'session.fork', durability: 'durable', durable: true, text: stringValue(payload.childID ?? payload.sessionID), data: payload }); return }
         const status = stringValue(payload.status ?? jsonObject(payload.status).type)
         if (type === 'session.idle' || (type === 'session.status' && ['idle', 'completed', 'done'].includes(status))) {
+          if (active?.pendingOverflow) { failPendingOverflow(active); return }
           // OpenCode can briefly become idle between tool-call steps. Treat
           // an empty idle as provisional and wait for the assistant text (or
           // a subsequent idle) so a tool-only intermediate message is not a
@@ -931,7 +935,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
                 await handleEvent({ id: `poll:${id}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
               }
             }
-            if (latestCompleted && stillSameTurn()) {
+            if (latestCompleted && stillSameTurn() && !pollTurn?.pendingOverflow) {
               await handleEvent({ id: `poll:idle:${latestCompleted}`, type: 'session.idle', properties: { sessionID: sessionId } })
             }
           } catch {}
@@ -1056,8 +1060,13 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         turnScoped: true,
         // 空闲态原生压缩：server 端 summarize（404 回退 compact）；回执标记一次压缩事件
         async compact() {
-          await client.summarize(sessionId, directory, activeModel)
-          return { ok: true, contextUsage: { compactEvent: true as const } }
+          try {
+            await client.summarize(sessionId, directory, activeModel, 120_000)
+            return { ok: true, contextUsage: { compactEvent: true as const, ...(activeModel ? { model: activeModel } : {}) } }
+          } catch (error) {
+            if (error instanceof OpencodeServerUnavailableError) throw error
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+          }
         },
         async send(content, stamp, opts) { const result = await runTurn(content, stamp, opts?.idleTimeoutMs); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
         async stop() {

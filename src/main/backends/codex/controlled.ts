@@ -8,6 +8,7 @@ import { buildCodexMcpOverrides } from '../mcp-injection'
 import { bindTurn, readTurnDelivery, type AgentBackend, type BackendSession, type BackendTurnResult, type BackendTurnStamp,
   type BackendTurnOptions, type TurnDelivery, type TurnMonitorController, type TurnMonitorRequest } from '../types'
 import { CodexApprovals } from './approvals'
+import { CodexCompaction, codexRpcContextUsage } from './compact'
 import { codexEffortFor } from './models'
 import { codexSystemArgs } from './options'
 import { CodexTurnEvents } from './turn-events'
@@ -58,6 +59,7 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
   const approvals = new CodexApprovals(rpc)
   let threadId = ''
   let active: ActiveTurn | undefined
+  let compaction: CodexCompaction | undefined
   const usedTurns = new Set<string>()
   let stopping: Promise<void> | undefined
 
@@ -78,7 +80,10 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
   }
 
   const closeQuietly = (reason: string) => { void rpc.close(reason).catch(() => {}) }
-  rpc.onEnd = reason => { if (active) finish(active, false, reason) }
+  rpc.onEnd = reason => {
+    compaction?.end(reason)
+    if (active) finish(active, false, reason)
+  }
 
   const receive = ({ method, params, requestId }: Frame) => {
     const turn = active
@@ -117,8 +122,19 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
   }
 
   rpc.onMessage = (method, params, requestId, bytes) => {
-    const frame = { method, params, requestId }
     const turn = active
+    if (requestId === undefined && threadId && params.threadId === threadId) {
+      if (compaction) {
+        compaction.receive(method, params, usedTurns)
+        return
+      }
+      if (method === 'thread/tokenUsage/updated') {
+        const patch = codexRpcContextUsage(params, opts.model)
+        if (patch) (turn?.notify ?? opts.events).onContextUsage?.(patch)
+        return
+      }
+    }
+    const frame = { method, params, requestId }
     if (turn && !turn.id && params.threadId === threadId) {
       // Native requests/notifications can precede the turn/start reply. Wait for its ID before exposing approvals.
       turn.frameBytes += bytes
@@ -154,7 +170,7 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
   }
 
   async function runTurn(content: string, stamp: BackendTurnStamp | undefined, idleMs: number | undefined, first: boolean) {
-    if (active || !rpc.canWrite || stopping || usedTurns.size >= MAX_SESSION_TURNS) {
+    if (active || compaction || !rpc.canWrite || stopping || usedTurns.size >= MAX_SESSION_TURNS) {
       throw outcomeError(new Error('Codex 受控连接无法开启新回合'), 'not_sent')
     }
     if (Buffer.byteLength(content) > CODEX_RPC_MAX_FRAME_BYTES) {
@@ -242,6 +258,19 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
   return {
     sessionId: threadId,
     turnScoped: true,
+    async compact(instructions) {
+      if (active || compaction || !rpc.canWrite || stopping || usedTurns.size >= MAX_SESSION_TURNS) {
+        return { ok: false, error: 'Codex 受控会话正在执行操作或连接不可用' }
+      }
+      const pending = new CodexCompaction(rpc, threadId, opts.events, opts.model)
+      compaction = pending
+      try {
+        return await pending.run(instructions)
+      } finally {
+        if (pending.turnId) usedTurns.add(pending.turnId)
+        compaction = undefined
+      }
+    },
     async send(content: string, stamp?: BackendTurnStamp, options?: BackendTurnOptions) {
       if ((options?.thinking !== undefined && options.thinking !== opts.thinking)
         || (options?.thinkingProtocol !== undefined && options.thinkingProtocol !== (opts.thinkingProtocol ?? 'auto'))) {

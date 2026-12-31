@@ -340,6 +340,11 @@ assert.ok((compactBtn.getAttribute('title') ?? '').includes('还没有可压缩�
 await unmount()
 await renderTrigger({ backend: 'codex' })
 await click(trigger())
+assert.ok(buttonByText('压缩上下文', popover()), 'Codex 已支持原生压缩时展示压缩按钮')
+
+await unmount()
+await renderTrigger({ backend: 'dsh' })
+await click(trigger())
 assert.equal(buttonByText('压缩上下文', popover()), undefined, '后端不支持原生压缩时不展示压缩按钮')
 
 // 旧版 preload：通道缺失 → api.ts 兜底回执

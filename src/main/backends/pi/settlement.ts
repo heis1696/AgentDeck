@@ -14,6 +14,10 @@ export function positiveInteger(value: unknown): number | undefined {
 export function clearTurnTimers(state: ActiveTurnState | null): void {
   if (!state) return
   clearTimeout(state.idleTimer)
+  clearAgentEndFallback(state)
+}
+
+export function clearAgentEndFallback(state: ActiveTurnState): void {
   if (state.agentEndFallbackTimer) {
     clearTimeout(state.agentEndFallbackTimer)
     state.agentEndFallbackTimer = undefined
@@ -40,6 +44,40 @@ export function touchTurn(state: ActiveTurnState | null): void {
   if (!state || state.settled || state.settling) return
   state.idleTimer.refresh()
   state.turnEvents.onHeartbeat?.()
+}
+
+export function recordTurnUsage(state: ActiveTurnState, usage: Record<string, unknown>, summary = false) {
+  const tokenCount = summary ? positiveInteger : jsonNumber
+  const input = tokenCount(usage.input) ?? 0
+  const output = tokenCount(usage.output) ?? 0
+  const cacheRead = tokenCount(usage.cacheRead) ?? 0
+  const cacheWrite = tokenCount(usage.cacheWrite) ?? 0
+  const reasoning = tokenCount(usage.reasoning) ?? 0
+  const totalInput = input + cacheRead + cacheWrite
+  const usedTokens = totalInput + output
+  const totalTokens = tokenCount(usage.totalTokens) ?? usedTokens
+  if (summary && usedTokens === 0 && totalTokens === 0) return
+
+  state.usage.hasUsage = true
+  state.usage.inputTokens += totalInput
+  state.usage.outputTokens += output
+  state.usage.cacheReadTokens += cacheRead
+  state.usage.cacheWriteTokens += cacheWrite
+  state.usage.reasoningTokens += reasoning
+  state.usage.totalTokens += totalTokens
+  const costTotal = jsonNumber(jsonObject(usage.cost).total)
+  if (costTotal !== undefined) {
+    state.usage.hasCost = true
+    state.usage.costUsd += costTotal
+  }
+  return {
+    usedTokens,
+    inputTokens: totalInput,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    ...(reasoning > 0 ? { reasoningTokens: reasoning } : {})
+  }
 }
 
 export function parseCompactionAfterTokens(event: Record<string, unknown>): number | undefined {

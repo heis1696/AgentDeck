@@ -5,6 +5,8 @@ export function createAgyStepState(): AgyStepState {
   const state: AgyStepState = {
     startedTools: new Map<number, { name: string; edit: ToolEditMeta | null }>(),
     completedTools: new Set<number>(),
+    startedCheckpoints: new Set<number>(),
+    completedCheckpoints: new Set<number>(),
     openToolSteps: new Map<number, { name: string; label: string; startedAt: number }>(),
     agentStepTexts: new Map<number, string>(),
     stdoutTextSteps: new Set<number>(),

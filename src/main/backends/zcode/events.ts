@@ -3,6 +3,13 @@ import type { PermissionRequest } from '../../../shared/contracts'
 import { isJsonObject } from '../cli-common'
 import { bindPermissionConnection } from '../permission-connection'
 import { runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from '../zcode-protocol'
+import {
+  ZCODE_COMPACT_RUNNING_TEXT,
+  zcodeCompactReasonDetail,
+  zcodeCompactTerminalError,
+  zcodeCompactTriggerLabel,
+  zcodePostCompactTokens
+} from './compact'
 import { handleZcodeSessionEvent } from './events-session'
 import { createZcodeOpenPermissions } from './open-permissions'
 import { mapZcodePermissionOptions, resolveZcodePermissionReply, zcodeAutoAllowResponse } from './turn'
@@ -21,6 +28,8 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
   // 回合维度的在途卡追踪：回合段收尾/切回合/用户停止时撤卡（abort 信号 + 停发回包，不伪造协议帧）
   const openPermissions = createZcodeOpenPermissions(permission)
   ctx.revokeOpenPermissions = (reason?: unknown) => openPermissions.revokeAll(reason)
+  // 压缩进行中状态行已发（同一次压缩的连续 state.updated 补丁去重防刷屏；任一压缩终态到达即复位）
+  let compactRunningAnnounced = false
 
   return conn.onMessage((m) => {
     // 连接层合成的进程退出通知：回合仍在途时以错误收尾（lastTurnEnd 已置则本就无人在等）
@@ -86,11 +95,27 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       const patch = zcodeRecord(params.patch)
       const reason = asString(params.reason)
       const compacted = reason === 'session_compacted'
+      // 压缩进行中信号：reason=compact_started 或本轮 patch.activeTurnKind=compact
+      const compactStarted = reason === 'compact_started' || asString(patch.activeTurnKind) === 'compact'
+      const compactFailed = reason === 'session_compact_failed'
+      const compactCancelled = reason === 'session_compact_cancelled'
       const status = patch.status
       // 空 state.updated 补丁不算回合进展；仅含真实状态/上下文/压缩变化时才刷新空转证据
-      if (compacted || patch.contextUsage !== undefined || Boolean(status)) {
+      if (compacted || compactStarted || compactFailed || compactCancelled || patch.contextUsage !== undefined || Boolean(status)) {
         monitor.noteTurnActivity('attributed-message', 'state.updated')
         turn.channel()?.onTurnActivity?.('state.updated')
+      }
+      // 压缩进行中：发状态并刷新回合活动；同一次压缩的连续 patch 只报一次（任一终态复位）
+      if (compactStarted && !compacted && !compactFailed && !compactCancelled && !compactRunningAnnounced) {
+        compactRunningAnnounced = true
+        turn.emit({ kind: 'status', text: ZCODE_COMPACT_RUNNING_TEXT })
+      }
+      // 压缩失败/取消：立即透出原因并唤醒等待中的手动压缩（telemetry 缺失时不再干等 120s 超时）
+      if (compactFailed || compactCancelled) {
+        compactRunningAnnounced = false
+        const error = zcodeCompactTerminalError(compactFailed ? 'session_compact_failed' : 'session_compact_cancelled', zcodeCompactReasonDetail(params, patch))
+        turn.emit({ kind: 'status', text: `⚠ ${error}` })
+        context.wakeCompactWaiter({ ok: false, error })
       }
       // state.updated 的 patch.contextUsage 是实时占用主通道
       if (patch.contextUsage !== undefined) {
@@ -100,8 +125,11 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       } else if (compacted) {
         context.emitCompactEvent()
       }
-      // 压缩成功终态：唤醒等待中的手动压缩（无论有没有上下文快照）
-      if (compacted) context.wakeCompactWaiter({ ok: true })
+      // 压缩成功终态：唤醒等待中的手动压缩（无论有没有上下文快照），并复位进行中状态行去重
+      if (compacted) {
+        compactRunningAnnounced = false
+        context.wakeCompactWaiter({ ok: true })
+      }
       if (status) turn.emit({ kind: 'status', text: `session:${status}` })
       return
     }
@@ -113,9 +141,17 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
         if (telemetry.usage !== undefined) context.maybeEmitUsageFallback(telemetry.usage)
         const status = asString(telemetry.status)
         if (status === 'completed' || status === 'success') {
-          context.emitCompactEvent()
+          compactRunningAnnounced = false
+          // 压缩后真实 token 数优先于纯布尔压缩事件（telemetry 无该字段时保持原行为）
+          const postTokens = zcodePostCompactTokens(telemetry)
+          if (postTokens !== undefined) context.reportContextUsage({ compactEvent: true, usedTokens: postTokens })
+          else context.emitCompactEvent()
+          // 按 trigger 发清晰状态行（manual/auto/reactive 等）
+          const postNote = postTokens !== undefined ? `：压缩后 ${postTokens} tokens` : ''
+          turn.emit({ kind: 'status', text: `✦ ZCode 上下文压缩完成（${zcodeCompactTriggerLabel(asString(telemetry.trigger))}）${postNote}` })
           context.wakeCompactWaiter({ ok: true })
         } else {
+          compactRunningAnnounced = false
           context.wakeCompactWaiter({
             ok: false,
             error: asString(telemetry.errorMessage) || asString(telemetry.errorCode) || `上下文压缩失败: ${status || 'unknown'}`

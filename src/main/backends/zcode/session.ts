@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from '../../../shared/types'
 import { turnErrorWithReason, type BackendSession, type BackendTurnStamp, type TurnMonitorController } from '../types'
 import { buildModelSelectionFromCliConfig as buildModelSelection, modelLevelAdjustment } from '../zcode-config'
-import { COMPACT_TERMINAL_TIMEOUT_MS } from './compact'
+import { COMPACT_TERMINAL_TIMEOUT_MS, ZCODE_COMPACT_ALREADY_RUNNING_ERROR, zcodeCompactAlreadyRunning } from './compact'
 import { setModelWithLevelFallback } from './config'
 import { turnSettleCapMs } from './monitor'
 import type { ZcodeTurnContext } from './types'
@@ -22,10 +22,15 @@ export function createZcodeSession(ctx: ZcodeTurnContext, sessionId: string): Ba
       if (context.compactWaiter) return { ok: false, error: '正在压缩会话上下文，请稍候' }
       const waiting = context.waitCompactTerminal(COMPACT_TERMINAL_TIMEOUT_MS)
       try {
-        await conn.request('session/compact', {
+        const res = await conn.request('session/compact', {
           sessionId,
           ...(instructions?.trim() ? { instructions: instructions.trim() } : {})
         })
+        // 重复触发：服务端立即回报已在压缩中（res.compact.state=already_running），
+        // 立刻唤醒 waiter 失败收场，不再干等 120s 超时
+        if (zcodeCompactAlreadyRunning(res)) {
+          context.wakeCompactWaiter({ ok: false, error: ZCODE_COMPACT_ALREADY_RUNNING_ERROR })
+        }
       } catch (error) {
         // 请求被拒（不支持/会话不可压缩）：立刻唤醒 waiter，返回可行动错误
         context.wakeCompactWaiter({ ok: false, error: error instanceof Error ? error.message : String(error) })

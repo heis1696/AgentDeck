@@ -352,8 +352,24 @@ export function createWorkbuddyBackend(): AgentBackend {
           emit({ kind: 'status', text: `workbuddy ${jsonString(j.model)}` })
         } else if (j.type === 'system' && j.subtype === 'keepalive') {
           // 仅续命（上面已调用 onHeartbeat），不刷时间线
+        } else if (j.type === 'system' && j.subtype === 'status') {
+          if (jsonString(j.status).trim().toLowerCase() === 'compacting') {
+            emit({ kind: 'status', text: '✦ WorkBuddy 正在压缩会话上下文…' })
+          }
+          if (jsonString(j.compact_result).trim().toLowerCase() === 'failed') {
+            const err = jsonString(j.compact_error).trim()
+            emit({
+              kind: 'status',
+              text: err ? `✦ WorkBuddy 上下文压缩失败：${err}` : '✦ WorkBuddy 上下文压缩失败'
+            })
+          }
         } else if (j.type === 'system' && j.subtype === 'compact_boundary') {
-          emit({ kind: 'status', text: '✦ WorkBuddy 已自动压缩会话上下文' })
+          const meta = jsonObject(j.compact_metadata)
+          const trigger = jsonString(meta.trigger).trim().toLowerCase()
+          emit({
+            kind: 'status',
+            text: trigger === 'manual' ? '✦ WorkBuddy 已手动压缩会话上下文' : '✦ WorkBuddy 已自动压缩会话上下文'
+          })
           events.onContextUsage?.({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
         } else if (j.type === 'assistant') {
           // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
@@ -486,7 +502,9 @@ export function createWorkbuddyBackend(): AgentBackend {
     const compactModel = opts.model?.trim() || ''
     let activeModel = compactModel
     let sawAssistantUsage = false
+    let sawResult = false
     let compacted = false
+    let compactFailed = false
     let turnError: string | undefined
     let latestUsage: ContextUsagePatch | undefined
     const report = (patch: ContextUsagePatch) => {
@@ -516,6 +534,14 @@ export function createWorkbuddyBackend(): AgentBackend {
           report({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
           return
         }
+        if (j.type === 'system' && j.subtype === 'status') {
+          if (jsonString(j.compact_result).trim().toLowerCase() === 'failed') {
+            compactFailed = true
+            const err = jsonString(j.compact_error).trim()
+            if (err) turnError = err
+          }
+          return
+        }
         if (j.type === 'assistant') {
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
           const message = jsonObject(j.message)
@@ -529,6 +555,7 @@ export function createWorkbuddyBackend(): AgentBackend {
           return
         }
         if (j.type === 'result') {
+          sawResult = true
           const window = modelContextWindow(j.modelUsage, activeModel)
           if (window) {
             if (!activeModel && window.model) activeModel = window.model
@@ -538,7 +565,7 @@ export function createWorkbuddyBackend(): AgentBackend {
             const fallback = anthropicContextUsage(j.usage)
             if (fallback) report({ ...fallback, ...(activeModel ? { model: activeModel } : {}) })
           }
-          if (j.is_error === true) turnError = jsonString(j.result) || 'workbuddy /compact 失败'
+          if (j.is_error === true && !turnError) turnError = jsonString(j.result).trim() || 'workbuddy /compact 失败'
         }
       }
     })
@@ -550,13 +577,20 @@ export function createWorkbuddyBackend(): AgentBackend {
     try {
       const exitInfo = await runner.exited
       if (timedOut || exitInfo.timedOut) return { ok: false, error: '上下文压缩超时（120s 未完成）' }
-      if (turnError) return { ok: false, error: turnError }
-      if (!compacted && !latestUsage) {
+      const effectiveError = turnError || (compactFailed ? 'workbuddy 压缩失败' : undefined)
+      if (exitInfo.code !== 0) {
         return {
           ok: false,
-          error: exitInfo.code === 0
-            ? 'workbuddy 未返回压缩结果'
-            : `workbuddy 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+          error: effectiveError || `workbuddy 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+        }
+      }
+      if (effectiveError) return { ok: false, error: effectiveError }
+      if (!compacted) {
+        return {
+          ok: false,
+          error: sawResult || latestUsage
+            ? 'workbuddy 未返回压缩边界（compact_boundary），压缩可能未执行'
+            : 'workbuddy 未返回压缩结果'
         }
       }
       return { ok: true, ...(latestUsage ? { contextUsage: latestUsage } : {}) }

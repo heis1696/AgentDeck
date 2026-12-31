@@ -13,19 +13,24 @@ export class CodexTurnEvents {
   private readonly texts: string[] = []
   private size = 0
 
-  constructor(private readonly events: BackendSessionEvents) {}
+  constructor(private readonly events: Partial<Pick<BackendSessionEvents, 'onEvent' | 'onContextUsage'>>) {}
 
   get response(): string { return this.texts.at(-1) ?? '' }
   get delegationText(): string { return this.texts.join('\n') }
 
   emit(event: Omit<TaskEvent, 'seq' | 'ts'>): void {
-    this.events.onEvent({ ...event, ts: Date.now() })
+    this.events.onEvent?.({ ...event, ts: Date.now() })
   }
 
   item(method: string, item: JsonObject): void {
     if (method !== 'item/started' && method !== 'item/completed') return
     const id = jsonString(item.id)
     const completed = method === 'item/completed'
+    if (item.type === 'contextCompaction') {
+      this.emit({ kind: 'status', text: completed ? '✦ Codex 已压缩会话上下文' : '✦ Codex 正在压缩会话上下文…' })
+      if (completed) this.events.onContextUsage?.({ compactEvent: true })
+      return
+    }
     if (item.type === 'agentMessage' && completed) {
       const text = jsonString(item.text)
       if (!text) return

@@ -2,7 +2,9 @@ import { isJsonObject, jsonNumber, jsonObject, jsonString, toolEvent } from '../
 import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
 import type { ContextUsagePatch } from '../../../shared/types'
 import { handlePiExtensionUi } from './extension-ui'
-import { emitTurn, parseCompactionAfterTokens, recordAssistantFailure, settleTurnNow, touchTurn } from './settlement'
+import {
+  clearAgentEndFallback, emitTurn, parseCompactionAfterTokens, recordAssistantFailure, recordTurnUsage, settleTurnNow, touchTurn
+} from './settlement'
 import type { PiSessionContext } from './types'
 
 function extractMessageText(content: unknown): string {
@@ -48,46 +50,73 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
       return
     }
 
+    const state = ctx.scope.activeTurn
+    const events = state?.turnEvents ?? ctx.scope.lastTurnEvents
+    if (state && (
+      eventType === 'compaction_start' || eventType === 'compaction_end' ||
+      eventType === 'summarization_retry_scheduled' || eventType === 'summarization_retry_attempt_start' ||
+      eventType === 'summarization_retry_finished'
+    )) {
+      touchTurn(state)
+      state.turnEvents.onTurnActivity?.()
+    }
+
     if (eventType === 'compaction_start') {
-      if (ctx.scope.activeTurn?.agentEndFallbackTimer) {
-        clearTimeout(ctx.scope.activeTurn.agentEndFallbackTimer)
-        ctx.scope.activeTurn.agentEndFallbackTimer = undefined
+      if (state) {
+        clearAgentEndFallback(state)
+        state.compactionCompleted = false
       }
-      if (ctx.scope.activeTurn) emitTurn(ctx.scope.activeTurn, { kind: 'status', text: '✦ Pi 正在压缩会话上下文…' })
-      else ctx.scope.lastTurnEvents.onEvent({ kind: 'status', text: '✦ Pi 正在压缩会话上下文…', ts: Date.now() })
+      const reason = j.reason === 'overflow' ? '上下文溢出，'
+        : j.reason === 'threshold' ? '达到压缩阈值，'
+        : j.reason === 'manual' ? '手动触发，' : ''
+      events.onEvent({ kind: 'status', text: `✦ Pi ${reason}正在压缩会话上下文…`, ts: Date.now() })
       return
     }
 
     if (eventType === 'compaction_end') {
-      const ok = j.aborted !== true && j.success !== false && !jsonString(j.errorMessage) && !jsonString(j.error)
-      if (ok) {
-        const after = parseCompactionAfterTokens(j)
-        const patch: ContextUsagePatch = {
-          compactEvent: true,
-          ...(after ? { usedTokens: after } : {}),
-          ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
-          ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
-        }
-        if (ctx.scope.activeTurn) {
-          emitTurn(ctx.scope.activeTurn, { kind: 'status', text: '✦ Pi 已压缩会话上下文' })
-          ctx.scope.activeTurn.turnEvents.onContextUsage?.(patch)
-        } else {
-          ctx.scope.lastTurnEvents.onEvent({ kind: 'status', text: '✦ Pi 已压缩会话上下文', ts: Date.now() })
-          if (ctx.scope.compactObserver) ctx.scope.compactObserver(patch)
-          else ctx.scope.lastTurnEvents.onContextUsage?.(patch)
-        }
+      const err = jsonString(j.errorMessage) || jsonString(j.error)
+      if (j.aborted === true || j.success === false || err) {
+        const error = j.aborted === true ? 'Pi 上下文压缩已中止' : `Pi 上下文压缩失败${err ? `：${err}` : ''}`
+        events.onEvent({ kind: 'status', text: `✦ ${error}`, ts: Date.now() })
+        ctx.scope.compactObserver?.({ error })
+        return
       }
+      const willRetry = j.willRetry === true
+      const after = parseCompactionAfterTokens(j)
+      if (state) {
+        // 同一次压缩的重复结束事件只发布一次补丁，避免重复计数和入账。
+        if (state.compactionCompleted) return
+        state.compactionCompleted = true
+        if (willRetry) {
+          clearAgentEndFallback(state)
+          if (!state.turnError && !state.stopRequested && !state.timedOut) state.attemptError = undefined
+        }
+        recordTurnUsage(state, jsonObject(jsonObject(j.result).usage), true)
+        if (after) state.sawContextUsage = true
+      }
+      const patch: ContextUsagePatch = {
+        compactEvent: true,
+        ...(after ? { usedTokens: after } : {}),
+        ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
+        ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
+      }
+      const text = willRetry ? '✦ Pi 已压缩会话上下文，正在重试…' : '✦ Pi 已压缩会话上下文'
+      events.onEvent({ kind: 'status', text, ts: Date.now() })
+      if (!state && ctx.scope.compactObserver) ctx.scope.compactObserver(patch)
+      else events.onContextUsage?.(patch)
       return
     }
 
-    const state = ctx.scope.activeTurn
+    if (eventType === 'summarization_retry_scheduled' || eventType === 'summarization_retry_attempt_start') {
+      const text = eventType === 'summarization_retry_scheduled' ? '✦ Pi 正在等待重试上下文摘要…' : '✦ Pi 正在重试生成上下文摘要…'
+      events.onEvent({ kind: 'status', text, ts: Date.now() })
+      return
+    }
+
     if (!state || state.settled || state.settling) return
 
     if (eventType === 'agent_start') {
-      if (state.agentEndFallbackTimer) {
-        clearTimeout(state.agentEndFallbackTimer)
-        state.agentEndFallbackTimer = undefined
-      }
+      clearAgentEndFallback(state)
       return
     }
 
@@ -169,39 +198,11 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
 
       const u = jsonObject(message.usage)
       if (Object.keys(u).length > 0) {
-        const input = jsonNumber(u.input) ?? 0
-        const output = jsonNumber(u.output) ?? 0
-        const cacheRead = jsonNumber(u.cacheRead) ?? 0
-        const cacheWrite = jsonNumber(u.cacheWrite) ?? 0
-        const reasoning = jsonNumber(u.reasoning) ?? 0
-        const totalRaw = jsonNumber(u.totalTokens)
-        const costObj = jsonObject(u.cost)
-        const costTotal = jsonNumber(costObj.total)
-        const totalInput = input + cacheRead + cacheWrite
-        const stepTotal = totalRaw ?? (totalInput + output)
-        const usedTokens = totalInput + output
-
-        state.usage.hasUsage = true
-        state.usage.inputTokens += totalInput
-        state.usage.outputTokens += output
-        state.usage.cacheReadTokens += cacheRead
-        state.usage.cacheWriteTokens += cacheWrite
-        state.usage.reasoningTokens += reasoning
-        state.usage.totalTokens += stepTotal
-        if (costTotal !== undefined) {
-          state.usage.hasCost = true
-          state.usage.costUsd += costTotal
-        }
-
-        if (usedTokens > 0) {
+        const usage = recordTurnUsage(state, u)
+        if (usage && usage.usedTokens > 0) {
           state.sawContextUsage = true
           state.turnEvents.onContextUsage?.({
-            usedTokens,
-            inputTokens: totalInput,
-            cacheReadTokens: cacheRead,
-            cacheWriteTokens: cacheWrite,
-            outputTokens: output,
-            ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+            ...usage,
             ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
             ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
           })
@@ -211,10 +212,7 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
     }
 
     if (eventType === 'auto_retry_start') {
-      if (state.agentEndFallbackTimer) {
-        clearTimeout(state.agentEndFallbackTimer)
-        state.agentEndFallbackTimer = undefined
-      }
+      clearAgentEndFallback(state)
       const attempt = jsonNumber(j.attempt)
       const maxAttempts = jsonNumber(j.maxAttempts)
       const suffix = attempt && maxAttempts ? ` (${attempt}/${maxAttempts})` : ''

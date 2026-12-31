@@ -20,11 +20,28 @@ function handleSystemInit(ctx: ClaudeTurnContext, j: JsonObject): void {
   }
 }
 
-function handleCompactBoundary(ctx: ClaudeTurnContext): void {
+function handleCompactBoundary(ctx: ClaudeTurnContext, j: JsonObject): void {
   const { settlement, usage, config } = ctx
-  // Claude Code 自动压缩边界：状态行 + 显式压缩事件（压缩计数/时间戳由上层合并）
-  settlement.emit({ kind: 'status', text: '✦ Claude 已自动压缩会话上下文' })
+  // Claude Code 压缩边界：按 compact_metadata.trigger 区分手动/自动，发送状态行 + 显式压缩事件（压缩计数/时间戳由上层合并）
+  const meta = jsonObject(j.compact_metadata)
+  const trigger = jsonString(meta.trigger).trim().toLowerCase()
+  const text = trigger === 'manual' ? '✦ Claude 已手动压缩会话上下文' : '✦ Claude 已自动压缩会话上下文'
+  settlement.emit({ kind: 'status', text })
   config.events.onContextUsage?.({ compactEvent: true, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
+}
+
+function handleSystemStatus(ctx: ClaudeTurnContext, j: JsonObject): void {
+  const { settlement } = ctx
+  if (jsonString(j.status).trim().toLowerCase() === 'compacting') {
+    settlement.emit({ kind: 'status', text: '✦ Claude 正在压缩会话上下文…' })
+  }
+  if (jsonString(j.compact_result).trim().toLowerCase() === 'failed') {
+    const err = jsonString(j.compact_error).trim()
+    settlement.emit({
+      kind: 'status',
+      text: err ? `✦ Claude 上下文压缩失败：${err}` : '✦ Claude 上下文压缩失败'
+    })
+  }
 }
 
 function handleBackgroundTasksChanged(ctx: ClaudeTurnContext, j: JsonObject): void {
@@ -257,7 +274,8 @@ function handleTaskNotification(ctx: ClaudeTurnContext, j: JsonObject): void {
 
 export function handleClaudeSystemEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
   if (j.subtype === 'init') handleSystemInit(ctx, j)
-  else if (j.subtype === 'compact_boundary') handleCompactBoundary(ctx)
+  else if (j.subtype === 'status') handleSystemStatus(ctx, j)
+  else if (j.subtype === 'compact_boundary') handleCompactBoundary(ctx, j)
   else if (j.subtype === 'background_tasks_changed') handleBackgroundTasksChanged(ctx, j)
   else if (j.subtype === 'task_started') handleTaskStarted(ctx, j)
   else if (j.subtype === 'task_updated') handleTaskUpdated(ctx, j)

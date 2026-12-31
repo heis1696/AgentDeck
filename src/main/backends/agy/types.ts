@@ -58,6 +58,9 @@ export interface AgyStepState {
   /** 工具步骤状态去重：同一 step_index 可能收到多条 ACTIVE 或重复 DONE */
   readonly startedTools: Map<number, { name: string; edit: ToolEditMeta | null }>
   readonly completedTools: Set<number>
+  /** checkpoint 步骤状态去重（stdout 与 transcript 旁路共享）：避免重复发状态或重复计数压缩 */
+  readonly startedCheckpoints: Set<number>
+  readonly completedCheckpoints: Set<number>
   /** stdout 已启动但尚未归还的工具步骤（用于队头阻塞检测与最小 step_index 锚点） */
   readonly openToolSteps: Map<number, { name: string; label: string; startedAt: number }>
   /** 按 step_index 聚合本轮每个 agent_response 的文本，供 delegationText 扫描全轮中间发言 */

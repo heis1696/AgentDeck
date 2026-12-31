@@ -38,6 +38,7 @@ await build({
     'export * from "./src/main/backends/codex/models"',
     'export * from "./src/main/backends/codex/approvals"',
     'export * from "./src/main/backends/codex-rpc"',
+    'export { parseCodexSessionLines } from "./src/main/backends/codex-session-reader"',
     'export * from "./src/main/subscriptions/provider-quota"',
     'export * from "./src/main/subscriptions/manager"',
     'export * from "./src/main/subscriptions/quota-http"',
@@ -165,14 +166,15 @@ async function quota() {
 }
 
 function approvalsHarness() {
-  const turns = [], permissions = [], events = [], sessionIds = []
+  const turns = [], permissions = [], events = [], sessionIds = [], usage = []
   let launch
   let promptWrites = 0
-  return { turns, permissions, events, sessionIds, get launch() { return launch }, get promptWrites() { return promptWrites },
+  return { turns, permissions, events, sessionIds, usage, get launch() { return launch }, get promptWrites() { return promptWrites },
     channel: {
       onEvent: (event, stamp) => events.push({ event, stamp }),
       onTurnEnd: (result, stamp) => turns.push({ result, stamp }),
       onSessionId: (id, stamp) => sessionIds.push({ id, stamp }),
+      onContextUsage: (patch, stamp) => usage.push({ patch, stamp }),
       onPermission: (request, stamp) => new Promise(resolve => permissions.push({ request, stamp, resolve })),
       onLaunch: handle => { launch = handle },
       onInitialPromptWrite: () => { promptWrites++ }
@@ -325,6 +327,113 @@ async function limitsAndFailures() {
   console.log('✓ fail-closed controlled startup, transmission evidence, frames, in-flight and permission timeout')
 }
 
+const compactedUsage = {
+  usedTokens: 128, inputTokens: 120, cacheReadTokens: 40, outputTokens: 8, reasoningTokens: 2,
+  maxTokens: 32_000, maxTokensSource: 'provider'
+}
+
+async function controlledCompaction() {
+  setMode('compact-live')
+  const h = approvalsHarness()
+  const session = track(await start('context-monitor', h))
+  assert.deepEqual(h.usage, [
+    { patch: { usedTokens: 315, inputTokens: 300, cacheReadTokens: 100, outputTokens: 15, reasoningTokens: 4,
+      maxTokens: 32_000, maxTokensSource: 'provider' }, stamp: stamp(1) },
+    { patch: { compactEvent: true }, stamp: stamp(1) }
+  ])
+  assert.deepEqual(h.events.filter(entry => entry.event.kind === 'status').map(entry => [entry.event.text, entry.stamp]), [
+    ['✦ Codex 正在压缩会话上下文…', stamp(1)], ['✦ Codex 已压缩会话上下文', stamp(1)]
+  ])
+
+  const before = rows().length
+  const normal = session.send('early', stamp(2))
+  await waitFor(() => h.permissions.length === 1, 'active turn while compacting')
+  assert.equal((await session.compact()).ok, false)
+  assert.equal(calls('thread/compact/start', before).length, 0)
+  h.permissions[0].resolve({ decision: 'allow', optionId: 'accept' })
+  await normal
+
+  const compress = session.compact('fixture summary instructions')
+  assert.equal((await session.compact()).ok, false)
+  await assert.rejects(session.send('blocked during compaction', stamp(3)), { delivery: 'not_sent' })
+  assert.deepEqual(await compress, { ok: true, contextUsage: { ...compactedUsage, compactEvent: true } })
+  assert.deepEqual(calls('thread/compact/start', before).map(frame => frame.params), [{ threadId: 'rpc-thread' }])
+  assert.equal(h.turns.length, 2)
+  assert.deepEqual(h.usage.slice(2), [{ patch: { compactEvent: true }, stamp: undefined }, { patch: compactedUsage, stamp: undefined }])
+  assert.ok(h.events.some(entry => entry.event.text === '✦ Codex 压缩将使用 CLI 默认指令'))
+
+  assert.deepEqual(await session.compact(), { ok: false, error: 'compact failed' })
+  assert.deepEqual(await session.compact(), { ok: true, contextUsage: { compactEvent: true } })
+  assert.deepEqual(await session.compact(), { ok: true, contextUsage: { ...compactedUsage, compactEvent: true } })
+  assert.deepEqual(await session.compact(), { ok: false, error: 'compact error' })
+  assert.deepEqual(await session.compact(), { ok: false, error: 'compact rejected' })
+  assert.deepEqual(await session.compact(), { ok: false, error: 'Codex 上下文压缩已中断' })
+  assert.equal(h.usage.filter(row => row.patch.compactEvent).length, 4)
+  assert.deepEqual(await session.compact(), { ok: false, error: 'compact turn failed after item' })
+  await session.send('after compact', stamp(3))
+  assert.equal(h.turns.at(-1).result.response, '回合 😀 after compact')
+  await session.close()
+  assert.equal((await session.compact()).ok, false)
+
+  setMode('compact-disconnect')
+  const disconnect = track(await start('before disconnect', approvalsHarness()))
+  const disconnected = await disconnect.compact()
+  assert.equal(disconnected.ok, false)
+  assert.match(disconnected.error, /Codex RPC (退出|stdout 已关闭)/)
+
+  setMode('compact-timeout')
+  const previousTimeout = process.env.AGENTDECK_CODEX_COMPACT_TIMEOUT_MS
+  process.env.AGENTDECK_CODEX_COMPACT_TIMEOUT_MS = '200'
+  try {
+    const timeout = track(await start('before timeout', approvalsHarness()))
+    assert.deepEqual(await timeout.compact(), { ok: false, error: 'Codex 上下文压缩超时' })
+    assert.equal((await timeout.compact()).ok, false)
+  } finally {
+    if (previousTimeout === undefined) delete process.env.AGENTDECK_CODEX_COMPACT_TIMEOUT_MS
+    else process.env.AGENTDECK_CODEX_COMPACT_TIMEOUT_MS = previousTimeout
+  }
+  console.log('✓ controlled context monitoring and compact success, turn/item fallbacks, busy guards, error, disconnect and timeout')
+}
+
+async function offlineCompaction() {
+  setMode('compact-offline')
+  const before = rows().length
+  const usage = []
+  const options = { sessionId: 'offline-thread', workdir: scratch, model: 'default', onContextUsage: patch => usage.push(patch) }
+  assert.equal((await backend.compactSession({ ...options, sessionId: ' ' })).ok, false)
+  assert.equal(rows().length, before)
+  const patch = { ...compactedUsage, model: 'default' }
+  assert.deepEqual(await backend.compactSession(options), { ok: true, contextUsage: { ...patch, compactEvent: true } })
+  assert.deepEqual(usage, [{ compactEvent: true }, patch])
+  assert.deepEqual(frames(before).map(frame => frame.method), ['initialize', 'initialized', 'thread/resume', 'thread/compact/start'])
+  assert.deepEqual(calls('thread/resume', before)[0].params, { threadId: 'offline-thread', cwd: scratch, model: 'default' })
+  assert.deepEqual(calls('thread/compact/start', before)[0].params, { threadId: 'offline-thread' })
+  const pid = rows()[before].pid
+  await waitFor(() => {
+    try { process.kill(pid, 0); return false }
+    catch (error) { if (error.code === 'ESRCH') return true; throw error }
+  }, 'short-lived compaction process exit')
+  console.log('✓ offline compaction initializes, resumes, reports usage and closes its transport')
+}
+
+function rolloutCompaction() {
+  const compacted = { type: 'compacted' }
+  const event = { type: 'event_msg', payload: { type: 'context_compacted' } }
+  const usage = { last_token_usage: { input_tokens: 120, cached_input_tokens: 40, output_tokens: 8, reasoning_output_tokens: 2 },
+    model_context_window: 32_000 }
+  const legacyUsage = { type: 'event_msg', payload: { type: 'token_count', info: usage } }
+  const parse = (...lines) => api.parseCodexSessionLines(lines.map(line => JSON.stringify(line)))
+  for (const lines of [[compacted], [event], [compacted, event], [event, compacted]]) {
+    assert.deepEqual(parse(...lines), { compactions: 1 })
+  }
+  assert.deepEqual(parse(compacted, event, legacyUsage, event, compacted), { ...compactedUsage, compactions: 2 })
+  assert.deepEqual(parse(compacted, { type: 'response_item', payload: { type: 'message' } }, event), { compactions: 2 })
+  assert.deepEqual(parse({ type: 'token_usage_record', payload: usage },
+    { type: 'item_completed', payload: { item: { type: 'contextCompaction' } } },
+    { type: 'item_completed', item: { type: 'contextCompaction' } }), { ...compactedUsage, compactions: 2 })
+  console.log('✓ legacy rollout marker deduplication and newer token and item records')
+}
+
 async function execRegression() {
   setMode('exec-regression')
   const h = approvalsHarness()
@@ -343,13 +452,20 @@ async function execRegression() {
     ['exec start', 'exec follow-up', 'exec fork'])
   assert.deepEqual(h.turns.map(row => row.result.response), ['exec reply', 'exec reply', 'exec reply'])
   assert.equal(h.permissions.length, 0)
-  console.log('✓ default exec, resume and fork')
+  const compactFrom = rows().length
+  assert.equal((await session.compact()).ok, true)
+  assert.deepEqual(calls('thread/compact/start', compactFrom)[0].params, { threadId: 'exec-thread' })
+  assert.equal(h.usage.some(row => row.patch.compactEvent === true), true)
+  console.log('✓ default exec, resume, fork and short-lived compaction')
 }
 
 try {
   await models()
   await quota()
   await controlled()
+  await controlledCompaction()
+  await offlineCompaction()
+  rolloutCompaction()
   await limitsAndFailures()
   await execRegression()
 } finally {

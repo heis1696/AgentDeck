@@ -57,7 +57,9 @@ assert.equal(inferModelContextWindow('deepseek-reasoner')?.maxTokens, 128_000)
 assert.equal(backendSupportsNativeCompact('zcode'), true)
 assert.equal(backendSupportsNativeCompact('opencode'), true)
 assert.equal(backendSupportsNativeCompact('claude'), true)
-assert.equal(backendSupportsNativeCompact('codex'), false)
+assert.equal(backendSupportsNativeCompact('codex'), true)
+assert.equal(backendSupportsNativeCompact('dsh'), false)
+assert.equal(backendSupportsNativeCompact('agy'), false)
 
 // 2) mergeContextUsage：来源优先级（provider > catalog > inferred）与模型切换重置
 const s1 = mergeContextUsage(undefined, { usedTokens: 40_000, model: 'claude-opus-4-6', inputTokens: 39_000, cacheReadTokens: 31_200, outputTokens: 1_000, updatedAt: 1000 }, { backend: 'claude' })
@@ -90,6 +92,15 @@ assert.equal(afterExplicit.compactions, 1, '5 秒内重复压缩信号去重不�
 const afterSecondCompact = mergeContextUsage(afterExplicit, { compactEvent: true, usedTokens: 18_000, updatedAt: 60_000 })
 assert.equal(afterSecondCompact.compactions, 2)
 assert.equal(sameContextUsage(afterSecondCompact, { ...afterSecondCompact, updatedAt: 99_999 }), true)
+
+// 同时携带 compactEvent 与权威 compactions 计数（如 DSH profile 磁盘同步）不双计
+const authFirst = mergeContextUsage(undefined, { compactEvent: true, compactions: 1, updatedAt: 100_000 })
+assert.equal(authFirst.compactions, 1, 'compactEvent + compactions:1 不叠加成 2')
+assert.equal(authFirst.lastCompactedAt, 100_000)
+const authSame = mergeContextUsage(authFirst, { compactEvent: true, compactions: 1, updatedAt: 120_000 })
+assert.equal(authSame.compactions, 1, '重复相同权威 compactions 即使超 5s 也不虚增')
+const authSecond = mergeContextUsage(authSame, { compactEvent: true, compactions: 2, updatedAt: 140_000 })
+assert.equal(authSecond.compactions, 2, '权威 compactions 递增到 2 时精确对齐 2')
 
 // 4) 端到端 Runner：执行中实时 onContextUsage 落盘推送 + compactSession（活会话 & 离线回退）+ isIdle 洁净
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ctx-smoke-'))

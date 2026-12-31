@@ -62,8 +62,10 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
       if (ctx.scope.compactInFlight) return { ok: false, error: '正在压缩会话上下文，请稍候' }
       ctx.scope.compactInFlight = true
       let eventPatch: ContextUsagePatch | undefined
-      ctx.scope.compactObserver = (patch) => {
-        eventPatch = patch
+      let eventError: string | undefined
+      ctx.scope.compactObserver = (result) => {
+        if ('error' in result) eventError = result.error
+        else eventPatch = result
       }
       try {
         const trimmedInstructions = instructions?.trim()
@@ -72,6 +74,7 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
           trimmedInstructions ? { customInstructions: trimmedInstructions } : {},
           COMPACT_TIMEOUT_MS
         )
+        if (eventError) return { ok: false, error: eventError }
         if (res.success === false) {
           return { ok: false, error: jsonString(res.error) || 'pi compact 失败' }
         }
@@ -80,6 +83,7 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
         let afterTokens = (resAfter !== undefined && resAfter > 0 ? Math.round(resAfter) : undefined) ?? eventPatch?.usedTokens
         if (!afterTokens || !ctx.scope.knownContextWindow) {
           const stats = await querySessionContextStats(ctx.conn)
+          if (eventError) return { ok: false, error: eventError }
           if (!ctx.scope.knownContextWindow && stats.contextWindow) ctx.scope.knownContextWindow = stats.contextWindow
           if (!afterTokens && stats.tokens) afterTokens = stats.tokens
         }
@@ -92,7 +96,11 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
         ctx.scope.lastTurnEvents.onContextUsage?.(patch)
         return { ok: true, contextUsage: patch }
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        const error = err instanceof Error ? err.message : String(err)
+        if (error.startsWith('Pi RPC compact 超时') && ctx.conn.isAlive && ctx.conn.hasWritableStdin) {
+          ctx.conn.write({ type: 'abort' })
+        }
+        return { ok: false, error: eventError || error }
       } finally {
         ctx.scope.compactObserver = undefined
         ctx.scope.compactInFlight = false

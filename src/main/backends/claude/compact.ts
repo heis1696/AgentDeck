@@ -26,7 +26,9 @@ export async function runClaudeCompact(opts: {
   const compactModel = opts.model?.trim() || ''
   let activeModel = compactModel
   let sawAssistantUsage = false
+  let sawResult = false
   let compacted = false
+  let compactFailed = false
   let turnError: string | undefined
   let latestUsage: ContextUsagePatch | undefined
   const report = (patch: ContextUsagePatch) => {
@@ -58,6 +60,14 @@ export async function runClaudeCompact(opts: {
         report({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
         return
       }
+      if (j.type === 'system' && j.subtype === 'status') {
+        if (jsonString(j.compact_result).trim().toLowerCase() === 'failed') {
+          compactFailed = true
+          const err = jsonString(j.compact_error).trim()
+          if (err) turnError = err
+        }
+        return
+      }
       if (j.type === 'assistant') {
         if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
         const message = jsonObject(j.message)
@@ -71,6 +81,7 @@ export async function runClaudeCompact(opts: {
         return
       }
       if (j.type === 'result') {
+        sawResult = true
         const window = modelContextWindow(j.modelUsage, activeModel)
         if (window) {
           if (!activeModel && window.model) activeModel = window.model
@@ -80,7 +91,7 @@ export async function runClaudeCompact(opts: {
           const fallback = anthropicContextUsage(j.usage)
           if (fallback) report(fallback)
         }
-        if (j.is_error) turnError = jsonString(j.result) || 'claude /compact 失败'
+        if (j.is_error && !turnError) turnError = jsonString(j.result).trim() || 'claude /compact 失败'
       }
     }
   })
@@ -92,13 +103,20 @@ export async function runClaudeCompact(opts: {
   try {
     const exitInfo = await runner.exited
     if (timedOut || exitInfo.timedOut) return { ok: false, error: '上下文压缩超时（120s 未完成）' }
-    if (turnError) return { ok: false, error: turnError }
-    if (!compacted && !latestUsage) {
+    const effectiveError = turnError || (compactFailed ? 'claude 压缩失败' : undefined)
+    if (exitInfo.code !== 0) {
       return {
         ok: false,
-        error: exitInfo.code === 0
-          ? 'claude 未返回压缩结果'
-          : `claude 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+        error: effectiveError || `claude 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+      }
+    }
+    if (effectiveError) return { ok: false, error: effectiveError }
+    if (!compacted) {
+      return {
+        ok: false,
+        error: sawResult || latestUsage
+          ? 'claude 未返回压缩边界（compact_boundary），压缩可能未执行'
+          : 'claude 未返回压缩结果'
       }
     }
     return { ok: true, ...(latestUsage ? { contextUsage: latestUsage } : {}) }

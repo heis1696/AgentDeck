@@ -254,7 +254,14 @@ async function main() {
 
       if (msg.type === 'compact') {
         send({ type: 'compaction_start', reason: 'manual' })
-        send({ type: 'compaction_end', reason: 'manual', aborted: false, estimatedTokensAfter: 12345 })
+        if (msg.customInstructions === 'COMPACT_TIMEOUT') {
+          abortPending = () => send({ type: 'compaction_end', reason: 'manual', aborted: true })
+          continue
+        }
+        const end = { type: 'compaction_end', reason: 'manual', aborted: false, estimatedTokensAfter: 12345 }
+        if (msg.customInstructions === 'COMPACT_FAIL') end.errorMessage = 'summary unavailable'
+        if (msg.customInstructions === 'COMPACT_ABORT') end.aborted = true
+        send(end)
         send({ type: 'response', id: msg.id, command: 'compact', success: true, data: { tokensBefore: 50000 } })
         continue
       }
@@ -288,6 +295,44 @@ async function main() {
           continue
         }
         send({ type: 'response', id: msg.id, command: 'prompt', success: true })
+
+        if (text === 'COMPACT_OVERFLOW' || text === 'COMPACT_THRESHOLD') {
+          const overflow = text === 'COMPACT_OVERFLOW'
+          const reason = overflow ? 'overflow' : 'threshold'
+          send({ type: 'agent_start' })
+          send({ type: 'message_end', message: overflow
+            ? { role: 'assistant', stopReason: 'error', errorMessage: 'prompt is too long', content: [] }
+            : { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'before compaction' }] }
+          })
+          send({ type: 'agent_end', willRetry: false })
+          send({ type: 'compaction_start', reason })
+          if (overflow) {
+            send({ type: 'summarization_retry_scheduled' })
+            send({ type: 'summarization_retry_attempt_start' })
+            send({ type: 'summarization_retry_finished' })
+          }
+          const end = {
+            type: 'compaction_end', reason, aborted: false, willRetry: overflow,
+            result: {
+              estimatedTokensAfter: 15000,
+              usage: overflow
+                ? { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, totalTokens: 160, cost: { total: 0.01 } }
+                : { input: 0, output: 0, totalTokens: 0, cost: { total: 1 } }
+            }
+          }
+          send(end)
+          if (overflow) {
+            send(end)
+            send({ type: 'agent_start' })
+            send({ type: 'message_end', message: {
+              role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'recovered' }],
+              usage: { input: 50, output: 5, cacheRead: 10, cacheWrite: 5, totalTokens: 70, cost: { total: 0.002 } }
+            } })
+            send({ type: 'agent_end', willRetry: false })
+          }
+          send({ type: 'agent_settled' })
+          continue
+        }
 
         if (text.startsWith('RETRY_')) {
           const assistant = (stopReason, errorMessage, value = '') => ({
@@ -772,6 +817,8 @@ try {
   )
 
   // === 5. 存活会话 compact() ===
+  const compactStart = events.length
+  const compactPatches = ctxPatches.length
   const liveCompact = await session.compact('keep decisions')
   ok(
     liveCompact.ok === true
@@ -779,9 +826,36 @@ try {
     && liveCompact.contextUsage?.usedTokens === 12345,
     '存活会话 session.compact() 发送 customInstructions 并回传压缩后用量'
   )
+  eq(events.slice(compactStart).map(({ e }) => e.text),
+    ['✦ Pi 手动触发，正在压缩会话上下文…', '✦ Pi 已压缩会话上下文'], '手动压缩状态')
+  eq(ctxPatches.length - compactPatches, 1, '手动压缩只发布一次上下文补丁')
+  for (const [instructions, error] of [
+    ['COMPACT_FAIL', 'Pi 上下文压缩失败：summary unavailable'],
+    ['COMPACT_ABORT', 'Pi 上下文压缩已中止']
+  ]) {
+    const start = events.length
+    const result = await session.compact(instructions)
+    ok(result.ok === false && result.error === error && !result.contextUsage
+      && events.slice(start).some(({ e }) => e.kind === 'status' && e.text === '✦ ' + error)
+      && ctxPatches.length === compactPatches + 1, instructions + '：失败事件优先于成功响应，无压缩补丁')
+  }
+
+  // 保留真实 RPC 计时器和 stdin 写入，只缩短本次压缩的等待时间。
+  const originalSetTimeout = globalThis.setTimeout
+  let timeoutResult
+  try {
+    globalThis.setTimeout = (callback, ms, ...args) => originalSetTimeout(callback, ms === 120_000 ? 300 : ms, ...args)
+    timeoutResult = await session.compact('COMPACT_TIMEOUT')
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+  }
+  ok(timeoutResult.ok === false && timeoutResult.error.includes('Pi RPC compact 超时'), '手动压缩超时返回失败')
 
   // === 6. extension_ui_request + disposition:'handled' ===
   await session.send('UI_PROMPT', { seq: 3, id: 'turn-3' })
+  const rpcMessages = readLogs().filter((l) => l.kind === 'rpc_in').map((l) => l.msg)
+  const timeoutIndex = rpcMessages.findIndex((msg) => msg.customInstructions === 'COMPACT_TIMEOUT')
+  eq(rpcMessages[timeoutIndex + 1], { type: 'abort' }, '压缩超时后下一条 RPC 为 abort')
   ok(turnEnds[2]?.r.ok === true && turnEnds[2]?.r.response === 'ui-cancelled:true', 'extension_ui_request 自动应答 cancelled:true 不卡死')
 
   await session.send('HANDLED_CMD', { seq: 4, id: 'turn-4' })
@@ -879,6 +953,35 @@ try {
 
   // 同一 Pi 回合可先后多次发生 503，恢复时工具消息可能先于 auto_retry_end。
   let seq = 4
+  const overflowStamp = { seq: ++seq, id: 'turn-' + seq }
+  const overflowError = await session.send('COMPACT_OVERFLOW', overflowStamp).then(() => undefined, err => err.message)
+  const overflowEnd = turnEnds.find(({ t }) => t?.id === overflowStamp.id)?.r
+  ok(overflowError === undefined && overflowEnd?.ok === true && !('error' in overflowEnd)
+    && overflowEnd.response === 'recovered', 'overflow 压缩重试成功后回合正常结算')
+  const overflowEvents = events.filter(({ t }) => t?.id === overflowStamp.id).map(({ e }) => e)
+  const statuses = overflowEvents.filter(e => e.kind === 'status').map(e => e.text)
+  ok(statuses.includes('✦ Pi 上下文溢出，正在压缩会话上下文…')
+    && statuses.includes('✦ Pi 已压缩会话上下文，正在重试…')
+    && statuses.includes('✦ Pi 正在等待重试上下文摘要…')
+    && statuses.includes('✦ Pi 正在重试生成上下文摘要…'), 'overflow 与摘要重试状态')
+  eq(activities.filter(({ t }) => t?.id === overflowStamp.id).length, 6, '压缩及三种摘要重试事件刷新回合活动')
+  const overflowUsage = overflowEvents.find(e => e.kind === 'usage')?.data
+  ok(overflowUsage?.inputTokens === 205 && overflowUsage.outputTokens === 25
+    && overflowUsage.cacheReadTokens === 40 && overflowUsage.cacheWriteTokens === 15
+    && overflowUsage.totalTokens === 230 && Math.abs(overflowUsage.costUsd - 0.012) < 1e-9,
+    '摘要用量与重试回复累计，重复结束事件只入账一次')
+  const overflowPatches = ctxPatches.filter(({ t }) => t?.id === overflowStamp.id).map(({ u }) => u)
+  ok(overflowPatches.every(u => u.compactEvent ? u.usedTokens === 15000 : u.usedTokens === 70)
+    && overflowPatches.filter(u => u.compactEvent).length === 1 && overflowPatches.at(-1)?.usedTokens === 70,
+    '压缩后上下文为 15000，重试回复为 70，摘要用量不计入上下文')
+
+  const thresholdStamp = { seq: ++seq, id: 'turn-' + seq }
+  await session.send('COMPACT_THRESHOLD', thresholdStamp)
+  const thresholdEvents = events.filter(({ t }) => t?.id === thresholdStamp.id).map(({ e }) => e)
+  ok(thresholdEvents.some(e => e.text === '✦ Pi 达到压缩阈值，正在压缩会话上下文…')
+    && thresholdEvents.some(e => e.kind === 'final' && e.text === 'before compaction')
+    && !thresholdEvents.some(e => e.kind === 'usage'), '阈值压缩保留原回复，零 token 摘要不入账')
+
   for (const [prompt, expectedError] of [
     ['RETRY_RECOVERED', undefined],
     ['RETRY_EXHAUSTED', '503 exhausted'],

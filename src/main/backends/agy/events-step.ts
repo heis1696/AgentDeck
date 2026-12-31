@@ -126,6 +126,29 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
   }
 }
 
+function handleCheckpointStep(ctx: AgyTurnContext, stepIndex: number | undefined, state: string): void {
+  const { config, settlement, steps, usage } = ctx
+  const isTerminal = state === 'DONE' || state === 'ERROR' || state === 'FAILED' || state === 'CANCELED' || state === 'CANCELLED'
+  if (!isTerminal) {
+    if (stepIndex === undefined || !steps.startedCheckpoints.has(stepIndex)) {
+      if (stepIndex !== undefined) steps.startedCheckpoints.add(stepIndex)
+      settlement.emit({ kind: 'status', text: '✦ Agy 正在压缩会话上下文…' })
+    }
+    return
+  }
+  if (state !== 'DONE') return
+  if (stepIndex === undefined || !steps.completedCheckpoints.has(stepIndex)) {
+    if (stepIndex !== undefined) steps.completedCheckpoints.add(stepIndex)
+    settlement.emit({ kind: 'status', text: '✦ Agy 已压缩会话上下文' })
+    if (!settlement.settled) {
+      config.events.onContextUsage?.({
+        compactEvent: true,
+        ...(usage.activeModel ? { model: usage.activeModel } : {})
+      })
+    }
+  }
+}
+
 export function handleAgyStepUpdate(ctx: AgyTurnContext, j: JsonObject): void {
   const su = jsonObject(j.step_update)
   const stepIndex = jsonNumber(su.step_index)
@@ -134,6 +157,11 @@ export function handleAgyStepUpdate(ctx: AgyTurnContext, j: JsonObject): void {
 
   if (stepType === 'system_message') {
     handleSystemMessageStep(ctx, stepIndex)
+    return
+  }
+
+  if (stepType === 'checkpoint' || stepType === 'CHECKPOINT') {
+    handleCheckpointStep(ctx, stepIndex, state)
     return
   }
 

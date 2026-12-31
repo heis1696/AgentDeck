@@ -69,21 +69,47 @@ process.stdin.on('end', () => {
   const logFile = process.env.FAKE_CLAUDE_CTX_LOG
   if (logFile) fs.appendFileSync(logFile, JSON.stringify({ args, stdin }) + '\\n')
   if (stdin.trim().indexOf('/compact') === 0) {
-    emit({ type: 'system', subtype: 'compact_boundary', session_id: 'ses_ctx_claude_c' })
+    const arg = stdin.trim().slice('/compact'.length).trim()
+    if (arg === 'NO_BOUNDARY') {
+      emit({ type: 'result', subtype: 'success', is_error: false, result: 'noop', usage: { input_tokens: 40, output_tokens: 5 }, modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
+      process.exitCode = 0
+      return
+    }
+    if (arg === 'NONZERO_EXIT') {
+      emit({ type: 'system', subtype: 'compact_boundary', session_id: 'ses_ctx_claude_c' })
+      emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'partial' }], usage: { input_tokens: 40, output_tokens: 5 } } })
+      emit({ type: 'result', subtype: 'success', is_error: false, result: 'partial', usage: { input_tokens: 40, output_tokens: 5 }, modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
+      process.exitCode = 2
+      return
+    }
+    if (arg === 'STATUS_FAILED') {
+      emit({ type: 'system', subtype: 'status', status: 'compacting', session_id: 'ses_ctx_claude_c' })
+      emit({ type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: 'rate limited', session_id: 'ses_ctx_claude_c' })
+      emit({ type: 'result', subtype: 'success', is_error: false, result: '', modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
+      process.exitCode = 0
+      return
+    }
+    emit({ type: 'system', subtype: 'status', status: 'compacting', session_id: 'ses_ctx_claude_c' })
+    emit({ type: 'system', subtype: 'compact_boundary', session_id: 'ses_ctx_claude_c', compact_metadata: { trigger: 'manual' } })
     emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'compacted' }], usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: 70, cache_creation_input_tokens: 0 } } })
     emit({ type: 'result', subtype: 'success', is_error: false, result: 'compacted', usage: { input_tokens: 40, output_tokens: 5 }, modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
     return
   }
   emit({ type: 'system', subtype: 'init', session_id: 'ses_ctx_claude', claude_code_version: '2.1.286', model: 'claude-opus-4-6' })
+  emit({ type: 'system', subtype: 'status', status: 'compacting', session_id: 'ses_ctx_claude' })
   emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'MAIN_CTX_OK' }], usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 } } })
   emit({ type: 'assistant', parent_tool_use_id: 'toolu_sub_1', message: { model: 'claude-haiku-4', content: [{ type: 'text', text: 'SUBAGENT_NOISE' }], usage: { input_tokens: 900, output_tokens: 90, cache_read_input_tokens: 90, cache_creation_input_tokens: 0 } } })
   emit({ type: 'system', subtype: 'compact_boundary', session_id: 'ses_ctx_claude' })
+  emit({ type: 'system', subtype: 'compact_boundary', session_id: 'ses_ctx_claude', compact_metadata: { trigger: 'manual' } })
+  emit({ type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: 'summary timeout', session_id: 'ses_ctx_claude' })
   emit({ type: 'result', subtype: 'success', is_error: false, result: 'MAIN_CTX_OK', usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 }, modelUsage: { 'claude-haiku-4': { contextWindow: 200000 }, 'claude-opus-4-6': { contextWindow: 1000000 } } })
   process.exitCode = 0
 })
 `
 
 const agyScript = `
+const fs = require('node:fs')
+const path = require('node:path')
 const args = process.argv.slice(2)
 if (args.indexOf('--version') >= 0) {
   process.stdout.write('1.5.30\\n')
@@ -94,7 +120,40 @@ const chunks = []
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (c) => chunks.push(c))
 process.stdin.on('end', () => {
+  let prompt = ''
+  try { prompt = JSON.parse(chunks.join('').trim()).message.content || '' } catch {}
   const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+  if (prompt === 'CTX_AGY_CHECKPOINT') {
+    emit({ event: 'init', conversation_id: 'conv-ctx-ckpt', init: { model: 'gemini-4-neon-high' } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 1, step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 500, output_tokens: 50, cache_read_tokens: 499500, total_tokens: 500050 } } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 2, step_type: 'checkpoint', state: 'ACTIVE' } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 2, step_type: 'checkpoint', state: 'ACTIVE' } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 2, step_type: 'checkpoint', state: 'DONE', usage: { input_tokens: 490000, output_tokens: 800, cache_read_tokens: 10000, total_tokens: 500800 } } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 2, step_type: 'checkpoint', state: 'DONE', usage: { input_tokens: 490000, output_tokens: 800, cache_read_tokens: 10000, total_tokens: 500800 } } })
+    emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-ckpt', step_index: 3, step_type: 'agent_response', state: 'DONE', text_delta: 'CKPT_OK', usage: { input_tokens: 1000, output_tokens: 100, cache_read_tokens: 19000, total_tokens: 20100 } } })
+    emit({ event: 'result', result: { conversation_id: 'conv-ctx-ckpt', status: 'SUCCESS', response: 'CKPT_OK', duration_seconds: 0.2, num_turns: 1 } })
+    process.exitCode = 0
+    return
+  }
+  if (prompt === 'CTX_AGY_TRANSCRIPT_CKPT') {
+    const cid = 'conv-ctx-hol-ckpt'
+    const dir = path.join(process.env.AGENTDECK_AGY_BRAIN_DIR, cid, '.system_generated', 'logs')
+    fs.mkdirSync(dir, { recursive: true })
+    emit({ event: 'init', conversation_id: cid, init: { model: 'gemini-4-neon-high' } })
+    emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'echo wait' } } } })
+    fs.writeFileSync(path.join(dir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 450000, cache_read_tokens: 50000, output_tokens: 500, total_tokens: 500500 }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'HOL_CKPT_OK', model: 'gemini-4-neon-high', input_tokens: 500, cache_read_tokens: 14500, output_tokens: 100, total_tokens: 15100 })
+    ].join('\\n'), 'utf8')
+    setTimeout(() => {
+      emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, step_type: 'tool', state: 'DONE', tool_name: 'run_command', tool_info: { name: 'run_command', output: 'ok' } } })
+      emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 2, step_type: 'checkpoint', state: 'DONE', usage: { input_tokens: 450000, cache_read_tokens: 50000, output_tokens: 500, total_tokens: 500500 } } })
+      emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 3, step_type: 'agent_response', state: 'DONE', text_delta: 'HOL_CKPT_OK', usage: { input_tokens: 500, cache_read_tokens: 14500, output_tokens: 100, total_tokens: 15100 } } })
+      emit({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'HOL_CKPT_OK', duration_seconds: 0.2, num_turns: 1 } })
+      process.exitCode = 0
+    }, 180)
+    return
+  }
   emit({ event: 'init', conversation_id: 'conv-ctx-1', init: { model: 'gemini-4-neon-high' } })
   emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-1', step_index: 1, step_type: 'agent_response', state: 'DONE', usage: { input_tokens: 100, output_tokens: 50, thinking_tokens: 10, cache_read_tokens: 900, total_tokens: 1060 } } })
   emit({ event: 'step_update', step_update: { conversation_id: 'conv-ctx-1', step_index: 2, step_type: 'agent_response', state: 'DONE', text_delta: 'AGY_CTX_OK', usage: { input_tokens: 20, output_tokens: 30, thinking_tokens: 0, cache_read_tokens: 1980, total_tokens: 2030 } } })
@@ -172,8 +231,20 @@ try {
   )
   ok(claudeUsage.some((u) => u.compactEvent === true && u.model === 'claude-opus-4-6'), 'compact_boundary → compactEvent 压缩事件')
   ok(
+    claudeEvents.some((e) => e.kind === 'status' && String(e.text).includes('正在压缩会话上下文')),
+    'system/status(compacting) 发出压缩进行中状态行'
+  )
+  ok(
     claudeEvents.some((e) => e.kind === 'status' && String(e.text).includes('已自动压缩会话上下文')),
-    'compact_boundary 发出可见状态行'
+    'compact_boundary（缺省 trigger）发出自动压缩状态行'
+  )
+  ok(
+    claudeEvents.some((e) => e.kind === 'status' && String(e.text).includes('已手动压缩会话上下文')),
+    'compact_boundary（trigger: manual）发出手动压缩状态行'
+  )
+  ok(
+    claudeEvents.some((e) => e.kind === 'status' && String(e.text).includes('上下文压缩失败：summary timeout')),
+    'system/status(compact_result: failed) 透出失败原因状态行'
   )
   const windowPatch = claudeUsage.find((u) => u.maxTokensSource === 'provider')
   ok(
@@ -216,6 +287,13 @@ try {
   const plainCompact = await withTimeout(claude.compactSession({ sessionId: 'ses_ctx_claude_plain', workdir: tmpRoot }), 8000, 'Claude 裸 /compact')
   ok(plainCompact.ok === true, '无指令 compactSession 仍返回成功回执')
   ok(readClaudeCalls().some((call) => call.stdin === '/compact'), '无指令时投递裸 `/compact`')
+
+  const noBoundary = await withTimeout(claude.compactSession({ sessionId: 'ses_ctx_claude_nb', workdir: tmpRoot, instructions: 'NO_BOUNDARY' }), 8000, 'Claude 无边界')
+  ok(noBoundary.ok === false && /compact_boundary/.test(noBoundary.error ?? ''), 'compactSession 仅回 modelUsage 无 compact_boundary 时判失败')
+  const nonZero = await withTimeout(claude.compactSession({ sessionId: 'ses_ctx_claude_nz', workdir: tmpRoot, instructions: 'NONZERO_EXIT' }), 8000, 'Claude 非零退出')
+  ok(nonZero.ok === false && /code=2/.test(nonZero.error ?? ''), 'compactSession 非零退出即使收到边界与用量也判失败')
+  const statusFail = await withTimeout(claude.compactSession({ sessionId: 'ses_ctx_claude_sf', workdir: tmpRoot, instructions: 'STATUS_FAILED' }), 8000, 'Claude status failed')
+  ok(statusFail.ok === false && /rate limited/.test(statusFail.error ?? ''), 'compactSession 收到 compact_result=failed 时判失败并透出 compact_error')
 
   // ============================================================
   console.log('Antigravity：step_update 多步实时上报 + transcript model 解析')
@@ -265,6 +343,85 @@ try {
   ok(transcript.records[1]?.model === undefined, '缺省 model 不注入空字符串')
   const directRow = parseTranscriptRow(JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'Gemini 4 Neon (High)' }))
   ok(directRow?.model === 'Gemini 4 Neon (High)', 'parseTranscriptRow 直读 model')
+
+  // checkpoint 步骤监控 + 严禁把压缩前 usage 错报成 usedTokens
+  const ckptEvents = []
+  const ckptUsage = []
+  const ckptSession = await withTimeout(agy.start({
+    prompt: 'CTX_AGY_CHECKPOINT',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: {
+      onEvent: (e) => ckptEvents.push(e),
+      onContextUsage: (u) => ckptUsage.push(u),
+      onTurnEnd: () => {}
+    }
+  }), 8000, 'Agy checkpoint 回合')
+  ok(
+    ckptEvents.filter((e) => e.kind === 'status' && e.text === '✦ Agy 正在压缩会话上下文…').length === 1,
+    'checkpoint 非终态按 step_index 去重发出压缩中状态'
+  )
+  ok(
+    ckptEvents.filter((e) => e.kind === 'status' && e.text === '✦ Agy 已压缩会话上下文').length === 1,
+    'checkpoint DONE 按 step_index 去重发出压缩完成状态'
+  )
+  const ckptCompactPatch = ckptUsage.find((u) => u.compactEvent === true)
+  ok(
+    ckptUsage.filter((u) => u.compactEvent === true).length === 1 && ckptCompactPatch?.usedTokens === undefined && ckptCompactPatch?.model === 'gemini-4-neon-high',
+    'checkpoint DONE 只上报 compactEvent: true（不携带 usedTokens）'
+  )
+  ok(
+    !ckptUsage.some((u) => u.usedTokens === 500800 || u.usedTokens === 500000),
+    'checkpoint 压缩前 500k 摘要输入绝不覆盖 usedTokens'
+  )
+  ok(
+    ckptUsage.length === 3 && ckptUsage[0]?.usedTokens === 500050 && ckptUsage[1]?.compactEvent === true && ckptUsage[2]?.usedTokens === 20100,
+    'checkpoint 之后由下一条 agent_response 刷新压缩后 usedTokens'
+  )
+  const ckptUsageEvt = ckptEvents.find((e) => e.kind === 'usage')
+  ok(
+    ckptUsageEvt?.data?.totalTokens === 520150,
+    'checkpoint 不计入 stepUsages（不虚增本轮计费汇总）'
+  )
+  await ckptSession.close()
+
+  // transcript 旁路 CHECKPOINT DONE 去重与 usage 隔离
+  const prevHolProbe = process.env.AGENTDECK_AGY_HOL_PROBE_MS
+  const prevHolPoll = process.env.AGENTDECK_AGY_HOL_POLL_MS
+  process.env.AGENTDECK_AGY_HOL_PROBE_MS = '30'
+  process.env.AGENTDECK_AGY_HOL_POLL_MS = '30'
+  const holEvents = []
+  const holUsage = []
+  try {
+    const holSession = await withTimeout(agy.start({
+      prompt: 'CTX_AGY_TRANSCRIPT_CKPT',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: {
+        onEvent: (e) => holEvents.push(e),
+        onContextUsage: (u) => holUsage.push(u),
+        onTurnEnd: () => {}
+      }
+    }), 8000, 'Agy transcript checkpoint 回合')
+    ok(
+      holEvents.filter((e) => e.kind === 'status' && e.text === '✦ Agy 已压缩会话上下文').length === 1,
+      'transcript 旁路遇 CHECKPOINT DONE 发状态且与 stdout 解阻回放按 stepIndex 去重'
+    )
+    ok(
+      holUsage.filter((u) => u.compactEvent === true).length === 1,
+      'transcript 旁路与 stdout 对同一 CHECKPOINT 只上报一次 compactEvent'
+    )
+    ok(
+      !holUsage.some((u) => u.usedTokens === 500500 || u.usedTokens === 500000) && holUsage.some((u) => u.usedTokens === 15100),
+      'transcript 旁路不把 CHECKPOINT usage 错报成 usedTokens，仅由 PLANNER_RESPONSE 上报 15100'
+    )
+    await holSession.close()
+  } finally {
+    if (prevHolProbe === undefined) delete process.env.AGENTDECK_AGY_HOL_PROBE_MS
+    else process.env.AGENTDECK_AGY_HOL_PROBE_MS = prevHolProbe
+    if (prevHolPoll === undefined) delete process.env.AGENTDECK_AGY_HOL_POLL_MS
+    else process.env.AGENTDECK_AGY_HOL_POLL_MS = prevHolPoll
+  }
 
   // ============================================================
   console.log('OpenCode CLI：step_finish 实时上报 + compaction 事件')
@@ -357,8 +514,8 @@ try {
   ok(serverCompact.ok === true && serverCompact.contextUsage?.compactEvent === true, 'session.compact 返回 compactEvent 回执')
   const summarizeCall = serverCalls.find((call) => call.method === 'POST' && call.path === `/session/${serverSessionId}/summarize`)
   ok(
-    summarizeCall?.body?.model?.providerID === 'anthropic' && summarizeCall?.body?.model?.modelID === 'claude-sonnet-5',
-    'session.compact 调 /summarize 并携带 providerID/modelID'
+    summarizeCall?.body?.providerID === 'anthropic' && summarizeCall?.body?.modelID === 'claude-sonnet-5' && summarizeCall?.body?.model === undefined,
+    'session.compact 调 /summarize 并发送顶层 { providerID, modelID }'
   )
   await serverSession.close()
 
@@ -400,8 +557,8 @@ try {
     .summarize('ses-fallback', 'D:/smoke', 'anthropic/claude-sonnet-5')
   const compactFallbackCall = summarizeFallbackCalls.find((call) => call.path.endsWith('/compact'))
   ok(
-    compactFallbackCall?.body?.model?.modelID === 'claude-sonnet-5',
-    '/summarize 404 → /compact 兜底并透传模型'
+    compactFallbackCall?.body?.providerID === 'anthropic' && compactFallbackCall?.body?.modelID === 'claude-sonnet-5' && compactFallbackCall?.body?.model === undefined,
+    '/summarize 404 → /compact 兜底并透传顶层 { providerID, modelID }'
   )
 
   // ============================================================

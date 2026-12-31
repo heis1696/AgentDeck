@@ -79,6 +79,32 @@ export function createAgyTranscriptState(
       let sawNewProgress = false
       for (const r of fresh) {
         if (settlement.settled) return
+        if (r.type === 'CHECKPOINT') {
+          if (r.status === 'DONE') {
+            state.transcriptCursorStep = Math.max(state.transcriptCursorStep, r.stepIndex)
+            if (!steps.completedCheckpoints.has(r.stepIndex)) {
+              sawNewProgress = true
+              steps.completedCheckpoints.add(r.stepIndex)
+              settlement.emit({ kind: 'status', text: '✦ Agy 已压缩会话上下文' })
+              events.onContextUsage?.({
+                compactEvent: true,
+                ...(usage.activeModel ? { model: usage.activeModel } : {})
+              })
+            }
+            continue
+          }
+          const isTerminal = r.status === 'ERROR' || r.status === 'FAILED' || r.status === 'CANCELED' || r.status === 'CANCELLED'
+          if (!isTerminal) {
+            if (!steps.startedCheckpoints.has(r.stepIndex)) {
+              sawNewProgress = true
+              steps.startedCheckpoints.add(r.stepIndex)
+              settlement.emit({ kind: 'status', text: '✦ Agy 正在压缩会话上下文…' })
+            }
+            if (!fresh.some((next) => next.stepIndex > r.stepIndex)) break
+          }
+          state.transcriptCursorStep = Math.max(state.transcriptCursorStep, r.stepIndex)
+          continue
+        }
         state.transcriptCursorStep = Math.max(state.transcriptCursorStep, r.stepIndex)
 
         if (r.type === 'GENERIC' && r.status === 'RUNNING') {

@@ -348,10 +348,10 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
           baseUrl: state.url,
           directory,
           skipVersionProbe,
-          requestTimeoutMs: 15_000,
+          requestTimeoutMs: 120_000,
           ...(config.fetch ? { fetch: config.fetch } : {})
         })
-        await client.summarize(sessionId.trim(), directory, model)
+        await client.summarize(sessionId.trim(), directory, model, 120_000)
         const contextUsage = { compactEvent: true as const, ...(model?.trim() ? { model: model.trim() } : {}) }
         onContextUsage?.(contextUsage)
         return { ok: true, contextUsage }

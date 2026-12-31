@@ -285,8 +285,9 @@ export function mergeContextUsage(
   let lastCompactedAt = patch.lastCompactedAt ?? prev?.lastCompactedAt
   const explicitCompact = patch.compactEvent === true
   if (explicitCompact) {
-    // 防止同一次压缩的多个协议信号在 5 秒内重复计数
-    if (!lastCompactedAt || now - lastCompactedAt > 5_000) {
+    // 若补丁已同时给出权威累计压缩次数（如落盘读侧的 compactions），不再叠加 +1，避免双计；
+    // 纯事件型上报则在 5 秒防抖窗口外递增一次。
+    if (reportedCompactions === undefined && (!lastCompactedAt || now - lastCompactedAt > 5_000)) {
       compactions += 1
     }
     lastCompactedAt = now

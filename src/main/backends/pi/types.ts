@@ -33,6 +33,7 @@ export interface ActiveTurnState {
   idleMs: number
   idleTimer: NodeJS.Timeout
   agentEndFallbackTimer?: NodeJS.Timeout
+  compactionCompleted?: boolean
   pendingEdits: Map<string, { toolName: string; edit: ToolEditMeta | null }>
   currentMessageStreamed: boolean
   delegationSegments: string[]
@@ -76,7 +77,7 @@ export interface PiSessionScope {
   knownContextWindow: number | undefined
   lastTurnEvents: BackendSessionEvents
   compactInFlight: boolean
-  compactObserver: ((patch: ContextUsagePatch) => void) | undefined
+  compactObserver: ((result: ContextUsagePatch | { error: string }) => void) | undefined
   supportsAgentSettled: boolean
   activeTurn: ActiveTurnState | null
   turnChain: Promise<void>

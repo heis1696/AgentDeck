@@ -666,6 +666,9 @@ assert(JSON.stringify(seenPrompts) === JSON.stringify(['EXIT_WITH_TAIL', 'REJECT
 
 // 显式退出：任何泄漏的子进程句柄都不许把已通过的冒烟挂成永不退出
 
+// profile 磁盘轮询（压缩事件检测）根指向临时目录：绝不扫开发机真实 ~/.dsh/sessions
+process.env.AGENTDECK_DSH_SESSIONS_ROOT = path.join(tmp, 'dsh-acp-profile-sessions')
+
 // 10. Official profile ACP v1 and P1/P2 regression checks.
 const profileDir = path.join(tmp, 'official-package')
 fs.mkdirSync(path.join(profileDir, 'lib'), { recursive: true })
@@ -754,7 +757,7 @@ const bubbles = renderedTurns.flatMap((turn) => turn.items).filter((item) => ite
 assert(bubbles.includes('final answer') && !bubbles.includes('private thought'), 'reasoning excluded from rendered bubbles')
 
 assert(profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'started') && profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data.ok === true && e.data.preview === 'file content'), 'tool lifecycle mapped')
-assert(JSON.stringify(usage.at(-1)) === JSON.stringify({ usedTokens: 1234, maxTokens: 1000000, maxTokensSource: 'provider' }), 'protocol usage preserved')
+assert(JSON.stringify(usage.at(-1)) === JSON.stringify({ usedTokens: 1234, maxTokens: 1000000, maxTokensSource: 'provider', autoCompactThresholdTokens: 900000 }), 'protocol usage preserved with 0.4.x auto-compact threshold (1M → 900000)')
 await profileSession.close()
 assert(!fs.existsSync(bootLog.argv[4]) && profileLines().some((x) => x.method === 'session/close'), 'close sent and patch removed')
 const resumedProfile = await startDshAcpSession({ ...profileOptions, resumeSessionId: 'profile-123' })

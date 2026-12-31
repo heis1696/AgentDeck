@@ -20,6 +20,54 @@ const asString = zcodeString
 /** 手动压缩终态等待上限 */
 export const COMPACT_TERMINAL_TIMEOUT_MS = 120_000
 
+/** 压缩进行中状态行（活会话 state.updated 用；离线压缩无事件通道，只等终态） */
+export const ZCODE_COMPACT_RUNNING_TEXT = '✦ ZCode 正在压缩会话上下文…'
+
+/** session/compact 重复触发的立即失败文案（服务端回报 already_running） */
+export const ZCODE_COMPACT_ALREADY_RUNNING_ERROR = 'ZCode 会话正在压缩上下文，请稍候'
+
+/** session/compact 回执是否为「服务端已在压缩中」（重复触发时立即收场，不等 120s 超时） */
+export function zcodeCompactAlreadyRunning(result: unknown): boolean {
+  return zcodeRecord(zcodeRecord(result).compact).state === 'already_running'
+}
+
+/** 提取 state.updated 压缩失败/取消原因（params.errorMessage / params.error / patch.error 等，无则空串） */
+export function zcodeCompactReasonDetail(params: unknown, patch: unknown): string {
+  const p = zcodeRecord(params)
+  const errObj = zcodeRecord(p.error)
+  const patchObj = zcodeRecord(patch)
+  const patchErrObj = zcodeRecord(patchObj.error)
+  return asString(p.errorMessage)
+    || asString(errObj.message)
+    || asString(errObj.code)
+    || asString(p.error)
+    || asString(patchErrObj.message)
+    || asString(patchObj.error)
+    || asString(patchObj.errorMessage)
+}
+
+/** 失败/取消的统一错误文案（状态行仅多一个 ⚠ 前缀） */
+export function zcodeCompactTerminalError(reason: 'session_compact_failed' | 'session_compact_cancelled', detail: string): string {
+  const body = `ZCode 上下文压缩${reason === 'session_compact_cancelled' ? '已取消' : '失败'}${detail ? `：${detail}` : ''}`
+  return body
+}
+
+/** compaction.terminal 成功时的压缩后真实 token 数（truePostCompactTokenCount 优先于 postCompactTokenCount，正整数才采纳） */
+export function zcodePostCompactTokens(telemetry: unknown): number | undefined {
+  const t = zcodeRecord(telemetry)
+  const pick = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v > 0 ? v : undefined
+  return pick(t.truePostCompactTokenCount) ?? pick(t.postCompactTokenCount)
+}
+
+/** compaction.terminal trigger 字段的状态行标签（manual/auto/reactive 等） */
+export function zcodeCompactTriggerLabel(trigger: string): string {
+  if (!trigger || trigger === 'manual') return '手动'
+  if (trigger === 'auto') return '自动'
+  if (trigger === 'reactive') return '被动'
+  return trigger
+}
+
 /**
  * 离线压缩（无活会话时 runner 的入口）：拉起临时 ZcodeConnection 恢复既有会话 →
  * setModel → subscribe → session/compact，等压缩终态并透传上下文快照，finally 安全 kill。
@@ -84,7 +132,16 @@ export function createCompactOfflineSession(
       if (m.method === 'state.updated') {
         const params = zcodeRecord(m.params)
         const patch = zcodeRecord(params.patch)
-        const compacted = asString(params.reason) === 'session_compacted'
+        const reason = asString(params.reason)
+        const compacted = reason === 'session_compacted'
+        // 压缩失败/取消：state.updated 就带终态（telemetry 可能缺失），立即收场不干等 120s 超时
+        if (reason === 'session_compact_failed' || reason === 'session_compact_cancelled') {
+          finish({
+            ok: false,
+            error: zcodeCompactTerminalError(reason, zcodeCompactReasonDetail(params, patch))
+          })
+          return
+        }
         if (patch.contextUsage !== undefined) {
           const parsed = parseZcodeContextUsage(patch.contextUsage, label)
           if (parsed) report(compacted ? { ...parsed, compactEvent: true } : parsed)
@@ -100,7 +157,10 @@ export function createCompactOfflineSession(
         if (asString(telemetry.kind) !== 'compaction.terminal') return
         const status = asString(telemetry.status)
         if (status === 'completed' || status === 'success') {
-          onContextUsage?.({ compactEvent: true })
+          // 压缩后真实 token 数优先于纯布尔压缩事件（无该字段时保持原行为）
+          const postTokens = zcodePostCompactTokens(telemetry)
+          if (postTokens !== undefined) report({ compactEvent: true, usedTokens: postTokens })
+          else onContextUsage?.({ compactEvent: true })
           finish({ ok: true })
         } else {
           finish({
@@ -117,10 +177,14 @@ export function createCompactOfflineSession(
       })
       if (modelSelection) await setModelWithLevelFallback(conn, sessionId, modelSelection)
       await conn.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
-      await conn.request('session/compact', {
+      const compactedRes = await conn.request('session/compact', {
         sessionId,
         ...(instructions?.trim() ? { instructions: instructions.trim() } : {})
       })
+      // 重复触发：服务端立即回报已在压缩中，立刻失败收场，不等 120s 超时
+      if (zcodeCompactAlreadyRunning(compactedRes)) {
+        finish({ ok: false, error: ZCODE_COMPACT_ALREADY_RUNNING_ERROR })
+      }
       const result = await terminal
       if (!result.ok) return { ok: false, error: result.error }
       return { ok: true, ...(usage ? { contextUsage: usage } : {}) }

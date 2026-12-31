@@ -31,7 +31,7 @@ import {
 } from './mcp-injection'
 import { prepareLegacyAcpConfig } from './dsh-acp-legacy'
 import { resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
-import { readDshContextUsageAsync } from './dsh-session-reader'
+import { dshAutoCompactThreshold, readDshSessionSnapshotAsync, type DshSessionSnapshot } from './dsh-session-reader'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 
 export interface DshAcpBin {
@@ -644,15 +644,12 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
 
   function reportUsage(used: unknown, size: unknown) {
     if (typeof used !== 'number' || typeof size !== 'number' || !(size > 0)) return
-    // 协议自带 usage 后，落盘轮询让位；仅上报协议真实给的 used/size（不猜测压缩比率）
+    // 占用以协议为准（不猜测压缩比率）；legacy 落盘轮询让位，profile 继续低频轮询（ACP 不推压缩事件，落盘是唯一压缩事件来源）
     sawProtocolUsage = true
-    clearInterval(ctxTimer)
-    ctxTimer = undefined
-    const patch = {
-      usedTokens: Math.round(used),
-      maxTokens: Math.round(size),
-      maxTokensSource: 'provider' as const
-    }
+    if (!isProfile) { clearInterval(ctxTimer); ctxTimer = undefined }
+    const base = { usedTokens: Math.round(used), maxTokens: Math.round(size), maxTokensSource: 'provider' as const }
+    // 官方 0.4+ 自动压缩阈值：floor(min(W × 0.9, W − 32768))
+    const patch = { ...base, ...(isProfile ? { autoCompactThresholdTokens: dshAutoCompactThreshold(Math.round(size), true) } : {}) }
     const fingerprint = JSON.stringify(patch)
     if (fingerprint === usageFingerprint) return
     usageFingerprint = fingerprint
@@ -803,22 +800,50 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     setConfigOption(findAcpConfigOption(configOptions, isDshReasoningOption), resolveDshAcpReasoningEffort(level, configOptions, protocol))
 
   // ── 会话上下文窗口监测：异步轮询 dsh 自己落盘的 session.jsonl.zstd ────────────
-  // ACP 协议本身不推 usage，落盘文件才是 token 计量真相源；每回合期间异步单飞轮询，回合结束再补采一次。
+  // legacy：ACP 协议不推 usage，落盘文件是 token 计量真相源，每回合期间异步单飞轮询；profile：协议直推 usage_update
+  // （占用以协议为准）但 ACP 不推任何压缩事件——官方会话全落 ~/.dsh/sessions，落盘轮询低频专司压缩生命周期同步。
   let ctxTimer: NodeJS.Timeout | undefined
   let ctxFingerprint = ''
   let ctxPolling: Promise<void> | null = null
+  // 磁盘压缩生命周期跟踪（profile 专用；首次同步只立基线，协议 usage 到达前的历史压缩不补发状态）
+  const disk = { baselined: false, compactions: 0, compacting: false, error: null as string | null }
+  const diskReadOpts = isProfile
+    ? { sessionsRoot: process.env.AGENTDECK_DSH_SESSIONS_ROOT || path.join(os.homedir(), '.dsh', 'sessions'), nodePath: acp.node, profileMode: true }
+    : { sessionsRoot, nodePath: acp.node }
+  const syncCompactionFromDisk = (snapshot: DshSessionSnapshot) => {
+    const compactions = snapshot.patch?.compactions ?? 0
+    if (!disk.baselined) {
+      // 首次只立基线（历史压缩不补发状态）；基线落在压缩进行中时，未闭合 start 计入的 1 次不算完成
+      disk.baselined = true
+      Object.assign(disk, { compactions: snapshot.compacting ? Math.max(0, compactions - 1) : compactions, compacting: snapshot.compacting, error: snapshot.lastCompactionError })
+      return
+    }
+    if (snapshot.compacting && !disk.compacting) emit({ kind: 'status', text: '✦ DSH 正在压缩会话上下文…' })
+    // 未闭合 start 也计入 compactions（读侧兼容旧行为）：进行中不算完成，等配对 end 再播报
+    if (!snapshot.compacting && compactions > disk.compactions) {
+      emit({ kind: 'status', text: '✦ DSH 已压缩会话上下文' })
+      channel()?.onContextUsage?.({ compactEvent: true, compactions })
+    }
+    if (snapshot.lastCompactionError && snapshot.lastCompactionError !== disk.error)
+      emit({ kind: 'status', text: `✦ DSH 上下文压缩失败：${snapshot.lastCompactionError}` })
+    // 进行中（compacting）时 seen 不前移：未闭合 start 的计数不能当完成
+    Object.assign(disk, { compactions: snapshot.compacting ? disk.compactions : compactions, compacting: snapshot.compacting, error: snapshot.lastCompactionError })
+  }
   const pollContextUsage = (): Promise<void> => {
     if (ctxPolling) return ctxPolling
     const current = turn
     let task!: Promise<void>
     task = (async () => {
       try {
-        const { patch } = await readDshContextUsageAsync(sessionId, { sessionsRoot, nodePath: acp.node })
-        if (!patch || turn !== current || sawProtocolUsage) return
-        const fingerprint = JSON.stringify(patch)
+        const snapshot = await readDshSessionSnapshotAsync(sessionId, diskReadOpts)
+        if (turn !== current || !snapshot.patch) return
+        // 协议实时占用为主：磁盘只同步新增的压缩状态与 compactions，不覆盖 usedTokens/maxTokens
+        if (sawProtocolUsage && isProfile) syncCompactionFromDisk(snapshot)
+        if (sawProtocolUsage) return
+        const fingerprint = JSON.stringify(snapshot.patch)
         if (fingerprint === ctxFingerprint) return
         ctxFingerprint = fingerprint
-        channel()?.onContextUsage?.(patch)
+        channel()?.onContextUsage?.(snapshot.patch)
       } catch {
         // 落盘读取失败（半帧写入等）不影响回合
       } finally {
@@ -828,21 +853,19 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     ctxPolling = task
     return task
   }
-  // 官方 ACP 的会话落在 dsh 自己的目录且直推 usage_update，无需轮询
   const startContextPolling = () => {
-    if (ctxTimer || isProfile || sawProtocolUsage) return
+    // profile 不因 sawProtocolUsage 停轮询（压缩事件只从落盘来）；legacy 协议接管后让位
+    if (ctxTimer || (!isProfile && sawProtocolUsage)) return
     const configured = Number(process.env.AGENTDECK_DSH_CTX_POLL_MS)
-    const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : 3000
+    const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : isProfile ? 5000 : 3000
     void pollContextUsage()
     ctxTimer = setInterval(() => { void pollContextUsage() }, intervalMs)
     ctxTimer.unref?.()
   }
   const stopContextPolling = async (finalSample = false) => {
-    if (ctxTimer) {
-      clearInterval(ctxTimer)
-      ctxTimer = undefined
-    }
-    if (finalSample && !isProfile && !sawProtocolUsage) {
+    if (ctxTimer) { clearInterval(ctxTimer); ctxTimer = undefined }
+    // 回合结束补采：profile 也补一次（压缩终态可能落在最后一段轮询间隔里），600ms 封顶不拖慢回合
+    if (finalSample && (isProfile || !sawProtocolUsage)) {
       await Promise.race([pollContextUsage(), new Promise<void>((resolve) => setTimeout(resolve, 600))])
     }
   }
