@@ -1,0 +1,218 @@
+/* ============================================================
+   无痕浏览器（pvb-*）：视觉基准 docs/preview/private-browser-v1.html。
+   原型里复用产品 .btn 的部分不再重复定义（foundation.css 已有同款），
+   这里只补页面专属几何与状态；颜色/字号/圆角一律取 tokens.css 令牌。
+   ============================================================ */
+
+.pvb-body {
+  max-width: 960px;
+  padding: var(--space-6) 0 var(--space-5);
+  display: grid;
+  gap: 28px;
+  align-content: start;
+}
+
+.pvb-loading {
+  padding: var(--space-4) 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.pvb-load-error {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+
+.pvb-section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.pvb-title {
+  margin: 0;
+  font-size: var(--text-section-title);
+  font-weight: var(--weight-semibold);
+}
+.pvb-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+/* 隐藏但保留可达性的原生 radio（键盘方向键即可在组内切换） */
+.pvb-sr {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pvb-body .btn:focus-visible,
+.pvb-engine:focus-within,
+.pvb-seg label:focus-within,
+.pvb-input:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* 内核：一组单选行，共用一个外框 */
+.pvb-engines {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.pvb-engine {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  min-height: 60px;
+  cursor: pointer;
+}
+.pvb-engine + .pvb-engine { border-top: 1px solid var(--border-subtle); }
+.pvb-engine:hover { background: var(--bg-hover); }
+.pvb-engine.is-on { background: var(--accent-soft); }
+.pvb-engine.is-off { cursor: default; background: none; }
+.pvb-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-raised);
+}
+.is-on .pvb-dot { border: 5px solid var(--accent); }
+.is-off .pvb-dot { opacity: 0.4; }
+.pvb-name { font-weight: var(--weight-semibold); }
+.pvb-ver {
+  margin-left: 8px;
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.pvb-desc {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+.pvb-desc.err { color: var(--status-failed-fg); }
+.pvb-bar {
+  height: 4px;
+  margin-top: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  overflow: hidden;
+}
+.pvb-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* 代理 + 启动 */
+.pvb-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.pvb-seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+}
+.pvb-seg label {
+  padding: 4px 14px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.pvb-seg label.is-on {
+  background: var(--bg-raised);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--edge) 12%, transparent);
+}
+.pvb-input {
+  flex: 1 1 260px;
+  max-width: 360px;
+  height: var(--control-md);
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+}
+.pvb-launch {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.pvb-launch .btn {
+  height: var(--control-lg);
+  padding: 0 22px;
+  font-size: var(--text-body);
+}
+
+/* 会话 */
+.pvb-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+.pvb-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 52px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.pvb-state {
+  min-width: 76px;
+  text-align: center;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+.pvb-state.s-run { background: var(--status-running-bg); color: var(--status-running-fg); }
+.pvb-state.s-busy { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+.pvb-state.s-clean { background: var(--status-done-bg); color: var(--status-done-fg); }
+.pvb-state.s-bad { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+
+.pvb-notice {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  font-size: var(--text-caption);
+}
+
+.pvb-limits summary {
+  cursor: pointer;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+.pvb-limits ul {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  display: grid;
+  gap: 4px;
+}
+
+/* 窄容器：会话行的操作按钮换行到信息下方 */
+@container page (max-width: 640px) {
+  .pvb-body { padding: var(--space-4) 0 var(--space-4); }
+  .pvb-item { grid-template-columns: auto minmax(0, 1fr); }
+  .pvb-item .btn { grid-column: 2; justify-self: start; }
+}

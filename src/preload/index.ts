@@ -365,6 +365,42 @@ const api: AgentDeckApi = {
   pickDir: (): Promise<string> => invoke('dialog:pick-dir'),
   pickFile: (): Promise<string> => invoke('dialog:pick-file'),
   openPath: (target: string): Promise<void> => invoke('shell:open', target),
+  privateBrowser: {
+    getState: () => invoke('private-browser:get-state'),
+    launch: (input) => invoke('private-browser:launch', input),
+    close: (id) => invoke('private-browser:close', id),
+    retryCleanup: (id) => invoke('private-browser:retry-cleanup', id),
+    installEngine: () => invoke('private-browser:install-engine'),
+    cancelInstall: () => invoke('private-browser:cancel-install'),
+    removeEngine: () => invoke('private-browser:remove-engine'),
+    onUpdated: (cb) => {
+      const listener = (_event: unknown, snapshot: import('../shared/private-browser').PrivateBrowserSnapshot) => cb(snapshot)
+      ipcRenderer.on('private-browser:updated', listener)
+      return () => ipcRenderer.removeListener('private-browser:updated', listener)
+    }
+  },
+  privateTabs: {
+    getState: () => invoke('private-tabs:get-state'),
+    newTab: () => invoke('private-tabs:new-tab'),
+    navigate: (input) => invoke('private-tabs:navigate', input),
+    select: (id) => invoke('private-tabs:select', id),
+    command: (id, command) => invoke('private-tabs:command', id, command),
+    closeTab: (id) => invoke('private-tabs:close-tab', id),
+    closeAll: () => invoke('private-tabs:close-all'),
+    setBounds: (bounds) => invoke('private-tabs:set-bounds', bounds),
+    capture: () => invoke('private-tabs:capture'),
+    setHost: (host) => invoke('private-tabs:set-host', host),
+    onUpdated: (cb) => {
+      const listener = (_event: unknown, snapshot: import('../shared/private-tabs').PrivateTabsSnapshot) => cb(snapshot)
+      ipcRenderer.on('private-tabs:updated', listener)
+      return () => ipcRenderer.removeListener('private-tabs:updated', listener)
+    },
+    onFocusAddress: (cb) => {
+      const listener = () => cb()
+      ipcRenderer.on('private-tabs:focus-address', listener)
+      return () => ipcRenderer.removeListener('private-tabs:focus-address', listener)
+    }
+  },
   openWebPreview: (url, rootId) => invoke('web-preview:open', url, rootId),
   onWebPreviewMaterial: (cb) => {
     const listener = (_event: unknown, material: import('../shared/preview').WebPreviewMaterial) => cb(material)

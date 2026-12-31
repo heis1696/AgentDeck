@@ -9,6 +9,8 @@ import { registerMeetingIpc } from './meetings'
 import { registerCouncilIpc } from './councils'
 import { registerComposerPredictionIpc } from './composer-prediction'
 import { registerCheckpointIpc } from './checkpoints'
+import { registerPrivateBrowserIpc } from './private-browser'
+import { registerPrivateTabsIpc } from './private-tabs'
 import { registerRelayReviewIpc } from './relay-review'
 import { registerConsultIpc } from './consults'
 import { registerBorrowIpc } from './borrows'
@@ -41,6 +43,8 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerSubscriptionsIpc(ctx)
   registerAgyAccountIpc(ctx)
   registerSystemIpc(ctx)
+  registerPrivateBrowserIpc(ctx)
+  registerPrivateTabsIpc(ctx)
   registerUpdatesIpc(ctx)
   registerWorkspaceIpc(ctx)
 }

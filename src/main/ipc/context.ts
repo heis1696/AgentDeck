@@ -70,6 +70,10 @@ export interface IpcContext {
   readonly gitWorkbench?: GitWorkbenchService
   readonly previewServer?: PreviewStaticServer
   readonly devServerManager?: DevServerManager
+  /** 无痕浏览器（private-browser:* IPC；轻量 fixture 可省略） */
+  readonly privateBrowser?: import('../private-browser/service').PrivateBrowserService
+  /** 无痕侧栏（private-tabs:* IPC；轻量 fixture 可省略） */
+  readonly privateTabs?: import('../private-browser/tabs').PrivateTabsService
   /** 记录用户通过原生目录选择框（dialog:pick-dir）显式授权的工作区路径，供 Git 工作台免重复确认访问 */
   readonly rememberPickedWorkspace?: (dir: string) => void | Promise<void>
   /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */

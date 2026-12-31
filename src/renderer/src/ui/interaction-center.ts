@@ -16,8 +16,8 @@ import type { ThinkingLevel } from '../../../shared/types'
 import type { GitOpenTarget } from '../../../shared/git-ui'
 import { createTriageFlow, IDLE_TRIAGE_STATE, type TriageFlowOutcome, type TriageFlowStartInput, type TriageFlowState } from './triage-flow'
 
-export type UiView = 'issues' | 'detail' | 'subscriptions' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces' | 'git'
-export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'subscriptions', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces', 'git']
+export type UiView = 'issues' | 'detail' | 'subscriptions' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces' | 'git' | 'private-browser'
+export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'subscriptions', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces', 'git', 'private-browser']
 /** 顶部页签上限（超出后淘汰最旧） */
 export const MAX_OPEN_TABS = 8
 /** toast 存活时长与同屏上限（与旧 Toasts.tsx 行为一致） */

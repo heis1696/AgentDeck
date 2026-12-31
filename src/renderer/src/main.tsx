@@ -1,6 +1,7 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { EdgeBarApp } from './components/attention/EdgeBarApp'
+import { PrivateTabsApp } from './components/private-tabs/PrivateTabsApp'
 import { QuotaWidgetApp } from './components/usage/QuotaWidgetApp'
 import { bridge } from './api'
 import { dismissSplash } from './splash'
@@ -65,6 +66,9 @@ const host = document.getElementById('root')!
 if (windowKind === 'edge-bar') {
   dismissSplash()
   createRoot(host).render(<React.StrictMode><EdgeBarApp /></React.StrictMode>)
+} else if (windowKind === 'private-tabs') {
+  dismissSplash()
+  createRoot(host).render(<React.StrictMode><PrivateTabsApp /></React.StrictMode>)
 } else if (windowKind === 'quota-widget') {
   dismissSplash()
   createRoot(host).render(
@@ -76,7 +80,7 @@ if (windowKind === 'edge-bar') {
 
 // Keep the main App import synchronous. Older shells can still open widgets via index.html.
 export function mountDesktop(App: React.ComponentType) {
-  if (windowKind === 'edge-bar' || windowKind === 'quota-widget') return
+  if (windowKind === 'edge-bar' || windowKind === 'quota-widget' || windowKind === 'private-tabs') return
   createRoot(host).render(
     <React.StrictMode>
       <App />

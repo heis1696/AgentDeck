@@ -1,4 +1,4 @@
-// Read native sources in a separate process. Electron 33's embedded Node lacks SQLite and zstd.
+// Read native sources in a separate process. Shells up to Electron 33 embed a Node without SQLite and zstd.
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')

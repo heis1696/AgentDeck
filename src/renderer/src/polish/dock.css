@@ -26,6 +26,8 @@
 .side-dock.is-fullscreen {
   position: fixed;
   inset: var(--space-3);
+  /* 无痕侧栏的网页画在界面之上，全屏时让出它的宽度 */
+  right: calc(var(--space-3) + var(--ptb-width, 0px));
   z-index: 950;
   width: auto !important;
   max-width: none !important;

@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, safeStorage, shell } from 'electron'
+import { showOpenDialog } from '../file-dialog'
 import fs from 'node:fs'
 import type { QuotaAlert, QuotaAlertTiers, SubscriptionProvider } from '../../shared/subscriptions'
 import { cloneDefaultQuotaAlertTiers, isValidQuotaAlertTiers } from '../../shared/subscriptions'
@@ -101,7 +102,7 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
     return manager.cancelOAuth(parseId(sessionId, 'sessionId'))
   })
   ipcMain.handle('subscriptions:import-file', async () => {
-    const picked = await dialog.showOpenDialog({
+    const picked = await showOpenDialog(null, {
       properties: ['openFile'],
       filters: [{ name: 'Auth JSON', extensions: ['json'] }]
     })

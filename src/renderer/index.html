@@ -21,7 +21,7 @@
       // 片头（0 → data-intro）只播一次，之后循环待机段；系统要求减少动态效果时直接停在成形的标志上
       (function () {
         var kind = new URLSearchParams(location.search).get('window')
-        if (kind === 'quota-widget' || kind === 'edge-bar') {
+        if (kind === 'quota-widget' || kind === 'edge-bar' || kind === 'private-tabs') {
           document.getElementById('splash').remove()
           document.documentElement.classList.add('is-' + kind)
           return

@@ -1,0 +1,241 @@
+/* ============================================================
+   无痕侧栏（ptb-*）：视觉基准 docs/preview/private-tabs-v1.html。
+   .ptb-view 是留给网页的空位，网页由主进程画在界面之上，这里的层级压不住它。
+   ============================================================ */
+
+html.is-private-tabs body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+}
+
+.ptb {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  box-sizing: border-box;
+  border-left: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-body);
+}
+.ptb.is-window { width: 100%; height: 100vh; border-left: 0; }
+
+.ptb-split {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 1;
+  cursor: col-resize;
+  touch-action: none;
+}
+.ptb .ptb-split:is(:hover, :focus-visible, .is-active) { background: var(--accent-soft); outline: 0; }
+.ptb .ptb-split:focus-visible { background: var(--border-focus); }
+
+/* 标签条 */
+.ptb-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-inset);
+}
+.ptb-strip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 2px;
+  /* 选中标签的描边画在盒子外，留 1px 免得被滚动容器裁掉 */
+  padding: 1px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ptb-tab {
+  flex: 0 1 168px;
+  min-width: 84px;
+  display: flex;
+  align-items: center;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.ptb-tab:hover { background: var(--bg-hover); }
+.ptb-tab.is-on { background: var(--bg-raised); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+.ptb-tab > [role='tab'] {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ptb-ico {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.ptb-ico:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.ptb-ico:disabled { opacity: 0.35; cursor: default; }
+.ptb-ico svg { width: 15px; height: 15px; }
+.ptb-tab .ptb-ico { width: 22px; height: 22px; margin-right: 4px; }
+.ptb-tab .ptb-ico svg { width: 12px; height: 12px; }
+
+/* 工具栏 */
+.ptb-bar {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.ptb-url {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  margin: 0 6px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-caption);
+}
+.ptb .ptb-url:focus { outline: 2px solid var(--border-focus); outline-offset: 0; background: var(--bg-input-focus); }
+.ptb :is(.ptb-ico, [role='tab']):focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.ptb :is(.btn, .ptb-link, .ptb-input):focus-visible,
+.ptb-seg label:focus-within { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+
+/* 压在工具栏下边线上，不占高度：否则每次加载网页都会跟着缩放一次 */
+.ptb-load {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+}
+.ptb-load::after {
+  content: '';
+  display: block;
+  width: 45%;
+  height: 100%;
+  background: var(--accent);
+  animation: ptb-load 1.2s var(--ease-in-out) infinite;
+}
+@keyframes ptb-load { from { transform: translateX(-100%); } to { transform: translateX(223%); } }
+html[data-effects='calm'] .ptb-load::after { animation: none; }
+@media (prefers-reduced-motion: reduce) { .ptb-load::after { animation: none; } }
+
+.ptb-note {
+  flex: none;
+  margin: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  font-size: var(--text-caption);
+}
+
+/* 内容区 */
+.ptb-view { position: relative; flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
+.ptb-shot { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ptb-status { height: 100%; margin: 0; display: grid; place-content: center; color: var(--text-dim); font-size: var(--text-caption); }
+.ptb-start { max-width: 400px; margin: 0 auto; padding: 48px 24px; display: grid; gap: 20px; }
+.ptb-start h2 { margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.ptb-hint { margin: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.ptb-hint.is-err { color: var(--status-failed-fg); }
+.ptb-field { display: grid; gap: 8px; font-size: var(--text-caption); }
+.ptb-seg {
+  position: relative;
+  display: inline-flex;
+  justify-self: start;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+.ptb-seg label { padding: 4px 12px; border-radius: var(--radius-sm); color: var(--text-dim); cursor: pointer; }
+.ptb-seg label.is-on {
+  background: var(--bg-raised);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--edge) 12%, transparent);
+}
+/* 隐藏但保留键盘操作的原生 radio */
+.ptb-seg input { position: absolute; opacity: 0; pointer-events: none; }
+.ptb-input {
+  width: 100%;
+  height: var(--control-md);
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+}
+.ptb-error {
+  height: 100%;
+  box-sizing: border-box;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+}
+.ptb-error strong { font-size: var(--text-title-sm); }
+.ptb-error .btn { min-height: var(--control-sm); }
+.ptb-link {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+
+/* 侧栏以外：导航栏圆点，以及右上角提示让到侧栏左边（通知见 styles.css 的 .toast-host） */
+.rail-widget-dot.ptb-rail-dot { background: var(--accent); }
+.app .floating-confirm-stack { right: calc(var(--space-4) + var(--ptb-width, 0px)); }
+.app:has(.ptb) .floating-confirm-stack > * { max-width: min(440px, calc(100vw - 88px - var(--ptb-width, 0px))); }
+/* 主区变窄后别盖住导航栏 */
+.app:has(.ptb) .toast-host { max-width: min(420px, calc(100vw - 88px - var(--ptb-width, 0px))); }
+
+/* 多了一个按钮，矮窗口里把导航收紧一点，免得最下面的主题按钮被挤出窗口 */
+@media (max-height: 760px) {
+  .rail-sidebar:has([data-private-tabs-toggle]) .nav { gap: 2px; }
+  .rail-sidebar:has([data-private-tabs-toggle]) .nav > button { height: 36px; min-height: 36px; }
+}

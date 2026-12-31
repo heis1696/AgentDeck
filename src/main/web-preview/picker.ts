@@ -47,7 +47,7 @@ function cropCapture(image: NativeImage, selection: Selection, size: { width: nu
 
   // NativeImage.crop uses DIPs. Copy bitmap rows to crop at physical pixel
   // boundaries, including fractional window zoom and display scaling.
-  const bitmap = image.getBitmap({ scaleFactor })
+  const bitmap = image.toBitmap({ scaleFactor })
   if (bitmap.length !== width * height * 4) throw new Error('Unexpected capture bitmap')
   const cropped = Buffer.allocUnsafe((right - left) * (bottom - top) * 4)
   for (let row = top; row < bottom; row++) {
@@ -170,7 +170,7 @@ export function createWebPicker(
       const file = writeImage(scratch, 0, { type: 'image', title: '网页选区截图', dataUrl: review.image })
       const prompt = promptFor(review, file, note.slice(0, MATERIAL_DESCRIPTION_MAX).trim())
       if (destination) parent.webContents.send('web-preview:material', { rootId: destination.rootId, prompt } satisfies WebPreviewMaterial)
-      else electron.clipboard.writeText(prompt)
+      else await electron.clipboard.writeText(prompt)
     } catch {
       if (scratch) {
         try { fs.rmSync(scratch, { recursive: true, force: true }) } catch {}

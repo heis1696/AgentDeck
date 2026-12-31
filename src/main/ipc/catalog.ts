@@ -1,4 +1,5 @@
-import { ipcMain, dialog, app, type IpcMainInvokeEvent } from 'electron'
+import { ipcMain, app, type IpcMainInvokeEvent } from 'electron'
+import { showOpenDialog, showSaveDialog } from '../file-dialog'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -337,7 +338,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
   })
   // subagent Markdown 导入：系统选文件 → 草稿（渲染层复用生成确认视图；用户取消也走 {ok:false}）
   ipcMain.handle('agents:import-md', async () => {
-    const picked = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Markdown / Claude subagent', extensions: ['md'] }] })
+    const picked = await showOpenDialog(null, { properties: ['openFile'], filters: [{ name: 'Markdown / Claude subagent', extensions: ['md'] }] })
     const file = picked.filePaths?.[0]
     if (!file) return { ok: false, error: '已取消导入' }
     try {
@@ -353,7 +354,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
     if (!agent) return { ok: false, error: '目标 Agent 不存在' }
     if (isSystemAgent(agent)) return { ok: false, error: '系统内置 Agent 不支持导出为 Markdown' }
     const safeName = agent.name.replace(/[\\/:*?"<>|]/g, '_')
-    const picked = await dialog.showSaveDialog({ defaultPath: `${safeName}.md`, filters: [{ name: 'Markdown', extensions: ['md'] }] })
+    const picked = await showSaveDialog(null, { defaultPath: `${safeName}.md`, filters: [{ name: 'Markdown', extensions: ['md'] }] })
     if (picked.canceled || !picked.filePath) return { ok: false, error: '已取消导出' }
     try {
       fs.writeFileSync(picked.filePath, serializeAgentMarkdown(agent), 'utf8')
@@ -372,7 +373,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
     (backend) => ctx.backends.has(backend)
   )
   ipcMain.handle('agents:export-all', async (): Promise<AgentBundleExportResult> => {
-    const picked = await dialog.showSaveDialog({
+    const picked = await showSaveDialog(null, {
       defaultPath: `agentdeck-agents-${fileStamp()}.json`,
       filters: [{ name: 'AgentDeck Agent 配置包', extensions: ['json'] }]
     })
@@ -386,7 +387,7 @@ export function registerCatalogIpc(ctx: IpcContext) {
   })
   ipcMain.handle('agents:import-all-preview', async (): Promise<AgentBundlePreviewResult> => {
     pendingImport = null
-    const picked = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'AgentDeck Agent 配置包', extensions: ['json'] }] })
+    const picked = await showOpenDialog(null, { properties: ['openFile'], filters: [{ name: 'AgentDeck Agent 配置包', extensions: ['json'] }] })
     const file = picked.filePaths?.[0]
     if (!file) return { ok: false, error: '已取消导入', cancelled: true }
     try {

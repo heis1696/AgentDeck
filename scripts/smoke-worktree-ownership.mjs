@@ -21,6 +21,7 @@ const electronStub = {
       }
       export const BrowserWindow = { getAllWindows: () => [] }
       export const dialog = { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) }
+      export const app = { getPath: () => '' }
       export const Notification = { isSupported: () => false }
     ` }))
   }

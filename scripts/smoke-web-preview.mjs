@@ -41,6 +41,7 @@ try {
           assert.equal((await session.defaultSession.cookies.get({url:base, name:'preview-test'})).length,0);
           assert.equal(await remote.executeJavaScript("navigator.permissions.query({name:'geolocation'}).then(p=>p.state)"),'denied');
           assert.equal(await remote.executeJavaScript('typeof require+":"+typeof process+":"+typeof window.bridge'), 'undefined:undefined:undefined');
+          assert.deepEqual(await remote.executeJavaScript("(async()=>{const found=[];const pc=new RTCPeerConnection({iceServers:[]});pc.createDataChannel('');pc.onicecandidate=e=>{if(e.candidate)found.push(e.candidate.candidate)};await pc.setLocalDescription(await pc.createOffer());await new Promise(r=>setTimeout(r,1500));pc.close();return found})()"),[],'WebRTC must not expose local addresses');
           assert.equal(remote.getURL(),base+'/one');
           await remote.loadURL(base+'/two');
           await preview.webContents.executeJavaScript("document.getElementById('back').click()");

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN" class="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>无痕侧栏 · 原型 v1</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:var(--app-shell);color:var(--text);font:var(--text-body)/1.55 var(--font-ui);height:100vh;display:flex;flex-direction:column}
+button,input{font:inherit;color:inherit}
+/* 仅预览：切换条与模拟应用外壳 */
+.demo{display:flex;flex-wrap:wrap;gap:8px;padding:6px 16px;border-bottom:1px dashed var(--border-strong);font-size:var(--text-caption);color:var(--text-dim)}
+.demo button{border:1px solid var(--border);background:var(--bg-raised);border-radius:var(--radius-sm);padding:2px 10px;cursor:pointer}
+.demo button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.shell{flex:1;min-height:0;display:flex}
+.fake-rail{width:56px;border-right:1px solid var(--border);display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:8px;padding:12px 0}
+.fake-rail i{width:34px;height:34px;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg-raised);display:grid;place-items:center}
+.fake-rail i.on{border-color:var(--nav-active-border);background:var(--nav-active-bg);color:var(--accent)}
+.fake-main{flex:1;min-width:0;background:var(--bg);padding:24px;color:var(--text-faint)}
+body.pop .fake-rail,body.pop .fake-main{display:none}
+body.pop .ptb{width:100%!important;border-left:0}
+
+/* ===== 以下为产品样式基准，类名 ptb-* ===== */
+.ptb{position:relative;display:flex;flex-direction:column;width:480px;min-width:320px;border-left:1px solid var(--border);background:var(--bg-raised)}
+.ptb-split{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:1}
+.ptb-split:hover,.ptb-split:focus-visible{background:var(--accent-soft);outline:0}
+.ptb-tabs{display:flex;align-items:center;gap:4px;height:40px;padding:0 6px 0 8px;background:var(--bg-inset);border-bottom:1px solid var(--border)}
+.ptb-strip{flex:1;min-width:0;display:flex;gap:2px;overflow-x:auto;scrollbar-width:none}
+.ptb-tab{flex:0 1 168px;min-width:84px;display:flex;align-items:center;height:30px;border-radius:var(--radius-sm);color:var(--text-dim);font-size:var(--text-caption)}
+.ptb-tab:hover{background:var(--bg-hover)}
+.ptb-tab.is-on{background:var(--bg-raised);color:var(--text);box-shadow:0 0 0 1px var(--border)}
+.ptb-tab>button:first-child{flex:1;min-width:0;height:100%;padding:0 4px 0 10px;border:0;background:none;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.ptb-ico{flex:none;width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:var(--radius-sm);background:none;color:var(--text-dim);cursor:pointer}
+.ptb-ico:hover:not(:disabled){background:var(--bg-hover);color:var(--text)}
+.ptb-ico:disabled{opacity:.35;cursor:default}
+.ptb-ico svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ptb-tab .ptb-ico{width:22px;height:22px;margin-right:4px}.ptb-tab .ptb-ico svg{width:12px;height:12px}
+.ptb-bar{display:flex;align-items:center;gap:2px;height:44px;padding:0 8px;border-bottom:1px solid var(--border)}
+.ptb-url{flex:1;min-width:0;height:30px;margin:0 6px;padding:0 12px;border:1px solid var(--border);border-radius:var(--radius-pill);background:var(--bg-inset);font-size:var(--text-caption)}
+.ptb-url:focus{outline:2px solid var(--border-focus);outline-offset:0;background:var(--bg-input-focus)}
+.ptb-ico:focus-visible,.ptb-tab>button:focus-visible{outline:2px solid var(--border-focus);outline-offset:-2px}
+.ptb-load{height:2px;background:linear-gradient(90deg,var(--accent) 45%,transparent 45%)}
+.ptb-view{flex:1;min-height:0;position:relative;overflow:auto;background:var(--bg)}
+.ptb-start{max-width:400px;margin:0 auto;padding:48px 24px;display:grid;gap:20px}
+.ptb-start h2{margin:0;font-size:var(--text-title);font-weight:600}
+.ptb-hint{margin:0;font-size:var(--text-caption);color:var(--text-dim)}
+.ptb-field{display:grid;gap:8px;font-size:var(--text-caption)}
+.ptb-seg{display:inline-flex;justify-self:start;padding:3px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-subtle)}
+.ptb-seg label{padding:4px 12px;border-radius:var(--radius-sm);color:var(--text-dim);cursor:pointer}
+.ptb-seg label.is-on{background:var(--bg-raised);color:var(--text);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--edge) 12%,transparent)}
+.ptb-error{height:100%;display:grid;place-content:center;justify-items:center;gap:10px;padding:24px;text-align:center}
+.ptb-error strong{font-size:var(--text-title-sm)}
+.btn{padding:6px 14px;min-height:var(--control-sm);border-radius:var(--radius-md);border:1px solid var(--border-strong);background:var(--bg-raised);font-weight:500;font-size:var(--text-caption);cursor:pointer}
+.ptb-link{padding:0;border:0;background:none;color:var(--accent);cursor:pointer;font-size:var(--text-caption);justify-self:start}
+.page{background:#fff;color:#222;min-height:100%;padding:32px;font-family:Georgia,serif}
+</style>
+</head>
+<body>
+<div class="demo"><span>预览状态：</span><button data-s="page" aria-pressed="true">浏览中</button><button data-s="start">起始页</button><button data-s="error">打不开</button><button data-s="old">旧版安装包</button><button id="pop">独立窗口</button><button id="theme">切换深浅色</button></div>
+<div class="shell">
+<div class="fake-rail"><i class="on" title="无痕侧栏">◧</i><i>▣</i><i>☾</i></div>
+<div class="fake-main">AgentDeck 的任意页面。侧栏打开时，这里变窄，不被遮住。</div>
+<aside class="ptb" id="root" aria-label="无痕侧栏"></aside>
+</div>
+<script>
+const I={back:'<path d="m15 18-6-6 6-6"/>',fwd:'<path d="m9 18 6-6-6-6"/>',re:'<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',stop:'<path d="M18 6 6 18M6 6l12 12"/>',plus:'<path d="M12 5v14M5 12h14"/>',out:'<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',dock:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>',hide:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18M8 9l3 3-3 3"/>',trash:'<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>'}
+const b=(i,t,d='')=>`<button class="ptb-ico" type="button" title="${t}" aria-label="${t}" ${d}><svg viewBox="0 0 24 24">${I[i]}</svg></button>`
+const tab=(t,on)=>`<div class="ptb-tab ${on?'is-on':''}"><button type="button">${t}</button>${b('stop','关闭标签')}</div>`
+let state='page',pop=false
+function render(){const root=document.getElementById('root');const start=state==='start'
+ const tabs=state==='old'?'':`<div class="ptb-tabs"><div class="ptb-strip">${start?tab('新标签',1):tab(state==='error'?'example.test':'Chromium 发布说明',1)+tab('MDN Web 文档',0)}</div>${b('plus','新标签')}${pop?b('dock','收回侧栏'):b('out','在独立窗口打开')}${b('trash','关闭全部并清除')}${pop?'':b('hide','收起侧栏')}</div>`
+ const bar=state==='old'?'':`<div class="ptb-bar">${b('back','后退',start?'disabled':'')}${b('fwd','前进','disabled')}${state==='page'?b('stop','停止'):b('re','刷新',start?'disabled':'')}<input class="ptb-url" aria-label="网址" placeholder="输入网址" value="${start?'':state==='error'?'https://example.test/':'https://developer.chrome.com/release-notes'}"></div>${state==='page'?'<div class="ptb-load"></div>':''}`
+ const view={page:'<div class="page"><h1>网页内容</h1><p>由 Electron 的独立视图绘制，不属于 AgentDeck 界面。</p></div>',
+ start:`<div class="ptb-start"><h2>无痕侧栏</h2><p class="ptb-hint">网页数据只放在内存里，关闭全部标签后清除。收起侧栏不会清除，下载保存的文件会留在电脑上。</p><div class="ptb-field"><span>网络</span><div class="ptb-seg"><label class="is-on">跟随系统代理</label><label>直连</label><label>指定代理</label></div><p class="ptb-hint">打开第一个网页后不能再改，关闭全部标签后可以重选。</p></div><p class="ptb-hint">对隐私要求高时，请改用独立的浏览器内核。</p><button class="ptb-link" type="button">打开无痕浏览器页面</button></div>`,
+ error:'<div class="ptb-error"><strong>网页打不开</strong><p class="ptb-hint">找不到这个网站，请检查网址。</p><button class="btn" type="button">重试</button></div>',
+ old:'<div class="ptb-error"><strong>需要新版安装包</strong><p class="ptb-hint">当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用侧栏。</p><button class="btn" type="button">改用无痕浏览器页面</button></div>'}[state]
+ root.innerHTML=`<div class="ptb-split" role="separator" tabindex="0" aria-label="调整侧栏宽度"></div>${tabs}${bar}<div class="ptb-view">${view}</div>`}
+document.querySelectorAll('[data-s]').forEach(x=>x.onclick=()=>{state=x.dataset.s;document.querySelectorAll('[data-s]').forEach(y=>y.setAttribute('aria-pressed',y===x));render()})
+document.getElementById('pop').onclick=()=>{pop=!pop;document.body.classList.toggle('pop',pop);render()}
+document.getElementById('theme').onclick=()=>document.documentElement.classList.toggle('light')
+const q=new URLSearchParams(location.search);state=q.get('s')||state;if(q.get('dark'))document.documentElement.classList.remove('light');render()
+</script>
+</body></html>

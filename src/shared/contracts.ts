@@ -807,6 +807,10 @@ export interface AgentDeckApi {
   openPath: (target: string) => Promise<void>
   openWebPreview: (url: string, rootId?: string) => Promise<void>
   onWebPreviewMaterial?: (cb: (material: import('./preview').WebPreviewMaterial) => void) => () => void
+  /** 无痕浏览器（private-browser:* IPC）；旧 preload 无此能力时缺省 */
+  privateBrowser?: import('./private-browser').PrivateBrowserApi
+  /** 无痕侧栏（private-tabs:* IPC）；旧 preload 无此能力时缺省 */
+  privateTabs?: import('./private-tabs').PrivateTabsApi
   workspace: {
     /** 目录 git 概览（分支/领先落后/未提交计数/最近提交）；非仓库返回 ok:false code:'not-a-repo' */
     gitSummary: (dir: string) => Promise<WorkspaceGitSummary>

@@ -60,7 +60,7 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
       })
       .filter((x) => x.s >= 0)
       .sort((a, b) => a.s - b.s)
-      .slice(0, 16)
+      .slice(0, 20)
     // Grouping changes visual order; keyboard indices must follow that same order.
     const groups = new Map<string, PaletteCommand[]>()
     for (const { c } of scored) {

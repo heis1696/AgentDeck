@@ -6,7 +6,7 @@
     <title>AgentDeck</title>
     <script>
       const kind = new URLSearchParams(location.search).get('window')
-      if (kind === 'edge-bar' || kind === 'quota-widget') document.documentElement.classList.add('is-' + kind)
+      if (kind === 'edge-bar' || kind === 'quota-widget' || kind === 'private-tabs') document.documentElement.classList.add('is-' + kind)
     </script>
   </head>
   <body>

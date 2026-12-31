@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createBillingReconciler } from '../billing'
 import { openWebPreview } from '../web-preview'
+import { showOpenDialog } from '../file-dialog'
 import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseId, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes, installRuntimeBackend, RUNTIME_INSTALL_SPECS } from '../runtime'
@@ -14,7 +15,7 @@ import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions }
 import type { RuntimeSnapshot } from '../../shared/types'
 import type { IpcContext } from './context'
 
-const { BrowserWindow, dialog, ipcMain, Notification } = electron
+const { BrowserWindow, ipcMain, Notification } = electron
 
 function collectWorktreeRepoDirs(ctx: IpcContext): string[] {
   const candidates: Array<string | undefined> = ctx.store.list().map((task) => task.worktree?.repoDir || task.workdir)
@@ -176,7 +177,7 @@ export function registerSystemIpc(ctx: IpcContext) {
   ipcMain.handle('dialog:pick-dir', async () => {
     const window = ctx.getWindow()
     if (!window) return ''
-    const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'] })
+    const result = await showOpenDialog(window, { properties: ['openDirectory'] })
     const picked = result.canceled ? '' : result.filePaths[0] ?? ''
     if (picked) await ctx.rememberPickedWorkspace?.(picked)
     return picked
@@ -184,7 +185,7 @@ export function registerSystemIpc(ctx: IpcContext) {
   ipcMain.handle('dialog:pick-file', async () => {
     const window = ctx.getWindow()
     if (!window) return ''
-    const result = await dialog.showOpenDialog(window, { properties: ['openFile'] })
+    const result = await showOpenDialog(window, { properties: ['openFile'] })
     return result.canceled ? '' : result.filePaths[0] ?? ''
   })
   ipcMain.handle('web-preview:open', async (event, url: unknown, rawRootId?: unknown) => {

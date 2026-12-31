@@ -37,6 +37,8 @@ export async function openWebPreview(parent: BrowserWindow, value: unknown, dest
   } })
   window.contentView.addChildView(view)
   const remote = view.webContents
+  // 默认策略会把全部内网 IP 暴露给网页
+  remote.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
   let currentUrl = initialUrl
   let failed = false
   let loaded = false
