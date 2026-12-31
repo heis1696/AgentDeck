@@ -356,7 +356,7 @@ const cases = {
 try {
   const outfile = path.join(work, 'engines.cjs')
   await build({
-    entryPoints: [path.join(root, 'src/main/private-browser/engines.ts')],
+    entryPoints: [path.join(root, 'src/main/browser/external/engines.ts')],
     outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node20', logLevel: 'silent'
   })
   mod = (await import(pathToFileURL(outfile).href)).default

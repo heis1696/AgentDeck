@@ -1,9 +1,9 @@
 // 发现本机已安装的浏览器：只查固定的标准安装路径，不查 PATH、不扫盘。
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
-import type { PrivateEngineId } from '../../shared/private-browser'
+import type { ExternalEngineId } from '../../../shared/browser/external'
 
-export type LocalEngineId = Exclude<PrivateEngineId, 'ungoogled'>
+export type LocalEngineId = Exclude<ExternalEngineId, 'ungoogled'>
 
 export interface LocalEngine {
   id: LocalEngineId

@@ -1,9 +1,9 @@
 import {
-  FINGERPRINT_LANGUAGES, PRIVATE_ENVIRONMENT_NAME_MAX,
-  type FingerprintLanguage, type PrivateEngineId, type PrivateEnvironmentInput, type PrivateLaunchInput, type PrivateManagedEngineId, type PrivateProxy
-} from '../../shared/private-browser'
+  FINGERPRINT_LANGUAGES, FINGERPRINT_ENVIRONMENT_NAME_MAX,
+  type FingerprintLanguage, type ExternalEngineId, type FingerprintEnvironmentInput, type IncognitoLaunchInput, type ExternalManagedEngineId, type ExternalProxy
+} from '../../../shared/browser/external'
 
-const ENGINE_IDS: readonly PrivateEngineId[] = ['ungoogled', 'edge', 'chrome', 'brave']
+const ENGINE_IDS: readonly ExternalEngineId[] = ['ungoogled', 'edge', 'chrome', 'brave']
 const PROXY_SCHEMES = ['http:', 'https:', 'socks5:']
 
 /** 只接受 协议://主机:端口，返回重新拼装的值，避免把多余内容带进启动参数 */
@@ -21,7 +21,7 @@ export function parseProxyServer(value: unknown): string {
   return `${scheme}://${match[2].toLowerCase()}:${port}`
 }
 
-export function parsePrivateProxy(value: unknown): PrivateProxy {
+export function parseExternalProxy(value: unknown): ExternalProxy {
   const proxy = value as { mode?: unknown; server?: unknown } | null
   if (proxy && typeof proxy === 'object') {
     if (proxy.mode === 'system' || proxy.mode === 'direct') return { mode: proxy.mode }
@@ -30,14 +30,14 @@ export function parsePrivateProxy(value: unknown): PrivateProxy {
   throw new Error('代理设置无效')
 }
 
-export function parsePrivateLaunchInput(value: unknown): PrivateLaunchInput {
+export function parseIncognitoLaunchInput(value: unknown): IncognitoLaunchInput {
   if (!value || typeof value !== 'object') throw new Error('启动参数无效')
   const input = value as { engineId?: unknown; proxy?: unknown }
-  if (!ENGINE_IDS.includes(input.engineId as PrivateEngineId)) throw new Error('未知的浏览器内核')
-  return { engineId: input.engineId as PrivateEngineId, proxy: parsePrivateProxy(input.proxy) }
+  if (!ENGINE_IDS.includes(input.engineId as ExternalEngineId)) throw new Error('未知的浏览器内核')
+  return { engineId: input.engineId as ExternalEngineId, proxy: parseExternalProxy(input.proxy) }
 }
 
-export function parseManagedEngineId(value: unknown): PrivateManagedEngineId {
+export function parseManagedEngineId(value: unknown): ExternalManagedEngineId {
   if (value !== 'ungoogled' && value !== 'fingerprint') throw new Error('未知的浏览器内核')
   return value
 }
@@ -55,17 +55,17 @@ function parseTimezone(value: unknown): string | null {
 }
 
 /** 界面入参与磁盘上的环境列表共用，返回只含已知字段的新对象 */
-export function parseEnvironmentInput(value: unknown): PrivateEnvironmentInput {
+export function parseFingerprintEnvironmentInput(value: unknown): FingerprintEnvironmentInput {
   if (!value || typeof value !== 'object') throw new Error('环境设置无效')
   const input = value as Record<string, unknown>
   const name = typeof input.name === 'string' ? input.name.trim() : ''
   if (!name) throw new Error('请填写环境名称')
-  if (name.length > PRIVATE_ENVIRONMENT_NAME_MAX || /\p{Cc}/u.test(name)) throw new Error(`环境名称最多 ${PRIVATE_ENVIRONMENT_NAME_MAX} 个字`)
+  if (name.length > FINGERPRINT_ENVIRONMENT_NAME_MAX || /\p{Cc}/u.test(name)) throw new Error(`环境名称最多 ${FINGERPRINT_ENVIRONMENT_NAME_MAX} 个字`)
   if (input.brand !== 'chrome' && input.brand !== 'edge') throw new Error('浏览器品牌无效')
   if (input.language !== null && !FINGERPRINT_LANGUAGES.includes(input.language as FingerprintLanguage)) throw new Error('语言无效')
   if (typeof input.keepData !== 'boolean') throw new Error('数据保留设置无效')
   return {
     name, brand: input.brand, timezone: parseTimezone(input.timezone),
-    language: input.language as FingerprintLanguage | null, proxy: parsePrivateProxy(input.proxy), keepData: input.keepData
+    language: input.language as FingerprintLanguage | null, proxy: parseExternalProxy(input.proxy), keepData: input.keepData
   }
 }

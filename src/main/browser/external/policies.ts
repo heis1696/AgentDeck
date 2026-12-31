@@ -1,9 +1,9 @@
 // 启动前检查浏览器的强制策略：策略优先于命令行，可能让一次性目录、无痕模式或代理设置失效。
 import { execFile } from 'node:child_process'
-import type { PrivateEngineId, PrivateProxy } from '../../shared/private-browser'
+import type { ExternalEngineId, ExternalProxy } from '../../../shared/browser/external'
 import { system32 } from './cleanup'
 
-const POLICY_KEYS: Record<PrivateEngineId, string> = {
+const POLICY_KEYS: Record<ExternalEngineId, string> = {
   ungoogled: 'SOFTWARE\\Policies\\Chromium',
   fingerprint: 'SOFTWARE\\Policies\\Chromium',
   edge: 'SOFTWARE\\Policies\\Microsoft\\Edge',
@@ -36,7 +36,7 @@ function parsePolicies(output: string): Map<string, string> {
 
 /** 有冲突策略时抛中文错误；读不到策略时按有风险处理 */
 export async function assertNoConflictingPolicy(
-  engineId: PrivateEngineId, proxy: PrivateProxy, read: PolicyReader = readRegistry
+  engineId: ExternalEngineId, proxy: ExternalProxy, read: PolicyReader = readRegistry
 ): Promise<void> {
   let policies: Array<Map<string, string>>
   try {

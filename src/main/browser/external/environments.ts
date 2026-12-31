@@ -3,27 +3,27 @@
 import { randomInt, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { PRIVATE_ENVIRONMENTS_MAX, type PrivateEnvironment, type PrivateEnvironmentInput } from '../../shared/private-browser'
+import { FINGERPRINT_ENVIRONMENTS_MAX, type FingerprintEnvironment, type FingerprintEnvironmentInput } from '../../../shared/browser/external'
 import { isSessionId } from './cleanup'
-import { parseEnvironmentInput } from './input'
+import { parseFingerprintEnvironmentInput } from './input'
 
 const LOAD_ERROR = '指纹环境列表丢失或损坏，已停止修改和清理，原有数据没有动'
 
 export interface EnvironmentStore {
-  list(): PrivateEnvironment[]
-  get(id: string): PrivateEnvironment
+  list(): FingerprintEnvironment[]
+  get(id: string): FingerprintEnvironment
   error(): string | undefined
-  create(input: PrivateEnvironmentInput): PrivateEnvironment
-  update(id: string, patch: Partial<Omit<PrivateEnvironment, 'id' | 'createdAt'>>): void
+  create(input: FingerprintEnvironmentInput): FingerprintEnvironment
+  update(id: string, patch: Partial<Omit<FingerprintEnvironment, 'id' | 'createdAt'>>): void
   remove(id: string): void
 }
 
 /** 引擎按 32 位整数解析种子 */
 export const newSeed = (): number => randomInt(1, 2 ** 31 - 1)
 
-function parseStored(value: unknown): PrivateEnvironment {
+function parseStored(value: unknown): FingerprintEnvironment {
   const item = value as Record<string, unknown>
-  const input = parseEnvironmentInput(item)
+  const input = parseFingerprintEnvironmentInput(item)
   const { id, seed, createdAt, lastOpenedAt } = item
   if (typeof id !== 'string' || !isSessionId(id) || id !== id.toLowerCase()) throw new Error('id')
   if (!Number.isInteger(seed) || (seed as number) < 1 || (seed as number) > 2 ** 31 - 1) throw new Error('seed')
@@ -44,7 +44,7 @@ function hasProfiles(dataDir: string): boolean {
 }
 
 export function createEnvironmentStore(file: string, dataDir: string, onChange: () => void): EnvironmentStore {
-  let items: PrivateEnvironment[] = []
+  let items: FingerprintEnvironment[] = []
   let broken = false
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8')) as { schema?: unknown; items?: unknown }
@@ -59,7 +59,7 @@ export function createEnvironmentStore(file: string, dataDir: string, onChange: 
   }
 
   /** 先落盘再改内存：写失败时界面与磁盘保持一致 */
-  const save = (next: PrivateEnvironment[]): void => {
+  const save = (next: FingerprintEnvironment[]): void => {
     const temp = `${file}.tmp`
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -72,7 +72,7 @@ export function createEnvironmentStore(file: string, dataDir: string, onChange: 
     onChange()
   }
   const assertUsable = (): void => { if (broken) throw new Error(LOAD_ERROR) }
-  const get = (id: string): PrivateEnvironment => {
+  const get = (id: string): FingerprintEnvironment => {
     assertUsable()
     const item = items.find((entry) => entry.id === id)
     if (!item) throw new Error('找不到这个指纹环境')
@@ -85,8 +85,8 @@ export function createEnvironmentStore(file: string, dataDir: string, onChange: 
     error: () => broken ? LOAD_ERROR : undefined,
     create(input) {
       assertUsable()
-      if (items.length >= PRIVATE_ENVIRONMENTS_MAX) throw new Error(`最多创建 ${PRIVATE_ENVIRONMENTS_MAX} 个指纹环境`)
-      const item: PrivateEnvironment = { ...input, id: randomUUID(), seed: newSeed(), createdAt: Date.now() }
+      if (items.length >= FINGERPRINT_ENVIRONMENTS_MAX) throw new Error(`最多创建 ${FINGERPRINT_ENVIRONMENTS_MAX} 个指纹环境`)
+      const item: FingerprintEnvironment = { ...input, id: randomUUID(), seed: newSeed(), createdAt: Date.now() }
       save([...items, item])
       return item
     },

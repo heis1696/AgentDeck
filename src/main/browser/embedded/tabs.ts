@@ -6,15 +6,15 @@ import {
   type Session, type WebContents
 } from 'electron'
 import { randomUUID } from 'node:crypto'
-import type { PrivateProxy } from '../../shared/private-browser'
+import type { ExternalProxy } from '../../../shared/browser/external'
 import {
-  PRIVATE_TABS_MAX, PRIVATE_TABS_MIN_ELECTRON,
-  type PrivateTab, type PrivateTabCommand, type PrivateTabNavigateInput, type PrivateTabsSnapshot, type PrivateViewBounds
-} from '../../shared/private-tabs'
+  EMBEDDED_BROWSER_TABS_MAX, EMBEDDED_TABS_MIN_ELECTRON,
+  type EmbeddedBrowserTab, type EmbeddedBrowserCommand, type EmbeddedBrowserTabNavigateInput, type EmbeddedBrowserSnapshot, type EmbeddedViewBounds
+} from '../../../shared/browser/embedded'
 import { isFrameUrlAllowed, isPageUrl, parseAddress } from './tab-url'
 import { createTabWindow } from './tab-window'
 
-export interface PrivateTabsOptions {
+export interface EmbeddedBrowserOptions {
   getMainWindow: () => BrowserWindow | null
   /** 独立窗口加载的渲染入口，带 ?window=private-tabs */
   resolveTarget: () => { devUrl?: string; htmlPath: string }
@@ -22,17 +22,17 @@ export interface PrivateTabsOptions {
   iconPath: string
 }
 
-export interface PrivateTabsService {
+export interface EmbeddedBrowserService {
   /** 每个窗口只看到自己的标签；省略 sender = 主窗口 */
-  snapshot(sender?: WebContents): PrivateTabsSnapshot
+  snapshot(sender?: WebContents): EmbeddedBrowserSnapshot
   /** auto：界面自动补的空白标签，收回独立窗口时可以去掉 */
   newTab(sender?: WebContents, auto?: boolean): string
-  navigate(input: PrivateTabNavigateInput): Promise<void>
+  navigate(input: EmbeddedBrowserTabNavigateInput): Promise<void>
   select(tabId: string): void
-  command(tabId: string, command: PrivateTabCommand): void
+  command(tabId: string, command: EmbeddedBrowserCommand): void
   closeTab(tabId: string): Promise<void>
   closeAll(): Promise<void>
-  setBounds(sender: WebContents, bounds: PrivateViewBounds | null): void
+  setBounds(sender: WebContents, bounds: EmbeddedViewBounds | null): void
   capture(sender?: WebContents): Promise<string | null>
   /** 把一个标签移到新的独立窗口；atCursor：窗口开在鼠标处 */
   detachTab(tabId: string, atCursor?: boolean): Promise<void>
@@ -47,11 +47,11 @@ export interface PrivateTabsService {
 interface Surface {
   /** 主窗口为 undefined，用 getMainWindow 取 */
   window?: BrowserWindow
-  bounds: PrivateViewBounds | null
+  bounds: EmbeddedViewBounds | null
   activeId?: string
 }
 
-interface Tab extends PrivateTab {
+interface Tab extends EmbeddedBrowserTab {
   auto?: boolean
   surface: Surface
   /** 用户原本想去的网址；重试时用，不受重定向影响 */
@@ -64,7 +64,7 @@ interface Tab extends PrivateTab {
   parent?: BrowserWindow
 }
 
-interface Current { session: Session; proxy: PrivateProxy; ready: Promise<void> }
+interface Current { session: Session; proxy: ExternalProxy; ready: Promise<void> }
 
 const CLEAR_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 2_500
@@ -97,7 +97,7 @@ function loadError(code: number): string {
   return `${reason}（错误 ${code}）`
 }
 
-const sameProxy = (a: PrivateProxy, b: PrivateProxy): boolean =>
+const sameProxy = (a: ExternalProxy, b: ExternalProxy): boolean =>
   a.mode === b.mode && (a.mode !== 'custom' || b.mode !== 'custom' || a.server === b.server)
 
 /** 正处在「加载失败、警告即将输出」这一小段时间里的网页 */
@@ -181,14 +181,14 @@ async function wipeSession(target: Session): Promise<void> {
   if ([...first, ...rest].some((item) => item.status === 'rejected')) throw new Error(CLEAR_FAILED)
 }
 
-export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsService {
-  const supported = Number.parseInt(process.versions.electron ?? '', 10) >= PRIVATE_TABS_MIN_ELECTRON
+export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): EmbeddedBrowserService {
+  const supported = Number.parseInt(process.versions.electron ?? '', 10) >= EMBEDDED_TABS_MIN_ELECTRON
   let tabs: Tab[] = []
   let revision = 0
   const home: Surface = { bounds: null }
   const popped = new Set<Surface>()
   let current: Current | undefined
-  let proxyMode: PrivateProxy['mode'] | undefined
+  let proxyMode: ExternalProxy['mode'] | undefined
   let error: string | undefined
   let clearing: Promise<void> | undefined
   let disposed = false
@@ -229,7 +229,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     if (clearing) throw new Error('正在清除，请稍候')
   }
 
-  function snapshot(surface: Surface): PrivateTabsSnapshot {
+  function snapshot(surface: Surface): EmbeddedBrowserSnapshot {
     return {
       supported, revision, host: surface === home ? 'panel' : 'window', clearing: !!clearing,
       total: tabs.length,
@@ -264,7 +264,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     tab.parent = undefined
   }
 
-  function viewRect(window: BrowserWindow, bounds: PrivateViewBounds | null): Electron.Rectangle | undefined {
+  function viewRect(window: BrowserWindow, bounds: EmbeddedViewBounds | null): Electron.Rectangle | undefined {
     if (!bounds) return undefined
     const zoom = window.webContents.getZoomFactor()
     const [width, height] = window.getContentSize()
@@ -403,7 +403,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   // ---- 会话 ----
 
   /** requested 省略时沿用已有会话；与已有会话不同必须报错，不能悄悄改走别的网络 */
-  function openSession(requested?: PrivateProxy): Current {
+  function openSession(requested?: ExternalProxy): Current {
     if (current) {
       if (requested && !sameProxy(requested, current.proxy)) throw new Error('其他窗口已用另一种代理设置打开了网页，关掉所有网页后才能重选')
       return current
@@ -479,7 +479,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
   // ---- 标签 ----
 
   function addTab(surface: Surface, index = tabs.length): Tab {
-    if (tabs.length >= PRIVATE_TABS_MAX) throw new Error(`最多打开 ${PRIVATE_TABS_MAX} 个标签`)
+    if (tabs.length >= EMBEDDED_BROWSER_TABS_MAX) throw new Error(`最多打开 ${EMBEDDED_BROWSER_TABS_MAX} 个标签`)
     const tab: Tab = { surface, id: randomUUID(), url: '', wanted: '', title: '', loading: false, canGoBack: false, canGoForward: false }
     tabs.splice(index, 0, tab)
     return tab
@@ -529,7 +529,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
 
   function openFromPage(opener: Tab, url: string, background: boolean, loadOptions?: LoadURLOptions): void {
     if (!current || clearing || disposed || !tabs.includes(opener) || !isPageUrl(url)) return
-    if (tabs.length >= PRIVATE_TABS_MAX) return
+    if (tabs.length >= EMBEDDED_BROWSER_TABS_MAX) return
     const { surface } = opener
     const tab = addTab(surface, tabs.indexOf(opener) + 1)
     // 后台标签里的网页不能抢走用户正在看的标签
@@ -539,7 +539,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     if (switchTo && windowOf(surface)?.isFocused()) focusActive(surface)
   }
 
-  function runCommand(tab: Tab, command: PrivateTabCommand): void {
+  function runCommand(tab: Tab, command: EmbeddedBrowserCommand): void {
     const contents = tab.view?.webContents
     if (!contents || contents.isDestroyed()) return
     if (command === 'stop') contents.stop()
@@ -572,7 +572,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     }
     if (!input.control || input.alt || input.shift) return undefined
     if (key === 'l') return () => focusAddress(surface)
-    if (key === 't') return () => { if (!clearing && tabs.length < PRIVATE_TABS_MAX) { activate(addTab(surface)); focusAddress(surface) } }
+    if (key === 't') return () => { if (!clearing && tabs.length < EMBEDDED_BROWSER_TABS_MAX) { activate(addTab(surface)); focusAddress(surface) } }
     if (key === 'w') return () => { void removeTab(tab.id).then(() => focusActive(surface)) }
     return undefined
   }
@@ -593,7 +593,7 @@ export function createPrivateTabs(options: PrivateTabsOptions): PrivateTabsServi
     const { editFlags } = params
     if (params.linkURL) {
       items.push(
-        { label: '在新标签打开', enabled: isPageUrl(params.linkURL) && tabs.length < PRIVATE_TABS_MAX, click: () => openFromPage(tab, params.linkURL, true) },
+        { label: '在新标签打开', enabled: isPageUrl(params.linkURL) && tabs.length < EMBEDDED_BROWSER_TABS_MAX, click: () => openFromPage(tab, params.linkURL, true) },
         { label: '复制链接', click: () => { void copyText(tab.surface, params.linkURL) } }
       )
     }

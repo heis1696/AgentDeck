@@ -5,8 +5,8 @@ import crypto from 'node:crypto'
 import fs, { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { ManagedEngineState, ManagedEngineStatus } from '../../shared/private-browser'
-import { systemFetch } from '../net-fetch'
+import type { ManagedEngineState, ManagedEngineStatus } from '../../../shared/browser/external'
+import { systemFetch } from '../../net-fetch'
 
 export interface EngineArchive {
   url: string

@@ -380,7 +380,7 @@ const api: AgentDeckApi = {
     removeEnvironment: (id) => invoke('private-browser:remove-environment', id),
     launchEnvironment: (id) => invoke('private-browser:launch-environment', id),
     onUpdated: (cb) => {
-      const listener = (_event: unknown, snapshot: import('../shared/private-browser').PrivateBrowserSnapshot) => cb(snapshot)
+      const listener = (_event: unknown, snapshot: import('../shared/browser/external').ExternalBrowserSnapshot) => cb(snapshot)
       ipcRenderer.on('private-browser:updated', listener)
       return () => ipcRenderer.removeListener('private-browser:updated', listener)
     }
@@ -398,7 +398,7 @@ const api: AgentDeckApi = {
     detachTab: (id, atCursor) => invoke('private-tabs:detach-tab', id, atCursor),
     attachAll: () => invoke('private-tabs:attach-all'),
     onUpdated: (cb) => {
-      const listener = (_event: unknown, snapshot: import('../shared/private-tabs').PrivateTabsSnapshot) => cb(snapshot)
+      const listener = (_event: unknown, snapshot: import('../shared/browser/embedded').EmbeddedBrowserSnapshot) => cb(snapshot)
       ipcRenderer.on('private-tabs:updated', listener)
       return () => ipcRenderer.removeListener('private-tabs:updated', listener)
     },

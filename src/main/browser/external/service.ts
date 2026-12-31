@@ -1,62 +1,62 @@
-// 无痕浏览器服务：把内核管理与会话管理接到一起，对 IPC 只暴露快照和动作。
+// 外部进程（无痕窗口、指纹环境）服务：把内核管理与会话管理接到一起，对 IPC 只暴露快照和动作。
 import path from 'node:path'
 import type {
-  ManagedEngineStatus, PrivateBrowserSnapshot, PrivateEnvironment, PrivateEnvironmentInput, PrivateLaunchInput,
-  PrivateManagedEngineId, PrivateSession
-} from '../../shared/private-browser'
+  ManagedEngineStatus, ExternalBrowserSnapshot, FingerprintEnvironment, FingerprintEnvironmentInput, IncognitoLaunchInput,
+  ExternalManagedEngineId, ExternalSession
+} from '../../../shared/browser/external'
 import { listSessionDirs } from './cleanup'
-import { createPrivateEngineManager, type PrivateEngineManager } from './engines'
+import { createExternalEngineManager, type ExternalEngineManager } from './engines'
 import { createEnvironmentStore, newSeed, type EnvironmentStore } from './environments'
 import { assertNoConflictingPolicy } from './policies'
-import { createPrivateSessionManager, type PrivateSessionManager } from './sessions'
+import { createExternalSessionManager, type ExternalSessionManager } from './sessions'
 
 /** 退出时等待清除收尾的上限，与会话收尾一致 */
 const CLEARING_EXIT_MS = 7500
 const UNSUPPORTED: ManagedEngineStatus = { supported: false, state: 'absent', version: '', downloadBytes: 0 }
 
-export interface PrivateBrowserServiceOptions {
+export interface ExternalBrowserServiceOptions {
   /** 必须是本机非漫游目录，且不与其他 AgentDeck 实例共用：安装和清扫只在进程内排队 */
   baseDir: string
   platform?: NodeJS.Platform
-  broadcast: (snapshot: PrivateBrowserSnapshot) => void
+  broadcast: (snapshot: ExternalBrowserSnapshot) => void
 }
 
-export class PrivateBrowserService {
+export class ExternalBrowserService {
   private readonly supported: boolean
-  private readonly engines: PrivateEngineManager | null
-  private readonly sessions: PrivateSessionManager | null
+  private readonly engines: ExternalEngineManager | null
+  private readonly sessions: ExternalSessionManager | null
   /** 指纹环境的会话；目录与临时窗口分开，保留的数据不会被临时窗口的清扫碰到 */
-  private readonly profiles: PrivateSessionManager | null
+  private readonly profiles: ExternalSessionManager | null
   private readonly environments: EnvironmentStore | null
   private readonly environmentsDir: string
-  private readonly broadcast: (snapshot: PrivateBrowserSnapshot) => void
+  private readonly broadcast: (snapshot: ExternalBrowserSnapshot) => void
   private timer: NodeJS.Timeout | undefined
   private disposing: Promise<void> | undefined
   /** 正在清除数据的操作；退出时要等它们连同设置一起收尾 */
   private readonly clearing = new Set<Promise<void>>()
 
-  constructor(options: PrivateBrowserServiceOptions) {
+  constructor(options: ExternalBrowserServiceOptions) {
     this.supported = (options.platform ?? process.platform) === 'win32'
     this.broadcast = options.broadcast
     const onChange = () => this.schedule()
     this.engines = this.supported
-      ? createPrivateEngineManager({
+      ? createExternalEngineManager({
         managedDir: path.join(options.baseDir, 'engines'), fingerprintDir: path.join(options.baseDir, 'fingerprint-engines'), onChange
       }) : null
     this.sessions = this.supported
-      ? createPrivateSessionManager({ rootDir: path.join(options.baseDir, 'sessions'), onChange }) : null
+      ? createExternalSessionManager({ rootDir: path.join(options.baseDir, 'sessions'), onChange }) : null
     this.environmentsDir = path.join(options.baseDir, 'environments')
     const environments = this.supported
       ? createEnvironmentStore(path.join(options.baseDir, 'environments.json'), this.environmentsDir, onChange) : null
     this.environments = environments
-    this.profiles = environments && createPrivateSessionManager({
+    this.profiles = environments && createExternalSessionManager({
       rootDir: this.environmentsDir, onChange,
       // 列表读不出来时一律保留
       retain: (id) => !!environments.error() || environments.list().some((item) => item.id === id && item.keepData)
     })
   }
 
-  async snapshot(): Promise<PrivateBrowserSnapshot> {
+  async snapshot(): Promise<ExternalBrowserSnapshot> {
     if (!this.engines || !this.sessions || !this.profiles || !this.environments) {
       return { supported: false, engines: [], sessions: [], environments: [], managed: UNSUPPORTED, fingerprint: UNSUPPORTED }
     }
@@ -80,7 +80,7 @@ export class PrivateBrowserService {
     }
   }
 
-  async launch(input: PrivateLaunchInput): Promise<PrivateSession> {
+  async launch(input: IncognitoLaunchInput): Promise<ExternalSession> {
     const { engines, sessions } = this.ready()
     await assertNoConflictingPolicy(input.engineId, input.proxy)
     const engine = await engines.resolve(input.engineId)
@@ -91,10 +91,10 @@ export class PrivateBrowserService {
   async close(id: string): Promise<void> { await this.owner(id).close(id) }
   async retryCleanup(id: string): Promise<void> { await this.owner(id).retryCleanup(id) }
   async sweep(): Promise<void> { await Promise.all([this.sessions?.sweep(), this.profiles?.sweep()]) }
-  installEngine(id: PrivateManagedEngineId): void { this.ready().engines.install(id) }
-  async cancelInstall(id: PrivateManagedEngineId): Promise<void> { await this.ready().engines.cancelInstall(id) }
+  installEngine(id: ExternalManagedEngineId): void { this.ready().engines.install(id) }
+  async cancelInstall(id: ExternalManagedEngineId): Promise<void> { await this.ready().engines.cancelInstall(id) }
 
-  async removeEngine(id: PrivateManagedEngineId): Promise<void> {
+  async removeEngine(id: ExternalManagedEngineId): Promise<void> {
     const { engines, sessions, profiles } = this.ready()
     if ([...sessions.list(), ...profiles.list()].some((item) => item.engineId === id && ['starting', 'running', 'cleaning'].includes(item.state))) {
       throw new Error('请先关闭正在使用该内核的窗口')
@@ -102,9 +102,9 @@ export class PrivateBrowserService {
     await engines.remove(id)
   }
 
-  createEnvironment(input: PrivateEnvironmentInput): PrivateEnvironment { return this.ready().environments.create(input) }
+  createEnvironment(input: FingerprintEnvironmentInput): FingerprintEnvironment { return this.ready().environments.create(input) }
 
-  async updateEnvironment(id: string, input: PrivateEnvironmentInput): Promise<void> {
+  async updateEnvironment(id: string, input: FingerprintEnvironmentInput): Promise<void> {
     const { environments, profiles } = this.idle(id)
     if (environments.get(id).keepData === input.keepData) return environments.update(id, input)
     // 两个方向都先清数据再改设置：改为清除时不能留下旧数据，改为保留时不能把上次异常退出的残留当成要保留的数据
@@ -131,7 +131,7 @@ export class PrivateBrowserService {
     })
   }
 
-  async launchEnvironment(id: string): Promise<PrivateSession> {
+  async launchEnvironment(id: string): Promise<ExternalSession> {
     const { engines, environments } = this.idle(id)
     const environment = environments.get(id)
     await assertNoConflictingPolicy('fingerprint', environment.proxy)
@@ -162,7 +162,7 @@ export class PrivateBrowserService {
     try { await running } finally { this.clearing.delete(running) }
   }
 
-  private owner(id: string): PrivateSessionManager {
+  private owner(id: string): ExternalSessionManager {
     const { sessions, profiles } = this.ready()
     return profiles.list().some((item) => item.id === id) ? profiles : sessions
   }

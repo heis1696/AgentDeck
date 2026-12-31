@@ -1,6 +1,6 @@
 // 浏览器弹出后的独立窗口：只承载界面，网页视图由 tabs.ts 加入。
 import { BrowserWindow, screen, type Rectangle } from 'electron'
-import type { PrivateTabsOptions } from './tabs'
+import type { EmbeddedBrowserOptions } from './tabs'
 
 const TITLE = '浏览器 · AgentDeck'
 const WIDTH = 1100
@@ -19,7 +19,7 @@ function boundsAtCursor(): Rectangle {
   }
 }
 
-export function createTabWindow(options: Omit<PrivateTabsOptions, 'getMainWindow'>, atCursor = false): { window: BrowserWindow; loaded: Promise<void> } {
+export function createTabWindow(options: Omit<EmbeddedBrowserOptions, 'getMainWindow'>, atCursor = false): { window: BrowserWindow; loaded: Promise<void> } {
   const window = new BrowserWindow({
     width: WIDTH, height: HEIGHT, ...(atCursor ? boundsAtCursor() : {}), minWidth: 420, minHeight: 320,
     title: TITLE, show: false, autoHideMenuBar: true, icon: options.iconPath,

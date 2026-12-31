@@ -1,23 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronLeft, Fingerprint } from 'lucide-react'
-import { bridge, fmtTime } from '../api'
-import { PageHeader } from '../ui/PageHeader'
-import { confirmDialog } from '../ui/Confirm'
-import { EmptyState } from '../ui/EmptyState'
-import { ui } from '../ui/interaction-center'
-import type { PrivateBrowserSnapshot, PrivateEngine, PrivateEngineId, PrivateProxy } from '../../../shared/private-browser'
-import { describeIpcError as describe } from './private-tabs/ipc-error'
-import { EnvironmentsSection } from './private-tabs/EnvironmentsSection'
-import '../polish/private-browser.css'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { AppWindow, ChevronLeft } from 'lucide-react'
+import { bridge, fmtTime } from '../../../api'
+import { PageHeader } from '../../../ui/PageHeader'
+import { confirmDialog } from '../../../ui/Confirm'
+import { EmptyState } from '../../../ui/EmptyState'
+import { ui } from '../../../ui/interaction-center'
+import type { ExternalBrowserSnapshot, ExternalEngine, ExternalEngineId, ExternalProxy } from '../../../../../shared/browser/external'
+import { describeIpcError as describe } from '../ipc-error'
+import { PROXY_LABEL, PROXY_MODES } from '../proxy-labels'
+import { EnvironmentsSection } from './EnvironmentsSection'
+import '../../../polish/private-browser.css'
 
 const MB = 1024 * 1024
 const toMb = (bytes?: number): number => Math.max(0, Math.round((bytes ?? 0) / MB))
 
-const PROXY_LABEL: Record<PrivateProxy['mode'], string> = { system: '跟随系统代理', direct: '直连', custom: '指定代理' }
-const PROXY_MODES: ReadonlyArray<PrivateProxy['mode']> = ['system', 'direct', 'custom']
+/** 二级页的两块内容：默认落在无痕窗口；内置浏览器的不同入口指向不同面板 */
+export type ExternalPanel = 'incognito' | 'fingerprint'
+
+const PANELS: ReadonlyArray<{ id: ExternalPanel; title: string; desc: string }> = [
+  { id: 'incognito', title: '无痕窗口', desc: '一次性的浏览器窗口，关闭后清除，不改指纹' },
+  { id: 'fingerprint', title: '指纹环境', desc: '每个环境一套独立身份，可保留登录状态' }
+]
 
 /** 会话状态徽标：文案、颜色档（对应原型的 s-run / s-busy / s-clean / s-bad 四档） */
-const SESSION_BADGE: Record<PrivateBrowserSnapshot['sessions'][number]['state'], { label: string; tone: 'run' | 'busy' | 'clean' | 'bad' }> = {
+const SESSION_BADGE: Record<ExternalBrowserSnapshot['sessions'][number]['state'], { label: string; tone: 'run' | 'busy' | 'clean' | 'bad' }> = {
   starting: { label: '正在打开', tone: 'busy' },
   running: { label: '使用中', tone: 'run' },
   cleaning: { label: '正在清除', tone: 'busy' },
@@ -27,16 +33,21 @@ const SESSION_BADGE: Record<PrivateBrowserSnapshot['sessions'][number]['state'],
   failed: { label: '启动失败', tone: 'bad' }
 }
 
-type PrivateApi = NonNullable<typeof bridge.privateBrowser>
+type ExternalApi = NonNullable<typeof bridge.privateBrowser>
 
-/** 浏览器页里的二级页：指纹环境，以及用独立内核打开的临时窗口 */
-export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
-  const api = bridge?.privateBrowser as PrivateApi | undefined
-  const [snapshot, setSnapshot] = useState<PrivateBrowserSnapshot | null>(null)
+/** 浏览器页里的二级页：无痕窗口 | 指纹环境两块切换（视觉基准 docs/preview/browser-split-v1.html） */
+export function ExternalBrowserView({ onBack, initialPanel = 'incognito' }: {
+  onBack?: () => void
+  /** 打开时落在哪一块；从内置浏览器的不同入口进来会落在不同面板 */
+  initialPanel?: ExternalPanel
+} = {}) {
+  const api = bridge?.privateBrowser as ExternalApi | undefined
+  const [snapshot, setSnapshot] = useState<ExternalBrowserSnapshot | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [selectedEngine, setSelectedEngine] = useState<PrivateEngineId | null>(null)
-  const [proxyMode, setProxyMode] = useState<PrivateProxy['mode']>('system')
+  const [panel, setPanel] = useState<ExternalPanel>(initialPanel)
+  const [selectedEngine, setSelectedEngine] = useState<ExternalEngineId | null>(null)
+  const [proxyMode, setProxyMode] = useState<ExternalProxy['mode']>('system')
   const [proxyServer, setProxyServer] = useState('')
   const [launching, setLaunching] = useState(false)
   const [launchError, setLaunchError] = useState<string | null>(null)
@@ -44,6 +55,7 @@ export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
   /** 会话行操作的独立进行中标记：只禁用该行的按钮 */
   const [busySessionIds, setBusySessionIds] = useState<ReadonlySet<string>>(() => new Set())
   const [sessionRowErrors, setSessionRowErrors] = useState<Readonly<Record<string, string>>>({})
+  const tablistRef = useRef<HTMLDivElement>(null)
 
   // 推送先于 getState 落地时，迟到的 getState 整份作废：推送是主进程的最新事实
   const pushSeenRef = useRef(false)
@@ -94,9 +106,19 @@ export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
   const proxyMissing = proxyMode === 'custom' && proxyServer.trim() === ''
   const launchBlocked = !selectedAvailable || proxyMissing
 
-  const selectEngine = (id: PrivateEngineId): void => {
+  const selectEngine = (id: ExternalEngineId): void => {
     if (!engines.some((engine) => engine.id === id && engine.available)) return
     setSelectedEngine(id)
+  }
+
+  /** 切换条支持左右方向键：焦点与选中一起走 */
+  const onPanelKey = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    const delta = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (!delta) return
+    event.preventDefault()
+    const next = (index + delta + PANELS.length) % PANELS.length
+    setPanel(PANELS[next].id)
+    tablistRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
   }
 
   /** 托管内核动作（下载/取消/删除/重下）。删除走确认框；失败用 toast 呈现。 */
@@ -167,9 +189,9 @@ export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
   const content = () => {
     if (!api) return (
       <EmptyState
-        icon={Fingerprint}
+        icon={AppWindow}
         title="重启 AgentDeck 后可用"
-        description="指纹浏览器组件还没有随当前窗口加载，重启 AgentDeck 后即可使用。"
+        description="独立浏览器组件还没有随当前窗口加载，重启 AgentDeck 后即可使用。"
       />
     )
     if (loading && !snapshot && !loadError) {
@@ -185,10 +207,12 @@ export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
     }
     if (!snapshot) return null
     if (!snapshot.supported) {
-      return <EmptyState icon={Fingerprint} title="指纹浏览器目前只支持 Windows" description="当前系统还没有对应的内核与清理方案。" />
+      return <EmptyState icon={AppWindow} title="独立浏览器目前只支持 Windows" description="当前系统还没有对应的内核与清理方案。" />
     }
 
     const { recovery } = snapshot
+    // 无痕面板还有窗口开着时，在「无痕窗口」标题旁点一个圆点
+    const live = snapshot.sessions.some((session) => session.state === 'running')
     return <>
       {recovery && recovery.remaining > 0 && (
         <div className="pvb-notice" data-pvb-notice role="status">
@@ -201,121 +225,142 @@ export function PrivateBrowserView({ onBack }: { onBack?: () => void } = {}) {
         </div>
       )}
 
-      <EnvironmentsSection api={api} snapshot={snapshot} />
-
-      <section className="pvb-section" data-pvb-engines>
-        <h2 className="pvb-title">临时窗口</h2>
-        <p className="pvb-hint">用本机浏览器或 ungoogled-chromium 打开一次性的无痕窗口，关闭后清除，不改指纹。</p>
-        <div className="pvb-engines">
-          {managedVisible && managedRow && managed && (
-            <EngineRow
-              engine={managedRow}
-              selected={selectedEngine === managedRow.id}
-              onSelect={selectEngine}
-              managed={managed}
-              onAction={runEngineAction}
-            />
-          )}
-          {engines.filter((engine) => engine.kind === 'local' && engine.available).map((engine) => (
-            <EngineRow
-              key={engine.id}
-              engine={engine}
-              selected={selectedEngine === engine.id}
-              onSelect={selectEngine}
-            />
-          ))}
-        </div>
-      </section>
-
-      <section className="pvb-section" data-pvb-network>
-        <h3 className="pvb-subtitle">网络</h3>
-        <div className="pvb-row">
-          <div className="pvb-seg" role="radiogroup" aria-label="网络方式">
-            {PROXY_MODES.map((mode) => (
-              <label key={mode} className={proxyMode === mode ? 'is-on' : ''}>
-                <input
-                  className="pvb-sr"
-                  type="radio"
-                  name="pvb-proxy"
-                  value={mode}
-                  data-pvb-proxy={mode}
-                  checked={proxyMode === mode}
-                  onChange={() => { setProxyMode(mode); setProxyError(null) }}
-                />
-                {PROXY_LABEL[mode]}
-              </label>
-            ))}
-          </div>
-          {proxyMode === 'custom' && <input
-            className="pvb-input"
-            aria-label="代理地址"
-            placeholder="socks5://127.0.0.1:7890"
-            value={proxyServer}
-            data-pvb-proxy-input
-            onChange={(event) => { setProxyServer(event.target.value); setProxyError(null) }}
-          />}
-        </div>
-        {proxyMode === 'custom' && <p className="pvb-hint">支持 http、https、socks5。代理连不上时网页会打不开，不会改走直连。</p>}
-        {proxyMode === 'custom' && proxyError && <p className="pvb-desc err" data-pvb-proxy-error role="alert">{proxyError}</p>}
-      </section>
-
-      <section className="pvb-section">
-        <div className="pvb-launch">
+      <div className="pvb-tabs" role="tablist" aria-label="独立浏览器" ref={tablistRef}>
+        {PANELS.map((item, index) => (
           <button
+            key={item.id}
             type="button"
-            className="btn primary"
-            data-pvb-launch
-            disabled={launchBlocked || launching}
-            onClick={() => void launch()}
+            role="tab"
+            aria-selected={panel === item.id}
+            tabIndex={panel === item.id ? 0 : -1}
+            className={panel === item.id ? 'pvb-tab is-on' : 'pvb-tab'}
+            data-pvb-tab={item.id}
+            onClick={() => setPanel(item.id)}
+            onKeyDown={(event) => onPanelKey(event, index)}
           >
-            {launching ? '正在打开' : '打开临时窗口'}
+            <strong>{item.title}{item.id === 'incognito' && live && <i className="pvb-dot-live" aria-hidden="true" />}</strong>
+            <span>{item.desc}</span>
           </button>
-          <p className="pvb-hint">
-            {!anyAvailable
-              ? '还没有可用的内核，请先下载内核。'
-              : '关闭窗口后清除本次浏览数据。退出 AgentDeck 会一并关闭。'}
-          </p>
-        </div>
-        {launchError && <p className="pvb-desc err" data-pvb-launch-error role="alert">{launchError}</p>}
-        <details className="pvb-limits">
-          <summary>哪些痕迹清不掉</summary>
-          <ul>
-            <li>你下载保存的文件会留在电脑上</li>
-            <li>网站、网络运营商或代理服务商仍能看到各自经手的访问</li>
-            <li>Windows 可能保留 DNS 缓存和程序运行记录</li>
-            <li>登录账号后，网站能认出你</li>
-          </ul>
-        </details>
-      </section>
+        ))}
+      </div>
 
-      <section className="pvb-section" data-pvb-sessions>
-        <h3 className="pvb-subtitle">本次运行的临时窗口</h3>
-        {snapshot.sessions.length ? <ul className="pvb-list">
-          {snapshot.sessions.map((session) => (
-            <SessionRow
-              key={session.id}
-              session={session}
-              busy={busySessionIds.has(session.id)}
-              error={sessionRowErrors[session.id] ?? null}
-              onAction={runSessionAction}
-            />
-          ))}
-        </ul> : <p className="pvb-hint">还没有打开过。这份列表在退出 AgentDeck 后清空。</p>}
-      </section>
+      <div className="pvb-panel" role="tabpanel" data-pvb-panel={panel}>
+        {panel === 'fingerprint' ? <EnvironmentsSection api={api} snapshot={snapshot} /> : <>
+          <section className="pvb-section" data-pvb-engines>
+            <h2 className="pvb-title">内核</h2>
+            <div className="pvb-engines">
+              {managedVisible && managedRow && managed && (
+                <EngineRow
+                  engine={managedRow}
+                  selected={selectedEngine === managedRow.id}
+                  onSelect={selectEngine}
+                  managed={managed}
+                  onAction={runEngineAction}
+                />
+              )}
+              {engines.filter((engine) => engine.kind === 'local' && engine.available).map((engine) => (
+                <EngineRow
+                  key={engine.id}
+                  engine={engine}
+                  selected={selectedEngine === engine.id}
+                  onSelect={selectEngine}
+                />
+              ))}
+            </div>
+          </section>
+
+          <section className="pvb-section" data-pvb-network>
+            <h2 className="pvb-title">网络</h2>
+            <div className="pvb-row">
+              <div className="pvb-seg" role="radiogroup" aria-label="网络方式">
+                {PROXY_MODES.map((mode) => (
+                  <label key={mode} className={proxyMode === mode ? 'is-on' : ''}>
+                    <input
+                      className="pvb-sr"
+                      type="radio"
+                      name="pvb-proxy"
+                      value={mode}
+                      data-pvb-proxy={mode}
+                      checked={proxyMode === mode}
+                      onChange={() => { setProxyMode(mode); setProxyError(null) }}
+                    />
+                    {PROXY_LABEL[mode]}
+                  </label>
+                ))}
+              </div>
+              {proxyMode === 'custom' && <input
+                className="pvb-input"
+                aria-label="代理地址"
+                placeholder="socks5://127.0.0.1:7890"
+                value={proxyServer}
+                data-pvb-proxy-input
+                onChange={(event) => { setProxyServer(event.target.value); setProxyError(null) }}
+              />}
+            </div>
+            {proxyMode === 'custom' && <p className="pvb-hint">支持 http、https、socks5。代理连不上时网页会打不开，不会改走直连。</p>}
+            {proxyMode === 'custom' && proxyError && <p className="pvb-desc err" data-pvb-proxy-error role="alert">{proxyError}</p>}
+          </section>
+
+          <section className="pvb-section">
+            <div className="pvb-launch">
+              <button
+                type="button"
+                className="btn primary"
+                data-pvb-launch
+                disabled={launchBlocked || launching}
+                onClick={() => void launch()}
+              >
+                {launching ? '正在打开' : '打开无痕窗口'}
+              </button>
+              <p className="pvb-hint">
+                {!anyAvailable
+                  ? '还没有可用的内核，请先下载内核。'
+                  : '关闭窗口后清除本次浏览数据。退出 AgentDeck 会一并关闭。'}
+              </p>
+            </div>
+            {launchError && <p className="pvb-desc err" data-pvb-launch-error role="alert">{launchError}</p>}
+            <details className="pvb-limits">
+              <summary>哪些痕迹清不掉</summary>
+              <ul>
+                <li>你下载保存的文件会留在电脑上</li>
+                <li>网站、网络运营商或代理服务商仍能看到各自经手的访问</li>
+                <li>Windows 可能保留 DNS 缓存和程序运行记录</li>
+                <li>登录账号后，网站能认出你</li>
+              </ul>
+            </details>
+          </section>
+
+          <section className="pvb-section" data-pvb-sessions>
+            <h2 className="pvb-title">本次打开的窗口</h2>
+            {snapshot.sessions.length ? <ul className="pvb-list">
+              {snapshot.sessions.map((session) => (
+                <SessionRow
+                  key={session.id}
+                  session={session}
+                  busy={busySessionIds.has(session.id)}
+                  error={sessionRowErrors[session.id] ?? null}
+                  onAction={runSessionAction}
+                />
+              ))}
+            </ul> : <p className="pvb-hint">还没有打开过。这份列表在退出 AgentDeck 后清空。</p>}
+          </section>
+        </>}
+      </div>
     </>
   }
 
+  const tabbed = Boolean(api && snapshot?.supported)
   return <div className="psh-page" data-pvb-page>
-    <PageHeader title="指纹浏览器" icon={<Fingerprint size={16} />}
+    <PageHeader title="独立浏览器" icon={<AppWindow size={16} />}
       actions={onBack && <button type="button" className="btn" data-pvb-back onClick={onBack}><ChevronLeft size={14} aria-hidden="true" />返回浏览器</button>} />
     <div className="psh-body">
-      <div className="pvb-body" data-pvb-body>{content()}</div>
+      <div className={tabbed ? 'pvb-body is-tabbed' : 'pvb-body'} data-pvb-body>{content()}</div>
     </div>
   </div>
 }
 
 /** 代理模式的会话副文案时间轴：进行中没有结束时间就不拼「至」 */
-function sessionSubtitle(session: PrivateBrowserSnapshot['sessions'][number]): string {
+function sessionSubtitle(session: ExternalBrowserSnapshot['sessions'][number]): string {
   const proxy = PROXY_LABEL[session.proxyMode]
   const started = fmtTime(session.startedAt)
   const ended = session.endedAt ? fmtTime(session.endedAt) : null
@@ -324,14 +369,14 @@ function sessionSubtitle(session: PrivateBrowserSnapshot['sessions'][number]): s
 }
 
 /** 残留原因不只是文件占用（也可能是仍有进程或无法确认），优先显示主进程给的原因 */
-function residueText(session: PrivateBrowserSnapshot['sessions'][number]): string {
+function residueText(session: ExternalBrowserSnapshot['sessions'][number]): string {
   const count = session.leftoverFiles ?? 0
   if (!session.error) return `还有 ${count} 个文件被占用，没能删除`
   return count ? `${session.error}（剩余 ${count} 个文件）` : session.error
 }
 
 function SessionRow({ session, busy, error, onAction }: {
-  session: PrivateBrowserSnapshot['sessions'][number]
+  session: ExternalBrowserSnapshot['sessions'][number]
   busy: boolean
   error: string | null
   onAction: (id: string, action: 'close' | 'retry') => void
@@ -356,10 +401,10 @@ function SessionRow({ session, busy, error, onAction }: {
 
 /** 单个内核行：managed 行的状态机（下载/进度/校验/解压/删除/失败）在这里收敛 */
 function EngineRow({ engine, selected, onSelect, managed, onAction }: {
-  engine: PrivateEngine
+  engine: ExternalEngine
   selected: boolean
-  onSelect: (id: PrivateEngineId) => void
-  managed?: PrivateBrowserSnapshot['managed']
+  onSelect: (id: ExternalEngineId) => void
+  managed?: ExternalBrowserSnapshot['managed']
   onAction?: (action: 'install' | 'cancel' | 'remove') => void
 }) {
   const isManaged = engine.kind === 'managed' && managed !== undefined

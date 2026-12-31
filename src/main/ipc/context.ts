@@ -71,9 +71,9 @@ export interface IpcContext {
   readonly previewServer?: PreviewStaticServer
   readonly devServerManager?: DevServerManager
   /** 浏览器的独立内核窗口（private-browser:* IPC；轻量 fixture 可省略） */
-  readonly privateBrowser?: import('../private-browser/service').PrivateBrowserService
+  readonly privateBrowser?: import('../browser/external/service').ExternalBrowserService
   /** 浏览器（private-tabs:* IPC；轻量 fixture 可省略） */
-  readonly privateTabs?: import('../private-browser/tabs').PrivateTabsService
+  readonly privateTabs?: import('../browser/embedded/tabs').EmbeddedBrowserService
   /** 记录用户通过原生目录选择框（dialog:pick-dir）显式授权的工作区路径，供 Git 工作台免重复确认访问 */
   readonly rememberPickedWorkspace?: (dir: string) => void | Promise<void>
   /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */

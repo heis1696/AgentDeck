@@ -196,6 +196,48 @@
   font-size: var(--text-caption);
 }
 
+/* 页顶「无痕窗口 | 指纹环境」切换条：视觉基准 docs/preview/browser-split-v1.html */
+.pvb-body.is-tabbed { gap: 20px; }
+.pvb-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.pvb-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 18px 12px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  color: var(--text-dim);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.pvb-tab strong { font-size: var(--text-body); font-weight: var(--weight-semibold); color: inherit; }
+.pvb-tab span { font-size: var(--text-micro); }
+.pvb-tab:hover { color: var(--text); }
+.pvb-tab.is-on { color: var(--text); border-bottom-color: var(--accent); }
+.pvb-tab:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.pvb-dot-live {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-left: 6px;
+  vertical-align: middle;
+}
+/* 当前面板；一次只渲染一块 */
+.pvb-panel {
+  display: grid;
+  gap: 28px;
+  min-width: 0;
+}
+
 .pvb-limits summary {
   cursor: pointer;
   font-size: var(--text-caption);
@@ -215,11 +257,11 @@
   .pvb-body { padding: var(--space-4) 0 var(--space-4); }
   .pvb-item { grid-template-columns: auto minmax(0, 1fr); }
   .pvb-item .btn { grid-column: 2; justify-self: start; }
+  .pvb-tab { padding: 8px 12px 10px; }
 }
 
 /* 指纹环境 */
 .pvb-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.pvb-subtitle { margin: 0; font-size: var(--text-body); font-weight: var(--weight-semibold); }
 .pvb-kernel {
   display: flex;
   align-items: center;

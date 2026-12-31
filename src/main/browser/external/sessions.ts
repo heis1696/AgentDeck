@@ -4,14 +4,14 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { PrivateEnvironment, PrivateProxy, PrivateSession } from '../../shared/private-browser'
+import type { FingerprintEnvironment, ExternalProxy, ExternalSession } from '../../../shared/browser/external'
 import {
   countFiles, inspectRoot, killProcess, listSessionDirs, querySessionProcesses, removeSessionDir, sleep, type SessionProcess
 } from './cleanup'
 import type { ResolvedEngine } from './engines'
 import { buildLaunchArgs, initialPreferences } from './launch'
 
-export interface PrivateSessionManagerOptions {
+export interface ExternalSessionManagerOptions {
   /** 会话专用根目录，每个会话占用 <rootDir>/<uuid> */
   rootDir: string
   onChange: () => void
@@ -19,11 +19,11 @@ export interface PrivateSessionManagerOptions {
   retain?: (id: string) => boolean
 }
 
-export interface PrivateSessionManager {
-  list(): PrivateSession[]
+export interface ExternalSessionManager {
+  list(): ExternalSession[]
   recovery(): { removed: number; remaining: number } | undefined
   /** 传入 environment 时使用固定目录 <rootDir>/<environment.id>，并按 keepData 决定关闭后是否删除 */
-  launch(engine: ResolvedEngine, proxy: PrivateProxy, environment?: PrivateEnvironment): Promise<PrivateSession>
+  launch(engine: ResolvedEngine, proxy: ExternalProxy, environment?: FingerprintEnvironment): Promise<ExternalSession>
   /** 正在打开、使用或收尾 */
   isActive(id: string): boolean
   /** 删除指纹环境的数据目录；仍在使用或无法确认时抛错，不会部分删除后当作成功 */
@@ -61,7 +61,7 @@ const TIMINGS = {
 
 const KEEP_ENDED = 20
 
-/** 测试注入点；产品代码只走 createPrivateSessionManager */
+/** 测试注入点；产品代码只走 createExternalSessionManager */
 export interface SessionManagerDeps {
   timings: Partial<typeof TIMINGS>
   buildArgs: typeof buildLaunchArgs
@@ -73,8 +73,8 @@ export interface SessionManagerDeps {
 }
 
 interface SessionRecord {
-  session: PrivateSession
-  environment?: PrivateEnvironment
+  session: ExternalSession
+  environment?: FingerprintEnvironment
   child?: ChildProcess
   /** 当前浏览器主进程；退出后清空，避免误伤复用的进程号 */
   pid?: number
@@ -98,14 +98,14 @@ function isAlive(pid: number): boolean {
   }
 }
 
-export function createPrivateSessionManager(options: PrivateSessionManagerOptions): PrivateSessionManager {
+export function createExternalSessionManager(options: ExternalSessionManagerOptions): ExternalSessionManager {
   return createSessionManager(options)
 }
 
 export function createSessionManager(
-  { rootDir, onChange, retain }: PrivateSessionManagerOptions,
+  { rootDir, onChange, retain }: ExternalSessionManagerOptions,
   deps: Partial<SessionManagerDeps> = {}
-): PrivateSessionManager {
+): ExternalSessionManager {
   const t = { ...TIMINGS, ...deps.timings }
   const buildArgs = deps.buildArgs ?? buildLaunchArgs
   const kill = deps.kill ?? killProcess
@@ -137,12 +137,12 @@ export function createSessionManager(
     return nextQuery
   }
 
-  const update = (record: SessionRecord, patch: Partial<PrivateSession>): void => {
+  const update = (record: SessionRecord, patch: Partial<ExternalSession>): void => {
     Object.assign(record.session, patch)
     onChange()
   }
 
-  const finish = (record: SessionRecord, patch: Partial<PrivateSession>): void => {
+  const finish = (record: SessionRecord, patch: Partial<ExternalSession>): void => {
     update(record, { endedAt: Date.now(), leftoverFiles: undefined, error: undefined, ...patch })
     // residue 不裁剪，否则用户无法再重试
     let kept = 0
@@ -219,7 +219,7 @@ export function createSessionManager(
     }
   }
 
-  const start = async (record: SessionRecord, engine: ResolvedEngine, proxy: PrivateProxy): Promise<void> => {
+  const start = async (record: SessionRecord, engine: ResolvedEngine, proxy: ExternalProxy): Promise<void> => {
     const { environment } = record
     const sessionDir = path.join(rootDir, record.session.id)
     const profileDir = path.join(sessionDir, 'profile')

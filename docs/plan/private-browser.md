@@ -1,6 +1,22 @@
-# 无痕浏览器模块：开源选型与集成方案
+# 浏览器模块：内置浏览器、无痕窗口与指纹环境
 
 状态：**外部窗口版与内嵌侧栏均已实现并完成安全审查，未提交、未发版**。用户决定见 §6。星数与版本取自 GitHub API，取数时各仓库最近推送为 2026-12-31。
+
+## 0. 命名与目录
+
+模块里有三样东西，界面文案、代码目录和类型名按同一套称呼：
+
+| 称呼 | 是什么 | 内核 | 数据 |
+|---|---|---|---|
+| 浏览器（代码里叫 embedded） | 应用内的整页，标签可拖成独立窗口 | Electron 自带 | 内存，关完即清 |
+| 无痕窗口（incognito） | 外部进程，一次性 | ungoogled-chromium 或本机浏览器 | 退出即删，不改指纹 |
+| 指纹环境（fingerprint） | 外部进程，独立身份 | fingerprint-chromium | 可保留登录状态 |
+
+- 无痕窗口和指纹环境合称「独立浏览器」，是浏览器页里的二级页，顶部切换两块；主进程里两者共用一条会话流水线，代码不按这两种再分目录。
+- 目录：`src/main/browser/{embedded,external}/`、`src/shared/browser/{embedded,external}.ts`、`src/renderer/src/components/browser/{embedded,external}/`。下文 §5 以后出现的 `src/main/private-browser/`、`src/shared/private-browser.ts`、`components/private-tabs/` 均为整理前的旧路径。
+- 类型前缀：内置 `EmbeddedBrowser*`，外部进程 `External*`（无痕启动入参 `IncognitoLaunchInput`），指纹环境 `FingerprintEnvironment*`。
+- 保持旧名不改的兼容面：IPC 通道 `private-browser:*` 与 `private-tabs:*`、preload 的 `bridge.privateBrowser` / `bridge.privateTabs`、窗口种类 `private-tabs`、视图 id `private-browser`、样式类 `ptb-*` / `pvb-*`、磁盘目录 `AgentDeck-PrivateBrowser`、npm 脚本 `smoke:private-*`。
+- 二级页视觉基准：`docs/preview/browser-split-v1.html`。
 
 ## 1. 结论
 
@@ -89,14 +105,15 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 
 | 文件 | 职责 |
 |---|---|
-| `src/shared/private-browser.ts` | 类型、状态与 IPC 契约 |
-| `src/main/private-browser/service.ts` | 组合内核与会话管理，对 IPC 提供快照和动作 |
-| `src/main/private-browser/engines.ts`、`local-engines.ts`、`managed-engine.ts` | 发现本机内核；下载、校验、安装托管内核 |
-| `src/main/private-browser/launch.ts`、`input.ts`、`policies.ts` | 启动参数（纯函数）；入参校验；启动前检查冲突的系统策略 |
-| `src/main/private-browser/sessions.ts` | 会话生命周期、退出收尾、遗留清扫 |
-| `src/main/private-browser/cleanup.ts` | 残留进程核对与安全删除 |
-| `src/main/ipc/private-browser.ts`、`src/main/index/private-browser.ts` | IPC；创建服务并启动清扫 |
-| `src/renderer/src/components/PrivateBrowserView.tsx` | 「指纹浏览器」二级页 |
+| `src/shared/browser/external.ts` | 类型、状态与 IPC 契约 |
+| `src/main/browser/external/service.ts` | 组合内核与会话管理，对 IPC 提供快照和动作 |
+| `src/main/browser/external/engines.ts`、`local-engines.ts`、`managed-engine.ts` | 发现本机内核；下载、校验、安装托管内核 |
+| `src/main/browser/external/launch.ts`、`input.ts`、`policies.ts` | 启动参数（纯函数）；入参校验；启动前检查冲突的系统策略 |
+| `src/main/browser/external/sessions.ts` | 会话生命周期、退出收尾、遗留清扫 |
+| `src/main/browser/external/cleanup.ts` | 残留进程核对与安全删除 |
+| `src/main/ipc/private-browser.ts`、`src/main/browser/index.ts` | IPC；创建服务并启动清扫 |
+| `src/renderer/src/components/browser/external/ExternalBrowserView.tsx` | 「独立浏览器」二级页：无痕窗口面板 |
+| `src/shared/browser/embedded.ts`、`src/main/browser/embedded/tabs.ts`、`tab-window.ts`、`tab-url.ts`、`src/renderer/src/components/browser/embedded/` | 内置浏览器：契约、标签与独立窗口、地址校验、界面 |
 
 全部使用 Node 内置能力，不增加运行时 npm 依赖，也不触及 `bootstrap.ts` 等壳内文件，可走热更。
 
@@ -168,11 +185,11 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 
 | 文件 | 职责 |
 |---|---|
-| `src/main/private-browser/environments.ts` | 环境列表 `environments.json`，只存设置和指纹种子 |
-| `src/main/private-browser/launch.ts` | `fingerprintArgs`：种子、品牌、时区、语言 |
-| `src/main/private-browser/sessions.ts` | 固定目录 `environments/<id>/profile`；按 `keepData` 决定关闭后是否删除；`purge` 清空 |
-| `src/main/private-browser/managed-engine.ts` | `FINGERPRINT_RELEASE`；安装在 `fingerprint-engines`，与 ungoogled 分开 |
-| `src/renderer/src/components/private-tabs/EnvironmentsSection.tsx` | 列表与表单 |
+| `src/main/browser/external/environments.ts` | 环境列表 `environments.json`，只存设置和指纹种子 |
+| `src/main/browser/external/launch.ts` | `fingerprintArgs`：种子、品牌、时区、语言 |
+| `src/main/browser/external/sessions.ts` | 固定目录 `environments/<id>/profile`；按 `keepData` 决定关闭后是否删除；`purge` 清空 |
+| `src/main/browser/external/managed-engine.ts` | `FINGERPRINT_RELEASE`；安装在 `fingerprint-engines`，与 ungoogled 分开 |
+| `src/renderer/src/components/browser/external/EnvironmentsSection.tsx` | 「指纹环境」面板：列表与表单 |
 
 - **列表文件损坏，或文件不见了但数据目录还在时，停止修改和清扫。** 否则保留的登录数据会被当成无主目录删掉。恢复办法：放回 `environments.json`；确定不要旧数据时，手动删掉 `environments` 目录和损坏的列表文件。
 - 环境开着时不能修改、清空或删除。切换数据保留方式时（两个方向），先清数据再保存设置；退出时会等清除收尾。

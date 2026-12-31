@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN" class="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>独立浏览器（无痕窗口 | 指纹环境）· 原型 v1</title>
+<link rel="stylesheet" href="../../src/renderer/src/tokens.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:var(--app-shell);color:var(--text);font:var(--text-body)/1.55 var(--font-ui)}
+button,input{font:inherit;color:inherit}
+/* 仅预览用的切换条，不进产品 */
+.demo{display:flex;flex-wrap:wrap;gap:8px;padding:8px 24px;border-bottom:1px dashed var(--border-strong);font-size:var(--text-caption);color:var(--text-dim)}
+.demo button{border:1px solid var(--border);background:var(--bg-raised);border-radius:var(--radius-sm);padding:2px 10px;cursor:pointer}
+.demo button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.page{background:var(--bg);min-height:calc(100vh - 44px)}
+.head{display:flex;align-items:center;gap:10px;padding:14px 24px;border-bottom:1px solid var(--border)}
+.head h1{margin:0;font-size:var(--text-page-title);font-weight:600;flex:1}
+.back{display:inline-flex;align-items:center;gap:4px}
+
+/* ===== 新增：页面顶部的两块切换（类名 pvb-tabs / pvb-tab） ===== */
+.pvb-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:4px}
+.pvb-tab{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:8px 18px 12px;border:0;background:none;cursor:pointer;color:var(--text-dim);border-bottom:2px solid transparent;margin-bottom:-1px}
+.pvb-tab strong{font-size:var(--text-body);font-weight:600;color:inherit}
+.pvb-tab span{font-size:var(--text-micro)}
+.pvb-tab:hover{color:var(--text)}
+.pvb-tab.is-on{color:var(--text);border-bottom-color:var(--accent)}
+.pvb-tab:focus-visible{outline:2px solid var(--border-focus);outline-offset:-2px}
+.pvb-tab .pvb-dot-live{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);margin-left:6px;vertical-align:middle}
+
+/* ===== 以下沿用现有产品样式，类名 pvb-*（与 polish/private-browser.css 一致） ===== */
+.pvb-body{padding:24px;max-width:960px;display:grid;gap:28px}
+.pvb-body.is-tabbed{gap:20px}
+.pvb-body [role=tabpanel]{display:grid;gap:28px;min-width:0}
+.pvb-section{display:grid;gap:12px;min-width:0}
+.pvb-title{margin:0;font-size:var(--text-section-title);font-weight:600}
+.pvb-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.pvb-hint{margin:0;font-size:var(--text-caption);color:var(--text-dim)}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;min-height:var(--control-sm);border-radius:var(--radius-md);border:1px solid var(--border-strong);background:var(--bg-raised);font-weight:500;font-size:var(--text-caption);cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--bg-hover)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn:focus-visible,.pvb-engine:focus-within,.pvb-seg label:focus-within,.pvb-input:focus-visible{outline:2px solid var(--border-focus);outline-offset:2px}
+.sr{position:absolute;opacity:0;pointer-events:none}
+
+.pvb-engines{border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-raised);overflow:hidden}
+.pvb-engine{display:grid;grid-template-columns:18px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 16px;min-height:60px;cursor:pointer}
+.pvb-engine+.pvb-engine{border-top:1px solid var(--border-subtle)}
+.pvb-engine:hover{background:var(--bg-hover)}
+.pvb-engine.is-on{background:var(--accent-soft)}
+.pvb-engine.is-off{cursor:default;background:none}
+.pvb-dot{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--border-strong);background:var(--bg-raised)}
+.is-on .pvb-dot{border:5px solid var(--accent)}
+.is-off .pvb-dot{opacity:.4}
+.pvb-name{font-weight:600}
+.pvb-ver{margin-left:8px;font-size:var(--text-caption);color:var(--text-faint);font-variant-numeric:tabular-nums}
+.pvb-desc{font-size:var(--text-caption);color:var(--text-dim)}
+.pvb-desc.err{color:var(--status-failed-fg)}
+.pvb-bar{height:4px;margin-top:8px;border-radius:var(--radius-pill);background:var(--bg-inset);overflow:hidden}
+.pvb-bar i{display:block;height:100%;background:var(--accent)}
+
+.pvb-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.pvb-seg{display:inline-flex;padding:3px;border-radius:var(--radius-md);background:var(--bg-inset);border:1px solid var(--border-subtle)}
+.pvb-seg label{padding:4px 14px;border-radius:var(--radius-sm);font-size:var(--text-caption);color:var(--text-dim);cursor:pointer}
+.pvb-seg label.is-on{background:var(--bg-raised);color:var(--text);font-weight:600;box-shadow:0 1px 2px color-mix(in srgb,var(--edge) 12%,transparent)}
+.pvb-input{flex:1 1 260px;max-width:360px;height:var(--control-md);padding:0 12px;border:1px solid var(--border-strong);border-radius:var(--radius-md);background:var(--bg-raised);font-family:var(--font-mono);font-size:var(--text-caption)}
+.pvb-launch{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.pvb-launch .btn{height:var(--control-lg);padding:0 22px;font-size:var(--text-body)}
+
+.pvb-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--border)}
+.pvb-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;min-height:52px;padding:8px 4px;border-bottom:1px solid var(--border-subtle)}
+.pvb-state{min-width:76px;text-align:center;padding:2px 10px;border-radius:var(--radius-pill);font-size:var(--text-micro);font-weight:600}
+.s-run{background:var(--status-running-bg);color:var(--status-running-fg)}
+.s-busy{background:var(--status-queued-bg);color:var(--status-queued-fg)}
+.s-clean{background:var(--status-done-bg);color:var(--status-done-fg)}
+.s-bad{background:var(--status-failed-bg);color:var(--status-failed-fg)}
+.pvb-notice{padding:10px 14px;border-radius:var(--radius-md);background:var(--status-queued-bg);color:var(--status-queued-fg);font-size:var(--text-caption)}
+.pvb-limits summary{cursor:pointer;font-size:var(--text-caption);color:var(--text-dim)}
+.pvb-limits ul{margin:8px 0 0;padding-left:20px;font-size:var(--text-caption);color:var(--text-dim);display:grid;gap:4px}
+
+/* 指纹环境（沿用现有） */
+.pvb-kernel{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 16px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg-raised)}
+.pvb-kernel>div{flex:1;min-width:0}
+.pvb-kernel .btn{flex:none}
+.pvb-env{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:12px 4px;border-bottom:1px solid var(--border-subtle)}
+.pvb-env-main{flex:1 1 320px;min-width:0;overflow-wrap:anywhere}
+.pvb-env-main .pvb-state{display:inline-block;margin-left:8px}
+.pvb-env-actions{display:flex;flex-wrap:wrap;gap:6px}
+@media (max-width:640px){.pvb-body{padding:16px}.pvb-item{grid-template-columns:auto minmax(0,1fr)}.pvb-item .btn{grid-column:2;justify-self:start}.pvb-tab{padding:8px 12px 10px}}
+</style>
+</head>
+<body>
+<div class="demo"><span>预览状态：</span><button data-s="normal" aria-pressed="true">常规</button><button data-s="first">首次使用</button><button data-s="down">内核下载中</button><button data-s="bad">异常</button><button id="theme">切换深浅色</button></div>
+<main class="page">
+<header class="head"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20"/><path d="M6 6.5h.01M9 6.5h.01"/></svg><h1>独立浏览器</h1><button class="btn back" type="button">‹ 返回浏览器</button></header>
+<div class="pvb-body is-tabbed" id="root"></div>
+</main>
+<script>
+const B=(t,p='')=>`<button class="btn ${p}" type="button">${t}</button>`
+const E=(on,off,name,ver,desc,act='',err='')=>`<label class="pvb-engine ${on?'is-on':''} ${off?'is-off':''}"><input class="sr" type="radio" name="e" ${on?'checked':''} ${off?'disabled':''}><span class="pvb-dot"></span><span><span class="pvb-name">${name}</span><span class="pvb-ver">${ver}</span><div class="pvb-desc ${err}">${desc}</div></span><span>${act}</span></label>`
+const S=(c,t,name,sub,act='')=>`<li class="pvb-item"><span class="pvb-state ${c}">${t}</span><div><div>${name}</div><div class="pvb-desc">${sub}</div></div>${act}</li>`
+const ENV=(name,state,summary,actions,problem='')=>`<li class="pvb-env"><div class="pvb-env-main"><div><span class="pvb-name">${name}</span>${state}</div><div class="pvb-desc">${summary}</div>${problem?`<div class="pvb-desc err" role="alert">${problem}</div>`:''}</div><div class="pvb-env-actions">${actions}</div></li>`
+const UC='ungoogled-chromium',EDGE='Microsoft Edge',EDGE_DESC='本机已安装。会连接微软，并把访问的网址送去做安全检查'
+const PROXY=p=>`<div class="pvb-row"><div class="pvb-seg"><label class="${p?'':'is-on'}">跟随系统代理</label><label>直连</label><label class="${p?'is-on':''}">指定代理</label></div>${p?'<input class="pvb-input" aria-label="代理地址" value="socks5://127.0.0.1:7890">':''}</div>${p?'<p class="pvb-hint">支持 http、https、socks5。代理连不上时网页会打不开，不会改走直连。</p>':''}`
+const views={
+ normal:{notice:'',eng:[E(1,0,UC,'159.0.8154.112','不含 Google 服务。由 AgentDeck 下载并校验',B('删除')),E(0,0,EDGE,'159.0.4402.78',EDGE_DESC)],
+  ses:[S('s-run','使用中',UC,'14:32 打开 · 跟随系统代理',B('关闭并清除')),S('s-clean','已清除',EDGE,'13:05 至 13:41 · 直连')],fp:'ready'},
+ first:{notice:'',eng:[E(0,1,UC,'159.0.8154.112','不含 Google 服务。需下载 208 MB',B('下载')),E(1,0,EDGE,'159.0.4402.78',EDGE_DESC)],ses:[],fp:'absent'},
+ down:{notice:'',eng:[E(0,1,UC,'159.0.8154.112','正在下载 86 / 208 MB<div class="pvb-bar"><i style="width:41%"></i></div>',B('取消')),E(1,0,EDGE,'159.0.4402.78',EDGE_DESC)],ses:[S('s-busy','正在清除',EDGE,'14:32 至 14:50 · 跟随系统代理')],fp:'downloading'},
+ bad:{notice:'上次异常退出留下 1 个会话还没清掉，相关窗口关闭后会自动重试。',eng:[E(0,1,UC,'159.0.8154.112','下载的文件校验不通过，已删除',B('重新下载'),'err'),E(1,0,EDGE,'159.0.4402.78',EDGE_DESC)],
+  ses:[S('s-bad','未清完',EDGE,'还有 3 个文件被占用，没能删除',B('重试清除')),S('s-bad','启动失败',EDGE,'浏览器刚启动就退出了，请重试或换一个内核')],fp:'failed'}
+}
+const incognito=v=>`
+<section class="pvb-section"><h2 class="pvb-title">内核</h2><div class="pvb-engines">${v.eng.join('')}</div></section>
+<section class="pvb-section"><h2 class="pvb-title">网络</h2>${PROXY(v.notice?1:0)}</section>
+<section class="pvb-section"><div class="pvb-launch"><button class="btn primary" type="button">打开无痕窗口</button><p class="pvb-hint">关闭窗口后清除本次浏览数据。退出 AgentDeck 会一并关闭。</p></div>
+<details class="pvb-limits"><summary>哪些痕迹清不掉</summary><ul><li>你下载保存的文件会留在电脑上</li><li>网站、网络运营商或代理服务商仍能看到各自经手的访问</li><li>Windows 可能保留 DNS 缓存和程序运行记录</li><li>登录账号后，网站能认出你</li></ul></details></section>
+<section class="pvb-section"><h2 class="pvb-title">本次打开的窗口</h2>${v.ses.length?`<ul class="pvb-list">${v.ses.join('')}</ul>`:'<p class="pvb-hint">还没有打开过。这份列表在退出 AgentDeck 后清空。</p>'}</section>`
+const KERNEL={ready:['内核 fingerprint-chromium 158.0.8127.107',B('删除内核')],absent:['打开环境需要专用内核 fingerprint-chromium，约 209 MB。它由第三方编译，这个版本的源码还没有公开。',B('下载内核','primary')],
+ downloading:['正在下载内核 86 / 209 MB<div class="pvb-bar"><i style="width:41%"></i></div>',B('取消')],failed:['下载的文件校验不通过，已删除',B('重新下载','primary')]}
+const fingerprint=v=>{
+ const [text,act]=KERNEL[v.fp],busy=v.fp==='downloading'
+ const idle=`<button class="btn primary" type="button" ${busy?'disabled':''}>打开</button><button class="btn" type="button">编辑</button><button class="btn" type="button">换指纹</button><button class="btn" type="button">清空数据</button><button class="btn" type="button">删除</button>`
+ return `<section class="pvb-section" data-pvb-environments>
+ <div class="pvb-head"><h2 class="pvb-title">指纹环境</h2><button class="btn" type="button">＋ 新建环境</button></div>
+ <p class="pvb-hint">每个环境有自己的指纹、代理、时区、语言和登录状态，在单独的窗口里打开。同一个环境每次打开，指纹都一样。</p>
+ <div class="pvb-kernel"><div><div class="pvb-desc ${v.fp==='failed'?'err':''}">${text}</div></div>${act}</div>
+ <ul class="pvb-list">
+  ${ENV('店铺 A · 主号','<span class="pvb-state s-run" style="display:inline-block;margin-left:8px">使用中</span>','Chrome · 本机时区 · 本机语言 · 跟随系统代理 · 保留数据 · 上次打开 14:30','<button class="btn" type="button">关闭</button>')}
+  ${ENV('店铺 B · 小号','','Edge · America/New_York · English（en-US） · 指定代理 · 保留数据',idle)}
+  ${ENV('测试机','','Chrome · 本机时区 · 本机语言 · 直连 · 关闭即清除',idle,'还有 3 个文件被占用，没能删除')}
+ </ul>
+ <details class="pvb-limits"><summary>指纹能改什么，不能改什么</summary><ul><li>会改：显卡型号、处理器核心数、内存、音频特征，以及你选的品牌、时区和语言</li><li>不会改：屏幕分辨率、显示缩放和 Windows 系统</li><li>公网 IP 取决于代理。时区和语言要与代理所在地一致</li></ul></details>
+</section>`}
+const TABS=[['incognito','无痕窗口','一次性的浏览器窗口，关闭后清除，不改指纹'],['fingerprint','指纹环境','每个环境一套独立身份，可保留登录状态']]
+const root=document.getElementById('root')
+let tab='incognito',state='normal'
+function render(){
+ const v=views[state]
+ const live=v.ses.some(s=>s.includes('使用中'))
+ root.innerHTML=`${v.notice?`<div class="pvb-notice" role="status">${v.notice}</div>`:''}
+<div class="pvb-tabs" role="tablist" aria-label="独立浏览器">${TABS.map(([id,t,d])=>`<button class="pvb-tab ${tab===id?'is-on':''}" type="button" role="tab" aria-selected="${tab===id}" data-tab="${id}"><strong>${t}${id==='incognito'&&live?'<i class="pvb-dot-live" title="有窗口开着"></i>':''}</strong><span>${d}</span></button>`).join('')}</div>
+<div role="tabpanel">${tab==='incognito'?incognito(v):fingerprint(v)}</div>`
+ root.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render()})
+}
+document.querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-s]').forEach(x=>x.setAttribute('aria-pressed',x===b));state=b.dataset.s;render()})
+document.getElementById('theme').onclick=()=>document.documentElement.classList.toggle('light')
+const q=new URLSearchParams(location.search);if(q.get('dark'))document.documentElement.classList.remove('light');if(q.get('tab')==='fingerprint')tab='fingerprint';render()
+</script>
+</body></html>

@@ -1,22 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { ChevronLeft, ChevronRight, ExternalLink, Fingerprint, PanelTop, Plus, RotateCcw, Trash, X } from 'lucide-react'
-import type { PrivateProxy } from '../../../../shared/private-browser'
-import { PRIVATE_TABS_MAX, type PrivateTab, type PrivateTabCommand, type PrivateTabsSnapshot } from '../../../../shared/private-tabs'
-import { confirmDialog } from '../../ui/Confirm'
-import { isComposingKey } from '../../ui/interaction-center'
-import { describeIpcError } from './ipc-error'
+import { AppWindow, ChevronLeft, ChevronRight, ExternalLink, PanelTop, Plus, RotateCcw, Trash, X } from 'lucide-react'
+import { EMBEDDED_BROWSER_TABS_MAX, type EmbeddedBrowserTab, type EmbeddedBrowserCommand, type EmbeddedBrowserSnapshot } from '../../../../../shared/browser/embedded'
+import { confirmDialog } from '../../../ui/Confirm'
+import { isComposingKey } from '../../../ui/interaction-center'
+import { describeIpcError } from '../ipc-error'
+import { PROXY_LABEL, PROXY_MODES } from '../proxy-labels'
 import {
-  closeAllPrivateTabs, getPrivateTabsApi, loadPrivateTabs, newPrivateTab, runPrivateTabs, updatePrivateTabs, usePrivateTabs
-} from './private-tabs-store'
+  closeAllEmbeddedBrowser, getEmbeddedBrowserApi, loadEmbeddedBrowser, newEmbeddedBrowserTab, runEmbeddedBrowser, updateEmbeddedBrowser, useEmbeddedBrowser
+} from './embedded-store'
+import type { ExternalPanel } from '../external/ExternalBrowserView'
 import { useFloatingInsets } from './useFloatingInsets'
-import { usePrivateWebArea } from './usePrivateWebArea'
+import { useEmbeddedWebArea } from './useEmbeddedWebArea'
 import { useTearOff } from './useTearOff'
-import '../../polish/private-tabs.css'
+import '../../../polish/private-tabs.css'
 
-const PROXY_LABEL: Record<PrivateProxy['mode'], string> = { system: '跟随系统代理', direct: '直连', custom: '指定代理' }
-const PROXY_MODES: ReadonlyArray<PrivateProxy['mode']> = ['system', 'direct', 'custom']
-
-function tabLabel(tab: PrivateTab): string {
+function tabLabel(tab: EmbeddedBrowserTab): string {
   if (tab.title) return tab.title
   try { return new URL(tab.url).host || '新标签' } catch { return '新标签' }
 }
@@ -26,19 +24,19 @@ function IconButton({ label, disabled, onClick, children }: { label: string; dis
 }
 
 /** 标签条、工具栏和内容区；主窗口的浏览器页与独立窗口共用 */
-export function PrivateTabsPane({ host, onOpenKernels }: {
-  host: PrivateTabsSnapshot['host']
-  /** 打开「指纹浏览器」页；独立窗口里没有这个页面，不传 */
-  onOpenKernels?: () => void
+export function EmbeddedBrowserPane({ host, onOpenExternal }: {
+  host: EmbeddedBrowserSnapshot['host']
+  /** 打开「独立浏览器」二级页的对应面板；独立窗口里没有这个页面，不传 */
+  onOpenExternal?: (panel: ExternalPanel) => void
 }) {
-  const api = getPrivateTabsApi()
-  const snapshot = usePrivateTabs((state) => state.snapshot)
-  const loadError = usePrivateTabs((state) => state.loadError)
-  const actionError = usePrivateTabs((state) => state.actionError)
-  const closing = usePrivateTabs((state) => state.closing)
-  const focus = usePrivateTabs((state) => state.focus)
-  const proxyMode = usePrivateTabs((state) => state.proxyMode)
-  const proxyServer = usePrivateTabs((state) => state.proxyServer)
+  const api = getEmbeddedBrowserApi()
+  const snapshot = useEmbeddedBrowser((state) => state.snapshot)
+  const loadError = useEmbeddedBrowser((state) => state.loadError)
+  const actionError = useEmbeddedBrowser((state) => state.actionError)
+  const closing = useEmbeddedBrowser((state) => state.closing)
+  const focus = useEmbeddedBrowser((state) => state.focus)
+  const proxyMode = useEmbeddedBrowser((state) => state.proxyMode)
+  const proxyServer = useEmbeddedBrowser((state) => state.proxyServer)
 
   const viewRef = useRef<HTMLDivElement>(null)
   const urlRef = useRef<HTMLInputElement>(null)
@@ -57,11 +55,11 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
   const clearing = closing || snapshot?.clearing === true
   const locked = clearing || !snapshot
   const tear = useTearOff(stripRef, !locked && (host === 'panel' || tabs.length > 1),
-    (id) => void runPrivateTabs((target) => target.detachTab(id, true)))
+    (id) => void runEmbeddedBrowser((target) => target.detachTab(id, true)))
   const insets = useFloatingInsets(viewRef, host === 'panel')
   // 拖动时网页要让开，否则会吃掉鼠标事件
   const showWeb = Boolean(supported && !clearing && tear.state === 'idle' && snapshot?.host === host && active?.url && !active.error)
-  const shot = usePrivateWebArea(api, viewRef, activeId, showWeb)
+  const shot = useEmbeddedWebArea(api, viewRef, activeId, showWeb)
 
   // 换标签时放弃没提交的输入，也作废还没返回的提交
   useLayoutEffect(() => {
@@ -75,7 +73,7 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
   useEffect(() => {
     const input = urlRef.current
     if (!focus || !input || input.disabled) return
-    updatePrivateTabs({ focus: null })
+    updateEmbeddedBrowser({ focus: null })
     if (focus === 'soft' && document.activeElement === input) return
     input.focus()
     input.select()
@@ -126,9 +124,9 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
     }
   }
 
-  const select = (id: string) => { if (id !== activeId) void runPrivateTabs((target) => target.select(id)) }
-  const close = (id: string) => { if (!locked) void runPrivateTabs((target) => target.closeTab(id)) }
-  const command = (name: PrivateTabCommand) => { if (activeId) void runPrivateTabs((target) => target.command(activeId, name)) }
+  const select = (id: string) => { if (id !== activeId) void runEmbeddedBrowser((target) => target.select(id)) }
+  const close = (id: string) => { if (!locked) void runEmbeddedBrowser((target) => target.closeTab(id)) }
+  const command = (name: EmbeddedBrowserCommand) => { if (activeId) void runEmbeddedBrowser((target) => target.command(activeId, name)) }
 
   const onTabKey = (event: KeyboardEvent, index: number) => {
     if (event.key === 'Delete') { event.preventDefault(); close(tabs[index].id); return }
@@ -149,18 +147,18 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
       danger: true,
       confirmText: '关闭并清除'
     })) return
-    await closeAllPrivateTabs()
+    await closeAllEmbeddedBrowser()
   }
 
   const content = () => {
     if (!snapshot) {
       return loadError
-        ? <Message title="读取失败" text={loadError} action={<button type="button" className="btn" onClick={() => void loadPrivateTabs(host)}>重试</button>} />
+        ? <Message title="读取失败" text={loadError} action={<button type="button" className="btn" onClick={() => void loadEmbeddedBrowser(host)}>重试</button>} />
         : <p className="ptb-status" role="status">正在读取…</p>
     }
     if (!supported) {
       return <Message title="需要新版安装包" text="当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用。"
-        action={onOpenKernels && <button type="button" className="btn" onClick={onOpenKernels}>改用指纹浏览器</button>} />
+        action={onOpenExternal && <button type="button" className="btn" onClick={() => onOpenExternal('incognito')}>改用无痕窗口</button>} />
     }
     if (clearing) return <p className="ptb-status" role="status" data-ptb-clearing>正在清除</p>
     if (!active) return null
@@ -181,29 +179,29 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
           <div className="ptb-seg" role="radiogroup" aria-label="网络方式">
             {PROXY_MODES.map((mode) => <label key={mode} className={proxyMode === mode ? 'is-on' : ''}>
               <input type="radio" name="ptb-proxy" value={mode} checked={proxyMode === mode}
-                onChange={() => { updatePrivateTabs({ proxyMode: mode }); setProxyError(null) }} />
+                onChange={() => { updateEmbeddedBrowser({ proxyMode: mode }); setProxyError(null) }} />
               {PROXY_LABEL[mode]}
             </label>)}
           </div>
           {proxyMode === 'custom' && <>
             <input ref={proxyRef} className="ptb-input" aria-label="代理地址" placeholder="socks5://127.0.0.1:7890"
               autoComplete="off" spellCheck={false} value={proxyServer} aria-invalid={proxyError ? true : undefined}
-              onChange={(event) => { updatePrivateTabs({ proxyServer: event.target.value }); setProxyError(null) }} />
+              onChange={(event) => { updateEmbeddedBrowser({ proxyServer: event.target.value }); setProxyError(null) }} />
             <p className="ptb-hint">支持 http、https、socks5。代理连不上时网页会打不开，不会改走直连。</p>
             {proxyError && <p className="ptb-hint is-err" role="alert" data-ptb-proxy-error>{proxyError}</p>}
           </>}
           <p className="ptb-hint">打开第一个网页后不能再改，关掉所有网页后可以重选。</p>
         </>}
       </div>
-      {onOpenKernels && <div className="ptb-field">
-        <p className="ptb-hint">这里清除数据后，网站仍能凭显卡、画布等特征认出同一台电脑。需要分开身份时，请用指纹浏览器。</p>
-        <button type="button" className="ptb-link" onClick={onOpenKernels}>打开指纹浏览器</button>
+      {onOpenExternal && <div className="ptb-field">
+        <p className="ptb-hint">这里清除数据后，网站仍能凭显卡、画布等特征认出同一台电脑。需要分开身份时，请用指纹环境。</p>
+        <button type="button" className="ptb-link" onClick={() => onOpenExternal('fingerprint')}>打开指纹环境</button>
       </div>}
     </div>
   }
 
   const notice = addressError ?? actionError ?? snapshot?.error
-  const full = (snapshot?.total ?? 0) >= PRIVATE_TABS_MAX
+  const full = (snapshot?.total ?? 0) >= EMBEDDED_BROWSER_TABS_MAX
   return <>
     {supported && <>
       <div className="ptb-tabs">
@@ -220,11 +218,11 @@ export function PrivateTabsPane({ host, onOpenKernels }: {
             </div>
           })}
         </div>
-        <IconButton label={full ? `最多打开 ${PRIVATE_TABS_MAX} 个标签` : '新标签'} disabled={locked || full} onClick={() => void newPrivateTab()}><Plus aria-hidden="true" /></IconButton>
-        {onOpenKernels && <IconButton label="指纹浏览器" onClick={onOpenKernels}><Fingerprint aria-hidden="true" /></IconButton>}
+        <IconButton label={full ? `最多打开 ${EMBEDDED_BROWSER_TABS_MAX} 个标签` : '新标签'} disabled={locked || full} onClick={() => void newEmbeddedBrowserTab()}><Plus aria-hidden="true" /></IconButton>
+        {onOpenExternal && <IconButton label="独立浏览器" onClick={() => onOpenExternal('incognito')}><AppWindow aria-hidden="true" /></IconButton>}
         {host === 'window'
-          ? <IconButton label="收回主窗口" disabled={locked} onClick={() => void runPrivateTabs((target) => target.attachAll())}><PanelTop aria-hidden="true" /></IconButton>
-          : <IconButton label="把当前标签移到独立窗口（也可以把标签拖出来）" disabled={locked || !activeId} onClick={() => { if (activeId) void runPrivateTabs((target) => target.detachTab(activeId)) }}><ExternalLink aria-hidden="true" /></IconButton>}
+          ? <IconButton label="收回主窗口" disabled={locked} onClick={() => void runEmbeddedBrowser((target) => target.attachAll())}><PanelTop aria-hidden="true" /></IconButton>
+          : <IconButton label="把当前标签移到独立窗口（也可以把标签拖出来）" disabled={locked || !activeId} onClick={() => { if (activeId) void runEmbeddedBrowser((target) => target.detachTab(activeId)) }}><ExternalLink aria-hidden="true" /></IconButton>}
         <IconButton label="关闭全部并清除" disabled={locked || (!snapshot?.total && !snapshot?.error)} onClick={() => void closeAll()}><Trash aria-hidden="true" /></IconButton>
       </div>
       <div className="ptb-bar">

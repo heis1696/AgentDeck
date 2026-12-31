@@ -1,5 +1,5 @@
 // 无痕会话的启动参数与初始首选项，全部为纯函数。实测依据见 docs/plan/private-browser.md §3。
-import type { PrivateEngineId, PrivateEnvironment, PrivateProxy } from '../../shared/private-browser'
+import type { ExternalEngineId, FingerprintEnvironment, ExternalProxy } from '../../../shared/browser/external'
 
 const BRANDS = { chrome: 'Chrome', edge: 'Edge' } as const
 
@@ -7,7 +7,7 @@ const BRANDS = { chrome: 'Chrome', edge: 'Edge' } as const
  * 指纹内核的参数，由种子决定显卡型号、核心数、内存、画布和音频。
  * 平台固定为 Windows：换成别的系统会与本机的字体和屏幕缩放矛盾，反而更显眼。
  */
-function fingerprintArgs({ seed, brand, timezone, language, keepData }: PrivateEnvironment): string[] {
+function fingerprintArgs({ seed, brand, timezone, language, keepData }: FingerprintEnvironment): string[] {
   return [
     ...(keepData ? [] : ['--incognito']),
     `--fingerprint=${seed}`,
@@ -18,7 +18,7 @@ function fingerprintArgs({ seed, brand, timezone, language, keepData }: PrivateE
   ]
 }
 
-export function buildLaunchArgs(engineId: PrivateEngineId, profileDir: string, proxy: PrivateProxy, environment?: PrivateEnvironment): string[] {
+export function buildLaunchArgs(engineId: ExternalEngineId, profileDir: string, proxy: ExternalProxy, environment?: FingerprintEnvironment): string[] {
   return [
     `--user-data-dir=${profileDir}`,
     ...(environment ? fingerprintArgs(environment) : [engineId === 'edge' ? '--inprivate' : '--incognito']),

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * scripts/smoke-ui-private-tabs.mjs — 浏览器 UI 冒烟（jsdom + 真实 App / PrivateTabsApp + 假 privateTabs）
+ * scripts/smoke-ui-private-tabs.mjs — 浏览器 UI 冒烟（jsdom + 真实 App / EmbeddedBrowserApp + 假 privateTabs）
  *
  * 覆盖：导航只有一个入口、整页即浏览器；四种状态与文案；revision 乱序；StrictMode 只建一个标签；
  * 编辑中不被快照覆盖；代理入参与锁定；浮层先截图后隐藏、迟到截图丢弃、常驻抽屉不算浮层；通知出现时网页让位；
- * 拖出标签弹成独立窗口、收回；切走不清除；清除成功与失败；bounds 去重与隐藏条件；独立内核二级页；不落盘。
+ * 拖出标签弹成独立窗口、收回；切走不清除；清除成功与失败；bounds 去重与隐藏条件；独立浏览器二级页与三个入口各自落在对应面板；不落盘。
  *
  * 运行：node scripts/smoke-ui-private-tabs.mjs
  */
@@ -63,7 +63,7 @@ await build({
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { interactionLayers } from './src/renderer/src/ui/interaction-layer'",
       "export { App } from './src/renderer/src/App'",
-      "export { PrivateTabsApp } from './src/renderer/src/components/private-tabs/PrivateTabsApp'"
+      "export { EmbeddedBrowserApp } from './src/renderer/src/components/browser/embedded/EmbeddedBrowserApp'"
     ].join('\n'),
     resolveDir: root,
     loader: 'tsx'
@@ -72,7 +72,7 @@ await build({
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'lucide-react'],
   logLevel: 'silent'
 })
-const { StrictMode, act, createElement, createRoot, ui, interactionLayers, App, PrivateTabsApp } = await import(pathToFileURL(outfile).href)
+const { StrictMode, act, createElement, createRoot, ui, interactionLayers, App, EmbeddedBrowserApp } = await import(pathToFileURL(outfile).href)
 
 const api = window.agentdeck
 const host = document.getElementById('app')
@@ -185,6 +185,13 @@ try {
 
   console.log('[2] 只有一个入口；点进去整页就是浏览器')
   let fake = use()
+  // 二级页假 API：够 ExternalBrowserView 渲染「无痕窗口 | 指纹环境」两块面板即可
+  api.privateBrowser = {
+    listeners: new Set(),
+    snapshot: { supported: true, engines: [], managed: { supported: false, state: 'absent', version: '', downloadBytes: 0 }, sessions: [], fingerprint: { supported: true, state: 'absent', version: '', downloadBytes: 0 }, environments: [], recovery: undefined },
+    async getState() { return this.snapshot },
+    onUpdated(cb) { this.listeners.add(cb); return () => this.listeners.delete(cb) }
+  }
   await mount()
   assert.equal(fake.listeners(), 1, 'StrictMode 下只留一个订阅')
   assert.equal(fake.calls.newTab, 0, '没进浏览器页不建标签')
@@ -195,13 +202,21 @@ try {
   assert($('.main > .ptb.is-page'), '浏览器占满主区')
   gone('[data-pvb-page]', '首屏不是内核启动器')
   assert(document.activeElement === byLabel('网址'), '聚焦地址栏')
-  for (const text of ['网页数据只放在内存里，关掉所有窗口里的网页后清除。切换到别的页面不会清除，下载保存的文件会留在电脑上。', '打开第一个网页后不能再改，关掉所有网页后可以重选。', '打开指纹浏览器', '新标签']) assert($('.ptb').textContent.includes(text), text)
+  for (const text of ['网页数据只放在内存里，关掉所有窗口里的网页后清除。切换到别的页面不会清除，下载保存的文件会留在电脑上。', '打开第一个网页后不能再改，关掉所有网页后可以重选。', '打开指纹环境', '新标签']) assert($('.ptb').textContent.includes(text), text)
   assert(!/绝对|匿名|侧栏/.test($('.ptb').textContent))
   assert.equal(lastBounds(fake), null, '空白标签不显示网页')
-  await click(buttonOf('打开指纹浏览器'), '进入二级页')
+  // 入口一：新标签页的「打开指纹环境」→ 指纹环境面板
+  await click(buttonOf('打开指纹环境'), '进入二级页（指纹环境入口）')
   assert($('[data-pvb-page]') && !$('.ptb'))
+  assert($('[data-pvb-panel="fingerprint"]') && $('[data-pvb-environments]'), '「打开指纹环境」落在指纹环境面板')
+  gone('[data-pvb-engines]', '指纹面板没有内核区')
   await click($('[data-pvb-back]'), '返回浏览器')
   assert($('.ptb') && !$('[data-pvb-page]'))
+  // 入口二：工具栏「独立浏览器」按钮 → 无痕窗口面板
+  await click($('.ptb [aria-label="独立浏览器"]'), '工具栏进入二级页')
+  assert($('[data-pvb-panel="incognito"]') && $('[data-pvb-engines]'), '工具栏入口落在无痕窗口面板')
+  gone('[data-pvb-environments]', '无痕面板没有指纹环境区')
+  await click($('[data-pvb-back]'), '返回浏览器')
   assert.equal(fake.calls.newTab, 1, '往返不重复建标签')
 
   console.log('[3] 代理入参、就地报错与锁定')
@@ -462,14 +477,16 @@ try {
   assert.equal(fake.calls.newTab, 0)
   gone('.ptb-tabs', '旧版页没有标签条')
   assert($('.ptb').textContent.includes('当前安装包的浏览器内核过旧，打开网页不安全。更新安装包后即可使用。'))
-  await click(buttonOf('改用指纹浏览器'), '跳转')
+  await click(buttonOf('改用无痕窗口'), '跳转')
   assert($('[data-pvb-page]'))
+  assert($('[data-pvb-panel="incognito"]') && $('[data-pvb-engines]'), '「改用无痕窗口」落在无痕窗口面板')
+  gone('[data-pvb-environments]', '无痕面板没有指纹环境区')
   await act(async () => ui.navigate('issues'))
   await unmount()
 
   console.log('[11] 独立窗口')
   fake = use({ host: 'window', tabs: [page('w1')], activeId: 'w1', proxyMode: 'direct' })
-  await mount(PrivateTabsApp)
+  await mount(EmbeddedBrowserApp)
   assert(lastBounds(fake), '独立窗口上报显示区域')
   assert(byLabel('收回主窗口') && !byLabel('把当前标签移到独立窗口（也可以把标签拖出来）'))
   assert.equal(document.documentElement.classList.contains('light'), true, '主题跟随设置')

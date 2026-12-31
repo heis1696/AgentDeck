@@ -1,35 +1,35 @@
 import { useId, useMemo, useState, type FormEvent } from 'react'
 import { Plus } from 'lucide-react'
 import {
-  FINGERPRINT_LANGUAGES, PRIVATE_ENVIRONMENT_NAME_MAX, PRIVATE_ENVIRONMENTS_MAX,
-  type FingerprintBrand, type FingerprintLanguage, type PrivateBrowserApi, type PrivateBrowserSnapshot,
-  type PrivateEnvironmentInput, type PrivateEnvironmentView, type PrivateProxy, type PrivateSessionState
-} from '../../../../shared/private-browser'
-import { fmtTime } from '../../api'
-import { confirmDialog } from '../../ui/Confirm'
-import { describeIpcError } from './ipc-error'
+  FINGERPRINT_LANGUAGES, FINGERPRINT_ENVIRONMENT_NAME_MAX, FINGERPRINT_ENVIRONMENTS_MAX,
+  type FingerprintBrand, type FingerprintLanguage, type ExternalBrowserApi, type ExternalBrowserSnapshot,
+  type FingerprintEnvironmentInput, type FingerprintEnvironmentView, type ExternalProxy, type ExternalSessionState
+} from '../../../../../shared/browser/external'
+import { fmtTime } from '../../../api'
+import { confirmDialog } from '../../../ui/Confirm'
+import { describeIpcError } from '../ipc-error'
+import { PROXY_LABEL, PROXY_MODES } from '../proxy-labels'
 
 const BRANDS: Record<FingerprintBrand, string> = { chrome: 'Chrome', edge: 'Edge' }
-const PROXIES: Record<PrivateProxy['mode'], string> = { system: '跟随系统代理', direct: '直连', custom: '指定代理' }
-const BUSY: Partial<Record<PrivateSessionState, string>> = { starting: '正在打开', running: '使用中', cleaning: '正在关闭' }
-const EMPTY: PrivateEnvironmentInput = { name: '', brand: 'chrome', timezone: null, language: null, proxy: { mode: 'system' }, keepData: true }
+const BUSY: Partial<Record<ExternalSessionState, string>> = { starting: '正在打开', running: '使用中', cleaning: '正在关闭' }
+const EMPTY: FingerprintEnvironmentInput = { name: '', brand: 'chrome', timezone: null, language: null, proxy: { mode: 'system' }, keepData: true }
 
 const languageNames = new Intl.DisplayNames(['zh-CN'], { type: 'language' })
 const languageLabel = (code: string): string => `${languageNames.of(code) ?? code}（${code}）`
 
-function summary(item: PrivateEnvironmentView): string {
+function summary(item: FingerprintEnvironmentView): string {
   return [
     BRANDS[item.brand],
     item.timezone ?? '本机时区',
     item.language ?? '本机语言',
-    PROXIES[item.proxy.mode],
+    PROXY_LABEL[item.proxy.mode],
     item.keepData ? '保留数据' : '关闭即清除',
     ...(item.lastOpenedAt ? [`上次打开 ${fmtTime(item.lastOpenedAt)}`] : [])
   ].join(' · ')
 }
 
 /** 指纹环境列表与编辑表单 */
-export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi; snapshot: PrivateBrowserSnapshot }) {
+export function EnvironmentsSection({ api, snapshot }: { api: ExternalBrowserApi; snapshot: ExternalBrowserSnapshot }) {
   /** 'new' = 新建；其余为正在编辑的环境 id */
   const [editing, setEditing] = useState<string | null>(null)
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set())
@@ -49,7 +49,7 @@ export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi;
     }
   }
 
-  const save = async (id: string, input: PrivateEnvironmentInput): Promise<void> => {
+  const save = async (id: string, input: FingerprintEnvironmentInput): Promise<void> => {
     const previous = environments.find((item) => item.id === id)
     if (previous?.keepData && !input.keepData && !await confirmDialog({
       title: '改为关闭即清除',
@@ -61,7 +61,7 @@ export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi;
     setEditing(null)
   }
 
-  const renew = async (item: PrivateEnvironmentView): Promise<void> => {
+  const renew = async (item: FingerprintEnvironmentView): Promise<void> => {
     if (!await confirmDialog({
       title: '换一套指纹',
       body: item.hasData
@@ -72,14 +72,14 @@ export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi;
     await run(item.id, () => api.renewFingerprint(item.id))
   }
 
-  const clear = async (item: PrivateEnvironmentView): Promise<void> => {
+  const clear = async (item: FingerprintEnvironmentView): Promise<void> => {
     if (!await confirmDialog({
       title: '清空数据', body: `会清除「${item.name}」的 Cookie、登录状态和历史记录，指纹和设置不变。`, danger: true, confirmText: '清空'
     })) return
     await run(item.id, () => api.clearEnvironment(item.id))
   }
 
-  const remove = async (item: PrivateEnvironmentView): Promise<void> => {
+  const remove = async (item: FingerprintEnvironmentView): Promise<void> => {
     if (!await confirmDialog({
       title: '删除环境', body: `「${item.name}」的设置、指纹和浏览数据都会删除，不能恢复。`, danger: true, confirmText: '删除'
     })) return
@@ -91,7 +91,7 @@ export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi;
     <div className="pvb-head">
       <h2 className="pvb-title">指纹环境</h2>
       <button type="button" className="btn" data-pvb-env-new onClick={() => setEditing('new')}
-        disabled={editing === 'new' || !!environmentsError || environments.length >= PRIVATE_ENVIRONMENTS_MAX}>
+        disabled={editing === 'new' || !!environmentsError || environments.length >= FINGERPRINT_ENVIRONMENTS_MAX}>
         <Plus size={14} aria-hidden="true" />新建环境
       </button>
     </div>
@@ -149,7 +149,7 @@ export function EnvironmentsSection({ api, snapshot }: { api: PrivateBrowserApi;
   </section>
 }
 
-function KernelRow({ api, status }: { api: PrivateBrowserApi; status: PrivateBrowserSnapshot['fingerprint'] }) {
+function KernelRow({ api, status }: { api: ExternalBrowserApi; status: ExternalBrowserSnapshot['fingerprint'] }) {
   const [error, setError] = useState<string | null>(null)
   if (!status.supported) return <p className="pvb-desc err" data-pvb-kernel>当前电脑的处理器架构没有可用的指纹内核。</p>
   const act = async (action: () => Promise<void>): Promise<void> => {
@@ -186,8 +186,8 @@ function KernelRow({ api, status }: { api: PrivateBrowserApi; status: PrivateBro
 }
 
 function EnvironmentForm({ initial, onSave, onCancel }: {
-  initial: PrivateEnvironmentInput
-  onSave: (input: PrivateEnvironmentInput) => Promise<void>
+  initial: FingerprintEnvironmentInput
+  onSave: (input: FingerprintEnvironmentInput) => Promise<void>
   onCancel: () => void
 }) {
   const id = useId()
@@ -221,15 +221,15 @@ function EnvironmentForm({ initial, onSave, onCancel }: {
 
   return <form className="pvb-form" data-pvb-env-form onSubmit={(event) => void submit(event)}>
     <label htmlFor={`${id}n`}>名称</label>
-    <input id={`${id}n`} className="pvb-input" autoFocus maxLength={PRIVATE_ENVIRONMENT_NAME_MAX} value={name} onChange={(event) => setName(event.target.value)} />
+    <input id={`${id}n`} className="pvb-input" autoFocus maxLength={FINGERPRINT_ENVIRONMENT_NAME_MAX} value={name} onChange={(event) => setName(event.target.value)} />
     <label htmlFor={`${id}b`}>浏览器品牌</label>
     <select id={`${id}b`} className="pvb-input" value={brand} onChange={(event) => setBrand(event.target.value as FingerprintBrand)}>
       {(Object.keys(BRANDS) as FingerprintBrand[]).map((key) => <option key={key} value={key}>{BRANDS[key]}</option>)}
     </select>
     <label htmlFor={`${id}p`}>网络</label>
     <div className="pvb-form-cell">
-      <select id={`${id}p`} className="pvb-input" value={mode} onChange={(event) => setMode(event.target.value as PrivateProxy['mode'])}>
-        {(Object.keys(PROXIES) as Array<PrivateProxy['mode']>).map((key) => <option key={key} value={key}>{PROXIES[key]}</option>)}
+      <select id={`${id}p`} className="pvb-input" value={mode} onChange={(event) => setMode(event.target.value as ExternalProxy['mode'])}>
+        {PROXY_MODES.map((key) => <option key={key} value={key}>{PROXY_LABEL[key]}</option>)}
       </select>
       {mode === 'custom' && <>
         <input className="pvb-input" aria-label="代理地址" placeholder="socks5://127.0.0.1:7890" autoComplete="off" spellCheck={false}

@@ -1,7 +1,7 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { EdgeBarApp } from './components/attention/EdgeBarApp'
-import { PrivateTabsApp } from './components/private-tabs/PrivateTabsApp'
+import { EmbeddedBrowserApp } from './components/browser/embedded/EmbeddedBrowserApp'
 import { QuotaWidgetApp } from './components/usage/QuotaWidgetApp'
 import { bridge } from './api'
 import { dismissSplash } from './splash'
@@ -68,7 +68,7 @@ if (windowKind === 'edge-bar') {
   createRoot(host).render(<React.StrictMode><EdgeBarApp /></React.StrictMode>)
 } else if (windowKind === 'private-tabs') {
   dismissSplash()
-  createRoot(host).render(<React.StrictMode><PrivateTabsApp /></React.StrictMode>)
+  createRoot(host).render(<React.StrictMode><EmbeddedBrowserApp /></React.StrictMode>)
 } else if (windowKind === 'quota-widget') {
   dismissSplash()
   createRoot(host).render(

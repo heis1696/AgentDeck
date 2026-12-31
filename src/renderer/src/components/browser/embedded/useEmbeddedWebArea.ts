@@ -1,7 +1,7 @@
 // 网页由主进程画在界面之上，这里负责告诉它画在哪、什么时候让开。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
-import type { PrivateTabsApi, PrivateViewBounds } from '../../../../shared/private-tabs'
-import { interactionLayers } from '../../ui/interaction-layer'
+import type { EmbeddedBrowserApi, EmbeddedViewBounds } from '../../../../../shared/browser/embedded'
+import { interactionLayers } from '../../../ui/interaction-layer'
 
 /** 截图迟迟不回来时直接隐藏，不能让网页一直挡着浮层 */
 const CAPTURE_TIMEOUT = 400
@@ -13,10 +13,10 @@ const DOCKED_LAYERS: ReadonlySet<string> = new Set(['right-drawer', 'pin-note-ed
 const overlayOpen = (): boolean => interactionLayers.hasOpen()
   && (interactionLayers.topModal() !== null || !DOCKED_LAYERS.has(interactionLayers.topName() ?? ''))
 
-const sameBounds = (a: PrivateViewBounds | null | undefined, b: PrivateViewBounds | null): boolean =>
+const sameBounds = (a: EmbeddedViewBounds | null | undefined, b: EmbeddedViewBounds | null): boolean =>
   a === b || Boolean(a && b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
 
-function measure(element: HTMLElement): PrivateViewBounds | null {
+function measure(element: HTMLElement): EmbeddedViewBounds | null {
   const rect = element.getBoundingClientRect()
   // 先取整边线再算宽高，避免小数坐标在边缘留缝
   const x = Math.max(0, Math.round(rect.left))
@@ -30,7 +30,7 @@ function measure(element: HTMLElement): PrivateViewBounds | null {
  * @param active 当前标签有网页可显示，且没有被拖动、清除等状态压住
  * @returns 浮层打开时垫底的截图
  */
-export function usePrivateWebArea(api: PrivateTabsApi | undefined, ref: RefObject<HTMLElement>, tabId: string | undefined, active: boolean): string | null {
+export function useEmbeddedWebArea(api: EmbeddedBrowserApi | undefined, ref: RefObject<HTMLElement>, tabId: string | undefined, active: boolean): string | null {
   const overlay = useSyncExternalStore(interactionLayers.subscribe, overlayOpen)
   const [covered, setCovered] = useState(false)
   const [shot, setShot] = useState<{ tabId: string | undefined; image: string } | null>(null)
@@ -71,8 +71,8 @@ export function usePrivateWebArea(api: PrivateTabsApi | undefined, ref: RefObjec
     }
   }, [api, overlay, tabId, active])
 
-  const last = useRef<PrivateViewBounds | null | undefined>(undefined)
-  const send = useCallback((bounds: PrivateViewBounds | null) => {
+  const last = useRef<EmbeddedViewBounds | null | undefined>(undefined)
+  const send = useCallback((bounds: EmbeddedViewBounds | null) => {
     if (!api || sameBounds(last.current, bounds)) return
     last.current = bounds
     api.setBounds(bounds).catch(() => { if (last.current === bounds) last.current = undefined })

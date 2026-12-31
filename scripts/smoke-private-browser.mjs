@@ -13,13 +13,13 @@ const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'smoke-private-browser.mjs')
 await build({
   stdin: {
-    contents: ['launch', 'input', 'policies', 'cleanup', 'sessions'].map((name) => `export * from './src/main/private-browser/${name}'`).join('\n'),
+    contents: ['launch', 'input', 'policies', 'cleanup', 'sessions'].map((name) => `export * from './src/main/browser/external/${name}'`).join('\n'),
     resolveDir: root, loader: 'ts'
   },
   outfile, bundle: true, platform: 'node', format: 'esm', target: 'node18'
 })
 const {
-  buildLaunchArgs, parsePrivateLaunchInput, createSessionManager, createPrivateSessionManager,
+  buildLaunchArgs, parseIncognitoLaunchInput, createSessionManager, createExternalSessionManager,
   querySessionProcesses, removeSessionDir, isSessionId, assertNoConflictingPolicy
 } = await import(pathToFileURL(outfile).href)
 
@@ -88,9 +88,9 @@ function testArgs() {
   }
   check(![...system, ...custom].some((arg) => /remote-debugging|no-sandbox|disable-web-security|headless|force-webrtc/.test(arg)), '禁用参数不出现')
 
-  const parse = (server) => parsePrivateLaunchInput({ engineId: 'edge', proxy: { mode: 'custom', server } })
+  const parse = (server) => parseIncognitoLaunchInput({ engineId: 'edge', proxy: { mode: 'custom', server } })
   check(parse('SOCKS5://LocalHost:1080').proxy.server === 'socks5://localhost:1080', '合法代理被规范化')
-  check(parsePrivateLaunchInput({ engineId: 'edge', proxy: { mode: 'direct' }, url: 'x' }).url === undefined, '多余字段被丢弃')
+  check(parseIncognitoLaunchInput({ engineId: 'edge', proxy: { mode: 'direct' }, url: 'x' }).url === undefined, '多余字段被丢弃')
   for (const bad of ['http://u:p@h:1', 'http://h:1/path', 'http://h:1 --no-sandbox', 'http://h:0', 'http://h:65536', 'http://h', 'ftp://h:1', '', null]) {
     let threw = false
     try { parse(bad) } catch { threw = true }
@@ -98,7 +98,7 @@ function testArgs() {
   }
   for (const bad of [null, {}, { engineId: 'firefox', proxy: { mode: 'system' } }, { engineId: 'edge', proxy: { mode: 'x' } }]) {
     let threw = false
-    try { parsePrivateLaunchInput(bad) } catch { threw = true }
+    try { parseIncognitoLaunchInput(bad) } catch { threw = true }
     if (!threw) throw new Error('应拒绝无效入参')
   }
   check(true, '账号密码、路径、空格注入、非法端口和未知内核均被拒绝')
@@ -421,7 +421,7 @@ try {
   await testPolicies()
   if (process.platform !== 'win32') console.log('跳过：非 Windows，进程与真实浏览器用例未执行')
   else {
-    check(typeof createPrivateSessionManager({ rootDir: tmp, onChange() {} }).launch === 'function', '公开入口可用')
+    check(typeof createExternalSessionManager({ rootDir: tmp, onChange() {} }).launch === 'function', '公开入口可用')
     await testLifecycle()
     await testSafety()
     await testDispose()

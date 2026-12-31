@@ -810,9 +810,9 @@ export interface AgentDeckApi {
   openWebPreview: (url: string, rootId?: string) => Promise<void>
   onWebPreviewMaterial?: (cb: (material: import('./preview').WebPreviewMaterial) => void) => () => void
   /** 浏览器的独立内核窗口（private-browser:* IPC）；旧 preload 无此能力时缺省 */
-  privateBrowser?: import('./private-browser').PrivateBrowserApi
+  privateBrowser?: import('./browser/external').ExternalBrowserApi
   /** 浏览器（private-tabs:* IPC）；旧 preload 无此能力时缺省 */
-  privateTabs?: import('./private-tabs').PrivateTabsApi
+  privateTabs?: import('./browser/embedded').EmbeddedBrowserApi
   workspace: {
     /** 目录 git 概览（分支/领先落后/未提交计数/最近提交）；非仓库返回 ok:false code:'not-a-repo' */
     gitSummary: (dir: string) => Promise<WorkspaceGitSummary>

@@ -51,9 +51,9 @@ import type { TaskCleanupDeps } from './task-cleanup'
 import { deleteMeetingTasks } from './meeting-task-delete'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
-import type { PrivateBrowserService } from './private-browser/service'
-import { startPrivateBrowser, startPrivateTabs } from './index/private-browser'
-import type { PrivateTabsService } from './private-browser/tabs'
+import type { ExternalBrowserService } from './browser/external/service'
+import { startExternalBrowser, startEmbeddedBrowser } from './browser/index'
+import type { EmbeddedBrowserService } from './browser/embedded/tabs'
 import { SidecarManager } from './sidecar'
 import { verifyAcceptance } from './acceptance-verifier'
 import { resolveHotState } from './hot/resolve'
@@ -108,8 +108,8 @@ let triageBroker: TriageBroker | null = null
 let subscriptionManager: SubscriptionManager | null = null
 let quotaWidget: QuotaWidgetController | null = null
 let previewServer: PreviewStaticServer | null = null
-let privateBrowser: PrivateBrowserService | undefined
-let privateTabs: PrivateTabsService | undefined
+let privateBrowser: ExternalBrowserService | undefined
+let privateTabs: EmbeddedBrowserService | undefined
 let devServerManager: DevServerManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
 let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
@@ -976,8 +976,8 @@ const initMain = async (): Promise<void> => {
     mergeQueueTimer.unref?.()
     gitWorkbench.onFetchAllProgress(event => mainWindow?.webContents.send('git-ui:fetch-all-progress', event))
     previewServer = new PreviewStaticServer()
-    privateBrowser = startPrivateBrowser(() => mainWindow)
-    privateTabs = startPrivateTabs(() => mainWindow, resolveRendererHtml)
+    privateBrowser = startExternalBrowser(() => mainWindow)
+    privateTabs = startEmbeddedBrowser(() => mainWindow, resolveRendererHtml)
     devServerManager = new DevServerManager({
       onUpdate: (state) => {
         if (mainWindow && !mainWindow.isDestroyed()) {

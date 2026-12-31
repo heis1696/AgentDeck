@@ -37,8 +37,8 @@ const http = require('node:http');
 const path = require('node:path');
 const { readdirSync, readFileSync } = require('node:fs');
 const assert = require('node:assert/strict');
-const { createPrivateTabs } = require('./src/main/private-browser/tabs.ts');
-const { parseAddress, isPageUrl, isFrameUrlAllowed } = require('./src/main/private-browser/tab-url.ts');
+const { createEmbeddedBrowser } = require('./src/main/browser/embedded/tabs.ts');
+const { parseAddress, isPageUrl, isFrameUrlAllowed } = require('./src/main/browser/embedded/tab-url.ts');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const wait = async (condition, message, ms = 10000) => {
   const end = Date.now() + ms;
@@ -60,7 +60,7 @@ const makeMain = async () => {
   w.showInactive();
   return w;
 };
-const makeService = (getMain) => createPrivateTabs({
+const makeService = (getMain) => createEmbeddedBrowser({
   getMainWindow: getMain, resolveTarget: () => ({ htmlPath: HOST_HTML }),
   preloadPath: process.env.SMOKE_DIR + '/preload.cjs', iconPath: path.resolve('build/icon.png')
 });

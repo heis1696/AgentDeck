@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * scripts/smoke-ui-private-browser.mjs — 无痕浏览器页 UI 冒烟测试
+ * scripts/smoke-ui-private-browser.mjs — 独立浏览器二级页 UI 冒烟测试
  *
  * 只驱动真实组件（jsdom + 假桥 scripts/fixtures/ui-visual-bridge + 假 privateBrowser API），覆盖：
  *   1. bridge 缺失「重启 AgentDeck 后可用」/ supported=false「只支持 Windows」/ 读取失败 + 重试；
@@ -15,7 +15,9 @@
  *      主进程代理错误就地显示在输入框下方 + IPC 错误前缀剥壳 + 代理地址不落 localStorage；
  *   8. 连点启动只调用一次 + 等待期显示「正在打开」；启动失败保留选择；
  *   9. 会话行六态徽标/副文案/按钮、关闭并清除、residue 重试清除（失败行内显示）、行操作互相独立；
- *  10. recovery 两种顶部提示；「哪些痕迹清不掉」文案与无绝对化承诺；卸载退订。
+ *  10. recovery 两种顶部提示；「哪些痕迹清不掉」文案与无绝对化承诺；卸载退订；
+ *  11. 「无痕窗口 | 指纹环境」切换条：默认无痕、点 tab 与 initialPanel='fingerprint' 互斥渲染、
+ *      左右方向键切换、无痕面板 running 会话在 tab 标题旁带圆点。
  *
  * 运行：node scripts/smoke-ui-private-browser.mjs
  */
@@ -46,7 +48,7 @@ await build({
       "export { createRoot } from 'react-dom/client'",
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { ConfirmHost } from './src/renderer/src/ui/Confirm'",
-      "export { PrivateBrowserView } from './src/renderer/src/components/PrivateBrowserView'"
+      "export { ExternalBrowserView } from './src/renderer/src/components/browser/external/ExternalBrowserView'"
     ].join('\n'),
     resolveDir: root,
     loader: 'tsx'
@@ -60,7 +62,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, createRoot, ui, ConfirmHost, PrivateBrowserView } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, ui, ConfirmHost, ExternalBrowserView } = await import(pathToFileURL(outfile).href)
 
 const api = window.agentdeck
 const host = document.getElementById('app')
@@ -76,7 +78,7 @@ await act(async () => {
 const settle = async (rounds = 4) => {
   await act(async () => { for (let i = 0; i < rounds; i++) await new Promise((resolve) => setTimeout(resolve, 0)) })
 }
-const mount = async () => { await act(async () => { reactRoot.render(createElement(PrivateBrowserView)) }) }
+const mount = async (props) => { await act(async () => { reactRoot.render(createElement(ExternalBrowserView, props)) }) }
 const unmount = async () => { await act(async () => { reactRoot.render(null) }) }
 /** 推送快照：setState 必须在 act 里发生 */
 const pushSnap = async (fakeObj, snap) => { await act(async () => { fakeObj.push(snap) }) }
@@ -169,7 +171,7 @@ try {
 
   api.privateBrowser = makePrivateBrowserFake(makeSnapshot({ supported: false, engines: [], managed: { supported: false, state: 'absent', version: '', downloadBytes: 0 } }))
   await mount()
-  assert(host.textContent.includes('指纹浏览器目前只支持 Windows'), 'supported=false 显示平台限制')
+  assert(host.textContent.includes('独立浏览器目前只支持 Windows'), 'supported=false 显示平台限制')
   await unmount()
 
   const failFake = makePrivateBrowserFake(makeSnapshot())
@@ -194,7 +196,7 @@ try {
   api.privateBrowser = lateFake
   await mount()
   assert(host.querySelector('[data-pvb-loading]'), '加载中显示占位而不是空白')
-  assert(host.textContent.includes('指纹浏览器'), '加载中页头仍在（不闪空白）')
+  assert(host.textContent.includes('独立浏览器'), '加载中页头仍在（不闪空白）')
   await pushSnap(lateFake, makeSnapshot({ sessions: [sessionOf({ id: 's_push', state: 'running' })] }))
   assert(host.querySelector('[data-pvb-session="s_push"]'), '推送先落地渲染会话')
   resolveLateGet(withManaged('absent'))
@@ -460,6 +462,55 @@ try {
   assert(host.textContent.includes('还没有打开过。这份列表在退出 AgentDeck 后清空。'), '空会话列表提示照抄原型')
   await unmount()
 
+  /* ------------------------------------------------------- 11. 面板切换条 */
+  console.log('[T] 无痕窗口|指纹环境：默认无痕、tab 与 initialPanel 互斥渲染、方向键、圆点')
+  {
+    const tabsFake = makePrivateBrowserFake(withManaged('ready'))
+    api.privateBrowser = tabsFake
+    await mount()
+    await settle()
+    assert(host.querySelector('[data-pvb-panel="incognito"]'), '默认停在无痕窗口面板')
+    assert(host.querySelector('[data-pvb-engines]'), '无痕面板渲染内核区')
+    assert(host.querySelector('[data-pvb-environments]') === null, '无痕面板没有指纹环境区')
+    assert(host.querySelector('[data-pvb-tab="incognito"]')?.getAttribute('aria-selected') === 'true', '无痕 tab 选中')
+    assert(host.querySelector('[data-pvb-tab="fingerprint"]')?.getAttribute('aria-selected') === 'false', '指纹 tab 未选中')
+    assert(host.querySelector('[data-pvb-tab="fingerprint"]').textContent.includes('每个环境一套独立身份，可保留登录状态'), '指纹 tab 说明照抄')
+    // 点指纹环境 tab：只渲染指纹面板
+    await click(host.querySelector('[data-pvb-tab="fingerprint"]'), '点指纹环境 tab')
+    assert(host.querySelector('[data-pvb-panel="fingerprint"]'), '切到指纹环境面板')
+    assert(host.querySelector('[data-pvb-environments]'), '指纹面板渲染环境区')
+    assert(host.querySelector('[data-pvb-engines]') === null, '指纹面板没有内核区')
+    assert(host.querySelector('[data-pvb-network]') === null, '指纹面板没有无痕面板的网络区')
+    // 左右方向键：焦点与选中一起走
+    const tabOf = (id) => host.querySelector(`[data-pvb-tab="${id}"]`)
+    await act(async () => { tabOf('fingerprint').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true })) })
+    await settle()
+    assert(tabOf('incognito')?.getAttribute('aria-selected') === 'true', 'ArrowLeft 切回无痕窗口')
+    assert(document.activeElement === tabOf('incognito'), '焦点跟到无痕窗口 tab')
+    assert(host.querySelector('[data-pvb-engines]'), '无痕面板重新渲染')
+    await act(async () => { tabOf('incognito').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })) })
+    await settle()
+    assert(tabOf('fingerprint')?.getAttribute('aria-selected') === 'true', 'ArrowRight 切到指纹环境')
+    await click(tabOf('incognito'), '回到无痕窗口')
+    // 圆点：无痕面板有 running 会话时出现在「无痕窗口」标题旁
+    assert(host.querySelector('[data-pvb-tab="incognito"] .pvb-dot-live') === null, '没有 running 会话时无圆点')
+    await pushSnap(tabsFake, withManaged('ready', { patch: { sessions: [sessionOf({ id: 's_live', state: 'running' })] } }))
+    assert(host.querySelector('[data-pvb-tab="incognito"] .pvb-dot-live'), 'running 会话在无痕 tab 旁显示圆点')
+    assert(host.querySelector('[data-pvb-session="s_live"]'), '会话行照常渲染')
+    await pushSnap(tabsFake, withManaged('ready'))
+    assert(host.querySelector('[data-pvb-tab="incognito"] .pvb-dot-live') === null, '会话关闭后圆点消失')
+    await unmount()
+
+    // initialPanel='fingerprint'：一进来就是指纹面板
+    await mount({ initialPanel: 'fingerprint' })
+    await settle()
+    assert(host.querySelector('[data-pvb-panel="fingerprint"]'), 'initialPanel=fingerprint 停在指纹环境')
+    assert(host.querySelector('[data-pvb-environments]'), 'initialPanel=fingerprint 渲染环境区')
+    assert(host.querySelector('[data-pvb-engines]') === null, 'initialPanel=fingerprint 没有内核区')
+    assert(host.querySelector('[data-pvb-tab="fingerprint"]')?.getAttribute('aria-selected') === 'true', 'initialPanel=fingerprint 的 tab 选中态')
+    await unmount()
+  }
+
   /* ------------------------------------------------------- 指纹环境 */
   console.log('[E] 指纹环境：内核下载、新建、编辑、打开、确认与错误')
   {
@@ -469,7 +520,7 @@ try {
     const envFake = makePrivateBrowserFake(makeSnapshot())
     for (const name of ['createEnvironment', 'updateEnvironment', 'renewFingerprint', 'clearEnvironment', 'removeEnvironment', 'launchEnvironment', 'installEngine', 'cancelInstall', 'removeEngine', 'close', 'retryCleanup']) envFake[name] = async (...args) => { calls.push([name, ...args]) }
     api.privateBrowser = envFake
-    await mount(); await settle()
+    await mount({ initialPanel: 'fingerprint' }); await settle()
     const section = () => host.querySelector('[data-pvb-environments]')
     const row = () => host.querySelector('[data-pvb-env="e1"]')
     const last = () => calls.at(-1)

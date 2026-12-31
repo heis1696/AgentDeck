@@ -2,11 +2,11 @@
 // 契约里刻意没有网址：网址不进命令行、不进日志、不进 IPC，用户在浏览器窗口里自己输入。
 
 /** fingerprint 只用于指纹环境，不出现在临时窗口的内核列表里 */
-export type PrivateEngineId = 'ungoogled' | 'edge' | 'chrome' | 'brave' | 'fingerprint'
-export type PrivateManagedEngineId = 'ungoogled' | 'fingerprint'
+export type ExternalEngineId = 'ungoogled' | 'edge' | 'chrome' | 'brave' | 'fingerprint'
+export type ExternalManagedEngineId = 'ungoogled' | 'fingerprint'
 
-export interface PrivateEngine {
-  id: PrivateEngineId
+export interface ExternalEngine {
+  id: ExternalEngineId
   name: string
   /** managed = AgentDeck 下载并校验的内核；local = 本机已安装的浏览器 */
   kind: 'managed' | 'local'
@@ -15,26 +15,26 @@ export interface PrivateEngine {
 }
 
 /** system = 跟随系统代理；direct = 强制直连；custom = 指定代理，失败时不回退直连 */
-export type PrivateProxy =
+export type ExternalProxy =
   | { mode: 'system' }
   | { mode: 'direct' }
   | { mode: 'custom'; server: string }
 
-export interface PrivateLaunchInput {
-  engineId: PrivateEngineId
-  proxy: PrivateProxy
+export interface IncognitoLaunchInput {
+  engineId: ExternalEngineId
+  proxy: ExternalProxy
 }
 
 /** closed = 指纹环境已关闭，数据按设置保留；clean = 会话目录已确认不存在；residue = 删除未完成，可重试；failed = 没能启动（目录已清理） */
-export type PrivateSessionState = 'starting' | 'running' | 'cleaning' | 'closed' | 'clean' | 'residue' | 'failed'
+export type ExternalSessionState = 'starting' | 'running' | 'cleaning' | 'closed' | 'clean' | 'residue' | 'failed'
 
-export interface PrivateSession {
+export interface ExternalSession {
   id: string
-  engineId: PrivateEngineId
+  engineId: ExternalEngineId
   engineName: string
   engineVersion?: string
-  proxyMode: PrivateProxy['mode']
-  state: PrivateSessionState
+  proxyMode: ExternalProxy['mode']
+  state: ExternalSessionState
   startedAt: number
   endedAt?: number
   /** state=residue 时剩余的文件数 */
@@ -62,22 +62,22 @@ export const FINGERPRINT_LANGUAGES = [
   'zh-CN', 'zh-TW', 'en-US', 'en-GB', 'ja-JP', 'ko-KR', 'de-DE', 'fr-FR', 'es-ES', 'it-IT', 'pt-BR', 'ru-RU', 'vi-VN', 'th-TH', 'id-ID'
 ] as const
 export type FingerprintLanguage = (typeof FINGERPRINT_LANGUAGES)[number]
-export const PRIVATE_ENVIRONMENTS_MAX = 50
-export const PRIVATE_ENVIRONMENT_NAME_MAX = 40
+export const FINGERPRINT_ENVIRONMENTS_MAX = 50
+export const FINGERPRINT_ENVIRONMENT_NAME_MAX = 40
 
-export interface PrivateEnvironmentInput {
+export interface FingerprintEnvironmentInput {
   name: string
   brand: FingerprintBrand
   /** IANA 时区名；null = 与本机相同 */
   timezone: string | null
   /** null = 与本机相同 */
   language: FingerprintLanguage | null
-  proxy: PrivateProxy
+  proxy: ExternalProxy
   /** true = 关闭后保留 Cookie 和登录状态；false = 关闭即清除 */
   keepData: boolean
 }
 
-export interface PrivateEnvironment extends PrivateEnvironmentInput {
+export interface FingerprintEnvironment extends FingerprintEnvironmentInput {
   /** 同时是数据目录名和会话 id */
   id: string
   /** 指纹种子：同一个值得到同一套指纹 */
@@ -86,47 +86,47 @@ export interface PrivateEnvironment extends PrivateEnvironmentInput {
   lastOpenedAt?: number
 }
 
-export interface PrivateEnvironmentView extends PrivateEnvironment {
+export interface FingerprintEnvironmentView extends FingerprintEnvironment {
   /** 本机存有这个环境的浏览数据 */
   hasData: boolean
   /** 本次运行中最近一次打开的状态 */
-  session?: PrivateSession
+  session?: ExternalSession
 }
 
-export interface PrivateBrowserSnapshot {
+export interface ExternalBrowserSnapshot {
   /** 当前系统是否支持本功能（首版仅 Windows） */
   supported: boolean
-  engines: PrivateEngine[]
+  engines: ExternalEngine[]
   managed: ManagedEngineStatus
   /** 指纹环境专用内核 */
   fingerprint: ManagedEngineStatus
-  environments: PrivateEnvironmentView[]
+  environments: FingerprintEnvironmentView[]
   /** 环境列表读不出来时的说明；此时不能新建或修改，已有数据不会被清除 */
   environmentsError?: string
   /** 临时窗口，不含指纹环境。仅保留在内存中，应用重启即清空；新的在前 */
-  sessions: PrivateSession[]
+  sessions: ExternalSession[]
   /** 上次异常退出遗留的会话：已清掉的数量与尚未清掉的数量 */
   recovery?: { removed: number; remaining: number }
 }
 
-export interface PrivateBrowserApi {
-  getState: () => Promise<PrivateBrowserSnapshot>
-  launch: (input: PrivateLaunchInput) => Promise<PrivateSession>
+export interface ExternalBrowserApi {
+  getState: () => Promise<ExternalBrowserSnapshot>
+  launch: (input: IncognitoLaunchInput) => Promise<ExternalSession>
   /** 临时窗口与指纹环境通用 */
   close: (id: string) => Promise<void>
   retryCleanup: (id: string) => Promise<void>
   /** 受理后立即返回，进度走 onUpdated */
-  installEngine: (id: PrivateManagedEngineId) => Promise<void>
-  cancelInstall: (id: PrivateManagedEngineId) => Promise<void>
-  removeEngine: (id: PrivateManagedEngineId) => Promise<void>
-  createEnvironment: (input: PrivateEnvironmentInput) => Promise<PrivateEnvironment>
+  installEngine: (id: ExternalManagedEngineId) => Promise<void>
+  cancelInstall: (id: ExternalManagedEngineId) => Promise<void>
+  removeEngine: (id: ExternalManagedEngineId) => Promise<void>
+  createEnvironment: (input: FingerprintEnvironmentInput) => Promise<FingerprintEnvironment>
   /** 环境开着时拒绝；从保留改为关闭即清除时会先清掉已有数据 */
-  updateEnvironment: (id: string, input: PrivateEnvironmentInput) => Promise<void>
+  updateEnvironment: (id: string, input: FingerprintEnvironmentInput) => Promise<void>
   /** 换一套指纹，不影响已保存的数据 */
   renewFingerprint: (id: string) => Promise<void>
   clearEnvironment: (id: string) => Promise<void>
   /** 连同数据一起删除 */
   removeEnvironment: (id: string) => Promise<void>
-  launchEnvironment: (id: string) => Promise<PrivateSession>
-  onUpdated: (cb: (snapshot: PrivateBrowserSnapshot) => void) => () => void
+  launchEnvironment: (id: string) => Promise<ExternalSession>
+  onUpdated: (cb: (snapshot: ExternalBrowserSnapshot) => void) => () => void
 }

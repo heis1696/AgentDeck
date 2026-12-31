@@ -15,7 +15,7 @@ if (process.platform !== 'win32') { console.log('SKIP 仅 Windows'); process.exi
 const outfile = path.join(root, 'out', 'smoke-private-environments.mjs')
 await build({
   stdin: {
-    contents: ['launch', 'input', 'environments', 'sessions', 'service', 'managed-engine'].map((name) => `export * from './src/main/private-browser/${name}'`).join('\n') + "\nexport { registerPrivateBrowserIpc } from './src/main/ipc/private-browser'",
+    contents: ['launch', 'input', 'environments', 'sessions', 'service', 'managed-engine'].map((name) => `export * from './src/main/browser/external/${name}'`).join('\n') + "\nexport { registerPrivateBrowserIpc } from './src/main/ipc/private-browser'",
     resolveDir: root, loader: 'ts'
   },
   outfile, bundle: true, platform: 'node', format: 'esm', target: 'node18', external: ['electron'],
@@ -38,12 +38,12 @@ const input = (patch = {}) => ({ name: '环境', brand: 'chrome', timezone: null
 
 function testInput() {
   console.log('入参')
-  const parsed = m.parseEnvironmentInput({ ...input({ name: '  甲  ', timezone: 'America/New_York', language: 'en-US' }), seed: 1, id: 'x' })
+  const parsed = m.parseFingerprintEnvironmentInput({ ...input({ name: '  甲  ', timezone: 'America/New_York', language: 'en-US' }), seed: 1, id: 'x' })
   assert.deepEqual(parsed, input({ name: '甲', timezone: 'America/New_York', language: 'en-US' }))
   for (const bad of [null, {}, { name: ' ' }, { name: 'a\nb' }, { name: 'x'.repeat(41) }, { brand: 'opera' }, { timezone: 'Mars/X' }, { timezone: '+08:00' },
     { timezone: 'UTC --no-sandbox' }, { timezone: undefined }, { language: 'xx-YY' }, { language: 'en-US --x' }, { keepData: 'yes' },
     { proxy: { mode: 'custom', server: 'http://u:p@h:1' } }]) {
-    assert.throws(() => m.parseEnvironmentInput(bad && Object.keys(bad).length ? { ...input(), ...bad } : bad), /./, JSON.stringify(bad))
+    assert.throws(() => m.parseFingerprintEnvironmentInput(bad && Object.keys(bad).length ? { ...input(), ...bad } : bad), /./, JSON.stringify(bad))
   }
   assert.throws(() => m.parseManagedEngineId('edge'))
   ok('多余字段丢弃，注入、偏移时区、账号密码代理均拒绝')
@@ -210,7 +210,7 @@ async function testSweep() {
   const old = new Date(Date.now() - 3600_000)
   fs.writeFileSync(path.join(baseDir, 'environments.json'), '{broken')
   fs.utimesSync(path.join(dir, id), old, old)
-  const service = new m.PrivateBrowserService({ baseDir, broadcast() {} })
+  const service = new m.ExternalBrowserService({ baseDir, broadcast() {} })
   cleanups.push(() => service.dispose())
   const snapshot = await service.snapshot()
   assert(snapshot.environmentsError && !snapshot.environments.length)
@@ -223,7 +223,7 @@ async function testSweep() {
 async function testService() {
   console.log('服务：设置与数据的先后、并发、退出、调用来源')
   const baseDir = path.join(tmp, 'svc')
-  const make = () => { const value = new m.PrivateBrowserService({ baseDir, broadcast() {} }); cleanups.push(() => value.dispose()); return value }
+  const make = () => { const value = new m.ExternalBrowserService({ baseDir, broadcast() {} }); cleanups.push(() => value.dispose()); return value }
   let service = make()
   const profile = (env) => path.join(baseDir, 'environments', env.id, 'profile')
   const fill = (env) => { fs.mkdirSync(profile(env), { recursive: true }); fs.writeFileSync(path.join(profile(env), 'f'), 'x') }
@@ -292,7 +292,7 @@ async function testReal(kernel) {
   }).listen(0, '127.0.0.1')
   await new Promise((resolve) => server.once('listening', resolve))
   cleanups.push(() => { server.close(); server.closeAllConnections() })
-  const service = new m.PrivateBrowserService({ baseDir, broadcast() {} })
+  const service = new m.ExternalBrowserService({ baseDir, broadcast() {} })
   cleanups.push(() => service.dispose())
   assert.equal((await service.snapshot()).fingerprint.state, 'ready')
   const url = `http://localhost:${server.address().port}/`

@@ -44,8 +44,8 @@ import { TriageBar } from './ui/TriageBar'
 import { ConsultConfirmBar } from './ui/ConsultConfirmBar'
 import { BorrowConfirmBar } from './ui/BorrowConfirmBar'
 import { Palette, type PaletteCommand } from './ui/Palette'
-import { BrowserPage, BrowserRailButton } from './components/private-tabs/BrowserPage'
-import { usePrivateTabsConnection } from './components/private-tabs/private-tabs-store'
+import { BrowserPage, BrowserRailButton } from './components/browser/BrowserPage'
+import { useEmbeddedBrowserConnection } from './components/browser/embedded/embedded-store'
 import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
@@ -169,7 +169,7 @@ export function App() {
   useEffect(() => subscribeAppNavigate((target) => {
     if ((UI_VIEWS as readonly string[]).includes(target)) ui.navigate(target as UiView)
   }), [])
-  usePrivateTabsConnection('panel')
+  useEmbeddedBrowserConnection('panel')
   const [contextTick, setContextTick] = useState(0)
   const [workspaceDir, setWorkspaceDir] = useState(() => localStorage.getItem('agentdeck:workspace-dir') ?? '')
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
