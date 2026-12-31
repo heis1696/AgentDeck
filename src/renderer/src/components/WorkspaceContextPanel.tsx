@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, BookMarked, Crown, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowRight, BookMarked, Crown, EyeOff, FolderOpen, Globe, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
 import {
   workspaceMemoryDelete,
   workspaceMemoryList,
@@ -162,6 +162,7 @@ export function WorkspaceContextPanel({
   const [memDraft, setMemDraft] = useState<MemoryDraft | null>(null)
 
   // ---- 开发规则状态 ----
+  const [rulesLoaded, setRulesLoaded] = useState(false)
   const [rulesError, setRulesError] = useState<string | null>(null)
   const [globalRules, setGlobalRules] = useState<WorkspaceRuleEntry[]>([])
   const [workspaceRules, setWorkspaceRules] = useState<WorkspaceRuleEntry[]>([])
@@ -187,6 +188,7 @@ export function WorkspaceContextPanel({
         setMutedGlobalIds([])
       } else {
         if (rulesRes.workspaceRoot) setWorkspaceRoot(rulesRes.workspaceRoot)
+        setRulesLoaded(true)
         setGlobalRules(rulesRes.globalRules)
         onGlobalCountChange?.(rulesRes.globalRules.filter((rule) => rule.enabled).length)
         setWorkspaceRules(rulesRes.workspaceRules)
@@ -226,6 +228,7 @@ export function WorkspaceContextPanel({
     let cancelled = false
     void workspaceRulesList(hasDir ? dir : undefined).then((result) => {
       if (cancelled || !result.ok) return
+      setRulesLoaded(true)
       setGlobalRules(result.globalRules)
       setWorkspaceRules(result.workspaceRules)
       setMutedGlobalIds(result.mutedGlobalIds)
@@ -255,6 +258,11 @@ export function WorkspaceContextPanel({
   const staleCount = useMemo(
     () => entries.filter((e) => e.freshness.state !== 'fresh').length,
     [entries]
+  )
+
+  const activeGlobalCount = useMemo(
+    () => globalRules.filter((rule) => rule.enabled).length,
+    [globalRules]
   )
 
   const mutedSet = useMemo(() => new Set(mutedGlobalIds), [mutedGlobalIds])
@@ -665,8 +673,22 @@ export function WorkspaceContextPanel({
         </header>
       )}
 
-      <div className="wm-tabs" role={scopeMode === 'global' ? undefined : 'tablist'} aria-label={scopeMode === 'global' ? undefined : '工作区规则与记忆切换'}>
-        {scopeMode === 'global' ? <strong>全局默认规则</strong> : <>
+      <div
+        className={scopeMode === 'global' ? 'wm-tabs is-global-header' : 'wm-tabs'}
+        role={scopeMode === 'global' ? undefined : 'tablist'}
+        aria-label={scopeMode === 'global' ? undefined : '工作区规则与记忆切换'}
+      >
+        {scopeMode === 'global' ? (
+          <div className="wm-global-head">
+            <div className="wm-global-title">
+              <Globe size={15} aria-hidden="true" />
+              <strong>全局默认规则</strong>
+              {rulesLoaded && <span className="ws-hub-default-tag">{activeGlobalCount} 条生效</span>}
+              {rulesLoaded && <span className="wm-tab-count">{globalRules.length}/{WORKSPACE_RULES_MAX_GLOBAL}</span>}
+            </div>
+            <p className="wm-global-desc">对所有工作区默认生效；单个项目若不需要某条规则，可在「项目工作区」中单独屏蔽。</p>
+          </div>
+        ) : <>
         <button
           type="button"
           role="tab"
@@ -887,10 +909,12 @@ export function WorkspaceContextPanel({
                     <button type="button" className="btn" onClick={onManageGlobal}>前往「全局规则」页签管理 <ArrowRight size={13} aria-hidden="true" /></button>
                   </details>
                 ) : <section className="wm-section">
-                  <div className="wm-section-head">
-                    <strong>全局默认规则（跨项目生效）</strong>
-                    <span>{globalRules.length}/{WORKSPACE_RULES_MAX_GLOBAL} 条</span>
-                  </div>
+                  {scopeMode !== 'global' && (
+                    <div className="wm-section-head">
+                      <strong>全局默认规则（跨项目生效）</strong>
+                      <span>{globalRules.length}/{WORKSPACE_RULES_MAX_GLOBAL} 条</span>
+                    </div>
+                  )}
                   {globalRules.length === 0 ? (
                     <div className="wm-empty is-compact">暂无全局规则。可把「不准加依赖 / 不重构无关代码 / 必须跑测试」设成全局规则，避免每个项目重复录入。</div>
                   ) : (

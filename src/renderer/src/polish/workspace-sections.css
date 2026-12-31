@@ -52,14 +52,18 @@
 .ws-section-panel[hidden],
 .ws-global-section[hidden] { display: none; }
 
-/* 全局规则页签：列表独立滚动，页签头与工具条不随长列表卷走 */
+/* 全局规则页签：随页面主滚区自然展开全部规则，不设内层截断外壳与嵌套滚动条 */
 .ws-global-section .wm-body {
-  max-height: min(56vh, 560px);
+  overflow: visible;
+  padding: 12px 16px;
+}
+.ws-global-section .wm-rules-bar {
+  padding: 8px 16px;
 }
 
 /* ---- 工作区页质感统一：目录项、仓库信息卡、规则与记忆页签 ----
    只改描边、圆角与状态反馈；限定在 .workspaces-page 内，抽屉外壳不受影响。 */
-.workspaces-page :is(.ws-section-tabs, .ws-hub-rail, .ws-hub-repo, .wm-panel, .ws-global-section) {
+.workspaces-page :is(.ws-section-tabs, .ws-hub-rail, .ws-hub-repo, .wm-panel) {
   border-color: var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--card-shadow);

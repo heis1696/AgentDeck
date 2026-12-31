@@ -225,14 +225,6 @@ export function WorkspacesView({
           className="ws-global-section"
           hidden={section !== 'global'}
         >
-          <div className="ws-global-section-head">
-            <div className="ws-global-section-title">
-              <Globe size={16} aria-hidden="true" />
-              <strong>全局默认规则</strong>
-              {globalCount !== null && <span className="ws-hub-default-tag">{globalCount} 条生效</span>}
-            </div>
-            <p>对所有工作区默认生效，无需进入单个项目配置；若某项目不需要某条规则，可在「项目工作区」页签对应项目中单独屏蔽。</p>
-          </div>
           <WorkspaceContextPanel
             dir=""
             tab="rules"

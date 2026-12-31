@@ -13,7 +13,7 @@
  *                               5. 项目侧语义不变：目录切换/移除/取消默认回调、
  *                                  项目规则启停与全局规则单项目屏蔽回调照旧；
  *                               6. 键盘左右方向键在页签间移动焦点并激活（roving tabindex）。
- *   workspace-sections.css —— 静态断言：隐藏分区 display:none 撤出布局、全局列表独立滚动（max-height）。
+ *   workspace-sections.css —— 静态断言：隐藏分区 display:none 撤出布局、全局列表自然展开不设 max-height 截断、无外层双壳。
  *
  * 运行：node scripts/smoke-ui-workspace-sections.mjs
  * 注意：独立脚本，需领队注册进 package.json（smoke:all:serial / smoke:ui 链）后才进自动选测。
@@ -168,6 +168,7 @@ ok(byText('#ws-section-panel-project .ws-hub-empty p', '当前默认不分配工
 await click(tabGlobal(), '全局规则页签')
 ok(panelGlobal()?.hidden === false && panelProject()?.hidden === true, '点击页签后切换到全局分区')
 ok(all('#ws-section-panel-global .wm-card').length === 3, '全局列表渲染全部 3 条规则卡')
+ok(all('#ws-section-panel-global .wm-section-head').length === 0, '全局页签不重复渲染内层「全局默认规则」二级头')
 ok(byText('#ws-section-panel-global button', '新建规则'), '无目录时全局 CRUD 入口（新建规则）可用')
 await click(tabProject(), '回到项目工作区页签')
 
@@ -243,10 +244,14 @@ ok(tabGlobal()?.getAttribute('aria-selected') === 'true', 'End 键直达最后�
 await pressKey(tabGlobal(), 'Home')
 ok(tabProject()?.getAttribute('aria-selected') === 'true', 'Home 键回到第一个页签')
 
-section('S8 workspace-sections.css：隐藏撤出布局 + 全局列表独立滚动')
+section('S8 workspace-sections.css / foundation.css：隐藏撤出布局 + 全局列表无外层双壳且自然展开不截断')
 const css = fs.readFileSync(path.join(root, 'src/renderer/src/polish/workspace-sections.css'), 'utf8')
+const foundationCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/foundation.css'), 'utf8')
+const globalSectionRule = foundationCss.match(/\.ws-global-section\s*\{[^}]*\}/)?.[0] ?? ''
 ok(css.includes('.ws-section-panel[hidden]') && css.includes('.ws-global-section[hidden]') && css.includes('display: none'), '隐藏分区 display:none 撤出布局与无障碍树')
-ok(/\.ws-global-section \.wm-body\s*\{[^}]*max-height/.test(css), '全局列表容器限高（独立滚动，头部工具条不卷走）')
+ok(/\.ws-global-section \.wm-body\s*\{[^}]*overflow:\s*visible/.test(css), '全局列表主体 overflow: visible（由页面主滚区统一滚动）')
+ok(!/\.ws-global-section[^{]*\.wm-body\s*\{[^}]*max-height/.test(css), '全局列表主体不设 max-height 截断')
+ok(!/\b(?:border|padding|background)\s*:/.test(globalSectionRule) && !/:is\([^)]*\.ws-global-section[^)]*\)/.test(css), 'ws-global-section 不再叠外层卡片壳（无重复边框/内边距/阴影）')
 ok(!/#[0-9a-fA-F]{3,8}\b/.test(css.replace(/\/\*[\s\S]*?\*\//g, '')), '未写硬编码色值（走 tokens 令牌）')
 
 console.log(failures ? `\n✗ ${failures} 项断言失败` : '\n✓ 工作区双页签交互冒烟全部通过')
