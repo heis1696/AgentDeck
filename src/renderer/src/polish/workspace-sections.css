@@ -61,15 +61,15 @@
   padding: 8px 16px;
 }
 
-/* ---- 工作区页质感统一：目录项、仓库信息卡、规则与记忆页签 ----
+/* ---- 工作区页质感统一：目录选择器、仓库信息卡、规则与记忆页签 ----
    只改描边、圆角与状态反馈；限定在 .workspaces-page 内，抽屉外壳不受影响。 */
-.workspaces-page :is(.ws-section-tabs, .ws-hub-rail, .ws-hub-repo, .wm-panel) {
+.workspaces-page :is(.ws-section-tabs, .ws-hub-repo, .wm-panel) {
   border-color: var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--card-shadow);
 }
 /* 内层容器圆角小于外层 */
-.workspaces-page :is(.workspace-git-card, .ws-hub-item, .ws-hub-item-btn, .ws-section-tab, .wm-tab, .wm-card) {
+.workspaces-page :is(.workspace-git-card, .ws-picker-trigger, .ws-hub-item, .ws-hub-item-btn, .ws-picker-action, .ws-section-tab, .wm-tab, .wm-card) {
   border-radius: var(--radius-sm);
 }
 .workspaces-page :is(.workspace-git-card, .wm-card) { border-color: var(--border); }

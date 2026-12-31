@@ -10,10 +10,11 @@
  *                               3. 项目面板「前往『全局规则』页签管理」入口直接切页签（不再滚动页面）；
  *                               4. 页签往返：项目侧 rules/memory 上下文保留（App 受控 tab 语义）、
  *                                  两侧草稿编辑器保留（脏编辑保护）；
- *                               5. 项目侧语义不变：目录切换/移除/取消默认回调、
+ *                               5. 项目侧目录改为位于顶部页签与规则/记忆面板之间的下拉选择器（无左侧独立列）：
+ *                                  展开/切换/移除/取消默认、Escape 与外点关闭、键盘导航、
  *                                  项目规则启停与全局规则单项目屏蔽回调照旧；
  *                               6. 键盘左右方向键在页签间移动焦点并激活（roving tabindex）。
- *   workspace-sections.css —— 静态断言：隐藏分区 display:none 撤出布局、全局列表自然展开不设 max-height 截断、无外层双壳。
+ *   workspace-sections.css / foundation.css —— 静态断言：隐藏分区 display:none 撤出布局、单列无左侧目录栏、全局列表自然展开不设 max-height 截断、无外层双壳。
  *
  * 运行：node scripts/smoke-ui-workspace-sections.mjs
  * 注意：独立脚本，需领队注册进 package.json（smoke:all:serial / smoke:ui 链）后才进自动选测。
@@ -146,11 +147,15 @@ const tabProject = () => document.getElementById('ws-section-tab-project')
 const tabGlobal = () => document.getElementById('ws-section-tab-global')
 const fieldInput = (scope, label) => all('.wm-editor label', scope).find((el) => el.textContent.includes(label))?.querySelector('input, textarea')
 
+const pickerTrigger = () => panelProject()?.querySelector('.ws-picker-trigger')
+const pickerMenu = () => document.getElementById('ws-picker-menu')
+const tabsBar = () => document.querySelector('.ws-section-tabs')
+
 await renderHost()
 await settle()
 
-section('S1 默认结构：项目页签默认激活，全局页签带生效条数徽标')
-ok(document.querySelector('.ws-section-tabs')?.getAttribute('role') === 'tablist', '顶部渲染 role=tablist 分区页签')
+section('S1 默认结构：项目页签默认激活，全局页签带生效条数徽标，目录为页签与记忆面板之间的下拉框')
+ok(tabsBar()?.getAttribute('role') === 'tablist', '顶部渲染 role=tablist 分区页签')
 ok(all('.ws-section-tabs [role="tab"]').length === 2, '恰好两个分区页签（项目工作区 / 全局规则）')
 ok(tabProject()?.getAttribute('aria-selected') === 'true', '默认激活「项目工作区」页签')
 ok(tabGlobal()?.getAttribute('aria-selected') === 'false', '「全局规则」页签默认未激活')
@@ -158,12 +163,23 @@ ok(panelProject()?.hidden === false && panelGlobal()?.hidden === true, '初始�
 ok(tabProject()?.tabIndex === 0 && tabGlobal()?.tabIndex === -1, 'roving tabindex：激活页签可 Tab 聚焦，未激活移出 Tab 序')
 ok(tabGlobal()?.querySelector('.ws-section-tab-count')?.textContent === '2', '全局页签徽标=生效条数 2（3 条全局规则中 1 条停用不计入）')
 ok(byText('#ws-section-panel-global .ws-hub-default-tag', '2 条生效'), '全局分区头仍标注「2 条生效」')
-ok(all('#ws-section-panel-project .wm-card').length >= 1, '项目分区渲染出规则卡（面板未受页签拆分影响）')
+ok(document.querySelector('.ws-hub-rail') === null, '已移除左侧独立工作区目录列（无 .ws-hub-rail）')
+const triggerNode = pickerTrigger()
+const panelNode = panelProject()?.querySelector('.wm-panel')
+ok(Boolean(triggerNode) && triggerNode.getAttribute('aria-expanded') === 'false' && pickerMenu() === null, '工作区目录收敛为下拉框，默认收起')
+ok(
+  Boolean(tabsBar() && triggerNode && panelNode)
+    && Boolean(tabsBar().compareDocumentPosition(triggerNode) & window.Node.DOCUMENT_POSITION_FOLLOWING)
+    && Boolean(triggerNode.compareDocumentPosition(panelNode) & window.Node.DOCUMENT_POSITION_FOLLOWING),
+  '工作区下拉框位于顶部「项目工作区 / 全局规则」页签与下方规则/记忆面板之间'
+)
+ok(all('#ws-section-panel-project .wm-card').length >= 1, '项目分区渲染出规则卡（面板未受布局调整影响）')
 
-section('S2 无当前目录也可直接进入全局页签')
+section('S2 无当前目录也可直接进入全局页签，且项目页下拉框仍可选目录')
 hostState.dir = ''
 await renderHost()
 await settle()
+ok(pickerTrigger()?.textContent?.includes('不分配工作区'), '无目录时下拉框显示「不分配工作区」')
 ok(byText('#ws-section-panel-project .ws-hub-empty p', '当前默认不分配工作区'), '无目录时项目分区显示空态引导')
 await click(tabGlobal(), '全局规则页签')
 ok(panelGlobal()?.hidden === false && panelProject()?.hidden === true, '点击页签后切换到全局分区')
@@ -210,12 +226,26 @@ ok(all('#ws-section-panel-project .ws-inherited-rules .wm-card').length === 3, '
 await click(byText('#ws-section-panel-project .ws-inherited-rules button', '前往「全局规则」页签管理'), '管理全局入口')
 ok(panelGlobal()?.hidden === false && panelProject()?.hidden === true, '入口点击后切换到全局页签（不再滚动页面）')
 
-section('S6 项目侧语义不变：目录切换/移除/取消默认/规则 CRUD/单项目屏蔽')
+section('S6 项目侧目录下拉框与规则 CRUD：展开/切换/移除/Escape/外点关闭/取消默认/单项目屏蔽')
 await click(tabProject(), '回到项目页签')
-await click(byText('#ws-section-panel-project .ws-hub-item-btn', 'sandbox-repo'), '点击左侧另一目录')
+await click(pickerTrigger(), '展开工作区目录下拉框')
+ok(pickerTrigger()?.getAttribute('aria-expanded') === 'true' && Boolean(pickerMenu()), '点击触发器展开目录列表下拉框')
+await click(byText('#ws-picker-menu .ws-hub-item-btn', 'sandbox-repo'), '在下拉框选择另一目录')
 ok(calls.choose.at(-1) === OTHER_DIR, 'onChoose 收到目录切换回调')
-await click(panelProject()?.querySelector('.ws-hub-remove'), '移除按钮')
+ok(pickerMenu() === null && pickerTrigger()?.getAttribute('aria-expanded') === 'false', '选择目录后自动收起下拉框')
+await click(pickerTrigger(), '再次展开目录下拉框')
+await click(pickerMenu()?.querySelector('.ws-hub-remove'), '下拉框内移除按钮')
 ok(calls.remove.at(-1) === OTHER_DIR, 'onRemoveRecent 收到移除回调')
+ok(Boolean(pickerMenu()), '移除目录后下拉框保持展开便于连续清理')
+await pressKey(document, 'Escape')
+ok(pickerMenu() === null && pickerTrigger()?.getAttribute('aria-expanded') === 'false', 'Escape 关闭目录下拉框')
+pickerTrigger()?.focus()
+await pressKey(pickerTrigger(), 'ArrowDown')
+ok(Boolean(pickerMenu()), '触发器聚焦时按 ArrowDown 展开目录下拉框')
+await act(async () => {
+  document.body.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }))
+})
+ok(pickerMenu() === null, '点击外部区域收起目录下拉框')
 await click(byText('#ws-section-panel-project button', '取消默认'), '取消默认')
 ok(calls.choose.at(-1) === '', '取消默认回调 onChoose(\'\')')
 const changedBefore = calls.changed
@@ -244,10 +274,14 @@ ok(tabGlobal()?.getAttribute('aria-selected') === 'true', 'End 键直达最后�
 await pressKey(tabGlobal(), 'Home')
 ok(tabProject()?.getAttribute('aria-selected') === 'true', 'Home 键回到第一个页签')
 
-section('S8 workspace-sections.css / foundation.css：隐藏撤出布局 + 全局列表无外层双壳且自然展开不截断')
+section('S8 workspace-sections.css / foundation.css：单列无左侧目录栏 + 隐藏撤出布局 + 全局列表无外层双壳且自然展开不截断')
 const css = fs.readFileSync(path.join(root, 'src/renderer/src/polish/workspace-sections.css'), 'utf8')
 const foundationCss = fs.readFileSync(path.join(root, 'src/renderer/src/polish/foundation.css'), 'utf8')
+const wsHubRule = foundationCss.match(/\.ws-hub\s*\{[^}]*\}/)?.[0] ?? ''
 const globalSectionRule = foundationCss.match(/\.ws-global-section\s*\{[^}]*\}/)?.[0] ?? ''
+ok(!/grid-template-columns/.test(wsHubRule), '.ws-hub 不再使用双列 grid 布局')
+ok(!foundationCss.includes('.ws-hub-rail') && !css.includes('.ws-hub-rail'), '已清理左侧目录列 .ws-hub-rail 样式')
+ok(foundationCss.includes('.ws-picker-trigger') && foundationCss.includes('.ws-picker-menu'), 'foundation.css 包含工作区下拉选择器样式')
 ok(css.includes('.ws-section-panel[hidden]') && css.includes('.ws-global-section[hidden]') && css.includes('display: none'), '隐藏分区 display:none 撤出布局与无障碍树')
 ok(/\.ws-global-section \.wm-body\s*\{[^}]*overflow:\s*visible/.test(css), '全局列表主体 overflow: visible（由页面主滚区统一滚动）')
 ok(!/\.ws-global-section[^{]*\.wm-body\s*\{[^}]*max-height/.test(css), '全局列表主体不设 max-height 截断')
