@@ -13,6 +13,7 @@ import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 import { createOpencodeServerBackend, findUnconfirmedOpencodeAbort, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
+import { guardProcess } from '../platform/process-guard'
 
 interface SidecarState {
   url: string
@@ -283,6 +284,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     const child = spawn(resolved.command, [...resolved.prefixArgs, 'serve', '--port', String(port), '--hostname', '127.0.0.1', '--pure'], {
       cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
     })
+    guardProcess(child, 'opencode')
     child.stdout?.on('data', () => {})
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1000) })

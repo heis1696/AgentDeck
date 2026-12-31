@@ -134,6 +134,7 @@ export const MAX_CONSULT_ROUNDS = 2
 import { classifyFailure } from './failure'
 import { canTransition } from '../shared/taskflow'
 import { Scheduler } from './scheduler'
+import { isMemoryTight } from './platform/process-guard'
 import { PermissionBroker, type PermissionScope } from './permission-broker'
 import type { PermissionDecision, PermissionReply, PublishedPermission } from '../shared/permission-protocol'
 import { TaskFinalizer } from './task-finalizer'
@@ -770,7 +771,8 @@ export class TaskRunner {
       (taskId) => this.trackMap(this.activeRunsMap, taskId, this.run(taskId).catch((error) => {
         console.error('[Scheduler] Task launch failed', error)
       })),
-      (agentId) => this.getTeam?.().find((agent) => agent.id === agentId)?.maxConcurrentTasks
+      (agentId) => this.getTeam?.().find((agent) => agent.id === agentId)?.maxConcurrentTasks,
+      isMemoryTight
     )
     // 协作执行模块：端口按需现取，attach* 晚于构造注入的服务与处理器一律调用时读取
     this.investigationTracking = new InvestigationTracking({

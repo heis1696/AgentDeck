@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { isJsonObject, killProcessTree, sameExecutablePath, type JsonValue, type KillProcessResult } from './cli-common'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
+import { guardProcess } from '../platform/process-guard'
 
 export interface ZcodeWireMessage {
   id?: number | string
@@ -40,6 +41,7 @@ export class ZcodeConnection {
     // provider 配置路径等按次覆盖（zcodeProviderRuntimeEnv）：必须在 ELECTRON_RUN_AS_NODE 处理之后并入
     Object.assign(env, extraEnv)
     this.child = spawn(nodePath, [zcodePath, 'app-server', '--stdio'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    guardProcess(this.child, cwd)
     this.child.stdout!.on('error', () => {})
     this.child.stdout!.setEncoding('utf8')
     this.child.stdout!.on('data', (chunk: string) => {

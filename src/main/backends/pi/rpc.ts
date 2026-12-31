@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { isJsonObject, jsonString, killProcessTree, type KillProcessResult } from '../cli-common'
 import { PIPE_DRAIN_MS, watchRpcExit } from '../rpc-drain'
 import { piExecEnv } from './locator'
+import { guardProcess } from '../../platform/process-guard'
 
 export const HANDSHAKE_TIMEOUT_MS = 30_000
 export const STATS_TIMEOUT_MS = 2_000
@@ -57,6 +58,7 @@ export class PiRpcConnection {
       throw new Error(`启动 pi 失败: ${msg}`)
     }
     this.child = child
+    guardProcess(child, cwd)
     this.child.stdin?.on('error', (error) => {
       if (this.exitedResolved || this.draining || this.stdinError) return
       this.stdinError = error

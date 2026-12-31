@@ -378,6 +378,14 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 ---
 
+### 进程守护与运行记录（Windows）
+
+- `src/main/platform/process-guard.ts` 把每个后端 CLI 的进程树放进独立的 Job Object：单进程上限为物理内存的 1/2（至少 6 GB），整树 3/4（至少 10 GB）。超限只让该进程分配失败，不直接结束 CLI。
+- 作业由常驻的 PowerShell 辅助进程创建，句柄复制进宿主进程：辅助进程意外退出不影响任务；宿主一退出（含崩溃），内核按 `KILL_ON_JOB_CLOSE` 清理整树，包括脱离父进程的后代。新增后端启动 CLI 后必须调用 `guardProcess(child, cwd)`。
+- 已知边界：CLI 先启动、后入组。辅助进程就绪后间隔为毫秒级；它冷启动的约 1 秒内启动的 CLI 会连同已有后代一起补录，但父进程已退出的后代可能漏掉。辅助进程不可用时任务照常运行，只是没有保护。
+- 系统可提交内存不足（低于上限的 10%，最多 4 GB）时调度器暂停放行新任务；没有任务在跑时照常放行，避免一直不派单。
+- `src/main/run-journal.ts` 用 `run-state.json` 判断上次是否正常退出，异常退出、超限、内存告急和崩溃写入 `diagnostics.jsonl`。
+
 ## 6. 已知限制
 
 - dsh 工具活动不上 ACP 协议（committed assistant 消息有流式；纯工具长跑静默期靠固定回合预算兜底），也不能当领队

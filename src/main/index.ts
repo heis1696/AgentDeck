@@ -75,6 +75,7 @@ import { createCollabTaskWiring } from './index/collab-services'
 import { createIssueOpsWiring } from './index/issue-ops'
 import { startWorktreeMaintenanceLoop } from './index/worktree-maintenance-loop'
 import { createHotUpdater } from './index/hot-updater'
+import { startResourceGuard } from './index/resource-guard'
 import { createKnownWorkspaces } from './index/known-workspaces'
 import { createGitWorkbenchService } from './index/git-workbench'
 
@@ -453,14 +454,14 @@ function taskDeleted(id: string) {
 /** 主进程初始化（原 whenReady 体；单实例锁重试环拿锁晚于 ready 时可直接调用） */
 let initStarted = false
 const initMain = async (): Promise<void> => {
-  // 幂等闸：单实例锁重试环（拿锁晚于 ready 时直接调用）与 whenReady 回调可能先后触发，
-  // 双初始化会双建窗口/双注册 IPC（handler 二次注册即抛）——实测表现为"白+深两个主题窗口"
+  // 幂等闸：单实例锁重试环与 whenReady 可能先后触发，双初始化会双建窗口、重复注册 IPC 而抛错
   if (initStarted) return
   initStarted = true
   // Windows 通知身份：不设置时打包版 Notification 静默失效（后台任务完成不弹 toast）
   app.setAppUserModelId('ai.agentdeck.desktop')
   // 外网请求（订阅 OAuth/配额、API 预设、LLM 客户端、热更拉取）走 Chromium 网络栈以自动遵循系统代理/PAC
   registerElectronNetFetch((input, init) => net.fetch(input, init))
+  startResourceGuard({ onRelieved: () => runner?.pumpScheduler() })
   settings = loadSettings()
   // 共享目录解析集中在主进程：settings.sharedDir 非空用之，否则 home 默认；首次启动即初始化 README + skills/
   const resolveSharedDir = () => {

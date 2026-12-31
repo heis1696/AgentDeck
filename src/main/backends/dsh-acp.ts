@@ -33,6 +33,7 @@ import { prepareLegacyAcpConfig } from './dsh-acp-legacy'
 import { resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
 import { dshAutoCompactThreshold, readDshSessionSnapshotAsync, type DshSessionSnapshot } from './dsh-session-reader'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
+import { guardProcess } from '../platform/process-guard'
 
 export interface DshAcpBin {
   node: string
@@ -301,6 +302,7 @@ class AcpConnection {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     })
+    guardProcess(this.child, cwd)
     this.child.stdout!.setEncoding('utf8')
     this.child.stdout!.on('data', (chunk: string) => this.consume(chunk))
     this.child.stdout!.once('end', () => { if (this.buffer) this.consume('\n') })

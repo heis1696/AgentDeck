@@ -1,3 +1,4 @@
+import { guardProcess } from '../platform/process-guard'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { cliExecutionEnv, isJsonObject, jsonObject, killProcessTree, type JsonObject } from './cli-common'
 import { resolveCli } from './cli-locator'
@@ -94,6 +95,7 @@ export async function requestCodexPrediction(input: CodexPredictionInput): Promi
     child = spawn(cli.command, [
       ...cli.prefixArgs, 'app-server', '-c', 'features.prediction_preserve_parent_tools=false'
     ], { cwd: input.workdir, env: cliExecutionEnv(cli.command), windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe' })
+    guardProcess(child, input.workdir)
   } catch {
     return { status: 'failed' }
   }

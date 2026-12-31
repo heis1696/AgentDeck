@@ -14,6 +14,8 @@ import { TaskRunner } from './runner'
 import type { MonitorManager } from './execution/monitor'
 import type { AgentBackend } from './backends/types'
 import type { IssueRelayChannels } from './issue-relay'
+import { startProcessGuard } from './platform/process-guard'
+import { appendDiagnostic } from './run-journal'
 
 type SidecarAgent = { id: string; name: string; backend: string; role?: string; systemPrompt?: string; subordinates?: string[]; model?: string; presetId?: string; thinking?: AgentThinking; color?: string }
 
@@ -108,6 +110,12 @@ export class SidecarRuntime {
       notify: () => {},
       onTaskEvent: (taskId, event) => this.goalController?.onTaskEvent(taskId, event)
     })
+    // 追问、压缩等命令不经过 start()，因此在构造时登记；首个 CLI 启动时才拉起辅助进程
+    startProcessGuard({
+      onLimit: (hit) => appendDiagnostic(userDataDir, 'memory-limit', { host: 'sidecar', ...hit }),
+      onPressure: (tight) => { if (!tight) this.runner.pumpScheduler() },
+      onError: (message) => appendDiagnostic(userDataDir, 'guard-error', { host: 'sidecar', message })
+    }, { lazy: true })
     this.runner.attachTeam(() => this.agents)
     this.runner.attachTaskService(this.taskService)
     // 家族临时备注挂接（sidecar 没有会议控制器：脑内会议查表不挂，会议成员家族经任务记录回溯）

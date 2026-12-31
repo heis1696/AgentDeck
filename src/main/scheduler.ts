@@ -42,7 +42,9 @@ export class Scheduler {
     private readonly listTasks: () => Task[],
     private readonly limits: () => SchedulerLimits,
     private readonly run: (taskId: string) => Promise<void>,
-    private readonly agentLimit: (agentId: string) => number | undefined = () => undefined
+    private readonly agentLimit: (agentId: string) => number | undefined = () => undefined,
+    /** 系统内存告急：有任务在跑时不再放行新任务；空闲时照常放行，避免读数偏高导致永远不派单 */
+    private readonly paused: () => boolean = () => false
   ) {}
 
   enqueue() {
@@ -99,7 +101,7 @@ export class Scheduler {
       const launchAvailable = (queue: Task[], worker: boolean, limit: number) => {
         while ((worker ? this.runningWorkers : this.runningNormal) < Math.max(1, limit)) {
           const index = queue.findIndex((task) => this.canLaunchTask(task, tasks) && this.canRunAgent(task.agentId))
-          if (index < 0) break
+          if (index < 0 || (this.runningNormal + this.runningWorkers > 0 && this.paused())) break
           this.launch(queue.splice(index, 1)[0], worker)
         }
       }

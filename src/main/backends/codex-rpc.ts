@@ -3,6 +3,7 @@ import { cliExecutionEnv, isJsonObject, jsonObject, killProcessTree, type JsonOb
 import type { ResolvedCli } from './cli-locator'
 import { watchRpcExit } from './rpc-drain'
 import type { TurnDelivery } from './types'
+import { guardProcess } from '../platform/process-guard'
 
 export const CODEX_RPC_MAX_FRAME_BYTES = 2 * 1024 * 1024
 export const CODEX_RPC_MAX_IN_FLIGHT = 16
@@ -62,6 +63,7 @@ export class CodexRpcConnection {
       detached: process.platform !== 'win32'
     })
     const child = this.child
+    guardProcess(child, opts.cwd)
     child.stdin.on('error', () => {
       if (!this.wireSignal.aborted) this.fail('Codex RPC 写入失败')
     })

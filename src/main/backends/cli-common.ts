@@ -10,6 +10,7 @@ import { openTurnSettleMonitor, type TurnSettleController } from '../execution/t
 import type { MonitorClock, MonitorIdentity, MonitorManager } from '../execution/monitor'
 import type { TurnMonitorController, TurnMonitorRequest } from './types'
 import { watchRpcExit } from './rpc-drain'
+import { guardProcess } from '../platform/process-guard'
 
 export type JsonPrimitive = string | number | boolean | null
 /** Parsed JSON is intentionally unknown at the transport boundary; adapters validate fields. */
@@ -203,6 +204,7 @@ export function runCliJsonl(opts: {
       stdio: [opts.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsHide: true
     })
+    guardProcess(child, opts.cwd)
   } catch (error) {
     // Windows 的 ENAMETOOLONG 等是 spawn 同步抛出（不走 error 事件）：折算成已退出的
     // stub runner，错误统一走 exited 通道——调用方的 onSpawn/onLaunch 与清理照常成立，
