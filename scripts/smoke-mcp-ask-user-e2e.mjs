@@ -12,7 +12,11 @@ async function bundle(src, name) {
   await build({ entryPoints: [path.join(root, src)], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], logLevel: 'silent' })
   return import(pathToFileURL(outfile).href)
 }
-const [{ TaskStore }, { TaskRunner }] = await Promise.all([bundle('src/main/store.ts', 'store.cjs'), bundle('src/main/runner.ts', 'runner.cjs')])
+const [{ TaskStore }, { TaskRunner }, { requeueForFreshRun }] = await Promise.all([
+  bundle('src/main/store.ts', 'store.cjs'),
+  bundle('src/main/runner.ts', 'runner.cjs'),
+  bundle('src/main/task-lifecycle.ts', 'task-lifecycle.cjs')
+])
 const store = new TaskStore(fs.mkdtempSync(path.join(os.tmpdir(), 'ask-user-e2e-')))
 const questions = [
   { question: '选择颜色', options: [{ label: '红色' }, { label: '蓝色', recommended: true }] },
@@ -41,6 +45,11 @@ const backend = {
       return { sessionId: 'role-probe', turnScoped: true, async send() {}, async stop() {}, async close() {} }
     }
     assert(hasTool)
+    if (prompt.includes('fresh-run-without-question')) {
+      const text = 'fresh reply'
+      queueMicrotask(() => { events.onEvent({ ts: Date.now(), kind: 'final', text }, turn); events.onTurnEnd({ ok: true, response: text }, turn) })
+      return { sessionId: 'fresh-session', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+    }
     let r = await rpc(mcpEndpoint, 'tools/call', { name: 'agentdeck_ask_user', arguments: { questions: [{ question: 'bad', options: [] }] } })
     assert.equal(r.isError, true)
     const badPayload = JSON.parse(r.content[0].text)
@@ -116,5 +125,24 @@ for (const props of [
   const completed = await waitDone(probe.id)
   assert.equal(completed.status, 'done', completed.error)
 }
+const rerun = store.create({ title: 'fresh requeue', prompt: 'ask', workdir: '', backend: 'askfake' })
+runner.enqueue(rerun)
+const beforeRerun = await waitDone(rerun.id)
+assert.equal(beforeRerun.status, 'done', beforeRerun.error)
+assert.equal(beforeRerun.pendingQuestion?.status, 'pending')
+const waitingForAnswer = event => event.kind === 'status' && event.text?.includes('等待选择提交后继续')
+const oldEvents = store.readEvents(rerun.id)
+assert(oldEvents.some(waitingForAnswer))
+store.update(rerun.id, { prompt: 'fresh-run-without-question' })
+const requeued = await requeueForFreshRun({ store, runner }, rerun.id, 'start')
+assert.equal(requeued.ok, true, requeued.error)
+runner.enqueue(requeued.task)
+const fresh = await waitDone(rerun.id)
+assert.equal(fresh.status, 'done', fresh.error)
+const freshEvents = store.readEvents(rerun.id, oldEvents.at(-1).seq)
+assert(freshEvents.some(event => event.kind === 'final' && event.text === 'fresh reply'))
+assert.equal(freshEvents.some(waitingForAnswer), false, 'fresh reply must not announce a wait for the old question')
+assert.equal(fresh.pendingQuestion, undefined)
+
 await runner.shutdown()
 console.log('✅ MCP ASK USER E2E PASSED')

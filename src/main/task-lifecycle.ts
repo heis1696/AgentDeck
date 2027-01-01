@@ -37,6 +37,7 @@ const FRESH_RUN_RESET = {
   executionOwner: undefined,
   relayConclusion: undefined,
   backgroundWait: undefined,
+  pendingQuestion: undefined,
   suspended: undefined,
   contextUsage: undefined,
   contextHistory: undefined

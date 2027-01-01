@@ -141,6 +141,42 @@ try {
   assert.equal(task().contextUsage, undefined)
   assert.equal(task().runId, undefined)
 
+  console.log('[fresh requeue] old questions clear on start and park only after admission')
+  for (const mode of ['start', 'park']) {
+    const pendingQuestion = {
+      questionId: `question-${mode}`, status: 'pending', createdAt: Date.now(),
+      questions: [{ question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }]
+    }
+    const previous = store.create({ title: `requeue ${mode}`, prompt: 'test', workdir: scratch, backend: 'pi' })
+    store.update(previous.id, { status: 'done', pendingQuestion, deliveryTransferToTaskId: 'transfer-target' })
+    const runner = { closeSession: async () => assert.fail('rejected requeue must not close a session') }
+    const held = await requeueForFreshRun({ store, runner }, previous.id, mode)
+    assert.equal(held.ok, false, 'transferred execution cannot be requeued')
+    assert.deepEqual(store.get(previous.id).pendingQuestion, pendingQuestion)
+
+    store.update(previous.id, { deliveryTransferToTaskId: undefined, runId: 'previous-run' })
+    const racingStore = {
+      get: id => store.get(id),
+      updateIf: (id, expected, patch) => {
+        store.update(id, { runId: 'replacement-run' })
+        return store.updateIf(id, expected, patch)
+      }
+    }
+    const stale = await requeueForFreshRun({ store: racingStore, runner }, previous.id, mode)
+    assert.equal(stale.ok, false, 'a replaced run must reject the conditional update')
+    assert.deepEqual(store.get(previous.id).pendingQuestion, pendingQuestion)
+
+    runner.closeSession = async id => {
+      const queued = store.get(id)
+      assert.equal(queued.status, 'queued')
+      assert.equal(queued.pendingQuestion, undefined, `${mode} must clear the question before closing the old session`)
+    }
+    const fresh = await requeueForFreshRun({ store, runner }, previous.id, mode)
+    assert.equal(fresh.ok, true, fresh.error)
+    assert.equal(fresh.task.parked, mode === 'park' ? true : undefined)
+    assert.equal(fresh.task.pendingQuestion, undefined)
+  }
+
   console.log('[context history] rendered chart, accessible disclosure, unknown limits and task switch')
   const render = value => renderToStaticMarkup(createElement(ContextHistory, { task: value }))
   assert.equal(render(waitingForSample), '')

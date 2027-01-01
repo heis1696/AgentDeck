@@ -981,6 +981,67 @@ const renderTail = (events, status = 'done', props = {}) => render(createElement
   onFollowLatest: () => {}, onNavigate: idx => tailCalls.push(idx),
   onRewind: () => {}, logRef: { current: null }, onScroll: () => {}, ...props
 }))
+// 排序不依赖外层折叠。普通 status 留在原轮，tool 打开无正文尾轮。
+const orderedEvents = [
+  { seq: 1, ts: NOW, kind: 'user', text: '排序测试' },
+  { seq: 2, ts: NOW, kind: 'tool', text: '检查' },
+  { seq: 3, ts: NOW, kind: 'final', text: '排序报告' },
+  { seq: 4, ts: NOW, kind: 'status', text: '补充收尾' },
+  { seq: 5, ts: NOW, kind: 'tool', text: '尾轮检查' }
+]
+for (const patch of [
+  { status: 'running' }, { status: 'queued' }, { status: 'failed' }, { status: 'cancelled' },
+  { status: 'done', pendingQuestion: { status: 'pending' } },
+  { status: 'done', backgroundWait: wait() }
+]) {
+  for (const size of [4, 5]) {
+    await renderTail(orderedEvents.slice(0, size), patch.status, { task: { id: 'ordering', backend: 'codex', ...patch } })
+    const answer = host.querySelector('.bubble.agent.is-final')
+    assert.ok(answer && answer.textContent.includes('排序报告'))
+    assert.equal(host.textContent.split('排序报告').length, 2, '正文只展示一次')
+    const logs = [...host.querySelectorAll('.worklog')]
+    assert.equal(logs.length, size - 2, '平铺时保留全部工作段')
+    assert.ok(logs.every(log => log.compareDocumentPosition(answer) & window.Node.DOCUMENT_POSITION_FOLLOWING),
+      `${patch.status} 下 ${size} 个事件的收尾工作应全部排在正文前`)
+    if (patch.status === 'running') assert.ok(logs.at(-1).open, '运行中尾段实时可见')
+    const expected = patch.pendingQuestion ? '待回答' : patch.backgroundWait ? '等待后台任务'
+      : { failed: '失败', cancelled: '已取消' }[patch.status]
+    if (expected) assert.equal([...host.querySelectorAll('.turn-state')].at(-1).textContent, expected)
+  }
+}
+await renderTail(orderedEvents)
+assert.ok(host.querySelector('.turn-process-fold:not([open]) + .is-final'), '完成后自动合并')
+const reconciledTail = [
+  ...orderedEvents.slice(0, 4),
+  { ...timelineEvents.find(event => event.data?.reconciled), seq: 5 },
+  { ...orderedEvents[4], seq: 6 }
+]
+await renderTail(reconciledTail)
+assert.ok(host.querySelector('.turn-process-fold + .is-final'), '回合外记录不能切掉同请求无正文尾轮')
+assert.equal(host.querySelectorAll('.monitor-detached-strip').length, 1)
+assert.ok(!host.querySelector('.turn .monitor-detached-strip'), '对账横幅保持独立')
+await click(host.querySelector('.turn-process-fold summary'))
+assert.equal(host.querySelectorAll('.turn-process-fold .worklog').length, 3)
+assert.ok(host.querySelector('#turn-1 .worklog'), '保留尾轮定位')
+await renderTail([...reconciledTail, { seq: 7, ts: NOW, kind: 'user', text: '新请求' }, { ...orderedEvents[4], seq: 8 }])
+assert.ok(host.querySelector('#turn-0 + .monitor-detached-strip + #turn-2 .worklog'), '横幅和新用户输入之后的工作仍独立')
+await unmount()
+await renderTail([...orderedEvents.slice(0, 4), { seq: 5, ts: NOW, kind: 'usage', data: { outputTokens: 27 } },
+  { ...orderedEvents[4], seq: 6 }], 'running')
+assert.equal(host.querySelectorAll('.bubble-usage').length, 1)
+assert.match(host.querySelector('#turn-1 .is-final .bubble-usage').textContent, /27 tokens/)
+await click(host.querySelector('.chat-search-trigger'))
+const movedInput = host.querySelector('.chat-search-bar input')
+await act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(movedInput, '排序报告')
+  movedInput.dispatchEvent(new window.Event('input', { bubbles: true }))
+})
+await act(async () => movedInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+assert.ok(host.querySelector('#turn-1 .is-final[data-search-focus]'), '搜索原回合定位到移到尾轮的回复')
+await unmount()
+await renderTail([...orderedEvents, { seq: 6, ts: NOW, kind: 'text', text: '继续工作' }], 'running')
+assert.ok(host.querySelector('#turn-0 .is-final') && host.querySelector('#turn-1 .streaming'), '新正文开始时上一轮回复归位，流式正文留在当前轮')
+await unmount()
 for (const status of ['running', 'queued', 'failed', 'cancelled']) {
   await renderTail(tailEvents, status)
   assert.ok(host.querySelector('.turn-process-fold') === null, "host.querySelector('.turn-process-fold') 应为 null")
@@ -1030,18 +1091,25 @@ assert.equal(host.querySelectorAll('.turn').length, 2)
 assert.match(host.querySelector('#turn-2').textContent, /新工作/)
 assert.doesNotMatch(host.querySelector('#turn-0').textContent, /新工作/)
 
-// 切换到新请求后仍按旧请求终态判断，不把失败的历史记录当成成功。
+// 追问后保持已经合并的历史，非正常关闭必须明确标记，不能误报成功。
 const priorSpanEvents = [
   { ...tailEvents[0], data: { requestSpan: { id: 'rsp_old', opened: true } } },
   ...tailEvents.slice(1),
   { seq: 17, ts: NOW, kind: 'user', text: '新请求', data: { requestSpan: { id: 'rsp_new', opened: true } } }
 ]
-for (const closeState of ['incomplete', 'cancelled', 'settled']) {
+await renderTail(tailEvents, 'done', { task: { id: 'prior', status: 'done', backend: 'codex' } })
+const priorFold = host.querySelector('#turn-0 .turn-process-fold')
+assert.ok(priorFold && !priorFold.open)
+for (const [closeState, label] of Object.entries({ incomplete: '未完成', cancelled: '已取消', superseded: '已中断', settled: '已完成' })) {
   const spans = [{ id: 'rsp_old', segmentId: 'seg_old', origin: 'create', openedAt: NOW - 30_000, closedAt: NOW, closeState }]
   await renderTail(priorSpanEvents, 'running', {
     task: { id: 'prior', status: 'running', backend: 'codex', dispatchLedger: { v: 1, spans, records: [] } }
   })
-  assert.equal(Boolean(host.querySelector('#turn-0 .turn-process-fold')), closeState === 'settled')
+  assert.ok(host.querySelector('#turn-0 .turn-process-fold') === priorFold && !priorFold.open)
+  assert.equal(host.querySelector('#turn-0 .turn-state').textContent, label)
+  assert.equal(Boolean(host.querySelector('#turn-0 .turn-state.is-done')), closeState === 'settled')
+  assert.equal(Boolean(host.querySelector('#turn-0 [aria-label="已完成"]')), closeState === 'settled')
+  assert.ok(priorFold.nextElementSibling.matches('.is-final'))
   assert.match(host.querySelector('#turn-4').textContent, /新请求/)
 }
 
