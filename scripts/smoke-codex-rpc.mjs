@@ -37,6 +37,7 @@ await build({
     'export * from "./src/main/backends/codex"',
     'export * from "./src/main/backends/codex/models"',
     'export * from "./src/main/backends/codex/approvals"',
+    'export { codexRpcContextUsage } from "./src/main/backends/codex/compact"',
     'export * from "./src/main/backends/codex-rpc"',
     'export { parseCodexSessionLines } from "./src/main/backends/codex-session-reader"',
     'export * from "./src/main/subscriptions/provider-quota"',
@@ -192,6 +193,7 @@ async function controlled() {
   const before = rows().length
   const starting = start('early', h, {
     model: 'default', thinking: 'low', systemPrompt: 'offline developer instructions',
+    autoCompact: { mode: 'on', threshold: 73, tokenLimit: 120_000 },
     mcpEndpoint: { serverName: 'agentdeck', url: 'https://agentdeck.example.test/fake', token: 'fixture-mcp' },
     extraMcpServers: [{ name: 'extra', transport: { type: 'http', url: 'https://extra.example.test/fake',
       headers: { Authorization: 'Bearer fixture-extra' } } }]
@@ -215,7 +217,9 @@ async function controlled() {
   assert.ok(launch.args.every(arg => !arg.includes('fixture-mcp') && !arg.includes('fixture-extra')))
   assert.equal(calls('thread/start', before)[0].params.approvalPolicy, 'on-request')
   assert.equal(calls('thread/start', before)[0].params.sandbox, 'read-only')
-  assert.equal(calls('thread/start', before)[0].params.config.model_reasoning_effort, 'low')
+  assert.deepEqual(calls('thread/start', before)[0].params.config, {
+    model_reasoning_effort: 'low', model_post_turn_compact_threshold_percent: 73, model_auto_compact_token_limit: 120_000
+  })
   assert.equal(h.turns[0].result.response, '回合 😀 early')
 
   const replacing = session.send('replace', stamp(2))
@@ -335,7 +339,9 @@ const compactedUsage = {
 async function controlledCompaction() {
   setMode('compact-live')
   const h = approvalsHarness()
+  const launched = rows().length
   const session = track(await start('context-monitor', h))
+  assert.equal(Object.hasOwn(calls('thread/start', launched)[0].params, 'config'), false)
   assert.deepEqual(h.usage, [
     { patch: { usedTokens: 315, inputTokens: 300, cacheReadTokens: 100, outputTokens: 15, reasoningTokens: 4,
       maxTokens: 32_000, maxTokensSource: 'provider' }, stamp: stamp(1) },
@@ -426,12 +432,50 @@ function rolloutCompaction() {
   for (const lines of [[compacted], [event], [compacted, event], [event, compacted]]) {
     assert.deepEqual(parse(...lines), { compactions: 1 })
   }
-  assert.deepEqual(parse(compacted, event, legacyUsage, event, compacted), { ...compactedUsage, compactions: 2 })
+  assert.deepEqual(parse(compacted, event, legacyUsage, event, compacted), { compactions: 2 })
   assert.deepEqual(parse(compacted, { type: 'response_item', payload: { type: 'message' } }, event), { compactions: 2 })
   assert.deepEqual(parse({ type: 'token_usage_record', payload: usage },
     { type: 'item_completed', payload: { item: { type: 'contextCompaction' } } },
-    { type: 'item_completed', item: { type: 'contextCompaction' } }), { ...compactedUsage, compactions: 2 })
+    { type: 'item_completed', item: { type: 'contextCompaction' } }), { compactions: 2 })
+  const item = { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'ContextCompaction' } } }
+  const estimate = { input_tokens: 0, output_tokens: 0, total_tokens: 85 }
+  assert.deepEqual(parse(legacyUsage, compacted, { type: 'turn_context', payload: { model: 'default' } },
+    { type: 'world_state' }, { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: estimate } } }, item), { compactions: 1 })
+  assert.equal(api.codexRpcContextUsage({ tokenUsage: { total: { totalTokens: 5_000 } } }), undefined)
+  assert.equal(api.codexRpcContextUsage({ tokenUsage: { last: estimate } }), undefined)
   console.log('✓ legacy rollout marker deduplication and newer token and item records')
+}
+
+async function compactConfigOverrides() {
+  setMode('controlled')
+  const h = approvalsHarness()
+  const resumeFrom = rows().length
+  const resumed = track(await start('controlled resume with post-turn compaction disabled', h, {
+    resumeSessionId: 'rpc-thread', autoCompact: { mode: 'off' }
+  }))
+  assert.deepEqual(calls('thread/resume', resumeFrom)[0].params.config, { model_post_turn_compact_threshold_percent: 0 })
+  assert.deepEqual(h.usage, [{ patch: { clearAutoCompactThreshold: true }, stamp: stamp(1) }])
+  await resumed.close()
+
+  setMode('exec-regression')
+  const execFrom = rows().length
+  const session = track(await start('exec percent only', approvalsHarness(), {
+    codexControlled: false, autoCompact: { mode: 'on', threshold: 100 }, systemPrompt: 'fixture exec instructions'
+  }))
+  await session.send('exec keeps post-turn threshold on resume', stamp(2))
+  track(await start('exec percent and token limit', approvalsHarness(), {
+    codexControlled: false, autoCompact: { mode: 'on', threshold: 1, tokenLimit: 9_999 }
+  }))
+  track(await start('exec off', approvalsHarness(), { codexControlled: false, autoCompact: { mode: 'off' } }))
+  const launches = rows().slice(execFrom).filter(row => row.args)
+  const overrides = args => args.filter((arg, index) => index > 0 && args[index - 1] === '-c')
+  assert.deepEqual(launches.map(row => overrides(row.args)), [
+    ['developer_instructions="fixture exec instructions"', 'model_post_turn_compact_threshold_percent=100'],
+    ['developer_instructions="fixture exec instructions"', 'model_post_turn_compact_threshold_percent=100'],
+    ['model_post_turn_compact_threshold_percent=1', 'model_auto_compact_token_limit=9999'],
+    ['model_post_turn_compact_threshold_percent=0']
+  ])
+  console.log('✓ native Codex compaction config on controlled start/resume and exec start/resume')
 }
 
 async function execRegression() {
@@ -466,6 +510,7 @@ try {
   await controlledCompaction()
   await offlineCompaction()
   rolloutCompaction()
+  await compactConfigOverrides()
   await limitsAndFailures()
   await execRegression()
 } finally {

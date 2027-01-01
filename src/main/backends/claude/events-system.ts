@@ -27,6 +27,10 @@ function handleCompactBoundary(ctx: ClaudeTurnContext, j: JsonObject): void {
   const trigger = jsonString(meta.trigger).trim().toLowerCase()
   const text = trigger === 'manual' ? '✦ Claude 已手动压缩会话上下文' : '✦ Claude 已自动压缩会话上下文'
   settlement.emit({ kind: 'status', text })
+  // 压缩前的 assistant 快照作废；新占用等下一条主会话请求采样
+  usage.lastAssistantContext = undefined
+  usage.segmentStepIds.clear()
+  usage.segmentCompacted = true
   config.events.onContextUsage?.({ compactEvent: true, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
 }
 
@@ -273,6 +277,9 @@ function handleTaskNotification(ctx: ClaudeTurnContext, j: JsonObject): void {
 }
 
 export function handleClaudeSystemEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+  // 子代理自身的 init / 压缩帧不代表主会话；后台任务帧照常处理
+  const sidechain = j.parent_tool_use_id != null && j.parent_tool_use_id !== ''
+  if (sidechain && (j.subtype === 'init' || j.subtype === 'status' || j.subtype === 'compact_boundary')) return
   if (j.subtype === 'init') handleSystemInit(ctx, j)
   else if (j.subtype === 'status') handleSystemStatus(ctx, j)
   else if (j.subtype === 'compact_boundary') handleCompactBoundary(ctx, j)

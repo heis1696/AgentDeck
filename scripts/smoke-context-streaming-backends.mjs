@@ -67,7 +67,16 @@ process.stdin.on('end', () => {
   const stdin = chunks.join('')
   const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
   const logFile = process.env.FAKE_CLAUDE_CTX_LOG
-  if (logFile) fs.appendFileSync(logFile, JSON.stringify({ args, stdin }) + '\\n')
+  const envKeys = ['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT']
+  const env = Object.fromEntries(envKeys.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]]))
+  env.fixtureConnection = process.env.ANTHROPIC_BASE_URL === 'http://fake.invalid' && process.env.ANTHROPIC_AUTH_TOKEN === 'fake-key'
+  if (logFile) fs.appendFileSync(logFile, JSON.stringify({ args, stdin, env }) + '\\n')
+  const framesAt = stdin.indexOf('FRAMES:')
+  if (framesAt >= 0) {
+    for (const frame of JSON.parse(stdin.slice(framesAt + 7))) emit(frame)
+    process.exitCode = 0
+    return
+  }
   if (stdin.trim().indexOf('/compact') === 0) {
     const arg = stdin.trim().slice('/compact'.length).trim()
     if (arg === 'NO_BOUNDARY') {
@@ -342,18 +351,9 @@ try {
       && v357Usage.some((u) => u.usedTokens === 270 && u.outputTokens === 0),
     '2.1.357 两步 assistant usage 实时上报（output_tokens 恒 0 仍按 input+cache 上报）'
   )
-  const v357Patch = v357Usage.find((u) => u.outputTokens === 175)
   ok(
-    !!v357Patch && v357Patch.inputTokens === 270 && v357Patch.cacheReadTokens === 60 && v357Patch.cacheWriteTokens === 10,
-    'result.usage 回填真实 output=175（input/cache 沿用最后一条主会话 assistant）'
-  )
-  ok(
-    v357Patch?.usedTokens === 270 + 175 && v357Patch?.model === 'deepseek-flash[1m]',
-    '回填 usedTokens = 270 + 175，assistant 裸基名未擦掉 init 的 [1m] 后缀'
-  )
-  ok(
-    v357Patch?.reasoningTokens === undefined,
-    '多步回合（num_turns 2）回填不附带跨步求和的 reasoningTokens'
+    !v357Usage.some((u) => u.outputTokens === 175 || u.usedTokens === 445),
+    '多步回合（num_turns 2）不把跨步求和 output=175 加到末步输入上'
   )
   const v357Window = v357Usage.find((u) => u.maxTokensSource === 'provider')
   ok(
@@ -395,6 +395,114 @@ try {
     multiUsage.some((u) => u.maxTokens === 1000000 && u.maxTokensSource === 'provider'),
     '多步回合仍上报 modelUsage 窗口上限'
   )
+
+  // ============================================================
+  console.log('Claude 探针边界：单步回填 / 唯一不匹配窗口 / 压缩边界 / 子代理帧')
+  // ============================================================
+  const init = (model) => ({ type: 'system', subtype: 'init', session_id: 'ses_ctx_frames', model })
+  const step = (id, input, extra = {}) => ({ type: 'assistant', parent_tool_use_id: null, message: { id, model: 'deepseek-flash', content: [], usage: { input_tokens: input, output_tokens: 0 } }, ...extra })
+  const done = (numTurns, extra = {}) => ({ type: 'result', subtype: 'success', is_error: false, result: 'OK', num_turns: numTurns, usage: { input_tokens: 500, output_tokens: 175, output_tokens_details: { thinking_tokens: 60 } }, ...extra })
+  const boundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto' } }
+  const haikuOnly = { modelUsage: { 'claude-haiku-4': { contextWindow: 200000 } } }
+  const runFrames = async (frames, startOpts = {}) => {
+    const usage = []
+    const session = await withTimeout(claude.start({
+      prompt: 'FRAMES:' + JSON.stringify(frames),
+      workdir: tmpRoot,
+      mode: 'yolo',
+      ...startOpts,
+      events: { onEvent: () => {}, onContextUsage: (u) => usage.push(u), onTurnEnd: () => {} }
+    }), 8000, 'Claude 帧脚本回合')
+    await session.close()
+    return usage
+  }
+
+  const single = await runFrames([init('deepseek-flash[1m]'), step('m1', 270), step('m1', 270), done(1)])
+  const singlePatch = single.find((u) => u.outputTokens === 175)
+  ok(
+    singlePatch?.usedTokens === 445 && singlePatch?.reasoningTokens === 60 && singlePatch?.model === 'deepseek-flash[1m]',
+    '单步（同一 message.id 分多帧）仍回填真实输出与思考量，保留 [1m] 后缀'
+  )
+  const twoIds = await runFrames([init('deepseek-flash'), step('m1', 100), step('m2', 200), done(1)])
+  ok(!twoIds.some((u) => u.outputTokens === 175), '两个主会话请求时即使 num_turns=1 也不回填')
+
+  const sole = await runFrames([init('deepseek-flash[1m]'), step('m1', 828000), done(1, haikuOnly)])
+  ok(!sole.some((u) => u.maxTokensSource === 'provider'), '已知活跃模型时唯一但不匹配的 haiku 200k 窗口不被借用（828k/1M）')
+
+  const midCompact = await runFrames([init('deepseek-flash'), step('m1', 190000), boundary, done(1)])
+  const afterBoundary = midCompact.slice(midCompact.findIndex((u) => u.compactEvent === true))
+  ok(
+    afterBoundary.length === 1 && afterBoundary[0].usedTokens === undefined,
+    '压缩边界后无新采样：旧 assistant 快照与 result.usage 都不回写占用'
+  )
+  const earlyCompact = await runFrames([init('deepseek-flash'), boundary, done(1)])
+  ok(!earlyCompact.some((u) => u.usedTokens !== undefined), '压缩过的回合不走 result.usage 聚合兜底')
+  const resampled = await runFrames([init('deepseek-flash'), step('m1', 190000), boundary, step('m2', 40000), done(2)])
+  ok(resampled.filter((u) => u.usedTokens !== undefined).at(-1)?.usedTokens === 40000, '压缩后的新请求正常刷新占用')
+
+  const side = { parent_tool_use_id: 'toolu_sub' }
+  const sidechain = await runFrames([
+    init('deepseek-flash[1m]'),
+    { ...init('claude-haiku-4'), ...side },
+    step('m1', 100),
+    { ...boundary, ...side },
+    { type: 'assistant', parent_tool_use_id: null, message: { model: '<synthetic>', content: [], usage: { input_tokens: 0, output_tokens: 0 } } },
+    done(1, { modelUsage: { 'claude-haiku-4': { contextWindow: 200000 }, 'deepseek-flash[1m]': { contextWindow: 1000000 } } })
+  ])
+  ok(
+    !sidechain.some((u) => u.compactEvent === true || u.model === 'claude-haiku-4' || u.model === '<synthetic>')
+      && sidechain.some((u) => u.maxTokens === 1000000) && sidechain.some((u) => u.usedTokens === 275),
+    '子代理 init/压缩帧与 <synthetic> 帧不污染主会话模型、压缩计数与回填'
+  )
+
+  const staleReceipt = await withTimeout(claude.compactSession({
+    sessionId: 'ses_ctx_stale',
+    workdir: tmpRoot,
+    instructions: 'FRAMES:' + JSON.stringify([init('deepseek-flash[1m]'), step('m1', 828000), { ...boundary, ...side }, boundary, done(1, haikuOnly)])
+  }), 8000, 'Claude 压缩旧快照')
+  ok(
+    staleReceipt.ok === true && staleReceipt.contextUsage?.compactEvent === true
+      && staleReceipt.contextUsage?.usedTokens === undefined && staleReceipt.contextUsage?.inputTokens === undefined
+      && staleReceipt.contextUsage?.maxTokens === undefined,
+    '手动压缩回执不带压缩前占用、result.usage 回填或不匹配窗口'
+  )
+
+  // ============================================================
+  console.log('Claude 自动压缩：仅进程 env 覆盖')
+  // ============================================================
+  const envKeys = ['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT']
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]))
+  for (const k of envKeys) delete process.env[k]
+  const envOf = async (autoCompact) => {
+    const before = readClaudeCalls().length
+    const session = await withTimeout(claude.start({
+      prompt: 'CTX_PLAIN',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      connection: { name: 'fake', baseURL: 'http://fake.invalid', apiKey: 'fake-key' },
+      ...(autoCompact ? { autoCompact } : {}),
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    }), 8000, 'Claude env 回合')
+    await withTimeout(session.send('CTX_PLAIN'), 8000, 'Claude env 续聊')
+    await withTimeout(session.compact(), 8000, 'Claude env 压缩')
+    await session.close()
+    return readClaudeCalls().slice(before).map((call) => call.env)
+  }
+  try {
+    const every = (envs, check) => envs.length === 3 && envs.every(check)
+    const connected = (env) => env.fixtureConnection && env.DISABLE_COMPACT === undefined
+    ok(every(await envOf(), (env) => connected(env) && env.DISABLE_AUTO_COMPACT === undefined && env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE === undefined), '缺省不注入（首回合/续聊/压缩）')
+    ok(every(await envOf({ mode: 'on', threshold: 72 }), (env) => connected(env) && env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE === '72' && env.DISABLE_AUTO_COMPACT === undefined), 'on → CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=72，保留连接 env')
+    ok(every(await envOf({ mode: 'off' }), (env) => connected(env) && env.DISABLE_AUTO_COMPACT === '1' && env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE === undefined), 'off → DISABLE_AUTO_COMPACT=1，不设 DISABLE_COMPACT')
+    process.env.DISABLE_AUTO_COMPACT = '1'
+    ok(every(await envOf({ mode: 'on', threshold: 72 }), (env) => env.DISABLE_AUTO_COMPACT === ''), '显式 on 时子进程内置空继承的 DISABLE_AUTO_COMPACT')
+    ok(process.env.DISABLE_AUTO_COMPACT === '1', '不改主进程环境')
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k]
+      else process.env[k] = savedEnv[k]
+    }
+  }
 
   // ============================================================
   console.log('Antigravity：step_update 多步实时上报 + transcript model 解析')

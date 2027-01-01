@@ -204,6 +204,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     delta('turn_old', 'LATE-turn_old'); telemetry('turn_old'); completed('turn_old', 'text-turn_old')
   }
   if (msg.method === 'session/create') return write({ id: msg.id, result: { session: { sessionId: 's' } } })
+  if (scenario === 'context-usage' && msg.method === 'session/compact') {
+    write({ id: msg.id, result: {} })
+    write({ method: 'state.updated', params: { reason: 'usage_update', patch: { contextUsage: { used: 5000, size: 10000 } } } })
+    const post = msg.params.instructions === 'with-count' ? { truePostCompactTokenCount: 650 } : {}
+    write({ method: 'v4/telemetry/event', params: { kind: 'compaction.terminal', status: 'completed', ...post } })
+    return
+  }
   if (msg.method === 'session/stop') {
     write({ id: msg.id, result: {} })
     delta('turn_A', 'LATE-turn_A'); telemetry('turn_A'); completed('turn_A', 'text-turn_A')
@@ -212,6 +219,28 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   write({ id: msg.id, result: {} })
   if (msg.method !== 'session/send') return
   sends++
+  if (scenario === 'context-usage') {
+    const id = 'ctx-' + sends
+    started(id)
+    const payload = { querySource: 'main_turn', modelRequestSessionType: 'main', contextWindow: 10000, modelId: 'glm-fake' }
+    const report = (usage, fields = {}) => event(id, 'session.updated', { ...payload, ...fields, usage })
+    if (sends <= 2) {
+      report({ outputTokens: 50, totalTokens: 1050 })
+      report({ outputTokens: 50, totalTokens: 1050 })
+      report({ inputTokens: 2, outputTokens: 3 }, { modelRequestSessionType: 'subagent' })
+      report({ inputTokens: 40 }, { stopReason: 'tool_internal' })
+      report({ inputTokens: 60 }, { querySource: 'side_chat' })
+      report({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
+    }
+    const endings = [
+      { modelRequestCount: 7, totalTokens: 22000 }, { modelRequestCount: 7, totalTokens: 22000 },
+      { totalTokens: 22000 }, { modelRequestCount: 0, totalTokens: 600 },
+      { outputTokens: 50, totalTokens: 1100 }, { modelRequestCount: 1, outputTokens: 50, totalTokens: 1100 },
+      { modelRequestCount: 3, totalTokens: 1300 }, { modelRequestCount: '1', totalTokens: 1200 }
+    ]
+    event(id, 'turn.completed', { response: 'context-' + sends, usage: endings[sends - 1] })
+    return
+  }
   if (scenario === 'resume') { stale('turn_old'); return turn('turn_new') }
   if (scenario === 'stop') {
     if (sends === 2) return (started('turn_A'), delta('turn_A', 'partial-A'))
@@ -314,6 +343,40 @@ console.log('[7] 旧 turnId 的后台任务台账更新仍生效，回调回合�
   await wait(100)
   assert(run.ends.length === 1 && run.ends[0].ok && run.ends[0].response === 'text-turn_CB', `回调回合正文收尾 (got ${summary(run.ends)})`)
   await run.session.close()
+}
+
+console.log('[7.1] 上下文单步取样、回合去重和压缩回执...')
+{
+  process.env.FAKE_SCENARIO = 'context-usage'
+  const usage = []
+  const ends = []
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: turnFixture }))
+  const session = await backend.start({
+    prompt: 'usage', workdir, mode: 'yolo', model: 'smoke-fake/glm-fake',
+    events: { onEvent() {}, onTurnEnd(r) { ends.push(r) }, onContextUsage(patch) { usage.push(patch) } }
+  })
+  try {
+    const deadline = Date.now() + 5000
+    while (!ends.length && Date.now() < deadline) await wait(10)
+    assert(ends[0]?.ok && usage.length === 1 && usage[0].usedTokens === 1050 && usage[0].inputTokens === 1000, 'output+total 补出完整占用和总输入，无关、全零与重复帧均被过滤')
+    await session.send('同值新回合')
+    assert(usage.length === 2 && usage[1].usedTokens === 1050, '下一回合的相同单步值重新上报')
+    await session.send('明显累计的旧版 total')
+    await session.send('0 步')
+    assert(usage.length === 2, '拒绝超过已知窗口的未知步数总量和显式 0 步')
+    await session.send('旧版无步数')
+    await session.send('已证实一步')
+    await session.send('多步但低于窗口')
+    await session.send('无效步数')
+    assert(usage.length === 4 && usage[2].usedTokens === 1100 && usage[2].aggregateFallback === true
+      && usage[3].usedTokens === 1100 && !usage[3].aggregateFallback, '旧版正常终态只作标记兜底，明确一步才算单步，多步及无效计数均不采纳')
+    const pending = await session.compact('no-count')
+    const measured = await session.compact('with-count')
+    assert(pending.ok && !pending.contextUsage && usage[4].compactEvent && usage[4].usedTokens === undefined, '没有压缩后计量时回执为空，忽略普通缓存快照')
+    assert(measured.ok && measured.contextUsage?.usedTokens === 650 && usage[5].usedTokens === 650, '终态明确携带压缩后计量时透传')
+  } finally {
+    await session.close()
+  }
 }
 
 // ---- [8] 权限请求的真实归属矩阵（connectionId / 回合通道 / 撤卡 / 单回包 / 不误答） ----

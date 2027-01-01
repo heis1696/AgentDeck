@@ -170,6 +170,7 @@ export interface FollowUpPorts {
   failTask(taskId: string, error: string, claim?: RunClaim): void
   pushTask(taskId: string): void
   acquireFollowUpAgentSlot(task: Task, claim: RunClaim): Promise<(() => void) | undefined>
+  compactBeforeFollowUp?(claim: RunClaim): Promise<unknown> | undefined
   endRun(taskId: string, runId: string): void
   /** 登记进在途回合表 */
   trackTurn<T>(taskId: string, promise: Promise<T>): Promise<T>

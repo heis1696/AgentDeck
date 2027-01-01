@@ -37,7 +37,7 @@ export function createZcodeSession(ctx: ZcodeTurnContext, sessionId: string): Ba
       }
       const result = await waiting
       if (!result.ok) return { ok: false, error: result.error }
-      return { ok: true, ...(context.latestContextUsage ? { contextUsage: context.latestContextUsage } : {}) }
+      return result
     },
     async send(content: string, turnStamp?: BackendTurnStamp, opts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }) {
       // 新回合先立新通道：旧通道连同它的身份一起作废，旧回合的迟到消息带不回新回合

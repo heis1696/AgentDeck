@@ -222,7 +222,7 @@ const MODEL_WINDOW_SUFFIX = /\[\d+[km]\]$/
  * 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
  * 优先级 1：大小写不敏感精确命中 activeModel；
  * 优先级 2：剥离末尾窗口后缀（`[1m]`/`[2m]`）后大小写不敏感基名命中（`glm-5.4` 与 `glm-5.4[1m]` 双向）；
- * 优先级 3：仅当 activeModel 为空或有效条目唯一时兜底首条 —— activeModel 非空且多条目均不匹配（如只剩 subagent 模型）时
+ * 优先级 3：仅当 activeModel 为空且有效条目唯一时取该条 —— activeModel 已知但不匹配时（即使只剩一条 subagent 模型）
  * 返回 null，绝不把其他模型的窗口错归属给当前模型。
  */
 function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
@@ -243,8 +243,7 @@ function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxT
   }
   if (exact) return exact
   if (baseMatch) return baseMatch
-  if (!wanted || entries.length === 1) return entries[0] ? { maxTokens: entries[0].maxTokens, model: entries[0].model } : null
-  return null
+  return !wanted && entries.length === 1 ? entries[0] : null
 }
 
 export function createWorkbuddyBackend(): AgentBackend {
@@ -327,6 +326,10 @@ export function createWorkbuddyBackend(): AgentBackend {
     let sawAssistantUsage = false
     /** 最后一次主会话 assistant 解析出的上下文占用（assistant output_tokens 恒 0 的 CLI 由 result.usage 回填真实输出） */
     let lastAssistantContext: { inputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; outputTokens: number; usedTokens: number } | undefined
+    /** 带 usage 的主会话请求（message.id 去重）：只有恰好一步时 result.usage 才可归属到单步 */
+    const stepIds = new Set<string>()
+    /** 本回合发生过压缩：result.usage 混入压缩前请求，不得回填占用 */
+    let turnCompacted = false
     const turnStartedAt = Date.now()
     let settled = false
     let settle!: (v: { sessionId: string } & BackendTurnResult) => void
@@ -360,6 +363,8 @@ export function createWorkbuddyBackend(): AgentBackend {
         if (!isJsonObject(obj)) return
         const j = obj
         events.onHeartbeat?.() // 进程有任何协议行输出即进展：看门狗续命
+        // 子代理自身的 system 帧（init / 压缩）不代表主会话
+        if (j.type === 'system' && j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
         if (j.type === 'system' && j.subtype === 'init') {
           const initSid = jsonString(j.session_id)
           if (initSid) sessionId = initSid
@@ -387,6 +392,10 @@ export function createWorkbuddyBackend(): AgentBackend {
             kind: 'status',
             text: trigger === 'manual' ? '✦ WorkBuddy 已手动压缩会话上下文' : '✦ WorkBuddy 已自动压缩会话上下文'
           })
+          // 压缩前的 assistant 快照作废；新占用等下一条主会话请求采样
+          lastAssistantContext = undefined
+          stepIds.clear()
+          turnCompacted = true
           events.onContextUsage?.({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
         } else if (j.type === 'assistant') {
           // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
@@ -394,7 +403,7 @@ export function createWorkbuddyBackend(): AgentBackend {
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
           const message = jsonObject(j.message)
           const msgModel = jsonString(message.model).trim()
-          if (msgModel && !(MODEL_WINDOW_SUFFIX.test(activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
+          if (msgModel && msgModel !== '<synthetic>' && !(MODEL_WINDOW_SUFFIX.test(activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
             // init 已报带窗口后缀的模型名（如 glm-5.4[1m]）而 assistant 帧只报裸基名时保留更具体的 activeModel；真正换了基名才更新
             activeModel = msgModel
           }
@@ -402,6 +411,7 @@ export function createWorkbuddyBackend(): AgentBackend {
           if (contextUsage) {
             sawAssistantUsage = true
             lastAssistantContext = contextUsage
+            stepIds.add(jsonString(message.id) || `frame-${stepIds.size}`)
             events.onContextUsage?.({ ...contextUsage, ...(activeModel ? { model: activeModel } : {}) })
           }
           if (!Array.isArray(message.content)) return
@@ -455,20 +465,20 @@ export function createWorkbuddyBackend(): AgentBackend {
           const resultDurationMs = jsonNumber(j.duration_ms)
           const rawUsage = jsonObject(j.usage)
           pushDelegation(response)
-          // Claude 2.1.357 同源缺陷：assistant 帧 output_tokens 恒为 0 时沿用最后一条主会话 assistant 的
-          // input/cache 三项，回填 result.usage 的真实输出补发终值快照；老版本 output 非零时不重复补发。
-          if (sawAssistantUsage && lastAssistantContext && lastAssistantContext.outputTokens === 0) {
+          // Claude 2.1.357 同源缺陷：assistant 帧 output_tokens 恒为 0 时，仅在确为单步（num_turns ≤1、
+          // 只有一个主会话请求、无压缩）时用 result.usage 回填真实输出；多步的 output 是跨步求和。
+          const withinOneTurn = !turnCompacted && (numTurns === undefined || numTurns <= 1)
+          if (withinOneTurn && stepIds.size === 1 && lastAssistantContext && lastAssistantContext.outputTokens === 0) {
             const resultOutput = jsonNumber(rawUsage.output_tokens)
             if (resultOutput !== undefined && resultOutput > 0) {
               const thinking = jsonNumber(jsonObject(rawUsage.output_tokens_details).thinking_tokens)
-              const singleTurn = numTurns === undefined || numTurns <= 1
               events.onContextUsage?.({
                 inputTokens: lastAssistantContext.inputTokens,
                 cacheReadTokens: lastAssistantContext.cacheReadTokens,
                 cacheWriteTokens: lastAssistantContext.cacheWriteTokens,
                 outputTokens: resultOutput,
                 usedTokens: lastAssistantContext.inputTokens + resultOutput,
-                ...(singleTurn && thinking !== undefined && thinking > 0 ? { reasoningTokens: thinking } : {}),
+                ...(thinking !== undefined && thinking > 0 ? { reasoningTokens: thinking } : {}),
                 ...(activeModel ? { model: activeModel } : {})
               })
             }
@@ -484,7 +494,7 @@ export function createWorkbuddyBackend(): AgentBackend {
               ...(providerWindow.model ? { model: providerWindow.model } : {})
             })
           }
-          if (!sawAssistantUsage && (numTurns === undefined || numTurns <= 1)) {
+          if (!sawAssistantUsage && withinOneTurn) {
             const fallbackUsage = anthropicContextUsage(rawUsage)
             if (fallbackUsage) {
               events.onContextUsage?.({ ...fallbackUsage, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
@@ -571,8 +581,20 @@ export function createWorkbuddyBackend(): AgentBackend {
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
+        // 子代理自身的 system 帧不代表主会话
+        if (j.type === 'system' && j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+        if (j.type === 'system' && j.subtype === 'init') {
+          const initModel = jsonString(j.model).trim()
+          if (initModel) activeModel = initModel
+          return
+        }
         if (j.type === 'system' && j.subtype === 'compact_boundary') {
           compacted = true
+          // 压缩前采到的占用作废，不能随回执带回
+          if (latestUsage) {
+            const { usedTokens, inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningTokens, aggregateFallback, ...kept } = latestUsage
+            latestUsage = kept
+          }
           report({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
           return
         }
@@ -588,11 +610,13 @@ export function createWorkbuddyBackend(): AgentBackend {
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
           const message = jsonObject(j.message)
           const msgModel = jsonString(message.model).trim()
-          if (msgModel) activeModel = msgModel
+          if (msgModel && msgModel !== '<synthetic>' && !(MODEL_WINDOW_SUFFIX.test(activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
+            activeModel = msgModel
+          }
           const usage = anthropicContextUsage(message.usage)
           if (usage) {
             sawAssistantUsage = true
-            report({ ...usage, ...(msgModel ? { model: msgModel } : {}) })
+            report({ ...usage, ...(activeModel ? { model: activeModel } : {}) })
           }
           return
         }
@@ -603,9 +627,10 @@ export function createWorkbuddyBackend(): AgentBackend {
             if (!activeModel && window.model) activeModel = window.model
             report({ maxTokens: window.maxTokens, maxTokensSource: 'provider', ...(window.model ? { model: window.model } : {}) })
           }
-          // 多步回合的 result.usage 是跨步求和会虚高 N 倍：仅单步（或缺失 num_turns）时兜底，并标记 aggregateFallback
+          // 多步回合的 result.usage 是跨步求和会虚高 N 倍：仅单步（或缺失 num_turns）时兜底，并标记 aggregateFallback；
+          // 压缩过的 result.usage 描述的是压缩请求本身，不能当压缩后占用
           const compactNumTurns = jsonNumber(j.num_turns)
-          if (!sawAssistantUsage && (compactNumTurns === undefined || compactNumTurns <= 1)) {
+          if (!compacted && !sawAssistantUsage && (compactNumTurns === undefined || compactNumTurns <= 1)) {
             const fallback = anthropicContextUsage(j.usage)
             if (fallback) report({ ...fallback, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
           }

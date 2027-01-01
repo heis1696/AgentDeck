@@ -51,6 +51,7 @@ export function createPiExecuteTurn(ctx: PiSessionContext): PiExecuteTurn {
         lastAssistantText: '',
         sawAssistantMessageEnd: false,
         sawContextUsage: false,
+        previousContextTokens: ctx.scope.lastContextTokens,
         sawAgentEnd: false,
         stopRequested: false,
         timedOut: false,

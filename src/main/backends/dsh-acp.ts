@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isAutoCompactRule, type AutoCompactRule } from '../../shared/auto-compact'
 import type { TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionDecision, PermissionOption } from '../../shared/permission-protocol'
 import type { PermissionRequest } from '../../shared/contracts'
@@ -30,8 +31,9 @@ import {
   resolveDshAcpModelOption, resolveDshAcpReasoningEffort, sanitizeDshSystemPrompt, type DshAcpMcpServer
 } from './mcp-injection'
 import { prepareLegacyAcpConfig } from './dsh-acp-legacy'
+import { defaultDshCompactionPolicy, prepareDshProfileCompaction } from './dsh-compaction'
 import { resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
-import { createDshDiskCompactionTracker, dshAutoCompactThreshold, dshDiskDetailsPatch, dshModelLabel, readDshSessionSnapshotAsync } from './dsh-session-reader'
+import { createDshDiskUsageTracker, parseDshAcpUsage, readDshSessionSnapshotAsync } from './dsh-session-reader'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 import { guardProcess } from '../platform/process-guard'
 
@@ -475,6 +477,7 @@ export interface DshAcpSessionOptions {
   systemPrompt?: string
   mcpEndpoint?: BackendMcpEndpoint
   extraMcpServers?: BackendExtraMcpServer[]
+  autoCompact?: AutoCompactRule
   taskId?: string
 }
 
@@ -483,7 +486,7 @@ export interface DshAcpSessionOptions {
  * 握手和建会话独立于 prompt，首回合降级由 prompt 的传输证据决定。
  */
 export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<BackendSession> {
-  const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn, resumeSessionId, mcpEndpoint, extraMcpServers } = opts
+  const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn, resumeSessionId, mcpEndpoint, extraMcpServers, autoCompact } = opts
   const isProfile = acp.mode === 'profile'
   const systemPrompt = opts.systemPrompt?.trim() ? opts.systemPrompt : undefined
   // 恢复请求或携带必需 MCP 端点时，任何启动失败绝不降级 headless（避免静默开新会话或丢失协作工具）
@@ -493,6 +496,9 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     : new AcpBootError(message)
   if (mcpEndpoint && !isProfile) {
     throw Object.assign(new Error('旧版 dsh ACP 兼容模式不支持挂载 AgentDeck MCP 端点（需官方 @deepseek-ai/dsh >= 0.2.2）'), { delivery: 'not_sent' as const })
+  }
+  if (autoCompact && !isAutoCompactRule('dsh', autoCompact)) {
+    throw Object.assign(new Error('DSH 自动压缩阈值必须是 17–100 的整数百分比'), { delivery: 'not_sent' as const })
   }
   // 回合与许可的归属内核（dsh-ownership.ts）：每回合一个不可变通道、连接级许可闸门
   const channels = createDshTurnChannels(events, firstTurn)
@@ -512,7 +518,11 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   let args: string[]
   let patchPath: string | undefined
   let patchOwned = false
+  let cleanupCompaction: (() => void) | undefined
+  let compactionPolicy = defaultDshCompactionPolicy(isProfile, autoCompact)
   const removePatch = () => {
+    cleanupCompaction?.()
+    cleanupCompaction = undefined
     if (!patchOwned || !patchPath) return
     patchOwned = false
     try { fs.rmSync(patchPath, { force: true }) } catch {}
@@ -520,12 +530,19 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
 
   if (isProfile) {
     args = [acp.bin, '--profile', 'acp']
+    if (autoCompact) {
+      const override = await prepareDshProfileCompaction(acp.node, acp.bin, 'acp', resolveBackendCwd(workdir), autoCompact)
+      compactionPolicy = override.policy
+      cleanupCompaction = override.cleanup
+      args.push('--patch', override.patchPath)
+    }
     if (systemPrompt) {
       patchPath = path.join(os.tmpdir(), `agentdeck-dsh-patch-${process.pid}-${randomBytes(6).toString('hex')}.yml`)
       try {
         fs.writeFileSync(patchPath, `- id: system-prompt\n  config:\n    personaSuffix: ${JSON.stringify(sanitizeDshSystemPrompt(systemPrompt))}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
         patchOwned = true
       } catch (e) {
+        removePatch()
         throw bootFailure(`无法写入 dsh 系统提示补丁（${patchPath}）：${e instanceof Error ? e.message : String(e)}`)
       }
       args.push('--patch', patchPath)
@@ -536,11 +553,12 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     const credentials = opts.credentials === undefined ? resolveDshCredentialsBridge() : opts.credentials
     let configPath: string
     try {
-      configPath = prepareLegacyAcpConfig(repoRoot, credentials)
+      fs.mkdirSync(sessionsRoot, { recursive: true })
+      configPath = prepareLegacyAcpConfig(repoRoot, credentials, autoCompact)
+      if (autoCompact) cleanupCompaction = () => { try { fs.rmSync(configPath, { force: true }) } catch {} }
     } catch (e) {
       throw bootFailure(`无法在 dsh 仓库内准备 ACP 组合配置：${e instanceof Error ? e.message : String(e)}`)
     }
-    fs.mkdirSync(sessionsRoot, { recursive: true })
 
     if (model) {
       if (model.includes('/')) {
@@ -583,11 +601,8 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   let firstTurnReplayable = false
   // 服务端公布的会话配置项（session/new|resume 返回，config_option_update / set 响应刷新）
   let configOptions: unknown
-  let sawProtocolUsage = false
-  let protocolMeta: { model?: string; window?: number } = {}
   let usageFingerprint = ''
-  let diskModel: string | undefined
-  let diskMetaFingerprint = ''
+  let sampledFromDisk = false
   const toolCalls = new Map<string, { title: string; edit: ReturnType<typeof parseEditMeta> }>()
   const recordActivity = () => {
     if (turn) turn.delivery = 'accepted'
@@ -650,16 +665,10 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   }
 
   function reportUsage(used: unknown, size: unknown) {
-    if (typeof used !== 'number' || typeof size !== 'number' || !(size > 0)) return
-    // 占用以协议为准（不猜测压缩比率）；legacy 落盘轮询让位，profile 继续低频轮询（ACP 不推压缩事件，落盘是唯一压缩事件来源）
-    sawProtocolUsage = true
-    diskMetaFingerprint = ''
-    if (!isProfile) { clearInterval(ctxTimer); ctxTimer = undefined }
-    const label = diskModel ?? dshModelLabel(findAcpConfigOption(configOptions, isDshModelOption)?.currentValue) ?? dshModelLabel(model)
-    protocolMeta = { model: label, window: Math.round(size) }
-    const base = { usedTokens: Math.round(used), maxTokens: Math.round(size), maxTokensSource: 'provider' as const, ...(label ? { model: label } : {}) }
-    // 官方 0.4+ 自动压缩阈值：floor(min(W × 0.9, W − 32768))
-    const patch = { ...base, ...(isProfile ? { autoCompactThresholdTokens: dshAutoCompactThreshold(Math.round(size), true) } : {}) }
+    if (!turn?.promptSent || sampledFromDisk) return
+    const selected = findAcpConfigOption(configOptions, isDshModelOption)?.currentValue
+    const patch = parseDshAcpUsage(used, size, selected, model, compactionPolicy)
+    if (!patch) return
     const fingerprint = JSON.stringify(patch)
     if (fingerprint === usageFingerprint) return
     usageFingerprint = fingerprint
@@ -809,44 +818,35 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   const applyThinkingOption = (level: ThinkingLevel, protocol?: string) =>
     setConfigOption(findAcpConfigOption(configOptions, isDshReasoningOption), resolveDshAcpReasoningEffort(level, configOptions, protocol))
 
-  // ── 会话上下文窗口监测：异步轮询 dsh 自己落盘的 session.jsonl.zstd ────────────
-  // legacy：ACP 协议不推 usage，落盘文件是 token 计量真相源，每回合期间异步单飞轮询；profile：协议直推 usage_update
-  // （占用以协议为准），落盘轮询补充单步明细与压缩生命周期。
+  // 落盘提供真实单步路由和压缩生命周期，ACP 在新样本落盘前提供实时占用。
   let ctxTimer: NodeJS.Timeout | undefined
-  let ctxFingerprint = ''
   let ctxPolling: Promise<void> | null = null
-  const trackDiskCompaction = createDshDiskCompactionTracker()
+  const trackDiskUsage = createDshDiskUsageTracker(compactionPolicy)
   const diskReadOpts = isProfile
-    ? { sessionsRoot: process.env.AGENTDECK_DSH_SESSIONS_ROOT || path.join(os.homedir(), '.dsh', 'sessions'), nodePath: acp.node, profileMode: true }
+    ? { sessionsRoot: process.env.AGENTDECK_DSH_SESSIONS_ROOT || path.join(process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh'), 'sessions'), nodePath: acp.node, profileMode: true }
     : { sessionsRoot, nodePath: acp.node }
   const pollContextUsage = (): Promise<void> => {
     if (ctxPolling) return ctxPolling
     const current = turn
+    const promptSent = current?.promptSent
     let task!: Promise<void>
     task = (async () => {
       try {
         const snapshot = await readDshSessionSnapshotAsync(sessionId, diskReadOpts)
-        if (turn !== current || !snapshot.patch) return
-        const label = dshModelLabel(snapshot.patch.model)
-        if (label) diskModel = label
-        // 协议实时占用为主：磁盘补报压缩事件和单步明细。
-        if (sawProtocolUsage && isProfile) {
-          const { started, completed, error } = trackDiskCompaction(snapshot)
-          if (started) emit({ kind: 'status', text: '✦ DSH 正在压缩会话上下文…' })
-          if (completed !== undefined) {
-            emit({ kind: 'status', text: '✦ DSH 已压缩会话上下文' })
-            channel()?.onContextUsage?.({ compactEvent: true, compactions: completed })
-          }
-          if (error) emit({ kind: 'status', text: `✦ DSH 上下文压缩失败：${error}` })
-          const details = dshDiskDetailsPatch(snapshot.patch, protocolMeta.model, protocolMeta.window)
-          const fp = details ? JSON.stringify(details) : ''
-          if (details && fp !== diskMetaFingerprint) { diskMetaFingerprint = fp; channel()?.onContextUsage?.(details) }
+        if (turn !== current || !current) return
+        const tracked = trackDiskUsage(snapshot, Boolean(promptSent))
+        if (!tracked) return
+        const { changes: { started, completed, error }, usage } = tracked
+        if (started) emit({ kind: 'status', text: '✦ DSH 正在压缩会话上下文…' })
+        if (completed !== undefined) {
+          emit({ kind: 'status', text: '✦ DSH 已压缩会话上下文' })
+          channel()?.onContextUsage?.({ compactEvent: true, compactions: completed })
         }
-        if (sawProtocolUsage) return
-        const fingerprint = JSON.stringify(snapshot.patch)
-        if (fingerprint === ctxFingerprint) return
-        ctxFingerprint = fingerprint
-        channel()?.onContextUsage?.(snapshot.patch)
+        if (error) emit({ kind: 'status', text: `✦ DSH 上下文压缩失败：${error}` })
+        if (usage) {
+          sampledFromDisk = true
+          channel()?.onContextUsage?.(usage)
+        }
       } catch {
         // 落盘读取失败（半帧写入等）不影响回合
       } finally {
@@ -857,8 +857,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     return task
   }
   const startContextPolling = () => {
-    // profile 不因 sawProtocolUsage 停轮询（压缩事件只从落盘来）；legacy 协议接管后让位
-    if (ctxTimer || (!isProfile && sawProtocolUsage)) return
+    if (ctxTimer) return
     const configured = Number(process.env.AGENTDECK_DSH_CTX_POLL_MS)
     const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : isProfile ? 5000 : 3000
     void pollContextUsage()
@@ -867,8 +866,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   }
   const stopContextPolling = async (finalSample = false) => {
     if (ctxTimer) { clearInterval(ctxTimer); ctxTimer = undefined }
-    // 回合结束补采：profile 也补一次（压缩终态可能落在最后一段轮询间隔里），600ms 封顶不拖慢回合
-    if (finalSample && (isProfile || !sawProtocolUsage)) {
+    if (finalSample) {
       await Promise.race([pollContextUsage(), new Promise<void>((resolve) => setTimeout(resolve, 600))])
     }
   }
@@ -877,6 +875,9 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     // 新回合开新通道：旧通道连同它的身份一起作废，迟到消息带不回新回合
     setTurn(stamp)
     cancelRequested = false
+    usageFingerprint = ''
+    sampledFromDisk = false
+    if (first && !compactionPolicy.auto) channel()?.onContextUsage?.({ clearAutoCompactThreshold: true })
     let current!: AcpTurn
     const result = new Promise<BackendTurnResult>((resolve) => {
       turn = current = { texts: [], delivery: 'not_sent', first, promptSent: false, resolve }

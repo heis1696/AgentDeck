@@ -17,10 +17,11 @@ try {
   await build({
     stdin: {
       contents: `export { createTurnEvents } from './src/main/execution/turn-events'
+        export { contextUsageUpdate } from './src/main/execution/context-history'
         export { ExecutionKernel } from './src/main/execution/execution-kernel'
         export { SessionTurnRouter } from './src/main/execution/session-turn-router'
         export { TurnLifecycle } from './src/main/turn-lifecycle'
-        export { TaskStore } from './src/main/store'
+        export { TaskStore, migrateTaskRecord } from './src/main/store'
         export { requeueForFreshRun } from './src/main/task-lifecycle'
         export { ContextHistory } from './src/renderer/src/components/task/ContextHistory'`,
       resolveDir: root
@@ -32,8 +33,20 @@ try {
     jsx: 'automatic',
     external: ['electron', 'react', 'react/jsx-runtime']
   })
-  const { createTurnEvents, SessionTurnRouter, ExecutionKernel, TurnLifecycle, TaskStore, requeueForFreshRun, ContextHistory } = createRequire(import.meta.url)(bundle)
+  const { createTurnEvents, SessionTurnRouter, ExecutionKernel, TurnLifecycle, TaskStore, migrateTaskRecord, requeueForFreshRun, ContextHistory } = createRequire(import.meta.url)(bundle)
   const store = new TaskStore(path.join(scratch, 'data'))
+  const { contextUsageUpdate } = createRequire(import.meta.url)(bundle)
+  for (const backend of ['claude', 'workbuddy']) {
+    const measured = contextUsageUpdate({ backend }, 'r1', 'turn1', { model: 'glm-5.4', usedTokens: 828000 })
+    const corrected = contextUsageUpdate({ backend, ...measured }, 'r1', 'turn1', {
+      model: 'glm-5.4[1m]', maxTokens: 1000000, maxTokensSource: 'provider'
+    })
+    assert.equal(corrected.contextUsage.usedTokens, 828000)
+    assert.equal(corrected.contextUsage.model, 'glm-5.4[1m]')
+    assert.equal(corrected.contextHistory.samples[0].maxTokens, 1000000)
+    const switched = contextUsageUpdate({ backend, ...measured }, 'r2', 'turn2', { model: 'glm-5.4[1m]', maxTokens: 1000000 })
+    assert.equal(switched.contextUsage.pendingMeasurement, true, 'a different turn must not borrow a previous step')
+  }
   const legacyTask = store.create({ title: 'context smoke', prompt: 'test', workdir: scratch, backend: 'pi' })
   const taskId = legacyTask.id
   const task = () => store.get(taskId)
@@ -79,6 +92,8 @@ try {
   first.report({ usedTokens: 42 })
   assert.deepEqual(history(), { runId: claim.runId, samples: [{ turnId: first.stamp.id, usedTokens: 42 }] })
   const unknownWindowTask = task()
+  first.report({ maxTokens: 1000, maxTokensSource: 'provider' })
+  assert.deepEqual(history().samples, [{ turnId: first.stamp.id, usedTokens: 42, maxTokens: 1000 }], 'late window corrects this sample')
   first.report({ usedTokens: 66, maxTokens: 100 })
   const beforeDuplicate = pushes
   first.report({ usedTokens: 66, maxTokens: 100, updatedAt: 123 })
@@ -131,6 +146,22 @@ try {
   newTurn.report({ usedTokens: 200 })
   assert.equal(history().samples[0].usedTokens, 0, 'generation invalidation also blocks late callbacks')
   store.update(taskId, { status: 'done' })
+  console.log('[context history] preserve snapshot and samples across a second writer and reload')
+  const saved = task()
+  const other = new TaskStore(path.join(scratch, 'data'), { recoverRunning: false })
+  assert.deepEqual(other.get(taskId).contextUsage, saved.contextUsage)
+  assert.deepEqual(other.get(taskId).contextHistory, saved.contextHistory)
+  other.update(taskId, { title: 'unrelated change' })
+  store.reload()
+  assert.equal(task().title, 'unrelated change')
+  assert.deepEqual(task().contextUsage, saved.contextUsage)
+  assert.deepEqual(history(), saved.contextHistory)
+  const damaged = migrateTaskRecord({
+    ...saved, contextUsage: { ...saved.contextUsage, breakdown: [null] },
+    contextHistory: { runId: newRunId, samples: [null] }
+  })
+  assert.equal(damaged.contextHistory, undefined)
+  assert.equal(damaged.contextUsage?.breakdown, undefined)
   const reset = await requeueForFreshRun({ store, runner: { closeSession: async (id, expected) => {
     assert.equal(id, taskId)
     assert.equal(expected.runId, newRunId)

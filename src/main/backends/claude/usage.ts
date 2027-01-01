@@ -36,7 +36,7 @@ export const MODEL_WINDOW_SUFFIX = /\[\d+[km]\]$/
 /** 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
  * 优先级 1：大小写不敏感精确命中 activeModel；
  * 优先级 2：剥离末尾窗口后缀（`[1m]`/`[2m]`）后大小写不敏感基名命中（`deepseek-flash` 与 `deepseek-flash[1m]` 双向）；
- * 优先级 3：仅当 activeModel 为空或有效条目唯一时兜底首条 —— activeModel 非空且多条目均不匹配（如只剩 subagent 模型）时
+ * 优先级 3：仅当 activeModel 为空且有效条目唯一时取该条 —— activeModel 已知但不匹配时（即使只剩一条 subagent 模型）
  * 返回 null，绝不把其他模型的窗口错归属给当前模型。 */
 export function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
   const wanted = activeModel.trim().toLowerCase()
@@ -56,8 +56,7 @@ export function modelContextWindow(rawModelUsage: unknown, activeModel: string):
   }
   if (exact) return exact
   if (baseMatch) return baseMatch
-  if (!wanted || entries.length === 1) return entries[0] ?? null
-  return null
+  return !wanted && entries.length === 1 ? entries[0] : null
 }
 
 /** 创建单回合用量累计状态（total_cost_usd/num_turns/duration 取最新进程累计值，token 四项跨多段 result 累加） */
@@ -75,7 +74,9 @@ export function createClaudeUsageState(initialModel?: string): ClaudeUsageState 
     usagePending: false,
     activeModel: initialModel?.trim() || '',
     sawAssistantUsage: false,
-    lastAssistantContext: undefined
+    lastAssistantContext: undefined,
+    segmentStepIds: new Set<string>(),
+    segmentCompacted: false
   }
 }
 

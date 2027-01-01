@@ -410,6 +410,13 @@ assert.ok(popover().querySelector('.ctx-hero-val').textContent.includes('等待�
 assert.equal(popover().querySelector('.ctx-hero-pct').textContent, '--')
 assert.ok(popover().querySelector('.ctx-hero-rem').textContent.includes('—'))
 assert.ok(popover().querySelector('.ctx-bar-threshold') === null, '无阈值时不画压缩线')
+await unmount()
+await render(createElement(ContextWindowTrigger, { backend: 'zcode', status: 'done', hasSession: true,
+  contextUsage: { pendingMeasurement: true, usedTokens: 0, maxTokens: 1000000, compactions: 1, updatedAt: 1 } }))
+assert.equal(trigger().querySelector('.ctx-pct').textContent, '待采样')
+await click(trigger())
+assert.match(popover().querySelector('.ctx-hero-val').textContent, /等待新采样/)
+assert.match(popover().querySelector('.ctx-hero-rem').textContent, /—/)
 
 console.log('7) ContextWindowCard（RightDrawer 内嵌）+ WorkerPane 徽章：')
 await unmount()

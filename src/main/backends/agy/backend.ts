@@ -18,7 +18,7 @@ export function createAgyBackend(): AgentBackend {
     // resumeSessionId 走 `agy --resume <conversationId>`：每回合独立进程按 provider 落盘会话恢复
     supportsResume: true,
     probe: probeAgy,
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs, autoCompact }) {
       const dir = resolveBackendCwd(workdir)
       const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint || (extraMcpServers?.length ?? 0) > 0
       let overlayDir: string | undefined
@@ -49,7 +49,8 @@ export function createAgyBackend(): AgentBackend {
           return await runAgyTurn(
             turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking,
             (handle) => { current = handle; own.add(handle) },
-            systemPrompt, mcpEndpoint, getOverlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId
+            systemPrompt, mcpEndpoint, getOverlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId,
+            autoCompact?.mode === 'on' ? `${autoCompact.threshold}%` : undefined
           )
         } finally {
           const handle = current

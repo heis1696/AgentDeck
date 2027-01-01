@@ -2,7 +2,7 @@ import type { ContextUsagePatch } from '../../../shared/types'
 import { jsonNumber, jsonObject, jsonString, resolveBackendCwd } from '../cli-common'
 import { resolvePi } from './locator'
 import { HANDSHAKE_TIMEOUT_MS, CLOSE_GRACE_MS, PiRpcConnection } from './rpc'
-import { parseCompactionAfterTokens, positiveInteger, querySessionContextStats } from './settlement'
+import { parseCompactionAfterTokens, piContextWindowPatch, positiveInteger, querySessionContextStats } from './settlement'
 import { createTempFiles, cleanupFiles } from './temp-files'
 import type { PiConnectionPreset } from './extension'
 
@@ -60,7 +60,7 @@ export async function runPiOfflineCompact({ sessionId, workdir, model, connectio
     }
     const stateData = jsonObject(stateRes.data)
     const stateModel = jsonObject(stateData.model)
-    const stateProvider = jsonString(stateModel.provider).trim()
+    const stateProvider = jsonString(stateModel.provider).trim() || built.ext?.providerArg || ''
     const stateModelId = jsonString(stateModel.id).trim()
     if (stateProvider && stateModelId) activeModel = `${stateProvider}/${stateModelId}`
     else if (stateModelId) activeModel = stateModelId
@@ -83,19 +83,18 @@ export async function runPiOfflineCompact({ sessionId, workdir, model, connectio
     }
 
     const resData = jsonObject(compactRes.data)
-    const resAfter = jsonNumber(resData.estimatedTokensAfter) ?? jsonNumber(resData.tokensAfter)
-    if (resAfter !== undefined && resAfter > 0) estimatedTokensAfter = Math.round(resAfter)
+    estimatedTokensAfter = parseCompactionAfterTokens(resData) ?? estimatedTokensAfter
 
     if (!estimatedTokensAfter || !knownContextWindow) {
       const stats = await querySessionContextStats(conn)
       if (!knownContextWindow && stats.contextWindow) knownContextWindow = stats.contextWindow
-      if (!estimatedTokensAfter && stats.tokens) estimatedTokensAfter = stats.tokens
+      if (stats.tokens !== jsonNumber(resData.tokensBefore)) estimatedTokensAfter ??= stats.tokens
     }
 
     const patch: ContextUsagePatch = {
       compactEvent: true,
       ...(estimatedTokensAfter ? { usedTokens: estimatedTokensAfter } : {}),
-      ...(knownContextWindow ? { maxTokens: knownContextWindow, maxTokensSource: 'provider' as const } : {}),
+      ...piContextWindowPatch(knownContextWindow, stateProvider),
       ...(activeModel ? { model: activeModel } : {})
     }
     onContextUsage?.(patch)

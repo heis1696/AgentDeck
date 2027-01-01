@@ -21,6 +21,7 @@ import { Palette, Play, Bell, Check, ChevronDown, ChevronUp, Timer, Network, Shi
 import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
+import { AutoCompactSettingsCard } from './AutoCompactSettingsCard'
 import { RuntimeView } from './RuntimeView'
 import { UpdatePanel } from './UpdatePanel'
 import { SettingsMemoryProtectionField } from './MemoryBudgetFields'
@@ -147,6 +148,7 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'general', label: '任务完成通知', keywords: '失败 系统提醒', target: '任务完成/失败时弹系统通知' },
   { section: 'general', label: 'Issue 审核提醒间隔', keywords: '通知 审核 review', target: 'Issue 审核提醒间隔' },
   { section: 'updates', label: '更新与版本', keywords: '升级 热更新 通道 feed update' },
+  { section: 'runtime', label: '上下文自动压缩', keywords: '阈值 压缩 context compact claude codex opencode agy pi workbuddy', target: '上下文自动压缩' },
   { section: 'runtime', label: '执行后端路径', keywords: '运行时 zcode node dsh cli 检测', target: '执行后端 · ZCode / DeepSeek Harness 路径' },
   { section: 'runtime', label: '运行环境与 CLI', keywords: '后端 健康 状态 版本 更新 runtime' },
   { section: 'advanced', label: '看门狗与超时', keywords: '空转 权限 分诊 timeout', target: '看门狗与超时' },
@@ -913,6 +915,7 @@ function RuntimeSection() {
           </p>
         )}
       </section>
+      <AutoCompactSettingsCard value={settings.autoCompact} save={autoCompact => update({ autoCompact })} />
       <RuntimeView embedded />
     </div>
   )

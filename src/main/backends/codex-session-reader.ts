@@ -82,9 +82,11 @@ function positive(value: unknown): number | undefined {
 
 interface CodexScanState {
   model?: string
+  providerWindow?: { model?: string; tokens: number }
   patch: ContextUsagePatch | null
   compactions: number
-  pendingLegacyMarker?: 'compacted' | 'context_compacted'
+  pendingCompactionMarker?: 'compacted' | 'context_compacted' | 'item_completed'
+  lastLegacyUsage?: string
 }
 
 function createScanState(): CodexScanState {
@@ -105,37 +107,55 @@ function applyCodexLine(line: string, state: CodexScanState): void {
   const type = typeof parsed.type === 'string' ? parsed.type : ''
   const payload = isRecord(parsed.payload) ? parsed.payload : {}
 
-  const legacyMarker = type === 'compacted' ? 'compacted' : payload.type === 'context_compacted' ? 'context_compacted' : undefined
-  if (legacyMarker) {
-    // Legacy rollouts can write both forms consecutively for one compaction.
-    if (state.pendingLegacyMarker && state.pendingLegacyMarker !== legacyMarker) {
-      state.pendingLegacyMarker = undefined
+  const item = parsed.item ?? payload.item ?? payload
+  const compactionItem = (type === 'item_completed' || payload.type === 'item_completed') && isRecord(item)
+    && (item.type === 'ContextCompaction' || item.type === 'contextCompaction')
+  const marker = type === 'compacted' ? 'compacted' : payload.type === 'context_compacted' ? 'context_compacted'
+    : compactionItem ? 'item_completed' : undefined
+  if (marker) {
+    // The durable checkpoint precedes related metadata, a token-count refresh, and the completion event.
+    if (state.pendingCompactionMarker && state.pendingCompactionMarker !== marker) {
+      state.pendingCompactionMarker = undefined
     } else {
       state.compactions += 1
-      state.pendingLegacyMarker = legacyMarker
+      state.pendingCompactionMarker = marker
+      state.patch = { compactions: state.compactions }
     }
     return
   }
-  state.pendingLegacyMarker = undefined
-
   if (type === 'turn_context') {
     if (typeof payload.model === 'string' && payload.model.trim()) state.model = payload.model.trim()
     return
   }
-  const item = parsed.item ?? payload.item ?? payload
-  if ((type === 'item_completed' || payload.type === 'item_completed') && isRecord(item) && item.type === 'contextCompaction') {
-    state.compactions += 1
-    return
-  }
-
   const isUsageRecord = type === 'token_usage_record' || payload.type === 'token_usage_record'
-  let info: unknown
-  if (type === 'event_msg' && payload.type === 'token_count') info = payload.info
-  else if (isUsageRecord) info = payload.info ?? parsed.info ?? (parsed.payload ?? parsed)
+  const isTokenCount = type === 'event_msg' && payload.type === 'token_count'
+  if (!isTokenCount && type !== 'world_state') state.pendingCompactionMarker = undefined
+  if (!isTokenCount && !isUsageRecord) return
+  const info = isTokenCount ? payload.info : payload.info ?? parsed.info ?? (parsed.payload ?? parsed)
   if (!isRecord(info)) return
-  const usage = info.last_token_usage ?? (isUsageRecord ? info.turn_token_usage : undefined)
-  const patch = parseCodexTokenUsage(usage, info.model_context_window, state.model)
-  if (patch) state.patch = patch
+  const model = isUsageRecord && typeof payload.model === 'string' ? payload.model : state.model
+  const reportedWindow = positive(payload.model_context_window ?? info.model_context_window)
+  if (reportedWindow !== undefined) state.providerWindow = { model, tokens: reportedWindow }
+  const window = state.providerWindow?.model === model ? state.providerWindow?.tokens : undefined
+  // Codex 0.180 stores the latest model call in payload.usage. Turn and thread counters both accumulate.
+  const patch = (isUsageRecord ? parseCodexTokenUsage(payload.usage ?? info.usage, window, model) : undefined)
+    ?? parseCodexTokenUsage(info.last_token_usage, window, model)
+  if (!patch) return
+  if (isTokenCount) {
+    // Native compaction refreshes TokenCount with a local estimate and zero token breakdowns.
+    if (isCodexContextEstimate(patch)) return
+    // Rate-limit refreshes can repeat the previous call, including across resumes.
+    const fingerprint = JSON.stringify([patch, nonNeg(isRecord(info.total_token_usage) ? info.total_token_usage.total_tokens : undefined)])
+    if (fingerprint === state.lastLegacyUsage) return
+    state.lastLegacyUsage = fingerprint
+  }
+  state.pendingCompactionMarker = undefined
+  // A new patch identifies a newly measured step even when its counters match the last step.
+  state.patch = state.compactions > 0 ? { ...patch, compactions: state.compactions } : patch
+}
+
+export function isCodexContextEstimate(patch: ContextUsagePatch): boolean {
+  return (patch.usedTokens ?? 0) > 0 && patch.inputTokens === 0 && patch.outputTokens === 0
 }
 
 export function parseCodexTokenUsage(usage: unknown, window: unknown, model?: string): ContextUsagePatch | undefined {
@@ -166,14 +186,6 @@ export function parseCodexTokenUsage(usage: unknown, window: unknown, model?: st
   }
 }
 
-/** 当前状态快照：同时携带累计压缩次数 */
-function snapshotCodexState(state: CodexScanState): ContextUsagePatch | null {
-  if (state.patch) {
-    return { ...state.patch, ...(state.compactions > 0 ? { compactions: state.compactions } : {}) }
-  }
-  return state.compactions > 0 ? { compactions: state.compactions } : null
-}
-
 /**
  * 解析整段 JSONL（smoke 直连固化）：返回最新单步上下文 + 累计压缩次数；
  * 无 token_count 且无压缩记录时返回 null。
@@ -181,7 +193,7 @@ function snapshotCodexState(state: CodexScanState): ContextUsagePatch | null {
 export function parseCodexSessionLines(lines: Iterable<string>): ContextUsagePatch | null {
   const state = createScanState()
   for (const line of lines) applyCodexLine(line, state)
-  return snapshotCodexState(state)
+  return state.patch
 }
 
 /** 增量读取缓存（可跨调用复用；不传时按文件路径走模块级缓存） */
@@ -232,7 +244,7 @@ export function readCodexContextUsage(sessionId: string, cache?: CodexContextRea
     return { patch: null }
   }
   if (stat.size === target.size && stat.mtimeMs === target.mtimeMs) {
-    return { patch: snapshotCodexState(target.state) }
+    return { patch: target.state.patch }
   }
   // 文件被替换/截断（同会话换 rollout 文件）：从头重建
   if (stat.size < target.offset) resetReadCache(target)
@@ -251,7 +263,7 @@ export function readCodexContextUsage(sessionId: string, cache?: CodexContextRea
         fs.closeSync(fd)
       }
     } catch {
-      return { patch: snapshotCodexState(target.state) }
+      return { patch: target.state.patch }
     }
     const text = target.carry + chunk
     const lines = text.split('\n')
@@ -269,5 +281,5 @@ export function readCodexContextUsage(sessionId: string, cache?: CodexContextRea
   }
   target.size = target.offset === stat.size ? stat.size : -1
   target.mtimeMs = stat.mtimeMs
-  return { patch: snapshotCodexState(target.state) }
+  return { patch: target.state.patch }
 }

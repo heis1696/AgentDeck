@@ -66,6 +66,10 @@ export interface ClaudeUsageState {
     outputTokens: number
     usedTokens: number
   } | undefined
+  /** 当前 result 段内带 usage 的主会话请求（message.id 去重），只有恰好一步时 result.usage 才可归属到单步 */
+  segmentStepIds: Set<string>
+  /** 当前 result 段内发生过压缩：result.usage 混入压缩前请求，不得回填占用 */
+  segmentCompacted: boolean
 }
 
 export interface ClaudeSettlementState {

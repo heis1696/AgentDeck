@@ -1,6 +1,9 @@
 import type { BackendExtraMcpServer, BackendMcpEndpoint } from '../types'
 import { buildPiMcpRegistrations } from '../mcp-injection'
 
+export const PI_PRESET_PROVIDER = 'agentdeck-preset'
+export const PI_PRESET_CONTEXT_WINDOW = 200000
+
 export interface PiConnectionPreset {
   name: string
   baseURL: string
@@ -47,17 +50,17 @@ export function buildPiExtensionSource(opts: {
           reasoning: true,
           input: ['text', 'image'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 200000,
+          contextWindow: PI_PRESET_CONTEXT_WINDOW,
           maxTokens: 16384
         }
       ]
     }
-    lines.push(`  pi.registerProvider(${JSON.stringify('agentdeck-preset')}, ${JSON.stringify(providerConfig)});`)
+    lines.push(`  pi.registerProvider(${JSON.stringify(PI_PRESET_PROVIDER)}, ${JSON.stringify(providerConfig)});`)
   }
   lines.push('}', '')
 
   return {
     source: lines.join('\n'),
-    ...(hasProvider ? { providerArg: 'agentdeck-preset', modelArg: rawModel } : {})
+    ...(hasProvider ? { providerArg: PI_PRESET_PROVIDER, modelArg: rawModel } : {})
   }
 }

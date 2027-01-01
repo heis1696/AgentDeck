@@ -41,6 +41,7 @@ export interface ActiveTurnState {
   lastAssistantText: string
   sawAssistantMessageEnd: boolean
   sawContextUsage: boolean
+  previousContextTokens: number | undefined
   sawAgentEnd: boolean
   stopRequested: boolean
   timedOut: boolean
@@ -75,7 +76,10 @@ export interface PiSessionScope {
   stopRequestedBeforeTurn: boolean
   resolvedSessionId: string
   activeModel: string
+  activeProvider: string
   knownContextWindow: number | undefined
+  lastContextTokens: number | undefined
+  compactionRevision: number
   lastTurnEvents: BackendSessionEvents
   compactInFlight: boolean
   compactObserver: ((result: ContextUsagePatch | { error: string }) => void) | undefined

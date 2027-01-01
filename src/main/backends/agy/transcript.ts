@@ -197,10 +197,7 @@ export function createAgyTranscriptState(
           sawNewProgress = true
           const recordModel = r.model?.trim()
           if (recordModel) usage.activeModel = recordModel
-          if (r.usage && !usage.stepUsages.has(r.stepIndex)) {
-            usage.stepUsages.set(r.stepIndex, r.usage)
-          }
-          if (r.usage) usage.reportStepContextUsage(r.stepIndex, r.usage)
+          if (r.usage) usage.recordStepUsage(r.stepIndex, r.usage)
           if (r.toolCalls.length > 0) {
             if (bg.bgWaiting) bg.wakeBg()
             for (const tc of r.toolCalls) {

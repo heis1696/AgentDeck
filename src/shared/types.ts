@@ -1325,6 +1325,7 @@ export interface AppSettings {
   onboarding?: import('./onboarding').OnboardingState
   /** Windows 新建 CLI 树的全局上限，null 或缺省时按物理内存自动计算。 */
   memoryBudget?: import('./memory-budget').MemoryBudget | null
+  autoCompact?: import('./auto-compact').AutoCompactSettings
   theme: Theme
   skin: Skin // 界面主题（曜石/甲板/极光/墨纸/余烬），默认 obsidian
   calmEffects: boolean // 减少视效：停用环境光与运行态流光动画

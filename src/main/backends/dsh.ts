@@ -7,9 +7,11 @@
 // 源码安装常见于任意目录（本机 D:\Program files\deepseek-harness），自动扫描 + 设置页可指定
 // ~/.dsh 与桌面版共用：凭证文档被 0.2.x 迁成新结构时，两条路都经 dsh-credentials.ts 桥接
 import type { AgentBackend, BackendSession, BackendSessionEvents } from './types'
+import type { AutoCompactRule } from '../../shared/auto-compact'
 import { bindTurn, canReplayTurn } from './types'
 import { resolveBackendCwd, runCliJsonl, type CliJsonlRunner } from './cli-common'
 import { resolveDshInstallation, startDshAcpSession, AcpBootError } from './dsh-acp'
+import { prepareDshProfileCompaction } from './dsh-compaction'
 import { readDshCredentialsDocument, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
 
 /**
@@ -30,7 +32,7 @@ export function createDshBackend(
   getPaths: () => { dshPath: string },
   resolveCredentials: () => DshCredentialsBridge | null = resolveDshCredentialsBridge
 ): AgentBackend {
-  const runOnce = (
+  const runOnce = async (
     prompt: string,
     workdir: string,
     events: BackendSessionEvents,
@@ -38,7 +40,8 @@ export function createDshBackend(
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     /** 凭证桥接：headless 走用户自己的 profile，凭证行只能经 --patch 覆盖层改指 */
     credentials: DshCredentialsBridge | null = null,
-    taskId?: string
+    taskId?: string,
+    autoCompact?: AutoCompactRule
   ): Promise<{ response: string; ok: boolean; error?: string }> => {
     // 每次调用现取设置，设置页改路径后无需重启即可生效
     const inst = resolveDshInstallation(getPaths().dshPath || undefined)
@@ -64,11 +67,15 @@ export function createDshBackend(
       settle({ response, ok, error })
     }
 
+    const cwd = resolveBackendCwd(workdir)
+    const override = autoCompact
+      ? await prepareDshProfileCompaction(dsh.node, dsh.bin, 'headless', cwd, autoCompact, credentials?.patchPath)
+      : undefined
     const runner = runCliJsonl({
       command: dsh.node,
       prefixArgs: [dsh.bin],
-      args: ['--profile', 'headless', ...(credentials ? ['--patch', credentials.patchPath] : []), prompt],
-      cwd: resolveBackendCwd(workdir),
+      args: ['--profile', 'headless', ...(credentials ? ['--patch', credentials.patchPath] : []), ...(override ? ['--patch', override.patchPath] : []), prompt],
+      cwd,
       taskId,
       // node 可能是 electron 充当（findSystemNode 找不到时的回退）：
       // 不加此标记会按 GUI 应用启动、不退出，子任务只能等看门狗超时
@@ -85,8 +92,10 @@ export function createDshBackend(
     })
     onSpawn?.(runner)
     events.onLaunch?.({ stop: () => runner.kill() })
+    if (override) events.onContextUsage?.({ clearAutoCompactThreshold: true })
 
     void runner.exited.then((exitInfo) => {
+      override?.cleanup()
       const text = out.trim()
       if (exitInfo.code === 0 && text) {
         events.onEvent({ kind: 'final', text, ts: Date.now() })
@@ -148,7 +157,7 @@ export function createDshBackend(
       })
     },
     async start(args) {
-      const { prompt, workdir, events: rawEvents, mode, model, thinking, thinkingProtocol, taskId, turn, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers } = args
+      const { prompt, workdir, events: rawEvents, mode, model, thinking, thinkingProtocol, taskId, turn, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers, autoCompact } = args
       const inst = resolveDshInstallation(getPaths().dshPath || undefined)
       if (inst.invalidCustomPath) {
         throw Object.assign(new Error(`指定的 dsh 路径无效或不可执行：${inst.invalidCustomPath}`), { delivery: 'not_sent' as const })
@@ -178,7 +187,7 @@ export function createDshBackend(
         try {
           // ACP owns its per-turn binding. Passing an already-bound channel
           // would force every later turn back onto the first turn's stamp.
-          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers, taskId })
+          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers, taskId, autoCompact })
         } catch (e) {
           if (resumeSessionId || mcpEndpoint || !(e instanceof AcpBootError) || !canReplayTurn(e)) throw e
           const events = bindTurn(rawEvents, turn)
@@ -190,7 +199,7 @@ export function createDshBackend(
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // headless 没有系统提示层：宿主提示拼在任务前，不能丢
       const headlessPrompt = systemPrompt?.trim() ? `${systemPrompt}\n\n${prompt}` : prompt
-      const r = await runOnce(headlessPrompt, workdir, events, (runner) => { own = runner }, credentials, taskId)
+      const r = await runOnce(headlessPrompt, workdir, events, (runner) => { own = runner }, credentials, taskId, autoCompact)
       if (!r.ok) throw new Error(r.error || 'dsh 回合失败')
       return {
         sessionId: `dsh_${Date.now().toString(36)}`,

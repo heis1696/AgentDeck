@@ -13,7 +13,7 @@ import {
 import { handleZcodeSessionEvent } from './events-session'
 import { createZcodeOpenPermissions } from './open-permissions'
 import { mapZcodePermissionOptions, resolveZcodePermissionReply, zcodeAutoAllowResponse } from './turn'
-import { parseZcodeContextUsage } from './usage'
+import { isZcodeMainUsage, parseZcodeContextUsage } from './usage'
 import type { ZcodeTurnContext } from './types'
 
 const asString = zcodeString
@@ -117,18 +117,18 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
         turn.emit({ kind: 'status', text: `⚠ ${error}` })
         context.wakeCompactWaiter({ ok: false, error })
       }
-      // 兼容 state.updated 的 patch.contextUsage 快照
-      if (patch.contextUsage !== undefined) {
-        const parsed = parseZcodeContextUsage(patch.contextUsage, context.currentModelLabel())
-        if (parsed) context.reportContextUsage(compacted ? { ...parsed, compactEvent: true } : parsed)
-        else if (compacted) context.emitCompactEvent()
-      } else if (compacted) {
-        context.emitCompactEvent()
-      }
       // 压缩成功终态：唤醒等待中的手动压缩（无论有没有上下文快照），并复位进行中状态行去重
       if (compacted) {
         compactRunningAnnounced = false
-        context.wakeCompactWaiter({ ok: true })
+        const parsed = parseZcodeContextUsage(patch.contextUsage, context.currentModelLabel())
+        const postUsage = parsed ? { ...parsed, compactEvent: true } : undefined
+        if (postUsage) context.reportContextUsage(postUsage)
+        else context.emitCompactEvent()
+        context.wakeCompactWaiter({ ok: true, ...(postUsage ? { contextUsage: postUsage } : {}) })
+      } else if (!compactStarted && !compactFailed && !compactCancelled && !context.compactWaiter
+        && isZcodeMainUsage(params) && isZcodeMainUsage(patch)) {
+        const parsed = parseZcodeContextUsage(patch.contextUsage, context.currentModelLabel())
+        if (parsed) context.reportContextUsage(parsed)
       }
       if (status) turn.emit({ kind: 'status', text: `session:${status}` })
       return
@@ -138,18 +138,18 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
       const kind: string = String(telemetry.kind ?? '')
       if (kind === 'compaction.terminal') {
         // 手动压缩的终态事实：成功发压缩事件并唤醒 waiter，失败/中断把原因回给调用方
-        if (telemetry.usage !== undefined) context.maybeEmitUsageFallback(telemetry.usage)
         const status = asString(telemetry.status)
         if (status === 'completed' || status === 'success') {
           compactRunningAnnounced = false
           // 压缩后真实 token 数优先于纯布尔压缩事件（telemetry 无该字段时保持原行为）
           const postTokens = zcodePostCompactTokens(telemetry)
-          if (postTokens !== undefined) context.reportContextUsage({ compactEvent: true, usedTokens: postTokens })
+          const postUsage = postTokens !== undefined ? { compactEvent: true, usedTokens: postTokens } : undefined
+          if (postUsage) context.reportContextUsage(postUsage)
           else context.emitCompactEvent()
           // 按 trigger 发清晰状态行（manual/auto/reactive 等）
           const postNote = postTokens !== undefined ? `：压缩后 ${postTokens} tokens` : ''
           turn.emit({ kind: 'status', text: `✦ ZCode 上下文压缩完成（${zcodeCompactTriggerLabel(asString(telemetry.trigger))}）${postNote}` })
-          context.wakeCompactWaiter({ ok: true })
+          context.wakeCompactWaiter({ ok: true, ...(postUsage ? { contextUsage: postUsage } : {}) })
         } else {
           compactRunningAnnounced = false
           context.wakeCompactWaiter({
@@ -173,7 +173,7 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
           if (u && !turn.swallowingStaleTurnEnd && (u.tokenCount || u.durationMs)) {
             turn.emit({ kind: 'usage', data: { tokenCount: u.tokenCount, durationMs: u.durationMs, toolCallCount: u.toolCallCount } })
           }
-          if (telemetry.usage !== undefined && !abandoning) context.maybeEmitUsageFallback(telemetry.usage)
+          if (telemetry.usage !== undefined && !abandoning && isZcodeMainUsage(telemetry)) context.maybeEmitUsageFallback(telemetry.usage)
           ctx.handleTurnEnd({
             response: turn.currentText,
             ok: telemetry.status === 'success',

@@ -2,7 +2,7 @@ import type { ContextUsagePatch } from '../../../shared/types'
 import { jsonObject, jsonString, resolveBackendCwd, type JsonObject } from '../cli-common'
 import { resolveCli } from '../cli-locator'
 import { CodexRpcConnection, CodexRpcError } from '../codex-rpc'
-import { parseCodexTokenUsage } from '../codex-session-reader'
+import { isCodexContextEstimate, parseCodexTokenUsage } from '../codex-session-reader'
 import type { AgentBackend, BackendSessionEvents } from '../types'
 import { CodexTurnEvents } from './turn-events'
 
@@ -11,7 +11,8 @@ const COMPACT_TURN_GRACE_MS = 100
 
 export function codexRpcContextUsage(params: JsonObject, model?: string): ContextUsagePatch | undefined {
   const usage = jsonObject(params.tokenUsage ?? params.token_usage)
-  return parseCodexTokenUsage(usage.last, usage.modelContextWindow ?? usage.model_context_window, model)
+  const patch = parseCodexTokenUsage(usage.last, usage.modelContextWindow ?? usage.model_context_window, model)
+  if (patch && !isCodexContextEstimate(patch)) return patch
 }
 
 type CompactEvents = Partial<Pick<BackendSessionEvents, 'onEvent' | 'onContextUsage'>>
@@ -37,6 +38,7 @@ export class CodexCompaction {
   receive(method: string, params: JsonObject, previousTurns?: ReadonlySet<string>): void {
     if (params.threadId !== this.threadId) return
     if (method === 'thread/tokenUsage/updated') {
+      if (!this.usage?.compactEvent) return
       const patch = codexRpcContextUsage(params, this.model)
       if (patch) this.report(patch)
       return

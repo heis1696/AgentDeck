@@ -12,6 +12,7 @@ import { resolveCollabProtocol } from './collab-protocol'
 import { deliveryRepoKey, hasOpenDelivery } from './merge-queue'
 import { recordRelayInput } from './runner/relay-input'
 import { transferableReviewEntries } from './delivery-handoff'
+import { autoCompactFor, usesHostCompact, type AutoCompactSettings } from '../shared/auto-compact'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { type BorrowCall } from '../shared/borrow'
@@ -184,7 +185,7 @@ export class TaskRunner {
   private store: TaskStore
   private backends: Map<string, AgentBackend>
   private opts: () => {
-    concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean
+    concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean; autoCompact?: AutoCompactSettings
     turnIdleTimeoutMs?: number; permissionTimeoutMs?: number
     maxRetryAttempts?: number; retryBackoffMs?: number
     delegateMaxRounds?: number; delegateMaxTotalRounds?: number; delegateMaxDepth?: number
@@ -283,7 +284,7 @@ export class TaskRunner {
   constructor(
     store: TaskStore,
     backends: Map<string, AgentBackend>,
-    opts: () => { concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean },
+    opts: () => { concurrency: number; mode: string; notify: boolean; workerConcurrency?: number; codexControlled?: boolean; autoCompact?: AutoCompactSettings },
     onTaskChanged?: (task: Task) => void,
     ports: Partial<RunnerPorts> = {}
   ) {
@@ -2622,7 +2623,9 @@ export class TaskRunner {
       const model = task.council?.model ?? me?.model
       const resolved = this.resolveConnection(task.agentId, task.council)
       observation = this.predictionRunModels.observe(task, me, backend.id, model, resolved?.preset, launch.thinking, claim, turn.stamp, launch.events)
+      const autoCompact = autoCompactFor(this.opts().autoCompact, backend.id)
       return backend.start({
+        ...(autoCompact ? { autoCompact } : {}),
         idleTimeoutMs: this.backendIdleBudgetMs(taskId),
         prompt: launch.prompt,
         workdir: this.store.backendCwd(launch.cwdTask, backend.resumeRequiresSameCwd),
@@ -3419,6 +3422,7 @@ export class TaskRunner {
       failTask,
       pushTask,
       acquireFollowUpAgentSlot: (task, claim) => this.acquireFollowUpAgentSlot(task, claim),
+      compactBeforeFollowUp: (claim) => this.compactBeforeFollowUp(claim),
       endRun: (taskId, runId) => this.endRun(taskId, runId),
       trackTurn: (taskId, promise) => this.trackMap(this.activeTurns, taskId, promise)
     }
@@ -3536,9 +3540,28 @@ export class TaskRunner {
    * 在途态走 IssuePipeline begin/end 登记（热更 isIdle 可感知，绝不泄漏），并互斥于 followUp。
    */
   async compactSession(taskId: string, instructions?: string): Promise<ContextCompactResult> {
+    return this.performCompact(taskId, instructions)
+  }
+
+  /** Only the holder of a newly claimed follow-up can compress before sending its first message. */
+  private compactBeforeFollowUp(claim: RunClaim): Promise<ContextCompactResult> | undefined {
+    if (this.shuttingDown || !this.isCurrentRun(claim)) return
+    const task = this.store.get(claim.taskId)
+    if (!task || task.meetingId || !usesHostCompact(task.backend)) return
+    const rule = autoCompactFor(this.opts().autoCompact, task.backend)
+    const usage = task.contextUsage
+    if (rule?.mode !== 'on' || !usage?.maxTokens || usage.pendingMeasurement || usage.aggregateFallback
+      || usage.usedTokens * 100 < usage.maxTokens * rule.threshold) return
+    return this.performCompact(task.id, undefined, claim)
+  }
+
+  private async performCompact(taskId: string, instructions?: string, automatic?: RunClaim): Promise<ContextCompactResult> {
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
-    if (task.status === 'running') return { ok: false, error: '任务正在运行，请待当前回合结束后再压缩上下文' }
+    if (automatic && (task.status !== 'running' || task.runId !== automatic.runId || !this.isCurrentRun(automatic))) {
+      return { ok: false, error: '续聊已失效' }
+    }
+    if (!automatic && task.status === 'running') return { ok: false, error: '任务正在运行，请待当前回合结束后再压缩上下文' }
     if (task.status === 'queued') return { ok: false, error: '任务尚未启动，暂无可压缩的会话上下文' }
     if (task.meetingId) return { ok: false, error: '会议会话暂不支持手动压缩上下文' }
     if (this.taskScopes.peek(taskId)?.compacting) return { ok: false, error: '正在压缩会话上下文，请稍候' }
@@ -3560,22 +3583,22 @@ export class TaskRunner {
       runId: task.runId,
       executionOwner: task.executionOwner
     }
-    const beforeTokens = task.contextUsage?.usedTokens
+    const beforeTokens = task.contextUsage?.pendingMeasurement ? undefined : task.contextUsage?.usedTokens
     const pipelineKey = `compact:${taskId}:${Date.now()}`
     const scope = this.taskScopes.of(taskId)
     scope.compacting = true
     this.pipeline.begin(pipelineKey)
     const applyPatch = (patch: ContextUsagePatch) => {
       const current = this.store.get(taskId)
-      if (!current) return undefined
+      if (!current || current.sessionId !== task.sessionId || !this.store.matches(taskId, captured)) return undefined
       const next = mergeContextUsage(current.contextUsage, patch, { backend: current.backend })
       if (sameContextUsage(current.contextUsage, next)) return current.contextUsage
       const updated = this.store.updateIf(taskId, captured, { contextUsage: next })
       if (updated) this.pushTask(taskId)
-      return updated?.contextUsage ?? next
+      return updated?.contextUsage
     }
     try {
-      this.note(taskId, '🗜 正在压缩会话上下文…', captured)
+      this.note(taskId, automatic ? '🗜 已达到自动压缩阈值，正在续聊前压缩上下文…' : '🗜 正在压缩会话上下文…', captured)
       const me = this.resolveHostContext(task, backend).me
       const model = task.council?.model ?? me?.model
       const connection = this.resolveConnection(task.agentId, task.council)?.connection
@@ -3584,6 +3607,7 @@ export class TaskRunner {
         try {
           res = await liveSession.compact(instructions)
         } catch (err) {
+          if (automatic && !this.isCurrentRun(automatic)) return { ok: false, error: '续聊已失效' }
           if (canOfflineCompact && backend.compactSession && task.sessionId) {
             res = await backend.compactSession({
               sessionId: task.sessionId,
@@ -3613,7 +3637,8 @@ export class TaskRunner {
         return { ok: false, error: err, beforeTokens }
       }
       const merged = applyPatch({ ...(res.contextUsage ?? {}), compactEvent: true })
-      const afterTokens = merged?.usedTokens
+      if (!merged) return { ok: false, error: '压缩期间会话已变更' }
+      const afterTokens = merged.pendingMeasurement ? undefined : merged.usedTokens
       const deltaNote = beforeTokens !== undefined && afterTokens !== undefined && afterTokens !== beforeTokens
         ? `（${fmtTokens(beforeTokens)} → ${fmtTokens(afterTokens)} tokens）`
         : ''

@@ -25,6 +25,10 @@ export interface ContextBreakdownItem {
  */
 export interface TaskContextUsage {
   usedTokens: number
+  /** No measurement since a model switch, initial metadata or compaction. */
+  pendingMeasurement?: boolean
+  /** A legacy terminal total is only an estimate, never a trigger for compression. */
+  aggregateFallback?: boolean
   maxTokens?: number
   maxTokensSource?: ContextWindowSource
   /** 自动压缩触发阈值（token 数，若后端或配置已知，如 ZCode 或 DSH 80%） */
@@ -54,12 +58,12 @@ export interface TaskContextUsage {
 }
 
 /** 后端上报增量快照的输入形（可携带 compactEvent 显式标记一次压缩发生） */
-export type ContextUsagePatch = Partial<Omit<TaskContextUsage, 'updatedAt'>> & {
+export type ContextUsagePatch = Partial<Omit<TaskContextUsage, 'updatedAt' | 'pendingMeasurement'>> & {
   updatedAt?: number
   /** 显式标记本条上报对应一次上下文压缩事件（触发 compactions + 1 与 lastCompactedAt 更新） */
   compactEvent?: boolean
-  /** A result total may backfill the live gauge but is not a per-request measurement. */
-  aggregateFallback?: boolean
+  /** Stop showing an earlier threshold when the active CLI setting disables it. */
+  clearAutoCompactThreshold?: boolean
 }
 
 /** 主动触发会话原生压缩的统一回执 */
@@ -111,7 +115,14 @@ const SOURCE_PRIORITY: Record<ContextWindowSource, number> = {
 }
 
 /** 具备显式压缩事件的后端：绝不按单次用量波动猜测隐式压缩，防止合法步数变化误计假压缩 */
-const EXPLICIT_COMPACT_BACKENDS = new Set(['zcode', 'claude', 'codex', 'pi', 'opencode', 'workbuddy'])
+const EXPLICIT_COMPACT_BACKENDS = new Set(['zcode', 'claude', 'codex', 'pi', 'opencode', 'workbuddy', 'agy'])
+
+function contextModelChanged(previous?: string, next?: string): boolean {
+  if (!previous || !next?.trim()) return false
+  const provider = (model: string) => model.slice(0, Math.max(0, model.lastIndexOf('/'))).trim().toLowerCase()
+  return normalizeModelKey(previous) !== normalizeModelKey(next)
+    || Boolean(provider(previous) && provider(next) && provider(previous) !== provider(next))
+}
 
 /** 归一模型名：去 provider/ 前缀与尾部思考档位后缀（-xhigh / (High) 等）以便查窗口表 */
 export function normalizeModelKey(model?: string): string {
@@ -183,6 +194,8 @@ export function inferModelContextWindow(
     if (/^hy3/.test(key)) return { maxTokens: 192_000, source: 'inferred' }
   }
 
+  // Identified but unknown model families must not inherit a different model's window.
+  if (raw) return null
   // 尚无模型名时的保守后端默认兜底（一旦收到真实 model 或 provider maxTokens 立即覆盖）
   if (backend === 'claude') return { maxTokens: 200_000, source: 'inferred' }
   if (backend === 'agy') return { maxTokens: 1_000_000, source: 'inferred' }
@@ -205,14 +218,14 @@ function unitRate(v: unknown): number | undefined {
 
 /** 计算上下文占用比（0..1，上限未知时返回 null；超限时保留真实比值方便展示 >100%） */
 export function computeContextRatio(usage: TaskContextUsage | undefined | null): number | null {
-  if (!usage || !Number.isFinite(usage.usedTokens) || usage.usedTokens < 0) return null
+  if (!usage || usage.pendingMeasurement || !Number.isFinite(usage.usedTokens) || usage.usedTokens < 0) return null
   if (!usage.maxTokens || !Number.isFinite(usage.maxTokens) || usage.maxTokens <= 0) return null
   return usage.usedTokens / usage.maxTokens
 }
 
 /** 计算三档预警级别：normal（<65%）/ warn（65%-84%）/ critical（≥85% 或逼近自动压缩线） */
 export function contextAlertTier(usage: TaskContextUsage | undefined | null): ContextAlertTier {
-  if (!usage) return 'normal'
+  if (!usage || usage.pendingMeasurement || usage.aggregateFallback) return 'normal'
   const ratio = computeContextRatio(usage)
   const threshold = usage.autoCompactThresholdTokens
   if (threshold && threshold > 0 && usage.usedTokens >= threshold * 0.95) return 'critical'
@@ -260,9 +273,13 @@ export function mergeContextUsage(
 ): TaskContextUsage {
   const now = typeof patch.updatedAt === 'number' && Number.isFinite(patch.updatedAt) ? patch.updatedAt : Date.now()
   const model = (typeof patch.model === 'string' && patch.model.trim()) ? patch.model.trim() : prev?.model
-  const modelChanged = Boolean(prev?.model && model && normalizeModelKey(prev.model) !== normalizeModelKey(model))
-
-  const nextUsed = nonNegInt(patch.usedTokens) ?? prev?.usedTokens ?? 0
+  const modelChanged = contextModelChanged(prev?.model, model)
+  const measured = nonNegInt(patch.usedTokens)
+  const reset = modelChanged || patch.compactEvent === true
+  const prior = reset ? undefined : prev
+  const pendingMeasurement = measured === undefined && (!prior || prior.pendingMeasurement)
+  const aggregateFallback = measured !== undefined ? patch.aggregateFallback : prior?.aggregateFallback
+  const nextUsed = measured ?? prior?.usedTokens ?? 0
   const incomingMax = positiveInt(patch.maxTokens)
   const incomingSource: ContextWindowSource | undefined = incomingMax
     ? (patch.maxTokensSource ?? 'provider')
@@ -304,6 +321,7 @@ export function mergeContextUsage(
   } else if (
     prev
     && !modelChanged
+    && !prev.aggregateFallback
     && patch.aggregateFallback !== true
     && (!opts?.backend || !EXPLICIT_COMPACT_BACKENDS.has(opts.backend))
     && prev.usedTokens >= 30_000
@@ -317,21 +335,25 @@ export function mergeContextUsage(
     lastCompactedAt = now
   }
 
-  const inputTokens = nonNegInt(patch.inputTokens) ?? (patch.usedTokens !== undefined ? undefined : prev?.inputTokens)
-  const cacheReadTokens = nonNegInt(patch.cacheReadTokens) ?? (patch.usedTokens !== undefined ? undefined : prev?.cacheReadTokens)
-  const cacheWriteTokens = nonNegInt(patch.cacheWriteTokens) ?? (patch.usedTokens !== undefined ? undefined : prev?.cacheWriteTokens)
-  const outputTokens = nonNegInt(patch.outputTokens) ?? (patch.usedTokens !== undefined ? undefined : prev?.outputTokens)
-  const reasoningTokens = nonNegInt(patch.reasoningTokens) ?? (patch.usedTokens !== undefined ? undefined : prev?.reasoningTokens)
+  const details = measured === undefined ? prior : undefined
+  const inputTokens = nonNegInt(patch.inputTokens) ?? details?.inputTokens
+  const cacheReadTokens = nonNegInt(patch.cacheReadTokens) ?? details?.cacheReadTokens
+  const cacheWriteTokens = nonNegInt(patch.cacheWriteTokens) ?? details?.cacheWriteTokens
+  const outputTokens = nonNegInt(patch.outputTokens) ?? details?.outputTokens
+  const reasoningTokens = nonNegInt(patch.reasoningTokens) ?? details?.reasoningTokens
   const explicitHitRate = unitRate(patch.cacheHitRate)
-  const cacheHitRate = explicitHitRate ?? computeCacheHitRate({ inputTokens, cacheReadTokens }) ?? (patch.usedTokens !== undefined ? undefined : prev?.cacheHitRate)
+  const cacheHitRate = explicitHitRate ?? computeCacheHitRate({ inputTokens, cacheReadTokens }) ?? details?.cacheHitRate
 
-  const autoCompactThresholdTokens = positiveInt(patch.autoCompactThresholdTokens) ?? (modelChanged ? undefined : prev?.autoCompactThresholdTokens)
+  const autoCompactThresholdTokens = patch.clearAutoCompactThreshold ? undefined :
+    positiveInt(patch.autoCompactThresholdTokens) ?? (modelChanged || maxTokens !== prev?.maxTokens ? undefined : prev?.autoCompactThresholdTokens)
   const breakdown = Array.isArray(patch.breakdown) && patch.breakdown.length > 0
     ? patch.breakdown.filter((item) => item && typeof item.source === 'string' && ((item.chars ?? 0) > 0 || (item.tokens ?? 0) > 0))
-    : prev?.breakdown
+    : prior?.breakdown
 
   return {
     usedTokens: nextUsed,
+    ...(pendingMeasurement ? { pendingMeasurement: true } : {}),
+    ...(aggregateFallback ? { aggregateFallback: true } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(maxTokensSource ? { maxTokensSource } : {}),
     ...(autoCompactThresholdTokens !== undefined ? { autoCompactThresholdTokens } : {}),
@@ -354,6 +376,8 @@ export function sameContextUsage(a?: TaskContextUsage, b?: TaskContextUsage): bo
   if (!a || !b) return a === b
   if (
     a.usedTokens !== b.usedTokens
+    || a.pendingMeasurement !== b.pendingMeasurement
+    || a.aggregateFallback !== b.aggregateFallback
     || a.maxTokens !== b.maxTokens
     || a.maxTokensSource !== b.maxTokensSource
     || a.autoCompactThresholdTokens !== b.autoCompactThresholdTokens

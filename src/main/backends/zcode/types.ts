@@ -111,20 +111,22 @@ export interface ZcodeTurnState {
   isClosedTurn: (turnId: string) => boolean
 }
 
+type ZcodeCompactTerminal = { ok: boolean; error?: string; contextUsage?: ContextUsagePatch }
+
 export interface ZcodeContextState {
-  /** 最近一次上下文快照（session.compact 回执用） */
+  /** 最近一次已上报的上下文快照 */
   latestContextUsage: ContextUsagePatch | null
   /** 本回合是否已收到 CLI 直报的 contextUsage（决定回合终态是否需要目录兜底） */
   sawProviderContextUsage: boolean
   /** 手动压缩终态 waiter（compaction.terminal / state.updated session_compacted 唤醒） */
-  compactWaiter: { resolve: (result: { ok: boolean; error?: string }) => void; timer: NodeJS.Timeout } | null
+  compactWaiter: { resolve: (result: ZcodeCompactTerminal) => void; timer: NodeJS.Timeout } | null
   selection: ZcodeModelSelection | null
   observedModel?: string
   appliedThinking: ThinkingLevel | undefined
   currentModelLabel: () => string | undefined
   resetContextTurnState: () => void
-  wakeCompactWaiter: (result: { ok: boolean; error?: string }) => void
-  waitCompactTerminal: (timeoutMs: number) => Promise<{ ok: boolean; error?: string }>
+  wakeCompactWaiter: (result: ZcodeCompactTerminal) => void
+  waitCompactTerminal: (timeoutMs: number) => Promise<ZcodeCompactTerminal>
   reportContextUsage: (patch: ContextUsagePatch, opts?: { provider?: boolean }) => void
   emitCompactEvent: () => void
   maybeEmitUsageFallback: (rawUsage: unknown) => void

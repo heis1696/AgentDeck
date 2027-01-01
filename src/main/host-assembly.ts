@@ -78,11 +78,12 @@ export function registerHostBackends(backends: Map<string, AgentBackend>, source
 }
 
 /** 两个宿主都传给 TaskRunner 的设置字段；须在选项取值函数内调用，才能读到最新设置 */
-export function hostRunnerOptions(settings: AppSettings) {
+export function hostRunnerOptions(settings: AppSettings, readAutoCompact = () => settings.autoCompact) {
   return {
     concurrency: settings.concurrency,
     mode: settings.mode,
     codexControlled: settings.codexControlled === true,
+    get autoCompact() { return readAutoCompact() },
     notify: settings.notifyOnDone,
     workerConcurrency: settings.workerConcurrency,
     turnIdleTimeoutMs: settings.turnIdleTimeoutMs,

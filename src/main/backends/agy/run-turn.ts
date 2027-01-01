@@ -35,7 +35,8 @@ export async function runAgyTurn(
   idleTimeoutMs?: number,
   thinkingProtocol?: string,
   extraMcpServers?: readonly BackendExtraMcpServer[],
-  taskId?: string
+  taskId?: string,
+  autoCompactOverride?: string
 ): Promise<{ sessionId: string } & BackendTurnResult> {
   const resolved = resolveAgy()
   if (!resolved) throw new Error('PATH 或默认安装路径上找不到 agy')
@@ -81,7 +82,7 @@ export async function runAgyTurn(
     // 等待失败的请求没有写入 overlay，也不能清理仍在运行的同任务回合的目录。
     config.overlayDir = getOverlayDir?.()
     if (config.overlayDir) syncAgyOverlayDir(config.overlayDir, systemPrompt, mcpEndpoint, extraMcpServers)
-    ctx = startAgyProcess(config, resolved, lease, waiting)
+    ctx = startAgyProcess(config, resolved, lease, waiting, autoCompactOverride)
     handle.runner = ctx.settlement.runner
   } catch (err) {
     lease?.release()
@@ -94,7 +95,7 @@ export async function runAgyTurn(
   return ctx.settlement.done
 }
 
-function startAgyProcess(config: AgyTurnConfig, resolved: ResolvedCli, lease: AgyLease, waiting: AbortController): AgyTurnContext {
+function startAgyProcess(config: AgyTurnConfig, resolved: ResolvedCli, lease: AgyLease, waiting: AbortController, autoCompactOverride?: string): AgyTurnContext {
   const { prompt, workdir, resumeSessionId, events, model, thinking, thinkingProtocol, overlayDir, idleTimeoutMs, taskId } = config
   const trimmedModel = model?.trim() || ''
   const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? agyEffortLevel(thinking, thinkingProtocol) : undefined
@@ -140,6 +141,7 @@ function startAgyProcess(config: AgyTurnConfig, resolved: ResolvedCli, lease: Ag
     prefixArgs: resolved.prefixArgs,
     args,
     cwd: workdir,
+    env: autoCompactOverride ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: autoCompactOverride } : undefined,
     stdin: stdinPayload,
     taskId,
     onSideChannel: (_obj, stopped) => stopped || settlement.settled,

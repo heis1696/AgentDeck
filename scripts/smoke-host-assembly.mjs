@@ -59,7 +59,7 @@ const recordingBackends = {
 }
 
 const SHARED_OPTION_KEYS = [
-  'autoMergeToBase', 'codexControlled', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
+  'autoCompact', 'autoMergeToBase', 'codexControlled', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
   'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'rulesInjectMaxChars', 'turnIdleTimeoutMs', 'workerConcurrency'
 ]
 const PORT_FIELDS = {
@@ -142,6 +142,12 @@ try {
       }
       // consult / council / borrow / clone 字段 sidecar 不传，也不补默认值
       assert.deepEqual(Object.keys(runtime.runner.opts()).sort(), SHARED_OPTION_KEYS)
+      const file = path.join(runtime.userDataDir, 'settings.json')
+      assert.equal(runtime.runner.opts().autoCompact, undefined)
+      fs.writeFileSync(file, JSON.stringify({ autoCompact: { pi: { mode: 'on', threshold: 78 }, agy: { mode: 'off' } } }))
+      assert.deepEqual(runtime.runner.opts().autoCompact, { pi: { mode: 'on', threshold: 78 } })
+      fs.writeFileSync(file, JSON.stringify({ autoCompact: {} }))
+      assert.deepEqual(runtime.runner.opts().autoCompact, {})
       for (const kind of ['child-task', 'dispatch-ack', 'background-task', 'turn', 'tool-call', 'worktree-build']) {
         assert.equal(runtime.monitorManager.modeFor(kind), 'enforce', kind)
       }

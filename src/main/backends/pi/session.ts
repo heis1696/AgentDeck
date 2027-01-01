@@ -5,7 +5,7 @@ import { withdrawPiDialogs } from './settlement'
 import { CLOSE_GRACE_MS } from './rpc'
 import { COMPACT_TIMEOUT_MS } from './compact'
 import { cleanupFiles } from './temp-files'
-import { querySessionContextStats, settleTurnNow, stopActiveOrProcess } from './settlement'
+import { parseCompactionAfterTokens, piContextMetadata, querySessionContextStats, settleTurnNow, stopActiveOrProcess } from './settlement'
 import type { PiSessionContext } from './types'
 import type { PiExecuteTurn } from './run-turn'
 
@@ -61,6 +61,10 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
       if (ctx.scope.activeTurn) return { ok: false, error: '当前回合仍在进行，请待回合结束后再压缩上下文' }
       if (ctx.scope.compactInFlight) return { ok: false, error: '正在压缩会话上下文，请稍候' }
       ctx.scope.compactInFlight = true
+      const previousContextTokens = ctx.scope.lastContextTokens
+      const compactEvents = ctx.scope.lastTurnEvents
+      const turnChain = ctx.scope.turnChain
+      const isStillIdle = () => !ctx.scope.activeTurn && ctx.scope.turnChain === turnChain && !ctx.scope.closed
       let eventPatch: ContextUsagePatch | undefined
       let eventError: string | undefined
       ctx.scope.compactObserver = (result) => {
@@ -79,21 +83,26 @@ export function buildPiSession(ctx: PiSessionContext, executeTurn: PiExecuteTurn
           return { ok: false, error: jsonString(res.error) || 'pi compact 失败' }
         }
         const resData = jsonObject(res.data)
-        const resAfter = jsonNumber(resData.estimatedTokensAfter) ?? jsonNumber(resData.tokensAfter)
-        let afterTokens = (resAfter !== undefined && resAfter > 0 ? Math.round(resAfter) : undefined) ?? eventPatch?.usedTokens
+        let afterTokens = parseCompactionAfterTokens(resData) ?? eventPatch?.usedTokens
         if (!afterTokens || !ctx.scope.knownContextWindow) {
           const stats = await querySessionContextStats(ctx.conn)
           if (eventError) return { ok: false, error: eventError }
-          if (!ctx.scope.knownContextWindow && stats.contextWindow) ctx.scope.knownContextWindow = stats.contextWindow
-          if (!afterTokens && stats.tokens) afterTokens = stats.tokens
+          if (isStillIdle()) {
+            if (!ctx.scope.knownContextWindow && stats.contextWindow) ctx.scope.knownContextWindow = stats.contextWindow
+            const tokensBefore = jsonNumber(resData.tokensBefore)
+            afterTokens ??= eventPatch?.usedTokens
+            if (stats.tokens !== tokensBefore && stats.tokens !== previousContextTokens) afterTokens ??= stats.tokens
+          }
         }
         const patch: ContextUsagePatch = {
           compactEvent: true,
           ...(afterTokens ? { usedTokens: afterTokens } : {}),
-          ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
-          ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
+          ...piContextMetadata(ctx.scope)
         }
-        ctx.scope.lastTurnEvents.onContextUsage?.(patch)
+        if (isStillIdle()) {
+          if (afterTokens) ctx.scope.lastContextTokens = afterTokens
+          compactEvents.onContextUsage?.(patch)
+        }
         return { ok: true, contextUsage: patch }
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err)

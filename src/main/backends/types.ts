@@ -345,6 +345,7 @@ export interface AgentBackend {
     mode: string
     /** 只有显式启用并经平台能力核验的 Codex 会话才用受控审批。失败不得回落到跳过审批的 exec。 */
     codexControlled?: boolean
+    autoCompact?: import('../../shared/auto-compact').AutoCompactRule
     /** agent 钉死的模型覆盖（形如 glm-5.2 或 providerId/modelId）；空 = 平台默认 */
     model?: string
     /** 思考强度档位（空 = 平台默认）：zcode 选 variant/预设档，claude 注入 effort+预算 env，codex 拼 model_reasoning_effort，dsh 走 ACP env；opencode 不支持 */

@@ -223,6 +223,56 @@ const checkToggleLabelSafety = async () => {
   assert.equal(await box.isChecked(), !before, 'clicking blank card space below a checkbox row leaves it unchanged')
 }
 
+const checkAutoCompact = async () => {
+  await page.evaluate(() => window.__settings.probe.resetAll())
+  await openSection('runtime')
+  const card = page.locator('.compact-settings')
+  const row = id => card.locator('[data-compact-policy="' + id + '"]')
+  const select = async (id, name) => {
+    await row(id).locator('.menu-trigger').click()
+    await row(id).getByRole('option', { name, exact: true }).click()
+  }
+  const save = card.getByRole('button', { name: '保存压缩设置' })
+  assert.equal(await card.locator('[data-compact-policy]').count(), 8)
+  assert.equal(await save.isDisabled(), true)
+  await select('zcode', '续聊前压缩')
+  await row('zcode').locator('input').fill('72')
+  await select('codex', '开启')
+  await row('codex').locator('input').last().fill('125000')
+  await select('claude', '关闭')
+  await select('opencode', '开启')
+  await select('dsh', '开启')
+  await row('dsh').locator('input').fill('16')
+  assert.equal(await save.isDisabled(), true)
+  await row('dsh').locator('input').fill('85')
+  await select('agy', '自定义阈值')
+  await page.evaluate(() => { window.__settings.probe.failSaves = true })
+  await save.click()
+  await card.getByRole('alert').waitFor()
+  assert.equal(await row('zcode').locator('input').inputValue(), '72')
+  await page.evaluate(() => { window.__settings.probe.failSaves = false })
+  await save.click()
+  await card.getByRole('status').waitFor()
+  const saved = await page.evaluate(() => window.__settings.getSettings().autoCompact)
+  assert.deepEqual(saved, {
+    zcode: { mode: 'on', threshold: 72 }, codex: { mode: 'on', threshold: 80, tokenLimit: 125000 },
+    claude: { mode: 'off' }, opencode: { mode: 'on', threshold: 20000 },
+    dsh: { mode: 'on', threshold: 85 }, agy: { mode: 'on', threshold: 80 }
+  })
+  await page.setViewportSize({ width: 1440, height: 1080 })
+  await card.screenshot({ path: path.join(screenshots, 'compact-settings.png') })
+  await page.setViewportSize({ width: 420, height: 800 })
+  await checkSectionGeometry(420, 'custom', 'runtime')
+  assert.equal(await card.locator('.compact-policy-number span').evaluateAll(labels =>
+    labels.every(el => el.clientHeight < el.closest('label').querySelector('input').clientHeight)), true, 'threshold labels stay on one line')
+  await select('codex', '跟随 CLI')
+  await save.click()
+  await card.getByRole('status').waitFor()
+  delete saved.codex
+  assert.deepEqual(await page.evaluate(() => window.__settings.getSettings().autoCompact), saved)
+  console.log('PASS automatic compaction: eight rows, limits, retry, save, narrow layout, reset one backend')
+}
+
 const checkDisabledControls = async () => {
   await openSection('runtime')
   await page.evaluate(() => window.__settings.probe.reset())
@@ -523,6 +573,7 @@ try {
     }
   }
 
+  await group('auto-compact', checkAutoCompact)
   await page.screenshot({ path: path.join(screenshots, '1440-dark-section-geometry.png') })
   assert.deepEqual(errors, [], `renderer has no exceptions: ${JSON.stringify(errors)}`)
   console.log(JSON.stringify({ screenshots, sections: SECTIONS, geometryCases, checks: checks.length, failedChecks: checks.filter((item) => !item.ok), errors }, null, 2))

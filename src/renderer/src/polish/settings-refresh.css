@@ -49,6 +49,26 @@
 .settings-page .settings-search-results { max-height: min(36vh, 320px); overflow-y: auto; }
 .settings-page .settings-card > .field + .field { padding-top: 16px; border-top: 1px solid var(--border); }
 .settings-page .settings-card .hint { line-height: 1.5; }
+.compact-settings h4 { margin: var(--space-5) 0 var(--space-1); font-size: var(--text-body); }
+.compact-settings h4 + .hint { margin-bottom: var(--space-3); }
+.compact-settings h3 + .hint + .compact-policy { border-top: none; padding-top: 0; }
+.compact-settings .compact-policy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.compact-policy-desc { display: grid; gap: var(--space-1); flex: 1 1 15rem; min-width: 0; }
+.compact-policy-desc strong { font-size: var(--text-body); font-weight: var(--weight-medium); }
+.compact-policy-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.settings-page .settings-stack .compact-policy-controls .menu-trigger { justify-content: space-between; }
+.compact-policy-number { display: flex; align-items: center; gap: var(--space-2); white-space: nowrap; color: var(--text-dim); font-size: var(--text-caption); }
+.settings-page .settings-stack .compact-policy-number input[type='number'] { width: 7rem; min-width: 0; font-variant-numeric: tabular-nums; }
+.settings-page .settings-stack .compact-policy-number input[max='100'] { width: 5rem; }
+.compact-settings .field-error { flex-basis: 100%; }
+.compact-settings > .row { margin-top: var(--space-3); flex-wrap: wrap; }
 .settings-page .settings-card input:not([type='checkbox']):not([type='range']) { max-width: 100%; }
 .settings-page .chat-palette-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
 .settings-page :is(button, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

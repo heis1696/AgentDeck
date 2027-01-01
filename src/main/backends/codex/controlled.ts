@@ -10,7 +10,7 @@ import { bindTurn, readTurnDelivery, type AgentBackend, type BackendSession, typ
 import { CodexApprovals } from './approvals'
 import { CodexCompaction, codexRpcContextUsage } from './compact'
 import { codexEffortFor } from './models'
-import { codexSystemArgs } from './options'
+import { codexCompactConfig, codexSystemArgs } from './options'
 import { CodexTurnEvents } from './turn-events'
 
 type StartOptions = Parameters<AgentBackend['start']>[0]
@@ -229,11 +229,12 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
     opts.events.onLaunch?.({ stop })
     const version = await rpc.initialize()
     const policy = { cwd, approvalPolicy: 'on-request', sandbox: 'read-only' }
-    const config = opts.thinking
-      ? { model_reasoning_effort: codexEffortFor(opts.thinking, ladderFor({ backend: 'codex', model: opts.model,
-        thinkingProtocol: opts.thinkingProtocol }).ladder) }
-      : undefined
-    const params = { ...policy, ...(opts.model ? { model: opts.model } : {}), ...(config ? { config } : {}) }
+    const config = {
+      ...codexCompactConfig(opts.autoCompact),
+      ...(opts.thinking ? { model_reasoning_effort: codexEffortFor(opts.thinking, ladderFor({ backend: 'codex', model: opts.model,
+        thinkingProtocol: opts.thinkingProtocol }).ladder) } : {})
+    }
+    const params = { ...policy, ...(opts.model ? { model: opts.model } : {}), ...(Object.keys(config).length ? { config } : {}) }
     const result = jsonObject(await (opts.resumeSessionId
       ? rpc.request('thread/resume', { ...params, threadId: opts.resumeSessionId })
       : rpc.request('thread/start', { ...params, ephemeral: false })))
@@ -247,7 +248,9 @@ export async function startControlledCodex(opts: StartOptions): Promise<BackendS
     })
     if (verdict.status !== 'verified') throw new Error('Codex RPC 无法核验受控审批策略与只读沙箱 · ' + verdict.reason)
     threadId = id
-    bindTurn(opts.events, opts.turn).onSessionId?.(id)
+    const notify = bindTurn(opts.events, opts.turn)
+    notify.onSessionId?.(id)
+    if (opts.autoCompact?.mode === 'off') notify.onContextUsage?.({ clearAutoCompactThreshold: true })
     firstTurnStarted = true
     await runTurn(opts.prompt, opts.turn, opts.idleTimeoutMs, true)
   } catch (error) {

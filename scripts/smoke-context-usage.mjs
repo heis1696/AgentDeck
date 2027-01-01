@@ -106,6 +106,21 @@ assert.equal(afterZcodeDrop.compactions, undefined, '具备显式压缩事件的
 const afterZcodeExplicit = mergeContextUsage(afterZcodeDrop, { compactEvent: true, usedTokens: 18_000, updatedAt: 60_000 }, { backend: 'zcode' })
 assert.equal(afterZcodeExplicit.compactions, 1, '具备显式压缩事件的后端收到 compactEvent 正常记压缩')
 const afterExplicit = mergeContextUsage(afterDrop, { compactEvent: true, updatedAt: 32_000 })
+assert.equal(computeContextRatio(afterExplicit), null)
+assert.equal(afterExplicit.pendingMeasurement, true)
+assert.equal(contextAlertTier(afterExplicit), 'normal')
+assert.equal(mergeContextUsage(nearAuto, { clearAutoCompactThreshold: true }).autoCompactThresholdTokens, undefined)
+const oldModel = mergeContextUsage(undefined, { model: 'provider-a/custom', usedTokens: 828000, maxTokens: 1000000,
+  inputTokens: 820000, breakdown: [{ source: 'messages', tokens: 800000 }] })
+for (const model of ['another-model', 'provider-b/custom']) {
+  const changed = mergeContextUsage(oldModel, { model, maxTokens: 200000 })
+  assert.equal(computeContextRatio(changed), null, 'do not show 414% from different models')
+  assert.equal(changed.inputTokens, undefined)
+  assert.equal(changed.breakdown, undefined)
+  assert.equal(computeContextRatio(mergeContextUsage(changed, { usedTokens: 20000 })), 0.1)
+}
+assert.equal(computeContextRatio(mergeContextUsage(undefined, { model: 'unknown', usedTokens: 250000 }, { backend: 'claude' })), null)
+assert.equal(mergeContextUsage(high, { usedTokens: 12000, updatedAt: 40000 }, { backend: 'agy' }).compactions, undefined)
 assert.equal(afterExplicit.compactions, 1, '5 秒内重复压缩信号去重不双计')
 const afterSecondCompact = mergeContextUsage(afterExplicit, { compactEvent: true, usedTokens: 18_000, updatedAt: 60_000 })
 assert.equal(afterSecondCompact.compactions, 2)
@@ -126,6 +141,10 @@ const store = new TaskStore(tmpDir)
 let compactCalls = 0
 let offlineCompactCalls = 0
 let failLiveCompact = false
+let noPostSample = false
+let rejectCompact = false
+const autoCompact = {}
+const order = []
 const pushed = []
 
 const fakeBackend = {
@@ -134,7 +153,8 @@ const fakeBackend = {
   supportsResume: true,
   supportsCompact: true,
   probe: async () => ({ ok: true, detail: 'ok' }),
-  async start({ events, turn }) {
+  async start({ events, turn, autoCompact: rule }) {
+    assert.deepEqual(rule, autoCompact.zcode)
     const sid = 'ses_ctx_1'
     events.onSessionId?.(sid, turn)
     events.onContextUsage?.({
@@ -164,10 +184,17 @@ const fakeBackend = {
     return {
       sessionId: sid,
       turnScoped: true,
-      async send() {},
+      async send(_message, stamp) {
+        order.push('send')
+        events.onEvent({ kind: 'final', text: 'continued', ts: Date.now() }, stamp)
+        events.onTurnEnd({ ok: true, response: 'continued' }, stamp)
+      },
       async stop() {},
       async compact(instructions) {
         compactCalls++
+        order.push('compact')
+        if (rejectCompact) return { ok: false, error: 'fixture rejected compact' }
+        if (noPostSample) return { ok: true }
         if (failLiveCompact) throw new Error('session disconnected')
         return {
           ok: true,
@@ -196,7 +223,7 @@ const fakeBackend = {
 const runner = new TaskRunner(
   store,
   new Map([['zcode', fakeBackend]]),
-  () => ({ concurrency: 2, mode: 'yolo', notify: false }),
+  () => ({ concurrency: 2, mode: 'yolo', notify: false, autoCompact }),
   (t) => pushed.push({ id: t.id, status: t.status, used: t.contextUsage?.usedTokens, compactions: t.contextUsage?.compactions }),
   { send: () => {}, notify: () => {} }
 )
@@ -234,6 +261,31 @@ assert.equal(offlineCompactCalls, 1, '活连接失败后自动回退离线 compa
 assert.equal(store.get(task.id)?.contextUsage?.usedTokens, 19_000)
 assert.equal(runner.isIdle(), true)
 
+failLiveCompact = false
+noPostSample = true
+const follow = async (usage, expected) => {
+  if (usage) store.update(task.id, { contextUsage: usage })
+  order.length = 0
+  const res = await runner.followUp(task.id, 'continue')
+  assert.equal(res.ok, true, res.error)
+  assert.deepEqual(order, expected)
+}
+autoCompact.zcode = { mode: 'on', threshold: 84 }
+await follow({ ...high, usedTokens: 167999 }, ['send'])
+await follow({ ...high, aggregateFallback: true }, ['send'])
+await follow({ ...high, usedTokens: 168000 }, ['compact', 'send'])
+assert.equal(store.get(task.id).contextUsage.pendingMeasurement, true)
+await follow(undefined, ['send'])
+rejectCompact = true
+await follow(high, ['compact', 'send'])
+autoCompact.zcode = { mode: 'off' }
+await follow(high, ['send'])
+rejectCompact = false
+const waiting = await runner.compactSession(task.id)
+assert.equal(waiting.ok, true)
+assert.equal(waiting.afterTokens, undefined, 'no fake post-compaction reading')
+assert.equal(runner.isIdle(), true)
+console.log('✓ follow-up at 84% compacted before send, missing samples and off skipped, failure still sent')
 await runner.shutdown()
 fs.rmSync(tmpDir, { recursive: true, force: true })
 console.log('✓ smoke-context-usage passed (shared math + live turn contextUsage + compactSession + isIdle)')

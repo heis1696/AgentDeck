@@ -31,6 +31,7 @@ export async function performPiHandshake(ctx: PiSessionContext, isForkStart: boo
     ? (stateModelId.startsWith(`${stateProvider}/`) ? stateModelId : `${stateProvider}/${stateModelId}`)
     : (stateModelId || ctx.input.model?.trim() || '')
   if (modelLabel) ctx.scope.activeModel = modelLabel
+  if (stateProvider) ctx.scope.activeProvider = stateProvider
   const stateWindow = positiveInteger(stateModel.contextWindow)
   if (stateWindow) ctx.scope.knownContextWindow = stateWindow
 

@@ -189,8 +189,10 @@ async function main() {
   }
 
   let sessionId = sessionArg || 'pi-sess-001'
-  let contextWindow = 272000
+  const contextWindow = extCalls.providers[0]?.cfg.models[0].contextWindow ?? 272000
   let switchWindow = 128000
+  let statsTokens = 450
+  let compactDuringStats = false
   if (forkArg) {
     if (forkArg === 'bad-same-id') sessionId = 'bad-same-id'
     else if (forkArg === 'bad-empty-id') sessionId = ''
@@ -243,12 +245,20 @@ async function main() {
       }
 
       if (msg.type === 'get_session_stats') {
+        if (compactDuringStats) {
+          compactDuringStats = false
+          send({ type: 'compaction_start', reason: 'threshold' })
+          send({ type: 'compaction_end', reason: 'threshold', estimatedTokensAfter: 404 })
+        }
         send({
           type: 'response',
           id: msg.id,
           command: 'get_session_stats',
           success: true,
-          data: { contextUsage: { tokens: 450, contextWindow: switchWindow } }
+          data: {
+            contextUsage: { tokens: statsTokens, contextWindow: extCalls.providers.length ? contextWindow : switchWindow },
+            tokens: { total: 99999 }
+          }
         })
         continue
       }
@@ -262,6 +272,10 @@ async function main() {
         const end = { type: 'compaction_end', reason: 'manual', aborted: false, estimatedTokensAfter: 12345 }
         if (msg.customInstructions === 'COMPACT_FAIL') end.errorMessage = 'summary unavailable'
         if (msg.customInstructions === 'COMPACT_ABORT') end.aborted = true
+        if (msg.customInstructions === 'COMPACT_STALE_STATS') {
+          delete end.estimatedTokensAfter
+          statsTokens = 50000
+        }
         send(end)
         send({ type: 'response', id: msg.id, command: 'compact', success: true, data: { tokensBefore: 50000 } })
         continue
@@ -304,6 +318,29 @@ async function main() {
             role: 'assistant', model, stopReason: 'stop', content: [{ type: 'text', text: model }],
             usage: { input: 100, output: 10 }
           } })
+          send({ type: 'agent_settled' })
+          continue
+        }
+
+        if (text.startsWith('PROBE_')) {
+          const compact = text === 'PROBE_COMPACT_STALE' || text === 'PROBE_COMPACT_FRESH'
+          const preCompactTokens = 210
+          const message = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] }
+          if (compact) message.usage = { input: 200, output: 10 }
+          send({ type: 'message_end', message })
+          if (compact) {
+            send({ type: 'compaction_start', reason: 'threshold' })
+            send({ type: 'compaction_end', reason: 'threshold' })
+          }
+          compactDuringStats = text === 'PROBE_IN_FLIGHT'
+          statsTokens = {
+            PROBE_FRESH: 420,
+            PROBE_STALE: 420,
+            PROBE_COMPACT_STALE: preCompactTokens,
+            PROBE_COMPACT_FRESH: 52,
+            PROBE_IN_FLIGHT: 700,
+            PROBE_NULL: null
+          }[text]
           send({ type: 'agent_settled' })
           continue
         }
@@ -763,9 +800,8 @@ try {
     && ctx1[0].u.inputTokens === 1300
     && ctx1[0].u.usedTokens === 1340
     && ctx1[0].u.reasoningTokens === 15
-    && ctx1[0].u.maxTokens === 272000
-    && ctx1[0].u.maxTokensSource === 'provider',
-    'message_end 实时 onContextUsage 遵循 Pi 规范 (totalInput=1300, usedTokens=1340 不重复加 reasoning, maxTokens=272000)'
+    && ctx1.every(({ u }) => u.maxTokens === undefined && u.maxTokensSource === undefined),
+    'message_end 实时上报 1340，固定预设窗口 200000 不冒充 provider 窗口'
   )
 
   const usage1 = events.find((x) => x.t?.id === 'turn-1' && x.e.kind === 'usage')?.e.data
@@ -1070,6 +1106,35 @@ try {
   await switchSession.close()
   delete process.env.FAKE_PI_NO_CONTEXT_WINDOW
 
+  const probePatches = []
+  const probeSession = await backend.start({
+    prompt: 'PROBE_FRESH', workdir: tmpRoot, mode: 'yolo',
+    turn: { seq: 1, id: 'PROBE_FRESH' },
+    events: { onEvent: () => {}, onTurnEnd: () => {}, onContextUsage: (u, t) => probePatches.push({ u, t }) }
+  })
+  const probePid = readLogs().filter((l) => l.kind === 'boot').at(-1).pid
+  let probeSeq = 1
+  for (const [prompt, expected] of [
+    ['PROBE_FRESH', [[420, false]]],
+    ['PROBE_STALE', []],
+    ['PROBE_COMPACT_STALE', [[210, false], [undefined, true]]],
+    ['PROBE_COMPACT_FRESH', [[210, false], [undefined, true], [52, false]]],
+    ['PROBE_IN_FLIGHT', [[404, true]]],
+    ['PROBE_NULL', []]
+  ]) {
+    if (prompt !== 'PROBE_FRESH') await probeSession.send(prompt, { seq: ++probeSeq, id: prompt })
+    eq(probePatches.filter(({ t }) => t?.id === prompt).map(({ u }) => [u.usedTokens, u.compactEvent === true]), expected,
+      prompt + '：已知窗口时保留当前采样，排除上一轮、压缩前及累计统计')
+  }
+  ok(readLogs().filter((l) => l.kind === 'rpc_in' && l.pid === probePid && l.msg.type === 'get_session_stats').length === 6,
+    '六次缺测回合均查询 get_session_stats')
+  ok(probePatches.every(({ u }) => u.maxTokens === 272000 && u.maxTokensSource === 'provider'),
+    '只补采用量时保留握手确认的 272000 窗口')
+  const staleCompact = await probeSession.compact('COMPACT_STALE_STATS')
+  ok(staleCompact.ok && staleCompact.contextUsage?.compactEvent === true && staleCompact.contextUsage.usedTokens === undefined,
+    '存活手动压缩丢弃等于 tokensBefore 的统计值')
+  await probeSession.close()
+
   console.log('兼容兜底与分叉/离线压缩：')
   process.env.FAKE_PI_NO_CONTEXT_WINDOW = '1'
   const legacyCtx = []
@@ -1171,10 +1236,12 @@ try {
   ok(
     offlineCompact.ok === true
     && offlineCompact.contextUsage?.usedTokens === 12345
+    && offlineCompact.contextUsage?.maxTokens === undefined
+    && offlineCompact.contextUsage?.maxTokensSource === undefined
     && offlinePatches.length === 1
     && offlineBoot.args.includes('--session') && offlineBoot.args.includes('pi-sess-offline')
     && (!offlineBoot.extFile || !fs.existsSync(offlineBoot.extFile)),
-    '离线 compactSession 执行 --session + get_state + compact 并清理临时文件'
+    '离线 compactSession 恢复会话、上报压缩后用量、跳过固定预设窗口并清理临时文件'
   )
 
   // === 11. onLaunch.stop 3s 超时强杀进程树（挂死忽略 abort） + 启动期即取消 ===

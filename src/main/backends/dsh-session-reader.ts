@@ -17,6 +17,7 @@ import zlib from 'node:zlib'
 import { execFile, spawnSync } from 'node:child_process'
 import { findSystemNode } from './cli-locator'
 import type { ContextUsagePatch } from '../../shared/types'
+import { dshCompactionThresholdPatch, type DshCompactionPolicy } from './dsh-compaction'
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
 const SESSION_FILE_PATTERN = /^session(?:\.v(\d+))?\.jsonl\.zstd$/i
@@ -117,6 +118,28 @@ export function dshModelLabel(value: unknown): string | undefined {
   return model.slice(model.lastIndexOf('/') + 1).trim() || undefined
 }
 
+export function parseDshAcpUsage(used: unknown, size: unknown, selected: unknown, fallbackModel: string | undefined, policy: DshCompactionPolicy): ContextUsagePatch | null {
+  if (typeof used !== 'number' || !Number.isFinite(used) || used < 0
+    || typeof size !== 'number' || !Number.isFinite(size) || size < 1) return null
+  const label = dshModelLabel(selected) ?? dshModelLabel(fallbackModel)
+  let provider: string | undefined
+  let routeModel = label
+  if (typeof selected === 'string' && selected.startsWith('[')) {
+    try {
+      const route: unknown = JSON.parse(selected)
+      if (Array.isArray(route) && typeof route[0] === 'string' && typeof route[1] === 'string') {
+        provider = route[0]
+        routeModel = route[1]
+      }
+    } catch {}
+  }
+  const window = Math.round(size)
+  return {
+    usedTokens: Math.round(used), maxTokens: window, maxTokensSource: 'provider',
+    ...(label ? { model: label } : {}), ...dshCompactionThresholdPatch(window, policy, routeModel, provider)
+  }
+}
+
 /**
  * 自动压缩触发阈值（smoke 直连固化）：官方 0.4.x 公式为 `floor(min(W × 0.9, W − 32768))`；
  * legacy 0.1.x 保持「窗口 × 0.8」（对齐旧 dsh-acp.ts 组合里 compaction-basic.thresholdRatio = 0.8）。
@@ -124,12 +147,14 @@ export function dshModelLabel(value: unknown): string | undefined {
 export function dshAutoCompactThreshold(contextWindow: number, profileMode?: boolean): number {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0
   if (profileMode === true) return Math.max(0, Math.floor(Math.min(contextWindow * 0.9, contextWindow - 32_768)))
-  return Math.round(contextWindow * 0.8)
+  return Math.floor(contextWindow * 0.8)
 }
 
 /** 一次解析出的完整快照：上下文增量 + 压缩进行中标记 + 最近一次压缩失败原因 */
 export interface DshSessionSnapshot {
   patch: ContextUsagePatch | null
+  /** 用量记录的磁盘位置与路由，用于区分内容相同的连续请求。 */
+  sample?: { line: number; seq?: number; time?: number; provider?: string; beforeCompaction?: boolean }
   /** 文件末尾仍有未关闭的 compaction/start：压缩进行中 */
   compacting: boolean
   /** 最近一条带 error 的 compaction/end 的错误信息（成功压缩不清除它） */
@@ -159,23 +184,25 @@ export function createDshDiskCompactionTracker() {
   }
 }
 
-/** 从磁盘快照构造不覆盖协议 usedTokens 的纯明细补丁；仅当磁盘模型名与协议模型名不同时附带协议窗口上限防 mergeContextUsage 重置 */
-export function dshDiskDetailsPatch(patch: ContextUsagePatch, protocolModel?: string, protocolWindow?: number): ContextUsagePatch | null {
-  const label = dshModelLabel(patch.model)
-  const { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningTokens } = patch
-  if (!label && inputTokens === undefined && cacheReadTokens === undefined && cacheWriteTokens === undefined && outputTokens === undefined && reasoningTokens === undefined) {
-    return null
-  }
-  const modelChanged = Boolean(label && protocolModel && label.toLowerCase() !== protocolModel.toLowerCase())
-  const win = modelChanged ? (protocolWindow ?? patch.maxTokens) : undefined
-  return {
-    ...(label ? { model: label } : {}),
-    ...(win !== undefined ? { maxTokens: win, maxTokensSource: 'provider' as const, autoCompactThresholdTokens: dshAutoCompactThreshold(win, true) } : {}),
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(reasoningTokens !== undefined ? { reasoningTokens } : {})
+/** 读侧单飞可遇到缺文件或半帧，保留上次有效基线。只有新的完整单步样本才能更新占用。 */
+export function createDshDiskUsageTracker(policy: DshCompactionPolicy) {
+  let sawSnapshot = false
+  let sampleFingerprint = ''
+  const compaction = createDshDiskCompactionTracker()
+  return (snapshot: DshSessionSnapshot, promptSent: boolean) => {
+    const hasState = Boolean(snapshot.patch || snapshot.compacting || snapshot.lastCompactionError)
+    if (!hasState && sawSnapshot) return null
+    sawSnapshot ||= hasState
+    const changes = compaction(snapshot)
+    const { patch, sample } = snapshot
+    if (!sample || patch?.usedTokens === undefined) return { changes }
+    const { compactions, autoCompactThresholdTokens: _defaultThreshold, ...usage } = patch
+    const fingerprint = JSON.stringify([sample, usage])
+    if (fingerprint === sampleFingerprint) return { changes }
+    sampleFingerprint = fingerprint
+    if (!promptSent || snapshot.compacting || sample.beforeCompaction) return { changes }
+    return { changes, usage: { ...usage, ...(compactions !== undefined ? { compactions } : {}),
+      ...dshCompactionThresholdPatch(usage.maxTokens, policy, usage.model, sample.provider) } }
   }
 }
 
@@ -200,21 +227,19 @@ function dshCompactionError(data: Record<string, unknown>): string | null {
  */
 export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boolean }): DshSessionSnapshot {
   if (typeof text !== 'string' || !text.trim()) return { ...EMPTY_DSH_SNAPSHOT }
-  let model: string | undefined
-  let contextWindow: number | undefined
-  let usedTokens: number | undefined
-  let inputTokens: number | undefined
-  let cacheReadTokens: number | undefined
-  let cacheWriteTokens: number | undefined
-  let outputTokens: number | undefined
-  let reasoningTokens: number | undefined
+  let request: { model?: string; contextWindow?: number; provider?: string } = {}
+  let usagePatch: ContextUsagePatch | undefined
+  let sample: DshSessionSnapshot['sample']
+  let lineNumber = 0
   let compactions = 0
   let lastCompactionError: string | null = null
+  let lastCompactedLine = 0
   // 进行中的压缩登记：有 compactionId 按 id 配对，否则按开放栈（后进先出）配对
   const openStarts: string[] = []
   let anonSeq = 0
 
   for (const line of text.split('\n')) {
+    lineNumber += 1
     const trimmed = line.trim()
     if (!trimmed) continue
     let parsed: unknown
@@ -240,7 +265,10 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
       if (openIdx >= 0) openStarts.splice(openIdx, 1)
       const error = dshCompactionError(data)
       if (error) lastCompactionError = error
-      else compactions += 1
+      else {
+        compactions += 1
+        lastCompactedLine = lineNumber
+      }
       continue
     }
     if (lower === 'compaction/summary' || lower === 'compaction/prune') {
@@ -248,12 +276,17 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
       if (openStarts.length === 0) compactions += 1
       continue
     }
-    if (lower.includes('compact')) compactions += 1
+    if (lower.includes('compact')) {
+      compactions += 1
+      if (lower === 'session.compacted') lastCompactedLine = lineNumber
+    }
 
     if (type === 'request/context') {
-      if (typeof data.model === 'string' && data.model.trim()) model = data.model.trim()
-      const window = positive(data.contextWindow)
-      if (window !== undefined) contextWindow = window
+      request = {
+        model: typeof data.model === 'string' ? data.model.trim() || undefined : undefined,
+        contextWindow: positive(data.contextWindow),
+        provider: typeof data.provider === 'string' ? data.provider : undefined
+      }
       continue
     }
 
@@ -264,23 +297,31 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
       const cacheRead = nonNeg(usage.cacheReadTokens)
       const cacheWrite = nonNeg(usage.cacheWriteTokens)
       const output = nonNeg(usage.outputTokens)
-      if (input === undefined && cacheRead === undefined && cacheWrite === undefined && output === undefined) continue
       const totalInput = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
-      usedTokens = totalInput + (output ?? 0)
-      inputTokens = totalInput
-      cacheReadTokens = cacheRead
-      cacheWriteTokens = cacheWrite
-      outputTokens = output
-      reasoningTokens = nonNeg(usage.reasoningTokens)
+      const usedTokens = totalInput + (output ?? 0)
+      if (!usedTokens) continue
+      const reasoningTokens = nonNeg(usage.reasoningTokens)
+      usagePatch = {
+        usedTokens, inputTokens: totalInput,
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.contextWindow !== undefined ? { maxTokens: request.contextWindow, maxTokensSource: 'provider' } : {}),
+        ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+        ...(output !== undefined ? { outputTokens: output } : {}),
+        ...(reasoningTokens !== undefined ? { reasoningTokens } : {})
+      }
+      sample = { line: lineNumber, seq: nonNeg(parsed.seq), time: nonNeg(parsed.time), provider: request.provider }
     }
   }
 
   // 文件末尾仍有未关闭的 compaction/start：压缩进行中；孤立 start 仍计入压缩次数（兼容旧夹具）
   const compacting = openStarts.length > 0
   compactions += openStarts.length
+  if (sample && sample.line < lastCompactedLine) sample.beforeCompaction = true
 
+  const contextWindow = usagePatch ? usagePatch.maxTokens : request.contextWindow
   const patch: ContextUsagePatch = {
-    ...(usedTokens !== undefined ? { usedTokens } : {}),
+    ...(usagePatch ?? (request.model ? { model: request.model } : {})),
     ...(contextWindow !== undefined
       ? {
           maxTokens: contextWindow,
@@ -288,15 +329,9 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
           autoCompactThresholdTokens: dshAutoCompactThreshold(contextWindow, opts?.profileMode)
         }
       : {}),
-    ...(model ? { model } : {}),
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(compactions > 0 ? { compactions } : {})
   }
-  return { patch: Object.keys(patch).length ? patch : null, compacting, lastCompactionError }
+  return { patch: Object.keys(patch).length ? patch : null, compacting, lastCompactionError, ...(sample ? { sample } : {}) }
 }
 
 /**
@@ -407,7 +442,7 @@ export interface DshContextReadOptions {
 function resolveDshReadRoot(opts?: DshContextReadOptions): string | undefined {
   if (opts?.sessionsRoot) return opts.sessionsRoot
   if (opts?.profileMode === true && !process.env.AGENTDECK_DSH_SESSIONS_ROOT) {
-    return path.join(os.homedir(), '.dsh', 'sessions')
+    return path.join(process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh'), 'sessions')
   }
   return undefined
 }
@@ -422,7 +457,8 @@ function resolveDshSnapshotSync(sessionId: string, opts?: DshContextReadOptions)
   } catch {
     return null
   }
-  const cached = readCaches.get(file)
+  const cacheKey = `${file}\0${opts?.profileMode === true}`
+  const cached = readCaches.get(cacheKey)
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.snapshot
 
   let text: string | null
@@ -435,7 +471,7 @@ function resolveDshSnapshotSync(sessionId: string, opts?: DshContextReadOptions)
   }
   if (text === null) return null
   const snapshot = parseDshSessionSnapshot(text, { profileMode: opts?.profileMode })
-  readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
+  readCaches.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
   return snapshot
 }
 
@@ -471,21 +507,22 @@ export async function readDshSessionSnapshotAsync(sessionId: string, opts?: DshC
   } catch {
     return { ...EMPTY_DSH_SNAPSHOT }
   }
-  const cached = readCaches.get(file)
+  const cacheKey = `${file}\0${opts?.profileMode === true}`
+  const cached = readCaches.get(cacheKey)
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.snapshot
 
   if (!opts?.forceSystemNode && hasNativeZstd()) {
     try {
       const text = decompressNativeZstd(fs.readFileSync(file))
       const snapshot = parseDshSessionSnapshot(text, { profileMode: opts?.profileMode })
-      readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
+      readCaches.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
       return snapshot
     } catch {
       return { ...EMPTY_DSH_SNAPSHOT }
     }
   }
 
-  const inflight = inflightAsyncReads.get(file)
+  const inflight = inflightAsyncReads.get(cacheKey)
   if (inflight) return inflight
   let work!: Promise<DshSessionSnapshot>
   work = (async (): Promise<DshSessionSnapshot> => {
@@ -493,14 +530,14 @@ export async function readDshSessionSnapshotAsync(sessionId: string, opts?: DshC
       const text = await decompressWithSystemNodeAsync(file, opts?.nodePath)
       if (text === null) return { ...EMPTY_DSH_SNAPSHOT }
       const snapshot = parseDshSessionSnapshot(text, { profileMode: opts?.profileMode })
-      readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
+      readCaches.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, snapshot })
       return snapshot
     } catch {
       return { ...EMPTY_DSH_SNAPSHOT }
     } finally {
-      if (inflightAsyncReads.get(file) === work) inflightAsyncReads.delete(file)
+      if (inflightAsyncReads.get(cacheKey) === work) inflightAsyncReads.delete(cacheKey)
     }
   })()
-  inflightAsyncReads.set(file, work)
+  inflightAsyncReads.set(cacheKey, work)
   return work
 }

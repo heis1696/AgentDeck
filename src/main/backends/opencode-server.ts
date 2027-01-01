@@ -8,47 +8,11 @@ import { bindPermissionConnection, selectPublishedOption } from './permission-co
 import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
 import { jsonObject, resolveBackendCwd } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
+import { collectProviderContextLimits, opencodeAutoCompactThresholdTokens, PROVIDER_LIMITS_TIMEOUT_MS, PROVIDER_LIMITS_TTL_MS, providerLimitsCache } from './opencode-compaction'
 
 type RecordValue = Record<string, unknown>
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 const LIVE_TYPES = new Set(['text.delta', 'reasoning.delta', 'tool.input.delta', 'compaction.delta'])
-
-/** provider 上下文窗口表缓存：按 baseUrl 10 分钟，避免每回合打 `/config/providers`；失败不缓存空表 */
-const PROVIDER_LIMITS_TTL_MS = 10 * 60 * 1000
-const PROVIDER_LIMITS_TIMEOUT_MS = 5_000
-const providerLimitsCache = new Map<string, { expiresAt: number; limits: Map<string, number> }>()
-
-/** 解析 `/config/providers`（或回退 `/provider`）里每个 provider 下各 model 的 limit.context，
- *  同时索引 `${providerId}/${modelId}` 与 `${modelId}` 两种小写键，供不同形态的 activeModel 命中 */
-function collectProviderContextLimits(payload: unknown, limits: Map<string, number>): void {
-  // OpenCode 1.19.6 的 `/provider` 返回 `{ all: [...], default, connected }`，无 providers 字段：
-  // 依次识别 providers / data.providers / all / data.all，最后才按原始容器/数组兜底
-  const root = jsonObject(payload),
-    source = root.providers ?? jsonObject(root.data).providers ?? root.all ?? jsonObject(root.data).all ?? payload
-  const addProvider = (providerId: string, rawModels: unknown) => {
-    const pid = providerId.trim().toLowerCase()
-    for (const [modelId, rawModel] of Object.entries(jsonObject(rawModels))) {
-      const model = jsonObject(rawModel), rawLimit = model.limit, lim = jsonObject(rawLimit)
-      const context = numberValue(rawLimit) ?? numberValue(lim.context) ?? numberValue(lim.contextWindow) ?? numberValue(lim.maxTokens) ?? numberValue(model.context) ?? numberValue(model.contextWindow)
-      if (context === undefined || !Number.isFinite(context) || context <= 0) continue
-      const maxTokens = Math.round(context), mid = modelId.trim().toLowerCase()
-      if (!mid) continue
-      if (pid) limits.set(`${pid}/${mid}`, maxTokens)
-      limits.set(mid, maxTokens)
-    }
-  }
-  if (Array.isArray(source)) {
-    for (const entry of source) {
-      const p = jsonObject(entry)
-      addProvider(stringValue(p.id ?? p.providerID ?? p.providerId ?? p.name), p.models)
-    }
-    return
-  }
-  for (const [providerId, entry] of Object.entries(jsonObject(source))) {
-    const p = jsonObject(entry)
-    addProvider(providerId, p.models ?? p)
-  }
-}
 
 function splitOpencodeModel(raw?: string): { providerID: string; modelID: string } | undefined {
   const trimmed = raw?.trim()
@@ -431,7 +395,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         return result.ok ? { ok: true, detail: `OpenCode server ${result.version}` } : { ok: false, detail: result.error }
       } catch (error) { return { ok: false, detail: error instanceof Error ? error.message : String(error) } }
     },
-    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs, autoCompact }) {
       const directory = resolveBackendCwd(workdir?.trim() || options.directory)
       const client = new OpencodeServerClient({ ...options, directory, requestTimeoutMs: options.requestTimeoutMs ?? 5_000 })
       if (!options.skipVersionProbe) {
@@ -473,8 +437,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (!key) return undefined
         return contextLimits.get(key) ?? (key.includes('/') ? contextLimits.get(key.slice(key.lastIndexOf('/') + 1)) : undefined)
       }
-      /** 单步完成的上下文占用上报：命中 provider 窗口表时附带 provider 上限 */
-      const reportContextUsage = (payload: RecordValue) => {
+      /** 最近一次单步占用上报快照：目录（provider 窗口表）异步就绪后用于后补窗口上限与自动压缩阈值 */
+      let lastStepUsage: { payload: RecordValue; events: BackendSessionEvents; model: string } | undefined
+      /** 单步完成的上下文占用上报：命中 provider 窗口表时附带 provider 上限与自动压缩触发阈值；
+       *  mode off 显式清除旧阈值（clearAutoCompactThreshold），缺省跟随 CLI 不注入、不动阈值 */
+      const reportContextUsage = (payload: RecordValue, channel?: BackendSessionEvents) => {
         const tokens = jsonObject(payload.tokens)
         const cache = jsonObject(tokens.cache)
         const cacheRead = numberValue(cache.read) ?? 0
@@ -486,7 +453,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         const usedTokens = numberValue(tokens.total) ?? numberValue(payload.totalTokens) ?? (totalInput + (output ?? 0) + (reasoning ?? 0))
         if (!Number.isFinite(usedTokens) || usedTokens <= 0) return
         const maxTokens = lookupContextLimit(activeModel)
-        turnEvents?.onContextUsage?.({
+        const thresholdTokens = opencodeAutoCompactThresholdTokens(autoCompact, maxTokens)
+        const sink = channel ?? turnEvents
+        lastStepUsage = !maxTokens && sink ? { payload, events: sink, model: activeModel } : undefined
+        sink?.onContextUsage?.({
           usedTokens,
           inputTokens: totalInput,
           cacheReadTokens: cacheRead,
@@ -494,10 +464,19 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           ...(output !== undefined ? { outputTokens: output } : {}),
           ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
           ...(activeModel ? { model: activeModel } : {}),
-          ...(maxTokens ? { maxTokens, maxTokensSource: 'provider' as const } : {})
+          ...(maxTokens ? { maxTokens, maxTokensSource: 'provider' as const } : {}),
+          ...(autoCompact?.mode === 'off' ? { clearAutoCompactThreshold: true } : {}),
+          ...(thresholdTokens !== undefined ? { autoCompactThresholdTokens: thresholdTokens } : {})
         })
       }
-      void ensureContextLimits()
+      void ensureContextLimits().then(() => {
+        // 首步 step-finish 常抢在目录异步返回前上报（当时窗口表为空、缺 provider 上限）：
+        // 窗口表就绪后用当前活跃模型重报最近一次单步占用，后补 maxTokens/maxTokensSource 与自动压缩阈值
+        const pending = lastStepUsage
+        if (!pending || pending.model !== activeModel) return
+        if (!lookupContextLimit(activeModel)) return
+        reportContextUsage(pending.payload, pending.events)
+      })
       /**
        * 常驻 server 连接上"在飞回合"的发射通道：每回合一个不可变通道（bindTurn 固定身份），
        * 换回合只换指针；没有回合身份时退回会话级通道（老调用方零变化）。
@@ -711,6 +690,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         // 非增量压缩事件（如 session.compacted / compaction）：显式标记一次上下文压缩并取消待决 overflow
         if (/(?:compaction|compacted)/i.test(type) && !type.endsWith('delta')) {
           cancelPendingOverflow()
+          lastStepUsage = undefined
           turnEvents?.onContextUsage?.({ compactEvent: true })
         }
         if (active) turnMonitor?.noteActivity('attributed-message', type)
@@ -805,8 +785,12 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           } else if (partType === 'step-finish' || partType === 'step_finish') {
             const stepId = stringValue(part.id)
             if (stepId && accountedSteps.has(stepId)) return
-            if (stepId) accountedSteps.add(stepId)
-            const usage = usageData(part); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type: 'step-finish', durability: 'durable', durable: true, data: usage.data })
+            const usage = usageData(part)
+            // 空 tokens 帧不得抢占去重键：同一 step ID 随后带有效 tokens 的帧仍须上报，
+            // 只有真实产出可用用量的帧才记入 accountedSteps（修复有效用量被抢先去重漏报）
+            const stepUsable = usage.total !== undefined && usage.total > 0
+            if (stepId && stepUsable) accountedSteps.add(stepId)
+            if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type: 'step-finish', durability: 'durable', durable: true, data: usage.data })
             reportContextUsage(part)
           } else if (partType === 'subtask' || partType === 'agent') emit({ kind: 'status', type: 'agent.fork', durability: 'durable', durable: true, text: stringValue(part.agent ?? part.name), data: part })
           return
@@ -816,8 +800,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (type === 'session.next.tool.input.delta' || type === 'session.next.compaction.delta') { const delta = stringValue(payload.delta ?? payload.text); if (delta && type.endsWith('compaction.delta')) cancelPendingOverflow(); emit({ kind: 'text', type: type.endsWith('compaction.delta') ? 'compaction.delta' : 'tool.input.delta', durability: 'live', durable: false, text: delta, data: payload }); return }
         if (type === 'session.next.step.ended' || type === 'step-finish' || type === 'step_finish') { const stepId = stringValue(payload.partID ?? payload.partId ?? payload.stepId)
           if (stepId && accountedSteps.has(stepId)) return
-          if (stepId) accountedSteps.add(stepId)
-          const usage = usageData(payload); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); reportContextUsage(payload); return }
+          const usage = usageData(payload)
+          // 空 tokens 帧不得抢占去重键（同上）：只有带有效 tokens 的帧才记入 accountedSteps
+          const stepUsable = usage.total !== undefined && usage.total > 0
+          if (stepId && stepUsable) accountedSteps.add(stepId)
+          if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); reportContextUsage(payload); return }
         if (type === 'session.error' || type === 'error' || type === 'session.next.step.failed') {
           const errorObject = jsonObject(payload.error); const errorData = jsonObject(errorObject.data)
           const message = stringValue(payload.message ?? errorObject.message ?? errorData.message ?? errorData.error ?? payload.error, 'OpenCode session error')

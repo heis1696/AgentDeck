@@ -119,7 +119,8 @@ process.stdin.on('end', () => {
       try { mcpConfig = JSON.parse(fs.readFileSync(addDir + '/.agents/mcp_config.json', 'utf8')) } catch {}
       try { hostRule = fs.readFileSync(addDir + '/.agents/rules/agentdeck-host.md', 'utf8') } catch {}
     }
-    fs.appendFileSync(logFile, JSON.stringify({ args, event: msg && msg.event, contentLen: content.length, contentHead: content.slice(0, 24), addDir, mcpConfig, hostRule }) + '\\n')
+    const autoCompactOverride = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    fs.appendFileSync(logFile, JSON.stringify({ args, event: msg && msg.event, contentLen: content.length, contentHead: content.slice(0, 24), addDir, mcpConfig, hostRule, autoCompactOverride }) + '\\n')
   }
   const resumeIdx = args.indexOf('--resume')
   const resumed = resumeIdx >= 0 ? args[resumeIdx + 1] : ''
@@ -212,7 +213,9 @@ process.stdin.on('end', () => {
   emit({ event: 'init', conversation_id: cid, init: { model, cwd: process.cwd() } })
   if (!resumed) {
     emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '先查文件 <delegate to="Codex">ok</delegate>' } })
+    emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, state: 'DONE', step_type: 'agent_response', usage: { total_tokens: 1040 } } })
     emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 1000, output_tokens: 40, thinking_tokens: 5, cache_read_tokens: 200, total_tokens: 1040 } } })
+    emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, state: 'DONE', step_type: 'agent_response', usage: { total_tokens: 9999 } } })
     const editParams = { file_path: 'src/demo.ts', old_string: 'const a = 1', new_string: 'const a = 2\\nconst b = 3' }
     emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'edit_file', tool_info: { name: 'edit_file', parameters: editParams } } })
     emit({ event: 'step_update', step_update: { conversation_id: cid, step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'edit_file', tool_info: { name: 'edit_file', parameters: editParams } } })
@@ -518,6 +521,7 @@ try {
 
   console.log('首轮 + 续聊 + 超长 stdin + 防重复计费：')
   const recorded = []
+  const contexts = []
   const turnEnds = []
   const sessionIds = []
   let turnActivities = 0
@@ -533,6 +537,7 @@ try {
     turn: turn1,
     events: {
       onEvent: (e, t) => recorded.push({ e, t }),
+      onContextUsage: (u, t) => contexts.push({ u, t }),
       onTurnActivity: (_detail, t) => { if (t?.id) turnActivities++ },
       onSessionId: (sid, t) => sessionIds.push({ sid, t }),
       onTurnEnd: (r, t) => turnEnds.push({ r, t })
@@ -551,12 +556,16 @@ try {
 
   const usage1 = recorded.find((x) => x.e.kind === 'usage' && x.t?.id === 'turn-1')?.e.data
   ok(usage1?.inputTokens === 1200 && usage1?.outputTokens === 50 && usage1?.totalTokens === 1250, '首轮 usage 按 DONE 步骤汇总 (1200/50/1250)')
+  ok(contexts.filter(({ t }) => t?.id === 'turn-1').map(({ u }) => u.usedTokens).join() === '1240,310',
+    '先到和重复的 total_tokens 均不上报上下文，同一步恢复完整分项 1240，末步为 310')
   ok(turnEnds[0]?.r.delegationText?.includes('<delegate to="Codex">') && turnEnds[0]?.r.response === 'pineapple\n', 'delegationText 保留中间发言，response 取最终回复')
 
   // 续聊第二轮：验证 --resume 与单轮增量 usage（不是累计 1570！）
   await session.send('follow up', turn2)
   const usage2 = recorded.find((x) => x.e.kind === 'usage' && x.t?.id === 'turn-2')?.e.data
   ok(usage2?.inputTokens === 300 && usage2?.outputTokens === 20 && usage2?.totalTokens === 320, '续聊 usage 只计本轮增量 (320)，不把累计 1570 重复入账')
+  ok(contexts.filter(({ t }) => t?.id === 'turn-2').map(({ u }) => u.usedTokens).join() === '820',
+    '续聊上下文只使用本轮单步 820')
   ok(turnEnds[1]?.t?.id === 'turn-2' && turnEnds[1]?.r.response === 'mango\n', '续聊 onTurnEnd 绑定 turn-2 并返回新回复')
   await session.close()
 
@@ -565,6 +574,32 @@ try {
   ok(logs[0].args.includes('--model') && logs[0].args.includes('gemini-4-neon') && logs[0].args.includes('--effort') && logs[0].args.includes('xhigh'), '基名模型 + max 思考映射到 --effort xhigh')
   ok(!logs[0].args.includes('--add-dir'), '未传 systemPrompt/mcpEndpoint 时不挂载多余 --add-dir')
   ok(logs[1].args.includes('--resume') && logs[1].args.includes('conv-smoke-001'), '续聊透传 --resume <conversation_id>')
+
+  const overrideKey = 'AGY_CLI_AUTO_COMPACT_OVERRIDE'
+  const originalOverride = process.env[overrideKey]
+  try {
+    for (const [label, rule, inherited, expected] of [
+      ['默认无变量', undefined, undefined, undefined],
+      ['默认保留变量', undefined, '67%', '67%'],
+      ['关闭保留变量', { mode: 'off' }, '67%', '67%'],
+      ['开启覆盖变量', { mode: 'on', threshold: 80 }, '67%', '80%']
+    ]) {
+      if (inherited === undefined) delete process.env[overrideKey]
+      else process.env[overrideKey] = inherited
+      const trace = startTurn('ID_SAME', 'original', { autoCompact: rule })
+      await trace.done
+      const launchOverride = readLogs().at(-1)?.autoCompactOverride
+      if (rule?.mode === 'on') await trace.session?.send('ID_SAME')
+      ok(trace.ends.length === (rule?.mode === 'on' ? 2 : 1) && trace.ends.every(({ ok }) => ok)
+        && launchOverride === expected && readLogs().at(-1)?.autoCompactOverride === expected
+        && process.env[overrideKey] === inherited,
+      label + '：仅设置每轮子进程环境')
+      await trace.session?.close()
+    }
+  } finally {
+    if (originalOverride === undefined) delete process.env[overrideKey]
+    else process.env[overrideKey] = originalOverride
+  }
 
   console.log('MCP + 原生系统规则（--add-dir overlay）注入与清理：')
   ok(backend.systemPromptMode === 'native' && backend.delegationTransport === 'mcp', 'agy 声明 systemPromptMode=native + delegationTransport=mcp')

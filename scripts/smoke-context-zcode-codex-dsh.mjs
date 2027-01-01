@@ -389,7 +389,8 @@ process.stdin.on('data', (chunk) => {
 
   const firstCompact = await session.compact('压缩一下')
   assert(firstCompact.ok === true, '活会话 session.compact() 成功')
-  assert(firstCompact.contextUsage?.usedTokens === 12000, 'session.compact() 回执带最新上下文（12000）')
+  assert(!contextEvents.some(p => p.usedTokens === 12000), '手动压缩等待期间忽略无法归属到压缩后状态的普通 usage_update')
+  assert(firstCompact.contextUsage?.usedTokens === undefined, '压缩终态没有新用量时不得把之前的 12000 作为压缩后用量')
   assert(contextEvents.some((p) => p.compactEvent === true), 'compaction.terminal 触发 compactEvent')
 
   const failedCompact = await session.compact()
@@ -555,15 +556,21 @@ console.log('[4] Codex：落盘解析 + 增量读取 + 轮询上报')
           model_context_window: 400000
         }
       }
-    }),
-    JSON.stringify({ type: 'compacted' })
+    })
   ]
   const parsed = codexReader.parseCodexSessionLines(lines)
   assert(parsed?.usedTokens === 1000 && parsed?.maxTokens === 400000 && parsed?.maxTokensSource === 'provider', 'last_token_usage → 最新单步上下文 + provider 窗口')
   assert(parsed?.inputTokens === 900 && parsed?.cacheReadTokens === 600 && parsed?.cacheWriteTokens === 50, 'Codex input_tokens 含缓存：不重复求和')
   assert(parsed?.outputTokens === 100 && parsed?.reasoningTokens === 20, '输出/推理 token 透传')
   assert(parsed?.model === 'gpt-6.1-terra', 'turn_context 模型名透传')
-  assert(parsed?.compactions === 1, 'compacted 累计压缩次数')
+  const compacted = JSON.stringify({ type: 'compacted' })
+  const afterMarker = codexReader.parseCodexSessionLines([...lines, compacted])
+  assert(afterMarker?.compactions === 1 && afterMarker.usedTokens === undefined, '压缩标记清除压缩前快照')
+  const estimated = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+    last_token_usage: { input_tokens: 0, output_tokens: 0, total_tokens: 700 }, model_context_window: 400000
+  } } })
+  assert(codexReader.parseCodexSessionLines([...lines, compacted, estimated])?.usedTokens === undefined, '压缩估算不是单步模型用量')
+  assert(codexReader.parseCodexSessionLines([...lines, compacted, lines[1]])?.usedTokens === undefined, '压缩后重放旧 token_count 仍待采样')
   assert(codexReader.parseCodexSessionLines(['not json']) === null, '无有效记录返回 null')
   assert(codexReader.findCodexSessionFile('../../etc/passwd') === null, '会话 id 安全校验挡住路径穿越')
 
@@ -584,18 +591,26 @@ console.log('[4] Codex：落盘解析 + 增量读取 + 轮询上报')
   assert(codexReader.readCodexContextUsage('no-such-session').patch === null, '文件缺失安全返回 { patch: null }')
 
   // Codex 0.180.0 捕获的 token_usage_record 结构，使用样例 token 数。
-  const usageRecord = (info) => JSON.stringify({ type: 'token_usage_record', payload: { info } })
-  const turnUsage = { input_tokens: 6200, output_tokens: 300, cached_input_tokens: 4100, total_tokens: 6500 }
-  const threadUsage = { input_tokens: 16200, output_tokens: 800, total_tokens: 17000 }
-  const turnRecord = usageRecord({ turn_token_usage: turnUsage, thread_token_usage: threadUsage, model_context_window: 400000 })
+  const usageRecord = (payload) => JSON.stringify({ type: 'token_usage_record', payload })
+  const stepUsage = { input_tokens: 6200, output_tokens: 300, cached_input_tokens: 4100, total_tokens: 6500 }
+  const turnUsage = { input_tokens: 620000, output_tokens: 30000, total_tokens: 650000 }
+  const threadUsage = { input_tokens: 1620000, output_tokens: 80000, total_tokens: 1700000 }
+  const cumulative = { turn_token_usage: turnUsage, thread_token_usage: threadUsage }
+  const turnRecord = usageRecord({ turn_id: 'turn-1', model: 'gpt-6.1-terra', response_id: 'resp_1', usage: stepUsage, ...cumulative })
   fs.appendFileSync(readerFile, `${turnRecord}\n`)
   const turnRecordRead = codexReader.readCodexContextUsage(readerSid).patch
-  assert(turnRecordRead?.usedTokens === 6500 && turnRecordRead?.cacheReadTokens === 4100 && turnRecordRead?.maxTokens === 400000, '捕获的 turn_token_usage 写入最新单步占用')
-  const threadOnly = usageRecord({ thread_token_usage: threadUsage })
-  fs.appendFileSync(readerFile, `${threadOnly}\n`)
-  assert(codexReader.readCodexContextUsage(readerSid).patch?.usedTokens === 6500 && codexReader.parseCodexSessionLines([threadOnly]) === null, '仅 thread_token_usage 时保留前序占用，空历史时不生成快照')
-  const lastAndTurn = usageRecord({ last_token_usage: { total_tokens: 500 }, turn_token_usage: turnUsage })
-  assert(codexReader.parseCodexSessionLines([lastAndTurn])?.usedTokens === 500, '两种单步字段并存时兼容 last_token_usage 优先')
+  assert(turnRecordRead?.usedTokens === 6500 && turnRecordRead?.cacheReadTokens === 4100 && turnRecordRead?.maxTokens === 400000, '0.180 payload.usage 写入最新单步，沿用同模型窗口')
+  for (const payload of [cumulative, { info: cumulative }, { ...cumulative, usage: {} }]) {
+    const cumulativeOnly = usageRecord(payload)
+    fs.appendFileSync(readerFile, `${cumulativeOnly}\n`)
+    assert(codexReader.readCodexContextUsage(readerSid).patch === turnRecordRead, '累计帧不替换读缓存中的单步测量')
+    assert(codexReader.parseCodexSessionLines([cumulativeOnly]) === null, '仅有累计帧时不生成单步测量')
+    assert(codexReader.parseCodexSessionLines([turnRecord, compacted, cumulativeOnly])?.usedTokens === undefined, '压缩后累计帧不能结束待采样')
+  }
+  const lastAndTurn = usageRecord({ info: { last_token_usage: { total_tokens: 500 }, ...cumulative } })
+  assert(codexReader.parseCodexSessionLines([lastAndTurn])?.usedTokens === 500, '兼容 last_token_usage')
+  const afterCompactRecord = usageRecord({ turn_id: 'turn-2', model: 'gpt-6.1-terra', response_id: 'resp_2', usage: stepUsage })
+  assert(codexReader.parseCodexSessionLines([turnRecord, compacted, afterCompactRecord])?.usedTokens === 6500, '压缩后收到新单步测量可以恢复读数')
 
   // fake codex CLI：thread.started → 写会话文件 → 延迟 append 新 token_count → turn.completed
   const cliDir = path.join(tmp, 'codex-bin')
@@ -613,14 +628,27 @@ const file = path.join(dir, 'rollout-2026-12-14T00-00-00-' + sid + '.jsonl')
 const line = (obj) => JSON.stringify(obj) + '\\n'
 const usage1 = { input_tokens: 900, cached_input_tokens: 600, cache_write_input_tokens: 50, output_tokens: 100, total_tokens: 1000, reasoning_output_tokens: 20 }
 const usage2 = { input_tokens: 1900, cached_input_tokens: 1200, output_tokens: 100, total_tokens: 2000 }
-fs.writeFileSync(file,
+const resume = process.argv.includes('resume')
+if (!resume) fs.writeFileSync(file,
   line({ type: 'turn_context', payload: { model: 'gpt-6.1-terra' } })
   + line({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: usage1, model_context_window: 400000 } } })
-  + line({ type: 'compacted' })
 )
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', () => {})
 process.stdout.write(line({ type: 'thread.started', thread_id: sid }))
+if (resume) {
+  fs.utimesSync(file, new Date(), new Date())
+  fs.appendFileSync(file, line({ type: 'token_usage_record', payload: { turn_token_usage: usage2 } }))
+  if (fs.existsSync(path.join(home, 'resume-with-sample'))) {
+    fs.appendFileSync(file, line({ type: 'token_usage_record', payload: {
+      turn_id: 'turn-3', model: 'gpt-6.1-terra', response_id: 'resp_3', usage: usage2
+    } }))
+  }
+  process.stdout.write(line({ type: 'turn.completed' }))
+  setTimeout(() => process.exit(0), 50)
+  return
+}
+setTimeout(() => fs.appendFileSync(file, line({ type: 'compacted' })), 450)
 setTimeout(() => {
   fs.appendFileSync(file, line({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: usage2, model_context_window: 400000 } } }))
   // 同一回合连续两条 agent_message（中间没有工具事件）：第二条的 text 必须前置空行边界，
@@ -655,7 +683,7 @@ setTimeout(() => {
       onEvent: (e) => { emitted.push(e) },
       onContextUsage: (patch) => {
         ctxCount++
-        timeline.push({ kind: 'ctx', used: patch.usedTokens })
+        timeline.push({ kind: 'ctx', used: patch.usedTokens, compact: patch.compactEvent })
       },
       onTurnEnd: (r) => {
         turnEnd = r
@@ -672,15 +700,22 @@ setTimeout(() => {
   assert(codexFinals.length === 1 && codexFinals[0].text === 'codex-part-2', 'final 只在回合终态发一次且仍为最后一条消息')
   assert(turnEnd.response === 'codex-part-2', 'response 语义不变：最后一条 agent_message')
   assert(turnEnd.delegationText === 'codex-part-1\ncodex-part-2', 'messageTexts 派单解析不受影响：全部消息按原顺序换行拼接')
-  assert(ctxCount >= 2, `轮询 + 终态补采共上报 ≥2 次上下文（实际 ${ctxCount}）`)
+  assert(ctxCount === 3, `轮询 + 终态补采共上报 3 次上下文（实际 ${ctxCount}）`)
   const firstCtxAt = timeline.findIndex((e) => e.kind === 'ctx' && e.used === 1000)
   const endAt = timeline.findIndex((e) => e.kind === 'end')
   assert(firstCtxAt >= 0 && firstCtxAt < endAt, '回合进行中（终态前）已通过轮询上报首快照')
+  const compactAt = timeline.findIndex((e) => e.kind === 'ctx' && e.compact && e.used === undefined)
+  assert(compactAt > firstCtxAt && compactAt < endAt, '压缩标记只触发待采样事件')
   const lastCtxAt = timeline.map((e) => e.kind).lastIndexOf('ctx')
   assert(
     timeline[lastCtxAt]?.used === 2000 && lastCtxAt < endAt,
     '回合终态前补采到最新单步 2000（随后才 onTurnEnd）'
   )
+  await codexSession.send('resume unchanged rollout')
+  assert(ctxCount === 3, 'exec resume 不重放历史快照，mtime 变化及追加累计帧也不生成新测量')
+  fs.writeFileSync(path.join(codexHome, 'resume-with-sample'), '')
+  await codexSession.send('resume new measurement with matching token counts')
+  assert(ctxCount === 4 && timeline.at(-2)?.used === 2000 && !timeline.at(-2)?.compact, 'exec resume 新单步仍上报，即使 token 数和历史相同')
 
   process.env.PATH = prevPath
   delete process.env.AGENTDECK_CODEX_CTX_POLL_MS
@@ -978,16 +1013,17 @@ process.stdin.on('data', (chunk) => {
   assert(profileStatuses.includes('✦ DSH 正在压缩会话上下文…'), 'usage_update 后磁盘轮询仍捕获压缩进行中状态')
   assert(profileStatuses.includes('✦ DSH 已压缩会话上下文'), 'usage_update 后磁盘轮询仍捕获压缩完成状态')
   assert(profileCtx.some((p) => p.compactEvent === true && p.compactions === 1), '压缩完成上报 compactEvent + compactions')
-  assert(profileCtx.every((p) => p.usedTokens === undefined || p.usedTokens === 1234), '磁盘轮询不覆盖协议实时 usedTokens')
+  assert(profileCtx.filter(p => p.usedTokens !== undefined).map(p => p.usedTokens).join(',') === '1234,1250', '先有协议临时读数，后有完整磁盘单步，压缩后不得回流')
   const protocolIndex = profileCtx.findIndex((p) => p.usedTokens === 1234)
   const diskDetails = profileCtx.filter((p) => p.inputTokens !== undefined)
   const [diskDetail] = diskDetails
   assert(profileCtx[protocolIndex]?.model === 'deepseek-v4-flash', '首条 usage_update 取 session/new 的 JSON 路由模型名')
   assert(diskDetails.length === 1 && profileCtx.indexOf(diskDetail) > protocolIndex, 'usage_update 后只补报一次相同的磁盘明细')
   assert(diskDetail?.model === 'deepseek-v4-pro' && diskDetail?.inputTokens === 1200 && diskDetail?.cacheReadTokens === 100 && diskDetail?.cacheWriteTokens === 200 && diskDetail?.outputTokens === 50 && diskDetail?.reasoningTokens === 20, '磁盘明细附最新 request/context 模型名与单步 token')
-  assert(diskDetail && !('usedTokens' in diskDetail) && !('compactions' in diskDetail), '磁盘明细省略协议占用与压缩计数')
-  const firstMerged = profileCtx.slice(protocolIndex).reduce((usage, patch) => mergeContextUsage(usage, patch, { backend: 'dsh' }), undefined)
-  assert(firstMerged?.usedTokens === 1234 && firstMerged?.maxTokens === 500000 && firstMerged?.maxTokensSource === 'provider' && firstMerged?.autoCompactThresholdTokens === 450000 && firstMerged?.model === 'deepseek-v4-pro', '磁盘模型名与配置模型名不同时仍保留协议窗口与 0.4.x 阈值')
+  assert(diskDetail?.usedTokens === 1250 && !('compactions' in diskDetail), 'Pro 明细自带 1200 输入与 50 输出对应的完整占用')
+  const firstMerged = profileCtx.slice(protocolIndex, profileCtx.indexOf(diskDetail) + 1).reduce((usage, patch) => mergeContextUsage(usage, patch, { backend: 'dsh' }), undefined)
+  assert(firstMerged?.usedTokens === 1250 && firstMerged?.maxTokens === 500000 && firstMerged?.maxTokensSource === 'provider' && firstMerged?.autoCompactThresholdTokens === 450000 && firstMerged?.model === 'deepseek-v4-pro' && Math.abs(firstMerged.cacheHitRate - 100 / 1200) < 1e-6, 'Pro 单步独立计算占用、窗口、阈值和命中率')
+  assert(profileCtx.reduce((usage, patch) => mergeContextUsage(usage, patch, { backend: 'dsh' }), undefined)?.pendingMeasurement, '压缩成功后等待新采样')
   // 第二回合：失败压缩（end 带 error）→ 失败状态行，且不计成功压缩
   const profileSecondStart = profileCtx.length
   const failEnd = await profileSession.send('FAIL_COMPACT').then(() => null, (e) => e)
@@ -996,14 +1032,13 @@ process.stdin.on('data', (chunk) => {
   const doneCount = profileStatuses.filter((t) => t === '✦ DSH 已压缩会话上下文').length
   assert(doneCount === 1, '失败压缩不计入完成状态（仍只播报过 1 次完成）')
   const secondPatches = profileCtx.slice(profileSecondStart)
-  const secondProtocol = secondPatches.findIndex((p) => p.usedTokens === 1234 && p.model === 'deepseek-v4-pro')
-  assert(secondProtocol >= 0, '后续协议快照优先使用已观察到的磁盘模型')
-  const secondDiskDetail = secondPatches.find((p) => p.inputTokens === 1200)
-  assert(secondPatches.indexOf(secondDiskDetail) > secondProtocol, '新 usage_update 后重新补报相同单步明细')
-  assert(secondDiskDetail && !('usedTokens' in secondDiskDetail) && !('maxTokens' in secondDiskDetail) && !('compactions' in secondDiskDetail), '同模型纯磁盘明细省略协议占用、窗口和压缩计数')
-  assert(secondPatches.every((p) => p.usedTokens === undefined || p.usedTokens === 1234), '补发磁盘明细时协议占用仍为 1234')
+  const secondProtocol = secondPatches.findIndex((p) => p.usedTokens === 1234 && p.model === 'deepseek-v4-flash')
+  assert(secondProtocol >= 0, '后续协议快照按当前 Flash 归属')
+  assert(secondPatches.every(p => p.inputTokens === undefined && p.model !== 'deepseek-v4-pro'), '本轮未产生新落盘样本，不拼接上一轮 Pro 明细')
+  assert(secondPatches.filter(p => p.usedTokens !== undefined).length === 1, '相同协议占用在新回合重新采样且只报一次')
+  assert(secondPatches.every(p => !p.compactEvent && !p.compactions), '失败压缩不生成完成补丁')
   const merged = secondPatches.slice(Math.max(0, secondProtocol)).reduce((usage, patch) => mergeContextUsage(usage, patch), undefined)
-  assert(merged?.usedTokens === 1234 && merged?.maxTokens === 500000 && merged?.inputTokens === 1200 && Math.abs(merged?.cacheHitRate - 100 / 1200) < 1e-6, '同模型的协议快照叠加磁盘明细后保留窗口并计算缓存命中率')
+  assert(merged?.usedTokens === 1234 && merged?.maxTokens === 500000 && merged?.inputTokens === undefined && merged.cacheHitRate === undefined, '只有 Flash 实时占用，不虚构缓存命中率')
   await profileSession.close()
   delete process.env.AGENTDECK_DSH_CTX_POLL_MS
 }

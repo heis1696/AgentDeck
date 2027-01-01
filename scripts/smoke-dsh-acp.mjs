@@ -734,6 +734,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     notify({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'read', rawInput: { file_path: 'a.txt' } })
     notify({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', content: [{ content: { type: 'text', text: 'file content' } }] })
     notify({ sessionUpdate: 'usage_update', used: 1234, size: 1000000 })
+    notify({ sessionUpdate: 'usage_update', used: 1234, size: 1000000 })
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final answer' } })
     reply({ stopReason: 'end_turn' })
   }
@@ -758,12 +759,146 @@ assert(bubbles.includes('final answer') && !bubbles.includes('private thought'),
 
 assert(profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'started') && profileEvents.some((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data.ok === true && e.data.preview === 'file content'), 'tool lifecycle mapped')
 assert(JSON.stringify(usage.at(-1)) === JSON.stringify({ usedTokens: 1234, maxTokens: 1000000, maxTokensSource: 'provider', autoCompactThresholdTokens: 900000 }), 'protocol usage preserved with 0.4.x auto-compact threshold (1M → 900000)')
+assert(usage.length === 1, '同一回合的重复协议用量去重')
+await profileSession.send('same usage in next turn')
+assert(usage.length === 2 && usage[1].usedTokens === 1234, '下一回合的相同协议值重新上报')
 await profileSession.close()
 assert(!fs.existsSync(bootLog.argv[4]) && profileLines().some((x) => x.method === 'session/close'), 'close sent and patch removed')
 const resumedProfile = await startDshAcpSession({ ...profileOptions, resumeSessionId: 'profile-123' })
 await resumedProfile.close()
 const logs = profileLines()
 assert(JSON.stringify(logs.find((x) => x.method === 'session/new').params.mcpServers) === JSON.stringify(logs.find((x) => x.method === 'session/resume').params.mcpServers), 'resume preserves MCP servers')
+
+// Native compaction configuration is process-scoped. The fixture models the
+// profile loader's whole-config replacement, so a partial overlay loses settings.
+const unsupported = await startDshAcpSession({ ...profileOptions, autoCompact: { mode: 'off' } }).catch(error => error)
+assert(unsupported.delivery === 'not_sent' && unsupported.message.includes('无法应用自动压缩设置'), '不支持覆盖的 profile 具名拒绝且不发送提示词')
+
+function stubDshPackage(name, source) {
+  const dir = path.join(tmp, 'node_modules', '@deepseek-ai', name)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'index.js'), source)
+}
+stubDshPackage('dsh-official-bundles', `
+exports.PROFILE_TEMPLATES = { acp: { bundles: ['fake-base'] }, headless: { bundles: ['fake-base'] } }
+exports.INSTALLATION_OWNED_PROFILE_TUPLES = {}
+exports.RETIRED_BUNDLES = new Set()
+`)
+stubDshPackage('dsh-home-paths', `exports.resolveDshHome = () => process.env.DSH_HOME`)
+stubDshPackage('dsh-app-boot', `
+const fs = require('node:fs')
+const path = require('node:path')
+exports.resolveProfileDir = (name, home) => path.join(home, 'profiles', name)
+exports.resolveBundleDir = (_label, name) => name
+exports.readProfileManifest = (_label, name) => name === 'fake-base' ? { dsh: { bundle: {} } } : { version: '0.4.0-rc.2' }
+exports.assertBundlePlatform = () => {}
+exports.evaluatePluginCompatibility = () => undefined
+exports.readProfileVersionExemptions = () => ({})
+exports.bundlePatchPaths = () => ['builtin']
+exports.loadOptionalPatches = (_label, file) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : []
+exports.loadOverlayPatches = (_label, file) => file === 'builtin'
+  ? [{ id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' }]
+  : []
+exports.composeEntries = layers => {
+  const rows = new Map()
+  for (const row of layers.flat()) rows.set(row.id, { ...rows.get(row.id), ...row })
+  return [...rows.values()]
+}
+`)
+const userPatchPath = path.join(process.env.DSH_HOME, 'cordis.patch.yml')
+fs.mkdirSync(path.dirname(userPatchPath), { recursive: true })
+const userPatch = JSON.stringify([{ id: 'compaction-basic', config: {
+  headroomTokens: 400000, maxTokens: 49000,
+  modelPolicies: [{ provider: 'direct', model: 'v4', thresholdRatio: 0.88, maxTokens: 19000 }]
+} }])
+fs.writeFileSync(userPatchPath, userPatch)
+try {
+  const profileOverride = async (rule) => {
+    const used = []
+    const s = await startDshAcpSession({ ...profileOptions, autoCompact: rule, events: { ...profileOptions.events, onContextUsage: p => used.push(p) } })
+    return { s, used }
+  }
+  const [on, off] = await Promise.all([profileOverride({ mode: 'on', threshold: 73 }), profileOverride({ mode: 'off' })])
+  const bootEntries = profileLines().filter(line => line.argv?.length === 7)
+  try {
+    const patches = bootEntries.map(line => JSON.parse(line.patch)[0].config)
+    assert(patches.length === 2 && new Set(bootEntries.map(line => line.argv[4])).size === 2, '并发 profile 会话使用独立压缩覆盖文件')
+    assert(patches.every(p => p.headroomTokens === 400000 && p.maxTokens === 49000 && p.modelPolicies[0].maxTokens === 19000), 'profile 覆盖保留全局与按模型的独立配置')
+    assert(patches.find(p => p.auto).thresholdRatio === 0.73 && patches.find(p => p.auto).modelPolicies[0].thresholdRatio === 0.73, '覆盖原生全局和按模型的阈值')
+    assert(patches.find(p => !p.auto).modelPolicies[0].thresholdRatio === 0.88, 'off 只关闭自动触发并保留原有阈值')
+    assert(on.used.at(-1).autoCompactThresholdTokens === 600000 && off.used.every(p => p.clearAutoCompactThreshold && !p.autoCompactThresholdTokens), 'ACP 探针同步原生 headroom 上限和 off 清除')
+  } finally {
+    await Promise.all([on.s.close(), off.s.close()])
+  }
+  assert(bootEntries.every(line => !fs.existsSync(line.argv[4]) && !fs.existsSync(line.argv[6])), '两种 profile 补丁都随进程清理')
+  assert(fs.readFileSync(userPatchPath, 'utf8') === userPatch, '用户 DSH 配置字节保持原样')
+
+  const legacyConfigDir = path.join(tmp, 'examples', 'acp-agent')
+  const legacyOverride = (autoCompact) => startDshAcpSession({
+    prompt: 'legacy compact', workdir: tmp, mode: 'yolo', autoCompact, credentials: resolved,
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp },
+    events: { onEvent() {}, onTurnEnd() {} }
+  })
+  const legacySessions = await Promise.all([legacyOverride({ mode: 'on', threshold: 17 }), legacyOverride({ mode: 'off' })])
+  const legacyPatches = fs.readdirSync(legacyConfigDir).filter(name => /^agentdeck-.*\.cordis\.yml$/.test(name)).map(name => path.join(legacyConfigDir, name))
+  try {
+    const configs = legacyPatches.map(file => fs.readFileSync(file, 'utf8'))
+    assert(configs.length === 2 && configs.every(config => config.includes(redirect) && config.includes('retainRatio: 0.08')), 'legacy 的并发独立组合保留凭证投影和压缩保留参数')
+    assert(configs.some(config => config.includes('auto: true\n    thresholdRatio: 0.17')) && configs.some(config => config.includes('auto: false\n    thresholdRatio: 0.8')), 'legacy 向原生插件注入最小阈值及关闭开关')
+  } finally {
+    await Promise.all(legacySessions.map(s => s.close()))
+  }
+  assert(legacyPatches.every(file => !fs.existsSync(file)), 'legacy 组合文件随对应进程清理')
+
+  const demoBin = path.join(headlessRepo, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js')
+  fs.copyFileSync(crashServer, demoBin)
+  fs.writeFileSync(fakeCli, `
+const fs = require('node:fs')
+const argv = process.argv.slice(2)
+console.log(JSON.stringify({ argv, config: JSON.parse(fs.readFileSync(argv[5], 'utf8'))[0].config }))
+`)
+  try {
+    const headlessUsage = []
+    let headlessResult
+    const s = await createDshBackend(() => ({ dshPath: fakeCli }), () => resolved).start({
+      prompt: 'headless compact', workdir: tmp, mode: 'yolo', autoCompact: { mode: 'on', threshold: 100 },
+      events: { onEvent() {}, onTurnEnd(r) { headlessResult = r }, onContextUsage(p) { headlessUsage.push(p) } }
+    })
+    await s.close()
+    const { argv, config } = JSON.parse(headlessResult.response)
+    assert(headlessResult.ok && argv[3] === resolved.patchPath && argv[4] === '--patch' && argv[6] === 'headless compact', 'headless 的凭证与压缩覆盖同时透传')
+    assert(config.auto && config.thresholdRatio === 1 && config.headroomTokens === 400000, 'headless 传入原生最大阈值并保留 headroom')
+    assert(!fs.existsSync(argv[5]) && headlessUsage[0]?.clearAutoCompactThreshold, 'headless 清理补丁与无取样的旧探针阈值')
+  } finally {
+    fs.copyFileSync(fakeServer, demoBin)
+    fs.writeFileSync(fakeCli, 'console.log(JSON.stringify(process.argv.slice(2)))\n')
+  }
+} finally {
+  fs.rmSync(userPatchPath)
+}
+
+const readerOut = path.join(root, 'out', 'smoke-dsh-session-reader.cjs')
+await build({ entryPoints: [path.join(root, 'src/main/backends/dsh-session-reader.ts')], outfile: readerOut, bundle: true, platform: 'node', format: 'cjs' })
+const { createDshDiskUsageTracker, parseDshSessionSnapshot } = await import(pathToFileURL(readerOut).href)
+const request = (model, contextWindow) => ({ type: 'request/context', data: { model, contextWindow } })
+const assistant = (inputTokens, outputTokens) => ({ type: 'assistant/message', data: { usage: { inputTokens, outputTokens, cacheReadTokens: 24 } } })
+const firstRecords = [request('v4-large', 500000), assistant(100, 50), request('small-unknown')]
+const parseSnapshot = (records) => parseDshSessionSnapshot(records.map(r => JSON.stringify(r)).join('\n'), { profileMode: true })
+const parseRecords = (records) => parseSnapshot(records).patch
+const pendingModel = parseRecords(firstRecords)
+assert(pendingModel.model === 'v4-large' && pendingModel.usedTokens === 174 && pendingModel.maxTokens === 500000, '新请求模型尚无用量时保留旧请求的模型、窗口与用量组合')
+const unknownWindow = parseRecords([...firstRecords, assistant(30, 7)])
+assert(unknownWindow.model === 'small-unknown' && unknownWindow.usedTokens === 61 && unknownWindow.maxTokens === undefined, '新请求没有窗口时不继承旧模型的上限')
+const changedWindow = parseRecords([...firstRecords, request('v4-large', 120000), assistant(30, 7)])
+assert(changedWindow.model === 'v4-large' && changedWindow.usedTokens === 61 && changedWindow.maxTokens === 120000, '同模型的新 provider 窗口与对应单步用量同时生效')
+const diskTracker = createDshDiskUsageTracker({ auto: false, headroom: 0, ratio: 0.8 })
+assert(diskTracker(parseSnapshot(firstRecords), true).usage?.clearAutoCompactThreshold, '关闭设置也清除落盘快照里的旧阈值')
+const completedRecords = [...firstRecords, { type: 'compaction/start', data: {} }, { type: 'compaction/end', data: {} }]
+const compacted = diskTracker(parseSnapshot(completedRecords), true)
+assert(compacted.changes.completed === 1 && !compacted.usage, '压缩结束后没有单步取样时不重放压缩前占用')
+assert(diskTracker(parseSnapshot([]), true) === null && !diskTracker(parseSnapshot(completedRecords), true).changes.completed, '半帧读取失败不会让已报告的压缩被重复计算')
+const afterCompact = diskTracker(parseSnapshot([...completedRecords, assistant(30, 7)]), true)
+assert(afterCompact.usage?.usedTokens === 61 && afterCompact.usage?.model === 'small-unknown', '压缩后的首次真实单步用量恢复探针')
 
 // 10.1) 动态 configOptions / session/set_config_option 顺序 + P2-2 配置窗口期 stop() 秒退
 const fakeConfigProfile = path.join(tmp, 'profile-config-peer.mjs')

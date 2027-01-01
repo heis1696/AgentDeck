@@ -174,6 +174,14 @@ const wrappedSecond = await wrapped.start({ prompt: 'wrapped resume', workdir: '
 if (serverStarts !== 1 || serverStops !== 0) throw new Error(`resume acquired a duplicate production server lease (${serverStarts}/${serverStops})`)
 await wrappedSecond.close()
 if (serverStops !== 1) throw new Error(`final close did not release exactly one production server lease (${serverStops})`)
+const switchedOptions = { prompt: 'policy switch', workdir: 'D:/smoke', mode: 'build', events: { onEvent() {}, onTurnEnd() {} } }
+const detached = await wrapped.start(switchedOptions)
+await detached.detach()
+const switched = await wrapped.start({ ...switchedOptions, resumeSessionId: detached.sessionId, autoCompact: { mode: 'off' } })
+assert.equal(serverStarts, 3)
+assert.equal(serverStops, 2, 'resume under a different policy releases the detached server')
+await switched.close()
+assert.equal(serverStops, 3, 'no server remains after a policy switch and close')
 console.log('PASS production OpenCode wrapper transfers one local-server lease across detach/resume')
 
 for (const refusal of [false, { ok: false }]) {
@@ -477,4 +485,326 @@ wireEvents.push({ id: 'late-perm', type: 'permission.asked', properties: { sessi
   assert(plainErr.error.includes('bad api key'))
   assert(plainErr.elapsedMs < 1500, 'non-overflow session.error must fail immediately')
   console.log('PASS OpenCode compaction.started and ContextOverflowError grace/recovery/expiry/idle')
+}
+
+// ===== 自动压缩注入（compaction.auto / compaction.reserved）与上下文用量修复回归 =====
+
+// 注入计划纯函数：默认不注入 / on → auto+reserved / off → 仅关 auto / 既有 env 安全合并 / 冲突明确提示
+{
+  const compactionOutfile = path.join(root, 'out', 'smoke-opencode-compaction.cjs')
+  await build({ entryPoints: [path.join(root, 'src/main/backends/opencode-compaction.ts')], outfile: compactionOutfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
+  const { planOpencodeCompaction, opencodeCompactionOverlay, opencodeAutoCompactThresholdTokens, OPENCODE_CONFIG_CONTENT_ENV } = await import(pathToFileURL(compactionOutfile).href)
+
+  assert.equal(opencodeCompactionOverlay(undefined), undefined, 'default (no rule) must not build any overlay')
+  assert.deepEqual(opencodeCompactionOverlay({ mode: 'off' }), { compaction: { auto: false } }, 'off only disables compaction.auto')
+  assert.deepEqual(opencodeCompactionOverlay({ mode: 'on', threshold: 20000 }), { compaction: { auto: true, reserved: 20000 } }, 'on maps threshold to reserved tokens')
+  assert.deepEqual(planOpencodeCompaction(undefined), {}, 'no rule → no injection plan')
+
+  const onPlan = planOpencodeCompaction({ mode: 'on', threshold: 20000 })
+  assert.deepEqual(JSON.parse(onPlan.injection.content), { compaction: { auto: true, reserved: 20000 } })
+  assert.equal(onPlan.conflict, undefined)
+
+  // 既有 env 是 JSON 对象：保留全部既有键，只在 compaction 子键层覆盖 auto/reserved
+  const mergedPlan = planOpencodeCompaction({ mode: 'on', threshold: 12000 }, '{"model":"x/my","compaction":{"auto":true,"reserved":9999,"prompt":"keep"}}')
+  assert.deepEqual(JSON.parse(mergedPlan.injection.content), { model: 'x/my', compaction: { auto: true, reserved: 12000, prompt: 'keep' } })
+  const offMerged = planOpencodeCompaction({ mode: 'off' }, '{"keep":1}')
+  const offMergedParsed = JSON.parse(offMerged.injection.content)
+  assert.deepEqual(offMergedParsed, { keep: 1, compaction: { auto: false } })
+  assert.equal('reserved' in offMergedParsed.compaction, false, 'off must not inject reserved')
+
+  // 非 JSON / 非对象 env：无法安全合并 → 明确提示且绝不注入/覆盖
+  for (const bad of ['not-json', '{"compaction":false}', '[1,2]', '42', '"str"', 'null']) {
+    const plan = planOpencodeCompaction({ mode: 'on', threshold: 5000 }, bad)
+    assert(plan.conflict && !plan.injection, `non-mergeable existing env (${bad}) must surface a conflict notice without injection`)
+  }
+
+  assert.equal(opencodeAutoCompactThresholdTokens({ mode: 'on', threshold: 20000 }, 100000), 80000)
+  assert.equal(opencodeAutoCompactThresholdTokens({ mode: 'on', threshold: 20000 }, undefined), undefined, 'unknown window → no threshold')
+  assert.equal(opencodeAutoCompactThresholdTokens({ mode: 'off' }, 100000), undefined)
+  assert.equal(opencodeAutoCompactThresholdTokens(undefined, 100000), undefined)
+  assert.equal(opencodeAutoCompactThresholdTokens({ mode: 'on', threshold: 200000 }, 100000), undefined, 'reserved >= window cannot produce a positive threshold')
+  console.log('PASS OpenCode compaction overlay/plan keeps foreign config, surfaces conflicts, maps threshold to window - reserved')
+}
+
+// server 通路的用量上报：on 带阈值、off 清阈值、默认不动、目录异步后补窗口、同 step ID 空 tokens 不抢占去重
+{
+  const makeScenarioFetch = ({ sessionId, providerContext, limitsDelayMs = 0, sseEvents, providerId = 'prov-win', modelId }) => async (input, init = {}) => {
+    const url = new URL(input)
+    if (url.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.19.6' }))
+    if (url.pathname === '/config/providers') {
+      if (limitsDelayMs) await new Promise((resolve) => setTimeout(resolve, limitsDelayMs))
+      return new Response(JSON.stringify({ all: [{ id: providerId, models: { [modelId]: { limit: { context: providerContext } } } }] }))
+    }
+    if (url.pathname === '/session' && init.method === 'POST') return new Response(JSON.stringify({ id: sessionId }))
+    if (url.pathname === `/session/${sessionId}/prompt_async`) return new Response(null, { status: 204 })
+    if (url.pathname === `/session/${sessionId}/message`) return new Response('[]')
+    if (url.pathname === `/session/${sessionId}/abort`) return new Response('true')
+    if (url.pathname === `/session/${sessionId}` && init.method === 'DELETE') return new Response('true')
+    if (url.pathname === '/event') {
+      const stream = new ReadableStream({
+        async start(controller) {
+          const enc = new TextEncoder()
+          for (const step of sseEvents) {
+            if (step.delayMs) await new Promise((resolve) => setTimeout(resolve, step.delayMs))
+            controller.enqueue(enc.encode('data: ' + JSON.stringify(step.event) + '\n\n'))
+          }
+        }
+      })
+      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+    }
+    throw new Error('unexpected ' + (init.method ?? 'GET') + ' ' + url.pathname)
+  }
+  const runScenario = async ({ rule, sessionId, model, providerContext, limitsDelayMs = 0, sseEvents, baseUrl = 'http://fake' }) => {
+    const ctxs = []
+    const evs = []
+    let turnEnd
+    const session = await createOpencodeServerBackend({ baseUrl, fetch: makeScenarioFetch({ sessionId, providerContext, limitsDelayMs, sseEvents, modelId: model?.split('/')[1] ?? 'gpt-win' }) }).start({
+      prompt: 'go', workdir: 'D:/smoke', mode: 'build', ...(model ? { model } : {}), ...(rule ? { autoCompact: rule } : {}),
+      events: { onEvent: (e) => evs.push(e), onContextUsage: (u) => ctxs.push(u), onTurnEnd: (r) => { turnEnd = r } }
+    })
+    return { ctxs, evs, turnEnd, session }
+  }
+
+  // on：窗口表先就绪 → 单步 patch 带provider 上限 + 触发阈值（窗口 − 保留），不带清除标记
+  const onRun = await runScenario({
+    rule: { mode: 'on', threshold: 20000 }, sessionId: 'ses-ac-on', model: 'prov-win/gpt-win', providerContext: 100000,
+    sseEvents: [
+      { delayMs: 15, event: { id: 'ac1', type: 'message.part.delta', properties: { sessionID: 'ses-ac-on', field: 'text', delta: 'ON_OK' } } },
+      { delayMs: 5, event: { id: 'ac2', type: 'message.part.updated', properties: { sessionID: 'ses-ac-on', part: { id: 'sf-on', type: 'step-finish', tokens: { total: 60000, input: 50000, output: 8000, reasoning: 2000 } } } } },
+      { delayMs: 5, event: { id: 'ac3', type: 'session.idle', properties: { sessionID: 'ses-ac-on' } } }
+    ]
+  })
+  assert.equal(onRun.turnEnd?.ok, true)
+  assert.equal(onRun.ctxs.length, 1, 'on-mode fast limits must report exactly once (no spurious backfill)')
+  assert.equal(onRun.ctxs[0].maxTokens, 100000)
+  assert.equal(onRun.ctxs[0].maxTokensSource, 'provider')
+  assert.equal(onRun.ctxs[0].autoCompactThresholdTokens, 80000)
+  assert.equal(onRun.ctxs[0].clearAutoCompactThreshold, undefined)
+  await onRun.session.close()
+  console.log('PASS OpenCode autoCompact on reports provider window and threshold = window - reserved')
+
+  // off：即使窗口已知也不带阈值，并显式清除旧阈值
+  const offRun = await runScenario({
+    rule: { mode: 'off' }, sessionId: 'ses-ac-off', model: 'prov-off/gpt-off', providerContext: 90000, baseUrl: 'http://offwin',
+    sseEvents: [
+      { delayMs: 15, event: { id: 'ac4', type: 'message.part.delta', properties: { sessionID: 'ses-ac-off', field: 'text', delta: 'OFF_OK' } } },
+      { delayMs: 5, event: { id: 'ac5', type: 'message.part.updated', properties: { sessionID: 'ses-ac-off', part: { id: 'sf-off', type: 'step-finish', tokens: { total: 30000, input: 25000, output: 4000, reasoning: 1000 } } } } },
+      { delayMs: 5, event: { id: 'ac6', type: 'session.idle', properties: { sessionID: 'ses-ac-off' } } }
+    ]
+  })
+  assert.equal(offRun.turnEnd?.ok, true)
+  assert.equal(offRun.ctxs.length, 1)
+  assert.equal(offRun.ctxs[0].maxTokens, 90000)
+  assert.equal(offRun.ctxs[0].clearAutoCompactThreshold, true, 'off must clear a stale threshold')
+  assert.equal(offRun.ctxs[0].autoCompactThresholdTokens, undefined)
+  await offRun.session.close()
+  console.log('PASS OpenCode autoCompact off clears stale thresholds even when the window is known')
+
+  // 默认（缺省跟随 CLI）：不带阈值、不清阈值
+  const defaultRun = await runScenario({
+    sessionId: 'ses-ac-def', model: 'prov-win/gpt-win', providerContext: 100000,
+    sseEvents: [
+      { delayMs: 15, event: { id: 'ac7', type: 'message.part.delta', properties: { sessionID: 'ses-ac-def', field: 'text', delta: 'DEF_OK' } } },
+      { delayMs: 5, event: { id: 'ac8', type: 'message.part.updated', properties: { sessionID: 'ses-ac-def', part: { id: 'sf-def', type: 'step-finish', tokens: { total: 12000, input: 10000, output: 1500, reasoning: 500 } } } } },
+      { delayMs: 5, event: { id: 'ac9', type: 'session.idle', properties: { sessionID: 'ses-ac-def' } } }
+    ]
+  })
+  assert.equal(defaultRun.turnEnd?.ok, true)
+  assert.equal(defaultRun.ctxs[0].autoCompactThresholdTokens, undefined)
+  assert.equal(defaultRun.ctxs[0].clearAutoCompactThreshold, undefined)
+  await defaultRun.session.close()
+  console.log('PASS OpenCode default (no rule) leaves threshold reporting untouched')
+
+  // 异步后补：首步 step-finish 抢在目录返回前（缺上限），窗口表就绪后用当前活跃模型后补 maxTokens + 阈值
+  const lateRun = await runScenario({
+    rule: { mode: 'on', threshold: 20000 }, sessionId: 'ses-ac-late', model: 'prov-late/gpt-late', providerContext: 120000, limitsDelayMs: 150, baseUrl: 'http://late',
+    sseEvents: [
+      { delayMs: 10, event: { id: 'acl1', type: 'message.part.updated', properties: { sessionID: 'ses-ac-late', part: { id: 'sf-late', type: 'step-finish', tokens: { total: 60000, input: 50000, output: 8000, reasoning: 2000 } } } } },
+      { delayMs: 5, event: { id: 'acl2', type: 'message.part.delta', properties: { sessionID: 'ses-ac-late', field: 'text', delta: 'LATE_OK' } } },
+      { delayMs: 5, event: { id: 'acl3', type: 'session.idle', properties: { sessionID: 'ses-ac-late' } } }
+    ]
+  })
+  assert.equal(lateRun.turnEnd?.ok, true)
+  assert(lateRun.ctxs.length >= 1)
+  assert.equal(lateRun.ctxs[0].maxTokens, undefined, 'first step lands before the provider table resolves')
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  const backfilled = lateRun.ctxs.find((u) => u.maxTokens !== undefined)
+  assert(backfilled, 'provider table arriving late must backfill the latest step usage with the window')
+  assert.equal(backfilled.maxTokens, 120000)
+  assert.equal(backfilled.maxTokensSource, 'provider')
+  assert.equal(backfilled.autoCompactThresholdTokens, 100000)
+  assert.equal(backfilled.usedTokens, 60000)
+  assert.equal(backfilled.model, 'prov-late/gpt-late')
+  await lateRun.session.close()
+  console.log('PASS OpenCode first-step usage is backfilled with the provider window once the directory resolves')
+
+  // 去重正例：同 step ID 先空 tokens 后有效 tokens → 有效用量必须上报（修复前被抢先去重吞掉）
+  const dupRun = await runScenario({
+    sessionId: 'ses-ac-dup',
+    sseEvents: [
+      { delayMs: 10, event: { id: 'acd1', type: 'message.part.updated', properties: { sessionID: 'ses-ac-dup', part: { id: 'sf-dup', type: 'step-finish', cost: 0.01 } } } },
+      { delayMs: 5, event: { id: 'acd2', type: 'message.part.updated', properties: { sessionID: 'ses-ac-dup', part: { id: 'sf-dup', type: 'step-finish', cost: 0.01, tokens: { total: 42000, input: 38000, output: 3000, reasoning: 1000 } } } } },
+      { delayMs: 5, event: { id: 'acd3', type: 'message.part.delta', properties: { sessionID: 'ses-ac-dup', field: 'text', delta: 'DUP_OK' } } },
+      { delayMs: 5, event: { id: 'acd4', type: 'session.idle', properties: { sessionID: 'ses-ac-dup' } } }
+    ]
+  })
+  assert.equal(dupRun.turnEnd?.ok, true)
+  const dupCtx = dupRun.ctxs.filter((u) => u.usedTokens === 42000)
+  assert.equal(dupCtx.length, 1, 'valid tokens arriving after an empty frame under the same step id must still be reported exactly once')
+  await dupRun.session.close()
+
+  // 去重反例：有效帧先到后，同 step ID 的空帧不得再报一次
+  const dupReverse = await runScenario({
+    sessionId: 'ses-ac-dup2',
+    sseEvents: [
+      { delayMs: 10, event: { id: 'acd5', type: 'message.part.updated', properties: { sessionID: 'ses-ac-dup2', part: { id: 'sf-dup2', type: 'step-finish', tokens: { total: 42000, input: 38000, output: 3000, reasoning: 1000 } } } } },
+      { delayMs: 5, event: { id: 'acd6', type: 'message.part.updated', properties: { sessionID: 'ses-ac-dup2', part: { id: 'sf-dup2', type: 'step-finish', cost: 0.01 } } } },
+      { delayMs: 5, event: { id: 'acd7', type: 'message.part.delta', properties: { sessionID: 'ses-ac-dup2', field: 'text', delta: 'DUP2_OK' } } },
+      { delayMs: 5, event: { id: 'acd8', type: 'session.idle', properties: { sessionID: 'ses-ac-dup2' } } }
+    ]
+  })
+  assert.equal(dupReverse.turnEnd?.ok, true)
+  assert.equal(dupReverse.ctxs.filter((u) => u.usedTokens === 42000).length, 1, 'a later empty frame under an accounted step id must not duplicate the report')
+  await dupReverse.session.close()
+  console.log('PASS OpenCode step-finish dedupe only claims ids that produced usable tokens (both orders)')
+}
+
+// wrapper：OPENCODE_CONFIG_CONTENT 注入自启 server；同策略复用、异策略新开不中断运行中会话、空闲才停
+{
+  const makePoolFetch = () => {
+    let poolSeq = 0
+    let currentSid = ''
+    const fetchImpl = async (input, init = {}) => {
+      const url = new URL(input)
+      if (url.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.19.6' }))
+      if (url.pathname === '/config/providers') return new Response(JSON.stringify({ all: [] }))
+      if (url.pathname === '/session' && init.method === 'POST') { currentSid = `ses-pool-${++poolSeq}`; return new Response(JSON.stringify({ id: currentSid })) }
+      const sid = url.pathname.match(/^\/session\/(ses-pool-\d+)/)?.[1]
+      if (sid && url.pathname === `/session/${sid}/prompt_async`) return new Response(null, { status: 204 })
+      if (sid && url.pathname === `/session/${sid}/message`) return new Response('[]')
+      if (sid && url.pathname === `/session/${sid}/abort`) return new Response('true')
+      if (sid && url.pathname === `/session/${sid}` && init.method === 'DELETE') return new Response('true')
+      if (url.pathname === '/event') {
+        const body = [
+          { id: 'pw1', type: 'message.part.delta', properties: { sessionID: currentSid, field: 'text', delta: 'POOL_OK' } },
+          { id: 'pw2', type: 'session.idle', properties: { sessionID: currentSid } }
+        ].map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      throw new Error('unexpected ' + (init.method ?? 'GET') + ' ' + url.pathname)
+    }
+    return fetchImpl
+  }
+  const seamEnvs = []
+  let poolStarts = 0
+  let poolStops = 0
+  const poolWrapper = createOpencodeBackend({
+    required: true,
+    skipVersionProbe: true,
+    fetch: makePoolFetch(),
+    startServer: async (seam) => { poolStarts++; seamEnvs.push(seam?.env); return { url: 'http://fake', child: new EventEmitter() } },
+    stopServer: async () => { poolStops++ }
+  })
+  const startPoolSession = (autoCompact) => poolWrapper.start({
+    prompt: 'pool', workdir: 'D:/smoke', mode: 'build', ...(autoCompact ? { autoCompact } : {}),
+    events: { onEvent() {}, onTurnEnd() {} }
+  })
+  const poolNoRule = await startPoolSession()
+  assert.equal(poolStarts, 1)
+  assert.equal(seamEnvs[0]?.OPENCODE_CONFIG_CONTENT, undefined, 'default (no rule) must not inject OPENCODE_CONFIG_CONTENT')
+  const poolOnA = await startPoolSession({ mode: 'on', threshold: 20000 })
+  assert.equal(poolStarts, 2)
+  assert.equal(seamEnvs[1]?.OPENCODE_CONFIG_CONTENT, '{"compaction":{"auto":true,"reserved":20000}}')
+  const poolOnB = await startPoolSession({ mode: 'on', threshold: 20000 })
+  assert.equal(poolStarts, 2, 'same compaction policy must reuse the same self-started server')
+  const poolOff = await startPoolSession({ mode: 'off' })
+  assert.equal(poolStarts, 3, 'a different policy must get its own server instead of restarting the shared one')
+  assert.equal(poolStops, 0, 'running sessions must never be interrupted by a policy switch')
+  await poolNoRule.close()
+  assert.equal(poolStops, 1)
+  await poolOnA.close()
+  assert.equal(poolStops, 1, 'policy-on server stays alive while poolOnB still holds it')
+  await poolOnB.close()
+  assert.equal(poolStops, 2)
+  await poolOff.close()
+  assert.equal(poolStops, 3, 'each pooled server stops only once it goes idle')
+  console.log('PASS production wrapper pools self-started servers by compaction policy and stops them only when idle')
+}
+
+// wrapper：外部 server 不写不注入 → 明确提示；既有 env 冲突明确提示且不覆盖；JSON 对象则安全合并
+{
+  const makeExtFetch = (sessionIds) => {
+    let seq = -1
+    return async (input, init = {}) => {
+      const url = new URL(input)
+      if (url.pathname === '/global/health') return new Response(JSON.stringify({ healthy: true, version: '1.19.6' }))
+      if (url.pathname === '/session' && init.method === 'POST') { seq++; return new Response(JSON.stringify({ id: sessionIds[Math.min(seq, sessionIds.length - 1)] })) }
+      const sid = sessionIds.find((id) => url.pathname === `/session/${id}` || url.pathname.startsWith(`/session/${id}/`))
+      if (sid && url.pathname === `/session/${sid}/prompt_async`) return new Response(null, { status: 204 })
+      if (sid && url.pathname === `/session/${sid}/message`) return new Response('[]')
+      if (sid && url.pathname === `/session/${sid}/abort`) return new Response('true')
+      if (sid && url.pathname === `/session/${sid}` && init.method === 'DELETE') return new Response('true')
+      if (url.pathname === '/event') {
+        const body = [
+          { id: 'ex1', type: 'message.part.delta', properties: { sessionID: sessionIds[Math.max(seq, 0)], field: 'text', delta: 'EXT_OK' } },
+          { id: 'ex2', type: 'session.idle', properties: { sessionID: sessionIds[Math.max(seq, 0)] } }
+        ].map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      throw new Error('unexpected ' + (init.method ?? 'GET') + ' ' + url.pathname)
+    }
+  }
+  const extEvts = []
+  const extWrapper = createOpencodeBackend({ serverUrl: 'http://fake', required: true, skipVersionProbe: true, fetch: makeExtFetch(['ses-ext']) })
+  const extSession = await extWrapper.start({
+    prompt: 'external', workdir: 'D:/smoke', mode: 'build', autoCompact: { mode: 'on', threshold: 20000 },
+    events: { onEvent: (e) => extEvts.push(e), onTurnEnd() {} }
+  })
+  assert.equal(extSession.sessionId, 'ses-ext')
+  assert(extEvts.some((e) => e.kind === 'status' && e.type === 'opencode.compaction.unavailable'), 'external server + autoCompact must surface an explicit no-injection notice')
+  await extSession.close()
+  console.log('PASS production wrapper never writes external servers and says so when autoCompact is requested')
+
+  const compactionOutfile = path.join(root, 'out', 'smoke-opencode-compaction.cjs')
+  const { OPENCODE_CONFIG_CONTENT_ENV } = await import(pathToFileURL(compactionOutfile).href)
+  const prevContent = process.env[OPENCODE_CONFIG_CONTENT_ENV]
+  const seamEnvs = []
+  let noticeStarts = 0
+  let noticeStops = 0
+  const noticeWrapper = createOpencodeBackend({
+    required: true,
+    skipVersionProbe: true,
+    fetch: makeExtFetch(['ses-notice-1', 'ses-notice-2']),
+    startServer: async (seam) => { noticeStarts++; seamEnvs.push(seam?.env); return { url: 'http://fake', child: new EventEmitter() } },
+    stopServer: async () => { noticeStops++ }
+  })
+  try {
+    process.env[OPENCODE_CONFIG_CONTENT_ENV] = 'yaml-ish-but-not-json'
+    const conflictEvts = []
+    const conflictSession = await noticeWrapper.start({
+      prompt: 'conflict', workdir: 'D:/smoke', mode: 'build', autoCompact: { mode: 'on', threshold: 20000 },
+      events: { onEvent: (e) => conflictEvts.push(e), onTurnEnd() {} }
+    })
+    assert(conflictEvts.some((e) => e.kind === 'status' && e.type === 'opencode.compaction.conflict'), 'non-mergeable existing env must surface a conflict notice')
+    assert.equal(seamEnvs[0]?.OPENCODE_CONFIG_CONTENT, undefined, 'conflict must keep the original env untouched (no injection)')
+    await conflictSession.close()
+    assert.equal(noticeStops, 1)
+
+    process.env[OPENCODE_CONFIG_CONTENT_ENV] = '{"theme":"dark"}'
+    const mergedEvts = []
+    const mergedSession = await noticeWrapper.start({
+      prompt: 'merged', workdir: 'D:/smoke', mode: 'build', autoCompact: { mode: 'on', threshold: 20000 },
+      events: { onEvent: (e) => mergedEvts.push(e), onTurnEnd() {} }
+    })
+    assert(!mergedEvts.some((e) => e.type === 'opencode.compaction.conflict'))
+    assert.deepEqual(JSON.parse(seamEnvs[1]?.OPENCODE_CONFIG_CONTENT), { theme: 'dark', compaction: { auto: true, reserved: 20000 } }, 'mergeable existing env must be preserved with compaction overlaid')
+    await mergedSession.close()
+    assert.equal(noticeStops, 2)
+  } finally {
+    if (prevContent === undefined) delete process.env[OPENCODE_CONFIG_CONTENT_ENV]
+    else process.env[OPENCODE_CONFIG_CONTENT_ENV] = prevContent
+  }
+  console.log('PASS production wrapper preserves foreign OPENCODE_CONFIG_CONTENT, merges objects, and never clobbers non-JSON content')
 }

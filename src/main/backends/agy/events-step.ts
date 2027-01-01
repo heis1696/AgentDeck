@@ -31,10 +31,7 @@ function handleAgentResponseStep(ctx: AgyTurnContext, su: JsonObject, stepIndex:
   if (settlement.settled) return
   if (state === 'DONE' && isJsonObject(su.usage)) {
     const stepUsage = extractStepUsage(su.usage)
-    if (stepUsage) {
-      usage.reportStepContextUsage(stepIndex, stepUsage)
-      if (stepIndex === undefined || !usage.stepUsages.has(stepIndex)) usage.stepUsages.set(stepIndex ?? usage.stepUsages.size, stepUsage)
-    }
+    if (stepUsage) usage.recordStepUsage(stepIndex, stepUsage)
   }
   // 有已登记后台活动、agent_response 完成（回合文本已交付）而 result 还没来：
   // agy 留在进程内等后台回调，进入等待态续命；无后台活动时发后端收口轻量提示

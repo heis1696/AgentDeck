@@ -11,6 +11,9 @@ import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, ru
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 import { createOpencodeServerBackend, findUnconfirmedOpencodeAbort, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
+import { OPENCODE_CONFIG_CONTENT_ENV, opencodeAutoCompactThresholdTokens, planOpencodeCompaction, type OpencodeCompactionInjection } from './opencode-compaction'
+import { inferModelContextWindow } from '../../shared/context-usage'
+import type { AutoCompactRule } from '../../shared/auto-compact'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 import { guardProcess } from '../platform/process-guard'
@@ -19,6 +22,8 @@ interface SidecarState {
   url: string
   child: ChildProcess
   users: number
+  /** 自启时的自动压缩策略身份键（'' = 未注入默认策略）：不同键绝不复用同一 server */
+  compactionKey: string
 }
 
 async function freePort(): Promise<number> {
@@ -37,8 +42,8 @@ export interface OpencodeBackendOptions {
   cliOnly?: boolean
   skipVersionProbe?: boolean
   fetch?: FetchLike
-  /** Test seam for the production local-server wrapper. */
-  startServer?: () => Promise<{ url: string; child: ChildProcess }>
+  /** Test seam for the production local-server wrapper. Receives the injected compaction env (if any). */
+  startServer?: (opts?: { env?: Record<string, string> }) => Promise<{ url: string; child: ChildProcess }>
   stopServer?: (child: ChildProcess) => Promise<void>
 }
 
@@ -54,9 +59,15 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     forkSession?: boolean,
     idleTimeoutMs?: number,
-    taskId?: string
+    taskId?: string,
+    /** 自动压缩策略：一次性 CLI 按进程级 env 注入，天然逐会话隔离 */
+    autoCompact?: AutoCompactRule
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
+    // 自动压缩：经 OPENCODE_CONFIG_CONTENT 注入本进程；既有 env 为合法 JSON 对象则只在
+    // compaction 子键层安全合并，无法合并时明确提示并保持原值（绝不写外部配置/服务）
+    const compactionPlan = planOpencodeCompaction(autoCompact, process.env[OPENCODE_CONFIG_CONTENT_ENV])
+    if (compactionPlan.conflict) emit({ kind: 'status', type: 'opencode.compaction.conflict', durability: 'durable', durable: true, text: compactionPlan.conflict })
     const resolved = resolveCli('opencode')
     if (!resolved) return Promise.reject(new Error('PATH 上找不到 opencode'))
     const args = [
@@ -99,6 +110,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       idleTimeoutMs,
       onTurnMonitorStart: events.onTurnMonitorStart,
       onStderr: () => events.onTurnActivity?.('stderr'),
+      ...(compactionPlan.injection ? { env: { [OPENCODE_CONFIG_CONTENT_ENV]: compactionPlan.injection.content } } : {}),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -187,6 +199,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
           const totalInput = (input ?? 0) + cacheRead + cacheWrite
           const usedTokens = total ?? (totalInput + (output ?? 0) + (reasoning ?? 0))
           if (usedTokens > 0) {
+            // mode on：窗口未知时按共享模型表推断上限换算触发阈值（窗口 − 保留 token）；mode off 显式清除旧阈值
+            const thresholdTokens = opencodeAutoCompactThresholdTokens(compactionPlan.injection ? autoCompact : undefined, inferModelContextWindow(activeModel, 'opencode')?.maxTokens)
             events.onContextUsage?.({
               usedTokens,
               inputTokens: totalInput,
@@ -194,7 +208,9 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
               cacheWriteTokens: cacheWrite,
               ...(output !== undefined ? { outputTokens: output } : {}),
               ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
-              ...(activeModel ? { model: activeModel } : {})
+              ...(activeModel ? { model: activeModel } : {}),
+              ...(thresholdTokens === undefined ? { clearAutoCompactThreshold: true } : {}),
+              ...(thresholdTokens !== undefined ? { autoCompactThresholdTokens: thresholdTokens } : {})
             })
           }
         }
@@ -228,11 +244,11 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       const p = await probeCli('opencode')
       return p.ok ? { ok: true, detail: `opencode ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, taskId, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, taskId, turn, idleTimeoutMs, autoCompact }) {
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
-      // 一次性 CLI：每回合一个进程；回合身份随进程绑定
+      // 一次性 CLI：每回合一个进程；回合身份随进程绑定；自动压缩策略随进程 env 注入
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession, turnIdleTimeoutMs, taskId)
+        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession, turnIdleTimeoutMs, taskId, autoCompact)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, isForkStart)
       if (!r.ok && r.error) throw new Error(r.error)
@@ -263,35 +279,42 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
   const required = config.required ?? /^(1|true|required)$/i.test(process.env.AGENTDECK_OPENCODE_SERVER_REQUIRED || '')
   const disabled = config.cliOnly ?? /^(1|true|cli)$/i.test(process.env.AGENTDECK_OPENCODE_CLI_ONLY || '')
   const skipVersionProbe = config.skipVersionProbe ?? /^(1|true)$/i.test(process.env.AGENTDECK_OPENCODE_SERVER_SKIP_VERSION || '')
-  let sidecar: SidecarState | undefined
-  let sidecarStarting: Promise<SidecarState> | undefined
+  /** 自启 sidecar 池：按自动压缩策略身份键隔离——不同策略绝不串用同一 server，
+   *  也绝不因新策略到来而重启共享 server（会中断运行中会话）；各自空闲后独立停掉 */
+  const sidecars = new Map<string, SidecarState>()
+  const sidecarStarting = new Map<string, Promise<SidecarState>>()
   const sessionLeases = new Map<string, { state: SidecarState; holder: symbol }>()
 
-  const stopSidecar = async () => {
-    const current = sidecar
-    if (!current) return
-    sidecar = undefined
-    try { await (config.stopServer ? config.stopServer(current.child) : killProcessTree(current.child)) } catch {}
+  const stopSidecar = async (state: SidecarState) => {
+    if (sidecars.get(state.compactionKey) !== state) return
+    sidecars.delete(state.compactionKey)
+    try { await (config.stopServer ? config.stopServer(state.child) : killProcessTree(state.child)) } catch {}
   }
-  const startSidecar = async (): Promise<SidecarState> => {
+  const startSidecar = async (injection?: OpencodeCompactionInjection): Promise<SidecarState> => {
+    const compactionKey = injection?.policyKey ?? ''
+    const compactionEnv = injection ? { [OPENCODE_CONFIG_CONTENT_ENV]: injection.content } : undefined
     if (config.startServer) {
-      const started = await config.startServer()
-      const state: SidecarState = { ...started, users: 0 }
-      state.child.once?.('exit', () => { if (sidecar === state) sidecar = undefined })
+      // 测试 seam：透传注入 env 供断言；健康检查由调用方的 fetch stub 承担
+      const started = await config.startServer({ ...(compactionEnv ? { env: compactionEnv } : {}) })
+      const state: SidecarState = { ...started, users: 0, compactionKey }
+      sidecars.set(compactionKey, state)
+      state.child.once?.('exit', () => { if (sidecars.get(compactionKey) === state) sidecars.delete(compactionKey) })
       return state
     }
     const resolved: ResolvedCli | null = resolveCli('opencode')
     if (!resolved) throw new OpencodeServerUnavailableError('PATH 上找不到 opencode')
     const port = await freePort()
     const child = spawn(resolved.command, [...resolved.prefixArgs, 'serve', '--port', String(port), '--hostname', '127.0.0.1', '--pure'], {
-      cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+      cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+      ...(compactionEnv ? { env: { ...process.env, ...compactionEnv } } : {})
     })
     guardProcess(child, 'opencode')
     child.stdout?.on('data', () => {})
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1000) })
-    const state: SidecarState = { url: `http://127.0.0.1:${port}`, child, users: 0 }
-    child.once('exit', () => { if (sidecar === state) sidecar = undefined })
+    const state: SidecarState = { url: `http://127.0.0.1:${port}`, child, users: 0, compactionKey }
+    sidecars.set(compactionKey, state)
+    child.once('exit', () => { if (sidecars.get(compactionKey) === state) sidecars.delete(compactionKey) })
     const client = new OpencodeServerClient({ baseUrl: state.url, skipVersionProbe, requestTimeoutMs: 1_000, ...(config.fetch ? { fetch: config.fetch } : {}) })
     let last = ''
     try {
@@ -315,20 +338,26 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       }
       throw new OpencodeServerUnavailableError(`OpenCode server failed to start: ${last || stderr || 'timeout'}`)
     } catch (error) {
+      if (sidecars.get(compactionKey) === state) sidecars.delete(compactionKey)
       try { await killProcessTree(child) } catch {}
       throw error
     }
   }
-  const ensureServer = async (): Promise<SidecarState | { url: string; child?: undefined; users: number }> => {
+  const ensureServer = async (injection?: OpencodeCompactionInjection): Promise<SidecarState | { url: string; child?: undefined; users: number }> => {
     if (configuredUrl) return { url: configuredUrl, users: 0 }
-    if (sidecar) return sidecar
-    if (!sidecarStarting) sidecarStarting = startSidecar().then((value) => { sidecar = value; return value }).finally(() => { sidecarStarting = undefined })
-    return sidecarStarting
+    const compactionKey = injection?.policyKey ?? ''
+    let starting = sidecarStarting.get(compactionKey)
+    if (starting) return starting
+    const existing = sidecars.get(compactionKey)
+    if (existing) return existing
+    starting = startSidecar(injection).finally(() => { sidecarStarting.delete(compactionKey) })
+    sidecarStarting.set(compactionKey, starting)
+    return starting
   }
   const releaseSidecar = async (state: SidecarState | { url: string; child?: undefined; users: number }) => {
-    if (!state.child || state !== sidecar) return
+    if (!state.child || sidecars.get(state.compactionKey) !== state) return
     state.users = Math.max(0, state.users - 1)
-    if (state.users === 0) await stopSidecar()
+    if (state.users === 0) await stopSidecar(state)
   }
 
   return {
@@ -375,7 +404,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       } catch (error) {
         if (error instanceof OpencodeServerVersionError || required) return { ok: false, detail: error instanceof Error ? error.message : String(error) }
       } finally {
-        if (checked?.child && checked.users === 0) await stopSidecar()
+        if (checked?.child && checked.users === 0) await stopSidecar(checked)
       }
       const cli = await cliBackend.probe()
       return cli.ok ? { ...cli, detail: `${cli.detail}; OpenCode server unavailable (using CLI fallback)` } : cli
@@ -386,20 +415,37 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
         if (abortPoison) throw new Error(abortPoison)
         return cliBackend.start(options)
       }
+      // 自动压缩策略：自启 server 经 env 注入（按策略身份键池化隔离）；外部 server 不归本进程管
+      // （绝不写外部服务）→ 明确提示未注入；既有 env 无法安全合并时同样明确提示
+      const compactionPlan = planOpencodeCompaction(options.autoCompact, process.env[OPENCODE_CONFIG_CONTENT_ENV])
+      if (configuredUrl && options.autoCompact) {
+        bindTurn(options.events, options.turn).onEvent({ kind: 'status', type: 'opencode.compaction.unavailable', durability: 'durable', durable: true, ts: Date.now(), text: 'OpenCode 自动压缩策略仅支持注入自启 server 与一次性 CLI；当前使用外部 server，本次未注入', data: { rule: options.autoCompact } })
+      } else if (compactionPlan.conflict) {
+        bindTurn(options.events, options.turn).onEvent({ kind: 'status', type: 'opencode.compaction.conflict', durability: 'durable', durable: true, ts: Date.now(), text: compactionPlan.conflict, data: { rule: options.autoCompact } })
+      }
+      let acquired: SidecarState | { url: string; child?: undefined; users: number } | undefined
       try {
-        const state = await ensureServer()
+        const state = await ensureServer(compactionPlan.injection)
+        acquired = state
         const resumeLease = state.child && options.resumeSessionId ? sessionLeases.get(options.resumeSessionId) : undefined
         const transferred = !!resumeLease && resumeLease.state === state
         if (state.child && !transferred) state.users++
         let session
         try {
-          session = await createOpencodeServerBackend({ baseUrl: state.url, skipVersionProbe, ...(config.fetch ? { fetch: config.fetch } : {}) }).start(options)
+          session = await createOpencodeServerBackend({ baseUrl: state.url, skipVersionProbe, ...(config.fetch ? { fetch: config.fetch } : {}) }).start(
+            configuredUrl || !compactionPlan.injection ? { ...options, autoCompact: undefined } : options
+          )
         } catch (error) {
           if (state.child) {
             if (transferred && options.resumeSessionId && sessionLeases.get(options.resumeSessionId) === resumeLease) sessionLeases.delete(options.resumeSessionId)
             await releaseSidecar(state)
           }
           throw error
+        }
+        // A detached session may resume under another policy. Its previous server loses one lease.
+        if (resumeLease && !transferred && options.resumeSessionId && sessionLeases.get(options.resumeSessionId) === resumeLease) {
+          sessionLeases.delete(options.resumeSessionId)
+          await releaseSidecar(resumeLease.state)
         }
         const holder = Symbol(session.sessionId)
         const lease = state.child ? (resumeLease && transferred ? resumeLease : { state, holder }) : undefined
@@ -435,7 +481,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
         }
         return session
       } catch (error) {
-        if (sidecar && sidecar.users === 0) await stopSidecar()
+        if (acquired?.child && acquired.users === 0) await stopSidecar(acquired)
         // Only transport/process unavailability is safe to retry through the
         // legacy CLI. Provider/auth/session failures may already have caused
         // side effects and must fail loudly instead of being re-executed with

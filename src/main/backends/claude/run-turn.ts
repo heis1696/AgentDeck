@@ -8,6 +8,8 @@ import type { ThinkingLevel, ToolEditMeta } from '../../../shared/types'
 import { isJsonObject, runCliJsonl, type CliJsonlRunner } from '../cli-common'
 import { resolveCli } from '../cli-locator'
 import { claudeThinkingEnv } from './thinking'
+import { claudeAutoCompactEnv } from './compact'
+import type { AutoCompactRule } from '../../../shared/auto-compact'
 import { createClaudeUsageState } from './usage'
 import { createClaudeSettlementState } from './settlement'
 import { createClaudeBgState } from './background'
@@ -33,7 +35,8 @@ export async function runClaudeTurn(
   thinkingProtocol?: string,
   extraMcpServers?: readonly BackendExtraMcpServer[],
   options?: ClaudeBackendOptions,
-  taskId?: string
+  taskId?: string,
+  autoCompact?: AutoCompactRule
 ): Promise<{ sessionId: string } & BackendTurnResult> {
   const sink = events.openPromptPrediction?.()
   const config: ClaudeTurnConfig = {
@@ -172,6 +175,7 @@ export async function runClaudeTurn(
     env: {
       ...(connection ? { ANTHROPIC_BASE_URL: connection.baseURL, ANTHROPIC_AUTH_TOKEN: connection.apiKey } : {}),
       ...(thinking ? claudeThinkingEnv(thinking, thinkingProtocol, model) : {}),
+      ...claudeAutoCompactEnv(autoCompact),
       ...(prediction ? {} : { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' })
     },
     onSideChannel: (obj, stopped) => {

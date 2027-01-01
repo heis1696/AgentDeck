@@ -1,9 +1,10 @@
 import { jsonNumber, jsonObject, jsonString } from '../cli-common'
 import type { BackendTurnResult } from '../types'
 import type { TaskEvent } from '../../../shared/types'
+import { PI_PRESET_CONTEXT_WINDOW, PI_PRESET_PROVIDER } from './extension'
 import { STATS_TIMEOUT_MS, type PiRpcConnection } from './rpc'
 import { cleanupFiles } from './temp-files'
-import type { ActiveTurnState, PiSessionContext } from './types'
+import type { ActiveTurnState, PiSessionContext, PiSessionScope } from './types'
 
 const ABORT_TIMEOUT_MS = 3_000
 
@@ -106,6 +107,24 @@ export async function querySessionContextStats(conn: PiRpcConnection): Promise<{
   }
 }
 
+export function piContextWindowPatch(window: number | undefined, provider: string) {
+  // 自定义预设注册时需要窗口，Pi 会在 RPC 中原样返回这项固定配置。
+  if (!window || (provider === PI_PRESET_PROVIDER && window === PI_PRESET_CONTEXT_WINDOW)) return {}
+  return { maxTokens: window, maxTokensSource: 'provider' as const }
+}
+
+export function piContextMetadata(scope: PiSessionScope) {
+  return {
+    ...piContextWindowPatch(scope.knownContextWindow, scope.activeProvider),
+    ...(scope.activeModel ? { model: scope.activeModel } : {})
+  }
+}
+
+function canSampleTurn(ctx: PiSessionContext, state: ActiveTurnState): boolean {
+  return ctx.scope.activeTurn === state && !state.settled && !state.turnError && !state.attemptError
+    && !state.stopRequested && !state.timedOut && !ctx.scope.closed && ctx.conn.isAlive
+}
+
 export async function settleTurnNow(
   ctx: PiSessionContext,
   state: ActiveTurnState,
@@ -115,16 +134,23 @@ export async function settleTurnNow(
   state.settling = true
   clearTurnTimers(state)
 
-  if (opts?.queryStats && !ctx.scope.knownContextWindow && !state.turnError && !state.attemptError && !state.stopRequested && !state.timedOut && !ctx.scope.closed && ctx.conn.isAlive) {
+  if (opts?.queryStats && (!ctx.scope.knownContextWindow || !state.sawContextUsage) && canSampleTurn(ctx, state)) {
+    const revision = ctx.scope.compactionRevision
     const stats = await querySessionContextStats(ctx.conn)
-    if (stats.contextWindow) {
-      ctx.scope.knownContextWindow = stats.contextWindow
-      state.turnEvents.onContextUsage?.({
-        ...(!state.sawContextUsage && stats.tokens ? { usedTokens: stats.tokens } : {}),
-        maxTokens: ctx.scope.knownContextWindow,
-        maxTokensSource: 'provider' as const,
-        ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
-      })
+    if (canSampleTurn(ctx, state) && revision === ctx.scope.compactionRevision) {
+      // 兼容仍返回上一笔占用的旧版本。压缩前的最后一笔也保留用于比较。
+      const usedTokens = !state.sawContextUsage && stats.tokens !== state.previousContextTokens
+        && stats.tokens !== ctx.scope.lastContextTokens ? stats.tokens : undefined
+      const learnedWindow = !ctx.scope.knownContextWindow && stats.contextWindow !== undefined
+      ctx.scope.knownContextWindow ??= stats.contextWindow
+      if (usedTokens) ctx.scope.lastContextTokens = usedTokens
+      const metadata = piContextMetadata(ctx.scope)
+      if (usedTokens || (learnedWindow && metadata.maxTokens)) {
+        state.turnEvents.onContextUsage?.({
+          ...metadata,
+          ...(usedTokens ? { usedTokens } : {})
+        })
+      }
     }
   }
 

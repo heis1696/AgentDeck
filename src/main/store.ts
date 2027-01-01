@@ -36,6 +36,7 @@ import { archiveChanges, normalizeRelayFields, persistRelayArchive, readRelayArc
 import { EventCountCache, EventLog } from './event-log'
 import { normalizePendingFollowUps } from './pending-follow-up'
 import { normalizeFeedbackDelivery } from '../shared/feedback-delivery'
+import { restoreContextFields } from './execution/context-history'
 import { taskReportVersion } from './execution/feedback-journal'
 import { DerivedTaskFiles, TASK_INDEX_FIELDS, TaskIndexIO, derivedWorkOf, type DetachedGitDiffs } from './task-index-io'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
@@ -409,6 +410,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
     }
   }
 
+  restoreContextFields(out)
   // Rebuild in a deterministic key order so the first migration and every
   // subsequent load produce byte-identical JSON.
   const canonical: Record<string, unknown> = {}

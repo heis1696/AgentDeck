@@ -3,7 +3,7 @@ import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
 import type { ContextUsagePatch } from '../../../shared/types'
 import { handlePiExtensionUi } from './extension-ui'
 import {
-  clearAgentEndFallback, emitTurn, parseCompactionAfterTokens, recordAssistantFailure, recordTurnUsage, settleTurnNow, touchTurn
+  clearAgentEndFallback, emitTurn, parseCompactionAfterTokens, piContextMetadata, recordAssistantFailure, recordTurnUsage, settleTurnNow, touchTurn
 } from './settlement'
 import type { PiSessionContext } from './types'
 
@@ -62,6 +62,7 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
     }
 
     if (eventType === 'compaction_start') {
+      ctx.scope.compactionRevision++
       if (state) {
         clearAgentEndFallback(state)
         state.compactionCompleted = false
@@ -92,13 +93,14 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
           if (!state.turnError && !state.stopRequested && !state.timedOut) state.attemptError = undefined
         }
         recordTurnUsage(state, jsonObject(jsonObject(j.result).usage), true)
-        if (after) state.sawContextUsage = true
+        state.sawContextUsage = after !== undefined
       }
+      ctx.scope.compactionRevision++
+      if (after) ctx.scope.lastContextTokens = after
       const patch: ContextUsagePatch = {
         compactEvent: true,
         ...(after ? { usedTokens: after } : {}),
-        ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
-        ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
+        ...piContextMetadata(ctx.scope)
       }
       const text = willRetry ? '✦ Pi 已压缩会话上下文，正在重试…' : '✦ Pi 已压缩会话上下文'
       events.onEvent({ kind: 'status', text, ts: Date.now() })
@@ -197,7 +199,10 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
       if (msgModel) {
         const previousModel = ctx.scope.activeModel.split('/').at(-1)?.toLowerCase()
         const nextModel = msgModel.split('/').at(-1)?.toLowerCase()
-        if (ctx.scope.activeModel && previousModel !== nextModel) ctx.scope.knownContextWindow = undefined
+        const provider = jsonString(message.provider).trim()
+        const providerChanged = provider && provider !== ctx.scope.activeProvider
+        if (ctx.scope.activeModel && (previousModel !== nextModel || providerChanged)) ctx.scope.knownContextWindow = undefined
+        if (provider) ctx.scope.activeProvider = provider
         ctx.scope.activeModel = msgModel
       }
 
@@ -206,10 +211,10 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
         const usage = recordTurnUsage(state, u)
         if (usage && usage.usedTokens > 0) {
           state.sawContextUsage = true
+          ctx.scope.lastContextTokens = usage.usedTokens
           state.turnEvents.onContextUsage?.({
             ...usage,
-            ...(ctx.scope.knownContextWindow ? { maxTokens: ctx.scope.knownContextWindow, maxTokensSource: 'provider' as const } : {}),
-            ...(ctx.scope.activeModel ? { model: ctx.scope.activeModel } : {})
+            ...piContextMetadata(ctx.scope)
           })
         }
       }

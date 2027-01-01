@@ -144,6 +144,13 @@ process.stdin.on('end', () => {
   const mainUsage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 }
   const subUsage = { input_tokens: 900, output_tokens: 90, cache_read_input_tokens: 90, cache_creation_input_tokens: 0 }
 
+  const framesAt = stdin.indexOf('FRAMES:')
+  if (framesAt >= 0) {
+    for (const frame of JSON.parse(stdin.slice(framesAt + 7))) emit(frame)
+    process.exitCode = 0
+    return
+  }
+
   if (stdin.startsWith('/compact')) {
     const compactArg = stdin.slice('/compact'.length).trim()
     if (compactArg === 'NO_BOUNDARY') {
@@ -189,7 +196,7 @@ process.stdin.on('end', () => {
       process.exit(0)
     }
     if (compactArg === 'AGG_FALLBACK') {
-      // 无 assistant usage 的单步压缩：result.usage 走聚合兜底并标记 aggregateFallback
+      // 无 assistant usage 的单步压缩：result.usage 是压缩请求自身（含压缩前历史）
       emit({ type: 'system', subtype: 'compact_boundary', session_id: resume || 'wb-compact-agg' })
       emit({
         type: 'result', subtype: 'success', is_error: false, result: 'compacted',
@@ -826,8 +833,64 @@ try {
   })
   ok(aggCompactRes.ok === true, 'compactSession(AGG_FALLBACK) 返回 ok')
   ok(
-    aggCompactUsage.some((u) => u.aggregateFallback === true && u.usedTokens === 45),
-    'compact 路径 result.usage 聚合兜底补标 aggregateFallback: true'
+    aggCompactUsage.some((u) => u.compactEvent === true) && !aggCompactUsage.some((u) => u.usedTokens !== undefined),
+    '压缩边界后不把压缩请求的 result.usage 当作压缩后占用'
+  )
+
+  console.log('探针边界：单步回填 / 唯一不匹配窗口 / 压缩边界 / 子代理帧：')
+  const init = (model) => ({ type: 'system', subtype: 'init', session_id: 'wb-frames', model })
+  const step = (id, input) => ({ type: 'assistant', parent_tool_use_id: null, message: { id, model: 'glm-5.4', content: [], usage: { input_tokens: input, output_tokens: 0 } } })
+  const done = (numTurns, extra = {}) => ({ type: 'result', subtype: 'success', is_error: false, result: 'OK', num_turns: numTurns, usage: { input_tokens: 500, output_tokens: 88 }, ...extra })
+  const boundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto' } }
+  const side = { parent_tool_use_id: 'toolu_sub' }
+  const subOnly = { modelUsage: { 'glm-sub-model': { contextWindow: 200000 } } }
+  const runFrames = async (frames) => {
+    const usage = []
+    const s = await backend.start({
+      prompt: 'FRAMES:' + JSON.stringify(frames),
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: { onEvent: () => {}, onContextUsage: (u) => usage.push(u), onTurnEnd: () => {} }
+    })
+    await s.close()
+    return usage
+  }
+  const single = await runFrames([init('glm-5.4'), step('m1', 270), step('m1', 270), done(1)])
+  ok(single.some((u) => u.usedTokens === 358 && u.outputTokens === 88), '单步（同一 message.id 分多帧）仍回填真实输出')
+  const multi = await runFrames([init('glm-5.4'), step('m1', 100), step('m2', 200), done(2)])
+  ok(!multi.some((u) => u.outputTokens === 88), '多步回合不把跨步求和 output 加到末步输入上')
+  const sole = await runFrames([init('glm-5.4[1m]'), step('m1', 828000), done(1, subOnly)])
+  ok(!sole.some((u) => u.maxTokensSource === 'provider'), '唯一但不匹配的子代理窗口不被借用')
+  const compacted = await runFrames([init('glm-5.4'), step('m1', 190000), boundary, done(1)])
+  ok(
+    compacted.slice(compacted.findIndex((u) => u.compactEvent === true)).every((u) => u.usedTokens === undefined),
+    '压缩边界后旧快照与 result.usage 都不回写占用'
+  )
+  const sidechain = await runFrames([init('glm-5.4'), { ...init('glm-sub-model'), ...side }, step('m1', 100), { ...boundary, ...side }, done(1)])
+  ok(
+    !sidechain.some((u) => u.compactEvent === true || u.model === 'glm-sub-model') && sidechain.some((u) => u.usedTokens === 188),
+    '子代理 init/压缩帧不污染主会话'
+  )
+  const stale = await backend.compactSession({
+    sessionId: 'wb-compact-stale',
+    workdir: tmpRoot,
+    instructions: 'FRAMES:' + JSON.stringify([init('glm-5.4[1m]'), step('m1', 828000), boundary, done(1, subOnly)])
+  })
+  ok(
+    stale.ok === true && stale.contextUsage?.compactEvent === true && stale.contextUsage?.usedTokens === undefined
+      && stale.contextUsage?.inputTokens === undefined && stale.contextUsage?.maxTokens === undefined,
+    '手动压缩回执不带压缩前占用或不匹配窗口'
+  )
+  const noBoundaryUsage = []
+  await backend.compactSession({
+    sessionId: 'wb-compact-no-boundary-usage',
+    workdir: tmpRoot,
+    instructions: 'FRAMES:' + JSON.stringify([done(1)]),
+    onContextUsage: (u) => noBoundaryUsage.push(u)
+  })
+  ok(
+    noBoundaryUsage.some((u) => u.aggregateFallback === true && u.usedTokens === 588),
+    '对照：未发生压缩的单步 result.usage 仍兜底并标记 aggregateFallback'
   )
 
   console.log('--fork-session 原生分叉：')

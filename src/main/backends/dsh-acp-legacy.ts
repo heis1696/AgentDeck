@@ -1,6 +1,8 @@
 // DeepSeek Harness 0.1.x 旧版 acp-demo 组合模板与 Windows 沙箱自愈（仅 legacy 模式使用）。
 import fs from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import path from 'node:path'
+import type { AutoCompactRule } from '../../shared/auto-compact'
 import { dshCredentialsRedirectYaml, type DshCredentialsBridge } from './dsh-credentials'
 
 /** 凭证代差桥接的落点：~/.dsh 凭证是 0.1.x 读不了的结构时，替换成把 path 指向老格式投影的 config */
@@ -123,15 +125,17 @@ function ensureWin32PwshLink(repoRoot: string): void {
 }
 
 /** 写入旧版 0.1.x acp-demo 的组合配置并返回配置路径 */
-export function prepareLegacyAcpConfig(repoRoot: string, credentials: DshCredentialsBridge | null): string {
+export function prepareLegacyAcpConfig(repoRoot: string, credentials: DshCredentialsBridge | null, rule?: AutoCompactRule): string {
   const configDir = path.join(repoRoot, 'examples', 'acp-agent')
-  const configPath = path.join(configDir, 'agentdeck.cordis.yml')
+  const configPath = path.join(configDir, rule ? `agentdeck-${randomBytes(8).toString('hex')}.cordis.yml` : 'agentdeck.cordis.yml')
   fs.mkdirSync(configDir, { recursive: true })
+  ensureWin32PwshLink(repoRoot)
+  const composition = ACP_COMPOSITION.replace(CREDENTIALS_CONFIG_MARKER, credentials ? dshCredentialsRedirectYaml('  ', credentials.documentPath) : '')
+  const compactConfig = rule?.mode === 'on' ? `auto: true\n    thresholdRatio: ${rule.threshold / 100}` : 'auto: false\n    thresholdRatio: 0.8'
   fs.writeFileSync(
     configPath,
-    ACP_COMPOSITION.replace(CREDENTIALS_CONFIG_MARKER, credentials ? dshCredentialsRedirectYaml('  ', credentials.documentPath) : ''),
-    'utf8'
+    rule ? composition.replace('thresholdRatio: 0.8', compactConfig) : composition,
+    { encoding: 'utf8', ...(rule ? { mode: 0o600, flag: 'wx' } : {}) }
   )
-  ensureWin32PwshLink(repoRoot)
   return configPath
 }

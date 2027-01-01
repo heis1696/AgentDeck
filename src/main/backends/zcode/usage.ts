@@ -94,20 +94,26 @@ function bareModelLabel(model: unknown): string | undefined {
   return label.slice(label.lastIndexOf('/') + 1).trim() || undefined
 }
 
+export function isZcodeMainUsage(rawPayload: unknown): boolean {
+  const payload = zcodeRecord(rawPayload)
+  return (payload.querySource === undefined || payload.querySource === 'main_turn')
+    && (payload.modelRequestSessionType === undefined || payload.modelRequestSessionType === 'main')
+    && payload.stopReason !== 'tool_internal'
+}
+
 /** 真实 session.updated 的 model_complete 单步快照。 */
 export function parseZcodeModelCompleteContextUsage(rawPayload: unknown, model?: string): ContextUsagePatch | null {
   const payload = zcodeRecord(rawPayload)
   if (payload.type === 'model_request_started' || payload.type === 'model_request_completed') return null
-  const mainTurn = typeof payload.querySource === 'string' ? payload.querySource === 'main_turn' : payload.stopReason !== 'tool_internal'
-  if (!mainTurn) return null
+  if (!isZcodeMainUsage(payload)) return null
 
   const usage = zcodeRecord(payload.usage)
-  const inputTokens = countOf(usage.inputTokens)
+  const reportedInput = countOf(usage.inputTokens)
   const outputTokens = countOf(usage.outputTokens)
-  const usedTokens = inputTokens !== undefined || outputTokens !== undefined
-    ? (inputTokens ?? 0) + (outputTokens ?? 0)
-    : countOf(usage.totalTokens)
-  if (usedTokens === undefined) return null
+  const reportedTotal = countOf(usage.totalTokens)
+  const usedTokens = reportedInput !== undefined ? reportedInput + (outputTokens ?? 0) : reportedTotal
+  if (!usedTokens) return null
+  const inputTokens = reportedInput ?? (outputTokens !== undefined && outputTokens <= usedTokens ? usedTokens - outputTokens : undefined)
 
   const cache = contextCacheFields(payload.cacheHit, usedTokens)
   const cacheReadTokens = countOf(usage.cacheReadTokens)
@@ -131,10 +137,10 @@ export function parseZcodeModelCompleteContextUsage(rawPayload: unknown, model?:
 }
 
 /** 回合终态 usage 的宽松取数（ZCode 各版本字段名不一），用于无实时推送时的兜底快照 */
-function zcodeUsageAmounts(raw: unknown): Pick<ContextUsagePatch, 'usedTokens' | 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'> | null {
+function zcodeUsageAmounts(raw: unknown): (Pick<ContextUsagePatch, 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'> & { usedTokens: number }) | null {
   const usage = zcodeRecord(raw)
   const requestCount = usage.modelRequestCount
-  if (typeof requestCount === 'number' && Number.isFinite(requestCount) && requestCount > 1) return null
+  if (requestCount !== undefined && requestCount !== 1) return null
   const cache = zcodeRecord(usage.cache)
   const input = countOf(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens)
   const cacheReadTokens = countOf(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? usage.cached_input_tokens ?? cache.cacheReadTokens ?? cache.read)
@@ -149,8 +155,9 @@ function zcodeUsageAmounts(raw: unknown): Pick<ContextUsagePatch, 'usedTokens' |
     const inputAndOutput = input + (outputTokens ?? 0)
     if (inputAndOutput + cacheTotal === reportedTotal && inputAndOutput !== reportedTotal) totalInput = input + cacheTotal
   }
-  const usedTokens = totalInput !== undefined || outputTokens !== undefined ? (totalInput ?? 0) + (outputTokens ?? 0) : reportedTotal
-  if (usedTokens === undefined) return null
+  const usedTokens = totalInput !== undefined ? totalInput + (outputTokens ?? 0) : reportedTotal
+  if (!usedTokens) return null
+  if (totalInput === undefined && outputTokens !== undefined && outputTokens <= usedTokens) totalInput = usedTokens - outputTokens
   return {
     usedTokens,
     ...(totalInput !== undefined ? { inputTokens: totalInput } : {}),
@@ -168,6 +175,9 @@ export function createZcodeContextState(opts: {
   initialThinking?: ThinkingLevel
   getChannel: () => BackendSessionEvents
 }): ZcodeContextState {
+  let usageFingerprint = ''
+  let lastMeasuredWindow: { model?: string; maxTokens: number } | undefined
+  let sawConfirmedFallback = false
   // ── 会话上下文窗口监测（ZCode 原生直报）───────────────────────────────
   const state: ZcodeContextState = {
     latestContextUsage: null,
@@ -180,15 +190,17 @@ export function createZcodeContextState(opts: {
     /** 回合开口复位监测状态：兜底按"本回合无直报"判断，不跨回合锁死 */
     resetContextTurnState: () => {
       state.sawProviderContextUsage = false
+      sawConfirmedFallback = false
+      usageFingerprint = ''
     },
-    wakeCompactWaiter: (result: { ok: boolean; error?: string }) => {
+    wakeCompactWaiter: (result) => {
       const waiter = state.compactWaiter
       if (!waiter) return
       state.compactWaiter = null
       clearTimeout(waiter.timer)
       waiter.resolve(result)
     },
-    waitCompactTerminal: (timeoutMs: number) => new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    waitCompactTerminal: (timeoutMs: number) => new Promise((resolve) => {
       const timer = setTimeout(() => {
         state.compactWaiter = null
         resolve({ ok: false, error: `上下文压缩超时（${Math.round(timeoutMs / 1000)}s 未收到压缩终态）` })
@@ -198,12 +210,19 @@ export function createZcodeContextState(opts: {
     }),
     /** 上报一条实时上下文快照（provider=CLI 直报） */
     reportContextUsage: (patch: ContextUsagePatch, reportOpts?: { provider?: boolean }) => {
+      if (reportOpts?.provider !== false && patch.usedTokens !== undefined) {
+        state.sawProviderContextUsage = true
+        if (patch.maxTokens !== undefined) lastMeasuredWindow = { model: patch.model, maxTokens: patch.maxTokens }
+      }
+      const fingerprint = JSON.stringify(patch)
+      if (!patch.compactEvent && usageFingerprint === fingerprint) return
+      usageFingerprint = fingerprint
       state.latestContextUsage = patch
-      if (reportOpts?.provider !== false && patch.usedTokens !== undefined) state.sawProviderContextUsage = true
       opts.getChannel()?.onContextUsage?.(patch)
     },
     /** 显式压缩事件（只标记，不覆盖最近快照） */
     emitCompactEvent: () => {
+      usageFingerprint = ''
       opts.getChannel()?.onContextUsage?.({ compactEvent: true })
     },
     /** 回合终态兜底：本回合尚无 CLI 直报时，用终态 usage + 本地 provider 目录窗口补快照。
@@ -212,17 +231,17 @@ export function createZcodeContextState(opts: {
       if (state.sawProviderContextUsage) return
       const amounts = zcodeUsageAmounts(rawUsage)
       if (!amounts) return
-      if (
-        state.latestContextUsage
-        && state.latestContextUsage.usedTokens === amounts.usedTokens
-        && state.latestContextUsage.inputTokens === amounts.inputTokens
-        && state.latestContextUsage.outputTokens === amounts.outputTokens
-      ) return
       const label = state.currentModelLabel()
       const maxTokens = resolveZcodeModelContextWindow(label, opts.bundle)
-      // provider:false：兜底不算 CLI 实时直报，下一回合仍可再次兜底
+      const measuredMax = lastMeasuredWindow && lastMeasuredWindow.model?.toLowerCase() === label?.toLowerCase() ? lastMeasuredWindow.maxTokens : undefined
+      const aggregateFallback = zcodeRecord(rawUsage).modelRequestCount === undefined
+      const window = measuredMax ?? maxTokens
+      // 旧版未记录步数。保留正常兜底，但丢弃已超过已知窗口的累计总数。
+      if (aggregateFallback && (sawConfirmedFallback || (window !== undefined && amounts.usedTokens > window))) return
+      if (!aggregateFallback) sawConfirmedFallback = true
       state.reportContextUsage({
         ...amounts,
+        ...(aggregateFallback ? { aggregateFallback: true } : {}),
         ...(maxTokens !== undefined ? { maxTokens, maxTokensSource: 'catalog' as const } : {}),
         ...(label ? { model: label } : {})
       }, { provider: false })

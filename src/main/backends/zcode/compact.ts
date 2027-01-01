@@ -92,6 +92,7 @@ export function createCompactOfflineSession(
     const label = modelSelection?.modelId ?? (model?.trim() ? model.trim().slice(model.trim().lastIndexOf('/') + 1) : undefined)
     const conn = new ZcodeConnection(node.path, bundle, cwd, zcodeProviderRuntimeEnv(bundle))
     let usage: ContextUsagePatch | undefined
+    let requested = false
     let settled = false
     let resolveTerminal!: (result: { ok: boolean; error?: string }) => void
     const terminal = new Promise<{ ok: boolean; error?: string }>((resolve) => { resolveTerminal = resolve })
@@ -107,7 +108,7 @@ export function createCompactOfflineSession(
     )
     timer.unref?.()
     const report = (patch: ContextUsagePatch) => {
-      usage = usage ? { ...usage, ...patch } : patch
+      if (patch.usedTokens !== undefined) usage = patch
       onContextUsage?.(patch)
     }
     const off = conn.onMessage((m: ZcodeWireMessage) => {
@@ -116,13 +117,10 @@ export function createCompactOfflineSession(
         finish({ ok: false, error: `zcode app-server 进程退出${code != null ? ` (code ${code})` : ''}` })
         return
       }
+      if (!requested || settled) return
       const event = sessionEvent(m)
       if (event) {
         const { type, payload } = event
-        if (payload.contextUsage !== undefined) {
-          const parsed = parseZcodeContextUsage(payload.contextUsage, label)
-          if (parsed) report(parsed)
-        }
         if (type === 'timeline' && asString(payload.timelineType) === 'context_compaction') {
           onContextUsage?.({ compactEvent: true })
           finish({ ok: true })
@@ -142,14 +140,11 @@ export function createCompactOfflineSession(
           })
           return
         }
-        if (patch.contextUsage !== undefined) {
+        if (compacted) {
           const parsed = parseZcodeContextUsage(patch.contextUsage, label)
-          if (parsed) report(compacted ? { ...parsed, compactEvent: true } : parsed)
-          else if (compacted) onContextUsage?.({ compactEvent: true })
-        } else if (compacted) {
-          onContextUsage?.({ compactEvent: true })
+          report(parsed ? { ...parsed, compactEvent: true } : { compactEvent: true })
+          finish({ ok: true })
         }
-        if (compacted) finish({ ok: true })
         return
       }
       if (m.method === 'v4/telemetry/event') {
@@ -177,6 +172,7 @@ export function createCompactOfflineSession(
       })
       if (modelSelection) await setModelWithLevelFallback(conn, sessionId, modelSelection)
       await conn.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+      requested = true
       const compactedRes = await conn.request('session/compact', {
         sessionId,
         ...(instructions?.trim() ? { instructions: instructions.trim() } : {})

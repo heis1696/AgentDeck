@@ -169,7 +169,7 @@ export function ContextWindowTrigger({
   const hitRate = computeCacheHitRate(contextUsage)
   const compactions = contextUsage?.compactions ?? 0
   const lastCompactedAt = contextUsage?.lastCompactedAt
-  const remaining = max > 0 ? Math.max(0, max - used) : null
+  const remaining = sampled && max > 0 ? Math.max(0, max - used) : null
   const thresholdPct = contextUsage?.autoCompactThresholdTokens && max > 0
     ? (contextUsage.autoCompactThresholdTokens / max) * 100
     : null
@@ -227,7 +227,7 @@ export function ContextWindowTrigger({
 
   const triggerTitle = sampled
     ? `会话上下文窗口 ${pctText} · ${fmtTokens(used)}${max > 0 ? ` / ${fmtTokens(max)}` : ''}`
-    : '会话上下文窗口：等待首步采样'
+    : contextUsage?.pendingMeasurement ? '会话上下文窗口：等待新采样' : '会话上下文窗口：等待首步采样'
 
   return (
     <span className="ctx-wrap" ref={wrapRef}>
@@ -243,7 +243,7 @@ export function ContextWindowTrigger({
         onClick={() => setOpen((current) => !current)}
       >
         <ContextRing ratio={ratio} tier={tier} size={15} />
-        <span className="ctx-pct">{sampled ? pctText : '上下文'}</span>
+        <span className="ctx-pct">{sampled ? (ratio === null ? fmtTokens(used) : pctText) : contextUsage?.pendingMeasurement ? '待采样' : '上下文'}</span>
         {sampled && max > 0 && <span className="ctx-frac">{fmtTokens(used)}/{fmtTokens(max)}</span>}
       </button>
 
@@ -269,7 +269,7 @@ export function ContextWindowTrigger({
 
           <div className="ctx-hero">
             <div className="ctx-hero-val">
-              <strong>{sampled ? fmtTokens(used) : '等待首步采样'}</strong>
+              <strong>{sampled ? fmtTokens(used) : contextUsage?.pendingMeasurement ? '等待新采样' : '等待首步采样'}</strong>
               <span>/ {max > 0 ? fmtTokens(max) : '—'}</span>
             </div>
             <div className="ctx-hero-right">
@@ -278,6 +278,7 @@ export function ContextWindowTrigger({
             </div>
           </div>
 
+          {contextUsage?.aggregateFallback && <p className="hint">仅有回合汇总，暂作估算。此读数不会触发续聊前压缩。</p>}
           <div className="ctx-bar-wrap">
             <div className="ctx-bar-track" role="img" aria-label={`上下文占用 ${pctText}`}>
               {segments.hasParts ? (
@@ -523,9 +524,9 @@ export function ContextWindowBadge({ contextUsage, backend }: ContextWindowBadge
     hitRate === null ? '' : ` · 缓存命中 ${(hitRate * 100).toFixed(1)}%`
   } · 压缩 ${compactions} 次${backend ? ` · ${backend}` : ''}`
   return (
-    <span className={`ctx-worker-badge is-${tier}`} data-context-worker-badge={tier} title={title}>
+    <span className={`ctx-worker-badge is-${tier}`} data-context-worker-badge={tier} title={contextUsage.pendingMeasurement ? '上下文等待新采样' : title}>
       <ContextRing ratio={ratio} tier={tier} size={12} />
-      <span>{pctText}</span>
+      <span>{contextUsage.pendingMeasurement ? '待采样' : sampled && ratio === null ? fmtTokens(used) : pctText}</span>
     </span>
   )
 }

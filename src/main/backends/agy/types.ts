@@ -48,10 +48,8 @@ export interface AgyUsageState {
   /** 当前活跃模型（初始取 model 入参；init / 旁路 transcript 直报时更新，供窗口上限与上报标注） */
   activeModel: string
   /** 按 step_index 去重记录本轮 DONE 步骤的增量用量（避免 result.usage 跨轮累计导致重复计费） */
-  readonly stepUsages: Map<number, StepUsageTotals>
-  /** 已上报过上下文占用的步骤（stdout 与 transcript 旁路对同一步骤只报一次） */
-  readonly contextUsageSteps: Set<number>
-  reportStepContextUsage: (stepIndex: number | undefined, usage: StepUsageTotals) => void
+  readonly stepUsages: ReadonlyMap<number | symbol, StepUsageTotals>
+  recordStepUsage: (stepIndex: number | undefined, usage: StepUsageTotals) => void
   emitStepUsageSums: (durationMs: number) => number | undefined
 }
 

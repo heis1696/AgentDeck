@@ -8,13 +8,13 @@
 import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import { buildCodexMcpOverrides } from './mcp-injection'
-import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { isJsonObject, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
 import { readCodexContextUsage } from './codex-session-reader'
 import { resolveCodexEffort } from './codex/models'
-import { codexSystemArgs } from './codex/options'
+import { codexCompactConfig, codexSystemArgs } from './codex/options'
 import { startControlledCodex } from './codex/controlled'
 import { compactCodexSession, runCodexCompact } from './codex/compact'
 
@@ -36,7 +36,8 @@ export function createCodexBackend(): AgentBackend {
     idleTimeoutMs?: number,
     thinkingProtocol?: string,
     extraMcpServers?: readonly BackendExtraMcpServer[],
-    taskId?: string
+    taskId?: string,
+    autoCompact?: Parameters<AgentBackend['start']>[0]['autoCompact']
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
@@ -47,7 +48,8 @@ export function createCodexBackend(): AgentBackend {
     const effortArgs = thinking ? ['-c', `model_reasoning_effort=${await resolveCodexEffort(thinking, model, thinkingProtocol)}`] : []
     const systemArgs = codexSystemArgs(systemPrompt)
     const mcpOverrides = buildCodexMcpOverrides(mcpEndpoint, extraMcpServers)
-    const configArgs = [...modelArgs, ...effortArgs, ...systemArgs, ...mcpOverrides.args]
+    const compactArgs = Object.entries(codexCompactConfig(autoCompact)).flatMap(([key, value]) => ['-c', `${key}=${value}`])
+    const configArgs = [...modelArgs, ...effortArgs, ...systemArgs, ...mcpOverrides.args, ...compactArgs]
     const args = resumeSessionId
       ? ['exec', 'resume', resumeSessionId, ...configArgs, ...common, '-']
       : forkFromSessionId
@@ -58,25 +60,26 @@ export function createCodexBackend(): AgentBackend {
     // ── 上下文窗口监测：轮询 Codex 会话落盘的最新单步 token_count ──────────────
     // 落盘文件在回合进行中持续追加，轮询比解析 stdout 的聚合 usage 更接近"当前上下文占用"。
     let ctxTimer: NodeJS.Timeout | undefined
-    let ctxFingerprint = ''
-    const pollContextUsage = () => {
+    // Establish the resume baseline before launching the CLI. Historical measurements and
+    // compactions belong to the previous turn, even when the new process touches the rollout.
+    let lastContextPatch: ContextUsagePatch | null = null
+    const pollContextUsage = (publish = true) => {
       if (!sessionId) return
       try {
         const { patch } = readCodexContextUsage(sessionId)
-        if (!patch) return
-        const fingerprint = JSON.stringify(patch)
-        if (fingerprint === ctxFingerprint) return
-        ctxFingerprint = fingerprint
-        events.onContextUsage?.(patch)
+        if (!patch || patch === lastContextPatch) return
+        const compactEvent = (patch.compactions ?? 0) > (lastContextPatch?.compactions ?? 0)
+        lastContextPatch = patch
+        if (publish) events.onContextUsage?.(compactEvent ? { ...patch, compactEvent } : patch)
       } catch {
         // 落盘读取失败（目录权限/半行写入）不影响回合
       }
     }
-    const startContextPolling = () => {
+    const startContextPolling = (publishInitial = true) => {
       if (ctxTimer || !sessionId) return
       const configured = Number(process.env.AGENTDECK_CODEX_CTX_POLL_MS)
       const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : 2500
-      pollContextUsage()
+      pollContextUsage(publishInitial)
       ctxTimer = setInterval(pollContextUsage, intervalMs)
       ctxTimer.unref?.()
     }
@@ -86,7 +89,7 @@ export function createCodexBackend(): AgentBackend {
       ctxTimer = undefined
     }
     // resume 路径一开始就已知 sessionId：先采一次，别等 thread.started
-    if (sessionId) startContextPolling()
+    if (sessionId) startContextPolling(false)
     // Codex can emit multiple agent_message items in one turn. Keep all of
     // them for protocol parsing while retaining the last one as the display
     // response.
@@ -136,7 +139,10 @@ export function createCodexBackend(): AgentBackend {
         events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
         if (j.type === 'thread.started') {
           sessionId = jsonString(j.thread_id, sessionId)
-          if (sessionId) events.onSessionId?.(sessionId)
+          if (sessionId) {
+            events.onSessionId?.(sessionId)
+            if (autoCompact?.mode === 'off') events.onContextUsage?.({ clearAutoCompactThreshold: true })
+          }
           startContextPolling()
           emit({ kind: 'status', text: `codex ${sessionId.slice(0, 8)}…` })
         } else if (j.type === 'item.started') {
@@ -183,8 +189,6 @@ export function createCodexBackend(): AgentBackend {
           }
         } else if (j.type === 'turn.completed') {
           if (isJsonObject(j.usage)) emit({ kind: 'usage', data: { ...j.usage, usageScope: 'session', usageSessionId: sessionId, durationMs: Math.max(0, Date.now() - turnStartedAt) } })
-          // 终态前同步补采一次（finish 内也会采，指纹去重不重复上报）
-          pollContextUsage()
           finish(true, finalText)
         } else if (j.type === 'turn.failed') {
           finish(false, finalText, jsonString(jsonObject(j.error).message, 'codex 回合失败'))
@@ -228,12 +232,12 @@ export function createCodexBackend(): AgentBackend {
     async start(opts) {
       if (opts.codexControlled === true) return startControlledCodex(opts)
       const { prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking,
-        thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs } = opts
+        thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs, autoCompact } = opts
       const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId, autoCompact)
       const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId

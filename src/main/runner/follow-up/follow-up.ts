@@ -59,6 +59,13 @@ export async function runFollowUp(
         releaseAgentSlot = await ports.acquireFollowUpAgentSlot(task, claim)
         if (!releaseAgentSlot) return { ok: false, error: '任务等待名额时已取消或执行归属已变更' }
       }
+      // After admission and slot acquisition, before the first send (including live → resume fallback).
+      // A failed compression is logged by the runner and must not consume the user's follow-up.
+      const compact = ports.compactBeforeFollowUp?.(claim)
+      if (compact) {
+        await compact
+        if (!ports.isCurrentRun(claim)) return { ok: false, error: '压缩期间续聊已取消' }
+      }
       return await runFollowUpTurn(ports, follow, late, failFollowUp)
     } catch (error) {
       // 包住 wait:false 与 wait!==false 两条路：意外抛出（收尾/持久层异常）也要把本运行

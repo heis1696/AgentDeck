@@ -8,7 +8,7 @@ import {
   zcodeBackgroundHasProgress
 } from '../zcode-background'
 import { compactToolArgs, zcodeRecord, zcodeString } from '../zcode-protocol'
-import { parseZcodeContextUsage, parseZcodeModelCompleteContextUsage } from './usage'
+import { isZcodeMainUsage, parseZcodeContextUsage, parseZcodeModelCompleteContextUsage } from './usage'
 import type { ZcodeTurnContext } from './types'
 
 const asString = zcodeString
@@ -35,7 +35,8 @@ export function handleZcodeSessionEvent(
       bg.registerBackgroundFromToolResult(asString(payload.toolCallId), asString(payload.toolName), zcodeRecord(payload.result).content)
     }
     // 尚未开下一回合时，第二个终态帧的 usage 仍是本回合的上下文兜底来源
-    if (payload.usage !== undefined && turn.lastTurnEnd && turn.closedTurns.get(turnId) === turn.channel()) {
+    if ((type === 'turn.completed' || type === 'turn.terminal') && payload.usage !== undefined && isZcodeMainUsage(payload)
+      && turn.lastTurnEnd && turn.closedTurns.get(turnId) === turn.channel()) {
       context.maybeEmitUsageFallback(payload.usage)
     }
     return
@@ -53,17 +54,14 @@ export function handleZcodeSessionEvent(
     turn.channel()?.onTurnActivity?.(type)
   }
   let usage: ReturnType<typeof parseZcodeModelCompleteContextUsage> = null
-  if (type === 'session.updated' && !stale && !abandoning) {
-    const modelId = asString(payload.modelId).trim()
-    const querySource = asString(payload.querySource)
-    const sessionType = asString(payload.modelRequestSessionType)
-    if (modelId && (!querySource || querySource === 'main_turn') && (!sessionType || sessionType === 'main') && payload.stopReason !== 'tool_internal') {
-      context.observedModel = modelId
+  if (!stale && !abandoning && !context.compactWaiter && isZcodeMainUsage(payload)) {
+    if (type === 'session.updated') {
+      usage = parseZcodeModelCompleteContextUsage(payload, context.currentModelLabel())
+      if ((usage || payload.type === 'model_request_completed') && typeof payload.modelId === 'string' && payload.modelId.trim()) {
+        context.observedModel = payload.modelId.trim()
+      }
     }
-    usage = parseZcodeModelCompleteContextUsage(payload, context.currentModelLabel())
-  }
-  if (!usage && payload.contextUsage !== undefined && !stale) {
-    usage = parseZcodeContextUsage(payload.contextUsage, context.currentModelLabel())
+    if (!usage && payload.contextUsage !== undefined) usage = parseZcodeContextUsage(payload.contextUsage, context.currentModelLabel())
   }
   if (usage) context.reportContextUsage(usage)
   // 服务端时间线压缩标记（context_compaction）：显式记一次压缩
@@ -174,7 +172,7 @@ export function handleZcodeSessionEvent(
       turn.emit({ kind: 'usage', data: payload.usage })
     }
     // 尚无实时推送时的兜底上下文快照（目录窗口，maxTokensSource='catalog'）
-    if (!abandoning) context.maybeEmitUsageFallback(payload.usage)
+    if (!abandoning && isZcodeMainUsage(payload)) context.maybeEmitUsageFallback(payload.usage)
     // 必须先记账再收尾：onTurnEnd 里可能同步开下一回合
     turn.closeTurn(turnId, turn.channel())
     ctx.handleTurnEnd({
@@ -193,7 +191,7 @@ export function handleZcodeSessionEvent(
     if (!alreadyEnded && !turn.swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {
       turn.emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })
     }
-    if (payload.usage !== undefined && !abandoning) context.maybeEmitUsageFallback(payload.usage)
+    if (payload.usage !== undefined && !abandoning && isZcodeMainUsage(payload)) context.maybeEmitUsageFallback(payload.usage)
     turn.closeTurn(turnId, turn.channel())
     ctx.handleTurnEnd({
       response: turn.currentText,

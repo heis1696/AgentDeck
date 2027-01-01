@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Issue, type RunTrigger, type Task } from '../shared/types'
+import { parseAutoCompact } from '../shared/auto-compact'
 import { isMemoryBudget, type MemoryBudget } from '../shared/memory-budget'
 import { TaskStore } from './store'
 import { BackgroundTaskStore, reconcileBackgroundTasksOnStartup } from './background-task-store'
@@ -47,7 +48,9 @@ function loadSettings(userDataDir: string): AppSettings {
   const raw = readJson(path.join(userDataDir, 'settings.json'))
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_SETTINGS }
   Reflect.deleteProperty(raw, 'maxHandoffChain')
-  return { ...DEFAULT_SETTINGS, ...(raw as Partial<AppSettings>) }
+  const settings = { ...DEFAULT_SETTINGS, ...(raw as Partial<AppSettings>) }
+  if (settings.autoCompact !== undefined) settings.autoCompact = parseAutoCompact(settings.autoCompact, false)
+  return settings
 }
 
 function loadAgents(userDataDir: string): SidecarAgent[] {
@@ -124,7 +127,9 @@ export class SidecarRuntime {
     })
     this.taskService = new TaskService({ store: this.store, issueStore: this.issueStore, getAgent: (id) => this.agents.find((agent) => agent.id === id) })
     this.monitorManager = createHostMonitorManager('sidecar')
-    this.runner = new TaskRunner(this.store, backends, () => hostRunnerOptions(this.settings), (task) => this.onTaskChanged(task), {
+    // Sidecar does not receive desktop broadcasts. Read only when launching or preparing a follow-up.
+    const readAutoCompact = () => loadSettings(userDataDir).autoCompact
+    this.runner = new TaskRunner(this.store, backends, () => hostRunnerOptions(this.settings, readAutoCompact), (task) => this.onTaskChanged(task), {
       monitorManager: this.monitorManager,
       backgroundTaskStore: this.backgroundTaskStore,
       send: () => {},

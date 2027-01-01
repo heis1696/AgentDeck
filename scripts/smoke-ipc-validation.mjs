@@ -40,6 +40,17 @@ expectReject(() => validation.parseTaskCreate({ title: 'x', prompt: 'p', workdir
 expectReject(() => validation.parseIssuePatch({ status: 'running' }), 'invalid issue status')
 expectReject(() => validation.parseSettingsPatch({ concurrency: 0 }), 'invalid concurrency')
 expectReject(() => validation.parseSettingsPatch({ unknown: true }), 'unknown setting')
+const policies = {
+  zcode: { mode: 'on', threshold: 80 }, pi: { mode: 'off' }, claude: { mode: 'off' },
+  opencode: { mode: 'on', threshold: 20000 }, codex: { mode: 'on', threshold: 75, tokenLimit: 120000 },
+  dsh: { mode: 'on', threshold: 17 }, agy: { mode: 'on', threshold: 100 }, workbuddy: { mode: 'on', threshold: 90 }
+}
+assert.deepEqual(validation.parseSettingsPatch({ autoCompact: policies }), { autoCompact: policies })
+for (const autoCompact of [null, [], { unknown: {} }, { agy: { mode: 'off' } }, { dsh: { mode: 'on', threshold: 16 } },
+  { codex: { mode: 'on', threshold: 70, tokenLimit: 0 } }, { pi: { mode: 'on', threshold: 101 } },
+  { opencode: { mode: 'on', threshold: 1.5 } }, { claude: { mode: 'off', threshold: 70 } }]) {
+  expectReject(() => validation.parseSettingsPatch({ autoCompact }), 'invalid compression strategy')
+}
 const progress = { version: 1, status: 'skipped', completedSteps: ['welcome'], preferredLeaderId: 'ag_claude', checklistDismissed: false }
 assert.deepEqual(validation.parseSettingsPatch({ onboarding: progress }), { onboarding: progress })
 for (const invalid of [null, undefined, [], {}, { ...progress, version: 2 }, { ...progress, status: 'done' },
@@ -216,7 +227,7 @@ const loadFixture = async (source, name) => {
 try {
   globalThis.__ipcValidationHandlers = new Map()
   globalThis.__ipcValidationDir = fixtureDir
-  const [{ registerTaskIpc }, { registerIssueIpc }, { TaskService }, { TaskStore }, { draftAgent }, { assessTaskThinking }, { startSidecarServer }, { loadSettings }, { readGlobalMemoryBudget }, { startProcessGuard, effectiveMemoryBudget }] = await Promise.all([
+  const [{ registerTaskIpc }, { registerIssueIpc }, { TaskService }, { TaskStore }, { draftAgent }, { assessTaskThinking }, { startSidecarServer }, { loadSettings, saveSettings }, { readGlobalMemoryBudget }, { startProcessGuard, effectiveMemoryBudget }] = await Promise.all([
     loadFixture('src/main/ipc/tasks.ts', 'tasks-ipc'),
     loadFixture('src/main/ipc/issues.ts', 'issues-ipc'),
     loadFixture('src/main/task-service.ts', 'task-service'),
@@ -346,6 +357,12 @@ try {
 
   // Electron 读取侧：合法值保留；旧档无字段保持缺省（undefined=自动）；坏数据归 null（自动）而不是抛错
   const settingsFile = path.join(fixtureDir, 'settings.json')
+  saveSettings({ ...loadSettings(), ...validation.parseSettingsPatch({ autoCompact: policies }) })
+  assert.deepEqual(loadSettings().autoCompact, policies)
+  console.log('✓ automatic compaction settings saved and reloaded for 8 backends')
+  fs.writeFileSync(settingsFile, JSON.stringify({ autoCompact: { ...policies, invalid: {}, pi: { mode: 'on', threshold: -1 } } }))
+  const restored = loadSettings().autoCompact
+  assert.deepEqual(restored, Object.fromEntries(Object.entries(policies).filter(([id]) => id !== 'pi')))
   fs.writeFileSync(settingsFile, JSON.stringify({ theme: 'dark', memoryBudget: { processGiB: 2, treeGiB: 8 } }))
   assert.deepEqual(loadSettings().memoryBudget, { processGiB: 2, treeGiB: 8 })
   fs.writeFileSync(settingsFile, JSON.stringify({ theme: 'dark' }))
