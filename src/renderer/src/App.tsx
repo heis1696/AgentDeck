@@ -28,6 +28,7 @@ import {
   type AvailableUpdateInfo,
   type DismissedUpdateRecord
 } from './components/AppUpdateNotice'
+import { useGitWorkbenchMounted } from './components/git/useGitWorkbenchWarmup'
 import {
   LastIssueRestoreNotice,
   buildLastOpenIssueInput,
@@ -81,10 +82,7 @@ export function App() {
   const navigationEntries = useMemo(() => meetingNavigationEntries(tasks, meetings, issues), [tasks, meetings, issues])
   // 界面交互状态（视图/页签/面板/设置分区）全部来自交互中心：宿主只订阅，不再各持一份
   const view = useInteractionSelector((state) => state.view)
-  const [gitMounted, setGitMounted] = useState(() => view === 'git')
-  useEffect(() => {
-    if (view === 'git') setGitMounted(true)
-  }, [view])
+  const gitMounted = useGitWorkbenchMounted(view === 'git')
   const activeId = useInteractionSelector((state) => state.activeId)
   const tabs = useInteractionSelector((state) => state.tabs)
   const unresolvedMeetingTabs = meetingsReady ? '' : tabs.filter((id) => id.startsWith('meeting:')).join('\n')

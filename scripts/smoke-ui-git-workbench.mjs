@@ -690,6 +690,44 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
   calls.length = 0
 }
 
+// 后台预热：隐藏挂载即扫描列表并读一次状态；激活时不重复在途请求，预热完成后补一次轻量复核。
+{
+  const original = { repos: api.repos, status: api.status, integrations: api.integrations }
+  const repo = '/warm'
+  const key = 'agentdeck:git-workbench:selected-repo'
+  const view = { ...props, recentWorkspaces: [repo], tasks: [] }
+  const pending = () => {
+    let finish
+    const result = new Promise(resolve => { finish = resolve })
+    return { result, release: data => act(async () => finish(data)) }
+  }
+  const list = pending(), status = pending()
+  const order = []
+  api.repos = () => { order.push('list'); return list.result }
+  let reads = 0
+  api.status = () => { order.push('status'); reads++; return status.result }
+  api.integrations = () => { order.push('summary'); return Promise.resolve(ok({ items: [], mainDirty: false })) }
+  await render(GitWorkbenchView, { ...view, active: false })
+  assert.deepEqual(order, ['status', 'list'], '隐藏挂载应立即预热仓库列表与当前目录状态')
+  const other = '/other'
+  await render(GitWorkbenchView, { ...view, active: false, tasks: [{ workdir: other }] })
+  assert.deepEqual(order, ['status', 'list'], '未激活时候选变化不重复扫描列表')
+  await render(GitWorkbenchView, view)
+  assert.deepEqual(order, ['status', 'list'], '激活时复用在途预热请求')
+  await status.release(ok({ ...dirty, dir: repo, repoDir: repo }))
+  await list.release(ok([]))
+  await waitFor(() => order.includes('summary'), '预热完成后读取交付摘要')
+  assert.equal(reads, 2, '激活时后台预热读过的快照应补一次复核')
+  await render(GitWorkbenchView, { ...view, active: false })
+  await render(GitWorkbenchView, view)
+  await waitFor(() => !host.textContent.includes('读取中'), '再次激活无需重复读仓')
+  assert.equal(reads, 2, '在前台读过之后再次激活不再复核')
+  await act(async () => app.render(null))
+  window.localStorage.removeItem(key)
+  Object.assign(api, original)
+  calls.length = 0
+}
+
 await render(GitWorkbenchView, props)
 await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-commit-row'), '干净工作区默认图谱')
 assert.deepEqual(last('repos'), [dir, '/task'])

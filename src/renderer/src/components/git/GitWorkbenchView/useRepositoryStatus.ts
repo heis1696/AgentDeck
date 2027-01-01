@@ -53,6 +53,8 @@ export function useRepositoryRefresh({ repository, api, dir, onProbe, active, bu
   } = repository
 
   // 状态决定写入是否可用。集成审查可慢得多，独立返回且只接纳同代结果。
+  // 后台预热读到的快照可能已过期，激活后补一次轻量复核
+  const lastRefreshHidden = useRef(false)
   const refresh = useCallback(async function readRepository(scope: 'index' | 'full' = 'full', onSuccess?: () => void) {
     const id = ++sequence.current
     const full = scope === 'full' || refreshQueued.current === 'full'
@@ -62,6 +64,7 @@ export function useRepositoryRefresh({ repository, api, dir, onProbe, active, bu
     setCheckingReviews(true)
     setReviewError('')
     lastRefresh.current = Date.now()
+    lastRefreshHidden.current = !activeRef.current
     try {
       const statusRequest = api.status(dir)
       const readReviews = () => api.integrations(dir, reviewingRef.current ? undefined : 'summary')
@@ -135,6 +138,8 @@ export function useRepositoryRefresh({ repository, api, dir, onProbe, active, bu
 
   useLayoutEffect(() => {
     mounted.current = true
+    // 后台挂载时没有激活信号，直接预热读一次；在途请求激活后继续复用
+    if (!activeRef.current) void refresh('full')
     queueRefresh('full')
     const focus = () => {
       if (activeRef.current && Date.now() - lastRefresh.current >= 3000) queueRefresh('full')
@@ -146,6 +151,7 @@ export function useRepositoryRefresh({ repository, api, dir, onProbe, active, bu
   useEffect(() => {
     if (!active || busy || refreshing.current) return
     if (refreshQueued.current) queueRefresh(refreshQueued.current)
+    else if (lastRefreshHidden.current) { lastRefreshHidden.current = false; queueRefresh('index') }
     else if (reviewVisible && status && summaryRequested.current) queueRefresh('index')
   }, [active, busy, reviewVisible, status, checking, queueRefresh])
 

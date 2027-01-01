@@ -95,11 +95,14 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
   const listRequest = useRef<{ key: string; result: ReturnType<GitUiBridge['repos']>; applied?: boolean }>()
   const candidatesKey = JSON.stringify(candidates)
 
+  // 后台预热挂载时也扫描一次列表；之后的候选变化仍等激活再重扫
+  const listed = useRef(false)
   useEffect(() => {
-    if (!active) return
+    if (!active && listed.current) return
     const key = `${candidatesKey}::${reload}`
     if (listRequest.current?.key !== key) {
       listRequest.current = { key, result: Promise.resolve().then(() => api.repos(JSON.parse(candidatesKey))) }
+      listed.current = true
     }
     const request = listRequest.current
     if (request.applied) return
