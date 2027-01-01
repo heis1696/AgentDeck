@@ -1,4 +1,5 @@
 // 按既有分支重开 worktree（续链与返工场景）。
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { WorktreeInfo } from '../../shared/types'
@@ -59,6 +60,8 @@ import { reclaimWorktreeUnlocked, reclaimWorktree } from './reclaim'
 import { BRANCH_CHECKED_OUT_ERR_RE, acquirePooledTreeForBranch } from './pool-acquire'
 
 export interface WorktreeReopenOptions {
+  /** 仅就地复用时对照旧任务登记；从池重新领取时另发租约。 */
+  expectedTree?: Pick<WorktreeInfo, 'generationId' | 'poolLeaseId'>
   /** 子单原始生效的稀疏目录范围（保留 cone 一致性） */
   sparseDirs?: string[]
   /** 子单原始领队基线回放摘要（随元数据延续，集成注记口径不断裂） */
@@ -341,6 +344,11 @@ export async function reopenWorktreeForBranch(
     // Path 0：原路径仍归属本子单、未入池且检出目标分支 → 就地复用
     if (!inPool && fs.existsSync(resolvedPreferred)) {
       const existingMeta = readMetadataFile(metadataFile(root, preferredName))
+      if (options.expectedTree && existingMeta?.ownerTaskId === ownerTaskId && existingMeta.branch === branch
+        && (!options.expectedTree.generationId || options.expectedTree.generationId !== existingMeta.generationId
+          || options.expectedTree.poolLeaseId !== existingMeta.poolLeaseId)) {
+        return { ok: false, reason: '原工作树世代或槽位租约已变化，拒绝就地重开' }
+      }
       if (
         existingMeta
         && existingMeta.ownerTaskId === ownerTaskId
@@ -601,6 +609,7 @@ export async function reopenWorktreeForBranch(
                   const metadata: WorktreeInfo = {
                     ownerTaskId,
                     generationId,
+                    poolLeaseId: randomUUID(),
                     repoDir: root,
                     path: resolvedPreferred,
                     branch,

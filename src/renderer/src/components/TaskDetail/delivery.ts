@@ -1,3 +1,4 @@
+import { visibleIntegration, workspaceDeliveryBranches } from '../../../../shared/workspace-delivery'
 // 当前任务的 Git 改动与集成交付状态推导，以及复制结果 / PR 说明。
 import type { Task } from '../../../../shared/types'
 import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
@@ -13,12 +14,13 @@ export function deriveDelivery(focusedTask: Task, rootTask: Task) {
     && focusedTask.integration?.branch
     && focusedTask.worktree?.branch === focusedTask.integration.branch
   )
-  const currentIntegration = focusedTask.integration && (
+  const currentIntegration = visibleIntegration(focusedTask.integration && (
     currentGitSnapshot(focusedTask)?.scope === 'integration'
     || hasInheritedIntegration
     || (Boolean(focusedTask.integration.runId) && focusedTask.integration.runId === focusedTask.runId)
-  ) ? focusedTask.integration : undefined
-  const hasMergeableBranch = Boolean(
+  ) ? focusedTask.integration : undefined)
+  const fullyApplied = Boolean(workspaceDeliveryBranches(focusedTask.integration).length && !currentIntegration?.pendingBranches?.length)
+  const hasMergeableBranch = !fullyApplied && Boolean(
     currentIntegration
     && currentIntegration.mode !== 'merged_to_base'
     && currentIntegration.mode !== 'dismissed'
@@ -39,14 +41,14 @@ export function deriveDelivery(focusedTask: Task, rootTask: Task) {
   const mergeTargetLabel = currentIntegration?.targetBranch && !currentIntegration.targetBranch.startsWith('agentdeck/task-')
     ? currentIntegration.targetBranch
     : '当前分支'
-  const isIntegrationWarn = Boolean(
+  const isIntegrationWarn = !fullyApplied && Boolean(
     currentIntegration?.note?.includes('未完成')
     || currentIntegration?.mode === 'fallback_dirty'
     || currentIntegration?.mode === 'fallback_conflict'
     || currentIntegration?.mode === 'failed'
   )
   const gitRepoDir = focusedTask.worktree?.repoDir || rootTask.worktree?.repoDir || rootTask.workdir || previewDirectory(focusedTask)
-  const hasPendingDeliveryBranch = Boolean(
+  const hasPendingDeliveryBranch = !fullyApplied && Boolean(
     currentIntegration
     && currentIntegration.mode !== 'merged_to_base'
     && currentIntegration.mode !== 'dismissed'
@@ -62,7 +64,7 @@ export function deriveDelivery(focusedTask: Task, rootTask: Task) {
     && gitRepoDir
     && currentIntegration
     && currentIntegration.mode !== 'dismissed'
-    && (isIntegrationWarn || hasPendingDeliveryBranch)
+    && (isIntegrationWarn || hasPendingDeliveryBranch || fullyApplied)
   )
   const fileStatMatch = gitChanges?.stat.match(/(\d+)\s+file/)
   const diffLinesCount = gitChanges?.stat ? gitChanges.stat.split(/\r?\n/).filter((l) => l.includes('|')).length : 0

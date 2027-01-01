@@ -18,6 +18,11 @@ import { commitChanges, conflictAbort, conflictContinue, conflictResolveSide, di
 import { getConflictVersions } from './conflict'
 import { GitCredentialVault, type GitCredentialCrypto } from './credentials'
 import { applyDelivery } from './delivery-apply'
+import type { DeliveryHistoryInput, DeliveryRestoreInput } from '../../shared/git-ui/types-history'
+import type { HistoryDeps } from './history-contract'
+import { organizeHistory, previewHistory } from './delivery-history'
+import { inspectHistorySource } from './history-inspect'
+import { listRecoveries, restoreHistory } from './history-recovery'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
 import { clearStaleIndexLock, detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
@@ -34,7 +39,7 @@ import { getStatus, listRepos, readPorcelain } from './status'
 import { sync, resolveRemoteTarget } from './sync'
 import { listWorktrees, worktreeOp, worktreeReveal, type WorktreeDeps } from './worktrees'
 
-export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
+export type GitWorkbenchDeps = Omit<IntegrationDeps, 'output'> & HistoryDeps & {
   userData: string
   recentDirs: () => readonly string[] | Promise<readonly string[]>
   trashItem: (file: string) => Promise<void>
@@ -300,6 +305,28 @@ export class GitWorkbenchService implements GitUiBridge {
 
   dismissIntegration(input: GitDismissIntegrationInput) {
     return this.write(input, 'dismiss-integration', (_write, ctx) => dismissIntegration(this.ports, ctx.repoDir, input))
+  }
+
+  previewDeliveryHistory(dir: string) {
+    return this.run(async () => {
+      const ctx = await this.readContext(dir)
+      await this.authorize(ctx, true)
+      const [preview, recoveries] = await Promise.all([
+        previewHistory(this.deps, ctx.repoDir, inspectHistorySource),
+        listRecoveries(this.deps, ctx.repoDir)
+      ])
+      return { ok: true, data: { ...preview, recoveries } }
+    })
+  }
+
+  organizeDeliveryHistory(input: DeliveryHistoryInput) {
+    return this.write(input, 'organize-delivery-history', (_write, ctx) =>
+      organizeHistory(this.deps, ctx.repoDir, input, inspectHistorySource))
+  }
+
+  restoreDeliveryArchive(input: DeliveryRestoreInput) {
+    return this.write(input, 'restore-delivery-archive', (_write, ctx) =>
+      restoreHistory(this.deps, ctx.repoDir, input))
   }
 
   applyDelivery(input: GitApplyDeliveryInput) {

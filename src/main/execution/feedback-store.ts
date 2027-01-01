@@ -877,6 +877,9 @@ export interface RunFeedbackState {
   readonly baseRoundsUsed: number
   /** 本回合是否已受理 ask_user 进入等待用户选择态（双向互斥：已提问拒新增异步动作） */
   awaitingUserQuestion: boolean
+  /** 交付核对回合闸（TaskRunner 在核对回合置位）：为真时 executeToolCall 仅放行 confirm_delivery、
+   *  只读查询、ask_user 与原权限闸内的接力/收官申报，拒绝派单/追问/审核/再次合入及其他写操作 */
+  deliveryCheckActive?: boolean
   /** 正在 await 中的异步建单/开会受理数（防止并发工具调用窗口绕过 ask_user 互斥） */
   inFlightAsyncAccepts: number
   /** 本 Run 已受理的写/副作用类 MCP 工具调用序号（供 sendTurn 断链恢复副作用证据检查） */

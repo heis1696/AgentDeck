@@ -12,6 +12,7 @@ import type {
   GitSyncInput, GitUiDiffRequest, GitUiResult, GitWorktreeOpInput
 } from '../../shared/git-ui'
 import { assertKeys, record } from '../ipc-validation'
+import type { DeliveryHistoryInput, DeliveryRestoreInput } from '../../shared/git-ui/types-history'
 import type { IpcContext } from './context'
 
 type Validator<T> = (value: unknown) => T
@@ -163,6 +164,31 @@ function sha256(value: unknown): string {
   const parsed = text(value, 64)
   if (!/^[a-f0-9]{64}$/i.test(parsed)) invalid()
   return parsed
+}
+/** 交付历史版本摘要：主进程签发的 64 位小写十六进制，拒大写、短摘要与任意 ref */
+function historyVersion(value: unknown): string {
+  const parsed = text(value, 64)
+  if (!/^[0-9a-f]{64}$/.test(parsed)) invalid()
+  return parsed
+}
+/** 破坏性确认只认字面 true（false / 'true' / 1 一律拒绝） */
+function literalTrue(value: unknown): true {
+  if (value !== true) invalid()
+  return true
+}
+/** 历史整理的 versions：1 到 100 项，逐项 64 位小写 hex，无重复 */
+function historyVersions(value: unknown): string[] {
+  const parsed = list(value, historyVersion, 100, false)
+  if (new Set(parsed).size !== parsed.length) invalid()
+  return parsed
+}
+function organizeHistoryInput(value: unknown): DeliveryHistoryInput {
+  return object<DeliveryHistoryInput>(value, {
+    dir: directory, expectedHeadSha: sha, expectedBranch: ref, confirmed: literalTrue, versions: historyVersions
+  })
+}
+function restoreHistoryInput(value: unknown): DeliveryRestoreInput {
+  return object<DeliveryRestoreInput>(value, { dir: directory, taskId: id, version: historyVersion, confirmed: literalTrue })
 }
 const writeFields = { dir: directory, expectedHeadSha: optional(headSha), expectedBranch: optional(branchOrEmpty) }
 const stageFields: Fields<GitStageInput> = { ...writeFields, files, resolving: optional(boolean), allowConflictMarkers: optional(boolean) }
@@ -561,4 +587,13 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     (service, input) => service.clearStaleLock
       ? service.clearStaleLock(input)
       : Promise.resolve({ ok: false, code: 'unsupported', error: '清理死锁服务不可用' }))
+  handle('git-ui:preview-delivery-history', directory, (service, input) => service.previewDeliveryHistory
+    ? service.previewDeliveryHistory(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '交付历史预览服务不可用' }))
+  handle('git-ui:organize-delivery-history', organizeHistoryInput, (service, input) => service.organizeDeliveryHistory
+    ? service.organizeDeliveryHistory(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '交付历史整理服务不可用' }))
+  handle('git-ui:restore-delivery-archive', restoreHistoryInput, (service, input) => service.restoreDeliveryArchive
+    ? service.restoreDeliveryArchive(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '交付归档恢复服务不可用' }))
 }

@@ -965,7 +965,7 @@ const initMain = async (): Promise<void> => {
       mergeQueue?.schedule()
     })
     mergeQueue = new MergeQueue({
-      store,
+      store, cleanup: { store, host: runner },
       enabled: () => settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase ?? true,
       merge: (taskId, options) => runner.mergeTaskToBase(taskId, options),
       pushTask: taskId => runner.pushTask(taskId)

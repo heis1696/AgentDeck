@@ -1,43 +1,42 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { deliverTeamCollab } from './team-collab/delivery'
-import type { IntegrationInfo, Task } from '../shared/types'
+import type { IntegrationInfo, Task, WorktreeInfo } from '../shared/types'
+import { deliveryCleanupFor, needsArchivedSnapshot } from '../shared/delivery-archive'
+import { workspaceDelivery } from '../shared/workspace-delivery'
 import { relayHold } from './relay-gate'
 import { effectiveDelegateOwner } from '../shared/dispatch-identity'
 import type { TaskMergeToBaseResult } from '../shared/contracts'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { TaskExpectation, TaskStore } from './store'
 import { deliveryVersion } from './delivery-handoff'
+import { archiveMergedBranch, continuedIntegration, releaseDeliveryTree, sameSourceTree, saveIntegrationResult, type CleanupContext } from './delivery-cleanup'
 import { withRepoWriteLock } from './git-ui/lock'
+import { readOnlyGitEnv } from './git/exec'
+import { withWorktreePathLock } from './git/locks'
+import { managedRoot, metadataFile } from './git/paths'
+import { readMetadataFile, verifyWorktreeGeneration } from './git/worktree-metadata'
+import type { WorktreeCleanupResult } from './git/types'
 import {
-  branchDiffSummary,
-  branchExists,
-  branchHead,
-  commitAllDetailed,
-  isBranchAncestor,
-  isIntegrationBranch,
-  isLegacyMislabeledIntegrationBranch,
-  markWorktreeCleanup,
-  mergeBranchInto,
-  mergeBranchIntoWorkdir,
-  probeBranchExists,
-  probeCurrentBranch,
-  resolveRepositoryRoot,
-  runGit,
-  sameWorktreePath,
-  worktreeInPool,
-  worktreeOwnerTaskId
+  branchDiffSummary, branchExists, branchHead, commitAllDetailed, isBranchAncestor, isIntegrationBranch,
+  isLegacyMislabeledIntegrationBranch, mergeBranchInto, mergeBranchIntoWorkdir,
+  probeBranchExists, probeCurrentBranch, resolveRepositoryRoot, runGit, sameWorktreePath,
+  WORKTREE_POOL_OWNER, worktreeInPool
 } from './git'
 import { answerWithinLimit, REVIEW_MERGE_LIMIT_MS, slowMergeNote } from './merge-limit'
-import { RunBaseMergeTracker, type ReviewMergeOutcome } from './merge-tracker'
-import { isWorktreeTransferred, returnWorktree, withCleanupResult } from './worktree-return'
+import {
+  buildAutoMergeIntegrationInfo, carryPendingIntegration, deliveryConfirmationGeneration, pickRetryHeads, pickWorkspaceApplied,
+  RunBaseMergeTracker, type ReviewMergeOutcome
+} from './merge-tracker'
 
-export { RunBaseMergeTracker, type ReviewMergeOutcome }
+export { buildAutoMergeIntegrationInfo, carryPendingIntegration, pickWorkspaceApplied, RunBaseMergeTracker, type ReviewMergeOutcome }
 
 export interface AutoMergeHostPorts {
   store: TaskStore
   pushTask: (taskId: string) => void
   note: (taskId: string, text: string, expected?: TaskExpectation) => void
   releaseWorktreeSessions?: (workdir: string) => Promise<boolean>
+  hasPendingRetry?: (taskId: string) => boolean
   /** P-2 正向恢复屏障：不可逆合入动作前按 (leaderTaskId, child, childRunId) 写 integration_started；
    *  非受保护通道直接旁路，写失败记录内存污点且绝不拒绝合入。 */
   recordIntegrationBarrier?: (input: { leaderTaskId: string; child: Task; childRunId?: string }) => void
@@ -82,12 +81,6 @@ export function resolveChildOwnBranch(child: Task, leaderTaskId: string, index: 
   return currentGitChanges(child) ? `agentdeck/${leaderTaskId}_c${index}` : ''
 }
 
-function childOwnsItsWorktree(leader: Task, child: Task): boolean {
-  if (!child.worktree || !child.workdir) return false
-  if (leader.workdir && sameWorktreePath(child.workdir, leader.workdir)) return false
-  return child.worktree.ownerTaskId === child.id && sameWorktreePath(child.worktree.path, child.workdir)
-}
-
 /** 子单当前这次运行是否已被退回 */
 export function isRejectedDelivery(child: Task | undefined): boolean {
   return child?.deliveryReview?.verdict === 'fail' && child.deliveryReview.childRunId === child.runId
@@ -95,6 +88,7 @@ export function isRejectedDelivery(child: Task | undefined): boolean {
 
 function deliveryOwner(tasks: Task[], parentId: string, branch: string): Task | undefined {
   const owner = tasks.find(task => task.worktree?.branch === branch && task.worktree.ownerTaskId === task.id)
+    ?? tasks.find(task => branch === `agentdeck/task-${task.id}`)
   if (!owner) return undefined
   const seen = new Set<string>()
   let current: Task | undefined = owner
@@ -106,146 +100,128 @@ function deliveryOwner(tasks: Task[], parentId: string, branch: string): Task | 
   return undefined
 }
 
-/** 按期望提交原子删除分支（先确认未被任何 worktree 检出，避免破坏检出中的工作树） */
-async function deleteBranchIfAt(repoDir: string, branch: string, expectedSha: string): Promise<'deleted' | 'moved' | 'skipped'> {
-  if (!repoDir || !branch || !expectedSha) return 'skipped'
-  const trees = await runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'], 15000)
-  if (!trees.ok) return 'skipped'
-  const checkedOutRef = `branch refs/heads/${branch}`
-  if (trees.stdout.split('\0').some((entry) => entry === checkedOutRef)) return 'skipped'
-  const removed = await runGit(repoDir, ['update-ref', '--no-deref', '-d', `refs/heads/${branch}`, expectedSha], 15000)
-  if (removed.ok) return 'deleted'
-  const current = await branchHead(repoDir, `refs/heads/${branch}`)
-  if (current && current !== expectedSha) return 'moved'
-  return 'skipped'
+const managedSourcePath = (tree: WorktreeInfo) => !!tree.repoDir && !!tree.path && sameWorktreePath(path.dirname(tree.path), managedRoot(tree.repoDir))
+const sourceTreeMetadata = (tree: WorktreeInfo) => managedSourcePath(tree)
+  ? readMetadataFile(metadataFile(tree.repoDir, path.basename(tree.path))) : null
+const sourceTreeUnverified = (tree: WorktreeInfo) => tree.path ? fs.existsSync(tree.path)
+  && (!tree.repoDir || (managedSourcePath(tree) && originalTreeState(tree) === 'unverified')) : !!tree.generationId
+
+/** 只读核对侧车，旧任务即使仍指向同一路径和注册也可能失去槽位。 */
+function originalTreeState(tree: WorktreeInfo): 'attached' | 'released' | 'unverified' {
+  const live = sourceTreeMetadata(tree)
+  if (tree.cleanupStatus === 'pooled' && tree.cleanedAt && tree.generationId && live?.generationId === tree.generationId && live.branch === tree.branch
+    && live.ownerTaskId === WORKTREE_POOL_OWNER && live.cleanupStatus === 'pooled'
+    && sameWorktreePath(live.path, tree.path) && sameWorktreePath(live.repoDir, tree.repoDir)
+    && live.createdAt <= tree.cleanedAt && worktreeInPool(tree.repoDir, tree.path)) return 'released'
+  if (!tree.generationId || !sameSourceTree(live ?? undefined, tree)) return 'unverified'
+  if (live?.cleanupStatus === 'removed' && !fs.existsSync(tree.path)) return 'released'
+  if (live?.cleanupStatus === 'removed' || live?.cleanupStatus === 'pooled'
+    || tree.cleanupStatus === 'removed' || tree.cleanupStatus === 'pooled' || !fs.existsSync(tree.path)) return 'unverified'
+  return 'attached'
 }
 
-function pickRetryHeads(heads: Record<string, string> | undefined, branches: readonly string[]): Pick<IntegrationInfo, 'retryHeads'> {
-  const kept = Object.entries(heads ?? {}).filter(([branch]) => branches.includes(branch))
-  return kept.length ? { retryHeads: Object.fromEntries(kept) } : {}
+function sourceTreeStatus(tree: WorktreeInfo) {
+  return runGit(tree.path, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], 30000, readOnlyGitEnv(), true)
 }
 
-/** 根据当前 tracker 构造领队任务的 IntegrationInfo 快照 */
-export function buildAutoMergeIntegrationInfo(
-  tracker: RunBaseMergeTracker,
-  opts: { skippedFailCount?: number; skippedFailedCount?: number; replayedFiles?: number } = {}
-): IntegrationInfo | undefined {
-  const info = describeAutoMerge(tracker, opts)
-  return info && { ...info, ...pickRetryHeads(Object.fromEntries(tracker.retryHeads), info.pendingBranches ?? []) }
+async function commitOriginalTree(tree: WorktreeInfo, taskId: string) {
+  const reason = tree.generationId && await verifyWorktreeGeneration(tree.repoDir, tree.path, tree.generationId, tree.branch)
+  if (reason || originalTreeState(tree) !== 'attached') {
+    return { failed: true, committed: false, reason: reason || '来源工作树的归属或池租约已变化' }
+  }
+  return commitAllDetailed(tree.path, taskId, tree)
 }
 
-function describeAutoMerge(
-  tracker: RunBaseMergeTracker,
-  opts: { skippedFailCount?: number; skippedFailedCount?: number; replayedFiles?: number }
-): IntegrationInfo | undefined {
-  const baseBranch = tracker.baseBranch
-  if (!baseBranch) return undefined
-  const integrationBranch = `agentdeck/task-${tracker.taskId}`
-  const pending = [...tracker.pendingBranches]
-  const mergedCount = tracker.advancedChildIds.size
-  const fallbackDirtyCount = tracker.fallbackDirtyChildIds.size
-  const skippedFailCount = opts.skippedFailCount ?? 0
-  const skippedFailedCount = opts.skippedFailedCount ?? 0
-  const replayedFiles = opts.replayedFiles ?? 0
-
-  const extras: string[] = []
-  if (skippedFailCount > 0) extras.push(`${skippedFailCount} 个 fail 废弃单未合入（工作分支保留待查）`)
-  if (skippedFailedCount > 0) extras.push(`${skippedFailedCount} 个失败子单未合入主分支（工作分支保留待查）`)
-  if (replayedFiles > 0) extras.push(`含领队回放基线 ${replayedFiles} 文件`)
-  const reasons = [...new Set(tracker.deferReasons.values())]
-  const reasonSuffix = reasons.length ? `；${reasons.join('；')}` : ''
-  const extraSuffix = extras.length ? `；${extras.join('；')}` : ''
-
-  if (tracker.conflictByBranch.size > 0) {
-    const conflictSummary = [...tracker.conflictByBranch.entries()]
-      .map(([br, files]) => files.length ? `${br}（${files.slice(0, 5).join('、')}${files.length > 5 ? ' 等' : ''}）` : br)
-      .join('；')
-    const mergedPrefix = mergedCount > 0 ? `已合入 ${mergedCount} 个子单到 ${baseBranch}；` : ''
-    const dirtyMid = fallbackDirtyCount > 0 && pending.includes(integrationBranch)
-      ? `另有 ${fallbackDirtyCount} 个子单降级保存在 ${integrationBranch}；`
-      : ''
-    return {
-      branch: pending[0] ?? integrationBranch,
-      targetBranch: baseBranch,
-      mode: 'fallback_conflict',
-      pendingBranches: pending,
-      runId: tracker.runId,
-      note: `${mergedPrefix}${dirtyMid}应用到 ${baseBranch} 工作区存在冲突：${conflictSummary}（工作区保持原样，来源已保留，解决后可重试${extraSuffix}）${reasonSuffix}`
-    }
-  }
-
-  if (pending.length > 0 && (fallbackDirtyCount > 0 || pending.includes(integrationBranch))) {
-    const mergedPrefix = mergedCount > 0 ? `已有 ${mergedCount} 个子单合入 ${baseBranch}；` : ''
-    return {
-      branch: pending.includes(integrationBranch) ? integrationBranch : pending[0],
-      targetBranch: baseBranch,
-      mode: 'fallback_dirty',
-      pendingBranches: pending,
-      runId: tracker.runId,
-      note: `${mergedPrefix}主工作区（${baseBranch}）有与交付重叠的未提交改动，来源已保存在 ${pending.join('、')}（${fallbackDirtyCount || pending.length} 项待合入${extraSuffix}）；这些文件提交或还原后会自动重试，也可手动应用到 ${baseBranch}${reasonSuffix}`
-    }
-  }
-
-  if (reasons.length > 0 || pending.length > 0) {
-    return {
-      branch: pending[0] ?? baseBranch,
-      targetBranch: baseBranch,
-      mode: 'failed',
-      ...(pending.length ? { pendingBranches: pending } : {}),
-      runId: tracker.runId,
-      note: `自动合入 ${baseBranch} 未完全成功：${reasons.join('；') || '仍有来源待审查'}（现场已保留${extraSuffix}）`
-    }
-  }
-
-  if (mergedCount > 0) {
-    const isInteg = isIntegrationBranch(baseBranch)
-    return {
-      branch: baseBranch,
-      targetBranch: isInteg ? tracker.originalTarget || baseBranch : baseBranch,
-      mode: isInteg ? 'integration_branch' : 'merged_to_base',
-      runId: tracker.runId,
-      note: isInteg
-        ? `改动已合入集成分支 ${baseBranch}（${mergedCount} 个子任务${extraSuffix}），确认后可应用到工作区，由用户自行提交`
-        : `改动已应用到 ${baseBranch} 工作区，未提交（${mergedCount} 个子任务${extraSuffix}）`
-    }
-  }
-
-  return undefined
+function cleanupContext(ports: AutoMergeHostPorts, owner: Task, leaderId: string, token: string, active: () => boolean): CleanupContext {
+  return { store: ports.store, owner, leaderId, token, active, host: ports }
 }
 
-/** 把上一轮仍未处置的来源并入本轮记录，避免新一轮覆盖后无人跟进。 */
-export function carryPendingIntegration(
-  previous: IntegrationInfo | undefined,
-  next: IntegrationInfo | undefined,
-  tracker: RunBaseMergeTracker
-): IntegrationInfo | undefined {
-  if (!previous) return next
-  const settled = (branch: string) => tracker.settledBranches.has(branch)
-  const current = next?.pendingBranches ?? []
-  const rejected = new Set((next?.heldBranches ?? []).map(item => item.branch))
-  const carried = (previous.mode === 'dismissed' ? [] : previous.pendingBranches ?? []).filter(branch => branch && !settled(branch) && !rejected.has(branch) && !current.includes(branch))
-  const held = new Map([...(previous.heldBranches ?? []), ...(next?.heldBranches ?? [])]
-    .filter(item => !settled(item.branch) && !current.includes(item.branch)).map(item => [item.branch, item]))
-  const base = next ?? previous
-  const { heldBranches: _held, ...rest } = base
-  const result: IntegrationInfo = { ...rest, ...(held.size ? { heldBranches: [...held.values()] } : {}) }
-  if (!carried.length) return result
-  const pendingBranches = [...current, ...carried]
-  const unresolved = base.mode === 'fallback_dirty' || base.mode === 'fallback_conflict' || base.mode === 'failed'
-  const suffix = `另有 ${carried.length} 个此前的来源待合入`
-  // 记录只有一个目标分支，目标不同的新来源不自动重试，避免合错分支
-  const sameTarget = !previous.targetBranch || !next?.targetBranch || previous.targetBranch === next.targetBranch
-  // 合并记录只有一个目标分支：跨目标接手时剔除带入的 retryHeads，只写回按目标过滤后的结果
-  const { retryHeads: _carriedRetry, ...withoutRetry } = result
-  return {
-    ...withoutRetry,
-    branch: unresolved && base.branch ? base.branch : pendingBranches[0],
-    targetBranch: previous.targetBranch ?? base.targetBranch,
-    mode: unresolved ? base.mode : previous.mode === 'fallback_conflict' || previous.mode === 'failed' ? previous.mode : 'fallback_dirty',
-    pendingBranches,
-    ...pickRetryHeads({ ...previous.retryHeads, ...(sameTarget ? next?.retryHeads : {}) }, pendingBranches),
-    note: [base.note?.replace(/(?:；|^)另有 \d+ 个此前的来源待合入/g, ''), suffix].filter(Boolean).join('；')
+/** 只维护合入标记，保留释放器写回的最新清理结果。 */
+function markSourceMerged(ctx: CleanupContext, targetBranch: string) {
+  const { store, owner, token } = ctx
+  const previous = owner.worktree
+  if (!previous) return
+  store.transaction(tx => {
+    const current = tx.get(owner.id)
+    if (!ctx.active() || !sameSourceTree(current?.worktree, previous) || sourceTreeUnverified(current.worktree)) return
+    tx.update(owner.id, { worktree: { ...current.worktree, mergedIntoBranch: targetBranch, mergedAt: Date.now() } },
+      { ...childIdentityOf(owner), gitOperationToken: token })
+  })
+}
+
+function markSourceRetained(store: TaskStore, owner: Task, expected: TaskExpectation, reason: string) {
+  const previous = owner.worktree
+  if (!previous || originalTreeState(previous) !== 'attached') return
+  store.transaction(tx => {
+    const current = tx.get(owner.id)?.worktree
+    if (!sameSourceTree(current, previous) || current.cleanupStatus !== previous.cleanupStatus
+      || current.cleanupReason !== previous.cleanupReason || current.cleanedAt !== previous.cleanedAt) return
+    tx.update(owner.id, { worktree: { ...current, cleanupStatus: 'retained', cleanupReason: reason } }, expected)
+  })
+}
+
+/** 合入已完成。仅来源版本推进、迟到改动或无法判定的释放异常需要继续处置该来源。 */
+async function cleanupMergedSource(ports: AutoMergeHostPorts, ctx: CleanupContext, root: string, branch: string, sourceSha: string) {
+  const tree = ctx.owner.worktree?.branch === branch ? ctx.owner.worktree : undefined
+  if (tree && (!tree.path || !tree.repoDir)) return {} // 旧分支记录只提供回放基线，无目录或删枝授权。
+  const treeState = tree && originalTreeState(tree)
+  const log = (reason: string) => {
+    if (ctx.active()) ports.note(ctx.leaderId, `⚠ 已应用 ${branch}，来源清理保留：${reason}`)
   }
+  let released: WorktreeCleanupResult | undefined
+  if (tree && treeState === 'attached') {
+    try {
+      released = await releaseDeliveryTree(ctx, sourceSha)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      log(reason)
+      return { uncertain: reason }
+    }
+    if (!released.ok && !released.code && originalTreeState(tree) === 'attached') {
+      const status = await sourceTreeStatus(tree)
+      if (originalTreeState(tree) === 'attached' && (!status.ok || status.stdout.length)) {
+        return { uncertain: released.reason || '无法确认来源工作树是否仍然干净' }
+      }
+    }
+    if (!released.ok || released.residue?.length) log(released.reason || released.residue?.join('、') || released.status)
+  }
+
+  const archive = async () => {
+    const latestTree = ctx.store.get(ctx.owner.id)?.worktree
+    const liveState = tree && (sameSourceTree(latestTree, tree) ? originalTreeState(latestTree) : 'unverified')
+    if (!ctx.active() || liveState === 'unverified' || (released && (!released.ok || released.residue?.length))) return 'skipped'
+    return archiveMergedBranch(ctx, root, branch, sourceSha)
+  }
+  // 池复用和分支归档在同一条路径上串行，避免刚释放的槽位换主后删掉新检出的同名分支。
+  const outcome = tree ? await withWorktreePathLock(tree.path, archive) : await archive()
+  if (outcome === 'deleted') return { released }
+  const head = await branchHead(root, `refs/heads/${branch}`)
+  if (outcome === 'moved' || (head && head !== sourceSha)) return { released, moved: true }
+  if (!released || released.ok) log(treeState === 'unverified' ? '槽位归属无法核验' : '分支尚未归档或仍需保留')
+  return { released }
+}
+
+async function detachReleasedIntegration(store: TaskStore, owner: Task, root: string, tree: WorktreeInfo) {
+  // 切换 workdir 会推进 workVersion，只能在合入租约释放后按旧登记和磁盘状态条件更新。
+  return withWorktreePathLock(tree.path, async () => {
+    return store.transaction(tx => {
+      const current = tx.get(owner.id)
+      const registration = current?.worktree
+      if (!current || !sameSourceTree(registration, tree) || originalTreeState(registration) !== 'released'
+        || !tx.update(owner.id, { workdir: root, worktree: undefined }, { ...childIdentityOf(owner), gitOperationToken: undefined })) return []
+      const detached: string[] = [owner.id]
+      for (const peer of tx.list()) {
+        if (peer.id === owner.id || peer.status !== 'done' || !peer.continuesFrom || peer.gitOperation
+          || !sameSourceTree(peer.worktree, tree) || !sameWorktreePath(peer.workdir, tree.path)) continue
+        if (tx.update(peer.id, { workdir: root, worktree: undefined }, childIdentityOf(peer))) detached.push(peer.id)
+      }
+      return detached
+    })
+  })
+}
+
+function clearTrackerPending(tracker: RunBaseMergeTracker, branch: string): void {
+  for (const m of [tracker.pendingBranches, tracker.conflictByBranch, tracker.deferReasons, tracker.notedConflicts]) m.delete(branch)
 }
 
 /** 把单个已完成的委派子单合入领队当前分支。只由 delivery-merge.ts 的 mergeDeliveries 调用。
@@ -396,9 +372,17 @@ async function mergeChildToBaseExclusive(
   }
   // 与领取租约之间没有等待：领到之后退回会被拒绝，领到之前退回则不合入
   if (isRejectedDelivery(store.get(childId))) return { status: 'no_changes', message: `单 #${seq} 已退回，不合入` }
+  const sourceOwners = new Map<string, Task>()
+  const sourceTasks = store.list()
+  for (const branch of inherited) {
+    const owner = deliveryOwner(sourceTasks, childId, branch)
+    if (child.integration?.mode === 'fallback_dirty' && owner?.status === 'done'
+      && !owner.gitOperation && !isRejectedDelivery(owner)) sourceOwners.set(branch, owner)
+  }
   const operation = store.claimGitOperation([
     { id: leaderTaskId, expected: leaderClaimExpected },
-    { id: childId, expected: capturedChild }
+    { id: childId, expected: capturedChild },
+    ...[...new Set(sourceOwners.values())].map(owner => ({ id: owner.id, expected: childIdentityOf(owner) }))
   ])
   if (!operation) {
     return { status: 'failed', targetBranch: baseBranch, sourceBranch: ownBranch || subIntegration,
@@ -413,29 +397,28 @@ async function mergeChildToBaseExclusive(
     if (handoff && !store.updateIf(childId, childOpExpected, { deliveryHandoff: { ...handoff, state: 'quarantined', reason: '集成已开始，需核对结果' } })) {
       return { status: 'failed', message: `单 #${seq} 无法持久化集成屏障` }
     }
-    const earlyPooled = !!child.workdir && worktreeInPool(leader.workdir, child.workdir)
-    const terminalReclaimed = !!child.workdir && !fs.existsSync(child.workdir) && child.worktree?.cleanupStatus === 'removed'
-
     // 兜底落盘：正常子单在终态已经 commitAll，此处仅对仍归属本单的 worktree 做一次保险校验
-    const treeStillOurs = !earlyPooled && !terminalReclaimed
-      && !!child.workdir && (await worktreeOwnerTaskId(child.workdir)) === child.id
-    if (ownBranch && handoff && child.workdir && fs.existsSync(child.workdir) && !earlyPooled) {
-      const status = await runGit(child.workdir, ['status', '--porcelain=v1', '--untracked-files=all'])
+    const ownTree = child.worktree?.path && child.worktree.ownerTaskId === child.id && sameWorktreePath(child.worktree.path, child.workdir)
+      && !sameWorktreePath(child.workdir, leader.workdir) ? child.worktree : undefined
+    if (ownBranch && handoff && ownTree && fs.existsSync(ownTree.path) && originalTreeState(ownTree) !== 'released') {
+      if (sourceTreeUnverified(ownTree)) {
+        return { status: 'failed', message: `单 #${seq} 的原工作树归属已变化，保留现场` }
+      }
+      const status = await sourceTreeStatus(ownTree)
       if (!status.ok || status.stdout.trim()) return { status: 'failed', message: `单 #${seq} 的原工作树有未核验改动，保留现场` }
     }
-    if (ownBranch && treeStillOurs && !handoff) {
+    if (ownBranch && ownTree && !handoff && !child.deliveryTransferToTaskId && !ownTree.manualKeep
+      && !ports.hasPendingRetry?.(childId) && !needsArchivedSnapshot(store.get(childId), ownBranch)
+      && !tracker.confirmed.has(ownBranch) && !tracker.revokedConfirmations.has(ownBranch)
+      && originalTreeState(ownTree) === 'attached') {
       const before = await branchHead(leader.workdir, `refs/heads/${ownBranch}`)
-      const landed = await commitAllDetailed(child.workdir, child.id, child.worktree)
+      const landed = await commitOriginalTree(ownTree, child.id)
       if (!isActive()) return { status: 'failed', message: '领队运行已失效，合并已取消' }
       if (landed.failed) {
         const msg = `单 #${seq} 的 worktree 改动落盘失败：${landed.reason}（未合入 ${baseBranch}，现场保留）`
         tracker.deferReasons.set(ownBranch, msg)
         tracker.pendingBranches.add(ownBranch)
-        if (child.worktree) {
-          store.updateIf(childId, childOpExpected, {
-            worktree: { ...child.worktree, cleanupStatus: 'retained', cleanupReason: `合入前落盘失败：${landed.reason}` }
-          })
-        }
+        markSourceRetained(store, child, childOpExpected, `合入前落盘失败：${landed.reason}`)
         note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
         return { status: 'failed', targetBranch: baseBranch, sourceBranch: ownBranch, message: msg }
       }
@@ -448,8 +431,24 @@ async function mergeChildToBaseExclusive(
     let advanced = false
     let slowNote = ''
     let lastHeadSha = await branchHead(leader.workdir, baseBranch)
+    const saveAggregate = async (branch: string, reviewedSha: string) => {
+      const ref = `refs/heads/${integrationBranch}`
+      const head = await branchHead(leader.workdir, ref)
+      const previous = tracker.aggregate
+      tracker.aggregate = undefined
+      tracker.retryHeads.set(integrationBranch, head)
+      if (!head || !lastHeadSha || !expectedChild?.runId || handoff || child.deliveryIntegrationNeedsReview
+        || branchProbe.branch !== baseBranch || branch !== ownBranch || !isActive()) return
+      // 第一份只能从本次目标 HEAD 起步，后续必须直接延续本次已验证的提交。
+      const parents = await runGit(leader.workdir, ['--no-replace-objects', 'show', '-s', '--format=%P', head], 15_000)
+      if (!parents.ok || parents.stdout.trim() !== `${previous?.head ?? lastHeadSha} ${reviewedSha}`) return
+      const members = new Map(previous?.members)
+      members.set(childId, { expected: expectedChild, generation: deliveryConfirmationGeneration(child), review: child.deliveryReview })
+      tracker.aggregate = { head, members }
+    }
     const mergedBranches = new Map<string, string>()
-    let fallbackDirtyTriggered = false
+    let fallbackDirtyTriggered = false, preservedWorkspace = false, confirmedWorkspace = false
+    const hasConfirmedSource = candidateBranches.some(branch => tracker.confirmed.get(branch)?.childId === childId)
     let conflictOutcome: ReviewMergeOutcome | null = null
     const keepFrom = (branch: string) => {
       for (const rest of candidateBranches.slice(candidateBranches.indexOf(branch))) tracker.pendingBranches.add(rest)
@@ -461,14 +460,29 @@ async function mergeChildToBaseExclusive(
       note(leaderTaskId, `⚠ ${message}`, expectedLeader)
     }
 
-    // P-2 正向恢复屏障：进入分支应用或降级聚合之前写入 integration_started 屏障；
-    // 屏障只影响恢复资格，非受保护通道旁路，写失败打内存污点且绝不拒合入。
+    // P-2 进入分支应用或降级聚合前登记恢复屏障。
     try {
       ports.recordIntegrationBarrier?.({ leaderTaskId, child, childRunId: child.runId })
     } catch {}
 
     for (const branch of candidateBranches) {
-      const nestedOwner = inherited.includes(branch) ? deliveryOwner(store.list(), childId, branch) : undefined
+      if (hasConfirmedSource && tracker.settledBranches.has(branch)) continue
+      const confirmed = tracker.confirmed.get(branch)
+      if (confirmed?.childId === childId) {
+        const record = store.get(leaderTaskId)?.integration
+        const valid = record && branchProbe.branch === baseBranch
+          && await hasValidWorkspaceProof(leader.workdir, record, branch, baseBranch, lastHeadSha, child, store)
+        if (valid) {
+          confirmedWorkspace = preservedWorkspace = true
+          continue
+        }
+        tracker.revokeConfirmation(branch)
+      }
+      if (confirmed || tracker.revokedConfirmations.has(branch)) {
+        failedOutcome = { status: 'failed', sourceBranch: branch, message: `来源 ${branch} 的确认已变化，保留分支待重新核对` }
+        continue
+      }
+      const nestedOwner = sourceOwners.get(branch)
       if (inherited.includes(branch) && (!nestedOwner || nestedOwner.status !== 'done' || child.integration?.mode !== 'fallback_dirty')) {
         tracker.pendingBranches.add(branch)
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `下级来源 ${branch} 需要单独审查` }
@@ -476,7 +490,6 @@ async function mergeChildToBaseExclusive(
       }
       const existsProbe = await probeBranchExists(leader.workdir, branch)
       if (!existsProbe.ok) {
-        // 探测失败按失败处理：来源留在 pendingBranches 并写下原因，不进入回收和「已处理」路径
         tracker.pendingBranches.add(branch)
         tracker.deferReasons.set(branch, `无法确认来源 ${branch} 是否存在：${existsProbe.reason}`)
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `无法确认来源 ${branch} 是否存在：${existsProbe.reason}` }
@@ -501,8 +514,28 @@ async function mergeChildToBaseExclusive(
         failedOutcome = { status: 'failed', sourceBranch: branch, message: `单 #${seq} 源提交已变化，需重新核对` }
         break
       }
-      // P-2：实际应用 inherited 来源时为 nestedOwner 补写正向恢复屏障（leaderTaskId 用它自己的 parentTaskId）；
-      // 外层 child 屏障已保留在循环前，屏障只影响恢复资格、绝不阻断合入。
+      const leaderInteg = store.get(leaderTaskId)?.integration
+      if (!handoff && leaderInteg && reviewedSha === workspaceDelivery(leaderInteg, branch)?.sourceSha
+        && await hasValidWorkspaceProof(leader.workdir, leaderInteg, branch, baseBranch, lastHeadSha, nestedOwner ?? child, store)) {
+        preservedWorkspace = true
+        clearTrackerPending(tracker, branch)
+        continue
+      }
+      const sourceOwner = nestedOwner ?? child
+      const branchTree = sourceOwner.worktree?.branch === branch ? sourceOwner.worktree : undefined
+      const latestSource = store.get(sourceOwner.id)
+      const unsafeSnapshot = needsArchivedSnapshot(latestSource, branch)
+      if (unsafeSnapshot || (!handoff && branchTree && sourceTreeUnverified(branchTree)
+        && deliveryCleanupFor(latestSource, branch)?.archive?.sourceSha !== reviewedSha
+        && tracker.deferredHeads.get(branch) !== reviewedSha)) {
+        keepFrom(branch)
+        tracker.retryHeads.delete(branch)
+        tracker.needsReview.add(childId)
+        failedOutcome = { status: 'failed', sourceBranch: branch, message: unsafeSnapshot
+          ? `来源 ${branch} 需要恢复归档快照，保留待核对` : `无法核验来源 ${branch} 的槽位与分支版本，已保留来源` }
+        break
+      }
+      // P-2 下级来源使用自己的父任务登记恢复屏障。
       if (nestedOwner && nestedOwner.parentTaskId) {
         try {
           ports.recordIntegrationBarrier?.({
@@ -534,8 +567,7 @@ async function mergeChildToBaseExclusive(
         if (res.advanced) advanced = true
         slowNote ||= slowMergeNote(res)
         if (res.headSha && res.headSha !== lastHeadSha) {
-          // 目标基线在上次记录后被外部推进（当前 HEAD 与本次记录不符）时，先清空再登记，
-          // 绝不把外部推进认成自己推进过的目标基线
+          // 外部推进目标基线后重新登记本轮的自有目标。
           if (tracker.targetHead && tracker.targetHead !== lastHeadSha) tracker.ownTargets.clear()
           tracker.ownTargets.add(lastHeadSha)
           tracker.targetHead = lastHeadSha = res.headSha
@@ -581,7 +613,7 @@ async function mergeChildToBaseExclusive(
           tracker.pendingBranches.add(integrationBranch)
           tracker.settledBranches.delete(integrationBranch)
           tracker.settle(branch)
-          tracker.retryHeads.set(integrationBranch, await branchHead(leader.workdir, `refs/heads/${integrationBranch}`))
+          await saveAggregate(branch, reviewedSha)
           mergedBranches.set(branch, reviewedSha)
           note(
             leaderTaskId,
@@ -615,11 +647,7 @@ async function mergeChildToBaseExclusive(
         keepFrom(branch)
         tracker.conflictByBranch.set(branch, res.conflictFiles ?? [])
         tracker.retryHeads.set(branch, reviewedSha)
-        if (child.worktree && !earlyPooled && !terminalReclaimed) {
-          store.updateIf(childId, childOpExpected, {
-            worktree: { ...child.worktree, cleanupStatus: 'retained', cleanupReason: res.message }
-          })
-        }
+        markSourceRetained(store, child, childOpExpected, res.message)
         const filesLabel = res.conflictFiles?.length ? `（冲突文件：${res.conflictFiles.join('、')}）` : ''
         const msg = `单 #${seq} 应用到 ${baseBranch} 发生冲突${filesLabel}，工作区保持原样，分支 ${branch} 已保留${tracker.deliverySha ? `，可在隔离工作树基于交付快照 ${tracker.deliverySha} 解决冲突` : ''}`
         noteConflict(branch, msg)
@@ -641,7 +669,7 @@ async function mergeChildToBaseExclusive(
         tracker.pendingBranches.add(integrationBranch)
         tracker.settledBranches.delete(integrationBranch)
         tracker.settle(branch)
-        tracker.retryHeads.set(integrationBranch, await branchHead(leader.workdir, `refs/heads/${integrationBranch}`))
+        await saveAggregate(branch, reviewedSha)
         mergedBranches.set(branch, reviewedSha)
         const msg = `单 #${seq} 无法直接合入 ${baseBranch}（${res.message}），已安全降级保存到集成分支 ${integrationBranch}`
         note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
@@ -656,51 +684,45 @@ async function mergeChildToBaseExclusive(
       break
     }
 
-    const allBranchesHandled = !conflictOutcome && !failedOutcome
+    let allBranchesHandled = !conflictOutcome && !failedOutcome
+    if (allBranchesHandled && preservedWorkspace && !mergedBranches.size) {
+      return confirmedWorkspace
+        ? { status: 'no_changes', targetBranch: baseBranch, message: `单 #${seq} 已核对的交付来源保留在待合入记录中` }
+        : { status: 'already_merged', targetBranch: baseBranch, ...(lastHeadSha ? { headSha: lastHeadSha } : {}), message: `单 #${seq} 的改动已在 ${baseBranch} 工作区应用（未提交），来源保留` }
+    }
 
-    // 全部源分支已安全落入目标分支或降级集成分支后，回收 worktree 并清理已合并的子单分支
     if (allBranchesHandled) {
-      if (fallbackDirtyTriggered) tracker.aggregatedChildIds.add(childId)
-      let treeTransferred = false
-      let cleanupOk = true
-      if (!handoff && childOwnsItsWorktree(leader, child) && !earlyPooled && !terminalReclaimed) {
-        const reclaimed = await returnWorktree({ path: child.workdir, ownerTaskId: child.id, generationId: child.worktree?.generationId }, ports)
-        if (!isActive()) return { status: 'failed', message: '领队运行已失效' }
-        treeTransferred = isWorktreeTransferred(reclaimed)
-        if (!treeTransferred && child.worktree) {
-          store.updateIf(childId, childOpExpected, {
-            worktree: {
-              ...withCleanupResult(child.worktree, reclaimed),
-              ...(mergedBranches.size > 0 && !fallbackDirtyTriggered ? { mergedIntoBranch: baseBranch, mergedAt: Date.now() } : {})
-            }
-          })
-          if (!reclaimed.ok && (reclaimed.status === 'failed' || reclaimed.residue?.length)) cleanupOk = false
-        }
-      } else if (child.worktree && mergedBranches.size > 0 && !fallbackDirtyTriggered) {
-        store.updateIf(childId, childOpExpected, {
-          worktree: {
-            ...child.worktree,
-            mergedIntoBranch: baseBranch,
-            mergedAt: Date.now()
-          }
-        })
-      }
-
-      if (cleanupOk && !handoff) {
+      const root = !handoff && mergedBranches.size ? await resolveRepositoryRoot(leader.workdir) : null
+      if (root) {
         for (const [mergedBr, reviewedSha] of mergedBranches) {
           if (mergedBr === baseBranch || mergedBr === integrationBranch) continue
-          const deleted = await deleteBranchIfAt(leader.workdir, mergedBr, reviewedSha) === 'deleted'
-          if (!deleted && child.worktree && !earlyPooled && !terminalReclaimed && !treeTransferred) {
-            await markWorktreeCleanup(child.workdir, 'retained', `branch ${mergedBr} could not be deleted`)
+          const owner: Task = sourceOwners.get(mergedBr) ?? child
+          if (preservedWorkspace && owner === child && child.worktree?.branch === mergedBr) continue
+          const ctx = cleanupContext(ports, owner, owner === child ? leaderTaskId : owner.parentTaskId!, operation.token, isActive)
+          const cleanup = await cleanupMergedSource(ports, ctx, root, mergedBr, reviewedSha)
+          if (!isActive()) return { status: 'failed', message: '领队运行已失效' }
+          if (cleanup.moved || cleanup.uncertain) {
+            const message = `来源 ${mergedBr} 需重新核对（${cleanup.uncertain || '分支已推进'}），已保留现场`
+            tracker.settledBranches.delete(mergedBr)
+            tracker.pendingBranches.add(mergedBr)
+            tracker.deferReasons.set(mergedBr, message)
+            tracker.fallbackDirtyChildIds.add(childId)
+            tracker.needsReview.add(childId)
+            allBranchesHandled = false
+            failedOutcome = { status: 'fallback_dirty', targetBranch: baseBranch, fallbackBranch: mergedBr, sourceBranch: mergedBr, message }
           }
         }
       }
 
-      if (!fallbackDirtyTriggered) {
+      if (allBranchesHandled && fallbackDirtyTriggered) tracker.aggregatedChildIds.add(childId)
+      if (allBranchesHandled && !fallbackDirtyTriggered) {
+        if (!preservedWorkspace && mergedBranches.has(ownBranch)) {
+          markSourceMerged(cleanupContext(ports, child, leaderTaskId, operation.token, isActive), baseBranch)
+        }
         tracker.fallbackDirtyChildIds.delete(childId)
-        tracker.mergedChildIds.add(childId)
+        if (!confirmedWorkspace) tracker.mergedChildIds.add(childId)
         if (advanced) tracker.advancedChildIds.add(childId)
-        if (advanced) {
+        if (advanced && !confirmedWorkspace) {
           note(
             leaderTaskId,
             `✅ 单 #${seq} 已应用到 ${baseBranch} 工作区，未提交${slowNote}`,
@@ -714,8 +736,16 @@ async function mergeChildToBaseExclusive(
       store.updateIf(childId, childOpExpected, { deliveryHandoff: { ...handoff, state: 'merged', reason: undefined } })
     }
     const handoffNeedsCheck = !!handoff && (!allBranchesHandled || fallbackDirtyTriggered || mergedBranches.size === 0)
-    // 实时刷新领队 integration 元数据，UI 横幅与上下文立即可见
-    const liveIntegration = carryPendingIntegration(store.get(leaderTaskId)?.integration, buildAutoMergeIntegrationInfo(tracker), tracker)
+    const prevInteg = store.get(leaderTaskId)?.integration
+    if (prevInteg) {
+      for (const br of [...tracker.pendingBranches]) {
+        if (!tracker.confirmed.has(br) && !candidateBranches.includes(br)
+          && await hasValidWorkspaceProof(leader.workdir, prevInteg, br, baseBranch, lastHeadSha, deliveryOwner(store.list(), leaderTaskId, br), store)) {
+          clearTrackerPending(tracker, br)
+        }
+      }
+    }
+    const liveIntegration = carryPendingIntegration(prevInteg, buildAutoMergeIntegrationInfo(tracker), tracker)
     if (liveIntegration) {
       store.updateIf(leaderTaskId, leaderOpExpected, { integration: liveIntegration, ...(handoffNeedsCheck ? { deliveryIntegrationNeedsReview: true } : {}) })
       pushTask(leaderTaskId)
@@ -750,7 +780,6 @@ async function mergeChildToBaseExclusive(
   }
 }
 
-/** 重试把降级留在集成分支 agentdeck/task-<id> 的改动合回主分支（若主工作区此时已干净） */
 export async function retryPendingIntegrationBranchToBase(
   ports: AutoMergeHostPorts,
   tracker: RunBaseMergeTracker,
@@ -766,13 +795,13 @@ export async function retryPendingIntegrationBranchToBase(
     const { leaderTaskId, expectedLeader } = input
     const isActive = () => input.isActive() && !relayHold(store.list(), leaderTaskId)
     const integrationBranch = `agentdeck/task-${leaderTaskId}`
-    if (!tracker.pendingBranches.has(integrationBranch) || !tracker.baseBranch) return false
+    if (!tracker.pendingBranches.has(integrationBranch) || !tracker.baseBranch || tracker.incomplete.has(integrationBranch)) return false
     if (!isActive()) return false
     const leader = store.get(leaderTaskId)
     if (!leader?.workdir) return false
     return withRepoWriteLock(leader.workdir, async () => {
       markStarted()
-      // 转接交付降级后要先人工核对，不自动重试：判断放在取得仓库锁之后、领取租约之前，排队路径同样受约束
+      // 排队重试也要等待转接交付完成核对。
       if (store.get(leaderTaskId)?.deliveryIntegrationNeedsReview) return false
       if (!isActive() || store.get(leaderTaskId)?.workdir !== leader.workdir) return false
       if (!(await branchExists(leader.workdir, integrationBranch))) {
@@ -787,7 +816,7 @@ export async function retryPendingIntegrationBranchToBase(
       const operation = store.claimGitOperation([{ id: leaderTaskId, expected: leaderClaimExpected }])
       if (!operation) return false
       try {
-        // P-2 集成分支收尾重试前幂等强化所有已聚合子单的 integration_started 屏障（写失败不拒合入）
+        if (needsArchivedSnapshot(store.get(leaderTaskId), integrationBranch)) return false
         for (const cid of tracker.aggregatedChildIds) {
           const aggChild = store.get(cid)
           if (aggChild) {
@@ -795,6 +824,11 @@ export async function retryPendingIntegrationBranchToBase(
           }
         }
         const reviewedSha = await branchHead(leader.workdir, `refs/heads/${integrationBranch}`)
+        const bound = tracker.aggregate?.head ?? tracker.retryHeads.get(integrationBranch)
+        if ((bound && reviewedSha !== bound) || tracker.revokedConfirmations.has(integrationBranch)) return false
+        const proof = workspaceDelivery(store.get(leaderTaskId)?.integration, integrationBranch)
+        if (proof && proof.targetBranch === tracker.baseBranch && proof.sourceSha === reviewedSha
+          && proof.targetSha === await branchHead(leader.workdir, tracker.baseBranch)) return false
         const res = await mergeBranchIntoWorkdir(leader.workdir, integrationBranch, {
           expectedBranch: tracker.baseBranch,
           expectedSourceSha: reviewedSha,
@@ -807,13 +841,25 @@ export async function retryPendingIntegrationBranchToBase(
         }
         if (res.deliverySha) tracker.deliverySha = res.deliverySha
         tracker.settle(integrationBranch)
+        const separatelyHandled = new Set([...tracker.confirmed.values(), ...tracker.revokedConfirmations.values()].map(confirmation => confirmation.childId))
         for (const cid of tracker.aggregatedChildIds) {
-          tracker.mergedChildIds.add(cid)
+          if (!separatelyHandled.has(cid)) tracker.mergedChildIds.add(cid)
           tracker.advancedChildIds.add(cid)
           tracker.fallbackDirtyChildIds.delete(cid)
         }
         tracker.aggregatedChildIds.clear()
-        await deleteBranchIfAt(leader.workdir, integrationBranch, reviewedSha)
+        const root = await resolveRepositoryRoot(leader.workdir)
+        if (root) {
+          const ctx = cleanupContext(ports, leader, leaderTaskId, operation.token, isActive)
+          const cleanup = await cleanupMergedSource(ports, ctx, root, integrationBranch, reviewedSha)
+          if (cleanup.moved || cleanup.uncertain) {
+            const message = cleanup.uncertain || '来源分支已推进，需重新核对'
+            tracker.settledBranches.delete(integrationBranch)
+            tracker.pendingBranches.add(integrationBranch)
+            tracker.deferReasons.set(integrationBranch, message)
+            tracker.incomplete.set(integrationBranch, { sourceSha: reviewedSha, outcome: { status: 'fallback_dirty', message } })
+          }
+        }
         note(leaderTaskId, `✅ 主工作区已干净，降级集成分支 ${integrationBranch} 已收尾合入 ${tracker.baseBranch}`, expectedLeader)
         return true
       } finally {
@@ -845,6 +891,27 @@ export async function mergeTaskIntegrationToBase(
   })
 }
 
+async function hasValidWorkspaceProof(
+  repoDir: string, integration: IntegrationInfo, branch: string, targetBranch: string, targetSha: string,
+  ownerChild: Task | undefined, store: Pick<TaskStore, 'get'>
+): Promise<boolean> {
+  const proof = workspaceDelivery(integration, branch)
+  if (!proof || !proof.sourceSha || !proof.snapshotSha || !proof.baseSha || !proof.targetSha) return false
+  if (proof.targetBranch !== targetBranch || proof.targetSha !== targetSha) return false
+  if (ownerChild && (ownerChild.status !== 'done' || isRejectedDelivery(ownerChild) || Boolean(ownerChild.worktree?.mergedIntoBranch))) return false
+  if (proof.decision) {
+    const { leaderTaskId, leaderRunId, childTaskId, childRunId } = proof.decision
+    const leader = store.get(leaderTaskId)
+    const child = store.get(childTaskId)
+    if (!leader || leader.runId !== leaderRunId || leader.deliveryTransferToTaskId || integration.runId !== leaderRunId
+      || !child || child.runId !== childRunId || child.status !== 'done' || child.parentTaskId !== leaderTaskId
+      || effectiveDelegateOwner(child) !== leaderRunId || child.deliveryHandoff || child.deliveryTransferToTaskId
+      || child.deliveryReview?.verdict !== 'pass' || child.deliveryReview.reviewerRunId !== leaderRunId
+      || child.deliveryReview.childRunId !== childRunId) return false
+  }
+  return (await branchHead(repoDir, `refs/heads/${branch}`)) === proof.sourceSha
+}
+
 async function mergeTaskIntegrationToBaseLocked(
   ports: AutoMergeHostPorts,
   taskId: string,
@@ -859,26 +926,15 @@ async function mergeTaskIntegrationToBaseLocked(
   if (task.deliveryIntegrationNeedsReview && (options.auto || !options.expectedSourceSha || !options.expectedTargetSha)) {
     return { ok: false, error: '转接的集成分支需要重新核对源提交和目标提交' }
   }
-  if (task.status === 'running' || task.status === 'queued') {
-    return { ok: false, error: '任务仍在执行或排队中，请等待结束后再合并' }
-  }
-  if (task.gitOperation) {
-    return { ok: false, error: '当前有其他 Git 操作正在进行，请稍后重试' }
-  }
+  if (task.status === 'running' || task.status === 'queued') return { ok: false, error: '任务仍在执行或排队中，请等待结束后再合并' }
+  if (task.gitOperation) return { ok: false, error: '当前有其他 Git 操作正在进行，请稍后重试' }
   const integration = task.integration
   if (!integration) return { ok: false, stale: options.expectedSourceSha !== undefined, error: '该任务没有可合并的集成分支记录' }
-  if (integration.mode === 'dismissed') {
-    return { ok: false, error: '该任务的集成分支已标记为弃用 / 已人工同步，无需再次合入' }
-  }
-  if (
-    integration.mode === 'merged_to_base'
-    && !isLegacyMislabeledIntegrationBranch(integration)
-    && !integration.pendingBranches?.length
-  ) {
+  if (integration.mode === 'dismissed') return { ok: false, error: '该任务的集成分支已标记为弃用 / 已人工同步，无需再次合入' }
+  if (integration.mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(integration) && !integration.pendingBranches?.length) {
     return { ok: false, error: '该任务的改动已应用到当前分支工作区，无需再次应用' }
   }
-  if ((options.expectedSourceBranch !== undefined || options.expectedTargetBranch !== undefined)
-    && (!options.expectedSourceSha || !options.expectedTargetSha)) {
+  if ((options.expectedSourceBranch !== undefined || options.expectedTargetBranch !== undefined) && (!options.expectedSourceSha || !options.expectedTargetSha)) {
     return { ok: false, stale: true, error: '审查合入需要源和目标的完整提交，请刷新后重试' }
   }
 
@@ -893,9 +949,7 @@ async function mergeTaskIntegrationToBaseLocked(
     : (integration.branch && isIntegrationBranch(integration.branch) ? [integration.branch] : [])
   let sourceBranches: string[] = []
   for (const b of rawSources) {
-    if (b && !sourceBranches.includes(b) && (await branchExists(repoDir, b))) {
-      sourceBranches.push(b)
-    }
+    if (b && !sourceBranches.includes(b) && (await branchExists(repoDir, b))) sourceBranches.push(b)
   }
   if (sourceBranches.length && rawSources.some(source => !sourceBranches.includes(source))) {
     return { ok: false, stale: true, error: '部分待交付来源已丢失，请核对任务分支后重试' }
@@ -904,23 +958,6 @@ async function mergeTaskIntegrationToBaseLocked(
     return { ok: false, error: '没有找到可合并的待合入分支（可能已合并或分支已删除）', ...(options.expectedSourceSha !== undefined ? { stale: true } : {}) }
   }
   let deferredSources: string[] = []
-  const autoOwners = new Map<string, Task>()
-  if (options.auto) {
-    const eligible: string[] = []
-    for (const source of sourceBranches) {
-      const head = integration.retryHeads?.[source]
-      // 正在返工、已取消或已退回的来源不自动合入
-      const owner = deliveryOwner(store.list(), taskId, source)
-      if (owner && (owner.status !== 'done' || owner.gitOperation || isRejectedDelivery(owner))) continue
-      if (head && options.auto.branches.includes(source) && await branchHead(repoDir, `refs/heads/${source}`) === head) {
-        eligible.push(source)
-        if (owner) autoOwners.set(owner.id, owner)
-      }
-    }
-    if (!eligible.length) return { ok: false, error: '没有可自动重试的来源' }
-    deferredSources = sourceBranches.filter(source => !eligible.includes(source))
-    sourceBranches = eligible
-  }
   if (options.expectedSourceSha !== undefined) {
     const matches: string[] = []
     for (const source of sourceBranches) {
@@ -951,16 +988,36 @@ async function mergeTaskIntegrationToBaseLocked(
   if (isIntegrationBranch(targetBranch)) {
     return { ok: false, error: `主仓库当前检出的是集成分支 ${targetBranch}，请先切换回目标分支（如 main）再合并` }
   }
+  const sourceOwners = new Map<string, Task>()
+  const unverifiedOwners = new Set<string>()
+  const tasks = store.list()
+  for (const source of sourceBranches) {
+    const owners = tasks.filter(candidate => candidate.worktree?.branch === source && candidate.worktree.ownerTaskId === candidate.id)
+    const continued = !options.auto && options.expectedSourceSha && options.expectedTargetSha
+      && continuedIntegration(owners[0], task, source) && owners[0].integration?.targetBranch === targetBranch
+    const owner = continued ? owners[0] : deliveryOwner(tasks, taskId, source)
+    if (owners.length > 1 || (owners.length && !owner && owners[0].id !== taskId)) unverifiedOwners.add(source)
+    else if (owner) sourceOwners.set(source, owner)
+  }
+  if (options.auto) {
+    const probedHead = await branchHead(repoDir, targetBranch)
+    const eligible: string[] = []
+    for (const source of sourceBranches) {
+      const head = integration.retryHeads?.[source]
+      const owner = sourceOwners.get(source)
+      if (unverifiedOwners.has(source) || needsArchivedSnapshot(owner ?? task, source)
+        || (owner && (owner.status !== 'done' || owner.gitOperation || isRejectedDelivery(owner)))) continue
+      if (await hasValidWorkspaceProof(repoDir, integration, source, targetBranch, probedHead, owner, store)) continue
+      if (head && options.auto.branches.includes(source) && await branchHead(repoDir, `refs/heads/${source}`) === head) eligible.push(source)
+    }
+    if (!eligible.length) return { ok: false, error: '没有可自动重试的来源' }
+    deferredSources = sourceBranches.filter(source => !eligible.includes(source))
+    sourceBranches = eligible
+  }
 
   const expected: TaskExpectation = {
-    status: task.status,
-    runId: task.runId,
-    executionOwner: task.executionOwner,
-    attempt: task.attempt,
-    startedAt: task.startedAt,
-    phaseIndex: task.phaseIndex,
-    workdir: task.workdir,
-    workVersion: task.workVersion,
+    status: task.status, runId: task.runId, executionOwner: task.executionOwner, attempt: task.attempt,
+    startedAt: task.startedAt, phaseIndex: task.phaseIndex, workdir: task.workdir, workVersion: task.workVersion,
     deliveryTransferToTaskId: task.deliveryTransferToTaskId
   }
   const integrationBefore = JSON.stringify(integration)
@@ -971,62 +1028,91 @@ async function mergeTaskIntegrationToBaseLocked(
     || JSON.stringify(currentTask.worktree) !== worktreeBefore) {
     return { ok: false, stale: options.expectedSourceSha !== undefined, error: '任务集成信息或仓库已变化，请刷新后重试' }
   }
-  const operation = store.claimGitOperation([{ id: taskId, expected },
-    ...[...autoOwners.values()].map(owner => ({ id: owner.id, expected: childIdentityOf(owner) }))])
+  const selectedOwners = [...new Set(sourceBranches.map(branch => sourceOwners.get(branch)))].flatMap(owner => {
+    return owner && !owner.gitOperation && owner.status !== 'running' && owner.status !== 'queued'
+      ? [{ id: owner.id, expected: childIdentityOf(owner) }] : []
+  })
+  const operation = store.claimGitOperation([{ id: taskId, expected }, ...selectedOwners])
   if (!operation) return { ok: false, error: '任务状态已变化或正被其他 Git 操作占用，请重试' }
 
   const opExpected: TaskExpectation = { ...expected, gitOperationToken: operation.token }
-  const succeeded: string[] = []
-  const remaining: string[] = []
-  let mergedCount = 0
-  let failDirty = false
-  let failConflict = false
+  const succeeded: string[] = [], remaining: string[] = [], preservedApplied: string[] = [], attemptedMerge = new Set<string>()
+  const unretryable = new Set<string>()
+  const pickPendingRetry = (branches: readonly string[]) => pickRetryHeads(
+    targetBranch === integration.targetBranch ? integration.retryHeads : undefined,
+    branches.filter(branch => !unretryable.has(branch))
+  )
+  let mergedCount = 0, failDirty = false, failConflict = false, failStale = false, failAbortFailed = false, failKeptConflict = false
   let failConflictFiles: string[] | undefined
-  let failStale = false
-  let failAbortFailed = false
-  let failKeptConflict = false
-  /** 各失败分支的原因（逐分支留痕，聚合为最终错误信息） */
   const failureReasons: string[] = []
-  let finalHead = ''
-  let deliverySha = ''
-  /** 人工成功应用领队集成分支时的提交，用于把确认随之落地的隔离转接交付销账 */
-  let appliedIntegrationHead = ''
-  let integratedTreeToReset: { path: string; generationId?: string } | null = null
+  let finalHead = '', deliverySha = '', appliedIntegrationHead = ''
+  let releasedIntegrationTree: WorktreeInfo | undefined
+  let detachedPeers: string[] = []
   let earlyFailureResult: TaskMergeToBaseExtendedResult | null = null
 
   try {
     const headBefore = await branchHead(repoDir, targetBranch)
     for (let i = 0; i < sourceBranches.length; i++) {
       const src = sourceBranches[i]
-      const ownerChild = deliveryOwner(store.list(), taskId, src)
-      const sourceTree = task.worktree?.branch === src ? task.worktree : ownerChild?.worktree
-      if (sourceTree && fs.existsSync(sourceTree.path) && !worktreeInPool(repoDir, sourceTree.path)) {
+      const ownerChild = sourceOwners.get(src)
+      if (await hasValidWorkspaceProof(repoDir, integration, src, targetBranch, headBefore, ownerChild, store)) {
+        if ((options.expectedTargetSha !== undefined && headBefore !== options.expectedTargetSha)
+          || (options.expectedSourceSha !== undefined && (await branchHead(repoDir, `refs/heads/${src}`)) !== options.expectedSourceSha)) {
+          failStale = true
+          failureReasons.push(`${src}：审查的源分支或目标分支已变化，请刷新后重试`)
+          remaining.push(...sourceBranches.slice(i), ...deferredSources)
+          break
+        }
+        preservedApplied.push(src)
+        if (!deferredSources.includes(src)) deferredSources.push(src)
+        continue
+      }
+      attemptedMerge.add(src)
+      const sourceOwner = ownerChild ?? task
+      const continued = ownerChild && task.continuesFrom === ownerChild.id
+      const sourceTree = sourceOwner.worktree?.branch === src ? sourceOwner.worktree : undefined
+      const sourceActive = () => {
+        const current = store.get(sourceOwner.id)
+        return !!current && current.parentTaskId === sourceOwner.parentTaskId
+          && (!continued || (continuedIntegration(current, store.get(taskId), src, operation.token)
+            && !ports.hasPendingRetry?.(taskId) && !ports.hasPendingRetry?.(current.id)))
+          && effectiveDelegateOwner(current) === effectiveDelegateOwner(sourceOwner)
+          && store.matches(sourceOwner.id, { ...childIdentityOf(sourceOwner), gitOperationToken: operation.token })
+          && (!sourceTree || sameSourceTree(current.worktree, sourceTree))
+          && store.get(taskId)?.gitOperation?.token === operation.token
+      }
+      const unsafeSnapshot = needsArchivedSnapshot(store.get(sourceOwner.id), src)
+      if (unverifiedOwners.has(src) || !sourceActive() || unsafeSnapshot) {
+        failDirty = true
+        if (unverifiedOwners.has(src) || unsafeSnapshot) unretryable.add(src)
+        failureReasons.push(unsafeSnapshot
+          ? `来源 ${src} 需要恢复归档快照，保留待核对` : `来源 ${src} 仍由其他任务占用或归属已变化`)
+        remaining.push(src, ...deferredSources)
+        continue
+      }
+      const attached = sourceTree && originalTreeState(sourceTree) === 'attached'
+      if (sourceTree?.path && (attached || (!managedSourcePath(sourceTree) && !sameWorktreePath(sourceTree.path, repoDir) && fs.existsSync(sourceTree.path)))) {
         const shared = store.list().some(holder => holder.id !== taskId && holder.id !== sourceTree.ownerTaskId
           && (holder.status === 'running' || holder.status === 'queued' || holder.gitOperation || holder.status === 'cancelled')
           && sameWorktreePath(holder.worktree?.path || holder.workdir, sourceTree.path))
-        const status = await runGit(sourceTree.path, ['status', '--porcelain', '--untracked-files=all'], 30000)
+        const status = await sourceTreeStatus(sourceTree)
         if (shared || !status.ok || status.stdout.trim()) {
-          // 兜底落盘：残留改动多来自队员装依赖后 git add 被字面排除路径 exit 1 拒绝、成果滞留现场，
-          // 之后每次合入都报「来源工作树尚有未保存改动」且重试永远失败。树未被其他任务占用、
-          // 所有者已终态（done/failed；cancelled 现场保持人工处置，绝不自动落盘）、归属核对一致
-          // 时，先把现场提交到来源分支再继续合入；commitAllDetailed 内部还会复核归属与代际，
-          // 失败带具体原因并保留现场。审查合入（expectedSourceSha）只应用用户看过的提交，绝不自动落盘。
-          const ownerTask = sourceTree.ownerTaskId ? store.get(sourceTree.ownerTaskId) : undefined
-          const canAutoCommit = !shared && status.ok && !!status.stdout.trim()
-            && (ownerTask?.status === 'done' || ownerTask?.status === 'failed')
-            && !ownerTask?.gitOperation
+          // 手动重试可为仍持租约的终态所有者落盘，再读取新分支头。审查合入只应用已核对的提交。
+          const canAutoCommit = attached && !shared && status.ok && !!status.stdout.trim()
+            && sourceTree.ownerTaskId === sourceOwner.id && sourceActive()
+            && (sourceOwner.status === 'done' || sourceOwner.status === 'failed')
+            && !sourceOwner.deliveryHandoff && !sourceOwner.deliveryTransferToTaskId && !sourceTree.manualKeep
+            && !ports.hasPendingRetry?.(sourceOwner.id) && !needsArchivedSnapshot(store.get(sourceOwner.id), src)
             && options.expectedSourceSha === undefined
             && !options.auto
-            && (await worktreeOwnerTaskId(sourceTree.path)) === sourceTree.ownerTaskId
           if (canAutoCommit) {
-            const landed = await commitAllDetailed(sourceTree.path, sourceTree.ownerTaskId, sourceTree)
+            const landed = await commitOriginalTree(sourceTree, sourceOwner.id)
             if (landed.failed) {
               failDirty = true
               failureReasons.push(`来源 ${src} 落盘失败：${landed.reason}（现场已保留）`)
               remaining.push(src, ...deferredSources)
               continue
             }
-            // 落盘成功：下方 reviewedSha 会重新读取分支头，按新提交继续合入
           } else {
             failDirty = true
             failureReasons.push(shared
@@ -1040,22 +1126,21 @@ async function mergeTaskIntegrationToBaseLocked(
         }
       }
       const reviewedSha = options.expectedSourceSha ?? (options.auto && integration.retryHeads?.[src]) ?? await branchHead(repoDir, `refs/heads/${src}`)
-      // P-2 手动应用已有集成记录前写正向恢复屏障：覆盖直接来源分支的 ownerChild 与集成分支下可识别子单；
-      // 非受保护通道直接旁路，屏障写失败打污点且绝不阻断合入。
+      if (sourceTree && sourceTreeUnverified(sourceTree)
+        && options.expectedSourceSha !== reviewedSha && integration.retryHeads?.[src] !== reviewedSha
+        && deliveryCleanupFor(store.get(sourceOwner.id), src)?.archive?.sourceSha !== reviewedSha) {
+        failDirty = true
+        unretryable.add(src)
+        failureReasons.push(`无法核验来源 ${src} 的槽位与分支版本，已保留来源`)
+        remaining.push(src, ...deferredSources)
+        continue
+      }
       if (ownerChild) {
-        try {
-          ports.recordIntegrationBarrier?.({
-            leaderTaskId: ownerChild.parentTaskId || taskId,
-            child: ownerChild,
-            childRunId: ownerChild.runId
-          })
-        } catch {}
+        try { ports.recordIntegrationBarrier?.({ leaderTaskId: ownerChild.parentTaskId || taskId, child: ownerChild, childRunId: ownerChild.runId }) } catch {}
       } else if (isIntegrationBranch(src)) {
         const srcRef = reviewedSha || `refs/heads/${src}`
         for (const directChild of store.list()) {
           if (directChild.parentTaskId !== taskId || !directChild.dispatchId) continue
-          // 只给能确认在该集成分支里的成员写屏障（worktree.mergedIntoBranch === src，或子分支确有提交且是 src 的祖先）；
-          // 不能确认的不写（已聚合的成员在聚合阶段已写过屏障），绝不误伤集成分支外的兄弟子单。
           let confirmedInSrc = directChild.worktree?.mergedIntoBranch === src
           if (!confirmedInSrc && directChild.worktree?.branch) {
             try {
@@ -1077,10 +1162,6 @@ async function mergeTaskIntegrationToBaseLocked(
           } catch {}
         }
       }
-      const deleteSourceBranch = async () => {
-        const outcome = await deleteBranchIfAt(repoDir, src, reviewedSha)
-        if (outcome === 'moved' && !deferredSources.includes(src)) deferredSources.push(src)
-      }
       const res = await mergeBranchIntoWorkdir(repoDir, src, {
         expectedBranch: targetBranch,
         expectedSourceSha: reviewedSha,
@@ -1097,49 +1178,25 @@ async function mergeTaskIntegrationToBaseLocked(
         if (options.expectedSourceSha !== undefined) {
           const currentSource = await branchHead(repoDir, `refs/heads/${src}`)
           if (currentSource && currentSource !== options.expectedSourceSha) {
-            deferredSources.push(src)
+            if (!deferredSources.includes(src)) deferredSources.push(src)
+            unretryable.add(src)
             continue
           }
         }
-        // 若该集成分支正被任务的托管集成 worktree 检出，先释放并回收托管目录再删分支
-        if (
-          task.worktree?.branch === src
-          && task.worktree.path
-          && !sameWorktreePath(task.worktree.path, repoDir)
-        ) {
-          const reclaimed = await returnWorktree({ ...task.worktree, ownerTaskId: task.worktree.ownerTaskId || task.id }, ports).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
-          if (reclaimed.ok) {
-            integratedTreeToReset = { path: task.worktree.path, generationId: task.worktree.generationId }
-            await deleteSourceBranch()
-          } else {
-            failDirty = true
-            failureReasons.push(`来源工作树回收失败（${reclaimed.reason || reclaimed.status}），分支与现场已保留`)
-            remaining.push(...sourceBranches.slice(i), ...deferredSources)
-            break
-          }
-        } else {
-          // 若 src 是冲突保留的子单工作分支且其 worktree 尚未归池/回收，先回收目录再删分支（避免 git 拒绝删检出中的分支）
-          if (
-            ownerChild?.worktree?.path
-            && !sameWorktreePath(ownerChild.worktree.path, repoDir)
-            && !worktreeInPool(repoDir, ownerChild.worktree.path)
-            && fs.existsSync(ownerChild.worktree.path)
-          ) {
-            const childReclaimed = await returnWorktree({ ...ownerChild.worktree, ownerTaskId: ownerChild.worktree.ownerTaskId || ownerChild.id }, ports).catch((error) => ({ ok: false as const, status: 'failed' as const, reason: error instanceof Error ? error.message : String(error) }))
-            if (!childReclaimed.ok) {
-              failDirty = true
-              failureReasons.push(`子单来源工作树回收失败（${childReclaimed.reason || childReclaimed.status}），分支与现场已保留`)
-              remaining.push(...sourceBranches.slice(i), ...deferredSources)
-              break
-            }
-          }
-          await deleteSourceBranch()
-          if (ownerChild?.worktree && !deferredSources.includes(src)) {
-            store.updateIf(ownerChild.id, { ...childIdentityOf(ownerChild), ...(autoOwners.has(ownerChild.id) ? { gitOperationToken: operation.token } : {}) }, {
-              worktree: { ...ownerChild.worktree, mergedIntoBranch: targetBranch, mergedAt: Date.now() }
-            })
-          }
+        const ctx = cleanupContext(ports, sourceOwner, continued ? taskId : ownerChild?.parentTaskId ?? taskId, operation.token, sourceActive)
+        const cleanup = await cleanupMergedSource(ports, ctx, repoDir, src, reviewedSha)
+        if ((continued || sourceOwner.id === taskId) && sourceTree && cleanup.released?.ok) releasedIntegrationTree = sourceTree
+        if (cleanup.uncertain) {
+          failDirty = true
+          unretryable.add(src)
+          failureReasons.push(`来源工作树回收失败（${cleanup.uncertain}），分支与现场已保留`)
+          remaining.push(...sourceBranches.slice(i), ...deferredSources)
+          break
         }
+        if (cleanup.moved) {
+          if (!deferredSources.includes(src)) deferredSources.push(src)
+          unretryable.add(src)
+        } else if (ownerChild && !continued) markSourceMerged(ctx, targetBranch)
       } else {
         failDirty = failDirty || res.dirty === true
         failConflict = failConflict || res.conflict === true
@@ -1148,144 +1205,94 @@ async function mergeTaskIntegrationToBaseLocked(
         failAbortFailed = res.abortFailed === true
         failKeptConflict = failKeptConflict || res.keptConflict === true
         failureReasons.push(`${src}：${res.message}`)
-        // 只与本来源重叠的本地改动不影响其余来源，整体状态不允许应用时才停止整批
         if (failStale || failAbortFailed || res.incomplete || (res.dirty && !res.overlapFiles?.length) || res.keptConflict) {
-          // stale / abortFailed / 目标工作区脏 / 冲突内容已写入现场（keep-conflict-for-agent）：
-          // 立即停止整批——要么审查信息已过期必须刷新，要么目标工作区状态会阻断或污染后续所有分支的合入
           remaining.push(...sourceBranches.slice(i), ...deferredSources)
           break
         }
-        // 冲突/来源侧失败只影响本分支：现场已保留，继续尝试其余互不依赖的待合入分支
         remaining.push(src, ...deferredSources)
         continue
       }
     }
 
-    // 人工成功应用领队集成分支后，把确认随之落地的隔离转接交付销账为 merged，不再挡下一次接力；
-    // sourceHead 无法确认为已应用提交祖先的保持 quarantined，继续人工核对
+    // 只销账已确认是集成提交祖先的隔离转接交付。
     if (appliedIntegrationHead) {
       for (const child of store.list()) {
         const handoff = child.deliveryHandoff
         if (!handoff || handoff.ownerTaskId !== taskId || handoff.state !== 'quarantined' || !handoff.sourceHead || child.gitOperation) continue
         let confirmed = false
         try { confirmed = await isBranchAncestor(repoDir, handoff.sourceHead, appliedIntegrationHead) } catch {}
-        if (!confirmed) continue
-        store.updateIf(child.id, { status: child.status, runId: child.runId }, {
-          deliveryHandoff: { ...handoff, state: 'merged', reason: undefined }
-        })
+        if (confirmed) store.updateIf(child.id, { status: child.status, runId: child.runId }, { deliveryHandoff: { ...handoff, state: 'merged', reason: undefined } })
       }
+    }
+
+    const keptWorkspaceApplied = async (branches: readonly string[], retryHeads?: Record<string, string>) => {
+      if (targetBranch !== integration.targetBranch) return {}
+      const valid: string[] = []
+      for (const br of branches) {
+        if (attemptedMerge.has(br)) continue
+        if (await hasValidWorkspaceProof(repoDir, integration, br, targetBranch, headBefore, deliveryOwner(store.list(), taskId, br), store)) valid.push(br)
+      }
+      return pickWorkspaceApplied(integration.workspaceApplied, valid, targetBranch, retryHeads)
     }
 
     const failError = failureReasons.join('；')
     if (remaining.length > 0) {
-      if (failStale && !succeeded.length) {
-        return { ok: false, stale: true, targetBranch, error: failError }
-      }
-      const uniqueRemaining = [...new Set(remaining)]
+      if (failStale && !succeeded.length) return { ok: false, stale: true, targetBranch, error: failError }
+      const uniqueRemaining = [...new Set([...remaining, ...deferredSources])]
       const mode: IntegrationInfo['mode'] = failConflict ? 'fallback_conflict' : failDirty ? 'fallback_dirty' : 'failed'
       const partialNote = succeeded.length > 0 ? `已合入 ${succeeded.join('、')} 到 ${targetBranch}；` : ''
       const noteText = `${partialNote}合并到 ${targetBranch} 失败：${failError}（剩余分支 ${uniqueRemaining.join('、')} 已保留）`
+      const nextRetry = pickPendingRetry(uniqueRemaining)
+      const nextApplied = await keptWorkspaceApplied(uniqueRemaining, nextRetry.retryHeads)
       if (!options.auto || succeeded.length) store.updateIf(taskId, opExpected, {
         integration: {
-          branch: uniqueRemaining[0],
-          targetBranch,
-          mode,
-          pendingBranches: uniqueRemaining,
-          // 目标与原记录不同时旧 retryHeads 不随迁，避免剩余来源在新目标被按旧 SHA 自动重试
-          ...pickRetryHeads(targetBranch === integration.targetBranch ? integration.retryHeads : undefined, uniqueRemaining),
+          branch: uniqueRemaining[0], targetBranch, mode, pendingBranches: uniqueRemaining,
+          ...nextRetry, ...nextApplied,
           ...(integration.heldBranches?.length ? { heldBranches: integration.heldBranches } : {}),
-          ...(task.runId ? { runId: task.runId } : {}),
-          note: noteText
+          ...(task.runId ? { runId: task.runId } : {}), note: noteText
         }
       })
       if (!options.auto) note(taskId, `⚠ 手动合并到 ${targetBranch} 失败：${failError}`)
       else if (succeeded.length) note(taskId, `✅ 自动重试已把 ${succeeded.join('、')} 应用到 ${targetBranch} 工作区，未提交；其余 ${uniqueRemaining.length} 个仍待合入`)
       earlyFailureResult = {
-        ok: false,
-        mergedCount,
-        targetBranch,
-        sourceBranches: succeeded,
-        dirty: failDirty,
-        conflict: failConflict,
-        ...(failConflictFiles?.length ? { conflictFiles: failConflictFiles } : {}),
-        ...(failStale ? { stale: true } : {}),
-        ...(failAbortFailed ? { abortFailed: true } : {}),
-        ...(failKeptConflict ? { keptConflictForAgent: true } : {}),
-        error: failError,
-        note: noteText
+        ok: false, mergedCount, targetBranch, sourceBranches: succeeded, dirty: failDirty, conflict: failConflict,
+        ...(failConflictFiles?.length ? { conflictFiles: failConflictFiles } : {}), ...(failStale ? { stale: true } : {}),
+        ...(failAbortFailed ? { abortFailed: true } : {}), ...(failKeptConflict ? { keptConflictForAgent: true } : {}),
+        error: failError, note: noteText
       }
+    } else if (preservedApplied.length > 0 && !succeeded.length) {
+      if (options.auto) return { ok: false, error: '没有可自动重试的来源' }
+      return { ok: true, mergedCount: 0, targetBranch, sourceBranches: [], ...(headBefore ? { headSha: headBefore } : {}), note: `待合入来源（${preservedApplied.join('、')}）已在 ${targetBranch} 工作区应用，未提交，无需重复合入` }
     } else {
-      const headAfter = await branchHead(repoDir, targetBranch)
-      finalHead = headAfter
+      finalHead = await branchHead(repoDir, targetBranch)
       let diffPatch: Partial<Task> = {}
       if (headBefore && deliverySha && mergedCount) {
         const sum = await branchDiffSummary(repoDir, headBefore, deliverySha)
-        diffPatch = {
-          ...(sum.diff ? { gitDiff: sum.diff } : {}),
-          ...(sum.stat ? { gitStat: sum.stat } : {}),
-          gitSnapshot: {
-            ...sum.snapshot,
-            runId: task.runId,
-            phaseIndex: task.phaseIndex,
-            startedAt: task.startedAt
-          }
-        }
+        diffPatch = { ...(sum.diff ? { gitDiff: sum.diff } : {}), ...(sum.stat ? { gitStat: sum.stat } : {}), gitSnapshot: { ...sum.snapshot, runId: task.runId, phaseIndex: task.phaseIndex, startedAt: task.startedAt } }
       }
       const doneNote = `已应用到 ${targetBranch} 工作区，未提交（来源：${succeeded.join('、')}）${deferredSources.length ? `；待应用分支已保留：${deferredSources.join('、')}` : ''}`
-      store.updateIf(taskId, opExpected, {
+      const { retryHeads: _r, workspaceApplied: _w, ...integrationRest } = integration
+      const nextRetry = pickPendingRetry(deferredSources)
+      const nextApplied = deferredSources.length ? await keptWorkspaceApplied(deferredSources, nextRetry.retryHeads) : {}
+      saveIntegrationResult(store, task, opExpected, {
         ...diffPatch,
         ...(task.deliveryIntegrationNeedsReview && !deferredSources.length ? { deliveryIntegrationNeedsReview: undefined } : {}),
-        integration: deferredSources.length ? {
-          ...integration,
-          branch: deferredSources[0],
-          targetBranch,
-          ...(integration.mode === 'merged_to_base' ? { mode: 'integration_branch' as const } : {}),
-          pendingBranches: deferredSources,
-          // 目标与原记录不同时旧 retryHeads 不随迁（同上）
-          retryHeads: pickRetryHeads(targetBranch === integration.targetBranch ? integration.retryHeads : undefined, deferredSources).retryHeads,
-          note: doneNote
-        } : {
-          branch: targetBranch,
-          targetBranch,
-          mode: 'merged_to_base',
-          ...(integration.heldBranches?.length ? { heldBranches: integration.heldBranches } : {}),
-          ...(task.runId ? { runId: task.runId } : {}),
-          note: doneNote
-        }
-      })
+        integration: deferredSources.length
+          ? { ...integrationRest, branch: deferredSources[0], targetBranch, ...(integration.mode === 'merged_to_base' ? { mode: 'integration_branch' as const } : {}), pendingBranches: deferredSources, ...nextRetry, ...nextApplied, note: doneNote }
+          : { branch: targetBranch, targetBranch, mode: 'merged_to_base', ...(integration.heldBranches?.length ? { heldBranches: integration.heldBranches } : {}), ...(task.runId ? { runId: task.runId } : {}), note: doneNote }
+      }, releasedIntegrationTree && sourceOwners.get(releasedIntegrationTree.branch))
       note(taskId, `✅ ${doneNote}`)
     }
   } finally {
     store.releaseGitOperation(operation)
+    if (releasedIntegrationTree) detachedPeers = await detachReleasedIntegration(store, sourceOwners.get(releasedIntegrationTree.branch) ?? task, repoDir, releasedIntegrationTree)
   }
 
-  // M1 两步：无论整批成功或后续分支失败，只要前面已有托管集成树被归池/回收，释放 gitOperation 后立即把源任务及共享持有者切回主仓库根
-  if (integratedTreeToReset) {
-    store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, {
-      workdir: repoDir,
-      worktree: undefined
-    })
-    for (const peer of store.list()) {
-      if (peer.id === taskId) continue
-      if (peer.status === 'running' || peer.status === 'queued' || peer.gitOperation !== undefined) continue
-      if (!peer.worktree?.path || !sameWorktreePath(peer.worktree.path, integratedTreeToReset.path)) continue
-      if (integratedTreeToReset.generationId && peer.worktree.generationId && peer.worktree.generationId !== integratedTreeToReset.generationId) continue
-      const peerReset = store.updateIf(peer.id, { status: peer.status, runId: peer.runId, executionOwner: peer.executionOwner }, {
-        ...(sameWorktreePath(peer.workdir, integratedTreeToReset.path) ? { workdir: repoDir } : {}),
-        worktree: undefined
-      })
-      if (peerReset) pushTask(peer.id)
-    }
-  }
+  for (const peer of detachedPeers) if (peer !== taskId) pushTask(peer)
   if (!options.auto || succeeded.length) pushTask(taskId)
   if (earlyFailureResult) return earlyFailureResult
-
   return {
-    ok: true,
-    mergedCount,
-    targetBranch,
-    sourceBranches: succeeded,
-    ...(finalHead ? { headSha: finalHead } : {}),
+    ok: true, mergedCount, targetBranch, sourceBranches: succeeded, ...(finalHead ? { headSha: finalHead } : {}),
     note: `已应用到 ${targetBranch} 工作区，未提交（来源：${succeeded.join('、')}）${deferredSources.length ? `；待应用分支已保留：${deferredSources.join('、')}` : ''}`
   }
 }

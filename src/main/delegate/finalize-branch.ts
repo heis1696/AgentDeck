@@ -12,10 +12,8 @@ import {
   commitAllDetailed,
   runGit,
   createWorktreeAtBranch,
-  deleteBranch,
   isBranchAncestor,
   isLargeRepo,
-  markWorktreeCleanup,
   mergeBranchInto,
   mergeIntoManagedWorktree,
   mergeIntoManagedWorktreeDetached,
@@ -25,7 +23,9 @@ import {
   worktreeInPool,
   worktreeOwnerTaskId
 } from '../git'
-import { isWorktreeTransferred, reclaimWithAudit, returnWorktree, withCleanupResult } from '../worktree-return'
+import { reclaimWithAudit } from '../worktree-return'
+import { archiveMergedBranch, releaseDeliveryTree } from '../delivery-cleanup'
+import { needsArchivedSnapshot } from '../../shared/delivery-archive'
 import type { WorktreeBuildMonitorEventMeta } from '../execution/worktree-build-monitor'
 import type { DelegationSessionRuntime } from './runtime'
 import { delegateChildBranch } from './budget'
@@ -152,32 +152,13 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
           problems.push(`单 #${idx} 无法持久化集成屏障`)
           break
         }
-        // 归池前移接驳（终态已提前归池的子单，集成只剩分支级动作）：
-        // ① 树在池（worktreeInPool 以池登记为准，store 的 cleanupStatus 可能带崩溃窗滞后）
-        //    ——跳过回收（活跃池条目 reclaim 必被拒）；
-        // ② 树已在终态提前回收（目录不在 + store 登记 removed——容量满时归池失败已回落
-        //    常规移除）——跳过回收；
-        // 两种形态下归池只 detach 不删分支，该合的分支照合，合并成功后照旧删除自己的工作分支。
-        const earlyPooled = !!c.workdir && worktreeInPool(task.workdir, c.workdir)
-        const terminalReclaimed = !!c.workdir && !fs.existsSync(c.workdir) && c.worktree?.cleanupStatus === 'removed'
-        if (!ownBranch && !subIntegration) {
-          // 没有任何可集成改动，worktree 里没有值得保留的东西：直接回收（优先归池复用）
-          if (!childOwnsWorktree(c)) continue
-          if (earlyPooled || terminalReclaimed) continue
-          const reclaimed = await returnWorktree({ path: c.workdir, ownerTaskId: c.id, generationId: c.worktree?.generationId }, runner)
-          if (!active()) return null
-          // 树已提前归池并被后续派单复用（所有权转移到新子单）：改动都在分支上，回收
-          // 已无对象，按已处置放行，不拖垮集成（store 登记不动，新 owner 的记录指向该树）
-          if (isWorktreeTransferred(reclaimed)) {
-            note(`单 #${idx} 的 worktree 已提前归池并被后续派单复用（所有权转移），集成跳过回收`)
-            continue
-          }
-          if (c.worktree) store.updateIf(cid, capturedChild, { worktree: withCleanupResult(c.worktree, reclaimed) })
-          if (!reclaimed.ok) {
-            allOk = false
-            problems.push(`worktree cleanup: ${reclaimed.reason ?? reclaimed.status}`)
-          }
-          continue
+        if (!ownBranch && !subIntegration) continue
+        const earlyPooled = c.worktree?.cleanupStatus === 'pooled' || worktreeInPool(task.workdir, c.workdir)
+        const terminalReclaimed = c.worktree?.cleanupStatus === 'removed'
+        if (needsArchivedSnapshot(store.get(cid), ownBranch)) {
+          allOk = false
+          problems.push('单 #' + idx + ' 的来源含归档中的工作树改动，请先恢复完整交付')
+          break
         }
         // 集成期兜底落盘（终态已 commitAll，此处通常零改动短路）：失败绝不静默合并——
         // 分支上没有的改动合了也是空，硬合会让「丢成果」伪装成「集成成功」。具名问题
@@ -212,11 +193,20 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
         if (!active()) return null
         let childOk = !deliveryLost
         let childAdvanced = false
+        let ownSha = ''
         for (const b of deliveryLost ? [] : [ownBranch, subIntegration].filter(Boolean)) {
+          const reviewedSource = await branchHead(task.workdir, 'refs/heads/' + b)
+          if (!reviewedSource || (h && b === ownBranch && reviewedSource !== h.sourceHead)) {
+            childOk = false
+            allOk = false
+            problems.push('单 #' + idx + ' 源提交已变化，需重新核对')
+            break
+          }
+          if (b === ownBranch) ownSha = reviewedSource
           const existingIntegrationHead = await branchHead(task.workdir, integrationBranch)
           if (!active()) return null
           const compareRef = existingIntegrationHead ?? (c.worktree?.baseSha || baseBranch)
-          if (compareRef && (await isBranchAncestor(task.workdir, b!, compareRef))) {
+          if (compareRef && (await isBranchAncestor(task.workdir, reviewedSource, compareRef))) {
             continue
           }
           if (!active()) return null
@@ -233,7 +223,6 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
             problems.push(`单 #${idx} 源提交已变化，需重新核对`)
             break
           }
-          const reviewedSource = h && b === ownBranch ? h.sourceHead! : b!
           let r = leaderOnIntegration
             ? await mergeIntoManagedWorktree(task.workdir, reviewedSource, taskId)
             : await mergeBranchInto(task.workdir, integrationBranch, reviewedSource)
@@ -263,43 +252,16 @@ export async function mergeIntoIntegrationBranch(rt: DelegationSessionRuntime): 
           }
         }
         if (childAdvanced) mergedCount++
-        // 收尾回收：全部合入集成分支后 worktree 即无保留价值（改动都在集成分支上），
-        // 顺带删掉已合并的工作分支（优先归池，供下一次派单换基线秒级复用）；
-        // 有失败/冲突则保留现场便于排查，留待任务删除时回收。
-        // 终态已提前归池/提前回收的子单跳过树回收（earlyPooled/terminalReclaimed，
-        // 见上方接驳注释），只剩分支删除；树被后续派单复用的（ownership changed）
-        // 同样只跳过树侧动作，分支删除照旧（该分支已无人检出、改动已合并）。
-        let treeTransferred = false
-        if (childOk && !h && childOwnsWorktree(c)) {
-          if (!earlyPooled && !terminalReclaimed) {
-            const reclaimed = await returnWorktree({ path: c.workdir, ownerTaskId: c.id, generationId: c.worktree?.generationId }, runner)
-            if (!active()) return null
-            treeTransferred = isWorktreeTransferred(reclaimed)
-            if (treeTransferred) {
-              note(`单 #${idx} 的 worktree 已提前归池并被后续派单复用（所有权转移），集成跳过回收`)
-            } else {
-              if (c.worktree) store.updateIf(cid, capturedChild, { worktree: withCleanupResult(c.worktree, reclaimed) })
-              // 部分成功（目录已回收、分支/注册残留）同样浮出：residue 清单进问题汇总
-              //（回合末记上时间线），不再静默 retained——残留分支会在重派时撞 already exists
-              if (!reclaimed.ok && (reclaimed.status === 'failed' || reclaimed.residue?.length)) {
-                childOk = false
-                allOk = false
-                problems.push(`worktree cleanup: ${reclaimed.reason ?? 'failed'}${reclaimed.residue?.length ? `（残留：${reclaimed.residue.join('、')}）` : ''}`)
-              }
-            }
-          }
-          if (childOk && ownBranch && !(await deleteBranch(task.workdir, ownBranch))) {
-            if (!active()) return null
-            childOk = false
-            allOk = false
-            problems.push(`branch cleanup: ${ownBranch}`)
-            // 树侧标记只对仍归属本单的树做：池中/已回收/已转移的树，元数据是池或新 owner 的
-            if (!earlyPooled && !terminalReclaimed && !treeTransferred) {
-              if (c.worktree) store.updateIf(cid, capturedChild, {
-                worktree: { ...c.worktree, cleanupStatus: 'retained', cleanupReason: `branch ${ownBranch} could not be deleted` }
-              })
-              await markWorktreeCleanup(c.workdir, 'retained', `branch ${ownBranch} could not be deleted`)
-            }
+        // 目录与分支分别核验。只删除实际并入集成分支的版本，清理失败不撤销集成。
+        if (childOk && !h && childOwnsWorktree(c) && c.worktree && ownSha && c.worktree.branch === ownBranch) {
+          const cleanup = { store, owner: c, host: runner, leaderId: taskId, token: operation.token, active }
+          const released = earlyPooled || terminalReclaimed ? undefined : await releaseDeliveryTree(cleanup, ownSha)
+          if (!active()) return null
+          if (released && (!released.ok || released.residue?.length)) {
+            note('单 #' + idx + ' 交付已合入，保留来源：' + (released.reason || released.residue?.join('、') || released.status))
+          } else {
+            const outcome = await archiveMergedBranch(cleanup, c.worktree.repoDir, ownBranch, ownSha)
+            if (outcome !== 'deleted') note('单 #' + idx + ' 工作分支已变化或仍受保护，保留 ' + ownBranch)
           }
           if (!active()) return null
         }

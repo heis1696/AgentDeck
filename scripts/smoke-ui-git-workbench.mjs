@@ -2863,6 +2863,60 @@ assert.deepEqual(added, ['/picked-repo'])
       }
     }
 
+    // 没有活动交付也能进入历史。默认不授权，取消、保留项与损坏归档不能进入写请求。
+    status = clean
+    api.integrations = async () => ok({ repoDir: dir, currentBranch: 'main', currentHeadSha: head, mainDirty: false, items: [] })
+    const ready = 'a'.repeat(64), second = 'b'.repeat(64), saved = 'c'.repeat(64)
+    const writes = [], restored = []
+    api.previewDeliveryHistory = async repo => ok({ repoDir: repo, branch: 'main', headSha: head, items: [
+      { version: ready, branch: 'agentdeck/first', action: 'release', evidence: 'landed', detail: '已完整提交' },
+      { version: second, branch: 'agentdeck/second', action: 'release', evidence: 'empty', detail: '无增量' },
+      { version: 'd'.repeat(64), branch: 'agentdeck/busy', action: 'retain', evidence: 'unknown', reason: 'busy', detail: '正在运行' }
+    ], recoveries: [
+      { taskId: 'old', title: '历史来源', branch: 'agentdeck/old', status: 'removed', updatedAt: 10, dirty: true, version: saved },
+      { taskId: 'bad', title: '损坏归档', branch: 'agentdeck/bad', status: 'failed', updatedAt: 20, reason: 'archive', detail: '凭据已损坏' }
+    ] })
+    api.organizeDeliveryHistory = async request => {
+      writes.push(request)
+      return ok({ results: [
+        { version: ready, status: 'pooled', detail: '已归池' },
+        { version: second, status: 'failed', reason: 'cleanup', detail: '会话未释放' }
+      ] })
+    }
+    api.restoreDeliveryArchive = async request => { restored.push(request); return ok({ path: '/temporary/restored-1' }) }
+    await open({ dir, mode: 'log' })
+    await click(tab(/任务交付/))
+    await waitFor(() => !!query('.gw-review-empty button'), '空列表仍有历史入口')
+    await click(button(/历史整理与恢复/))
+    const dialog = () => query('.gw-delivery-history')
+    await waitFor(() => dialog()?.textContent.includes('正在使用 1'), '历史整理预览')
+    assert.equal(all('input[type=checkbox]', dialog()).length, 2)
+    assert.equal(button(/整理所选 0/, dialog()).disabled, true)
+    await click(button(/全选可整理项/, dialog()))
+    await click(button(/整理所选 2/, dialog()))
+    assert.equal(writes.length, 0)
+    assert.match(ui.getState().confirm.body, /保留来源分支/)
+    await act(async () => { ui.confirmHost.respond(false) })
+    assert.equal(writes.length, 0)
+    await click(button(/整理所选 2/, dialog()))
+    await confirm()
+    await waitFor(() => dialog()?.textContent.includes('成功 1 · 跳过 0 · 失败 1'), '失败分类与整理数量')
+    assert.deepEqual(writes, [{ dir, expectedHeadSha: head, expectedBranch: 'main', versions: [ready, second], confirmed: true }])
+    assert.match(dialog().textContent, /会话未释放/)
+    await click(button(/归档与记录/, dialog()))
+    assert.match(dialog().textContent, /凭据已损坏/)
+    assert.equal(all('button', dialog()).filter(b => b.textContent.includes('恢复到新目录')).length, 1)
+    await click(button(/恢复到新目录/, dialog()))
+    assert.equal(restored.length, 0)
+    await confirm()
+    await waitFor(() => dialog()?.textContent.includes('/temporary/restored-1'), '显示恢复目录')
+    assert.deepEqual(restored, [{ dir, taskId: 'old', version: saved, confirmed: true }])
+    await click(button(/关闭/, dialog()))
+    delete api.previewDeliveryHistory
+    delete api.organizeDeliveryHistory
+    delete api.restoreDeliveryArchive
+    console.log('PASS Git 工作台 → 任务交付 → 空列表历史整理与恢复 → 取消/确认/部分失败/独立恢复')
+
     // 1) 全已合入静音场景 + 即使旧字段混入 conflict 也不报错不标红
     const syncedClean = { ...clean, ahead: 0, behind: 0, upstream: 'origin/main' }
     status = syncedClean
@@ -2915,6 +2969,14 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.match(query('.gw-repo-review-btn', currentRepoCard).textContent, /2 待合入/)
     await click(button(/返回当前仓库/, query('.gw-multirepo-pane')))
 
+    const appliedItem = {
+      ...pendingItem, taskTitle: '已核对的手工交付', taskId: 'del-applied', branch: 'agentdeck/applied',
+      worktreePath: '/wt/verified', needsMerge: false, delivery: { ...pendingItem.delivery, workspaceApplied: true }
+    }
+    const manualItem = {
+      ...appliedItem, taskTitle: '保留替代来源', taskId: 'del-manual', branch: 'agentdeck/manual', worktreePath: '/wt/manual',
+      delivery: { ...appliedItem.delivery, decision: { kind: 'superseded', reason: '保留兼容实现' } }
+    }
     // 切换主工作区为脏状态 + mainDirty=true
     status = dirty
     api.integrations = async () => ok({
@@ -2922,7 +2984,7 @@ assert.deepEqual(added, ['/picked-repo'])
       currentBranch: 'main',
       currentHeadSha: head,
       mainDirty: true,
-      items: [partialItem, pendingItem, unknownItem, likelyItem, landedItem, emptyItem, dismissedItem, runningItem]
+      items: [partialItem, pendingItem, unknownItem, likelyItem, landedItem, emptyItem, dismissedItem, runningItem, appliedItem, manualItem]
     })
     await refresh()
     await waitFor(() => !!query('.gw-sidebar .gw-delivery-group'), '脏工作区状态同步就绪')
@@ -2936,6 +2998,7 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.equal(query('.gw-delivery-group-cnt', checkGroup).textContent.trim(), '1', '待你确认包含 likely-landed')
     assert.equal(query('.gw-delivery-group-cnt', runningGroup).textContent.trim(), '1', '运行中任务单独分组')
     assert.equal(query('.gw-delivery-group-cnt', doneGroup).textContent.trim(), '3', '已合入可清理包含 landed/empty/dismissed')
+    assert.match(query('[aria-label="已应用，未提交"]', agentSection).textContent, /已核对的手工交付/)
     const partialRow = treeItem(/配额小窗连续列表/)
     assert.ok(!partialRow.textContent.includes('agentdeck/t_partial_c1'), '侧栏行文本不直接塞长分支名')
     assert.match(partialRow.getAttribute('title') || '', /agentdeck\/t_partial_c1/, '分支名放到悬停提示')
@@ -2946,6 +3009,8 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.equal(query('.gw-delivery-overview h2').textContent, '3 份改动还没合入 main')
     const overviewGroup = name => query(`.gw-overview-group.is-${name}`)
     assert.deepEqual(['need', 'check', 'running', 'done'].map(name => all('.gw-overview-row', overviewGroup(name)).length), [3, 1, 1, 3], '总览四组与侧栏一致')
+    assert.equal(all('.gw-overview-row', overviewGroup('applied')).length, 1)
+    assert.ok(!all('button', overviewGroup('applied')).some(btn => /清理|确认已合入|查看并合入/.test(btn.textContent)))
     assert.match(button(/清理 2 份/, overviewGroup('done')).textContent, /2/, '批量清理只含已证明合入或无改动的交付')
     assert.ok(button(/确认已合入/, overviewGroup('check')), '看起来已合入的交付可直接确认')
     await click(button(/查看并合入/, all('.gw-overview-row', overviewGroup('need')).find(node => /配额小窗连续列表/.test(node.textContent))))
@@ -3037,6 +3102,14 @@ assert.deepEqual(added, ['/picked-repo'])
     assert.ok(query('.gw-delivery-alert.is-ok', query('.gw-delivery-pane')), '无冲突合入应提示检查后提交')
 
     // 5) 其余 verdict 覆盖：pending(applied)、unknown、likely-landed（派 Agent 核对 + 确认已合入并清理）
+    await click(treeItem(/已核对的手工交付/))
+    await waitFor(() => /已应用到工作区，尚未提交/.test(query('.gw-delivery-verdict').textContent), '手工落地交付单独展示')
+    assert.ok(!query('.gw-delivery-actions button', query('.gw-delivery-pane')), '未提交交付不可重复合入或清理')
+    assert.match(query('[aria-label="已人工处理"]', agentSection).textContent, /保留替代来源/)
+    await click(treeItem(/保留替代来源/))
+    await waitFor(() => /已由其他实现替代/.test(query('.gw-delivery-verdict').textContent), '替代决定有独立说明')
+    assert.match(query('.gw-delivery-pane').textContent, /保留兼容实现/)
+    assert.ok(!query('.gw-delivery-actions button', query('.gw-delivery-pane')), '人工决定不授权合入或清理')
     await click(treeItem(/工作区待提交交付/))
     await waitFor(() => /已在工作区，待提交/.test(query('.gw-delivery-pane').textContent), 'pending + merge=applied 显示已在工作区，待提交')
     assert.equal(last('diff').baseRef, base)

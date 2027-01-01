@@ -7,6 +7,8 @@ import {
   carryPendingIntegration
 } from '../auto-merge'
 import { mergeDeliveries, type DeliveryToMerge } from '../delivery-merge'
+import { captureFinalDeliveries, reconcileLeaderDeliveries } from '../confirm-delivery'
+import { inspectLeaderDelivery } from '../git-ui/leader-delivery'
 import { branchExists, branchDiffSummary, isIntegrationBranch, snapshotGitAfter } from '../git'
 import type { DelegationSessionRuntime } from './runtime'
 
@@ -71,8 +73,17 @@ export async function autoMergeOnFinalize(rt: DelegationSessionRuntime, mergeTra
     }
     items.push({ childId: cid, seq: idx, expectedChild: deliveredExpected })
   }
+  const check = { ports: autoMergePorts, tracker: mergeTracker, expectedLeader: expected, isActive: active, inspect: inspectLeaderDelivery }
+  // 主动合入冲突后，队长可能已经手工处理。先静默核对，防止收尾覆盖手工结果。
+  if (mergeTracker.pendingBranches.size) {
+    for (const result of await reconcileLeaderDeliveries(check, true)) {
+      if (!result.ok && active()) note(`交付暂无法核对，保留来源。原因为 ${result.error}`)
+    }
+    if (!active()) return null
+  }
   await mergeDeliveries(autoMergePorts, mergeTracker, { leaderTaskId: taskId, expectedLeader: expected, isActive: active, items })
   if (!active()) return null
+  captureFinalDeliveries(check, items)
   const replayedFiles = [...reportedChildren.values()]
     .reduce((total, child) => total + (child.worktree?.replay?.files ?? 0), 0)
   integrationRecord = buildAutoMergeIntegrationInfo(mergeTracker, { skippedFailCount, skippedFailedCount, replayedFiles })

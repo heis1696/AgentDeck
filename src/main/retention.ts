@@ -4,6 +4,7 @@ import type { IssueStore } from './issue-store'
 import type { TaskService } from './task-service'
 import type { EventLog } from './event-log'
 import { getResumableIntegrationBranch, isLegacyMislabeledIntegrationBranch } from './git'
+import { unconsumedDeliveryBranches } from './git/worktree-metadata'
 import { findHandoffSuccessor } from './handoff'
 import { isUnresolvedTransferredDelivery } from './delivery-handoff'
 import { hasPendingRelayInput } from './relay-safety'
@@ -51,6 +52,16 @@ const hasUnresolvedIntegration = (task: Task, allTasks: readonly Task[]): boolea
   return false
 }
 
+// 未决交付来源与唯一恢复索引：本单记录上仍有 heldBranches（待人工决定去留）、未收口的
+// deliveryCleanup（pinned/retained/failed）或未消费的审核来源（deliveryReview.sources /
+// workspaceApplied / retryHeads）时不清退；他单仍以本单分支为未消费来源时，本单登记就是
+// 该来源的唯一恢复索引，同样保留（与清扫 shouldKeepTaskWorktree 共用 unconsumedDeliveryBranches 口径）。
+const hasUnresolvedDeliverySourceDeps = (task: Task, allTasks: readonly Task[]): boolean => {
+  if (unconsumedDeliveryBranches(task).length > 0) return true
+  const branch = task.worktree?.branch
+  return !!branch && allTasks.some((other) => other.id !== task.id && unconsumedDeliveryBranches(other).includes(branch))
+}
+
 const hasUnresolvedRelayConclusion = (task: Task, allTasks: readonly Task[]): boolean => {
   const status = task.relayConclusion?.status
   if (status !== 'paused' && status !== 'blocked') return false
@@ -77,6 +88,7 @@ const hasUnresolvedTaskState = (task: Task, allTasks: readonly Task[]): boolean 
   || task.worktree?.manualKeep === true
   || hasUnresolvedRelayConclusion(task, allTasks)
   || hasUnresolvedIntegration(task, allTasks)
+  || hasUnresolvedDeliverySourceDeps(task, allTasks)
   || hasUndeliveredChildReport(task)
 
 export interface RetentionDeps {

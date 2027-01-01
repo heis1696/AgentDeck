@@ -53,6 +53,7 @@ async function commitManagedChanges(workdir: string, taskId: string, expected?: 
   }
   const ref = `refs/heads/${metadata.branch}`
   if (expected && (metadata.ownerTaskId !== (expected.ownerTaskId || taskId) || expected.branch !== metadata.branch
+    || expected.poolLeaseId !== metadata.poolLeaseId
     || !sameWorktreePath(expected.path, workdir) || (expected.generationId && expected.generationId !== metadata.generationId))) {
     return { committed: false, failed: true, reason: '工作树归属或代际已变化，拒绝自动提交' }
   }
@@ -63,9 +64,16 @@ async function commitManagedChanges(workdir: string, taskId: string, expected?: 
   // 三态彻底化：status 盘点走可检查退出状态的结果通道——git() 失败返空串在旧写法里
   // 与「无改动」不可区分（索引锁竞争/磁盘故障被静默当成零改动跳过提交=成果滞留现场），
   // 盘点失败一律归入 failed 三态带原因上报，绝不冒充「无可提交改动」
-  const statusProbe = await runGitWithLockRetry(workdir, [...perf, 'status', '--porcelain'], statusTimeout, readOnlyGitEnv(), true)
+  const statusProbe = await runGitWithLockRetry(workdir, [...perf, 'status', '--porcelain', '--no-renames', '-z'], statusTimeout, readOnlyGitEnv(), true)
   if (!statusProbe.ok) return { committed: false, failed: true, reason: gitError(statusProbe) }
   if (!statusProbe.stdout.trim()) return { committed: false, failed: false, reason: '' }
+  // 同一文件有两层内容时，add -A 会在归档前覆盖暂存版。保留现场给分层快照。
+  const entries = statusProbe.stdout.split('\0').filter(Boolean)
+  const deleted = new Set(entries.filter(row => row.startsWith('D ')).map(row => row.slice(3)))
+  if (!statusProbe.stdout.endsWith('\0') || entries.some(row => /^[^ ?!][^ ]/.test(row)
+    || (row.startsWith('?? ') && deleted.has(row.slice(3))))) {
+    return { committed: false, failed: true, reason: '暂存版本与磁盘内容不同或状态不完整，已保留原工作树和索引' }
+  }
   const sparse = await isSparseWorktree(workdir)
   // 排除常见生成物（worker 运行时产生的缓存/构建产物）；此 git 不支持 :! 简写，用长格式
   const added = await runGit(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ...GENERATED_EXCLUDES], statusTimeout, undefined, true)

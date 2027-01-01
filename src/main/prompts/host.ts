@@ -331,6 +331,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
       toolLines.push('- 按需用 `agentdeck_read_report` 读全文，再用 `agentdeck_submit_review` 审核本批可审核的 done 子单。可选用 `agentdeck_record_round` 记录评估。')
       if (autoMergeToBase && !input.teamCollabRole) toolLines.push('- 审核通过的改动在收尾时自动合入。要在合入后的代码上编译验证，或后续派单依赖这些改动时，先调用 `agentdeck_merge_reviewed`，按返回结果逐份核对。新派单看不到尚未合入的改动。')
+      if (autoMergeToBase && !input.teamCollabRole) toolLines.push('- `agentdeck_merge_reviewed` 返回冲突或重叠后，手工处理完用 `agentdeck_confirm_delivery` 传来源 branch 和 disposition="applied"，只核对不执行合入。若返回 pending，按 paths 复查改动，修改后重新核对。确已人工解决或用其他实现替代时才传 disposition="resolved"/"superseded"，附同一来源最新的 version（小写 64 位十六进制）与具体 reason（最多 1000 字符）。保留恢复来源，不清理分支。')
     }
     if (peers.length > 0) {
       toolLines.push(`- 需要 1v1 专业意见或复核时调用 \`agentdeck_consult_captain\`，对象有${peers.map((peer) => peer.name).join('、')}。续聊须核对 consultId 和对象。受理后结束回复等回灌。`)

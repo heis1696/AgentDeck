@@ -38,6 +38,10 @@ export interface GitDeliveryFile {
 }
 export interface GitDeliveryReport {
   verdict: GitDeliveryVerdict
+  /** 工作区已包含全部增量，独立于已提交内容的 verdict，不授权清理。 */
+  workspaceApplied?: true
+  /** 人工解决或替代时展示具体决定，不改变对提交历史的 verdict。 */
+  decision?: import('../workspace-delivery').DeliveryDecision
   /** 队员自身改动的起点（有基线回放时为回放提交，不把领队改动算进来） */
   baseSha: string
   /** 交付快照提交；含工作树未提交内容时为临时快照，可直接用于 range diff */

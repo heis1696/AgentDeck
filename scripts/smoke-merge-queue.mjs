@@ -35,13 +35,16 @@ try {
     stdin: {
       contents: [
         "export { TaskStore } from './src/main/store'",
+        "export { visibleIntegration, pendingDeliveryBranches } from './src/shared/workspace-delivery'",
         "export { MergeQueue } from './src/main/merge-queue'",
+        "export { openDeliveriesNotice } from './src/main/runner/open-deliveries'",
         "export { mergeBranchIntoWorkdir } from './src/main/git'",
         "export { RunBaseMergeTracker, carryPendingIntegration, mergeTaskIntegrationToBase, retryPendingIntegrationBranchToBase } from './src/main/auto-merge'",
         "export { mergeDeliveries, readReviewSources, childSources } from './src/main/delivery-merge'",
         "export { deliveryVersion } from './src/main/delivery-handoff'",
         "export { withRepoWriteLock } from './src/main/git-ui/lock'",
         "export { dismissIntegration } from './src/main/git-ui/integration'",
+        "export { countPendingIntegrations, reconcileIntegrationRecords } from './src/main/git-ui/integration'",
         "export { buildOpenDeliveriesNotice } from './src/main/prompts/host'"
       ].join('\n'),
       resolveDir: root, loader: 'ts'
@@ -203,6 +206,20 @@ try {
     assert.match(notice, /执行失败/)
     assert.match(notice, /另有 2 份/)
     assert.equal(api.buildOpenDeliveriesNotice([], 0), '')
+    const applied = {
+      id: 'current', title: '已处理', workdir: root, issueId: 'issue',
+      integration: { targetBranch: 'main', pendingBranches: ['agentdeck/applied'],
+        workspaceApplied: { 'agentdeck/applied': { sourceSha: 'a', baseSha: 'b', snapshotSha: 'a', targetSha: 'c', targetBranch: 'main' } } }
+    }
+    const other = { ...applied, id: 'other', issueId: 'elsewhere' }
+    assert.equal(api.openDeliveriesNotice(applied, [applied, other]), '', '续聊不重复提醒已落地的自己或同仓库其他任务')
+    const mixed = { ...applied.integration, pendingBranches: ['agentdeck/applied', 'agentdeck/open'] }
+    const filtered = api.openDeliveriesNotice(applied, [applied, { ...applied, id: 'family', title: '部分', integration: mixed },
+      { ...other, integration: mixed }, { ...applied, id: 'held', title: '保留', integration: result }])
+    assert.doesNotMatch(filtered, /已处理|agentdeck\/applied/)
+    assert.match(filtered, /部分：待合入 agentdeck\/open/)
+    assert.match(filtered, /另有 1 份/)
+    assert.match(filtered, /agentdeck\/bad（执行失败）/)
     console.log('OK 新一轮不覆盖旧清单，队长续聊能看到完整清单')
   }
 
@@ -422,6 +439,214 @@ try {
     console.log('OK Git 查询失败时保留来源和原因，恢复后可正常合入')
   }
 
+  // 15. 队长手工落地未提交：核对写入 workspaceApplied 证据，统计不再计数，队列排除重试，反复触发无自旋
+  {
+    const { repo, store, queue, calls, branch, task } = fixture()
+    const name = 'agentdeck/applied'
+    const sha = branch(name, { 'a.txt': 'applied\n' })
+    const id = task('applied', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    const before = await api.countPendingIntegrations(repo, '', store.list())
+    assert.equal(before, 1, '尚未落地的来源计入待合入')
+    write(repo, 'a.txt', 'applied\n')
+    assert.equal(await api.countPendingIntegrations(repo, '', store.list()), 0, '无需等后台队列就能识别手工落地')
+    await queue.run()
+    const record = store.get(id).integration
+    const proof = record.workspaceApplied?.[name]
+    assert.ok(proof, '落地证据已写入 integration.workspaceApplied')
+    assert.equal(proof.sourceSha, sha)
+    assert.equal(proof.targetBranch, 'main')
+    assert.equal(proof.targetSha, git(repo, 'rev-parse', 'HEAD'))
+    assert.equal(proof.baseSha, git(repo, 'merge-base', 'main', name))
+    assert.deepEqual(record.pendingBranches, [name], '原始待合入清单保留')
+    assert.equal(record.mode, 'fallback_dirty', '未提交不销账')
+    assert.deepEqual(api.pendingDeliveryBranches(record), [])
+    assert.match(api.visibleIntegration(record).note, /1 份交付已应用到 main 工作区，尚未提交/)
+    assert.deepEqual(api.pendingDeliveryBranches({ ...record, targetBranch: 'release' }), [name])
+    assert.deepEqual(api.pendingDeliveryBranches({ ...record, pendingBranches: [name, 'agentdeck/other'] }), ['agentdeck/other'])
+    assert.equal(record.retryHeads?.[name], sha, '重试头保留，供提交后正常销账')
+    assert.deepEqual(calls, [], '已应用来源排除出自动重试')
+    assert.equal(await api.countPendingIntegrations(repo, '', store.list()), 0, '统计与 needsMerge 采用同一判断')
+    const snapshot = JSON.stringify(store.get(id).integration)
+    await queue.run()
+    await queue.run()
+    assert.equal(JSON.stringify(store.get(id).integration), snapshot, '内容未变化时反复触发不重写记录、无自旋')
+    assert.deepEqual(calls, [], '无自旋：不产生重复合并')
+    console.log('OK 手工落地未提交：写证据、统计抑制、排除重试、无自旋')
+  }
+
+  // 16. 多来源：一份已应用一份未应用，只重试未应用来源，已应用来源不被二次应用
+  {
+    const { repo, store, queue, calls, branch, task } = fixture()
+    const first = 'agentdeck/multi-a', second = 'agentdeck/multi-b'
+    const shaA = branch(first, { 'a.txt': 'multi-a\n' })
+    branch(second, { 'b.txt': 'multi-b\n' })
+    const id = task('multi', { branch: first, pendingBranches: [first, second], retryHeads: { [first]: shaA, [second]: git(repo, 'rev-parse', second) } })
+    write(repo, 'a.txt', 'multi-a\n')
+    await queue.run()
+    assert.equal(read(repo, 'b.txt'), 'multi-b\n', '未应用来源正常自动重试')
+    assert.equal(read(repo, 'a.txt'), 'multi-a\n', '已应用来源不被二次应用')
+    assert.equal(calls.length, 1, '只对未应用来源发起一次合并')
+    assert.deepEqual(store.get(id).integration.pendingBranches, [first], '已应用来源留在原始清单')
+    await queue.run()
+    assert.equal(calls.length, 1, '重试完成后不重复合并')
+    console.log('OK 多来源只重试未应用来源，已应用来源有证据不重放')
+  }
+
+  // 17. 相同路径 M→M 同尺寸内容变化要能触发核对：识别为手工撤销，剔除证据与 retryHeads，不立即自动重放
+  {
+    const { repo, store, queue, calls, branch, task } = fixture()
+    const name = 'agentdeck/mm'
+    const sha = branch(name, { 'a.txt': 'MMMMMMMM\n' })
+    const id = task('mm', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    write(repo, 'a.txt', 'MMMMMMMM\n')
+    await queue.run()
+    await queue.run()
+    assert.ok(store.get(id).integration.workspaceApplied?.[name], '前置：证据已写入')
+    write(repo, 'a.txt', 'NNNNNNNN\n')
+    assert.equal(await api.countPendingIntegrations(repo, '', store.list()), 1, '陈旧证据不能遮住工作区撤销')
+    await queue.run()
+    let record = store.get(id).integration
+    assert.equal(record.workspaceApplied, undefined, 'M→M 内容变化触发核对后证据被剔除')
+    assert.equal(record.retryHeads, undefined, '手工撤销剔除该来源 retryHeads，禁止立即自动重放')
+    assert.deepEqual(record.pendingBranches, [name], '待办恢复保留')
+    assert.deepEqual(calls, [], '撤销后不自动重放')
+    write(repo, 'a.txt', 'MMMMMMMM\n')
+    await queue.run()
+    record = store.get(id).integration
+    assert.ok(record.workspaceApplied?.[name], '重新落地后证据恢复')
+    assert.equal(record.retryHeads, undefined, '被撤销过的来源不恢复自动重放资格')
+    assert.deepEqual(calls, [], '重放资格不恢复：不自动合并')
+    console.log('OK M→M 同尺寸内容变化触发核对，撤销恢复待办且不立即重放')
+  }
+
+  // 18. 手工撤销（git restore）后队列重启不重放；重新落地并提交后沿用既有销账并去掉证据
+  {
+    const { repo, store, queue, branch, task } = fixture()
+    const name = 'agentdeck/commit-cycle'
+    const sha = branch(name, { 'a.txt': 'cycle\n' })
+    const id = task('cycle', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    write(repo, 'a.txt', 'cycle\n')
+    await queue.run()
+    assert.ok(store.get(id).integration.workspaceApplied?.[name])
+    await queue.dispose()
+    store.flush()
+    store.reload()
+    assert.equal(store.get(id).integration.workspaceApplied?.[name]?.sourceSha, sha, '落地证据在任务存储重载后仍然存在')
+    git(repo, 'restore', 'a.txt')
+    const calls = []
+    const restarted = new api.MergeQueue({
+      store, enabled: () => true,
+      merge: (mid, options) => { calls.push(mid); return api.mergeTaskIntegrationToBase({ store, pushTask() {}, note() {} }, mid, options) }
+    })
+    await restarted.run()
+    let record = store.get(id).integration
+    assert.equal(record.workspaceApplied, undefined, '队列重启后撤销仍被识别，证据剔除')
+    assert.equal(record.retryHeads, undefined, '撤销来源不保留重试头')
+    assert.deepEqual(calls, [], '队列重启不重放撤销来源')
+    write(repo, 'a.txt', 'cycle\n')
+    git(repo, 'add', 'a.txt')
+    git(repo, 'commit', '-qm', 'user commit applied work')
+    await restarted.run()
+    record = store.get(id).integration
+    assert.equal(record.mode, 'merged_to_base', '提交完成后沿用既有销账')
+    assert.equal(record.pendingBranches, undefined)
+    assert.equal(record.workspaceApplied, undefined, '销账同时去掉证据')
+    assert.equal(record.retryHeads, undefined)
+    assert.equal(exists(repo, name), true, '销账不删除分支')
+    assert.deepEqual(calls, [], '全程未发生自动合并')
+    console.log('OK 撤销后队列重启不重放，提交后销账并清证据')
+  }
+
+  // 19. 换分支 / 来源换代不能误认：证据剔除但 retryHeads 保留，不误合入也不误销账
+  {
+    const { repo, store, queue, calls, branch, task } = fixture()
+    const name = 'agentdeck/switch'
+    const sha = branch(name, { 'c.txt': 'switch\n' })
+    const id = task('switch', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    write(repo, 'c.txt', 'switch\n')
+    await queue.run()
+    assert.ok(store.get(id).integration.workspaceApplied?.[name], '前置：证据已写入')
+    git(repo, 'checkout', '-qb', 'release')
+    await queue.run()
+    const record = store.get(id).integration
+    assert.equal(record.workspaceApplied, undefined, '换分支后证据剔除，不误认已应用')
+    assert.equal(record.retryHeads?.[name], sha, '换分支不误杀重试资格')
+    assert.deepEqual(record.pendingBranches, [name])
+    assert.equal(read(repo, 'c.txt'), 'switch\n', '不把来源合入非目标分支')
+    assert.ok(calls.every(mid => mid === id), '仅尝试拒绝（目标分支不符），不产生实际合入')
+    git(repo, 'checkout', '-q', 'main')
+    console.log('OK 换分支证据剔除、retryHeads 保留、不合错分支')
+
+    const fresh = fixture()
+    const other = 'agentdeck/nextgen'
+    const oldSha = fresh.branch(other, { 'a.txt': 'gen1\n' })
+    const freshId = fresh.task('nextgen', { branch: other, pendingBranches: [other], retryHeads: { [other]: oldSha } })
+    git(fresh.repo, 'checkout', '-q', other)
+    write(fresh.repo, 'a.txt', 'gen2\n')
+    git(fresh.repo, 'commit', '-qam', 'next generation')
+    git(fresh.repo, 'checkout', '-q', 'main')
+    write(fresh.repo, 'a.txt', 'gen2\n')
+    const headBefore = git(fresh.repo, 'rev-parse', 'HEAD')
+    await fresh.queue.run()
+    const freshRecord = fresh.store.get(freshId).integration
+    assert.equal(freshRecord.workspaceApplied, undefined, '来源换代后旧证据不延续、新版本未复核不写证据')
+    assert.equal(freshRecord.retryHeads?.[other], oldSha, '换代保留旧重试头，新版本不自动合入')
+    assert.equal(git(fresh.repo, 'rev-parse', 'HEAD'), headBefore, '换代来源不自动重放：主分支未前进')
+    assert.equal(read(fresh.repo, 'a.txt'), 'gen2\n', '工作区内容保持原样')
+    git(fresh.repo, 'commit', '-qam', 'new generation landed')
+    await fresh.queue.run()
+    assert.deepEqual(fresh.store.get(freshId).integration.pendingBranches, [other], '来源换代后新内容即使已提交也不替旧版本销账')
+    console.log('OK 来源换代不误认：不写新证据、不自动重放')
+  }
+
+  // 20. 弃用同步剔除相应证据：整体弃用清空，部分弃用只剔对应来源
+  {
+    const { repo, store, queue, branch, task } = fixture()
+    const deps = { store, issueStore: { get: () => undefined }, runner: { mergeTaskToBase: async () => ({ ok: true }) }, output: { record() {} } }
+    const name = 'agentdeck/dismiss-proof'
+    const sha = branch(name, { 'a.txt': 'proof\n' })
+    const id = task('dismiss-proof', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    write(repo, 'a.txt', 'proof\n')
+    await queue.run()
+    assert.ok(store.get(id).integration.workspaceApplied?.[name], '前置：证据已写入')
+    const res = await api.dismissIntegration(deps, repo, { taskId: id, branch: name })
+    assert.equal(res.ok, true, JSON.stringify(res.error ?? res))
+    const record = store.get(id).integration
+    assert.equal(record.mode, 'dismissed')
+    assert.equal(record.workspaceApplied, undefined, '弃用同步剔除证据')
+
+    const partId = task('dismiss-part', {})
+    const keep = 'agentdeck/part-keep', drop = 'agentdeck/part-drop'
+    const keepSha = branch(keep, { 'b.txt': 'keep\n' })
+    branch(drop, { 'c.txt': 'drop\n' })
+    store.update(partId, { integration: { branch: keep, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [keep, drop], retryHeads: { [keep]: keepSha }, workspaceApplied: { [drop]: { sourceSha: git(repo, 'rev-parse', drop), snapshotSha: git(repo, 'rev-parse', drop), baseSha: git(repo, 'merge-base', 'main', drop), targetBranch: 'main', targetSha: git(repo, 'rev-parse', 'HEAD') } } } })
+    const res2 = await api.dismissIntegration(deps, repo, { taskId: partId, branch: drop })
+    assert.equal(res2.ok, true, JSON.stringify(res2.error ?? res2))
+    const partRecord = store.get(partId).integration
+    assert.deepEqual(partRecord.pendingBranches, [keep], '剩余来源保留')
+    assert.equal(partRecord.workspaceApplied?.[drop], undefined, '部分弃用剔除对应证据')
+    assert.deepEqual(partRecord.workspaceApplied, undefined, '证据只登记在待重试来源上')
+    console.log('OK 弃用同步剔除相应证据')
+  }
+
+  // 21. 同一路径从手工解决中变为已应用，Git 状态仍然是 M。
+  {
+    const { repo, store, queue, branch, task } = fixture()
+    const name = 'agentdeck/joint'
+    const sha = branch(name, { 'a.txt': 'joint\n' })
+    const id = task('joint', { branch: name, pendingBranches: [name], retryHeads: { [name]: sha } })
+    write(repo, 'a.txt', 'other\n')
+    await queue.run()
+    assert.equal(store.get(id).integration.workspaceApplied, undefined)
+    const before = git(repo, 'status', '--porcelain=v2')
+    write(repo, 'a.txt', 'joint\n')
+    assert.equal(git(repo, 'status', '--porcelain=v2'), before)
+    await queue.run()
+    const record = store.get(id).integration
+    assert.ok(record.workspaceApplied?.[name], '真实 inspectDelivery 信号应驱动证据写入')
+    assert.equal(await api.countPendingIntegrations(repo, '', store.list()), 0, '真实信号下统计抑制')
+    console.log('OK M→M 首次手工落地驱动证据写入与统计抑制')
+  }
   console.log('MERGE QUEUE SMOKE PASSED')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })

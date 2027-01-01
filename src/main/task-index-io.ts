@@ -144,7 +144,7 @@ export const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
-  'teamCollab', 'teamCollabRef',
+  'teamCollab', 'teamCollabRef', 'deliveryCleanup',
   'roundsUsed', 'handoff', 'continuousRelay', 'relayPlans', 'relayProgress', 'relayMessages', 'relayActions', 'relayGuard', 'relayResources', 'relayControl', 'relayIntent', 'relayRechecked', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'predictionRunModel', 'checkpointOrigin', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'contextUsage', 'contextHistory', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
   'deliveryHandoff', 'deliveryReview', 'deliveryTransferToTaskId', 'deliveryIntegrationNeedsReview', 'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'feedbackDelivery', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps', 'memoryBudget', 'memoryBudgetRequest'

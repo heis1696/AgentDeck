@@ -19,6 +19,17 @@
   font-size: var(--text-caption);
 }
 
+.gw-delivery-history { overflow: hidden; overflow-wrap: anywhere; }
+.gw-history-list { overflow: auto; min-height: 0; padding-right: var(--space-1); user-select: text; }
+.gw-history-list p, .gw-history-list small { color: var(--text-dim); line-height: var(--leading-normal); }
+.gw-history-list small { display: block; font-size: var(--text-caption); }
+.gw-history-list details { margin-top: var(--space-3); padding: var(--space-2); background: var(--bg-inset); border-radius: var(--radius-md); }
+.gw-history-row { display: flex; gap: var(--space-3); padding: var(--space-3) var(--space-1); align-items: center; }
+.gw-history-row + .gw-history-row { border-top: 1px solid var(--border-subtle); }
+.gw-history-row > div { flex: 1; min-width: 0; }
+.gw-history-row svg { color: var(--text-faint); }
+.gw-delivery-history .gw-dialog-foot .gw-dialog-sub { flex: 1; margin: 0; font-size: var(--text-caption); }
+
 .gw-wt-list {
   overflow: auto;
   border: 1px solid var(--border);

@@ -20,6 +20,7 @@ import type { InnerCouncilRecord, InnerCouncilRequest } from '../../shared/inner
 import type { BorrowCall, BorrowMode } from '../../shared/borrow'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from '../collab-types'
 import type { TaskExpectation } from '../store'
+import type { ConfirmDeliveryInput, ConfirmDeliveryResult } from '../delivery-confirmation'
 import type { ReviewMergeOutcome } from '../auto-merge'
 import type { LargeRepoHint } from '../git'
 import type { HostRoleKind, HostWorkspaceKind } from '../prompts/host'
@@ -176,6 +177,8 @@ export interface McpRunBinding {
     | { ok: false; error: string }
   /** 把已审核通过的交付立刻合入当前工作区，逐份返回结果；remaining 为仍未合入的份数 */
   mergeReviewed?(): Promise<{ ok: true; results: Array<{ seq: number } & ReviewMergeOutcome>; remaining: number } | { ok: false; error: string }>
+  /** 对单份交付按审核版本核对或记录人工处置，不执行合入或回收。 */
+  confirmDelivery?(input: ConfirmDeliveryInput): Promise<ConfirmDeliveryResult>
   /** 实时核验子单是否仍匹配报告发出时的版本快照（防止发中换代后读旧全文或跨代审核） */
   matchesChildVersion?(childId: string, expected: TaskExpectation): boolean
   /** 未命中内存报告时查询所属任务磁盘副本路径线索（只查当前 taskId，绝不跨任务泄露） */

@@ -33,12 +33,15 @@
     "opLog": "git-ui:op-log",
     "opUndo": "git-ui:op-undo",
     "openBackupsDir": "git-ui:open-backups-dir",
+    "organizeDeliveryHistory": "git-ui:organize-delivery-history",
     "outputList": "git-ui:output-list",
+    "previewDeliveryHistory": "git-ui:preview-delivery-history",
     "rebasePlan": "git-ui:rebase-plan",
     "refs": "git-ui:refs",
     "repos": "git-ui:repos",
     "restack": "git-ui:restack",
     "restackPlan": "git-ui:restack-plan",
+    "restoreDeliveryArchive": "git-ui:restore-delivery-archive",
     "revealFile": "git-ui:reveal-file",
     "stage": "git-ui:stage",
     "stashOp": "git-ui:stash-op",
@@ -91,6 +94,30 @@
       "wire": ["C:/fixtures/repo"],
       "serviceArgs": ["C:/fixtures/repo"],
       "code": "git-failed"
+    },
+    {
+      "method": "previewDeliveryHistory",
+      "args": ["C:/fixtures/repo"],
+      "wire": ["C:/fixtures/repo"],
+      "serviceArgs": ["C:/fixtures/repo"]
+    },
+    {
+      "method": "organizeDeliveryHistory",
+      "args": [{"dir": "C:/fixtures/repo", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567", "expectedBranch": "main", "confirmed": true, "versions": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}],
+      "wire": [{"dir": "C:/fixtures/repo", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567", "expectedBranch": "main", "confirmed": true, "versions": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}],
+      "serviceArgs": [{"dir": "C:/fixtures/repo", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567", "expectedBranch": "main", "confirmed": true, "versions": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}]
+    },
+    {
+      "method": "organizeDeliveryHistory",
+      "args": [{"dir": "C:/fixtures/repo", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567", "expectedBranch": "main", "confirmed": false, "versions": ["0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"]}],
+      "wire": [{"dir": "C:/fixtures/repo", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567", "expectedBranch": "main", "confirmed": false, "versions": ["0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"]}],
+      "code": "bad-request"
+    },
+    {
+      "method": "restoreDeliveryArchive",
+      "args": [{"dir": "C:/fixtures/repo", "taskId": "task-1", "version": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "confirmed": true}],
+      "wire": [{"dir": "C:/fixtures/repo", "taskId": "task-1", "version": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "confirmed": true}],
+      "serviceArgs": [{"dir": "C:/fixtures/repo", "taskId": "task-1", "version": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "confirmed": true}]
     }
   ]
 }

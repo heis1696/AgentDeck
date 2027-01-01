@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { copyFile, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -9,7 +10,7 @@ import {
   type GitDeliveryVerdict, type ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { GENERATED_EXCLUDES } from '../git'
-import { runGitStream, type GitStreamOptions } from './exec'
+import { runGitStream, runGitStreamForDeliveryInspection, type GitStreamOptions } from './exec'
 import { safePath } from './safe-path'
 
 export interface InspectDeliveryInput {
@@ -17,6 +18,8 @@ export interface InspectDeliveryInput {
   /** 队员自身改动的起点，不含领队基线回放。 */
   baseSha: string
   sourceSha: string
+  /** 仅由已核验恢复凭据的来源解析提供。 */
+  archivedSnapshotSha?: string
   worktreePath?: string
   targetSha: string
   summary?: boolean
@@ -30,15 +33,65 @@ const RAW = [...DIFF, '--raw', '--no-abbrev', '-z']
 const exec = promisify(execFile)
 export const message = (err: unknown) => sanitizeGitOutput(err instanceof Error ? err.message : String(err)).slice(0, 500)
 
-export async function git(root: string, args: string[], opts: GitStreamOptions = {}) {
-  const result = await runGitStream(root, ['--no-replace-objects', ...args], {
-    maxBytes: LIMIT, timeoutMs: TIMEOUT, ...opts
+interface DeliveryObjectDirectories {
+  read?: string
+  write?: string
+  indexes?: ReadonlyMap<string, string>
+}
+
+const objectDirectories = new AsyncLocalStorage<DeliveryObjectDirectories & { pending: Set<Promise<unknown>>; closing: boolean }>()
+
+/** 只作用于本次历史核对所用的交付 Git 封装。 */
+export function withDeliveryObjectDirectories<T>(directories: DeliveryObjectDirectories, inspect: () => Promise<T>): Promise<T> {
+  const scope = { ...directories, pending: new Set<Promise<unknown>>(), closing: false }
+  return objectDirectories.run(scope, async () => {
+    try { return await inspect() } finally {
+      scope.closing = true
+      // Promise.all can reject while sibling Git subprocesses still hold the temporary files.
+      await Promise.allSettled(scope.pending)
+    }
   })
-  if (result.truncated) throw new Error('Git 输出超过核对上限')
-  if (!result.ok || result.timedOut || /^(fatal|error):/m.test(result.stderr)) {
-    throw new Error(result.stderr || '无法读取 Git 数据')
+}
+
+async function deliveryGit(root: string, args: string[], opts: GitStreamOptions, directory?: string) {
+  const command = ['--no-replace-objects', ...args]
+  const options = { maxBytes: LIMIT, timeoutMs: TIMEOUT, ...opts }
+  const scope = objectDirectories.getStore()
+  if (scope?.closing) throw new Error('交付核对已结束')
+  const running = scope
+    ? runGitStreamForDeliveryInspection(root, [
+      '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...command
+    ], options, directory)
+    : runGitStream(root, command, options)
+  scope?.pending.add(running)
+  try {
+    const result = await running
+    if (result.truncated) throw new Error('Git 输出超过核对上限')
+    if (!result.ok || result.timedOut || /^(fatal|error):/m.test(result.stderr)) {
+      throw new Error(result.stderr || '无法读取 Git 数据')
+    }
+    return result
+  } finally {
+    scope?.pending.delete(running)
   }
-  return result
+}
+
+export function git(root: string, args: string[], opts: GitStreamOptions = {}) {
+  const directories = objectDirectories.getStore()
+  const index = directories?.indexes?.get(root)
+  return deliveryGit(root, args, index && !opts.temporaryIndex ? { ...opts, temporaryIndex: index } : opts, directories?.read)
+}
+
+export function gitObjectWriter(root: string, args: string[], opts: GitStreamOptions = {}) {
+  const writer = objectDirectories.getStore()?.write
+  if (!writer && objectDirectories.getStore()) throw new Error('交付核对尚未创建临时对象库')
+  // Git for Windows may register LFS system-wide. Even if attributes change during
+  // inspection, capturing a file must never invoke LFS against the real Git directory.
+  const command = writer ? [
+    '-c', 'filter.lfs.process=', '-c', 'filter.lfs.clean=', '-c', 'filter.lfs.smudge=',
+    '-c', 'filter.lfs.required=true', ...args
+  ] : args
+  return deliveryGit(root, command, opts, writer)
 }
 
 export function oid(value: string): string {
@@ -46,8 +99,9 @@ export function oid(value: string): string {
   return value
 }
 
-export async function temporary<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-delivery-'))
+export async function temporary<T>(fn: (dir: string) => Promise<T>, parent?: string): Promise<T> {
+  const writer = objectDirectories.getStore()?.write
+  const dir = await mkdtemp(path.join(parent ?? (writer ? path.dirname(writer) : os.tmpdir()), 'agentdeck-delivery-'))
   try { return await fn(dir) } finally { await rm(dir, { recursive: true, force: true }) }
 }
 
@@ -67,6 +121,7 @@ export async function deliveryStatus(dir: string): Promise<ParsedPorcelainV2> {
 
 /** 复制索引以保留稀疏位和 stat 缓存。status 禁用可选锁，add/write-tree 只接触副本。 */
 export async function deliverySnapshot(sourceSha: string, dir?: string, knownStatus?: ParsedPorcelainV2): Promise<string> {
+  if (objectDirectories.getStore()) throw new Error('历史核对需要隔离采集的快照')
   oid(sourceSha)
   if (!dir) return sourceSha
   const status = knownStatus ?? await deliveryStatus(dir)
@@ -103,13 +158,13 @@ export async function deliverySnapshot(sourceSha: string, dir?: string, knownSta
   })
 }
 
-interface Entry { mode: string; sha: string }
+export interface Entry { mode: string; sha: string }
 interface Change { path: string; before?: Entry; after?: Entry }
 const equal = (a?: Entry, b?: Entry) => a?.mode === b?.mode && a?.sha === b?.sha
-const regular = (entry?: Entry) => !entry || /^100(644|755)$/.test(entry.mode)
-const binary = (data?: Buffer) => !!data && (data.includes(0) || !Buffer.from(data.toString()).equals(data))
+export const regular = (entry?: Entry) => !entry || /^100(644|755)$/.test(entry.mode)
+export const binary = (data?: Buffer) => !!data && (data.includes(0) || !Buffer.from(data.toString()).equals(data))
 
-function fields(raw: string): string[] {
+export function fields(raw: string): string[] {
   const result = raw.split('\0')
   if (result.pop() !== '' || raw.includes('\uFFFD')) throw new Error('Git 路径编码错误或清单不完整')
   return result
@@ -200,7 +255,7 @@ function verdict(files: GitDeliveryFile[]): GitDeliveryVerdict {
   return files.every(f => f.state === 'missing') ? 'pending' : 'partial'
 }
 
-interface Evidence { file: GitDeliveryFile; change: Change; target?: Entry }
+export interface Evidence { file: GitDeliveryFile; change: Change; target?: Entry }
 
 async function compare(root: string, base: string, snapshot: string, target: string): Promise<Evidence[]> {
   const [ancestor, common, raw] = await Promise.all([
@@ -272,6 +327,7 @@ const reports = new Map<string, Evidence[]>()
 export async function evidence(input: InspectDeliveryInput, snapshot: string, refresh = false) {
   const { root, baseSha, targetSha } = input
   const key = JSON.stringify([root, oid(baseSha), oid(snapshot), oid(targetSha)])
+  if (objectDirectories.getStore()) return compare(root, baseSha, snapshot, targetSha)
   const cached = reports.get(key)
   if (cached && !refresh) return cached
   const rows = await compare(root, baseSha, snapshot, targetSha)
@@ -282,7 +338,7 @@ export async function evidence(input: InspectDeliveryInput, snapshot: string, re
   return rows
 }
 
-interface DiskFile { bytes?: Buffer; mode?: number }
+export interface DiskFile { bytes?: Buffer; mode?: number }
 export interface Plan {
   file: GitDeliveryFile
   original: DiskFile
@@ -310,7 +366,8 @@ async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer) {
     const inputs = [ours, base, theirs]
     const paths = ['ours', 'base', 'theirs']
     await Promise.all(paths.map((name, i) => writeFile(path.join(dir, name), inputs[i] ?? '')))
-    const result = await runGitStream(dir, ['-c', 'merge.conflictStyle=merge', 'merge-file', '-p',
+    const run = objectDirectories.getStore() ? runGitStreamForDeliveryInspection : runGitStream
+    const result = await run(dir, ['-c', 'merge.conflictStyle=merge', 'merge-file', '-p',
       '-L', '工作区', '-L', '基线', '-L', '任务交付', ...paths], { timeoutMs: TIMEOUT, maxBytes: LIMIT, captureBuffer: true })
     if (result.timedOut || result.truncated || result.code === null || result.code < 0 || result.code > 127 || result.stderr) {
       throw new Error('无法安全预演文件合并')
@@ -325,21 +382,69 @@ async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer) {
 }
 
 export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode']): Promise<Plan[]> {
-  if (!rows.length) return []
+  return (await previewFiles(root, rows, mode)).plans
+}
+
+/** 逐层读取交付路径和祖先的索引项，挡住稀疏目录、子模块和未合并项。 */
+export async function scopedIndex(root: string, rows: readonly Evidence[]): Promise<string> {
+  const levels: Set<string>[] = []
+  for (const { change } of rows) {
+    const parts = change.path.split('/')
+    for (let i = 0; i < parts.length; i++) {
+      (levels[i] ??= new Set()).add(parts.slice(0, i + 1).join('/'))
+    }
+  }
+  let output = ''
+  for (const level of levels) {
+    let args: string[] = []
+    let length = 0
+    const flush = async () => {
+      if (!args.length) return
+      output += (await git(root, ['ls-files', '--sparse', '-t', '--stage', '-z', '--', ...args])).stdout
+      args = []
+      length = 0
+    }
+    for (const name of level) {
+      const glob = name.replace(/[[*?]/g, '[$&]')
+      const pathspecs = [`:(literal)${name}`, `:(exclude,glob)${glob}/?*`, `:(exclude,glob)${glob}/?*/**`]
+      const size = JSON.stringify(pathspecs).length
+      if (length + size > 12_000) await flush()
+      args.push(...pathspecs)
+      length += size
+    }
+    await flush()
+  }
+  return output
+}
+
+export function parseScopedIndex(index: string, scoped: boolean): { tracked: Map<string, Entry>; unsafe: Set<string> } {
+  const tracked = new Map<string, Entry>()
+  const unsafe = new Set<string>()
+  for (const line of fields(index)) {
+    const m = /^(\w) (\d{6}) ([a-f0-9]+) (\d)\t([\s\S]+)$/.exec(line)
+    if (!m) throw new Error('无法解析主工作区索引')
+    const name = scoped ? m[5].replace(/\/$/, '') : m[5]
+    tracked.set(name, { mode: m[2], sha: oid(m[3]) })
+    if (m[1] === 'S' || m[4] !== '0' || !regular(tracked.get(name))) unsafe.add(name)
+  }
+  return { tracked, unsafe }
+}
+
+const conflictMarker = /^(?:<{7,}|\|{7,}|={7,}|>{7,})(?:[ \t]|\r?$)/m
+
+async function previewFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode'],
+  inspection?: { baseSha: string; snapshotSha: string; summary?: boolean }) {
+  const plans: Plan[] = []
+  const appliedPaths = new Set<string>()
+  let workspaceApplied = !!inspection && rows.length > 0
+  if (!rows.length) return { plans, workspaceApplied, appliedPaths, tracked: new Map<string, Entry>(), unsafe: new Set<string>() }
   const [index, config, blob] = await Promise.all([
-    git(root, ['ls-files', '-t', '--stage', '-z']),
+    inspection ? scopedIndex(root, rows) : git(root, ['ls-files', '-t', '--stage', '-z']).then(result => result.stdout),
     git(root, ['config', '--default', 'false', 'core.autocrlf']),
     blobs(root, rows.flatMap(({ change, target }) => [change.before, change.after, target]))
   ])
-  const tracked = new Map<string, Entry>()
-  const unsafe = new Set<string>()
-  for (const line of fields(index.stdout)) {
-    const m = /^(\w) (\d{6}) ([a-f0-9]+) (\d)\t([\s\S]+)$/.exec(line)
-    if (!m) throw new Error('无法解析主工作区索引')
-    tracked.set(m[5], { mode: m[2], sha: oid(m[3]) })
-    if (m[1] === 'S' || m[4] !== '0' || !regular(tracked.get(m[5]))) unsafe.add(m[5])
-  }
-  const plans: Plan[] = []
+  const { tracked, unsafe } = parseScopedIndex(index, !!inspection)
+  const needsTextDiff = new Set<string>()
   let bytes = 0
   for (const row of rows) {
     const { target, change: { path: name, before, after } } = row
@@ -357,6 +462,8 @@ export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDe
     } catch (error) {
       plan.skip = message(error)
       file.merge = 'unknown'
+      workspaceApplied = false
+      if (inspection?.summary) break
       continue
     }
     const { bytes: original, mode: originalMode } = plan.original
@@ -384,6 +491,8 @@ export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDe
     }
     if (plan.skip) {
       file.merge = 'conflict'
+      workspaceApplied = false
+      if (inspection?.summary) break
       continue
     }
     if (output) {
@@ -398,24 +507,105 @@ export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDe
     }
     file.merge = conflict ? 'conflict'
       : sameBytes(original, plan.next.bytes) && originalMode === plan.next.mode ? 'applied' : 'clean'
+    if (inspection) {
+      const beforeBytes = blob(before), afterBytes = blob(after)
+      // Windows 的可执行位由索引体现，磁盘 stat 无法提供此证据。
+      const actualMode = process.platform === 'win32' ? indexed?.mode ?? '100644'
+        : ((originalMode ?? 0) & 0o100) ? '100755' : '100644'
+      const exact = sameBytes(original, afterBytes)
+      const modeOnly = !!before && !!after && before.sha === after.sha
+      const checkoutEol = !isBinary && !beforeBytes?.includes('\r\n') && !afterBytes?.includes('\r\n')
+        && (!original?.includes('\r\n') || !original.toString().replace(/\r\n/g, '').includes('\n'))
+      const sameContent = exact || (checkoutEol && sameBytes(ours, theirs))
+      const fileApplied = !conflict && sameBytes(ours, output) && !(original && !binary(original) && conflictMarker.test(original.toString()))
+        && (!after || (!!original && (before?.mode === after.mode || actualMode === after.mode)))
+        && (sameContent || modeOnly || (!!before && !!after && !!original && checkoutEol && !sameBytes(base, theirs)))
+      if (fileApplied) {
+        if (!exact && !modeOnly) needsTextDiff.add(name)
+        appliedPaths.add(name)
+      } else {
+        workspaceApplied = false
+        if (inspection.summary) break
+      }
+    }
   }
-  return plans
+  if (inspection && needsTextDiff.size && (workspaceApplied || !inspection.summary)) {
+    // diff 属性可将合法 UTF-8 声明为二进制。只有 Git 确认是文本才接受非精确字节匹配。
+    const diff = await git(root, ['diff', ...DIFF, '--numstat', '-z', inspection.baseSha, inspection.snapshotSha, '--'])
+    for (const line of fields(diff.stdout)) {
+      const match = /^\d+\t\d+\t([\s\S]+)$/.exec(line)
+      if (match) needsTextDiff.delete(match[1])
+    }
+    for (const unconfirmed of needsTextDiff) {
+      appliedPaths.delete(unconfirmed)
+      workspaceApplied = false
+    }
+  }
+  return { plans, workspaceApplied, appliedPaths, tracked, unsafe }
 }
 
-export async function inspectDelivery(input: InspectDeliveryInput, status?: ParsedPorcelainV2): Promise<GitDeliveryReport> {
+export interface InspectedDeliveryDetails {
+  report: GitDeliveryReport
+  rows: Evidence[]
+  plans?: Plan[]
+  appliedPaths?: Set<string>
+  tracked?: Map<string, Entry>
+  unsafe?: Set<string>
+}
+
+export async function inspectDeliveryDetailed(input: InspectDeliveryInput, status?: ParsedPorcelainV2): Promise<InspectedDeliveryDetails> {
   let snapshotSha = input.sourceSha
   const baseSha = input.baseSha
   try {
-    snapshotSha = await deliverySnapshot(input.sourceSha, input.worktreePath, status)
+    snapshotSha = input.archivedSnapshotSha ?? await deliverySnapshot(input.sourceSha, input.worktreePath, status)
     const rows = await evidence(input, snapshotSha)
     const files = rows.map(r => ({ ...r.file }))
-    if (!input.summary) {
-      const plans = await planFiles(input.root, rows.filter(x => x.file.state !== 'identical' && x.file.state !== 'superseded'), 'merge')
-      const previews = new Map(plans.map(p => [p.file.path, p.file]))
-      for (const file of files) Object.assign(file, previews.get(file.path))
+    const committed = verdict(files)
+    let workspaceApplied = false
+    let plans: Plan[] | undefined
+    let appliedPaths: Set<string> | undefined
+    let tracked: Map<string, Entry> | undefined
+    let unsafe: Set<string> | undefined
+    if (committed !== 'landed' && committed !== 'empty') {
+      try {
+        const preview = await previewFiles(input.root, rows, 'merge', { baseSha, snapshotSha, summary: input.summary })
+        workspaceApplied = preview.workspaceApplied
+        plans = preview.plans
+        appliedPaths = preview.appliedPaths
+        tracked = preview.tracked
+        unsafe = preview.unsafe
+        if (!input.summary) {
+          const previews = new Map(preview.plans.map(p => [p.file.path, p.file]))
+          for (const file of files) {
+            if (file.state !== 'identical' && file.state !== 'superseded') Object.assign(file, previews.get(file.path))
+          }
+        }
+      } catch {
+        // 工作区不可核对时仍可报告目标提交的结论。
+        for (const file of files) {
+          if (file.state !== 'identical' && file.state !== 'superseded') file.merge = 'unknown'
+        }
+      }
     }
-    return { baseSha, snapshotSha, includesUncommitted: snapshotSha !== input.sourceSha, verdict: verdict(files), files: input.summary ? [] : files }
+    return {
+      report: {
+        baseSha, snapshotSha, includesUncommitted: snapshotSha !== input.sourceSha, verdict: committed,
+        files: input.summary ? [] : files, ...(workspaceApplied ? { workspaceApplied: true } : {})
+      },
+      rows,
+      ...(plans ? { plans, appliedPaths, tracked, unsafe } : {})
+    }
   } catch (error) {
-    return { baseSha, snapshotSha, includesUncommitted: snapshotSha !== input.sourceSha, files: [], verdict: 'unknown', reason: message(error) }
+    return {
+      report: {
+        baseSha, snapshotSha, includesUncommitted: snapshotSha !== input.sourceSha, files: [],
+        verdict: 'unknown', reason: message(error)
+      },
+      rows: []
+    }
   }
+}
+
+export async function inspectDelivery(input: InspectDeliveryInput, status?: ParsedPorcelainV2): Promise<GitDeliveryReport> {
+  return (await inspectDeliveryDetailed(input, status)).report
 }

@@ -972,6 +972,12 @@ console.log('3. 端到端 MCP 委派闭环：')
     const TUNE_PROPOSAL_SCHEMA_DELTA_BYTES = -22
     // P-5 审核与合入分开：领队画像各 +1 工具 agentdeck_merge_reviewed（无参数，inputSchema +62B），submit_review 描述同步缩短
     const P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES = 62
+    // P-6 交付核对对账（agentdeck_confirm_delivery，挂核对端口领队画像 +1 工具，静态 schema）批准的精确增量（UTF-8 字节）：
+    // inputSchema +932B；顶层描述 +531B；含分隔符的总 JSON +1533B；b1 / legacy 两态同增量（工具定义不含协议分支）。
+    // 仅影响装配 confirmDelivery 端口的 5 类领队画像（worker / solo / office / consult / council 两态均 +0B）
+    const P6_CONFIRM_DELIVERY_SCHEMA_DELTA_BYTES = 932
+    const P6_CONFIRM_DELIVERY_DESC_DELTA_BYTES = 531
+    const P6_CONFIRM_DELIVERY_TOTAL_DELTA_BYTES = 1533
     // agentdeck_todo：10 类任务画像各 +1 工具，两种协作协议使用同一 schema。
     const TODO_TOOL_DELTA_BYTES = 477
     const TODO_SCHEMA_DELTA_BYTES = 332
@@ -1000,12 +1006,17 @@ console.log('3. 端到端 MCP 委派闭环：')
     // - 2026-12-28 施工计划登记 P-3（agentdeck_register_relay_plan，canHandoff 画像各 +1 工具，两态同增量
     //   json +982 / schema +579 / desc +330）：leader-full 实测 22577->23559 / 15460->16039 / 5437->5767，预算按实测定稿；
     //   solo 实测 12018->13000 / 8034->8613 / 3044->3374，预算按实测定稿
+    // - 交付核对对账 P-6（agentdeck_confirm_delivery，装配 confirmDelivery 端口的 5 类领队画像各 +1 工具，两态同增量
+    //   json +1533 / schema +932 / desc +531）：leader-basic 实测 6717->8250 / 4392->5324 / 1801->2332；
+    //   leader-full 实测 24219->25752 / 16409->17341 / 5929->6460；roster-1 实测 7447->8980 / 4865->5797 / 1993->2524；
+    //   roster-5 实测 7762->9295 / 4953->5885 / 2220->2751；roster-20 实测 8988->10521 / 5283->6215 / 3116->3647，预算按实测定稿；
+    //   worker / solo / office / consult / council：实测 +0B，预算不动
     const PROFILE_BUDGETS = {
-      'leader-basic': { toolsCount: 8, maxToolsJsonBytes: 6877, maxInputSchemasJsonBytes: 4532, maxTopLevelDescriptionBytes: 1867 },
-      'leader-full': { toolsCount: 28, maxToolsJsonBytes: 24277, maxInputSchemasJsonBytes: 16432, maxTopLevelDescriptionBytes: 5967 },
-      'leader-roster-1': { toolsCount: 9, maxToolsJsonBytes: 7627, maxInputSchemasJsonBytes: 5032, maxTopLevelDescriptionBytes: 2067 },
-      'leader-roster-5': { toolsCount: 9, maxToolsJsonBytes: 7977, maxInputSchemasJsonBytes: 5132, maxTopLevelDescriptionBytes: 2307 },
-      'leader-roster-20': { toolsCount: 9, maxToolsJsonBytes: 9277, maxInputSchemasJsonBytes: 5482, maxTopLevelDescriptionBytes: 3237 },
+      'leader-basic': { toolsCount: 9, maxToolsJsonBytes: 8350, maxInputSchemasJsonBytes: 5400, maxTopLevelDescriptionBytes: 2380 },
+      'leader-full': { toolsCount: 29, maxToolsJsonBytes: 26000, maxInputSchemasJsonBytes: 17600, maxTopLevelDescriptionBytes: 6560 },
+      'leader-roster-1': { toolsCount: 10, maxToolsJsonBytes: 9100, maxInputSchemasJsonBytes: 5880, maxTopLevelDescriptionBytes: 2580 },
+      'leader-roster-5': { toolsCount: 10, maxToolsJsonBytes: 9400, maxInputSchemasJsonBytes: 5970, maxTopLevelDescriptionBytes: 2810 },
+      'leader-roster-20': { toolsCount: 10, maxToolsJsonBytes: 10650, maxInputSchemasJsonBytes: 6300, maxTopLevelDescriptionBytes: 3710 },
       worker: { toolsCount: 5, maxToolsJsonBytes: 2457, maxInputSchemasJsonBytes: 1402, maxTopLevelDescriptionBytes: 717 },
       solo: { toolsCount: 16, maxToolsJsonBytes: 13477, maxInputSchemasJsonBytes: 8945, maxTopLevelDescriptionBytes: 3461 },
       office: { toolsCount: 8, maxToolsJsonBytes: 5477, maxInputSchemasJsonBytes: 3382, maxTopLevelDescriptionBytes: 1557 },
@@ -1013,8 +1024,11 @@ console.log('3. 端到端 MCP 委派闭环：')
       council: { toolsCount: 4, maxToolsJsonBytes: 1792, maxInputSchemasJsonBytes: 977, maxTopLevelDescriptionBytes: 552 }
     }
 
-    const buildProfileSpecs = (collabProtocol, suffix) => [
-      ['leader-basic', makeProfileBinding(`p_leader_basic_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(3), collabProtocol })],
+    // 交付核对端口：仅 5 类领队画像装配（权限闸 = TaskRunner 只为有权限领队挂端口，队员/单兵不扩大暴露）
+    const confirmDeliveryPort = { confirmDelivery: async () => ({ ok: false, error: 'noop' }) }
+
+    const makeProfileSpecs = (collabProtocol, suffix) => [
+      ['leader-basic', makeProfileBinding(`p_leader_basic_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(3), collabProtocol }, confirmDeliveryPort)],
       ['leader-full', makeProfileBinding(`p_leader_full_${suffix}`, {
         roleKind: 'leader',
         subordinates: makeWorkers(3),
@@ -1032,10 +1046,10 @@ console.log('3. 端到端 MCP 委派闭环：')
         canBorrow: true,
         canConveneCouncil: true,
         collabProtocol
-      }, stubPorts)],
-      ['leader-roster-1', makeProfileBinding(`p_roster_1_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(1), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
-      ['leader-roster-5', makeProfileBinding(`p_roster_5_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(5), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
-      ['leader-roster-20', makeProfileBinding(`p_roster_20_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(20), canInvestigate: true, hasInvestigateTool: true, collabProtocol })],
+      }, { ...stubPorts, ...confirmDeliveryPort })],
+      ['leader-roster-1', makeProfileBinding(`p_roster_1_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(1), canInvestigate: true, hasInvestigateTool: true, collabProtocol }, confirmDeliveryPort)],
+      ['leader-roster-5', makeProfileBinding(`p_roster_5_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(5), canInvestigate: true, hasInvestigateTool: true, collabProtocol }, confirmDeliveryPort)],
+      ['leader-roster-20', makeProfileBinding(`p_roster_20_${suffix}`, { roleKind: 'leader', subordinates: makeWorkers(20), canInvestigate: true, hasInvestigateTool: true, collabProtocol }, confirmDeliveryPort)],
       ['worker', makeProfileBinding(`p_worker_${suffix}`, { roleKind: 'worker', canReadParentTask: true, collabProtocol }, { readParentTask: stubPorts.readParentTask, workspaceMemory: stubPorts.workspaceMemory })],
       ['solo', makeProfileBinding(`p_solo_${suffix}`, {
         roleKind: 'solo',
@@ -1052,6 +1066,8 @@ console.log('3. 端到端 MCP 委派闭环：')
       ['consult', makeProfileBinding(`p_consult_${suffix}`, { roleKind: 'consult', readOnlyWorkspace: true, workspaceKind: 'shared-readonly', collabProtocol }, { workspaceMemory: stubPorts.workspaceMemory })],
       ['council', makeProfileBinding(`p_council_${suffix}`, { roleKind: 'council', readOnlyWorkspace: true, workspaceKind: 'shared-readonly', collabProtocol }, { workspaceMemory: stubPorts.workspaceMemory })]
     ]
+
+    const buildProfileSpecs = (collabProtocol, suffix) => makeProfileSpecs(collabProtocol, suffix)
 
     const srv7 = new mcpMod.McpDelegationServer()
     const fetchProfileTools = async (profileName, binding, id) => {
@@ -1171,8 +1187,8 @@ console.log('3. 端到端 MCP 委派闭环：')
       `7：convene_council 描述体积严格小于压缩前基线且不超上限（${councilDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.councilDescBytes}B，上限 ${DESCRIPTION_BUDGETS.councilDescMaxBytes}B）`
     )
     check(
-      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.topLevelDescriptionBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.toolsJsonBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES - P6_CONFIRM_DELIVERY_DESC_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.topLevelDescriptionBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES - P6_CONFIRM_DELIVERY_TOTAL_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.toolsJsonBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
       '7：leader-full 扣除 P-1、P-2、P-3、todo 与 memory_budget 增量后，描述和总 JSON 体积均严格小于压缩前基线'
     )
     check(
@@ -1225,7 +1241,7 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
     // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B、P-5 主动合入 +62B = 16077B（27 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES + TODO_SCHEMA_DELTA_BYTES + MEMORY_BUDGET_DELTAS.leader.inputSchemasJsonBytes
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES + TODO_SCHEMA_DELTA_BYTES + P6_CONFIRM_DELIVERY_SCHEMA_DELTA_BYTES + MEMORY_BUDGET_DELTAS.leader.inputSchemasJsonBytes
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
@@ -3381,6 +3397,252 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
 
     await srv18.close()
+  }
+
+  // ================= 19. agentdeck_confirm_delivery 对账申报：正反例、pending 回传、受限模式与角色权限 =================
+  console.log('19. confirm_delivery 对账申报、受限模式与角色权限：')
+  {
+    const srv19 = new mcpMod.McpDelegationServer()
+    // 工作区仅为快照 fixture 数据（不触达文件系统），按平台边界规则用系统临时目录拼接
+    const fixtureWorkdir19 = path.join(os.tmpdir(), 'agentdeck-confirm-delivery-fixture')
+    const hex64 = 'a'.repeat(64)
+    const hex64b = 'b'.repeat(64)
+    const confirmCalls19 = []
+    const runState19 = fbStoreMod.createRunFeedbackState('t_confirm_delivery', 'run_cd_1')
+    const ep19 = await srv19.registerRun({
+      taskId: 't_confirm_delivery',
+      runId: 'run_cd_1',
+      feedbackState: runState19,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_confirm_delivery',
+        title: 'confirm-delivery',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: fixtureWorkdir19,
+        subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }],
+        consultPeers: [],
+        remainingRounds: 3,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: true,
+        canConcludeRelay: true,
+        canAskUser: true
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      todo: () => ({ ok: true, todos: [] }),
+      validateHandoff: () => ({ ok: true }),
+      readRelayMail: () => ({ ok: true, messages: [] }),
+      askUser: () => ({ ok: false, error: 'ask-noop' }),
+      onConcludeRelay: () => {},
+      confirmDelivery: async (input) => {
+        confirmCalls19.push(input)
+        if (input.branch === 'agentdeck/task-1-fix') {
+          if (input.disposition === 'applied') return { ok: true, branch: input.branch, status: 'applied' }
+          return { ok: true, branch: input.branch, status: input.disposition }
+        }
+        if (input.branch === 'agentdeck/task-2-pending') {
+          return { ok: true, branch: input.branch, status: 'pending', version: hex64b, paths: ['src/a.ts', 'src/b.ts'] }
+        }
+        return { ok: false, error: '未知交付来源分支：该声明未出现在本运行待核对清单中（裸声明拒绝）' }
+      }
+    })
+
+    const tools19 = (await mcpPost(ep19, { jsonrpc: '2.0', id: 1900, method: 'tools/list' })).json.result.tools
+    const cdTool = tools19.find((t) => t.name === 'agentdeck_confirm_delivery')
+    check(
+      !!cdTool
+      && JSON.stringify(cdTool.inputSchema.required) === JSON.stringify(['branch', 'disposition'])
+      && cdTool.inputSchema.additionalProperties === false
+      && JSON.stringify(cdTool.inputSchema.properties.disposition.enum) === JSON.stringify(['applied', 'resolved', 'superseded'])
+      && cdTool.inputSchema.properties.version.pattern === '^[0-9a-f]{64}$'
+      && cdTool.inputSchema.properties.reason.maxLength === 1000
+      && cdTool.description.includes('不执行合入')
+      && cdTool.description.includes('不清理分支')
+      && !/seq|单号 #\d/.test(JSON.stringify(cdTool.inputSchema)),
+      '19A：confirm_delivery 静态暴露（挂端口领队），schema 锁定 required/enum/pattern/maxLength 且不嵌动态单号'
+    )
+    // 会话内 tools/list 稳定（Prompt Cache 前缀）
+    const tools19Again = (await mcpPost(ep19, { jsonrpc: '2.0', id: 1901, method: 'tools/list' })).json.result.tools
+    check(JSON.stringify(tools19Again) === JSON.stringify(tools19), '19A-2：confirm_delivery 暴露后 tools/list 跨回合逐字节稳定')
+
+    // 19B 正例：applied 带/不带 version、resolved、superseded——参数白名单原样转交，无多余键
+    const appliedWithVersion = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: ' agentdeck/task-1-fix ', disposition: 'applied', version: hex64 }, 1902)
+    check(!appliedWithVersion.isError && appliedWithVersion.payload.ok === true && appliedWithVersion.payload.status === 'applied'
+      && appliedWithVersion.payload.branch === 'agentdeck/task-1-fix'
+      && confirmCalls19.length === 1
+      && JSON.stringify(confirmCalls19[0]) === JSON.stringify({ branch: 'agentdeck/task-1-fix', disposition: 'applied', version: hex64 }),
+      '19B：applied+version 原样转交（分支去空白、无多余键），回执透传 status=applied')
+    const appliedNoVersion = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'applied' }, 1903)
+    check(!appliedNoVersion.isError && confirmCalls19.length === 2
+      && JSON.stringify(confirmCalls19[1]) === JSON.stringify({ branch: 'agentdeck/task-1-fix', disposition: 'applied' }),
+      '19B-2：applied 不带 version 时不虚构字段，键集合精确为 branch+disposition')
+    const resolvedRes = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'resolved', version: hex64, reason: '  保留工作区手工修复内容  ' }, 1904)
+    check(!resolvedRes.isError && resolvedRes.payload.status === 'resolved'
+      && JSON.stringify(confirmCalls19[2]) === JSON.stringify({ branch: 'agentdeck/task-1-fix', disposition: 'resolved', version: hex64, reason: '保留工作区手工修复内容' }),
+      '19B-3：resolved 必附 version+reason（去空转交）')
+    const supersededRes = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'superseded', version: hex64, reason: 'r'.repeat(1000) }, 1905)
+    check(!supersededRes.isError && supersededRes.payload.status === 'superseded'
+      && confirmCalls19[3].reason === 'r'.repeat(1000),
+      '19B-4：superseded 接受恰好 1000 字符 reason')
+
+    // 19C pending：路径与版本原样回传，引导先 applied 再按真实情况决定
+    const pendingRes = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-2-pending', disposition: 'applied' }, 1906)
+    check(!pendingRes.isError && pendingRes.payload.status === 'pending'
+      && pendingRes.payload.version === hex64b
+      && JSON.stringify(pendingRes.payload.paths) === JSON.stringify(['src/a.ts', 'src/b.ts'])
+      && pendingRes.payload.nextStep.includes('applied')
+      && pendingRes.payload.nextStep.includes('resolved'),
+      '19C：pending 原样回传 paths+version，引导人工应用后先 applied 核对再按真实情况决定')
+
+    // 19D 反例：非法参数全部拒绝且不触达绑定端口
+    const badArgs = [
+      [{ disposition: 'applied' }, 'branch 缺失'],
+      [{ branch: 'main', disposition: 'applied' }, 'branch 非 agentdeck/ 来源'],
+      [{ branch: 'agentdeck/', disposition: 'applied' }, 'branch 前缀后为空'],
+      [{ branch: 'agentdeck/t x', disposition: 'applied' }, 'branch 含空白'],
+      [{ branch: 'agentdeck/a..b', disposition: 'applied' }, 'branch 含 ..'],
+      [{ branch: 'agentdeck/task-1-fix' }, 'disposition 缺失'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'merge' }, 'disposition 非法'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'applied', reason: '不该带' }, 'applied 携带 reason'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'applied', version: 'A'.repeat(64) }, 'version 大写'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'applied', version: 'a'.repeat(63) }, 'version 63 位'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'applied', version: 'zz'.repeat(32) }, 'version 非 hex'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'resolved' }, 'resolved 缺 version'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'resolved', version: hex64 }, 'resolved 缺 reason'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'resolved', version: hex64, reason: '   ' }, 'resolved reason 全空白'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'resolved', version: hex64, reason: 'r'.repeat(1001) }, 'reason 超 1000'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'superseded', version: hex64, reason: 'ok', seq: 1 }, '额外参数 seq'],
+      [{ branch: 'agentdeck/task-1-fix', disposition: 'superseded', version: hex64, reason: 'ok', note: 'x' }, '额外参数 note']
+    ]
+    const callsBeforeBad = confirmCalls19.length
+    let badAllRejected = true
+    let badId = 1910
+    for (const [args, label] of badArgs) {
+      const res = await mcpCall(ep19, 'agentdeck_confirm_delivery', args, ++badId)
+      if (!(res.isError && res.payload.ok === false && typeof res.payload.error === 'string' && res.payload.error)) badAllRejected = false
+      check(res.isError && res.payload.ok === false, `19D：拒绝 ${label}`)
+    }
+    check(badAllRejected && confirmCalls19.length === callsBeforeBad, '19D：全部非法参数在触达绑定端口前被拒（绑定零调用）')
+
+    // 19E 裸声明：形态合法但绑定核对不出的分支原样透传 ok:false
+    const bareClaim = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-9-unknown', disposition: 'resolved', version: hex64, reason: '凭空声明' }, 1930)
+    check(bareClaim.isError && bareClaim.payload.ok === false && bareClaim.payload.error.includes('裸声明拒绝'),
+      '19E：绑定核对不出的裸声明透传 isError（核对权在端口）')
+
+    // 19F 角色权限：不扩大暴露——solo/队员即使误挂端口也不在 tools/list，运行时再拒；无端口领队运行时拒
+    const epSolo = await srv19.registerRun({
+      taskId: 't_confirm_solo', runId: 'run_cd_solo', isActive: () => true, getInstructions: () => '',
+      getContextSnapshot: () => ({ taskId: 't_confirm_solo', title: 'solo', roleKind: 'solo', workspaceKind: 'main-workspace', workdir: fixtureWorkdir19, subordinates: [], consultPeers: [], remainingRounds: 3, currentDepth: 0, maxDepth: 3, spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }), submitReview: async () => ({ ok: true }), recordRound: () => {}, validateHandoff: () => ({ ok: false, error: 'noop' }),
+      confirmDelivery: async () => ({ ok: true, branch: 'agentdeck/x', status: 'applied' })
+    })
+    const soloTools = (await mcpPost(epSolo, { jsonrpc: '2.0', id: 1931, method: 'tools/list' })).json.result.tools
+    const soloCall = await mcpCall(epSolo, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'applied' }, 1932)
+    check(!soloTools.some((t) => t.name === 'agentdeck_confirm_delivery') && soloCall.isError && soloCall.payload.error.includes('只有领队任务'),
+      '19F：solo 不暴露也不受理 confirm_delivery（tools/list 与运行时双闸）')
+    const epNoPort = await srv19.registerRun({
+      taskId: 't_confirm_noport', runId: 'run_cd_noport', isActive: () => true, getInstructions: () => '',
+      getContextSnapshot: () => ({ taskId: 't_confirm_noport', title: 'noport', roleKind: 'leader', workspaceKind: 'main-workspace', workdir: fixtureWorkdir19, subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }], consultPeers: [], remainingRounds: 3, currentDepth: 0, maxDepth: 3, spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }), submitReview: async () => ({ ok: true }), recordRound: () => {}, validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const noPortTools = (await mcpPost(epNoPort, { jsonrpc: '2.0', id: 1933, method: 'tools/list' })).json.result.tools
+    const noPortCall = await mcpCall(epNoPort, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'applied' }, 1934)
+    check(!noPortTools.some((t) => t.name === 'agentdeck_confirm_delivery') && noPortCall.isError && noPortCall.payload.error.includes('没有交付核对端口'),
+      '19F-2：未挂核对端口的领队不暴露工具，强行调用被运行时拒绝')
+
+    // 19G 收编交付（无名册影子领队）场景同样暴露 confirm_delivery
+    const shadowState = fbStoreMod.createRunFeedbackState('t_confirm_shadow', 'run_cd_shadow')
+    shadowState.registry.registerDelegateBatch([{
+      seq: 1, childId: 't_shadow_child', worker: 'Worker1', title: '收编单', status: 'done', fullText: 'SHADOW_TEXT', reviewable: true
+    }], { replaceReviewWindow: true })
+    const epShadow = await srv19.registerRun({
+      taskId: 't_confirm_shadow', runId: 'run_cd_shadow', feedbackState: shadowState, isActive: () => true, getInstructions: () => '',
+      getContextSnapshot: () => ({ taskId: 't_confirm_shadow', title: 'shadow', roleKind: 'leader', workspaceKind: 'main-workspace', workdir: fixtureWorkdir19, subordinates: [], consultPeers: [], remainingRounds: 3, currentDepth: 0, maxDepth: 3, spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }), submitReview: async () => ({ ok: true }), recordRound: () => {}, validateHandoff: () => ({ ok: false, error: 'noop' }),
+      confirmDelivery: async () => ({ ok: true, branch: 'agentdeck/x', status: 'applied' })
+    })
+    const shadowTools = (await mcpPost(epShadow, { jsonrpc: '2.0', id: 1935, method: 'tools/list' })).json.result.tools
+    check(shadowTools.some((t) => t.name === 'agentdeck_confirm_delivery') && shadowTools.some((t) => t.name === 'agentdeck_merge_reviewed'),
+      '19G：无名册但有收编报告的影子领队同样暴露 confirm_delivery（与 merge_reviewed 同列）')
+
+    // 19H 受限模式（runState.deliveryCheckActive）：只放行 confirm_delivery、只读查询、ask_user 与原权限闸内的接力/收官
+    runState19.deliveryCheckActive = true
+    const callsBeforeRestricted = confirmCalls19.length
+    const restrictedError = (payload) => typeof payload?.error === 'string' && payload.error.includes('交付核对回合')
+    const ctxOk = await mcpCall(ep19, 'agentdeck_context', {}, 1940)
+    const todoRead = await mcpCall(ep19, 'agentdeck_todo', {}, 1941)
+    const guidance = await mcpCall(ep19, 'agentdeck_read_guidance', {}, 1942)
+    const cdOk = await mcpCall(ep19, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'applied' }, 1943)
+    const askNoop = await mcpCall(ep19, 'agentdeck_ask_user', { questions: [{ question: '如何处置该分支？', options: [{ label: '保留' }] }] }, 1944)
+    const handoffOk = await mcpCall(ep19, 'agentdeck_handoff_phase', { start: 'parked', brief: '核对完成后停留待启动' }, 1945)
+    const concludeOk = await mcpCall(ep19, 'agentdeck_conclude_relay', { status: 'paused', summary: '待核对完成后再收官' }, 1946)
+    const reportDeniedNormally = await mcpCall(ep19, 'agentdeck_read_report', { seq: 1 }, 1947)
+    check(!ctxOk.isError && !todoRead.isError && !guidance.isError, '19H：受限模式放行只读查询（context/todo 读/read_guidance）')
+    check(!cdOk.isError && cdOk.payload.ok === true && confirmCalls19.length === callsBeforeRestricted + 1,
+      '19H-2：受限模式放行 agentdeck_confirm_delivery 并照常转交')
+    check(askNoop.payload?.error === 'ask-noop', '19H-3：受限模式放行 ask_user（闸后按原路径返回）')
+    check(!handoffOk.isError && handoffOk.payload.accepted === true && !concludeOk.isError && concludeOk.payload.accepted === true,
+      '19H-4：受限模式放行接力/收官申报（原权限内）')
+    check(reportDeniedNormally.isError && !restrictedError(reportDeniedNormally.payload),
+      '19H-5：read_report 穿过受限闸后按正常「找不到报告」路径拒绝')
+
+    const restrictedWrites = [
+      ['agentdeck_dispatch_worker', { to: 'Worker1', prompt: '再派一单' }, true],
+      ['agentdeck_followup_worker', { childTaskId: 'x', prompt: '补一刀' }, true],
+      ['agentdeck_submit_review', { seq: 1, verdict: 'pass' }, false],
+      ['agentdeck_merge_reviewed', {}, false],
+      ['agentdeck_investigate', { to: 'Worker1', prompt: '查一下' }, true],
+      ['agentdeck_consult_captain', { to: 'Worker1', prompt: '问问' }, true],
+      ['agentdeck_borrow_worker', { to: 'PeerCap', prompt: '借一下' }, true],
+      ['agentdeck_convene_council', { topic: 'x', members: [{ name: 'a', prompt: 'b' }] }, true],
+      ['agentdeck_register_relay_plan', { plan: 'p', reason: 'r' }, true],
+      ['agentdeck_record_round', { outcome: 'action', reason: 'r' }, false],
+      ['agentdeck_memory_upsert', { category: 'pitfall', title: 't', content: 'c' }, false],
+      ['agentdeck_memory_delete', { id: 'x' }, false],
+      ['agentdeck_family_note_add', { content: 'c' }, false],
+      ['agentdeck_todo', { todos: [{ content: '写待办', status: 'pending' }] }, false],
+      ['agentdeck_clone_worker', { from: 'w', name: 'n', systemPrompt: 's', scope: 'global' }, false]
+    ]
+    let restrictedWritesOk = true
+    let restrictedId = 1950
+    for (const [name, args, isAsync] of restrictedWrites) {
+      const res = await mcpCall(ep19, name, args, ++restrictedId)
+      const gateRejected = res.isError && restrictedError(res.payload)
+      if (!gateRejected || (isAsync && res.payload.accepted !== false) || (!isAsync && 'accepted' in res.payload)) restrictedWritesOk = false
+      if (!gateRejected) console.log(`    [restricted-miss] ${name} -> ${JSON.stringify(res.payload).slice(0, 160)}`)
+    }
+    check(restrictedWritesOk, '19H-6：受限模式拒绝派单/追问/审核/再次合入及各类写操作，异步拒绝保留 accepted:false，同步拒绝不带 accepted')
+
+    runState19.deliveryCheckActive = false
+    const roundAfter = await mcpCall(ep19, 'agentdeck_record_round', { outcome: 'action', reason: '核对完成恢复常态' }, 1970)
+    const dispatchAfter = await mcpCall(ep19, 'agentdeck_dispatch_worker', { to: 'Ghost', prompt: '干活' }, 1971)
+    const todoWriteAfter = await mcpCall(ep19, 'agentdeck_todo', { todos: [{ content: '恢复写待办', status: 'pending' }] }, 1972)
+    check(!roundAfter.isError && !todoWriteAfter.isError && dispatchAfter.isError && !restrictedError(dispatchAfter.payload),
+      '19H-7：标记复位后恢复正常——写操作（含 todo 写表）与派单走原路径（拒因是正常校验而非受限闸）')
+
+    // 19I 受限模式不发放新权限：canHandoff=false 的核对回合里 handoff_phase 仍按原权限闸拒绝
+    const restrictedStateB = fbStoreMod.createRunFeedbackState('t_confirm_locked', 'run_cd_locked')
+    restrictedStateB.deliveryCheckActive = true
+    const epLocked = await srv19.registerRun({
+      taskId: 't_confirm_locked', runId: 'run_cd_locked', feedbackState: restrictedStateB, isActive: () => true, getInstructions: () => '',
+      getContextSnapshot: () => ({ taskId: 't_confirm_locked', title: 'locked', roleKind: 'leader', workspaceKind: 'main-workspace', workdir: fixtureWorkdir19, subordinates: [{ id: 'w1', name: 'Worker1', backend: 'codex' }], consultPeers: [], remainingRounds: 3, currentDepth: 0, maxDepth: 3, spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }), submitReview: async () => ({ ok: true }), recordRound: () => {}, validateHandoff: () => ({ ok: false, error: 'noop' }),
+      confirmDelivery: async () => ({ ok: true, branch: 'agentdeck/x', status: 'applied' })
+    })
+    const lockedHandoff = await mcpCall(epLocked, 'agentdeck_handoff_phase', { start: 'parked', brief: '试图借核对回合接力' }, 1980)
+    const lockedCd = await mcpCall(epLocked, 'agentdeck_confirm_delivery', { branch: 'agentdeck/task-1-fix', disposition: 'applied' }, 1981)
+    check(lockedHandoff.isError && lockedHandoff.payload.error.includes('不支持阶段接力') && !restrictedError(lockedHandoff.payload),
+      '19I：受限模式不扩大接力权限（原 canHandoff 闸照常拒绝）')
+    check(!lockedCd.isError && lockedCd.payload.ok === true, '19I-2：该绑定自身的核对申报照常受理')
+
+    await srv19.close()
   }
 
   if (failures > 0) {

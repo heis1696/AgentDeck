@@ -13,6 +13,7 @@ export const AGENTDECK_MCP_TOOLS = {
   followupWorker: 'agentdeck_followup_worker',
   submitReview: 'agentdeck_submit_review',
   mergeReviewed: 'agentdeck_merge_reviewed',
+  confirmDelivery: 'agentdeck_confirm_delivery',
   readReport: 'agentdeck_read_report',
   readParentTask: 'agentdeck_read_parent_task',
   recordRound: 'agentdeck_record_round',
@@ -41,6 +42,9 @@ export const AGENTDECK_MCP_TOOLS = {
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
+
+/** agentdeck_confirm_delivery 人工处置理由上限（与工具 schema maxLength、运行时强校验同源；与 ConfirmDeliveryInput 契约一致） */
+export const CONFIRM_DELIVERY_REASON_MAX_CHARS = 1000
 
 /** 十个异步协作工具（统一回执最小集：成功 ok:true + accepted:true + nextStep，拒绝 ok:false + accepted:false + error） */
 export const ASYNC_COLLAB_TOOL_NAMES = new Set<string>([

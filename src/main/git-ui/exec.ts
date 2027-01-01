@@ -92,7 +92,9 @@ function scrubSecrets(text: string, secrets?: readonly string[]): string {
   return cleaned
 }
 
-function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
+interface DeliveryInspectionProcess { objectDirectory?: string }
+
+function gitEnv(options: GitStreamOptions, inspection?: DeliveryInspectionProcess): NodeJS.ProcessEnv {
   const env = { ...process.env }
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase()
@@ -127,6 +129,19 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   env.LC_ALL = 'C'
   if (options.readOnly !== false) env.GIT_OPTIONAL_LOCKS = '0'
   if (options.progressPolicy && env.GIT_PROGRESS_DELAY === undefined) env.GIT_PROGRESS_DELAY = '1'
+  if (inspection) {
+    // 仅内部核对入口可在常规环境过滤后设置这些变量。
+    for (const key of Object.keys(env)) {
+      if (/^GIT_(?:TRACE.*|NO_LAZY_FETCH|ALLOW_PROTOCOL|QUARANTINE_PATH)$/i.test(key)) delete env[key]
+    }
+    if (inspection.objectDirectory) {
+      env.GIT_OBJECT_DIRECTORY = inspection.objectDirectory
+      env.GIT_QUARANTINE_PATH = inspection.objectDirectory
+    }
+    env.GIT_TRACE2 = env.GIT_TRACE2_EVENT = env.GIT_TRACE2_PERF = '0'
+    env.GIT_NO_LAZY_FETCH = '1'
+    env.GIT_ALLOW_PROTOCOL = ''
+  }
   return env
 }
 
@@ -173,6 +188,15 @@ async function detectStaleIndexLockAgeMs(cwd: string, repoDir?: string): Promise
 }
 
 export async function runGitStream(cwd: string, args: string[], options: GitStreamOptions = {}): Promise<GitStreamResult> {
+  return runGitStreamInternal(cwd, args, options)
+}
+
+/** 仅供交付核对。对象目录由当前调用创建并负责清理。 */
+export function runGitStreamForDeliveryInspection(cwd: string, args: string[], options: GitStreamOptions, objectDirectory?: string): Promise<GitStreamResult> {
+  return runGitStreamInternal(cwd, args, { ...options, readOnly: true }, { objectDirectory })
+}
+
+async function runGitStreamInternal(cwd: string, args: string[], options: GitStreamOptions, inspection?: DeliveryInspectionProcess): Promise<GitStreamResult> {
   const policy = options.progressPolicy
   const timeoutMs = policy ? policy.maxTimeoutMs : (options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const outputId = options.output ? randomUUID() : undefined
@@ -196,7 +220,7 @@ export async function runGitStream(cwd: string, args: string[], options: GitStre
   const maxRetries = Math.min(delays.length, LOCK_RETRY_DELAYS_MS.length)
   for (let attempt = 0; ; attempt++) {
     const canRetry = options.readOnly === false && attempt < maxRetries
-    const result = await runAttempt(cwd, args, options, entry, deadline, canRetry, attempt)
+    const result = await runAttempt(cwd, args, options, entry, deadline, canRetry, attempt, inspection)
     if (result) return result
     const wait = Math.min(delays[attempt], deadline - Date.now())
     if (wait > 0) {
@@ -207,7 +231,7 @@ export async function runGitStream(cwd: string, args: string[], options: GitStre
   }
 }
 
-function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entry: GitOutputEntry | undefined, hardDeadline: number, canRetry: boolean, attempt: number): Promise<GitStreamResult | undefined> {
+function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entry: GitOutputEntry | undefined, hardDeadline: number, canRetry: boolean, attempt: number, inspection?: DeliveryInspectionProcess): Promise<GitStreamResult | undefined> {
   const readOnly = options.readOnly !== false
   const policy = options.progressPolicy
   const baseTimeoutMs = policy ? Math.max(1, policy.baseTimeoutMs) : undefined
@@ -495,7 +519,7 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
     try {
       const internalArgs = options.internalArgs ? [...options.internalArgs] : []
       child = spawn('git', ['-C', cwd, ...gitPerfArgs(readOnly), ...internalArgs, ...args], {
-        env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
+        env: gitEnv(options, inspection), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
       })
       if (options.input !== undefined && child.stdin) {
         child.stdin.on('error', () => {})

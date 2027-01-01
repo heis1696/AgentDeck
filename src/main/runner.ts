@@ -12,7 +12,7 @@ import { settleCollabCaptain, startCollabRun } from './team-collab/progress'
 import { finishTeamCollab } from './team-collab/delivery'
 import { checkChildFollowUp } from './runner/mcp-binding/follow-up'
 import { resolveCollabProtocol } from './collab-protocol'
-import { deliveryRepoKey, hasOpenDelivery } from './merge-queue'
+import { openDeliveriesNotice } from './runner/open-deliveries'
 import { recordRelayInput } from './runner/relay-input'
 import { closeRunFeedback, openRunFeedback } from './runner/run-feedback'
 import { autoCompactFor, usesHostCompact, type AutoCompactSettings } from '../shared/auto-compact'
@@ -26,7 +26,7 @@ import { type DispatchLedgerMutationResult, type TaskExpectation, type TaskStore
 import { readTurnDelivery, readTurnEndReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { ancestorBudget, type IssueCommentLike } from './delegate'
 import type { AgentLike, DelegateCall, ConsultCall, InvestigateCall } from './collab-types'
-import { buildFollowUpDispatchAnchor, buildOpenDeliveriesNotice, buildFamilyNotesDeltaBlock } from './prompts'
+import { buildFollowUpDispatchAnchor, buildFamilyNotesDeltaBlock } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import {
   RunBaseMergeTracker,
@@ -2091,21 +2091,6 @@ export class TaskRunner {
     })
   }
 
-  /** 续聊时附带本家族未处置的交付，并提示同仓库其他任务的数量 */
-  private openDeliveriesNotice(task: Task): string {
-    const key = deliveryRepoKey(task)
-    if (!key) return ''
-    const open = this.store.list().filter(item => hasOpenDelivery(item) && deliveryRepoKey(item) === key)
-    if (!open.length) return ''
-    const isOwn = (item: Task) => item.id === task.id || (!!task.issueId && item.issueId === task.issueId)
-    const pendingOf = (item: Task) => item.integration?.mode === 'dismissed' ? [] : item.integration?.pendingBranches ?? []
-    const heldOf = (item: Task) => item.integration?.heldBranches ?? []
-    return buildOpenDeliveriesNotice(
-      open.filter(isOwn).map(item => ({ title: item.title, pending: pendingOf(item), held: heldOf(item) })),
-      open.filter(item => !isOwn(item)).reduce((sum, item) => sum + pendingOf(item).length + heldOf(item).length, 0)
-    )
-  }
-
   /** 解析当前后端生效的宿主系统提示通道 */
   private resolveSystemPromptMode(backend: AgentBackend): SystemPromptMode {
     return backend.systemPromptMode ?? 'fallback'
@@ -2224,6 +2209,7 @@ export class TaskRunner {
       pushTask: (id) => this.pushTask(id),
       note: (id, text, expected) => this.note(id, text, expected),
       releaseWorktreeSessions: (workdir) => this.releaseWorktreeSessions(workdir),
+      hasPendingRetry: (id) => this.hasPendingRetry(id),
       recordIntegrationBarrier: ({ leaderTaskId, child, childRunId }) => {
         this.dispatchRecovery.recordProtectedBarrier(leaderTaskId, child, 'integration_started', childRunId)
       }
@@ -3320,7 +3306,7 @@ export class TaskRunner {
         peekFamilyNotesDelta: (taskId) => this.peekFamilyNotesDelta(taskId),
         commitFamilyNotesVersion: (taskId, version) => this.commitFamilyNotesVersion(taskId, version),
         buildUserFollowUpDispatchAnchor: (taskId, runId, liveParent, backend, opts) => this.buildUserFollowUpDispatchAnchor(taskId, runId, liveParent, backend, opts),
-        openDeliveriesNotice: (task) => this.openDeliveriesNotice(task),
+        openDeliveriesNotice: (task) => openDeliveriesNotice(task, this.store.list()),
         markChildReportDelivered: (childId, runId, expected) => this.markChildReportDelivered(childId, runId, expected)
       },
       turn: {

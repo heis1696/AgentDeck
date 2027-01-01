@@ -63,6 +63,7 @@ const makePorts = (dir, branches = ['feature']) => {
     integration: { branch: branches[0], targetBranch: 'main', mode: 'fallback_conflict', pendingBranches: branches }
   }
   const store = {
+    matches: TaskStore.prototype.matches,
     get: (id) => id === task.id ? task : undefined,
     list: () => [task],
     claimGitOperation: () => {
@@ -80,7 +81,7 @@ const makePorts = (dir, branches = ['feature']) => {
   return { task, store, ports: { store, pushTask: () => {}, note: () => {} } }
 }
 
-let api
+let api, TaskStore
 try {
   await build({
     stdin: {
@@ -90,6 +91,7 @@ try {
         `export * as delivery from './src/main/delivery-merge'`,
         `export * as lock from './src/main/git-ui/lock'`,
         `export { GitWorkbenchService } from './src/main/git-ui'`,
+        `export { TaskStore } from './src/main/store'`,
         `export { TaskRunner } from './src/main/runner'`
       ].join('\n'),
       resolveDir: root,
@@ -100,6 +102,7 @@ try {
   })
   const loaded = await import(pathToFileURL(outfile).href)
   api = loaded.git
+  TaskStore = loaded.TaskStore
   const { merge, delivery, lock, TaskRunner, GitWorkbenchService } = loaded
 
   {
@@ -188,7 +191,7 @@ try {
     const head = git(dir, 'rev-parse', 'HEAD')
     git(dir, 'checkout', '-b', branch)
     const replay = commitFile(dir, 'private.txt', 'private baseline\n', 'baseline')
-    commitFile(dir, 'feature.txt', 'child edit\n', 'child work')
+    const childHead = commitFile(dir, 'feature.txt', 'child edit\n', 'child work')
     git(dir, 'checkout', 'main')
     const { ports, task, store } = makePorts(dir)
     const child = { id: 'child', parentTaskId: task.id, status: 'done', integration: { mode: 'fallback_dirty', pendingBranches: [branch] } }
@@ -209,6 +212,7 @@ try {
     assert.equal(read(dir, 'feature.txt'), 'child edit\n')
     assert.equal(read(dir, 'file.txt'), 'local edit\n')
     assert.equal(fs.existsSync(path.join(dir, 'private.txt')), false)
+    assert.equal(git(dir, 'rev-parse', branch), childHead, '缺少目录归属的旧记录不可删枝')
     assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
     assert.equal(tracker.pendingBranches.size, 0)
     console.log('OK nested replay retry delivers child edit without baseline or business commit')
@@ -873,9 +877,9 @@ try {
     console.log('OK SHA-bound merge leaves other pending branches untouched')
   }
 
-  const makeWorkbench = (dir, initialTasks = []) => {
+  const makeWorkbench = (dir, initialTasks = [], taskStore) => {
     const tasks = [...initialTasks]
-    const store = {
+    const store = taskStore ?? {
       get: (id) => tasks.find((t) => t.id === id),
       list: () => [...tasks],
       claimGitOperation: (claims) => {
@@ -1023,25 +1027,28 @@ try {
     const sourceSha = commitFile(dir, 'clean.txt', 'clean feature\n', 'clean feature')
     git(dir, 'checkout', 'main')
     const targetSha = git(dir, 'rev-parse', 'HEAD')
-    const wt = await api.createWorktreeAtBranch(dir, 'task-clean-integrated', 'agentdeck/task-clean', 'clean-1')
+    const realStore = new TaskStore(path.join(tmp, 'relay-store'))
+    const first = realStore.create({ title: 'clean stage 1', prompt: 'fixture', backend: 'mock', workdir: dir, phaseIndex: 0 })
+    const wt = await api.createWorktreeAtBranch(dir, 'task-clean-integrated', 'agentdeck/task-clean', first.id)
     assert.ok(wt)
-    const { tasks, service } = makeWorkbench(dir, [
-      {
-        id: 'clean-1', title: 'clean stage 1', status: 'done', workdir: wt.path, worktree: wt.metadata,
-        phaseIndex: 0, createdAt: 100,
-        integration: { branch: 'agentdeck/task-clean', targetBranch: 'main', mode: 'integration_branch' }
-      },
-      {
-        id: 'clean-2', title: 'clean stage 2', status: 'done', workdir: wt.path, worktree: { ...wt.metadata },
-        continuesFrom: 'clean-1', phaseIndex: 1, createdAt: 200,
-        integration: { branch: 'agentdeck/task-clean', note: '沿用集成分支' }
-      }
-    ])
+    realStore.update(first.id, { status: 'done', workdir: wt.path, worktree: wt.metadata,
+      integration: { branch: wt.branch, targetBranch: 'main', mode: 'integration_branch' } })
+    const next = realStore.create({ title: 'clean stage 2', prompt: 'fixture', backend: 'mock', workdir: wt.path, phaseIndex: 1 })
+    const nextState = { status: 'done', worktree: { ...wt.metadata }, integration: { branch: wt.branch, note: '沿用集成分支' } }
+    realStore.update(next.id, nextState)
+    const { service } = makeWorkbench(dir, [], realStore)
     try {
+      const refused = await service.mergeIntegration({ taskId: next.id, expectedSourceBranch: wt.branch, expectedSourceSha: sourceSha,
+        expectedTargetBranch: 'main', expectedTargetSha: targetSha })
+      assert.equal(refused.ok, false, '没有接力关系的任务不能接管他人的工作树')
+      assert.equal(fs.existsSync(path.join(dir, 'clean.txt')), false)
+      assert.equal(git(wt.path, 'rev-parse', 'HEAD'), sourceSha)
+      realStore.update(next.id, { ...nextState, continuesFrom: first.id })
       const before = await service.integrations(dir)
       assert.equal(before.ok, true, before.error)
       assert.equal(before.data.items.length, 1)
       const item = before.data.items[0]
+      assert.equal(item.taskId, next.id)
       const merged = await service.mergeIntegration({
         taskId: item.taskId,
         expectedSourceBranch: item.branch,
@@ -1054,11 +1061,17 @@ try {
       assert.equal(item.targetSha, targetSha)
       assert.equal(read(dir, 'clean.txt'), 'clean feature\n')
       assert.equal(git(dir, 'branch', '--list', 'agentdeck/task-clean'), '')
-      assert.equal(tasks[1].integration?.mode, 'merged_to_base')
-      assert.equal(tasks[1].worktree, undefined)
+      assert.equal(realStore.get(next.id).integration?.mode, 'merged_to_base')
+      assert.equal(realStore.get(first.id).integration?.mode, 'merged_to_base')
+      assert.equal(realStore.get(next.id).worktree, undefined)
+      assert.equal(realStore.get(first.id).worktree, undefined)
+      assert.ok(realStore.get(first.id).deliveryCleanup?.some(row => row.archive?.sourceSha === sourceSha))
+      assert.equal(realStore.list().some(t => t.gitOperation), false)
       const after = await service.integrations(dir)
       assert.equal(after.ok, true, after.error)
       assert.equal(after.data.items.length, 0)
+      const recovery = await service.previewDeliveryHistory(dir)
+      assert.ok(recovery.ok && recovery.data.recoveries.some(row => row.taskId === first.id && row.version))
       const repos = await service.repos([dir])
       assert.equal(repos.ok, true, repos.error)
       assert.equal(repos.data.find((repo) => repo.repoDir === dir)?.pendingIntegrationCount, 0)

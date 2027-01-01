@@ -33,7 +33,7 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, autoMergeMod, { MergeQueue }] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, autoMergeMod, deliveryMergeMod, wsDeliveryMod, { MergeQueue }, confirmationMod, archiveMod] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/git.ts', 'git.cjs'),
@@ -41,7 +41,11 @@ const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, a
   bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs'),
   bundle('src/main/inner-council.ts', 'inner-council.cjs'),
   bundle('src/main/auto-merge.ts', 'auto-merge.cjs'),
-  bundle('src/main/merge-queue.ts', 'merge-queue.cjs')
+  bundle('src/main/delivery-merge.ts', 'delivery-merge.cjs'),
+  bundle('src/shared/workspace-delivery.ts', 'workspace-delivery.cjs'),
+  bundle('src/main/merge-queue.ts', 'merge-queue.cjs'),
+  bundle('src/main/confirm-delivery.ts', 'confirm-delivery.cjs'),
+  bundle('src/main/git-ui/delivery-archive.ts', 'delivery-archive.cjs')
 ])
 
 let failures = 0
@@ -111,6 +115,7 @@ function makeMcpLeaderBackend(captured, scripts) {
         sessionId: 'sess_lead',
         turnScoped: true,
         async send(content, nextTurn) {
+          captured.sentTurns = (captured.sentTurns ?? 0) + 1
           captured.activeTurn = nextTurn
           const text = await runScript(scripts.shift(), content)
           queueMicrotask(() => {
@@ -184,7 +189,7 @@ function parseReportChildren(reportText) {
   return items
 }
 
-function makeEnv({ workers, leaderScripts, autoMergeToBase = true, initFiles = {}, leaderBackendOverride = null }) {
+function makeEnv({ workers, leaderScripts, autoMergeToBase = true, initFiles = {}, leaderBackendOverride = null, maxFeedbackTurns }) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-automerge-'))
   const repo = path.join(tmpRoot, 'repo')
   const dataDir = path.join(tmpRoot, 'data')
@@ -217,7 +222,7 @@ function makeEnv({ workers, leaderScripts, autoMergeToBase = true, initFiles = {
   const runner = new TaskRunner(
     store,
     backends,
-    () => ({ concurrency: 2, workerConcurrency: 4, mode: 'yolo', notify: false, delegateMaxRounds: 6, autoMergeToBase, maxCouncilsPerTask: 3 })
+    () => ({ concurrency: 2, workerConcurrency: 4, mode: 'yolo', notify: false, delegateMaxRounds: 6, autoMergeToBase, maxCouncilsPerTask: 3, maxFeedbackTurns })
   )
   runner.attachTeam(() => team)
   const councilStore = new councilMod.InnerCouncilStore(dataDir)
@@ -273,7 +278,199 @@ async function runLeader(env, title = '测试自动合入') {
 
 const cleanupDirs = []
 
-try {
+async function smokeConfirmDelivery() {
+  console.log('\n场景 17：领队交付确认授权、版本、审计与重复收尾：')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-confirm-delivery-'))
+  cleanupDirs.push(tmp)
+  const repo = path.join(tmp, 'repo')
+  fs.mkdirSync(repo)
+  const git = (...args) => gitRun(args, repo)
+  const write = (file, text) => fs.writeFileSync(path.join(repo, file), text)
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.email', 'smoke@agentdeck.local')
+  git('config', 'user.name', 'AgentDeck Smoke')
+  write('conflict.txt', 'base\n')
+  git('add', '-A')
+  git('commit', '-qm', 'initial')
+  const base = git('rev-parse', 'HEAD')
+  const store = new TaskStore(path.join(tmp, 'data'))
+  const makeTask = (title, extra = {}) => store.create({ title, prompt: title, workdir: repo, backend: 'smoke', ...extra })
+  const leader = makeTask('confirmation leader')
+  const leaderRun = 'leader-confirm-run'
+  const expectedLeader = { status: 'running', runId: leaderRun }
+  store.update(leader.id, expectedLeader)
+  const tracker = new autoMergeMod.RunBaseMergeTracker(leader.id, leaderRun)
+  tracker.baseBranch = 'main'
+  const makeRef = (branch, file, body) => {
+    git('checkout', '-qb', branch, base)
+    write(file, body)
+    git('add', '--', file)
+    git('commit', '-qm', branch)
+    const sha = git('rev-parse', 'HEAD')
+    git('checkout', '-q', 'main')
+    return sha
+  }
+  const makeDelivery = (label, file, contents, seq) => {
+    const branch = `agentdeck/confirm-${label}`
+    const sourceSha = makeRef(branch, file, contents)
+    const child = makeTask(label, { parentTaskId: leader.id, delegateSourceRunId: leaderRun })
+    const runId = `confirm-child-${label}`
+    const expected = { status: 'done', runId }
+    const review = { verdict: 'pass', childRunId: runId, reviewerRunId: leaderRun, at: seq,
+      sources: { [branch]: sourceSha }, targetBranch: 'main' }
+    store.update(child.id, { ...expected, delegateDeliveredAt: Date.now(), deliveryReview: review, worktree: {
+      branch, baseSha: base, generationId: `tree-${label}`, ownerTaskId: child.id,
+      repoDir: repo, path: path.join(tmp, label), cleanupStatus: 'retained', createdAt: 1
+    } })
+    tracker.approved.set(child.id, { seq, expected })
+    tracker.deferredHeads.set(branch, sourceSha)
+    return { branch, sourceSha, child, expected, review }
+  }
+  const applied = makeDelivery('applied', 'applied.txt', 'applied content\n', 1)
+  const manual = makeDelivery('manual', 'conflict.txt', 'worker edit\n', 2)
+  const mixed = `agentdeck/task-${manual.child.id}`
+  const mixedHead = makeRef(mixed, 'mixed.txt', 'mixed source content\n')
+  git('worktree', 'add', '-q', path.join(tmp, 'kept-mixed-worktree'), mixed)
+  const historical = makeRef('agentdeck/historical', 'history.txt', 'unrelated history\n')
+  const aggregateBranch = `agentdeck/task-${leader.id}`
+  const aggregateHead = makeRef(aggregateBranch, 'aggregate.txt', 'aggregate retry content\n')
+  const mixedReview = { ...manual.review, sources: { ...manual.review.sources, [mixed]: mixedHead } }
+  store.update(manual.child.id, { deliveryReview: mixedReview })
+  tracker.deferredHeads.set(mixed, mixedHead)
+  write('conflict.txt', 'leader edit\n')
+  git('add', '-A')
+  git('commit', '-qm', 'diverged target')
+  const targetHead = git('rev-parse', 'HEAD')
+  const notes = []
+  const probes = []
+  const ports = { store, pushTask: () => {}, note: (id, message, expected) => {
+    notes.push(message)
+    store.appendEvent(id, { ts: Date.now(), kind: 'status', text: message }, expected)
+  } }
+  const isActive = () => store.matches(leader.id, expectedLeader)
+  const merge = (items) => deliveryMergeMod.mergeDeliveries(ports, tracker, { leaderTaskId: leader.id, expectedLeader, isActive, items })
+  const item = (source, seq) => ({ childId: source.child.id, seq, expectedChild: source.expected })
+  const [conflict] = await merge([item(manual, 2)])
+  check(conflict.outcome.status === 'fallback_conflict' && tracker.pendingBranches.has(manual.branch),
+    '17 真正触发冲突并登记本 Run 待确认来源')
+  const record = () => store.get(leader.id).integration
+  const historyBranch = 'agentdeck/historical'
+  store.update(leader.id, { integration: { ...record(), pendingBranches: [...record().pendingBranches, historyBranch],
+    retryHeads: { ...record().retryHeads, [historyBranch]: historical } } })
+  tracker.pendingBranches.add(historyBranch)
+  tracker.retryHeads.set(historyBranch, historical)
+  write('applied.txt', 'applied content\n')
+  write('conflict.txt', 'leader manual rewrite\n')
+  let workspaceDigest = 'partial-v1'
+  let duringInspect
+  const ctx = { ports, tracker, expectedLeader, isActive, inspect: async (probe) => {
+    probes.push(probe.branch)
+    await duringInspect?.(probe)
+    const proof = { sourceSha: probe.sourceSha, snapshotSha: probe.sourceSha, baseSha: base,
+      targetBranch: probe.targetBranch, targetSha: git('rev-parse', 'HEAD') }
+    if (probe.branch === applied.branch) return { status: 'applied', proof }
+    return { status: 'pending', proof, workspaceDigest, paths: [probe.branch === mixed ? 'mixed.txt' : 'conflict.txt'] }
+  } }
+  const explicit = (branch, extra = {}) => confirmationMod.confirmDelivery(ctx, { branch, disposition: 'applied', ...extra })
+  const beforeReject = probes.length
+  check(!(await explicit(historyBranch)).ok, '17 历史 pending 与 retryHeads 无法授予确认权')
+  store.update(applied.child.id, { runId: 'newer-child-run' })
+  check(!(await explicit(applied.branch)).ok, '17 拒绝旧审核对应的新一代子单')
+  store.update(applied.child.id, { runId: applied.expected.runId, delegateDeliveredAt: undefined })
+  check(!(await explicit(applied.branch)).ok, '17 拒绝仅有审核登记但没有送达证据的来源')
+  store.update(applied.child.id, { delegateDeliveredAt: Date.now(), deliveryReview: { ...applied.review, verdict: 'fail' } })
+  check(!(await explicit(applied.branch)).ok, '17 拒绝已退回交付')
+  store.update(applied.child.id, { deliveryReview: applied.review, deliveryTransferToTaskId: 'different-leader' })
+  check(!(await explicit(applied.branch)).ok, '17 拒绝已转接交付')
+  store.update(applied.child.id, { deliveryTransferToTaskId: undefined })
+  const lease = store.claimGitOperation([{ id: applied.child.id, expected: applied.expected }])
+  check(lease && !(await explicit(applied.branch)).ok && probes.length === beforeReject, '17 拒绝持租约来源，拒绝路径不进入探测')
+  if (lease) store.releaseGitOperation(lease)
+  duringInspect = async () => { store.update(applied.child.id, { runId: 'raced-child' }) }
+  check(!(await explicit(applied.branch)).ok && !record().workspaceApplied?.[applied.branch], '17 探测期间换代后不写回')
+  store.update(applied.child.id, { runId: applied.expected.runId })
+  duringInspect = undefined
+  git('checkout', '-qb', 'different-target')
+  check(!(await explicit(applied.branch)).ok, '17 拒绝切到未授权的目标分支')
+  git('checkout', '-q', 'main')
+  const baselineNoteCount = notes.length
+  const batch = await confirmationMod.reconcileLeaderDeliveries(ctx)
+  const pending = batch.find(result => result.branch === manual.branch)
+  check(batch.length === 3 && batch.find(result => result.branch === applied.branch)?.status === 'applied'
+    && pending?.status === 'pending' && /^[0-9a-f]{64}$/.test(pending.version)
+    && JSON.stringify(pending.paths) === JSON.stringify(['conflict.txt']) && notes.length === baselineNoteCount,
+    '17 批量只核对本 Run 授权来源，部分应用返回路径和版本，未自动合入或发提醒')
+  check(!fs.existsSync(path.join(repo, 'mixed.txt')) && !record().workspaceApplied?.[manual.branch], '17 部分应用不写落地证明')
+  const manualInput = { disposition: 'resolved', version: pending?.version ?? '', reason: '   ' }
+  const beforeEmpty = probes.length
+  check(!(await explicit(manual.branch, manualInput)).ok && probes.length === beforeEmpty, '17 空理由在二次探测前拒绝')
+  check(!(await explicit(manual.branch, { ...manualInput, reason: 'x'.repeat(1001) })).ok, '17 拒绝超长理由')
+  git('commit', '--allow-empty', '-qm', 'move the target HEAD')
+  check(!(await explicit(manual.branch, { ...manualInput, reason: 'target advanced' })).ok, '17 目标 HEAD 变化后旧人工版本过期')
+  git('update-ref', 'refs/heads/main', targetHead)
+  workspaceDigest = 'partial-v2'
+  check(!(await explicit(manual.branch, { ...manualInput, reason: 'workspace changed' })).ok, '17 工作区摘要变化后旧版本过期')
+  const refreshed = await explicit(manual.branch)
+  const decisionInput = { disposition: 'resolved', version: refreshed.version, reason: '  保留领队改写  ' }
+  const resolved = await explicit(manual.branch, decisionInput)
+  const saved = record().workspaceApplied?.[manual.branch]?.decision
+  check(resolved.ok && resolved.status === 'resolved' && saved?.kind === 'resolved' && saved.reason === '保留领队改写'
+    && saved.version === refreshed.version && saved.workspaceDigest === workspaceDigest && saved.leaderTaskId === leader.id
+    && saved.leaderRunId === leaderRun && saved.childTaskId === manual.child.id && saved.childRunId === manual.expected.runId
+    && saved.at > 0 && notes.slice(baselineNoteCount).length === 1
+    && notes.at(-1).includes(saved.version) && store.readEvents(leader.id).some(event => event.text?.includes(saved.version)),
+    '17 人工解决写入完整版本审计及一条持久时间线')
+  const again = await explicit(manual.branch, decisionInput)
+  check(again.ok && again.status === 'resolved' && record().workspaceApplied?.[manual.branch]?.decision.at === saved?.at
+    && notes.slice(baselineNoteCount).length === 1 && !(await explicit(manual.branch, { ...decisionInput, reason: '改写旧决定' })).ok,
+    '17 重复人工确认保持幂等且不能覆盖同版审计')
+  const secondBatch = await confirmationMod.reconcileLeaderDeliveries(ctx)
+  check(secondBatch.length === 1 && secondBatch[0].branch === mixed && secondBatch[0].status === 'pending',
+    '17 批量再次核对只检查剩余的未决来源')
+
+  const fullItems = [item(applied, 1), item(manual, 2)]
+  const firstFinish = await merge(fullItems)
+  const secondFinish = await merge(fullItems)
+  const carried = autoMergeMod.carryPendingIntegration(record(), autoMergeMod.buildAutoMergeIntegrationInfo(tracker), tracker)
+  check(firstFinish[0].outcome.status === 'no_changes' && firstFinish[1].outcome.status === 'merged'
+    && fs.readFileSync(path.join(repo, 'mixed.txt'), 'utf8') === 'mixed source content\n'
+    && fs.readFileSync(path.join(repo, 'conflict.txt'), 'utf8') === 'leader manual rewrite\n'
+    && fs.readFileSync(path.join(repo, 'applied.txt'), 'utf8') === 'applied content\n'
+    && git('rev-parse', 'HEAD') === targetHead && git('rev-parse', manual.branch) === manual.sourceSha
+    && git('rev-parse', mixed) === mixedHead && secondFinish.every(result => result.outcome.status === 'no_changes')
+    && git('rev-parse', applied.branch) === applied.sourceSha && !tracker.mergedChildIds.has(manual.child.id)
+    && !store.get(manual.child.id).worktree.mergedIntoBranch,
+    '17 混合来源只新合入未决来源，重复收尾不重放已确认改动、不提交、不删除恢复来源')
+  check(carried.workspaceApplied?.[manual.branch]?.decision.version === saved?.version
+    && carried.workspaceApplied?.[applied.branch]?.sourceSha === applied.sourceSha
+    && carried.pendingBranches.includes(manual.branch) && carried.pendingBranches.includes(applied.branch)
+    && !carried.pendingBranches.includes(mixed) && !carried.retryHeads?.[manual.branch] && !carried.retryHeads?.[applied.branch]
+    && deliveryMergeMod.countUnmergedApprovals(store, tracker) === 0,
+    '17 收尾重建保留同目标混合确认的证明及恢复分支，并撤下自动重试')
+
+  tracker.pendingBranches.add(aggregateBranch)
+  tracker.retryHeads.set(aggregateBranch, aggregateHead)
+  tracker.aggregatedChildIds.add(manual.child.id)
+  tracker.fallbackDirtyChildIds.add(manual.child.id)
+  await merge([])
+  await merge(fullItems)
+  check(fs.readFileSync(path.join(repo, 'aggregate.txt'), 'utf8') === 'aggregate retry content\n'
+    && !tracker.aggregatedChildIds.has(manual.child.id) && !tracker.mergedChildIds.has(manual.child.id)
+    && record().workspaceApplied?.[manual.branch]?.decision.version === saved?.version
+    && git('rev-parse', manual.branch) === manual.sourceSha,
+    '17 降级集成分支收尾重试成功后，人工确认和恢复分支仍有效')
+
+  store.update(manual.child.id, { deliveryReview: { ...manual.review, verdict: 'fail' } })
+  deliveryMergeMod.trackReview(store, tracker, { leaderTaskId: leader.id, childId: manual.child.id, seq: 2, verdict: 'fail' })
+  store.update(applied.child.id, { runId: 'after-confirmation-new-run' })
+  await merge([])
+  check(!record().workspaceApplied?.[manual.branch] && !record().workspaceApplied?.[applied.branch]
+    && record().pendingBranches.includes(manual.branch) && record().pendingBranches.includes(applied.branch)
+    && !record().retryHeads?.[manual.branch] && !record().retryHeads?.[applied.branch],
+    '17 撤回和换代失效证明及重试资格，保留恢复来源')
+}
+
+async function smokeExistingAutoMerge() {
   // 0. 设置默认值与 IPC 校验契约
   console.log('场景 0：默认设置与 IPC 参数校验：')
   check(sharedTypes.DEFAULT_SETTINGS.autoMergeToBase === true, 'DEFAULT_SETTINGS.autoMergeToBase 默认为 true')
@@ -1424,21 +1621,21 @@ try {
       plugins: [{
         name: 'reclaim-reject-shim',
         setup(b) {
-          b.onResolve({ filter: /^\.\/git$/ }, (args) => {
-            if (args.namespace === 'reclaim-shim') return { path: path.join(root, 'src/main/git.ts') }
-            if (args.importer.endsWith('worktree-return.ts')) return { path: 'reclaim-git-shim', namespace: 'reclaim-shim' }
+          b.onResolve({ filter: /^\.\/delivery-cleanup$/ }, (args) => {
+            if (args.namespace === 'reclaim-shim') return { path: path.join(root, 'src/main/delivery-cleanup.ts') }
+            if (args.importer.endsWith('auto-merge.ts')) return { path: 'release-delivery-shim', namespace: 'reclaim-shim' }
             return null
           })
           b.onLoad({ filter: /.*/, namespace: 'reclaim-shim' }, () => ({
             contents: `
-              export * from './git';
-              import { reclaimWorktree as realReclaimWorktree } from './git';
-              export async function reclaimWorktree(wtDir, options) {
+              export * from './delivery-cleanup';
+              import { releaseDeliveryTree as realReleaseDeliveryTree } from './delivery-cleanup';
+              export async function releaseDeliveryTree(ctx, sourceSha) {
                 if (globalThis.__agentdeckRejectReclaimOnce) {
                   globalThis.__agentdeckRejectReclaimOnce = false;
-                  throw new Error('injected reclaimWorktree outer rejection');
+                  throw new Error('injected releaseDeliveryTree outer rejection');
                 }
-                return realReclaimWorktree(wtDir, options);
+                return realReleaseDeliveryTree(ctx, sourceSha);
               }
             `,
             loader: 'js',
@@ -1482,11 +1679,11 @@ try {
     check(
       ownThrowRes?.ok === false
       && ownThrowRes?.dirty === true
-      && String(ownThrowRes?.error ?? '').includes('injected reclaimWorktree outer rejection')
+      && String(ownThrowRes?.error ?? '').includes('injected releaseDeliveryTree outer rejection')
       && afterOwnThrow?.gitOperation === undefined
       && afterOwnThrow?.integration?.mode === 'fallback_dirty'
       && afterOwnThrow?.integration?.pendingBranches?.includes(recOwnBranch),
-      `14i-own 自有树干净预检后 reclaimWorktree 直接拒绝必须由外层 .catch 转为结构化 fallback_dirty 且释放锁保留来源（res=${JSON.stringify(ownThrowRes)}, integ=${JSON.stringify(afterOwnThrow?.integration)}）`
+      `14i-own 自有树干净预检后 releaseDeliveryTree 直接拒绝必须转为结构化 fallback_dirty 且释放锁保留来源（res=${JSON.stringify(ownThrowRes)}, integ=${JSON.stringify(afterOwnThrow?.integration)}）`
     )
     fs.rmSync(path.join(env.repo, 'reclaim-own.txt'), { force: true })
 
@@ -1564,7 +1761,7 @@ try {
 
     // 15a. done 所有者 + 未保存改动 → 自动落盘后合入成功
     {
-      const { wt } = await makeChildFixture('auto-a', 'done')
+      const { child, wt } = await makeChildFixture('auto-a', 'done')
       setIntegration(wt.branch, [wt.branch])
       const resA = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
       check(resA.ok === true, `15a done 所有者未保存现场自动落盘后合入成功（res=${JSON.stringify(resA)}）`)
@@ -1573,6 +1770,15 @@ try {
       const afterA = env.store.get(leader.id)
       check(afterA.integration?.mode === 'merged_to_base', `15a integration 转为 merged_to_base（mode=${afterA.integration?.mode}）`)
       check(gitRun(['branch', '--list', wt.branch], env.repo) === '', '15a 合入完成后来源分支清理')
+      const archived = env.store.get(child.id).deliveryCleanup?.findLast(row => row.branch === wt.branch)
+      check(archived?.status === 'archived' && archived.archive?.dirty === false, '15a 来源子单独立落账为干净归档')
+      if (archived?.archive) {
+        const restored = await archiveMod.restoreDelivery(env.repo, archived.archive)
+        cleanupDirs.push(restored.path)
+        check(gitRun(['rev-parse', 'HEAD'], restored.path) === archived.archive.sourceSha
+          && fs.readFileSync(path.join(restored.path, 'unsaved-auto-a.txt'), 'utf8') === 'unsaved auto-a scene\n',
+        '15a 删除来源分支后能从持久归档恢复提交与兜底落盘的文件')
+      }
       fs.rmSync(path.join(env.repo, 'committed-auto-a.txt'), { force: true })
       fs.rmSync(path.join(env.repo, 'unsaved-auto-a.txt'), { force: true })
     }
@@ -1632,9 +1838,740 @@ try {
       fs.rmSync(path.join(env.repo, 'committed-clean-e.txt'), { force: true })
     }
 
+    // 15e. 已验证的提交已应用。释放会话失败只入清理账，保留来源且不会再自动应用。
+    {
+      const { child, wt } = await makeChildFixture('release-failed', 'done')
+      fs.rmSync(path.join(wt.path, 'unsaved-release-failed.txt'))
+      const sha = gitRun(['rev-parse', wt.branch], env.repo)
+      setIntegration(wt.branch, [wt.branch])
+      env.store.update(leader.id, { integration: { ...env.store.get(leader.id).integration, retryHeads: { [wt.branch]: sha } } })
+      let releases = 0
+      const cleanupPorts = { ...ports, releaseWorktreeSessions: async () => { releases++; return false } }
+      const applied = await autoMergeMod.mergeTaskIntegrationToBase(cleanupPorts, leader.id)
+      const row = env.store.get(child.id).deliveryCleanup?.findLast(item => item.branch === wt.branch)
+      check(applied.ok && releases === 1 && row?.status === 'failed' && row.reason?.includes('session')
+        && fs.readFileSync(path.join(env.repo, 'committed-release-failed.txt'), 'utf8') === 'committed release-failed\n',
+      `15e 纯释放失败只写独立清理失败，已应用内容仍在（${JSON.stringify(row)}）`)
+      fs.rmSync(path.join(env.repo, 'committed-release-failed.txt'), { force: true })
+      const retried = await autoMergeMod.mergeTaskIntegrationToBase(cleanupPorts, leader.id, { auto: { branches: [wt.branch] } })
+      check(!retried.ok && releases === 1 && gitRun(['rev-parse', wt.branch], env.repo) === sha
+        && !fs.existsSync(path.join(env.repo, 'committed-release-failed.txt'))
+        && env.store.get(leader.id).integration?.mode === 'merged_to_base', '15e 来源分支仍在，后台重试不会再次应用已交付内容')
+    }
+
+    // 15f. 真实 ref 锁阻止条件删除。固定的恢复引用和来源都留存，清理失败不恢复重试资格。
+    {
+      const branch = `agentdeck/task-${leader.id}-archive-lock`
+      const seed = path.join(env.tmpRoot, 'archive-lock')
+      gitRun(['worktree', 'add', '-b', branch, seed, 'main'], env.repo)
+      fs.writeFileSync(path.join(seed, 'archive-lock.txt'), 'archived despite ref lock\n')
+      gitRun(['add', 'archive-lock.txt'], seed)
+      gitRun(['commit', '-qm', 'archive lock fixture'], seed)
+      const sha = gitRun(['rev-parse', 'HEAD'], seed)
+      gitRun(['worktree', 'remove', seed], env.repo)
+      setIntegration(branch, [branch])
+      env.store.update(leader.id, { integration: { ...env.store.get(leader.id).integration, retryHeads: { [branch]: sha } } })
+      const refLock = path.join(env.repo, '.git', 'refs', 'heads', `${branch}.lock`)
+      fs.writeFileSync(refLock, '')
+      let applied
+      try {
+        applied = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+      } finally {
+        fs.rmSync(refLock)
+      }
+      const row = env.store.get(leader.id).deliveryCleanup?.findLast(item => item.branch === branch)
+      check(applied.ok && row?.status === 'failed' && row.archive && gitRun(['rev-parse', row.archive.ref], env.repo) === sha
+        && gitRun(['rev-parse', branch], env.repo) === sha && fs.existsSync(path.join(env.repo, 'archive-lock.txt')),
+      `15f Git 拒绝删枝后保留可恢复引用及来源，交付仍成功（${JSON.stringify(row)}）`)
+      fs.rmSync(path.join(env.repo, 'archive-lock.txt'), { force: true })
+      const retry = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { auto: { branches: [branch] } })
+      check(!retry.ok && !fs.existsSync(path.join(env.repo, 'archive-lock.txt')), '15f 解锁后自动重试不会重放来源')
+    }
+
+    // 15g. 同 owner、路径、分支和 Git 注册只有池租约变化。旧任务既不能兜底提交也不能解绑该目录。
+    {
+      const { child, wt } = await makeChildFixture('stale-lease', 'done')
+      const metaPath = path.join(env.repo, '.agentdeck-worktrees', '.metadata', `${path.basename(wt.path)}.json`)
+      const oldTree = { ...wt.metadata, poolLeaseId: 'old-lease' }
+      const newTree = { ...oldTree, poolLeaseId: 'new-lease', cleanupStatus: 'retained', cleanupReason: 'new lease scene' }
+      fs.writeFileSync(metaPath, JSON.stringify(newTree))
+      const sha = gitRun(['rev-parse', wt.branch], env.repo)
+      const gitRegistration = fs.readFileSync(path.join(wt.path, '.git'), 'utf8')
+      env.store.update(child.id, { worktree: oldTree })
+      setIntegration(wt.branch, [wt.branch])
+      let releases = 0
+      const cleanupPorts = { ...ports, releaseWorktreeSessions: async () => { releases++; return true } }
+      const res = await autoMergeMod.mergeTaskIntegrationToBase(cleanupPorts, leader.id)
+      check(!res.ok && releases === 0 && gitRun(['rev-parse', wt.branch], env.repo) === sha
+        && gitRun(['status', '--porcelain'], wt.path).includes('?? unsaved-stale-lease.txt')
+        && !fs.existsSync(path.join(env.repo, 'committed-stale-lease.txt')), '15g 同注册的异租约现场不被自动落盘或合入')
+
+      env.store.update(child.id, { integration: { branch: wt.branch, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [wt.branch] } })
+      const reviewed = await autoMergeMod.mergeTaskIntegrationToBase(cleanupPorts, child.id, { expectedSourceSha: sha })
+      check(reviewed.ok && releases === 0 && env.store.get(child.id).workdir === wt.path
+        && env.store.get(child.id).worktree?.poolLeaseId === oldTree.poolLeaseId
+        && fs.readFileSync(path.join(wt.path, '.git'), 'utf8') === gitRegistration
+        && fs.readFileSync(metaPath, 'utf8') === JSON.stringify(newTree)
+        && gitRun(['rev-parse', wt.branch], env.repo) === sha,
+      '15g 审查指定的提交可独立应用，新租约的目录、分支和清理状态保持原样')
+      fs.rmSync(path.join(env.repo, 'committed-stale-lease.txt'), { force: true })
+    }
+
+    // 15h. 脏归档含分支提交之外的内容。即使分支头恰好匹配重试凭据也不能整支重放。
+    {
+      const { child, wt } = await makeChildFixture('dirty-archive', 'done')
+      const sha = gitRun(['rev-parse', wt.branch], env.repo)
+      const archive = await archiveMod.pinDelivery({ root: env.repo, branch: wt.branch, sourceSha: sha, baseSha: wt.metadata.baseSha, worktreePath: wt.path })
+      gitRun(['worktree', 'remove', '--force', wt.path], env.repo)
+      const current = env.store.get(child.id)
+      env.store.update(child.id, { worktree: { ...wt.metadata, cleanupStatus: 'removed' }, deliveryCleanup: [{
+        branch: wt.branch, repoDir: env.repo, runId: current.runId, generationId: wt.metadata.generationId,
+        poolLeaseId: wt.metadata.poolLeaseId, status: 'removed', updatedAt: Date.now(), archive
+      }] })
+      setIntegration(wt.branch, [wt.branch])
+      env.store.update(leader.id, { integration: { ...env.store.get(leader.id).integration, retryHeads: { [wt.branch]: sha } } })
+      const retry = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { auto: { branches: [wt.branch] } })
+      const manual = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { expectedSourceSha: sha })
+      check(archive.dirty && !retry.ok && !manual.ok && manual.error?.includes('恢复归档快照')
+        && !fs.existsSync(path.join(env.repo, 'committed-dirty-archive.txt'))
+        && gitRun(['rev-parse', wt.branch], env.repo) === sha
+        && env.store.get(leader.id).integration?.pendingBranches?.includes(wt.branch), '15h 自动与审查合入均保留脏归档来源，未应用分支顶端')
+    }
+
     await env.runner.shutdown()
   }
 
+  // 16. workspaceApplied 保护与生命周期（临时仓库端到端断言）：
+  //  a) mergeTaskIntegrationToBase 在锁内不重复应用有效 workspaceApplied（单项手动/自动重试/审查单分支 & 混合批次成功/冲突失败保留），不删分支或工作树，不改标 merged_to_base/dismissed，守住转接与锁保护
+  //  b) 失效证据（分支/目标提交移动、跨目标）不误跳过、不跨目标继承
+  //  c) carryPendingIntegration 与 adoptInterruptedApprovals 保留同版本同目标剩余证据，排除已销账/退回/返工/换代/跨目标
+  //  d) MCP followupWorker 返工撤回同步清理目标子单来源的 retryHeads 与 workspaceApplied（含无 retryHeads 仅剩 workspaceApplied 场景），保留 pendingBranches 与剩余来源证据
+  console.log('\n场景 16：workspaceApplied 锁内合入保护、混合批次、跨目标/中断接手与返工撤回：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      initFiles: { 'conflict-a.txt': 'base\n', 'conflict-b.txt': 'base\n' },
+      workers: [{ id: 'n16', agentId: 'ag_n16', name: 'Noop16', onWork: async () => '完成' }],
+      leaderScripts: [async () => '首轮完成。']
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, 'workspaceApplied 合入保护')
+    const ports = { store: env.store, pushTask: () => {}, note: () => {} }
+    const makeAppliedFixture = async (tag, files, wtStatus = 'done') => {
+      const child = env.store.create({ title: `子单-${tag}`, prompt: 'p', workdir: env.repo, backend: 'mock', agentId: 'w1', parentTaskId: leader.id })
+      const wt = await gitMod.createWorktree(env.repo, `child-${leader.id}-${tag}`, 'main', child.id)
+      check(!!wt, `16 创建隔离工作树 ${tag}`)
+      for (const [rel, body] of Object.entries(files)) {
+        fs.writeFileSync(path.join(wt.path, rel), body)
+        gitRun(['add', rel], wt.path)
+      }
+      gitRun(['commit', '-qm', `work ${tag}`], wt.path)
+      const sha = gitRun(['rev-parse', wt.branch], env.repo)
+      env.store.update(child.id, { status: wtStatus, workdir: wt.path, worktree: { ...wt.metadata, branch: wt.branch } })
+      return { child, wt, sha }
+    }
+    const proofOf = (sha, targetBranch = 'main', targetSha = gitRun(['rev-parse', targetBranch], env.repo)) => ({
+      sourceSha: sha, snapshotSha: sha, baseSha: targetSha, targetBranch, targetSha
+    })
+
+    // 16a-1. 单项已应用（auto / 手动整单 / expectedSourceSha）：均不重应用、不删分支或工作树、不改标 merged_to_base
+    const f1 = await makeAppliedFixture('applied1', { 'applied-1.txt': 'applied v1\n' })
+    const mainSha0 = gitRun(['rev-parse', 'main'], env.repo)
+    fs.writeFileSync(path.join(env.repo, 'applied-1.txt'), 'applied v1\n')
+    const proof1 = proofOf(f1.sha, 'main', mainSha0)
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: env.repo,
+      worktree: undefined,
+      integration: {
+        branch: f1.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [f1.wt.branch], retryHeads: { [f1.wt.branch]: f1.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1 }, note: '待人工提交'
+      }
+    })
+    check(wsDeliveryMod.workspaceDelivery(env.store.get(leader.id).integration, f1.wt.branch)?.sourceSha === f1.sha, '16a shared workspaceDelivery 识别有效证据')
+
+    const autoOnlyApplied = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { auto: { branches: [f1.wt.branch] } })
+    check(!autoOnlyApplied.ok, `16a-auto 仅剩有效 workspaceApplied 时后台重试跳过（error=${autoOnlyApplied.error}）`)
+    const manualOnlyApplied = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+    check(manualOnlyApplied.ok && manualOnlyApplied.mergedCount === 0 && manualOnlyApplied.sourceBranches?.length === 0, `16a-manual 单项有效 workspaceApplied 不重复应用（res=${JSON.stringify(manualOnlyApplied)}）`)
+    const reviewOnlyApplied = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { expectedSourceSha: f1.sha, expectedTargetSha: mainSha0 })
+    check(reviewOnlyApplied.ok && reviewOnlyApplied.mergedCount === 0, `16a-review 单分支审查命中有效 workspaceApplied 不重复应用（res=${JSON.stringify(reviewOnlyApplied)}）`)
+    const afterSingle = env.store.get(leader.id).integration
+    check(
+      afterSingle?.mode === 'fallback_dirty'
+      && JSON.stringify(afterSingle?.pendingBranches) === JSON.stringify([f1.wt.branch])
+      && afterSingle?.workspaceApplied?.[f1.wt.branch]?.sourceSha === f1.sha
+      && gitRun(['branch', '--list', f1.wt.branch], env.repo) !== ''
+      && fs.existsSync(f1.wt.path),
+      '16a 单项跳过后保留 pendingBranches、workspaceApplied、原分支与工作树，未改为 merged_to_base/dismissed'
+    )
+    // beforeMerge 推进目标后即使存在 workspaceApplied 也拒绝 stale 审查合入
+    const staleByCallback = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, {
+      expectedSourceSha: f1.sha, expectedTargetSha: mainSha0,
+      beforeMerge: async () => { gitRun(['commit', '--allow-empty', '-qm', 'move main'], env.repo) }
+    })
+    check(!staleByCallback.ok && staleByCallback.stale === true, '16a beforeMerge 推进目标基线时返回 stale，锁内保护不被绕过')
+    gitRun(['reset', '--hard', mainSha0], env.repo)
+    fs.writeFileSync(path.join(env.repo, 'applied-1.txt'), 'applied v1\n')
+
+    // 转接保护与重试锁：deliveryIntegrationNeedsReview / deliveryTransferToTaskId / gitOperation 仍拦截
+    env.store.update(leader.id, { deliveryIntegrationNeedsReview: true })
+    check(!(await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)).ok, '16a deliveryIntegrationNeedsReview 整单合并仍被阻断')
+    env.store.update(leader.id, { deliveryIntegrationNeedsReview: undefined, deliveryTransferToTaskId: 'other-leader' })
+    check(!(await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)).ok, '16a 已转接任务合并仍被阻断')
+    env.store.update(leader.id, { deliveryTransferToTaskId: undefined })
+    const lockOp = env.store.claimGitOperation([{ id: leader.id, expected: {} }])
+    check(Boolean(lockOp) && !(await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)).ok, '16a 持有 gitOperation 锁时仍被阻断')
+    if (lockOp) env.store.releaseGitOperation(lockOp)
+
+    // 16a-2. 混合批次手动整单 [b1(已应用), b2(待合入)] -> b2 合入并删分支，b1 不重复应用且保留证明和分支
+    const f2 = await makeAppliedFixture('fresh2', { 'fresh-2.txt': 'fresh v2\n' })
+    env.store.update(leader.id, {
+      integration: {
+        branch: f1.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [f1.wt.branch, f2.wt.branch],
+        retryHeads: { [f1.wt.branch]: f1.sha, [f2.wt.branch]: f2.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1 }, note: '混合批次'
+      }
+    })
+    const mixedManual = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+    const afterMixedManual = env.store.get(leader.id).integration
+    check(
+      mixedManual.ok === true && mixedManual.mergedCount === 1
+      && JSON.stringify(mixedManual.sourceBranches) === JSON.stringify([f2.wt.branch])
+      && fs.readFileSync(path.join(env.repo, 'fresh-2.txt'), 'utf8') === 'fresh v2\n'
+      && gitRun(['branch', '--list', f2.wt.branch], env.repo) === '',
+      `16a-2 混合批次手动整单只合入未应用项 b2 并清理 b2（res=${JSON.stringify(mixedManual)}）`
+    )
+    check(
+      afterMixedManual?.mode === 'fallback_dirty'
+      && JSON.stringify(afterMixedManual?.pendingBranches) === JSON.stringify([f1.wt.branch])
+      && afterMixedManual?.workspaceApplied?.[f1.wt.branch]?.sourceSha === f1.sha
+      && gitRun(['branch', '--list', f1.wt.branch], env.repo) !== ''
+      && fs.existsSync(f1.wt.path),
+      `16a-2 混合批次完成后仍保留已应用项 b1 及证明/分支/工作树（integ=${JSON.stringify(afterMixedManual)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'fresh-2.txt'), { force: true })
+
+    // 16a-3. 混合批次 auto 重试 [b1(已应用), b3(可重试)] -> 只合入 b3，保留 b1 及证明
+    const f3 = await makeAppliedFixture('auto3', { 'auto-3.txt': 'auto v3\n' })
+    env.store.update(leader.id, {
+      integration: {
+        branch: f1.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [f1.wt.branch, f3.wt.branch],
+        retryHeads: { [f1.wt.branch]: f1.sha, [f3.wt.branch]: f3.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1 }, note: '混合自动重试'
+      }
+    })
+    const mixedAuto = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, { auto: { branches: [f1.wt.branch, f3.wt.branch] } })
+    const afterMixedAuto = env.store.get(leader.id).integration
+    check(
+      mixedAuto.ok === true && JSON.stringify(mixedAuto.sourceBranches) === JSON.stringify([f3.wt.branch])
+      && fs.readFileSync(path.join(env.repo, 'auto-3.txt'), 'utf8') === 'auto v3\n'
+      && JSON.stringify(afterMixedAuto?.pendingBranches) === JSON.stringify([f1.wt.branch])
+      && afterMixedAuto?.workspaceApplied?.[f1.wt.branch]?.sourceSha === f1.sha
+      && afterMixedAuto?.mode === 'fallback_dirty',
+      `16a-3 混合批次 auto 重试跳过 b1 只合入 b3 且保留 b1 证明（integ=${JSON.stringify(afterMixedAuto)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'auto-3.txt'), { force: true })
+
+    // 16a-4. 混合批次部分冲突/失败（b_conflict 在前、b1 在后，以及 auto 下 b4_ok + b_conflict + b1）-> 不丢失 b1 及证明
+    const mainBeforeDiv = gitRun(['rev-parse', 'main'], env.repo)
+    const fConf = await makeAppliedFixture('conf4', { 'conflict-a.txt': 'child side\n' })
+    const fOkAuto = await makeAppliedFixture('ok4', { 'ok-4.txt': 'ok 4\n' })
+    fs.writeFileSync(path.join(env.repo, 'conflict-a.txt'), 'main side\n')
+    gitRun(['add', 'conflict-a.txt'], env.repo)
+    gitRun(['commit', '-qm', 'main conflict diverge'], env.repo)
+    const mainAfterDiv = gitRun(['rev-parse', 'main'], env.repo)
+    const proof1Div = proofOf(f1.sha, 'main', mainAfterDiv)
+    // 先测手动整单顺序 [fConf, f1]（b1 在冲突来源之后）
+    env.store.update(leader.id, {
+      integration: {
+        branch: fConf.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [fConf.wt.branch, f1.wt.branch],
+        retryHeads: { [fConf.wt.branch]: fConf.sha, [f1.wt.branch]: f1.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1Div }, note: '冲突在前的混合批次'
+      }
+    })
+    const mixedConf = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+    const afterMixedConf = env.store.get(leader.id).integration
+    check(
+      !mixedConf.ok && mixedConf.conflict === true
+      && afterMixedConf?.pendingBranches?.includes(fConf.wt.branch)
+      && afterMixedConf?.pendingBranches?.includes(f1.wt.branch)
+      && afterMixedConf?.workspaceApplied?.[f1.wt.branch]?.sourceSha === f1.sha,
+      `16a-4 冲突来源在前、已应用来源在后时，失败写回仍完整保留 b1 及其 workspaceApplied（integ=${JSON.stringify(afterMixedConf)}）`
+    )
+    // 再测 auto 下 [fOkAuto, fConf, f1] 部分成功+部分冲突写回不丢 b1 证明
+    env.store.update(leader.id, {
+      integration: {
+        branch: fOkAuto.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [fOkAuto.wt.branch, fConf.wt.branch, f1.wt.branch],
+        retryHeads: { [fOkAuto.wt.branch]: fOkAuto.sha, [fConf.wt.branch]: fConf.sha, [f1.wt.branch]: f1.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1Div }, note: 'auto 部分成功部分冲突'
+      }
+    })
+    const mixedAutoPartial = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, {
+      auto: { branches: [fOkAuto.wt.branch, fConf.wt.branch, f1.wt.branch] }
+    })
+    const afterAutoPartial = env.store.get(leader.id).integration
+    check(
+      !mixedAutoPartial.ok && mixedAutoPartial.conflict === true
+      && JSON.stringify(mixedAutoPartial.sourceBranches) === JSON.stringify([fOkAuto.wt.branch])
+      && afterAutoPartial?.pendingBranches?.includes(fConf.wt.branch)
+      && afterAutoPartial?.pendingBranches?.includes(f1.wt.branch)
+      && afterAutoPartial?.workspaceApplied?.[f1.wt.branch]?.sourceSha === f1.sha,
+      `16a-4 auto 部分成功+部分冲突写回仍保留 b1 及其 workspaceApplied（integ=${JSON.stringify(afterAutoPartial)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'ok-4.txt'), { force: true })
+    gitRun(['reset', '--hard', mainBeforeDiv], env.repo)
+    fs.writeFileSync(path.join(env.repo, 'applied-1.txt'), 'applied v1\n')
+
+    // 16b. 跨目标与失效证明不误跳过、不误继承（切到 release 分支合入 f5，f1 的 main 证明不得随迁到 release）
+    const releaseHead = gitRun(['rev-parse', 'HEAD'], env.repo)
+    gitRun(['checkout', '-qb', 'release'], env.repo)
+    fs.writeFileSync(path.join(env.repo, 'applied-1.txt'), 'applied v1\n')
+    const f5 = await makeAppliedFixture('rel5', { 'rel-5.txt': 'rel v5\n' })
+    const fStale = await makeAppliedFixture('stale5', { 'stale-5.txt': 'stale v1\n' })
+    const staleOldSha = fStale.sha
+    fs.writeFileSync(path.join(fStale.wt.path, 'stale-5.txt'), 'stale v2\n')
+    gitRun(['add', 'stale-5.txt'], fStale.wt.path)
+    gitRun(['commit', '-qm', 'stale v2'], fStale.wt.path)
+    env.store.update(leader.id, {
+      integration: {
+        branch: f1.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [f1.wt.branch, f5.wt.branch, fStale.wt.branch],
+        retryHeads: { [f1.wt.branch]: f1.sha, [f5.wt.branch]: f5.sha },
+        workspaceApplied: { [f1.wt.branch]: proof1, [fStale.wt.branch]: proofOf(staleOldSha, 'main', mainSha0) },
+        note: '跨目标测试'
+      }
+    })
+    // 仅合入 f5 到当前 release 分支，deferredSources 含 f1 与 fStale
+    const crossReview = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id, {
+      expectedSourceSha: f5.sha, expectedSourceBranch: f5.wt.branch,
+      expectedTargetBranch: 'release', expectedTargetSha: releaseHead
+    })
+    const afterCross = env.store.get(leader.id).integration
+    check(
+      crossReview.ok === true && afterCross?.targetBranch === 'release'
+      && !afterCross?.workspaceApplied && !afterCross?.retryHeads,
+      `16b 跨目标合入写回时不随迁原目标 main 的 workspaceApplied 与 retryHeads（integ=${JSON.stringify(afterCross)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'rel-5.txt'), { force: true })
+    // 切回 main，验证来源分支提交已推进的 staleOldSha 不会被当作有效 workspaceApplied 跳过
+    gitRun(['checkout', '-q', 'main'], env.repo)
+    fs.rmSync(path.join(env.repo, 'applied-1.txt'), { force: true })
+    const mainNow = gitRun(['rev-parse', 'main'], env.repo)
+    env.store.update(leader.id, {
+      integration: {
+        branch: fStale.wt.branch, targetBranch: 'main', mode: 'fallback_dirty',
+        pendingBranches: [fStale.wt.branch],
+        workspaceApplied: { [fStale.wt.branch]: proofOf(staleOldSha, 'main', mainNow) },
+        note: '分支头已前进'
+      }
+    })
+    const staleMovedRes = await autoMergeMod.mergeTaskIntegrationToBase(ports, leader.id)
+    check(
+      staleMovedRes.ok === true && staleMovedRes.mergedCount === 1
+      && fs.readFileSync(path.join(env.repo, 'stale-5.txt'), 'utf8') === 'stale v2\n',
+      `16b 来源分支提交已前进时旧 workspaceApplied 不再阻挡真实合入（res=${JSON.stringify(staleMovedRes)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'stale-5.txt'), { force: true })
+
+    // 16c. carryPendingIntegration & adoptInterruptedApprovals 证据生命周期
+    {
+      const tr = new autoMergeMod.RunBaseMergeTracker('t-life', 'r-life')
+      tr.baseBranch = 'main'
+      tr.settledBranches.add('agentdeck/settled')
+      const keepProof = proofOf('sha-keep', 'main', 'base-main')
+      const staleShaProof = proofOf('sha-old', 'main', 'base-main')
+      const carried = autoMergeMod.carryPendingIntegration(
+        {
+          mode: 'fallback_dirty', targetBranch: 'main', branch: 'agentdeck/keep',
+          pendingBranches: ['agentdeck/keep', 'agentdeck/settled', 'agentdeck/rej', 'agentdeck/rework', 'agentdeck/ver'],
+          retryHeads: { 'agentdeck/keep': 'sha-keep', 'agentdeck/ver': 'sha-old' },
+          workspaceApplied: {
+            'agentdeck/keep': keepProof,
+            'agentdeck/settled': proofOf('sha-set', 'main', 'base-main'),
+            'agentdeck/rej': proofOf('sha-rej', 'main', 'base-main'),
+            'agentdeck/rework': proofOf('sha-rw', 'main', 'base-main'),
+            'agentdeck/ver': staleShaProof
+          }
+        },
+        {
+          mode: 'fallback_conflict', targetBranch: 'main', branch: 'agentdeck/rework',
+          pendingBranches: ['agentdeck/rework'],
+          retryHeads: { 'agentdeck/ver': 'sha-new' },
+          heldBranches: [{ branch: 'agentdeck/rej', reason: 'rejected', taskId: 'c-rej' }],
+          note: '本轮结果'
+        },
+        tr
+      )
+      check(
+        JSON.stringify(carried?.pendingBranches) === JSON.stringify(['agentdeck/rework', 'agentdeck/keep', 'agentdeck/ver'])
+        && carried?.workspaceApplied?.['agentdeck/keep']?.sourceSha === 'sha-keep'
+        && !carried?.workspaceApplied?.['agentdeck/settled']
+        && !carried?.workspaceApplied?.['agentdeck/rej']
+        && !carried?.workspaceApplied?.['agentdeck/rework']
+        && !carried?.workspaceApplied?.['agentdeck/ver'],
+        `16c carryPendingIntegration 保留同目标同版本剩余证据，排除已销账/退回/返工/换代（got=${JSON.stringify(carried)}）`
+      )
+      // 跨目标 carryPendingIntegration 不混入另一目标的 workspaceApplied
+      const crossCarry = autoMergeMod.carryPendingIntegration(
+        {
+          mode: 'failed', targetBranch: 'release', branch: 'agentdeck/rel',
+          pendingBranches: ['agentdeck/rel'], workspaceApplied: { 'agentdeck/rel': proofOf('sha-rel', 'release', 'base-rel') }
+        },
+        {
+          mode: 'failed', targetBranch: 'main', branch: 'agentdeck/main',
+          pendingBranches: ['agentdeck/main'], workspaceApplied: { 'agentdeck/main': proofOf('sha-main', 'main', 'base-main') }
+        },
+        new autoMergeMod.RunBaseMergeTracker('t-cross', 'r-cross')
+      )
+      check(
+        crossCarry?.targetBranch === 'release'
+        && crossCarry?.workspaceApplied?.['agentdeck/rel']?.targetBranch === 'release'
+        && !crossCarry?.workspaceApplied?.['agentdeck/main'],
+        `16c carryPendingIntegration 跨目标不误继承另一目标证据（got=${JSON.stringify(crossCarry)}）`
+      )
+      // dismissed & 全销账 (!next) 不留旧 workspaceApplied
+      const dismissedCarry = autoMergeMod.carryPendingIntegration(
+        { mode: 'dismissed', targetBranch: 'main', branch: 'agentdeck/d', pendingBranches: ['agentdeck/d'], workspaceApplied: { 'agentdeck/d': keepProof } },
+        undefined,
+        new autoMergeMod.RunBaseMergeTracker('t-dis', 'r-dis')
+      )
+      check(!dismissedCarry?.workspaceApplied, '16c carryPendingIntegration 弃用态不保留 workspaceApplied')
+      const trAllSettled = new autoMergeMod.RunBaseMergeTracker('t-allset', 'r-allset')
+      trAllSettled.baseBranch = 'main'
+      trAllSettled.settledBranches.add('agentdeck/done-prev')
+      const allSettledCarry = autoMergeMod.carryPendingIntegration(
+        { mode: 'fallback_dirty', targetBranch: 'main', branch: 'agentdeck/done-prev', pendingBranches: ['agentdeck/done-prev'], workspaceApplied: { 'agentdeck/done-prev': keepProof } },
+        undefined,
+        trAllSettled
+      )
+      check(!allSettledCarry?.pendingBranches && !allSettledCarry?.workspaceApplied && allSettledCarry?.mode === 'merged_to_base', `16c carryPendingIntegration 全销账且 next 为空时清空残留（got=${JSON.stringify(allSettledCarry)}）`)
+
+      // adoptInterruptedApprovals：保留同版本同目标证据、隔离跨目标、覆盖新版本时清旧证据
+      const adoptData = path.join(env.tmpRoot, 'adopt-data')
+      const aStore = new TaskStore(adoptData)
+      const aLeader = aStore.create({ title: '中断领队', prompt: 'p', workdir: env.repo, backend: 'x' })
+      aStore.update(aLeader.id, {
+        status: 'cancelled', runId: 'run-a-lead',
+        integration: {
+          mode: 'fallback_dirty', targetBranch: 'main', branch: 'agentdeck/kept-a',
+          pendingBranches: ['agentdeck/kept-a'], retryHeads: { 'agentdeck/kept-a': 'sha-ka' },
+          workspaceApplied: { 'agentdeck/kept-a': proofOf('sha-ka', 'main', 'base-main') },
+          heldBranches: [{ branch: 'agentdeck/held-a', reason: 'rejected', taskId: 'c-h' }]
+        }
+      })
+      const aChild = aStore.create({ title: '中断已审子单', prompt: 'p', workdir: env.repo, backend: 'x', parentTaskId: aLeader.id })
+      aStore.update(aChild.id, {
+        status: 'done', runId: 'run-ac1', delegateOwnerRunId: 'run-a-lead',
+        deliveryReview: { verdict: 'pass', childRunId: 'run-ac1', reviewerRunId: 'run-a-lead', at: 1, sources: { 'agentdeck/fresh-a': 'sha-fa' }, targetBranch: 'main' }
+      })
+      const aCrossChild = aStore.create({ title: '跨目标子单', prompt: 'p', workdir: env.repo, backend: 'x', parentTaskId: aLeader.id })
+      aStore.update(aCrossChild.id, {
+        status: 'done', runId: 'run-ac2', delegateOwnerRunId: 'run-a-lead',
+        deliveryReview: { verdict: 'pass', childRunId: 'run-ac2', reviewerRunId: 'run-a-lead', at: 2, sources: { 'agentdeck/cross-a': 'sha-ca' }, targetBranch: 'release' }
+      })
+      deliveryMergeMod.adoptInterruptedApprovals(aStore)
+      const adoptedInteg = aStore.get(aLeader.id)?.integration
+      check(
+        adoptedInteg?.targetBranch === 'main'
+        && adoptedInteg?.pendingBranches?.length === 3
+        && ['agentdeck/kept-a', 'agentdeck/fresh-a', 'agentdeck/cross-a'].every((b) => adoptedInteg?.pendingBranches?.includes(b))
+        && adoptedInteg?.workspaceApplied?.['agentdeck/kept-a']?.sourceSha === 'sha-ka'
+        && adoptedInteg?.retryHeads?.['agentdeck/fresh-a'] === 'sha-fa'
+        && !adoptedInteg?.retryHeads?.['agentdeck/cross-a'],
+        `16c adoptInterruptedApprovals 保留剩余同版本同目标证据并隔离跨目标新来源（got=${JSON.stringify(adoptedInteg)}）`
+      )
+      // 同分支新版本审核覆盖旧证据时（fresh 为空），清掉旧 workspaceApplied
+      const aNewChild = aStore.create({ title: '同分支新版', prompt: 'p', workdir: env.repo, backend: 'x', parentTaskId: aLeader.id })
+      aStore.update(aNewChild.id, {
+        status: 'done', runId: 'run-ac3', delegateOwnerRunId: 'run-a-lead',
+        deliveryReview: { verdict: 'pass', childRunId: 'run-ac3', reviewerRunId: 'run-a-lead', at: 3, sources: { 'agentdeck/kept-a': 'sha-ka-v2' }, targetBranch: 'main' }
+      })
+      deliveryMergeMod.adoptInterruptedApprovals(aStore)
+      check(
+        !aStore.get(aLeader.id)?.integration?.workspaceApplied?.['agentdeck/kept-a']
+        && !aStore.get(aNewChild.id)?.deliveryReview?.sources,
+        `16c adoptInterruptedApprovals 检测到同分支新版审核时剔除过期 workspaceApplied（got=${JSON.stringify(aStore.get(aLeader.id)?.integration)}）`
+      )
+    }
+
+    await env.runner.shutdown()
+  }
+
+  // 16d. MCP followupWorker 返工撤回：清目标子单来源的 retryHeads 与 workspaceApplied，保留 pendingBranches 与剩余来源证据
+  console.log('\n场景 16d：MCP followupWorker 返工撤回仅清除目标来源证据并保留其余来源与 pendingBranches：')
+  {
+    let w1Turn = 0
+    const env = makeEnv({
+      autoMergeToBase: true,
+      initFiles: { 'fw1.txt': 'base\n', 'fw2.txt': 'base\n' },
+      workers: [
+        {
+          id: 'fw1', agentId: 'ag_fw1', name: 'FollowW1',
+          onWork: async ({ workdir }) => {
+            fs.writeFileSync(path.join(workdir, 'fw1.txt'), `w1 turn ${++w1Turn}\n`)
+            return `w1 ${w1Turn}`
+          }
+        },
+        {
+          id: 'fw2', agentId: 'ag_fw2', name: 'FollowW2',
+          onWork: async ({ workdir }) => {
+            fs.writeFileSync(path.join(workdir, 'fw2.txt'), 'w2 v1\n')
+            return 'w2 v1'
+          }
+        }
+      ],
+      leaderScripts: [
+        async (cap) => {
+          cap.c1 = (await callTool(cap, 'agentdeck_dispatch_worker', { to: 'FollowW1', prompt: '改 fw1.txt' })).payload.childTaskId
+          cap.c2 = (await callTool(cap, 'agentdeck_dispatch_worker', { to: 'FollowW2', prompt: '改 fw2.txt' })).payload.childTaskId
+          return '已派发两单。'
+        },
+        async (cap) => {
+          // 在 main 制造双文件冲突使两单同时进入 fallback_conflict（pendingBranches + retryHeads 都有两项）
+          fs.writeFileSync(path.join(cap.repo, 'fw1.txt'), 'main 1\n')
+          fs.writeFileSync(path.join(cap.repo, 'fw2.txt'), 'main 2\n')
+          gitRun(['commit', '-qam', 'diverge both'], cap.repo)
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          await callTool(cap, 'agentdeck_submit_review', { seq: 2, verdict: 'pass' })
+          const merged = await mergeNow(cap)
+          check(merged.of(1)?.status === 'fallback_conflict' && merged.of(2)?.status === 'fallback_conflict', '16d 两单进入冲突待合入')
+
+          const b1 = cap.env.store.get(cap.c1).worktree.branch
+          const b2 = cap.env.store.get(cap.c2).worktree.branch
+          const cur = cap.env.store.get(cap.leaderId).integration
+          const mainSha = gitRun(['rev-parse', 'main'], cap.repo)
+          // 复现旧记录同时保留 retryHeads 和证据的状态。未返工的 b2 在工作区必须真实存在。
+          const b2Base = gitRun(['merge-base', mainSha, cur.retryHeads[b2]], cap.repo)
+          cap.b2Bytes = execFileSync('git', ['show', cur.retryHeads[b2] + ':fw2.txt'], { cwd: cap.repo })
+          fs.writeFileSync(path.join(cap.repo, 'fw2.txt'), cap.b2Bytes)
+          cap.b1 = b1
+          cap.b2 = b2
+          cap.env.store.update(cap.leaderId, {
+            integration: {
+              ...cur,
+              workspaceApplied: {
+                [b1]: { sourceSha: cur.retryHeads[b1], snapshotSha: cur.retryHeads[b1], baseSha: mainSha, targetBranch: 'main', targetSha: mainSha },
+                [b2]: { sourceSha: cur.retryHeads[b2], snapshotSha: cur.retryHeads[b2], baseSha: b2Base, targetBranch: 'main', targetSha: mainSha }
+              }
+            }
+          })
+          const fu1 = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.c1, prompt: '按新要求返工' })
+          check(!fu1.isError && fu1.payload?.ok === true, `16d 追问 W1 受理（${JSON.stringify(fu1.payload)}）`)
+          const afterFu1 = cap.env.store.get(cap.leaderId).integration
+          check(
+            afterFu1?.pendingBranches?.includes(b1) && afterFu1?.pendingBranches?.includes(b2)
+            && !afterFu1?.retryHeads?.[b1] && Boolean(afterFu1?.retryHeads?.[b2])
+            && !afterFu1?.workspaceApplied?.[b1] && Boolean(afterFu1?.workspaceApplied?.[b2]),
+            `16d 追问撤回同时清掉 b1 的 retryHeads 与 workspaceApplied，并保留 pendingBranches 及 b2 证据（got=${JSON.stringify(afterFu1)}）`
+          )
+          return '等待 W1 返工。'
+        },
+        async (cap) => {
+          // 无 retryHeads 仅剩 workspaceApplied[b1] 时再次追问撤回，也必须同步清掉 workspaceApplied[b1]
+          const cur = cap.env.store.get(cap.leaderId).integration
+          const b1Head = gitRun(['rev-parse', cap.b1], cap.repo)
+          const mainSha = gitRun(['rev-parse', 'main'], cap.repo)
+          cap.env.store.update(cap.leaderId, {
+            integration: {
+              ...cur,
+              workspaceApplied: {
+                ...(cur.workspaceApplied ?? {}),
+                [cap.b1]: { sourceSha: b1Head, snapshotSha: b1Head, baseSha: mainSha, targetBranch: 'main', targetSha: mainSha }
+              }
+            }
+          })
+          const fu2 = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.c1, prompt: '再次返工' })
+          check(!fu2.isError, '16d 无 retryHeads 时追问 W1 仍受理')
+          const afterFu2 = cap.env.store.get(cap.leaderId).integration
+          check(
+            afterFu2?.pendingBranches?.includes(cap.b1)
+            && !afterFu2?.workspaceApplied?.[cap.b1]
+            && Boolean(afterFu2?.workspaceApplied?.[cap.b2]),
+            `16d 无 retryHeads 仅剩 workspaceApplied 时返工撤回仍清掉 b1 并保留 b2（got=${JSON.stringify(afterFu2)}）`
+          )
+          return '等待第二次返工。'
+        },
+        async () => '全部收尾。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = env.store.create({ title: '返工撤回 workspaceApplied', prompt: '完成任务并审核交付', workdir: env.repo, backend: env.leaderBackendId, agentId: 'ag_leader' })
+    env.captured.leaderId = leader.id
+    env.runner.enqueue(leader)
+    const doneLeader = await waitForStore(env.store, leader.id, (t) => t.status === 'done' || t.status === 'failed', '返工撤回 workspaceApplied')
+    check(doneLeader.status === 'done', '16d 领队正常收尾')
+    check(fs.readFileSync(path.join(env.repo, 'fw2.txt')).equals(env.captured.b2Bytes)
+      && !doneLeader.integration?.retryHeads?.[env.captured.b2], '16d 真实落地的 b2 保持原样，收尾撤下其自动重试资格')
+    check(
+      doneLeader.integration?.pendingBranches?.includes(env.captured.b2)
+      && Boolean(doneLeader.integration?.workspaceApplied?.[env.captured.b2]),
+      `16d 收尾后仍保留未返工 b2 的 pendingBranches 与 workspaceApplied（got=${JSON.stringify(doneLeader.integration)}）`
+    )
+    await env.runner.shutdown()
+  }
+
+}
+
+async function smokeMixedClosingDelivery() {
+  const files = ['left.txt', 'right.txt']
+  const env = makeEnv({
+    initFiles: Object.fromEntries(files.map(name => [name, 'base\n'])),
+    workers: files.map((name, i) => ({
+      id: 'mix' + i, agentId: 'ag_mix' + i, name: 'Mix' + i,
+      onWork: async ({ workdir }) => {
+        fs.writeFileSync(path.join(workdir, name), 'worker\n')
+        return name
+      }
+    })),
+    leaderScripts: [
+      async cap => {
+        for (const [i, name] of files.entries()) await callTool(cap, 'agentdeck_dispatch_worker', { to: 'Mix' + i, prompt: name })
+        return '并行处理'
+      },
+      async (cap, content) => {
+        const reports = parseReportChildren(content)
+        for (const name of files) fs.writeFileSync(path.join(cap.repo, name), 'target\n')
+        gitRun(['commit', '-qam', 'divergent target'], cap.repo)
+        for (const { seq, childTaskId } of reports) {
+          const child = env.store.get(childTaskId)
+          cap[child.agentId] = child.worktree.branch
+          await callTool(cap, 'agentdeck_submit_review', { seq, verdict: 'pass' })
+        }
+        const merged = await mergeNow(cap)
+        check(merged.payload.results.filter(item => item.status === 'fallback_conflict').length === 2, '19 两个独立来源均产生真实冲突')
+        fs.writeFileSync(path.join(cap.repo, 'left.txt'), 'worker\n')
+        return '只处理左侧，未调用核对工具'
+      },
+      async (cap, content) => {
+        check(content.includes(cap.ag_mix1) && content.includes('right.txt') && !content.includes(cap.ag_mix0)
+          && !content.includes('left.txt'), '19 只回灌右侧剩余差异')
+        fs.writeFileSync(path.join(cap.repo, 'right.txt'), 'manual resolution\n')
+        const probe = await callTool(cap, 'agentdeck_confirm_delivery', { branch: cap.ag_mix1, disposition: 'applied' })
+        const decision = await callTool(cap, 'agentdeck_confirm_delivery', {
+          branch: cap.ag_mix1, disposition: 'resolved', reason: '两种实现已合并', version: probe.payload.version
+        })
+        check(decision.payload.status === 'resolved', '19 首次收尾落库后仍能凭原审核版本核对 ' + JSON.stringify(decision.payload))
+        return '核对完成'
+      }
+    ]
+  })
+  cleanupDirs.push(env.tmpRoot)
+  const leader = await runLeader(env, '混合交付收尾')
+  const record = leader.integration
+  const { ag_mix0: left, ag_mix1: right, sentTurns } = env.captured
+  check(sentTurns === 2 && record?.workspaceApplied?.[left] && !record.workspaceApplied[left].decision
+    && record.workspaceApplied[right]?.decision?.kind === 'resolved' && record.pendingBranches?.length === 2
+    && !wsDeliveryMod.pendingDeliveryBranches(record).length && !record.retryHeads,
+  '19 保留两个来源，分别记录自动证据和人工决定，提醒恰好一次 ' + JSON.stringify(record))
+  await env.runner.shutdown()
+}
+
+async function smokeClosingDeliveries() {
+  for (const mode of ['aggregate', 'omitted', 'manual', 'undone', 'unreviewed', 'unresolved', 'limited']) {
+    const manual = mode === 'manual'
+    const aggregate = mode === 'aggregate'
+    const undone = mode === 'undone'
+    const early = mode === 'omitted' || manual || aggregate || undone
+    const expectCue = (!early && mode !== 'limited') || undone
+    const env = makeEnv({
+      initFiles: { 'shared.txt': 'base\n' },
+      maxFeedbackTurns: mode === 'limited' ? 1 : undefined,
+      workers: [{ id: 'delivery', agentId: 'ag_delivery', name: 'DeliveryWorker', onWork: async ({ workdir }) => {
+        fs.writeFileSync(path.join(workdir, 'shared.txt'), 'worker\n')
+        return '修改 shared.txt'
+      } }],
+      leaderScripts: [
+        async cap => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'DeliveryWorker', prompt: '修改 shared.txt' })
+          return '已派单'
+        },
+        async (cap, content) => {
+          const [report] = parseReportChildren(content)
+          const child = env.store.get(report.childTaskId)
+          cap.branch = child.worktree.branch
+          cap.child = child.id
+          fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'target\n')
+          if (!aggregate) gitRun(['commit', '-qam', 'divergent target'], cap.repo)
+          cap.head = gitRun(['rev-parse', 'HEAD'], cap.repo)
+          cap.source = gitRun(['rev-parse', cap.branch], cap.repo)
+          if (mode !== 'unreviewed') {
+            const review = await callTool(cap, 'agentdeck_submit_review', { seq: report.seq, verdict: 'pass' })
+            check(recordedOnly(review), '18 ' + mode + ' 审核未合入')
+          }
+          if (early) {
+            const result = (await mergeNow(cap)).of(report.seq)
+            check(result?.status === (aggregate ? 'fallback_dirty' : 'fallback_conflict'), '18 ' + mode + ' 主动合入保留来源')
+            if (aggregate) {
+              cap.branch = result.fallbackBranch
+              cap.source = gitRun(['rev-parse', cap.branch], cap.repo)
+            }
+            fs.writeFileSync(path.join(cap.repo, 'shared.txt'), manual ? 'rewrite\n' : 'worker\n')
+            if (undone) {
+              const confirmed = await callTool(cap, 'agentdeck_confirm_delivery', { branch: cap.branch, disposition: 'applied' })
+              check(confirmed.payload.status === 'applied', '18 还原前已取得真实工作区证据')
+              fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'target\n')
+            }
+            if (aggregate) {
+              const confirmed = await callTool(cap, 'agentdeck_confirm_delivery', { branch: cap.branch, disposition: 'applied' })
+              check(confirmed.payload.status === 'applied', '18 本轮聚合分支逐路径核对 ' + JSON.stringify(confirmed.payload))
+            }
+          }
+          if (manual) {
+            const input = { branch: cap.branch, disposition: 'applied' }
+            const probe = await callTool(cap, 'agentdeck_confirm_delivery', input)
+            check(probe.payload.status === 'pending' && probe.payload.paths?.includes('shared.txt'), '18 实测改写有差异 ' + JSON.stringify(probe.payload))
+            check((await callTool(cap, 'agentdeck_confirm_delivery', { ...input, version: '0'.repeat(64) })).isError,
+              '18 applied 拒绝从未发放的版本')
+            const decision = { ...input, disposition: 'superseded', reason: '已按目标实现替代', version: probe.payload.version }
+            fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'final rewrite\n')
+            check((await callTool(cap, 'agentdeck_confirm_delivery', decision)).isError, '18 拒绝旧工作区版本')
+            const latest = await callTool(cap, 'agentdeck_confirm_delivery', { ...input, version: probe.payload.version })
+            const accepted = await callTool(cap, 'agentdeck_confirm_delivery', { ...decision, version: latest.payload.version })
+            check(accepted.payload.status === 'superseded', '18 真实 MCP 记录替代决定 ' + JSON.stringify(accepted.payload))
+          }
+          return '原始报告'
+        },
+        async (cap, content) => {
+          check(expectCue && content.includes('【交付核对】') && content.includes(cap.branch) && content.includes('shared.txt'), '18 ' + mode + ' 首次收尾冲突仅补充未决来源')
+          check((await callTool(cap, 'agentdeck_merge_reviewed', {})).isError, '18 核对回合拒绝二次合入')
+          if (mode === 'unreviewed') fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'worker\n')
+          return '补充报告，已完成'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '核对 ' + mode)
+    const cap = env.captured
+    const record = leader.integration
+    const proof = record?.workspaceApplied?.[cap.branch]
+    const applied = (early && !undone) || mode === 'unreviewed'
+    if (undone) check(!record?.retryHeads?.[cap.branch], '18 手工还原后不恢复自动重试资格')
+    check(leader.status === 'done' && cap.sentTurns === (expectCue ? 2 : 1)
+      && leader.result?.includes('原始报告') && leader.result.includes('补充报告') === expectCue,
+    '18 ' + mode + ' 回灌次数和原报告 ' + JSON.stringify([cap.sentTurns, leader.result, leader.error]))
+    check(!!proof === applied && record?.pendingBranches?.includes(cap.branch)
+      && wsDeliveryMod.pendingDeliveryBranches(record).length === (applied ? 0 : 1)
+      && (!manual || proof.decision?.kind === 'superseded'), '18 ' + mode + ' 核对结果 ' + JSON.stringify(record))
+    if (mode === 'unreviewed') check(!env.store.get(cap.child).deliveryReview, '18 普通送达兜底不伪造 pass')
+    if (cap.branch) check(gitRun(['rev-parse', 'HEAD'], cap.repo) === cap.head && !gitRun(['diff', '--cached', '--name-only'], cap.repo)
+      && gitRun(['rev-parse', cap.branch], cap.repo) === cap.source
+      && fs.readFileSync(path.join(cap.repo, 'shared.txt'), 'utf8').trim() === (manual ? 'final rewrite' : applied ? 'worker' : 'target'),
+    '18 ' + mode + ' 保留来源与手工内容，不动 HEAD 和暂存区')
+    await env.runner.shutdown()
+  }
+}
+
+try {
+  if (!process.argv.includes('--confirm-delivery-only')) await smokeExistingAutoMerge()
+  await smokeConfirmDelivery()
+  await smokeClosingDeliveries()
+  await smokeMixedClosingDelivery()
   console.log(`\n${failures === 0 ? 'AUTO-MERGE SMOKE PASSED' : `AUTO-MERGE SMOKE FAILED (${failures} failures)`}`)
   if (failures > 0) process.exitCode = 1
 } finally {

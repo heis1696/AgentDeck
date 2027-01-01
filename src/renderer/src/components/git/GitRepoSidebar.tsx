@@ -115,12 +115,16 @@ export function GitRepoSidebar({
   const needItems: GitIntegrationWorktreeItem[] = []
   const checkItems: GitIntegrationWorktreeItem[] = []
   const doneItems: GitIntegrationWorktreeItem[] = []
+  const appliedItems: GitIntegrationWorktreeItem[] = []
+  const manualItems: GitIntegrationWorktreeItem[] = []
   const runningItems: GitIntegrationWorktreeItem[] = []
   for (const item of tasks) {
     const group = getDeliveryGroup(item, status)
     if (group === 'running') runningItems.push(item)
     else if (group === 'need') needItems.push(item)
     else if (group === 'check') checkItems.push(item)
+    else if (group === 'applied') appliedItems.push(item)
+    else if (group === 'manual') manualItems.push(item)
     else doneItems.push(item)
   }
   const cleanableDoneItems = doneItems.filter(isCleanableDoneItem)
@@ -240,7 +244,7 @@ export function GitRepoSidebar({
         })
       }
     }
-    if (item.kind === 'integration' && item.branch && item.sourceSha) {
+    if (!item.delivery?.workspaceApplied && item.kind === 'integration' && item.branch && item.sourceSha) {
       menuItems.push({ divider: true }, {
         icon: Trash2, label: `删除分支 ${item.branch}`, danger: true,
         disabled: disabled || running || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
@@ -461,6 +465,24 @@ export function GitRepoSidebar({
           {checkItems.map(item => renderTaskItem(item, 'check'))}
         </div>
       )}
+      {appliedItems.length > 0 && (
+        <div className="gw-delivery-queue-section" role="group" aria-label="已应用，未提交">
+          <div className="gw-delivery-group">
+            <span>已应用，未提交</span>
+            <span className="gw-delivery-group-cnt">{appliedItems.length}</span>
+          </div>
+          {appliedItems.map(item => renderTaskItem(item, 'applied'))}
+        </div>
+      )}
+      {manualItems.length > 0 && (
+        <div className="gw-delivery-queue-section" role="group" aria-label="已人工处理">
+          <div className="gw-delivery-group">
+            <span>已人工处理</span>
+            <span className="gw-delivery-group-cnt">{manualItems.length}</span>
+          </div>
+          {manualItems.map(item => renderTaskItem(item, 'manual'))}
+        </div>
+      )}
       {runningItems.length > 0 && (
         <div className="gw-delivery-queue-section" role="group" aria-label="运行中">
           <div className="gw-delivery-group">
@@ -475,7 +497,9 @@ export function GitRepoSidebar({
           <div className="gw-delivery-group">
             <span>已合入，可清理</span>
             <span className="gw-delivery-group-cnt">{doneItems.length}</span>
-            {typeof api.dismissIntegration === 'function' && (
+            {actions.openDeliveryHistory ? (
+              <button type="button" className="gw-btn gw-btn-sm gw-delivery-clean-all" onClick={actions.openDeliveryHistory}>历史整理</button>
+            ) : typeof api.dismissIntegration === 'function' && (
               <button
                 type="button"
                 className="gw-btn gw-btn-sm gw-delivery-clean-all"

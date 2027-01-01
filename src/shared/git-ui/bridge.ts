@@ -60,6 +60,7 @@ import type {
   GitCompareRefsRequest,
   GitCompareRefsData,
 } from './types-ops'
+import type { GitHistoryBridge } from './types-history'
 import type {
   GitLogRequest,
   GitLogData,
@@ -84,7 +85,7 @@ import type { GitRestackPlanRequest, GitRestackPlanData, GitRestackInput, GitRes
 import type { GitWorktreeListData, GitWorktreeOpInput, GitWorktreeOpData } from './types-worktree'
 import type { GitBlameRequest, GitBlameData } from './blame'
 
-export interface GitUiBridge {
+export interface GitUiBridge extends GitHistoryBridge {
   repos: (recentDirs: string[]) => Promise<GitUiResult<GitRepoSummaryItem[]>>
   status: (dir: string) => Promise<GitUiResult<GitWorkbenchStatus>>
   diff: (input: GitUiDiffRequest) => Promise<GitUiResult<GitUiDiffData>>

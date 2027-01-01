@@ -12,6 +12,7 @@ export interface AgentChoice {
 
 export interface GitActions {
   api: GitUiBridge
+  openDeliveryHistory?: () => void
   busy: boolean
   busyLabel?: string
   choice: AgentChoice

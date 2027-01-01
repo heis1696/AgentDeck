@@ -6,6 +6,7 @@ import {
   isRejectedDelivery,
   carryPendingIntegration,
   mergeChildToBase,
+  pickWorkspaceApplied,
   resolveChildOwnBranch,
   retryPendingIntegrationBranchToBase,
   type AutoMergeHostPorts,
@@ -13,7 +14,9 @@ import {
   type RunBaseMergeTracker
 } from './auto-merge'
 import { branchHead, probeCurrentBranch, runGit } from './git'
+import { needsArchivedSnapshot } from '../shared/delivery-archive'
 import { REVIEW_MERGE_LIMIT_MS } from './merge-limit'
+import { deliveryConfirmationGeneration } from './merge-tracker'
 import type { TaskExpectation, TaskStore } from './store'
 
 export interface DeliveryToMerge {
@@ -53,19 +56,23 @@ export async function readReviewSources(store: Pick<TaskStore, 'get'>, tracker: 
   const dir = store.get(input.leaderTaskId)?.workdir
   if (!child || !dir || child.worktree?.mergedIntoBranch) return { heads: {}, sources: {} }
   const names = childSources(child, input.leaderTaskId, input.seq)
-  const refs = await runGit(dir, ['for-each-ref', '--format=%(refname:strip=2) %(objectname)', ...names.map(name => `refs/heads/${name}`)], 15_000)
+  const [refs, checkout] = await Promise.all([
+    runGit(dir, ['for-each-ref', '--format=%(refname:strip=2) %(objectname)', ...names.map(name => `refs/heads/${name}`)], 15_000),
+    tracker.baseBranch ? undefined : probeCurrentBranch(dir)
+  ])
   const found = refs.stdout.split(/\r?\n/).map(line => line.split(' ')).filter(([name]) => names.includes(name))
   const untouched = child.worktree?.replay?.commitSha ?? child.worktree?.baseSha
+  const targetBranch = tracker.baseBranch || (checkout?.ok && checkout.branch !== 'HEAD' ? checkout.branch : '')
   return {
     heads: Object.fromEntries(found),
-    sources: Object.fromEntries(found.filter(([branch, sha]) => branch !== child.worktree?.branch || sha !== untouched)),
-    ...(tracker.baseBranch ? { targetBranch: tracker.baseBranch } : {})
+    sources: Object.fromEntries(found.filter(([branch, sha]) => branch !== child.worktree?.branch || sha !== untouched || needsArchivedSnapshot(child, branch))),
+    ...(targetBranch ? { targetBranch } : {})
   }
 }
 
 /** 审核结论落盘后同步本次运行的合入状态。返回是否有改动等待合入。 */
 export function trackReview(
-  store: Pick<TaskStore, 'get'>,
+  store: Pick<TaskStore, 'get'> & Partial<Pick<TaskStore, 'updateIf'>>,
   tracker: RunBaseMergeTracker,
   input: LeaderInput & { verdict: 'pass' | 'fail'; expected?: TaskExpectation; read?: ReviewSources }
 ): boolean {
@@ -75,6 +82,7 @@ export function trackReview(
   if (verdict === 'pass' && tracker.aggregatedChildIds.has(childId)) return true
   if (tracker.mergedChildIds.has(childId) || child.worktree?.mergedIntoBranch) return false
   forgetReview(tracker, leaderTaskId, child)
+  removeRevokedConfirmations(store, tracker)
   if (verdict === 'fail') {
     tracker.fallbackDirtyChildIds.delete(childId)
     // 退回的来源改由收尾列为「审核退回」，不再算待合入
@@ -84,7 +92,12 @@ export function trackReview(
     }
     return false
   }
-  for (const [branch, sha] of Object.entries(read?.heads ?? {})) tracker.deferredHeads.set(branch, sha)
+  for (const [branch, sha] of Object.entries(read?.heads ?? {})) {
+    const revoked = tracker.revokedConfirmations.get(branch)
+    if (revoked && (revoked.childRunId !== child.runId || revoked.sourceSha !== sha)
+      && !store.get(leaderTaskId)?.integration?.workspaceApplied?.[branch]) tracker.revokedConfirmations.delete(branch)
+    tracker.deferredHeads.set(branch, sha)
+  }
   tracker.approved.set(childId, { seq, expected: input.expected ?? { status: child.status, runId: child.runId } })
   return Object.keys(read?.sources ?? {}).length > 0
 }
@@ -94,6 +107,52 @@ export function forgetReview(tracker: RunBaseMergeTracker, leaderTaskId: string,
   tracker.approved.delete(child.id)
   tracker.needsReview.delete(child.id)
   for (const branch of childSources(child, leaderTaskId, 0)) tracker.forget(branch)
+  for (const [branch, confirmation] of tracker.confirmed) {
+    if (confirmation.childId === child.id) tracker.revokeConfirmation(branch)
+  }
+}
+
+function removeRevokedConfirmations(
+  store: Pick<TaskStore, 'get'> & Partial<Pick<TaskStore, 'updateIf'>>,
+  tracker: RunBaseMergeTracker
+): boolean {
+  if (!tracker.revokedConfirmations.size) return false
+  const leader = store.get(tracker.taskId)
+  const previous = leader?.integration
+  if (!leader || leader.runId !== tracker.runId || leader.gitOperation || !previous) return false
+  const kept = ([branch]: [string, unknown]) => !tracker.revokedConfirmations.has(branch)
+  const { workspaceApplied, retryHeads, ...rest } = previous
+  const proofs = Object.entries(workspaceApplied ?? {}).filter(kept)
+  const retries = Object.entries(retryHeads ?? {}).filter(kept)
+  if (proofs.length === Object.keys(workspaceApplied ?? {}).length && retries.length === Object.keys(retryHeads ?? {}).length) return false
+  return !!store.updateIf?.(leader.id, { runId: tracker.runId, status: leader.status, gitOperationToken: undefined }, {
+    integration: { ...rest, ...(proofs.length ? { workspaceApplied: Object.fromEntries(proofs) } : {}),
+      ...(retries.length ? { retryHeads: Object.fromEntries(retries) } : {}) }
+  })
+}
+
+function revalidateConfirmations(ports: AutoMergeHostPorts, tracker: RunBaseMergeTracker): void {
+  const { store } = ports
+  for (const [branch, confirmation] of tracker.confirmed) {
+    const child = store.get(confirmation.childId)
+    if (branch === `agentdeck/task-${tracker.taskId}` && tracker.aggregate?.head === confirmation.proof.sourceSha
+      && [...tracker.aggregate.members].every(([id, member]) => {
+        const current = store.get(id)
+        return current && !current.gitOperation && store.matches(id, member.expected)
+          && deliveryConfirmationGeneration(current) === member.generation
+      })) continue
+    const approval = tracker.approved.get(confirmation.childId)
+    const review = child?.deliveryReview
+    const sameGenerations = Object.entries(confirmation.generations).every(([id, generation]) => {
+      const source = store.get(id)
+      return source && deliveryConfirmationGeneration(source) === generation
+    })
+    if (!child || !sameGenerations || child.deliveryIntegrationNeedsReview || tracker.needsReview.has(child.id)
+      || tracker.mergedChildIds.has(child.id) || !approval || !store.matches(child.id, approval.expected)
+      || review?.sources?.[branch] !== confirmation.proof.sourceSha
+      || (review.targetBranch || tracker.baseBranch) !== confirmation.proof.targetBranch) tracker.revokeConfirmation(branch)
+  }
+  if (removeRevokedConfirmations(store, tracker)) ports.pushTask(tracker.taskId)
 }
 
 /** 子单已有改动落入的位置，有值就不能再改判退回 */
@@ -116,7 +175,13 @@ function openApprovals(store: Pick<TaskStore, 'get'>, tracker: RunBaseMergeTrack
 export function countUnmergedApprovals(store: Pick<TaskStore, 'get'>, tracker: RunBaseMergeTracker): number {
   return openApprovals(store, tracker).filter(([id]) => {
     const child = store.get(id)
-    return !!child?.deliveryReview?.sources || !!child?.deliveryHandoff?.sourceHead
+    const sources = Object.keys(child?.deliveryReview?.sources ?? {})
+    const hasConfirmation = sources.some(branch => tracker.confirmed.has(branch))
+    if (tracker.aggregatedChildIds.has(id) && tracker.confirmed.has(`agentdeck/task-${tracker.taskId}`)) return false
+    if (!hasConfirmation || tracker.aggregatedChildIds.has(id)) {
+      return !!child?.deliveryReview?.sources || !!child?.deliveryHandoff?.sourceHead
+    }
+    return sources.some(branch => !tracker.confirmed.has(branch) && !tracker.settledBranches.has(branch))
   }).length
 }
 
@@ -142,22 +207,37 @@ export function adoptInterruptedApprovals(store: Pick<TaskStore, 'list' | 'get' 
     const kept = leader.integration?.mode === 'dismissed' ? undefined : leader.integration
     const held = new Set((kept?.heldBranches ?? []).map(item => item.branch))
     const fresh = Object.entries(review.sources).filter(([branch]) => !held.has(branch) && !kept?.pendingBranches?.includes(branch))
+    const target = kept?.pendingBranches?.length ? kept.targetBranch : review.targetBranch
+    // 目标不同，或目标是隔离分支时，只列出来源，不自动合入
+    const retryable = !!target && target === review.targetBranch && !target.startsWith('agentdeck/')
+    const retryHeads = { ...kept?.retryHeads, ...(retryable ? Object.fromEntries(fresh.filter(([branch]) => !needsArchivedSnapshot(child, branch))) : {}) }
+    const existingApplied = kept?.workspaceApplied
+    // 只继承原待核对列表中同目标、同版本且未被新审核结论覆盖的落地证据
+    const keptAppliedSource = existingApplied ? Object.fromEntries(Object.entries(existingApplied).filter(([branch, proof]) => {
+      const reviewedSha = review.sources![branch]
+      return !reviewedSha || (proof?.sourceSha === reviewedSha && (!review.targetBranch || proof?.targetBranch === review.targetBranch))
+    })) : undefined
+    const nextApplied = pickWorkspaceApplied(keptAppliedSource, kept?.pendingBranches ?? [], target, retryHeads, held)
     if (fresh.length) {
       const pendingBranches = [...(kept?.pendingBranches ?? []), ...fresh.map(([branch]) => branch)]
-      const target = kept?.pendingBranches?.length ? kept.targetBranch : review.targetBranch
-      // 目标不同，或目标是隔离分支时，只列出来源，不自动合入
-      const retryable = !!target && target === review.targetBranch && !target.startsWith('agentdeck/')
       const written = store.updateIf(leader.id, { status: leader.status, runId: leader.runId }, {
         integration: {
           branch: pendingBranches[0],
           ...(target ? { targetBranch: target } : {}),
           mode: UNRESOLVED.has(kept?.mode) ? kept?.mode : 'failed',
           pendingBranches,
-          retryHeads: { ...kept?.retryHeads, ...(retryable ? Object.fromEntries(fresh) : {}) },
+          retryHeads,
+          ...nextApplied,
           ...(kept?.heldBranches?.length ? { heldBranches: kept.heldBranches } : {}),
           ...(leader.runId ? { runId: leader.runId } : {}),
           note: `队长在合入前中断，${pendingBranches.length} 个来源待合入 ${target ?? '目标分支'}`
         }
+      })
+      if (!written) continue
+    } else if (existingApplied && Object.keys(nextApplied.workspaceApplied ?? {}).length !== Object.keys(existingApplied).length) {
+      const { workspaceApplied: _droppedApplied, ...rest } = leader.integration!
+      const written = store.updateIf(leader.id, { status: leader.status, runId: leader.runId }, {
+        integration: { ...rest, ...nextApplied }
       })
       if (!written) continue
     }
@@ -192,6 +272,7 @@ export async function mergeDeliveries(
   }
 ): Promise<DeliveryMergeResult[]> {
   const { leaderTaskId, expectedLeader, isActive, totalLimitMs } = input
+  if (isActive() && tracker.taskId === leaderTaskId && ports.store.matches(leaderTaskId, expectedLeader)) revalidateConfirmations(ports, tracker)
   const deadline = totalLimitMs === undefined ? undefined : Date.now() + totalLimitMs
   const limit = () => deadline === undefined ? {} : { limitMs: Math.max(0, deadline - Date.now()) }
   const results: DeliveryMergeResult[] = []
@@ -249,7 +330,7 @@ async function keepUnmerged(
   const transferredBranch = child.deliveryHandoff ? child.worktree?.branch : undefined
   let kept = false
   for (const branch of childSources(child, leaderTaskId, item.seq)) {
-    if (tracker.pendingBranches.has(branch) || tracker.settledBranches.has(branch)) continue
+    if (tracker.pendingBranches.has(branch) || tracker.settledBranches.has(branch) || tracker.revokedConfirmations.has(branch)) continue
     const head = await branchHead(dir, `refs/heads/${branch}`)
     if ((!head && branch !== transferredBranch) || isRejectedDelivery(ports.store.get(child.id))) continue
     tracker.deferReasons.set(branch, `${message}（来源 ${branch}）`)
@@ -257,7 +338,7 @@ async function keepUnmerged(
     // 转接交付须重新核对，不进自动重试
     if (child.deliveryHandoff) continue
     tracker.pendingBranches.add(branch)
-    if (!tracker.needsReview.has(child.id)) tracker.retryHeads.set(branch, tracker.deferredHeads.get(branch) ?? head)
+    if (!tracker.needsReview.has(child.id) && !needsArchivedSnapshot(child, branch)) tracker.retryHeads.set(branch, tracker.deferredHeads.get(branch) ?? head)
   }
   if (kept) ports.note(leaderTaskId, `⚠ ${message}`, expectedLeader)
   return kept

@@ -108,7 +108,18 @@ export async function worktreeOwnerTaskId(wtDir: string): Promise<string | null>
  *  持锁期间不再等任何路径锁；acquire 侧的 pool.delete 只缩不涨，不参与本锁），
  *  无反向等待不成死锁环。失败路径（容量满/detach 失败/元数据写失败）都不登记池条目
  *  ——无预占即无需回滚，不占死容量，后续归还与复用照常。 */
-export async function releaseWorktreeToPool(repoDir: string, wtDir: string, branch: string, metadata?: WorktreeInfo | null, detachTimeoutMs = 30000): Promise<'pooled' | 'fallback' | 'unconfirmed-kill'> {
+export async function releaseWorktreeToPool(
+  repoDir: string,
+  wtDir: string,
+  branch: string,
+  metadata?: WorktreeInfo | null,
+  detachTimeoutMs = 30000,
+  guards?: {
+    beforeDetach: () => Promise<string | null>
+    beforeRegister: () => Promise<string | null>
+    beforeWrite: () => string | null
+  }
+): Promise<'pooled' | 'fallback' | 'unconfirmed-kill' | { blocked: string } | { failed: string }> {
   const root = path.resolve(repoDir)
   return withRepoRepoolLock(root, async () => {
     // 稀疏树入池（二期）：生效范围已记录在元数据（sparseDirs）才可入池——池条目记录稀疏
@@ -118,9 +129,15 @@ export async function releaseWorktreeToPool(repoDir: string, wtDir: string, bran
     if (sparse && !metadata?.sparseDirs?.length) return 'fallback'
     const pool = poolFor(root)
     if (pool.size >= WORKTREE_POOL_MAX_PER_REPO || pool.has(worktreePathKey(wtDir)) || !metadata?.generationId) return 'fallback'
-    const detached = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), 'switch', '--detach'], detachTimeoutMs, undefined, true)
+    const detached = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), 'switch', '--detach'], detachTimeoutMs, undefined, true, guards?.beforeDetach)
+    if (detached.guardBlocked) return { blocked: detached.guardBlocked }
     if (detached.treeKillConfirmed === false) return 'unconfirmed-kill'
     if (!detached.ok) return 'fallback'
+    if (guards) {
+      // 异步盘面探测结束后，写池侧车前同步终检，避免使用探测期间已换主的记录。
+      const blocked = (await guards.beforeRegister()) ?? guards.beforeWrite()
+      if (blocked) return { blocked }
+    }
     const now = Date.now()
     const poolProcess = currentProcessIdentity()
     try {
@@ -138,7 +155,10 @@ export async function releaseWorktreeToPool(repoDir: string, wtDir: string, bran
         // 稀疏生效范围随条目入池（复用侧范围匹配的唯一依据）
         ...(sparse && metadata.sparseDirs?.length ? { sparseDirs: metadata.sparseDirs } : {})
       })
-    } catch { return 'fallback' }
+    } catch (error) {
+      if (guards) return { failed: `could not write pool metadata: ${error instanceof Error ? error.message : String(error)}` }
+      return 'fallback'
+    }
     pool.set(worktreePathKey(wtDir), { path: wtDir, pooledAt: now, generationId: metadata.generationId, poolProcess })
     return 'pooled'
   })

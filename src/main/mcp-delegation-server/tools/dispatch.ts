@@ -1,4 +1,4 @@
-// 派单、追问与审核。
+// 派单、追问、审核与交付处置对账。
 import {
   DISPATCH_DELIVERY_ID_MAX_LENGTH,
   DISPATCH_TASK_TYPES,
@@ -9,8 +9,11 @@ import {
   type DispatchTaskType
 } from '../../../shared/dispatch-identity'
 import { normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../../../shared/write-scope'
+import { MANAGED_BRANCH_PREFIX } from '../../git/paths'
 import type { DelegateCall } from '../../collab-types'
+import type { ConfirmDeliveryResult } from '../../delivery-confirmation'
 import { type DispatchWorkerReceipt, type McpToolCallOutcome, type McpRunBinding, stateOf } from '../types'
+import { CONFIRM_DELIVERY_REASON_MAX_CHARS } from '../tool-names'
 import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings, WRITE_SCOPE_ITEM_MAX_LENGTH } from '../args'
 import { type ToolCallContext, awaitingUserQuestionError } from '../context'
 
@@ -347,7 +350,81 @@ export async function mergeReviewed({ entry, snap }: ToolCallContext): Promise<M
     has('merged') ? '标为 merged 的改动已在工作区，未暂存、未提交，可以直接验证或继续派单。' : '',
     has('fallback_conflict') ? '有冲突的可用 agentdeck_followup_worker 让原队员处理，回灌后重新审核。' : '',
     has('fallback_dirty') ? '与工作区未提交改动重叠的已保留来源，重叠解除后自动重试。' : '',
+    entry.binding.confirmDelivery && (has('fallback_conflict') || has('fallback_dirty'))
+      ? '手工处理后用 agentdeck_confirm_delivery，传来源 branch 和 disposition=applied 逐份核对。' : '',
     remaining > 0 ? `还有 ${remaining} 份未合入，收尾时会再试，总结里请列出仍未合入的。` : ''
   ].filter(Boolean)
   return { isError: false, payload: { ok: true, results, remaining, ...(hints.length ? { hint: hints.join('') } : {}) } }
+}
+
+const CONFIRM_DELIVERY_ALLOWED_KEYS = new Set(['branch', 'disposition', 'version', 'reason'])
+const CONFIRM_DELIVERY_VERSION_RE = /^[0-9a-f]{64}$/
+
+/**
+ * agentdeck_confirm_delivery：自动合入冲突人工处置后的对账申报。
+ * 仅校验参数形态并原样转交绑定端口（核对与决定权在 ConfirmDeliveryContext.inspect）；
+ * 拒绝额外参数、无端口绑定与无法核对的裸声明（未知分支/版本由端口返回 ok:false 透传）。
+ */
+export async function confirmDelivery(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
+  const { entry, snap, args } = ctx
+  if (snap.roleKind !== 'leader') return { isError: true, payload: { ok: false, error: '只有领队任务可申报交付处置。' } }
+  if (!entry.binding.confirmDelivery) return { isError: true, payload: { ok: false, error: '当前任务没有交付核对端口，不能申报交付处置。' } }
+  const extraKeys = Object.keys(args).filter((key) => !CONFIRM_DELIVERY_ALLOWED_KEYS.has(key))
+  if (extraKeys.length) {
+    return { isError: true, payload: { ok: false, error: `不接受额外参数：${extraKeys.join('、')}。仅支持 branch、disposition 与按处置类型可选的 version/reason。` } }
+  }
+  const branch = typeof args.branch === 'string' ? args.branch.trim() : ''
+  const branchRemainder = branch.startsWith(MANAGED_BRANCH_PREFIX) ? branch.slice(MANAGED_BRANCH_PREFIX.length) : ''
+  if (!branch || !branchRemainder || /\s/.test(branch) || branch.includes('..') || /[\u0000-\u001f\u007f]/.test(branch)) {
+    return { isError: true, payload: { ok: false, error: `branch 必须是合法的交付来源分支（${MANAGED_BRANCH_PREFIX} 开头、前缀后非空且不含空白或 ..）。` } }
+  }
+  const disposition = args.disposition === 'applied' || args.disposition === 'resolved' || args.disposition === 'superseded' ? args.disposition : null
+  if (!disposition) {
+    return { isError: true, payload: { ok: false, error: 'disposition 必填且只能为 applied、resolved 或 superseded。' } }
+  }
+  const version = typeof args.version === 'string' ? args.version.trim() : undefined
+  if (args.version !== undefined && (version === undefined || !CONFIRM_DELIVERY_VERSION_RE.test(version))) {
+    return { isError: true, payload: { ok: false, error: 'version 必须是上次核对给出的版本：小写 64 位十六进制。' } }
+  }
+  if (disposition === 'applied') {
+    if (args.reason !== undefined) {
+      return { isError: true, payload: { ok: false, error: 'disposition=applied 表示按原样应用，禁止携带 reason；需要说明人工改写或替代时改传 resolved 或 superseded。' } }
+    }
+    const res = await entry.binding.confirmDelivery({ branch, disposition, ...(version ? { version } : {}) })
+    return settleConfirmDelivery(res)
+  }
+  const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+  if (!version) {
+    return { isError: true, payload: { ok: false, error: 'disposition=' + disposition + ' 必须附上次核对给出的 version（小写 64 位十六进制），不接受未核对版本的裸声明。' } }
+  }
+  if (!reason) {
+    return { isError: true, payload: { ok: false, error: 'disposition=' + disposition + ' 必须附去空非空的 reason，说明人工改写或替代的依据。' } }
+  }
+  if (reason.length > CONFIRM_DELIVERY_REASON_MAX_CHARS) {
+    return { isError: true, payload: { ok: false, error: `reason 最多 ${CONFIRM_DELIVERY_REASON_MAX_CHARS} 字符（当前 ${reason.length}）。` } }
+  }
+  const res = await entry.binding.confirmDelivery({ branch, disposition, version, reason })
+  return settleConfirmDelivery(res)
+}
+
+function settleConfirmDelivery(res: ConfirmDeliveryResult): McpToolCallOutcome {
+  if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+  if (res.status === 'pending') {
+    // pending：路径与版本必须原样回传，供人工应用后按同一分支与该版本先 applied 核对
+    return {
+      isError: false,
+      payload: {
+        ok: true,
+        branch: res.branch,
+        status: res.status,
+        version: res.version,
+        paths: res.paths,
+        nextStep: `交付尚未按该版本应用到工作区。请按 paths 列表人工应用或处置（不授权清理分支）；完成后用同一 branch 与本回执的 version 先传 disposition=applied 核对，再按真实情况决定是否需要 resolved/superseded（须附 version 与 reason）。`
+      }
+    }
+  }
+  const hint = res.status === 'applied' || res.status === 'landed'
+    ? '核对通过：工作区内容与该来源一致或已按其应用；本工具不执行合入、不清理分支。'
+    : '人工处置已记录（原分支仍可恢复）；本工具不执行合入、不清理分支。'
+  return { isError: false, payload: { ok: true, branch: res.branch, status: res.status, hint } }
 }

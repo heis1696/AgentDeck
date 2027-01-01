@@ -124,30 +124,90 @@ async function detachWorktreeLinks(
   }
 }
 
+function verifiedRemovalLinks(wtDir: string): string[] {
+  if (!fs.lstatSync(wtDir).isDirectory() || !sameWorktreePath(fs.realpathSync.native(wtDir), wtDir)) {
+    throw new Error('worktree path changed before link inspection')
+  }
+  const links: string[] = []
+  const pending = [wtDir]
+  while (pending.length) {
+    const dir = pending.pop()!
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isSymbolicLink()) links.push(full)
+      else if (entry.isDirectory()) pending.push(full)
+    }
+  }
+  return links
+}
+
+/** Windows 移除前只摘归档范围外的忽略链接。已跟踪或未忽略的链接参与归档核验，摘掉会使凭据失效。 */
+async function prepareVerifiedRemoval(wtDir: string, verify: () => Promise<string | null>): Promise<string | null> {
+  try {
+    const blocked = await verify()
+    if (blocked) return blocked
+    const links = verifiedRemovalLinks(wtDir)
+    if (!links.length) return null
+    const index = await runGit(wtDir, ['ls-files', '-z'], 30000, readOnlyGitEnv(), true)
+    if (!index.ok) return 'could not verify indexed paths before removing worktree links'
+    const tracked = index.stdout.split('\0').filter(Boolean).map(file => worktreePathKey(path.join(wtDir, file)))
+    for (const link of links) {
+      const key = worktreePathKey(link)
+      if (tracked.some(file => file === key || file.startsWith(key + path.sep))) {
+        return 'worktree contains an archived link or a link over tracked paths'
+      }
+      const ignored = await runGit(wtDir, ['check-ignore', '--quiet', '--', path.relative(wtDir, link)], 15000, readOnlyGitEnv())
+      if (!ignored.ok) return 'worktree link could not be confirmed outside the archive'
+    }
+    const changed = await verify()
+    if (changed) return changed
+    const current = verifiedRemovalLinks(wtDir)
+    const checked = new Set(links)
+    if (current.length !== checked.size || current.some(link => !checked.has(link))) {
+      return 'worktree links changed before removal'
+    }
+    for (const link of current) fs.unlinkSync(link)
+    const finalBlock = await verify()
+    if (finalBlock) return finalBlock
+    return verifiedRemovalLinks(wtDir).length ? 'worktree links appeared before removal' : null
+  } catch (error) {
+    return `could not safely inspect or detach worktree links: ${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+type WorktreeRemoveOptions = { force?: boolean } & (
+  | { unlockLocked?: boolean; beforeAttempt?: () => Promise<string | null>; verifiedDeliveryGuard?: never }
+  | { unlockLocked?: never; beforeAttempt?: never; verifiedDeliveryGuard: () => Promise<string | null> }
+)
+
 export async function removeWorktreeDir(
   repoDir: string,
   wtDir: string,
-  options: { force?: boolean; unlockLocked?: boolean; beforeAttempt?: () => Promise<string | null> } = {}
+  options: WorktreeRemoveOptions = {}
 ): Promise<GitCommandResult> {
   const timeout = await planGitOpTimeout(repoDir, 'remove')
   const forceFlags = options.unlockLocked ? ['--force', '--force'] : options.force ? ['--force'] : []
   const args = ['worktree', 'remove', ...forceFlags, wtDir]
+  const verifyDelivery = options.verifiedDeliveryGuard
+  const beforeAttempt = verifyDelivery && process.platform === 'win32'
+    ? () => prepareVerifiedRemoval(wtDir, verifyDelivery)
+    : verifyDelivery ?? options.beforeAttempt
   const attempt = async (): Promise<GitCommandResult> => {
-    const detached = await detachWorktreeLinks(wtDir, forceFlags.length > 0, options.beforeAttempt)
+    const detached = verifyDelivery ? {} : await detachWorktreeLinks(wtDir, forceFlags.length > 0, options.beforeAttempt)
     if (detached.guardBlocked || detached.failure) {
       return {
         ok: false, stdout: '', stderr: detached.guardBlocked ?? detached.failure ?? '', code: null,
         ...(detached.guardBlocked ? { guardBlocked: detached.guardBlocked } : {})
       }
     }
-    const removed = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, options.beforeAttempt)
+    const removed = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, beforeAttempt)
     if (!removed.ok || process.platform !== 'win32') return removed
     const listing = await runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'], 15000, readOnlyGitEnv())
     if (!listing.ok) return { ...removed, ok: false, guardBlocked: '无法核验工作树移除结果，保留现场' }
     const registered = listing.stdout.split('\0').some(line => line.startsWith('worktree ') && sameWorktreePath(line.slice(9), wtDir))
     if (!registered && !fs.existsSync(wtDir)) return removed
     const reason = '工作树移除后仍有目录或 Git 注册，保留现场等待清理'
-    return { ...removed, ok: false, stderr: reason, ...(!registered || !options.beforeAttempt ? { guardBlocked: reason } : {}) }
+    return { ...removed, ok: false, stderr: reason, ...(!registered || !beforeAttempt ? { guardBlocked: reason } : {}) }
   }
   let result = await attempt()
   if (result.ok || result.treeKillConfirmed === false || result.guardBlocked) return result

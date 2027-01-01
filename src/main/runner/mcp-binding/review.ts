@@ -12,6 +12,8 @@ import type { AutoMergeHostPorts, RunBaseMergeTracker } from '../../auto-merge'
 import type { AgentBackend } from '../../backends/types'
 import { decideChildReview, type ChildReviewPorts } from '../../child-review'
 import { deliverySourceUnchanged } from '../../delivery-handoff'
+import { confirmDelivery } from '../../confirm-delivery'
+import { inspectLeaderDelivery } from '../../git-ui/leader-delivery'
 import { countUnmergedApprovals, mergeApprovedDeliveries, readReviewSources, trackReview } from '../../delivery-merge'
 import type { RunClaim } from '../../execution/identity'
 import type { McpRunBinding } from '../../mcp-delegation-server'
@@ -52,7 +54,7 @@ export interface ReviewPorts extends ReportCopyHintPorts {
 export function createReviewHandlers(
   ctx: McpBindingContext,
   ports: ReviewPorts
-): Pick<McpRunBinding, 'submitReview' | 'mergeReviewed' | 'matchesChildVersion' | 'resolveReportCopyHint' | 'recordRound' | 'recordDispatchFact'> {
+): Pick<McpRunBinding, 'submitReview' | 'mergeReviewed' | 'confirmDelivery' | 'matchesChildVersion' | 'resolveReportCopyHint' | 'recordRound' | 'recordDispatchFact'> {
   const { taskId, claim, backend, expected, getLiveContext } = ctx
   const actor: TeamCollabActor = { taskId, runId: claim.runId, expected, isActive: () => ports.isCurrentRun(claim) }
   const collabReviewSeqs = new Map<string, number>()
@@ -114,6 +116,15 @@ export function createReviewHandlers(
       })
       if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效，未完成的合入会在任务结束后重试' }
       return { ok: true, results: results.map(({ seq, outcome }) => ({ seq, ...outcome })), remaining: countUnmergedApprovals(ports.autoMergePorts().store, tracker) }
+    },
+    confirmDelivery: async input => {
+      if (requiresTeamCollabReview(ports.store.get(taskId))) return { ok: false, error: '联合攻坚交付只能按计划审核并显式合入' }
+      const isActive = () => ports.isCurrentRun(claim) && ports.opts().autoMergeToBase === true
+      if (!isActive()) return { ok: false, error: '运行已失效或自动合入已关闭' }
+      return confirmDelivery({
+        ports: ports.autoMergePorts(), tracker: ports.getOrCreateMergeTracker(taskId, claim.runId),
+        expectedLeader: expected, isActive, inspect: inspectLeaderDelivery
+      }, input)
     },
     matchesChildVersion: (childId, childExpected) => {
       if (!ports.store.matches(childId, childExpected)) return false

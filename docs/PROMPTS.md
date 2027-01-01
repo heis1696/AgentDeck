@@ -139,6 +139,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读；非派单报告（会议/咨询/调查/借调）在同任务跨 Run 保持可读且单调编号防碰撞，跨任务与派单 `#seq` 严格隔离；确实读不到时错误文案与返回体附带磁盘副本路径/目录。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 只记录结论并立即返回。`pendingMerge=true` 表示改动等待合入，收尾时自动执行。 |
 | 提前合入 | `agentdeck_merge_reviewed`，无参数 | 把已通过的交付合入当前工作区，`results` 逐份给出 `status` 与原因，`remaining` 为仍未合入的份数。仅在需要基于合入后的代码验证或继续派单时调用。 |
+| 手工处理后的核对 | `agentdeck_confirm_delivery` 传来源 `branch` 和 `disposition="applied"` | 只核对当前领队有权处理的版本。返回 `pending` 时查看剩余路径，改完重新核对。若已人工解决或另有实现替代，分别用 `resolved` 或 `superseded`，附最近一次核对的 `version` 和具体 `reason`（1 到 1000 字符）。确认保留恢复来源，不提交、不清理。 |
 | 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；工具定义（描述、`to` 形态、是否暴露）取会话注册时的快照，会话内不变；注册时具备编外借调能力的会话 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用，注册时没有任何顾问的会话则要到下一次会话才出现该工具。同一咨询的追问合并提交。 |
 | 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
@@ -155,6 +156,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 5. `granted` 和 `persisted` 表示授权与保存结果，`applied.ok` 和 `applied.updated` 表示现有专属作业更新结果。没有目标或更新未确认时先核对 `status`，不得假设旧树已提额或绕开守护。
 
 回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
+
+**收尾核对**　在自动合入开启的普通委派中，领队漏调工具时平台也会核对本轮未决来源。正常收口、有明确差异且反馈预算允许时，MCP 领队每次运行最多收到一条合并提醒。核对期间禁止新派单、追问、审核或再次合入。补充回合后只复核证据。失败、版本变化或仍有差异时保留交付。工具定义仅随具备确认权限的领队画像加载，按 UTF-8 计量增加 932 字节参数结构、531 字节顶层描述，含分隔符的工具列表共增加 1533 字节。
 
 **工具列表体积预算**：`scripts/smoke-mcp-delegation.mjs` 对 10 类画像（领队基础、领队全能力、1 / 5 / 20 人名册、队员、单兵、办公室、咨询、会议）计量 `toolsCount`、`toolsJsonBytes`、`inputSchemasJsonBytes`、`topLevelDescriptionBytes`（UTF-8 字节，按实际 `tools` 数组 JSON 序列化，不计 JSON-RPC 包装），并以写死的上限常量拦截膨胀。新增工具或加长描述会触发预算失败，需要有意识地上调常量；预算不随实测值自动刷新。`agentdeck_borrow_worker` 与 `agentdeck_convene_council` 的顶层描述另有逐条语义保留断言与 `inputSchema` 哈希锁定。
 

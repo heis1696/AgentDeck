@@ -42,6 +42,13 @@ const tasksState = [
   { id: 'task-c1', issueId: 'iss_c1', parentTaskId: 'task-c', title: '子单C1', prompt: 'c1', workdir: 'D:/other', backend: 'codex', agentId: 'ag2', status: 'queued', createdAt: now, eventCount: 0 },
   { id: 'task-c2', issueId: 'iss_c2', parentTaskId: 'task-c1', title: '孙单C2', prompt: 'c2', workdir: 'D:/repo', backend: 'agy', status: 'done', createdAt: now, endedAt: now, eventCount: 0 }
 ]
+const appliedBranch = 'agentdeck/already-applied'
+tasksState.find(t => t.id === 'task-b').integration = {
+  mode: 'fallback_dirty', targetBranch: 'main', pendingBranches: [appliedBranch, 'agentdeck/conflict'],
+  workspaceApplied: { [appliedBranch]: {
+    targetBranch: 'main', targetSha: 'a'.repeat(40), sourceSha: 'b'.repeat(40), snapshotSha: 'b'.repeat(40), baseSha: 'c'.repeat(40)
+  } }
+}
 let updateCalls = []
 let openCalls = []
 
@@ -145,6 +152,9 @@ assert.equal(all('.board-side-pill').length, 3, 'baseline: 3 collapsed side pill
 const cardA = query('article[data-task-id="task-a"]')
 const cardB = query('article[data-task-id="task-b"]')
 assert.ok(cardA && cardB, 'root cards render')
+assert.equal(cardB.querySelector('.badge-parked')?.textContent, '待合入 1')
+assert.equal(cardB.querySelector('.badge-parked')?.title, 'agentdeck/conflict')
+assert.match(cardB.textContent, /已应用，未提交 1/)
 
 // (c) 卡片/列携带与 Issue 状态对应的类名与 data 属性
 assert.equal(cardA.dataset.issueStatus, 'todo', 'card carries data-issue-status')

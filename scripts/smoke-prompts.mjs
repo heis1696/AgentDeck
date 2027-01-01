@@ -74,6 +74,11 @@ check([p.buildHostFraming(restricted), p.buildFallbackMcpBrief(restricted), p.bu
 const autoMerge = { ...hostInput, autoMergeToBase: true }
 check([p.buildHostFraming(autoMerge), p.buildFallbackMcpBrief(autoMerge)].every((text) => text.includes('审核只记录结论') && text.includes('当前工作分支')), 'MCP 原生和 fallback 使用相同合入契约')
 check(p.buildHostFraming(autoMerge).includes('agentdeck_merge_reviewed') && !p.buildHostFraming(hostInput).includes('agentdeck_merge_reviewed'), '开启自动合入时说明何时主动合入，关闭时不提')
+check(
+  ['冲突', 'agentdeck_confirm_delivery', 'disposition="applied"', '只核对不执行合入', 'resolved"/"superseded', '小写 64 位十六进制', 'reason（最多 1000 字符）', '不清理分支'].every((part) => p.buildHostFraming(autoMerge).includes(part)),
+  '开启自动合入时说明冲突后人工处置的 confirm_delivery 对账申报（applied 先核对、改写/放弃按真实情况附理由）'
+)
+check(!p.buildHostFraming(hostInput).includes('agentdeck_confirm_delivery') && !p.buildFallbackMcpBrief(hostInput).includes('agentdeck_confirm_delivery'), '关闭自动合入时宿主不提示交付对账申报')
 const noWorkspaceInput = { ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false }
 const readOnlyInput = { ...noWorkspaceInput, roleKind: 'consult', readOnlyWorkspace: true }
 check([p.buildHostFraming(readOnlyInput), p.buildFallbackMcpBrief(readOnlyInput)].every(text => text.includes('未分配本地工作区目录') && text.includes('仅限只读')), '无工作区咨询保留只读约束')

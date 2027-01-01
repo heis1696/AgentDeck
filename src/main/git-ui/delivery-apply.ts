@@ -75,9 +75,9 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
     }
     const source = await deliverySourceForApply(deps, root, input)
     if (!source.ok) return source
-    const { inspection, locked, relatedTaskIds, deliveryTaskIds } = source.data
+    const { inspection, locked, relatedTaskIds, deliveryTaskIds, archiveCurrent, revalidateArchive } = source.data
     if (relatedTaskIds.some(isJoint)) return jointError
-    const snapshot = await deliverySnapshot(inspection.sourceSha, inspection.worktreePath)
+    const snapshot = inspection.archivedSnapshotSha ?? await deliverySnapshot(inspection.sourceSha, inspection.worktreePath)
     if (deliveryTaskIds.some(id => {
       const h = deps.store.get(id)?.deliveryHandoff
       return !h?.sourceHead || h.sourceHead !== inspection.sourceSha || h.sourceHead !== snapshot
@@ -106,6 +106,9 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
       if ((await git(root, ['rev-parse', 'HEAD'])).stdout.trim() !== inspection.targetSha) {
         return { ok: false, code: 'stale-ref', error: '目标提交已变化，请刷新后重试' }
       }
+    }
+    if (revalidateArchive && !await revalidateArchive().catch(() => false)) {
+      return { ok: false, code: 'stale-ref', error: '交付恢复凭据或分支已变化，请刷新后重试' }
     }
     if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
     let operation: ReturnType<NonNullable<IntegrationDeps['store']['claimGitOperation']>> | undefined
@@ -143,8 +146,8 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
       for (const plan of plans) {
         const name = plan.file.path
         try {
-          if (plan.skip || locked(operation?.token)) {
-            data.skipped.push({ path: name, reason: plan.skip || '来源任务已开始运行' })
+          if (plan.skip || locked(operation?.token) || (archiveCurrent && !archiveCurrent())) {
+            data.skipped.push({ path: name, reason: plan.skip || '来源任务状态或归档版本已变化' })
             continue
           }
           if (plan.file.merge !== 'applied') await writePlan(root, plan)

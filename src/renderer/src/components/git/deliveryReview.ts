@@ -7,7 +7,7 @@ import {
   type GitWorkbenchStatus
 } from '../../../../shared/git-ui'
 
-export type DeliveryGroup = 'need' | 'check' | 'done' | 'running'
+export type DeliveryGroup = 'need' | 'check' | 'done' | 'running' | 'applied' | 'manual'
 export type DeliveryTone = 'need' | 'check' | 'done' | 'run' | 'muted'
 export type DeliveryDiffMode = 'task' | 'target'
 
@@ -26,7 +26,7 @@ export function isAutoManagedBranch(branch?: string): boolean {
 }
 
 export function canCleanupDeliveryTarget(item: GitIntegrationWorktreeItem): boolean {
-  return Boolean(item.worktreePath) || isAutoManagedBranch(item.branch)
+  return !item.delivery?.workspaceApplied && (Boolean(item.worktreePath) || isAutoManagedBranch(item.branch))
 }
 
 export function isDeliveryTaskRunning(item: GitIntegrationWorktreeItem, status?: GitWorkbenchStatus): boolean {
@@ -37,7 +37,7 @@ export function isDeliveryTaskRunning(item: GitIntegrationWorktreeItem, status?:
 }
 
 export function isPendingIntegration(item: GitIntegrationWorktreeItem, status?: GitWorkbenchStatus): boolean {
-  return !isArchivedIntegrationItem(item) && !isDeliveryTaskRunning(item, status) && Boolean(item.needsMerge)
+  return !item.delivery?.workspaceApplied && !isArchivedIntegrationItem(item) && !isDeliveryTaskRunning(item, status) && Boolean(item.needsMerge)
 }
 
 export function getDeliveryGroup(item: GitIntegrationWorktreeItem, status?: GitWorkbenchStatus): DeliveryGroup {
@@ -47,6 +47,7 @@ export function getDeliveryGroup(item: GitIntegrationWorktreeItem, status?: GitW
   }
   if (item.delivery) {
     if (item.archived === true) return 'done'
+    if (item.delivery.workspaceApplied) return item.delivery.decision ? 'manual' : 'applied'
     const verdict = item.delivery.verdict
     if (verdict === 'landed' || verdict === 'empty') return 'done'
     if (verdict === 'likely-landed') return 'check'
@@ -107,6 +108,8 @@ export function getSidebarDeliverySummary(item: GitIntegrationWorktreeItem, stat
     return '历史残留分支或工作树'
   }
   if (item.delivery) {
+    if (item.delivery.decision) return item.delivery.decision.kind === 'resolved' ? '已人工解决，来源保留' : '已由其他实现替代，来源保留'
+    if (item.delivery.workspaceApplied) return '已应用到工作区，尚未提交'
     const { verdict, files } = item.delivery
     const total = files.length > 0 ? files.length : item.changedFiles.length
     switch (verdict) {
@@ -145,8 +148,6 @@ export function getSidebarDeliverySummary(item: GitIntegrationWorktreeItem, stat
   }
   return '仅查看工作树'
 }
-
-const needsWork = (verdict: GitDeliveryVerdict) => verdict === 'partial' || verdict === 'pending'
 
 function verdictTone(verdict: GitDeliveryVerdict): DeliveryTone {
   switch (verdict) {
@@ -192,9 +193,11 @@ export function getDeliveryPresentation(
     const uncommittedHint = includesUncommitted ? '已包含工作树里尚未提交的改动。' : ''
     const extraNotes = [dirtyHint, uncommittedHint].filter(Boolean).join('')
 
-    const waiting = files.filter(f => f.state !== 'identical' && f.state !== 'superseded')
-    if (needsWork(verdict) && waiting.length && waiting.every(f => f.merge === 'applied')) {
-      return { tone: 'check', headline: `改动已在工作区，提交后就算合入 ${target}`, reason: '请到工作区检查并提交，提交后这条会自动归入已合入。' }
+    if (item.delivery.workspaceApplied) {
+      if (item.delivery.decision) return {
+        tone: 'muted', headline: getSidebarDeliverySummary(item, status), reason: item.delivery.decision.reason
+      }
+      return { tone: 'muted', headline: '已应用到工作区，尚未提交', reason: `已核对全部改动。来源会保留到提交后，撤销工作区改动会重新核对。` }
     }
 
     switch (verdict) {

@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import type { Task } from '../shared/types'
+import type { Task, WorkspaceDelivery } from '../shared/types'
+import { workspaceDelivery } from '../shared/workspace-delivery'
 import type { TaskMergeToBaseExtendedResult, TaskMergeToBaseOptions } from './auto-merge'
 import { adoptInterruptedApprovals } from './delivery-merge'
+import { reclaimVerifiedWorkspace, type CleanupContext } from './delivery-cleanup'
 import { resolveRepositoryRoot, runGit, worktreePathKey } from './git'
 import { reconcileIntegrationRecords } from './git-ui/integration'
+import { withRepoWriteLock } from './git-ui/lock'
 import type { TaskStore } from './store'
 
 /** 同一仓库的任务归为一组；目录缺失时为空串 */
@@ -19,6 +22,7 @@ export interface MergeQueueDeps {
   enabled: () => boolean
   merge: (taskId: string, options: TaskMergeToBaseOptions) => Promise<TaskMergeToBaseExtendedResult>
   pushTask?: (taskId: string) => void
+  cleanup?: { store: TaskStore; host: CleanupContext['host'] }
   debounceMs?: number
 }
 
@@ -100,11 +104,27 @@ export class MergeQueue {
   }
 
   private async processRepo(key: string, root: string, tasks: Task[]): Promise<void> {
-    const signature = await this.signature(root, tasks)
+    // 相同路径的 M→M 编辑不改变 status。每次只核对开放来源，签名仅用于去重写操作。
+    const uncertain = await withRepoWriteLock(root, async () => {
+      const cleanup = this.deps.cleanup
+      const verified: Array<[Task, string, WorkspaceDelivery]> = []
+      const enabled = () => !this.disposed && this.deps.enabled()
+      const blocked = await reconcileIntegrationRecords(this.deps, root, tasks.map(task => task.id),
+        cleanup && enabled() ? (...args) => { verified.push(args) } : undefined)
+      if (cleanup) for (const [leader, branch, proof] of verified) {
+        const released = await reclaimVerifiedWorkspace(cleanup.store, cleanup.host, root, leader, branch, proof, enabled)
+        if (released) this.deps.pushTask?.(released.ownerId)
+      }
+      return blocked
+    })
+    if (this.disposed || !this.deps.enabled()) {
+      this.attempted.delete(key)
+      return
+    }
+    const currentTasks = tasks.map(task => this.deps.store.get(task.id) ?? task)
+    const signature = await this.signature(root, currentTasks, uncertain)
     if (!signature || this.attempted.get(key) === signature) return
     this.attempted.set(key, signature)
-    const uncertain = await reconcileIntegrationRecords(this.deps, root, tasks.map(task => task.id))
-    if (!this.deps.enabled()) return
     // 先完成的先合入
     const order = [...tasks].sort((a, b) => (a.endedAt ?? a.createdAt) - (b.endedAt ?? b.createdAt))
     for (const { id } of order) {
@@ -112,18 +132,20 @@ export class MergeQueue {
       const current = this.deps.store.get(id)
       const record = current?.integration
       if (!record || current?.deliveryTransferToTaskId || current?.deliveryIntegrationNeedsReview || record.mode === 'dismissed') continue
-      const branches = (record.pendingBranches ?? []).filter(branch => record.retryHeads?.[branch] && !uncertain.has(branch))
+      // 带有效落地证据的来源已在工作区，排除出自动重试；撤销后证据被剔除且 retryHeads 已清，同样不会重放
+      const branches = (record.pendingBranches ?? []).filter(branch =>
+        record.retryHeads?.[branch] && !uncertain.has(branch) && !workspaceDelivery(record, branch))
       if (branches.length) await this.deps.merge(id, { auto: { branches } })
     }
   }
 
-  private async signature(root: string, tasks: Task[]): Promise<string | undefined> {
+  private async signature(root: string, tasks: Task[], uncertain: Set<string>): Promise<string | undefined> {
     const [state, refs] = await Promise.all([
       runGit(root, ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z'], 60_000),
       runGit(root, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/agentdeck/'], 15_000)
     ])
     if (!state.ok || !refs.ok) return undefined
-    const records = tasks.map(task => [task.id, task.status, task.integration?.pendingBranches, task.integration?.heldBranches, task.integration?.retryHeads])
-    return createHash('sha256').update(JSON.stringify([state.stdout, refs.stdout, records, this.deps.enabled()])).digest('hex')
+    const records = tasks.map(task => [task.id, task.status, task.integration?.pendingBranches, task.integration?.heldBranches, task.integration?.retryHeads, task.integration?.workspaceApplied])
+    return createHash('sha256').update(JSON.stringify([state.stdout, refs.stdout, records, [...uncertain].sort()])).digest('hex')
   }
 }

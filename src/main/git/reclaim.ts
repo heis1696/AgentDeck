@@ -1,7 +1,7 @@
 // 工作树回收（含归还复用池的分派）以及保留标记、归属与清理状态的改写。
 import fs from 'node:fs'
 import path from 'node:path'
-import type { WorktreeCleanupStatus } from '../../shared/types'
+import type { WorktreeCleanupStatus, WorktreeInfo } from '../../shared/types'
 import type { WorktreeCleanupResult } from './types'
 import { runGitWithLockRetry, gitError } from './exec'
 import type { GitCommandResult } from './exec'
@@ -35,12 +35,46 @@ export function isForeignWorktree(result: WorktreeCleanupResult | undefined): bo
 const identityCode = (reason: string): Pick<WorktreeCleanupResult, 'code'> =>
   isWorktreeIdentityMismatch(reason) ? { code: 'identity-mismatch' } : {}
 
+interface VerifiedDeliveryReclaim {
+  metadata: WorktreeInfo
+  dirty: boolean
+  beforeRelease: () => Promise<string | null>
+  beforePoolRegistration: () => Promise<string | null>
+  beforePoolWrite: () => string | null
+  markRemoved: () => string | null
+}
+
+/** 调用者已持路径锁和删除锁。只走受检归池或定点移除，也不以旧侧车登记失败。 */
+async function reclaimVerifiedDelivery(wtDir: string, delivery: VerifiedDeliveryReclaim): Promise<WorktreeCleanupResult> {
+  const { metadata, dirty, beforeRelease, beforePoolRegistration, beforePoolWrite, markRemoved } = delivery
+  const { repoDir, branch } = metadata
+  const target = { path: wtDir, branch }
+  if (!dirty && branch.startsWith(MANAGED_BRANCH_PREFIX)) {
+    const state = await releaseWorktreeToPool(repoDir, wtDir, branch, metadata, undefined, {
+      beforeDetach: beforeRelease, beforeRegister: beforePoolRegistration, beforeWrite: beforePoolWrite
+    })
+    if (state === 'pooled') return { ...target, ok: true, status: 'pooled', reason: 'returned to worktree pool for reuse' }
+    if (state === 'unconfirmed-kill') {
+      return { ...target, ok: false, status: 'failed', reason: 'repool switch --detach process-tree termination unconfirmed' }
+    }
+    if (typeof state === 'object') {
+      if ('blocked' in state) return { ...target, ok: false, status: 'retained', reason: state.blocked }
+      return { ...target, ok: false, status: 'failed', reason: state.failed }
+    }
+  }
+  const removed = await removeWorktreeDir(repoDir, wtDir, { force: dirty, verifiedDeliveryGuard: beforeRelease })
+  if (removed.guardBlocked) return { ...target, ok: false, status: 'retained', reason: removed.guardBlocked }
+  if (!removed.ok) return { ...target, ok: false, status: 'failed', reason: gitError(removed) }
+  const residue = markRemoved()
+  return { ...target, ok: true, status: 'removed', ...(residue ? { residue: [residue] } : {}) }
+}
+
 /** Reclaim an isolated worktree with structured fail-closed status.
  *  repool: true 时（且非 force、工作区干净、管理分支）优先归还复用池而非移除——
  *  目录与 git 注册保留、HEAD detach 解绑分支占用（分支生命周期由调用方决定）、元数据挂池标记，下一次派单换基线秒级复用。 */
 export async function reclaimWorktree(
   wtDir: string,
-  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; expectedBranch?: string; allowDetached?: boolean; beforeReclaim?: (wtDir: string) => Promise<boolean>; beforeRemoveAttempt?: () => Promise<string | null> } = {}
+  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; expectedPoolLeaseId?: string; expectedBranch?: string; allowDetached?: boolean; beforeReclaim?: (wtDir: string) => Promise<boolean>; beforeRemoveAttempt?: () => Promise<string | null> } = {}
 ): Promise<WorktreeCleanupResult> {
   return withWorktreePathLock(wtDir, () => reclaimWorktreeUnlocked(wtDir, options))
 }
@@ -56,13 +90,15 @@ export async function reclaimWorktreeUnlocked(
     unlockLocked?: boolean
     expectedOwnerTaskId?: string
     expectedGenerationId?: string
+    expectedPoolLeaseId?: string
     expectedBranch?: string
     /** 允许树处于分离 HEAD；调用方须在 beforeRemoveAttempt 中自行核对检出状态 */
     allowDetached?: boolean
     beforeReclaim?: (wtDir: string) => Promise<boolean>
     beforeRemoveAttempt?: () => Promise<string | null>
-  } = {}
+  } | { delivery: VerifiedDeliveryReclaim } = {}
 ): Promise<WorktreeCleanupResult> {
+  if ('delivery' in options) return reclaimVerifiedDelivery(wtDir, options.delivery)
   const resolved = await resolveManagedWorktree(wtDir)
   if (!resolved) return { ok: false, status: 'failed', path: wtDir, reason: 'path is outside .agentdeck-worktrees' }
   const { repoDir, name, metadata } = resolved
@@ -78,6 +114,9 @@ export async function reclaimWorktreeUnlocked(
   }
   if (options.expectedOwnerTaskId !== undefined && metadata?.ownerTaskId !== options.expectedOwnerTaskId) {
     return { ok: false, status: 'retained', path: wtDir, code: 'owner-changed', reason: 'worktree ownership changed' }
+  }
+  if ('expectedPoolLeaseId' in options && options.expectedPoolLeaseId !== metadata.poolLeaseId) {
+    return { ok: false, status: 'retained', path: wtDir, code: 'identity-mismatch', reason: 'worktree pool lease changed' }
   }
   if (metadata && !metadata.generationId) {
     return { ok: false, status: 'retained', path: wtDir, code: 'identity-mismatch', reason: 'legacy worktree metadata has no generation identity' }

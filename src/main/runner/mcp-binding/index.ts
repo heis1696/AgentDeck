@@ -115,6 +115,10 @@ export function createMcpRunBinding(
       const error = guard()
       return error ? { ok: false, error } : review.mergeReviewed!()
     },
+    confirmDelivery: groups.review.opts?.().autoMergeToBase === true ? async input => {
+      const error = guard()
+      return error ? { ok: false, error } : review.confirmDelivery!(input)
+    } : undefined,
     ...createRelayHandlers(ctx, groups.relay),
     readRelayMail: (ackIds) => {
       if (!ports.isCurrentRun(claim)) return { ok: false, error: 'Run is no longer active' }

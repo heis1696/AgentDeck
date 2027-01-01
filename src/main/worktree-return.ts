@@ -7,7 +7,8 @@ import {
   type WorktreeBuildMonitorEventMeta,
   type WorktreeCleanupAuditCause
 } from './execution/worktree-build-monitor'
-import { isForeignWorktree, reclaimWorktree } from './git'
+import { branchHead, isForeignWorktree, reclaimWorktree } from './git'
+import { releaseDeliveryTree } from './delivery-cleanup'
 import type { WorktreeCleanupResult } from './git/types'
 
 export interface WorktreeSessionHost {
@@ -16,12 +17,14 @@ export interface WorktreeSessionHost {
 
 /** 归还工作树：优先回复用池，回不去则移除；分支由调用方处置。host 省略时不释放后端会话。 */
 export function returnWorktree(
-  tree: { path: string; ownerTaskId: string; generationId?: string },
+  tree: { path: string; ownerTaskId: string; generationId?: string; poolLeaseId?: string; branch?: string },
   host?: WorktreeSessionHost
 ): Promise<WorktreeCleanupResult> {
   return reclaimWorktree(tree.path, {
     repool: true,
     expectedOwnerTaskId: tree.ownerTaskId,
+    expectedPoolLeaseId: tree.poolLeaseId,
+    expectedBranch: tree.branch,
     beforeReclaim: host?.releaseWorktreeSessions ? (workdir) => host.releaseWorktreeSessions!(workdir) : undefined,
     ...(tree.generationId ? { expectedGenerationId: tree.generationId } : {})
   })
@@ -52,7 +55,7 @@ export type SettledChildReturn =
  */
 export async function returnSettledChildWorktree(
   deps: {
-    store: Pick<TaskStore, 'get' | 'matches' | 'updateIf' | 'claimGitOperation' | 'releaseGitOperation'>
+    store: Pick<TaskStore, 'get' | 'matches' | 'list' | 'transaction' | 'claimGitOperation' | 'releaseGitOperation'>
     host: WorktreeSessionHost & { hasPendingRetry?: (taskId: string) => boolean }
     active: () => boolean
   },
@@ -61,8 +64,8 @@ export async function returnSettledChildWorktree(
   const { store, host, active } = deps
   if (!child?.worktree || !child.workdir || (child.status !== 'done' && child.status !== 'failed')) return { state: 'skipped' }
   // 两级审核和返工还要复核实际检出、代际与工作树内容，不能提前把槽位转给其他任务。
-  if (child.teamCollabRef) return { state: 'skipped' }
-  if (child.status === 'failed' && host.hasPendingRetry?.(child.id)) return { state: 'skipped' }
+  if (!child.parentTaskId || child.teamCollabRef || child.deliveryHandoff || child.deliveryTransferToTaskId
+    || child.status === 'failed' || host.hasPendingRetry?.(child.id)) return { state: 'skipped' }
   const captured: TaskExpectation = {
     status: child.status, runId: child.runId, executionOwner: child.executionOwner,
     attempt: child.attempt, startedAt: child.startedAt, phaseIndex: child.phaseIndex,
@@ -72,9 +75,9 @@ export async function returnSettledChildWorktree(
   if (!operation) return { state: 'busy' }
   let result: WorktreeCleanupResult
   try {
-    result = await returnWorktree({ path: child.workdir, ownerTaskId: child.id, generationId: child.worktree.generationId }, host)
+    const sourceSha = await branchHead(child.worktree.repoDir, 'refs/heads/' + child.worktree.branch)
+    result = await releaseDeliveryTree({ store, host, owner: child, token: operation.token, active, leaderId: child.parentTaskId }, sourceSha)
     if (!active()) return { state: 'abandoned' }
-    store.updateIf(child.id, { ...captured, gitOperationToken: operation.token }, { worktree: withCleanupResult(child.worktree, result) })
   } finally {
     store.releaseGitOperation(operation)
   }

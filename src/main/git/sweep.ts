@@ -283,6 +283,8 @@ export async function pruneWorktrees(
         deleteBranch: !pooledEntry && !isIntegrationBranch(metadata?.branch),
         expectedOwnerTaskId: metadata.ownerTaskId,
         expectedGenerationId: metadata.generationId,
+        expectedPoolLeaseId: metadata.poolLeaseId,
+        expectedBranch: metadata.branch,
         beforeReclaim: options.beforeReclaim
       }
       const reclaimed = await reclaimWorktree(wtPath, reclaimOptions)

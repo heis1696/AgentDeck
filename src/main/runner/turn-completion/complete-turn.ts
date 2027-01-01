@@ -11,6 +11,7 @@ import { settleRelayPlanFromText } from '../../relay-plan'
 import { deliverBoundaryMail } from '../mail-boundary'
 import { createChannelSteps } from './channel-steps'
 import { recheckContinuousRelay } from './continuous-relay'
+import { checkClosingDeliveries } from './delivery-check'
 import { canDelegateFor, ensureDelegation } from './delegation-context'
 import type { CompleteTurnPorts } from './ports'
 import { absorbPromptActions, dropDeferredActionsForAskUser } from './prompt-actions'
@@ -137,6 +138,11 @@ export async function completeTurn(ports: CompleteTurnPorts, taskId: string, ses
   let finalText = coordResult.finalText
   const scanTexts = coordResult.scanTexts
   if (coordResult.abandoned || !ports.isCurrentRun(claim)) return finalText
+  if (state.delegationSession && delegationPorts.opts().autoMergeToBase === true) {
+    const extra = await checkClosingDeliveries(ports, frame, state.delegationSession, coordResult, maxFeedbackTurns)
+    if (!ports.isCurrentRun(claim)) return finalText
+    if (extra) finalText = [finalText, extra].filter(Boolean).join('\n\n')
+  }
   ports.syncTaskRoundsUsed(taskId, claim)
   if (coordResult.parkedForUserQuestion || ports.store.get(taskId)?.pendingQuestion?.status === 'pending') {
     const pendingQ = ports.store.get(taskId)?.pendingQuestion

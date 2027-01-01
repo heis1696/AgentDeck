@@ -19,13 +19,12 @@ import {
 } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
 import type { readPorcelain } from './status'
-import type { IntegrationInfo, Task } from '../../shared/types'
+import type { IntegrationInfo, Task, WorkspaceDelivery } from '../../shared/types'
 import {
   acquireWorktreeDeleteLock,
   isBranchCheckedOut,
   inspectWorktrees,
   isIntegrationBranch,
-  isLegacyMislabeledIntegrationBranch,
   listWorktreeMetadata,
   matchesWorkspaceDelivery,
   reclaimWorktree,
@@ -38,11 +37,41 @@ import type { TaskMergeToBaseOptions } from '../auto-merge'
 import type { IssueStore } from '../issue-store'
 import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
-import { deliverySnapshot, deliveryStatus, inspectDelivery, type InspectDeliveryInput } from './delivery'
+import { deliverySnapshot, deliveryStatus, inspectDeliveryDetailed, type Evidence, type InspectDeliveryInput } from './delivery'
 import { MANUAL_DELIVERY_REASON } from '../delivery-handoff'
 import { runGitStream } from './exec'
+import {
+  busy,
+  commonDirKey,
+  filterRepoTasks,
+  gitRead,
+  hasRepoConflict,
+  inspectLeaderDelivery,
+  isActiveTask,
+  isDirty,
+  isTaskRejected,
+  managedBranch,
+  mapLimited,
+  measureWorkspaceDigest,
+  OID_PATTERN,
+  parseBranches,
+  pendingSources,
+  ReadError,
+  resolveValidDecision,
+  resolveDeliverySource,
+  sourceVersion,
+  sources,
+  taskRecency,
+  taskReferencesBranch,
+  verifyArchivedSource,
+  verifyLiveSnapshot,
+  type History,
+  type Source
+} from './leader-delivery'
 import { simulateMergeTree } from './merge-preview'
 import type { GitOutput } from './output'
+
+export { inspectLeaderDelivery }
 
 type Preflight = Pick<GitIntegrationWorktreeItem, 'preflight' | 'preflightReason' | 'preflightConflicts' | 'mergeBaseSha'>
 const PREFLIGHT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
@@ -157,49 +186,6 @@ export interface IntegrationDeps {
 }
 
 const READ_LIMIT = 32 * 1024 * 1024
-const CONCURRENCY = 4
-const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
-const IGNORED_UNTRACKED_SEGMENTS = new Set(['__pycache__', 'node_modules', 'dist', 'build'])
-
-class ReadError extends Error {
-  constructor(message: string, readonly code: GitUiErrorCode, readonly outputId?: string) {
-    super(message)
-  }
-}
-
-async function mapLimited<Input, Output>(values: readonly Input[], transform: (value: Input) => Promise<Output>): Promise<Output[]> {
-  const results = new Array<Output>(values.length)
-  let next = 0
-  let failed = false
-  let failure: unknown
-  const workers = Array.from({ length: Math.min(CONCURRENCY, values.length) }, async () => {
-    while (!failed && next < values.length) {
-      const index = next++
-      try {
-        results[index] = await transform(values[index])
-      } catch (error) {
-        if (!failed) {
-          failed = true
-          failure = error
-        }
-      }
-    }
-  })
-  await Promise.all(workers)
-  if (failed) throw failure
-  return results
-}
-
-async function gitRead(repoDir: string, cwd: string, args: string[], pending?: ReturnType<typeof readPorcelain>): Promise<string> {
-  const result = await (pending ?? runGitStream(cwd, args, { repoDir, maxBytes: READ_LIMIT }))
-  if (!result.ok || result.truncated) {
-    const detail = result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'
-    const code: GitUiErrorCode = /not a git repository/i.test(detail) ? 'not-a-repo'
-      : /timed?\s*out|timeout/i.test(detail) ? 'timeout' : 'git-failed'
-    throw new ReadError(sanitizeGitOutput(detail), code, result.outputId)
-  }
-  return result.stdout
-}
 
 async function hasMergeHead(_deps: IntegrationDeps, repoDir: string): Promise<boolean> {
   const result = await runGitStream(repoDir, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], {
@@ -210,39 +196,6 @@ async function hasMergeHead(_deps: IntegrationDeps, repoDir: string): Promise<bo
     throw new ReadError(sanitizeGitOutput(detail), /timed?\s*out|timeout/i.test(detail) ? 'timeout' : 'git-failed', result.outputId)
   }
   return result.ok && !!result.stdout.trim()
-}
-
-async function commonDirKey(cwd: string): Promise<string | undefined> {
-  const result = await runGitStream(cwd, ['rev-parse', '--git-common-dir'])
-  if (!result.ok || result.truncated || !result.stdout.trim()) return undefined
-  try {
-    return sharedPathKey(await realpath(path.resolve(cwd, result.stdout.trim())))
-  } catch {
-    return undefined
-  }
-}
-
-function parseBranches(raw: string): Map<string, string> {
-  const branches = new Map<string, string>()
-  for (const line of raw.split('\n')) {
-    if (!line) continue
-    const fields = line.replace(/\r$/, '').split('\0')
-    if (fields.length !== 2 || !fields[0] || !OID_PATTERN.test(fields[1])) {
-      throw new ReadError('无法解析本地分支列表', 'git-failed')
-    }
-    branches.set(fields[0], fields[1].toLowerCase())
-  }
-  return branches
-}
-
-function ignoredUntracked(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, '/')
-  return normalized.endsWith('.pyc') || normalized.split('/').some((segment) => IGNORED_UNTRACKED_SEGMENTS.has(segment))
-}
-
-function isDirty(status: ParsedPorcelainV2): boolean {
-  return status.staged.length > 0 || status.unstaged.length > 0
-    || status.untracked.some((entry) => !ignoredUntracked(entry.path))
 }
 
 function taskDetails(deps: IntegrationDeps, task: Task | undefined, taskId: string): Pick<GitIntegrationWorktreeItem, 'taskId' | 'issueId' | 'issueIdentifier' | 'taskTitle' | 'taskStatus'> {
@@ -274,227 +227,19 @@ function deliveryOrigin(tasks: ReadonlyMap<string, Task>, source: Pick<Source, '
   }
 }
 
-function isActiveTask(task: Task | undefined): boolean {
-  return task?.status === 'running' || task?.status === 'queued'
-}
-
-function taskRecency(task: Task): number {
-  const withUpdated = task as Task & { updatedAt?: number }
-  return withUpdated.updatedAt ?? task.endedAt ?? task.startedAt ?? task.createdAt ?? 0
-}
-
-function isPreferredIntegrationTask(candidate: Task, current: Task): boolean {
-  const candidateActive = isActiveTask(candidate)
-  const currentActive = isActiveTask(current)
-  if (candidateActive !== currentActive) return candidateActive
-  const candidatePhase = candidate.phaseIndex ?? -1
-  const currentPhase = current.phaseIndex ?? -1
-  if (candidatePhase !== currentPhase) return candidatePhase > currentPhase
-  const candidateTime = taskRecency(candidate)
-  const currentTime = taskRecency(current)
-  if (candidateTime !== currentTime) return candidateTime > currentTime
-  return candidate.continuesFrom === current.id && current.continuesFrom !== candidate.id
-}
-
-function pendingSources(task: Task): string[] {
-  const record = task.integration
-  if (!record || record.mode === 'dismissed') return []
-  if (record.mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(record) && !record.pendingBranches?.length) return []
-  if (record.pendingBranches?.length) return record.pendingBranches.filter(Boolean)
-  return record.branch && isIntegrationBranch(record.branch) ? [record.branch] : []
-}
-
-function integrationRecordCoversBranch(task: Task, branch: string): boolean {
-  const rec = task.integration
-  if (!rec) return false
-  if (rec.branch === branch) return true
-  if (rec.pendingBranches?.includes(branch)) return true
-  const sameBranchContext = task.worktree?.branch === branch
-    || (isIntegrationBranch(branch) && branch === `agentdeck/task-${task.id}`)
-  if (!sameBranchContext) return false
-  // 若该任务记录指向另一条独立托管分支（如在共享树 A 上后继降级或弃用了分支 C），不得越界覆盖 A
-  if (rec.branch && rec.branch !== branch && rec.branch.startsWith('agentdeck/')) return false
-  if (rec.mode === 'dismissed') return true
-  return rec.mode === 'merged_to_base' && !isIntegrationBranch(rec.branch)
-}
-
-function taskReferencesBranch(task: Task, branch: string): boolean {
-  if (!branch) return false
-  if (task.integration?.pendingBranches?.includes(branch)) return true
-  if (task.integration?.branch === branch) return true
-  if (task.worktree?.branch === branch) return true
-  return isIntegrationBranch(branch) && branch === `agentdeck/task-${task.id}`
-}
-
-function pickPreferredTask(tasks: readonly Task[]): Task | undefined {
-  let preferred: Task | undefined
-  for (const task of tasks) {
-    if (!preferred || isPreferredIntegrationTask(task, preferred)) preferred = task
-  }
-  return preferred
-}
-
-interface BranchCandidateResolution {
-  task?: Task
-  pending: boolean
-  dismissed: boolean
-}
-
-function resolveBranchCandidate(branch: string, repoTasks: readonly Task[]): BranchCandidateResolution | undefined {
-  const associated = repoTasks.filter((task) => taskReferencesBranch(task, branch))
-  if (!associated.length) return undefined
-  const integrationTasks = associated.filter((task) => integrationRecordCoversBranch(task, branch))
-  const pendingTasks = associated.filter((task) => pendingSources(task).includes(branch))
-  const preferredIntegration = pickPreferredTask(integrationTasks)
-  const preferredPending = pickPreferredTask(pendingTasks)
-  const preferredAssociated = pickPreferredTask(associated)
-  const dismissed = Boolean(
-    preferredIntegration?.integration?.mode === 'dismissed'
-    || (integrationTasks.length > 0 && integrationTasks.every((task) => task.integration?.mode === 'dismissed'))
-  )
-  const closedByPreferred = Boolean(preferredIntegration && !pendingSources(preferredIntegration).includes(branch))
-  const pending = !dismissed && !closedByPreferred && Boolean(preferredPending)
-  const task = dismissed
-    ? (preferredIntegration?.integration?.mode === 'dismissed' ? preferredIntegration : preferredAssociated)
-    : pending
-      ? preferredPending
-      : (preferredIntegration ?? preferredAssociated)
-  return { task, pending, dismissed }
-}
-
-async function filterRepoTasks(tasks: readonly Task[], rootKey: string, commonKey: string): Promise<Map<string, Task>> {
-  const dirs = [...new Set(tasks.map((task) => task.worktree?.repoDir || task.workdir).filter(Boolean))]
-  const memberships = await mapLimited(dirs, async (dir) => {
-    // A missing historical directory cannot be a Git worktree. Avoid spawning Git for it.
-    const actual = await realpath(dir).catch(() => undefined)
-    return !!actual && (sharedPathKey(actual) === rootKey || await commonDirKey(actual) === commonKey)
-  })
-  const repoDirs = new Map(dirs.map((dir, index) => [dir, memberships[index]]))
-  return new Map(tasks.filter((task) => repoDirs.get(task.worktree?.repoDir || task.workdir)).map((task) => [task.id, task]))
-}
-
-const managedBranch = (name?: string): name is string => !!name && /^agentdeck\/.+/.test(name)
-const busy = (task: Task) => isActiveTask(task) || task.gitOperation !== undefined
 type SummaryProbe = ReturnType<typeof readPorcelain>
 
-interface Source {
-  branch: string
-  sourceSha: string
-  worktreePath?: string
-  owner?: string
-  taskId: string
-  task?: Task
-  related: Task[]
-  dismissed: boolean
-  pending: boolean
-}
-
-function holdsSource(task: Task, source: Pick<Source, 'owner' | 'branch' | 'worktreePath'>) {
-  return task.id === source.owner || taskReferencesBranch(task, source.branch)
-    || !!(source.worktreePath && [task.worktree?.path, task.workdir].some(dir => dir && worktreePathKey(dir) === worktreePathKey(source.worktreePath!)))
-}
-
-/** 只为现存引用和实际登记的工作树找任务。历史记录本身从不触发逐任务 Git 查询。 */
-async function sources(root: string, tasks: readonly Task[]) {
-  const [refs, registrations, common] = await Promise.all([
-    gitRead(root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/agentdeck/']),
-    gitRead(root, root, ['worktree', 'list', '--porcelain', '-z']),
-    gitRead(root, root, ['rev-parse', '--git-common-dir'])
-  ])
-  const branches = parseBranches(refs)
-  const commonKey = sharedPathKey(await realpath(path.resolve(root, common.trim())))
-  const canonicalRoot = await realpath(root)
-  const managed = path.join(canonicalRoot, '.agentdeck-worktrees')
-  const metadata = new Map(listWorktreeMetadata(root)
-    .filter(m => worktreePathKey(m.repoDir) === worktreePathKey(canonicalRoot))
-    .map(m => [worktreePathKey(m.path), m]))
-  const trees: Pick<Source, 'branch' | 'sourceSha' | 'worktreePath' | 'owner'>[] = []
-  for (const record of registrations.split('\0\0')) {
-    const lines = record.split('\0')
-    const dir = lines[0].slice('worktree '.length)
-    if (!dir || worktreePathKey(path.dirname(dir)) !== worktreePathKey(managed)) continue
-    const branch = lines.find(line => line.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) ?? ''
-    const sourceSha = lines.find(line => line.startsWith('HEAD '))?.slice(5) ?? ''
-    const owner = metadata.get(worktreePathKey(dir))?.ownerTaskId
-    if (owner === WORKTREE_POOL_OWNER || worktreeInPool(root, dir)) {
-      branches.delete(branch)
-      continue
-    }
-    if (!owner) continue
-    const actual = await realpath(dir).catch(() => '')
-    if (!actual || worktreePathKey(actual) !== worktreePathKey(dir)) continue
-    trees.push({ branch, sourceSha, worktreePath: actual, owner })
-    branches.delete(branch)
-  }
-  for (const [branch, sourceSha] of branches) trees.push({ branch, sourceSha })
-  const relevant = tasks.filter(task => trees.some(tree => holdsSource(task, tree)))
-  const repoTasks = [...(await filterRepoTasks(relevant, sharedPathKey(canonicalRoot), commonKey)).values()]
-  const items: Source[] = trees.map(tree => {
-    const related = repoTasks.filter(task => holdsSource(task, tree))
-    const resolved = resolveBranchCandidate(tree.branch, related)
-    const task = pickPreferredTask(related.filter(isActiveTask)) ?? resolved?.task ?? pickPreferredTask(related)
-    const taskId = task?.id ?? tree.owner ?? tree.branch.replace(/^agentdeck\/(?:task-)?/, '')
-    return { ...tree, taskId, task, related, pending: !!resolved?.pending,
-      dismissed: resolved?.dismissed ?? task?.integration?.mode === 'dismissed' }
-  })
-  return { items, commonKey }
-}
-
-interface History { aheadCount: number; mergeBaseSha: string; baseSha: string }
-const historyCache = new Map<string, History>()
-
-async function sourceHistory(root: string, source: Source, target: string, refresh = false): Promise<History> {
-  const sha = source.sourceSha
-  if (!OID_PATTERN.test(sha) || !OID_PATTERN.test(target)) throw new Error('缺少来源或目标提交')
-  const integration = isIntegrationBranch(source.branch)
-  const records = integration ? [] : source.related
-    .filter(t => t.worktree && (source.branch ? t.worktree.branch === source.branch : holdsSource(t, source)))
-    .sort((a, b) => a.createdAt - b.createdAt || (a.phaseIndex ?? 0) - (b.phaseIndex ?? 0))
-  const candidates = [...new Set(records.map(t => t.worktree!.replay?.commitSha || t.worktree!.baseSha))]
-  const key = JSON.stringify([root, sha, target, integration, candidates])
-  const cached = historyCache.get(key)
-  if (cached && !refresh) return cached
-  const [common, count] = await Promise.all([
-    gitRead(root, root, ['--no-replace-objects', 'merge-base', '--all', target, sha]),
-    gitRead(root, root, ['--no-replace-objects', 'rev-list', '--count', `${target}..${sha}`])
-  ])
-  if (!OID_PATTERN.test(common.trim()) || !/^\d+$/.test(count.trim())) throw new Error('无法确定唯一的共同祖先')
-  const mergeBaseSha = common.trim()
-  let baseSha = mergeBaseSha
-  if (records.length) {
-    baseSha = ''
-    for (const candidate of candidates) {
-      if (!OID_PATTERN.test(candidate)) continue
-      const probe = await runGitStream(root, ['--no-replace-objects', 'merge-base', '--is-ancestor', candidate, sha], { timeoutMs: 15000 })
-      if (probe.truncated || probe.timedOut || (!probe.ok && probe.code !== 1)) throw new Error('无法核实任务基线')
-      if (probe.ok) { baseSha = candidate; break }
-    }
-    if (!baseSha) throw new Error('没有仍为交付祖先的任务基线')
-  } else if (!integration && mergeBaseSha !== sha) {
-    const log = await gitRead(root, root, ['--no-replace-objects', 'log', '--reverse', '--topo-order', '--format=%H %s', `${mergeBaseSha}..${sha}`])
-    const first = log.split('\n').find(line => /^[a-f0-9]+ agentdeck: (?:baseline$|领队未提交基线回放)/.test(line))
-    if (first) baseSha = first.split(' ')[0]
-  }
-  const history = { aheadCount: Number(count), mergeBaseSha, baseSha }
-  historyCache.set(key, history)
-  if (historyCache.size > 512) historyCache.delete(historyCache.keys().next().value!)
-  return history
-}
-
-async function verifyTree(source: Source, root: string, commonKey: string) {
-  const dir = source.worktreePath
-  if (!dir) return
-  if (await commonDirKey(dir) !== commonKey || worktreeInPool(root, dir) || await worktreeOwnerTaskId(dir) !== source.owner) {
-    throw new Error('托管工作树归属已变化')
-  }
-  const status = await deliveryStatus(dir)
-  if (status.headSha !== source.sourceSha || status.branch !== source.branch) throw new Error('工作树检出状态已变化')
-  return status
-}
-
 export async function deliverySourceForApply(deps: IntegrationDeps, root: string, input: GitApplyDeliveryInput):
-  Promise<GitUiResult<{ inspection: InspectDeliveryInput; locked: (token?: string) => boolean; relatedTaskIds: string[]; deliveryTaskIds: string[] }>> {
-  const { items, commonKey } = await sources(root, deps.store.list())
+  Promise<GitUiResult<{
+    inspection: InspectDeliveryInput
+    locked: (token?: string) => boolean
+    relatedTaskIds: string[]
+    deliveryTaskIds: string[]
+    archiveCurrent?: () => boolean
+    revalidateArchive?: () => Promise<boolean>
+  }>> {
+  const initial = deps.store.list()
+  const { items, commonKey } = await sources(root, initial)
   const matches = items.filter(s => (s.taskId === input.taskId || s.related.some(t => t.id === input.taskId))
     && (input.branch === undefined || s.branch === input.branch)
     && (!input.worktreePath || (s.worktreePath && worktreePathKey(s.worktreePath) === worktreePathKey(input.worktreePath))))
@@ -519,55 +264,120 @@ export async function deliverySourceForApply(deps: IntegrationDeps, root: string
   }
   if (locked()) return { ok: false, code: 'locked-by-task', error: '来源任务正在运行或执行 Git 操作' }
   const targetSha = (await gitRead(root, root, ['rev-parse', '--verify', 'HEAD'])).trim()
-  await verifyTree(source, root, commonKey)
-  const history = await sourceHistory(root, source, targetSha, true).catch(() => undefined)
-  if (!history) return { ok: false, code: 'stale-ref', error: '来源基线无法核实，请刷新后重试' }
-  const { baseSha } = history
+  let inspection: InspectDeliveryInput
+  try {
+    inspection = (await resolveDeliverySource(root, commonKey, source, targetSha, true)).inspection
+  } catch (error) {
+    return { ok: false, code: 'stale-ref', error: sanitizeGitOutput(String(error)) }
+  }
+  const version = source.recovery ? sourceVersion(source, initial) : undefined
+  const archiveCurrent = () => sourceVersion(source, deps.store.list()) === version
+  if (source.recovery && !archiveCurrent()) return { ok: false, code: 'stale-ref', error: '归档来源任务版本已变化，请刷新后重试' }
+  const revalidateArchive = async () => {
+    if (!archiveCurrent()) return false
+    const latest = (await sources(root, deps.store.list())).items.filter(s => s.branch === source.branch)
+    if (latest.length !== 1 || !latest[0].recovery || latest[0].owner !== source.owner) return false
+    const current = (await resolveDeliverySource(root, commonKey, latest[0], targetSha, true)).inspection
+    return archiveCurrent() && current.sourceSha === inspection.sourceSha
+      && current.baseSha === inspection.baseSha && current.archivedSnapshotSha === inspection.archivedSnapshotSha
+  }
   const relatedTaskIds = [...new Set([input.taskId, ...source.related.map(t => t.id),
     ...source.related.flatMap(t => t.deliveryHandoff ? [t.deliveryHandoff.ownerTaskId] : [])])]
   const deliveryTaskIds = source.related.filter(t => t.deliveryHandoff).map(t => t.id)
-  return { ok: true, data: { locked, relatedTaskIds, deliveryTaskIds, inspection: {
-    root, targetSha, baseSha, sourceSha: source.sourceSha, worktreePath: source.worktreePath
-  } } }
+  return { ok: true, data: { locked, relatedTaskIds, deliveryTaskIds, inspection,
+    ...(source.recovery ? { archiveCurrent, revalidateArchive } : {}) } }
 }
 
-async function listDeliveries(root: string, tasks: readonly Task[], targetSha: string, summary: boolean) {
-  const { items, commonKey } = await sources(root, tasks)
+async function listDeliveries(root: string, tasks: readonly Task[], targetSha: string, summary: boolean,
+  current: string, candidates?: ReadonlySet<string>, collectLiveProofs = false) {
+  const { items: all, commonKey } = await sources(root, tasks)
+  const items = candidates ? all.filter(item => candidates.has(item.branch)) : all
+  const tasksById = new Map(tasks.map(task => [task.id, task]))
+  const hasCandidateDecision = items.some(item => !!item.task?.integration?.workspaceApplied?.[item.branch]?.decision)
   // 已合入的分支可以一次证明 source 就是 merge-base。无单独基线、无工作树时也就没有交付差异。
   const mergedTips = new Set<string>()
+  let resolvedGitDir = ''
+  let repoConflictKnown: string | null | undefined
   if (items.length && OID_PATTERN.test(targetSha)) {
     const merged = await gitRead(root, root, ['--no-replace-objects', 'for-each-ref', `--merged=${targetSha}`,
       '--format=%(objectname)', 'refs/heads/agentdeck/'])
     for (const line of merged.trim().split(/\r?\n/)) if (OID_PATTERN.test(line)) mergedTips.add(line)
   }
+  if (hasCandidateDecision) {
+    try {
+      resolvedGitDir = (await gitRead(root, root, ['rev-parse', '--path-format=absolute', '--absolute-git-dir'])).trim()
+      repoConflictKnown = (await hasRepoConflict(root, resolvedGitDir)) ?? null
+    } catch {
+      repoConflictKnown = 'conflict'
+    }
+  }
   return mapLimited(items, async source => {
+    const version = sourceVersion(source, tasks)
     let status: ParsedPorcelainV2 | undefined
     let history: History | undefined
     let delivery: GitDeliveryReport
+    let rows: Evidence[] = []
+    let liveProof = false
     try {
       if (source.related.some(isActiveTask)) throw new Error('任务仍在运行，暂不核对')
-      status = await verifyTree(source, root, commonKey)
       const { sourceSha, worktreePath, branch } = source
       const useCommonBase = isIntegrationBranch(branch) || !source.related.some(t => t.worktree?.branch === branch)
-      if (!worktreePath && useCommonBase && mergedTips.has(sourceSha)) {
+      if (!source.recovery && !worktreePath && useCommonBase && mergedTips.has(sourceSha)) {
         history = { aheadCount: 0, baseSha: sourceSha, mergeBaseSha: sourceSha }
         delivery = { verdict: 'empty', baseSha: sourceSha, snapshotSha: sourceSha, includesUncommitted: false, files: [] }
       } else {
-        history = await sourceHistory(root, source, targetSha)
-        delivery = await inspectDelivery({ root, targetSha, summary, baseSha: history.baseSha, sourceSha, worktreePath }, status)
+        const resolved = await resolveDeliverySource(root, commonKey, source, targetSha)
+        status = resolved.status
+        history = resolved.history
+        const detailed = await inspectDeliveryDetailed({ ...resolved.inspection, summary }, status)
+        delivery = detailed.report
+        rows = detailed.rows
+        if (candidates && source.recovery && (delivery.workspaceApplied || delivery.verdict === 'landed' || delivery.verdict === 'empty')) {
+          await verifyArchivedSource(root, commonKey, source)
+        }
+        if (delivery.workspaceApplied && (collectLiveProofs && worktreePath || candidates && source.recovery)) {
+          if (worktreePath) await verifyLiveSnapshot(root, commonKey, source, delivery.snapshotSha)
+          const { plans, tracked, unsafe } = detailed
+          const measured = await measureWorkspaceDigest(root, rows, { plans, tracked, unsafe })
+          if (await measureWorkspaceDigest(root, rows) !== measured) throw new Error('核对期间工作区交付内容已变化')
+          liveProof = !!worktreePath
+        }
       }
       if (source.worktreePath && (worktreeInPool(root, source.worktreePath) || await worktreeOwnerTaskId(source.worktreePath) !== source.owner)) {
         throw new Error('工作树归属已变化，请刷新后重试')
       }
     } catch (error) {
-      delivery = { baseSha: history?.baseSha ?? '', snapshotSha: source.sourceSha, includesUncommitted: false,
+      delivery = { baseSha: history?.baseSha ?? '', snapshotSha: source.recovery ? '' : source.sourceSha, includesUncommitted: false,
         files: [], verdict: 'unknown', reason: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
     }
     const merged = history?.aheadCount === 0 && !delivery.includesUncommitted
     const proven = delivery.verdict === 'landed' || delivery.verdict === 'empty'
     const archiveReason = source.dismissed ? 'dismissed' : proven ? merged ? 'merged' : 'equivalent' : undefined
-    const needsMerge = !source.dismissed && (delivery.verdict === 'partial' || delivery.verdict === 'pending')
-    return { source, status, history, delivery, archiveReason, needsMerge } as const
+    const disqualified = source.dismissed || !current || source.related.some(task => {
+      const record = task.integration
+      const expected = record?.retryHeads?.[source.branch]
+      return busy(task) || task.deliveryIntegrationNeedsReview || task.deliveryTransferToTaskId
+        || task.deliveryHandoff || record?.heldBranches?.some(h => h.branch === source.branch)
+        || (task.worktree?.branch === source.branch && (task.status !== 'done' || isTaskRejected(task)))
+        || (record?.pendingBranches?.includes(source.branch) && record.targetBranch !== current)
+        || (expected && expected !== source.sourceSha)
+    })
+    // 摘要和详情都只使用本次实测的证据。旧记录不能遮住已撤销的交付或另一个目标分支。
+    if (delivery.workspaceApplied && disqualified) delete delivery.workspaceApplied
+    if (!disqualified && !proven && delivery.verdict !== 'unknown'
+      && source.task?.integration?.workspaceApplied?.[source.branch]?.decision) {
+      const validDecision = await resolveValidDecision({
+        root, gitDir: resolvedGitDir, current, tasksById, source, delivery, rows, repoConflictKnown
+      })
+      if (validDecision) {
+        delivery.workspaceApplied = true
+        delivery.decision = validDecision
+      }
+    }
+    const needsMerge = !source.dismissed && !delivery.workspaceApplied
+      && (delivery.verdict === 'partial' || delivery.verdict === 'pending'
+        || (delivery.verdict === 'unknown' && !!source.hasRecoveryRecord && source.related.some(task => pendingSources(task).includes(source.branch))))
+    return { source, status, history, delivery, archiveReason, needsMerge, version, liveProof } as const
   })
 }
 
@@ -576,7 +386,8 @@ export async function countPendingIntegrations(root: string, _common: string, ta
     const target = await runGitStream(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { maxBytes: 1024 })
     if (target.truncated || (!target.ok && target.code !== 1)) return undefined
     if (!target.ok) return 0
-    return (await listDeliveries(root, tasks, target.stdout.trim(), true)).filter(row => row.needsMerge).length
+    const branch = await runGitStream(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { maxBytes: 4096 })
+    return (await listDeliveries(root, tasks, target.stdout.trim(), true, branch.ok ? branch.stdout.trim() : '')).filter(row => row.needsMerge).length
   } catch { return undefined }
 }
 
@@ -595,13 +406,13 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
     const main = parsePorcelainV2Z(statusText, Number.MAX_SAFE_INTEGER)
     if (!main.branch && !main.detached) throw new ReadError('无法读取当前分支状态', 'git-failed')
     const targetSha = main.headSha.toLowerCase()
-    const rows = await listDeliveries(root, tasks, targetSha, brief)
+    const rows = await listDeliveries(root, tasks, targetSha, brief, main.branch || '')
     const matches = new Map<string, Promise<boolean>>()
     const tasksById = new Map(tasks.map(task => [task.id, task]))
     const items = await mapLimited(rows, async ({ source, status, history, delivery, archiveReason, needsMerge }): Promise<GitIntegrationWorktreeItem> => {
       const { task, taskId, branch, sourceSha, worktreePath } = source
       const scope = task?.issueId || taskId
-      if (needsMerge && source.pending && main.branch && isDirty(main) && !merging && !main.staged.length && !main.conflictFiles.length && !matches.has(scope)) {
+      if (needsMerge && !source.recovery && source.pending && main.branch && isDirty(main) && !merging && !main.staged.length && !main.conflictFiles.length && !matches.has(scope)) {
         matches.set(scope, matchesWorkspaceDelivery(root, main.branch, targetSha, scope).catch(() => false))
       }
       const conflicts = delivery.files.filter(f => f.merge === 'conflict').map(f => f.path)
@@ -621,7 +432,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
         ...(status?.conflictFiles.length ? { conflictFiles: status.conflictFiles } : {}),
         ...(task?.integration?.mode ? { mode: task.integration.mode } : {}),
         ...(task?.integration?.note ? { note: task.integration.note } : {}),
-        ...(await matches.get(scope) ? { matchesDelivery: true } : {}),
+        ...(!source.recovery && await matches.get(scope) ? { matchesDelivery: true } : {}),
         needsMerge, archived: !!archiveReason, ...(archiveReason ? { archiveReason } : {}), readOnly: true
       }
     })
@@ -637,30 +448,62 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
   }
 }
 
-/** 按内容核对本仓库的待合入记录：分支已删除、内容已落地或已弃用的来源销账。
- *  返回疑似已合入的来源，它们等用户确认，不参与自动重试。 */
+/** 按内容核对本仓库的待合入记录。带恢复记录的来源须核验凭据，历史缺分支沿用旧约定。
+ *  已在工作区、尚未提交的来源改写 workspaceApplied 落地证据并排除出待重试清单，原始 pendingBranches 保留；
+ *  手工撤销（或换分支、来源换代、结论不确定）后剔除证据恢复待办，撤销的来源同时剔除 retryHeads，不立即自动重放。
+ *  返回本轮不能自动重试的来源，包括疑似已合入及需要快照的来源。本函数由调用方持仓库写锁。 */
 export async function reconcileIntegrationRecords(
   deps: { store: Pick<TaskStore, 'list' | 'get' | 'updateIf'>; pushTask?: (taskId: string) => void },
   root: string,
-  taskIds: readonly string[]
+  taskIds: readonly string[],
+  /** 仅收集本次实测候选。回收前须再与成功落盘的任务版本比对。 */
+  onVerified?: (leader: Task, branch: string, proof: WorkspaceDelivery) => void
 ): Promise<Set<string>> {
-  const [refs, head, target] = await Promise.all([
+  const readRefs = () => Promise.all([
     gitRead(root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/agentdeck/']),
     gitRead(root, root, ['rev-parse', '--verify', 'HEAD']),
     runGitStream(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { maxBytes: 4096 })
   ])
+  const [refs, head, target] = await readRefs()
   const existing = parseBranches(refs)
   const current = target.ok ? target.stdout.trim() : ''
-  const rows = new Map((await listDeliveries(root, deps.store.list(), head.trim(), true)).map(row => [row.source.branch, row]))
-  const uncertain = new Set([...rows].filter(([, row]) => row.delivery.verdict === 'likely-landed').map(([branch]) => branch))
+  const headSha = head.trim().toLowerCase()
+  const initial = new Map(taskIds.map(id => [id, deps.store.get(id)]))
+  const candidates = new Set([...initial.values()].flatMap(r =>
+    [...(r?.integration?.pendingBranches ?? []), ...(r?.integration?.heldBranches ?? []).map(h => h.branch)]))
+  const initialTasks = deps.store.list()
+  const rows = new Map((await listDeliveries(root, initialTasks, headSha, true, current, candidates, !!onVerified))
+    .map(row => [row.source.branch, row]))
+  // 仓库锁只互斥平台内部操作。预演期间外部 Git 仍可能切分支或推进来源。
+  const [latestRefs, latestHead, latestTarget] = await readRefs()
+  if (head !== latestHead || !target.ok || !latestTarget.ok || target.stdout !== latestTarget.stdout) return candidates
+  const latest = parseBranches(latestRefs)
+  if ([...candidates].some(branch => existing.get(branch) !== latest.get(branch))) return candidates
+  const currentTasks = deps.store.list()
+  const changed = new Set([...candidates].filter(branch => {
+    const row = rows.get(branch)
+    return row ? sourceVersion(row.source, currentTasks) !== row.version
+      : sourceVersion({ branch }, currentTasks) !== sourceVersion({ branch }, initialTasks)
+  }))
+  const blocksTipRetry = (row: ReturnType<typeof rows.get>) => !!row?.source.hasRecoveryRecord
+    && (row.delivery.verdict === 'unknown' || row.source.recovery?.cleanup?.archive?.dirty === true)
+  const uncertain = new Set([...changed, ...[...rows].filter(([, row]) => blocksTipRetry(row)
+    || row.delivery.verdict === 'likely-landed' || row.delivery.verdict === 'unknown' || row.delivery.workspaceApplied).map(([branch]) => branch)])
   for (const id of taskIds) {
     const task = deps.store.get(id)
     const record = task?.integration
-    if (!task || !record || busy(task)) continue
+    const start = initial.get(id)
+    if (!task || !record || !start || busy(task) || task.deliveryTransferToTaskId || task.deliveryIntegrationNeedsReview
+      || record.mode === 'dismissed' || task.status !== start.status || task.runId !== start.runId
+      || task.workVersion !== start.workVersion || JSON.stringify(record) !== JSON.stringify(start.integration)) {
+      for (const branch of record?.pendingBranches ?? []) uncertain.add(branch)
+      continue
+    }
     const settled = (branch: string) => {
-      if (!existing.has(branch)) return true
       const row = rows.get(branch)
-      if (!row) return false
+      if (changed.has(branch)) return false
+      if (!existing.has(branch)) return !row?.source.recovery
+      if (!row || (record.retryHeads?.[branch] && record.retryHeads[branch] !== row.source.sourceSha)) return false
       return row.source.dismissed || (!!current && current === record.targetBranch
         && (row.delivery.verdict === 'landed' || row.delivery.verdict === 'empty'))
     }
@@ -668,9 +511,55 @@ export async function reconcileIntegrationRecords(
     const held = record.heldBranches ?? []
     const nextPending = pending.filter(branch => !settled(branch))
     const nextHeld = held.filter(item => !settled(item.branch))
-    if (nextPending.length === pending.length && nextHeld.length === held.length) continue
-    const { pendingBranches: _pending, heldBranches: _held, retryHeads, ...rest } = record
-    const heads = Object.entries(retryHeads ?? {}).filter(([branch]) => nextPending.includes(branch))
+    // 逐来源复核工作区落地证据：与 needsMerge/统计同一判断（目标同分支、源版本有效）
+    const sameTarget = !!record.targetBranch && !!current && current === record.targetBranch
+    const nextProofs: Record<string, WorkspaceDelivery> = {}
+    const undone = new Set<string>()
+    const verified: [string, WorkspaceDelivery][] = []
+    for (const branch of nextPending) {
+      const proof = record.workspaceApplied?.[branch]
+      const row = rows.get(branch)
+      if (changed.has(branch)) {
+        if (proof) nextProofs[branch] = proof
+        continue
+      }
+      const verdict = row?.delivery.verdict
+      const sourceSha = row?.source.sourceSha ?? ''
+      const reportApplied = !!row && !row.source.dismissed && row.delivery.workspaceApplied === true
+        && existing.get(branch) === sourceSha && verdict !== 'unknown'
+      const versionOk = OID_PATTERN.test(sourceSha)
+        && (!record.retryHeads?.[branch] || record.retryHeads?.[branch] === sourceSha)
+      const snapshotOk = !!row && OID_PATTERN.test(row.delivery.snapshotSha) && OID_PATTERN.test(row.delivery.baseSha)
+      if (row && reportApplied && sameTarget
+        && !held.some(item => item.branch === branch) && versionOk && snapshotOk) {
+        const fresh: WorkspaceDelivery = {
+          sourceSha, snapshotSha: row.delivery.snapshotSha, baseSha: row.delivery.baseSha,
+          targetBranch: record.targetBranch!, targetSha: headSha,
+          ...(row.delivery.decision ? { decision: row.delivery.decision } : {})
+        }
+        nextProofs[branch] = fresh
+        if (row.liveProof && !fresh.decision
+          && !row.source.related.some(related => related.integration?.workspaceApplied?.[branch]?.decision)) {
+          verified.push([branch, fresh])
+        }
+      } else if (proof) {
+        // 同一目标和来源的证据失效时，保守撤销重试资格，避免覆盖用户的还原。
+        if (!!row && !row.source.dismissed && sameTarget
+          && versionOk && proof.sourceSha === sourceSha) {
+          undone.add(branch)
+        }
+      }
+    }
+    const sameProofs = sameDeliveryProofs(record.workspaceApplied, nextProofs)
+    const retryHeads = record.retryHeads
+    const heads = Object.entries(retryHeads ?? {}).filter(([branch]) => nextPending.includes(branch)
+      && !undone.has(branch) && (changed.has(branch) || !blocksTipRetry(rows.get(branch))))
+    if (nextPending.length === pending.length && nextHeld.length === held.length
+      && sameProofs && heads.length === Object.keys(retryHeads ?? {}).length) {
+      for (const [branch, proof] of verified) onVerified?.(task, branch, proof)
+      continue
+    }
+    const { pendingBranches: _pending, heldBranches: _held, retryHeads: _retry, workspaceApplied: _applied, ...rest } = record
     const next: IntegrationInfo = {
       ...rest,
       ...(nextPending.length ? {
@@ -682,11 +571,24 @@ export async function reconcileIntegrationRecords(
         note: '待合入来源已核对，内容已在目标分支或分支已清理'
       } : {}),
       ...(nextHeld.length ? { heldBranches: nextHeld } : {}),
-      ...(heads.length ? { retryHeads: Object.fromEntries(heads) } : {})
+      ...(heads.length ? { retryHeads: Object.fromEntries(heads) } : {}),
+      ...(Object.keys(nextProofs).length ? { workspaceApplied: nextProofs } : {})
     }
-    if (deps.store.updateIf(id, { status: task.status, runId: task.runId, workVersion: task.workVersion }, { integration: next })) deps.pushTask?.(id)
+    if (deps.store.updateIf(id, { status: task.status, runId: task.runId, workVersion: task.workVersion,
+      gitOperationToken: undefined, attempt: task.attempt, workdir: task.workdir }, { integration: next })) {
+      for (const [branch, proof] of verified) onVerified?.(task, branch, proof)
+      deps.pushTask?.(id)
+    }
   }
   return uncertain
+}
+
+/** 证据键始终取自 pendingBranches，销账来源的证据随清单一并剔除 */
+function sameDeliveryProofs(before: Record<string, WorkspaceDelivery> | undefined, after: Record<string, WorkspaceDelivery>): boolean {
+  const beforeKeys = Object.keys(before ?? {})
+  const afterKeys = Object.keys(after)
+  if (beforeKeys.length !== afterKeys.length) return false
+  return afterKeys.every(branch => JSON.stringify(before?.[branch]) === JSON.stringify(after[branch]))
 }
 
 /** 与分支列表/历史图使用的 heads、remotes、tags 隔离。创建和裁剪共用一次引用事务。 */
@@ -926,6 +828,14 @@ export async function dismissIntegration(
       const held = branch ? existing.heldBranches.filter(item => item.branch !== branch) : []
       if (held.length) existing.heldBranches = held
       else delete existing.heldBranches
+    }
+    // 弃用同步剔除对应来源的落地证据，避免已弃用来源继续压住待合入提示
+    if (existing?.workspaceApplied) {
+      const applied = branch
+        ? Object.fromEntries(Object.entries(existing.workspaceApplied).filter(([item]) => item !== branch))
+        : {}
+      if (Object.keys(applied).length) existing.workspaceApplied = applied
+      else delete existing.workspaceApplied
     }
     const existingPending = (existing?.pendingBranches ?? []).filter(Boolean)
     const nextPending = branch ? existingPending.filter((item) => item !== branch) : []
@@ -1249,10 +1159,32 @@ export async function mergeIntegration(
       expectedTargetBranch: input.expectedTargetBranch,
       onKeptConflict,
       ...(input.strategy ? { strategy: input.strategy } : {}),
-      beforeMerge
+      beforeMerge: async () => {
+        await beforeMerge()
+        const root = task.worktree?.repoDir || outputDir
+        const tasks = deps.store.list()
+        const candidateBranches = input.expectedSourceBranch ? [input.expectedSourceBranch] : pendingSources(task)
+        if (!root || !tasks.some(t => t.deliveryCleanup?.some(row => candidateBranches.includes(row.branch)))) return
+        const sha = input.expectedSourceSha.toLowerCase()
+        const { items, commonKey } = await sources(root, tasks)
+        for (const source of items) {
+          if (!source.hasRecoveryRecord || !candidateBranches.includes(source.branch)
+            || (!input.expectedSourceBranch && (source.recovery?.tip ?? source.sourceSha) !== sha)) continue
+          const version = sourceVersion(source, tasks)
+          try {
+            await resolveDeliverySource(root, commonKey, source, input.expectedTargetSha.toLowerCase(), true)
+          } catch (error) {
+            throw new ReadError(sanitizeGitOutput(String(error)), 'stale-ref')
+          }
+          if (sourceVersion(source, deps.store.list()) !== version || source.recovery?.cleanup?.archive?.dirty) {
+            throw new ReadError('归档交付含工作树变更或来源版本已变化，请重新核对交付文件', 'stale-ref')
+          }
+        }
+      }
     })
   } catch (error) {
     record(false, sanitizeGitOutput(error instanceof Error ? error.message : String(error)), true)
+    if (error instanceof ReadError) return { ok: false, code: error.code, error: error.message, outputId }
     throw error
   }
   const message = sanitizeGitOutput(result.note || result.error || (result.ok ? '合入完成' : '合入失败'))

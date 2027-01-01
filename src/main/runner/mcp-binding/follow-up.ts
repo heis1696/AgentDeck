@@ -1,6 +1,7 @@
 // MCP 追问既有子单：资格闸、重开工作树、续聊与失败回滚。
 import { collabFollowUpError } from '../../team-collab/progress'
 import { effectiveDelegateOwner } from '../../../shared/dispatch-identity'
+import { needsArchivedSnapshot } from '../../../shared/delivery-archive'
 import { extractProtocolAction, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../../../shared/types'
 import type { AgentBackend } from '../../backends/types'
 import type { AgentLike, DelegateCall } from '../../collab-types'
@@ -28,6 +29,9 @@ export function checkChildFollowUp(store: Pick<TaskStore, 'get'>, backends: Read
   if (child.borrow?.mode === 'readonly' && !child.delegateSourceRunId) return { ok: false, reason: '只读编外借调子单不支持追问' }
   if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
   if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
+  if (child.worktree && needsArchivedSnapshot(child, child.worktree.branch)) {
+    return { ok: false, reason: '这份交付包含分支外的归档改动，请先从 Git 工作台恢复完整快照' }
+  }
   const backend = backends.get(child.backend)
   if (!backend || backend.supportsResume !== true) return { ok: false, reason: `后端 ${child.backend} 不支持续聊，无法追问（可改派新单）` }
   if (!child.sessionId) return { ok: false, reason: '子单会话已丢失（如应用重启），无法续聊追问（可改派新单）' }
@@ -73,15 +77,27 @@ export interface FollowUpPorts {
   ): void
 }
 
-/** 追问撤回后，去掉领队待合入清单里仍指向该子单来源的旧 SHA（pendingBranches 保留供核对） */
+/** 追问撤回后，去掉领队待合入清单里仍指向该子单来源的旧 SHA 与工作区落地证据（pendingBranches 保留供核对） */
 function dropLeaderRetryHeads(store: FollowUpPorts['store'], leaderTaskId: string, child: Task, expected: TaskExpectation): void {
   const leader = store.get(leaderTaskId)
-  const retryHeads = leader?.integration?.retryHeads
-  if (!leader?.integration || !retryHeads) return
+  const integration = leader?.integration
+  if (!integration) return
   const sources = new Set(childSources(child, leaderTaskId, 0))
-  const kept = Object.entries(retryHeads).filter(([branch]) => !sources.has(branch))
-  if (kept.length === Object.keys(retryHeads).length) return
-  store.updateIf(leaderTaskId, expected, { integration: { ...leader.integration, retryHeads: Object.fromEntries(kept) } })
+  const retryHeads = integration.retryHeads
+  const workspaceApplied = integration.workspaceApplied
+  const keptRetry = retryHeads ? Object.entries(retryHeads).filter(([branch]) => !sources.has(branch)) : undefined
+  const keptApplied = workspaceApplied ? Object.entries(workspaceApplied).filter(([branch]) => !sources.has(branch)) : undefined
+  const retryChanged = !!retryHeads && keptRetry!.length !== Object.keys(retryHeads).length
+  const appliedChanged = !!workspaceApplied && keptApplied!.length !== Object.keys(workspaceApplied).length
+  if (!retryChanged && !appliedChanged) return
+  const { retryHeads: _droppedRetry, workspaceApplied: _droppedApplied, ...rest } = integration
+  store.updateIf(leaderTaskId, expected, {
+    integration: {
+      ...rest,
+      ...(keptRetry?.length ? { retryHeads: Object.fromEntries(keptRetry) } : {}),
+      ...(keptApplied?.length ? { workspaceApplied: Object.fromEntries(keptApplied) } : {})
+    }
+  })
 }
 
 export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPorts): Pick<McpRunBinding, 'followupWorker'> {
@@ -186,6 +202,7 @@ export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPo
             // requireSamePath 取**子单自己的后端**语义（resume 是否强绑定原 cwd），不是领队后端
             const childBackend = ports.backends.get(childNow.backend)
             const r = await reopenWorktreeForBranch(repoDir, worktree.path, branch, worktree.baseSha, child.id, {
+              expectedTree: worktree,
               sparseDirs: worktree.sparseDirs,
               replay: worktree.replay,
               requireSamePath: childBackend?.resumeRequiresSameCwd === true,
@@ -212,7 +229,7 @@ export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPo
           const auditReopenReclaim = async (cause: 'user-stop' | 'caller-inactive' | 'persist-failed', label: string) => {
             await reclaimWithAudit({
               path: tree.path,
-              reclaim: () => returnWorktree({ path: tree.path, ownerTaskId: child.id, generationId: tree.metadata.generationId }),
+              reclaim: () => returnWorktree({ ...tree.metadata, path: tree.path, ownerTaskId: child.id }),
               audit: {
                 manager: ports.monitorManager,
                 onMonitorEvent: (event) => ports.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
@@ -280,7 +297,7 @@ export function createFollowUpHandlers(ctx: McpBindingContext, ports: FollowUpPo
             const failedTree = reopened
             await reclaimWithAudit({
               path: failedTree.path,
-              reclaim: () => returnWorktree({ path: failedTree.path, ownerTaskId: child.id, generationId: failedTree.metadata?.generationId }, ports.sessionHost),
+              reclaim: () => returnWorktree({ ...failedTree.metadata, path: failedTree.path, ownerTaskId: child.id }, ports.sessionHost),
               audit: {
                 manager: ports.monitorManager,
                 onMonitorEvent: (event) => ports.emitHostMonitorEvent(taskId, event, runIdentity(claim)),

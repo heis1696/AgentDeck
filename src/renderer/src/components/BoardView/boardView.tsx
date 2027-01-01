@@ -1,3 +1,4 @@
+import { pendingDeliveryBranches, workspaceDeliveryBranches } from '../../../../shared/workspace-delivery'
 // 看板主视图：组合数据/交互/筛选/派生五个 hook 与各界面区子组件；卡片经 renderCard 渲染函数产出。
 import { useState } from 'react'
 import type { Issue, Task } from '../../../../shared/types'
@@ -82,6 +83,10 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const workers = allWorkers.filter((child) => visibleChildIds.has(child.node.task.id))
     const done = workers.filter((child) => child.node.task.status === 'done').length
     const childListOpen = expandedChildLists.has(task.id)
+    const pending = pendingDeliveryBranches(task.integration)
+    const handled = workspaceDeliveryBranches(task.integration)
+    const manual = handled.filter(branch => task.integration?.workspaceApplied?.[branch]?.decision)
+    const applied = handled.filter(branch => !task.integration?.workspaceApplied?.[branch]?.decision)
     const isRelated = activeHighlightGroup === entry.familyId
     const isDimmed = activeHighlightGroup !== null && activeHighlightGroup !== entry.familyId
     return (
@@ -147,7 +152,9 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           {parked && <span className="badge badge-parked"><Pause size={10} aria-hidden="true" /> {PARKED_QUEUED_LABEL}</span>}
           {!meeting && task.status === 'running' && <RunningBadge task={task} suspended={suspended} now={now} />}
           {workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
-          {!navigationOnly && task.integration?.mode !== 'dismissed' && !!task.integration?.pendingBranches?.length && <span className="badge badge-parked" title={task.integration.note || '重叠的文件提交或还原后会自动重试'}>待合入 {task.integration.pendingBranches.length}</span>}
+          {!navigationOnly && pending.length > 0 && <span className="badge badge-parked" title={pending.join('、')}>待合入 {pending.length}</span>}
+          {!navigationOnly && applied.length > 0 && <span className="badge" title={applied.join('、')}>已应用，未提交 {applied.length}</span>}
+          {!navigationOnly && manual.length > 0 && <span className="badge" title={manual.join('、')}>已人工处理 {manual.length}</span>}
           {!navigationOnly && !!task.integration?.heldBranches?.length && <span className="badge badge-meta" title="执行失败或审核退回的分支，需在 Git 任务交付中决定合入或清理">待处理分支 {task.integration.heldBranches.length}</span>}
           {issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}
         </div>

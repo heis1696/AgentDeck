@@ -29,6 +29,14 @@ const electronStub = {
 const gatePlugin = {
   name: 'pause-real-git',
   setup(builder) {
+    builder.onResolve({ filter: /^\.\.\/delivery-cleanup$/ }, args =>
+      args.importer.endsWith('finalize-branch.ts') ? { path: 'cleanup', namespace: 'cleanup-gate' } : undefined)
+    builder.onLoad({ filter: /.*/, namespace: 'cleanup-gate' }, () => ({
+      loader: 'js', resolveDir: root,
+      contents: `export * from './src/main/delivery-cleanup'
+        import { archiveMergedBranch as archive } from './src/main/delivery-cleanup'
+        export async function archiveMergedBranch(...args) { await globalThis.__gitGate?.('deleteBranch'); return archive(...args) }`
+    }))
     builder.onResolve({ filter: /^\.\.?\/git$/ }, (args) => /((delegate|worktree-return)\.ts|[\\/]delegate[\\/][\w-]+\.ts)$/.test(args.importer) ? { path: 'git', namespace: 'git-gate' } : undefined)
     builder.onResolve({ filter: /.*/, namespace: 'git-gate' }, () => ({ path: gitSource, namespace: 'file' }))
     builder.onLoad({ filter: /.*/, namespace: 'git-gate' }, () => ({

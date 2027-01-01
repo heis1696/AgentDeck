@@ -230,6 +230,28 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 
 ---
 
+### 1.9 Git 工作台的交付历史 `bridge.gitUi`
+
+进入 **Git 工作台 → 任务交付 → 历史整理与恢复**。没有待合入项时也可以打开。工作树页列出可整理项和保留原因，默认不选中。选中后确认，结果按成功、跳过和失败分别统计。归档与记录页独立列出已验证的快照、保留记录和异常原因。选定一份归档并确认「恢复到新目录」后，界面会显示新目录的绝对路径。
+
+方法返回 `Promise<GitUiResult<T>>`，完整字段见 `src/shared/git-ui/types-history.ts`。
+
+| 方法 | 成功数据 | 约束 |
+|---|---|---|
+| `previewDeliveryHistory(dir)` | `DeliveryHistoryPreview` | 读取已知仓库。索引副本与临时对象写入隔离目录，预览不触发任务对账、归档、工作树释放或侧车清扫 |
+| `organizeDeliveryHistory({ dir, expectedHeadSha, expectedBranch, versions, confirmed: true })` | `DeliveryHistoryResult` | 回传预览中的目标提交、分支和 1 至 100 个不重复的来源版本。检查每项的 `status`、`reason` 和 `detail`，一次成功调用仍可能有部分失败 |
+| `restoreDeliveryArchive({ dir, taskId, version, confirmed: true })` | `{ path: string }` | 按任务持久记录重新验证归档，在系统临时目录新建 detached 工作树。调用方不能指定目标路径、分支或恢复引用 |
+
+**交付与清理分开记录。** 工作区对账按来源基线（有领队回放时从回放提交起算）到交付快照逐路径检查。未提交时，`integration.workspaceApplied` 可使已应用来源退出待合入统计，`pendingBranches` 仍保留来源。撤销后重新核对，取消该次自动重试资格。提交后按目标历史核销。审核通过本身不代表已经合入。
+
+运行中的领队可对本轮交付调用 `agentdeck_confirm_delivery`。先用 `applied` 触发实测。收到 `pending` 时按返回路径核对，带原版本重试。确实经过人工解决或替代时用 `resolved` 或 `superseded`，附精确版本和非空理由。人工决定写入时间线并保留来源。工具不执行合入或清理。
+
+**历史整理只释放可证实安全的目录。** 工作树必须干净、任务已完成、归属明确，且交付在当前目标提交中逐文件一致或确实没有增量。仅在工作区落地、部分合入、仅行匹配、后续重写、在用、无主、人工保留、转接、仍有依赖和证据不全的来源均保留。仓库锁内逐项取得任务租约，重新核对世代、池租约、索引、磁盘及目标。先持久化并读回独立归档，再归池或移除目录，保留来源分支。只更新成功来源的待办。版本变化时重新预览，失败时按记录核查会话、归属或凭据，勿直接删除目录。
+
+**恢复凭据** 保存在 `Task.deliveryCleanup[]`。每份归档使用 `refs/agentdeck/deliveries/<proofSha>` 与对应的 `-proof` 引用保存交付快照、收据、暂存树和原始文件树。它们独立于普通回收站的轮换。新交付的自动回收可归档完整可证的脏树，恢复时分别还原暂存和磁盘。稀疏索引、未知忽略文件、链接、过滤器或超过核验上限等情况会保留现场。归档校验失败时界面显示原因并禁止恢复。恢复后请及时保存需要长期留存的文件。
+
+---
+
 ## 2. 数据模型（`src/shared/types.ts` + `contracts.ts` + `skills.ts`）
 
 ### 2.0 Task 索引 schema

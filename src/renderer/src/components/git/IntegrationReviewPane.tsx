@@ -126,6 +126,7 @@ export function IntegrationReviewPane({
               ? (activeCount === 0 ? '当前没有待合入的任务交付，可在左侧边栏查看已合入记录。' : '该任务交付记录已变化，请从左侧重新选择。')
               : '当前没有任务交付或关联工作树。'}
         {picker}
+        {actions.openDeliveryHistory && <button type="button" className="gw-btn" onClick={actions.openDeliveryHistory}>历史整理与恢复</button>}
       </div>
     )
   }
@@ -168,7 +169,7 @@ export function IntegrationReviewPane({
             : ''
 
   const { title, from } = getDeliveryName(item)
-  const missing = getMissingLines(item)
+  const missing = delivery?.workspaceApplied ? [] : getMissingLines(item)
   const presentation = getDeliveryPresentation(item, mainDirty, status)
   const selectedPaths = deliveryFiles.filter(entry => checked.has(entry.path)).map(entry => entry.path)
   const unlandedPaths = deliveryFiles
@@ -208,7 +209,7 @@ export function IntegrationReviewPane({
   }
 
   async function applyFiles(targetFiles: string[], mode: 'merge' | 'theirs') {
-    if (!delivery || !supportsApply || writeBlockedReason || !validDeliveryRefs || !targetFiles.length) return
+    if (!delivery || delivery.workspaceApplied || !supportsApply || writeBlockedReason || !validDeliveryRefs || !targetFiles.length) return
     if (mode === 'theirs') {
       const targetFile = targetFiles[0]
       const ok = await actions.confirm(
@@ -305,7 +306,9 @@ export function IntegrationReviewPane({
 
   let hintText = ''
   let hintIsWarn = false
-  if (writeBlockedReason) {
+  if (delivery?.workspaceApplied) {
+    hintText = ''
+  } else if (writeBlockedReason) {
     hintText = writeBlockedReason
     hintIsWarn = true
   } else if (useDeliveryFlow && !dismissed && !isLandedOrEmpty && !isLikelyLanded) {
@@ -358,7 +361,7 @@ export function IntegrationReviewPane({
         </details>}
 
         <div className="gw-delivery-actions">
-          {useDeliveryFlow && delivery ? (
+          {delivery?.workspaceApplied ? null : useDeliveryFlow && delivery ? (
             dismissed ? (
               showDismissBtn && canCleanup && (
                 <button
@@ -600,6 +603,7 @@ export function IntegrationReviewPane({
               <input
                 ref={selectAllRef}
                 type="checkbox"
+                disabled={delivery?.workspaceApplied}
                 aria-label="全选"
                 checked={allChecked}
                 onChange={toggleAll}
@@ -614,7 +618,7 @@ export function IntegrationReviewPane({
               const isChecked = checked.has(entry.path)
               const stateInfo = getDeliveryFileStateInfo(entry)
               const mergeInfo = getDeliveryFileMergeInfo(entry)
-              const showTheirsBtn = supportsApply
+              const showTheirsBtn = supportsApply && !delivery?.workspaceApplied
                 && entry.merge === 'conflict'
                 && entry.state !== 'identical'
                 && entry.state !== 'superseded'
@@ -634,6 +638,7 @@ export function IntegrationReviewPane({
                 >
                   <input
                     type="checkbox"
+                    disabled={delivery?.workspaceApplied}
                     aria-label={`选择文件 ${entry.path}`}
                     checked={isChecked}
                     onChange={() => toggleFile(entry.path)}

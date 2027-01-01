@@ -1,4 +1,5 @@
 // 从复用池取树换基线或换分支，以及空闲条目的逐出与清空。
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { WorktreeInfo } from '../../shared/types'
@@ -259,6 +260,7 @@ export async function acquirePooledWorktree(
       const metadata: WorktreeInfo = {
         ownerTaskId,
         generationId,
+        poolLeaseId: randomUUID(),
         repoDir: root,
         path: wtPath,
         branch,
@@ -559,6 +561,7 @@ export async function acquirePooledTreeForBranch(
       const metadata: WorktreeInfo = {
         ownerTaskId,
         generationId,
+        poolLeaseId: randomUUID(),
         repoDir: root,
         path: wtPath,
         branch,

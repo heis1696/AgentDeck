@@ -9,6 +9,7 @@ import { ConflictBanner } from '../ConflictBanner'
 import { SmartGuideBar } from '../GitBanners'
 import { useGitMenu } from '../GitContextMenu'
 import { GitDismissDialog } from '../GitDismissDialog'
+import { DeliveryHistoryDialog } from '../DeliveryHistoryDialog'
 import { GitMultiRepoPane } from '../GitMultiRepoPane'
 import { GitOutputDrawer } from '../GitOutputDrawer'
 import { GitRestackDialog, useBaseBranch } from '../GitRestackDialog'
@@ -84,6 +85,7 @@ export function Repository({ active, api, location, repos, reposLoading, choice,
   const [undoTarget, setUndoTarget] = useState<GitOpLogEntry | null>(null)
   const [restackTarget, setRestackTarget] = useState<{ branch: string; chooseOnto?: boolean } | null>(null)
   const [worktreesOpen, setWorktreesOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [worktreeCount, setWorktreeCount] = useState<number | null>()
   const supportsWorktrees = typeof api.worktrees === 'function' && typeof api.worktreeOp === 'function' && worktreeCount !== null
   const repoDir = status?.repoDir || dir
@@ -104,7 +106,8 @@ export function Repository({ active, api, location, repos, reposLoading, choice,
     else if (data) ui.toast.info(data.summary || '暂无贮藏差异')
     else showError(error)
   })
-  const actions: GitActions = { ...commands, api, busy, busyLabel: activeOp?.label, choice, run, dispatch, onOpenTask }
+  const actions: GitActions = { ...commands, api, busy, busyLabel: activeOp?.label, choice, run, dispatch, onOpenTask,
+    openDeliveryHistory: api.previewDeliveryHistory ? () => setHistoryOpen(true) : undefined }
 
   const { showDeliveries, dropCleanedReviews, selectReview, fileHistory, openCompare, openBlame, jumpToCommit, workingTree } =
     createViewNavigation({ view, layout, status, refs, repoDir, invalidateStash, onRepo, refreshRepos })
@@ -201,6 +204,7 @@ export function Repository({ active, api, location, repos, reposLoading, choice,
     <GitOutputDrawer entries={entries} ops={opLog.entries} onUndo={setUndoTarget} undoingId={opLog.undoingId} undoDisabled={disabled} open={output} onToggle={toggle} onBackups={() => void openBackups()} />
     <CredentialDialogs authPrompt={authPrompt} setAuthPrompt={setAuthPrompt} sync={sync} api={api} vaultOpen={vaultOpen}
       setVaultOpen={setVaultOpen} status={status} dir={dir} />
+    {historyOpen && status && <DeliveryHistoryDialog key={status.repoDir} status={status} actions={actions} onClose={() => setHistoryOpen(false)} />}
     {supportsWorktrees && worktreesOpen && status && <GitWorktreeDialog key={status.repoDir} status={status} refs={refs}
       actions={actions} items={items} onRepo={onRepo} refreshRepos={refreshRepos} onCount={setWorktreeCount}
       onClose={() => setWorktreesOpen(false)} />}

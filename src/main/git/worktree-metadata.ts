@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Task, WorktreeInfo } from '../../shared/types'
+import { isUnresolvedTransferredDelivery } from '../delivery-handoff'
 import { runGit } from './exec'
 import { sameWorktreePath, isWithin, managedRoot, metadataFile, metadataRoot, WORKTREE_METADATA_DIR } from './paths'
-import { commonGitDir, branchExists, repositoryRoot } from './repo'
+import { commonGitDir, branchExists, repositoryRoot, isIntegrationBranch } from './repo'
 
 /** Preserve live task worktrees and every repository with an in-flight Git reservation.
  *  `worktree` 传入了待清理目录的 owner metadata（pruneWorktrees 注入）：续链集成 worktree
@@ -31,17 +32,61 @@ export function isSharedManagedTreeHolder(
   )
 }
 
+/** 任务记录上仍未消费的交付与审核来源分支（清扫保留判定与保留期清退共用同一份口径）：
+ *  非 dismissed 集成携带的 pendingBranches（撤销恢复权）、heldBranches（待人工决定去留）、
+ *  workspaceApplied/retryHeads（尚未消费或撤销后待重新核对的审核来源）；dismissed 是用户
+ *  显式弃用，不构成保留理由。deliveryCleanup 未收口（pinned=已固化待专用回收；
+ *  retained/failed=归档或清理失败保留）与 deliveryReview.sources（领队收尾即清，还留着
+ *  说明领队在合入前中断）独立于集成模式，一律视为未决。 */
+export function unconsumedDeliveryBranches(
+  task: Pick<Task, 'integration' | 'deliveryReview' | 'deliveryCleanup'>
+): string[] {
+  const out: string[] = []
+  const integration = task.integration
+  if (integration && !isDismissedIntegration(integration.mode)) {
+    for (const branch of integration.pendingBranches ?? []) if (branch) out.push(branch)
+    for (const held of integration.heldBranches ?? []) if (held?.branch) out.push(held.branch)
+    for (const branch of Object.keys(integration.workspaceApplied ?? {})) if (branch) out.push(branch)
+    for (const branch of Object.keys(integration.retryHeads ?? {})) if (branch) out.push(branch)
+  }
+  for (const entry of task.deliveryCleanup ?? []) {
+    if (entry?.branch && (entry.status === 'pinned' || entry.status === 'retained' || entry.status === 'failed')) out.push(entry.branch)
+  }
+  for (const branch of Object.keys(task.deliveryReview?.sources ?? {})) if (branch) out.push(branch)
+  return out
+}
+
 export function shouldKeepTaskWorktree(
   tasks: readonly Task[],
   repoDir: string,
   ownerTaskId: string,
-  worktree?: Pick<WorktreeInfo, 'path' | 'branch'>,
+  worktree?: Pick<WorktreeInfo, 'path' | 'branch'> & Partial<Pick<WorktreeInfo, 'cleanupStatus' | 'mergedIntoBranch' | 'mergedAt'>>,
   options?: { maxIntegratedIdleMs?: number; now?: number }
 ): boolean {
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const owner = tasks.find((task) => task.id === ownerTaskId)
-  if (worktree?.branch && tasks.some(task => task.integration?.pendingBranches?.includes(worktree.branch)
-    && task.integration.mode !== 'dismissed' && task.integration.mode !== 'merged_to_base')) return true
+  const branch = worktree?.branch
+  if (branch) {
+    // 待清分支仍是任何在册任务的未决交付或唯一恢复索引时，自动清扫和过期清退不得带走。
+    if (tasks.some((task) => unconsumedDeliveryBranches(task).includes(branch))) return true
+    // 转接待核对：交付处置仍在待审/已批/隔离（或已接受但版本未对上），源分支是核对与撤销的唯一来源。
+    if (tasks.some((task) => task.worktree?.branch === branch && isUnresolvedTransferredDelivery(task))) return true
+    // 人工保留：任务登记上的 manualKeep 是独立于磁盘 sidecar 的保留凭据，两者任一成立都保留。
+    if (tasks.some((task) => task.worktree?.manualKeep === true
+      && (worktree?.path ? sameWorktreePath(task.worktree.path, worktree.path) : task.id === ownerTaskId))) return true
+  }
+  // 联合攻坚依赖：攻坚根未收口（teamCollab.status 非 delivered）时，攻坚根本身、被根的
+  // intents/reviews 点名的来源单、仍挂在该根下的成员单，其树都是待集成交付——普通维护
+  // 不得替联合攻坚收口回收。
+  const openCollabRootIds = new Set(tasks.filter((task) => task.teamCollab && task.teamCollab.status !== 'delivered').map((task) => task.id))
+  if (openCollabRootIds.size > 0) {
+    if (openCollabRootIds.has(ownerTaskId)) return true
+    const collabDependent = tasks.some((task) => task.id === ownerTaskId && !!task.teamCollabRef?.rootTaskId && openCollabRootIds.has(task.teamCollabRef.rootTaskId))
+      || tasks.some((task) => !!task.teamCollab && openCollabRootIds.has(task.id) && (
+        task.teamCollab.intents.some((intent) => intent.sourceTaskId === ownerTaskId)
+        || task.teamCollab.reviews.some((review) => review.childTaskId === ownerTaskId)))
+    if (collabDependent) return true
+  }
   let related = owner
   const seen = new Set<string>()
   while (related && !seen.has(related.id)) {
@@ -70,6 +115,16 @@ export function shouldKeepTaskWorktree(
   // 清扫若连分支一起收走，「保留现场」就只活到下次重启——回收统一走删任务的显式路径
   //（tasks:delete → removeWorktree 连目录带分支），清扫不得代替它。
   if (owner?.status === 'cancelled') return true
+  // 仍有交付的普通子树：owner 抓取过 git 交付凭证（gitDiff/gitStat/gitSnapshot）、树仍在盘上
+  // （登记状态非 pooled/removed）、分支不是清扫本就不删的集成分支，且任务登记没有合入落点
+  // （mergedIntoBranch/mergedAt 即「已证明可清」）——独立归档/专用回收接手前，普通维护不得删成果。
+  const deliveredWorktree = owner?.worktree
+  if (owner && deliveredWorktree && !!(owner.gitDiff || owner.gitStat || owner.gitSnapshot)
+    && !ownerTaskId.startsWith('.agentdeck-merge-')
+    && (deliveredWorktree.cleanupStatus === 'active' || deliveredWorktree.cleanupStatus === 'retained' || deliveredWorktree.cleanupStatus === 'failed')
+    && !deliveredWorktree.mergedIntoBranch && !deliveredWorktree.mergedAt
+    && worktree?.path && sameWorktreePath(deliveredWorktree.path, worktree.path)
+    && !isIntegrationBranch(worktree.branch)) return true
   const integratedHolders = [
     ...(owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch && !isDismissedIntegration(owner.integration?.mode) ? [owner] : []),
     ...sharedIntegratedHolders.filter((holder) => isSharedManagedTreeHolder(holder, worktree?.branch, worktree?.path))

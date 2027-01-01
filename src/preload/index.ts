@@ -76,6 +76,7 @@ import type {
   GitTagOpInput,
   GitUiDiffRequest
 } from '../shared/git-ui'
+import type { DeliveryHistoryInput, DeliveryRestoreInput } from '../shared/git-ui/types-history'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
 // 数据面（sidecar 握手、store 水合、启动对账、IPC 注册）完成前，所有 invoke 在此
@@ -745,6 +746,9 @@ const api: AgentDeckApi = {
     credentialDelete: (input: GitCredentialDeleteInput) => invoke('git-ui:credential-delete', input),
     credentialSystemLogin: (input: GitCredentialSystemLoginInput) => invoke('git-ui:credential-system-login', input),
     clearStaleLock: (input: GitClearStaleLockInput) => invoke('git-ui:clear-stale-lock', input),
+    previewDeliveryHistory: (dir: string) => invoke('git-ui:preview-delivery-history', dir),
+    organizeDeliveryHistory: (input: DeliveryHistoryInput) => invoke('git-ui:organize-delivery-history', input),
+    restoreDeliveryArchive: (input: DeliveryRestoreInput) => invoke('git-ui:restore-delivery-archive', input),
     onOutput: (cb: (entry: GitOutputEntry) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
       ipcRenderer.on('git-ui:output', handler)

@@ -1,3 +1,4 @@
+import { visibleIntegration } from '../../../../shared/workspace-delivery'
 import { memo, useMemo } from 'react'
 import { Copy, FolderTree, GitBranch } from 'lucide-react'
 import { DiffView, parseDiff } from '../DiffView'
@@ -50,13 +51,14 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
   const dir = previewDirectory(task)
   const hasWorkdir = Boolean(dir)
   const hasSummary = state === 'available' || state === 'historical' || historical
-  const pendingFocusBranch = (task.integration?.pendingBranches ?? []).find((b) => Boolean(b?.trim()))
-    || (task.integration?.branch && /^agentdeck\/task-[^/]+$/.test(task.integration.branch) ? task.integration.branch : undefined)
-  const isLegacyMislabeledIntegration = Boolean(task.integration?.mode === 'merged_to_base' && task.integration.branch && /^agentdeck\/task-[^/]+$/.test(task.integration.branch))
+  const integration = visibleIntegration(task.integration)
+  const pendingFocusBranch = (integration?.pendingBranches ?? []).find((b) => Boolean(b?.trim()))
+    || (integration?.branch && /^agentdeck\/task-[^/]+$/.test(integration.branch) ? integration.branch : undefined)
+  const isLegacyMislabeledIntegration = Boolean(integration?.mode === 'merged_to_base' && integration.branch && /^agentdeck\/task-[^/]+$/.test(integration.branch))
   const hasPendingIntegration = Boolean(
-    task.integration
-    && task.integration.mode !== 'dismissed'
-    && (task.integration.mode !== 'merged_to_base' || isLegacyMislabeledIntegration || Boolean(pendingFocusBranch && task.integration.pendingBranches?.length))
+    integration
+    && integration.mode !== 'dismissed'
+    && (integration.mode !== 'merged_to_base' || isLegacyMislabeledIntegration || Boolean(pendingFocusBranch && integration.pendingBranches?.length))
     && Boolean(pendingFocusBranch)
   )
   return (

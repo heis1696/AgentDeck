@@ -580,6 +580,17 @@ export interface FailureInfo {
   retryable: boolean
 }
 
+/** 按来源记录工作区落地证据。仅对登记的目标和来源版本有效，不能据此删除来源。 */
+export interface WorkspaceDelivery {
+  sourceSha: string
+  snapshotSha: string
+  baseSha: string
+  targetBranch: string
+  targetSha: string
+  /** 人工处置与逐文件自动核对分开，均不授予清理权限。 */
+  decision?: import('./workspace-delivery').DeliveryDecision
+}
+
 /** 领队任务的 git 集成结果 */
 export interface IntegrationInfo {
   /** 实际落盘的目标分支：直合模式成功时为当前基线分支（如 main），隔离/降级模式为集成分支 agentdeck/task-<id> */
@@ -594,6 +605,8 @@ export interface IntegrationInfo {
   targetBranch?: string
   /** 尚未合入目标基线的待合入分支列表（降级到集成分支时为 [agentdeck/task-<id>]，或保留的子单工作分支） */
   pendingBranches?: string[]
+  /** pendingBranches 中已在工作区、尚未提交的来源。保留原始来源以便撤销后重新核对。 */
+  workspaceApplied?: Record<string, WorkspaceDelivery>
   /** 可由后台自动重试的来源及其审核时的提交；分支再变化就不再自动合入 */
   retryHeads?: Record<string, string>
   /** 不会自动合入、需要人工决定去留的子单分支（执行失败或审核退回） */
@@ -611,6 +624,8 @@ export interface WorktreeInfo {
   ownerTaskId: string
   poolProcess?: { pid: number; instance: string }
   generationId?: string
+  /** Git 注册世代跨池复用保持不变，每次出池另发唯一标识。 */
+  poolLeaseId?: string
   repoDir: string
   path: string
   branch: string
@@ -776,6 +791,8 @@ export interface Task extends RelayTaskFields {
   unavailableReason?: string
   /** 隔离 worktree 的 durable owner/base/cleanup metadata。 */
   worktree?: WorktreeInfo
+  /** 解绑 worktree 或重开任务后仍保留历史交付的恢复凭据。 */
+  deliveryCleanup?: import('./delivery-archive').DeliveryCleanup[]
   /** 领队任务专用：git 集成结果 */
   integration?: IntegrationInfo
   status: TaskStatus

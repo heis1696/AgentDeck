@@ -107,6 +107,8 @@ export interface TurnCoordinatorPorts {
 }
 
 export interface TurnCoordinatorResult {
+  /** 所有动作自然收口，才允许发起收尾核对。 */
+  settled?: boolean
   finalText: string
   scanTexts: string[]
   abandoned: boolean
@@ -134,6 +136,7 @@ export class TurnCoordinator {
     let iterations = 0
     let delegationActive = false
     let delegationHalted = false
+    let settled = false
     // 其他通道回灌失败但派单仍在途：先停这些通道去等派单，派单回灌成功后再恢复
     let channelsPaused = false
 
@@ -227,6 +230,7 @@ export class TurnCoordinator {
 
         if (!wantRejectFeedback && !wantInvestigate && !wantBorrow && !wantConsult && !wantCouncil && !wantDelegateWait) {
           // 全部通道均无待执行动作 → 闭环自然收口
+          settled = !delegationHalted && !channelsPaused
           break
         }
 
@@ -402,6 +406,7 @@ export class TurnCoordinator {
     return {
       finalText,
       scanTexts,
+      settled,
       abandoned,
       parkedForUserQuestion,
       budgetCapped,

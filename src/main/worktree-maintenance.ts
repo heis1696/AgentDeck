@@ -1,10 +1,9 @@
 // 工作树清扫的共用流程：启动与定时维护、设置页手动清理都从这里取租约并回写结果。
 import path from 'node:path'
-import type { Task } from '../shared/types'
 import type { TaskStore } from './store'
-import { listWorktreeMetadata, shouldKeepTaskWorktree, worktreePathKey, type sweepWorktrees, type WorktreePruneLease } from './git'
+import { listWorktreeMetadata, sameWorktreePath, shouldKeepTaskWorktree, WORKTREE_POOL_OWNER, worktreePathKey, type sweepWorktrees, type WorktreePruneLease } from './git'
 
-type CleanupStore = Pick<TaskStore, 'list' | 'update' | 'claimWorktreeCleanup' | 'releaseGitOperation' | 'noteWorktreeCleanupFailure'>
+type CleanupStore = Pick<TaskStore, 'list' | 'transaction' | 'claimWorktreeCleanup' | 'releaseGitOperation' | 'noteWorktreeCleanupFailure'>
 
 function repoHasTasks(store: Pick<TaskStore, 'list'>, repoDir: string): boolean {
   const rootKey = worktreePathKey(repoDir)
@@ -32,21 +31,34 @@ export async function cleanRepoWorktrees(
   options: { keep?: Parameters<typeof shouldKeepTaskWorktree>[4]; maxAgeMs?: number } = {}
 ): ReturnType<typeof sweepWorktrees> {
   const { store } = deps
-  const tasks = store.list()
-  const report = await sweep(repoDir, (owner, worktree) => shouldKeepTaskWorktree(tasks, repoDir, owner, worktree, options.keep), {
+  // 保留判定重读最新任务：清扫是逐树推进的异步窗口，早先快照会漏掉窗口内新增的
+  // 交付保护信号（改绑、归档登记、转接、攻坚收口状态变化）。
+  const report = await sweep(repoDir, (owner, worktree) => shouldKeepTaskWorktree(store.list(), repoDir, owner, worktree, options.keep), {
     ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
     beforeReclaim: (workdir) => deps.releaseWorktreeSessions(workdir),
     claimWorktree: (owner, merge) => claimWorktreeLease(store, repoDir, owner, merge)
   })
   for (const failure of report.failed) store.noteWorktreeCleanupFailure(repoDir, failure)
-  // 按折叠后的路径键配对：任务登记与磁盘元数据的大小写、盘符写法可能不同
-  const taskByPath = new Map<string, Task>()
-  for (const task of tasks) if (task.worktree) taskByPath.set(worktreePathKey(task.worktree.path), task)
-  for (const metadata of listWorktreeMetadata(repoDir)) {
-    const task = taskByPath.get(worktreePathKey(metadata.path))
-    if (task?.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
-      store.update(task.id, { worktree: metadata })
+  // 维护回写在事务内重读最新任务：清扫期间任务可能被并发改写、删除，或其旧槽位已
+  // 归池并被另一任务出池复用（同世代不同租约，owner/分支/租约都换人）。严格核对
+  // owner（磁盘与登记双向）、仓库、路径、分支、非空世代、poolLeaseId 全部一致，才把
+  // 清理状态和同一路径的磁盘写法合并回任务登记，保留任务的业务元数据。
+  // 池条目（owner=池标记）不属于任何单，一律跳过。
+  store.transaction((tx) => {
+    for (const metadata of listWorktreeMetadata(repoDir)) {
+      if (metadata.ownerTaskId === WORKTREE_POOL_OWNER) continue
+      const task = tx.get(metadata.ownerTaskId)
+      if (!task?.worktree || task.worktree.ownerTaskId !== task.id || metadata.ownerTaskId !== task.id) continue
+      if (!sameWorktreePath(task.worktree.repoDir, metadata.repoDir) || !sameWorktreePath(task.worktree.path, metadata.path)) continue
+      if (task.worktree.branch !== metadata.branch) continue
+      if (!task.worktree.generationId || !metadata.generationId || task.worktree.generationId !== metadata.generationId) continue
+      if ((task.worktree.poolLeaseId ?? undefined) !== (metadata.poolLeaseId ?? undefined)) continue
+      if (task.worktree.cleanupStatus === metadata.cleanupStatus
+        && task.worktree.cleanupReason === metadata.cleanupReason
+        && task.worktree.cleanedAt === metadata.cleanedAt) continue
+      tx.update(task.id, { worktree: { ...task.worktree, path: metadata.path,
+        cleanupStatus: metadata.cleanupStatus, cleanupReason: metadata.cleanupReason, cleanedAt: metadata.cleanedAt } })
     }
-  }
+  })
   return report
 }

@@ -38,9 +38,10 @@ import {
 import { BORROW_MODES, BORROW_PROMPT_MAX_CHARS, BORROW_REASON_MAX_CHARS } from '../../shared/borrow'
 import { RELAY_PLAN_MAX_CHARS, RELAY_PLAN_NEXT_STEP_MAX_CHARS, RELAY_PLAN_REASON_MAX_CHARS } from '../relay-plan'
 import { REPORT_INLINE_MAX } from '../prompts/delegation'
+import { MANAGED_BRANCH_PREFIX } from '../git/paths'
 import type { McpToolDefinition, ActiveRunEntry } from './types'
 import { TUNE_WORKER_QUERY_MAX_CHARS } from '../worker-tune'
-import { AGENTDECK_MCP_TOOLS } from './tool-names'
+import { AGENTDECK_MCP_TOOLS, CONFIRM_DELIVERY_REASON_MAX_CHARS } from './tool-names'
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
 import { TEAM_COLLAB_BLOCKER_MAX_CHARS, TEAM_COLLAB_EVIDENCE_MAX_CHARS } from '../team-collab/tools'
 import { memoryBudgetDefinition, supportsMemoryBudget } from './tools/memory-budget'
@@ -211,6 +212,36 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       name: AGENTDECK_MCP_TOOLS.mergeReviewed,
       description: '立即合入已审核通过的交付并逐份返回结果。仅在需要基于合入后的代码验证或继续派单时调用，否则收尾时自动合入。',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+    })
+
+    // agentdeck_confirm_delivery 仅供挂了核对端口的领队（TaskRunner 按权限装配）：
+    // schema 保持静态（不嵌动态单号/分支），分支/版本合法性在 tools/call 运行时校验 + 绑定端核对。
+    if (!snap.teamCollab && entry.binding.confirmDelivery) tools.push({
+      name: AGENTDECK_MCP_TOOLS.confirmDelivery,
+      description: `自动合入冲突人工处置后的对账申报：按交付来源分支与核对给出的版本核对或记录人工处置，不执行合入、不清理分支。disposition=applied 表示已按原样应用（可附 version 精确核对，禁止 reason）；resolved/superseded 表示人工解决/改写替代（必附 version 与去空 reason）。返回 pending 时按回传的 paths 与 version 人工应用，完成后用同一 branch 和该 version 先传 applied 核对，再按真实情况决定是否 resolved/superseded。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          branch: {
+            type: 'string', minLength: 1,
+            description: `交付来源分支（${MANAGED_BRANCH_PREFIX} 开头，取自交付回执、回灌消息或 agentdeck_context）`
+          },
+          disposition: {
+            type: 'string', enum: ['applied', 'resolved', 'superseded'],
+            description: 'applied=已按原样应用到工作区（可选 version 核对，禁止 reason）；resolved=人工解决并保留现内容；superseded=改写替代原交付（两者必附 version 与 reason）'
+          },
+          version: {
+            type: 'string', pattern: '^[0-9a-f]{64}$',
+            description: '来源分支上次核对给出的版本（小写 64 位十六进制）；resolved/superseded 必填，applied 可选用于精确核对'
+          },
+          reason: {
+            type: 'string', maxLength: CONFIRM_DELIVERY_REASON_MAX_CHARS,
+            description: `仅 resolved/superseded 必填：人工改写或替代的理由（去空非空，最多 ${CONFIRM_DELIVERY_REASON_MAX_CHARS} 字符）；applied 禁止携带`
+          }
+        },
+        required: ['branch', 'disposition'],
+        additionalProperties: false
+      }
     })
 
     // followup_worker 与 submit_review/read_report 同规：schema 不含动态单号/队员名/id，

@@ -4,7 +4,7 @@ import { AGENTDECK_MCP_TOOLS, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
 import { asRecord } from './args'
 import type { ToolCallContext } from './context'
 import { askUser, context, readParentTask, recordRound, todo } from './tools/session'
-import { dispatchWorker, followupWorker, mergeReviewed, submitReview } from './tools/dispatch'
+import { confirmDelivery, dispatchWorker, followupWorker, mergeReviewed, submitReview } from './tools/dispatch'
 import { readReport } from './tools/reports'
 import { consultCaptain, investigate, conveneCouncil } from './tools/collab'
 import { borrowWorker } from './tools/borrow'
@@ -15,6 +15,28 @@ import { teamPlan, teamBlock, teamVerify } from './tools/team-collab'
 import { workerReviews, cloneWorker, tuneWorker, retireWorker, togglePrototype } from './tools/team'
 
 type ToolHandler = (ctx: ToolCallContext) => McpToolCallOutcome | Promise<McpToolCallOutcome>
+
+/** 交付核对回合（runState.deliveryCheckActive）放行的白名单：
+ *  confirm_delivery、只读查询、ask_user 与保持原权限闸的接力/收官申报；todo 只放行只读读取形态。 */
+const DELIVERY_CHECK_ALLOWED_TOOLS = new Set<string>([
+  AGENTDECK_MCP_TOOLS.confirmDelivery,
+  AGENTDECK_MCP_TOOLS.context,
+  AGENTDECK_MCP_TOOLS.readGuidance,
+  AGENTDECK_MCP_TOOLS.readReport,
+  AGENTDECK_MCP_TOOLS.readParentTask,
+  AGENTDECK_MCP_TOOLS.memoryRead,
+  AGENTDECK_MCP_TOOLS.memorySearch,
+  AGENTDECK_MCP_TOOLS.workerReviews,
+  AGENTDECK_MCP_TOOLS.askUser,
+  AGENTDECK_MCP_TOOLS.handoffPhase,
+  AGENTDECK_MCP_TOOLS.concludeRelay
+])
+
+/** 核对回合闸门：todo 读（{}）视为只读查询，携带 todos 的写表按写操作拒绝 */
+function deliveryCheckAllows(name: string, args: Record<string, unknown>): boolean {
+  if (name === AGENTDECK_MCP_TOOLS.todo) return args.todos === undefined
+  return DELIVERY_CHECK_ALLOWED_TOOLS.has(name)
+}
 
 const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.readGuidance, ({ entry, snap, args }) => {
@@ -30,6 +52,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.followupWorker, followupWorker],
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],
   [AGENTDECK_MCP_TOOLS.mergeReviewed, mergeReviewed],
+  [AGENTDECK_MCP_TOOLS.confirmDelivery, confirmDelivery],
   [AGENTDECK_MCP_TOOLS.readParentTask, readParentTask],
   [AGENTDECK_MCP_TOOLS.readReport, readReport],
   [AGENTDECK_MCP_TOOLS.recordRound, recordRound],
@@ -71,6 +94,18 @@ export async function executeToolCall(entry: ActiveRunEntry, name: string, rawAr
   }
   entry.binding.onActivity?.()
   const args = asRecord(rawArgs) ?? {}
+  // 受限模式（交付核对回合）：收尾后补充回合可能绕过 suspend 重开协作，这里按白名单闸住
+  // 派单/追问/审核/再次合入及其他写操作；异步工具的拒绝保留 accepted:false 回执最小集
+  if (runState.deliveryCheckActive === true && !deliveryCheckAllows(name, args)) {
+    return {
+      isError: true,
+      payload: {
+        ok: false,
+        ...(ASYNC_COLLAB_TOOL_NAMES.has(name) ? { accepted: false } : {}),
+        error: '当前处于交付核对回合：仅受理 agentdeck_confirm_delivery、只读查询与 agentdeck_ask_user 提问（接力/收官申报仍按原权限闸），不受理派单、追问、审核、合入或其他写操作。请完成核对申报后结束回复。'
+      }
+    }
+  }
   const snap = entry.binding.getContextSnapshot()
   const handler = HANDLERS.get(name)
   if (!handler) return { isError: true, payload: { ok: false, error: `未知工具：${name}` } }
