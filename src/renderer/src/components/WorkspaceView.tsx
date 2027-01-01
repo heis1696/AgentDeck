@@ -4,6 +4,8 @@ import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, Infinity a
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
+import type { FirstIssue } from './onboarding/steps'
+import { eligibleLeader } from './onboarding/model'
 import { AgentPicker } from './AgentPicker'
 import { WorkspaceGitCard } from './WorkspaceGitCard'
 import { WorkspaceSwitcher } from './WorkspaceSwitcher'
@@ -23,7 +25,7 @@ import { deriveMeetingTitle } from './meeting/meetingParticipants'
 type IssueKind = 'task' | 'goal' | 'meeting'
 
 // 草稿存模块级：切去任务详情再回来不丢输入（会话内存活；类型与类型相关字段一并保留）
-const draft = {
+const emptyDraft = {
   kind: 'task' as IssueKind,
   prompt: '',
   workdir: '',
@@ -36,6 +38,7 @@ const draft = {
   hours: 8
 }
 
+const workspaceDraft = { ...emptyDraft }
 let workspaceDraftVersion = 0
 let clearOpenQuickDraft: (() => void) | undefined
 
@@ -82,6 +85,8 @@ export function WorkspaceView({
   onPickWorkspace,
   onChooseWorkspace,
   onOpenWorkspaces,
+  firstIssue,
+  preferredLeaderId,
   variant = 'page',
   onClose
 }: {
@@ -92,9 +97,21 @@ export function WorkspaceView({
   onPickWorkspace: () => void
   onChooseWorkspace?: (dir: string) => void
   onOpenWorkspaces?: (tab?: 'rules' | 'memory') => void
+  firstIssue?: FirstIssue
+  preferredLeaderId?: string
   variant?: 'page' | 'modal'
   onClose?: () => void
 }) {
+  // 引导确认使用独立草稿，取消时保留工作台原有的输入、目标条件和会议材料。
+  const [draft] = useState<typeof emptyDraft>(() => firstIssue ? {
+    ...emptyDraft,
+    kind: firstIssue.mode === 'continuous' ? 'task' : firstIssue.mode,
+    prompt: firstIssue.mode === 'meeting' ? '' : firstIssue.prompt,
+    continuousRelay: firstIssue.mode === 'continuous',
+    completion: firstIssue.mode === 'goal' ? firstIssue.completion : '',
+    handoff: firstIssue.handoff ?? '',
+    agentId: firstIssue.agentId
+  } : workspaceDraft)
   const [kind, setKind] = useState<IssueKind>(draft.kind)
   const [prompt, setPrompt] = useState(draft.prompt)
   const [workdir, setWorkdir] = useState(workspaceDir)
@@ -171,7 +188,9 @@ export function WorkspaceView({
       setAgents(list)
       // 系统内置 Agent（锻造师/分诊师）不进入任务执行者或会议成员选择。
       const available = list.filter((agent) => !isSystemAgent(agent))
-      const first = available.find((agent) => agent.id === draft.agentId) ?? available[0]
+      const first = available.find((agent) => agent.id === draft.agentId && !agent.disabled)
+        ?? available.find((agent) => agent.id === preferredLeaderId && eligibleLeader(agent))
+        ?? available.find((agent) => !agent.disabled)
       draft.agentId = first?.id ?? ''
       setAgentId(first?.id ?? '')
     } catch (cause) {
@@ -179,7 +198,7 @@ export function WorkspaceView({
     } finally {
       if (request === agentRequestRef.current) setAgentsLoading(false)
     }
-  }, [])
+  }, [draft, preferredLeaderId])
 
   useEffect(() => {
     void loadAgents()
@@ -201,6 +220,7 @@ export function WorkspaceView({
 
   // 会议页「拿这份开评审会」带过来的：直接切到团队会议
   useEffect(() => {
+    if (firstIssue) return
     const request = takeMeetingReviewRequest()
     if (!request) return
     setKind('meeting')
@@ -210,7 +230,7 @@ export function WorkspaceView({
   function updateDraft<K extends keyof typeof draft>(field: K, value: (typeof draft)[K]) {
     if (draft[field] === value) return
     draft[field] = value
-    workspaceDraftVersion++
+    if (draft === workspaceDraft) workspaceDraftVersion++
   }
 
   // 草稿回写（保持模块级副本最新）
@@ -284,10 +304,10 @@ export function WorkspaceView({
   }
 
   useLayoutEffect(() => {
-    if (variant !== 'modal') return
+    if (variant !== 'modal' || firstIssue) return
     clearOpenQuickDraft = clearPrompt
     return () => { clearOpenQuickDraft = undefined }
-  }, [variant, clearPrompt])
+  }, [variant, firstIssue, clearPrompt])
 
   const submit = async (startNow = true) => {
     if (!prompt.trim() || !kindValid || busy) return
@@ -310,12 +330,18 @@ export function WorkspaceView({
           cancel: (requestId) => triageBridge.cancel(requestId),
           onFallbackToast: (msg) => ui.toast.info(msg)
         })
-        if (variant === 'modal' && wasIdle && ui.getState().triage.stage !== 'idle') {
-          submittedVersion = ++workspaceDraftVersion
+        const tookOver = variant === 'modal' && wasIdle && ui.getState().triage.stage !== 'idle'
+        if (tookOver) {
+          if (!firstIssue) submittedVersion = ++workspaceDraftVersion
           onClose?.()
         }
         const triage = await pendingTriage
-        if (triage.action === 'cancelled') return
+        if (triage.action === 'cancelled') {
+          if (tookOver) firstIssue?.restoreAfterTriage?.({
+            mode: continuousRelay ? 'continuous' : 'task', prompt, workdir, completion, agentId, handoff
+          })
+          return
+        }
         triageFields = {
           ...(triage.thinking ? { thinking: triage.thinking } : {}),
           ...(triage.thinkingSource ? { thinkingSource: triage.thinkingSource } : {}),
@@ -468,7 +494,7 @@ export function WorkspaceView({
   )
   const meetingForm = (
     <MeetingCreate
-      scope="new"
+      scope={firstIssue ? 'onboarding' : 'new'}
       header={variant === 'page' ? kindTabs : undefined}
       focusSignal={composerTick}
       workdir={workdir.trim()}

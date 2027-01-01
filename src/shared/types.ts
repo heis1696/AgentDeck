@@ -1319,6 +1319,7 @@ export const CONCURRENCY_MIN = 1
 export const CONCURRENCY_MAX = 32
 
 export interface AppSettings {
+  onboarding?: import('./onboarding').OnboardingState
   theme: Theme
   skin: Skin // 界面主题（曜石/甲板/极光/墨纸/余烬），默认 obsidian
   calmEffects: boolean // 减少视效：停用环境光与运行态流光动画

@@ -31,6 +31,14 @@ expectReject(() => validation.parseTaskCreate({ title: 'x', prompt: 'p', workdir
 expectReject(() => validation.parseIssuePatch({ status: 'running' }), 'invalid issue status')
 expectReject(() => validation.parseSettingsPatch({ concurrency: 0 }), 'invalid concurrency')
 expectReject(() => validation.parseSettingsPatch({ unknown: true }), 'unknown setting')
+const progress = { version: 1, status: 'skipped', completedSteps: ['welcome'], preferredLeaderId: 'ag_claude', checklistDismissed: false }
+assert.deepEqual(validation.parseSettingsPatch({ onboarding: progress }), { onboarding: progress })
+for (const invalid of [null, undefined, [], {}, { ...progress, version: 2 }, { ...progress, status: 'done' },
+  { ...progress, completedSteps: ['engines', 'engines'] }, { ...progress, completedSteps: ['other'] },
+  { ...progress, completedAt: -1 }, { ...progress, preferredLeaderId: ' ' }, { ...progress, checklistDismissed: 1 },
+  { ...progress, extra: true }]) {
+  expectReject(() => validation.parseSettingsPatch({ onboarding: invalid }), 'invalid onboarding state')
+}
 for (const address of ['https://updates.example.com/agentdeck', 'http://127.0.0.1:8080/feed', '']) {
   const parsed = validation.parseSettingsPatch({ updateFeedUrl: `  ${address}  ` })
   if (parsed.updateFeedUrl !== address) throw new Error('update feed address was not preserved and trimmed')

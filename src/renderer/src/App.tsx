@@ -58,11 +58,13 @@ import { useWebPreviewMaterial } from './hooks/useWebPreviewMaterial'
 import { CHAT_PALETTES, SKINS, type Issue, type Task } from '../../shared/types'
 import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
+import { useOnboarding } from './components/onboarding/useOnboarding'
 import { dismissSplash } from './splash'
 import { useMeetings } from './hooks/useMeetings'
 import { MeetingDetail } from './components/meeting/MeetingDetail'
 import { isMeetingInternalTask, meetingForNavigation, meetingNavigationCatalog, meetingNavigationEntries, meetingNavigationTasks, meetingRootId } from './components/meeting/meetingViewState'
 
+const OnboardingStage = lazy(() => import('./components/OnboardingStage').then((m) => ({ default: m.OnboardingStage })))
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
 const SubscriptionsView = lazy(() => import('./components/SubscriptionsView').then((m) => ({ default: m.SubscriptionsView })))
 const UsageView = lazy(() => import('./components/UsageView').then((m) => ({ default: m.UsageView })))
@@ -298,6 +300,11 @@ export function App() {
       return next
     })
   }
+  const onboarding = useOnboarding({
+    settings, update, quickCreateOpen, chooseWorkspace,
+    ready: ready && issuesReady && meetingsReady && !tasksError && !issuesError && !meetingsError,
+    empty: !tasks.length && !issues.length && !meetings.length
+  })
   const pickWorkspace = async () => { const dir = await bridge.pickDir(); if (dir) chooseWorkspace(dir) }
   const removeRecentWorkspace = (target: string) => {
     const targetKey = sharedPathKey(target)
@@ -415,6 +422,7 @@ export function App() {
     return [
       ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Git 工作台', () => ui.openGit()], ['浏览器', () => nav('private-browser')], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
+      { id: 'onboarding', group: '操作', label: '打开新手引导', keywords: 'onboarding welcome', run: () => onboarding.open() },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
       { id: 'skin', group: '操作', label: '切换界面主题', run: () => void update({ skin: SKINS[(SKINS.indexOf(settings?.skin ?? 'obsidian') + 1) % SKINS.length] }) },
       { id: 'chat-palette', group: '操作', label: '切换聊天渲染配色', run: () => { const order = CHAT_PALETTES; const next = order[(order.indexOf(settings?.chatPalette ?? 'prism') + 1) % order.length]; void update({ chatPalette: next }) } },
@@ -444,7 +452,7 @@ export function App() {
         }
       })
     ]
-  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, settings?.skin, settings?.chatPalette, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
+  }, [onboarding.open, issueLookup, navigationEntries, paletteOpen, settings?.theme, settings?.skin, settings?.chatPalette, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const currentPublicList = publicList.filter((item) => {
@@ -631,8 +639,14 @@ export function App() {
 
   return <div className="app" data-view={view} data-platform={platform}>
     <ToastHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /><BorrowConfirmBar />{showLastIssueRestore && <LastIssueRestoreNotice candidates={lastOpenCandidates} onRestore={restoreLastIssue} onRestoreAll={restoreAllLastIssues} onDismiss={dismissLastIssueRestore} />}{showUpdateNotice && availableUpdate && <AppUpdateNotice update={availableUpdate} onLater={dismissUpdateNotice} onViewUpdates={viewUpdatesFromNotice} />}</div><ConfirmHost /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
+    {onboarding.step && settings && <Suspense fallback={null}>
+      <OnboardingStage settings={settings} initialStep={onboarding.step} workspaceDir={workspaceDir}
+        recentWorkspaces={recentWorkspaces} onSettings={update} onClose={onboarding.close} />
+    </Suspense>}
     <QuickCreateModal
       open={quickCreateOpen}
+      firstIssue={onboarding.issue}
+      preferredLeaderId={settings?.onboarding?.preferredLeaderId}
       onClose={() => ui.quickCreate.close()}
       onCreated={(task) => { void openCreatedTask(task.id) }}
       workspaceDir={workspaceDir}
@@ -742,7 +756,7 @@ export function App() {
             </Suspense>
           </div>
         )}
-        {view !== 'git' && <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} onOpenTask={openTask} /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'subscriptions' ? <SubscriptionsView /> : view === 'usage' ? <UsageView /> : view === 'private-browser' ? <BrowserPage /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>}
+        {view !== 'git' && <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} onOpenTask={openTask} /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView onOnboarding={() => onboarding.open()} section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'subscriptions' ? <SubscriptionsView /> : view === 'usage' ? <UsageView /> : view === 'private-browser' ? <BrowserPage /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={onboarding.header} />{onboarding.checklist}<BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView preferredLeaderId={settings?.onboarding?.preferredLeaderId} onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>}
       </main>
     </div>
   </div>

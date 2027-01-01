@@ -1,0 +1,44 @@
+.ob-backdrop { position: fixed; inset: 0; z-index: 200; display: flex; flex-direction: column; background: radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 65%), var(--app-shell); color: var(--text); }
+.ob-chrome-top { flex: 0 0 60px; -webkit-app-region: drag; min-height: var(--titlebar-h); display: flex; align-items: center; gap: 18px; padding: 0 18px; border-bottom: 1px solid var(--border); background: var(--app-shell); }
+.ob-brand-group, .ob-chrome-actions, .ob-dock-actions, .ob-dock-status { display: inline-flex; align-items: center; gap: 8px; }
+.ob-brand-group { flex: 0 0 auto; font-weight: var(--weight-semibold); }
+.ob-brand-mark { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-raised); }
+.ob-chrome-top button { -webkit-app-region: no-drag; white-space: nowrap; }
+.app[data-platform='win32'] .ob-chrome-top { padding-right: 156px; }
+.app[data-platform='darwin'] .ob-chrome-top { padding-left: 84px; }
+.ob-chrome-actions, .ob-dock-actions { flex-shrink: 0; }
+.ob-dock-actions .primary { min-width: 128px; justify-content: center; }
+.ob-backdrop button:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 2px; }
+.ob-stepper button:hover { background: var(--bg-raised); color: var(--text); }
+.ob-brand-tag { color: var(--text-faint); font: var(--text-micro) var(--font-mono); letter-spacing: .08em; }
+.ob-stepper { display: flex; justify-content: center; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+.ob-stepper button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 7px; border: 0; border-radius: var(--radius-sm); color: var(--text-faint); background: transparent; font-size: var(--text-micro); cursor: pointer; }
+.ob-stepper button span { display: grid; place-items: center; width: 18px; height: 18px; border: 1px solid var(--border); border-radius: var(--radius-pill); font: var(--text-micro) var(--font-mono); }
+.ob-stepper button.is-active { color: var(--text); background: var(--bg-raised); }
+.ob-stepper button.is-active span, .ob-stepper button.is-done span { color: var(--accent); border-color: var(--accent); }
+.ob-center-wrap { display: flex; flex: 1; min-height: 0; justify-content: center; align-items: center; padding: 20px; }
+html[data-skin='ink'] .ob-backdrop { background: var(--app-shell); }
+.ob-monolith { display: flex; flex-direction: column; width: min(1200px, 100%); height: min(668px, 100%); min-height: 0; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--bg); box-shadow: var(--shadow-lg); }
+.ob-chamber-grid { display: grid; grid-template-columns: 432px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
+.ob-chamber-grid.ob-step-welcome { grid-template-columns: 480px minmax(0, 1fr); }
+.ob-pane-left, .ob-pane-right { display: flex; flex-direction: column; position: relative; min-width: 0; min-height: 0; overflow-y: auto; }
+.ob-pane-left { padding: 26px 28px; border-right: 1px solid var(--border); background: var(--bg-raised); }
+.ob-pane-right { padding: 22px 26px; justify-content: safe center; background: radial-gradient(ellipse at 55% 20%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%), var(--canvas-image, none), var(--bg-inset); background-size: auto, var(--canvas-size, auto), auto; }
+.ob-pane-left > *, .ob-pane-right > * { flex-shrink: 0; }
+.ob-backdrop .step-eyebrow { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--accent); font: var(--text-micro) var(--font-mono); letter-spacing: .05em; }
+.ob-backdrop .step-eyebrow-line { width: 16px; height: 1px; background: var(--accent); }
+.ob-backdrop .step-heading { margin: 0 0 8px; font-size: calc(var(--text-page-title) + 3px); line-height: 1.24; }
+.ob-backdrop .step-lead { margin: 0 0 18px; color: var(--text-dim); font-size: var(--text-label); line-height: 1.5; }
+.ob-backdrop .ctrl-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; color: var(--text-dim); font-size: var(--text-micro); font-weight: var(--weight-semibold); }
+.ob-action-dock { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: 0 0 58px; padding: 10px 18px; border-top: 1px solid var(--border); background: var(--bg-raised); }
+.ob-dock-status { min-width: 0; overflow: hidden; color: var(--text-dim); font-size: var(--text-micro); white-space: nowrap; text-overflow: ellipsis; }
+.ob-dock-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+.ob-dock-summary { border-left: 1px solid var(--border); padding-left: 10px; overflow: hidden; text-overflow: ellipsis; }
+.ob-checklist { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 16px; padding: 8px 14px; background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: var(--text-label); }
+.ob-checklist progress { width: 96px; height: 6px; accent-color: var(--accent); }
+.ob-checklist .icon-btn { margin-left: auto; }
+.ob-key-hint { flex: 0 0 auto; margin: 0; padding: 5px; color: var(--text-faint); text-align: center; font-size: var(--text-micro); }
+.ob-key-hint kbd { margin: 0 2px; }
+@media (max-width: 1150px) { .ob-brand-tag { display: none; } .ob-chrome-top { gap: 8px; } .ob-chamber-grid, .ob-chamber-grid.ob-step-welcome { grid-template-columns: 40% minmax(0, 1fr); } .ob-pane-left, .ob-pane-right { padding: 16px; } .ob-stepper button { padding-inline: 4px; } .ob-stepper button:not(.is-active) { font-size: var(--text-caption); } .ob-stepper button:not(.is-active) span { display: none; } }
+@media (max-width: 760px) { .ob-chrome-top { gap: 8px; padding-inline: 10px; } .ob-brand-name, .ob-brand-tag, .ob-chrome-actions .btn { display: none; } .ob-center-wrap { padding: 8px; } .ob-chamber-grid, .ob-chamber-grid.ob-step-welcome { grid-template-columns: 1fr; overflow-y: auto; } .ob-pane-left { border-right: 0; border-bottom: 1px solid var(--border); max-height: none; } .ob-pane-right { min-height: 360px; } .ob-action-dock { flex-wrap: wrap; height: auto; flex-basis: auto; } }
+@media (prefers-reduced-motion: reduce) { .ob-backdrop * { animation: none !important; transition: none !important; } }

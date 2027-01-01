@@ -8,6 +8,7 @@ import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '..
 import { WORKSPACE_RULES_INJECT_CEILING_CHARS, WORKSPACE_RULES_INJECT_MAX_CHARS, WORKSPACE_RULES_INJECT_MIN_CHARS } from '../shared/workspace-rules'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { atomicWriteJson } from './persistence'
+import { isOnboardingState } from '../shared/onboarding'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
 
@@ -66,9 +67,14 @@ export function loadSettings(): AppSettings {
     if (!Number.isInteger(merged.rulesInjectMaxChars) || (merged.rulesInjectMaxChars ?? 0) < WORKSPACE_RULES_INJECT_MIN_CHARS || (merged.rulesInjectMaxChars ?? 0) > WORKSPACE_RULES_INJECT_CEILING_CHARS) {
       merged.rulesInjectMaxChars = WORKSPACE_RULES_INJECT_MAX_CHARS
     }
+    // 有设置但没有进度的老用户，即使清空过看板也不弹引导。
+    if (!isOnboardingState(merged.onboarding)) delete merged.onboarding
     return merged
-  } catch {
-    return { ...DEFAULT_SETTINGS, rulesInjectMaxChars: WORKSPACE_RULES_INJECT_MAX_CHARS }
+  } catch (error) {
+    const settings: AppSettings = { ...DEFAULT_SETTINGS, rulesInjectMaxChars: WORKSPACE_RULES_INJECT_MAX_CHARS }
+    // 只有确实没有设置文件才标记为首启。损坏或不可读时避免触发自动写盘。
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') settings.onboarding = { version: 1, status: 'pending' }
+    return settings
   }
 }
 

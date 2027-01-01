@@ -29,6 +29,7 @@ export function dismissSplash(): void {
         video.load()
       }
       el.remove()
+      window.dispatchEvent(new Event('agentdeck:splash-closed'))
     }, 700)
   }
   const introLeft = video && !video.paused && !video.error ? Number(video.dataset.intro) - video.currentTime : 0

@@ -1,0 +1,769 @@
+/* ============================================================
+   引导幕 04/05（Engines · Launchpad）专属样式
+   视觉基准：docs/plan/onboarding-flow-prototype.html
+   （buildStageEngines / buildStageLaunchpad 两段）
+
+   约定：
+   - 零硬编码色值与裸 px 字号，全部走 tokens.css / skins.css 产品令牌；
+   - 除宿主提供的公共类（ob-pane-left / ob-pane-right、step-eyebrow、
+     step-heading、step-lead、ctrl-label）外，本文件所有类名带 ob- 前缀，
+     与全站其余 ob- 类无冲突（引导宿主同名外壳类由宿主样式表负责）；
+   - 双栏各自向下滚动的滚动行为归宿主（.ob-pane-left / .ob-pane-right），
+     这里只负责舱内内容。
+   ============================================================ */
+
+/* ------------------------------------------------------------
+   幕 04 · 左舱：领队诊断卡（readiness-box）
+   ------------------------------------------------------------ */
+.ob-readiness {
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--hero-card-bg);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ob-readiness.is-warn {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+}
+.ob-readiness.is-empty {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  background: var(--status-queued-bg);
+}
+.ob-readiness.is-error {
+  border-color: color-mix(in srgb, var(--status-failed) 42%, var(--border));
+  background: var(--status-failed-bg);
+}
+.ob-readiness-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ob-readiness-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  min-width: 0;
+}
+.ob-readiness-title > svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.ob-readiness-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ob-readiness-count {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--status-done-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ob-readiness-desc {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ob-readiness-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 左舱两枚直达按钮的紧凑尺寸（对齐全站 .btn.xs 的既有体感） */
+.ob-readiness-actions .btn,
+.ob-goto-row .btn,
+.ob-eng-head .btn {
+  min-height: var(--control-sm);
+  padding: 0 10px;
+  font-size: var(--text-caption);
+  gap: 5px;
+}
+
+/* ------------------------------------------------------------
+   幕 04 · 左舱：当前自动编组预览（真实队员）
+   ------------------------------------------------------------ */
+.ob-group {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-raised) 50%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+.ob-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+.ob-group-head strong {
+  font-weight: var(--weight-semibold);
+}
+.ob-group-count {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.ob-group-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ob-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  min-width: 0;
+  max-width: 100%;
+}
+.ob-group-chip strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ob-group-chip.is-leader {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+}
+.ob-group-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.ob-group-chip:not(.is-leader) .ob-group-dot {
+  background: var(--status-done);
+}
+.ob-group-none {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+/* ------------------------------------------------------------
+   幕 04 · 左舱：安装 / 预设 / Agent 管理直达（替代原型 API 网关表单）
+   引导内不建密钥表单、不执行安装，一律跳转既有设置与 Agent 管理。
+   ------------------------------------------------------------ */
+.ob-goto {
+  margin-top: auto;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ob-goto-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.ob-goto-row + .ob-goto-row {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+.ob-goto-icon {
+  display: inline-flex;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.ob-goto-text {
+  flex: 1;
+  min-width: 0;
+}
+.ob-goto-text strong {
+  display: block;
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+.ob-goto-text small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------
+   幕 04 · 右舱：引擎矩阵（engine-matrix）
+   ------------------------------------------------------------ */
+.ob-eng-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 11px;
+}
+.ob-eng-head-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.ob-eng-head-title strong {
+  font-size: var(--text-label);
+  white-space: nowrap;
+}
+.ob-eng-head-title > span {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ob-eng-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 9px;
+}
+.ob-eng-empty {
+  padding: 22px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* 引擎瓦片（eng-tile）：在线优先、离线退后 */
+.ob-eng-tile {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    transform var(--duration-quick) var(--ease-out);
+}
+.ob-eng-tile:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+.ob-eng-tile.is-offline {
+  background: color-mix(in srgb, var(--bg) 72%, var(--bg-inset));
+  box-shadow: none;
+  border-color: var(--border-subtle);
+}
+.ob-eng-tile.is-offline:hover {
+  border-color: var(--border);
+  transform: none;
+}
+.ob-eng-tile.is-leader {
+  border-color: var(--accent);
+  background: var(--leader-card-bg);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent),
+    var(--card-shadow);
+}
+
+/* 瓦片首行：徽标 + 名称/状态 + 动作区 */
+.ob-eng-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.ob-eng-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-bold);
+  color: var(--avatar-ink);
+  letter-spacing: -0.03em;
+  background: color-mix(in srgb, var(--edge) 14%, var(--bg-raised));
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.ob-eng-tile.is-offline .ob-eng-avatar {
+  opacity: 0.55;
+  filter: saturate(0.65);
+}
+.ob-eng-info {
+  flex: 1;
+  min-width: 0;
+}
+.ob-eng-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ob-eng-name strong {
+  font-size: var(--text-label);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ob-eng-role {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--edge) 7%, transparent);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ob-eng-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  min-width: 0;
+}
+.ob-eng-status > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ob-eng-status.is-online {
+  color: var(--status-done-fg);
+}
+.ob-eng-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+.ob-eng-status.is-online .ob-eng-dot {
+  background: var(--status-done);
+}
+.ob-eng-aside {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  max-width: 48%;
+  min-width: 0;
+}
+.ob-eng-aside .btn {
+  min-width: 0;
+  max-width: 100%;
+}
+.ob-eng-aside .btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ob-eng-none {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* 同后端多位 Agent：整行候选按钮（领队选择粒度是 Agent 而非后端） */
+.ob-eng-cands {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+  min-width: 0;
+}
+.ob-eng-cands .btn {
+  min-width: 0;
+  max-width: 100%;
+}
+.ob-eng-cands .btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------
+   幕 05 · 左舱：工作区列表（ws-list）与试飞模板（tpl-stack）
+   ------------------------------------------------------------ */
+.ob-ws-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 14px;
+}
+.ob-ws-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-raised) 58%, transparent);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+.ob-ws-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-raised);
+}
+.ob-ws-card.is-active {
+  border-color: var(--accent);
+  background: var(--bg-selected);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.ob-ws-meta {
+  min-width: 0;
+  flex: 1;
+}
+.ob-ws-meta strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-label);
+  min-width: 0;
+}
+.ob-ws-meta strong > svg {
+  flex-shrink: 0;
+  color: var(--text-dim);
+}
+.ob-ws-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ob-ws-path {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.ob-ws-empty {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.ob-tpl-hint {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+.ob-tpl-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ob-tpl-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+.ob-tpl-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--bg-raised);
+}
+.ob-tpl-btn.is-active {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+.ob-tpl-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--edge) 7%, transparent);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ob-tpl-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------
+   幕 05 · 右舱：TaskComposer 驾驶舱（composer-cockpit）
+   ------------------------------------------------------------ */
+.ob-cockpit {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--composer-border);
+  background: var(--composer-bg);
+  box-shadow: var(--composer-shadow);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ob-cockpit-modebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ob-cockpit-modes {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.ob-cockpit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+.ob-cockpit-pill.is-active {
+  background: var(--bg-raised);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--seg-active-shadow);
+}
+.ob-cockpit-scope {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  text-align: right;
+}
+
+/* 目标模式：可编辑的完成条件（验收护栏），随模式显隐、内容由宿主草稿保持 */
+.ob-cockpit-goal {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--tint-indigo-fg) 26%, var(--border));
+  background: var(--tint-indigo-bg);
+}
+.ob-cockpit-goal .ctrl-label {
+  margin-bottom: 0;
+  color: inherit;
+}
+.ob-cockpit-goal-label {
+  gap: 6px;
+}
+.ob-cockpit-goal-label > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+/* 团队会议：真实领队 + 在线成员同席提示 */
+.ob-cockpit-meeting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  min-width: 0;
+}
+.ob-cockpit-meeting > svg {
+  flex-shrink: 0;
+}
+.ob-cockpit-meeting > span {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* 提示词与完成条件输入域 */
+.ob-cockpit-input {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  resize: none;
+  outline: none;
+  min-width: 0;
+}
+.ob-cockpit-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-halo);
+}
+.ob-cockpit-prompt {
+  min-height: 124px;
+  font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
+}
+
+.ob-cockpit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.ob-cockpit-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.ob-cockpit-footer .btn {
+  min-height: var(--control-sm);
+  padding: 0 10px;
+  font-size: var(--text-caption);
+  gap: 5px;
+}
+
+/* 领队状态灯芯片（本文件局部版，原型 ob-tele-chip 归宿主/原型所有） */
+.ob-leader-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--status-done) 40%, var(--border));
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  min-width: 0;
+  max-width: 100%;
+}
+.ob-leader-chip strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ob-leader-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ob-leader-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-done);
+  flex-shrink: 0;
+}
+.ob-leader-chip.is-missing {
+  border-color: color-mix(in srgb, var(--status-failed) 45%, var(--border));
+}
+.ob-leader-chip.is-missing .ob-leader-dot {
+  background: var(--status-failed);
+}
+
+/* 安全承诺注脚 */
+.ob-safety {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 9px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  min-width: 0;
+}
+.ob-safety > svg {
+  color: var(--status-done-fg);
+  flex-shrink: 0;
+}
+.ob-safety > span {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+@media (max-width: 1150px) {
+  .ob-eng-role { display: none; }
+}

@@ -165,7 +165,7 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'storage', label: '存储', keywords: '数据 任务 userData', target: '存储' }
 ]
 
-export function SettingsView({ section, onSection }: { section: string; onSection: (s: string) => void }) {
+export function SettingsView({ section, onSection, onOnboarding }: { onOnboarding?: () => void; section: string; onSection: (s: string) => void }) {
   const active = (SECTIONS.flatMap((g) => g.items).find((item) => item.id === section)?.id ?? 'general') as Section
   const current = SECTIONS.flatMap((g) => g.items).find((item) => item.id === active)!
   const [visited, setVisited] = useState<Section[]>([active])
@@ -223,7 +223,7 @@ export function SettingsView({ section, onSection }: { section: string; onSectio
         </aside>
         <div className="settings-body" ref={bodyRef}>
           <div className="section-heading"><h2>{current.label}</h2><span>{current.desc}</span></div>
-          {(visited.includes('general') || active === 'general') && <div data-settings-section="general" hidden={active !== 'general'}><GeneralSection /></div>}
+          {(visited.includes('general') || active === 'general') && <div data-settings-section="general" hidden={active !== 'general'}><GeneralSection onOnboarding={onOnboarding} /></div>}
           {(visited.includes('updates') || active === 'updates') && <div data-settings-section="updates" hidden={active !== 'updates'}><UpdatePanel /></div>}
           {(visited.includes('runtime') || active === 'runtime') && <div data-settings-section="runtime" hidden={active !== 'runtime'}><RuntimeSection /></div>}
           {(visited.includes('advanced') || active === 'advanced') && <div data-settings-section="advanced" hidden={active !== 'advanced'}><AdvancedSection /></div>}
@@ -246,7 +246,7 @@ function SettingsState({ loading, error, onRetry }: { loading: boolean; error: s
   )
 }
 
-function GeneralSection() {
+function GeneralSection({ onOnboarding }: { onOnboarding?: () => void }) {
   const { settings, update, refresh, error } = useSettings()
   const paletteLabelId = useId()
   const skinLabelId = useId()
@@ -417,6 +417,10 @@ function GeneralSection() {
           hint={<span className="hint">普通任务完成后若 Issue 处于待审查，超过该间隔再回看任务详情时会提醒确认结果（不自动审核）；仅保存在本机。</span>}
         />
       </section>
+      {onOnboarding && <section className="settings-card">
+        <h3>新手引导</h3>
+        <button type="button" className="btn" onClick={onOnboarding}>重新打开新手引导</button>
+      </section>}
     </div>
   )
 }

@@ -1,11 +1,49 @@
-# AgentDeck 新用户首次启动引导流程设计方案（v3 · 建筑级双舱交互与真令牌视觉体系）
+# AgentDeck 首次启动引导
 
-> 基线版本：`v0.59.0`（`8d415f9`）  
-> 可交互原型：[onboarding-flow-prototype.html](./onboarding-flow-prototype.html)  
-> 审美基准：Linear（深邃层阶与精密发丝描边）、Raycast（全键盘节律与精加工键帽质感）、Cursor（双舱建筑级初始化单块与代码实时对照）、Conductor（多轨 Git worktree 并发编排可视化）  
-> 范围说明：本文为纯设计方案与高保真单文件可交互原型（不修改 `src/` 生产代码，不触碰工作区既有未提交改动与其他任务的在途交付）。
+> 原型基线版本：`v0.59.0`（`8d415f9`）
+> 可交互原型：[onboarding-flow-prototype.html](./onboarding-flow-prototype.html)
+> 审美基准：Linear（深邃层阶与精密发丝描边）、Raycast（全键盘节律与精加工键帽质感）、Cursor（双舱建筑级初始化单块与代码实时对照）、Conductor（多轨 Git worktree 并发编排可视化）
+> 生产实现见 `src/renderer/src/components/OnboardingStage.tsx`。原型中的示例数据、调试台和播放控制只用于演示。以下按实际应用说明触发条件和交互。
 
 ---
+
+## 一、谁会看到引导
+
+主进程读取 `userData/settings.json`。文件不存在时，给本次默认设置加上 `onboarding: { version: 1, status: 'pending' }`。旧版已有设置、读取错误、损坏的记录都不会触发引导。进度结构与校验共用 `src/shared/onboarding.ts`，通过已有设置 IPC 保存，不在这里存放密钥、路径或任务正文。
+
+桌面主窗口等开屏层摘除，且任务、Issue、会议目录均已成功加载后才判断。发现历史记录会静默结束引导。三个目录为空、仍停在看板且没有其他模态窗口时，自动打开欢迎页。用户已进入其他页面时不会被拉回。
+
+## 二、首次使用路径
+
+| 步骤 | 用户可操作的内容 | 结果 |
+|---|---|---|
+| 欢迎 | 查看 Issue 拆解、工作树隔离和交付审核示意 | 后台读取真实 Agent 和运行时快照，区分未知与零在线 |
+| 外观 | 选择三种明暗模式、五种皮肤、四种聊天配色、字号和减少视效 | 立即保存到现有外观设置，跳过也保留更改 |
+| 协作 | 切换流程节点、四种执行方式和快捷键示例 | 只展示示例，不触发派单 |
+| 引擎 | 检测、刷新、选择默认执行者，或转到运行时设置和 Agent 管理 | 只推荐已启用、在线、可续聊的通用执行 Agent，按实际编制显示在线队员。安装、登录和 API 预设仍由原入口处理 |
+| 首个 Issue | 选择最近目录、浏览本地目录或不绑定目录，选模板或手填描述 | 「去确认首单」打开快捷新建，保留任务、持续施工、目标条件或会议议题。需要再确认才会创建，目标需填写完成条件 |
+
+引擎能力以 `src/shared/backend-capabilities.ts` 为准，包含已支持续聊的 DeepSeek。CLI 探测不保证账号已经登录。没有可用领队时可以先看界面、编辑模板或进入看板，尝试确认首单会回到引擎页。
+
+## 三、退出、重开与草稿
+
+- 点击底栏按钮，或在按钮聚焦时按 Enter 推进。左右方向键可切换步骤，编辑框、选项组、页签和输入法保留自己的键盘操作。Esc 跳过并记录进度。
+- 跳过后不再自动弹窗。空看板上方的进度条可直达外观、协作、引擎和首单，也可永久收起。实际出现记录后才计入首单完成。
+- 从空看板页头、设置 → 常规 → 重新打开新手引导，或 Ctrl+K 搜索「打开新手引导」重开。已完成的用户再次退出仍保留完成状态。
+- 首单草稿与工作台原草稿隔离。分诊接手后关闭快捷新建，取消分诊时若用户没有切换页面或另开输入框，会恢复首单。退出引导不会持久化未提交的正文。
+
+## 四、验证
+
+`npm run smoke:ui-onboarding` 用临时设置目录和模拟桥接挂载真实 App，覆盖新旧安装、片头、主题、跳过与重启、离线避让、四种创建表单、分诊取消、确认创建、历史记录与重开。该脚本已加入 `smoke:all:serial`。IPC 非法进度在 `npm run smoke:ipc-validation` 中检查。
+
+布局验收使用 1440×900 和 1280×800 的双栏视口，以及 980×560 的最小窗口。小窗口允许两栏分别纵向滚动，底部操作保持可见。视觉基准沿用 v3 原型，生产界面同时为窗口控制按钮留出空间。
+
+---
+
+<details>
+<summary>附录 · v3 视觉原型及设计沿革（历史方案）</summary>
+
+以下保留最初的设计细节，用于核对原型。触发条件、引擎能力、安装与首单确认均以上文和实际代码为准。
 
 ## 一、现状断点与 v2 → v3 审美精修要点
 
@@ -136,13 +174,4 @@ export interface OnboardingState {
 1. **空看板单行紧凑「新手上手进度胶囊条」**：跳过引导或点「先进入空看板浏览」后，在 5 列看板（`待规划 / 待办 / 进行中 / 待验收 / 已完成`）上方渲染单行进度条（`上手进度 3/4` + 渐变进度槽 + 4 枚可点击直达对应步骤的状态胶囊 + `继续引导` + `×` 收起），既不遮挡看板视野，又保留清晰续接路径。
 2. **随时重开入口**：`Ctrl+K` 全局命令面板输入「打开新手引导」、空看板页头「新手引导」按钮、以及「设置 → 常规」页底部重开入口。
 
----
-
-## 五、后续正式代码接入切口与验证门
-
-| 模块 | 拟触及文件 | 核心施工要点 |
-|---|---|---|
-| 契约与持久化 | `src/shared/types.ts`、`src/main/settings.ts`、`src/main/ipc-validation.ts` | 扩展 `AppSettings.onboarding` 字段、读盘归一化默认值与 IPC patch 白名单校验 |
-| 引导舞台组件 | `src/renderer/src/components/OnboardingStage.tsx`（新）、`src/renderer/src/polish/onboarding.css`（新） | 严格迁入原型验证通过的双舱布局与令牌引用（零硬编码色值与字号） |
-| 宿主挂载与联动 | `src/renderer/src/App.tsx`、`src/renderer/src/ui/interaction-center.ts`、`WorkspaceView.tsx`、`QuickCreateModal.tsx`、`BoardView/boardView.tsx`、`SettingsView.tsx` | `dismissSplash` 后四重门控挂载、新建任务默认读取 `preferredLeaderId`、空看板进度胶囊条与 `Ctrl+K` 命令注册 |
-| 自动化验证门 | `scripts/smoke-ui-onboarding.mjs`（新）+ `npm run build` + `npm run smoke:stage6` + `npm run smoke:skins` + `npm run check:architecture` + `npm run check:design -- --check-baseline` | 覆盖老用户历史记录静默放行、离线 `ZetCode` 自动避让、5 皮肤 × 明暗对比度与设计令牌门禁 |
+</details>

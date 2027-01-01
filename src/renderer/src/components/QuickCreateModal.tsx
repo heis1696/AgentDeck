@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from 'react'
+import type { FirstIssue } from './onboarding/steps'
 import type { Task } from '../../../shared/types'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { interactionLayers } from '../ui/interaction-layer'
@@ -6,6 +7,8 @@ import { WorkspaceView } from './WorkspaceView'
 
 export interface QuickCreateModalProps {
   open: boolean
+  firstIssue?: FirstIssue
+  preferredLeaderId?: string
   onClose: () => void
   onCreated: (task: Task) => void
   workspaceDir: string
@@ -27,6 +30,8 @@ export function QuickCreateModal(props: QuickCreateModalProps) {
 
 function OpenQuickCreateModal({
   open,
+  firstIssue,
+  preferredLeaderId,
   onClose,
   onCreated,
   workspaceDir,
@@ -74,6 +79,8 @@ function OpenQuickCreateModal({
       >
         <WorkspaceView
           variant="modal"
+          firstIssue={firstIssue}
+          preferredLeaderId={preferredLeaderId}
           onClose={onClose}
           onCreated={(task) => {
             if (mounted.current) onClose()
