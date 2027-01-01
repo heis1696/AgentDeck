@@ -25,6 +25,19 @@ const BLAME_MAX_FILE_BYTES = 1024 * 1024
 const BLAME_DEFAULT_MAX_LINES = 2000
 const BLAME_HARD_MAX_LINES = 5000
 const FORMAT = '%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s'
+/** 待推送标记集合的哈希上限：超出部分不标记（只影响高亮，不影响历史本身） */
+const UNPUSHED_MAX = 5000
+
+/**
+ * 本地分支可达、任何远端引用都不可达的提交 = 尚未推送。与 primary/all 范围一致排除 agentdeck/ 集成分支；
+ * 仓库没有任何远端引用时视为无处可推、返回空集。任何失败都退化为「不标记」，不影响历史读取。
+ */
+async function listUnpushed(ctx: GitRunner): Promise<string[]> {
+  const hasRemote = await ctx.git(['for-each-ref', '--count=1', '--format=%(refname)', 'refs/remotes'], { maxBytes: 1024 })
+  if (!hasRemote.ok || !hasRemote.stdout.trim()) return []
+  const result = await ctx.git(['rev-list', `--max-count=${UNPUSHED_MAX}`, '--exclude=refs/heads/agentdeck/*', '--branches', '--not', '--remotes'], { maxBytes: 64 * 1024 * 1024 })
+  return result.ok && !result.truncated ? result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : []
+}
 
 class LogError extends Error {
   constructor(
@@ -247,6 +260,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 ||
       input.snapshotTips.some(sha => typeof sha !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
     let snapshotTips = input.snapshotTips
+    const snapshotTipsFromInput = !!snapshotTips
     const [head, refsResult] = await Promise.all([
       headSha(ctx),
       !snapshotTips && wide
@@ -266,7 +280,9 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
         .map(line => line.split(' ')[0])
       snapshotTips = [...new Set([...(head ? [head] : []), ...refs])].slice(0, 500)
     }
-    if (!snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
+    const unpushed = snapshotTipsFromInput ? [] : await listUnpushed(ctx)
+    const unpushedMark = unpushed.length ? { unpushed } : {}
+    if (!snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head, ...unpushedMark } }
     const limit = Math.min(input.limit ?? 200, 500)
     const skip = input.skip ?? 0
     const query = input.query ?? ''
@@ -315,7 +331,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
         return delta !== 0 ? delta : x.commit.hash < y.commit.hash ? -1 : 1
       })
       const page = merged.slice(skip, skip + limit).map(({ commit }) => commit)
-      return { ok: true, data: { commits: page, hasMore: merged.length > skip + limit, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
+      return { ok: true, data: { commits: page, hasMore: merged.length > skip + limit, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}), ...unpushedMark } }
     }
     if (!search.hashPrefix) {
       // query 已下沉 git（无 query 或 content 模式）：一次命令完成服务端分页，多取 1 条判断 hasMore
@@ -334,7 +350,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
       const commits = (await parseCommits(await runLogCommand(ctx, args, search.regexActive))).map(({ commit }) => commit)
       const hasMore = commits.length > limit
       const page = commits.slice(0, limit)
-      return { ok: true, data: { commits: page, hasMore, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
+      return { ok: true, data: { commits: page, hasMore, nextSkip: skip + page.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}), ...unpushedMark } }
     }
     // Hash 前缀：git 无法按前缀过滤，保留从 0 分批扫描 + Node 侧前缀匹配（author/committer/日期等 git 侧参数照传）
     const q = search.hashPrefix
@@ -366,7 +382,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     }
     const hasMore = matches.length > limit
     const commits = matches.slice(0, limit)
-    return { ok: true, data: { commits, hasMore, nextSkip: skip + commits.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
+    return { ok: true, data: { commits, hasMore, nextSkip: skip + commits.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}), ...unpushedMark } }
   } catch (error) { return fail(error) }
 }
 

@@ -37,6 +37,7 @@ interface Props {
 interface LogState {
   commits: GitLogCommit[]
   snapshotTips?: string[]
+  unpushed?: string[]
   nextSkip: number
   hasMore: boolean
   loading: boolean
@@ -418,8 +419,8 @@ export function LogGraphPane({
           selectCommit('')
           return
         }
-        const { commits, nextSkip, hasMore, snapshotTips } = result.data
-        setLog({ commits, snapshotTips, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
+        const { commits, nextSkip, hasMore, snapshotTips, unpushed } = result.data
+        setLog({ commits, snapshotTips, unpushed, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
         const nextSelected = focusCommitSha && commits.some(commit => commit.hash === focusCommitSha)
           ? focusCommitSha
           : commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || ''
@@ -497,6 +498,7 @@ export function LogGraphPane({
   }
 
   const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
+  const unpushedSet = useMemo(() => new Set(log.unpushed ?? []), [log.unpushed])
   const headAncestors = useMemo(() => {
     const set = new Set<string>()
     if (!status.headSha || status.unborn || !log.commits.length) return set
@@ -747,7 +749,8 @@ export function LogGraphPane({
           const isSelected = commit.hash === selected
           const isComparePicked = comparePick.includes(commit.hash)
           const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
-          return <div key={commit.hash} data-sha={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}`}
+          const isUnpushed = unpushedSet.has(commit.hash)
+          return <div key={commit.hash} data-sha={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}${isUnpushed ? ' is-unpushed' : ''}`}
             role="button" tabIndex={0} aria-pressed={isSelected || isComparePicked}
             style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
             onMouseEnter={() => setHovered(commit.hash)}
@@ -760,6 +763,7 @@ export function LogGraphPane({
             }}>
             <CommitGraph lane={lane} rowIndex={rowIndex} width={graphWidth - 4} head={isHead} lineage={lineage} topUncommitted={showUncommitted && rowIndex === 0} />
             <div className="gw-commit-msg">
+              {isUnpushed && <span className="gw-ref-chip gw-chip-unpushed" title="尚未推送到任何远端">待推送</span>}
               {commit.refs.slice(0, MAX_REFS).map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
               {commit.refs.length > MAX_REFS && <span className="gw-ref-chip gw-ref-remote" title={commit.refs.slice(MAX_REFS).map(refLabel).join('\n')}>+{commit.refs.length - MAX_REFS}</span>}
               {pathFilter && commit.fileOrigPath && <span className="gw-ref-chip gw-ref-remote" title={`重命名：${commit.fileOrigPath} → ${commit.filePath || pathFilter}`}>原名：{commit.fileOrigPath}</span>}

@@ -205,6 +205,20 @@ export { guardDirectory } from './src/main/git-ui/guard'`, resolveDir: root },
   assert.deepEqual(hashesOf(await log({ query: 'hook', committer: 'Bob' })), [shas.addHook], 'query+committer：两条 walk 均带 committer')
   ok('补充：显式 author/committer 过滤与 query 取「与」')
 
+  /* 待推送标记：无远端 → 不标记；有远端 → 本地可达 ∖ 远端可达，首页返回、翻页透传快照时不重算 */
+  const noRemote = data(await log({})).unpushed
+  assert.ok(noRemote === undefined || noRemote.length === 0, `无远端时不应标记待推送：${JSON.stringify(noRemote)}`)
+  run(['update-ref', 'refs/remotes/origin/main', shas.login])
+  const pushed = data(await log({}))
+  const expectedUnpushed = run(['rev-list', '--exclude=refs/heads/agentdeck/*', '--branches', '--not', '--remotes']).split(/\r?\n/).filter(Boolean).sort()
+  assert.deepEqual([...pushed.unpushed].sort(), expectedUnpushed, 'unpushed = 本地分支可达 ∖ 远端可达')
+  assert.ok(pushed.unpushed.includes(shas.carol) && !pushed.unpushed.includes(shas.login), 'origin/main 之后的提交标记为待推送，之前的与 origin/main 本身不标记')
+  const paged = data(await log({ limit: 2, skip: 2, snapshotTips: pushed.snapshotTips }))
+  assert.equal(paged.unpushed, undefined, '翻页不重算 unpushed')
+  const narrow = data(await log({ scope: 'current', query: 'login' }))
+  assert.ok(narrow.unpushed === undefined || !narrow.unpushed.includes(shas.login), 'current 范围同样带 unpushed 且已推送的提交不在其中')
+  ok('待推送标记：无远端不标记、有远端按本地可达 ∖ 远端可达给出，翻页不重算')
+
   console.log(`\n共 ${passed} 组断言全部通过（smoke-git-log-search）`)
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })

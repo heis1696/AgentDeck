@@ -65,6 +65,15 @@
   background: var(--tok-diff-del-bg);
   color: var(--tok-diff-del-fg);
 }
+/* 待推送：未被任何远端包含的提交，淡强调底 + 描边小标签（选中/hover 底色优先） */
+.gw-commit-row.is-unpushed:not(.selected, :hover) { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.gw-commit-row.is-unpushed > .gw-mono { color: var(--accent); }
+.gw-commit-row .gw-chip-unpushed {
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
 
 /* ---------- 状态块：加载 / 空态 / 错误重试（提交历史与对比面板共用） ---------- */
 .gw-log-state {

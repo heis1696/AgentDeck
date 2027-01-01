@@ -66,6 +66,8 @@ export interface GitLogData {
   headSha: string
   /** 本次查询固定的引用 tip SHA 快照（后续翻页透传防漏项/错位） */
   snapshotTips?: string[]
+  /** 尚未被任何远端引用包含的提交（本地分支可达 ∖ 远端可达）；仅首页返回，翻页沿用 */
+  unpushed?: string[]
 }
 export interface GitCommitDetailRequest {
   dir: string
