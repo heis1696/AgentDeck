@@ -66,7 +66,8 @@
 | 文件 | 一句话职责 | 关键导出 |
 | --- | --- | --- |
 | `src/main/store.ts` | 任务存储：`userData/tasks.json` 索引 + `userData/tasks/<id>/events.jsonl` 事件流，schema 版本化迁移 | `TaskStore`、`TASK_INDEX_SCHEMA_VERSION`（smoke 消费）、`migrateTaskIndex`（smoke 消费） |
-| `src/main/event-log.ts` | 事件日志：JSONL 读写、schema 迁移、重放一致性（ReplayDivergence 检测） | `EventLog`、`migrateTaskEvent`（smoke 消费）、`UnsupportedTaskEventVersionError`（smoke 消费） |
+| `src/main/event-log.ts` | 事件日志：JSONL 读写、schema 迁移、重放一致性（ReplayDivergence 检测） | `EventLog`、`EventCountCache`（按文件身份缓存计数）、`migrateTaskEvent`（smoke 消费）、`UnsupportedTaskEventVersionError`（smoke 消费） |
+| `src/main/task-index-io.ts` | 任务索引磁盘形态：diff 正文外置与还原、旧版抹掉引用后的找回、派生快照与目录删除队列 | `TaskIndexIO`、`DerivedTaskFiles`、`derivedWorkOf`、`hydrateRawTask`（smoke 消费）、`GIT_DIFF_INLINE_LIMIT` |
 | `src/main/issue-store.ts` | Issue/Run/Comment 投影持久化（自增编号 iss_xxx） | `IssueStore` |
 | `src/main/goal-store.ts` | Goal/GoalRun/Checkpoint/Spec 快照/决策持久化（版本化索引） | `GoalStore`、`GOAL_INDEX_SCHEMA_VERSION` |
 | `src/main/meeting-store.ts` | 会议持久化（版本化索引） | `MeetingStore` |
@@ -357,7 +358,7 @@ src/main/ipc/skills -> src/main/ipc-validation, src/main/ipc/context, src/main/s
 src/main/ipc/system -> src/main/analytics, src/main/backends/zcode-config, src/main/git, src/main/ipc-validation, src/main/ipc/context, src/main/runtime
 src/main/ipc/tasks -> src/main/git, src/main/ipc-validation, src/main/ipc/context, src/main/usage, src/shared/taskflow, src/shared/types
 src/main/ipc/updates -> src/main/ipc/context, src/shared/contracts
-src/main/issue-store -> src/shared/taskflow, src/shared/types
+src/main/issue-store -> src/main/store, src/main/task-index-io, src/shared/taskflow, src/shared/types
 src/main/mcp-store -> src/main/skills, src/shared/extensions
 src/main/meeting-controller -> src/main/agent-sessions, src/main/delegate(type), src/main/meeting-context, src/main/meeting-room-{doc,flow,materials}, src/main/meeting-store, src/main/prompts/meeting, src/shared/meeting, src/shared/meeting-room
 src/main/meeting-store -> src/shared/meeting
@@ -373,7 +374,7 @@ src/main/scheduler -> src/shared/types
 src/main/settings -> src/shared/types
 src/main/sidecar -> (none)
 src/main/sidecar-runtime -> src/main/backends/{claude,codex,dsh,opencode,types,zcode}, src/main/goal-controller, src/main/goal-store, src/main/issue-store, src/main/runner, src/main/store, src/main/task-service, src/shared/types
-src/main/sidecar-server -> src/main/event-log, src/main/sidecar, src/main/sidecar-runtime, src/main/sidecar/protocol, src/shared/types
+src/main/sidecar-server -> src/main/event-log, src/main/sidecar, src/main/sidecar-runtime, src/main/sidecar/protocol, src/main/task-index-io, src/shared/types
 src/main/sidecar/index -> src/main/sidecar, src/main/sidecar-runtime, src/main/sidecar-server, src/main/sidecar/protocol
 src/main/sidecar/manager -> src/main/sidecar
 src/main/sidecar/protocol -> src/main/sidecar
@@ -381,7 +382,7 @@ src/main/sidecar/server -> src/main/sidecar-server
 src/main/skill-targets -> src/main/skills, src/shared/skills
 src/main/skills -> src/shared/skills
 src/main/sources -> src/main/config-editor, src/main/skills, src/shared/extensions
-src/main/store -> src/main/event-log, src/shared/types
+src/main/store -> src/main/event-log, src/main/task-index-io, src/shared/types
 src/main/task-finalizer -> src/main/git, src/main/store, src/main/usage, src/shared/taskflow, src/shared/types
 src/main/task-service -> src/main/issue-store, src/main/store, src/shared/types
 src/main/turn-lifecycle -> src/main/backends/types, src/shared/taskflow, src/shared/types
@@ -503,11 +504,11 @@ package.json：61 条直连脚本 + 4 条聚合（`smoke:stage6`、`smoke:stage7
 
 > 2026-10-01 增补：`smoke-hot-transaction` 直连消费 `runner.ts` 的 `TaskRunner`（`isIdle` / `sessionCount` / 任务与停机入口）和 `store.ts` 的 `TaskStore`，覆盖已完成缓存会话、追问回合与更新门禁，以及完成任务后的真实 Electron 停机重启；这些导出同样受本附录公共 API 保护规则约束。
 
-> 2026-10-01 性能回归增补：`smoke-renderer-data` 直连 `renderer/src/data-store.ts` 的 `createDeltaList`，并通过夹具渲染 `api.ts` 的 `useTasks` / `useIssues` 与 `BoardView`；`smoke-renderer-events` 直连 `hooks/taskEventsController.ts` 的 `TaskEventsController` / `TASK_EVENT_BATCH_MAX_ITEMS` 及 `Markdown.tsx` 的 `Markdown`；`smoke-store-performance` 的 esbuild stdin 入口直连 `main/store.ts` 的 `TaskStore` 与 `main/event-log.ts` 的 `EventLog`；`smoke-issue-performance` 直连 `main/issue-store.ts` 的 `IssueStore`。这些导出受本附录公共 API 保护规则约束，汇总入口为 `npm run smoke:performance`。
+> 2026-10-01 性能回归增补：`smoke-renderer-data` 直连 `renderer/src/data-store.ts` 的 `createDeltaList`，并通过夹具渲染 `api.ts` 的 `useTasks` / `useIssues` 与 `BoardView`；`smoke-renderer-events` 直连 `hooks/taskEventsController.ts` 的 `TaskEventsController` / `TASK_EVENT_BATCH_MAX_ITEMS` 及 `Markdown.tsx` 的 `Markdown`；`smoke-store-performance` 的 esbuild stdin 入口直连 `main/store.ts` 的 `TaskStore` 、`main/event-log.ts` 的 `EventLog` 与 `main/issue-store.ts` 的 `IssueStore`；`smoke-issue-performance` 直连 `main/issue-store.ts` 的 `IssueStore`。这些导出受本附录公共 API 保护规则约束，汇总入口为 `npm run smoke:performance`。
 
 > 2026-10-01 增补：`smoke-hot-updater` 直连消费 `hot/zip.ts` 的 `createZipStore` / `extractZipStore`，覆盖反斜杠路径逃逸拒绝、正常条目解压与端到端更新失败回退；这些导出同样受本附录公共 API 保护规则约束。
 
-`smoke-automation`→`automation-store`；`smoke-cli-errors`→`backends/cli-common`；`smoke-continue`→`sidecar-runtime`；`smoke-diff`→`renderer/DiffView`；`smoke-git-process`→`git/exec`,`git-ui/exec`,`git-ui/lock`,`automation-engine`；`smoke-dsh-acp(-real)`→`backends/dsh-acp`；`smoke-dsh-budget`→`runner`+`store`；`smoke-edit-meta`→`backends/edit-meta`；`smoke-event-log`→`store`+`event-log`；`smoke-execution-services`→`executor`+`retry-policy`；`smoke-extensions`→`src/main`（多文件）；`smoke-failure`→`failure`+`runner`+`store`；`smoke-file-diff`→`git`；`smoke-final-dedup`/`smoke-resume`/`smoke-zcode(-protocol)`→`backends/zcode`；`smoke-flow`/`smoke-retry`/`smoke-model`/`smoke-lifecycle`→`runner` 族（模板化多文件）；`smoke-queue-recovery`→`runner`+`store`+`persistence`+`git`（`setWorktreeOwner`+`reclaimWorktree`）+`handoff`（`reconcileStartupTasks`）；`smoke-git-errors`/`smoke-worktree-lifecycle`→`git`；`smoke-worktree-timeout`→`git`+`store`；`smoke-goal(-guards)`→`goal-controller`+`goal-store`(+`ipc-validation`)；`smoke-hot-*`→`hot/canonical`(+`hot/zip`)；`smoke-ipc-validation`→`ipc-validation`；`smoke-issue-persistence`→`issue-store`+`issue-relay`；`smoke-issues`→`issue-store`；`smoke-markdown`→`renderer/Markdown`；`smoke-migration`→`store`；`smoke-opencode-server`→`backends/opencode-server`；`smoke-opencode(-real|-cli-real)`→`backends/opencode`；`smoke-permission`→`permission-broker`；`smoke-pet-behavior`→`shared/pet`；`smoke-pet-life`→`shared/pet-life`；`smoke-pet-store`→`pet/pet-store`+`pet/packs`；`smoke-pet-brain`→`pet/pet-brain`+`pet/pet-llm`+`shared/pet-lines`；`smoke-pet-pack`→`shared/pet`+`pet/packs`（直连反校验 `scripts/pet-pack.mjs` 产物）；`smoke-retitle-cap`→`runner`+`store`；`smoke-round`→`delegate`；`smoke-runner`→`runner`+`store`；`smoke-runtime-analytics`→`analytics`+`runtime`；`smoke-sidecar`→`sidecar-server`+`sidecar`；`smoke-skills`→`skills`+`skill-targets`；`smoke-sparse-worktree`→`git`+`delegate`+`runner`+`store`；`smoke-taskflow`→`shared/taskflow`；`smoke-turn-lifecycle`→`turn-lifecycle`；`smoke-turn-model`→`renderer/hooks/turnModel`+`eventMerge`；`e2e-delegate-real`→`src/main`（端到端）。
+`smoke-automation`→`automation-store`；`smoke-cli-errors`→`backends/cli-common`；`smoke-continue`→`sidecar-runtime`；`smoke-diff`→`renderer/DiffView`；`smoke-git-process`→`git/exec`,`git-ui/exec`,`git-ui/lock`,`automation-engine`；`smoke-dsh-acp(-real)`→`backends/dsh-acp`；`smoke-dsh-budget`→`runner`+`store`；`smoke-edit-meta`→`backends/edit-meta`；`smoke-event-log`→`store`+`event-log`；`smoke-persistence`→`store`+`issue-store`+`task-service`+`persistence`+`task-index-io`；`smoke-execution-services`→`executor`+`retry-policy`；`smoke-extensions`→`src/main`（多文件）；`smoke-failure`→`failure`+`runner`+`store`；`smoke-file-diff`→`git`；`smoke-final-dedup`/`smoke-resume`/`smoke-zcode(-protocol)`→`backends/zcode`；`smoke-flow`/`smoke-retry`/`smoke-model`/`smoke-lifecycle`→`runner` 族（模板化多文件）；`smoke-queue-recovery`→`runner`+`store`+`persistence`+`git`（`setWorktreeOwner`+`reclaimWorktree`）+`handoff`（`reconcileStartupTasks`）；`smoke-git-errors`/`smoke-worktree-lifecycle`→`git`；`smoke-worktree-timeout`→`git`+`store`；`smoke-goal(-guards)`→`goal-controller`+`goal-store`(+`ipc-validation`)；`smoke-hot-*`→`hot/canonical`(+`hot/zip`)；`smoke-ipc-validation`→`ipc-validation`；`smoke-issue-persistence`→`issue-store`+`issue-relay`；`smoke-issues`→`issue-store`；`smoke-markdown`→`renderer/Markdown`；`smoke-migration`→`store`；`smoke-opencode-server`→`backends/opencode-server`；`smoke-opencode(-real|-cli-real)`→`backends/opencode`；`smoke-permission`→`permission-broker`；`smoke-pet-behavior`→`shared/pet`；`smoke-pet-life`→`shared/pet-life`；`smoke-pet-store`→`pet/pet-store`+`pet/packs`；`smoke-pet-brain`→`pet/pet-brain`+`pet/pet-llm`+`shared/pet-lines`；`smoke-pet-pack`→`shared/pet`+`pet/packs`（直连反校验 `scripts/pet-pack.mjs` 产物）；`smoke-retitle-cap`→`runner`+`store`；`smoke-round`→`delegate`；`smoke-runner`→`runner`+`store`；`smoke-runtime-analytics`→`analytics`+`runtime`；`smoke-sidecar`→`sidecar-server`+`sidecar`；`smoke-skills`→`skills`+`skill-targets`；`smoke-sparse-worktree`→`git`+`delegate`+`runner`+`store`；`smoke-taskflow`→`shared/taskflow`；`smoke-turn-lifecycle`→`turn-lifecycle`；`smoke-turn-model`→`renderer/hooks/turnModel`+`eventMerge`；`e2e-delegate-real`→`src/main`（端到端）。
 
 > 2026-09-24 增补：`src/main/issue-relay.ts` 为新增模块（Issue 评论统一中继：64KB 通道钳制 + 未送达统一降级出口），被 `smoke-issue-persistence` 直连消费；`git.ts` 新增导出 `mergeIntoManagedWorktreeDetached` / `realignCleanWorktreeToHead` / `reportCopyRelPath` / `sweepReportCopies` / `deleteReportCopies` / `resolveRepositoryRoot` 被 `smoke-delegate` 与 `smoke-worktree-ownership` 直连消费，同样受本附录公共 API 保护规则约束。
 

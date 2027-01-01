@@ -220,6 +220,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             )}
           </div>
         )}
+        {task.status === 'running' && !suspended && <span className="fx-ring" aria-hidden="true"><i /></span>}
       </article>
     )
   }

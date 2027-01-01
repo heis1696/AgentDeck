@@ -612,19 +612,33 @@ function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
   return seen
 }
 
+interface TimelineBuild {
+  events: TaskEvent[]
+  eventLength: number
+  prompt: string
+  dedupeXmlDelegates: boolean | undefined
+  hasStructuredAction: boolean
+  model: TurnTimelineModel
+  starts: number[]
+}
+
+// 按事件数组引用记住已建好的模型：缓存的事件切回来时直接复用，随数组一起回收。
+const builtTimelines = new WeakMap<TaskEvent[], TimelineBuild>()
+
 export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: TurnModelOptions): TurnTimelineModel {
   const dedupeXmlDelegates = opts?.dedupeXmlDelegates
-  const cacheRef = useRef<{
-    events: TaskEvent[]
-    eventLength: number
-    prompt: string
-    dedupeXmlDelegates: boolean | undefined
-    hasStructuredAction: boolean
-    model: TurnTimelineModel
-    starts: number[]
-  } | null>(null)
+  const cacheRef = useRef<TimelineBuild | null>(null)
 
   return useMemo(() => {
+    const remember = (build: TimelineBuild) => {
+      cacheRef.current = build
+      builtTimelines.set(build.events, build)
+    }
+    const stored = builtTimelines.get(events)
+    if (stored && stored.prompt === prompt && stored.dedupeXmlDelegates === dedupeXmlDelegates) {
+      cacheRef.current = stored
+      return stored.model
+    }
     const prev = cacheRef.current
     if (
       prev
@@ -646,7 +660,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
         }
         if (prefixIntact) {
           if (events.length === prev.eventLength) {
-            cacheRef.current = { ...prev, events }
+            remember({ ...prev, events })
             return prev.model
           }
           // 缺省 dedupeXmlDelegates 模式下若新追加事件首次出现结构化协议动作，需整表重建以对齐全量口径
@@ -692,7 +706,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
             const hasStructuredAction = prev.hasStructuredAction
               || tailTurns.some((turn) => turn.items.some((item) => item.type === 'action'))
             const model: TurnTimelineModel = { turns: mergedTurns, detachedMonitors: mergedDetached }
-            cacheRef.current = {
+            remember({
               events,
               eventLength: events.length,
               prompt,
@@ -700,7 +714,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
               hasStructuredAction,
               model,
               starts: mergedStarts
-            }
+            })
             return model
           }
         }
@@ -710,7 +724,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
     const built = buildTurnsIndexed(events, prompt, undefined, dedupeXmlDelegates)
     const model: TurnTimelineModel = { turns: annotateTurnSpans(built.turns), detachedMonitors: built.detachedMonitors }
     const hasStructuredAction = built.turns.some((turn) => turn.items.some((item) => item.type === 'action'))
-    cacheRef.current = {
+    remember({
       events,
       eventLength: events.length,
       prompt,
@@ -718,7 +732,7 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
       hasStructuredAction,
       model,
       starts: built.starts
-    }
+    })
     return model
   }, [events, prompt, dedupeXmlDelegates])
 }

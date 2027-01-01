@@ -1120,4 +1120,15 @@ for (const cut of [4, 8, 10]) {
 }
 ok(true, '[34a] incremental useTurnTimeline matches full buildTurnTimeline when a post-prefix same-span user event adds leaderCapable')
 
+// 切走再切回：同一事件数组直接复用已建好的模型，新组件实例也能在其上增量追加
+globalThis.__resetTurnModelReactStub()
+const reuseEvents = lateCapEvents.slice(0, 8)
+const builtOnce = useTurnTimeline(reuseEvents, 'x')
+useTurnTimeline([event(1, 'user', '别的任务')], 'y')
+ok(useTurnTimeline(reuseEvents, 'x') === builtOnce, '[35] cached events reuse the built timeline model after switching away')
+globalThis.__resetTurnModelReactStub()
+ok(useTurnTimeline(reuseEvents, 'x') === builtOnce, '[35] a fresh instance reuses the model too')
+assert.deepEqual(useTurnTimeline(lateCapEvents.slice(0, 10), 'x'), buildTurnTimeline(lateCapEvents.slice(0, 10), 'x'))
+ok(useTurnTimeline(reuseEvents, 'z') !== builtOnce, '[35] a different prompt rebuilds')
+
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

@@ -231,8 +231,10 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 `userData/tasks/tasks.json` 使用显式 envelope：
 
 ```json
-{ "schemaVersion": 1, "tasks": [] }
+{ "schemaVersion": 1, "gitDiffRefs": 1, "tasks": [] }
 ```
+
+超过 4KB 的 `gitDiff` 在磁盘上写成 `gitDiffRef: { sha256, bytes }`，正文存在任务目录。`gitDiffRefs` 标记写入方认得引用；缺失时按任务目录找回，规则见 `ARCHITECTURE.md` §5.1。两个字段都只存在于磁盘，IPC 与内存中的 Task 只有 `gitDiff`。
 
 启动时 `migrateTaskIndex` 只接受未版本化数组（版本 0）或已声明版本；旧 `mode`/`squad` 字段仅在版本 0 迁移为 `integration`，坏记录会被过滤，未来版本会明确拒绝。迁移通过临时文件 + rename 写回，并可重复执行而不重新生成时间戳。
 
@@ -467,6 +469,7 @@ interface SkillTarget { id; label; dir; hint }
 ```
 tasks/tasks.json                 # 任务索引（原子写：tmp+rename）
 tasks/<taskId>/task.json         # 单任务快照
+tasks/<taskId>/git-diff-<sha256>.patch  # 超过 4KB 的 gitDiff 正文，随任务目录删除
 tasks/<taskId>/events.jsonl      # 执行日志流
 issues/index.json                # Issue/Run/Comment/Notification
 goals/index.json                 # Goal/GoalRun/GoalCheckpoint

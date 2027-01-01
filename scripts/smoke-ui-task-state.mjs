@@ -1220,6 +1220,8 @@ section('输入框自适应高度：切视图回来（重挂载）按草稿重�
     disconnect() { this.disconnected = true }
   }
   const observerOf = (node) => created.findLast((item) => item.target === node) ?? null
+  // 真实 ResizeObserver 的回调必带 entry，且 observe 后先报一次初始宽度
+  const resizeTo = (observer, width) => observer?.callback([{ target: observer.target, contentRect: { width }, contentBoxSize: [{ inlineSize: width }] }], observer)
   const contentHeight = (lines) => 44 + 20 * (lines - 1) * wrapFactor
 
   await mount()
@@ -1230,12 +1232,12 @@ section('输入框自适应高度：切视图回来（重挂载）按草稿重�
   wrapFactor = 2 // 同样的草稿在变窄后的容器里要占更多行（抽屉打开 / 分栏拖宽）
   const followObserver = observerOf(follow)
   ok(!!followObserver, '追问框挂了 ResizeObserver 盯宽度')
-  follow.getBoundingClientRect = () => ({ width: 520 }) // 挂载时量到的宽度是 0：这次回调代表"宽度变了"
-  await act(async () => { followObserver?.callback([], followObserver); await sleep(10) })
+  await act(async () => { resizeTo(followObserver, 400); await sleep(10) }) // 首次回调只记下挂载时的宽度
+  await act(async () => { resizeTo(followObserver, 520); await sleep(10) })
   ok(follow.style.height === `${contentHeight(3)}px`, '追问框：宽度变化后按新的折行重新测量')
   const settled = follow.style.height
   wrapFactor = 1
-  await act(async () => { followObserver?.callback([], followObserver); await sleep(10) })
+  await act(async () => { resizeTo(followObserver, 520); await sleep(10) })
   ok(follow.style.height === settled, '宽度没变的回调（高度自身变化引起）不重量：不自激、不抖动')
   await act(async () => { ui.navigate('board'); await sleep(20) })
   await openTask('taskA')

@@ -565,18 +565,24 @@ if (process.argv.includes('--serve')) {
         ui.navigate('board')
       })
       await calmPage.locator('.board-card.fx-running').first().waitFor()
-      const fullEffects = await calmPage.locator('.board-card.fx-running').first().evaluate((el) => ({
-        effects: document.documentElement.dataset.effects,
-        animation: getComputedStyle(el, '::after').animationName
-      }))
-      check(fullEffects.effects === 'full' && fullEffects.animation !== 'none', 'With effects enabled the running card animates its signature glow', fullEffects)
+      // 动效开启时描边画在独立图层（合成器旋转 / 平移）；静止时回到卡片自己的 ::after
+      const readGlow = () => calmPage.locator('.board-card.fx-running').first().evaluate((el) => {
+        const ring = el.querySelector('.fx-ring')
+        const after = getComputedStyle(el, '::after')
+        return {
+          effects: document.documentElement.dataset.effects,
+          ring: ring ? getComputedStyle(ring).display : null,
+          layer: ring ? getComputedStyle(ring.firstElementChild).animationName : null,
+          after: after.content,
+          afterAnimation: after.animationName
+        }
+      })
+      const fullEffects = await readGlow()
+      check(fullEffects.effects === 'full' && fullEffects.ring === 'block' && fullEffects.layer.startsWith('fx-ring-') && fullEffects.after === 'none', 'With effects enabled the running card animates its signature glow', fullEffects)
       await calmPage.evaluate(async () => { await window.agentdeck.settings.set({ calmEffects: true }) })
       await calmPage.waitForTimeout(200)
-      const calm = await calmPage.locator('.board-card.fx-running').first().evaluate((el) => ({
-        effects: document.documentElement.dataset.effects,
-        animation: getComputedStyle(el, '::after').animationName
-      }))
-      check(calm.effects === 'calm' && calm.animation === 'none', 'Calm effects stop the running-card animation', calm)
+      const calm = await readGlow()
+      check(calm.effects === 'calm' && calm.ring === 'none' && calm.after !== 'none' && calm.afterAnimation === 'none', 'Calm effects stop the running-card animation', calm)
       check(calmErrors.length === 0, 'Calm-effects page raises no page errors', { errors: calmErrors })
     } finally {
       await calmPage.close()

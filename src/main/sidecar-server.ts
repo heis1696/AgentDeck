@@ -13,6 +13,7 @@ import type { ExecutionOwner, TaskEvent, TaskStatus } from '../shared/types'
 import type { TaskExpectation } from './store'
 import { SidecarRuntime } from './sidecar-runtime'
 import { jsonObject } from './backends/cli-common'
+import { hydrateRawTask } from './task-index-io'
 
 type JsonRecord = Record<string, unknown>
 /** 外部建单入口不接受内部身份字段：`officeAgentId`、`council` 及 P-1 调度身份/派单账字段均由
@@ -136,7 +137,10 @@ function durableState(userDataDir: string) {
   const specDecisions = Array.isArray(goalDocument.specDecisions) ? goalDocument.specDecisions : []
   const specApprovals = Array.isArray(goalDocument.specApprovals) ? goalDocument.specApprovals : []
   const goalEvents = sharedEventLog(path.join(userDataDir, 'goals', 'events.jsonl')).read()
+  // state.sync 的 tasks 由运行时文档覆盖，只有 orphanRuns 直接对外。健康检查也走这里，
+  // 因此只还原运行中任务的 diff 正文，不为每次探活读全部文件。
   const orphanRuns = tasks.filter((task) => jsonObject(task).status === 'running')
+    .map((task) => hydrateRawTask(path.join(userDataDir, 'tasks'), task))
   return { tasks, issues, runs, comments, goals, checkpoints, specSnapshots, specDecisions, specApprovals, goalEvents, orphanRuns }
 }
 

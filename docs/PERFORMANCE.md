@@ -14,6 +14,22 @@
 
 以上数字来自临时数据和假桥驱动的自动化回归，不代表真实 Electron 会话的帧率或总耗时提升比例。Issue 投影样本单次约 32ms，随机器和数据形态变化，不以固定耗时作为测试门槛。
 
+## 真实规模实测（2027-01）
+
+数据为 735 个任务、`tasks.json` 48MB、`issues/index.json` 14MB，在真实 Electron 里测量。改后为四遍的范围，同机有其他负载，只作量级参考。
+
+| 场景 | 改前 | 改后 |
+| --- | --- | --- |
+| 落盘时打字，按键到绘制 p95 | 约 600ms | 24–66ms |
+| 切回 Issue，首个内容 p50 | 约 106ms | 25–51ms |
+| 首次从看板打开 Issue，首个内容 p50 | 约 128ms | 86–131ms |
+
+- **打字卡顿的主因是主进程同步落盘**，不是输入框。主进程被占住时键盘事件到不了渲染进程，渲染侧也看不到 longtask。存储规则见 `ARCHITECTURE.md` §5.1。
+- **常驻动画只动 `transform` / `opacity`**。改 `background-position` 或自定义属性会让主线程逐帧工作，改成 `steps()` 也降不下来；视口外的合成动画同样会退回主线程。
+- **Windows 上比较动画 CPU 要用周期计数**（`QueryProcessCycleTime`），`Get-Process` 按时钟中断记账，同一负载能读出 7–51%。
+
+复测：`npm run build` 后运行 `node scripts/perf-runtime.mjs --scale real --compare <基线.json>`。加 `--migrated` 表示数据已迁移，`--only typing|switch|animation|restore|layout` 可单跑一项。
+
 ## 保留的安全边界
 
 - 每次主进程事务仍在共享存储锁内读取最新索引，不使用无失效的跨请求任务缓存。

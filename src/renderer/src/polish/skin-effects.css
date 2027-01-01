@@ -1,6 +1,7 @@
 /* ============================================================
    主题视效层：环境光与「运行中」签名动效的唯一出处
    - 环境光只动 transform，不用 blur / backdrop-filter
+   - 常驻动效优先只动 transform / opacity（合成器执行），不让主线程逐帧工作；别用 clip-path 动画
    - .fx-running 挂在正在执行的卡片/面板上：全站只有运行态会动
    - 根元素 data-effects='calm'（设置 · 减少视效）或系统减少动态时静止
    ============================================================ */
@@ -25,50 +26,85 @@ html[data-skin='aurora'] .main > :is(.page-surface, .psh-page, .tasks-column, .s
   to { transform: translate3d(6%, 5%, 0) scale(1.1); }
 }
 
-/* ---- 运行中签名：流光描边 ---- */
-@property --fx-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+/* ---- 运行中签名：流光描边 ----
+   使用者须在 .fx-running 里放 <span class="fx-ring" aria-hidden="true"><i /></span>：
+   动效画在这层上由合成器旋转 / 平移；::after 只用于下方的静态状态 */
 .fx-running { position: relative; }
 .fx-running::after {
-  content: '';
+  content: none;
   position: absolute;
   inset: -1px;
   padding: 1.5px;
   border-radius: inherit;
   pointer-events: none;
-  background: conic-gradient(
-    from var(--fx-angle),
-    transparent 0 48%,
-    color-mix(in srgb, var(--status-running) 55%, transparent) 64%,
-    var(--status-running) 76%,
-    var(--accent) 92%,
-    transparent
-  );
   mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
-  animation: fx-orbit 3s linear infinite;
 }
-@keyframes fx-orbit { to { --fx-angle: 360deg; } }
-
-/* 甲板：底边行进信号条 */
+/* 甲板：底边信号条 */
 html[data-skin='deck'] .fx-running::after {
   inset: auto 0 0;
   height: 3px;
   padding: 0;
   mask: none;
   border-radius: 0;
-  background: repeating-linear-gradient(90deg, var(--status-running) 0 10px, transparent 10px 16px);
-  animation: fx-march 1s linear infinite;
 }
-@keyframes fx-march { to { background-position: 16px 0; } }
+
+.fx-ring {
+  position: absolute;
+  inset: -1px;
+  padding: 1.5px;
+  overflow: clip;
+  border-radius: inherit;
+  pointer-events: none;
+  container-type: size;
+  /* 滚出视口时不跑动画（视口外上不了合成器，会占主线程） */
+  content-visibility: auto;
+  mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
+}
+/* 边长盖过宿主对角线的正方形绕中心旋转，等价于圆锥渐变的起始角在转 */
+.fx-ring > i {
+  position: absolute;
+  top: calc(50% - 75cqmax);
+  left: calc(50% - 75cqmax);
+  width: 150cqmax;
+  height: 150cqmax;
+  background: conic-gradient(
+    transparent 0 48%,
+    color-mix(in srgb, var(--status-running) 55%, transparent) 64%,
+    var(--status-running) 76%,
+    var(--accent) 92%,
+    transparent
+  );
+  animation: fx-ring-spin 3s linear infinite;
+}
+@keyframes fx-ring-spin { to { transform: rotate(360deg); } }
+html[data-skin='deck'] .fx-ring {
+  inset: auto 0 0;
+  height: 3px;
+  padding: 0;
+  mask: none;
+  border-radius: 0;
+}
+html[data-skin='deck'] .fx-ring > i {
+  inset: 0 0 0 -16px;
+  width: auto;
+  height: auto;
+  background: repeating-linear-gradient(90deg, var(--status-running) 0 10px, transparent 10px 16px);
+  animation: fx-ring-march 1s linear infinite;
+}
+@keyframes fx-ring-march { to { transform: translateX(16px); } }
 
 /* 墨纸 / 减少视效 / 系统减少动态：静态描边，状态仍然可辨 */
 html[data-skin='ink'] .fx-running::after,
 html[data-effects='calm'] .fx-running::after {
+  content: '';
   background: var(--status-running);
-  animation: none;
 }
+html[data-skin='ink'] .fx-ring,
+html[data-effects='calm'] .fx-ring { display: none; }
 html[data-effects='calm'] main.main::before { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  html:root .fx-running::after { background: var(--status-running); animation: none; }
+  html:root .fx-running::after { content: ''; background: var(--status-running); }
+  html:root .fx-ring { display: none; }
   html[data-skin='aurora'] main.main::before { animation: none; }
 }
 

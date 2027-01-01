@@ -94,18 +94,28 @@ for (const target of faultTargets) {
     fs.fsyncSync = realSync
   }
   const deadline = Date.now() + 3000
-  while (JSON.parse(fs.readFileSync(retrySnapshot, 'utf8')).eventCount !== count && Date.now() < deadline) {
+  // flush publishes the snapshot before the index, so wait for both files.
+  const persisted = () => JSON.parse(fs.readFileSync(retrySnapshot, 'utf8')).eventCount === count
+    && JSON.parse(fs.readFileSync(retryIndex, 'utf8')).tasks[0].eventCount === count
+  while (!persisted() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   assert.equal(JSON.parse(fs.readFileSync(retryIndex, 'utf8')).tasks[0].eventCount, count, `${target}: retry persists the index`)
   assert.equal(JSON.parse(fs.readFileSync(retrySnapshot, 'utf8')).eventCount, count, `${target}: explicit flush failure retains its automatic retry`)
 }
 
-// The second index replacement acknowledges a completed snapshot. Failure
-// here must retain the durable queue even after the memory queue was cleared.
+// A committed update leaves its snapshot registered on disk until the next index
+// write. When the explicit flush that clears it fails, the durable queue must
+// survive even though the memory queue is already empty.
 retryStore.appendEvent(retryTask.id, { ts: Date.now(), kind: 'status', text: 'ack retry' })
 let indexReplacements = 0
 try {
+  fs.renameSync = (from, to) => {
+    if (to === retryIndex) indexReplacements++
+    return realRename(from, to)
+  }
+  retryStore.update(retryTask.id, { title: 'ack retry' })
+  assert.equal(indexReplacements, 1, 'one update publishes the index once')
   fs.renameSync = (from, to) => {
     if (to === retryIndex && ++indexReplacements === 2) throw injectedError()
     return realRename(from, to)
@@ -132,7 +142,8 @@ try {
     return realRename(from, to)
   }
   retryStore.appendEvent(retryTask.id, { ts: Date.now(), kind: 'status', text: 'background retry' })
-  const deadline = Date.now() + 3000
+  // Event-only index writes are merged for 5s; leave room for two retries after that.
+  const deadline = Date.now() + 10000
   while (JSON.parse(fs.readFileSync(retryIndex, 'utf8')).tasks[0].eventCount !== faultTargets.length + 2 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20))
   }

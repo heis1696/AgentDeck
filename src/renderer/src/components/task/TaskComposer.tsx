@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { ArrowUp, AtSign, Check, Clock, Copy, FolderOpen, GitFork, Slash, Zap } from 'lucide-react'
 import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../../../shared/types'
 import type { RelayMode } from '../../../../shared/relay-progress'
 import type { AgentInfo, SendFollowUpNowInput } from '../../../../shared/contracts'
@@ -27,8 +26,8 @@ import {
   wrapSkillDirective,
   type LocalCommandKey
 } from './SkillMenu'
+import { ComposerActions, ComposerTools, ComposerWorkdirBar } from './ComposerControls'
 import { PendingFollowUpTray } from './PendingFollowUpTray'
-import { ContextWindowTrigger } from './ContextWindowMonitor'
 import { ComposerPredictionPolicy, useComposerPredictionPolicy, type RemotePredictionMode } from './ComposerPredictionPolicy'
 
 export interface TaskComposerProps {
@@ -529,24 +528,35 @@ function TaskComposerInput({
     if (!res.ok) ui.toast.error(`清空失败：${res.error ?? '未知错误'}`)
   }, [rootId])
 
-  // 当前工作区只读条：显示实际发送目标（rootWorkdir），可选中、悬浮看全、一键复制带反馈
-  const [workdirCopied, setWorkdirCopied] = useState(false)
-  const copyWorkdir = () => {
-    const target = rootWorkdir.trim()
-    if (!target) return
-    const clipboard = navigator.clipboard
-    if (!clipboard) {
-      ui.toast.error('复制失败，请手动选中路径复制')
-      return
-    }
-    void clipboard.writeText(target).then(() => {
-      setWorkdirCopied(true)
-      ui.toast.success('已复制工作区路径')
-      window.setTimeout(() => setWorkdirCopied(false), 1400)
-    }).catch(() => {
-      ui.toast.error('复制失败，请手动选中路径复制')
-    })
-  }
+  // —— 按键路径减负：与文本无关的区域拆成 memo 子组件（ComposerControls），回调经 latest-ref 保持
+  // 稳定引用，子组件只在自身 props（多为空/非空翻转）变化时才重渲染 ——
+  const running = rootStatus === 'running'
+  const queued = rootStatus === 'queued'
+  const hasText = prompt.trim() !== ''
+  const fnsRef = useRef<{
+    sendFollowUp: (relay?: boolean) => Promise<void>
+    enqueuePending: (relay?: boolean) => Promise<void>
+    sendNow: () => Promise<void>
+    toggleFiles: () => void
+    toggleSkills: () => void
+  } | null>(null)
+  fnsRef.current = { sendFollowUp, enqueuePending, sendNow, toggleFiles, toggleSkills }
+  const onSend = useCallback((relay: boolean) => { void fnsRef.current!.sendFollowUp(relay) }, [])
+  const onQueue = useCallback(() => { void fnsRef.current!.enqueuePending() }, [])
+  const onSendNow = useCallback(() => { void fnsRef.current!.sendNow() }, [])
+  const onToggleFiles = useCallback(() => { fnsRef.current!.toggleFiles() }, [])
+  const onToggleSkills = useCallback(() => { fnsRef.current!.toggleSkills() }, [])
+  const contextTrigger = useMemo(() => ({
+    contextUsage: rootContextUsage,
+    cumulativeUsage: rootUsage,
+    backend: rootBackend,
+    status: rootStatus,
+    hasSession: Boolean(rootSessionId),
+    hasHandoff: rootHasHandoff,
+    compacting,
+    onCompact: onCompactSession,
+    onRelay: onRelayFromContext
+  }), [rootContextUsage, rootUsage, rootBackend, rootStatus, rootSessionId, rootHasHandoff, compacting, onCompactSession, onRelayFromContext])
 
   function toggleFiles() {
     if (composing.current) return
@@ -700,6 +710,7 @@ function TaskComposerInput({
           />
         )}
         <div className={`followup-row${rootStatus === 'running' ? ' fx-running' : ''}`}>
+          {running && <span className="fx-ring" aria-hidden="true"><i /></span>}
           {policyApi && remotePolicyMode && <ComposerPredictionPolicy controls={predictionPolicy} mode={remotePolicyMode} pending={prediction.pending} />}
           <textarea
             ref={composerRef}
@@ -752,105 +763,26 @@ function TaskComposerInput({
             </div>
           )}
           <div className="wb-compose-bar">
-            <div className="chat-composer-tools" role="group" aria-label="输入工具">
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={toggleFiles}
-                disabled={!rootWorkdir.trim()}
-                title={rootWorkdir.trim() ? '插入工作区文件引用' : '此任务未分配工作区，无法引用本地文件'}
-                aria-haspopup="listbox"
-                aria-expanded={fileMenu.open}
-                aria-controls={fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined}
-              >
-                <AtSign size={13} aria-hidden="true" /> 文件
-              </button>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={toggleSkills}
-                title="选择技能或命令"
-                aria-haspopup="listbox"
-                aria-expanded={skillOpen}
-                aria-controls={skillOpen ? SKILL_MENU_LISTBOX_ID : undefined}
-              >
-                <Slash size={13} aria-hidden="true" /> 技能
-              </button>
-            </div>
-            <div className="followup-actions" role="group" aria-label="上下文、分叉和发送">
-              <ContextWindowTrigger
-                contextUsage={rootContextUsage}
-                cumulativeUsage={rootUsage}
-                backend={rootBackend}
-                status={rootStatus}
-                hasSession={Boolean(rootSessionId)}
-                hasHandoff={rootHasHandoff}
-                compacting={compacting}
-                onCompact={onCompactSession}
-                onRelay={onRelayFromContext}
-              />
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={onOpenFork}
-                title="从当前会话横向分叉出一个独立的新 Issue"
-              >
-                <GitFork size={13} aria-hidden="true" /> Fork
-              </button>
-              {rootStatus === 'running' || rootStatus === 'queued' ? (
-                <>
-                  {rootStatus === 'running' && (
-                    <button
-                      type="button"
-                      className="btn followup-immediate"
-                      disabled={busy || !prompt.trim() || !immediateGate.ok}
-                      onClick={() => { void sendNow() }}
-                      title={
-                        busy
-                          ? '操作进行中，请稍候'
-                          : immediateGate.ok
-                            ? '中断当前回合并立即发送输入框里的追问'
-                            : immediateGate.reason
-                      }
-                    >
-                      <Zap size={13} aria-hidden="true" />
-                      <span>停止并发送</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn primary followup-send"
-                    disabled={busy || !prompt.trim()}
-                    onClick={() => { void enqueuePending() }}
-                    title="加入待发送队列，当前回合完成后自动发出"
-                  >
-                    <Clock size={13} aria-hidden="true" />
-                    <span>完成后发送</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={busy || !prompt.trim()}
-                    onClick={() => { void sendFollowUp(true) }}
-                    title="带上下文接力到新阶段任务"
-                  >
-                    接力下一阶段
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary followup-send"
-                    disabled={busy || !prompt.trim()}
-                    onClick={() => { void sendFollowUp(false) }}
-                  >
-                    <ArrowUp size={13} aria-hidden="true" />
-                    <span>发送</span>
-                  </button>
-                </>
-              )}
-            </div>
+            <ComposerTools
+              canUseFiles={Boolean(rootWorkdir.trim())}
+              fileMenuOpen={fileMenu.open}
+              skillOpen={skillOpen}
+              onToggleFiles={onToggleFiles}
+              onToggleSkills={onToggleSkills}
+            />
+            <ComposerActions
+              running={running}
+              queued={queued}
+              busy={busy}
+              hasText={hasText}
+              gateOk={immediateGate.ok}
+              gateReason={immediateGate.reason}
+              contextTrigger={contextTrigger}
+              onFork={onOpenFork}
+              onSend={onSend}
+              onQueue={onQueue}
+              onSendNow={onSendNow}
+            />
           </div>
         </div>
         <div className="followup-hint" id={helpId}>
@@ -864,30 +796,7 @@ function TaskComposerInput({
             <span><kbd>Enter</kbd> {rootStatus === 'queued' ? '加入待发送' : '发送'}</span>
           )}
           <span className="composer-newline-tip"><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
-          <div className="composer-workdir-bar" role="group" aria-label="当前工作区（实际发送目标）">
-            <FolderOpen size={12} aria-hidden="true" />
-            <span
-              className={`composer-workdir-path mono${rootWorkdir.trim() ? '' : ' is-empty'}`}
-              title={rootWorkdir.trim() || '此任务未分配工作区，无法引用或复制路径'}
-              tabIndex={rootWorkdir.trim() ? 0 : undefined}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') copyWorkdir()
-              }}
-            >
-              {rootWorkdir.trim() || '未分配工作区'}
-            </span>
-            <button
-              type="button"
-              className="composer-workdir-copy"
-              disabled={!rootWorkdir.trim()}
-              aria-label={workdirCopied ? '已复制工作区路径' : '复制工作区路径'}
-              title={rootWorkdir.trim() ? '复制工作区路径' : '此任务未分配工作区'}
-              onClick={copyWorkdir}
-            >
-              {workdirCopied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-              {workdirCopied && <span role="status">已复制</span>}
-            </button>
-          </div>
+          <ComposerWorkdirBar rootWorkdir={rootWorkdir} />
         </div>
       </div>
     </footer>

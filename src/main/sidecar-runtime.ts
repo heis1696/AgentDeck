@@ -224,7 +224,6 @@ export class SidecarRuntime {
   async close() {
     await this.runner.shutdown()
     try { this.backgroundTaskStore.dispose() } catch {}
-    this.store.flush()
-    this.issueStore.close()
+    try { this.store.flush() } finally { this.issueStore.close() }
   }
 }

@@ -576,3 +576,38 @@ export class EventLog {
       : this.read(typeof afterSeq === 'number' ? afterSeq : 0, limit)
   }
 }
+
+/** 按文件身份缓存的事件数。身份未变就不打开日志，只留两个标量，不持有事件内容。 */
+export class EventCountCache {
+  private readonly entries = new Map<string, { identity: string; count: number }>()
+
+  /** 先取身份再计数：期间若有追加，记下的是旧身份，下次会重新核对。 */
+  count(file: string, open: () => EventLog): number {
+    let identity: string
+    let size: bigint
+    try {
+      const stat = fs.statSync(file, { bigint: true })
+      identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+      size = stat.size
+    } catch (error) {
+      this.entries.delete(file)
+      // 没有日志就是零条，不必为它占用一个日志实例
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+      return open().count()
+    }
+    const known = this.entries.get(file)
+    if (known?.identity === identity) return known.count
+    const count = open().count()
+    // 非空文件数出零条，可能只是这次没读成，不缓存
+    if (count || !size) this.entries.set(file, { identity, count })
+    else this.entries.delete(file)
+    return count
+  }
+
+  /** 只留仍在册的日志，对端删掉的任务不再占位 */
+  retain(files: ReadonlySet<string>): void {
+    for (const file of this.entries.keys()) if (!files.has(file)) this.entries.delete(file)
+  }
+
+  forget(file: string): void { this.entries.delete(file) }
+}

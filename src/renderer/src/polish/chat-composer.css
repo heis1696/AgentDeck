@@ -355,7 +355,8 @@
   box-shadow: var(--composer-shadow), 0 0 16px color-mix(in srgb, var(--status-running) 16%, transparent);
 }
 /* 甲板主题的底部信号条避开圆角 */
-html[data-skin='deck'] .chat-composer .followup-row.fx-running::after { inset: auto var(--radius-bubble) 0; }
+html[data-skin='deck'] .chat-composer .followup-row.fx-running::after,
+html[data-skin='deck'] .chat-composer .followup-row > .fx-ring { inset: auto var(--radius-bubble) 0; }
 /* 不设 display：窄容器下 .is-live 需保持可隐藏 */
 .wb-stage-compose.is-running .followup-hint .is-live::before {
   content: '';

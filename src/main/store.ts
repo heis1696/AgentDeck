@@ -32,10 +32,11 @@ import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { isWorktreeLockedForDelete, worktreePathKey } from './git'
 import { archiveChanges, normalizeRelayFields, persistRelayArchive, readRelayArchive, type RelayArchive } from './relay-archive'
-import { EventLog } from './event-log'
+import { EventCountCache, EventLog } from './event-log'
 import { normalizePendingFollowUps } from './pending-follow-up'
 import { normalizeFeedbackDelivery } from '../shared/feedback-delivery'
 import { taskReportVersion } from './execution/feedback-journal'
+import { DerivedTaskFiles, TaskIndexIO, derivedWorkOf, type DetachedGitDiffs } from './task-index-io'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
 
 /** Version of the task index envelope, independent from per-task snapshots. */
@@ -49,7 +50,14 @@ export interface TaskIndexDocument {
   pendingIssueProjections?: Task[]
   pendingTaskSnapshots?: string[]
   pendingTaskDeletes?: string[]
+  /** 仅内存：有引用但没有正文的 diff。落盘时由 TaskIndexIO 写回 gitDiffRef，不作为字段序列化。 */
+  detachedGitDiffs?: DetachedGitDiffs
 }
+
+/** 派生文件重试与启动修复的合并窗口 */
+const DERIVED_FLUSH_MS = 250
+/** 纯事件追加只推进 eventCount，JSONL 才是权威，索引可以晚些合并落盘 */
+const EVENT_FLUSH_MS = 5000
 
 type LegacyTask = Partial<Task> & {
   mode?: string
@@ -455,6 +463,15 @@ export function migrateTaskIndex(raw: unknown, now = Date.now(), options: { reco
   }
 }
 
+/** TaskStore 与 IssueStore 共用的索引读取口。索引不存在时没有 document。 */
+export function readTaskIndex(io: TaskIndexIO, loadDiffs: boolean, trustedOfficeAgentIds?: ReadonlySet<string>): { identity?: string; document?: TaskIndexDocument } {
+  const { raw, detached, identity } = io.read(loadDiffs)
+  if (raw === undefined) return { identity }
+  const document = migrateTaskIndex(raw, Date.now(), { recoverRunning: false, trustedOfficeAgentIds })
+  if (detached.size) document.detachedGitDiffs = detached
+  return { identity, document }
+}
+
 export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'backend'> & Partial<Pick<Task,
   'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'continuousRelay' | 'relayMode' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
@@ -538,12 +555,19 @@ export class TaskStore {
   /** 办公室旧单迁移的可信来源（userDataDir/agents.json 注册名册），构造时读取一次 */
   private readonly trustedOfficeAgentIds: ReadonlySet<string>
   private logs = new Map<string, EventLog>()
-  private pendingSnapshots = new Set<string>()
-  private pendingDeletes = new Set<string>()
+  private readonly eventCounts = new EventCountCache()
+  private readonly derived = new DerivedTaskFiles((id) => this.taskDir(id))
   private pendingGitReleases = new Map<string, GitOperationClaim>()
   private indexTimer: NodeJS.Timeout | undefined
+  private indexTimerDueAt = 0
   private indexDirty = false
-  private flushRetryDelayMs = 250
+  /** 磁盘索引里登记的派生待办。做完后不单独重写索引，随下一次写入或显式 flush 清掉；
+   *  期间被重启或其他进程读到，只会重复生成同样的快照或删除已不存在的目录。 */
+  private durableWork = ''
+  /** 显式 flush 失败后，后台重试也要把回执写完 */
+  private retryAcknowledgement = false
+  private flushRetryDelayMs = DERIVED_FLUSH_MS
+  private readonly indexIO: TaskIndexIO
   private restartInterrupted: Task[] = []
   /** 水合缓存（框架层读路径）：内存权威文档 + 磁盘身份失效。索引经原子写发布
    *  （tmp+rename，inode 必变），另一进程（sidecar）落盘即改身份、下次读自然重载；
@@ -556,14 +580,14 @@ export class TaskStore {
   constructor(userDataDir: string, options: { recoverRunning?: boolean } = {}) {
     this.userDataDir = userDataDir
     this.dir = path.join(userDataDir, 'tasks')
+    this.indexIO = new TaskIndexIO(this.dir)
     this.trustedOfficeAgentIds = readTrustedOfficeAgentIds(userDataDir)
     const document = this.readDocument()
     this.recoverPendingEventBatches(document.tasks)
-    if (document.pendingTaskSnapshots?.length || document.pendingTaskDeletes?.length) this.scheduleFlush()
+    // 启动时发现上次退出没收尾的计数或派生文件，尽快修复，不等事件合并窗口
+    if (this.indexDirty || derivedWorkOf(document)) this.scheduleFlush()
     if (options.recoverRunning === true) this.restartInterrupted = this.recoverDeadRuns('failed')
   }
-
-  private indexFile() { return path.join(this.dir, 'tasks.json') }
 
   private taskDir(id: string) {
     if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) throw new Error('Invalid task id')
@@ -585,6 +609,22 @@ export class TaskStore {
     return cwd
   }
 
+  private eventFile(id: string) { return path.join(this.taskDir(id), 'events.jsonl') }
+
+  /** JSONL is authoritative for events, including an append followed by process
+   *  exit before the delayed index/snapshot flush could run. */
+  private reconcileCount(task: Task) {
+    const count = this.eventCounts.count(this.eventFile(task.id), () => this.eventLog(task.id))
+    if (task.eventCount !== count) this.noteCount(task, count)
+  }
+
+  private noteCount(task: Task, count: number) {
+    task.eventCount = count
+    this.derived.snapshots.add(task.id)
+    this.indexDirty = true
+    this.scheduleFlush(EVENT_FLUSH_MS)
+  }
+
   private eventLog(id: string) {
     let log = this.logs.get(id)
     if (log) {
@@ -594,13 +634,13 @@ export class TaskStore {
     }
     if (this.logs.size >= 32) {
       for (const candidate of this.logs.keys()) {
-        if (!this.pendingSnapshots.has(candidate)) {
+        if (!this.derived.snapshots.has(candidate)) {
           this.logs.delete(candidate)
           break
         }
       }
     }
-    log = new EventLog(path.join(this.taskDir(id), 'events.jsonl'))
+    log = new EventLog(this.eventFile(id))
     this.logs.set(id, log)
     return log
   }
@@ -671,22 +711,8 @@ export class TaskStore {
     }
   }
 
-  /** 索引文件磁盘身份：dev:ino:size:mtimeMs 复合键。原子写必换 inode，原地改写也被
-   *  size/mtime 兜住；stat 不可读视为已变（朝安全方向失效）。前提是 NTFS 级别的
-   *  inode/mtime 粒度——FAT/exFAT（ino 恒 0、mtime 2s 粒度）上同尺寸写入有理论撞键，
-   *  表现为一读陈旧缓存后自愈；userDataDir 常规在 %APPDATA%（NTFS），仅显式指到
-   *  外来卷（AGENTDECK_USER_DATA_DIR → U 盘/网络盘）才可能触发。 */
-  private indexIdentity(): string | undefined {
-    try {
-      const stat = fs.statSync(this.indexFile(), { bigint: true })
-      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`
-    } catch {
-      return undefined
-    }
-  }
-
   private readDocument(deriveCounts: boolean | string = true): TaskIndexDocument {
-    const identity = this.indexIdentity()
+    const identity = this.indexIO.identity()
     if (this.cachedDocument && identity !== undefined && identity === this.cachedIndexIdentity) {
       // 缓存文档在装载时已派生 eventCount，本进程内由 append/truncate 增量维护；
       // 他进程的计数漂移随其索引落盘改身份，下次读全量重载时修正。
@@ -694,35 +720,22 @@ export class TaskStore {
       // 一次 stat 的代价换回单任务新鲜度；全量 sweep 只留给真正的重载路径。
       if (typeof deriveCounts === 'string') {
         const task = this.cachedById.get(deriveCounts)
-        if (task) {
-          const count = this.eventLog(task.id).count()
-          if (task.eventCount !== count) {
-            task.eventCount = count
-            this.pendingSnapshots.add(task.id)
-            this.indexDirty = true
-            this.scheduleFlush()
-          }
-        }
+        if (task) this.reconcileCount(task)
       }
       return this.cachedDocument
     }
-    const raw = readJsonFile<unknown>(this.indexFile(), undefined)
-    const document = raw === undefined ? { schemaVersion: TASK_INDEX_SCHEMA_VERSION, tasks: [] } : migrateTaskIndex(raw, Date.now(), { recoverRunning: false, trustedOfficeAgentIds: this.trustedOfficeAgentIds })
-    if (deriveCounts) for (const task of document.tasks) {
-      if (typeof deriveCounts === 'string' && task.id !== deriveCounts) continue
-      const count = this.eventLog(task.id).count()
-      if (task.eventCount !== count) {
-        task.eventCount = count
-        this.pendingSnapshots.add(task.id)
-        this.indexDirty = true
-        // JSONL is authoritative for events, including an append followed by
-        // process exit before the delayed index/snapshot flush could run.
-        this.scheduleFlush()
-      }
+    const loaded = readTaskIndex(this.indexIO, true, this.trustedOfficeAgentIds)
+    const document: TaskIndexDocument = loaded.document ?? { schemaVersion: TASK_INDEX_SCHEMA_VERSION, tasks: [] }
+    for (const task of document.tasks) {
+      // 本进程尚未落盘的计数不能被对端的旧索引盖掉，已打开的日志一并对账
+      if (deriveCounts !== true && task.id !== deriveCounts && !this.derived.snapshots.has(task.id) && !this.logs.has(task.id)) continue
+      this.reconcileCount(task)
     }
     this.cachedDocument = document
     this.cachedById = new Map(document.tasks.map((task) => [task.id, task]))
-    this.cachedIndexIdentity = identity
+    this.cachedIndexIdentity = loaded.identity
+    this.eventCounts.retain(new Set(document.tasks.map((task) => this.eventFile(task.id))))
+    this.durableWork = derivedWorkOf(document)
     return document
   }
 
@@ -735,69 +748,38 @@ export class TaskStore {
       ...(base.deletedDedupeKeys ? { deletedDedupeKeys: base.deletedDedupeKeys.slice() } : {}),
       ...(base.pendingIssueProjections ? { pendingIssueProjections: base.pendingIssueProjections.slice() } : {}),
       ...(base.pendingTaskSnapshots ? { pendingTaskSnapshots: base.pendingTaskSnapshots.slice() } : {}),
-      ...(base.pendingTaskDeletes ? { pendingTaskDeletes: base.pendingTaskDeletes.slice() } : {})
+      ...(base.pendingTaskDeletes ? { pendingTaskDeletes: base.pendingTaskDeletes.slice() } : {}),
+      ...(base.detachedGitDiffs ? { detachedGitDiffs: new Map(base.detachedGitDiffs) } : {})
     }
   }
 
   private saveIndex(document: TaskIndexDocument) {
     document.tasks.sort((a, b) => b.createdAt - a.createdAt)
-    atomicWriteJson(this.indexFile(), document, { compact: true })
+    this.indexIO.write(document)
     this.cachedDocument = document
     this.cachedById = new Map(document.tasks.map((task) => [task.id, task]))
-    this.cachedIndexIdentity = this.indexIdentity()
+    this.cachedIndexIdentity = this.indexIO.identity()
+    this.durableWork = derivedWorkOf(document)
+    this.indexDirty = false
   }
 
-  private scheduleFlush(delayMs = 250) {
-    if (this.indexTimer) return
+  /** 已排的定时器更早就沿用，更晚则提前，避免重试被事件合并窗口拖住 */
+  private scheduleFlush(delayMs = DERIVED_FLUSH_MS) {
+    const dueAt = performance.now() + delayMs
+    if (this.indexTimer) {
+      if (this.indexTimerDueAt <= dueAt) return
+      clearTimeout(this.indexTimer)
+    }
+    this.indexTimerDueAt = dueAt
     this.indexTimer = setTimeout(() => {
       this.indexTimer = undefined
       try {
-        this.flush()
+        this.flushPending(this.retryAcknowledgement)
       } catch (error) {
         console.error('[TaskStore] Background flush failed; pending writes retained', error)
       }
     }, delayMs)
     this.indexTimer.unref()
-  }
-
-  private retainSnapshotWork(document: TaskIndexDocument) {
-    for (const id of document.pendingTaskSnapshots ?? []) this.pendingSnapshots.add(id)
-    for (const id of document.pendingTaskDeletes ?? []) this.pendingDeletes.add(id)
-    const currentIds = new Set(document.tasks.map((task) => task.id))
-    document.pendingTaskSnapshots = [...this.pendingSnapshots].filter((id) => currentIds.has(id))
-    document.pendingTaskDeletes = [...this.pendingDeletes].filter((id) => !currentIds.has(id))
-    if (!document.pendingTaskSnapshots.length) delete document.pendingTaskSnapshots
-    if (!document.pendingTaskDeletes.length) delete document.pendingTaskDeletes
-  }
-
-  private flushSnapshotsLocked(document: TaskIndexDocument) {
-    this.retainSnapshotWork(document)
-    const needsAcknowledgement = !!(document.pendingTaskSnapshots?.length || document.pendingTaskDeletes?.length)
-    const tasks = new Map(document.tasks.map((task) => [task.id, task]))
-    for (const id of this.pendingDeletes) {
-      if (!tasks.has(id)) fs.rmSync(this.taskDir(id), { recursive: true, force: true })
-      this.pendingDeletes.delete(id)
-    }
-    for (const id of this.pendingSnapshots) {
-      const task = tasks.get(id)
-      if (task) atomicWriteJson(path.join(this.taskDir(id), 'task.json'), task, { compact: true })
-      this.pendingSnapshots.delete(id)
-    }
-    if (needsAcknowledgement) {
-      const acknowledgedSnapshots = document.pendingTaskSnapshots
-      const acknowledgedDeletes = document.pendingTaskDeletes
-      delete document.pendingTaskSnapshots
-      delete document.pendingTaskDeletes
-      try {
-        this.saveIndex(document)
-      } catch (error) {
-        // 回执写失败必须回滚内存字段：文档可能已随上一次 saveIndex 进入缓存，
-        // 提前删除会把「已回执」假象留在缓存/文档里，重试会永久跳过这次回执
-        if (acknowledgedSnapshots) document.pendingTaskSnapshots = acknowledgedSnapshots
-        if (acknowledgedDeletes) document.pendingTaskDeletes = acknowledgedDeletes
-        throw error
-      }
-    }
   }
 
   /** Every mutation starts with committed state; the view expires on return. */
@@ -898,7 +880,12 @@ export class TaskStore {
           const isDispatchMetaOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger' || key === 'feedbackDelivery' || key === 'delegateDeliveredAt' || key === 'delegateOwnerRunId' || key === 'deliveryHandoff' || key === 'deliveryReview' || key === 'deliveryTransferToTaskId' || key === 'deliveryIntegrationNeedsReview')
           const task = mutableTask(id)!
           Object.assign(task, patch)
-          if (!isDispatchMetaOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
+          if (hasKey('gitDiff')) document.detachedGitDiffs?.delete(id)
+          if (!isDispatchMetaOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) {
+            // 投影只用运行身份、报告与用量，不存 diff 副本
+            const { gitDiff: _unused, ...projection } = task
+            projections.set(projectionKey(task), structuredClone(projection))
+          }
           touched.add(id)
           changed = true
           return task
@@ -910,6 +897,7 @@ export class TaskStore {
           if (task.gitOperation !== undefined) return false
           if (task.dedupeKey) deletedKeys.add(task.dedupeKey)
           tasks.delete(id)
+          document.detachedGitDiffs?.delete(id)
           cloned.delete(id)
           touched.delete(id)
           removed.add(id)
@@ -924,10 +912,7 @@ export class TaskStore {
           const full = log.append(event)
           if (full && isTaskEventDurable(full)) {
             const task = mutableTask(id)!
-            task.eventCount = log.count()
-            this.pendingSnapshots.add(id)
-            this.indexDirty = true
-            this.scheduleFlush()
+            this.noteCount(task, log.count())
           }
           return full
         },
@@ -939,10 +924,7 @@ export class TaskStore {
           const full = log.appendBatch(events)
           if (full.some(isTaskEventDurable)) {
             const task = mutableTask(id)!
-            task.eventCount = log.count()
-            this.pendingSnapshots.add(id)
-            this.indexDirty = true
-            this.scheduleFlush()
+            this.noteCount(task, log.count())
           }
           return full
         }
@@ -957,20 +939,26 @@ export class TaskStore {
         for (const [key, task] of projections) if (!tasks.has(task.id)) projections.delete(key)
         if (projections.size) document.pendingIssueProjections = [...projections.values()]
         else delete document.pendingIssueProjections
-        for (const id of touched) this.pendingSnapshots.add(id)
+        // 与本次改动无关的旧待办先做完，不再写进新索引。否则两个进程交替写入时，
+        // 待办会不断累积，每次都要重写越来越多的快照。失败的照旧留在队列里。
+        this.derived.adopt(document)
+        try { this.derived.run(document, (id) => touched.has(id) || cloned.has(id) || removed.has(id)) }
+        catch { /* 提交后会再试一次，并在那里上报和安排重试 */ }
+        for (const id of touched) this.derived.snapshots.add(id)
         for (const id of removed) {
           this.logs.delete(id)
-          this.pendingSnapshots.delete(id)
-          this.pendingDeletes.add(id)
+          this.eventCounts.forget(this.eventFile(id))
+          this.derived.snapshots.delete(id)
+          this.derived.deletes.add(id)
         }
         // Commit derived-file work with the authoritative mutation so a crash
         // cannot lose a failed snapshot write or directory deletion.
-        this.retainSnapshotWork(document)
+        this.derived.stamp(document)
         this.saveIndex(document)
         for (const [file, archive] of snapshots) persistRelayArchive(file, archive)
         // Snapshots are derived data. A failed snapshot cannot roll back an
         // already committed index, but remains queued for explicit/background retry.
-        try { this.flushSnapshotsLocked(document) }
+        try { this.derived.run(document) }
         catch (error) { console.error('[TaskStore] Snapshot flush pending', error); this.scheduleFlush() }
       } else if (this.cachedDocument && cloned.size > 0) {
         // 纯事件追加不落索引（延迟到后台 flush）：磁盘 tasks.json 落后于 JSONL 权威时，
@@ -998,17 +986,20 @@ export class TaskStore {
 
   /** 进程内投影消费口（IssueStore 注入用）：权威文档 + 磁盘身份。缓存命中零读盘；
    *  他进程写盘（sidecar）在下次调用时自动重载一次并换新身份。文档为共享缓存对象，
-   *  调用方只读，不得原地改动。 */
-  documentForProjection(): { identity: string; document: TaskIndexDocument } {
+   *  调用方只读，不得原地改动。写回执必须用随附的 io，它持有 diff 引用与摘要缓存。 */
+  documentForProjection(): { identity: string; document: TaskIndexDocument; io: TaskIndexIO } {
     const document = this.readDocument(false)
-    return { identity: this.cachedIndexIdentity ?? '', document }
+    return { identity: this.cachedIndexIdentity ?? '', document, io: this.indexIO }
   }
 
   /** IssueStore 投影回执的身份重配对：回执在 .storage.lock 内直写 tasks.json 清空
    *  pendingIssueProjections——内容与本进程缓存文档一致（共享文档被同步删字段），
    *  仅缓存身份滞后。重配对免去 TaskStore 下一次读的整份重解析（每次任务完结一回）。 */
   noteIndexWrittenExternally(): void {
-    this.cachedIndexIdentity = this.indexIdentity()
+    this.cachedIndexIdentity = this.indexIO.identity()
+    // 写盘内容就是共享文档，未落盘的计数与派生回执一并落了盘
+    this.durableWork = this.cachedDocument ? derivedWorkOf(this.cachedDocument) : ''
+    this.indexDirty = false
   }
 
   /** 共享缓存文档的 tasks 数组不得被调用方原地排序/增删：浅拷贝后排序。 */
@@ -1240,10 +1231,7 @@ export class TaskStore {
       const log = this.eventLog(id)
       const full = log.append(event)
       if (full && isTaskEventDurable(full)) {
-        task.eventCount = log.count()
-        this.pendingSnapshots.add(id)
-        this.indexDirty = true
-        this.scheduleFlush(1000)
+        this.noteCount(task, log.count())
       }
       return full
     })
@@ -1258,31 +1246,32 @@ export class TaskStore {
       const log = this.eventLog(id)
       const full = log.appendBatch(events)
       if (full.some(isTaskEventDurable)) {
-        task.eventCount = log.count()
-        this.pendingSnapshots.add(id)
-        this.indexDirty = true
-        this.scheduleFlush(1000)
+        this.noteCount(task, log.count())
       }
       return full
     })
   }
 
-  flush() {
+  /** 显式落盘：计数、派生文件和磁盘上的待办登记全部收干净 */
+  flush() { this.flushPending(true) }
+
+  /** acknowledge 为 false（后台定时器）时，只剩待办登记没清就不单独重写索引 */
+  private flushPending(acknowledge: boolean) {
     if (this.indexTimer) { clearTimeout(this.indexTimer); this.indexTimer = undefined }
     try {
       for (const claim of [...this.pendingGitReleases.values()]) this.releaseGitOperation(claim)
-      // 稳态早退：无任何待写工作且缓存有效时跳过锁与克隆（回执协议在锁内先改文档后写盘，
-      // 私有副本语义靠克隆保证——写失败丢弃副本即可，缓存不受污染）
-      if (!this.indexDirty && !this.pendingSnapshots.size && !this.pendingDeletes.size) {
+      // 稳态早退：无任何待写工作且缓存有效时跳过锁与克隆（写盘只用私有副本，
+      // 写失败丢弃副本即可，缓存不受污染）
+      if (!this.indexDirty && this.derived.idle) {
         const cached = this.cachedDocument
-        if (cached && this.indexIdentity() === this.cachedIndexIdentity
-          && !cached.pendingTaskSnapshots?.length && !cached.pendingTaskDeletes?.length) return
+        if (cached && !derivedWorkOf(cached)
+          && (!acknowledge || (!this.durableWork && this.indexIO.identity() === this.cachedIndexIdentity))) return
       }
       withStorageTransaction(this.userDataDir, () => {
         const document = this.copyDocumentShallow(this.readDocument(false))
         let dirty = this.indexDirty
         const byId = new Map(document.tasks.map((task) => [task.id, task]))
-        const candidateIds = new Set<string>([...this.pendingSnapshots, ...this.logs.keys()])
+        const candidateIds = new Set<string>([...this.derived.snapshots, ...this.logs.keys()])
         for (const id of candidateIds) {
           const current = byId.get(id)
           if (!current) continue
@@ -1291,24 +1280,42 @@ export class TaskStore {
             const copy = structuredClone(current)
             copy.eventCount = count
             byId.set(id, copy)
-            this.pendingSnapshots.add(id)
+            this.derived.snapshots.add(id)
             dirty = true
           }
         }
-        if (dirty) document.tasks = [...byId.values()]
-        this.retainSnapshotWork(document)
-        if (dirty || document.pendingTaskSnapshots?.length || document.pendingTaskDeletes?.length) this.saveIndex(document)
-        this.indexDirty = false
-        this.flushSnapshotsLocked(document)
-        this.flushRetryDelayMs = 250
+        if (dirty) {
+          document.tasks = [...byId.values()]
+          this.indexDirty = true
+        }
+        this.derived.adopt(document)
+        // 这里的改动只有 JSONL 可重算的计数，先写派生文件再发布索引，一次写入即可带上回执。
+        // 中途退出时磁盘仍留着旧登记与旧计数，重启会按 JSONL 重做。
+        let failure: { error: unknown } | undefined
+        try { this.derived.run(document) } catch (error) { failure = { error } }
+        if (dirty || derivedWorkOf(document) !== this.durableWork) this.saveIndex(document)
+        if (failure) throw failure.error
+        this.retryAcknowledgement = false
+        this.flushRetryDelayMs = DERIVED_FLUSH_MS
       })
     } catch (error) {
-      if (!this.indexTimer) {
+      this.retryAcknowledgement ||= acknowledge
+      if (!this.indexTimer || this.indexTimerDueAt > performance.now() + this.flushRetryDelayMs) {
         this.scheduleFlush(this.flushRetryDelayMs)
         this.flushRetryDelayMs = Math.min(this.flushRetryDelayMs * 2, 5000)
       }
       throw error
     }
+  }
+
+  /** 把旧索引里内联的 diff 正文移到任务目录，全部写完后落一次索引。只由主进程启动时调用一次。 */
+  externalizeDiffs(signal?: AbortSignal): Promise<void> {
+    return this.indexIO.externalize({
+      tasks: () => this.cachedDocument?.tasks ?? [],
+      get: (id) => this.cachedById.get(id),
+      locked: (action) => withStorageTransaction(this.userDataDir, () => action(this.readDocument(false))),
+      publish: () => { this.indexDirty = true; this.flushPending(false) }
+    }, signal)
   }
 
   flushEvents(id: string) { void id; this.flush() }
@@ -1362,12 +1369,13 @@ export class TaskStore {
       const task = structuredClone(current)
       task.eventCount = kept.length
       document.tasks[index] = task
-      this.pendingSnapshots.add(id)
+      this.derived.snapshots.add(id)
       this.indexDirty = true
       this.scheduleFlush()
-      this.retainSnapshotWork(document)
+      this.derived.adopt(document)
+      this.derived.stamp(document)
       this.saveIndex(document)
-      this.flushSnapshotsLocked(document)
+      this.derived.run(document)
       return true
     })
   }

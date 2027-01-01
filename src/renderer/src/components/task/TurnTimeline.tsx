@@ -1,5 +1,5 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
-import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { Component, Fragment, createContext, memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { BorrowCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
@@ -558,6 +558,8 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, s
       : <MonitorGroupRow key={`m:${entry.group.monitorId}:${entry.group.firstSeq}`} group={entry.group} compact />
   return <details className={`worklog${live ? ' is-live' : ''}`} open={open}>
     <summary onClick={(event) => { event.preventDefault(); manuallyToggled.current = true; setOpen((value) => !value) }}>
+      {/* 放在 summary 里：折叠时也显示。裁切靠外层，动画只平移内层 */}
+      {live && <span className="worklog-laser" aria-hidden="true"><i /></span>}
       <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
       <span className="worklog-title">工作过程</span>
       {toolCallCount > 0 && <span className="worklog-count">· {toolCallCount} 次调用</span>}
@@ -1079,6 +1081,31 @@ const TurnRow = memo(function TurnRow({
 /** 回合窗口：默认只渲染最近 WINDOW_STEP 个回合，向上渐进加载（长会话万级事件不再全量渲染）。
  *  「历史/实时分离」：运行中回合永远在窗口内（窗口从末尾数起），流式追加不触碰未渲染的旧回合。 */
 const WINDOW_STEP = 30
+/** 首帧只渲染够填满视口的最近几个回合，其余在 transition 里补齐到 WINDOW_STEP */
+const INITIAL_WINDOW = 6
+
+type BackfillSnapshot = { node: Element; top: number; atBottom: boolean } | null
+
+/** 首屏补齐是往上方插内容：提交前记下位置，提交后贴底的继续贴底、在读的保持原位。
+ *  用类组件是因为只有 getSnapshotBeforeUpdate 能在改 DOM 之前量到当下的位置。 */
+class BackfillAnchor extends Component<{ taskId: string; filled: boolean; hostRef: RefObject<HTMLDivElement> }> {
+  getSnapshotBeforeUpdate(prev: { taskId: string; filled: boolean }): BackfillSnapshot {
+    const log = this.props.hostRef.current
+    if (!log || prev.filled || !this.props.filled || prev.taskId !== this.props.taskId) return null
+    const node = log.querySelector('[data-turn-idx]')
+    if (!node) return null
+    return { node, top: node.getBoundingClientRect().top, atBottom: log.scrollHeight - log.scrollTop - log.clientHeight < FOLLOW_EPSILON }
+  }
+
+  componentDidUpdate(_props: unknown, _state: unknown, snapshot?: BackfillSnapshot) {
+    const log = this.props.hostRef.current
+    if (!snapshot || !log) return
+    if (snapshot.atBottom) log.scrollTop = log.scrollHeight
+    else if (snapshot.node.isConnected) log.scrollTop += snapshot.node.getBoundingClientRect().top - snapshot.top
+  }
+
+  render() { return null }
+}
 
 /** 回合可检索文本：用户输入 + 回复正文 + 协作卡片 + 工具名（长会话里「刚才哪轮说了 XX」的查找面） */
 function turnSearchText(turn: Turn): string {
@@ -1191,7 +1218,18 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     : !snapshotOnly && task.status === 'queued'
       ? '任务排队中，暂不能回退'
       : undefined
-  const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
+  const [windowState, setWindowState] = useState({ taskId: task.id, count: INITIAL_WINDOW })
+  // 渲染期就重置，切任务的首帧不会沿用上一个任务的大窗口
+  if (windowState.taskId !== task.id) setWindowState({ taskId: task.id, count: INITIAL_WINDOW })
+  const visibleCount = windowState.taskId === task.id ? windowState.count : INITIAL_WINDOW
+  const setVisibleCount = useCallback((count: number) => setWindowState({ taskId: task.id, count }), [task.id])
+  const filled = visibleCount >= WINDOW_STEP
+  // 事件未到时只有提示词生成的占位回合，不能拿它触发补齐，否则首帧仍渲染整窗
+  const hasTurns = turns.length > 1
+  useEffect(() => {
+    if (filled || !hasTurns) return
+    startTransition(() => setWindowState((prev) => ({ taskId: task.id, count: Math.max(WINDOW_STEP, prev.taskId === task.id ? prev.count : 0) })))
+  }, [filled, hasTurns, task.id])
   const { preTurnDetached, postTurnDetached, trailingDetached } = useMemo(() => {
     const pre: MonitorTimelineGroup[] = []
     const byTurn = new Map<number, MonitorTimelineGroup[]>()
@@ -1245,7 +1283,8 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
   }, [])
   // 接近顶部自动扩窗（IntersectionObserver 不可用的环境退化为只按按钮）
   useEffect(() => {
-    if (hiddenBefore <= 0 || typeof IntersectionObserver === 'undefined') return
+    // 首屏补齐前哨兵就在视口内，别让它抢先扩窗
+    if (!filled || hiddenBefore <= 0 || typeof IntersectionObserver === 'undefined') return
     const root = innerLogRef.current ?? logRef.current
     const sentinel = sentinelRef.current
     if (!root || !sentinel) return
@@ -1254,7 +1293,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     }, { root, rootMargin: '320px 0px 0px 0px' })
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [hiddenBefore, logRef, turns.length])
+  }, [filled, hiddenBefore, logRef, turns.length])
   // 扩窗锚点恢复：按钮与观察器共用同一条路径——记录扩窗前内容高度，DOM 提交后把
   // 新增高度补回 scrollTop，阅读位置不动；哨兵随新增内容退到视口上方，观察器不会
   // 连环触发把历史一次全加载进来。锁保证一次扩窗未提交（锚点未恢复）前不再叠加触发。
@@ -1298,7 +1337,6 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     pendingExpandRef.current = null
     expandAnchorRef.current = null
     expandLockRef.current = false
-    setVisibleCount(WINDOW_STEP)
     setExpandSignals(new Map())
     setSearchOpen(false)
     setSearchQuery('')
@@ -1467,7 +1505,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     pendingNavRef.current = null
     pendingExpandRef.current = null
     onNavigateRef.current(index)
-  }, [firstVisible, turns.length, renderedGroups, bumpExpandSignal, logRef])
+  }, [firstVisible, turns.length, renderedGroups, bumpExpandSignal, logRef, setVisibleCount])
 
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return
@@ -1501,6 +1539,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
   return (
     <ChatResources taskId={task.id} dockRootId={dockRootId} workdir={snapshotOnly ? undefined : previewDirectory(task)} revision={`${task.status}:${turns.length}`} reclaimedDir={worktreeReclaimed(task) ? task.worktree?.path : undefined}>
     <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap chat-stream${following ? ' is-following' : ' is-reading'}`}>
+      <BackfillAnchor taskId={task.id} filled={filled} hostRef={innerLogRef} />
       <TurnMinimap key={task.id} turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
         className="log chat"

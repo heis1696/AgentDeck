@@ -35,7 +35,7 @@ window.agentdeck = {
 const outfile = path.join(root, 'out/smoke-turn-window.cjs')
 await build({
   stdin: {
-    contents: "export { act, createElement } from 'react'; export { createRoot } from 'react-dom/client'; export { TurnTimeline } from './src/renderer/src/components/task/TurnTimeline'; export { ui } from './src/renderer/src/ui/interaction-center';",
+    contents: "export { act, createElement } from 'react'; export { createRoot } from 'react-dom/client'; export { TurnTimeline } from './src/renderer/src/components/task/TurnTimeline'; export { ui } from './src/renderer/src/ui/interaction-center'; export { Profiler } from 'react'; export { useTaskEvents } from './src/renderer/src/hooks/useTaskEvents';",
     resolveDir: root,
     loader: 'tsx'
   },
@@ -47,7 +47,7 @@ await build({
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'lucide-react'],
   logLevel: 'silent'
 })
-const { act, createElement, createRoot, TurnTimeline, ui } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, TurnTimeline, ui, Profiler, useTaskEvents } = await import(pathToFileURL(outfile).href)
 
 const TOTAL_TURNS = 500
 const now = Date.now()
@@ -69,6 +69,31 @@ const navigated = []
 let logHost
 const host = document.getElementById('app')
 let reactRoot
+const commitSizes = []
+await act(async () => {
+  reactRoot = createRoot(host)
+  reactRoot.render(createElement(Profiler, { id: 'first', onRender: () => commitSizes.push(host.querySelectorAll('.turn').length) }, createElement(TurnTimeline, {
+    task, turns, activeNav: TOTAL_TURNS - 1, following: true,
+    onFollowLatest: () => {}, onNavigate: (index) => navigated.push(index), onRewind: () => {},
+    logRef: { current: null }, onScroll: () => {}
+  })))
+})
+assert.equal(commitSizes[0], 6, `首帧只渲染最近几个回合（got ${commitSizes[0]}）`)
+assert.equal(commitSizes.at(-1), 30, '随后补齐到完整窗口')
+// Profiler 只为记录首帧分批，之后的用例直接重渲染 TurnTimeline
+await act(async () => { reactRoot.unmount() })
+// 首次打开：先只有提示词占位回合，事件随后整批到达，这一帧仍只渲染最近几个回合
+const lateSizes = []
+const lateElement = (list) => createElement(Profiler, { id: 'late', onRender: () => lateSizes.push(host.querySelectorAll('.turn').length) }, createElement(TurnTimeline, {
+  task, turns: list, activeNav: list.length - 1, following: true,
+  onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {}
+}))
+await act(async () => { reactRoot = createRoot(host); reactRoot.render(lateElement([{ ...turns[0], items: [] }])) })
+lateSizes.length = 0
+await act(async () => { reactRoot.render(lateElement(turns)) })
+assert.equal(lateSizes[0], 6, `占位回合不得提前扩窗（got ${lateSizes[0]}）`)
+assert.equal(lateSizes.at(-1), 30, '事件到达后补齐到完整窗口')
+await act(async () => { reactRoot.unmount() })
 await act(async () => {
   reactRoot = createRoot(host)
   reactRoot.render(createElement(TurnTimeline, {
@@ -242,4 +267,44 @@ assert.match(binaryPayload.diffNote, /二进制文件有未提交改动/)
 assert.equal((await openEdit('t7', { ok: true, diff: '@@ -1 +1 @@\n-a\n+b\n', truncated: true })).truncated, true, 'git diff 截断状态传到预览')
 
 await act(async () => { reactRoot.unmount() })
+
+// useTaskEvents：切回看过的任务，首个渲染就拿到缓存事件，且不会先渲染出上一个任务的事件
+const logs = Object.fromEntries(['a', 'b'].map((id) => [id, Array.from({ length: 50 }, (_, i) => ({ seq: i + 1, ts: i + 1, kind: 'text', text: `${id}-${i + 1}` }))]))
+const reads = []
+Object.assign(window.agentdeck.tasks, {
+  events: async (id, afterSeq) => { reads.push([id, afterSeq]); return logs[id].filter((e) => e.seq > afterSeq) },
+  onEvent: () => () => {}, onEventsInvalidated: () => () => {}, onDeleted: () => () => {}
+})
+window.agentdeck.sidecar = { onStatus: () => () => {} }
+window.agentdeck.tasks.onPermission = () => () => {}
+const renders = []
+function Probe({ taskId }) {
+  const { events } = useTaskEvents(taskId)
+  renders.push({ taskId, length: events.length, first: events[0]?.text })
+  return null
+}
+const probeRoot = createRoot(document.createElement('div'))
+const show = async (taskId) => {
+  renders.length = 0
+  reads.length = 0
+  await act(async () => { probeRoot.render(createElement(Probe, { taskId })) })
+}
+await show('a')
+assert.equal(renders.at(-1).length, 50)
+await show('b')
+assert.ok(renders.every((r) => r.length === 0 || r.first === 'b-1'), '切到未看过的任务不渲染上一个任务的事件')
+await show('a')
+assert.deepEqual(renders[0], { taskId: 'a', length: 50, first: 'a-1' }, '切回的首个渲染就是缓存内容')
+assert.ok(renders.every((r) => r.length === 50 && r.first === 'a-1'), '之后也没有空白帧')
+// 渲染期换任务会让 React 原地重跑一次，除此之外没有增量就不该再渲染
+assert.ok(renders.length <= 2, `缓存命中且无增量时不多渲染（got ${renders.length}）`)
+assert.deepEqual(reads, [['a', 49]], '只发一次增量读')
+await act(async () => { probeRoot.unmount() })
+await act(async () => {
+  const remounted = createRoot(document.createElement('div'))
+  renders.length = 0
+  remounted.render(createElement(Probe, { taskId: 'b' }))
+})
+assert.equal(renders[0].length, 50, '卸载后重新挂载同样首帧命中')
 console.log('✅ TURN WINDOW SMOKE PASSED: 500 回合窗口化渲染 30、扩窗/跳转旧回合/长 worklog 折叠全过')
+process.exit(0)

@@ -913,6 +913,11 @@ html:root .agent-picker-menu {
   pointer-events: none;
 }
 
+/* 收起的任务树看不见，里面的动画上不了合成器，会一直占主线程：直接停掉 */
+.wb-mission-tree.is-collapsed *,
+.wb-mission-tree.is-collapsed *::before,
+.wb-mission-tree.is-collapsed *::after { animation: none !important; }
+
 @media (min-width: 701px) and (max-width: 1040px) {
   .wb-mission-tree:not(.is-collapsed) {
     flex: 0 0 auto;
@@ -1287,21 +1292,29 @@ html:root .agent-picker-menu {
   opacity: 0.85;
 }
 
-/* 静边 + 单点微光呼吸：覆盖 styles.css 默认 pulse，零扩散环 */
+/* 静边 + 单点微光呼吸：覆盖 styles.css 默认 pulse，零扩散环。
+   微光静态画在 ::after 上，两层都只动 opacity */
 .wb-topo-icon.status-running .dot-running {
   position: relative;
   animation: wb-topo-dot-breathe 2.4s var(--ease-in-out) infinite;
 }
+.wb-topo-icon.status-running .dot-running::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 6px var(--status-running-glow);
+  animation: wb-topo-dot-glow 2.4s var(--ease-in-out) infinite;
+}
 
 @keyframes wb-topo-dot-breathe {
-  0%, 100% {
-    opacity: 1;
-    box-shadow: 0 0 6px var(--status-running-glow);
-  }
-  50% {
-    opacity: 0.52;
-    box-shadow: 0 0 2px transparent;
-  }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.52; }
+}
+@keyframes wb-topo-dot-glow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
 }
 
 .wb-topo-main {
@@ -1665,9 +1678,10 @@ html:root .agent-picker-menu {
 
 /* 顶栏驾驶舱氛围质感（视觉基准：docs/plan/issue-header-cockpit-preview.html）
    红线：严禁给 .wb-stage-head 加 overflow: hidden（会裁切「更多 …」下拉 .action-menu-panel）。 */
+/* 光条宽为顶栏的 48%，位移以自身宽度计：等价于原 background-position -55% → 155% */
 @keyframes wb-head-shimmer {
-  0% { background-position: -55% 0; }
-  100% { background-position: 155% 0; }
+  0% { transform: translateX(-59.5833%); }
+  100% { transform: translateX(167.9167%); }
 }
 
 .wb-stage-head {
@@ -1708,11 +1722,14 @@ html:root .agent-picker-menu {
   position: relative;
 }
 
+/* 只裁横向：光条移出两端时不外露、不撑出滚动区，纵向下拉照常 */
+.wb-stage-head.is-running { overflow-x: clip; }
+
 .wb-stage-head.is-running::after {
   content: '';
   position: absolute;
   left: 0;
-  right: 0;
+  width: 48%;
   bottom: -1px;
   height: 2px;
   pointer-events: none;
@@ -1725,8 +1742,6 @@ html:root .agent-picker-menu {
     var(--accent) 76%,
     transparent 100%
   );
-  background-size: 48% 100%;
-  background-repeat: no-repeat;
   filter: drop-shadow(0 0 6px var(--status-running-glow));
   animation: wb-head-shimmer 2.1s var(--ease-in-out) infinite;
 }
@@ -4147,8 +4162,9 @@ html:root .agent-picker-menu {
 
 /* ---- 活体动效静息门禁（减少视效 / 系统减少动态）：须置于文件末尾 ---- */
 html[data-effects='calm'] .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
-html[data-effects='calm'] .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
+html[data-effects='calm'] .wb-stage-head.is-running::after { animation: none; width: 100%; filter: none; opacity: 0.45; }
 html[data-effects='calm'] .wb-topo-icon.status-running .dot-running { animation: none; box-shadow: none; }
+html[data-effects='calm'] .wb-topo-icon.status-running .dot-running::after { content: none; }
 html[data-effects='calm'] .wb-stage-head .wb-issue-id-chip.is-copied,
 html[data-effects='calm'] .wb-inspector-rail .wb-rail-tab.is-active::before,
 html[data-effects='calm'] .wb-right-drawer,
@@ -4157,8 +4173,9 @@ html[data-effects='calm'] .checkpoints-dialog { animation: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .wb-stage-head.is-running::before { animation: none; opacity: 0.55; }
-  .wb-stage-head.is-running::after { animation: none; background-size: 100% 100%; filter: none; opacity: 0.45; }
+  .wb-stage-head.is-running::after { animation: none; width: 100%; filter: none; opacity: 0.45; }
   .wb-topo-icon.status-running .dot-running { animation: none; box-shadow: none; }
+  .wb-topo-icon.status-running .dot-running::after { content: none; }
   .wb-stage-head .wb-issue-id-chip.is-copied,
   .wb-inspector-rail .wb-rail-tab.is-active::before,
   .wb-right-drawer,

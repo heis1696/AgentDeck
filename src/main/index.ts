@@ -193,10 +193,8 @@ function publishIssueUpdate(task: Task | null) {
   const parent = task.parentTaskId ? store.get(task.parentTaskId) : undefined
   issueStore.syncTaskEventually(task, parent)
   const issueId = task.issueId ?? `iss_${task.id}`
-  // The Task has already committed even when the Issue file is temporarily
-  // unavailable. Broadcast a stable derived Issue so the renderer can update
-  // immediately; IssueStore will replace it with the durable projection on
-  // its retry.
+  // The Task has already committed even when the Issue file is unavailable. Broadcast a stable
+  // derived Issue now; IssueStore replaces it with the durable projection on its retry.
   const issue = issueStore.issueForTask(task)
   const run = (() => {
     try { return issueStore.runForTask(task.id) } catch { return undefined }
@@ -534,6 +532,8 @@ const initMain = async (): Promise<void> => {
       noteTaskIndexWritten: () => store.noteIndexWrittenExternally()
     })
     issueStore.syncEventually(store.list())
+    // 旧数据的 diff 正文只由主进程在后台迁出，sidecar 不参与
+    void store.externalizeDiffs().catch((error) => console.error('[TaskStore] Diff migration paused', error))
     goalStore = new GoalStore(app.getPath('userData'))
     automationStore = new AutomationStore(app.getPath('userData'))
     familyNoteStore = new FamilyNoteStore(app.getPath('userData'))
@@ -1126,7 +1126,7 @@ app.on('before-quit', (event) => {
     await sidecarManager?.stop()
     try { backgroundTaskStore?.dispose() } catch {}
     backgroundTaskStore = null
-    store?.flush()
+    try { store?.flush() } finally { issueStore?.close() }
   })().finally(async () => {
     await privateBrowserDispose
     quitReady = true

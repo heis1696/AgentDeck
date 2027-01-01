@@ -13,15 +13,21 @@
  *
  * Usage:
  *   node scripts/perf-runtime.mjs [--out <path/to/report.json>]
+ *
+ * 真实规模的交互套件（打字延迟、Issue 切换、主进程事件循环、动画、最小化恢复、排版检查），
+ * 实现见 perf-runtime-suite.mjs：
+ *   node scripts/perf-runtime.mjs --scale real [--out <json>] [--compare <基线.json>]
+ *   node scripts/perf-runtime.mjs --only typing|switch|animation|restore|layout[,...]
+ *   node scripts/perf-runtime.mjs --scale real --only animation [--samples 3] [--skins deck,obsidian]
+ *   node scripts/perf-runtime.mjs --scale real --profile   # 另做 CPU profile + trace（先 npx electron-vite build --sourcemap）
  */
 import { execFileSync, spawn } from 'node:child_process'
 import electronPath from 'electron'
 import fs from 'node:fs'
-import http from 'node:http'
-import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { connectInspectorClient, getFreePort, round, sleep, waitForTarget } from './perf-runtime-cdp.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const mainBootstrap = path.join(root, 'out', 'main', 'bootstrap.js')
@@ -33,122 +39,22 @@ if (!fs.existsSync(mainBootstrap) || !fs.existsSync(rendererHtml)) {
 }
 
 const args = process.argv.slice(2)
+const scaleArg = args.includes('--scale') ? args[args.indexOf('--scale') + 1] ?? '' : null
+const wantsSuite = ['--only', '--compare', '--profile'].some((flag) => args.includes(flag))
+if (scaleArg !== null && !(scaleArg === 'real' || (scaleArg === 'default' && !wantsSuite))) {
+  console.error('❌ --scale 只接受 real 或 default；--only / --compare / --profile 仅用于 real 规模')
+  process.exit(1)
+}
+if (scaleArg === 'real' || wantsSuite) {
+  const { runSuite } = await import('./perf-runtime-suite.mjs')
+  process.exit(await runSuite(args, { root, electronPath }))
+}
 let outPath = null
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--out' && args[i + 1]) {
     outPath = path.resolve(args[i + 1])
     i++
   }
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const round = (n, digits = 2) => (typeof n === 'number' && Number.isFinite(n) ? Number(n.toFixed(digits)) : null)
-
-function percentile(sorted, p) {
-  if (!sorted.length) return 0
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)))
-  return sorted[idx]
-}
-
-async function getFreePort() {
-  return await new Promise((resolve, reject) => {
-    const server = net.createServer()
-    server.unref()
-    server.on('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address()
-      const port = typeof address === 'object' && address ? address.port : 0
-      server.close((err) => (err ? reject(err) : resolve(port)))
-    })
-  })
-}
-
-function getJson(port, pathname) {
-  return new Promise((resolve, reject) => {
-    const req = http.get(`http://127.0.0.1:${port}${pathname}`, (res) => {
-      let data = ''
-      res.on('data', (c) => { data += c })
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(data))
-        } catch (err) {
-          reject(err)
-        }
-      })
-    })
-    req.on('error', reject)
-    req.setTimeout(3000, () => req.destroy(new Error('HTTP timeout')))
-  })
-}
-
-async function waitForTarget(port, predicate, timeoutMs, isAlive) {
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    try {
-      const list = await getJson(port, '/json/list')
-      const found = Array.isArray(list) ? list.find(predicate) : null
-      if (found?.webSocketDebuggerUrl) return found
-    } catch {
-      /* waiting for target */
-    }
-    if (isAlive && !isAlive()) throw new Error(`Target on port ${port} exited before becoming ready`)
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for debug target on port ${port}`)
-    await sleep(150)
-  }
-}
-
-async function connectInspectorClient(wsUrl) {
-  const ws = new WebSocket(wsUrl)
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`WebSocket connect timeout: ${wsUrl}`)), 10_000)
-    ws.onopen = () => { clearTimeout(timer); resolve() }
-    ws.onerror = () => { clearTimeout(timer); reject(new Error(`WebSocket connect failed: ${wsUrl}`)) }
-  })
-  let seq = 0
-  const pending = new Map()
-  const listeners = new Map()
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'))
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id)
-      pending.delete(msg.id)
-      if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`))
-      else resolve(msg.result)
-      return
-    }
-    if (msg.method && listeners.has(msg.method)) {
-      for (const fn of listeners.get(msg.method)) fn(msg.params)
-    }
-  }
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    if (ws.readyState !== WebSocket.OPEN) {
-      reject(new Error(`WebSocket closed before ${method}`))
-      return
-    }
-    const id = ++seq
-    pending.set(id, { resolve, reject })
-    ws.send(JSON.stringify({ id, method, params }))
-  })
-  const on = (method, fn) => {
-    const set = listeners.get(method) ?? new Set()
-    set.add(fn)
-    listeners.set(method, set)
-    return () => set.delete(fn)
-  }
-  const evaluate = async (expression, awaitPromise = true) => {
-    const res = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise })
-    if (res?.exceptionDetails) {
-      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Runtime.evaluate exception'
-      throw new Error(desc)
-    }
-    return res?.result?.value
-  }
-  const close = () => {
-    for (const [, p] of pending) p.reject(new Error('Client closed'))
-    pending.clear()
-    try { ws.close() } catch { /* ignore */ }
-  }
-  return { send, on, evaluate, close }
 }
 
 /* ------------------------------------------------------------------ Seed data */
@@ -884,14 +790,14 @@ try {
     ['工作台', 'document.querySelector(".app")?.getAttribute("data-view") === "issues"']
   ]) {
     viewResults.push(await measureAction(`nav:${label}`, async () => {
-      await clickSelector(`aside.rail-sidebar button[aria-label="${label}"]`)
+      await clickSelector(`aside.rail-sidebar button[aria-label^="${label}"]`)
       await waitUntil(checkExpr)
     }))
   }
 
   // BoardView all 120 cards
   const boardAllOpen = await measureAction('board:all_120_cards', async () => {
-    await clickSelector('aside.rail-sidebar button[aria-label="看板"]')
+    await clickSelector('aside.rail-sidebar button[aria-label^="看板"]')
     await waitUntil('!!document.querySelector(".board-toolbar")')
     const clickedAll = await cdp.evaluate(`(() => {
       const btn = [...document.querySelectorAll('.issues-scopes button')].find((b) => b.textContent?.trim() === '全部');
@@ -1164,7 +1070,7 @@ try {
   const gcBeforeMain = mainInsp ? await mainInsp.evaluate('globalThis.__perfReadMain()', false) : null
 
   for (let cycle = 1; cycle <= 5; cycle++) {
-    await clickSelector('aside.rail-sidebar button[aria-label="看板"]')
+    await clickSelector('aside.rail-sidebar button[aria-label^="看板"]')
     await waitUntil('!!document.querySelector(".board-toolbar")')
     await cdp.evaluate(`(() => {
       const btn = [...document.querySelectorAll('.issues-scopes button')].find((b) => b.textContent?.trim() === '全部');
@@ -1187,7 +1093,7 @@ try {
 
     // Open 2 more tasks via board
     for (const tid of ['task_today_01', 'task_today_02']) {
-      await clickSelector('aside.rail-sidebar button[aria-label="看板"]')
+      await clickSelector('aside.rail-sidebar button[aria-label^="看板"]')
       await waitUntil('!!document.querySelector(".board-toolbar")')
       await cdp.evaluate(`(() => {
         const card = document.querySelector('article.board-card[data-task-id="${tid}"] .board-card-open')

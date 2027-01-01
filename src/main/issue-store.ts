@@ -5,7 +5,14 @@ import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, TaskForkMod
 import { resolveFamilyId } from '../shared/family'
 import { executionRecordFromTask, taskStatusToIssueStatus, validateIssueMove } from '../shared/taskflow'
 import { atomicWriteJson, isJsonObject, readJsonFile, withStorageTransaction } from './persistence'
-import { migrateTaskIndex, type TaskIndexDocument } from './store'
+import { readTaskIndex, type TaskIndexDocument } from './store'
+import { TaskIndexIO } from './task-index-io'
+import { DeferredRunCounters, onlyCountersDiffer, sameRun, type RunCounterChanges } from './issue-update'
+
+/** 只有计数变化时，整份 Issue 索引最多晚这么久落盘 */
+const COUNTER_FLUSH_MS = 5000
+
+type TaskDocumentProvider = () => { identity: string; document: TaskIndexDocument; io: TaskIndexIO }
 
 type Persisted = {
   issues: Issue[]
@@ -55,6 +62,17 @@ function clonePersisted(value: Persisted): Persisted {
   return structuredClone(value)
 }
 
+/** 投影专用副本：projectTasks 与 repairBackfillUpdatedAt 只整体替换记录的顶层字段，
+ *  逐条浅拷贝就能保证写失败时原数据不变，不必深拷贝全部正文。 */
+function copyForProjection(value: Persisted): Persisted {
+  return {
+    ...value,
+    issues: value.issues.map((issue) => ({ ...issue })),
+    runs: value.runs.map((run) => ({ ...run })),
+    comments: value.comments.map((comment) => ({ ...comment }))
+  }
+}
+
 function stableUsageJson(usage: Task['usage'] | undefined): string {
   if (!usage) return ''
   const rec = usage as unknown as Record<string, unknown>
@@ -70,89 +88,56 @@ function stableUsageJson(usage: Task['usage'] | undefined): string {
   return out + '}'
 }
 
-function sameUsage(a: Run['usage'] | undefined, b: Run['usage'] | undefined): boolean {
-  if (a === b) return true
-  if (!a || !b) return false
-  const recA = a as unknown as Record<string, unknown>
-  const recB = b as unknown as Record<string, unknown>
-  const keysA = Object.keys(a)
-  const keysB = Object.keys(b)
-  let countA = 0
-  for (let i = 0; i < keysA.length; i++) {
-    const key = keysA[i]
-    const valA = recA[key]
-    if (valA === undefined) continue
-    countA++
-    if (recB[key] !== valA) return false
-  }
-  let countB = 0
-  for (let i = 0; i < keysB.length; i++) {
-    if (recB[keysB[i]] !== undefined) countB++
-  }
-  return countA === countB
-}
-
-function sameRun(a: Run, b: Run): boolean {
-  return a.id === b.id
-    && a.issueId === b.issueId
-    && a.taskId === b.taskId
-    && a.agentId === b.agentId
-    && a.trigger === b.trigger
-    && a.prompt === b.prompt
-    && a.status === b.status
-    && a.startedAt === b.startedAt
-    && a.finishedAt === b.finishedAt
-    && a.durationMs === b.durationMs
-    && a.transcriptEventCount === b.transcriptEventCount
-    && a.goalId === b.goalId
-    && a.phaseIndex === b.phaseIndex
-    && sameUsage(a.usage, b.usage)
-}
-
 function updateHashField(hash: ReturnType<typeof createHash>, value: string) {
   hash.update(String(value.length))
   hash.update(':')
   hash.update(value)
 }
 
-function taskFingerprint(tasks: Task[]): string {
+/** 已提交文档里的任务只有 eventCount 会原地改动，其余改动都换新对象，正文摘要因此可以按对象复用。 */
+const taskDigests = new WeakMap<Task, { eventCount: number; digest: string }>()
+
+function taskDigest(task: Task, committed: boolean): string {
+  const known = committed ? taskDigests.get(task) : undefined
+  if (known?.eventCount === task.eventCount) return known.digest
+  const hash = createHash('sha256')
+  updateHashField(hash, task.id)
+  hash.update(task.suppressIssue ? '1' : '0')
+  const fields = task.suppressIssue ? [] : [
+    task.issueId ?? '',
+    String(task.createdAt),
+    task.parentTaskId ?? '',
+    task.status,
+    task.title,
+    task.prompt,
+    task.forkedFromIssueId ?? '',
+    task.forkedFromTaskId ?? '',
+    task.forkMode ?? '',
+    task.endedAt !== undefined ? String(task.endedAt) : '',
+    task.agentId ?? '',
+    task.runId ?? '',
+    task.result ?? '',
+    task.error ?? '',
+    task.backend,
+    task.attempt !== undefined ? String(task.attempt) : '',
+    task.trigger ?? '',
+    task.startedAt !== undefined ? String(task.startedAt) : '',
+    String(task.eventCount),
+    task.goalId ?? '',
+    task.phaseIndex !== undefined ? String(task.phaseIndex) : '',
+    task.familyId ?? '',
+    stableUsageJson(task.usage)
+  ]
+  for (const field of fields) updateHashField(hash, field)
+  const digest = hash.digest('base64')
+  if (committed) taskDigests.set(task, { eventCount: task.eventCount, digest })
+  return digest
+}
+
+function taskFingerprint(tasks: Task[], committed: boolean): string {
   const hash = createHash('sha256')
   hash.update(String(tasks.length))
-  for (let i = 0; i < tasks.length; i++) {
-    const task = tasks[i]
-    hash.update(';')
-    updateHashField(hash, task.id)
-    hash.update(task.suppressIssue ? '1' : '0')
-    if (task.suppressIssue) continue
-    const fields = [
-      task.issueId ?? '',
-      String(task.createdAt),
-      task.parentTaskId ?? '',
-      task.status,
-      task.title,
-      task.prompt,
-      task.forkedFromIssueId ?? '',
-      task.forkedFromTaskId ?? '',
-      task.forkMode ?? '',
-      task.endedAt !== undefined ? String(task.endedAt) : '',
-      task.agentId ?? '',
-      task.runId ?? '',
-      task.result ?? '',
-      task.error ?? '',
-      task.backend,
-      task.attempt !== undefined ? String(task.attempt) : '',
-      task.trigger ?? '',
-      task.startedAt !== undefined ? String(task.startedAt) : '',
-      String(task.eventCount),
-      task.goalId ?? '',
-      task.phaseIndex !== undefined ? String(task.phaseIndex) : '',
-      task.familyId ?? '',
-      stableUsageJson(task.usage)
-    ]
-    for (let j = 0; j < fields.length; j++) {
-      updateHashField(hash, fields[j])
-    }
-  }
+  for (const task of tasks) hash.update(taskDigest(task, committed))
   return hash.digest('hex')
 }
 
@@ -161,6 +146,8 @@ export class IssueStore {
   private readonly userDataDir: string
   private readonly file: string
   private readonly taskIndexFile: string
+  /** 没有提供方时自用的索引读写口，只认引用，不加载 diff 正文 */
+  private readonly taskIndexIO: TaskIndexIO
   private data: Persisted = { issues: [], runs: [], comments: [], nextIdentifier: 1 }
   private lastTaskFingerprint = ''
   /** 指纹与投影文档的磁盘身份绑定：身份未变即文档未变，免重算 13MB 排序键指纹 */
@@ -182,18 +169,22 @@ export class IssueStore {
   private pendingProjection = new Map<string, Task>()
   private projectionTimer: NodeJS.Timeout | undefined
   private projectionRetryMs = 250
+  /** 已进内存、尚未落盘的运行计数。任何一次写盘都会带上它们。 */
+  private readonly deferredCounters = new DeferredRunCounters()
+  private counterTimer: NodeJS.Timeout | undefined
   private closed = false
-  private readonly taskDocumentProvider: (() => { identity: string; document: TaskIndexDocument }) | undefined
+  private readonly taskDocumentProvider: TaskDocumentProvider | undefined
   private readonly taskIndexWrittenNotifier: (() => void) | undefined
 
   /** taskDocument 提供方（主/sidecar 进程内接线 TaskStore 权威文档口）：命中即免读盘；
    *  缺省回退到自身按文件身份的解析缓存，独立构造（smoke/独立实例）行为不变。
    *  noteTaskIndexWritten 配套回执通道：provider 模式下回执写盘后由 TaskStore 重配对
    *  缓存身份（内容即其共享文档），双方都免去一次全量重载。 */
-  constructor(userDataDir: string, options: { taskDocument?: () => { identity: string; document: TaskIndexDocument }; noteTaskIndexWritten?: () => void } = {}) {
+  constructor(userDataDir: string, options: { taskDocument?: TaskDocumentProvider; noteTaskIndexWritten?: () => void } = {}) {
     this.userDataDir = userDataDir
     this.file = path.join(userDataDir, 'issues', 'index.json')
-    this.taskIndexFile = path.join(userDataDir, 'tasks', 'tasks.json')
+    this.taskIndexIO = new TaskIndexIO(path.join(userDataDir, 'tasks'))
+    this.taskIndexFile = this.taskIndexIO.file
     this.taskDocumentProvider = options.taskDocument
     this.taskIndexWrittenNotifier = options.noteTaskIndexWritten
     this.data = withStorageTransaction(this.userDataDir, () => {
@@ -217,6 +208,11 @@ export class IssueStore {
     const identity = this.fileIdentity(this.file)
     if (this.dataIdentity !== undefined && identity === this.dataIdentity) return this.data
     const current = persistedFrom(readJsonFile<unknown>(this.file, undefined))
+    // 对端换了索引：把未落盘的计数接到新内容上。对端也写过同一次运行时，下次投影从任务重算。
+    if (this.deferredCounters.reapply(current.runs)) {
+      this.lastTaskFingerprint = ''
+      this.fingerprintIdentity = undefined
+    }
     this.data = current
     this.dataIdentity = identity
     return current
@@ -228,6 +224,40 @@ export class IssueStore {
     this.data = next
     this.dataIdentity = this.fileIdentity(this.file)
     this.readIndexes = undefined
+    this.deferredCounters.clear()
+    clearTimeout(this.counterTimer)
+    this.counterTimer = undefined
+  }
+
+  /** 只有可重算的计数变了：先更新内存，合并后再写盘。中途崩溃由启动投影从任务重算。 */
+  private deferCounters(next: Persisted, changes: RunCounterChanges): void {
+    this.deferredCounters.add(changes)
+    this.data = next
+    this.readIndexes = undefined
+    this.scheduleCounterFlush()
+  }
+
+  private scheduleCounterFlush(): void {
+    if (this.counterTimer) return
+    this.counterTimer = setTimeout(() => {
+      this.counterTimer = undefined
+      this.flushCounters()
+    }, COUNTER_FLUSH_MS)
+    this.counterTimer.unref()
+  }
+
+  /** 失败不抛出：计数仍在内存里，未关闭时稍后重试。 */
+  private flushCounters(): void {
+    if (!this.deferredCounters.size) return
+    try {
+      withStorageTransaction(this.userDataDir, () => {
+        const current = this.readDataLocked()
+        if (this.deferredCounters.size) this.writeDataLocked(current)
+      })
+    } catch (error) {
+      console.error('[IssueStore] Run counters not saved yet', error)
+      if (!this.closed) this.scheduleCounterFlush()
+    }
   }
 
   private getReadIndexes() {
@@ -270,7 +300,7 @@ export class IssueStore {
    *  已解析文档；身份变化（本进程事务落盘或 sidecar 写盘）才真正重读重解析。
    *  tasks.json 缺失时投影输入只能是调用方传入的 fallback 数组——没有磁盘身份可锚定，
    *  identity 返回 undefined，指纹门对其失效（每次现算，等同旧行为）。 */
-  private readProjectionTasksLocked(fallback: Task[]): { tasks: Task[]; document?: TaskIndexDocument; identity?: string; fromProvider: boolean } {
+  private readProjectionTasksLocked(fallback: Task[]): { tasks: Task[]; document?: TaskIndexDocument; io: TaskIndexIO; identity?: string; fromProvider: boolean } {
     const combinePending = (document: TaskIndexDocument): Task[] => {
       const pending = document.pendingIssueProjections
       if (!pending || !pending.length) return document.tasks
@@ -286,18 +316,18 @@ export class IssueStore {
     const provided = this.taskDocumentProvider?.()
     if (provided && provided.identity) {
       const document = provided.document
-      return { tasks: combinePending(document), document, identity: provided.identity, fromProvider: true }
+      return { tasks: combinePending(document), document, io: provided.io, identity: provided.identity, fromProvider: true }
     }
+    const io = this.taskIndexIO
     const identity = this.fileIdentity(this.taskIndexFile)
     if (identity && this.projectionCache?.identity === identity) {
       const document = this.projectionCache.document
-      return { tasks: combinePending(document), document, identity, fromProvider: false }
+      return { tasks: combinePending(document), document, io, identity, fromProvider: false }
     }
-    const raw = readJsonFile<unknown>(this.taskIndexFile, undefined)
-    if (raw === undefined) return { tasks: fallback, fromProvider: false }
-    const document = migrateTaskIndex(raw, Date.now(), { recoverRunning: false })
+    const { document } = readTaskIndex(io, false)
+    if (!document) return { tasks: fallback, io, fromProvider: false }
     if (identity) this.projectionCache = { identity, document }
-    return { document, tasks: combinePending(document), identity, fromProvider: false }
+    return { document, tasks: combinePending(document), io, identity, fromProvider: false }
   }
 
   private backfillIssueIds(data: Persisted): boolean {
@@ -331,8 +361,8 @@ export class IssueStore {
   /** Rebuild the projection from committed task snapshots. */
   sync(tasks: Task[]) {
     withStorageTransaction(this.userDataDir, () => {
-      const { tasks: committedTasks, document, identity, fromProvider } = this.readProjectionTasksLocked(tasks)
-      const fingerprint = identity !== undefined && this.fingerprintIdentity === identity ? this.lastTaskFingerprint : taskFingerprint(committedTasks)
+      const { tasks: committedTasks, document, io, identity, fromProvider } = this.readProjectionTasksLocked(tasks)
+      const fingerprint = identity !== undefined && this.fingerprintIdentity === identity ? this.lastTaskFingerprint : taskFingerprint(committedTasks, identity !== undefined)
       const current = this.readDataLocked()
 
       // Reads still refresh local state. A different IssueStore instance may
@@ -346,21 +376,25 @@ export class IssueStore {
         return
       }
 
-      const next = clonePersisted(current)
+      const next = copyForProjection(current)
       // 一次性历史修复必须早于投影：先还原被 0673b63 批量刷脏的 updatedAt，
       // 投影随后在正确的基线上继续推进（也不会再用结构回填补丁覆盖恢复值）。
       const repaired = current.issues.length > 0 && !next.backfillUpdatedAtRepairedAt && committedTasks.length > 0
         ? this.repairBackfillUpdatedAt(next, committedTasks, document !== undefined)
         : false
-      const mutated = this.projectTasks(next, committedTasks) || repaired
-      if (mutated) this.writeDataLocked(next)
+      const counters: RunCounterChanges = new Map()
+      const mutated = this.projectTasks(next, committedTasks, counters) || repaired
+      // 回执依赖已落盘的 Issue：有待清回执时，计数也不能只留在内存里
+      const counted = counters.size > 0 || this.deferredCounters.size > 0
+      if (mutated || (counted && (this.closed || !!document?.pendingIssueProjections?.length))) this.writeDataLocked(next)
+      else if (counters.size) this.deferCounters(next, counters)
       // Acknowledgement follows the Issue commit. Replaying after an ack write
       // failure finds the same run/report identities and cannot duplicate them.
       if (document?.pendingIssueProjections?.length) {
         const acknowledged = document.pendingIssueProjections
         delete document.pendingIssueProjections
         try {
-          atomicWriteJson(this.taskIndexFile, document, { compact: true })
+          io.write(document)
         } catch (error) {
           // 回执写失败回滚内存字段：provider 路径下 document 是 TaskStore 的共享缓存
           // 文档，提前删除会让下一次 sync 误判「无待回执」而永久丢失回执队列
@@ -378,7 +412,6 @@ export class IssueStore {
 
       // A failed write leaves both the old fingerprint and the old in-memory
       // snapshot intact, so the next sync retries the same projection.
-      this.data = mutated ? next : current
       this.lastTaskFingerprint = fingerprint
       this.fingerprintIdentity = identity
       this.rebuildLatestTasks(committedTasks)
@@ -452,6 +485,9 @@ export class IssueStore {
     this.closed = true
     clearTimeout(this.projectionTimer)
     this.projectionTimer = undefined
+    clearTimeout(this.counterTimer)
+    this.counterTimer = undefined
+    this.flushCounters()
   }
 
   /**
@@ -581,7 +617,8 @@ export class IssueStore {
     return mutated
   }
 
-  private projectTasks(data: Persisted, tasks: Task[]): boolean {
+  /** 返回是否有必须立即落盘的改动；只有计数不同的运行记进 counters，不算在内。 */
+  private projectTasks(data: Persisted, tasks: Task[], counters: RunCounterChanges): boolean {
     let mutated = false
     const deleted = new Set(data.deletedIssueIds ?? [])
     const deletedTasks = new Set(data.deletedTaskIds ?? [])
@@ -651,19 +688,26 @@ export class IssueStore {
     const reportKey = (issueId: string, runId: string) => JSON.stringify([issueId, runId])
     const legacyReportKey = (issueId: string, authorId: string, content: string, createdAt: number) => JSON.stringify([issueId, authorId, content, String(createdAt)])
     const reportsByRun = new Map<string, Comment>()
-    const legacyReportsByMatch = new Map<string, Comment[]>()
     for (const comment of data.comments) {
       if (comment.author.type !== 'agent') continue
       if (comment.runId !== undefined) {
         const key = reportKey(comment.issueId, comment.runId)
         if (!reportsByRun.has(key)) reportsByRun.set(key, comment)
       }
-      if (!comment.runId) {
+    }
+    // 键含评论全文，只有出现缺报告的收尾运行时才值得建
+    let legacyIndex: Map<string, Comment[]> | undefined
+    const legacyReportsByMatch = () => {
+      if (legacyIndex) return legacyIndex
+      legacyIndex = new Map()
+      for (const comment of data.comments) {
+        if (comment.author.type !== 'agent' || comment.runId) continue
         const key = legacyReportKey(comment.issueId, comment.author.id, comment.content, comment.createdAt)
-        const matching = legacyReportsByMatch.get(key) ?? []
-        matching.push(comment)
-        legacyReportsByMatch.set(key, matching)
+        const matching = legacyIndex.get(key)
+        if (matching) matching.push(comment)
+        else legacyIndex.set(key, [comment])
       }
+      return legacyIndex
     }
 
     for (const task of tasks) {
@@ -758,8 +802,9 @@ export class IssueStore {
       const currentRun = runsById.get(run.id)
       if (currentRun) {
         if (!sameRun(currentRun, run)) {
+          if (!onlyCountersDiffer(currentRun, run)) mutated = true
+          else if (!counters.has(run.id)) counters.set(run.id, { before: { ...currentRun }, after: currentRun })
           Object.assign(currentRun, run)
-          mutated = true
         }
       } else {
         data.runs.push(run)
@@ -782,7 +827,7 @@ export class IssueStore {
       const legacyKey = !report && reportContent && typeof task.endedAt === 'number'
         ? legacyReportKey(issue.id, expectedAuthorId, reportContent, task.endedAt)
         : undefined
-      const legacyReports = legacyKey ? legacyReportsByMatch.get(legacyKey) ?? [] : []
+      const legacyReports = legacyKey ? legacyReportsByMatch().get(legacyKey) ?? [] : []
       const legacyReport = legacyReports.length === 1 ? legacyReports[0] : undefined
       if (report) {
         if (reportContent !== report.content) {
@@ -793,7 +838,7 @@ export class IssueStore {
         // A legacy report can only be claimed by this one execution. Once it
         // has a runId, an identical later run receives its own report.
         legacyReport.runId = run.id
-        legacyReportsByMatch.delete(legacyKey!)
+        legacyReportsByMatch().delete(legacyKey!)
         reportsByRun.set(runReportKey, legacyReport)
         mutated = true
       } else if ((task.status === 'done' || task.status === 'failed') && reportContent) {

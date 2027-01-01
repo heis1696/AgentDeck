@@ -151,29 +151,38 @@
   border-radius: 0 var(--radius-md) var(--radius-md) 0;
   background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 7%, transparent) 0%, transparent 65%);
 }
-.chat-stream .log.chat .worklog.is-live::before {
-  content: '';
+.chat-stream .log.chat .worklog-laser {
   position: absolute;
   top: 0;
   bottom: 0;
   left: -2px;
   width: 2.5px;
+  overflow: hidden;
   border-radius: var(--radius-pill);
-  background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
-  background-size: 100% 220%;
   box-shadow: 0 0 8px var(--status-running-glow);
   pointer-events: none;
+  /* 滚出视口时不跑内层动画：视口外的动画上不了合成器，会占主线程逐帧空转 */
+  content-visibility: auto;
+}
+/* 渐变层高 = 可见高度 + 一个贴图周期（220%），只做平移，由外层裁切 */
+.chat-stream .log.chat .worklog-laser > i {
+  position: absolute;
+  top: -220%;
+  left: 0;
+  width: 100%;
+  height: 320%;
+  background: linear-gradient(180deg, var(--accent) 0%, var(--status-running) 50%, var(--accent) 100%);
+  background-size: 100% 68.75%;
   animation: chat-laser-flow 1.6s linear infinite;
 }
 .chat-stream .turn.is-streaming .turn-rule {
   background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 42%, transparent) 0%, color-mix(in srgb, var(--accent) 18%, transparent) 45%, transparent 100%);
 }
-/* 位移恰好一个贴图周期（220% 高度），向下且无接缝 */
+/* 位移恰好一个贴图周期，向下且无接缝 */
 @keyframes chat-laser-flow {
-  from { background-position: 0 0; }
-  to { background-position: 0 -183.333%; }
+  to { transform: translateY(68.75%); }
 }
-html[data-effects='calm'] .chat-stream .log.chat .worklog.is-live::before { animation: none; }
+html[data-effects='calm'] .chat-stream .log.chat .worklog-laser > i { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .chat-stream .log.chat .worklog.is-live::before { animation: none; }
+  .chat-stream .log.chat .worklog-laser > i { animation: none; }
 }
