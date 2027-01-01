@@ -9,6 +9,7 @@ export interface ToolCallContext {
   snap: McpContextSnapshot
   args: Record<string, unknown>
   rawArgs: unknown
+  connectionSignal?: AbortSignal
 }
 
 export function collectPendingAsyncReasons({ entry, runState }: ToolCallContext): string[] {

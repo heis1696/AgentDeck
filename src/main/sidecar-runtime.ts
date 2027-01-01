@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Issue, type RunTrigger, type Task } from '../shared/types'
+import { isMemoryBudget, type MemoryBudget } from '../shared/memory-budget'
 import { TaskStore } from './store'
 import { BackgroundTaskStore, reconcileBackgroundTasksOnStartup } from './background-task-store'
 import { IssueStore } from './issue-store'
@@ -60,6 +61,25 @@ function loadAgents(userDataDir: string): SidecarAgent[] {
   }).filter((agent) => agent.id && agent.name && agent.backend)
 }
 
+export interface GlobalBudgetSnapshot { version?: string; value: MemoryBudget | null }
+
+/**
+ * sidecar 按文件标识和修改时间缓存全局额度，识别同一时刻的原子替换。
+ * 缺文件、无字段或坏数据都回退 null（自动），绝不抛错阻塞 CLI 启动。
+ */
+export function readGlobalMemoryBudget(userDataDir: string, previous?: GlobalBudgetSnapshot): GlobalBudgetSnapshot {
+  const file = path.join(userDataDir, 'settings.json')
+  let version: string
+  try {
+    const stat = fs.statSync(file, { bigint: true })
+    version = `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+  } catch { return { value: null } }
+  if (previous?.version === version) return previous
+  const raw = readJson(file)
+  const budget = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as { memoryBudget?: unknown }).memoryBudget : undefined
+  return { version, value: isMemoryBudget(budget) ? budget : null }
+}
+
 /**
  * Business-brain runtime owned by the sidecar process. Electron may retain its
  * compatibility runner while migration is in progress, but all sidecar RPC
@@ -79,6 +99,7 @@ export class SidecarRuntime {
   readonly settings: AppSettings
   /** 家族临时备注库（与主进程 FamilyNoteStore 同构；userData/family-notes/*.json） */
   readonly familyNotes: FamilyNoteStore
+  private budgetSnapshot?: GlobalBudgetSnapshot
   private started = false
 
   constructor(readonly userDataDir: string) {
@@ -112,10 +133,22 @@ export class SidecarRuntime {
     })
     // 追问、压缩等命令不经过 start()，因此在构造时登记；首个 CLI 启动时才拉起辅助进程
     startProcessGuard({
-      onLimit: (hit) => appendDiagnostic(userDataDir, 'memory-limit', { host: 'sidecar', ...hit }),
+      onLimit: ({ label, taskId, pid, rootPid, scope, limits }) => appendDiagnostic(userDataDir, 'memory-limit', {
+        host: 'sidecar', label, taskId, rootPid, pid, scope,
+        processBytes: limits.processBytes, treeBytes: limits.treeBytes,
+        hitGiB: (scope === 'process' ? limits.processBytes : limits.treeBytes) / 1024 ** 3,
+        limits
+      }),
       onPressure: (tight) => { if (!tight) this.runner.pumpScheduler() },
       onError: (message) => appendDiagnostic(userDataDir, 'guard-error', { host: 'sidecar', message })
-    }, { lazy: true })
+    }, {
+      lazy: true,
+      // 新受管 CLI 启动时才取值：全局按 mtime 缓存读 settings.json（主进程保存后即可见），任务覆盖按 taskId 查本进程 store
+      budgets: {
+        global: () => (this.budgetSnapshot = readGlobalMemoryBudget(this.userDataDir, this.budgetSnapshot)).value,
+        task: (taskId) => this.store.get(taskId)?.memoryBudget
+      }
+    })
     this.runner.attachTeam(() => this.agents)
     this.runner.attachTaskService(this.taskService)
     // 家族临时备注挂接（sidecar 没有会议控制器：脑内会议查表不挂，会议成员家族经任务记录回溯）

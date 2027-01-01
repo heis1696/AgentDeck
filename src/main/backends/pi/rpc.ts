@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { isJsonObject, jsonString, killProcessTree, type KillProcessResult } from '../cli-common'
+import { isJsonObject, jsonString, killProcessTree, normalizeGuardTaskId, type KillProcessResult } from '../cli-common'
 import { PIPE_DRAIN_MS, watchRpcExit } from '../rpc-drain'
 import { piExecEnv } from './locator'
 import { guardProcess } from '../../platform/process-guard'
@@ -44,7 +44,7 @@ export class PiRpcConnection {
   onEvent: (event: Record<string, unknown>) => void = () => {}
   onWireActivity: (source: 'stdout' | 'stderr') => void = () => {}
 
-  constructor(command: string, prefixArgs: string[], args: string[], cwd: string) {
+  constructor(command: string, prefixArgs: string[], args: string[], cwd: string, taskId?: string) {
     let child: ChildProcess
     try {
       child = spawn(command, [...prefixArgs, ...args], {
@@ -58,7 +58,7 @@ export class PiRpcConnection {
       throw new Error(`启动 pi 失败: ${msg}`)
     }
     this.child = child
-    guardProcess(child, cwd)
+    guardProcess(child, cwd, normalizeGuardTaskId(taskId))
     this.child.stdin?.on('error', (error) => {
       if (this.exitedResolved || this.draining || this.stdinError) return
       this.stdinError = error

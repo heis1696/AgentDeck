@@ -22,6 +22,7 @@ export interface PiStartInput {
   systemPrompt?: string
   mcpEndpoint?: BackendMcpEndpoint
   extraMcpServers?: readonly BackendExtraMcpServer[]
+  taskId?: string
   turn?: BackendTurnStamp
   idleTimeoutMs?: number
 }

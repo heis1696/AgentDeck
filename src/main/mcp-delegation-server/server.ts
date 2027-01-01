@@ -7,7 +7,7 @@
 // - Run 结束、取消或换手后立即吊销 Token，拒绝迟到/越权调用；
 // - tools/list 按任务角色与基础能力在会话内保持静态稳定，不在回合间增删工具或改写描述，
 //   以最大化保护 Prompt Cache；越权/预算/实时可审核单号在 tools/call 与 agentdeck_context 运行时校验；
-// - 所有工具均为短平快同步返回（派单只校验+异步入队，严禁在 MCP tool call 内阻塞等子任务）。
+// - 派单只校验并异步入队，禁止阻塞等子任务。内存提额可等待人工审批，连接结束或运行退役即撤销。
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { RelayConclusionInput } from '../../shared/family'
@@ -58,6 +58,14 @@ function negotiateProtocolVersion(requested: unknown): string {
  * 由 TaskRunner 惰性持有，支持多任务并发注册独立 Bearer Token，关闭时彻底释放句柄。
  */
 export class McpDelegationServer {
+  private readonly approvalCalls = new Map<ActiveRunEntry, Set<AbortController>>()
+
+  private cancelApprovals(entry?: ActiveRunEntry) {
+    if (!entry) return
+    for (const call of this.approvalCalls.get(entry) ?? []) call.abort()
+    this.approvalCalls.delete(entry)
+  }
+
   private server: http.Server | null = null
   private listening: Promise<string> | null = null
   private baseUrl: string | null = null
@@ -169,10 +177,14 @@ export class McpDelegationServer {
     const existingToken = this.tokenByTaskId.get(binding.taskId)
     const existing = existingToken ? this.runsByToken.get(existingToken) : undefined
     if (existing && this.baseUrl) {
-      existing.binding = binding
-      existing.active = true
-      existing.fallbackState = createRunFeedbackState(binding.taskId, binding.runId)
-      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: this.toolsFor(existing).map((t) => t.name) }
+      // 已鉴权的 HTTP 请求（包括仍在等待权限的批次）持有旧登记，不能让后续调用借用新运行。
+      existing.active = false
+      this.cancelApprovals(existing)
+      const next = { ...existing, binding, active: true, fallbackState: createRunFeedbackState(binding.taskId, binding.runId) }
+      const deliveryTools = this.deliveryTools.get(existing)
+      if (deliveryTools) this.deliveryTools.set(next, deliveryTools)
+      this.runsByToken.set(next.token, next)
+      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: next.token, toolNames: this.toolsFor(next).map((t) => t.name) }
     }
     return this.registerRun(binding)
   }
@@ -185,6 +197,7 @@ export class McpDelegationServer {
     if (!entry) return
     if (runId !== undefined && entry.binding.runId !== runId) return
     entry.active = false
+    this.cancelApprovals(entry)
   }
 
   /** 吊销指定 Run 的 Token（Run 与连接一并销毁时调用） */
@@ -194,6 +207,7 @@ export class McpDelegationServer {
     const entry = this.runsByToken.get(token)
     if (entry && entry.binding.runId !== runId) return
     this.tokenByTaskId.delete(taskId)
+    this.cancelApprovals(this.runsByToken.get(token))
     this.runsByToken.delete(token)
   }
 
@@ -202,6 +216,7 @@ export class McpDelegationServer {
     const token = this.tokenByTaskId.get(taskId)
     if (!token) return
     this.tokenByTaskId.delete(taskId)
+    this.cancelApprovals(this.runsByToken.get(token))
     this.runsByToken.delete(token)
   }
 
@@ -290,6 +305,7 @@ export class McpDelegationServer {
 
   async close(): Promise<void> {
     this.runsByToken.clear()
+    for (const entry of this.approvalCalls.keys()) this.cancelApprovals(entry)
     this.tokenByTaskId.clear()
     const current = this.server
     this.server = null
@@ -397,7 +413,7 @@ export class McpDelegationServer {
         continue
       }
       const isNotification = msg.id === undefined
-      const response = await this.handleRpc(entry, msg)
+      const response = await this.handleRpc(entry, msg, res)
       if (!isNotification && response) responses.push(response)
     }
 
@@ -413,7 +429,24 @@ export class McpDelegationServer {
     res.end(JSON.stringify(isBatch ? responses : responses[0]))
   }
 
-  private async handleRpc(entry: ActiveRunEntry, msg: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+  private async callMemoryBudget(entry: ActiveRunEntry, args: unknown, res: http.ServerResponse) {
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    const calls = this.approvalCalls.get(entry) ?? new Set<AbortController>()
+    this.approvalCalls.set(entry, calls)
+    calls.add(controller)
+    res.once('close', cancel)
+    if (res.destroyed || this.runsByToken.get(entry.token) !== entry) cancel()
+    try {
+      return await executeToolCall(entry, AGENTDECK_MCP_TOOLS.memoryBudget, args, controller.signal)
+    } finally {
+      res.off('close', cancel)
+      calls.delete(controller)
+      if (!calls.size && this.approvalCalls.get(entry) === calls) this.approvalCalls.delete(entry)
+    }
+  }
+
+  private async handleRpc(entry: ActiveRunEntry, msg: JsonRpcRequest, res: http.ServerResponse): Promise<Record<string, unknown> | null> {
     const id = msg.id ?? null
     const params = asRecord(msg.params) ?? {}
     switch (msg.method) {
@@ -454,7 +487,9 @@ export class McpDelegationServer {
           return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Missing tool name' } }
         }
         try {
-          const outcome = await executeToolCall(entry, name, params.arguments)
+          const outcome = name === AGENTDECK_MCP_TOOLS.memoryBudget
+            ? await this.callMemoryBudget(entry, params.arguments, res)
+            : await executeToolCall(entry, name, params.arguments)
           return {
             jsonrpc: '2.0',
             id,

@@ -263,7 +263,8 @@ export function createWorkbuddyBackend(): AgentBackend {
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession = false,
     idleTimeoutMs?: number,
-    extraMcpServers?: readonly BackendExtraMcpServer[]
+    extraMcpServers?: readonly BackendExtraMcpServer[],
+    taskId?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveWorkbuddy()
@@ -354,6 +355,7 @@ export function createWorkbuddyBackend(): AgentBackend {
       args,
       cwd: workdir,
       stdin: prompt,
+      taskId,
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
@@ -531,6 +533,7 @@ export function createWorkbuddyBackend(): AgentBackend {
     workdir: string
     model?: string
     instructions?: string
+    taskId?: string
     onContextUsage?: (usage: ContextUsagePatch) => void
   }): Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }> => {
     const resolved = resolveWorkbuddy()
@@ -564,6 +567,7 @@ export function createWorkbuddyBackend(): AgentBackend {
       ],
       cwd: resolveBackendCwd(opts.workdir),
       stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
+      taskId: opts.taskId,
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
@@ -669,7 +673,7 @@ export function createWorkbuddyBackend(): AgentBackend {
         })
       })
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
       const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
@@ -695,7 +699,8 @@ export function createWorkbuddyBackend(): AgentBackend {
         mcpEndpoint,
         forkSession,
         turnIdleTimeoutMs,
-        extraMcpServers
+        extraMcpServers,
+        taskId
       )
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, undefined, isForkStart)
@@ -710,6 +715,7 @@ export function createWorkbuddyBackend(): AgentBackend {
           workdir: dir,
           model,
           instructions,
+          taskId,
           ...(rawEvents.onContextUsage ? { onContextUsage: rawEvents.onContextUsage } : {})
         }),
         async send(content, turnStamp, opts) {

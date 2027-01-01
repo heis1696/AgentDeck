@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { isJsonObject, killProcessTree, sameExecutablePath, type JsonValue, type KillProcessResult } from './cli-common'
+import { isJsonObject, killProcessTree, normalizeGuardTaskId, sameExecutablePath, type JsonValue, type KillProcessResult } from './cli-common'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 import { guardProcess } from '../platform/process-guard'
 
@@ -34,14 +34,14 @@ export class ZcodeConnection {
   private readonly cancelDrain: () => void
   exited = false
 
-  constructor(nodePath: string, zcodePath: string, cwd: string, extraEnv?: NodeJS.ProcessEnv) {
+  constructor(nodePath: string, zcodePath: string, cwd: string, extraEnv?: NodeJS.ProcessEnv, taskId?: string) {
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (sameExecutablePath(nodePath, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
     else delete env.ELECTRON_RUN_AS_NODE
     // provider 配置路径等按次覆盖（zcodeProviderRuntimeEnv）：必须在 ELECTRON_RUN_AS_NODE 处理之后并入
     Object.assign(env, extraEnv)
     this.child = spawn(nodePath, [zcodePath, 'app-server', '--stdio'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-    guardProcess(this.child, cwd)
+    guardProcess(this.child, cwd, normalizeGuardTaskId(taskId))
     this.child.stdout!.on('error', () => {})
     this.child.stdout!.setEncoding('utf8')
     this.child.stdout!.on('data', (chunk: string) => {

@@ -14,12 +14,14 @@ import type { TaskExpectation } from './store'
 import { SidecarRuntime } from './sidecar-runtime'
 import { jsonObject } from './backends/cli-common'
 import { hydrateRawTask } from './task-index-io'
+import { parseMemoryBudget } from '../shared/memory-budget'
 
 type JsonRecord = Record<string, unknown>
 /** 外部建单入口不接受内部身份字段：`officeAgentId`、`council` 及 P-1 调度身份/派单账字段均由
  *  服务端可信来源生成或继承，不得由外部请求注入。与桌面 IPC 的 parseTaskCreate 白名单同一口径。 */
 const INTERNAL_TASK_FIELDS = [
   'officeAgentId',
+  'memoryBudgetRequest',
   'council',
   'dispatchId',
   'requestSpanId',
@@ -28,6 +30,7 @@ const INTERNAL_TASK_FIELDS = [
   'delegateOwnerRunId'
 ] as const
 function assertNoInternalIdentity(input: JsonRecord): void {
+  if (input.memoryBudget !== undefined) parseMemoryBudget(input.memoryBudget)
   const found = INTERNAL_TASK_FIELDS.filter((field) => input[field] !== undefined)
   if (found.length) throw new Error(`任务参数不接受内部字段：${found.join('、')}`)
 }

@@ -2,7 +2,7 @@
 /**
  * 进程守护冒烟：真实 Job Object 的超限拦截、宿主崩溃后的整树清理、辅助进程退出不误杀，
  * 以及内存紧张时的派单暂停和异常退出记录。
- * 超限用例把上限压到 300MB，不会给系统造成内存压力。
+ * 分配由小额度和显式迭代上限约束。
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -30,8 +30,15 @@ const leftovers = new Set()
 
 try {
   const guardUrl = await bundle('src/main/platform/process-guard.ts', 'guard.mjs')
-  const { isTight, memoryLimits } = await import(guardUrl)
+  const { applyTaskMemoryBudget, isTight, memoryLimits } = await import(guardUrl)
   const GB = 1024 ** 3
+  const MiB = 1024 ** 2
+  const budget = (processMiB, treeMiB) => ({ processGiB: processMiB / 1024, treeGiB: treeMiB / 1024 })
+  const expectRejected = (result, reason) => {
+    assert.equal(result.ok, false)
+    assert.equal(result.updated, 0)
+    assert.match(result.error, reason)
+  }
 
   console.log('[1] 上限与紧张判定')
   assert.equal(memoryLimits(32 * GB).processBytes, 16 * GB)
@@ -42,34 +49,114 @@ try {
   assert.equal(isTight(at(3), false), true)
   assert.equal(isTight(at(5), true), true, '恢复阈值高于进入阈值')
   assert.equal(isTight(at(7), true), false)
+  expectRejected(await applyTaskMemoryBudget('', budget(128, 192)), /无效/)
+  expectRejected(await applyTaskMemoryBudget('demo', budget(192, 128)), /无效/)
+  expectRejected(await applyTaskMemoryBudget('demo', budget(128, 192)), process.platform === 'win32' ? /未启动/ : /不支持/)
 
   if (process.platform === 'win32') {
-    // 宿主独立成进程才能验证「宿主崩溃」。300MB 上限通过改写打包产物注入，不为测试开后门。
-    const small = path.join(work, 'guard-small.mjs')
-    const source = fs.readFileSync(path.join(work, 'guard.mjs'), 'utf8')
-    const patched = source.replace('limits = memoryLimits()', 'limits = { processBytes: 300 * 1024 * 1024, treeBytes: 900 * 1024 * 1024 }')
-    assert.notEqual(patched, source, '注入测试上限')
-    fs.writeFileSync(small, patched)
+    // 宿主独立成进程才能验证「宿主崩溃」。通过与实际宿主相同的配置入口限制测试用量。
     const host = path.join(work, 'host.mjs')
+    const cli = path.join(work, 'cli.mjs')
+    const budgetCli = path.join(work, 'budget-cli.mjs')
     fs.writeFileSync(host, `
-import { spawn } from 'node:child_process'
-import { startProcessGuard, guardProcess, memorySample } from ${JSON.stringify(pathToFileURL(small).href)}
+import childProcess, { spawn } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { createInterface } from 'node:readline'
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
-startProcessGuard({ onLimit: (hit) => say({ limit: hit }), onError: (error) => say({ error }) })
-const child = spawn(process.execPath, [${JSON.stringify(path.join(work, 'cli.mjs'))}, process.argv[2]], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
-guardProcess(child, 'demo')
-child.stdout.pipe(process.stdout, { end: false })
+const mode = process.argv[2]
+const roots = new Map()
+let helperInput
+if (mode === 'budgets') {
+  const originalSpawn = spawn
+  childProcess.spawn = (file, ...args) => {
+    const child = originalSpawn(file, ...args)
+    if (file === 'powershell.exe') {
+      helperInput = child.stdin
+      createInterface({ input: child.stdout }).on('line', (line) => {
+        if (/^updated \\d+ error expired$/.test(line)) say({ expired: true })
+      })
+    }
+    return child
+  }
+  syncBuiltinESMExports()
+}
+const { applyTaskMemoryBudget, effectiveMemoryBudget, startProcessGuard, guardProcess, memorySample } = await import(${JSON.stringify(guardUrl)})
+startProcessGuard({ onLimit: (hit) => say({ limit: hit }), onError: (error) => say({ error }) }, {
+  budgets: {
+    global: () => mode === 'budgets' ? ${JSON.stringify(budget(144, 272))} : ${JSON.stringify(budget(300, 900))},
+    task: (id) => id === 'task b' ? ${JSON.stringify(budget(112, 240))} : undefined
+  }
+})
+if (mode === 'budgets') {
+  for (const [name, task] of [['a', 'task a'], ['a-extra', 'task a'], ['b', 'task b'], ['shared']]) {
+    const child = spawn(process.execPath, [${JSON.stringify(budgetCli)}, name], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true })
+    guardProcess(child, name, task)
+    roots.set(name, child)
+    say({ root: name, cli: child.pid, effective: effectiveMemoryBudget(task) })
+  }
+} else {
+  const child = spawn(process.execPath, [${JSON.stringify(cli)}, mode], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+  guardProcess(child, 'demo', 'demo')
+  child.stdout.pipe(process.stdout, { end: false })
+}
+process.on('message', async (request) => {
+  if (request.exitRoot) { roots.get(request.exitRoot).send('exit'); return }
+  if (request.killHelper) process.kill(request.killHelper, 'SIGKILL')
+  if (request.stallHelper) helperInput.cork()
+  try {
+    say({ response: request.id, result: await applyTaskMemoryBudget(request.task, request.budget) })
+  } finally {
+    if (request.stallHelper) helperInput.uncork()
+  }
+})
 const timer = setInterval(() => { if (memorySample()) { clearInterval(timer); say({ sample: memorySample() }) } }, 50)
 setInterval(() => {}, 1000)
 `)
+    fs.writeFileSync(budgetCli, `
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+const say = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const [name, probe] = process.argv.slice(2)
+if (probe) {
+  const marker = (op) => join(import.meta.dirname, name + '-' + op)
+  const held = []
+  say({ probe: name, grandchild: process.pid })
+  const timer = setInterval(() => {
+    if (existsSync(marker('exit'))) process.exit(0)
+    if (held.length || !existsSync(marker('allocate'))) return
+    try {
+      for (let i = 0; i < 21; i++) held.push(Buffer.alloc(8 * 1024 ** 2, 1))
+    } catch (error) {
+      if (error.code !== 'ERR_MEMORY_ALLOCATION_FAILED') throw error
+      process.exitCode = 1
+      clearInterval(timer)
+      clearTimeout(fallback)
+      say({ allocationFailed: name, mib: held.length * 8 })
+      return
+    }
+    say({ allocated: name, mib: held.length * 8 })
+  }, 50)
+  const fallback = setTimeout(() => { clearInterval(timer); process.exit(0) }, 60_000)
+} else {
+  const probes = name === 'a' ? ['a1', 'a2'] : name === 'a-extra' ? [] : [name]
+  for (const id of probes) {
+    const child = spawn(process.execPath, [import.meta.filename, id, 'probe'], {
+      detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true
+    })
+    child.unref()
+  }
+  process.on('message', (cmd) => { if (cmd === 'exit') process.exit(0) })
+}
+`)
     // cli → 孙进程：hog 逐步吃内存；idle 只是活着
-    fs.writeFileSync(path.join(work, 'cli.mjs'), `
+    fs.writeFileSync(cli, `
 import { spawn } from 'node:child_process'
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
 const mode = process.argv[2]
 const run = () => {
   const code = mode === 'hog'
-    ? 'const a=[];setInterval(()=>{ if(a.length>60) process.exit(0); a.push(Buffer.alloc(20*1024*1024,1)) },20)'
+    ? 'const a=[];setInterval(()=>{ if(a.length>=18) process.exit(0); a.push(Buffer.alloc(20*1024*1024,1)) },20)'
     : 'setInterval(()=>{},1000)'
   const g = spawn(process.execPath, ['-e', code], { stdio: 'ignore', windowsHide: true, detached: mode !== 'hog' })
   if (mode === 'orphan') g.unref()
@@ -80,8 +167,9 @@ const run = () => {
 if (mode === 'idle') run(); else if (mode === 'hog') setTimeout(run, 4000)
 if (mode === 'orphan') { run(); setTimeout(() => process.exit(0), 2500) } else setInterval(() => {}, 1000)
 `)
+    let requestId = 0
     const startHost = (mode) => {
-      const child = spawn(process.execPath, [host, mode], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+      const child = spawn(process.execPath, [host, mode], { stdio: ['ignore', 'pipe', 'inherit', 'ipc'], windowsHide: true })
       const seen = []
       let buffer = ''
       child.stdout.setEncoding('utf8').on('data', (chunk) => {
@@ -95,7 +183,12 @@ if (mode === 'orphan') { run(); setTimeout(() => process.exit(0), 2500) } else s
         }
       })
       leftovers.add(child.pid)
-      return { child, find: (key) => seen.find((item) => key in item), seen }
+      const apply = async (task, value, options) => {
+        const id = ++requestId
+        child.send({ id, task, budget: value, ...options })
+        return (await until(() => seen.find((item) => item.response === id), 15_000, `调额结果 ${task}`)).result
+      }
+      return { child, find: (key) => seen.find((item) => key in item), seen, apply }
     }
     const helperOf = (pid) => Number(execFileSync('powershell.exe', ['-NoProfile', '-Command',
       `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid} AND Name='powershell.exe'").ProcessId`], { encoding: 'utf8' }).trim())
@@ -128,7 +221,7 @@ if (mode === 'orphan') { run(); setTimeout(() => process.exit(0), 2500) } else s
     await until(() => lost.find('sample') && lost.find('cli'), 30_000, '守护就绪')
     await sleep(1500)
     const kept = lost.find('cli')
-    process.kill(helperOf(lost.child.pid), 'SIGKILL')
+    expectRejected(await lost.apply('demo', budget(384, 900), { killHelper: helperOf(lost.child.pid) }), /辅助进程/)
     await until(() => lost.find('error'), 5_000, '上报守护退出')
     await sleep(500)
     assert.ok(alive(kept.cli) && alive(kept.grandchild), '任务未被误杀')
@@ -144,6 +237,61 @@ if (mode === 'orphan') { run(); setTimeout(() => process.exit(0), 2500) } else s
     assert.ok(alive(ids2.grandchild), '仍在运行的后代未被回收误杀')
     orphan.child.kill('SIGKILL')
     await until(() => !alive(ids2.grandchild), 5_000, '后代清理')
+
+    console.log('[4c] 同宿主审批调额，保留退出根 PID，隔离其他任务与共享进程')
+    const budgets = startHost('budgets')
+    const row = (key, name) => budgets.seen.find((item) => item[key] === name)
+    const getRow = (key, name) => until(() => row(key, name), 15_000, `${key} ${name}`)
+    const a = await getRow('root', 'a')
+    const aExtra = await getRow('root', 'a-extra')
+    const b = await getRow('root', 'b')
+    const shared = await getRow('root', 'shared')
+    const a1 = await getRow('probe', 'a1')
+    const a2 = await getRow('probe', 'a2')
+    const bProbe = await getRow('probe', 'b')
+    const sharedProbe = await getRow('probe', 'shared')
+    assert.deepEqual(a.effective, budget(144, 272))
+    assert.deepEqual(b.effective, budget(112, 240))
+    await until(() => budgets.find('sample'), 30_000, '内存采样')
+    // 确认两个 Job 都已登记，再令其中一个根进程先退出。
+    assert.deepEqual(await budgets.apply('task a', budget(144, 272)), { ok: true, updated: 2 })
+    budgets.child.send({ exitRoot: 'a' })
+    await until(() => !alive(a.cli), 5_000, '任务 A 根退出')
+    await sleep(2200) // 至少一轮 Job 回收，仍有两个存活后代
+    assert.ok(alive(a1.grandchild) && alive(a2.grandchild))
+    expectRejected(await budgets.apply('shared', budget(240, 320)), /没有活跃/)
+    expectRejected(await budgets.apply('task b', budget(320, 240)), /无效/)
+    assert.deepEqual(await budgets.apply('task a', budget(240, 320)), { ok: true, updated: 2 })
+    const mark = (name, op) => fs.writeFileSync(path.join(work, `${name}-${op}`), '')
+    const hitFor = (pid) => until(() => budgets.seen.find(({ limit }) => limit?.pid === pid)?.limit, 10_000, `触顶 PID ${pid}`)
+    const expectedHit = (label, taskId, rootPid, pid, scope, processMiB, treeMiB) => ({
+      label, ...(taskId ? { taskId } : {}), rootPid, pid, scope,
+      limits: { processBytes: processMiB * MiB, treeBytes: treeMiB * MiB }
+    })
+    mark('a1', 'allocate')
+    assert.equal((await getRow('allocated', 'a1')).mib, 168, '实际分配超过原单进程额度')
+    mark('a2', 'allocate')
+    assert.deepEqual(await hitFor(a2.grandchild), expectedHit('a', 'task a', a.cli, a2.grandchild, 'tree', 240, 320))
+    assert.ok((await getRow('allocationFailed', 'a2')).mib < 168)
+    await until(() => !alive(a2.grandchild), 5_000, '任务 A 整树触顶的进程退出')
+    mark('a1', 'exit')
+    budgets.child.send({ exitRoot: 'a-extra' })
+    await until(() => !alive(a1.grandchild) && !alive(aExtra.cli), 5_000, '任务 A 作业清空')
+    expectRejected(await budgets.apply('task a', budget(240, 320)), /没有活跃/)
+
+    // 请求超时以后才送到真实 helper，原任务额度必须继续生效。
+    expectRejected(await budgets.apply('task b', budget(240, 320), { stallHelper: true }), /超时/)
+    await until(() => budgets.find('expired'), 5_000, 'helper 拒绝过期调额')
+    mark('b', 'allocate')
+    assert.deepEqual(await hitFor(bProbe.grandchild), expectedHit('b', 'task b', b.cli, bProbe.grandchild, 'process', 112, 240))
+    assert.ok((await getRow('allocationFailed', 'b')).mib < 168)
+    mark('shared', 'allocate')
+    assert.deepEqual(await hitFor(sharedProbe.grandchild), expectedHit('shared', undefined, shared.cli, sharedProbe.grandchild, 'process', 144, 272))
+    assert.ok((await getRow('allocationFailed', 'shared')).mib < 168)
+    assert.equal(budgets.seen.some(({ allocated }) => allocated === 'b' || allocated === 'shared'), false)
+    budgets.child.kill('SIGKILL')
+    await until(() => !alive(b.cli) && !alive(shared.cli) && !alive(bProbe.grandchild) && !alive(sharedProbe.grandchild), 5_000, '隔离 Job 清理')
+    console.log('[4c] A 两个 Job 已更新，分配 168 MiB 成功，320 MiB 整树额度触顶；B 和共享 Job 仍按各自原额度拦截')
   } else console.log('[skip] Job Object 用例只在 Windows 运行')
 
   console.log('[5] 内存告急时暂停派单，空闲时仍放行')

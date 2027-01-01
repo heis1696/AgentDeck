@@ -29,6 +29,7 @@ import { isTaskCouncilMeta } from '../shared/inner-council'
 import { isTaskConsultMeta } from '../shared/consult'
 import { isTaskBorrowMeta } from '../shared/borrow'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
+import { isMemoryBudget, isMemoryBudgetRequest } from '../shared/memory-budget'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { isWorktreeLockedForDelete, worktreePathKey } from './git'
 import { archiveChanges, normalizeRelayFields, persistRelayArchive, readRelayArchive, type RelayArchive } from './relay-archive'
@@ -36,7 +37,7 @@ import { EventCountCache, EventLog } from './event-log'
 import { normalizePendingFollowUps } from './pending-follow-up'
 import { normalizeFeedbackDelivery } from '../shared/feedback-delivery'
 import { taskReportVersion } from './execution/feedback-journal'
-import { DerivedTaskFiles, TaskIndexIO, derivedWorkOf, type DetachedGitDiffs } from './task-index-io'
+import { DerivedTaskFiles, TASK_INDEX_FIELDS, TaskIndexIO, derivedWorkOf, type DetachedGitDiffs } from './task-index-io'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
 
 /** Version of the task index envelope, independent from per-task snapshots. */
@@ -63,16 +64,6 @@ type LegacyTask = Partial<Task> & {
   mode?: string
   squad?: { integrationBranch?: string; integrationNote?: string }
 }
-
-/** Current on-disk Task shape. Unknown keys must not become implicit schema. */
-const TASK_INDEX_FIELDS = [
-  'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
-  'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
-  'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
-  'roundsUsed', 'handoff', 'continuousRelay', 'relayPlans', 'relayProgress', 'relayMessages', 'relayActions', 'relayGuard', 'relayResources', 'relayControl', 'relayIntent', 'relayRechecked', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'predictionRunModel', 'checkpointOrigin', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
-  'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'deliveryHandoff', 'deliveryReview', 'deliveryTransferToTaskId', 'deliveryIntegrationNeedsReview', 'delegateSourceRunId', 'delegateOwnerRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'feedbackDelivery', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
-] as const
 
 const MAX_BACKGROUND_WAIT_TASKS = 32
 
@@ -303,6 +294,9 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (out.consult !== undefined && !isTaskConsultMeta(out.consult)) delete out.consult
   if (out.borrow !== undefined && !isTaskBorrowMeta(out.borrow)) delete out.borrow
   if (out.investigation !== true) delete out.investigation
+  // 内存额度/审批凭据结构不合法一律删除，不让伪造值成为隐式 schema（凭据仅 store 内部事务与恢复可写，建单白名单不收注入）
+  if (!isMemoryBudget(out.memoryBudget)) delete out.memoryBudget
+  if (!isMemoryBudgetRequest(out.memoryBudgetRequest)) delete out.memoryBudgetRequest
 
   // P-1 协作调度身份与派单账清洗：三个标识字段必须是非空字符串否则删除；
   // 派单账走 normalizeDispatchLedger 剔除非法跨度/记录，整体无效或版本未知时删字段而非丢弃任务。
@@ -477,7 +471,7 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
   'requestSpanId' | 'segmentId' | 'dispatchId' | 'dispatchLedger' |
-  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion'>>
+  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion' | 'memoryBudget'>>
 
 export type DispatchLedgerMutator = (current: DispatchLedger | undefined, task: Task) => DispatchLedger | undefined
 
@@ -834,7 +828,7 @@ export class TaskStore {
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
             'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger',
-            'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation'] as const
+            'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'memoryBudget'] as const
           for (const field of fields) {
             const value = input[field]
             if (value || typeof value === 'number') Object.assign(task, { [field]: value })

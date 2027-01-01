@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Windows 内存保护 · 交互参考</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f6f8;color:#202837;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;margin:40px auto;max-width:660px;padding:0 16px}
+section{background:white;border:1px solid #dbe0e8;border-radius:14px;padding:20px;margin:10px 0 30px}
+header,footer,.pair{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h2{font-size:16px;margin:0}small,p{font-size:13px;color:#606b7e}button,select,input{background:white;color:inherit;font:inherit;border:1px solid #ced6df;padding:6px 11px;border-radius:8px}
+button.primary{background:#335cd5;color:white;border-color:transparent}label{flex:1;min-width:130px;font-size:13px}input{display:block;width:100%;margin-top:5px;font-size:15px;font-variant-numeric:tabular-nums}
+footer{justify-content:end}summary{cursor:pointer;font-weight:600}details[open] summary{margin-bottom:14px}p{margin:10px 0}.pair{margin:12px 0}summary small{font-weight:400;margin-left:8px}
+</style>
+<small>设置 / 常规 / 执行</small>
+<section><header><h2>内存保护</h2><select aria-label="默认额度"><option>自动</option><option selected>自定义</option></select></header>
+<p>Windows 按提交量限制每棵进程树。自动按物理内存的 50% 和 75% 计算，最低分别为 6 和 10 GiB。</p>
+<div class="pair"><label>单进程上限（GiB）<input type="number" value="16"></label><label>整树上限（GiB）<input type="number" value="24"></label></div>
+<p>仅影响新启动的进程树。提高上限可能耗尽系统可用内存，告急时仍会暂停派单。</p>
+<footer><button>恢复自动</button><button class="primary">保存额度</button></footer></section>
+<small>创建任务 / 更多选项</small>
+<section><details open><summary>内存额度 <small>仅本任务 · 20 / 26 GiB</small></summary>
+<header>Windows 进程树<select aria-label="本次额度"><option>跟随全局</option><option selected>仅本任务</option></select></header>
+<div class="pair"><label>单进程上限（GiB）<input type="number" value="20"></label><label>整树上限（GiB）<input type="number" value="26"></label></div>
+<p>整树包含该进程和所有后代。子单和共享服务仍使用全局设置。</p></details></section></html>

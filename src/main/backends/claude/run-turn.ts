@@ -32,7 +32,8 @@ export async function runClaudeTurn(
   idleTimeoutMs?: number,
   thinkingProtocol?: string,
   extraMcpServers?: readonly BackendExtraMcpServer[],
-  options?: ClaudeBackendOptions
+  options?: ClaudeBackendOptions,
+  taskId?: string
 ): Promise<{ sessionId: string } & BackendTurnResult> {
   const sink = events.openPromptPrediction?.()
   const config: ClaudeTurnConfig = {
@@ -49,7 +50,8 @@ export async function runClaudeTurn(
     idleTimeoutMs,
     thinkingProtocol,
     extraMcpServers,
-    ...(options?.pidRegistry ? { pidRegistry: options.pidRegistry } : {})
+    ...(options?.pidRegistry ? { pidRegistry: options.pidRegistry } : {}),
+    taskId
   }
   const resolved = resolveCli('claude')
   if (!resolved) throw new Error('PATH 上找不到 claude')
@@ -164,6 +166,7 @@ export async function runClaudeTurn(
     args,
     cwd: workdir,
     stdin: prompt,
+    taskId,
     // API 预设连接覆盖：与 cc-switch 同机制（env 快照），但不写全局 settings.json；
     // 思考强度走同一 env 对象注入（effort 档 + 兼容老模型的预算），互不覆盖
     env: {

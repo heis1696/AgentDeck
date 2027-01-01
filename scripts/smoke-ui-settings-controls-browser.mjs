@@ -479,6 +479,8 @@ try {
 
   let geometryCases = 0
   for (const width of [1440, 980]) {
+    // 上一组刻意触发保存失败，等真实提示消失再测下一个视口的控件命中。
+    await page.locator('.toast-error').first().waitFor({ state: 'hidden', timeout: 12000 })
     await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
     for (const theme of ['dark', 'light']) {
       await page.evaluate(async (value) => { await window.__settings.probe.resetAll(); await window.agentdeck.settings.set({ theme: value }) }, theme)

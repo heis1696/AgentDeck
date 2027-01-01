@@ -238,6 +238,7 @@ export interface PresetInfo {
 }
 
 export interface TaskCreateInput {
+  memoryBudget?: import('./memory-budget').MemoryBudget
   title: string
   prompt: string
   workdir: string
@@ -258,6 +259,7 @@ export interface TaskCreateInput {
 }
 
 export interface IssueCreateInput {
+  memoryBudget?: import('./memory-budget').MemoryBudget
   title: string
   description: string
   workdir: string

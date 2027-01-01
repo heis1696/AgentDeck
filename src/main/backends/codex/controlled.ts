@@ -43,7 +43,7 @@ function connect(opts: StartOptions) {
   const cwd = resolveBackendCwd(opts.workdir)
   const mcp = buildCodexMcpOverrides(opts.mcpEndpoint, opts.extraMcpServers)
   const rpc = new CodexRpcConnection(resolved, {
-    cwd, args: ['-c', 'approvals_reviewer="user"', ...codexSystemArgs(opts.systemPrompt), ...mcp.args], env: mcp.env
+    cwd, args: ['-c', 'approvals_reviewer="user"', ...codexSystemArgs(opts.systemPrompt), ...mcp.args], env: mcp.env, taskId: opts.taskId
   })
   return { rpc, cwd }
 }

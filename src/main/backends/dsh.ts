@@ -37,7 +37,8 @@ export function createDshBackend(
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     /** 凭证桥接：headless 走用户自己的 profile，凭证行只能经 --patch 覆盖层改指 */
-    credentials: DshCredentialsBridge | null = null
+    credentials: DshCredentialsBridge | null = null,
+    taskId?: string
   ): Promise<{ response: string; ok: boolean; error?: string }> => {
     // 每次调用现取设置，设置页改路径后无需重启即可生效
     const inst = resolveDshInstallation(getPaths().dshPath || undefined)
@@ -68,6 +69,7 @@ export function createDshBackend(
       prefixArgs: [dsh.bin],
       args: ['--profile', 'headless', ...(credentials ? ['--patch', credentials.patchPath] : []), prompt],
       cwd: resolveBackendCwd(workdir),
+      taskId,
       // node 可能是 electron 充当（findSystemNode 找不到时的回退）：
       // 不加此标记会按 GUI 应用启动、不退出，子任务只能等看门狗超时
       env: { ELECTRON_RUN_AS_NODE: '1' },
@@ -146,7 +148,7 @@ export function createDshBackend(
       })
     },
     async start(args) {
-      const { prompt, workdir, events: rawEvents, mode, model, thinking, thinkingProtocol, turn, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers } = args
+      const { prompt, workdir, events: rawEvents, mode, model, thinking, thinkingProtocol, taskId, turn, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers } = args
       const inst = resolveDshInstallation(getPaths().dshPath || undefined)
       if (inst.invalidCustomPath) {
         throw Object.assign(new Error(`指定的 dsh 路径无效或不可执行：${inst.invalidCustomPath}`), { delivery: 'not_sent' as const })
@@ -176,7 +178,7 @@ export function createDshBackend(
         try {
           // ACP owns its per-turn binding. Passing an already-bound channel
           // would force every later turn back onto the first turn's stamp.
-          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers })
+          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials, resumeSessionId, systemPrompt, mcpEndpoint, extraMcpServers, taskId })
         } catch (e) {
           if (resumeSessionId || mcpEndpoint || !(e instanceof AcpBootError) || !canReplayTurn(e)) throw e
           const events = bindTurn(rawEvents, turn)
@@ -188,7 +190,7 @@ export function createDshBackend(
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // headless 没有系统提示层：宿主提示拼在任务前，不能丢
       const headlessPrompt = systemPrompt?.trim() ? `${systemPrompt}\n\n${prompt}` : prompt
-      const r = await runOnce(headlessPrompt, workdir, events, (runner) => { own = runner }, credentials)
+      const r = await runOnce(headlessPrompt, workdir, events, (runner) => { own = runner }, credentials, taskId)
       if (!r.ok) throw new Error(r.error || 'dsh 回合失败')
       return {
         sessionId: `dsh_${Date.now().toString(36)}`,

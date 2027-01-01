@@ -18,6 +18,15 @@ const legacyIssue = validation.parseIssueCreate({ title: 'Keep', description: 'w
 if (legacyIssue.title !== 'Keep' || 'titleAuto' in legacyIssue) throw new Error('legacy title flag reached task creation')
 const task = validation.parseTaskCreate({ title: 'x', prompt: 'p', workdir: '' })
 if (task.title !== 'x' || task.prompt !== 'p') throw new Error('valid task was rejected')
+for (const [parse, input] of [[validation.parseTaskCreate, { title: 't', prompt: 'p' }], [validation.parseIssueCreate, { title: 'i', description: 'p' }]]) {
+  const memoryBudget = { processGiB: 2.5, treeGiB: 4 }
+  assert.deepEqual(parse({ ...input, memoryBudget }).memoryBudget, memoryBudget)
+  assert.equal(Object.hasOwn(parse(input), 'memoryBudget'), false)
+  for (const invalid of [null, {}, { ...memoryBudget, treeGiB: 1 }, { ...memoryBudget, approve: true }]) {
+    assert.throws(() => parse({ ...input, memoryBudget: invalid }))
+  }
+  assert.throws(() => parse({ ...input, memoryBudgetRequest: { approve: true } }))
+}
 assert.equal(task.continuousRelay, undefined)
 assert.equal(validation.parseTaskCreate({ title: 'phase', prompt: 'p', continuousRelay: true }).continuousRelay, true)
 assert.equal(validation.parseIssueCreate({ title: 'phase', description: 'p', continuousRelay: true }).continuousRelay, true)
@@ -82,6 +91,13 @@ expectReject(() => validation.parseSettingsPatch({ delegateMaxTotalRounds: 201 }
 expectReject(() => validation.parseSettingsPatch({ delegateMaxDepth: 11 }), 'delegate depth above 10')
 expectReject(() => validation.parseSettingsPatch({ doomLoopThreshold: 1 }), 'doom threshold below 2')
 expectReject(() => validation.parseSettingsPatch({ worktreeMaxAgeDays: 366 }), 'worktree age above 365')
+// Windows 内存额度：合法对象放行并归一化，null = 清空回自动，坏值拒收
+assert.deepEqual(validation.parseSettingsPatch({ memoryBudget: { processGiB: 4, treeGiB: 8 } }).memoryBudget, { processGiB: 4, treeGiB: 8 })
+assert.deepEqual(validation.parseSettingsPatch({ memoryBudget: { processGiB: 1.5, treeGiB: 16 } }).memoryBudget, { processGiB: 1.5, treeGiB: 16 })
+assert.equal(validation.parseSettingsPatch({ memoryBudget: null }).memoryBudget, null)
+for (const bad of [4, '8', true, [], { processGiB: 8, treeGiB: 4 }, { processGiB: 0, treeGiB: 8 }, { processGiB: 4 }, { treeGiB: 8 }, { processGiB: 4, treeGiB: 8, note: 'x' }, { processGiB: 2, treeGiB: 2 ** 61 }]) {
+  expectReject(() => validation.parseSettingsPatch({ memoryBudget: bad }), `invalid memory budget ${JSON.stringify(bad)}`)
+}
 expectReject(() => validation.parseContent(''), 'empty content')
 const automation = validation.parseAutomationCreate({ name: 'daily', prompt: 'check', workdir: '', scheduleMinutes: 15, output: 'issue', enabled: true })
 if (automation.scheduleMinutes !== 15 || automation.output !== 'issue') throw new Error('valid automation was rejected')
@@ -200,14 +216,17 @@ const loadFixture = async (source, name) => {
 try {
   globalThis.__ipcValidationHandlers = new Map()
   globalThis.__ipcValidationDir = fixtureDir
-  const [{ registerTaskIpc }, { registerIssueIpc }, { TaskService }, { TaskStore }, { draftAgent }, { assessTaskThinking }, { startSidecarServer }] = await Promise.all([
+  const [{ registerTaskIpc }, { registerIssueIpc }, { TaskService }, { TaskStore }, { draftAgent }, { assessTaskThinking }, { startSidecarServer }, { loadSettings }, { readGlobalMemoryBudget }, { startProcessGuard, effectiveMemoryBudget }] = await Promise.all([
     loadFixture('src/main/ipc/tasks.ts', 'tasks-ipc'),
     loadFixture('src/main/ipc/issues.ts', 'issues-ipc'),
     loadFixture('src/main/task-service.ts', 'task-service'),
     loadFixture('src/main/store.ts', 'task-store'),
     loadFixture('src/main/agent-forge.ts', 'agent-forge'),
     loadFixture('src/main/thinking-triage.ts', 'thinking-triage'),
-    loadFixture('src/main/sidecar-server.ts', 'sidecar-server')
+    loadFixture('src/main/sidecar-server.ts', 'sidecar-server'),
+    loadFixture('src/main/settings.ts', 'settings'),
+    loadFixture('src/main/sidecar-runtime.ts', 'sidecar-runtime'),
+    loadFixture('src/main/platform/process-guard.ts', 'process-guard')
   ])
   const systemAgentIds = ['ag_git', 'ag_forge', 'ag_triage']
   const rejection = '系统内置 Agent 仅用于平台专用能力，不能作为普通任务执行人'
@@ -323,6 +342,59 @@ try {
     assert.equal(sidecarTasks.find((task) => task.id === issueResult.body.result.taskId)?.agentId, 'ag_codex')
   } finally {
     await sidecar.close()
+  }
+
+  // Electron 读取侧：合法值保留；旧档无字段保持缺省（undefined=自动）；坏数据归 null（自动）而不是抛错
+  const settingsFile = path.join(fixtureDir, 'settings.json')
+  fs.writeFileSync(settingsFile, JSON.stringify({ theme: 'dark', memoryBudget: { processGiB: 2, treeGiB: 8 } }))
+  assert.deepEqual(loadSettings().memoryBudget, { processGiB: 2, treeGiB: 8 })
+  fs.writeFileSync(settingsFile, JSON.stringify({ theme: 'dark' }))
+  assert.equal(loadSettings().memoryBudget, undefined)
+  fs.writeFileSync(settingsFile, JSON.stringify({ memoryBudget: { processGiB: 8, treeGiB: 4 } }))
+  assert.equal(loadSettings().memoryBudget, null)
+  fs.writeFileSync(settingsFile, JSON.stringify({ memoryBudget: 'auto' }))
+  assert.equal(loadSettings().memoryBudget, null)
+  fs.writeFileSync(settingsFile, '{broken json')
+  assert.equal(loadSettings().memoryBudget, undefined)
+  fs.rmSync(settingsFile, { force: true })
+
+  // sidecar 独立进程：按 mtime 缓存读全局额度——主进程保存设置后无需重启即可见，坏数据回退自动
+  const budgetDir = path.join(fixtureDir, 'budget-settings')
+  fs.mkdirSync(budgetDir, { recursive: true })
+  const budgetFile = path.join(budgetDir, 'settings.json')
+  // 连续写入的 mtime 可能落在同一精度窗口，显式错开保证缓存失效
+  const bump = (seconds) => { const t = new Date(Date.now() + seconds * 1000); fs.utimesSync(budgetFile, t, t) }
+  let budgetSnapshot = readGlobalMemoryBudget(budgetDir)
+  assert.equal(budgetSnapshot.value, null, 'missing settings.json falls back to auto')
+  fs.writeFileSync(budgetFile, JSON.stringify({ memoryBudget: { processGiB: 3, treeGiB: 12 } }))
+  bump(1)
+  budgetSnapshot = readGlobalMemoryBudget(budgetDir, budgetSnapshot)
+  assert.deepEqual(budgetSnapshot.value, { processGiB: 3, treeGiB: 12 }, 'sidecar must see the saved global budget')
+  assert.deepEqual(readGlobalMemoryBudget(budgetDir, budgetSnapshot).value, { processGiB: 3, treeGiB: 12 })
+  fs.writeFileSync(budgetFile, JSON.stringify({ memoryBudget: { processGiB: 12, treeGiB: 3 } }))
+  bump(2)
+  assert.equal(readGlobalMemoryBudget(budgetDir, budgetSnapshot).value, null, 'bad global budget data falls back to auto')
+  fs.writeFileSync(budgetFile, JSON.stringify({ memoryBudget: null }))
+  bump(3)
+  assert.equal(readGlobalMemoryBudget(budgetDir, budgetSnapshot).value, null, 'explicit null stays auto')
+  fs.unlinkSync(budgetFile)
+  assert.equal(readGlobalMemoryBudget(budgetDir, budgetSnapshot).value, null, 'deleted settings must invalidate cached budget')
+
+  if (process.platform === 'win32') {
+    // 宿主 budgets 数据源的取值语义：任务覆盖 > 全局 > 自动；坏覆盖回退全局（守护侧 isMemoryBudget 兜底）
+    const autoLimits = effectiveMemoryBudget()
+    assert.ok(autoLimits.processGiB >= 6, 'without budgets source the guard falls back to auto limits')
+    startProcessGuard({}, {
+      lazy: true,
+      budgets: {
+        global: () => ({ processGiB: 2, treeGiB: 8 }),
+        task: (taskId) => taskId === 'task_override' ? { processGiB: 1, treeGiB: 3 } : taskId === 'task_bad' ? { processGiB: 9, treeGiB: 4 } : undefined
+      }
+    })
+    assert.deepEqual(effectiveMemoryBudget(), { processGiB: 2, treeGiB: 8 }, 'global budget source must reach new CLIs')
+    assert.deepEqual(effectiveMemoryBudget('task_override'), { processGiB: 1, treeGiB: 3 }, 'task override must win over global')
+    assert.deepEqual(effectiveMemoryBudget('task_bad'), { processGiB: 2, treeGiB: 8 }, 'invalid task override must fall back to global')
+    assert.deepEqual(effectiveMemoryBudget('task_unset'), { processGiB: 2, treeGiB: 8 }, 'unset task override must use global')
   }
 
   const forgeBackend = {

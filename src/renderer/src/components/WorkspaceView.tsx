@@ -20,6 +20,7 @@ import { shouldPromptTriage } from '../ui/triage-flow'
 import { MeetingCreate } from './meeting/MeetingCreate'
 import { takeMeetingReviewRequest } from './meeting/meetingCreateDraft'
 import { deriveMeetingTitle } from './meeting/meetingParticipants'
+import { parseMemoryBudgetInputs, TaskMemoryBudgetFold, type TaskBudgetMode } from './MemoryBudgetFields'
 
 /** 新建 Issue 的三种类型：普通任务 / 目标模式（自动推进）/ 团队会议（多成员研讨） */
 type IssueKind = 'task' | 'goal' | 'meeting'
@@ -32,6 +33,9 @@ const emptyDraft = {
   agentId: '',
   handoff: '',
   continuousRelay: false,
+  memoryMode: 'global' as TaskBudgetMode,
+  memoryProcessGiB: '',
+  memoryTreeGiB: '',
   completion: '',
   stop: '',
   maxRuns: 8,
@@ -120,6 +124,10 @@ export function WorkspaceView({
   const [handoff, setHandoff] = useState(draft.handoff)
   const [handoffOpen, setHandoffOpen] = useState(false)
   const [continuousRelay, setContinuousRelay] = useState(draft.continuousRelay)
+  const [memoryMode, setMemoryMode] = useState<TaskBudgetMode>(draft.memoryMode)
+  const [memoryOpen, setMemoryOpen] = useState(() => draft.memoryMode === 'task')
+  const [memoryProcessGiB, setMemoryProcessGiB] = useState(draft.memoryProcessGiB)
+  const [memoryTreeGiB, setMemoryTreeGiB] = useState(draft.memoryTreeGiB)
   const [completion, setCompletion] = useState(draft.completion)
   const [stop, setStop] = useState(draft.stop)
   const [maxRuns, setMaxRuns] = useState(draft.maxRuns)
@@ -271,6 +279,9 @@ export function WorkspaceView({
   useLayoutEffect(() => { updateDraft('agentId', agentId) }, [agentId])
   useLayoutEffect(() => { updateDraft('handoff', handoff) }, [handoff])
   useLayoutEffect(() => { updateDraft('continuousRelay', continuousRelay) }, [continuousRelay])
+  useLayoutEffect(() => { updateDraft('memoryMode', memoryMode) }, [memoryMode])
+  useLayoutEffect(() => { updateDraft('memoryProcessGiB', memoryProcessGiB) }, [memoryProcessGiB])
+  useLayoutEffect(() => { updateDraft('memoryTreeGiB', memoryTreeGiB) }, [memoryTreeGiB])
   useLayoutEffect(() => { updateDraft('completion', completion) }, [completion])
   useLayoutEffect(() => { updateDraft('stop', stop) }, [stop])
   useLayoutEffect(() => { updateDraft('maxRuns', maxRuns) }, [maxRuns])
@@ -278,10 +289,19 @@ export function WorkspaceView({
 
   const completionConditions = lines(completion)
   const completionInvalid = kind === 'goal' && completionConditions.length === 0
-  /** 类型级校验：任务恒过；目标需 ≥1 条完成条件。团队会议是另一张表单（MeetingCreate） */
+  const parsedMemory = useMemo(
+    () => parseMemoryBudgetInputs(memoryProcessGiB, memoryTreeGiB),
+    [memoryProcessGiB, memoryTreeGiB]
+  )
+  const memoryInvalid = kind === 'task' && memoryMode === 'task' && !parsedMemory.budget
+  /** 类型级校验：任务需有效内存额度（跟随全局恒过）；目标需 ≥1 条完成条件。团队会议是另一张表单（MeetingCreate） */
   const directoryBlocked = agentsLoading || !!agentsError
-  const kindValid = !directoryBlocked && (kind === 'task' || (kind === 'goal' && !completionInvalid))
-  const submitHint = kind === 'goal' && completionConditions.length === 0 ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交' : ''
+  const kindValid = !directoryBlocked && ((kind === 'task' && !memoryInvalid) || (kind === 'goal' && !completionInvalid))
+  const submitHint = kind === 'goal' && completionConditions.length === 0
+    ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交'
+    : memoryInvalid
+      ? (parsedMemory.error ?? '内存额度无效，请检查单进程与整树上限（GiB）')
+      : ''
 
   const continuousRelayToggle = kind === 'task' && (
     <button type="button" className="qc-mini-pill" aria-pressed={continuousRelay} onClick={() => setContinuousRelay((on) => !on)}>
@@ -290,6 +310,16 @@ export function WorkspaceView({
     </button>
   )
   const continuousRelayHint = kind === 'task' && continuousRelay && <p className="hint">完成一阶段后自动接力。遇到阻塞或需要确认时停下。</p>
+
+  const resetMemoryOverride = () => {
+    draft.memoryMode = 'global'
+    setMemoryMode('global')
+    draft.memoryProcessGiB = ''
+    setMemoryProcessGiB('')
+    draft.memoryTreeGiB = ''
+    setMemoryTreeGiB('')
+    setMemoryOpen(false)
+  }
 
   const clearPrompt = () => {
     draft.prompt = ''
@@ -300,6 +330,7 @@ export function WorkspaceView({
     setHandoffOpen(false)
     draft.continuousRelay = false
     setContinuousRelay(false)
+    resetMemoryOverride()
     if (promptRef.current) promptRef.current.style.height = 'auto'
   }
 
@@ -310,8 +341,13 @@ export function WorkspaceView({
   }, [variant, firstIssue, clearPrompt])
 
   const submit = async (startNow = true) => {
+    if (prompt.trim() && memoryInvalid) {
+      setMemoryOpen(true)
+      return
+    }
     if (!prompt.trim() || !kindValid || busy) return
     const selectedAgent = availableAgents.find((a) => a.id === agentId)
+    const submittedMemoryBudget = kind === 'task' && memoryMode === 'task' ? parsedMemory.budget : undefined
     setBusy(true)
     let submittedVersion: number | undefined
     try {
@@ -342,6 +378,11 @@ export function WorkspaceView({
           })
           return
         }
+        // 分诊确认后本次覆盖已快照到 submittedMemoryBudget，立即清理共享草稿中的覆盖值，
+        // 避免创建在途时用户重开弹窗并另起新任务导致覆盖值泄漏到下一单。
+        if (submittedVersion !== undefined && submittedVersion === workspaceDraftVersion) {
+          Object.assign(draft, { memoryMode: 'global', memoryProcessGiB: '', memoryTreeGiB: '' })
+        }
         triageFields = {
           ...(triage.thinking ? { thinking: triage.thinking } : {}),
           ...(triage.thinkingSource ? { thinkingSource: triage.thinkingSource } : {}),
@@ -356,6 +397,7 @@ export function WorkspaceView({
         workdir,
         agentId,
         ...triageFields,
+        ...(kind === 'task' && submittedMemoryBudget ? { memoryBudget: submittedMemoryBudget } : {}),
         handoff: handoff.trim() || undefined,
         ...(kind === 'task' && continuousRelay ? { continuousRelay: true } : {}),
         startNow: kind === 'task' ? startNow : false,
@@ -391,7 +433,14 @@ export function WorkspaceView({
       } else if (submittedVersion === workspaceDraftVersion) {
         // 只清理提交后没有再次编辑的草稿。
         if (clearOpenQuickDraft) clearOpenQuickDraft()
-        else Object.assign(draft, { prompt: '', handoff: '', continuousRelay: false })
+        else Object.assign(draft, {
+          prompt: '',
+          handoff: '',
+          continuousRelay: false,
+          memoryMode: 'global',
+          memoryProcessGiB: '',
+          memoryTreeGiB: ''
+        })
       }
       onCreated(t)
     } catch (e) {
@@ -510,6 +559,7 @@ export function WorkspaceView({
         />
       )}
       onCreated={async (_meeting, issueTaskId) => {
+        resetMemoryOverride()
         // 执行记录注册与 Issue 落库之间可能有一瞬空档：有界重试取
         const t = issueTaskId ? await getTaskWhenReady(issueTaskId) : null
         if (t) onCreated(t)
@@ -648,6 +698,21 @@ export function WorkspaceView({
               rows={2}
               placeholder="本次执行的范围、顺序或重点（只对这一轮生效）…"
               onChange={(e) => setHandoff(e.target.value)}
+            />
+          )}
+
+          {kind === 'task' && (
+            <TaskMemoryBudgetFold
+              open={memoryOpen}
+              onToggleOpen={setMemoryOpen}
+              mode={memoryMode}
+              onModeChange={setMemoryMode}
+              processValue={memoryProcessGiB}
+              treeValue={memoryTreeGiB}
+              onProcessChange={setMemoryProcessGiB}
+              onTreeChange={setMemoryTreeGiB}
+              parsed={parsedMemory}
+              disabled={busy}
             />
           )}
 
@@ -827,6 +892,22 @@ export function WorkspaceView({
             />
           )}
         </div>
+        {kind === 'task' && (
+          <div className="handoff-zone">
+            <TaskMemoryBudgetFold
+              open={memoryOpen}
+              onToggleOpen={setMemoryOpen}
+              mode={memoryMode}
+              onModeChange={setMemoryMode}
+              processValue={memoryProcessGiB}
+              treeValue={memoryTreeGiB}
+              onProcessChange={setMemoryProcessGiB}
+              onTreeChange={setMemoryTreeGiB}
+              parsed={parsedMemory}
+              disabled={busy}
+            />
+          </div>
+        )}
         <p className="hint workspace-hint">
           Enter 发送 · Shift+Enter 换行 · 权限模式跟随设置
         </p>

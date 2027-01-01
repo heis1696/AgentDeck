@@ -22,7 +22,7 @@ import type { BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, Backend
 import { canReplayTurn } from './types'
 import { selectPublishedOption } from './permission-connection'
 import { createDshPermissionOwnership, createDshTurnChannels, DSH_UNHANDLED_PERMISSION_DECISION } from './dsh-ownership'
-import { killProcessTree, resolveBackendCwd, toolEvent } from './cli-common'
+import { killProcessTree, normalizeGuardTaskId, resolveBackendCwd, toolEvent } from './cli-common'
 import { findOnPath, findSystemNode, inspectCliPath, resolveCli } from './cli-locator'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import {
@@ -294,7 +294,8 @@ class AcpConnection {
     command: string,
     args: string[],
     cwd: string,
-    env: Record<string, string>
+    env: Record<string, string>,
+    taskId?: string
   ) {
     this.child = spawn(command, args, {
       cwd,
@@ -302,7 +303,7 @@ class AcpConnection {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     })
-    guardProcess(this.child, cwd)
+    guardProcess(this.child, cwd, normalizeGuardTaskId(taskId))
     this.child.stdout!.setEncoding('utf8')
     this.child.stdout!.on('data', (chunk: string) => this.consume(chunk))
     this.child.stdout!.once('end', () => { if (this.buffer) this.consume('\n') })
@@ -474,6 +475,7 @@ export interface DshAcpSessionOptions {
   systemPrompt?: string
   mcpEndpoint?: BackendMcpEndpoint
   extraMcpServers?: BackendExtraMcpServer[]
+  taskId?: string
 }
 
 /**
@@ -558,7 +560,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   let conn: AcpConnection
   try {
     effectiveCwd = resolveBackendCwd(workdir)
-    conn = new AcpConnection(acp.node, args, effectiveCwd, env)
+    conn = new AcpConnection(acp.node, args, effectiveCwd, env, opts.taskId)
   } catch (e) {
     removePatch()
     const err = e instanceof Error ? e : new Error(String(e))

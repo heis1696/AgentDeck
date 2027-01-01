@@ -49,7 +49,7 @@ export function createAgyBackend(): AgentBackend {
           return await runAgyTurn(
             turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking,
             (handle) => { current = handle; own.add(handle) },
-            systemPrompt, mcpEndpoint, getOverlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers
+            systemPrompt, mcpEndpoint, getOverlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId
           )
         } finally {
           const handle = current

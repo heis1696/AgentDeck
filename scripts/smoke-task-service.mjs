@@ -263,6 +263,75 @@ try {
     const restored = new TaskStore(data, { recoverRunning: false })
     check(phase && restored.get(phase.task.id)?.continuousRelay === true, 'phase policy survives reopening the store')
 
+    // 内存额度数据模型：普通根任务显式 memoryBudget（parseMemoryBudget 严校验）、派生血缘
+    // （子单/接力/fork/Goal 阶段）不继承也不收显式注入、幂等重放不覆盖原值；内部审批凭据
+    // memoryBudgetRequest 仅 store 内部事务与恢复可写、建单面不收注入，重载按
+    // isMemoryBudgetRequest 清洗脏结构，清空后的重载保持已清空。
+    const budgetRoot = service.create({ title: 'budget root', prompt: 'work', workdir: '', memoryBudget: { processGiB: 2, treeGiB: 8 } })
+    check(budgetRoot.memoryBudget?.processGiB === 2 && budgetRoot.memoryBudget?.treeGiB === 8, 'ordinary root task persists an explicit memoryBudget')
+    const invalidBudgets = [
+      { processGiB: -1, treeGiB: 8 },
+      { processGiB: 10, treeGiB: 8 },
+      { processGiB: 1, treeGiB: 2 ** 23 + 1 },
+      { processGiB: 1, treeGiB: 8, forged: true },
+      { processGiB: '2', treeGiB: 8 },
+      '8 GiB'
+    ]
+    for (const bad of invalidBudgets) {
+      let rejected = false
+      try { service.create({ title: 'bad budget', prompt: 'work', workdir: '', memoryBudget: bad }) } catch { rejected = true }
+      check(rejected, `invalid memoryBudget fails closed: ${JSON.stringify(bad)}`)
+    }
+    check(!service.create({ title: 'null budget', prompt: 'work', workdir: '', memoryBudget: null }).memoryBudget, 'null memoryBudget is treated as absent')
+
+    const budgetChild = service.createChildTask({ parentTaskId: budgetRoot.id, title: 'budget child', prompt: 'sub', backend: 'zcode' })
+    check(!budgetChild.memoryBudget, 'delegate child does not inherit the root memoryBudget')
+    const budgetHandoff = service.createHandoffTask({ sourceTaskId: budgetRoot.id, issueId: budgetRoot.issueId, brief: 'budget next phase', start: 'parked' })
+    check(!!budgetHandoff && !budgetHandoff.memoryBudget, 'relay successor does not inherit the source memoryBudget')
+    const budgetFork = service.create({ title: 'budget fork', prompt: 'fork', workdir: '', forkedFromTaskId: budgetRoot.id })
+    check(!budgetFork.memoryBudget, 'fork does not inherit the source memoryBudget')
+    const goalPhase = service.create({ title: 'budget goal phase', prompt: 'g', workdir: '', goalId: 'goal_budget_chain', phaseIndex: 1, memoryBudget: { processGiB: 4, treeGiB: 16 } })
+    check(!goalPhase.memoryBudget, 'explicit memoryBudget on derived lineage (fork/goal phase) is not applied')
+
+    const budgetKey = 'budget_dedupe_once'
+    const budgetFirst = service.create({ title: 'budget dedupe', prompt: 'work', workdir: '', memoryBudget: { processGiB: 2, treeGiB: 8 }, dedupeKey: budgetKey })
+    const budgetReplay = service.create({ title: 'budget dedupe', prompt: 'work', workdir: '', memoryBudget: { processGiB: 3, treeGiB: 6 }, dedupeKey: budgetKey })
+    check(budgetReplay.id === budgetFirst.id && budgetReplay.memoryBudget?.processGiB === 2 && budgetReplay.memoryBudget?.treeGiB === 8, 'idempotent replay does not overwrite the original memoryBudget')
+
+    const approval = {
+      requestId: 'req_budget_1', scopeVersion: 'a'.repeat(64), runId: 'run_budget_child_1', parentTaskId: budgetRoot.id,
+      parentRunId: 'run_budget_root_1', budget: { processGiB: 3, treeGiB: 6 }, reason: '子单编译需要更大内存', expiresAt: Date.now() + 60_000
+    }
+    check(!service.create({ title: 'injected credential', prompt: 'work', workdir: '', memoryBudgetRequest: approval }).memoryBudgetRequest, 'TaskService create cannot inject the approval credential')
+    check(!store.create({ title: 'raw injected', prompt: 'work', workdir: '', backend: 'zcode', memoryBudgetRequest: approval }).memoryBudgetRequest, 'TaskStore.create whitelist drops the injected approval credential')
+    const savedRequest = store.update(budgetRoot.id, { memoryBudgetRequest: approval })
+    check(savedRequest?.memoryBudgetRequest?.requestId === 'req_budget_1', 'store transaction update persists the internal approval credential')
+    store.flush()
+    const withCredential = new TaskStore(data).get(budgetRoot.id)
+    check(withCredential?.memoryBudget?.processGiB === 2 && withCredential?.memoryBudgetRequest?.requestId === 'req_budget_1', 'memoryBudget and approval credential survive tasks.json reload')
+    const clearedRequest = store.update(budgetRoot.id, { memoryBudgetRequest: undefined })
+    check(!clearedRequest?.memoryBudgetRequest, 'store transaction update can clear the internal approval credential')
+    store.update(budgetFirst.id, { memoryBudget: { processGiB: 5, treeGiB: 5 } })
+    const clearable = service.create({ title: 'clearable budget', prompt: 'work', workdir: '', memoryBudget: { processGiB: 1, treeGiB: 4 } })
+    store.update(clearable.id, { memoryBudget: undefined })
+    store.flush()
+    const budgetReloaded = new TaskStore(data)
+    check(budgetReloaded.get(budgetRoot.id)?.memoryBudget?.processGiB === 2, 'memoryBudget survives tasks.json reload')
+    check(budgetReloaded.get(budgetFirst.id)?.memoryBudget?.processGiB === 5, 'updated memoryBudget survives tasks.json reload')
+    check(!budgetReloaded.get(budgetRoot.id)?.memoryBudgetRequest, 'cleared approval credential stays cleared after reload')
+    check(!budgetReloaded.get(clearable.id)?.memoryBudget, 'cleared memoryBudget stays cleared after reload')
+    check(!budgetReloaded.get(budgetChild.id)?.memoryBudget, 'derived tasks stay budget-free after reload')
+
+    const indexPath = path.join(data, 'tasks', 'tasks.json')
+    const indexRaw = JSON.parse(fs.readFileSync(indexPath, 'utf8'))
+    const dirtyRoot = indexRaw.tasks.find((entry) => entry.id === budgetRoot.id)
+    dirtyRoot.memoryBudget = { processGiB: 1, treeGiB: 8, forged: 'extra-key' }
+    dirtyRoot.memoryBudgetRequest = { requestId: '', runId: '', forged: true }
+    fs.writeFileSync(indexPath, JSON.stringify(indexRaw))
+    const dirtyReload = new TaskStore(data)
+    check(!dirtyReload.get(budgetRoot.id)?.memoryBudget && !dirtyReload.get(budgetRoot.id)?.memoryBudgetRequest, 'dirty memoryBudget and credential structures are dropped on reload')
+    check(dirtyReload.get(budgetFirst.id)?.memoryBudget?.processGiB === 5, 'valid memoryBudget on sibling tasks survives the same dirty reload')
+
     // Runner notes append asynchronously flushed snapshots; drain them before
     // removing the temporary directory so no timer can write after cleanup.
     store.flush()

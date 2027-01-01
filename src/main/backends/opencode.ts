@@ -53,7 +53,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     forkSession?: boolean,
-    idleTimeoutMs?: number
+    idleTimeoutMs?: number,
+    taskId?: string
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('opencode')
@@ -103,6 +104,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       args,
       cwd: resolveBackendCwd(workdir),
       stdin: prompt,
+      taskId,
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
@@ -226,11 +228,11 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       const p = await probeCli('opencode')
       return p.ok ? { ok: true, detail: `opencode ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, taskId, turn, idleTimeoutMs }) {
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每回合一个进程；回合身份随进程绑定
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession, turnIdleTimeoutMs)
+        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession, turnIdleTimeoutMs, taskId)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, isForkStart)
       if (!r.ok && r.error) throw new Error(r.error)

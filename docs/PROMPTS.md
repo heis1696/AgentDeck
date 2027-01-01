@@ -143,6 +143,16 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 `childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。每题的自定义补充缺省开启：模型不传 `allowCustom` 也保留「其他 / 自定义补充说明」入口，选项已穷举（如是/否确认）时才传 `false` 关闭。
 
+#### Windows 内存预估与逐级申请
+
+使用 MCP 的领队、队员和单兵可通过 `agentdeck_memory_budget` 查询和申请。需要用户确认时，调用会等待权限卡答复。断连或换绑会撤销待答权限卡，换绑前已接收的批次不能借新运行继续调用工具。
+
+1. `status` 返回全局值 `global`、当前任务新树额度 `next`、已登记专属树额度 `registered` 和系统告急标志 `pressure`。`ceiling` 取新树与各已登记树的单进程、整树逐项最小值。领队还会收到直属申请 `requests`。
+2. 领队按负载和并发估算单进程与整树的提交峰值。高内存工作先用 `estimate` 提交 `processGiB`、`treeGiB` 和依据 `reason`，再把估算写进派单说明。`fitsTask` 对照当前额度，`fitsNewChild` 对照全局默认值。预估只记录和比较，不授权。
+3. `request` 使用相同参数。子单收到 `pending` 后把申请号写入报告并正常结束本轮。申请有效期 30 分钟。直属领队从 `status` 核对已完成子单，用 `decide` 传 `childTaskId`、`requestId` 和布尔值 `approve`。批准前要求子单可追问，运行归属、工作版本或申请变化会使旧申请失效。批准后通过 `agentdeck_followup_worker` 继续原单。
+4. 根任务自身申请或根领队批准超出自身任一上限的申请，均须用户在权限卡明确批准，包含 yolo 模式。非根领队超额须先向上一级申请。无审批界面、拒绝、超时或取消均不提额。
+5. `granted` 和 `persisted` 表示授权与保存结果，`applied.ok` 和 `applied.updated` 表示现有专属作业更新结果。没有目标或更新未确认时先核对 `status`，不得假设旧树已提额或绕开守护。
+
 回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
 
 **工具列表体积预算**：`scripts/smoke-mcp-delegation.mjs` 对 10 类画像（领队基础、领队全能力、1 / 5 / 20 人名册、队员、单兵、办公室、咨询、会议）计量 `toolsCount`、`toolsJsonBytes`、`inputSchemasJsonBytes`、`topLevelDescriptionBytes`（UTF-8 字节，按实际 `tools` 数组 JSON 序列化，不计 JSON-RPC 包装），并以写死的上限常量拦截膨胀。新增工具或加长描述会触发预算失败，需要有意识地上调常量；预算不随实测值自动刷新。`agentdeck_borrow_worker` 与 `agentdeck_convene_council` 的顶层描述另有逐条语义保留断言与 `inputSchema` 哈希锁定。

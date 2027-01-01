@@ -184,14 +184,17 @@ if (secondTakeover.adopted.length !== 0) throw new Error('the dead run was claim
 const recoveryEvents = (await manager.readEvents(deadRun.id, 0)).filter((event) => event.kind === 'status' && String(event.text ?? '').includes('Confirmed dead execution owner'))
 if (recoveryEvents.length !== 1) throw new Error(`expected exactly one recovery event (got ${recoveryEvents.length})`)
 
-const sidecarTask = await manager.rpc('tasks.create', { input: { title: 'sidecar task', prompt: 'queued by business brain', workdir: tmp, backend: 'fake', suppressIssue: true }, trigger: 'assignment' })
+const sidecarTask = await manager.rpc('tasks.create', { input: { title: 'sidecar task', prompt: 'queued by business brain', memoryBudget: { processGiB: 1.25, treeGiB: 2 }, workdir: tmp, backend: 'fake', suppressIssue: true }, trigger: 'assignment' })
 if (!sidecarTask || sidecarTask.status !== 'queued') throw new Error('sidecar task creation RPC failed')
+if (sidecarTask.memoryBudget?.processGiB !== 1.25) throw new Error('sidecar dropped task memory budget')
 if (!(await manager.rpc('tasks.list')).some((task) => task.id === sidecarTask.id)) throw new Error('sidecar task projection was not authoritative')
 
 // 内部身份字段不接受：外部建单拿到 officeAgentId 或 P-1/P-2 调度身份字段就能污染协议或伪造派单账/归属
 for (const method of ['tasks.create', 'issues.create']) {
   for (const [field, value] of [
     ['officeAgentId', 'leader'],
+    ['memoryBudgetRequest', { requestId: 'forged' }],
+    ['memoryBudget', { processGiB: 3, treeGiB: 2 }],
     ['dispatchId', 'dsp_forged'],
     ['requestSpanId', 'rsp_forged'],
     ['segmentId', 'seg_forged'],
@@ -419,12 +422,13 @@ if (persisted.port !== first.port || persisted.token !== first.token) throw new 
       if (issueProjectionFault && destination === issueFile) throw new Error('injected sidecar projection rename failure')
       return originalIssueRename(source, destination, ...args)
     }
-    const sidecarIssue = await rpc('issues.create', { input: { title: 'sidecar projection fault', description: 'committed before projection', workdir: '', backend: 'fake', startNow: false, requestId: 'sidecar-issue-once' } })
+    const sidecarIssue = await rpc('issues.create', { input: { memoryBudget: { processGiB: 1.5, treeGiB: 2 }, title: 'sidecar projection fault', description: 'committed before projection', workdir: '', backend: 'fake', startNow: false, requestId: 'sidecar-issue-once' } })
     fs.renameSync = originalIssueRename
     issueProjectionFault = false
     assert(sidecarIssue.ok && sidecarIssue.result?.id?.startsWith('iss_'), `sidecar issues.create did not return a stable Issue (${JSON.stringify(sidecarIssue)})`)
     const createdSidecarTasks = store.list().filter((task) => task.dedupeKey === 'sidecar-issue-once')
     assert(createdSidecarTasks.length === 1 && sidecarIssue.result.taskId === createdSidecarTasks[0].id, 'sidecar projection fault created exactly one committed Task')
+    assert(createdSidecarTasks[0].memoryBudget?.processGiB === 1.5, 'sidecar issues.create must retain the requested memory budget')
     assert(await until(() => JSON.parse(fs.readFileSync(issueFile, 'utf8')).issues?.some((issue) => issue.id === sidecarIssue.result.id)), 'sidecar projection retry did not restore the Issue')
     const sidecarIssueAgain = await rpc('issues.create', { input: { title: 'sidecar projection fault', description: 'committed before projection', workdir: '', backend: 'fake', startNow: false, requestId: 'sidecar-issue-once' } })
     assert(sidecarIssueAgain.ok && sidecarIssueAgain.result.id === sidecarIssue.result.id && store.list().filter((task) => task.dedupeKey === 'sidecar-issue-once').length === 1, 'sidecar issues.create replay duplicated the Task or Issue')

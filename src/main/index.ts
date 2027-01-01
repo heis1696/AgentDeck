@@ -459,7 +459,7 @@ const initMain = async (): Promise<void> => {
   app.setAppUserModelId('ai.agentdeck.desktop')
   // 外网请求（订阅 OAuth/配额、API 预设、LLM 客户端、热更拉取）走 Chromium 网络栈以自动遵循系统代理/PAC
   registerElectronNetFetch((input, init) => net.fetch(input, init))
-  startResourceGuard({ onRelieved: () => runner?.pumpScheduler() })
+  startResourceGuard({ onRelieved: () => runner?.pumpScheduler() }, { global: () => settings?.memoryBudget, task: (taskId) => store?.get(taskId)?.memoryBudget }) // 新受管 CLI 启动时才取值（闭包延迟求值覆盖启动顺序）：全局读内存最新 settings，任务按 taskId 查 store
   settings = loadSettings()
   // 共享目录解析集中在主进程：settings.sharedDir 非空用之，否则 home 默认；首次启动即初始化 README + skills/
   const resolveSharedDir = () => {
@@ -572,7 +572,7 @@ const initMain = async (): Promise<void> => {
       borrowEnabled: settings.borrowEnabled,
       maxBorrowsPerTask: settings.maxBorrowsPerTask
     }), (task) => notifyTaskChanged(task), {
-      monitorManager,
+      memoryApprovalUI: true, monitorManager,
       backgroundTaskStore,
       send: (channel, payload) => {
         if (channel === 'task:permission') attention?.queue.permissionsChanged()

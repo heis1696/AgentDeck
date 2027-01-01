@@ -114,15 +114,17 @@ export class CodexCompaction {
   }
 }
 
-export const compactCodexSession: NonNullable<AgentBackend['compactSession']> = async opts => {
-  const { sessionId, workdir, model, instructions, onContextUsage } = opts
+export async function runCodexCompact(
+  opts: Parameters<NonNullable<AgentBackend['compactSession']>>[0] & { taskId?: string }
+): Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }> {
+  const { sessionId, workdir, model, instructions, taskId, onContextUsage } = opts
   if (!sessionId?.trim()) return { ok: false, error: '缺少 Codex 会话 ID' }
   let rpc: CodexRpcConnection | undefined
   try {
     const resolved = resolveCli('codex')
     if (!resolved) return { ok: false, error: 'PATH 上找不到 codex' }
     const cwd = resolveBackendCwd(workdir)
-    rpc = new CodexRpcConnection(resolved, { cwd })
+    rpc = new CodexRpcConnection(resolved, { cwd, taskId })
     await rpc.initialize()
     const resumed = jsonObject(await rpc.request('thread/resume', { threadId: sessionId, cwd, ...(model ? { model } : {}) }))
     if (jsonObject(resumed.thread).id !== sessionId) return { ok: false, error: 'Codex RPC session ID mismatch' }
@@ -139,3 +141,5 @@ export const compactCodexSession: NonNullable<AgentBackend['compactSession']> = 
     await rpc?.close().catch(() => {})
   }
 }
+
+export const compactCodexSession: NonNullable<AgentBackend['compactSession']> = opts => runCodexCompact(opts)

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { cliExecutionEnv, isJsonObject, jsonObject, killProcessTree, type JsonObject } from './cli-common'
+import { cliExecutionEnv, isJsonObject, jsonObject, killProcessTree, normalizeGuardTaskId, type JsonObject } from './cli-common'
 import type { ResolvedCli } from './cli-locator'
 import { watchRpcExit } from './rpc-drain'
 import type { TurnDelivery } from './types'
@@ -54,7 +54,7 @@ export class CodexRpcConnection {
   onMessage?: (method: string, params: JsonObject, id: CodexRpcId | undefined, bytes: number) => void
   onEnd?: (reason: string) => void
 
-  constructor(resolved: ResolvedCli, opts: { cwd?: string; args?: string[]; env?: NodeJS.ProcessEnv } = {}) {
+  constructor(resolved: ResolvedCli, opts: { cwd?: string; args?: string[]; env?: NodeJS.ProcessEnv; taskId?: string } = {}) {
     this.child = spawn(resolved.command, [...resolved.prefixArgs, ...(opts.args ?? []), 'app-server'], {
       cwd: opts.cwd ?? process.cwd(),
       env: cliExecutionEnv(resolved.command, opts.env),
@@ -63,7 +63,7 @@ export class CodexRpcConnection {
       detached: process.platform !== 'win32'
     })
     const child = this.child
-    guardProcess(child, opts.cwd)
+    guardProcess(child, opts.cwd, normalizeGuardTaskId(opts.taskId))
     child.stdin.on('error', () => {
       if (!this.wireSignal.aborted) this.fail('Codex RPC 写入失败')
     })

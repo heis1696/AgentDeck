@@ -18,6 +18,7 @@ import { createDispatchHandlers, type DispatchPorts } from './dispatch'
 import { createFamilyNoteHandlers, type FamilyNotesPorts } from './family-notes'
 import { createFollowUpHandlers, type FollowUpPorts } from './follow-up'
 import { createMemoryHandlers, type MemoryPorts } from './memory'
+import { createMemoryBudgetHandler, type MemoryBudgetPorts } from './memory-budget'
 import { createReviewHandlers, type ReviewPorts } from './review'
 import { createTeamEvolutionHandlers, type TeamEvolutionPorts } from './team-evolution'
 
@@ -42,6 +43,7 @@ export interface McpBindingPortGroups {
   relay: RelayPorts
   familyNotes: FamilyNotesPorts
   memory: MemoryPorts
+  memoryBudget?: MemoryBudgetPorts
   teamEvolution: TeamEvolutionPorts
   councilBorrow: CouncilBorrowPorts
   todo?: {
@@ -76,6 +78,7 @@ export function createMcpRunBinding(
     },
     describePendingAsyncWork: () => (ports.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
     ...createAskUserHandlers(ctx, groups.askUser),
+    ...(groups.memoryBudget && { memoryBudget: createMemoryBudgetHandler(ctx, groups.memoryBudget) }),
     ...(todo && {
       todo: (todos) => {
         if (todos === undefined) return { ok: true, todos: todo.store.readTodoItems(taskId) }

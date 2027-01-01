@@ -170,7 +170,7 @@ const createTask = (input) => {
   const existing = key && createStore.list().find((item) => item.dedupeKey === key)
   if (existing) return existing
   createCount++
-  const created = createStore.create({ title: input.title.trim(), prompt: input.prompt.trim(), workdir: input.workdir || '', backend: input.backend || 'fake', trigger: input.trigger || 'assignment', ...(key ? { dedupeKey: key } : {}) })
+  const created = createStore.create({ title: input.title.trim(), prompt: input.prompt.trim(), workdir: input.workdir || '', backend: input.backend || 'fake', trigger: input.trigger || 'assignment', memoryBudget: input.memoryBudget, ...(key ? { dedupeKey: key } : {}) })
   return createStore.update(created.id, { issueId: `iss_${created.id}` })
 }
 registerIssueIpc({
@@ -185,10 +185,11 @@ registerIssueIpc({
   agents: []
 })
 const createHandler = globalThis.__agentdeckIpcHandlers.get('issues:create')
-const pendingIssue = createHandler(null, { title: 'IPC projection fault', description: 'already committed', startNow: false, requestId: 'ipc-once' })
+const pendingIssue = createHandler(null, { memoryBudget: { processGiB: 1.25, treeGiB: 2 }, title: 'IPC projection fault', description: 'already committed', startNow: false, requestId: 'ipc-once' })
 fs.renameSync = originalRename
 projectionFault = false
 ok(pendingIssue?.id === `iss_${createStore.list()[0]?.id}` && pendingIssue?.taskId === createStore.list()[0]?.id, 'issues:create returns a stable derived Issue after projection failure')
+ok(createStore.get(pendingIssue.taskId)?.memoryBudget?.processGiB === 1.25, 'issues:create forwards memory budget to the committed task')
 ok(createBroadcasts.some((item) => item.channel === 'issues:updated' && item.payload.issue?.id === pendingIssue.id), 'failed projection still broadcasts the derived Issue')
 await new Promise((resolve) => setTimeout(resolve, 350))
 ok(!!new IssueStore(createDir).get(pendingIssue.id), 'background projection retry restores the durable Issue')

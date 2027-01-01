@@ -976,6 +976,13 @@ console.log('3. 端到端 MCP 委派闭环：')
     const TODO_TOOL_DELTA_BYTES = 477
     const TODO_SCHEMA_DELTA_BYTES = 332
     const TODO_DESC_DELTA_BYTES = 87
+    const MEMORY_BUDGET_TOOL_NAME = 'agentdeck_memory_budget'
+    // 按真实 tools/list 计量，依次为工具数、JSON、schema、顶层描述。领队额外暴露 decide。
+    const MEMORY_BUDGET_DELTAS = {
+      leader: { toolsCount: 1, toolsJsonBytes: 743, inputSchemasJsonBytes: 446, topLevelDescriptionBytes: 230 },
+      task: { toolsCount: 1, toolsJsonBytes: 512, inputSchemasJsonBytes: 286, topLevelDescriptionBytes: 159 },
+      hidden: { toolsCount: 0, toolsJsonBytes: 0, inputSchemasJsonBytes: 0, topLevelDescriptionBytes: 0 }
+    }
 
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
@@ -1047,13 +1054,37 @@ console.log('3. 端到端 MCP 委派闭环：')
     ]
 
     const srv7 = new mcpMod.McpDelegationServer()
+    const fetchProfileTools = async (profileName, binding, id) => {
+      const baseline = await fetchTools(await srv7.registerRun(binding), id)
+      const ep = await srv7.rebindOrRegisterRun({ ...binding, memoryBudget: async () => ({ ok: true }) })
+      const tools = await fetchTools(ep, id)
+      const role = binding.getContextSnapshot().roleKind
+      const expected = MEMORY_BUDGET_DELTAS[role === 'leader' ? 'leader' : ['worker', 'solo'].includes(role) ? 'task' : 'hidden']
+      const before = measureTools(baseline)
+      const after = measureTools(tools)
+      const delta = Object.fromEntries(Object.keys(expected).map(key => [key, after[key] - before[key]]))
+      const budget = PROFILE_BUDGETS[profileName]
+      check(Object.keys(expected).every(key => delta[key] === expected[key])
+        && JSON.stringify(tools.filter(tool => tool.name !== MEMORY_BUDGET_TOOL_NAME)) === JSON.stringify(baseline)
+        && ep.toolNames.includes(MEMORY_BUDGET_TOOL_NAME) === (expected.toolsCount === 1),
+      `7[${id === 701 ? 'b1' : 'legacy'}] ${profileName} 内存工具实测增量 ${Object.values(delta).map(value => `+${value}`).join('/')}`)
+      return {
+        tools,
+        before,
+        cap: {
+          toolsCount: budget.toolsCount + expected.toolsCount,
+          maxToolsJsonBytes: budget.maxToolsJsonBytes + expected.toolsJsonBytes,
+          maxInputSchemasJsonBytes: budget.maxInputSchemasJsonBytes + expected.inputSchemasJsonBytes,
+          maxTopLevelDescriptionBytes: budget.maxTopLevelDescriptionBytes + expected.topLevelDescriptionBytes
+        }
+      }
+    }
     const measuredByProfile = new Map()
     const toolsByProfile = new Map()
     for (const [profileName, binding] of buildProfileSpecs('b1', 'b1')) {
-      const ep = await srv7.registerRun(binding)
-      const tools = await fetchTools(ep, 701)
+      const { tools, cap, before } = await fetchProfileTools(profileName, binding, 701)
       const m = measureTools(tools)
-      const cap = PROFILE_BUDGETS[profileName]
+      const baselineCap = PROFILE_BUDGETS[profileName]
       measuredByProfile.set(profileName, m)
       toolsByProfile.set(profileName, tools)
       console.log(`  [metric][b1]     ${profileName.padEnd(16)} toolsCount=${m.toolsCount} toolsJsonBytes=${m.toolsJsonBytes} inputSchemasJsonBytes=${m.inputSchemasJsonBytes} topLevelDescriptionBytes=${m.topLevelDescriptionBytes} (budget=${cap.maxToolsJsonBytes}/${cap.maxInputSchemasJsonBytes}/${cap.maxTopLevelDescriptionBytes})`)
@@ -1062,10 +1093,10 @@ console.log('3. 端到端 MCP 委派闭环：')
         && m.toolsJsonBytes <= cap.maxToolsJsonBytes
         && m.inputSchemasJsonBytes <= cap.maxInputSchemasJsonBytes
         && m.topLevelDescriptionBytes <= cap.maxTopLevelDescriptionBytes
-        && cap.maxToolsJsonBytes <= Math.floor(m.toolsJsonBytes * 1.05)
-        && cap.maxInputSchemasJsonBytes <= Math.floor(m.inputSchemasJsonBytes * 1.05)
-        && cap.maxTopLevelDescriptionBytes <= Math.floor(m.topLevelDescriptionBytes * 1.05)
-        && m.toolsJsonBytes > m.inputSchemasJsonBytes + m.topLevelDescriptionBytes,
+        && baselineCap.maxToolsJsonBytes <= Math.floor(before.toolsJsonBytes * 1.05)
+        && baselineCap.maxInputSchemasJsonBytes <= Math.floor(before.inputSchemasJsonBytes * 1.05)
+        && baselineCap.maxTopLevelDescriptionBytes <= Math.floor(before.topLevelDescriptionBytes * 1.05)
+        && before.toolsJsonBytes > before.inputSchemasJsonBytes + before.topLevelDescriptionBytes,
         `7：画像 ${profileName}（B1 开默认态）工具数与三类字节指标在硬预算内且余量不超过 5%`
       )
     }
@@ -1075,10 +1106,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     const toolsLegacyByProfile = new Map()
     const leaderProfileSet = new Set(['leader-basic', 'leader-full', 'leader-roster-1', 'leader-roster-5', 'leader-roster-20'])
     for (const [profileName, binding] of buildProfileSpecs('legacy', 'legacy')) {
-      const ep = await srv7.registerRun(binding)
-      const tools = await fetchTools(ep, 702)
+      const { tools, cap } = await fetchProfileTools(profileName, binding, 702)
       const m = measureTools(tools)
-      const cap = PROFILE_BUDGETS[profileName]
       const b1m = measuredByProfile.get(profileName)
       measuredLegacyByProfile.set(profileName, m)
       toolsLegacyByProfile.set(profileName, tools)
@@ -1142,14 +1171,14 @@ console.log('3. 端到端 MCP 委派闭环：')
       `7：convene_council 描述体积严格小于压缩前基线且不超上限（${councilDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.councilDescBytes}B，上限 ${DESCRIPTION_BUDGETS.councilDescMaxBytes}B）`
     )
     check(
-      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
-      '7：leader-full 扣除 P-1、P-2、P-3 与 todo 增量后，描述和总 JSON 体积均严格小于压缩前基线'
+      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.topLevelDescriptionBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES - MEMORY_BUDGET_DELTAS.leader.toolsJsonBytes) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      '7：leader-full 扣除 P-1、P-2、P-3、todo 与 memory_budget 增量后，描述和总 JSON 体积均严格小于压缩前基线'
     )
     check(
-      (soloM.topLevelDescriptionBytes - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
-      && (soloM.toolsJsonBytes - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
-      '7：solo 扣除 P-3 与 todo 增量后，描述和总 JSON 体积均严格小于压缩前基线'
+      (soloM.topLevelDescriptionBytes - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES - MEMORY_BUDGET_DELTAS.task.topLevelDescriptionBytes) < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
+      && (soloM.toolsJsonBytes - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES - MEMORY_BUDGET_DELTAS.task.toolsJsonBytes) < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
+      '7：solo 扣除 P-3、todo 与 memory_budget 增量后，描述和总 JSON 体积均严格小于压缩前基线'
     )
 
     // ================= 8. 压缩后语义保留断言（验收 22） =================
@@ -1196,12 +1225,12 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
     // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B、P-5 主动合入 +62B = 16077B（27 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES + TODO_SCHEMA_DELTA_BYTES
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES + TODO_SCHEMA_DELTA_BYTES + MEMORY_BUDGET_DELTAS.leader.inputSchemasJsonBytes
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 28 个工具的 inputSchema 总字节数两态均精确等于 ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B（含 todo 增量 ${TODO_SCHEMA_DELTA_BYTES}B）`
+      `9：leader-full 全部 29 个工具的 inputSchema 总字节数两态均精确等于 ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B（含 todo 与 memory_budget）`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {
@@ -1427,6 +1456,93 @@ console.log('3. 端到端 MCP 委派闭环：')
       )
     }
 
+    console.log('内存额度工具绑定桩与调用校验：')
+    const budgetCalls = []
+    const approved = { ok: true, approved: true }
+    const results = {
+      status: { ok: true, current: { processGiB: 2, treeGiB: 4 }, global: { processGiB: 4, treeGiB: 8 }, pending: [] },
+      estimate: { ok: true, fits: true },
+      request: { ok: true, requestId: 'req_memory', pending: true },
+      decide: { ok: false, error: '当前申请已过期', expired: true }
+    }
+    const memoryBudget = async call => {
+      budgetCalls.push(call)
+      if (call.action === 'request' && call.reason === 'throw') throw new Error('绑定不可用')
+      if (call.action === 'decide' && call.approve) return approved
+      return results[call.action]
+    }
+    const budgetEndpoints = new Map()
+    for (const roleKind of ['leader', 'worker', 'solo', 'office', 'consult', 'council']) {
+      const ep = await srv7.registerRun(makeProfileBinding(`memory_${roleKind}`, { roleKind }, { memoryBudget }))
+      budgetEndpoints.set(roleKind, ep)
+      const tool = (await fetchTools(ep)).find(tool => tool.name === MEMORY_BUDGET_TOOL_NAME)
+      const expectedActions = {
+        leader: ['status', 'estimate', 'request', 'decide'],
+        worker: ['status', 'estimate', 'request'],
+        solo: ['status', 'estimate', 'request']
+      }[roleKind]
+      const schema = tool?.inputSchema
+      const expectedFields = ['action', 'processGiB', 'treeGiB', 'reason']
+      if (roleKind === 'leader') expectedFields.push('childTaskId', 'requestId', 'approve')
+      check(expectedActions
+        ? JSON.stringify(schema?.properties.action.enum) === JSON.stringify(expectedActions)
+          && JSON.stringify(Object.keys(schema.properties)) === JSON.stringify(expectedFields)
+          && JSON.stringify(schema.required) === '["action"]'
+          && schema.additionalProperties === false
+        : !tool,
+      `内存额度 tools/list 动作及字段范围 ${roleKind}`)
+    }
+    const callBudget = (role, args) => mcpCall(budgetEndpoints.get(role), MEMORY_BUDGET_TOOL_NAME, args)
+    const isBudgetError = (res) => res.httpStatus === 200 && res.isError && res.payload.ok === false
+      && typeof res.payload.error === 'string' && res.payload.error.length > 0 && !Object.hasOwn(res.payload, 'accepted')
+    const decide = { action: 'decide', childTaskId: 'child_1', requestId: 'req_memory', approve: false }
+    const estimate = { action: 'estimate', processGiB: 1.5, treeGiB: 3, reason: '  预计峰值  ' }
+    const request = { ...estimate, action: 'request' }
+    const unbound = await srv7.registerRun(makeProfileBinding('memory_unbound', { roleKind: 'leader' }))
+    check(!unbound.toolNames.includes(MEMORY_BUDGET_TOOL_NAME)
+      && isBudgetError(await mcpCall(unbound, MEMORY_BUDGET_TOOL_NAME, { action: 'status' })), '未绑定的领队隐藏工具且拒绝直接调用')
+    for (const role of ['office', 'consult', 'council']) {
+      check(isBudgetError(await callBudget(role, { action: 'status' })), `即使存在绑定也拒绝 ${role} 直接调用`)
+    }
+    for (const role of ['worker', 'solo']) {
+      check(isBudgetError(await callBudget(role, decide)), `拒绝 ${role} 伪造 decide`)
+    }
+    for (const args of [
+      null, [], 'status', {}, { action: 'unknown' },
+      { action: 'status', taskId: 'other' }, { action: 'status', owner: 'other' },
+      { ...estimate, runId: 'other' }, { ...estimate, processGiB: '1.5' },
+      { ...estimate, processGiB: 0 }, { ...estimate, processGiB: 4 },
+      { ...estimate, treeGiB: 2 ** 24 }, { ...estimate, treeGiB: undefined },
+      { ...request, reason: '  ' }, { ...request, reason: 'x'.repeat(1001) },
+      { action: 'request', budget: { processGiB: 1, treeGiB: 3 }, reason: '旧写法' },
+      { ...request, approve: true }, { ...decide, approve: 'false' },
+      { ...decide, childTaskId: ' ' }, { ...decide, requestId: '' },
+      { ...decide, requestId: 'x'.repeat(201) }, { ...decide, processGiB: 2 },
+      { ...decide, owner: 'other', runId: 'other' }
+    ]) {
+      check(isBudgetError(await callBudget('leader', args)), `拒绝非法内存额度参数 ${JSON.stringify(args).slice(0, 110)}`)
+    }
+    check(budgetCalls.length === 0, '未绑定、越权与非法调用均未进入绑定桩')
+    const status = await callBudget('solo', { action: 'status' })
+    check(!status.isError && JSON.stringify(status.payload) === JSON.stringify(results.status)
+      && JSON.stringify(budgetCalls) === JSON.stringify([{ action: 'status' }]), 'status 转发本任务快照查询并原样回传')
+    budgetCalls.length = 0
+    const estimateResult = await callBudget('leader', estimate)
+    check(!estimateResult.isError && JSON.stringify(estimateResult.payload) === JSON.stringify(results.estimate)
+      && JSON.stringify(budgetCalls) === JSON.stringify([{ ...estimate, reason: '预计峰值' }]), 'estimate 只向绑定转发一次预估，reason 去除首尾空白')
+    const maxReason = 'x'.repeat(1000)
+    const requestResult = await callBudget('worker', { ...request, reason: ` ${maxReason} ` })
+    check(!requestResult.isError && JSON.stringify(requestResult.payload) === JSON.stringify(results.request)
+      && JSON.stringify(budgetCalls.at(-1)) === JSON.stringify({ ...request, reason: maxReason }), 'request 仅透传三个业务字段并返回绑定结果')
+    const decideResult = await callBudget('leader', decide)
+    check(isBudgetError(decideResult) && JSON.stringify(decideResult.payload) === JSON.stringify(results.decide)
+      && JSON.stringify(budgetCalls.at(-1)) === JSON.stringify(decide), '领队 decide 保留 approve:false 及绑定业务拒绝详情')
+    const approval = { ...decide, requestId: 'r'.repeat(200), approve: true }
+    const approvalResult = await callBudget('leader', approval)
+    check(!approvalResult.isError && JSON.stringify(approvalResult.payload) === JSON.stringify(approved)
+      && JSON.stringify(budgetCalls.at(-1)) === JSON.stringify(approval), '领队 decide 接受 200 字符申请 ID，并同步返回通过结果')
+    const thrown = await callBudget('worker', { ...request, reason: 'throw' })
+    check(isBudgetError(thrown) && thrown.payload.error === '绑定不可用', '绑定异常同步回传 MCP 工具错误')
     await srv7.close()
   }
 

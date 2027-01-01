@@ -385,11 +385,13 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 ### 进程守护与运行记录（Windows）
 
-- `src/main/platform/process-guard.ts` 把每个后端 CLI 的进程树放进独立的 Job Object：单进程上限为物理内存的 1/2（至少 6 GB），整树 3/4（至少 10 GB）。超限只让该进程分配失败，不直接结束 CLI。
-- 作业由常驻的 PowerShell 辅助进程创建，句柄复制进宿主进程：辅助进程意外退出不影响任务；宿主一退出（含崩溃），内核按 `KILL_ON_JOB_CLOSE` 清理整树，包括脱离父进程的后代。新增后端启动 CLI 后必须调用 `guardProcess(child, cwd)`。
+- `src/main/platform/process-guard.ts` 为每棵受管 CLI 进程树创建独立的 Windows Job Object。限制的是提交量，单进程和整树上限同时有效。超限时申请分配失败，守护不直接终止 CLI。同一任务可以有多棵树，每棵树各自计量。
+- 桌面和 sidecar 在启动新树时依次取任务覆盖、全局自定义、自动值。自动值为物理内存的 1/2 和 3/4，下限分别为 6 和 10 GiB。全局设置只影响新树。共享 OpenCode serve、探测、预测和压缩进程使用全局值，子单不继承父单覆盖。
+- 运行中申请见 [工具约定](PROMPTS.md)。批准后先保存任务额度，再按任务 ID 找到本宿主已登记的专属 Job，逐个按独立作业编号更新。即使根进程已退出，存活的后代仍可受调额约束。没有活跃目标、辅助进程失联或部分更新失败时，回执单列已确认数量。
+- 作业由常驻的 PowerShell 辅助进程创建，句柄复制进宿主进程：辅助进程意外退出不影响任务；宿主一退出（含崩溃），内核按 `KILL_ON_JOB_CLOSE` 清理整树，包括脱离父进程的后代。新增后端启动专属 CLI 后调用 `guardProcess(child, cwd, taskId)`，共享进程省略第三个参数。
 - 已知边界：CLI 先启动、后入组。辅助进程就绪后间隔为毫秒级；它冷启动的约 1 秒内启动的 CLI 会连同已有后代一起补录，但父进程已退出的后代可能漏掉。辅助进程不可用时任务照常运行，只是没有保护。
-- 系统可提交内存不足（低于上限的 10%，最多 4 GB）时调度器暂停放行新任务；没有任务在跑时照常放行，避免一直不派单。
-- `src/main/run-journal.ts` 用 `run-state.json` 判断上次是否正常退出，异常退出、超限、内存告急和崩溃写入 `diagnostics.jsonl`。
+- 系统可提交内存不足（剩余量低于提交上限的 10% 与 4 GiB 中的较小值）时调度器暂停放行新任务；没有任务在跑时照常放行，避免一直不派单。
+- `src/main/run-journal.ts` 用 `run-state.json` 判断上次是否正常退出，异常退出、超限、内存告急和崩溃写入 `diagnostics.jsonl`。排查 `memory-limit` 时按 `taskId`（如有）、`rootPid` 和触发进程 `pid` 查找，结合 `scope`、`processBytes`、`treeBytes` 和 `hitGiB` 确认命中哪条限额。仅凭时间接近无法归因。
 
 ## 6. 已知限制
 

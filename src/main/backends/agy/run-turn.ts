@@ -34,7 +34,8 @@ export async function runAgyTurn(
   getOverlayDir?: () => string | undefined,
   idleTimeoutMs?: number,
   thinkingProtocol?: string,
-  extraMcpServers?: readonly BackendExtraMcpServer[]
+  extraMcpServers?: readonly BackendExtraMcpServer[],
+  taskId?: string
 ): Promise<{ sessionId: string } & BackendTurnResult> {
   const resolved = resolveAgy()
   if (!resolved) throw new Error('PATH 或默认安装路径上找不到 agy')
@@ -49,7 +50,8 @@ export async function runAgyTurn(
     mcpEndpoint,
     idleTimeoutMs,
     thinkingProtocol,
-    extraMcpServers
+    extraMcpServers,
+    taskId
   }
   // 首轮和 send 都要在首个 await 之前接好 stop，排队取消只撤销本轮的等待。
   const waiting = new AbortController()
@@ -93,7 +95,7 @@ export async function runAgyTurn(
 }
 
 function startAgyProcess(config: AgyTurnConfig, resolved: ResolvedCli, lease: AgyLease, waiting: AbortController): AgyTurnContext {
-  const { prompt, workdir, resumeSessionId, events, model, thinking, thinkingProtocol, overlayDir, idleTimeoutMs } = config
+  const { prompt, workdir, resumeSessionId, events, model, thinking, thinkingProtocol, overlayDir, idleTimeoutMs, taskId } = config
   const trimmedModel = model?.trim() || ''
   const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? agyEffortLevel(thinking, thinkingProtocol) : undefined
   const args = [
@@ -139,6 +141,7 @@ function startAgyProcess(config: AgyTurnConfig, resolved: ResolvedCli, lease: Ag
     args,
     cwd: workdir,
     stdin: stdinPayload,
+    taskId,
     onSideChannel: (_obj, stopped) => stopped || settlement.settled,
     onLine: createAgyLineHandler(ctx)
   })

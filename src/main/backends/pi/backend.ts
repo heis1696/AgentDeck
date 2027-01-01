@@ -38,7 +38,7 @@ export function createPiBackend(): AgentBackend {
       return runPiOfflineCompact({ sessionId, workdir, model, connection, instructions, onContextUsage })
     },
 
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
       return startPiSession(rawEvents, workdir, {
         prompt,
         resumeSessionId,
@@ -50,6 +50,7 @@ export function createPiBackend(): AgentBackend {
         systemPrompt,
         mcpEndpoint,
         extraMcpServers,
+        taskId,
         turn,
         idleTimeoutMs
       })

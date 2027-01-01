@@ -10,6 +10,7 @@ import { consultCaptain, investigate, conveneCouncil } from './tools/collab'
 import { borrowWorker } from './tools/borrow'
 import { handoffPhase, concludeRelay, registerRelayPlan, familyNoteAdd, familyNoteUpdate, familyNoteDelete } from './tools/relay'
 import { memoryRead, memorySearch, memoryUpsert, memoryDelete } from './tools/memory'
+import { memoryBudget } from './tools/memory-budget'
 import { workerReviews, cloneWorker, tuneWorker, retireWorker, togglePrototype } from './tools/team'
 
 type ToolHandler = (ctx: ToolCallContext) => McpToolCallOutcome | Promise<McpToolCallOutcome>
@@ -23,6 +24,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.askUser, askUser],
   [AGENTDECK_MCP_TOOLS.context, context],
   [AGENTDECK_MCP_TOOLS.todo, todo],
+  [AGENTDECK_MCP_TOOLS.memoryBudget, memoryBudget],
   [AGENTDECK_MCP_TOOLS.dispatchWorker, dispatchWorker],
   [AGENTDECK_MCP_TOOLS.followupWorker, followupWorker],
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],
@@ -51,7 +53,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.borrowWorker, borrowWorker]
 ])
 
-export async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unknown): Promise<McpToolCallOutcome> {
+export async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unknown, connectionSignal?: AbortSignal): Promise<McpToolCallOutcome> {
   const runState = stateOf(entry)
   if (!entry.active || !entry.binding.isActive() || runState.phase !== 'active') {
     return {
@@ -68,5 +70,5 @@ export async function executeToolCall(entry: ActiveRunEntry, name: string, rawAr
   const snap = entry.binding.getContextSnapshot()
   const handler = HANDLERS.get(name)
   if (!handler) return { isError: true, payload: { ok: false, error: `未知工具：${name}` } }
-  return handler({ entry, runState, snap, args, rawArgs })
+  return handler({ entry, runState, snap, args, rawArgs, connectionSignal })
 }

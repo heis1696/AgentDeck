@@ -39,6 +39,7 @@ export interface ClaudeTurnConfig {
   thinkingProtocol?: string
   extraMcpServers?: readonly BackendExtraMcpServer[]
   pidRegistry?: ClaudePidRegistryOptions
+  taskId?: string
 }
 
 export interface ClaudeUsageState {

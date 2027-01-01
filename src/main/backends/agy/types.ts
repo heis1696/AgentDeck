@@ -33,6 +33,7 @@ export interface AgyTurnConfig {
   idleTimeoutMs?: number
   thinkingProtocol?: string
   extraMcpServers?: readonly BackendExtraMcpServer[]
+  taskId?: string
 }
 
 export interface StepUsageTotals {

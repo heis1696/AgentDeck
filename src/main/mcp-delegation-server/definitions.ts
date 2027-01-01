@@ -42,6 +42,7 @@ import type { McpToolDefinition, ActiveRunEntry } from './types'
 import { TUNE_WORKER_QUERY_MAX_CHARS } from '../worker-tune'
 import { AGENTDECK_MCP_TOOLS } from './tool-names'
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
+import { memoryBudgetDefinition, supportsMemoryBudget } from './tools/memory-budget'
 
 export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   const snap = entry.binding.getContextSnapshot()
@@ -75,6 +76,9 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       additionalProperties: false
     }
   })
+  if (entry.binding.memoryBudget && supportsMemoryBudget(snap.roleKind)) {
+    tools.push(memoryBudgetDefinition(snap.roleKind === 'leader'))
+  }
   if ((snap.roleKind === 'worker' || snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.readRelayMail) tools.push({
     name: AGENTDECK_MCP_TOOLS.readGuidance,
     description: '读取待处理的用户指导和当前需求版本。收到后用 ackIds 确认，优先处理更正，避免轮询。',

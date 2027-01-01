@@ -31,7 +31,7 @@ export function createClaudeBackend(options?: ClaudeBackendOptions): AgentBacken
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
       const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill' | 'isDetached'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
@@ -41,7 +41,7 @@ export function createClaudeBackend(options?: ClaudeBackendOptions): AgentBacken
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runClaudeTurn(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, options)
+        runClaudeTurn(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, options, taskId)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')
@@ -62,6 +62,7 @@ export function createClaudeBackend(options?: ClaudeBackendOptions): AgentBacken
           model,
           connection,
           instructions,
+          taskId,
           ...(rawEvents.onContextUsage ? { onContextUsage: rawEvents.onContextUsage } : {})
         }),
         async send(content, turnStamp, opts) {

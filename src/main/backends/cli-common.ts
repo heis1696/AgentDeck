@@ -165,6 +165,12 @@ export function cliExecutionEnv(command: string, extra?: NodeJS.ProcessEnv): Nod
   return env
 }
 
+/** 归一化任务归属标识：仅非空字符串进入进程守护，避免空白串伪装成独立任务额度 */
+export function normalizeGuardTaskId(taskId?: string): string | undefined {
+  const trimmed = taskId?.trim()
+  return trimmed ? trimmed : undefined
+}
+
 export function runCliJsonl(opts: {
   command: string
   prefixArgs: string[]
@@ -192,6 +198,8 @@ export function runCliJsonl(opts: {
   monitorIdentity?: MonitorIdentity
   monitorTargetId?: string
   clock?: MonitorClock
+  /** 显式任务归属：供 Windows 进程守护按 taskId 匹配对应内存预算；非任务进程不传 */
+  taskId?: string
 }): CliJsonlRunner {
   // 兜底场景 command = process.execPath（electron 充当 node，见 cli-locator）：
   // 不带 ELECTRON_RUN_AS_NODE 打包版会忽略脚本参数把自己再启动一遍
@@ -204,7 +212,7 @@ export function runCliJsonl(opts: {
       stdio: [opts.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsHide: true
     })
-    guardProcess(child, opts.cwd)
+    guardProcess(child, opts.cwd, normalizeGuardTaskId(opts.taskId))
   } catch (error) {
     // Windows 的 ENAMETOOLONG 等是 spawn 同步抛出（不走 error 事件）：折算成已退出的
     // stub runner，错误统一走 exited 通道——调用方的 onSpawn/onLaunch 与清理照常成立，

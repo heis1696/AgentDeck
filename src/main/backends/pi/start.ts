@@ -47,7 +47,7 @@ export async function startPiSession(rawEvents: BackendSessionEvents, workdir: s
 
   let conn: PiRpcConnection
   try {
-    conn = new PiRpcConnection(resolved.command, resolved.prefixArgs, args, dir)
+    conn = new PiRpcConnection(resolved.command, resolved.prefixArgs, args, dir, input.taskId)
   } catch (err) {
     cleanupFiles(tempFiles)
     throw err

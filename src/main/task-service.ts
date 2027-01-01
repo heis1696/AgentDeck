@@ -1,5 +1,6 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
 import { deriveSegmentId } from '../shared/dispatch-identity'
+import { parseMemoryBudget, type MemoryBudget } from '../shared/memory-budget'
 import { resolveFamilyId } from '../shared/family'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import type { TaskConsultMeta } from '../shared/consult'
@@ -64,6 +65,9 @@ export interface TaskCreateInput {
   council?: TaskCouncilMeta
   consult?: TaskConsultMeta
   borrow?: TaskBorrowMeta
+  /** 用户指定或经派单者授权的本任务内存额度：仅普通根任务接受（parseMemoryBudget 严校验），
+   *  子单、接力、fork、Goal 阶段等派生血缘不自动继承；审批凭据 memoryBudgetRequest 建单入口一律不收。 */
+  memoryBudget?: MemoryBudget
   /** 只读调查子单标记：仅 ChildSpawner.spawnInvestigateChild 传入（不暴露在公开建单 IPC 白名单里） */
   investigation?: boolean
   /** Durable idempotency key for replayed creation requests. */
@@ -239,6 +243,13 @@ export class TaskService {
   ): Task {
     assertOrdinaryTaskAgent(input.agentId)
     const dedupeKey = this.normalizeDedupeKey(input)
+    // 内存额度只在普通根任务上生效：parseMemoryBudget 严校验（多余键、非法数值直接拒绝），
+    // 派生血缘（子单/接力/fork/Goal 阶段）不自动继承也不接受显式注入。dedupe 幂等重放返回
+    // 已有任务，天然不覆盖原值；这里提前校验使非法值在所有建单路径一致失败。
+    const memoryBudget = input.memoryBudget != null ? parseMemoryBudget(input.memoryBudget) : undefined
+    const derivedLineage = Boolean(input.parentTaskId || input.continuesFrom || input.forkedFromTaskId
+      || input.forkedFromIssueId || input.forkFromSessionId || input.goalId)
+    const rootMemoryBudget = derivedLineage ? undefined : memoryBudget
     const agent = input.agentId ? this.getAgent?.(input.agentId) : undefined
     assertOrdinaryTaskAgent(agent?.id)
     const backend = agent?.backend ?? input.backend ?? this.defaultBackend
@@ -334,6 +345,7 @@ export class TaskService {
         ...(input.council ? { council: input.council } : {}),
         ...(input.consult ? { consult: input.consult } : {}),
       ...(input.borrow ? { borrow: input.borrow } : {}),
+        ...(rootMemoryBudget ? { memoryBudget: rootMemoryBudget } : {}),
         ...(input.investigation ? { investigation: true } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {}),

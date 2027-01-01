@@ -16,7 +16,7 @@ import { readCodexContextUsage } from './codex-session-reader'
 import { resolveCodexEffort } from './codex/models'
 import { codexSystemArgs } from './codex/options'
 import { startControlledCodex } from './codex/controlled'
-import { compactCodexSession } from './codex/compact'
+import { compactCodexSession, runCodexCompact } from './codex/compact'
 
 export { codexEffortFor, parseCodexModelEfforts, resolveCodexEffort, resolveCodexReasoningEfforts } from './codex/models'
 
@@ -35,7 +35,8 @@ export function createCodexBackend(): AgentBackend {
     forkFromSessionId?: string,
     idleTimeoutMs?: number,
     thinkingProtocol?: string,
-    extraMcpServers?: readonly BackendExtraMcpServer[]
+    extraMcpServers?: readonly BackendExtraMcpServer[],
+    taskId?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
@@ -127,6 +128,7 @@ export function createCodexBackend(): AgentBackend {
       args,
       cwd: workdir,
       stdin: prompt,
+      taskId,
       ...(Object.keys(mcpOverrides.env).length ? { env: mcpOverrides.env } : {}),
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
@@ -226,19 +228,19 @@ export function createCodexBackend(): AgentBackend {
     async start(opts) {
       if (opts.codexControlled === true) return startControlledCodex(opts)
       const { prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking,
-        thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs } = opts
+        thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs } = opts
       const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers, taskId)
       const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId
       return {
         sessionId: sid,
         turnScoped: true,
-        compact: (instructions) => compactCodexSession({ sessionId: sid, workdir: dir, model, instructions,
+        compact: (instructions) => runCodexCompact({ sessionId: sid, workdir: dir, model, instructions, taskId,
           onContextUsage: rawEvents.onContextUsage }),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, undefined, opts?.idleTimeoutMs)

@@ -9,6 +9,7 @@ import { WORKSPACE_RULES_INJECT_CEILING_CHARS, WORKSPACE_RULES_INJECT_MAX_CHARS,
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { atomicWriteJson } from './persistence'
 import { isOnboardingState } from '../shared/onboarding'
+import { isMemoryBudget } from '../shared/memory-budget'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
 
@@ -69,6 +70,7 @@ export function loadSettings(): AppSettings {
     }
     // 有设置但没有进度的老用户，即使清空过看板也不弹引导。
     if (!isOnboardingState(merged.onboarding)) delete merged.onboarding
+    if (merged.memoryBudget != null && !isMemoryBudget(merged.memoryBudget)) merged.memoryBudget = null
     return merged
   } catch (error) {
     const settings: AppSettings = { ...DEFAULT_SETTINGS, rulesInjectMaxChars: WORKSPACE_RULES_INJECT_MAX_CHARS }

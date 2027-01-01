@@ -23,6 +23,7 @@ import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import { RuntimeView } from './RuntimeView'
 import { UpdatePanel } from './UpdatePanel'
+import { SettingsMemoryProtectionField } from './MemoryBudgetFields'
 import { REVIEW_INTERVAL_OPTIONS, readReviewInterval, writeReviewInterval, type ReviewInterval } from './task/IssueReviewReminder'
 import { ui, isComposingKey } from '../ui/interaction-center'
 
@@ -142,6 +143,7 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'general', label: '并发任务数', keywords: '执行 concurrency', target: '并发任务数' },
   { section: 'general', label: '委派队员并发数', keywords: '执行 子任务 worker', target: '委派队员并发数' },
   { section: 'general', label: '权限模式', keywords: '执行 权限 mode', target: '权限模式' },
+  { section: 'general', label: '内存保护', keywords: '执行 内存 上限 自动 自定义 进程树 提交量 GiB memory budget', target: '内存保护' },
   { section: 'general', label: '任务完成通知', keywords: '失败 系统提醒', target: '任务完成/失败时弹系统通知' },
   { section: 'general', label: 'Issue 审核提醒间隔', keywords: '通知 审核 review', target: 'Issue 审核提醒间隔' },
   { section: 'updates', label: '更新与版本', keywords: '升级 热更新 通道 feed update' },
@@ -399,6 +401,10 @@ function GeneralSection({ onOnboarding }: { onOnboarding?: () => void }) {
           <input type="checkbox" checked={settings.notifyOnDone} onChange={(e) => save({ notifyOnDone: e.target.checked })} />
           <span>任务完成/失败时弹系统通知</span>
         </label>
+        <SettingsMemoryProtectionField
+          persisted={settings.memoryBudget}
+          onSave={async (memoryBudget) => { await update({ memoryBudget }) }}
+        />
       </section>
 
       <section className="settings-card">

@@ -17,6 +17,7 @@ export async function runClaudeCompact(opts: {
   model?: string
   connection?: { name: string; baseURL: string; apiKey: string; protocol?: 'anthropic' | 'openai' }
   instructions?: string
+  taskId?: string
   onContextUsage?: (usage: ContextUsagePatch) => void
 }): Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }> {
   const resolved = resolveCli('claude')
@@ -50,6 +51,7 @@ export async function runClaudeCompact(opts: {
     ],
     cwd: resolveBackendCwd(opts.workdir),
     stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
+    taskId: opts.taskId,
     ...(opts.connection
       ? { env: { ANTHROPIC_BASE_URL: opts.connection.baseURL, ANTHROPIC_AUTH_TOKEN: opts.connection.apiKey } }
       : {}),

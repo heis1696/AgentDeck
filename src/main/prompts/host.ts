@@ -303,6 +303,10 @@ export function buildHostFraming(input: HostFramingInput): string {
     ]
     if (roleKind === 'worker' || roleKind === 'leader' || roleKind === 'solo') toolLines.push('- 在收到提醒或到达安全执行点时调用 `agentdeck_read_guidance`，按编号确认并优先处理更正，避免轮询。')
     if (roleKind === 'worker') toolLines.push('- 重要发现写进最终报告。确实无法继续时直接结束，写明已完成的部分和缺什么。')
+    if (roleKind === 'leader' || roleKind === 'worker' || roleKind === 'solo') {
+      toolLines.push('- Windows 内存用 `agentdeck_memory_budget` 查 status。需提额用 request 填单进程和整树预计提交峰值（GiB）及依据。子单向直接派单者申请，pending 后在报告写明申请号并结束本轮；根任务由用户权限卡审批。未获批、失效或更新未确认时不得假定生效，不绕过守护。')
+      if (roleKind === 'leader') toolLines.push('- 派单前按负载和并发预估两项峰值，高内存任务先用 estimate 比较全局额度并在派单说明。预估不授权。回灌后按 status 中的直属申请用 decide 批准或拒绝，超额须用户审批，批准后追问原单继续。')
+    }
     if (input.hasAskUser) toolLines.push('- 需要用户决策时，将问题合并调用一次 `agentdeck_ask_user`，受理后立即结束回复等答案回灌。无头模式禁用 CLI 原生提问（AskUserQuestion / request_user_input）。')
     if (roleKind === 'leader' && subs.length > 0) {
       const rosterBrief = subs.map((sub) => {

@@ -84,7 +84,7 @@ api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })
 
 localStorage.setItem('agentdeck:workspace-dir', 'C:\\Projects\\AgentDeck')
 
-import '../../src/renderer/src/main'
+import '../../src/renderer/src/desktop'
 import { ui } from '../../src/renderer/src/ui/interaction-center'
 
 Object.assign(window, { __settings: { ui, mock, probe, getSettings: () => settings } })

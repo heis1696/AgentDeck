@@ -719,6 +719,9 @@ export interface PendingFollowUp {
 }
 
 export interface Task extends RelayTaskFields {
+  /** 用户指定或经派单者授权的本任务额度。缺省沿用全局，不向其他任务自动传播。 */
+  memoryBudget?: import('./memory-budget').MemoryBudget
+  memoryBudgetRequest?: import('./memory-budget').MemoryBudgetRequest
   privateCwd?: boolean
   id: string
   title: string
@@ -1320,6 +1323,8 @@ export const CONCURRENCY_MAX = 32
 
 export interface AppSettings {
   onboarding?: import('./onboarding').OnboardingState
+  /** Windows 新建 CLI 树的全局上限，null 或缺省时按物理内存自动计算。 */
+  memoryBudget?: import('./memory-budget').MemoryBudget | null
   theme: Theme
   skin: Skin // 界面主题（曜石/甲板/极光/墨纸/余烬），默认 obsidian
   calmEffects: boolean // 减少视效：停用环境光与运行态流光动画

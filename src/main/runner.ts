@@ -157,6 +157,7 @@ import { BackgroundTaskObserver } from './execution/background-observer'
 export type { ChildTaskCreator, TaskCreationRequest, TaskCreator } from './execution/child-spawner'
 
 export interface RunnerPorts {
+  memoryApprovalUI?: boolean
   monitorSignal?: MonitorSignalPort
   /** 宿主统一监测器（组合根注入；缺省时由 TaskRunner 按当前宿主实例自建，仅对 M2 已交权种类 enforce） */
   monitorManager?: MonitorManager
@@ -303,9 +304,8 @@ export class TaskRunner {
     const send = ports.send ?? (() => {})
     const notify = ports.notify ?? (() => {})
     this.ports = {
-      send,
-      notify,
-      onTaskEvent: ports.onTaskEvent,
+      memoryApprovalUI: ports.memoryApprovalUI,
+      send, notify, onTaskEvent: ports.onTaskEvent,
       monitorSignal: ports.monitorSignal,
       monitorManager: ports.monitorManager,
       backgroundTaskStore: ports.backgroundTaskStore
@@ -2286,10 +2286,11 @@ export class TaskRunner {
     const childFollowUpGate = (child: Task) => this.childFollowUpGate(child)
     const recordDelegateRejection = (...args: Parameters<TaskRunner['recordDelegateRejection']>) => this.recordDelegateRejection(...args)
     return createMcpRunBinding({ taskId, claim, backend }, {
+      memoryBudget: { store, note, push: id => this.pushTask(id), isCurrentRun, childFollowUpGate,
+        ask: this.ports.memoryApprovalUI ? req => askExternalPermission(taskId, req, this.permissionPorts(),
+          { source: 'internal', runId: claim.runId, turnId: String(req.requestId) }) : undefined },
       liveness: {
-        dispatchRecovery,
-        delegateLedger,
-        isCurrentRun,
+        dispatchRecovery, delegateLedger, isCurrentRun,
         ensureRunFeedbackState,
         resolveSessionCollabProtocol: (id, mode) => this.resolveSessionCollabProtocol(id, mode),
         touchWatchdog: (id) => this.touchWatchdog(id)

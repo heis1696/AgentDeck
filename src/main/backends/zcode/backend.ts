@@ -60,7 +60,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       if (!cfg.ok) return { ok: false, detail: `${cfg.detail} · ${nodeNote}` }
       return { ok: node.source !== 'fallback-electron', detail: `${bundle} · ${provider.detail} · ${cfg.detail} · ${nodeNote}` }
     },
-    async start({ prompt, workdir, mode, model, thinking, thinkingProtocol, connection, mcpEndpoint, events: rawEvents, resumeSessionId, forkFromSessionId, turn }) {
+    async start({ prompt, workdir, mode, model, thinking, thinkingProtocol, connection, mcpEndpoint, events: rawEvents, resumeSessionId, forkFromSessionId, taskId, turn }) {
       const { nodePath, zcodePath } = getPaths()
       const bundle = findBundle(zcodePath || undefined)
       if (!bundle) throw new Error('找不到 zcode.cjs')
@@ -76,7 +76,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       // 加载注册表快照，拉起后再写文件它看不到（setModel 报 provider-not-found）
       const modelSelection = model?.trim() ? buildModelSelection(model, connection, thinking, bundle, thinkingProtocol) : null
       // 内置 provider 目录显式指向本地最新一份：裸启动的 CLI 自行推导会卡在旧版本，新模型在注册表里不存在
-      const conn = new ZcodeConnection(node.path, bundle, cwd, zcodeProviderRuntimeEnv(bundle))
+      const conn = new ZcodeConnection(node.path, bundle, cwd, zcodeProviderRuntimeEnv(bundle), taskId)
 
       const config: ZcodeTurnConfig = {
         prompt,

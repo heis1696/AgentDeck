@@ -43,7 +43,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `list` | `() => Promise<Task[]>` | 全量任务，按创建时间倒序 |
 | `get` | `(id) => Promise<Task \| null>` | 单个任务 |
 | `events` | `(id, afterSeq = 0) => Promise<TaskEvent[]>` | 增量读执行日志（seq > afterSeq，上限 5000 条） |
-| `create` | `(input: TaskCreateInput) => Promise<Task>` | 创建并按 `startNow` 决定是否立即入队。`input: { title, prompt, workdir, backend?, agentId?, handoff?, startNow?, trigger? }`。`agentId` 优先于 `backend`；领队身份由该 agent 的 `subordinates` 决定；`startNow: false` 落为 parked（等 `start` 手动拉起）。相同 `dedupeKey` / `requestId` / `idempotencyKey` 的重放复用原任务，不解除停放；启动已有任务需显式调用 `start` |
+| `create` | `(input: TaskCreateInput) => Promise<Task>` | 创建并按 `startNow` 决定是否立即入队。`input: { title, prompt, workdir, backend?, agentId?, handoff?, memoryBudget?, startNow?, trigger? }`。`agentId` 优先于 `backend`；领队身份由该 agent 的 `subordinates` 决定；`startNow: false` 落为 parked（等 `start` 手动拉起）。相同 `dedupeKey` / `requestId` / `idempotencyKey` 的重放复用原任务，不解除停放；启动已有任务需显式调用 `start` |
 | `start` | `(id) => Promise<IpcResult>` | 启动 queued 任务（含 parked 和排队解卡）；接力任务记录本阶段人工启动确认并传入首回合，不代表工具权限或其他审批已获批准 |
 | `cancel` | `(id, reason?) => Promise<IpcResult>` | 取消排队/运行中任务；**级联取消其运行中子任务**（级联属系统取消，不打标）。`reason` 回执契约：`undefined` = 系统取消不打标；string（含空串）= 用户主动打断——非空 trim 后 ≤500 字符记「用户打断：\<原因\>」，空记「用户打断（未填写原因）」；文案写入任务 `error` 字段并落时间线 status 事件，cancelled 子单经委派报告正文「状态 cancelled: \<error\>」回灌领队 |
 | `followUp` | `(id, content, opts?: { relay?: boolean }) => Promise<IpcResult>` | 在已完成任务会话上追问（done/failed/cancelled 均可）；无活跃会话走 resume（dsh ACP 无跨进程 resume，重启后追问会新建会话）。`relay: true` 仅由「接力下一阶段」按钮传入；若已有非取消后继则复用，queued 后继按人工确认启动，不重复建单 |
@@ -70,6 +70,12 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `onPermission` | `(taskId, req: PublishedPermission)` | 请求及结束通知；`requestedAt` / `expiresAt` 为代理时钟，`requestToken` 标识本次请求，`resolution` 为 answered / expired / cancelled / invalidated 时撤下对应请求 |
 
 权限选项按后端提供的标识、文案及范围展示。无拒绝选项时仍可明确拒绝；未知或矛盾的允许选项不能获得授权。渲染层保留提交失败的请求、恢复重新打开任务后的待审批快照，并在子任务侧栏提供相同的审批入口。每次发布都包含主进程生成的 `brokerId`、独立的 `requestToken` 和时间戳。界面以两者共同匹配快照与结束通知，原始请求号只在主进程内使用。
+
+#### Windows 内存额度
+
+「设置 → 常规 → 执行 → 内存保护」保存全局 `memoryBudget`，缺省或传 `null` 使用自动值。普通和快捷创建任务都可在「内存额度」里选择「仅本任务」。桌面 IPC 和 sidecar 的 `tasks.create`、`issues.create` 省略此字段时跟随全局，显式传 `null` 会被拒绝。
+
+自定义值只接收 `{ processGiB, treeGiB }` 两个数字，单位为 GiB，允许小数。单进程至少 1 MiB，整树不得小于单进程，换算字节不能超过 `Number.MAX_SAFE_INTEGER`。提高上限会增加耗尽系统提交量的风险。任务覆盖保存在原 Task 上，幂等重放不改值，子单、接力、fork 和 Goal 阶段不继承。外部建单禁止传入内部申请凭据 `memoryBudgetRequest`。
 
 ### 1.2 队伍 `bridge.agents` 与预设 `bridge.presets`
 
@@ -107,7 +113,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
-| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, continuousRelay?, startNow?, trigger? }`；按 `startNow` 创建首个 assignment Run。旧客户端传入的 `titleAuto` 会被忽略 |
+| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, continuousRelay?, memoryBudget?, startNow?, trigger? }`；按 `startNow` 创建首个 assignment Run。旧客户端传入的 `titleAuto` 会被忽略 |
 | `transferPreview` | `(sourceTaskId: string) => Promise<IssueTransferPreview>` | 只读预览。成功时返回 `previewRevision`、运行状态、子单数量和待答标记。若来源过期且最新执行唯一，返回 `ok: false` 和 `latestTaskId`，由用户选择切换并重取预览 |
 | `transfer` | `(input: IssueTransferInput) => Promise<IssueTransferResult>` | 新建转接必须回传预览对应的 `sourceTaskId` 和 `previewRevision`。停止在途执行另需 `stopRunning` 确认。收到 `stalePreview` 时重新预览并清除停止确认。待答问卷和队列随事务转移，先处理问题再启动，手动停放仍需显式启动 |
 | `list` / `get` | | 读取 Issue 工作队列 |
@@ -249,6 +255,8 @@ interface Task {
   workdir: string               // '' = 无绑定；领队集成成功后会指向集成分支的托管 worktree（续链基线）
   backend: string               // zcode | claude | codex | opencode | dsh
   agentId?: string              // 执行队员
+  memoryBudget?: MemoryBudget   // 本任务专属进程树的覆盖值
+  memoryBudgetRequest?: MemoryBudgetRequest  // 直属派单审批凭据，仅内部写入
   trigger?: RunTrigger          // assignment | mention | autopilot | manual | handoff
   issueId?: string              // 所属 Issue（iss_<taskId> 兼容派生）
   suppressIssue?: boolean       // run_only 自动化：不投影成 Issue
@@ -440,6 +448,7 @@ interface AnalyticsSummary {
 ```ts
 interface AppSettings {
   theme: 'dark'|'light'|'system'
+  memoryBudget?: MemoryBudget | null    // 新树全局默认值，null 恢复自动
   zcodePath; dshPath; nodePath          // CLI 路径（空 = 自动扫描/默认）
   concurrency: number                   // 普通任务并行上限（默认 1）
   workerConcurrency: number             // 委派子任务并行上限（默认 3，双通道独立）
