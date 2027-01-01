@@ -79,6 +79,7 @@ export interface AgentsHomeContentProps {
   onOpenStudio: (agent: Agent, initialTab?: StudioRailTab) => void
   onToggleLock: (agent: Agent) => void
   onToggleEnabled: (agent: Agent, disabled: boolean) => void
+  onToggleFlag?: (agent: Agent, key: 'isLeader' | 'sharedWorkspace') => void
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: Agent) => void
   onDeleteAgent: (id: string) => void
@@ -160,6 +161,7 @@ export function AgentsHomeContent({
   onOpenStudio,
   onToggleLock,
   onToggleEnabled,
+  onToggleFlag,
   onRestorePrototype,
   onExportMd,
   onDeleteAgent,
@@ -253,6 +255,7 @@ export function AgentsHomeContent({
           onOpenStudio={onOpenStudio}
           onToggleLock={onToggleLock}
           onToggleEnabled={onToggleEnabled}
+          onToggleFlag={onToggleFlag}
           onRestorePrototype={onRestorePrototype}
           onExportMd={onExportMd}
           onDeleteAgent={onDeleteAgent}

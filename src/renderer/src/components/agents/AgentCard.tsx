@@ -2,6 +2,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import {
   ArrowDown, ArrowRight, ArrowUp, Copy, Star,
   Download,
+  Eye,
   History,
   Lock,
   MessageCircle,
@@ -44,6 +45,8 @@ export interface AgentCardProps {
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
   onToggleLock: (agent: AgentInfo) => void
   onToggleEnabled: (agent: AgentInfo, disabled: boolean) => void
+  /** 卡片快捷切换队长标记 / 只读共享工作区，与设计工作台底部开关等效 */
+  onToggleFlag?: (agent: AgentInfo, key: 'isLeader' | 'sharedWorkspace') => void
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: AgentInfo) => void
   onDelete: (id: string) => void
@@ -107,6 +110,7 @@ export function AgentCard({
   onOpenStudio,
   onToggleLock,
   onToggleEnabled,
+  onToggleFlag,
   onRestorePrototype,
   onExportMd,
   onDelete,
@@ -302,6 +306,32 @@ export function AgentCard({
           >
             <Power size={13} />
           </button>
+        )}
+        {onToggleFlag && (
+          <>
+            <button
+              type="button"
+              className={`tm-act ${agent.isLeader ? 'is-on' : ''}`}
+              aria-pressed={Boolean(agent.isLeader)}
+              aria-label={agent.isLeader ? `取消「${agent.name}」的队长标记` : `将「${agent.name}」标记为队长`}
+              title={agent.isLeader ? '已标记为队长（点击取消，恢复默认规则）' : '点击标记为队长（自动纳入所有公共队员）'}
+              disabled={!canWrite}
+              onClick={() => onToggleFlag(agent, 'isLeader')}
+            >
+              <Zap size={13} />
+            </button>
+            <button
+              type="button"
+              className={`tm-act ${agent.sharedWorkspace ? 'is-on' : ''}`}
+              aria-pressed={Boolean(agent.sharedWorkspace)}
+              aria-label={agent.sharedWorkspace ? `将「${agent.name}」切回隔离 worktree` : `将「${agent.name}」设为只读共享工作区`}
+              title={agent.sharedWorkspace ? '只读共享工作区（点击切回隔离 worktree）' : '隔离 worktree 执行（点击设为只读共享工作区）'}
+              disabled={!canWrite}
+              onClick={() => onToggleFlag(agent, 'sharedWorkspace')}
+            >
+              <Eye size={13} />
+            </button>
+          </>
         )}
         {agent.derivedFrom && (
           <button

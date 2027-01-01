@@ -272,6 +272,29 @@ export function useAgentStudioDraft({
     ui.toast.success(disabled ? `已停用「${a.name}」，领队将看不到它` : `已启用「${a.name}」`)
   }
 
+  // 卡片快捷开关：直接落库 isLeader / sharedWorkspace，与设计工作台底部两个开关等效
+  const handleToggleFlag = async (a: Agent, key: 'isLeader' | 'sharedWorkspace') => {
+    const next = !(a[key] === true)
+    const saved = await saveAgents_((current) =>
+      current.map((item) => {
+        if (item.id !== a.id) return item
+        if (!next) {
+          const { [key]: _drop, ...rest } = item
+          return rest as Agent
+        }
+        return { ...item, [key]: true }
+      })
+    )
+    if (!saved) return
+    const refreshed = saved.find((item) => item.id === a.id)
+    if (refreshed) {
+      setEditing((prev) => (prev ? { ...prev, [key]: refreshed[key] } : prev))
+      setEditingOriginal((prev) => (prev ? { ...prev, [key]: refreshed[key] } : prev))
+    }
+    if (key === 'isLeader') ui.toast.success(next ? `已将「${a.name}」标记为队长` : `已取消「${a.name}」的队长标记（恢复默认规则）`)
+    else ui.toast.success(next ? `「${a.name}」已切换为只读共享工作区` : `「${a.name}」已切换为隔离 worktree 执行`)
+  }
+
   const handleRestorePrototype = async (leaderId: string, protoId: string) => {
     const res = await toggleLeaderPrototype(leaderId, protoId, true)
     if (!res.ok) {
@@ -358,6 +381,7 @@ export function useAgentStudioDraft({
     handleApplyPatchAndSave,
     handleToggleLock,
     handleToggleEnabled,
+    handleToggleFlag,
     handleRestorePrototype,
     handleRollbackRevision,
     convertFailureToMemory

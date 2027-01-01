@@ -586,7 +586,8 @@
   border-color: var(--border);
 }
 
-.tm-act.is-locked {
+.tm-act.is-locked,
+.tm-act.is-on {
   color: var(--status-queued-fg);
 }
 

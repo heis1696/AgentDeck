@@ -167,6 +167,7 @@ export function AgentsView() {
           onOpenStudio={studio.openStudio}
           onToggleLock={(a) => void studio.handleToggleLock(a)}
           onToggleEnabled={(a, disabled) => void studio.handleToggleEnabled(a, disabled)}
+          onToggleFlag={(a, key) => void studio.handleToggleFlag(a, key)}
           onRestorePrototype={(lid, pid) => void studio.handleRestorePrototype(lid, pid)}
           onExportMd={(a) => void wizard.exportMd(a)}
           onDeleteAgent={(id) => void data.removeAgent(id)}

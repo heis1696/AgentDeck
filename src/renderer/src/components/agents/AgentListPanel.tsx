@@ -63,6 +63,7 @@ export interface AgentListPanelProps {
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
   onToggleLock: (agent: AgentInfo) => void
   onToggleEnabled: (agent: AgentInfo, disabled: boolean) => void
+  onToggleFlag?: (agent: AgentInfo, key: 'isLeader' | 'sharedWorkspace') => void
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: AgentInfo) => void
   onDeleteAgent: (id: string) => void
@@ -111,6 +112,7 @@ export function AgentListPanel({
   onOpenStudio,
   onToggleLock,
   onToggleEnabled,
+  onToggleFlag,
   onRestorePrototype,
   onExportMd,
   onDeleteAgent,
@@ -327,6 +329,7 @@ export function AgentListPanel({
         onOpenStudio={onOpenStudio}
         onToggleLock={onToggleLock}
         onToggleEnabled={onToggleEnabled}
+        onToggleFlag={onToggleFlag}
         onRestorePrototype={onRestorePrototype}
         onExportMd={onExportMd}
         onDelete={onDeleteAgent}
