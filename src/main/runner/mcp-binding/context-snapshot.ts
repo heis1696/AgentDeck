@@ -32,6 +32,7 @@ export interface ContextSnapshotPorts extends StageLabelPorts {
     maxCouncilMembers?: number
     maxBorrowsPerTask?: number
     maxConsultsPerTask?: number
+    rulesInjectMaxChars?: number
   }
   resolveDelegationBudget(taskId: string, runId: string, host: McpHostContext, task?: Task): {
     depth: number
@@ -90,6 +91,7 @@ export function createContextSnapshotHandlers(
         includePersona: true,
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
         autoMergeToBase: ports.opts().autoMergeToBase === true,
+        rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
         collabProtocol: sessionCollabProtocol
       })
     },

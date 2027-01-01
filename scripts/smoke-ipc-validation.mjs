@@ -57,9 +57,12 @@ for (const value of ['true', 1, null]) expectReject(() => validation.parseSettin
 const tuning = validation.parseSettingsPatch({
   turnIdleTimeoutMs: 300_000, permissionTimeoutMs: 60_000, maxRetryAttempts: 0, retryBackoffMs: 0,
   delegateMaxRounds: 2, delegateMaxTotalRounds: 3, delegateMaxDepth: 1,
-  doomLoopThreshold: 5, worktreeMaxAgeDays: 7
+  doomLoopThreshold: 5, worktreeMaxAgeDays: 7, rulesInjectMaxChars: 12_000
 })
 if (tuning.turnIdleTimeoutMs !== 300_000 || tuning.maxRetryAttempts !== 0 || tuning.doomLoopThreshold !== 5) throw new Error('valid tuning settings were rejected')
+if (tuning.rulesInjectMaxChars !== 12_000) throw new Error('valid rulesInjectMaxChars was rejected')
+expectReject(() => validation.parseSettingsPatch({ rulesInjectMaxChars: 999 }), 'rulesInjectMaxChars below 1000')
+expectReject(() => validation.parseSettingsPatch({ rulesInjectMaxChars: 200_001 }), 'rulesInjectMaxChars above ceiling')
 expectReject(() => validation.parseSettingsPatch({ turnIdleTimeoutMs: 500 }), 'turnIdle below 1s')
 expectReject(() => validation.parseSettingsPatch({ turnIdleTimeoutMs: 1.5 }), 'turnIdle non-integer')
 expectReject(() => validation.parseSettingsPatch({ permissionTimeoutMs: 1000 }), 'permissionTimeout below 5s')

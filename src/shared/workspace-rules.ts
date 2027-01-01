@@ -17,8 +17,12 @@ export type RuleTarget = (typeof RULE_TARGETS)[number]
 export const WORKSPACE_RULES_MAX_GLOBAL = 20 as const
 export const WORKSPACE_RULES_MAX_WORKSPACE = 20 as const
 export const WORKSPACE_RULE_MAX_TITLE_CHARS = 80 as const
-export const WORKSPACE_RULE_MAX_CONTENT_CHARS = 800 as const
+/** 规则正文不再设硬上限；超过该字数仅在编辑器提示会挤占注入预算（真正的封顶是 WORKSPACE_RULES_INJECT_MAX_CHARS） */
+export const WORKSPACE_RULE_CONTENT_REMIND_CHARS = 800 as const
+/** 规则注入预算默认值（字符）；可在设置「调优」分区调整，合法区间见下方两个常量 */
 export const WORKSPACE_RULES_INJECT_MAX_CHARS = 4000 as const
+export const WORKSPACE_RULES_INJECT_MIN_CHARS = 1000 as const
+export const WORKSPACE_RULES_INJECT_CEILING_CHARS = 200_000 as const
 export const WORKSPACE_RULE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
 export interface WorkspaceRuleEntry {
@@ -129,12 +133,12 @@ export function normalizeRuleId(raw: unknown): string | null {
 }
 
 /** 清理控制字符并按上限截断（singleLine=true 时将换行折叠为空格） */
-export function sanitizeRuleText(text: unknown, maxChars: number, singleLine = false): string {
+export function sanitizeRuleText(text: unknown, maxChars?: number, singleLine = false): string {
   if (typeof text !== 'string') return ''
   let cleaned = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
   if (singleLine) cleaned = cleaned.replace(/[\r\n]+/g, ' ')
   cleaned = cleaned.trim()
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
+  return maxChars !== undefined && cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
 }
 
 export interface RuleMatchContext {

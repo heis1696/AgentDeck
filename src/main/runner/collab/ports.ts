@@ -127,7 +127,7 @@ export interface BorrowTurnPorts extends WaitPorts, RunPorts, FeedbackPorts {
   readonly taskScopes: Pick<TaskScopes, 'peek'>
   readonly childSpawner: Pick<ChildSpawner, 'spawnDelegateChild'>
   borrowService(): BorrowService | null
-  opts(): { borrowEnabled?: boolean; maxBorrowsPerTask?: number; autoMergeToBase?: boolean }
+  opts(): { borrowEnabled?: boolean; maxBorrowsPerTask?: number; autoMergeToBase?: boolean; rulesInjectMaxChars?: number }
   resolveTaskFamilyMeta(task: Task): { familyId: string }
   emitProtocolAction(taskId: string, action: ProtocolActionData, text: string, expected?: TaskExpectation): void
   registerExternalSpawn(taskId: string, call: DelegateCall, child: Task, expected: TaskExpectation): unknown

@@ -448,6 +448,7 @@ interface AppSettings {
   consultConfirmSeconds?: number        // 倒计时确认条秒数（2–30，默认 5）
   maxConsultsPerTask?: number           // 单任务咨询次数上限（0–10，默认 3；0 = 禁用）
   consultEnabled?: boolean              // @deprecated 旧开关，仅当 consultMode 缺省时归一（false→'off'，true→'confirm'）
+  rulesInjectMaxChars?: number          // 开发规则注入系统提示词的总字符预算（默认 4000，1000–200000）
 }
 
 // shared/skills.ts

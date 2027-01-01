@@ -45,7 +45,7 @@ export interface FirstRunPromptPorts {
   readonly getSharedDir: (() => string) | null
   readonly teamEvolution: object | null
   readonly familyNotesPort: FamilyNoteRunnerPort | null
-  opts(): { autoMergeToBase?: boolean }
+  opts(): { autoMergeToBase?: boolean; rulesInjectMaxChars?: number }
   note(taskId: string, text: string, expected?: TaskExpectation): void
 }
 

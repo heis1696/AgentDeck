@@ -1,6 +1,7 @@
 // 两个宿主（Electron 主进程 index.ts、sidecar-runtime.ts）共用的装配。只放两边相同的接线；
 // 宿主独有的字段与端口由各自追加，这里补默认值会改变 sidecar 行为。
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Task } from '../shared/types'
+import { WORKSPACE_RULES_INJECT_MAX_CHARS } from '../shared/workspace-rules'
 import type { TaskStore } from './store'
 import type { TaskService } from './task-service'
 import type { ContinueHandler, TaskRunner } from './runner'
@@ -92,7 +93,8 @@ export function hostRunnerOptions(settings: AppSettings) {
     delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
     delegateMaxDepth: settings.delegateMaxDepth,
     doomLoopThreshold: settings.doomLoopThreshold,
-    autoMergeToBase: settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase
+    autoMergeToBase: settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase,
+    rulesInjectMaxChars: settings.rulesInjectMaxChars ?? WORKSPACE_RULES_INJECT_MAX_CHARS
   }
 }
 

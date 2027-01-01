@@ -166,7 +166,7 @@ AgentDeck 长期向「本地外包团队矩阵」演进：每位队长即独立�
    - **全角色生效**：按 `target`（`all` / `leader` / `worker` / `solo` / `council`）精准过滤注入给领队、子单队员、单兵与脑内会议参会者（同时经 `escapeProtocolLiterals` 转义防协议字面量误触）。
 2. **双层存储与单项目屏蔽**：
    - 全局默认规则落盘 `sharedDir/rules/global-rules.json`（上限 20 条）；工作区专属规则与单仓屏蔽列表 `mutedGlobalIds` 落盘托管目录 `sharedDir/memories/<repo>-<hash8>/rules.json`（上限 20 条，复用 `resolveWorkspaceMemoryLocation` 把隔离 git worktree 自动归一到主仓库根，绝不污染目标仓库）；
-   - 单仓可单独屏蔽某条全局默认规则而不影响其他项目；注入上限 `WORKSPACE_RULES_INJECT_MAX_CHARS = 4000` 字，超限截断并具名提示剩余未展开条数。
+   - 单仓可单独屏蔽某条全局默认规则而不影响其他项目；单条规则正文不设硬上限（超过 `WORKSPACE_RULE_CONTENT_REMIND_CHARS = 800` 字仅在编辑器提醒）；注入总预算默认 `WORKSPACE_RULES_INJECT_MAX_CHARS = 4000` 字，可由设置 `rulesInjectMaxChars`（1000–200000）调整，整段严格不超预算，装不下的规则整条省略并具名提示剩余未展开条数。
 3. **侧栏「工作区」中心 Tab 与双页签界面**：
    - 将原左上角侧栏工作区切换器移除，合并开发规则（Rules）、避坑记忆（Memory）、工作区目录列表与 Git 状态为左侧主导航独立 Tab 页「工作区」（[WorkspacesView](../../src/renderer/src/components/WorkspacesView.tsx)）；
    - Issue 新建区保留内联 `<WorkspaceSwitcher />` 与 `规则 (N)` / `记忆 (M)` 快捷跳转按钮，可直达「工作区」页对应标签（未选工作区时也能直接管理全局规则）；

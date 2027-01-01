@@ -1405,7 +1405,6 @@ export const SKIN_CHROME: Record<Skin, Record<'dark' | 'light', { backgroundColo
   ink: { dark: { backgroundColor: '#0d0d0d', symbolColor: '#b0b0ac' }, light: { backgroundColor: '#e9e9e6', symbolColor: '#4f4f4c' } },
   ember: { dark: { backgroundColor: '#130c11', symbolColor: '#c4b0b4' }, light: { backgroundColor: '#eee2e1', symbolColor: '#66494f' } }
 }
-
 /** 主任务与委派队员并发数合法区间（前后端与设置页滑杆唯一真相源） */
 export const CONCURRENCY_MIN = 1
 export const CONCURRENCY_MAX = 32
@@ -1459,6 +1458,7 @@ export interface AppSettings {
   borrowEnabled?: boolean
   /** 单任务允许发起编外借调审批的次数上限（0–10，默认 3；0 = 禁用） */
   maxBorrowsPerTask?: number
+  rulesInjectMaxChars?: number // 开发规则注入系统提示词的总字符预算（默认 4000 = WORKSPACE_RULES_INJECT_MAX_CHARS，1000–200000）
   updateFeedUrl?: string // 热更 feed 基址；空 = 内置 DEFAULT_FEED_BASE
 }
 

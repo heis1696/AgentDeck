@@ -200,6 +200,7 @@ export class TaskRunner {
     maxCouncilMembers?: number
     borrowEnabled?: boolean
     maxBorrowsPerTask?: number
+    rulesInjectMaxChars?: number
     /** 可选：覆盖单 Run 全局回灌总回合数保险上限（默认由 computeMaxFeedbackTurns 计算，供测试/极端场景调参） */
     maxFeedbackTurns?: number
   }

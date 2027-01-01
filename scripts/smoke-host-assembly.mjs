@@ -60,7 +60,7 @@ const recordingBackends = {
 
 const SHARED_OPTION_KEYS = [
   'autoMergeToBase', 'codexControlled', 'concurrency', 'delegateMaxDepth', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'doomLoopThreshold',
-  'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'turnIdleTimeoutMs', 'workerConcurrency'
+  'maxRetryAttempts', 'mode', 'notify', 'permissionTimeoutMs', 'retryBackoffMs', 'rulesInjectMaxChars', 'turnIdleTimeoutMs', 'workerConcurrency'
 ]
 const PORT_FIELDS = {
   attachTeam: 'getTeam',
@@ -96,7 +96,7 @@ try {
     const { loadSettings, saveSettings } = require(outfile)
     assert.equal('maxHandoffChain' in mod.DEFAULT_SETTINGS, false)
     for (const maxHandoffChain of [undefined, 1, 8, 100]) {
-      fs.writeFileSync(file, JSON.stringify({ maxHandoffChain, maxRetryAttempts: 4, delegateMaxRounds: 5 }))
+      fs.writeFileSync(file, JSON.stringify({ maxHandoffChain, maxRetryAttempts: 4, delegateMaxRounds: 5, rulesInjectMaxChars: 12_000 }))
       const runtime = new mod.SidecarRuntime(dir)
       try {
         const current = loadSettings()
@@ -105,6 +105,7 @@ try {
           assert.equal('maxHandoffChain' in options, false)
           assert.equal(options.maxRetryAttempts, 4)
           assert.equal(options.delegateMaxRounds, 5)
+          assert.equal(options.rulesInjectMaxChars, 12_000, '规则注入预算应从 settings.json 一路传到 runner 选项')
         }
       } finally { await runtime.close() }
     }

@@ -7,7 +7,7 @@ import { sharedPathKey } from '../shared/path-key'
 import { createKeyedQueue } from './keyed-queue'
 import { atomicWriteText } from './persistence'
 import {
-  WORKSPACE_RULE_MAX_CONTENT_CHARS,
+  WORKSPACE_RULE_CONTENT_REMIND_CHARS,
   WORKSPACE_RULE_MAX_TITLE_CHARS,
   WORKSPACE_RULES_MAX_GLOBAL,
   WORKSPACE_RULES_MAX_WORKSPACE,
@@ -61,7 +61,7 @@ function normalizePersistedRule(raw: unknown): WorkspaceRuleEntry | null {
   const id = normalizeRuleId(r.id)
   if (!id) return null
   const title = sanitizeRuleText(r.title, WORKSPACE_RULE_MAX_TITLE_CHARS, true)
-  const content = sanitizeRuleText(r.content, WORKSPACE_RULE_MAX_CONTENT_CHARS, false)
+  const content = sanitizeRuleText(r.content, undefined, false)
   if (!title || !content) return null
   const target = isRuleTarget(r.target) ? r.target : 'all'
   const now = Date.now()
@@ -239,7 +239,7 @@ export async function upsertWorkspaceRule(
     return { ok: false, code: 'invalid-input', error: '规则作用域非法（仅支持 global 或 workspace）' }
   }
   const title = sanitizeRuleText(input.title, WORKSPACE_RULE_MAX_TITLE_CHARS, true)
-  const content = sanitizeRuleText(input.content, WORKSPACE_RULE_MAX_CONTENT_CHARS, false)
+  const content = sanitizeRuleText(input.content, undefined, false)
   if (!title || !content) {
     return { ok: false, code: 'invalid-input', error: '规则标题与约束正文均不能为空' }
   }

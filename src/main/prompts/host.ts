@@ -48,6 +48,8 @@ export interface HostFramingInput {
   /** 可选：当前 Issue 家族内已获批的临时借调队员（并入领队可用队员列表展示） */
   extraSubordinates?: AgentLike[]
   userRules?: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
+  /** 规则段注入预算（字符），缺省 WORKSPACE_RULES_INJECT_MAX_CHARS；来源为设置 rulesInjectMaxChars */
+  rulesInjectMaxChars?: number
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
   includePersona?: boolean
@@ -123,10 +125,13 @@ function roleSummaryText(roleKind: HostRoleKind, agent?: AgentLike): string {
 
 /**
  * 构建用户开发规则段（直注 Host Framing / systemPrompt，全角色强制生效、最高优先级防发散约束）。
- * 规则文案经主进程 escapeProtocolLiterals 转义，且按 WORKSPACE_RULES_INJECT_MAX_CHARS 封顶防膨胀。
+ * 单条规则正文不设硬上限（仅 UI 提醒）；规则文案经主进程 escapeProtocolLiterals 转义。
+ * 整段（标题、说明、规则行与省略提示）严格不超过注入预算 maxChars（默认 WORKSPACE_RULES_INJECT_MAX_CHARS，设置可调）；
+ * 装不下的规则整条省略并具名提示，首条装不下时同样省略，绝不截断单条规则正文。
  */
 export function buildUserRulesSection(
-  rules: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
+  rules: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>,
+  maxChars: number = WORKSPACE_RULES_INJECT_MAX_CHARS
 ): string {
   if (!rules.length) return ''
   const header = '【项目开发规则（用户定义 · 最高优先级硬约束）】'
@@ -138,7 +143,7 @@ export function buildUserRulesSection(
     const r = rules[i]
     const scopeLabel = r.scope === 'global' ? '全局' : '项目'
     const line = `${i + 1}. [${scopeLabel}] **${r.title}**：${r.content}`
-    if (lines.length > 2 && used + line.length + 1 > WORKSPACE_RULES_INJECT_MAX_CHARS) {
+    if (used + line.length + 1 > maxChars) {
       omitted = rules.length - i
       break
     }
@@ -146,7 +151,14 @@ export function buildUserRulesSection(
     used += line.length + 1
   }
   if (omitted > 0) {
-    lines.push(`…（受 ${WORKSPACE_RULES_INJECT_MAX_CHARS} 字符注入预算上限约束，另有 ${omitted} 条规则未展开；可调整规则精简度或在工作区规则抽屉裁剪）`)
+    let notice = `…（受 ${maxChars} 字符注入预算上限约束，另有 ${omitted} 条规则未展开；可调整规则精简度、在设置中调大规则注入预算或在工作区规则抽屉裁剪）`
+    // 省略提示也占预算：放不下完整提示就换成短提示，仍放不下则再让出最后一条已展开的规则
+    while (lines.length > 2 && used + notice.length + 1 > maxChars) {
+      used -= (lines.pop() as string).length + 1
+      omitted++
+      notice = `…（受 ${maxChars} 字符注入预算上限约束，另有 ${omitted} 条规则未展开；可在设置中调大规则注入预算）`
+    }
+    lines.push(notice)
   }
   return lines.join('\n')
 }
@@ -184,7 +196,7 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
     const persona = [agent.role ? `你的定位：${agent.role}` : '', agent.systemPrompt?.trim() || ''].filter(Boolean)
     if (persona.length) sections.push(`【你的身份】\n${persona.join('\n')}`)
   }
-  const rules = buildUserRulesSection(userRules)
+  const rules = buildUserRulesSection(userRules, input.rulesInjectMaxChars)
   if (rules) sections.push(rules)
   if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey, input.extraSubordinates).length) {
     const isMcpB1 = input.transport === 'mcp' && input.collabProtocol === 'b1'
@@ -243,7 +255,7 @@ export function buildHostFraming(input: HostFramingInput): string {
     }
   }
 
-  const userRulesSection = buildUserRulesSection(userRules)
+  const userRulesSection = buildUserRulesSection(userRules, input.rulesInjectMaxChars)
   if (userRulesSection) {
     sections.push(userRulesSection)
   }

@@ -32,6 +32,7 @@ export interface HostContextOptions {
   borrowEnabled?: boolean
   maxBorrowsPerTask?: number
   autoMergeToBase?: boolean
+  rulesInjectMaxChars?: number
 }
 
 /** attach* 注入的服务与处理器晚于构造才赋值，一律做成函数，调用时读取 */
@@ -247,6 +248,7 @@ export class HostContext {
       includePersona: true,
       largeRepoHint: this.ports.peekTaskScope(task.id)?.largeRepoHint,
       autoMergeToBase: this.ports.opts().autoMergeToBase === true,
+      rulesInjectMaxChars: this.ports.opts().rulesInjectMaxChars,
       collabProtocol: this.ports.resolveSessionCollabProtocol(task.id, 'reuse')
     })
   }

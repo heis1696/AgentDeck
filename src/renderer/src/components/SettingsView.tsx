@@ -15,6 +15,7 @@ import {
   INNER_COUNCIL_MAX_MEMBERS_MIN
 } from '../../../shared/inner-council'
 import { DEFAULT_MAX_BORROWS_PER_TASK, MAX_BORROWS_PER_TASK_LIMIT } from '../../../shared/borrow'
+import { WORKSPACE_RULES_INJECT_CEILING_CHARS, WORKSPACE_RULES_INJECT_MAX_CHARS, WORKSPACE_RULES_INJECT_MIN_CHARS } from '../../../shared/workspace-rules'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { Palette, Play, Bell, Check, ChevronDown, ChevronUp, Timer, Network, ShieldCheck, FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Search, X, Download, Terminal, SlidersHorizontal, Database } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
@@ -148,13 +149,13 @@ const SEARCH_ITEMS: Array<{ section: Section; label: string; keywords: string; t
   { section: 'runtime', label: '运行环境与 CLI', keywords: '后端 健康 状态 版本 更新 runtime' },
   { section: 'advanced', label: '看门狗与超时', keywords: '空转 权限 分诊 timeout', target: '看门狗与超时' },
   { section: 'advanced', label: '失败重试', keywords: '次数 退避 429 retry', target: '失败重试' },
-  { section: 'advanced', label: '委派预算', keywords: '轮数 层级 分身 会议 借调 咨询', target: '委派预算' },
+  { section: 'advanced', label: '委派预算', keywords: '轮数 层级 分身 会议 借调 咨询 规则 注入 预算 rules budget', target: '委派预算' },
   { section: 'advanced', label: '护栏与回收', keywords: 'doom loop worktree 清理', target: '护栏与回收' },
   ...[
     '回合空转看门狗（分钟）', '权限请求自动拒绝（秒）', '分诊师评估超时上限（秒）',
     '自动重试次数上限', '限流（429）退避时长（秒）', '单领队委派轮数上限',
     '全链委派轮数预算', '委派层级上限（层）', '单领队全局专职分身上限',
-    '单领队工作区专属分身上限', '单任务脑内会议次数上限', '单场脑内会议分身人数上限',
+    '单领队工作区专属分身上限', '单任务脑内会议次数上限', '单场脑内会议分身人数上限', '开发规则注入预算（字符）',
     '单任务编外借调次数上限', '咨询确认条倒计时（秒）', '单任务咨询次数上限',
     'doom-loop 审批阈值（次）', '委派 worktree 回收年龄（天）'
   ].map((label) => ({ section: 'advanced' as const, label, keywords: '调优 执行', target: label })),
@@ -616,6 +617,14 @@ function AdvancedSection() {
           value={num(settings.maxCouncilMembers, DEFAULT_INNER_COUNCIL_MAX_MEMBERS)}
           hint={`单场脑内会议最多可分裂几位自己的分身参会（不限最少人数，默认 ${DEFAULT_INNER_COUNCIL_MAX_MEMBERS}，范围 ${INNER_COUNCIL_MAX_MEMBERS_MIN}–${INNER_COUNCIL_MAX_MEMBERS_MAX}）`}
           onCommit={(v) => save({ maxCouncilMembers: v })}
+        />
+        <TuningNumber
+          label="开发规则注入预算（字符）"
+          min={WORKSPACE_RULES_INJECT_MIN_CHARS}
+          max={WORKSPACE_RULES_INJECT_CEILING_CHARS}
+          value={num(settings.rulesInjectMaxChars, WORKSPACE_RULES_INJECT_MAX_CHARS)}
+          hint={`全部生效的开发规则注入系统提示词的总字符预算（默认 ${WORKSPACE_RULES_INJECT_MAX_CHARS}）；超出的规则整条省略并标注条数，调大可放下更多或更长的规则，代价是每个会话常驻的提示词变长`}
+          onCommit={(v) => save({ rulesInjectMaxChars: v })}
         />
         <label className="field row-field toggle-field">
           <input

@@ -5,6 +5,7 @@ import { app } from 'electron'
 import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, SKINS, type AppSettings } from '../shared/types'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
+import { WORKSPACE_RULES_INJECT_CEILING_CHARS, WORKSPACE_RULES_INJECT_MAX_CHARS, WORKSPACE_RULES_INJECT_MIN_CHARS } from '../shared/workspace-rules'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { atomicWriteJson } from './persistence'
 
@@ -61,9 +62,13 @@ export function loadSettings(): AppSettings {
     if (!Number.isInteger(merged.maxBorrowsPerTask) || (merged.maxBorrowsPerTask ?? -1) < 0 || (merged.maxBorrowsPerTask ?? 0) > MAX_BORROWS_PER_TASK_LIMIT) {
       merged.maxBorrowsPerTask = DEFAULT_SETTINGS.maxBorrowsPerTask
     }
+    // 规则注入预算读取侧归一化：非法/越界值回默认
+    if (!Number.isInteger(merged.rulesInjectMaxChars) || (merged.rulesInjectMaxChars ?? 0) < WORKSPACE_RULES_INJECT_MIN_CHARS || (merged.rulesInjectMaxChars ?? 0) > WORKSPACE_RULES_INJECT_CEILING_CHARS) {
+      merged.rulesInjectMaxChars = WORKSPACE_RULES_INJECT_MAX_CHARS
+    }
     return merged
   } catch {
-    return { ...DEFAULT_SETTINGS }
+    return { ...DEFAULT_SETTINGS, rulesInjectMaxChars: WORKSPACE_RULES_INJECT_MAX_CHARS }
   }
 }
 

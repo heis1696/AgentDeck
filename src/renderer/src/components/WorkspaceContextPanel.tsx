@@ -29,7 +29,7 @@ import {
 } from '../../../shared/workspace-memory'
 import {
   RULE_TARGETS,
-  WORKSPACE_RULE_MAX_CONTENT_CHARS,
+  WORKSPACE_RULE_CONTENT_REMIND_CHARS,
   WORKSPACE_RULE_MAX_TITLE_CHARS,
   WORKSPACE_RULE_PRESETS,
   WORKSPACE_RULES_INJECT_MAX_CHARS,
@@ -40,6 +40,7 @@ import {
   resolveEffectiveRules
 } from '../../../shared/workspace-rules'
 import { ui } from '../ui/interaction-center'
+import { bridge } from '../api'
 
 export type WorkspaceContextTab = 'rules' | 'memory'
 
@@ -364,6 +365,22 @@ export function WorkspaceContextPanel({
       setBusy(false)
     }
   }
+
+  // 规则注入预算跟随设置（调优分区可调）；设置未加载或桥接缺 settings 通道时用默认值
+  const [injectBudget, setInjectBudget] = useState<number>(WORKSPACE_RULES_INJECT_MAX_CHARS)
+  useEffect(() => {
+    const channel = bridge?.settings
+    if (!channel) return
+    let alive = true
+    // 广播比初始读取先到时，迟到的读取结果作废，避免把更新后的预算刷回旧值
+    let superseded = false
+    const apply = (next: { rulesInjectMaxChars?: number } | null | undefined) => {
+      if (alive) setInjectBudget(next?.rulesInjectMaxChars ?? WORKSPACE_RULES_INJECT_MAX_CHARS)
+    }
+    void Promise.resolve(channel.get()).then((next) => { if (!superseded) apply(next) }, () => {})
+    const off = channel.onUpdated((next) => { superseded = true; apply(next) })
+    return () => { alive = false; off() }
+  }, [])
 
   const saveRuleDraft = async () => {
     if (!ruleDraft || busy) return
@@ -744,8 +761,8 @@ export function WorkspaceContextPanel({
       {activeTab === 'rules' ? (
         <>
           <div className="wm-rules-bar">
-            <span className={estimatedRuleChars > WORKSPACE_RULES_INJECT_MAX_CHARS ? 'wm-budget is-warn' : 'wm-budget'}>
-              注入预算 {estimatedRuleChars}/{WORKSPACE_RULES_INJECT_MAX_CHARS} 字
+            <span className={estimatedRuleChars > injectBudget ? 'wm-budget is-warn' : 'wm-budget'}>
+              注入预算 {estimatedRuleChars}/{injectBudget} 字（设置可调）
               {leaderOnlyCount > 0 ? ` · 含 ${leaderOnlyCount} 条仅队长注入` : ''}
               {' · '}系统层强约束（Agent 不可改）
             </span>
@@ -836,14 +853,18 @@ export function WorkspaceContextPanel({
                 </label>
               </div>
               <label className="field">
-                <span>硬约束正文 *（直接注入系统提示词 · {ruleDraft.content.length}/{WORKSPACE_RULE_MAX_CONTENT_CHARS}）</span>
+                <span>硬约束正文 *（直接注入系统提示词 · {ruleDraft.content.length} 字）</span>
                 <textarea
                   rows={3}
                   value={ruleDraft.content}
-                  maxLength={WORKSPACE_RULE_MAX_CONTENT_CHARS}
                   placeholder="用明确可执行的禁令或边界写清要求，如：只改动需求涉及的文件，不得擅自修改无关导出签名…"
                   onChange={(e) => setRuleDraft({ ...ruleDraft, content: e.target.value })}
                 />
+                {ruleDraft.content.length > WORKSPACE_RULE_CONTENT_REMIND_CHARS && (
+                  <span className="wm-budget is-warn">
+                    正文已超过 {WORKSPACE_RULE_CONTENT_REMIND_CHARS} 字（不限制保存），但会挤占 {injectBudget} 字的规则注入预算，过长时排在后面的规则可能被省略，建议精简
+                  </span>
+                )}
               </label>
               <div className="wm-editor-foot">
                 <div className="wm-editor-toggles">

@@ -256,8 +256,32 @@ try {
     }))
     const section = promptsMod.buildUserRulesSection(manyRules)
     check(section.includes('【项目开发规则（用户定义 · 最高优先级硬约束）】'), 'buildUserRulesSection 输出高优先级开发规则标题')
-    check(section.includes('另有') && section.length <= sharedRulesMod.WORKSPACE_RULES_INJECT_MAX_CHARS + 200, '超出 WORKSPACE_RULES_INJECT_MAX_CHARS 时截断并标注剩余未展开条目数')
+    check(section.includes('另有') && section.length <= sharedRulesMod.WORKSPACE_RULES_INJECT_MAX_CHARS, '超出 WORKSPACE_RULES_INJECT_MAX_CHARS 时省略剩余规则、标注条数，且整段不超预算')
     check(promptsMod.buildUserRulesSection([]) === '', '无激活规则时不输出多余空段')
+
+    // 规则正文不再受 800 字硬上限：超过提醒线的内容原样持久化并完整注入
+    const overRemind = '边界'.repeat(600) // 1200 字，超过 WORKSPACE_RULE_CONTENT_REMIND_CHARS
+    const longRes = await rulesMod.upsertWorkspaceRule(path.join(tmpDir, 'shared'), '', { scope: 'global', id: 'long-content', title: '长正文规则', content: overRemind })
+    check(longRes.ok && longRes.entry?.content === overRemind, `超过 ${sharedRulesMod.WORKSPACE_RULE_CONTENT_REMIND_CHARS} 字的规则正文不被截断、原样保存`)
+    const longSection = promptsMod.buildUserRulesSection([{ scope: 'global', title: '长正文规则', content: overRemind }])
+    check(longSection.includes(overRemind) && !longSection.includes('另有'), '超过提醒线的单条规则在注入预算内完整展开')
+    // 注入预算可由设置 rulesInjectMaxChars 覆盖：调小则同一条规则被省略并标注新预算
+    const tightSection = promptsMod.buildUserRulesSection([
+      { scope: 'global', title: '短规则', content: '先保留' },
+      { scope: 'workspace', title: '长正文规则', content: overRemind }
+    ], 1000)
+    check(tightSection.includes('先保留') && tightSection.includes('受 1000 字符注入预算上限约束，另有 1 条规则未展开') && !tightSection.includes(overRemind), 'buildUserRulesSection 按传入预算截断并在标注中写明预算值与省略条数')
+    const singleHuge = promptsMod.buildUserRulesSection([{ scope: 'global', title: '长正文规则', content: overRemind }], 1000)
+    check(!singleHuge.includes(overRemind.slice(0, 20)) && singleHuge.includes('另有 1 条规则未展开') && singleHuge.length <= 1000, '单条规则超出预算时整条省略并提示（不截断正文），整段不超预算')
+    // 预算刚好差一点点：省略提示自身也必须放进预算，必要时再让出一条已展开规则
+    for (const budget of [1000, 1001, 1010, 1050, 1100, 1300, 4000, 12_000]) {
+      const out = promptsMod.buildUserRulesSection(manyRules, budget)
+      check(out.length <= budget, `预算 ${budget}：规则段 ${out.length} 字，未超预算`)
+    }
+    const tightOk = promptsMod.buildUserRulesSection([{ scope: 'global', title: '短规则', content: '先保留' }, { scope: 'workspace', title: '二', content: '第二条' }], 1000)
+    check(tightOk.includes('先保留') && tightOk.includes('第二条') && !tightOk.includes('另有'), '预算充足时全部规则展开且无省略提示')
+    const delLong = await rulesMod.deleteWorkspaceRule(path.join(tmpDir, 'shared'), '', 'global', 'long-content')
+    check(delLong.ok, '清理长正文测试规则')
   }
 
   // ================= 4. TaskRunner + MCP 端到端全角色注入与权限零暴露 =================

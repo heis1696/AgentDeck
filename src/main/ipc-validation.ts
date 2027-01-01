@@ -3,6 +3,7 @@ import type { AgentGroup, CompleteBackgroundWaitOptions, GoalCheckpointInput, Go
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
+import { WORKSPACE_RULES_INJECT_CEILING_CHARS, WORKSPACE_RULES_INJECT_MIN_CHARS } from '../shared/workspace-rules'
 import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { LAST_OPEN_ISSUE_MAX_ID_CHARS, LAST_OPEN_ISSUE_MAX_IDENTIFIER_CHARS, LAST_OPEN_ISSUE_MAX_TITLE_CHARS, LAST_OPEN_ISSUE_MAX_WORKDIR_CHARS, type LastOpenIssueInput, type LastOpenIssueKind, type LastOpenIssueMutationInput } from '../shared/last-open-issue'
 import { PREDICTION_AGENT_ID } from '../shared/composer-prediction'
@@ -17,7 +18,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'rulesInjectMaxChars', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -38,7 +39,8 @@ const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: nu
   maxWorkspaceClonesPerLeader: [0, 20],
   maxCouncilsPerTask: [0, 10],
   maxCouncilMembers: [INNER_COUNCIL_MAX_MEMBERS_MIN, INNER_COUNCIL_MAX_MEMBERS_MAX],
-  maxBorrowsPerTask: [0, MAX_BORROWS_PER_TASK_LIMIT]
+  maxBorrowsPerTask: [0, MAX_BORROWS_PER_TASK_LIMIT],
+  rulesInjectMaxChars: [WORKSPACE_RULES_INJECT_MIN_CHARS, WORKSPACE_RULES_INJECT_CEILING_CHARS]
 }
 
 /** IPC 入参边界校验（抛错版，与 persistence.isJsonObject 的布尔守卫不是同义谓词）：

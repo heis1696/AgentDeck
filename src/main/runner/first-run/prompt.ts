@@ -42,6 +42,7 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
         hasInvestigation: hostCtx.hasInvestigation,
         ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
         autoMergeToBase: ports.opts().autoMergeToBase === true,
+        rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
         collabProtocol: sessionCollabProtocol
       })
@@ -71,6 +72,7 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
         includePersona: false,
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
         autoMergeToBase: ports.opts().autoMergeToBase === true,
+        rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
         collabProtocol: sessionCollabProtocol
       })
       assembled = hostCtx.framingAgent
