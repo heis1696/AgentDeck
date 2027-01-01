@@ -634,10 +634,7 @@ export function App() {
     <QuickCreateModal
       open={quickCreateOpen}
       onClose={() => ui.quickCreate.close()}
-      onCreated={(task) => {
-        ui.quickCreate.close()
-        void openCreatedTask(task.id)
-      }}
+      onCreated={(task) => { void openCreatedTask(task.id) }}
       workspaceDir={workspaceDir}
       recentWorkspaces={recentWorkspaces}
       contextTick={contextTick}

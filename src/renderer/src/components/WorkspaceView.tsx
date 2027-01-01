@@ -36,6 +36,9 @@ const draft = {
   hours: 8
 }
 
+let workspaceDraftVersion = 0
+let clearOpenQuickDraft: (() => void) | undefined
+
 /** 兼容保留：旧的「聚焦输入框」DOM 事件名已废弃——请求走 ui.focusComposer()（composerTick） */
 export const FOCUS_WORKSPACE = 'agentdeck:focus-workspace'
 
@@ -204,10 +207,16 @@ export function WorkspaceView({
     if (request.workdir) setWorkdir(request.workdir)
   }, [])
 
+  function updateDraft<K extends keyof typeof draft>(field: K, value: (typeof draft)[K]) {
+    if (draft[field] === value) return
+    draft[field] = value
+    workspaceDraftVersion++
+  }
+
   // 草稿回写（保持模块级副本最新）
-  useEffect(() => { draft.kind = kind }, [kind])
-  useEffect(() => { draft.prompt = prompt }, [prompt])
-  useEffect(() => { draft.workdir = workdir }, [workdir])
+  useLayoutEffect(() => { updateDraft('kind', kind) }, [kind])
+  useLayoutEffect(() => { updateDraft('prompt', prompt) }, [prompt])
+  useLayoutEffect(() => { updateDraft('workdir', workdir) }, [workdir])
   useEffect(() => {
     if (prevWorkspaceDirRef.current !== workspaceDir) {
       prevWorkspaceDirRef.current = workspaceDir
@@ -239,13 +248,13 @@ export function WorkspaceView({
       .catch(() => { if (alive) setMemorySummary(null) })
     return () => { alive = false }
   }, [workdir, contextTick])
-  useEffect(() => { draft.agentId = agentId }, [agentId])
-  useEffect(() => { draft.handoff = handoff }, [handoff])
-  useEffect(() => { draft.continuousRelay = continuousRelay }, [continuousRelay])
-  useEffect(() => { draft.completion = completion }, [completion])
-  useEffect(() => { draft.stop = stop }, [stop])
-  useEffect(() => { draft.maxRuns = maxRuns }, [maxRuns])
-  useEffect(() => { draft.hours = hours }, [hours])
+  useLayoutEffect(() => { updateDraft('agentId', agentId) }, [agentId])
+  useLayoutEffect(() => { updateDraft('handoff', handoff) }, [handoff])
+  useLayoutEffect(() => { updateDraft('continuousRelay', continuousRelay) }, [continuousRelay])
+  useLayoutEffect(() => { updateDraft('completion', completion) }, [completion])
+  useLayoutEffect(() => { updateDraft('stop', stop) }, [stop])
+  useLayoutEffect(() => { updateDraft('maxRuns', maxRuns) }, [maxRuns])
+  useLayoutEffect(() => { updateDraft('hours', hours) }, [hours])
 
   const completionConditions = lines(completion)
   const completionInvalid = kind === 'goal' && completionConditions.length === 0
@@ -274,15 +283,23 @@ export function WorkspaceView({
     if (promptRef.current) promptRef.current.style.height = 'auto'
   }
 
+  useLayoutEffect(() => {
+    if (variant !== 'modal') return
+    clearOpenQuickDraft = clearPrompt
+    return () => { clearOpenQuickDraft = undefined }
+  }, [variant, clearPrompt])
+
   const submit = async (startNow = true) => {
     if (!prompt.trim() || !kindValid || busy) return
     const selectedAgent = availableAgents.find((a) => a.id === agentId)
     setBusy(true)
+    let submittedVersion: number | undefined
     try {
       let triageFields: { thinking?: import('../../../shared/types').ThinkingLevel; thinkingSource?: import('../../../shared/types').ThinkingSource; thinkingReason?: string; skipTriage?: boolean } = {}
       const triageBridge = bridge.triage
       if (kind === 'task' && startNow && triageBridge && shouldPromptTriage({ agent: selectedAgent, kind: 'task' })) {
-        const triage = await ui.triage.start({
+        const wasIdle = ui.getState().triage.stage === 'idle'
+        const pendingTriage = ui.triage.start({
           kind: 'task',
           prompt: prompt.trim(),
           handoff: handoff.trim() || undefined,
@@ -293,6 +310,11 @@ export function WorkspaceView({
           cancel: (requestId) => triageBridge.cancel(requestId),
           onFallbackToast: (msg) => ui.toast.info(msg)
         })
+        if (variant === 'modal' && wasIdle && ui.getState().triage.stage !== 'idle') {
+          submittedVersion = ++workspaceDraftVersion
+          onClose?.()
+        }
+        const triage = await pendingTriage
         if (triage.action === 'cancelled') return
         triageFields = {
           ...(triage.thinking ? { thinking: triage.thinking } : {}),
@@ -338,7 +360,13 @@ export function WorkspaceView({
       // 执行记录注册与 Issue 落库之间可能有一瞬空档：有界重试取，不立刻判失败
       const t = await getTaskWhenReady(issue.taskId)
       if (!t) throw new Error('Issue 创建成功，但执行记录尚未可用')
-      clearPrompt()
+      if (submittedVersion === undefined) {
+        clearPrompt()
+      } else if (submittedVersion === workspaceDraftVersion) {
+        // 只清理提交后没有再次编辑的草稿。
+        if (clearOpenQuickDraft) clearOpenQuickDraft()
+        else Object.assign(draft, { prompt: '', handoff: '', continuousRelay: false })
+      }
       onCreated(t)
     } catch (e) {
       ui.toast.error(e instanceof Error ? e.message : String(e))

@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import type { Task } from '../../../shared/types'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { interactionLayers } from '../ui/interaction-layer'
@@ -21,7 +21,11 @@ export interface QuickCreateModalProps {
  * 复用 WorkspaceView 完整创建链路（普通任务 / 目标模式 / 团队会议 + 动态分诊），
  * 让用户无需离开当前工作台或看板即可发起新 Issue。
  */
-export function QuickCreateModal({
+export function QuickCreateModal(props: QuickCreateModalProps) {
+  return props.open ? <OpenQuickCreateModal {...props} /> : null
+}
+
+function OpenQuickCreateModal({
   open,
   onClose,
   onCreated,
@@ -41,7 +45,12 @@ export function QuickCreateModal({
     trap: true
   })
 
-  if (!open) return null
+  // 旧请求可能在重新开窗后才完成，只允许当前窗口关闭自己。
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   return (
     <div
@@ -67,7 +76,7 @@ export function QuickCreateModal({
           variant="modal"
           onClose={onClose}
           onCreated={(task) => {
-            onClose()
+            if (mounted.current) onClose()
             onCreated(task)
           }}
           workspaceDir={workspaceDir}

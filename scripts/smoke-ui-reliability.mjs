@@ -27,7 +27,7 @@ window.agentdeck = emptyApi
 const outfile = path.join(root, 'out/smoke-ui-reliability.cjs')
 await build({
   stdin: {
-    contents: "import './scripts/fixtures/ui-visual-bridge'; export { act, createElement, Fragment } from 'react'; export { createRoot } from 'react-dom/client'; export { ui } from './src/renderer/src/ui/interaction-center'; export { AgentsView, canPersistList } from './src/renderer/src/components/AgentsView'; export { ConfirmHost } from './src/renderer/src/ui/Confirm'; export { SettingsView, validateTuningValue } from './src/renderer/src/components/SettingsView'; export { UsageView } from './src/renderer/src/components/UsageView'; export { WorkspaceView } from './src/renderer/src/components/WorkspaceView';",
+    contents: "import './scripts/fixtures/ui-visual-bridge'; export { act, createElement, Fragment } from 'react'; export { createRoot } from 'react-dom/client'; export { ui } from './src/renderer/src/ui/interaction-center'; export { AgentsView, canPersistList } from './src/renderer/src/components/AgentsView'; export { ConfirmHost } from './src/renderer/src/ui/Confirm'; export { SettingsView, validateTuningValue } from './src/renderer/src/components/SettingsView'; export { UsageView } from './src/renderer/src/components/UsageView'; export { WorkspaceView } from './src/renderer/src/components/WorkspaceView'; export { QuickCreateModal } from './src/renderer/src/components/QuickCreateModal'; export { TriageBar } from './src/renderer/src/ui/TriageBar';",
     resolveDir: root,
     loader: 'tsx'
   },
@@ -40,7 +40,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, Fragment, createRoot, ui, AgentsView, ConfirmHost, SettingsView, UsageView, WorkspaceView, canPersistList, validateTuningValue } = await import(pathToFileURL(outfile).href)
+const { act, createElement, Fragment, createRoot, ui, AgentsView, ConfirmHost, SettingsView, UsageView, WorkspaceView, QuickCreateModal, TriageBar, canPersistList, validateTuningValue } = await import(pathToFileURL(outfile).href)
 assert.equal(canPersistList('loading', [], false), false)
 assert.equal(canPersistList('error', [{ id: 'existing' }], false), false)
 assert.equal(canPersistList('ready', null, false), false)
@@ -307,6 +307,124 @@ try {
   assert.equal(settled, true)
   await unmount()
   console.log('PASS ConfirmHost: 提交中阻断取消（按钮/遮罩），失败态承接错误后可关闭')
+
+  // —— 快捷新建弹窗（动态思考）回归：提交后分诊条等待时弹窗应已关闭，而非等选完思考强度才关。
+  // 宿主最小复刻 App 的挂载方式：onClose 即把弹窗从根卸载（App 里 quickCreateOpen=false → 渲染 null）。
+  // 覆盖：提交即关+分诊等待+尚未创建；取消后重开草稿保留；已取消会话的晚到成功不得关闭重开弹窗、
+  // 不得覆盖新草稿；选档后恰好提交一次并回调一次。
+  {
+    const quickAgent = { id: 'ag_quick', name: '快建队员', role: '队员', backend: 'zcode', thinking: 'auto' }
+    const origQuick = { agentsList: api.agents.list, issuesCreate: api.issues.create, tasksGet: api.tasks.get, triage: api.triage }
+    const creates = []
+    const assessCalls = []
+    const cancelCalls = []
+    const createdTasks = []
+    let qcCloseCount = 0
+    let qcOpen = true
+    let releaseAssess = null
+    let deliverIssue = null
+    api.agents.list = async () => [quickAgent]
+    api.triage = {
+      assess: (input) => { assessCalls.push(input); return new Promise((resolve) => { releaseAssess = resolve }) },
+      cancel: (requestId) => { cancelCalls.push(requestId); return { ok: true } }
+    }
+    api.issues.create = (input) => { creates.push(input); return new Promise((resolve) => { deliverIssue = resolve }) }
+    api.tasks.get = async (id) => id === 't_quick1'
+      ? { id: 't_quick1', title: creates.at(-1)?.title ?? '', prompt: creates.at(-1)?.description ?? '', workdir: '', backend: 'zcode', status: 'running', createdAt: 1, eventCount: 0 }
+      : null
+    const renderQuick = () => {
+      reactRoot.render(createElement(Fragment, null,
+        qcOpen && createElement(QuickCreateModal, {
+          open: true,
+          onClose() { qcCloseCount += 1; qcOpen = false; renderQuick() },
+          onCreated(task) { createdTasks.push(task) },
+          workspaceDir: '',
+          recentWorkspaces: [],
+          contextTick: 0,
+          onPickWorkspace() {},
+          onOpenWorkspaces() {}
+        }),
+        createElement(TriageBar)
+      ))
+    }
+    try {
+      qcOpen = true
+      await act(async () => { reactRoot = createRoot(host); renderQuick() })
+      const overlay = () => host.querySelector('.qc-overlay')
+      const promptBox = () => host.querySelector('.qc-dialog .workspace-prompt')
+      const submitBtn = () => host.querySelector('.qc-submit-btn')
+      const triageBar = () => host.querySelector('.triage-bar')
+      const pill = (label) => [...host.querySelectorAll('.triage-pill')].find((node) => node.textContent.trim() === label)
+      await fill(promptBox(), '第一版草稿')
+      assert.equal(promptBox().value, '第一版草稿')
+      assert.equal(submitBtn().disabled, false, '动态思考 Agent 就绪后提交按钮可用')
+      await click(submitBtn())
+      // 原缺陷断言：分诊条等待时快捷弹窗必须已关闭（此前要等选完思考强度才关），且 Issue 尚未创建
+      assert.ok(overlay() === null, '提交后分诊条等待时快捷弹窗应已关闭（原缺陷：等选完思考强度才关）')
+      assert(qcCloseCount >= 1, 'onClose 已回调，宿主据此卸载弹窗')
+      assert(triageBar(), '分诊条正在等待（confirm-triage）')
+      assert.equal(creates.length, 0, '分诊等待期间 Issue 尚未创建')
+      await click([...host.querySelectorAll('.triage-btn')].find((node) => node.textContent.includes('立即评估')))
+      assert(triageBar()?.classList.contains('triage-stage-assessing'), '已进入分诊评估中')
+      assert.equal(assessCalls.length, 1, '分诊评估恰好发起一次')
+      assert.equal(assessCalls[0].prompt, '第一版草稿', '评估输入带上草稿内容')
+      assert.ok(overlay() === null, '评估期间弹窗保持关闭')
+      await click(triageBar().querySelector('.triage-close'))
+      assert.ok(triageBar() === null, '取消后分诊条收起')
+      assert.equal(cancelCalls.length, 1, '取消已通知中止在飞评估请求')
+      qcOpen = true
+      await act(async () => { renderQuick() })
+      assert(overlay(), '重开后弹窗回到界面')
+      assert.equal(promptBox().value, '第一版草稿', '取消重开后草稿保留')
+      assert.equal(submitBtn().disabled, false, '重开后可再次提交')
+      // 晚到成功：已取消会话的评估结果迟到，不得关闭重开的弹窗、不得覆盖新草稿、不得补建/回调
+      await act(async () => { releaseAssess({ ok: true, decision: { level: 'max', source: 'triage', via: 'fallback', reason: '迟到的评估结论', durationMs: 1 } }) })
+      assert(overlay(), '晚到成功不得关闭重开的弹窗')
+      assert.equal(promptBox().value, '第一版草稿', '晚到成功不得覆盖新草稿')
+      assert.equal(creates.length, 0, '已取消会话的晚到成功不得补建 Issue')
+      assert.equal(createdTasks.length, 0, '已取消会话的晚到成功不得触发回调')
+      assert.ok(triageBar() === null, '晚到成功不得复活分诊条')
+      await click(submitBtn())
+      assert.ok(overlay() === null, '再次提交后弹窗同样立即关闭')
+      assert(triageBar(), '分诊条再次等待')
+      assert.equal(assessCalls.length, 1, '本轮直接选档，不再发起评估')
+      await click(pill('高'))
+      assert.ok(triageBar() === null, '选档后分诊条收起')
+      assert.equal(creates.length, 1, '恰好创建一次：取消的首次不建，选档的这次只发一次')
+      assert.equal(creates[0].description, '第一版草稿')
+      assert.equal(creates[0].thinking, 'high', '选档档位进入创建载荷')
+      assert.equal(creates[0].thinkingSource, 'user', '手动选档来源为 user')
+      assert.equal(creates[0].thinkingReason, '发送前手动指定')
+      assert.equal(creates[0].startNow, true)
+      await act(async () => { deliverIssue({ id: 'iss_quick', identifier: 'AD-98', title: creates[0].title, description: creates[0].description, status: 'todo', priority: 'none', labels: [], position: 0, createdBy: 'user', createdAt: 1, updatedAt: 1, taskId: 't_quick1' }) })
+      assert.equal(createdTasks.length, 1, '选档提交后 onCreated 恰好回调一次')
+      assert.equal(createdTasks[0].id, 't_quick1')
+      assert.ok(overlay() === null, '创建完成后弹窗保持关闭，不再有关窗副作用')
+      assert.equal(qcCloseCount, 2, '两次分诊各关一次，创建成功不重复关窗')
+      qcOpen = true
+      await act(async () => { renderQuick() })
+      assert.equal(promptBox().value, '', '已创建草稿清空')
+      await fill(promptBox(), '等待创建')
+      await click(submitBtn())
+      await click(pill('高'))
+      assert.equal(creates.length, 2)
+      qcOpen = true
+      await act(async () => { renderQuick() })
+      await fill(promptBox(), '另一份草稿')
+      await act(async () => { deliverIssue({ id: 'iss_quick2', taskId: 't_quick1' }) })
+      assert.equal(createdTasks.length, 2)
+      assert.equal(qcCloseCount, 3)
+      assert.equal(promptBox()?.value, '另一份草稿', '创建返回时不误关新窗口或清空新草稿')
+      await unmount()
+      console.log('PASS QuickCreateModal: 动态思考提交即关窗，取消重开草稿保留，晚到成功不回灌，选档提交一次并回调')
+    } finally {
+      api.agents.list = origQuick.agentsList
+      api.issues.create = origQuick.issuesCreate
+      api.tasks.get = origQuick.tasksGet
+      if (origQuick.triage === undefined) delete api.triage
+      else api.triage = origQuick.triage
+    }
+  }
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot?.unmount())
   process.off('unhandledRejection', onUnhandled)
