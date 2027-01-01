@@ -33,6 +33,16 @@ export interface MissionTreeProps {
   onWidthChange?: (width: number, dragging: boolean) => void
 }
 
+function relayLabel({ task, edgeKind }: RelayChainEntry): string {
+  if (edgeKind !== 'phase' || !task.title.startsWith('▶ ')) return task.title
+  // 自动标题只保留简报首行前 40 字。能对上原文时，从完整首行取接棒阶段。
+  const title = task.title.slice(2)
+  const firstLine = task.prompt?.trimStart().split(/\r?\n/, 1)[0] ?? ''
+  const line = firstLine.startsWith(title) ? firstLine : title
+  const target = line.match(/^(?:全局)?阶段\s*\d+\s*\/\s*\d+.*?(?:[，,。；;：:\s](?:自动|现已|现在|已)?(?:进入|转入|推进至)|→)\s*(?:阶段\s*)?(\d+\s*\/\s*\d+.*)$/)
+  return target?.[1] ?? task.title
+}
+
 function nodeStatusDot(status: string): string {
   if (status === 'running') return 'running'
   if (status === 'done') return 'done'
@@ -352,7 +362,7 @@ export const MissionTree = memo(function MissionTree({
                             onClick={() => onSelectTask(entry.task.id)}
                           >
                             <span className="wb-relay-num">{entry.stage}</span>
-                            <span className="wb-relay-label">{entry.task.title}</span>
+                            <span className="wb-relay-label">{relayLabel(entry)}</span>
                             <span className="wb-relay-backend">{metaParts.join(' · ')}</span>
                           </button>
                         )

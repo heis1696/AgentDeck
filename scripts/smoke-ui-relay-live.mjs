@@ -413,8 +413,10 @@ try {
 
   // ---- 13. 阶段 5：同阶段换会话续做 + 转接不升阶（RelayLivePanel / StageCrumbBar / MissionTree / StageBanners） ----
   const s1 = { id: 's-1', issueId: 'iss_s5', title: '导出服务 · 初始化', prompt: '', workdir: 'workspace', backend: 'zcode', status: 'done', continuousRelay: true, createdAt: 1 }
-  const s2 = { ...s1, id: 's-2', title: '导出服务 · 格式层', continuesFrom: 's-1', trigger: 'handoff', relayMode: 'phase', createdAt: 2 }
-  const s3 = { ...s2, id: 's-3', title: '导出服务 · 权限校验', continuesFrom: 's-2', relayMode: 'phase', createdAt: 3 }
+  const longBrief = '阶段 1/4 已完成导出服务初始化、依赖检查、数据准备、环境配置和全部基础功能验收，进入阶段 2/4 格式层'
+  const s2 = { ...s1, id: 's-2', title: '▶ ' + longBrief.slice(0, 40), prompt: longBrief, continuesFrom: 's-1', trigger: 'handoff', relayMode: 'phase', createdAt: 2 }
+  const brief = '全局阶段 2/4 已完成并验收，自动进入 3/4 恢复与跨模块验证'
+  const s3 = { ...s2, id: 's-3', title: '▶ ' + brief, prompt: brief, continuesFrom: 's-2', relayMode: 'phase', createdAt: 3 }
   const s4 = {
     ...s3, id: 's-4', title: '导出服务 · 转接核验', continuesFrom: 's-3', relayMode: undefined, backend: 'agy', createdAt: 4,
     transfer: { fromTaskId: 's-3', fromAgentName: '原队长', fromBackend: 'zcode', toAgentName: '新队长', toBackend: 'agy', transferredAt: 4 }
@@ -494,6 +496,12 @@ try {
   assert.ok(extraHost.querySelector('.wb-lineage-pill').textContent.includes('第 3/3 阶段 · 会话 5/5'), 'MissionTree 谱系胶囊区分阶段与会话')
   assert.equal(extraHost.querySelector('.wb-relay-meta-line').textContent.trim(), '第 3 阶段 · 会话 5 · 已接力 3 次')
   assert.deepEqual(JSON.parse(JSON.stringify([...extraHost.querySelectorAll('.wb-relay-num')].map((n) => n.textContent))), ['1', '2', '3', '3', '3'], '任务树接力节点序号按阶段聚合')
+  const labels = [...extraHost.querySelectorAll('.wb-relay-label')].map((n) => n.textContent)
+  assert.equal(labels[2], '3/4 恢复与跨模块验证', '谱系先显示接棒阶段和任务名')
+  assert.ok(extraHost.querySelectorAll('.wb-relay-step')[2].title.includes(brief), '悬停保留交接原文')
+  assert.equal(labels[1], '2/4 格式层', '接棒阶段在标题截断位置之后仍可见')
+  assert.equal(labels[3], s4.title)
+  assert.equal(labels[4], s5.title)
   const stepBackends = [...extraHost.querySelectorAll('.wb-relay-backend')].map((n) => n.textContent)
   assert.ok(stepBackends[3].includes('转接') && stepBackends[4].includes('同阶段续做'), '任务树标出转接与同阶段续做')
 
