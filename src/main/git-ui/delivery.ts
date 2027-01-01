@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
-import { copyFile, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { copyFile, lstat, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -105,9 +106,9 @@ export async function temporary<T>(fn: (dir: string) => Promise<T>, parent?: str
   try { return await fn(dir) } finally { await rm(dir, { recursive: true, force: true }) }
 }
 
-export async function deliveryStatus(dir: string): Promise<ParsedPorcelainV2> {
+export async function deliveryStatus(dir: string, config: readonly string[] = []): Promise<ParsedPorcelainV2> {
   const { stdout, stderr } = await git(dir, [
-    '-c', 'core.fsmonitor=false', 'status', '--porcelain=v2', '--branch', '-z',
+    '-c', 'core.fsmonitor=false', ...config, 'status', '--porcelain=v2', '--branch', '-z',
     '--untracked-files=all', '--ignore-submodules=none', '--no-renames'
   ])
   if (stderr.trim()) throw new Error(stderr)
@@ -170,8 +171,9 @@ export function fields(raw: string): string[] {
   return result
 }
 
-function changes(raw: string): Change[] {
+function changes(raw: string, maxRows = Infinity): Change[] {
   const parts = fields(raw)
+  if (parts.length / 2 > maxRows) throw new Error('交付文件贡献数超过预演上限')
   const out: Change[] = []
   for (let i = 0; i < parts.length; i += 2) {
     const m = /^:(\d{6}) (\d{6}) ([a-f0-9]+) ([a-f0-9]+) [AMDT]$/.exec(parts[i])
@@ -182,8 +184,8 @@ function changes(raw: string): Change[] {
   return out
 }
 
-async function blobs(root: string, entries: (Entry | undefined)[]) {
-  const ids = [...new Set(entries.filter(e => e && regular(e)).map(e => e!.sha))]
+export async function blobs(root: string, entries: (Entry | undefined)[], links = false) {
+  const ids = [...new Set(entries.filter(e => e && (regular(e) || (links && e.mode === '120000'))).map(e => e!.sha))]
   const map = new Map<string, Buffer>()
   if (ids.length) {
     const data = (await git(root, ['cat-file', '--batch'], { input: ids.join('\n') + '\n', captureBuffer: true })).stdoutBuffer!
@@ -257,7 +259,7 @@ function verdict(files: GitDeliveryFile[]): GitDeliveryVerdict {
 
 export interface Evidence { file: GitDeliveryFile; change: Change; target?: Entry }
 
-async function compare(root: string, base: string, snapshot: string, target: string): Promise<Evidence[]> {
+async function compare(root: string, base: string, snapshot: string, target: string, batchLimit?: number): Promise<Evidence[]> {
   const [ancestor, common, raw] = await Promise.all([
     git(root, ['merge-base', '--all', base, snapshot]),
     git(root, ['merge-base', '--all', base, target]),
@@ -265,7 +267,7 @@ async function compare(root: string, base: string, snapshot: string, target: str
   ])
   if (ancestor.stdout.trim() !== base) throw new Error('基线不是交付快照的祖先')
   const start = oid(common.stdout.trim())
-  const list = changes(raw.stdout)
+  const list = changes(raw.stdout, batchLimit)
   if (!list.length) return []
   // 全部路径一次读完。过长时省略路径过滤，避免 Windows 命令行上限。
   const names = list.map(c => c.path)
@@ -292,6 +294,12 @@ async function compare(root: string, base: string, snapshot: string, target: str
       const found = wanted.get(path)
       if (found && equal(found.change.after, after)) found.file.state = 'superseded'
     }
+  }
+  if (batchLimit !== undefined) {
+    const stats = await git(root, ['diff', ...DIFF, '--numstat', '-z', base, snapshot, '--'])
+    const binaries = new Set(fields(stats.stdout).filter(row => row.startsWith('-\t-\t')).map(row => row.slice(4)))
+    for (const { file } of result) if (binaries.has(file.path)) file.binary = true
+    return result
   }
   const blob = await blobs(root, result.flatMap(({ change, target }) => [change.before, change.after, target]))
   for (const { file, change, target } of result) {
@@ -324,10 +332,10 @@ async function compare(root: string, base: string, snapshot: string, target: str
 
 // 缓存只含提交间证据，工作区与预演每次重读。避免大仓单份清单占满缓存。
 const reports = new Map<string, Evidence[]>()
-export async function evidence(input: InspectDeliveryInput, snapshot: string, refresh = false) {
+export async function evidence(input: InspectDeliveryInput, snapshot: string, refresh = false, batchLimit?: number) {
   const { root, baseSha, targetSha } = input
   const key = JSON.stringify([root, oid(baseSha), oid(snapshot), oid(targetSha)])
-  if (objectDirectories.getStore()) return compare(root, baseSha, snapshot, targetSha)
+  if (batchLimit !== undefined || objectDirectories.getStore()) return compare(root, baseSha, snapshot, targetSha, batchLimit)
   const cached = reports.get(key)
   if (cached && !refresh) return cached
   const rows = await compare(root, baseSha, snapshot, targetSha)
@@ -346,9 +354,32 @@ export interface Plan {
   skip?: string
 }
 
-export async function readWorkspace(root: string, name: string): Promise<DiskFile> {
+export async function readWorkspace(root: string, name: string, strict = false): Promise<DiskFile> {
   if (/^\.agentdeck-(worktrees|reports)(?:\/|$)/i.test(name)) throw new Error('不能写入托管目录')
   const dest = await safePath(root, name, true)
+  if (strict) {
+    const before = await lstat(dest, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (!before) return {}
+    if (!before.isFile() || before.nlink !== 1n || before.size > LIMIT) throw new Error('文件含链接、类型未知或过大')
+    const same = (stat: typeof before) => stat.dev === before.dev && stat.ino === before.ino && stat.mode === before.mode
+      && stat.nlink === before.nlink && stat.size === before.size && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs
+    const handle = await open(dest, constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW))
+    try {
+      if (!same(await handle.stat({ bigint: true }))) throw new Error('工作区文件身份已变化')
+      const bytes = Buffer.alloc(Number(before.size))
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
+        if (!bytesRead) throw new Error('工作区文件读取不完整')
+        offset += bytesRead
+      }
+      if (!same(await handle.stat({ bigint: true })) || !same(await lstat(dest, { bigint: true }))
+        || await safePath(root, name, true) !== dest) throw new Error('工作区文件在核对期间变化')
+      return { bytes, mode: Number(before.mode & 0o777n) }
+    } finally { await handle.close() }
+  }
   const info = await lstat(dest).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
   })
@@ -361,7 +392,7 @@ export const sameBytes = (a?: Buffer, b?: Buffer) => a === b || (!!a && !!b && a
 const normalize = (bytes?: Buffer) => bytes && Buffer.from(bytes.toString().replace(/\r\n/g, '\n'))
 
 /** merge-file 只看三个普通文件，不走仓库的 attributes、合并驱动或外部 diff。 */
-async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer) {
+async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer, parent?: string) {
   return temporary(async dir => {
     const inputs = [ours, base, theirs]
     const paths = ['ours', 'base', 'theirs']
@@ -378,7 +409,7 @@ async function mergeText(ours?: Buffer, base?: Buffer, theirs?: Buffer) {
       return { conflict: true, bytes: Buffer.from(`<<<<<<< 工作区\n${side(ours)}=======\n${side(theirs)}>>>>>>> 任务交付\n`) }
     }
     return { conflict: !!result.code, bytes: result.stdoutBuffer! }
-  })
+  }, parent)
 }
 
 export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode']): Promise<Plan[]> {
@@ -386,7 +417,7 @@ export async function planFiles(root: string, rows: Evidence[], mode: GitApplyDe
 }
 
 /** 逐层读取交付路径和祖先的索引项，挡住稀疏目录、子模块和未合并项。 */
-export async function scopedIndex(root: string, rows: readonly Evidence[]): Promise<string> {
+export async function scopedIndex(root: string, rows: readonly Evidence[], debug = false): Promise<string> {
   const levels: Set<string>[] = []
   for (const { change } of rows) {
     const parts = change.path.split('/')
@@ -400,7 +431,8 @@ export async function scopedIndex(root: string, rows: readonly Evidence[]): Prom
     let length = 0
     const flush = async () => {
       if (!args.length) return
-      output += (await git(root, ['ls-files', '--sparse', '-t', '--stage', '-z', '--', ...args])).stdout
+      output += (await git(root, ['ls-files', '--sparse', ...(debug ? ['-v', '--debug'] : ['-t']), '--stage', '-z', '--', ...args])).stdout
+      if (debug && Buffer.byteLength(output) > LIMIT) throw new Error('索引证明超过预演上限')
       args = []
       length = 0
     }
@@ -432,12 +464,85 @@ export function parseScopedIndex(index: string, scoped: boolean): { tracked: Map
 
 const conflictMarker = /^(?:<{7,}|\|{7,}|={7,}|>{7,})(?:[ \t]|\r?$)/m
 
-async function previewFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode'],
-  inspection?: { baseSha: string; snapshotSha: string; summary?: boolean }) {
+export interface VirtualDeliveryFile {
+  current: DiskFile
+  base: DiskFile
+  source: DiskFile
+}
+
+async function previewVirtualFile(row: Evidence, { current, base, source }: VirtualDeliveryFile, verifyTemp: () => Promise<string>): Promise<Plan> {
+  const { file, change } = row
+  const plan: Plan = { file: { ...file }, original: current, next: current }
+  const { bytes: ours } = current
+  let { bytes: ancestor } = base
+  let { bytes: theirs } = source
+  const executableChange = !!change.after && change.after.mode !== (change.before?.mode ?? '100644')
+  const isBinary = !!file.binary || [ours, ancestor, theirs].some(binary)
+  if (isBinary) plan.file.binary = true
+
+  const skip = (reason: string, state: 'conflict' | 'unknown' = 'conflict') => {
+    plan.skip = reason
+    plan.file.merge = state
+    return plan
+  }
+  if (ours && !isBinary && conflictMarker.test(ours.toString())) return skip('工作区含未解决的冲突标记')
+  if (executableChange && !ours && ancestor) return skip('文件删除与可执行位修改冲突')
+  if (executableChange && process.platform === 'win32') return skip('Windows 工作区写入无法更新 Git 可执行位', 'unknown')
+  if (!isBinary && ours?.includes('\r\n') && !ours.toString().replace(/\r\n/g, '').includes('\n') && !ancestor?.includes('\r\n')) {
+    // 比较常见的 CRLF 检出。逐行混排一律直接把原字节交给 merge-file。
+    if (!theirs?.includes('\r\n') || !theirs.toString().replace(/\r\n/g, '').includes('\n')) {
+      const checkout = (bytes?: Buffer) => bytes && !bytes.includes('\r\n')
+        ? Buffer.from(bytes.toString().replace(/\n/g, '\r\n')) : bytes
+      ancestor = checkout(ancestor)
+      theirs = checkout(theirs)
+    }
+  }
+
+  let output = theirs
+  if (sameBytes(ours, theirs) || sameBytes(ancestor, theirs)) output = ours
+  else if (!sameBytes(ours, ancestor)) {
+    if (isBinary) return skip('二进制文件冲突，无法自动合并')
+    if (!ancestor && ours && theirs) return skip('多个来源新增了内容不同的同名文件')
+    if ((ours && !theirs) || (!ours && theirs)) {
+      const surviving = ours ?? theirs
+      // 即使 Git 能合并空文件，也必须保留「修改与删除」的冲突。
+      if (!surviving?.length) return skip('文件删除与修改冲突')
+    }
+    const merged = await mergeText(ours, ancestor, theirs, await verifyTemp())
+    plan.file.workspaceDirty = true
+    output = merged.bytes
+    if (merged.conflict) {
+      plan.next = { bytes: output, mode: current.mode ?? source.mode }
+      return skip('三方合并有冲突')
+    }
+    const terminated = (bytes?: Buffer) => !!bytes?.length && bytes[bytes.length - 1] === 10
+    if (output.length && ([ours, theirs].some(bytes => bytes?.length && !terminated(bytes))) && terminated(output)) {
+      return skip('无法无损合并文件末行的行尾')
+    }
+  }
+  const mode = current.mode ?? source.mode ?? 0o644
+  plan.next = output ? {
+    bytes: output, mode: executableChange ? (change.after?.mode === '100755' ? mode | 0o111 : mode & ~0o111) : mode
+  } : {}
+  plan.file.merge = sameBytes(ours, plan.next.bytes) && current.mode === plan.next.mode ? 'applied' : 'clean'
+  return plan
+}
+
+export async function previewFiles(root: string, rows: Evidence[], mode: GitApplyDeliveryInput['mode'],
+  inspection?: { baseSha: string; snapshotSha: string; summary?: boolean },
+  virtual?: { files: ReadonlyMap<string, VirtualDeliveryFile>; verifyTemp: () => Promise<string> }) {
   const plans: Plan[] = []
   const appliedPaths = new Set<string>()
   let workspaceApplied = !!inspection && rows.length > 0
   if (!rows.length) return { plans, workspaceApplied, appliedPaths, tracked: new Map<string, Entry>(), unsafe: new Set<string>() }
+  if (virtual) {
+    for (const row of rows) {
+      const entry = virtual.files.get(row.file.path)
+      if (!entry) throw new Error('缺少虚拟工作区文件')
+      plans.push(await previewVirtualFile(row, entry, virtual.verifyTemp))
+    }
+    return { plans, workspaceApplied, appliedPaths, tracked: new Map<string, Entry>(), unsafe: new Set<string>() }
+  }
   const [index, config, blob] = await Promise.all([
     inspection ? scopedIndex(root, rows) : git(root, ['ls-files', '-t', '--stage', '-z']).then(result => result.stdout),
     git(root, ['config', '--default', 'false', 'core.autocrlf']),

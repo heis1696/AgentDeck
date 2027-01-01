@@ -5,6 +5,7 @@ import { asRecord } from './args'
 import type { ToolCallContext } from './context'
 import { askUser, context, readParentTask, recordRound, todo } from './tools/session'
 import { confirmDelivery, dispatchWorker, followupWorker, mergeReviewed, submitReview } from './tools/dispatch'
+import { applyDelivery, inspectDelivery } from './tools/delivery'
 import { readReport } from './tools/reports'
 import { consultCaptain, investigate, conveneCouncil } from './tools/collab'
 import { borrowWorker } from './tools/borrow'
@@ -20,6 +21,7 @@ type ToolHandler = (ctx: ToolCallContext) => McpToolCallOutcome | Promise<McpToo
  *  confirm_delivery、只读查询、ask_user 与保持原权限闸的接力/收官申报；todo 只放行只读读取形态。 */
 const DELIVERY_CHECK_ALLOWED_TOOLS = new Set<string>([
   AGENTDECK_MCP_TOOLS.confirmDelivery,
+  AGENTDECK_MCP_TOOLS.inspectDelivery,
   AGENTDECK_MCP_TOOLS.context,
   AGENTDECK_MCP_TOOLS.readGuidance,
   AGENTDECK_MCP_TOOLS.readReport,
@@ -53,6 +55,8 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],
   [AGENTDECK_MCP_TOOLS.mergeReviewed, mergeReviewed],
   [AGENTDECK_MCP_TOOLS.confirmDelivery, confirmDelivery],
+  [AGENTDECK_MCP_TOOLS.inspectDelivery, inspectDelivery],
+  [AGENTDECK_MCP_TOOLS.applyDelivery, applyDelivery],
   [AGENTDECK_MCP_TOOLS.readParentTask, readParentTask],
   [AGENTDECK_MCP_TOOLS.readReport, readReport],
   [AGENTDECK_MCP_TOOLS.recordRound, recordRound],

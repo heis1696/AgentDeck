@@ -21,7 +21,7 @@ type AuthorizedSource = LeaderDeliveryProbe & {
   participants?: Record<string, string>
 }
 
-function leaderFor(ctx: ConfirmDeliveryContext, tasks: readonly Task[]) {
+export function leaderFor(ctx: ConfirmDeliveryContext, tasks: readonly Task[]) {
   const { ports: { store }, tracker, expectedLeader } = ctx
   const leader = tasks.find(task => task.id === tracker.taskId)
   if (!ctx.isActive() || !leader?.workdir || !tracker.runId || leader.status !== 'running' || leader.runId !== tracker.runId
@@ -30,7 +30,7 @@ function leaderFor(ctx: ConfirmDeliveryContext, tasks: readonly Task[]) {
   return leader
 }
 
-function deliveredToLeader(leader: Task, child: Task, expectedReport: string | undefined, reportVersion: string): boolean {
+export function deliveredToLeader(leader: Task, child: Task, expectedReport: string | undefined, reportVersion: string): boolean {
   if (child.delegateDeliveredAt) return true
   // MCP 审核只能从当前回灌的可审核报告发起。该批次还在执行时，送达戳尚未写入。
   if (expectedReport !== reportVersion || leader.feedbackDelivery?.blocked) return false
@@ -112,7 +112,7 @@ function authorizedAggregate(ctx: ConfirmDeliveryContext, tasks: readonly Task[]
     generations, participants, identity: feedbackDigest([aggregate.head, generations]) }
 }
 
-function authorizedSources(ctx: ConfirmDeliveryContext, tasks: readonly Task[], leader: Task, onlyBranch?: string): AuthorizedSource[] {
+export function authorizedSources(ctx: ConfirmDeliveryContext, tasks: readonly Task[], leader: Task, onlyBranch?: string): AuthorizedSource[] {
   const { ports: { store }, tracker } = ctx
   const sources: AuthorizedSource[] = []
   if (!onlyBranch || onlyBranch === `agentdeck/task-${leader.id}`) {
@@ -217,7 +217,7 @@ function alreadyConfirmed(ctx: ConfirmDeliveryContext, leader: Task, source: Aut
     && sameProof(workspaceDelivery(leader.integration, source.branch), confirmed.proof)
 }
 
-async function confirmLocked(
+export async function confirmLocked(
   ctx: ConfirmDeliveryContext, input: ConfirmDeliveryInput, lockedDir: string, reason: string, skipConfirmed: boolean
 ): Promise<ConfirmDeliveryResult | undefined> {
   const { tracker, ports: { store, pushTask, note } } = ctx

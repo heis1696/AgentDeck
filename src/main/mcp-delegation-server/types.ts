@@ -21,6 +21,7 @@ import type { BorrowCall, BorrowMode } from '../../shared/borrow'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from '../collab-types'
 import type { TaskExpectation } from '../store'
 import type { ConfirmDeliveryInput, ConfirmDeliveryResult } from '../delivery-confirmation'
+import type { DeliveryToolPorts } from '../delivery-tools'
 import type { ReviewMergeOutcome } from '../auto-merge'
 import type { LargeRepoHint } from '../git'
 import type { HostRoleKind, HostWorkspaceKind } from '../prompts/host'
@@ -134,7 +135,7 @@ export interface McpContextSnapshot {
 }
 
 /** 由 TaskRunner 注入给单个 Run 的 MCP 宿主上下文端口 */
-export interface McpRunBinding {
+export interface McpRunBinding extends DeliveryToolPorts {
   readonly taskId: string
   readonly runId: string
   /** 可选：由 TaskRunner 按 RunClaim 持有的 Run 级状态（提供时 MCP Server 退化为纯薄 RPC 门面穿透读写；省略时由 Server 自建兼容隔离态） */

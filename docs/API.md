@@ -252,6 +252,26 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 
 ---
 
+### 1.10 领队 MCP 快捷交付
+
+开启自动合入的普通可写领队可按当前审核窗口的单号检查交付。只接受本次运行已送达的有效队员报告。转接、只读、联合攻坚和过期报告不走此入口。审核前可以预览。写入前先逐单审核通过，再重新预览取得当前版本。
+
+| 操作 | 参数示例 |
+|---|---|
+| 检查一份交付的增量 | `agentdeck_inspect_delivery({"seq":1,"view":"diff","files":["src/main.ts"]})` |
+| 按给定顺序模拟多单共同写入 | `agentdeck_inspect_delivery({"seqs":[1,2]})` |
+| 整批安全应用 | `agentdeck_apply_delivery({"seqs":[1,2],"version":"<本次预览版本>","mode":"safe"})` |
+| 仅应用安全路径 | `agentdeck_apply_delivery({"seqs":[1,2],"version":"<本次预览版本>","mode":"partial"})` |
+| 只应用指定路径 | `agentdeck_apply_delivery({"seqs":[1,2],"version":"<本次预览版本>","mode":"files","files":["src/main.ts"]})` |
+
+单号参数 `seq` 和 `seqs` 二选一，批量最多 20 单且不可重复。默认 `summary` 展示基线、来源提交、快照、目标提交、逐路径动作、关联单号与可定位的冲突行号。指定仓库相对路径 `files` 可读 `base`、`source`、`workspace`、`merged` 或 `diff`。同一文件的各单贡献分别列出，建议结果是整批模拟后的内容。二进制只显示类型和大小。使用上页的 `nextOffset` 作为 `offset` 并传回 `version`。摘要每页最多 100 条，详情按每份文本的 UTF-16 位置读取，每份最多 32000 个单位，合计上限 128000。查看部分文件不改变批次范围，限定写入范围须用 `mode: "files"`。
+
+默认 `safe` 遇到冲突或受阻路径时整批停止。选定文件模式对选中集合执行相同检查。`partial` 跳过受阻路径，同一路径有多个贡献时整体保留或应用。真实写入前复核运行、审核、目标、索引、来源及磁盘版本。备份目录包含 `reverse.patch` 和 `restore.json`，仅修改工作区。若中途失败会尝试有条件回滚，检查 `residual` 和 `backupPath` 后再处理。
+
+写后按来源核对 `confirmations`。看到 `pending` 时检查剩余路径，人工处理后按 §1.9 重新申报。这里的单来源确认版本与整批预演版本用途不同。自动合入回退时，`agentdeck_merge_reviewed` 会尝试附加 `deliveryCheck` 简报。超时或信息截断时用其 `inspect` 参数主动重查。
+
+---
+
 ## 2. 数据模型（`src/shared/types.ts` + `contracts.ts` + `skills.ts`）
 
 ### 2.0 Task 索引 schema

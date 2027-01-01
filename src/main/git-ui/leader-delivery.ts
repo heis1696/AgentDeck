@@ -423,7 +423,7 @@ async function sourceHistory(root: string, source: Source, target: string, refre
   return history
 }
 
-async function verifyTree(source: Source, root: string, commonKey: string, recheckGeneration = false) {
+async function verifyTree(source: Source, root: string, commonKey: string, recheckGeneration = false, batch = false) {
   const dir = source.worktreePath
   if (!dir) return
   const actual = (await resolveManagedWorktree(dir))?.metadata
@@ -442,6 +442,8 @@ async function verifyTree(source: Source, root: string, commonKey: string, reche
     && await verifyWorktreeGeneration(root, dir, actual.generationId, source.branch)) {
     throw new Error('来源工作树的 Git 登记世代已变化')
   }
+  // 批量预演的 inspectLive 统一检查 HEAD、索引与状态，先拒绝不支持的过滤器。
+  if (batch) return
   const status = await deliveryStatus(dir)
   if (status.headSha !== source.sourceSha || status.branch !== source.branch) throw new Error('工作树检出状态已变化')
   return status
@@ -494,9 +496,9 @@ export async function verifyArchivedSource(root: string, commonKey: string, sour
   return archive
 }
 
-export async function resolveDeliverySource(root: string, commonKey: string, source: Source, targetSha: string, refresh = false) {
+export async function resolveDeliverySource(root: string, commonKey: string, source: Source, targetSha: string, refresh = false, batch = false) {
   const archive = await verifyArchivedSource(root, commonKey, source)
-  const status = await verifyTree(source, root, commonKey)
+  const status = await verifyTree(source, root, commonKey, batch, batch)
   const history = await sourceHistory(root, source, targetSha, refresh, archive?.baseSha)
   const inspection: InspectDeliveryInput = {
     root, targetSha, baseSha: history.baseSha, sourceSha: source.sourceSha,
@@ -717,7 +719,8 @@ export async function resolveValidDecision(params: {
 }
 
 /** 运行中领队专用只读证据核对入口：只允许指定领队自身运行中，其余活跃占用/转接/退回/未知/不安全路径/冲突标记一律拒绝。 */
-export const inspectLeaderDelivery: InspectLeaderDelivery = async (input: LeaderDeliveryProbe) => {
+/** 共用权属检查，批量预演只取来源坐标，避免提前向真实对象库写入脏树快照。 */
+export async function resolveLeaderSource(input: LeaderDeliveryProbe, purpose: 'inspect' | 'apply' | 'confirm' = 'confirm') {
   if (!input || typeof input !== 'object') throw new Error('核对参数不能为空')
   const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
   if (!nonEmpty(input.root) || !nonEmpty(input.leaderTaskId) || !nonEmpty(input.leaderRunId)
@@ -811,7 +814,7 @@ export const inspectLeaderDelivery: InspectLeaderDelivery = async (input: Leader
   const potentiallyOccupying = input.tasks.filter(t =>
     t.id !== leader.id && (t.gitOperation !== undefined || (t.status === 'running' && (!t.worktree || sameWorktreePath(t.worktree.path, canonicalRoot))))
   )
-  if (potentiallyOccupying.length) {
+  if (purpose !== 'inspect' && potentiallyOccupying.length) {
     const repoOccupying = await filterRepoTasks(potentiallyOccupying, rootKey, commonKey)
     if (repoOccupying.size > 0) throw new Error('当前仓库或主工作区正被其他活跃任务占用')
   }
@@ -855,7 +858,13 @@ export const inspectLeaderDelivery: InspectLeaderDelivery = async (input: Leader
   }
 
   const version = sourceVersion(source, input.tasks)
-  const { inspection, status } = await resolveDeliverySource(canonicalRoot, commonKey, source, targetShaBefore, true)
+  const { inspection, status } = await resolveDeliverySource(canonicalRoot, commonKey, source, targetShaBefore, true, purpose !== 'confirm')
+  return { inspection, status, version, canonicalRoot, commonKey, targetShaBefore, readTargetState, source, expectedSourceSha }
+}
+
+export const inspectLeaderDelivery: InspectLeaderDelivery = async (input: LeaderDeliveryProbe) => {
+  const { inspection, status, version, canonicalRoot, commonKey, targetShaBefore, readTargetState, source, expectedSourceSha } =
+    await resolveLeaderSource(input)
   const details = await inspectDeliveryDetailed(inspection, status)
   const { report, rows, plans, appliedPaths, tracked, unsafe } = details
   if (report.verdict === 'unknown') {

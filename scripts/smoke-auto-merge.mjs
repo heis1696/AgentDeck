@@ -16,7 +16,7 @@ import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 
 const root = path.resolve(import.meta.dirname, '..')
-const bundleDir = path.join(root, 'out', 'smoke-auto-merge')
+const bundleDir = path.join(root, 'out', process.argv.includes('--delivery-tools-only') ? 'smoke-delivery-tools' : 'smoke-auto-merge')
 fs.mkdirSync(bundleDir, { recursive: true })
 const bundle = async (source, name) => {
   const outfile = path.join(bundleDir, name)
@@ -2445,6 +2445,10 @@ async function smokeMixedClosingDelivery() {
         }
         const merged = await mergeNow(cap)
         check(merged.payload.results.filter(item => item.status === 'fallback_conflict').length === 2, '19 两个独立来源均产生真实冲突')
+        const brief = merged.payload.deliveryCheck
+        check(brief?.inspect?.seqs?.length === 2 && (!brief.ok || (brief.sources.length === 2
+          && brief.files.every(f => f.action === 'conflict') && brief.apply?.mode === 'partial')),
+        '19 自动合入失败附可复制的检查参数与预演结果 ' + JSON.stringify(brief).slice(0, 200))
         fs.writeFileSync(path.join(cap.repo, 'left.txt'), 'worker\n')
         return '只处理左侧，未调用核对工具'
       },
@@ -2567,11 +2571,170 @@ async function smokeClosingDeliveries() {
   }
 }
 
+async function smokeSafeDelivery() {
+  const env = makeEnv({
+    initFiles: { 'old.txt': 'to remove\n' },
+    workers: [{ id: 'safe', agentId: 'ag_safe', name: 'Safe', onWork: async ({ workdir }) => {
+      fs.unlinkSync(path.join(workdir, 'old.txt'))
+      fs.writeFileSync(path.join(workdir, 'new.txt'), 'worker\n')
+      return 'replace'
+    } }],
+    leaderScripts: [
+      async cap => {
+        fs.writeFileSync(path.join(cap.repo, 'draft.txt'), 'leader baseline\n')
+        await callTool(cap, 'agentdeck_dispatch_worker', { to: 'Safe', prompt: '更新文件' })
+        return '等待交付'
+      },
+      async cap => {
+        const review = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+        check(recordedOnly(review), '21 单单先审核')
+        const { payload: preview } = await callTool(cap, 'agentdeck_inspect_delivery', { seq: 1, limit: 1 })
+        check(preview.apply?.mode === 'safe' && preview.total === 2 && preview.nextOffset === 1, '21 回放基线不算队员增量')
+        const page = await callTool(cap, 'agentdeck_inspect_delivery', { seq: 1, offset: 1, version: preview.version })
+        check(page.payload.files?.length === 1 && page.payload.files[0].path !== preview.files[0].path, '21 版本绑定翻页')
+        fs.writeFileSync(path.join(cap.repo, 'draft.txt'), 'leader after dispatch\n')
+        const applied = await callTool(cap, 'agentdeck_apply_delivery', { seq: 1, version: preview.version })
+        check(applied.payload.applied?.length === 2 && applied.payload.confirmations[0].result.status === 'applied'
+          && fs.existsSync(applied.payload.backupPath), '21 safe 新增删除并核验 ' + JSON.stringify(applied.payload))
+        cap.branch = preview.sources[0].branch
+        return '已安全应用'
+      }
+    ]
+  })
+  cleanupDirs.push(env.tmpRoot)
+  const leader = await runLeader(env, '安全应用')
+  check(leader.status === 'done' && leader.integration?.workspaceApplied?.[env.captured.branch]
+    && !wsDeliveryMod.pendingDeliveryBranches(leader.integration).length
+    && !fs.existsSync(path.join(env.repo, 'old.txt')) && fs.existsSync(path.join(env.repo, 'new.txt'))
+    && fs.readFileSync(path.join(env.repo, 'draft.txt'), 'utf8') === 'leader after dispatch\n',
+  '21 收尾无重复待办，保留派单后领队修改 ' + JSON.stringify([leader.error, leader.integration]))
+  await env.runner.shutdown()
+}
+
+async function smokeSelectedFiles() {
+  const env = makeEnv({
+    workers: [{ id: 'single', agentId: 'ag_single', name: 'Single', onWork: async ({ workdir }) => {
+      for (const name of ['chosen', 'omitted']) fs.writeFileSync(path.join(workdir, name), name)
+      return 'two files'
+    } }],
+    leaderScripts: [
+      async cap => {
+        await callTool(cap, 'agentdeck_dispatch_worker', { to: 'Single', prompt: '新增两个文件' })
+        return '等待'
+      },
+      async cap => {
+        const inspect = () => callTool(cap, 'agentdeck_inspect_delivery', { seq: 1 })
+        const review = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+        check(recordedOnly(review), '20 单单审核不写文件')
+        const old = (await inspect()).payload
+        const write = body => fs.writeFileSync(path.join(cap.repo, 'omitted'), body)
+        write('user')
+        const dirty = (await inspect()).payload
+        write('user changed')
+        const refused = await callTool(cap, 'agentdeck_apply_delivery', dirty.apply)
+        check(old.apply?.mode === 'safe' && dirty.apply?.mode === 'partial' && refused.isError
+          && !fs.existsSync(path.join(cap.repo, 'chosen')), '20 同状态磁盘漂移拒绝旧版本')
+        fs.unlinkSync(path.join(cap.repo, 'omitted'))
+        const fresh = (await inspect()).payload
+        const selected = await callTool(cap, 'agentdeck_apply_delivery', { seq: 1, version: fresh.version, mode: 'files', files: ['chosen'] })
+        check(selected.payload.applied?.join() === 'chosen' && !fs.existsSync(path.join(cap.repo, 'omitted'))
+          && selected.payload.confirmations[0].result.paths.join() === 'omitted', '20 只写选定文件 ' + JSON.stringify(selected.payload))
+        return '保留未选择的文件'
+      }
+    ]
+  })
+  cleanupDirs.push(env.tmpRoot)
+  const leader = await runLeader(env, '按文件交付')
+  check(leader.status === 'done' && leader.integration?.pendingBranches?.length === 1 && !leader.integration.retryHeads
+    && fs.existsSync(path.join(env.repo, 'chosen')) && !fs.existsSync(path.join(env.repo, 'omitted')),
+  '20 未选路径在收尾后仍未写入，保留待办且不自动重试 ' + JSON.stringify(leader.integration))
+  await env.runner.shutdown()
+}
+
+async function smokeDeliveryTools() {
+  const env = makeEnv({
+    initFiles: { 'shared.txt': 'first\n2\n3\n4\n5\nlast\n', 'conflict.txt': 'base\n' },
+    workers: [0, 1].map(i => ({
+      id: 'batch' + i, agentId: 'ag_batch' + i, name: 'Batch' + i,
+      onWork: async ({ workdir }) => {
+        fs.writeFileSync(path.join(workdir, 'shared.txt'), i ? 'first\n2\n3\n4\n5\nRIGHT\n' : 'LEFT\n2\n3\n4\n5\nlast\n')
+        fs.writeFileSync(path.join(workdir, 'new-' + i), 'source ' + i + '\n')
+        if (i) fs.writeFileSync(path.join(workdir, 'conflict.txt'), 'worker\n')
+        return 'batch ' + i
+      }
+    })),
+    leaderScripts: [
+      async cap => {
+        for (const i of [0, 1]) await callTool(cap, 'agentdeck_dispatch_worker', { to: 'Batch' + i, prompt: '改第 ' + i + ' 段' })
+        return '检查两份交付'
+      },
+      async (cap, content) => {
+        const reports = parseReportChildren(content)
+        const inspect = args => callTool(cap, 'agentdeck_inspect_delivery', args)
+        const apply = args => callTool(cap, 'agentdeck_apply_delivery', args)
+        const one = await inspect({ seq: 1, view: 'diff', files: ['shared.txt'] })
+        check(!one.isError && !one.payload.apply && one.payload.content[0].text.includes('@@'), '20 未审核时只能读取本单补丁 ' + JSON.stringify(one.payload).slice(0, 320))
+        check((await apply({ seq: 1, version: one.payload.version })).isError, '20 审核前拒绝写入')
+        for (const { seq, childTaskId } of reports) {
+          const child = env.store.get(childTaskId)
+          cap[child.agentId] = child.worktree.branch
+          check(recordedOnly(await callTool(cap, 'agentdeck_submit_review', { seq, verdict: 'pass' })), '20 审核只记录')
+        }
+        const write = (file, bytes) => fs.writeFileSync(path.join(cap.repo, file), bytes)
+        const exists = file => fs.existsSync(path.join(cap.repo, file))
+        write('conflict.txt', 'user\n')
+        const seqs = [1, 2]
+        const preview = (await inspect({ seqs })).payload
+        check(preview.apply?.mode === 'partial' && preview.files.some(f => f.path === 'conflict.txt' && f.conflicts?.length), '20 预演定位冲突 ' + JSON.stringify(preview).slice(0, 1300))
+        if (!preview.apply) return '预演失败'
+        const version = preview.version
+        check((await apply({ seqs, version })).isError && !exists('new-0') && !exists('new-1'), '20 safe 有冲突整批零写入')
+        check((await apply({ seqs: [2, 1], version, mode: 'partial' })).isError, '20 不能重排已预演的批次')
+        write('conflict.txt', 'user changed\n')
+        check((await apply(preview.apply)).isError && !exists('new-0'), '20 同状态磁盘漂移拒绝旧版本')
+        const latest = (await inspect({ seqs })).payload
+        const applied = await apply(latest.apply)
+        const results = applied.payload.confirmations ?? []
+        check(applied.payload.applied?.length === 3 && results.some(c => c.result.status === 'applied')
+          && results.some(c => c.result.status === 'pending' && c.result.paths.includes('conflict.txt')),
+        '20 部分应用按来源对账 ' + JSON.stringify(applied.payload).slice(0, 850))
+        cap.complete = true
+        return '保留冲突'
+      },
+      async cap => {
+        const request = await callTool(cap, 'agentdeck_apply_delivery', { seq: 2, version: 'a'.repeat(64) })
+        check(request.isError, '20 收尾核对回合禁止写入')
+        return '等待处理'
+      }
+    ]
+  })
+  cleanupDirs.push(env.tmpRoot)
+  const head = gitRun(['rev-parse', 'HEAD'], env.repo)
+  const index = fs.readFileSync(path.join(env.repo, '.git', 'index'))
+  const leader = await runLeader(env, '快捷交付工具')
+  const { complete, ag_batch0, ag_batch1 } = env.captured
+  const record = leader.integration
+  const read = name => fs.readFileSync(path.join(env.repo, name), 'utf8').replaceAll('\r\n', '\n')
+  check(complete && leader.status === 'done' && record?.workspaceApplied?.[ag_batch0]
+    && !record.workspaceApplied?.[ag_batch1] && record.pendingBranches.includes(ag_batch1) && !record.retryHeads?.[ag_batch1],
+  '20 收尾保留未完成来源并阻止重试 ' + JSON.stringify([leader.error, record]).slice(0, 820))
+  check(complete && read('shared.txt') === 'LEFT\n2\n3\n4\n5\nRIGHT\n' && read('conflict.txt') === 'user changed\n'
+    && read('new-0') === 'source 0\n' && read('new-1') === 'source 1\n', '20 同文件跨单三方合并，冲突原样保留')
+  check(gitRun(['rev-parse', 'HEAD'], env.repo) === head && index.equals(fs.readFileSync(path.join(env.repo, '.git', 'index')))
+    && !env.store.list().some(t => t.gitOperation), '20 真实 HEAD、索引字节不变，租约释放')
+  await env.runner.shutdown()
+}
+
 try {
-  if (!process.argv.includes('--confirm-delivery-only')) await smokeExistingAutoMerge()
-  await smokeConfirmDelivery()
-  await smokeClosingDeliveries()
-  await smokeMixedClosingDelivery()
+  if (!process.argv.includes('--delivery-tools-only')) {
+    if (!process.argv.includes('--confirm-delivery-only')) await smokeExistingAutoMerge()
+    await smokeConfirmDelivery()
+    await smokeClosingDeliveries()
+    await smokeMixedClosingDelivery()
+  }
+  await smokeSelectedFiles()
+  await smokeDeliveryTools()
+  await smokeSafeDelivery()
   console.log(`\n${failures === 0 ? 'AUTO-MERGE SMOKE PASSED' : `AUTO-MERGE SMOKE FAILED (${failures} failures)`}`)
   if (failures > 0) process.exitCode = 1
 } finally {

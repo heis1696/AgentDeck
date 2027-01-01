@@ -14,6 +14,8 @@ export const AGENTDECK_MCP_TOOLS = {
   submitReview: 'agentdeck_submit_review',
   mergeReviewed: 'agentdeck_merge_reviewed',
   confirmDelivery: 'agentdeck_confirm_delivery',
+  inspectDelivery: 'agentdeck_inspect_delivery',
+  applyDelivery: 'agentdeck_apply_delivery',
   readReport: 'agentdeck_read_report',
   readParentTask: 'agentdeck_read_parent_task',
   recordRound: 'agentdeck_record_round',

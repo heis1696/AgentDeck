@@ -1,6 +1,9 @@
 // 绑定当前 Run 的 MCP 宿主端口组合。每组端口只交给对应的处理器文件。
 import { relayHold } from '../../relay-gate'
 import { readRelayMail } from '../../relay-mail'
+import { applyDeliveries, inspectDeliveries } from '../../leader-delivery-tools'
+import { inspectLeaderDelivery } from '../../git-ui/leader-delivery'
+import type { DeliverySelection, DeliveryToolPorts } from '../../delivery-tools'
 import type { CollabProtocol } from '../../../shared/dispatch-identity'
 import type { ProtocolActionData, TaskEvent } from '../../../shared/types'
 import type { AgentBackend } from '../../backends/types'
@@ -68,10 +71,29 @@ export function createMcpRunBinding(
   const followUp = createFollowUpHandlers(ctx, groups.followUp)
   const review = createReviewHandlers(ctx, groups.review)
   const todo = groups.todo
+  const feedbackState = ports.ensureRunFeedbackState(claim)
+  const deliveryContext = (selections: DeliverySelection[], writing: boolean) => ({
+    ports: groups.review.autoMergePorts(),
+    tracker: groups.review.getOrCreateMergeTracker(taskId, claim.runId),
+    expectedLeader: expected, inspect: inspectLeaderDelivery,
+    isActive: () => {
+      if (!ports.isCurrentRun(claim) || groups.review.opts().autoMergeToBase !== true
+        || feedbackState.phase !== 'active' || ports.ensureRunFeedbackState(claim) !== feedbackState
+        || (writing && (feedbackState.deliveryCheckActive || feedbackState.awaitingUserQuestion))) return false
+      return selections.every(({ seq, childId, expected }) => {
+        const report = feedbackState.registry.getReviewableDelegate(seq, claim.runId)
+        return report?.sourceTaskId === childId && report.expected === expected
+      })
+    }
+  })
+  const deliveryTools: DeliveryToolPorts = groups.review.opts?.().autoMergeToBase === true ? {
+    inspectDelivery: input => inspectDeliveries(deliveryContext(input.selections, false), input),
+    applyDelivery: input => applyDeliveries(deliveryContext(input.selections, true), input)
+  } : {}
   return {
     taskId,
     runId: claim.runId,
-    feedbackState: ports.ensureRunFeedbackState(claim),
+    feedbackState,
     isActive: () => ports.isCurrentRun(claim),
     onActivity: () => {
       ports.touchWatchdog(taskId)
@@ -89,6 +111,7 @@ export function createMcpRunBinding(
     }),
     ...createContextSnapshotHandlers(ctx, groups.contextSnapshot),
     ...review,
+    ...deliveryTools,
     dispatchWorker: async call => {
       const error = guard()
       return error ? { ok: false, error } : dispatch.dispatchWorker(call)

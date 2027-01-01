@@ -10,8 +10,9 @@ import { safePath } from './safe-path'
 import { DIFF, OID, message, git, oid, temporary, deliverySnapshot, evidence, type Plan, readWorkspace, sameBytes, planFiles } from './delivery'
 
 /** 构造仅含本批路径的两棵树，生成「写入后 → 写入前」补丁。原始字节不经 clean 过滤。 */
-async function backupPatch(root: string, plans: Plan[]) {
+export async function backupPatch(root: string, plans: Plan[], options?: { allowEmpty?: boolean; isolateIndex?: boolean }) {
   return temporary(async tmp => {
+    const config = options?.isolateIndex ? ['-c', 'core.splitIndex=false'] : []
     const tree = async (side: 'original' | 'next') => {
       const temporaryIndex = path.join(tmp, side)
       const entries: string[] = []
@@ -22,14 +23,14 @@ async function backupPatch(root: string, plans: Plan[]) {
         entries.push(`${mode && (mode & 0o111) ? '100755' : '100644'} ${sha}\t${plan.file.path}\0`)
       }
       if (entries.length) {
-        await git(root, ['-c', `core.hooksPath=${tmp}`, 'update-index', '-z', '--index-info'], { temporaryIndex, input: entries.join('') })
+        await git(root, [...config, '-c', `core.hooksPath=${tmp}`, 'update-index', '-z', '--index-info'], { temporaryIndex, input: entries.join('') })
       }
-      return oid((await git(root, ['write-tree'], { temporaryIndex })).stdout.trim())
+      return oid((await git(root, [...config, 'write-tree'], { temporaryIndex })).stdout.trim())
     }
     const [from, to] = await Promise.all([tree('next'), tree('original')])
     const patch = await git(root, ['diff', ...DIFF, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/', from, to, '--'], { captureBuffer: true })
-    if (!patch.stdoutBuffer?.length) throw new Error('无法生成恢复补丁')
-    return patch.stdoutBuffer
+    if (!patch.stdoutBuffer?.length && !options?.allowEmpty) throw new Error('无法生成恢复补丁')
+    return patch.stdoutBuffer ?? Buffer.alloc(0)
   })
 }
 

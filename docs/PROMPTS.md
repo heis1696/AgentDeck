@@ -159,6 +159,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 **收尾核对**　在自动合入开启的普通委派中，领队漏调工具时平台也会核对本轮未决来源。正常收口、有明确差异且反馈预算允许时，MCP 领队每次运行最多收到一条合并提醒。核对期间禁止新派单、追问、审核或再次合入。补充回合后只复核证据。失败、版本变化或仍有差异时保留交付。工具定义仅随具备确认权限的领队画像加载，按 UTF-8 计量增加 932 字节参数结构、531 字节顶层描述，含分隔符的工具列表共增加 1533 字节。
 
+**领队快捷交付**　普通可写领队开启自动合入后，用 `agentdeck_inspect_delivery` 传 seq 或有序 seqs 预演当前交付。审核通过后重新检查，再让 `agentdeck_apply_delivery` 复用同一单号顺序和 version。safe 遇冲突整批停止，partial 跳过冲突路径，files 仅处理指定的安全文件。收尾核对回合只允许检查。详见 docs/API.md §1.10。B1 与 legacy 的五类领队画像各增加 2 个工具，工具列表 JSON 增加 1834 字节，参数结构增加 1358 字节（检查 778、应用 580），顶层描述增加 338 字节。
+
 **工具列表体积预算**：`scripts/smoke-mcp-delegation.mjs` 对 10 类画像（领队基础、领队全能力、1 / 5 / 20 人名册、队员、单兵、办公室、咨询、会议）计量 `toolsCount`、`toolsJsonBytes`、`inputSchemasJsonBytes`、`topLevelDescriptionBytes`（UTF-8 字节，按实际 `tools` 数组 JSON 序列化，不计 JSON-RPC 包装），并以写死的上限常量拦截膨胀。新增工具或加长描述会触发预算失败，需要有意识地上调常量；预算不随实测值自动刷新。`agentdeck_borrow_worker` 与 `agentdeck_convene_council` 的顶层描述另有逐条语义保留断言与 `inputSchema` 哈希锁定。
 
 ### 2.3 办公室会话（会议发言 / 咨询应答）

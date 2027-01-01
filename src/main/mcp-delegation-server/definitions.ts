@@ -45,6 +45,7 @@ import { AGENTDECK_MCP_TOOLS, CONFIRM_DELIVERY_REASON_MAX_CHARS } from './tool-n
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
 import { TEAM_COLLAB_BLOCKER_MAX_CHARS, TEAM_COLLAB_EVIDENCE_MAX_CHARS } from '../team-collab/tools'
 import { memoryBudgetDefinition, supportsMemoryBudget } from './tools/memory-budget'
+import { deliveryToolDefinitions } from './tools/delivery'
 
 export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   const snap = entry.binding.getContextSnapshot()
@@ -662,6 +663,7 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
     })
   }
 
+  tools.push(...deliveryToolDefinitions(entry, snap))
   const collabRole = entry.binding.teamCollab?.role
   if (snap.teamCollab) applyTeamCollabDescriptions(tools)
   if (collabRole === 'coordinator') tools.push(...teamCoordinatorDefinitions())

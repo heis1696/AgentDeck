@@ -989,6 +989,16 @@ console.log('3. 端到端 MCP 委派闭环：')
       task: { toolsCount: 1, toolsJsonBytes: 512, inputSchemasJsonBytes: 286, topLevelDescriptionBytes: 159 },
       hidden: { toolsCount: 0, toolsJsonBytes: 0, inputSchemasJsonBytes: 0, topLevelDescriptionBytes: 0 }
     }
+    const DELIVERY_TOOLS_BYTES = {
+      agentdeck_inspect_delivery: { toolsJsonBytes: 1021, inputSchemasJsonBytes: 778, topLevelDescriptionBytes: 173 },
+      agentdeck_apply_delivery: { toolsJsonBytes: 813, inputSchemasJsonBytes: 580, topLevelDescriptionBytes: 165 }
+    }
+    // 仅装配交付端口的普通领队画像加预算，保留全部旧端画像的原预算和精确断言。
+    const DELIVERY_TOOLS_DELTA = { toolsCount: 2, toolsJsonBytes: 1834, inputSchemasJsonBytes: 1358, topLevelDescriptionBytes: 338 }
+    const deliveryPorts = {
+      inspectDelivery: async () => ({ ok: false, error: 'noop' }),
+      applyDelivery: async () => ({ ok: false, error: 'noop' })
+    }
 
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
@@ -1072,7 +1082,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     const srv7 = new mcpMod.McpDelegationServer()
     const fetchProfileTools = async (profileName, binding, id) => {
       const baseline = await fetchTools(await srv7.registerRun(binding), id)
-      const ep = await srv7.rebindOrRegisterRun({ ...binding, memoryBudget: async () => ({ ok: true }) })
+      const withMemoryBudget = { ...binding, memoryBudget: async () => ({ ok: true }) }
+      const ep = await srv7.rebindOrRegisterRun(withMemoryBudget)
       const tools = await fetchTools(ep, id)
       const role = binding.getContextSnapshot().roleKind
       const expected = MEMORY_BUDGET_DELTAS[role === 'leader' ? 'leader' : ['worker', 'solo'].includes(role) ? 'task' : 'hidden']
@@ -1084,6 +1095,25 @@ console.log('3. 端到端 MCP 委派闭环：')
         && JSON.stringify(tools.filter(tool => tool.name !== MEMORY_BUDGET_TOOL_NAME)) === JSON.stringify(baseline)
         && ep.toolNames.includes(MEMORY_BUDGET_TOOL_NAME) === (expected.toolsCount === 1),
       `7[${id === 701 ? 'b1' : 'legacy'}] ${profileName} 内存工具实测增量 ${Object.values(delta).map(value => `+${value}`).join('/')}`)
+      const deliveryEp = await srv7.rebindOrRegisterRun({ ...withMemoryBudget, ...deliveryPorts })
+      const extended = await fetchTools(deliveryEp, id)
+      const delivery = extended.filter(tool => Object.hasOwn(DELIVERY_TOOLS_BYTES, tool.name))
+      const extendedMetrics = measureTools(extended)
+      const deliveryDelta = Object.fromEntries(Object.keys(DELIVERY_TOOLS_DELTA).map(key => [key, extendedMetrics[key] - after[key]]))
+      const expectedDelivery = (key) => role === 'leader' ? DELIVERY_TOOLS_DELTA[key] : 0
+      check(Object.keys(deliveryDelta).every(key => deliveryDelta[key] === expectedDelivery(key))
+        && JSON.stringify(extended.filter(tool => !Object.hasOwn(DELIVERY_TOOLS_BYTES, tool.name))) === JSON.stringify(tools)
+        && delivery.every(tool => {
+          const bytes = DELIVERY_TOOLS_BYTES[tool.name]
+          return utf8Bytes(JSON.stringify(tool)) + 1 === bytes.toolsJsonBytes
+            && utf8Bytes(JSON.stringify(tool.inputSchema)) === bytes.inputSchemasJsonBytes
+            && utf8Bytes(tool.description) === bytes.topLevelDescriptionBytes
+        }), `7[${id === 701 ? 'b1' : 'legacy'}] ${profileName} 交付工具实测增量 ${Object.values(deliveryDelta).map(value => `+${value}`).join('/')}`)
+      check(extendedMetrics.toolsCount === budget.toolsCount + expected.toolsCount + expectedDelivery('toolsCount')
+        && extendedMetrics.toolsJsonBytes <= budget.maxToolsJsonBytes + expected.toolsJsonBytes + expectedDelivery('toolsJsonBytes')
+        && extendedMetrics.inputSchemasJsonBytes <= budget.maxInputSchemasJsonBytes + expected.inputSchemasJsonBytes + expectedDelivery('inputSchemasJsonBytes')
+        && extendedMetrics.topLevelDescriptionBytes <= budget.maxTopLevelDescriptionBytes + expected.topLevelDescriptionBytes + expectedDelivery('topLevelDescriptionBytes'),
+      `7[${id === 701 ? 'b1' : 'legacy'}] ${profileName} 交付扩展画像在预算内`)
       return {
         tools,
         before,

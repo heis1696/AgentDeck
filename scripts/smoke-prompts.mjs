@@ -79,6 +79,9 @@ check(
   '开启自动合入时说明冲突后人工处置的 confirm_delivery 对账申报（applied 先核对、改写/放弃按真实情况附理由）'
 )
 check(!p.buildHostFraming(hostInput).includes('agentdeck_confirm_delivery') && !p.buildFallbackMcpBrief(hostInput).includes('agentdeck_confirm_delivery'), '关闭自动合入时宿主不提示交付对账申报')
+check(['agentdeck_inspect_delivery', 'agentdeck_apply_delivery', 'seqs', 'version', 'safe', 'partial', 'files'].every(s => p.buildHostFraming(autoMerge).includes(s))
+  && ![hostInput, { ...autoMerge, readOnlyWorkspace: true }, { ...autoMerge, teamCollabRole: 'captain' }]
+    .some(input => /agentdeck_(inspect|apply)_delivery/.test(p.buildHostFraming(input))), '快捷交付只提示已开启自动合入的普通可写领队')
 const noWorkspaceInput = { ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false }
 const readOnlyInput = { ...noWorkspaceInput, roleKind: 'consult', readOnlyWorkspace: true }
 check([p.buildHostFraming(readOnlyInput), p.buildFallbackMcpBrief(readOnlyInput)].every(text => text.includes('未分配本地工作区目录') && text.includes('仅限只读')), '无工作区咨询保留只读约束')

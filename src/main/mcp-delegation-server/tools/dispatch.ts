@@ -16,6 +16,7 @@ import { type DispatchWorkerReceipt, type McpToolCallOutcome, type McpRunBinding
 import { CONFIRM_DELIVERY_REASON_MAX_CHARS } from '../tool-names'
 import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings, WRITE_SCOPE_ITEM_MAX_LENGTH } from '../args'
 import { type ToolCallContext, awaitingUserQuestionError } from '../context'
+import { inspectMergeFallbacks } from './delivery'
 
 export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
   const { entry, runState, snap, args } = ctx
@@ -335,15 +336,21 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
   }
 }
 
-export async function mergeReviewed({ entry, snap }: ToolCallContext): Promise<McpToolCallOutcome> {
-  if (!entry.binding.mergeReviewed) return { isError: true, payload: { ok: false, error: '当前任务没有可合入的交付。' } }
-  const res = await entry.binding.mergeReviewed()
+export async function mergeReviewed(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
+  const { entry, snap } = ctx
+  const binding = entry.binding
+  if (!binding.mergeReviewed) return { isError: true, payload: { ok: false, error: '当前任务没有可合入的交付。' } }
+  const res = await binding.mergeReviewed()
   if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
   const { results, remaining } = res
   if (snap.teamCollab) {
     const hint = remaining ? '尚有未合入的交付，请核对失败原因。收尾不会自动重试。' : '请按逐份结果核对托管工作树和提交号。'
     return { isError: false, payload: { ok: true, results, remaining, hint } }
   }
+  const fallbackSeqs = results.filter(item => item.status === 'fallback_dirty' || item.status === 'fallback_conflict').map(item => item.seq)
+  const deliveryCheck = entry.binding === binding
+    ? await inspectMergeFallbacks(ctx, fallbackSeqs).catch(() => undefined)
+    : undefined
   const has = (status: string) => results.some((item) => item.status === status)
   const hints = [
     !results.length ? '没有已通过且待合入的交付。' : '',
@@ -354,7 +361,10 @@ export async function mergeReviewed({ entry, snap }: ToolCallContext): Promise<M
       ? '手工处理后用 agentdeck_confirm_delivery，传来源 branch 和 disposition=applied 逐份核对。' : '',
     remaining > 0 ? `还有 ${remaining} 份未合入，收尾时会再试，总结里请列出仍未合入的。` : ''
   ].filter(Boolean)
-  return { isError: false, payload: { ok: true, results, remaining, ...(hints.length ? { hint: hints.join('') } : {}) } }
+  return {
+    isError: false,
+    payload: { ok: true, results, remaining, ...(deliveryCheck ? { deliveryCheck } : {}), ...(hints.length ? { hint: hints.join('') } : {}) }
+  }
 }
 
 const CONFIRM_DELIVERY_ALLOWED_KEYS = new Set(['branch', 'disposition', 'version', 'reason'])
