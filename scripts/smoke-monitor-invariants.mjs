@@ -3155,11 +3155,14 @@ try {
           await withBgEnv({
             M4_RPC_LOG: rpcLog,
             M4_ZCODE_MODE: 'query-running',
-            AGENTDECK_BG_QUIET_MS: '90',
-            AGENTDECK_BG_STALE_CAP_MS: '200',
-            AGENTDECK_BG_WAIT_CAP_MS: '600',
-            AGENTDECK_BG_KEEPALIVE_MS: '1000',
-            AGENTDECK_BG_QUERY_POLL_MS: '60'
+            // 时序窗口用例：running 证据 TTL = max(quietMs, pollMs×2)，总上限裁决只认未过期证据。
+            // 原 90/200/600/60 → TTL 120ms，pool 并行重载下末次查询回包稍晚即 capped 文案落 unknown 分支；
+            // 放宽为 TTL 250ms + 上限 2000ms（keepalive 同步抬高保持不触发）。
+            AGENTDECK_BG_QUIET_MS: '250',
+            AGENTDECK_BG_STALE_CAP_MS: '400',
+            AGENTDECK_BG_WAIT_CAP_MS: '2000',
+            AGENTDECK_BG_KEEPALIVE_MS: '3000',
+            AGENTDECK_BG_QUERY_POLL_MS: '100'
           }, async () => {
             try {
               const task = store.create({ title: 'm4-query', prompt: 'run both', workdir: dir, backend: 'zcode' })
