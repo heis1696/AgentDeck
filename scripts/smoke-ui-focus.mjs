@@ -675,6 +675,31 @@ section('审查项 3：关闭顶部页签后焦点跟随宿主结算的实际 ac
   const closeBtn = (id) => tabEl(id)?.querySelector('.tab-close')
   ok(ui.getState().tabs.join() === 't1,t2,t3' && ui.getState().activeId === 't3', '三个页签都打开，激活的是第三个')
 
+  const pin = id => tabEl(id).querySelector('.tab-pin')
+  const dragTab = async (from, to) => {
+    const dataTransfer = { setData() {} }
+    for (const type of ['dragstart', 'dragover', 'drop', 'dragend']) {
+      const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: 10 })
+      Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
+      await act(async () => tabEl(type === 'dragstart' || type === 'dragend' ? from : to).dispatchEvent(event))
+    }
+  }
+  await dragTab('t1', 't2')
+  ok(ui.getState().tabs.join() === 't2,t1,t3' && ui.getState().activeId === 't3', '拖动到右侧调整顺序，不抢激活项')
+  await click(pin('t1'))
+  ok(pin('t1').getAttribute('aria-pressed') === 'true' && ui.getState().tabs.join() === 't1,t2,t3', '点击图钉置顶并显示标记')
+  await dragTab('t1', 't3')
+  ok(ui.getState().tabs.join() === 't1,t2,t3', '跨组拖动不改变顺序')
+  const catalog = ui.tasks()
+  await unmount()
+  ui.setTasks(catalog)
+  ui.openTask('t2')
+  ui.openTask('t3')
+  await render(createElement(TabBarScenario))
+  ok(ui.getState().tabs.join() === 't1,t2,t3' && ui.getState().activeId === 't3' && pin('t1').getAttribute('aria-pressed') === 'true', '重建交互中心后恢复置顶，保留当前选择')
+  await click(pin('t1'))
+  ok(!ui.getState().pinnedTabs.length && !localStorage.getItem('agentdeck:pinned-issue-tabs'), '取消置顶清理保存记录')
+
   // 关闭**非激活**的首个页签：activeId 不变（旧实现按「右邻」把焦点丢给 t2）
   await focus(closeBtn('t1'))
   await click(closeBtn('t1'))

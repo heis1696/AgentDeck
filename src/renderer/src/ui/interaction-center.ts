@@ -18,8 +18,8 @@ import { createTriageFlow, IDLE_TRIAGE_STATE, type TriageFlowOutcome, type Triag
 
 export type UiView = 'issues' | 'detail' | 'subscriptions' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces' | 'git' | 'private-browser'
 export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'subscriptions', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces', 'git', 'private-browser']
-/** 顶部页签上限（超出后淘汰最旧） */
-export const MAX_OPEN_TABS = 8
+/** @deprecated 顶部页签不再限制数量，保留兼容导出。 */
+export const MAX_OPEN_TABS = Infinity
 /** toast 存活时长与同屏上限（与旧 Toasts.tsx 行为一致） */
 export const TOAST_TTL_MS = 4200
 export const MAX_VISIBLE_TOASTS = 4
@@ -166,6 +166,8 @@ export interface InteractionSnapshot {
   view: UiView
   activeId: string | null
   tabs: readonly string[]
+  /** 已置顶页签，始终与 tabs 的同序前缀一致。 */
+  pinnedTabs: readonly string[]
   paletteOpen: boolean
   quickCreateOpen: boolean
   settingsSection: string
@@ -195,6 +197,7 @@ export const EMPTY_SNAPSHOT: InteractionSnapshot = Object.freeze({
   view: 'board' as UiView,
   activeId: null,
   tabs: Object.freeze([]) as readonly string[],
+  pinnedTabs: Object.freeze([]) as readonly string[],
   paletteOpen: false,
   quickCreateOpen: false,
   settingsSection: 'general',
@@ -247,20 +250,8 @@ export function taskCatalogOf(tasks: readonly CenterTask[]): Map<string, CenterT
   return new Map(tasks.map((task) => [task.id, task]))
 }
 
-function coalesceTabGroups(catalog: ReadonlyMap<string, CenterTask>, tabs: readonly string[], activeId: string | null): string[] {
-  const slots = new Map<string, number>()
-  const result: string[] = []
-  for (const id of tabs) {
-    const group = catalog.get(id)?.tabGroupKey
-    const slot = group ? slots.get(group) : undefined
-    if (slot === undefined) {
-      if (group) slots.set(group, result.length)
-      result.push(id)
-    } else if (result[slot] !== activeId) {
-      result[slot] = id
-    }
-  }
-  return result
+function sameTabOrder(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
 }
 
 /** 沿 parentTaskId 上溯到根；缺节点或成环时 broken=true 并停在断点 */
@@ -318,11 +309,7 @@ export interface InteractionCenter {
   isCatalogReady(): boolean
   rootTaskId(id: string): string
   resolveRoot(id: string): RootResolution
-  /**
-   * 顶部页签条是否显示该任务（与 openTask 的路由判定同源）：
-   * 只有「子任务且祖先链完整」的页签该隐藏（它们在领队详情的 dock 里）；
-   * 祖先链断裂（缺节点/成环）的任务走普通页签，必须显示。
-   */
+  /** 与 openTask 的 dock 路由同源，祖先链断裂的任务仍可显示为页签。 */
   isRootTab(id: string): boolean
   activeRootId(): string | null
   navigate(view: UiView): void
@@ -333,6 +320,10 @@ export interface InteractionCenter {
   /** 记录/清除根任务执行拓扑左树的手动展开偏好（跨视图切换与切页签保留） */
   setTreeOpen(rootId: string, open: boolean | null): void
   closeTab(id: string): void
+  toggleTabPin(id: string): void
+  moveTab(id: string, targetId: string, position: 'before' | 'after'): void
+  /** 宿主先校验根任务 ID；按传入顺序恢复置顶并保留已打开的页签。 */
+  restorePinnedTabs(ids: readonly string[]): void
   cycleTab(step: number): string | null
   openSettings(section?: string): void
   openWorkspaces(tab?: 'rules' | 'memory'): void
@@ -389,11 +380,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
   let catalogVersion = 0
   /** 目录是否已就绪：宿主第一次 setTasks 前，渲染层没有任何任务信息（区分「目录未加载」与「已加载缺失」） */
   let catalogReady = false
-  /**
-   * 待决路由：openTask 时目录里还查不到的任务 id（乐观按普通页签兜底）。
-   * 目录到达后由 setTasks 重路由——存在且祖先链完整 → 根详情 + dock 桶；仍缺失 → 页签随剪枝摘掉。
-   * 用户主动关掉的待决页签从这里除名，目录到达后绝不借重定向复活。
-   */
+  /** 目录未知时先开普通页签，目录到达后对账，用户主动关闭时移除待决记录。 */
   const pendingOpens = new Set<string>()
 
   const emit = (patch: Partial<InteractionSnapshot>): void => {
@@ -471,14 +458,44 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
   /* -------------------------------------------------------- navigation */
   const resolveRoot = (id: string): RootResolution => resolveRootIn(catalog, id)
 
+  const tabOrderPatch = (tabs: string[], pinnedCount: number): Partial<InteractionSnapshot> => {
+    const patch: Partial<InteractionSnapshot> = {}
+    const pinnedTabs = tabs.slice(0, pinnedCount)
+    if (!sameTabOrder(state.tabs, tabs)) patch.tabs = tabs
+    if (!sameTabOrder(state.pinnedTabs, pinnedTabs)) patch.pinnedTabs = pinnedTabs
+    return patch
+  }
+
+  /** 按原槽位合并重复 ID 和同 Issue 阶段。替换槽位里的 ID 时继承该槽位的置顶状态。 */
+  const coalesceTabGroups = (candidates: readonly (string | null)[], activeId: string | null): Partial<InteractionSnapshot> => {
+    const seen = new Set<string>()
+    const slots = new Map<string, number>()
+    const tabs: string[] = []
+    let pinnedSlots = 0
+    for (const [index, id] of candidates.entries()) {
+      if (id === null || seen.has(id)) continue
+      seen.add(id)
+      const group = catalog.get(id)?.tabGroupKey
+      const slot = group ? slots.get(group) : undefined
+      if (slot === undefined) {
+        if (group) slots.set(group, tabs.length)
+        tabs.push(id)
+        if (index < state.pinnedTabs.length) pinnedSlots++
+      } else if (tabs[slot] !== activeId) {
+        tabs[slot] = id
+      }
+    }
+    return tabOrderPatch(tabs, pinnedSlots)
+  }
+
   const activateTab = (id: string): void => {
     if (state.tabs.includes(id)) {
       emit({ activeId: id })
       return
     }
     const candidates = [...state.tabs, id]
-    const tabs = catalog.get(id)?.tabGroupKey ? coalesceTabGroups(catalog, candidates, id) : candidates
-    emit({ tabs: tabs.slice(-MAX_OPEN_TABS), activeId: id })
+    const patch = catalog.get(id)?.tabGroupKey ? coalesceTabGroups(candidates, id) : { tabs: candidates }
+    emit({ ...patch, activeId: id })
   }
 
   /** 与 ui/isRootTab 同源：见 dockRouteRootIdIn（祖先链断裂 → 普通页签兜底） */
@@ -505,9 +522,6 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     }
     activateTab(id)
     emit({ view: 'detail' })
-    // 目录里还没有的 id：祖先链与存在性都未知（目录未加载，或已加载但这份快照还没有它——
-    // 刚创建的任务/主进程刚派发的 focus 事件）。先按普通页签兜底让导航成立，并记为待决；
-    // 目录到达后 setTasks 按真实祖先链重定向，或确认缺失后摘除。
     if (catalog.has(id)) pendingOpens.delete(id)
     else pendingOpens.add(id)
     return 'tab'
@@ -563,12 +577,44 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
 
   const closeTab = (id: string): void => {
     if (!state.tabs.includes(id)) return
-    // 用户关掉的待决页签先除名：目录到达后不得借重定向复活（与 dock 项「关闭不复活」同纪律）
     pendingOpens.delete(id)
     const tabs = state.tabs.filter((tab) => tab !== id)
     const activeId = state.activeId === id ? tabs[tabs.length - 1] ?? null : state.activeId
     const view = state.view === 'detail' && !activeId ? 'issues' : state.view
-    emit({ tabs, activeId, view })
+    const pinnedCount = state.pinnedTabs.length - Number(state.pinnedTabs.includes(id))
+    emit({ ...tabOrderPatch(tabs, pinnedCount), activeId, view })
+  }
+
+  const toggleTabPin = (id: string): void => {
+    const index = state.tabs.indexOf(id)
+    if (index < 0) return
+    const tabs = [...state.tabs]
+    const pinnedCount = state.pinnedTabs.length
+    const wasPinned = index < pinnedCount
+    tabs.splice(index, 1)
+    tabs.splice(pinnedCount - Number(wasPinned), 0, id)
+    emit(tabOrderPatch(tabs, pinnedCount + (wasPinned ? -1 : 1)))
+  }
+
+  const moveTab = (id: string, targetId: string, position: 'before' | 'after'): void => {
+    const from = state.tabs.indexOf(id)
+    const target = state.tabs.indexOf(targetId)
+    const pinnedCount = state.pinnedTabs.length
+    if (from < 0 || target < 0 || from === target || (from < pinnedCount) !== (target < pinnedCount)) return
+    if (position !== 'before' && position !== 'after') return
+    const tabs = [...state.tabs]
+    tabs.splice(from, 1)
+    const insertAt = tabs.indexOf(targetId) + Number(position === 'after')
+    tabs.splice(insertAt, 0, id)
+    const patch = tabOrderPatch(tabs, pinnedCount)
+    if (patch.tabs) emit(patch)
+  }
+
+  const restorePinnedTabs = (ids: readonly string[]): void => {
+    const pinned = new Set(ids)
+    const tabs = [...pinned, ...state.tabs.filter((id) => !pinned.has(id))]
+    const patch = tabOrderPatch(tabs, pinned.size)
+    if (patch.tabs || patch.pinnedTabs) emit(patch)
   }
 
   const cycleTab = (step: number): string | null => {
@@ -581,14 +627,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     return next
   }
 
-  /**
-   * 目录到达：三步收敛——
-   * 1. 迁移键错了的 dock 桶（目录未加载时的自键兜底）；
-   * 2. 重路由待决的 openTask（乐观普通页签 → 真实祖先链路由）；
-   * 3. 按目录剪枝页签/活动项/dock 桶（删除的任务不保留）。
-   * 带提交戳时先按「源内序号只进不退」排序（见 CatalogCommit）：旧快照整份拒收，
-   * 不碰目录也不碰导航；换源（宿主重挂载新数据面）以新面为准重置基线。
-   */
+  /** 目录通过提交戳验证后，依次归并页签、迁移 dock、重路由待决项并剪枝。 */
   const setTasks = (tasks: readonly CenterTask[], commit?: CatalogCommit): void => {
     if (commit) {
       if (commit.source !== catalogSource) {
@@ -601,15 +640,20 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     }
     catalog = new Map(tasks.map((task) => [task.id, task]))
     catalogReady = true
-    const routedTabs = [...new Set(state.tabs.filter((id) => !catalog.get(id)?.hidden).map((id) => {
-      const rootId = catalog.get(id)?.viewRootId
-      return rootId && catalog.has(rootId) ? rootId : id
-    }))]
-    const activeTask = state.activeId ? catalog.get(state.activeId) : undefined
-    const activeId = activeTask?.hidden ? routedTabs[routedTabs.length - 1] ?? null
-      : activeTask?.viewRootId && catalog.has(activeTask.viewRootId) ? activeTask.viewRootId : state.activeId
-    const tabs = coalesceTabGroups(catalog, routedTabs, activeId)
-    if (tabs.length !== state.tabs.length || tabs.some((id, index) => id !== state.tabs[index]) || activeId !== state.activeId) emit({ tabs, activeId })
+    const routeTab = (id: string): string | null => {
+      const task = catalog.get(id)
+      if (task?.hidden) return null
+      if (task?.viewRootId && catalog.has(task.viewRootId)) return task.viewRootId
+      // 待决子单留给 reconcilePendingOpens，沿用它的 dock 打开流程。
+      return pendingOpens.has(id) ? id : dockRouteRootIdIn(catalog, id) ?? id
+    }
+    const routedTabs = state.tabs.map(routeTab)
+    let activeId = state.activeId && routeTab(state.activeId)
+    if (state.activeId && activeId === null) {
+      activeId = [...new Set(routedTabs)].filter((id) => id !== null).at(-1) ?? null
+    }
+    const patch = coalesceTabGroups(routedTabs, activeId)
+    if (patch.tabs || patch.pinnedTabs || activeId !== state.activeId) emit({ ...patch, activeId })
     migrateDockBuckets()
     reconcilePendingOpens()
     pruneByCatalog()
@@ -669,9 +713,9 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       if (!routeRootId) continue
       const dockId = `task:${id}`
       // 修正原页签的归属，不覆盖等待期间用户的新导航。
-      const routedTabs = [...new Set(state.tabs.map((tab) => tab === id ? routeRootId : tab))]
+      const routedTabs = state.tabs.map((tab) => tab === id ? routeRootId : tab)
       const activeId = state.activeId === id ? routeRootId : state.activeId
-      emit({ tabs: coalesceTabGroups(catalog, routedTabs, activeId), activeId })
+      emit({ ...coalesceTabGroups(routedTabs, activeId), activeId })
       // 根桶里已有同 id 项（自键兜底刚迁移过来的）只激活不重开：保留原打开请求标识，旧 handle 继续有效
       if (state.docks[routeRootId]?.items.some((item) => item.id === dockId)) api.dock.activate(dockId, { rootId: routeRootId })
       else api.dock.open({ id: dockId, kind: 'task', title: catalog.get(id)?.title ?? id, payload: { taskId: id } }, { rootId: routeRootId })
@@ -709,8 +753,8 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       if (catalog.has(rootId)) treeOpenByRoot[rootId] = open
       else treeOpenChanged = true
     }
-    const patch: Partial<InteractionSnapshot> = {}
-    if (tabs.length !== state.tabs.length || tabs.some((id, index) => state.tabs[index] !== id)) patch.tabs = tabs
+    const pinnedCount = state.pinnedTabs.filter((id) => catalog.has(id)).length
+    const patch = tabOrderPatch(tabs, pinnedCount)
     if (activeId !== state.activeId) patch.activeId = activeId
     if (state.view === 'detail' && !activeId) patch.view = 'issues'
     if (docksChanged) patch.docks = docks
@@ -738,6 +782,9 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     focusStageNode,
     setTreeOpen,
     closeTab,
+    toggleTabPin,
+    moveTab,
+    restorePinnedTabs,
     cycleTab,
     openSettings: (section) => emit(section ? { view: 'settings', settingsSection: section } : { view: 'settings' }),
     openWorkspaces: (tab) => emit(tab ? { view: 'workspaces', workspacesTab: tab } : { view: 'workspaces' }),

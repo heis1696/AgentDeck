@@ -1,6 +1,6 @@
 // 交互中心冒烟（无 Electron / 无 DOM）：ui/interaction-center + ui/interaction-layer 的纯逻辑回归。
 // 覆盖：挂载时序（composer/dock/toast 跨挂载）、confirm 生命周期（FIFO + 卸载取消）、
-//       当前任务导航（祖先链/上限/删除/切换）、目录就绪与待决路由（未加载≠已加载缺失、
+//       当前任务导航（祖先链/排序置顶/删除/切换）、目录就绪与待决路由（未加载≠已加载缺失、
 //       目录到达后重路由+错误 dock 桶迁移、旧 handle 仍可回写、关闭项不复活）、
 //       dock 异步更新（打开请求标识）、执行拓扑左树开合偏好（按根任务记录/清除/目录对账剪枝）、
 //       浮层键盘（最上层 Escape/焦点陷阱/快捷键只对模态让路）。
@@ -131,7 +131,7 @@ section('confirm：FIFO 与宿主卸载')
 
 /* --------------------------------------------------------------- 当前任务导航 */
 
-section('当前任务导航：祖先链 / 8 页签 / 删除 / 切换')
+section('当前任务导航：祖先链 / 超过 8 个页签 / 删除 / 切换')
 {
   const c = createInteractionCenter({ layers: createLayerStack() })
   const catalog = [
@@ -162,12 +162,13 @@ section('当前任务导航：祖先链 / 8 页签 / 删除 / 切换')
   c.setTasks(bigCatalog)
   for (let i = 0; i < 10; i++) c.openTask(`t${i}`)
   const tabs = c.getState().tabs
-  ok(tabs.length === 8 && tabs[0] === 't2' && tabs[7] === 't9', '页签上限 8：超出淘汰最旧')
+  ok(MAX_OPEN_TABS === Infinity, '保留兼容导出 MAX_OPEN_TABS，值为 Infinity')
+  ok(tabs.join() === ['rootA', 'orphan', 'cyc1', ...bigCatalog.slice(catalog.length).map((task) => task.id)].join(), '超过 8 个页签仍按顺序保留全部 13 个页签')
 
   c.closeTab('t9')
   ok(c.getState().activeId === 't8' && !c.getState().tabs.includes('t9'), '关闭当前页签后切到最后一个剩余页签')
   const cycled = c.cycleTab(1)
-  ok(cycled === 't2' && c.getState().activeId === 't2', 'cycleTab 正向环绕')
+  ok(cycled === 'rootA' && c.getState().activeId === 'rootA', 'cycleTab 正向环绕到最早打开的页签')
   ok(c.cycleTab(-1) === 't8', 'cycleTab 反向环绕')
 
   const before = c.getState().tabs.length
@@ -185,7 +186,7 @@ section('同一 Issue：接力、转接、待决打开与子单路由共用原�
 {
   const center = createInteractionCenter({ layers: createLayerStack() })
   const stages = ['stage1', 'stage2', 'stage3'].map((id) => ({ id, title: id, tabGroupKey: 'issue:original' }))
-  const otherTabs = Array.from({ length: MAX_OPEN_TABS - 1 }, (_, index) => ({ id: `other${index}`, title: `任务${index}` }))
+  const otherTabs = Array.from({ length: 9 }, (_, index) => ({ id: `other${index}`, title: `任务${index}` }))
   const catalog = [
     ...stages, ...otherTabs,
     { id: 'fork', title: '独立派生', tabGroupKey: 'issue:fork' },
@@ -207,13 +208,23 @@ section('同一 Issue：接力、转接、待决打开与子单路由共用原�
   ok(matches('stage1') && center.getState().stageFocusByRoot.stage1 === 'kid1', '主舞台打开子单原地切回第一棒并聚焦子单')
   for (const task of otherTabs) center.openTask(task.id)
   center.openTask('stage3')
-  ok(matches('stage3', ['stage3', ...otherTabs.map((task) => task.id)]), '满八页签时先替换再截断，不淘汰原槽位或其它页签')
+  ok(matches('stage3', ['stage3', ...otherTabs.map((task) => task.id)]), '超过 8 个页签时接力仍替换原槽位，保留其它全部页签')
+  center.toggleTabPin('other0')
+  center.toggleTabPin('stage3')
+  center.toggleTabPin('other1')
+  center.openTask('stage2')
+  ok(matches('stage2', ['other0', 'stage2', ...otherTabs.slice(1).map((task) => task.id)]) &&
+    center.getState().pinnedTabs.join() === 'other0,stage2,other1', '接力换 ID 继承置顶区中间槽位')
+  center.openInStage('kid1')
+  ok(center.getState().pinnedTabs.join() === 'other0,stage1,other1' && center.getState().activeId === 'stage1',
+    '打开子单切换同 Issue 阶段，继承置顶槽位')
 
-  const pending = (target, nextSelection) => {
+  const pending = (target, nextSelection, pinId) => {
     center.reset()
     center.setTasks(catalog.filter((task) => task.id !== target))
     for (const id of ['other0', target === 'kid1' ? 'stage2' : 'stage1', 'fork', target]) center.openTask(id)
     if (nextSelection) center.openTask(nextSelection)
+    if (pinId) center.toggleTabPin(pinId)
     center.setTasks(catalog)
   }
   pending('stage2')
@@ -226,6 +237,93 @@ section('同一 Issue：接力、转接、待决打开与子单路由共用原�
   ok(matches('stage1', ['other0', 'stage1', 'fork']) && center.dock.state('stage1').activeId === 'task:kid1', '待决子单重路由至第一棒并原地替换第二棒')
   pending('kid1', 'stage2')
   ok(matches('stage2', ['other0', 'stage2', 'fork']), '待决子单重路由不覆盖用户重新选中的第二棒')
+  pending('stage2', undefined, 'stage1')
+  ok(matches('stage2', ['stage2', 'other0', 'fork']) && center.getState().pinnedTabs.join() === 'stage2',
+    '目录补齐同组待决阶段，保留原置顶槽位并更新 ID')
+  pending('kid1', undefined, 'kid1')
+  ok(matches('stage1', ['stage1', 'other0', 'fork']) && center.getState().pinnedTabs.join() === 'stage1' &&
+    center.dock.state('stage1').activeId === 'task:kid1', '已置顶的待决子单归并后，根任务继承置顶且子单仍进入 dock')
+}
+
+section('顶部页签：置顶、同组排序、恢复与清理')
+{
+  const c = createInteractionCenter({ layers: createLayerStack() })
+  const tasks = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id) => ({ id, title: id }))
+  const ordered = (tabs, pinned) => c.getState().tabs.join() === tabs && c.getState().pinnedTabs.join() === pinned
+  ok(ordered('', '') && EMPTY_SNAPSHOT.pinnedTabs.length === 0, '初始快照没有置顶项')
+  c.setTasks(tasks)
+  for (const id of ['a', 'b', 'c', 'd', 'e']) c.openTask(id)
+  c.navigate('settings')
+  const docks = c.getState().docks
+
+  c.toggleTabPin('c')
+  c.toggleTabPin('b')
+  ok(ordered('c,b,a,d,e', 'c,b'), '置顶项依次加入置顶区末尾')
+  c.moveTab('b', 'c', 'before')
+  c.moveTab('a', 'e', 'after')
+  ok(ordered('b,c,d,e,a', 'b,c'), '置顶组可向前移动，普通组可向后移动')
+  c.moveTab('b', 'c', 'after')
+  c.moveTab('a', 'd', 'before')
+  ok(ordered('c,b,a,d,e', 'c,b'), '两组各自支持 before 和 after')
+  const beforeInvalid = c.getState()
+  c.moveTab('c', 'a', 'after')
+  c.moveTab('a', 'b', 'before')
+  c.moveTab('a', 'a', 'after')
+  c.moveTab('missing', 'c', 'before')
+  c.moveTab('c', 'missing', 'before')
+  c.moveTab('c', 'b', 'before')
+  c.toggleTabPin('missing')
+  ok(c.getState() === beforeInvalid, '跨组、自移动、缺少源或目标、顺序未改变的调用不发布快照')
+
+  c.toggleTabPin('c')
+  ok(ordered('b,c,a,d,e', 'b'), '取消置顶移到普通区开头')
+  c.moveTab('d', 'c', 'before')
+  ok(ordered('b,d,c,a,e', 'b') && c.getState().activeId === 'e' &&
+    c.getState().view === 'settings' && c.getState().docks === docks, '置顶和排序保留激活、视图与 dock')
+  ok(c.cycleTab(1) === 'b' && c.cycleTab(1) === 'd' && c.cycleTab(-1) === 'b' &&
+    c.cycleTab(-1) === 'e', '按新顺序跨置顶边界循环并双向环绕')
+
+  c.restorePinnedTabs(['f', 'c', 'f', 'e'])
+  ok(ordered('f,c,e,b,d,a', 'f,c,e') && c.getState().activeId === 'e' &&
+    c.getState().view === 'settings' && c.getState().docks === docks, '恢复按入参顺序去重并打开置顶项，保留其余顺序、激活、视图与 dock')
+  const beforeRefresh = c.getState()
+  c.setTasks([...tasks].reverse())
+  c.restorePinnedTabs(['f', 'c', 'e'])
+  ok(c.getState() === beforeRefresh, '目录重排和重复恢复保持快照')
+  c.closeTab('c')
+  ok(ordered('f,e,b,d,a', 'f,e') && c.getState().activeId === 'e', '关闭非激活置顶页签同时清理置顶项')
+  c.setTasks(tasks.filter((task) => task.id !== 'f'))
+  ok(ordered('e,b,d,a', 'e'), '删除置顶任务从页签与置顶列表一起剪除')
+  c.closeTab('e')
+  ok(ordered('b,d,a', '') && c.getState().activeId === 'a' && c.getState().view === 'settings',
+    '关闭激活的置顶项采用原有回退行为')
+  c.restorePinnedTabs(['g'])
+  c.restorePinnedTabs([])
+  ok(ordered('g,b,d,a', '') && c.getState().activeId === 'a', '空恢复清除置顶并保留已打开项')
+  c.reset()
+  c.setTasks(tasks)
+  c.restorePinnedTabs(['g'])
+  ok(ordered('g', 'g') && c.getState().activeId === null && c.getState().view === EMPTY_SNAPSHOT.view,
+    '首次恢复只创建页签，不选择任务也不导航')
+}
+
+section('目录归并：已有根页签与子单的置顶槽位')
+{
+  for (const link of [{ parentTaskId: 'root' }, { viewRootId: 'root' }]) {
+    const c = createInteractionCenter({ layers: createLayerStack() })
+    const tasks = ['a', 'root', 'child', 'b'].map((id) => ({ id, title: id }))
+    c.setTasks(tasks)
+    for (const id of ['a', 'root', 'child', 'b']) c.openTask(id)
+    c.toggleTabPin('a')
+    c.toggleTabPin('child')
+    c.toggleTabPin('b')
+    c.openTask('child')
+    const docks = c.getState().docks
+    c.setTasks(tasks.map((task) => task.id === 'child' ? { ...task, ...link } : task))
+    ok(c.getState().tabs.join() === 'a,root,b' && c.getState().pinnedTabs.join() === 'a,root,b' &&
+      c.getState().activeId === 'root' && c.getState().docks === docks,
+      `目录为子单补充 ${Object.keys(link)[0]} 时，已有根页签合并进置顶槽位，保留 dock`)
+  }
 }
 
 /* ------------------------------------------- 执行拓扑左树：手动开合偏好按根任务存放 */
@@ -300,7 +398,7 @@ section('目录就绪与待决路由：未加载 ≠ 已加载缺失，目录到
 
 /* ------------------------------------------------------- 页签条过滤（App） */
 
-section('目录晚到不覆盖用户的新导航，也不恢复已淘汰页签')
+section('目录晚到保留用户的新导航与超过 8 个页签的待决请求')
 {
   const tasks = [{ id: 'root', title: 'Root' }, { id: 'kid', title: 'Kid', parentTaskId: 'root' }, { id: 'other', title: 'Other' }]
   const c = createInteractionCenter({ layers: createLayerStack() })
@@ -313,12 +411,14 @@ section('目录晚到不覆盖用户的新导航，也不恢复已淘汰页签')
   second.openTask('other')
   second.setTasks(tasks)
   ok(second.getState().activeId === 'other', '晚到子任务不抢走后来选择的任务')
-  const capped = createInteractionCenter({ layers: createLayerStack() })
-  capped.openTask('kid')
+  const many = createInteractionCenter({ layers: createLayerStack() })
+  many.openTask('kid')
   const roots = Array.from({ length: 8 }, (_, index) => ({ id: `root-${index}`, title: String(index) }))
-  for (const task of roots) capped.openTask(task.id)
-  capped.setTasks([...tasks, ...roots])
-  ok(!capped.getState().tabs.includes('root') && !capped.dock.state('root').items.length, '超过页签上限被淘汰的待决任务不会复活')
+  for (const task of roots) many.openTask(task.id)
+  many.setTasks([...tasks, ...roots])
+  ok(many.getState().tabs.join() === ['root', ...roots.map((task) => task.id)].join() &&
+    many.getState().activeId === 'root-7' && many.dock.state('root').activeId === 'task:kid',
+    '第 9 个页签打开后仍保留首项的待决路由，目录补齐时原位归并且不抢激活')
 }
 
 section('目录提交戳：旧快照写回拒收、同序号幂等覆盖、换源重置基线')

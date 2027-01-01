@@ -1,0 +1,38 @@
+.tab-bar .tab-pin {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: var(--text-dim);
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.tab:hover .tab-pin,
+.tab:focus-within .tab-pin,
+.tab.active .tab-pin { opacity: 1; }
+
+.tab-bar .tab-pin:hover,
+.tab-bar .tab-pin[aria-pressed="true"] {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.tab-bar .tab-pin[aria-pressed="true"] svg { fill: currentColor; }
+
+.tab-bar .tab[data-drop]::after {
+  content: '';
+  position: absolute;
+  inset-block: 3px;
+  width: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.tab-bar .tab[data-drop="before"]::after { left: 0; }
+.tab-bar .tab[data-drop="after"]::after { right: 0; }

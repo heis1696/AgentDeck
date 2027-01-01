@@ -15,6 +15,7 @@ import { isParkedQueued, taskDisplayStatusLabel } from './labels'
 import { needsAttention } from './components/board/boardFilters'
 import { TaskDetail } from './components/TaskDetail'
 import { WorkspaceView } from './components/WorkspaceView'
+import { usePinnedTabs } from './hooks/usePinnedTabs'
 import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
 import { IssuesView } from './components/IssuesView'
@@ -237,6 +238,7 @@ export function App() {
   useEffect(() => {
     if (ready) ui.setTasks(catalog, { source: tasksSource, version: tasksVersion })
   }, [catalog, ready, tasksSource, tasksVersion])
+  const tabControls = usePinnedTabs(ready && issuesReady && meetingsReady && !tasksError && !issuesError && !meetingsError)
   useEffect(() => { if (tasksError) ui.toast.error(`读取任务失败：${tasksError}`) }, [tasksError])
 
   const openTask = (id: string) => {
@@ -652,7 +654,7 @@ export function App() {
       </div>
       <div className={`app-titlebar-center${showTitlebarTabs ? ' has-tabs' : ''}`}>
         {showTitlebarTabs ? (
-          <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} onCreate={() => ui.quickCreate.open()} />
+          <TabBar tabs={rootTabs} {...tabControls} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} onCreate={() => ui.quickCreate.open()} />
         ) : (
           <button
             type="button"

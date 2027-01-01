@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
-import { CornerDownRight, Pause, Plus, RotateCw, X } from 'lucide-react'
+import { CornerDownRight, Pause, Pin, Plus, RotateCw, X } from 'lucide-react'
+import './tab-bar.css'
 import type { Task } from '../../../shared/types'
 import { describeTaskRuntimeStage, evaluateRuntimeSilence } from '../../../shared/runtime-status'
 import { PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, isParkedQueued, isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
@@ -14,7 +15,7 @@ import { isComposingKey } from '../ui/interaction-center'
  *   与 SideDock 页签条同一套手感；中键点击关闭；
  * - 运行反馈：执行中页签底部一条不定量进度檐 + 状态点脉冲，排队/停放/重试各有标识；
  * - 密度：页签内容为「状态点 + 标题 + 运行标识 + 关闭」，宽度上限收紧、窄窗横向滚动；
- * - 激活项自动滚入视野（页签上限 8，窄窗仍可能溢出）。
+ * - 激活项自动滚入视野，同组内拖放排序。
  * 交互中心契约不变：本组件仍是无状态受控视图，选择/关闭全部回调给宿主。
  */
 export function TabBar({
@@ -23,7 +24,10 @@ export function TabBar({
   activeId,
   onSelect,
   onClose,
-  onCreate
+  onCreate,
+  pinnedTabs = [],
+  onTogglePin,
+  onMove
 }: {
   tabs: readonly string[]
   tasks: Task[]
@@ -31,6 +35,9 @@ export function TabBar({
   onSelect: (id: string) => void
   onClose: (id: string) => void
   onCreate?: () => void
+  pinnedTabs?: readonly string[]
+  onTogglePin?: (id: string) => void
+  onMove?: (id: string, target: string, position: 'before' | 'after') => void
 }) {
   const tabRefs = useRef(new Map<string, HTMLDivElement>())
   const barRef = useRef<HTMLDivElement>(null)
@@ -38,8 +45,20 @@ export function TabBar({
   const pendingCloseFocusRef = useRef(false)
   /** 被关页签的下标：仅在宿主把激活项移到了本页签条不显示的任务时用于兜底 */
   const lastClosedIndexRef = useRef(0)
+  const dragging = useRef<string | null>(null)
+  const marker = useRef<HTMLElement | null>(null)
+  const clearMarker = () => {
+    if (marker.current) delete marker.current.dataset.drop
+    marker.current = null
+  }
+  const endDrag = () => {
+    clearMarker()
+    dragging.current = null
+  }
+  const pinned = new Set(pinnedTabs)
+  const byId = new Map(tasks.map(task => [task.id, task]))
   const visible = tabs
-    .map((id) => tasks.find((task) => task.id === id))
+    .map((id) => byId.get(id))
     .filter((task): task is Task => !!task)
 
   // 激活页签滚入视野：窄窗 + 多页签时不让「当前任务」躲在横向滚动区之外
@@ -47,7 +66,7 @@ export function TabBar({
   useEffect(() => {
     if (!activeId) return
     tabRefs.current.get(activeId)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [activeId, tabs.length])
+  }, [activeId, tabs.length, pinnedTabs])
 
   const focusTab = (id: string) => tabRefs.current.get(id)?.focus()
   const activate = (index: number) => {
@@ -89,6 +108,44 @@ export function TabBar({
       role="tablist"
       aria-label="已打开的任务"
       aria-orientation="horizontal"
+      onDragStart={event => {
+        const id = (event.target as Element).closest<HTMLElement>('[data-tab-id]')?.dataset.tabId
+        if (!onMove || !id) return
+        dragging.current = id
+        event.dataTransfer.effectAllowed = 'move'
+        event.dataTransfer.setData('application/x-agentdeck-issue-tab', id)
+      }}
+      onDragEnd={endDrag}
+      onDragLeave={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) clearMarker()
+      }}
+      onDragOver={event => {
+        const id = dragging.current
+        if (!id) return
+        const tab = (event.target as Element).closest<HTMLElement>('[data-tab-id]')
+        const target = tab?.dataset.tabId
+        clearMarker()
+        const bar = event.currentTarget
+        const bounds = bar.getBoundingClientRect()
+        if (event.clientX < bounds.left + 28) bar.scrollLeft -= 24
+        else if (event.clientX > bounds.right - 28) bar.scrollLeft += 24
+        if (!tab || !target || target === id || pinned.has(target) !== pinned.has(id)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'move'
+        const rect = tab.getBoundingClientRect()
+        tab.dataset.drop = event.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
+        marker.current = tab
+      }}
+      onDrop={event => {
+        const id = dragging.current
+        if (!id) return
+        event.preventDefault()
+        const tab = (event.target as Element).closest<HTMLElement>('[data-tab-id]')
+        const target = tab?.dataset.tabId
+        const position = tab?.dataset.drop
+        if (target && (position === 'before' || position === 'after')) onMove?.(id, target, position)
+        endDrag()
+      }}
       onKeyDown={(event) => {
         // IME 组合中：Enter 上屏、←/→ 选候选，页签条不抢键
         if (isComposingKey(event.nativeEvent)) return
@@ -115,6 +172,9 @@ export function TabBar({
         <TaskTab
           key={task.id}
           item={task}
+          movable={!!onMove}
+          pinned={pinned.has(task.id)}
+          onTogglePin={onTogglePin}
           index={index}
           count={visible.length}
           activeId={activeId}
@@ -140,8 +200,11 @@ export function TabBar({
   )
 }
 
-function TaskTab({ item, index, count, activeId, tabRefs, onSelect, onClose, closeAt }: {
+function TaskTab({ item, pinned, movable, onTogglePin, index, count, activeId, tabRefs, onSelect, onClose, closeAt }: {
   item: Task
+  pinned: boolean
+  movable: boolean
+  onTogglePin?: (id: string) => void
   index: number
   count: number
   activeId: string | null
@@ -172,6 +235,7 @@ function TaskTab({ item, index, count, activeId, tabRefs, onSelect, onClose, clo
     <div
       ref={(node) => { if (node) tabRefs.current.set(task.id, node); else tabRefs.current.delete(task.id) }}
       className={`tab${isActive ? ' active' : ''} status-${task.status}${suspended ? ' is-suspended' : ''}${task.status === 'running' && !suspended ? ' is-busy' : ''}`}
+      draggable={movable}
       data-tab-id={task.id}
       data-status={task.status}
       onClick={() => onSelect(task.id)}
@@ -193,6 +257,21 @@ function TaskTab({ item, index, count, activeId, tabRefs, onSelect, onClose, clo
       {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? <Pause size={11} aria-hidden="true" /> : '…'}</span>}
       {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}
       {task.status === 'running' && !suspended && <span className="tab-progress" aria-hidden="true" />}
+      {onTogglePin && (
+        <button
+          type="button"
+          className="tab-pin"
+          aria-pressed={pinned}
+          aria-label={(pinned ? '取消置顶 ' : '置顶 ') + task.title}
+          title={pinned ? '取消置顶' : '置顶标签'}
+          onClick={event => {
+            event.stopPropagation()
+            onTogglePin(task.id)
+          }}
+        >
+          <Pin size={12} aria-hidden="true" />
+        </button>
+      )}
       <button
         className="tab-close"
         title="关闭（Ctrl+W）"

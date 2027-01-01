@@ -15,6 +15,7 @@ import { Menu } from '../../src/renderer/src/ui/Menu'
 import { Palette } from '../../src/renderer/src/ui/Palette'
 import { SideDock } from '../../src/renderer/src/ui/SideDock'
 import { CodeViewer } from '../../src/renderer/src/ui/CodeViewer'
+import { usePinnedTabs } from '../../src/renderer/src/hooks/usePinnedTabs'
 import { TabBar } from '../../src/renderer/src/components/TabBar'
 import { TaskDetail } from '../../src/renderer/src/components/TaskDetail'
 
@@ -253,7 +254,8 @@ export function TabBarScenario() {
   const tabs = useInteractionSelector((state) => state.tabs)
   const activeId = useInteractionSelector((state) => state.activeId)
   const tasks = ui.tasks() as unknown as Task[]
-  return <TabBar
+  const controls = usePinnedTabs(true)
+  return <TabBar {...controls}
     tabs={rootTabsOf(tasks, tabs)}
     tasks={tasks}
     activeId={activeId}
