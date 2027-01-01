@@ -41,6 +41,7 @@ import {
   saveLastOpenIssueRecord,
   type LastOpenIssueRecord
 } from './components/LastIssueRestoreNotice'
+import { TaskNoticeCenter } from './components/attention/TaskNoticeCenter'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
@@ -670,6 +671,7 @@ export function App() {
           </button>
         )}
       </div>
+      <TaskNoticeCenter tasks={tasks} openTask={openTask} />
       <div className="app-titlebar-drag" aria-hidden="true" />
     </header>
     <div className="app-body">

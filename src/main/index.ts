@@ -587,7 +587,7 @@ const initMain = async (): Promise<void> => {
         // 会议只读观察「正在做什么」，不参与执行
         meetingController?.observeTaskEvent(taskId, event)
       },
-      notify: createRunnerTaskNotifier({ getMainWindow: () => mainWindow })
+      notify: createRunnerTaskNotifier({ getMainWindow: () => mainWindow, getAgentName: (id) => agents.find((agent) => agent.id === id)?.name })
     })
     attention.queue.reset(store.list())
     const broadcastAgents = (list: Agent[]) => {

@@ -17,6 +17,7 @@
 //      latest record
 //   6. startup reconciliation does not use a log tail captured before the run
 //      was replaced
+//   7. desktop task notices format the runner output and focus the current window
 //
 // Everything runs against temporary data directories with fake backends. The
 // only real child process is the provably dead execution owner.
@@ -128,8 +129,36 @@ async function deadExecutionOwner(persistence) {
   return owner
 }
 
+async function loadNotifications() {
+  // Exercise the real notification click path without a desktop or permission dialog.
+  const electronStub = path.join(bundleDir, 'notification-stub.mjs')
+  fs.writeFileSync(electronStub, `
+    import { EventEmitter } from 'node:events'
+    export class Notification extends EventEmitter {
+      static isSupported() { return true }
+      constructor(options) { super(); this.options = options }
+      show() { Notification.shown.push(this) }
+      static shown = []
+    }
+  `)
+  const notifierFile = path.join(bundleDir, 'notifier.cjs')
+  await build({
+    stdin: {
+      contents: `
+        export { createRunnerTaskNotifier, createAutomationNotifier } from './src/main/index/system-notifications'
+        export { taskNoticeSummary } from './src/shared/task-notice'
+        export { Notification } from 'electron'
+      `,
+      resolveDir: root
+    },
+    alias: { electron: electronStub }, outfile: notifierFile, bundle: true, platform: 'node', format: 'cjs'
+  })
+  return import(pathToFileURL(notifierFile).href)
+}
+
 async function main() {
   const { TaskStore, TaskRunner, persistence, createDelegationSession, reconcileStartupTasks, startSidecarServer } = await loadBundles()
+  const { createRunnerTaskNotifier, createAutomationNotifier, taskNoticeSummary, Notification } = await loadNotifications()
   const opts = (extra = {}) => () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 1, ...extra })
 
   // ------------------------------------------------ 1. delayed initial start
@@ -355,28 +384,14 @@ async function main() {
     const storeA = new TaskStore(dir, { recoverRunning: false })
     const storeB = new TaskStore(dir, { recoverRunning: false })
     const prompts = []
-    // Exercise the real notification click path without a desktop or permission dialog.
-    const electronStub = path.join(bundleDir, 'notification-stub.mjs')
-    fs.writeFileSync(electronStub, `
-      import { EventEmitter } from 'node:events'
-      export class Notification extends EventEmitter {
-        static isSupported() { return true }
-        constructor(options) { super(); this.options = options }
-        show() { Notification.shown.push(this) }
-        static shown = []
-      }
-    `)
-    const notifierFile = path.join(bundleDir, 'notifier.cjs')
-    await build({
-      stdin: { contents: "export { createRunnerTaskNotifier } from './src/main/index/system-notifications'; export { Notification } from 'electron'", resolveDir: root },
-      alias: { electron: electronStub }, outfile: notifierFile, bundle: true, platform: 'node', format: 'cjs'
-    })
-    const { createRunnerTaskNotifier, Notification } = await import(pathToFileURL(notifierFile).href)
     const focused = []
-    const notify = createRunnerTaskNotifier({ getMainWindow: () => ({
-      show: () => focused.push('show'), focus: () => focused.push('focus'),
-      webContents: { send: (channel, id) => focused.push(channel, id) }
-    }) })
+    const notify = createRunnerTaskNotifier({
+      getAgentName: () => undefined,
+      getMainWindow: () => ({
+        show: () => focused.push('show'), focus: () => focused.push('focus'),
+        webContents: { send: (channel, id) => focused.push(channel, id) }
+      })
+    })
     let starts = 0
     let latestEvents = null
     const signature = { text: 'Bash', args: '{"cmd":"ls"}' }
@@ -584,11 +599,62 @@ async function main() {
     check(store.get(queuedGoal.id).parked === true, 'a goal-bound queued task is parked instead')
   }
 
+  section('[7] native task notification copy and click routing')
+  {
+    const notices = Notification.shown
+    const actions = []
+    const windowFor = (name) => ({
+      show: () => actions.push([name, 'show']),
+      focus: () => actions.push([name, 'focus']),
+      webContents: { send: (...args) => actions.push([name, ...args]) }
+    })
+    let mainWindow = windowFor('old')
+    const getMainWindow = () => mainWindow
+    const notify = createRunnerTaskNotifier({ getMainWindow, getAgentName: (id) => id === 'worker' ? '疾风码手' : undefined })
+    const task = { id: 'task-notice', title: '核对通知', agentId: 'worker', backend: 'codex' }
+    const report = '### **验证通过**\r\n> - [x] 已更新 [`说明`](https://example.invalid)\r\n```sh\r\nignored\r\n```\r\n---'
+    const checkNotice = (title, body) => {
+      const options = notices.at(-1)?.options
+      check(options?.title === title && options.body === body, `shown notice ${JSON.stringify(options)}`)
+    }
+    notify(task, '完成', report)
+    checkNotice('任务完成汇报：核对通知', '疾风码手：验证通过 已更新 说明')
+    mainWindow = windowFor('current')
+    notices.at(-1)?.emit('click')
+    check(JSON.stringify(actions) === JSON.stringify([
+      ['current', 'show'], ['current', 'focus'], ['current', 'task:focus', task.id]
+    ]), 'completion click shows, focuses and opens the task in the replacement window')
+
+    notify({ ...task, agentId: 'removed-worker' }, '完成', '  ')
+    checkNotice('任务完成汇报：核对通知', 'codex：任务已完成，请打开查看详情。')
+    const pendingQuestion = { status: 'pending', title: '确认范围', questions: [{ question: '**是否补跑 Windows 冒烟？**' }] }
+    notify({ ...task, pendingQuestion }, '等待你的选择', pendingQuestion.title)
+    checkNotice('任务等待你的选择: 核对通知', '是否补跑 Windows 冒烟？')
+    notify({ ...task, pendingQuestion }, '等待权限审批', 'private tool input')
+    checkNotice('任务等待权限审批: 核对通知', '请打开任务查看请求并选择允许或拒绝。')
+    notify(task, '失败', '原始错误'.repeat(48))
+    checkNotice('任务失败: 核对通知', '原始错误'.repeat(45))
+
+    const notifyAutomation = createAutomationNotifier({ getMainWindow })
+    notifyAutomation({ title: '自动运行', body: '**原始文案**', taskId: task.id })
+    checkNotice('自动运行', '**原始文案**')
+    actions.length = 0
+    notices.at(-1)?.emit('click')
+    check(JSON.stringify(actions) === JSON.stringify([
+      ['current', 'show'], ['current', 'focus'], ['current', 'task:focus', task.id]
+    ]), 'automation click still opens the triggering task')
+
+    check(taskNoticeSummary('```text\nonly code\n```\n---\n ') === '', 'Markdown-only input produces an empty summary')
+    check(taskNoticeSummary('~~~text\nignored\n~~~~\n结论\n```\nunclosed') === '结论', 'summary skips fenced code and keeps surrounding prose')
+    check(taskNoticeSummary('甲'.repeat(178) + '😀乙') === '甲'.repeat(178) + '…', 'summary omits an entire surrogate pair at the length boundary')
+    check(taskNoticeSummary('甲'.repeat(178) + '😀') === '甲'.repeat(178) + '😀', 'summary keeps an intact surrogate pair that fits')
+  }
+
   if (failed) {
     console.error(`\n❌ RUN OWNERSHIP REPAIR SMOKE FAILED: ${failed} check(s)`)
     return 1
   }
-  console.log('\n✅ RUN OWNERSHIP REPAIR SMOKE PASSED: delayed start/resume, stale delegation/permission, sidecar append identity, startup tail binding')
+  console.log('\n✅ RUN OWNERSHIP REPAIR SMOKE PASSED: delayed start/resume, stale delegation/permission, sidecar append identity, startup tail binding, native task notices')
   return 0
 }
 

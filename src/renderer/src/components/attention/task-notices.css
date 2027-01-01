@@ -1,0 +1,257 @@
+/* ============================================================
+   标题栏任务通知（TaskNotices）：紧凑铃铛入口 + 可关闭弹出面板
+   视觉基准：深色面板卡片 + 类型徽章（提问=琥珀 / 权限=紫 / 计划=蓝 /
+   完成汇报=翠绿），右侧「去处理 › / 查看 ›」动作。
+   红线：色彩 / 圆角 / 字阶 / 间距 / 阴影全部引用 tokens.css 变量
+         （或 color-mix 派生），零字面量；全部选择器使用 .task-notices-*
+         局部前缀，不污染全局样式；浅深主题随令牌自适应。
+   放置：由 App 挂在 .app-titlebar 内（win32 窗控按钮左侧）；
+        入口 no-drag，面板绝对定位于铃铛下方右对齐，不受标题栏裁剪。
+   ============================================================ */
+
+.task-notices {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.task-notices-bell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-sm);
+  height: var(--control-sm);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.task-notices-bell:hover {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.task-notices-badge {
+  position: absolute;
+  top: 1px;
+  right: -3px;
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  text-align: center;
+  pointer-events: none;
+}
+
+.task-notices-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: calc(100vw - var(--space-8));
+  max-height: min(480px, calc(100vh - var(--titlebar-h) - var(--space-6)));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+.task-notices-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.task-notices-head strong {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+}
+
+.task-notices-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.task-notices-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.task-notices-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+}
+
+.task-notices-group {
+  margin: var(--space-2) 0 0;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.task-notices-group small {
+  margin-left: 2px;
+  color: var(--text-faint);
+  font-weight: var(--weight-regular);
+}
+
+.task-notices-item {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+
+.task-notices-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.task-notices-item.is-unread {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.task-notices-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.task-notices-meta small {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.task-notices-chip {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.task-notices-chip.is-question {
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+}
+
+.task-notices-chip.is-permission {
+  background: var(--tint-violet-bg);
+  color: var(--tint-violet-fg);
+}
+
+.task-notices-chip.is-plan {
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+}
+
+.task-notices-chip.is-done {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.task-notices-go {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  transition: color var(--duration-quick) var(--ease-in-out);
+}
+
+.task-notices-item:hover .task-notices-go {
+  color: var(--accent);
+}
+
+.task-notices-title {
+  display: block;
+  margin: var(--space-1) 0 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-notices-desc {
+  display: -webkit-box;
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.task-notices-empty {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  text-align: center;
+}
+
+.task-notices-empty.is-all {
+  border: 0;
+  padding: var(--space-5) var(--space-3);
+}
