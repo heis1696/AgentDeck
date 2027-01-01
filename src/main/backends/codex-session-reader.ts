@@ -128,11 +128,13 @@ function applyCodexLine(line: string, state: CodexScanState): void {
     return
   }
 
+  const isUsageRecord = type === 'token_usage_record' || payload.type === 'token_usage_record'
   let info: unknown
   if (type === 'event_msg' && payload.type === 'token_count') info = payload.info
-  else if (type === 'token_usage_record' || payload.type === 'token_usage_record') info = payload.info ?? parsed.info ?? (parsed.payload ?? parsed)
+  else if (isUsageRecord) info = payload.info ?? parsed.info ?? (parsed.payload ?? parsed)
   if (!isRecord(info)) return
-  const patch = parseCodexTokenUsage(info.last_token_usage, info.model_context_window, state.model)
+  const usage = info.last_token_usage ?? (isUsageRecord ? info.turn_token_usage : undefined)
+  const patch = parseCodexTokenUsage(usage, info.model_context_window, state.model)
   if (patch) state.patch = patch
 }
 

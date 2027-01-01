@@ -215,23 +215,36 @@ function anthropicContextUsage(rawUsage: unknown): {
   return { usedTokens, inputTokens: totalInput, cacheReadTokens, cacheWriteTokens, outputTokens }
 }
 
+/** 窗口后缀（如 `[1m]` / `[2m]`）：init 常报带后缀的显式窗口模型名，assistant/modelUsage 可能只报裸基名 */
+const MODEL_WINDOW_SUFFIX = /\[\d+[km]\]$/
+
 /**
  * 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
- * 优先精确命中当前活跃模型（大小写不敏感），否则取首条含正整数 contextWindow 的条目。
- * 返回真实 provider 上报的窗口上限；无命中返回 null（交给上层推断/目录兜底）。
+ * 优先级 1：大小写不敏感精确命中 activeModel；
+ * 优先级 2：剥离末尾窗口后缀（`[1m]`/`[2m]`）后大小写不敏感基名命中（`glm-5.4` 与 `glm-5.4[1m]` 双向）；
+ * 优先级 3：仅当 activeModel 为空或有效条目唯一时兜底首条 —— activeModel 非空且多条目均不匹配（如只剩 subagent 模型）时
+ * 返回 null，绝不把其他模型的窗口错归属给当前模型。
  */
 function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
   const wanted = activeModel.trim().toLowerCase()
-  let fallback: { maxTokens: number; modelId: string } | undefined
+  const wantedBase = wanted.replace(MODEL_WINDOW_SUFFIX, '')
+  const entries: { maxTokens: number; model: string }[] = []
+  let exact: { maxTokens: number; model: string } | undefined
+  let baseMatch: { maxTokens: number; model: string } | undefined
   for (const [modelId, rawEntry] of Object.entries(jsonObject(rawModelUsage))) {
     const window = jsonNumber(jsonObject(rawEntry).contextWindow)
     if (window === undefined || !Number.isFinite(window)) continue
     const maxTokens = Math.round(window)
     if (maxTokens <= 0) continue
-    if (wanted && modelId.trim().toLowerCase() === wanted) return { maxTokens, model: modelId }
-    if (!fallback) fallback = { maxTokens, modelId }
+    entries.push({ maxTokens, model: modelId })
+    const id = modelId.trim().toLowerCase()
+    if (wanted && id === wanted && !exact) exact = { maxTokens, model: modelId }
+    if (wanted && id.replace(MODEL_WINDOW_SUFFIX, '') === wantedBase && !baseMatch) baseMatch = { maxTokens, model: modelId }
   }
-  return fallback ? { maxTokens: fallback.maxTokens, model: fallback.modelId } : null
+  if (exact) return exact
+  if (baseMatch) return baseMatch
+  if (!wanted || entries.length === 1) return entries[0] ? { maxTokens: entries[0].maxTokens, model: entries[0].model } : null
+  return null
 }
 
 export function createWorkbuddyBackend(): AgentBackend {
@@ -311,6 +324,8 @@ export function createWorkbuddyBackend(): AgentBackend {
     let activeModel = trimmedModel
     /** 本回合是否已收到主会话 assistant 的 usage（无则用 result.usage 兜底补发上下文占用） */
     let sawAssistantUsage = false
+    /** 最后一次主会话 assistant 解析出的上下文占用（assistant output_tokens 恒 0 的 CLI 由 result.usage 回填真实输出） */
+    let lastAssistantContext: { inputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; outputTokens: number; usedTokens: number } | undefined
     const turnStartedAt = Date.now()
     let settled = false
     let settle!: (v: { sessionId: string } & BackendTurnResult) => void
@@ -377,11 +392,15 @@ export function createWorkbuddyBackend(): AgentBackend {
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
           const message = jsonObject(j.message)
           const msgModel = jsonString(message.model).trim()
-          if (msgModel) activeModel = msgModel
+          if (msgModel && !(MODEL_WINDOW_SUFFIX.test(activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
+            // init 已报带窗口后缀的模型名（如 glm-5.4[1m]）而 assistant 帧只报裸基名时保留更具体的 activeModel；真正换了基名才更新
+            activeModel = msgModel
+          }
           const contextUsage = anthropicContextUsage(message.usage)
           if (contextUsage) {
             sawAssistantUsage = true
-            events.onContextUsage?.({ ...contextUsage, ...(msgModel ? { model: msgModel } : {}) })
+            lastAssistantContext = contextUsage
+            events.onContextUsage?.({ ...contextUsage, ...(activeModel ? { model: activeModel } : {}) })
           }
           if (!Array.isArray(message.content)) return
           for (const value of message.content as unknown[]) {
@@ -434,8 +453,27 @@ export function createWorkbuddyBackend(): AgentBackend {
           const resultDurationMs = jsonNumber(j.duration_ms)
           const rawUsage = jsonObject(j.usage)
           pushDelegation(response)
-          // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型）；
-          // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照。
+          // Claude 2.1.357 同源缺陷：assistant 帧 output_tokens 恒为 0 时沿用最后一条主会话 assistant 的
+          // input/cache 三项，回填 result.usage 的真实输出补发终值快照；老版本 output 非零时不重复补发。
+          if (sawAssistantUsage && lastAssistantContext && lastAssistantContext.outputTokens === 0) {
+            const resultOutput = jsonNumber(rawUsage.output_tokens)
+            if (resultOutput !== undefined && resultOutput > 0) {
+              const thinking = jsonNumber(jsonObject(rawUsage.output_tokens_details).thinking_tokens)
+              const singleTurn = numTurns === undefined || numTurns <= 1
+              events.onContextUsage?.({
+                inputTokens: lastAssistantContext.inputTokens,
+                cacheReadTokens: lastAssistantContext.cacheReadTokens,
+                cacheWriteTokens: lastAssistantContext.cacheWriteTokens,
+                outputTokens: resultOutput,
+                usedTokens: lastAssistantContext.inputTokens + resultOutput,
+                ...(singleTurn && thinking !== undefined && thinking > 0 ? { reasoningTokens: thinking } : {}),
+                ...(activeModel ? { model: activeModel } : {})
+              })
+            }
+          }
+          // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型，含去后缀基名匹配）；
+          // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照
+          // ——多步回合的 result.usage 是跨步求和（约 N 倍虚高），仅在单步（或缺失 num_turns）时兜底。
           const providerWindow = modelContextWindow(j.modelUsage, activeModel)
           if (providerWindow) {
             events.onContextUsage?.({
@@ -444,7 +482,7 @@ export function createWorkbuddyBackend(): AgentBackend {
               ...(providerWindow.model ? { model: providerWindow.model } : {})
             })
           }
-          if (!sawAssistantUsage) {
+          if (!sawAssistantUsage && (numTurns === undefined || numTurns <= 1)) {
             const fallbackUsage = anthropicContextUsage(rawUsage)
             if (fallbackUsage) {
               events.onContextUsage?.({ ...fallbackUsage, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
@@ -561,9 +599,11 @@ export function createWorkbuddyBackend(): AgentBackend {
             if (!activeModel && window.model) activeModel = window.model
             report({ maxTokens: window.maxTokens, maxTokensSource: 'provider', ...(window.model ? { model: window.model } : {}) })
           }
-          if (!sawAssistantUsage) {
+          // 多步回合的 result.usage 是跨步求和会虚高 N 倍：仅单步（或缺失 num_turns）时兜底，并标记 aggregateFallback
+          const compactNumTurns = jsonNumber(j.num_turns)
+          if (!sawAssistantUsage && (compactNumTurns === undefined || compactNumTurns <= 1)) {
             const fallback = anthropicContextUsage(j.usage)
-            if (fallback) report({ ...fallback, ...(activeModel ? { model: activeModel } : {}) })
+            if (fallback) report({ ...fallback, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
           }
           if (j.is_error === true && !turnError) turnError = jsonString(j.result).trim() || 'workbuddy /compact 失败'
         }

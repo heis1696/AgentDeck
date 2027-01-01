@@ -30,8 +30,9 @@ function handleResultEvent(ctx: AgyTurnContext, j: JsonObject): void {
     }
   }
   if (settlement.settled) return
-  // 整轮没有任何 step 上报上下文占用（如老版本/窄输出）时用 result.usage 兜底补发一次
-  if (usage.stepUsages.size === 0 && isJsonObject(res.usage)) {
+  // 整轮没有任何 step 上报上下文占用（如老版本/窄输出）时用 result.usage 兜底补发一次；
+  // resume 会话的 result.usage 是跨回合全会话累计（虚高数倍），与第 25 行计费兜底同样加守卫跳过
+  if (usage.stepUsages.size === 0 && !config.resumeSessionId && isJsonObject(res.usage)) {
     const fallback = extractStepUsage(res.usage)
     if (fallback) {
       const totalInput = fallback.inputTokens + fallback.cacheReadTokens

@@ -119,6 +119,7 @@ export interface ZcodeContextState {
   /** 手动压缩终态 waiter（compaction.terminal / state.updated session_compacted 唤醒） */
   compactWaiter: { resolve: (result: { ok: boolean; error?: string }) => void; timer: NodeJS.Timeout } | null
   selection: ZcodeModelSelection | null
+  observedModel?: string
   appliedThinking: ThinkingLevel | undefined
   currentModelLabel: () => string | undefined
   resetContextTurnState: () => void

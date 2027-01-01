@@ -110,6 +110,9 @@ const SOURCE_PRIORITY: Record<ContextWindowSource, number> = {
   provider: 3
 }
 
+/** 具备显式压缩事件的后端：绝不按单次用量波动猜测隐式压缩，防止合法步数变化误计假压缩 */
+const EXPLICIT_COMPACT_BACKENDS = new Set(['zcode', 'claude', 'codex', 'pi', 'opencode', 'workbuddy'])
+
 /** 归一模型名：去 provider/ 前缀与尾部思考档位后缀（-xhigh / (High) 等）以便查窗口表 */
 export function normalizeModelKey(model?: string): string {
   if (!model || typeof model !== 'string') return ''
@@ -144,7 +147,10 @@ export function inferModelContextWindow(
       return { maxTokens: 1_000_000, source: 'inferred' }
     }
 
-    // Anthropic Claude 族（默认 200k；显式 [1m] 已在上方命中）
+    // Anthropic Claude 族（5 代默认 1M，4 代及以下默认 200k；显式 [1m] 已在上方命中）
+    if (/^claude-(?:fable|opus|sonnet|mythos)-5(?:$|[.-])/.test(key)) {
+      return { maxTokens: 1_000_000, source: 'inferred' }
+    }
     if (/^claude-/.test(key)) {
       return { maxTokens: 200_000, source: 'inferred' }
     }
@@ -168,8 +174,10 @@ export function inferModelContextWindow(
 
     // Kimi / Qwen / MiniMax / 腾讯混元常见模型
     if (/^kimi-k[23]/.test(key)) return { maxTokens: 256_000, source: 'inferred' }
+    if (/^qwen3\.[5-9]/.test(key)) return { maxTokens: 1_000_000, source: 'inferred' }
     if (/^qwen3/.test(key)) return { maxTokens: 262_144, source: 'inferred' }
-    if (/^qwen/.test(key)) return { maxTokens: 128_000, source: 'inferred' }
+    if (/^qwen(?:2|-|$)/.test(key)) return { maxTokens: 128_000, source: 'inferred' }
+    if (/^minimax-m[34]/.test(key)) return { maxTokens: 1_000_000, source: 'inferred' }
     if (/^minimax-m2/.test(key)) return { maxTokens: 200_000, source: 'inferred' }
     if (/^hy4/.test(key)) return { maxTokens: 200_000, source: 'inferred' }
     if (/^hy3/.test(key)) return { maxTokens: 192_000, source: 'inferred' }
@@ -295,13 +303,16 @@ export function mergeContextUsage(
     lastCompactedAt = patch.lastCompactedAt ?? now
   } else if (
     prev
+    && !modelChanged
+    && patch.aggregateFallback !== true
+    && (!opts?.backend || !EXPLICIT_COMPACT_BACKENDS.has(opts.backend))
     && prev.usedTokens >= 30_000
     && patch.usedTokens !== undefined
     && nextUsed > 0
     && nextUsed <= prev.usedTokens * 0.55
     && (!lastCompactedAt || now - lastCompactedAt > 10_000)
   ) {
-    // 隐式压缩检测（如 Antigravity / DSH 等未单独发 compact 帧的后端）
+    // 隐式压缩检测（仅限无显式压缩帧的后端，且排除模型切换与聚合兜底）
     compactions += 1
     lastCompactedAt = now
   }

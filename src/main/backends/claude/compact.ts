@@ -1,7 +1,7 @@
 import type { ContextUsagePatch } from '../../../shared/types'
-import { isJsonObject, jsonObject, jsonString, resolveBackendCwd, runCliJsonl } from '../cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl } from '../cli-common'
 import { resolveCli } from '../cli-locator'
-import { anthropicContextUsage, modelContextWindow } from './usage'
+import { anthropicContextUsage, MODEL_WINDOW_SUFFIX, modelContextWindow } from './usage'
 
 /** Claude Code 原生压缩的硬超时：120s 无结果即干净 kill 进程并按失败回执 */
 const CLAUDE_COMPACT_TIMEOUT_MS = 120_000
@@ -26,6 +26,7 @@ export async function runClaudeCompact(opts: {
   const compactModel = opts.model?.trim() || ''
   let activeModel = compactModel
   let sawAssistantUsage = false
+  let lastAssistantContext: ReturnType<typeof anthropicContextUsage> = null
   let sawResult = false
   let compacted = false
   let compactFailed = false
@@ -72,24 +73,42 @@ export async function runClaudeCompact(opts: {
         if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
         const message = jsonObject(j.message)
         const msgModel = jsonString(message.model).trim()
-        if (msgModel) activeModel = msgModel
+        if (msgModel && !(MODEL_WINDOW_SUFFIX.test(activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
+          activeModel = msgModel
+        }
         const usage = anthropicContextUsage(message.usage)
         if (usage) {
           sawAssistantUsage = true
-          report({ ...usage, ...(msgModel ? { model: msgModel } : {}) })
+          lastAssistantContext = usage
+          report({ ...usage, ...(activeModel ? { model: activeModel } : {}) })
         }
         return
       }
       if (j.type === 'result') {
         sawResult = true
+        const rawUsage = jsonObject(j.usage)
+        const compactNumTurns = jsonNumber(j.num_turns)
+        if (sawAssistantUsage && lastAssistantContext && lastAssistantContext.outputTokens === 0) {
+          const resultOutput = jsonNumber(rawUsage.output_tokens)
+          if (resultOutput !== undefined && resultOutput > 0) {
+            report({
+              inputTokens: lastAssistantContext.inputTokens,
+              cacheReadTokens: lastAssistantContext.cacheReadTokens,
+              cacheWriteTokens: lastAssistantContext.cacheWriteTokens,
+              outputTokens: resultOutput,
+              usedTokens: lastAssistantContext.inputTokens + resultOutput,
+              ...(activeModel ? { model: activeModel } : {})
+            })
+          }
+        }
         const window = modelContextWindow(j.modelUsage, activeModel)
         if (window) {
           if (!activeModel && window.model) activeModel = window.model
           report({ maxTokens: window.maxTokens, maxTokensSource: 'provider', ...(window.model ? { model: window.model } : {}) })
         }
-        if (!sawAssistantUsage) {
+        if (!sawAssistantUsage && (compactNumTurns === undefined || compactNumTurns <= 1)) {
           const fallback = anthropicContextUsage(j.usage)
-          if (fallback) report(fallback)
+          if (fallback) report({ ...fallback, aggregateFallback: true, ...(activeModel ? { model: activeModel } : {}) })
         }
         if (j.is_error && !turnError) turnError = jsonString(j.result).trim() || 'claude /compact 失败'
       }

@@ -117,7 +117,7 @@ export function attachZcodeMessageHandler(ctx: ZcodeTurnContext): () => void {
         turn.emit({ kind: 'status', text: `⚠ ${error}` })
         context.wakeCompactWaiter({ ok: false, error })
       }
-      // state.updated 的 patch.contextUsage 是实时占用主通道
+      // 兼容 state.updated 的 patch.contextUsage 快照
       if (patch.contextUsage !== undefined) {
         const parsed = parseZcodeContextUsage(patch.contextUsage, context.currentModelLabel())
         if (parsed) context.reportContextUsage(compacted ? { ...parsed, compactEvent: true } : parsed)

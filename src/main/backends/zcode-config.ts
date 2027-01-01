@@ -469,7 +469,7 @@ function isWildcardModelMatch(pattern: string): boolean {
 /** 模型匹配正则（大小写不敏感；坏正则当作不匹配，绝不让目录内容炸掉整条链路） */
 function matchesModelPattern(pattern: string, modelId: string): boolean {
   if (!pattern) return false
-  try { return new RegExp(pattern, 'i').test(modelId) } catch { return false }
+  try { return new RegExp(`^(?:${pattern})$`, 'i').test(modelId) } catch { return false }
 }
 
 /** 规则 config.properties.contextWindow（正整数 token 数） */

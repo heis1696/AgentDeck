@@ -8,7 +8,7 @@ import {
   zcodeBackgroundHasProgress
 } from '../zcode-background'
 import { compactToolArgs, zcodeRecord, zcodeString } from '../zcode-protocol'
-import { parseZcodeContextUsage } from './usage'
+import { parseZcodeContextUsage, parseZcodeModelCompleteContextUsage } from './usage'
 import type { ZcodeTurnContext } from './types'
 
 const asString = zcodeString
@@ -52,11 +52,20 @@ export function handleZcodeSessionEvent(
     monitor.noteTurnActivity(type === 'tool.updated' ? 'tool-phase' : 'attributed-message', type)
     turn.channel()?.onTurnActivity?.(type)
   }
-  // 实时上下文占用：任一 session/event 载荷带 contextUsage 即解析上报
-  if (payload.contextUsage !== undefined && !stale) {
-    const parsed = parseZcodeContextUsage(payload.contextUsage, context.currentModelLabel())
-    if (parsed) context.reportContextUsage(parsed)
+  let usage: ReturnType<typeof parseZcodeModelCompleteContextUsage> = null
+  if (type === 'session.updated' && !stale && !abandoning) {
+    const modelId = asString(payload.modelId).trim()
+    const querySource = asString(payload.querySource)
+    const sessionType = asString(payload.modelRequestSessionType)
+    if (modelId && (!querySource || querySource === 'main_turn') && (!sessionType || sessionType === 'main') && payload.stopReason !== 'tool_internal') {
+      context.observedModel = modelId
+    }
+    usage = parseZcodeModelCompleteContextUsage(payload, context.currentModelLabel())
   }
+  if (!usage && payload.contextUsage !== undefined && !stale) {
+    usage = parseZcodeContextUsage(payload.contextUsage, context.currentModelLabel())
+  }
+  if (usage) context.reportContextUsage(usage)
   // 服务端时间线压缩标记（context_compaction）：显式记一次压缩
   if (type === 'timeline' && asString(payload.timelineType) === 'context_compaction') {
     context.emitCompactEvent()

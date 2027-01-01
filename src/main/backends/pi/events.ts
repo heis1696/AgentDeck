@@ -194,7 +194,12 @@ export function createPiEventHandler(ctx: PiSessionContext): (event: Record<stri
       }
       recordAssistantFailure(state, message)
       const msgModel = jsonString(message.model).trim()
-      if (msgModel) ctx.scope.activeModel = msgModel
+      if (msgModel) {
+        const previousModel = ctx.scope.activeModel.split('/').at(-1)?.toLowerCase()
+        const nextModel = msgModel.split('/').at(-1)?.toLowerCase()
+        if (ctx.scope.activeModel && previousModel !== nextModel) ctx.scope.knownContextWindow = undefined
+        ctx.scope.activeModel = msgModel
+      }
 
       const u = jsonObject(message.usage)
       if (Object.keys(u).length > 0) {

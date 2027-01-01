@@ -31,7 +31,7 @@ import {
 } from './mcp-injection'
 import { prepareLegacyAcpConfig } from './dsh-acp-legacy'
 import { resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
-import { dshAutoCompactThreshold, readDshSessionSnapshotAsync, type DshSessionSnapshot } from './dsh-session-reader'
+import { createDshDiskCompactionTracker, dshAutoCompactThreshold, dshDiskDetailsPatch, dshModelLabel, readDshSessionSnapshotAsync } from './dsh-session-reader'
 import { PIPE_DRAIN_MS, watchRpcExit } from './rpc-drain'
 import { guardProcess } from '../platform/process-guard'
 
@@ -582,7 +582,10 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   // 服务端公布的会话配置项（session/new|resume 返回，config_option_update / set 响应刷新）
   let configOptions: unknown
   let sawProtocolUsage = false
+  let protocolMeta: { model?: string; window?: number } = {}
   let usageFingerprint = ''
+  let diskModel: string | undefined
+  let diskMetaFingerprint = ''
   const toolCalls = new Map<string, { title: string; edit: ReturnType<typeof parseEditMeta> }>()
   const recordActivity = () => {
     if (turn) turn.delivery = 'accepted'
@@ -648,8 +651,11 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     if (typeof used !== 'number' || typeof size !== 'number' || !(size > 0)) return
     // 占用以协议为准（不猜测压缩比率）；legacy 落盘轮询让位，profile 继续低频轮询（ACP 不推压缩事件，落盘是唯一压缩事件来源）
     sawProtocolUsage = true
+    diskMetaFingerprint = ''
     if (!isProfile) { clearInterval(ctxTimer); ctxTimer = undefined }
-    const base = { usedTokens: Math.round(used), maxTokens: Math.round(size), maxTokensSource: 'provider' as const }
+    const label = diskModel ?? dshModelLabel(findAcpConfigOption(configOptions, isDshModelOption)?.currentValue) ?? dshModelLabel(model)
+    protocolMeta = { model: label, window: Math.round(size) }
+    const base = { usedTokens: Math.round(used), maxTokens: Math.round(size), maxTokensSource: 'provider' as const, ...(label ? { model: label } : {}) }
     // 官方 0.4+ 自动压缩阈值：floor(min(W × 0.9, W − 32768))
     const patch = { ...base, ...(isProfile ? { autoCompactThresholdTokens: dshAutoCompactThreshold(Math.round(size), true) } : {}) }
     const fingerprint = JSON.stringify(patch)
@@ -803,34 +809,14 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
 
   // ── 会话上下文窗口监测：异步轮询 dsh 自己落盘的 session.jsonl.zstd ────────────
   // legacy：ACP 协议不推 usage，落盘文件是 token 计量真相源，每回合期间异步单飞轮询；profile：协议直推 usage_update
-  // （占用以协议为准）但 ACP 不推任何压缩事件——官方会话全落 ~/.dsh/sessions，落盘轮询低频专司压缩生命周期同步。
+  // （占用以协议为准），落盘轮询补充单步明细与压缩生命周期。
   let ctxTimer: NodeJS.Timeout | undefined
   let ctxFingerprint = ''
   let ctxPolling: Promise<void> | null = null
-  // 磁盘压缩生命周期跟踪（profile 专用；首次同步只立基线，协议 usage 到达前的历史压缩不补发状态）
-  const disk = { baselined: false, compactions: 0, compacting: false, error: null as string | null }
+  const trackDiskCompaction = createDshDiskCompactionTracker()
   const diskReadOpts = isProfile
     ? { sessionsRoot: process.env.AGENTDECK_DSH_SESSIONS_ROOT || path.join(os.homedir(), '.dsh', 'sessions'), nodePath: acp.node, profileMode: true }
     : { sessionsRoot, nodePath: acp.node }
-  const syncCompactionFromDisk = (snapshot: DshSessionSnapshot) => {
-    const compactions = snapshot.patch?.compactions ?? 0
-    if (!disk.baselined) {
-      // 首次只立基线（历史压缩不补发状态）；基线落在压缩进行中时，未闭合 start 计入的 1 次不算完成
-      disk.baselined = true
-      Object.assign(disk, { compactions: snapshot.compacting ? Math.max(0, compactions - 1) : compactions, compacting: snapshot.compacting, error: snapshot.lastCompactionError })
-      return
-    }
-    if (snapshot.compacting && !disk.compacting) emit({ kind: 'status', text: '✦ DSH 正在压缩会话上下文…' })
-    // 未闭合 start 也计入 compactions（读侧兼容旧行为）：进行中不算完成，等配对 end 再播报
-    if (!snapshot.compacting && compactions > disk.compactions) {
-      emit({ kind: 'status', text: '✦ DSH 已压缩会话上下文' })
-      channel()?.onContextUsage?.({ compactEvent: true, compactions })
-    }
-    if (snapshot.lastCompactionError && snapshot.lastCompactionError !== disk.error)
-      emit({ kind: 'status', text: `✦ DSH 上下文压缩失败：${snapshot.lastCompactionError}` })
-    // 进行中（compacting）时 seen 不前移：未闭合 start 的计数不能当完成
-    Object.assign(disk, { compactions: snapshot.compacting ? disk.compactions : compactions, compacting: snapshot.compacting, error: snapshot.lastCompactionError })
-  }
   const pollContextUsage = (): Promise<void> => {
     if (ctxPolling) return ctxPolling
     const current = turn
@@ -839,8 +825,21 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       try {
         const snapshot = await readDshSessionSnapshotAsync(sessionId, diskReadOpts)
         if (turn !== current || !snapshot.patch) return
-        // 协议实时占用为主：磁盘只同步新增的压缩状态与 compactions，不覆盖 usedTokens/maxTokens
-        if (sawProtocolUsage && isProfile) syncCompactionFromDisk(snapshot)
+        const label = dshModelLabel(snapshot.patch.model)
+        if (label) diskModel = label
+        // 协议实时占用为主：磁盘补报压缩事件和单步明细。
+        if (sawProtocolUsage && isProfile) {
+          const { started, completed, error } = trackDiskCompaction(snapshot)
+          if (started) emit({ kind: 'status', text: '✦ DSH 正在压缩会话上下文…' })
+          if (completed !== undefined) {
+            emit({ kind: 'status', text: '✦ DSH 已压缩会话上下文' })
+            channel()?.onContextUsage?.({ compactEvent: true, compactions: completed })
+          }
+          if (error) emit({ kind: 'status', text: `✦ DSH 上下文压缩失败：${error}` })
+          const details = dshDiskDetailsPatch(snapshot.patch, protocolMeta.model, protocolMeta.window)
+          const fp = details ? JSON.stringify(details) : ''
+          if (details && fp !== diskMetaFingerprint) { diskMetaFingerprint = fp; channel()?.onContextUsage?.(details) }
+        }
         if (sawProtocolUsage) return
         const fingerprint = JSON.stringify(snapshot.patch)
         if (fingerprint === ctxFingerprint) return

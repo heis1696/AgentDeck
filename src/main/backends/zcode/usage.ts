@@ -88,22 +88,68 @@ export function parseZcodeContextUsage(raw: unknown, model?: string): ContextUsa
   }
 }
 
+function bareModelLabel(model: unknown): string | undefined {
+  if (typeof model !== 'string') return undefined
+  const label = model.trim()
+  return label.slice(label.lastIndexOf('/') + 1).trim() || undefined
+}
+
+/** 真实 session.updated 的 model_complete 单步快照。 */
+export function parseZcodeModelCompleteContextUsage(rawPayload: unknown, model?: string): ContextUsagePatch | null {
+  const payload = zcodeRecord(rawPayload)
+  if (payload.type === 'model_request_started' || payload.type === 'model_request_completed') return null
+  const mainTurn = typeof payload.querySource === 'string' ? payload.querySource === 'main_turn' : payload.stopReason !== 'tool_internal'
+  if (!mainTurn) return null
+
+  const usage = zcodeRecord(payload.usage)
+  const inputTokens = countOf(usage.inputTokens)
+  const outputTokens = countOf(usage.outputTokens)
+  const usedTokens = inputTokens !== undefined || outputTokens !== undefined
+    ? (inputTokens ?? 0) + (outputTokens ?? 0)
+    : countOf(usage.totalTokens)
+  if (usedTokens === undefined) return null
+
+  const cache = contextCacheFields(payload.cacheHit, usedTokens)
+  const cacheReadTokens = countOf(usage.cacheReadTokens)
+  const cacheWriteTokens = countOf(usage.cacheWriteTokens)
+  const reasoningTokens = countOf(usage.reasoningTokens)
+  const maxTokens = payload.contextWindow
+  const breakdown = contextBreakdown(payload.contextUsageBreakdown)
+  const label = bareModelLabel(payload.modelId) ?? bareModelLabel(model)
+  return {
+    usedTokens,
+    ...(typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0 ? { maxTokens, maxTokensSource: 'provider' as const } : {}),
+    ...(label ? { model: label } : {}),
+    ...cache,
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(breakdown ? { breakdown } : {})
+  }
+}
+
 /** 回合终态 usage 的宽松取数（ZCode 各版本字段名不一），用于无实时推送时的兜底快照 */
 function zcodeUsageAmounts(raw: unknown): Pick<ContextUsagePatch, 'usedTokens' | 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'> | null {
   const usage = zcodeRecord(raw)
-  if (!Object.keys(usage).length) return null
+  const requestCount = usage.modelRequestCount
+  if (typeof requestCount === 'number' && Number.isFinite(requestCount) && requestCount > 1) return null
   const cache = zcodeRecord(usage.cache)
   const input = countOf(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens)
   const cacheReadTokens = countOf(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? usage.cached_input_tokens ?? cache.cacheReadTokens ?? cache.read)
   const cacheWriteTokens = countOf(usage.cacheWriteTokens ?? usage.cache_creation_input_tokens ?? cache.cacheWriteTokens ?? cache.write)
   const outputTokens = countOf(usage.outputTokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.completion_tokens)
   const reasoningTokens = countOf(usage.reasoningTokens ?? usage.reasoning_tokens ?? usage.reasoning_output_tokens)
-  const totalInput = input !== undefined ? input + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) : undefined
   const reportedTotal = countOf(usage.totalTokens ?? usage.total_tokens)
-  // 实测 ZCode 终态 usage 的 inputTokens 不含 cacheRead、totalTokens 只是 input+output 的计费口径；
-  // 上下文占用必须把缓存读/写的输入算进去（与共享契约 inputTokens=总输入的语义一致）。
-  const contextTotal = totalInput !== undefined || outputTokens !== undefined ? (totalInput ?? 0) + (outputTokens ?? 0) : undefined
-  const usedTokens = contextTotal ?? reportedTotal
+  const cacheTotal = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+  let totalInput = input
+  // ZCode inputTokens 默认已含缓存。仅当总数明确证明缓存单列时才追加。
+  if (input !== undefined && reportedTotal !== undefined && cacheTotal > 0) {
+    const inputAndOutput = input + (outputTokens ?? 0)
+    if (inputAndOutput + cacheTotal === reportedTotal && inputAndOutput !== reportedTotal) totalInput = input + cacheTotal
+  }
+  const usedTokens = totalInput !== undefined || outputTokens !== undefined ? (totalInput ?? 0) + (outputTokens ?? 0) : reportedTotal
   if (usedTokens === undefined) return null
   return {
     usedTokens,
@@ -129,11 +175,8 @@ export function createZcodeContextState(opts: {
     compactWaiter: null,
     selection: null,
     appliedThinking: opts.initialThinking,
-    /** 当前生效模型名（选择成功前退回 start 入参），用于目录窗口查询与快照标注 */
-    currentModelLabel: (): string | undefined => {
-      const raw = (state.selection?.modelId ?? opts.model ?? '').trim()
-      return raw ? raw.slice(raw.lastIndexOf('/') + 1) : undefined
-    },
+    /** 当前生效模型名，用于目录窗口查询与快照标注 */
+    currentModelLabel: () => bareModelLabel(state.selection?.modelId ?? state.observedModel ?? opts.model),
     /** 回合开口复位监测状态：兜底按"本回合无直报"判断，不跨回合锁死 */
     resetContextTurnState: () => {
       state.sawProviderContextUsage = false

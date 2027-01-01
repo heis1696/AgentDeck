@@ -48,15 +48,30 @@ async function bundleModule(entry, name) {
 
 const zcodeConfig = await bundleModule('zcode-config.ts', 'smoke-context-zcode-config.cjs')
 const zcode = await bundleModule('zcode.ts', 'smoke-context-zcode.cjs')
+const zcodeUsage = await bundleModule('zcode/usage.ts', 'smoke-context-zcode-usage.cjs')
 const codexReader = await bundleModule('codex-session-reader.ts', 'smoke-context-codex-reader.cjs')
 const codex = await bundleModule('codex.ts', 'smoke-context-codex.cjs')
 const dshReader = await bundleModule('dsh-session-reader.ts', 'smoke-context-dsh-reader.cjs')
 const dshAcp = await bundleModule('dsh-acp.ts', 'smoke-context-dsh-acp.cjs')
+const { mergeContextUsage } = await bundleModule('../../shared/context-usage.ts', 'smoke-context-shared.cjs')
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. ZCode
 // ═══════════════════════════════════════════════════════════════════════════
 console.log('[1] ZCode：parseZcodeContextUsage 纯函数 + provider 目录窗口')
+
+// ZCode 4.2.0 捕获的用量与帧结构，分项用六条脱敏样例。
+const zcodeSingleUsage = { inputTokens: 18732, cacheReadTokens: 15936, cacheWriteTokens: 0, outputTokens: 38, totalTokens: 18770 }
+const zcodeTurnUsage = { modelRequestCount: 14, inputTokens: 1036557, cacheReadTokens: 1022784, outputTokens: 9422, totalTokens: 1045979 }
+const zcodeModelComplete = {
+  querySource: 'main_turn',
+  stopReason: 'end_turn',
+  contextWindow: 1000000,
+  usage: zcodeSingleUsage,
+  cacheHit: { inputTokens: 18732, cacheReadTokens: 15936, cacheWriteTokens: 0, latestHitRate: 15936 / 18732 },
+  contextUsageBreakdown: ['system_prompt', 'messages', 'tools', 'skills', 'tool_results', 'attachments']
+    .map((source, i) => ({ source, chars: 100 + i }))
+}
 
 {
   const flat = zcode.parseZcodeContextUsage(
@@ -97,6 +112,25 @@ console.log('[1] ZCode：parseZcodeContextUsage 纯函数 + provider 目录窗�
 }
 
 {
+  const parse = zcodeUsage.parseZcodeModelCompleteContextUsage
+  const parsed = parse({ ...zcodeModelComplete, modelId: 'provider/GLM-5.3-Flash' }, 'fallback/GLM-5.3')
+  assert(parsed?.usedTokens === 18770 && parsed?.inputTokens === 18732 && parsed?.outputTokens === 38, 'model_complete：inputTokens 已含缓存，单步占用 18770')
+  assert(parsed?.cacheReadTokens === 15936 && parsed?.cacheWriteTokens === 0 && Math.abs(parsed?.cacheHitRate - 0.8507) < 0.0001, 'model_complete：缓存读写与 latestHitRate')
+  assert(parsed?.model === 'GLM-5.3-Flash' && parsed?.maxTokens === 1000000 && parsed?.maxTokensSource === 'provider' && parsed?.breakdown?.length === 6, 'model_complete：直报模型、1M 窗口和六个分项')
+  assert(parse({ ...zcodeModelComplete, querySource: 'side_chat' }) === null, 'model_complete：忽略 side_chat')
+  assert(parse({ ...zcodeModelComplete, querySource: undefined, stopReason: 'tool_internal' }) === null, 'model_complete：缺少 querySource 时忽略 tool_internal')
+  assert(parse({ ...zcodeModelComplete, type: 'model_request_started' }) === null && parse({ ...zcodeModelComplete, type: 'model_request_completed' }) === null, 'model_complete：忽略网络过程帧')
+
+  const cacheOnly = parse({
+    usage: { totalTokens: 123, cacheReadTokens: 0, reasoningTokens: 0 },
+    cacheHit: { inputTokens: 999, cacheReadTokens: 80, cacheWriteTokens: 20, latestHitRate: 1.1 },
+    contextWindow: 100.5
+  }, 'provider/GLM-5.3')
+  assert(cacheOnly?.usedTokens === 123 && cacheOnly?.inputTokens === 123 && cacheOnly?.model === 'GLM-5.3', 'model_complete：totalTokens 兜底，cacheHit 补充的输入限制在占用内')
+  assert(cacheOnly?.cacheReadTokens === 0 && cacheOnly?.cacheWriteTokens === 20 && cacheOnly?.reasoningTokens === undefined && cacheOnly?.cacheHitRate === undefined && cacheOnly?.maxTokens === undefined, 'model_complete：保留 usage 字段，只接收正窗口整数、有效命中率和非零推理 token')
+}
+
+{
   // 隔离的 ~/.zcode 与内置 provider 目录（revision 抬高，绝对压过本机运行时槽位）
   const zcodeRoot = path.join(tmp, 'zcode')
   const bundleDir = path.join(zcodeRoot, 'resources', 'glm')
@@ -109,6 +143,7 @@ console.log('[1] ZCode：parseZcodeContextUsage 纯函数 + provider 目录窗�
   assert(zcodeConfig.resolveZcodeModelContextWindow('glm-4.5', bundlePath) === 131072, '目录窗口：具体正则命中 glm-4.5 = 131072')
   assert(zcodeConfig.resolveZcodeModelContextWindow('unknown-model-xyz', bundlePath) === 200000, '目录窗口：无具体命中回落到 .* 通配')
   assert(zcodeConfig.resolveZcodeModelContextWindow('', bundlePath) === undefined, '目录窗口：空模型名返回 undefined')
+  assert(zcodeConfig.resolveZcodeModelContextWindow('GLM-5.3-Flash', bundlePath) === 1000000, 'rev 28 目录窗口：GLM-5.3-Flash = 1M')
 
   // 临时 HOME：vendor 出 cli config / v2 注册表，避免污染本机真实 ZCode 登录态
   const prevHome = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }
@@ -129,6 +164,17 @@ console.log('[1] ZCode：parseZcodeContextUsage 纯函数 + provider 目录窗�
   process.env.USERPROFILE = tmpHome
   process.env.HOME = tmpHome
 
+  const rev53Dir = path.join(tmp, 'zcode-rev53')
+  fs.mkdirSync(path.join(rev53Dir, 'provider'), { recursive: true })
+  const rev53Bundle = path.join(rev53Dir, 'zcode.cjs')
+  const modelRules = [
+    ['.*', 200000], ['.*glm-5\\.3.*', 1000000], ['.*glm-5\\.3', 500000], ['.*glm-5\\.4.*', 500000], ['.*glm-4\\.5', 131072]
+  ].map(([modelMatch, contextWindow]) => ({ modelMatch, config: { properties: { contextWindow } } }))
+  fs.writeFileSync(path.join(rev53Dir, 'provider', 'zcode-builtin.json'), JSON.stringify({ revision: 53, config: { modelConfigRules: { modelRules } } }))
+  for (const [model, expected] of [['GLM-5.3-Flash', 1000000], ['GLM-5.3', 500000], ['GLM-5.4', 500000], ['glm-4.5', 131072], ['unknown-model-xyz', 200000]]) {
+    assert(zcodeConfig.resolveZcodeModelContextWindow(model, rev53Bundle) === expected, `rev 53 目录窗口：${model} = ${expected}`)
+  }
+
   const setModelLog = path.join(tmp, 'zcode-setmodel.log')
   const opLog = path.join(tmp, 'zcode-ops.log')
   fs.writeFileSync(bundlePath, `
@@ -138,6 +184,9 @@ let compactCount = 0
 let sendCount = 0
 let buf = ''
 const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+const modelComplete = ${JSON.stringify(zcodeModelComplete)}
+const multiStep = ${JSON.stringify(zcodeTurnUsage)}
+const sessionEvent = (type, payload) => write({ method: 'session/event', params: { type, payload, turnId: 'captured-' + sendCount } })
 const logOp = (name) => { try { fs.appendFileSync(process.env.FAKE_ZCODE_LOG, name + '\\n') } catch {} }
 const ctxUpdate = (used, extra) => write({
   method: 'state.updated',
@@ -183,11 +232,24 @@ function handle(m) {
       logOp('session/send')
       write({ id: m.id, result: {} })
       sendCount++
+      if (scenario === 'captured') {
+        if (sendCount === 1) {
+          const modelRequest = { querySource: 'main_turn', modelRequestSessionType: 'main', modelId: 'fake-provider/GLM-5.3-Flash' }
+          sessionEvent('session.updated', { ...modelRequest, type: 'model_request_started' })
+          sessionEvent('session.updated', { ...modelRequest, type: 'model_request_completed', usage: modelComplete.usage })
+          sessionEvent('session.updated', { ...modelRequest, type: 'model_request_completed', modelRequestSessionType: 'subagent', modelId: 'fake-provider/subagent' })
+          sessionEvent('session.updated', { ...modelComplete, querySource: 'side_chat', modelId: 'fake-provider/side-model' })
+          sessionEvent('session.updated', { ...modelComplete, querySource: undefined, stopReason: 'tool_internal' })
+          sessionEvent('session.updated', modelComplete)
+        }
+        sessionEvent('turn.completed', { response: 'captured-reply', usage: multiStep })
+        break
+      }
       if (sendCount === 1) {
         ctxUpdate(45000)
         timelineCompact()
         setTimeout(terminal, 30)
-      } else {
+      } else if (sendCount === 2) {
         write({
           method: 'session/event',
           params: {
@@ -195,6 +257,8 @@ function handle(m) {
             payload: { response: 'fallback-reply', usage: { inputTokens: 1000, outputTokens: 50, totalTokens: 1050 } }
           }
         })
+      } else {
+        sessionEvent('turn.completed', { response: 'single-step-reply', usage: { ...modelComplete.usage, modelRequestCount: 1 } })
       }
       break
     case 'session/compact':
@@ -317,6 +381,12 @@ process.stdin.on('data', (chunk) => {
   assert(fallback?.usedTokens === 1050 && fallback?.maxTokens === 1000000, '无实时推送的回合用终态 usage + 目录窗口兜底（catalog）')
   assert(fallback?.model === 'GLM-5.3', '兜底快照带当前模型名')
 
+  const singleStepDone = waitTurnEnd()
+  await session.send('单步缓存 usage')
+  const singleStep = await Promise.race([singleStepDone, wait(8000).then(() => ({ ok: false }))])
+  const cachedFallback = contextEvents.filter((p) => p.maxTokensSource === 'catalog').pop()
+  assert(singleStep.ok === true && cachedFallback?.usedTokens === 18770 && cachedFallback?.inputTokens === 18732 && cachedFallback?.cacheReadTokens === 15936, '单步 turn.completed 兜底：输入已含缓存，只计 18770')
+
   const firstCompact = await session.compact('压缩一下')
   assert(firstCompact.ok === true, '活会话 session.compact() 成功')
   assert(firstCompact.contextUsage?.usedTokens === 12000, 'session.compact() 回执带最新上下文（12000）')
@@ -357,6 +427,40 @@ process.stdin.on('data', (chunk) => {
   await session.close()
   const liveOps = fs.readFileSync(opLog, 'utf8').trim().split('\n')
   assert(liveOps.includes('session/compact'), '活会话确实发出 session/compact')
+
+  console.log('[2.5] ZCode：捕获的 session.updated 主通道与多步终态')
+  process.env.FAKE_ZCODE_CTX_SCENARIO = 'captured'
+  fs.writeFileSync(setModelLog, '')
+  const capturedEvents = []
+  const capturedDone = waitTurnEnd()
+  const capturedSession = await backend.start({
+    prompt: 'captured main turn', workdir: tmp, mode: 'yolo',
+    events: {
+      onEvent: () => {},
+      onContextUsage: (patch) => capturedEvents.push(patch),
+      onTurnEnd: (result) => {
+        capturedEvents.push({ turnEnd: true })
+        pendingTurnEnd?.(result)
+        pendingTurnEnd = null
+      }
+    }
+  })
+  const capturedResult = await Promise.race([capturedDone, wait(8000).then(() => ({ ok: false }))])
+  const [captured, endMark] = capturedEvents
+  assert(capturedResult.ok === true && endMark?.turnEnd === true && capturedEvents.length === 2, '只上报一条 model_complete 快照，先于回合终态上报')
+  assert(captured?.usedTokens === 18770 && captured?.inputTokens === 18732 && captured?.cacheReadTokens === 15936 && captured?.outputTokens === 38, '活会话单步 token 快照与捕获数据一致')
+  assert(captured?.breakdown?.length === 6 && captured?.maxTokens === 1000000 && captured?.maxTokensSource === 'provider' && Math.abs(captured?.cacheHitRate - 0.8507) < 0.0001, '活会话带六项分解、provider 窗口和缓存命中率')
+  assert(captured?.model === 'GLM-5.3-Flash' && fs.readFileSync(setModelLog, 'utf8') === '', '默认模型从主回合 model_request_completed 取名，忽略旁路模型')
+  const multiStepDone = waitTurnEnd()
+  await capturedSession.send('只发送多步累计终态')
+  const multiStepResult = await Promise.race([multiStepDone, wait(8000).then(() => ({ ok: false }))])
+  assert(multiStepResult.ok === true && capturedEvents.length === 3 && capturedEvents.at(-1)?.turnEnd === true, '14 步累计终态在没有实时帧时也不发占用补丁')
+  await capturedSession.close()
+
+  const exclusivePatches = []
+  const fallbackState = zcodeUsage.createZcodeContextState({ bundle: bundlePath, getChannel: () => ({ onContextUsage: (p) => exclusivePatches.push(p) }) })
+  fallbackState.maybeEmitUsageFallback({ inputTokens: 10, cacheReadTokens: 7, cacheWriteTokens: 3, outputTokens: 2, totalTokens: 22 })
+  assert(exclusivePatches[0]?.usedTokens === 22 && exclusivePatches[0]?.inputTokens === 20, '终态总数证明缓存单列时追加读写 token')
 
   console.log('[3] ZCode：离线 backend.compactSession()（resume → setModel → subscribe → compact）')
   fs.writeFileSync(opLog, '')
@@ -478,6 +582,20 @@ console.log('[4] Codex：落盘解析 + 增量读取 + 轮询上报')
   const thirdRead = codexReader.readCodexContextUsage(readerSid)
   assert(thirdRead.patch?.usedTokens === 5000, '追加行后增量读取到 5000')
   assert(codexReader.readCodexContextUsage('no-such-session').patch === null, '文件缺失安全返回 { patch: null }')
+
+  // Codex 0.180.0 捕获的 token_usage_record 结构，使用样例 token 数。
+  const usageRecord = (info) => JSON.stringify({ type: 'token_usage_record', payload: { info } })
+  const turnUsage = { input_tokens: 6200, output_tokens: 300, cached_input_tokens: 4100, total_tokens: 6500 }
+  const threadUsage = { input_tokens: 16200, output_tokens: 800, total_tokens: 17000 }
+  const turnRecord = usageRecord({ turn_token_usage: turnUsage, thread_token_usage: threadUsage, model_context_window: 400000 })
+  fs.appendFileSync(readerFile, `${turnRecord}\n`)
+  const turnRecordRead = codexReader.readCodexContextUsage(readerSid).patch
+  assert(turnRecordRead?.usedTokens === 6500 && turnRecordRead?.cacheReadTokens === 4100 && turnRecordRead?.maxTokens === 400000, '捕获的 turn_token_usage 写入最新单步占用')
+  const threadOnly = usageRecord({ thread_token_usage: threadUsage })
+  fs.appendFileSync(readerFile, `${threadOnly}\n`)
+  assert(codexReader.readCodexContextUsage(readerSid).patch?.usedTokens === 6500 && codexReader.parseCodexSessionLines([threadOnly]) === null, '仅 thread_token_usage 时保留前序占用，空历史时不生成快照')
+  const lastAndTurn = usageRecord({ last_token_usage: { total_tokens: 500 }, turn_token_usage: turnUsage })
+  assert(codexReader.parseCodexSessionLines([lastAndTurn])?.usedTokens === 500, '两种单步字段并存时兼容 last_token_usage 优先')
 
   // fake codex CLI：thread.started → 写会话文件 → 延迟 append 新 token_count → turn.completed
   const cliDir = path.join(tmp, 'codex-bin')
@@ -620,6 +738,30 @@ let acpRoot = path.join(tmp, 'dsh-acp-sessions')
   fs.mkdirSync(directDir, { recursive: true })
   fs.writeFileSync(path.join(directDir, 'session.jsonl.zstd'), zstdCompressSync(Buffer.from(text, 'utf8')))
   assert(dshReader.findDshSessionFile(directSid, dshRoot) === path.join(directDir, 'session.jsonl.zstd'), '兼容 <root>/<id>/session.jsonl.zstd 直落布局')
+
+  // DSH 0.4 捕获的 v4 文件名及 assistant/message 结构，使用样例 token 数。
+  const v4Text = `${JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 1200, cacheReadTokens: 800, cacheWriteTokens: 200, outputTokens: 300, totalTokens: 2500 } } })}\n`
+  const v4Payload = zstdCompressSync(Buffer.from(v4Text, 'utf8'))
+  const v4File = path.join(projectDir, 'session.v4.jsonl.zstd')
+  fs.writeFileSync(v4File, v4Payload)
+  fs.writeFileSync(path.join(projectDir, 'session.v3.jsonl.zstd'), v4Payload)
+  const sameVersion = path.join(projectDir, 'session.v04.jsonl.zstd')
+  fs.writeFileSync(sameVersion, v4Payload)
+  const older = new Date('2026-12-01T00:00:00Z')
+  fs.utimesSync(sameVersion, older, older)
+  const newer = new Date('2026-12-02T00:00:00Z')
+  fs.utimesSync(v4File, newer, newer)
+  assert(dshReader.findDshSessionFile(sid, dshRoot) === v4File, '项目会话目录识别 v4，版本优先于旧文件 mtime；同版本取较新 mtime')
+  const v4Parsed = dshReader.readDshSessionSnapshot(sid, { sessionsRoot: dshRoot }).patch
+  assert(v4Parsed?.usedTokens === 2500 && v4Parsed?.inputTokens === 2200 && v4Parsed?.cacheWriteTokens === 200, 'v4 文件的 cacheWriteTokens 计入总输入与上下文占用')
+  fs.utimesSync(sameVersion, new Date(), new Date())
+  assert(dshReader.findDshSessionFile(sid, dshRoot) === sameVersion, '命中缓存目录后仍重新比较同版本 mtime')
+  const directV4 = path.join(directDir, 'session.v4.jsonl.zstd')
+  const directV10 = path.join(directDir, 'session.v10.jsonl.zstd')
+  fs.writeFileSync(directV4, v4Payload)
+  assert(dshReader.findDshSessionFile(directSid, dshRoot) === directV4, '直接会话目录从旧文件切换到 v4')
+  fs.writeFileSync(directV10, v4Payload)
+  assert(dshReader.findDshSessionFile(directSid, dshRoot) === directV10, '文件版本按数值排序，v10 优先于 v4')
 
   // ── 0.4.x 官方阈值公式与压缩记录精确配对 ──
   console.log('[5.5] DSH：0.4.x profileMode 阈值 + compaction start/end 精确配对')
@@ -771,12 +913,12 @@ const writeRecords = (records, append) => {
   fs.mkdirSync(dir, { recursive: true })
   const text = records.map((r) => JSON.stringify(r)).join('\\n') + '\\n'
   const payload = zlib.zstdCompressSync(Buffer.from(text, 'utf8'))
-  if (append) fs.appendFileSync(path.join(dir, 'session.jsonl.zstd'), payload)
-  else fs.writeFileSync(path.join(dir, 'session.jsonl.zstd'), payload)
+  if (append) fs.appendFileSync(path.join(dir, 'session.v4.jsonl.zstd'), payload)
+  else fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), payload)
 }
 const baseRecords = () => [
   { type: 'request/context', data: { model: 'deepseek-v4-pro', contextWindow: 500000 } },
-  { type: 'assistant/message', data: { usage: { inputTokens: 900, cacheReadTokens: 100, outputTokens: 50 } } }
+  { type: 'assistant/message', data: { usage: { inputTokens: 900, cacheReadTokens: 100, cacheWriteTokens: 200, outputTokens: 50, reasoningTokens: 20, totalTokens: 1250 } } }
 ]
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
@@ -789,7 +931,9 @@ process.stdin.on('data', (chunk) => {
     let m
     try { m = JSON.parse(line) } catch { continue }
     if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: true, close: true } } } })
-    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'acp-profile-1' } })
+    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: {
+      sessionId: 'acp-profile-1', configOptions: [{ id: 'model', currentValue: JSON.stringify(['deepseek-official', 'deepseek-v4-flash']) }]
+    } })
     else if (m.method === 'session/prompt') {
       const text = (m.params.prompt ?? []).map((b) => b.text).join('')
       // 协议直推 usage_update（占用主通道）；ACP 不推任何压缩事件，压缩只写落盘
@@ -835,12 +979,31 @@ process.stdin.on('data', (chunk) => {
   assert(profileStatuses.includes('✦ DSH 已压缩会话上下文'), 'usage_update 后磁盘轮询仍捕获压缩完成状态')
   assert(profileCtx.some((p) => p.compactEvent === true && p.compactions === 1), '压缩完成上报 compactEvent + compactions')
   assert(profileCtx.every((p) => p.usedTokens === undefined || p.usedTokens === 1234), '磁盘轮询不覆盖协议实时 usedTokens')
+  const protocolIndex = profileCtx.findIndex((p) => p.usedTokens === 1234)
+  const diskDetails = profileCtx.filter((p) => p.inputTokens !== undefined)
+  const [diskDetail] = diskDetails
+  assert(profileCtx[protocolIndex]?.model === 'deepseek-v4-flash', '首条 usage_update 取 session/new 的 JSON 路由模型名')
+  assert(diskDetails.length === 1 && profileCtx.indexOf(diskDetail) > protocolIndex, 'usage_update 后只补报一次相同的磁盘明细')
+  assert(diskDetail?.model === 'deepseek-v4-pro' && diskDetail?.inputTokens === 1200 && diskDetail?.cacheReadTokens === 100 && diskDetail?.cacheWriteTokens === 200 && diskDetail?.outputTokens === 50 && diskDetail?.reasoningTokens === 20, '磁盘明细附最新 request/context 模型名与单步 token')
+  assert(diskDetail && !('usedTokens' in diskDetail) && !('compactions' in diskDetail), '磁盘明细省略协议占用与压缩计数')
+  const firstMerged = profileCtx.slice(protocolIndex).reduce((usage, patch) => mergeContextUsage(usage, patch, { backend: 'dsh' }), undefined)
+  assert(firstMerged?.usedTokens === 1234 && firstMerged?.maxTokens === 500000 && firstMerged?.maxTokensSource === 'provider' && firstMerged?.autoCompactThresholdTokens === 450000 && firstMerged?.model === 'deepseek-v4-pro', '磁盘模型名与配置模型名不同时仍保留协议窗口与 0.4.x 阈值')
   // 第二回合：失败压缩（end 带 error）→ 失败状态行，且不计成功压缩
+  const profileSecondStart = profileCtx.length
   const failEnd = await profileSession.send('FAIL_COMPACT').then(() => null, (e) => e)
   assert(failEnd === null, 'profile 第二回合正常收尾')
   assert(profileStatuses.includes('✦ DSH 上下文压缩失败：mock disk compaction exploded'), '磁盘捕获压缩失败并发状态行')
   const doneCount = profileStatuses.filter((t) => t === '✦ DSH 已压缩会话上下文').length
   assert(doneCount === 1, '失败压缩不计入完成状态（仍只播报过 1 次完成）')
+  const secondPatches = profileCtx.slice(profileSecondStart)
+  const secondProtocol = secondPatches.findIndex((p) => p.usedTokens === 1234 && p.model === 'deepseek-v4-pro')
+  assert(secondProtocol >= 0, '后续协议快照优先使用已观察到的磁盘模型')
+  const secondDiskDetail = secondPatches.find((p) => p.inputTokens === 1200)
+  assert(secondPatches.indexOf(secondDiskDetail) > secondProtocol, '新 usage_update 后重新补报相同单步明细')
+  assert(secondDiskDetail && !('usedTokens' in secondDiskDetail) && !('maxTokens' in secondDiskDetail) && !('compactions' in secondDiskDetail), '同模型纯磁盘明细省略协议占用、窗口和压缩计数')
+  assert(secondPatches.every((p) => p.usedTokens === undefined || p.usedTokens === 1234), '补发磁盘明细时协议占用仍为 1234')
+  const merged = secondPatches.slice(Math.max(0, secondProtocol)).reduce((usage, patch) => mergeContextUsage(usage, patch), undefined)
+  assert(merged?.usedTokens === 1234 && merged?.maxTokens === 500000 && merged?.inputTokens === 1200 && Math.abs(merged?.cacheHitRate - 100 / 1200) < 1e-6, '同模型的协议快照叠加磁盘明细后保留窗口并计算缓存命中率')
   await profileSession.close()
   delete process.env.AGENTDECK_DSH_CTX_POLL_MS
 }

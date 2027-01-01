@@ -30,23 +30,34 @@ export function anthropicContextUsage(rawUsage: unknown): {
   return { usedTokens, inputTokens: totalInput, cacheReadTokens, cacheWriteTokens, outputTokens }
 }
 
-/**
- * 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
- * 优先精确命中当前活跃模型（大小写不敏感），否则取首条含正整数 contextWindow 的条目。
- * 返回真实 provider 上报的窗口上限；无命中返回 null（交给上层推断/目录兜底）。
- */
+/** 窗口后缀（如 `[1m]` / `[2m]`）：init 常报带后缀的显式窗口模型名，assistant/modelUsage 可能只报裸基名 */
+export const MODEL_WINDOW_SUFFIX = /\[\d+[km]\]$/
+
+/** 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
+ * 优先级 1：大小写不敏感精确命中 activeModel；
+ * 优先级 2：剥离末尾窗口后缀（`[1m]`/`[2m]`）后大小写不敏感基名命中（`deepseek-flash` 与 `deepseek-flash[1m]` 双向）；
+ * 优先级 3：仅当 activeModel 为空或有效条目唯一时兜底首条 —— activeModel 非空且多条目均不匹配（如只剩 subagent 模型）时
+ * 返回 null，绝不把其他模型的窗口错归属给当前模型。 */
 export function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
   const wanted = activeModel.trim().toLowerCase()
-  let fallback: { maxTokens: number; model: string } | undefined
+  const wantedBase = wanted.replace(MODEL_WINDOW_SUFFIX, '')
+  const entries: { maxTokens: number; model: string }[] = []
+  let exact: { maxTokens: number; model: string } | undefined
+  let baseMatch: { maxTokens: number; model: string } | undefined
   for (const [modelId, rawEntry] of Object.entries(jsonObject(rawModelUsage))) {
     const window = jsonNumber(jsonObject(rawEntry).contextWindow)
     if (window === undefined || !Number.isFinite(window)) continue
     const maxTokens = Math.round(window)
     if (maxTokens <= 0) continue
-    if (wanted && modelId.trim().toLowerCase() === wanted) return { maxTokens, model: modelId }
-    if (!fallback) fallback = { maxTokens, model: modelId }
+    entries.push({ maxTokens, model: modelId })
+    const id = modelId.trim().toLowerCase()
+    if (wanted && id === wanted && !exact) exact = { maxTokens, model: modelId }
+    if (wanted && id.replace(MODEL_WINDOW_SUFFIX, '') === wantedBase && !baseMatch) baseMatch = { maxTokens, model: modelId }
   }
-  return fallback ?? null
+  if (exact) return exact
+  if (baseMatch) return baseMatch
+  if (!wanted || entries.length === 1) return entries[0] ?? null
+  return null
 }
 
 /** 创建单回合用量累计状态（total_cost_usd/num_turns/duration 取最新进程累计值，token 四项跨多段 result 累加） */
@@ -63,7 +74,8 @@ export function createClaudeUsageState(initialModel?: string): ClaudeUsageState 
     latestResult: undefined,
     usagePending: false,
     activeModel: initialModel?.trim() || '',
-    sawAssistantUsage: false
+    sawAssistantUsage: false,
+    lastAssistantContext: undefined
   }
 }
 

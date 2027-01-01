@@ -21,7 +21,10 @@ const providerLimitsCache = new Map<string, { expiresAt: number; limits: Map<str
 /** 解析 `/config/providers`（或回退 `/provider`）里每个 provider 下各 model 的 limit.context，
  *  同时索引 `${providerId}/${modelId}` 与 `${modelId}` 两种小写键，供不同形态的 activeModel 命中 */
 function collectProviderContextLimits(payload: unknown, limits: Map<string, number>): void {
-  const root = jsonObject(payload), source = root.providers ?? jsonObject(root.data).providers ?? payload
+  // OpenCode 1.19.6 的 `/provider` 返回 `{ all: [...], default, connected }`，无 providers 字段：
+  // 依次识别 providers / data.providers / all / data.all，最后才按原始容器/数组兜底
+  const root = jsonObject(payload),
+    source = root.providers ?? jsonObject(root.data).providers ?? root.all ?? jsonObject(root.data).all ?? payload
   const addProvider = (providerId: string, rawModels: unknown) => {
     const pid = providerId.trim().toLowerCase()
     for (const [modelId, rawModel] of Object.entries(jsonObject(rawModels))) {

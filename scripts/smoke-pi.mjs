@@ -190,6 +190,7 @@ async function main() {
 
   let sessionId = sessionArg || 'pi-sess-001'
   let contextWindow = 272000
+  let switchWindow = 128000
   if (forkArg) {
     if (forkArg === 'bad-same-id') sessionId = 'bad-same-id'
     else if (forkArg === 'bad-empty-id') sessionId = ''
@@ -247,7 +248,7 @@ async function main() {
           id: msg.id,
           command: 'get_session_stats',
           success: true,
-          data: { contextUsage: { tokens: 450, contextWindow: 128000 } }
+          data: { contextUsage: { tokens: 450, contextWindow: switchWindow } }
         })
         continue
       }
@@ -295,6 +296,17 @@ async function main() {
           continue
         }
         send({ type: 'response', id: msg.id, command: 'prompt', success: true })
+
+        if (text.startsWith('MODEL_SWITCH_')) {
+          const model = text === 'MODEL_SWITCH_A' ? 'model-a' : text === 'MODEL_SWITCH_PREFIX' ? 'GS/MODEL-A' : 'model-b'
+          switchWindow = text === 'MODEL_SWITCH_B' ? 200000 : 1000000
+          send({ type: 'message_end', message: {
+            role: 'assistant', model, stopReason: 'stop', content: [{ type: 'text', text: model }],
+            usage: { input: 100, output: 10 }
+          } })
+          send({ type: 'agent_settled' })
+          continue
+        }
 
         if (text === 'COMPACT_OVERFLOW' || text === 'COMPACT_THRESHOLD') {
           const overflow = text === 'COMPACT_OVERFLOW'
@@ -430,7 +442,7 @@ async function main() {
               type: 'message_end',
               message: {
                 role: 'assistant',
-                model: 'gpt-5.4',
+                model: argVal('--model') || 'gpt-5.4',
                 content: [{ type: 'text', text: 'ui-cancelled:' + String(reply.cancelled) }],
                 usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0.001 } },
                 stopReason: 'stop'
@@ -454,7 +466,7 @@ async function main() {
               type: 'message_end',
               message: {
                 role: 'assistant',
-                model: 'gpt-5.4',
+                model: argVal('--model') || 'gpt-5.4',
                 content: [{ type: 'text', text: echoes.join('|') }],
                 usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0 } },
                 stopReason: 'stop'
@@ -502,7 +514,7 @@ async function main() {
             type: 'message_end',
             message: {
               role: 'assistant',
-              model: 'gpt-5.4',
+              model: argVal('--model') || 'gpt-5.4',
               content: [{ type: 'text', text: 'legacy-ok' }],
               usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 30, reasoning: 5, totalTokens: 450, cost: { total: 0.005 } },
               stopReason: 'stop'
@@ -526,7 +538,7 @@ async function main() {
             type: 'message_end',
             message: {
               role: 'assistant',
-              model: 'gpt-5.4',
+              model: argVal('--model') || 'gpt-5.4',
               content: [{ type: 'text', text: '先查文件 lineA' + String.fromCharCode(0x2028) + 'lineB' + String.fromCharCode(0x2029) }],
               usage: { input: 1000, output: 40, cacheRead: 200, cacheWrite: 100, reasoning: 15, totalTokens: 1340, cost: { total: 0.012 } },
               stopReason: 'toolUse'
@@ -553,7 +565,7 @@ async function main() {
             type: 'message_end',
             message: {
               role: 'assistant',
-              model: 'gpt-5.4',
+              model: argVal('--model') || 'gpt-5.4',
               content: [{ type: 'text', text: 'pineapple' }],
               usage: { input: 500, output: 10, cacheRead: 1000, cacheWrite: 0, reasoning: 5, totalTokens: 1510, cost: { total: 0.008 } },
               stopReason: 'stop'
@@ -572,7 +584,7 @@ async function main() {
             type: 'message_end',
             message: {
               role: 'assistant',
-              model: 'gpt-5.4',
+              model: argVal('--model') || 'gpt-5.4',
               content: [{ type: 'text', text: 'mango' }],
               usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 0, reasoning: 0, totalTokens: 170, cost: { total: 0.002 } },
               stopReason: 'stop'
@@ -589,7 +601,7 @@ async function main() {
           type: 'message_end',
           message: {
             role: 'assistant',
-            model: 'gpt-5.4',
+            model: argVal('--model') || 'gpt-5.4',
             content: [{ type: 'text', text: 'ok:' + text }],
             usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0 } },
             stopReason: 'stop'
@@ -1035,6 +1047,29 @@ try {
   )
 
   // === 8. 旧版 Pi 0.x agent_end 2000ms 兜底 + get_session_stats 补充 contextWindow ===
+  process.env.FAKE_PI_NO_CONTEXT_WINDOW = '1'
+  const switchPatches = []
+  const switchSession = await backend.start({
+    prompt: 'MODEL_SWITCH_A', workdir: tmpRoot, mode: 'yolo',
+    turn: { seq: 1, id: 'switch-a' },
+    events: { onEvent: () => {}, onTurnEnd: () => {}, onContextUsage: (u, t) => switchPatches.push({ u, t }) }
+  })
+  const switchPid = readLogs().filter(l => l.kind === 'boot').at(-1).pid
+  const statsCount = () => readLogs().filter(l => l.kind === 'rpc_in' && l.pid === switchPid && l.msg.type === 'get_session_stats').length
+  ok(switchPatches.some(({ u, t }) => t?.id === 'switch-a' && u.maxTokens === 1000000 && u.maxTokensSource === 'provider')
+    && statsCount() === 1, '模型 A 首回合查询并上报 1000000 窗口')
+  await switchSession.send('MODEL_SWITCH_PREFIX', { seq: 2, id: 'switch-prefix' })
+  ok(statsCount() === 1 && switchPatches.some(({ u, t }) => t?.id === 'switch-prefix' && u.usedTokens === 110 && u.maxTokens === 1000000),
+    '同模型 provider 前缀与大小写差异保留窗口且不重查')
+  await switchSession.send('MODEL_SWITCH_B', { seq: 3, id: 'switch-b' })
+  const switchB = switchPatches.filter(({ t }) => t?.id === 'switch-b').map(({ u }) => u)
+  ok(switchB.some(u => u.usedTokens === 110 && u.model === 'model-b' && u.maxTokens === undefined)
+    && switchB.every(u => u.maxTokens !== 1000000), '模型 B 的 message_end 不携带模型 A 窗口')
+  ok(statsCount() === 2 && switchB.some(u => u.maxTokens === 200000 && u.maxTokensSource === 'provider' && u.model === 'model-b'),
+    '模型 B 结算重新查询并上报 200000 窗口')
+  await switchSession.close()
+  delete process.env.FAKE_PI_NO_CONTEXT_WINDOW
+
   console.log('兼容兜底与分叉/离线压缩：')
   process.env.FAKE_PI_NO_CONTEXT_WINDOW = '1'
   const legacyCtx = []

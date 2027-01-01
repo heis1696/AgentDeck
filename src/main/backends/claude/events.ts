@@ -1,7 +1,7 @@
 import { isJsonObject, jsonNumber, jsonObject, jsonString, toolEvent, type JsonObject } from '../cli-common'
 import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
 import { bgDrainGraceMs } from '../background-tasks'
-import { anthropicContextUsage, modelContextWindow } from './usage'
+import { anthropicContextUsage, MODEL_WINDOW_SUFFIX, modelContextWindow } from './usage'
 import { handleClaudeSystemEvent } from './events-system'
 import type { ClaudeTurnContext } from './types'
 
@@ -12,11 +12,16 @@ function handleAssistantEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
   if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
   const message = jsonObject(j.message)
   const msgModel = jsonString(message.model).trim()
-  if (msgModel) usage.activeModel = msgModel
+  if (msgModel && !(MODEL_WINDOW_SUFFIX.test(usage.activeModel) && msgModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase() === usage.activeModel.replace(MODEL_WINDOW_SUFFIX, '').toLowerCase())) {
+    // init 已报带窗口后缀的模型名（如 deepseek-flash[1m]）而 assistant 帧只报裸基名（deepseek-flash）时
+    // 保留更具体的 activeModel，避免擦掉后缀导致 result.modelUsage 精确匹配失败；真正换了基名才更新
+    usage.activeModel = msgModel
+  }
   const contextUsage = anthropicContextUsage(message.usage)
   if (contextUsage) {
     usage.sawAssistantUsage = true
-    config.events.onContextUsage?.({ ...contextUsage, ...(msgModel ? { model: msgModel } : {}) })
+    usage.lastAssistantContext = contextUsage
+    config.events.onContextUsage?.({ ...contextUsage, ...(usage.activeModel ? { model: usage.activeModel } : {}) })
   }
   if (!Array.isArray(message.content)) return
   bg.clearDrainTimer()
@@ -92,8 +97,30 @@ function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
   }
   settlement.pushDelegation(response)
   usage.usagePending = true
-  // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型）；
-  // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照。
+  // Claude 2.1.357 缺陷：assistant 帧 output_tokens 恒为 0，真实输出只在 result.usage 出现 →
+  // 沿用最后一条主会话 assistant 的 input/cache 三项，回填 result.usage 的真实输出补发终值快照；
+  // 老版本 CLI assistant output 非零时不重复补发，行为 100% 兼容。
+  const lastAssistant = usage.lastAssistantContext
+  if (usage.sawAssistantUsage && lastAssistant && lastAssistant.outputTokens === 0) {
+    const resultOutput = jsonNumber(rawUsage.output_tokens)
+    if (resultOutput !== undefined && resultOutput > 0) {
+      const thinking = jsonNumber(jsonObject(rawUsage.output_tokens_details).thinking_tokens)
+      const singleTurn = usage.latestNumTurns === undefined || usage.latestNumTurns <= 1
+      config.events.onContextUsage?.({
+        inputTokens: lastAssistant.inputTokens,
+        cacheReadTokens: lastAssistant.cacheReadTokens,
+        cacheWriteTokens: lastAssistant.cacheWriteTokens,
+        outputTokens: resultOutput,
+        usedTokens: lastAssistant.inputTokens + resultOutput,
+        // 多步回合的 result.usage 是跨步求和，thinking_tokens 同样不可归属到单步，仅单步附带
+        ...(singleTurn && thinking !== undefined && thinking > 0 ? { reasoningTokens: thinking } : {}),
+        ...(usage.activeModel ? { model: usage.activeModel } : {})
+      })
+    }
+  }
+  // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型，含去后缀基名匹配）；
+  // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照
+  // ——多步回合的 result.usage 是跨步求和（约 N 倍虚高），仅在单步（或缺失 num_turns）时兜底。
   const providerWindow = modelContextWindow(j.modelUsage, usage.activeModel)
   if (providerWindow) {
     config.events.onContextUsage?.({
@@ -102,7 +129,7 @@ function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
       ...(providerWindow.model ? { model: providerWindow.model } : {})
     })
   }
-  if (!usage.sawAssistantUsage) {
+  if (!usage.sawAssistantUsage && (usage.latestNumTurns === undefined || usage.latestNumTurns <= 1)) {
     const fallbackUsage = anthropicContextUsage(rawUsage)
     if (fallbackUsage) {
       config.events.onContextUsage?.({ ...fallbackUsage, aggregateFallback: true, ...(usage.activeModel ? { model: usage.activeModel } : {}) })

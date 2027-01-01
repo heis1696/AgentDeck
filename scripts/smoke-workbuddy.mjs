@@ -188,6 +188,17 @@ process.stdin.on('end', () => {
       emit({ type: 'system', subtype: 'status', compact_result: 'failed' })
       process.exit(0)
     }
+    if (compactArg === 'AGG_FALLBACK') {
+      // 无 assistant usage 的单步压缩：result.usage 走聚合兜底并标记 aggregateFallback
+      emit({ type: 'system', subtype: 'compact_boundary', session_id: resume || 'wb-compact-agg' })
+      emit({
+        type: 'result', subtype: 'success', is_error: false, result: 'compacted',
+        duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+        usage: { input_tokens: 40, output_tokens: 5 },
+        modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+      })
+      process.exit(0)
+    }
     emit({ type: 'system', subtype: 'compact_boundary', session_id: resume || 'wb-compact-1' })
     emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'glm-5.4', content: [{ type: 'text', text: 'compacted' }], usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: 70, cache_creation_input_tokens: 0 } } })
     emit({
@@ -195,6 +206,43 @@ process.stdin.on('end', () => {
       duration_ms: 12, num_turns: 1, total_cost_usd: 0.001,
       usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: 70, cache_creation_input_tokens: 0 },
       modelUsage: { 'glm-5.4': { contextWindow: 500000 } }
+    })
+    process.exit(0)
+  }
+
+  if (stdin.startsWith('CTX_WB_357')) {
+    // Claude 2.1.357 同源形态：init 报 glm-5.4[1m]、assistant 只报裸基名且 output_tokens 恒 0、
+    // 真实输出只在 result.usage；modelUsage 首条是子代理 999
+    emit({ type: 'system', subtype: 'init', session_id: 'wb-ctx-357', model: 'glm-5.4[1m]' })
+    emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'glm-5.4', content: [{ type: 'text', text: 'wb357' }], usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 } } })
+    emit({
+      type: 'result', subtype: 'success', is_error: false, result: 'wb357',
+      duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+      usage: { input_tokens: 135, output_tokens: 88, cache_read_input_tokens: 30, cache_creation_input_tokens: 5, output_tokens_details: { thinking_tokens: 12 } },
+      modelUsage: { 'glm-sub-model': { contextWindow: 999 }, 'glm-5.4[1m]': { contextWindow: 1000000 } }
+    })
+    process.exit(0)
+  }
+
+  if (stdin.startsWith('CTX_WB_BASEMATCH')) {
+    // 基名双向命中：activeModel 为裸名，modelUsage 只有带 [1m] 后缀条目 + 不匹配子代理条目
+    emit({ type: 'system', subtype: 'init', session_id: 'wb-ctx-basematch', model: 'glm-5.4' })
+    emit({
+      type: 'result', subtype: 'success', is_error: false, result: 'basematch',
+      duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+      usage: { input_tokens: 40, output_tokens: 5 },
+      modelUsage: { 'glm-sub-model': { contextWindow: 999 }, 'glm-5.4[1m]': { contextWindow: 1000000 } }
+    })
+    process.exit(0)
+  }
+
+  if (stdin.startsWith('CTX_WB_MISMATCH')) {
+    // modelUsage 多条目均不匹配 activeModel → 不误归属首条窗口
+    emit({ type: 'system', subtype: 'init', session_id: 'wb-ctx-mismatch', model: 'glm-5.4[1m]' })
+    emit({
+      type: 'result', subtype: 'success', is_error: false, result: 'mismatch',
+      duration_ms: 5, num_turns: 1, total_cost_usd: 0,
+      modelUsage: { 'glm-sub-a': { contextWindow: 999 }, 'glm-sub-b': { contextWindow: 888 } }
     })
     process.exit(0)
   }
@@ -714,6 +762,72 @@ try {
   ok(
     statusFailedNoMsgRes.ok === false && statusFailedNoMsgRes.error === 'workbuddy 压缩失败',
     '/compact 收到 system/status(compact_result=failed) 无 compact_error → 返回默认失败原因'
+  )
+
+  console.log('上下文探针回归（Claude 2.1.357 同源）：窗口后缀匹配 / 多模型不误归属 / assistant output=0 回填 / compact 聚合兜底：')
+  const ctx357Usage = []
+  const ctx357Session = await backend.start({
+    prompt: 'CTX_WB_357',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => ctx357Usage.push(u), onTurnEnd: () => {} }
+  })
+  await ctx357Session.close()
+  const ctx357Patch = ctx357Usage.find((u) => u.outputTokens === 88)
+  ok(
+    !!ctx357Patch && ctx357Patch.inputTokens === 135 && ctx357Patch.usedTokens === 135 + 88,
+    'assistant output=0 时由 result.usage 回填真实输出（usedTokens = 135 + 88）'
+  )
+  ok(
+    ctx357Patch?.reasoningTokens === 12 && ctx357Patch?.model === 'glm-5.4[1m]',
+    '单步回填附带 thinking reasoningTokens=12，assistant 裸基名未擦掉 init 的 [1m] 后缀'
+  )
+  ok(
+    ctx357Usage.some((u) => u.maxTokens === 1000000 && u.maxTokensSource === 'provider' && u.model === 'glm-5.4[1m]'),
+    'modelUsage 精确命中 glm-5.4[1m]（1M），不误取首条子代理 999'
+  )
+
+  const baseMatchUsage = []
+  const baseMatchSession = await backend.start({
+    prompt: 'CTX_WB_BASEMATCH',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => baseMatchUsage.push(u), onTurnEnd: () => {} }
+  })
+  await baseMatchSession.close()
+  ok(
+    baseMatchUsage.some((u) => u.maxTokens === 1000000 && u.maxTokensSource === 'provider' && u.model === 'glm-5.4[1m]'),
+    'activeModel 裸名与 modelUsage 后缀条目基名双向命中（glm-5.4 → glm-5.4[1m]）'
+  )
+  ok(
+    baseMatchUsage.some((u) => u.aggregateFallback === true && u.usedTokens === 45),
+    '单步无 assistant usage 时聚合兜底保留（aggregateFallback + usedTokens 45）'
+  )
+
+  const mismatchUsage = []
+  const mismatchSession = await backend.start({
+    prompt: 'CTX_WB_MISMATCH',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => mismatchUsage.push(u), onTurnEnd: () => {} }
+  })
+  await mismatchSession.close()
+  ok(
+    mismatchUsage.length === 0,
+    'modelUsage 多条目均不匹配 activeModel 时不发窗口上限也不误归属'
+  )
+
+  const aggCompactUsage = []
+  const aggCompactRes = await backend.compactSession({
+    sessionId: 'wb-compact-agg-fallback',
+    workdir: tmpRoot,
+    instructions: 'AGG_FALLBACK',
+    onContextUsage: (u) => aggCompactUsage.push(u)
+  })
+  ok(aggCompactRes.ok === true, 'compactSession(AGG_FALLBACK) 返回 ok')
+  ok(
+    aggCompactUsage.some((u) => u.aggregateFallback === true && u.usedTokens === 45),
+    'compact 路径 result.usage 聚合兜底补标 aggregateFallback: true'
   )
 
   console.log('--fork-session 原生分叉：')

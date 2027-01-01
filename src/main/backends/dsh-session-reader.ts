@@ -1,9 +1,9 @@
 // DeepSeek Harness 会话落盘读取（纯 Node，零 Electron 依赖）。
-// dsh 以 `<sessionsRoot>/<project>/<sessionId>/session.jsonl.zstd` 落盘（zstd 多帧追加），
+// dsh 以 `<sessionsRoot>/<project>/<sessionId>/session[.vN].jsonl.zstd` 落盘（zstd 多帧追加），
 // 每帧解压后是 NDJSON：
 //   - `request/context`：`data.model` + `data.contextWindow`（provider 直报窗口）；
 //   - `assistant/message`：`data.usage` 为**最新单步**用量。DSH 实测 `inputTokens`
-//     不含 `cacheReadTokens`（两者需相加才是契约里的"总输入"）；
+//     不含缓存读写（相加才是契约里的"总输入"）；
 //   - 压缩记录：legacy 0.1.x 类型名里含 `compact` 的一条即一次；官方 0.4.x 一次压缩写
 //     `{compaction/start, compaction/summary, compaction/end}` 三条，须按 start/end 配对
 //     去重计数，`end` 带 error 记失败、文件末尾未闭合的 start 标压缩进行中。
@@ -19,34 +19,59 @@ import { findSystemNode } from './cli-locator'
 import type { ContextUsagePatch } from '../../shared/types'
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
+const SESSION_FILE_PATTERN = /^session(?:\.v(\d+))?\.jsonl\.zstd$/i
 
 export function isSafeDshSessionId(sessionId: string): boolean {
   if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) return false
   return sessionId !== '.' && sessionId !== '..'
 }
 
-/** 会话文件路径缓存（正命中才缓存；文件消失时自动重扫） */
-const sessionFileCache = new Map<string, string>()
+/** 缓存会话目录，每次读取仍重新比较文件版本。 */
+const sessionDirCache = new Map<string, string>()
 
-/** 定位 dsh 会话文件：兼容 `<root>/<project>/<id>/session.jsonl.zstd` 与 `<root>/<id>/session.jsonl.zstd` */
+function latestDshSessionFile(dir: string): string | null {
+  let names: string[]
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return null
+  }
+  let best: { file: string; version: bigint; mtimeMs: number } | undefined
+  for (const name of names) {
+    const match = SESSION_FILE_PATTERN.exec(name)
+    if (!match) continue
+    const version = BigInt(match[1] ?? '0')
+    if (best && version < best.version) continue
+    const file = path.join(dir, name)
+    try {
+      const stat = fs.statSync(file)
+      if (stat.isFile() && (!best || version > best.version || stat.mtimeMs > best.mtimeMs)) {
+        best = { file, version, mtimeMs: stat.mtimeMs }
+      }
+    } catch {
+      // 文件可能在轮询时被替换，继续检查同目录其他版本。
+    }
+  }
+  return best?.file ?? null
+}
+
+/** 定位 dsh 会话文件，兼容 `<root>/<project>/<id>/` 与 `<root>/<id>/`。 */
 export function findDshSessionFile(sessionId: string, sessionsRoot?: string): string | null {
   if (!isSafeDshSessionId(sessionId)) return null
   const root = sessionsRoot || process.env.AGENTDECK_DSH_SESSIONS_ROOT || path.join(os.homedir(), '.agentdeck', 'dsh-sessions')
   const cacheKey = `${root}\u0000${sessionId}`
-  const cached = sessionFileCache.get(cacheKey)
+  const cached = sessionDirCache.get(cacheKey)
   if (cached) {
-    try {
-      if (fs.existsSync(cached)) return cached
-    } catch {}
-    sessionFileCache.delete(cacheKey)
+    const file = latestDshSessionFile(cached)
+    if (file) return file
+    sessionDirCache.delete(cacheKey)
   }
-  const direct = path.join(root, sessionId, 'session.jsonl.zstd')
-  try {
-    if (fs.existsSync(direct)) {
-      sessionFileCache.set(cacheKey, direct)
-      return direct
-    }
-  } catch {}
+  const directDir = path.join(root, sessionId)
+  const direct = latestDshSessionFile(directDir)
+  if (direct) {
+    sessionDirCache.set(cacheKey, directDir)
+    return direct
+  }
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(root, { withFileTypes: true })
@@ -55,13 +80,10 @@ export function findDshSessionFile(sessionId: string, sessionsRoot?: string): st
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
-    const candidate = path.join(root, entry.name, sessionId, 'session.jsonl.zstd')
-    try {
-      if (!fs.existsSync(candidate)) continue
-    } catch {
-      continue
-    }
-    sessionFileCache.set(cacheKey, candidate)
+    const dir = path.join(root, entry.name, sessionId)
+    const candidate = latestDshSessionFile(dir)
+    if (!candidate) continue
+    sessionDirCache.set(cacheKey, dir)
     return candidate
   }
   return null
@@ -77,6 +99,22 @@ function nonNeg(value: unknown): number | undefined {
 
 function positive(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+}
+
+/** 归一化磁盘与 ACP 配置中的模型名，兼容 ACP 的 JSON 路由值。 */
+export function dshModelLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  let model = value.trim()
+  if (model.startsWith('[')) {
+    try {
+      const route = JSON.parse(model) as unknown
+      if (!Array.isArray(route) || typeof route[1] !== 'string') return undefined
+      model = route[1]
+    } catch {
+      return undefined
+    }
+  }
+  return model.slice(model.lastIndexOf('/') + 1).trim() || undefined
 }
 
 /**
@@ -99,6 +137,47 @@ export interface DshSessionSnapshot {
 }
 
 const EMPTY_DSH_SNAPSHOT: DshSessionSnapshot = { patch: null, compacting: false, lastCompactionError: null }
+
+/** 比较连续磁盘快照，第一次读取只记录历史基线。 */
+export function createDshDiskCompactionTracker() {
+  let previous: { compactions: number; compacting: boolean; error: string | null } | undefined
+  return (snapshot: DshSessionSnapshot): { started?: boolean; completed?: number; error?: string | null } => {
+    const { compacting, lastCompactionError: error } = snapshot
+    const compactions = snapshot.patch?.compactions ?? 0
+    const changes = previous ? {
+      started: compacting && !previous.compacting,
+      completed: !compacting && compactions > previous.compactions ? compactions : undefined,
+      error: error !== previous.error ? error : undefined
+    } : {}
+    // 落盘兼容计数含未闭合的 start，等配对 end 后再推进已完成次数。
+    previous = {
+      compactions: compacting ? (previous?.compactions ?? Math.max(0, compactions - 1)) : compactions,
+      compacting,
+      error
+    }
+    return changes
+  }
+}
+
+/** 从磁盘快照构造不覆盖协议 usedTokens 的纯明细补丁；仅当磁盘模型名与协议模型名不同时附带协议窗口上限防 mergeContextUsage 重置 */
+export function dshDiskDetailsPatch(patch: ContextUsagePatch, protocolModel?: string, protocolWindow?: number): ContextUsagePatch | null {
+  const label = dshModelLabel(patch.model)
+  const { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningTokens } = patch
+  if (!label && inputTokens === undefined && cacheReadTokens === undefined && cacheWriteTokens === undefined && outputTokens === undefined && reasoningTokens === undefined) {
+    return null
+  }
+  const modelChanged = Boolean(label && protocolModel && label.toLowerCase() !== protocolModel.toLowerCase())
+  const win = modelChanged ? (protocolWindow ?? patch.maxTokens) : undefined
+  return {
+    ...(label ? { model: label } : {}),
+    ...(win !== undefined ? { maxTokens: win, maxTokensSource: 'provider' as const, autoCompactThresholdTokens: dshAutoCompactThreshold(win, true) } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {})
+  }
+}
 
 /** compaction/end 的 data.error 提取（字符串或 {message,code} 对象，无则 null） */
 function dshCompactionError(data: Record<string, unknown>): string | null {
@@ -126,6 +205,7 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
   let usedTokens: number | undefined
   let inputTokens: number | undefined
   let cacheReadTokens: number | undefined
+  let cacheWriteTokens: number | undefined
   let outputTokens: number | undefined
   let reasoningTokens: number | undefined
   let compactions = 0
@@ -182,13 +262,14 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
       if (!usage) continue
       const input = nonNeg(usage.inputTokens)
       const cacheRead = nonNeg(usage.cacheReadTokens)
+      const cacheWrite = nonNeg(usage.cacheWriteTokens)
       const output = nonNeg(usage.outputTokens)
-      if (input === undefined && cacheRead === undefined && output === undefined) continue
-      // DSH 的 inputTokens 不含 cacheReadTokens：契约的总输入要相加
-      const totalInput = (input ?? 0) + (cacheRead ?? 0)
+      if (input === undefined && cacheRead === undefined && cacheWrite === undefined && output === undefined) continue
+      const totalInput = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
       usedTokens = totalInput + (output ?? 0)
       inputTokens = totalInput
       cacheReadTokens = cacheRead
+      cacheWriteTokens = cacheWrite
       outputTokens = output
       reasoningTokens = nonNeg(usage.reasoningTokens)
     }
@@ -210,6 +291,7 @@ export function parseDshSessionSnapshot(text: string, opts?: { profileMode?: boo
     ...(model ? { model } : {}),
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(compactions > 0 ? { compactions } : {})

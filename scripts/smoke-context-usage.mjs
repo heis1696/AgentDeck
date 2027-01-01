@@ -45,6 +45,8 @@ const {
 // 1) 模型窗口推断表（覆盖全部 6 个后端主流模型 + 显式 [1m] 后缀 + 思考档位剥离）
 assert.equal(inferModelContextWindow('claude-opus-4-6')?.maxTokens, 200_000)
 assert.equal(inferModelContextWindow('claude-opus-4-6[1m]')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('claude-fable-5-2')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('gs/claude-opus-5-6')?.maxTokens, 1_000_000)
 assert.equal(inferModelContextWindow('gemini-4-neon-xhigh')?.maxTokens, 1_000_000)
 assert.equal(inferModelContextWindow('Gemini 4 Neon (High)')?.maxTokens, 1_000_000)
 assert.equal(inferModelContextWindow('gpt-6.1-terra')?.maxTokens, 1_000_000)
@@ -54,6 +56,11 @@ assert.equal(inferModelContextWindow('glm-5.3-flash')?.maxTokens, 1_000_000)
 assert.equal(inferModelContextWindow('glm-5.1')?.maxTokens, 200_000)
 assert.equal(inferModelContextWindow('deepseek-v4-pro')?.maxTokens, 1_000_000)
 assert.equal(inferModelContextWindow('deepseek-reasoner')?.maxTokens, 128_000)
+assert.equal(inferModelContextWindow('MiniMax-M3.1-Flash')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('MiniMax-M4')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('qwen3.8-max')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('strata/qwen4-35b-a3b-ud-q4_k_xl-1m')?.maxTokens, 1_000_000)
+assert.equal(inferModelContextWindow('qwen4-unknown'), null, '未知 qwen4 规格不误按 128k 估算')
 assert.equal(backendSupportsNativeCompact('zcode'), true)
 assert.equal(backendSupportsNativeCompact('opencode'), true)
 assert.equal(backendSupportsNativeCompact('claude'), true)
@@ -87,6 +94,17 @@ assert.equal(contextAlertTier(nearAuto), 'critical', '逼近 autoCompactThreshol
 
 const afterDrop = mergeContextUsage(high, { usedTokens: 32_000, updatedAt: 30_000 })
 assert.equal(afterDrop.compactions, 1, '上下文从 172k 断崖降至 32k 自动记一次压缩')
+const afterFallbackDrop = mergeContextUsage(high, { usedTokens: 32_000, aggregateFallback: true, updatedAt: 30_000 })
+assert.equal(afterFallbackDrop.compactions, undefined, 'aggregateFallback 回落不触发隐式压缩')
+const afterModelSwitchDrop = mergeContextUsage(
+  mergeContextUsage(undefined, { usedTokens: 172_000, model: 'model-a', maxTokens: 200_000, updatedAt: 10_000 }),
+  { usedTokens: 32_000, model: 'model-b', updatedAt: 30_000 }
+)
+assert.equal(afterModelSwitchDrop.compactions, undefined, '模型切换导致的用量回落不触发隐式压缩')
+const afterZcodeDrop = mergeContextUsage(high, { usedTokens: 32_000, updatedAt: 30_000 }, { backend: 'zcode' })
+assert.equal(afterZcodeDrop.compactions, undefined, '具备显式压缩事件的后端（zcode）不因用量回落误计隐式压缩')
+const afterZcodeExplicit = mergeContextUsage(afterZcodeDrop, { compactEvent: true, usedTokens: 18_000, updatedAt: 60_000 }, { backend: 'zcode' })
+assert.equal(afterZcodeExplicit.compactions, 1, '具备显式压缩事件的后端收到 compactEvent 正常记压缩')
 const afterExplicit = mergeContextUsage(afterDrop, { compactEvent: true, updatedAt: 32_000 })
 assert.equal(afterExplicit.compactions, 1, '5 秒内重复压缩信号去重不双计')
 const afterSecondCompact = mergeContextUsage(afterExplicit, { compactEvent: true, usedTokens: 18_000, updatedAt: 60_000 })

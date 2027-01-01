@@ -56,6 +56,15 @@ export interface ClaudeUsageState {
   activeModel: string
   /** 本回合是否已收到主会话 assistant 的 usage（无则用 result.usage 兜底补发上下文占用） */
   sawAssistantUsage: boolean
+  /** 最后一次主会话 assistant 解析出的上下文占用：
+   *  Claude 2.1.357 的 assistant 帧 output_tokens 恒为 0，result 阶段据 outputTokens === 0 判定并用 result.usage 回填真实输出 */
+  lastAssistantContext: {
+    inputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens: number
+    outputTokens: number
+    usedTokens: number
+  } | undefined
 }
 
 export interface ClaudeSettlementState {

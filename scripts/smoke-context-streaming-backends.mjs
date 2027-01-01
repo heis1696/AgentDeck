@@ -95,6 +95,30 @@ process.stdin.on('end', () => {
     emit({ type: 'result', subtype: 'success', is_error: false, result: 'compacted', usage: { input_tokens: 40, output_tokens: 5 }, modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
     return
   }
+  if (stdin === 'CTX_CLAUDE_357') {
+    // Claude 2.1.357 真实捕获形态：init 报 deepseek-flash[1m]、assistant 两步只报裸基名且 output_tokens 恒 0、
+    // 真实输出只在 result.usage；modelUsage 首条是 haiku 子代理 200k、deepseek-flash[1m] 1M 在第二条
+    emit({ type: 'system', subtype: 'init', session_id: 'ses_ctx_claude_357', claude_code_version: '2.1.357', model: 'deepseek-flash[1m]' })
+    emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'deepseek-flash', content: [{ type: 'text', text: 'step one' }], usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 } } })
+    emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'deepseek-flash', content: [{ type: 'text', text: 'step two' }], usage: { input_tokens: 200, output_tokens: 0, cache_read_input_tokens: 60, cache_creation_input_tokens: 10 } } })
+    emit({ type: 'result', subtype: 'success', is_error: false, result: 'V357_OK', num_turns: 2, usage: { input_tokens: 300, output_tokens: 175, cache_read_input_tokens: 90, cache_creation_input_tokens: 15, output_tokens_details: { thinking_tokens: 60 } }, modelUsage: { 'claude-haiku-4': { contextWindow: 200000 }, 'deepseek-flash[1m]': { contextWindow: 1000000 } } })
+    process.exitCode = 0
+    return
+  }
+  if (stdin === 'CTX_CLAUDE_357_MISMATCH') {
+    // activeModel 与 modelUsage 全部条目基名均不匹配且多条目 → 绝不盲取首条窗口
+    emit({ type: 'system', subtype: 'init', session_id: 'ses_ctx_claude_mm', claude_code_version: '2.1.357', model: 'deepseek-flash[2m]' })
+    emit({ type: 'result', subtype: 'success', is_error: false, result: 'MM_OK', num_turns: 1, usage: { input_tokens: 20, output_tokens: 3 }, modelUsage: { 'claude-haiku-4': { contextWindow: 200000 }, 'claude-sonnet-5': { contextWindow: 500000 } } })
+    process.exitCode = 0
+    return
+  }
+  if (stdin === 'CTX_CLAUDE_MULTI_NO_ASSISTANT') {
+    // 多步回合（num_turns 3）无 assistant usage：result.usage 是跨步求和，绝不虚报 usedTokens
+    emit({ type: 'system', subtype: 'init', session_id: 'ses_ctx_claude_multi', claude_code_version: '2.1.357', model: 'claude-opus-4-6' })
+    emit({ type: 'result', subtype: 'success', is_error: false, result: 'MULTI_OK', num_turns: 3, usage: { input_tokens: 900, output_tokens: 150, cache_read_input_tokens: 600, cache_creation_input_tokens: 0 }, modelUsage: { 'claude-opus-4-6': { contextWindow: 1000000 } } })
+    process.exitCode = 0
+    return
+  }
   emit({ type: 'system', subtype: 'init', session_id: 'ses_ctx_claude', claude_code_version: '2.1.286', model: 'claude-opus-4-6' })
   emit({ type: 'system', subtype: 'status', status: 'compacting', session_id: 'ses_ctx_claude' })
   emit({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-opus-4-6', content: [{ type: 'text', text: 'MAIN_CTX_OK' }], usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 5 } } })
@@ -152,6 +176,13 @@ process.stdin.on('end', () => {
       emit({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'HOL_CKPT_OK', duration_seconds: 0.2, num_turns: 1 } })
       process.exitCode = 0
     }, 180)
+    return
+  }
+  if (prompt === 'CTX_AGY_RESUME_NO_STEPS') {
+    // --resume 会话实测形态：无 step_update.usage，result.usage 是跨回合全会话累计 → 不兜底上报
+    emit({ event: 'init', conversation_id: 'conv-ctx-resume', init: { model: 'gemini-4-neon-high' } })
+    emit({ event: 'result', result: { conversation_id: 'conv-ctx-resume', status: 'SUCCESS', response: 'RESUME_OK', duration_seconds: 0.1, num_turns: 1, usage: { input_tokens: 500000, output_tokens: 3000, cache_read_tokens: 0, total_tokens: 503000 } } })
+    process.exitCode = 0
     return
   }
   emit({ event: 'init', conversation_id: 'conv-ctx-1', init: { model: 'gemini-4-neon-high' } })
@@ -296,6 +327,76 @@ try {
   ok(statusFail.ok === false && /rate limited/.test(statusFail.error ?? ''), 'compactSession 收到 compact_result=failed 时判失败并透出 compact_error')
 
   // ============================================================
+  console.log('Claude 2.1.357：assistant output=0 回填 / 模型窗口后缀匹配 / 多步聚合兜底收紧')
+  // ============================================================
+  const v357Usage = []
+  const v357Session = await withTimeout(claude.start({
+    prompt: 'CTX_CLAUDE_357',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => v357Usage.push(u), onTurnEnd: () => {} }
+  }), 8000, 'Claude 2.1.357 回合')
+  await v357Session.close()
+  ok(
+    v357Usage.some((u) => u.usedTokens === 135 && u.outputTokens === 0)
+      && v357Usage.some((u) => u.usedTokens === 270 && u.outputTokens === 0),
+    '2.1.357 两步 assistant usage 实时上报（output_tokens 恒 0 仍按 input+cache 上报）'
+  )
+  const v357Patch = v357Usage.find((u) => u.outputTokens === 175)
+  ok(
+    !!v357Patch && v357Patch.inputTokens === 270 && v357Patch.cacheReadTokens === 60 && v357Patch.cacheWriteTokens === 10,
+    'result.usage 回填真实 output=175（input/cache 沿用最后一条主会话 assistant）'
+  )
+  ok(
+    v357Patch?.usedTokens === 270 + 175 && v357Patch?.model === 'deepseek-flash[1m]',
+    '回填 usedTokens = 270 + 175，assistant 裸基名未擦掉 init 的 [1m] 后缀'
+  )
+  ok(
+    v357Patch?.reasoningTokens === undefined,
+    '多步回合（num_turns 2）回填不附带跨步求和的 reasoningTokens'
+  )
+  const v357Window = v357Usage.find((u) => u.maxTokensSource === 'provider')
+  ok(
+    v357Window?.maxTokens === 1000000 && v357Window?.model === 'deepseek-flash[1m]',
+    'modelUsage 精确命中 deepseek-flash[1m]（1M），不误取首条 haiku 200k'
+  )
+  ok(!v357Usage.some((u) => u.aggregateFallback === true), '已有 assistant usage 时不触发 result.usage 聚合兜底')
+
+  const mmUsage = []
+  const mmSession = await withTimeout(claude.start({
+    prompt: 'CTX_CLAUDE_357_MISMATCH',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => mmUsage.push(u), onTurnEnd: () => {} }
+  }), 8000, 'Claude 窗口失配回合')
+  await mmSession.close()
+  ok(
+    !mmUsage.some((u) => u.maxTokensSource === 'provider'),
+    'modelUsage 多条目均不匹配 activeModel 时不盲取首条窗口（不发 provider 上限）'
+  )
+  ok(
+    mmUsage.some((u) => u.aggregateFallback === true && u.usedTokens === 23),
+    '单步无 assistant usage 时 result.usage 聚合兜底保留（aggregateFallback + usedTokens 23）'
+  )
+
+  const multiUsage = []
+  const multiSession = await withTimeout(claude.start({
+    prompt: 'CTX_CLAUDE_MULTI_NO_ASSISTANT',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: { onEvent: () => {}, onContextUsage: (u) => multiUsage.push(u), onTurnEnd: () => {} }
+  }), 8000, 'Claude 多步无 assistant usage 回合')
+  await multiSession.close()
+  ok(
+    !multiUsage.some((u) => u.usedTokens === 1650) && !multiUsage.some((u) => u.aggregateFallback === true),
+    'num_turns 3 的跨步求和 result.usage（usedTokens 1650）不上报，多步禁用聚合兜底'
+  )
+  ok(
+    multiUsage.some((u) => u.maxTokens === 1000000 && u.maxTokensSource === 'provider'),
+    '多步回合仍上报 modelUsage 窗口上限'
+  )
+
+  // ============================================================
   console.log('Antigravity：step_update 多步实时上报 + transcript model 解析')
   // ============================================================
   const agy = createAgyBackend()
@@ -325,6 +426,21 @@ try {
   )
   ok(agyTimeline[agyTimeline.length - 1] === 'end' && agyTimeline[0] === 'ctx:1050', 'step_update 实时上报先于 result 收口')
   await agySession.close()
+
+  const resumeUsage = []
+  const resumeCtxSession = await withTimeout(agy.start({
+    prompt: 'CTX_AGY_RESUME_NO_STEPS',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    resumeSessionId: 'conv-ctx-resume',
+    events: { onEvent: () => {}, onContextUsage: (u) => resumeUsage.push(u), onTurnEnd: () => {} }
+  }), 8000, 'Agy resume 回合')
+  ok(resumeCtxSession.sessionId === 'conv-ctx-resume', '--resume 会话沿用 conversationId')
+  ok(
+    resumeUsage.length === 0,
+    'resume 无 step_update.usage 时不把跨回合全会话累计的 result.usage 上报为上下文占用'
+  )
+  await resumeCtxSession.close()
 
   const brainDir = path.join(tmpRoot, 'agy-brain')
   const logsDir = path.join(brainDir, 'ses-ctx-transcript', '.system_generated', 'logs')
@@ -537,6 +653,26 @@ try {
   }
   const fallbackLimits = await new OpencodeServerClient({ baseUrl: fallbackBase, fetch: fallbackFetch }).providerContextLimits('D:/smoke')
   ok(fallbackLimits.get('claude-sonnet-5') === 500000, '/config/providers 404 → 回退 /provider')
+
+  // OpenCode 1.19.6 实测：/provider 返回 `{ all: [...], default, connected }`（无 providers 字段）
+  const allFieldFetch = async (input) => {
+    const url = new URL(input)
+    if (url.pathname === '/config/providers') return new Response('', { status: 404 })
+    if (url.pathname === '/provider') {
+      return new Response(JSON.stringify({
+        all: [{ id: 'opencode', models: { 'deepseek-v4.1-flash-free': { limit: { context: 200000 } } } }],
+        default: {},
+        connected: []
+      }))
+    }
+    throw new Error(`unexpected ${url.pathname}`)
+  }
+  const allFieldLimits = await new OpencodeServerClient({ baseUrl: 'http://ctx-server-all-field', fetch: allFieldFetch }).providerContextLimits('D:/smoke')
+  ok(
+    allFieldLimits.get('opencode/deepseek-v4.1-flash-free') === 200000
+      && allFieldLimits.get('deepseek-v4.1-flash-free') === 200000,
+    '/provider 的 all 字段数组形态正确解析 limit.context（双键索引）'
+  )
 
   const brokenLimits = await new OpencodeServerClient({
     baseUrl: 'http://ctx-server-broken',
