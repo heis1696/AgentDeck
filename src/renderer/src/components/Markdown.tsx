@@ -73,7 +73,7 @@ export function DelegateCard({ to, reason, prompt, truncated, status, onEnter, o
       <div className="delegate-card-head">
         <span className="delegate-card-icon"><Zap size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">委派</span>
-        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-to" title={to}>{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         {truncated ? <span className="delegate-card-reason" title="协议标记未闭合，以下内容按原文展示">{`· ${TRUNCATED_HINT}`}</span> : null}
@@ -113,7 +113,7 @@ export function FollowUpCard({ to, reason, prompt, status, onEnter, onSplit }: {
       <div className="delegate-card-head">
         <span className="delegate-card-icon"><CornerDownRight size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">追问</span>
-        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-to" title={to}>{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '执行中' : status === 'done' ? '已完成' : status === 'failed' ? '失败' : status === 'cancelled' ? '已取消' : '排队中'}</span>}
@@ -232,7 +232,7 @@ export function ConsultCard({ to, reason, prompt, status, onEnter, onSplit }: {
       <div className="delegate-card-head">
         <span className="delegate-card-icon"><MessageSquare size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">咨询</span>
-        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-to" title={to}>{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '咨询中' : status === 'done' ? '已回复' : status === 'failed' ? '失败' : '排队中'}</span>}
@@ -271,7 +271,7 @@ export function InvestigateCard({ to, reason, prompt, status, onEnter, onSplit }
       <div className="delegate-card-head">
         <span className="delegate-card-icon"><Search size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">调查</span>
-        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-to" title={to}>{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '调查中' : status === 'done' ? '已完成' : status === 'failed' ? '失败' : '排队中'}</span>}
@@ -325,7 +325,7 @@ export function BorrowCard({ to, mode, reason, prompt, status, grant, onEnter, o
           {isEdit ? <FileEdit size={12} aria-hidden="true" /> : status === 'approved' ? <ShieldCheck size={12} aria-hidden="true" /> : <Lock size={12} aria-hidden="true" />}
         </span>
         <span className="delegate-card-tag">借调</span>
-        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-to" title={to}>{to}</span>
         <span className="borrow-card-mode-pill">{isEdit ? '可改代码' : '只读'}</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         <span className={`proto-live-status status-${isRejected ? 'failed' : status === 'approved' ? 'done' : 'queued'}`}>
@@ -367,7 +367,7 @@ export function CouncilCard({
       <div className="delegate-card-head">
         <span className="delegate-card-icon"><BrainCircuit size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">脑内会议</span>
-        <span className="delegate-card-to">{topic}</span>
+        <span className="delegate-card-to" title={topic}>{topic}</span>
         <span className="delegate-card-reason">· {rounds} 轮 · {members.length} 人</span>
         {onOpen && (
           <button type="button" className="council-card-open" onClick={onOpen}>

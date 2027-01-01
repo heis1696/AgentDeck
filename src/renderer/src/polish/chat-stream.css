@@ -1,6 +1,10 @@
 ﻿/* Task conversation canvas. Loaded after the existing chat styles. */
 .wb-shell { --chat-reading-max: 820px; }
-.chat-stream { container-type: inline-size; }
+.chat-stream {
+  container-type: inline-size;
+  --speaker-size: 28px;
+  --reply-offset: calc(var(--speaker-size) + 10px);
+}
 .chat-stream .log.chat {
   scrollbar-gutter: stable;
   padding-top: 22px;
@@ -12,38 +16,72 @@
 .chat-stream .log.chat > :is(.turn, .log-more, .chat-search, .list-empty) {
   max-width: var(--chat-reading-max);
 }
-.chat-stream .log.chat .turn { gap: 8px; min-width: 0; padding-bottom: 22px; }
+.chat-stream .log.chat .turn { gap: 10px; min-width: 0; padding-bottom: 12px; }
+/* The header rule separates turns. Avoid a second divider and a large blank band. */
+.chat-stream .log.chat .turn + .turn { margin-top: 8px; }
+.chat-stream .log.chat .turn + .turn::before { display: none; }
 .chat-stream .log.chat .turn-head { opacity: 1; gap: 10px; }
-.chat-stream .turn-rule { height: 1px; background: var(--border-subtle); }
-.chat-stream .log.chat .bubble.user {
-  max-width: 84%;
-  margin: 10px 0 14px auto;
-  padding: 12px 16px;
-  box-shadow: none;
+.chat-stream .log.chat .turn-index {
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  font: var(--weight-semibold) var(--text-caption)/var(--leading-normal) var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
+.chat-stream .log.chat .turn-rule { background: var(--border); }
+.chat-stream .log.chat .turn-state { font-size: var(--text-caption); }
+.chat-stream .log.chat .turn-state.is-done::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  background: currentColor;
+  border-radius: var(--radius-pill);
+}
+.chat-stream .log.chat .bubble.user {
+  max-width: min(86%, 100% - 44px);
+  margin: 8px 0 12px auto;
+  padding: 12px 17px;
+  border-color: color-mix(in srgb, var(--chat-user-border) 70%, var(--border));
+  box-shadow: inset 0 1px var(--border-subtle);
+}
+.chat-stream .log.chat .sys-strip { min-width: 0; gap: 6px; }
+.chat-stream .log.chat .sys-note {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-stream .sys-note svg { flex: none; }
 .chat-stream .chat-stream-identity {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   min-width: 0;
   color: var(--text);
   font-size: var(--text-caption);
 }
-.chat-stream .chat-stream-identity time { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.chat-stream .chat-stream-identity strong { font-size: var(--text-body); font-weight: var(--weight-semibold); }
+.chat-stream .chat-stream-identity time { color: var(--text-faint); font: var(--text-micro) var(--mono); }
 .chat-stream .chat-stream-identity > svg { color: var(--chat-turn-done-fg); }
 .chat-stream .chat-stream-mark {
   display: grid;
   place-items: center;
-  flex: 0 0 25px;
-  height: 25px;
+  flex: 0 0 var(--speaker-size);
+  height: var(--speaker-size);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
   border-radius: var(--radius-sm);
-  background: var(--accent);
-  color: var(--bg-raised);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  font-size: var(--text-title-sm);
 }
 .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold, .turn-process-round) {
-  width: calc(100% - 34px);
-  max-width: calc(100% - 34px);
-  margin-left: 34px;
+  min-width: 0;
+  width: calc(100% - var(--reply-offset));
+  max-width: calc(100% - var(--reply-offset));
+  margin-left: var(--reply-offset);
   overflow-wrap: anywhere;
 }
 .chat-stream .log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .turn-process-fold, .bubble.agent) {
@@ -66,13 +104,18 @@
 .wb-stage-body > .chat-stream .log.chat :is(.turn-process-fold-body, .turn-process-round) {
   gap: 14px;
 }
-.chat-stream .log.chat .worklog {
-  padding-left: 12px;
-  border-left: 2px solid var(--border-subtle);
+.chat-stream .log.chat .turn-process-fold > summary {
+  padding: 10px 12px;
+  gap: 8px;
 }
-.chat-stream .log.chat .worklog-body { max-height: 280px; }
-.chat-stream .log.chat .tool-chips { margin-left: 0; }
-.chat-stream .log.chat .tool-chip { background: transparent; padding: 0 2px; }
+.chat-stream .log.chat .turn-process-title { font-weight: var(--weight-semibold); }
+.chat-stream .log.chat .turn-process-fold[open] > summary {
+  background: var(--chat-card-hover-bg);
+}
+.chat-stream .log.chat .turn-process-round-head { flex-wrap: wrap; }
+.chat-stream .log.chat .turn-process-round-label { color: var(--chat-turn-badge-fg); }
+.chat-stream .log.chat .tool-chips { margin-left: 0; opacity: 1; min-width: 0; }
+.chat-stream .log.chat .tool-chip { padding: 1px 7px; }
 .chat-stream .log.chat .bubble.agent .md { line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
 .chat-stream .chat-search-bar { max-width: 100%; }
 .chat-stream .chat-search-bar input { min-width: 0; }
@@ -87,17 +130,49 @@
 .chat-stream .log.chat .bubble.agent { min-width: 0; padding-inline: 0; border: 0; box-shadow: none; background: transparent; }
 .chat-stream .log.chat .bubble.agent .md { min-width: 0; }
 .chat-stream .log.chat .bubble.agent .md > :first-child { margin-top: 0; }
+.chat-stream .log.chat .bubble.agent .md > :last-child { margin-bottom: 0; }
+.chat-stream .bubble.agent .md :is(ul, ol) { padding-inline-start: 1.55em; }
+.chat-stream .bubble.agent .md li + li { margin-top: 0.35em; }
+.chat-stream .bubble.agent .md :is(h2, h3, h4) { color: var(--text); }
+.chat-stream .bubble.agent .md code:not(pre code) { border-radius: var(--radius-xs); }
+.chat-stream .bubble.agent .md .md-code {
+  border: 1px solid var(--chat-code-border);
+  max-width: 100%;
+}
+.chat-stream .bubble.agent .md-code-bar {
+  background: var(--chat-card-bg);
+  padding: 8px 10px 8px 14px;
+  flex-wrap: wrap;
+}
+.chat-stream .bubble.agent .md-code-lang { padding: 0; background: transparent; font-size: var(--text-caption); }
+.chat-stream .bubble.agent .md-code-dot { box-shadow: none; }
+.chat-stream .bubble.agent .md-code-lines { flex: none; }
+.chat-stream .bubble.agent .md-code-copy { margin-left: auto; }
+.chat-stream .bubble.agent .chat-code-open + .md-code-copy { margin-left: 0; }
+.chat-stream .bubble.agent .md .md-code pre { overflow-x: auto; padding: 12px 16px; }
+.chat-stream .log.chat .bubble-usage {
+  width: 100%;
+  min-width: 0;
+  margin: 14px 0 0;
+  padding: 9px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0;
+  color: var(--text-faint);
+  background: transparent;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-stream .log.chat .bubble-tool { min-height: 24px; background: var(--bg-raised); }
+.chat-stream .log.chat .bubble-tool:hover { background: var(--bg-hover); }
 
 .wb-stage-body > .chat-stream .log.chat .bubble.agent .md p {
   margin-block: 0 0.85em;
 }
-.wb-stage-body > .chat-stream .log.chat .bubble.agent .md > :last-child {
-  margin-block-end: 0;
-}
 .wb-stage-body > .chat-stream .log.chat :is(.worklog, .turn-process-fold, .monitor-group) > summary {
   border-radius: var(--radius-sm);
 }
-.wb-stage-body > .chat-stream .log.chat :is(.worklog, .turn-process-fold, .monitor-group)[open] > summary {
+.wb-stage-body > .chat-stream .log.chat :is(.worklog, .monitor-group)[open] > summary {
   background: var(--chat-card-bg);
   color: var(--text);
 }
@@ -135,6 +210,7 @@
 @keyframes chat-fold-reveal {
   from { opacity: 0.65; }
 }
+
 .chat-resource {
   display: inline;
   padding: 0;
@@ -177,8 +253,11 @@
   .chat-stream .log.chat > .turn:first-of-type > .turn-head { padding-right: 76px; }
   .chat-stream .log.chat .turn-head { gap: 5px; flex-wrap: wrap; }
   .chat-stream .log.chat { padding-top: 14px; padding-bottom: 32px; }
-  .chat-stream .log.chat .bubble.user { max-width: 90%; }
-  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold, .turn-process-round) { width: 100%; max-width: 100%; margin-left: 0; }
+  .chat-stream .log.chat { --reply-offset: 0px; --speaker-size: 24px; }
+  .chat-stream .log.chat .bubble.user { max-width: calc(100% - 38px); padding: 10px 13px; }
+  .chat-stream .log.chat .bubble.user .bubble-tools { right: calc(100% + 5px); }
+  .chat-stream .log.chat .bubble.user .bubble-tool-flag:is(span) { display: none; }
+  .chat-stream .log.chat .turn-process-fold-body { padding: 8px; }
   .chat-stream .chat-search-bar input { width: 110px; }
 }
 
@@ -191,7 +270,9 @@
 
 /* ---- 运行态：静态徽标、流动激光工作轨。只挂在 is-streaming / is-live 上，正文不做动画 ---- */
 .chat-stream .chat-stream-identity.is-streaming .chat-stream-mark {
-  background: linear-gradient(135deg, var(--accent), var(--status-running));
+  color: var(--status-running-fg);
+  background: var(--status-running-bg);
+  border-color: color-mix(in srgb, var(--status-running) 34%, transparent);
 }
 .chat-stream .log.chat .worklog.is-live {
   position: relative;

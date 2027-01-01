@@ -193,7 +193,7 @@ assert.equal(turnTimeEl.getAttribute('title'), expectedFull(startedAtTs), '.turn
 // Manual collapse survives streaming and completion.
 const runningTurn = { ...startedTurn, done: false, items: [{ type: 'work', work: bigWork(1).slice(0, 2) }] }
 const renderRunning = (status, turn) => reactRoot.render(createElement(TurnTimeline, {
-  task: { ...task, id: 't4', status }, turns: [turn], activeNav: 0, following: true,
+  task: { ...task, id: 't4', status, workdir: root }, turns: [turn], activeNav: 0, following: true,
   onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {}
 }))
 await act(async () => { renderRunning('running', runningTurn) })
@@ -252,6 +252,69 @@ await pressEnter(); await pressEnter()
 await renderFold([{ ...foldTurns[0], firstSeq: 0 }, ...foldTurns.slice(0, 2)])
 assert.equal(counter(), '3/3', '前面插入回合后仍指向原来那一处')
 assert.equal(logHost.querySelector('.is-search-current')?.dataset.turnIdx, '2')
+
+// 工作过程工具以原事件顺序渲染，展开和搜索只使用已有的参数和结果预览。
+const toolEvents = [
+  ['mcp__agentdeck__agentdeck_context', { phase: 'started', toolId: 'context', args: { task: { filter: 'object-needle' }, path: 'src/main/runner.ts' }, input: 'ignored-input' }],
+  ['Read', { phase: 'started', toolId: 'read', args: 'src/main/runner.ts' }],
+  ['', { phase: 'result', toolId: 'context', ok: true, durationMs: 82, preview: '回执第一行\ncontext-receipt' }],
+  ['agentdeck_memory_search', { phase: 'result', ok: false, durationMs: 20, preview: '工作区不可用' }],
+  ['mcp__outside_server__future_tool', { phase: 'result', output: 'ignored-output' }],
+  ['', { phase: 'result', toolId: 'unmatched' }],
+  ['', { phase: 'result', toolId: 'read' }, { runId: 'unrelated-run' }],
+  ['mcp_agentdeck_future_tool', { phase: 'started', toolId: 'future' }],
+  ['agentdeck:read_report', { phase: 'started', toolId: 'same-id' }],
+  ['agentdeck/memory_read', { phase: 'started', toolId: 'same-id' }],
+  ['', { phase: 'result', toolId: 'same-id' }]
+].map(([text, data, execution], index) => ({ seq: index + 2, ts: now + index, kind: 'tool', text, data, execution }))
+const toolTurn = { ...runningTurn, items: [{ type: 'work', work: toolEvents }] }
+await act(async () => { renderRunning('running', toolTurn) })
+const toolLog = logHost.querySelector('.worklog')
+const toolRows = [...toolLog.querySelectorAll('.tool-log-line')]
+assert.equal(toolRows.length, toolEvents.length)
+assert.deepEqual(toolRows.map((row) => row.dataset.toolState), ['started', 'started', 'success', 'failed', 'unknown', 'unknown', 'unknown', 'started', 'started', 'started', 'unknown'])
+assert.deepEqual(toolRows.map((row) => row.querySelector('.log-name').textContent), ['读取上下文', '读取文件', '读取上下文', '查找记忆', 'future tool', '工具', '工具', 'future tool', '读取交付报告', '读取记忆', '工具'])
+assert.equal(toolLog.querySelector('summary .tool-chip.is-mcp')?.textContent, 'MCP 6')
+assert.equal(toolLog.querySelector('.worklog-duration')?.textContent, '102ms')
+assert.equal(toolRows[2].querySelector('.log-dur')?.textContent, '82ms')
+assert.equal(toolRows[2].querySelector('.tool-log-snapshot code')?.textContent, toolEvents[0].text)
+assert.equal(toolRows[3].querySelector('.tool-log-detail summary')?.textContent, '工作区不可用')
+assert.match(toolRows[4].querySelector('.tool-log-detail summary')?.textContent, /outside_server · future_tool/)
+assert.ok(!toolLog.textContent.includes('ignored-input') && !toolLog.textContent.includes('ignored-output'))
+const objectDetails = toolRows[0].querySelector('.tool-log-detail')
+assert.equal(objectDetails.open, false, '工具参数默认收起')
+const readDetails = toolRows[1].querySelector('.tool-log-detail')
+assert.equal(readDetails.open, false)
+// useFileLink 按帧合并核实请求，等本批路径解析完成。
+await act(async () => { await new Promise((done) => setTimeout(done, 0)) })
+assert.equal(readDetails.querySelector('summary .chat-resource')?.textContent, 'src/main/runner.ts', '收起工具详情时摘要仍提供文件预览入口')
+await act(async () => { objectDetails.querySelector('summary').click(); await new Promise((done) => setTimeout(done, 5)) })
+assert.equal(objectDetails.open, true, '工具参数可手动展开')
+assert.match(objectDetails.textContent, /"filter": "object-needle"/)
+await act(async () => { await new Promise((done) => setTimeout(done, 5)) })
+const toolResource = objectDetails.querySelector('button.chat-resource')
+assert.ok(toolResource, '展开的路径仍使用 ChatText 资源交互')
+await act(async () => { toolResource.click(); await new Promise((done) => setTimeout(done, 5)) })
+assert.ok(Object.values(ui.getState().docks).some((dock) => dock.items.some((item) =>
+  item.kind === 'preview' && item.payload.taskId === 't4' && item.payload.path === 'src/main/runner.ts'
+)), '工具参数的文件路径打开分屏预览')
+await act(async () => { objectDetails.querySelector('summary').click() })
+assert.equal(objectDetails.open, false, '工具参数可手动收起')
+await act(async () => { logHost.querySelector('.chat-search-trigger').click() })
+for (const [query, row] of [
+  ['读取上下文', toolRows[0]], ['mcp__agentdeck__agentdeck_context', toolRows[0]],
+  ['object-needle', toolRows[0]], ['context-receipt', toolRows[2]], ['AgentDeck · agentdeck_memory_search', toolRows[3]],
+  ['mcp__outside_server__future_tool', toolRows[4]]
+]) {
+  await typeSearch(query); await pressEnter()
+  assert.equal(counter(), '1/1', `可搜索 ${query}`)
+  assert.ok(row.hasAttribute('data-search-focus'), `定位到包含 ${query} 的行`)
+}
+assert.equal(objectDetails.open, true, '搜索对象参数时展开快照')
+assert.equal(toolRows[2].querySelector('.tool-log-detail').open, true, '搜索预览中的第二行时展开快照')
+await typeSearch('ignored-output')
+assert.equal(counter(), '无匹配', '未提供为 preview 的 output 不进入搜索')
+console.log('工具行通过：事件顺序、MCP 摘要、四种状态、对象参数、资源按钮、原名与预览搜索')
 
 // 二进制与截断的 git diff：不能说成「无改动」，截断要提示
 const editTurn = { userText: '改', firstSeq: 1, sysNotes: [], usage: null, done: false, streamed: '', items: [{ type: 'work', work: [{ seq: 2, ts: now, kind: 'tool', text: 'Edit', data: { phase: 'result', ok: true, edit: { file: 'a.bin', additions: 1, deletions: 0 } } }] }] }

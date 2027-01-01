@@ -275,7 +275,7 @@ export const ConsultCard = memo(function ConsultCard({
           <MessageSquare size={10} aria-hidden="true" />
           {isContinue ? '咨询续聊' : '专项咨询'}
         </span>
-        <strong className="consult-target-name">{targetName}</strong>
+        <strong className="consult-target-name" title={targetName}>{targetName}</strong>
         <span className="consult-model-meta">{modelText} · 只读</span>
         {effectiveReason && (
           <span className="consult-reason" title={effectiveReason}>· {effectiveReason}</span>

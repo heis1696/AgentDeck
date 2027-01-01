@@ -213,16 +213,9 @@
   color: var(--ink);
 }
 
-/* 对齐聊天流回复列（与 chat-stream.css 的 .bubble.agent / .turn-process-fold 共用 34px 缩进） */
+/* 共享回复列的缩进，窄容器内由 chat-stream.css 归零。 */
 .chat-stream .log.chat .turn > .dispatch-fact {
-  width: calc(100% - 34px);
-  max-width: calc(100% - 34px);
-  margin-left: 34px;
-}
-@container (max-width: 540px) {
-  .chat-stream .log.chat .turn > .dispatch-fact {
-    width: 100%;
-    max-width: 100%;
-    margin-left: 0;
-  }
+  width: calc(100% - var(--reply-offset));
+  max-width: calc(100% - var(--reply-offset));
+  margin-left: var(--reply-offset);
 }

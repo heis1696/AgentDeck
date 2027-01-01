@@ -1,0 +1,345 @@
+/* ============================================================
+   chat-actions.css — Issue 聊天流协议协作卡视觉升级
+   覆盖：MCP 结构化动作（TurnTimeline ProtocolActionCard 各分支）
+   与 Markdown XML 通道的同款卡/芯片（delegate 家族 / continue /
+   consult / relay / round / review / family-note / uq-history）。
+   - 限域：全部规则 .chat-stream 前缀，非聊天页面零影响。
+   - 在 main.tsx 中随聊天样式加载，位于 chat-stream.css 之后。
+   - 层次基准：docs/preview/issue-chat-tools.html —— 图标/动作/对象/
+     状态/进入/分屏收在标题区，理由独立成行，披露行发丝线分隔。
+   - 颜色零字面量：只用 tokens.css 令牌 + color-mix 派生；
+     prism/neon/pastel/minimal × 明暗 × 静态/减动自动成立。
+   ============================================================ */
+
+/* ---- 1. 卡面基座：中性发丝外框 + 家族 accent 左条 + 淡染底 ---- */
+.chat-stream :is(.delegate-card, .continue-card, .consult-card, .relay-conclusion-card) {
+  margin-block: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--chat-card-bg);
+  box-shadow: none;
+}
+/* delegate 家族 + 硬切：沿用 --proto-accent/--proto-bg 令牌体系（含 minimal 收敛） */
+.chat-stream :is(.delegate-card, .continue-card) {
+  border-left: var(--chat-proto-bar-w) solid var(--proto-accent, var(--chat-proto-delegate-accent));
+  background: var(--proto-bg, var(--chat-proto-delegate-bg));
+}
+/* 借调：入族（青绿=只读 / 琥珀=可改 / 红=已拒），底色同步派生，不用 delegate 的靛蓝 */
+.chat-stream .delegate-card-borrow {
+  --proto-accent: var(--tint-teal-fg);
+  --proto-bg: linear-gradient(90deg, color-mix(in srgb, var(--tint-teal-fg) 8%, transparent) 0%, color-mix(in srgb, var(--tint-teal-fg) 2%, transparent) 100%);
+}
+.chat-stream .delegate-card-borrow.is-edit {
+  --proto-accent: var(--status-queued);
+  --proto-bg: linear-gradient(90deg, color-mix(in srgb, var(--status-queued) 8%, transparent) 0%, color-mix(in srgb, var(--status-queued) 2%, transparent) 100%);
+}
+.chat-stream .delegate-card-borrow.is-rejected {
+  --proto-accent: var(--status-failed);
+  --proto-bg: linear-gradient(90deg, color-mix(in srgb, var(--status-failed) 8%, transparent) 0%, color-mix(in srgb, var(--status-failed) 2%, transparent) 100%);
+}
+/* 专项咨询：淡青族面 + 状态左条（跳过/中止灰、失败红保持可辨） */
+.chat-stream .consult-card {
+  border-left: var(--chat-proto-bar-w) solid var(--chat-proto-consult-accent);
+  background: var(--chat-proto-consult-bg);
+}
+.chat-stream .consult-card:is(.is-rejected, .is-cancelled) { border-left-color: var(--status-cancelled); }
+.chat-stream .consult-card.status-failed { border-left-color: var(--status-failed); }
+/* 收官申报：三态染（完工绿 / 暂止琥珀 / 受阻红），左条+淡染+图标盒同源 */
+.chat-stream .relay-conclusion-card {
+  --relay-tint: var(--status-done);
+  --relay-tint-fg: var(--status-done-fg);
+  border-left: var(--chat-proto-bar-w) solid var(--relay-tint);
+  background:
+    linear-gradient(115deg, color-mix(in srgb, var(--relay-tint) 6%, transparent), transparent 58%),
+    var(--chat-card-bg);
+}
+.chat-stream .relay-conclusion-card.is-paused { --relay-tint: var(--status-queued); --relay-tint-fg: var(--status-queued-fg); }
+.chat-stream .relay-conclusion-card.is-blocked { --relay-tint: var(--status-failed); --relay-tint-fg: var(--status-failed-fg); }
+
+/* 折叠执行过程内：卡片贴齐 turn-action 槽位，不再自带外边距 */
+.chat-stream .turn-action > :is(.delegate-card, .continue-card, .consult-card, .relay-conclusion-card, .uq-history, .round-chip, .review-chip, .family-note-chip) {
+  margin-block: 0;
+}
+
+/* ---- 2. 标题区：图标盒 / 动作标签 / 对象名 / 状态 / 动作按钮 ---- */
+.chat-stream :is(.delegate-card-head, .continue-card-head, .consult-card-head, .relay-conclusion-card-head) {
+  gap: var(--space-2);
+  padding: 0;
+  line-height: var(--leading-tight);
+}
+.chat-stream .consult-card-head { background: transparent; border-bottom: 0; }
+
+/* 图标盒：28px currentColor 淡染盒（对齐稿 .icon），随 --proto-accent 换族色 */
+.chat-stream :is(.delegate-card-icon, .continue-card-icon) {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--proto-accent, var(--chat-proto-delegate-accent));
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
+}
+.chat-stream :is(.delegate-card-icon, .continue-card-icon) svg { width: 14px; height: 14px; }
+.chat-stream .relay-conclusion-card-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--relay-tint-fg);
+  background: color-mix(in srgb, var(--relay-tint) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--relay-tint) 22%, transparent);
+}
+
+/* 动作标签：与左条/图标盒同一族色（压过 detail.css 的旧族配色，保证三处同源） */
+.chat-stream :is(.delegate-card, .continue-card) :is(.delegate-card-tag, .continue-card-tag) {
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--proto-accent, var(--chat-proto-delegate-accent)) 12%, transparent);
+  color: var(--proto-accent, var(--chat-proto-delegate-accent));
+  font-weight: var(--weight-semibold);
+}
+
+/* 对象名：可收缩 + 省略（长队员名/长议题不把动作按钮挤出标题行） */
+.chat-stream :is(.delegate-card, .continue-card) .delegate-card-to {
+  flex: 0 1 auto;
+  min-width: 3ch;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+}
+/* 理由独立成行后，「→」箭头失去指向意义，标题区不再展示 */
+.chat-stream .delegate-card-arrow { display: none; }
+
+/* 状态徽章：补齐「已取消」映射（此前落到中性灰底，语义不可辨） */
+.chat-stream .proto-live-status.status-cancelled {
+  background: var(--status-cancelled-bg);
+  border-color: color-mix(in srgb, var(--status-cancelled) 30%, transparent);
+  color: var(--status-cancelled-fg);
+}
+
+/* 动作按钮：容器整体右推，按钮回归中性描边件（对齐稿标题区按钮） */
+.chat-stream :is(.proto-live-actions, .consult-card-acts) {
+  flex: none;
+  margin-left: auto;
+  gap: 6px;
+}
+.chat-stream .proto-live-actions .council-card-open {
+  margin-left: 0;
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+.chat-stream .proto-live-actions .council-card-open:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* ---- 3. 理由独立行：order 重排折行（DOM 不动），宽屏缩进对齐图标盒 ----
+   会议卡的「N 轮 · N 人」是元信息不是理由，:not 排除、留在标题区。 */
+.chat-stream :is(.delegate-card, .continue-card):not(.delegate-card-council) .delegate-card-reason {
+  order: 10;
+  flex-basis: 100%;
+  padding-left: calc(28px + var(--space-2));
+  margin: 2px 0 0;
+  font-size: var(--text-caption);
+  font-style: normal;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-stream .consult-card .consult-reason {
+  order: 10;
+  flex-basis: 100%;
+  padding-left: calc(28px + var(--space-2));
+  margin: 2px 0 0;
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* 会议卡元信息保持标题区内联，但议题对象名本身可收缩省略 */
+.chat-stream .delegate-card-council > .delegate-card-head .delegate-card-reason {
+  flex: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- 4. 披露行与指令体：发丝线分隔 + 内嵌指令块（不再是通栏色带） ---- */
+.chat-stream :is(.delegate-card-body, .continue-card-body) {
+  margin: 10px 0 0;
+}
+.chat-stream :is(.delegate-card-body, .continue-card-body) > summary {
+  gap: 7px;
+  padding: 9px 0 0;
+  border-top: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-dim);
+}
+.chat-stream :is(.delegate-card-body, .continue-card-body) summary:hover { color: var(--text); }
+.chat-stream :is(.delegate-card-body, .continue-card-body) > pre {
+  margin: 8px 0 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  max-height: 240px;
+}
+/* 会议卡成员胶囊与参会角色列表随之内嵌 */
+.chat-stream .delegate-card-council .council-card-pills {
+  padding: 0;
+  margin-top: 10px;
+}
+.chat-stream .delegate-card-council .council-card-member-list {
+  padding: 8px 0 0;
+}
+
+/* ---- 5. 专项咨询卡（task/ConsultCard）：标题区 + 轮次分区 ---- */
+.chat-stream .consult-card .consult-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--edge) 25%, transparent);
+}
+.chat-stream .consult-target-name {
+  flex: 0 1 auto;
+  min-width: 3ch;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-stream .consult-model-meta { flex: none; }
+.chat-stream .consult-card .consult-rounds {
+  padding: 10px 0 0;
+  margin-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+}
+.chat-stream .consult-card .consult-legacy-details {
+  padding: 8px 0 0;
+  margin-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.chat-stream .consult-card .consult-legacy-details summary { gap: 6px; }
+.chat-stream .consult-card .consult-legacy-pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border-subtle);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 6. 轻量芯片：审核结论行式化，自评/家族备注紧凑保留 ---- */
+/* 审核结论（块级）：对齐稿 .row.review —— 淡语义底圆角行，备注可换行不再截断；
+   流式行内变体（.inline）保持胶囊不换行，不打断文本流 */
+.chat-stream .review-chip:not(.inline) {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+}
+.chat-stream .review-chip:not(.inline) .review-chip-note {
+  flex: 1 1 16ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* 自评：理由同样放开换行（width:fit-content + max-width:100% 已兜底） */
+.chat-stream .round-chip .round-chip-reason {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-stream .family-note-chip {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.chat-stream .family-note-chip-author {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-stream .family-note-chip-text {
+  flex: 1 1 14ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* 流式行内胶囊：长文本省略，不撑破行 */
+.chat-stream :is(.round-chip.inline, .review-chip.inline, .stream-tag) {
+  max-width: 100%;
+}
+.chat-stream :is(.round-chip.inline, .review-chip.inline) :is(.round-chip-reason, .review-chip-note) {
+  white-space: nowrap;
+}
+
+/* ---- 7. 选项询问历史卡（ask_user）：入卡片族，accent 左条 + 选项淡染 ---- */
+.chat-stream .uq-history {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-block: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: var(--chat-proto-bar-w) solid var(--accent);
+  border-radius: var(--radius-md);
+  background:
+    linear-gradient(115deg, color-mix(in srgb, var(--accent) 5%, transparent), transparent 58%),
+    var(--chat-card-bg);
+  font-size: var(--text-caption);
+}
+.chat-stream .uq-history > strong {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.chat-stream .uq-history p { flex-basis: auto; margin-top: 2px; }
+.chat-stream .uq-history-question {
+  margin-top: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-stream .uq-history-options span {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+
+/* ---- 8. 窄容器（≤540px）：密度收紧、理由缩进归零、图标盒降档 ---- */
+@container (max-width: 540px) {
+  .chat-stream :is(.delegate-card, .continue-card, .consult-card, .relay-conclusion-card, .uq-history) {
+    padding: 10px 12px;
+  }
+  .chat-stream :is(.delegate-card, .continue-card):not(.delegate-card-council) .delegate-card-reason,
+  .chat-stream .consult-card .consult-reason {
+    padding-left: 0;
+  }
+  .chat-stream :is(.delegate-card-icon, .continue-card-icon, .relay-conclusion-card-icon),
+  .chat-stream .consult-card .consult-avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+  }
+  .chat-stream :is(.delegate-card-icon, .continue-card-icon) svg,
+  .chat-stream .relay-conclusion-card-icon svg {
+    width: 13px;
+    height: 13px;
+  }
+}

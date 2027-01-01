@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
+import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Undo2, X, Zap } from 'lucide-react'
 import { Component, Fragment, createContext, memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { BorrowCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { BackgroundFileClue } from './BackgroundWaitBanner'
@@ -13,12 +13,14 @@ import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../a
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { MonitorEventData, MonitorEventKind, ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
 import type { DetachedMonitorGroup, MonitorTimelineEntry, MonitorTimelineGroup, Turn, TurnItem, WorkLogEntry } from '../../hooks/turnModel'
-import { classifyTool, findLastReportItemIndex, mergeTurnUsage, mergeWorkLogEntries, navSummary } from '../../hooks/turnModel'
+import { findLastReportItemIndex, mergeTurnUsage, mergeWorkLogEntries, navSummary } from '../../hooks/turnModel'
 import { isRetryNotice } from '../../hooks/retryState'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
 import { MinimapRail } from '../../ui/MinimapRail'
 import { scrollElementTo } from '../../ui/motion'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
+import { ToolLogLine } from './ToolLogLine'
+import { describeTool, resolveWorkToolNames, toolLogData, toolSnapshotText, workToolKey } from './toolPresentation'
 
 interface TimelineOptions {
   taskId: string
@@ -73,47 +75,51 @@ const MONITOR_KIND_LABELS: Record<MonitorEventKind, string> = {
   'external-process': '外部进程'
 }
 
-function summarizeWorkTools(work: readonly TaskEvent[]) {
-  const counts = { reads: 0, commands: 0, edits: 0, other: 0 }
-  let elapsed = 0
-  let toolCount = 0
-  let startedCount = 0
-  for (const event of work) {
-    if (event.kind !== 'tool') continue
-    toolCount++
-    const data = event.data as { phase?: string; durationMs?: number } | undefined
-    if (data?.phase === 'result') {
-      if (typeof data.durationMs === 'number') elapsed += data.durationMs
-      continue
-    }
-    startedCount++
-    counts[classifyTool(event.text || '')]++
-  }
-  const toolCallCount = startedCount || toolCount
-  const parts = Object.entries(counts)
-    .filter(([kind, count]) => count > 0 && (kind !== 'other' || counts.reads + counts.commands + counts.edits > 0))
-    .map(([kind, count]) => ({
-      key: kind,
-      label: `${kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '调用'} ${count}`
-    }))
-  const durationLabel = elapsed > 0
-    ? (elapsed < 1000 ? `${Math.max(1, Math.round(elapsed))}ms` : fmtDuration(elapsed))
-    : ''
-  return { toolCallCount, parts, durationLabel }
+function workDurationLabel(elapsed: number) {
+  if (elapsed <= 0) return ''
+  return elapsed < 1000 ? `${Math.max(1, Math.round(elapsed))}ms` : fmtDuration(elapsed)
 }
 
-/** 工作过程摘要：调用种类分布 + 工具总耗时（长回合的「这段时间花在哪」一目了然） */
-const ToolChips = memo(function ToolChips({ work, includeTime = true }: { work: readonly TaskEvent[]; includeTime?: boolean }) {
-  const { parts, durationLabel } = useMemo(() => summarizeWorkTools(work), [work])
-  const showTime = includeTime && Boolean(durationLabel)
-  if (!parts.length && !showTime) return null
-  return (
-    <>
-      {parts.map((part) => <span key={part.key} className={`tool-chip is-${part.key}`}>{part.label}</span>)}
-      {showTime && <span className="tool-chip is-time">{durationLabel}</span>}
-    </>
-  )
-})
+function summarizeWorkTools(work: readonly TaskEvent[]) {
+  const counts = { mcp: 0, reads: 0, commands: 0, edits: 0, other: 0 }
+  const startsById = new Set<string>()
+  const startsByName = new Set<string>()
+  const startsWithoutId = new Set<string>()
+  let elapsed = 0
+  let toolCallCount = 0
+  let unnamedResults = 0
+  for (const event of work) {
+    if (event.kind !== 'tool') continue
+    const data = toolLogData(event)
+    const id = workToolKey(event, data.toolId)
+    const name = event.text?.trim().toLowerCase()
+    if (data.phase === 'result') {
+      if (typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)) elapsed += data.durationMs
+      if (!name) {
+        if (!id || !startsById.has(id)) unnamedResults++
+        continue
+      }
+      // Older records may omit the start or the ID. Count a named outcome when no preceding start could account for it.
+      if (id ? startsById.has(id) || startsWithoutId.has(name) : startsByName.has(name)) continue
+    } else {
+      if (id) startsById.add(id)
+      if (name) {
+        startsByName.add(name)
+        if (!id) startsWithoutId.add(name)
+      }
+    }
+    toolCallCount++
+    counts[describeTool(event.text).kind]++
+  }
+  toolCallCount ||= unnamedResults
+  const parts = Object.entries(counts)
+    .filter(([kind, count]) => count > 0 && (kind !== 'other' || toolCallCount > count))
+    .map(([kind, count]) => ({
+      key: kind,
+      label: `${kind === 'mcp' ? 'MCP' : kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '调用'} ${count}`
+    }))
+  return { toolCallCount, parts, elapsed, durationLabel: workDurationLabel(elapsed) }
+}
 
 /** 监测摘要芯片：按 monitorKind 分组显示，存活且非失管监测附加 .is-live */
 const MonitorChips = memo(function MonitorChips({ monitors }: { monitors?: readonly MonitorTimelineGroup[] }) {
@@ -177,11 +183,6 @@ const UsageBadge = memo(function UsageBadge({ usage }: { usage: Record<string, u
   if (rounds != null && rounds > 0) parts.push(`${rounds} 轮`)
   return parts.length ? <span className="bubble-usage">{parts.join(' · ')}</span> : null
 })
-
-function firstLine(value: string) {
-  const line = value.split('\n')[0] ?? ''
-  return line.length > 100 ? line.slice(0, 100) + '…' : line
-}
 
 /** 兼容外部手造 Turn 直接挂载 turn.monitors 而未写入任一 work.monitors 的情况：
  *  仅把未被任何 work 块引用的残留监测组归并进工作过程，确保绝不落到消息后面。 */
@@ -481,49 +482,24 @@ const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: 
   )
 })
 
-function LogLineComponent({ event, retryActive }: { event: TaskEvent; retryActive: boolean }) {
+const LogLine = memo(function LogLine({ event, retryActive, resolvedName }: { event: TaskEvent; retryActive: boolean; resolvedName?: string }) {
+  if (event.kind === 'tool') {
+    const { phase, edit } = toolLogData(event)
+    return <ToolLogLine event={event} resolvedName={resolvedName} editBadge={phase === 'result' && edit ? <EditBadge edit={edit} seq={event.seq} /> : undefined} />
+  }
   // 本地时区 HH:mm:ss + 完整日期 tooltip：旧实现用 toISOString().slice(11,19) 是 UTC，时区差 8 小时
   const time = fmtClockTime(event.ts)
   if (!retryActive && isRetryNotice(event)) {
     return <details className="log-line status">
-      <summary><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span> 重试记录</summary>
+      <summary><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><ChevronRight size={13} className="log-ico" aria-hidden="true" />重试记录</summary>
       <span className="log-text">{event.text}</span>
     </details>
   }
   if (event.kind === 'status') return <div className="log-line status"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
-  if (event.kind === 'tool') {
-    const toolKind = classifyTool(event.text || '')
-    const data = (event.data ?? {}) as { phase?: string; args?: string; ok?: boolean; durationMs?: number; preview?: string; edit?: DockEditMetadata }
-    if (data.phase === 'started') {
-      return (
-        <div className={`log-line tool is-${toolKind}`} title={data.args}>
-          <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
-          <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
-          <b className="log-name">{event.text}</b>
-          {data.args ? <span className="mono dim log-arg"><ChatText text={firstLine(data.args)} /></span> : null}
-        </div>
-      )
-    }
-    if (data.phase === 'result') {
-      return (
-        <div className={`log-line tool-result is-${toolKind}${data.ok === false ? ' is-fail' : ''}`} title={data.preview}>
-          <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
-          {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
-          <b className="log-name">{event.text}</b>
-          {data.durationMs != null && <span className="log-dur">{Math.round(data.durationMs)}ms</span>}
-          {data.preview ? <span className="mono dim preview"><ChatText text={firstLine(data.preview)} /></span> : null}
-          {data.edit && <EditBadge edit={data.edit} seq={event.seq} />}
-        </div>
-      )
-    }
-    return <div className={`log-line tool is-${toolKind}`}><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
-  }
   if (event.kind === 'error') return <div className="log-line error"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><AlertCircle size={11} className="log-ico err" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-text">· {event.text}</span></div>
   return null
-}
-
-const LogLine = memo(LogLineComponent)
+})
 
 /** worklog 行上限：头尾留窗 + 中段折叠。运行中展开的也是「尾部活动区」，
  *  完成后自动收起（details 本身）；「显示全部」是用户的否决权，点开后不再折叠。 */
@@ -535,12 +511,13 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, s
   const manuallyToggled = useRef(false)
   useEffect(() => { if (!manuallyToggled.current) setOpen(autoOpen) }, [autoOpen])
   const entries = useMemo(() => mergeWorkLogEntries(work, monitors), [work, monitors])
+  const resolvedNames = useMemo(() => resolveWorkToolNames(work), [work])
   const { toolCallCount, parts, durationLabel } = useMemo(() => summarizeWorkTools(work), [work])
   // 页内搜索定位到这里：展开工作过程；命中在被折叠的中段时一并显示全部
   const [handledFocus, setHandledFocus] = useState(0)
   if (searchFocus && searchFocus.nonce !== handledFocus) {
     setHandledFocus(searchFocus.nonce)
-    const hit = entries.findIndex((entry) => (entry.kind === 'event' ? eventSearchText(entry.event) : monitorSearchText(entry.group)).toLowerCase().includes(searchFocus.query))
+    const hit = entries.findIndex((entry) => (entry.kind === 'event' ? eventSearchText(entry.event, resolvedNames.get(entry.event)) : monitorSearchText(entry.group)).toLowerCase().includes(searchFocus.query))
     if (hit >= 0) {
       manuallyToggled.current = true
       setOpen(true)
@@ -554,10 +531,10 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, s
   const tailStart = total - WORKLOG_TAIL
   const head = capped ? entries.slice(0, WORKLOG_HEAD) : []
   const tail = capped ? entries.slice(tailStart) : entries
-  const hasChips = parts.length > 0 || Boolean(monitors?.length) || Boolean(durationLabel)
+  const hasChips = parts.length > 0 || Boolean(monitors?.length)
   const renderEntry = (entry: WorkLogEntry, globalIdx: number) =>
     entry.kind === 'event'
-      ? <LogLine key={`e:${entry.event.seq}:${globalIdx}`} event={entry.event} retryActive={entry.event === activeRetry} />
+      ? <LogLine key={`e:${entry.event.seq}:${globalIdx}`} event={entry.event} retryActive={entry.event === activeRetry} resolvedName={resolvedNames.get(entry.event)} />
       : <MonitorGroupRow key={`m:${entry.group.monitorId}:${entry.group.firstSeq}`} group={entry.group} compact />
   return <details className={`worklog${live ? ' is-live' : ''}`} open={open}>
     <summary onClick={(event) => { event.preventDefault(); manuallyToggled.current = true; setOpen((value) => !value) }}>
@@ -568,11 +545,11 @@ const WorkLog = memo(function WorkLog({ work, monitors, autoOpen, activeRetry, s
       {toolCallCount > 0 && <span className="worklog-count">· {toolCallCount} 次调用</span>}
       {hasChips && (
         <span className="tool-chips">
-          <ToolChips work={work} includeTime={false} />
+          {parts.map((part) => <span key={part.key} className={`tool-chip is-${part.key}`}>{part.label}</span>)}
           <MonitorChips monitors={monitors} />
-          {durationLabel && <span className="tool-chip is-time">{durationLabel}</span>}
         </span>
       )}
+      {durationLabel && <span className="worklog-duration">{durationLabel}</span>}
     </summary>
     <div className="worklog-body">
       {capped ? <>
@@ -635,9 +612,11 @@ function formatMonitorEvidence(data: MonitorEventData): string {
 /** 当前要定位的搜索命中；nonce 每次跳转递增，同一处也能重新展开 */
 interface SearchFocus { query: string; nonce: number }
 
-function eventSearchText(event: TaskEvent): string {
-  const data = event.data as { args?: unknown; preview?: unknown } | undefined
-  return [event.text, data?.args, data?.preview].filter((part) => typeof part === 'string').join('\n')
+function eventSearchText(event: TaskEvent, resolvedName?: string): string {
+  if (event.kind !== 'tool') return event.text ?? ''
+  const tool = describeTool(resolvedName ?? event.text)
+  const { args, preview } = toolLogData(event)
+  return [tool.rawName, tool.label, tool.source, toolSnapshotText(args), toolSnapshotText(preview)].join('\n')
 }
 
 function monitorSearchText(group: MonitorTimelineGroup): string {
@@ -814,7 +793,8 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
   const isMultiRound = endIndex > startIndex
   const firstTurn = turnsSlice[0]
   const summaryStats = useMemo(() => {
-    const allWorkEvents: TaskEvent[] = []
+    let toolCallCount = 0
+    let durationMs = 0
     const allMonitors: MonitorTimelineGroup[] = []
     let actionCount = 0
     let replyCount = 0
@@ -823,7 +803,9 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
       for (const item of items) {
         if (item.type === 'work') {
           if (isNonEmptyWorkItem(item)) workSegmentCount++
-          for (const event of item.work) allWorkEvents.push(event)
+          const summary = summarizeWorkTools(item.work)
+          toolCallCount += summary.toolCallCount
+          durationMs += summary.elapsed
           if (item.monitors?.length) allMonitors.push(...item.monitors)
         } else if (item.type === 'action') {
           actionCount++
@@ -832,8 +814,7 @@ const ProcessFoldTurnGroup = memo(function ProcessFoldTurnGroup({
         }
       }
     }
-    const { toolCallCount, durationLabel } = summarizeWorkTools(allWorkEvents)
-    return { allMonitors, actionCount, replyCount, workSegmentCount, toolCallCount, durationLabel }
+    return { allMonitors, actionCount, replyCount, workSegmentCount, toolCallCount, durationLabel: workDurationLabel(durationMs) }
   }, [processItemsByRound])
 
   const mergedUsage = useMemo(() => {
@@ -1125,7 +1106,9 @@ function turnSearchText(turn: Turn): string {
     if (item.type === 'final' || item.type === 'text') parts.push(item.text)
     else if (item.type === 'action') {
       const a = item.action
-      if (a.kind === 'ask_user') {
+      if (a.kind === 'todo') {
+        parts.push('待办清单', ...a.todos.map((item) => item.content))
+      } else if (a.kind === 'ask_user') {
         parts.push(a.title ?? '', a.description ?? '', ...a.questions.flatMap((q) => [q.question, ...q.options]))
       } else if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup' || a.kind === 'borrow') {
         parts.push(a.to, a.reason ?? '', a.prompt)
@@ -1536,6 +1519,13 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
     target.setAttribute('data-search-focus', '')
     revealedRef.current = target
     revealDetails(target, host, searchFocus.query)
+    const workBody = target.closest<HTMLElement>('.worklog-body')
+    if (workBody) {
+      const top = target.getBoundingClientRect().top - workBody.getBoundingClientRect().top
+      if (top < 0 || top + target.getBoundingClientRect().height > workBody.clientHeight) {
+        workBody.scrollTop += top
+      }
+    }
     scrollElementTo(host, Math.max(0, host.scrollTop + target.getBoundingClientRect().top - host.getBoundingClientRect().top - 80))
   }, [searchFocus, currentMatch, visibleCount, expandSignals, renderedGroups, logRef])
 
