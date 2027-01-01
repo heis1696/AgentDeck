@@ -30,6 +30,8 @@
   letter-spacing: 0;
   white-space: nowrap;
 }
+/* 卡面上的原始 id 芯片（iss_xxx，调试用）：去边框压成背景微沉的弱灰，主识别让位给人读编号 */
+.board-card .issue-id-chip { border-color: transparent; background: color-mix(in srgb, var(--bg-inset) 70%, transparent); color: var(--text-faint); }
 .board-card .board-card-head .badge {
   flex-shrink: 0;
   padding: 1px 7px;
@@ -51,6 +53,9 @@
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+/* 主标题辨识度：主卡标题升到正文级并加重；子单卡单行、弱化灰——母单/队员子单层级一眼可分 */
+.board-card.issue-card:not(.is-subcard) .board-card-title { font-size: var(--text-body); font-weight: 650; letter-spacing: -0.011em; }
+.board-card.issue-card.is-subcard .board-card-title { font-size: var(--text-caption); font-weight: var(--weight-medium); color: var(--text-dim); -webkit-line-clamp: 1; }
 
 /* meta：单行右对齐收尾，不再换行堆积 */
 .board-card .board-card-meta {
@@ -62,10 +67,10 @@
 }
 .board-card .board-card-meta .badge {
   flex-shrink: 0;
-  padding: 1px 7px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-pill);
-  background: var(--bg-inset);
+  padding: 1px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-faint);
   font-size: var(--text-micro);
   font-weight: var(--weight-medium);
@@ -234,6 +239,13 @@
 /* 悬停统一到 --border-strong：静态描边（含状态/配色染色）恒低于悬停线；同源高亮卡保持 accent 描边（含悬停时） */
 .board-page .board-card.issue-card:hover { --card-edge: var(--border-strong); }
 .board-page .board-card.issue-card.is-related { --card-edge: var(--accent); }
+/* 队员子单卡：面内凹陷 + 细状态条 + 小圆角，与母单卡拉开层级（仍走 --card-fill 变量消费点） */
+.board-page .board-card.issue-card.is-subcard {
+  --card-fill: color-mix(in srgb, var(--bg-inset) 58%, var(--bg-raised));
+  padding: 9px 11px 8px;
+  border-left-width: 2px;
+  border-radius: var(--radius-sm);
+}
 .board-card.kind-normal { --card-accent: var(--text-dim); --kind-color: var(--text-dim); }
 .board-card.kind-delegate { --card-accent: var(--violet); --kind-color: var(--violet); }
 .board-card.kind-handoff { --card-accent: var(--accent); --kind-color: var(--accent); }
@@ -254,21 +266,25 @@
 .board-card .board-priority.priority-urgent { background: var(--status-failed); color: var(--bg-inset); }
 .board-card .board-priority.priority-high { background: var(--status-queued); color: var(--bg-inset); }
 .board-card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
-.board-card-open:focus-visible, .board-workers-toggle:focus-visible, .board-child-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
-.board-card-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; font-size: var(--text-micro); }
+.board-card-open:focus-visible, .board-workers-toggle:focus-visible, .board-child-row:focus-visible,
+.board-col-hide:focus-visible, .board-pin-open:focus-visible, .board-pin-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.board-card-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 8px; font-size: var(--text-micro); }
 /* 类型徽章与状态徽章同基线：同高（micro×1.2 + 1px 7px）、同圆角（pill）、同字重（semibold） */
 .board-kind-badge { display: inline-flex; align-items: center; color: var(--kind-color, var(--card-accent)); background: color-mix(in srgb, var(--kind-color, var(--card-accent)) 12%, transparent); padding: 1px 7px; border-radius: var(--radius-pill); font-size: var(--text-micro); font-weight: var(--weight-semibold); line-height: 1.2; }
-/* 卡片 Issue 状态徽章：与左状态条同色（--card-status），一眼可辨 */
-.board-status-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px 1px 6px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--card-status) 13%, transparent); color: var(--card-status); font-size: var(--text-micro); font-weight: var(--weight-semibold); line-height: 1.2; white-space: nowrap; }
+/* 卡片 Issue 状态徽章：去胶囊化改为「状态点 + 同色文字」，列头渐变已宣告状态，卡面只留语义色不再叠胶囊 */
+.board-status-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 0; border-radius: 0; background: transparent; color: var(--card-status); font-size: var(--text-micro); font-weight: var(--weight-semibold); line-height: 1.2; white-space: nowrap; }
 .board-status-badge .dot { width: 6px; height: 6px; background: var(--card-status); }
+/* 胶囊降噪：tags 行的信息型徽标（阶段进度/子单计数/标签等）一律去胶囊化，只留文字与 gap 分隔 */
+.board-card .board-card-tags .badge.badge-meta { padding-inline: 0; border: 0; border-radius: 0; background: transparent; color: var(--text-faint); }
 .board-running-label { color: var(--status-running); }
 .board-card .board-card-meta { flex-wrap: wrap; overflow: visible; color: var(--text-dim); font-size: var(--text-micro); }
-.board-card .board-card-meta .board-backend { border-color: var(--border); color: var(--text-dim); font-family: var(--mono); }
+.board-card .board-card-meta .board-backend { color: var(--text-faint); font-family: var(--mono); }
 .board-elapsed { font-family: var(--mono); }
 .board-updated { margin-left: auto; white-space: nowrap; }
 .board-card .board-card-start { margin-top: 8px; }
-/* ---------- 母单卡底部子单快捷跳转折叠项：默认收起，行点击直达子单（子单仍以独立卡平铺） ---------- */
-.board-workers { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--border); }
+/* ---------- 母单卡底部子单快捷跳转折叠项：默认收起，行点击直达子单（子单仍以独立卡平铺）
+   框线降噪：虚线分隔改为内凹容器底，给子单列表一块归属背景而不是再加一条线 ---------- */
+.board-workers { margin-top: 9px; padding: 6px 8px 5px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bg-inset) 64%, transparent); }
 .board-workers-toggle { display: flex; align-items: center; gap: 5px; width: 100%; padding: 2px 0; border: 0; background: transparent; color: var(--text-dim); font-size: var(--text-micro); cursor: pointer; }
 .board-workers-toggle:hover { color: var(--text); }
 .board-workers-toggle svg { transition: transform var(--duration-base) var(--ease-in-out); }
@@ -279,14 +295,14 @@
 .board-child-row .dot { flex-shrink: 0; }
 .board-child-tier { flex-shrink: 0; padding: 0 4px; border-radius: var(--radius-xs); background: var(--violet-soft); color: var(--violet); font-family: var(--mono); }
 .board-child-title { flex: 1; min-width: 0; overflow: hidden; color: var(--text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.board-child-backend { flex-shrink: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--bg-inset); color: var(--text-faint); font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; }
+.board-child-backend { flex-shrink: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--text-faint); font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; }
 .board-child-run { flex-shrink: 0; }
 .board-child-run.run-queued { color: var(--status-queued); }
 .board-child-run.run-running { color: var(--status-running); }
 .board-child-run.run-done { color: var(--ok); }
 .board-child-run.run-failed { color: var(--err); }
 .board-child-run.run-cancelled { color: var(--text-dim); }
-.board-child-diff { display: inline-flex; gap: 5px; flex-shrink: 0; margin-left: auto; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; color: var(--text-dim); }
+.board-child-diff { display: inline-flex; gap: 5px; flex-shrink: 0; margin-left: auto; padding: 0; border: 0; border-radius: 0; font-family: var(--mono); font-size: var(--text-micro); line-height: 15px; color: var(--text-dim); }
 .board-child-diff .diff-add { color: var(--ok); }
 .board-child-diff .diff-del { color: var(--err); }
 /* 运行中状态：静态描边 + 脉冲圆点表达（呼吸光环/整卡脉冲已按规范移除） */
@@ -347,9 +363,13 @@
 .board-loading-state { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 116px; color: var(--text-faint); font-size: var(--text-micro); }
 .board-drop-hint { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 34px; margin: 0 9px 9px; border: 1px dashed color-mix(in srgb, var(--accent) 58%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font-size: var(--text-micro); }
 .board-drop-hint strong { font-weight: 700; }
-.issue-board .board-col { min-height: 250px; border: 1px solid var(--border); border-radius: var(--radius-md); background: color-mix(in srgb, var(--bg-inset) 72%, var(--bg)); }
-.issue-board .board-col-head { min-height: 46px; padding-inline: 12px; background: color-mix(in srgb, var(--bg-raised) 44%, transparent); }
-.issue-board .board-col-body { min-height: 190px; }
+/* 列区密度：1440 同屏容纳五个常用列（min-width 见下方 flex 规则），980 以下仍走 .board 横向滚动 */
+.issue-board { gap: 10px; padding: 10px 12px 14px; }
+.issue-board .board-col { min-height: 220px; border: 1px solid var(--border); border-radius: var(--radius-md); background: color-mix(in srgb, var(--bg-inset) 62%, var(--bg)); }
+/* 列头不再盖平铺底（会压住上方状态渐变 tint）：状态色渐变即列身份，硬底边线让位给 tint 消隐 */
+.issue-board .board-col-head { min-height: 40px; padding-inline: 11px; border-bottom-color: transparent; }
+.issue-board .board-col-title { color: var(--text); font-size: var(--text-label); font-weight: 650; letter-spacing: -0.01em; }
+.issue-board .board-col-body { min-height: 170px; }
 .issue-board .board-col-body > .empty-state { margin: 4px; border: 1px dashed color-mix(in srgb, var(--border) 76%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--bg-raised) 35%, transparent); }
 
 @media (max-width: 980px) {
@@ -600,8 +620,8 @@
 .board-toolbar {
   flex-direction: column;
   align-items: stretch;
-  gap: 9px;
-  padding: 10px 16px;
+  gap: 8px;
+  padding: 8px 14px 9px;
   border-bottom: 1px solid var(--border);
   background: transparent;
 }
@@ -618,11 +638,11 @@
   display: inline-flex;
   align-items: center;
   height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  background: var(--bg-inset);
-  color: var(--text-dim);
+  padding: 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-faint);
   font: var(--weight-medium) var(--text-micro)/1.3 var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -743,9 +763,9 @@
   gap: 6px;
   min-height: 26px;
   padding: 0 10px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
-  background: var(--bg-raised);
+  background: transparent;
   color: var(--text-dim);
   font-size: var(--text-micro);
   font-weight: var(--weight-medium);
@@ -772,7 +792,7 @@
 .board-type-pill.kind-meeting { --type-dot: var(--type-meeting); }
 
 .board-type-pill:hover {
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text);
   background: var(--bg-hover);
 }
@@ -830,9 +850,9 @@
   gap: 5px;
   min-height: 26px;
   padding: 0 9px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
-  background: var(--bg-raised);
+  background: transparent;
   color: var(--text-dim);
   font-size: var(--text-micro);
   font-weight: var(--weight-medium);
@@ -845,7 +865,7 @@
 }
 
 .board-toggle-chip:hover {
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text);
   background: var(--bg-hover);
 }
@@ -919,15 +939,15 @@
 }
 
 .issue-board .board-col {
-  flex: 1 1 272px;
-  min-width: 264px;
+  flex: 1 1 216px;
+  min-width: 212px;
 }
 
 .issue-board .board-col-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px;
+  gap: 8px;
+  padding: 9px;
 }
 
 .board-col-hide {
@@ -1227,4 +1247,21 @@
   .board-adv-filters { gap: 5px; }
   .board-adv-field { flex: 1 1 148px; }
   .board-adv-field select { flex: 1 1 auto; width: 100%; max-width: none; }
+}
+
+/* ---------- 一次性入场微动效：列按序浮现 ----------
+   纪律：只在 html[data-effects='full'] 且未开启系统减少动效时生效；短时一次、无循环、不常驻；
+   只动画 .board-col（列内无 fixed 下拉，transform 不影响任何弹层定位；右键菜单挂在 .board-page 层）。
+   列元素 key 稳定（column.key），数据刷新不重播；旁路列展开时新列自然淡入。 */
+@keyframes board-col-reveal {
+  from { opacity: 0; transform: translateY(10px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .issue-board > .board-col { animation: board-col-reveal var(--duration-reveal) var(--ease-reveal) backwards; }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(2) { animation-delay: calc(var(--duration-reveal) * 0.12); }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(3) { animation-delay: calc(var(--duration-reveal) * 0.24); }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(4) { animation-delay: calc(var(--duration-reveal) * 0.36); }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(5) { animation-delay: calc(var(--duration-reveal) * 0.48); }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(6) { animation-delay: calc(var(--duration-reveal) * 0.6); }
+  html[data-effects='full'] .issue-board > .board-col:nth-child(7) { animation-delay: calc(var(--duration-reveal) * 0.72); }
 }

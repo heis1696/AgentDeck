@@ -198,7 +198,7 @@ html.light .mr-av.is-you { background: linear-gradient(145deg, color-mix(in srgb
 .mr-msg.is-open > .mr-mh, .mr-me > .mr-mh { padding-bottom: 4px; }
 .mr-msg-toggle { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
 .mr-mh b { font-size: var(--text-label); font-weight: 600; white-space: nowrap; }
-.mr-msg-toggle:hover b { color: var(--accent); }
+.mr-msg-toggle:is(:hover, :focus-visible) b { color: var(--accent); }
 .mr-re { display: inline-flex; align-items: center; gap: 4px; color: var(--text-faint); font-size: var(--text-micro); white-space: nowrap; }
 .mr .mr-re svg.lucide { width: 12px; height: 12px; }
 .mr-late { padding: 0 7px; border-radius: var(--radius-pill); background: var(--status-queued-bg); color: var(--status-queued-fg); font-size: var(--text-micro); white-space: nowrap; }
@@ -212,7 +212,7 @@ html.light .mr-av.is-you { background: linear-gradient(145deg, color-mix(in srgb
 .mr-msg:hover .mr-look, .mr-look:focus-visible { opacity: 1; }
 .mr-look:hover { color: var(--accent); }
 .mr-chev-btn { display: grid; flex: none; place-items: center; padding: 0; border: 0; background: none; }
-.mr-mb { max-width: 74ch; padding: 0 0 18px 38px; font-size: calc(var(--ui-font-size) + .5px); line-height: 1.75; overflow-wrap: anywhere; }
+.mr-mb { max-width: 74ch; padding: 0 0 18px 38px; font-size: var(--text-body); line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
 .mr-mb > p { white-space: pre-wrap; }
 .mr-mb .md { font-size: inherit; line-height: inherit; }
 .mr-mb .md > :first-child { margin-top: 0; }
@@ -381,9 +381,25 @@ html.light .mr-av.is-you { background: linear-gradient(145deg, color-mix(in srgb
 .mr-now { padding: 2px 0 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 
 /* ---------- 底部 ---------- */
-.mr-compose { flex: none; padding: 0 26px 12px 44px; border-top: 1px solid var(--border-strong); background: var(--bg); }
+.mr-compose { flex: none; padding: var(--space-2) 26px var(--space-3) 44px; border-top: 1px solid var(--border-strong); background: var(--panel-sheen), var(--bg-raised); }
 .mr-compose:focus-within { border-top-color: var(--border-focus); }
-.mr .mr-compose textarea { display: block; width: 100%; height: 46px; padding: 14px 0 0; border: 0; outline: 0; background: none; box-shadow: none; color: var(--text); font: inherit; resize: none; }
+.mr .mr-compose textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 46px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+  resize: none;
+}
+.mr .mr-compose textarea:focus {
+  border-color: var(--border-focus);
+  box-shadow: var(--panel-focus);
+}
 .mr-compose textarea::placeholder, .mr-q input::placeholder { color: var(--text-faint); }
 .mr-tools { display: flex; align-items: center; gap: 8px; min-height: 28px; }
 .mr .mr-tools [data-compose='send']:disabled { opacity: 1; }

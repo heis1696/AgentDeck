@@ -9,9 +9,22 @@
 
 /* ---------- 提交历史：过滤行与提示 ---------- */
 .gw-log-left { container-type: inline-size; }
-.gw-log-left .gw-log-filter { gap: var(--space-2); padding: 6px 10px; }
-.gw-log-left .gw-log-filter input { border-radius: var(--radius-xs); transition: border-color 120ms ease; }
-.gw-log-left .gw-log-filter input:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-soft); outline-offset: -1px; }
+.gw-log-left .gw-log-filter {
+  gap: var(--space-2);
+  padding: 7px 12px;
+  background: var(--panel-sheen), var(--bg-inset);
+}
+.gw-log-left .gw-log-filter input {
+  border-radius: var(--radius-sm);
+  transition: border-color var(--duration-quick) var(--ease-out), box-shadow var(--duration-quick) var(--ease-out);
+}
+.gw-log-left .gw-log-filter input:focus-visible {
+  border-color: var(--border-focus);
+  background: var(--bg-input-focus);
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+  box-shadow: var(--panel-focus);
+}
 .gw-log-hint {
   margin-left: auto;
   flex: none;
@@ -21,10 +34,9 @@
 }
 
 /* ---------- 提交行：软底选中 + 内嵌强调条（原型 .selected） ---------- */
-.gw-commit-row { transition: background-color 100ms ease; }
-.gw-commit-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 1; }
-.gw-commit-row.selected { background: var(--bg-selected); box-shadow: inset 3px 0 0 var(--accent); }
-.gw-commit-row.selected .gw-commit-msg { color: var(--text); font-weight: 600; }
+.gw-commit-row:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: -2px; box-shadow: inset 0 0 0 2px var(--accent-soft); z-index: 1; }
+.gw-commit-row.selected { background: var(--panel-sheen), var(--bg-selected); box-shadow: inset 3px 0 0 var(--accent); }
+.gw-commit-row.selected .gw-commit-msg { color: var(--text); font-weight: var(--weight-semibold); }
 .gw-commit-row.compare-picked.selected { box-shadow: inset 3px 0 0 var(--accent); }
 .gw-graph-list:focus-visible { outline: none; }
 
@@ -36,6 +48,7 @@
   width: 18px;
   height: 18px;
   border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--gw-author) 38%, transparent);
   background: color-mix(in srgb, var(--gw-author) 26%, var(--bg-raised));
   color: var(--text);
   font-size: var(--text-micro);
@@ -83,10 +96,11 @@
   gap: var(--space-2);
   max-width: min(92%, 460px);
   margin: var(--space-3) auto;
-  padding: var(--space-2) var(--space-3);
-  border: 1px dashed var(--border);
+  padding: var(--space-3) var(--space-4);
+  border: 1px dashed var(--border-strong);
   border-radius: var(--radius-md);
-  background: var(--bg-inset);
+  background: var(--panel-sheen), var(--bg-inset);
+  box-shadow: var(--card-shadow);
   color: var(--text-dim);
   font-size: var(--text-caption);
   text-align: center;
@@ -109,18 +123,24 @@
 
 /* ---------- 提交详情侧栏 ---------- */
 .gw-log-right { container-type: inline-size; }
-.gw-log-right .gw-commit-meta { gap: 5px; padding: 8px 12px; }
-.gw-log-right .gw-commit-title { font-size: var(--text-body); line-height: 1.4; overflow-wrap: anywhere; }
+.gw-log-right .gw-commit-meta {
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--panel-sheen), var(--bg-raised);
+}
+.gw-log-right .gw-commit-title { font-size: var(--text-title-sm); font-weight: var(--weight-semibold); line-height: 1.4; overflow-wrap: anywhere; }
 .gw-commit-refs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .gw-commit-refs .gw-ref-chip { max-width: 100%; overflow: hidden; }
 .gw-commit-body {
   max-height: 7.2em;
   overflow-y: auto;
   flex: none;
-  padding: 6px 8px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: var(--radius-xs);
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--nav-active-border);
+  border-radius: var(--radius-sm);
   background: var(--bg-inset);
+  color: var(--text);
   font-size: var(--text-caption);
   line-height: 1.6;
 }
@@ -129,14 +149,20 @@
 
 /* ---------- 双引用对比：方向标签与互换按钮 ---------- */
 .gw-compare-pane { container-type: inline-size; }
-.gw-compare-ref { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.gw-compare-pane .gw-compare-bar { background: var(--panel-sheen), var(--bg-raised); }
+.gw-compare-ref { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .gw-compare-tag {
   flex: none;
-  color: var(--text-faint);
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--text-dim);
   font-size: var(--text-micro);
-  letter-spacing: 0.08em;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.06em;
 }
-.gw-compare-pane .gw-compare-swap { flex: none; border: 1px solid var(--border); border-radius: var(--radius-pill); padding-inline: 7px; }
+.gw-compare-pane .gw-compare-swap { flex: none; border: 1px solid var(--border); border-radius: var(--radius-pill); padding-inline: 8px; transition: border-color var(--duration-quick) var(--ease-out), color var(--duration-quick) var(--ease-out); }
 .gw-compare-pane .gw-compare-swap:hover { border-color: var(--nav-active-border); color: var(--accent); background: var(--accent-soft); }
 .gw-compare-pane .gw-sec-bar { gap: 6px; }
 
@@ -162,10 +188,10 @@
 .gw-dialog.gw-rebase-dialog {
   width: min(560px, calc(100vw - 32px));
   max-height: min(86vh, calc(100vh - 32px));
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-raised);
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--panel-sheen), var(--bg-overlay);
   box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
@@ -220,10 +246,10 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  padding: 6px 10px;
-  border: 1px dashed var(--border);
+  padding: 7px 11px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--panel-sheen), var(--bg-inset);
   font-size: var(--text-label);
 }
 
@@ -295,7 +321,9 @@
 
 .gw-rebase-plan {
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: var(--card-shadow);
   overflow: hidden;
   flex: none;
 }
@@ -539,5 +567,17 @@
 @media (prefers-reduced-motion: reduce) {
   .gw-rebase-bar span {
     transition: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .gw-log-right .gw-commit-meta,
+  html[data-effects='full'] .gw-log-state,
+  html[data-effects='full'] .gw-rebase-onto-box,
+  html[data-effects='full'] .gw-rebase-plan {
+    animation: gw-history-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  @keyframes gw-history-reveal {
+    from { opacity: 0; transform: translateY(4px); }
   }
 }

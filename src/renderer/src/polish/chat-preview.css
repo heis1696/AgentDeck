@@ -21,6 +21,7 @@
   flex-shrink: 0;
 }
 .pv-header {
+  background: var(--panel-sheen), var(--bg-raised);
   flex-wrap: wrap;
   row-gap: var(--space-1);
 }
@@ -59,6 +60,9 @@
 .workspace-preview :is(.workspace-preview-bar, .workspace-preview-message, .pv-subbar, .pv-dev-bar, .pv-console-head, .pv-sheet-tabs, .pv-binary-actions) button:is(:hover, :focus-visible):not(:disabled) {
   background: var(--bg-hover);
   color: var(--accent);
+}
+.workspace-preview button:focus-visible {
+  outline-offset: var(--focus-ring-inset);
 }
 .workspace-preview button:disabled {
   opacity: var(--disabled-opacity);

@@ -398,6 +398,7 @@
   border-radius: var(--radius-md);
   background: var(--chat-code-bg);
   overflow: hidden;
+  min-width: 0;
 }
 .md-code[data-lang-tone='ts'] { --lang-accent: var(--code-tone-ts); }
 .md-code[data-lang-tone='js'] { --lang-accent: var(--code-tone-js); }
@@ -441,10 +442,23 @@
   color: var(--text-dim);
 }
 /* 复制按钮悬停跟随语言色；已复制(.ok)态维持 --ok 反馈不被覆盖 */
-.md-code-copy:not(.ok):hover {
+.md-code-copy:not(.ok):is(:hover, :focus-visible) {
   border-color: var(--lang-accent);
   background: color-mix(in srgb, var(--lang-accent) 10%, transparent);
   color: var(--lang-accent);
+}
+
+/* Keep the language bar and copy control readable over horizontally scrolling code. */
+.wb-stage .md-code:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: var(--panel-focus);
+}
+.wb-stage .md .md-code pre {
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-label);
+}
+.wb-stage .md-code-copy:focus-visible {
+  outline-offset: var(--focus-ring-inset);
 }
 
 /* diff 行级着色（渲染层产出 .tok-diff-add / .tok-diff-del 时生效） */

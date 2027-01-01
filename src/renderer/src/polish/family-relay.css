@@ -380,10 +380,10 @@
 .fn-composer {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-inset);
+  background: var(--panel-sheen), var(--bg-inset);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .fn-textarea {
@@ -402,11 +402,13 @@
 }
 
 .fn-textarea:focus {
-  border-color: var(--accent);
+  border-color: var(--border-focus);
+  box-shadow: var(--panel-focus);
 }
 
 .fn-composer-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -454,7 +456,7 @@
   transition: border-color var(--duration-quick) var(--ease-in-out);
 }
 
-.fn-card:hover {
+.fn-card:is(:hover, :focus-within) {
   border-color: var(--border-strong);
 }
 
@@ -531,7 +533,7 @@
   opacity: 0.72;
 }
 
-.fn-card:hover .fn-actions {
+.fn-card:is(:hover, :focus-within) .fn-actions {
   opacity: 1;
 }
 
@@ -548,12 +550,12 @@
   justify-content: center;
 }
 
-.fn-icon-btn:hover {
+.fn-icon-btn:is(:hover, :focus-visible) {
   background: var(--bg-hover);
   color: var(--text);
 }
 
-.fn-icon-btn.is-danger:hover {
+.fn-icon-btn.is-danger:is(:hover, :focus-visible) {
   background: var(--status-failed-bg);
   color: var(--status-failed-fg);
 }
@@ -563,9 +565,9 @@
 }
 
 .fn-body {
-  font-size: var(--text-caption);
+  font-size: var(--text-label);
   color: var(--text);
-  line-height: var(--leading-normal);
+  line-height: var(--leading-relaxed);
   white-space: pre-wrap;
   word-break: break-word;
 }

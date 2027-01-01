@@ -31,7 +31,7 @@ html.is-private-tabs body {
   align-items: center;
   gap: 4px;
   height: 40px;
-  padding: 0 6px 0 8px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-inset);
 }
@@ -39,24 +39,49 @@ html.is-private-tabs body {
   flex: 1;
   min-width: 0;
   display: flex;
-  gap: 2px;
+  align-items: center;
+  gap: 3px;
   /* 选中标签的描边画在盒子外，留 1px 免得被滚动容器裁掉 */
   padding: 1px;
   overflow-x: auto;
   scrollbar-width: none;
 }
 .ptb-tab {
-  flex: 0 1 168px;
+  position: relative;
+  flex: 0 1 176px;
   min-width: 84px;
   display: flex;
   align-items: center;
   height: 30px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: var(--text-caption);
+  transition:
+    border-color var(--duration-quick) var(--ease-out),
+    color var(--duration-quick) var(--ease-out);
 }
-.ptb-tab:hover { background: var(--bg-hover); }
-.ptb-tab.is-on { background: var(--bg-raised); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+.ptb-tab:hover:not(.is-on) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.ptb-tab.is-on {
+  background: var(--panel-sheen), var(--bg-raised);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  box-shadow: var(--seg-active-shadow);
+}
+.ptb-tab.is-on::after {
+  content: '';
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: 0;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-line-gradient);
+  pointer-events: none;
+}
 .ptb-tab > [role='tab'] {
   flex: 1;
   min-width: 0;
@@ -73,6 +98,7 @@ html.is-private-tabs body {
   white-space: nowrap;
   cursor: pointer;
 }
+.ptb-tab.is-on > [role='tab'] { font-weight: var(--weight-semibold); }
 .ptb-ico {
   flex: none;
   width: 28px;
@@ -85,11 +111,16 @@ html.is-private-tabs body {
   background: none;
   color: var(--text-dim);
   cursor: pointer;
+  transition: color var(--duration-quick) var(--ease-out);
 }
 .ptb-ico:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .ptb-ico:disabled { opacity: 0.35; cursor: default; }
 .ptb-ico svg { width: 15px; height: 15px; }
-.ptb-tab .ptb-ico { width: 22px; height: 22px; margin-right: 4px; }
+.ptb-tab .ptb-ico { width: 22px; height: 22px; margin-right: 4px; border-radius: var(--radius-xs); }
+.ptb-tab:not(.is-on) .ptb-ico { opacity: 0.72; }
+.ptb-tab:hover .ptb-ico,
+.ptb-tab:focus-within .ptb-ico,
+.ptb-tab .ptb-ico:focus-visible { opacity: 1; }
 .ptb-tab .ptb-ico svg { width: 12px; height: 12px; }
 
 /* 工具栏 */
@@ -98,28 +129,48 @@ html.is-private-tabs body {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   height: 44px;
-  padding: 0 8px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border);
+  background: var(--panel-sheen), var(--bg-raised);
 }
 .ptb-url {
   flex: 1;
   min-width: 0;
   height: 30px;
   margin: 0 6px;
-  padding: 0 12px;
+  padding: 0 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--bg-inset);
   color: var(--text);
   font-family: inherit;
   font-size: var(--text-caption);
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-out);
 }
-.ptb .ptb-url:focus { outline: 2px solid var(--border-focus); outline-offset: 0; background: var(--bg-input-focus); }
-.ptb :is(.ptb-ico, [role='tab']):focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.ptb .ptb-url:hover:not(:disabled):not(:focus) { border-color: var(--border-strong); }
+.ptb .ptb-url:focus {
+  outline: 2px solid transparent;
+  border-color: var(--border-focus);
+  background: var(--bg-input-focus);
+  box-shadow: var(--panel-focus);
+}
+.ptb .ptb-url[aria-invalid='true'] { border-color: var(--status-failed); }
+.ptb .ptb-url[aria-invalid='true']:focus { box-shadow: 0 0 0 3px var(--status-failed-bg); }
+.ptb :is(.ptb-ico, [role='tab']):focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+  box-shadow: var(--panel-focus);
+}
 .ptb :is(.btn, .ptb-link, .ptb-input):focus-visible,
-.ptb-seg label:focus-within { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.ptb-seg label:focus-within {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  box-shadow: var(--panel-focus);
+}
 
 /* 压在工具栏下边线上，不占高度：否则每次加载网页都会跟着缩放一次 */
 .ptb-load {
@@ -145,37 +196,77 @@ html[data-effects='calm'] .ptb-load::after { animation: none; }
 .ptb-note {
   flex: none;
   margin: 0;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--status-failed-bg);
+  padding: 7px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--status-failed) 28%, var(--border));
+  border-left: 3px solid var(--status-failed);
+  background: var(--panel-sheen), var(--status-failed-bg);
   color: var(--status-failed-fg);
   font-size: var(--text-caption);
+  line-height: var(--leading-tight);
 }
 
-/* 内容区 */
-.ptb-view { position: relative; flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
+/* 内容区：留给原生 WebContentsView 的矩形宿主，保持几何零干扰 */
+.ptb-view {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background-color: var(--bg);
+  background-image: var(--canvas-image);
+  background-size: var(--canvas-size);
+}
 .ptb-shot { position: absolute; inset: 0; width: 100%; height: 100%; }
 .ptb-status { height: 100%; margin: 0; display: grid; place-content: center; color: var(--text-dim); font-size: var(--text-caption); }
-.ptb-start { max-width: 400px; margin: 0 auto; padding: 48px 24px; display: grid; gap: 20px; }
-.ptb-start h2 { margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); }
-.ptb-hint { margin: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.ptb-start {
+  width: min(472px, calc(100% - 32px));
+  margin: clamp(16px, 5vh, 48px) auto;
+  padding: var(--space-6);
+  display: grid;
+  gap: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel-sheen), var(--bg-raised);
+  box-shadow: var(--card-shadow), inset 0 1px 0 color-mix(in srgb, var(--edge) 6%, transparent);
+}
+.ptb-start h2 {
+  margin: 0;
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.ptb-hint { margin: 0; color: var(--text-dim); font-size: var(--text-caption); line-height: var(--leading-normal); }
 .ptb-hint.is-err { color: var(--status-failed-fg); }
-.ptb-field { display: grid; gap: 8px; font-size: var(--text-caption); }
+.ptb-field {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-caption);
+}
+.ptb-field > span { color: var(--text); font-weight: var(--weight-medium); }
 .ptb-seg {
   position: relative;
   display: inline-flex;
   justify-self: start;
   padding: 3px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-inset);
 }
-.ptb-seg label { padding: 4px 12px; border-radius: var(--radius-sm); color: var(--text-dim); cursor: pointer; }
+.ptb-seg label {
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color var(--duration-quick) var(--ease-out);
+}
+.ptb-seg label:hover:not(.is-on) { color: var(--text); }
 .ptb-seg label.is-on {
   background: var(--bg-raised);
   color: var(--text);
   font-weight: var(--weight-semibold);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--edge) 12%, transparent);
+  box-shadow: var(--seg-active-shadow);
 }
 /* 隐藏但保留键盘操作的原生 radio */
 .ptb-seg input { position: absolute; opacity: 0; pointer-events: none; }
@@ -186,32 +277,80 @@ html[data-effects='calm'] .ptb-load::after { animation: none; }
   padding: 0 12px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  background: var(--bg-raised);
+  background: var(--bg-inset);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--text-caption);
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-base) var(--ease-out);
+}
+.ptb-input:focus {
+  outline: none;
+  border-color: var(--border-focus);
+  background: var(--bg-input-focus);
+  box-shadow: var(--panel-focus);
 }
 .ptb-error {
-  height: 100%;
+  min-height: 100%;
   box-sizing: border-box;
   display: grid;
   place-content: center;
   justify-items: center;
-  gap: 10px;
-  padding: 24px;
+  gap: var(--space-3);
+  padding: var(--space-6);
   text-align: center;
 }
-.ptb-error strong { font-size: var(--text-title-sm); }
+.ptb-error strong {
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.ptb-error .ptb-hint { max-width: 40ch; }
 .ptb-error .btn { min-height: var(--control-sm); }
 .ptb-link {
   justify-self: start;
-  padding: 0;
+  padding: 2px 0;
   border: 0;
+  border-radius: var(--radius-xs);
   background: none;
   color: var(--accent);
   font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: pointer;
+  transition: color var(--duration-quick) var(--ease-out);
 }
+.ptb-link:hover { color: var(--accent-hover); }
 
 /* 导航栏圆点：还有网页开着 */
 .rail-widget-dot.ptb-rail-dot { background: var(--accent); }
+
+@media (max-width: 560px) {
+  .ptb-tabs { padding-inline: 6px; }
+  .ptb-bar { padding-inline: 6px; }
+  .ptb-start { width: calc(100% - 24px); margin: 16px auto; padding: var(--space-4); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .ptb-tab.is-on::after {
+    transform-origin: center;
+    animation: ptb-tab-bar var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  html[data-effects='full'] .ptb-start,
+  html[data-effects='full'] .ptb-error,
+  html[data-effects='full'] .ptb-note {
+    animation: ptb-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  html[data-effects='full'] .ptb-ico:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+}
+@keyframes ptb-tab-bar {
+  from { opacity: 0; transform: scaleX(0.35); }
+}
+@keyframes ptb-reveal {
+  from { opacity: 0; transform: translateY(6px); }
+}

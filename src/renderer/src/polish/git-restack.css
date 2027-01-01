@@ -6,11 +6,11 @@
   flex-wrap: wrap;
   gap: 5px;
   align-items: center;
-  padding: 5px 8px;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-inset);
-  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-sheen), var(--bg-inset);
+  border-radius: var(--radius-sm);
   font-size: var(--text-caption);
   color: var(--text-dim);
 }
@@ -57,8 +57,9 @@
 }
 
 .gw-tree-item.gw-branch-row:focus-visible {
-  outline: var(--focus-ring-width) solid var(--border-focus);
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-inset);
+  box-shadow: var(--panel-focus);
 }
 
 .gw-tree-item.gw-branch-row .gw-clip {
@@ -92,10 +93,10 @@
 .gw-dialog.gw-restack-dialog {
   width: min(440px, calc(100vw - var(--space-8)));
   max-height: min(86vh, calc(100vh - var(--space-8)));
-  padding: 14px var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-raised);
+  padding: 16px var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--panel-sheen), var(--bg-overlay);
   box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
@@ -130,10 +131,10 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 6px 10px;
   align-items: center;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg);
+  background: var(--panel-sheen), var(--bg-inset);
 }
 
 .gw-restack-onto-label {
@@ -192,6 +193,8 @@
 .gw-restack-table {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: var(--card-shadow);
   overflow: hidden;
   flex: none;
 }
@@ -312,7 +315,7 @@
   padding-inline-start: var(--space-4);
   font-family: var(--font-mono);
   font-size: var(--text-micro);
-  color: var(--text-dim);
+  color: var(--text);
 }
 
 .gw-restack-files li {
@@ -334,4 +337,15 @@
   flex: none;
   margin-top: 3px;
   accent-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .gw-restack-onto,
+  html[data-effects='full'] .gw-restack-table,
+  html[data-effects='full'] .gw-restack-note {
+    animation: gw-restack-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  @keyframes gw-restack-reveal {
+    from { opacity: 0; transform: translateY(4px); }
+  }
 }

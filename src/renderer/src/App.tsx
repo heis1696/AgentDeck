@@ -650,7 +650,12 @@ export function App() {
     />
     <header className="app-titlebar" aria-label="窗口标题栏">
       <div className={`app-titlebar-brand brand${showTitlebarTabs ? ' is-compact' : ''}`} aria-label="AgentDeck">
-        <span className="brand-mark">A</span>
+        <span className="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+            <path d="M1.5 16 8.6 3.6a1.6 1.6 0 0 1 2.8 0L18.5 16h-3.9L10 7.7 5.4 16z" />
+            <path d="m8.3 16 1.7-3 1.7 3z" />
+          </svg>
+        </span>
         {!showTitlebarTabs && <span className="app-titlebar-name">AgentDeck</span>}
       </div>
       <div className={`app-titlebar-center${showTitlebarTabs ? ' has-tabs' : ''}`}>

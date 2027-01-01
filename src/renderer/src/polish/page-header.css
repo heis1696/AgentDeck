@@ -7,7 +7,7 @@ header.view-header[data-page-header] {
   min-height: 72px;
   padding: var(--space-4) 24px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--header-bg);
+  background: var(--panel-sheen), var(--header-bg);
   color: var(--text);
   position: relative;
 }
@@ -34,6 +34,7 @@ header.view-header[data-page-header] .view-header-icon {
   height: 20px;
   border-radius: var(--radius-xs);
   background: var(--accent-soft);
+  box-shadow: 0 0 0 4px var(--accent-soft);
   color: var(--accent);
 }
 header.view-header[data-page-header] .view-header-icon svg { width: 16px; height: 16px; }
@@ -56,8 +57,8 @@ header.view-header[data-page-header] .view-header-count {
   padding: 2px 7px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
-  background: var(--bg-raised);
-  color: var(--text-dim);
+  background: var(--accent-soft);
+  color: var(--accent);
   font: var(--weight-medium) var(--text-micro)/var(--leading-tight) var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: center;
@@ -105,4 +106,40 @@ header.view-header[data-page-header] .view-header-actions .command-trigger { min
   }
   header.view-header[data-page-header] .view-header-meta { width: 100%; }
   header.view-header[data-page-header] .view-header-actions { flex-wrap: wrap; }
+}
+
+/* Keep artwork in the free space between heading and commands. */
+.view-header-art {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 74%;
+  height: 100%;
+  pointer-events: none;
+  color: color-mix(in srgb, var(--accent) 56%, var(--accent-2));
+  opacity: .4;
+  mask-image: linear-gradient(90deg, transparent, currentColor 46%, currentColor 70%, transparent);
+}
+.view-header-art ~ * { position: relative; }
+header:has(.view-header-actions) > .view-header-art {
+  mask-image: linear-gradient(90deg, transparent 8%, currentColor 38%, transparent 72%);
+  opacity: .27;
+}
+@container main (max-width: 900px) {
+  header:has(.view-header-actions, .view-header-meta) > .view-header-art { display: none; }
+}
+html[data-skin='ink'] .view-header-art { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .view-header-art path {
+    animation: header-trace 720ms var(--ease-reveal);
+  }
+  html[data-effects='full'] .view-header-title {
+    animation: header-rise var(--duration-reveal) var(--ease-reveal);
+  }
+}
+@keyframes header-trace {
+  from { stroke-dasharray: 0 1200; }
+  to { stroke-dasharray: 1200 1200; }
+}
+@keyframes header-rise {
+  from { opacity: .25; transform: translateY(5px); }
 }

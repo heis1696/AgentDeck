@@ -418,10 +418,24 @@ export function WorkspaceView({
   const kindTabs = (
     <div className="workspace-types" role="tablist" aria-label="Issue 类型">
       {KINDS.map(({ key, label, icon: Icon }) => (
-        <button key={key} role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
+        <button key={key} type="button" role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
           <Icon size={13} aria-hidden="true" /> {label}
         </button>
       ))}
+    </div>
+  )
+  const modalHeader = variant === 'modal' && (
+    <div className="qc-head">
+      <h2 id="quick-create-title">快捷新建</h2>
+      {kindTabs}
+      <div className="qc-head-right">
+        <kbd>Esc</kbd>
+        {onClose && (
+          <button type="button" className="icon-btn qc-close-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
+            <X size={15} aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </div>
   )
   const meetingForm = (
@@ -454,17 +468,7 @@ export function WorkspaceView({
     if (variant === 'modal') {
       return (
         <div className="qc-modal-form">
-          <div className="qc-head">
-            {kindTabs}
-            <div className="qc-head-right">
-              <kbd>Esc</kbd>
-              {onClose && (
-                <button type="button" className="icon-btn qc-close-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
-                  <X size={15} aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          </div>
+          {modalHeader}
           <div className="qc-body">{meetingForm}</div>
         </div>
       )
@@ -475,20 +479,11 @@ export function WorkspaceView({
   if (variant === 'modal') {
     return (
       <div className="qc-modal-form">
-        <div className="qc-head">
-          {kindTabs}
-          <div className="qc-head-right">
-            <kbd>Esc</kbd>
-            {onClose && (
-              <button type="button" className="icon-btn qc-close-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
-                <X size={15} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        </div>
+        {modalHeader}
 
         <div className="qc-body">
           <div className="workspace-composer qc-composer" ref={composerRef}>
+            <label className="composer-label" htmlFor="quick-create-prompt">{COMPOSER_LABEL[promptKind]}</label>
             {fileMenuExpanded && (
               <WorkspaceFileMenu
                 items={fileMenuItems}
@@ -505,6 +500,7 @@ export function WorkspaceView({
             )}
             <textarea
               ref={promptRef}
+              id="quick-create-prompt"
               className="workspace-prompt"
               value={prompt}
               rows={4}
@@ -644,13 +640,14 @@ export function WorkspaceView({
 
   return (
     <div className="workspace">
-      <div className="workspace-card">
-        {/* 创建表单的标题降为次级（主标题在 Issue 共享页头）；问候语与宣传式引导已移除 */}
-        <div className="section-heading"><h3>新建 Issue</h3></div>
-        {kindTabs}
-        <div className="suggest-row">
+      <section className="workspace-card" aria-labelledby="issue-create-title">
+        <header className="workspace-create-head">
+          <h2 id="issue-create-title">新建 Issue</h2>
+          {kindTabs}
+        </header>
+        <div className="suggest-row" role="group" aria-label="任务模板">
           {activeSuggestions.map((sg) => (
-            <button key={sg} className="suggest-chip" onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
+            <button key={sg} type="button" className="suggest-chip" aria-pressed={prompt === sg} onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
               {sg}
             </button>
           ))}
@@ -663,7 +660,7 @@ export function WorkspaceView({
         )}
         {goalFieldsBlock}
         <div className="workspace-composer" ref={composerRef}>
-          <div className="composer-label">{COMPOSER_LABEL[promptKind]}</div>
+          <label className="composer-label" htmlFor="issue-create-prompt">{COMPOSER_LABEL[promptKind]}</label>
           {fileMenuExpanded && (
             <WorkspaceFileMenu
               items={fileMenuItems}
@@ -679,6 +676,7 @@ export function WorkspaceView({
           )}
           <textarea
             ref={promptRef}
+            id="issue-create-prompt"
             className="workspace-prompt"
             value={prompt}
             rows={3}
@@ -753,11 +751,11 @@ export function WorkspaceView({
         {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
         {selectedAgent && (
           <p className="trigger-preview" title="触发预览">
-            <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
+            <Zap size={13} aria-hidden="true" /> <span>将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
             {isLeader ? ` · 领队，可自行派工给 ${subCount} 名队员` : ''}
             {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
             {!hasWorkdir ? ' · 不分配工作区' : ''}
-            {handoff.trim() ? ' · 含交接备注' : ''}）
+            {handoff.trim() ? ' · 含交接备注' : ''}）</span>
           </p>
         )}
         {kind === 'task' && <div className="handoff-zone">{continuousRelayToggle}{continuousRelayHint}</div>}
@@ -778,7 +776,7 @@ export function WorkspaceView({
         <p className="hint workspace-hint">
           Enter 发送 · Shift+Enter 换行 · 权限模式跟随设置
         </p>
-      </div>
+      </section>
     </div>
   )
 }

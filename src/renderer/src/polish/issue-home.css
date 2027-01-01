@@ -106,8 +106,8 @@
 /* ---------- 最近任务：有限行式入口，不与新建表单争夺主视觉 ---------- */
 .issue-recent {
   flex: 0 0 auto;
-  width: min(920px, calc(100% - 48px));
-  margin: 12px 24px 0;
+  width: min(var(--issue-form-width), calc(100% - 2 * var(--issue-gutter)));
+  margin: var(--space-3) auto var(--space-5);
   padding: 10px 0 0;
   border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
 }
@@ -154,76 +154,150 @@
 .agent-picker-option-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .agent-picker-option-text strong { overflow: hidden; font-size: var(--text-caption); text-overflow: ellipsis; white-space: nowrap; }
 .agent-picker-empty-state { margin: 12px 6px; color: var(--text-faint); font-size: var(--text-micro); text-align: center; }
-.issue-home .workspace {
+.main .issue-home {
+  --issue-gutter: clamp(var(--space-4), 3vw, var(--space-6));
+  --issue-form-width: 960px;
+}
+
+.main .issue-home .workspace {
   flex: none;
   height: auto;
+  min-width: 0;
   min-height: 0;
   overflow: visible;
-  padding: 24px clamp(16px, 4vw, 48px) 44px;
-}
-.issue-home .workspace-card { width: min(920px, 100%); padding-bottom: 10px; }
-.issue-home .workspace-lead { max-width: 620px; margin-bottom: 0; }
-.issue-home .workspace-types { margin-bottom: 12px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-inset); }
-.issue-home .workspace-types button { border-radius: var(--radius-sm); transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out); }
-.issue-home .workspace-types button.active { background: var(--bg-raised); color: var(--text); box-shadow: var(--seg-active-shadow); }
-.issue-home .suggest-row { margin-bottom: 22px; }
-.issue-home .suggest-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: var(--radius-pill); border-color: var(--border); background: var(--bg-raised); box-shadow: var(--btn-shadow); }
-/* 悬停与快捷新建弹窗的建议词同一语言：描边到 --border-strong，不抢 accent */
-.issue-home .suggest-chip:hover { border-color: var(--border-strong); background: var(--bg-hover); color: var(--text); }
-.issue-home .workspace-agent-loading { display: flex; align-items: center; gap: 7px; min-height: 40px; margin-bottom: 14px; color: var(--text-faint); font-size: var(--text-micro); }
-.issue-home .workspace-card > .field, .issue-home .workspace-mode-fields { margin-top: 14px; }
-.issue-home .workspace-mode-fields { padding-top: 14px; border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
-.issue-home .workspace-composer { margin-top: 20px; padding-top: 16px; border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
-.issue-home .workspace-prompt { min-height: 150px; border-radius: var(--radius-lg); border-color: var(--border); background: var(--card-bg); box-shadow: var(--card-shadow); }
-.issue-home .workspace-context { margin-top: 12px; }
-/* 「规则 / 记忆」按钮与工作区框同排：styles.css 的 .workspace-context > div 纵向规则会把它压成上下堆叠（宽屏对齐缺陷），页内改回横排 */
-.issue-home .workspace-context-actions { flex-direction: row; }
-/* 新建页控件统一：Agent 选择框与工作区框同高（40px）、Git 状态条与唤醒提示描边统一到 --border */
-.issue-home .workspace-switcher { min-height: 40px; }
-.issue-home .workspace-git-card { border-color: var(--border); }
-.issue-home .trigger-preview { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-md); background: var(--nav-active-bg); }
-.issue-home .workspace-actions { justify-content: flex-end; }
-.issue-home .workspace-actions .btn { min-width: 104px; }
-.issue-home .handoff-toggle { display: inline-flex; align-items: center; gap: 4px; }
-
-/* The Issue composer is a studio reading surface, centered cleanly at balanced column width. */
-.main .issue-home .workspace {
-  min-width: 0;
-  padding: 28px 24px 40px;
+  padding: var(--space-4) var(--issue-gutter) var(--space-1);
   background: transparent;
 }
+
 .main .issue-home .workspace-card {
-  width: min(880px, 100%);
+  display: grid;
+  gap: var(--space-3);
+  width: min(var(--issue-form-width), 100%);
   margin: 0 auto;
-  padding: 0 0 28px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
+  padding: var(--space-4) clamp(var(--space-3), 2vw, var(--space-5));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel-sheen), var(--card-bg);
+  box-shadow: var(--card-shadow);
 }
-.main .issue-home .issue-recent {
-  width: min(880px, calc(100% - 48px));
-  margin: 8px auto 36px;
-}
-.main .issue-home .workspace-card > .section-heading { margin-bottom: var(--space-4); }
-.main .issue-home .workspace-card > .section-heading h3 { font-size: var(--text-section-title); }
 
-@container main (max-width: 760px) {
-  .main .issue-home .workspace { padding-left: 16px; padding-right: 16px; }
+.workspace-create-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+.workspace-create-head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-title);
+  letter-spacing: -.02em;
+}
+
+.issue-home .workspace-types {
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+.issue-home .workspace-types button {
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+}
+.issue-home .workspace-types button.active {
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  color: var(--accent);
+}
+
+.issue-home .suggest-row { margin: 0; }
+.issue-home .suggest-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+  border-color: var(--border);
+  background: var(--bg-raised);
+}
+.issue-home .suggest-chip:is(:hover, [aria-pressed='true']) {
+  border-color: var(--nav-active-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.issue-home .workspace-agent-loading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-height: 32px;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.issue-home .workspace-card .field { min-width: 0; margin: 0; }
+.issue-home .workspace-card .field > span { font-size: var(--text-caption); }
+.issue-home .workspace-card .agent-picker-trigger { width: 100%; }
+
+.issue-home .workspace-composer { display: grid; gap: var(--space-2); min-width: 0; }
+.issue-home .workspace-prompt {
+  display: block;
+  min-height: clamp(100px, 18vh, 160px);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border-color: var(--border);
+  background: var(--bg-inset);
+  resize: vertical;
+}
+.issue-home .workspace-context {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.issue-home .workspace-context .ws-switch { max-width: none; flex: 1 1 230px; }
+.issue-home .workspace-context .workspace-context-actions { flex-direction: row; gap: var(--space-2); }
+.issue-home .workspace-switcher { min-height: 40px; }
+.issue-home .workspace-git-card { margin: 0; border-color: var(--border); }
+
+.issue-home .workspace-actions {
+  justify-content: flex-end;
+  margin: 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.issue-home .trigger-preview {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  overflow-wrap: anywhere;
+}
+.issue-home .trigger-preview svg { flex: none; color: var(--accent); }
+.issue-home .workspace-card > :is(.handoff-zone, .hint) { margin: 0; }
+.issue-home .handoff-toggle { display: inline-flex; align-items: center; gap: var(--space-1); }
+
+@media (max-height: 640px) {
+  .main .issue-home .workspace { padding-top: var(--space-2); }
+  .main .issue-home .workspace-card { gap: var(--space-2); padding-block: var(--space-3); }
+  .issue-home .workspace-composer { gap: var(--space-1); }
+  .issue-home .workspace-prompt { min-height: 90px; padding-block: var(--space-2); }
+  .issue-home .workspace-actions { padding-top: var(--space-2); }
 }
 
 @media (max-width: 680px) {
-  .issue-open-strip { padding-inline: 14px; }
-  .issue-recent { width: calc(100% - 28px); margin-inline: 14px; }
-  .issue-home .workspace { padding: 20px 14px 32px; }
+  .issue-open-strip { padding-inline: var(--space-3); }
   .issue-home .workspace-types { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
-  .issue-home .workspace-types button { justify-content: center; min-width: 0; padding-inline: 6px; }
-  .issue-home .workspace-types button svg { flex: 0 0 auto; }
-  .issue-home .workspace-actions { justify-content: stretch; }
-  .issue-home .workspace-actions .btn { flex: 1; min-width: 0; }
-}
-@media (max-width: 420px) {
-  .issue-home .suggest-row { display: grid; grid-template-columns: 1fr; }
-  .issue-home .suggest-chip { width: 100%; text-align: left; }
-  .issue-home .workspace-prompt { min-height: 128px; }
+  .issue-home .workspace-types button { min-width: 0; padding-inline: var(--space-1); }
+  .issue-home .workspace-types button svg { flex: none; }
+  .issue-home .workspace-actions .btn { flex: 1; }
 }

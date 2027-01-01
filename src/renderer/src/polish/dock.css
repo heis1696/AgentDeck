@@ -36,6 +36,21 @@
   box-shadow: var(--shadow-pop);
   background: var(--app-shell);
 }
+/* Keep fixed descendants in viewport coordinates during drawer entry. */
+.wb-shell .wb-right-drawer {
+  animation: none;
+}
+.wb-shell .wb-drawer-head {
+  background-image: var(--panel-sheen);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .wb-shell .wb-right-drawer {
+    animation: dock-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+}
+@keyframes dock-reveal {
+  from { border-left-color: var(--accent); }
+}
 .wb-right-drawer:has(.side-dock.is-fullscreen) {
   z-index: 950;
 }
@@ -61,14 +76,15 @@
 }
 .dock-tab-row { display: flex; align-items: center; max-width: 220px; min-height: 34px; border: 1px solid transparent; border-bottom: 0; border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
 .dock-tab-row:hover { background: var(--bg-hover); }
-.dock-tab-row.is-active { border-color: var(--border); background: var(--card-bg); box-shadow: inset 0 2px 0 var(--accent); }
+.dock-tab-row.is-active { border-color: var(--border); background: var(--panel-sheen), var(--bg-raised); box-shadow: inset 0 2px 0 var(--accent); }
+.dock-tab-row:focus-within { border-color: var(--border-focus); }
 .dock-tab, .dock-tab-close { border: 0; background: transparent; color: var(--text-dim); cursor: pointer; }
 .dock-tab { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; padding: 7px 4px 7px 9px; text-align: left; font-size: var(--text-caption); }
 .dock-tab svg { flex-shrink: 0; }
 .dock-tab .dock-tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.is-active > .dock-tab { color: var(--accent); }
+.is-active > .dock-tab { color: var(--accent); font-weight: var(--weight-semibold); }
 .dock-tab-close { display: grid; place-items: center; padding: 5px 4px 5px 2px; border-radius: 3px; }
-.dock-tab-close:hover { background: var(--status-failed-bg); color: var(--err); }
+.dock-tab-close:is(:hover, :focus-visible) { background: var(--status-failed-bg); color: var(--err); }
 .dock-panel { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .dock-panel[hidden] { display: none; }
 .side-dock button:focus-visible, .worker-pane button:focus-visible, .code-viewer button:focus-visible, .timeline-edit-badge:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -207,9 +223,9 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
   min-height: 30px;
   padding: 0 var(--space-2);
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--app-shell);
-  color: var(--text-faint);
-  font-size: var(--text-micro);
+  background: var(--panel-sheen), var(--app-shell);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
 }
 .dock-head-title { font-weight: 600; }
 .dock-head-count {

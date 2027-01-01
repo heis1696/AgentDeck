@@ -111,6 +111,11 @@ if (process.argv.includes('--serve')) {
     }
     for (const width of [1440, 980]) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 560 })
+      const blockedNav = await page.locator('.rail-sidebar button').evaluateAll((buttons) => buttons.filter((button) => {
+        const r = button.getBoundingClientRect()
+        return r.top < 0 || r.bottom > innerHeight || !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      }).map((button) => button.getAttribute('aria-label')))
+      check(!blockedNav.length, `${width}: rail controls are reachable without clipping`, blockedNav)
       for (const theme of ['light', 'dark']) {
         for (const [view, title] of pages) {
           await page.evaluate(async ({ view, theme }) => { await window.agentdeck.settings.set({ theme }); window.__visual.ui.navigate(view) }, { view, theme })
@@ -578,10 +583,23 @@ if (process.argv.includes('--serve')) {
         }
       })
       const fullEffects = await readGlow()
+      const headingMotion = () => calmPage.locator('.view-header-title').first().evaluate((title) => ({
+        title: getComputedStyle(title).animationName,
+        art: getComputedStyle(title.closest('header').querySelector('.view-header-art path')).animationName
+      }))
+      const motion = await headingMotion()
+      check(motion.title !== 'none' && motion.art !== 'none', 'Heading and artwork have entrance effects', motion)
       check(fullEffects.effects === 'full' && fullEffects.ring === 'block' && fullEffects.layer.startsWith('fx-ring-') && fullEffects.after === 'none', 'With effects enabled the running card animates its signature glow', fullEffects)
       await calmPage.evaluate(async () => { await window.agentdeck.settings.set({ calmEffects: true }) })
       await calmPage.waitForTimeout(200)
       const calm = await readGlow()
+      const staticHeading = await headingMotion()
+      check(staticHeading.title === 'none' && staticHeading.art === 'none', 'Calm mode skips heading entrance effects', staticHeading)
+      await calmPage.emulateMedia({ reducedMotion: 'reduce' })
+      await calmPage.evaluate(() => window.agentdeck.settings.set({ calmEffects: false }))
+      await calmPage.waitForSelector('html[data-effects="full"]')
+      const reduced = await headingMotion()
+      check(reduced.title === 'none' && reduced.art === 'none', 'OS reduced motion skips heading entrance effects', reduced)
       check(calm.effects === 'calm' && calm.ring === 'none' && calm.after !== 'none' && calm.afterAnimation === 'none', 'Calm effects stop the running-card animation', calm)
       check(calmErrors.length === 0, 'Calm-effects page raises no page errors', { errors: calmErrors })
     } finally {

@@ -505,10 +505,28 @@ html.light .meeting-detail .btn.primary {
 }
 
 .meeting-detail .mtd-log > summary {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
   cursor: pointer;
-  color: var(--text-dim);
+  color: var(--text);
   font-size: var(--text-label);
+  font-weight: var(--weight-medium);
   user-select: none;
+}
+
+.meeting-detail :is(.mtd-log, .mtd-extra) > summary:is(:hover, :focus-visible) {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .meeting-detail .mtd-log[open] > .mtd-timeline {
+    animation: meeting-log-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+}
+@keyframes meeting-log-reveal {
+  from { opacity: 0.65; }
 }
 
 .meeting-detail .mtd-timeline {
@@ -553,7 +571,8 @@ html.light .meeting-detail .btn.primary {
 }
 
 .meeting-detail .mtd-body {
-  margin-top: var(--space-1);
+  margin-top: var(--space-2);
+  font-size: var(--text-body);
   line-height: var(--leading-relaxed);
   min-width: 0;
   overflow-wrap: anywhere;

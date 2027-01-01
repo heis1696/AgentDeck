@@ -23,9 +23,12 @@
 
   /* 主题种子：skins.css 逐套覆盖；其余令牌由种子推导，不在主题里重复声明 */
   --edge: #ffffff;              /* 发丝线/高光的基色 */
-  --accent-2: #3ad6c3;          /* 副强调：渐变与图表的第二色 */
-  --canvas-image: radial-gradient(ellipse 60% 420px at 72% -120px, color-mix(in srgb, var(--accent) 11%, transparent), transparent 72%);
-  --canvas-size: auto;
+  --accent-2: #54dfd0;          /* 副强调：渐变与图表的第二色 */
+  --canvas-image:
+    radial-gradient(ellipse 65% 440px at 28% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 80%),
+    radial-gradient(ellipse 52% 360px at 100% 0%, color-mix(in srgb, var(--accent-2) 8%, transparent), transparent 75%),
+    radial-gradient(circle, color-mix(in srgb, var(--edge) 8%, transparent) 0.6px, transparent 1px);
+  --canvas-size: auto, auto, 22px 22px;
   --ambient-1: transparent;    /* 环境光斑：只有极光主题启用 */
   --ambient-2: transparent;
   --ambient-3: transparent;
@@ -45,13 +48,13 @@
 
   /* Obsidian Studio 中性曜石四层表面 */
   --app-shell: #0a0b0f;
-  --bg: #101217;
-  --bg-raised: #171a21;
-  --bg-hover: #20242d;
-  --bg-inset: #0c0e12;
+  --bg: #0d111b;
+  --bg-raised: #171e2c;
+  --bg-hover: #222d41;
+  --bg-inset: #0b0f19;
   --bg-input-focus: color-mix(in srgb, var(--bg-inset) 86%, var(--accent) 14%);
   --bg-selected: #222842;
-  --bg-overlay: #1c2029;
+  --bg-overlay: #1b2334;
 
   /* 精密发丝边界与对比文字 */
   --border: color-mix(in srgb, var(--edge) 10%, transparent);
@@ -62,22 +65,22 @@
   /* 文字 */
   --text: #f1f3f8;
   --text-dim: #a4abba;
-  --text-faint: #808899;
+  --text-faint: #8d9ab2;
 
   /* 品牌色：冷静饱满钴靛 */
-  --accent: #7f97ff;
+  --accent: #96acff;
   --accent-ink: #070b1d;
   --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
   --accent-glow: color-mix(in srgb, var(--accent) 28%, transparent);
-  --accent-hover: #98abff;
+  --accent-hover: #afc1ff;
   --accent-active: #6780f2;
   --accent-gradient-text: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 100%);
   --accent-line-gradient: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
 
   /* 主 CTA 绸缎双阶渐变 */
-  --cta-bg: linear-gradient(180deg, #4c61e6 0%, #4053d6 100%);
-  --cta-hover: linear-gradient(180deg, #5468ea 0%, #485cdf 100%);
-  --cta-active: linear-gradient(180deg, #4b60e6 0%, #3e51d4 100%);
+  --cta-bg: linear-gradient(115deg, #425fda, #6546d3);
+  --cta-hover: linear-gradient(115deg, #4966df, #7050df);
+  --cta-active: linear-gradient(115deg, #304dbf, #5537bd);
   --cta-ink: #ffffff;
   --cta-border: rgba(255, 255, 255, 0.16);
   --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px color-mix(in srgb, var(--accent) 32%, transparent);
@@ -207,9 +210,9 @@
 
   /* 圆角 */
   --radius-xs: 5px;
-  --radius-sm: 7px;
-  --radius-md: 10px;
-  --radius-lg: 12px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
   --radius-pill: 999px;
   --radius: 10px;
 
@@ -297,6 +300,10 @@
   --switch-h: 46px;                /* 工作区切换器按钮 */
 
   /* 动效令牌 */
+  --duration-reveal: 360ms;
+  --ease-reveal: cubic-bezier(0.18, 0.78, 0.22, 1);
+  --panel-sheen: linear-gradient(125deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 58%);
+  --panel-focus: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
   --duration-quick: 0.12s;   /* 菜单展开、tooltip */
   --duration-base: 0.18s;    /* 按钮悬停、边框/背景变色 */
   --duration-slow: 0.24s;    /* 对话框入场、面板滑入 */
@@ -503,9 +510,12 @@ html.light [data-skin='obsidian'] {
 
   /* 主题种子：skins.css 逐套覆盖；其余令牌由种子推导，不在主题里重复声明 */
   --edge: #161a26;              /* 发丝线/高光的基色 */
-  --accent-2: #0b7f74;          /* 副强调：渐变与图表的第二色 */
-  --canvas-image: radial-gradient(ellipse 60% 420px at 72% -120px, color-mix(in srgb, var(--accent) 7%, transparent), transparent 72%);
-  --canvas-size: auto;
+  --accent-2: #007568;          /* 副强调：渐变与图表的第二色 */
+  --canvas-image:
+    radial-gradient(ellipse 65% 440px at 28% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 80%),
+    radial-gradient(ellipse 52% 360px at 100% 0%, color-mix(in srgb, var(--accent-2) 8%, transparent), transparent 75%),
+    radial-gradient(circle, color-mix(in srgb, var(--edge) 8%, transparent) 0.6px, transparent 1px);
+  --canvas-size: auto, auto, 22px 22px;
   --ambient-1: transparent;    /* 环境光斑：只有极光主题启用 */
   --ambient-2: transparent;
   --ambient-3: transparent;
@@ -524,7 +534,7 @@ html.light [data-skin='obsidian'] {
 
   /* Warm Alabaster 暖釉瓷白四层表面 */
   --app-shell: #e9ebf1;
-  --bg: #f5f6fa;
+  --bg: #f3f6fc;
   --bg-raised: #ffffff;
   --bg-hover: #eaedf4;
   --bg-inset: #eef0f5;
@@ -542,7 +552,7 @@ html.light [data-skin='obsidian'] {
   --text-faint: #626a7b;
 
   /* 品牌色与缎面渐变 */
-  --accent: #4459e0;
+  --accent: #4056c5;
   --accent-ink: #ffffff;
   --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
   --accent-glow: color-mix(in srgb, var(--accent) 20%, transparent);
@@ -551,9 +561,9 @@ html.light [data-skin='obsidian'] {
   --accent-gradient-text: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 100%);
   --accent-line-gradient: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
 
-  --cta-bg: linear-gradient(180deg, #4b5ef0 0%, #3d4fe0 100%);
-  --cta-hover: linear-gradient(180deg, #4d61ea 0%, #4055de 100%);
-  --cta-active: linear-gradient(180deg, #3c4ed9 0%, #3141c9 100%);
+  --cta-bg: linear-gradient(115deg, #425fda, #6546d3);
+  --cta-hover: linear-gradient(115deg, #4966df, #7050df);
+  --cta-active: linear-gradient(115deg, #304dbf, #5537bd);
   --cta-ink: #ffffff;
   --cta-border: color-mix(in srgb, var(--accent) 18%, transparent);
   --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px color-mix(in srgb, var(--accent) 24%, transparent);
@@ -1243,6 +1253,7 @@ html.light[data-chat-palette='minimal'] {
 /* ---- 辅助功能：降低动画强度 ---- */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --duration-reveal: 0.01s;
     --duration-quick: 0.01s;
     --duration-base: 0.01s;
     --duration-slow: 0.01s;

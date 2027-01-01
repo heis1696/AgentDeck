@@ -87,6 +87,54 @@
 .chat-stream .log.chat .bubble.agent { min-width: 0; padding-inline: 0; border: 0; box-shadow: none; background: transparent; }
 .chat-stream .log.chat .bubble.agent .md { min-width: 0; }
 .chat-stream .log.chat .bubble.agent .md > :first-child { margin-top: 0; }
+
+.wb-stage-body > .chat-stream .log.chat .bubble.agent .md p {
+  margin-block: 0 0.85em;
+}
+.wb-stage-body > .chat-stream .log.chat .bubble.agent .md > :last-child {
+  margin-block-end: 0;
+}
+.wb-stage-body > .chat-stream .log.chat :is(.worklog, .turn-process-fold, .monitor-group) > summary {
+  border-radius: var(--radius-sm);
+}
+.wb-stage-body > .chat-stream .log.chat :is(.worklog, .turn-process-fold, .monitor-group)[open] > summary {
+  background: var(--chat-card-bg);
+  color: var(--text);
+}
+.wb-stage-body > .chat-stream .log.chat :is(.worklog, .turn-process-fold, .monitor-group) > summary:is(:hover, :focus-visible) {
+  background: var(--chat-card-hover-bg);
+  color: var(--text);
+}
+.wb-stage-body > .chat-stream .log.chat .worklog > summary {
+  padding: var(--space-1) var(--space-2);
+}
+.wb-stage-body > .chat-stream .log.chat .worklog-body {
+  padding-block: var(--space-1);
+  background: var(--bg-inset);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+.wb-stage-body > .chat-stream .log.chat .log-line {
+  min-width: 0;
+  font-size: var(--text-caption);
+}
+.wb-stage-body > .chat-stream .log.chat .log-line .log-name {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.wb-stage-body > .chat-stream .log.chat .log-line :is(.log-arg, .preview) {
+  color: var(--text-dim);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .wb-stage-body > .chat-stream .log.chat
+    :is(.worklog:not(.is-live), .turn-process-fold, .monitor-group)[open]
+    > :is(.worklog-body, .turn-process-fold-body, .monitor-body) {
+    animation: chat-fold-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+}
+@keyframes chat-fold-reveal {
+  from { opacity: 0.65; }
+}
 .chat-resource {
   display: inline;
   padding: 0;

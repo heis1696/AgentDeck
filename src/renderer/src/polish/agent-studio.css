@@ -40,7 +40,7 @@
   flex-wrap: wrap;
   min-height: var(--topbar-h);
   padding: 10px var(--page-gutter);
-  background: var(--bg-raised);
+  background: var(--panel-sheen), var(--header-bg);
   border-bottom: 1px solid var(--border);
   z-index: 4;
 }
@@ -61,6 +61,7 @@
   margin: 0;
   font-size: var(--text-title-sm);
   font-weight: var(--weight-bold);
+  letter-spacing: -0.015em;
   color: var(--text);
   line-height: var(--leading-tight);
 }
@@ -123,11 +124,18 @@
 
 /* ---- 左侧设计分组卡 ---- */
 .as-card {
-  background: var(--card-bg);
+  background: var(--panel-sheen), var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 18px 20px;
+  padding: 20px 22px;
   box-shadow: var(--card-shadow);
+  transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
+}
+
+.as-card:hover,
+.as-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  box-shadow: var(--card-shadow-hover), var(--panel-focus);
 }
 
 .as-card-head {
@@ -144,16 +152,17 @@
 .as-card-title {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
 }
 
 .as-step-num {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--medallion-border);
   border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+  background: var(--medallion-bg);
   color: var(--accent);
   font-size: var(--text-micro);
   font-weight: var(--weight-bold);
@@ -259,7 +268,7 @@
 .as-select:focus,
 .as-textarea:focus {
   border-color: var(--accent);
-  box-shadow: var(--focus-halo);
+  box-shadow: var(--panel-focus);
 }
 
 .as-select:disabled,
@@ -371,7 +380,7 @@
 }
 
 .as-backend-opt {
-  padding: 9px 8px;
+  padding: 10px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-inset);
@@ -387,9 +396,9 @@
 
 .as-backend-opt.is-active {
   border-color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--panel-sheen), var(--accent-soft);
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent), var(--panel-focus);
 }
 
 .as-b-name {
@@ -446,6 +455,7 @@
   background: var(--accent);
   color: var(--accent-ink);
   font-weight: var(--weight-bold);
+  box-shadow: var(--seg-active-shadow);
 }
 
 /* ---- 开关行（只读共享工作区 / 分身锁定） ---- */
@@ -792,12 +802,18 @@
   background: var(--bg-raised);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
 
 .as-cand-item:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);
+}
+
+.as-cand-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+  box-shadow: var(--panel-focus);
 }
 
 .as-cand-item.is-picked-sub {
@@ -955,11 +971,18 @@
 }
 
 .as-rail-card {
-  background: var(--card-bg);
+  background: var(--panel-sheen), var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 15px 16px;
+  padding: 16px 18px;
   box-shadow: var(--card-shadow);
+  transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
+}
+
+.as-rail-card:hover,
+.as-rail-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  box-shadow: var(--card-shadow-hover), var(--panel-focus);
 }
 
 .as-rail-title {
@@ -999,8 +1022,10 @@
 }
 
 .as-avatar-lg {
-  width: 50px;
-  height: 50px;
+  position: relative;
+  overflow: hidden;
+  width: 52px;
+  height: 52px;
   border-radius: var(--radius-lg);
   color: var(--avatar-ink);
   font-size: var(--text-title);
@@ -1008,8 +1033,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: var(--card-shadow);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--edge) 28%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--app-shell) 24%, transparent),
+    var(--card-shadow);
   flex: none;
+}
+
+.as-avatar-lg::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--edge) 24%, transparent), transparent 58%);
+  pointer-events: none;
 }
 
 .as-preview-id {
@@ -1144,7 +1180,7 @@
 }
 
 .as-rail-tab.is-active {
-  background: var(--bg-raised);
+  background: var(--panel-sheen), var(--bg-raised);
   color: var(--text);
   font-weight: var(--weight-semibold);
   box-shadow: var(--seg-active-shadow);
@@ -1537,6 +1573,31 @@
 .as-mcp-empty {
   font-size: var(--text-micro);
   color: var(--text-faint);
+}
+
+/* ---- 动效：仅非减动且全效模式下执行短时单次揭示 ---- */
+@keyframes as-reveal {
+  from {
+    opacity: 0.25;
+    transform: translateY(5px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .as-card,
+  html[data-effects='full'] .as-rail-card {
+    animation: as-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  html[data-effects='full'] .as-card:nth-child(2),
+  html[data-effects='full'] .as-rail-card:nth-child(2) {
+    animation-delay: 25ms;
+  }
+  html[data-effects='full'] .as-card:nth-child(3) {
+    animation-delay: 50ms;
+  }
+  html[data-effects='full'] .as-card:nth-child(4) {
+    animation-delay: 75ms;
+  }
 }
 
 /* ---- 响应式（基于 .as-body 容器宽） ---- */

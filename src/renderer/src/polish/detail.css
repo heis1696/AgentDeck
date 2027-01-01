@@ -2635,10 +2635,10 @@ details[open] > summary .protocol-card-caret {
 .relay-conclusion-card-body {
   padding: var(--space-2) var(--space-3) 10px;
   border-top: 1px solid var(--border-subtle);
-  color: var(--text-dim);
-  font-size: var(--text-caption);
+  color: var(--text);
+  font-size: var(--text-label);
 }
-.relay-conclusion-card-summary { margin: 0; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.relay-conclusion-card-summary { margin: 0; line-height: var(--leading-relaxed); white-space: pre-wrap; overflow-wrap: anywhere; }
 .relay-conclusion-card-phases { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: var(--space-2); }
 .relay-conclusion-card-phase-label { font-size: var(--text-micro); color: var(--text-faint); margin-right: 2px; }
 .relay-conclusion-card .relay-phase-chip {

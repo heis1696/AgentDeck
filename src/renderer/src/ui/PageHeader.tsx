@@ -17,8 +17,18 @@ export type PageHeaderProps = {
   metadata?: ReactNode
 }
 
+// Stable artwork even when live counts or actions change.
+const trails = Array.from({ length: 21 }, (_, i) =>
+  `M0 ${35 + i * 3} C150 ${40 - i * 7} 230 ${135 - i * 3} 410 ${44 - i * 2} S620 ${i * 10 - 58} 800 ${18 + i * 2}`
+).join(' ')
+
+const headerArt = <svg className="view-header-art" viewBox="0 0 800 72" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+  <path d={trails} fill="none" stroke="currentColor" strokeWidth="0.9" />
+</svg>
+
 export function PageHeader({ title, icon, count, actions, metadata }: PageHeaderProps) {
   return <header className="view-header" data-page-header>
+    {headerArt}
     <div className="view-header-main">
       <div className="view-header-heading">
         {icon != null && <span className="view-header-icon" aria-hidden="true">{icon}</span>}

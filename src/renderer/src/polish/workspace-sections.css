@@ -1,7 +1,4 @@
-/* AgentDeck —— 工作区页顶部分区页签（项目工作区 / 全局规则）
-   仅约束 WorkspacesView 的两分区切换与全局规则页签的局部布局：
-   颜色/字号/圆角一律引用 tokens.css 令牌，不写字面量；不新增动效
-   （prefers-reduced-motion 下无影响），深浅主题随令牌自动适配。 */
+/* 工作区分区导航、仓库摘要与规则面板。 */
 
 .ws-section-tabs {
   display: flex;
@@ -9,16 +6,17 @@
   flex-wrap: wrap;
   gap: 3px;
   align-self: flex-start;
-  padding: 4px;
+  padding: var(--space-1);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-raised);
+  background: var(--bg-inset);
 }
 .ws-section-tab {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 14px;
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -32,6 +30,7 @@
   background: var(--accent-soft);
   border-color: var(--nav-active-border);
   color: var(--accent);
+  font-weight: var(--weight-semibold);
 }
 .ws-section-tab-count {
   min-width: 18px;
@@ -63,31 +62,29 @@
 
 /* ---- 工作区页质感统一：目录选择器、仓库信息卡、规则与记忆页签 ----
    只改描边、圆角与状态反馈；限定在 .workspaces-page 内，抽屉外壳不受影响。 */
-.workspaces-page :is(.ws-section-tabs, .ws-hub-repo, .wm-panel) {
+.workspaces-page :is(.ws-hub-repo, .wm-panel) {
   border-color: var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  background: var(--panel-sheen), var(--bg-raised);
   box-shadow: var(--card-shadow);
 }
+.workspaces-page .ws-hub-repo { gap: var(--space-3); }
+.workspaces-page .ws-hub-repo > .workspace-git-card { margin: 0; }
 /* 内层容器圆角小于外层 */
 .workspaces-page :is(.workspace-git-card, .ws-picker-trigger, .ws-hub-item, .ws-hub-item-btn, .ws-picker-action, .ws-section-tab, .wm-tab, .wm-card) {
   border-radius: var(--radius-sm);
 }
 .workspaces-page :is(.workspace-git-card, .wm-card) { border-color: var(--border); }
-.workspaces-page :is(.ws-hub-item, .ws-section-tab, .wm-tab, .wm-filter, .wm-preset-chip, .wm-card) {
-  transition:
-    background var(--duration-quick) var(--ease-in-out),
-    border-color var(--duration-quick) var(--ease-in-out),
-    color var(--duration-quick) var(--ease-in-out),
-    transform var(--duration-quick) var(--ease-out);
-}
 .workspaces-page .wm-card:hover { border-color: var(--border-strong); }
 .workspaces-page :is(.ws-hub-item:not(.is-active), .ws-section-tab:not(.is-active), .wm-tab:not(.is-active)):hover {
   border-color: var(--border);
   background: var(--bg-hover);
 }
 .workspaces-page :is(.ws-section-tab, .wm-tab, .wm-filter).is-active { border-color: var(--nav-active-border); }
-.workspaces-page :is(.ws-section-tab, .wm-tab, .wm-filter, .wm-preset-chip, .wm-leader-toggle):active:not(:disabled),
-.workspaces-page .ws-hub-item:has(> .ws-hub-item-btn:active) { transform: scale(0.985); }
+.workspaces-page :is(.ws-section-tab, .ws-picker-trigger, .wm-tab, .wm-filter):focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
 .workspaces-page .wm-preset-chip {
   display: inline-flex;
   align-items: center;
@@ -100,5 +97,16 @@
 }
 .workspaces-page .wm-editor :is(input:not([type='checkbox']), select, textarea):focus {
   border-color: var(--accent);
-  box-shadow: var(--focus-halo);
+  box-shadow: var(--panel-focus);
+}
+
+@keyframes ws-section-reveal {
+  from { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .workspaces-page .ws-section-panel:not([hidden]),
+  html[data-effects='full'] .workspaces-page .ws-global-section:not([hidden]) {
+    animation: ws-section-reveal var(--duration-reveal) var(--ease-reveal);
+  }
 }

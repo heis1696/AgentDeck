@@ -13,14 +13,35 @@
 
 .chat-composer.wb-stage-compose .followup .followup-row {
   box-sizing: border-box;
-  padding: var(--space-1) var(--space-2) var(--space-2);
+  padding: var(--space-2);
+  gap: var(--space-2);
+  background: var(--panel-sheen), var(--composer-bg);
   overflow: visible;
+  transition: none;
+}
+
+html:root .chat-composer.wb-stage-compose .followup .followup-row:focus-within {
+  box-shadow: var(--composer-shadow), var(--panel-focus);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .chat-composer.wb-stage-compose .followup .followup-row {
+    transition: border-color var(--duration-quick) var(--ease-reveal),
+      box-shadow var(--duration-quick) var(--ease-reveal);
+  }
 }
 
 .chat-composer.wb-stage-compose .followup textarea {
   min-height: 52px;
   margin: 0;
-  padding: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  line-height: var(--leading-relaxed);
+}
+
+.chat-composer.wb-stage-compose .followup textarea:focus {
+  background: var(--bg-input-focus);
 }
 
 .chat-composer .composer-prediction-policy,
@@ -121,9 +142,10 @@
   position: relative;
   flex-wrap: wrap;
   gap: var(--space-1) var(--space-2);
-  padding: 0;
+  padding: var(--space-1) 0 0;
+  border-top: 1px solid var(--border-subtle);
   border-radius: 0;
-  background: transparent;
+  background: var(--composer-bar-bg);
 }
 
 .chat-composer .chat-composer-tools,
@@ -153,7 +175,7 @@
   font-size: var(--text-caption);
 }
 
-.chat-composer .wb-compose-bar .chat-composer-tools .btn:is(:hover, [aria-expanded='true']):not(:disabled) {
+.chat-composer .wb-compose-bar .chat-composer-tools .btn:is(:hover, :focus-visible, [aria-expanded='true']):not(:disabled) {
   background: var(--bg-hover);
   color: var(--accent);
 }
@@ -166,6 +188,7 @@
 .chat-composer .wb-compose-bar .followup-actions .followup-send:not(:disabled) {
   background: var(--accent);
   color: var(--accent-ink);
+  font-weight: var(--weight-semibold);
 }
 
 .chat-composer .wb-compose-bar .followup-actions .followup-send:hover:not(:disabled) {

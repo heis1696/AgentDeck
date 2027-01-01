@@ -68,8 +68,8 @@
 }
 
 .app-titlebar-name {
-  color: var(--text-dim);
-  font-size: var(--text-caption);
+  color: var(--text);
+  font-size: var(--text-label);
   font-weight: var(--weight-semibold);
 }
 
@@ -94,14 +94,14 @@
 .app-titlebar-cmd {
   -webkit-app-region: no-drag;
   margin-inline: auto;
-  width: min(360px, 100%);
-  height: 26px;
-  padding: 0 10px;
+  width: min(440px, 100%);
+  height: 28px;
+  padding: 0 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-raised);
-  color: var(--text-faint);
-  font-size: var(--text-micro);
+  background: var(--panel-sheen), var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -220,7 +220,7 @@
 
 .rail-sidebar .nav > button.active,
 .rail-sidebar .nav > button[aria-current='page'] {
-  background: var(--nav-active-bg);
+  background: var(--panel-sheen), var(--nav-active-bg);
   color: var(--accent);
   border-color: var(--nav-active-border);
   box-shadow: var(--card-shadow);
@@ -387,6 +387,56 @@
     min-width: 34px;
     min-height: 34px;
   }
+}
+
+/* Tall windows can show labels directly. Allow room for counts and the largest UI font. */
+@media (min-height: 812px) and (min-width: 1200px) {
+  .app-body > .sidebar.rail-sidebar {
+    width: 76px;
+    min-width: 76px;
+    max-width: 76px;
+    flex-basis: 76px;
+  }
+  .app-titlebar-brand.is-compact { width: 76px; }
+  .rail-sidebar .nav > button {
+    flex-direction: column;
+    width: 60px;
+    height: 48px;
+    gap: 4px;
+    font-weight: var(--weight-medium);
+  }
+  .rail-sidebar .nav > button .nav-label {
+    position: static;
+    padding: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    color: inherit;
+    font-size: min(var(--text-micro), 0.875rem);
+    line-height: var(--leading-tight);
+    opacity: 1;
+    transform: none;
+  }
+  .rail-sidebar .rail-live-dot { right: 10px; }
+}
+
+/* 11 destinations and the two utilities must all be reachable at 560px. */
+@media (max-height: 715px) {
+  .app-body > .sidebar.rail-sidebar { padding-block: 6px; gap: 4px; }
+  .rail-sidebar .nav { gap: 2px; }
+  .rail-sidebar .rail-create-btn { margin: 0; }
+  .rail-sidebar .nav > button,
+  .rail-sidebar .rail-create-btn,
+  .rail-bottom :is(.rail-theme-btn, .rail-widget-btn) {
+    height: clamp(30px, calc((100vh - 122px) / 14), 38px);
+    min-height: 30px;
+  }
+  .rail-sidebar .rail-divider { margin: 2px 0; }
+  .rail-bottom { padding-top: 4px; gap: 3px; }
+}
+@media (max-height: 550px) {
+  .app-body > .sidebar.rail-sidebar { overflow-y: auto; scrollbar-width: none; }
+  .rail-sidebar > * { flex-shrink: 0; }
 }
 
 /* ---- 2. Top TabBar + Quick-Create Trigger (Integrated in Titlebar) ---- */

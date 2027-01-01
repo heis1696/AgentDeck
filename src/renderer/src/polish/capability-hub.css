@@ -87,11 +87,12 @@
 .ch-omni-search {
   flex: 1 1 300px;
   min-width: 240px;
-  min-height: 38px;
+  min-height: 40px;
   padding: 0 6px 0 var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  background: var(--bg-raised);
+  background: var(--panel-sheen), var(--bg-raised);
+  box-shadow: var(--card-shadow);
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -104,7 +105,7 @@
 
 .ch-omni-search:focus-within {
   border-color: var(--accent);
-  box-shadow: var(--focus-halo);
+  box-shadow: var(--card-shadow), var(--panel-focus);
 }
 
 .ch-search-icon {
@@ -139,14 +140,14 @@ html:root .ch-omni-search button:focus-visible {
   height: 28px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
   color: var(--text-dim);
   font-size: var(--text-caption);
   font-weight: var(--weight-medium);
   cursor: pointer;
   white-space: nowrap;
-  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
 
 .ch-inline-discover-btn:hover:not(.active) {
@@ -160,10 +161,12 @@ html:root .ch-omni-search button:focus-visible {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: var(--weight-semibold);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-scan-btn {
-  min-height: 38px;
+  min-height: 40px;
+  box-shadow: var(--btn-shadow);
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -241,7 +244,7 @@ html:root .ch-omni-search button:focus-visible {
   padding: 0 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
-  background: transparent;
+  background: var(--bg-raised);
   color: var(--text-dim);
   font-size: var(--text-caption);
   font-weight: var(--weight-medium);
@@ -249,7 +252,7 @@ html:root .ch-omni-search button:focus-visible {
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
 
 .ch-f-pill:hover:not(.active) {
@@ -259,10 +262,11 @@ html:root .ch-omni-search button:focus-visible {
 }
 
 .ch-f-pill.active {
-  background: var(--accent-soft);
+  background: var(--panel-sheen), var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
   font-weight: var(--weight-semibold);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-f-pill .ch-cnt {
@@ -290,14 +294,20 @@ html:root .ch-omni-search button:focus-visible {
 
 /* ---- 在线发现双源展开区 ---- */
 .ch-discover-box {
-  background: var(--card-bg);
+  background: var(--panel-sheen), var(--card-bg);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   box-shadow: var(--card-shadow);
-  padding: 14px 16px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
+}
+
+.ch-discover-box:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  box-shadow: var(--card-shadow), var(--panel-focus);
 }
 
 .ch-discover-head {
@@ -351,9 +361,10 @@ html:root .ch-omni-search button:focus-visible {
 }
 
 .ch-seg button.active {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-raised);
+  color: var(--text);
   font-weight: var(--weight-semibold);
+  box-shadow: var(--seg-active-shadow);
 }
 
 .ch-seg-cnt {
@@ -394,20 +405,21 @@ html:root .ch-omni-search button:focus-visible {
 }
 
 .ch-disc-item {
-  background: var(--bg-inset);
+  background: var(--panel-sheen), var(--bg-raised);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--card-shadow);
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-out), transform var(--duration-quick) var(--ease-out);
+  transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-out);
 }
 
-.ch-disc-item:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--card-shadow-hover);
-  transform: translateY(-1px);
+.ch-disc-item:hover,
+.ch-disc-item:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  box-shadow: var(--card-shadow-hover), var(--panel-focus);
 }
 
 .ch-disc-item-head {
@@ -498,22 +510,34 @@ html:root .ch-omni-search button:focus-visible {
   color: var(--text-faint);
 }
 
-/* ---- 主角：可交互 6 后端能力装配矩阵 ---- */
+/* ---- 主角：可交互多后端能力装配矩阵 ---- */
 .ch-matrix-wrap {
-  background: var(--card-bg);
+  background: var(--panel-sheen), var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--card-shadow);
   overflow-x: auto;
   overflow-y: hidden;
+  transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
+}
+
+.ch-matrix-wrap:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  box-shadow: var(--card-shadow), var(--panel-focus);
 }
 
 .ch-matrix-empty-card {
-  background: var(--card-bg);
+  background: var(--panel-sheen), var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--card-shadow);
   padding: var(--space-4);
+}
+
+.ch-view .empty-state {
+  border-radius: var(--radius-lg);
+  border-color: var(--border-strong);
+  background: var(--panel-sheen), var(--bg-inset);
 }
 
 html:root .ch-matrix-wrap :is(.ch-th-backend, .ch-section-toggle, .ch-cap-btn):focus-visible {
@@ -528,12 +552,12 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
-  min-width: 640px;
+  min-width: 680px;
 }
 
-.ch-col-cap { width: 34%; }
-.ch-col-backend { width: 8%; }
-.ch-col-agent { width: 18%; }
+.ch-col-cap { width: 28%; }
+.ch-col-backend { width: 7%; }
+.ch-col-agent { width: 16%; }
 
 .ch-matrix-table th,
 .ch-matrix-table td {
@@ -626,7 +650,7 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 .ch-matrix-section-row td {
   height: 36px;
   text-align: left;
-  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  background: var(--panel-sheen), var(--lane-bg);
   border-bottom: 1px solid var(--border);
 }
 
@@ -636,24 +660,28 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
   padding: 0 18px;
   border: 0;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--text);
   font-size: var(--text-caption);
   font-weight: var(--weight-semibold);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   cursor: pointer;
   text-align: left;
 }
 
 .ch-section-toggle:hover {
-  color: var(--text);
+  color: var(--accent);
 }
 
 .ch-section-count {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
   font-family: var(--font-mono);
   font-size: var(--text-micro);
-  color: var(--text-faint);
+  color: var(--text-dim);
 }
 
 .ch-matrix-row {
@@ -661,17 +689,17 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 }
 
 .ch-matrix-row:hover {
-  background: var(--bg-hover);
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--bg-hover));
 }
 
 .ch-matrix-row:focus-within {
-  background: color-mix(in srgb, var(--bg-hover) 65%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-hover));
 }
 
 .ch-matrix-row:hover .ch-cap-icon,
 .ch-cap-btn:hover .ch-cap-icon,
 .ch-cap-btn:focus-visible .ch-cap-icon {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
 }
 
 .ch-matrix-row:last-child td {
@@ -679,7 +707,7 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 }
 
 .ch-matrix-row td {
-  height: 52px;
+  height: 54px;
 }
 
 .ch-cap-cell {
@@ -688,7 +716,7 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 
 .ch-cap-btn {
   width: 100%;
-  height: 52px;
+  height: 54px;
   padding: 6px 12px 6px 18px;
   border: 0;
   background: transparent;
@@ -702,19 +730,21 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 }
 
 .ch-cap-icon {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-sm);
   flex-shrink: 0;
   display: grid;
   place-items: center;
-  background: var(--bg-inset);
-  border: 1px solid var(--border);
+  background: var(--medallion-bg);
+  border: 1px solid var(--medallion-border);
   color: var(--accent);
   transition: border-color var(--duration-quick) var(--ease-in-out);
 }
 
 .ch-cap-icon.is-mcp {
+  background: var(--status-running-bg);
+  border-color: color-mix(in srgb, var(--status-running) 30%, transparent);
   color: var(--status-running-fg);
 }
 
@@ -759,17 +789,18 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
   cursor: pointer;
   display: inline-grid;
   place-items: center;
-  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), transform var(--duration-quick) var(--ease-out);
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
 
 .ch-cell-btn:hover:not(:disabled) {
   background: var(--bg-selected);
-  border-color: var(--border-strong);
-  transform: scale(1.06);
+  border-color: var(--accent);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-cell-btn:focus-visible {
   border-color: var(--accent);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-cell-btn.st-synced,
@@ -856,15 +887,17 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
   transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
 }
 
-.ch-agent-attach-btn:hover:not(:disabled):not(.has) {
-  border-color: var(--border-strong);
+.ch-agent-attach-btn:hover:not(:disabled):not(.has),
+.ch-agent-attach-btn:focus-visible {
+  border-color: var(--accent);
   background: var(--bg-hover);
   color: var(--text);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-agent-attach-btn.has {
   border-color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--panel-sheen), var(--accent-soft);
   color: var(--accent);
   font-weight: var(--weight-semibold);
 }
@@ -1049,7 +1082,7 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 .ch-drawer {
   width: min(560px, 94vw);
   height: 100%;
-  background: var(--bg-overlay);
+  background: var(--panel-sheen), var(--bg-overlay);
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow-pop);
   display: flex;
@@ -1358,7 +1391,8 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
 
 .ch-scan-item.is-checked {
   border-color: var(--accent);
-  background: var(--bg-selected);
+  background: var(--panel-sheen), var(--bg-selected);
+  box-shadow: var(--panel-focus);
 }
 
 .ch-scan-item.is-managed {
@@ -1538,5 +1572,36 @@ html:root .ch-matrix-wrap :is(.ch-cell-btn, .ch-agent-attach-btn):focus-visible 
   }
   .ch-drawer.is-wide .skills-layout {
     grid-template-columns: 1fr;
+  }
+}
+
+@keyframes ch-reveal {
+  from {
+    opacity: 0.25;
+    transform: translateY(5px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .ch-discover-box,
+  html[data-effects='full'] .ch-matrix-wrap,
+  html[data-effects='full'] .ch-matrix-empty-card {
+    animation: ch-reveal var(--duration-reveal) var(--ease-reveal) backwards;
+  }
+  html[data-effects='full'] .ch-advanced-entry > svg {
+    transition: transform var(--duration-base) var(--ease-out);
+  }
+  html[data-effects='full'] .ch-advanced-entry:hover > svg {
+    transform: translateX(2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-discover-box,
+  .ch-matrix-wrap,
+  .ch-matrix-empty-card,
+  .ch-advanced-entry > svg {
+    animation: none;
+    transition: none;
   }
 }

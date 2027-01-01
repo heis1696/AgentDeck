@@ -21,7 +21,9 @@ html.is-quota-widget #root { height: 100vh; }
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: var(--bg-raised);
+  /* 与主窗页头/侧边条同语言：一张连续表面叠透明高光渐变，顶部发丝内高光提亮边界 */
+  background: var(--panel-sheen), var(--bg-raised);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--edge) 7%, transparent);
   color: var(--text);
   font-size: var(--text-body);
   overflow: hidden;
@@ -329,6 +331,7 @@ html.is-quota-widget #root { height: 100vh; }
   transition: color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
 }
 .qw-mini-btn:hover { color: var(--accent); border-color: var(--border-strong); background: var(--bg-hover); }
+.qw-mini-btn:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring-color); outline-offset: var(--focus-ring-inset); }
 .qw-mini-btn:disabled { cursor: default; opacity: var(--disabled-opacity); }
 .qw-mini-btn:disabled:hover { color: var(--text-dim); border-color: var(--border); background: transparent; }
 

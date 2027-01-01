@@ -8,9 +8,10 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 5px 12px;
-  background: var(--bg-inset);
-  border-top: 1px solid var(--border);
+  padding: 7px 12px;
+  background: var(--panel-sheen), var(--bg-inset);
+  border: 1px solid color-mix(in srgb, var(--status-queued) 28%, var(--border));
+  box-shadow: inset 3px 0 0 var(--status-queued);
   border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: var(--text-caption);
@@ -19,7 +20,7 @@
 
 .gw-error-hint b {
   color: var(--text);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   flex: none;
 }
 
@@ -35,6 +36,19 @@
 .gw-error-hint .gw-error-code {
   margin-left: auto;
   flex: none;
-  background: transparent;
-  color: var(--text-faint);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .gw-error-hint {
+    animation: gw-hint-enter var(--duration-base) var(--ease-reveal) backwards;
+  }
+  @keyframes gw-hint-enter {
+    from { opacity: 0; transform: translateY(-3px); }
+  }
 }

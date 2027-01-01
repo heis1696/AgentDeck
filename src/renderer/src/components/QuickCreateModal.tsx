@@ -61,7 +61,7 @@ export function QuickCreateModal({
         className="qc-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="快捷新建任务"
+        aria-labelledby="quick-create-title"
       >
         <WorkspaceView
           variant="modal"

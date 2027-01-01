@@ -15,8 +15,8 @@
 .ub-metric {
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
   padding: 10px 12px;
-  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
-  background: var(--bg-inset);
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--panel-sheen), var(--bg-inset);
 }
 .ub-metric-label { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-caption); color: var(--text-dim); }
 .ub-metric-figure {

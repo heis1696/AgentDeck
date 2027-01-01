@@ -12,10 +12,12 @@
 .gw-search-modes {
   display: inline-flex;
   flex: none;
+  gap: 2px;
+  padding: 2px;
   overflow: hidden;
-  background: var(--bg-raised);
+  background: var(--bg-inset);
   border: 1px solid var(--border);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
 }
 
 .gw-search-modes button,
@@ -29,14 +31,22 @@
 .gw-search-modes button {
   height: var(--space-6);
   padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
   color: var(--text-dim);
   font-size: var(--text-caption);
+  transition: color var(--duration-quick) var(--ease-out);
+}
+
+.gw-search-modes button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .gw-search-modes button[aria-pressed="true"] {
-  background: var(--accent-soft);
+  background: var(--panel-sheen), var(--accent-soft);
+  box-shadow: var(--seg-active-shadow);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .gw-search-chip.neutral {
@@ -68,10 +78,10 @@
   width: min(calc(var(--space-5) * 14), 100vw);
   max-height: 100vh;
   overflow-y: auto;
-  padding: var(--space-2) var(--space-3);
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--space-2);
+  padding: var(--space-3);
+  background: var(--panel-sheen), var(--bg-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-pop);
   color: var(--text);
   font-size: var(--text-caption);
@@ -108,9 +118,28 @@
 .gw-search-fields .gw-input {
   height: var(--space-6);
   min-width: 0;
-  padding: 0 var(--space-1);
-  background: var(--bg);
-  border-radius: var(--radius-xs);
+  padding: 0 var(--space-2);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
   font-family: var(--font-mono);
   cursor: text;
+  transition: border-color var(--duration-quick) var(--ease-out), box-shadow var(--duration-quick) var(--ease-out);
+}
+.gw-search-fields .gw-input:focus-visible {
+  border-color: var(--border-focus);
+  background: var(--bg-input-focus);
+  box-shadow: var(--panel-focus);
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .gw-search-panel {
+    animation: gw-search-pop var(--duration-quick) var(--ease-reveal) backwards;
+  }
+  @keyframes gw-search-pop {
+    from { opacity: 0; transform: translateY(-4px); }
+  }
 }

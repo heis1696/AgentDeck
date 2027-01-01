@@ -14,13 +14,26 @@
     box-shadow var(--duration-base) var(--ease-out),
     transform var(--duration-quick) var(--ease-out);
 }
-:is(.btn, .new-task-btn, .icon-btn):active:not(:disabled) { transform: scale(0.975); }
+html[data-effects='full'] :is(.btn, .new-task-btn, .icon-btn):active:not(:disabled) { transform: scale(0.975); }
 :is(.btn.primary, .new-task-btn):hover:not(:disabled) { box-shadow: var(--cta-shadow), 0 4px 18px var(--accent-glow); }
 .btn > svg { transition: transform var(--duration-base) var(--ease-out); }
 
 /* ---- 主导航：图标悬停轻微放大 ---- */
 .rail-sidebar .nav button > svg { transition: transform var(--duration-base) var(--ease-out), color var(--duration-quick) var(--ease-in-out); }
-.rail-sidebar .nav button:hover > svg { transform: scale(1.09); }
+@media (prefers-reduced-motion: no-preference) {
+  html[data-effects='full'] .rail-sidebar .nav button:hover > svg { transform: translateY(-1px) scale(1.09); }
+  html[data-effects='full'] .rail-sidebar .nav button.active::before {
+    animation: rail-select var(--duration-reveal) var(--ease-reveal);
+  }
+  html[data-effects='full'] .rail-create-btn > svg { transition: rotate var(--duration-reveal) var(--ease-reveal); }
+  html[data-effects='full'] .rail-create-btn:hover > svg { rotate: 90deg; }
+  html[data-effects='full'] .btn.primary:enabled:hover > svg { transform: translateX(2px); }
+}
+@keyframes rail-select {
+  0% { height: 4px; opacity: .4; }
+  52% { height: 28px; }
+  100% { height: 20px; opacity: 1; }
+}
 
 /* ---- 浮层：统一底色、内侧高光与入场 ---- */
 .menu-panel, .palette, .toast, .board-context-menu { background: var(--bg-overlay); }
