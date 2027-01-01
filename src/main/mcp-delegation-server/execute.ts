@@ -3,7 +3,7 @@ import { type McpToolCallOutcome, type ActiveRunEntry, stateOf } from './types'
 import { AGENTDECK_MCP_TOOLS, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
 import { asRecord } from './args'
 import type { ToolCallContext } from './context'
-import { askUser, context, readParentTask, recordRound } from './tools/session'
+import { askUser, context, readParentTask, recordRound, todo } from './tools/session'
 import { dispatchWorker, followupWorker, mergeReviewed, submitReview } from './tools/dispatch'
 import { readReport } from './tools/reports'
 import { consultCaptain, investigate, conveneCouncil } from './tools/collab'
@@ -22,6 +22,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   }],
   [AGENTDECK_MCP_TOOLS.askUser, askUser],
   [AGENTDECK_MCP_TOOLS.context, context],
+  [AGENTDECK_MCP_TOOLS.todo, todo],
   [AGENTDECK_MCP_TOOLS.dispatchWorker, dispatchWorker],
   [AGENTDECK_MCP_TOOLS.followupWorker, followupWorker],
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],

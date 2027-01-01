@@ -7,10 +7,31 @@ import {
   type DispatchDecision
 } from '../../../shared/dispatch-identity'
 import { DEFAULT_INNER_COUNCIL_MAX_MEMBERS } from '../../../shared/inner-council'
+import { parseTodoItems, TODO_MAX_CONTENT, TODO_MAX_ITEMS } from '../../../shared/types'
 import type { RoundNote } from '../../collab-types'
 import type { McpToolCallOutcome } from '../types'
-import { readWindow } from '../args'
+import { asRecord, readWindow } from '../args'
 import { type ToolCallContext, collectPendingAsyncReasons } from '../context'
+
+export function todo({ entry, rawArgs }: ToolCallContext): McpToolCallOutcome {
+  const binding = entry.binding
+  if (!binding.todo) return { isError: true, payload: { ok: false, error: '当前任务未绑定待办工具' } }
+  const args = asRecord(rawArgs === undefined ? {} : rawArgs)
+  if (!args || Object.keys(args).some(key => key !== 'todos')) {
+    return { isError: true, payload: { ok: false, error: '待办参数须为对象，仅接受 todos 字段' } }
+  }
+  if (!Object.hasOwn(args, 'todos')) {
+    const result = binding.todo()
+    return { isError: !result.ok, payload: result }
+  }
+  const items = args.todos
+  const todos = parseTodoItems(items)
+  if (!todos || !Array.isArray(items) || items.some(item => Object.keys(item).some(key => key !== 'content' && key !== 'status'))) {
+    return { isError: true, payload: { ok: false, error: `todos 须为最多 ${TODO_MAX_ITEMS} 条的数组，每条仅含非空 content（最多 ${TODO_MAX_CONTENT} 字符）和 status（pending、in_progress 或 completed）` } }
+  }
+  const result = binding.todo(todos)
+  return { isError: !result.ok, payload: result }
+}
 
 export function askUser(ctx: ToolCallContext): McpToolCallOutcome {
   const { entry, runState, snap, rawArgs } = ctx

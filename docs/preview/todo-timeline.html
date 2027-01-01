@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentDeck · 任务时间线 — 待办清单</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#10141f;--card:#181e2c;--text:#edf1fb;--sub:#a1adc4;--border:#ffffff18;--blue:#a4baff;--mint:#60dfb2;--wash:#889fff12;--hover:#ffffff0b;--shadow:#0002}
+.light{color-scheme:light;--bg:#f6f8fc;--card:#fff;--text:#1a2439;--sub:#58647a;--border:#16203a1e;--blue:#3858bd;--mint:#097555;--wash:#5c78e810;--hover:#16203a09;--shadow:#2635600a}
+body{margin:0;background:var(--bg);font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;color:var(--text)}
+svg{flex:none;width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+button{display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;color:inherit;font:inherit;background:none;border:none;border-radius:7px;padding:6px 9px}
+button:hover,button[aria-pressed=true]{background:var(--hover);color:var(--text)}
+button:focus-visible{outline:2px solid var(--blue)}
+button:disabled{opacity:.35;cursor:default}
+nav,main{width:min(840px,100% - 40px);margin:auto}
+nav,.row,footer,.author,.tools{display:flex;align-items:center;gap:10px}
+nav{padding:18px 0;border-bottom:1px solid var(--border);color:var(--sub);font-size:13px}
+.brand{font-weight:700;letter-spacing:-.3px;font-size:16px;color:var(--text);gap:7px}
+.brand svg{color:var(--blue);width:22px;height:22px}
+.push{margin-left:auto}
+.tools{gap:2px}
+main{padding:26px 0 50px;transition:max-width .2s;container-type:inline-size}
+main.narrow{max-width:390px}
+.user{width:fit-content;max-width:88%;padding:11px 17px;border-radius:18px 18px 5px 18px;background:linear-gradient(110deg,var(--wash),#9877dd19);border:1px solid color-mix(in srgb,var(--blue) 20%,transparent);margin:0 0 24px auto}
+.avatar{height:30px;width:30px;display:grid;place-items:center;background:linear-gradient(135deg,#768bfd,#7153bb);color:white;border-radius:10px}
+.avatar svg{width:21px;height:21px}
+time,code,.count{font:12px/1.6 Consolas,monospace;color:var(--sub)}
+article{margin:4px 0 0 40px}
+p{margin:0 0 17px}
+section{border:1px solid color-mix(in srgb,var(--blue) 21%,transparent);border-radius:17px;background:var(--card);overflow:hidden;box-shadow:0 12px 34px var(--shadow)}
+header{position:relative;isolation:isolate;padding:20px 23px;background:linear-gradient(112deg,var(--wash),transparent);border-bottom:1px solid var(--border)}
+.land{position:absolute;bottom:0;right:0;width:52%;height:100%;stroke:none;color:var(--blue);z-index:-1}
+h2{font-size:16px;margin:0;letter-spacing:.3px}
+h2 svg{color:var(--blue);width:21px;height:21px}
+#collapse{background:var(--card);border:1px solid var(--border);padding:5px;color:var(--sub)}
+#collapse[aria-expanded=true] svg{transform:rotate(180deg)}
+.metrics{display:flex;align-items:baseline;gap:12px;margin:7px 0 8px;color:var(--sub);font-size:13px}
+#percent{font:600 29px/1.25 system-ui;letter-spacing:-1px;color:var(--text)}
+.track{display:flex;gap:4px;width:45%;height:5px}
+.track i{background:var(--border);flex:1;border-radius:4px}
+.track .done{background:var(--mint)}
+.track .now{background:linear-gradient(90deg,var(--blue),color-mix(in srgb,var(--blue) 35%,transparent))}
+.items{padding:12px}
+.item{display:flex;align-items:center;gap:13px;padding:12px;position:relative;border-radius:10px;overflow-wrap:anywhere}
+.item:not(:last-child):after{content:"";position:absolute;top:calc(50% + 13px);bottom:calc(-50% + 13px);left:21px;border-left:1px dashed var(--border)}
+.dot{width:19px;height:19px;display:grid;place-items:center;flex:none;border:1.5px solid var(--sub);border-radius:50%}
+.done .dot{background:var(--mint);border:0;color:var(--card)}
+.done .dot svg{width:13px;stroke-width:2.6}
+.item.done{color:var(--sub)}
+.item.now{color:var(--blue);font-weight:600;background:linear-gradient(100deg,color-mix(in srgb,var(--blue) 13%,transparent),var(--wash));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--blue) 18%,transparent)}
+.now .dot{border:2px solid;box-shadow:0 0 0 4px var(--wash)}
+.now .dot:before{content:"";width:7px;height:7px;border-radius:100%;background:currentColor}
+.label{flex:none;margin-left:auto;color:var(--sub);font-size:12px;font-weight:400}
+.now .label{color:var(--blue)}
+.done .label{color:var(--mint)}
+.fold{font-size:12px;color:var(--sub);margin:0 0 2px 3px}
+.fold svg{width:14px}
+footer{border-top:1px solid var(--border);padding:10px 18px;color:var(--sub);font-size:12px;flex-wrap:wrap;gap:6px}
+footer button{padding:4px}
+footer .live{color:var(--mint)}
+#state{display:flex;align-items:center;gap:6px}
+#state:before{content:"";background:currentColor;border-radius:50%;width:6px;height:6px}
+#empty{padding:22px;color:var(--sub);text-align:center}
+[hidden]{display:none!important}
+.collapsed footer{border:0}
+@container(max-width:540px){
+article{margin:10px 0}.land{width:48%;height:80%}header{padding:15px}.metrics{gap:8px;font-size:12px}#percent{font-size:23px}
+.items{padding:6px}.item{gap:10px;padding:11px 9px;font-size:13px}.item:not(:last-child):after{left:18px}
+footer{padding:10px;gap:4px}.label{font-size:11px}footer code{display:none}
+}
+@media(max-width:560px){nav,main{width:calc(100% - 24px)}nav{gap:4px}.crumb,#size{display:none}.user{max-width:95%}}
+
+body{height:100dvh;display:flex;flex-direction:column}
+nav{flex-wrap:wrap;padding:10px 0;width:min(1140px,100% - 24px)}
+#positions{display:flex;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:3px;flex-wrap:wrap}
+#positions [aria-pressed=true]{background:var(--wash);color:var(--blue);box-shadow:inset 0 0 0 1px var(--border)}
+#workspace{flex:1;min-height:0;display:flex;width:min(900px,100%);margin:0 auto}
+#workspace.side{width:min(1250px,100%)}
+#workspace.small{max-width:390px}
+#column{display:flex;flex-direction:column;min-width:0;flex:1}
+#stream{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
+#dock{margin:8px 14px;background:var(--card);border:1px solid var(--border);border-radius:13px;overflow:auto;max-height:42vh;flex:none;container-type:inline-size;scrollbar-width:thin}
+.side #dock{width:335px;max-height:none;align-self:flex-start;max-height:calc(100% - 16px)}
+#mini{padding:11px 14px;width:100%;text-align:left;gap:10px}
+#mini b,#mini small{white-space:nowrap;color:var(--blue)}
+#mini span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#mini i{width:80px;height:4px;background:linear-gradient(to right,var(--mint) var(--progress),var(--border) var(--progress));border-radius:4px}
+#mini[aria-expanded=true] svg{transform:rotate(180deg)}
+#previewCard section{border:none;border-top:1px solid var(--border);border-radius:0}
+#previewCard header{padding:14px}
+#previewCard ul{margin:0;padding:8px}
+#previewCard .land{max-width:46%}
+#composer{margin:4px 14px 14px;padding:15px 18px;background:var(--card);border:1px solid var(--border);border-radius:14px;color:var(--sub)}
+#composer b{background:var(--blue);color:var(--bg);padding:1px 9px;border-radius:8px}
+@container(max-width:460px){#mini i,#mini small{display:none}}
+@media(max-width:700px){#positions{order:3;margin:auto}#positions button{font-size:12px;padding:5px 7px}.crumb{display:none}}
+</style>
+<svg style="display:none" aria-hidden="true">
+<symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
+</svg>
+<nav>
+<span class="row brand"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>AgentDeck</span>
+<span class="crumb"> /　任务时间线</span>
+<div id="positions" aria-label="待办位置"><button data-pos="inline">仅对话内</button><button data-pos="top">顶部常驻</button><button data-pos="bottom">底部常驻</button><button data-pos="right">右侧面板</button></div><div class="push tools">
+<button id="size" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></svg>窄屏</button>
+<button id="clear">清空预览</button>
+<button id="theme" aria-label="切换明暗主题"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg></button>
+</div>
+</nav>
+<div id="workspace"><div id="column">
+<div id="stream"><main>
+<div class="user">给任务列表加个搜索框，支持按标题和负责人筛选。</div>
+<div class="author"><span class="avatar"><svg viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M10 2Q11 11 20 12Q11 13 10 22Q9 13 0 12Q9 11 10 2M19 1Q19 5 23 5Q19 6 19 10Q18 6 14 5Q18 5 19 1"/></svg></span><b>Astra</b><time>14:26</time></div>
+<article>
+<p>我会沿用列表现有的筛选逻辑，再检查搜索和状态筛选一起使用时的结果。</p>
+<section>
+<header>
+<svg class="land" viewBox="0 0 350 130" preserveAspectRatio="xMidYMax meet" aria-hidden="true">
+<defs><linearGradient id="ridge" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".4"/><stop offset="1" stop-color="currentColor" stop-opacity=".03"/></linearGradient></defs>
+<circle cx="235" cy="74" r="63" fill="currentColor" opacity=".045"/><circle cx="235" cy="74" r="50" fill="currentColor" opacity=".06"/>
+<path d="M0 130 86 75 114 91 161 49 201 86 260 82 309 58 350 96V130" fill="currentColor" opacity=".08"/>
+<path d="M15 130 103 85 149 101 226 39 272 86 290 78 350 120V130" fill="url(#ridge)"/>
+<path d="m226 39-11 35 21-9 14 10-4-15z" fill="currentColor" opacity=".35"/>
+<path d="M15 130 103 85 149 101 226 39 272 86 290 78 350 120" stroke="currentColor" opacity=".45"/>
+<path d="M226 40V14" stroke="currentColor"/><path d="M226 14q6-4 13 0t13 0v14q-6 4-13 0t-13 0" fill="var(--mint)"/>
+<g id="route"></g>
+</svg>
+<div class="row"><h2 class="row"><svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M12 6h9M3 13l2 2 4-5M12 13h9M4 20h3m5 0h9"/></svg>待办清单</h2>
+<button class="push" id="collapse" aria-label="展开或收起清单" aria-expanded="true" aria-controls="list"><svg><use href="#down"/></svg></button></div>
+<div class="metrics" aria-live="polite"><span id="percent"></span><span id="summary"></span></div>
+<div class="track" id="track"></div>
+</header>
+<div class="items" id="list"></div>
+<footer>
+<span id="state"></span><code>· agentdeck_todo</code>
+<div class="row push"><button id="prev" aria-label="上一版"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button><span id="version"></span><button id="next" aria-label="下一版"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button></div>
+</footer>
+</section>
+</article>
+</main></div>
+<aside id="dock"><button id="mini" aria-expanded="false"><b id="ratio"></b><i></i><small id="pct"></small><span></span><svg><use href="#down"/></svg></button><div id="previewCard"></div></aside>
+<div class="row" id="composer">发送消息…<b class="push">↑</b></div>
+</div></div>
+<script>
+const $=id=>document.getElementById(id)
+const tasks=['梳理任务列表的筛选逻辑','添加搜索框和清除按钮','支持按标题和负责人搜索','验证搜索与状态筛选的组合','补充空结果提示和回归测试']
+let step=2,empty=false,folded=false
+let position='bottom', expanded=false, wasDone=false
+try {position=localStorage.getItem('todo.preview.position')||position}catch{}
+function place(){
+ const side=position==='right'&&innerWidth>=990&&!$('workspace').classList.contains('small')
+ $('workspace').classList.toggle('side',side)
+ $('dock').hidden=position==='inline'||empty
+ if(side)$('workspace').append($('dock'))
+ else $('column').insertBefore($('dock'),position==='top'?$('stream'):$('composer'))
+ for(const btn of document.querySelectorAll('[data-pos]'))btn.setAttribute('aria-pressed',btn.dataset.pos===position)
+ $('mini').setAttribute('aria-expanded',expanded)
+ $('previewCard').hidden=!expanded
+}
+function refreshDock(){
+ const complete=step===tasks.length
+ if(complete&&!wasDone||empty)expanded=false
+ wasDone=complete
+ $('ratio').textContent='待办 '+step+'/'+tasks.length
+ $('mini').style.setProperty('--progress',step*20+'%')
+ $('pct').textContent=step*20+'%'
+ $('mini').querySelector('span').textContent=tasks[step]||'全部完成'
+ const card=document.querySelector('article section').cloneNode(true)
+ card.querySelector('footer').remove()
+ card.querySelector('#collapse').remove()
+ card.querySelector('.items').hidden=false
+ const fold=card.querySelector('.fold')
+ if(fold)fold.onclick=()=>$('fold').click()
+ for(const node of card.querySelectorAll('[id]')){
+   if(node.id==='ridge')node.id='pinRidge'
+   else node.removeAttribute('id')
+ }
+ card.querySelector('[fill="url(#ridge)"]').setAttribute('fill','url(#pinRidge)')
+ $('previewCard').replaceChildren(card)
+ place()
+}
+for(const btn of document.querySelectorAll('[data-pos]'))btn.onclick=()=>{
+ position=btn.dataset.pos
+ expanded=position==='right'&&step<tasks.length
+ try{localStorage.setItem('todo.preview.position',position)}catch{}
+ place()
+}
+$('mini').onclick=()=>{expanded=!expanded;place()}
+window.addEventListener('resize',place)
+expanded=position==='right'
+function render(){
+ const n=empty?0:tasks.length,done=empty?0:step
+ $('percent').textContent=empty?'已清空':done*20+'%'
+ $('summary').textContent=empty?'': '已完成 '+done+' / '+n
+ $('track').hidden=empty
+ $('track').innerHTML=empty?'':tasks.map((_,i)=>'<i class="'+(i<done?'done':i===done?'now':'')+'"></i>').join('')
+ const points=[[22,125],[55,115],[109,109],[155,91],[198,66],[226,40]]
+ const draw=([x,y],i)=>i?'L'+x+' '+y:'M'+x+' '+y
+ const [x,y]=points[done]
+ $('route').innerHTML=empty?'':`
+   <path d="${points.slice(done).map(draw).join(' ')}" stroke="currentColor" stroke-width="2" stroke-dasharray="3 5"/>
+   <path d="${points.slice(0,done+1).map(draw).join(' ')}" stroke="var(--mint)" stroke-width="2"/>
+   ${points.slice(1,done+1).map(([a,b])=>'<circle cx="'+a+'" cy="'+b+'" r="3.5" fill="var(--mint)"/>').join('')}
+   <g transform="translate(${x} ${y})" color="${done===n?'var(--mint)':'var(--blue)'}">
+    <circle r="12" fill="currentColor" opacity=".2"/><circle r="5" fill="var(--card)" stroke="currentColor" stroke-width="3"/>
+   </g>`
+ const fold=done?'<button class="fold" id="fold" aria-expanded="'+!folded+'"><svg><use href="#down"/></svg>'+(folded?'展开':'收起')+'已完成项 · '+done+'</button>':''
+ $('list').innerHTML=empty?'<div id="empty">待办已清空</div>':fold+tasks.map((title,i)=>{
+ if(i<done&&folded)return ''
+ const cls=i<done?'done':i===done?'now':'pending'
+ return '<div class="item '+cls+'"><span class="dot">'+(i<done?'<svg><use href="#check"/></svg>':'')+'</span><span>'+title+'</span><span class="label">'+(i<done?'已完成':i===done?'进行中':'待处理')+'</span></div>'
+ }).join('')
+ if($('fold'))$('fold').onclick=()=>{folded=!folded;render();$('fold').focus()}
+ $('state').textContent=empty?'清空预览':step===5?'全部完成':'进度快照'
+ $('state').className=step===5&&!empty?'live':''
+ $('version').textContent=empty?'已清空':'第 '+(step+1)+' / 6 版'
+ $('prev').disabled=empty||!step
+ $('next').disabled=empty||step===5
+ refreshDock()
+ $('clear').textContent=empty?'恢复预览':'清空预览'
+}
+$('prev').onclick=()=>{step--;render()}
+$('next').onclick=()=>{step++;render()}
+$('clear').onclick=()=>{empty=!empty;render()}
+$('collapse').onclick=()=>{const hide=$('list').hidden=!$('list').hidden;$('collapse').setAttribute('aria-expanded',!hide);document.querySelector('article section').classList.toggle('collapsed',hide)}
+$('size').onclick=()=>{$('size').setAttribute('aria-pressed',$('workspace').classList.toggle('small'));place()}
+$('theme').onclick=()=>document.documentElement.classList.toggle('light')
+render()
+</script>
+</html>

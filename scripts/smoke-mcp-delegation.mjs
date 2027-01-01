@@ -171,9 +171,14 @@ console.log('3. 端到端 MCP 委派闭环：')
   const peerAgent = { id: 'ag_peer', name: 'PeerCap', backend: 'workerfake', role: '队长', subordinates: [] }
   const team = [leadAgent, w1Agent, w2Agent, peerAgent]
   const parentText = '完成模块 A 升级：仅上级可见的细节' + '正文'.repeat(4100) + '原文末尾'
+  const initialTodos = [{ content: '实现核心模块', status: 'in_progress' }]
+  const latestTodos = [{ content: '跨回合保留', status: 'pending' }]
+  const workerTodos = [{ content: '队员独立待办', status: 'completed' }]
+  const todoMatches = (result, todos) => !result.isError && JSON.stringify(result.payload) === JSON.stringify({ ok: true, todos })
 
   const reviewsApplied = []
   const handoffsCreated = []
+  const pushedTodoEvents = []
   const longWorkerReport = `长报告开头：完成重构。\n${'细节行-0123456789\n'.repeat(180)}长报告结尾：全部验收通过。`
   const captured = {
     firstSystemPrompt: '',
@@ -183,7 +188,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     turnCount: 0,
     followUpContextOk: false,
     idleCallRejected: false,
-    proseXmlIgnored: false
+    proseXmlIgnored: false,
+    todoReadAfterRebind: false
   }
 
   const mcpLeaderBackend = {
@@ -234,6 +240,7 @@ console.log('3. 端到端 MCP 委派闭环：')
       check(
         names1.includes('agentdeck_dispatch_worker')
         && names1.includes('agentdeck_context')
+        && names1.includes('agentdeck_todo')
         && names1.includes('agentdeck_submit_review')
         && names1.includes('agentdeck_read_report')
         && names1.includes('agentdeck_handoff_phase'),
@@ -241,6 +248,25 @@ console.log('3. 端到端 MCP 委派闭环：')
       )
       check(JSON.stringify(dispatchSchema?.properties?.to?.enum) === JSON.stringify(['Worker1', 'Worker2']), 'dispatch_worker.to 动态生成精确队员 enum')
       check(dispatchSchema.properties.background?.type === 'string' && dispatchSchema.properties.prompt.description.includes('不再自动附带'), '派单 Schema 说明可选背景与原文不自动附带')
+      const todoEmpty = await mcpCall(mcpEndpoint, 'agentdeck_todo', {}, 205)
+      check(todoMatches(todoEmpty, []), 'agentdeck_todo 初始读取返回当前任务空快照')
+      const todoWrite = await mcpCall(mcpEndpoint, 'agentdeck_todo', { todos: initialTodos }, 206)
+      check(todoMatches(todoWrite, initialTodos), 'agentdeck_todo 写入整表成功并返回快照')
+      for (const invalid of [
+        null, [], { todo: [] }, { todos: [], taskId: 'other-task' }, { todos: {} },
+        { todos: [{ ...initialTodos[0], extra: true }] },
+        { todos: [{ content: '开发', status: 'done' }] },
+        { todos: [{ content: '  ', status: 'pending' }] },
+        { todos: [{ content: 'x'.repeat(301), status: 'pending' }] },
+        { todos: Array(51).fill(initialTodos[0]) }
+      ]) {
+        const rejected = await mcpCall(mcpEndpoint, 'agentdeck_todo', invalid, 207)
+        check(rejected.isError && rejected.payload.ok === false && !!rejected.payload.error, `agentdeck_todo 拒绝非法输入 ${JSON.stringify(invalid).slice(0, 80)}`)
+      }
+      check(todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo'), initialTodos), '非法调用后仍保留上次快照')
+      const todoClear = await mcpCall(mcpEndpoint, 'agentdeck_todo', { todos: [] }, 208)
+      check(todoMatches(todoClear, []) && todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo'), []), 'agentdeck_todo 空数组清空持久快照')
+      check(todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo', { todos: latestTodos }, 209), latestTodos), 'agentdeck_todo 清空后可写入新快照')
       const denied = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', {}, 203)
       check(!names1.includes('agentdeck_read_parent_task') && denied.isError && denied.payload.error, '顶层任务无上级查询工具，强行调用被拒')
       const prematureReview = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }, 201)
@@ -292,6 +318,7 @@ console.log('3. 端到端 MCP 委派闭环：')
           captured.turnCount++
           if (content.includes('【系统】队员执行结果汇报')) {
             captured.round2Feedback = content
+            check(todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo'), latestTodos), '回灌回合仍可读取领队待办且隔离队员更新')
             const ctxRes = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 20)
             check(!ctxRes.isError && ctxRes.payload.delegation.remainingRounds === 1 && ctxRes.payload.activeReports.length === 1,
               '回灌回合 agentdeck_context 返回实时剩余轮数与可审核报告列表')
@@ -326,6 +353,8 @@ console.log('3. 端到端 MCP 委派闭环：')
           // followUp 追问回合：验证原 Token 重绑后立刻可用
           const fuCtx = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 30)
           captured.followUpContextOk = !fuCtx.isError && fuCtx.payload.platform === 'AgentDeck'
+          const todoAfterRebind = await mcpCall(mcpEndpoint, 'agentdeck_todo', {}, 31)
+          captured.todoReadAfterRebind = todoMatches(todoAfterRebind, latestTodos)
           queueMicrotask(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: '追问完成' }, activeTurn)
             events.onTurnEnd({ ok: true, response: '追问完成' }, activeTurn)
@@ -349,6 +378,9 @@ console.log('3. 端到端 MCP 委派闭环：')
         !prompt.includes('【工程纪律】') && !prompt.includes('【任务】') && !prompt.includes('仅上级可见的细节'), '子单无重复标头、工程纪律或上级原文，精简背景逐行引用')
       const tools = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
       check(systemPrompt.includes('agentdeck_read_parent_task') && tools.json.result.tools.some((tool) => tool.name === 'agentdeck_read_parent_task'), '子单系统提示及工具列表提供按需查询')
+      check(tools.json.result.tools.some(tool => tool.name === 'agentdeck_todo') && todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo'), []),
+        '队员可用 todo 且读不到领队快照')
+      check(todoMatches(await mcpCall(mcpEndpoint, 'agentdeck_todo', { todos: workerTodos }), workerTodos), '队员可写自己的待办')
       const meta = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 2)
       check(meta.payload.parentTask?.taskId === leaderTask.id && meta.payload.parentTask.totalChars === parentText.length && !JSON.stringify(meta.payload).includes('仅上级可见的细节'), '上下文只提供直属上级元信息')
       const first = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', {}, 3)
@@ -368,7 +400,11 @@ console.log('3. 端到端 MCP 委派闭环：')
   const runner = new TaskRunner(
     store,
     new Map([['mcpfake', mcpLeaderBackend], ['workerfake', workerBackend]]),
-    () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, delegateMaxRounds: 2 })
+    () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, delegateMaxRounds: 2 }),
+    undefined,
+    { send: (channel, payload) => {
+      if (channel === 'task:event' && payload.event?.data?.action?.kind === 'todo') pushedTodoEvents.push(payload)
+    } }
   )
   runner.attachTeam(() => team)
   runner.attachIssueOps({
@@ -422,6 +458,12 @@ console.log('3. 端到端 MCP 委派闭环：')
     'MCP 派单落盘唯一 delegate 动作事件且保留完整指令（去重调用不重复发卡）')
   check(actionEvents.some((a) => a?.kind === 'review' && a?.of === '#1' && a?.verdict === 'pass'),
     'MCP 审核落盘 review 动作事件供时间线渲染 ReviewChip')
+  const todoEvents = leaderEvents.filter(e => e.type === 'agentdeck.action' && e.data?.action?.kind === 'todo')
+  check(todoEvents.every(e => e.kind === 'status' && e.durability === 'durable')
+    && JSON.stringify(todoEvents.map(e => e.data.action.todos)) === JSON.stringify([initialTodos, [], latestTodos]),
+    '三次写入按序落盘为 todo status 事件，读取和拒绝调用不发事件')
+  check(JSON.stringify(pushedTodoEvents.filter(item => item.taskId === leaderTask.id).map(item => item.event)) === JSON.stringify(todoEvents),
+    'runner 向领队时间线实时推送落盘的同一组 todo 事件')
   check(actionEvents.some((a) => a?.kind === 'round' && a?.outcome === 'no_action'),
     'MCP 回合自评落盘 round 动作事件供时间线渲染 RoundChip')
   check(actionEvents.some((a) => a?.kind === 'continue' && a?.start === 'parked' && a?.brief?.includes('阶段2')),
@@ -436,6 +478,12 @@ console.log('3. 端到端 MCP 委派闭环：')
   // 常驻会话 followUp 重绑：复用同一 Token 恢复可用
   const fu = await runner.followUp(leaderTask.id, '再查一次上下文', { collectFinal: true })
   check(fu.ok && captured.followUpContextOk, '常驻会话 followUp 复用原 Token 重绑并成功调 agentdeck_context')
+  check(captured.todoReadAfterRebind, 'agentdeck_todo 跨重绑定仍读取同一任务快照')
+  store.flush()
+  const reopenedStore = new TaskStore(tmpDir, { recoverRunning: false })
+  check(JSON.stringify(reopenedStore.readTodoItems(leaderTask.id)) === JSON.stringify(latestTodos)
+    && JSON.stringify(reopenedStore.readTodoItems(children[0].id)) === JSON.stringify(workerTodos),
+    '新 TaskStore 从持久日志按任务恢复各自的最新待办')
 
   // ================= 4. 办公室会话边界 + 预算耗尽撤工具 + 逃生开关 =================
   console.log('4. 办公室边界、预算耗尽与逃生开关：')
@@ -844,6 +892,7 @@ console.log('3. 端到端 MCP 委派闭环：')
       runId: `run_${taskId}`,
       isActive: () => true,
       getInstructions: () => '',
+      todo: () => ({ ok: true, todos: [] }),
       getContextSnapshot: () => ({
         taskId,
         title: `profile:${taskId}`,
@@ -923,6 +972,10 @@ console.log('3. 端到端 MCP 委派闭环：')
     const TUNE_PROPOSAL_SCHEMA_DELTA_BYTES = -22
     // P-5 审核与合入分开：领队画像各 +1 工具 agentdeck_merge_reviewed（无参数，inputSchema +62B），submit_review 描述同步缩短
     const P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES = 62
+    // agentdeck_todo：10 类任务画像各 +1 工具，两种协作协议使用同一 schema。
+    const TODO_TOOL_DELTA_BYTES = 477
+    const TODO_SCHEMA_DELTA_BYTES = 332
+    const TODO_DESC_DELTA_BYTES = 87
 
     // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；按 B1 开默认态实测值定稿，余量 <= 5%）
     const DESCRIPTION_BUDGETS = {
@@ -941,16 +994,16 @@ console.log('3. 端到端 MCP 委派闭环：')
     //   json +982 / schema +579 / desc +330）：leader-full 实测 22577->23559 / 15460->16039 / 5437->5767，预算按实测定稿；
     //   solo 实测 12018->13000 / 8034->8613 / 3044->3374，预算按实测定稿
     const PROFILE_BUDGETS = {
-      'leader-basic': { toolsCount: 7, maxToolsJsonBytes: 6400, maxInputSchemasJsonBytes: 4200, maxTopLevelDescriptionBytes: 1780 },
-      'leader-full': { toolsCount: 27, maxToolsJsonBytes: 23800, maxInputSchemasJsonBytes: 16100, maxTopLevelDescriptionBytes: 5880 },
-      'leader-roster-1': { toolsCount: 8, maxToolsJsonBytes: 7150, maxInputSchemasJsonBytes: 4700, maxTopLevelDescriptionBytes: 1980 },
-      'leader-roster-5': { toolsCount: 8, maxToolsJsonBytes: 7500, maxInputSchemasJsonBytes: 4800, maxTopLevelDescriptionBytes: 2220 },
-      'leader-roster-20': { toolsCount: 8, maxToolsJsonBytes: 8800, maxInputSchemasJsonBytes: 5150, maxTopLevelDescriptionBytes: 3150 },
-      worker: { toolsCount: 4, maxToolsJsonBytes: 1980, maxInputSchemasJsonBytes: 1070, maxTopLevelDescriptionBytes: 630 },
-      solo: { toolsCount: 15, maxToolsJsonBytes: 13000, maxInputSchemasJsonBytes: 8613, maxTopLevelDescriptionBytes: 3374 },
-      office: { toolsCount: 7, maxToolsJsonBytes: 5000, maxInputSchemasJsonBytes: 3050, maxTopLevelDescriptionBytes: 1470 },
-      consult: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 },
-      council: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 }
+      'leader-basic': { toolsCount: 8, maxToolsJsonBytes: 6877, maxInputSchemasJsonBytes: 4532, maxTopLevelDescriptionBytes: 1867 },
+      'leader-full': { toolsCount: 28, maxToolsJsonBytes: 24277, maxInputSchemasJsonBytes: 16432, maxTopLevelDescriptionBytes: 5967 },
+      'leader-roster-1': { toolsCount: 9, maxToolsJsonBytes: 7627, maxInputSchemasJsonBytes: 5032, maxTopLevelDescriptionBytes: 2067 },
+      'leader-roster-5': { toolsCount: 9, maxToolsJsonBytes: 7977, maxInputSchemasJsonBytes: 5132, maxTopLevelDescriptionBytes: 2307 },
+      'leader-roster-20': { toolsCount: 9, maxToolsJsonBytes: 9277, maxInputSchemasJsonBytes: 5482, maxTopLevelDescriptionBytes: 3237 },
+      worker: { toolsCount: 5, maxToolsJsonBytes: 2457, maxInputSchemasJsonBytes: 1402, maxTopLevelDescriptionBytes: 717 },
+      solo: { toolsCount: 16, maxToolsJsonBytes: 13477, maxInputSchemasJsonBytes: 8945, maxTopLevelDescriptionBytes: 3461 },
+      office: { toolsCount: 8, maxToolsJsonBytes: 5477, maxInputSchemasJsonBytes: 3382, maxTopLevelDescriptionBytes: 1557 },
+      consult: { toolsCount: 4, maxToolsJsonBytes: 1792, maxInputSchemasJsonBytes: 977, maxTopLevelDescriptionBytes: 552 },
+      council: { toolsCount: 4, maxToolsJsonBytes: 1792, maxInputSchemasJsonBytes: 977, maxTopLevelDescriptionBytes: 552 }
     }
 
     const buildProfileSpecs = (collabProtocol, suffix) => [
@@ -1069,6 +1122,12 @@ console.log('3. 端到端 MCP 委派闭环：')
     const councilDescBytes = utf8Bytes(councilTool?.description ?? '')
     const leaderFullM = measuredByProfile.get('leader-full')
     const soloM = measuredByProfile.get('solo')
+    const todoTool = leaderFullTools.find(t => t.name === 'agentdeck_todo')
+    check(utf8Bytes(JSON.stringify(todoTool)) + 1 === TODO_TOOL_DELTA_BYTES
+      && utf8Bytes(JSON.stringify(todoTool.inputSchema)) === TODO_SCHEMA_DELTA_BYTES
+      && utf8Bytes(todoTool.description) === TODO_DESC_DELTA_BYTES
+      && [...toolsByProfile.values()].every(tools => JSON.stringify(tools.find(t => t.name === 'agentdeck_todo')) === JSON.stringify(todoTool)),
+      '7：各任务角色暴露相同的 agentdeck_todo 契约，工具列表增量为 477B')
 
     check(
       borrowDescBytes > 0
@@ -1083,14 +1142,14 @@ console.log('3. 端到端 MCP 委派闭环：')
       `7：convene_council 描述体积严格小于压缩前基线且不超上限（${councilDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.councilDescBytes}B，上限 ${DESCRIPTION_BUDGETS.councilDescMaxBytes}B）`
     )
     check(
-      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
-      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
-      `7：leader-full 全能力画像扣除 P-1(${P1_LEADER_SCHEMA_DELTA_BYTES}B)/P-2(${P2_LEADER_B1_TOTAL_DELTA_BYTES}B)/P-3(${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B) 获批增量后的总 JSON 与扣除描述增量后的 desc 均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B - ${P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES}B - ${P3_RELAY_PLAN_DESC_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B - 获批增量 = ${leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
+      (leaderFullM.topLevelDescriptionBytes - P2_DISPATCH_WORKER_B1_DESC_DELTA_BYTES - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && (leaderFullM.toolsJsonBytes - P1_LEADER_SCHEMA_DELTA_BYTES - P2_LEADER_B1_TOTAL_DELTA_BYTES - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      '7：leader-full 扣除 P-1、P-2、P-3 与 todo 增量后，描述和总 JSON 体积均严格小于压缩前基线'
     )
     check(
-      (soloM.topLevelDescriptionBytes - P3_RELAY_PLAN_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
-      && (soloM.toolsJsonBytes - P3_RELAY_PLAN_TOTAL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
-      `7：solo 画像扣除 P-3(${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B) 获批增量后的描述与总 JSON 体积均严格小于压缩前基线（desc ${soloM.topLevelDescriptionBytes}B - ${P3_RELAY_PLAN_DESC_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes}B；json ${soloM.toolsJsonBytes}B - ${P3_RELAY_PLAN_TOTAL_DELTA_BYTES}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes}B）`
+      (soloM.topLevelDescriptionBytes - P3_RELAY_PLAN_DESC_DELTA_BYTES - TODO_DESC_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
+      && (soloM.toolsJsonBytes - P3_RELAY_PLAN_TOTAL_DELTA_BYTES - TODO_TOOL_DELTA_BYTES) < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
+      '7：solo 扣除 P-3 与 todo 增量后，描述和总 JSON 体积均严格小于压缩前基线'
     )
 
     // ================= 8. 压缩后语义保留断言（验收 22） =================
@@ -1137,12 +1196,12 @@ console.log('3. 端到端 MCP 委派闭环：')
     )
     // 原值 14718B（压缩前基线 HEAD f36992a）+ P-1 单 1C 精确增量 398B = 15116B；再加 P-2 单 2C 精确增量 344B（writeScope/leaderWriteScope）= 15460B；
     // 再加 P-3 施工计划登记精确增量 579B（agentdeck_register_relay_plan inputSchema）+ P-4 ask_user allowCustom 描述改写精确增量 -2B，调优提案 -22B、P-5 主动合入 +62B = 16077B（27 个工具）
-    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES
+    const EXPECTED_LEADER_FULL_SCHEMAS_BYTES = PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes + P1_LEADER_SCHEMA_DELTA_BYTES + P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES + P3_RELAY_PLAN_SCHEMA_DELTA_BYTES + P4_ASK_USER_SCHEMA_DELTA_BYTES + TUNE_PROPOSAL_SCHEMA_DELTA_BYTES + P5_MERGE_REVIEWED_SCHEMA_DELTA_BYTES + TODO_SCHEMA_DELTA_BYTES
     const leaderFullLegacyM = measuredLegacyByProfile.get('leader-full')
     check(
       leaderFullM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES
       && leaderFullLegacyM.inputSchemasJsonBytes === EXPECTED_LEADER_FULL_SCHEMAS_BYTES,
-      `9：leader-full 全部 27 个工具的 inputSchema 总字节数两态均精确等于 15116B + P-2 schema 增量(${P2_DISPATCH_WORKER_SCHEMA_DELTA_BYTES}B) + P-3 schema 增量(${P3_RELAY_PLAN_SCHEMA_DELTA_BYTES}B) + P-4 schema 增量(${P4_ASK_USER_SCHEMA_DELTA_BYTES}B) + 调优提案(${TUNE_PROPOSAL_SCHEMA_DELTA_BYTES}B) = ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B`
+      `9：leader-full 全部 28 个工具的 inputSchema 总字节数两态均精确等于 ${EXPECTED_LEADER_FULL_SCHEMAS_BYTES}B（含 todo 增量 ${TODO_SCHEMA_DELTA_BYTES}B）`
     )
 
     const listNamesFor = async (taskId, snap, extraPorts = {}) => {

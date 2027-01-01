@@ -1847,6 +1847,7 @@ export class TaskRunner {
       expected
     )
     if (full) this.pushEvent(taskId, full)
+    return full
   }
 
   /** facade：武装流式派单嗅探已迁 ledger（批次 4a）；MCP 模式只初始化台账、不扫正文 XML */
@@ -2407,7 +2408,8 @@ export class TaskRunner {
         opts,
         emitProtocolAction,
         get innerCouncil() { return self.innerCouncil }
-      }
+      },
+      todo: { store, emitProtocolAction }
     })
   }
 

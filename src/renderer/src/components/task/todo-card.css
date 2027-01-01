@@ -1,0 +1,446 @@
+/* ============================================================
+   待办清单快照卡（todo MCP 工具，渲染于任务时间线 .turn-action 内）
+   视觉基准：docs/preview/todo-timeline.html 的 article section——
+   强调色描边卡片 + 头部渐变光洗 + 动态登山 SVG（右下）+ 百分比与
+   分段进度 + 三态行（点标 / 正文 / 右侧状态文字）+ 页脚状态点。
+   红线：色彩 / 圆角 / 字阶全部引用 tokens.css 变量（或 color-mix 派生），零字面量；
+         全部选择器使用 .todo-card-* 局部前缀，不污染全局样式；
+         浅深主题随令牌自适应；窄容器用容器查询（以 .todo-card 自身为 container）适配。
+   无常驻动画（仅折叠箭头的 transform 过渡），避免长时间任务下的渲染占用。
+   ============================================================ */
+
+.todo-card {
+  position: relative;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 21%, transparent);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-label);
+  line-height: var(--leading-normal);
+  box-shadow: var(--shadow-panel);
+  overflow: hidden;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.todo-card *,
+.todo-card *::before,
+.todo-card *::after {
+  box-sizing: border-box;
+}
+
+/* hidden 属性语义优先：容器内任何元素的 display 声明不得压过折叠隐藏 */
+.todo-card [hidden] {
+  display: none !important;
+}
+
+/* ---- 头部：光洗渐变 + 右下登山图 ---- */
+
+.todo-card-head {
+  position: relative;
+  isolation: isolate;
+  padding: var(--space-5);
+  background: linear-gradient(112deg, var(--accent-soft), transparent);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+/* 登山图垫在头部文字之下（负 z-index + isolation 兜住层叠上下文） */
+.todo-card-land {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: -1;
+  width: 52%;
+  height: 100%;
+  color: var(--accent);
+  fill: none;
+  stroke: none;
+  pointer-events: none;
+}
+
+.todo-card-head-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.todo-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.3px;
+}
+
+.todo-card-title svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.todo-card-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-left: auto;
+  padding: var(--space-1);
+  color: var(--text-dim);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.todo-card-collapse svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform var(--duration-base) var(--ease-out);
+}
+
+.todo-card-collapse[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+
+.todo-card-collapse:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.todo-card-collapse:focus-visible,
+.todo-card-fold:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.todo-card-metrics {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  margin: var(--space-2) 0;
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.todo-card-percent {
+  color: var(--text);
+  font-size: var(--text-page-title);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.todo-card-count {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 分段进度：已完成段完成色、「当前」段强调色渐变；纯装饰（真实语义在下方 progressbar） */
+.todo-card-track {
+  display: flex;
+  gap: 4px;
+  width: 45%;
+  height: 5px;
+  margin-bottom: var(--space-2);
+}
+
+.todo-card-track i {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--radius-xs);
+  background: var(--border);
+}
+
+.todo-card-track i.is-done {
+  background: var(--status-done);
+}
+
+.todo-card-track i.is-now {
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 35%, transparent));
+}
+
+/* 长清单采用连续进度，避免在侧栏里把每段挤成细线。 */
+.todo-card-track:has(> i:nth-child(13)) {
+  display: none;
+}
+
+.todo-card-track:not(:has(> i:nth-child(13))) + .todo-card-progress {
+  position: absolute;
+  clip-path: inset(50%);
+}
+
+.todo-card-progress {
+  width: 45%;
+  height: 5px;
+  margin: 0 0 var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+
+.todo-card-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--status-done);
+}
+
+/* ---- 条目区 ---- */
+
+.todo-card-items {
+  padding: var(--space-3);
+  min-width: 0;
+}
+
+.todo-card-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-1) 3px;
+  padding: 2px var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.todo-card-fold svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.todo-card-fold:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.todo-card-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.todo-card-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+
+/* 相邻条目间的虚线连接（登山路线的纵延）；被后一条目的背景自然盖住 */
+.todo-card-item:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 17px;
+  top: calc(50% + 12px);
+  bottom: calc(-50% + 12px);
+  border-left: 1px dashed var(--border);
+}
+
+.todo-card-item-glyph {
+  flex: none;
+  width: 19px;
+  height: 19px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-pill);
+}
+
+.todo-card-item-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.todo-card-item-label {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+}
+
+/* 三态：已完成=完成色圆点勾；进行中=强调色圆点+光晕、整行突出；待处理=弱灰空心圆 */
+.todo-card-item.is-completed {
+  color: var(--text-dim);
+}
+
+.todo-card-item.is-completed .todo-card-item-glyph {
+  background: var(--status-done);
+  color: var(--bg-raised);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-bold);
+}
+
+.todo-card-item.is-completed .todo-card-item-label {
+  color: var(--status-done);
+}
+
+.todo-card-item.is-in_progress {
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+  background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 13%, transparent), var(--accent-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.todo-card-item.is-in_progress .todo-card-item-glyph {
+  font-size: 0;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.todo-card-item.is-in_progress .todo-card-item-glyph::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.todo-card-item.is-in_progress .todo-card-item-label {
+  color: var(--accent);
+}
+
+.todo-card-item.is-pending .todo-card-item-glyph {
+  font-size: 0;
+  border: 1.5px solid var(--text-faint);
+}
+
+/* ---- 空态 ---- */
+
+.todo-card-empty {
+  margin: 0;
+  padding: var(--space-5);
+  color: var(--text-dim);
+  text-align: center;
+  font-size: var(--text-caption);
+}
+
+/* ---- 页脚：状态点 + 工具名 ---- */
+
+.todo-card-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  min-width: 0;
+}
+
+/* 整卡收起后条目区隐藏，页脚不再画分隔线（对齐原型 .collapsed footer） */
+.todo-card.is-collapsed .todo-card-foot {
+  border-top: 0;
+}
+
+.todo-card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.todo-card-state::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+/* 全部完成：状态点与文字转完成色（原型 .live） */
+.todo-card-state.is-live {
+  color: var(--status-done);
+}
+
+.todo-card-tool {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+/* ---- 窄容器适配（以 .todo-card 自身为 container）---- */
+
+@container (max-width: 540px) {
+  .todo-card-head {
+    padding: var(--space-3);
+  }
+
+  .todo-card-land {
+    width: 48%;
+    height: 80%;
+  }
+
+  .todo-card-title {
+    font-size: var(--text-body);
+  }
+
+  .todo-card-title svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .todo-card-percent {
+    font-size: var(--text-title);
+  }
+
+  .todo-card-metrics {
+    gap: var(--space-2);
+  }
+
+  .todo-card-items {
+    padding: var(--space-2);
+  }
+
+  .todo-card-item {
+    gap: var(--space-2);
+    padding: var(--space-2);
+    font-size: var(--text-caption);
+  }
+
+  .todo-card-item-label {
+    font-size: var(--text-micro);
+  }
+
+  .todo-card-foot {
+    padding: var(--space-2);
+  }
+
+  .todo-card-tool {
+    display: none;
+  }
+}

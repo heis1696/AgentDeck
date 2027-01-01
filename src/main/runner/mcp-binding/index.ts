@@ -2,11 +2,13 @@
 import { relayHold } from '../../relay-gate'
 import { readRelayMail } from '../../relay-mail'
 import type { CollabProtocol } from '../../../shared/dispatch-identity'
+import type { ProtocolActionData, TaskEvent } from '../../../shared/types'
 import type { AgentBackend } from '../../backends/types'
 import type { DelegateLedger } from '../../execution/delegate-ledger'
 import type { RunFeedbackState } from '../../execution/feedback-store'
 import { runCondition, type RunClaim } from '../../execution/identity'
 import type { McpRunBinding } from '../../mcp-delegation-server'
+import type { TaskExpectation, TaskStore } from '../../store'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import { createAskUserHandlers, type AskUserPorts } from './ask-user'
 import { createCouncilBorrowHandlers, createRelayHandlers, type CouncilBorrowPorts, type RelayPorts } from './collab'
@@ -42,6 +44,10 @@ export interface McpBindingPortGroups {
   memory: MemoryPorts
   teamEvolution: TeamEvolutionPorts
   councilBorrow: CouncilBorrowPorts
+  todo?: {
+    store: Pick<TaskStore, 'readTodoItems'>
+    emitProtocolAction(taskId: string, action: ProtocolActionData, text: string, expected: TaskExpectation): TaskEvent | null
+  }
 }
 
 export function createMcpRunBinding(
@@ -58,6 +64,7 @@ export function createMcpRunBinding(
   const dispatch = createDispatchHandlers(ctx, groups.dispatch)
   const followUp = createFollowUpHandlers(ctx, groups.followUp)
   const review = createReviewHandlers(ctx, groups.review)
+  const todo = groups.todo
   return {
     taskId,
     runId: claim.runId,
@@ -69,6 +76,13 @@ export function createMcpRunBinding(
     },
     describePendingAsyncWork: () => (ports.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
     ...createAskUserHandlers(ctx, groups.askUser),
+    ...(todo && {
+      todo: (todos) => {
+        if (todos === undefined) return { ok: true, todos: todo.store.readTodoItems(taskId) }
+        const event = todo.emitProtocolAction(taskId, { kind: 'todo', todos }, '待办已更新', expected)
+        return event ? { ok: true, todos } : { ok: false, error: '无法保存当前任务的待办' }
+      }
+    }),
     ...createContextSnapshotHandlers(ctx, groups.contextSnapshot),
     ...review,
     dispatchWorker: async call => {

@@ -6,6 +6,7 @@ export const AGENTDECK_MCP_SERVER_NAME = 'agentdeck' as const
 export const AGENTDECK_MCP_TOOLS = {
   askUser: 'agentdeck_ask_user',
   context: 'agentdeck_context',
+  todo: 'agentdeck_todo',
   readGuidance: 'agentdeck_read_guidance',
   dispatchWorker: 'agentdeck_dispatch_worker',
   followupWorker: 'agentdeck_followup_worker',

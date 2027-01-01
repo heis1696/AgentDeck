@@ -1,10 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isJsonObject, withFileLock, type SynchronousAction } from './persistence'
-import type { TaskEvent } from '../shared/types'
+import type { TaskEvent, TodoItem } from '../shared/types'
 import {
+  extractProtocolAction,
   isTaskEventDurable,
   isTaskEventLiveOnly,
+  PROTOCOL_ACTION_EVENT_TYPE,
   TASK_EVENT_SCHEMA_VERSION,
   isTaskEventKind
 } from '../shared/types'
@@ -127,6 +129,7 @@ export class EventLog {
   private events = new Map<number, TaskEvent>()
   private eventsByIdentity = new Map<string, TaskEvent>()
   private maxSeq = 0
+  private latestTodo?: { seq: number; todos: TodoItem[] }
   private indexed = false
   /** Bytes of the file already folded into the cache. Growth beyond it is
    * parsed incrementally; a line still missing its newline holds the
@@ -168,6 +171,7 @@ export class EventLog {
     this.events.clear()
     this.eventsByIdentity.clear()
     this.maxSeq = 0
+    this.latestTodo = undefined
     this.pendingTail = false
     this.endsWithNewline = false
     this.keysMonotonic = true
@@ -278,6 +282,10 @@ export class EventLog {
       if (event.seq < this.maxSeq) this.keysMonotonic = false
       this.events.set(event.seq, event)
       if (event.seq > this.maxSeq) this.maxSeq = event.seq
+      if (event.kind === 'status' && event.type === PROTOCOL_ACTION_EVENT_TYPE && event.seq > (this.latestTodo?.seq ?? 0)) {
+        const action = extractProtocolAction(event)
+        if (action?.kind === 'todo') this.latestTodo = { seq: event.seq, todos: action.todos }
+      }
     }
     const identity = eventIdentity(event)
     if (identity) this.eventsByIdentity.set(identity, event)
@@ -517,6 +525,11 @@ export class EventLog {
   count() {
     this.ensureFresh()
     return this.events.size
+  }
+
+  readTodoItems(): TodoItem[] {
+    this.ensureFresh()
+    return this.latestTodo ? this.latestTodo.todos.map(item => ({ ...item })) : []
   }
 
   read(afterSeq = 0, limit = 5000): TaskEvent[] {

@@ -5,6 +5,7 @@ import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
 import { DispatchFactStrip, dispatchSummarySearchText, isDispatchFactStripHidden } from './DispatchFactStrip'
 import { ChatResources, ChatText, OpenResource } from '../ChatResources'
+import { TodoCard } from './TodoCard'
 import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
 import type { ConsultRecord } from '../../../../shared/consult'
 import { summarizeDispatchSpan, type DispatchSpanSummary } from '../../../../shared/dispatch-identity'
@@ -266,6 +267,8 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
 const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
   const { taskId, dockRootId, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit } = useContext(TimelineOptionsContext)
   switch (action.kind) {
+    case 'todo':
+      return <TodoCard todos={action.todos} />
     case 'ask_user':
       return <div className="uq-history">
         <strong>选项询问{action.title ? ` · ${action.title}` : ''}</strong>

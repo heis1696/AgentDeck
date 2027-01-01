@@ -1,3 +1,7 @@
+import { parseTodoItems } from './todo'
+import type { ProtocolActionData } from './protocol-action'
+export type { ProtocolActionData } from './protocol-action'
+export * from './todo'
 // 共享类型：主进程与渲染层之间的数据契约
 import { DEFAULT_INNER_COUNCIL_MAX_MEMBERS, type TaskCouncilMeta } from './inner-council'
 import {
@@ -5,8 +9,6 @@ import {
   DEFAULT_MAX_BORROWS_PER_TASK,
   isBorrowGrant,
   isBorrowMode,
-  type BorrowGrant,
-  type BorrowMode,
   type TaskBorrowMeta
 } from './borrow'
 export type { BorrowGrant, BorrowMode, TaskBorrowMeta } from './borrow'
@@ -22,11 +24,11 @@ import type { UsageBreakdown } from './usage-breakdown'
 import type { UsagePricing } from './usage-pricing'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayTaskFields } from './relay-progress'
-import type { RelayConclusion, RelayConclusionStatus } from './family'
+import type { RelayConclusion } from './family'
 import type { TaskContextUsage } from './context-usage'
 import type { TaskRuntimeStatus } from './runtime-status'
 import { BACKEND_IDS, backendHas, type BackendId } from './backend-capabilities'
-import { isDispatchDecision, type DispatchDecision, type DispatchLedger } from './dispatch-identity'
+import { isDispatchDecision, type DispatchLedger } from './dispatch-identity'
 export type { ContextAlertTier, ContextBreakdownItem, ContextCompactResult, ContextUsagePatch, ContextWindowSource, TaskContextUsage } from './context-usage'
 export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context-usage'
 export type {
@@ -1061,103 +1063,6 @@ export function isFeedbackBoundaryEvent(event: Pick<TaskEvent, 'kind' | 'type' |
   return rec?.boundary === 'turn-start'
 }
 
-/** MCP 结构化协作动作快照：主进程落盘于 `event.data.action`，渲染层按与 XML 相同的特殊卡片/芯片渲染 */
-export type ProtocolActionData =
-  | { kind: 'ask_user'; questionId: string; title?: string; description?: string; questions: Array<{ question: string; options: string[]; multiSelect?: boolean; allowCustom?: boolean }> }
-  | {
-      kind: 'delegate'
-      to: string
-      reason?: string
-      prompt: string
-      childId?: string
-      thinking?: ThinkingLevel
-      isolatedWorktree?: boolean
-    }
-  | {
-      kind: 'followup'
-      to: string
-      childId: string
-      reason?: string
-      prompt: string
-      thinking?: ThinkingLevel
-      isolatedWorktree?: boolean
-    }
-  | {
-      kind: 'continue'
-      mode?: import('./relay-progress').RelayMode
-      start: 'auto' | 'parked'
-      brief: string
-      thinking?: ThinkingLevel
-    }
-  | {
-      kind: 'conclude_relay'
-      status: RelayConclusionStatus
-      summary: string
-      completedPhases?: string[]
-      remainingPhases?: string[]
-    }
-  | {
-      kind: 'family_note'
-      op: 'add' | 'update' | 'delete'
-      noteId?: string
-      content?: string
-      authorName?: string
-    }
-  | {
-      kind: 'round'
-      outcome: 'action' | 'no_action' | 'failed'
-      reason?: string
-      dispatchDecision?: DispatchDecision
-      dispatchReason?: string
-    }
-  | {
-      kind: 'review'
-      of: string
-      verdict: 'pass' | 'fail'
-      note?: string
-      childId?: string
-      /** 结论来自回复正文里的 <review>，正文已显示审核标记 */
-      fromText?: true
-    }
-  | {
-      kind: 'consult'
-      consultId?: string
-      childTaskId?: string
-      targetAgentId?: string
-      to: string
-      reason?: string
-      prompt: string
-      continueConsultId?: string
-      round?: number
-    }
-  | {
-      kind: 'investigate'
-      to: string
-      reason?: string
-      prompt: string
-      thinking?: ThinkingLevel
-    }
-  | {
-      kind: 'council'
-      councilId: string
-      topic: string
-      rounds: 1 | 2
-      members: Array<{ name: string; backend: string; rolePrompt: string; taskId?: string }>
-    }
-  | {
-      kind: 'borrow'
-      borrowId?: string
-      to: string
-      mode: BorrowMode
-      prompt: string
-      reason?: string
-      sparse?: string
-      thinking?: ThinkingLevel
-      status?: 'pending_approval' | 'approved' | 'rejected'
-      grant?: BorrowGrant
-      childTaskId?: string
-    }
-
 /** 从任务事件中安全提取结构化 MCP 协议动作；普通状态事件返回 null */
 export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): ProtocolActionData | null {
   if (event.type !== PROTOCOL_ACTION_EVENT_TYPE) return null
@@ -1168,6 +1073,10 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
   const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
   const optThinking = (v: unknown): ThinkingLevel | undefined => (isThinkingLevel(v) ? v : undefined)
   switch (a.kind) {
+    case 'todo': {
+      const todos = parseTodoItems(a.todos)
+      return todos ? { kind: 'todo', todos } : null
+    }
     case 'ask_user': {
       if (typeof a.questionId !== 'string' || !a.questionId || !Array.isArray(a.questions)) return null
       const questions: Array<{ question: string; options: string[]; multiSelect?: boolean; allowCustom?: boolean }> = []

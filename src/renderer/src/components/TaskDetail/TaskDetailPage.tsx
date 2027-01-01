@@ -29,6 +29,7 @@ import { StageBanners } from './StageBanners'
 import { StageBody } from './StageBody'
 import { StageCrumbBar } from './StageCrumbBar'
 import { TaskDialogs } from './TaskDialogs'
+import { TodoDock, TodoDockPositionSelect, useTodoDock } from './TodoDock'
 import { WorkerMonitorFooter } from './WorkerMonitorFooter'
 import { buildCopyActions, deriveDelivery } from './delivery'
 import { EMPTY_PENDING_FOLLOWUPS } from './helpers'
@@ -285,6 +286,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     focusedNode, focusedNodeId, focusedTask, rootTask, rootId, activeCouncil, activeConsult, activeMeeting,
     handoffSuccessor, currentIntegration, turns
   })
+  const { laneRef, todos, position, setPosition, placement } = useTodoDock(showTaskContext ? events : null)
+  const todoDock = todos?.length && placement !== 'inline'
+    ? <TodoDock key={focusedTask.id} todos={todos} placement={placement} />
+    : null
   const primaryIsCopyResult = !(focusedNodeId === 'goal' || activeCouncil || activeConsult || activeMeeting)
     && !isParkedQueued(focusedTask)
     && focusedTask.status !== 'running'
@@ -361,7 +366,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       />
 
       <div className="wb-stage">
-        <header className={`wb-stage-head is-${statusTone}`}>
+        <header className={`wb-stage-head is-${statusTone}${showTaskContext ? ' todo-dock-stage-head' : ''}`}>
           <StageCrumbBar
             treeCollapsed={treeCollapsed} hasTopology={hasTopology} treeNodes={treeNodes}
             handleToggleTree={handleToggleTree} focusedNodeId={focusedNodeId} rootId={rootId}
@@ -377,6 +382,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             statusLabel={statusLabel}
             issueIdentifier={issueIdentifier}
           />
+
+          {showTaskContext && <TodoDockPositionSelect position={position} placement={placement} onChange={setPosition} />}
 
           <StageActions
             focusedNodeId={focusedNodeId}
@@ -482,17 +489,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
         {showHandoffBrief && <HandoffBrief isChildView={isChildView} focusedTask={focusedTask} />}
 
-        <StageBody
-          focusedNodeId={focusedNodeId} rootTask={rootTask} issueId={issueId} activeGoal={activeGoal}
-          handleFocusNode={handleFocusNode} rootId={rootId} activeCouncil={activeCouncil} tasks={tasks}
-          onSelect={onSelect} dockRootId={dockRootId} pinWorkerSplit={pinWorkerSplit}
-          activeConsult={activeConsult} activeMeeting={activeMeeting} focusedTask={focusedTask}
-          agents={agents} turns={turns} detachedMonitors={detachedMonitors} activeNav={activeNav}
-          following={following} followLatest={followLatest} navigateToTurn={navigateToTurn}
-          handleRewind={handleRewind} logRef={logRef} handleLogScroll={handleLogScroll}
-          childTasksOfFocused={childTasksOfFocused} consults={consults} pinnedSplitId={pinnedSplitId}
-          pinConsultSplit={pinConsultSplit}
-        />
+        <div ref={laneRef} className={`todo-dock-lane${todoDock && placement === 'right' ? ' is-right' : ''}`}>
+          {placement === 'top' && todoDock}
+          <StageBody
+            focusedNodeId={focusedNodeId} rootTask={rootTask} issueId={issueId} activeGoal={activeGoal}
+            handleFocusNode={handleFocusNode} rootId={rootId} activeCouncil={activeCouncil} tasks={tasks}
+            onSelect={onSelect} dockRootId={dockRootId} pinWorkerSplit={pinWorkerSplit}
+            activeConsult={activeConsult} activeMeeting={activeMeeting} focusedTask={focusedTask}
+            agents={agents} turns={turns} detachedMonitors={detachedMonitors} activeNav={activeNav}
+            following={following} followLatest={followLatest} navigateToTurn={navigateToTurn}
+            handleRewind={handleRewind} logRef={logRef} handleLogScroll={handleLogScroll}
+            childTasksOfFocused={childTasksOfFocused} consults={consults} pinnedSplitId={pinnedSplitId}
+            pinConsultSplit={pinConsultSplit}
+          />
+          {placement !== 'top' && todoDock}
+        </div>
 
         {showRelayEndBanner && !conclusionDismissed && (
           <div className="relay-end-banner-host">

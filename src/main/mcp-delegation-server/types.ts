@@ -3,7 +3,7 @@ import type { RelayMessage } from '../../shared/relay-live'
 import type { UserQuestionRequest } from '../../shared/user-question'
 import type { FamilyNoteMutationResult, RelayConclusionInput } from '../../shared/family'
 import type { RelayPlanCall } from '../../shared/relay-progress'
-import type { ThinkingLevel } from '../../shared/types'
+import type { ThinkingLevel, TodoItem } from '../../shared/types'
 import type { CollabProtocol, DispatchDeliveryIdentity, DispatchFactInput } from '../../shared/dispatch-identity'
 import type { DispatchDeliveryFailure } from '../execution/child-delivery'
 import type { CloneWorkerInput, WorkerReviewRecord, WorkerReviewSummary } from '../../shared/team-evolution'
@@ -144,6 +144,7 @@ export interface McpRunBinding {
   getInstructions(): string
   /** 当前角色快照（动态读取，支持同 Run 跨回合变化） */
   getContextSnapshot(): McpContextSnapshot
+  todo?(todos?: TodoItem[]): { ok: true; todos: TodoItem[] } | { ok: false; error: string }
   readParentTask?(req: { scope?: 'parent' | 'root'; offset?: number; limit?: number }):
     | ({ ok: true; scope: 'parent' | 'root'; parentTaskId: string; title: string; hasRootTask: boolean } & ReturnType<typeof readTextPage>)
     | { ok: false; error: string }

@@ -1393,4 +1393,8 @@ export class TaskStore {
     if (!this.cachedById.has(id)) return []
     return this.eventLog(id).read(afterSeq, limit)
   }
+  readTodoItems(id: string) {
+    this.readDocument(false)
+    return this.cachedById.has(id) ? this.eventLog(id).readTodoItems() : []
+  }
 }

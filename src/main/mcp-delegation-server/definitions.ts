@@ -5,7 +5,7 @@ import {
   RELAY_CONCLUSION_PHASES_MAX,
   RELAY_CONCLUSION_SUMMARY_MAX_CHARS
 } from '../../shared/family'
-import { AGENT_THINKING_VALUES, THINKING_LEVELS } from '../../shared/types'
+import { AGENT_THINKING_VALUES, THINKING_LEVELS, TODO_MAX_CONTENT, TODO_MAX_ITEMS } from '../../shared/types'
 import {
   DISPATCH_ATTACHMENT_MAX_ITEMS, DISPATCH_DECISION_REASON_MAX_CHARS, DISPATCH_DECISIONS,
   DISPATCH_DELIVERY_ID_MAX_LENGTH, DISPATCH_TASK_TYPES
@@ -52,6 +52,29 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     }
   ]
+  if (entry.binding.todo) tools.push({
+    name: AGENTDECK_MCP_TOOLS.todo,
+    description: '读取或更新当前任务待办。{} 读取，todos 整表替换，空数组清空。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          maxItems: TODO_MAX_ITEMS,
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string', minLength: 1, maxLength: TODO_MAX_CONTENT },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] }
+            },
+            required: ['content', 'status'],
+            additionalProperties: false
+          }
+        }
+      },
+      additionalProperties: false
+    }
+  })
   if ((snap.roleKind === 'worker' || snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.readRelayMail) tools.push({
     name: AGENTDECK_MCP_TOOLS.readGuidance,
     description: '读取待处理的用户指导和当前需求版本。收到后用 ackIds 确认，优先处理更正，避免轮询。',

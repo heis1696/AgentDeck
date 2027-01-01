@@ -466,8 +466,8 @@ try {
     )
     check(observed.councilMemberStarts.every((m) => !m.worktree), '脑内会议成员零 worktree 创建')
     check(
-      JSON.stringify(observed.councilTools['架构红队']) === JSON.stringify(['agentdeck_context', 'agentdeck_memory_read', 'agentdeck_memory_search']),
-      'council 成员 tools/list 仅暴露 agentdeck_context + 只读记忆工具'
+      JSON.stringify(observed.councilTools['架构红队']) === JSON.stringify(['agentdeck_context', 'agentdeck_todo', 'agentdeck_memory_read', 'agentdeck_memory_search']),
+      'council 成员 tools/list 仅暴露上下文、本任务待办及只读记忆工具'
     )
     check(observed.unauthorizedRejects.length === 2 && observed.unauthorizedRejects.every(Boolean), 'council 成员越权调用写记忆/嵌套开会被运行时拒绝')
     check(
