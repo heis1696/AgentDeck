@@ -7,6 +7,7 @@ import { runCondition } from '../../execution/identity'
 import { buildForkSnapshotContext } from '../../fork'
 import { relayBrief } from '../../relay-brief'
 import { isContinuousRelayTask } from '../../handoff'
+import { teamCollabRoleOf } from '../../prompts/team-collab'
 import { continuousRelayCue, buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildFamilyNotesBlock, buildRelayOriginContextBlock, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE } from '../../prompts'
 import type { TurnHostContext } from '../turn-host'
 import type { FirstRunPromptPorts } from './ports'
@@ -26,6 +27,7 @@ export interface FirstPromptInput {
 export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromptInput) {
   const { taskId, task, backend, claim, hostCtx, familyMeta, memoryBlock, sessionCollabProtocol } = input
   const { me, team, isLeader, isWorker } = hostCtx
+  const teamCollabRole = teamCollabRoleOf(task)
   const assembleStandardPrompt = (bodyText: string) => {
     const structuredTask = isWorker && (bodyText.startsWith('【只读协作约定】\n') || bodyText.startsWith('【子任务指令】\n'))
     const taskBody = structuredTask ? bodyText : `【任务】\n${bodyText}`
@@ -44,7 +46,8 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
         autoMergeToBase: ports.opts().autoMergeToBase === true,
         rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
-        collabProtocol: sessionCollabProtocol
+        collabProtocol: sessionCollabProtocol,
+        teamCollabRole
       })
       assembled = `${brief}\n\n${taskBody}`
     } else {
@@ -73,7 +76,8 @@ export function prepareFirstPrompt(ports: FirstRunPromptPorts, input: FirstPromp
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
         autoMergeToBase: ports.opts().autoMergeToBase === true,
         rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
-        collabProtocol: sessionCollabProtocol
+        collabProtocol: sessionCollabProtocol,
+        teamCollabRole
       })
       assembled = hostCtx.framingAgent
         ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team, { structuredTask })}`

@@ -97,6 +97,13 @@ async function changedPaths(root: string, tracked: readonly string[], added: rea
   return { paths: [...new Set(paths)] }
 }
 
+function publicationModes(record: string, name: string) {
+  const modes = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [AMD]$/.exec(record)
+  if (!modes || !name || normalizeRepoFilePath(name) !== name || /(^|\/)\.git(\/|$)/i.test(name)
+    || ![modes[1], modes[2]].every(mode => ['000000', '100644', '100755'].includes(mode))) return
+  return modes
+}
+
 async function publishDelivery(root: string, raw: string, patch: string, env: NodeJS.ProcessEnv, run: RunStep,
   incomplete: (step: string, result?: GitCommandResult) => WorkdirMergeResult, expired: () => boolean,
   validate: () => Promise<WorkdirMergeResult | undefined>): Promise<string | WorkdirMergeResult | undefined> {
@@ -116,9 +123,8 @@ async function publishDelivery(root: string, raw: string, patch: string, env: No
     const records = raw.split('\0')
     for (let index = 0; index < records.length - 1; index += 2) {
       const name = records[index + 1]
-      const modes = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [AMD]$/.exec(records[index])
-      if (!modes || !name || normalizeRepoFilePath(name) !== name || /(^|\/)\.git(\/|$)/i.test(name)
-        || ![modes[1], modes[2]].every(mode => ['000000', '100644', '100755'].includes(mode))) return '文件类型或路径无法安全写入，已保留来源'
+      const modes = publicationModes(records[index], name)
+      if (!modes) return '文件类型或路径无法安全写入，已保留来源'
       const file = path.join(root, name)
       const next = path.join(staging, name)
       const backup = path.join(journal, 'original', name)
@@ -188,27 +194,49 @@ function splitStatus(raw: string): { tracked: string[]; removed: string[] } {
   return { tracked, removed }
 }
 
-function deliveryRef(root: string, branch: string, head: string, taskId: string): string {
+export function deliveryRef(root: string, branch: string, head: string, taskId: string): string {
   const key = createHash('sha256').update(JSON.stringify([root, branch, head, taskId])).digest('hex')
   return `refs/agentdeck/staging/${key}`
 }
 
-export async function matchesWorkspaceDelivery(dir: string, branch: string, head: string, taskId: string): Promise<boolean> {
+/** A pinned snapshot also requires publishable file modes and an untouched index on delivery paths. */
+export async function matchesWorkspaceDelivery(dir: string, branch: string, head: string, taskId: string,
+  expectedSnapshotSha?: string): Promise<boolean> {
   const root = (await git(dir, ['rev-parse', '--show-toplevel'], 15000, readOnlyGitEnv())).trim()
   if (!root || !branch || !head || !taskId) return false
   const saved = await branchHead(root, deliveryRef(root, branch, head, taskId))
-  if (!saved) return false
+  const strict = expectedSnapshotSha !== undefined
+  if (!saved || (strict && expectedSnapshotSha !== saved)) return false
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agentdeck-preview-'))
-  const env = { ...readOnlyGitEnv(), GIT_INDEX_FILE: path.join(directory, 'index') }
+  const readEnv = strict ? { ...readOnlyGitEnv(), GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' } : readOnlyGitEnv()
+  const env = { ...readEnv, GIT_INDEX_FILE: path.join(directory, 'index') }
   try {
     if (!(await runGit(root, ['read-tree', saved], 30000, env)).ok) return false
     // 只核对本交付涉及的路径，其他 issue 或用户的改动不影响结论
-    const delivered = await runGit(root, ['diff-tree', '-r', '--no-renames', '--name-status', '-z', head, saved, '--'], 30000, env)
+    const delivered = await runGit(root, ['diff-tree', '-r', '--no-renames',
+      ...(strict ? ['--raw', '--ignore-submodules=none'] : ['--name-status']), '-z', head, saved, '--'], 30000, env)
     if (!delivered.ok) return false
-    const { tracked, removed } = splitStatus(delivered.stdout)
-    if (!tracked.length && !removed.length) return false
-    const local = await changedPaths(root, tracked, removed, new Set(), (_step, args) => runGit(root, args, 30000, env))
-    return 'paths' in local && !local.paths.length
+    const { tracked, removed } = strict ? { tracked: [] as string[], removed: [] as string[] } : splitStatus(delivered.stdout)
+    if (strict && delivered.stdout) {
+      if (!delivered.stdout.endsWith('\0') || delivered.stdout.includes('\ufffd')) return false
+      const records = delivered.stdout.split('\0')
+      for (let i = 0; i + 1 < records.length; i += 2) {
+        const name = records[i + 1]
+        const modes = publicationModes(records[i], name)
+        if (!modes) return false
+        if (modes[2] === '000000') removed.push(name)
+        else tracked.push(name)
+      }
+    }
+    if (!strict && !tracked.length && !removed.length) return false
+    const local = await changedPaths(root, tracked, removed, new Set(), (_step, args) => runGit(root,
+      [...(strict ? ['-c', 'core.fsmonitor=false'] : []), ...args], 30000, env))
+    if (!('paths' in local) || local.paths.length) return false
+    if (!strict) return true
+    const staged = await runGit(root, ['diff', '--cached', '--no-ext-diff', '--no-renames',
+      '--no-relative', '--ignore-submodules=none', '--name-only', '-z', head, '--'], 30000, readEnv)
+    return staged.ok && !staged.stdout.includes('\ufffd') && (!staged.stdout || staged.stdout.endsWith('\0'))
+      && !overlappingPaths([...tracked, ...removed], staged.stdout.split('\0').filter(Boolean)).length
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
   }

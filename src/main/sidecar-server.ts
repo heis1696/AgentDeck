@@ -331,6 +331,7 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         // execution owner proven dead outside the lock is claimed, and the
         // exact observed run is committed conditionally, once.
         const adopted = peerLeaseActive ? [] : runtime.takeoverRuns(candidates).map((task) => task.runId || task.id)
+        if (!peerLeaseActive) await runtime.reconcileTeamCollab()
         const takeover = {
           protocolVersion: SIDECAR_PROTOCOL_VERSION,
           instanceId,

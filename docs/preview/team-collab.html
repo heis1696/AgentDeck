@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>联合攻坚 · 创建与主 Issue</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:4vw;background:#0d111b;color:#f1f3f8;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1080px;margin:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:24px;align-items:start}
+section,article{background:#171e2c;border:1px solid #354055;border-radius:14px;padding:18px;min-width:0}
+article{padding:12px;margin-top:12px;background:#0d111b;border-radius:10px}
+header,nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}strong{font-size:16px}
+p,small,label{font-size:13px;color:#a4abba}p{margin:6px 0 10px}button,b{border-radius:7px;padding:5px 10px;font:inherit;color:#a4abba;background:none;border:1px solid #354055}
+.on,b{color:#aabaff;background:#222842;border-color:transparent}b{font-size:12px}.ok{background:#143737;color:#66dfc3}.warn{color:#ffca82;background:#3b3022}
+label{display:block;margin-top:10px}input:not([type=checkbox]){display:block;background:#0b0f19;border:1px solid #354055;border-radius:6px;padding:8px;width:100%;color:#f1f3f8;font:inherit;margin-top:4px}
+input{accent-color:#96acff}details{margin-top:8px;color:#a4abba;font-size:13px}summary{cursor:pointer;color:#aabaff}
+progress{width:100%;height:6px;accent-color:#54dfd0}code{color:#b9c9e6;overflow-wrap:anywhere}
+</style>
+<main>
+<section>
+<header><strong>新建 Issue</strong><button class="on">✓ 联合攻坚</button></header>
+<p>总协调 · Astra　各组隔离开发，验证后统一交付。</p>
+<nav><button>协商计划</button><button class="on">手动分工</button></nav>
+<p>协作队长 · 已选 2 位</p>
+<nav><button class="on">✓ 林舟</button><button class="on">✓ 青禾</button><button>＋ 云川</button></nav>
+<article><header>林舟<small>无前置依赖</small></header>
+<label>职责<input value="定义导出接口"></label><label>验收条件 · 每行一条<input value="导出文件可重新导入"></label>
+<label>写入范围 · 目录以 / 结尾<input value="src/api/"></label><label>前置依赖　<input type="checkbox">青禾</label></article>
+<article><header>青禾<small>依赖林舟</small></header>
+<label>职责<input value="实现导出面板"></label><label>验收条件<input value="取消后可再次导出"></label><label>写入范围<input value="src/ui/"></label><label>前置依赖　<input type="checkbox" checked>林舟</label></article>
+<label>总协调写入范围<input value="tests/"></label><label>共享文件 · 须有唯一归属<input value="src/api/types.ts"></label>
+</section>
+<section>
+<header><strong>联合攻坚</strong><b class="warn">1 组受阻</b></header>
+<p>总协调 Astra · 手动分工 · 计划 v1</p>
+<header><small>已集成 1 / 2 组</small><small>尚未交付</small></header>
+<progress value="1" max="2"></progress>
+<article><header>林舟 · 定义导出接口<b class="ok">已集成</b></header>
+<details><summary>范围与验收</summary><code>src/api/</code><br>导出文件可重新导入</details></article>
+<article><header>青禾 · 实现导出面板<b class="warn">受阻</b></header>
+<p>前置组　林舟 · 已集成</p><p class="warn">导出面板存在冲突，待总协调处理。</p>
+<details open><summary>范围与验收</summary><code>src/ui/</code><br>取消后可再次导出</details></article>
+<details><summary>总协调范围与共享文件</summary><code>tests/ · src/api/types.ts</code></details>
+</section>
+</main></html>

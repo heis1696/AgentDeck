@@ -9,6 +9,8 @@ import { escapeProtocolLiterals } from '../execution/feedback-budget'
 import { deriveWorkspaceKeySync, resolveActiveSubordinates } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import type { DelegateCall, AgentLike } from '../collab-types'
+import { resolveTeamCollabRoster } from '../team-collab/roster'
+import { integrationPolicy } from '../team-collab/policy'
 import { stripDelegates, parseRoundNotes, stripRoundNotes, stripReviews } from './protocol'
 import { MAX_TOTAL_ROUNDS, MAX_DEPTH } from './limits'
 import type {
@@ -62,7 +64,10 @@ export async function createDelegationSession(
     && child.worktree.ownerTaskId === child.id
     && sameWorktreePath(child.worktree.path, child.workdir)
   const me = team.find((a) => a.id === task.agentId)
-  const subs = resolveActiveSubordinates(me, team, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir), { excludeSystemAgents: true })
+  const workspaceKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
+  // 联合攻坚统一名单：root=自有队员+有效受邀队长、captain=自有队员剔除其他队长、worker=空；普通任务走原解析
+  const collab = resolveTeamCollabRoster({ task, team, workspaceKey, getRootTask: (id) => store.get(id) })
+  const subs = collab.subs ?? resolveActiveSubordinates(me, team, workspaceKey, { excludeSystemAgents: true })
   const extraSubs = ctx.getExtraSubordinates?.(task, me, subs).filter((agent) => !isSystemAgent(agent)) ?? []
   if (extraSubs.length) subs.push(...extraSubs)
 
@@ -114,7 +119,7 @@ export async function createDelegationSession(
   if (!active()) return null
   const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
   if (!active()) return null
-  const autoMergeToBase = ctx.opts().autoMergeToBase === true
+  const autoMergeToBase = integrationPolicy(task, ctx.opts().autoMergeToBase) === 'ordinary-auto'
   const mergeTracker = autoMergeToBase
     ? (ctx.mergeTracker ?? new RunBaseMergeTracker(taskId, runId ?? ''))
     : undefined
@@ -143,7 +148,8 @@ export async function createDelegationSession(
     hasRepo,
     baseBranch,
     rounds: 0,
-    deliveredReportSeq: task.transfer ? listTransferredDeliveries(store.list(), taskId).length : 0,
+    deliveredReportSeq: task.transfer ? listTransferredDeliveries(store.list(), taskId).length
+      : task.teamCollab || task.teamCollabRef ? ctx.feedbackState?.registry.listActiveDelegateReports().length ?? 0 : 0,
     rejectedFeedbacks: 0,
     bailed: false,
     budgetTailCollected: false,

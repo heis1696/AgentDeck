@@ -7,6 +7,7 @@ import type { DelegationSessionRuntime } from './runtime'
 import { clearReviewSources } from '../delivery-merge'
 import { autoMergeOnFinalize } from './finalize-auto-merge'
 import { mergeIntoIntegrationBranch } from './finalize-branch'
+import { integrationPolicy } from '../team-collab/policy'
 
 /** 收尾前的残余审核结论同步与未回灌拒单留痕。 */
 function flushLeftoverFeedback(rt: DelegationSessionRuntime): void {
@@ -56,12 +57,14 @@ export async function finalizeDelegationSession(
   let gitDiff = ''
   let gitStat = ''
   let gitSnapshot: Task['gitSnapshot']
-  if (autoMergeToBase && mergeTracker && hasRepo && task.workdir && baseBranch && allChildren.length) {
+  const policy = integrationPolicy(store.get(taskId) ?? task, autoMergeToBase)
+  const ordinary = policy === 'ordinary-auto' || policy === 'ordinary-branch'
+  if (policy === 'ordinary-auto' && mergeTracker && hasRepo && task.workdir && baseBranch && allChildren.length) {
     ctx.onRuntimePhase?.('integrating_git', `自动合入目标分支 ${baseBranch}`)
     const merged = await autoMergeOnFinalize(rt, mergeTracker)
     if (!merged) return abandoned()
     ;({ integrationRecord, gitDiff, gitStat, gitSnapshot } = merged)
-  } else if (hasRepo && task.workdir && baseBranch && allChildren.length) {
+  } else if (ordinary && hasRepo && task.workdir && baseBranch && allChildren.length) {
     ctx.onRuntimePhase?.('integrating_git', `聚合集成分支 agentdeck/task-${taskId}（目标 ${baseBranch}）`)
     const merged = await mergeIntoIntegrationBranch(rt)
     if (!merged) return abandoned()

@@ -9,6 +9,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
 | `delegation.ts` | 身份注入、交接备注、派发协议（含可咨询专员解析 `resolveConsultTargets`）、子任务提示、追问子单提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、旧版办公室咨询与新版 1v1 专项咨询首轮/续聊/回复（`consultTaskPrompt` / `consultFollowUpPrompt` / `consultReplyFeedback`） | `runner.ts`、`delegate.ts`、`consult-service.ts`、`index.ts` |
+| `team-collab.ts` | 联合攻坚总协调、协作队长与队员提示。主进程按任务身份注入，普通任务不注入。计划、依赖和阻塞取 MCP 实时上下文，须显式审核与合入，最后在干净 HEAD 上验证。 | `host.ts` 的完整和精简 MCP 提示、`runner/host-context.ts`、`runner/mcp-binding/context-snapshot.ts` |
 | `host.ts` | AgentDeck 平台宿主认知（Host Framing，6 角色 `HostRoleKind = leader \| worker \| solo \| office \| council \| consult`）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明（含 `hasBorrow` 编外借调人工审批入口说明）、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点、领队分工原则段（`【领队分工原则】`）与用户续聊重评锚点（`buildFollowUpDispatchAnchor`） | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |

@@ -63,6 +63,12 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
       || !OID.test(input.expectedBaseSha) || !OID.test(input.expectedSnapshotSha)) {
       return { ok: false, code: 'bad-request', error: '交付参数不完整' }
     }
+    const isJoint = (id: string) => {
+      const task = deps.store.get(id)
+      return !!(task?.teamCollab || task?.teamCollabRef)
+    }
+    const jointError = { ok: false, code: 'locked-by-task', error: '联合攻坚禁止单独应用文件，请在主任务验证后统一交付' } as const
+    if (isJoint(input.taskId)) return jointError
     const conflict = async () => ctx.conflictKind || await detectConflict(ctx.gitDir) || (await git(root, ['ls-files', '-u', '-z'])).stdout
     if (await conflict()) {
       return { ok: false, code: 'conflict', error: '请先处理主工作区正在进行的合并或冲突' }
@@ -70,6 +76,7 @@ export async function applyDelivery(deps: IntegrationDeps, ctx: RepoContext, inp
     const source = await deliverySourceForApply(deps, root, input)
     if (!source.ok) return source
     const { inspection, locked, relatedTaskIds, deliveryTaskIds } = source.data
+    if (relatedTaskIds.some(isJoint)) return jointError
     const snapshot = await deliverySnapshot(inspection.sourceSha, inspection.worktreePath)
     if (deliveryTaskIds.some(id => {
       const h = deps.store.get(id)?.deliveryHandoff

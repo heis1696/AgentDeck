@@ -21,18 +21,20 @@ export function registerIssueIpc(ctx: IpcContext) {
   ipcMain.handle('issues:list', () => ctx.issueStore.list())
   ipcMain.handle('issues:get', (_e, id: unknown) => ctx.issueStore.get(parseId(id, 'issueId')) ?? null)
   ipcMain.handle('issues:create', (_e, input: unknown) => {
-    const parsed = parseIssueCreate(input)
+    const parsed = parseIssueCreate(input, { teamCollabPlatform: process.platform })
     assertOrdinaryTaskAgent(parsed.agentId)
-    const task = ctx.createTask({ title: parsed.title, prompt: parsed.description, workdir: parsed.workdir, agentId: parsed.agentId, backend: parsed.backend, ...(parsed.thinking ? { thinking: parsed.thinking } : {}), ...(parsed.thinkingSource ? { thinkingSource: parsed.thinkingSource } : {}), ...(parsed.thinkingReason ? { thinkingReason: parsed.thinkingReason } : {}), ...(parsed.skipTriage ? { skipTriage: true } : {}), handoff: parsed.handoff, ...(parsed.memoryBudget ? { memoryBudget: parsed.memoryBudget } : {}), ...(parsed.continuousRelay ? { continuousRelay: true } : {}), startNow: parsed.startNow, requestId: parsed.requestId, idempotencyKey: parsed.idempotencyKey }, parsed.trigger ?? 'assignment')
-    // The Task commit above is authoritative. Publish/project on every path so
-    // a parked Issue is visible immediately and a failed projection enters the
-    // IssueStore retry loop instead of failing this successful creation.
-    ctx.publishIssueUpdate(task)
-    if (parsed.startNow !== false) ctx.runner.enqueue(task)
-    // Keep the public return type as Issue even while the durable projection
-    // is unavailable. issueForTask uses the Task's stable issueId and never
-    // creates another Task or consumes an Issue identifier.
-    return ctx.issueStore.issueForTask(task)
+    const publish = (task: Task) => {
+      // Task 已落盘。即使投影暂不可用也返回同一个 Issue，投影由 IssueStore 重试。
+      ctx.publishIssueUpdate(task)
+      if (parsed.startNow !== false) ctx.runner.enqueue(task)
+      return ctx.issueStore.issueForTask(task)
+    }
+    const { description, trigger, ...fields } = parsed
+    const request = { ...fields, prompt: description }
+    // 仅联合攻坚需异步探测 Git。普通任务继续同步返回和抛错。
+    return parsed.teamCollab
+      ? ctx.createTeamCollabTask({ ...request, trigger }).then(publish)
+      : publish(ctx.createTask(request, trigger ?? 'assignment'))
   })
   ipcMain.handle('issues:runs', (_e, id: unknown) => { const issue = ctx.issueStore.get(parseId(id, 'issueId')); return issue ? ctx.issueStore.runs(issue.id) : [] })
   ipcMain.handle('issues:comments', (_e, id: unknown) => { const issue = ctx.issueStore.get(parseId(id, 'issueId')); return issue ? ctx.issueStore.comments(issue.id) : [] })

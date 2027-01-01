@@ -28,6 +28,16 @@ for (const [parse, input] of [[validation.parseTaskCreate, { title: 't', prompt:
   assert.throws(() => parse({ ...input, memoryBudgetRequest: { approve: true } }))
 }
 assert.equal(task.continuousRelay, undefined)
+for (const [parse, text] of [[validation.parseTaskCreate, { prompt: 'p' }], [validation.parseIssueCreate, { description: 'p' }]]) {
+  const teamCollab = { mode: 'negotiated', captainIds: ['peer'] }
+  const request = { title: 'joint', agentId: 'coord', ...text, teamCollab }
+  const opts = { teamCollabPlatform: 'win32' }
+  assert.throws(() => parse(request), /teamCollab/)
+  assert.deepEqual(parse(request, opts).teamCollab, teamCollab)
+  assert.throws(() => parse({ ...request, agentId: 'peer' }, opts))
+  assert.throws(() => parse({ ...request, teamCollabRef: { role: 'captain' } }, opts))
+  assert.deepEqual(parse({ ...request, teamCollab: { ...teamCollab, status: 'delivered', reviews: [{}] } }, opts).teamCollab, teamCollab)
+}
 assert.equal(validation.parseTaskCreate({ title: 'phase', prompt: 'p', continuousRelay: true }).continuousRelay, true)
 assert.equal(validation.parseIssueCreate({ title: 'phase', description: 'p', continuousRelay: true }).continuousRelay, true)
 assert.equal(validation.parseIssueCreate({ title: 'ordinary', description: 'p', continuousRelay: false }).continuousRelay, undefined)

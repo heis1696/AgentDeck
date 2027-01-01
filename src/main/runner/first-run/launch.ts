@@ -5,6 +5,7 @@ import { runCondition } from '../../execution/identity'
 import { getResumableIntegrationBranch, isIntegrationBranch } from '../../git'
 import { isOfficeTask } from '../../agent-sessions'
 import type { FlowContext } from '../../pipeline/flow'
+import { teamCollabLaunchChannelRejection, teamCollabPrincipalKind } from '../../team-collab/baseline'
 import { resolveStaticThinking } from '../thinking'
 import type { FirstRunLaunchPorts } from './ports'
 import type { prepareFirstPrompt } from './prompt'
@@ -22,8 +23,16 @@ export async function startFirstRun(
   const { prompt, sourceLabel, wantNativeFork, buildSnapshotTaskPrompt } = prompts
   let launchTask = ports.store.get(taskId) ?? task
   let effectiveNativeSystemPrompt = nativeSystemPrompt
+  // 联合攻坚真实协作主体（root/captain）通道硬闸：必须可续聊后端 + 实际 MCP transport，
+  // 端点有效性在下方 prepareMcpEndpoint 后校验；不许静默回退 prompt 协议，普通任务不适用。
+  const collabPrincipal = teamCollabPrincipalKind(launchTask)
+  const collabChannelRejection = teamCollabLaunchChannelRejection(collabPrincipal, backend, hostCtx.transport)
+  if (collabChannelRejection) throw new Error(collabChannelRejection)
   const needsBaselineCheck = Boolean(
-    getResumableIntegrationBranch(launchTask.integration)
+    collabPrincipal
+    // 联合攻坚子单（含 worker）也要过隔离树归属/代际/B0 祖先守卫，即使没有 integration 记录
+    || launchTask.teamCollabRef
+    || getResumableIntegrationBranch(launchTask.integration)
     || (launchTask.worktree && isIntegrationBranch(launchTask.worktree.branch))
   )
   if (needsBaselineCheck && !launchTask.council && !isOfficeTask(launchTask)) {
@@ -60,6 +69,10 @@ export async function startFirstRun(
     progress.state.benign = true
     ctx.interrupted = { reason: 'MCP 端点就绪后执行已换手' }
     return
+  }
+  // 联合攻坚真实协作主体要求有效 MCP 端点：准备失败即显式失败，绝不静默无端点启动
+  if (collabPrincipal && !mcpEndpoint) {
+    throw new Error(`MCP 委派端点准备失败（${backend.id}），联合攻坚${collabPrincipal === 'root' ? '总协调' : '协作队长'}拒绝在无有效端点时启动`)
   }
   const extraMcpServers = ports.resolveSessionExtraMcp(taskId, launchTask, me, backend, runCondition(claim), true)
   // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，

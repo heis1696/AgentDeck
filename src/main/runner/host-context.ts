@@ -17,7 +17,9 @@ import { mergeIssueBorrowedSubordinates, resolveBorrowableAgents, type BorrowSer
 import type { AgentLike } from '../collab-types'
 import { MAX_DEPTH, MAX_TOTAL_ROUNDS } from '../delegate'
 import { isContinuousRelayTask } from '../handoff'
+import { teamCollabRoleOf } from '../prompts/team-collab'
 import { buildHostFraming, buildTurnAnchor, resolveConsultTargets, type HostRoleKind, type HostWorkspaceKind } from '../prompts'
+import { resolveTeamCollabRoster } from '../team-collab/roster'
 import type { TaskExpectation, TaskStore } from '../store'
 import type { TaskScope } from './scopes'
 
@@ -58,6 +60,8 @@ export interface HostContextPorts {
   resolveSessionCollabProtocol(taskId: string, mode: 'new' | 'reuse'): CollabProtocol
   currentDelegateRounds(taskId: string): number
   note(taskId: string, text: string, expected: TaskExpectation): void
+  /** 联合攻坚：协作队长后端当前能否实际走 MCP 委派通道（运行期名单过滤；缺省按建单准入结果放行） */
+  teamCollabCanUseMcp?: (backend: string) => boolean
 }
 
 export class HostContext {
@@ -95,10 +99,17 @@ export class HostContext {
     // 领队/会议/借调/脑内会议等协作资格统一按「可跨重启续聊」能力判断，不再硬编码后端名单
     const canResume = backend.supportsResume !== false && backendHas(task.backend, 'resumable')
     const workspaceKey = this.ports.peekTaskScope(task.id)?.workspaceKey ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-    const baseSubs = (isCouncil || isConsult || isBorrowReadonly)
+    // 联合攻坚统一名单：授权根 = 自有队员 + 有效受邀队长；子单按 ref 角色收敛；普通任务返回 none 走原逻辑。
+    // 协同任务关闭 Issue 借调与临时借调名单（blockBorrow）。
+    const collab = resolveTeamCollabRoster({
+      task, team, workspaceKey,
+      getRootTask: (id) => this.ports.store.get(id),
+      canUseMcp: this.ports.teamCollabCanUseMcp
+    })
+    const baseSubs = collab.subs ?? ((isCouncil || isConsult || isBorrowReadonly)
       ? []
-      : resolveActiveSubordinates(me, team, workspaceKey)
-    const canUseIssueBorrows = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && !isBorrowReadonly && canResume
+      : resolveActiveSubordinates(me, team, workspaceKey))
+    const canUseIssueBorrows = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && !isBorrowReadonly && canResume && !collab.blockBorrow
     const issueMembers = canUseIssueBorrows
       ? this.ports.borrowService()!.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, me?.id)
       : []
@@ -150,7 +161,7 @@ export class HostContext {
       : me
     const transport = this.ports.resolveDelegationTransport(backend)
     const sysMode = this.ports.resolveSystemPromptMode(backend)
-    const canHandoff = !isCouncil && !isConsult && !isWorker && !office && !!task.issueId
+    const canHandoff = !task.teamCollab && !isCouncil && !isConsult && !isWorker && !office && !!task.issueId
     // 收官申报只对接力后继和持续施工的首阶段暴露（普通首棒/委派子单/会议零噪音）
     const canConcludeRelay = canHandoff && (!!task.continuesFrom || isContinuousRelayTask(task))
     const familyNotePermission = this.familyNotePermission(task)
@@ -161,11 +172,11 @@ export class HostContext {
     const canConsult = (this.ports.hasConsultService() || this.ports.hasConsultHandler()) && peers.length > 0
     const hasInvestigation = !!this.ports.hasInvestigateHandler() && subs.length > 0 && !isInvestigation
     const canConveneCouncil = this.ports.hasInnerCouncil() && !isWorker && (roleKind === 'leader' || roleKind === 'solo') && canResume && (this.ports.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
-    const borrowable = (!!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && canResume)
+    const borrowable = (!!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && canResume && !collab.blockBorrow)
       ? resolveBorrowableAgents(me, team, { workspaceKey, availableBackends: new Set(this.ports.backendIds()), issueMembers })
       : []
-    const canBorrow = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && canResume && this.ports.opts().borrowEnabled !== false && (this.ports.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
-    const isCaptainSession = !isWorker && !isCouncil && !isConsult && !office && !isInvestigation && !isBorrowReadonly && canResume
+    const canBorrow = !!this.ports.borrowService() && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && canResume && !collab.blockBorrow && this.ports.opts().borrowEnabled !== false && (this.ports.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
+    const isCaptainSession = (!isWorker || collab.role === 'captain') && !isCouncil && !isConsult && !office && !isInvestigation && !isBorrowReadonly && canResume
       && (subs.length > 0 || isLeaderLikeAgent(me))
     const activeRules = (this.ports.peekTaskScope(task.id)?.workspaceRules ?? []).filter((r) =>
       ruleMatchesRole(r.target, roleKind, { isCaptain: isCaptainSession })
@@ -249,7 +260,8 @@ export class HostContext {
       largeRepoHint: this.ports.peekTaskScope(task.id)?.largeRepoHint,
       autoMergeToBase: this.ports.opts().autoMergeToBase === true,
       rulesInjectMaxChars: this.ports.opts().rulesInjectMaxChars,
-      collabProtocol: this.ports.resolveSessionCollabProtocol(task.id, 'reuse')
+      collabProtocol: this.ports.resolveSessionCollabProtocol(task.id, 'reuse'),
+      teamCollabRole: teamCollabRoleOf(task)
     })
   }
 

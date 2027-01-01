@@ -7,6 +7,7 @@ import { isSystemAgent } from '../../shared/triage'
 import type { Task, TaskBorrowMeta } from '../../shared/types'
 import { isOfficeTask } from '../agent-sessions'
 import type { AgentLike, DelegateCall } from '../collab-types'
+import { resolveTeamCollabRoster } from '../team-collab/roster'
 import {
   dispatchDigest, dispatchLeaderVersion, prepareDispatchPayload, type DispatchDeliveryLookup,
   type DispatchDeliveryMatch, type StoredDispatchDelivery
@@ -142,11 +143,19 @@ export function resolveChildDelivery(
 ) {
   const me = team.find((agent) => agent.id === task.agentId)
   const workspaceKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-  const subs = resolveActiveSubordinates(me, team, workspaceKey, { excludeSystemAgents: true })
-  subs.push(...(getExtra?.(me, subs).filter((agent) => !isSystemAgent(agent)) ?? []))
+  // 联合攻坚统一名单：root=自有队员+有效受邀队长、captain=自有队员剔除其他队长、worker=空；普通任务走原解析。
+  // 协同任务关闭临时借调名单（getExtra）与 allowBorrowedTarget 旁路。
+  const collab = resolveTeamCollabRoster({ task, team, workspaceKey, getRootTask: (id) => get(id) })
+  const subs = collab.subs ?? resolveActiveSubordinates(me, team, workspaceKey, { excludeSystemAgents: true })
+  subs.push(...(collab.blockBorrow ? [] : (getExtra?.(me, subs).filter((agent) => !isSystemAgent(agent)) ?? [])))
+  // 队长按名字精确区分：普通任务保留后端兜底；协同任务的后端兜底跳过项目队长，避免同后端误派
   let target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())
-    ?? subs.find((agent) => agent.backend.toLowerCase() === call.to.toLowerCase())
-  if (!target && opts?.allowBorrowedTarget) {
+  if (!target) {
+    target = collab.role === 'none'
+      ? subs.find((agent) => agent.backend.toLowerCase() === call.to.toLowerCase())
+      : subs.find((agent) => agent.backend.toLowerCase() === call.to.toLowerCase() && !collab.captainIdSet.has(agent.id))
+  }
+  if (!target && opts?.allowBorrowedTarget && !collab.blockBorrowedTarget) {
     const pool = team.filter((agent) => agent.id !== me?.id && !isSystemAgent(agent))
     target = pool.find((agent) => agent.id === opts.borrow?.targetAgentId)
       ?? pool.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())

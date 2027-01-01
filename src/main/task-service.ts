@@ -1,4 +1,7 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
+import type { TeamCollab, TeamCollabRef } from '../shared/team-collab'
+import type { TaskCreateInput as IpcTaskCreateInput } from '../shared/contracts'
+import { admitTeamCollab, type TeamCollabAdmission } from './team-collab/admission'
 import { deriveSegmentId } from '../shared/dispatch-identity'
 import { parseMemoryBudget, type MemoryBudget } from '../shared/memory-budget'
 import { resolveFamilyId } from '../shared/family'
@@ -16,6 +19,7 @@ import { hasPendingRelayInput } from './relay-safety'
 import { collectTaskCascade } from './task-lifecycle'
 import { resolveInheritedIntegrationState } from './git'
 import { assertOrdinaryTaskAgent } from './ordinary-task-agent'
+import { sameTeamCollabRef, TeamCollabDispatchError, validateTrustedChildTeamCollabRef } from './team-collab/dispatch'
 
 /** The small agent shape needed to resolve a task's execution backend. */
 export interface TaskAgentRef {
@@ -109,12 +113,15 @@ export interface ChildTaskCreateInput {
   requestSpanId?: string
   /** 受理时冻结的阶段标识（seg_ 前缀；仅内部通道传入，缺省时沿父单继承） */
   segmentId?: string
+  /** 联合攻坚子单归属（仅 ChildSpawner 通过 createChildTask 内部通道传入，公开建单不可伪造） */
+  teamCollabRef?: TeamCollabRef
 }
 
 interface TrustedChildDispatchIdentity {
   dispatchId?: string
   requestSpanId?: string
   segmentId?: string
+  teamCollabRef?: TeamCollabRef
 }
 
 function cleanIdentityField(value: unknown): string | undefined {
@@ -235,11 +242,21 @@ export class TaskService {
     return this.createTaskInternal(input, trigger, delegateSourceRunId)
   }
 
+  async createTeamCollabTask(input: IpcTaskCreateInput, ports: TeamCollabAdmission): Promise<Task> {
+    const { title, prompt, workdir, agentId, thinking, thinkingSource, thinkingReason, skipTriage,
+      handoff, startNow, requestId, idempotencyKey, memoryBudget, teamCollab } = input
+    const root = { title, prompt, workdir, agentId: agentId?.trim(), thinking, thinkingSource,
+      thinkingReason, skipTriage, handoff, startNow, requestId, idempotencyKey, memoryBudget }
+    const state = await admitTeamCollab({ ...root, teamCollab, trigger: input.trigger, continuousRelay: input.continuousRelay }, ports)
+    return this.createTaskInternal(root, 'assignment', undefined, undefined, state)
+  }
+
   private createTaskInternal(
     input: TaskCreateInput,
     trigger: RunTrigger = input.trigger ?? 'assignment',
     delegateSourceRunId?: string,
-    trustedChildIdentity?: TrustedChildDispatchIdentity
+    trustedChildIdentity?: TrustedChildDispatchIdentity,
+    authorizedRoot?: TeamCollab
   ): Task {
     assertOrdinaryTaskAgent(input.agentId)
     const dedupeKey = this.normalizeDedupeKey(input)
@@ -252,6 +269,7 @@ export class TaskService {
     const rootMemoryBudget = derivedLineage ? undefined : memoryBudget
     const agent = input.agentId ? this.getAgent?.(input.agentId) : undefined
     assertOrdinaryTaskAgent(agent?.id)
+    if (authorizedRoot && this.getAgent && !agent) throw new Error('Team coordinator is no longer available')
     const backend = agent?.backend ?? input.backend ?? this.defaultBackend
     const title = input.title.trim() || '未命名任务'
     const prompt = input.prompt.trim()
@@ -260,23 +278,50 @@ export class TaskService {
       const listTasks = () => (cachedTasks ??= tx.list())
       const existing = dedupeKey ? listTasks().find((item) => item.dedupeKey === dedupeKey) : undefined
       if (existing) assertOrdinaryTaskAgent(existing.agentId)
+      if (existing && (existing.teamCollab || authorizedRoot)
+        && (!existing.teamCollab || !authorizedRoot || existing.agentId !== input.agentId
+          || existing.workdir !== input.workdir?.trim() || existing.teamCollab.mode !== authorizedRoot.mode
+          || JSON.stringify(existing.teamCollab.captainIds) !== JSON.stringify(authorizedRoot.captainIds)
+          || (authorizedRoot.mode === 'manual' && JSON.stringify(existing.teamCollab.plan) !== JSON.stringify(authorizedRoot.plan)))) {
+        throw new Error('Conflicting team collaboration request')
+      }
+      const parent = input.parentTaskId ? tx.get(input.parentTaskId) : undefined
+      const exemptFromDispatchIdentity = Boolean(
+        input.officeAgentId
+        || input.meetingId
+        || parent?.officeAgentId
+        || parent?.meetingId
+      )
+      const collabCheck = (input.parentTaskId || trustedChildIdentity?.teamCollabRef !== undefined)
+        ? validateTrustedChildTeamCollabRef({
+            parent,
+            childAgentId: agent?.id ?? input.agentId,
+            teamCollabRef: trustedChildIdentity?.teamCollabRef,
+            isExemptInternal: exemptFromDispatchIdentity,
+            isInvestigation: Boolean(input.investigation),
+            isConsult: Boolean(input.consult),
+            isCouncil: Boolean(input.council),
+            isBorrow: Boolean(input.borrow),
+            getTask: (id) => tx.get(id)
+          })
+        : { ok: true as const, ref: undefined }
+      if (!collabCheck.ok) {
+        throw new TeamCollabDispatchError(collabCheck.reason)
+      }
+      const resolvedTeamCollabRef = collabCheck.ref
+      if (existing && resolvedTeamCollabRef && !sameTeamCollabRef(existing.teamCollabRef, resolvedTeamCollabRef)) {
+        throw new TeamCollabDispatchError('联合攻坚幂等重放任务归属身份不一致，拒绝复用')
+      }
       let resolvedDispatchId: string | undefined
       let resolvedRequestSpanId: string | undefined
       let resolvedSegmentId: string | undefined
       let deriveOwnSegmentId = false
 
       if (!existing) {
-        const parent = input.parentTaskId ? tx.get(input.parentTaskId) : undefined
         const hold = parent && relayHold(listTasks(), parent.id)
         if (hold) throw new Error(hold)
         const source = input.continuesFrom ? tx.get(input.continuesFrom) : undefined
         // 办公室会话、会议容器与会议专属会话（含会议下属调查单）一律不盖调度跨度戳
-        const exemptFromDispatchIdentity = Boolean(
-          input.officeAgentId
-          || input.meetingId
-          || parent?.officeAgentId
-          || parent?.meetingId
-        )
         if (!exemptFromDispatchIdentity) {
           if (input.parentTaskId) {
             // a. 开发子单（内部通道传入）优先；b. 其他带 parentTaskId 子单沿父单继承
@@ -312,6 +357,7 @@ export class TaskService {
       }
 
       const created = existing ?? tx.create({
+        ...(authorizedRoot ? { teamCollab: authorizedRoot } : {}),
         title, prompt, workdir: input.workdir?.trim() ?? '', backend, trigger,
         ...(agent ? { agentId: agent.id } : (!this.getAgent && input.agentId) ? { agentId: input.agentId } : {}),
         ...(input.thinking ? { thinking: input.thinking } : {}),
@@ -370,7 +416,10 @@ export class TaskService {
         if (deriveOwnSegmentId) {
           patches.segmentId = deriveSegmentId(created.id)
         }
-        if (patches.issueId !== undefined || patches.familyId !== undefined || patches.segmentId !== undefined) tx.update(created.id, patches)
+        if (resolvedTeamCollabRef) {
+          patches.teamCollabRef = resolvedTeamCollabRef
+        }
+        if (patches.issueId !== undefined || patches.familyId !== undefined || patches.segmentId !== undefined || patches.teamCollabRef !== undefined) tx.update(created.id, patches)
       }
       return tx.get(created.id)!
     })
@@ -410,7 +459,8 @@ export class TaskService {
     }, input.trigger ?? 'assignment', input.delegateSourceRunId, {
       dispatchId: input.dispatchId,
       requestSpanId: input.requestSpanId,
-      segmentId: input.segmentId
+      segmentId: input.segmentId,
+      teamCollabRef: input.teamCollabRef
     })
   }
 

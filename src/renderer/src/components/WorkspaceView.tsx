@@ -1,5 +1,6 @@
 import { backendHas } from '../../../shared/backend-capabilities'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { sharedPathKey } from '../../../shared/path-key'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, Infinity as InfinityIcon, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, X, Zap } from 'lucide-react'
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
@@ -21,9 +22,12 @@ import { MeetingCreate } from './meeting/MeetingCreate'
 import { takeMeetingReviewRequest } from './meeting/meetingCreateDraft'
 import { deriveMeetingTitle } from './meeting/meetingParticipants'
 import { parseMemoryBudgetInputs, TaskMemoryBudgetFold, type TaskBudgetMode } from './MemoryBudgetFields'
+import { TeamCollabCreate } from './team-collab/TeamCollabCreate'
+import { EMPTY_PLAN_DRAFT, EMPTY_TEAM_COLLAB_DRAFT, teamCollabCaptains, validateTeamCollabDraft, type TeamCollabCreateDraft } from './team-collab/createDraft'
 
 /** 新建 Issue 的三种类型：普通任务 / 目标模式（自动推进）/ 团队会议（多成员研讨） */
 type IssueKind = 'task' | 'goal' | 'meeting'
+type WorkspaceFirstIssue = FirstIssue & { teamCollabDraft?: TeamCollabCreateDraft }
 
 // 草稿存模块级：切去任务详情再回来不丢输入（会话内存活；类型与类型相关字段一并保留）
 const emptyDraft = {
@@ -33,6 +37,7 @@ const emptyDraft = {
   agentId: '',
   handoff: '',
   continuousRelay: false,
+  teamCollab: EMPTY_TEAM_COLLAB_DRAFT,
   memoryMode: 'global' as TaskBudgetMode,
   memoryProcessGiB: '',
   memoryTreeGiB: '',
@@ -45,6 +50,12 @@ const emptyDraft = {
 const workspaceDraft = { ...emptyDraft }
 let workspaceDraftVersion = 0
 let clearOpenQuickDraft: (() => void) | undefined
+// 页内与快捷新建可能同时挂载。协作开关和名单共用当前草稿快照。
+const teamDraftListeners = new Set<() => void>()
+function subscribeTeamDraft(listener: () => void) {
+  teamDraftListeners.add(listener)
+  return () => { teamDraftListeners.delete(listener) }
+}
 
 /** 兼容保留：旧的「聚焦输入框」DOM 事件名已废弃——请求走 ui.focusComposer()（composerTick） */
 export const FOCUS_WORKSPACE = 'agentdeck:focus-workspace'
@@ -101,7 +112,7 @@ export function WorkspaceView({
   onPickWorkspace: () => void
   onChooseWorkspace?: (dir: string) => void
   onOpenWorkspaces?: (tab?: 'rules' | 'memory') => void
-  firstIssue?: FirstIssue
+  firstIssue?: WorkspaceFirstIssue
   preferredLeaderId?: string
   variant?: 'page' | 'modal'
   onClose?: () => void
@@ -112,6 +123,7 @@ export function WorkspaceView({
     kind: firstIssue.mode === 'continuous' ? 'task' : firstIssue.mode,
     prompt: firstIssue.mode === 'meeting' ? '' : firstIssue.prompt,
     continuousRelay: firstIssue.mode === 'continuous',
+    teamCollab: firstIssue.teamCollabDraft ?? EMPTY_TEAM_COLLAB_DRAFT,
     completion: firstIssue.mode === 'goal' ? firstIssue.completion : '',
     handoff: firstIssue.handoff ?? '',
     agentId: firstIssue.agentId
@@ -124,6 +136,7 @@ export function WorkspaceView({
   const [handoff, setHandoff] = useState(draft.handoff)
   const [handoffOpen, setHandoffOpen] = useState(false)
   const [continuousRelay, setContinuousRelay] = useState(draft.continuousRelay)
+  const teamDraft = useSyncExternalStore(subscribeTeamDraft, () => draft.teamCollab)
   const [memoryMode, setMemoryMode] = useState<TaskBudgetMode>(draft.memoryMode)
   const [memoryOpen, setMemoryOpen] = useState(() => draft.memoryMode === 'task')
   const [memoryProcessGiB, setMemoryProcessGiB] = useState(draft.memoryProcessGiB)
@@ -199,7 +212,6 @@ export function WorkspaceView({
       const first = available.find((agent) => agent.id === draft.agentId && !agent.disabled)
         ?? available.find((agent) => agent.id === preferredLeaderId && eligibleLeader(agent))
         ?? available.find((agent) => !agent.disabled)
-      draft.agentId = first?.id ?? ''
       setAgentId(first?.id ?? '')
     } catch (cause) {
       if (request === agentRequestRef.current) setAgentsError(cause instanceof Error ? cause.message : String(cause))
@@ -239,6 +251,7 @@ export function WorkspaceView({
     if (draft[field] === value) return
     draft[field] = value
     if (draft === workspaceDraft) workspaceDraftVersion++
+    if (field === 'teamCollab') teamDraftListeners.forEach((listener) => listener())
   }
 
   // 草稿回写（保持模块级副本最新）
@@ -296,7 +309,16 @@ export function WorkspaceView({
   const memoryInvalid = kind === 'task' && memoryMode === 'task' && !parsedMemory.budget
   /** 类型级校验：任务需有效内存额度（跟随全局恒过）；目标需 ≥1 条完成条件。团队会议是另一张表单（MeetingCreate） */
   const directoryBlocked = agentsLoading || !!agentsError
-  const kindValid = !directoryBlocked && ((kind === 'task' && !memoryInvalid) || (kind === 'goal' && !completionInvalid))
+  const teamCollabEnabled = kind === 'task' && teamDraft.enabled
+  // 名单资格可按原仓库归一，编辑中的计划仍按实际选中的目录和总协调保存。
+  const teamContext = JSON.stringify([sharedPathKey(workdir.trim()), agentId])
+  const teamPlan = teamDraft.plans[teamContext] ?? EMPTY_PLAN_DRAFT
+  const eligibleCaptains = useMemo(() => teamCollabCaptains(agents, workdir), [agents, workdir])
+  const { request: teamCollabRequest, error: teamCollabError } = useMemo(() => teamCollabEnabled && !directoryBlocked
+    ? validateTeamCollabDraft({ plan: teamPlan, coordinatorId: agentId, eligible: eligibleCaptains, agents, workdir, continuousRelay, platform: bridge?.platform ?? '' })
+    : {}, [teamCollabEnabled, directoryBlocked, teamPlan, agentId, eligibleCaptains, agents, workdir, continuousRelay])
+  const kindValid = !directoryBlocked && ((kind === 'task' && !memoryInvalid && (!teamCollabEnabled || !!teamCollabRequest))
+    || (kind === 'goal' && !completionInvalid))
   const submitHint = kind === 'goal' && completionConditions.length === 0
     ? '目标模式至少需要一条完成条件（每行一条，逐条可验证）才能提交'
     : memoryInvalid
@@ -304,7 +326,8 @@ export function WorkspaceView({
       : ''
 
   const continuousRelayToggle = kind === 'task' && (
-    <button type="button" className="qc-mini-pill" aria-pressed={continuousRelay} onClick={() => setContinuousRelay((on) => !on)}>
+    <button type="button" className="qc-mini-pill" aria-pressed={continuousRelay} disabled={teamCollabEnabled && !continuousRelay}
+      title={teamCollabEnabled ? '关闭联合攻坚后可开启持续施工' : undefined} onClick={() => setContinuousRelay((on) => !on)}>
       <InfinityIcon size={12} aria-hidden="true" />
       <span>持续施工</span>
     </button>
@@ -321,7 +344,7 @@ export function WorkspaceView({
     setMemoryOpen(false)
   }
 
-  const clearPrompt = () => {
+  const clearPrompt = (submittedTeamDraft = draft.teamCollab) => {
     draft.prompt = ''
     setPrompt('')
     fileRef.clear()
@@ -330,6 +353,7 @@ export function WorkspaceView({
     setHandoffOpen(false)
     draft.continuousRelay = false
     setContinuousRelay(false)
+    if (draft.teamCollab === submittedTeamDraft) updateDraft('teamCollab', EMPTY_TEAM_COLLAB_DRAFT)
     resetMemoryOverride()
     if (promptRef.current) promptRef.current.style.height = 'auto'
   }
@@ -348,6 +372,8 @@ export function WorkspaceView({
     if (!prompt.trim() || !kindValid || busy) return
     const selectedAgent = availableAgents.find((a) => a.id === agentId)
     const submittedMemoryBudget = kind === 'task' && memoryMode === 'task' ? parsedMemory.budget : undefined
+    // 分诊沿用本次渲染中的已校验请求，成功后只清理未被继续编辑的共享草稿。
+    const collabVersion = teamCollabRequest && !firstIssue ? workspaceDraftVersion : undefined
     setBusy(true)
     let submittedVersion: number | undefined
     try {
@@ -373,9 +399,13 @@ export function WorkspaceView({
         }
         const triage = await pendingTriage
         if (triage.action === 'cancelled') {
-          if (tookOver) firstIssue?.restoreAfterTriage?.({
-            mode: continuousRelay ? 'continuous' : 'task', prompt, workdir, completion, agentId, handoff
-          })
+          if (tookOver && firstIssue) {
+            const restored: WorkspaceFirstIssue = {
+              mode: continuousRelay ? 'continuous' : 'task', prompt, workdir, completion, agentId, handoff,
+              ...(teamDraft !== EMPTY_TEAM_COLLAB_DRAFT ? { teamCollabDraft: teamDraft } : {})
+            }
+            firstIssue.restoreAfterTriage?.(restored)
+          }
           return
         }
         // 分诊确认后本次覆盖已快照到 submittedMemoryBudget，立即清理共享草稿中的覆盖值，
@@ -400,6 +430,7 @@ export function WorkspaceView({
         ...(kind === 'task' && submittedMemoryBudget ? { memoryBudget: submittedMemoryBudget } : {}),
         handoff: handoff.trim() || undefined,
         ...(kind === 'task' && continuousRelay ? { continuousRelay: true } : {}),
+        ...(teamCollabRequest ? { teamCollab: teamCollabRequest } : {}),
         startNow: kind === 'task' ? startNow : false,
         trigger: 'assignment'
       })
@@ -429,18 +460,14 @@ export function WorkspaceView({
       const t = await getTaskWhenReady(issue.taskId)
       if (!t) throw new Error('Issue 创建成功，但执行记录尚未可用')
       if (submittedVersion === undefined) {
-        clearPrompt()
+        if (collabVersion === undefined || collabVersion === workspaceDraftVersion) clearPrompt(teamDraft)
       } else if (submittedVersion === workspaceDraftVersion) {
         // 只清理提交后没有再次编辑的草稿。
         if (clearOpenQuickDraft) clearOpenQuickDraft()
-        else Object.assign(draft, {
-          prompt: '',
-          handoff: '',
-          continuousRelay: false,
-          memoryMode: 'global',
-          memoryProcessGiB: '',
-          memoryTreeGiB: ''
-        })
+        else {
+          Object.assign(draft, { prompt: '', handoff: '', continuousRelay: false, memoryMode: 'global', memoryProcessGiB: '', memoryTreeGiB: '' })
+          updateDraft('teamCollab', EMPTY_TEAM_COLLAB_DRAFT)
+        }
       }
       onCreated(t)
     } catch (e) {
@@ -468,6 +495,12 @@ export function WorkspaceView({
   const promptKind = kind === 'meeting' ? 'task' : kind
   const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[promptKind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
+  const teamCollabBlock = kind === 'task' && (
+    <TeamCollabCreate enabled={teamCollabEnabled} busy={busy} continuousRelay={continuousRelay} plan={teamPlan}
+      coordinator={selectedAgent} captains={eligibleCaptains.filter(({ id }) => id !== agentId)} agents={agents}
+      error={teamCollabError} onToggle={() => updateDraft('teamCollab', { ...teamDraft, enabled: !teamCollabEnabled })}
+      onChange={(plan) => updateDraft('teamCollab', { ...teamDraft, plans: { ...teamDraft.plans, [teamContext]: plan } })} />
+  )
   // 队员数按有效名单（显式 ∪ 公共，去重）计，与主进程派单口径一致
   const subCount = resolveSubordinateIds(selectedAgent, availableAgents).length
   const isLeader = !!selectedAgent && subCount > 0 && backendHas(selectedAgent.backend, 'resumable')
@@ -691,6 +724,7 @@ export function WorkspaceView({
             </div>
           </div>
 
+          {teamCollabBlock}
           {handoffOpen && (
             <textarea
               className="handoff-input"
@@ -854,6 +888,7 @@ export function WorkspaceView({
         </div>
         {/* 工作区做实：选定目录即显示 git 真实状态（分支/未提交/最近提交），派单前看清目录现状 */}
         <WorkspaceGitCard dir={workdir.trim()} />
+        {teamCollabBlock}
         <div className="workspace-row workspace-actions">
           <button
             className="btn"

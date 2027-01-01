@@ -8,9 +8,10 @@ import {
   type DispatchFactInput,
   type DispatchTaskType
 } from '../../../shared/dispatch-identity'
+import { normalizeWriteScope, WRITE_SCOPE_MAX_ITEMS } from '../../../shared/write-scope'
 import type { DelegateCall } from '../../collab-types'
 import { type DispatchWorkerReceipt, type McpToolCallOutcome, type McpRunBinding, stateOf } from '../types'
-import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings } from '../args'
+import { parseSparseArg, parseThinkingArg, parseWriteScopeArg, mergeReceiptWarnings, WRITE_SCOPE_ITEM_MAX_LENGTH } from '../args'
 import { type ToolCallContext, awaitingUserQuestionError } from '../context'
 
 export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
@@ -67,6 +68,16 @@ export async function dispatchWorker(ctx: ToolCallContext): Promise<McpToolCallO
     } else {
       taskTypeIgnored = true
       parseWarnings.push(`taskType 非法（允许值：${DISPATCH_TASK_TYPES.join(' / ')}），已忽略分类标注。`)
+    }
+  }
+  // 协作写入范围是硬限制：按原始入参整单拒绝，不能静默过滤后放宽成整组范围。
+  if (snap.teamCollab && args.writeScope !== undefined) {
+    const raw = args.writeScope
+    if (!Array.isArray(raw) || !raw.length || raw.length > WRITE_SCOPE_MAX_ITEMS
+      || raw.some(item => typeof item !== 'string' || item.length > WRITE_SCOPE_ITEM_MAX_LENGTH)
+      || normalizeWriteScope(raw, { maxItems: WRITE_SCOPE_MAX_ITEMS }).rejected.length) {
+      reportDispatchRejected('invalid_args')
+      return { isError: true, payload: { ok: false, accepted: false, error: `writeScope 须为 1 至 ${WRITE_SCOPE_MAX_ITEMS} 项合法的仓库相对路径；如需继承整组范围请省略。` } }
     }
   }
   const parsedWriteScope = parseWriteScopeArg(args.writeScope, 'writeScope')
@@ -264,7 +275,7 @@ export async function followupWorker(ctx: ToolCallContext): Promise<McpToolCallO
 }
 
 export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOutcome> {
-  const { entry, runState, args } = ctx
+  const { entry, runState, snap, args } = ctx
   const seq = typeof args.seq === 'number' && Number.isInteger(args.seq) ? args.seq : Number.NaN
   const verdict = args.verdict === 'pass' || args.verdict === 'fail' ? args.verdict : null
   const note = typeof args.note === 'string' && args.note.trim() ? args.note.trim() : undefined
@@ -299,7 +310,9 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
   const highFailureHint = verdict === 'fail' && res.workerReview?.highFailureAlert
     ? `队员「${target.worker}」近期退回率偏高（总计 ${res.workerReview.total} 单，退回 ${res.workerReview.failed} 单）：可调用 agentdeck_worker_reviews 查看历史退回明细，并考虑用 agentdeck_clone_worker / agentdeck_tune_worker 专职化或调优该队员。`
     : undefined
-  const mergeHint = res.pendingMerge
+  const mergeHint = snap.teamCollab && verdict === 'pass'
+    ? '已通过，联合攻坚须调用 agentdeck_merge_reviewed 显式合入。'
+    : res.pendingMerge
     ? '已通过，改动尚未合入，收尾时自动合入。需要在合入后的代码上验证，或后续派单依赖这些改动时，先调用 agentdeck_merge_reviewed。'
     : undefined
   const hint = highFailureHint ?? mergeHint
@@ -319,11 +332,15 @@ export async function submitReview(ctx: ToolCallContext): Promise<McpToolCallOut
   }
 }
 
-export async function mergeReviewed({ entry }: ToolCallContext): Promise<McpToolCallOutcome> {
+export async function mergeReviewed({ entry, snap }: ToolCallContext): Promise<McpToolCallOutcome> {
   if (!entry.binding.mergeReviewed) return { isError: true, payload: { ok: false, error: '当前任务没有可合入的交付。' } }
   const res = await entry.binding.mergeReviewed()
   if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
   const { results, remaining } = res
+  if (snap.teamCollab) {
+    const hint = remaining ? '尚有未合入的交付，请核对失败原因。收尾不会自动重试。' : '请按逐份结果核对托管工作树和提交号。'
+    return { isError: false, payload: { ok: true, results, remaining, hint } }
+  }
   const has = (status: string) => results.some((item) => item.status === status)
   const hints = [
     !results.length ? '没有已通过且待合入的交付。' : '',

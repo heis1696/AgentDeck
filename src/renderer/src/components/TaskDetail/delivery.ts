@@ -4,6 +4,7 @@ import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-sn
 import { bridge } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { previewDirectory } from '../../ui/openWorkspacePreview'
+import { canApplyTeamCollab } from './team-collab/model'
 
 export function deriveDelivery(focusedTask: Task, rootTask: Task) {
   const gitChanges = currentGitChanges(focusedTask)
@@ -26,8 +27,10 @@ export function deriveDelivery(focusedTask: Task, rootTask: Task) {
       || (currentIntegration.branch && currentIntegration.branch.startsWith('agentdeck/task-'))
     )
   )
+  // 联合攻坚只认可验证的根交付；子单与不合格根不得走普通分支的手动应用或 Git 工作台。
+  const isTeamCollab = Boolean(focusedTask.teamCollab || focusedTask.teamCollabRef)
   const canMergeToBase = Boolean(
-    hasMergeableBranch
+    (isTeamCollab ? canApplyTeamCollab(focusedTask) : hasMergeableBranch)
     && typeof bridge?.tasks?.mergeToBase === 'function'
     && focusedTask.status !== 'running'
     && focusedTask.status !== 'queued'
@@ -55,7 +58,8 @@ export function deriveDelivery(focusedTask: Task, rootTask: Task) {
     )
   )
   const canOpenGitDelivery = Boolean(
-    gitRepoDir
+    !isTeamCollab
+    && gitRepoDir
     && currentIntegration
     && currentIntegration.mode !== 'dismissed'
     && (isIntegrationWarn || hasPendingDeliveryBranch)

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Issue, type RunTrigger, type Task } from '../shared/types'
 import { parseAutoCompact } from '../shared/auto-compact'
 import { isMemoryBudget, type MemoryBudget } from '../shared/memory-budget'
+import { recoverTeamCollabIntents } from './team-collab/recovery'
 import { TaskStore } from './store'
 import { BackgroundTaskStore, reconcileBackgroundTasksOnStartup } from './background-task-store'
 import { IssueStore } from './issue-store'
@@ -220,6 +221,11 @@ export class SidecarRuntime {
     for (const task of this.store.list()) if (task.status === 'queued' && !task.parked) this.runner.enqueue(task)
   }
 
+  async reconcileTeamCollab() {
+    await recoverTeamCollabIntents(this.store, task => this.onTaskChanged(task),
+      (id, event) => this.runner.pushEvent(id, event))
+  }
+
   /**
    * Adopt orphan runs. This is the single takeover entry point: the store
    * probes the recorded execution owner outside the lock and conditionally
@@ -228,6 +234,7 @@ export class SidecarRuntime {
    * never taken over, and an expired lease is not death evidence.
    */
   takeoverRuns(ids?: readonly string[]): Task[] {
+    this.store.recoverDeadGitOperations()
     const adopted = this.store.recoverDeadRuns('queued', ids)
     let reconciledOrphans = 0
     try {

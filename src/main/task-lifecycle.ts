@@ -67,10 +67,16 @@ export async function requeueForFreshRun(deps: RequeueDeps, taskId: string, mode
   if (task.status === 'queued') return { ok: false, error: '任务已在队列中等待并发槽位' }
   // 建单门禁未释放的单回队后调度器永不可见，手动启动也释放不了门禁
   if (task.dispatchHold === true) return { ok: false, error: '本单建单未完成（磁盘归属未核实），不能重新运行；请删除本单后重新委派' }
+  if (task.teamCollabRef) return { ok: false, error: '请由直属队长追问联合攻坚子单' }
+  if (task.teamCollab && (task.teamCollab.intents.length || ['needs_check', 'delivered'].includes(task.teamCollab.status))) {
+    return { ok: false, error: '联合攻坚交付待核对或已完成，不能重新运行' }
+  }
   const held = relayHold(deps.store.list?.() ?? [task], taskId)
   if (held) return { ok: false, error: held }
   const requeued = deps.store.updateIf(taskId, taskIdentity(task), {
     ...FRESH_RUN_RESET,
+    // Keep the prior run until claimRun transfers the plan in the same transaction.
+    ...(task.teamCollab ? { runId: task.runId } : {}),
     status: 'queued',
     parked: mode === 'park' ? true : undefined,
     // 停放的接力棒被直接重新运行，等同用户点了启动

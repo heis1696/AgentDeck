@@ -1,6 +1,7 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, MAX_PENDING_FOLLOWUP_CONTENT, SKINS, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import type { AgentGroup, CompleteBackgroundWaitOptions, GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
+import { parseTeamCollabRequest } from '../shared/team-collab-plan'
 import { parseAutoCompact } from '../shared/auto-compact'
 import { parseMemoryBudget } from '../shared/memory-budget'
 import { isOnboardingState } from '../shared/onboarding'
@@ -21,6 +22,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
+
 const settingsKeys = new Set<keyof AppSettings>(['onboarding', 'theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'memoryBudget', 'autoCompact', 'rulesInjectMaxChars', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
@@ -176,12 +178,14 @@ export function parseRepoRelativePath(value: unknown, label = 'file'): string {
   return segments.join('/')
 }
 
+interface CreateOptions { teamCollabPlatform?: string }
+
 const createFields = ['title', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason',
   'skipTriage', 'handoff', 'continuousRelay', 'memoryBudget', 'startNow', 'trigger', 'requestId', 'idempotencyKey']
 
-export function parseTaskCreate(value: unknown): TaskCreateInput {
+export function parseTaskCreate(value: unknown, options: CreateOptions = {}): TaskCreateInput {
   const input = record(value, '任务参数')
-  assertKeys(input, [...createFields, 'prompt'], '任务参数')
+  assertKeys(input, [...createFields, 'prompt', ...(options.teamCollabPlatform ? ['teamCollab'] : [])], '任务参数')
   const trigger = input.trigger
   if (trigger !== undefined && (typeof trigger !== 'string' || !triggers.has(trigger as RunTrigger))) throw new Error('trigger 无效')
   if (input.startNow !== undefined && typeof input.startNow !== 'boolean') throw new Error('startNow 必须是布尔值')
@@ -189,12 +193,16 @@ export function parseTaskCreate(value: unknown): TaskCreateInput {
   const thinking = optionalThinking(input.thinking, 'thinking')
   const thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
   const thinkingReason = optionalString(input.thinkingReason, 'thinkingReason')?.slice(0, 120)
+  const agentId = optionalString(input.agentId, 'agentId')
+  const teamCollab = options.teamCollabPlatform && input.teamCollab !== undefined
+    ? parseTeamCollabRequest(input.teamCollab, agentId ?? '', options.teamCollabPlatform) : undefined
   return {
     title: stringValue(input.title, 'title')!,
     prompt: stringValue(input.prompt, 'prompt')!,
     workdir: stringValue(input.workdir, 'workdir', false) ?? '',
     backend: optionalString(input.backend, 'backend'),
-    agentId: optionalString(input.agentId, 'agentId'),
+    agentId,
+    ...(teamCollab ? { teamCollab } : {}),
     ...(thinking ? { thinking } : {}),
     ...(thinkingSource ? { thinkingSource } : {}),
     ...(thinkingReason ? { thinkingReason } : {}),
@@ -209,11 +217,11 @@ export function parseTaskCreate(value: unknown): TaskCreateInput {
   }
 }
 
-export function parseIssueCreate(value: unknown): IssueCreateInput {
+export function parseIssueCreate(value: unknown, options: CreateOptions = {}): IssueCreateInput {
   const input = record(value, 'Issue 参数')
-  assertKeys(input, [...createFields, 'description', 'titleAuto'], 'Issue 参数')
+  assertKeys(input, [...createFields, 'description', 'titleAuto', ...(options.teamCollabPlatform ? ['teamCollab'] : [])], 'Issue 参数')
   const { titleAuto, description, ...fields } = input
-  const { prompt, ...task } = parseTaskCreate({ ...fields, prompt: description })
+  const { prompt, ...task } = parseTaskCreate({ ...fields, prompt: description }, options)
   // Accept the retired flag from older clients without forwarding it.
   if (titleAuto !== undefined && typeof titleAuto !== 'boolean') throw new Error('titleAuto 必须是布尔值')
   return { ...task, description: prompt }

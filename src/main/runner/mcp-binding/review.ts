@@ -17,6 +17,8 @@ import type { RunClaim } from '../../execution/identity'
 import type { McpRunBinding } from '../../mcp-delegation-server'
 import type { DispatchLedgerMutationResult, TaskExpectation, TaskStore } from '../../store'
 import type { TeamEvolutionService } from '../../team-evolution'
+import { mergeTeamCollabReviews } from '../../team-collab/integrate'
+import { requiresTeamCollabReview, submitTeamCollabReview, type TeamCollabActor } from '../../team-collab/review'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { McpBindingContext } from './context'
 import { resolveTaskReportCopyHint, type ReportCopyHintPorts } from './report-copy-hint'
@@ -52,21 +54,29 @@ export function createReviewHandlers(
   ports: ReviewPorts
 ): Pick<McpRunBinding, 'submitReview' | 'mergeReviewed' | 'matchesChildVersion' | 'resolveReportCopyHint' | 'recordRound' | 'recordDispatchFact'> {
   const { taskId, claim, backend, expected, getLiveContext } = ctx
+  const actor: TeamCollabActor = { taskId, runId: claim.runId, expected, isActive: () => ports.isCurrentRun(claim) }
+  const collabReviewSeqs = new Map<string, number>()
   return {
     submitReview: async ({ childId, seq, verdict, note, expected: rawChildExpected }) => {
       if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
       ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
-      const tracker = ports.opts().autoMergeToBase === true ? ports.getOrCreateMergeTracker(taskId, claim.runId) : undefined
+      const collab = requiresTeamCollabReview(ports.store.get(taskId), ports.store.get(childId))
+      const tracker = !collab && ports.opts().autoMergeToBase === true ? ports.getOrCreateMergeTracker(taskId, claim.runId) : undefined
       const before = ports.store.get(childId)?.deliveryReview?.at
       const read = tracker && verdict === 'pass' ? await readReviewSources(ports.store, tracker, { leaderTaskId: taskId, childId, seq }) : undefined
       const latest = ports.store.get(childId)?.deliveryReview
       if (read && latest?.verdict === 'fail' && latest.at !== before) return { ok: false, error: `子单 #${seq} 刚被另一次审核退回，本次通过未记录` }
-      const decided = decideChildReview(ports.childReviewPorts(taskId, claim.runId, expected), {
+      const childPorts = ports.childReviewPorts(taskId, claim.runId, expected)
+      const input = {
         childId, seq, verdict, ...(note ? { note } : {}), ...(rawChildExpected ? { expected: rawChildExpected } : {}),
         ...(read ? { sources: read.sources, targetBranch: read.targetBranch } : {})
-      })
+      }
+      const decided = collab
+        ? await submitTeamCollabReview(ports.autoMergePorts(), actor, childPorts, input)
+        : decideChildReview(childPorts, input)
       if (!decided.ok) return decided
       const { child, expected: childExpected } = decided
+      if (collab) collabReviewSeqs.set(childId, seq)
       let workerReview: { total: number; failed: number; highFailureAlert: boolean } | undefined
       if (verdict === 'fail' && ports.teamEvolution && child.agentId) {
         const live = getLiveContext()
@@ -83,14 +93,17 @@ export function createReviewHandlers(
           }
         }
       }
-      // 只登记结论，合入由 mergeReviewed 或收尾执行
-      const pendingMerge = !!tracker && trackReview(ports.store, tracker, {
+      const pendingMerge = ('pendingMerge' in decided && decided.pendingMerge === true) || (!!tracker && trackReview(ports.store, tracker, {
         leaderTaskId: taskId, childId, seq, verdict, ...(childExpected ? { expected: childExpected } : {}), ...(read ? { read } : {})
-      })
+      }))
       return { ok: true, ...(workerReview ? { workerReview } : {}), ...(pendingMerge ? { pendingMerge } : {}) }
     },
     mergeReviewed: async () => {
       if (!ports.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+      if (requiresTeamCollabReview(ports.store.get(taskId))) {
+        ports.dispatchRecovery.ensureRecoveryAdoptedForRun(taskId, claim)
+        return mergeTeamCollabReviews(ports.autoMergePorts(), actor, childId => collabReviewSeqs.get(childId))
+      }
       if (ports.opts().autoMergeToBase !== true) {
         return { ok: false, error: '用户已关闭自动合入，已通过的交付会在收尾时保存到集成分支' }
       }

@@ -1,3 +1,4 @@
+import { recoverTeamCollabIntents } from './team-collab/recovery'
 import { relayHold } from './relay-gate'
 import { transferredWorkerIds } from './relay-safety'
 import type { Task, TaskEvent } from '../shared/types'
@@ -158,7 +159,8 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
     if (note) pushEvent(stale.id, note)
     notifyTaskChanged(task)
     // 委派领队被重启打断时，队员可能已交付——报告摘要留到 Issue，别随领队一起失联
-    const kids = store.list().filter((task) => task.parentTaskId === stale.id && (task.status === 'done' || task.status === 'failed'))
+    // 联合攻坚的报告由用户继续后按真实审核资格恢复，不能把摘要充作已送达。
+    const kids = stale.teamCollab || stale.teamCollabRef ? [] : store.list().filter((task) => task.parentTaskId === stale.id && (task.status === 'done' || task.status === 'failed'))
     if (stale.issueId && kids.length) {
       // 转投失败只属于这一个领队的收场：按单捕获留日志，不拖垮整个启动对账
       try { deps.relayInterruptedLeader?.(stale, kids) } catch (error) {
@@ -167,6 +169,8 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
     }
     recovered.push(stale)
   }
+
+  await recoverTeamCollabIntents(store, notifyTaskChanged, pushEvent)
 
   let backgroundReconciled: BackgroundReconcileResult | undefined
   if (deps.backgroundTaskStore) {
@@ -199,7 +203,7 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
   for (const stale of store.list().filter((task) => task.status === 'queued' && !task.parked && task.dispatchHold !== true)) {
     const captured: TaskExpectation = { ...taskIdentity(stale), parked: stale.parked }
     if (relayHold(store.list(), stale.id) && !stale.parentTaskId) continue
-    const park = !!(stale.goalId || stale.parentTaskId)
+    const park = !!(stale.goalId || stale.parentTaskId || stale.teamCollab)
     const committed = store.transaction((tx) => {
       const task = tx.update(stale.id, park ? { parked: true } : {}, captured)
       if (!task) return undefined
@@ -257,6 +261,7 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
           }
         }
       }
+      if (stale.teamCollabRef && !unverifiable) unverifiable = '联合攻坚派单在确认前中断，请由直属队长核对'
       if (transferredWorkerIds(store.list()).has(stale.id)) continue
       const committed = store.transaction((tx) => {
         if (unverifiable) {

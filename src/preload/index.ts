@@ -1,6 +1,6 @@
 // preload：向渲染层暴露类型安全的 IPC 桥
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Task, TaskEvent, TaskRuntimeDiagnostics, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, TaskEvent, TaskRuntimeDiagnostics, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
 import type { AgentBundleApplyResult, AgentBundleExportResult, AgentBundlePreviewResult } from '../shared/agent-bundle'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
@@ -32,7 +32,7 @@ import type {
   SkillsShEntry
 } from '../shared/extensions'
 import type { TaskRuntimeUpdate } from '../shared/runtime-status'
-import type { IssueUpdate } from '../shared/contracts'
+import type { IssueCreateInput, IssueUpdate } from '../shared/contracts'
 import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionReply, PresetInfo, PublishedPermission, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileLink, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { LastOpenIssueMutationInput, LastOpenIssueRecord } from '../shared/last-open-issue'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
@@ -176,7 +176,7 @@ const api: AgentDeckApi = {
   issues: {
     list: (): Promise<Issue[]> => invoke('issues:list'),
     get: (id: string): Promise<Issue | null> => invoke('issues:get', id),
-    create: (input: { title: string; description: string; workdir: string; agentId?: string; backend?: string; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; handoff?: string; continuousRelay?: boolean; startNow?: boolean; trigger?: RunTrigger }): Promise<Issue> => invoke('issues:create', input),
+    create: (input: IssueCreateInput): Promise<Issue> => invoke('issues:create', input),
     runs: (id: string): Promise<Run[]> => invoke('issues:runs', id),
     comments: (id: string): Promise<Comment[]> => invoke('issues:comments', id),
     update: (id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string }): Promise<Issue | null> => invoke('issues:update', id, patch),

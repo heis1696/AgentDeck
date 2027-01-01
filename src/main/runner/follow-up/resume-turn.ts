@@ -77,6 +77,7 @@ export async function runResumeTurn(
           return
         }
         resumeMcpEndpoint = mcpRace.value
+        if (!resumeMcpEndpoint && (activeTask.teamCollab || activeTask.teamCollabRef?.role === 'captain')) throw new Error('联合攻坚续聊未能重建 MCP 端点')
       }
       if (ports.shuttingDown || !ports.isCurrentRun(claim)) {
         benignExit(ctx, '回合已失效')

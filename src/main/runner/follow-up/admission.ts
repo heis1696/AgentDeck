@@ -1,4 +1,5 @@
 // 续聊准入校验与接力后继复用（同步零 await）。
+import { collabFollowUpError } from '../../team-collab/progress'
 import { relayHold } from '../../relay-gate'
 import { findHandoffSuccessor, prepareManualTaskStart } from '../../handoff'
 import { MCP_HANDOFF_CUE, HANDOFF_CUE } from '../../prompts'
@@ -19,6 +20,13 @@ export function admitFollowUp(
   if (ports.shuttingDown) return { settled: { ok: false, error: '运行器正在关闭' } }
   const task = ports.store.get(taskId)
   if (!task) return { settled: { ok: false, error: '任务不存在' } }
+  if (task.teamCollabRef) {
+    const error = collabFollowUpError(ports.store, task)
+    const parent = task.parentTaskId && ports.store.get(task.parentTaskId)
+    if (error || !parent || parent.status !== 'running' || opts?.origin === 'user') {
+      return { settled: { ok: false, error: error ?? '请由当前运行的直属队长追问联合攻坚子单' } }
+    }
+  }
   const held = relayHold(ports.store.list(), taskId)
   if (held) return { settled: { ok: false, error: held } }
   const message = content.trim()

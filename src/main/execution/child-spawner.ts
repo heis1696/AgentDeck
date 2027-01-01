@@ -9,6 +9,7 @@
 //   I4.4 dispatchHold 三步 = 登记 holding → setWorktreeOwner 磁盘绑定 → updateIf(出生身份+holding) 翻面 → 入队前复核；
 //   closeSpawnedChild 条件撤销/让位 = updateIf 落空给具名让位拒单并返回 claimed ?? null。
 import type { Task, TaskBorrowMeta, TaskEvent, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
+import type { TeamCollabRef } from '../../shared/team-collab'
 import { deriveSegmentId, readDispatchDeliveryIdentity, type RecoveryHandoffTicket } from '../../shared/dispatch-identity'
 export type { RecoveryHandoffTicket }
 import { computeDispatchRequestKey, computePromptDigest } from '../dispatch-ledger'
@@ -36,6 +37,7 @@ import { gitRepositoryProbe } from './git-probe-cache'
 import type { DelegateLedger } from './delegate-ledger'
 import type { MonitorManager } from './monitor'
 import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMeta, type WorktreeCleanupAuditCause } from './worktree-build-monitor'
+import { isTeamCollabChildAligned, recheckTeamCollabDispatchContext, sameTeamCollabRef, TeamCollabDispatchError, validateLiveTeamCollabDispatch, validateTeamCollabInitiator } from '../team-collab/dispatch'
 import path from 'node:path'
 
 /** Main-process task creation dependency. Kept structural to avoid coupling
@@ -67,6 +69,8 @@ export interface ChildTaskCreator {
     requestSpanId?: string
     /** 受理时冻结的阶段标识（seg_ 前缀） */
     segmentId?: string
+    /** 联合攻坚子单归属（仅 ChildSpawner 校验后通过内部通道传入） */
+    teamCollabRef?: TeamCollabRef
   }): Task
 }
 export type TaskCreationRequest = Parameters<ChildTaskCreator['createChildTask']>[0]
@@ -447,6 +451,8 @@ export class ChildSpawner {
       collect.guardReason = reason
       return null
     }
+    const teamCollabInitiator = validateTeamCollabInitiator({ task, team, getTask: (id) => this.store.get(id) })
+    if (teamCollabInitiator.kind === 'reject') return reject(teamCollabInitiator.reason)
     if (call.deliveryId !== undefined && (!deliveryId || exempt)) return reject('deliveryId 无效或当前通道未启用持久派单受理')
     if (!target || !payload) {
       // 名单回填 + 队长提示：模型常把「可咨询的队长」当成可派单对象，说清有效名单它才改派得动
@@ -467,6 +473,20 @@ export class ChildSpawner {
       return null
     }
     if (!payload.attachments) return reject('attachments 必须提供有效的附件身份和版本')
+    let preflightGitProbe: Awaited<ReturnType<typeof gitRepositoryProbe>> | undefined
+    if (teamCollabInitiator.kind === 'ready') {
+      const preCheck = validateLiveTeamCollabDispatch({
+        task, team, target, call, effectiveBorrow, borrowOpt: opts?.borrow, checkDuplicateGroup: false,
+        getTask: (id) => this.store.get(id), listTasks: () => this.store.list()
+      })
+      if (preCheck.kind === 'reject') return reject(preCheck.reason)
+      if (!task.workdir?.trim()) return reject('联合攻坚开发派单必须绑定 Git 仓库工作区，禁止无工作区或共享降级')
+      preflightGitProbe = await gitRepositoryProbe(task.workdir)
+      if (!active()) return null
+      if (preflightGitProbe.status !== 'repo') {
+        return reject(`联合攻坚开发派单要求有效 Git 仓库以建立隔离 worktree（${preflightGitProbe.reason ?? preflightGitProbe.status}），禁止降级共享工作区`)
+      }
+    }
     const originRunId = claim?.runId ?? expectedRunId ?? task.runId
     const dispatchChannel = opts?.borrow ? 'borrow' : (task.delegationTransport === 'mcp' ? 'mcp' : 'prompt')
     const targetKey = target.id || '@' + target.backend
@@ -506,6 +526,9 @@ export class ChildSpawner {
         return reject(reconciled.reason)
       }
       if (reconciled.kind === 'adopted_existing') {
+        if (teamCollabInitiator.kind === 'ready' && !isTeamCollabChildAligned(reconciled.child, teamCollabInitiator.root.id, teamCollabInitiator.collab.planVersion)) {
+          return reject(`已受理派单 ${reconciled.dispatchId} 隶属旧版或异常协同计划，拒绝复用`)
+        }
         collect.phase = 'existing'
         collect.existingChildId = reconciled.child.id
         collect.existingDispatchId = reconciled.dispatchId
@@ -526,7 +549,12 @@ export class ChildSpawner {
     const latestPrior = findPrior()
     if (latestPrior?.kind === 'conflict') return reject('同一 deliveryId 已绑定另一份派单参数或原凭证损坏')
     const existingDelivery = latestPrior?.kind === 'replay' ? replay(latestPrior) : undefined
-    if (existingDelivery && !existingDelivery.recoverHolding) return existingDelivery.child ?? null
+    if (existingDelivery && !existingDelivery.recoverHolding) {
+      if (teamCollabInitiator.kind === 'ready' && existingDelivery.child && !isTeamCollabChildAligned(existingDelivery.child, teamCollabInitiator.root.id, teamCollabInitiator.collab.planVersion)) {
+        return reject(`已受理派单隶属旧版或异常协同计划，拒绝复用（当前计划 v${teamCollabInitiator.collab.planVersion}）`)
+      }
+      return existingDelivery.child ?? null
+    }
 
     const digest = computePromptDigest(call.prompt)
     const duplicateDelivery = task.transfer ? listTransferredDeliveries(this.store.list(), taskId).find(child => {
@@ -599,6 +627,16 @@ export class ChildSpawner {
         }
         if (transferredWorkerIds(this.store.list()).has(record.id) || this.store.get(record.id)?.parked) return this.store.get(record.id) ?? record
         if (durable && !active()) return null
+        if (!bindFailure && teamCollabInitiator.kind === 'ready') {
+          if (!record.teamCollabRef || record.teamCollabRef.rootTaskId !== teamCollabInitiator.root.id || !record.worktree || record.unavailableReason !== undefined) {
+            bindFailure = '联合攻坚子单归属或工作树隔离无效，拒绝恢复调度'
+          } else {
+            bindFailure = recheckTeamCollabDispatchContext({
+              taskId, team, target, call, expectedRef: record.teamCollabRef, effectiveBorrow, borrowOpt: opts?.borrow, ignoreChildId: record.id,
+              getTask: (id) => this.store.get(id), listTasks: () => this.store.list()
+            }) ?? ''
+          }
+        }
         if (!bindFailure) {
           // ②登记核实+翻面：条件提交带出生身份与 holding——并发领取/变更一律落空
           const persisted = this.store.updateIf(record.id, { status: 'queued', runId: record.runId, executionOwner: record.executionOwner, parked: record.parked, dispatchHold: true }, {
@@ -648,6 +686,9 @@ export class ChildSpawner {
       collect.phase = 'existing'
       collect.existingChildId = record.id
       collect.existingDispatchId = record.dispatchId?.trim() || undefined
+      if (teamCollabInitiator.kind === 'ready' && !isTeamCollabChildAligned(record, teamCollabInitiator.root.id, teamCollabInitiator.collab.planVersion)) {
+        return reject(`已创建子单 ${record.id} 隶属旧版或异常协同计划，拒绝复用`)
+      }
       writeSnapshot({
         legacy: true,
         ...(collect.existingDispatchId ? { dispatchId: collect.existingDispatchId } : {}),
@@ -656,7 +697,19 @@ export class ChildSpawner {
       })
       return record
     }
-    const { writeScope: normalizedWriteScope, leaderWriteScope: normalizedLeaderWriteScope } = payload
+    let teamCollabRef: TeamCollabRef | undefined
+    const { writeScope: payloadWriteScope, leaderWriteScope: normalizedLeaderWriteScope } = payload
+    let normalizedWriteScope = payloadWriteScope
+    if (teamCollabInitiator.kind === 'ready') {
+      const collabCheck = validateLiveTeamCollabDispatch({
+        task: this.store.get(taskId) ?? task, team, target, call, effectiveBorrow, borrowOpt: opts?.borrow,
+        checkDuplicateGroup: true, getTask: (id) => this.store.get(id), listTasks: () => this.store.list()
+      })
+      if (collabCheck.kind === 'reject') return reject(collabCheck.reason)
+      if (collabCheck.kind === 'non_collab') return reject('联合攻坚上下文已失效，拒绝派单')
+      teamCollabRef = collabCheck.teamCollabRef
+      normalizedWriteScope = collabCheck.effectiveWriteScope
+    }
     const acceptInput: DispatchAcceptInput | undefined = originRunId ? {
       taskId, originRunId, channel: dispatchChannel,
       ...(opts?.borrow?.borrowId ? { borrowId: opts.borrow.borrowId } : {}),
@@ -666,7 +719,13 @@ export class ChildSpawner {
     const telemetry = this.ports.dispatchTelemetry
     const admission = acceptInput && delivery ? telemetry?.acceptDelivery(acceptInput, { ...delivery, leaderVersion, expected }) : undefined
     if (admission?.kind === 'conflict') return reject('同一 deliveryId 已绑定另一份派单参数或原凭证损坏')
-    if (admission?.kind === 'replay') return replay(admission).child ?? null
+    if (admission?.kind === 'replay') {
+      const replayed = replay(admission)
+      if (teamCollabRef && replayed.child && !sameTeamCollabRef(replayed.child.teamCollabRef, teamCollabRef)) {
+        return reject('已受理派单隶属旧版或异常协同计划，拒绝复用')
+      }
+      return replayed.child ?? null
+    }
     if (delivery && admission?.kind !== 'accepted') return reject('派单受理未落盘，请使用同一 deliveryId 重试')
     const acceptedIdentity = admission?.kind === 'accepted' ? admission.identity
       : acceptInput ? telemetry?.recordAccepted(acceptInput) : undefined
@@ -738,7 +797,7 @@ export class ChildSpawner {
       guardedNote(`⚠ sparse 属性格式非法（${sparseSpec.reason}），本单回落全量检出`)
     }
     const sparseDirs = sparseSpec.kind === 'dirs' ? sparseSpec.dirs : []
-    const gitProbe = !target.sharedWorkspace && task.workdir ? await gitRepositoryProbe(task.workdir) : undefined
+    const gitProbe = preflightGitProbe ?? (!target.sharedWorkspace && task.workdir ? await gitRepositoryProbe(task.workdir) : undefined)
     if (gitProbe && !active()) return null
     if (gitProbe?.status === 'error') {
       const why = `无法确认工作区是否可安全隔离，拒绝共享工作区派单——${gitProbe.reason}`
@@ -814,7 +873,9 @@ export class ChildSpawner {
       let lastProgressPercent = -1
       let lastProgressNoteAt = 0
       const addStartedAt = Date.now()
-      const wtName = `${taskId}_c${workerIndex}`
+      const wtName = teamCollabRef?.role === 'captain'
+        ? `task-${taskId}_c${workerIndex}`
+        : `${taskId}_c${workerIndex}`
       let buildAborted = false
       for (let attempt = 0; attempt < 3 && !wt; attempt++) {
         if (attempt) await new Promise((r) => setTimeout(r, 500))
@@ -976,6 +1037,22 @@ export class ChildSpawner {
       }
       return null
     }
+    if (teamCollabRef) {
+      const preCreateFailure = (!worktree || !workdir || unavailableReason !== undefined || workdir === task.workdir)
+        ? '联合攻坚子单工作树未隔离，拒绝降级共享工作区'
+        : recheckTeamCollabDispatchContext({
+            taskId, team, target, call, expectedRef: teamCollabRef, effectiveBorrow, borrowOpt: opts?.borrow,
+            getTask: (id) => this.store.get(id), listTasks: () => this.store.list()
+          })
+      if (preCreateFailure) {
+        await this.failTeamCollabBuild({
+          taskId, leaderDir: task.workdir ?? '', call, expected, claim, expectedRunId,
+          targetName: target.name, reason: preCreateFailure, phaseLabel: '建单前协同复核失败后', cause: 'caller-inactive',
+          workdir, worktree, monitorId: createdMonitorId, collect
+        })
+        return null
+      }
+    }
     const childPrompt = buildChildPrompt(payload.instruction, {
       sharedWorkspace: !!target.sharedWorkspace,
       ...(payload.background ? { background: payload.background } : {})
@@ -1007,6 +1084,7 @@ export class ChildSpawner {
       ...(unavailableReason ? { unavailableReason } : {}),
       ...(worktree ? { worktree } : {}),
       ...(effectiveBorrow ? { borrow: effectiveBorrow } : {}),
+      ...(teamCollabRef ? { teamCollabRef } : {}),
       ...(acceptedIdentity ? {
         dispatchId: acceptedIdentity.dispatchId,
         requestSpanId: acceptedIdentity.requestSpanId,
@@ -1015,14 +1093,43 @@ export class ChildSpawner {
       // 建单门禁：子单自创建起对调度器不可见（holding），归属绑定+登记核实三步全过才翻面入队
       dispatchHold: true
     }
-    const child = this.taskCreator
-      ? (typeof this.taskCreator === 'function' ? this.taskCreator(childInput) : this.taskCreator.createChildTask(childInput))
-      : this.store.create({
-        // Standalone runner smoke harnesses predate TaskService. Production
-        // always attaches the creator above, so this preserves that legacy API.
-        ...childInput,
-        ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {})
-      })
+    let child: Task
+    try {
+      if (this.taskCreator) {
+        child = typeof this.taskCreator === 'function' ? this.taskCreator(childInput) : this.taskCreator.createChildTask(childInput)
+      } else {
+        child = this.store.create({
+          // Standalone runner smoke harnesses predate TaskService. Production
+          // always attaches the creator above, so this preserves that legacy API.
+          ...childInput,
+          ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {})
+        })
+      }
+    } catch (error) {
+      if (teamCollabRef && worktree && workdir) {
+        const persistedNow = this.store.list().some((candidate) => (
+          candidate.parentTaskId === taskId
+          && (acceptedIdentity ? candidate.dispatchId === acceptedIdentity.dispatchId : (dedupeKey ? candidate.dedupeKey === dedupeKey : false))
+        ))
+        if (!persistedNow) {
+          await this.failTeamCollabBuild({
+            taskId, leaderDir: task.workdir ?? '', call, expected, claim, expectedRunId,
+            targetName: target.name,
+            reason: error instanceof Error ? error.message : String(error),
+            phaseLabel: '协同建单失败后', cause: 'persist-failed',
+            workdir, worktree, monitorId: createdMonitorId, collect,
+            recordRejection: error instanceof TeamCollabDispatchError
+          })
+        }
+      }
+      if (error instanceof TeamCollabDispatchError) {
+        return null
+      }
+      throw error
+    }
+    if (teamCollabRef && (child.parentTaskId !== taskId || !sameTeamCollabRef(child.teamCollabRef, teamCollabRef))) {
+      return this.closeSpawnedChild(taskId, child, call, expected, '联合攻坚子单归属身份未正确落盘', taskId)
+    }
     if (delivery && (!acceptedIdentity || child.parentTaskId !== taskId || child.dispatchId !== acceptedIdentity.dispatchId)) {
       collect.phase = 'build_failed'
       collect.failReason = '已受理派单与持久子单身份不一致，请核对原派单'
@@ -1062,6 +1169,13 @@ export class ChildSpawner {
       if (!active()) {
         // 仍 holding（无人能领取）：领队归属在绑定期间丢失 → 撤销 + 按子单归属尽力回收 + 具名拒单
         return this.closeSpawnedChild(taskId, child, call, expected, '领队归属已变化', child.id)
+      }
+      if (teamCollabRef) {
+        const postBindFailure = recheckTeamCollabDispatchContext({
+          taskId, team, target, call, expectedRef: teamCollabRef, effectiveBorrow, borrowOpt: opts?.borrow, ignoreChildId: child.id,
+          getTask: (id) => this.store.get(id), listTasks: () => this.store.list()
+        })
+        if (postBindFailure) return this.closeSpawnedChild(taskId, child, call, expected, postBindFailure, child.id)
       }
       this.handoverAudits.delete(child.id)
       worktree = { ...worktree, ownerTaskId: child.id }
@@ -1103,6 +1217,38 @@ export class ChildSpawner {
     }
     this.enqueue(dispatchable)
     return child
+  }
+
+  private async failTeamCollabBuild(input: {
+    taskId: string; leaderDir: string; call: DelegateCall; expected: TaskExpectation; claim?: RunClaim; expectedRunId?: string
+    targetName: string; reason: string; phaseLabel: string; cause: WorktreeCleanupAuditCause
+    workdir?: string; worktree?: WorktreeInfo; monitorId?: string; collect: SpawnCollectContext; recordRejection?: boolean
+  }): Promise<void> {
+    if (input.worktree && input.workdir) {
+      const emitMonitorEvent = this.ports.emitHostMonitorEvent
+        ? (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => {
+            const isTerm = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+            this.ports.emitHostMonitorEvent!(input.taskId, event, isTerm ? (input.claim ? runIdentity(input.claim) : input.expected) : input.expected)
+          }
+        : undefined
+      const rec = await this.reclaimHandoverWorktree({
+        taskId: input.taskId, leaderDir: input.leaderDir, wtPath: input.workdir, worktree: input.worktree,
+        expectedOwnerTaskId: input.taskId, expectedTipSha: input.worktree.baseSha, phaseLabel: input.phaseLabel,
+        cause: input.cause, targetName: input.targetName, monitorId: input.monitorId,
+        wtRunId: input.claim?.runId ?? input.expectedRunId, ...(emitMonitorEvent ? { emitMonitorEvent } : {})
+      })
+      if (!rec.ok && input.leaderDir) {
+        this.store.noteWorktreeCleanupFailure(input.leaderDir, {
+          name: path.basename(input.workdir), reason: `${input.phaseLabel}回收：${rec.failureReason ?? '未知原因'}`, ownerTaskId: input.taskId
+        })
+      }
+    }
+    if (input.recordRejection !== false) {
+      this.note(input.taskId, `⚠ 拒绝派给 ${input.call.to}：${input.reason}`, input.expected)
+      this.recordDelegateRejection(input.taskId, `to="${input.call.to}"：${input.reason}`, input.call, input.claim ? { runId: input.claim.runId, expected: input.expected } : undefined)
+      input.collect.phase = 'build_failed'
+      input.collect.failReason = input.reason
+    }
   }
 
   /**

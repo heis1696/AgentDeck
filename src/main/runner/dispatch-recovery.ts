@@ -20,6 +20,7 @@ import { findHandoffSuccessor } from '../handoff'
 import { recordAdoptOutcome, tryAdoptSingleRecord } from './dispatch-adoption'
 import { reconcileOwnershipDispatch } from './dispatch-reconcile'
 import { buildRunRecoveryNoticePreview, inspectRecoveryNoticeBuckets } from './recovery-notice'
+import { resumedCollabChildren } from '../team-collab/resume'
 import { RecoveryState, type RecoveryPorts, type RunHandoff } from './recovery-state'
 
 type Tail<F> = F extends (first: never, ...rest: infer R) => unknown ? R : never
@@ -164,7 +165,7 @@ export class DispatchRecovery {
 
   /** 判定任务是否具备作为 MCP 领队签发/消费恢复交接票据的资格 */
   private isMcpLeaderEligibleForRecovery(task: Task | undefined, backend?: AgentBackend): boolean {
-    if (!task || this.ports.isDispatchIdentityExempt(task)) return false
+    if (!task || task.teamCollab || task.teamCollabRef || this.ports.isDispatchIdentityExempt(task)) return false
     if (task.council || task.consult || task.investigation || task.borrow?.mode === 'readonly') return false
     if (backend?.supportsResume === false || !backendHas(task.backend, 'resumable')) return false
     if (findHandoffSuccessor(this.ports.store.list(), task)) return false
@@ -276,10 +277,26 @@ export class DispatchRecovery {
 
   /** 新 Run 认领成功后预占交接票据（available → reserved）；认领失败不调用、不改动票据 */
   reserveRecoveryTicket(taskId: string, newRunId: string, backend: AgentBackend): RecoveryHandoffTicket | null {
+    const parent = this.ports.store.get(taskId)
+    if (parent?.teamCollab || parent?.teamCollabRef) {
+      // Ownership was already committed by claimRun. Only rebuild pending waits, never re-adopt.
+      const pending = resumedCollabChildren(this.ports.store, parent)
+        .filter(child => !child.delegateDeliveredAt && child.status !== 'cancelled' && !child.parked && !child.dispatchHold)
+      if (pending.length) this.state.handoffs.set(taskId, {
+        runId: newRunId, trigger: 'superseded', sourceRunIds: [], committed: true,
+        takenChildIds: new Set(), adoptedDeliveredIds: new Set(), failedAdoptionReasons: new Map(),
+        manualCheckRecords: [], abandonedBuildingRecords: [],
+        adoptedRecords: pending.map(child => ({
+          childId: child.id, dispatchId: child.dispatchId ?? child.id, worker: child.agentId ?? child.backend,
+          status: child.status, mode: 'full'
+        }))
+      })
+      return null
+    }
     const ticket = this.state.tickets.get(taskId)
     if (!ticket || ticket.state !== 'available') return null
     if (ticket.taskId !== taskId) return null
-    const task = this.ports.store.get(taskId)
+    const task = parent
     if (!task || findHandoffSuccessor(this.ports.store.list(), task)) {
       this.state.tickets.delete(taskId)
       return null

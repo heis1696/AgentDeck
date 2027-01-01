@@ -10,6 +10,8 @@ import { createDelegationSession, parseDelegates } from '../../delegate'
 import type { DelegationContext } from '../../delegate/types'
 import { isOfficeTask } from '../../agent-sessions'
 import { buildTurnAnchor } from '../../prompts'
+import { resolveTeamCollabRoster } from '../../team-collab/roster'
+import { integrationPolicy } from '../../team-collab/policy'
 import type { DelegationContextPorts } from './ports'
 import type { TurnFrame, TurnState } from './turn-state'
 
@@ -20,8 +22,12 @@ export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, 
     || (ports.opts().autoMergeToBase === true && approvedTransfers(ports.store.list(), taskId, frame.claim.runId).length))) return true
   const liveTeam = ports.team()
   const liveMe = liveTeam.find((a) => a.id === task.agentId)
-  const liveSubs = resolveActiveSubordinates(liveMe, liveTeam, deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir))
-  const hasIssueTempSubs = !!ports.borrowService() && !task.parentTaskId
+  const liveWsKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
+  // 联合攻坚：末级 worker 不可再派；root/captain 用统一名单（root 含受邀队长、captain 不含其他队长）
+  const collab = resolveTeamCollabRoster({ task, team: liveTeam, workspaceKey: liveWsKey, getRootTask: (id) => ports.store.get(id) })
+  if (collab.role === 'worker') return false
+  const liveSubs = collab.subs ?? resolveActiveSubordinates(liveMe, liveTeam, liveWsKey)
+  const hasIssueTempSubs = !collab.blockBorrow && !!ports.borrowService() && !task.parentTaskId
     && ports.borrowService()!.listIssueMembers(ports.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
   if (liveSubs.length > 0 || hasIssueTempSubs || ports.delegateLedger.seenKeyCount(taskId) > 0 || ports.delegateLedger.hasPendingSpawns(taskId)) return true
   if (!isMcp && task.agentId && (!liveMe || isLeaderLikeAgent(liveMe))
@@ -33,12 +39,18 @@ export function canDelegateFor(ports: DelegationContextPorts, frame: TurnFrame, 
 
 function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame, liveMe: AgentLike | undefined): DelegationContext {
   const { taskId, claim, task, expected, runState, isMcp } = frame
+  const collab = resolveTeamCollabRoster({
+    task, team: ports.team(), workspaceKey: deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir),
+    getRootTask: (id) => ports.store.get(id)
+  })
   return {
     canManageFamilyNotes: ports.hasFamilyNotesPort() && ports.familyNotePermission(task) === 'manage',
     store: ports.store,
     runner: ports.runner,
     getTeam: () => ports.team(),
     getExtraSubordinates: (task, me, baseSubs) => {
+      // 协同任务关闭 Issue 临时借调名单
+      if (collab.blockBorrow) return []
       if (!ports.borrowService() || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
       const familyId = ports.resolveTaskFamilyMeta(task).familyId
       const issueMembers = ports.borrowService()!.listIssueMembers(familyId, me?.id)
@@ -58,7 +70,7 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
       maxDepth: ports.opts().delegateMaxDepth,
       autoMergeToBase: ports.opts().autoMergeToBase === true
     }),
-    ...(ports.opts().autoMergeToBase === true ? {
+    ...(integrationPolicy(task, ports.opts().autoMergeToBase) === 'ordinary-auto' ? {
       mergeTracker: ports.getOrCreateMergeTracker(taskId, claim.runId),
       readReviewSources: (input) => readReviewSources(ports.store, ports.getOrCreateMergeTracker(taskId, claim.runId), { leaderTaskId: taskId, ...input }),
       trackReview: (input) => trackReview(ports.store, ports.getOrCreateMergeTracker(taskId, claim.runId), { leaderTaskId: taskId, ...input }),
@@ -117,7 +129,8 @@ function buildDelegationContext(ports: DelegationContextPorts, frame: TurnFrame,
       const curTeam = ports.team()
       const curMe = curTeam.find((a) => a.id === latestTask.agentId)
       const liveWsKey = ports.taskScopes.peek(taskId)?.workspaceKey ?? deriveWorkspaceKeySync(latestTask.workdir, latestTask.worktree?.repoDir)
-      const liveSubs = resolveActiveSubordinates(curMe, curTeam, liveWsKey)
+      const curCollab = resolveTeamCollabRoster({ task: latestTask, team: curTeam, workspaceKey: liveWsKey, getRootTask: (id) => ports.store.get(id) })
+      const liveSubs = curCollab.subs ?? resolveActiveSubordinates(curMe, curTeam, liveWsKey)
       return buildTurnAnchor({
         agentName: curMe?.name ?? liveMe?.name,
         roleLabel: curMe?.role || liveMe?.role || '领队',

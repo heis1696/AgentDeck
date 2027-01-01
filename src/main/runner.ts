@@ -8,10 +8,13 @@ import {
   type RecoveryHandoffTicket,
   type ReviewActionMeta
 } from '../shared/dispatch-identity'
+import { settleCollabCaptain, startCollabRun } from './team-collab/progress'
+import { finishTeamCollab } from './team-collab/delivery'
+import { checkChildFollowUp } from './runner/mcp-binding/follow-up'
 import { resolveCollabProtocol } from './collab-protocol'
 import { deliveryRepoKey, hasOpenDelivery } from './merge-queue'
 import { recordRelayInput } from './runner/relay-input'
-import { transferableReviewEntries } from './delivery-handoff'
+import { closeRunFeedback, openRunFeedback } from './runner/run-feedback'
 import { autoCompactFor, usesHostCompact, type AutoCompactSettings } from '../shared/auto-compact'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
@@ -45,13 +48,7 @@ import { findHandoffSuccessor } from './handoff'
 import type { ChildReviewPorts } from './child-review'
 import { inspectLargeRepoHint, reportCopyRelPath, resolveRepositoryRoot, writeReportCopy, type GitRepositoryProbeResult } from './git'
 import { capFamilyNotesDelta } from './execution/feedback-budget'
-import {
-  createRunFeedbackState,
-  persistFeedbackReportCopy,
-  TaskFeedbackArchive,
-  type PersistedReportCopyInfo,
-  type RunFeedbackState
-} from './execution/feedback-store'
+import { persistFeedbackReportCopy, type PersistedReportCopyInfo, type RunFeedbackState } from './execution/feedback-store'
 import {
   FeedbackPipeline
 } from './execution/feedback-pipeline'
@@ -590,6 +587,7 @@ export class TaskRunner {
       meetings: () => this.getMeetingsLookup?.(),
       hasConsultHandler: () => !!this.onConsult,
       hasInvestigateHandler: () => !!this.onInvestigate,
+      teamCollabCanUseMcp: (id) => this.teamCollabCanUseMcp(id),
       resolveDelegationTransport: (backend) => this.resolveDelegationTransport(backend),
       resolveSystemPromptMode: (backend) => this.resolveSystemPromptMode(backend),
       resolveSessionCollabProtocol: (taskId, mode) => this.resolveSessionCollabProtocol(taskId, mode),
@@ -616,6 +614,7 @@ export class TaskRunner {
       enqueue: (task) => this.enqueue(task),
       getTeam: () => this.getTeam?.() ?? [],
       getExtraSubordinates: (task, me, baseSubs) => {
+        if (task.teamCollab || task.teamCollabRef) return []
         if (!this.borrowService || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
         const familyId = this.resolveTaskFamilyMeta(task).familyId
         const issueMembers = this.borrowService.listIssueMembers(familyId, me?.id)
@@ -686,6 +685,10 @@ export class TaskRunner {
         if (task) this.notify(task, '等待权限审批', '请打开任务查看请求并选择允许或拒绝。')
       })
     this.finalizer = new TaskFinalizer(store, (taskId) => this.pushTask(taskId), undefined, (taskId, outcome) => {
+      const root = this.store.get(taskId)
+      if (root?.teamCollab && outcome === 'done' && root.status === 'done') {
+        return finishTeamCollab(this.autoMergePorts(), root, this.opts().autoMergeToBase, mergeTaskIntegrationToBase).finally(() => this.pipeline.settle(taskId, outcome, { actor: 'runner' }))
+      }
       void this.pipeline.settle(taskId, outcome, { actor: 'runner' })
     }, (taskId, phase, expected) => {
       const current = this.store.get(taskId)
@@ -713,6 +716,10 @@ export class TaskRunner {
     this.pipeline.addAdmitGuard((task) => {
       const guard = this.meetingGuard
       return !guard || guard(task)
+    })
+    this.pipeline.addSettleHook(task => {
+      const rootId = settleCollabCaptain(this.store, task)
+      if (rootId) this.pushTask(rootId)
     })
     // 级联取消迁入统一终点处理：取消源的收尾钩子里停掉运行中/排队的子任务
     // （原 cancel() 内联语义；P-2 superseded 时按被取消 Run 的有效 owner 筛选并跳过受保护 MCP 单；
@@ -1532,6 +1539,11 @@ export class TaskRunner {
     this.scheduler.enqueue()
   }
 
+  teamCollabCanUseMcp(id: string): boolean {
+    const backend = this.backends.get(id)
+    return !!backend && backend.supportsResume === true && this.resolveDelegationTransport(backend) === 'mcp'
+  }
+
   /** 队伍提供者（agent 身份与委派名单） */
   attachTeam(getTeam: () => AgentLike[]) {
     this.getTeam = getTeam
@@ -1564,27 +1576,9 @@ export class TaskRunner {
     }, input)
   }
 
-  private getOrCreateTaskFeedbackArchive(taskId: string): TaskFeedbackArchive {
-    return (this.taskScopes.of(taskId).feedbackArchive ??= new TaskFeedbackArchive(taskId))
-  }
-
-  /** RunFeedbackState 生命周期 1：claimRun 后、registerRun 前创建当前 Run 的独立回灌状态 */
   private openRunFeedbackState(claim: RunClaim, opts?: { resetArchive?: boolean }): RunFeedbackState {
-    const prev = this.runFeedbackStates.get(claim.taskId)
-    if (prev && prev.runId !== claim.runId) {
-      prev.phase = 'closed'
-    }
-    if (opts?.resetArchive) {
-      this.taskScopes.of(claim.taskId).feedbackArchive = undefined
-    }
-    const baseRoundsUsed = this.store.get(claim.taskId)?.roundsUsed ?? 0
-    const archive = this.getOrCreateTaskFeedbackArchive(claim.taskId)
-    const created = createRunFeedbackState(claim.taskId, claim.runId, baseRoundsUsed, archive)
-    const transferred = this.store.get(claim.taskId)?.transfer
-      ? transferableReviewEntries(this.store.list(), claim.taskId, claim.runId) : []
-    if (transferred.length) created.registry.registerDelegateBatch(transferred)
-    this.runFeedbackStates.set(claim.taskId, created)
-    return created
+    return openRunFeedback(this.runFeedbackStates, this.taskScopes, this.store, claim,
+      child => this.childFollowUpGate(child), opts?.resetArchive)
   }
 
   /** RunFeedbackState 生命周期 2：同 Run 内获取（startIsolatedTurn 复用同一状态，绝不重置可读索引与动作台账） */
@@ -1630,14 +1624,7 @@ export class TaskRunner {
 
   /** RunFeedbackState 生命周期 5：compare-and-delete 释放，防旧 Run finally 误删新 Run 状态 */
   private closeRunFeedbackState(taskId: string, expected: RunFeedbackState | string, abort = false): void {
-    const current = this.runFeedbackStates.get(taskId)
-    if (!current) return
-    const matches = typeof expected === 'string' ? current.runId === expected : current === expected
-    if (!matches) return
-    if (current.phase === 'active') current.phase = 'closing'
-    if (abort && !current.controller.signal.aborted) current.controller.abort()
-    current.phase = 'closed'
-    this.runFeedbackStates.delete(taskId)
+    closeRunFeedback(this.runFeedbackStates, taskId, expected, abort)
   }
 
   private teamEvolution: TeamEvolutionService | null = null
@@ -2256,20 +2243,7 @@ export class TaskRunner {
     return this.hostContext.buildNativeSystemPrompt(task, backend)
   }
 
-  /** 子单追问资格闸（MCP 追问工具、回灌报告「可追问」标注与 followableChildren 三处共用）：
-   *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
-  private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
-    if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
-    if (child.borrow?.mode === 'readonly' && !child.delegateSourceRunId) return { ok: false, reason: '只读编外借调子单不支持追问' }
-    if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
-    if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
-    const backend = this.backends.get(child.backend)
-    if (!backend || backend.supportsResume !== true) return { ok: false, reason: `后端 ${child.backend} 不支持续聊，无法追问（可改派新单）` }
-    if (!child.sessionId) return { ok: false, reason: '子单会话已丢失（如应用重启），无法续聊追问（可改派新单）' }
-    if (child.worktree?.mergedIntoBranch) return { ok: false, reason: `子单改动已合入 ${child.worktree.mergedIntoBranch}（工作分支已归档），请改派新单基于最新代码继续` }
-    if (child.worktree && !child.worktree.branch) return { ok: false, reason: '子单工作树缺少分支元数据，无法在原分支续聊追问' }
-    return { ok: true }
-  }
+  private childFollowUpGate(child: Task) { return checkChildFollowUp(this.store, this.backends, child) }
 
   private buildMcpRunBinding(taskId: string, claim: RunClaim, backend: AgentBackend): McpRunBinding {
     // attach* 挂接的服务可能晚于构造、也可能运行中变化：端口一律用 getter / 函数现取
@@ -3142,7 +3116,7 @@ export class TaskRunner {
     const failure = task.failure
     const maxAttempts = this.opts().maxRetryAttempts ?? 2
     const decision = decideRetry(task, failure, maxAttempts, this.opts().retryBackoffMs)
-    if (!decision.retry || !failure || task.relayActions?.some(a => a.runId === task.runId && a.state === 'confirmed')) return
+    if (!decision.retry || !failure || task.teamCollab || task.teamCollabRef || task.relayActions?.some(a => a.runId === task.runId && a.state === 'confirmed')) return
     const next = decision.attempt
     const fresh = decision.freshSession
     const goalBudget = task.goalId ? ` · Phase execution ${next + 1}/${maxAttempts + 1}` : ''
@@ -3232,6 +3206,7 @@ export class TaskRunner {
     claim: RunClaim
   ): Promise<{ ok: true; task: Task; materialized: boolean } | { ok: false; error: string; staleRun?: boolean }> {
     return runEnsureTaskIntegrationBaseline({
+      startCollab: task => startCollabRun(this.store, task, this.getTeam?.() ?? [], id => this.teamCollabCanUseMcp(id)),
       store: this.store,
       monitorManager: this.monitorManager,
       isCurrentRun: (current) => this.isCurrentRun(current),

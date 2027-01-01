@@ -1,0 +1,75 @@
+/* 联合攻坚面板：高度封顶并内部滚动，给对话与编辑区留出空间。 */
+.tc-panel {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--space-3));
+  max-width: var(--chat-reading-max);
+  margin: var(--space-2) auto 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tc-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  cursor: pointer;
+}
+
+.tc-delivery { margin-left: auto; color: var(--text-dim); }
+
+.tc-body {
+  max-height: min(34vh, 360px);
+  overflow-y: auto;
+  padding: 0 var(--space-3) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.tc-body p { margin: var(--space-2) 0 0; }
+.tc-meta { color: var(--text-dim); }
+
+.tc-badge {
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--bg-selected);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.tc-panel .is-ok { color: var(--ok); }
+.tc-panel .is-warn { color: var(--warn); }
+.tc-panel .is-err { color: var(--err); }
+
+.tc-progress { width: 100%; height: 6px; margin-top: var(--space-2); accent-color: var(--accent-2); }
+
+.tc-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tc-group {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.tc-group-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-2); }
+.tc-panel details details,
+.tc-body details { margin-top: var(--space-2); color: var(--text-dim); }
+.tc-body summary { cursor: pointer; color: var(--accent); }
+.tc-body ul ul, .tc-body details ul { margin: var(--space-1) 0 0; padding-left: var(--space-4); }
+.tc-evidence { white-space: pre-wrap; }
+.tc-apply { margin-top: var(--space-2); }

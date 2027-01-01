@@ -77,6 +77,7 @@ export async function context(ctx: ToolCallContext): Promise<McpToolCallOutcome>
       title: snap.title,
       ...(snap.canReadParentTask && entry.binding.readParentTask ? { canReadParentTask: true, parentTask: snap.parentTask } : {}),
       roleKind: snap.roleKind,
+      ...(snap.teamCollab ? { teamCollab: snap.teamCollab } : {}),
       agent: snap.agent ?? null,
       workspace: { kind: snap.workspaceKind, workdir: snap.workdir, ...(snap.readOnlyWorkspace ? { readOnly: true } : {}) },
       ...(memoryIndex !== null ? {

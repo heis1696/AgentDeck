@@ -5,6 +5,7 @@ import { isOfficeTask } from '../../agent-sessions'
 import { buildFeedbackCopyMarkdown } from '../../execution/feedback-store'
 import { runCondition, runIdentity } from '../../execution/identity'
 import { sameWorktreePath } from '../../git'
+import { teamCollabLaunchChannelRejection, teamCollabPrincipalKind } from '../../team-collab/baseline'
 import { resolveStaticThinking, THINKING_LABEL } from '../thinking'
 import type { LateDelivery } from './late-delivery'
 import { runLiveTurn } from './live-turn'
@@ -43,6 +44,15 @@ export async function runFollowUpTurn(
   const abortIfInactive = createAbortIfInactive(ports, follow)
   const initialAbort = await abortIfInactive()
   if (initialAbort) return initialAbort
+  // 联合攻坚真实协作主体（root/captain）续聊通道硬闸：必须可续聊后端 + 实际 MCP transport，
+  // 端点有效性由 live/resume 段的 prepareMcpEndpoint 继续把关；不许静默回退 prompt，普通任务不适用。
+  const collabPrincipal = teamCollabPrincipalKind(ports.store.get(taskId) ?? task)
+  const collabChannelRejection = teamCollabLaunchChannelRejection(collabPrincipal, backend, hostCtx.transport)
+  if (collabChannelRejection) {
+    ports.failTask(taskId, collabChannelRejection, claim)
+    ports.pushTask(taskId)
+    return { ok: false, error: collabChannelRejection }
+  }
   // 预落盘候选迟到调查的无损副本（纯幂等，不提前盖戳/领证），供发送前零 await 同步装配使用
   const latestTaskForCopies = ports.store.get(taskId) ?? task
   const candidateLate = ports.undeliveredInvestigations(latestTaskForCopies).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))

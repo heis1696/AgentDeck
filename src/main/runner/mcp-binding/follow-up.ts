@@ -1,4 +1,5 @@
 // MCP 追问既有子单：资格闸、重开工作树、续聊与失败回滚。
+import { collabFollowUpError } from '../../team-collab/progress'
 import { effectiveDelegateOwner } from '../../../shared/dispatch-identity'
 import { extractProtocolAction, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../../../shared/types'
 import type { AgentBackend } from '../../backends/types'
@@ -17,6 +18,23 @@ import { childSources, clearReviewSources, forgetReview } from '../../delivery-m
 import type { RunBaseMergeTracker } from '../../merge-tracker'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import type { McpBindingContext, McpHostContext } from './context'
+
+/** 子单追问资格闸（MCP 追问工具、回灌报告「可追问」标注与 followableChildren 三处共用）：
+ *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
+export function checkChildFollowUp(store: Pick<TaskStore, 'get'>, backends: ReadonlyMap<string, AgentBackend>, child: Task): { ok: boolean; reason?: string } {
+  const collabError = collabFollowUpError(store, child)
+  if (collabError) return { ok: false, reason: collabError }
+  if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
+  if (child.borrow?.mode === 'readonly' && !child.delegateSourceRunId) return { ok: false, reason: '只读编外借调子单不支持追问' }
+  if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
+  if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
+  const backend = backends.get(child.backend)
+  if (!backend || backend.supportsResume !== true) return { ok: false, reason: `后端 ${child.backend} 不支持续聊，无法追问（可改派新单）` }
+  if (!child.sessionId) return { ok: false, reason: '子单会话已丢失（如应用重启），无法续聊追问（可改派新单）' }
+  if (child.worktree?.mergedIntoBranch) return { ok: false, reason: `子单改动已合入 ${child.worktree.mergedIntoBranch}（工作分支已归档），请改派新单基于最新代码继续` }
+  if (child.worktree && !child.worktree.branch) return { ok: false, reason: '子单工作树缺少分支元数据，无法在原分支续聊追问' }
+  return { ok: true }
+}
 
 export interface FollowUpPorts {
   readonly store: Pick<TaskStore, 'get' | 'updateIf' | 'claimGitOperation' | 'releaseGitOperation' | 'readEvents'>

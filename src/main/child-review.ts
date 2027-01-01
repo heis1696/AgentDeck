@@ -3,6 +3,7 @@ import type { ProtocolActionData, Task } from '../shared/types'
 import { effectiveDelegateOwner } from '../shared/dispatch-identity'
 import type { TaskExpectation, TaskStore } from './store'
 import { deliverySourceUnchanged, deliveryVersion, reviewTarget } from './delivery-handoff'
+import { integrationPolicy } from './team-collab/policy'
 
 export interface ChildReviewInput {
   childId: string
@@ -35,10 +36,16 @@ export interface ChildReviewPorts {
   emitAction: (action: ProtocolActionData, text: string) => void
 }
 
-export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInput): ChildReviewResult {
+/** The MCP collaboration path commits the root ledger and the child projection together. */
+export type CommitTeamCollabReview = (child: Task, expected?: TaskExpectation) => 'written' | 'unchanged' | 'stale'
+
+export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInput, commitCollab?: CommitTeamCollabReview): ChildReviewResult {
   const { childId, seq, verdict, note } = input
   const child = ports.store.get(childId)
   if (!child || child.status !== 'done') return { ok: false, error: `子单 #${seq} 当前状态不可审核` }
+  if (!commitCollab && integrationPolicy(child) !== 'ordinary-branch') {
+    return { ok: false, error: `子单 #${seq} 属于联合攻坚，请使用 agentdeck_submit_review` }
+  }
   const owner = effectiveDelegateOwner(child)
   const handoff = child.deliveryHandoff
   if (handoff && (handoff.ownerTaskId !== ports.leaderTaskId || handoff.ownerRunId !== ports.runId
@@ -68,7 +75,11 @@ export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInp
   // Preserve the existing recovery barrier order for ordinary dispatches.
   // Transferred deliveries use the atomic disposition write below as their barrier.
   if (!handoff) ports.recordBarrier(child, childRunId)
-  if (ports.store.transaction && ports.leaderTaskId && childRunId) {
+  if (commitCollab) {
+    const result = commitCollab(child, expected)
+    if (result === 'stale') return { ok: false, error: `子单 #${seq} 审核期间运行、计划或交付归属已变化` }
+    if (result === 'unchanged') return { ok: true, child, expected, childRunId }
+  } else if (ports.store.transaction && ports.leaderTaskId && childRunId) {
     const targetDir = handoff && child.worktree?.branch && verdict === 'pass' ? ports.store.get(ports.leaderTaskId)?.workdir : undefined
     const target = reviewTarget(targetDir)
     if (targetDir && !target) return { ok: false, error: '无法确认交付目标分支与当前基线，请先核对工作区' }
@@ -76,7 +87,7 @@ export function decideChildReview(ports: ChildReviewPorts, input: ChildReviewInp
       const leader = tx.get(ports.leaderTaskId!)
       const current = tx.get(childId)
       if (!leader || leader.status !== 'running' || leader.runId !== ports.runId || !current
-        || current.runId !== childRunId || current.status !== 'done') return false
+        || current.runId !== childRunId || current.status !== 'done' || integrationPolicy(current) !== 'ordinary-branch') return false
       if (target && leader.workdir !== targetDir) return false
       const live = current.deliveryHandoff
       if (handoff && (!live || live.ownerTaskId !== ports.leaderTaskId || live.ownerRunId !== ports.runId

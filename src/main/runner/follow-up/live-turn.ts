@@ -30,6 +30,7 @@ export async function runLiveTurn(
       ports.runtimeStatus?.setPhase(taskId, 'preparing', { runId: claim.runId, detail: '重绑本地 MCP 委派端点' })
       const mcpRace = await ports.raceFollowUpPrep(claim, ports.prepareMcpEndpoint(taskId, claim, backend, 'rebind'))
       if (!mcpRace.ok) return { ok: false, error: '回合已失效' }
+      if (!mcpRace.value && (task.teamCollab || task.teamCollabRef?.role === 'captain')) throw new Error('联合攻坚续聊未能重绑 MCP 端点')
       const afterMcpAbort = await abortIfInactive()
       if (afterMcpAbort) return afterMcpAbort
     }

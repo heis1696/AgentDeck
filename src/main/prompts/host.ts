@@ -1,6 +1,7 @@
 // AgentDeck 平台认知层（Host Framing）、MCP 模式瘦身协议文案与防自动压缩状态锚点。
 // 全部为纯字符串/纯函数（不 import electron、不放解析器与业务逻辑）。
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
+import { buildTeamCollabBlock, type TeamCollabRole } from './team-collab'
 import { resolveActiveSubordinates } from '../../shared/team-evolution'
 import type { CollabProtocol } from '../../shared/dispatch-identity'
 import { FAMILY_NOTES_INJECT_MAX_CHARS, FAMILY_NOTE_MAX_CHARS, type FamilyNote } from '../../shared/family'
@@ -58,6 +59,8 @@ export interface HostFramingInput {
   autoMergeToBase?: boolean
   /** P-2 B1 只读协作协议会话级快照（缺省 'legacy'；仅 transport='mcp' 且 collabProtocol='b1' 启用只读协作文案） */
   collabProtocol?: CollabProtocol
+  /** 联合攻坚角色；普通任务缺省 */
+  teamCollabRole?: TeamCollabRole
 }
 
 function resolveSubordinates(
@@ -87,7 +90,8 @@ function resolveConsultPeers(
   return resolveConsultTargets(agent, team, { subs, explicitOnly })
 }
 
-function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false, readOnly = false): string {
+function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false, readOnly = false, role?: TeamCollabRole): string {
+  if (role) return '只在本人托管工作树的授权范围内开发。审核通过后由上级显式合入，最终由宿主统一交付。不得自行提交、推送或切换分支。'
   switch (kind) {
     case 'isolated-worktree':
       return '你运行在 AgentDeck 分配的独占 git worktree 中。平台在终态保存本地交付快照。未经用户明确授权，不要自行提交或推送。引用代码位置一律使用仓库相对路径。'
@@ -191,7 +195,7 @@ function buildLargeRepoHintSection(hint: LargeRepoHint, transport: 'mcp' | 'prom
 /** 无原生系统提示词的 MCP 后端首条消息所需的紧凑约束。 */
 export function buildFallbackMcpBrief(input: HostFramingInput): string {
   const { agent, team, roleKind, workspaceKind, workspaceKey, userRules = [] } = input
-  const sections = [`【AgentDeck 角色与工作区】\n${roleSummaryText(roleKind, agent)}\n${workspaceContractText(workspaceKind, input.autoMergeToBase, input.readOnlyWorkspace)}`]
+  const sections = [`【AgentDeck 角色与工作区】\n${roleSummaryText(roleKind, agent)}\n${workspaceContractText(workspaceKind, input.autoMergeToBase, input.readOnlyWorkspace, input.teamCollabRole)}`]
   if (agent) {
     const persona = [agent.role ? `你的定位：${agent.role}` : '', agent.systemPrompt?.trim() || ''].filter(Boolean)
     if (persona.length) sections.push(`【你的身份】\n${persona.join('\n')}`)
@@ -215,6 +219,7 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
   if (input.largeRepoHint && roleKind === 'leader') {
     sections.push(buildLargeRepoHintSection(input.largeRepoHint, 'mcp', input.hasInvestigation))
   }
+  if (input.teamCollabRole) sections.push(buildTeamCollabBlock(input.teamCollabRole))
   if (roleKind === 'worker' || roleKind === 'leader' || roleKind === 'solo') sections.push('在安全执行点调用 agentdeck_read_guidance，确认收到的消息编号，优先处理更正，避免轮询。' + (roleKind === 'worker' ? ' 重要发现写进最终报告。确实无法继续时直接结束，写明缺什么。' : ''))
   return sections.join('\n\n')
 }
@@ -241,7 +246,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       : '- 平台外层负责任务看板、隔离 worktree、跨后端队员调度、结果汇总回灌、分支集成与跨重启持久留痕。',
     '- 你的最终回复会作为本轮交付物进入 AgentDeck 看板与上游（用户或领队），结束回复即表示本轮交付完成。',
     `- 当前角色：${roleSummaryText(roleKind, agent)}`,
-    `- 工作区契约：${workspaceContractText(workspaceKind, autoMergeToBase, input.readOnlyWorkspace)}`
+    `- 工作区契约：${workspaceContractText(workspaceKind, autoMergeToBase, input.readOnlyWorkspace, input.teamCollabRole)}`
   ]
   sections.push(envLines.join('\n'))
 
@@ -325,7 +330,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
       toolLines.push('- 按需用 `agentdeck_read_report` 读全文，再用 `agentdeck_submit_review` 审核本批可审核的 done 子单。可选用 `agentdeck_record_round` 记录评估。')
-      if (autoMergeToBase) toolLines.push('- 审核通过的改动在收尾时自动合入。要在合入后的代码上编译验证，或后续派单依赖这些改动时，先调用 `agentdeck_merge_reviewed`，按返回结果逐份核对。新派单看不到尚未合入的改动。')
+      if (autoMergeToBase && !input.teamCollabRole) toolLines.push('- 审核通过的改动在收尾时自动合入。要在合入后的代码上编译验证，或后续派单依赖这些改动时，先调用 `agentdeck_merge_reviewed`，按返回结果逐份核对。新派单看不到尚未合入的改动。')
     }
     if (peers.length > 0) {
       toolLines.push(`- 需要 1v1 专业意见或复核时调用 \`agentdeck_consult_captain\`，对象有${peers.map((peer) => peer.name).join('、')}。续聊须核对 consultId 和对象。受理后结束回复等回灌。`)
@@ -361,6 +366,8 @@ export function buildHostFraming(input: HostFramingInput): string {
     }
     sections.push(toolLines.join('\n'))
   }
+
+  if (input.teamCollabRole) sections.push(buildTeamCollabBlock(input.teamCollabRole))
 
   if (input.largeRepoHint && roleKind === 'leader') {
     sections.push(buildLargeRepoHintSection(input.largeRepoHint, transport, input.hasInvestigation))

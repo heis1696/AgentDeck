@@ -15,6 +15,8 @@ import { readTextPage, type McpRunBinding } from '../../mcp-delegation-server'
 import { buildHostFraming } from '../../prompts'
 import type { TaskStore } from '../../store'
 import type { TeamEvolutionService } from '../../team-evolution'
+import { teamCollabRoleOf } from '../../prompts/team-collab'
+import { buildTeamCollabView } from '../../team-collab/tools'
 import { relayHold } from '../../relay-gate'
 import { hasPendingRelayInput } from '../../relay-safety'
 import type { DispatchRecovery } from '../dispatch-recovery'
@@ -92,7 +94,8 @@ export function createContextSnapshotHandlers(
         largeRepoHint: ports.taskScopes.peek(taskId)?.largeRepoHint,
         autoMergeToBase: ports.opts().autoMergeToBase === true,
         rulesInjectMaxChars: ports.opts().rulesInjectMaxChars,
-        collabProtocol: sessionCollabProtocol
+        collabProtocol: sessionCollabProtocol,
+        teamCollabRole: teamCollabRoleOf(live.task)
       })
     },
     getContextSnapshot: () => {
@@ -121,6 +124,7 @@ export function createContextSnapshotHandlers(
       }
       const { task: current, host, family } = live
       const stageLabel = stageLabelOf(ports, current)
+      const teamCollab = buildTeamCollabView(current, id => ports.store.get(id))
       const delegationBudget = ports.resolveDelegationBudget(taskId, claim.runId, host, current)
       const meetingTurn = ports.runScopes.peek(claim.runId)?.meetingTurn === true
       const investigateAllowed = !host.office || meetingTurn
@@ -138,6 +142,7 @@ export function createContextSnapshotHandlers(
         taskId,
         title: current.title,
         roleKind: host.roleKind,
+        ...(teamCollab ? { teamCollab } : {}),
         ...(host.framingAgent ? {
           agent: {
             id: host.framingAgent.id,

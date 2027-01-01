@@ -11,6 +11,7 @@ import { borrowWorker } from './tools/borrow'
 import { handoffPhase, concludeRelay, registerRelayPlan, familyNoteAdd, familyNoteUpdate, familyNoteDelete } from './tools/relay'
 import { memoryRead, memorySearch, memoryUpsert, memoryDelete } from './tools/memory'
 import { memoryBudget } from './tools/memory-budget'
+import { teamPlan, teamBlock, teamVerify } from './tools/team-collab'
 import { workerReviews, cloneWorker, tuneWorker, retireWorker, togglePrototype } from './tools/team'
 
 type ToolHandler = (ctx: ToolCallContext) => McpToolCallOutcome | Promise<McpToolCallOutcome>
@@ -50,7 +51,10 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.retireWorker, retireWorker],
   [AGENTDECK_MCP_TOOLS.togglePrototype, togglePrototype],
   [AGENTDECK_MCP_TOOLS.conveneCouncil, conveneCouncil],
-  [AGENTDECK_MCP_TOOLS.borrowWorker, borrowWorker]
+  [AGENTDECK_MCP_TOOLS.borrowWorker, borrowWorker],
+  [AGENTDECK_MCP_TOOLS.teamPlan, teamPlan],
+  [AGENTDECK_MCP_TOOLS.teamBlock, teamBlock],
+  [AGENTDECK_MCP_TOOLS.teamVerify, teamVerify]
 ])
 
 export async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unknown, connectionSignal?: AbortSignal): Promise<McpToolCallOutcome> {

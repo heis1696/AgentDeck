@@ -719,6 +719,9 @@ export interface PendingFollowUp {
 }
 
 export interface Task extends RelayTaskFields {
+  /** 联合攻坚的授权仅保存在创建时指定的根任务。 */
+  teamCollab?: import('./team-collab').TeamCollab
+  teamCollabRef?: import('./team-collab').TeamCollabRef
   /** 用户指定或经派单者授权的本任务额度。缺省沿用全局，不向其他任务自动传播。 */
   memoryBudget?: import('./memory-budget').MemoryBudget
   memoryBudgetRequest?: import('./memory-budget').MemoryBudgetRequest

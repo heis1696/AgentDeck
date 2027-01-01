@@ -1,3 +1,4 @@
+import type { TeamCollabActions, buildTeamCollabView } from '../team-collab/tools'
 // 工具定义、运行绑定与宿主快照的类型。
 import type { RelayMessage } from '../../shared/relay-live'
 import type { UserQuestionRequest } from '../../shared/user-question'
@@ -127,6 +128,8 @@ export interface McpContextSnapshot {
   largeRepoHint?: LargeRepoHint
   /** P-2 B1 只读协作协议会话级冻结快照（缺省按 'legacy' 处置） */
   collabProtocol?: CollabProtocol
+  /** 联合攻坚实时计划、进度、依赖与阻塞；普通任务缺省 */
+  teamCollab?: ReturnType<typeof buildTeamCollabView>
 }
 
 /** 由 TaskRunner 注入给单个 Run 的 MCP 宿主上下文端口 */
@@ -135,6 +138,8 @@ export interface McpRunBinding {
   readonly runId: string
   /** 可选：由 TaskRunner 按 RunClaim 持有的 Run 级状态（提供时 MCP Server 退化为纯薄 RPC 门面穿透读写；省略时由 Server 自建兼容隔离态） */
   readonly feedbackState?: RunFeedbackState
+  /** 联合攻坚动作端口：仅总协调与协作队长挂接 */
+  readonly teamCollab?: TeamCollabActions
   /** 当前运行是否仍有效（防旧 Run 迟到调用） */
   isActive(): boolean
   /** 每次合法工具调用续命空闲看门狗 */

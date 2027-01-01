@@ -1004,14 +1004,10 @@ const initMain = async (): Promise<void> => {
         attention?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)
       },
       get sharedDir() { return resolveSharedDir() },
-      store,
-      runner,
-      issueStore,
-      goalController,
-      meetingController,
+      store, runner, issueStore,
+      goalController, meetingController,
       automationStore,
-      backends,
-      zcode,
+      backends, zcode,
       sidecar: sidecarManager,
       updates: hotUpdater,
       triageBroker: triageBroker ?? undefined,
@@ -1035,6 +1031,10 @@ const initMain = async (): Promise<void> => {
       set agentGroups(value) { agentGroups = value },
       broadcastAgentGroups,
       createTask,
+      createTeamCollabTask: input => taskService.createTeamCollabTask(input, {
+        getTeam: () => agents,
+        canUseMcp: backendId => runner.teamCollabCanUseMcp(backendId)
+      }),
       runAutomation,
       listAutomationRuns,
       dryRunAutomation,

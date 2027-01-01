@@ -61,12 +61,16 @@ export function registerTaskIpc(ctx: IpcContext) {
     return ctx.store.readEvents(taskId, cursor)
   })
   ipcMain.handle('tasks:create', (_e, input: unknown) => {
-    const parsed = parseTaskCreate(input)
+    const parsed = parseTaskCreate(input, { teamCollabPlatform: process.platform })
     assertOrdinaryTaskAgent(parsed.agentId)
-    const task = ctx.createTask(parsed, parsed.trigger ?? 'assignment')
-    if (parsed.startNow === false) syncTask(task.id)
-    else ctx.runner.enqueue(task)
-    return task
+    const schedule = (task: Task) => {
+      if (parsed.startNow === false) syncTask(task.id)
+      else ctx.runner.enqueue(task)
+      return task
+    }
+    return parsed.teamCollab
+      ? ctx.createTeamCollabTask(parsed).then(schedule)
+      : schedule(ctx.createTask(parsed, parsed.trigger ?? 'assignment'))
   })
   ipcMain.handle('tasks:start', (_e, id: unknown) => {
     const taskId = parseId(id)

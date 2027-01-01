@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { deliverTeamCollab } from './team-collab/delivery'
 import type { IntegrationInfo, Task } from '../shared/types'
 import { relayHold } from './relay-gate'
 import { effectiveDelegateOwner } from '../shared/dispatch-identity'
@@ -853,6 +854,7 @@ async function mergeTaskIntegrationToBaseLocked(
   const { store, pushTask, note } = ports
   const task = store.get(taskId)
   if (!task) return { ok: false, error: '任务不存在' }
+  if (task.teamCollabRef || task.teamCollab) return deliverTeamCollab(ports, task, lockedRepoDir, options)
   if (task.deliveryTransferToTaskId) return { ok: false, error: '该交付已转接，请在新负责人处核对与合入' }
   if (task.deliveryIntegrationNeedsReview && (options.auto || !options.expectedSourceSha || !options.expectedTargetSha)) {
     return { ok: false, error: '转接的集成分支需要重新核对源提交和目标提交' }

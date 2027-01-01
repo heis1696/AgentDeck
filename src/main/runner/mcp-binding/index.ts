@@ -20,6 +20,7 @@ import { createFollowUpHandlers, type FollowUpPorts } from './follow-up'
 import { createMemoryHandlers, type MemoryPorts } from './memory'
 import { createMemoryBudgetHandler, type MemoryBudgetPorts } from './memory-budget'
 import { createReviewHandlers, type ReviewPorts } from './review'
+import { createTeamCollabHandlers } from './team-collab'
 import { createTeamEvolutionHandlers, type TeamEvolutionPorts } from './team-evolution'
 
 /** 绑定本体（身份、存活、续命）用到的能力 */
@@ -100,6 +101,16 @@ export function createMcpRunBinding(
       const error = guard()
       return error ? { ok: false, error } : review.submitReview!(call)
     },
+    ...createTeamCollabHandlers(ctx, groups.liveContext.store, guard, () => {
+      const host = groups.review.autoMergePorts()
+      return {
+        store: host.store,
+        pushTask: host.pushTask,
+        note: host.note,
+        isCurrentRun: run => ports.isCurrentRun(run),
+        hasPendingSpawns: id => ports.delegateLedger.hasPendingSpawns(id)
+      }
+    }),
     mergeReviewed: async () => {
       const error = guard()
       return error ? { ok: false, error } : review.mergeReviewed!()

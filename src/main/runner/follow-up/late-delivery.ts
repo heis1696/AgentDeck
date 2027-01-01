@@ -56,6 +56,8 @@ export class LateDelivery {
       child.parentTaskId === taskId
       && Boolean(effectiveDelegateOwner(child))
       && child.investigation !== true
+      // Joint-plan reports are collected at the normal wait boundary. A summary cannot acknowledge them.
+      && !child.teamCollabRef
       && !child.delegateDeliveredAt
       && !p2Buckets.excludedChildIds.has(child.id)
     )

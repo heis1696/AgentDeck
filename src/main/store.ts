@@ -1,6 +1,8 @@
 // 文件存储：userData/tasks.json（索引）+ userData/tasks/<id>/events.jsonl（日志流）
 import fs from 'node:fs'
 import path from 'node:path'
+import { transferTeamCollabRun } from './team-collab/run-ownership'
+import { restoreTeamCollabFields } from './team-collab/persistence'
 import { relayHold } from './relay-gate'
 import { transferredWorkerIds } from './relay-safety'
 import { deliveryVersion, normalizeDeliveryHandoff } from './delivery-handoff'
@@ -411,6 +413,8 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   }
 
   restoreContextFields(out)
+  if (out.teamCollab !== undefined || out.teamCollabRef !== undefined) restoreTeamCollabFields(out, now)
+
   // Rebuild in a deterministic key order so the first migration and every
   // subsequent load produce byte-identical JSON.
   const canonical: Record<string, unknown> = {}
@@ -473,7 +477,7 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
   'requestSpanId' | 'segmentId' | 'dispatchId' | 'dispatchLedger' |
-  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion' | 'memoryBudget'>>
+  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion' | 'teamCollab' | 'teamCollabRef' | 'memoryBudget'>>
 
 export type DispatchLedgerMutator = (current: DispatchLedger | undefined, task: Task) => DispatchLedger | undefined
 
@@ -826,7 +830,7 @@ export class TaskStore {
             ...(!input.workdir?.trim() ? { privateCwd: true } : {}),
             status: 'queued', createdAt: Date.now(), eventCount: 0
           }
-          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
+          const fields = ['teamCollab', 'teamCollabRef', 'parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuousRelay', 'relayMode', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
             'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger',
@@ -1175,14 +1179,10 @@ export class TaskStore {
     if (!owner.token || owner.pid !== process.pid || processOwnerState(owner) !== 'live') throw new Error('Invalid execution owner')
     return this.transaction((tx) => {
       const task = tx.get(id)
-      // dispatchHold 是建单门禁的硬闸：归属绑定+登记核实未完成的子单，任何执行领取一律拒绝；
-      // 若任务绑定目录正处于工作树删除窗口（worktreeDeleteLocks），同样互斥拒绝领取运行权。
-      if (
-        !task
-        || task.gitOperation !== undefined
+      // 未完成建单、Git 占用或工作树删除中的任务均不可认领。
+      if (!task || task.gitOperation !== undefined
         || task.dispatchHold === true || !!task.deliveryTransferToTaskId
-        || task.status === 'running'
-        || (task.status === 'queued' && task.transfer && task.pendingQuestion?.status === 'pending')
+        || task.status === 'running' || (task.status === 'queued' && task.transfer && task.pendingQuestion?.status === 'pending')
         || relayHold(tx.list(), id)
         || (task.parentTaskId && transferredWorkerIds(tx.list()).has(id))
         || (task.status === 'queued' && task.parked)
@@ -1197,8 +1197,10 @@ export class TaskStore {
         if (!pendingFollowUps) return undefined
         patch = { ...patch, pendingFollowUps }
       }
+      const prior = (task.teamCollab || task.teamCollabRef) && task.runId ? { ...task } : undefined
       const claimed = tx.update(id, { ...patch, status: 'running', runId, executionOwner: { ...owner, leaseExpiresAt: Date.now() + 30000 } }, expected)
       if (!claimed) return undefined
+      if (prior) transferTeamCollabRun(tx, prior, runId)
       // Bind disposition in the same transaction as the successor's run claim.
       for (const child of task.transfer ? tx.list() : []) {
         const h = child.deliveryHandoff
@@ -1334,14 +1336,15 @@ export class TaskStore {
       const recovered: Task[] = []
       for (const stale of candidates) {
         const expected: TaskExpectation = { status: 'running', runId: stale.runId, executionOwner: stale.executionOwner }
-        if (status === 'queued' && !tx.update(stale.id, { status: 'failed', endedAt: Date.now(), error: 'Execution owner process exited; run interrupted' }, expected)) continue
-        const patch: Partial<Task> = status === 'queued'
-          ? { status, runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined, suspended: undefined, backgroundWait: undefined }
-          : { status, endedAt: Date.now(), error: 'Execution owner process exited; run interrupted', suspended: undefined, backgroundWait: undefined }
-        const task = tx.update(stale.id, patch, status === 'queued' ? { ...expected, status: 'failed' } : expected)
+        const requeue = status === 'queued' && !stale.teamCollab && !stale.teamCollabRef
+        if (requeue && !tx.update(stale.id, { status: 'failed', endedAt: Date.now(), error: 'Execution owner process exited; run interrupted' }, expected)) continue
+        const patch: Partial<Task> = requeue
+          ? { status: 'queued', runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined, suspended: undefined, backgroundWait: undefined }
+          : { status: 'failed', endedAt: Date.now(), error: 'Execution owner process exited; run interrupted', suspended: undefined, backgroundWait: undefined }
+        const task = tx.update(stale.id, patch, requeue ? { ...expected, status: 'failed' } : expected)
         if (!task) continue
         tx.appendEvent(stale.id, { eventId: 'owner-recovery-' + stale.id + '-' + stale.runId + '-' + stale.executionOwner?.token,
-          ts: Date.now(), kind: 'status', text: status === 'queued' ? 'Confirmed dead execution owner; queued for recovery' : 'Confirmed dead execution owner; marked interrupted' })
+          ts: Date.now(), kind: 'status', text: requeue ? 'Confirmed dead execution owner; queued for recovery' : 'Confirmed dead execution owner; marked interrupted' })
         recovered.push(stale)
       }
       return recovered

@@ -30,6 +30,7 @@ import { StageBody } from './StageBody'
 import { StageCrumbBar } from './StageCrumbBar'
 import { TaskDialogs } from './TaskDialogs'
 import { TodoDock, TodoDockPositionSelect, useTodoDock } from './TodoDock'
+import { TeamCollabPanel } from './team-collab/TeamCollabPanel'
 import { WorkerMonitorFooter } from './WorkerMonitorFooter'
 import { buildCopyActions, deriveDelivery } from './delivery'
 import { EMPTY_PENDING_FOLLOWUPS } from './helpers'
@@ -286,6 +287,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     focusedNode, focusedNodeId, focusedTask, rootTask, rootId, activeCouncil, activeConsult, activeMeeting,
     handoffSuccessor, currentIntegration, turns
   })
+  // 联合攻坚面板只在主任务视图出现，并接管根任务的交付提示，避免通用集成横幅重复或误导
+  const showTeamCollab = showTaskContext && focusedTask.id === rootId && Boolean(focusedTask.teamCollab)
+    && !focusedTask.parentTaskId && !focusedTask.teamCollabRef
+  const showDeliveryBanner = showIntegrationBanner && !showTeamCollab
   const { laneRef, todos, position, setPosition, placement } = useTodoDock(showTaskContext ? events : null)
   const todoDock = todos?.length && placement !== 'inline'
     ? <TodoDock key={focusedTask.id} todos={todos} placement={placement} />
@@ -471,7 +476,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           />
         )}
 
-        {(bgWait || permission || showErrorBanner || showHandoffSuccessorBanner || showIntegrationBanner) && (
+        {(bgWait || permission || showErrorBanner || showHandoffSuccessorBanner || showDeliveryBanner) && (
           <StageBanners
             bgWait={bgWait} bgCompleteBusy={bgCompleteBusy} handleCompleteBgWait={handleCompleteBgWait}
             permission={permission} answerPermission={answerPermission} permissionBusy={permissionBusy}
@@ -479,11 +484,18 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             permissionNotice={permissionNotice} showErrorBanner={showErrorBanner} focusedTask={focusedTask}
             canTransferRoot={canTransferRoot} setTransferOpen={setTransferOpen}
             showHandoffSuccessorBanner={showHandoffSuccessorBanner} handoffSuccessor={handoffSuccessor}
-            onSelect={onSelect} showIntegrationBanner={showIntegrationBanner}
+            onSelect={onSelect} showIntegrationBanner={showDeliveryBanner}
             currentIntegration={currentIntegration} isIntegrationWarn={isIntegrationWarn}
             canMergeToBase={canMergeToBase} mergingToBase={mergingToBase}
             handleMergeToBase={handleMergeToBase} mergeTargetLabel={mergeTargetLabel}
             canOpenGitDelivery={canOpenGitDelivery} gitRepoDir={gitRepoDir} rootTask={rootTask}
+          />
+        )}
+
+        {showTeamCollab && (
+          <TeamCollabPanel
+            key={rootId} task={focusedTask} agents={agents}
+            canApply={canMergeToBase} applying={mergingToBase} onApply={handleMergeToBase}
           />
         )}
 

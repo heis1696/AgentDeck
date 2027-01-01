@@ -34,7 +34,10 @@ export const AGENTDECK_MCP_TOOLS = {
   concludeRelay: 'agentdeck_conclude_relay',
   familyNoteAdd: 'agentdeck_family_note_add',
   familyNoteUpdate: 'agentdeck_family_note_update',
-  familyNoteDelete: 'agentdeck_family_note_delete'
+  familyNoteDelete: 'agentdeck_family_note_delete',
+  teamPlan: 'agentdeck_team_plan',
+  teamBlock: 'agentdeck_team_block',
+  teamVerify: 'agentdeck_team_verify'
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))

@@ -42,6 +42,7 @@ import type { McpToolDefinition, ActiveRunEntry } from './types'
 import { TUNE_WORKER_QUERY_MAX_CHARS } from '../worker-tune'
 import { AGENTDECK_MCP_TOOLS } from './tool-names'
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
+import { TEAM_COLLAB_BLOCKER_MAX_CHARS, TEAM_COLLAB_EVIDENCE_MAX_CHARS } from '../team-collab/tools'
 import { memoryBudgetDefinition, supportsMemoryBudget } from './tools/memory-budget'
 
 export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
@@ -630,5 +631,91 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
     })
   }
 
+  const collabRole = entry.binding.teamCollab?.role
+  if (snap.teamCollab) applyTeamCollabDescriptions(tools)
+  if (collabRole === 'coordinator') tools.push(...teamCoordinatorDefinitions())
+  if (collabRole === 'captain') tools.push(teamBlockDefinition())
+
   return tools
+}
+
+/** 协作任务的派单、审核与合入语义与普通任务不同，只在协作会话改写说明。 */
+function applyTeamCollabDescriptions(tools: McpToolDefinition[]): void {
+  for (const tool of tools) {
+    if (tool.name === AGENTDECK_MCP_TOOLS.submitReview) {
+      tool.description = '审核本批 activeReports 中 reviewable=true 的委派单。只记录结论，通过后须调用 agentdeck_merge_reviewed 显式合入。调查和咨询无需审核。'
+    } else if (tool.name === AGENTDECK_MCP_TOOLS.mergeReviewed) {
+      tool.description = '合入已审核通过的交付并逐份返回结果。联合攻坚不论全局自动合入开关都须显式调用。'
+    } else if (tool.name === AGENTDECK_MCP_TOOLS.dispatchWorker) {
+      const properties = tool.inputSchema.properties as Record<string, Record<string, unknown>>
+      properties.writeScope.description = '本单相对路径或尾/目录前缀（硬限制）。省略继承整组范围；空数组、非法或超范围项整单拒绝'
+    }
+  }
+}
+
+const planVersionSchema = { type: 'integer', minimum: 0, description: 'agentdeck_context.teamCollab.planVersion' }
+
+function teamCoordinatorDefinitions(): McpToolDefinition[] {
+  const paths = { type: 'array', items: { type: 'string' }, description: '仓库相对精确路径或尾/目录' }
+  const text = { type: 'array', items: { type: 'string' } }
+  return [
+    {
+      name: AGENTDECK_MCP_TOOLS.teamPlan,
+      description: '总协调提交或改版联合攻坚计划。每位协作队长一组，依赖无环、写入范围互斥、共享文件唯一归属。改版撤销旧审核与验证；有在途、已集成或待核对时拒绝。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          expectedVersion: planVersionSchema,
+          plan: {
+            type: 'object',
+            properties: {
+              groups: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: { captainId: { type: 'string' }, responsibility: { type: 'string' }, acceptance: text, dependsOn: text, writeScope: paths },
+                  required: ['captainId', 'responsibility', 'acceptance', 'dependsOn', 'writeScope']
+                }
+              },
+              coordinatorScope: paths,
+              sharedFiles: paths
+            },
+            required: ['groups', 'coordinatorScope', 'sharedFiles']
+          }
+        },
+        required: ['expectedVersion', 'plan'],
+        additionalProperties: false
+      }
+    },
+    {
+      name: AGENTDECK_MCP_TOOLS.teamVerify,
+      description: '总协调在全部组集成后记录最终验证。sha 须是托管集成树干净的当前 HEAD，evidence 写实际执行的命令与结果。有待处理派单或合入时拒绝。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          planVersion: planVersionSchema,
+          sha: { type: 'string', description: '完整提交号' },
+          evidence: { type: 'string', minLength: 1, maxLength: TEAM_COLLAB_EVIDENCE_MAX_CHARS }
+        },
+        required: ['planVersion', 'sha', 'evidence'],
+        additionalProperties: false
+      }
+    }
+  ]
+}
+
+function teamBlockDefinition(): McpToolDefinition {
+  return {
+    name: AGENTDECK_MCP_TOOLS.teamBlock,
+    description: '协作队长登记本组阻塞，主 Issue 立即可见，其他组继续。不会中途向总协调汇报。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planVersion: planVersionSchema,
+        blocker: { type: 'string', minLength: 1, maxLength: TEAM_COLLAB_BLOCKER_MAX_CHARS, description: '阻塞原因与需要的协助' }
+      },
+      required: ['planVersion', 'blocker'],
+      additionalProperties: false
+    }
+  }
 }

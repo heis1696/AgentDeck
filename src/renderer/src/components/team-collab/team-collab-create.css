@@ -1,0 +1,133 @@
+.team-collab-create {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.team-collab-create .team-collab-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.team-collab-create .team-collab-toggle:disabled { cursor: not-allowed; }
+
+.team-collab-create .team-collab-toggle[aria-pressed='true'],
+.team-collab-choice:has(input:checked) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.team-collab-panel {
+  justify-self: stretch;
+  min-inline-size: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+
+.team-collab-coordinator,
+.team-collab-status {
+  margin: 0;
+  font-size: var(--text-caption);
+}
+
+.team-collab-coordinator {
+  margin-block-end: var(--space-2);
+  color: var(--text-dim);
+}
+
+.team-collab-coordinator strong { color: var(--text); }
+.team-collab-panel > .team-collab-status { margin-block-start: var(--space-2); }
+
+.team-collab-editor {
+  max-block-size: min(42dvh, 24rem);
+  padding: var(--space-1);
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.team-collab-fields,
+.team-collab-group,
+.team-collab-choices {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.team-collab-group {
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.team-collab-group legend,
+.team-collab-field {
+  color: var(--text);
+  font-size: var(--text-caption);
+}
+
+.team-collab-group legend { max-inline-size: 100%; }
+
+.team-collab-choices legend {
+  margin-block-end: var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.team-collab-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.team-collab-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--control-sm);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+
+.team-collab-choice input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.team-collab-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.team-collab-field textarea {
+  inline-size: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--bg-raised);
+  resize: vertical;
+}
+
+.team-collab-create :is(button, textarea, .team-collab-editor):focus-visible,
+.team-collab-choice:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

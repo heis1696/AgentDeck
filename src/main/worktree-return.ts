@@ -60,6 +60,8 @@ export async function returnSettledChildWorktree(
 ): Promise<SettledChildReturn> {
   const { store, host, active } = deps
   if (!child?.worktree || !child.workdir || (child.status !== 'done' && child.status !== 'failed')) return { state: 'skipped' }
+  // 两级审核和返工还要复核实际检出、代际与工作树内容，不能提前把槽位转给其他任务。
+  if (child.teamCollabRef) return { state: 'skipped' }
   if (child.status === 'failed' && host.hasPendingRetry?.(child.id)) return { state: 'skipped' }
   const captured: TaskExpectation = {
     status: child.status, runId: child.runId, executionOwner: child.executionOwner,
