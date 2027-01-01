@@ -57,7 +57,7 @@ export function BoardTypeBar({ kindCounts, kindFilter, toggleKindFilter, advCoun
           className={`board-toggle-chip board-adv-toggle${advCount > 0 ? ' is-on' : ''}`}
           aria-expanded={advOpen}
           data-filter-toggle="true"
-          title={advCount > 0 ? `收起 / 展开筛选区（生效：${advSummary}）` : '展开更多筛选：优先级 / 队员 / CLI 后端 / 工作区 / 标签 / 仅置顶'}
+          title={advCount > 0 ? `收起 / 展开筛选区（生效：${advSummary}）` : '展开更多筛选：优先级 / 队员 / CLI 后端 / 工作区 / 标签 / 仅置顶 / 仅待关注'}
           onClick={() => setAdvOpen((open) => !open)}
         >
           <span>筛选</span>

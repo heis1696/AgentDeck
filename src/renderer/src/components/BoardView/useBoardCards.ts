@@ -101,7 +101,7 @@ export function useBoardCards({ tasks, issues, meetings, goals, agents, now, tim
     const { task, issue } = entry.node
     // 「仅看主单」：隐藏委派子单（嵌套卡 / agent 建单 / 有母单的任务）
     if (rootOnly && (entry.depth > 0 || issue?.createdBy === 'agent' || !!task.parentTaskId)) return false
-    // 多维组合筛选（优先级/队员/后端/工作区/标签/仅置顶）：与置顶条、列计数、子单列表共用同一口径
+    // 多维组合筛选（优先级/队员/后端/工作区/标签/仅置顶/仅待关注）：与置顶条、列计数、子单列表共用同一口径
     if (!matchesAdvFilters(task, issue, advFilters)) return false
     if (applyKind && kindFilter !== 'all' && cardKindOf(entry) !== kindFilter) return false
     const q = query.trim().toLowerCase()

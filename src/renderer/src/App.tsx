@@ -12,6 +12,7 @@ import type { UpdateStateSnapshot } from '../../shared/contracts'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, accountNeedsUrgentAttention, cloneDefaultQuotaAlertTiers, normalizeQuotaAlertTiers, quotaWindowRemainingPercent, quotaWindowUsedPercent } from '../../shared/subscriptions'
 import type { QuotaAlertTiers, SubscriptionAccountView } from '../../shared/subscriptions'
 import { isParkedQueued, taskDisplayStatusLabel } from './labels'
+import { needsAttention } from './components/board/boardFilters'
 import { TaskDetail } from './components/TaskDetail'
 import { WorkspaceView } from './components/WorkspaceView'
 import { TabBar } from './components/TabBar'
@@ -450,7 +451,7 @@ export function App() {
     return !issue || issue.taskId === item.id
   })
   const anyRunning = currentPublicList.some((item) => item.status === 'running')
-  const attentionCount = currentPublicList.filter((item) => item.status === 'failed' || isParkedQueued(item) || item.pendingQuestion?.status === 'pending').length
+  const attentionCount = currentPublicList.filter(needsAttention).length
   const themePref = settings?.theme ?? 'light'
   const effectiveTheme = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : (systemLight ? 'light' : 'dark')
   const platform = bridge?.platform ?? ''

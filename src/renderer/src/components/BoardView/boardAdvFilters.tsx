@@ -1,4 +1,4 @@
-// 看板工具栏第 3 行（可折叠）：多维组合筛选——优先级 / 队员 / CLI 后端 / 工作区 / 标签 / 仅置顶。
+// 看板工具栏第 3 行（可折叠）：多维组合筛选——优先级 / 队员 / CLI 后端 / 工作区 / 标签 / 仅置顶 / 仅待关注。
 import { X } from 'lucide-react'
 import type { IssuePriority } from '../../../../shared/types'
 import { PRIORITY_LABELS, PRIORITY_ORDER, isAdvFilterActive } from '../board/boardFilters'
@@ -101,6 +101,17 @@ export function BoardAdvFilters({ advFilters, patchAdvFilters, agentOptions, bac
       >
         <span className="board-toggle-dot" aria-hidden="true" />
         <span>仅置顶</span>
+      </button>
+      <button
+        type="button"
+        className={`board-toggle-chip${advFilters.attentionOnly ? ' is-on' : ''}`}
+        aria-pressed={advFilters.attentionOnly}
+        data-filter-attention-only="true"
+        title="只看待关注任务：失败 / 停放待放行 / 有待回答的提问（与导航看板 tab 红点数字同口径）"
+        onClick={() => patchAdvFilters({ attentionOnly: !advFilters.attentionOnly })}
+      >
+        <span className="board-toggle-dot" aria-hidden="true" />
+        <span>仅待关注</span>
       </button>
       {isAdvFilterActive(advFilters) && (
         <button type="button" className="board-filter-reset" data-filter-clear="true" title={`清空本行筛选（生效：${advSummary}）；保留时间范围与搜索词`} onClick={clearAdvOnly}>

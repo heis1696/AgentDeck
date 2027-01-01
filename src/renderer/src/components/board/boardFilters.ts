@@ -1,10 +1,19 @@
 import type { Issue, IssuePriority, Task } from '../../../../shared/types'
+import { isParkedQueued } from '../../labels'
 
 /**
  * 看板多维组合筛选与卡片配色的纯逻辑层（BoardView 之外唯一判定口径）。
  * 全部基于稳定标识：优先级取 Issue.priority、队员/后端/工作区取 Task 原始字符串、
  * 标签取 Issue.labels、置顶取 Issue.pinned——置顶条 / 列计数 / 母单子单列表共用同一判定。
  */
+
+/**
+ * 「待关注」唯一判定：失败 / 停放待手动放行 / 有待回答的提问。
+ * 左侧导航看板 tab 的红色数字徽章与看板「仅待关注」筛选用同一函数，保证两边口径一致。
+ */
+export function needsAttention(task: Pick<Task, 'status' | 'parked' | 'pendingQuestion'>): boolean {
+  return task.status === 'failed' || isParkedQueued(task) || task.pendingQuestion?.status === 'pending'
+}
 
 /** 卡片配色模式：按类型（默认）/ 按优先级 / 素色；长期偏好落 localStorage */
 export type CardColorMode = 'type' | 'priority' | 'plain'
@@ -34,9 +43,11 @@ export interface BoardAdvFilters {
   workdir: string | 'all'
   label: string | 'all'
   pinnedOnly: boolean
+  /** 仅看待关注任务（与导航看板 tab 红点徽章同口径） */
+  attentionOnly: boolean
 }
 
-export const EMPTY_ADV_FILTERS: BoardAdvFilters = { priority: 'all', agentId: 'all', backend: 'all', workdir: 'all', label: 'all', pinnedOnly: false }
+export const EMPTY_ADV_FILTERS: BoardAdvFilters = { priority: 'all', agentId: 'all', backend: 'all', workdir: 'all', label: 'all', pinnedOnly: false, attentionOnly: false }
 
 export function activeAdvFilterCount(filters: BoardAdvFilters): number {
   return (
@@ -45,7 +56,8 @@ export function activeAdvFilterCount(filters: BoardAdvFilters): number {
     (filters.backend !== 'all' ? 1 : 0) +
     (filters.workdir !== 'all' ? 1 : 0) +
     (filters.label !== 'all' ? 1 : 0) +
-    (filters.pinnedOnly ? 1 : 0)
+    (filters.pinnedOnly ? 1 : 0) +
+    (filters.attentionOnly ? 1 : 0)
   )
 }
 
@@ -62,6 +74,7 @@ export function advFilterSummary(filters: BoardAdvFilters, agentLabel: (id: stri
   if (filters.workdir !== 'all') parts.push(`工作区=${filters.workdir === '' ? WORKDIR_NONE_LABEL : filters.workdir}`)
   if (filters.label !== 'all') parts.push(`标签=${filters.label}`)
   if (filters.pinnedOnly) parts.push('仅置顶')
+  if (filters.attentionOnly) parts.push('仅待关注')
   return parts.join(' · ')
 }
 
@@ -76,6 +89,7 @@ export function matchesAdvFilters(task: Task, issue: Issue | undefined, filters:
   if (filters.workdir !== 'all' && (task.workdir ?? '') !== filters.workdir) return false
   if (filters.label !== 'all' && !(issue?.labels ?? []).includes(filters.label)) return false
   if (filters.pinnedOnly && issue?.pinned !== true) return false
+  if (filters.attentionOnly && !needsAttention(task)) return false
   return true
 }
 
