@@ -1,0 +1,3079 @@
+{
+ "version": 1,
+ "asset": "office-avatar.glb",
+ "units": "metres",
+ "up": "+Y",
+ "front": "+Z",
+ "sideL": "-X",
+ "sockets": {
+  "pelvis": {
+   "parent": "root",
+   "position": [
+    0.0,
+    0.63,
+    -0.045
+   ]
+  },
+  "spine": {
+   "parent": "root",
+   "position": [
+    0.0,
+    0.734,
+    -0.058
+   ]
+  },
+  "neck": {
+   "parent": "spine",
+   "position": [
+    0.0,
+    0.469,
+    0.026
+   ]
+  },
+  "head": {
+   "parent": "neck",
+   "position": [
+    0.0,
+    0.296,
+    0.0
+   ]
+  },
+  "mouth": {
+   "parent": "head",
+   "position": [
+    0.0,
+    -0.172,
+    0.29669
+   ]
+  },
+  "badge": {
+   "parent": "spine",
+   "position": [
+    0.12611,
+    0.3185,
+    0.13996
+   ]
+  },
+  "eye_L": {
+   "parent": "head",
+   "position": [
+    -0.156,
+    -0.04,
+    0.30499
+   ]
+  },
+  "brow_L": {
+   "parent": "head",
+   "position": [
+    -0.16,
+    0.066,
+    0.30112
+   ]
+  },
+  "shoulder_L": {
+   "parent": "root",
+   "position": [
+    -0.257,
+    1.085,
+    -0.04
+   ]
+  },
+  "elbow_L": {
+   "parent": "root",
+   "position": null
+  },
+  "wrist_L": {
+   "parent": "root",
+   "position": null
+  },
+  "fingers_L": {
+   "parent": "wrist_L",
+   "position": [
+    0.0,
+    0.08,
+    0.0
+   ]
+  },
+  "thumb_L": {
+   "parent": "wrist_L",
+   "position": [
+    0.04,
+    0.03,
+    0.006
+   ]
+  },
+  "hip_L": {
+   "parent": "pelvis",
+   "position": [
+    -0.108,
+    0.0,
+    0.01
+   ]
+  },
+  "knee_L": {
+   "parent": "hip_L",
+   "position": [
+    0.0,
+    -0.255,
+    0.0
+   ]
+  },
+  "ankle_L": {
+   "parent": "knee_L",
+   "position": [
+    0.0,
+    -0.515,
+    0.0
+   ]
+  },
+  "eye_R": {
+   "parent": "head",
+   "position": [
+    0.156,
+    -0.04,
+    0.30499
+   ]
+  },
+  "brow_R": {
+   "parent": "head",
+   "position": [
+    0.16,
+    0.066,
+    0.30112
+   ]
+  },
+  "shoulder_R": {
+   "parent": "root",
+   "position": [
+    0.257,
+    1.085,
+    -0.04
+   ]
+  },
+  "elbow_R": {
+   "parent": "root",
+   "position": null
+  },
+  "wrist_R": {
+   "parent": "root",
+   "position": null
+  },
+  "fingers_R": {
+   "parent": "wrist_R",
+   "position": [
+    0.0,
+    0.08,
+    0.0
+   ]
+  },
+  "thumb_R": {
+   "parent": "wrist_R",
+   "position": [
+    -0.04,
+    0.03,
+    0.006
+   ]
+  },
+  "hip_R": {
+   "parent": "pelvis",
+   "position": [
+    0.108,
+    0.0,
+    0.01
+   ]
+  },
+  "knee_R": {
+   "parent": "hip_R",
+   "position": [
+    0.0,
+    -0.255,
+    0.0
+   ]
+  },
+  "ankle_R": {
+   "parent": "knee_R",
+   "position": [
+    0.0,
+    -0.515,
+    0.0
+   ]
+  }
+ },
+ "badgeEuler": [
+  -0.12,
+  0.3,
+  0.0
+ ],
+ "limb": {
+  "upperArm": 0.292,
+  "foreArm": 0.289,
+  "palm": 0.055,
+  "thigh": 0.255,
+  "shin": 0.515,
+  "ankle": 0.085,
+  "armAxis": "+Y",
+  "legAxis": "-Y",
+  "standingLegScale": 0.7
+ },
+ "modules": {
+  "head_round": {
+   "category": "head",
+   "socket": "head",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 3364,
+   "vertices": 1710
+  },
+  "head_soft": {
+   "category": "head",
+   "socket": "head",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 3364,
+   "vertices": 1710
+  },
+  "mouth_smile": {
+   "category": "mouth",
+   "socket": "mouth",
+   "slots": [
+    "lip"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "mouth_grin": {
+   "category": "mouth",
+   "socket": "mouth",
+   "slots": [
+    "lip",
+    "white",
+    "tongue"
+   ],
+   "triangles": 272,
+   "vertices": 167
+  },
+  "mouth_pout": {
+   "category": "mouth",
+   "socket": "mouth",
+   "slots": [
+    "lip"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "mouth_surprise": {
+   "category": "mouth",
+   "socket": "mouth",
+   "slots": [
+    "lip",
+    "tongue"
+   ],
+   "triangles": 162,
+   "vertices": 98
+  },
+  "mouth_ponder": {
+   "category": "mouth",
+   "socket": "mouth",
+   "slots": [
+    "lip"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "hair_sidepart": {
+   "category": "hair",
+   "socket": "head",
+   "slots": [
+    "hair"
+   ],
+   "triangles": 3499,
+   "vertices": 1882
+  },
+  "hair_bob": {
+   "category": "hair",
+   "socket": "head",
+   "slots": [
+    "hair"
+   ],
+   "triangles": 4000,
+   "vertices": 2120
+  },
+  "hair_bun": {
+   "category": "hair",
+   "socket": "head",
+   "slots": [
+    "hair"
+   ],
+   "triangles": 3799,
+   "vertices": 2037
+  },
+  "hair_quiff": {
+   "category": "hair",
+   "socket": "head",
+   "slots": [
+    "hair"
+   ],
+   "triangles": 3598,
+   "vertices": 1945
+  },
+  "hair_ponytail": {
+   "category": "hair",
+   "socket": "head",
+   "slots": [
+    "hair",
+    "trim"
+   ],
+   "triangles": 4050,
+   "vertices": 2164
+  },
+  "neck_base": {
+   "category": "body",
+   "socket": "neck",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "torso_cardigan": {
+   "category": "torso",
+   "socket": "spine",
+   "slots": [
+    "cloth",
+    "cloth_shade",
+    "shirt",
+    "trim"
+   ],
+   "triangles": 2783,
+   "vertices": 1493
+  },
+  "torso_workjacket": {
+   "category": "torso",
+   "socket": "spine",
+   "slots": [
+    "cloth",
+    "cloth_shade",
+    "shirt",
+    "metal",
+    "trim"
+   ],
+   "triangles": 2375,
+   "vertices": 1280
+  },
+  "torso_hoodie": {
+   "category": "torso",
+   "socket": "spine",
+   "slots": [
+    "cloth",
+    "cloth_shade",
+    "shirt",
+    "trim"
+   ],
+   "triangles": 3157,
+   "vertices": 1616
+  },
+  "upperarm_sleeve": {
+   "category": "upperarm",
+   "socket": "shoulder",
+   "slots": [
+    "cloth"
+   ],
+   "triangles": 504,
+   "vertices": 254
+  },
+  "forearm_ribcuff": {
+   "category": "forearm",
+   "socket": "elbow",
+   "slots": [
+    "cloth",
+    "cloth_shade"
+   ],
+   "triangles": 744,
+   "vertices": 376
+  },
+  "forearm_buttoncuff": {
+   "category": "forearm",
+   "socket": "elbow",
+   "slots": [
+    "cloth",
+    "cloth_shade",
+    "metal"
+   ],
+   "triangles": 800,
+   "vertices": 408
+  },
+  "forearm_rolled": {
+   "category": "forearm",
+   "socket": "elbow",
+   "slots": [
+    "skin",
+    "cloth_shade"
+   ],
+   "triangles": 792,
+   "vertices": 400
+  },
+  "pelvis_base": {
+   "category": "body",
+   "socket": "pelvis",
+   "slots": [
+    "pants"
+   ],
+   "triangles": 336,
+   "vertices": 170
+  },
+  "thigh_base": {
+   "category": "body",
+   "socket": "hip",
+   "slots": [
+    "pants"
+   ],
+   "triangles": 468,
+   "vertices": 236
+  },
+  "shin_base": {
+   "category": "body",
+   "socket": "knee",
+   "slots": [
+    "pants",
+    "shirt"
+   ],
+   "triangles": 788,
+   "vertices": 400
+  },
+  "shoe_sneaker": {
+   "category": "body",
+   "socket": "ankle",
+   "slots": [
+    "sole",
+    "shoe"
+   ],
+   "triangles": 792,
+   "vertices": 404
+  },
+  "glasses_square": {
+   "category": "accessory",
+   "socket": "head",
+   "slots": [
+    "frame"
+   ],
+   "triangles": 1436,
+   "vertices": 724
+  },
+  "glasses_round": {
+   "category": "accessory",
+   "socket": "head",
+   "slots": [
+    "frame"
+   ],
+   "triangles": 1436,
+   "vertices": 724
+  },
+  "headphones": {
+   "category": "accessory",
+   "socket": "head",
+   "slots": [
+    "acc",
+    "acc_soft",
+    "trim"
+   ],
+   "triangles": 2268,
+   "vertices": 1150
+  },
+  "earrings": {
+   "category": "accessory",
+   "socket": "head",
+   "slots": [
+    "metal"
+   ],
+   "triangles": 240,
+   "vertices": 124
+  },
+  "lanyard": {
+   "category": "accessory",
+   "socket": "spine",
+   "slots": [
+    "acc",
+    "metal",
+    "shirt",
+    "acc_soft"
+   ],
+   "triangles": 782,
+   "vertices": 444
+  },
+  "badge_leader": {
+   "category": "accessory",
+   "socket": "badge",
+   "slots": [
+    "metal",
+    "acc"
+   ],
+   "triangles": 141,
+   "vertices": 88
+  },
+  "eye_open_L": {
+   "category": "eye",
+   "socket": "eye_L",
+   "slots": [
+    "ink",
+    "white"
+   ],
+   "triangles": 170,
+   "vertices": 102
+  },
+  "eye_closed_L": {
+   "category": "eye",
+   "socket": "eye_L",
+   "slots": [
+    "ink"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "eye_happy_L": {
+   "category": "eye",
+   "socket": "eye_L",
+   "slots": [
+    "ink"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "brow_L": {
+   "category": "brow",
+   "socket": "brow_L",
+   "slots": [
+    "brow"
+   ],
+   "triangles": 156,
+   "vertices": 80
+  },
+  "hand_L": {
+   "category": "hand",
+   "socket": "wrist_L",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 420,
+   "vertices": 212
+  },
+  "fingers_L": {
+   "category": "hand",
+   "socket": "fingers_L",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 560,
+   "vertices": 282
+  },
+  "thumb_L": {
+   "category": "hand",
+   "socket": "thumb_L",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 140,
+   "vertices": 72
+  },
+  "eye_open_R": {
+   "category": "eye",
+   "socket": "eye_R",
+   "slots": [
+    "ink",
+    "white"
+   ],
+   "triangles": 170,
+   "vertices": 102
+  },
+  "eye_closed_R": {
+   "category": "eye",
+   "socket": "eye_R",
+   "slots": [
+    "ink"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "eye_happy_R": {
+   "category": "eye",
+   "socket": "eye_R",
+   "slots": [
+    "ink"
+   ],
+   "triangles": 180,
+   "vertices": 92
+  },
+  "brow_R": {
+   "category": "brow",
+   "socket": "brow_R",
+   "slots": [
+    "brow"
+   ],
+   "triangles": 156,
+   "vertices": 80
+  },
+  "hand_R": {
+   "category": "hand",
+   "socket": "wrist_R",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 420,
+   "vertices": 212
+  },
+  "fingers_R": {
+   "category": "hand",
+   "socket": "fingers_R",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 560,
+   "vertices": 282
+  },
+  "thumb_R": {
+   "category": "hand",
+   "socket": "thumb_R",
+   "slots": [
+    "skin"
+   ],
+   "triangles": 140,
+   "vertices": 72
+  }
+ },
+ "slots": {
+  "skin": {
+   "color": "#ffdcb4",
+   "roughness": 0.72,
+   "metalness": 0
+  },
+  "hair": {
+   "color": "#5d5564",
+   "roughness": 0.6,
+   "metalness": 0
+  },
+  "brow": {
+   "color": "#654037",
+   "roughness": 0.8,
+   "metalness": 0
+  },
+  "ink": {
+   "color": "#382e35",
+   "roughness": 0.38,
+   "metalness": 0
+  },
+  "white": {
+   "color": "#fff8e6",
+   "roughness": 0.5,
+   "metalness": 0
+  },
+  "lip": {
+   "color": "#7a4038",
+   "roughness": 0.7,
+   "metalness": 0
+  },
+  "tongue": {
+   "color": "#ee8d80",
+   "roughness": 0.7,
+   "metalness": 0
+  },
+  "cloth": {
+   "color": "#3f8c85",
+   "roughness": 0.86,
+   "metalness": 0
+  },
+  "cloth_shade": {
+   "color": "#2f6e69",
+   "roughness": 0.88,
+   "metalness": 0
+  },
+  "trim": {
+   "color": "#f6dfb8",
+   "roughness": 0.74,
+   "metalness": 0
+  },
+  "shirt": {
+   "color": "#fff4d7",
+   "roughness": 0.84,
+   "metalness": 0
+  },
+  "pants": {
+   "color": "#3a4b64",
+   "roughness": 0.86,
+   "metalness": 0
+  },
+  "shoe": {
+   "color": "#fff6de",
+   "roughness": 0.72,
+   "metalness": 0
+  },
+  "sole": {
+   "color": "#e9d9bb",
+   "roughness": 0.8,
+   "metalness": 0
+  },
+  "frame": {
+   "color": "#263748",
+   "roughness": 0.42,
+   "metalness": 0
+  },
+  "metal": {
+   "color": "#efbd62",
+   "roughness": 0.36,
+   "metalness": 0.25
+  },
+  "acc": {
+   "color": "#f2efe6",
+   "roughness": 0.5,
+   "metalness": 0
+  },
+  "acc_soft": {
+   "color": "#46526b",
+   "roughness": 0.8,
+   "metalness": 0
+  }
+ },
+ "palettes": {
+  "skin": {
+   "porcelain": "#ffe6c8",
+   "peach": "#ffdcb4",
+   "honey": "#f2bd8a",
+   "caramel": "#cf9264",
+   "cocoa": "#94603f"
+  },
+  "hair": {
+   "ink": "#5d5564",
+   "auburn": "#c96549",
+   "chestnut": "#8b583f",
+   "honey": "#dfa55a",
+   "mist": "#b7b2bd",
+   "pine": "#4d6b70"
+  },
+  "cloth": {
+   "teal": {
+    "cloth": "#3f8c85",
+    "cloth_shade": "#2f6e69",
+    "trim": "#f6dfb8"
+   },
+   "apricot": {
+    "cloth": "#e88f4d",
+    "cloth_shade": "#c56f38",
+    "trim": "#f8c283"
+   },
+   "iris": {
+    "cloth": "#6173c6",
+    "cloth_shade": "#4a59a4",
+    "trim": "#f6dfb8"
+   },
+   "rose": {
+    "cloth": "#d8737a",
+    "cloth_shade": "#b3555f",
+    "trim": "#ffe3cf"
+   },
+   "moss": {
+    "cloth": "#86985a",
+    "cloth_shade": "#687843",
+    "trim": "#f3e3b0"
+   },
+   "cream": {
+    "cloth": "#efdfc0",
+    "cloth_shade": "#d0b78e",
+    "trim": "#a8694a"
+   }
+  },
+  "pants": {
+   "navy": "#3a4b64",
+   "umber": "#6d5348",
+   "slate": "#5e6b78",
+   "plum": "#55465f"
+  }
+ },
+ "accessories": {
+  "glasses": [
+   "glasses_square",
+   "glasses_round"
+  ],
+  "headwear": [
+   "headphones"
+  ],
+  "ear": [
+   "earrings"
+  ],
+  "chest": [
+   "lanyard",
+   "badge_leader"
+  ]
+ },
+ "looks": {
+  "studio_01": {
+   "hair": "hair_sidepart",
+   "torso": "torso_cardigan",
+   "forearm": "forearm_ribcuff",
+   "accessories": [
+    "glasses_square"
+   ],
+   "palette": {
+    "skin": "peach",
+    "hair": "ink",
+    "cloth": "teal",
+    "pants": "navy"
+   }
+  },
+  "studio_02": {
+   "hair": "hair_bob",
+   "torso": "torso_workjacket",
+   "forearm": "forearm_buttoncuff",
+   "accessories": [],
+   "palette": {
+    "skin": "peach",
+    "hair": "auburn",
+    "cloth": "apricot",
+    "pants": "navy"
+   }
+  },
+  "studio_03": {
+   "hair": "hair_bun",
+   "torso": "torso_hoodie",
+   "forearm": "forearm_ribcuff",
+   "accessories": [],
+   "palette": {
+    "skin": "peach",
+    "hair": "ink",
+    "cloth": "iris",
+    "pants": "navy"
+   }
+  },
+  "mix_04": {
+   "hair": "hair_quiff",
+   "torso": "torso_hoodie",
+   "forearm": "forearm_ribcuff",
+   "accessories": [
+    "headphones"
+   ],
+   "palette": {
+    "skin": "caramel",
+    "hair": "chestnut",
+    "cloth": "moss",
+    "pants": "umber"
+   }
+  },
+  "mix_05": {
+   "hair": "hair_ponytail",
+   "torso": "torso_cardigan",
+   "forearm": "forearm_rolled",
+   "accessories": [
+    "glasses_round",
+    "earrings"
+   ],
+   "palette": {
+    "skin": "honey",
+    "hair": "honey",
+    "cloth": "rose",
+    "pants": "plum"
+   }
+  },
+  "mix_06": {
+   "hair": "hair_sidepart",
+   "torso": "torso_workjacket",
+   "forearm": "forearm_rolled",
+   "accessories": [
+    "lanyard"
+   ],
+   "palette": {
+    "skin": "cocoa",
+    "hair": "pine",
+    "cloth": "cream",
+    "pants": "slate"
+   },
+   "head": "head_soft"
+  }
+ },
+ "expressions": {
+  "neutral": {
+   "eye": "eye_open",
+   "eyeScaleY": 1,
+   "browY": 0,
+   "browRot": 0,
+   "mouth": "mouth_smile"
+  },
+  "hello": {
+   "eye": "eye_open",
+   "eyeScaleY": 1.04,
+   "browY": 0.014,
+   "browRot": 0.06,
+   "mouth": "mouth_grin"
+  },
+  "joy": {
+   "eye": "eye_happy",
+   "eyeScaleY": 1,
+   "browY": 0.018,
+   "browRot": 0.08,
+   "mouth": "mouth_grin"
+  },
+  "focus": {
+   "eye": "eye_open",
+   "eyeScaleY": 0.88,
+   "browY": -0.005,
+   "browRot": -0.12,
+   "mouth": "mouth_smile"
+  },
+  "think": {
+   "eye": "eye_open",
+   "eyeScaleY": 0.8,
+   "browY": -0.004,
+   "browRot": -0.16,
+   "mouth": "mouth_ponder"
+  },
+  "worried": {
+   "eye": "eye_open",
+   "eyeScaleY": 0.72,
+   "browY": 0.01,
+   "browRot": 0.3,
+   "mouth": "mouth_pout"
+  },
+  "sleep": {
+   "eye": "eye_closed",
+   "eyeScaleY": 1,
+   "browY": -0.004,
+   "browRot": 0.05,
+   "mouth": "mouth_surprise"
+  },
+  "blink": {
+   "eye": "eye_closed",
+   "eyeScaleY": 1,
+   "browY": 0,
+   "browRot": 0,
+   "mouth": "mouth_smile"
+  }
+ },
+ "poses": {
+  "typing": {
+   "face": "focus",
+   "legScale": 1.0,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.63,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.734,
+      -0.058
+     ],
+     "quaternion": [
+      0.026,
+      0.0,
+      0.0,
+      0.99966
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      0.03993,
+      -0.05493,
+      -0.0022,
+      0.99769
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.08359,
+      -0.02178
+     ],
+     "quaternion": [
+      0.80364,
+      0.0,
+      0.11062,
+      0.58475
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.29478,
+      0.99128,
+      0.25266
+     ],
+     "quaternion": [
+      0.71724,
+      0.0,
+      -0.37889,
+      0.58481
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.1667,
+      0.89996,
+      0.4951
+     ],
+     "quaternion": [
+      0.70651,
+      -0.0212,
+      0.02122,
+      0.70707
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.23697,
+      0.0,
+      0.0,
+      0.97152
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.22554,
+      0.97423
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      -0.04482,
+      -0.03983,
+      0.74616
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.08359,
+      -0.02178
+     ],
+     "quaternion": [
+      0.80364,
+      0.0,
+      -0.11062,
+      0.58475
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.29478,
+      0.99128,
+      0.25266
+     ],
+     "quaternion": [
+      0.71724,
+      0.0,
+      0.37889,
+      0.58481
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.1667,
+      0.89996,
+      0.4951
+     ],
+     "quaternion": [
+      0.70651,
+      0.0212,
+      -0.02122,
+      0.70707
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.23697,
+      0.0,
+      0.0,
+      0.97152
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.22554,
+      0.97423
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      0.04482,
+      0.03983,
+      0.74616
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "wave": {
+   "face": "hello",
+   "legScale": 1.0,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0188,
+      0.63,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.047,
+      0.746,
+      -0.058
+     ],
+     "quaternion": [
+      -0.0105,
+      -0.0002,
+      -0.0188,
+      0.99977
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      -0.02174,
+      0.05428,
+      -0.03354,
+      0.99773
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.19662,
+      1.10671,
+      -0.04757
+     ],
+     "quaternion": [
+      -0.10498,
+      0.0,
+      0.93669,
+      0.33406
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.37936,
+      0.87988,
+      -0.06805
+     ],
+     "quaternion": [
+      0.63095,
+      0.0,
+      -0.53049,
+      0.56611
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.20578,
+      0.77612,
+      0.1384
+     ],
+     "quaternion": [
+      0.88413,
+      -0.06643,
+      0.03465,
+      0.46119
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.20161,
+      0.0,
+      0.0,
+      0.97947
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.2377,
+      0.97134
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      -0.04482,
+      -0.03983,
+      0.74616
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.31701,
+      1.08739,
+      -0.04717
+     ],
+     "quaternion": [
+      0.2059,
+      0.0,
+      -0.60047,
+      0.77268
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.58797,
+      1.14407,
+      0.04574
+     ],
+     "quaternion": [
+      0.25124,
+      0.0,
+      0.03791,
+      0.96718
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.56678,
+      1.39575,
+      0.1862
+     ],
+     "quaternion": [
+      0.03489,
+      0.00262,
+      -0.07488,
+      0.99658
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.02175,
+      0.0,
+      0.0,
+      0.99976
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.29791,
+      0.95459
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      0.04482,
+      0.03983,
+      0.74616
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "sit_idle": {
+   "face": "neutral",
+   "legScale": 1.0,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.63,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.734,
+      -0.058
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.085,
+      -0.04
+     ],
+     "quaternion": [
+      -0.03286,
+      0.0,
+      0.95661,
+      0.2895
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.41873,
+      0.84194,
+      -0.04556
+     ],
+     "quaternion": [
+      0.51219,
+      0.0,
+      -0.59292,
+      0.62138
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.20578,
+      0.77612,
+      0.1384
+     ],
+     "quaternion": [
+      0.88413,
+      -0.06643,
+      0.03465,
+      0.46119
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.20161,
+      0.0,
+      0.0,
+      0.97947
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.2377,
+      0.97134
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      -0.04482,
+      -0.03983,
+      0.74616
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.085,
+      -0.04
+     ],
+     "quaternion": [
+      -0.03286,
+      0.0,
+      -0.95661,
+      0.2895
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.41873,
+      0.84194,
+      -0.04556
+     ],
+     "quaternion": [
+      0.51219,
+      0.0,
+      0.59292,
+      0.62138
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.20578,
+      0.77612,
+      0.1384
+     ],
+     "quaternion": [
+      0.88413,
+      0.06643,
+      -0.03465,
+      0.46119
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.20161,
+      0.0,
+      0.0,
+      0.97947
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.2377,
+      0.97134
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      0.04482,
+      0.03983,
+      0.74616
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "celebrate": {
+   "face": "joy",
+   "legScale": 1.0,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.63,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.755,
+      -0.058
+     ],
+     "quaternion": [
+      -0.029,
+      0.0,
+      0.0,
+      0.99958
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      -0.05563,
+      0.01803,
+      -0.03603,
+      0.99764
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.10645,
+      -0.06038
+     ],
+     "quaternion": [
+      0.15259,
+      0.0,
+      0.53376,
+      0.83176
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.51627,
+      1.21848,
+      0.01375
+     ],
+     "quaternion": [
+      0.21001,
+      0.0,
+      0.07727,
+      0.97464
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.5598,
+      1.47853,
+      0.13205
+     ],
+     "quaternion": [
+      -0.11362,
+      0.01601,
+      0.13862,
+      0.98368
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.51735,
+      0.0,
+      0.0,
+      0.85577
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.12219,
+      0.99251
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      -0.04482,
+      -0.03983,
+      0.74616
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.10645,
+      -0.06038
+     ],
+     "quaternion": [
+      0.17136,
+      0.0,
+      -0.46971,
+      0.86603
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.49456,
+      1.25246,
+      0.02629
+     ],
+     "quaternion": [
+      0.21064,
+      0.0,
+      -0.11629,
+      0.97062
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.5598,
+      1.508,
+      0.14446
+     ],
+     "quaternion": [
+      -0.089,
+      -0.01254,
+      -0.13898,
+      0.98621
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.51735,
+      0.0,
+      0.0,
+      0.85577
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.12219,
+      0.99251
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.66306,
+      0.04482,
+      0.03983,
+      0.74616
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.255,
+      0.0
+     ],
+     "quaternion": [
+      0.66426,
+      0.0,
+      0.0,
+      0.7475
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.515,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "stand": {
+   "face": "neutral",
+   "legScale": 0.7,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.624,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.728,
+      -0.058
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.079,
+      -0.04
+     ],
+     "quaternion": [
+      -0.46757,
+      0.0,
+      0.83649,
+      0.28576
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.3966,
+      0.83469,
+      -0.11803
+     ],
+     "quaternion": [
+      0.8978,
+      0.0,
+      -0.35788,
+      0.25667
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.3435,
+      0.58377,
+      0.01516
+     ],
+     "quaternion": [
+      0.85112,
+      0.01145,
+      0.52295,
+      0.04464
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.32049,
+      0.0,
+      0.0,
+      0.94725
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.19622,
+      0.98056
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      -0.025,
+      0.0,
+      0.99969
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.079,
+      -0.04
+     ],
+     "quaternion": [
+      -0.46757,
+      0.0,
+      -0.83649,
+      0.28576
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.3966,
+      0.83469,
+      -0.11803
+     ],
+     "quaternion": [
+      0.8978,
+      0.0,
+      0.35788,
+      0.25667
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.3435,
+      0.58377,
+      0.01516
+     ],
+     "quaternion": [
+      0.85112,
+      -0.01145,
+      -0.52295,
+      0.04464
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.32049,
+      0.0,
+      0.0,
+      0.94725
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.19622,
+      0.98056
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      0.025,
+      0.0,
+      0.99969
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "stand_wave": {
+   "face": "hello",
+   "legScale": 0.7,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.624,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.728,
+      -0.058
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      -0.0014,
+      0.03996,
+      -0.03496,
+      0.99859
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.079,
+      -0.04
+     ],
+     "quaternion": [
+      -0.46757,
+      0.0,
+      0.83649,
+      0.28576
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.3966,
+      0.83469,
+      -0.11803
+     ],
+     "quaternion": [
+      0.8978,
+      0.0,
+      -0.35788,
+      0.25667
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.3435,
+      0.58377,
+      0.01516
+     ],
+     "quaternion": [
+      0.85112,
+      0.01145,
+      0.52295,
+      0.04464
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.32049,
+      0.0,
+      0.0,
+      0.94725
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.19622,
+      0.98056
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      -0.025,
+      0.0,
+      0.99969
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.079,
+      -0.04
+     ],
+     "quaternion": [
+      0.14757,
+      0.0,
+      -0.62057,
+      0.77014
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.53611,
+      1.13338,
+      0.02637
+     ],
+     "quaternion": [
+      0.23123,
+      0.0,
+      -0.05463,
+      0.97136
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.56678,
+      1.38975,
+      0.1562
+     ],
+     "quaternion": [
+      0.03489,
+      0.00262,
+      -0.07488,
+      0.99658
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.02175,
+      0.0,
+      0.0,
+      0.99976
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.29791,
+      0.95459
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      0.025,
+      0.0,
+      0.99969
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    }
+   }
+  },
+  "walk_contact": {
+   "face": "neutral",
+   "legScale": 0.7,
+   "joints": {
+    "pelvis": {
+     "position": [
+      0.0,
+      0.58984,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      0.0,
+      0.69384,
+      -0.058
+     ],
+     "quaternion": [
+      0.025,
+      0.0,
+      0.0,
+      0.99969
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.257,
+      1.0435,
+      -0.02248
+     ],
+     "quaternion": [
+      -0.71548,
+      0.0,
+      0.50661,
+      0.48109
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.39933,
+      0.88666,
+      -0.2235
+     ],
+     "quaternion": [
+      0.41877,
+      0.0,
+      -0.90175,
+      0.10711
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.3435,
+      0.60429,
+      -0.19757
+     ],
+     "quaternion": [
+      0.84973,
+      0.02452,
+      0.5225,
+      0.0659
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.35461,
+      0.0,
+      0.0,
+      0.93501
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.18395,
+      0.98294
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      -0.24735,
+      -0.01938,
+      -0.00495,
+      0.96872
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.05996,
+      0.0,
+      0.0,
+      0.9982
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      0.11375,
+      0.0,
+      0.0,
+      0.99351
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.257,
+      1.0435,
+      -0.02248
+     ],
+     "quaternion": [
+      0.02511,
+      0.0,
+      -0.96096,
+      0.27556
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.41164,
+      0.79584,
+      -0.01844
+     ],
+     "quaternion": [
+      0.87072,
+      0.0,
+      0.30657,
+      0.38453
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.3435,
+      0.59231,
+      0.17508
+     ],
+     "quaternion": [
+      0.79991,
+      -0.16548,
+      -0.49621,
+      0.29417
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.35461,
+      0.0,
+      0.0,
+      0.93501
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.18395,
+      0.98294
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.24735,
+      0.01938,
+      -0.00495,
+      0.96872
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.05996,
+      0.0,
+      0.0,
+      0.9982
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      -0.18493,
+      0.0,
+      0.0,
+      0.98275
+     ]
+    }
+   }
+  },
+  "walk_pass": {
+   "face": "neutral",
+   "legScale": 0.7,
+   "joints": {
+    "pelvis": {
+     "position": [
+      -0.0032,
+      0.63043,
+      -0.045
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "spine": {
+     "position": [
+      -0.008,
+      0.73443,
+      -0.058
+     ],
+     "quaternion": [
+      0.025,
+      -8e-05,
+      0.0032,
+      0.99968
+     ]
+    },
+    "neck": {
+     "position": [
+      0.0,
+      0.469,
+      0.026
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "head": {
+     "position": [
+      0.0,
+      0.296,
+      0.0
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    },
+    "shoulder_L": {
+     "position": [
+      -0.26724,
+      1.08244,
+      -0.02256
+     ],
+     "quaternion": [
+      -0.56464,
+      0.0,
+      0.75821,
+      0.32604
+     ]
+    },
+    "elbow_L": {
+     "position": [
+      -0.41161,
+      0.85252,
+      -0.13007
+     ],
+     "quaternion": [
+      0.85698,
+      0.0,
+      -0.44049,
+      0.26751
+     ]
+    },
+    "wrist_L": {
+     "position": [
+      -0.3435,
+      0.60488,
+      0.00243
+     ],
+     "quaternion": [
+      0.84973,
+      0.02452,
+      0.5225,
+      0.0659
+     ]
+    },
+    "fingers_L": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.35461,
+      0.0,
+      0.0,
+      0.93501
+     ]
+    },
+    "thumb_L": {
+     "position": [
+      0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      -0.18395,
+      0.98294
+     ]
+    },
+    "hip_L": {
+     "position": [
+      -0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      -0.02,
+      0.0,
+      0.9998
+     ]
+    },
+    "knee_L": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.05996,
+      0.0,
+      0.0,
+      0.9982
+     ]
+    },
+    "ankle_L": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      -0.03599,
+      0.0,
+      0.0,
+      0.99935
+     ]
+    },
+    "shoulder_R": {
+     "position": [
+      0.24675,
+      1.08572,
+      -0.0224
+     ],
+     "quaternion": [
+      -0.53326,
+      0.0,
+      -0.77803,
+      0.33212
+     ]
+    },
+    "elbow_R": {
+     "position": [
+      0.39765,
+      0.85814,
+      -0.12583
+     ],
+     "quaternion": [
+      0.89232,
+      0.0,
+      0.37672,
+      0.24868
+     ]
+    },
+    "wrist_R": {
+     "position": [
+      0.3435,
+      0.60488,
+      0.00243
+     ],
+     "quaternion": [
+      0.84973,
+      -0.02452,
+      -0.5225,
+      0.0659
+     ]
+    },
+    "fingers_R": {
+     "position": [
+      0.0,
+      0.08,
+      0.0
+     ],
+     "quaternion": [
+      0.35461,
+      0.0,
+      0.0,
+      0.93501
+     ]
+    },
+    "thumb_R": {
+     "position": [
+      -0.04,
+      0.03,
+      0.006
+     ],
+     "quaternion": [
+      0.0,
+      0.0,
+      0.18395,
+      0.98294
+     ]
+    },
+    "hip_R": {
+     "position": [
+      0.108,
+      0.0,
+      0.01
+     ],
+     "quaternion": [
+      0.0,
+      0.02,
+      0.0,
+      0.9998
+     ]
+    },
+    "knee_R": {
+     "position": [
+      0.0,
+      -0.1785,
+      0.0
+     ],
+     "quaternion": [
+      0.35227,
+      0.0,
+      0.0,
+      0.9359
+     ]
+    },
+    "ankle_R": {
+     "position": [
+      0.0,
+      -0.3605,
+      0.0
+     ],
+     "quaternion": [
+      -0.21432,
+      0.0,
+      0.0,
+      0.97676
+     ]
+    }
+   }
+  }
+ }
+}

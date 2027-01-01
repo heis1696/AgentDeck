@@ -143,13 +143,26 @@ async function smoke() {
   await click(control())
   assert.deepEqual(toggles, [true])
   assert.equal(find('.edge-scroll'), null, 'expand waits for the snapshot')
-  await publish({ expanded: true })
+  await publish({ expanded: true, runningAgents: [
+    { key: 1, name: '疾风', phase: 'tool', contextRatio: 0.62 },
+    { key: 2, name: 'claude', phase: 'waiting_permission', contextRatio: null }
+  ] })
+  assert.match(find('.edge-agents').textContent, /疾风.*执行工具中.*上下文 62%/)
+  assert.match(find('.edge-agents').textContent, /claude.*等待权限审批.*上下文 —/)
+  assert.equal(find('.edge-context').value, 0.62)
+  assert.equal(host.querySelectorAll('.edge-context').length, 1)
   assert.equal(label(), old.title)
   assert.equal(button('无效授权'), undefined)
   assertNoInputs()
   await publish({ featuredKey: plan.key })
   assert.equal(label(), plan.title)
   assert.equal(find('[data-plan-version]').textContent.trim(), '版本 v2')
+  await publish({ runningAgents: [{ key: 1, name: '疾风', phase: 'tool', action: 'edit', contextRatio: 0.62 }] })
+  assert.match(find('.edge-agents').textContent, /疾风.*执行.*正在编辑文件/)
+  await publish({ runningAgents: [{ key: 1, name: '疾风', phase: 'streaming', contextRatio: 1.05 }] })
+  assert.match(find('.edge-agents').textContent, /正在生成回复.*上下文 105%/)
+  assert.equal(find('.edge-context').value, 1)
+  assert.equal(label(), plan.title, 'runtime updates preserve the approval card')
   await act(async () => find('.edge-card').dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true })))
   await publish({ featuredKey: provider.key })
   assert.equal(label(), plan.title, 'pointing at a card keeps it stable')
@@ -228,6 +241,8 @@ async function smoke() {
   assert.equal(toggles.at(-1), false)
   assert.ok(find('.edge-scroll'))
   await publish({ expanded: false })
+  assert.ok(find('.edge-agents') === null)
+  assert.match(find('.edge-running').textContent, /运行 4/)
   assert.deepEqual(seen, [])
   await publish({ expanded: true, pending: [], featuredKey: failure.key })
   await click(button('标为已读'))
@@ -239,6 +254,15 @@ async function smoke() {
   await act(async () => dispatch({ ...snapshot, revision: snapshot.revision - 1, running: 99, failures: [failure] }))
   assert.equal(find('.edge-dot'), null)
   assert.match(find('.edge-running').textContent, /运行 4/)
+
+  const compactPlan = { ...plan, title: '计划审批', detailsInMain: true,
+    request: { ...plan.request, toolName: '计划审批', reason: '', options: [] } }
+  await publish({ pending: [compactPlan], featuredKey: compactPlan.key })
+  await choose(compactPlan.title)
+  assert.match(host.textContent, /在主窗查看详情并处理/)
+  assert.equal(button('批准计划'), undefined)
+  await click(button('在主窗打开 ↗'))
+  assert.equal(opened.at(-1), compactPlan.taskId)
 
   const good = account('good', 18)
   await broadcastQuota([account('error', 1, { status: 'error' }), account('expired', 2, { expiresAt: now }),
@@ -265,7 +289,7 @@ async function smoke() {
 
 try {
   await smoke()
-  console.log('PASS edge bar startup, snapshot ordering, compact approvals, cross-window invalidation, unread failures and quota')
+  console.log('PASS edge HUD running count, live actions, context occupancy, approvals, main-window handoff, unread failures and quota')
 } catch (error) {
   console.error(error)
   process.exitCode = 1

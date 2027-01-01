@@ -675,6 +675,12 @@ const api: AgentDeckApi = {
   },
   attention: {
     snapshot: () => invoke('attention:snapshot'),
+    setVisible: (visible) => invoke('attention:set-visible', visible),
+    onVisibility: (cb) => {
+      const handler = (_event: Electron.IpcRendererEvent, visible: boolean) => cb(visible)
+      ipcRenderer.on('attention:visibility', handler)
+      return () => ipcRenderer.removeListener('attention:visibility', handler)
+    },
     setExpanded: (expanded) => invoke('attention:set-expanded', expanded),
     openTask: (taskId) => invoke('attention:open-task', taskId),
     markSeen: (key) => invoke('attention:mark-seen', key),

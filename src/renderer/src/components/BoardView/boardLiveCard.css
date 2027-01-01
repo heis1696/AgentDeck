@@ -1,0 +1,181 @@
+/* ============================================================
+   看板运行中卡片实时信息条（局部样式）：
+   全量引用 tokens.css 设计令牌，零硬编码色值，零非令牌 px 字号，
+   自动适配明暗模式及五套界面皮肤。
+   ============================================================ */
+
+.board-card:has(.board-live-strip) .board-card-tags {
+  margin-bottom: var(--space-2);
+}
+
+.board-live-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-bottom: var(--space-2);
+  padding: 5px var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-inset) 70%, transparent);
+}
+
+.board-live-strip.is-live {
+  border-color: color-mix(in srgb, var(--status-running) 24%, var(--border-subtle));
+}
+
+.board-live-strip.is-wait {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+}
+
+.board-live-strip.is-suspended {
+  border-color: color-mix(in srgb, var(--status-suspended) 30%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-suspended-bg) 35%, var(--bg-inset));
+}
+
+.board-live-strip.is-quiet {
+  border-color: color-mix(in srgb, var(--status-queued) 32%, var(--border-subtle));
+}
+
+.board-live-strip.is-stalled {
+  border-color: color-mix(in srgb, var(--status-failed) 34%, var(--border-subtle));
+}
+
+.board-live-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.board-live-strip .board-live-agent {
+  flex: 0 1 auto;
+  max-width: 108px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-live-strip .board-live-agent.is-fallback {
+  color: var(--text-dim);
+  font-weight: var(--weight-medium);
+}
+
+.board-live-action {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-live-action.is-live {
+  color: var(--status-running-fg);
+}
+
+.board-live-action.is-wait {
+  color: var(--accent);
+}
+
+.board-live-action.is-suspended {
+  color: var(--status-suspended-fg);
+}
+
+.board-live-action.is-quiet {
+  color: var(--status-queued-fg);
+}
+
+.board-live-action.is-stalled {
+  color: var(--status-failed-fg);
+}
+
+.board-live-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.board-live-subtasks {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-live-context {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.board-live-context.is-normal {
+  color: var(--status-running-fg);
+}
+
+.board-live-context.is-warn {
+  color: var(--status-queued-fg);
+}
+
+.board-live-context.is-critical {
+  color: var(--status-failed-fg);
+}
+
+.board-live-context.is-unbounded {
+  color: var(--text-dim);
+  font-weight: var(--weight-medium);
+}
+
+.board-live-meter {
+  height: 4px;
+  width: 100%;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--border-strong) 75%, var(--bg-inset));
+  overflow: hidden;
+}
+
+.board-live-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width var(--duration-base) var(--ease-in-out);
+}
+
+.board-live-meter-fill.is-normal {
+  background: var(--status-running);
+}
+
+.board-live-meter-fill.is-warn {
+  background: var(--status-queued);
+}
+
+.board-live-meter-fill.is-critical {
+  background: var(--status-failed);
+}
+
+html[data-effects='calm'] .board-live-meter-fill {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-live-meter-fill {
+    transition: none;
+  }
+}

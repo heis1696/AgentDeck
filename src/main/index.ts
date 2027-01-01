@@ -479,8 +479,6 @@ const initMain = async (): Promise<void> => {
     quotaWidget?.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
     attention?.applyTheme(resolveWindowTheme(settings?.theme), settings?.skin)
   })
-  // 订阅配额小窗：settings 就绪后、托盘/IPC 注册之前初始化——托盘菜单与 quota-widget:* IPC 都要用
-  //（全局快捷键占用时降级为不注册；窗口建在首次 open，主题/导航经回调注入）
   quotaWidget = createElectronQuotaWidget({
     storageDir: app.getPath('userData'),
     iconPath: path.join(__dirname, '../../build/icon.png'),
@@ -493,6 +491,7 @@ const initMain = async (): Promise<void> => {
     resolveTarget: () => widgetTarget(resolveRendererHtml()),
     main: () => mainWindow, focusMain: focusMainWindow,
     toggleQuota: () => quotaWidget?.toggle(),
+    agentName: (agentId) => agents.find((agent) => agent.id === agentId)?.name,
     pendingAll: () => runner?.pendingAllPermissions() ?? [],
     quit: () => { quitting = true; app.quit() }
   })
@@ -575,7 +574,7 @@ const initMain = async (): Promise<void> => {
       memoryApprovalUI: true, monitorManager,
       backgroundTaskStore,
       send: (channel, payload) => {
-        if (channel === 'task:permission') attention?.queue.permissionsChanged()
+        attention?.onRunnerUpdate(channel, payload)
         mainWindow?.webContents.send(channel, payload)
         if (channel === 'task:updated') {
           const task = payload as Task

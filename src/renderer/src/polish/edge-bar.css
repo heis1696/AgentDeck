@@ -100,6 +100,71 @@ html.is-edge-bar body {
 .edge-quota .tier2 { color: var(--status-queued); }
 .edge-quota .tier3, .edge-failure { color: var(--status-failed); }
 
+.edge-agents {
+  flex-shrink: 0;
+  max-height: 45%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-block-start: 1px solid var(--border);
+  background: var(--hero-card-bg);
+}
+
+.edge-agent-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  list-style: none;
+}
+
+.edge-agent {
+  display: flex;
+  align-items: start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.edge-agent-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius-md);
+  color: var(--status-running-fg);
+  background: var(--status-running-bg);
+}
+
+.edge-agent-detail { flex: 1; min-width: 0; }
+.edge-agent-head, .edge-agent-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  column-gap: var(--space-2);
+}
+
+.edge-agent-head strong { overflow-wrap: anywhere; }
+.edge-agent-head span { color: var(--status-running-fg); }
+.edge-agent-line { color: var(--text-dim); font-size: var(--text-caption); }
+.edge-context {
+  display: block;
+  width: 100%;
+  height: var(--space-1);
+  margin-block-start: var(--space-1);
+  overflow: hidden;
+  appearance: none;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.edge-context::-webkit-progress-bar { background: var(--border); }
+.edge-context::-webkit-progress-value { background: var(--accent-line-gradient); }
+
 .edge-scroll {
   min-height: 0;
   overflow: auto;

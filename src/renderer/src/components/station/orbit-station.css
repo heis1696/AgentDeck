@@ -1,0 +1,472 @@
+.stx {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+  container-type: inline-size;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.stx *,
+.stx *::before,
+.stx *::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+/* ---------- 页头 ---------- */
+.stx-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.stx-title-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.stx-title {
+  margin: 0;
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.stx-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.stx-count-num {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-medium);
+}
+
+.stx-pause {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-sm);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-label);
+  font-family: inherit;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-out), border-color var(--duration-quick) var(--ease-out), color var(--duration-quick) var(--ease-out);
+}
+
+.stx-pause:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.stx-pause.is-on {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.stx-pause:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+}
+
+/* Team tree fallback */
+.stx-root-row {
+  display: flex;
+  justify-content: center;
+  margin: 0;
+  padding: 18px 0 0;
+  list-style: none;
+}
+
+.stx-row {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  gap: var(--space-2) var(--space-3);
+  margin: 0;
+  padding: 18px 0 0;
+  list-style: none;
+}
+
+/* 母线：横贯工位行顶部的派单导管 */
+.stx-row::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  left: 6%;
+  right: 6%;
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--border-strong) 82%, transparent);
+}
+
+.stx-cell {
+  position: relative;
+  max-width: 100%;
+  display: grid;
+  justify-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  padding-top: 12px;
+}
+
+/* 垂直导管：母线 → 工位 */
+.stx-cell::before {
+  content: '';
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  width: 2px;
+  height: 13px;
+  margin-left: -1px;
+  background: color-mix(in srgb, var(--border-strong) 82%, transparent);
+}
+
+/* 执行中工位：导管上的下行数据包（transform 位移动画） */
+.stx-cell.is-flow::after {
+  content: '';
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 1px;
+  background: var(--status-running);
+  animation: stx-packet 1.1s var(--ease-in-out) infinite;
+}
+
+/* 根工位上方：站体喉管 → 根 */
+.stx-cell.is-root-cell::before {
+  height: 18px;
+  top: -18px;
+}
+
+/* 多级子单：嵌套支线（父工位下方再挂一排母线） */
+.stx-branch {
+  position: relative;
+  margin-top: var(--space-1);
+}
+
+.stx-branch::before {
+  content: '';
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  width: 2px;
+  height: 26px;
+  margin-left: -1px;
+  background: color-mix(in srgb, var(--border-strong) 82%, transparent);
+}
+
+/* ---------- 工位（整体即按钮：头像点击跳任务） ---------- */
+.stx-bay {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  width: 132px;
+  padding: var(--space-2) var(--space-2) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-out), background var(--duration-quick) var(--ease-out);
+}
+
+.stx-bay:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--bg-raised) 94%, transparent);
+}
+
+.stx-bay:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+}
+
+.stx-bay.is-root {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--leader-card-bg);
+}
+
+/* 状态色调（currentColor 供精灵 trim / 信标 / 角色） */
+.stx-bay.is-executing { color: var(--status-running); }
+.stx-bay.is-queued { color: var(--status-queued); }
+.stx-bay.is-parked { color: var(--status-queued); }
+.stx-bay.is-waiting { color: var(--status-suspended); }
+.stx-bay.is-reviewing { color: var(--type-meeting); }
+.stx-bay.is-delivered { color: var(--status-done); }
+.stx-bay.is-rejected { color: var(--status-failed); }
+.stx-bay.is-failed { color: var(--status-failed); }
+.stx-bay.is-cancelled { color: var(--status-cancelled); }
+
+/* 角色徽章（领队 / 队员 N） */
+.stx-role {
+  position: absolute;
+  top: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-raised));
+  color: var(--accent);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  max-width: 116%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stx-bay:not(.is-root) .stx-role {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--bg-hover) 88%, transparent);
+  color: var(--text-dim);
+}
+
+.stx-console {
+  display: block;
+  width: 44px;
+  height: auto;
+}
+
+.stx-console .stx-trim { fill: color-mix(in srgb, var(--text) 82%, var(--bg)); }
+.stx-console .stx-shade { fill: color-mix(in srgb, var(--text) 55%, var(--bg)); }
+.stx-console .stx-glass { fill: var(--bg-inset); }
+.stx-console .stx-screen-line { fill: var(--status-running); opacity: 0; }
+
+.stx-console.is-on .stx-screen-line {
+  animation: stx-blink 1.2s steps(2, jump-none) infinite;
+}
+
+.stx-console.is-on .stx-screen-line:nth-of-type(2) { animation-delay: -0.4s; }
+.stx-console.is-on .stx-screen-line:nth-of-type(3) { animation-delay: -0.8s; }
+
+.stx-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: var(--text-label);
+  font-weight: var(--weight-medium);
+}
+
+.stx-sub {
+  max-width: 100%;
+  min-height: 1em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.stx-chip {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+/* ---------- 页脚：成员速览 ---------- */
+.stx-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.stx-foot-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-family: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-out);
+}
+
+.stx-foot-row:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.stx-foot-row:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+}
+
+.stx-foot-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.stx-foot-row.is-executing { color: var(--status-running); }
+.stx-foot-row.is-queued, .stx-foot-row.is-parked { color: var(--status-queued); }
+.stx-foot-row.is-waiting { color: var(--status-suspended); }
+.stx-foot-row.is-reviewing { color: var(--type-meeting); }
+.stx-foot-row.is-delivered { color: var(--status-done); }
+.stx-foot-row.is-rejected, .stx-foot-row.is-failed { color: var(--status-failed); }
+.stx-foot-row.is-cancelled { color: var(--status-cancelled); }
+
+.stx-foot-name {
+  flex: 0 0 auto;
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.stx-foot-state {
+  flex: 0 0 auto;
+  color: inherit;
+}
+
+.stx-foot-sub {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
+.stx-foot-go {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
+
+.stx.is-paused .stx-foot-go,
+.stx.is-hidden .stx-foot-go {
+  color: var(--text-faint);
+}
+
+/* ---------- 冻结（暂停 / 页签隐藏）：动画全停，无 JS 负载 ---------- */
+.stx.is-paused *,
+.stx.is-paused *::before,
+.stx.is-paused *::after,
+.stx.is-hidden *,
+.stx.is-hidden *::before,
+.stx.is-hidden *::after {
+  animation-play-state: paused !important;
+}
+
+/* ---------- 关键帧（仅 transform / opacity） ---------- */
+
+
+@keyframes stx-blink {
+  50% { opacity: 0.15; }
+}
+
+
+
+
+@keyframes stx-packet {
+  0% { transform: translateY(0); opacity: 1; }
+  85% { transform: translateY(11px); opacity: 1; }
+  100% { transform: translateY(12px); opacity: 0; }
+}
+
+/* ---------- 降级动效 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .stx,
+  .stx *,
+  .stx *::before,
+  .stx *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ---------- 窄容器降级 ---------- */
+@container (max-width: 560px) {
+  .stx-bay {
+    width: 112px;
+  }
+
+
+
+  .stx-console {
+    width: 38px;
+  }
+
+
+}
+
+@container (max-width: 380px) {
+  .stx {
+    padding: var(--space-2);
+  }
+
+  .stx-bay {
+    width: 96px;
+    padding: var(--space-2) var(--space-1);
+  }
+
+
+
+  .stx-console {
+    width: 32px;
+  }
+
+
+
+  .stx-sub {
+    display: none;
+  }
+
+  .stx-foot-name {
+    max-width: 12em;
+  }
+}

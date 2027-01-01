@@ -1,0 +1,69 @@
+.office-stage {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  width: 100%;
+  aspect-ratio: 1.52;
+  max-height: 57vh;
+  border-radius: var(--radius-md);
+  background: radial-gradient(ellipse at 32% 12%, color-mix(in srgb, var(--status-queued) 14%, var(--bg-raised)), transparent 78%),
+    linear-gradient(165deg, var(--bg-inset), color-mix(in srgb, var(--accent) 19%, var(--bg-raised)));
+}
+.office canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+.office canvas:active { cursor: grabbing; }
+.office-loading { position: absolute; inset: 48% 0 auto; text-align: center; }
+.office canvas:not([data-ready]) ~ button { visibility: hidden; }
+.office-label {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg-raised) 95%, transparent);
+  box-shadow: var(--card-shadow);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-micro);
+  padding: 2px var(--space-2);
+  align-items: center;
+  gap: var(--space-1);
+  cursor: pointer;
+}
+.office-label:not([hidden]) { display: flex; }
+.office-label span { max-width: 7em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.office-label:hover, .office-label:focus-visible { z-index: 2; border-color: var(--accent); }
+.office-label i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.office-label.is-executing i { background: var(--status-running); }
+.office-label.is-queued i, .office-label.is-parked i { background: var(--status-queued); }
+.office-label.is-waiting i { background: var(--status-suspended); }
+.office-label.is-delivered i { background: var(--status-done); }
+.office-label.is-failed i, .office-label.is-rejected i { background: var(--status-failed); }
+.office-label.is-cancelled i { background: var(--status-cancelled); }
+.office-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-top: var(--space-2); }
+.office-actions button {
+  display: inline-flex;
+  gap: var(--space-1);
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--bg-raised);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-sm);
+  font: inherit;
+  cursor: pointer;
+}
+.office-actions button:hover { background: var(--bg-hover); }
+.office-actions button:disabled { opacity: .45; cursor: default; }
+.office-actions svg { width: 15px; height: 15px; }
+.office-flip { transform: scaleX(-1); }
+.office-hint { margin: auto; color: var(--text-dim); }
+@container (max-width: 560px) {
+  .office-actions .office-hint { display: none; }
+  .office-label span { max-width: 4em; }
+  .office-actions button { padding-inline: var(--space-1); }
+}
+@container (max-width: 380px) {
+  .office-stage { aspect-ratio: 1.15; }
+  .office-label { padding: 1px 4px; }
+  .office-label span { max-width: 3em; }
+}

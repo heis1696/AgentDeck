@@ -30,6 +30,8 @@ import { BoardAdvFilters } from './boardAdvFilters'
 import { BoardColumns } from './boardColumns'
 import { BoardPinnedStrip } from './boardPinnedStrip'
 import { BoardEmptyBanner } from './boardEmptyBanner'
+import { BoardRunningLive } from './boardLiveCard'
+import { sanitizeRunningBadgeDetail } from './boardLiveModel'
 
 export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: (id: string) => void; onCreate?: () => void }) {
   const { meetings, error: meetingsError, refresh: refreshMeetings } = useMeetings()
@@ -75,6 +77,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const meeting = navigationOnly ? meetingByRootId.get(task.id) : undefined
     const parked = !navigationOnly && isParkedQueued(task)
     const suspended = !navigationOnly && isSuspendedRunning(task)
+    const isLiveCard = !navigationOnly && task.status === 'running'
     const isPinned = !!issue?.pinned
     const kind = cardKindOf(entry)
     const statusKey = nodeStatus(node)
@@ -150,16 +153,27 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           {task.investigation && <span className="badge badge-meta" title="共享工作区只读调查，不改文件">只读调查</span>}
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked"><Pause size={10} aria-hidden="true" /> {PARKED_QUEUED_LABEL}</span>}
-          {!meeting && task.status === 'running' && <RunningBadge task={task} suspended={suspended} now={now} />}
-          {workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
+          {isLiveCard && <RunningBadge task={task} suspended={suspended} now={now} />}
+          {!isLiveCard && workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
           {!navigationOnly && pending.length > 0 && <span className="badge badge-parked" title={pending.join('、')}>待合入 {pending.length}</span>}
           {!navigationOnly && applied.length > 0 && <span className="badge" title={applied.join('、')}>已应用，未提交 {applied.length}</span>}
           {!navigationOnly && manual.length > 0 && <span className="badge" title={manual.join('、')}>已人工处理 {manual.length}</span>}
           {!navigationOnly && !!task.integration?.heldBranches?.length && <span className="badge badge-meta" title="执行失败或审核退回的分支，需在 Git 任务交付中决定合入或清理">待处理分支 {task.integration.heldBranches.length}</span>}
           {issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}
         </div>
+        {isLiveCard && (
+          <BoardRunningLive
+            task={task}
+            agentId={task.agentId}
+            agentLabel={task.agentId ? agentLabelOf(task.agentId) : ''}
+            suspended={suspended}
+            now={now}
+            workerDone={done}
+            workerTotal={workers.length}
+          />
+        )}
         <div className="board-card-meta">
-          {task.agentId && <span className="board-agent-name" title={`队员：${agentLabelOf(task.agentId)}`}>{agentLabelOf(task.agentId)}</span>}
+          {!isLiveCard && task.agentId && <span className="board-agent-name" title={`队员：${agentLabelOf(task.agentId)}`}>{agentLabelOf(task.agentId)}</span>}
           <span className="badge board-backend">{task.backend}</span>
           {diffBadge(task)}
           <span className="board-elapsed" title="执行耗时">{elapsed(task, now)}</span>
@@ -332,7 +346,8 @@ function RunningBadge({ task: item, suspended, now }: { task: Task; suspended: b
     const ageText = silence.stageElapsedMs >= 1000 ? formatRuntimeAge(silence.stageElapsedMs) : ''
     const shortLabel = stageSummary?.shortLabel ?? task.runtimeStatus.label
     const stageText = ageText ? `${shortLabel} · ${ageText}` : shortLabel
-    const fullTip = `${stageSummary?.label ?? task.runtimeStatus.label}${stageSummary?.detail ? `：${stageSummary.detail}` : ''}${stageSummary?.afterReply ? '（回复已出）' : ''}`
+    const safeDetail = sanitizeRunningBadgeDetail(task.runtimeStatus.phase, stageSummary?.detail)
+    const fullTip = `${stageSummary?.label ?? task.runtimeStatus.label}${safeDetail ? `：${safeDetail}` : ''}${stageSummary?.afterReply ? '（回复已出）' : ''}`
     if (suspended) {
       return (
         <span

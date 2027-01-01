@@ -1,0 +1,103 @@
+.outfit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: 0 var(--space-3);
+  color: var(--text);
+  font-size: var(--text-label);
+}
+.outfit-bar {
+  position: sticky;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 calc(-1 * var(--space-3));
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-raised);
+}
+.outfit button,
+.outfit input { scroll-margin-block: calc(var(--control-lg) + var(--space-3)); }
+.outfit-head { top: 0; justify-content: space-between; border-bottom: 1px solid var(--border-subtle); }
+.outfit-foot { bottom: 0; justify-content: flex-end; border-top: 1px solid var(--border-subtle); }
+.outfit-head h3 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-title-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.outfit button,
+.outfit-chip span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: var(--control-sm);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-base) var(--ease-in-out), border-color var(--duration-base) var(--ease-in-out);
+}
+.outfit button:hover:not(:disabled),
+.outfit-chip input:enabled + span:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.outfit button:disabled,
+.outfit-chip input:disabled + span { opacity: .45; cursor: default; }
+.outfit button[aria-pressed='true'],
+.outfit-chip input:checked + span,
+.outfit-chip input:checked + span:hover { background: var(--accent-soft); border-color: var(--accent); }
+.outfit button.outfit-save { background: var(--cta-bg); border-color: var(--cta-border); color: var(--cta-ink); }
+.outfit button.outfit-save:hover { background: var(--cta-hover); }
+.outfit-head button { flex: none; }
+
+.outfit-group { min-width: 0; margin: 0; padding: 0; border: 0; }
+.outfit-group legend { margin-bottom: var(--space-1); padding: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.outfit-chips,
+.outfit-swatches { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.outfit-presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: var(--space-1); }
+.outfit .outfit-presets button { justify-content: flex-start; }
+.outfit-dots { display: inline-flex; flex: none; }
+.outfit-dots i {
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--swatch);
+}
+.outfit-dots i + i { margin-left: calc(-1 * var(--space-1)); }
+
+/* Inputs stay focusable for native keyboard behaviour, the sibling span is what is seen. */
+.outfit-chip,
+.outfit-swatch { position: relative; display: inline-flex; }
+.outfit-chip input,
+.outfit-swatch input { position: absolute; inset: 0; margin: 0; opacity: 0; pointer-events: none; }
+.outfit-swatch span {
+  width: var(--control-sm);
+  height: var(--control-sm);
+  border: 3px solid var(--bg-raised);
+  border-radius: var(--radius-pill);
+  background: var(--swatch);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  cursor: pointer;
+}
+.outfit-swatches { gap: var(--space-2); padding: 2px; }
+.outfit-swatch input:checked + span { box-shadow: 0 0 0 2px var(--accent); }
+.outfit-chip input:focus-visible + span,
+.outfit-swatch input:focus-visible + span {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+.outfit-hint { margin: calc(-1 * var(--space-2)) 0 0; color: var(--text-dim); font-size: var(--text-caption); }
+.outfit-notice:empty { position: absolute; }
+
+@media (prefers-reduced-motion: reduce) {
+  .outfit button,
+  .outfit-chip span { transition: none; }
+}

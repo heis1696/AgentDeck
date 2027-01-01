@@ -41,6 +41,7 @@ import {
   saveLastOpenIssueRecord,
   type LastOpenIssueRecord
 } from './components/LastIssueRestoreNotice'
+import { MissionControl } from './components/mission/MissionControl'
 import { TaskNoticeCenter } from './components/attention/TaskNoticeCenter'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
@@ -704,6 +705,7 @@ export function App() {
             {attentionCount > 0 && <span className="rail-badge" aria-hidden="true">{attentionCount > 99 ? '99+' : attentionCount}</span>}
             <span className="nav-label">看板</span>
           </button>
+          <MissionControl meetings={meetings} tasks={currentPublicList} onOpen={openTask} />
           <div className="rail-divider" aria-hidden="true" />
           <button className={view === 'workspaces' ? 'active' : ''} aria-current={view === 'workspaces' ? 'page' : undefined} onClick={() => ui.openWorkspaces()} title="工作区、开发规则与避坑记忆" aria-label="工作区"><FolderKanban size={17} aria-hidden="true" /><span className="nav-label">工作区</span></button>
           <button className={view === 'git' ? 'active' : ''} aria-current={view === 'git' ? 'page' : undefined} onClick={() => ui.openGit()} title="Git 工作台" aria-label="Git"><GitBranch size={17} aria-hidden="true" /><span className="nav-label">Git</span></button>

@@ -1,15 +1,25 @@
 import { isDeepStrictEqual } from 'node:util'
-import type { AttentionRequest, AttentionState } from '../../shared/attention'
+import type { AttentionRequest, AttentionRunningAgent, AttentionState } from '../../shared/attention'
+import { BACKEND_IDS } from '../../shared/backend-capabilities'
+import { computeContextRatio } from '../../shared/context-usage'
 import type { PublishedPermission } from '../../shared/permission-protocol'
+import { RUNTIME_STAGE_META, type TaskRuntimeStatus, type TaskRuntimeUpdate } from '../../shared/runtime-status'
 import type { Task } from '../../shared/types'
 import { MarkDirector } from './mark-director'
 
 type PendingPermission = { taskId: string; request: PublishedPermission }
-type TaskView = { title: string; running: boolean; failureOccurrence?: string }
+type TaskView = {
+  title: string
+  runId?: string
+  running?: AttentionRunningAgent
+  runtimeRevision?: number
+  failureOccurrence?: string
+}
 
 interface AttentionQueueOptions {
   pendingAll: () => PendingPermission[]
   onChange: (state: AttentionState) => void
+  agentName?: (agentId: string) => string | undefined
   now?: () => number
   schedule?: (callback: () => void, delayMs: number) => () => void
 }
@@ -28,6 +38,20 @@ function scheduleTimer(callback: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer)
 }
 
+function runningPhase(runtimeStatus: TaskRuntimeStatus): Pick<AttentionRunningAgent, 'phase' | 'action'> {
+  const { phase } = runtimeStatus
+  if (!Object.hasOwn(RUNTIME_STAGE_META, phase)) return { phase: undefined, action: undefined }
+  // Runtime tool details use `name · arguments`. Only fixed action categories cross IPC.
+  const name = phase === 'tool' ? runtimeStatus.detail?.split(' · ', 1)[0]?.toLowerCase() : undefined
+  if (name) {
+    if (/^(read|read_file)$/.test(name)) return { phase, action: 'read' }
+    if (/^(glob|grep|search|search_files)$/.test(name)) return { phase, action: 'search' }
+    if (/^(edit|write|edit_file|write_file|apply_patch)$/.test(name)) return { phase, action: 'edit' }
+    if (/^(bash|shell|exec_command|run_command)$/.test(name)) return { phase, action: 'command' }
+  }
+  return { phase, action: undefined }
+}
+
 export class AttentionQueue {
   private readonly tasks = new Map<string, TaskView>()
   private readonly removedBeforeReset = new Set<string>()
@@ -38,7 +62,8 @@ export class AttentionQueue {
   private readonly schedule: NonNullable<AttentionQueueOptions['schedule']>
   private permissions: PendingPermission[] = []
   private state: AttentionState = { running: 0, pending: [], failures: [] }
-  private running = 0
+  private readonly running = new Map<string, AttentionRunningAgent>()
+  private nextRunning = 0
   private nextFailure = 0
   private cancelTimer?: () => void
   private timerAt = Infinity
@@ -64,6 +89,19 @@ export class AttentionQueue {
 
   update(task: Task): void {
     if (!this.disposed && this.storeTask(task)) this.rebuild()
+  }
+
+  updateRuntime({ taskId, status, runtimeStatus }: TaskRuntimeUpdate): void {
+    const task = this.tasks.get(taskId)
+    if (this.disposed || !task?.running || status !== 'running' ||
+        (runtimeStatus.runId !== undefined && runtimeStatus.runId !== task.runId) ||
+        (runtimeStatus.revision ?? 0) < (task.runtimeRevision ?? 0)) return
+    task.runtimeRevision = runtimeStatus.revision
+    const next = runningPhase(runtimeStatus)
+    if (task.running.phase === next.phase && task.running.action === next.action) return
+    task.running = { ...task.running, ...next }
+    this.running.set(taskId, task.running)
+    this.rebuild()
   }
 
   remove(taskId: string): void {
@@ -101,12 +139,13 @@ export class AttentionQueue {
     this.removedBeforeReset.clear()
     this.questions.clear()
     this.failures.clear()
+    this.running.clear()
     this.permissions = []
     this.state = { running: 0, pending: [], failures: [] }
   }
 
   private deleteTask(taskId: string) {
-    if (this.tasks.get(taskId)?.running) this.running--
+    this.running.delete(taskId)
     this.tasks.delete(taskId)
     this.questions.delete(taskId)
     this.failures.delete(taskId)
@@ -116,11 +155,33 @@ export class AttentionQueue {
     const { id, title, pendingQuestion } = task
     this.removedBeforeReset.delete(id)
     const previous = this.tasks.get(id)
-    const running = task.status === 'running' && task.meetingTaskRole !== 'container'
-    this.running += Number(running) - Number(previous?.running ?? false)
+    const sameRun = previous?.runId === task.runId ? previous : undefined
+    let running: AttentionRunningAgent | undefined
+    let runtimeRevision = sameRun?.runtimeRevision
+    if (task.status === 'running' && task.meetingTaskRole !== 'container') {
+      const configuredName = task.agentId && this.options.agentName?.(task.agentId)?.trim()
+      const fallback = BACKEND_IDS.find(backend => backend === task.backend) ?? '助手'
+      const name = configuredName && /^[\p{L}\p{N}_ ·-]{1,40}$/u.test(configuredName) ? configuredName : fallback
+      running = {
+        key: sameRun?.running?.key ?? ++this.nextRunning,
+        name,
+        phase: sameRun?.running?.phase,
+        action: sameRun?.running?.action,
+        contextRatio: computeContextRatio(task.contextUsage)
+      }
+      const runtime = task.runtimeStatus
+      if (runtime && (runtime.runId === undefined || runtime.runId === task.runId) &&
+          (runtime.revision ?? 0) >= (runtimeRevision ?? 0)) {
+        Object.assign(running, runningPhase(runtime))
+        runtimeRevision = runtime.revision
+      }
+      this.running.set(id, running)
+    } else {
+      this.running.delete(id)
+    }
 
     let failureOccurrence = previous?.failureOccurrence
-    let changed = previous?.title !== title || previous?.running !== running
+    let changed = previous?.title !== title || !isDeepStrictEqual(previous?.running, running)
     if (task.status === 'failed') {
       // Run identity and persisted timing survive unrelated task pushes and title edits.
       const occurrence = JSON.stringify([task.runId, task.attempt ?? 0, task.startedAt, task.endedAt])
@@ -135,7 +196,7 @@ export class AttentionQueue {
     }
     const failure = this.failures.get(id)
     if (failure && failure.title !== title) this.failures.set(id, { ...failure, title })
-    this.tasks.set(id, { title, running, failureOccurrence })
+    this.tasks.set(id, { title, runId: task.runId, running, runtimeRevision, failureOccurrence })
 
     const question = pendingQuestion?.status === 'pending' ? {
       key: `question:${JSON.stringify([id, pendingQuestion.questionId])}`,
@@ -166,7 +227,8 @@ export class AttentionQueue {
     const { featuredKey, nextAt } = this.director.update(now, pending[0]?.key, new Set(pending.map(item => item.key)))
     this.wakeAt(Math.min(expiresAt, nextAt), now)
     const next: AttentionState = {
-      running: this.running, pending,
+      running: this.running.size, pending,
+      ...(this.running.size ? { runningAgents: [...this.running.values()] } : {}),
       failures: [...this.failures.values()].sort((a, b) => a.createdAt - b.createdAt),
       ...(featuredKey !== undefined ? { featuredKey } : {})
     }

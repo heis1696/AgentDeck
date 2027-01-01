@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { build } from 'esbuild'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -33,28 +33,34 @@ globalThis.fixture = {
   createEdgeWindow: ({ onChange }) => ({
     isExpanded: () => expanded, isVisible: () => opened,
     getWindow: () => opened ? bar : null,
-    toggle() { opened = !opened; expanded = false; onChange() },
+    open() { if (!opened) { opened = true; onChange() } },
+    hide() { if (opened) { opened = false; expanded = false; onChange() } },
     setExpanded(value) { expanded = value; onChange() },
-    dispose() { opened = false }
+    dispose() { opened = false; expanded = false }
   })
 }
 try {
   const outfile = path.join(temp, 'host.cjs')
   await build({
-    stdin: { contents: "export * from './src/main/index/attention'; export * from './src/main/permission-broker'", resolveDir: process.cwd() },
+    stdin: { contents: `export * from './src/main/index/attention'; export * from './src/main/permission-broker';
+      export * from './src/main/execution/runtime-push'`, resolveDir: process.cwd() },
     bundle: true, platform: 'node', format: 'cjs', outfile,
     plugins: [{ name: 'desktop', setup(b) {
       b.onResolve({ filter: /^(electron|\.\.\/edge-window)$/ }, args => ({ path: args.path, namespace: 'fake' }))
       b.onLoad({ filter: /.*/, namespace: 'fake' }, () => ({ contents: 'module.exports = globalThis.fixture' }))
     } }]
   })
-  const { createAttentionHost, PermissionBroker } = require(outfile)
-  broker = new PermissionBroker(() => host.queue.permissionsChanged(), 60_000)
-  host = createAttentionHost({
+  const { createAttentionHost, PermissionBroker, runtimePublisher, stampRuntime } = require(outfile)
+  broker = new PermissionBroker((taskId, request) => host.onRunnerUpdate('task:permission', { taskId, request }), 60_000)
+  const options = {
+    storageDir: path.join(temp, 'profile'),
     main: () => main, focusMain: () => focused++, toggleQuota: () => toggled++, quit: () => { quit = true },
-    pendingAll: () => broker.pendingAll()
-  })
-  const task = { id: 'a', title: 'private title', runId: 'r', status: 'running', createdAt: 1 }
+    pendingAll: () => broker.pendingAll(), agentName: () => '疾风'
+  }
+  const preferenceFile = path.join(options.storageDir, 'attention-hud.json')
+  host = createAttentionHost(options)
+  const task = { id: 'a', title: 'private title', agentId: 'wind', runId: 'r', status: 'running', createdAt: 1,
+    workdir: 'C:/private/repo', contextUsage: { usedTokens: 62, maxTokens: 100, model: 'private model' } }
   const question = { ...task, status: 'done', id: 'q', pendingQuestion: {
     questionId: 'q1', status: 'pending', questions: [{ question: 'private question', options: [] }], createdAt: 2
   } }
@@ -62,28 +68,69 @@ try {
   const invoke = (name, sender, ...args) => handlers.get('attention:' + name)(sender.event, ...args)
   const click = pattern => menu.find(item => pattern.test(item.label)).click()
   assert.match(tip, /待处理 1 · 运行 1/)
+  assert.equal(invoke('snapshot', main).visible, false)
+  assert.throws(() => readFileSync(preferenceFile), { code: 'ENOENT' })
+  assert.deepEqual(main.messages, [])
   click(/配额小窗/)
   assert.equal(toggled, 1)
   click(/显示屏幕边缘条/)
+  assert.deepEqual(main.messages.pop(), ['attention:visibility', true])
+  assert.match(menu[2].label, /隐藏/)
+  assert.equal(invoke('snapshot', main).visible, true)
   assert.equal(focused, 0)
   assert.throws(() => invoke('snapshot', other))
   assert.throws(() => invoke('snapshot', { event: { ...bar.event, senderFrame: {} } }))
+  assert.throws(() => invoke('set-visible', bar, false))
+  assert.throws(() => invoke('set-visible', { event: { ...main.event, senderFrame: {} } }, false))
+  assert.throws(() => invoke('set-visible', main, 'yes'))
   assert.throws(() => invoke('set-expanded', main, true))
   assert.throws(() => invoke('set-expanded', bar, 'yes'))
+  assert.equal(invoke('snapshot', bar).runningAgents, undefined)
   invoke('set-expanded', bar, true)
+  assert.deepEqual(invoke('snapshot', bar).runningAgents, [{ key: 1, name: '疾风', phase: undefined, action: undefined, contextRatio: 0.62 }])
+  let runtime = { phase: 'tool', runId: task.runId, label: 'private label', detail: 'Read · C:/private/argument',
+    blocker: { label: 'private blocker' }, history: [{ detail: 'private transcript' }] }
+  const live = runtimePublisher(() => stampRuntime({ ...task, runtimeStatus: runtime }), update => host.onRunnerUpdate('task:runtime-status', update))
+  live(task.id)
+  await Promise.resolve()
+  const toolSnapshot = bar.messages.at(-1)[1]
+  assert.equal(toolSnapshot.runningAgents[0].phase, 'tool')
+  assert.equal(toolSnapshot.runningAgents[0].action, 'read')
+  runtime = { ...runtime, detail: 'apply_patch · C:/private/edit' }
+  live(task.id)
+  await Promise.resolve()
+  const edited = bar.messages.at(-1)[1]
+  assert.ok(edited.revision > toolSnapshot.revision)
+  assert.equal(edited.runningAgents[0].phase, 'tool')
+  assert.equal(edited.runningAgents[0].action, 'edit')
+  runtime = { ...runtime, phase: 'streaming' }
+  live(task.id)
+  await Promise.resolve()
+  const streaming = bar.messages.at(-1)[1]
+  assert.ok(streaming.revision > edited.revision)
+  assert.equal(streaming.runningAgents[0].phase, 'streaming')
+  host.queue.updateRuntime({ taskId: task.id, status: 'running', runtimeStatus: { ...runtime, phase: 'thinking', revision: 1 } })
+  host.queue.updateRuntime({ taskId: task.id, status: 'running', runtimeStatus: { ...runtime, phase: 'tool', runId: 'stale', revision: 100 } })
+  host.onRunnerUpdate('task:updated', { ...task, contextUsage: { usedTokens: 105, maxTokens: 100 } })
+  assert.deepEqual(bar.messages.at(-1)[1].runningAgents[0], { key: 1, name: '疾风', phase: 'streaming', action: undefined, contextRatio: 1.05 })
   const pending = broker.ask('a', {
     requestId: 4, connectionId: 'secret', toolName: 'private tool', reason: 'private reason', riskLevel: 'low',
-    options: [{ optionId: 'yes', name: 'allow', response: { decision: 'allow' } }]
+    input: { filename: 'C:/private/argument', command: 'secret parameter' },
+    options: [{ optionId: 'yes', name: 'allow private file', description: 'C:/private/description', response: { decision: 'allow' } }]
   }, 'v1', { source: 'provider', runId: 'r', turnId: 't' })
   const snapshot = invoke('snapshot', bar)
   assert.equal(snapshot.expanded, true)
   assert.deepEqual(snapshot.pending.map(row => row.kind), ['permission', 'question'])
   assert.match(tip, /待处理 2/)
   assert.doesNotMatch(tip + JSON.stringify(menu), /private|secret/)
+  assert.doesNotMatch(JSON.stringify(bar.messages), /private|secret/)
   assert.equal(main.messages.length, 0)
+  assert.equal(snapshot.pending[1].detailsInMain, true)
+  assert.deepEqual(snapshot.pending[1].question.questions, [])
   const card = snapshot.pending[0].request
   assert.equal(card.connectionId, undefined)
   assert.equal(card.requestId, undefined)
+  assert.equal(card.input, undefined)
   click(/待处理/)
   assert.deepEqual(main.messages.pop(), ['task:focus', 'a'])
   for (const sender of [bar, main]) host.checkSender(sender.event)
@@ -100,9 +147,11 @@ try {
   host.queue.update({ ...task, status: 'failed', endedAt: 4 })
   const old = invoke('snapshot', bar).failures[0].key
   click(/隐藏屏幕边缘条/)
+  assert.deepEqual(main.messages.pop(), ['attention:visibility', false])
   assert.match(tip, /失败未读 1/)
   assert.throws(() => invoke('mark-seen', bar, old))
   click(/显示屏幕边缘条/)
+  assert.deepEqual(main.messages.pop(), ['attention:visibility', true])
   host.queue.update({ ...task, runId: 'r2', status: 'failed', endedAt: 5 })
   invoke('mark-seen', bar, old)
   assert.match(tip, /失败未读 1/)
@@ -120,7 +169,29 @@ try {
   assert.equal(handlers.size, 0)
   assert.equal(app.listenerCount('child-process-gone'), 0)
   assert.ok(destroyed)
-  console.log('Attention host passed: tray, focused task, frame ownership, competing replies, failure identity and disposal.')
+
+  assert.deepEqual(JSON.parse(readFileSync(preferenceFile, 'utf8')), { visible: true })
+  host = createAttentionHost(options)
+  assert.equal(invoke('snapshot', main).visible, true, 'restart restores tray choice')
+  assert.deepEqual(main.messages.pop(), ['attention:visibility', true])
+  invoke('set-visible', main, false)
+  assert.deepEqual(main.messages.pop(), ['attention:visibility', false])
+  assert.equal(invoke('snapshot', main).visible, false)
+  assert.match(menu[2].label, /显示/)
+  host.dispose()
+  host = createAttentionHost(options)
+  assert.equal(invoke('snapshot', main).visible, false, 'restart restores main-window choice')
+  assert.deepEqual(JSON.parse(readFileSync(preferenceFile, 'utf8')), { visible: false })
+  host.dispose()
+  writeFileSync(preferenceFile, '{ malformed json')
+  host = createAttentionHost(options)
+  assert.equal(invoke('snapshot', main).visible, false, 'corrupt preference falls back to closed')
+  rmSync(preferenceFile)
+  mkdirSync(preferenceFile)
+  assert.throws(() => invoke('set-visible', main, true), /无法保存桌面 HUD 可见性/)
+  assert.equal(invoke('snapshot', main).visible, false, 'failed write leaves both controls on the current state')
+  assert.match(menu[2].label, /显示/)
+  console.log('PASS attention host persisted visibility, boolean-only sync, independent runtime updates, safe snapshots, approvals and frame ownership')
 } finally {
   host?.dispose()
   broker?.shutdown()
