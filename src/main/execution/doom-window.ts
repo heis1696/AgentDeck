@@ -9,6 +9,7 @@ import type { TaskExpectation } from '../store'
 import type { PermissionDecision } from '../../shared/permission-protocol'
 import type { PermissionScope } from '../permission-broker'
 import type { PermissionRequest } from '../backends/types'
+import { getRedactedEventCompareKey } from './browser-tool-redact'
 import { runCondition, type RunClaim } from './identity'
 
 /**
@@ -56,7 +57,8 @@ export class DoomWindow {
     if (typeof args !== 'string') {
       try { args = JSON.stringify(args) } catch { args = String(args) }
     }
-    const key = `${event.text ?? ''}:${args}`
+    const compareKey = getRedactedEventCompareKey(event)
+    const key = compareKey ? `${event.text ?? ''}:${compareKey}` : `${event.text ?? ''}:${args}`
     const previous = this.windows.get(taskId)
     const state = previous?.key === key ? previous : { key, count: 0, requested: false }
     state.count += 1

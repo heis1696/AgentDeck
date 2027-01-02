@@ -38,7 +38,8 @@ export const HOST_WIRING_POINTS = [
   'attachFamilyNotes',
   'attachMeetingsLookup',
   'attachTaskService',
-  'attachIssueOps'
+  'attachIssueOps',
+  'attachEmbeddedBrowser'
 ] as const satisfies readonly (keyof TaskRunner)[]
 
 export type HostWiringPoint = (typeof HOST_WIRING_POINTS)[number]

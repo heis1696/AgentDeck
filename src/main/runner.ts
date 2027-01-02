@@ -19,6 +19,7 @@ import { autoCompactFor, usesHostCompact, type AutoCompactSettings } from '../sh
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { type BorrowCall } from '../shared/borrow'
+import type { BrowserAgentController } from '../shared/browser/agent'
 import { resolveConsultMode, type ConsultMode } from '../shared/consult'
 import { type FamilyMeetingLike, type FamilyNoteRunnerPort } from '../shared/family'
 import { recordRelayPermission, automaticPermission, askExternalPermission, permissionPolicy, permissionDependsOn, type PermissionPorts } from './runner/permission-work-version'
@@ -197,8 +198,8 @@ export class TaskRunner {
     maxWorkspaceClonesPerLeader?: number
     maxCouncilsPerTask?: number
     maxCouncilMembers?: number
-    borrowEnabled?: boolean
-    maxBorrowsPerTask?: number
+    borrowEnabled?: boolean; maxBorrowsPerTask?: number
+    browserAgentEnabled?: boolean; browserAgentAllowUserTabs?: boolean
     rulesInjectMaxChars?: number
     /** 可选：覆盖单 Run 全局回灌总回合数保险上限（默认由 computeMaxFeedbackTurns 计算，供测试/极端场景调参） */
     maxFeedbackTurns?: number
@@ -587,6 +588,7 @@ export class TaskRunner {
       meetings: () => this.getMeetingsLookup?.(),
       hasConsultHandler: () => !!this.onConsult,
       hasInvestigateHandler: () => !!this.onInvestigate,
+      hasEmbeddedBrowser: () => !!this.browserController,
       teamCollabCanUseMcp: (id) => this.teamCollabCanUseMcp(id),
       resolveDelegationTransport: (backend) => this.resolveDelegationTransport(backend),
       resolveSystemPromptMode: (backend) => this.resolveSystemPromptMode(backend),
@@ -1650,6 +1652,8 @@ export class TaskRunner {
   attachBorrowService(service: BorrowService) {
     this.borrowService = service
   }
+  private browserController: BrowserAgentController | null = null
+  attachEmbeddedBrowser(controller: BrowserAgentController) { this.browserController = controller }
 
   /** 供 ConsultService 在创建/续聊咨询记录后记录带 consultId 的时间线协议卡片 */
   recordConsultAction(input: {
@@ -2283,7 +2287,8 @@ export class TaskRunner {
         get teamEvolution() { return self.teamEvolution },
         get consultService() { return self.consultService },
         get borrowService() { return self.borrowService },
-        get innerCouncil() { return self.innerCouncil }
+        get innerCouncil() { return self.innerCouncil },
+        get browserController() { return self.browserController }
       },
       dispatch: {
         dispatchRecovery,
@@ -2371,6 +2376,7 @@ export class TaskRunner {
         emitProtocolAction,
         get innerCouncil() { return self.innerCouncil }
       },
+      ...(this.browserController ? { browser: { controller: this.browserController, store, isCurrentRun, opts } } : {}),
       todo: { store, emitProtocolAction }
     })
   }

@@ -1,6 +1,8 @@
 import type { BackendSessionEvents } from '../types'
 import { isJsonObject, jsonString, toolEvent } from '../cli-common'
 import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
+import { attachRawArgsCompareKey, resolveBrowserResultToolName, resolveEffectiveBrowserToolName } from '../../execution/browser-tool-redact'
+import { isAgentDeckBrowserToolName } from '../../mcp-delegation-server/tool-names'
 import {
   agyHolPollMs,
   agyHolProbeDelayMs,
@@ -17,6 +19,20 @@ export function createAgyTranscriptState(
   settlement: AgySettlementState,
   bg: AgyBgState
 ): AgyTranscriptState {
+  const boundTranscriptCalls = new Map<
+    number,
+    { name: string; rawArgs: string; label: string; killTaskId?: string; plannerStep?: number } | undefined
+  >()
+
+  function bindTranscriptCall(stepIndex: number) {
+    if (boundTranscriptCalls.has(stepIndex)) return boundTranscriptCalls.get(stepIndex)
+    const head = state.pendingTranscriptToolCalls[0]
+    if (!head || (head.plannerStep !== undefined && stepIndex <= head.plannerStep)) return undefined
+    const claimed = state.pendingTranscriptToolCalls.shift()
+    boundTranscriptCalls.set(stepIndex, claimed)
+    return claimed
+  }
+
   const state: AgyTranscriptState = {
     holProbeTimer: undefined,
     holPollTimer: undefined,
@@ -107,54 +123,68 @@ export function createAgyTranscriptState(
         }
         state.transcriptCursorStep = Math.max(state.transcriptCursorStep, r.stepIndex)
 
-        if (r.type === 'GENERIC' && r.status === 'RUNNING') {
-          const parsedBg = parseAgyBackgroundTaskFromContent(r.content, settlement.sessionId)
-          if (!parsedBg) continue
-          if (steps.completedTools.has(r.stepIndex)) continue
-          sawNewProgress = true
-          const openMeta = steps.openToolSteps.get(r.stepIndex)
-          const queuedCall = !openMeta ? state.pendingTranscriptToolCalls.shift() : undefined
-          const toolName = openMeta?.name || queuedCall?.name || 'run_command'
-          const label = openMeta?.label || queuedCall?.label || parsedBg.labelHint || toolName
-          if (!steps.startedTools.has(r.stepIndex)) {
-            const rawArgs = queuedCall?.rawArgs ?? ''
-            const edit = parseEditMeta(toolName, rawArgs)
-            steps.startedTools.set(r.stepIndex, { name: toolName, edit })
-            settlement.emit(toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit))
-          }
-          bg.registerBg(r.stepIndex, 'bash', label, {
-            taskId: parsedBg.taskId,
-            startedAt: r.createdAtMs ?? openMeta?.startedAt,
-            logPath: parsedBg.logPath
-          })
-          if (bg.bgWaiting) {
-            bg.bgWaitController?.noteProgress(`agy:reg:${parsedBg.taskId}:${r.stepIndex}`, 'target-status', parsedBg.taskId)
-            events.onBackgroundWait?.(bg.bgSnapshot())
-          }
-          continue
-        }
+        if (r.type === 'GENERIC') {
+          // 队列消费与事件去重解耦：无论 stdout 是否已先发出 started/openMeta/completed，
+          // 每个 PLANNER_RESPONSE 之后的 GENERIC 工具步骤按 stepIndex 精确消费且仅消费一次对应占位。
+          const queuedCall = bindTranscriptCall(r.stepIndex)
 
-        if (r.type === 'GENERIC' && (r.status === 'DONE' || r.status === 'ERROR' || r.status === 'FAILED')) {
-          const queuedCall = !steps.startedTools.has(r.stepIndex) ? state.pendingTranscriptToolCalls.shift() : undefined
-          if (!steps.completedTools.has(r.stepIndex)) {
+          if (r.status === 'RUNNING') {
+            const parsedBg = parseAgyBackgroundTaskFromContent(r.content, settlement.sessionId)
+            if (!parsedBg) continue
+            if (steps.completedTools.has(r.stepIndex)) continue
             sawNewProgress = true
-            const prev = steps.startedTools.get(r.stepIndex)
-            const toolName = prev?.name || queuedCall?.name || 'tool'
+            const openMeta = steps.openToolSteps.get(r.stepIndex)
             const rawArgs = queuedCall?.rawArgs ?? ''
-            const edit = prev?.edit ?? parseEditMeta(toolName, rawArgs)
+            const toolName = resolveEffectiveBrowserToolName(openMeta?.name || queuedCall?.name || 'run_command', rawArgs)
+            const label = isAgentDeckBrowserToolName(toolName)
+              ? toolName
+              : (openMeta?.label || queuedCall?.label || parsedBg.labelHint || toolName)
             if (!steps.startedTools.has(r.stepIndex)) {
+              const edit = parseEditMeta(toolName, rawArgs)
               steps.startedTools.set(r.stepIndex, { name: toolName, edit })
-              settlement.emit(toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit))
+              const startEv = toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit)
+              if (isAgentDeckBrowserToolName(toolName)) attachRawArgsCompareKey(startEv, rawArgs)
+              settlement.emit(startEv)
             }
-            steps.completedTools.add(r.stepIndex)
-            steps.openToolSteps.delete(r.stepIndex)
-            const ok = r.status === 'DONE' && (r.exitCode === undefined || r.exitCode === 0)
-            settlement.emit(toolEvent('result', toolName, { ok, preview: r.content.slice(0, 300), toolId: String(r.stepIndex) }, edit))
-            const mappedBg = bg.bgTasksByStep.get(r.stepIndex)
-            if (mappedBg) {
-              bg.removeBgTask(mappedBg, { status: ok ? 'completed' : 'failed', outcome: ok ? 'succeeded' : 'failed' })
+            bg.registerBg(r.stepIndex, 'bash', label, {
+              taskId: parsedBg.taskId,
+              startedAt: r.createdAtMs ?? openMeta?.startedAt,
+              logPath: parsedBg.logPath
+            })
+            if (bg.bgWaiting) {
+              bg.bgWaitController?.noteProgress(`agy:reg:${parsedBg.taskId}:${r.stepIndex}`, 'target-status', parsedBg.taskId)
+              events.onBackgroundWait?.(bg.bgSnapshot())
             }
-            if (queuedCall?.killTaskId) bg.removeBgTask(queuedCall.killTaskId, { status: 'cancelled', outcome: 'failed' })
+            continue
+          }
+
+          if (r.status === 'DONE' || r.status === 'ERROR' || r.status === 'FAILED') {
+            if (!steps.completedTools.has(r.stepIndex)) {
+              sawNewProgress = true
+              const prev = steps.startedTools.get(r.stepIndex)
+              const rawArgs = queuedCall?.rawArgs ?? ''
+              const toolName = resolveBrowserResultToolName(
+                resolveEffectiveBrowserToolName(prev?.name || queuedCall?.name || 'tool', rawArgs),
+                r.content
+              )
+              const edit = prev?.edit ?? parseEditMeta(toolName, rawArgs)
+              if (!steps.startedTools.has(r.stepIndex)) {
+                steps.startedTools.set(r.stepIndex, { name: toolName, edit })
+                const startEv = toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit)
+                if (isAgentDeckBrowserToolName(toolName)) attachRawArgsCompareKey(startEv, rawArgs)
+                settlement.emit(startEv)
+              }
+              steps.completedTools.add(r.stepIndex)
+              steps.openToolSteps.delete(r.stepIndex)
+              const ok = r.status === 'DONE' && (r.exitCode === undefined || r.exitCode === 0)
+              settlement.emit(toolEvent('result', toolName, { ok, preview: r.content.slice(0, 300), toolId: String(r.stepIndex) }, edit))
+              const mappedBg = bg.bgTasksByStep.get(r.stepIndex)
+              if (mappedBg) {
+                bg.removeBgTask(mappedBg, { status: ok ? 'completed' : 'failed', outcome: ok ? 'succeeded' : 'failed' })
+              }
+              if (queuedCall?.killTaskId) bg.removeBgTask(queuedCall.killTaskId, { status: 'cancelled', outcome: 'failed' })
+            }
+            continue
           }
           continue
         }
@@ -202,12 +232,15 @@ export function createAgyTranscriptState(
             if (bg.bgWaiting) bg.wakeBg()
             for (const tc of r.toolCalls) {
               const rawArgs = stringifyToolArgs(tc.args)
+              const effectiveName = resolveEffectiveBrowserToolName(tc.name || 'tool', tc.args)
               const params = isJsonObject(tc.args) ? tc.args : {}
-              const label = jsonString(params.toolSummary) || jsonString(params.Description) || jsonString(params.Role) || jsonString(params.CommandLine).slice(0, 100) || tc.name
-              const killTaskId = tc.name === 'manage_task' && jsonString(params.Action).toLowerCase() === 'kill'
+              const label = isAgentDeckBrowserToolName(effectiveName)
+                ? effectiveName
+                : (jsonString(params.toolSummary) || jsonString(params.Description) || jsonString(params.Role) || jsonString(params.CommandLine).slice(0, 100) || effectiveName)
+              const killTaskId = effectiveName === 'manage_task' && jsonString(params.Action).toLowerCase() === 'kill'
                 ? jsonString(params.TaskId).trim() || undefined
                 : undefined
-              state.pendingTranscriptToolCalls.push({ name: tc.name, rawArgs, label, ...(killTaskId ? { killTaskId } : {}) })
+              state.pendingTranscriptToolCalls.push({ name: effectiveName, rawArgs, label, plannerStep: r.stepIndex, ...(killTaskId ? { killTaskId } : {}) })
             }
           }
           if (r.content.trim() && !steps.stdoutTextSteps.has(r.stepIndex) && !steps.sideChannelTextSteps.has(r.stepIndex)) {

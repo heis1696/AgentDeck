@@ -212,3 +212,20 @@ browser-use、obscura、patchright、undetected-chromedriver 等也很高星，�
 - 测试：`npm run smoke:private-browser` 含 `smoke-private-environments.mjs`。真实内核用例需要设置 `AGENTDECK_FINGERPRINT_KERNEL`（解压后的内核目录），升级内核时必须跑。
 - 升级内核：改 `FINGERPRINT_RELEASE` 的版本、大小和 SHA-256，并重做 §8.2 的实测。
 - 已知限制：只有 x64；不支持带账号密码的代理；没有用在线检测站验证；不能保证不被识别。
+
+## 9. 内置浏览器 Agent MCP 接口
+
+用户决定（更新 §6 第 1 条中内置浏览器部分；外部无痕窗口与指纹环境仍保持只给人用、不开调试端口）：
+1. **接口形态**：接入 AgentDeck 内置 per-run MCP Server（工具名 `agentdeck_browser`），复用每 Run Bearer Token 鉴权，7 大 MCP 后端开箱即用；仍**不开放**任何外部 TCP 调试端口，自动化仅通过主进程内 `webContents.debugger`（in-process CDP）与隔离世界 DOM（world 1488）执行。
+2. **会话与标签边界**：共用可见内置浏览器（用户可在「浏览器」页实时查看、手动登录与协助），但**会话按「用户会话」与「按任务 `taskId` 划分的 Agent 内存分区」隔离**，未共享用户标签的 Cookie/存储不会泄漏到 Agent 自建标签，不同任务自建标签之间也互不共享登录态。默认严格隔离到各任务自建的 Agent 标签（`agentOwned`）；用户可在浏览器工具栏单标签点击「允许 Agent 接管」（`agentShared`，仅对当前标签生效，不传播给其新开子标签，且仅在授权期间采集控制台日志并在切换授权或跨文档导航时清空）或在设置中开启 `browserAgentAllowUserTabs` 放开全部用户标签。
+3. **能力范围与安全约束**：
+   - 完整 17 项动作——`tabs` / `open` / `navigate`（含 `back`/`forward`/`reload`/`stop`）/ `select` / `close` / `wait` / `snapshot`（带稳定 ref）/ `text`（分页）/ `screenshot`（支持隐藏视图与全页，捕获前校验宽/高/总像素上限，临时图落 `os.tmpdir()` 并支持失败重试与启动清扫失效残留目录，同时回传 MCP `ImageContent`）/ `console` / `scroll` / `click` / `hover` / `fill` / `press` / `select_option` / `evaluate`（带硬超时中止与结果截断）。
+   - **日志隐私红线**：所有 CLI 后端的 `agentdeck_browser` 工具调用与结果（含无名 `tool_result`）在进入持久化事件日志前经统一白名单脱敏（`src/main/execution/browser-tool-redact.ts`），仅保留动作名、阶段、成败与耗时，不写入网址、标题、输入内容、网页正文、控制台日志或截图路径。
+   - **密码脱敏范围**：`snapshot` 对密码输入框及带密码 `autocomplete` 标记的可编辑元素将 `value` 脱敏为 `[REDACTED]` 且 `name` 不回落读取其内容，`fill` 不回显填写文本，`text` 省略密码标记可编辑元素的文本；可写任务的 `evaluate` 具备完整页面 JS 能力，不受 DOM 局部脱敏约束。
+   - **不可信网页标记**：凡携带网页受控数据（网址、标题、DOM、正文、控制台、截图、脚本结果或页面交互报错）的响应统一携带 `untrustedWebContent: true` 标记。
+4. **启用与权限分级**：设置项 `browserAgentEnabled` 默认开启（工具栏与设置页均可一键开关，即时生效）；撤销单标签共享、关闭总开关或收紧全局共享时会主动中止对应在途与排队中的操作，并在出队、副作用前与返回结果前复验实时权限；`tools/list` 按会话冻结保护 Prompt Cache；可写任务（领队/单兵/可写子单）开放全量动作，只读任务（只读工作区/审码/咨询/脑内会议）仅开放只读浏览动作，办公室会话不暴露；交付核对回合禁止调用。
+5. **模块与验证**：
+   - `src/shared/browser/agent.ts`、`src/main/browser/embedded/{agent-bridge,session-helpers,cdp,dom-script,agent-controller}.ts`
+   - `src/main/execution/browser-tool-redact.ts`、`src/main/mcp-delegation-server/tools/browser.ts`、`src/main/runner/mcp-binding/browser.ts`
+   - `src/renderer/src/components/BrowserAgentSettings.tsx`、`EmbeddedBrowserPane.tsx`
+   - 专项冒烟：`npm run smoke:browser-agent`（真实 Electron 45 + MCP + 脱敏/隔离/撤权端到端）与 `npm run smoke:private-tabs`。

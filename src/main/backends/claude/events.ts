@@ -4,8 +4,23 @@ import { bgDrainGraceMs } from '../background-tasks'
 import { anthropicContextUsage, MODEL_WINDOW_SUFFIX, modelContextWindow } from './usage'
 import { handleClaudeSystemEvent } from './events-system'
 import type { ClaudeTurnContext } from './types'
+import { attachRawArgsCompareKey, resolveBrowserResultToolName, resolveEffectiveBrowserToolName } from '../../execution/browser-tool-redact'
+import { isAgentDeckBrowserToolName } from '../../mcp-delegation-server/tool-names'
 
-function handleAssistantEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+const MAX_PENDING_TOOL_NAMES = 1_000
+
+function rememberPendingToolName(pendingToolNames: Map<string, string>, toolUseId: string, name: string): void {
+  if (!toolUseId || !name) return
+  if (pendingToolNames.has(toolUseId)) pendingToolNames.delete(toolUseId)
+  pendingToolNames.set(toolUseId, name)
+  while (pendingToolNames.size > MAX_PENDING_TOOL_NAMES) {
+    const oldest = pendingToolNames.keys().next().value
+    if (oldest === undefined) break
+    pendingToolNames.delete(oldest)
+  }
+}
+
+function handleAssistantEvent(ctx: ClaudeTurnContext, j: JsonObject, pendingToolNames: Map<string, string>): void {
   const { bg, settlement, usage, config, pendingEdits } = ctx
   // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
   // 其 usage 也属于子代理自身的请求，不能计入当前主会话上下文占用
@@ -39,22 +54,25 @@ function handleAssistantEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
       settlement.emit({ kind: 'text', text: jsonString(part.text) })
       settlement.pushDelegation(jsonString(part.text))
     } else if (part.type === 'tool_use') {
-      const name = jsonString(part.name)
+      const name = resolveEffectiveBrowserToolName(jsonString(part.name), part.input)
       // 编辑元数据用**未截断**的原始入参算；args 字段仍只给 200 字预览
       const rawArgs = stringifyToolArgs(part.input)
       const edit = parseEditMeta(name, rawArgs)
       const toolUseId = jsonString(part.id)
       if (edit && toolUseId) pendingEdits.set(toolUseId, edit)
+      if (toolUseId && name) rememberPendingToolName(pendingToolNames, toolUseId, name)
       let toolArgs = ''
       try {
         toolArgs = JSON.stringify(part.input).slice(0, 200)
       } catch {}
-      settlement.emit(toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit))
+      const ev = toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit)
+      if (isAgentDeckBrowserToolName(name)) attachRawArgsCompareKey(ev, part.input)
+      settlement.emit(ev)
     }
   }
 }
 
-function handleUserEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
+function handleUserEvent(ctx: ClaudeTurnContext, j: JsonObject, pendingToolNames: Map<string, string>): void {
   const { bg, settlement, pendingEdits } = ctx
   if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
   bg.clearDrainTimer()
@@ -65,15 +83,20 @@ function handleUserEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
   for (const value of jsonObject(j.message).content as unknown[]) {
     const part = jsonObject(value)
     if (part.type === 'tool_result') {
-      const preview = typeof part.content === 'string'
-        ? part.content.slice(0, 300)
+      const fullContent = typeof part.content === 'string'
+        ? part.content
         : Array.isArray(part.content)
-          ? part.content.map(jsonObject).filter((content) => content.type === 'text').map((content) => jsonString(content.text)).join('\n').slice(0, 300)
+          ? part.content.map(jsonObject).filter((content) => content.type === 'text').map((content) => jsonString(content.text)).join('\n')
           : ''
+      const preview = fullContent.slice(0, 300)
       const toolUseId = jsonString(part.tool_use_id)
       const edit = toolUseId ? pendingEdits.get(toolUseId) ?? null : null
       if (toolUseId) pendingEdits.delete(toolUseId)
-      settlement.emit(toolEvent('result', '', { ok: !part.is_error, preview, toolId: toolUseId }, edit))
+      const toolName = resolveBrowserResultToolName(
+        toolUseId ? pendingToolNames.get(toolUseId) ?? '' : '',
+        part.content ?? fullContent
+      )
+      settlement.emit(toolEvent('result', toolName, { ok: !part.is_error, preview, toolId: toolUseId }, edit))
     }
   }
 }
@@ -165,13 +188,15 @@ function handleResultEvent(ctx: ClaudeTurnContext, j: JsonObject): void {
 }
 
 export function createClaudeLineHandler(ctx: ClaudeTurnContext): (obj: unknown) => void {
+  /** tool_result 缺失工具名：started 时按 tool_use id 有界记录，result 时只读查询（重复投递仍命中） */
+  const pendingToolNames = new Map<string, string>()
   return (obj: unknown) => {
     if (!isJsonObject(obj)) return
     const j = obj
     ctx.config.events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
     if (j.type === 'system') handleClaudeSystemEvent(ctx, j)
-    else if (j.type === 'assistant') handleAssistantEvent(ctx, j)
-    else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) handleUserEvent(ctx, j)
+    else if (j.type === 'assistant') handleAssistantEvent(ctx, j, pendingToolNames)
+    else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) handleUserEvent(ctx, j, pendingToolNames)
     else if (j.type === 'result') handleResultEvent(ctx, j)
   }
 }

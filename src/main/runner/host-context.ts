@@ -35,6 +35,8 @@ export interface HostContextOptions {
   maxBorrowsPerTask?: number
   autoMergeToBase?: boolean
   rulesInjectMaxChars?: number
+  /** 内置可见浏览器总开关（与设置 browserAgentEnabled 同源；缺省视为开启） */
+  browserAgentEnabled?: boolean
 }
 
 /** attach* 注入的服务与处理器晚于构造才赋值，一律做成函数，调用时读取 */
@@ -55,6 +57,8 @@ export interface HostContextPorts {
   meetings(): ReadonlyMap<string, FamilyMeetingLike> | undefined
   hasConsultHandler(): boolean
   hasInvestigateHandler(): boolean
+  /** 内置可见浏览器服务是否可用（挂接 EmbeddedBrowserController 时提供） */
+  hasEmbeddedBrowser?(): boolean
   resolveDelegationTransport(backend: AgentBackend): DelegationTransport
   resolveSystemPromptMode(backend: AgentBackend): SystemPromptMode
   resolveSessionCollabProtocol(taskId: string, mode: 'new' | 'reuse'): CollabProtocol
@@ -254,6 +258,8 @@ export class HostContext {
       hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council && !task.consult,
       hasInnerCouncil: ctx.canConveneCouncil,
       hasBorrow: ctx.canBorrow,
+      hasBrowser: ctx.transport === 'mcp' && ctx.roleKind !== 'office' && this.ports.hasEmbeddedBrowser?.() === true && this.ports.opts().browserAgentEnabled !== false,
+      browserReadOnly: Boolean(ctx.readOnlyWorkspace || ctx.roleKind === 'consult' || ctx.roleKind === 'council'),
       ...(ctx.extraSubs.length ? { extraSubordinates: ctx.extraSubs } : {}),
       userRules: ctx.activeRules,
       includePersona: true,

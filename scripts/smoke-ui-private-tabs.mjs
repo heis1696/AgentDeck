@@ -4,7 +4,7 @@
  *
  * 覆盖：导航只有一个入口、整页即浏览器；四种状态与文案；revision 乱序；StrictMode 只建一个标签；
  * 编辑中不被快照覆盖；代理入参与锁定；浮层先截图后隐藏、迟到截图丢弃、常驻抽屉不算浮层；通知出现时网页让位；
- * 拖出标签弹成独立窗口、收回；切走不清除；清除成功与失败；bounds 去重与隐藏条件；独立浏览器二级页与三个入口各自落在对应面板；不落盘。
+ * 拖出标签弹成独立窗口、收回；Agent 标签角标与共享/接口开关；切走不清除；清除成功与失败；bounds 去重与隐藏条件；独立浏览器二级页与三个入口各自落在对应面板；不落盘。
  *
  * 运行：node scripts/smoke-ui-private-tabs.mjs
  */
@@ -118,7 +118,7 @@ function makeFake(initial = {}) {
   const view = () => ({ ...snapshot, total: snapshot.tabs.length + elsewhere, pages: snapshot.tabs.filter((tab) => tab.url).length + elsewhere })
   const updated = new Set()
   const focus = new Set()
-  const calls = { newTab: 0, navigate: [], select: [], command: [], closeTab: [], closeAll: 0, bounds: [], capture: 0, detach: [], attach: 0 }
+  const calls = { newTab: 0, navigate: [], select: [], command: [], closeTab: [], closeAll: 0, bounds: [], capture: 0, detach: [], attach: 0, share: [] }
   const fake = {
     calls,
     log: [],
@@ -163,6 +163,10 @@ function makeFake(initial = {}) {
       fake.set({ tabs, activeId: tabs[0]?.id })
     },
     attachAll: async () => { calls.attach++ },
+    setTabAgentShared: async (id, shared) => {
+      calls.share.push([id, shared])
+      fake.set({ tabs: snapshot.tabs.map((tab) => tab.id === id ? { ...tab, agentShared: shared } : tab) })
+    },
     onUpdated: (cb) => { updated.add(cb); return () => updated.delete(cb) },
     onFocusAddress: (cb) => { focus.add(cb); return () => focus.delete(cb) }
   }
@@ -519,6 +523,63 @@ try {
     frame.window.close()
   }
   assert.match(fs.readFileSync(path.join(root, 'src/renderer/src/main.tsx'), 'utf8'), /windowKind === 'private-tabs'\) return/, 'mountDesktop 排除独立窗口')
+
+  console.log('[13] Agent 标签角标与控制开关')
+  await api.settings.set({ browserAgentEnabled: true, browserAgentAllowUserTabs: false })
+  fake = use({ tabs: [page('u1'), page('a1', { agentOwned: true, agentLabel: '实现工程师' })], activeId: 'u1', proxyMode: 'direct' })
+  await mount()
+  await click(rail(), '进入浏览器页')
+  const tabButton = (id) => $(`[data-ptb-tab="${id}"] [role="tab"]`)
+  const share = () => $('[data-ptb-share-toggle]')
+  const master = () => $('[data-ptb-agent-toggle]')
+  assert.equal(tabButton('a1').querySelector('[data-ptb-agent-badge]').textContent, 'Agent')
+  assert.equal(tabButton('a1').querySelector('.ptb-tab-title').textContent, '标题 a1', '角标不改标题文本')
+  assert(tabButton('a1').title.includes('实现工程师'), '来源写进提示')
+  gone('[data-ptb-tab="u1"] .ptb-tab-badge', '未共享的用户标签没有角标')
+  assert.equal(share().textContent, '允许 Agent 接管')
+  assert.equal(share().getAttribute('aria-pressed'), 'false')
+  await click(share(), '授权接管')
+  assert.deepEqual(fake.calls.share.at(-1), ['u1', true])
+  assert.equal(share().textContent, '已共享给 Agent')
+  assert.equal(share().getAttribute('aria-pressed'), 'true')
+  assert(share().classList.contains('is-shared'))
+  assert.equal(tabButton('u1').querySelector('[data-ptb-shared-badge]').textContent, '共享')
+  await click(share(), '收回接管')
+  assert.deepEqual(fake.calls.share.at(-1), ['u1', false])
+  gone('[data-ptb-shared-badge]', '收回后角标消失')
+  await push(fake, { activeId: 'a1' })
+  gone('[data-ptb-share-toggle]', 'Agent 自建标签不需要授权')
+  await push(fake, { activeId: 'u1', clearing: true })
+  assert(share().disabled, '清除中禁用')
+  await push(fake, { clearing: false })
+
+  const realSet = api.settings.set
+  const patches = []
+  api.settings.set = async (patch) => { patches.push(patch); return realSet(patch) }
+  assert.equal(master().textContent, 'Agent 接口')
+  assert.equal(master().getAttribute('aria-pressed'), 'true')
+  await click(master(), '关闭接口')
+  assert.deepEqual(patches.at(-1), { browserAgentEnabled: false })
+  assert.equal(master().textContent, 'Agent 接口已关')
+  assert.equal(master().getAttribute('aria-pressed'), 'false')
+  gone('[data-ptb-share-toggle]', '接口关闭后收起单标签开关')
+  await click(master(), '开启接口')
+  assert.deepEqual(patches.at(-1), { browserAgentEnabled: true })
+  assert(share(), '开启后恢复')
+  await act(async () => { await api.settings.set({ browserAgentAllowUserTabs: true }) })
+  gone('[data-ptb-share-toggle]', '允许接管全部用户标签后收起单标签开关')
+  assert(master(), '全局开关仍在')
+  await act(async () => { await api.settings.set({ browserAgentAllowUserTabs: false }) })
+  api.settings.set = realSet
+  await unmount()
+
+  fake = use({ host: 'window', tabs: [page('w1')], activeId: 'w1', proxyMode: 'direct' })
+  await mount(EmbeddedBrowserApp)
+  assert(share(), '独立窗口可授权单标签')
+  gone('[data-ptb-agent-toggle]', '独立窗口没有全局开关')
+  await unmount()
+  assert.deepEqual(storedKeys(), [], '仍然什么都不存')
+  assert(!/\.test|标题 /.test(JSON.stringify({ ...localStorage, ...window.sessionStorage })), '没有网址和标题')
   assert.deepEqual(unhandled, [], '没有未处理的 rejection')
   console.log('UI PRIVATE TABS SMOKE PASSED')
 } catch (error) {

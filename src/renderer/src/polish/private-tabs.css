@@ -93,11 +93,32 @@ html.is-private-tabs body {
   color: inherit;
   font: inherit;
   text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.ptb-tab:has(.ptb-tab-badge) { min-width: 108px; }
+.ptb-tab-title {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: pointer;
 }
+.ptb-tab-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+}
+.ptb-tab-badge.is-agent { background: var(--accent-soft); color: var(--accent); }
+.ptb-tab-badge.is-shared { background: var(--status-done-bg); color: var(--status-done-fg); }
 .ptb-tab.is-on > [role='tab'] { font-weight: var(--weight-semibold); }
 .ptb-ico {
   flex: none;
@@ -151,6 +172,45 @@ html.is-private-tabs body {
     border-color var(--duration-quick) var(--ease-in-out),
     box-shadow var(--duration-base) var(--ease-out);
 }
+.ptb-agent-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-out),
+    color var(--duration-quick) var(--ease-out);
+}
+.ptb-agent-btn + .ptb-agent-btn { margin-left: 3px; }
+.ptb-agent-btn:hover:not(:disabled):not(.is-on):not(.is-shared) { border-color: var(--border-strong); color: var(--text); }
+.ptb-agent-btn:disabled { opacity: 0.35; cursor: default; }
+.ptb-agent-btn.is-on {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ptb-agent-btn.is-shared {
+  border-color: color-mix(in srgb, var(--status-done) 40%, var(--border));
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+.ptb-agent-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
 .ptb .ptb-url:hover:not(:disabled):not(:focus) { border-color: var(--border-strong); }
 .ptb .ptb-url:focus {
   outline: 2px solid transparent;
@@ -165,7 +225,7 @@ html.is-private-tabs body {
   outline-offset: -2px;
   box-shadow: var(--panel-focus);
 }
-.ptb :is(.btn, .ptb-link, .ptb-input):focus-visible,
+.ptb :is(.btn, .ptb-link, .ptb-input, .ptb-agent-btn):focus-visible,
 .ptb-seg label:focus-within {
   outline: 2px solid var(--border-focus);
   outline-offset: 2px;

@@ -45,6 +45,7 @@ import { AGENTDECK_MCP_TOOLS, CONFIRM_DELIVERY_REASON_MAX_CHARS } from './tool-n
 import { MAX_REPORT_CHUNK_CHARS, DEFAULT_REPORT_CHUNK_CHARS, WRITE_SCOPE_ITEM_MAX_LENGTH } from './args'
 import { TEAM_COLLAB_BLOCKER_MAX_CHARS, TEAM_COLLAB_EVIDENCE_MAX_CHARS } from '../team-collab/tools'
 import { memoryBudgetDefinition, supportsMemoryBudget } from './tools/memory-budget'
+import { browserToolDefinition } from './tools/browser'
 import { deliveryToolDefinitions } from './tools/delivery'
 
 export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
@@ -662,6 +663,10 @@ export function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[]
       }
     })
   }
+
+  // 浏览器工具在会话注册时冻结（initialHasBrowserTool / initialBrowserReadOnly），
+  // rebind 与中途设置开关均不改写 tools/list（保护 Prompt Cache）；未挂接或角色不支持时不暴露。
+  if (entry.initialHasBrowserTool) tools.push(browserToolDefinition(entry.initialBrowserReadOnly))
 
   tools.push(...deliveryToolDefinitions(entry, snap))
   const collabRole = entry.binding.teamCollab?.role

@@ -1394,6 +1394,10 @@ export interface AppSettings {
   borrowEnabled?: boolean
   /** 单任务允许发起编外借调审批的次数上限（0–10，默认 3；0 = 禁用） */
   maxBorrowsPerTask?: number
+  /** 是否允许托管 Agent 通过内置 MCP 调用内置浏览器（默认 true） */
+  browserAgentEnabled?: boolean
+  /** 是否允许 Agent 直接接管全部用户手动打开的内置浏览器标签（默认 false，仅访问 Agent 自建与单标签共享标签） */
+  browserAgentAllowUserTabs?: boolean
   rulesInjectMaxChars?: number // 开发规则注入系统提示词的总字符预算（默认 4000 = WORKSPACE_RULES_INJECT_MAX_CHARS，1000–200000）
   updateFeedUrl?: string // 热更 feed 基址；空 = 内置 DEFAULT_FEED_BASE
 }
@@ -1432,5 +1436,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxCouncilsPerTask: 3,
   maxCouncilMembers: DEFAULT_INNER_COUNCIL_MAX_MEMBERS,
   borrowEnabled: DEFAULT_BORROW_ENABLED,
-  maxBorrowsPerTask: DEFAULT_MAX_BORROWS_PER_TASK
+  maxBorrowsPerTask: DEFAULT_MAX_BORROWS_PER_TASK,
+  browserAgentEnabled: true,
+  browserAgentAllowUserTabs: false
 }

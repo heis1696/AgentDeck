@@ -150,7 +150,7 @@ export interface AgyTranscriptState {
   holActive: boolean
   transcriptCache: AgyTranscriptCache | undefined
   transcriptCursorStep: number
-  readonly pendingTranscriptToolCalls: Array<{ name: string; rawArgs: string; label: string; killTaskId?: string }>
+  readonly pendingTranscriptToolCalls: Array<{ name: string; rawArgs: string; label: string; killTaskId?: string; plannerStep?: number }>
   clearHolTimers: () => void
   startHolPolling: () => void
   scheduleHolProbe: () => void

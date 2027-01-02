@@ -80,6 +80,7 @@ export async function context(ctx: ToolCallContext): Promise<McpToolCallOutcome>
       ...(snap.teamCollab ? { teamCollab: snap.teamCollab } : {}),
       agent: snap.agent ?? null,
       workspace: { kind: snap.workspaceKind, workdir: snap.workdir, ...(snap.readOnlyWorkspace ? { readOnly: true } : {}) },
+      ...(snap.browser ? { browser: snap.browser } : {}),
       ...(memoryIndex !== null ? {
         workspaceMemory: memoryIndex.map((m) => ({
           id: m.id,

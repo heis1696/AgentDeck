@@ -1,5 +1,6 @@
 // MCP 只读上下文：initialize.instructions、agentdeck_context 快照、上级任务原文。
 import { effectiveDelegateOwner } from '../../../shared/dispatch-identity'
+import type { BrowserAgentController } from '../../../shared/browser/agent'
 import { clampMaxCouncilMembers, DEFAULT_MAX_COUNCILS_PER_TASK } from '../../../shared/inner-council'
 import { DEFAULT_MAX_BORROWS_PER_TASK } from '../../../shared/borrow'
 import { DEFAULT_MAX_CONSULTS_PER_TASK } from '../../../shared/consult'
@@ -35,6 +36,8 @@ export interface ContextSnapshotPorts extends StageLabelPorts {
     maxBorrowsPerTask?: number
     maxConsultsPerTask?: number
     rulesInjectMaxChars?: number
+    browserAgentEnabled?: boolean
+    browserAgentAllowUserTabs?: boolean
   }
   resolveDelegationBudget(taskId: string, runId: string, host: McpHostContext, task?: Task): {
     depth: number
@@ -51,6 +54,8 @@ export interface ContextSnapshotPorts extends StageLabelPorts {
   readonly consultService: ConsultService | null
   readonly borrowService: BorrowService | null
   readonly innerCouncil: InnerCouncilService | null
+  /** 内置可见浏览器控制器（未挂接时快照不返回 browser 字段、工具不暴露） */
+  readonly browserController?: BrowserAgentController | null
 }
 
 export function createContextSnapshotHandlers(
@@ -88,6 +93,10 @@ export function createContextSnapshotHandlers(
         hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council && !live.task.consult,
         hasInnerCouncil: live.host.canConveneCouncil,
         hasBorrow: live.host.canBorrow,
+        ...(ports.browserController && live.host.roleKind !== 'office' ? {
+          hasBrowser: ports.opts().browserAgentEnabled !== false,
+          browserReadOnly: Boolean(live.host.readOnlyWorkspace || live.host.roleKind === 'consult' || live.host.roleKind === 'council')
+        } : {}),
         ...(live.host.extraSubs.length ? { extraSubordinates: live.host.extraSubs } : {}),
         userRules: live.host.activeRules,
         includePersona: true,
@@ -154,6 +163,13 @@ export function createContextSnapshotHandlers(
         } : {}),
         workspaceKind: host.workspaceKind,
         readOnlyWorkspace: host.readOnlyWorkspace,
+        ...(ports.browserController && host.roleKind !== 'office' ? {
+          browser: {
+            enabled: ports.opts().browserAgentEnabled !== false,
+            readOnly: Boolean(host.readOnlyWorkspace || host.roleKind === 'consult' || host.roleKind === 'council'),
+            allowUserTabs: ports.opts().browserAgentAllowUserTabs === true
+          }
+        } : {}),
         workdir: current.workdir,
         subordinates: host.subs,
         consultPeers: host.peers,

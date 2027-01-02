@@ -79,7 +79,8 @@ const PORT_FIELDS = {
   attachFamilyNotes: 'familyNotesPort',
   attachMeetingsLookup: 'getMeetingsLookup',
   attachTaskService: 'taskCreator',
-  attachIssueOps: 'issueOps'
+  attachIssueOps: 'issueOps',
+  attachEmbeddedBrowser: 'browserController'
 }
 
 try {

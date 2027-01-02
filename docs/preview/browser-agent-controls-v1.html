@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>内置浏览器 · Agent 控制与标签协作视觉基准 v1</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-raised: #161922;
+    --bg-inset: #0c0e14;
+    --bg-hover: rgba(255,255,255,0.06);
+    --border: rgba(255,255,255,0.10);
+    --border-strong: rgba(255,255,255,0.18);
+    --border-subtle: rgba(255,255,255,0.06);
+    --text: #eef1f7;
+    --text-dim: #9aa3b5;
+    --accent: #4f8cff;
+    --accent-bg: rgba(79,140,255,0.14);
+    --status-done: #22c55e;
+    --status-done-bg: rgba(34,197,94,0.14);
+    --status-done-fg: #6ee7b7;
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+    --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  .light {
+    --bg: #f3f5f9;
+    --bg-raised: #ffffff;
+    --bg-inset: #eaedf3;
+    --bg-hover: rgba(15,23,42,0.05);
+    --border: rgba(15,23,42,0.10);
+    --border-strong: rgba(15,23,42,0.18);
+    --border-subtle: rgba(15,23,42,0.06);
+    --text: #111827;
+    --text-dim: #5b6578;
+    --accent: #2563eb;
+    --accent-bg: rgba(37,99,235,0.10);
+    --status-done: #16a34a;
+    --status-done-bg: rgba(22,163,74,0.12);
+    --status-done-fg: #15803d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #090b10;
+    color: #e5e7eb;
+    font-family: var(--font-ui);
+    display: grid;
+    gap: 28px;
+  }
+  .section-title { font-size: 13px; color: #94a3b8; margin: 0 0 10px; letter-spacing: 0.02em; }
+  .frame {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    background: var(--bg-raised);
+    color: var(--text);
+    max-width: 1080px;
+  }
+  /* 复用现有 ptb-tabs / ptb-bar 布局几何 */
+  .ptb-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 40px;
+    padding: 0 8px 0 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-inset);
+  }
+  .ptb-strip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow: hidden;
+  }
+  .ptb-tab {
+    position: relative;
+    flex: 0 1 196px;
+    min-width: 108px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .ptb-tab.is-on {
+    background: var(--bg-raised);
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  }
+  .ptb-tab.is-on::after {
+    content: "";
+    position: absolute;
+    left: 9px; right: 9px; bottom: 0;
+    height: 2px;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+  }
+  .ptb-tab-badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .ptb-tab-badge.is-agent {
+    background: var(--accent-bg);
+    color: var(--accent);
+  }
+  .ptb-tab-badge.is-shared {
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+  }
+  .ptb-tab-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ptb-tab-x {
+    width: 20px; height: 20px;
+    display: grid; place-items: center;
+    border: 0; border-radius: var(--radius-xs);
+    background: none; color: inherit; opacity: 0.7;
+  }
+  .ptb-ico {
+    width: 28px; height: 28px;
+    display: grid; place-items: center;
+    border: 0; border-radius: var(--radius-sm);
+    background: none; color: var(--text-dim);
+  }
+  .ptb-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 44px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+  }
+  .ptb-url {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg-inset);
+    color: var(--text);
+    font-size: 12px;
+  }
+  /* 新增：地址栏右侧两个紧凑型芯片按钮（遵循现有控件高度 28px 与令牌配色） */
+  .ptb-agent-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .ptb-agent-btn.is-on {
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    background: var(--accent-bg);
+    color: var(--accent);
+  }
+  .ptb-agent-btn.is-shared {
+    border-color: color-mix(in srgb, var(--status-done) 40%, var(--border));
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+  }
+  .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: currentColor;
+  }
+  .ptb-canvas {
+    height: 96px;
+    display: grid;
+    place-items: center;
+    background: var(--bg);
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .settings-card {
+    padding: 18px 20px;
+    display: grid;
+    gap: 12px;
+    background: var(--bg-raised);
+  }
+  .toggle-field {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+  .toggle-field.is-dim { opacity: 0.55; }
+  .toggle-field input { margin-top: 3px; }
+</style>
+</head>
+<body>
+  <div>
+    <p class="section-title">1. 深色主题 · 浏览器标签栏 + 工具栏（Agent 自建标签 + 用户已共享标签 + 单标签接管开关 + 全局 Agent 开关）</p>
+    <div class="frame">
+      <div class="ptb-tabs">
+        <div class="ptb-strip">
+          <div class="ptb-tab is-on">
+            <span class="ptb-tab-badge is-shared">共享</span>
+            <span class="ptb-tab-title">控制台登录 · 已授权接管</span>
+            <button class="ptb-tab-x">×</button>
+          </div>
+          <div class="ptb-tab">
+            <span class="ptb-tab-badge is-agent">Agent</span>
+            <span class="ptb-tab-title">localhost:3000/preview</span>
+            <button class="ptb-tab-x">×</button>
+          </div>
+          <div class="ptb-tab">
+            <span class="ptb-tab-title">私人网页（对 Agent 不可见）</span>
+            <button class="ptb-tab-x">×</button>
+          </div>
+        </div>
+        <button class="ptb-ico" title="新标签">＋</button>
+        <button class="ptb-ico" title="独立浏览器">▢</button>
+        <button class="ptb-ico" title="移到独立窗口">↗</button>
+        <button class="ptb-ico" title="关闭全部并清除">🗑</button>
+      </div>
+      <div class="ptb-bar">
+        <button class="ptb-ico">‹</button>
+        <button class="ptb-ico">›</button>
+        <button class="ptb-ico">↻</button>
+        <input class="ptb-url" value="https://console.example.com/dashboard" readonly />
+        <button class="ptb-agent-btn is-shared" title="当前用户标签已共享给 Agent，点击收回">
+          <span class="dot"></span>已共享给 Agent
+        </button>
+        <button class="ptb-agent-btn is-on" title="内置浏览器 Agent MCP 接口已开启，点击关闭">
+          <span class="dot"></span>Agent 接口
+        </button>
+      </div>
+      <div class="ptb-canvas">网页渲染区（WebContentsView，不占用垂直冗余空间）</div>
+    </div>
+  </div>
+
+  <div>
+    <p class="section-title">2. 浅色主题 · 未共享用户标签 + 全局开关关闭态</p>
+    <div class="frame light">
+      <div class="ptb-tabs">
+        <div class="ptb-strip">
+          <div class="ptb-tab is-on">
+            <span class="ptb-tab-title">普通用户标签</span>
+            <button class="ptb-tab-x">×</button>
+          </div>
+          <div class="ptb-tab">
+            <span class="ptb-tab-badge is-agent">Agent</span>
+            <span class="ptb-tab-title">Agent 打开的文档</span>
+            <button class="ptb-tab-x">×</button>
+          </div>
+        </div>
+        <button class="ptb-ico">＋</button>
+        <button class="ptb-ico">▢</button>
+        <button class="ptb-ico">↗</button>
+        <button class="ptb-ico">🗑</button>
+      </div>
+      <div class="ptb-bar">
+        <button class="ptb-ico">‹</button>
+        <button class="ptb-ico">›</button>
+        <button class="ptb-ico">↻</button>
+        <input class="ptb-url" value="https://docs.example.com/" readonly />
+        <button class="ptb-agent-btn" title="允许 Agent 读取/接管当前用户标签">允许 Agent 接管</button>
+        <button class="ptb-agent-btn" title="内置浏览器 Agent MCP 接口已关闭，点击开启">Agent 接口已关</button>
+      </div>
+      <div class="ptb-canvas">网页渲染区</div>
+    </div>
+  </div>
+
+  <div>
+    <p class="section-title">3. 设置页 · 协作与浏览器开关区（沿用 SettingsView 现有 toggle-field 样式）</p>
+    <div class="frame">
+      <div class="settings-card">
+        <label class="toggle-field">
+          <input type="checkbox" checked />
+          <span>允许 Agent 通过内置 MCP 调用内置浏览器（可写任务支持完整页面交互与受控 JS 执行；只读审码/咨询/脑内会议自动限为只读浏览）</span>
+        </label>
+        <label class="toggle-field">
+          <input type="checkbox" />
+          <span>允许 Agent 直接接管全部用户手动打开的内置浏览器标签（默认关闭：仅允许访问 Agent 自建标签及单标签手动点击「允许 Agent 接管」的标签）</span>
+        </label>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

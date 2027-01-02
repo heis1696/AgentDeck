@@ -25,15 +25,19 @@ import {
   drainRoundFeedbackInbox,
   drainTurnActionInbox
 } from '../execution/feedback-store'
-import { type McpActiveReportEntry, type McpTurnActionSnapshot, type McpRunBinding, type ActiveRunEntry, stateOf } from './types'
+import { type McpActiveReportEntry, type McpToolCallOutcome, type McpTurnActionSnapshot, type McpRunBinding, type ActiveRunEntry, stateOf } from './types'
 import { AGENTDECK_MCP_SERVER_NAME, AGENTDECK_MCP_TOOLS, ASYNC_COLLAB_TOOL_NAMES } from './tool-names'
 import { asRecord } from './args'
 import { buildToolDefinitions } from './definitions'
+import { browserToolDefinition, isBrowserReadOnlySnapshot, supportsBrowserTool } from './tools/browser'
 import { executeToolCall } from './execute'
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26'
+
+/** 需要连接/运行中止管理的长操作工具（AbortController 挂 res.close 与 run 退役） */
+const ABORTABLE_TOOL_NAMES = new Set<string>([AGENTDECK_MCP_TOOLS.memoryBudget, AGENTDECK_MCP_TOOLS.browser])
 
 interface JsonRpcRequest {
   jsonrpc?: string
@@ -44,6 +48,39 @@ interface JsonRpcRequest {
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest()
+}
+
+const REVOKED_BATCH_BROWSER_ERROR = '内置浏览器权限已撤销，批量响应中的网页结果已清除'
+
+function extractBrowserBatchMeta(rawArgs: unknown, response: Record<string, unknown>): {
+  action?: string
+  tabIds: string[]
+  succeeded: boolean
+} {
+  const reqArgs = asRecord(rawArgs)
+  const action = typeof reqArgs?.action === 'string' ? reqArgs.action.trim() : undefined
+  const tabIdSet = new Set<string>()
+  if (typeof reqArgs?.tabId === 'string' && reqArgs.tabId.trim()) tabIdSet.add(reqArgs.tabId.trim())
+  const result = asRecord(response.result)
+  const succeeded = result?.isError !== true
+  const content = Array.isArray(result?.content) ? result.content : []
+  for (const block of content) {
+    const rec = asRecord(block)
+    if (!rec || rec.type !== 'text' || typeof rec.text !== 'string') continue
+    try {
+      const parsed = asRecord(JSON.parse(rec.text))
+      if (typeof parsed?.tabId === 'string' && parsed.tabId.trim()) tabIdSet.add(parsed.tabId.trim())
+      if (Array.isArray(parsed?.tabs)) {
+        for (const item of parsed.tabs) {
+          const tab = asRecord(item)
+          if (typeof tab?.id === 'string' && tab.id.trim()) tabIdSet.add(tab.id.trim())
+        }
+      }
+    } catch {
+      // 忽略非 JSON 文本块
+    }
+  }
+  return { action, tabIds: [...tabIdSet], succeeded }
 }
 
 function negotiateProtocolVersion(requested: unknown): string {
@@ -138,6 +175,12 @@ export class McpDelegationServer {
         || initialSnap.canBorrow === true
       ))
       || initialHasInvestigation
+    // 浏览器工具的暴露与只读形态在注册时冻结：会话内设置开关/角色翻转不改写 tools/list（保护 Prompt Cache）；
+    // 运行时仍按实时快照校验（见 tools/browser.ts browserTool）
+    const initialHasBrowserTool = Boolean(binding.browser)
+      && initialSnap.browser?.enabled === true
+      && supportsBrowserTool(initialSnap.roleKind)
+    const initialBrowserReadOnly = isBrowserReadOnlySnapshot(initialSnap)
     const entry: ActiveRunEntry = {
       taskId: binding.taskId,
       token,
@@ -153,6 +196,8 @@ export class McpDelegationServer {
       initialDynamicRoster,
       initialHasFeedbackCapability,
       initialCanBorrowTool,
+      initialHasBrowserTool,
+      initialBrowserReadOnly,
       active: true,
       fallbackState: createRunFeedbackState(binding.taskId, binding.runId)
     }
@@ -407,6 +452,14 @@ export class McpDelegationServer {
     const isBatch = Array.isArray(parsed)
     const messages: unknown[] = Array.isArray(parsed) ? parsed : [parsed]
     const responses: Record<string, unknown>[] = []
+    const browserBatchResponses: Array<{
+      index: number
+      id: string | number | null
+      action?: string
+      tabIds: string[]
+      succeeded: boolean
+      epochBefore?: number
+    }> = []
     for (const raw of messages) {
       const msg = asRecord(raw) as JsonRpcRequest | null
       if (!msg || typeof msg.method !== 'string') {
@@ -414,23 +467,82 @@ export class McpDelegationServer {
         continue
       }
       const isNotification = msg.id === undefined
+      const params = isBatch && messages.length > 1 && msg.method === 'tools/call' ? asRecord(msg.params) : null
+      const isBrowserCall = params?.name === AGENTDECK_MCP_TOOLS.browser
+      const epochBefore = isBrowserCall ? entry.binding.getBrowserAccessEpoch?.() : undefined
       const response = await this.handleRpc(entry, msg, res)
-      if (!isNotification && response) responses.push(response)
+      if (!isNotification && response) {
+        const responseIndex = responses.length
+        responses.push(response)
+        if (isBrowserCall) {
+          const meta = extractBrowserBatchMeta(params?.arguments, response)
+          browserBatchResponses.push({
+            index: responseIndex,
+            id: msg.id ?? null,
+            ...meta,
+            epochBefore
+          })
+        }
+      }
+    }
+
+    if (isBatch && messages.length > 1 && browserBatchResponses.length > 0) {
+      const runState = stateOf(entry)
+      const runInactive = res.destroyed
+        || !entry.active
+        || this.runsByToken.get(entry.token) !== entry
+        || !entry.binding.isActive()
+        || runState.phase !== 'active'
+        || Boolean(entry.binding.feedbackState?.deliveryCheckActive || runState.deliveryCheckActive)
+      const currentEpoch = entry.binding.getBrowserAccessEpoch?.()
+      const checkAccess = (tabId?: string): boolean => {
+        if (!entry.binding.verifyBrowserAccess) return true
+        try { return entry.binding.verifyBrowserAccess(tabId) !== false } catch { return false }
+      }
+      for (const item of browserBatchResponses) {
+        let revoked = runInactive || !checkAccess(undefined)
+        if (!revoked && !(item.action === 'close' && item.succeeded)) {
+          if (currentEpoch !== undefined && item.epochBefore !== undefined && currentEpoch !== item.epochBefore) {
+            revoked = true
+          }
+          if (!revoked && item.tabIds.length > 0) {
+            revoked = item.tabIds.some((tid) => !checkAccess(tid))
+          }
+        }
+        if (!revoked) continue
+        // 彻底替换已缓存的网页文本与 ImageContent 块，杜绝撤权后外发
+        responses[item.index] = {
+          jsonrpc: '2.0',
+          id: item.id,
+          result: {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: JSON.stringify({ ok: false, error: REVOKED_BATCH_BROWSER_ERROR })
+            }]
+          }
+        }
+      }
     }
 
     if (responses.length === 0) {
-      res.writeHead(202, { 'Mcp-Session-Id': entry.sessionHeaderId })
-      res.end()
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(202, { 'Mcp-Session-Id': entry.sessionHeaderId })
+        res.end()
+      }
       return
     }
-    res.writeHead(200, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Mcp-Session-Id': entry.sessionHeaderId
-    })
-    res.end(JSON.stringify(isBatch ? responses : responses[0]))
+    if (!res.destroyed && !res.writableEnded) {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Mcp-Session-Id': entry.sessionHeaderId
+      })
+      res.end(JSON.stringify(isBatch ? responses : responses[0]))
+    }
   }
 
-  private async callMemoryBudget(entry: ActiveRunEntry, args: unknown, res: http.ServerResponse) {
+  /** 长操作工具（内存提额等待审批、浏览器长导航）共用：HTTP 连接断开或 run 退役/换手立即 abort */
+  private callWithAbort(entry: ActiveRunEntry, res: http.ServerResponse, run: (signal: AbortSignal) => Promise<McpToolCallOutcome>): Promise<McpToolCallOutcome> {
     const controller = new AbortController()
     const cancel = () => controller.abort()
     const calls = this.approvalCalls.get(entry) ?? new Set<AbortController>()
@@ -438,13 +550,11 @@ export class McpDelegationServer {
     calls.add(controller)
     res.once('close', cancel)
     if (res.destroyed || this.runsByToken.get(entry.token) !== entry) cancel()
-    try {
-      return await executeToolCall(entry, AGENTDECK_MCP_TOOLS.memoryBudget, args, controller.signal)
-    } finally {
+    return run(controller.signal).finally(() => {
       res.off('close', cancel)
       calls.delete(controller)
       if (!calls.size && this.approvalCalls.get(entry) === calls) this.approvalCalls.delete(entry)
-    }
+    })
   }
 
   private async handleRpc(entry: ActiveRunEntry, msg: JsonRpcRequest, res: http.ServerResponse): Promise<Record<string, unknown> | null> {
@@ -488,14 +598,20 @@ export class McpDelegationServer {
           return { jsonrpc: '2.0', id, error: { code: -32602, message: 'Missing tool name' } }
         }
         try {
-          const outcome = name === AGENTDECK_MCP_TOOLS.memoryBudget
-            ? await this.callMemoryBudget(entry, params.arguments, res)
+          // 长操作工具挂连接/运行中止管理：HTTP 断开或 run 停用时立即 abort，不让调用悬空
+          const outcome = ABORTABLE_TOOL_NAMES.has(name)
+            ? await this.callWithAbort(entry, res, (signal) => executeToolCall(entry, name, params.arguments, signal))
             : await executeToolCall(entry, name, params.arguments)
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(outcome.payload) }],
+              content: [
+                { type: 'text', text: JSON.stringify(outcome.payload) },
+                ...(outcome.images?.length
+                  ? outcome.images.map((image) => ({ type: 'image', data: image.data, mimeType: image.mimeType }))
+                  : [])
+              ],
               isError: outcome.isError
             }
           }

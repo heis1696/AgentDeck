@@ -12,6 +12,7 @@ import { borrowWorker } from './tools/borrow'
 import { handoffPhase, concludeRelay, registerRelayPlan, familyNoteAdd, familyNoteUpdate, familyNoteDelete } from './tools/relay'
 import { memoryRead, memorySearch, memoryUpsert, memoryDelete } from './tools/memory'
 import { memoryBudget } from './tools/memory-budget'
+import { browserTool } from './tools/browser'
 import { teamPlan, teamBlock, teamVerify } from './tools/team-collab'
 import { workerReviews, cloneWorker, tuneWorker, retireWorker, togglePrototype } from './tools/team'
 
@@ -50,6 +51,7 @@ const HANDLERS = new Map<string, ToolHandler>([
   [AGENTDECK_MCP_TOOLS.context, context],
   [AGENTDECK_MCP_TOOLS.todo, todo],
   [AGENTDECK_MCP_TOOLS.memoryBudget, memoryBudget],
+  [AGENTDECK_MCP_TOOLS.browser, browserTool],
   [AGENTDECK_MCP_TOOLS.dispatchWorker, dispatchWorker],
   [AGENTDECK_MCP_TOOLS.followupWorker, followupWorker],
   [AGENTDECK_MCP_TOOLS.submitReview, submitReview],

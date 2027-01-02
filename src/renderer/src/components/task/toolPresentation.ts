@@ -5,6 +5,7 @@ import type { DockEditMetadata } from '../../ui/interaction-center'
 // Renderer display labels for the tools declared in main/mcp-delegation-server/tool-names.ts.
 const agentDeckLabels = new Map(Object.entries({
   ask_user: '询问用户',
+  browser: '内置浏览器',
   context: '读取上下文',
   todo: '更新待办清单',
   read_guidance: '读取执行指引',

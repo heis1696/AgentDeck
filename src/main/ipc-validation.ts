@@ -23,7 +23,7 @@ const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
 
-const settingsKeys = new Set<keyof AppSettings>(['onboarding', 'theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'memoryBudget', 'autoCompact', 'rulesInjectMaxChars', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['onboarding', 'theme', 'skin', 'calmEffects', 'uiFontSize', 'composerPrediction', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'codexControlled', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'browserAgentEnabled', 'browserAgentAllowUserTabs', 'memoryBudget', 'autoCompact', 'rulesInjectMaxChars', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -456,6 +456,8 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   if (input.consultMode !== undefined && !(CONSULT_MODES as readonly string[]).includes(String(input.consultMode))) throw new Error('consultMode 无效')
   if (input.consultEnabled !== undefined && typeof input.consultEnabled !== 'boolean') throw new Error('consultEnabled 必须是布尔值')
   if (input.borrowEnabled !== undefined && typeof input.borrowEnabled !== 'boolean') throw new Error('borrowEnabled 必须是布尔值')
+  if (input.browserAgentEnabled !== undefined && typeof input.browserAgentEnabled !== 'boolean') throw new Error('browserAgentEnabled 必须是布尔值')
+  if (input.browserAgentAllowUserTabs !== undefined && typeof input.browserAgentAllowUserTabs !== 'boolean') throw new Error('browserAgentAllowUserTabs 必须是布尔值')
   return input as Partial<AppSettings>
 }
 

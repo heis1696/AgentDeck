@@ -104,8 +104,8 @@ export function parseTranscriptRow(line: string): AgyTranscriptRecord | null {
   if (Array.isArray(obj.tool_calls)) {
     for (const entry of obj.tool_calls) {
       if (!isJsonObject(entry)) continue
-      const name = jsonString(entry.name)
-      if (name) toolCalls.push({ name, args: entry.args })
+      const name = jsonString(entry.name) || 'tool'
+      toolCalls.push({ name, args: entry.args })
     }
   }
   const truncatedFields: string[] = Array.isArray(obj.truncated_fields)

@@ -48,4 +48,8 @@ export function registerPrivateTabsIpc(ctx: IpcContext) {
   ipcMain.handle('private-tabs:capture', (e) => service(e).capture(e.sender))
   ipcMain.handle('private-tabs:detach-tab', (e, id: unknown, atCursor: unknown) => service(e).detachTab(parseId(id, 'tabId'), atCursor === true))
   ipcMain.handle('private-tabs:attach-all', (e) => service(e).attachAll(e.sender))
+  ipcMain.handle('private-tabs:set-tab-agent-shared', (e, id: unknown, shared: unknown) => {
+    if (typeof shared !== 'boolean') throw new Error('shared 必须是布尔值')
+    service(e).setTabAgentShared(parseId(id, 'tabId'), shared)
+  })
 }

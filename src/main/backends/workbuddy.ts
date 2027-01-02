@@ -18,6 +18,8 @@ import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/think
 import { cliExecutionEnv, isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { inspectCliPath, resolveCli, type ResolvedCli } from './cli-locator'
+import { attachRawArgsCompareKey, resolveBrowserResultToolName, resolveEffectiveBrowserToolName } from '../execution/browser-tool-redact'
+import { isAgentDeckBrowserToolName } from '../mcp-delegation-server/tool-names'
 
 /** WorkBuddy Code CLI 原生 --effort 支持的 6 档（@tencent-ai/codebuddy-code 2.191.3 实测） */
 const WORKBUDDY_EFFORT_VALUES: readonly string[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -313,6 +315,18 @@ export function createWorkbuddyBackend(): AgentBackend {
     ]
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
     const pendingEdits = new Map<string, ToolEditMeta>()
+    /** tool_result 缺失工具名：started 时按 tool_use id 有界记录，result 时只读查询（重复投递仍命中） */
+    const pendingToolNames = new Map<string, string>()
+    const rememberToolName = (toolUseId: string, name: string) => {
+      if (!toolUseId || !name) return
+      if (pendingToolNames.has(toolUseId)) pendingToolNames.delete(toolUseId)
+      pendingToolNames.set(toolUseId, name)
+      while (pendingToolNames.size > 1_000) {
+        const oldest = pendingToolNames.keys().next().value
+        if (oldest === undefined) break
+        pendingToolNames.delete(oldest)
+      }
+    }
     /** 主会话（非子代理）各段发言：跨段累加，保住 <delegate> 标记 */
     const delegationSegments: string[] = []
     const pushDelegation = (text: string) => {
@@ -421,17 +435,20 @@ export function createWorkbuddyBackend(): AgentBackend {
               emit({ kind: 'text', text: jsonString(part.text) })
               pushDelegation(jsonString(part.text))
             } else if (part.type === 'tool_use') {
-              const name = jsonString(part.name)
+              const name = resolveEffectiveBrowserToolName(jsonString(part.name), part.input)
               // 编辑元数据用**未截断**的原始入参算；args 字段仍只给 200 字预览
               const rawArgs = stringifyToolArgs(part.input)
               const edit = parseEditMeta(name, rawArgs)
               const toolUseId = jsonString(part.id)
               if (edit && toolUseId) pendingEdits.set(toolUseId, edit)
+              if (toolUseId && name) rememberToolName(toolUseId, name)
               let toolArgs = ''
               try {
                 toolArgs = JSON.stringify(part.input).slice(0, 200)
               } catch {}
-              emit(toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit))
+              const ev = toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit)
+              if (isAgentDeckBrowserToolName(name)) attachRawArgsCompareKey(ev, part.input)
+              emit(ev)
             }
           }
         } else if (j.type === 'user') {
@@ -441,15 +458,20 @@ export function createWorkbuddyBackend(): AgentBackend {
           for (const value of content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'tool_result') {
-              const preview = typeof part.content === 'string'
-                ? part.content.slice(0, 300)
+              const fullContent = typeof part.content === 'string'
+                ? part.content
                 : Array.isArray(part.content)
-                  ? part.content.map(jsonObject).filter((c) => c.type === 'text').map((c) => jsonString(c.text)).join('\n').slice(0, 300)
+                  ? part.content.map(jsonObject).filter((c) => c.type === 'text').map((c) => jsonString(c.text)).join('\n')
                   : ''
+              const preview = fullContent.slice(0, 300)
               const toolUseId = jsonString(part.tool_use_id)
               const edit = toolUseId ? pendingEdits.get(toolUseId) ?? null : null
               if (toolUseId) pendingEdits.delete(toolUseId)
-              emit(toolEvent('result', '', { ok: !part.is_error, preview, toolId: toolUseId }, edit))
+              const toolName = resolveBrowserResultToolName(
+                toolUseId ? pendingToolNames.get(toolUseId) ?? '' : '',
+                part.content ?? fullContent
+              )
+              emit(toolEvent('result', toolName, { ok: !part.is_error, preview, toolId: toolUseId }, edit))
             }
           }
         } else if (j.type === 'result') {

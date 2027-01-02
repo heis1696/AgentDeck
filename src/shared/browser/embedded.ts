@@ -17,6 +17,12 @@ export interface EmbeddedBrowserTab {
   canGoForward: boolean
   /** 网页打不开或已崩溃时的中文说明；此时网页视图隐藏，由界面显示错误页 */
   error?: string
+  /** 由 Agent 自动创建的标签（用户打开的标签省略此字段） */
+  agentOwned?: boolean
+  /** 仅用户标签有效：用户显式允许 Agent 接管此标签 */
+  agentShared?: boolean
+  /** 创建该标签的 Agent 名称（供标签角标展示） */
+  agentLabel?: string
 }
 
 export interface EmbeddedBrowserSnapshot {
@@ -72,6 +78,8 @@ export interface EmbeddedBrowserApi {
   detachTab: (tabId: string, atCursor?: boolean) => Promise<void>
   /** 把本窗口的全部标签收回主窗口，网页不重新加载 */
   attachAll: () => Promise<void>
+  /** 允许或收回 Agent 对指定用户标签的接管权限 */
+  setTabAgentShared?: (tabId: string, shared: boolean) => Promise<void>
   onUpdated: (cb: (snapshot: EmbeddedBrowserSnapshot) => void) => () => void
   /** 用户在网页里按了 Ctrl+L，或新建了空白标签 */
   onFocusAddress: (cb: () => void) => () => void

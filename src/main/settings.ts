@@ -65,6 +65,12 @@ export function loadSettings(): AppSettings {
     if (!Number.isInteger(merged.maxBorrowsPerTask) || (merged.maxBorrowsPerTask ?? -1) < 0 || (merged.maxBorrowsPerTask ?? 0) > MAX_BORROWS_PER_TASK_LIMIT) {
       merged.maxBorrowsPerTask = DEFAULT_SETTINGS.maxBorrowsPerTask
     }
+    if (typeof merged.browserAgentEnabled !== 'boolean') {
+      merged.browserAgentEnabled = DEFAULT_SETTINGS.browserAgentEnabled
+    }
+    if (typeof merged.browserAgentAllowUserTabs !== 'boolean') {
+      merged.browserAgentAllowUserTabs = DEFAULT_SETTINGS.browserAgentAllowUserTabs
+    }
     // 规则注入预算读取侧归一化：非法/越界值回默认
     if (!Number.isInteger(merged.rulesInjectMaxChars) || (merged.rulesInjectMaxChars ?? 0) < WORKSPACE_RULES_INJECT_MIN_CHARS || (merged.rulesInjectMaxChars ?? 0) > WORKSPACE_RULES_INJECT_CEILING_CHARS) {
       merged.rulesInjectMaxChars = WORKSPACE_RULES_INJECT_MAX_CHARS

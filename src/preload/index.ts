@@ -398,6 +398,7 @@ const api: AgentDeckApi = {
     capture: () => invoke('private-tabs:capture'),
     detachTab: (id, atCursor) => invoke('private-tabs:detach-tab', id, atCursor),
     attachAll: () => invoke('private-tabs:attach-all'),
+    setTabAgentShared: (id, shared) => invoke('private-tabs:set-tab-agent-shared', id, shared),
     onUpdated: (cb) => {
       const listener = (_event: unknown, snapshot: import('../shared/browser/embedded').EmbeddedBrowserSnapshot) => cb(snapshot)
       ipcRenderer.on('private-tabs:updated', listener)

@@ -2,6 +2,8 @@ import { isJsonObject, jsonNumber, jsonObject, jsonString, toolEvent, type JsonO
 import { parseEditMeta, stringifyToolArgs } from '../edit-meta'
 import { extractStepUsage } from './usage'
 import type { AgyTurnContext } from './types'
+import { attachRawArgsCompareKey, resolveBrowserResultToolName, resolveEffectiveBrowserToolName } from '../../execution/browser-tool-redact'
+import { isAgentDeckBrowserToolName } from '../../mcp-delegation-server/tool-names'
 
 function handleSystemMessageStep(ctx: AgyTurnContext, stepIndex: number | undefined): void {
   const { bg } = ctx
@@ -49,8 +51,8 @@ function handleAgentResponseStep(ctx: AgyTurnContext, su: JsonObject, stepIndex:
 function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number | undefined, stepType: string, state: string): void {
   const { bg, steps, settlement, transcript } = ctx
   const info = jsonObject(su.tool_info)
-  const name = jsonString(su.tool_name) || jsonString(info.name) || 'tool'
   const rawParams = info.parameters ?? info.arguments
+  const name = resolveEffectiveBrowserToolName(jsonString(su.tool_name) || jsonString(info.name) || 'tool', rawParams)
   const isTerminal = state === 'DONE' || state === 'ERROR' || state === 'FAILED' || state === 'CANCELED' || state === 'CANCELLED'
 
   // 等待期出现新工具活动 = 回调回合已开始：逐条出队并唤醒（同一行若命中后台登记模式会在下方重新登记）
@@ -63,7 +65,9 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
     const rawArgs = stringifyToolArgs(rawParams)
     const edit = parseEditMeta(name, rawArgs)
     if (stepIndex !== undefined) steps.startedTools.set(stepIndex, { name, edit })
-    settlement.emit(toolEvent('started', name, { args: rawArgs.slice(0, 200), toolId: stepIndex === undefined ? '' : String(stepIndex) }, edit))
+    const ev = toolEvent('started', name, { args: rawArgs.slice(0, 200), toolId: stepIndex === undefined ? '' : String(stepIndex) }, edit)
+    if (isAgentDeckBrowserToolName(name)) attachRawArgsCompareKey(ev, rawParams)
+    settlement.emit(ev)
     if (settlement.settled) return
   }
 
@@ -94,9 +98,10 @@ function handleToolStep(ctx: AgyTurnContext, su: JsonObject, stepIndex: number |
     const ok = state === 'DONE' && !errText && info.is_error !== true
     const preview = (errText || outText).slice(0, 300)
     const durationSec = jsonNumber(su.duration_seconds)
+    const resultName = resolveBrowserResultToolName(prev?.name || name, info.output ?? (errText || outText))
     settlement.emit(toolEvent(
       'result',
-      prev?.name || name,
+      resultName,
       { ok, preview, toolId: stepIndex === undefined ? '' : String(stepIndex), ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}) },
       edit
     ))

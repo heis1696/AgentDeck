@@ -25,6 +25,7 @@ import type { PermissionScope } from '../permission-broker'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
 import { isAgentDeckMcpToolName } from '../mcp-delegation-server/tool-names'
+import { copyRedactedEventCompareKey, createBrowserToolEventSanitizer } from './browser-tool-redact'
 import { runCondition, type RunClaim } from './identity'
 import { contextUsageUpdate } from './context-history'
 import type { RuntimeStatusTracker } from './runtime-status'
@@ -144,6 +145,7 @@ export interface TurnEventsPorts {
 export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest) => BackendSessionEvents {
   return ({ taskId, router, claim, token, stamp, onTurnEnd, onRevokeRegister, onObservedEvent }: TurnEventsRequest): BackendSessionEvents => {
     const life = deps.lifecycle(taskId)
+    const browserSanitizer = createBrowserToolEventSanitizer(taskId)
     const relayObserver = deps.relayStore ? createRelayToolObserver(deps.relayStore, claim) : undefined
     const checkpointObserver = createCheckpointEditObserver(() => deps.taskOf(taskId), claim, stamp.id)
     const active = (kind?: string, terminal = false) => {
@@ -290,7 +292,9 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // Legacy zcode, dsh ACP, and OpenCode CLI fallback text events are
         // durable by contract. Explicit provider live markers stay live, but
         // ordinary text is merged without changing its persistence semantics.
-        let e = { ...incoming, ...(meetingExecution ? { execution: meetingExecution } : {}) }
+        const incomingEvent = meetingExecution ? { ...incoming, execution: meetingExecution } : incoming
+        if (incomingEvent !== incoming) copyRedactedEventCompareKey(incoming, incomingEvent)
+        let e = browserSanitizer.sanitize(incomingEvent)
         if (!active(e.kind)) return
         if (e.kind === 'final') e.execution = { runId: claim.runId, turnId: stamp.id }
         if (e.kind === 'tool') checkpointObserver.observe(e, () => durableActive(e.kind))
@@ -337,7 +341,9 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           // doom-loop state machine for the same tool invocation.
           const data = e.data && typeof e.data === 'object' ? e.data as Record<string, unknown> : {}
           deps.observeWatchdogTool?.(taskId, data)
-          e = { ...e, data: { ...data, runnerDoomHandled: true } }
+          const nextEvent = { ...e, data: { ...data, runnerDoomHandled: true } }
+          copyRedactedEventCompareKey(e, nextEvent)
+          e = nextEvent
         }
         // The append, side effects, and renderer broadcast happen once per
         // bounded batch. A final event remains in the same ordered queue and

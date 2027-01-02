@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { AppWindow, ChevronLeft, ChevronRight, ExternalLink, PanelTop, Plus, RotateCcw, Trash, X } from 'lucide-react'
-import { EMBEDDED_BROWSER_TABS_MAX, type EmbeddedBrowserTab, type EmbeddedBrowserCommand, type EmbeddedBrowserSnapshot } from '../../../../../shared/browser/embedded'
+import { EMBEDDED_BROWSER_TABS_MAX, type EmbeddedBrowserApi, type EmbeddedBrowserTab, type EmbeddedBrowserCommand, type EmbeddedBrowserSnapshot } from '../../../../../shared/browser/embedded'
+import { bridge, useSettings } from '../../../api'
+import { isComposingKey, ui } from '../../../ui/interaction-center'
 import { confirmDialog } from '../../../ui/Confirm'
-import { isComposingKey } from '../../../ui/interaction-center'
 import { describeIpcError } from '../ipc-error'
 import { PROXY_LABEL, PROXY_MODES } from '../proxy-labels'
 import {
@@ -21,6 +22,40 @@ function tabLabel(tab: EmbeddedBrowserTab): string {
 
 function IconButton({ label, disabled, onClick, children }: { label: string; disabled?: boolean; onClick: () => void; children: ReactNode }) {
   return <button type="button" className="ptb-ico" title={label} aria-label={label} disabled={disabled} onClick={onClick}>{children}</button>
+}
+
+/** 工具栏右侧的 Agent 接管与接口开关 */
+function AgentControls({ host, api, active, locked }: {
+  host: EmbeddedBrowserSnapshot['host']
+  api: EmbeddedBrowserApi | undefined
+  active: EmbeddedBrowserTab | undefined
+  locked: boolean
+}) {
+  const { settings, update } = useSettings()
+  const enabled = settings?.browserAgentEnabled !== false
+  const shareTarget = settings && active && !active.agentOwned && api?.setTabAgentShared && enabled && settings.browserAgentAllowUserTabs !== true
+    ? active
+    : undefined
+  const shared = Boolean(shareTarget?.agentShared)
+  const toggleEnabled = () => {
+    update({ browserAgentEnabled: !enabled }).catch((cause) => ui.toast.error(`设置保存失败：${describeIpcError(cause)}`))
+  }
+  return <>
+    {shareTarget && <button type="button" className={`ptb-agent-btn${shared ? ' is-shared' : ''}`} data-ptb-share-toggle
+      aria-pressed={shared} disabled={locked}
+      title={shared ? '当前用户标签已共享给 Agent，点击收回' : '允许 Agent 读取/接管当前用户标签'}
+      onClick={() => void runEmbeddedBrowser((target) => target.setTabAgentShared!(shareTarget.id, !shareTarget.agentShared))}>
+      {shared && <span className="ptb-agent-dot" aria-hidden="true" />}
+      {shared ? '已共享给 Agent' : '允许 Agent 接管'}
+    </button>}
+    {host === 'panel' && settings && <button type="button" className={`ptb-agent-btn${enabled ? ' is-on' : ''}`} data-ptb-agent-toggle
+      aria-pressed={enabled}
+      title={enabled ? '内置浏览器 Agent MCP 接口已开启，点击关闭' : '内置浏览器 Agent MCP 接口已关闭，点击开启'}
+      onClick={toggleEnabled}>
+      {enabled && <span className="ptb-agent-dot" aria-hidden="true" />}
+      {enabled ? 'Agent 接口' : 'Agent 接口已关'}
+    </button>}
+  </>
 }
 
 /** 标签条、工具栏和内容区；主窗口的浏览器页与独立窗口共用 */
@@ -213,7 +248,13 @@ export function EmbeddedBrowserPane({ host, onOpenExternal }: {
               onMouseDown={(event) => { if (event.button === 1) event.preventDefault() }}
               onAuxClick={(event) => { if (event.button === 1) close(tab.id) }}>
               <button type="button" role="tab" aria-selected={on} tabIndex={on || (!activeId && index === 0) ? 0 : -1}
-                title={tabLabel(tab)} disabled={locked} onClick={() => select(tab.id)} onKeyDown={(event) => onTabKey(event, index)}>{tabLabel(tab)}</button>
+                title={tab.agentOwned && tab.agentLabel ? `${tabLabel(tab)} · 来自 ${tab.agentLabel}` : tabLabel(tab)}
+                disabled={locked} onClick={() => select(tab.id)} onKeyDown={(event) => onTabKey(event, index)}>
+                {tab.agentOwned
+                  ? <span className="ptb-tab-badge is-agent" data-ptb-agent-badge>Agent</span>
+                  : tab.agentShared && <span className="ptb-tab-badge is-shared" data-ptb-shared-badge>共享</span>}
+                <span className="ptb-tab-title">{tabLabel(tab)}</span>
+              </button>
               <IconButton label="关闭标签" disabled={locked} onClick={() => close(tab.id)}><X aria-hidden="true" /></IconButton>
             </div>
           })}
@@ -242,6 +283,7 @@ export function EmbeddedBrowserPane({ host, onOpenExternal }: {
           }}
           onFocus={(event) => event.currentTarget.select()}
           onKeyDown={onUrlKey} />
+        {typeof bridge?.settings?.onUpdated === 'function' && <AgentControls host={host} api={api} active={active} locked={locked} />}
         {active?.loading && !clearing && <div className="ptb-load" role="progressbar" aria-label="正在加载" />}
       </div>
       {notice && !clearing && <p className="ptb-note" role="alert" data-ptb-note>{notice}</p>}

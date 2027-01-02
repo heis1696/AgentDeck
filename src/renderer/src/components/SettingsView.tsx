@@ -22,6 +22,7 @@ import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import { AutoCompactSettingsCard } from './AutoCompactSettingsCard'
+import { BrowserAgentSettings } from './BrowserAgentSettings'
 import { RuntimeView } from './RuntimeView'
 import { UpdatePanel } from './UpdatePanel'
 import { SettingsMemoryProtectionField } from './MemoryBudgetFields'
@@ -703,6 +704,7 @@ function AdvancedSection() {
           hint="单个任务内领队最多可发起几次 1v1 专项咨询（含续聊轮次；0 = 禁用，默认 3 次）"
           onCommit={(v) => save({ maxConsultsPerTask: v })}
         />
+        <BrowserAgentSettings settings={settings} onSave={save} />
       </section>
 
       <section className="settings-card">

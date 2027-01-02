@@ -38,7 +38,8 @@ export const SIDECAR_UNSUPPORTED_WIRING: Record<Exclude<HostWiringPoint, Sidecar
   attachInvestigate: '不开放只读调查',
   attachMeetingGuard: '没有会议控制器，无会议准入可查',
   attachMeetingsLookup: '没有会议控制器，会议成员家族经任务记录回溯',
-  attachIssueOps: '审核裁决、评审记录与 Issue 评论口只在主进程装配'
+  attachIssueOps: '审核裁决、评审记录与 Issue 评论口只在主进程装配',
+  attachEmbeddedBrowser: '内置浏览器只在 Electron 主进程存在，sidecar 无窗口与 WebContentsView'
 }
 
 function readJson(file: string): unknown {

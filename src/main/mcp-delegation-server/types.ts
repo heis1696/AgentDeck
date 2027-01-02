@@ -5,6 +5,7 @@ import type { UserQuestionRequest } from '../../shared/user-question'
 import type { FamilyNoteMutationResult, RelayConclusionInput } from '../../shared/family'
 import type { RelayPlanCall } from '../../shared/relay-progress'
 import type { MemoryBudgetCall, MemoryBudgetResult } from '../../shared/memory-budget'
+import type { BrowserAgentCall, BrowserAgentResult } from '../../shared/browser/agent'
 import type { ThinkingLevel, TodoItem } from '../../shared/types'
 import type { CollabProtocol, DispatchDeliveryIdentity, DispatchFactInput } from '../../shared/dispatch-identity'
 import type { DispatchDeliveryFailure } from '../execution/child-delivery'
@@ -52,6 +53,8 @@ export interface McpToolDefinition {
 export interface McpToolCallOutcome {
   payload: Record<string, unknown>
   isError: boolean
+  /** MCP ImageContent 附件（如浏览器截图）：server 层剥离出 JSON 文本单独成块回传 */
+  images?: Array<{ data: string; mimeType: string }>
 }
 
 export interface McpActiveReportEntry {
@@ -132,6 +135,8 @@ export interface McpContextSnapshot {
   collabProtocol?: CollabProtocol
   /** 联合攻坚实时计划、进度、依赖与阻塞；普通任务缺省 */
   teamCollab?: ReturnType<typeof buildTeamCollabView>
+  /** 内置可见浏览器实时运行态（仅挂接浏览器服务时返回；enabled 为设置总开关实时值） */
+  browser?: { enabled: boolean; readOnly: boolean; allowUserTabs: boolean }
 }
 
 /** 由 TaskRunner 注入给单个 Run 的 MCP 宿主上下文端口 */
@@ -237,6 +242,12 @@ export interface McpRunBinding extends DeliveryToolPorts {
     update: (noteId: string, content: string) => FamilyNoteMutationResult
     remove: (noteId: string) => FamilyNoteMutationResult
   }
+  /** 内置可见浏览器动作端口（TaskRunner 按浏览器服务挂接；未挂接时工具不暴露） */
+  browser?: (call: BrowserAgentCall, connectionSignal?: AbortSignal) => Promise<BrowserAgentResult>
+  /** 批量响应发出前复验实时浏览器授权与目标标签访问权（撤权或失活时返回 false） */
+  verifyBrowserAccess?: (tabId?: string) => boolean
+  /** 浏览器单调递增授权代次（用于识别批内撤权后重授或无 tabId 响应的缓存失效） */
+  getBrowserAccessEpoch?: () => number | undefined
 }
 
 export interface ActiveRunEntry {
@@ -263,6 +274,10 @@ export interface ActiveRunEntry {
   initialHasFeedbackCapability: boolean
   /** 会话注册时的借调工具暴露资格（(leader || solo) && canBorrow===true），避免 canBorrow 翻转导致工具增删 */
   initialCanBorrowTool: boolean
+  /** 会话注册时的浏览器工具暴露资格（挂接端口 && 快照 enabled && 角色支持），rebind 复用会话时不刷新（保护 Prompt Cache） */
+  initialHasBrowserTool: boolean
+  /** 会话注册时的浏览器只读形态（决定 tools/list 中 browser 的 schema 形态；rebind 不刷新） */
+  initialBrowserReadOnly: boolean
   /** 当前是否有活跃执行（idle 期设为 false，拒绝闲置调用但保留常驻会话 Token 供 followUp 重绑） */
   active: boolean
   /** 当 binding 未注入 RunFeedbackState（独立单测/兼容调用方）时的隔离回退状态 */

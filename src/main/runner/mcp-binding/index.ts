@@ -14,6 +14,7 @@ import type { McpRunBinding } from '../../mcp-delegation-server'
 import type { TaskExpectation, TaskStore } from '../../store'
 import type { DispatchRecovery } from '../dispatch-recovery'
 import { createAskUserHandlers, type AskUserPorts } from './ask-user'
+import { createBrowserHandler, type BrowserBindingPorts } from './browser'
 import { createCouncilBorrowHandlers, createRelayHandlers, type CouncilBorrowPorts, type RelayPorts } from './collab'
 import { createLiveContextReader, type LiveContextPorts, type McpBindingContext } from './context'
 import { createContextSnapshotHandlers, type ContextSnapshotPorts } from './context-snapshot'
@@ -48,6 +49,8 @@ export interface McpBindingPortGroups {
   familyNotes: FamilyNotesPorts
   memory: MemoryPorts
   memoryBudget?: MemoryBudgetPorts
+  /** 内置可见浏览器端口（按浏览器服务是否可用挂接；缺省时 agentdeck_browser 不暴露） */
+  browser?: BrowserBindingPorts
   teamEvolution: TeamEvolutionPorts
   councilBorrow: CouncilBorrowPorts
   todo?: {
@@ -90,6 +93,7 @@ export function createMcpRunBinding(
     inspectDelivery: input => inspectDeliveries(deliveryContext(input.selections, false), input),
     applyDelivery: input => applyDeliveries(deliveryContext(input.selections, true), input)
   } : {}
+  const browserHandlers = groups.browser ? createBrowserHandler(ctx, groups.browser, feedbackState) : undefined
   return {
     taskId,
     runId: claim.runId,
@@ -102,6 +106,7 @@ export function createMcpRunBinding(
     describePendingAsyncWork: () => (ports.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
     ...createAskUserHandlers(ctx, groups.askUser),
     ...(groups.memoryBudget && { memoryBudget: createMemoryBudgetHandler(ctx, groups.memoryBudget) }),
+    ...(browserHandlers ?? {}),
     ...(todo && {
       todo: (todos) => {
         if (todos === undefined) return { ok: true, todos: todo.store.readTodoItems(taskId) }

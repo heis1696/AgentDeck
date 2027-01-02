@@ -7,12 +7,22 @@ import {
 } from 'electron'
 import { randomUUID } from 'node:crypto'
 import type { ExternalProxy } from '../../../shared/browser/external'
+import type { BrowserAgentConsoleEntry } from '../../../shared/browser/agent'
+import {
+  appendTabConsoleLog,
+  createHiddenAgentHostWindow,
+  ensureViewHasViewportBounds,
+  type EmbeddedBrowserAgentBridge,
+  type EmbeddedBrowserAgentTabRecord
+} from './agent-bridge'
+export type { EmbeddedBrowserAgentBridge, EmbeddedBrowserAgentTabRecord } from './agent-bridge'
 import {
   EMBEDDED_BROWSER_TABS_MAX, EMBEDDED_TABS_MIN_ELECTRON,
   type EmbeddedBrowserTab, type EmbeddedBrowserCommand, type EmbeddedBrowserTabNavigateInput, type EmbeddedBrowserSnapshot, type EmbeddedViewBounds
 } from '../../../shared/browser/embedded'
 import { isFrameUrlAllowed, isPageUrl, parseAddress } from './tab-url'
 import { createTabWindow } from './tab-window'
+import { CLEAR_FAILED, closeContents, loadError, muteLoadWarning, prepareSession, sameProxy, wipeSession, within } from './session-helpers'
 
 export interface EmbeddedBrowserOptions {
   getMainWindow: () => BrowserWindow | null
@@ -20,6 +30,9 @@ export interface EmbeddedBrowserOptions {
   resolveTarget: () => { devUrl?: string; htmlPath: string }
   preloadPath: string
   iconPath: string
+  /** 可选：当前是否开启全局共享全部用户标签（决定未单标签共享的用户标签是否实时采集控制台） */
+  isBrowserAgentEnabled?: () => boolean
+  isAllUserTabsShared?: () => boolean
 }
 
 export interface EmbeddedBrowserService {
@@ -27,7 +40,7 @@ export interface EmbeddedBrowserService {
   snapshot(sender?: WebContents): EmbeddedBrowserSnapshot
   /** auto：界面自动补的空白标签，收回独立窗口时可以去掉 */
   newTab(sender?: WebContents, auto?: boolean): string
-  navigate(input: EmbeddedBrowserTabNavigateInput): Promise<void>
+  navigate(input: EmbeddedBrowserTabNavigateInput, assertAllowed?: () => void): Promise<void>
   select(tabId: string): void
   command(tabId: string, command: EmbeddedBrowserCommand): void
   closeTab(tabId: string): Promise<void>
@@ -38,6 +51,10 @@ export interface EmbeddedBrowserService {
   detachTab(tabId: string, atCursor?: boolean): Promise<void>
   /** 把 sender 窗口的全部标签收回主窗口 */
   attachAll(sender: WebContents): void
+  /** 允许或收回 Agent 对指定用户标签的接管权限 */
+  setTabAgentShared(tabId: string, shared: boolean): void
+  /** 仅供主进程内 Agent 自动化控制器使用的窄内部桥接（不经 IPC 暴露） */
+  agentBridge(): EmbeddedBrowserAgentBridge
   /** 调用方是否为主窗口或独立窗口 */
   accepts(sender: WebContents): boolean
   dispose(): Promise<void>
@@ -60,6 +77,11 @@ interface Tab extends EmbeddedBrowserTab {
   lastError?: string
   /** 重试前错误页在历史里的位置；重试产生新页面后删掉，否则「后退」会回到它 */
   retryFrom?: number
+  ownerTaskId?: string
+  ownerRunId?: string
+  ownerLabel?: string
+  agentShared?: boolean
+  consoleLogs: BrowserAgentConsoleEntry[]
   view?: WebContentsView
   parent?: BrowserWindow
 }
@@ -69,117 +91,10 @@ interface Current { session: Session; proxy: ExternalProxy; ready: Promise<void>
 const CLEAR_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 2_500
 const CAPTURE_TIMEOUT_MS = 2_000
-/** 卡死的网页不会响应关闭，超过这个时间就结束它的渲染进程 */
-const CLOSE_TIMEOUT_MS = 1_000
 const BROADCAST_MS = 50
-const CLEAR_FAILED = '部分数据没能清除，退出 AgentDeck 后会释放'
-const CLIPBOARD_WRITE = 'clipboard-sanitized-write'
 
 const alive = (window: BrowserWindow | null | undefined): window is BrowserWindow => !!window && !window.isDestroyed()
 const cleanTitle = (title: string): string => title.replace(/\p{Cc}/gu, '').slice(0, 200)
-
-/** 等待有上限；到时返回 undefined，原操作继续在后台进行 */
-function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
-  let timer: NodeJS.Timeout
-  return Promise.race([
-    work,
-    new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms) })
-  ]).finally(() => clearTimeout(timer))
-}
-
-function loadError(code: number): string {
-  const reason = [-105, -137].includes(code) ? '找不到这个网站，请检查网址'
-    : [-111, -115, -120, -121, -127, -130, -136, -140].includes(code) ? '代理连不上，请检查代理设置'
-      : code <= -200 && code > -300 ? '网站的证书不安全，已停止打开'
-        : code === -106 ? '没有连接网络'
-          : [-7, -100, -101, -102, -103, -104, -108, -109, -118].includes(code) ? '连不上这个网站'
-            : '网页打不开'
-  return `${reason}（错误 ${code}）`
-}
-
-const sameProxy = (a: ExternalProxy, b: ExternalProxy): boolean =>
-  a.mode === b.mode && (a.mode !== 'custom' || b.mode !== 'custom' || a.server === b.server)
-
-/** 正处在「加载失败、警告即将输出」这一小段时间里的网页 */
-const failing = new Set<WebContents>()
-let restoreWarning: (() => void) | undefined
-
-/**
- * Electron 在 did-fail-provisional-load 与 did-fail-load 之间同步输出一条带完整网址的警告（含子框架）。
- * 只在这一小段时间里丢掉它；多个网页同时失败时共用一层包装，全部结束才恢复。
- */
-function muteLoadWarning(contents: WebContents): void {
-  const done = () => {
-    if (failing.delete(contents) && !failing.size) restoreWarning?.()
-  }
-  contents.on('did-fail-provisional-load', (_event, code) => {
-    if (code === -3) return
-    failing.add(contents)
-    if (!restoreWarning) {
-      const original = process.emitWarning
-      process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
-        if (String(warning).startsWith('Failed to load URL:')) return
-        ;(original as (...args: unknown[]) => void).call(process, warning, ...rest)
-      }) as typeof process.emitWarning
-      restoreWarning = () => {
-        process.emitWarning = original
-        restoreWarning = undefined
-      }
-    }
-    // did-fail-load 没有到来时的兜底
-    setImmediate(done)
-  })
-  contents.on('did-fail-load', done)
-}
-
-/** 去掉应用名与 Electron，Chrome 只保留主版本，与普通 Chrome 一致 */
-function plainUserAgent(value: string): string {
-  return value
-    .replace(/(\(KHTML, like Gecko\)) .*?(Chrome\/\d+)\S*/, '$1 $2.0.0.0')
-    .replace(/ (?:Electron|AgentDeck)\/\S+/gi, '')
-}
-
-function prepareSession(target: Session, downloads: Set<DownloadItem>): void {
-  // 必须最先关闭：拼写检查会从 Google 下载词典
-  target.setSpellCheckerEnabled(false)
-  target.setUserAgent(plainUserAgent(target.getUserAgent()))
-  target.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === CLIPBOARD_WRITE))
-  target.setPermissionCheckHandler((_contents, permission) => (permission as string) === CLIPBOARD_WRITE)
-  target.setDevicePermissionHandler(() => false)
-  target.setDisplayMediaRequestHandler((_request, callback) => callback(null))
-  target.on('will-download', (_event, item) => {
-    // 不设保存路径，Electron 就会弹出系统保存对话框，取消即中止。
-    // 不用 file-dialog.ts：它会把保存目录写进 userData
-    item.setSaveDialogOptions({ title: '保存下载的文件' })
-    downloads.add(item)
-    item.once('done', () => downloads.delete(item))
-  })
-}
-
-/** close() 是异步的：网页的 unload 脚本跑完才真正销毁，必须等它结束再清除，否则可能写回数据 */
-async function closeContents(contents: WebContents): Promise<void> {
-  if (contents.isDestroyed()) return
-  const gone = new Promise<void>((resolve) => contents.once('destroyed', () => resolve()))
-  // 默认不等待 beforeunload
-  contents.close()
-  await within(gone, CLOSE_TIMEOUT_MS)
-  if (contents.isDestroyed()) return
-  contents.forcefullyCrashRenderer()
-  contents.close()
-  await gone
-}
-
-async function wipeSession(target: Session): Promise<void> {
-  // 先断开连接，避免还在传输的响应写回数据
-  const first = await Promise.allSettled([(async () => target.closeAllConnections())()])
-  const rest = await Promise.allSettled([
-    (async () => target.clearStorageData())(),
-    (async () => target.clearCache())(),
-    (async () => target.clearAuthCache())(),
-    (async () => target.clearHostResolverCache())()
-  ])
-  if ([...first, ...rest].some((item) => item.status === 'rejected')) throw new Error(CLEAR_FAILED)
-}
 
 export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): EmbeddedBrowserService {
   const supported = Number.parseInt(process.versions.electron ?? '', 10) >= EMBEDDED_TABS_MIN_ELECTRON
@@ -187,7 +102,9 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
   let revision = 0
   const home: Surface = { bounds: null }
   const popped = new Set<Surface>()
-  let current: Current | undefined
+  /** 按归属隔离内存会话：用户标签共用 'user'，各任务自建 Agent 标签按 'agent:<taskId>' 独立分区 */
+  const sessions = new Map<string, Current>()
+  let activeProxy: ExternalProxy | undefined
   let proxyMode: ExternalProxy['mode'] | undefined
   let error: string | undefined
   let clearing: Promise<void> | undefined
@@ -198,8 +115,32 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
   const uncleared = new Set<Session>()
   const downloads = new Set<DownloadItem>()
   const closingContents = new Set<Promise<void>>()
+  const failedCloses = new Set<WebContents>()
   const watched = new WeakSet<BrowserWindow>()
   const closingWindows = new WeakSet<BrowserWindow>()
+  const clearListeners = new Set<() => void | boolean>()
+  let clearResourceFailed = false
+  let closeFailed = false
+  const accessListeners = new Set<(tabId?: string) => void>()
+  let hiddenHost: BrowserWindow | undefined
+
+  const destroyHiddenHost = (): void => {
+    const host = hiddenHost
+    hiddenHost = undefined
+    if (alive(host)) host.destroy()
+  }
+  const notifyCleared = (): void => {
+    clearResourceFailed = false
+    for (const listener of [...clearListeners]) {
+      try { if (listener() === false) clearResourceFailed = true } catch { clearResourceFailed = true; /* 清理回调失败不阻断关闭 */ }
+    }
+  }
+  const notifyAccessChanged = (tabId?: string): void => {
+    for (const listener of [...accessListeners]) {
+      try { listener(tabId) } catch { /* 撤权回调失败不阻断关闭 */ }
+    }
+  }
+  const sessionKeyOf = (tab: Pick<Tab, 'ownerTaskId'>): string => tab.ownerTaskId ? `agent:${tab.ownerTaskId}` : 'user'
 
   const mainWindow = (): BrowserWindow | undefined => {
     const window = options.getMainWindow()
@@ -234,8 +175,12 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       supported, revision, host: surface === home ? 'panel' : 'window', clearing: !!clearing,
       total: tabs.length,
       pages: tabs.filter((tab) => tab.url).length,
-      tabs: tabsOf(surface).map(({ id, url, title, loading, canGoBack, canGoForward, error: tabError }) => ({
-        id, url, title, loading, canGoBack, canGoForward, ...(tabError ? { error: tabError } : {})
+      tabs: tabsOf(surface).map(({ id, url, title, loading, canGoBack, canGoForward, error: tabError, ownerTaskId, ownerLabel, agentShared }) => ({
+        id, url, title, loading, canGoBack, canGoForward,
+        ...(tabError ? { error: tabError } : {}),
+        ...(ownerTaskId ? { agentOwned: true } : {}),
+        ...(ownerLabel ? { agentLabel: ownerLabel } : {}),
+        ...(agentShared ? { agentShared: true } : {})
       })),
       ...(surface.activeId ? { activeId: surface.activeId } : {}),
       ...(proxyMode ? { proxyMode } : {}),
@@ -402,29 +347,34 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
 
   // ---- 会话 ----
 
-  /** requested 省略时沿用已有会话；与已有会话不同必须报错，不能悄悄改走别的网络 */
-  function openSession(requested?: ExternalProxy): Current {
-    if (current) {
-      if (requested && !sameProxy(requested, current.proxy)) throw new Error('其他窗口已用另一种代理设置打开了网页，关掉所有网页后才能重选')
-      return current
+  /** requested 省略时沿用已有代理；与已有会话代理不同必须报错；用户与各 Agent 任务各自独立内存分区 */
+  function openSession(scopeKey: string, requested?: ExternalProxy): Current {
+    if (activeProxy && requested && !sameProxy(requested, activeProxy)) {
+      throw new Error('其他窗口已用另一种代理设置打开了网页，关掉所有网页后才能重选')
     }
-    const proxy = requested ?? { mode: 'system' }
-    const target = session.fromPartition(`private-tabs-${randomUUID()}`, { cache: false })
+    const existing = sessions.get(scopeKey)
+    if (existing) {
+      if (requested && !sameProxy(requested, existing.proxy)) throw new Error('其他窗口已用另一种代理设置打开了网页，关掉所有网页后才能重选')
+      return existing
+    }
+    const proxy = requested ?? activeProxy ?? { mode: 'system' }
+    const prefix = scopeKey === 'user' ? 'private-tabs-' : 'private-tabs-agent-'
+    const target = session.fromPartition(`${prefix}${randomUUID()}`, { cache: false })
     prepareSession(target, downloads)
-    const owns = () => current?.session === target
+    activeProxy = proxy
+    const owns = () => sessions.get(scopeKey)?.session === target
     const opened: Current = {
       session: target,
       proxy,
       ready: (async () => {
-        // 让 current 先赋值；setProxy 同步抛错时才能正确撤销
         await Promise.resolve()
         try {
           await target.setProxy(proxy.mode === 'custom'
             ? { proxyRules: proxy.server, proxyBypassRules: '<-loopback>' }
             : { mode: proxy.mode })
         } catch {
-          if (owns()) current = undefined
-          // 不带原始错误，它可能含代理地址
+          if (owns()) sessions.delete(scopeKey)
+          if (!sessions.size) activeProxy = undefined
           throw new Error('代理设置失败，网页没有打开')
         }
         if (owns()) {
@@ -433,37 +383,54 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
         }
       })()
     }
-    current = opened
+    sessions.set(scopeKey, opened)
     return opened
+  }
+
+  function retireSession(scopeKey: string): void {
+    const entry = sessions.get(scopeKey)
+    if (!entry) return
+    sessions.delete(scopeKey)
+    uncleared.add(entry.session)
+    const closed = Promise.all(closingContents)
+    void closed.then(() => { if (closeFailed) throw new Error(CLEAR_FAILED); return wipeSession(entry.session) }).then(() => { uncleared.delete(entry.session) }, () => {})
   }
 
   function clearAll(limit = CLEAR_TIMEOUT_MS): Promise<void> {
     if (clearing) return clearing
+    closeFailed = false
+    for (const contents of failedCloses) closeViewContents(contents)
+    notifyAccessChanged(undefined)
     for (const tab of tabs) destroyView(tab)
+    destroyHiddenHost()
+    notifyCleared()
     tabs = []
     for (const surface of surfaces()) surface.activeId = undefined
     for (const item of downloads) item.cancel()
     downloads.clear()
-    if (current) uncleared.add(current.session)
-    current = undefined
+    for (const entry of sessions.values()) uncleared.add(entry.session)
+    sessions.clear()
+    activeProxy = undefined
     const closed = Promise.all(closingContents)
     const work = Promise.all([...uncleared].map(async (target) => {
       await closed
+      if (closeFailed) return
       try { await wipeSession(target) } catch { return }
       uncleared.delete(target)
       // 超时之后才清完的，撤回失败提示
-      if (!clearing && error && !uncleared.size) {
+      if (!clearing && error && !uncleared.size && !closeFailed && !failedCloses.size && !clearResourceFailed) {
         error = undefined
         changed()
       }
     }))
     clearing = (async () => {
-      await within(work, limit)
-      clearing = undefined
-      proxyMode = undefined
-      error = uncleared.size ? CLEAR_FAILED : undefined
-      for (const surface of [...popped]) destroyWindow(surface)
-      changed()
+      try { await within(work, limit) } finally {
+        clearing = undefined
+        proxyMode = undefined
+        error = uncleared.size || closeFailed || failedCloses.size || clearResourceFailed ? CLEAR_FAILED : undefined
+        for (const surface of [...popped]) destroyWindow(surface)
+        changed()
+      }
     })()
     error = undefined
     changed()
@@ -472,7 +439,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
 
   /** 所有窗口都没有网页了就清除；只剩空白标签也算，否则数据会一直留着 */
   function clearIfUnused(): Promise<void> | undefined {
-    if (!tabs.length || (current && !tabs.some(hasPage))) return clearAll()
+    if (!tabs.length || (sessions.size > 0 && !tabs.some(hasPage))) return clearAll()
     return undefined
   }
 
@@ -480,7 +447,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
 
   function addTab(surface: Surface, index = tabs.length): Tab {
     if (tabs.length >= EMBEDDED_BROWSER_TABS_MAX) throw new Error(`最多打开 ${EMBEDDED_BROWSER_TABS_MAX} 个标签`)
-    const tab: Tab = { surface, id: randomUUID(), url: '', wanted: '', title: '', loading: false, canGoBack: false, canGoForward: false }
+    const tab: Tab = { surface, id: randomUUID(), url: '', wanted: '', title: '', loading: false, canGoBack: false, canGoForward: false, consoleLogs: [] }
     tabs.splice(index, 0, tab)
     return tab
   }
@@ -491,6 +458,13 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
     changed()
   }
 
+  function closeViewContents(contents: WebContents): void {
+    failedCloses.delete(contents)
+    const closing = closeContents(contents).catch(() => { closeFailed = true; failedCloses.add(contents) })
+      .finally(() => closingContents.delete(closing))
+    closingContents.add(closing)
+  }
+
   function destroyView(tab: Tab): void {
     const view = tab.view
     if (!view) return
@@ -498,19 +472,22 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
     detach(tab)
     // 先清掉引用，之后到达的事件都会被忽略
     tab.view = undefined
-    const closing = closeContents(view.webContents).finally(() => closingContents.delete(closing))
-    closingContents.add(closing)
+    tab.consoleLogs.length = 0
+    closeViewContents(view.webContents)
   }
 
   async function removeTab(id: string): Promise<void> {
     const tab = tabs.find((item) => item.id === id)
     if (!tab) return
+    notifyAccessChanged(id)
     const { surface } = tab
+    const scopeKey = sessionKeyOf(tab)
     leave(tab)
     tabs = tabs.filter((item) => item !== tab)
     destroyView(tab)
     const cleared = clearIfUnused()
     if (cleared) return cleared
+    if (!tabs.some((item) => sessionKeyOf(item) === scopeKey && hasPage(item))) retireSession(scopeKey)
     if (surface !== home && !tabsOf(surface).length) destroyWindow(surface)
     layout()
     changed()
@@ -528,14 +505,21 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
   }
 
   function openFromPage(opener: Tab, url: string, background: boolean, loadOptions?: LoadURLOptions): void {
-    if (!current || clearing || disposed || !tabs.includes(opener) || !isPageUrl(url)) return
+    const openerSession = opener.view?.webContents.session ?? sessions.get(sessionKeyOf(opener))?.session
+    if (!openerSession || clearing || disposed || !tabs.includes(opener) || !isPageUrl(url)) return
     if (tabs.length >= EMBEDDED_BROWSER_TABS_MAX) return
     const { surface } = opener
     const tab = addTab(surface, tabs.indexOf(opener) + 1)
+    // 仅 Agent 自建标签继承任务归属；用户共享标签新开子标签默认保持私密，不自动扩大授权
+    if (opener.ownerTaskId) {
+      tab.ownerTaskId = opener.ownerTaskId
+      tab.ownerRunId = opener.ownerRunId
+      tab.ownerLabel = opener.ownerLabel
+    }
     // 后台标签里的网页不能抢走用户正在看的标签
     const switchTo = !background && surface.activeId === opener.id
     if (switchTo) surface.activeId = tab.id
-    load(tab, current.session, url, loadOptions)
+    load(tab, openerSession, url, loadOptions)
     if (switchTo && windowOf(surface)?.isFocused()) focusActive(surface)
   }
 
@@ -573,7 +557,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
     if (!input.control || input.alt || input.shift) return undefined
     if (key === 'l') return () => focusAddress(surface)
     if (key === 't') return () => { if (!clearing && tabs.length < EMBEDDED_BROWSER_TABS_MAX) { activate(addTab(surface)); focusAddress(surface) } }
-    if (key === 'w') return () => { void removeTab(tab.id).then(() => focusActive(surface)) }
+    if (key === 'w') return () => { void removeTab(tab.id).then(() => focusActive(surface)).catch(() => {}) }
     return undefined
   }
 
@@ -689,6 +673,9 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       if (!input.isAutoRepeat) setImmediate(() => { if (owned()) run() })
     })
     contents.on('context-menu', (_event, params) => { if (owned()) showMenu(tab, contents, params) })
+    contents.on('console-message', (event) => {
+      if (owned() && (options.isBrowserAgentEnabled?.() ?? true) && (tab.ownerTaskId || tab.agentShared || options.isAllUserTabsShared?.())) appendTabConsoleLog(tab.consoleLogs, event)
+    })
 
     contents.on('did-start-navigation', (details) => {
       if (!owned() || !details.isMainFrame || details.isSameDocument || !isFrameUrlAllowed(details.url, true)) return
@@ -701,6 +688,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       tab.url = url
       tab.title = ''
       tab.error = tab.lastError = undefined
+      tab.consoleLogs.length = 0
       dropRetried()
       update()
     })
@@ -743,12 +731,12 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       if (tab.view !== view) return
       detach(tab)
       tab.view = undefined
-      void removeTab(tab.id)
+      void removeTab(tab.id).catch(() => {})
     })
     return view
   }
 
-  return {
+  const service: EmbeddedBrowserService = {
     snapshot: (sender) => snapshot((sender && surfaceOf(sender)) ?? home),
     newTab(sender, auto = false) {
       assertReady()
@@ -759,11 +747,12 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       send(windowOf(surface), 'private-tabs:focus-address')
       return tab.id
     },
-    async navigate(input) {
+    async navigate(input, assertAllowed) {
       assertReady()
       const tab = findTab(input.tabId)
       const url = parseAddress(input.address)
-      const opened = openSession(input.proxy)
+      const scopeKey = sessionKeyOf(tab)
+      const opened = openSession(scopeKey, input.proxy)
       tab.wanted = url
       if (!tab.view) {
         tab.url = url
@@ -772,6 +761,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       }
       try {
         await opened.ready
+        assertAllowed?.()
       } catch (reason) {
         if (tabs.includes(tab) && tab.wanted === url) {
           tab.url = tab.wanted = ''
@@ -781,7 +771,7 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
         throw reason
       }
       // 等待期间标签被关闭，或用户又输入了别的网址
-      if (current !== opened || clearing || !tabs.includes(tab) || tab.wanted !== url) return
+      if (sessions.get(scopeKey) !== opened || clearing || !tabs.includes(tab) || tab.wanted !== url) return
       load(tab, opened.session, url)
     },
     select(tabId) {
@@ -846,6 +836,87 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
       if (main.isMinimized()) main.restore()
       main.show()
     },
+    setTabAgentShared(tabId, shared) {
+      assertUsable()
+      const tab = findTab(tabId)
+      if (tab.ownerTaskId) return
+      const next = shared === true
+      if (Boolean(tab.agentShared) === next) return
+      // 授权切换（开启与撤销）均清空控制台缓存，避免暴露授权前的历史控制台日志
+      tab.consoleLogs.length = 0
+      tab.agentShared = next || undefined
+      if (!next) notifyAccessChanged(tabId)
+      changed()
+    },
+    agentBridge() {
+      const toRecord = (tab: Tab): EmbeddedBrowserAgentTabRecord => ({
+        id: tab.id, url: tab.url, title: tab.title, loading: tab.loading,
+        canGoBack: tab.canGoBack, canGoForward: tab.canGoForward,
+        ...(tab.error ? { error: tab.error } : {}),
+        active: tab.surface.activeId === tab.id,
+        ...(tab.ownerTaskId ? { ownerTaskId: tab.ownerTaskId } : {}),
+        ...(tab.ownerRunId ? { ownerRunId: tab.ownerRunId } : {}),
+        ...(tab.ownerLabel ? { ownerLabel: tab.ownerLabel } : {}),
+        agentShared: tab.agentShared === true,
+        ...(tab.view ? { view: tab.view } : {}),
+        consoleLogs: tab.consoleLogs
+      })
+      return {
+        isUsable() {
+          if (!supported) return { ok: false, error: '当前安装包浏览器内核过旧，需升级安装包后使用' }
+          if (disposed) return { ok: false, error: '内置浏览器已关闭' }
+          if (clearing) return { ok: false, error: '内置浏览器正在清除会话数据，请稍候重试' }
+          return { ok: true }
+        },
+        listTabs: () => tabs.map(toRecord),
+        getTab: (tabId) => { const found = tabs.find((item) => item.id === tabId); return found ? toRecord(found) : undefined },
+        openTab(owner) {
+          assertReady()
+          const tab = addTab(home)
+          tab.ownerTaskId = owner.taskId
+          tab.ownerRunId = owner.runId
+          tab.ownerLabel = owner.label ? cleanTitle(owner.label).slice(0, 32) : undefined
+          const currentActive = activeTab(home)
+          if (!currentActive || !hasPage(currentActive)) home.activeId = tab.id
+          layout()
+          changed()
+          return tab.id
+        },
+        async navigate(tabId, address, assertAllowed) { await service.navigate({ tabId, address }, assertAllowed) },
+        select(tabId) { service.select(tabId) },
+        command(tabId, command) { service.command(tabId, command) },
+        closeTab(tabId) { return service.closeTab(tabId) },
+        ensureHostAttached(tabId) {
+          assertUsable()
+          const tab = findTab(tabId)
+          if (!tab.view) throw new Error('标签尚未加载网页')
+          if (tab.parent && alive(tab.parent)) {
+            if (!tab.view.getVisible()) ensureViewHasViewportBounds(tab.view)
+            return { window: tab.parent, wasHidden: !tab.view.getVisible() }
+          }
+          const target = windowOf(tab.surface) ?? (alive(hiddenHost) ? hiddenHost : (hiddenHost = createHiddenAgentHostWindow()))
+          detach(tab)
+          target.contentView.addChildView(tab.view)
+          tab.parent = target
+          ensureViewHasViewportBounds(tab.view)
+          tab.view.setVisible(false)
+          return { window: target, wasHidden: true }
+        },
+        onCleared(listener) {
+          clearListeners.add(listener)
+          return () => { clearListeners.delete(listener) }
+        },
+        onAccessChanged(listener) {
+          accessListeners.add(listener)
+          return () => { accessListeners.delete(listener) }
+        },
+        clearSharedConsoleLogs(includeManuallyShared = false) {
+          for (const tab of tabs) {
+            if (!tab.ownerTaskId && (includeManuallyShared || !tab.agentShared)) tab.consoleLogs.length = 0
+          }
+        }
+      }
+    },
     accepts(sender) {
       return !!surfaceOf(sender)
     },
@@ -855,9 +926,11 @@ export function createEmbeddedBrowser(options: EmbeddedBrowserOptions): Embedded
         clearTimeout(broadcastTimer)
         const work = clearAll()
         for (const surface of [...popped]) destroyWindow(surface)
+        destroyHiddenHost()
         await within(work, DISPOSE_TIMEOUT_MS)
       })()
       return disposing
     }
   }
+  return service
 }

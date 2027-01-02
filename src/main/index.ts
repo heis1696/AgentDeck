@@ -52,8 +52,7 @@ import { deleteMeetingTasks } from './meeting-task-delete'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
 import type { ExternalBrowserService } from './browser/external/service'
-import { startExternalBrowser, startEmbeddedBrowser } from './browser/index'
-import type { EmbeddedBrowserService } from './browser/embedded/tabs'
+import { startExternalBrowser, startEmbeddedBrowserWithAgent, type EmbeddedBrowserMainService } from './browser/index'
 import { SidecarManager } from './sidecar'
 import { verifyAcceptance } from './acceptance-verifier'
 import { resolveHotState } from './hot/resolve'
@@ -109,7 +108,7 @@ let subscriptionManager: SubscriptionManager | null = null
 let quotaWidget: QuotaWidgetController | null = null
 let previewServer: PreviewStaticServer | null = null
 let privateBrowser: ExternalBrowserService | undefined
-let privateTabs: EmbeddedBrowserService | undefined
+let privateTabs: EmbeddedBrowserMainService | undefined
 let devServerManager: DevServerManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
 let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
@@ -568,8 +567,8 @@ const initMain = async (): Promise<void> => {
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
       maxCouncilsPerTask: settings.maxCouncilsPerTask,
       maxCouncilMembers: settings.maxCouncilMembers,
-      borrowEnabled: settings.borrowEnabled,
-      maxBorrowsPerTask: settings.maxBorrowsPerTask
+      borrowEnabled: settings.borrowEnabled, maxBorrowsPerTask: settings.maxBorrowsPerTask,
+      browserAgentEnabled: settings.browserAgentEnabled, browserAgentAllowUserTabs: settings.browserAgentAllowUserTabs
     }), (task) => notifyTaskChanged(task), {
       memoryApprovalUI: true, monitorManager,
       backgroundTaskStore,
@@ -976,7 +975,7 @@ const initMain = async (): Promise<void> => {
     gitWorkbench.onFetchAllProgress(event => mainWindow?.webContents.send('git-ui:fetch-all-progress', event))
     previewServer = new PreviewStaticServer()
     privateBrowser = startExternalBrowser(() => mainWindow)
-    privateTabs = startEmbeddedBrowser(() => mainWindow, resolveRendererHtml)
+    privateTabs = startEmbeddedBrowserWithAgent(() => mainWindow, resolveRendererHtml, (c) => runner.attachEmbeddedBrowser(c), () => settings)
     devServerManager = new DevServerManager({
       onUpdate: (state) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -998,6 +997,7 @@ const initMain = async (): Promise<void> => {
       get settings() { return settings },
       setSettings: (next) => {
         settings = saveSettings(next)
+        privateTabs?.syncAgentPolicy(settings)
         applyWindowChrome(mainWindow, settings.theme)
         quotaWidget?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)
         attention?.applyTheme(resolveWindowTheme(settings.theme), settings.skin)

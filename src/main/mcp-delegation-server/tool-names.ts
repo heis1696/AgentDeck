@@ -40,7 +40,8 @@ export const AGENTDECK_MCP_TOOLS = {
   familyNoteDelete: 'agentdeck_family_note_delete',
   teamPlan: 'agentdeck_team_plan',
   teamBlock: 'agentdeck_team_block',
-  teamVerify: 'agentdeck_team_verify'
+  teamVerify: 'agentdeck_team_verify',
+  browser: 'agentdeck_browser'
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
@@ -78,4 +79,14 @@ export function isAgentDeckMcpToolName(toolName: string): boolean {
     return true
   }
   return false
+}
+
+/** 识别内置浏览器 MCP 工具名（含各 CLI 命名前缀），供事件落盘前统一脱敏，防网址/标题/密码/页面文本进任务日志。 */
+export function isAgentDeckBrowserToolName(toolName: string | undefined): boolean {
+  if (typeof toolName !== 'string') return false
+  const normalized = toolName.trim().toLowerCase()
+  if (!normalized) return false
+  if (normalized === AGENTDECK_MCP_TOOLS.browser) return true
+  const stripped = normalized.replace(/^(?:mcp__agentdeck__|mcp_agentdeck_|agentdeck__|agentdeck:|agentdeck\/)/, '')
+  return stripped !== normalized && (stripped === AGENTDECK_MCP_TOOLS.browser || stripped === 'browser')
 }
