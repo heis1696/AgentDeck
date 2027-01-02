@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Minus, Plus, RotateCcw, ScanFace, Users } from 'lucide-react'
-import type { Resident } from './company'
+import type { EditSession, Resident } from './company'
 import type { Frame, Viewport } from './viewport'
-import type { EditSession } from './CompanyView'
 import './office.css'
 
 interface Props {

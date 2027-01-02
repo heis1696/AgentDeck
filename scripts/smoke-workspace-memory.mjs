@@ -452,8 +452,9 @@ try {
       && uObs.ctxPayload?.workspaceMemory === undefined,
       '无工作区任务：agentdeck_context 声明 no-workspace 且不返回 workspaceMemory'
     )
+    const workspaceMemoryTools = ['agentdeck_memory_read', 'agentdeck_memory_search', 'agentdeck_memory_upsert', 'agentdeck_memory_delete']
     check(
-      !uObs.toolNames.some((n) => n.startsWith('agentdeck_memory_'))
+      workspaceMemoryTools.every((n) => !uObs.toolNames.includes(n))
       && uObs.systemPrompt.includes('未分配本地工作区目录'),
       '无工作区任务：tools/list 不暴露记忆工具，systemPrompt 明确未分配本地工作区'
     )

@@ -57,6 +57,13 @@ export interface OfficeFloor {
 }
 export type FloorFactory = (members: readonly FloorMember[]) => OfficeFloor
 
+export interface EditSession {
+  id: string
+  name: string
+  saved: AvatarLook
+  look: AvatarLook
+}
+
 export interface OutfitProps {
   name: string
   look: AvatarLook

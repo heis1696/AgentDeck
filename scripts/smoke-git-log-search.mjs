@@ -135,10 +135,11 @@ export { guardDirectory } from './src/main/git-ui/guard'`, resolveDir: root },
   assert.deepEqual(hashesOf(await log({ author: 'bob', committer: 'carol' })), [])
   ok('⑥ committer「carol」命中，author「bob」+ committer「carol」为空')
 
-  /* ⑦ 日期范围（git 原生语义：日期形式的 until 按当天整天含边界） */
+  /* ⑦ 日期范围（纯日期 YYYY-MM-DD 按当天整天含边界，不受墙钟时分秒影响） */
   assert.deepEqual(hashesOf(await log({ since: '2026-11-01', until: '2026-12-01' })), [shas.addHook, shas.timeout])
+  assert.deepEqual(hashesOf(await log({ since: '2026-12-01', until: '2026-12-01' })), [shas.addHook])
   assert.deepEqual(hashesOf(await log({ since: '2026-12-02T00:00:00', until: '2026-12-04T00:00:00' })), [shas.dropHook])
-  ok('⑦ since/until 只命中区间内提交')
+  ok('⑦ since/until 只命中区间内提交（含同日纯日期闭区间）')
 
   /* ⑧ Hash 前缀精确匹配；searchMode/regex/caseSensitive 对 Hash 路径忽略 */
   const prefix7 = shas.addHook.slice(0, 7)

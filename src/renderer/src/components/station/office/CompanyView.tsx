@@ -4,15 +4,10 @@ import type { Task } from '../../../../../shared/types'
 import type { Meeting } from '../../../../../shared/meeting'
 import { useRuntimeChildren } from '../../../hooks/useRuntimeStatus'
 import { buildDirectory, RECENT_COMPLETION_MS } from './directory'
-import type { AvatarLook, Resident } from './company'
+import type { AvatarLook, EditSession, Resident } from './company'
 import { OfficeView } from './OfficeView'
 
-export interface EditSession {
-  id: string
-  name: string
-  saved: AvatarLook
-  look: AvatarLook
-}
+export type { EditSession } from './company'
 
 export function Company({ agents, tasks, meetings, edit, customize, onOpen }: {
   agents: AgentInfo[]

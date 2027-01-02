@@ -204,10 +204,13 @@ type LogSearchPlan = {
  * content 模式 = -S，与头部过滤天然取「与」。regex/caseSensitive 仅由下沉 git 的 message query 驱动，
  * content 模式对 -S 无意义，author/committer 始终字面量 + 忽略大小写。
  */
+/** 纯日期输入（YYYY-MM-DD）：显式补全起止时刻，避免 git approxidate 按当前墙钟时分秒截断当天边界 */
+const BARE_ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
 function buildSearchPlan(input: GitLogRequest, query: string): LogSearchPlan {
   const rangeFilters: string[] = []
-  if (input.since) rangeFilters.push(`--since=${input.since}`)
-  if (input.until) rangeFilters.push(`--until=${input.until}`)
+  if (input.since) rangeFilters.push(`--since=${BARE_ISO_DATE.test(input.since) ? `${input.since}T00:00:00` : input.since}`)
+  if (input.until) rangeFilters.push(`--until=${BARE_ISO_DATE.test(input.until) ? `${input.until}T23:59:59` : input.until}`)
   const hashPrefix = query && HASH_PREFIX_QUERY.test(query) ? query.toLowerCase() : null
   const messageQuery = !!query && !hashPrefix && input.searchMode !== 'content'
   const contentQuery = !!query && !hashPrefix && input.searchMode === 'content'
