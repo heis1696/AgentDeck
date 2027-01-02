@@ -608,7 +608,7 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 
 ## 15. 新版 1v1 专项咨询（Consult 2.0）与 Agent 设计工作台（AgentStudio）
 
-> 2026-12-15 上线。设计方案见 `docs/plan/consult-redesign-and-agents-studio.md`，视觉基准见 `docs/plan/consult-redesign-and-agents-studio-prototype.html`。
+> 2026-12-15 上线。视觉基准见 `docs/plan/consult-redesign-and-agents-studio-prototype.html`。
 
 ### 15.1 1v1 专项咨询引擎（Consult 2.0）
 

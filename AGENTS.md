@@ -28,6 +28,11 @@ AgentDeck：本地任务看板——把任务派给本地 agent 执行（Electro
 
 凡 `scripts/smoke-*.mjs`（约 40 个）经 esbuild `entryPoints` **直连消费**的 `src/**` 导出——函数、常量、类型——是**被测试固化的公共 API**，不是死代码。这类符号在 `src/` 内部零引用属正常状态，删除或降级前必须先查 `scripts/` 里的 esbuild 直连清单与 `docs/graph/INVENTORY.md` **附录 A**（smoke → src 逐条映射）。
 
+## 铁律：凭据与 worktree 移除
+
+- **内置 Google 凭据归用户决定**：`src/main/subscriptions/constants.ts` 的 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` 会被 GitHub Push Protection 拦截。Agent 不得擅自放行、改动、删除，也不得在输出、日志或提交信息里打印明文；遇到拦截先问用户。
+- **不要直接执行 `git worktree remove`**：Windows 上它会穿过目录联接，清空主仓的 `node_modules`（带不带 `--force` 都会）。代码里统一走 `src/main/git/worktree-remove.ts` 的 `removeWorktreeDir`；手动清理须先用 `fs.unlinkSync` 拆掉树内联接并确认主仓 `node_modules` 完好。
+
 ## 版本号与发版规则
 
 - **唯一版本号真相源：`package.json` 的 `version`（`MAJOR.MINOR.PATCH`）**：

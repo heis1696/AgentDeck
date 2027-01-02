@@ -19,7 +19,7 @@
 | src/shared | 7 个契约文件 |
 | scripts/ | 65 个 .mjs + `fixtures/` 目录 |
 | package.json 脚本 | 61 条直连 + 4 条聚合（`smoke:stage6/7/8/all`） |
-| docs/ | 19 个顶层 .md + `docs/teardown/`(7) + `docs/reports/`(6) + `images/` |
+| docs/ | 14 个顶层 .md + `archive/`(2) + `plan/` + `preview/` |
 | 构建入口 | `electron.vite.config.ts` 三个 rollup input：`src/main/index.ts`、`src/main/bootstrap.ts`、`src/main/sidecar-server.ts` |
 | Electron 主入口 | `package.json` → `./out/main/bootstrap.js`（bootstrap 运行时 `require` 动态加载 `index.js`，因此静态 import 图中 index 无入边——**不是死文件**） |
 
@@ -400,13 +400,12 @@ src/main/usage -> src/shared/types
 | 对象 | git 跟踪 | 磁盘状态（主检出） | 仓库内引用点 | 建议 | 理由 |
 | --- | --- | --- | --- | --- | --- |
 | `gui-forge-test/` | 0 个文件（未跟踪、未忽略） | 存在，**空目录**（4KB，无内容） | 仅 `CHANGELOG.md` 历史条目提及 | **删** | 空目录无任何内容与代码引用；实验脉络已由 CHANGELOG 留痕 |
-| `teardown/` | 0 个文件；其中 `teardown/repos/` 被 `.gitignore:29` 显式忽略 | 存在，1.2GB，内容仅 `repos/`（竞品学习用 git clone） | `.gitignore` 注释指向 `docs/LOOP-ENGINEERING.md`；配套笔记在被跟踪的 `docs/teardown/*.md` | **留**（或把 `repos/` 移到仓库外的学习目录） | clone 是本地学习资料，已正确忽略，不影响仓库；真正有价值的拆解结论已入库（`docs/teardown/` 7 篇）。若追求目录清爽，移出仓库根即可，不必删 |
+| `teardown/` | 0 个文件 | 2027-01-02 已整目录删除（竞品克隆与旧版开场动画素材） | `.gitignore` 仍忽略 `teardown/repos/` | 无需处理 | 克隆需要时重新拉取；开场动画现由 `scripts/render-splash.mjs` 生成 |
 | `agentdeck-task-branches-backup.bundle` | 0 个文件；被 `.gitignore:32` 显式忽略 | 存在，1.4MB git bundle | 仅 `.gitignore` | **移入 backups/**（仓库外统一备份目录） | 分支历史备份，与代码库无关；集中到仓库外 `backups/` 后可从 .gitignore 移除该行（后续轮次再做） |
 | `agentdeck-worktree-backups/` | 0 个文件；被 `.gitignore:33` 忽略 | 存在，12MB，约 87 项 | 仅 `.gitignore` | **移入 backups/** 或留 | worktree 快照备份，性质同上 |
 | `.sessions/` | 0 个文件；被 `.gitignore:18` 忽略 | 存在，140KB | 无（注意：`src/main/backends/dsh-acp.ts:73` 的 `'./.sessions'` 是 dsh headless 模式在**其运行 cwd** 的持久化根默认值，与仓库根此目录同名不同物） | **留** | 应用本地会话数据，运行时产物 |
 | `.agentdeck-worktrees/` | 0 个文件；被 `.gitignore:38` 忽略 | 存在，16MB | `.gitignore` 注释："worktrees are registered per-machine" | **留** | 工具（本 agent 会话）的 worktree 停放区，**当前会话就运行在其中**，绝不可动 |
-| `docs/teardown/` | **7 个文件已跟踪**（CC/DEER-FLOW/LEARN-CLAUDE-CODE/MULTI-AGENT-MEETING/OPENCODE/OUROBOROS/RUFLO 拆解笔记） | 与仓库一致 | `.gitignore:29` 注释经 `docs/LOOP-ENGINEERING.md` 关联 | **留** | 竞品拆解知识资产，是后续知识图谱/设计的原始素材 |
-| `docs/reports/` | **6 个文件已跟踪**（ANALYSIS/ARCHITECTURE-REVIEW/CONCURRENCY-HOTFIX/MULTICA-PROMPTS/MULTICA-TEARDOWN/ZCODE-UI-STUDY） | 与仓库一致 | 被 `README.md`、`docs/CONSTRUCTION-PLAN.md`、`docs/HOT-UPDATE-COMPARISON.md`、`docs/LOOP-ENGINEERING.md`、`docs/ORCHESTRATION-GOAL-CONSTRUCTION.md` 引用；`scripts/stress-codex.mjs` 又被 `docs/reports/CONCURRENCY-HOTFIX-REPORT.md` 引用 | **留** | 架构评审与热修报告，被多条文档交叉引用，删除会断链 |
+| `docs/archive/` | 2 个文件 | 与仓库一致 | `src/main/hot/shell.ts`、`src/main/usage-breakdown.ts` 等 | **留** | 2027-01-02 已删除无源码引用的拆解与报告，可从 git 历史找回 |
 
 小结：八项中**无一被 git 跟踪于根目录堆放**（根目录的六项全部未跟踪且基本已忽略，两项 docs 已跟踪且被引用）。真正能"清爽"的动作只有：删空目录 `gui-forge-test/`、把两个备份对象移到仓库外 `backups/`——均属后续轮次（本轮只读）。
 
@@ -427,7 +426,7 @@ package.json：61 条直连脚本 + 4 条聚合（`smoke:stage6`、`smoke:stage7
 | 脚本 | 被谁引用 | 建议 |
 | --- | --- | --- |
 | `scripts/gen-hot-key.mjs` | `scripts/ship.mjs`（发布链内调用，生成热更密钥对） | 留（发布工具链一部分） |
-| `scripts/stress-codex.mjs` | `docs/reports/CONCURRENCY-HOTFIX-REPORT.md`（并发热修的复现压测） | 留（报告的可复现附件），或随报告归档 |
+| `scripts/stress-codex.mjs` | 原并发热修报告（已删除，见 git 历史）的复现压测 | 留（报告的可复现附件），或随报告归档 |
 
 **未纳入 `smoke:all` 全量串的直连脚本（非孤儿，按设计单独跑）：** `smoke:zcode`、`smoke:cli-adapters`（别名 `smoke:clis`）、`smoke:opencode-real`、`smoke:opencode-cli-real`、`smoke:dsh-acp-real`（以上多为依赖本机真实 CLI 安装的 `-real` 类）、`smoke:markdown`、`smoke:hot-pointer`、`smoke:hot-payload`、`smoke:hot-shell`（热更专项，`smoke:stage8` 只取 sidecar+build）。
 

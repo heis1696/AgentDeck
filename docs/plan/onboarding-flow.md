@@ -54,7 +54,7 @@
 3. **v2 原型的视觉与体验短板（已在 v3 彻底根治）**：
    - **品牌失真**：v2 使用了通用字母 `A` 替代 AgentDeck 真实品牌图标（`build/icon.png` 与 `scripts/splash/scene.html` 中的**光环信标 + 中心核 + 5 瓷白支座**），且首屏为单调的居中营销落地页模板，大面积黑底空洞。
    - **空间割裂与按钮跳位**：v2 左右两栏无统一建筑承载面，`下一步` 按钮在左栏与全宽底部之间来回跳位，违反费茨定律（Fitts's Law）。
-   - **令牌表现力闲置**：v2 外观预览未引入 `polish/chat-render.css` 与 `polish/refine.css`，缺失 Markdown 多彩标题、行内代码、语法 Diff 块与工作流竖轨，切换 4 套对话色板几乎看不出变化；且混用了粗糙字符表情符号（违反 `docs/preview/art-refine-v3.html` 线性图标规范）及存在 Windows 反斜杠路径吞字瑕疵。
+   - **令牌表现力闲置**：v2 外观预览未引入 `polish/chat-render.css` 与 `polish/refine.css`，缺失 Markdown 多彩标题、行内代码、语法 Diff 块与工作流竖轨，切换 4 套对话色板几乎看不出变化；且混用了粗糙字符表情符号（违反线性图标规范）及存在 Windows 反斜杠路径吞字瑕疵。
 
 ### 1.2 v3 核心美学与空间架构（Architectural Dual-Chamber Monolith）
 
