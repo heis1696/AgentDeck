@@ -405,8 +405,12 @@
     gap: 4px;
     font-weight: var(--weight-medium);
   }
-  .rail-sidebar .nav > button .nav-label {
+  /* Keep inline labels stationary on hover/focus-visible (higher-specificity tooltip rules above must not apply). */
+  .rail-sidebar .nav > button .nav-label,
+  .rail-sidebar .nav > button:hover .nav-label,
+  .rail-sidebar .nav > button:focus-visible .nav-label {
     position: static;
+    max-width: 100%;
     padding: 0;
     border: none;
     background: transparent;
@@ -416,6 +420,7 @@
     line-height: var(--leading-tight);
     opacity: 1;
     transform: none;
+    transition: none;
   }
   .rail-sidebar .rail-live-dot { right: 10px; }
 }

@@ -116,6 +116,47 @@ if (process.argv.includes('--serve')) {
         return r.top < 0 || r.bottom > innerHeight || !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
       }).map((button) => button.getAttribute('aria-label')))
       check(!blockedNav.length, `${width}: rail controls are reachable without clipping`, blockedNav)
+      if (width === 1440) {
+        const readRailItem = (selector) => page.locator(selector).evaluate((button) => {
+          const btn = button.getBoundingClientRect()
+          const svg = button.querySelector('svg')?.getBoundingClientRect()
+          const labelEl = button.querySelector('.nav-label')
+          const label = labelEl?.getBoundingClientRect()
+          const style = labelEl ? getComputedStyle(labelEl) : null
+          return {
+            position: style?.position ?? null,
+            transform: style?.transform ?? null,
+            opacity: style?.opacity ?? null,
+            svgBottom: svg ? Math.round(svg.bottom * 10) / 10 : null,
+            labelTop: label ? Math.round(label.top * 10) / 10 : null,
+            gap: svg && label ? Math.round((label.top - svg.bottom) * 10) / 10 : null,
+            fitsWidth: label ? label.left >= btn.left - 1 && label.right <= btn.right + 1 : false
+          }
+        })
+        await page.locator('.rail-sidebar .nav > button[aria-label^="看板"]').hover()
+        await page.waitForTimeout(160)
+        const hoverRail = await readRailItem('.rail-sidebar .nav > button[aria-label^="看板"]')
+        check(hoverRail.position === 'static' && hoverRail.transform === 'none' && hoverRail.gap !== null && hoverRail.gap >= 2 && hoverRail.fitsWidth, '1440: hovering inline rail item keeps label stationary below icon without overlap', hoverRail)
+        await page.mouse.move(500, 500)
+        await page.locator('.rail-sidebar .nav > button[aria-label="工作区"]').focus()
+        await page.keyboard.press('Tab')
+        await page.waitForTimeout(160)
+        const focusRail = await readRailItem('.rail-sidebar .nav > button[aria-label="Git"]')
+        check(focusRail.position === 'static' && focusRail.transform === 'none' && focusRail.gap !== null && focusRail.gap >= 2 && focusRail.fitsWidth, '1440: keyboard-focused inline rail item keeps label stationary below icon without overlap', focusRail)
+        await page.evaluate(() => (document.activeElement)?.blur?.())
+      } else {
+        await page.locator('.rail-sidebar .nav > button[aria-label="Git"]').hover()
+        await page.waitForTimeout(160)
+        const compactTooltip = await page.locator('.rail-sidebar .nav > button[aria-label="Git"]').evaluate((button) => {
+          const btn = button.getBoundingClientRect()
+          const labelEl = button.querySelector('.nav-label')
+          const label = labelEl.getBoundingClientRect()
+          const style = getComputedStyle(labelEl)
+          return { position: style.position, opacity: style.opacity, left: Math.round(label.left), btnRight: Math.round(btn.right) }
+        })
+        check(compactTooltip.position === 'absolute' && compactTooltip.opacity === '1' && compactTooltip.left > compactTooltip.btnRight, `${width}: compact rail hover shows floating tooltip beside button`, compactTooltip)
+        await page.mouse.move(500, 500)
+      }
       for (const theme of ['light', 'dark']) {
         for (const [view, title] of pages) {
           await page.evaluate(async ({ view, theme }) => { await window.agentdeck.settings.set({ theme }); window.__visual.ui.navigate(view) }, { view, theme })
@@ -590,6 +631,17 @@ if (process.argv.includes('--serve')) {
       const motion = await headingMotion()
       check(motion.title !== 'none' && motion.art !== 'none', 'Heading and artwork have entrance effects', motion)
       check(fullEffects.effects === 'full' && fullEffects.ring === 'block' && fullEffects.layer.startsWith('fx-ring-') && fullEffects.after === 'none', 'With effects enabled the running card animates its signature glow', fullEffects)
+      await calmPage.locator('.rail-sidebar .nav > button[aria-label^="看板"]').hover()
+      await calmPage.waitForTimeout(240)
+      const fullMotionHoverRail = await calmPage.locator('.rail-sidebar .nav > button[aria-label^="看板"]').evaluate((button) => {
+        const svg = button.querySelector('svg').getBoundingClientRect()
+        const labelEl = button.querySelector('.nav-label')
+        const label = labelEl.getBoundingClientRect()
+        const style = getComputedStyle(labelEl)
+        return { transform: style.transform, svgBottom: Math.round(svg.bottom * 10) / 10, labelTop: Math.round(label.top * 10) / 10, gap: Math.round((label.top - svg.bottom) * 10) / 10 }
+      })
+      check(fullMotionHoverRail.transform === 'none' && fullMotionHoverRail.gap >= 2, 'Full-effects hover keeps inline rail label stationary below enlarged icon', fullMotionHoverRail)
+      await calmPage.mouse.move(500, 500)
       await calmPage.evaluate(async () => { await window.agentdeck.settings.set({ calmEffects: true }) })
       await calmPage.waitForTimeout(200)
       const calm = await readGlow()
